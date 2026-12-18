@@ -35,8 +35,12 @@ import {
   type MemorySotaEvalReport,
 } from './eval-memory-sota.ts'
 import {
+  findEmptyCatchViolationsFromAst,
   findEslintDisableViolationsFromAst,
+  findPotetoBoundaryViolationsFromAst,
+  findUnjustifiedOxlintDisableViolationsFromAst,
   findUnknownCastViolationsFromAst,
+  findUnsafeTypeEscapeViolationsFromAst,
   findWorkaroundCommentViolationsFromAst,
   scanRepository,
   type AvenloInvariantViolation,
@@ -123,7 +127,15 @@ export interface GatesReport {
 
 /** One issue surfaced by `diff-audit`. */
 export interface DiffAuditIssue {
-  readonly category: 'protected-zone' | 'git-diff-check' | 'git-status-error' | 'banned-comment' | 'unknown-cast'
+  readonly category:
+    | 'protected-zone'
+    | 'git-diff-check'
+    | 'git-status-error'
+    | 'banned-comment'
+    | 'unknown-cast'
+    | 'empty-catch'
+    | 'unsafe-type-escape'
+    | 'poteto-boundary'
   readonly file: string
   readonly detail: string
   readonly nextCommand: string
@@ -665,6 +677,10 @@ export function isAvenloSourceFile(relPosix: string): boolean {
   if (/(?:^|\/)(?:lib|node_modules)\//.test(relPosix)) return false
   return /^packages\/avenlo\/[^/]+\/(?:src|tests)\/.+$/.test(relPosix)
     || /^packages\/client\/ui-avenlo-[^/]+\/(?:src|tests)\/.+$/.test(relPosix)
+    || /^packages\/api\/session-controller\/(?:src|tests)\/.+$/.test(relPosix)
+    || /^packages\/client\/ui-conversation\/(?:src|tests)\/.+$/.test(relPosix)
+    || /^packages\/experimental\/client-ui-voice-input\/(?:src|tests)\/.+$/.test(relPosix)
+    || /^packages\/attachment\/attachment-local\/(?:src|tests)\/.+$/.test(relPosix)
     || /^packages\/compaction\/.+$/.test(relPosix)
     || /^packages\/guard\/.+$/.test(relPosix)
     || /^apps\/desktop\/src\/.+$/.test(relPosix)
@@ -698,6 +714,7 @@ export function auditChangedFiles(
     if (!isAvenloSourceFile(file)) continue
     const content = readSource(file)
     if (content === undefined) continue
+    const isTestFile = /(?:^|\/)tests\//.test(file)
     const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true)
     if (findWorkaroundCommentViolationsFromAst(file, sf, content).length > 0) {
       issues.push({
@@ -715,12 +732,46 @@ export function auditChangedFiles(
         nextCommand: 'pnpm run verify-avenlo-invariants',
       })
     }
-    if (findUnknownCastViolationsFromAst(file, sf).length > 0) {
+    if (findUnjustifiedOxlintDisableViolationsFromAst(file, sf, content).length > 0) {
       issues.push({
-        category: 'unknown-cast',
+        category: 'banned-comment',
         file,
-        detail: `Modified Avenlo source "${file}" introduces an \`as unknown as\` type assertion.`,
-        nextCommand: 'pnpm run verify-no-unknown-casts',
+        detail: `Modified Avenlo source "${file}" contains an oxlint-disable directive without a non-empty "-- <reason>" justification.`,
+        nextCommand: 'pnpm run verify-avenlo-invariants',
+      })
+    }
+    if (!isTestFile) {
+      if (findUnknownCastViolationsFromAst(file, sf).length > 0) {
+        issues.push({
+          category: 'unknown-cast',
+          file,
+          detail: `Modified Avenlo source "${file}" introduces an \`as unknown as\` type assertion.`,
+          nextCommand: 'pnpm run verify-no-unknown-casts',
+        })
+      }
+      if (findEmptyCatchViolationsFromAst(file, sf).length > 0) {
+        issues.push({
+          category: 'empty-catch',
+          file,
+          detail: `Modified Avenlo source "${file}" swallows errors in an empty catch block or .catch(() => {}) handler.`,
+          nextCommand: 'pnpm run verify-avenlo-invariants',
+        })
+      }
+      if (findUnsafeTypeEscapeViolationsFromAst(file, sf, content).length > 0) {
+        issues.push({
+          category: 'unsafe-type-escape',
+          file,
+          detail: `Modified Avenlo source "${file}" introduces \`as any\`, \`as never\`, or a \`@ts-ignore\`/\`@ts-nocheck\` directive.`,
+          nextCommand: 'pnpm run verify-avenlo-invariants',
+        })
+      }
+    }
+    if (findPotetoBoundaryViolationsFromAst(file, sf).length > 0) {
+      issues.push({
+        category: 'poteto-boundary',
+        file,
+        detail: `Modified Avenlo source "${file}" violates a Poteto Layer-2 boundary invariant.`,
+        nextCommand: 'pnpm run verify-avenlo-invariants',
       })
     }
   }

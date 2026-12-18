@@ -709,3 +709,42 @@ it('collapses 今日节律 by default inside .nowStrip and expands on demand wit
   expect(toggle.getAttribute('aria-expanded')).toBe('false')
   expect(within(nowSection).queryByText(lifeZh.lifeNowRhythmHeading)).toBeNull()
 })
+
+it('renders Day-8 schedule forecast rationale hint inside PlanCard when present and omits empty hint', () => {
+  const hintText = '参考近 7 天：延续上周五书店节奏，近期专注推进偏多，今日补足户外换景。'
+  const props = fixture('schedule')
+  const view = render(
+    <LifestylePanels
+      {...props}
+      life={{
+        ...life,
+        today: { ...life.today!, hint: hintText },
+      }}
+    />,
+  )
+  const todayRegion = screen.getByRole('region', { name: lifeZh.lifeToday })
+  expect(within(todayRegion).getByText(hintText)).toBeTruthy()
+
+  view.rerender(<LifestylePanels {...props} life={{ ...life, today: { ...life.today!, hint: '   ' } }} />)
+  expect(within(screen.getByRole('region', { name: lifeZh.lifeToday })).queryByText(hintText)).toBeNull()
+})
+
+it('clears stale auto-generated or model-authored forecast hint when owner manually edits and saves a dayplan, and rejects empty schedule blocks', async () => {
+  const baseline = { ...life.today!, date: '2026-11-16', title: '自动生成日', source: 'autonomous', hint: '周五按默认健康作息自然排布。' }
+  const readDayPlan = vi.fn(async () => baseline)
+  const props = fixture('schedule')
+  render(<LifestylePanels {...props} readDayPlan={readDayPlan} />)
+  fireEvent.change(screen.getByLabelText('选择日程日期'), { target: { value: baseline.date } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeEditSelectedPlan })) })
+  fireEvent.change(screen.getByRole('textbox', { name: '日程标题' }), { target: { value: '主人手改日程' } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存日程' })) })
+  expect(props.onLife).toHaveBeenCalledWith(expect.objectContaining({
+    kind: 'dayplan',
+    title: '主人手改日程',
+    hint: '',
+  }), expect.any(AbortSignal))
+
+  // Adding a blank schedule block must disable save until activity text is non-empty.
+  fireEvent.click(screen.getByRole('button', { name: lifeZh.lifeAddScheduleBlock }))
+  expect(screen.getByRole('button', { name: lifeZh.lifeSaveSchedule }).hasAttribute('disabled')).toBe(true)
+})

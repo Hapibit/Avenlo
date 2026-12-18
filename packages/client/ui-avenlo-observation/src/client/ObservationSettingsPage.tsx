@@ -1,15 +1,16 @@
 /** Unified system settings section for computer control, Vision Grounder, Co-Driving, R2 preview, and revocation. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import type {
   AmbientActivityCategory,
   ObservationSettingsView,
   R2ConfirmationPreview,
 } from '@deepseek-ai/dsh-avenlo-observation/types'
-import { Button, Input, Modal, StateDot, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, Modal, pickDefined, StateDot, Switch, Tag, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { NS, ObservationUiKey } from './locales.ts'
 import css from './ObservationSettingsPage.module.css'
+import { ObservationSkillsPanel } from './ObservationSkillsPanel.tsx'
 import type { ObservationSettingsInjected } from './remote.ts'
 
 const AMBIENT_SCENE_KEYS: Readonly<Record<AmbientActivityCategory, ObservationUiKey>> = {
@@ -37,6 +38,11 @@ function parseAmbientCategory(raw: string | undefined): AmbientActivityCategory 
 function resolveAmbientSceneKey(category: AmbientActivityCategory): ObservationUiKey {
   const parsed = parseAmbientCategory(category)
   return parsed === undefined ? 'settingsAmbientSceneOther' : AMBIENT_SCENE_KEYS[parsed]
+}
+
+function logOptionalSettingsFallback(signal: AbortSignal, scope: string, error: unknown): void {
+  if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
+  console.debug(`[ui-avenlo-observation] ${scope}:`, error)
 }
 
 /** Settings panel id registered under `settings.section`. */
@@ -120,55 +126,43 @@ export function ObservationSettingsPage({
   watchR2Prompt,
   getR2Preview,
   onR2Decision,
+  listDesktopSkills,
+  getDesktopSkill,
+  deleteDesktopSkill,
 }: ObservationSettingsPageProps): React.JSX.Element {
-  const [settings, setSettings] = useState<ObservationSettingsViewWithFeatures | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [loadFailed, setLoadFailed] = useState(false)
   const [pendingOp, setPendingOp] = useState<'control' | 'ambient' | 'revoke' | 'features' | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [revokeDone, setRevokeDone] = useState(false)
-  const [groundingEndpointDraft, setGroundingEndpointDraft] = useState('')
-  const [groundingModelDraft, setGroundingModelDraft] = useState('')
-  const [groundingOpen, setGroundingOpen] = useState(false)
+  const [groundingDraft, setGroundingDraft] = useState<{ endpoint: string; model: string } | null>(null)
   const [featureSavedDone, setFeatureSavedDone] = useState(false)
   const [r2Preview, setR2Preview] = useState<R2ConfirmationPreview | null>(null)
   const lifetimeRef = useRef<AbortController | null>(null)
   const settingsGenerationRef = useRef(0)
   const [streamEpoch, setStreamEpoch] = useState(0)
 
-  const syncDraftsFromSettings = useCallback((next: ObservationSettingsViewWithFeatures): void => {
-    if (next.groundingEndpoint !== undefined) {
-      setGroundingEndpointDraft(next.groundingEndpoint)
-    }
-    if (next.groundingModel !== undefined) {
-      setGroundingModelDraft(next.groundingModel)
-    }
-    if ((next.groundingEndpoint?.trim().length ?? 0) > 0 || (next.groundingModel?.trim().length ?? 0) > 0) {
-      setGroundingOpen(true)
-    }
-  }, [])
-
-  const refreshSettings = useCallback(async (signal: AbortSignal): Promise<void> => {
-    const requestGen = settingsGenerationRef.current
-    setLoadFailed(false)
-    try {
-      const latest: ObservationSettingsViewWithFeatures = await getSettings(signal)
-      if (signal.aborted || requestGen !== settingsGenerationRef.current) return
-      settingsGenerationRef.current += 1
-      setSettings(latest)
-      syncDraftsFromSettings(latest)
-      setLoading(false)
-    } catch {
-      if (signal.aborted || requestGen !== settingsGenerationRef.current) return
-      setLoadFailed(true)
-      setLoading(false)
-    }
-  }, [getSettings, syncDraftsFromSettings])
+  const settingsResource = useAbortableResource<ObservationSettingsViewWithFeatures | null>(
+    signal => getSettings(signal),
+    [getSettings, streamEpoch],
+    {
+      initialData: null,
+      onSuccess: (latest) => {
+        if (latest === null) return
+        settingsGenerationRef.current += 1
+      },
+    },
+  )
+  const settings = settingsResource.data
+  const loading = settingsResource.loading
+  const loadFailed = settingsResource.error !== null
+  const {
+    abort: abortSettingsResource,
+    clearError: clearSettingsResourceError,
+    setData: setSettings,
+  } = settingsResource
 
   useEffect(() => {
     const controller = new AbortController()
     lifetimeRef.current = controller
-    void refreshSettings(controller.signal)
 
     let streamHandle: ReturnType<NonNullable<typeof watchSettings>> | undefined
     if (watchSettings !== undefined) {
@@ -179,13 +173,12 @@ export function ObservationSettingsPage({
             if (controller.signal.aborted) return
             settingsGenerationRef.current += 1
             const nextExtended: ObservationSettingsViewWithFeatures = next
+            abortSettingsResource()
+            clearSettingsResourceError()
             setSettings(nextExtended)
-            syncDraftsFromSettings(nextExtended)
-            setLoadFailed(false)
-            setLoading(false)
           }
-        } catch {
-          // Optional stream failures degrade gracefully to manual refresh and connection/reset reloads.
+        } catch (error) {
+          logOptionalSettingsFallback(controller.signal, 'settings stream fallback to manual refresh', error)
         }
       })()
     }
@@ -195,7 +188,7 @@ export function ObservationSettingsPage({
       streamHandle?.dispose()
       lifetimeRef.current = null
     }
-  }, [refreshSettings, watchSettings, syncDraftsFromSettings, streamEpoch])
+  }, [abortSettingsResource, clearSettingsResourceError, setSettings, watchSettings, streamEpoch])
 
   useEffect(() => {
     const trimmedSession = r2SessionId?.trim() ?? ''
@@ -217,8 +210,8 @@ export function ObservationSettingsPage({
               setR2Preview(frame)
             }
           }
-        } catch {
-          // Optional R2 stream errors degrade cleanly to explicit token lookup when supplied.
+        } catch (error) {
+          logOptionalSettingsFallback(controller.signal, 'R2 watch stream degraded to token lookup', error)
         }
       })()
     }
@@ -233,8 +226,8 @@ export function ObservationSettingsPage({
             setR2Preview(fetched)
           }
         })
-        .catch(() => {
-          // Keep current state when preview fetch fails or token already expired.
+        .catch((error: unknown) => {
+          logOptionalSettingsFallback(controller.signal, 'R2 preview fetch unavailable', error)
         })
     }
     return () => {
@@ -247,33 +240,39 @@ export function ObservationSettingsPage({
     setStreamEpoch(value => value + 1)
   }), [subscribeReset])
 
-  const handleToggleControl = async (nextEnabled: boolean): Promise<void> => {
+  const runSettingsMutation = async <T,>(
+    op: 'control' | 'ambient' | 'revoke' | 'features',
+    run: (signal: AbortSignal) => Promise<T>,
+    onSuccess: (value: T) => void,
+    errorKey: ObservationUiKey,
+    refreshScope?: string,
+  ): Promise<void> => {
     const controller = lifetimeRef.current
     if (pendingOp !== null || controller === null || controller.signal.aborted) return
-    setPendingOp('control')
+    setPendingOp(op)
     setErrorMessage(null)
     setRevokeDone(false)
+    if (op === 'features') setFeatureSavedDone(false)
     try {
-      const updated = await setControlEnabled(nextEnabled, controller.signal)
+      const result = await run(controller.signal)
       if (lifetimeRef.current === controller) {
         settingsGenerationRef.current += 1
-        setSettings(updated)
+        onSuccess(result)
       }
     } catch {
       if (lifetimeRef.current === controller) {
-        setErrorMessage(t('settingsUpdateFailed'))
-        const requestGen = settingsGenerationRef.current
-        try {
-          const authoritative = await getSettings(controller.signal)
-          if (
-            lifetimeRef.current === controller
-            && requestGen === settingsGenerationRef.current
-          ) {
-            settingsGenerationRef.current += 1
-            setSettings(authoritative)
+        setErrorMessage(t(errorKey))
+        if (refreshScope !== undefined) {
+          const requestGen = settingsGenerationRef.current
+          try {
+            const authoritative = await getSettings(controller.signal)
+            if (lifetimeRef.current === controller && requestGen === settingsGenerationRef.current) {
+              settingsGenerationRef.current += 1
+              setSettings(authoritative)
+            }
+          } catch (error) {
+            logOptionalSettingsFallback(controller.signal, refreshScope, error)
           }
-        } catch {
-          // Retain the failure alert even when refreshing authoritative settings fails.
         }
       }
     } finally {
@@ -283,16 +282,21 @@ export function ObservationSettingsPage({
     }
   }
 
-  const handleToggleAmbient = async (nextEnabled: boolean): Promise<void> => {
-    const controller = lifetimeRef.current
-    if (setAmbientEnabled === undefined || pendingOp !== null || controller === null || controller.signal.aborted) return
-    setPendingOp('ambient')
-    setErrorMessage(null)
-    setRevokeDone(false)
-    try {
-      const updatedStatus = await setAmbientEnabled(nextEnabled, controller.signal)
-      if (lifetimeRef.current === controller) {
-        settingsGenerationRef.current += 1
+  const handleToggleControl = (nextEnabled: boolean): Promise<void> =>
+    runSettingsMutation(
+      'control',
+      signal => setControlEnabled(nextEnabled, signal),
+      (updated) => { setSettings(updated) },
+      'settingsUpdateFailed',
+      'authoritative settings refresh failed after toggleControl',
+    )
+
+  const handleToggleAmbient = (nextEnabled: boolean): Promise<void> => {
+    if (setAmbientEnabled === undefined) return Promise.resolve()
+    return runSettingsMutation(
+      'ambient',
+      signal => setAmbientEnabled(nextEnabled, signal),
+      (updatedStatus) => {
         setSettings((current) => {
           if (current === null) return current
           const nextCategory = parseAmbientCategory(updatedStatus.ambientCategory) ?? current.ambientCategory
@@ -303,79 +307,37 @@ export function ObservationSettingsPage({
             ambientPaused: updatedStatus.ambientPaused ?? !nextEnabled,
           }
         })
-      }
-    } catch {
-      if (lifetimeRef.current === controller) {
-        setErrorMessage(t('settingsUpdateFailed'))
-        const requestGen = settingsGenerationRef.current
-        try {
-          const authoritative = await getSettings(controller.signal)
-          if (
-            lifetimeRef.current === controller
-            && requestGen === settingsGenerationRef.current
-          ) {
-            settingsGenerationRef.current += 1
-            setSettings(authoritative)
-          }
-        } catch {
-          // Retain the failure alert even when refreshing authoritative settings fails.
-        }
-      }
-    } finally {
-      if (lifetimeRef.current === controller) {
-        setPendingOp(null)
-      }
-    }
+      },
+      'settingsUpdateFailed',
+      'authoritative settings refresh failed after toggleAmbient',
+    )
   }
 
-  const handleRevokeAll = async (): Promise<void> => {
-    const controller = lifetimeRef.current
-    if (pendingOp !== null || controller === null || controller.signal.aborted) return
-    setPendingOp('revoke')
-    setErrorMessage(null)
-    setRevokeDone(false)
-    try {
-      const cleared = await revokeAllGlobal(controller.signal)
-      if (lifetimeRef.current === controller) {
-        settingsGenerationRef.current += 1
+  const handleRevokeAll = (): Promise<void> =>
+    runSettingsMutation(
+      'revoke',
+      signal => revokeAllGlobal(signal),
+      (cleared) => {
         setSettings(cleared)
         setRevokeDone(true)
-      }
-    } catch {
-      if (lifetimeRef.current === controller) {
-        setErrorMessage(t('settingsRevokeAllFailed'))
-      }
-    } finally {
-      if (lifetimeRef.current === controller) {
-        setPendingOp(null)
-      }
-    }
-  }
+      },
+      'settingsRevokeAllFailed',
+    )
 
-  const handleUpdateFeatures = async (patch: ObservationExtendedSettingsFields): Promise<void> => {
-    const controller = lifetimeRef.current
-    if (setFeatureSettings === undefined || pendingOp !== null || controller === null || controller.signal.aborted) return
-    setPendingOp('features')
-    setErrorMessage(null)
-    setFeatureSavedDone(false)
-    setRevokeDone(false)
-    try {
-      const updated = await setFeatureSettings(patch, controller.signal)
-      if (lifetimeRef.current === controller) {
-        settingsGenerationRef.current += 1
+  const handleUpdateFeatures = (patch: ObservationExtendedSettingsFields): Promise<void> => {
+    if (setFeatureSettings === undefined) return Promise.resolve()
+    return runSettingsMutation(
+      'features',
+      signal => setFeatureSettings(patch, signal),
+      (updated) => {
         setSettings(updated)
-        syncDraftsFromSettings(updated)
-        setFeatureSavedDone(true)
-      }
-    } catch {
-      if (lifetimeRef.current === controller) {
-        setErrorMessage(t('settingsUpdateFailed'))
-      }
-    } finally {
-      if (lifetimeRef.current === controller) {
-        setPendingOp(null)
-      }
-    }
+        if (patch.groundingEndpoint !== undefined || patch.groundingModel !== undefined) {
+          setGroundingDraft(null)
+          setFeatureSavedDone(true)
+        }
+      },
+      'settingsUpdateFailed',
+    )
   }
 
   const handleRetryLoad = (): void => {
@@ -384,10 +346,12 @@ export function ObservationSettingsPage({
     setErrorMessage(null)
     setRevokeDone(false)
     setFeatureSavedDone(false)
-    setLoading(true)
-    void refreshSettings(controller.signal)
+    settingsResource.refresh()
   }
 
+  const groundingEndpointDraft = groundingDraft?.endpoint ?? settings?.groundingEndpoint ?? ''
+  const groundingModelDraft = groundingDraft?.model ?? settings?.groundingModel ?? ''
+  const hasGroundingService = Boolean(settings?.groundingEndpoint?.trim())
   const hasAnyActiveGrant = settings !== null && (settings.activeObserveSessions > 0 || settings.activeControlSessions > 0)
   const showFeatureControls =
     settings !== null
@@ -407,6 +371,7 @@ export function ObservationSettingsPage({
         <div className={css.headerText}>
           <h2>{t('settingsPageTitle')}</h2>
         </div>
+        {!loadFailed && <span className={css.shortcut}>{t('settingsShortcutLabel')} <kbd>{t('settingsShortcutKeys')}</kbd></span>}
         {loadFailed && (
           <Button variant="outline" size="sm" onClick={handleRetryLoad} disabled={loading || pendingOp !== null}>
             {t('settingsRetryButton')}
@@ -453,8 +418,52 @@ export function ObservationSettingsPage({
                 <li>{t('settingsControlGuard1')}</li>
                 <li>{t('settingsControlGuard2')}</li>
                 <li>{t('settingsControlGuard3')}</li>
+                <li>{t('settingsControlShortcuts')}</li>
+                <li>{t('settingsVoiceData')}</li>
               </ul>
             </details>
+          </div>
+
+          <div className={css.settingRowInline} data-avenlo-settings-card="overview">
+            <div className={css.rowMain}>
+              <div className={css.titleGroup}>
+                <h3>{t('settingsOverviewTitle')}</h3>
+              </div>
+              <p className={css.description}>
+                {hasAnyActiveGrant ? (
+                  <span className={css.grantSummary}>
+                    <span data-avenlo-active-observe-count={String(settings.activeObserveSessions)}>
+                      {t('settingsActiveObserveSummary', { count: settings.activeObserveSessions })}
+                    </span>
+                    <span aria-hidden="true"> · </span>
+                    <span data-avenlo-active-control-count={String(settings.activeControlSessions)}>
+                      {t('settingsActiveControlSummary', { count: settings.activeControlSessions })}
+                    </span>
+                  </span>
+                ) : (
+                  <>
+                    <span className={css.grantSummary}>{t('settingsOverviewNone')}</span>
+                    <span hidden data-avenlo-active-observe-count="0" />
+                    <span hidden data-avenlo-active-control-count="0" />
+                  </>
+                )}
+              </p>
+              {revokeDone && (
+                <p role="status" className={css.notice}>{t('settingsRevokeAllDone')}</p>
+              )}
+            </div>
+            <div className={css.rowAction} hidden={!hasAnyActiveGrant}>
+              <Button
+                variant="outline"
+                size="sm"
+                className={css.revokeBtn ?? ''}
+                disabled={loading || pendingOp !== null || !hasAnyActiveGrant}
+                data-avenlo-revoke-all-btn=""
+                onClick={() => { void handleRevokeAll() }}
+              >
+                {pendingOp === 'revoke' ? t('settingsRevokeAllPending') : t('settingsRevokeAllButton')}
+              </Button>
+            </div>
           </div>
 
           <div className={css.settingRow} data-avenlo-settings-card="ambient">
@@ -500,164 +509,123 @@ export function ObservationSettingsPage({
 
           {showFeatureControls && (
             <>
-              <div
-                className={css.settingRow}
-                data-avenlo-settings-card="codrive"
-                data-control-inactive={settings.enableControl ? undefined : 'true'}
-              >
-                <div className={css.rowHeader}>
-                  <div className={css.rowMain}>
-                    <div className={css.titleGroup}>
-                      <h3>{t('settingsCoDriveTitle')}</h3>
-                    </div>
-                    <p className={css.description}>{t('settingsCoDriveDesc')}</p>
+              <div className={css.settingRow} data-avenlo-settings-card="codrive" data-control-inactive={settings.enableControl ? undefined : 'true'}>
+                <details className={css.preferenceDetails} open={settings.enableControl}>
+                  <summary>
+                    <span>{t('settingsControlPreferences')}</span>
                     {!settings.enableControl && (
-                      <p className={css.inactiveHint} data-avenlo-codrive-inactive-hint="">
-                        {t('settingsCoDriveRequiresControl')}
-                      </p>
+                      <span className={css.inactiveHint} data-avenlo-codrive-inactive-hint="">{t('settingsCoDriveRequiresControl')}</span>
                     )}
+                  </summary>
+                  <div className={css.rowHeader}>
+                    <div className={css.rowMain}>
+                      <div className={css.titleGroup}>
+                        <h3>{t('settingsCoDriveTitle')}</h3>
+                      </div>
+                      <p className={css.description}>{t('settingsCoDriveDesc')}</p>
+                    </div>
+                    <div className={css.rowAction}>
+                      <Switch
+                        checked={coDriveChecked}
+                        label={t('settingsCoDriveSwitchLabel')}
+                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                        data-avenlo-codrive-switch=""
+                        onChange={(next) => { void handleUpdateFeatures({ coDriveEnabled: next }) }}
+                      />
+                    </div>
                   </div>
-                  <div className={css.rowAction}>
-                    <Switch
-                      checked={coDriveChecked}
-                      label={t('settingsCoDriveSwitchLabel')}
-                      disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                      data-avenlo-codrive-switch=""
-                      onChange={(next) => { void handleUpdateFeatures({ coDriveEnabled: next }) }}
-                    />
+                  <div className={css.subRow}>
+                    <div className={css.rowMain}>
+                      <h4 className={css.subRowTitle}>{t('settingsSpotlightTitle')}</h4>
+                      <p className={css.description}>{t('settingsSpotlightDesc')}</p>
+                    </div>
+                    <div className={css.rowAction}>
+                      <Switch
+                        checked={spotlightChecked}
+                        label={t('settingsSpotlightSwitchLabel')}
+                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                        data-avenlo-spotlight-switch=""
+                        onChange={(next) => { void handleUpdateFeatures({ spotlightEnabled: next }) }}
+                      />
+                    </div>
                   </div>
-                </div>
-                <div className={css.subRow}>
-                  <div className={css.rowMain}>
-                    <h4 className={css.subRowTitle}>{t('settingsSpotlightTitle')}</h4>
-                    <p className={css.description}>{t('settingsSpotlightDesc')}</p>
-                  </div>
-                  <div className={css.rowAction}>
-                    <Switch
-                      checked={spotlightChecked}
-                      label={t('settingsSpotlightSwitchLabel')}
-                      disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                      data-avenlo-spotlight-switch=""
-                      onChange={(next) => { void handleUpdateFeatures({ spotlightEnabled: next }) }}
-                    />
-                  </div>
-                </div>
+                </details>
               </div>
 
               <div className={css.settingRow} data-avenlo-settings-card="grounding">
-                <div className={css.rowMain}>
-                  <div className={css.titleGroup}>
-                    <h3>{t('settingsGroundingTitle')}</h3>
-                    <span
-                      className={css.statusMeta}
-                      data-tone={groundingEndpointDraft.trim().length > 0 ? 'success' : 'neutral'}
-                    >
-                      <span className={css.statusDot} aria-hidden="true" />
-                      <span>
-                        {groundingEndpointDraft.trim().length > 0
-                          ? t('settingsGroundingConfigured')
-                          : t('settingsGroundingUnconfigured')}
-                      </span>
+                <details className={css.preferenceDetails}>
+                  <summary>
+                    <span>{t('settingsGroundingTitle')}</span>
+                    <span className={css.statusMeta}>
+                      {t(groundingDraft !== null ? 'settingsGroundingDraft' : hasGroundingService ? 'settingsGroundingConfigured' : 'settingsGroundingUnconfigured')}
                     </span>
-                  </div>
+                  </summary>
                   <p className={css.description}>{t('settingsGroundingDesc')}</p>
-                  <details
-                    className={css.safetyDetails}
-                    open={groundingOpen}
-                    onToggle={(event) => { setGroundingOpen(event.currentTarget.open) }}
-                  >
-                    <summary>{t('settingsGroundingDisclosureSummary')}</summary>
-                    <div className={css.fieldGrid}>
-                      <label className={css.field}>
-                        <span className={css.fieldLabel}>{t('settingsGroundingEndpointLabel')}</span>
-                        <Input
-                          type="url"
-                          value={groundingEndpointDraft}
-                          placeholder={t('settingsGroundingEndpointPlaceholder')}
-                          disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                          data-avenlo-grounding-endpoint=""
-                          onChange={(e) => { setGroundingEndpointDraft(e.target.value) }}
-                        />
-                      </label>
-                      <label className={css.field}>
-                        <span className={css.fieldLabel}>{t('settingsGroundingModelLabel')}</span>
-                        <Input
-                          type="text"
-                          value={groundingModelDraft}
-                          placeholder={t('settingsGroundingModelPlaceholder')}
-                          disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                          data-avenlo-grounding-model=""
-                          onChange={(e) => { setGroundingModelDraft(e.target.value) }}
-                        />
-                      </label>
-                    </div>
-                    <div className={css.fieldActions}>
-                      <Button
-                        variant="outline"
-                        size="sm"
+                  <div className={css.fieldGrid}>
+                    <label className={css.field}>
+                      <span className={css.fieldLabel}>{t('settingsGroundingEndpointLabel')}</span>
+                      <Input
+                        type="url"
+                        value={groundingEndpointDraft}
+                        placeholder={t('settingsGroundingEndpointPlaceholder')}
                         disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
-                        data-avenlo-grounding-save=""
-                        onClick={() => {
-                          void handleUpdateFeatures({
-                            groundingEndpoint: groundingEndpointDraft.trim(),
-                            groundingModel: groundingModelDraft.trim(),
-                          })
+                        data-avenlo-grounding-endpoint=""
+                        onChange={(e) => {
+                          setFeatureSavedDone(false)
+                          setGroundingDraft({ endpoint: e.target.value, model: groundingModelDraft })
                         }}
-                      >
-                        {t('settingsGroundingSaveButton')}
-                      </Button>
-                      {featureSavedDone && (
-                        <span role="status" className={css.notice}>{t('settingsGroundingSavedNotice')}</span>
-                      )}
-                    </div>
-                  </details>
-                </div>
+                      />
+                    </label>
+                    <label className={css.field}>
+                      <span className={css.fieldLabel}>{t('settingsGroundingModelLabel')}</span>
+                      <Input
+                        type="text"
+                        value={groundingModelDraft}
+                        placeholder={t('settingsGroundingModelPlaceholder')}
+                        disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                        data-avenlo-grounding-model=""
+                        onChange={(e) => {
+                          setFeatureSavedDone(false)
+                          setGroundingDraft({ endpoint: groundingEndpointDraft, model: e.target.value })
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className={css.fieldActions}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={loading || pendingOp !== null || setFeatureSettings === undefined}
+                      data-avenlo-grounding-save=""
+                      onClick={() => {
+                        void handleUpdateFeatures({
+                          groundingEndpoint: groundingEndpointDraft.trim(),
+                          groundingModel: groundingModelDraft.trim(),
+                        })
+                      }}
+                    >
+                      {t('settingsGroundingSaveButton')}
+                    </Button>
+                    {featureSavedDone && (
+                      <span role="status" className={css.notice}>{t('settingsGroundingSavedNotice')}</span>
+                    )}
+                  </div>
+                </details>
               </div>
             </>
           )}
-
-          <div className={css.settingRowInline} data-avenlo-settings-card="overview">
-            <div className={css.rowMain}>
-              <div className={css.titleGroup}>
-                <h3>{t('settingsOverviewTitle')}</h3>
-              </div>
-              <p className={css.description}>
-                {hasAnyActiveGrant ? (
-                  <span className={css.grantSummary}>
-                    <span data-avenlo-active-observe-count={String(settings.activeObserveSessions)}>
-                      {t('settingsActiveObserveSummary', { count: settings.activeObserveSessions })}
-                    </span>
-                    <span aria-hidden="true"> · </span>
-                    <span data-avenlo-active-control-count={String(settings.activeControlSessions)}>
-                      {t('settingsActiveControlSummary', { count: settings.activeControlSessions })}
-                    </span>
-                  </span>
-                ) : (
-                  <>
-                    <span className={css.grantSummary}>{t('settingsOverviewNone')}</span>
-                    <span hidden data-avenlo-active-observe-count="0" />
-                    <span hidden data-avenlo-active-control-count="0" />
-                  </>
-                )}
-              </p>
-              {revokeDone && (
-                <p role="status" className={css.notice}>{t('settingsRevokeAllDone')}</p>
-              )}
-            </div>
-            <div className={css.rowAction}>
-              <Button
-                variant="outline"
-                size="sm"
-                className={css.revokeBtn ?? ''}
-                disabled={loading || pendingOp !== null || !hasAnyActiveGrant}
-                data-avenlo-revoke-all-btn=""
-                onClick={() => { void handleRevokeAll() }}
-              >
-                {pendingOp === 'revoke' ? t('settingsRevokeAllPending') : t('settingsRevokeAllButton')}
-              </Button>
-            </div>
-          </div>
         </div>
+      )}
+      {settings !== null && !loadFailed && listDesktopSkills !== undefined && (
+        <ObservationSkillsPanel
+          t={t}
+          listDesktopSkills={listDesktopSkills}
+          {...pickDefined({
+            getDesktopSkill,
+            deleteDesktopSkill,
+            subscribeReset,
+          })}
+        />
       )}
       {r2Preview !== null && (
         <Modal

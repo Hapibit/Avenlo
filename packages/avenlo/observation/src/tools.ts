@@ -1,30 +1,34 @@
 /** Model-facing observation and split-consent tools registered exclusively on live root Agent scopes. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-computer-use'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { sanitizeUiQuery } from './backend.ts'
 import { CDP_BROWSER_TOOL_NAMES } from './browser-lane.ts'
+import { resolveOcrSourceGeometry } from './capture-geometry-utils.ts'
 import { assertLiveRootAgent, classifyObservationRisk, normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
+import type { InFlightControlRedirector } from './in-flight-redirect.ts'
+import { pickDefined } from './internal-utils.ts'
 import { routeL1OrFallback } from './l1-connectors.ts'
 import { DesktopSkillStore, sanitizeAndParameterizeRecipe } from './skill-store.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import {
-  applyLocalOcrAndFusion,
-  buildCompactUiTreePayload,
-  dedupAndPersistScreenshot,
-  isExtendedBackend,
-  isModelImageCapable,
-  ObservationCaptureStore,
-  ocrLineToUiElement,
-  processZoomMedia,
-  resolveScreenshotCaptureConfig,
-  resolveZoomSourceCoords,
-  runWithAbortSignal,
-  scopeScreenInspection,
+  applyLocalOcrAndFusion, attachBackgroundObserveOcr, buildCompactUiTreePayload, dedupAndPersistScreenshot,
+  isExtendedBackend, isModelImageCapable, OBSERVE_IMAGE_CAPABLE_OCR_BUDGET_MS, ObservationCaptureStore,
+  processZoomMedia, resolveScreenshotCaptureConfig, resolveZoomSourceCoords, runWithAbortSignal,
+  scopeScreenInspection, type CachedUiTreeEntry,
 } from './tools-capture.ts'
-import { executeControlActionFlow } from './tools-control.ts'
+import { isSkydiveTurn, registerToolBatch } from './skydive-policy.ts'
+import { extractSkydiveAnchors, type SkydiveAnchorHint } from './skydive-anchors.ts'
+import { buildAnnotationCoDriveEvent } from './skydive-annotations.ts'
+import { recordInspectionSecurityGuards, resolveSecurityWindowIdentity, scheduleBackgroundSecurityUiScan } from './skydive-security.ts'
+import { attachFusedScreenshotMeta, captureFusedPostActionScreenshot, resolveFusedScreenshotMode, type FusedScreenshotMode } from './skydive-fast-act.ts'
+import type { ActionEnvelopeSource } from './skydive-fast-input.ts'
+import type { SkydiveThreePlaneRuntime } from './skydive-three-plane.ts'
+import { executeControlActionFlow, inferRawTargetLabel } from './tools-control.ts'
+import { ObservationExtensionHub } from './tools-extensions.ts'
 import {
   buildObservationToolDefinitions,
   isReadOnlyL1Operation,
@@ -52,33 +56,28 @@ import {
   UNTRUSTED_UI_WARNING,
 } from './types.ts'
 import type {
-  BrowserLaneProvider,
   BrowserLaneRequest,
   BrowserLaneResult,
   CaptureGeometry,
   CoDriveEvent,
   DesktopSkillRecipe,
   DesktopSkillReplayResult,
-  DesktopSkillStoreLike,
   L1ConnectorAction,
-  L1ConnectorProvider,
   L1ConnectorResult,
   ObservationBackend,
   ObservationControlReceipt,
-  ObservationExtensionRegistry,
   ObservationSnapshot,
-  OcrProvider,
-  PlatformBackendFactory,
+  ResolvedFastControlSettings,
   ScreenInspectionRequest,
   UiElementNode,
-  VisionGrounderProvider,
 } from './types.ts'
-import { assertSignalNotAborted } from './ui-tree-utils.ts'
+import { assertSignalNotAborted, reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 
 export {
   DEFAULT_VERIFY_STATE_TIMEOUT_MS,
   DIRTY_RECT_HASH_TIMEOUT_MS,
   OBSERVATION_TOOL_KEYWORDS,
+  ObservationExtensionHub,
   parseObservationAction,
   POST_ACTION_MAD_CHANGE_THRESHOLD,
 }
@@ -91,148 +90,13 @@ export type {
   ZoomScreenResult,
 }
 
-/** Read-only view and extension registration hub implementing {@link ObservationExtensionRegistry}. */
-export class ObservationExtensionHub implements ObservationExtensionRegistry {
-  private ocrProvider: OcrProvider | undefined
-  private browserLaneProvider: BrowserLaneProvider | undefined
-  private visionGrounderProvider: VisionGrounderProvider | undefined
-  private readonly l1Connectors: L1ConnectorProvider[] = []
-  private readonly platformAdapters = new Map<NodeJS.Platform, PlatformBackendFactory>()
-  private skillStore: DesktopSkillStoreLike | undefined
-
-  /**
-   * Register the active OCR provider and return an idempotent disposer.
-   * @param provider - RAM-only dual-layer OCR provider.
-   * @returns Idempotent disposer clearing the provider if still current.
-   */
-  registerOcrProvider(provider: OcrProvider): () => void {
-    this.ocrProvider = provider
-    return () => {
-      if (this.ocrProvider === provider) this.ocrProvider = undefined
-    }
-  }
-
-  /**
-   * Register the active CDP browser lane provider and return an idempotent disposer.
-   * @param provider - CDP browser automation provider.
-   * @returns Idempotent disposer clearing the provider if still current.
-   */
-  registerBrowserLane(provider: BrowserLaneProvider): () => void {
-    this.browserLaneProvider = provider
-    return () => {
-      if (this.browserLaneProvider === provider) this.browserLaneProvider = undefined
-    }
-  }
-
-  /**
-   * Register the active Vision Grounder sidecar provider and return an idempotent disposer.
-   * @param provider - Visual grounding provider.
-   * @returns Idempotent disposer clearing the provider if still current.
-   */
-  registerVisionGrounder(provider: VisionGrounderProvider): () => void {
-    this.visionGrounderProvider = provider
-    return () => {
-      if (this.visionGrounderProvider === provider) this.visionGrounderProvider = undefined
-    }
-  }
-
-  /**
-   * Append an L1 structured connector (`wincom` / `win11_mcp`) and return an idempotent disposer.
-   * @param connector - Structured connector implementation.
-   * @returns Idempotent disposer removing `connector` from the active list.
-   */
-  registerL1Connector(connector: L1ConnectorProvider): () => void {
-    if (!this.l1Connectors.includes(connector)) {
-      this.l1Connectors.push(connector)
-    }
-    return () => {
-      const idx = this.l1Connectors.indexOf(connector)
-      if (idx >= 0) this.l1Connectors.splice(idx, 1)
-    }
-  }
-
-  /**
-   * Register a platform-specific observation backend factory and return an idempotent disposer.
-   * @param platform - Target Node platform identifier.
-   * @param factory - Backend factory for `platform`.
-   * @returns Idempotent disposer removing `factory` if still active.
-   */
-  registerPlatformAdapter(platform: NodeJS.Platform, factory: PlatformBackendFactory): () => void {
-    this.platformAdapters.set(platform, factory)
-    return () => {
-      if (this.platformAdapters.get(platform) === factory) {
-        this.platformAdapters.delete(platform)
-      }
-    }
-  }
-
-  /**
-   * Register the desktop skill recipe store and return an idempotent disposer.
-   * @param store - Skill store instance.
-   * @returns Idempotent disposer clearing `store` if still active.
-   */
-  registerSkillStore(store: DesktopSkillStoreLike): () => void {
-    this.skillStore = store
-    return () => {
-      if (this.skillStore === store) this.skillStore = undefined
-    }
-  }
-
-  /**
-   * Return the mounted OCR provider, if any.
-   * @returns Active {@link OcrProvider} or `undefined`.
-   */
-  getOcrProvider(): OcrProvider | undefined {
-    return this.ocrProvider
-  }
-
-  /**
-   * Return the mounted CDP browser lane provider, if any.
-   * @returns Active {@link BrowserLaneProvider} or `undefined`.
-   */
-  getBrowserLane(): BrowserLaneProvider | undefined {
-    return this.browserLaneProvider
-  }
-
-  /**
-   * Return the mounted Vision Grounder provider, if any.
-   * @returns Active {@link VisionGrounderProvider} or `undefined`.
-   */
-  getVisionGrounder(): VisionGrounderProvider | undefined {
-    return this.visionGrounderProvider
-  }
-
-  /**
-   * Return all mounted L1 structured connectors.
-   * @returns Read-only array of {@link L1ConnectorProvider} instances.
-   */
-  getL1Connectors(): readonly L1ConnectorProvider[] {
-    return this.l1Connectors
-  }
-
-  /**
-   * Look up a registered platform backend factory by Node platform identifier.
-   * @param platform - Target Node platform.
-   * @returns Registered {@link PlatformBackendFactory} or `undefined`.
-   */
-  getPlatformAdapter(platform: NodeJS.Platform): PlatformBackendFactory | undefined {
-    return this.platformAdapters.get(platform)
-  }
-
-  /**
-   * Return the mounted desktop skill store, if any.
-   * @returns Active {@link DesktopSkillStoreLike} or `undefined`.
-   */
-  getSkillStore(): DesktopSkillStoreLike | undefined {
-    return this.skillStore
-  }
-}
-
 /** Coordinates consent checks, backend calls, `CaptureGeometry` caching, PNG attachment persistence, and `pluginState` updates. */
 export class ObservationController {
   private readonly captureStore = new ObservationCaptureStore()
   private readonly guardStore = new ObservationGuardStore()
   private coDrivePublisher: ((event: CoDriveEvent) => void) | undefined
+  private redirector: InFlightControlRedirector | undefined
+  private threePlane: SkydiveThreePlaneRuntime | undefined
 
   /**
    * Construct an observation controller.
@@ -241,6 +105,9 @@ export class ObservationController {
    * @param states - Session-scoped `pluginState` registry.
    * @param resolveBackend - Resolver returning the active {@link ObservationBackend}.
    * @param extensions - Optional extension registry hub for OCR, CDP browser, grounder, L1, and skills.
+   * @param resolveFastControl - Optional resolver returning persisted fast-control & kill-switch preferences.
+   * @param redirector - Optional per-session soft mid-task redirector for in-flight desktop control actions.
+   * @param taskGate - Revalidate task ownership and await physical takeover readiness during Skydive dispatch.
    */
   constructor(
     private readonly ctx: Context,
@@ -248,28 +115,24 @@ export class ObservationController {
     private readonly states: ObservationStateRegistry,
     private readonly resolveBackend: () => ObservationBackend,
     private readonly extensions?: ObservationExtensionHub,
-  ) {}
-
-  /**
-   * Register a CoDrive event publisher (wired to `ObservationUiRemote.publishCoDriveState`).
-   * @param publisher - CoDrive event sink or `undefined` to clear.
-   */
-  setCoDrivePublisher(publisher: ((event: CoDriveEvent) => void) | undefined): void {
-    this.coDrivePublisher = publisher
+    private readonly resolveFastControl?: () => ResolvedFastControlSettings,
+    redirector?: InFlightControlRedirector,
+    private readonly taskGate?: {
+      readonly isHeld: (sessionId: SessionId) => boolean
+      readonly waitCoDriveReady: (sessionId: SessionId, signal: AbortSignal) => Promise<void>
+    },
+  ) {
+    this.redirector = redirector
   }
 
-  /**
-   * Return registered extension hub if mounted.
-   * @returns Mounted {@link ObservationExtensionHub} or `undefined`.
-   */
-  getExtensions(): ObservationExtensionHub | undefined {
-    return this.extensions
-  }
+  setCoDrivePublisher(publisher: ((event: CoDriveEvent) => void) | undefined): void { this.coDrivePublisher = publisher }
 
-  /**
-   * Return whether the active backend exposes `zoomRegion` (used to register `avenlo_observe_zoom`).
-   * @returns `true` when zoom inspection is supported by the active backend.
-   */
+  setRedirector(redirector: InFlightControlRedirector | undefined): void { this.redirector = redirector }
+
+  setThreePlane(threePlane: SkydiveThreePlaneRuntime | undefined): void { this.threePlane = threePlane }
+
+  getExtensions(): ObservationExtensionHub | undefined { return this.extensions }
+
   supportsZoom(): boolean {
     const backend = this.resolveBackend()
     return isExtendedBackend(backend) && backend.supportsZoom === true && backend.zoomRegion !== undefined
@@ -281,9 +144,30 @@ export class ObservationController {
    * @param rawTarget - Optional target window/screen selector (defaults to `'screen'`).
    * @returns Cached capture geometry or `undefined`.
    */
+  getCaptureStore(): ObservationCaptureStore { return this.captureStore }
+
+  getGuardStore(): ObservationGuardStore { return this.guardStore }
+
   getSessionGeometry(sessionId: SessionId, rawTarget?: string): CaptureGeometry | undefined {
     const key = normalizeObservationTarget(rawTarget).key
     return this.captureStore.getGeometry(sessionId, key)
+  }
+
+  getSkydiveAnchors(sessionId: SessionId, rawTarget: string, geometry: CaptureGeometry): readonly SkydiveAnchorHint[] {
+    const targetKey = normalizeObservationTarget(rawTarget).key
+    const cachedUi = this.captureStore.getUiTree(sessionId)
+    const lastShot = this.captureStore.getLastScreenshot(sessionId)
+    const uiElements = cachedUi?.targetKey === targetKey ? cachedUi.elementsById.values() : undefined
+    const ocrLines = lastShot?.targetKey === targetKey ? lastShot.localOcr?.lines : undefined
+    return extractSkydiveAnchors({ geometry, ...(uiElements ? { uiElements } : {}), ...(ocrLines ? { ocrLines } : {}) })
+  }
+
+  publishVisualAnnotation(agent: Agent, args: Readonly<Record<string, unknown>>): Record<string, unknown> {
+    const target = typeof args.target === 'string' && args.target.trim().length > 0 ? args.target.trim() : 'screen'
+    const geometry = this.getSessionGeometry(agent.session.id, target)
+    const built = buildAnnotationCoDriveEvent({ sessionId: agent.session.id, args, ...(geometry ? { geometry } : {}) })
+    this.coDrivePublisher?.(built.event)
+    return { performed: 'annotate', dryRun: true, target, point: built.point, annotation: built.annotation }
   }
 
   /**
@@ -381,6 +265,34 @@ export class ObservationController {
     return this.resolveBackend().performAction !== undefined
   }
 
+  private sessionAbortSignal(sessionId: SessionId, signal: AbortSignal, includeControl = false): AbortSignal {
+    const combined = includeControl
+      ? AbortSignal.any([this.consent.getSessionSignal(sessionId), this.consent.getControlSignal(sessionId), signal])
+      : AbortSignal.any([this.consent.getSessionSignal(sessionId), signal])
+    assertSignalNotAborted(combined)
+    return combined
+  }
+
+  private async authorizeObserveFlow(
+    agent: Agent,
+    rawTarget: string | undefined,
+    signal: AbortSignal,
+    revokedMessage: string,
+  ) {
+    assertLiveRootAgent(this.ctx, agent)
+    const sessionId = agent.session.id
+    const combinedSignal = this.sessionAbortSignal(sessionId, signal)
+    const expectedGeneration = this.states.generation(sessionId)
+    const target = await this.consent.authorize(agent, 'observe', rawTarget, combinedSignal)
+    assertSignalNotAborted(combinedSignal)
+    if (this.states.generation(sessionId) !== expectedGeneration) {
+      throw new ObservationError('OBSERVE_DENIED', revokedMessage)
+    }
+    assertLiveRootAgent(this.ctx, agent)
+    const releaseLease = this.consent.beginActiveLease(sessionId, 'observe', target.label)
+    return { sessionId, combinedSignal, expectedGeneration, target, releaseLease }
+  }
+
   /**
    * Request Tier 1 `observe` consent, list visible windows, and update `avenlo-observation` `pluginState`.
    * @param agent - Live root Agent.
@@ -388,18 +300,12 @@ export class ObservationController {
    * @returns Written bounded snapshot.
    */
   async observeWindows(agent: Agent, signal: AbortSignal): Promise<ObservationSnapshot> {
-    assertLiveRootAgent(this.ctx, agent)
-    const sessionId = agent.session.id
-    const combinedSignal = AbortSignal.any([this.consent.getSessionSignal(sessionId), signal])
-    assertSignalNotAborted(combinedSignal)
-    const expectedGeneration = this.states.generation(sessionId)
-    const target = await this.consent.authorize(agent, 'observe', 'screen', combinedSignal)
-    assertSignalNotAborted(combinedSignal)
-    if (this.states.generation(sessionId) !== expectedGeneration) {
-      throw new ObservationError('OBSERVE_DENIED', 'observation: 会话观察授权已在确认期间撤销或清空，已拦截窗口读取')
-    }
-    assertLiveRootAgent(this.ctx, agent)
-    const releaseLease = this.consent.beginActiveLease(sessionId, 'observe', target.label)
+    const { sessionId, combinedSignal, expectedGeneration, target, releaseLease } = await this.authorizeObserveFlow(
+      agent,
+      'screen',
+      signal,
+      'observation: 会话观察授权已在确认期间撤销或清空，已拦截窗口读取',
+    )
     try {
       const windows = await runWithAbortSignal(
         combinedSignal,
@@ -421,7 +327,7 @@ export class ObservationController {
           observedAt: new Date().toISOString(),
           target: target.label,
           windowCount: windows.length,
-          ...(activeWindow === undefined ? {} : { activeWindow }),
+          ...pickDefined({ activeWindow }),
         },
         expectedGeneration,
       )
@@ -459,21 +365,15 @@ export class ObservationController {
     detail?: ScreenshotDetail,
     uiQuery?: string,
     annotateSom?: boolean,
-    options?: { readonly persistScreenshot?: boolean },
+    options?: { readonly persistScreenshot?: boolean; readonly requireReference?: boolean },
   ): Promise<ObserveScreenResult> {
-    assertLiveRootAgent(this.ctx, agent)
     const normalizedUiQuery = sanitizeUiQuery(uiQuery)
-    const sessionId = agent.session.id
-    const combinedSignal = AbortSignal.any([this.consent.getSessionSignal(sessionId), signal])
-    assertSignalNotAborted(combinedSignal)
-    const expectedGeneration = this.states.generation(sessionId)
-    const target = await this.consent.authorize(agent, 'observe', rawTarget, combinedSignal)
-    assertSignalNotAborted(combinedSignal)
-    if (this.states.generation(sessionId) !== expectedGeneration) {
-      throw new ObservationError('OBSERVE_DENIED', 'observation: 会话观察授权已在确认期间撤销或清空，已拦截界面读取')
-    }
-    assertLiveRootAgent(this.ctx, agent)
-    const releaseLease = this.consent.beginActiveLease(sessionId, 'observe', target.label)
+    const { sessionId, combinedSignal, expectedGeneration, target, releaseLease } = await this.authorizeObserveFlow(
+      agent,
+      rawTarget,
+      signal,
+      'observation: 会话观察授权已在确认期间撤销或清空，已拦截界面读取',
+    )
     try {
       const imageCapable = includeScreenshot === false
         ? false
@@ -491,11 +391,13 @@ export class ObservationController {
       )
       const inspectionRequest: ScreenInspectionRequest = {
         target: target.label,
-        ...(requestScreenshot === undefined ? {} : { includeScreenshot: requestScreenshot }),
-        ...(includeUiTree === undefined ? {} : { includeUiTree }),
-        ...(maxDimension === undefined ? {} : { maxDimension }),
-        ...(normalizedUiQuery === undefined ? {} : { uiQuery: normalizedUiQuery }),
-        ...(shouldRequestSom ? { annotateSom: true } : {}),
+        ...pickDefined({
+          includeScreenshot: requestScreenshot,
+          includeUiTree,
+          maxDimension,
+          uiQuery: normalizedUiQuery,
+          annotateSom: shouldRequestSom ? true : undefined,
+        }),
       }
       const inspection = await runWithAbortSignal(
         combinedSignal,
@@ -512,66 +414,67 @@ export class ObservationController {
         inspection,
       })
       const priorCachedUiTree = this.captureStore.getUiTree(sessionId)
+      const previous = this.captureStore.matchScreenshot(sessionId, target.key, inspection.screenshotPng)
       const fused = await applyLocalOcrAndFusion({
-        imageCapable,
-        targetLabel: target.label,
-        includeUiTree,
-        inspection,
-        scopedActiveWindow: scoped.scopedActiveWindow,
-        scopedUiTree: scoped.scopedUiTree,
-        ocrProvider,
-        grounderProvider,
-        signal: combinedSignal,
+        priorOcr: previous?.localOcr, imageCapable, targetLabel: target.label, includeUiTree, inspection,
+        scopedActiveWindow: scoped.scopedActiveWindow, scopedUiTree: scoped.scopedUiTree, ocrProvider,
+        grounderProvider, signal: combinedSignal, logger: this.ctx.logger,
+        ...(imageCapable ? { ocrBudgetMs: OBSERVE_IMAGE_CAPABLE_OCR_BUDGET_MS } : {}),
       })
 
       const scopedUiTree = fused.scopedUiTree
-      const r2CandidateElements: UiElementNode[] = []
-      if (!scoped.targetMismatch && scoped.sanitizedTree !== undefined) {
-        r2CandidateElements.push(...scoped.sanitizedTree.elements)
-      }
+      let storedEntry: CachedUiTreeEntry | undefined
       if (scopedUiTree !== undefined) {
-        r2CandidateElements.push(...scopedUiTree.elements)
-      }
-      if (fused.ocrLines !== undefined && fused.ocrLines.length > 0) {
-        for (const line of fused.ocrLines) {
-          r2CandidateElements.push(ocrLineToUiElement(line))
-        }
-      }
-      const uiTreeMeta = !scoped.targetMismatch ? (scopedUiTree ?? scoped.sanitizedTree) : undefined
-      this.guardStore.recordSessionR2SemanticGuards({
-        sessionId,
-        targetKey: target.key,
-        targetLabel: target.label,
-        elements: r2CandidateElements,
-        ...(scoped.scopedActiveWindow === undefined ? {} : { fallbackWindow: scoped.scopedActiveWindow }),
-        ...(uiTreeMeta === undefined ? {} : { uiTreeMeta }),
-        ...(inspection.captureGeometry === undefined ? {} : { lastScreenshotGeometry: inspection.captureGeometry }),
-        mergeExisting: normalizedUiQuery !== undefined || scopedUiTree === undefined,
-      })
-
-      if (scopedUiTree !== undefined) {
-        const storedEntry = this.captureStore.setSessionUiTree(
+        storedEntry = this.captureStore.setSessionUiTree(
           sessionId,
           target.key,
           target.label,
           scopedUiTree,
           scoped.scopedActiveWindow,
-          {
-            ...(normalizedUiQuery === undefined ? {} : { uiQuery: normalizedUiQuery }),
-            ...(inspection.captureGeometry === undefined ? {} : { lastScreenshotGeometry: inspection.captureGeometry }),
-            ...(fused.ocrFullText === undefined ? {} : { lastOcrText: fused.ocrFullText }),
-          },
+          pickDefined({
+            uiQuery: normalizedUiQuery,
+            lastScreenshotGeometry: inspection.captureGeometry,
+            lastOcrText: fused.ocrFullText,
+          }),
         )
-        if (storedEntry !== undefined) {
-          this.guardStore.recordSessionPasswordGuards(sessionId, storedEntry)
-        }
       } else {
         this.captureStore.invalidateTreeOnScreenMismatch(sessionId, target.key, scoped.scopedActiveWindow)
       }
+      const activeWindowId = resolveSecurityWindowIdentity({
+        captureStore: this.captureStore,
+        states: this.states,
+        sessionId,
+        targetKey: target.key,
+        targetLabel: target.label,
+        ...pickDefined({
+          observedWindow: scoped.scopedActiveWindow,
+          uiTreeMeta: scoped.sanitizedTree,
+        }),
+      })
+      recordInspectionSecurityGuards({
+        guardStore: this.guardStore,
+        sessionId,
+        targetKey: target.key,
+        targetLabel: target.label,
+        activeWindowId,
+        ...pickDefined({
+          sanitizedTree: scoped.sanitizedTree,
+          scopedUiTree,
+          storedEntry,
+          ocrLines: fused.securityOcrLines ?? fused.ocrLines,
+          activeWindow: scoped.scopedActiveWindow,
+          captureGeometry: resolveOcrSourceGeometry(fused.localOcr, inspection.captureGeometry),
+        }),
+        targetMismatch: scoped.targetMismatch,
+        hasUiQuery: normalizedUiQuery !== undefined,
+      })
 
       const somAnnotatedActive = shouldRequestSom && inspection.somAnnotated === true
       const persistScreenshot = options?.persistScreenshot !== false
       const mediaOutcome = await dedupAndPersistScreenshot({
+        previous,
+        requireReference: options?.requireReference === true,
+        localOcr: fused.localOcr,
         ctx: this.ctx,
         states: this.states,
         captureStore: this.captureStore,
@@ -581,12 +484,37 @@ export class ObservationController {
         includeScreenshot,
         imageCapable,
         persistScreenshot,
+        compressLargePng: detail !== 'high',
         somAnnotatedActive,
         inspection,
         signal: combinedSignal,
       })
       assertSignalNotAborted(combinedSignal)
       assertLiveRootAgent(this.ctx, agent)
+      attachBackgroundObserveOcr({
+        pendingOcrPromise: fused.pendingOcrPromise, captureStore: this.captureStore, states: this.states,
+        sessionId, targetKey: target.key, expectedGeneration, signal: combinedSignal, logger: this.ctx.logger,
+        ...pickDefined({ baseGeometry: inspection.captureGeometry, displayedGeometry: mediaOutcome.activeGeometry }),
+        onLateOcr: (late) => {
+          recordInspectionSecurityGuards({
+            guardStore: this.guardStore, sessionId, targetKey: target.key, targetLabel: target.label, activeWindowId,
+            preserveSecurityCoverage: true, targetMismatch: scoped.targetMismatch, hasUiQuery: normalizedUiQuery !== undefined,
+            ...pickDefined({
+              sanitizedTree: scoped.sanitizedTree, scopedUiTree, storedEntry, ocrLines: late.lines,
+              activeWindow: scoped.scopedActiveWindow, captureGeometry: mediaOutcome.activeGeometry,
+            }),
+          })
+        },
+      })
+      if (isSkydiveTurn(agent) && includeUiTree === false && imageCapable && !scoped.targetMismatch) {
+        scheduleBackgroundSecurityUiScan({
+          backend: this.resolveBackend(), captureStore: this.captureStore, guardStore: this.guardStore, states: this.states,
+          sessionId, targetLabel: target.label, signal: this.consent.getSessionSignal(sessionId), logger: this.ctx.logger,
+          onScanned: () => { this.threePlane?.capabilities.prepare(sessionId, { targetLabel: target.label }) },
+        })
+      } else if (isSkydiveTurn(agent) && scopedUiTree !== undefined && !scoped.targetMismatch) {
+        this.threePlane?.capabilities.prepare(sessionId, { targetLabel: target.label })
+      }
 
       const persistedAttachmentId = mediaOutcome.screenshotRef?.attachmentId ?? mediaOutcome.reusedAttachmentId
       const persisted = this.states.write(
@@ -594,18 +522,22 @@ export class ObservationController {
         {
           observedAt: new Date().toISOString(),
           target: target.label,
-          ...(scoped.scopedWindows === undefined ? {} : { windowCount: scoped.scopedWindows.length }),
-          ...(scoped.scopedActiveWindow === undefined ? {} : { activeWindow: scoped.scopedActiveWindow }),
-          ...(persistedAttachmentId === undefined ? {} : { screenshotAttachmentId: persistedAttachmentId }),
+          ...pickDefined({
+            windowCount: scoped.scopedWindows?.length,
+            activeWindow: scoped.scopedActiveWindow,
+            screenshotAttachmentId: persistedAttachmentId,
+          }),
         },
         expectedGeneration,
       )
       const snapshot: ObservationSnapshot = {
         ...persisted,
-        ...(scoped.scopedWindows === undefined ? {} : { windows: scoped.scopedWindows }),
-        ...(scoped.scopedElementsSummary === undefined ? {} : { elementsSummary: scoped.scopedElementsSummary }),
-        ...(mediaOutcome.screenshotOmittedReason === undefined ? {} : { screenshotOmittedReason: mediaOutcome.screenshotOmittedReason }),
-        ...(fused.capabilityNotice === undefined ? {} : { capabilityNotice: fused.capabilityNotice }),
+        ...pickDefined({
+          windows: scoped.scopedWindows,
+          elementsSummary: scoped.scopedElementsSummary,
+          screenshotOmittedReason: mediaOutcome.screenshotOmittedReason,
+          capabilityNotice: fused.capabilityNotice,
+        }),
       }
       const somAnnotated = somAnnotatedActive
         && (mediaOutcome.screenshotRef !== undefined || mediaOutcome.screenshotUnchanged)
@@ -617,15 +549,16 @@ export class ObservationController {
 
       return {
         snapshot,
-        ...(mediaOutcome.screenshotRef === undefined ? {} : { screenshotRef: mediaOutcome.screenshotRef }),
-        ...(mediaOutcome.screenshotUnchanged && mediaOutcome.reusedAttachmentId !== undefined
-          ? { screenshotUnchanged: true, screenshotAttachmentId: mediaOutcome.reusedAttachmentId }
-          : {}),
-        ...(modelUiTree === undefined ? {} : { uiTree: modelUiTree }),
-        ...(mediaOutcome.activeGeometry === undefined ? {} : { captureGeometry: mediaOutcome.activeGeometry }),
-        ...(somAnnotated ? { somAnnotated: true } : {}),
-        ...(fused.ocrLines === undefined ? {} : { ocrLines: fused.ocrLines }),
-        ...(fused.capabilityNotice === undefined ? {} : { capabilityNotice: fused.capabilityNotice }),
+        ...pickDefined({
+          screenshotRef: mediaOutcome.screenshotRef,
+          screenshotUnchanged: mediaOutcome.screenshotUnchanged && mediaOutcome.reusedAttachmentId !== undefined ? true : undefined,
+          screenshotAttachmentId: mediaOutcome.screenshotUnchanged ? mediaOutcome.reusedAttachmentId : undefined,
+          uiTree: modelUiTree,
+          captureGeometry: mediaOutcome.activeGeometry,
+          somAnnotated: somAnnotated ? true : undefined,
+          ocrLines: fused.ocrLines,
+          capabilityNotice: fused.capabilityNotice,
+        }),
         untrustedUiWarning: UNTRUSTED_UI_WARNING,
       }
     } finally {
@@ -678,48 +611,30 @@ export class ObservationController {
     },
     signal: AbortSignal,
   ): Promise<ZoomScreenResult> {
-    assertLiveRootAgent(this.ctx, agent)
-    const sessionId = agent.session.id
-    const combinedSignal = AbortSignal.any([this.consent.getSessionSignal(sessionId), signal])
-    assertSignalNotAborted(combinedSignal)
-    const expectedGeneration = this.states.generation(sessionId)
-    const target = await this.consent.authorize(agent, 'observe', input.target, combinedSignal)
-    assertSignalNotAborted(combinedSignal)
-    if (this.states.generation(sessionId) !== expectedGeneration) {
-      throw new ObservationError('OBSERVE_DENIED', 'observation: 会话观察授权已在确认期间撤销或清空，已拦截局部放大')
-    }
-    const backend = this.resolveBackend()
-    if (!isExtendedBackend(backend) || backend.zoomRegion === undefined) {
-      throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不支持 zoom 局部放大采集')
-    }
-    const zoomBackend = backend
-    const releaseLease = this.consent.beginActiveLease(sessionId, 'observe', target.label)
+    const { sessionId, combinedSignal, expectedGeneration, target, releaseLease } = await this.authorizeObserveFlow(
+      agent,
+      input.target,
+      signal,
+      'observation: 会话观察授权已在确认期间撤销或清空，已拦截局部放大',
+    )
     try {
-      const cachedHandle = this.captureStore.getUiTree(sessionId)?.windowHandle
+      const backend = this.resolveBackend()
+      const zoom = isExtendedBackend(backend) ? backend.zoomRegion?.bind(backend) : undefined
+      if (!zoom) {
+        throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不支持 zoom 局部放大采集')
+      }
+      const tree = this.captureStore.getUiTree(sessionId)
+      const cachedHandle = tree?.targetKey === target.key ? tree.windowHandle : undefined
       const resolvedCoords = resolveZoomSourceCoords(this.captureStore, sessionId, target.key, input)
-      const zoomRes = await runWithAbortSignal(
-        combinedSignal,
-        () => {
-          if (zoomBackend.zoomRegion === undefined) {
-            throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不支持 zoom 局部放大采集')
-          }
-          return zoomBackend.zoomRegion(
-            {
-              target: target.label,
-              ...(cachedHandle === undefined ? {} : { pid: cachedHandle.pid, windowId: cachedHandle.windowId }),
-              ...(resolvedCoords.sourceGeometry === undefined ? {} : { sourceGeometry: resolvedCoords.sourceGeometry }),
-              x1: resolvedCoords.x1,
-              y1: resolvedCoords.y1,
-              x2: resolvedCoords.x2,
-              y2: resolvedCoords.y2,
-            },
-            combinedSignal,
-          )
-        },
-      )
+      this.captureStore.clearTargetZoom(sessionId, target.key)
+      const zoomRes = await runWithAbortSignal(combinedSignal, () => zoom({
+        target: target.label,
+        ...resolvedCoords,
+        ...pickDefined({ pid: cachedHandle?.pid, windowId: cachedHandle?.windowId }),
+      }, combinedSignal))
       assertSignalNotAborted(combinedSignal)
-      if (zoomRes.captureGeometry !== undefined) {
-        this.captureStore.setZoomGeometries(sessionId, target.key, zoomRes.zoomId, zoomRes.captureGeometry)
+      if (cachedHandle && (cachedHandle.pid !== zoomRes.pid || cachedHandle.windowId !== zoomRes.windowId)) {
+        throw new ObservationError('INVALID_TARGET', 'observation: 放大图与已观察窗口不符，请重新观察目标。')
       }
       const media = await processZoomMedia({
         ctx: this.ctx,
@@ -735,15 +650,22 @@ export class ObservationController {
         ocrProvider: this.extensions?.getOcrProvider(),
         signal: combinedSignal,
       })
+      assertSignalNotAborted(combinedSignal)
+      const zoomGeometry = media.activeGeometry ?? zoomRes.captureGeometry
+      if (zoomGeometry !== undefined) {
+        this.captureStore.setZoomGeometries(sessionId, target.key, zoomRes.zoomId, zoomGeometry)
+      }
       return {
         zoomId: zoomRes.zoomId,
         target: target.label,
         pid: zoomRes.pid,
         windowId: zoomRes.windowId,
-        ...(media.screenshotRef === undefined ? {} : { screenshotRef: media.screenshotRef }),
-        ...(zoomRes.captureGeometry === undefined ? {} : { captureGeometry: zoomRes.captureGeometry }),
-        ...(media.ocrLines === undefined ? {} : { ocrLines: media.ocrLines }),
-        ...(media.grounded === undefined ? {} : { grounded: media.grounded }),
+        ...pickDefined({
+          screenshotRef: media.screenshotRef,
+          captureGeometry: zoomGeometry,
+          ocrLines: media.ocrLines,
+          grounded: media.grounded,
+        }),
         fromZoom: true,
         untrustedUiWarning: UNTRUSTED_UI_WARNING,
       }
@@ -765,42 +687,118 @@ export class ObservationController {
     this.clearSessionPasswordGuards(agent.session.id)
     this.clearSessionR2SemanticGuards(agent.session.id)
     this.clearSessionLastWindows(agent.session.id)
+    this.threePlane?.clearSession(agent.session.id)
     this.consent.revokeSession(agent.session.id)
     this.states.clear(agent.session.id)
     return { cleared: true, sessionId: agent.session.id }
   }
 
-  /**
-   * Request explicit Tier 2 `control` consent (never satisfied by `observe` grants), verify that neither
-   * session revocation nor turn cancellation occurred while awaiting user confirmation, resolve any `'image'`
-   * coordinates against cached {@link CaptureGeometry} or `element_id` against cached `uiTree`, and dispatch
-   * either one atomic desktop input action or a bounded `1–6` step `batch` sequence.
-   * @param agent - Live root Agent.
-   * @param raw - Raw tool arguments describing the requested input action.
-   * @param signal - Cancellation signal.
-   * @returns Backend execution receipt including `coordinateSpace`, mapped coordinates, and post-action diagnostics.
-   */
   async performControlAction(
     agent: Agent,
     raw: RawActionInput,
     signal: AbortSignal,
+    onInputDelivered?: () => void,
+    beforeInput?: () => void,
+    fastOptions?: {
+      readonly actionSource?: ActionEnvelopeSource
+      readonly callId?: string
+      readonly fusedScreenshotMode?: Exclude<FusedScreenshotMode, 'none'>
+      readonly awaitVerification?: boolean
+      readonly onFastHandled?: (screenshotRef?: ImageAttachmentRef) => void
+    },
   ): Promise<ObservationControlReceipt> {
     return executeControlActionFlow(
       {
-        ctx: this.ctx,
-        consent: this.consent,
-        states: this.states,
-        resolveBackend: () => this.resolveBackend(),
-        captureStore: this.captureStore,
-        guardStore: this.guardStore,
-        publishCoDrive: (event) => {
-          this.coDrivePublisher?.(event)
-        },
+        ctx: this.ctx, consent: this.consent, states: this.states,
+        resolveBackend: () => this.resolveBackend(), captureStore: this.captureStore, guardStore: this.guardStore,
+        ...pickDefined({ onInputDelivered, beforeInput, ...fastOptions }),
+        ...this.taskGate,
+        ...(this.threePlane === undefined ? {} : { fastInput: this.threePlane.fastInput, capabilities: this.threePlane.capabilities }),
+        publishCoDrive: (event) => { this.coDrivePublisher?.(event) },
+        ...(this.resolveFastControl === undefined ? {} : { resolveFastControl: this.resolveFastControl }),
+        ...(this.redirector === undefined ? {} : { redirector: this.redirector }),
       },
-      agent,
-      raw,
-      signal,
+      agent, raw, signal,
     )
+  }
+
+  async performControlActionWithScreenshot(
+    agent: Agent,
+    raw: RawActionInput,
+    signal: AbortSignal,
+    callId?: string,
+    beforeInput?: () => void,
+    actionSource?: ActionEnvelopeSource,
+  ): Promise<{ readonly receipt: ObservationControlReceipt; readonly screenshotRef?: ImageAttachmentRef }> {
+    const sessionId = agent.session.id
+    const skydive = isSkydiveTurn(agent)
+    const mode = resolveFusedScreenshotMode(raw.return_screenshot ?? raw.returnScreenshot, {
+      skydive, dryRun: raw.dryRun === true || raw.dry_run === true, actionKind: raw.action, redirected: false,
+    })
+    let reported = false
+    const fastState: { handled: boolean; screenshotRef: ImageAttachmentRef | undefined } = { handled: false, screenshotRef: undefined }
+    const onFastHandled = (ref?: ImageAttachmentRef) => { fastState.handled = true; fastState.screenshotRef = ref }
+    const firstInput = skydive && callId ? () => {
+      if (reported || fastState.handled) return
+      reported = true
+      try {
+        agent.ctx.emit('avenlo/skydive-input-ack', { sessionId, callId, at: Date.now() })
+      } catch (error) {
+        reportObservationUnexpectedFallback('Skydive input timing', error, 'policy')
+      }
+    } : undefined
+    if (mode === 'none') {
+      const receipt = await this.performControlAction(agent, raw, signal, firstInput, beforeInput, {
+        ...pickDefined({ actionSource, callId }), awaitVerification: false, onFastHandled,
+      })
+      return { receipt }
+    }
+    const targetLabel = inferRawTargetLabel(this.captureStore, sessionId, raw)
+    const controlSignal = this.sessionAbortSignal(sessionId, signal, true)
+    let deliveredAt: number | undefined
+    let imageCapability: Promise<boolean> | undefined
+    const receipt = await this.performControlAction(agent, raw, controlSignal, () => {
+      deliveredAt = performance.now()
+      firstInput?.()
+      imageCapability ??= isModelImageCapable(this.ctx, agent, controlSignal).catch(() => false)
+    }, beforeInput, { ...pickDefined({ actionSource, callId }), fusedScreenshotMode: mode, onFastHandled })
+    if (fastState.handled) {
+      return { receipt, ...(fastState.screenshotRef === undefined ? {} : { screenshotRef: fastState.screenshotRef }) }
+    }
+    if (receipt.dryRun || receipt.redirected || receipt.escalated) return { receipt }
+    const startedAt = deliveredAt ?? performance.now()
+    let releaseLease: (() => void) | undefined
+    try {
+      const imageCapable = await (imageCapability ?? isModelImageCapable(this.ctx, agent, controlSignal))
+      assertSignalNotAborted(controlSignal)
+      if (!imageCapable) {
+        return { receipt: attachFusedScreenshotMeta(receipt, {
+          fusedScreenshotMode: mode, fusedCaptureMs: Math.round(performance.now() - startedAt), omittedReason: 'model_not_image_capable',
+        }) }
+      }
+      const observe = await this.authorizeObserveFlow(agent, targetLabel, controlSignal, 'observation: 观察授权已撤销，未采集操作后截图。')
+      releaseLease = observe.releaseLease
+      const fusedOcrProvider = this.extensions?.getOcrProvider()
+      const fused = await captureFusedPostActionScreenshot({
+        ctx: this.ctx, startedAt, sessionId, backend: this.resolveBackend(), captureStore: this.captureStore,
+        guardStore: this.guardStore, states: this.states, skydive, targetLabel: observe.target.label,
+        actionKind: raw.action, mode, signal: observe.combinedSignal,
+        ...(fusedOcrProvider === undefined ? {} : { ocrProvider: fusedOcrProvider }),
+        ...(skydive ? { onSecurityScanned: (sid, label) => { this.threePlane?.capabilities.prepare(sid, { targetLabel: label }) } } : {}),
+      })
+      assertSignalNotAborted(observe.combinedSignal)
+      return {
+        receipt: attachFusedScreenshotMeta(receipt, fused),
+        ...(fused.screenshotRef === undefined ? {} : { screenshotRef: fused.screenshotRef }),
+      }
+    } catch (error: unknown) {
+      if (controlSignal.aborted) return { receipt: { ...receipt, fusedScreenshotOmittedReason: 'aborted' } }
+      const detail = error instanceof Error ? error.message : String(error)
+      this.ctx.logger.warn('observation: fused post-action screenshot failed: %s', detail)
+      return { receipt: { ...receipt, fusedScreenshotOmittedReason: detail } }
+    } finally {
+      releaseLease?.()
+    }
   }
 
   /**
@@ -825,11 +823,7 @@ export class ObservationController {
       throw new ObservationError('INVALID_ACTION', `observation: 不支持的浏览器 CDP 工具 "${request.toolName}"`)
     }
     const sessionId = agent.session.id
-    const isReadOnly = request.toolName === 'get_browser_state'
-    const combinedSignal = isReadOnly
-      ? AbortSignal.any([this.consent.getSessionSignal(sessionId), signal])
-      : AbortSignal.any([this.consent.getSessionSignal(sessionId), this.consent.getControlSignal(sessionId), signal])
-    assertSignalNotAborted(combinedSignal)
+    const combinedSignal = this.sessionAbortSignal(sessionId, signal, request.toolName !== 'get_browser_state')
     return await browserLane.execute(
       {
         ...request,
@@ -864,13 +858,7 @@ export class ObservationController {
     if (store === undefined) {
       throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前未挂载桌面技能存储 (DesktopSkillStore)')
     }
-    const sessionId = agent.session.id
-    const combinedSignal = AbortSignal.any([
-      this.consent.getSessionSignal(sessionId),
-      this.consent.getControlSignal(sessionId),
-      signal,
-    ])
-    assertSignalNotAborted(combinedSignal)
+    const combinedSignal = this.sessionAbortSignal(agent.session.id, signal, true)
 
     const parsedSteps = parseDesktopSkillSteps(input.steps)
     const now = new Date().toISOString()
@@ -975,12 +963,7 @@ export class ObservationController {
       throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前未挂载支持回放的桌面技能存储')
     }
     const sessionId = agent.session.id
-    const combinedSignal = AbortSignal.any([
-      this.consent.getSessionSignal(sessionId),
-      this.consent.getControlSignal(sessionId),
-      signal,
-    ])
-    assertSignalNotAborted(combinedSignal)
+    const combinedSignal = this.sessionAbortSignal(sessionId, signal, true)
     const params = input.params ?? {}
     if (store instanceof DesktopSkillStore) {
       const ocrProvider = this.extensions?.getOcrProvider()
@@ -1023,11 +1006,7 @@ export class ObservationController {
     const sessionId = agent.session.id
     const operation = action.operation.trim()
     const isReadOnly = isReadOnlyL1Operation(action.connector, operation)
-
-    const combinedSignal = isReadOnly
-      ? AbortSignal.any([this.consent.getSessionSignal(sessionId), signal])
-      : AbortSignal.any([this.consent.getSessionSignal(sessionId), this.consent.getControlSignal(sessionId), signal])
-    assertSignalNotAborted(combinedSignal)
+    const combinedSignal = this.sessionAbortSignal(sessionId, signal, !isReadOnly)
 
     const sanitizedParams: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(action.params)) {
@@ -1133,7 +1112,7 @@ export function registerObservationTools(
 ): () => void {
   const definitions = buildObservationToolDefinitions(agent, controller, lifetime)
   const deferral = peekObservationToolDeferral(agent.ctx)
-  const disposers = definitions.map(definition => (
+  return registerToolBatch(definitions, definition => (
     deferral !== undefined
       ? deferral.registerAgentTool(agent, definition, {
         category: 'observation',
@@ -1141,10 +1120,4 @@ export function registerObservationTools(
       })
       : agent.ctx.tools.register(definition)
   ))
-  let disposed = false
-  return () => {
-    if (disposed) return
-    disposed = true
-    for (const dispose of disposers) dispose()
-  }
 }

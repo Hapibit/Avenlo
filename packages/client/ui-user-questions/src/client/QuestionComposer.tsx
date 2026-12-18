@@ -6,10 +6,11 @@ import clsx from 'clsx'
 import {
   Button, IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular, IconChevronUpOutlineRegular, IconCloseOutlineRegular,
-  IconEditOutlineRegular, MarkdownText,
+  IconEditOutlineRegular, MarkdownText, Modal,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { planReviewOf, type QuestionAnswer, type QuestionCardSnapshot, type QuestionComposerProps } from './contract/slots.ts'
 import type { PendingQuestion } from './contract/slots.ts'
+import type { HostObservable, InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
 import type { QuestionDraftAnswer, QuestionDraftProgress } from './draft-store.ts'
 import { PlanReviewPanel } from './PlanReviewPanel.tsx'
 import css from './QuestionComposer.module.css'
@@ -154,9 +155,18 @@ export function QuestionComposer(props: QuestionComposerProps) {
 }
 
 type QuestionFlowProps =
-  { pending: PendingQuestion } & Pick<QuestionComposerProps, 't' | 'useStore' | 'useQuestionCard' | 'actions'>
+  { pending: PendingQuestion; standalone?: boolean } & Pick<QuestionComposerProps, 't' | 'useStore' | 'useQuestionCard' | 'actions'>
 
-function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: QuestionFlowProps) {
+/** The controller has no chat composer. Reuse the question flow with a volatile draft. */
+export function ControllerQuestion(props: Omit<QuestionFlowProps, 'pending'> & InjectFace<{
+  hooks: { controllerQuestion: HostObservable<PendingQuestion | null> }
+}>) {
+  const pending = props.useControllerQuestion(value => value)
+  if (!pending) return null
+  return <QuestionFlow {...props} key={pending.key} pending={pending} standalone />
+}
+
+function QuestionFlow({ pending, t, useStore, useQuestionCard, actions, standalone }: QuestionFlowProps) {
   const questions = pending.questions
   // A read-only card built from a settled call's transcript: the same panel
   // over the recorded answers, with nothing left to submit.
@@ -236,10 +246,11 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
   const focusedQuestions = useRef(new Set<number>())
   const answerSurface = useRef<HTMLDivElement>(null)
   // Every navigation write stays in bounds and drafts mirrors questions 1:1.
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const question = questions[index]!
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const draft = drafts[index]!
+  const question = questions[index] ?? questions[0]
+  const draft = drafts[index] ?? drafts[0]
+  if (question === undefined || draft === undefined) {
+    throw new Error('QuestionComposer requires at least one question and matching draft')
+  }
   const hasOptions = (question.options?.length ?? 0) > 0
 
   const replaceProgress = (nextIndex: number, nextDrafts: QuestionDraftAnswer[]): void => {
@@ -429,7 +440,7 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
     submitDrafts(nextDrafts)
   }
 
-  return (
+  const panel = (
     <div className={css.frame} data-question-key={pending.key}>
       <section
         className={clsx(css.card, minimized && css.cardMinimized)}
@@ -462,7 +473,7 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
               <span className={css.waitStatus}>{t('wait.held')}</span>
             )}
             {review !== undefined && <span className={css.waitStatus}>{t('review.status')}</span>}
-            <button
+            {!standalone && <button
               type="button" className={css.iconButton}
               aria-label={t(minimized ? 'nav.maximize' : 'nav.minimize')}
               title={t(minimized ? 'nav.maximize' : 'nav.minimize')}
@@ -471,7 +482,7 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
               onClick={() => { setMinimized(current => !current) }}
             >
               {minimized ? <IconChevronUpOutlineRegular /> : <IconChevronDownOutlineRegular />}
-            </button>
+            </button>}
             <button
               type="button" className={css.iconButton}
               aria-label={t(pending.dismissal === 'hide' ? 'nav.close' : 'nav.cancel')}
@@ -637,4 +648,7 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
       </section>
     </div>
   )
+  return standalone
+    ? <Modal open headless title={question.question} onClose={() => { if (!busy) dismissFlow() }}>{panel}</Modal>
+    : panel
 }

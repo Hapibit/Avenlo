@@ -6,7 +6,7 @@
  * @module @deepseek-ai/dsh-avenlo-practice/tools
  */
 
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -17,6 +17,7 @@ import type { ToolDefinition, ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions'
 import type {} from './mandate.ts'
 import {
+  cachedLstatSync,
   detectTestWeakening,
   evaluatePathProtection,
   extractCommandTextFromArgs,
@@ -27,6 +28,7 @@ import {
   isRawProcessTool,
   isTestFilePath,
   normalizeGlobList,
+  reportPracticeUnexpectedFallback,
   withPracticeFsProbeCache,
 } from './matcher.ts'
 import {
@@ -36,7 +38,9 @@ import {
   type CurrentTurnOwnerHandoff,
 } from './handoff.ts'
 import { validateProtectedFileEdit } from './slots.ts'
+import { getWordBoundaryRegex, MAX_PRACTICE_SYNC_READ_BYTES, pickDefined } from './shared.ts'
 import { PracticeBoundaryStore } from './store.ts'
+import { assertPracticeBoundaryKeys, parsePracticeProtectArgs } from './tools-boundary-args.ts'
 import {
   isRawTestWorkdirAllowed,
   reconstructCandidateContent,
@@ -127,8 +131,11 @@ function resolveGuardConfirmQuestion(locale?: 'zh' | 'en'): { readonly locale: '
       GUARD_CONFIRM_QUESTION_CACHE.set(effectiveLocale, resolved)
       return resolved
     }
-  } catch {
+  } catch (error: unknown) {
     // Fall back to static default strings if bundled locale JSON cannot be read.
+    if (!(error instanceof SyntaxError)) {
+      reportPracticeUnexpectedFallback('locale-question', error, new Set(['ENOENT']))
+    }
   }
   const fallback = { locale: effectiveLocale, text: DEFAULT_CONFIRM_QUESTIONS[effectiveLocale] } as const
   GUARD_CONFIRM_QUESTION_CACHE.set(effectiveLocale, fallback)
@@ -177,13 +184,11 @@ function matchesHandoffSymbolHint(absPath: string, targetNorm: string, symbolHin
     if (sym.toLowerCase() === basename || sym.toLowerCase() === stem) return true
   }
   try {
-    if (!existsSync(absPath)) return false
-    const stats = lstatSync(absPath)
-    if (stats.isSymbolicLink() || !stats.isFile()) return false
+    const stats = cachedLstatSync(absPath)
+    if (stats.isSymbolicLink() || !stats.isFile() || stats.size > MAX_PRACTICE_SYNC_READ_BYTES) return false
     const content = readFileSync(absPath, 'utf8')
     for (const sym of symbolHints) {
-      const escaped = sym.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-      if (new RegExp(`\\b${escaped}\\b`, 'u').test(content)) return true
+      if (content.includes(sym) && getWordBoundaryRegex(sym).test(content)) return true
     }
   } catch {
     return false
@@ -330,15 +335,16 @@ export class PracticeBoundaryController {
     const sessionId = root.session.id
     const current = this.boundaryForSession(sessionId)
     if (current.mode !== 'protected-core') return undefined
-    const boundedTtl = Math.min(60 * 60_000, Math.max(5_000, Math.trunc(ttlMs)))
+    const boundedTtl = Number.isFinite(ttlMs)
+      ? Math.min(60 * 60_000, Math.max(5_000, Math.trunc(ttlMs)))
+      : 15 * 60_000
     const normalizedTargets = targetPaths !== undefined && targetPaths.length > 0
       ? normalizeGlobList(targetPaths, { requiredNonEmpty: true })
       : undefined
     const lease = { active: true, expiresAt: Date.now() + boundedTtl }
     this.turnLeases.set(sessionId, {
       expiresAt: lease.expiresAt,
-      ...(current.updatedAt === undefined ? {} : { updatedAt: current.updatedAt }),
-      ...(normalizedTargets === undefined ? {} : { targetPaths: normalizedTargets }),
+      ...pickDefined({ updatedAt: current.updatedAt, targetPaths: normalizedTargets }),
     })
     await this.states.syncProtected(current, lease, this.scaffoldingBySession.get(sessionId))
     this.notifyBoundary(sessionId)
@@ -352,10 +358,7 @@ export class PracticeBoundaryController {
    * @param signal - Optional cancellation signal from the caller.
    * @returns Current boundary state after lease revocation.
    */
-  async revokeTurnLease(
-    caller: Agent | undefined,
-    signal?: AbortSignal,
-  ): Promise<PracticeBoundaryState> {
+  private beginMutation(caller: Agent | undefined, signal?: AbortSignal) {
     const root = assertDirectLiveRootAgent(this.ctx, caller)
     const sessionId = root.session.id
     if (this.disposedAgents.has(root) || this.disposedSessions.has(sessionId)) {
@@ -365,14 +368,58 @@ export class PracticeBoundaryController {
     const hadSession = this.ctx.get('sessions')?.get(sessionId) !== undefined
     const combined = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
     combined.throwIfAborted()
-
-    return this.runSerially(sessionId, async () => {
+    const assertStillLive = (): void => {
       combined.throwIfAborted()
       if (this.isRootSessionGone(root, startEpoch, hadSession)) {
         this.boundaries.delete(sessionId)
         throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方不是当前存活的会话 Agent')
       }
       assertDirectLiveRootAgent(this.ctx, root)
+    }
+    return { root, sessionId, startEpoch, hadSession, combined, assertStillLive }
+  }
+
+  private async commitProtectedBoundary(
+    sessionId: SessionId,
+    root: Agent,
+    startEpoch: number,
+    hadSession: boolean,
+    next: PracticeBoundaryState,
+    persistMsg: string,
+    abortCheck: boolean,
+  ): Promise<void> {
+    await this.store.write(next)
+    if (this.isRootSessionGone(root, startEpoch, hadSession)) {
+      await this.purgeDisposedSessionArtifact(sessionId)
+      throw new PracticeError('CALLER_NOT_LIVE', persistMsg)
+    }
+    if (abortCheck && this.lifetime.signal.aborted) {
+      this.boundaries.delete(sessionId)
+      this.lifetime.signal.throwIfAborted()
+    }
+    await this.states.syncProtected(next, this.activeTurnLease(sessionId), this.scaffoldingBySession.get(sessionId))
+    if (this.isRootSessionGone(root, startEpoch, hadSession)) {
+      await this.purgeDisposedSessionArtifact(sessionId)
+      await this.states.detach(sessionId)
+      throw new PracticeError('CALLER_NOT_LIVE', 'practice: 会话在状态同步期间已卸载，已清理磁盘残留')
+    }
+    if (abortCheck && this.lifetime.signal.aborted) {
+      this.boundaries.delete(sessionId)
+      await this.states.detach(sessionId)
+      this.lifetime.signal.throwIfAborted()
+    }
+    this.boundaries.set(sessionId, next)
+    this.notifyBoundary(sessionId)
+    this.emitBoundaryChanged(sessionId)
+  }
+
+  async revokeTurnLease(
+    caller: Agent | undefined,
+    signal?: AbortSignal,
+  ): Promise<PracticeBoundaryState> {
+    const { sessionId, assertStillLive } = this.beginMutation(caller, signal)
+    return this.runSerially(sessionId, async () => {
+      assertStillLive()
       this.turnLeases.delete(sessionId)
       this.turnHandoffs.delete(sessionId)
       this.pendingVoiceDelegations.delete(sessionId)
@@ -644,28 +691,15 @@ export class PracticeBoundaryController {
     signal: AbortSignal,
     source: 'tool' | 'owner-ui' = 'tool',
   ): Promise<PracticeBoundaryState> {
-    const root = assertDirectLiveRootAgent(this.ctx, caller)
-    const sessionId = root.session.id
-    if (this.disposedAgents.has(root) || this.disposedSessions.has(sessionId)) {
-      throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方所属会话已卸载')
-    }
-    const startEpoch = this.sessionEpochs.get(sessionId) ?? 0
-    const hadSession = this.ctx.get('sessions')?.get(sessionId) !== undefined
+    const { root, sessionId, startEpoch, hadSession, combined, assertStillLive } = this.beginMutation(caller, signal)
     const protectedGlobs = normalizeGlobList(input.protectedGlobs, { requiredNonEmpty: true })
     const allowGlobs = normalizeGlobList(input.allowGlobs)
     const note = input.note === undefined || input.note.trim() === ''
       ? undefined
       : truncateCodepoints(input.note.trim(), MAX_NOTE_CODEPOINTS)
-    const combined = AbortSignal.any([this.lifetime.signal, signal])
-    combined.throwIfAborted()
 
     return this.runSerially(sessionId, async () => {
-      combined.throwIfAborted()
-      if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-        this.boundaries.delete(sessionId)
-        throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方不是当前存活的会话 Agent')
-      }
-      assertDirectLiveRootAgent(this.ctx, root)
+      assertStillLive()
       const current = this.boundaryForSession(sessionId)
       const addsProtection = current.mode === 'free'
         || protectedGlobs.some(path => !current.protectedGlobs.includes(path))
@@ -679,12 +713,7 @@ export class PracticeBoundaryController {
           nextProtectedGlobs: protectedGlobs,
           nextAllowGlobs: allowGlobs,
         }, combined)
-        combined.throwIfAborted()
-        if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-          this.boundaries.delete(sessionId)
-          throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方不是当前存活的会话 Agent')
-        }
-        assertDirectLiveRootAgent(this.ctx, root)
+        assertStillLive()
       }
       const next: PracticeBoundaryState = {
         sessionId,
@@ -692,34 +721,14 @@ export class PracticeBoundaryController {
         protectedGlobs,
         allowGlobs,
         updatedAt: new Date().toISOString(),
-        ...(note === undefined ? {} : { note }),
+        ...pickDefined({ note }),
       }
       if (current.mode === 'free') this.activating.set(sessionId, next)
       try {
         if (current.mode === 'free') this.assertRawWorkSettled(root)
-        await this.store.write(next)
-        if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-          await this.purgeDisposedSessionArtifact(sessionId)
-          throw new PracticeError('CALLER_NOT_LIVE', 'practice: 会话在持久化期间已卸载，已清理磁盘残留')
-        }
-        if (this.lifetime.signal.aborted) {
-          this.boundaries.delete(sessionId)
-          this.lifetime.signal.throwIfAborted()
-        }
-        await this.states.syncProtected(next, this.activeTurnLease(sessionId), this.scaffoldingBySession.get(sessionId))
-        if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-          await this.purgeDisposedSessionArtifact(sessionId)
-          await this.states.detach(sessionId)
-          throw new PracticeError('CALLER_NOT_LIVE', 'practice: 会话在状态同步期间已卸载，已清理磁盘残留')
-        }
-        if (this.lifetime.signal.aborted) {
-          this.boundaries.delete(sessionId)
-          await this.states.detach(sessionId)
-          this.lifetime.signal.throwIfAborted()
-        }
-        this.boundaries.set(sessionId, next)
-        this.notifyBoundary(sessionId)
-        this.emitBoundaryChanged(sessionId)
+        await this.commitProtectedBoundary(
+          sessionId, root, startEpoch, hadSession, next, 'practice: 会话在持久化期间已卸载，已清理磁盘残留', true,
+        )
         combined.throwIfAborted()
         return next
       } finally {
@@ -771,52 +780,25 @@ export class PracticeBoundaryController {
     if (normalized.length === 0) {
       throw new PracticeError('INVALID_BOUNDARY', 'practice: allowGlobs 需要至少一条有效相对路径规则')
     }
-    const root = assertDirectLiveRootAgent(this.ctx, caller)
-    const sessionId = root.session.id
-    if (this.disposedAgents.has(root) || this.disposedSessions.has(sessionId)) {
-      throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方所属会话已卸载')
-    }
-    const startEpoch = this.sessionEpochs.get(sessionId) ?? 0
-    const hadSession = this.ctx.get('sessions')?.get(sessionId) !== undefined
-    const combined = AbortSignal.any([this.lifetime.signal, signal])
-    combined.throwIfAborted()
-
+    const { root, sessionId, startEpoch, hadSession, combined, assertStillLive } = this.beginMutation(caller, signal)
     return this.runSerially(sessionId, async () => {
-      combined.throwIfAborted()
-      if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-        this.boundaries.delete(sessionId)
-        throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方不是当前存活的会话 Agent')
-      }
-      assertDirectLiveRootAgent(this.ctx, root)
+      assertStillLive()
       const current = this.boundaryForSession(sessionId)
       if (current.mode !== 'protected-core') return current
       if (expectedUpdatedAt !== undefined && current.updatedAt !== expectedUpdatedAt) {
         throw new PracticeError('CONFIRMATION_REQUIRED', 'Practice boundary changed. Review the current paths before confirming.')
       }
-
-      const nextAllow = normalizeGlobList([...current.allowGlobs, ...normalized], { requiredNonEmpty: true })
       const next: PracticeBoundaryState = {
         sessionId,
         mode: 'protected-core',
         protectedGlobs: current.protectedGlobs,
-        allowGlobs: nextAllow,
+        allowGlobs: normalizeGlobList([...current.allowGlobs, ...normalized], { requiredNonEmpty: true }),
         updatedAt: new Date().toISOString(),
-        ...(current.note === undefined ? {} : { note: current.note }),
+        ...pickDefined({ note: current.note }),
       }
-      await this.store.write(next)
-      if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-        await this.purgeDisposedSessionArtifact(sessionId)
-        throw new PracticeError('CALLER_NOT_LIVE', 'practice: 会话在放行路径持久化期间已卸载，已清理磁盘残留')
-      }
-      await this.states.syncProtected(next, this.activeTurnLease(sessionId), this.scaffoldingBySession.get(sessionId))
-      if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-        await this.purgeDisposedSessionArtifact(sessionId)
-        await this.states.detach(sessionId)
-        throw new PracticeError('CALLER_NOT_LIVE', 'practice: 会话在状态同步期间已卸载，已清理磁盘残留')
-      }
-      this.boundaries.set(sessionId, next)
-      this.notifyBoundary(sessionId)
-      this.emitBoundaryChanged(sessionId)
+      await this.commitProtectedBoundary(
+        sessionId, root, startEpoch, hadSession, next, 'practice: 会话在放行路径持久化期间已卸载，已清理磁盘残留', false,
+      )
       combined.throwIfAborted()
       return next
     })
@@ -828,45 +810,19 @@ export class PracticeBoundaryController {
     requireConfirmation: boolean,
     expectedUpdatedAt?: string,
   ): Promise<PracticeBoundaryState> {
-    const root = assertDirectLiveRootAgent(this.ctx, caller)
-    const sessionId = root.session.id
-    if (this.disposedAgents.has(root) || this.disposedSessions.has(sessionId)) {
-      throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方所属会话已卸载')
-    }
-    const startEpoch = this.sessionEpochs.get(sessionId) ?? 0
-    const hadSession = this.ctx.get('sessions')?.get(sessionId) !== undefined
-    const combined = AbortSignal.any([this.lifetime.signal, signal])
-    combined.throwIfAborted()
-
+    const { root, sessionId, startEpoch, hadSession, combined, assertStillLive } = this.beginMutation(caller, signal)
     return this.runSerially(sessionId, async () => {
-      combined.throwIfAborted()
-      if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-        this.boundaries.delete(sessionId)
-        throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方不是当前存活的会话 Agent')
-      }
-      assertDirectLiveRootAgent(this.ctx, root)
+      assertStillLive()
       const current = this.boundaryForSession(sessionId)
       if (current.mode === 'free') return current
       if (expectedUpdatedAt !== undefined && current.updatedAt !== expectedUpdatedAt) {
         throw new PracticeError('CONFIRMATION_REQUIRED', 'Practice boundary changed. Review the current paths before confirming.')
       }
-
       if (requireConfirmation) {
         await this.confirmWithUser(root, 'clear', { current }, combined)
-        combined.throwIfAborted()
-        if (this.isRootSessionGone(root, startEpoch, hadSession)) {
-          this.boundaries.delete(sessionId)
-          throw new PracticeError('CALLER_NOT_LIVE', 'practice: 调用方不是当前存活的会话 Agent')
-        }
-        assertDirectLiveRootAgent(this.ctx, root)
+        assertStillLive()
       }
-
-      const freeState: PracticeBoundaryState = {
-        sessionId,
-        mode: 'free',
-        protectedGlobs: [],
-        allowGlobs: [],
-      }
+      const freeState: PracticeBoundaryState = { sessionId, mode: 'free', protectedGlobs: [], allowGlobs: [] }
       await this.store.write(freeState)
       if (this.isRootSessionGone(root, startEpoch, hadSession)) {
         await this.purgeDisposedSessionArtifact(sessionId)
@@ -1128,21 +1084,48 @@ export function createPracticeToolGuard(
   controller: PracticeBoundaryController,
   locale?: 'zh' | 'en',
 ): ToolGuard {
+  const confirmPrompt = resolveGuardConfirmQuestion(locale)
+  const en = confirmPrompt.locale === 'en'
+  const block = (
+    tool: string,
+    path: string,
+    reason: PracticeBlockedDetail['reason'],
+    msg: string,
+    extra: {
+      readonly matchedGlob?: string | undefined
+      readonly canRequestOneTimeAllow?: boolean
+      readonly slotIds?: readonly string[] | undefined
+    } = {},
+  ): string => appendBlockedMarker(msg, {
+    marker: 'avenlo-practice-blocked',
+    tool,
+    path,
+    reason,
+    canRequestOneTimeAllow: extra.canRequestOneTimeAllow ?? false,
+    ...pickDefined({ matchedGlob: extra.matchedGlob, slotIds: extra.slotIds }),
+  })
+
+  const blockWeakening = (tool: string, targetLabel: string, detail?: string): string => block(
+    tool,
+    targetLabel,
+    'test-weakening',
+    en
+      ? `Practice guard blocked test-weakening edit on "${targetLabel}": ${detail ?? 'cannot skip or remove assertions.'}`
+      : `自主实践保护已拦截削弱测试的修改「${targetLabel}」：${detail ?? '禁止跳过用例或删减断言。'}`,
+  )
+
   return (exec) => {
     if (exec.agent === undefined) return undefined
     const lineage = resolveOwningRootLineage(ctx, exec.agent)
     if (!lineage.verified) {
-      const confirmPrompt = resolveGuardConfirmQuestion(locale)
-      const msg = confirmPrompt.locale === 'en'
-        ? `Practice boundary guard blocked "${exec.name}" because the subagent's owning root session lineage could not be verified.`
-        : `自主实践保护无法确认子代理所属根会话血缘，已拦截工具 "${exec.name}"。请返回主会话重新发起委托。`
-      return appendBlockedMarker(msg, {
-        marker: 'avenlo-practice-blocked',
-        tool: exec.name,
-        path: '',
-        reason: 'workspace-unknown',
-        canRequestOneTimeAllow: false,
-      })
+      return block(
+        exec.name,
+        '',
+        'workspace-unknown',
+        en
+          ? `Practice boundary guard blocked "${exec.name}" because the subagent's owning root session lineage could not be verified.`
+          : `自主实践保护无法确认子代理所属根会话血缘，已拦截工具 "${exec.name}"。请返回主会话重新发起委托。`,
+      )
     }
     const rootSessionId = lineage.rootSessionId
     const boundary = controller.guardBoundary(rootSessionId)
@@ -1159,31 +1142,21 @@ export function createPracticeToolGuard(
     const callerCwd = resolveAgentWorkingDirectory(ctx, exec.agent)
     if (raw && boundary.note !== PRACTICE_CORRUPT_NOTE) {
       const commandText = extractCommandTextFromArgs(exec.name, exec.arguments)
-      if (
-        commandText !== undefined
-        && isPureTestCommand(commandText)
-        && isRawTestWorkdirAllowed(workspaceRoot, callerCwd, exec.arguments)
-      ) {
-        return undefined
-      }
+      if (commandText !== undefined && isPureTestCommand(commandText)
+        && isRawTestWorkdirAllowed(workspaceRoot, callerCwd, exec.arguments)) return undefined
     }
     const targetPaths = extractMutatedFilePaths(exec.name, exec.arguments)
     if (!raw && targetPaths.length === 0) return undefined
 
-    const normalizedTool = exec.name.trim().toLowerCase()
-    const confirmPrompt = resolveGuardConfirmQuestion(locale)
     if (workspaceRoot === undefined) {
-      const msg = confirmPrompt.locale === 'en'
-        ? 'Practice boundary blocked this write because the root Session has no unambiguous workspace. '
-          + 'Reopen the original workspace to continue editing.'
-        : '自主实践保护无法确认根会话的工作区，已拦截写入。请重新打开原工作区后继续编辑。'
-      return appendBlockedMarker(msg, {
-        marker: 'avenlo-practice-blocked',
-        tool: exec.name,
-        path: targetPaths[0] ?? '',
-        reason: 'workspace-unknown',
-        canRequestOneTimeAllow: false,
-      })
+      return block(
+        exec.name,
+        targetPaths[0] ?? '',
+        'workspace-unknown',
+        en
+          ? 'Practice boundary blocked this write because the root Session has no unambiguous workspace. Reopen the original workspace to continue editing.'
+          : '自主实践保护无法确认根会话的工作区，已拦截写入。请重新打开原工作区后继续编辑。',
+      )
     }
 
     const candidateCache = new Map<string, ReturnType<typeof reconstructCandidateContent>>()
@@ -1199,25 +1172,16 @@ export function createPracticeToolGuard(
 
     const checkTargetPaths = (): ReturnType<ToolGuard> => {
       for (const rawPath of targetPaths) {
-        const verdict = evaluatePathProtection(
-          rawPath,
-          workspaceRoot,
-          boundary.protectedGlobs,
-          boundary.allowGlobs,
-          callerCwd,
-        )
+        const verdict = evaluatePathProtection(rawPath, workspaceRoot, boundary.protectedGlobs, boundary.allowGlobs, callerCwd)
         const targetLabel = verdict.matchedPath ?? rawPath
         const resolved = resolveWorkspaceFileStatus(workspaceRoot, callerCwd, rawPath)
 
         if (verdict.protected) {
-          if (
-            boundary.note !== PRACTICE_CORRUPT_NOTE
-            && (normalizedTool === 'avenlo_graph_write' || normalizedTool === 'avenlo_graph_patch')
+          if (boundary.note !== PRACTICE_CORRUPT_NOTE
+            && (normalizedExecName === 'avenlo_graph_write' || normalizedExecName === 'avenlo_graph_patch')
             && (verdict.matchedGlob === '**' || verdict.matchedGlob === '**/*')
-            && resolved !== undefined
-            && !resolved.throughSymlink
-            && resolved.absPath.toLowerCase().endsWith('.graph.json')
-          ) {
+            && resolved !== undefined && !resolved.throughSymlink
+            && resolved.absPath.toLowerCase().endsWith('.graph.json')) {
             continue
           }
 
@@ -1225,174 +1189,97 @@ export function createPracticeToolGuard(
           let slotIds: readonly string[] | undefined
           let slotDetail: string | undefined
 
-          if (
-            !raw
-            && boundary.note !== PRACTICE_CORRUPT_NOTE
-            && resolved !== undefined
-            && !resolved.throughSymlink
-            && isTestFilePath(targetLabel)
-            && verdict.matchedGlob !== undefined
-            && /[*?{]/u.test(verdict.matchedGlob)
-          ) {
-            const candidate = getCandidate(resolved.absPath)
-            if (candidate.known) {
-              const weakening = detectTestWeakening(candidate.oldContent ?? '', candidate.newContent)
-              if (!weakening.weakened) continue
-              const msg = confirmPrompt.locale === 'en'
-                ? `Practice guard blocked test-weakening edit on "${targetLabel}": ${weakening.detail ?? 'cannot skip or remove assertions.'}`
-                : `自主实践保护已拦截削弱测试的修改「${targetLabel}」：${weakening.detail ?? '禁止跳过用例或删减断言。'}`
-              return appendBlockedMarker(msg, {
-                marker: 'avenlo-practice-blocked',
-                tool: exec.name,
-                path: targetLabel,
-                reason: 'test-weakening',
-                canRequestOneTimeAllow: false,
-              })
-            }
-          }
-
-          if (
-            !raw
-            && boundary.note !== PRACTICE_CORRUPT_NOTE
-            && resolved !== undefined
-            && !resolved.throughSymlink
-            && !isTestFilePath(targetLabel)
-            && controller.isProtectedTargetAllowedByTurnLease(rootSessionId, targetLabel, resolved.absPath)
-          ) {
-            continue
-          }
-
-          if (
-            !raw
-            && boundary.note !== PRACTICE_CORRUPT_NOTE
-            && resolved !== undefined
-            && !resolved.throughSymlink
-            && !isTestFilePath(targetLabel)
-          ) {
-            const candidate = getCandidate(resolved.absPath)
-            if (candidate.known) {
-              const slotCheck = validateProtectedFileEdit(candidate.oldContent, candidate.newContent, {
-                allowScaffold: true,
-                filePath: targetLabel,
-              })
-              if (slotCheck.valid) continue
-              blockReason = mapSlotReason(slotCheck.reason)
-              slotIds = slotCheck.slotIds
-              slotDetail = slotCheck.detail
+          if (!raw && boundary.note !== PRACTICE_CORRUPT_NOTE && resolved !== undefined && !resolved.throughSymlink) {
+            if (isTestFilePath(targetLabel) && verdict.matchedGlob !== undefined && /[*?{]/u.test(verdict.matchedGlob)) {
+              const candidate = getCandidate(resolved.absPath)
+              if (candidate.known) {
+                const weakening = detectTestWeakening(candidate.oldContent ?? '', candidate.newContent)
+                if (!weakening.weakened) continue
+                return blockWeakening(exec.name, targetLabel, weakening.detail)
+              }
+            } else if (!isTestFilePath(targetLabel)) {
+              if (controller.isProtectedTargetAllowedByTurnLease(rootSessionId, targetLabel, resolved.absPath)) continue
+              const candidate = getCandidate(resolved.absPath)
+              if (candidate.known) {
+                const slotCheck = validateProtectedFileEdit(candidate.oldContent, candidate.newContent, {
+                  allowScaffold: true, filePath: targetLabel,
+                })
+                if (slotCheck.valid) continue
+                blockReason = mapSlotReason(slotCheck.reason)
+                slotIds = slotCheck.slotIds
+                slotDetail = slotCheck.detail
+              }
             }
           }
 
           const slotSuffix = slotDetail === undefined ? '' : ` (${slotDetail})`
-          if (confirmPrompt.locale === 'en') {
-            const allowHint = boundary.allowGlobs.length > 0
+          const allowHint = en
+            ? (boundary.allowGlobs.length > 0
               ? ` You may still edit allowed tests or peripheral files (${boundary.allowGlobs.join(', ')}).`
-              : ' You may still inspect code or edit unprotected peripheral and test files.'
-            const msg = `Practice boundary guard blocked "${exec.name}" on "${targetLabel}" (matched "${verdict.matchedGlob}")`
+              : ' You may still inspect code or edit unprotected peripheral and test files.')
+            : (boundary.allowGlobs.length > 0
+              ? `你仍可编辑放行范围内的测试或外围文件（${boundary.allowGlobs.join(', ')}）。`
+              : '你仍可读取代码或编辑未受保护的外围与测试文件。')
+          const msg = en
+            ? `Practice boundary guard blocked "${exec.name}" on "${targetLabel}" (matched "${verdict.matchedGlob}")`
               + `${slotSuffix}. ${confirmPrompt.text}${allowHint}`
               + ' If the user assigns this edit to you, keep the protectedGlobs and use '
               + 'avenlo_practice_boundary(action="protect") to request confirmation for only the needed allowGlobs.'
-            return appendBlockedMarker(msg, {
-              marker: 'avenlo-practice-blocked',
-              tool: exec.name,
-              path: targetLabel,
-              reason: blockReason,
-              ...(verdict.matchedGlob === undefined ? {} : { matchedGlob: verdict.matchedGlob }),
-              canRequestOneTimeAllow: !raw,
-              ...(slotIds === undefined ? {} : { slotIds }),
-            })
-          }
-          const allowHint = boundary.allowGlobs.length > 0
-            ? `你仍可编辑放行范围内的测试或外围文件（${boundary.allowGlobs.join(', ')}）。`
-            : '你仍可读取代码或编辑未受保护的外围与测试文件。'
-          const msg = `自主实践分工保护已拦截工具 "${exec.name}" 对「${targetLabel}」的操作`
-            + `（命中保护规则 "${verdict.matchedGlob}"）${slotSuffix}。`
-            + confirmPrompt.text
-            + `当前用户约定该核心部分由本人亲自编写；请改为解释关键思路、定位具体卡点或提供局部推导反馈。${allowHint}`
-            + '若用户委托你修改该文件，请保留现有 protectedGlobs，调用 avenlo_practice_boundary(action="protect")，'
-            + '只新增本次文件的 allowGlobs 并请求用户确认。'
-          return appendBlockedMarker(msg, {
-            marker: 'avenlo-practice-blocked',
-            tool: exec.name,
-            path: targetLabel,
-            reason: blockReason,
-            ...(verdict.matchedGlob === undefined ? {} : { matchedGlob: verdict.matchedGlob }),
-            canRequestOneTimeAllow: !raw,
-            ...(slotIds === undefined ? {} : { slotIds }),
+            : `自主实践分工保护已拦截工具 "${exec.name}" 对「${targetLabel}」的操作`
+              + `（命中保护规则 "${verdict.matchedGlob}"）${slotSuffix}。${confirmPrompt.text}`
+              + `当前用户约定该核心部分由本人亲自编写；请改为解释关键思路、定位具体卡点或提供局部推导反馈。${allowHint}`
+              + '若用户委托你修改该文件，请保留现有 protectedGlobs，调用 avenlo_practice_boundary(action="protect")，'
+              + '只新增本次文件的 allowGlobs 并请求用户确认。'
+          return block(exec.name, targetLabel, blockReason, msg, {
+            matchedGlob: verdict.matchedGlob, canRequestOneTimeAllow: !raw, slotIds,
           })
         }
 
         const targetsTestFile = isTestFilePath(targetLabel)
           || (resolved !== undefined && isTestFilePath(resolved.canonicalRelPath))
-
         if (!raw && targetsTestFile) {
           if (resolved === undefined) {
-            const msg = confirmPrompt.locale === 'en'
-              ? `Practice guard blocked unverified mutation "${exec.name}" on test path "${targetLabel}": `
-                + 'target path could not be safely resolved inside the workspace.'
-              : `自主实践保护已拦截对测试路径「${targetLabel}」的不可验证修改 "${exec.name}"：无法在当前工作区内安全解析目标路径。`
-            return appendBlockedMarker(msg, {
-              marker: 'avenlo-practice-blocked',
-              tool: exec.name,
-              path: targetLabel,
-              reason: 'test-weakening',
-              canRequestOneTimeAllow: false,
-            })
+            return block(
+              exec.name,
+              targetLabel,
+              'test-weakening',
+              en
+                ? `Practice guard blocked unverified mutation "${exec.name}" on test path "${targetLabel}": target path could not be safely resolved inside the workspace.`
+                : `自主实践保护已拦截对测试路径「${targetLabel}」的不可验证修改 "${exec.name}"：无法在当前工作区内安全解析目标路径。`,
+            )
           }
           const candidate = getCandidate(resolved.absPath, resolved.lexicalAbsPath)
           if (!candidate.known) {
-            const normalizedTool = exec.name.trim().toLowerCase()
-            const requiresVerifiedContent = existsSync(resolved.absPath)
-              || resolved.throughSymlink
-              || normalizedTool === 'apply_patch'
-              || normalizedTool === 'patch'
-            if (requiresVerifiedContent) {
-              const msg = confirmPrompt.locale === 'en'
-                ? `Practice guard blocked unverified mutation "${exec.name}" on test file "${targetLabel}": `
-                  + 'use structured edit/write tools so test integrity can be verified.'
-                : `自主实践保护已拦截对测试文件「${targetLabel}」的不可验证修改 "${exec.name}"：请改用结构化编辑工具以便校验测试完整性。`
-              return appendBlockedMarker(msg, {
-                marker: 'avenlo-practice-blocked',
-                tool: exec.name,
-                path: targetLabel,
-                reason: 'test-weakening',
-                canRequestOneTimeAllow: false,
-              })
+            if (existsSync(resolved.absPath) || resolved.throughSymlink
+              || normalizedExecName === 'apply_patch' || normalizedExecName === 'patch') {
+              return block(
+                exec.name,
+                targetLabel,
+                'test-weakening',
+                en
+                  ? `Practice guard blocked unverified mutation "${exec.name}" on test file "${targetLabel}": use structured edit/write tools so test integrity can be verified.`
+                  : `自主实践保护已拦截对测试文件「${targetLabel}」的不可验证修改 "${exec.name}"：请改用结构化编辑工具以便校验测试完整性。`,
+              )
             }
             continue
           }
           const weakening = detectTestWeakening(candidate.oldContent ?? '', candidate.newContent)
-          if (weakening.weakened) {
-            const msg = confirmPrompt.locale === 'en'
-              ? `Practice guard blocked test-weakening edit on "${targetLabel}": ${weakening.detail ?? 'cannot skip or remove assertions.'}`
-              : `自主实践保护已拦截削弱测试的修改「${targetLabel}」：${weakening.detail ?? '禁止跳过用例或删减断言。'}`
-            return appendBlockedMarker(msg, {
-              marker: 'avenlo-practice-blocked',
-              tool: exec.name,
-              path: targetLabel,
-              reason: 'test-weakening',
-              canRequestOneTimeAllow: false,
-            })
-          }
+          if (weakening.weakened) return blockWeakening(exec.name, targetLabel, weakening.detail)
         }
       }
       return undefined
     }
     const blocked = withPracticeFsProbeCache(checkTargetPaths)
     if (blocked !== undefined) return blocked
-
     if (raw) {
-      const msg = confirmPrompt.locale === 'en'
-        ? `Practice boundary guard blocked "${exec.name}": this path cannot guarantee fully read-only process execution. `
-          + 'Use structured file tools for allowed tests and peripheral files.'
-        : `自主实践保护已阻止原始执行工具 "${exec.name}"，因为无法证明进程受到完整只读限制。`
-          + '请使用结构化文件工具处理允许的测试和外围文件。'
-      return appendBlockedMarker(msg, {
-        marker: 'avenlo-practice-blocked',
-        tool: exec.name,
-        path: targetPaths[0] ?? '',
-        reason: 'raw-process-blocked',
-        canRequestOneTimeAllow: false,
-      })
+      return block(
+        exec.name,
+        targetPaths[0] ?? '',
+        'raw-process-blocked',
+        en
+          ? `Practice boundary guard blocked "${exec.name}": this path cannot guarantee fully read-only process execution. Use structured file tools for allowed tests and peripheral files.`
+          : `自主实践保护已阻止原始执行工具 "${exec.name}"，因为无法证明进程受到完整只读限制。请使用结构化文件工具处理允许的测试和外围文件。`,
+      )
     }
     return undefined
   }
@@ -1484,12 +1371,14 @@ export function buildPracticeBoundaryToolDefinition(
       protectedGlobs: {
         type: 'array',
         items: { type: 'string' },
-        description: 'action="protect" 时必填：由用户亲自编写的工作区相对路径 glob 列表（如 ["src/core/**", "algorithm.ts"]）。',
+        examples: [['src/core/**', 'algorithm.ts']],
+        description: 'action="protect" 时必填：由用户亲自编写的工作区相对路径 glob 列表（如 ["src/core/**", "algorithm.ts"]）；不支持 "!" 排除语法（请改用 allowGlobs），protect 为全量替换（调整前先调 status）。',
       },
       allowGlobs: {
         type: 'array',
         items: { type: 'string' },
-        description: 'action="protect" 时可填写允许 AI 编辑的路径。为本次委托放行时保留已有规则，只新增用户交给你的具体文件或目录。',
+        examples: [['src/core/types.ts']],
+        description: 'action="protect" 时可填写允许 AI 编辑的路径（替代不支持的 "!" 排除语法）。为本次委托放行时请先调 status 保留已有规则再新增。',
       },
       note: {
         type: 'string',
@@ -1514,38 +1403,21 @@ export function buildPracticeBoundaryToolDefinition(
     async execute(args: BoundaryToolArgs, exec) {
       const signal = AbortSignal.any([lifetime, exec.signal])
       signal.throwIfAborted()
+      const projectState = (state: ReturnType<typeof controller.status>) => ({
+        sessionId: state.sessionId,
+        mode: state.mode,
+        protectedGlobs: [...state.protectedGlobs],
+        allowGlobs: [...state.allowGlobs],
+        ...pickDefined({ updatedAt: state.updatedAt, note: state.note }),
+      })
       switch (args.action) {
-        case 'status': {
-          const state = controller.status(exec.agent)
-          return {
-            sessionId: state.sessionId,
-            mode: state.mode,
-            protectedGlobs: [...state.protectedGlobs],
-            allowGlobs: [...state.allowGlobs],
-            ...(state.updatedAt === undefined ? {} : { updatedAt: state.updatedAt }),
-            ...(state.note === undefined ? {} : { note: state.note }),
-          }
-        }
-        case 'protect': {
-          const state = await controller.protect(
-            exec.agent,
-            {
-              protectedGlobs: args.protectedGlobs ?? [],
-              ...(args.allowGlobs === undefined ? {} : { allowGlobs: args.allowGlobs }),
-              ...(args.note === undefined ? {} : { note: args.note }),
-            },
-            signal,
-          )
-          return {
-            sessionId: state.sessionId,
-            mode: state.mode,
-            protectedGlobs: [...state.protectedGlobs],
-            allowGlobs: [...state.allowGlobs],
-            ...(state.updatedAt === undefined ? {} : { updatedAt: state.updatedAt }),
-            ...(state.note === undefined ? {} : { note: state.note }),
-          }
-        }
+        case 'status':
+          assertPracticeBoundaryKeys({ ...args }, 'status')
+          return projectState(controller.status(exec.agent))
+        case 'protect':
+          return projectState(await controller.protect(exec.agent, parsePracticeProtectArgs(args), signal))
         case 'clear': {
+          assertPracticeBoundaryKeys({ ...args }, 'clear')
           const state = await controller.clear(exec.agent, signal)
           return {
             sessionId: state.sessionId,

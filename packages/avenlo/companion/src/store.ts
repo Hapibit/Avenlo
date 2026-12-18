@@ -10,6 +10,7 @@ import {
   createRerollOutcome,
   evaluateBodyActionCooldown,
   PET_INTERACTION_SPECS,
+  restoreNormalPosturesFromFocusSilent,
   VIBE_PRESET_SPECS,
   type AffectBodyAction,
 } from './body-action-transition.ts'
@@ -53,7 +54,6 @@ import {
   readBaseline,
   readMood,
   restoreBaselineRecord,
-  sanitizeLearningField,
   sanitizeLearningSourceDoc,
   sanitizeSafeLearningText,
   saveBaselineRecord,
@@ -62,6 +62,7 @@ import {
   writeLearningHighlightsFile,
   type SettledSnapshot,
 } from './store-persistence.ts'
+import { pickDefined } from './shared.ts'
 import type {
   BodyActionOutcome,
   CompanionAmbientNow,
@@ -104,10 +105,7 @@ export const LEARNING_HIGHLIGHTS_DEBOUNCE_MS = 200
 const LEARNING_TRAIL_DEDUP_MS = 5_000
 
 function cloneLearningHighlight(item: CompanionLearningHighlight): CompanionLearningHighlight {
-  return {
-    ...item,
-    ...(item.sourceDoc === undefined ? {} : { sourceDoc: { ...item.sourceDoc } }),
-  }
+  return { ...item, ...pickDefined({ sourceDoc: item.sourceDoc === undefined ? undefined : { ...item.sourceDoc } }) }
 }
 
 /** 一个持久人设和全局心情；姿态随根会话释放，不包含记忆后端。 */
@@ -200,16 +198,24 @@ export class CompanionStore {
     this.pending = task.then(() => {}, () => {})
     return task
   }
-  private mutate<T>(change: (next: PersonaRecord) => T, signal?: AbortSignal): Promise<T> {
+  private mutate<T>(
+    change: (next: PersonaRecord) => T,
+    signal?: AbortSignal,
+    hooks?: { readonly proactivityOverride?: () => number | undefined; readonly afterCommit?: () => void },
+  ): Promise<T> {
     return this.serialize(() => mutatePersonaFile({
       path: this.path,
       change,
       validateNext: (next) => {
         validatePersonaRecord(next, this.maxGrowth)
-        this.assertSnapshot(next, decayMood(this.mood, Date.now()), this.vitals, [createMood(0)])
+        this.assertSnapshot(
+          next, decayMood(this.mood, Date.now()), this.vitals, [createMood(0)],
+          hooks?.proactivityOverride ? hooks.proactivityOverride() : this.vibeProactivityOverride,
+        )
       },
       onCommitted: (next) => {
         this.record = next
+        hooks?.afterCommit?.()
         this.personaRevision += 1
       },
       signal,
@@ -226,29 +232,16 @@ export class CompanionStore {
     now = Date.now(),
   ): SettledSnapshot {
     return buildCompanionSnapshot({
-      record,
-      mood,
-      vitals,
-      proactivityOverride: this.vibeProactivityOverride,
-      maxVisible: this.maxVisible,
-      now,
+      record, mood, vitals, proactivityOverride: this.vibeProactivityOverride, maxVisible: this.maxVisible, now,
     })
   }
   private assertSnapshot(
-    record: PersonaRecord,
-    mood: MoodState,
-    vitals: VitalsState = this.vitals,
-    extraMoods?: readonly MoodState[],
+    record: PersonaRecord, mood: MoodState, vitals: VitalsState = this.vitals,
+    extraMoods?: readonly MoodState[], proactivityOverride = this.vibeProactivityOverride,
   ): void {
     assertSnapshotBudget({
-      record,
-      mood,
-      vitals,
-      schedule: this.life.currentSchedule(),
-      proactivityOverride: this.vibeProactivityOverride,
-      maxVisible: this.maxVisible,
-      maxSnapshotBytes: this.maxSnapshotBytes,
-      ...(extraMoods === undefined ? {} : { extraMoods }),
+      record, mood, vitals, schedule: this.life.currentSchedule(), proactivityOverride,
+      maxVisible: this.maxVisible, maxSnapshotBytes: this.maxSnapshotBytes, ...pickDefined({ extraMoods }),
     })
   }
 
@@ -455,10 +448,7 @@ export class CompanionStore {
     )
     const recentPetMoment = this.getRecentPetMoment(safeNow)
     const relSummary = computeRelationshipSummary({
-      body,
-      life: this.life.relationshipDigest(),
-      now: safeNow,
-      ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
+      body, life: this.life.relationshipDigest(), now: safeNow, ...pickDefined({ sharedMemoryCount }),
     })
     const hasProgressedMilestone = relSummary.milestones.some(
       item => item.achieved && item.id !== 'first-meeting',
@@ -481,22 +471,16 @@ export class CompanionStore {
           cute: style.cute,
           action: style.action,
           custom: style.custom,
-          ...(style.userAddresses !== undefined && style.userAddresses.length > 0
-            ? { userAddresses: style.userAddresses.map(entry => ({ ...entry })) }
-            : {}),
+          ...pickDefined({
+            userAddresses: style.userAddresses?.length ? style.userAddresses.map(entry => ({ ...entry })) : undefined,
+          }),
         },
       },
     }
     return {
-      snapshot,
-      customSchedule,
-      body,
-      ambient,
-      ...(relationship === undefined ? {} : { relationship }),
-      ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
-      subjectiveInsights,
-      moodLevel,
-      moodLabel,
+      snapshot, customSchedule, body, ambient,
+      ...pickDefined({ relationship, recentPetMoment }),
+      subjectiveInsights, moodLevel, moodLabel,
     }
   }
 
@@ -517,8 +501,10 @@ export class CompanionStore {
     const posture = session === undefined ? undefined : this.postures.get(session)
     return {
       ...value,
-      ...(!this.moodEnabled() ? { moodEnabled: false } : {}),
-      ...(posture === undefined ? {} : { posture: structuredClone(posture) }),
+      ...pickDefined({
+        moodEnabled: this.moodEnabled() ? undefined : false,
+        posture: posture === undefined ? undefined : structuredClone(posture),
+      }),
     }
   }
   /** 根会话工具改变全局心情；持锁读取最新事件，结算后原子提交。
@@ -633,39 +619,16 @@ export class CompanionStore {
     if (!this.postures.has(session)) return undefined
     const validKinds: readonly string[] = ['explored', 'aha', 'confused']
     if (!validKinds.includes(input.kind)) return undefined
-    if (typeof input.topic !== 'string') return undefined
-    try {
-      checkNoCredentialRetention([input.topic])
-    } catch (credentialError) {
-      void credentialError
-      return undefined
-    }
-    const topic = sanitizeLearningField(input.topic, 32)
+    const topic = sanitizeSafeLearningText(input.topic, 32)
     if (topic === undefined) return undefined
-    let title: string | undefined
-    if (typeof input.title === 'string') {
-      let titleSafe = true
-      try { checkNoCredentialRetention([input.title]) }
-      catch (credentialError) { void credentialError; titleSafe = false }
-      if (titleSafe) title = sanitizeLearningField(input.title, 48)
-    }
-    let detail: string | undefined
-    if (typeof input.detail === 'string') {
-      let detailSafe = true
-      try { checkNoCredentialRetention([input.detail]) }
-      catch (credentialError) { void credentialError; detailSafe = false }
-      if (detailSafe) detail = sanitizeLearningField(input.detail, 160)
-    }
+    const title = sanitizeSafeLearningText(input.title, 48)
+    const detail = sanitizeSafeLearningText(input.detail, 160)
     const graphFilePath = sanitizeSafeLearningText(input.graphFilePath, 256)
     const sourceDoc = sanitizeLearningSourceDoc(input.sourceDoc)
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const signal: CompanionLearningSignal = {
-      kind: input.kind,
-      topic,
-      ...(title === undefined ? {} : { title }),
-      ...(detail === undefined ? {} : { detail }),
-      at: safeNow,
-      expiresAt: safeNow + LEARNING_SIGNAL_TTL_MS,
+      kind: input.kind, topic, ...pickDefined({ title, detail }),
+      at: safeNow, expiresAt: safeNow + LEARNING_SIGNAL_TTL_MS,
     }
     const existing = (this.learningTrails.get(session) ?? []).filter(item => item.expiresAt > safeNow)
     const latest = existing.at(-1)
@@ -707,12 +670,14 @@ export class CompanionStore {
     const sourceDoc = anchors?.sourceDoc ?? existing?.sourceDoc
     const nextEntry: CompanionLearningHighlight = {
       topic: signal.topic,
-      ...(signal.title !== undefined ? { title: signal.title } : existing?.title !== undefined ? { title: existing.title } : {}),
       kind: preserveExistingKind ? existing.kind : signal.kind,
       at: signal.at,
-      ...(sessionId === undefined ? {} : { sessionId }),
-      ...(graphFilePath === undefined ? {} : { graphFilePath }),
-      ...(sourceDoc === undefined ? {} : { sourceDoc: { ...sourceDoc } }),
+      ...pickDefined({
+        title: signal.title ?? existing?.title,
+        sessionId,
+        graphFilePath,
+        sourceDoc: sourceDoc === undefined ? undefined : { ...sourceDoc },
+      }),
     }
     if (existingIdx >= 0) this.learningHighlights.splice(existingIdx, 1)
     this.learningHighlights.unshift(nextEntry)
@@ -881,21 +846,7 @@ export class CompanionStore {
           await this.body.recordInteractionCount(spec.counterKind, signal)
         }
       } catch (error) {
-        if (bodyRollback !== undefined) {
-          try {
-            await this.body.restoreRollbackState(bodyRollback)
-          } catch (rollbackError) {
-            try {
-              await this.body.resyncFromDisk()
-            } catch (resyncError) {
-              console.warn('companion: body rollback and disk resync failed after pet interaction failure', {
-                rollbackError,
-                resyncError,
-              })
-            }
-            console.warn('companion: failed to restore body rollback state after pet interaction failure; resynced from disk', rollbackError)
-          }
-        }
+        if (bodyRollback !== undefined) await this.body.rollbackOrResync(bodyRollback, 'after pet interaction failure')
         throw error
       }
       if (action === 'petting') {
@@ -978,12 +929,23 @@ export class CompanionStore {
       this.personaRevision += 1
     }, signal)
   }
-  /** 用户一键控制全局静默免打扰开关，即时写入并约束所有表达入口。
+  /** 用户一键控制全局静默免打扰开关，即时写入并约束所有表达入口；取消静默时同步解除 `focus-silent` 预设覆盖。
    * @param silent - 用户明确选择的免打扰状态。
    * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
    */
   setSilent(silent: boolean, signal?: AbortSignal): Promise<void> {
-    return this.mutate((next) => { next.silent = boolean(silent) }, signal)
+    const nextSilent = boolean(silent)
+    const shouldClearFocusSilent = (): boolean =>
+      !nextSilent && (this.vibePreset === 'focus-silent' || this.vibeProactivityOverride === 0)
+    return this.mutate((next) => { next.silent = nextSilent }, signal, {
+      proactivityOverride: () => (shouldClearFocusSilent() ? undefined : this.vibeProactivityOverride),
+      afterCommit: () => {
+        if (!shouldClearFocusSilent()) return
+        this.vibePreset = undefined
+        this.vibeProactivityOverride = undefined
+        this.defaultPosture = restoreNormalPosturesFromFocusSilent(this.postures)
+      },
+    })
   }
   /** 用户可控制模拟附录是否参与表达；不创建长期记忆。
    * @param enabled - 用户入口明确选择的开关值。
@@ -1097,9 +1059,7 @@ export class CompanionStore {
         path: this.path,
         skipWriteIfUnchanged: true,
         change: (next) => {
-          const reconciled = reconcileGrowthWithMemoryChange(next.growth, impact, {
-            ...(options?.exists === undefined ? {} : { exists: options.exists }),
-          })
+          const reconciled = reconcileGrowthWithMemoryChange(next.growth, impact, pickDefined({ exists: options?.exists }))
           if (reconciled.changedIds.length > 0) {
             next.growth = reconciled.updated
             mutated = true
@@ -1250,9 +1210,8 @@ export class CompanionStore {
     const settings = this.life.currentSettings()
     const body = this.body.overview(month, day, this.settledCanonicalVitals(safeNow), schedule, safeNow)
     return {
-      ...body,
-      moodEnabled: settings.moodEnabled,
-      ...(settings.moodEnabled && body.config.enabled ? { moodLabel: this.settledMoodLabel(safeNow) } : {}),
+      ...body, moodEnabled: settings.moodEnabled,
+      ...pickDefined({ moodLabel: settings.moodEnabled && body.config.enabled ? this.settledMoodLabel(safeNow) : undefined }),
     }
   }
 
@@ -1314,7 +1273,7 @@ export class CompanionStore {
       body: { config: this.body.configSnapshot(), day },
       life: this.life.relationshipDigest(),
       now: safeNow,
-      ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
+      ...pickDefined({ sharedMemoryCount }),
     })
   }
 
@@ -1345,32 +1304,23 @@ export class CompanionStore {
     )
     const recentPetMoment = this.getRecentPetMoment(safeNow)
     const relationship = computeRelationshipSummary({
-      body,
-      life: this.life.relationshipDigest(),
-      now: safeNow,
-      ...(sharedMemoryCount === undefined ? {} : { sharedMemoryCount }),
+      body, life: this.life.relationshipDigest(), now: safeNow, ...pickDefined({ sharedMemoryCount }),
     })
     const { autoScheduleEnabled } = normalizeAutoScheduleSettings(settings)
     const teachingStyle = settings.teachingStyle ?? 'balanced'
     const highlights = this.learningHighlights.map(cloneLearningHighlight)
     return {
-      name: this.record.name,
-      silent: this.record.silent,
-      moodLabel,
+      name: this.record.name, silent: this.record.silent, moodLabel,
       vitals: {
-        hunger: vitals.current.hunger,
-        thirst: vitals.current.thirst,
-        sleepiness: vitals.current.sleepiness,
-        label: vitals.label,
+        hunger: vitals.current.hunger, thirst: vitals.current.thirst,
+        sleepiness: vitals.current.sleepiness, label: vitals.label,
       },
-      ambientNow,
-      ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
-      relationship,
-      autoScheduleEnabled,
-      diaryHour: settings.diaryHour,
-      vibePreset: this.vibePreset ?? 'normal-buddy',
-      teachingStyle,
-      ...(highlights.length > 0 ? { recentLearningHighlights: highlights } : {}),
+      ambientNow, relationship, autoScheduleEnabled, diaryHour: settings.diaryHour,
+      vibePreset: this.vibePreset ?? 'normal-buddy', teachingStyle,
+      ...pickDefined({
+        recentPetMoment,
+        recentLearningHighlights: highlights.length > 0 ? highlights : undefined,
+      }),
     }
   }
 
@@ -1453,37 +1403,24 @@ export class CompanionStore {
       }
 
       const validateMoodPreconditions = async () => {
-        if (!this.moodEnabled() || !this.life.currentSettings().moodEnabled) {
-          throw new Error('companion: mood is disabled')
-        }
-        if (session !== undefined && !this.postures.has(session)) {
-          throw new Error('companion: root Session is not attached')
-        }
+        if (!this.moodEnabled() || !this.life.currentSettings().moodEnabled) throw new Error('companion: mood is disabled')
+        if (session !== undefined && !this.postures.has(session)) throw new Error('companion: root Session is not attached')
         const persistedMood = await readMood(siblingStorePath(this.path, 'mood.json'))
-        if (persistedMood === undefined) {
-          throw new Error('companion: mood file disappeared')
-        }
+        if (persistedMood === undefined) throw new Error('companion: mood file disappeared')
         this.assertSnapshot(this.record, decayMood(persistedMood, now))
       }
 
       await validateMoodPreconditions()
       const beforeBodyState = this.body.snapshot(beforeSnapshot.vitals.current, schedule, now)
       const pacing = evaluateBodyActionCooldown({
-        action,
-        now,
-        lastBodyAction: this.lastBodyAction,
-        lastBodyActionAt: this.lastBodyActionAt,
-        bodyActionStreak: this.bodyActionStreak,
-        lastEffectiveSootheIntimacyAt: this.lastEffectiveSootheIntimacyAt,
-        beforeBodyState,
-        beforeBodyOverview,
+        action, now, lastBodyAction: this.lastBodyAction, lastBodyActionAt: this.lastBodyActionAt,
+        bodyActionStreak: this.bodyActionStreak, lastEffectiveSootheIntimacyAt: this.lastEffectiveSootheIntimacyAt,
+        beforeBodyState, beforeBodyOverview,
       })
 
       const bodyRollback = await this.body.captureRollbackState()
       await this.body.act(action, signal, beforeSnapshot.vitals.current, schedule, {
-        persistSoothe: pacing.persistSoothe,
-        fatigue: pacing.fatigue,
-        beforeWrite: validateMoodPreconditions,
+        persistSoothe: pacing.persistSoothe, fatigue: pacing.fatigue, beforeWrite: validateMoodPreconditions,
       })
 
       let afterBodyOverview!: BodyOverview
@@ -1493,42 +1430,17 @@ export class CompanionStore {
         const afterBodyState = this.body.snapshot()
         afterNow = Math.max(now, afterBodyState.physiology.lastUpdate)
         afterBodyOverview = this.body.overview(month, day, beforeSnapshot.vitals.current, schedule, afterNow)
-        const afterIrritability = bodyMetricValue(afterBodyOverview.derived, 'irritability')
-
         transition = buildBodyActionTransition({
-          action,
-          fatigue: pacing.fatigue,
-          saturated: pacing.saturated,
-          beforeMood: beforeSnapshot.mood,
-          beforeBody: beforeBodyState,
-          beforeIrritability: pacing.beforeIrritability,
-          afterBody: afterBodyState,
-          afterIrritability,
+          action, fatigue: pacing.fatigue, saturated: pacing.saturated, beforeMood: beforeSnapshot.mood,
+          beforeBody: beforeBodyState, beforeIrritability: pacing.beforeIrritability,
+          afterBody: afterBodyState, afterIrritability: bodyMetricValue(afterBodyOverview.derived, 'irritability'),
         })
-
-        await this.commitMood(
-          session,
-          {
-            ...(transition.nextLabel === undefined ? {} : { label: transition.nextLabel }),
-            reason: '搭子互动调整模拟心情',
-            ...(transition.deltas === undefined ? {} : { deltas: transition.deltas }),
-          },
-          signal,
-        )
+        await this.commitMood(session, {
+          ...pickDefined({ label: transition.nextLabel, deltas: transition.deltas }),
+          reason: '搭子互动调整模拟心情',
+        }, signal)
       } catch (error) {
-        try {
-          await this.body.restoreRollbackState(bodyRollback)
-        } catch (rollbackError) {
-          try {
-            await this.body.resyncFromDisk()
-          } catch (resyncError) {
-            console.warn('companion: body rollback and disk resync failed after mood commit failure', {
-              rollbackError,
-              resyncError,
-            })
-          }
-          console.warn('companion: failed to restore body rollback state after mood commit failure; resynced from disk', rollbackError)
-        }
+        await this.body.rollbackOrResync(bodyRollback, 'after mood commit failure')
         throw error
       }
 

@@ -24,6 +24,7 @@ import {
   EMPTY_SESSION_AGGREGATE_SNAPSHOT,
   readSessionAggregateSnapshot,
   useKnowledgeFileCount,
+  type SessionAggregateSourceItem,
 } from '../session-aggregate-definition.ts'
 import {
   setSessionAggregateCardOpen,
@@ -41,6 +42,23 @@ const MODAL_PAGE_SIZE = 20
 
 type ExplorerModalKind = 'outputs' | 'subagents' | 'sources' | null
 type SubagentFilterStatus = 'all' | 'running' | 'completed' | 'error'
+
+function formatSourceTitle(
+  source: SessionAggregateSourceItem,
+  tr: (key: ConversationKey, params?: Record<string, string | number>) => string,
+): string {
+  if (source.kind === 'knowledge') {
+    const m = /^kb:.+#(\d+)$/u.exec(source.key)
+    const page = m !== null ? Number(m[1]) : 0
+    if (Number.isInteger(page) && page > 0) {
+      const name = source.title.replace(/ · p\.\d+$/u, '')
+      if (name.length > 0) {
+        return tr('aggregate.sourcesKnowledgeCitationWithPage', { name, page: String(page) })
+      }
+    }
+  }
+  return source.title
+}
 
 /** One child subagent row derived from live Session projections. */
 export interface AggregateSubagentItem {
@@ -95,6 +113,34 @@ interface ChildSummarySlice {
   readonly title?: string | undefined
   readonly timing?: RawSubagentTiming | undefined
   readonly tokens?: number | undefined
+}
+
+interface ProjectedMemoryActivitySlice {
+  readonly recalledCount: number
+  readonly writtenCount: number
+}
+
+function parseNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined
+}
+
+function parseMemoryActivityProjection(values: unknown): ProjectedMemoryActivitySlice | undefined {
+  if (!isRecord(values) || !isRecord(values.avenloMemoryActivity)) return undefined
+  const recalledCount = parseNonNegativeInt(values.avenloMemoryActivity.recalledCount)
+  const writtenCount = parseNonNegativeInt(values.avenloMemoryActivity.writtenCount)
+  if (recalledCount === undefined || writtenCount === undefined) return undefined
+  return { recalledCount, writtenCount }
+}
+
+function equalMemoryActivityProjection(
+  left: ProjectedMemoryActivitySlice | undefined,
+  right: ProjectedMemoryActivitySlice | undefined,
+): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
+  return left.recalledCount === right.recalledCount && left.writtenCount === right.writtenCount
 }
 
 function parseSubagentCatalog(values: unknown): readonly RawSubagentCatalogEntry[] {
@@ -614,6 +660,10 @@ export function SessionAggregateCard({
     state => pickChildSummaries(state.projectionsBySession[sessionId]?.values, state.byId),
     equalChildSummaries,
   )
+  const projectedMemory = useSessions(
+    state => parseMemoryActivityProjection(state.projectionsBySession[sessionId]?.values),
+    equalMemoryActivityProjection,
+  )
   const cwd = useSessions(state => state.byId[sessionId]?.cwd)
   const runningStatuses = useSessionStatus(selectSessionRunningEntries, equalSessionRunningEntries)
   const knowledgeFileCount = useKnowledgeFileCount(sessionId)
@@ -700,10 +750,11 @@ export function SessionAggregateCard({
     if (activeModal !== 'sources') return []
     if (normalizedQuery.length === 0) return aggregate.sources.items
     return aggregate.sources.items.filter(item =>
-      item.title.toLocaleLowerCase().includes(normalizedQuery)
+      formatSourceTitle(item, tr).toLocaleLowerCase().includes(normalizedQuery)
+      || item.title.toLocaleLowerCase().includes(normalizedQuery)
       || (item.url?.toLocaleLowerCase().includes(normalizedQuery) ?? false),
     )
-  }, [activeModal, aggregate.sources.items, normalizedQuery])
+  }, [activeModal, aggregate.sources.items, normalizedQuery, tr])
 
   if (!open) return null
 
@@ -721,8 +772,10 @@ export function SessionAggregateCard({
   if (subagents.errorCount > 0) subagentStatParts.push(tr('aggregate.subagentsError', { count: subagents.errorCount }))
   const subagentStatSummary = subagentStatParts.join(' · ')
 
-  const memorySummary = `${tr('aggregate.memoryRecalled', { count: aggregate.memory.recalledCount })} · ${tr('aggregate.memoryWritten', { count: aggregate.memory.writtenCount })}`
-  const hasMemoryActivity = aggregate.memory.recalledCount > 0 || aggregate.memory.writtenCount > 0
+  const recalledCount = Math.max(aggregate.memory.recalledCount, projectedMemory?.recalledCount ?? 0)
+  const writtenCount = Math.max(aggregate.memory.writtenCount, projectedMemory?.writtenCount ?? 0)
+  const memorySummary = `${tr('aggregate.memoryRecalled', { count: recalledCount })} · ${tr('aggregate.memoryWritten', { count: writtenCount })}`
+  const hasMemoryActivity = recalledCount > 0 || writtenCount > 0
 
   const webItemCount = aggregate.sources.items.filter(item => item.kind !== 'knowledge').length
   const kbItemCount = aggregate.sources.items.filter(item => item.kind === 'knowledge').length
@@ -1059,6 +1112,7 @@ export function SessionAggregateCard({
                       : tr('aggregate.sourcesKindSearch')
                   const safeUrl = isSafeExternalUrl(source.url)
                   const SourceGlyph = source.kind === 'knowledge' ? BookGlyph : GlobeGlyph
+                  const displayTitle = formatSourceTitle(source, tr)
                   return (
                     <li key={source.key} className={css.modalListItem}>
                       {safeUrl ? (
@@ -1074,20 +1128,20 @@ export function SessionAggregateCard({
                           </span>
                           <span className={css.modalItemMain}>
                             <span className={css.modalItemTitleLine}>
-                              <span className={css.modalItemTitle}>{source.title}</span>
+                              <span className={css.modalItemTitle}>{displayTitle}</span>
                               <span className={css.subagentModeTag}>{kindLabel}</span>
                             </span>
                             <span className={css.modalItemSub}>{source.url}</span>
                           </span>
                         </a>
                       ) : (
-                        <div className={css.modalSourceStaticRow} title={source.title}>
+                        <div className={css.modalSourceStaticRow} title={displayTitle}>
                           <span className={css.sourceGlyph} aria-hidden="true">
                             <SourceGlyph />
                           </span>
                           <span className={css.modalItemMain}>
                             <span className={css.modalItemTitleLine}>
-                              <span className={css.modalItemTitle}>{source.title}</span>
+                              <span className={css.modalItemTitle}>{displayTitle}</span>
                               <span className={css.subagentModeTag}>{kindLabel}</span>
                             </span>
                           </span>
@@ -1308,23 +1362,26 @@ export function SessionAggregateCard({
               {sourcesExpanded && aggregate.sources.items.length > 0 && (
                 <>
                   <ul className={css.sourceLinkList}>
-                    {visibleInlineSources.map(source => (
-                      <li key={source.key}>
-                        {isSafeExternalUrl(source.url) ? (
-                          <a
-                            className={css.sourceLink}
-                            href={source.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={source.url}
-                          >
-                            {source.title}
-                          </a>
-                        ) : (
-                          <span className={css.sourceQueryText} title={source.title}>{source.title}</span>
-                        )}
-                      </li>
-                    ))}
+                    {visibleInlineSources.map((source) => {
+                      const displayTitle = formatSourceTitle(source, tr)
+                      return (
+                        <li key={source.key}>
+                          {isSafeExternalUrl(source.url) ? (
+                            <a
+                              className={css.sourceLink}
+                              href={source.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={source.url}
+                            >
+                              {displayTitle}
+                            </a>
+                          ) : (
+                            <span className={css.sourceQueryText} title={displayTitle}>{displayTitle}</span>
+                          )}
+                        </li>
+                      )
+                    })}
                   </ul>
                   {hasMoreSources && (
                     <button

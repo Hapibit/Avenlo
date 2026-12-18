@@ -1106,6 +1106,23 @@ describe('running and lock semantics', () => {
     expect(sink).toHaveBeenCalledWith('按钮插话', [], 'steer', expect.any(AbortSignal))
   })
 
+  it.each(['queue', 'steer'] as const)('keeps Stop alongside %s without submitting or clearing a draft', (busyEnter) => {
+    const { view, shell, stop, sink, session } = bench({ running: true, busyEnter })
+    writeDraft(shell, '保留我的草稿')
+    const send = view.getByRole('button', { name: busyEnter === 'steer' ? '插话发送' : '排队发送' })
+    const halt = view.getByRole('button', { name: '停止生成' })
+    expect(send.compareDocumentPosition(halt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    halt.focus()
+    expect(document.activeElement).toBe(halt)
+    fireEvent.click(halt)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(sink).not.toHaveBeenCalled()
+    act(() => { session.set(snapshotOf({ running: false })) })
+    expect(shell.snapshot.draft).toBe('保留我的草稿')
+    expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()
+    expect(view.getByRole('button', { name: '发送消息' }).hasAttribute('disabled')).toBe(false)
+  })
+
   it('running Send relabels when the busy-state preference changes live', () => {
     const { button, busyEnter, sink } = bench({ running: true, draft: '跟随设置' })
     expect(button.getAttribute('aria-label')).toBe('排队发送')
@@ -1144,6 +1161,12 @@ describe('running and lock semantics', () => {
     })
     expect(pending.button.getAttribute('aria-label')).toBe('发送消息')
     expect(pending.button.disabled).toBe(true)
+    expect(pending.interruptButton?.disabled).toBe(false)
+    fireEvent.click(pending.interruptButton!)
+    expect(pending.stop).toHaveBeenCalledOnce()
+    expect(pending.sink).not.toHaveBeenCalled()
+    expect(pending.shell.snapshot.attachmentIds).toEqual([file.id])
+    expect(pending.shell.snapshot.draft).toBe('带附件')
 
     // A failed upload holds the same gate until it is retried or removed.
     const failed = bench({
@@ -1175,8 +1198,12 @@ describe('running and lock semantics', () => {
       file: new File([Uint8Array.of(1)], 'pixel.png', { type: 'image/png' }),
       previewUrl: 'blob:pixel',
     }
-    const { button, sink } = bench({ running: true, attachments: [attachment] })
+    const { button, sink, interruptButton, shell, stop } = bench({ running: true, attachments: [attachment] })
     expect(button.getAttribute('aria-label')).toBe('排队发送')
+    fireEvent.click(interruptButton!)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(shell.snapshot.attachmentIds).toEqual([attachment.id])
+    expect(sink).not.toHaveBeenCalled()
     fireEvent.click(button)
     expect(sink).toHaveBeenCalledWith('', ['draft-1'], 'queue', expect.any(AbortSignal))
     await vi.waitFor(() => { expect(button.getAttribute('aria-label')).toBe('停止生成') })

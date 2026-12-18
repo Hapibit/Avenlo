@@ -5,6 +5,7 @@
  * Strictly acyclic: depends only on leaf modules and `store-evolution` / `store-context` / `store-lifecycle`.
  */
 import { constants, copyFile, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { CueBuffer } from './cues.ts'
@@ -15,8 +16,16 @@ import {
 } from './belief-engine.ts'
 import { parseMemories, parseRecent, readDocument, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { contentRevision } from './evolution.ts'
+import { newerIsoTimestamp, pickDefined } from './internal-helpers.ts'
 import { computeCardRelativePath, syncMaterializedCards, type WorkspaceAnchorIdentity } from './memory-cards.ts'
-import { appendMemoryOpAndHead, readCommitHead, scopeKeyOf, type MemoryCommitHead, type MemoryOpEntry } from './ops-log.ts'
+import {
+  appendMemoryOpAndHead,
+  readCommitHead,
+  reportMemoryUnexpectedFallback,
+  scopeKeyOf,
+  type MemoryCommitHead,
+  type MemoryOpEntry,
+} from './ops-log.ts'
 import { emptyPreferences, parsePreferences, type MemoryPreferencesDocument } from './preferences.ts'
 import {
   applyRetrievalFeedback,
@@ -51,7 +60,6 @@ import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { SemanticIndex } from './semantic.ts'
 import { copies } from './store-context.ts'
 import { computeEbbinghausScore, isSessionSource } from './store-evolution.ts'
-import { newerIsoTimestamp } from './store-lifecycle.ts'
 import type {
   MemoryBeliefState,
   MemoryDomain,
@@ -96,38 +104,30 @@ export class MemoryUsageTracker {
   private readonly dirtyUtilityDeltas = new Map<MemoryId, { readonly delta: number; readonly floor: number }>()
   private dirtyMemoHarnessState = false
   private memoHarnessState: MemoHarnessState = defaultMemoHarnessState()
-
-  /**
-   * Hydrate retrieval stats, persisted belief states, and MemoHarness state from the SQLite runtime database on store open.
-   * @param runtimeDb - SQLite runtime database backing retrieval stats, beliefs, and metadata.
-   */
-  hydrateFromRuntimeDb(runtimeDb: MemoryRuntimeDb): void {
-    this.retrievalStatsCache.clear()
-    this.beliefOverlayCache.clear()
-    this.dirtyUsageIds.clear()
-    this.dirtyBeliefIds.clear()
-    this.dirtyUtilityDeltas.clear()
-    this.dirtyMemoHarnessState = false
-    const hydratedStats = runtimeDb.loadRetrievalStats()
-    for (const [cardId, stat] of hydratedStats.entries()) {
-      this.retrievalStatsCache.set(cardId, { ...stat })
-    }
-    const hydratedBeliefs = runtimeDb.loadBeliefStates()
-    for (const [cardId, belief] of hydratedBeliefs.entries()) {
-      this.beliefOverlayCache.set(cardId, belief)
-    }
-    this.memoHarnessState = parseMemoHarnessState(runtimeDb.getMetaValue('memo_harness_state'))
+  private usageOverlayRev = 0
+  get overlayRevision(): number { return this.usageOverlayRev }
+  private mergeStatCache(id: MemoryId, count: number, lastRetrievedAt: string, utilityScore?: number): void {
+    const prev = this.retrievalStatsCache.get(id)
+    this.retrievalStatsCache.set(id, {
+      count: Math.max(prev?.count ?? 0, count),
+      lastRetrievedAt: prev === undefined ? lastRetrievedAt : newerIsoTimestamp(prev.lastRetrievedAt, lastRetrievedAt),
+      utilityScore: utilityScore ?? prev?.utilityScore ?? 0,
+    })
+    this.usageOverlayRev += 1
   }
 
-  /**
-   * Whether any derived retrieval usage counters or failed SQLite belief/feedback writes are pending flush.
-   * @returns `true` when dirty usage counters or pending SQLite retries remain unflushed.
-   */
+  /** Hydrate retrieval stats, persisted belief states, and MemoHarness state from SQLite on store open. */
+  hydrateFromRuntimeDb(runtimeDb: MemoryRuntimeDb): void {
+    this.clear()
+    for (const [cardId, stat] of runtimeDb.loadRetrievalStats().entries()) this.retrievalStatsCache.set(cardId, { ...stat })
+    for (const [cardId, belief] of runtimeDb.loadBeliefStates().entries()) this.beliefOverlayCache.set(cardId, belief)
+    this.memoHarnessState = parseMemoHarnessState(runtimeDb.getMetaValue('memo_harness_state'))
+    this.usageOverlayRev += 1
+  }
+  /** Whether any derived retrieval usage counters or failed SQLite belief/feedback writes are pending flush. */
   hasDirtyUsage(): boolean {
-    return this.dirtyUsageIds.size > 0
-      || this.dirtyBeliefIds.size > 0
-      || this.dirtyMemoHarnessState
-      || this.dirtyUtilityDeltas.size > 0
+    return this.dirtyUsageIds.size > 0 || this.dirtyBeliefIds.size > 0
+      || this.dirtyMemoHarnessState || this.dirtyUtilityDeltas.size > 0
   }
 
   /**
@@ -235,11 +235,9 @@ export class MemoryUsageTracker {
     } = {},
   ): MemoryBeliefState {
     const prev = this.beliefOverlayCache.get(id) ?? options.baseBelief
-    const next = updateBeliefState(prev, outcome, {
-      ...(options.weight === undefined ? {} : { weight: options.weight }),
-      ...(options.condition === undefined ? {} : { condition: options.condition }),
-      ...(options.nowIso === undefined ? {} : { nowIso: options.nowIso }),
-    })
+    const next = updateBeliefState(prev, outcome, pickDefined({
+      weight: options.weight, condition: options.condition, nowIso: options.nowIso,
+    }))
     this.beliefOverlayCache.set(id, next)
     this.dirtyBeliefIds.add(id)
     return next
@@ -330,19 +328,12 @@ export class MemoryUsageTracker {
     )
     const out: MemoryRecord[] = []
     for (const row of matched) {
-      const prevStat = this.retrievalStatsCache.get(row.id)
       const persisted = updatedStats.get(row.id)
-      const nextCount = persisted !== undefined
-        ? Math.max(row.useCount, persisted.count)
-        : this.effectiveUseCountOf(row) + 1
+      const nextCount = persisted !== undefined ? Math.max(row.useCount, persisted.count) : this.effectiveUseCountOf(row) + 1
       const nextLastUsedAt = persisted !== undefined
         ? newerIsoTimestamp(row.lastUsedAt, persisted.lastRetrievedAt)
         : newerIsoTimestamp(this.effectiveLastUsedAtOf(row), nowIso)
-      this.retrievalStatsCache.set(row.id, {
-        count: nextCount,
-        lastRetrievedAt: nextLastUsedAt,
-        utilityScore: prevStat?.utilityScore ?? 0,
-      })
+      this.mergeStatCache(row.id, nextCount, nextLastUsedAt)
       this.dirtyUsageIds.add(row.id)
       const cloned = structuredClone(row)
       cloned.useCount = nextCount
@@ -352,43 +343,22 @@ export class MemoryUsageTracker {
     return out
   }
 
-  /**
-   * Reconcile cached stats and clear flushed dirty IDs after a locked `mutate()` document write.
-   * @param runtimeDb - Derived SQLite runtime database.
-   * @param records - Committed document records.
-   * @param flushedSnapshots - Flushed usage snapshots captured prior to write.
-   */
+  /** Reconcile cached stats and clear flushed dirty IDs after a locked `mutate()` document write. */
   syncAfterDocumentWrite(
-    runtimeDb: MemoryRuntimeDb,
-    records: readonly MemoryRecord[],
-    flushedSnapshots: ReadonlyMap<MemoryId, FlushedUsageSnapshot>,
+    runtimeDb: MemoryRuntimeDb, records: readonly MemoryRecord[], flushedSnapshots: ReadonlyMap<MemoryId, FlushedUsageSnapshot>,
   ): void {
-    // Keep derived stats in sync when mutate() itself incremented usage (e.g. duplicate remember) without dropping concurrent recalls.
     for (const row of records) {
       const cachedStat = this.retrievalStatsCache.get(row.id)
       if (cachedStat !== undefined && row.useCount > cachedStat.count) {
-        this.retrievalStatsCache.set(row.id, {
-          count: row.useCount,
-          lastRetrievedAt: newerIsoTimestamp(cachedStat.lastRetrievedAt, row.lastUsedAt),
-          utilityScore: cachedStat.utilityScore,
-        })
+        this.mergeStatCache(row.id, row.useCount, row.lastUsedAt, cachedStat.utilityScore)
         runtimeDb.recordRetrievalStats([{ id: row.id, baseUseCount: Math.max(0, row.useCount - 1) }], row.lastUsedAt)
       }
     }
     this.clearFlushedDirtyIds(flushedSnapshots)
   }
 
-  /**
-   * Sync SQLite and in-memory stats after a locked format-1/expiry matched-usage write.
-   * @param runtimeDb - Derived SQLite runtime database.
-   * @param matched - Records updated on disk.
-   * @param explicitNowIso - Optional explicit retrieval timestamp.
-   */
-  syncAfterMatchedUsageWrite(
-    runtimeDb: MemoryRuntimeDb,
-    matched: readonly MemoryRecord[],
-    explicitNowIso?: string,
-  ): void {
+  /** Sync SQLite and in-memory stats after a locked format-1/expiry matched-usage write. */
+  syncAfterMatchedUsageWrite(runtimeDb: MemoryRuntimeDb, matched: readonly MemoryRecord[], explicitNowIso?: string): void {
     if (matched.length === 0) return
     const stats = runtimeDb.recordRetrievalStats(
       matched.map(r => ({ id: r.id, baseUseCount: Math.max(0, r.useCount - 1) })),
@@ -396,35 +366,21 @@ export class MemoryUsageTracker {
     )
     for (const row of matched) {
       const persisted = stats.get(row.id)
-      const prevStat = this.retrievalStatsCache.get(row.id)
-      this.retrievalStatsCache.set(row.id, {
-        count: Math.max(row.useCount, persisted?.count ?? row.useCount),
-        lastRetrievedAt: newerIsoTimestamp(row.lastUsedAt, persisted?.lastRetrievedAt ?? row.lastUsedAt),
-        utilityScore: prevStat?.utilityScore ?? 0,
-      })
+      this.mergeStatCache(
+        row.id, Math.max(row.useCount, persisted?.count ?? row.useCount), persisted?.lastRetrievedAt ?? row.lastUsedAt,
+      )
       this.dirtyUsageIds.delete(row.id)
     }
   }
 
-  /**
-   * Merge fresh SQLite stats onto `document` and compute which records need writing during flush.
-   * @param document - Loaded `memories.json` document to update.
-   * @param runtimeDb - Derived SQLite runtime database.
-   * @returns Prepared flush plan with flushed count and snapshot map.
-   */
+  /** Merge fresh SQLite stats onto `document` and compute which records need writing during flush. */
   prepareDirtyUsageFlush(document: MemoryDocument, runtimeDb: MemoryRuntimeDb): DirtyUsageFlushPlan {
     if (this.dirtyMemoHarnessState) {
-      if (runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))) {
-        this.dirtyMemoHarnessState = false
-      }
+      this.dirtyMemoHarnessState = !runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))
     }
     if (this.dirtyUtilityDeltas.size > 0) {
       for (const [id, pending] of [...this.dirtyUtilityDeltas.entries()]) {
-        const failBefore = runtimeDb.getPersistenceFailureCount()
-        runtimeDb.updateRetrievalUtility([id], pending.delta, pending.floor)
-        if (runtimeDb.getPersistenceFailureCount() === failBefore) {
-          this.dirtyUtilityDeltas.delete(id)
-        }
+        if (runtimeDb.updateRetrievalUtility([id], pending.delta, pending.floor) === 'ok') this.dirtyUtilityDeltas.delete(id)
       }
     }
     if (this.dirtyBeliefIds.size > 0) {
@@ -433,23 +389,14 @@ export class MemoryUsageTracker {
         const belief = this.beliefOverlayCache.get(id)
         if (belief !== undefined) beliefEntries.push({ cardId: id, belief })
       }
-      if (beliefEntries.length === 0) {
-        this.dirtyBeliefIds.clear()
-      } else if (runtimeDb.upsertBeliefStatesBatch(beliefEntries)) {
-        for (const entry of beliefEntries) {
-          this.dirtyBeliefIds.delete(entry.cardId)
-        }
+      if (beliefEntries.length === 0) this.dirtyBeliefIds.clear()
+      else if (runtimeDb.upsertBeliefStatesBatch(beliefEntries)) {
+        for (const entry of beliefEntries) this.dirtyBeliefIds.delete(entry.cardId)
       }
     }
     const pendingIds = [...this.dirtyUsageIds]
-    const freshStats = runtimeDb.loadRetrievalStats(pendingIds)
-    for (const [id, stat] of freshStats.entries()) {
-      const cur = this.retrievalStatsCache.get(id)
-      this.retrievalStatsCache.set(id, {
-        count: Math.max(cur?.count ?? 0, stat.count),
-        lastRetrievedAt: cur === undefined ? stat.lastRetrievedAt : newerIsoTimestamp(cur.lastRetrievedAt, stat.lastRetrievedAt),
-        utilityScore: stat.utilityScore,
-      })
+    for (const [id, stat] of runtimeDb.loadRetrievalStats(pendingIds).entries()) {
+      this.mergeStatCache(id, stat.count, stat.lastRetrievedAt, stat.utilityScore)
     }
     const flushedSnapshots = new Map<MemoryId, FlushedUsageSnapshot>()
     const presentIds = new Set<MemoryId>()
@@ -482,15 +429,7 @@ export class MemoryUsageTracker {
     }
   }
 
-  /**
-   * Apply one MemoHarness online feedback signal and update bounded utility scores in SQLite + cache.
-   * Protects pinned and `owner-ui` records from `causal_regression` penalties while keeping
-   * session-sourced records (including `T0_OWNER`) subject to causal regression attribution.
-   * @param runtimeDb - Derived SQLite runtime kernel storing `memo_harness_state` and `retrieval_stats`.
-   * @param event - Observed retrieval or causal feedback event.
-   * @param options - Optional Plan-mode read-only guard and record metadata lookup for causal protection.
-   * @returns Cloned snapshot of the updated MemoHarness calibration state.
-   */
+  /** Apply one MemoHarness online feedback signal and update bounded utility/belief state. */
   recordRetrievalFeedback(
     runtimeDb: MemoryRuntimeDb,
     event: RetrievalFeedbackEvent,
@@ -507,11 +446,7 @@ export class MemoryUsageTracker {
       return structuredClone(this.memoHarnessState)
     }
     this.memoHarnessState = applyRetrievalFeedback(this.memoHarnessState, event)
-    if (runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))) {
-      this.dirtyMemoHarnessState = false
-    } else {
-      this.dirtyMemoHarnessState = true
-    }
+    this.dirtyMemoHarnessState = !runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))
     if (event.recordIds !== undefined && event.recordIds.length > 0) {
       const delta = feedbackUtilityDelta(event.kind)
       if (delta !== 0) {
@@ -526,28 +461,25 @@ export class MemoryUsageTracker {
             })
             : uniqueIds
         if (targetIds.length > 0) {
-          const failBefore = runtimeDb.getPersistenceFailureCount()
-          runtimeDb.updateRetrievalUtility(targetIds, delta, floor)
-          const utilityPersisted = runtimeDb.getPersistenceFailureCount() === failBefore
+          const utilityPersisted = runtimeDb.updateRetrievalUtility(targetIds, delta, floor) === 'ok'
           const updatedBeliefEntries: { readonly cardId: MemoryId; readonly belief: MemoryBeliefState }[] = []
+          const beliefDirection = event.kind === 'causal_verified_pass'
+            ? 'support'
+            : event.kind === 'causal_regression'
+              ? 'refute'
+              : undefined
           for (const id of targetIds) {
             const prev = this.retrievalStatsCache.get(id)
+            const prevScore = prev !== undefined && Number.isFinite(prev.utilityScore) ? prev.utilityScore : 0
+            const nextScore = delta < 0 && prevScore <= floor
+              ? prevScore
+              : Math.max(floor, Math.min(UTILITY_MAX_SCORE, Math.round((prevScore + delta) * 10_000) / 10_000))
             if (prev !== undefined) {
-              const current = Number.isFinite(prev.utilityScore) ? prev.utilityScore : 0
-              if (delta < 0 && current <= floor) {
-                prev.utilityScore = current
-              } else {
-                const updated = Math.round((current + delta) * 10_000) / 10_000
-                prev.utilityScore = Math.max(floor, Math.min(UTILITY_MAX_SCORE, updated))
-              }
+              prev.utilityScore = nextScore
             } else {
-              const initial = Math.round(delta * 10_000) / 10_000
-              this.retrievalStatsCache.set(id, {
-                count: 0,
-                lastRetrievedAt: '',
-                utilityScore: Math.max(floor, Math.min(UTILITY_MAX_SCORE, initial)),
-              })
+              this.retrievalStatsCache.set(id, { count: 0, lastRetrievedAt: '', utilityScore: nextScore })
             }
+            this.usageOverlayRev += 1
             if (!utilityPersisted) {
               const prevPending = this.dirtyUtilityDeltas.get(id)
               this.dirtyUtilityDeltas.set(id, {
@@ -555,17 +487,11 @@ export class MemoryUsageTracker {
                 floor: prevPending === undefined ? floor : Math.min(prevPending.floor, floor),
               })
             }
-            const meta = options?.recordLookup?.(id)
-            if (event.kind === 'causal_verified_pass') {
-              const nextBelief = this.recordBeliefUpdate(id, 'support', {
+            if (beliefDirection !== undefined) {
+              const meta = options?.recordLookup?.(id)
+              const nextBelief = this.recordBeliefUpdate(id, beliefDirection, {
                 weight: 1.5,
-                ...(meta?.beliefState === undefined ? {} : { baseBelief: meta.beliefState }),
-              })
-              updatedBeliefEntries.push({ cardId: id, belief: nextBelief })
-            } else if (event.kind === 'causal_regression') {
-              const nextBelief = this.recordBeliefUpdate(id, 'refute', {
-                weight: 1.5,
-                ...(meta?.beliefState === undefined ? {} : { baseBelief: meta.beliefState }),
+                ...pickDefined({ baseBelief: meta?.beliefState }),
               })
               updatedBeliefEntries.push({ cardId: id, belief: nextBelief })
             }
@@ -581,46 +507,25 @@ export class MemoryUsageTracker {
     return structuredClone(this.memoHarnessState)
   }
 
-  /**
-   * Return a cloned snapshot of the current MemoHarness calibration state.
-   * @returns Cloned MemoHarness state.
-   */
-  getRetrievalHarnessState(): MemoHarnessState {
-    return structuredClone(this.memoHarnessState)
-  }
+  /** Return a cloned snapshot of the current MemoHarness calibration state. */
+  getRetrievalHarnessState(): MemoHarnessState { return structuredClone(this.memoHarnessState) }
+  /** Read the current MemoHarness recall threshold knobs (per-domain when calibrated, else global). */
+  getHarnessKnobs(domain?: MemoryDomain): MemoHarnessKnobs { return resolveHarnessKnobsForDomain(this.memoHarnessState, domain) }
 
-  /**
-   * Read the current MemoHarness recall threshold knobs (per-domain when calibrated, else global).
-   * @param domain - Optional memory domain.
-   * @returns Bounded MemoHarness retrieval knobs.
-   */
-  getHarnessKnobs(domain?: MemoryDomain): MemoHarnessKnobs {
-    return resolveHarnessKnobsForDomain(this.memoHarnessState, domain)
-  }
-
-  /**
-   * List active procedural/pitfall/experience memories whose cumulative utility score
-   * dropped below `threshold` due to repeated dismissals or corrections (for Auto-Dream & Health audit).
-   * @param records - Memory records to inspect.
-   * @param threshold - Maximum utility score included as flaky (default `-1.5`).
-   * @returns Bounded list of low-reliability procedural items.
-   */
+  /** List active procedural/pitfall/experience memories whose cumulative utility dropped below `threshold`. */
   listLowReliabilityProceduralItems(records: readonly MemoryRecord[], threshold = -1.5): MemoryFlakyProcedureItem[] {
     const PROCEDURAL_KINDS = new Set(['experience', 'pitfall', 'template', 'convention', 'feedback'])
     const flaky: MemoryFlakyProcedureItem[] = []
     for (const row of records) {
       if (row.status !== 'active') continue
-      const isProcedural = row.category === 'shared_experience'
-        || (row.kind !== undefined && PROCEDURAL_KINDS.has(row.kind))
-      if (!isProcedural) continue
+      if (row.category !== 'shared_experience' && (row.kind === undefined || !PROCEDURAL_KINDS.has(row.kind))) continue
       const score = this.retrievalStatsCache.get(row.id)?.utilityScore ?? 0
       if (score <= threshold) {
         const cleanText = row.text.trim().replace(/\s+/gu, ' ')
-        const domain: MemoryDomain = row.domain ?? (row.category === 'shared_experience' ? 'project' : 'daily')
         flaky.push({
           id: row.id,
           text: cleanText.length > 140 ? `${cleanText.slice(0, 139)}…` : cleanText,
-          domain,
+          domain: row.domain ?? (row.category === 'shared_experience' ? 'project' : 'daily'),
           utilityScore: Math.round(score * 100) / 100,
         })
       }
@@ -629,87 +534,45 @@ export class MemoryUsageTracker {
     return flaky.slice(0, 12)
   }
 
-  /**
-   * List active procedural/pitfall/experience memory IDs whose cumulative utility score
-   * dropped below `threshold` due to repeated dismissals or corrections (for Auto-Dream audit).
-   * @param records - Memory records to inspect.
-   * @param threshold - Maximum utility score included as flaky (default `-1.5`).
-   * @returns Bounded list of low-reliability procedural record IDs.
-   */
+  /** List low-reliability procedural record IDs for Auto-Dream audit. */
   listLowReliabilityProceduralIds(records: readonly MemoryRecord[], threshold = -1.5): MemoryId[] {
     return this.listLowReliabilityProceduralItems(records, threshold).map(item => item.id)
   }
 
-  /**
-   * Reconcile cached stats and MemoHarness state after syncing newer disk commits.
-   * @param runtimeDb - Derived SQLite runtime database.
-   * @param memories - Synchronized memory document.
-   */
+  /** Reconcile cached stats and MemoHarness state after syncing newer disk commits. */
   reconcileFromDisk(runtimeDb: MemoryRuntimeDb, memories: MemoryDocument): void {
-    const freshStats = runtimeDb.loadRetrievalStats()
-    const freshBeliefs = runtimeDb.loadBeliefStates()
-    const activeFreshIds = new Set<MemoryId>()
+    const freshStats = runtimeDb.loadRetrievalStats(), freshBeliefs = runtimeDb.loadBeliefStates()
     const activeAfterSync = memoryValidity(memories)
-    for (const row of memories.records) {
-      if (activeAfterSync(row.id)) activeFreshIds.add(row.id)
+    const activeFreshIds = new Set(memories.records.filter(r => activeAfterSync(r.id)).map(r => r.id))
+    for (const id of [...this.retrievalStatsCache.keys()]) {
+      if (activeFreshIds.has(id)) continue
+      this.retrievalStatsCache.delete(id); this.dirtyUsageIds.delete(id); this.dirtyUtilityDeltas.delete(id)
     }
-    for (const existingId of [...this.retrievalStatsCache.keys()]) {
-      if (!activeFreshIds.has(existingId)) {
-        this.retrievalStatsCache.delete(existingId)
-        this.dirtyUsageIds.delete(existingId)
-        this.dirtyUtilityDeltas.delete(existingId)
-      }
-    }
-    for (const existingBeliefId of [...this.beliefOverlayCache.keys()]) {
-      if (!activeFreshIds.has(existingBeliefId)) {
-        this.beliefOverlayCache.delete(existingBeliefId)
-        this.dirtyBeliefIds.delete(existingBeliefId)
-      }
-    }
-    for (const dirtyBeliefId of [...this.dirtyBeliefIds]) {
-      if (!activeFreshIds.has(dirtyBeliefId)) {
-        this.dirtyBeliefIds.delete(dirtyBeliefId)
-      }
+    for (const id of [...this.beliefOverlayCache.keys(), ...this.dirtyBeliefIds]) {
+      if (activeFreshIds.has(id)) continue
+      this.beliefOverlayCache.delete(id); this.dirtyBeliefIds.delete(id)
     }
     for (const [cardId, stat] of freshStats.entries()) {
-      if (!activeFreshIds.has(cardId)) continue
-      const cur = this.retrievalStatsCache.get(cardId)
-      this.retrievalStatsCache.set(cardId, {
-        count: Math.max(cur?.count ?? 0, stat.count),
-        lastRetrievedAt: cur === undefined ? stat.lastRetrievedAt : newerIsoTimestamp(cur.lastRetrievedAt, stat.lastRetrievedAt),
-        utilityScore: stat.utilityScore,
-      })
+      if (activeFreshIds.has(cardId)) this.mergeStatCache(cardId, stat.count, stat.lastRetrievedAt, stat.utilityScore)
     }
     for (const [cardId, belief] of freshBeliefs.entries()) {
-      if (!activeFreshIds.has(cardId)) continue
-      if (!this.dirtyBeliefIds.has(cardId)) {
-        this.beliefOverlayCache.set(cardId, belief)
-      }
+      if (activeFreshIds.has(cardId) && !this.dirtyBeliefIds.has(cardId)) this.beliefOverlayCache.set(cardId, belief)
     }
-    this.memoHarnessState = parseMemoHarnessState(runtimeDb.getMetaValue('memo_harness_state'))
+    if (!this.dirtyMemoHarnessState) this.memoHarnessState = parseMemoHarnessState(runtimeDb.getMetaValue('memo_harness_state'))
   }
 
-  /**
-   * Remove purged card IDs from in-memory usage, belief overlay, and dirty tracking caches.
-   * @param ids - Purged memory record IDs.
-   */
+  /** Remove purged card IDs from in-memory usage, belief overlay, and dirty tracking caches. */
   purgeIds(ids: readonly MemoryId[]): void {
     for (const id of ids) {
-      this.retrievalStatsCache.delete(id)
-      this.dirtyUsageIds.delete(id)
-      this.beliefOverlayCache.delete(id)
-      this.dirtyBeliefIds.delete(id)
-      this.dirtyUtilityDeltas.delete(id)
+      this.retrievalStatsCache.delete(id); this.dirtyUsageIds.delete(id)
+      this.beliefOverlayCache.delete(id); this.dirtyBeliefIds.delete(id); this.dirtyUtilityDeltas.delete(id)
     }
   }
 
   /** Clear all in-memory usage tracking, belief overlay, and dirty retry caches on store close. */
   clear(): void {
-    this.retrievalStatsCache.clear()
-    this.dirtyUsageIds.clear()
-    this.beliefOverlayCache.clear()
-    this.dirtyBeliefIds.clear()
-    this.dirtyUtilityDeltas.clear()
+    this.retrievalStatsCache.clear(); this.dirtyUsageIds.clear()
+    this.beliefOverlayCache.clear(); this.dirtyBeliefIds.clear(); this.dirtyUtilityDeltas.clear()
     this.dirtyMemoHarnessState = false
   }
 }
@@ -740,7 +603,7 @@ function feedbackUtilityDelta(kind: RetrievalFeedbackKind): number {
  */
 export async function upgradeLegacyMemoryDocument(memoryFile: string, document: MemoryDocument): Promise<void> {
   if (document.format === 1) {
-    const backupFile = memoryFile.replace('memories.json', 'memories.format1.backup.json')
+    const backupFile = join(dirname(memoryFile), 'memories.format1.backup.json')
     try {
       await copyFile(memoryFile, backupFile, constants.COPYFILE_EXCL)
     } catch (error) {
@@ -784,50 +647,18 @@ export interface PreparedMutationCommitDelta {
   readonly flushedSnapshots: Map<MemoryId, FlushedUsageSnapshot>
 }
 
-/**
- * Compare two memory records for content-level changes ignoring mutable retrieval counters.
- * @param prev - Previous memory record snapshot.
- * @param next - Candidate next memory record snapshot.
- * @returns `true` when all content, metadata, status, and scheduling fields match.
- */
+/** 穷举覆盖 `MemoryRecord` 除用量字段外的所有内容键；新增字段若漏配将直接编译报错。 */
+const CONTENT_KEY_MODES = {
+  id: 'scalar', factId: 'scalar', text: 'scalar', status: 'scalar', category: 'scalar', domain: 'scalar', kind: 'scalar', topic: 'scalar', mastery: 'scalar', createdAt: 'scalar', approvedBy: 'scalar', replaces: 'scalar', supersededBy: 'scalar', invalidatedBy: 'scalar', expiresAt: 'scalar', validFrom: 'scalar', validTo: 'scalar', serialNo: 'scalar', txId: 'scalar', bodyRef: 'scalar', bodySha256: 'scalar', contextCondition: 'scalar', trustTier: 'scalar', tier: 'scalar', transferability: 'scalar', artifactRef: 'scalar', slotKey: 'scalar', scene: 'scalar', occurredFrom: 'scalar', occurredTo: 'scalar', reusableKind: 'scalar', reuseCount: 'scalar', valueScore: 'scalar', conflictGroupId: 'scalar', evolutionIntent: 'scalar', draftReason: 'scalar', effectClosureHash: 'scalar', supersededAt: 'scalar',
+  scope: 'deep', source: 'deep', sourceIds: 'deep', tags: 'deep', globs: 'deep', facets: 'deep', anchoredPaths: 'deep', derivedFrom: 'deep', historyFrom: 'deep', merge: 'deep', conflictPeerIds: 'deep', fsrs: 'deep', proceduralSkill: 'deep', beliefState: 'deep',
+} as const satisfies Record<Exclude<keyof MemoryRecord, 'useCount' | 'lastUsedAt'>, 'scalar' | 'deep'>
+const CONTENT_SCALAR_KEYS = (Object.keys(CONTENT_KEY_MODES) as (keyof typeof CONTENT_KEY_MODES)[]).filter(k => CONTENT_KEY_MODES[k] === 'scalar')
+const CONTENT_DEEP_KEYS = (Object.keys(CONTENT_KEY_MODES) as (keyof typeof CONTENT_KEY_MODES)[]).filter(k => CONTENT_KEY_MODES[k] === 'deep')
+
 function sameContentRevision(prev: MemoryRecord, next: MemoryRecord): boolean {
   if (prev === next) return true
-  return prev.id === next.id
-    && prev.factId === next.factId
-    && prev.text === next.text
-    && prev.status === next.status
-    && prev.category === next.category
-    && prev.domain === next.domain
-    && prev.kind === next.kind
-    && prev.topic === next.topic
-    && prev.mastery === next.mastery
-    && prev.createdAt === next.createdAt
-    && prev.approvedBy === next.approvedBy
-    && prev.replaces === next.replaces
-    && prev.supersededBy === next.supersededBy
-    && prev.invalidatedBy === next.invalidatedBy
-    && prev.expiresAt === next.expiresAt
-    && prev.validFrom === next.validFrom
-    && prev.validTo === next.validTo
-    && prev.serialNo === next.serialNo
-    && prev.txId === next.txId
-    && prev.bodyRef === next.bodyRef
-    && prev.contextCondition === next.contextCondition
-    && prev.trustTier === next.trustTier
-    && prev.transferability === next.transferability
-    && prev.artifactRef === next.artifactRef
-    && prev.slotKey === next.slotKey
-    && (prev.scope === next.scope || isDeepStrictEqual(prev.scope, next.scope))
-    && (prev.source === next.source || isDeepStrictEqual(prev.source, next.source))
-    && (prev.tags === next.tags || isDeepStrictEqual(prev.tags, next.tags))
-    && (prev.globs === next.globs || isDeepStrictEqual(prev.globs, next.globs))
-    && (prev.facets === next.facets || isDeepStrictEqual(prev.facets, next.facets))
-    && (prev.anchoredPaths === next.anchoredPaths || isDeepStrictEqual(prev.anchoredPaths, next.anchoredPaths))
-    && (prev.derivedFrom === next.derivedFrom || isDeepStrictEqual(prev.derivedFrom, next.derivedFrom))
-    && (prev.historyFrom === next.historyFrom || isDeepStrictEqual(prev.historyFrom, next.historyFrom))
-    && (prev.fsrs === next.fsrs || isDeepStrictEqual(prev.fsrs, next.fsrs))
-    && (prev.proceduralSkill === next.proceduralSkill || isDeepStrictEqual(prev.proceduralSkill, next.proceduralSkill))
-    && (prev.beliefState === next.beliefState || isDeepStrictEqual(prev.beliefState, next.beliefState))
+  return CONTENT_SCALAR_KEYS.every(k => prev[k] === next[k])
+    && CONTENT_DEEP_KEYS.every(k => prev[k] === next[k] || isDeepStrictEqual(prev[k], next[k]))
 }
 
 function sameJsonItemArray<T>(prev: readonly T[], next: readonly T[]): boolean {
@@ -870,10 +701,7 @@ export function hasNonUsageMemoryDocumentChanges(prev: MemoryDocument, next: Mem
 
 /**
  * Assign monotonic serial numbers, transaction IDs, card body references, and stale-suspect flags
- * onto `next`, then overlay in-memory derived usage stats prior to atomic commit.
- * @param params - Pre-commit snapshot, candidate next document, watermarks, and tracker helpers.
- * @returns Prepared mutation commit delta.
- */
+/** Compute non-usage commit deltas (`serialNo`, `txId`, `validFrom`, `bodyRef`, `stale_suspect`) before atomic commit. */
 export function prepareMutationCommitDelta(params: {
   readonly before: Pick<MemoryDocument, 'records'>
   readonly next: MemoryDocument
@@ -884,15 +712,11 @@ export function prepareMutationCommitDelta(params: {
   readonly anchorLabelForScope: (scope: MemoryScope) => string | undefined
 }): PreparedMutationCommitDelta {
   const { before, next, currentCommitSeq, diskHead, runtimeDb, usageTracker, anchorLabelForScope } = params
-  const beforeById = new Map<MemoryId, MemoryRecord>()
-  for (const row of before.records) beforeById.set(row.id, row)
+  const beforeById = new Map<MemoryId, MemoryRecord>(before.records.map(row => [row.id, row]))
   const changedRecords: MemoryRecord[] = []
   const changedIdSet = new Set<MemoryId>()
   const markChanged = (row: MemoryRecord): void => {
-    if (!changedIdSet.has(row.id)) {
-      changedIdSet.add(row.id)
-      changedRecords.push(row)
-    }
+    if (!changedIdSet.has(row.id)) { changedIdSet.add(row.id); changedRecords.push(row) }
   }
   const newActiveRecords: MemoryRecord[] = []
   const replacedOldIds: MemoryId[] = []
@@ -900,36 +724,26 @@ export function prepareMutationCommitDelta(params: {
   const nextCommitSeq = computeNextCommitSeq(currentCommitSeq, next, diskHead)
   const txId = `tx_${randomUUID().slice(0, 12)}`
   let activeCount = 0
-  for (const r of next.records) {
-    if (r.status === 'active') activeCount += 1
-  }
+  for (const r of next.records) if (r.status === 'active') activeCount += 1
   const useTwoLevelBucket = activeCount > 500
-
   for (const row of next.records) {
     const prev = beforeById.get(row.id)
-    if (prev === undefined || !sameContentRevision(prev, row)) {
-      if (prev === undefined) {
-        row.serialNo = nextCommitSeq
-        row.txId = txId
-        if (row.status === 'active') {
-          if (row.validFrom === undefined) {
-            row.validFrom = row.createdAt
-          }
-          const anchorLabel = anchorLabelForScope(row.scope)
-          if (anchorLabel !== undefined || useTwoLevelBucket) {
-            row.bodyRef = computeCardRelativePath(row, {
-              ...(anchorLabel === undefined ? {} : { workspaceAnchorLabel: anchorLabel }),
-              useTwoLevelBucket,
-            })
-          }
+    if (prev !== undefined && sameContentRevision(prev, row)) continue
+    if (prev === undefined) {
+      row.serialNo = nextCommitSeq; row.txId = txId
+      if (row.status === 'active') {
+        if (row.validFrom === undefined) row.validFrom = row.createdAt
+        const anchorLabel = anchorLabelForScope(row.scope)
+        if (anchorLabel !== undefined || useTwoLevelBucket) {
+          row.bodyRef = computeCardRelativePath(row, { ...pickDefined({ workspaceAnchorLabel: anchorLabel }), useTwoLevelBucket })
         }
-        newActiveRecords.push(row)
-        if (row.replaces !== undefined) replacedOldIds.push(row.replaces)
-        else if (row.historyFrom !== undefined && row.historyFrom.length > 0) replacedOldIds.push(...row.historyFrom)
-        for (const dep of row.derivedFrom ?? []) derivedIds.push(dep)
       }
-      markChanged(row)
+      newActiveRecords.push(row)
+      if (row.replaces !== undefined) replacedOldIds.push(row.replaces)
+      else if (row.historyFrom !== undefined && row.historyFrom.length > 0) replacedOldIds.push(...row.historyFrom)
+      for (const dep of row.derivedFrom ?? []) derivedIds.push(dep)
     }
+    markChanged(row)
   }
 
   // 槽位/事实取代时补齐旧记录 `validTo`（ISO UTC），并通过 2-hop 因果闭包将同作用域受影响活跃卡标为 `stale_suspect`
@@ -1003,10 +817,15 @@ export async function appendOpLogAndSyncCards(params: {
   const head = await appendMemoryOpAndHead(directory, {
     ...opEntry,
     at: opEntry.at ?? new Date().toISOString(),
-  }, instanceId).catch(() => undefined)
+  }, instanceId).catch((error: unknown) => {
+    reportMemoryUnexpectedFallback('commitDerivedMaintenance appendMemoryOpAndHead fallback', error, 'fs')
+    return undefined
+  })
   const committedSeq = head?.commitSeq ?? opEntry.commitSeq
   beforeSyncCards?.(committedSeq)
-  await syncMaterializedCards(directory, records, changedCardIds, workspaceAnchors).catch(() => {})
+  await syncMaterializedCards(directory, records, changedCardIds, workspaceAnchors).catch((error: unknown) => {
+    reportMemoryUnexpectedFallback('commitDerivedMaintenance syncMaterializedCards fallback', error, 'fs')
+  })
   return committedSeq
 }
 
@@ -1030,8 +849,9 @@ export async function purgeMatchingCuesForRecords(
       ),
       undefined,
     )
-  } catch {
+  } catch (error) {
     // 权威主档已落盘，后置线索清理失败不得掩盖已完成提交。
+    reportMemoryUnexpectedFallback('purgeMatchingCuesForRecords post-commit cleanup', error, 'fs')
   }
 }
 
@@ -1049,10 +869,7 @@ export interface DiskSyncOutcome {
 
 /**
  * Reload durable JSON documents and SQLite derived tables inside the store serialization queue
- * whenever cross-process `commit-head.json`, `meta.commit_seq`, or `model_index` watermarks advance.
- * @param params - File paths, current watermarks, and store caches.
- * @returns Disk synchronization outcome with any reloaded documents.
- */
+/** Reload disk documents, invalidate changed semantic entries, and reconcile caches when watermarks advance. */
 export async function loadStaleDiskSyncSnapshot(params: {
   readonly directory: string
   readonly memoryFile: string
@@ -1070,23 +887,14 @@ export async function loadStaleDiskSyncSnapshot(params: {
   readonly boundNotes: (notes: readonly RecentNote[], memories: MemoryDocument) => RecentNote[]
   readonly emptyMemories: () => MemoryDocument
   readonly emptyRecent: () => RecentDocument
+  readonly docsStale?: boolean
 }): Promise<DiskSyncOutcome> {
   const {
-    directory,
-    memoryFile,
-    preferencesFile,
-    recentFile,
-    readOnly,
-    currentMemories,
-    runtimeDb,
-    semanticIndex,
-    usageTracker,
-    reloadModelIndex,
-    boundNotes,
-    emptyMemories,
-    emptyRecent,
+    directory, memoryFile, preferencesFile, recentFile, readOnly, currentMemories,
+    runtimeDb, semanticIndex, usageTracker, reloadModelIndex, boundNotes, emptyMemories, emptyRecent,
   } = params
   let { commitSeq, lastMetaCommitSeq, lastModelIndexRevision } = params
+  const docsStale = params.docsStale === true
 
   const head = await readCommitHead(directory)
   const dbCommitSeq = runtimeDb.tryGetMetaCommitSeq(!readOnly)
@@ -1094,7 +902,7 @@ export async function loadStaleDiskSyncSnapshot(params: {
   const headAdvanced = head !== undefined && head.commitSeq > commitSeq
   const dbAdvanced = dbCommitSeq !== undefined && dbCommitSeq > lastMetaCommitSeq
   const modelIndexChanged = modelIndexRev !== undefined && modelIndexRev !== lastModelIndexRevision
-  if (!headAdvanced && !dbAdvanced && !modelIndexChanged) {
+  if (!headAdvanced && !dbAdvanced && !modelIndexChanged && !docsStale) {
     return { synced: false, modelIndexChanged: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
   }
 
@@ -1102,12 +910,12 @@ export async function loadStaleDiskSyncSnapshot(params: {
   let nextPreferences: MemoryPreferencesDocument | undefined
   let nextRecent: RecentDocument | undefined
 
-  if (headAdvanced || dbAdvanced) {
+  if (headAdvanced || dbAdvanced || docsStale) {
     const freshMemories = await readDocument(memoryFile, parseMemories, emptyMemories)
     const freshPrefs = await readDocument(preferencesFile, parsePreferences, emptyPreferences)
     const freshRecent = await readDocument(recentFile, parseRecent, emptyRecent)
     const diskSeq = Math.max(head?.commitSeq ?? 0, dbCommitSeq ?? 0)
-    if (diskSeq < commitSeq) {
+    if (!docsStale && diskSeq < commitSeq) {
       return { synced: false, modelIndexChanged: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
     }
     const prevById = new Map(currentMemories.records.map(r => [r.id, contentRevision(r)]))
@@ -1139,9 +947,11 @@ export async function loadStaleDiskSyncSnapshot(params: {
   return {
     synced: true,
     modelIndexChanged,
-    ...(nextMemories === currentMemories ? {} : { memories: nextMemories }),
-    ...(nextPreferences === undefined ? {} : { preferences: nextPreferences }),
-    ...(nextRecent === undefined ? {} : { recent: nextRecent }),
+    ...pickDefined({
+      memories: nextMemories === currentMemories ? undefined : nextMemories,
+      preferences: nextPreferences,
+      recent: nextRecent,
+    }),
     commitSeq,
     lastMetaCommitSeq,
     lastModelIndexRevision,

@@ -36,7 +36,7 @@ async function waitFor<T>(check: () => T | undefined, timeoutMs = 4_000): Promis
   }
 }
 
-async function fixture(options: { confirm?: boolean; acknowledge?: boolean } = {}): Promise<Fixture> {
+async function fixture(options: { confirm?: boolean; acknowledge?: boolean; rejectAfter?: number } = {}): Promise<Fixture> {
   const confirm = options.confirm ?? true
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await new Promise<void>((resolve, reject) => {
@@ -50,7 +50,7 @@ async function fixture(options: { confirm?: boolean; acknowledge?: boolean } = {
   wss.on('connection', (socket, request) => {
     connections.push(socket)
     requests.push({ url: request.url, authorization: request.headers.authorization })
-    if (!confirm) {
+    if (!confirm || (options.rejectAfter !== undefined && connections.length > options.rejectAfter)) {
       socket.close(1011, 'no session')
       return
     }
@@ -132,7 +132,7 @@ function recorder(): {
 
 async function startSession(
   f: Fixture,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; instructions?: string; voice?: string; skydive?: boolean } = {},
 ): Promise<ReturnType<typeof recorder> & {
   provider: AliyunVoiceProvider
   session: Awaited<ReturnType<AliyunVoiceProvider['start']>>
@@ -144,8 +144,9 @@ async function startSession(
   const session = await provider.start({
     sessionId: 'session-1',
     realtimeSessionId: 'rt-1',
-    voice: 'Cherry',
-    instructions: 'Be concise.',
+    voice: options.voice ?? 'Cherry',
+    instructions: options.instructions ?? 'Be concise.',
+    ...(options.skydive ? { skydive: true } : {}),
     signal: options.signal ?? abort.signal,
   }, record.handlers)
   return { ...record, provider, session, abort }
@@ -214,18 +215,26 @@ describe('Aliyun realtime session', () => {
       input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
       turn_detection: {
         type: 'semantic_vad_ec',
-        threshold: 0.4,
+        threshold: 0.5,
         silence_duration_ms: 1200,
       },
     })
     expect(update.session).toMatchObject({
-      tools: [{
-        type: 'function',
-        function: {
-          name: 'voice_delegate_task',
-          parameters: { properties: { text: { type: 'string' } } },
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'voice_delegate_task',
+            parameters: { properties: { text: { type: 'string' } } },
+          },
         },
-      }],
+        {
+          type: 'function',
+          function: {
+            name: 'voice_end_call',
+          },
+        },
+      ],
     })
     expect(events).toContainEqual({ type: 'session.started', session: { id: 'rt-1' } })
     expect(events.filter(event => event.type === 'session.started')).toHaveLength(1)
@@ -667,14 +676,15 @@ describe('Aliyun realtime session', () => {
     expect(JSON.stringify(failures)).not.toContain('private provider details')
   })
 
-  it('reports an unexpected server close, and a session.close message closes silently', async () => {
+  it('reports a fatal server close immediately, and a session.close message closes silently', async () => {
     const f = await fixture()
     const { session, closes } = await startSession(f)
     await session.connect()
-    f.closeFromServer(1011, 'gone')
+    f.closeFromServer(1008, 'policy')
 
     await waitFor(() => closes[0])
-    expect(closes[0]).toContain('1011')
+    expect(closes[0]).toContain('1008')
+    expect(f.connections).toHaveLength(1)
 
     const secondFixture = await fixture()
     const second = await startSession(secondFixture)
@@ -685,6 +695,71 @@ describe('Aliyun realtime session', () => {
       return connection !== undefined && connection.readyState === WebSocket.CLOSED ? true : undefined
     })
     expect(second.closes).toEqual([])
+  })
+
+  it('reconnects with bounded backoff on transient WS drop, replays session.update, and preserves active session', async () => {
+    const f = await fixture()
+    const { session, events, closes } = await startSession(f, {
+      instructions: 'initial instructions',
+      voice: 'Tina',
+      skydive: true,
+    })
+    await session.connect()
+    await session.send({ type: 'session.update', session: { instructions: 'steered instructions' } })
+    await waitFor(() => f.frames.find(
+      frame => frame.type === 'session.update'
+        && (frame.session as { instructions?: string } | undefined)?.instructions === 'steered instructions',
+    ))
+    const framesBeforeDrop = f.frames.length
+    f.closeFromServer(1011, 'transient drop')
+
+    await waitFor(() => (f.connections.length >= 2 ? f.connections[1] : undefined))
+    const replayedUpdate = await waitFor(() => f.frames.slice(framesBeforeDrop).find(frame => frame.type === 'session.update'))
+    expect(replayedUpdate.session).toMatchObject({
+      instructions: 'steered instructions',
+      voice: 'Cherry',
+      turn_detection: { type: 'semantic_vad_ec', threshold: 0.45, silence_duration_ms: 250 },
+    })
+    await waitFor(() => events.find(event => event.type === 'session.updated'))
+    expect(events.filter(event => event.type === 'session.started')).toHaveLength(1)
+    expect(closes).toEqual([])
+
+    const framesAfterReconnect = f.frames.length
+    await session.send({
+      type: 'delegation.context.append',
+      delegation_item_id: 'del-after-reconnect',
+      channel: 'commentary',
+      content: [{ type: 'input_text', text: 'still connected' }],
+    })
+    await waitFor(() => f.frames.slice(framesAfterReconnect).find(frame => frame.type === 'conversation.item.create'))
+    await session.close()
+  })
+
+  it('does not retry fatal 4000-4099 close codes, cancels reconnect on local close(), and stops after exhausting retries', async () => {
+    const fatalFixture = await fixture()
+    const fatalSession = await startSession(fatalFixture)
+    await fatalSession.session.connect()
+    fatalFixture.closeFromServer(4001, 'auth revoked')
+    await waitFor(() => fatalSession.closes[0])
+    expect(fatalSession.closes[0]).toContain('4001')
+    expect(fatalFixture.connections).toHaveLength(1)
+
+    const cancelFixture = await fixture()
+    const cancelled = await startSession(cancelFixture)
+    await cancelled.session.connect()
+    cancelFixture.closeFromServer(1011, 'drop')
+    await cancelled.session.close()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(cancelled.closes).toEqual([])
+    expect(cancelFixture.connections).toHaveLength(1)
+
+    const exhaustedFixture = await fixture({ rejectAfter: 1 })
+    const exhausted = await startSession(exhaustedFixture)
+    await exhausted.session.connect()
+    exhaustedFixture.closeFromServer(1011, 'gone')
+    await waitFor(() => exhausted.closes[0])
+    expect(exhausted.closes[0]).toContain('1011')
+    expect(exhaustedFixture.connections).toHaveLength(4)
   })
 
   it('omits response.create for commentary messages and includes it for speakable messages', async () => {

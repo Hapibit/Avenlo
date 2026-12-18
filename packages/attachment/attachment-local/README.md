@@ -9,6 +9,8 @@ English | [中文](README.zh.md)
 
 ## Summary
 
+Live previews use `encodePreviewJpeg` to fit a size and byte budget entirely in memory. They skip persistent attachment storage and the variant cache. A frame is dropped if no encoding fits the budget.
+
 Store images and generic file attachments durably below `DSH_HOME` on the machine running DSH. Images are validated, normalized for model requests, and cached per route; generic files are preserved byte-for-byte without admission limits. Identical bytes are stored once even when uploads use different display names, reads verify file length and content, and admitted images remain readable if limits later tighten. The shipped `dsh` composition uses this package without configuration. Objects remain local to one machine and are never deleted automatically.
 
 ## Table of Contents

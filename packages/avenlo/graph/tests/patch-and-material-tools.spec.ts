@@ -216,11 +216,51 @@ describe('graph patch and material reader tools', () => {
       ops: [{ op: 'add_node', node: { id: 'b', label: 'Node B' } }],
     })
     expect(out.hash).toBeDefined()
+    if (out.hash === undefined) throw new Error('expected out.hash')
     expect(out.hash).not.toBe(initialHash)
     expect(harness.writeEvents).toHaveLength(1)
     expect(harness.writeEvents[0]).toMatchObject({ filePath: graphPath, sha256: out.hash, workspaceId: scope.id })
     const saved = await readFile(join(cwd, graphPath), 'utf8')
     expect(sha256Hex(saved)).toBe(out.hash)
+
+    // Uppercase expected_hash and set_meta with patch-wrapped + snake_case aliases work seamlessly.
+    activeEdit = { path: graphPath, workspaceId: scope.id, sha256: out.hash }
+    const metaOut = await patchTool.execute({
+      path: graphPath,
+      expected_hash: out.hash.toUpperCase(),
+      ops: [{
+        op: 'set_meta',
+        patch: {
+          name: 'Normalized Meta',
+          graph_type: 'knowledge',
+          parent_graph: '.avenlo/graphs/parent.graph.json',
+          parent_node_id: 'root-node',
+        },
+      }],
+    })
+    const metaDoc = parseGraphJson(await readFile(join(cwd, graphPath), 'utf8'))
+    expect(metaOut.hash).toBeDefined()
+    expect(metaDoc.name).toBe('Normalized Meta')
+    expect(metaDoc.graphType).toBe('knowledge')
+    expect(metaDoc.parentGraph).toBe('.avenlo/graphs/parent.graph.json')
+    expect(metaDoc.parentNodeId).toBe('root-node')
+
+    // Rejects flat update_node (missing patch wrapper), conflicting set_meta dual keys, and empty expected_hash.
+    expect(() => applyGraphPatch(initial, [{ op: 'update_node', id: 'a', label: 'Flat' }])).toThrow(/patch/)
+    expect(() => applyGraphPatch(initial, [{ op: 'set_meta', graphType: 'project', graph_type: 'knowledge' }])).toThrow(/重复/)
+    await expect(patchTool.execute({
+      path: graphPath,
+      expected_hash: '   ',
+      ops: [{ op: 'update_node', id: 'a', patch: { label: 'Empty Hash' } }],
+    })).rejects.toThrow(/不能为空字符串/)
+
+    // avenlo_graph_write returns fresh sha256 hash directly and rejects empty expected_hash.
+    const writeTool = harness.getTool('avenlo_graph_write')
+    const createdPath = '.avenlo/graphs/write-returns-hash.graph.json'
+    activeEdit = undefined
+    await expect(writeTool.execute({ path: createdPath, json: initial, expected_hash: '' })).rejects.toThrow(/不能为空字符串/)
+    const written = await writeTool.execute({ path: createdPath, json: initial })
+    expect(written.hash).toMatch(/^[a-f0-9]{64}$/u)
   })
 
   it('reads inline node content, workspace attachment excerpts/binary summaries, and local file sources while blocking escapes', async () => {
@@ -431,7 +471,7 @@ describe('graph patch and material reader tools', () => {
     await expect(shiftingRead.execute({ path: shiftingGraph, node_id: 'heavy' })).rejects.toThrow(/工作目录已变化/)
   })
 
-  it('runs compound layout once and skips redundant parse/validation in applyGraphPatch and avenlo_graph_patch', async () => {
+  it('preserves existing positioned compound layout in applyGraphPatch/avenlo_graph_patch and lays out unpositioned graphs once', async () => {
     const targetPath = '.avenlo/graphs/single-pass.graph.json'
     await mkdir(join(cwd, '.avenlo', 'graphs'), { recursive: true })
     const initialText = `${JSON.stringify({
@@ -440,8 +480,8 @@ describe('graph patch and material reader tools', () => {
       name: 'Single Pass Graph',
       graphType: 'architecture',
       nodes: [
-        { id: 'f1', label: 'Layer 1', kind: 'frame', x: 0, y: 0 },
-        { id: 'n1', label: 'Gateway', parentId: 'f1', x: 40, y: 80 },
+        { id: 'f1', label: 'Layer 1', kind: 'frame', x: 100, y: 100, width: 420, height: 260 },
+        { id: 'n1', label: 'Gateway', parentId: 'f1', x: 150, y: 180 },
       ],
       edges: [],
     })}\n`
@@ -455,10 +495,14 @@ describe('graph patch and material reader tools', () => {
       { op: 'add_edge', edge: { id: 'e1', source: 'n1', target: 'n2', label: 'RPC' } },
     ])
     const afterDirect = getGraphWritePerfStats()
+    const nodeById = (nodes: readonly unknown[], id: string): Record<string, unknown> | undefined =>
+      nodes.find((n): n is Record<string, unknown> => typeof n === 'object' && n !== null && 'id' in n && n.id === id)
     expect(directPatched.graph.nodes).toHaveLength(3)
+    expect(nodeById(directPatched.graph.nodes, 'n1')).toMatchObject({ x: 150, y: 180 })
+    expect(nodeById(directPatched.graph.nodes, 'f1')).toMatchObject({ x: 100, y: 100 })
     expect(afterDirect.jsonParseCalls - beforeDirect.jsonParseCalls).toBe(0)
     expect(afterDirect.validateCalls - beforeDirect.validateCalls).toBe(2)
-    expect(afterDirect.layoutCompoundCalls - beforeDirect.layoutCompoundCalls).toBe(1)
+    expect(afterDirect.layoutCompoundCalls - beforeDirect.layoutCompoundCalls).toBe(0)
 
     const { getTool, dispose } = createMockToolsAgent({
       cwd,
@@ -481,12 +525,108 @@ describe('graph patch and material reader tools', () => {
       })
       const afterTool = getGraphWritePerfStats()
       expect(res.hash).toBeDefined()
-      // Only 1 initial read parse + 1 final layout/validation pass across read -> patch -> commitGraphWrite
+      // Only 1 initial read parse + 1 local placement + validation pass across read -> patch -> commitGraphWrite
       expect(afterTool.jsonParseCalls - beforeTool.jsonParseCalls).toBe(1)
-      expect(afterTool.layoutCompoundCalls - beforeTool.layoutCompoundCalls).toBe(1)
+      expect(afterTool.layoutCompoundCalls - beforeTool.layoutCompoundCalls).toBe(0)
       expect(afterTool.validateCalls - beforeTool.validateCalls).toBe(2)
     } finally {
       dispose()
     }
+
+    // When patching an empty/unpositioned graph with structured compound nodes, compound layout runs once.
+    const emptyGraphText = `${JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'Fresh Compound Graph',
+      graphType: 'architecture',
+      nodes: [],
+      edges: [],
+    })}\n`
+    const beforeEmpty = getGraphWritePerfStats()
+    const freshPatched = applyGraphPatch(emptyGraphText, [
+      { op: 'add_node', node: { id: 'f1', label: 'Layer 1', kind: 'frame' } },
+      { op: 'add_node', node: { id: 'n1', label: 'Gateway', parentId: 'f1' } },
+      { op: 'add_node', node: { id: 'n2', label: 'Service', parentId: 'f1' } },
+      { op: 'add_edge', edge: { id: 'e1', source: 'n1', target: 'n2' } },
+    ])
+    const afterEmpty = getGraphWritePerfStats()
+    expect(freshPatched.graph.nodes).toHaveLength(3)
+    expect(afterEmpty.layoutCompoundCalls - beforeEmpty.layoutCompoundCalls).toBe(1)
+  })
+
+  it('places coordless nodes locally inside/outside compound frames without moving existing nodes or expanding collapsed frames', () => {
+    const initialText = `${JSON.stringify({
+      format: 'avenlo-graph',
+      version: 1,
+      name: 'User Arranged Compound Graph',
+      graphType: 'architecture',
+      nodes: [
+        { id: 'f_open', label: 'Open Frame', kind: 'frame', x: 100, y: 100, width: 320, height: 220 },
+        { id: 'n_in', label: 'Existing Inside', parentId: 'f_open', x: 150, y: 180 },
+        { id: 'n_out', label: 'Existing Outside', x: 720, y: 180 },
+        { id: 'f_collapsed', label: 'Collapsed Frame', kind: 'frame', x: 100, y: 500, width: 260, height: 180, collapsed: true },
+        { id: 'n_hidden_1', label: 'Hidden Existing', parentId: 'f_collapsed', x: 160, y: 580 },
+        { id: 'n_hidden_far', label: 'Hidden Far', parentId: 'f_collapsed', x: 960, y: 840 },
+      ],
+      edges: [
+        { id: 'e0', source: 'n_in', target: 'n_out' },
+      ],
+    })}\n`
+
+    const patched = applyGraphPatch(initialText, [
+      { op: 'add_node', node: { id: 'n_new_open', label: 'New Inside Open', parentId: 'f_open' } },
+      { op: 'add_node', node: { id: 'n_new_top', label: 'New Top Level' } },
+      { op: 'add_node', node: { id: 'n_new_collapsed', label: 'New Inside Collapsed', parentId: 'f_collapsed' } },
+      { op: 'add_edge', edge: { id: 'e1', source: 'n_in', target: 'n_new_open' } },
+      { op: 'add_edge', edge: { id: 'e2', source: 'n_hidden_1', target: 'n_new_collapsed' } },
+    ])
+
+    const byId = new Map<string, Record<string, unknown>>()
+    for (const node of patched.graph.nodes) {
+      if (typeof node === 'object' && node !== null && 'id' in node && typeof node.id === 'string') {
+        byId.set(node.id, node)
+      }
+    }
+    expect(byId.get('n_in')).toMatchObject({ x: 150, y: 180 })
+    expect(byId.get('n_out')).toMatchObject({ x: 720, y: 180 })
+    expect(byId.get('n_hidden_1')).toMatchObject({ x: 160, y: 580 })
+    expect(byId.get('n_hidden_far')).toMatchObject({ x: 960, y: 840 })
+
+    // Collapsed frame remains collapsed and its stored bounds are NOT forcibly expanded to encompass far/new children.
+    expect(byId.get('f_collapsed')).toMatchObject({
+      collapsed: true,
+      x: 100,
+      y: 500,
+      width: 260,
+      height: 180,
+    })
+
+    // Reparsing serialized JSON also keeps collapsed frame unexpanded.
+    const reparsed = parseGraphJson(patched.text)
+    expect(reparsed.nodes.find(
+      (node): node is Record<string, unknown> => typeof node === 'object' && node !== null && 'id' in node && node.id === 'f_collapsed',
+    )).toMatchObject({
+      collapsed: true,
+      x: 100,
+      y: 500,
+      width: 260,
+      height: 180,
+    })
+
+    // Newly added coordless nodes receive finite coordinates without overlapping existing siblings.
+    const newOpen = byId.get('n_new_open')
+    const newTop = byId.get('n_new_top')
+    const newCollapsed = byId.get('n_new_collapsed')
+    expect(newOpen?.x).toEqual(expect.any(Number))
+    expect(newOpen?.y).toEqual(expect.any(Number))
+    expect(newOpen?.x === 150 && newOpen?.y === 180).toBe(false)
+    expect(newTop?.x).toEqual(expect.any(Number))
+    expect(newTop?.y).toEqual(expect.any(Number))
+    expect(newTop?.x === 720 && newTop?.y === 180).toBe(false)
+    expect(newCollapsed?.x).toEqual(expect.any(Number))
+    expect(newCollapsed?.y).toEqual(expect.any(Number))
+    expect(newCollapsed?.x === 160 && newCollapsed?.y === 580).toBe(false)
+    expect(typeof newCollapsed?.x === 'number' && newCollapsed.x >= 100 && newCollapsed.x <= 360).toBe(true)
+    expect(typeof newCollapsed?.y === 'number' && newCollapsed.y >= 500 && newCollapsed.y <= 680).toBe(true)
   })
 })

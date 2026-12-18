@@ -28,8 +28,22 @@ import {
   recordPendingDistillContext,
 } from './distill-context.ts'
 import { en, zh, type GraphKey } from './locales.ts'
+import {
+  ensureMemoryGraphQueueInstalled,
+  hasPendingMemoryGraphs,
+  subscribePendingMemoryGraphs,
+} from './memory-graph-queue.ts'
 import { superviseGraphWrites } from './write-supervisor.ts'
 
+export {
+  applyMemorySnapshotToStore,
+  buildMemoryGraphDocument,
+  dispatchMemoryGraphProjection,
+  MEMORY_GRAPH_PROJECT_EVENT,
+  MemoryGraphViewButton,
+  type MemoryGraphProjectEventDetail,
+  type MemoryGraphViewButtonProps,
+} from './MemoryGraphViewButton.tsx'
 export {
   buildGraphTemplate,
   GRAPH_TEMPLATES,
@@ -79,19 +93,91 @@ export function apply(ctx: Context): void {
   }, 'avenlo-graph: mount remote and UI')
 }
 
+interface PracticeRemoteHandle {
+  protect?(
+    sessionId: string,
+    protectedGlobs: readonly string[],
+    allowGlobs?: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<unknown>
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    'remote.avenloPractice'?: PracticeRemoteHandle | undefined
+  }
+}
+
+const isPracticeRemoteHandle = (value: unknown): value is PracticeRemoteHandle => (
+  typeof value === 'object' && value !== null
+)
+
+interface LayoutServiceHandle {
+  readonly panelInfo?: {
+    getSnapshot(): { readonly activePanelId?: string | null | undefined } | undefined
+  } | undefined
+  selectPanel?(panelId: string | null): void
+}
+
+const isLayoutServiceHandle = (value: unknown): value is LayoutServiceHandle => (
+  typeof value === 'object' && value !== null
+)
+
+const readLayoutService = (source: Context): LayoutServiceHandle | undefined => {
+  const raw: unknown = source.get('layout')
+  return isLayoutServiceHandle(raw) ? raw : undefined
+}
+
+/**
+ * Safely reveal the Avenlo Graph surface for memory projections:
+ * opens the right-sidebar tab when a Session surface is mounted and not covered by a global panel,
+ * otherwise switches the main column to the Graph panel (`PANEL_ID`).
+ */
+export function openMemoryGraphSurface(ctx: Context): void {
+  const layout = readLayoutService(ctx)
+  const activePanelId = layout?.panelInfo?.getSnapshot()?.activePanelId ?? null
+  if (ctx.sidebarRight.mounted.getSnapshot() !== undefined && activePanelId === null) {
+    try {
+      ctx.sidebarRight.openTab(TAB_KIND)
+      return
+    } catch (error: unknown) {
+      ctx.logger.warn(
+        'avenlo-graph: sidebarRight.openTab failed, falling back to main panel: %s',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+  if (typeof layout?.selectPanel === 'function') {
+    try {
+      layout.selectPanel(PANEL_ID)
+    } catch (error: unknown) {
+      ctx.logger.warn(
+        'avenlo-graph: layout.selectPanel(%s) failed: %s',
+        PANEL_ID,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+}
+
+const readPracticeRemote = (source: Context): PracticeRemoteHandle | undefined => {
+  const injected = source.get('remote.avenloPractice')
+  if (isPracticeRemoteHandle(injected)) return injected
+  const fallback = new Map<string, unknown>(Object.entries(source.remote)).get('avenloPractice')
+  return isPracticeRemoteHandle(fallback) ? fallback : undefined
+}
+
 function registerGraphUi(ctx: Context): void {
+  ensureMemoryGraphQueueInstalled()
   // Access to ctx.remote.avenloGraph stays strictly inside ctx.inject(['remote.avenloGraph'], ...).
   let workspaceFiles: Context['remote']['workspaceFiles'] | undefined
   ctx.inject(['remote.workspaceFiles'], (scope) => {
     workspaceFiles = scope.remote.workspaceFiles
     scope.effect(() => () => { workspaceFiles = undefined })
   })
-  let practiceRemote: unknown
-  ctx.inject(['remote.avenloPractice' as never], (scope) => {
-    const getter: unknown = Reflect.get(scope, 'get')
-    practiceRemote = typeof getter === 'function'
-      ? Reflect.apply(getter, scope, ['remote.avenloPractice'])
-      : Reflect.get(scope.remote, 'avenloPractice')
+  let practiceRemote: PracticeRemoteHandle | undefined
+  ctx.inject(['remote.avenloPractice'], (scope) => {
+    practiceRemote = readPracticeRemote(scope)
     scope.effect(() => () => { practiceRemote = undefined })
   })
   const selection: Context['remote']['avenloGraph'] & GraphSelectionRemote = {
@@ -124,22 +210,12 @@ function registerGraphUi(ctx: Context): void {
       }))
       return results.flatMap(result => result.status === 'fulfilled' ? result.value : [])
     },
-    async protectPractice(sessionId, protectedGlobs, allowGlobs, signal) {
-      const getter: unknown = Reflect.get(ctx, 'get')
-      const candidate: unknown = practiceRemote ?? (typeof getter === 'function'
-        ? Reflect.apply(getter, ctx, ['remote.avenloPractice'])
-        : Reflect.get(ctx.remote, 'avenloPractice'))
-      if (typeof candidate !== 'object' || candidate === null || !('protect' in candidate)) return undefined
-      const protectFn = (candidate as {
-        readonly protect?: (
-          id: string,
-          globs: string[],
-          allow: string[] | undefined,
-          sig: AbortSignal,
-        ) => Promise<unknown>
-      }).protect
-      if (typeof protectFn !== 'function') return undefined
-      return protectFn.call(candidate, sessionId, protectedGlobs, allowGlobs, signal ?? new AbortController().signal)
+    protectPractice(sessionId, protectedGlobs, allowGlobs, signal) {
+      const candidate = practiceRemote ?? readPracticeRemote(ctx)
+      if (candidate === undefined || typeof candidate.protect !== 'function') return Promise.resolve(undefined)
+      return Promise.resolve(
+        candidate.protect(sessionId, protectedGlobs, allowGlobs, signal ?? new AbortController().signal),
+      )
     },
   }
   const subscribeReconnect = (listener: () => void, sessionId: string): (() => void) => {
@@ -183,8 +259,8 @@ function registerGraphUi(ctx: Context): void {
         }
         try {
           conversation.input.for(reference.binding.ctx).focus()
-        } catch {
-          // Composer may not be mounted while viewing the standalone main panel.
+        } catch (error: unknown) {
+          ctx.logger.debug('avenlo-graph: composer focus skipped (%s)', error instanceof Error ? error.message : String(error))
         }
         return Promise.resolve()
       })
@@ -254,12 +330,19 @@ function registerGraphUi(ctx: Context): void {
       }
     }
     const onOpenGraphTab = (): void => {
-      ctx.sidebarRight.openTab(TAB_KIND)
+      openMemoryGraphSurface(ctx)
     }
+    if (hasPendingMemoryGraphs()) {
+      openMemoryGraphSurface(ctx)
+    }
+    const unsubscribeMemoryQueue = subscribePendingMemoryGraphs(() => {
+      openMemoryGraphSurface(ctx)
+    })
     window.addEventListener(DISTILL_GRAPH_EVENT, onDistillGraph)
     window.addEventListener(DISTILL_GRAPH_CLEAR_EVENT, onDistillGraphClear)
     window.addEventListener('avenlo:open-graph-tab', onOpenGraphTab)
     return () => {
+      unsubscribeMemoryQueue()
       window.removeEventListener(DISTILL_GRAPH_EVENT, onDistillGraph)
       window.removeEventListener(DISTILL_GRAPH_CLEAR_EVENT, onDistillGraphClear)
       window.removeEventListener('avenlo:open-graph-tab', onOpenGraphTab)

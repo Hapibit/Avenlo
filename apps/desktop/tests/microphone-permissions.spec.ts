@@ -1,7 +1,7 @@
 /** Desktop media permissions exclude external pages, subframes and camera requests. */
-import type { Session, WebContents } from 'electron'
+import type { DesktopCapturerSource, Session, WebContents } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
-import { installMicrophonePermissions } from '../src/microphone-permissions.ts'
+import { installDisplayMediaPermissions, installMicrophonePermissions } from '../src/microphone-permissions.ts'
 
 const access = vi.hoisted(() => ({ getMediaAccessStatus: vi.fn(() => 'granted'), askForMediaAccess: vi.fn(async () => true) }))
 vi.mock('electron', () => ({ systemPreferences: access }))
@@ -79,4 +79,30 @@ it.each(['win32', 'linux'] as const)('leaves system authorization to Chromium on
   f.request(f.primary, 'media', done, { isMainFrame: true, requestingUrl: 'dsh-app://app/', mediaTypes: ['audio'] })
   expect(done).toHaveBeenCalledWith(true)
   expect(access.askForMediaAccess).not.toHaveBeenCalled()
+})
+
+it('grants display-media screen video strictly to the owned primary dsh-app://app main frame', async () => {
+  const setDisplayMediaRequestHandler = vi.fn<Session['setDisplayMediaRequestHandler']>()
+  const mainFrame = { url: 'dsh-app://app/' } as { url: string; top?: unknown }
+  mainFrame.top = mainFrame
+  const primary = { mainFrame } as WebContents
+  const screenSource = { id: 'screen:0:0', name: 'Entire Screen' } as DesktopCapturerSource
+  const getSources = vi.fn(async () => [screenSource])
+  installDisplayMediaPermissions({ setDisplayMediaRequestHandler }, () => primary, getSources)
+  const handler = setDisplayMediaRequestHandler.mock.calls[0]![0]!
+
+  const allowedCb = vi.fn()
+  handler({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, allowedCb)
+  await vi.waitFor(() => { expect(allowedCb).toHaveBeenCalledExactlyOnceWith({ video: screenSource }) })
+
+  // Reject untrusted origin, subframe, and non-video requests immediately.
+  for (const denied of [
+    { frame: { url: 'https://evil.example/', top: undefined }, videoRequested: true },
+    { frame: { url: 'dsh-app://app/', top: {} }, videoRequested: true },
+    { frame: mainFrame, videoRequested: false },
+  ]) {
+    const deniedCb = vi.fn()
+    handler({ frame: denied.frame as never, videoRequested: denied.videoRequested, audioRequested: false, securityOrigin: '', userGesture: true }, deniedCb)
+    expect(deniedCb).toHaveBeenCalledExactlyOnceWith({})
+  }
 })

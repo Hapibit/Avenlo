@@ -40,6 +40,7 @@ const POLICY_CONFIG_KEYS = [
   'progressiveMaskRatio',
   'preCompactRatio',
   'maxThresholdTokens',
+  'maxReservedCompletionTokens',
   'maxProgressiveMaskTokens',
   'maxRetainTokens',
 ] as const
@@ -139,6 +140,9 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
     ...preCompactRatio === undefined ? {} : { preCompactRatio },
     ...config.maxThresholdTokens === undefined ? {} : { maxThresholdTokens: config.maxThresholdTokens },
+    ...config.maxReservedCompletionTokens === undefined
+      ? {}
+      : { maxReservedCompletionTokens: config.maxReservedCompletionTokens },
     ...config.maxProgressiveMaskTokens === undefined
       ? {}
       : { maxProgressiveMaskTokens: config.maxProgressiveMaskTokens },
@@ -172,6 +176,7 @@ export function resolveTargetPolicy(
     ? override.preCompactRatio
     : config.preCompactRatio
   const maxThresholdTokens = override?.maxThresholdTokens ?? config.maxThresholdTokens
+  const maxReservedCompletionTokens = override?.maxReservedCompletionTokens ?? config.maxReservedCompletionTokens
   const maxProgressiveMaskTokens = override?.maxProgressiveMaskTokens ?? config.maxProgressiveMaskTokens
   const maxRetainTokens = override?.maxRetainTokens ?? config.maxRetainTokens
   return deepFreeze({
@@ -187,6 +192,7 @@ export function resolveTargetPolicy(
     ...progressiveMaskRatio === undefined ? {} : { progressiveMaskRatio },
     ...preCompactRatio === undefined ? {} : { preCompactRatio },
     ...maxThresholdTokens === undefined ? {} : { maxThresholdTokens },
+    ...maxReservedCompletionTokens === undefined ? {} : { maxReservedCompletionTokens },
     ...maxProgressiveMaskTokens === undefined ? {} : { maxProgressiveMaskTokens },
     ...maxRetainTokens === undefined ? {} : { maxRetainTokens },
   })
@@ -223,7 +229,10 @@ export function resolveCompactSpec(
       + 'must be a non-negative integer',
     )
   }
-  const messageBudgetTokens = contextWindow - reservedCompletionTokens
+  const effectiveReservedCompletionTokens = policy.maxReservedCompletionTokens === undefined
+    ? reservedCompletionTokens
+    : Math.min(reservedCompletionTokens, policy.maxReservedCompletionTokens)
+  const messageBudgetTokens = contextWindow - effectiveReservedCompletionTokens
   if (messageBudgetTokens <= 0) {
     throw new TargetPressureConfigError(
       targetKey,
@@ -264,8 +273,11 @@ export function resolveCompactSpec(
   const progressiveMaskTokens = effectiveProgressiveMaskRatio > 0 && thresholdTokens > 1
     ? Math.min(cappedProgressiveMaskTokens, thresholdTokens - 1)
     : 0
-  const preCompactTokens = typeof policy.preCompactRatio === 'number' && thresholdTokens > 1
+  const rawPreCompactTokens = typeof policy.preCompactRatio === 'number' && thresholdTokens > 1
     ? Math.min(Math.floor(thresholdTokens * policy.preCompactRatio), thresholdTokens - 1)
+    : 0
+  const preCompactTokens = rawPreCompactTokens > 0
+    ? Math.min(Math.max(rawPreCompactTokens, progressiveMaskTokens), thresholdTokens - 1)
     : 0
   const rawRetainTokens = policy.retainTokens === undefined
     ? Math.floor(messageBudgetTokens * policy.retainRatio)
@@ -434,6 +446,7 @@ function validatePolicy(
   const progressiveMaskRatio = config.progressiveMaskRatio
   const preCompactRatio = config.preCompactRatio
   const maxThresholdTokens = config.maxThresholdTokens
+  const maxReservedCompletionTokens = config.maxReservedCompletionTokens
   const maxProgressiveMaskTokens = config.maxProgressiveMaskTokens
   const maxRetainTokens = config.maxRetainTokens
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
@@ -458,6 +471,9 @@ function validatePolicy(
   }
   if (maxThresholdTokens !== undefined) {
     assertPositiveInteger(`${name}.maxThresholdTokens`, maxThresholdTokens)
+  }
+  if (maxReservedCompletionTokens !== undefined) {
+    assertNonNegativeInteger(`${name}.maxReservedCompletionTokens`, maxReservedCompletionTokens)
   }
   if (maxProgressiveMaskTokens !== undefined) {
     assertPositiveInteger(`${name}.maxProgressiveMaskTokens`, maxProgressiveMaskTokens)

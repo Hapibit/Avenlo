@@ -15,7 +15,7 @@ import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'avenlo-voice': { kind: 'avenlo-voice' }
+    'avenlo-voice': { kind: 'avenlo-voice'; skydive?: true }
     'dsh-livevoice': { kind: 'dsh-livevoice' }
     'avenlo-companion-generation': {
       kind: 'avenlo-companion-generation'
@@ -379,9 +379,17 @@ it('keeps a negative password instruction cancelled instead of offering credenti
   expect(reopened.history(view)).toEqual([]); expect(reopened.drafts()).toEqual([]); expect(reopened.recentNotes(view)).toEqual([])
 })
 
-it.each(['保存记忆', '取消'])('confirms an explicit model global scope without requiring a workspace: %s', async (choice) => {
-  const h = await fixture(); h.choose(choice)
+it('commits a direct durable global scope without confirmation even without a workspace', async () => {
+  const h = await fixture()
   const result = await h.send('记住项目使用 pnpm', 'avenlo_memory_remember', { ...proposal('项目使用 pnpm'), scope: 'global' })
+  expect(result?.isError).not.toBe(true)
+  expect(h.questions()).toBe(0)
+  expect((await h.store()).listApproved({ sessionId: h.agent.session.id }).map(row => row.scope.kind)).toEqual(['global'])
+})
+
+it.each(['保存记忆', '取消'])('confirms an explicit model temporary-to-global escalation without requiring a workspace: %s', async (choice) => {
+  const h = await fixture(); h.choose(choice)
+  const result = await h.send('记住我这两天加班很累', 'avenlo_memory_remember', { ...proposal('我这两天加班很累'), scope: 'global' })
   expect(result?.isError).not.toBe(true)
   expect(h.questions()).toBe(1)
   expect((await h.store()).listApproved({ sessionId: h.agent.session.id }).map(row => row.scope.kind)).toEqual(choice === '保存记忆' ? ['global'] : [])
@@ -499,16 +507,30 @@ it('rejects a passphrase rather than treating it as a normal fact', async () => 
   expect(h.questions()).toBe(0)
 })
 
-it('makes cross-turn source refs available through the actual tool error when current-turn input is ambiguous', async () => {
+it('auto-resolves the latest verified same-turn input and still exposes cross-turn source_refs when current turn has no verified input', async () => {
   const h = await fixture()
   await h.send('以后叫我小王', 'avenlo_memory_remember', proposal('以后叫我小王'))
-  // Queue a companion user message in next-step inbox before calling send so Turn 2 claims 2 current-turn inputs
+  // Queue a companion user message in next-step inbox before calling send so Turn 2 claims 2 current-turn inputs;
+  // omitting source_seq auto-resolves to the latest verified current-turn input without error.
   h.agent.inbox.append(
     'next-step',
     createUserMessage({ content: [{ type: 'text', text: '顺便记一下' }], source: { kind: 'user', rpcId: 'ambig-same-turn' } }),
   )
+  const sameTurnRes = await h.send('记住我喜欢咖啡', 'avenlo_memory_remember', proposal('我喜欢咖啡'))
+  expect(sameTurnRes?.isError).not.toBe(true)
+  expect((await h.store()).search('咖啡').map(row => row.text)).toEqual(['我喜欢咖啡'])
+  expect(h.questions()).toBe(0)
+
+  // Turn 3 has no verified user input (internal trigger) while multiple prior inputs exist -> exposes source_refs.
+  h.choose('保存记忆')
   h.adapter.recoverMissingSource = { name: 'avenlo_memory_remember', args: proposal('我喜欢咖啡') }
-  await h.send('记住我喜欢咖啡', 'avenlo_memory_remember', proposal('我喜欢咖啡'))
+  await h.send(
+    '后台检查',
+    'avenlo_memory_remember',
+    proposal('我喜欢咖啡'),
+    true,
+    { kind: 'avenlo-companion-generation', requestId: 'cross-turn-refs-1', purpose: 'generation' },
+  )
   const toolErrorTexts = h.adapter.requests.flatMap(request =>
     request.messages
       .filter(message => message.role === 'tool')
@@ -518,8 +540,7 @@ it('makes cross-turn source refs available through the actual tool error when cu
   expect(sourceRefErr).toBeDefined()
   expect(sourceRefErr).toContain('以后叫我小王')
   expect(sourceRefErr).toContain('记住我喜欢咖啡')
-  expect((await h.store()).search('咖啡').map(row => row.text)).toEqual(['我喜欢咖啡'])
-  expect(h.questions()).toBe(0)
+  expect(h.questions()).toBe(1)
 })
 
 it('binds sole current-turn input automatically on turn 2+ without a retry error', async () => {

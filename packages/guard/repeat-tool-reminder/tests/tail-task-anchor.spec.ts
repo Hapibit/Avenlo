@@ -5,6 +5,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { CompactionId } from '../../../compaction/compaction/src/brand.ts'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import * as repeatToolReminder from '../src/index.ts'
 
@@ -103,12 +104,21 @@ describe('repeat-tool-reminder tail <task_anchor> recency recitation', () => {
     const d7 = await runPreStep(ctx, agent, 7, [])
     expect(d7.kind === 'enter' ? d7.messages : []).toHaveLength(0)
 
-    // Simulate compaction advancing session.surface.replaceGeneration: next step re-anchors immediately.
+    // Simulate real Layer-2 compaction (compaction/summary + checkpoint replacement): next step re-anchors immediately.
     const u1 = agent.session.append('user/message', prefixMsg, { surfaceOp: 'append' })
+    const summaryEv = agent.session.append('compaction/summary', {
+      compactionId: CompactionId('cmp-step8'),
+      summary: [{ type: 'text', text: 'checkpoint' }],
+      shadowedRange: { start: u1.seq, end: u1.seq },
+      shadowedSeqs: [u1.seq],
+      shadowedTokenCount: 1000,
+      provider: 'mock',
+      model: 'mock',
+    })
     agent.session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '<compacted-summary>checkpoint</compacted-summary>' }],
       source: { kind: 'user' },
-    }), { surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: u1.seq }, sourceEventSeqs: [u1.seq] })
+    }), { surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: u1.seq }, sourceEventSeqs: [summaryEv.seq, u1.seq] })
 
     const d8 = await runPreStep(ctx, agent, 8, [])
     expect(d8.kind).toBe('enter')
@@ -166,14 +176,23 @@ describe('repeat-tool-reminder tail <task_anchor> recency recitation', () => {
     const seqByAgent = new WeakMap<typeof agent, typeof u1.seq>()
     seqByAgent.set(agent, u1.seq)
 
-    // Downstream pre-step listener simulates Step 1 compaction bumping surface.replaceGeneration inside next().
+    // Downstream pre-step listener simulates Step 1 Layer-2 compaction appending compaction/summary inside next().
     ctxLocal.on('agent/pre-step', async ({ agent: targetAgent, messages }, next) => {
       const targetSeq = seqByAgent.get(targetAgent)
       if (targetSeq !== undefined) {
+        const sumEv = targetAgent.session.append('compaction/summary', {
+          compactionId: CompactionId(`cmp-step1-${String(targetSeq)}`),
+          summary: [{ type: 'text', text: 'step-1 checkpoint' }],
+          shadowedRange: { start: targetSeq, end: targetSeq },
+          shadowedSeqs: [targetSeq],
+          shadowedTokenCount: 1000,
+          provider: 'mock',
+          model: 'mock',
+        })
         targetAgent.session.append('user/message', createUserMessage({
           content: [{ type: 'text', text: '<compacted-summary>step-1 checkpoint</compacted-summary>' }],
           source: { kind: 'user' },
-        }), { surfaceOp: { op: 'replace', startSeq: targetSeq, endSeq: targetSeq }, sourceEventSeqs: [targetSeq] })
+        }), { surfaceOp: { op: 'replace', startSeq: targetSeq, endSeq: targetSeq }, sourceEventSeqs: [sumEv.seq, targetSeq] })
       }
       const base = await next()
       return base.kind === 'enter' && base.messages.length === 0 ? { kind: 'enter', messages } : base
@@ -204,6 +223,120 @@ describe('repeat-tool-reminder tail <task_anchor> recency recitation', () => {
       const texts = d1Meter.messages.map(m => m.content.map(b => b.type === 'text' ? b.text : '').join(''))
       expect(texts.some(t => t.includes('[Context Meter] 80%'))).toBe(true)
       expect(texts.some(t => t.includes('<task_anchor>') && t.includes('Preserve task anchor across Step 1 compaction'))).toBe(true)
+    }
+  })
+
+  it('decouples tail <task_anchor> and [Context Meter] from Layer-1 surface.replace while firing on real Layer-2 compaction/summary', async () => {
+    const ctxLocal = new Context()
+    ctx = ctxLocal
+    await mountAgentLoopTestDependencies(ctxLocal)
+    await ctxLocal.plugin(AgentLoop, { agents: [] })
+    await ctxLocal.plugin(repeatToolReminder, {
+      tailTaskAnchor: true,
+      tailAnchorStepInterval: 6,
+      contextPressureMeter: true,
+    })
+    ctxLocal.provide('tokenMeter')
+    ctxLocal.set('tokenMeter' as never, {
+      measure: () => ({ totalTokens: 80_000 }),
+    } as never)
+    const adapter = new MockAdapter([textResponse('ok')])
+    adapter.resolveModel = async (provider: string, model: string) => ({
+      provider,
+      id: model,
+      name: model,
+      context: { contextWindow: 100_000 },
+    })
+    ctxLocal.llm.registerAdapter(['mock'], adapter)
+
+    const agent = await ctxLocal.agentLoop.create(
+      SessionId(`sess-decouple-l1-${Date.now()}-${Math.floor(Math.random() * 1e6)}`),
+      { provider: 'mock', model: 'mock' },
+    )
+    const originalStateOf = ctxLocal.sessionProjections.stateOf.bind(ctxLocal.sessionProjections)
+    ctxLocal.sessionProjections.stateOf = ((session: Parameters<typeof originalStateOf>[0], key: Parameters<typeof originalStateOf>[1]) => {
+      if (key === 'goal') {
+        return { current: { goal: { objective: 'Keep Layer-1 prune silent', phase: 'active' } } }
+      }
+      return originalStateOf(session, key)
+    }) as typeof ctxLocal.sessionProjections.stateOf
+
+    agent.session.append('request/context', { provider: 'mock', model: 'mock', contextWindow: 100_000 })
+    const userMsg = createUserMessage({ content: [{ type: 'text', text: 'start' }], source: { kind: 'user' } })
+    const u1 = agent.session.append('user/message', userMsg, { surfaceOp: 'append' })
+
+    // Step 1: emits [Context Meter] 80% once, no <task_anchor>.
+    const d1 = await runPreStep(ctxLocal, agent, 1, [userMsg])
+    expect(d1.kind).toBe('enter')
+    if (d1.kind === 'enter') {
+      const texts = d1.messages.map(m => m.content.map(b => b.type === 'text' ? b.text : '').join(''))
+      expect(texts.filter(t => t.includes('[Context Meter] 80%'))).toHaveLength(1)
+      expect(texts.some(t => t.includes('<task_anchor>'))).toBe(false)
+    }
+
+    // Layer-1 ToolResultPruner surface.replace bumps replaceGeneration WITHOUT compaction/summary!
+    const beforeReplaceGen = agent.session.surface.replaceGeneration
+    const u2 = agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '[pruned large tool result]' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: u1.seq }, sourceEventSeqs: [u1.seq] })
+    expect(agent.session.surface.replaceGeneration).toBe(beforeReplaceGen + 1)
+
+    // Step 2 after Layer-1 replace: MUST emit neither duplicate [Context Meter] nor false post-compaction <task_anchor>!
+    const d2 = await runPreStep(ctxLocal, agent, 2, [])
+    expect(d2.kind).toBe('enter')
+    if (d2.kind === 'enter') {
+      expect(d2.messages).toHaveLength(0)
+    }
+
+    // Real Layer-2 compaction emits compaction/summary + checkpoint replacement.
+    const summaryEv = agent.session.append('compaction/summary', {
+      compactionId: CompactionId('cmp-real-1'),
+      summary: [{ type: 'text', text: 'checkpoint summary' }],
+      shadowedRange: { start: u2.seq, end: u2.seq },
+      shadowedSeqs: [u2.seq],
+      shadowedTokenCount: 10_000,
+      provider: 'mock',
+      model: 'mock',
+    })
+    agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '<compacted-summary>checkpoint</compacted-summary>' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: { op: 'replace', startSeq: u2.seq, endSeq: u2.seq }, sourceEventSeqs: [summaryEv.seq, u2.seq] })
+
+    // Step 3 after real Layer-2 compaction/summary: MUST emit BOTH refreshed [Context Meter] AND post-compaction <task_anchor>!
+    const d3 = await runPreStep(ctxLocal, agent, 3, [])
+    expect(d3.kind).toBe('enter')
+    if (d3.kind === 'enter') {
+      const texts = d3.messages.map(m => m.content.map(b => b.type === 'text' ? b.text : '').join(''))
+      expect(texts.filter(t => t.includes('[Context Meter] 80%'))).toHaveLength(1)
+      expect(texts.some(t => t.includes('<task_anchor>') && t.includes('Keep Layer-1 prune silent'))).toBe(true)
+    }
+
+    // Step 4: neither notice repeats without another compaction/summary.
+    const d4 = await runPreStep(ctxLocal, agent, 4, [])
+    expect(d4.kind === 'enter' ? d4.messages : []).toHaveLength(0)
+
+    // Seeded/existing compaction/summary before first pre-step does NOT false-fire on Step 1.
+    const seededAgent = await ctxLocal.agentLoop.create(
+      SessionId(`sess-seeded-cmp-${Date.now()}-${Math.floor(Math.random() * 1e6)}`),
+      { provider: 'mock', model: 'mock' },
+    )
+    const s0 = seededAgent.session.append('user/message', userMsg, { surfaceOp: 'append' })
+    seededAgent.session.append('compaction/summary', {
+      compactionId: CompactionId('cmp-preexisting'),
+      summary: [{ type: 'text', text: 'historical summary' }],
+      shadowedRange: { start: s0.seq, end: s0.seq },
+      shadowedSeqs: [s0.seq],
+      shadowedTokenCount: 5_000,
+      provider: 'mock',
+      model: 'mock',
+    })
+    const seededStep1 = await runPreStep(ctxLocal, seededAgent, 1, [userMsg])
+    expect(seededStep1.kind).toBe('enter')
+    if (seededStep1.kind === 'enter') {
+      const texts = seededStep1.messages.map(m => m.content.map(b => b.type === 'text' ? b.text : '').join(''))
+      expect(texts.some(t => t.includes('<task_anchor>'))).toBe(false)
     }
   })
 })

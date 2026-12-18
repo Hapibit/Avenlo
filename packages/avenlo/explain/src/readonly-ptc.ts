@@ -7,8 +7,9 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolExecutionInput, ToolRunContext, ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { enrichInvalidToolArgsContent } from './tool-call-diagnostics.ts'
 
 /** Wire tool name registered on root Agents when `ctx.ptcRuntime` is available. */
 export const READONLY_PTC_TOOL_NAME = 'avenlo_readonly_ptc'
@@ -40,6 +41,7 @@ export const READONLY_PTC_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   'avenlo_observe_l1',
   'avenlo_explain_widget',
   'avenlo_tools_search',
+  'avenlo_voice_hangup',
 ])
 
 /** Minimal structural JSON value type matching `@deepseek-ai/dsh-ptc-runtime`. */
@@ -211,6 +213,36 @@ function peekToolDeferralReadonly(ctx: Context): ToolDeferralReadonlyLookup | un
   return candidate
 }
 
+function sliceUtf8Prefix(text: string, byteBudget: number): string {
+  const len = text.length
+  let used = 0
+  let i = 0
+  while (i < len) {
+    const code = text.charCodeAt(i)
+    let step = 1
+    let bytes: number
+    if (code <= 0x7f) {
+      bytes = 1
+    } else if (code <= 0x7ff) {
+      bytes = 2
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes = 4
+        step = 2
+      } else {
+        bytes = 3
+      }
+    } else {
+      bytes = 3
+    }
+    if (used + bytes > byteBudget) break
+    used += bytes
+    i += step
+  }
+  return i === len ? text : text.slice(0, i)
+}
+
 /**
  * Truncate `text` to at most `maxBytes` UTF-8 bytes without splitting multi-byte code points.
  * @param text - Input text to bound.
@@ -228,32 +260,14 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): Utf8Truncatio
 
   const notice = `\n...[已按 UTF-8 字节截断，原始 ${String(originalBytes)} 字节，上限 ${String(maxBytes)} 字节]`
   const noticeBytes = Buffer.byteLength(notice, 'utf8')
-  const contentBudget = Math.max(0, maxBytes - noticeBytes)
-
-  let used = 0
-  const chunks: string[] = []
-  for (const ch of text) {
-    const chBytes = Buffer.byteLength(ch, 'utf8')
-    if (used + chBytes > contentBudget) break
-    chunks.push(ch)
-    used += chBytes
-  }
-
   if (noticeBytes > maxBytes) {
     // Extremely small custom budget: fit as many characters as possible without the notice.
-    let rawUsed = 0
-    const rawChunks: string[] = []
-    for (const ch of text) {
-      const chBytes = Buffer.byteLength(ch, 'utf8')
-      if (rawUsed + chBytes > maxBytes) break
-      rawChunks.push(ch)
-      rawUsed += chBytes
-    }
-    return { text: rawChunks.join(''), truncated: true, originalBytes }
+    return { text: sliceUtf8Prefix(text, maxBytes), truncated: true, originalBytes }
   }
 
+  const contentBudget = maxBytes - noticeBytes
   return {
-    text: `${chunks.join('')}${notice}`,
+    text: `${sliceUtf8Prefix(text, contentBudget)}${notice}`,
     truncated: true,
     originalBytes,
   }
@@ -403,7 +417,8 @@ export function registerReadonlyPtcTool(
       + '脚本内通过 `await tools.<toolName>(args)` 仅可调用当前会话可见的只读工具（`planAccess === "read"`），'
       + '严禁任何写入、Shell 或递归调用；每次子调用均经过完整守卫链与沙箱校验，'
       + `单次最多 ${String(maxToolCalls)} 次工具调用，代码上限 ${String(Math.floor(maxCodeBytes / 1024))} KiB，`
-      + `输出按 UTF-8 截断在 ${String(Math.floor(maxOutputBytes / 1024))} KiB 内。`,
+      + `输出按 UTF-8 截断在 ${String(Math.floor(maxOutputBytes / 1024))} KiB 内。`
+      + '要求宿主提供完整只读进程沙箱（Linux bwrap / macOS Seatbelt）；若当前运行环境（如 Windows 部分 ACL 沙箱）提示不可用，请直接并行调用对应的只读工具，勿重复重试。',
     planAccess: 'read',
     isConcurrencySafe: () => true,
     timeoutMs,
@@ -464,8 +479,14 @@ export function registerReadonlyPtcTool(
       const callSignal = AbortSignal.any([lifetime, exec.signal])
       callSignal.throwIfAborted()
 
+      const rawPtcArgs: Record<string, unknown> = { ...args }
+      const unknownPtcKeys = Object.keys(rawPtcArgs).filter(k => rawPtcArgs[k] !== undefined && k !== 'code' && k !== 'purpose')
+      if (unknownPtcKeys.length > 0) {
+        throw new ToolArgsError([`avenlo_readonly_ptc: 不支持的参数字段 ${unknownPtcKeys.join(', ')}（可用：code, purpose）。`])
+      }
+
       if (args.code.trim().length === 0) {
-        throw new Error('avenlo_readonly_ptc: code 不能为空。')
+        throw new ToolArgsError(['avenlo_readonly_ptc: code 不能为空。'])
       }
       const codeBytes = Buffer.byteLength(args.code, 'utf8')
       if (codeBytes > maxCodeBytes) {
@@ -530,7 +551,14 @@ export function registerReadonlyPtcTool(
             throw new Error(`avenlo_readonly_ptc 已结束，已丢弃 ${toolName} 的结果。`)
           }
           if (subResult.isError) {
-            throw new Error(subResult.error.message)
+            const errCode = subResult.error.info?.code
+            const isInvalidArgsCode = errCode === 'INVALID_ARGS'
+              || errCode === 'TOOL_ARGS_INVALID'
+              || errCode === 'JSON_SCHEMA_INVALID'
+            const enriched = isInvalidArgsCode
+              ? enrichInvalidToolArgsContent(toolName, toolSchema.parameters, normalizedArgs, subResult.error.message)
+              : undefined
+            throw new Error(enriched ?? subResult.error.message)
           }
           return subResult.value
         }
@@ -562,7 +590,10 @@ export function registerReadonlyPtcTool(
         const result = await runtime.run(spec)
         if (result.error !== undefined) {
           const logsPart = result.logs.length > 0 ? `\nCaptured output:\n${result.logs.join('\n')}` : ''
-          const rawError = `avenlo_readonly_ptc 执行失败 (${result.error.kind}): ${result.error.message}${logsPart}`
+          const fallbackHint = result.error.kind === 'sandbox-unavailable'
+            ? '\n下一步建议：当前环境沙箱不支持严格只读进程隔离，请直接并行调用对应只读工具（如 read / glob / grep / avenlo_kb_*），勿重复调用 avenlo_readonly_ptc。'
+            : ''
+          const rawError = `avenlo_readonly_ptc 执行失败 (${result.error.kind}): ${result.error.message}${logsPart}${fallbackHint}`
           throw new Error(truncateUtf8Bytes(rawError, maxOutputBytes).text)
         }
 

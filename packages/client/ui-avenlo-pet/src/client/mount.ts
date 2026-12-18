@@ -2,13 +2,19 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  callOptionalMethod,
+  getOptionalMethod,
+  isPlainRecord,
+  pickDefined,
+  unwrapDynamicReply,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PetChatAffectMood, PetDesktopApi, PetFeedingTreat, PetGestureKind } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type {
   PetChatReplyView, PetCompanionState, PetCustomAppearance, PetOrganizeBatchResult,
-  PetOrganizePreviewItem, PetOrganizeUserRules, PetOrganizedEntry, PetVibePreset, PetView,
+  PetOrganizeUserRules, PetOrganizedEntry, PetVibePreset, PetView,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
-import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -16,6 +22,8 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-avenlo-pet/remote'
+import { buildPetOrganizerInjected } from './mount-organizer.ts'
+import { createVoiceSettingsReadinessCache, startPetAsrStreamRecorder } from './pet-asr-stream.ts'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { formatMoney, formatWallets } from './balance-display.ts'
 import { reminderText } from './todo-policy.ts'
@@ -41,7 +49,6 @@ import {
 import type {
   PetCollectionStatus,
   PetCollectionView,
-  PetListOrganizedEntriesRequest,
   PetPageInjected,
   SelectedPetView,
   StartupGreetingStatus,
@@ -78,25 +85,31 @@ export async function mountPetUi(
   } catch (error) { await release(); throw error }
 }
 
-async function unwrap<T>(result: Promise<RemoteResult<T>>): Promise<T> {
-  const frame = await result
-  if (!frame.ok) throw frame.error
-  return frame.value
+function replyValue<T>(pending: Promise<RemoteResult<T>>): Promise<T> {
+  return pending.then(unwrapDynamicReply)
+}
+
+function toReadonlyHook<T>(
+  store: { getSnapshot(): T; subscribe(listener: () => void): () => void },
+): { getSnapshot: () => T; subscribe: (listener: () => void) => () => void } {
+  return {
+    getSnapshot: () => store.getSnapshot(),
+    subscribe: listener => store.subscribe(listener),
+  }
+}
+
+function isPetVibePreset(value: unknown): value is PetVibePreset {
+  return value === 'focus-silent'
+    || value === 'quiet-companion'
+    || value === 'normal-buddy'
+    || value === 'chatty-clingy'
 }
 
 function isOrganizeUserRules(value: unknown): value is PetOrganizeUserRules {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const excludePatterns: unknown = Reflect.get(value, 'excludePatterns')
-  const extensionOverrides: unknown = Reflect.get(value, 'extensionOverrides')
-  const keywordOverrides: unknown = Reflect.get(value, 'keywordOverrides')
-  if (excludePatterns !== undefined && !Array.isArray(excludePatterns)) return false
-  if (
-    extensionOverrides !== undefined
-    && (typeof extensionOverrides !== 'object' || extensionOverrides === null || Array.isArray(extensionOverrides))
-  ) {
-    return false
-  }
-  if (keywordOverrides !== undefined && !Array.isArray(keywordOverrides)) return false
+  if (!isPlainRecord(value)) return false
+  if (value.excludePatterns !== undefined && !Array.isArray(value.excludePatterns)) return false
+  if (value.extensionOverrides !== undefined && !isPlainRecord(value.extensionOverrides)) return false
+  if (value.keywordOverrides !== undefined && !Array.isArray(value.keywordOverrides)) return false
   return true
 }
 
@@ -118,93 +131,18 @@ async function waitForSpeech<T>(work: Promise<T>, signal: AbortSignal): Promise<
 }
 
 function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
+  const ignoreOptional = (scope: string) => (error: unknown): void => {
+    ctx.logger.debug('%s: %s', scope, error)
+  }
   ctx.effect(() => ctx.locale.register(NS, { zh, en }))
   ctx.effect(() => installReminderAudioUnlock())
+  const voiceSettingsReadiness = createVoiceSettingsReadinessCache(() => t('webPttNeedsBailianKey'))
+  ctx.effect(() => {
+    voiceSettingsReadiness.prefetch()
+    return () => { voiceSettingsReadiness.dispose() }
+  })
   const owner = ctx.remote.avenloPet
-  const automaticOwner = owner as typeof owner & {
-    requestAutomaticWhisper?: (petId: string, sessionId: import('@deepseek-ai/dsh-session/types').SessionId, requestId: string, signal: AbortSignal) => Promise<RemoteResult<{ queued: true; requestId: string }>>
-    synthesizeSpeechStream?: (text: string, signal: AbortSignal) => AsyncIterable<string>
-    transcribeSpeech?: (pcm16Base64: string, signal: AbortSignal) => Promise<RemoteResult<string>>
-  }
-  const library: {
-    listCustomAppearances?(signal: AbortSignal): Promise<RemoteResult<PetCustomAppearance[]>>
-    removeCustomAppearance?(id: string, version: string, signal: AbortSignal): Promise<RemoteResult<void>>
-  } = owner
-  const listCustomAppearances = library.listCustomAppearances?.bind(library)
-  const removeCustomAppearance = library.removeCustomAppearance?.bind(library)
-  const interactions: {
-    recordPetSleep?(
-      id: string, session: SessionId | null, generation: number, interactionId: number, sleeping: boolean, signal: AbortSignal,
-    ): Promise<RemoteResult<boolean>>
-    recordPetGesture?(
-      id: string, session: SessionId | null, generation: number, gestureId: number, kind: PetGestureKind, signal: AbortSignal,
-    ): Promise<RemoteResult<boolean>>
-    recordGesture?(
-      request: { petId?: string; sessionId?: SessionId; gesture: PetGestureKind }, signal: AbortSignal,
-    ): Promise<RemoteResult<boolean>>
-    recordPetFeeding?(
-      ...args: unknown[]
-    ): Promise<RemoteResult<boolean>>
-    recordNoticeFeedback?(
-      request: {
-        outcome: 'replied' | 'dismissed' | 'ignored' | 'silenced_after'
-        noticeId?: string
-        kind?: string
-      },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{
-      ok: boolean
-      kind?: string
-      cooldownMultiplier?: number
-      consecutiveNegative?: number
-    }>>
-    sendRichInput?(
-      request: {
-        petId?: string
-        sessionId: string
-        paths?: readonly string[]
-        inlineImages?: readonly { name: string; mime: string; dataBase64: string }[]
-        inlineText?: string
-        mode?: 'ask' | 'kb'
-      },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{ ok: boolean; mode: 'ask' | 'kb'; error?: string }>>
-    sendEphemeralChat?(
-      request: {
-        petId?: string
-        text: string
-        requestId: string
-        sessionId?: string
-        synthetic?: boolean
-        displayUserText?: string
-      },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{
-      ok: boolean
-      reply?: string
-      error?: string
-    }>>
-    watchChatReplies?(signal: AbortSignal): AsyncIterable<PetChatReplyView>
-  } = owner
-  const recordSleep = interactions.recordPetSleep?.bind(interactions)
-  const recordPetGestureFn = typeof interactions.recordPetGesture === 'function'
-    ? interactions.recordPetGesture.bind(interactions)
-    : undefined
-  const recordSimpleGestureFn = typeof interactions.recordGesture === 'function'
-    ? interactions.recordGesture.bind(interactions)
-    : undefined
-  const recordFeedingRaw = typeof interactions.recordPetFeeding === 'function'
-    ? interactions.recordPetFeeding.bind(interactions)
-    : undefined
-  const recordNoticeFeedbackFn = typeof interactions.recordNoticeFeedback === 'function'
-    ? interactions.recordNoticeFeedback.bind(interactions)
-    : undefined
-  const sendRichInputFn = typeof interactions.sendRichInput === 'function'
-    ? interactions.sendRichInput.bind(interactions)
-    : undefined
-  const sendEphemeralChatFn = typeof interactions.sendEphemeralChat === 'function'
-    ? interactions.sendEphemeralChat.bind(interactions)
-    : undefined
+  const hasOwnerMethod = (name: string): boolean => getOptionalMethod(owner, name) !== undefined
   const forwardGesture = async (
     petId: string,
     session: SessionId | null,
@@ -213,20 +151,20 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     kind: PetGestureKind,
     signal: AbortSignal,
   ): Promise<boolean> => {
-    if (recordPetGestureFn !== undefined) {
+    if (hasOwnerMethod('recordPetGesture')) {
       try {
-        return await unwrap(recordPetGestureFn(petId, session, generation, gestureId, kind, signal))
+        return (await callOptionalMethod<boolean>(owner, 'recordPetGesture', petId, session, generation, gestureId, kind, signal)) ?? false
       } catch (_gestureErr) {
         if (kind === 'petting') throw _gestureErr
         // Legacy hosts accepting only 'petting' fall back cleanly when optional simple gesture exists.
       }
     }
-    if (recordSimpleGestureFn !== undefined) {
-      return unwrap(recordSimpleGestureFn({
+    if (hasOwnerMethod('recordGesture')) {
+      return (await callOptionalMethod<boolean>(owner, 'recordGesture', {
         petId,
         gesture: kind,
         ...(session === null ? {} : { sessionId: session }),
-      }, signal))
+      }, signal)) ?? false
     }
     return false
   }
@@ -236,201 +174,167 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     treat: PetFeedingTreat,
     signal: AbortSignal,
   ): Promise<boolean> => {
-    if (recordFeedingRaw !== undefined) {
+    if (hasOwnerMethod('recordPetFeeding')) {
       try {
-        return await unwrap(recordFeedingRaw({
+        return (await callOptionalMethod<boolean>(owner, 'recordPetFeeding', {
           petId,
           treat,
           ...(session === null ? {} : { sessionId: session }),
-        }, undefined, undefined, undefined, signal))
-      } catch (_feedErr) {
+        }, undefined, undefined, undefined, signal)) ?? false
+      } catch (feedErr: unknown) {
         // 若远端仍要求旧 5 参签名，对解渴/安慰类回退 recordSimpleGestureFn。
+        ignoreOptional('pet feeding legacy fallback')(feedErr)
       }
     }
-    if (recordSimpleGestureFn !== undefined && (treat === 'drink' || treat === 'token')) {
-      return unwrap(recordSimpleGestureFn({
+    if (hasOwnerMethod('recordGesture') && (treat === 'drink' || treat === 'token')) {
+      return (await callOptionalMethod<boolean>(owner, 'recordGesture', {
         petId,
         gesture: 'soothe',
         ...(session === null ? {} : { sessionId: session }),
-      }, signal))
+      }, signal)) ?? false
     }
     return false
   }
-  const watchChatReplies = typeof interactions.watchChatReplies === 'function'
-    ? interactions.watchChatReplies.bind(interactions)
-    : undefined
-  const organizerOwner: {
-    organizeFiles?(
-      request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<PetOrganizeBatchResult>>
-    previewOrganizeFiles?(
-      request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<readonly PetOrganizePreviewItem[]>>
-    refileOrganizedEntry?(
-      request: { petId?: string; entryId: string; category: string; warehouseDir?: string },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>>
-    undoOrganizedEntry?(
-      request: { entryId: string },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>>
-    openOrganizedEntry?(
-      request: { entryId: string },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>>
-    listOrganizeCategories?(signal: AbortSignal): Promise<RemoteResult<readonly string[]>>
-    listOrganizedEntries?(
-      request: PetListOrganizedEntriesRequest | undefined,
-      signal: AbortSignal,
-    ): Promise<RemoteResult<readonly PetOrganizedEntry[]>>
-  } = owner
-  const organizeFilesFn = typeof organizerOwner.organizeFiles === 'function'
-    ? organizerOwner.organizeFiles.bind(organizerOwner)
-    : undefined
-  const previewOrganizeFilesFn = typeof organizerOwner.previewOrganizeFiles === 'function'
-    ? organizerOwner.previewOrganizeFiles.bind(organizerOwner)
-    : undefined
-  const refileOrganizedEntryFn = typeof organizerOwner.refileOrganizedEntry === 'function'
-    ? organizerOwner.refileOrganizedEntry.bind(organizerOwner)
-    : undefined
-  const undoOrganizedEntryFn = typeof organizerOwner.undoOrganizedEntry === 'function'
-    ? organizerOwner.undoOrganizedEntry.bind(organizerOwner)
-    : undefined
-  const openOrganizedEntryFn = typeof organizerOwner.openOrganizedEntry === 'function'
-    ? organizerOwner.openOrganizedEntry.bind(organizerOwner)
-    : undefined
-  const listOrganizeCategoriesFn = typeof organizerOwner.listOrganizeCategories === 'function'
-    ? organizerOwner.listOrganizeCategories.bind(organizerOwner)
-    : undefined
-  const listOrganizedEntriesFn = typeof organizerOwner.listOrganizedEntries === 'function'
-    ? organizerOwner.listOrganizedEntries.bind(organizerOwner)
-    : undefined
-  const proactiveReader: {
-    getProactiveSettings?(
-      request: { petId?: string },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{
-      desktopWatchEnabled?: boolean
-      warehouseDir?: string
-      organizeRules?: PetOrganizeUserRules
-      edgePeekEnabled?: boolean
-      windowSupervisorEnabled?: boolean
-    }>>
-    setProactiveSettings(
-      request: {
-        petId?: string
-        enabled?: boolean
-        vibePreset?: PetVibePreset
-        ambientSightEnabled?: boolean
-        voiceEnabled?: boolean
-        voiceHotkey?: string
-        dailyMaxTurns?: number
-        dailyMaxTokens?: number
-        desktopWatchEnabled?: boolean
-        warehouseDir?: string
-        organizeRules?: PetOrganizeUserRules
-        edgePeekEnabled?: boolean
-        windowSupervisorEnabled?: boolean
-      },
-      signal: AbortSignal,
-    ): Promise<RemoteResult<{
-      ok: boolean
-      enabled: boolean
-      vibePreset: PetVibePreset
-      ambientSightEnabled: boolean
-      voiceEnabled: boolean
-      voiceHotkey: string
-      desktopWatchEnabled: boolean
-      warehouseDir: string
-      organizeRules?: PetOrganizeUserRules
-      edgePeekEnabled: boolean
-      windowSupervisorEnabled: boolean
-      dailyTurnsUsed: number
-      dailyTokensUsed: number
-      dailyMaxTurns: number
-      dailyMaxTokens: number
-    }>>
-  } = owner
-  const getProactiveSettingsFn = typeof proactiveReader.getProactiveSettings === 'function'
-    ? proactiveReader.getProactiveSettings.bind(proactiveReader)
-    : undefined
+  const sharedBridgeMethods = (
+    targetPetId: string,
+    preserveRequestPetId: boolean,
+  ): Omit<
+    PetBridgeRemote,
+    | 'watch'
+    | 'catalog'
+    | 'configure'
+    | 'importAppearance'
+    | 'play'
+    | 'stop'
+    | 'asset'
+    | 'confirmAppearance'
+    | 'rendererReady'
+    | 'rendererDetached'
+    | 'report'
+    | 'recordSleep'
+    | 'recordFeeding'
+    | 'watchChatReplies'
+    | 'requestAutomaticWhisper'
+    | 'watchWhisper'
+    | 'requestWhisper'
+    | 'cancelWhisper'
+  > => {
+    const scopePetId = <T extends { readonly petId?: string }>(req: T): T & { readonly petId: string } => ({
+      ...req,
+      petId: preserveRequestPetId ? (req.petId ?? targetPetId) : targetPetId,
+    })
+    const streamSpeech = getOptionalMethod(owner, 'synthesizeSpeechStream') as
+      | ((text: string, signal: AbortSignal) => AsyncIterable<string>)
+      | undefined
+    return {
+      listTodos: signal => replyValue(owner.listTodos(signal)),
+      addTodo: (input, signal) => replyValue(owner.addTodo(input, signal)),
+      updateTodo: (id, patch, expected, signal) => replyValue(owner.updateTodo(id, patch, expected, signal)),
+      removeTodo: (id, expected, signal) => replyValue(owner.removeTodo(id, expected, signal)),
+      ...(hasOwnerMethod('recordPetGesture') || hasOwnerMethod('recordGesture') ? {
+        recordGesture: (session, generation, gestureId, kind, signal) =>
+          forwardGesture(targetPetId, session, generation, gestureId, kind, signal),
+      } : {}),
+      ...(hasOwnerMethod('recordPetFeeding') || hasOwnerMethod('recordGesture') ? {
+        recordFeedingTreat: (session, treat, signal) => forwardFeedingTreat(targetPetId, session, treat, signal),
+      } : {}),
+      ...(hasOwnerMethod('recordNoticeFeedback') ? {
+        recordNoticeFeedback: async (request, signal) =>
+          (await callOptionalMethod<Awaited<ReturnType<NonNullable<PetBridgeRemote['recordNoticeFeedback']>>>>(
+            owner,
+            'recordNoticeFeedback',
+            request,
+            signal,
+          )) ?? { ok: false },
+      } : {}),
+      ...(hasOwnerMethod('sendRichInput') ? {
+        sendRichInput: async (request, signal) =>
+          (await callOptionalMethod<Awaited<ReturnType<NonNullable<PetBridgeRemote['sendRichInput']>>>>(
+            owner,
+            'sendRichInput',
+            scopePetId(request),
+            signal,
+          )) ?? { ok: false, mode: request.mode ?? 'ask' },
+      } : {}),
+      ...(hasOwnerMethod('sendEphemeralChat') ? {
+        sendEphemeralChat: async (request, signal) =>
+          (await callOptionalMethod<Awaited<ReturnType<NonNullable<PetBridgeRemote['sendEphemeralChat']>>>>(
+            owner,
+            'sendEphemeralChat',
+            scopePetId(request),
+            signal,
+          )) ?? { ok: false },
+      } : {}),
+      ...(hasOwnerMethod('organizeFiles') ? {
+        organizeFiles: async (request, signal) => {
+          const res = await callOptionalMethod<PetOrganizeBatchResult>(owner, 'organizeFiles', scopePetId(request), signal)
+          if (res === undefined) throw new Error('organizeFiles unavailable')
+          return res
+        },
+      } : {}),
+      ...(hasOwnerMethod('refileOrganizedEntry') ? {
+        refileOrganizedEntry: async (request, signal) =>
+          (await callOptionalMethod<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>(
+            owner,
+            'refileOrganizedEntry',
+            scopePetId(request),
+            signal,
+          )) ?? { ok: false, error: 'Host organizer RPC method refileOrganizedEntry is unavailable' },
+      } : {}),
+      ...(hasOwnerMethod('undoOrganizedEntry') ? {
+        undoOrganizedEntry: async (request, signal) =>
+          (await callOptionalMethod<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>(
+            owner,
+            'undoOrganizedEntry',
+            request,
+            signal,
+          )) ?? { ok: false, error: 'Host organizer RPC method undoOrganizedEntry is unavailable' },
+      } : {}),
+      ...(hasOwnerMethod('openOrganizedEntry') ? {
+        openOrganizedEntry: async (request, signal) =>
+          (await callOptionalMethod<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }>(
+            owner,
+            'openOrganizedEntry',
+            request,
+            signal,
+          )) ?? { ok: false, error: 'Host organizer RPC method openOrganizedEntry is unavailable' },
+      } : {}),
+      ...(hasOwnerMethod('listOrganizeCategories') ? {
+        listOrganizeCategories: async signal =>
+          (await callOptionalMethod<readonly string[]>(owner, 'listOrganizeCategories', signal)) ?? [],
+      } : {}),
+      sendInput: (sessionId, text, requestId, signal) => replyValue(owner.sendInput(sessionId, text, requestId, signal)),
+      ...(hasOwnerMethod('synthesizeSpeech') ? {
+        synthesizeSpeech: (text, signal) => replyValue(owner.synthesizeSpeech(text, signal)),
+      } : {}),
+      ...(streamSpeech !== undefined ? {
+        synthesizeSpeechStream: (text, signal) => streamSpeech.call(owner, text, signal),
+      } : {}),
+      ...(hasOwnerMethod('transcribeSpeech') ? {
+        transcribeSpeech: async (pcm16Base64, signal) =>
+          (await callOptionalMethod<string>(owner, 'transcribeSpeech', pcm16Base64, signal)) ?? '',
+      } : {}),
+    }
+  }
+  const watchChatReplies = getOptionalMethod(owner, 'watchChatReplies') as
+    | ((signal: AbortSignal) => AsyncIterable<PetChatReplyView>)
+    | undefined
   const remote: PetBridgeRemote = {
     watch: signal => owner.watch(signal),
-    listTodos: signal => unwrap(owner.listTodos(signal)),
-    addTodo: (input, signal) => unwrap(owner.addTodo(input, signal)),
-    updateTodo: (id, patch, expected, signal) => unwrap(owner.updateTodo(id, patch, expected, signal)),
-    removeTodo: (id, expected, signal) => unwrap(owner.removeTodo(id, expected, signal)),
-    catalog: (id, version, signal) => unwrap(owner.catalog(id, version, signal)),
-    configure: (update, expected, signal) => unwrap(owner.configure(update, expected, signal)),
-    importAppearance: (manifest, files, expected, signal) => unwrap(owner.importAppearance(manifest, files, expected, signal)),
-    play: (name, revision, signal) => unwrap(owner.play(name, revision, signal)),
-    stop: signal => unwrap(owner.stop(signal)),
-    asset: (id, version, name, signal) => unwrap(owner.asset(id, version, name, signal)),
-    confirmAppearance: (id, success, reason, signal) => unwrap(owner.confirmAppearance(id, success, reason, signal)),
-    rendererReady: (sessionId, generation, signal) => unwrap(owner.rendererReady(sessionId, generation, signal)),
-    rendererDetached: (generation, signal) => unwrap(owner.rendererDetached(generation, signal)),
-    report: (receipt, signal) => unwrap(owner.report(receipt, signal)),
-    ...(recordPetGestureFn === undefined && recordSimpleGestureFn === undefined ? {} : {
-      recordGesture: (session, generation, gestureId, kind, signal) =>
-        forwardGesture(LEGACY_PET_ID, session, generation, gestureId, kind, signal),
-    }),
-    ...(recordFeedingRaw === undefined && recordSimpleGestureFn === undefined ? {} : {
-      recordFeedingTreat: (session, treat, signal) => forwardFeedingTreat(LEGACY_PET_ID, session, treat, signal),
-    }),
-    ...(recordNoticeFeedbackFn === undefined ? {} : {
-      recordNoticeFeedback: (request, signal) => unwrap(recordNoticeFeedbackFn(request, signal)),
-    }),
-    ...(sendRichInputFn === undefined ? {} : {
-      sendRichInput: (request, signal) => unwrap(sendRichInputFn({ ...request, petId: request.petId ?? LEGACY_PET_ID }, signal)),
-    }),
-    ...(sendEphemeralChatFn === undefined ? {} : {
-      sendEphemeralChat: (request, signal) => unwrap(sendEphemeralChatFn({ ...request, petId: request.petId ?? LEGACY_PET_ID }, signal)),
-    }),
+    catalog: (id, version, signal) => replyValue(owner.catalog(id, version, signal)),
+    configure: (update, expected, signal) => replyValue(owner.configure(update, expected, signal)),
+    importAppearance: (manifest, files, expected, signal) => replyValue(owner.importAppearance(manifest, files, expected, signal)),
+    play: (name, revision, signal) => replyValue(owner.play(name, revision, signal)),
+    stop: signal => replyValue(owner.stop(signal)),
+    asset: (id, version, name, signal) => replyValue(owner.asset(id, version, name, signal)),
+    confirmAppearance: (id, success, reason, signal) => replyValue(owner.confirmAppearance(id, success, reason, signal)),
+    rendererReady: (sessionId, generation, signal) => replyValue(owner.rendererReady(sessionId, generation, signal)),
+    rendererDetached: (generation, signal) => replyValue(owner.rendererDetached(generation, signal)),
+    report: (receipt, signal) => replyValue(owner.report(receipt, signal)),
     ...(watchChatReplies === undefined ? {} : {
-      watchChatReplies: (signal: AbortSignal) => watchChatReplies(signal),
+      watchChatReplies: (signal: AbortSignal) => watchChatReplies.call(owner, signal),
     }),
-    ...(organizeFilesFn === undefined ? {} : {
-      organizeFiles: (request, signal) => unwrap(organizeFilesFn({ ...request, petId: request.petId ?? LEGACY_PET_ID }, signal)),
-    }),
-    ...(refileOrganizedEntryFn === undefined ? {} : {
-      refileOrganizedEntry: (request, signal) =>
-        unwrap(refileOrganizedEntryFn({ ...request, petId: request.petId ?? LEGACY_PET_ID }, signal)),
-    }),
-    ...(undoOrganizedEntryFn === undefined ? {} : {
-      undoOrganizedEntry: (request, signal) => unwrap(undoOrganizedEntryFn(request, signal)),
-    }),
-    ...(openOrganizedEntryFn === undefined ? {} : {
-      openOrganizedEntry: (request, signal) => unwrap(openOrganizedEntryFn(request, signal)),
-    }),
-    ...(listOrganizeCategoriesFn === undefined ? {} : {
-      listOrganizeCategories: signal => unwrap(listOrganizeCategoriesFn(signal)),
-    }),
-    sendInput: (sessionId, text, requestId, signal) => unwrap(owner.sendInput(sessionId, text, requestId, signal)),
-    ...(typeof owner.synthesizeSpeech === 'function'
-      ? { synthesizeSpeech: (text: string, signal: AbortSignal) => unwrap(owner.synthesizeSpeech(text, signal)) }
-      : {}),
-    ...(typeof automaticOwner.synthesizeSpeechStream === 'function'
-      ? {
-        synthesizeSpeechStream: (text: string, signal: AbortSignal) => {
-          const stream = automaticOwner.synthesizeSpeechStream
-          if (typeof stream !== 'function') {
-            throw new Error('Speech stream unavailable')
-          }
-          return stream(text, signal)
-        },
-      }
-      : {}),
-    ...(typeof automaticOwner.transcribeSpeech === 'function'
-      ? {
-        transcribeSpeech: (pcm16Base64: string, signal: AbortSignal) => {
-          const fn = automaticOwner.transcribeSpeech
-          if (typeof fn !== 'function') throw new Error('Speech transcription unavailable')
-          return unwrap(fn(pcm16Base64, signal))
-        },
-      }
-      : {}),
+    ...sharedBridgeMethods(LEGACY_PET_ID, true),
   }
   // The legacy view is used only when the owner does not expose the collection stream.
   const petView = createSnapshotStore<PetView | undefined>(undefined)
@@ -508,7 +412,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
   const openSession = (sessionId: import('@deepseek-ai/dsh-session/types').SessionId): void => {
     const workspace = ctx.get('uiWorkspace') as { openSession?(target: string): void } | undefined
     workspace?.openSession?.(String(sessionId))
-    void desktop?.focusMainWindow?.().catch(() => {})
+    void desktop?.focusMainWindow?.().catch(ignoreOptional('focusMainWindow degraded'))
   }
   const prefillComposer = async (
     targetSession: import('@deepseek-ai/dsh-session/types').SessionId | undefined,
@@ -549,7 +453,11 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         const inputFor = conversation.input.for?.bind(conversation.input)
         await sessionsSvc.using(sessionId, { source: 'avenloPet' }, (reference) => {
           initDraft(reference.binding, { prompt: trimmed, whenDraftExists: 'keep' })
-          try { inputFor?.(reference.binding.ctx)?.focus?.() } catch { /* Composer may not be mounted yet. */ }
+          try {
+            inputFor?.(reference.binding.ctx)?.focus?.()
+          } catch (error) {
+            ctx.logger.debug('pet composer focus skipped: %s', error)
+          }
           return Promise.resolve()
         })
         return true
@@ -566,8 +474,8 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         sessionInput.focus?.()
         return true
       }
-    } catch {
-      // Degrade cleanly if session or conversation service is unavailable.
+    } catch (error) {
+      ctx.logger.debug('pet composer prefill degraded: %s', error)
     }
     return false
   }
@@ -592,7 +500,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
   }
   const voice = (): PetVoiceControl | undefined => voiceControl
   const queryBalance = async (signal: AbortSignal): Promise<string | null> => {
-    const result = await unwrap(owner.queryBalance(signal))
+    const result = await replyValue(owner.queryBalance(signal))
     if (!result.ok) {
       if (result.reason === 'unsupported') return `当前默认模型服务商 ${result.provider} 暂不支持余额查询`
       if (result.reason === 'not-signed-in') return '账号未登录'
@@ -610,86 +518,56 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     return `用量：${windowText}${usage === undefined ? '' : `；${usage.requests} 次请求，${usage.totalTokens} tokens，约 $${formatMoney(usage.spentUsd)}`}`
   }
   const scopedRemote = (petId: string, onView: (view: PetView) => void): PetBridgeRemote => ({
-    listTodos: signal => unwrap(owner.listTodos(signal)),
-    addTodo: (input, signal) => unwrap(owner.addTodo(input, signal)),
-    updateTodo: (id, patch, expected, signal) => unwrap(owner.updateTodo(id, patch, expected, signal)),
-    removeTodo: (id, expected, signal) => unwrap(owner.removeTodo(id, expected, signal)),
     watch: async function* (signal) {
       for await (const frame of owner.watchPet(petId, signal)) { onView(frame); yield frame }
     },
-    catalog: (id, version, signal) => unwrap(owner.catalogPet(petId, id, version, signal)),
-    configure: (update, expected, signal) => unwrap(owner.configurePet(petId, update, expected, signal)),
-    importAppearance: (manifest, files, expected, signal) => unwrap(owner.importPetAppearance(petId, manifest, files, expected, signal)),
-    play: (name, revision, signal) => unwrap(owner.playPet(petId, name, revision, signal)),
-    stop: signal => unwrap(owner.stopPet(petId, signal)),
-    asset: (id, version, name, signal) => unwrap(owner.assetPet(petId, id, version, name, signal)),
-    confirmAppearance: (id, success, reason, signal) => unwrap(owner.confirmPetAppearance(petId, id, success, reason, signal)),
-    rendererReady: (sessionId, generation, signal) => unwrap(owner.rendererPetReady(petId, sessionId, generation, signal)),
-    rendererDetached: (generation, signal) => unwrap(owner.rendererPetDetached(petId, generation, signal)),
-    report: (receipt, signal) => unwrap(owner.reportPet(petId, receipt, signal)),
-    ...(recordSleep === undefined ? {} : {
-      recordSleep: (session, generation, interactionId, sleeping, signal) =>
-        unwrap(recordSleep(petId, session, generation, interactionId, sleeping, signal)),
-    }),
-    ...(recordPetGestureFn === undefined && recordSimpleGestureFn === undefined ? {} : {
-      recordGesture: (session, generation, gestureId, kind, signal) =>
-        forwardGesture(petId, session, generation, gestureId, kind, signal),
-    }),
-    ...(recordFeedingRaw === undefined ? {} : {
-      recordFeeding: (session, generation, playbackId, signal) =>
-        unwrap(recordFeedingRaw(petId, session, generation, playbackId, signal)),
-    }),
-    ...(recordFeedingRaw === undefined && recordSimpleGestureFn === undefined ? {} : {
-      recordFeedingTreat: (session, treat, signal) => forwardFeedingTreat(petId, session, treat, signal),
-    }),
-    ...(recordNoticeFeedbackFn === undefined ? {} : {
-      recordNoticeFeedback: (request, signal) => unwrap(recordNoticeFeedbackFn(request, signal)),
-    }),
-    ...(sendRichInputFn === undefined ? {} : {
-      sendRichInput: (request, signal) => unwrap(sendRichInputFn({ ...request, petId }, signal)),
-    }),
-    ...(sendEphemeralChatFn === undefined ? {} : {
-      sendEphemeralChat: (request, signal) => unwrap(sendEphemeralChatFn({ ...request, petId }, signal)),
-    }),
+    catalog: (id, version, signal) => replyValue(owner.catalogPet(petId, id, version, signal)),
+    configure: (update, expected, signal) => replyValue(owner.configurePet(petId, update, expected, signal)),
+    importAppearance: (manifest, files, expected, signal) =>
+      replyValue(owner.importPetAppearance(petId, manifest, files, expected, signal)),
+    play: (name, revision, signal) => replyValue(owner.playPet(petId, name, revision, signal)),
+    stop: signal => replyValue(owner.stopPet(petId, signal)),
+    asset: (id, version, name, signal) => replyValue(owner.assetPet(petId, id, version, name, signal)),
+    confirmAppearance: (id, success, reason, signal) => replyValue(owner.confirmPetAppearance(petId, id, success, reason, signal)),
+    rendererReady: (sessionId, generation, signal) => replyValue(owner.rendererPetReady(petId, sessionId, generation, signal)),
+    rendererDetached: (generation, signal) => replyValue(owner.rendererPetDetached(petId, generation, signal)),
+    report: (receipt, signal) => replyValue(owner.reportPet(petId, receipt, signal)),
+    ...(hasOwnerMethod('recordPetSleep') ? {
+      recordSleep: async (session, generation, interactionId, sleeping, signal) =>
+        (await callOptionalMethod<boolean>(owner, 'recordPetSleep', petId, session, generation, interactionId, sleeping, signal)) ?? false,
+    } : {}),
+    ...(hasOwnerMethod('recordPetFeeding') ? {
+      recordFeeding: async (session, generation, playbackId, signal) =>
+        (await callOptionalMethod<boolean>(owner, 'recordPetFeeding', petId, session, generation, playbackId, signal)) ?? false,
+    } : {}),
     ...(watchChatReplies === undefined ? {} : {
       watchChatReplies: async function* (signal: AbortSignal) {
-        for await (const reply of watchChatReplies(signal)) {
-          if (selectedId === undefined || selectedId === petId) {
-            yield reply
-          }
+        for await (const reply of watchChatReplies.call(owner, signal)) {
+          if (selectedId === undefined || selectedId === petId) yield reply
         }
       },
     }),
-    ...(organizeFilesFn === undefined ? {} : {
-      organizeFiles: (request, signal) => unwrap(organizeFilesFn({ ...request, petId }, signal)),
-    }),
-    ...(refileOrganizedEntryFn === undefined ? {} : {
-      refileOrganizedEntry: (request, signal) => unwrap(refileOrganizedEntryFn({ ...request, petId }, signal)),
-    }),
-    ...(undoOrganizedEntryFn === undefined ? {} : {
-      undoOrganizedEntry: (request, signal) => unwrap(undoOrganizedEntryFn(request, signal)),
-    }),
-    ...(openOrganizedEntryFn === undefined ? {} : {
-      openOrganizedEntry: (request, signal) => unwrap(openOrganizedEntryFn(request, signal)),
-    }),
-    ...(listOrganizeCategoriesFn === undefined ? {} : {
-      listOrganizeCategories: signal => unwrap(listOrganizeCategoriesFn(signal)),
-    }),
-    sendInput: (sessionId, text, requestId, signal) => unwrap(owner.sendInput(sessionId, text, requestId, signal)),
-    ...(remote.synthesizeSpeech === undefined ? {} : { synthesizeSpeech: remote.synthesizeSpeech }),
-    ...(remote.synthesizeSpeechStream === undefined ? {} : { synthesizeSpeechStream: remote.synthesizeSpeechStream }),
-    ...(remote.transcribeSpeech === undefined ? {} : { transcribeSpeech: remote.transcribeSpeech }),
-    ...(typeof automaticOwner.requestAutomaticWhisper !== 'function' ? {} : {
-      requestAutomaticWhisper: (sessionId: import('@deepseek-ai/dsh-session/types').SessionId, requestId: string, signal: AbortSignal) =>
-        unwrap(automaticOwner.requestAutomaticWhisper(petId, sessionId, requestId, signal)),
-    }),
-    ...(typeof owner.watchWhisper !== 'function' || typeof owner.requestWhisper !== 'function'
-      || typeof owner.cancelWhisper !== 'function' ? {} : {
-        watchWhisper: (signal: AbortSignal) => owner.watchWhisper(petId, signal),
-        requestWhisper: (sessionId: import('@deepseek-ai/dsh-session/types').SessionId, requestId: string, imageName: string | undefined, signal: AbortSignal) =>
-          unwrap(owner.requestWhisper(petId, sessionId, requestId, imageName, signal)),
-        cancelWhisper: (requestId: string, signal: AbortSignal) => unwrap(owner.cancelWhisper(petId, requestId, signal)),
-      }),
+    ...sharedBridgeMethods(petId, false),
+    ...(hasOwnerMethod('requestAutomaticWhisper') ? {
+      requestAutomaticWhisper: async (sessionId, requestId, signal) => {
+        const res = await callOptionalMethod<{ queued: true; requestId: string }>(
+          owner,
+          'requestAutomaticWhisper',
+          petId,
+          sessionId,
+          requestId,
+          signal,
+        )
+        if (res === undefined) throw new Error('requestAutomaticWhisper unavailable')
+        return res
+      },
+    } : {}),
+    ...(hasOwnerMethod('watchWhisper') && hasOwnerMethod('requestWhisper') && hasOwnerMethod('cancelWhisper') ? {
+      watchWhisper: (signal: AbortSignal) => owner.watchWhisper(petId, signal),
+      requestWhisper: (sessionId, requestId, imageName, signal) =>
+        replyValue(owner.requestWhisper(petId, sessionId, requestId, imageName, signal)),
+      cancelWhisper: (requestId, signal) => replyValue(owner.cancelWhisper(petId, requestId, signal)),
+    } : {}),
   })
   let legacyAbort: AbortController | undefined
   let collectionAbort: AbortController | undefined
@@ -722,8 +600,9 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           selectedPet.set({ petId, view: frame })
           clearFailure('selection')
         }
-      } catch {
+      } catch (error) {
         if (!isStopped(controller.signal) && generation === selectionGeneration) {
+          ctx.logger.debug('pet selection watch failed: %s', error)
           selectedPet.set(undefined); markFailure('selection')
         }
       } finally {
@@ -985,7 +864,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       : 'Alt+Space'
     if (desiredHotkey !== currentVoiceHotkey) {
       currentVoiceHotkey = desiredHotkey
-      void desktop?.setVoiceHotkey?.(desiredHotkey).catch(() => {})
+      void desktop?.setVoiceHotkey?.(desiredHotkey).catch(ignoreOptional('setVoiceHotkey degraded'))
     }
     if (cfg === undefined) {
       if (petVibePresets.delete(petId)) notifyCompanionState()
@@ -1085,12 +964,12 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           let firstStep: IteratorResult<string>
           try { firstStep = await waitForSpeech(iterator.next(), firstChunkSignal) }
           catch (error) {
-            void iterator.return?.().catch(() => {})
+            void iterator.return?.().catch(ignoreOptional('speech iterator return skipped'))
             throw error
           } finally { clearTimeout(timer) }
           combined.throwIfAborted()
           if (firstStep.done) {
-            void iterator.return?.().catch(() => {})
+            void iterator.return?.().catch(ignoreOptional('speech iterator return skipped'))
             throw new Error('Pet speech stream yielded zero audio chunks')
           }
           stage = 'playback'
@@ -1104,7 +983,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
                   step = await waitForSpeech(iterator.next(), combined)
                 }
               } finally {
-                await iterator.return?.().catch(() => {})
+                await iterator.return?.().catch(ignoreOptional('speech iterator return skipped'))
               }
             },
           }
@@ -1181,13 +1060,13 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       target: () => reminderTargets.select(selectedId, activeOwnerToken),
       systemTarget: () => isSilent() ? undefined : reminderTargets.systemOwner(activeOwnerToken),
       available: target => target.ownerToken === activeOwnerToken && reminderTargets.valid(target),
-      list: async signal => await unwrap(owner.listTodos(signal)),
-      acquire: (version, duration, signal) => unwrap(acquireFn(version, duration, signal)),
-      validate: (lease, signal) => unwrap(validateFn(lease, signal)),
-      confirm: (lease, signal) => unwrap(confirmFn(lease, signal)),
-      release: (lease, signal) => unwrap(releaseFn(lease, signal)),
+      list: async signal => await replyValue(owner.listTodos(signal)),
+      acquire: (version, duration, signal) => replyValue(acquireFn(version, duration, signal)),
+      validate: (lease, signal) => replyValue(validateFn(lease, signal)),
+      confirm: (lease, signal) => replyValue(confirmFn(lease, signal)),
+      release: (lease, signal) => replyValue(releaseFn(lease, signal)),
       formatReminder: (todo, snapshot) => reminderText(todo, snapshot, t),
-      ...(typeof synthesizeFn === 'function' ? { synthesize: (text: string, signal: AbortSignal) => unwrap(synthesizeFn(text, signal)) } : {}),
+      ...(typeof synthesizeFn === 'function' ? { synthesize: (text: string, signal: AbortSignal) => replyValue(synthesizeFn(text, signal)) } : {}),
       canPlayVoice: () => {
         if (isSilent()) return false
         const activity = voice()?.activity
@@ -1240,7 +1119,7 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         combined.addEventListener('abort', abort, { once: true })
       })
       try {
-        const detach = supportsCollection ? unwrap(owner.rendererPetDetached(petId, generation, combined))
+        const detach = supportsCollection ? replyValue(owner.rendererPetDetached(petId, generation, combined))
           : remote.rendererDetached(generation, combined)
         return await Promise.race([detach, interrupted])
       }
@@ -1315,46 +1194,16 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
               reminderClient?.refresh()
             }),
           desktop, t, ...(voiceCoordinator === undefined ? {} : { voiceCoordinator }), speech: petSpeech,
+          recordSpeechStream: async (opts) => {
+            await voiceSettingsReadiness.ensureReady(opts?.signal)
+            return startPetAsrStreamRecorder(opts)
+          },
           recordSpeech: async (opts) => {
             const control = voice()
             if (typeof control?.recordUtterance !== 'function') {
               throw new Error('语音录音模块尚未就绪，请先启用语音模块~')
             }
-            const winLoc = typeof window !== 'undefined'
-              ? (Reflect.get(window, 'location') as { origin?: unknown } | undefined)
-              : undefined
-            if (typeof globalThis.fetch === 'function'
-              && typeof winLoc?.origin === 'string'
-              && /^https?:/iu.test(winLoc.origin)) {
-              const checkAbort = new AbortController()
-              const checkTimer = setTimeout(() => { checkAbort.abort() }, 2000)
-              try {
-                const checkSignal = opts?.signal !== undefined
-                  ? AbortSignal.any([opts.signal, checkAbort.signal])
-                  : checkAbort.signal
-                const res = await fetch('plugins/avenlo-voice/settings', {
-                  credentials: 'same-origin',
-                  signal: checkSignal,
-                })
-                if (res.ok) {
-                  const data: unknown = await res.json()
-                  if (
-                    typeof data === 'object'
-                    && data !== null
-                    && Reflect.get(data, 'ready') !== true
-                    && Reflect.get(data, 'hasKey') === false
-                  ) {
-                    throw new Error(t('webPttNeedsBailianKey'))
-                  }
-                }
-              } catch (err) {
-                if (err instanceof Error && err.message === t('webPttNeedsBailianKey')) throw err
-                if (opts?.signal?.aborted) throw err
-                // Fail open when settings endpoint is mocked/unavailable in non-standard hosts.
-              } finally {
-                clearTimeout(checkTimer)
-              }
-            }
+            await voiceSettingsReadiness.ensureReady(opts?.signal)
             return control.recordUtterance(opts)
           },
           proactiveVoiceEnabled: () => proactiveVoiceByPet.get(petId) ?? true,
@@ -1376,19 +1225,19 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         bridges.set(petId, { token, handle })
         const cachedDesktop = desktopInteractionByPet.get(petId)
         if (cachedDesktop !== undefined) handle.setDesktopInteraction?.(cachedDesktop)
-        if (getProactiveSettingsFn !== undefined) {
+        if (hasOwnerMethod('getProactiveSettings')) {
           startupSyncControllers.get(petId)?.abort()
           const syncController = new AbortController()
           startupSyncControllers.set(petId, syncController)
-          void unwrap(getProactiveSettingsFn(ownerToken === undefined ? {} : { petId }, syncController.signal))
+          void callOptionalMethod(owner, 'getProactiveSettings', ownerToken === undefined ? {} : { petId }, syncController.signal)
             .then((settings) => {
-              if (stopped || tokens.get(petId) !== token || syncController.signal.aborted) return
+              if (stopped || tokens.get(petId) !== token || syncController.signal.aborted || !isPlainRecord(settings)) return
               publishDesktopInteraction(petId, {
                 edgePeekEnabled: settings.edgePeekEnabled === true,
                 windowSupervisorEnabled: settings.windowSupervisorEnabled === true,
               })
             })
-            .catch(() => { /* optional startup desktop interaction sync */ })
+            .catch(ignoreOptional('optional startup desktop interaction sync'))
             .finally(() => {
               if (startupSyncControllers.get(petId) === syncController) startupSyncControllers.delete(petId)
             })
@@ -1430,7 +1279,8 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
           if (!await waitForPetRetry(delay, controller.signal)) return
           if (generation !== undefined && await releaseRenderer(petId, generation, controller.signal) === null) return
           restart = !isStopped(controller.signal) && desired.has(petId)
-        } catch {
+        } catch (error) {
+          ctx.logger.debug('pet lease recovery watch interrupted: %s', error)
           if (!isStopped() && desired.has(petId) && recovering.get(petId) === controller) {
             retry = true
             ctx.logger.warn('桌宠租约恢复失败')
@@ -1560,10 +1410,12 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
               clearFailure('collection')
               stage = 'stream'
             }
-          } catch {
+          } catch (error) {
             if (!isStopped(controller.signal) && collectionAbort === controller) {
               console.warn(endedNormally() && stage === 'stream' ? '[avenlo-pet] collection stream ended' : `[avenlo-pet] collection ${stage} error`)
               collectionAbort = undefined; suspendCollection()
+            } else {
+              ctx.logger.debug('pet collection watch ended on stop/supersede: %s', error)
             }
           } finally {
             if (isStopped(controller.signal)) console.warn('[avenlo-pet] collection aborted')
@@ -1751,113 +1603,56 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
     name: 'settings.section', id: PET_PANEL_ID, order: 40, locale: NS, label: () => t('navigation'),
     inject: (): PetPageInjected => ({
       configure: remote.configure, importAppearance: remote.importAppearance, play: remote.play, stop: remote.stop,
-      ...(listCustomAppearances === undefined || removeCustomAppearance === undefined ? {} : {
-        listCustomAppearances: signal => unwrap(listCustomAppearances(signal)),
-        removeCustomAppearance: (id, version, signal) => unwrap(removeCustomAppearance(id, version, signal)),
-      }),
+      ...(hasOwnerMethod('listCustomAppearances') && hasOwnerMethod('removeCustomAppearance') ? {
+        listCustomAppearances: async signal => (await callOptionalMethod<PetCustomAppearance[]>(owner, 'listCustomAppearances', signal)) ?? [],
+        removeCustomAppearance: async (id, version, signal) => {
+          await callOptionalMethod(owner, 'removeCustomAppearance', id, version, signal)
+        },
+      } : {}),
       previewAsset: (petId, id, version, name, signal) => collectionStatus.getSnapshot() === 'legacy'
-        ? remote.asset(id, version, name, signal) : unwrap(owner.assetPet(petId, id, version, name, signal)),
-      importBuiltinPetAppearance: (petId, expected, signal) => unwrap(owner.importBuiltinPetAppearance(petId, expected, signal)),
+        ? remote.asset(id, version, name, signal) : replyValue(owner.assetPet(petId, id, version, name, signal)),
+      importBuiltinPetAppearance: (petId, expected, signal) => replyValue(owner.importBuiltinPetAppearance(petId, expected, signal)),
       selectPet, retryCollection: () => { retryCollection() },
-      addPet: (template, name, expected, signal) => unwrap(owner.addPet(template, name, expected, signal)),
-      removePet: async (id, expected, signal) => { await unwrap(owner.removePet(id, expected, signal)) },
-      configurePet: (id, update, expected, signal) => unwrap(owner.configurePet(id, update, expected, signal)),
-      importPetAppearance: (id, manifest, files, expected, signal) => unwrap(owner.importPetAppearance(id, manifest, files,
-        expected, signal)),
-      playPet: (id, name, revision, signal) => unwrap(owner.playPet(id, name, revision, signal)),
-      stopPet: (id, signal) => unwrap(owner.stopPet(id, signal)),
-      ...(previewOrganizeFilesFn === undefined ? {} : {
-        previewOrganizeFiles: (request, signal) => unwrap(previewOrganizeFilesFn({
-          ...(request.petId === undefined ? {} : { petId: request.petId }),
-          paths: request.paths,
-          ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
-          ...(request.rules === undefined ? {} : { rules: request.rules }),
-        }, signal)),
-      }),
-      ...(listOrganizedEntriesFn === undefined ? {} : {
-        listOrganizedEntries: (request, signal) => unwrap(listOrganizedEntriesFn(
-          request === undefined
-            ? undefined
-            : {
-              ...(request.limit === undefined ? {} : { limit: request.limit }),
-              ...(request.status === undefined ? {} : { status: request.status }),
-              ...(request.category === undefined ? {} : { category: request.category }),
-            },
-          signal,
-        )),
-      }),
-      ...(listOrganizeCategoriesFn === undefined ? {} : {
-        listOrganizeCategories: signal => unwrap(listOrganizeCategoriesFn(signal)),
-      }),
-      ...(openOrganizedEntryFn === undefined ? {} : {
-        openOrganizedEntry: (request, signal) => unwrap(openOrganizedEntryFn({ entryId: request.entryId }, signal)),
-      }),
-      ...(refileOrganizedEntryFn === undefined ? {} : {
-        refileOrganizedEntry: (request, signal) => unwrap(refileOrganizedEntryFn({
-          ...(request.petId === undefined ? {} : { petId: request.petId }),
-          entryId: request.entryId,
-          category: request.category,
-          ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
-        }, signal)),
-      }),
-      ...(undoOrganizedEntryFn === undefined ? {} : {
-        undoOrganizedEntry: (request, signal) => unwrap(undoOrganizedEntryFn({ entryId: request.entryId }, signal)),
-      }),
+      addPet: (template, name, expected, signal) => replyValue(owner.addPet(template, name, expected, signal)),
+      removePet: async (id, expected, signal) => { await replyValue(owner.removePet(id, expected, signal)) },
+      configurePet: (id, update, expected, signal) => replyValue(owner.configurePet(id, update, expected, signal)),
+      importPetAppearance: (id, manifest, files, expected, signal) =>
+        replyValue(owner.importPetAppearance(id, manifest, files, expected, signal)),
+      playPet: (id, name, revision, signal) => replyValue(owner.playPet(id, name, revision, signal)),
+      stopPet: (id, signal) => replyValue(owner.stopPet(id, signal)),
+      ...buildPetOrganizerInjected(owner, hasOwnerMethod),
       setProactiveSettings: async (request, signal) => {
-        const result = await unwrap(proactiveReader.setProactiveSettings({
-          ...(request.petId === undefined ? {} : { petId: request.petId }),
-          ...(request.enabled === undefined ? {} : { enabled: request.enabled }),
-          ...(request.vibePreset === undefined ? {} : { vibePreset: request.vibePreset }),
-          ...(request.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: request.ambientSightEnabled }),
-          ...(request.voiceEnabled === undefined ? {} : { voiceEnabled: request.voiceEnabled }),
-          ...(request.voiceHotkey === undefined ? {} : { voiceHotkey: request.voiceHotkey }),
-          ...(request.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: request.desktopWatchEnabled }),
-          ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
-          ...(request.organizeRules === undefined ? {} : { organizeRules: request.organizeRules }),
-          ...(request.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: request.edgePeekEnabled }),
-          ...(request.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: request.windowSupervisorEnabled }),
-        }, signal))
-        const resultRecord = result as {
-          ok?: unknown
-          enabled?: unknown
-          vibePreset?: unknown
-          ambientSightEnabled?: unknown
-          voiceEnabled?: unknown
-          voiceHotkey?: unknown
-          desktopWatchEnabled?: unknown
-          warehouseDir?: unknown
-          organizeRules?: unknown
-          edgePeekEnabled?: unknown
-          windowSupervisorEnabled?: unknown
-          dailyMaxTurns?: unknown
-          dailyMaxTokens?: unknown
-        }
-        if (resultRecord.ok === false) {
+        type ProactiveSettingsReply = Awaited<ReturnType<NonNullable<PetPageInjected['setProactiveSettings']>>>
+        const result = await callOptionalMethod<ProactiveSettingsReply>(
+          owner,
+          'setProactiveSettings',
+          pickDefined({ ...request }),
+          signal,
+        )
+        if (!result || typeof result !== 'object' || Array.isArray(result) || !result.ok) {
           throw new Error('pet: proactive settings update rejected')
         }
         const voiceTargetId = request.petId ?? selectedId ?? (supportsCollection ? undefined : LEGACY_PET_ID)
         if (voiceTargetId !== undefined) {
-          if (typeof resultRecord.voiceEnabled === 'boolean') {
-            proactiveVoiceByPet.set(voiceTargetId, resultRecord.voiceEnabled)
+          if (typeof result.voiceEnabled === 'boolean') {
+            proactiveVoiceByPet.set(voiceTargetId, result.voiceEnabled)
           } else if (request.vibePreset === 'focus-silent') {
             proactiveVoiceByPet.set(voiceTargetId, false)
           } else if (request.voiceEnabled !== undefined) {
             proactiveVoiceByPet.set(voiceTargetId, request.voiceEnabled)
           }
         }
-        const nextHotkey = typeof resultRecord.voiceHotkey === 'string'
-          ? resultRecord.voiceHotkey
-          : request.voiceHotkey
+        const nextHotkey = typeof result.voiceHotkey === 'string' ? result.voiceHotkey : request.voiceHotkey
         if (nextHotkey !== undefined && nextHotkey !== currentVoiceHotkey) {
           currentVoiceHotkey = nextHotkey
-          void desktop?.setVoiceHotkey?.(nextHotkey).catch(() => {})
+          void desktop?.setVoiceHotkey?.(nextHotkey).catch(ignoreOptional('setVoiceHotkey degraded'))
         }
         const prevDesktopCache = voiceTargetId === undefined ? undefined : desktopInteractionByPet.get(voiceTargetId)
-        const resolvedEdgePeek = typeof resultRecord.edgePeekEnabled === 'boolean'
-          ? resultRecord.edgePeekEnabled
+        const resolvedEdgePeek = typeof result.edgePeekEnabled === 'boolean'
+          ? result.edgePeekEnabled
           : request.edgePeekEnabled ?? prevDesktopCache?.edgePeekEnabled
-        const resolvedWindowSupervisor = typeof resultRecord.windowSupervisorEnabled === 'boolean'
-          ? resultRecord.windowSupervisorEnabled
+        const resolvedWindowSupervisor = typeof result.windowSupervisorEnabled === 'boolean'
+          ? result.windowSupervisorEnabled
           : request.windowSupervisorEnabled ?? prevDesktopCache?.windowSupervisorEnabled
         if (resolvedEdgePeek !== undefined || resolvedWindowSupervisor !== undefined) {
           publishDesktopInteraction(voiceTargetId, {
@@ -1867,85 +1662,62 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
         }
         const patchViewProactive = (view: PetView): PetView => {
           const prevProactive = view.profile.proactiveChat
-          const nextVibe = resultRecord.vibePreset === 'focus-silent'
-            || resultRecord.vibePreset === 'quiet-companion'
-            || resultRecord.vibePreset === 'normal-buddy'
-            || resultRecord.vibePreset === 'chatty-clingy'
-            ? resultRecord.vibePreset
+          const nextVibe = isPetVibePreset(result.vibePreset)
+            ? result.vibePreset
             : request.vibePreset ?? prevProactive?.vibePreset
-          const nextEnabled = typeof resultRecord.enabled === 'boolean'
-            ? resultRecord.enabled
+          const nextEnabled = typeof result.enabled === 'boolean'
+            ? result.enabled
             : request.enabled ?? prevProactive?.enabled ?? false
-          const nextVoice = typeof resultRecord.voiceEnabled === 'boolean'
-            ? resultRecord.voiceEnabled
+          const nextVoice = typeof result.voiceEnabled === 'boolean'
+            ? result.voiceEnabled
             : request.vibePreset === 'focus-silent'
               ? false
               : request.voiceEnabled ?? prevProactive?.voiceEnabled
-          const nextVoiceHotkey = typeof resultRecord.voiceHotkey === 'string'
-            ? resultRecord.voiceHotkey
+          const nextVoiceHotkey = typeof result.voiceHotkey === 'string'
+            ? result.voiceHotkey
             : request.voiceHotkey ?? prevProactive?.voiceHotkey
-          const nextAmbient = typeof resultRecord.ambientSightEnabled === 'boolean'
-            ? resultRecord.ambientSightEnabled
+          const nextAmbient = typeof result.ambientSightEnabled === 'boolean'
+            ? result.ambientSightEnabled
             : request.ambientSightEnabled ?? view.profile.ambientSightEnabled
           const prevDesktop = view.profile.desktopInteraction
-          const nextDesktopWatch = typeof resultRecord.desktopWatchEnabled === 'boolean'
-            ? resultRecord.desktopWatchEnabled
-            : request.desktopWatchEnabled ?? prevDesktop?.desktopWatchEnabled
-          const nextWarehouseDir = typeof resultRecord.warehouseDir === 'string'
-            ? resultRecord.warehouseDir
-            : request.warehouseDir ?? prevDesktop?.warehouseDir
-          const nextOrganizeRules = isOrganizeUserRules(resultRecord.organizeRules)
-            ? resultRecord.organizeRules
-            : request.organizeRules ?? prevDesktop?.organizeRules
-          const nextEdgePeek = typeof resultRecord.edgePeekEnabled === 'boolean'
-            ? resultRecord.edgePeekEnabled
-            : request.edgePeekEnabled ?? prevDesktop?.edgePeekEnabled
-          const nextWindowSupervisor = typeof resultRecord.windowSupervisorEnabled === 'boolean'
-            ? resultRecord.windowSupervisorEnabled
-            : request.windowSupervisorEnabled ?? prevDesktop?.windowSupervisorEnabled
-          const hasDesktop = prevDesktop !== undefined
-            || nextDesktopWatch !== undefined
-            || nextWarehouseDir !== undefined
-            || nextOrganizeRules !== undefined
-            || nextEdgePeek !== undefined
-            || nextWindowSupervisor !== undefined
+          const desktopPatch = pickDefined({
+            desktopWatchEnabled: typeof result.desktopWatchEnabled === 'boolean'
+              ? result.desktopWatchEnabled
+              : request.desktopWatchEnabled ?? prevDesktop?.desktopWatchEnabled,
+            warehouseDir: typeof result.warehouseDir === 'string'
+              ? result.warehouseDir
+              : request.warehouseDir ?? prevDesktop?.warehouseDir,
+            organizeRules: isOrganizeUserRules(result.organizeRules)
+              ? result.organizeRules
+              : request.organizeRules ?? prevDesktop?.organizeRules,
+            edgePeekEnabled: typeof result.edgePeekEnabled === 'boolean'
+              ? result.edgePeekEnabled
+              : request.edgePeekEnabled ?? prevDesktop?.edgePeekEnabled,
+            windowSupervisorEnabled: typeof result.windowSupervisorEnabled === 'boolean'
+              ? result.windowSupervisorEnabled
+              : request.windowSupervisorEnabled ?? prevDesktop?.windowSupervisorEnabled,
+          })
           return {
             ...view,
-            profile: {
+            profile: pickDefined({
               ...view.profile,
-              ...(nextAmbient === undefined ? {} : { ambientSightEnabled: nextAmbient }),
-              ...(hasDesktop ? {
-                desktopInteraction: {
-                  ...(prevDesktop ?? {}),
-                  ...(nextDesktopWatch === undefined ? {} : { desktopWatchEnabled: nextDesktopWatch }),
-                  ...(nextWarehouseDir === undefined ? {} : { warehouseDir: nextWarehouseDir }),
-                  ...(nextOrganizeRules === undefined ? {} : { organizeRules: nextOrganizeRules }),
-                  ...(nextEdgePeek === undefined ? {} : { edgePeekEnabled: nextEdgePeek }),
-                  ...(nextWindowSupervisor === undefined ? {} : { windowSupervisorEnabled: nextWindowSupervisor }),
-                },
-              } : {}),
-              proactiveChat: {
+              ambientSightEnabled: nextAmbient,
+              desktopInteraction: prevDesktop !== undefined || Object.keys(desktopPatch).length > 0
+                ? { ...(prevDesktop ?? {}), ...desktopPatch }
+                : undefined,
+              proactiveChat: pickDefined({
                 ...(prevProactive ?? {}),
                 enabled: nextEnabled,
                 vibePreset: nextVibe ?? 'normal-buddy',
-                ...(nextVoice === undefined ? {} : { voiceEnabled: nextVoice }),
-                ...(nextVoiceHotkey === undefined ? {} : { voiceHotkey: nextVoiceHotkey }),
-                ...(typeof resultRecord.dailyMaxTurns === 'number' ? { dailyMaxTurns: resultRecord.dailyMaxTurns } : {}),
-                ...(typeof resultRecord.dailyMaxTokens === 'number' ? { dailyMaxTokens: resultRecord.dailyMaxTokens } : {}),
-              },
-            },
+                voiceEnabled: nextVoice,
+                voiceHotkey: nextVoiceHotkey,
+                dailyMaxTurns: typeof result.dailyMaxTurns === 'number' ? result.dailyMaxTurns : undefined,
+                dailyMaxTokens: typeof result.dailyMaxTokens === 'number' ? result.dailyMaxTokens : undefined,
+              }),
+            }),
           }
         }
-        const resolveNextVibe = (): PetVibePreset | undefined => {
-          if (resultRecord.vibePreset === 'focus-silent'
-            || resultRecord.vibePreset === 'quiet-companion'
-            || resultRecord.vibePreset === 'normal-buddy'
-            || resultRecord.vibePreset === 'chatty-clingy') {
-            return resultRecord.vibePreset
-          }
-          return request.vibePreset
-        }
-        const appliedVibe = resolveNextVibe()
+        const appliedVibe = isPetVibePreset(result.vibePreset) ? result.vibePreset : request.vibePreset
         const vibeTargetId = request.petId ?? selectedId ?? (supportsCollection ? undefined : LEGACY_PET_ID)
         if (vibeTargetId !== undefined && appliedVibe !== undefined && petVibePresets.get(vibeTargetId) !== appliedVibe) {
           petVibePresets.set(vibeTargetId, appliedVibe)
@@ -1991,26 +1763,14 @@ function registerUi(ctx: Context, desktop: PetDesktopApi | undefined): void {
       },
       desktopAvailable: desktop !== undefined,
       isWebCarrier: desktop !== undefined && desktopApi() === undefined,
-      companionName: {
-        getSnapshot: () => companionNameStore.getSnapshot(), subscribe: listener => companionNameStore.subscribe(listener),
-      },
+      companionName: toReadonlyHook(companionNameStore),
       hooks: {
         startupGreetingStatus: startupStatuses,
-        desktopError: {
-          getSnapshot: () => desktopError.getSnapshot(), subscribe: listener => desktopError.subscribe(listener),
-        },
-        petView: {
-          getSnapshot: () => petView.getSnapshot(), subscribe: listener => petView.subscribe(listener),
-        },
-        petCollection: {
-          getSnapshot: () => petCollection.getSnapshot(), subscribe: listener => petCollection.subscribe(listener),
-        },
-        collectionStatus: {
-          getSnapshot: () => collectionStatus.getSnapshot(), subscribe: listener => collectionStatus.subscribe(listener),
-        },
-        selectedPet: {
-          getSnapshot: () => selectedPet.getSnapshot(), subscribe: listener => selectedPet.subscribe(listener),
-        },
+        desktopError: toReadonlyHook(desktopError),
+        petView: toReadonlyHook(petView),
+        petCollection: toReadonlyHook(petCollection),
+        collectionStatus: toReadonlyHook(collectionStatus),
+        selectedPet: toReadonlyHook(selectedPet),
       },
     }),
   }, PetPage))
@@ -2025,7 +1785,7 @@ export function desktopApi(): PetDesktopApi | undefined {
   if (shell === null || typeof shell !== 'object') return undefined
   const pet: unknown = Reflect.get(shell, 'pet')
   const methods = ['open', 'hide', 'present', 'activate', 'discard', 'command', 'subscribe', 'notice']
-  if (pet === null || typeof pet !== 'object' || !methods.every(name => typeof Reflect.get(pet, name) === 'function')) return undefined
+  if (pet === null || typeof pet !== 'object' || !methods.every(name => getOptionalMethod(pet, name) !== undefined)) return undefined
   // The existing trusted preload owns the signatures; partial/older carriers stay unavailable.
   return pet as PetDesktopApi
 }

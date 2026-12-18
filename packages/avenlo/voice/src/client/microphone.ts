@@ -34,6 +34,7 @@ export async function captureMicrophone(signal?: AbortSignal): Promise<MediaStre
         noiseSuppression: true,
         autoGainControl: false,
         channelCount: 1,
+        sampleRate: { ideal: 48_000 },
       },
     })
       .then((stream) => { finish({ stream }) })

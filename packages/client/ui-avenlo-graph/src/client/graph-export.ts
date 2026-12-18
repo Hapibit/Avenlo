@@ -605,21 +605,18 @@ function collectExportFootnotes(nodes: readonly GraphNodeRecord[]): {
   return { ordered, indicesByNodeId }
 }
 
+const MARKDOWN_URL_ESCAPE_MAP: Readonly<Record<string, string>> = { '[': '%5B', ']': '%5D', '(': '%28', ')': '%29', ' ': '%20' }
+const escapeMarkdownLinkText = (raw: string): string => raw.replace(/[\\[\]()]/gu, ch => `\\${ch}`)
+const escapeMarkdownLinkUrl = (raw: string): string => raw.replace(/[[\]() ]/gu, ch => MARKDOWN_URL_ESCAPE_MAP[ch] ?? ch)
 function formatMarkdownSourceFootnote(entry: IndexedExportSource): string {
-  const kindTag = `[${entry.source.kind.toUpperCase()}]`
-  const label = normalizeInline(entry.source.label)
-  const location = normalizeInline(entry.location)
-  const safeHref = entry.source.href !== undefined && /^https?:\/\//iu.test(entry.source.href.trim())
-    ? entry.source.href.trim()
-    : undefined
-  if (safeHref !== undefined) {
-    const linkTitle = label || safeHref
-    return `[^${String(entry.index)}]: ${kindTag} [${linkTitle}](${safeHref})`
+  const kindTag = `[${entry.source.kind.toUpperCase()}]`, label = normalizeInline(entry.source.label)
+  const location = normalizeInline(entry.location), trimmedHref = normalizeInline(entry.source.href)
+  if (/^https?:\/\//iu.test(trimmedHref)) {
+    return `[^${String(entry.index)}]: ${kindTag} [${escapeMarkdownLinkText(label || trimmedHref)}](${escapeMarkdownLinkUrl(trimmedHref)})`
   }
-  if (location !== '' && location !== label) {
-    return `[^${String(entry.index)}]: ${kindTag} ${label} (\`${location}\`)`
-  }
-  return `[^${String(entry.index)}]: ${kindTag} \`${location || label}\``
+  return location !== '' && location !== label
+    ? `[^${String(entry.index)}]: ${kindTag} ${label} (\`${location}\`)`
+    : `[^${String(entry.index)}]: ${kindTag} \`${location || label}\``
 }
 
 function formatMermaidSourceComment(entry: IndexedExportSource): string {
@@ -663,13 +660,42 @@ function formatMarkdownNodeBullet(
  * @param doc - Graph document containing nodes, frames, and edges.
  * @returns UTF-8 Markdown outline string ending with a newline.
  */
+function formatParentGraphTarget(doc: GraphExportDocument): string {
+  const parentGraph = normalizeInline(doc.parentGraph)
+  if (parentGraph === '') return ''
+  const parentNodeId = normalizeInline(doc.parentNodeId)
+  return parentNodeId !== '' ? `${parentGraph}#${parentNodeId}` : parentGraph
+}
+
+function formatFootnoteRefs(indices: readonly number[] | undefined, syntax: 'markdown' | 'mermaid'): string {
+  if (indices === undefined || indices.length === 0) return ''
+  const refs = indices
+    .map(idx => (syntax === 'markdown' ? `[^${String(idx)}]` : `&#91;^${String(idx)}&#93;`))
+    .join('')
+  return ` ${refs}`
+}
+
+function formatMermaidDecoratedParts(
+  record: GraphNodeRecord,
+  safeId: string,
+  footnotes: ReturnType<typeof collectExportFootnotes>,
+  childGraphEntries: Array<{ readonly safeId: string; readonly childGraph: string }>,
+): readonly string[] {
+  const label = `${formatMermaidNodeDisplay(record.label || record.id)}${formatFootnoteRefs(footnotes.indicesByNodeId.get(record.id), 'mermaid')}`
+  const parts = [label]
+  const childGraph = normalizeInline(record.childGraph)
+  if (childGraph !== '') {
+    parts.push(`↳ ${escapeMermaidChars(childGraph)}`)
+    childGraphEntries.push({ safeId, childGraph })
+  }
+  return parts
+}
+
 export function exportGraphToMarkdown(doc: GraphExportDocument): string {
   const rootHeading = normalizeInline(doc.name) || FALLBACK_GRAPH_NAME
   const headerLines: string[] = [`# ${rootHeading}`]
-  const parentGraph = normalizeInline(doc.parentGraph)
-  const parentNodeId = normalizeInline(doc.parentNodeId)
-  if (parentGraph !== '') {
-    const parentTarget = parentNodeId !== '' ? `${parentGraph}#${parentNodeId}` : parentGraph
+  const parentTarget = formatParentGraphTarget(doc)
+  if (parentTarget !== '') {
     headerLines.push('', `> 上级图 / Parent graph: \`${parentTarget}\``)
   }
   const sections: string[] = [headerLines.join('\n')]
@@ -682,10 +708,7 @@ export function exportGraphToMarkdown(doc: GraphExportDocument): string {
     visitedFrames.add(frame.id)
     const hashes = '#'.repeat(Math.min(6, Math.max(2, depth)))
     const frameName = normalizeInline(frame.label) || frame.id
-    const frameFootnotes = footnotes.indicesByNodeId.get(frame.id)
-    const frameFootnoteSuffix = frameFootnotes !== undefined && frameFootnotes.length > 0
-      ? ` ${frameFootnotes.map(idx => `[^${String(idx)}]`).join('')}`
-      : ''
+    const frameFootnoteSuffix = formatFootnoteRefs(footnotes.indicesByNodeId.get(frame.id), 'markdown')
     const lines: string[] = [`${hashes} ${frameName}${frameFootnoteSuffix}`]
     const frameChildGraph = normalizeInline(frame.childGraph)
     if (frameChildGraph !== '') {
@@ -745,10 +768,8 @@ export function exportGraphToMarkdown(doc: GraphExportDocument): string {
  */
 export function exportGraphToMermaid(doc: GraphExportDocument): string {
   const lines: string[] = ['flowchart TD']
-  const parentGraph = normalizeInline(doc.parentGraph)
-  const parentNodeId = normalizeInline(doc.parentNodeId)
-  if (parentGraph !== '') {
-    const parentTarget = parentNodeId !== '' ? `${parentGraph}#${parentNodeId}` : parentGraph
+  const parentTarget = formatParentGraphTarget(doc)
+  if (parentTarget !== '') {
     lines.push(`  %% parentGraph: ${parentTarget}`)
   }
   const hierarchy = resolveFrameHierarchy(doc.nodes)
@@ -772,17 +793,7 @@ export function exportGraphToMermaid(doc: GraphExportDocument): string {
   const emitNodeDecl = (node: GraphNodeRecord, indent: string): void => {
     const safeId = mermaidIdByNodeId.get(node.id)
     if (safeId === undefined) return
-    const displayParts = [formatMermaidNodeDisplay(node.label || node.id)]
-    const nodeFootnotes = footnotes.indicesByNodeId.get(node.id)
-    if (nodeFootnotes !== undefined && nodeFootnotes.length > 0) {
-      const refs = nodeFootnotes.map(idx => `&#91;^${String(idx)}&#93;`).join('')
-      displayParts[0] = `${displayParts[0]} ${refs}`
-    }
-    const childGraph = normalizeInline(node.childGraph)
-    if (childGraph !== '') {
-      displayParts.push(`↳ ${escapeMermaidChars(childGraph)}`)
-      childGraphEntries.push({ safeId, childGraph })
-    }
+    const displayParts = formatMermaidDecoratedParts(node, safeId, footnotes, childGraphEntries)
     lines.push(`${indent}${safeId}["${displayParts.join('<br/>')}"]`)
   }
 
@@ -793,17 +804,7 @@ export function exportGraphToMermaid(doc: GraphExportDocument): string {
     if (safeFrameId === undefined) return
     const indent = '  '.repeat(depth)
     const innerIndent = '  '.repeat(depth + 1)
-    let frameDisplay = formatMermaidNodeDisplay(frame.label || frame.id)
-    const frameFootnotes = footnotes.indicesByNodeId.get(frame.id)
-    if (frameFootnotes !== undefined && frameFootnotes.length > 0) {
-      const refs = frameFootnotes.map(idx => `&#91;^${String(idx)}&#93;`).join('')
-      frameDisplay = `${frameDisplay} ${refs}`
-    }
-    const frameChildGraph = normalizeInline(frame.childGraph)
-    if (frameChildGraph !== '') {
-      frameDisplay = `${frameDisplay}<br/>↳ ${escapeMermaidChars(frameChildGraph)}`
-      childGraphEntries.push({ safeId: safeFrameId, childGraph: frameChildGraph })
-    }
+    const frameDisplay = formatMermaidDecoratedParts(frame, safeFrameId, footnotes, childGraphEntries).join('<br/>')
     lines.push(`${indent}subgraph ${safeFrameId}["${frameDisplay}"]`)
     for (const member of hierarchy.membersByFrame.get(frame.id) ?? []) {
       emitNodeDecl(member, innerIndent)

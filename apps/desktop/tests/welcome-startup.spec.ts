@@ -5,14 +5,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { BrowserWindowConstructorOptions } from 'electron'
 import type { DesktopLocale } from '../src/locale.ts'
 import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
-import type { WelcomeOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const state = vi.hoisted(() => ({
   appListeners: new Map<string, (...args: unknown[]) => void>(),
   dialogLocale: undefined as (() => DesktopLocale) | undefined,
   beforeRead: vi.fn(async () => {}),
-  beforeWelcome: vi.fn(async () => {}),
   copy: vi.fn(),
   expiryListener: undefined as (() => void) | undefined,
   accountListener: undefined as ((value: AccountView) => void) | undefined,
@@ -28,8 +26,6 @@ const state = vi.hoisted(() => ({
   focusWorkspace: vi.fn(),
   moveTopWorkspace: vi.fn(),
   openDevTools: vi.fn(),
-  closeWelcome: vi.fn(),
-  welcomeLocale: undefined as DesktopLocale | undefined,
   preference: 'zh',
   hasApiKey: false,
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -37,7 +33,6 @@ const state = vi.hoisted(() => ({
   contents: undefined as { mainFrame: { url: string }; send: ReturnType<typeof vi.fn> } | undefined,
   windowOptions: undefined as BrowserWindowConstructorOptions | undefined,
   menu: vi.fn(),
-  operations: undefined as WelcomeOperations | undefined,
   nativeTheme: { themeSource: 'system', shouldUseDarkColors: false },
 }))
 
@@ -96,7 +91,10 @@ vi.mock('electron', () => ({
   net: { fetch: vi.fn() },
   nativeTheme: state.nativeTheme,
   session: { defaultSession: {
-    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: vi.fn() },
+    setPermissionCheckHandler: vi.fn(),
+    setPermissionRequestHandler: vi.fn(),
+    setDisplayMediaRequestHandler: vi.fn(),
+    webRequest: { onBeforeSendHeaders: vi.fn() },
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: vi.fn() },
   ipcMain: {
@@ -165,15 +163,6 @@ vi.mock('../src/update-coordinator.ts', () => ({ DesktopUpdateCoordinator: class
   check = vi.fn(async () => this.state)
   dispose = vi.fn()
 } }))
-vi.mock('../src/welcome-window.ts', () => ({
-  openWelcomeWindow: async (locale: DesktopLocale, operations: WelcomeOperations) => {
-    state.welcomeLocale = locale
-    state.operations = operations
-    await state.beforeWelcome()
-    return { once: vi.fn(), close: state.closeWelcome, isDestroyed: () => false,
-      show: vi.fn(), focus: vi.fn(), webContents: { send: vi.fn() } }
-  },
-}))
 
 afterEach(() => {
   vi.clearAllTimers()
@@ -189,8 +178,6 @@ it.each([false, true])('enters the main workspace directly without opening a nat
   vi.clearAllMocks()
   state.preference = 'zh'
   state.hasApiKey = false
-  state.operations = undefined
-  state.welcomeLocale = undefined
   state.accountListener = undefined
   state.expiryListener = undefined
   state.contents = undefined
@@ -215,10 +202,6 @@ it.each([false, true])('enters the main workspace directly without opening a nat
   await import('../src/main.ts')
   await vi.waitFor(() => { expect(state.showWorkspace).toHaveBeenCalledOnce() })
   expect(state.beforeRead).not.toHaveBeenCalled()
-  expect(state.beforeWelcome).not.toHaveBeenCalled()
-  expect(state.welcomeLocale).toBeUndefined()
-  expect(state.operations).toBeUndefined()
-  expect(state.closeWelcome).not.toHaveBeenCalled()
   expect(state.accountListener).toBeUndefined()
   expect(state.expiryListener).toBeUndefined()
   expect(state.startHost).toHaveBeenCalledOnce()

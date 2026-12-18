@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs'
 import { isAbsolute, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { toAbortError } from './abort-error.ts'
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
 import { MAX_PDF_INDEX_PAGES, MAX_PDF_PAGE_CHARS, MAX_PDF_TEXT_BYTES } from './parsers.ts'
 import type {
   KnowledgeLocalPdfOcrStatus,
@@ -15,6 +16,7 @@ import type {
 } from './types.ts'
 
 const MAX_OCR_PAGES = 100
+const OCR_KILL_CODES = new Set(['ESRCH', 'EPERM'])
 const MAX_OCR_PDF_BYTES = 100 * 1024 * 1024
 const MAX_WAITING_OCR_REQUESTS = 4
 const OCR_TIMEOUT_MS = 120_000
@@ -527,8 +529,9 @@ export class PersistentLocalPdfOcrHost {
       if (!slot.closed) {
         try {
           slot.process.kill('SIGKILL')
-        } catch {
+        } catch (error: unknown) {
           // Ignore kill failures while the parent process is exiting.
+          reportKnowledgeUnexpectedFallback('ocr-exit-kill', error, OCR_KILL_CODES)
         }
       }
     }
@@ -740,8 +743,9 @@ export class PersistentLocalPdfOcrHost {
     this.detachWorkerListeners(slot)
     try {
       slot.process.kill('SIGKILL')
-    } catch {
+    } catch (error: unknown) {
       // Ignore secondary kill failure when spawn itself errored.
+      reportKnowledgeUnexpectedFallback('ocr-error-kill', error, OCR_KILL_CODES)
     }
     slot.resolveClose()
     const active = this.activeRequest

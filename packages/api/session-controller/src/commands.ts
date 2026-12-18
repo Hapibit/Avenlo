@@ -1,6 +1,7 @@
 /** Session commands whose activation policy is explicit at each Remote method. */
 
 import { modelAvailable } from './catalog.ts'
+import { isControllerSessionId } from './types.ts'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -199,13 +200,22 @@ export class SessionCommandController {
         })
       }
     }
-    const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
+    const controller = isControllerSessionId(request.sessionId)
+    const source = controller && request.inheritModelFrom !== undefined ? this.ctx.agents.get(request.inheritModelFrom) : undefined
+    if (source && !this.ctx.agents.roots().includes(source)) {
+      throw new RemoteError('gateway/bad-request', 'Model selection must come from a root Session.', {})
+    }
+    // Snapshot model identity only. Do not fork the log, copy permission grants or change the installation default.
+    const selection = source && this.agents.selectionFor(source).current
+    const preset = source ? this.agents.presetForSession(source.session) : request.agentPreset
+    const cwd = source?.session.header.cwd ?? workspace?.path ?? request.cwd ?? this.defaultCwd
     let created: ApiSessionCreated
     try {
       created = await this.agents.createSession({
         ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
         cwd,
-        ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+        ...(preset === undefined ? {} : { agentPreset: preset }),
+        ...(controller ? { fresh: true } : {}),
         reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
           && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
       })
@@ -213,6 +223,7 @@ export class SessionCommandController {
       this.rejectCreation(error)
     }
     const sessionId = created.agent.id
+    if (selection) this.agents.selectForNextRequest(created.agent, selection)
     if (workspace !== undefined) {
       try {
         await workspace.attachSession(sessionId)
@@ -251,7 +262,9 @@ export class SessionCommandController {
             ? {}
             : { reasoningEffort: resolved.reasoningEffort }),
         }
-        this.agents.selectForNextRequest(agent, selected)
+        this.agents.selectForNextRequest(agent, selected, {
+          effortSource: request.reasoningEffort === undefined && resolved.reasoningEffort !== undefined ? 'default' : 'explicit',
+        })
         void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
           this.ctx.logger.warn(
             `session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`,
@@ -408,6 +421,8 @@ export class SessionCommandController {
     throwIfAborted()
     const resolvingAgent = this.ctx.agents.get(request.sessionId)
     const revision = resolvingAgent === undefined ? 0 : this.stopRevisions.get(resolvingAgent) ?? 0
+    // A stop already in progress has bumped the revision and can finish during admission.
+    const stoppingAtEntry = resolvingAgent !== undefined && this.stops.has(resolvingAgent)
     const agent = await this.resolveAgent(request.sessionId)
     throwIfAborted()
     if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
@@ -436,9 +451,14 @@ export class SessionCommandController {
         // Two retries can both pass the early check while attachment admission
         // awaits. Recheck immediately before enqueue, without another await.
         if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
-        const message: UserMessage = createUserMessage({ content, source })
         let stopped = (this.stopRevisions.get(agent) ?? 0) !== revision
         let activeStop = this.stops.get(agent)
+        // A late desktop instruction must never restart control after a stop. Already
+        // accepted queue entries are handled by the request-id check above.
+        if (request.skydive === true && (stoppingAtEntry || stopped || activeStop !== undefined)) {
+          throw new RemoteError('gateway/cancelled', 'Skydive prompt cancelled by session stop', {})
+        }
+        const message: UserMessage = createUserMessage({ content, source })
         while (activeStop !== undefined) {
           await awaitStopOrAbort(activeStop.promise, signal)
           if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }

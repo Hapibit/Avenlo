@@ -40,6 +40,8 @@ export interface CompactionPolicyConfig {
   preCompactRatio?: number | false
   /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
   maxThresholdTokens?: number
+  /** Optional ceiling on per-request completion-token reservation deducted from input pressure budget. */
+  maxReservedCompletionTokens?: number
   /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
   maxProgressiveMaskTokens?: number
   /** Optional hard token ceiling on the retained unsummarized recent tail. */
@@ -84,6 +86,8 @@ interface ResolvedPolicyFields {
   readonly preCompactRatio?: number | false
   /** Optional hard token ceiling on the Layer-2 compaction trigger threshold. */
   readonly maxThresholdTokens?: number
+  /** Optional ceiling on per-request completion-token reservation deducted from input pressure budget. */
+  readonly maxReservedCompletionTokens?: number
   /** Optional hard token ceiling on the Layer-1 progressive masking trigger. */
   readonly maxProgressiveMaskTokens?: number
   /** Optional hard token ceiling on the retained unsummarized recent tail. */

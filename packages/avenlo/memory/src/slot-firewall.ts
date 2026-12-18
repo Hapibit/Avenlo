@@ -5,6 +5,7 @@
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { pickDefined, touchLruMap } from './internal-helpers.ts'
 import type { MemoryRecord } from './types.ts'
 
 /** Canonical technical stack slot dimensions enforced by the recall firewall. */
@@ -347,47 +348,24 @@ function extractSlotsFromTextCachedReadonly(
   const cacheKey = buildExtractSlotsCacheKey(text, mode, topic, options?.tags, slotKey)
   const cached = extractSlotsCache.get(cacheKey)
   if (cached !== undefined) {
-    extractSlotsCache.delete(cacheKey)
-    extractSlotsCache.set(cacheKey, cached)
+    touchLruMap(extractSlotsCache, cacheKey, cached, MAX_EXTRACT_SLOTS_CACHE)
     return cached
   }
   const computed = computeSlotsFromText(text, options, mode)
-  while (extractSlotsCache.size >= MAX_EXTRACT_SLOTS_CACHE) {
-    const oldestKey = extractSlotsCache.keys().next().value
-    if (oldestKey === undefined) break
-    extractSlotsCache.delete(oldestKey)
-  }
-  extractSlotsCache.set(cacheKey, computed)
+  touchLruMap(extractSlotsCache, cacheKey, computed, MAX_EXTRACT_SLOTS_CACHE)
   return computed
 }
 
-/**
- * Deterministically extract normalized canonical technical stack slots from text
- * (and optional record topic, tags, and `slotKey`).
- * In `'record'` mode, negated directives (`不要用 npm`, `避免使用 C++`, `migrated from X to Y`)
- * are stripped so only positive stack assertions lock or trigger conflicts.
- * In `'query'` mode, all mentioned stack values are preserved.
- * @param text - Query or record text to scan.
- * @param options - Optional extraction mode and structured record fields.
- * @returns Map of canonical slots to non-empty sets of normalized stack values.
- */
+/** Deterministically extract normalized canonical technical stack slots from text, topic, tags, and `slotKey`. */
 export function extractSlotsFromText(
-  text: string,
-  options?: SlotExtractionOptions,
+  text: string, options?: SlotExtractionOptions,
 ): ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>> {
   return cloneSlotMap(extractSlotsFromTextCachedReadonly(text, options))
 }
 
-/**
- * Compute readonly slot extraction directly from text + metadata without defensive copying,
- * intended for coordinator-owned caches (`WeakMap<MemoryRecord, ...>`).
- * @param text - Record or query text.
- * @param options - Extraction mode and structured fields.
- * @returns Readonly map of canonical slots to normalized values.
- */
+/** Compute readonly slot extraction directly without defensive copying for `WeakMap` coordinator caches. */
 export function extractSlotsFromTextReadonly(
-  text: string,
-  options?: SlotExtractionOptions,
+  text: string, options?: SlotExtractionOptions,
 ): ReadonlyMap<CanonicalTechSlot, ReadonlySet<string>> {
   return extractSlotsFromTextCachedReadonly(text, options)
 }
@@ -596,31 +574,13 @@ export class WorkspaceManifestCache {
     }
 
     const cached = this.entries.get(resolvedRoot)
-    if (
-      cached !== undefined
-      && cached.dirMtimeMs === dirMtimeMs
-      && cached.pkgMtimeMs === pkgMtimeMs
-    ) {
-      if (nowMs - cached.checkedAtMs >= this.ttlMs) {
-        cached.checkedAtMs = nowMs
-      }
-      this.entries.delete(resolvedRoot)
-      this.entries.set(resolvedRoot, cached)
+    if (cached !== undefined && cached.dirMtimeMs === dirMtimeMs && cached.pkgMtimeMs === pkgMtimeMs) {
+      if (nowMs - cached.checkedAtMs >= this.ttlMs) cached.checkedAtMs = nowMs
+      touchLruMap(this.entries, resolvedRoot, cached, this.maxEntries)
       return cached.slots
     }
-
     const slots = inspectWorkspaceManifests(resolvedRoot)
-    while (this.entries.size >= this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value
-      if (oldestKey === undefined) break
-      this.entries.delete(oldestKey)
-    }
-    this.entries.set(resolvedRoot, {
-      slots,
-      checkedAtMs: nowMs,
-      dirMtimeMs,
-      pkgMtimeMs,
-    })
+    touchLruMap(this.entries, resolvedRoot, { slots, checkedAtMs: nowMs, dirMtimeMs, pkgMtimeMs }, this.maxEntries)
     return slots
   }
 
@@ -695,10 +655,7 @@ export function resolveActiveSlotProfile(params: ResolveActiveSlotProfileParams)
     for (const record of params.workspaceRecords) {
       if (record.scope.kind !== 'workspace') continue
       const extracted = extractSlotsFromTextCachedReadonly(record.text, {
-        mode: 'record',
-        ...(record.topic === undefined ? {} : { topic: record.topic }),
-        ...(record.tags === undefined ? {} : { tags: record.tags }),
-        ...(record.slotKey === undefined ? {} : { slotKey: record.slotKey }),
+        mode: 'record', ...pickDefined({ topic: record.topic, tags: record.tags, slotKey: record.slotKey }),
       })
       mergeSlotMaps(wsAggregated, extracted)
     }
@@ -712,38 +669,18 @@ export function resolveActiveSlotProfile(params: ResolveActiveSlotProfileParams)
   return { slots, mentionedValues }
 }
 
-/**
- * Evaluate whether a candidate memory record may enter passive `<recalled_memory>` or fresh `<core_memory>`.
- * - `kind === 'feedback'` is ALWAYS exempt from tech-stack slot suppression.
- * - Non-`global` (`workspace` / `session`) records are always allowed by the global-slot firewall.
- * - `global` records whose extracted slot values conflict with an active lock (and are not explicitly
- *   mentioned or compared in the P0 query) are suppressed.
- * @param record - Candidate memory record fields.
- * @param activeProfile - Active slot profile resolved for the current turn and workspace.
- * @returns Deterministic {@link SlotFirewallDecision}.
- */
+/** Evaluate whether a candidate memory record may enter passive `<recalled_memory>` or fresh `<core_memory>`. */
 export function evaluateSlotFirewall(
   record: Pick<MemoryRecord, 'kind' | 'scope' | 'text' | 'topic' | 'tags' | 'slotKey'>,
   activeProfile: ActiveSlotProfile,
 ): SlotFirewallDecision {
-  if (record.kind === 'feedback') {
-    return { action: 'allow', reason: 'feedback-exempt' }
-  }
-  if (record.scope.kind !== 'global') {
-    return { action: 'allow', reason: 'non-global-scope' }
-  }
-  if (activeProfile.slots.size === 0) {
-    return { action: 'allow', reason: 'no-active-lock' }
-  }
+  if (record.kind === 'feedback') return { action: 'allow', reason: 'feedback-exempt' }
+  if (record.scope.kind !== 'global') return { action: 'allow', reason: 'non-global-scope' }
+  if (activeProfile.slots.size === 0) return { action: 'allow', reason: 'no-active-lock' }
   const recordSlots = extractSlotsFromTextCachedReadonly(record.text, {
-    mode: 'record',
-    ...(record.topic === undefined ? {} : { topic: record.topic }),
-    ...(record.tags === undefined ? {} : { tags: record.tags }),
-    ...(record.slotKey === undefined ? {} : { slotKey: record.slotKey }),
+    mode: 'record', ...pickDefined({ topic: record.topic, tags: record.tags, slotKey: record.slotKey }),
   })
-  if (recordSlots.size === 0) {
-    return { action: 'allow', reason: 'no-slot-on-record' }
-  }
+  if (recordSlots.size === 0) return { action: 'allow', reason: 'no-slot-on-record' }
 
   let hasActiveLockForSlot = false
   let anyMatchedActive = false

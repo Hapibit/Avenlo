@@ -1,0 +1,99 @@
+/* Bottom-left sidebar rail Skydive cloud-pointer launcher matching sibling 34x34 rail geometry. */
+
+.dialActions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.notice {
+  position: fixed;
+  inset-inline-start: 50%;
+  inset-block-end: 20px;
+  transform: translateX(-50%);
+  z-index: 1100;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  max-width: min(500px, calc(100vw - 32px));
+  width: max-content;
+  box-sizing: border-box;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  padding: 10px 16px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--avenlo-card-shadow);
+  font-size: 13px;
+}
+
+.notice[role='alert'] { color: var(--dsw-alias-state-error-primary); }
+.notice button {
+  border: 0;
+  padding: 5px 9px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-settings-well-fill);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.launcher {
+  position: relative;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-menu-icon);
+  cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
+}
+
+.launcher:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.launcher:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.launcher[data-active] {
+  background: color-mix(in srgb, var(--dsw-static-blue-400) 16%, transparent);
+}
+
+.launcher[data-error] {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.launcher:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .launcher:hover:not(:disabled) {
+    background: var(--dsw-specific-sidebar-nav-item-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+  .launcher[data-active]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-static-blue-400) 24%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .launcher {
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+  }
+  .launcher:active:not(:disabled) {
+    transform: none;
+  }
+}

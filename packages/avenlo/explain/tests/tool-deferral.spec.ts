@@ -16,6 +16,7 @@ import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import { describe, expect, it } from 'vitest'
 import { publicToolName, syncTools, type ToolBridgeOptions } from '../../../mcp/mcp-client/src/tools.ts'
 import * as explainPlugin from '../src/index.ts'
+import { inferCategoryFromToolName, isSkydiveTurnActiveOnContext } from '../src/tool-deferral-catalog.ts'
 import AvenloToolDeferralService, {
   AVENLO_TOOLS_SEARCH_NAME,
   clearToolSearchIndexCache,
@@ -178,8 +179,8 @@ describe('AvenloToolDeferralService', () => {
       })),
     ]
     const report = measureToolDeferralSavings(sampleDefs)
-    expect(report.totalTools).toBe(25)
-    expect(report.eagerTools).toBe(1)
+    expect(report.totalTools).toBe(28)
+    expect(report.eagerTools).toBe(4)
     expect(report.deferredTools).toBe(24)
     expect(report.savedPercent).toBeGreaterThan(80)
     expect(report.estimatedDeferredTurn1Tokens).toBeLessThan(report.estimatedFullTokens)
@@ -205,26 +206,28 @@ describe('AvenloToolDeferralService', () => {
       deferral1.registerAgentTool(agent1, makeTool('avenlo_memory_search'), { category: 'memory', eager: true })
       deferral1.registerAgentTool(agent1, makeTool('avenlo_memory_remember'), { category: 'memory', eager: true })
       deferral1.registerAgentTool(agent1, makeTool('avenlo_memory_correct'), { category: 'memory', eager: true })
+      deferral1.registerAgentTool(agent1, makeTool('avenlo_memory_forget'), { category: 'memory', eager: true })
       deferral1.registerAgentTool(agent1, makeTool('avenlo_kb_search'), { category: 'knowledge', eager: true })
       deferral1.registerAgentTool(agent1, makeTool('avenlo_kb_outline'), { category: 'knowledge', eager: true })
 
       const visible1 = ctx1.tools.schemas(agent1).map(s => s.name)
       expect(visible1).toContain('avenlo_memory_search')
+      expect(visible1).toContain('avenlo_memory_remember')
+      expect(visible1).toContain('avenlo_memory_correct')
       expect(visible1).toContain('avenlo_kb_outline')
-      expect(visible1).not.toContain('avenlo_memory_remember')
-      expect(visible1).not.toContain('avenlo_memory_correct')
+      expect(visible1).not.toContain('avenlo_memory_forget')
       expect(visible1).not.toContain('avenlo_kb_search')
 
-      // Legacy eager tools still receive rich default bilingual keywords when deferred.
+      // Legacy eager tools outside the default allowlist still receive rich default bilingual keywords when deferred.
       const resMem = await ctx1.tools.execute({
-        callId: ToolCallId('call-remember-search'),
+        callId: ToolCallId('call-forget-search'),
         name: AVENLO_TOOLS_SEARCH_NAME,
-        arguments: { query: '记住 偏好', category: 'memory' },
+        arguments: { query: '忘记 删除记忆', category: 'memory' },
         agent: agent1,
         signal: new AbortController().signal,
       })
       expect(resMem.isError).toBe(false)
-      expect(ctx1.tools.schemas(agent1).map(s => s.name)).toContain('avenlo_memory_remember')
+      expect(ctx1.tools.schemas(agent1).map(s => s.name)).toContain('avenlo_memory_forget')
 
       const res = await ctx1.tools.execute({
         callId: ToolCallId('call-kb-search'),
@@ -400,6 +403,9 @@ describe('AvenloToolDeferralService', () => {
     expect([...DEFAULT_EAGER_AVENLO_TOOLS]).toEqual([
       AVENLO_TOOLS_SEARCH_NAME,
       'avenlo_memory_search',
+      'avenlo_memory_remember',
+      'avenlo_memory_correct',
+      'avenlo_voice_hangup',
     ])
 
     const ctx = new Context()
@@ -1112,11 +1118,39 @@ describe('AvenloToolDeferralService', () => {
     expect(detectPlainLanguageToolPrewarm('帮我记住我喜欢简洁中文回复')).toEqual([
       'avenlo_memory_remember',
       'avenlo_memory_correct',
+      'avenlo_memory_forget',
+      'avenlo_memory_index',
+    ])
+    expect(detectPlainLanguageToolPrewarm('帮我修改记忆，把旧偏好删掉记忆')).toEqual([
+      'avenlo_memory_remember',
+      'avenlo_memory_correct',
+      'avenlo_memory_forget',
+      'avenlo_memory_index',
     ])
     expect(detectPlainLanguageToolPrewarm('每天晚上九点提醒我复习高数')).toEqual([
       'schedule_create',
       'schedule_list',
     ])
+    expect(detectPlainLanguageToolPrewarm('帮我加一条待办：明天提交周报')).toEqual([
+      'avenlo_companion_todo',
+    ])
+    // Software/UI task mentions of "todo list" must NOT falsely activate personal todo tool.
+    expect(detectPlainLanguageToolPrewarm('帮我用 React 实现一个 todo list 组件')).toEqual([])
+
+    // C1: isSkydiveTurnActiveOnContext works safely with a native Set (preserving `this` binding).
+    const nativeTurns = new Set<string>(['skydive-sess-1'])
+    expect(isSkydiveTurnActiveOnContext({ get: name => (name === 'avenloSkydiveTurns' ? nativeTurns : undefined) }, 'skydive-sess-1')).toBe(true)
+    expect(isSkydiveTurnActiveOnContext({ get: name => (name === 'avenloSkydiveTurns' ? nativeTurns : undefined) }, 'other')).toBe(false)
+
+    // inferCategoryFromToolName maps avenlo_browser_act -> 'web' and always returns a valid DeferredToolCategory.
+    const validCategories = new Set<string>(DEFERRED_TOOL_CATEGORIES)
+    expect(inferCategoryFromToolName('avenlo_browser_act')).toBe('web')
+    for (const toolName of [
+      'avenlo_browser_act', 'avenlo_observe_act', 'avenlo_kb_read', 'avenlo_recent_note',
+      'avenlo_readonly_ptc', 'avenlo_companion_todo', 'avenlo_unknown_future_tool',
+    ]) {
+      expect(validCategories.has(inferCategoryFromToolName(toolName)), toolName).toBe(true)
+    }
 
     // End-to-end verification on a live root agent via user/message session event.
     const ctx = new Context()
@@ -1174,6 +1208,8 @@ describe('AvenloToolDeferralService', () => {
       expect(detectPlainLanguageToolPrewarm(phrase)).toEqual([
         'avenlo_memory_remember',
         'avenlo_memory_correct',
+        'avenlo_memory_forget',
+        'avenlo_memory_index',
       ])
     }
     expect(detectPlainLanguageToolPrewarm('帮我检查一下 TypeScript 类型报错')).toEqual([])
@@ -1208,7 +1244,7 @@ describe('AvenloToolDeferralService', () => {
         category: 'graph',
         keywords: ['画图'],
       })
-      deferral.registerAgentTool(root, makeTool('avenlo_memory_remember', 'Remember durable user preference'), {
+      deferral.registerAgentTool(root, makeTool('avenlo_memory_forget', 'Forget an obsolete user memory'), {
         category: 'memory',
       })
 
@@ -1254,26 +1290,36 @@ describe('AvenloToolDeferralService', () => {
       // 3. Near-miss / typo / alias -> NOT auto-activated, appends closest deferred tool + avenlo_tools_search guidance.
       const typoErr = await ctx.tools.execute({
         callId: ToolCallId('call-typo-mem'),
-        name: 'avenlo_memory_remembr',
+        name: 'avenlo_memory_forgt',
         arguments: {},
         agent: root,
         signal: new AbortController().signal,
       })
       expect(typoErr.isError).toBe(true)
       const typoText = (typoErr.content[0] as { text: string }).text
-      expect(typoText).toContain('avenlo_memory_remember')
+      expect(typoText).toContain('avenlo_memory_forget')
       expect(typoText).toContain(AVENLO_TOOLS_SEARCH_NAME)
-      expect(ctx.tools.schemas(root).map(s => s.name)).not.toContain('avenlo_memory_remember')
+      expect(ctx.tools.schemas(root).map(s => s.name)).not.toContain('avenlo_memory_forget')
 
       const aliasErr = await ctx.tools.execute({
         callId: ToolCallId('call-alias-mem'),
-        name: 'memory_remember',
+        name: 'memory_forget',
         arguments: {},
         agent: root,
         signal: new AbortController().signal,
       })
       expect(aliasErr.isError).toBe(true)
-      expect((aliasErr.content[0] as { text: string }).text).toContain('avenlo_memory_remember')
+      expect((aliasErr.content[0] as { text: string }).text).toContain('avenlo_memory_forget')
+
+      // Reset consecutive-miss streak via a normal successful non-search call before testing an isolated unrelated tool name.
+      const resetOk = await ctx.tools.execute({
+        callId: ToolCallId('call-reset-before-unrelated'),
+        name: 'avenlo_graph_patch',
+        arguments: { path: 'arch.graph.json' },
+        agent: root,
+        signal: new AbortController().signal,
+      })
+      expect(resetOk.isError).toBe(false)
 
       // 4. Completely unrelated unknown tool (including bogus `avenlo_*` prefix) does not hallucinate random suggestions.
       const unrelatedErr = await ctx.tools.execute({
@@ -1544,7 +1590,7 @@ describe('AvenloToolDeferralService', () => {
 
       const deferral = ctxPtc.get('avenloToolDeferral')!
       deferral.registerAgentTool(ptcAgent, makeTool('avenlo_graph_patch', 'Patch diagram'), { category: 'graph' })
-      deferral.registerAgentTool(ptcAgent, makeTool('avenlo_memory_remember', 'Remember preference'), { category: 'memory' })
+      deferral.registerAgentTool(ptcAgent, makeTool('avenlo_memory_forget', 'Forget obsolete memory'), { category: 'memory' })
       expect(ptcAgent.session.seq).toBe(0)
 
       const ptcExactErr = await ctxPtc.tools.execute({
@@ -1562,7 +1608,7 @@ describe('AvenloToolDeferralService', () => {
 
       const ptcNearMissErr = await ctxPtc.tools.execute({
         callId: ToolCallId('ptc-typo'),
-        name: 'avenlo_memory_remembr',
+        name: 'avenlo_memory_forgt',
         arguments: {},
         agent: ptcAgent,
         signal: new AbortController().signal,
@@ -1577,11 +1623,11 @@ describe('AvenloToolDeferralService', () => {
         reason: 'initial',
       })
       ptcAgent.session.append('user/message', createUserMessage({
-        content: [{ type: 'text', text: '帮我记住我喜欢中文' }],
+        content: [{ type: 'text', text: '帮我忘记我喜欢中文' }],
         source: { kind: 'user' },
       }), { surfaceOp: 'append' })
       await Promise.resolve()
-      expect(ctxPtc.tools.schemas(ptcAgent).map(s => s.name)).not.toContain('avenlo_memory_remember')
+      expect(ctxPtc.tools.schemas(ptcAgent).map(s => s.name)).not.toContain('avenlo_memory_forget')
 
       // avenlo/tool-deferral event emitted once session.seq > 0.
       const deferralEvents = ptcAgent.session.snapshotEvents().filter(e => (e.type as string) === 'avenlo/tool-deferral')
@@ -1595,7 +1641,7 @@ describe('AvenloToolDeferralService', () => {
     await mountAgentLoopTestDependencies(ctxNative, { systemPrompt: { includeHarnessIdentity: false } })
     ctxNative.llm.registerAdapter(['dyn'], new DynamicToolUpdateAdapter())
     ctxNative.tools.register(makeTool('read'))
-    ctxNative.tools.register(makeTool('avenlo_memory_remember'))
+    ctxNative.tools.register(makeTool('avenlo_memory_forget'))
     ctxNative.tools.register(makeTool('avenlo_graph_write'))
     const loopNative = await mountAgentLoopTestHarness(ctxNative)
     await ctxNative.plugin(AvenloToolDeferralService)
@@ -1607,10 +1653,10 @@ describe('AvenloToolDeferralService', () => {
         reason: 'initial',
       })
       noUpdateAgent.session.append('user/message', createUserMessage({
-        content: [{ type: 'text', text: '帮我记住我喜欢中文' }],
+        content: [{ type: 'text', text: '帮我忘记我喜欢中文' }],
         source: { kind: 'user' },
       }), { surfaceOp: 'append' })
-      expect(ctxNative.tools.schemas(noUpdateAgent).map(s => s.name)).not.toContain('avenlo_memory_remember')
+      expect(ctxNative.tools.schemas(noUpdateAgent).map(s => s.name)).not.toContain('avenlo_memory_forget')
 
       const withUpdateAgent = await loopNative.create(SessionId('native-with-update'), { provider: 'dyn', model: 'with-update' })
       withUpdateAgent.session.append('request/header', {
@@ -1618,10 +1664,10 @@ describe('AvenloToolDeferralService', () => {
         reason: 'initial',
       })
       withUpdateAgent.session.append('user/message', createUserMessage({
-        content: [{ type: 'text', text: '帮我记住我喜欢中文' }],
+        content: [{ type: 'text', text: '帮我忘记我喜欢中文' }],
         source: { kind: 'user' },
       }), { surfaceOp: 'append' })
-      expect(ctxNative.tools.schemas(withUpdateAgent).map(s => s.name)).toContain('avenlo_memory_remember')
+      expect(ctxNative.tools.schemas(withUpdateAgent).map(s => s.name)).toContain('avenlo_memory_forget')
     } finally {
       await ctxNative.fiber.dispose()
     }
@@ -1861,12 +1907,17 @@ describe('AvenloToolDeferralService', () => {
       expect(detectPlainLanguageToolPrewarm(nonGui)).toEqual([])
     }
 
-    // 4. Turn TTL backoff automatically re-defers unused non-pinned prewarmed tools after prewarmTtlTurns,
-    // refreshes TTL on execution, and NEVER demotes search-activated or /plan-pinned tools.
+    // 4. Turn TTL backoff automatically re-defers unused non-pinned prewarmed tools after prewarmTtlTurns
+    // on non-PTC 'in-history' routes, refreshes TTL on execution, and NEVER demotes search-activated or /plan-pinned tools.
     expect(DEFAULT_PREWARM_TTL_TURNS).toBe(2)
+    class InHistoryMockAdapter extends MockAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({ provider, id: model, name: model, toolUpdate: 'in-history' })
+      }
+    }
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
-    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    ctx.llm.registerAdapter(['mock'], new InHistoryMockAdapter())
     for (const name of [
       'read',
       'edit',
@@ -1999,6 +2050,386 @@ describe('AvenloToolDeferralService', () => {
       const afterSecond = getToolSearchIndexCacheStats()
       expect(afterSecond.hits).toBeGreaterThanOrEqual(1)
       expect(afterSecond.misses).toBe(1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('never demotes Turn-1 prewarmed tools across Turn 1 -> Turn 4 on undefined/addition-only/ptc routes and tracks mid-session model switches', async () => {
+    class StubPtcRuntime extends PtcRuntime {
+      readonly language = 'typescript'
+      readonly isolation = 'stub'
+      resolve(req: import('@deepseek-ai/dsh-ptc-runtime').PtcRunRequest) { return { ...req, cwd: process.cwd(), timeoutMs: 30_000 } }
+      run(): Promise<import('@deepseek-ai/dsh-ptc-runtime').PtcRunResult> { return Promise.resolve({ logs: [] }) }
+    }
+
+    class RouteModeAdapter extends LlmAdapter {
+      readonly requestsByKey = new Map<string, GenerateOptions[]>()
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        const toolUpdate = model === 'in-history'
+          ? 'in-history' as const
+          : model === 'addition-only'
+            ? 'addition-only' as const
+            : undefined
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          ...(toolUpdate === undefined ? {} : { toolUpdate }),
+        })
+      }
+
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        const key = `${options.provider}:${options.model}`
+        const list = this.requestsByKey.get(key) ?? []
+        list.push(options)
+        this.requestsByKey.set(key, list)
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const makeRouteTool = (name: string) => defineTool({
+      name,
+      description: `Route-mode tool ${name}`,
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+
+    // 1. Native routes: undefined ('no-update') and 'addition-only' MUST keep Turn-1 prewarmed tools through Turn 4;
+    // 'in-history' demotes idle prewarmed tools after prewarmTtlTurns, and mid-session model switch updates route mode.
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    const adapter = new RouteModeAdapter()
+    ctx.llm.registerAdapter(['route'], adapter)
+    for (const name of ['read', 'edit', 'avenlo_graph_read', 'avenlo_graph_write', 'avenlo_graph_patch', 'avenlo_memory_remember', 'avenlo_memory_correct']) {
+      ctx.tools.register(makeRouteTool(name))
+    }
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService, { prewarmTtlTurns: 2 })
+
+    try {
+      for (const model of ['no-update', 'addition-only'] as const) {
+        const agent = await loop.create(SessionId(`kv-monotonic-${model}`), { provider: 'route', model })
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: '帮我画个架构图' }], source: { kind: 'user' } }))
+        await agent.whenIdle()
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: '继续分析' }], source: { kind: 'user' } }))
+        await agent.whenIdle()
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: '整理一下要点' }], source: { kind: 'user' } }))
+        await agent.whenIdle()
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: '给出最终总结' }], source: { kind: 'user' } }))
+        await agent.whenIdle()
+
+        const reqs = adapter.requestsByKey.get(`route:${model}`) ?? []
+        expect(reqs).toHaveLength(4)
+        const turn1Tools = reqs[0]?.tools?.map(t => t.name) ?? []
+        expect(turn1Tools).toContain('avenlo_graph_write')
+        for (const req of reqs.slice(1)) {
+          expect(req.tools?.map(t => t.name)).toEqual(turn1Tools)
+        }
+        const headers = agent.session.snapshotEvents().filter(e => e.type === 'request/header')
+        expect(headers).toHaveLength(1)
+        expect(headers[0]?.data.startsSeries).toBeUndefined()
+      }
+
+      // Mid-session model switch: start on 'in-history', switch via model/selection to 'addition-only' before Turn 3 -> MUST NOT demote!
+      const switched = await loop.create(SessionId('kv-mid-switch'), { provider: 'route', model: 'in-history' })
+      switched.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '帮我画个架构图' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      expect(ctx.tools.schemas(switched).map(s => s.name)).toContain('avenlo_graph_write')
+      switched.session.append('request/header', {
+        header: { config: { provider: 'route', model: 'in-history' } },
+        reason: 'initial',
+      })
+      switched.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '继续' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      // Switch pending route to 'addition-only' and let prefetch settle before Turn 3.
+      switched.session.append('model/selection', { provider: 'route', model: 'addition-only' })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      switched.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '写个总结' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      expect(ctx.tools.schemas(switched).map(s => s.name)).toContain('avenlo_graph_write')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+
+    // 2. PTC mode on 'in-history' route MUST also never demote prewarmed tools on Turn 3/4.
+    const ctxPtc = new Context()
+    await mountAgentLoopTestDependencies(ctxPtc, {
+      systemPrompt: { includeHarnessIdentity: false },
+      tools: { mode: 'ptc' },
+    })
+    await ctxPtc.plugin(StubPtcRuntime)
+    ctxPtc.llm.registerAdapter(['route'], new RouteModeAdapter())
+    for (const name of ['read', 'edit', 'avenlo_graph_read', 'avenlo_graph_write', 'avenlo_graph_patch']) {
+      ctxPtc.tools.register(makeRouteTool(name))
+    }
+    const loopPtc = await mountAgentLoopTestHarness(ctxPtc)
+    await ctxPtc.plugin(AvenloToolDeferralService, { prewarmTtlTurns: 2 })
+    try {
+      const ptcAgent = await loopPtc.create(SessionId('kv-ptc-in-history'), { provider: 'route', model: 'in-history' })
+      ptcAgent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: '帮我画个架构图' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+      expect(ctxPtc.tools.schemas(ptcAgent).map(s => s.name)).toContain('avenlo_graph_write')
+      ptcAgent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      ptcAgent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '再检查一下' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      ptcAgent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '总结' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      expect(ctxPtc.tools.schemas(ptcAgent).map(s => s.name)).toContain('avenlo_graph_write')
+    } finally {
+      await ctxPtc.fiber.dispose()
+    }
+  })
+
+  it('triggers KV-cache-safe lazy-loading failure circuit breaker on >=2 consecutive misses and resets on non-search success', async () => {
+    class ModeAdapter extends MockAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          ...(model === 'add-only' ? { toolUpdate: 'addition-only' as const } : {}),
+        })
+      }
+    }
+
+    const makeTool = (name: string, description: string) => defineTool({
+      name,
+      description,
+      parameters: { value: { type: 'string' } },
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['cb'], new ModeAdapter())
+    ctx.tools.register(makeTool('read', 'Read file'))
+    ctx.tools.register(makeTool('edit', 'Edit file'))
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      const deferral = ctx.get('avenloToolDeferral')!
+      const addAgent = await loop.create(SessionId('cb-add-only'), { provider: 'cb', model: 'add-only' })
+      for (const name of [
+        'avenlo_graph_read', 'avenlo_graph_write', 'avenlo_graph_patch', 'avenlo_graph_export', 'avenlo_graph_layout',
+        'avenlo_memory_draft', 'avenlo_memory_forget', 'avenlo_memory_index',
+      ]) {
+        deferral.registerAgentTool(addAgent, makeTool(name, `Deferred ${name}`))
+      }
+
+      // Miss #1 (UNKNOWN_TOOL) -> below threshold, must NOT auto-expand category.
+      const miss1 = await ctx.tools.execute({
+        callId: ToolCallId('cb-miss-1'),
+        name: 'draw_diagram_unknown_1',
+        arguments: {},
+        agent: addAgent,
+        signal: new AbortController().signal,
+      })
+      expect(miss1.isError).toBe(true)
+      expect(ctx.tools.schemas(addAgent).map(s => s.name)).not.toContain('avenlo_graph_write')
+
+      // Miss #2 (UNKNOWN_TOOL with clear graph signal) -> circuit breaker enriches feedback & auto-expands up to 4 graph tools!
+      const miss2 = await ctx.tools.execute({
+        callId: ToolCallId('cb-miss-2'),
+        name: 'avenlo_graph_nonexistent_tool',
+        arguments: {},
+        agent: addAgent,
+        signal: new AbortController().signal,
+      })
+      expect(miss2.isError).toBe(true)
+      const miss2Text = miss2.content.map(b => (b.type === 'text' ? b.text : '')).join('\n')
+      expect(miss2Text).toContain('Tool discovery recovery')
+      const expandedGraph = ctx.tools.schemas(addAgent).map(s => s.name).filter(n => n.startsWith('avenlo_graph_'))
+      expect(expandedGraph.length).toBeGreaterThanOrEqual(1)
+      expect(expandedGraph.length).toBeLessThanOrEqual(4)
+
+      // Successful non-search tool execution resets streak to 0.
+      const readOk = await ctx.tools.execute({
+        callId: ToolCallId('cb-reset-ok'),
+        name: 'read',
+        arguments: { value: 'a.ts' },
+        agent: addAgent,
+        signal: new AbortController().signal,
+      })
+      expect(readOk.isError).toBe(false)
+
+      // Empty search #1 after reset -> streak = 1, must NOT auto-expand memory yet.
+      const searchMiss1 = await ctx.tools.execute({
+        callId: ToolCallId('cb-search-1'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'select:avenlo_memory_missing_one' },
+        agent: addAgent,
+        signal: new AbortController().signal,
+      })
+      expect(searchMiss1.isError).toBe(false)
+      expect(ctx.tools.schemas(addAgent).map(s => s.name)).not.toContain('avenlo_memory_forget')
+
+      // Empty search #2 -> streak = 2, auto-expands deferred memory tools & includes recovery guidance!
+      const searchMiss2 = await ctx.tools.execute({
+        callId: ToolCallId('cb-search-2'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'select:avenlo_memory_missing_two' },
+        agent: addAgent,
+        signal: new AbortController().signal,
+      })
+      expect(searchMiss2.isError).toBe(false)
+      const parsed2 = JSON.parse((searchMiss2.content[0] as { text: string }).text) as {
+        newlyActivated: string[]
+        categoryRecovery?: { topCategory?: string; autoExpanded: string[]; consecutiveMisses: number }
+      }
+      expect(parsed2.categoryRecovery?.consecutiveMisses).toBeGreaterThanOrEqual(2)
+      expect(parsed2.categoryRecovery?.topCategory).toBe('memory')
+      expect(parsed2.categoryRecovery?.autoExpanded.length).toBeGreaterThanOrEqual(1)
+      expect(ctx.tools.schemas(addAgent).map(s => s.name)).toContain('avenlo_memory_forget')
+
+      // On 'no-update' (undefined toolUpdate) route: circuit breaker enriches feedback ONLY, NEVER mutates tool list!
+      const noUpdateAgent = await loop.create(SessionId('cb-no-update'), { provider: 'cb', model: 'no-update' })
+      for (const name of ['avenlo_graph_read', 'avenlo_graph_write', 'avenlo_graph_patch']) {
+        deferral.registerAgentTool(noUpdateAgent, makeTool(name, `Deferred ${name}`))
+      }
+      const beforeNoUpdate = ctx.tools.schemas(noUpdateAgent).map(s => s.name)
+      await ctx.tools.execute({
+        callId: ToolCallId('cb-nu-1'),
+        name: 'avenlo_graph_missing_1',
+        arguments: {},
+        agent: noUpdateAgent,
+        signal: new AbortController().signal,
+      })
+      const nuMiss2 = await ctx.tools.execute({
+        callId: ToolCallId('cb-nu-2'),
+        name: 'avenlo_graph_missing_2',
+        arguments: {},
+        agent: noUpdateAgent,
+        signal: new AbortController().signal,
+      })
+      const nuText = nuMiss2.content.map(b => (b.type === 'text' ? b.text : '')).join('\n')
+      expect(nuText).toContain('Tool discovery recovery')
+      expect(ctx.tools.schemas(noUpdateAgent).map(s => s.name)).toEqual(beforeNoUpdate)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('never throws reentrant Session.append when an external session/event listener registers or disposes deferred tools on turn/end', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    await ctx.plugin(AvenloToolDeferralService)
+
+    try {
+      const agent = await loop.create(SessionId('reentrant-turn-end'), { provider: 'mock', model: 'mock' })
+      const deferral = ctx.get('avenloToolDeferral')!
+      // Ensure session.seq > 0 before turn/end so deferral reporting is active.
+      agent.session.append('turn/start', { turn: 1 })
+
+      const listenerErrors: unknown[] = []
+      const disposers: Array<() => void> = []
+      // Register an external session/event listener AFTER AvenloToolDeferralService (like skydive-policy on turn/end).
+      ctx.on('session/event', (session, event) => {
+        if (session !== agent.session || event.type !== 'turn/end') return
+        try {
+          for (const name of ['avenlo_observe_windows', 'avenlo_observe_screen', 'avenlo_observe_act']) {
+            const def = defineTool({
+              name,
+              description: `Observation tool ${name}`,
+              parameters: {},
+              output: simpleOutput,
+              execute: () => Promise.resolve({ ok: true }),
+            })
+            disposers.push(deferral.registerAgentTool(agent, def, { category: 'observation' }))
+          }
+        } catch (err) {
+          listenerErrors.push(err)
+        }
+      }, { global: true })
+
+      agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      expect(listenerErrors).toEqual([])
+      expect(disposers).toHaveLength(3)
+
+      // Deferred report coalesces onto a microtask outside Session.append() publication.
+      await Promise.resolve()
+      const reports = agent.session.snapshotEvents().filter(e => (e.type as string) === 'avenlo/tool-deferral')
+      expect(reports).toHaveLength(1)
+      expect((reports[0]!.data as { deferredTools: number }).deferredTools).toBe(3)
+
+      for (const dispose of disposers) dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('falls back cleanly on NaN config limits and preserves circular parameter schema fields', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const deferral = new AvenloToolDeferralService(ctx, {
+      maxResultsPerSearch: Number.NaN,
+      prewarmTtlTurns: Number.NaN,
+    })
+
+    try {
+      const agent = await loop.create(SessionId('nan-circular-root'), { provider: 'mock', model: 'mock' })
+      expect(Reflect.get(deferral, 'maxResultsPerSearch')).toBe(5)
+      expect(Reflect.get(deferral, 'prewarmTtlTurns')).toBe(DEFAULT_PREWARM_TTL_TURNS)
+
+      const circularParams: Record<string, unknown> = { type: 'object', properties: { query: { type: 'string' } } }
+      circularParams.self = circularParams
+      const circularOutput = {
+        schema: { type: 'object' as const, additionalProperties: false as const, properties: { ok: { type: 'boolean' as const } }, required: ['ok'] },
+        render: simpleOutput.render,
+      }
+      const disposeCircular = deferral.registerAgentTool(agent, {
+        name: 'probe_circular_read',
+        description: 'Read tool with circular schema',
+        planAccess: 'read',
+        parameters: circularParams,
+        output: circularOutput,
+        execute: () => Promise.resolve({ ok: true }),
+      }, { category: 'knowledge' })
+      for (let i = 0; i < 6; i += 1) {
+        deferral.registerAgentTool(agent, defineTool({
+          name: `probe_filler_${String(i)}`,
+          description: 'Filler tool for NaN limit fallback check',
+          parameters: {},
+          output: simpleOutput,
+          execute: () => Promise.resolve({ ok: true }),
+        }), { category: 'knowledge' })
+      }
+
+      const listed = deferral.listReadonlyDeferredTools(agent)
+      const circularEntry = listed.find(item => item.name === 'probe_circular_read')
+      expect(circularEntry?.schema.parameters).toEqual({
+        type: 'object',
+        properties: { query: { type: 'string' } },
+        self: '[Circular]',
+      })
+
+      const searchRes = await ctx.tools.execute({
+        callId: ToolCallId('call-nan-limit-search'),
+        name: AVENLO_TOOLS_SEARCH_NAME,
+        arguments: { query: 'filler', category: 'knowledge' },
+        agent,
+        signal: new AbortController().signal,
+      })
+      expect(searchRes.isError).toBe(false)
+      const parsed = JSON.parse((searchRes.content[0] as { text: string }).text) as { matches: unknown[] }
+      expect(parsed.matches).toHaveLength(5)
+
+      disposeCircular()
     } finally {
       await ctx.fiber.dispose()
     }

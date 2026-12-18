@@ -1,32 +1,30 @@
 /** 同一机器的 Host 使用共享文件锁和到期租约协调自动碎碎念。 */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { z } from 'zod'
+import { readOptionalUtf8 } from './shared.ts'
 
-type LeaseRecord = { token: string; observedAt: number; expiresAt: number; nextEligibleAt: number }
+const WhisperLeaseSchema = z.object({
+  token: z.string().min(1),
+  observedAt: z.number().int().nonnegative().refine(n => Number.isSafeInteger(n)),
+  expiresAt: z.number().int().refine(n => Number.isSafeInteger(n)),
+  nextEligibleAt: z.number().int().nonnegative().refine(n => Number.isSafeInteger(n)),
+}).refine(record => record.expiresAt > record.observedAt)
+
+type LeaseRecord = z.infer<typeof WhisperLeaseSchema>
 
 /** 文件锁不支持不同机器或 PID 命名空间共享目录。 */
 export class AutomaticWhisperLease {
   constructor(private readonly path: string, private readonly clock: () => number = Date.now) {}
 
   private async read(): Promise<LeaseRecord | undefined> {
-    let raw: string
-    try { raw = await readFile(this.path, 'utf8') }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-      throw error
-    }
-    const value: unknown = JSON.parse(raw)
-    if (typeof value !== 'object' || value === null) throw new Error('pet: invalid whisper lease')
-    const { token, observedAt, expiresAt, nextEligibleAt } = value as Partial<LeaseRecord>
-    if (typeof token !== 'string' || !token
-      || typeof observedAt !== 'number' || !Number.isSafeInteger(observedAt) || observedAt < 0
-      || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= observedAt
-      || typeof nextEligibleAt !== 'number' || !Number.isSafeInteger(nextEligibleAt) || nextEligibleAt < 0) {
-      throw new Error('pet: invalid whisper lease')
-    }
-    return { token, observedAt, expiresAt, nextEligibleAt }
+    const raw = await readOptionalUtf8(this.path)
+    if (raw === undefined) return undefined
+    const parsed = WhisperLeaseSchema.safeParse(JSON.parse(raw))
+    if (!parsed.success) throw new Error('pet: invalid whisper lease')
+    return parsed.data
   }
 
   /**

@@ -1,5 +1,28 @@
+import { isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import { LIVE_AUDIO_ROUTE } from '../ids.js'
 import { LiveCallError } from './api.js'
+import {
+  addWorkletModule,
+  closeSocketQuietly,
+  createMonoWorkletNode,
+  detachWorkletPort,
+  disconnectAudioNode,
+  linkAbortSignal,
+  logAudioFallback,
+  Pcm16CaptureResampler,
+  shortTraceCallId,
+  stopAudioNode,
+  stopMediaStream,
+} from './audio-utils.js'
+import {
+  addBoundedSet,
+  CAPTURE_PROCESSOR,
+  CAPTURE_WORKLET_SOURCE,
+  raceWithAbort,
+  throwIfAborted,
+  waitForSocketOpen,
+  type PreparedCapture,
+} from './capture-prepare.js'
 import { rmsFromAnalyser, rmsFromPcm16, smoothLevel } from './levels.js'
 import { captureMicrophone } from './microphone.js'
 
@@ -8,12 +31,8 @@ export const ALIYUN_INPUT_SAMPLE_RATE = 16_000
 /** 阿里云实时语音输出：24 kHz 单声道 PCM16。 */
 export const ALIYUN_OUTPUT_SAMPLE_RATE = 24_000
 
-/** 40 ms 的 16 kHz 音频（640 样本），一个二进制 WebSocket 帧。 */
-const INPUT_FRAME_SAMPLES = 640
-const SOCKET_OPEN_TIMEOUT_MS = 15_000
 /** 上行积压超过 1 MB（约 32 秒音频）时丢弃新帧，避免弱网下无限排队。 */
 const MAX_SOCKET_BACKLOG_BYTES = 1_000_000
-const CAPTURE_PROCESSOR = 'avenlo-voice-capture'
 const SUSPENDED_BACKLOG_LIMIT_SEC = 2.0
 const IDLE_PLAYBACK_LEAD_SEC = 0.045
 const UNDERRUN_WINDOW_SEC = 0.012
@@ -21,6 +40,13 @@ const UNDERRUN_LEAD_SEC = 0.004
 const UNDERRUN_RAMP_SEC = 0.002
 const FADE_STOP_SEC = 0.012
 const INPUT_LEVEL_INTERVAL_MS = 80
+
+function retireSegments(segments: readonly QueuedSegment[], scopePrefix: string): void {
+  for (const seg of segments) {
+    stopAudioNode(seg.node, `${scopePrefix} stop skipped`)
+    disconnectAudioNode(seg.node, `${scopePrefix} disconnect skipped`)
+  }
+}
 
 interface MaybeRampingGainParam {
   value?: number
@@ -69,8 +95,12 @@ export interface AliyunPeerOptions {
   /** 服务端下发的音频通道路径；缺省使用插件的标准音频路径。 */
   audioPath?: string | undefined
   signal?: AbortSignal
+  /** 与信令拨号并发预热后的麦克风与 AudioWorklet 句柄（若提前打开）。 */
+  preparedCapture?: PreparedCapture | undefined
   /** 建连窗口内先闭嘴，避免接通前的环境噪声被当成用户输入。 */
   startMuted?: boolean
+  /** Only desktop calls signal input barriers to the host over the ordered audio transport. */
+  skydive?: boolean
   /** 上行 16 kHz PCM16 帧按 ~80 ms 节流计算的平滑输入电平（0–1），静音时跳过。 */
   onInputLevel?(level: number): void
   /** 下行 PCM 实时播放电平回调（0–1）；队列排空或清空时归零。 */
@@ -125,67 +155,20 @@ type SuspendedSegment = {
   trace?: PlaybackTraceState
 }
 
-/**
- * 内联 AudioWorklet 模块：把麦克风 Float32 音频重采样到 16 kHz，
- * 累计成 640 样本（40 ms）的 Int16 PCM 帧后 transfer 到主线程。
- * 字符串里不能引用外部常量，16000/640 与 TS 侧保持一致。
- */
-const CAPTURE_WORKLET_SOURCE = `
-class LiveVoiceCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super()
-    this.inputRate = sampleRate
-    this.frame = new Int16Array(${INPUT_FRAME_SAMPLES})
-    this.offset = 0
-    this.weight = 0
-    this.sum = 0
-    this.previous = undefined
-  }
-
-  process(inputs) {
-    const channel = inputs[0] && inputs[0][0]
-    if (!channel || channel.length === 0) return true
-    for (let index = 0; index < channel.length; index += 1) {
-      const sample = channel[index]
-      const previous = this.previous ?? sample
-      let remaining = ${ALIYUN_INPUT_SAMPLE_RATE}
-      while (remaining > 0) {
-        const weight = Math.min(remaining, this.inputRate - this.weight)
-        const value = this.inputRate < ${ALIYUN_INPUT_SAMPLE_RATE}
-          ? previous + (sample - previous) * (1 - (remaining - weight / 2) / ${ALIYUN_INPUT_SAMPLE_RATE})
-          : sample
-        this.sum += value * weight
-        this.weight += weight
-        remaining -= weight
-        if (this.weight < this.inputRate) continue
-        const clamped = Math.min(1, Math.max(-1, this.sum / this.inputRate))
-        this.frame[this.offset++] = Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff)
-        this.weight = 0
-        this.sum = 0
-        if (this.offset < this.frame.length) continue
-        this.port.postMessage(this.frame.buffer, [this.frame.buffer])
-        this.frame = new Int16Array(${INPUT_FRAME_SAMPLES})
-        this.offset = 0
-      }
-      this.previous = sample
-    }
-    return true
-  }
-}
-
-registerProcessor('avenlo-voice-capture', LiveVoiceCaptureProcessor)
-`
-
 /** 音频升级走与 Gateway 流相同的 Host，网页环境使用文档的固定入口目录。 */
 export function liveAudioSocketUrl(audioPath: string | undefined, callToken: string): string {
-  const globals = globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }
+  const rawTransport: unknown = Reflect.get(globalThis, '__DSH_TRANSPORT__')
+  const streamBaseUrl = isPlainRecord(rawTransport) && typeof rawTransport.streamBaseUrl === 'string'
+    ? rawTransport.streamBaseUrl
+    : undefined
   let url: URL
   try {
     const route = audioPath ?? LIVE_AUDIO_ROUTE
     // Older Voice hosts returned an absolute app route key.
     const reference = route.startsWith('/') && !route.startsWith('//') ? route.slice(1) : route
-    url = new URL(reference, globals.__DSH_TRANSPORT__?.streamBaseUrl ?? document.baseURI)
-  } catch {
+    url = new URL(reference, streamBaseUrl ?? document.baseURI)
+  } catch (error) {
+    logAudioFallback('liveAudioSocketUrl parse failed', error)
     throw new LiveCallError('Invalid live voice audio endpoint.', 'signaling')
   }
   if (url.protocol === 'https:') url.protocol = 'wss:'
@@ -214,7 +197,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   let socket: WebSocket | undefined
   let detachSocketListeners: (() => void) | undefined
   let captureNode: AudioWorkletNode | undefined
-  /* oxlint-disable-next-line typescript/no-deprecated */
+  /* oxlint-disable-next-line typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
   let processor: ScriptProcessorNode | undefined
   let sourceNode: MediaStreamAudioSourceNode | undefined
   let sinkNode: GainNode | undefined
@@ -222,6 +205,14 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   let closedByUs = false
   let peerReturned = false
   let muted = options.startMuted ?? false
+  let captureEpoch = 0
+  let readyEpoch = 0
+  const resetCapture = (): void => {
+    if (!options.skydive) return
+    captureEpoch++
+    if (captureNode) captureNode.port.postMessage({ resetEpoch: captureEpoch })
+    else readyEpoch = captureEpoch
+  }
   let nextStart = 0
   let dropInboundUntil = 0
   let smoothedOutput = 0
@@ -249,7 +240,8 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       analyser.connect(context.destination)
       outputAnalyser = analyser
       outputBuffer = new Uint8Array(new ArrayBuffer(analyser.fftSize))
-    } catch {
+    } catch (error) {
+      logAudioFallback('output analyser initialization degraded', error)
       outputAnalyser = undefined
       outputBuffer = undefined
     }
@@ -264,7 +256,8 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       if (typeof maybe.gain.setValueAtTime === 'function') {
         try {
           maybe.gain.setValueAtTime(1, context.currentTime)
-        } catch {
+        } catch (error) {
+          logAudioFallback('playback gain setValueAtTime fallback to .value', error)
           maybe.gain.value = 1
         }
       } else {
@@ -277,26 +270,6 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   playbackGain = createPlaybackGain()
 
   const isDisposed = (): boolean => closedByUs
-
-  const rememberCancelledResponse = (responseId: string | undefined): void => {
-    if (responseId === undefined || responseId.length === 0) return
-    cancelledResponseIds.add(responseId)
-    while (cancelledResponseIds.size > 16) {
-      const oldest = cancelledResponseIds.values().next().value
-      if (oldest === undefined) break
-      cancelledResponseIds.delete(oldest)
-    }
-  }
-
-  const rememberSpeechFinished = (responseId: string): void => {
-    if (responseId.length === 0) return
-    speechFinishedResponseIds.add(responseId)
-    while (speechFinishedResponseIds.size > 32) {
-      const oldest = speechFinishedResponseIds.values().next().value
-      if (oldest === undefined) break
-      speechFinishedResponseIds.delete(oldest)
-    }
-  }
 
   const hasPendingSegmentsFor = (responseId: string): boolean =>
     queuedSegments.some(seg => seg.responseId === responseId)
@@ -312,16 +285,12 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   const reportPlaybackDrained = (responseId: string): void => {
     if (!responseId || isDisposed() || drainedNotified.has(responseId)) return
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) return
-    drainedNotified.add(responseId)
-    while (drainedNotified.size > 16) {
-      const oldest = drainedNotified.values().next().value
-      if (oldest === undefined) break
-      drainedNotified.delete(oldest)
-    }
+    addBoundedSet(drainedNotified, responseId, 16)
     try {
       socket.send(JSON.stringify({ type: 'playback-drained', responseId }))
-    } catch {
+    } catch (error) {
       // Ignore send failure on a closing transport.
+      logAudioFallback('playback-drained send skipped on closing socket', error)
     }
   }
 
@@ -366,8 +335,9 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     if (outputAnalyser !== undefined && outputBuffer !== undefined) {
       try {
         analyserRms = rmsFromAnalyser(outputAnalyser, outputBuffer)
-      } catch {
+      } catch (error) {
         // Fallback to direct PCM RMS.
+        logAudioFallback('output analyser RMS read fallback', error)
         analyserRms = undefined
       }
     }
@@ -396,14 +366,14 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   context.addEventListener('statechange', syncOutputState)
 
   const sendFrame = (frame: ArrayBuffer): void => {
-    if (muted || closedByUs) return
+    if (muted || closedByUs || readyEpoch !== captureEpoch) return
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) return
     if (socket.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) return
     socket.send(frame)
   }
 
   const handleInputFrame = (frame: ArrayBuffer): void => {
-    if (muted || closedByUs) {
+    if (muted || closedByUs || readyEpoch !== captureEpoch) {
       smoothedInput = 0
       return
     }
@@ -424,9 +394,9 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     // tail briefly so the cancelled answer cannot keep talking.
     dropInboundUntil = acceptNewAudioImmediately ? 0 : performance.now() + 700
     if (!acceptNewAudioImmediately) {
-      rememberCancelledResponse(inboundResponseId)
-      for (const seg of queuedSegments) rememberCancelledResponse(seg.responseId)
-      for (const seg of suspendedTail) rememberCancelledResponse(seg.responseId)
+      addBoundedSet(cancelledResponseIds, inboundResponseId, 16)
+      for (const seg of queuedSegments) addBoundedSet(cancelledResponseIds, seg.responseId, 16)
+      for (const seg of suspendedTail) addBoundedSet(cancelledResponseIds, seg.responseId, 16)
     }
     pendingTrace = undefined
     inboundResponseId = undefined
@@ -457,56 +427,42 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
           const currentValue = typeof param.value === 'number' ? param.value : 1
           param.setValueAtTime(currentValue, now)
           param.linearRampToValueAtTime(0, now + FADE_STOP_SEC)
-        } catch {
+        } catch (error) {
           // Ignore ramp errors on closing or fake AudioParams.
+          logAudioFallback('gain ramp on playback clear skipped', error)
         }
       }
       for (const node of nodesToStop) {
         try {
           node.stop(now + FADE_STOP_SEC)
-        } catch {
-          try { node.stop() } catch { /* Already ended or stopped. */ }
+        } catch (rampStopErr) {
+          logAudioFallback('faded node.stop fallback to immediate stop', rampStopErr)
+          stopAudioNode(node, 'immediate node.stop skipped')
         }
       }
       const cleanup = (): void => {
         retiringCleanups.delete(cleanup)
         globalThis.clearTimeout(timer)
         for (const node of nodesToStop) {
-          try { node.disconnect() } catch { /* Already disconnected. */ }
+          disconnectAudioNode(node, 'retiring node disconnect skipped')
         }
-        try { maybeRetiring.disconnect() } catch { /* Already disconnected. */ }
+        disconnectAudioNode(maybeRetiring, 'retiring gain disconnect skipped')
       }
       const timer = globalThis.setTimeout(cleanup, 25)
       retiringCleanups.add(cleanup)
     } else {
       for (const node of nodesToStop) {
-        try {
-          node.stop()
-        } catch {
-          // Already ended or stopped.
-        }
-        try {
-          node.disconnect()
-        } catch {
-          // Already disconnected.
-        }
+        stopAudioNode(node, 'unstarted/ended node stop skipped')
+        disconnectAudioNode(node, 'node disconnect skipped')
       }
-      try {
-        maybeRetiring?.disconnect()
-      } catch {
-        // Already disconnected.
-      }
+      disconnectAudioNode(maybeRetiring, 'gain disconnect skipped')
     }
     stopOutputMeter(true, true)
   }
 
   let firstSetupError: Error | undefined
   const peerAbort = new AbortController()
-  const onOuterAbort = (): void => { peerAbort.abort() }
-  if (options.signal !== undefined) {
-    if (options.signal.aborted) peerAbort.abort()
-    else options.signal.addEventListener('abort', onOuterAbort, { once: true })
-  }
+  const detachOuterAbort = linkAbortSignal(options.signal, () => { peerAbort.abort() })
 
   const onTrackEnded = (): void => {
     if (isDisposed()) return
@@ -530,27 +486,22 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     if (closedByUs) return
     closedByUs = true
     peerAbort.abort()
-    options.signal?.removeEventListener('abort', onOuterAbort)
+    detachOuterAbort()
     clearPlayback()
     for (const cleanup of [...retiringCleanups]) cleanup()
     retiringCleanups.clear()
-    try { playbackGain?.disconnect() } catch { /* Already disconnected. */ }
+    disconnectAudioNode(playbackGain, 'dispose playbackGain disconnect skipped')
     playbackGain = undefined
-    try { outputAnalyser?.disconnect() } catch { /* Already disconnected. */ }
+    disconnectAudioNode(outputAnalyser, 'dispose outputAnalyser disconnect skipped')
     detachSocketListeners?.()
     detachSocketListeners = undefined
-    try {
-      socket?.close(1000)
-    } catch {
-      // A socket that never opened can still throw on close in some runtimes.
-    }
+    closeSocketQuietly(socket, 'dispose audio socket close skipped', 1000)
     if (captureNode !== undefined) {
-      captureNode.port.onmessage = null
-      captureNode.port.close()
+      detachWorkletPort(captureNode.port, 'dispose capture worklet port close skipped')
       captureNode.disconnect()
     }
     if (processor !== undefined) {
-      /* oxlint-disable-next-line typescript/no-deprecated */
+      /* oxlint-disable-next-line typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
       processor.onaudioprocess = null
       processor.disconnect()
     }
@@ -564,7 +515,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
         listenable.removeEventListener('unmute', onTrackUnmute)
       }
     }
-    localStream?.getTracks().forEach((track) => { track.stop() })
+    stopMediaStream(localStream)
     context.removeEventListener('statechange', syncOutputState)
   }
 
@@ -620,8 +571,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       rms,
       node,
       buffer,
-      ...(segmentResponseId === undefined ? {} : { responseId: segmentResponseId }),
-      ...(activeTrace === undefined ? {} : { trace: activeTrace }),
+      ...pickDefined({ responseId: segmentResponseId, trace: activeTrace }),
     })
     if (activeTrace !== undefined && !activeTrace.scheduledLogged && rms > 0.0005) {
       const scheduledAt = Date.now()
@@ -677,8 +627,8 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       if (dropped === undefined) break
       preSuspendSec = Math.max(0, preSuspendSec - Math.max(0, dropped.end - Math.max(now, dropped.start)))
       scheduled.delete(dropped.node)
-      try { dropped.node.stop() } catch { /* Already stopped. */ }
-      try { dropped.node.disconnect() } catch { /* Already disconnected. */ }
+      stopAudioNode(dropped.node, 'evicted segment stop skipped')
+      disconnectAudioNode(dropped.node, 'evicted segment disconnect skipped')
       if (dropped.responseId !== undefined) evictedIds.add(dropped.responseId)
       if (queuedSegments.length === 0) nextStart = 0
     }
@@ -696,9 +646,8 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     const preserved = queuedSegments.splice(0)
     scheduled.clear()
     nextStart = now + IDLE_PLAYBACK_LEAD_SEC
+    retireSegments(preserved, 'realign segment')
     for (const seg of preserved) {
-      try { seg.node.stop() } catch { /* Already stopped. */ }
-      try { seg.node.disconnect() } catch { /* Already disconnected. */ }
       mountScheduledSegment(seg.buffer, seg.rms, seg.responseId, seg.trace, false)
     }
   }
@@ -744,15 +693,13 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
         const moved = queuedSegments.splice(0)
         scheduled.clear()
         nextStart = 0
+        retireSegments(moved, 'suspended tail segment')
         for (const item of moved) {
-          try { item.node.stop() } catch { /* Already stopped. */ }
-          try { item.node.disconnect() } catch { /* Already disconnected. */ }
           suspendedTail.push({
             buffer: item.buffer,
             duration: item.duration,
             rms: item.rms,
-            ...(item.responseId === undefined ? {} : { responseId: item.responseId }),
-            ...(item.trace === undefined ? {} : { trace: item.trace }),
+            ...pickDefined({ responseId: item.responseId, trace: item.trace }),
           })
         }
       }
@@ -762,8 +709,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
         buffer,
         duration: buffer.duration,
         rms,
-        ...(segmentResponseId === undefined ? {} : { responseId: segmentResponseId }),
-        ...(activeTrace === undefined ? {} : { trace: activeTrace }),
+        ...pickDefined({ responseId: segmentResponseId, trace: activeTrace }),
       })
       return
     }
@@ -781,16 +727,13 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     detachSocketListeners = undefined
     if (prevSocket !== undefined) {
       socket = undefined
-      try {
-        prevSocket.close(1000)
-      } catch {
-        // Previous socket may already be closed.
-      }
+      closeSocketQuietly(prevSocket, 'previous audio socket close skipped', 1000)
     }
     let nextSocket: WebSocket
     try {
       nextSocket = new WebSocket(socketUrl)
-    } catch {
+    } catch (error) {
+      logAudioFallback('audio WebSocket construction failed', error)
       throw new LiveCallError('Could not open the live voice audio channel.', 'signaling')
     }
     nextSocket.binaryType = 'arraybuffer'
@@ -809,68 +752,66 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       }
       options.onClose?.(reason, detail)
     }
+    const handleControlMessage = (control: Record<string, unknown>): void => {
+      switch (control.type) {
+        case 'clear-audio':
+          clearPlayback(control.acceptNewAudioImmediately === true)
+          return
+        case 'playback-response':
+          if (typeof control.responseId === 'string' && control.responseId.length > 0) {
+            acceptResponseId(control.responseId)
+          }
+          return
+        case 'speech-finished': {
+          if (typeof control.responseId !== 'string' || control.responseId.length === 0) return
+          const finishedId = control.responseId
+          addBoundedSet(speechFinishedResponseIds, finishedId, 32)
+          if (inboundResponseId === undefined) {
+            for (const seg of queuedSegments) seg.responseId ??= finishedId
+            for (const seg of suspendedTail) seg.responseId ??= finishedId
+          }
+          if (!hasPendingSegmentsFor(finishedId)) {
+            drainedNotified.delete(finishedId)
+            reportPlaybackDrained(finishedId)
+            if (scheduled.size === 0 && suspendedTail.length === 0) options.onPlaybackIdle?.(finishedId)
+          }
+          return
+        }
+        case 'playback-trace': {
+          if (typeof control.turn !== 'number') return
+          if (typeof control.responseId === 'string' && control.responseId.length > 0) {
+            acceptResponseId(control.responseId)
+          }
+          const turnStartTs = typeof control.turnStartTs === 'number' && Number.isFinite(control.turnStartTs)
+            ? control.turnStartTs
+            : undefined
+          const firstPcmTs = typeof control.firstPcmTs === 'number' && Number.isFinite(control.firstPcmTs)
+            ? control.firstPcmTs
+            : undefined
+          pendingTrace = {
+            callId: typeof control.callId === 'string' && control.callId.length > 0
+              ? control.callId
+              : (options.callId ?? 'unknown'),
+            turn: control.turn,
+            mode: typeof control.mode === 'string' && control.mode.length > 0 ? control.mode : 'unknown',
+            ...pickDefined({ turnStartTs, firstPcmTs }),
+            scheduledLogged: false,
+            startLogged: false,
+            audibleLogged: false,
+          }
+        }
+      }
+    }
     const onMessage = (event: MessageEvent): void => {
       if (isDisposed() || socket !== nextSocket) return
       if (typeof event.data === 'string') {
         try {
-          const control = JSON.parse(event.data) as {
-            type?: unknown
-            acceptNewAudioImmediately?: unknown
-            responseId?: unknown
-            callId?: unknown
-            turn?: unknown
-            mode?: unknown
-            turnStartTs?: unknown
-            firstPcmTs?: unknown
-          }
+          const parsed: unknown = JSON.parse(event.data)
           // Only the server's ordered, generation-filtered stream can make this guarantee.
-          if (control.type === 'clear-audio') {
-            clearPlayback(control.acceptNewAudioImmediately === true)
-          } else if (control.type === 'playback-response' && typeof control.responseId === 'string' && control.responseId.length > 0) {
-            acceptResponseId(control.responseId)
-          } else if (control.type === 'speech-finished' && typeof control.responseId === 'string' && control.responseId.length > 0) {
-            const finishedId = control.responseId
-            rememberSpeechFinished(finishedId)
-            if (inboundResponseId === undefined) {
-              for (const seg of queuedSegments) {
-                if (seg.responseId === undefined) seg.responseId = finishedId
-              }
-              for (const seg of suspendedTail) {
-                if (seg.responseId === undefined) seg.responseId = finishedId
-              }
-            }
-            if (!hasPendingSegmentsFor(finishedId)) {
-              drainedNotified.delete(finishedId)
-              reportPlaybackDrained(finishedId)
-              if (scheduled.size === 0 && suspendedTail.length === 0) {
-                options.onPlaybackIdle?.(finishedId)
-              }
-            }
-          } else if (control.type === 'playback-trace' && typeof control.turn === 'number') {
-            if (typeof control.responseId === 'string' && control.responseId.length > 0) {
-              acceptResponseId(control.responseId)
-            }
-            const turnStartTs = typeof control.turnStartTs === 'number' && Number.isFinite(control.turnStartTs)
-              ? control.turnStartTs
-              : undefined
-            const firstPcmTs = typeof control.firstPcmTs === 'number' && Number.isFinite(control.firstPcmTs)
-              ? control.firstPcmTs
-              : undefined
-            pendingTrace = {
-              callId: typeof control.callId === 'string' && control.callId.length > 0
-                ? control.callId
-                : (options.callId ?? 'unknown'),
-              turn: control.turn,
-              mode: typeof control.mode === 'string' && control.mode.length > 0 ? control.mode : 'unknown',
-              ...(turnStartTs === undefined ? {} : { turnStartTs }),
-              ...(firstPcmTs === undefined ? {} : { firstPcmTs }),
-              scheduledLogged: false,
-              startLogged: false,
-              audibleLogged: false,
-            }
-          }
-        } catch {
+          if (isPlainRecord(parsed)) handleControlMessage(parsed)
+        } catch (error) {
           // Non-JSON text frames carry no control meaning.
+          if (!(error instanceof SyntaxError)) logAudioFallback('audio control frame handling skipped', error)
         }
         return
       }
@@ -897,15 +838,15 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       if (isDisposed() || socket !== nextSocket) {
         throw new LiveCallError('Live voice audio channel closed.', 'network')
       }
+      if (options.skydive) {
+        if (peerReturned) resetCapture()
+        nextSocket.send(JSON.stringify({ type: 'skydive-input', muted }))
+      }
     } catch (error) {
       detach()
       if (detachSocketListeners === detach) detachSocketListeners = undefined
       if (socket === nextSocket) socket = undefined
-      try {
-        nextSocket.close()
-      } catch {
-        // Pending socket may already be closed.
-      }
+      closeSocketQuietly(nextSocket, 'pending socket close after open failure skipped')
       throw error
     }
     opened = true
@@ -913,19 +854,31 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
   }
 
   let micAccessError: Error | undefined
+  const recordSetupError = (error: unknown): never => {
+    if (error instanceof Error && error.name === 'MicrophoneAccessError') {
+      micAccessError = error
+    } else if (firstSetupError === undefined && !peerAbort.signal.aborted) {
+      firstSetupError = error instanceof Error ? error : new Error(String(error))
+    }
+    peerAbort.abort()
+    throw error
+  }
   try {
-    const micTask = captureMicrophone(peerAbort.signal).then((stream) => {
+    const micTask = (options.preparedCapture !== undefined
+      ? options.preparedCapture.consumeStream().then(stream => stream ?? captureMicrophone(peerAbort.signal))
+      : captureMicrophone(peerAbort.signal)
+    ).then((stream) => {
       if (isDisposed() || peerAbort.signal.aborted) {
-        stream.getTracks().forEach((track) => { track.stop() })
+        stopMediaStream(stream)
         throw new Error('Live voice start was cancelled')
       }
       const track = stream.getAudioTracks().at(0)
       if (track === undefined) {
-        stream.getTracks().forEach((item) => { item.stop() })
+        stopMediaStream(stream)
         throw new Error('Microphone track is missing')
       }
       if (track.readyState === 'ended') {
-        stream.getTracks().forEach((item) => { item.stop() })
+        stopMediaStream(stream)
         throw new LiveCallError('Microphone track ended.', 'media')
       }
       localStream = stream
@@ -937,15 +890,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
         listenable.addEventListener('mute', onTrackMute)
         listenable.addEventListener('unmute', onTrackUnmute)
       }
-    }).catch((error: unknown) => {
-      if (error instanceof Error && error.name === 'MicrophoneAccessError') {
-        micAccessError = error
-      } else if (firstSetupError === undefined && !peerAbort.signal.aborted) {
-        firstSetupError = error instanceof Error ? error : new Error(String(error))
-      }
-      peerAbort.abort()
-      throw error
-    })
+    }).catch(recordSetupError)
 
     const captureGraphTask = (async (): Promise<void> => {
       // 零增益汇点只负责让采集图保持运行；不会把麦克风回放给扬声器。
@@ -953,35 +898,27 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       sinkNode.gain.value = 0
       sinkNode.connect(context.destination)
       try {
-        const workletPromise = createWorkletCapture(context, handleInputFrame)
+        const workletPrepared = options.preparedCapture !== undefined
+          && await raceWithAbort(options.preparedCapture.workletReady, peerAbort.signal)
+        const workletPromise = createWorkletCapture(context, handleInputFrame, workletPrepared, (epoch) => {
+          if (epoch === captureEpoch) readyEpoch = epoch
+        })
         void workletPromise.then((lateWorklet) => {
           if (peerAbort.signal.aborted || isDisposed()) {
-            lateWorklet.port.onmessage = null
-            lateWorklet.port.close()
+            detachWorkletPort(lateWorklet.port, 'late worklet port close skipped')
             lateWorklet.disconnect()
           }
-        }, () => {})
-        const worklet = await raceWithAbort(workletPromise, peerAbort.signal)
-        captureNode = worklet
+        }, (error: unknown) => {
+          logAudioFallback('late worklet capture aborted', error)
+        })
+        captureNode = await raceWithAbort(workletPromise, peerAbort.signal)
       } catch (error) {
         if (peerAbort.signal.aborted || isDisposed()) throw error
-        processor = createScriptProcessorCapture(context, handleInputFrame)
+        processor = createScriptProcessorCapture(context, handleInputFrame, () => captureEpoch)
       }
-    })().catch((error: unknown) => {
-      if (firstSetupError === undefined && !peerAbort.signal.aborted) {
-        firstSetupError = error instanceof Error ? error : new Error(String(error))
-      }
-      peerAbort.abort()
-      throw error
-    })
+    })().catch(recordSetupError)
 
-    const socketTask = openAudioSocket(peerAbort.signal).catch((error: unknown) => {
-      if (firstSetupError === undefined && !peerAbort.signal.aborted) {
-        firstSetupError = error instanceof Error ? error : new Error(String(error))
-      }
-      peerAbort.abort()
-      throw error
-    })
+    const socketTask = openAudioSocket(peerAbort.signal).catch(recordSetupError)
 
     const settled = await Promise.allSettled([micTask, captureGraphTask, socketTask])
     if (micAccessError !== undefined) throw micAccessError
@@ -1001,6 +938,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) {
       throw new LiveCallError('Live voice audio channel closed.', 'network')
     }
+    if (options.skydive) readyTrack.enabled = !muted
     sourceNode = context.createMediaStreamSource(readyStream)
     const activeCapture = captureNode ?? processor
     if (activeCapture === undefined || sinkNode === undefined) {
@@ -1009,7 +947,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
     sourceNode.connect(activeCapture)
     activeCapture.connect(sinkNode)
     peerReturned = true
-    options.signal?.removeEventListener('abort', onOuterAbort)
+    detachOuterAbort()
 
     return {
       localStream: readyStream,
@@ -1019,7 +957,19 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
         !closedByUs && context.state === 'running' && scheduled.size > 0 && context.currentTime > 0 && context.currentTime < nextStart,
       getOutputLatencyMs: () => Math.min(500, Math.round((contextOutputLatencySec(context) ?? 0) * 1000)),
       setMuted(value: boolean) {
+        const changed = muted !== value
         muted = value
+        if (options.skydive && changed) {
+          readyTrack.enabled = !value
+          resetCapture()
+          if (socket?.readyState === WebSocket.OPEN) {
+            try { socket.send(JSON.stringify({ type: 'skydive-input', muted })) }
+            catch (error) {
+              logAudioFallback('desktop microphone state delivery failed', error)
+              closeSocketQuietly(socket, 'desktop microphone state failed', 1000)
+            }
+          }
+        }
         if (value) {
           smoothedInput = 0
           lastInputLevelAt = 0
@@ -1031,6 +981,7 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
       close: dispose,
     }
   } catch (error) {
+    options.preparedCapture?.dispose()
     dispose()
     throw error
   }
@@ -1039,146 +990,36 @@ export async function createAliyunPeer(options: AliyunPeerOptions): Promise<Aliy
 async function createWorkletCapture(
   context: AudioContext,
   emit: (frame: ArrayBuffer) => void,
+  skipAddModule: boolean,
+  onReset: (epoch: number) => void,
 ): Promise<AudioWorkletNode> {
-  const { audioWorklet } = context as Partial<Pick<AudioContext, 'audioWorklet'>>
-  if (audioWorklet === undefined || typeof AudioWorkletNode === 'undefined') {
-    throw new Error('AudioWorklet is unavailable')
-  }
-  const url = URL.createObjectURL(new Blob([CAPTURE_WORKLET_SOURCE], { type: 'text/javascript' }))
-  try {
-    await audioWorklet.addModule(url)
-  } finally {
-    URL.revokeObjectURL(url)
-  }
-  const node = new AudioWorkletNode(context, CAPTURE_PROCESSOR, {
-    numberOfInputs: 1,
-    numberOfOutputs: 1,
-    outputChannelCount: [1],
-    channelCount: 1,
-    channelCountMode: 'explicit',
-  })
-  node.port.onmessage = (event: MessageEvent) => {
+  if (!skipAddModule) await addWorkletModule(context, CAPTURE_WORKLET_SOURCE)
+  return createMonoWorkletNode(context, CAPTURE_PROCESSOR, (event: MessageEvent) => {
     if (event.data instanceof ArrayBuffer) emit(event.data)
-  }
-  return node
+    else if (typeof event.data === 'number') onReset(event.data)
+  })
 }
 
-/* oxlint-disable typescript/no-deprecated */
+/* oxlint-disable typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
 function createScriptProcessorCapture(
   context: AudioContext,
   emit: (frame: ArrayBuffer) => void,
+  getEpoch: () => number,
 ): ScriptProcessorNode {
   const node = context.createScriptProcessor(4096, 1, 1)
-  const resampler = new CaptureResampler(context.sampleRate, emit)
+  let resampler = new Pcm16CaptureResampler(context.sampleRate, emit)
+  let epoch = getEpoch()
   node.onaudioprocess = (event) => {
+    if (epoch !== getEpoch()) {
+      epoch = getEpoch()
+      resampler = new Pcm16CaptureResampler(context.sampleRate, emit)
+      return
+    }
     resampler.push(event.inputBuffer.getChannelData(0))
   }
   return node
 }
 /* oxlint-enable typescript/no-deprecated */
-
-function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(new Error('Live voice start was cancelled'))
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(new Error('Live voice start was cancelled'))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error instanceof Error ? error : new Error(String(error)))
-      },
-    )
-  })
-}
-
-/** AudioWorklet 不可用时使用相同的采样窗口和分帧。 */
-class CaptureResampler {
-  private frame = new Int16Array(INPUT_FRAME_SAMPLES)
-  private offset = 0
-  private weight = 0
-  private sum = 0
-  private previous: number | undefined
-
-  constructor(
-    private readonly inputRate: number,
-    private readonly emit: (frame: ArrayBuffer) => void,
-  ) {}
-
-  push(samples: Float32Array): void {
-    for (let index = 0; index < samples.length; index += 1) {
-      const sample = samples[index] ?? 0
-      const previous = this.previous ?? sample
-      let remaining = ALIYUN_INPUT_SAMPLE_RATE
-      // Weight the exact source intervals for anti-aliasing when reducing the rate.
-      // When increasing it, interpolate within each source interval.
-      while (remaining > 0) {
-        const weight = Math.min(remaining, this.inputRate - this.weight)
-        const value = this.inputRate < ALIYUN_INPUT_SAMPLE_RATE
-          ? previous + (sample - previous) * (1 - (remaining - weight / 2) / ALIYUN_INPUT_SAMPLE_RATE)
-          : sample
-        this.sum += value * weight
-        this.weight += weight
-        remaining -= weight
-        if (this.weight < this.inputRate) continue
-        const clamped = Math.min(1, Math.max(-1, this.sum / this.inputRate))
-        this.frame[this.offset] = Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff)
-        this.offset += 1
-        this.weight = 0
-        this.sum = 0
-        if (this.offset < this.frame.length) continue
-        this.emit(this.frame.buffer)
-        this.frame = new Int16Array(INPUT_FRAME_SAMPLES)
-        this.offset = 0
-      }
-      this.previous = sample
-    }
-  }
-}
-
-function waitForSocketOpen(socket: WebSocket, signal?: AbortSignal): Promise<void> {
-  if (socket.readyState === WebSocket.OPEN) return Promise.resolve()
-  if (socket.readyState === WebSocket.CLOSED) {
-    return Promise.reject(new LiveCallError('Live voice audio channel closed.', 'network'))
-  }
-  return new Promise((resolve, reject) => {
-    const finish = (error?: Error): void => {
-      window.clearTimeout(timer)
-      socket.removeEventListener('open', onOpen)
-      socket.removeEventListener('error', onError)
-      socket.removeEventListener('close', onClose)
-      signal?.removeEventListener('abort', onAbort)
-      if (error) reject(error)
-      else resolve()
-    }
-    const timer = window.setTimeout(() => {
-      finish(new LiveCallError('Live voice audio connection timed out.', 'network'))
-    }, SOCKET_OPEN_TIMEOUT_MS)
-    const onOpen = (): void => { finish() }
-    const onError = (): void => { finish(new LiveCallError('Live voice audio connection failed.', 'network')) }
-    const onClose = (): void => {
-      finish(new LiveCallError('Live voice audio channel closed.', 'network'))
-    }
-    const onAbort = (): void => { finish(new Error('Live voice start was cancelled')) }
-    socket.addEventListener('open', onOpen)
-    socket.addEventListener('error', onError)
-    socket.addEventListener('close', onClose)
-    if (signal?.aborted) {
-      onAbort()
-      return
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new Error('Live voice start was cancelled')
-}
 
 function recordPlaybackTrace(
   audioCtx: AudioContext,
@@ -1204,7 +1045,7 @@ function recordPlaybackTrace(
       callId: trace.callId,
       turn: trace.turn,
       audioState: audioCtx.state,
-      ...(trace.scheduledAtTs === undefined ? {} : { scheduledAtTs: trace.scheduledAtTs }),
+      ...pickDefined({ scheduledAtTs: trace.scheduledAtTs }),
       startedAtTs: startedAt,
     })
   }
@@ -1212,36 +1053,22 @@ function recordPlaybackTrace(
   const audibleStart = trace.audioStartCtx ?? traceSeg.start
   const reachedAudibleTime = now >= audibleStart + latencySec - 0.005
   if (!trace.startLogged || trace.audibleLogged || !reachedAudibleTime) return
-  const latencyMeta = formatLatencyMeta(audioCtx)
-  if (analyserRms !== undefined) {
-    if (analyserRms <= 0.0005) return
-    const audibleAt = Date.now()
-    trace.audibleLogged = true
-    const traceCall = shortTraceCallId(trace.callId)
-    const elapsedMeta = formatElapsedParts(trace, audibleAt).join(' ')
-    console.info(
-      `[avenlo-voice] trace call=${traceCall} turn=${trace.turn} mode=${trace.mode} `
-      + `stage=client_audible ts=${audibleAt} ${elapsedMeta} basis=analyser ${latencyMeta} `
-      + `analyserRms=${analyserRms.toFixed(4)} audioState=${audioCtx.state}`,
-    )
-    return
-  }
-  if (traceSeg.rms > 0.0005) {
-    const audibleAt = Date.now()
-    trace.audibleLogged = true
-    const traceCall = shortTraceCallId(trace.callId)
-    const elapsedMeta = formatElapsedParts(trace, audibleAt).join(' ')
-    console.info(
-      `[avenlo-voice] trace call=${traceCall} turn=${trace.turn} mode=${trace.mode} `
-      + `stage=client_audible ts=${audibleAt} ${elapsedMeta} basis=audio_clock missing=analyser `
-      + `${latencyMeta} audioState=${audioCtx.state}`,
-    )
-  }
+  const basisDetail = analyserRms !== undefined
+    ? (analyserRms > 0.0005 ? `basis=analyser ${formatLatencyMeta(audioCtx)} analyserRms=${analyserRms.toFixed(4)}` : undefined)
+    : (traceSeg.rms > 0.0005 ? `basis=audio_clock missing=analyser ${formatLatencyMeta(audioCtx)}` : undefined)
+  if (basisDetail === undefined) return
+  const audibleAt = Date.now()
+  trace.audibleLogged = true
+  const traceCall = shortTraceCallId(trace.callId)
+  const elapsedMeta = formatElapsedParts(trace, audibleAt).join(' ')
+  console.info(
+    `[avenlo-voice] trace call=${traceCall} turn=${trace.turn} mode=${trace.mode} `
+    + `stage=client_audible ts=${audibleAt} ${elapsedMeta} ${basisDetail} audioState=${audioCtx.state}`,
+  )
 }
 
 function contextOutputLatencySec(context: AudioContext): number | undefined {
-  const candidate: { readonly state: AudioContextState; readonly outputLatency?: unknown } = context
-  const value = candidate.outputLatency
+  const value: unknown = Reflect.get(context, 'outputLatency')
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
@@ -1260,10 +1087,4 @@ function formatElapsedParts(trace: PlaybackTraceState, nowTs: number): string[] 
     ? 'missing=first_pcm_ts'
     : `sinceFirstPcmMs=${Math.max(0, Math.round(nowTs - trace.firstPcmTs))}`
   return [sinceTurn, sinceFirstPcm]
-}
-
-function shortTraceCallId(value: string | undefined): string {
-  if (value === undefined) return 'unknown'
-  const cleaned = value.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 12)
-  return cleaned.length > 0 ? cleaned : 'unknown'
 }

@@ -4,7 +4,7 @@
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { prepareExplainWidgetMeta } from './sanitize.ts'
 import { DEFAULT_MAX_WIDGET_BYTES, EXPLAIN_TOOL_NAME } from './types.ts'
 import type { ExplainWidgetMeta } from './types.ts'
@@ -40,6 +40,7 @@ export function registerExplainTools(
       title: {
         type: 'string',
         required: true,
+        examples: ['TCP 拥塞控制交互推演'],
         description: '讲解微件卡片标题（简明扼要）。',
       },
       summary: {
@@ -49,12 +50,13 @@ export function registerExplainTools(
       html: {
         type: 'string',
         required: true,
-        description: '自包含离线内联 HTML 片段（可含内联 <style>/<svg>/<canvas>/<script>，<= 128 KiB，遵循顶层主题与布局约束）。',
+        description: '自包含离线内联 HTML 片段（可含内联 <style>/<svg>/<canvas>/<script>，<= 128 KiB；沙箱禁用 SMIL <animate>、<foreignObject>、外部 <a href="https://"> 与外链资源）。',
       },
       preferredHeight: {
-        type: 'integer',
+        type: 'number',
         default: 480,
-        description: '可选初始高度（120–960px，默认 480；宿主自动撑高至 960px，复杂视图建议省略或 480–680）。',
+        examples: [480, 600],
+        description: '可选初始高度（120–960px，默认 480，自动取整；宿主自动撑高至 960px，复杂视图建议省略或 480–680）。',
       },
     },
     output: {
@@ -94,12 +96,30 @@ export function registerExplainTools(
         }
         AbortSignal.any([lifetime, exec.signal]).throwIfAborted()
 
+        const raw: Record<string, unknown> = { ...args }
+        const allowedKeys = new Set(['title', 'summary', 'html', 'preferredHeight', 'preferred_height'])
+        const unknownKeys = Object.keys(raw).filter(key => raw[key] !== undefined && !allowedKeys.has(key))
+        if (unknownKeys.length > 0) {
+          throw new ToolArgsError([`explain: 不支持的参数字段 ${unknownKeys.join(', ')}`])
+        }
+        const hasAlias = Object.hasOwn(raw, 'preferred_height') && raw['preferred_height'] !== undefined
+        if (args.preferredHeight !== undefined && hasAlias) {
+          throw new ToolArgsError(['explain: 请勿同时传入 preferredHeight 与别名 preferred_height'])
+        }
+        let preferredHeight = 480
+        const rawHeight: unknown = args.preferredHeight !== undefined ? args.preferredHeight : raw['preferred_height']
+        if (rawHeight !== undefined) {
+          if (typeof rawHeight !== 'number' || !Number.isFinite(rawHeight)) {
+            throw new ToolArgsError(['explain: preferredHeight 必须为有限数字（120–960px）。'])
+          }
+          preferredHeight = Math.round(rawHeight)
+        }
         resolve(prepareExplainWidgetMeta(
           {
             title: args.title,
             ...(args.summary === undefined ? {} : { summary: args.summary }),
             html: args.html,
-            preferredHeight: args.preferredHeight ?? 480,
+            preferredHeight,
           },
           maxWidgetBytes,
         ))

@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { LiquidGlassSurface } from '../src/client/LiquidGlassSurface.tsx'
 import { PersonalTodos } from '../src/client/PersonalTodos.tsx'
 import { zh } from '../src/client/locales.ts'
 
 const t = (key: keyof typeof zh) => zh[key]
 
-describe('PersonalTodos interval stability and solid memory popover', () => {
+describe('PersonalTodos interval stability', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
@@ -44,29 +43,5 @@ describe('PersonalTodos interval stability and solid memory popover', () => {
     const pollIndex = setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 5000)
     view.unmount()
     expect(clearIntervalSpy).toHaveBeenCalledWith(setIntervalSpy.mock.results[pollIndex]?.value)
-  })
-
-  it('keeps the dialog ref and footer without allocating a refraction map', () => {
-    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
-    const panelRef = { current: null as HTMLElement | null }
-    const view = render(
-      <LiquidGlassSurface panelRef={panelRef} role="dialog" aria-label="Memory" tabIndex={-1}
-        position="fixed" cornerRadius={18} bezelPx={28} footer={<button type="button">Open</button>}>
-        <input aria-label="Search" />
-      </LiquidGlassSurface>,
-    )
-    const dialog = screen.getByRole('dialog', { name: 'Memory' })
-    expect(panelRef.current).toBe(dialog)
-    dialog.focus()
-    expect(document.activeElement).toBe(dialog)
-    const input = screen.getByRole('textbox')
-    expect(input.parentElement?.contains(screen.getByRole('button', { name: 'Open' }))).toBe(false)
-    input.focus()
-    fireEvent.pointerMove(dialog, { clientX: 20, clientY: 30 })
-    expect(document.activeElement).toBe(input)
-    expect(dialog.querySelector('filter')).toBeNull()
-    expect(context).not.toHaveBeenCalled()
-    view.unmount()
-    expect(panelRef.current).toBeNull()
   })
 })

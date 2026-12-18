@@ -53,6 +53,7 @@ function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, ru
           {day.date} · {day.items.length} {t('lifeSegments')}
           {current && <span className={css.currentLabel}>{t('lifeNowAt').replace('{activity}', () => current.activity)}</span>}
         </p>
+        {day.hint.trim().length > 0 && <p className={css.planHint}>{day.hint.trim()}</p>}
       </div>
       <ol className={css.planTimeline}>{day.items.map((item, index) => (
         // biome-ignore lint/suspicious/noArrayIndexKey: read-only timeline segments are ordered positionally.
@@ -160,18 +161,38 @@ export function SchedulePane({
     text: block.text,
   }))
   const blockRows = blockDraft?.rows ?? toBlockRows(schedule.blocks)
-  const parsedRows = blockRows.map((row) => {
+  const parsedRows = blockRows.map((row, index) => {
     const start = parseScheduleHour(row.startText, false)
     const end = parseScheduleHour(row.endText, true)
-    const validRange = start !== null && end !== null && start < end
-    return { row, start, end, validRange }
+    const validTimeRange = start !== null && end !== null && start < end
+    const validText = row.text.trim().length > 0 && Array.from(row.text).length <= 200
+    return { index, row, start, end, validTimeRange, validText }
   })
-  const validBlocks: Blocks = parsedRows
-    .filter((item): item is { row: BlockRowDraft; start: number; end: number; validRange: true } => item.validRange)
+  type ValidTimeEntry = {
+    index: number
+    row: BlockRowDraft
+    start: number
+    end: number
+    validTimeRange: true
+    validText: boolean
+  }
+  const validTimeEntries = parsedRows.filter((item): item is ValidTimeEntry => item.validTimeRange)
+  const scheduledRanges: Blocks = validTimeEntries.map(item => ({ start: item.start, end: item.end, text: item.row.text }))
+  const validBlocks: Blocks = validTimeEntries
+    .filter(item => item.validText)
     .map(item => ({ start: item.start, end: item.end, text: item.row.text }))
-  const sortedValidBlocks = [...validBlocks].sort((a, b) => a.start - b.start || a.end - b.end)
-  const hasOverlap = sortedValidBlocks.some((block, index) => index > 0 && (sortedValidBlocks[index - 1]?.end ?? 0) > block.start)
-  const invalidBlocks = parsedRows.some(item => !item.validRange) || hasOverlap
+  const sortedTimeEntries = [...validTimeEntries].sort((a, b) => a.start - b.start || a.end - b.end)
+  const overlappingRows = new Set<number>()
+  for (let i = 1; i < sortedTimeEntries.length; i += 1) {
+    const prev = sortedTimeEntries[i - 1], curr = sortedTimeEntries[i]
+    if (prev !== undefined && curr !== undefined && prev.end > curr.start) {
+      overlappingRows.add(prev.index)
+      overlappingRows.add(curr.index)
+    }
+  }
+  const hasOverlap = overlappingRows.size > 0
+  const invalidTimeBlocks = parsedRows.some(item => !item.validTimeRange) || hasOverlap
+  const hasIncompleteText = parsedRows.some(item => !item.validText)
   const editBlockRows = (edit: (list: BlockRowDraft[]) => BlockRowDraft[]) => {
     setBlockDraft(draft => ({
       previous: draft?.previous ?? schedule.blocks,
@@ -252,7 +273,7 @@ export function SchedulePane({
             className={css.compactAction}
             disabled={disabled}
             onClick={() => {
-              const nextSlot = nextFreeScheduleSlot(validBlocks, schedule.wakeHour)
+              const nextSlot = nextFreeScheduleSlot(scheduledRanges, schedule.wakeHour)
               editBlockRows(list => [...list, {
                 startText: formatScheduleHour(nextSlot.start),
                 endText: formatScheduleHour(nextSlot.end),
@@ -273,62 +294,66 @@ export function SchedulePane({
               <span />
             </div>
             {/* biome-ignore lint/suspicious/noArrayIndexKey: schedule draft blocks are indexed positionally during editing. */}
-            {parsedRows.map(({ row, validRange }, index) => (
-              <div className={css.blockRow} key={index} data-invalid={!validRange ? 'true' : undefined}>
-                <Input
-                  className={`${homeCss.homeInput ?? ''} ${homeCss.numberInput ?? ''} ${css.blockTimeInput ?? ''}`}
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={5}
-                  placeholder={formatScheduleHour(8)}
-                  aria-label={`${t('lifePlanStart')} ${index + 1}`}
-                  aria-invalid={!validRange || undefined}
-                  value={row.startText}
-                  disabled={disabled}
-                  onChange={(event) => { patchBlockRow(index, { startText: event.currentTarget.value }) }}
-                />
-                <Input
-                  className={`${homeCss.homeInput ?? ''} ${homeCss.numberInput ?? ''} ${css.blockTimeInput ?? ''}`}
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={5}
-                  placeholder={formatScheduleHour(9)}
-                  aria-label={`${t('lifePlanEnd')} ${index + 1}`}
-                  aria-invalid={!validRange || undefined}
-                  value={row.endText}
-                  disabled={disabled}
-                  onChange={(event) => { patchBlockRow(index, { endText: event.currentTarget.value }) }}
-                />
-                <Input
-                  className={`${homeCss.homeInput ?? ''} ${css.blockActivityInput ?? ''}`}
-                  type="text"
-                  maxLength={200}
-                  placeholder={t('lifePlanActivity')}
-                  aria-label={`${t('lifePlanActivity')} ${index + 1}`}
-                  value={row.text}
-                  disabled={disabled}
-                  onChange={(event) => { patchBlockRow(index, { text: event.currentTarget.value }) }}
-                />
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={`${css.compactAction} ${css.dangerAction}`}
-                  disabled={disabled}
-                  onClick={() => { editBlockRows(list => list.filter((_, current) => current !== index)) }}
-                >
-                  {t('lifeRemove')}
-                </Button>
-              </div>
-            ))}
+            {parsedRows.map(({ row, validTimeRange, validText }, index) => {
+              const rowInvalid = !validTimeRange || overlappingRows.has(index)
+              return (
+                <div className={css.blockRow} key={index} data-invalid={rowInvalid ? 'true' : undefined}>
+                  <Input
+                    className={`${homeCss.homeInput ?? ''} ${homeCss.numberInput ?? ''} ${css.blockTimeInput ?? ''}`}
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={5}
+                    placeholder={formatScheduleHour(8)}
+                    aria-label={`${t('lifePlanStart')} ${index + 1}`}
+                    aria-invalid={rowInvalid || undefined}
+                    value={row.startText}
+                    disabled={disabled}
+                    onChange={(event) => { patchBlockRow(index, { startText: event.currentTarget.value }) }}
+                  />
+                  <Input
+                    className={`${homeCss.homeInput ?? ''} ${homeCss.numberInput ?? ''} ${css.blockTimeInput ?? ''}`}
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={5}
+                    placeholder={formatScheduleHour(9)}
+                    aria-label={`${t('lifePlanEnd')} ${index + 1}`}
+                    aria-invalid={rowInvalid || undefined}
+                    value={row.endText}
+                    disabled={disabled}
+                    onChange={(event) => { patchBlockRow(index, { endText: event.currentTarget.value }) }}
+                  />
+                  <Input
+                    className={`${homeCss.homeInput ?? ''} ${css.blockActivityInput ?? ''}`}
+                    type="text"
+                    maxLength={200}
+                    placeholder={t('lifePlanActivity')}
+                    aria-label={`${t('lifePlanActivity')} ${index + 1}`}
+                    aria-invalid={(row.text.length > 0 && !validText) || undefined}
+                    value={row.text}
+                    disabled={disabled}
+                    onChange={(event) => { patchBlockRow(index, { text: event.currentTarget.value }) }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className={`${css.compactAction} ${css.dangerAction}`}
+                    disabled={disabled}
+                    onClick={() => { editBlockRows(list => list.filter((_, current) => current !== index)) }}
+                  >
+                    {t('lifeRemove')}
+                  </Button>
+                </div>
+              )
+            })}
           </div>
         )}
-        {invalidBlocks && <p role="alert" className={css.alertText}>{t('lifeInvalidScheduleBlock')}</p>}
+        {invalidTimeBlocks && <p role="alert" className={css.alertText}>{t('lifeInvalidScheduleBlock')}</p>}
       </div>
       <div className={css.footerRow}>
         <Button
           variant="primary"
-          disabled={disabled || invalidBlocks || (Object.keys(scheduleDraft).length === 0 && blockDraft === null)}
-          title={invalidBlocks ? t('lifeInvalidScheduleBlock') : (Object.keys(scheduleDraft).length === 0 && blockDraft === null) ? t('lifeScheduleModifyToSaveHint') : undefined}
+          disabled={disabled || invalidTimeBlocks || hasIncompleteText || (Object.keys(scheduleDraft).length === 0 && blockDraft === null)}
+          title={invalidTimeBlocks ? t('lifeInvalidScheduleBlock') : (Object.keys(scheduleDraft).length === 0 && blockDraft === null) ? t('lifeScheduleModifyToSaveHint') : undefined}
           onClick={() => {
             run(signal => onLife({
               kind: 'schedule', wakeHour: schedule.wakeHour, sleepHour: schedule.sleepHour, note: schedule.note,
@@ -381,7 +406,15 @@ export function SchedulePane({
         <div className={css.editorActions}>
           <Button variant="outline" disabled={disabled} onClick={() => { setPlan({ ...plan, items: [...plan.items, { start: '', end: '', activity: '', location: '', detail: '', with: '' }] }) }}>{t('lifeAddSegment')}</Button>
           <Button variant="primary" disabled={disabled || !plan.date || plan.items.length === 0 || plan.items.some(item => !validPlanItem(item))}
-            onClick={() => { run(signal => onLife({ kind: 'dayplan', expected: plan.expected, date: plan.date, title: plan.title.trim(), mood: plan.mood, items: plan.items }, signal), false, () => { setPlan(null) }) }}>{t('lifeSavePlan')}</Button>
+            onClick={() => {
+              const clearStaleHint = plan.expected !== null
+                && plan.expected.hint.trim().length > 0
+                && plan.expected.source !== 'owner-ui'
+              run(signal => onLife({
+                kind: 'dayplan', expected: plan.expected, date: plan.date, title: plan.title.trim(), mood: plan.mood, items: plan.items,
+                ...(clearStaleHint ? { hint: '' } : {}),
+              }, signal), false, () => { setPlan(null) })
+            }}>{t('lifeSavePlan')}</Button>
           <Button variant="outline" disabled={disabled} onClick={() => { setPlan(null) }}>{t('lifeCancel')}</Button>
         </div>
       </div>}

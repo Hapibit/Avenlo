@@ -20,6 +20,7 @@ import {
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
+import { getOptionalService, isRecord, lruSet, pickDefined } from './shared.ts'
 
 /** Cordis plugin name for main-session adaptive reasoning-effort routing. */
 export const name = 'avenlo-adaptive-routing'
@@ -75,6 +76,8 @@ export interface StepComplexityInput {
   readonly consecutiveGuiErrors?: number
   /** Explicit escalation signal overriding GUI step-count exemption. */
   readonly guiEscalated?: boolean
+  /** Live consecutive `invalid_args`/`malformed_json`/`unknown_tool` streak from tool telemetry. */
+  readonly toolCallFailureStreak?: number
 }
 
 /** Result of deterministic step-complexity classification. */
@@ -128,49 +131,27 @@ export const Config: z<Config, ResolvedAdaptiveRoutingConfig> = z.object({
 })
 
 const LIGHTWEIGHT_TOOLS: ReadonlySet<string> = new Set([
-  'read',
-  'glob',
-  'grep',
-  'ls',
-  'list_dir',
-  'read_image',
-  'avenlo_tools_search',
-  'avenlo_memory_search',
-  'avenlo_memory_recent',
-  'avenlo_kb_search',
-  'avenlo_kb_outline',
-  'avenlo_kb_read',
-  'avenlo_graph_read',
-  'todo_write',
-  'avenlo_pet_action',
-  'avenlo_pet_status',
-  'avenlo_companion_status',
-  'list_agents',
-  'job_list',
-  'job_output',
-  'web_search',
+  'read', 'glob', 'grep', 'ls', 'list_dir', 'read_image',
+  'avenlo_tools_search', 'avenlo_memory_search', 'avenlo_memory_index', 'avenlo_recent_note',
+  'avenlo_kb_search', 'avenlo_kb_outline', 'avenlo_kb_read', 'avenlo_graph_read',
+  'todo_write', 'avenlo_pet_action', 'avenlo_pet_get', 'avenlo_pet_catalog',
+  'avenlo_companion_get', 'avenlo_explain_widget', 'list_agents', 'job_list', 'job_output', 'web_search',
 ])
 
 const HEAVY_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
-  'subagent',
-  'subagent_fork',
-  'workflow',
-  'workflow_run',
-  'tool_workflow',
-  'avenlo_readonly_ptc',
-  'avenlo_observe_ptc',
+  'subagent', 'subagent_fork', 'workflow', 'workflow_run', 'tool_workflow', 'avenlo_readonly_ptc', 'avenlo_observe_ptc',
 ])
 
 const MINIMAL_EXTRA_LIGHT_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash'])
 const CORDIS_INSPECT_TOOLS: ReadonlySet<string> = new Set(['cordis_inspect_list', 'cordis_inspect_query'])
 const CORDIS_PATH_HINT_RE = /(?:cordis|patch\.yml)/iu
 const GUI_AUTOMATION_TOOL_PREFIXES: readonly string[] = [
-  'avenlo_observe_',
-  'avenlo_browser_',
-  'avenlo_cua_',
-  'browser_',
-  'cua_',
+  'avenlo_observe_', 'avenlo_browser_', 'avenlo_cua_', 'browser_', 'cua_',
 ]
+const INTERNAL_INJECTED_MESSAGE_SOURCES: ReadonlySet<string> = new Set([
+  'runtime-context', 'repeat-tool-reminder', 'memory-recall', 'avenlo-memory',
+  'time-context', 'tmux-context', 'agent-instructions', 'session-reference',
+])
 
 /**
  * Determine whether `toolName` is a routine GUI automation/observation tool whose healthy
@@ -267,38 +248,16 @@ const FILE_OR_SYMBOL_PATH_RE = new RegExp(
 type NormalizedAgentPreset = 'standard' | 'minimal' | 'super-agent' | 'ptc' | 'cordis'
 
 function normalizeAgentPreset(preset: string | undefined): NormalizedAgentPreset {
-  const trimmed = preset?.trim()
-  if (
-    trimmed === 'minimal'
-    || trimmed === 'super-agent'
-    || trimmed === 'ptc'
-    || trimmed === 'cordis'
-  ) {
-    return trimmed
-  }
-  return 'standard'
+  const t = preset?.trim()
+  return t === 'minimal' || t === 'super-agent' || t === 'ptc' || t === 'cordis' ? t : 'standard'
 }
 
-function isLightweightToolName(toolName: string): boolean {
-  return LIGHTWEIGHT_TOOLS.has(toolName)
-}
-
-function isMinimalLightToolName(toolName: string): boolean {
-  return LIGHTWEIGHT_TOOLS.has(toolName) || MINIMAL_EXTRA_LIGHT_TOOLS.has(toolName)
-}
-
-function isPtcLightToolName(toolName: string): boolean {
-  return LIGHTWEIGHT_TOOLS.has(toolName) || toolName === 'run_code'
-}
-
-function isCordisInspectToolName(toolName: string): boolean {
-  return CORDIS_INSPECT_TOOLS.has(toolName)
-}
-
-function isHeavyOrchestrationTool(toolName: string): boolean {
-  if (HEAVY_ORCHESTRATION_TOOLS.has(toolName)) return true
-  return toolName.startsWith('workflow_') || toolName.startsWith('goal_')
-}
+const isLightweightToolName = (n: string): boolean => LIGHTWEIGHT_TOOLS.has(n)
+const isMinimalLightToolName = (n: string): boolean => LIGHTWEIGHT_TOOLS.has(n) || MINIMAL_EXTRA_LIGHT_TOOLS.has(n)
+const isPtcLightToolName = (n: string): boolean => LIGHTWEIGHT_TOOLS.has(n) || n === 'run_code'
+const isCordisInspectToolName = (n: string): boolean => CORDIS_INSPECT_TOOLS.has(n)
+const isHeavyOrchestrationTool = (n: string): boolean =>
+  HEAVY_ORCHESTRATION_TOOLS.has(n) || n.startsWith('workflow_') || n.startsWith('goal_')
 
 function classifyInitialUserPromptTier(trimmed: string): StepComplexityTier {
   const hasHighValuePlain = HIGH_STAKES_DECISION_OR_CRITIQUE_RE.test(trimmed)
@@ -314,6 +273,20 @@ function classifyInitialUserPromptTier(trimmed: string): StepComplexityTier {
   return 'medium'
 }
 
+const PRESET_LIMITS: Record<NormalizedAgentPreset, {
+  readonly writeMax: number
+  readonly stepMax: number
+  readonly writeEsc: number
+  readonly stepEsc: number
+  readonly denseMin: number
+}> = {
+  minimal: { writeMax: 3, stepMax: 7, writeEsc: 3, stepEsc: 8, denseMin: 1200 },
+  'super-agent': { writeMax: 1, stepMax: 3, writeEsc: 2, stepEsc: 4, denseMin: 600 },
+  standard: { writeMax: 2, stepMax: 5, writeEsc: 3, stepEsc: 6, denseMin: 600 },
+  ptc: { writeMax: 2, stepMax: 5, writeEsc: 3, stepEsc: 6, denseMin: 600 },
+  cordis: { writeMax: 2, stepMax: 5, writeEsc: 3, stepEsc: 6, denseMin: 600 },
+}
+
 /**
  * Deterministically classify a single agent step into `'light'`, `'medium'`, or `'heavy'`
  * with zero LLM calls (<0.2ms). Heavy signals are evaluated first so hard debugging,
@@ -326,7 +299,9 @@ function classifyInitialUserPromptTier(trimmed: string): StepComplexityTier {
  */
 export function classifyStepComplexity(input: StepComplexityInput): StepComplexityClassification {
   const preset = normalizeAgentPreset(input.agentPreset)
+  const limits = PRESET_LIMITS[preset]
   const trimmed = input.userText.trim()
+  const failureStreak = Math.max(0, input.toolCallFailureStreak ?? 0)
   const isInitialStep = input.step <= 1 && input.turnToolNames.length === 0
   const hasStackTrace = STACK_TRACE_OR_ERROR_RE.test(trimmed)
   const hasDeepArch = DEEP_ARCHITECTURE_KEYWORD_RE.test(trimmed)
@@ -339,247 +314,113 @@ export function classifyStepComplexity(input: StepComplexityInput): StepComplexi
     || input.turnToolNames.some(isHeavyOrchestrationTool)
 
   const consecutiveGuiErrors = input.consecutiveGuiErrors ?? (
-    input.lastStepHadError
-      && input.lastStepToolNames.length > 0
-      && input.lastStepToolNames.every(isGuiAutomationToolName)
+    input.lastStepHadError && input.lastStepToolNames.length > 0 && input.lastStepToolNames.every(isGuiAutomationToolName)
       ? input.turnErrorCount
       : 0
   )
   const guiEscalationTriggered = input.guiEscalated === true || consecutiveGuiErrors >= 2
   const guiCallsInTurn = input.turnToolNames.filter(isGuiAutomationToolName).length
   const rawHealthyGuiSteps = input.healthyGuiStepCount
-    ?? (!input.lastStepHadError && input.turnErrorCount === 0
-      ? Math.min(Math.max(0, input.step - 1), guiCallsInTurn)
-      : 0)
-  const healthyGuiSteps = guiEscalationTriggered
-    ? 0
-    : Math.min(Math.max(0, input.step - 1), Math.max(0, rawHealthyGuiSteps))
+    ?? (!input.lastStepHadError && input.turnErrorCount === 0 ? Math.min(Math.max(0, input.step - 1), guiCallsInTurn) : 0)
+  const healthyGuiSteps = guiEscalationTriggered ? 0 : Math.min(Math.max(0, input.step - 1), Math.max(0, rawHealthyGuiSteps))
   const isGuiTurn = guiCallsInTurn > 0 || input.lastStepToolNames.some(isGuiAutomationToolName)
   const searchSetupSteps = isGuiTurn && !guiEscalationTriggered && !input.lastStepHadError && input.turnErrorCount === 0
     ? input.turnToolNames.filter(toolName => toolName === 'avenlo_tools_search').length
     : 0
   const effectiveStep = Math.max(1, input.step - healthyGuiSteps - searchSetupSteps)
 
-  let escalateToMax: boolean
-  if (preset === 'minimal') {
-    escalateToMax = input.turnErrorCount >= 2
-      || input.distinctWriteTargets >= 3
-      || effectiveStep >= 8
-      || hasDeepArch
-  } else if (preset === 'super-agent') {
-    escalateToMax = input.turnErrorCount >= 2
-      || input.distinctWriteTargets >= 2
-      || effectiveStep >= 4
-      || hasDeepArch
-      || (hasAnyOrchestrationTool && input.step >= 3)
-      || (hasStackTrace && input.turnErrorCount >= 1)
-  } else {
-    escalateToMax = input.turnErrorCount >= 2
-      || input.distinctWriteTargets >= 3
-      || effectiveStep >= 6
-      || hasDeepArch
-      || (hasStackTrace && (input.turnErrorCount >= 1 || effectiveStep >= 4))
-  }
+  const escalateToMax = input.turnErrorCount >= 2
+    || failureStreak >= 3
+    || input.distinctWriteTargets >= limits.writeEsc
+    || effectiveStep >= limits.stepEsc
+    || hasDeepArch
+    || (preset === 'super-agent'
+      ? ((hasAnyOrchestrationTool && input.step >= 3) || (hasStackTrace && input.turnErrorCount >= 1))
+      : (preset !== 'minimal' && hasStackTrace && (input.turnErrorCount >= 1 || effectiveStep >= 4)))
 
-  if (input.turnErrorCount >= 2) {
-    return { tier: 'heavy', escalateToMax: true, reason: 'repeated-tool-errors' }
-  }
-  if (consecutiveGuiErrors >= 2) {
-    return { tier: 'heavy', escalateToMax: true, reason: 'consecutive-gui-errors' }
-  }
-  if (preset === 'super-agent' && input.turnErrorCount >= 1) {
-    return { tier: 'heavy', escalateToMax, reason: 'super-agent-tool-error' }
-  }
-  if (input.lastStepHadError) {
-    return {
-      tier: 'heavy',
-      escalateToMax,
-      reason: 'last-step-tool-error',
-    }
-  }
-  const writeTargetThreshold = preset === 'minimal' ? 3 : preset === 'super-agent' ? 1 : 2
-  if (input.distinctWriteTargets >= writeTargetThreshold) {
-    return {
-      tier: 'heavy',
-      escalateToMax,
-      reason: 'multi-file-edit',
-    }
-  }
-  const deepStepThreshold = preset === 'minimal' ? 7 : preset === 'super-agent' ? 3 : 5
-  if (effectiveStep >= deepStepThreshold) {
-    return {
-      tier: 'heavy',
-      escalateToMax,
-      reason: 'deep-multi-step',
-    }
-  }
-  if (hasStackTrace) {
-    return {
-      tier: 'heavy',
-      escalateToMax,
-      reason: 'stack-trace-or-error',
-    }
-  }
-  if (hasDeepArch) {
-    return { tier: 'heavy', escalateToMax: true, reason: 'deep-architecture-prompt' }
-  }
+  const heavy = (reason: string, max = escalateToMax): StepComplexityClassification => ({ tier: 'heavy', escalateToMax: max, reason })
+  const light = (reason: string): StepComplexityClassification => ({ tier: 'light', escalateToMax: false, reason })
+  const medium = (reason: string): StepComplexityClassification => ({ tier: 'medium', escalateToMax: false, reason })
+
+  if (input.turnErrorCount >= 2) return heavy('repeated-tool-errors', true)
+  if (failureStreak >= 2) return heavy('tool-call-failure-streak', escalateToMax)
+  if (consecutiveGuiErrors >= 2) return heavy('consecutive-gui-errors', true)
+  if (preset === 'super-agent' && input.turnErrorCount >= 1) return heavy('super-agent-tool-error')
+  if (input.lastStepHadError) return heavy('last-step-tool-error')
+  if (input.distinctWriteTargets >= limits.writeMax) return heavy('multi-file-edit')
+  if (effectiveStep >= limits.stepMax) return heavy('deep-multi-step')
+  if (hasStackTrace) return heavy('stack-trace-or-error')
+  if (hasDeepArch) return heavy('deep-architecture-prompt', true)
   if (input.planModeActive === true) {
-    return {
-      tier: 'heavy',
-      escalateToMax: preset === 'minimal' ? escalateToMax : (escalateToMax || input.step >= 3 || trimmed.length >= 240),
-      reason: 'plan-mode-active',
-    }
+    return heavy('plan-mode-active', preset === 'minimal' ? escalateToMax : (escalateToMax || input.step >= 3 || trimmed.length >= 240))
   }
-
-  // Error-free routine GUI continuation steps stay 'light' ('low' thinking effort),
-  // shielded from false HEAVY_ENGINEERING_KEYWORD_RE ('修改'/'优化'/'报错') hijacks.
-  // (`input.lastStepHadError` is already guaranteed `false` by the earlier guard.)
   if (
-    !isInitialStep
-    && consecutiveGuiErrors === 0
-    && input.turnErrorCount === 0
-    && !guiEscalationTriggered
-    && input.distinctWriteTargets === 0
-    && input.lastStepToolNames.length > 0
-    && input.lastStepToolNames.every(isGuiAutomationToolName)
+    !isInitialStep && consecutiveGuiErrors === 0 && input.turnErrorCount === 0 && failureStreak === 0 && !guiEscalationTriggered
+    && input.distinctWriteTargets === 0 && input.lastStepToolNames.length > 0 && input.lastStepToolNames.every(isGuiAutomationToolName)
   ) {
-    return { tier: 'light', escalateToMax: false, reason: 'routine-gui-continuation' }
+    return light('routine-gui-continuation')
   }
-
-  if (hasHeavyEngineering) {
-    return {
-      tier: 'heavy',
-      escalateToMax,
-      reason: 'heavy-engineering-prompt',
-    }
-  }
-
+  if (hasHeavyEngineering) return heavy('heavy-engineering-prompt')
   if (
-    isInitialStep
-    && !hasCodeFence
-    && !hasFileOrSymbolPath
-    && !hasHighStakesDecision
-    && !hasHighValuePlainIntent
-    && input.activeGoal !== true
-    && !hasAnyOrchestrationTool
+    isInitialStep && failureStreak === 0 && !hasCodeFence && !hasFileOrSymbolPath && !hasHighStakesDecision && !hasHighValuePlainIntent
+    && input.activeGoal !== true && !hasAnyOrchestrationTool
     && (GREETING_OR_COMPANION_RE.test(trimmed) || (trimmed.length <= 160 && COMPANION_PHRASE_RE.test(trimmed)))
   ) {
-    return { tier: 'light', escalateToMax: false, reason: 'companionship-or-greeting' }
+    return light('companionship-or-greeting')
   }
-
-  if (preset !== 'minimal' && hasHighStakesDecision) {
-    return {
-      tier: 'heavy',
-      escalateToMax: preset === 'super-agent' ? true : escalateToMax,
-      reason: 'high-stakes-decision-or-critique',
-    }
-  }
-  if (preset === 'super-agent' && hasHighValuePlainIntent) {
-    return {
-      tier: 'heavy',
-      escalateToMax,
-      reason: 'super-agent-high-value-plain-prompt',
-    }
-  }
-
+  if (preset !== 'minimal' && hasHighStakesDecision) return heavy('high-stakes-decision-or-critique', preset === 'super-agent' ? true : escalateToMax)
+  if (preset === 'super-agent' && hasHighValuePlainIntent) return heavy('super-agent-high-value-plain-prompt')
   if (preset === 'super-agent' ? hasAnyOrchestrationTool : input.lastStepToolNames.some(isHeavyOrchestrationTool)) {
-    return {
-      tier: 'heavy',
-      escalateToMax: preset === 'super-agent' ? escalateToMax : (escalateToMax || input.turnErrorCount >= 1),
-      reason: 'heavy-orchestration-synthesis',
-    }
+    return heavy('heavy-orchestration-synthesis', preset === 'super-agent' ? escalateToMax : (escalateToMax || input.turnErrorCount >= 1))
   }
-  if (preset === 'super-agent' && (hasCodeFence || hasFileOrSymbolPath || trimmed.length >= 240)) {
-    return { tier: 'heavy', escalateToMax, reason: 'super-agent-technical-escalation' }
-  }
+  if (preset === 'super-agent' && (hasCodeFence || hasFileOrSymbolPath || trimmed.length >= 240)) return heavy('super-agent-technical-escalation')
 
   const promptTier = classifyInitialUserPromptTier(trimmed)
-
-  if (preset === 'ptc' && hasCodeFence && trimmed.length >= 450) {
-    return { tier: 'heavy', escalateToMax, reason: 'ptc-dense-code-prompt' }
-  }
-  if (
-    preset === 'ptc'
-    && promptTier !== 'light'
-    && input.lastStepToolNames.includes('run_code')
-    && (input.step >= 4 || input.turnToolNames.length >= 2)
-  ) {
-    return { tier: 'heavy', escalateToMax, reason: 'ptc-batch-processing' }
+  if (preset === 'ptc' && hasCodeFence && trimmed.length >= 450) return heavy('ptc-dense-code-prompt')
+  if (preset === 'ptc' && promptTier !== 'light' && input.lastStepToolNames.includes('run_code') && (input.step >= 4 || input.turnToolNames.length >= 2)) {
+    return heavy('ptc-batch-processing')
   }
   if (preset === 'cordis') {
-    const hasCordisInspectTool = input.turnToolNames.some(isCordisInspectToolName)
-      || input.lastStepToolNames.some(isCordisInspectToolName)
+    const hasCordisInspectTool = input.turnToolNames.some(isCordisInspectToolName) || input.lastStepToolNames.some(isCordisInspectToolName)
     const hasCordisFilePath = hasFileOrSymbolPath && CORDIS_PATH_HINT_RE.test(trimmed)
-    const hasMultiTargetWiring = hasCordisInspectTool
-      && input.turnToolNames.includes('edit')
-      && input.turnToolNames.includes('write')
-    if ((input.step >= 4 && (hasCordisInspectTool || hasCordisFilePath)) || hasMultiTargetWiring) {
-      return { tier: 'heavy', escalateToMax, reason: 'cordis-plugin-authoring' }
-    }
+    const hasMultiTargetWiring = hasCordisInspectTool && input.turnToolNames.includes('edit') && input.turnToolNames.includes('write')
+    if ((input.step >= 4 && (hasCordisInspectTool || hasCordisFilePath)) || hasMultiTargetWiring) return heavy('cordis-plugin-authoring')
   }
+  if (trimmed.length >= limits.denseMin && (hasCodeFence || hasFileOrSymbolPath)) return heavy('dense-technical-prompt')
 
-  const denseTechnicalThreshold = preset === 'minimal' ? 1200 : 600
-  if (trimmed.length >= denseTechnicalThreshold && (hasCodeFence || hasFileOrSymbolPath)) {
-    return { tier: 'heavy', escalateToMax, reason: 'dense-technical-prompt' }
-  }
-
+  const goalFloorOrLight = (lightReason: string) =>
+    failureStreak >= 1
+      ? medium('tool-call-recovery-pressure')
+      : input.activeGoal === true
+        ? medium('active-goal-floor')
+        : light(lightReason)
   if (preset === 'minimal') {
-    if (input.activeGoal === true) {
-      return { tier: 'medium', escalateToMax: false, reason: 'active-goal-floor' }
-    }
+    if (failureStreak >= 1) return medium('tool-call-recovery-pressure')
+    if (input.activeGoal === true) return medium('active-goal-floor')
     if (input.turnErrorCount === 0 && input.distinctWriteTargets <= 1 && trimmed.length <= 280) {
-      if (isInitialStep) {
-        return {
-          tier: 'light',
-          escalateToMax: false,
-          reason: promptTier === 'light' ? 'short-qa-or-chat' : 'minimal-shell-task',
-        }
-      }
+      if (isInitialStep) return light(promptTier === 'light' ? 'short-qa-or-chat' : 'minimal-shell-task')
       const stepTools = input.lastStepToolNames.length > 0 ? input.lastStepToolNames : input.turnToolNames
       if (
-        input.step <= 5
-        && stepTools.length > 0
-        && stepTools.every(isMinimalLightToolName)
-        && input.turnToolNames.every(isMinimalLightToolName)
+        input.step <= 5 && stepTools.length > 0
+        && stepTools.every(isMinimalLightToolName) && input.turnToolNames.every(isMinimalLightToolName)
       ) {
-        return { tier: 'light', escalateToMax: false, reason: 'minimal-shell-continuation' }
+        return light('minimal-shell-continuation')
       }
     }
-    return { tier: 'medium', escalateToMax: false, reason: 'minimal-moderate-task' }
+    return medium('minimal-moderate-task')
   }
-
   if (!isInitialStep && input.turnErrorCount === 0 && input.distinctWriteTargets === 0) {
     const stepTools = input.lastStepToolNames.length > 0 ? input.lastStepToolNames : input.turnToolNames
     if (promptTier === 'light' && stepTools.length > 0) {
-      if (stepTools.every(isLightweightToolName)) {
-        if (input.activeGoal === true) {
-          return { tier: 'medium', escalateToMax: false, reason: 'active-goal-floor' }
-        }
-        return { tier: 'light', escalateToMax: false, reason: 'lightweight-tool-continuation' }
-      }
-      if (
-        preset === 'ptc'
-        && input.step <= 2
-        && stepTools.every(isPtcLightToolName)
-        && input.turnToolNames.every(isPtcLightToolName)
-      ) {
-        if (input.activeGoal === true) {
-          return { tier: 'medium', escalateToMax: false, reason: 'active-goal-floor' }
-        }
-        return { tier: 'light', escalateToMax: false, reason: 'ptc-light-continuation' }
+      if (stepTools.every(isLightweightToolName)) return goalFloorOrLight('lightweight-tool-continuation')
+      if (preset === 'ptc' && input.step <= 2 && stepTools.every(isPtcLightToolName) && input.turnToolNames.every(isPtcLightToolName)) {
+        return goalFloorOrLight('ptc-light-continuation')
       }
     }
-    return { tier: 'medium', escalateToMax: false, reason: 'read-then-edit-or-synthesis' }
+    return medium('read-then-edit-or-synthesis')
   }
-
-  if (isInitialStep && promptTier === 'light') {
-    if (input.activeGoal === true) {
-      return { tier: 'medium', escalateToMax: false, reason: 'active-goal-floor' }
-    }
-    return { tier: 'light', escalateToMax: false, reason: 'short-qa-or-chat' }
-  }
-
-  return { tier: 'medium', escalateToMax: false, reason: 'standard-task' }
+  if (isInitialStep && promptTier === 'light') return goalFloorOrLight('short-qa-or-chat')
+  return medium('standard-task')
 }
 
 /**
@@ -666,33 +507,18 @@ const adaptiveRoutingProjectionSchema = zod.object({
   writeTargets: zod.array(zod.string()),
   healthyGuiStepCount: zod.number().int().nonnegative().default(0),
   consecutiveGuiErrors: zod.number().int().nonnegative().default(0),
+  lastDefaultEffort: zod.string().nullable().default(null),
 })
 
 type AdaptiveRoutingProjectionState = zod.infer<typeof adaptiveRoutingProjectionSchema>
 
 function initProjectionState(): AdaptiveRoutingProjectionState {
   return {
-    route: null,
-    explicitUserEffort: null,
-    explicitRoute: null,
-    lastHeaderRoute: null,
-    lastHeaderEffort: null,
-    lastUserText: '',
-    activeTurn: 0,
-    turnToolNames: [],
-    turnErrorCount: 0,
-    currentStepToolNames: [],
-    currentStepHadError: false,
-    lastStepToolNames: [],
-    lastStepHadError: false,
-    writeTargets: [],
-    healthyGuiStepCount: 0,
-    consecutiveGuiErrors: 0,
+    route: null, explicitUserEffort: null, explicitRoute: null, lastDefaultEffort: null,
+    lastHeaderRoute: null, lastHeaderEffort: null, lastUserText: '', activeTurn: 0,
+    turnToolNames: [], turnErrorCount: 0, currentStepToolNames: [], currentStepHadError: false,
+    lastStepToolNames: [], lastStepHadError: false, writeTargets: [], healthyGuiStepCount: 0, consecutiveGuiErrors: 0,
   }
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function extractTextFromUserMessage(message: UserMessage): string {
@@ -707,7 +533,7 @@ function extractWritePath(toolName: string, rawArgs: string): string | undefined
   if (toolName !== 'edit' && toolName !== 'write') return undefined
   try {
     const parsed: unknown = JSON.parse(rawArgs)
-    if (!isPlainRecord(parsed)) return undefined
+    if (!isRecord(parsed)) return undefined
     const candidate = parsed['path'] ?? parsed['file_path'] ?? parsed['filePath'] ?? parsed['targetFile']
     return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : undefined
   } catch {
@@ -718,17 +544,21 @@ function extractWritePath(toolName: string, rawArgs: string): string | undefined
 function parseModelSelectionEvent(event: SessionEvent): {
   readonly route: RouteKey
   readonly reasoningEffort: string | null
+  readonly defaultEffort: string | null
 } | undefined {
   if ((event.type as string) !== 'model/selection') return undefined
   const payload: unknown = (event as { readonly data?: unknown }).data
-  if (!isPlainRecord(payload)) return undefined
+  if (!isRecord(payload)) return undefined
   const provider = payload['provider']
   const model = payload['model']
   if (typeof provider !== 'string' || typeof model !== 'string') return undefined
   const effort = payload['reasoningEffort']
+  const effortStr = typeof effort === 'string' && effort.length > 0 ? effort : null
+  const isDefaultEffort = payload['effortSource'] === 'default'
   return {
     route: { provider, model },
-    reasoningEffort: typeof effort === 'string' && effort.length > 0 ? effort : null,
+    reasoningEffort: isDefaultEffort ? null : effortStr,
+    defaultEffort: isDefaultEffort ? effortStr : null,
   }
 }
 
@@ -743,6 +573,7 @@ function applyProjectionEvent(
       route: modelSelection.route,
       explicitUserEffort: modelSelection.reasoningEffort,
       explicitRoute: modelSelection.reasoningEffort === null ? null : modelSelection.route,
+      lastDefaultEffort: modelSelection.defaultEffort,
     }
   }
 
@@ -759,6 +590,7 @@ function applyProjectionEvent(
       return {
         ...state,
         activeTurn: event.data.turn,
+        lastUserText: '',
         turnToolNames: [],
         turnErrorCount: 0,
         currentStepToolNames: [],
@@ -770,13 +602,14 @@ function applyProjectionEvent(
         consecutiveGuiErrors: 0,
       }
     case 'user/message': {
-      if (event.data.source.kind !== 'user') return state
+      const kind = event.data.source.kind
       const text = extractTextFromUserMessage(event.data).trim()
       if (text.length === 0 || text === state.lastUserText) return state
-      return {
-        ...state,
-        lastUserText: text,
+      if (kind === 'user') return { ...state, lastUserText: text }
+      if (!INTERNAL_INJECTED_MESSAGE_SOURCES.has(kind) && state.lastUserText.length === 0) {
+        return { ...state, lastUserText: text }
       }
+      return state
     }
     case 'tool/call': {
       const target = extractWritePath(event.data.name, event.data.arguments)
@@ -829,11 +662,13 @@ interface ModelSelectionSnapshot {
     readonly provider: string
     readonly model: string
     readonly reasoningEffort?: string
+    readonly effortSource?: string
   } | null
   readonly pending: {
     readonly provider: string
     readonly model: string
     readonly reasoningEffort?: string
+    readonly effortSource?: string
   } | null
 }
 
@@ -848,18 +683,13 @@ interface SessionProjectionsService {
   stateOf?(session: Session, key: string): unknown
 }
 
-interface OptionalServiceLookup {
-  get(name: string): unknown
-}
-
 interface DynamicInjector {
   inject(deps: readonly string[], callback: (scoped: Context) => void): unknown
 }
 
 function readSessionProjectionState(ctx: Context, session: Session, key: string): unknown {
-  const lookup: OptionalServiceLookup = ctx
-  const projections = lookup.get('sessionProjections')
-  if (!isPlainRecord(projections)) return undefined
+  const projections = getOptionalService(ctx, 'sessionProjections')
+  if (!isRecord(projections)) return undefined
   const reader = projections as SessionProjectionsService
   if (typeof reader.stateOf !== 'function') return undefined
   return reader.stateOf(session, key)
@@ -867,26 +697,24 @@ function readSessionProjectionState(ctx: Context, session: Session, key: string)
 
 function readModelSelectionProjection(ctx: Context, session: Session): ModelSelectionSnapshot | undefined {
   const raw = readSessionProjectionState(ctx, session, 'modelSelection')
-  if (!isPlainRecord(raw)) return undefined
+  if (!isRecord(raw)) return undefined
   const parseEntry = (entry: unknown) => {
-    if (!isPlainRecord(entry)) return null
-    if (typeof entry['provider'] !== 'string' || typeof entry['model'] !== 'string') return null
-    const effort = entry['reasoningEffort']
+    if (!isRecord(entry) || typeof entry['provider'] !== 'string' || typeof entry['model'] !== 'string') return null
+    const effort = entry['reasoningEffort'], effortSource = entry['effortSource']
     return {
-      provider: entry['provider'],
-      model: entry['model'],
-      ...(typeof effort === 'string' && effort.length > 0 ? { reasoningEffort: effort } : {}),
+      provider: entry['provider'], model: entry['model'],
+      ...pickDefined({
+        reasoningEffort: typeof effort === 'string' && effort.length > 0 ? effort : undefined,
+        effortSource: typeof effortSource === 'string' && effortSource.length > 0 ? effortSource : undefined,
+      }),
     }
   }
-  return {
-    lastUsed: parseEntry(raw['lastUsed']),
-    pending: parseEntry(raw['pending']),
-  }
+  return { lastUsed: parseEntry(raw['lastUsed']), pending: parseEntry(raw['pending']) }
 }
 
 function readAdaptiveProjection(ctx: Context, session: Session): AdaptiveRoutingProjectionState | undefined {
   const raw = readSessionProjectionState(ctx, session, ADAPTIVE_ROUTING_PROJECTION_KEY)
-  if (!isPlainRecord(raw)) return undefined
+  if (!isRecord(raw)) return undefined
   const parsed = adaptiveRoutingProjectionSchema.safeParse(raw)
   return parsed.success ? parsed.data : undefined
 }
@@ -907,9 +735,8 @@ function normalizeNonEmptyString(value: unknown): string | undefined {
 }
 
 function readAgentPresetsComposed(ctx: Context, agentCtx: Context): string | undefined {
-  const rootLookup: OptionalServiceLookup = ctx
-  const presets = rootLookup.get('agentPresets')
-  if (!isPlainRecord(presets)) return undefined
+  const presets = getOptionalService(ctx, 'agentPresets')
+  if (!isRecord(presets)) return undefined
   const presetLookup: PresetServiceLookup = presets
   if (typeof presetLookup.composedPreset !== 'function') return undefined
   return normalizeNonEmptyString(presetLookup.composedPreset(agentCtx))
@@ -927,27 +754,25 @@ function resolveAgentPreset(ctx: Context, agent: Agent, fallbackAgentPreset: str
 }
 
 function checkPlanModeRestricted(candidate: unknown, agent: Agent): boolean {
-  if (!isPlainRecord(candidate)) return false
+  if (!isRecord(candidate)) return false
   const plan: PlanModeGuardLookup = candidate
   return typeof plan.isRestricted === 'function' && plan.isRestricted(agent)
 }
 
 function readPlanModeActive(ctx: Context, agent: Agent, fallbackPlanActive: boolean): boolean {
-  const agentLookup: OptionalServiceLookup = agent.ctx
-  const presets = agentLookup.get('agentPresets')
-  if (isPlainRecord(presets)) {
+  const presets = getOptionalService(agent.ctx, 'agentPresets')
+  if (isRecord(presets)) {
     const presetLookup: PresetServiceLookup = presets
     if (typeof presetLookup.serviceFor === 'function'
       && checkPlanModeRestricted(presetLookup.serviceFor(agent, 'planMode'), agent)) {
       return true
     }
   }
-  if (checkPlanModeRestricted(agentLookup.get('planMode'), agent)) return true
-  const rootLookup: OptionalServiceLookup = ctx
-  if (checkPlanModeRestricted(rootLookup.get('planMode'), agent)) return true
+  if (checkPlanModeRestricted(getOptionalService(agent.ctx, 'planMode'), agent)) return true
+  if (checkPlanModeRestricted(getOptionalService(ctx, 'planMode'), agent)) return true
 
   const raw = readSessionProjectionState(ctx, agent.session, 'plan')
-  if (isPlainRecord(raw)) {
+  if (isRecord(raw)) {
     if (
       raw['active'] === true
       || raw['wanted'] === true
@@ -957,21 +782,47 @@ function readPlanModeActive(ctx: Context, agent: Agent, fallbackPlanActive: bool
       return true
     }
     const running = raw['running']
-    return isPlainRecord(running) && running['wanted'] === true
+    return isRecord(running) && running['wanted'] === true
   }
   return fallbackPlanActive
 }
 
 function readActiveGoal(ctx: Context, agent: Agent, fallbackGoalActive: boolean): boolean {
   const raw = readSessionProjectionState(ctx, agent.session, 'goal')
-  if (isPlainRecord(raw)) {
+  if (isRecord(raw)) {
     const current = raw['current']
     if (current === null) return false
-    if (isPlainRecord(current)) {
+    if (isRecord(current)) {
       return current['phase'] === 'active'
     }
   }
   return fallbackGoalActive
+}
+
+interface ToolDeferralStatsLookup { getToolCallStats?(agent: Agent): unknown }
+
+function readNonNegativeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+}
+
+function readToolCallFailureStreak(ctx: Context, agent: Agent): number {
+  const candidate = getOptionalService(agent.ctx, 'avenloToolDeferral') ?? getOptionalService(ctx, 'avenloToolDeferral')
+  if (!isRecord(candidate)) return 0
+  const lookup: ToolDeferralStatsLookup = candidate
+  if (typeof lookup.getToolCallStats !== 'function') return 0
+  const raw = lookup.getToolCallStats(agent)
+  if (!isRecord(raw)) return 0
+  if (typeof raw['consecutiveSchemaOrUnknownErrors'] === 'number') {
+    return readNonNegativeInt(raw['consecutiveSchemaOrUnknownErrors'])
+  }
+  const byKind = raw['byErrorKind']
+  if (!isRecord(byKind)) return 0
+  const protocolErrors = readNonNegativeInt(byKind['invalid_args'])
+    + readNonNegativeInt(byKind['malformed_json'])
+    + readNonNegativeInt(byKind['unknown_tool'])
+  if (protocolErrors === 0) return 0
+  const unresolved = Math.max(0, readNonNegativeInt(raw['recoveryOpportunities']) - readNonNegativeInt(raw['selfHealedRecoveries']))
+  return unresolved > 0 ? Math.min(protocolErrors, unresolved) : 0
 }
 
 interface SessionRuntimeState {
@@ -979,7 +830,7 @@ interface SessionRuntimeState {
   baselineCaptured: boolean
   baselineEffort?: ReasoningEffortId | undefined
   lastRoutedEffort?: ReasoningEffortId | undefined
-  pendingUserText?: { readonly turn: number; readonly text: string } | undefined
+  pendingUserText?: { readonly turn: number; readonly text: string; readonly isUser: boolean } | undefined
   fallbackPlanActive: boolean
   fallbackGoalActive: boolean
   fallbackAgentPreset?: string | undefined
@@ -992,6 +843,25 @@ function createInitialRuntimeState(): SessionRuntimeState {
     fallbackPlanActive: false,
     fallbackGoalActive: false,
     fallbackProjection: initProjectionState(),
+  }
+}
+
+function applyFallbackLifecycleFlags(runtime: SessionRuntimeState, event: SessionEvent): void {
+  const eventType = event.type as string
+  const eventData: unknown = event.data
+  if (eventType === 'plan/mode') {
+    if (isRecord(eventData) && typeof eventData['active'] === 'boolean') runtime.fallbackPlanActive = eventData['active']
+  } else if (eventType === 'command/run' && isRecord(eventData) && eventData['name'] === 'plan') {
+    const args = typeof eventData['args'] === 'string' ? eventData['args'] : ''
+    runtime.fallbackPlanActive = args.trim().toLowerCase() !== 'off'
+  } else if (eventType === 'goal/change' && isRecord(eventData)) {
+    const action = typeof eventData['action'] === 'string' ? eventData['action'] : ''
+    const phase = typeof eventData['phase'] === 'string' ? eventData['phase'] : ''
+    if (action === 'clear' || phase === 'complete' || phase === 'paused' || phase === 'blocked') runtime.fallbackGoalActive = false
+    else if (phase === 'active' || action === 'create' || action === 'resume') runtime.fallbackGoalActive = true
+  } else if (eventType === 'agent-preset/selected') {
+    const selected = isRecord(eventData) ? normalizeNonEmptyString(eventData['agentPreset']) : undefined
+    if (selected !== undefined) runtime.fallbackAgentPreset = selected
   }
 }
 
@@ -1013,14 +883,13 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
 
   const injector: DynamicInjector = ctx
   injector.inject(['sessionProjections'], (scoped) => {
-    const lookup: OptionalServiceLookup = scoped
-    const projections = lookup.get('sessionProjections')
+    const projections = getOptionalService(scoped, 'sessionProjections')
     if (typeof projections !== 'object' || projections === null) return
     const service = projections as SessionProjectionsService
     if (typeof service.register !== 'function') return
     const unregister = service.register({
       key: ADAPTIVE_ROUTING_PROJECTION_KEY,
-      stateVersion: 2,
+      stateVersion: 3,
       stateSchema: adaptiveRoutingProjectionSchema,
       init: initProjectionState,
       apply: applyProjectionEvent,
@@ -1033,21 +902,9 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
   })
 
   const touchRuntimeState = (sessionId: SessionId): SessionRuntimeState => {
-    const existing = sessions.get(sessionId)
-    if (existing !== undefined) {
-      sessions.delete(sessionId)
-      sessions.set(sessionId, existing)
-      return existing
-    }
-    const created = createInitialRuntimeState()
-    sessions.set(sessionId, created)
-    while (sessions.size > MAX_TRACKED_SESSIONS) {
-      for (const oldest of sessions.keys()) {
-        sessions.delete(oldest)
-        break
-      }
-    }
-    return created
+    const state = sessions.get(sessionId) ?? createInitialRuntimeState()
+    lruSet(sessions, sessionId, state, MAX_TRACKED_SESSIONS)
+    return state
   }
 
   const isEligibleAgent = (agent: Agent): boolean => {
@@ -1095,22 +952,30 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
 
   ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
     if (!config.enabled || !isEligibleAgent(agent)) return
-    if (message.source.kind !== 'user') return
     const text = extractTextFromUserMessage(message).trim()
-    if (text.length === 0) return
+    const isUser = message.source.kind === 'user'
     const runtime = touchRuntimeState(agent.session.id)
-    runtime.pendingUserText = { turn, text }
+    if (isUser) {
+      if (text.length > 0) runtime.pendingUserText = { turn, text, isUser: true }
+    } else if (runtime.pendingUserText?.turn !== turn || !runtime.pendingUserText.isUser) {
+      runtime.pendingUserText = { turn, text, isUser: false }
+    }
   }, { global: true })
 
-  ctx.on('agent/pre-step', async ({ agent, turn }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, turn, step }, next) => {
     const decision = await next()
     if (!config.enabled || decision.kind !== 'enter' || !isEligibleAgent(agent)) return decision
     const userMessages = decision.messages.filter(message => message.source.kind === 'user')
     if (userMessages.length > 0) {
       const combined = userMessages.map(extractTextFromUserMessage).filter(text => text.trim().length > 0).join('\n').trim()
       if (combined.length > 0) {
-        const runtime = touchRuntimeState(agent.session.id)
-        runtime.pendingUserText = { turn, text: combined }
+        touchRuntimeState(agent.session.id).pendingUserText = { turn, text: combined, isUser: true }
+      }
+    } else if (step === 1 && messages.length > 0) {
+      const combined = messages.map(extractTextFromUserMessage).filter(text => text.trim().length > 0).join('\n').trim()
+      const runtime = touchRuntimeState(agent.session.id)
+      if (runtime.pendingUserText?.turn !== turn || !runtime.pendingUserText.isUser) {
+        runtime.pendingUserText = { turn, text: combined, isUser: false }
       }
     }
     return decision
@@ -1119,38 +984,20 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
   ctx.on('session/event', (session: Session, event: SessionEvent) => {
     if (event.type === 'turn/end') {
       const runtime = sessions.get(session.id)
-      if (runtime?.pendingUserText?.turn === event.data.turn) {
-        runtime.pendingUserText = undefined
-      }
+      if (runtime?.pendingUserText?.turn === event.data.turn) runtime.pendingUserText = undefined
     }
-    const eventType = event.type as string
-    const eventData: unknown = event.data
-    if (eventType === 'plan/mode') {
-      if (isPlainRecord(eventData) && typeof eventData['active'] === 'boolean') {
-        touchRuntimeState(session.id).fallbackPlanActive = eventData['active']
-      }
-    } else if (eventType === 'command/run' && isPlainRecord(eventData) && eventData['name'] === 'plan') {
-      const args = typeof eventData['args'] === 'string' ? eventData['args'] : ''
-      touchRuntimeState(session.id).fallbackPlanActive = args.trim().toLowerCase() !== 'off'
-    } else if (eventType === 'goal/change') {
-      if (isPlainRecord(eventData)) {
-        const action = typeof eventData['action'] === 'string' ? eventData['action'] : ''
-        const phase = typeof eventData['phase'] === 'string' ? eventData['phase'] : ''
-        if (action === 'clear' || phase === 'complete' || phase === 'paused' || phase === 'blocked') {
-          touchRuntimeState(session.id).fallbackGoalActive = false
-        } else if (phase === 'active' || action === 'create' || action === 'resume') {
-          touchRuntimeState(session.id).fallbackGoalActive = true
-        }
-      }
-    } else if (eventType === 'agent-preset/selected') {
-      const selected = isPlainRecord(eventData) ? normalizeNonEmptyString(eventData['agentPreset']) : undefined
-      if (selected !== undefined) {
-        touchRuntimeState(session.id).fallbackAgentPreset = selected
-      }
+    const eventType: string = event.type
+    const existing = sessions.get(session.id)
+    const runtime = existing ?? createInitialRuntimeState()
+    applyFallbackLifecycleFlags(runtime, event)
+    if (!hasLiveProjection) {
+      runtime.fallbackProjection = applyProjectionEvent(runtime.fallbackProjection, event)
     }
-    if (hasLiveProjection) return
-    const runtime = touchRuntimeState(session.id)
-    runtime.fallbackProjection = applyProjectionEvent(runtime.fallbackProjection, event)
+    if (existing !== undefined || !hasLiveProjection
+      || eventType === 'plan/mode' || eventType === 'command/run'
+      || eventType === 'goal/change' || eventType === 'agent-preset/selected') {
+      lruSet(sessions, session.id, runtime, MAX_TRACKED_SESSIONS)
+    }
   }, { global: true })
 
   ctx.on('agent/request', async ({ agent, turn, step, signal }, next): Promise<LlmCallConfig> => {
@@ -1174,28 +1021,19 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       ?? runtime.fallbackProjection
 
     if (config.preserveExplicitEffort) {
-      const selectionProjection = readModelSelectionProjection(ctx, agent.session)
+      const pending = readModelSelectionProjection(ctx, agent.session)?.pending
+      const pendingMatches = pending != null && pending.provider === baseConfig.provider
+        && pending.model === baseConfig.model && pending.reasoningEffort !== undefined
+      const isPendingExplicit = pendingMatches && pending.effortSource !== 'default' && (
+        pending.effortSource === 'explicit' || projected.explicitUserEffort !== null
+        || !sameRoute(projected.route, activeRoute) || pending.reasoningEffort !== projected.lastDefaultEffort
+      )
+      if (isPendingExplicit) return baseConfig
+      if (projected.explicitUserEffort !== null && sameRoute(projected.explicitRoute, activeRoute)) return baseConfig
       if (
-        selectionProjection?.pending !== null
-        && selectionProjection?.pending !== undefined
-        && selectionProjection.pending.provider === baseConfig.provider
-        && selectionProjection.pending.model === baseConfig.model
-        && selectionProjection.pending.reasoningEffort !== undefined
-      ) {
-        return baseConfig
-      }
-      if (projected.explicitUserEffort !== null && sameRoute(projected.explicitRoute, activeRoute)) {
-        return baseConfig
-      }
-      const seededEffort = sameRoute(projected.lastHeaderRoute, activeRoute)
-        ? (projected.lastHeaderEffort ?? undefined)
-        : undefined
-      const knownRoutedEffort = runtime.lastRoutedEffort
-        ?? (seededEffort === undefined ? undefined : ReasoningEffortId(seededEffort))
-      if (
-        knownRoutedEffort !== undefined
+        runtime.lastRoutedEffort !== undefined
         && baseConfig.reasoningEffort !== undefined
-        && baseConfig.reasoningEffort !== knownRoutedEffort
+        && baseConfig.reasoningEffort !== runtime.lastRoutedEffort
         && (!runtime.baselineCaptured || baseConfig.reasoningEffort !== runtime.baselineEffort)
       ) {
         return baseConfig
@@ -1209,20 +1047,28 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
 
     if (!runtime.baselineCaptured) {
       runtime.baselineCaptured = true
+      const sessionHeaderCfg = typeof agent.session.requestHeader === 'function'
+        ? agent.session.requestHeader()?.config
+        : undefined
+      const sessionHeaderRoute = sessionHeaderCfg !== undefined
+        ? { provider: sessionHeaderCfg.provider, model: sessionHeaderCfg.model }
+        : undefined
       const hadPriorHeaderOnRoute = sameRoute(projected.lastHeaderRoute, activeRoute)
+        || sameRoute(sessionHeaderRoute, activeRoute)
       runtime.baselineEffort = hadPriorHeaderOnRoute
         ? modelInfo.reasoning.defaultEffort
         : (baseConfig.reasoningEffort ?? modelInfo.reasoning.defaultEffort)
     }
 
+    const inActiveProjectedTurn = projected.activeTurn === turn
     const userText = runtime.pendingUserText?.turn === turn
       ? runtime.pendingUserText.text
-      : projected.lastUserText
-    const inActiveProjectedTurn = projected.activeTurn === turn
+      : (inActiveProjectedTurn ? projected.lastUserText : '')
 
     const planModeActive = readPlanModeActive(ctx, agent, runtime.fallbackPlanActive)
     const activeGoal = readActiveGoal(ctx, agent, runtime.fallbackGoalActive)
     const agentPreset = resolveAgentPreset(ctx, agent, runtime.fallbackAgentPreset)
+    const toolCallFailureStreak = readToolCallFailureStreak(ctx, agent)
 
     const classification = classifyStepComplexity({
       userText,
@@ -1237,6 +1083,7 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       agentPreset,
       healthyGuiStepCount: inActiveProjectedTurn ? projected.healthyGuiStepCount : 0,
       consecutiveGuiErrors: inActiveProjectedTurn ? projected.consecutiveGuiErrors : 0,
+      toolCallFailureStreak,
     })
 
     const chosenEffort = resolveEffortForTier(

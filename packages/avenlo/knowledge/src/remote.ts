@@ -1,10 +1,9 @@
 /**
- * Owner-only Typert Remote surface for Session and registered workspace knowledge bases.
+ * Owner-only Typert Remote surface for Session, registered workspace, and standalone library knowledge bases.
  * Never imports or writes `pluginState`.
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/remote
  */
 
-import { createReadStream } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { parse } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -12,20 +11,32 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { realpathNormalize, WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { z } from 'zod'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
 import { readBailianEmbeddingKey } from './bailian-embedding.ts'
+import { createDiskFileStream } from './disk-file-stream.ts'
 import {
   normalizeEmbeddingProbeEndpoint,
   testEmbeddingConnection as probeEmbeddingConnection,
 } from './embedding-probe.ts'
-import { emitKnowledgeRevisionChanged } from './events.ts'
+import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './events.ts'
 import { discoverLocalEmbeddingEndpoints } from './local-embedding-discovery.ts'
 import {
   inspectLocalPdfOcr as inspectLocalPdfOcrDirectories,
   resolveBundledLocalPdfOcrPaths,
 } from './local-pdf-ocr.ts'
+import {
+  readCitationPreview as readCitationPreviewFromStore,
+  readSourcePassageFromStore,
+  type SessionSourcePassageRequest,
+  type SessionSourcePassageResult,
+} from './raglite/citation-grounding.ts'
 import { verifyRagliteSearch } from './raglite/citations.ts'
+import { isMissing, UnavailableOriginalError } from './raglite/originals.ts'
+import { isPlainRecord, pickDefined } from './shared/utils.ts'
 import type {
+  CitationPreviewRequest,
+  CitationPreviewResult,
   EmbeddingProbeRequest,
   EmbeddingProbeResult,
   KnowledgeFilePage,
@@ -81,15 +92,80 @@ export interface RagflowSettingsAccess {
   }
 }
 
-/**
- * Exposes index inspection and synchronization to the owner through Session and workspace entry points.
- */
+const SHA256_HEX = /^[a-f0-9]{64}$/u
+const ORIGINAL_SECURITY_HEADERS = {
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'content-security-policy': "sandbox; default-src 'none'",
+} as const
+const BAILIAN_OFFICIAL_HOSTS = new Set(['dashscope.aliyuncs.com', 'dashscope-intl.aliyuncs.com'])
+
+const revisionPairSchema = z.object({
+  expectedSha256: z.string().regex(SHA256_HEX),
+  expectedRevisionId: z.string().regex(KNOWLEDGE_REVISION_ID),
+})
+const querySchema = z.string().trim().min(1).max(256)
+const syncPathsSchema = z.array(z.string()).refine(paths => paths.every(path => parse(path.trim()).root === ''))
+
+type StoreTargetSpec =
+  | { readonly kind: 'workspace'; readonly workspaceId: string }
+  | { readonly kind: 'library'; readonly libraryId: string; readonly workspaceId?: string }
+
+interface ResolvedTargetStore {
+  readonly store: WorkspaceKnowledgeAccess
+  readonly validate: () => Promise<void>
+  readonly workspaceId?: string
+  readonly libraryId?: string
+}
+
+type SessionTarget =
+  | { readonly kind: 'agent'; readonly agent: Agent; readonly store: WorkspaceKnowledgeAccess | null; readonly workspaceId: string | undefined }
+  | { readonly kind: 'session'; readonly sessionId: string; readonly store: WorkspaceKnowledgeAccess; readonly workspaceId: string | undefined }
+
+function isRootOriginRecord(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false
+  const header: unknown = value['header']
+  const origin: unknown = isPlainRecord(header) ? header['origin'] : undefined
+  return origin !== 'subagent'
+}
+
+function normalizeSearchFilter(filter: KnowledgeSearchFilter | undefined): KnowledgeSearchFilter {
+  if (filter === undefined) return {}
+  const pathPrefix = filter.pathPrefix?.trim()
+  const libraryId = filter.libraryId?.trim()
+  return pickDefined({
+    pathPrefix: pathPrefix !== undefined && pathPrefix.length > 0 ? pathPrefix : undefined,
+    libraryId: libraryId !== undefined && libraryId.length > 0 ? libraryId : undefined,
+    formats: filter.formats,
+  })
+}
+
+function validateQuery(query: string): string {
+  const parsed = querySchema.safeParse(query)
+  if (!parsed.success) throw new Error('knowledge: 检索词须为 1–256 个字符。')
+  return parsed.data
+}
+
+function parseOriginalParams(params: URLSearchParams) {
+  const keys = ['workspaceId', 'libraryId', 'path', 'sha256', 'revisionId', 'sessionId'] as const
+  if (keys.some(key => params.getAll(key).length > 1)) return null
+  const workspaceId = params.get('workspaceId') || null
+  const libraryId = params.get('libraryId') || null
+  const path = params.get('path')
+  const sha256 = params.get('sha256')
+  const revisionId = params.get('revisionId')
+  const sessionId = params.get('sessionId')
+  if ((!workspaceId && !libraryId) || !path || !sha256 || !SHA256_HEX.test(sha256)
+    || !revisionId || !KNOWLEDGE_REVISION_ID.test(revisionId)
+    || (libraryId !== null && !KNOWLEDGE_REVISION_ID.test(libraryId))
+    || sessionId === '') {
+    return null
+  }
+  return { workspaceId, libraryId, path, sha256, revisionId, sessionId }
+}
+
+/** Host Remote endpoints allowing the owner UI to inspect status and sync workspace knowledge bases. */
 export class KnowledgeUiRemote extends TypertRemoteService {
-  /**
-   * @param ctx - Host plugin fiber context.
-   * @param manager - Process-level workspace knowledge store registry.
-   * @param lifetime - Host plugin lifetime abort signal.
-   */
   constructor(
     ctx: Context,
     private readonly manager: WorkspaceKnowledgeAccessManager,
@@ -107,10 +183,29 @@ export class KnowledgeUiRemote extends TypertRemoteService {
         fetch: request => handleKnowledgeUpload(request, (...args) => this.uploadRegisteredWorkspace(...args)),
       }), 'avenlo-knowledge: original upload route')
       scope.effect(() => scope.connection.fetch.register({
-        path: KNOWLEDGE_ORIGINAL_PATH, methods: ['GET'], requestBody: 'buffered',
+        path: KNOWLEDGE_ORIGINAL_PATH,
+        methods: ['GET'],
+        requestBody: 'buffered',
         fetch: request => this.openOriginal(request),
       }), 'avenlo-knowledge: verified original route')
     })
+  }
+
+  private translateUploadFailure(
+    error: unknown,
+    combined: AbortSignal,
+    cancelMessage: string,
+    fallbackMessage: string,
+    logPrefix: string,
+  ): KnowledgeUploadResult {
+    if (combined.aborted) {
+      return { ok: false, error: { code: 'knowledge/upload-cancelled', message: cancelMessage, details: {} } }
+    }
+    if (error instanceof KnowledgeUploadError) {
+      return { ok: false, error: { code: error.code, message: error.message, details: {} } }
+    }
+    this.ctx.logger.warn('%s（%s）', logPrefix, error instanceof Error ? error.name : typeof error)
+    return { ok: false, error: { code: 'knowledge/upload-failed', message: fallbackMessage, details: {} } }
   }
 
   private async uploadRegisteredWorkspace(
@@ -154,71 +249,49 @@ export class KnowledgeUiRemote extends TypertRemoteService {
         throw new KnowledgeUploadError('knowledge/version-conflict', '当前后端不支持替换指定版本。')
       }
       const value = await store.importOriginal({
-        name, body, signal: combined, validateWorkspace,
-        ...(libraryId === undefined ? {} : { libraryId }),
-        ...(expectedSha256 === undefined ? {} : { expectedSha256 }),
-        ...(expectedRevisionId === undefined ? {} : { expectedRevisionId }),
+        name,
+        body,
+        signal: combined,
+        validateWorkspace,
+        ...pickDefined({ libraryId, expectedSha256, expectedRevisionId }),
         reportIncomplete: (error) => {
           this.ctx.logger.warn('avenlo-knowledge: 上传清理或索引未完成（%s）', error instanceof Error ? error.name : typeof error)
         },
       })
       await validateWorkspace()
       this.onStoreMutated?.()
-      const resolvedLibraryId = value.file?.libraryId ?? libraryId
       emitKnowledgeRevisionChanged(this.ctx, {
-        ...(workspaceId === undefined ? {} : { workspaceId }),
-        ...(resolvedLibraryId === undefined ? {} : { libraryId: resolvedLibraryId }),
-        reason: expectedSha256 !== undefined || expectedRevisionId !== undefined
-          ? 'document-replaced'
-          : 'document-imported',
+        ...pickDefined({ workspaceId, libraryId: value.file?.libraryId ?? libraryId }),
+        reason: expectedSha256 !== undefined || expectedRevisionId !== undefined ? 'document-replaced' : 'document-imported',
       })
       return { ok: true, value }
     } catch (error) {
-      if (body !== null && !body.locked) void body.cancel().catch(() => undefined)
-      if (combined.aborted) {
-        return { ok: false, error: { code: 'knowledge/upload-cancelled', message: '上传已取消。', details: {} } }
+      if (body !== null && !body.locked) {
+        void body.cancel().catch((cancelErr: unknown) => {
+          debugKnowledgeOptionalError(this.ctx, 'upload-body-cancel', cancelErr)
+        })
       }
-      if (error instanceof KnowledgeUploadError) {
-        return { ok: false, error: { code: error.code, message: error.message, details: {} } }
-      }
-      this.ctx.logger.warn('avenlo-knowledge: 上传失败（%s）', error instanceof Error ? error.name : typeof error)
-      return { ok: false, error: { code: 'knowledge/upload-failed', message: '无法保存资料，请检查工作区目录权限后重试。', details: {} } }
+      return this.translateUploadFailure(
+        error, combined, '上传已取消。', '无法保存资料，请检查工作区目录权限后重试。', 'avenlo-knowledge: 上传失败',
+      )
     }
   }
 
   private async openOriginal(request: Request): Promise<Response> {
-    const params = new URL(request.url).searchParams
-    const id = params.get('workspaceId') || null
-    const libraryId = params.get('libraryId') || null
-    const path = params.get('path')
-    const sha = params.get('sha256')
-    const revisionId = params.get('revisionId')
-    const sessionId = params.get('sessionId')
-    const headers = {
-      'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
-      'content-security-policy': "sandbox; default-src 'none'",
-    }
-    if ((!id && !libraryId) || !path || !sha || !/^[a-f0-9]{64}$/u.test(sha)
-      || !revisionId || !KNOWLEDGE_REVISION_ID.test(revisionId)
-      || (libraryId !== null && !KNOWLEDGE_REVISION_ID.test(libraryId))
-      || sessionId === ''
-      || ['workspaceId', 'libraryId', 'path', 'sha256', 'revisionId', 'sessionId'].some(key => params.getAll(key).length > 1)) {
-      return new Response(null, { status: 400, headers })
-    }
+    const headers = ORIGINAL_SECURITY_HEADERS
+    const parsed = parseOriginalParams(new URL(request.url).searchParams)
+    if (parsed === null) return new Response(null, { status: 400, headers })
+    const { workspaceId: id, libraryId, path, sha256, revisionId, sessionId } = parsed
     const signal = AbortSignal.any([this.lifetime, request.signal])
+
     const resolveSessionWorkspace = async (): Promise<boolean> => {
       if (sessionId === null) return true
       const matches = this.ctx.get('workspaceRegistry')?.list().filter(ws => ws.sessionIds.some(s => s === sessionId))
       if (!id) {
-        if (libraryId === null || this.manager.forGlobal === undefined || this.manager.libraries === undefined) {
-          return false
-        }
+        if (libraryId === null || this.manager.forGlobal === undefined || this.manager.libraries === undefined) return false
         if ((matches?.length ?? 0) > 1) return false
         const ws = matches?.length === 1 ? matches[0] : undefined
-        if (ws !== undefined) {
-          return this.manager.libraries.isLibraryAttached(ws.id, ws.path, ws.title, libraryId, signal)
-        }
+        if (ws !== undefined) return this.manager.libraries.isLibraryAttached(ws.id, ws.path, ws.title, libraryId, signal)
         return this.isAuthenticatedRootSession(sessionId, signal)
       }
       const ws = matches?.length === 1 ? matches[0] : undefined
@@ -228,29 +301,31 @@ export class KnowledgeUiRemote extends TypertRemoteService {
       }
       return true
     }
+
     try {
       if (!await resolveSessionWorkspace()) return new Response(null, { status: 403, headers })
+      let original: { bytes: Uint8Array; format: string }
       if (id === null && libraryId !== null) {
         if (this.manager.libraries === undefined) return new Response(null, { status: 404, headers })
         const { store } = await this.manager.libraries.forLibrary(libraryId, undefined, signal)
         if (!store.original) return new Response(null, { status: 404, headers })
-        const original = await store.original(path, sha, signal, revisionId)
-        if (!await resolveSessionWorkspace()) return new Response(null, { status: 403, headers })
-        return new Response(Uint8Array.from(original.bytes).buffer, {
-          headers: { ...headers, 'content-type': original.format === 'pdf' ? 'application/pdf' : 'application/octet-stream' },
-        })
+        original = await store.original(path, sha256, signal, revisionId)
+      } else {
+        if (id === null) return new Response(null, { status: 400, headers })
+        const { store, validate } = await this.resolveRegisteredStore(id, signal)
+        if (!store.original) return new Response(null, { status: 404, headers })
+        original = await store.original(path, sha256, signal, revisionId, libraryId ?? undefined)
+        await validate()
       }
-      if (id === null) return new Response(null, { status: 400, headers })
-      const { store, validate } = await this.resolveRegisteredStore(id, signal)
-      if (!store.original) return new Response(null, { status: 404, headers })
-      const original = await store.original(path, sha, signal, revisionId, libraryId ?? undefined)
-      await validate()
       if (!await resolveSessionWorkspace()) return new Response(null, { status: 403, headers })
       return new Response(Uint8Array.from(original.bytes).buffer, {
         headers: { ...headers, 'content-type': original.format === 'pdf' ? 'application/pdf' : 'application/octet-stream' },
       })
-    } catch {
+    } catch (error) {
       signal.throwIfAborted()
+      if (!(error instanceof UnavailableOriginalError) && !isMissing(error)) {
+        debugKnowledgeOptionalError(this.ctx, 'open-original', error)
+      }
       return new Response(null, { status: 404, headers })
     }
   }
@@ -269,7 +344,8 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     if (typeof getter === 'function') {
       try {
         return Reflect.apply(getter, this.ctx, [name])
-      } catch {
+      } catch (error) {
+        debugKnowledgeOptionalError(this.ctx, `context-service-${name}`, error)
         return undefined
       }
     }
@@ -279,40 +355,33 @@ export class KnowledgeUiRemote extends TypertRemoteService {
   private async isAuthenticatedRootSession(sessionId: string, signal?: AbortSignal): Promise<boolean> {
     const agents = this.ctx.get('agents')
     const liveAgent = agents?.list().find(agent => agent.session.id === sessionId && agents.get(agent.id) === agent)
-    if (liveAgent !== undefined) {
-      return agents?.roots().includes(liveAgent) === true
-    }
+    if (liveAgent !== undefined) return agents?.roots().includes(liveAgent) === true
+
     const sessions = this.readContextService('sessions')
-    if (typeof sessions === 'object' && sessions !== null) {
-      const getFn: unknown = Reflect.get(sessions, 'get')
-      const listFn: unknown = Reflect.get(sessions, 'list')
+    if (isPlainRecord(sessions)) {
+      const getFn: unknown = sessions['get']
+      const listFn: unknown = sessions['list']
       let found: unknown = typeof getFn === 'function' ? Reflect.apply(getFn, sessions, [sessionId]) : undefined
       if (found === undefined && typeof listFn === 'function') {
         const items: unknown = Reflect.apply(listFn, sessions, [])
-        if (Array.isArray(items)) {
-          found = items.find((item: unknown) => typeof item === 'object' && item !== null && Reflect.get(item, 'id') === sessionId)
-        }
+        if (Array.isArray(items)) found = items.find((item: unknown) => isPlainRecord(item) && item['id'] === sessionId)
       }
-      if (typeof found === 'object' && found !== null) {
-        const header: unknown = Reflect.get(found, 'header')
-        const origin: unknown = typeof header === 'object' && header !== null ? Reflect.get(header, 'origin') : undefined
-        return origin !== 'subagent'
-      }
+      if (found !== undefined) return isRootOriginRecord(found)
     }
+
     const persistence = this.readContextService('sessionPersistence')
-    if (typeof persistence === 'object' && persistence !== null) {
-      const statFn: unknown = Reflect.get(persistence, 'stat')
+    if (isPlainRecord(persistence)) {
+      const statFn: unknown = persistence['stat']
       if (typeof statFn === 'function') {
         try {
           const statArgs = signal === undefined ? [sessionId] : [sessionId, { signal }]
           const stored: unknown = await Promise.resolve(Reflect.apply(statFn, persistence, statArgs))
-          if (typeof stored === 'object' && stored !== null) {
-            const header: unknown = Reflect.get(stored, 'header')
-            const origin: unknown = typeof header === 'object' && header !== null ? Reflect.get(header, 'origin') : undefined
-            return origin !== 'subagent'
-          }
-        } catch {
+          if (stored !== undefined) return isRootOriginRecord(stored)
+        } catch (error) {
           signal?.throwIfAborted()
+          if (!isMissing(error)) {
+            debugKnowledgeOptionalError(this.ctx, 'session-persistence-stat', error)
+          }
           return false
         }
       }
@@ -320,26 +389,15 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     return false
   }
 
-  private async resolveSessionTarget(
-    sessionId: string,
-    signal?: AbortSignal,
-  ): Promise<
-    | { readonly kind: 'agent'; readonly agent: Agent; readonly store: WorkspaceKnowledgeAccess | null; readonly workspaceId: string | undefined }
-    | { readonly kind: 'session'; readonly sessionId: string; readonly store: WorkspaceKnowledgeAccess; readonly workspaceId: string | undefined }
-  > {
+  private async resolveSessionTarget(sessionId: string, signal?: AbortSignal): Promise<SessionTarget> {
     const trimmed = sessionId.trim()
-    if (trimmed.length === 0) {
-      throw new Error('knowledge: sessionId 不能为空。')
-    }
+    if (trimmed.length === 0) throw new Error('knowledge: sessionId 不能为空。')
     const agents = this.ctx.get('agents')
-    if (agents === undefined) {
-      throw new Error('knowledge: 当前运行环境缺少 Agent 注册表。')
-    }
+    if (agents === undefined) throw new Error('knowledge: 当前运行环境缺少 Agent 注册表。')
+
     const liveAgent = agents.list().find(agent => agent.session.id === trimmed && agents.get(agent.id) === agent)
     if (liveAgent !== undefined) {
-      if (!agents.roots().includes(liveAgent)) {
-        throw new Error(`knowledge: 会话 ${trimmed} 不是当前存活的根会话 Agent。`)
-      }
+      if (!agents.roots().includes(liveAgent)) throw new Error(`knowledge: 会话 ${trimmed} 不是当前存活的根会话 Agent。`)
       const workspace = await resolveOptionalAgentWorkspaceRoot(liveAgent)
       if (workspace !== null && workspace.workspaceId !== undefined) {
         return {
@@ -350,12 +408,7 @@ export class KnowledgeUiRemote extends TypertRemoteService {
         }
       }
       if (this.manager.forGlobal !== undefined) {
-        return {
-          kind: 'agent',
-          agent: liveAgent,
-          store: this.manager.forGlobal(),
-          workspaceId: undefined,
-        }
+        return { kind: 'agent', agent: liveAgent, store: this.manager.forGlobal(), workspaceId: undefined }
       }
       return {
         kind: 'agent',
@@ -366,39 +419,25 @@ export class KnowledgeUiRemote extends TypertRemoteService {
         workspaceId: workspace?.workspaceId,
       }
     }
+
     if (this.manager.forGlobal === undefined || !await this.isAuthenticatedRootSession(trimmed, signal)) {
       throw new Error(`knowledge: 会话 ${trimmed} 不是当前存活的根会话 Agent。`)
     }
     const matches = this.ctx.get('workspaceRegistry')?.list().filter(ws => ws.sessionIds.some(s => s === trimmed)) ?? []
-    if (matches.length > 1) {
-      throw new Error('knowledge: 当前会话具有多个官方工作区成员关系，拒绝歧义检索。')
-    }
+    if (matches.length > 1) throw new Error('knowledge: 当前会话具有多个官方工作区成员关系，拒绝歧义检索。')
     const ws = matches[0]
     if (ws !== undefined) {
       const resolved = await this.resolveRegisteredStore(ws.id, signal ?? this.lifetime)
-      return {
-        kind: 'session',
-        sessionId: trimmed,
-        store: resolved.store,
-        workspaceId: ws.id,
-      }
+      return { kind: 'session', sessionId: trimmed, store: resolved.store, workspaceId: ws.id }
     }
-    return {
-      kind: 'session',
-      sessionId: trimmed,
-      store: this.manager.forGlobal(),
-      workspaceId: undefined,
-    }
+    return { kind: 'session', sessionId: trimmed, store: this.manager.forGlobal(), workspaceId: undefined }
   }
 
-  private sameSessionTarget(
-    left: Awaited<ReturnType<KnowledgeUiRemote['resolveSessionTarget']>>,
-    right: Awaited<ReturnType<KnowledgeUiRemote['resolveSessionTarget']>>,
-  ): boolean {
-    if (left.kind !== right.kind || left.workspaceId !== right.workspaceId || left.store !== right.store) {
-      return false
-    }
-    return left.kind !== 'agent' || right.kind !== 'agent' || left.agent === right.agent
+  private sameSessionTarget(left: SessionTarget, right: SessionTarget): boolean {
+    return left.kind === right.kind
+      && left.workspaceId === right.workspaceId
+      && left.store === right.store
+      && (left.kind !== 'agent' || right.kind !== 'agent' || left.agent === right.agent)
   }
 
   private async resolveRegisteredStore(workspaceId: string, signal: AbortSignal): Promise<{
@@ -448,659 +487,6 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     }
   }
 
-  /**
-   * Read the active backend's non-secret connection state.
-   * @param signal - Request cancellation signal.
-   * @returns Current non-secret RAGFlow connection summary.
-   */
-  @Remote
-  async ragflowConnection(signal: AbortSignal): Promise<RagflowConnectionState> {
-    const combined = this.control(signal)
-    const result = await this.ragflow?.connection()
-    combined.throwIfAborted()
-    return result ?? { active: false, endpoint: '', keyConfigured: false }
-  }
-
-  /**
-   * Save a credential for this self-managed service endpoint in the Host credential store.
-   * @param endpoint - Normalized external RAGFlow endpoint URL.
-   * @param key - API key issued by the external RAGFlow service.
-   * @param signal - Request cancellation signal.
-   * @returns True when the credential store accepted the key.
-   */
-  @Remote
-  async setRagflowCredential(endpoint: string, key: string, signal: AbortSignal): Promise<boolean> {
-    const combined = this.control(signal)
-    if (this.ragflow === undefined) throw new Error('knowledge: 当前知识库未使用 RAGFlow。')
-    return this.ragflow.setCredential(endpoint, key, combined)
-  }
-
-  /**
-   * Provision a private dataset for the explicitly requested registered workspace.
-   * @param workspaceId - Registered workspace identity.
-   * @param signal - Request cancellation signal.
-   * @returns Provisioned private dataset identifier.
-   */
-  @Remote({ resources: { workspace: WorkspaceId } })
-  async createPrivateDataset(workspaceId: string, signal: AbortSignal): Promise<string> {
-    const combined = this.control(signal)
-    if (this.ragflow === undefined) throw new Error('knowledge: 当前知识库未使用 RAGFlow。')
-    const { validate } = await this.resolveRegisteredStore(workspaceId, combined)
-    return this.ragflow.createPrivateDataset(workspaceId, combined, validate)
-  }
-
-  /**
-   * Inspect local RAGFlow runtime availability (remote-only mode returns unavailable).
-   * @param signal - Request cancellation signal.
-   * @returns Current runtime status summary.
-   */
-  @Remote
-  async ragflowRuntimeStatus(signal: AbortSignal): Promise<RagflowRuntimeStatus> {
-    const combined = this.control(signal)
-    if (this.ragflow?.runtime !== undefined) return this.ragflow.runtime.status(combined)
-    return UNAVAILABLE_RAGFLOW_RUNTIME_STATUS
-  }
-
-  /**
-   * Legacy local RAGFlow runtime start hook (remote-only mode returns unavailable).
-   * @param signal - Request cancellation signal.
-   * @returns Current runtime status summary.
-   */
-  @Remote
-  async ragflowRuntimeStart(signal: AbortSignal): Promise<RagflowRuntimeStatus> {
-    const combined = this.control(signal)
-    if (this.ragflow?.runtime !== undefined) return this.ragflow.runtime.start(combined)
-    return UNAVAILABLE_RAGFLOW_RUNTIME_STATUS
-  }
-
-  /**
-   * Legacy local RAGFlow runtime stop hook (remote-only mode returns unavailable).
-   * @param signal - Request cancellation signal.
-   * @returns Current runtime status summary.
-   */
-  @Remote
-  async ragflowRuntimeStop(signal: AbortSignal): Promise<RagflowRuntimeStatus> {
-    const combined = this.control(signal)
-    if (this.ragflow?.runtime !== undefined) return this.ragflow.runtime.stop(combined)
-    return UNAVAILABLE_RAGFLOW_RUNTIME_STATUS
-  }
-
-  /**
-   * Probe loopback Ollama and LM Studio endpoints for ready local embedding models.
-   * @param signal - Request cancellation signal.
-   * @returns Per-target probe outcomes in default target order.
-   */
-  @Remote
-  async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]> {
-    const combined = this.control(signal)
-    const { outcomes } = await discoverLocalEmbeddingEndpoints({ signal: combined })
-    combined.throwIfAborted()
-    return outcomes
-  }
-
-  /**
-   * Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint.
-   * Automatically resolves stored Bailian credentials when testing an official DashScope HTTPS host without an explicit key.
-   * @param request - Target provider hint, endpoint URL, model identifier, and optional API key.
-   * @param signal - Request cancellation signal.
-   * @returns Discriminated probe result with dimensions and latency, or a secret-redacted error message.
-   */
-  @Remote
-  async testEmbeddingConnection(
-    request: EmbeddingProbeRequest,
-    signal: AbortSignal,
-  ): Promise<EmbeddingProbeResult> {
-    const combined = this.control(signal)
-    let normalizedEndpoint: string
-    try {
-      normalizedEndpoint = normalizeEmbeddingProbeEndpoint(request.endpoint)
-    } catch (error) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        error: error instanceof Error ? error.message : String(error),
-      }
-    }
-
-    const explicitKey = request.apiKey?.trim()
-    let resolvedKey = explicitKey !== undefined && explicitKey.length > 0 ? explicitKey : undefined
-    const provider = request.provider?.trim().toLowerCase()
-    const parsedEndpoint = URL.parse(normalizedEndpoint)
-    const isOfficialBailianHttps = parsedEndpoint !== null
-      && parsedEndpoint.protocol === 'https:'
-      && (parsedEndpoint.hostname === 'dashscope.aliyuncs.com' || parsedEndpoint.hostname === 'dashscope-intl.aliyuncs.com')
-
-    if (resolvedKey === undefined && provider === 'bailian' && !isOfficialBailianHttps) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        error: '百炼词向量仅支持官方 DashScope HTTPS 接口地址。',
-      }
-    }
-
-    if (resolvedKey === undefined && (provider === 'bailian' || (provider === undefined && isOfficialBailianHttps))) {
-      resolvedKey = await readBailianEmbeddingKey(this.ctx.get('credentials'), process.env)
-      combined.throwIfAborted()
-      if (resolvedKey === undefined && provider === 'bailian') {
-        return {
-          ok: false,
-          latencyMs: 0,
-          error: '请先在「模型」或「语音通话」设置中保存百炼 API 密钥。',
-        }
-      }
-    }
-
-    return probeEmbeddingConnection(
-      {
-        ...(request.provider === undefined ? {} : { provider: request.provider }),
-        endpoint: normalizedEndpoint,
-        model: request.model,
-        ...(resolvedKey === undefined ? {} : { apiKey: resolvedKey }),
-      },
-      { signal: combined },
-    )
-  }
-
-  /**
-   * Read the effective source (`custom`, `bundled`, or `none`) and built-in desktop availability
-   * of local CPU PP-OCRv5 runtime and model directories.
-   * @param signal - Request cancellation signal.
-   * @returns Current local PDF OCR source and built-in readiness indicator.
-   */
-  @Remote
-  localPdfOcrStatus(signal: AbortSignal): Promise<KnowledgeLocalPdfOcrStatus> {
-    return Promise.resolve().then(() => {
-      this.control(signal)
-      if (this.getLocalPdfOcrStatus !== undefined) {
-        return this.getLocalPdfOcrStatus()
-      }
-      const bundledAvailable = resolveBundledLocalPdfOcrPaths() !== undefined
-      return { source: bundledAvailable ? 'bundled' : 'none', bundledAvailable }
-    })
-  }
-
-  /**
-   * Inspect candidate local OCR runtime and PP-OCRv5 model directories in a 5-second disposable subprocess.
-   * When both directory inputs are blank and the desktop built-in runtime is present, inspects the built-in paths.
-   * @param runtimeDirectory - Candidate absolute path to the external OCR runtime directory (or empty for bundled check).
-   * @param modelDirectory - Candidate absolute path to the PP-OCRv5 model directory (or empty for bundled check).
-   * @param signal - Request cancellation signal.
-   * @returns Whitelisted package, model hash, and CPU engine initialization diagnostics.
-   */
-  @Remote
-  async inspectLocalPdfOcr(
-    runtimeDirectory: string,
-    modelDirectory: string,
-    signal: AbortSignal,
-  ): Promise<KnowledgeOcrInspectionResult> {
-    const combined = this.control(signal)
-    if (runtimeDirectory.trim().length === 0 && modelDirectory.trim().length === 0) {
-      const bundled = resolveBundledLocalPdfOcrPaths()
-      if (bundled !== undefined) {
-        return inspectLocalPdfOcrDirectories(bundled, combined)
-      }
-    }
-    return inspectLocalPdfOcrDirectories({ runtimeDirectory, modelDirectory }, combined)
-  }
-
-  /**
-   * Read index status for a registered workspace, including those without open Sessions.
-   * @param workspaceId - Registered workspace identity.
-   * @param signal - Request cancellation signal.
-   * @returns Current committed index status.
-   */
-  @Remote({ resources: { workspace: WorkspaceId } })
-  async workspaceStatus(workspaceId: string, signal: AbortSignal): Promise<KnowledgeStatus> {
-    const combined = this.control(signal)
-    const { store, validate } = await this.resolveRegisteredStore(workspaceId, combined)
-    const status = await store.status(combined)
-    await validate()
-    return status
-  }
-
-  /**
-   * Revoke the owner-selected original and its retained revisions after checking the observed version.
-   * @param workspaceId - Registered workspace identity.
-   * @param path - Logical `.avenlo/knowledge/` document path.
-   * @param expectedSha256 - Observed current SHA-256 digest.
-   * @param expectedRevisionId - Observed current UUIDv4 revision identifier.
-   * @param signal - Request cancellation signal.
-   */
-  @Remote({ resources: { workspace: WorkspaceId } })
-  async removeWorkspaceOriginal(
-    workspaceId: string, path: string, expectedSha256: string, expectedRevisionId: string, signal: AbortSignal,
-  ): Promise<void> {
-    const combined = this.control(signal)
-    if (!/^[a-f0-9]{64}$/u.test(expectedSha256) || !KNOWLEDGE_REVISION_ID.test(expectedRevisionId)) throw new Error('knowledge: 资料版本无效。')
-    const { store, validate } = await this.resolveRegisteredStore(workspaceId, combined)
-    if (!store.removeOriginal) throw new Error('knowledge: 当前后端不支持移除原件。')
-    try {
-      await store.removeOriginal(path, expectedSha256, combined, validate, expectedRevisionId)
-      this.onStoreMutated?.()
-      emitKnowledgeRevisionChanged(this.ctx, {
-        workspaceId,
-        reason: 'document-removed',
-      })
-    } catch (error) {
-      if (error instanceof KnowledgeUploadError && error.code === 'knowledge/version-conflict') {
-        throw new RemoteError(error.code, error.message, {}, { cause: error })
-      }
-      throw error
-    }
-    await validate()
-  }
-
-  /**
-   * Follow committed index updates for a registered workspace.
-   * @param workspaceId - Registered workspace identity.
-   * @param signal - Stream cancellation signal.
-   * @returns Initial and subsequent committed status snapshots.
-   */
-  @Remote({ mode: 'stream', resources: { workspace: WorkspaceId } })
-  async * watchWorkspaceStatus(workspaceId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus> {
-    const combined = this.control(signal)
-    const { store, validate } = await this.resolveRegisteredStore(workspaceId, combined)
-    for await (const status of store.watchStatus(combined)) {
-      await validate()
-      if (combined.aborted) return
-      yield status
-    }
-  }
-
-  /**
-   * Incrementally synchronize the registered workspace or selected relative paths within it.
-   * @param workspaceId - Registered workspace identity.
-   * @param paths - Relative targets or undefined for a complete scan.
-   * @param signal - Request cancellation signal.
-   * @returns Committed index synchronization summary.
-   */
-  @Remote({ resources: { workspace: WorkspaceId } })
-  async syncWorkspace(workspaceId: string, paths: readonly string[] | undefined, signal: AbortSignal): Promise<KnowledgeSyncSummary> {
-    const combined = this.control(signal)
-    if (paths?.some(path => parse(path.trim()).root !== '') === true) {
-      throw new Error('knowledge: 局部同步只接受工作区内的相对路径。')
-    }
-    const { store, validate } = await this.resolveRegisteredStore(workspaceId, combined)
-    const summary = await store.sync({ ...(paths === undefined ? {} : { paths }), signal: combined, validateWorkspace: validate })
-    this.onStoreMutated?.()
-    emitKnowledgeRevisionChanged(this.ctx, {
-      workspaceId,
-      reason: 'workspace-synced',
-    })
-    return summary
-  }
-
-  /**
-   * Return a page of file diagnostics for the registered workspace's existing index.
-   * @param workspaceId - Registered workspace identity.
-   * @param offset - Zero-based first row.
-   * @param limit - Page size between 1 and 100.
-   * @param signal - Request cancellation signal.
-   * @returns Sorted file metadata without the underlying document text.
-   */
-  @Remote({ resources: { workspace: WorkspaceId } })
-  async workspaceFiles(workspaceId: string, offset: number, limit: number, signal: AbortSignal): Promise<KnowledgeFilePage> {
-    const combined = this.control(signal)
-    const { store, validate } = await this.resolveRegisteredStore(workspaceId, combined)
-    const page = await store.files(offset, limit, combined)
-    await validate()
-    return page
-  }
-
-  private normalizeSearchFilter(filter: KnowledgeSearchFilter | undefined): KnowledgeSearchFilter {
-    if (filter === undefined) return {}
-    const trimmedPrefix = filter.pathPrefix?.trim()
-    const trimmedLibraryId = filter.libraryId?.trim()
-    return {
-      ...(trimmedPrefix !== undefined && trimmedPrefix.length > 0 ? { pathPrefix: trimmedPrefix } : {}),
-      ...(trimmedLibraryId !== undefined && trimmedLibraryId.length > 0 ? { libraryId: trimmedLibraryId } : {}),
-      ...(filter.formats === undefined ? {} : { formats: filter.formats }),
-    }
-  }
-
-  /**
-   * Incrementally synchronize the registered workspace and search its index with optional path/format filters.
-   * @param workspaceId - Registered workspace identity.
-   * @param query - Non-empty search text of at most 256 characters after trimming.
-   * @param filter - Optional relative path prefix and file-format allowlist.
-   * @param signal - Request cancellation signal.
-   * @returns Up to five ranked, cited excerpts after refreshing changed workspace files.
-   */
-  @Remote({ resources: { workspace: WorkspaceId } })
-  async searchWorkspaceIndex(
-    workspaceId: string,
-    query: string,
-    filter: KnowledgeSearchFilter | undefined,
-    signal: AbortSignal,
-  ): Promise<KnowledgeSearchResponse> {
-    const combined = this.control(signal)
-    const text = this.validateQuery(query)
-    const normalizedFilter = this.normalizeSearchFilter(filter)
-    const { store, validate } = await this.resolveRegisteredStore(workspaceId, combined)
-    const result = await store.search(text, {
-      topK: 5,
-      ...normalizedFilter,
-      signal: combined,
-      validateWorkspace: validate,
-    })
-    await validate()
-    if (store.original) return verifyRagliteSearch(store, workspaceId, result, combined, validate, false)
-    return result
-  }
-
-  private validateQuery(query: string): string {
-    const text = query.trim()
-    if (text.length === 0 || text.length > 256) throw new Error('knowledge: 检索词须为 1–256 个字符。')
-    return text
-  }
-
-  /**
-   * Read the workspace knowledge base index status for a live root Session, or `null` when the Session has no workspace directory.
-   * @param sessionId - Live root Session identifier.
-   * @param signal - Request cancellation signal.
-   * @returns Current workspace knowledge status, or `null` if no workspace folder is associated.
-   */
-  @Remote
-  async status(sessionId: string, signal: AbortSignal): Promise<KnowledgeStatus | null> {
-    const combined = this.control(signal)
-    const target = await this.resolveSessionTarget(sessionId, combined)
-    if (target.store === null) return null
-    const status = await target.store.status(combined)
-    const latest = await this.resolveSessionTarget(sessionId, combined)
-    if (!this.sameSessionTarget(target, latest)) return null
-    return status
-  }
-
-  /**
-   * Follow committed index changes for the owner-selected root Session's current workspace.
-   * @param sessionId - Live or historical root Session identifying the workspace association.
-   * @param signal - Stream cancellation signal.
-   * @returns Current status followed by committed workspace or global changes, or `null` if unbound.
-   */
-  @Remote({ mode: 'stream' })
-  async * watchStatus(sessionId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus | null> {
-    const combined = this.control(signal)
-    const target = await this.resolveSessionTarget(sessionId, combined)
-    if (target.store === null) {
-      if (!combined.aborted) yield null
-      return
-    }
-    for await (const next of target.store.watchStatus(combined)) {
-      const latest = await this.resolveSessionTarget(sessionId, combined)
-      if (!this.sameSessionTarget(target, latest)) return
-      if (combined.aborted) return
-      yield next
-    }
-  }
-
-  /** Incrementally synchronize the selected workspace and verify retrieval against its committed index.
-   * @param sessionId - Live or historical root Session identifying the workspace association.
-   * @param query - Non-empty search text of at most 256 characters after trimming.
-   * @param filter - Optional relative path prefix and file-format allowlist.
-   * @param signal - Request cancellation signal.
-   * @returns Up to five ranked, cited excerpts after refreshing changed workspace files.
-   */
-  @Remote
-  async searchIndex(
-    sessionId: string,
-    query: string,
-    filter: KnowledgeSearchFilter | undefined,
-    signal: AbortSignal,
-  ): Promise<KnowledgeSearchResponse> {
-    const combined = this.control(signal)
-    const text = this.validateQuery(query)
-    const normalizedFilter = this.normalizeSearchFilter(filter)
-    const target = await this.resolveSessionTarget(sessionId, combined)
-    const store = target.store
-    if (store === null) throw new Error('knowledge: 当前会话未关联工作区，无法检索。')
-    const validateWorkspace = async () => {
-      combined.throwIfAborted()
-      const latest = await this.resolveSessionTarget(sessionId, combined)
-      if (!this.sameSessionTarget(target, latest)) {
-        throw new Error('knowledge: 工作区关联已变化，请重试。')
-      }
-    }
-    const result = await store.search(text, { topK: 5, ...normalizedFilter, signal: combined, validateWorkspace })
-    await validateWorkspace()
-    if (store.original !== undefined) {
-      return verifyRagliteSearch(store, target.workspaceId, result, combined, validateWorkspace, false)
-    }
-    return result
-  }
-
-  /**
-   * Run an incremental synchronization on the workspace or global store associated with a root Session.
-   * @param sessionId - Live or historical root Session identifier.
-   * @param signal - Request cancellation signal.
-   * @returns Synchronization summary for the Session's knowledge scope.
-   */
-  @Remote
-  async sync(sessionId: string, signal: AbortSignal): Promise<KnowledgeSyncSummary> {
-    const combined = this.control(signal)
-    const target = await this.resolveSessionTarget(sessionId, combined)
-    const store = target.store
-    if (store === null) {
-      throw new Error('knowledge: 当前会话未关联工作区目录，无法执行同步。')
-    }
-    const summary = await store.sync({
-      signal: combined,
-      validateWorkspace: async () => {
-        combined.throwIfAborted()
-        const latest = await this.resolveSessionTarget(sessionId, combined)
-        if (!this.sameSessionTarget(target, latest)) {
-          throw new Error('knowledge: 工作区关联已变化，请重试。')
-        }
-      },
-    })
-    this.onStoreMutated?.()
-    emitKnowledgeRevisionChanged(this.ctx, {
-      ...(target.workspaceId === undefined ? {} : { workspaceId: target.workspaceId }),
-      reason: 'workspace-synced',
-    })
-    return summary
-  }
-
-  /**
-   * Import one local file from a Host sibling plugin directly into the Session's knowledge store.
-   * @param sessionId - Live or historical root Session identifier.
-   * @param filePath - Canonical readable local file path.
-   * @param name - Display filename for the upload.
-   * @param signal - Request cancellation signal.
-   * @returns Upload result preserving structured `KnowledgeUploadError` details.
-   */
-  async importLocalFileForSession(
-    sessionId: string,
-    filePath: string,
-    name: string,
-    signal: AbortSignal,
-  ): Promise<KnowledgeUploadResult> {
-    const combined = AbortSignal.any([this.lifetime, signal])
-    try {
-      combined.throwIfAborted()
-      const target = await this.resolveSessionTarget(sessionId, combined)
-      if (target.store === null) {
-        return {
-          ok: false,
-          error: {
-            code: 'knowledge/workspace-unavailable',
-            message: '当前会话未关联工作区或资料库，无法存入知识库。',
-            details: {},
-          },
-        }
-      }
-      const validateWorkspace = async () => {
-        combined.throwIfAborted()
-        const latest = await this.resolveSessionTarget(sessionId, combined)
-        if (!this.sameSessionTarget(target, latest)) {
-          throw new KnowledgeUploadError('knowledge/workspace-unavailable', '工作区或会话状态已变化，请重试。')
-        }
-      }
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          const stream = createReadStream(filePath)
-          stream.on('data', (chunk) => {
-            controller.enqueue(typeof chunk === 'string' ? Buffer.from(chunk) : new Uint8Array(chunk))
-          })
-          stream.once('end', () => {
-            controller.close()
-          })
-          stream.once('error', (error) => {
-            controller.error(error)
-          })
-          combined.addEventListener('abort', () => {
-            stream.destroy()
-          }, { once: true })
-        },
-      })
-      const value = await target.store.importOriginal({
-        name,
-        body,
-        signal: combined,
-        validateWorkspace,
-        reportIncomplete: (error) => {
-          const tag = error instanceof Error ? error.name : typeof error
-          this.ctx.logger.warn('avenlo-knowledge: 桌宠导入清理或索引未完成（%s）', tag)
-        },
-      })
-      await validateWorkspace()
-      this.onStoreMutated?.()
-      emitKnowledgeRevisionChanged(this.ctx, {
-        ...(target.workspaceId === undefined ? {} : { workspaceId: target.workspaceId }),
-        ...(value.file?.libraryId === undefined ? {} : { libraryId: value.file.libraryId }),
-        reason: 'document-imported',
-      })
-      return { ok: true, value }
-    } catch (error) {
-      if (combined.aborted) {
-        return { ok: false, error: { code: 'knowledge/upload-cancelled', message: '导入已取消。', details: {} } }
-      }
-      if (error instanceof KnowledgeUploadError) {
-        return { ok: false, error: { code: error.code, message: error.message, details: {} } }
-      }
-      const tag = error instanceof Error ? error.name : typeof error
-      this.ctx.logger.warn('avenlo-knowledge: 桌宠导入知识库失败（%s）', tag)
-      return {
-        ok: false,
-        error: {
-          code: 'knowledge/upload-failed',
-          message: '无法存入知识库，请检查文件格式或目录权限后重试。',
-          details: {},
-        },
-      }
-    }
-  }
-
-  /**
-   * Read a bounded knowledge-base passage for a Host sibling plugin (e.g. `avenlo_graph_read_material` resolving `kb` sources).
-   * Attempts direct `store.read` by path/page/line first, falling back to a bounded index search when exact path lookup misses.
-   * @param sessionId - Live or historical root Session identifier.
-   * @param request - Target knowledge source coordinates (`path`, `label`, `page`, `line`, `maxChars`).
-   * @param signal - Optional cancellation signal.
-   * @returns Structured excerpt result with `found: true` and bounded content, or `found: false` when unavailable.
-   */
-  async readSourceForSession(
-    sessionId: string,
-    request: {
-      readonly path?: string
-      readonly label?: string
-      readonly page?: number
-      readonly line?: number
-      readonly maxChars?: number
-    },
-    signal?: AbortSignal,
-  ): Promise<{
-    readonly found: boolean
-    readonly path?: string
-    readonly content?: string
-    readonly page?: number
-    readonly startLine?: number
-    readonly endLine?: number
-    readonly section?: string
-    readonly libraryName?: string
-    readonly truncated?: boolean
-    readonly reason?: string
-  }> {
-    const combined = signal === undefined ? this.lifetime : AbortSignal.any([this.lifetime, signal])
-    combined.throwIfAborted()
-    const target = await this.resolveSessionTarget(sessionId, combined)
-    const store = target.store
-    if (store === null) {
-      return { found: false, reason: 'no-knowledge-store' }
-    }
-    const maxChars = Math.max(256, Math.min(32_000, Math.trunc(request.maxChars ?? 16_000)))
-    const cleanPath = typeof request.path === 'string' ? request.path.trim() : ''
-    const cleanLabel = typeof request.label === 'string' ? request.label.trim() : ''
-    const clipContent = (raw: string): { readonly content: string; readonly truncated: boolean } => {
-      if (raw.length <= maxChars) return { content: raw, truncated: false }
-      return { content: raw.slice(0, maxChars), truncated: true }
-    }
-
-    if (cleanPath !== '' && typeof store.read === 'function') {
-      const slice = {
-        ...(typeof request.page === 'number' && Number.isFinite(request.page) && request.page >= 1
-          ? { page: Math.trunc(request.page) }
-          : {}),
-        ...(typeof request.line === 'number' && Number.isFinite(request.line) && request.line >= 1
-          ? { startLine: Math.max(1, Math.trunc(request.line) - 10), endLine: Math.trunc(request.line) + 30 }
-          : {}),
-      }
-      try {
-        const readResult = await store.read(cleanPath, slice, combined)
-        const clipped = clipContent(readResult.content)
-        return {
-          found: true,
-          path: readResult.path,
-          content: clipped.content,
-          ...(readResult.page === undefined ? {} : { page: readResult.page }),
-          ...(readResult.startLine === undefined ? {} : { startLine: readResult.startLine }),
-          ...(readResult.endLine === undefined ? {} : { endLine: readResult.endLine }),
-          ...(readResult.libraryName === undefined ? {} : { libraryName: readResult.libraryName }),
-          ...(clipped.truncated ? { truncated: true } : {}),
-        }
-      } catch {
-        // Fall through to indexed search when direct path lookup does not match exact stored key.
-      }
-    }
-
-    const queryText = (cleanLabel !== '' ? cleanLabel : cleanPath).slice(0, 256).trim()
-    if (queryText === '') {
-      return { found: false, reason: 'empty-source' }
-    }
-    try {
-      const searchRes = await store.search(queryText, {
-        topK: 5,
-        ...(cleanPath !== '' ? { pathPrefix: cleanPath } : {}),
-        signal: combined,
-      })
-      const hits = searchRes.hits.length > 0
-        ? searchRes.hits
-        : (cleanPath !== ''
-          ? (await store.search(queryText, { topK: 5, signal: combined })).hits
-          : [])
-      const best = hits.find(hit => (
-        (cleanPath === '' || hit.path === cleanPath || hit.path.endsWith(`/${cleanPath}`))
-        && (request.page === undefined || hit.page === request.page)
-      )) ?? hits[0]
-      if (best === undefined) {
-        return { found: false, reason: 'not-found' }
-      }
-      const clipped = clipContent(best.snippet)
-      return {
-        found: true,
-        path: best.path,
-        content: clipped.content,
-        ...(best.page === undefined ? {} : { page: best.page }),
-        ...(best.startLine === undefined ? {} : { startLine: best.startLine }),
-        ...(best.endLine === undefined ? {} : { endLine: best.endLine }),
-        ...(best.section === undefined ? {} : { section: best.section }),
-        ...(best.libraryName === undefined ? {} : { libraryName: best.libraryName }),
-        ...(clipped.truncated ? { truncated: true } : {}),
-      }
-    } catch {
-      return { found: false, reason: 'search-failed' }
-    }
-  }
-
   private requireLibraries() {
     const libraries = this.manager.libraries
     if (libraries === undefined) {
@@ -1124,69 +510,438 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     return { root: resolved.path, hash: resolved.hash, workspaceId: WorkspaceId(trimmed) }
   }
 
-  /**
-   * List all standalone RAGLite libraries, automatically adopting any legacy workspace directories.
-   * @param signal - Request cancellation signal.
-   * @returns Sorted independent library summaries with attachment metadata.
-   */
-  @Remote
-  async listLibraries(signal: AbortSignal): Promise<readonly KnowledgeLibrarySummary[]> {
-    const combined = this.control(signal)
-    return this.requireLibraries().listLibraries(combined)
+  private async resolveTargetStore(target: StoreTargetSpec, combined: AbortSignal): Promise<ResolvedTargetStore> {
+    if (target.kind === 'workspace') {
+      const { store, validate } = await this.resolveRegisteredStore(target.workspaceId, combined)
+      return { store, validate, workspaceId: target.workspaceId }
+    }
+    const consent = await this.resolveConsentWorkspace(target.libraryId, target.workspaceId, combined)
+    const { store } = await this.requireLibraries().forLibrary(target.libraryId, consent, combined)
+    const validate = async () => {
+      combined.throwIfAborted()
+      if (target.workspaceId !== undefined) await this.resolveConsentWorkspace(target.libraryId, target.workspaceId, combined)
+    }
+    return {
+      store,
+      validate,
+      libraryId: target.libraryId,
+      ...pickDefined({ workspaceId: consent?.workspaceId }),
+    }
   }
 
-  /**
-   * Create a new named independent RAGLite library.
-   * @param name - Display name (1–80 characters).
-   * @param signal - Request cancellation signal.
-   * @returns Newly created library summary.
-   */
+  private async runStoreStatus(target: StoreTargetSpec, combined: AbortSignal): Promise<KnowledgeStatus> {
+    const { store, validate } = await this.resolveTargetStore(target, combined)
+    const status = await store.status(combined)
+    await validate()
+    return status
+  }
+
+  private async runStoreFiles(
+    target: StoreTargetSpec,
+    offset: number,
+    limit: number,
+    combined: AbortSignal,
+  ): Promise<KnowledgeFilePage> {
+    const { store, validate } = await this.resolveTargetStore(target, combined)
+    const page = await store.files(offset, limit, combined)
+    await validate()
+    return page
+  }
+
+  private async runStoreSync(
+    target: StoreTargetSpec,
+    paths: readonly string[] | undefined,
+    combined: AbortSignal,
+  ): Promise<KnowledgeSyncSummary> {
+    if (paths !== undefined && !syncPathsSchema.safeParse(paths).success) {
+      throw new Error('knowledge: 局部同步只接受工作区内的相对路径。')
+    }
+    const { store, validate, workspaceId, libraryId } = await this.resolveTargetStore(target, combined)
+    const summary = await store.sync({
+      ...pickDefined({ paths }),
+      signal: combined,
+      validateWorkspace: validate,
+    })
+    this.onStoreMutated?.()
+    emitKnowledgeRevisionChanged(this.ctx, {
+      ...pickDefined({ workspaceId, libraryId }),
+      reason: 'workspace-synced',
+    })
+    return summary
+  }
+
+  private async runStoreSearch(
+    target: StoreTargetSpec,
+    query: string,
+    filter: KnowledgeSearchFilter | undefined,
+    combined: AbortSignal,
+  ): Promise<KnowledgeSearchResponse> {
+    const text = validateQuery(query)
+    const normalizedFilter = normalizeSearchFilter(filter)
+    const { store, validate, workspaceId } = await this.resolveTargetStore(target, combined)
+    const result = await store.search(text, {
+      topK: 5,
+      ...normalizedFilter,
+      signal: combined,
+      validateWorkspace: validate,
+    })
+    await validate()
+    return store.original !== undefined
+      ? verifyRagliteSearch(store, workspaceId ?? '', result, combined, validate, false)
+      : result
+  }
+
+  private async runRemoveOriginal(
+    target: StoreTargetSpec,
+    path: string,
+    expectedSha256: string,
+    expectedRevisionId: string,
+    combined: AbortSignal,
+  ): Promise<void> {
+    if (!revisionPairSchema.safeParse({ expectedSha256, expectedRevisionId }).success) {
+      throw new Error('knowledge: 资料版本无效。')
+    }
+    const { store, validate, workspaceId, libraryId } = await this.resolveTargetStore(target, combined)
+    if (!store.removeOriginal) throw new Error('knowledge: 当前后端不支持移除原件。')
+    try {
+      await store.removeOriginal(path, expectedSha256, combined, validate, expectedRevisionId)
+      this.onStoreMutated?.()
+      emitKnowledgeRevisionChanged(this.ctx, {
+        ...pickDefined({ workspaceId, libraryId }),
+        reason: 'document-removed',
+      })
+    } catch (error) {
+      if (error instanceof KnowledgeUploadError && error.code === 'knowledge/version-conflict') {
+        throw new RemoteError(error.code, error.message, {}, { cause: error })
+      }
+      throw error
+    }
+    await validate()
+  }
+
+  private sessionWorkspaceValidator(sessionId: string, target: SessionTarget, combined: AbortSignal): () => Promise<void> {
+    return async () => {
+      combined.throwIfAborted()
+      const latest = await this.resolveSessionTarget(sessionId, combined)
+      if (!this.sameSessionTarget(target, latest)) throw new Error('knowledge: 工作区关联已变化，请重试。')
+    }
+  }
+
+  private requireRagflow(): RagflowSettingsAccess {
+    if (this.ragflow === undefined) throw new Error('knowledge: 当前知识库未使用 RAGFlow。')
+    return this.ragflow
+  }
+
+  /** Inspect whether the external RAGFlow connection is configured, reachable, and authenticated. */
+  @Remote
+  async ragflowConnection(signal: AbortSignal): Promise<RagflowConnectionState> {
+    this.control(signal).throwIfAborted()
+    if (this.ragflow === undefined) return { active: false, endpoint: '', keyConfigured: false }
+    return this.ragflow.connection()
+  }
+
+  /** Store or update the external RAGFlow endpoint URL and API key. */
+  @Remote
+  async setRagflowCredential(endpoint: string, key: string, signal: AbortSignal): Promise<boolean> {
+    const combined = this.control(signal)
+    return this.requireRagflow().setCredential(endpoint, key, combined)
+  }
+
+  /** Provision a private dataset for the explicitly requested registered workspace. */
+  @Remote({ resources: { workspace: WorkspaceId } })
+  async createPrivateDataset(workspaceId: string, signal: AbortSignal): Promise<string> {
+    const combined = this.control(signal)
+    const ragflow = this.requireRagflow()
+    const { validate } = await this.resolveRegisteredStore(workspaceId, combined)
+    return ragflow.createPrivateDataset(workspaceId, combined, validate)
+  }
+
+  /** Inspect local RAGFlow runtime availability (remote-only mode returns unavailable). */
+  @Remote
+  async ragflowRuntimeStatus(signal: AbortSignal): Promise<RagflowRuntimeStatus> {
+    const combined = this.control(signal)
+    return this.ragflow?.runtime !== undefined ? this.ragflow.runtime.status(combined) : UNAVAILABLE_RAGFLOW_RUNTIME_STATUS
+  }
+
+  /** Legacy local RAGFlow runtime start hook (remote-only mode returns unavailable). */
+  @Remote
+  async ragflowRuntimeStart(signal: AbortSignal): Promise<RagflowRuntimeStatus> {
+    const combined = this.control(signal)
+    return this.ragflow?.runtime !== undefined ? this.ragflow.runtime.start(combined) : UNAVAILABLE_RAGFLOW_RUNTIME_STATUS
+  }
+
+  /** Legacy local RAGFlow runtime stop hook (remote-only mode returns unavailable). */
+  @Remote
+  async ragflowRuntimeStop(signal: AbortSignal): Promise<RagflowRuntimeStatus> {
+    const combined = this.control(signal)
+    return this.ragflow?.runtime !== undefined ? this.ragflow.runtime.stop(combined) : UNAVAILABLE_RAGFLOW_RUNTIME_STATUS
+  }
+
+  /** Probe loopback Ollama and LM Studio endpoints for ready local embedding models. */
+  @Remote
+  async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]> {
+    const result = await discoverLocalEmbeddingEndpoints({ signal: this.control(signal) })
+    return result.outcomes
+  }
+
+  /** Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint. */
+  @Remote
+  async testEmbeddingConnection(request: EmbeddingProbeRequest, signal: AbortSignal): Promise<EmbeddingProbeResult> {
+    const combined = this.control(signal)
+    let normalizedEndpoint: string
+    try {
+      normalizedEndpoint = normalizeEmbeddingProbeEndpoint(request.endpoint)
+    } catch (error) {
+      return { ok: false, latencyMs: 0, error: error instanceof Error ? error.message : String(error) }
+    }
+    const explicitKey = request.apiKey?.trim()
+    let apiKey = explicitKey !== undefined && explicitKey.length > 0 ? explicitKey : undefined
+    const provider = request.provider?.trim().toLowerCase()
+    const parsedEndpoint = URL.parse(normalizedEndpoint)
+    const isOfficialBailianHttps = parsedEndpoint?.protocol === 'https:' && BAILIAN_OFFICIAL_HOSTS.has(parsedEndpoint.hostname)
+
+    if (apiKey === undefined && provider === 'bailian' && !isOfficialBailianHttps) {
+      return { ok: false, latencyMs: 0, error: '百炼词向量仅支持官方 DashScope HTTPS 接口地址。' }
+    }
+    if (apiKey === undefined && (provider === 'bailian' || (provider === undefined && isOfficialBailianHttps))) {
+      apiKey = await readBailianEmbeddingKey(this.ctx.get('credentials'), process.env)
+      combined.throwIfAborted()
+      if (apiKey === undefined && provider === 'bailian') {
+        return { ok: false, latencyMs: 0, error: '请先在「模型」或「语音通话」设置中保存百炼 API 密钥。' }
+      }
+    }
+    return probeEmbeddingConnection(
+      { endpoint: normalizedEndpoint, model: request.model, ...pickDefined({ provider: request.provider, apiKey }) },
+      { signal: combined },
+    )
+  }
+
+  /** Read the effective source (`custom`, `bundled`, or `none`) and availability of local PDF OCR. */
+  @Remote
+  localPdfOcrStatus(signal: AbortSignal): Promise<KnowledgeLocalPdfOcrStatus> {
+    return Promise.resolve().then(() => {
+      this.control(signal)
+      if (this.getLocalPdfOcrStatus !== undefined) return this.getLocalPdfOcrStatus()
+      const bundledAvailable = resolveBundledLocalPdfOcrPaths() !== undefined
+      return { source: bundledAvailable ? 'bundled' : 'none', bundledAvailable }
+    })
+  }
+
+  /** Inspect candidate local OCR runtime and PP-OCRv5 model directories in a disposable subprocess. */
+  @Remote
+  async inspectLocalPdfOcr(
+    runtimeDirectory: string,
+    modelDirectory: string,
+    signal: AbortSignal,
+  ): Promise<KnowledgeOcrInspectionResult> {
+    const combined = this.control(signal)
+    if (runtimeDirectory.trim().length === 0 && modelDirectory.trim().length === 0) {
+      const bundled = resolveBundledLocalPdfOcrPaths()
+      if (bundled !== undefined) return inspectLocalPdfOcrDirectories(bundled, combined)
+    }
+    return inspectLocalPdfOcrDirectories({ runtimeDirectory, modelDirectory }, combined)
+  }
+
+  /** Read index status for a registered workspace, including those without open Sessions. */
+  @Remote({ resources: { workspace: WorkspaceId } })
+  async workspaceStatus(workspaceId: string, signal: AbortSignal): Promise<KnowledgeStatus> {
+    return this.runStoreStatus({ kind: 'workspace', workspaceId }, this.control(signal))
+  }
+
+  /** Revoke the owner-selected original and its retained revisions after checking the observed version. */
+  @Remote({ resources: { workspace: WorkspaceId } })
+  async removeWorkspaceOriginal(
+    workspaceId: string, path: string, expectedSha256: string, expectedRevisionId: string, signal: AbortSignal,
+  ): Promise<void> {
+    await this.runRemoveOriginal({ kind: 'workspace', workspaceId }, path, expectedSha256, expectedRevisionId, this.control(signal))
+  }
+
+  /** Follow committed index updates for a registered workspace. */
+  @Remote({ mode: 'stream', resources: { workspace: WorkspaceId } })
+  async * watchWorkspaceStatus(workspaceId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus> {
+    const combined = this.control(signal)
+    const { store, validate } = await this.resolveRegisteredStore(workspaceId, combined)
+    for await (const status of store.watchStatus(combined)) {
+      await validate()
+      if (combined.aborted) return
+      yield status
+    }
+  }
+
+  /** Incrementally synchronize the registered workspace or selected relative paths within it. */
+  @Remote({ resources: { workspace: WorkspaceId } })
+  async syncWorkspace(workspaceId: string, paths: readonly string[] | undefined, signal: AbortSignal): Promise<KnowledgeSyncSummary> {
+    return this.runStoreSync({ kind: 'workspace', workspaceId }, paths, this.control(signal))
+  }
+
+  /** Return a page of file diagnostics for the registered workspace's existing index. */
+  @Remote({ resources: { workspace: WorkspaceId } })
+  async workspaceFiles(workspaceId: string, offset: number, limit: number, signal: AbortSignal): Promise<KnowledgeFilePage> {
+    return this.runStoreFiles({ kind: 'workspace', workspaceId }, offset, limit, this.control(signal))
+  }
+
+  /** Search the registered workspace index with optional path/format filters. */
+  @Remote({ resources: { workspace: WorkspaceId } })
+  async searchWorkspaceIndex(
+    workspaceId: string, query: string, filter: KnowledgeSearchFilter | undefined, signal: AbortSignal,
+  ): Promise<KnowledgeSearchResponse> {
+    return this.runStoreSearch({ kind: 'workspace', workspaceId }, query, filter, this.control(signal))
+  }
+
+  /** Read the workspace knowledge base index status for a live root Session, or `null` when unbound. */
+  @Remote
+  async status(sessionId: string, signal: AbortSignal): Promise<KnowledgeStatus | null> {
+    const combined = this.control(signal)
+    const target = await this.resolveSessionTarget(sessionId, combined)
+    if (target.store === null) return null
+    const status = await target.store.status(combined)
+    const latest = await this.resolveSessionTarget(sessionId, combined)
+    return this.sameSessionTarget(target, latest) ? status : null
+  }
+
+  /** Follow committed index changes for the owner-selected root Session's current workspace. */
+  @Remote({ mode: 'stream' })
+  async * watchStatus(sessionId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus | null> {
+    const combined = this.control(signal)
+    const target = await this.resolveSessionTarget(sessionId, combined)
+    if (target.store === null) {
+      if (!combined.aborted) yield null
+      return
+    }
+    for await (const next of target.store.watchStatus(combined)) {
+      const latest = await this.resolveSessionTarget(sessionId, combined)
+      if (!this.sameSessionTarget(target, latest) || combined.aborted) return
+      yield next
+    }
+  }
+
+  /** Search and verify retrieval against the selected root Session's committed index. */
+  @Remote
+  async searchIndex(
+    sessionId: string, query: string, filter: KnowledgeSearchFilter | undefined, signal: AbortSignal,
+  ): Promise<KnowledgeSearchResponse> {
+    const combined = this.control(signal)
+    const text = validateQuery(query)
+    const normalizedFilter = normalizeSearchFilter(filter)
+    const target = await this.resolveSessionTarget(sessionId, combined)
+    const store = target.store
+    if (store === null) throw new Error('knowledge: 当前会话未关联工作区，无法检索。')
+    const validateWorkspace = this.sessionWorkspaceValidator(sessionId, target, combined)
+    const result = await store.search(text, { topK: 5, ...normalizedFilter, signal: combined, validateWorkspace })
+    await validateWorkspace()
+    return store.original !== undefined
+      ? verifyRagliteSearch(store, target.workspaceId, result, combined, validateWorkspace, false)
+      : result
+  }
+
+  /** Run an incremental synchronization on the workspace or global store associated with a root Session. */
+  @Remote
+  async sync(sessionId: string, signal: AbortSignal): Promise<KnowledgeSyncSummary> {
+    const combined = this.control(signal)
+    const target = await this.resolveSessionTarget(sessionId, combined)
+    const store = target.store
+    if (store === null) throw new Error('knowledge: 当前会话未关联工作区目录，无法执行同步。')
+    const summary = await store.sync({
+      signal: combined,
+      validateWorkspace: this.sessionWorkspaceValidator(sessionId, target, combined),
+    })
+    this.onStoreMutated?.()
+    emitKnowledgeRevisionChanged(this.ctx, { ...pickDefined({ workspaceId: target.workspaceId }), reason: 'workspace-synced' })
+    return summary
+  }
+
+  /** Import one local file from a Host sibling plugin directly into the Session's knowledge store. */
+  async importLocalFileForSession(
+    sessionId: string, filePath: string, name: string, signal: AbortSignal,
+  ): Promise<KnowledgeUploadResult> {
+    const combined = AbortSignal.any([this.lifetime, signal])
+    try {
+      combined.throwIfAborted()
+      const target = await this.resolveSessionTarget(sessionId, combined)
+      if (target.store === null) {
+        return {
+          ok: false,
+          error: { code: 'knowledge/workspace-unavailable', message: '当前会话未关联工作区或资料库，无法存入知识库。', details: {} },
+        }
+      }
+      const validateWorkspace = async () => {
+        combined.throwIfAborted()
+        const latest = await this.resolveSessionTarget(sessionId, combined)
+        if (!this.sameSessionTarget(target, latest)) {
+          throw new KnowledgeUploadError('knowledge/workspace-unavailable', '工作区或会话状态已变化，请重试。')
+        }
+      }
+      const body = createDiskFileStream(filePath, combined)
+      const value = await target.store.importOriginal({
+        name,
+        body,
+        signal: combined,
+        validateWorkspace,
+        reportIncomplete: (error) => {
+          this.ctx.logger.warn('avenlo-knowledge: 桌宠导入清理或索引未完成（%s）', error instanceof Error ? error.name : typeof error)
+        },
+      })
+      await validateWorkspace()
+      this.onStoreMutated?.()
+      emitKnowledgeRevisionChanged(this.ctx, {
+        ...pickDefined({ workspaceId: target.workspaceId, libraryId: value.file?.libraryId }),
+        reason: 'document-imported',
+      })
+      return { ok: true, value }
+    } catch (error) {
+      return this.translateUploadFailure(
+        error, combined, '导入已取消。', '无法存入知识库，请检查文件格式或目录权限后重试。', 'avenlo-knowledge: 桌宠导入知识库失败',
+      )
+    }
+  }
+
+  /** Read a bounded knowledge-base passage for a Host sibling plugin (direct path lookup with search fallback). */
+  async readSourceForSession(
+    sessionId: string,
+    request: SessionSourcePassageRequest,
+    signal?: AbortSignal,
+  ): Promise<SessionSourcePassageResult> {
+    const combined = signal === undefined ? this.lifetime : AbortSignal.any([this.lifetime, signal])
+    combined.throwIfAborted()
+    const target = await this.resolveSessionTarget(sessionId, combined)
+    if (target.store === null) return { found: false, reason: 'no-knowledge-store' }
+    return readSourcePassageFromStore(
+      target.store,
+      request,
+      combined,
+      (error) => { debugKnowledgeOptionalError(this.ctx, 'remote-direct-path-read', error) },
+    )
+  }
+
+  /** List all standalone RAGLite libraries, automatically adopting any legacy workspace directories. */
+  @Remote
+  async listLibraries(signal: AbortSignal): Promise<readonly KnowledgeLibrarySummary[]> {
+    return this.requireLibraries().listLibraries(this.control(signal))
+  }
+
+  /** Create a new standalone named RAGLite library. */
   @Remote
   async createLibrary(name: string, signal: AbortSignal): Promise<KnowledgeLibrarySummary> {
-    const combined = this.control(signal)
-    const created = await this.requireLibraries().createLibrary(name, combined)
-    emitKnowledgeRevisionChanged(this.ctx, {
-      libraryId: created.id,
-      reason: 'library-created',
-    })
+    const created = await this.requireLibraries().createLibrary(name, this.control(signal))
+    emitKnowledgeRevisionChanged(this.ctx, { libraryId: created.id, reason: 'library-created' })
     return created
   }
 
-  /**
-   * Rename an independent RAGLite library without re-indexing its contents.
-   * @param libraryId - Independent library identifier.
-   * @param name - New display name (1–80 characters).
-   * @param signal - Request cancellation signal.
-   * @returns Updated library summary.
-   */
+  /** Rename an existing standalone RAGLite library. */
   @Remote
   async renameLibrary(libraryId: string, name: string, signal: AbortSignal): Promise<KnowledgeLibrarySummary> {
-    const combined = this.control(signal)
-    return this.requireLibraries().renameLibrary(libraryId, name, combined)
+    return this.requireLibraries().renameLibrary(libraryId, name, this.control(signal))
   }
 
-  /**
-   * Permanently delete an independent library and detach it from all workspaces.
-   * @param libraryId - Independent library identifier.
-   * @param signal - Request cancellation signal.
-   */
+  /** Delete an independent RAGLite library and revoke all workspace bindings and files owned by it. */
   @Remote
   async deleteLibrary(libraryId: string, signal: AbortSignal): Promise<void> {
-    const combined = this.control(signal)
-    await this.requireLibraries().deleteLibrary(libraryId, combined)
+    await this.requireLibraries().deleteLibrary(libraryId, this.control(signal))
     this.onStoreMutated?.()
-    emitKnowledgeRevisionChanged(this.ctx, {
-      libraryId,
-      reason: 'library-deleted',
-    })
+    emitKnowledgeRevisionChanged(this.ctx, { libraryId, reason: 'library-deleted' })
   }
 
-  /**
-   * Read the libraries mounted on a registered workspace together with the global library catalog.
-   * @param workspaceId - Registered workspace identifier.
-   * @param signal - Request cancellation signal.
-   * @returns Current workspace library attachments and default upload target.
-   */
+  /** Read the libraries mounted on a registered workspace together with the global library catalog. */
   @Remote({ resources: { workspace: WorkspaceId } })
   async workspaceLibraries(workspaceId: string, signal: AbortSignal): Promise<WorkspaceLibraryBinding> {
     const combined = this.control(signal)
@@ -1194,20 +949,10 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     return this.requireLibraries().workspaceLibraries(WorkspaceId(workspaceId), path, title, combined)
   }
 
-  /**
-   * Replace the mounted library list and default upload target for a registered workspace.
-   * @param workspaceId - Registered workspace identifier.
-   * @param attachedLibraryIds - Ordered library identifiers attached to this workspace.
-   * @param defaultLibraryId - Default upload target library ID, or `null` when detached.
-   * @param signal - Request cancellation signal.
-   * @returns Updated workspace binding state.
-   */
+  /** Replace the mounted library list and default upload target for a registered workspace. */
   @Remote({ resources: { workspace: WorkspaceId } })
   async setWorkspaceLibraries(
-    workspaceId: string,
-    attachedLibraryIds: readonly string[],
-    defaultLibraryId: string | null,
-    signal: AbortSignal,
+    workspaceId: string, attachedLibraryIds: readonly string[], defaultLibraryId: string | null, signal: AbortSignal,
   ): Promise<WorkspaceLibraryBinding> {
     const combined = this.control(signal)
     const { path, title } = await this.resolveRegisteredStore(workspaceId, combined)
@@ -1217,75 +962,31 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     this.onStoreMutated?.()
     emitKnowledgeRevisionChanged(this.ctx, {
       workspaceId,
-      ...(binding.defaultLibraryId === null ? {} : { libraryId: binding.defaultLibraryId }),
+      ...pickDefined({ libraryId: binding.defaultLibraryId ?? undefined }),
       reason: 'workspace-libraries-updated',
     })
     return binding
   }
 
-  /**
-   * Read index statistics for a specific standalone RAGLite library.
-   * @param libraryId - Independent library identifier.
-   * @param signal - Request cancellation signal.
-   * @returns Committed index summary for the target library.
-   */
+  /** Read index statistics for a specific standalone RAGLite library. */
   @Remote
   async libraryStatus(libraryId: string, signal: AbortSignal): Promise<KnowledgeStatus> {
-    const combined = this.control(signal)
-    const { store } = await this.requireLibraries().forLibrary(libraryId, undefined, combined)
-    return store.status(combined)
+    return this.runStoreStatus({ kind: 'library', libraryId }, this.control(signal))
   }
 
-  /**
-   * Read paginated file diagnostics for a specific standalone RAGLite library.
-   * @param libraryId - Independent library identifier.
-   * @param offset - Zero-based starting row.
-   * @param limit - Page size between 1 and 100.
-   * @param signal - Request cancellation signal.
-   * @returns File diagnostic page including vector model keys.
-   */
+  /** Read paginated indexed file metadata for a specific standalone RAGLite library. */
   @Remote
   async libraryFiles(libraryId: string, offset: number, limit: number, signal: AbortSignal): Promise<KnowledgeFilePage> {
-    const combined = this.control(signal)
-    const { store } = await this.requireLibraries().forLibrary(libraryId, undefined, combined)
-    return store.files(offset, limit, combined)
+    return this.runStoreFiles({ kind: 'library', libraryId }, offset, limit, this.control(signal))
   }
 
-  /**
-   * Synchronize a specific standalone RAGLite library (optionally within an attached consented workspace).
-   * @param libraryId - Independent library identifier.
-   * @param workspaceId - Optional attached workspace supplying Bailian consent.
-   * @param signal - Request cancellation signal.
-   * @returns Synchronization summary for the library.
-   */
+  /** Synchronize a specific standalone RAGLite library (optionally within an attached consented workspace). */
   @Remote
-  async syncLibrary(
-    libraryId: string,
-    workspaceId: string | undefined,
-    signal: AbortSignal,
-  ): Promise<KnowledgeSyncSummary> {
-    const combined = this.control(signal)
-    const consent = await this.resolveConsentWorkspace(libraryId, workspaceId, combined)
-    const { store } = await this.requireLibraries().forLibrary(libraryId, consent, combined)
-    const summary = await store.sync({ signal: combined })
-    this.onStoreMutated?.()
-    emitKnowledgeRevisionChanged(this.ctx, {
-      ...(consent?.workspaceId === undefined ? {} : { workspaceId: consent.workspaceId }),
-      libraryId,
-      reason: 'library-synced',
-    })
-    return summary
+  async syncLibrary(libraryId: string, workspaceId: string | undefined, signal: AbortSignal): Promise<KnowledgeSyncSummary> {
+    return this.runStoreSync({ kind: 'library', libraryId, ...pickDefined({ workspaceId }) }, undefined, this.control(signal))
   }
 
-  /**
-   * Search a specific standalone RAGLite library with optional path/format filters.
-   * @param libraryId - Independent library identifier.
-   * @param query - Non-empty search query (1–256 chars).
-   * @param filter - Optional path prefix and format filter.
-   * @param workspaceId - Optional attached workspace supplying Bailian consent and citation binding.
-   * @param signal - Request cancellation signal.
-   * @returns Verified search hits and PDF page citations.
-   */
+  /** Search a specific standalone RAGLite library with optional path/format filters. */
   @Remote
   async searchLibrary(
     libraryId: string,
@@ -1294,56 +995,75 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     workspaceId: string | undefined,
     signal: AbortSignal,
   ): Promise<KnowledgeSearchResponse> {
-    const combined = this.control(signal)
-    const text = this.validateQuery(query)
-    const normalizedFilter = this.normalizeSearchFilter(filter)
-    const consent = await this.resolveConsentWorkspace(libraryId, workspaceId, combined)
-    const { store } = await this.requireLibraries().forLibrary(libraryId, consent, combined)
-    const validate = () => {
-      combined.throwIfAborted()
-      return Promise.resolve()
-    }
-    const result = await store.search(text, { topK: 5, ...normalizedFilter, signal: combined, validateWorkspace: validate })
-    if (store.original) {
-      return verifyRagliteSearch(store, consent?.workspaceId ?? '', result, combined, validate, false)
-    }
-    return result
+    return this.runStoreSearch({ kind: 'library', libraryId, ...pickDefined({ workspaceId }) }, query, filter, this.control(signal))
   }
 
-  /**
-   * Revoke an original stored inside a specific standalone RAGLite library.
-   * @param libraryId - Independent library identifier.
-   * @param path - Logical `.avenlo/knowledge/` path.
-   * @param expectedSha256 - Observed SHA-256 digest.
-   * @param expectedRevisionId - Observed UUIDv4 revision identifier.
-   * @param signal - Request cancellation signal.
-   */
+  /** Revoke an original stored inside a specific standalone RAGLite library. */
   @Remote
   async removeLibraryOriginal(
-    libraryId: string,
-    path: string,
-    expectedSha256: string,
-    expectedRevisionId: string,
-    signal: AbortSignal,
+    libraryId: string, path: string, expectedSha256: string, expectedRevisionId: string, signal: AbortSignal,
   ): Promise<void> {
+    await this.runRemoveOriginal({ kind: 'library', libraryId }, path, expectedSha256, expectedRevisionId, this.control(signal))
+  }
+
+  private async mutateLibraryFolder(
+    action: 'link' | 'unlink',
+    libraryId: string,
+    folderPath: string,
+    combined: AbortSignal,
+  ): Promise<readonly string[]> {
+    const libs = this.requireLibraries()
+    const folders = action === 'link'
+      ? await libs.linkLibraryFolder?.(libraryId, folderPath, combined)
+      : await libs.unlinkLibraryFolder?.(libraryId, folderPath, combined)
+    if (folders === undefined) throw new RemoteError('knowledge/libraries-unsupported', 'knowledge: 当前后端不支持本地目录关联。', {})
+    this.onStoreMutated?.()
+    emitKnowledgeRevisionChanged(this.ctx, { libraryId, reason: action === 'link' ? 'library-folder-linked' : 'library-folder-unlinked' })
+    return folders
+  }
+
+  /** Return canonical local folders linked to a standalone RAGLite library. */
+  @Remote
+  async listLinkedFolders(libraryId: string, signal: AbortSignal): Promise<readonly string[]> {
+    return this.requireLibraries().listLinkedFolders?.(libraryId, this.control(signal)) ?? []
+  }
+
+  /** Link an arbitrary local folder to a standalone library and perform initial delta indexing. */
+  @Remote
+  async linkLibraryFolder(libraryId: string, folderPath: string, signal: AbortSignal): Promise<readonly string[]> {
+    return this.mutateLibraryFolder('link', libraryId, folderPath, this.control(signal))
+  }
+
+  /** Unlink a local folder from a standalone library and purge its indexed documents. */
+  @Remote
+  async unlinkLibraryFolder(libraryId: string, folderPath: string, signal: AbortSignal): Promise<readonly string[]> {
+    return this.mutateLibraryFolder('unlink', libraryId, folderPath, this.control(signal))
+  }
+
+  /** Read a verified citation excerpt with exact quote highlight offsets and live SHA-256 staleness state. */
+  @Remote
+  async readCitationPreview(request: CitationPreviewRequest, signal: AbortSignal): Promise<CitationPreviewResult> {
     const combined = this.control(signal)
-    if (!/^[a-f0-9]{64}$/u.test(expectedSha256) || !KNOWLEDGE_REVISION_ID.test(expectedRevisionId)) {
-      throw new Error('knowledge: 资料版本无效。')
-    }
-    const { store } = await this.requireLibraries().forLibrary(libraryId, undefined, combined)
-    if (!store.removeOriginal) throw new Error('knowledge: 当前后端不支持移除原件。')
-    try {
-      await store.removeOriginal(path, expectedSha256, combined, undefined, expectedRevisionId)
-      this.onStoreMutated?.()
-      emitKnowledgeRevisionChanged(this.ctx, {
-        libraryId,
-        reason: 'document-removed',
-      })
-    } catch (error) {
-      if (error instanceof KnowledgeUploadError && error.code === 'knowledge/version-conflict') {
-        throw new RemoteError(error.code, error.message, {}, { cause: error })
-      }
-      throw error
-    }
+    return readCitationPreviewFromStore(
+      {
+        resolveStoreTarget: (target, sig) => {
+          const cleanWorkspaceId = target.workspaceId?.trim()
+          const validWorkspaceId = cleanWorkspaceId !== undefined && cleanWorkspaceId !== '' ? cleanWorkspaceId : undefined
+          if (target.libraryId !== undefined) {
+            return this.resolveTargetStore({ kind: 'library', libraryId: target.libraryId, ...pickDefined({ workspaceId: validWorkspaceId }) }, sig)
+          }
+          if (validWorkspaceId !== undefined) {
+            return this.resolveTargetStore({ kind: 'workspace', workspaceId: validWorkspaceId }, sig)
+          }
+          if (this.manager.forGlobal !== undefined) {
+            return Promise.resolve({ store: this.manager.forGlobal(), validate: () => { sig.throwIfAborted(); return Promise.resolve() } })
+          }
+          return Promise.reject(new Error('knowledge: 请先指定资料库或工作区。'))
+        },
+        resolveLibraryStorage: (id, sig) => this.manager.libraries?.resolveLibraryStorage?.(id, sig) ?? Promise.resolve(undefined),
+      },
+      request,
+      combined,
+    )
   }
 }

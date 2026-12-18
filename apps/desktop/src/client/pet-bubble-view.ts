@@ -6,6 +6,7 @@ import type { PetBubbleAction } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { PetBubbleCapsule, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { PET_MEMES } from './memes.ts'
 import type { PetBubbleTimerController } from './pet-bubble-controller.ts'
+import { el, pickDefined, runPetClientBestEffort, stopProp } from './pet-document-types.ts'
 import type { PetTactileReactionHelper } from './pet-tactile-reactions.ts'
 
 export interface PetBubbleInteractiveMeta {
@@ -24,13 +25,14 @@ const REFILE_CATEGORIES = [
   '往来沟通', '考勤记录', '临时文件', '待分类',
 ] as const
 
+const RECALL_MAX_AGE_MS = 45_000
+
 function resolveNoticeMemeUrl(imageName: string): string | undefined {
   const trimmed = imageName.trim()
   if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.includes('..') || /[\\/:%?#<>"|*]/u.test(trimmed)) {
     return undefined
   }
-  const bundled = PET_MEMES.find(item => item.name === trimmed)?.url
-  return bundled ?? `memes/${encodeURIComponent(trimmed)}.png`
+  return PET_MEMES.find(item => item.name === trimmed)?.url ?? `memes/${encodeURIComponent(trimmed)}.png`
 }
 
 interface PetBubbleSnapshot {
@@ -41,8 +43,6 @@ interface PetBubbleSnapshot {
   readonly interactiveMeta?: PetBubbleInteractiveMeta
   readonly savedAt: number
 }
-
-const RECALL_MAX_AGE_MS = 45_000
 
 export interface PetBubbleViewHost {
   readonly document: Document
@@ -77,11 +77,7 @@ export interface PetBubbleViewHost {
 
 export interface PetBubbleViewController {
   readonly setStatus: (
-    text: string,
-    ttl?: number,
-    image?: string,
-    detail?: string,
-    interactiveMeta?: PetBubbleInteractiveMeta,
+    text: string, ttl?: number, image?: string, detail?: string, interactiveMeta?: PetBubbleInteractiveMeta,
   ) => void
   readonly clearHistory: () => void
   readonly cancelPendingHold: () => void
@@ -103,23 +99,103 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
   let recallBubble: PetBubbleSnapshot | undefined
 
   const isImportantSnapshot = (snap: PetBubbleSnapshot): boolean => (
-    snap.text !== ''
-    && (snap.interactiveMeta?.priority === 'interactive' || (snap.interactiveMeta?.actions?.length ?? 0) > 0)
+    snap.text !== '' && (snap.interactiveMeta?.priority === 'interactive' || (snap.interactiveMeta?.actions?.length ?? 0) > 0)
   )
+  const cancelPendingHold = (): void => { pendingChipHoldCancel?.(); pendingChipHoldCancel = undefined }
+  const finishActivePtt = (emitRelease: boolean): void => { activeChipPttCleanup?.(emitRelease); activeChipPttCleanup = undefined }
+  const clearHistory = (): void => { currentBubble = undefined; recallBubble = undefined }
 
-  const cancelPendingHold = (): void => {
-    pendingChipHoldCancel?.()
-    pendingChipHoldCancel = undefined
-  }
+  const bindVoiceReplyChip = (
+    chip: HTMLButtonElement,
+    action: PetBubbleAction,
+    emitBubbleAction: (actionId: string, sessionId?: string, draft?: string) => void,
+    setStatusClear: () => void,
+  ): void => {
+    chip.title = '点按开始语音回复，再点发送；长按说话，松开即发送（全局语音快捷键可在设置中配置）'
+    let holdTimer: ReturnType<typeof setTimeout> | undefined
+    let pttStarted = false, suppressNextClick = false, windowReleaseBound = false, startedGeneration = 0
+    let capturedPointerId: number | undefined, activePointerId: number | undefined
+    let finishRef = (_emitRelease: boolean): void => {}
 
-  const finishActivePtt = (emitRelease: boolean): void => {
-    activeChipPttCleanup?.(emitRelease)
-    activeChipPttCleanup = undefined
-  }
+    const matchesActivePointer = (ev: Event): boolean => (
+      activePointerId === undefined || ('pointerId' in ev && typeof ev.pointerId === 'number' && ev.pointerId === activePointerId)
+    )
+    const releasePointer = (): void => {
+      if (capturedPointerId !== undefined && chip.isConnected
+        && typeof chip.hasPointerCapture === 'function' && chip.hasPointerCapture(capturedPointerId)) {
+        const id = capturedPointerId
+        runPetClientBestEffort('bubble-release-pointer-capture', () => { chip.releasePointerCapture(id) })
+      }
+      capturedPointerId = undefined
+    }
+    const onWinRelease = (ev: Event): void => { if (matchesActivePointer(ev)) finishRef(true) }
+    const onWinBlur = (): void => { finishRef(true) }
+    const onDocVis = (): void => { if (document.hidden) finishRef(true) }
+    const setWinListeners = (bind: boolean): void => {
+      if (windowReleaseBound === bind) return
+      windowReleaseBound = bind
+      const op = bind ? 'addEventListener' : 'removeEventListener'
+      view[op]('pointerup', onWinRelease, true)
+      view[op]('pointercancel', onWinRelease, true)
+      view[op]('blur', onWinBlur)
+      document[op]('visibilitychange', onDocVis)
+    }
+    const clearHold = (): void => {
+      if (holdTimer !== undefined) { clearTimeout(holdTimer); holdTimer = undefined }
+      if (pendingChipHoldCancel === cancelLocalHold) pendingChipHoldCancel = undefined
+    }
+    const cleanupCapture = (): void => {
+      setWinListeners(false); releasePointer(); activePointerId = undefined
+      if (activeChipPttCleanup === finishChipPtt) activeChipPttCleanup = undefined
+      setChipPttCapturing(false)
+    }
+    const cancelLocalHold = (): void => { clearHold(); if (!pttStarted) cleanupCapture() }
+    const finishChipPtt = (emitRelease: boolean): void => {
+      clearHold(); cleanupCapture()
+      if (!pttStarted) return
+      pttStarted = false; suppressNextClick = true
+      chip.classList.remove('is-ptt-active'); chip.textContent = action.label
+      const curGen = getGeneration()
+      const releaseGeneration = curGen > 0 ? curGen : startedGeneration
+      if (emitRelease && !isDisposed() && releaseGeneration > 0) {
+        report({ type: 'ptt-voice', generation: releaseGeneration, active: false })
+        if (!isPttFailureNoticeActive()) setStatusInternal('正在识别发送…', 5000)
+      }
+    }
+    finishRef = finishChipPtt
 
-  const clearHistory = (): void => {
-    currentBubble = undefined
-    recallBubble = undefined
+    chip.addEventListener('pointerdown', (event) => {
+      event.stopPropagation()
+      if (event.button !== 0) return
+      onUserGesture?.()
+      const activeGeneration = getGeneration()
+      tactileReactions.maybeBargeInSpeaking(isCallSpeaking(), isCallRequested(), activeGeneration, report)
+      suppressNextClick = false; cancelLocalHold(); activeChipPttCleanup?.(false)
+      activeChipPttCleanup = finishChipPtt; pendingChipHoldCancel = cancelLocalHold
+      startedGeneration = activeGeneration
+      const pointerId = 'pointerId' in event && typeof event.pointerId === 'number' ? event.pointerId : undefined
+      activePointerId = pointerId; setWinListeners(true); setChipPttCapturing(true)
+      if (pointerId !== undefined && typeof chip.setPointerCapture === 'function') {
+        runPetClientBestEffort('bubble-set-pointer-capture', () => { chip.setPointerCapture(pointerId); capturedPointerId = pointerId })
+      }
+      holdTimer = setTimeout(() => {
+        holdTimer = undefined
+        if (pendingChipHoldCancel === cancelLocalHold) pendingChipHoldCancel = undefined
+        if (isDisposed() || getGeneration() !== activeGeneration || activeGeneration <= 0) { finishChipPtt(false); return }
+        pttStarted = true; setPttFailureNoticeActive(false); suppressNextClick = true
+        chip.classList.add('is-ptt-active'); chip.textContent = '松开发送…'
+        report({ type: 'ptt-voice', generation: activeGeneration, active: true })
+      }, 180)
+    })
+    chip.addEventListener('pointerup', onWinRelease)
+    chip.addEventListener('pointercancel', onWinRelease)
+    chip.addEventListener('lostpointercapture', () => { if (chip.isConnected) finishChipPtt(true) })
+    chip.addEventListener('click', (event) => {
+      event.stopPropagation(); onUserGesture?.(); cancelLocalHold()
+      if (suppressNextClick) { suppressNextClick = false; return }
+      setStatusClear()
+      emitBubbleAction(action.id, action.sessionId, action.draft)
+    })
   }
 
   const setStatusInternal = (
@@ -130,463 +206,195 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
     interactiveMeta?: PetBubbleInteractiveMeta,
     isRecallSwap = false,
   ): void => {
-    if (text === '') {
-      clearHistory()
-    } else if (
-      !isRecallSwap
-      && currentBubble !== undefined
-      && currentBubble.text !== text
-      && isImportantSnapshot(currentBubble)
-    ) {
+    if (text === '') clearHistory()
+    else if (!isRecallSwap && currentBubble !== undefined && currentBubble.text !== text && isImportantSnapshot(currentBubble)) {
       recallBubble = currentBubble
     }
     bubbleTimer.clearTimer()
-    pendingChipHoldCancel?.()
-    pendingChipHoldCancel = undefined
+    cancelPendingHold()
     onResetBubbleMeta()
     const validActions = interactiveMeta?.actions?.slice(0, 3) ?? []
     const nextInteractive = text !== '' && (validActions.length > 0 || interactiveMeta?.priority === 'interactive')
     status.classList.toggle('is-work', Boolean(detail) && image === undefined)
     if (text === '') {
-      bubbleTimer.onCleared()
-      setPttFailureNoticeActive(false)
+      bubbleTimer.onCleared(); setPttFailureNoticeActive(false)
       status.replaceChildren()
       status.classList.remove('is-on', 'has-img', 'is-work', 'has-actions', 'is-speaking')
       status.style.removeProperty('--pet-bubble-ttl')
       delete status.dataset.bubblePaused
-      onBubbleCleared?.()
-      onBubbleVisibilityChange?.()
-      requestInputSync()
+      onBubbleCleared?.(); onBubbleVisibilityChange?.(); requestInputSync()
       return
     }
     const nowShown = Date.now()
-    if (recallBubble !== undefined && nowShown - recallBubble.savedAt > RECALL_MAX_AGE_MS) {
-      recallBubble = undefined
-    }
-    const activeSnap: PetBubbleSnapshot = {
-      text,
-      ttl,
-      ...(image === undefined ? {} : { image }),
-      ...(detail === undefined ? {} : { detail }),
-      ...(interactiveMeta === undefined ? {} : { interactiveMeta }),
-      savedAt: nowShown,
-    }
+    if (recallBubble !== undefined && nowShown - recallBubble.savedAt > RECALL_MAX_AGE_MS) recallBubble = undefined
+    const activeSnap: PetBubbleSnapshot = pickDefined({ text, ttl, image, detail, interactiveMeta, savedAt: nowShown })
     currentBubble = activeSnap
-    const canRecallPrev = recallBubble !== undefined && recallBubble.text !== text
-    const makeRecallBtn = (): HTMLButtonElement | undefined => {
-      if (!canRecallPrev) return undefined
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = 'pet-bubble-recall'
-      btn.dataset.petBubbleRecall = ''
-      btn.textContent = '上条'
-      btn.title = '回看上一条被替换的重要消息'
-      btn.setAttribute('aria-label', '回看上一条重要消息')
-      btn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
+    const emitAction = (actionId: string, sessionId?: string, draft?: string): void => {
+      const activeGen = getGeneration()
+      if (activeGen <= 0) return
+      report(pickDefined({
+        type: 'bubble-action' as const, generation: activeGen, actionId,
+        noticeId: interactiveMeta?.noticeId, sessionId: sessionId ?? interactiveMeta?.sessionId, draft,
+      }))
+    }
+    const clearStatus = (): void => { setStatusInternal('', 4500, undefined, undefined, undefined, false) }
+
+    const recallBtn = recallBubble !== undefined && recallBubble.text !== text ? (() => {
+      const btn = el(document, 'button', {
+        className: 'pet-bubble-recall', text: '上条', title: '回看上一条被替换的重要消息',
+        dataset: { petBubbleRecall: '' }, attrs: { type: 'button', 'aria-label': '回看上一条重要消息' },
+      })
+      btn.addEventListener('pointerdown', stopProp)
       btn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        onUserGesture?.()
+        event.stopPropagation(); onUserGesture?.()
         const target = recallBubble
         if (target === undefined) return
         recallBubble = isImportantSnapshot(activeSnap) ? activeSnap : undefined
         setStatusInternal(target.text, target.ttl, target.image, target.detail, target.interactiveMeta, true)
       })
       return btn
-    }
-    const progressBar = document.createElement('span')
-    progressBar.className = 'pet-bubble-progress'
-    progressBar.setAttribute('aria-hidden', 'true')
-    const capsuleEl = interactiveMeta?.capsule === undefined ? undefined : (() => {
-      const badge = document.createElement('span')
-      badge.className = `pet-bubble-capsule is-tone-${interactiveMeta.capsule.tone}`
-      badge.dataset.petBubbleCapsule = interactiveMeta.capsule.tone
-      badge.textContent = interactiveMeta.capsule.label
-      return badge
-    })()
-    const buildActionsRow = (): HTMLDivElement | undefined => {
-      if (validActions.length === 0) return undefined
-      const actionsRow = document.createElement('div')
-      actionsRow.className = 'pet-bubble-actions'
+    })() : undefined
+
+    const progressBar = el(document, 'span', { className: 'pet-bubble-progress', attrs: { 'aria-hidden': 'true' } })
+    const capsuleEl = interactiveMeta?.capsule === undefined ? undefined : el(document, 'span', {
+      className: `pet-bubble-capsule is-tone-${interactiveMeta.capsule.tone}`,
+      text: interactiveMeta.capsule.label,
+      dataset: { petBubbleCapsule: interactiveMeta.capsule.tone },
+    })
+
+    let actionsRow: HTMLDivElement | undefined
+    if (validActions.length > 0) {
+      actionsRow = el(document, 'div', { className: 'pet-bubble-actions' })
       let refilePicker: HTMLDivElement | undefined
       for (const action of validActions) {
-        const chip = document.createElement('button')
-        chip.type = 'button'
-        chip.className = 'pet-bubble-chip'
-        chip.classList.toggle('is-primary', action.primary === true)
-        chip.dataset.petBubbleAction = action.id
-        chip.textContent = action.label
+        const chip = el(document, 'button', {
+          className: `pet-bubble-chip${action.primary === true ? ' is-primary' : ''}`,
+          text: action.label, dataset: { petBubbleAction: action.id }, attrs: { type: 'button' },
+        })
         if (action.id === 'voice-reply') {
-          chip.title = '点按开始语音回复，再点发送；长按说话，松开即发送（全局语音快捷键可在设置中配置）'
-          let holdTimer: ReturnType<typeof setTimeout> | undefined
-          let pttStarted = false
-          let suppressNextClick = false
-          let capturedPointerId: number | undefined
-          let activePointerId: number | undefined
-          let windowReleaseBound = false
-          let startedGeneration = 0
-          let finishChipPttRef = (_emitRelease: boolean): void => {}
-          const matchesActivePointer = (releaseEvent: Event): boolean => {
-            if (activePointerId === undefined) return true
-            return 'pointerId' in releaseEvent
-              && typeof releaseEvent.pointerId === 'number'
-              && releaseEvent.pointerId === activePointerId
-          }
-          const releaseChipPointerCapture = (): void => {
-            if (capturedPointerId !== undefined && chip.isConnected && typeof chip.hasPointerCapture === 'function'
-              && chip.hasPointerCapture(capturedPointerId)) {
-              try { chip.releasePointerCapture(capturedPointerId) } catch (_capErr) { /* Pointer already released. */ }
-            }
-            capturedPointerId = undefined
-          }
-          const onWindowPointerRelease = (releaseEvent: Event): void => {
-            if (!matchesActivePointer(releaseEvent)) return
-            finishChipPttRef(true)
-          }
-          const onWindowBlur = (): void => {
-            finishChipPttRef(true)
-          }
-          const onDocumentVisibility = (): void => {
-            if (document.hidden) finishChipPttRef(true)
-          }
-          const unbindWindowRelease = (): void => {
-            if (!windowReleaseBound) return
-            windowReleaseBound = false
-            view.removeEventListener('pointerup', onWindowPointerRelease, true)
-            view.removeEventListener('pointercancel', onWindowPointerRelease, true)
-            view.removeEventListener('blur', onWindowBlur)
-            document.removeEventListener('visibilitychange', onDocumentVisibility)
-          }
-          const bindWindowRelease = (): void => {
-            if (windowReleaseBound) return
-            windowReleaseBound = true
-            view.addEventListener('pointerup', onWindowPointerRelease, true)
-            view.addEventListener('pointercancel', onWindowPointerRelease, true)
-            view.addEventListener('blur', onWindowBlur)
-            document.addEventListener('visibilitychange', onDocumentVisibility)
-          }
-          const cancelLocalHold = (): void => {
-            if (holdTimer !== undefined) {
-              clearTimeout(holdTimer)
-              holdTimer = undefined
-            }
-            if (pendingChipHoldCancel === cancelLocalHold) pendingChipHoldCancel = undefined
-            if (!pttStarted) {
-              unbindWindowRelease()
-              releaseChipPointerCapture()
-              activePointerId = undefined
-              if (activeChipPttCleanup === finishChipPtt) activeChipPttCleanup = undefined
-              setChipPttCapturing(false)
-            }
-          }
-          const finishChipPtt = (emitRelease: boolean): void => {
-            if (holdTimer !== undefined) {
-              clearTimeout(holdTimer)
-              holdTimer = undefined
-            }
-            if (pendingChipHoldCancel === cancelLocalHold) pendingChipHoldCancel = undefined
-            unbindWindowRelease()
-            releaseChipPointerCapture()
-            activePointerId = undefined
-            if (activeChipPttCleanup === finishChipPtt) activeChipPttCleanup = undefined
-            setChipPttCapturing(false)
-            if (!pttStarted) return
-            pttStarted = false
-            suppressNextClick = true
-            chip.classList.remove('is-ptt-active')
-            chip.textContent = action.label
-            const curGen = getGeneration()
-            const releaseGeneration = curGen > 0 ? curGen : startedGeneration
-            if (emitRelease && !isDisposed() && releaseGeneration > 0) {
-              report({ type: 'ptt-voice', generation: releaseGeneration, active: false })
-              if (!isPttFailureNoticeActive()) setStatus('正在识别发送…', 5000)
-            }
-          }
-          finishChipPttRef = finishChipPtt
-          chip.addEventListener('pointerdown', (event) => {
-            event.stopPropagation()
-            if (event.button !== 0) return
-            onUserGesture?.()
-            const activeGeneration = getGeneration()
-            tactileReactions.maybeBargeInSpeaking(isCallSpeaking(), isCallRequested(), activeGeneration, report)
-            suppressNextClick = false
-            cancelLocalHold()
-            activeChipPttCleanup?.(false)
-            activeChipPttCleanup = finishChipPtt
-            pendingChipHoldCancel = cancelLocalHold
-            startedGeneration = activeGeneration
-            const pointerId = 'pointerId' in event && typeof event.pointerId === 'number' ? event.pointerId : undefined
-            activePointerId = pointerId
-            bindWindowRelease()
-            setChipPttCapturing(true)
-            if (pointerId !== undefined && typeof chip.setPointerCapture === 'function') {
-              try {
-                chip.setPointerCapture(pointerId)
-                capturedPointerId = pointerId
-              } catch (_capErr) { /* Synthetic event without active pointer. */ }
-            }
-            holdTimer = setTimeout(() => {
-              holdTimer = undefined
-              if (pendingChipHoldCancel === cancelLocalHold) pendingChipHoldCancel = undefined
-              if (isDisposed() || getGeneration() !== activeGeneration || activeGeneration <= 0) {
-                finishChipPtt(false)
-                return
-              }
-              pttStarted = true
-              setPttFailureNoticeActive(false)
-              suppressNextClick = true
-              chip.classList.add('is-ptt-active')
-              chip.textContent = '松开发送…'
-              report({ type: 'ptt-voice', generation: activeGeneration, active: true })
-            }, 180)
-          })
-          chip.addEventListener('pointerup', (event) => {
-            if (!matchesActivePointer(event)) return
-            finishChipPtt(true)
-          })
-          chip.addEventListener('pointercancel', (event) => {
-            if (!matchesActivePointer(event)) return
-            finishChipPtt(true)
-          })
-          chip.addEventListener('lostpointercapture', () => {
-            // setStatus() 重建气泡 DOM 销毁旧 chip 时会触发 lostpointercapture；绝不因此中断 window 级释放追踪。
-            if (!chip.isConnected) return
-            finishChipPtt(true)
-          })
-          chip.addEventListener('click', (event) => {
-            event.stopPropagation()
-            onUserGesture?.()
-            cancelLocalHold()
-            if (suppressNextClick) {
-              suppressNextClick = false
-              return
-            }
-            const activeGeneration = getGeneration()
-            const resolvedSessionId = action.sessionId ?? interactiveMeta?.sessionId
-            const resolvedNoticeId = interactiveMeta?.noticeId
-            setStatus('')
-            if (activeGeneration > 0) {
-              report({
-                type: 'bubble-action',
-                generation: activeGeneration,
-                actionId: action.id,
-                ...(resolvedNoticeId === undefined ? {} : { noticeId: resolvedNoticeId }),
-                ...(resolvedSessionId === undefined ? {} : { sessionId: resolvedSessionId }),
-                ...(action.draft === undefined ? {} : { draft: action.draft }),
-              })
-            }
-          })
+          bindVoiceReplyChip(chip, action, emitAction, clearStatus)
         } else {
-          const refileEntryId = action.id === 'refile-organized'
-            && action.draft !== undefined
-            && !action.draft.includes('|')
-            ? action.draft.trim()
-            : ''
-          chip.addEventListener('pointerdown', (event) => { event.stopPropagation() })
+          const refileId = action.id === 'refile-organized' && action.draft !== undefined && !action.draft.includes('|')
+            ? action.draft.trim() : ''
+          chip.addEventListener('pointerdown', stopProp)
           chip.addEventListener('click', (event) => {
-            event.stopPropagation()
-            onUserGesture?.()
-            const activeGeneration = getGeneration()
-            const resolvedSessionId = action.sessionId ?? interactiveMeta?.sessionId
-            const resolvedNoticeId = interactiveMeta?.noticeId
-            if (refileEntryId.length > 0) {
+            event.stopPropagation(); onUserGesture?.()
+            if (refileId.length > 0) {
               if (refilePicker !== undefined) {
                 refilePicker.hidden = !refilePicker.hidden
                 if (isControlsMounted()) layoutStatus()
                 requestInputSync()
                 return
               }
-              const picker = document.createElement('div')
-              picker.className = 'pet-bubble-refile-picker'
-              picker.dataset.petRefilePicker = ''
-              picker.setAttribute('role', 'group')
-              picker.setAttribute('aria-label', '选择归档分类')
-              for (const category of REFILE_CATEGORIES) {
-                const catBtn = document.createElement('button')
-                catBtn.type = 'button'
-                catBtn.className = 'pet-bubble-refile-cat'
-                catBtn.dataset.petRefileCategory = category
-                catBtn.textContent = category
-                catBtn.addEventListener('pointerdown', (catEvent) => { catEvent.stopPropagation() })
-                catBtn.addEventListener('click', (catEvent) => {
-                  catEvent.stopPropagation()
-                  onUserGesture?.()
-                  const gen = getGeneration()
-                  setStatus('')
-                  if (gen > 0) {
-                    report({
-                      type: 'bubble-action',
-                      generation: gen,
-                      actionId: 'refile-organized',
-                      ...(resolvedNoticeId === undefined ? {} : { noticeId: resolvedNoticeId }),
-                      ...(resolvedSessionId === undefined ? {} : { sessionId: resolvedSessionId }),
-                      draft: `${refileEntryId}|${category}`,
-                    })
-                  }
-                })
-                picker.append(catBtn)
-              }
-              refilePicker = picker
-              actionsRow.after(picker)
+              refilePicker = el(document, 'div', {
+                className: 'pet-bubble-refile-picker', dataset: { petRefilePicker: '' },
+                attrs: { role: 'group', 'aria-label': '选择归档分类' },
+                children: REFILE_CATEGORIES.map((category) => {
+                  const catBtn = el(document, 'button', {
+                    className: 'pet-bubble-refile-cat', text: category,
+                    dataset: { petRefileCategory: category }, attrs: { type: 'button' },
+                  })
+                  catBtn.addEventListener('pointerdown', stopProp)
+                  catBtn.addEventListener('click', (catEvent) => {
+                    catEvent.stopPropagation(); onUserGesture?.(); clearStatus()
+                    emitAction('refile-organized', action.sessionId, `${refileId}|${category}`)
+                  })
+                  return catBtn
+                }),
+              })
+              actionsRow?.after(refilePicker)
               bubbleTimer.onShown(Math.max(ttl, 15_000), true)
               if (isControlsMounted()) layoutStatus()
               requestInputSync()
               return
             }
-            setStatus('')
+            clearStatus()
             if (action.id === 'quick-chat' || action.id === 'observe-once' || action.id === 'ask-file') {
               openComposerFromBubble(action.draft)
             }
-            if (activeGeneration > 0) {
-              report({
-                type: 'bubble-action',
-                generation: activeGeneration,
-                actionId: action.id,
-                ...(resolvedNoticeId === undefined ? {} : { noticeId: resolvedNoticeId }),
-                ...(resolvedSessionId === undefined ? {} : { sessionId: resolvedSessionId }),
-                ...(action.draft === undefined ? {} : { draft: action.draft }),
-              })
-            }
+            emitAction(action.id, action.sessionId, action.draft)
           })
         }
         actionsRow.append(chip)
       }
-      return actionsRow
     }
-    const actionsRow = buildActionsRow()
+
     if (image === undefined) {
       status.classList.remove('has-img')
-      const thumbEl = interactiveMeta?.imageName === undefined ? undefined : (() => {
-        const memeUrl = resolveNoticeMemeUrl(interactiveMeta.imageName)
-        if (memeUrl === undefined) return undefined
-        const thumb = document.createElement('img')
-        thumb.className = 'pet-bubble-meme-thumb'
-        thumb.dataset.petBubbleMemeThumb = interactiveMeta.imageName
-        thumb.src = memeUrl
-        thumb.alt = interactiveMeta.imageName
-        thumb.draggable = false
+      const memeUrl = interactiveMeta?.imageName ? resolveNoticeMemeUrl(interactiveMeta.imageName) : undefined
+      let thumbEl: HTMLImageElement | undefined
+      if (memeUrl !== undefined && interactiveMeta?.imageName !== undefined) {
+        const thumb = el(document, 'img', {
+          className: 'pet-bubble-meme-thumb', dataset: { petBubbleMemeThumb: interactiveMeta.imageName },
+        })
+        thumb.src = memeUrl; thumb.alt = interactiveMeta.imageName; thumb.draggable = false
         thumb.addEventListener('error', () => {
-          thumb.hidden = true
-          thumb.style.display = 'none'
-          thumb.dataset.petBubbleMemeError = 'true'
-          requestInputSync()
+          thumb.hidden = true; thumb.style.display = 'none'; thumb.dataset.petBubbleMemeError = 'true'; requestInputSync()
         }, { once: true })
         thumb.addEventListener('load', () => { requestInputSync() }, { once: true })
-        return thumb
-      })()
-      const recallBtn = makeRecallBtn()
-      const bodyNodes: HTMLElement[] = (() => {
-        if (detail) {
-          const title = document.createElement('span')
-          title.className = 'pet-bubble-title'
-          title.textContent = text
-          const subtitle = document.createElement('span')
-          subtitle.className = 'pet-bubble-detail'
-          subtitle.textContent = detail
-          if (thumbEl !== undefined) {
-            const contentCol = document.createElement('div')
-            contentCol.className = 'pet-bubble-content'
-            contentCol.append(...(capsuleEl ? [capsuleEl] : []), title, subtitle)
-            const row = document.createElement('div')
-            row.className = 'pet-bubble-row'
-            row.append(thumbEl, contentCol)
-            return [row]
-          }
-          return [...(capsuleEl ? [capsuleEl] : []), title, subtitle]
-        }
-        const textSpan = document.createElement('span')
-        textSpan.className = 'pet-bubble-text'
-        textSpan.textContent = text
-        const wave = document.createElement('span')
-        wave.className = 'pet-bubble-wave'
-        wave.setAttribute('aria-hidden', 'true')
-        wave.append(document.createElement('i'), document.createElement('i'), document.createElement('i'))
-        textSpan.prepend(wave)
-        if (thumbEl === undefined && capsuleEl === undefined) return [textSpan]
-        const contentCol = document.createElement('div')
-        contentCol.className = 'pet-bubble-content'
-        contentCol.append(...(capsuleEl ? [capsuleEl] : []), textSpan)
-        if (thumbEl === undefined) return [contentCol]
-        const row = document.createElement('div')
-        row.className = 'pet-bubble-row'
-        row.append(thumbEl, contentCol)
-        return [row]
-      })()
+        thumbEl = thumb
+      }
+      const innerNodes: HTMLElement[] = [...(capsuleEl ? [capsuleEl] : [])]
+      if (detail) {
+        innerNodes.push(
+          el(document, 'span', { className: 'pet-bubble-title', text }),
+          el(document, 'span', { className: 'pet-bubble-detail', text: detail }),
+        )
+      } else {
+        const wave = el(document, 'span', {
+          className: 'pet-bubble-wave', attrs: { 'aria-hidden': 'true' },
+          children: [el(document, 'i'), el(document, 'i'), el(document, 'i')],
+        })
+        innerNodes.push(el(document, 'span', { className: 'pet-bubble-text', children: [wave, text] }))
+      }
+      let bodyNodes: HTMLElement[] = innerNodes
+      if (thumbEl !== undefined) {
+        bodyNodes = [el(document, 'div', {
+          className: 'pet-bubble-row',
+          children: [thumbEl, el(document, 'div', { className: 'pet-bubble-content', children: innerNodes })],
+        })]
+      } else if (!detail && capsuleEl !== undefined) {
+        bodyNodes = [el(document, 'div', { className: 'pet-bubble-content', children: innerNodes })]
+      }
       status.replaceChildren(
-        ...(recallBtn ? [recallBtn] : []),
-        ...bodyNodes,
-        ...(actionsRow ? [actionsRow] : []),
-        progressBar,
+        ...(recallBtn ? [recallBtn] : []), ...bodyNodes, ...(actionsRow ? [actionsRow] : []), progressBar,
       )
       status.classList.toggle('has-actions', recallBtn !== undefined || validActions.length > 0)
     } else {
-      const img = document.createElement('img')
-      img.className = 'pet-bubble-img'
-      img.src = image
-      img.alt = text
-      img.draggable = false
+      const img = el(document, 'img', { className: 'pet-bubble-img' })
+      img.src = image; img.alt = text; img.draggable = false
       img.addEventListener('load', () => { requestInputSync() }, { once: true })
-      if (actionsRow !== undefined || Boolean(detail)) {
-        const title = document.createElement('span')
-        title.className = 'pet-bubble-title'
-        title.textContent = text
-        const nodes: HTMLElement[] = [...(capsuleEl ? [capsuleEl] : []), img, title]
-        if (detail) {
-          const subtitle = document.createElement('span')
-          subtitle.className = 'pet-bubble-detail'
-          subtitle.textContent = detail
-          nodes.push(subtitle)
-        }
-        if (actionsRow !== undefined) nodes.push(actionsRow)
-        status.replaceChildren(...nodes, progressBar)
-        status.classList.add('has-img')
-        status.classList.toggle('has-actions', actionsRow !== undefined)
-      } else {
-        status.classList.remove('has-actions')
-        const caption = document.createElement('span')
-        caption.className = 'pet-bubble-caption'
-        caption.textContent = text
-        status.replaceChildren(...(capsuleEl ? [capsuleEl] : []), img, caption, progressBar)
-        status.classList.add('has-img')
-      }
+      const hasRichImg = actionsRow !== undefined || Boolean(detail)
+      status.classList.add('has-img')
+      status.classList.toggle('has-actions', hasRichImg && actionsRow !== undefined)
+      status.replaceChildren(
+        ...(capsuleEl ? [capsuleEl] : []),
+        img,
+        el(document, 'span', { className: hasRichImg ? 'pet-bubble-title' : 'pet-bubble-caption', text }),
+        ...(hasRichImg && detail ? [el(document, 'span', { className: 'pet-bubble-detail', text: detail })] : []),
+        ...(hasRichImg && actionsRow ? [actionsRow] : []),
+        progressBar,
+      )
     }
     status.style.setProperty('--pet-bubble-ttl', `${String(Math.max(1000, Math.round(ttl)))}ms`)
     status.classList.add('is-on')
     status.classList.toggle('is-speaking', isCallSpeaking() && image === undefined)
-    if (bubbleTimer.isHovered() || bubbleTimer.isSpeakingHold() || isCallSpeaking()) {
-      status.dataset.bubblePaused = 'true'
-    } else {
-      delete status.dataset.bubblePaused
-    }
+    if (bubbleTimer.isHovered() || bubbleTimer.isSpeakingHold() || isCallSpeaking()) status.dataset.bubblePaused = 'true'
+    else delete status.dataset.bubblePaused
     onBubbleVisibilityChange?.()
     if (isControlsMounted()) layoutStatus()
     const interactiveOrScrollable = nextInteractive || status.classList.contains('has-actions') || status.classList.contains('is-scrollable')
-    if (onBubbleHoverSync !== undefined) {
-      onBubbleHoverSync(interactiveOrScrollable)
-    } else if (!interactiveOrScrollable) {
-      bubbleTimer.setHovered(false, false)
-    }
+    if (onBubbleHoverSync !== undefined) onBubbleHoverSync(interactiveOrScrollable)
+    else if (!interactiveOrScrollable) bubbleTimer.setHovered(false, false)
     requestInputSync()
     bubbleTimer.onShown(ttl, nextInteractive)
-    onBubblePresented?.({
-      text,
-      isRecallSwap,
-      hasImage: image !== undefined,
-      hasDetail: Boolean(detail),
-    })
-  }
-
-  const setStatus = (
-    text: string,
-    ttl = 4500,
-    image?: string,
-    detail?: string,
-    interactiveMeta?: PetBubbleInteractiveMeta,
-  ): void => {
-    setStatusInternal(text, ttl, image, detail, interactiveMeta, false)
+    onBubblePresented?.({ text, isRecallSwap, hasImage: image !== undefined, hasDetail: Boolean(detail) })
   }
 
   return {
-    setStatus,
+    setStatus: (text, ttl = 4500, image, detail, interactiveMeta) => {
+      setStatusInternal(text, ttl, image, detail, interactiveMeta, false)
+    },
     clearHistory,
     cancelPendingHold,
     finishActivePtt,

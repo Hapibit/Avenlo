@@ -9,8 +9,8 @@
 }
 
 .triggerRow.railRow {
-  width: 36px;
-  margin: 8px 0 10px;
+  width: 34px;
+  margin: 0;
 }
 
 .trigger {
@@ -55,16 +55,16 @@
   outline-offset: 2px;
 }
 
-/* Rail trigger: the same 36x36 box and 12px rounding as the other rail
-   controls. */
+/* Rail trigger: uniform 34x34 box and --dsw-radius-sm rounding matching the other icon-rail controls. */
 .trigger.rail {
   flex: none;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   margin: 0;
   justify-content: center;
   gap: 0;
   padding: 0;
+  border-radius: var(--dsw-radius-sm);
 }
 
 /* Full-viewport layer (figma Mask 501:29946 #000@24%): mask tokens match the

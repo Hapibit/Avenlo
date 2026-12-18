@@ -146,10 +146,11 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
     await ctx.fiber.dispose()
   })
 
-  it('precipitates sessionOwned (ASR-TTS) call transcripts cleanly on hangup and skips empty calls', async () => {
+  it('skips duplicate recordEphemeralCue for sessionOwned (voice-final) turns emitted to live session while preserving settled payload & empty-call safety', async () => {
     const ctx = new Context()
     const recordEphemeralCue = vi.fn(async () => undefined)
     ctx.provide('avenloMemoryConsolidate' as never, { recordEphemeralCue } as never)
+    const settled = vi.fn()
 
     const { agent } = createTestAgent('sess-owned-hangup')
     const { provider, getEvents } = createFakeAliyunProvider({ sessionOwned: true })
@@ -158,6 +159,7 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
       aliyun: provider,
       turnSettleMs: 0,
       turnContinuationMs: 0,
+      onCallTranscriptSettled: settled,
     })
 
     const handle = await registry.start({ sessionId: 'sess-owned-hangup' })
@@ -168,12 +170,17 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
     await handle.close()
 
     await vi.waitFor(() => {
-      expect(recordEphemeralCue).toHaveBeenCalledWith(expect.objectContaining({
-        petId: 'voice',
-        sessionId: 'sess-owned-hangup',
-        userText: '周末我们约好一起重构记忆检索模块',
-      }))
+      expect(settled).toHaveBeenCalledTimes(1)
     })
+    expect(settled.mock.calls[0]?.[0]).toMatchObject({
+      sessionId: 'sess-owned-hangup',
+      commitments: ['周末我们约好一起重构记忆检索模块'],
+      exchanges: [expect.objectContaining({
+        userText: '周末我们约好一起重构记忆检索模块',
+        emittedToSession: true,
+      })],
+    })
+    expect(recordEphemeralCue).not.toHaveBeenCalled()
 
     // A call with zero spoken transcripts safely skips without calling memory.
     recordEphemeralCue.mockClear()
@@ -181,6 +188,84 @@ describe('avenlo-voice post-hangup memory and oral commitment precipitation', ()
     await emptyHandle.close()
     await flushMicrotasks()
     expect(recordEphemeralCue).not.toHaveBeenCalled()
+
+    await ctx.fiber.dispose()
+  })
+
+  it('Audit #09: deduplicates emittedToSession turns, skips Omni verified-ASR delegations, forwards Omni small talk once, and stays idempotent on replay', async () => {
+    const ctx = new Context()
+    const recordEphemeralCue = vi.fn(async () => undefined)
+    const recordVoiceCommitment = vi.fn(async () => undefined)
+    ctx.provide('avenloMemoryConsolidate' as never, { recordEphemeralCue } as never)
+    ctx.provide('avenloCompanion' as never, { recordVoiceCommitment } as never)
+    const settled = vi.fn()
+
+    const firstRes = await precipitateVoiceCallOnHangup({
+      ctx,
+      sessionId: 'sess-audit09',
+      callId: 'call-audit09-replay',
+      at: 1_765_000_000_123,
+      spoken: [
+        { role: 'user', text: '明天记得提醒我更新安全证书', emittedToSession: true, utteranceId: 'utt-1' },
+        { role: 'assistant', text: '好的，我记下了。' },
+        { role: 'user', text: '顺便说一下我平时更喜欢浅烘耶加雪菲咖啡', utteranceId: 'utt-2' },
+        { role: 'assistant', text: '浅烘的果酸和花香会很明显。' },
+      ],
+      onSettled: settled,
+    })
+
+    expect(firstRes).toEqual({ attempted: 2, submittedToMemory: 1, submittedToCompanion: 1 })
+    expect(recordEphemeralCue).toHaveBeenCalledTimes(1)
+    expect(recordEphemeralCue).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'voice',
+      userText: '顺便说一下我平时更喜欢浅烘耶加雪菲咖啡',
+    }))
+    expect(recordVoiceCommitment).toHaveBeenCalledTimes(1)
+    expect(settled).toHaveBeenCalledTimes(1)
+
+    // Replaying the exact same callId must be idempotent and never resubmit to recordEphemeralCue
+    recordEphemeralCue.mockClear()
+    const replayRes = await precipitateVoiceCallOnHangup({
+      ctx,
+      sessionId: 'sess-audit09',
+      callId: 'call-audit09-replay',
+      at: 1_765_000_000_123,
+      spoken: [
+        { role: 'user', text: '顺便说一下我平时更喜欢浅烘耶加雪菲咖啡', utteranceId: 'utt-2' },
+      ],
+    })
+    expect(replayRes.submittedToMemory).toBe(0)
+    expect(recordEphemeralCue).not.toHaveBeenCalled()
+
+    // Omni mode: verified ASR turn dispatched to session must NOT duplicate into recordEphemeralCue,
+    // while Omni-only greeting/small-talk turn still precipitates once.
+    recordEphemeralCue.mockClear()
+    const { agent } = createTestAgent('sess-omni-dedup')
+    const { provider, getEvents } = createFakeAliyunProvider({ sessionOwned: false })
+    const registry = new LiveCallRegistry(() => agent, {
+      ctx,
+      aliyun: provider,
+      turnSettleMs: 0,
+      turnContinuationMs: 0,
+    })
+    const handle = await registry.start({ sessionId: 'sess-omni-dedup' })
+    const events = getEvents()!
+    events.onEvent({ type: 'session.started', session: { id: 'fixture-call' } })
+    events.onFinalTranscript?.('omni-delegated-1', '请帮我排查下刚刚那个构建失败的日志原因')
+    events.onEvent({
+      type: 'turn.done',
+      turn: { role: 'user', transcript: '顺便聊聊我周末打算去郊区爬山看日出' },
+    })
+    await flushMicrotasks()
+    await handle.close()
+
+    await vi.waitFor(() => {
+      expect(recordEphemeralCue).toHaveBeenCalledTimes(1)
+    })
+    expect(recordEphemeralCue).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'voice',
+      userText: '顺便聊聊我周末打算去郊区爬山看日出',
+    }))
 
     await ctx.fiber.dispose()
   })

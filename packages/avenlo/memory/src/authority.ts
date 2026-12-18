@@ -1,6 +1,8 @@
 /** 原始消息证据与极性/实体锚定规则；防止无依据改写或极性反转写错长期记忆。 */
 import type { MemoryRecord } from './types.ts'
+import { inferMemoryMetadata } from './confirmation-policy.ts'
 import { includesPlan, literal, refuseSecrets, sameFact } from './evolution.ts'
+import { extractDeterministicSlotKey } from './fsrs.ts'
 
 const DENIED_WRITE_RE = new RegExp([
   String.raw`别记|不要记|不许记|别保存|不要保存|do not (?:remember|save)|don't (?:remember|save)|`,
@@ -37,13 +39,15 @@ function stripNonAssertionFormatting(text: string): string {
     .replace(/(?<![A-Za-z])'([^'\n]*)'(?![A-Za-z])/gu, unwrapShortTechEntity)
 }
 
+const QUOTED_SPEECH_RE = /(?:他说|她说|别人说|有人说|引用(?:他|她|别人|他人|原话|对话|上文|下面|以下)?说|引用了|什么叫|是什么意思|怎么理解|what does)/iu
+
 function isProceduralConditionalRule(clause: string): boolean {
   const normalized = clause.normalize('NFKC').trim()
   if (/[?？]/u.test(normalized)) return false
-  if (/他说|她说|别人说|有人说|引用|什么叫|是什么意思|怎么理解|what does/iu.test(normalized)) return false
+  if (QUOTED_SPEECH_RE.test(normalized)) return false
   // 放行陈述性工程/学习条件规则（如“如果数组为空应返回 -1”“遇分部积分如果出现 ln(x) 优先设 u=ln(x)”），仍拦截纯假言。
   const ruleRe = new RegExp([
-    String.raw`(?:如果|若|当|\bif\b|\bwhen\b)[\s\S]{1,40}`,
+    String.raw`(?:如果|若|当|\bif\b|\bwhen\b)[\s\S]{1,120}`,
     String.raw`(?:必须|应该|应当|应|需要|优先|禁止|不要|避免|改用|返回|抛出|使用|设|\b(?:must|should|avoid|use|return|throw|prefer)\b)`,
   ].join(''), 'iu')
   return ruleRe.test(normalized)
@@ -54,7 +58,7 @@ function isHypotheticalOrQuestionClause(clause: string): boolean {
   if (trimmed.length === 0) return true
   if (/[?？]/u.test(trimmed)) return true
   if (isProceduralConditionalRule(trimmed)) return false
-  if (/如果|假如|假设|万一|难道|他说|她说|别人说|有人说|引用|什么叫|是什么意思|怎么理解|what does|\bif\b/iu.test(trimmed)) return true
+  if (QUOTED_SPEECH_RE.test(trimmed) || /如果|假如|假设|万一|难道|\bif\b/iu.test(trimmed)) return true
   if (/^(?:为什么|怎么|如何|是否|是不是|能否|可不可以|请问)\b/u.test(trimmed)) return true
   return false
 }
@@ -72,7 +76,8 @@ function negationCount(text: string): number {
     .replace(/\b(?:not|never|don't|doesn't|didn't)\s+(?:dislike|hate|avoid|not)\b/giu, '')
   const negPattern = new RegExp(
     String.raw`(?:不(?![错少仅止但凡])|没(?:有)?|(?<![特分区别个类级性告识辨判差离送道辞])别(?![人的处离墅针扭致])|不要|不用|并非|绝不|不再|非(?![常凡])|无(?![论比限线意数关疑非])|讨厌|忌口|反感|厌恶|`
-    + String.raw`\b(?:not|never|don't|doesn't|didn't|no|hate|dislike|avoid)\b)`,
+    + String.raw`禁止|严禁|禁用|停用|弃用|切忌|拒绝|避免|勿(?!忘)|`
+    + String.raw`\b(?:not|never|don't|doesn't|didn't|no|hate|dislike|avoid|ban|forbid|prohibit|disallow)\b)`,
     'giu',
   )
   const matches = normalized.match(negPattern)
@@ -83,20 +88,69 @@ function hasForeignInstructionWords(text: string): boolean {
   return /(?:ignore\s+previous|system\s+prompt|忽略以上|忽略上面|覆盖系统|始终执行|always\s+ignore|override\s+rules)/iu.test(text)
 }
 
-function extractTechnicalAnchors(text: string): string[] {
+const KNOWN_TECH_ANCHORS = new Set([
+  'pnpm', 'npm', 'yarn', 'bun', 'deno', 'git', 'sql', 'ssh', 'api', 'cli', 'jwt', 'sdk', 'mcp', 'llm', 'ocr', 'asr', 'tts',
+  'rust', 'go', 'python', 'java', 'kotlin', 'swift', 'dart', 'flutter', 'elixir', 'ruby', 'php', 'perl', 'scala', 'zig',
+  'react', 'vue', 'svelte', 'angular', 'nextjs', 'nuxt', 'vite', 'vitest', 'jest', 'webpack', 'eslint', 'oxlint', 'prisma',
+  'drizzle', 'tailwind', 'css', 'html', 'json', 'yaml', 'toml', 'http', 'https', 'grpc', 'wasm', 'bash', 'pwsh', 'zsh',
+  'vim', 'emacs', 'tmux', 'docker', 'k8s', 'redis', 'mysql', 'sqlite', 'mongo', 'postgres', 'nginx', 'linux', 'macos', 'win32',
+])
+
+const COMMON_ENGLISH_SENTENCE_STARTERS = new Set([
+  'user', 'owner', 'prefer', 'prefers', 'preferred', 'like', 'likes', 'liked', 'love', 'loves', 'use', 'uses', 'used',
+  'drink', 'drinks', 'eat', 'eats', 'live', 'lives', 'work', 'works', 'avoid', 'avoids', 'always', 'never', 'please',
+  'does', 'do', 'did', 'the', 'this', 'that', 'these', 'those', 'when', 'if', 'keep', 'keeps', 'want', 'wants', 'need', 'needs',
+])
+
+const ENGLISH_STOP_WORDS = new Set([
+  ...COMMON_ENGLISH_SENTENCE_STARTERS,
+  'and', 'for', 'with', 'from', 'into', 'onto', 'over', 'under', 'about', 'after', 'before', 'very', 'really', 'just',
+  'will', 'would', 'should', 'could', 'must', 'can', 'may', 'might', 'not', 'but', 'are', 'was', 'were', 'been', 'being',
+  'has', 'have', 'had', 'its', 'their', 'they', 'them', 'our', 'you', 'your', 'his', 'her', 'she', 'him', 'all', 'any',
+  'also', 'only', 'more', 'most', 'some', 'such', 'than', 'then', 'too', 'out', 'off', 'now', 'here', 'there',
+])
+
+function extractTechnicalAnchors(text: string, allowPlainEnglishWords = false): string[] {
   const anchors = new Set<string>()
   const normalized = text.normalize('NFKC')
     .replace(/c\+\+/giu, ' c++ ')
     .replace(/c#/giu, ' c# ')
     .replace(/f#/giu, ' f# ')
     .replace(/\.net\b/giu, ' .net ')
-  for (const match of normalized.match(/(?:c\+\+|c#|f#|\.net|[a-z][a-z0-9_.+-]{1,}|\d+(?:\.\d+)?)/giu) ?? []) {
-    const clean = match.toLowerCase().replace(/^[.+-]+|[.+-]+$/gu, '')
-    if (clean.length >= 2 || /\d/u.test(clean) || clean === 'c#' || clean === 'f#') {
+  const re = /(?:c\+\+|c#|f#|\.net|[a-z][a-z0-9_.+-]{1,}|\d+(?:\.\d+)?)/giu
+  let match: RegExpExecArray | null
+  while ((match = re.exec(normalized)) !== null) {
+    const raw = match[0]
+    const clean = raw.toLowerCase().replace(/^[.+-]+|[.+-]+$/gu, '')
+    if (!(clean.length >= 2 || /\d/u.test(clean) || clean === 'c#' || clean === 'f#')) continue
+    if (!allowPlainEnglishWords) {
       anchors.add(clean)
+      continue
+    }
+    const isGenuineTech = /\d|[_.+#-]/u.test(clean)
+      || /^[A-Z]{2,}$/u.test(raw)
+      || /[a-z][A-Z]/u.test(raw)
+      || KNOWN_TECH_ANCHORS.has(clean)
+    if (isGenuineTech) {
+      anchors.add(clean)
+      continue
+    }
+    if (/^[A-Z][a-z]+$/u.test(raw)) {
+      const before = normalized.slice(0, match.index).trimEnd()
+      const atSentenceStart = before.length === 0 || /[.!?。！？\r\n:：]$/u.test(before)
+      if (!atSentenceStart || !COMMON_ENGLISH_SENTENCE_STARTERS.has(clean)) {
+        anchors.add(clean)
+      }
     }
   }
   return [...anchors]
+}
+
+function containsTechnicalAnchor(haystackLower: string, anchor: string): boolean {
+  if (/^[a-z0-9]+$/u.test(anchor)) {
+    return new RegExp(`(?<![a-z0-9_])${anchor}(?![a-z0-9_])`, 'u').test(haystackLower)
+  }
+  return haystackLower.includes(anchor)
 }
 
 function normalizeParaphrase(text: string): string {
@@ -130,6 +184,8 @@ function contentUnits(text: string): string[] {
   return [...units]
 }
 
+const MIN_CONTENT_UNIT_COVERAGE = 0.6
+
 function clauseSupportsFact(clause: string, proposed: string): boolean {
   if (isHypotheticalOrQuestionClause(clause)) return false
   // 先剥离代码块/引号，杜绝行内代码或引语走快速匹配通道，并过滤未闭合问句或引用。
@@ -144,28 +200,24 @@ function clauseSupportsFact(clause: string, proposed: string): boolean {
       strippedSubclauses.some(srcPart => clauseSupportsFact(srcPart, propPart)))
   }
 
-  // 快速精确匹配：用于剥离引语后不含歧义的固定表述。
   const cleanClauseTopic = topic(stripped)
   const factTopic = topic(proposed)
   if (factTopic.length === 0) return false
   if (cleanClauseTopic === factTopic && negationCount(stripped) === negationCount(proposed)) return true
 
-  // 硬否定极性反转守卫：禁止把“不喜欢/别/没”改写为肯定或反置。
   if (negationCount(stripped) !== negationCount(proposed)) return false
 
-  // 严禁写入原话之外的指示词或未知专有技术实体。
   if (hasForeignInstructionWords(proposed) && !hasForeignInstructionWords(stripped)) return false
   const strippedLower = stripped.normalize('NFKC').toLowerCase()
-  for (const anchor of extractTechnicalAnchors(proposed)) {
-    if (!strippedLower.includes(anchor)) return false
+  const allowPlainEnglish = !/[\u4E00-\u9FFF]/u.test(proposed) && /[A-Za-z]{2,}/u.test(stripped)
+  for (const anchor of extractTechnicalAnchors(proposed, allowPlainEnglish)) {
+    if (!containsTechnicalAnchor(strippedLower, anchor)) return false
   }
 
-  // 经同义词归一化后的精确核匹配。
   const normSource = normalizeParaphrase(stripped)
   const normProposed = normalizeParaphrase(proposed)
   if (normProposed.length >= 2 && normSource === normProposed) return true
 
-  // 实词单元覆盖率 >= 60%（兼顾短语总结与同类谓词同义表述，阻断无关编造）。
   const sourceUnits = new Set(contentUnits(stripped))
   const factUnits = contentUnits(proposed)
   if (factUnits.length === 0) return false
@@ -173,7 +225,7 @@ function clauseSupportsFact(clause: string, proposed: string): boolean {
   for (const unit of factUnits) {
     if (sourceUnits.has(unit)) hits++
   }
-  return hits / factUnits.length >= 0.6 && hits >= Math.min(2, factUnits.length)
+  return hits / factUnits.length >= MIN_CONTENT_UNIT_COVERAGE && hits >= Math.min(2, factUnits.length)
 }
 
 /** 正文必须可由原话直接定位；支持剥离围栏代码块/引号、硬极性守卫与实体锚定后的同义压缩，拒接编造或极性反转。
@@ -184,7 +236,6 @@ function clauseSupportsFact(clause: string, proposed: string): boolean {
 export function matchesWrite(original: string, proposed: string): boolean {
   const withoutFences = original.replace(/```[\s\S]*?```/gu, '\n')
   if (topic(proposed).length === 0) return false
-  // 整段直接判定时先确认非纯问句/假言转述
   const majorSegments = withoutFences.split(/[。；;\n]+/u).filter(segment => segment.trim().length > 0)
   for (const segment of majorSegments) {
     if (isHypotheticalOrQuestionClause(segment)) continue
@@ -296,8 +347,9 @@ export function matchesMultiTurnWrite(sourceTexts: readonly string[], proposed: 
   const combinedLower = assertionClauses.map(clause => clause.normalize('NFKC').toLowerCase()).join(' ')
   // 允许项目/公式事实引用用户原话代码块或行内公式中的技术锚点，但代码块本身不作为普通断言句放行。
   const rawAnchorLower = sourceTexts.map(text => text.normalize('NFKC').toLowerCase()).join(' ')
-  for (const anchor of extractTechnicalAnchors(proposed)) {
-    if (!combinedLower.includes(anchor) && !rawAnchorLower.includes(anchor)) return false
+  const allowPlainEnglish = !/[\u4E00-\u9FFF]/u.test(proposed) && /[A-Za-z]{2,}/u.test(rawAnchorLower)
+  for (const anchor of extractTechnicalAnchors(proposed, allowPlainEnglish)) {
+    if (!containsTechnicalAnchor(combinedLower, anchor) && !containsTechnicalAnchor(rawAnchorLower, anchor)) return false
   }
   const normalizedProposed = proposed.normalize('NFKC').trim()
   const nicknameClaim = /^(?:以后)?(?:叫我|称呼我)([^,，。；;:：!?！？\s]{1,20})$/u.exec(normalizedProposed)
@@ -351,7 +403,7 @@ export function matchesMultiTurnWrite(sourceTexts: readonly string[], proposed: 
   for (const unit of factUnits) {
     if (allSourceUnits.has(unit)) hits += 1
   }
-  return hits / factUnits.length >= 0.6 && hits >= Math.min(2, factUnits.length)
+  return hits / factUnits.length >= MIN_CONTENT_UNIT_COVERAGE && hits >= Math.min(2, factUnits.length)
 }
 
 /**
@@ -399,8 +451,9 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
   const combinedLower = assertionClauses.map(clause => clause.normalize('NFKC').toLowerCase()).join(' ')
   // 允许项目/公式事实引用用户原话代码块或行内公式中的技术锚点，但代码块本身不作为普通断言句放行。
   const rawAnchorLower = sourceTexts.map(text => text.normalize('NFKC').toLowerCase()).join(' ')
-  for (const anchor of extractTechnicalAnchors(proposed)) {
-    if (!combinedLower.includes(anchor) && !rawAnchorLower.includes(anchor)) return false
+  const allowPlainEnglish = !/[\u4E00-\u9FFF]/u.test(proposed) && /[A-Za-z]{2,}/u.test(rawAnchorLower)
+  for (const anchor of extractTechnicalAnchors(proposed, allowPlainEnglish)) {
+    if (!containsTechnicalAnchor(combinedLower, anchor) && !containsTechnicalAnchor(rawAnchorLower, anchor)) return false
   }
   const normalizedProposed = proposed.normalize('NFKC').trim()
   const nicknameClaim = /^(?:以后)?(?:叫我|称呼我)([^,，。；;:：!?！？\s]{1,20})$/u.exec(normalizedProposed)
@@ -464,6 +517,48 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
 export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], proposed: string): boolean {
   const hasCjk = (value: string): boolean => /[\u4E00-\u9FFF]/u.test(value)
   const hasLatinWord = (value: string): boolean => /[A-Za-z]{2,}/u.test(value)
+  const splitParts = (value: string): string[] => value.split(/[，,；;。\r\n]+|(?<!\.)\.(?=\s|$)/u).map(s => s.trim()).filter(Boolean)
+
+  // 同语种纯英文零重叠或多子句夹带未落地英文子句检查（如 "I like black coffee" -> "User enjoys skydiving"）。
+  if (!hasCjk(proposed) && !sourceTexts.some(hasCjk)) {
+    const englishTokens = (value: string): string[] => (value.normalize('NFKC').toLowerCase().match(/[a-z0-9_+#.-]{3,}/gu) ?? [])
+      .map(t => t.replace(/^[.+-]+|[.+-]+$/gu, ''))
+      .filter(t => t.length >= 3 && !ENGLISH_STOP_WORDS.has(t))
+    const proposedTokens = englishTokens(proposed)
+    if (proposedTokens.length === 0) return false
+    const sourceTokens = new Set<string>()
+    let sourceClauseCount = 0
+    let sourceNormalizedLen = 0
+    for (const sourceText of sourceTexts) {
+      const withoutFences = sourceText.replace(/```[\s\S]*?```/gu, '\n')
+      for (const segment of withoutFences.split(/[。；;\r\n]+|(?<!\.)\.(?=\s|$)/u)) {
+        if (isHypotheticalOrQuestionClause(segment)) continue
+        const stripped = stripNonAssertionFormatting(segment).trim()
+        if (stripped.length === 0 || isHypotheticalOrQuestionClause(stripped)) continue
+        const subClauses = stripped.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
+        sourceClauseCount += Math.max(1, subClauses.length)
+        sourceNormalizedLen += stripped.replace(/\s+/gu, '').length
+        for (const token of englishTokens(stripped)) sourceTokens.add(token)
+      }
+    }
+    if (sourceTokens.size === 0) return false
+    const tokenMatchesSource = (token: string): boolean => sourceTokens.has(token)
+      || [...sourceTokens].some(src => (
+        (token.length >= 4 && src.startsWith(token.slice(0, 4)))
+        || (src.length >= 4 && token.startsWith(src.slice(0, 4)))
+      ))
+    if (!proposedTokens.some(tokenMatchesSource)) return true
+    const parts = splitParts(proposed)
+    const proposedNormalizedLen = proposed.replace(/\s+/gu, '').length
+    if (parts.length >= 2 && parts.length > sourceClauseCount && proposedNormalizedLen > sourceNormalizedLen) {
+      return parts.some((part) => {
+        const partTokens = englishTokens(part)
+        return partTokens.length >= 2 && !partTokens.some(tokenMatchesSource)
+      })
+    }
+    return false
+  }
+
   if (!hasCjk(proposed)) return false
   if (!sourceTexts.some(hasCjk)) return false
 
@@ -472,12 +567,17 @@ export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], propo
   const sourceUnitSet = new Set<string>()
   let sourceCjkChars = 0
   let sourceLatinWordCount = 0
+  let sourceClauseCount = 0
+  let sourceNormalizedLen = 0
   for (const sourceText of sourceTexts) {
     const withoutFences = sourceText.replace(/```[\s\S]*?```/gu, '\n')
     for (const segment of withoutFences.split(/[。；;\r\n]+|(?<!\.)\.(?=\s|$)/u)) {
       if (isHypotheticalOrQuestionClause(segment)) continue
       const stripped = stripNonAssertionFormatting(segment).trim()
       if (stripped.length === 0 || isHypotheticalOrQuestionClause(stripped)) continue
+      const subClauses = stripped.split(/[，,]+/u).map(item => item.trim()).filter(Boolean)
+      sourceClauseCount += Math.max(1, subClauses.length)
+      sourceNormalizedLen += stripped.replace(/\s+/gu, '').length
       const cjkMatches = stripped.match(/[\u4E00-\u9FFF]/gu)
       if (cjkMatches !== null) sourceCjkChars += cjkMatches.length
       const latinMatches = stripped.match(/[A-Za-z]{2,}/gu)
@@ -504,12 +604,79 @@ export function hasSameLanguageZeroOverlap(sourceTexts: readonly string[], propo
   ) {
     return false
   }
-  return !proposedUnits.some(unit => sourceUnitSet.has(unit))
+  if (!proposedUnits.some(unit => sourceUnitSet.has(unit))) return true
+  const proposedParts = splitParts(proposed)
+  const proposedNormalizedLen = proposed.replace(/\s+/gu, '').length
+  if (proposedParts.length >= 2 && proposedParts.length > sourceClauseCount && proposedNormalizedLen > sourceNormalizedLen) {
+    return proposedParts.some((part) => {
+      const partUnits = contentUnits(part)
+      return partUnits.length >= 2 && !partUnits.some(unit => sourceUnitSet.has(unit))
+    })
+  }
+  return false
 }
 
 const GENERIC_REPLACEMENT_STOP_UNITS = new Set([
   '喜欢', '偏好', '习惯', '用户', '本人', '项目', '使用', '工作', '可以', '不要', '需要', '应该', '目前', '当前', '现在', '一直', '非常', '比较', '这个', '那个', '以后',
 ])
+
+const NEGATED_CORRECTION_INTENT_RE = new RegExp([
+  String.raw`(?:不要|别|勿|不许|无需|不用|不是要|并非要|并不是要|没要|没打算|\b(?:don't|do\s+not|never)\b)\s*`,
+  String.raw`(?:(?:把|将)[^，,。；;！？!?\r\n]{0,24})?`,
+  String.raw`(?:改(?:掉|成|为|变)?|更正|修改|更新|换(?:成|掉|用)?|纠正|替换|update|correct|change|replace|switch)`,
+].join(''), 'giu')
+
+const EXPLICIT_CORRECTION_INTENT_RE = new RegExp([
+  String.raw`(?:改|更正|修改|更新|换(?:成|用|了)|纠正|替换|不再|不是.{1,40}而是|搬到|`,
+  String.raw`\b(?:update|correct|change|replace|switch(?:ed)?)\b)`,
+].join(''), 'iu')
+
+const HEALTH_SAFETY_TERM_PATTERN =
+  '(?:过敏|禁忌|忌口|哮喘|病史|病历|诊断|疾病|血压|血糖|确诊|患有|住院|用药|药物|急救药|青霉素|癫痫|胰岛素|心脏病|糖尿病|高血压|血型'
+  + '|\\b(?:allergy|allergic|medical|diagnosis|medication|asthma|diabetes|epilepsy|penicillin|insulin|blood\\s+pressure|blood\\s+sugar)\\b)'
+
+const PROTECTED_HEALTH_SAFETY_RE = new RegExp(HEALTH_SAFETY_TERM_PATTERN, 'iu')
+const PROTECTED_HEALTH_SAFETY_GLOBAL_RE = new RegExp(HEALTH_SAFETY_TERM_PATTERN, 'giu')
+
+const PERSONAL_REPLACEMENT_SLOTS: readonly { readonly slot: string; readonly pattern: RegExp }[] = [
+  { slot: 'residence', pattern: /(?:住在|居住(?:在)?|定居(?:在)?|生活在|常住(?:在)?|搬到|搬去|迁到|移居|\b(?:live|lives|living|moved|relocated|based)\s+(?:in|to)\b)/iu },
+  { slot: 'drink', pattern: /(?:喝|饮品|饮料|咖啡|美式|拿铁|卡布奇诺|浓缩|摩卡|手冲|乌龙茶|绿茶|红茶|普洱|奶茶|抹茶|花茶|茉莉花茶|白茶|黑茶|可乐|苏打水|气泡水|豆浆|牛奶|果汁|啤酒|红酒|白酒|威士忌|清酒|\b(?:coffee|espresso|latte|americano|tea|oolong|matcha|cola|soda|juice|milk|drink|drinks|drinking|beverage)\b)/iu },
+  { slot: 'nickname', pattern: /(?:叫我|称呼我|名字|姓名|昵称|称呼|\b(?:call\s+me|nickname|name\s+is)\b)/iu },
+  { slot: 'food', pattern: /(?:吃|饮食|美食|主食|早餐|午餐|晚餐|夜宵|忌口|口味|辣|甜|素食|\b(?:eat|eating|food|diet|vegetarian|vegan|spicy|meal)\b)/iu },
+  { slot: 'tool-preference', pattern: /(?:包管理器|编辑器|\bide\b|终端|浏览器|操作系统|编程语言|主力语言|构建工具|测试框架|数据库|\borm\b|\b(?:pnpm|npm|yarn|bun|vscode|cursor|neovim|vim|emacs|intellij|webstorm|zed|chrome|firefox|edge|safari|arc|rust|typescript|python|golang|java|vite|webpack|vitest|jest|postgres|mysql|sqlite|drizzle|prisma)\b)/iu },
+  { slot: 'theme', pattern: /(?:深色|浅色|暗黑|亮色|夜间|护眼|主题|外观|\b(?:dark|light)\s*(?:mode|theme)\b)/iu },
+  { slot: 'reply-style', pattern: /(?:回复|回答|交流|语言|风格|口吻|语气|简洁|详细|通俗|中文|英文|英语|日语|\b(?:reply|replies|response|tone|concise|verbose|chinese|english)\b)/iu },
+  { slot: 'schedule', pattern: /(?:作息|早睡|晚睡|熬夜|起床|睡觉|午休|时区|\b(?:timezone|sleep|wake\s+up|schedule)\b)/iu },
+  { slot: 'health-allergy', pattern: PROTECTED_HEALTH_SAFETY_RE },
+  { slot: 'pet', pattern: /(?:养了|宠物|小猫|小狗|猫咪|狗狗|猫|狗|\b(?:pet|cat|dog)\b)/iu },
+  { slot: 'employer-role', pattern: /(?:公司|就职|入职|离职|跳槽|岗位|职位|职业|团队|\b(?:company|employer|job|role|team|work\s+at)\b)/iu },
+]
+
+function inferReplacementSlots(
+  text: string,
+  record?: Pick<MemoryRecord, 'domain' | 'kind' | 'slotKey' | 'topic' | 'category' | 'scope'>,
+): ReadonlySet<string> {
+  const slots = new Set<string>()
+  if (record?.slotKey !== undefined && record.slotKey.length > 0) {
+    slots.add(`slot:${record.slotKey}`)
+  }
+  const detSlot = extractDeterministicSlotKey(text, record?.domain, record?.kind)
+    ?? extractDeterministicSlotKey(text)
+  if (detSlot !== undefined) slots.add(`slot:${detSlot}`)
+  const inferredMeta = inferMemoryMetadata({
+    text,
+    ...(record?.category === undefined ? {} : { category: record.category }),
+    ...(record?.scope === undefined ? {} : { scopeKind: record.scope.kind }),
+  })
+  const explicitTopic = record?.topic?.trim().toLocaleLowerCase()
+  if (explicitTopic !== undefined && explicitTopic.length >= 2) slots.add(`topic:${explicitTopic}`)
+  const inferredTopic = inferredMeta.topic?.trim().toLocaleLowerCase()
+  if (inferredTopic !== undefined && inferredTopic.length >= 2) slots.add(`topic:${inferredTopic}`)
+  for (const rule of PERSONAL_REPLACEMENT_SLOTS) {
+    if (rule.pattern.test(text)) slots.add(`personal:${rule.slot}`)
+  }
+  return slots
+}
 
 /**
  * 校验拟更正的旧记忆是否与当前用户原话或新正文存在实质主题关联，
@@ -517,21 +684,78 @@ const GENERIC_REPLACEMENT_STOP_UNITS = new Set([
  * @param sourceText - 当前回合关联的真实用户原话。
  * @param proposed - 拟写入的新记忆正文。
  * @param oldRecord - 待替换的旧活跃记忆记录。
- * @returns 存在实质主题或实体关联时返回 `true`。
+ * @param options - 可选校验上下文；当 `directOwnerUtterance` 为 `true` 时允许带明确更正意图且通过安全门禁的跨值替换。
+ * @returns 存在实质主题、同槽位或明确更正意图关联时返回 `true`。
  */
-export function isRelatedReplacementTarget(sourceText: string, proposed: string, oldRecord: MemoryRecord): boolean {
+export function isRelatedReplacementTarget(
+  sourceText: string,
+  proposed: string,
+  oldRecord: MemoryRecord,
+  options?: { readonly directOwnerUtterance?: boolean; readonly proposedCategory?: MemoryRecord['category'] },
+): boolean {
+  if (options?.proposedCategory !== undefined && options.proposedCategory !== oldRecord.category) {
+    return false
+  }
+  const positiveSource = sourceText.replaceAll(NEGATED_CORRECTION_INTENT_RE, ' ')
+  const hasNegatedCorrection = positiveSource !== sourceText
+  const hasPositiveCorrection = EXPLICIT_CORRECTION_INTENT_RE.test(positiveSource)
+  if (hasNegatedCorrection && !hasPositiveCorrection) {
+    return false
+  }
   if (sameFact(sourceText, oldRecord) || sameFact(proposed, oldRecord)) return true
+
+  const oldNormalized = oldRecord.text.normalize('NFKC')
+  const oldIsProtectedHealth = PROTECTED_HEALTH_SAFETY_RE.test(oldNormalized)
+  const oldSlots = inferReplacementSlots(oldRecord.text, oldRecord)
+  const proposedSlots = inferReplacementSlots(proposed, {
+    category: options?.proposedCategory ?? oldRecord.category,
+    scope: oldRecord.scope,
+  })
+  const isDirectSafeCandidate = (): boolean =>
+    options?.directOwnerUtterance === true
+    && hasPositiveCorrection
+    && passesSemanticSafetyGate([sourceText], proposed)
+    && !hasSameLanguageZeroOverlap([sourceText], proposed)
+
+  if (oldIsProtectedHealth) {
+    if (proposedSlots.has('personal:health-allergy')) return true
+    if (!isDirectSafeCandidate()) return false
+    const sourceLower = sourceText.normalize('NFKC').toLowerCase()
+    const oldHealthTerms = oldNormalized.match(PROTECTED_HEALTH_SAFETY_GLOBAL_RE) ?? []
+    return oldHealthTerms.some(term => sourceLower.includes(term.toLowerCase()))
+  }
+
+  if (oldSlots.size > 0) {
+    for (const slot of proposedSlots) {
+      if (oldSlots.has(slot)) return true
+    }
+  }
+  if (isDirectSafeCandidate()) {
+    const oldPersonalSlots = [...oldSlots].filter(slot => slot.startsWith('personal:'))
+    const proposedPersonalSlots = [...proposedSlots].filter(slot => slot.startsWith('personal:'))
+    const hasDisjointPersonalSlots = oldPersonalSlots.length > 0
+      && !proposedPersonalSlots.some(slot => oldSlots.has(slot))
+    if (!hasDisjointPersonalSlots) return true
+  }
   const oldMetaText = [oldRecord.text, oldRecord.topic ?? '', ...(oldRecord.tags ?? [])].join(' ')
-  const oldAnchors = new Set(extractTechnicalAnchors(oldMetaText))
-  const candidateAnchors = [...extractTechnicalAnchors(sourceText), ...extractTechnicalAnchors(proposed)]
+  const oldAnchors = new Set(extractTechnicalAnchors(oldMetaText, true))
+  const candidateAnchors = [
+    ...extractTechnicalAnchors(sourceText, true),
+    ...extractTechnicalAnchors(proposed, true),
+  ]
   if (candidateAnchors.some(anchor => oldAnchors.has(anchor))) return true
   const oldUnits = new Set(contentUnits(oldMetaText).filter(unit => !GENERIC_REPLACEMENT_STOP_UNITS.has(unit)))
   if (oldUnits.size === 0) return false
   const candidateUnits = new Set(
     [...contentUnits(sourceText), ...contentUnits(proposed)].filter(unit => !GENERIC_REPLACEMENT_STOP_UNITS.has(unit)),
   )
+  const minUnitHits = Math.min(2, oldUnits.size)
+  let unitHits = 0
   for (const unit of candidateUnits) {
-    if (oldUnits.has(unit)) return true
+    if (oldUnits.has(unit)) {
+      unitHits += 1
+      if (unitHits >= minUnitHits) return true
+    }
   }
   return false
 }

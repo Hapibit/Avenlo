@@ -1,5 +1,5 @@
 import { errorMessage } from './http.js'
-import { isLiveFailureKind, type LiveConnectionCode, type LiveFailureKind } from './kinds.js'
+import type { LiveConnectionCode, LiveFailureKind } from './kinds.js'
 
 export type LiveFailure = {
   readonly kind: LiveFailureKind
@@ -41,6 +41,8 @@ const PROVIDER_REASONS = {
 } as const satisfies Readonly<Record<string, LiveConnectionCode>>
 
 const CONNECTION_MESSAGES: Record<LiveConnectionCode, string> = {
+  CALL_BUSY: 'A voice call is already active. Hang up the current call before starting another.',
+  SKYDIVE_REALTIME_REQUIRED: 'Skydive requires a realtime voice model. Select Alibaba Cloud Bailian in Settings → Voice calls.',
   API_KEY_REQUIRED: 'Aliyun API key is required.',
   API_KEY_INVALID: 'Aliyun rejected the API key. Check the key and selected region.',
   WORKSPACE_ID_REQUIRED: 'Qwen3.8 realtime needs the Model Studio workspace ID.',
@@ -51,6 +53,7 @@ const CONNECTION_MESSAGES: Record<LiveConnectionCode, string> = {
 
 /** Create a safe error for a known configuration or upstream connection problem. */
 export function voiceConnectionError(code: LiveConnectionCode, upstreamStatus?: number, upstreamCode?: string): LiveVoiceError {
+  if (code === 'CALL_BUSY') return new LiveVoiceError('session', 409, CONNECTION_MESSAGES[code], undefined, code)
   const credential = code === 'API_KEY_REQUIRED' || code === 'API_KEY_INVALID'
   return new LiveVoiceError(credential ? 'auth' : 'signaling', credential ? 401 : 400,
     CONNECTION_MESSAGES[code], upstreamStatus, code, upstreamCode)
@@ -145,8 +148,4 @@ export function liveFailureBody(failure: LiveFailure): {
     ...failure.code === undefined ? {} : { code: failure.code },
     ...failure.upstreamCode === undefined ? {} : { upstreamCode: failure.upstreamCode },
   }
-}
-
-export function parseLiveFailureKind(value: unknown): LiveFailureKind | undefined {
-  return typeof value === 'string' && isLiveFailureKind(value) ? value : undefined
 }

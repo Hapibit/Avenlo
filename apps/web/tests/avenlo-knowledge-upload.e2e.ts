@@ -1,4 +1,4 @@
-/** Explicit Codfish compatibility: browser-uploaded originals are read and cited in their Session. */
+/** Browser-uploaded originals are read and cited via default RAGLite in their Session. */
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -122,7 +122,7 @@ class KnowledgeFixtureModel extends LlmAdapter {
 async function uploadAndCite({ format, name, mimeType, source, location, coordinates }: typeof documents[number]) {
   const harnessHome = await mkdtemp(join(tmpdir(), 'dsh-knowledge-browser-home-'))
   onTestFinished(() => rm(harnessHome, { recursive: true, force: true }))
-  const scaffold = await launchWebScaffold({ firstUse: true, harnessHome, knowledgeBackend: 'codfish' })
+  const scaffold = await launchWebScaffold({ firstUse: true, harnessHome, knowledgeBackend: 'raglite' })
   onTestFinished(() => scaffold.close())
   const adapter = new KnowledgeFixtureModel()
   scaffold.ctx.effect(() => scaffold.ctx.llm.registerAdapter([PROVIDER], adapter))
@@ -190,7 +190,7 @@ async function uploadAndCite({ format, name, mimeType, source, location, coordin
   ])
   expect(adapter.reads).toMatchObject([{ path: sourcePath, currentSha256: sha256, stale: false, ...coordinates }])
   expect(await readdir(join(scaffold.harnessHome, 'avenlo', 'knowledge'), { recursive: true }))
-    .toContainEqual(expect.stringMatching(/(?:^|[\\/])codfish-v1\.2\.6\.sqlite$/u))
+    .toContainEqual(expect.stringMatching(/(?:^|[\\/])raglite-sqlite-v1\.sqlite$/u))
   const read = adapter.reads[0]!
   expect(read.content).toContain(evidence)
   const reply = chat.getByText(fact, { exact: true })

@@ -1,0 +1,226 @@
+import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
+import { installSkydiveWindow, skydiveBounds, type SkydiveDesktop } from '../src/skydive-window.ts'
+import { SKYDIVE_IPC as ipc, SKYDIVE_URL } from '../src/skydive-protocol.ts'
+
+const mocks = vi.hoisted(() => ({
+  windows: [] as FakeWindow[],
+  handlers: new Map<string, (event: IpcMainInvokeEvent, arg?: unknown) => unknown>(),
+  register: vi.fn<(shortcut: string, run: () => void) => boolean>(),
+  unregister: vi.fn(),
+  events: undefined as EventEmitter | undefined,
+}))
+
+class FakeWindow extends EventEmitter {
+  readonly webContents = Object.assign(new EventEmitter(), {
+    mainFrame: { url: 'dsh-app://app/index.html' }, send: vi.fn(),
+    isDestroyed: () => this.destroyed, setWindowOpenHandler: vi.fn(),
+  })
+  visible = false
+  destroyed = false
+  constructor(readonly options?: unknown) { super(); if (options) mocks.windows.push(this) }
+  loadURL(url: string) { this.webContents.mainFrame.url = url; return Promise.resolve() }
+  getBounds() { return { x: 20, y: 10, width: 420, height: 96 } }
+  setBounds = vi.fn()
+  setAlwaysOnTop = vi.fn()
+  setContentProtection = vi.fn()
+  setVisibleOnAllWorkspaces = vi.fn()
+  show = vi.fn(() => { this.visible = true })
+  hide = vi.fn(() => { this.visible = false })
+  showInactive = vi.fn(() => { this.visible = true })
+  focus = vi.fn()
+  isMinimized = vi.fn(() => false)
+  restore = vi.fn()
+  isVisible() { return this.visible }
+  isDestroyed() { return this.destroyed }
+  destroy() { this.destroyed = true; this.emit('closed') }
+}
+
+vi.mock('electron', async () => {
+  const { EventEmitter: Emitter } = await import('node:events')
+  mocks.events = new Emitter()
+  const monitor = { workArea: { x: -1440, y: 10, width: 1440, height: 810 } }
+  return {
+    get BrowserWindow() { return FakeWindow },
+    globalShortcut: { register: mocks.register, unregister: mocks.unregister },
+    nativeTheme: { shouldUseDarkColors: false },
+    screen: Object.assign(mocks.events, {
+      getDisplayNearestPoint: () => monitor, getDisplayMatching: () => monitor, getCursorScreenPoint: () => ({ x: -500, y: 0 }),
+    }),
+    ipcMain: {
+      handle: (key: string, handler: (event: IpcMainInvokeEvent, arg?: unknown) => unknown) => { mocks.handlers.set(key, handler) },
+      removeHandler: (key: string) => { mocks.handlers.delete(key) },
+    },
+  }
+})
+
+const state = { enabled: true, sessionId: 'a', running: true, voicePhase: 'listening' }
+let owner: FakeWindow
+let desktop: SkydiveDesktop
+
+function call(channel: string, sender: FakeWindow, arg?: unknown, frame = sender.webContents.mainFrame): unknown {
+  const event: unknown = { sender: sender.webContents, senderFrame: frame }
+  return mocks.handlers.get(channel)!(event as IpcMainInvokeEvent, arg)
+}
+
+beforeEach(() => {
+  mocks.windows.length = 0
+  mocks.register.mockReset().mockReturnValue(true)
+  mocks.unregister.mockReset()
+  owner = new FakeWindow()
+  const primaryWin: unknown = owner
+  desktop = installSkydiveWindow({
+    primary: () => primaryWin as BrowserWindow, preload: 'skydive.cjs', blocked: () => false, locale: () => 'zh',
+    assertProductSender: (event) => {
+      if (!Object.is(event.sender, owner.webContents) || event.senderFrame !== event.sender.mainFrame) throw new Error('bad owner')
+    },
+  })
+})
+
+afterEach(() => { desktop.dispose(); vi.useRealTimers() })
+
+it('registers once, keeps inactive windows unfocused, reuses the satellite and cleans up on owner reload', () => {
+  expect(call(ipc.sync, owner, { ...state, enabled: false })).toEqual({ available: true, shortcut: true })
+  expect(mocks.windows).toHaveLength(0)
+  const toggle = mocks.register.mock.calls[0]![1]
+  toggle(); toggle()
+  expect(owner.webContents.send.mock.calls).toEqual([[ipc.action, { type: 'toggle' }]])
+  call(ipc.sync, owner, state)
+  const bar = mocks.windows[0]!
+  expect(bar.options).toMatchObject({
+    frame: false, alwaysOnTop: true, skipTaskbar: true,
+    webPreferences: { preload: 'skydive.cjs', contextIsolation: true, sandbox: true, nodeIntegration: false },
+  })
+  expect(bar.webContents.mainFrame.url).toBe(SKYDIVE_URL)
+  expect(bar.visible).toBe(false)
+  call(ipc.ready, bar)
+  expect(bar.showInactive).toHaveBeenCalledOnce()
+  expect(bar.setContentProtection).toHaveBeenLastCalledWith(true)
+  call(ipc.sync, owner, { ...state, liveVision: true })
+  expect(bar.setContentProtection).toHaveBeenLastCalledWith(true)
+  call(ipc.sync, owner, { ...state, liveVision: false, controlling: false, voicePhase: 'listening' })
+  expect(bar.setContentProtection).toHaveBeenLastCalledWith(true)
+  expect(bar.focus).not.toHaveBeenCalled()
+  call(ipc.sync, owner, { ...state, enabled: false })
+  expect(bar.setContentProtection).toHaveBeenLastCalledWith(false)
+  expect(bar.visible).toBe(false)
+  call(ipc.sync, owner, { ...state, focus: true })
+  expect(bar.showInactive).toHaveBeenCalledTimes(2)
+  expect(bar.focus).not.toHaveBeenCalled()
+  expect(bar.show).not.toHaveBeenCalled()
+  desktop.takeover('unavailable')
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'unavailable' }))
+  expect(bar.webContents.send.mock.calls.at(-1)?.[1]).not.toHaveProperty('focus')
+  owner.isMinimized.mockReturnValue(true)
+  call(ipc.sync, owner, { ...state, questionPending: true })
+  call(ipc.sync, owner, { ...state, questionPending: true, voiceLevel: 0.4 })
+  expect(owner.restore).toHaveBeenCalledOnce()
+  expect(owner.focus).toHaveBeenCalledOnce()
+  expect(mocks.windows).toHaveLength(1)
+  expect(mocks.register).toHaveBeenCalledOnce()
+  owner.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+  expect(bar.destroyed).toBe(true)
+  expect(mocks.unregister).toHaveBeenCalledOnce()
+  expect(() => call(ipc.input, bar, { type: 'exit' })).toThrow()
+  call(ipc.sync, owner, state)
+  expect(mocks.windows).toHaveLength(2)
+  desktop.dispose()
+  expect(mocks.windows[1]!.destroyed).toBe(true)
+  expect(mocks.handlers.size).toBe(0)
+  expect(mocks.events?.listenerCount('display-removed')).toBe(0)
+})
+
+it('rejects forged senders, stale session identities and untrusted action shapes, including hidden controls', () => {
+  expect(() => call(ipc.sync, new FakeWindow(), state)).toThrow('bad owner')
+  expect(() => call(ipc.sync, owner, { enabled: 'yes' })).toThrow('Invalid')
+  call(ipc.sync, owner, { ...state, unknownField: 'must not cross', sessionTitle: 'private', canSteer: true, queuedCount: 4 })
+  const bar = mocks.windows[0]!
+  expect(() => call(ipc.ready, owner)).toThrow()
+  expect(() => call(ipc.ready, bar, undefined, { url: SKYDIVE_URL })).toThrow()
+  call(ipc.ready, bar)
+  for (const field of ['unknownField', 'sessionTitle', 'canSteer', 'queuedCount']) {
+    expect(bar.webContents.send.mock.calls[0]![1]).not.toHaveProperty(field)
+  }
+  const action = { type: 'submit', text: 'hello', sessionId: 'a', mode: 'steer', requestId: 1 }
+  for (const bad of [null, { type: 'toggle' }, action, { ...action, mode: 'queue' }, { ...action, sessionId: 'b' },
+    { type: 'voice', sessionId: 'b' }, { type: 'stop', sessionId: 'b' }, { type: 'voice', sessionId: 'a', text: 'hidden' }]) {
+    expect(call(ipc.input, bar, bad)).toBe(false)
+  }
+  for (const shareScreen of [true, false, 'true']) {
+    expect(call(ipc.input, bar, { type: 'voice', sessionId: 'a', shareScreen })).toBe(false)
+  }
+  expect(call(ipc.input, bar, { type: 'voice', sessionId: 'a' })).toBe(true)
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'voice', sessionId: 'a' })
+  call(ipc.sync, owner, { ...state, busy: true })
+  expect(call(ipc.input, bar, { type: 'voice', sessionId: 'a' })).toBe(false)
+  expect(call(ipc.input, bar, { type: 'stop', sessionId: 'a' })).toBe(true)
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'stop', sessionId: 'a' })
+  call(ipc.sync, owner, { ...state, sessionId: '' })
+  expect(call(ipc.input, bar, { type: 'voice', sessionId: '' })).toBe(false)
+  expect(call(ipc.input, bar, action)).toBe(false)
+  expect(call(ipc.input, bar, { type: 'emergency' })).toBe(true)
+  call(ipc.sync, owner, { ...state, enabled: false })
+  expect(call(ipc.input, bar, action)).toBe(false)
+  bar.webContents.mainFrame.url = 'dsh-app://app/'
+  expect(() => call(ipc.input, bar, action)).toThrow()
+})
+
+it('falls back on collision, handles a crashed renderer and releases registration on disposal', () => {
+  mocks.register.mockReturnValue(false)
+  expect(call(ipc.sync, owner, state)).toEqual({ available: true, shortcut: false })
+  const bar = mocks.windows[0]!
+  call(ipc.ready, bar)
+  const event = { preventDefault: vi.fn() }
+  bar.emit('close', event)
+  expect(event.preventDefault).toHaveBeenCalledOnce()
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'exit' })
+  desktop.suspend()
+  expect(bar.visible).toBe(false)
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'emergency' })
+  bar.webContents.emit('render-process-gone')
+  expect(bar.destroyed).toBe(true)
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'unavailable' })
+  expect(call(ipc.sync, owner, state)).toEqual({ available: false, shortcut: false })
+  expect(mocks.unregister).not.toHaveBeenCalled()
+})
+
+it('returns control to the web renderer if the preload never becomes ready', () => {
+  vi.useFakeTimers()
+  call(ipc.sync, owner, state)
+  vi.advanceTimersByTime(10001)
+  expect(mocks.windows[0]!.destroyed).toBe(true)
+  expect(mocks.unregister).toHaveBeenCalledOnce()
+  expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'unavailable' })
+})
+
+it('clamps existing windows into a smaller work area with negative monitor coordinates', () => {
+  expect(skydiveBounds({ x: -400, y: -50, width: 398, height: 600 }, { x: 0, y: 900, width: 420, height: 96 }))
+    .toEqual({ x: -400, y: 434, width: 398, height: 116 })
+})
+
+it('uses screen-saver always-on-top level on Windows and Linux so pet windows never cover the bar', () => {
+  for (const [platform, expectedLevel] of [['win32', 'screen-saver'], ['darwin', 'floating']] as const) {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
+    try {
+      mocks.windows.length = 0
+      const testOwner = new FakeWindow()
+      const testPrimary: unknown = testOwner
+      const localDesktop = installSkydiveWindow({
+        primary: () => testPrimary as BrowserWindow, preload: 'skydive.cjs', blocked: () => false, locale: () => 'zh',
+        assertProductSender: (event) => {
+          if (!Object.is(event.sender, testOwner.webContents) || event.senderFrame !== event.sender.mainFrame) throw new Error('bad owner')
+        },
+      })
+      try {
+        call(ipc.sync, testOwner, state)
+        const bar = mocks.windows.at(-1)!
+        expect(bar.setAlwaysOnTop).toHaveBeenCalledWith(true, expectedLevel)
+      } finally {
+        localDesktop.dispose()
+      }
+    } finally {
+      vi.restoreAllMocks()
+    }
+  }
+})

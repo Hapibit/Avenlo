@@ -14,6 +14,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { InboxWireState } from '@deepseek-ai/dsh-agent/types'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ComposerChainProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -25,9 +26,9 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { UserQuestionPanels, UserQuestionRecord } from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createWaterfallRequest, PendingQuestion, type QuestionRpcChannel } from './contract/slots.ts'
+import { createWaterfallRequest, isControlSession, PendingQuestion, type QuestionRpcChannel } from './contract/slots.ts'
 import { createQuestionDraftStore } from './draft-store.ts'
-import { QuestionComposer } from './QuestionComposer.tsx'
+import { ControllerQuestion, QuestionComposer } from './QuestionComposer.tsx'
 import { questionReplyDefinition } from './question-reply.ts'
 import { QuestionReplyView } from './QuestionReplyView.tsx'
 import { en, zh, type QuestionKey } from './locales.ts'
@@ -46,6 +47,15 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 /** Dictionary namespace owned by this plugin. */
 const NS = 'question'
+
+/** The control plugin owns this optional, read-only source, including its retention lifetime. */
+function controlSession(ctx: ClientContext): HostObservable<SessionId | undefined> | undefined {
+  return ctx.get('avenloSkydiveSession') as HostObservable<SessionId | undefined> | undefined
+}
+
+function hasRiskPreview(questions: readonly AskUserQuestionItem[]): boolean {
+  return questions.some(item => item.id === 'avenlo-control-r2-consent' && /\[r2-preview:[^\]]+\]/u.test(item.detail ?? ''))
+}
 
 type QuestionListener = TypertClientEventListener<'user-questions/request'>
 type ClientQuestionRequest = Parameters<QuestionListener>[0]
@@ -214,6 +224,7 @@ async function answerQuestion(
 ): Promise<ClientQuestionAnswer> {
   const sessionId = ctx.sessions.scopeOf(owner)
   if (sessionId === undefined) return next()
+  if (isControlSession(sessionId) && (sessionId !== controlSession(ctx)?.getSnapshot() || hasRiskPreview(request.questions))) return next()
   const callId = request.wait?.callId
   const card = cards.ensure(sessionId, request.questions, callId)
   const claimLifetime = new AbortController()
@@ -276,6 +287,7 @@ async function answerQuestion(
     if (callId === undefined) card.remove()
     completed.resolve()
     finishRequest()
+    if (isControlSession(sessionId) && !card.hasRequest() && card.pending.snapshot().state === 'open') card.remove()
   }
 }
 
@@ -286,6 +298,7 @@ async function answerQuestion(
 function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): () => void {
   const sessions = ctx.sessions
   const stopProjections = new Map<SessionId, () => void>()
+  let controller: SessionId | undefined
 
   const unwrap = <T>(result: { ok: true; value: T } | { ok: false; error: { message: string } }): T => {
     if (!result.ok) throw new Error(result.error.message)
@@ -301,6 +314,10 @@ function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): ()
       const binding = sessions.binding(summary.id)
       return binding === undefined ? [] : [[summary.id, binding] as const]
     }))
+    if (controller) {
+      const binding = sessions.binding(controller)
+      if (binding) bound.set(controller, binding)
+    }
     for (const [sessionId, stop] of stopProjections) {
       if (bound.has(sessionId)) continue
       stop()
@@ -325,6 +342,7 @@ function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): ()
         if (source.kind === 'user-question-reply' && typeof source.callId === 'string') queued.add(source.callId)
       }
       for (const row of projected?.active ?? []) {
+        if (sessionId === controller && hasRiskPreview(row.questions)) continue
         if (row.state === 'continued' && queued.has(row.callId)) continue
         rows.set(PendingQuestion.keyOf(sessionId, row.callId), { sessionId, row })
       }
@@ -350,6 +368,48 @@ function publishContinuedQuestions(ctx: ClientContext, cards: QuestionCards): ()
   }
 
   reconcile()
+  void ctx.inject(['avenloSkydiveSession'], (child) => {
+    const source = controlSession(child)
+    if (!source) return
+    const sync = () => {
+      const previous = controller
+      controller = source.getSnapshot()
+      if (previous && previous !== controller) {
+        for (const card of cards.values()) {
+          if (card.pending.sessionId !== previous) continue
+          card.pending.delegate()
+          card.remove()
+        }
+      }
+      reconcile()
+    }
+    const stop = source.subscribe(sync)
+    sync()
+    child.effect(() => () => {
+      stop()
+      controller = undefined
+      reconcile()
+    })
+    child.slots.inject('shell.overlay', () => child.slots.register({
+      name: 'shell.overlay', id: 'question.skydive', locale: NS,
+      store: createQuestionDraftStore(false),
+      inject: () => ({
+        hooks: { controllerQuestion: {
+          getSnapshot: () => {
+            const id = source.getSnapshot()
+            const value = id && child.uiSession.sessionStatus.getSnapshot().get(id)?.pendingInteraction
+            return value instanceof PendingQuestion && value.sessionId === id && !hasRiskPreview(value.questions) ? value : null
+          },
+          subscribe: (notify: () => void) => {
+            const off = child.uiSession.sessionStatus.subscribe(notify)
+            const unbind = source.subscribe(notify)
+            return () => { off(); unbind() }
+          },
+        } },
+        keyedHooks: { questionCard: (key: string) => cards.source(key) },
+      }),
+    }, ControllerQuestion))
+  })
   const stopList = sessions.list.subscribe(reconcile)
   return () => {
     stopList()

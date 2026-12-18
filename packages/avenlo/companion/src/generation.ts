@@ -8,10 +8,32 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { lifeReadAnchor, projectBodyForModel, projectLifeForModel, renderTaskContexts, resolveLifeRange } from './context.ts'
 import type { LifeReadQuery, TaskContextRequest, TaskContextView } from './context.ts'
-import { calendarDate, normalizeDayPlanItems, normalizeScheduleBlocks, periodKey } from './life.ts'
-import type { DayPlan, DayPlanItem, DiaryEntry, HomeSchedule, LifeCommand, Review } from './life.ts'
+import { calendarDate, periodKey } from './life.ts'
+import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, Review } from './life.ts'
+import {
+  buildSilentLifeCommand,
+  clipBoundedText,
+  EPHEMERAL_MAX_TOKENS_BY_KIND,
+  extractJsonObject,
+  readOptionalMemoryDigest,
+  weekdayLabel,
+} from './generation-silent-helpers.ts'
+import { forecastDaySchedule, type Day8ScheduleForecast, type UserRhythm7dSummary } from './schedule-forecast.ts'
+import { evaluateDayPlanQuality, formatForecastPromptBlock } from './schedule-quality.ts'
 import type { CompanionStore } from './store.ts'
 import type { CompanionGenerationKind, GrowthEvolutionReceipt, GrowthEvolutionResult, GrowthEvolutionScope, GrowthId, GrowthRootOutcome } from './types.ts'
+import {
+  DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
+  formatHalfHourClock,
+  getOptionalService,
+  isCompanionLifeVisible,
+  isCompanionPromiseVisible,
+  isSafeRoleText,
+  localDay,
+  pickDefined,
+  raceAbortSignal,
+  resolvePositiveTimeoutMs,
+} from './shared.ts'
 
 interface PlanRestriction {
   isRestricted(agent: Agent): unknown
@@ -78,128 +100,6 @@ interface DefaultModelSelectionLike {
   currentSelection(): { readonly provider?: string; readonly model?: string } | undefined
 }
 
-function readOptionalServiceValue(ctx: Context, name: string): unknown {
-  const getter: unknown = Reflect.get(ctx, 'get')
-  if (typeof getter !== 'function') return undefined
-  return Reflect.apply(getter, ctx, [name])
-}
-
-const DIGEST_HORIZON_BY_KIND: Readonly<Record<CompanionGenerationKind, { readonly maxItems: number; readonly windowDays: number }>> = {
-  diary: { maxItems: 6, windowDays: 7 },
-  daily: { maxItems: 6, windowDays: 7 },
-  dayplan: { maxItems: 6, windowDays: 7 },
-  tomorrow: { maxItems: 6, windowDays: 7 },
-  schedule: { maxItems: 6, windowDays: 7 },
-  weekly: { maxItems: 10, windowDays: 14 },
-  monthly: { maxItems: 12, windowDays: 30 },
-}
-
-function readOptionalMemoryDigest(ctx: Context, now: number, kind: CompanionGenerationKind): readonly string[] {
-  const service = readOptionalServiceValue(ctx, 'avenloMemoryDigest')
-  if (typeof service !== 'object' || service === null || !('getPetDigest' in service)) return []
-  const fn: unknown = service.getPetDigest
-  if (typeof fn !== 'function') return []
-  const horizon = DIGEST_HORIZON_BY_KIND[kind]
-  try {
-    const raw: unknown = Reflect.apply(fn, service, [now, horizon])
-    if (!Array.isArray(raw)) return []
-    const items: string[] = []
-    const rawList: readonly unknown[] = raw
-    for (const item of rawList) {
-      if (typeof item === 'object' && item !== null && 'summary' in item) {
-        const summaryVal: unknown = item.summary
-        if (typeof summaryVal === 'string') {
-          const clean = summaryVal.trim()
-          if (clean.length > 0) items.push(clean)
-        }
-      }
-      if (items.length >= horizon.maxItems) break
-    }
-    return items
-  } catch {
-    return []
-  }
-}
-
-function weekdayLabel(
-  date: string,
-): { readonly label: string; readonly weekend: boolean; readonly season: string; readonly rhythm: string } {
-  const parsed = new Date(`${date}T12:00:00Z`)
-  const day = parsed.getUTCDay()
-  const month = parsed.getUTCMonth() + 1
-  const namesZh = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
-  const season = month >= 3 && month <= 5
-    ? '春季'
-    : month >= 6 && month <= 8
-      ? '夏季'
-      : month >= 9 && month <= 11
-        ? '秋季'
-        : '冬季'
-  const rhythm = day === 0
-    ? '周日慢节奏蓄力与整理'
-    : day === 6
-      ? '周六自由探索与街区漫游'
-      : day === 1
-        ? '周一重启节拍与规划起步'
-        : day === 3
-          ? '周中换个场景轻快调剂'
-          : day === 5
-            ? '周五收尾归档与迎向周末'
-            : '工作日专注推进与适度放松'
-  return {
-    label: namesZh[day] ?? '平时',
-    weekend: day === 0 || day === 6,
-    season,
-    rhythm,
-  }
-}
-
-function extractFirstBalancedJsonObject(raw: string): string | undefined {
-  const start = raw.indexOf('{')
-  if (start < 0) return undefined
-  let depth = 0
-  let inString = false
-  let escaped = false
-  for (let i = start; i < raw.length; i++) {
-    const ch = raw[i]
-    if (inString) {
-      if (escaped) escaped = false
-      else if (ch === '\\') escaped = true
-      else if (ch === '"') inString = false
-      continue
-    }
-    if (ch === '"') {
-      inString = true
-    } else if (ch === '{') {
-      depth += 1
-    } else if (ch === '}') {
-      depth -= 1
-      if (depth === 0) return raw.slice(start, i + 1)
-    }
-  }
-  return undefined
-}
-
-function extractJsonObject(raw: string): Record<string, unknown> {
-  const stripped = raw.replace(/^```(?:json)?\s*/iu, '').replace(/\s*```\s*$/u, '').trim()
-  const candidate = extractFirstBalancedJsonObject(stripped)
-  if (candidate === undefined) {
-    throw new Error('companion: 模型未返回有效 JSON 内容，请稍后重试。')
-  }
-  const parsed: unknown = JSON.parse(candidate)
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('companion: 模型返回结构不是 JSON 对象。')
-  }
-  return parsed as Record<string, unknown>
-}
-
-function clipBoundedText(value: unknown, maxChars: number, fallback = ''): string {
-  if (typeof value !== 'string') return fallback
-  const trimmed = value.trim()
-  if (!trimmed) return fallback
-  return Array.from(trimmed).slice(0, maxChars).join('')
-}
-
 /** 结构化后端静默生成失败错误，携带可读消息与机器判别错误码。 */
 export class CompanionGenerationFailure extends Error {
   /** 可选机器判别错误码。 */
@@ -208,112 +108,6 @@ export class CompanionGenerationFailure extends Error {
     super(message)
     this.name = 'CompanionGenerationFailure'
     if (code !== undefined) this.code = code
-  }
-}
-
-function parseDayPlanMinute(value: string, allow24End: boolean): number | undefined {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim())
-  if (match === null) return undefined
-  const hours = Number(match[1])
-  const minutes = Number(match[2])
-  if (minutes > 59 || hours > 24 || (hours === 24 && (!allow24End || minutes !== 0))) return undefined
-  return hours * 60 + minutes
-}
-
-function buildSilentLifeCommand(
-  kind: CompanionGenerationKind,
-  date: string,
-  parsed: Record<string, unknown>,
-  expected: GenerationExpected,
-): LifeCommand {
-  if (kind === 'dayplan' || kind === 'tomorrow') {
-    const rawItems = Array.isArray(parsed['items']) ? parsed['items'] : []
-    const candidateItems: DayPlanItem[] = []
-    for (const row of rawItems) {
-      if (typeof row !== 'object' || row === null || Array.isArray(row)) continue
-      const item = row as Record<string, unknown>
-      const start = typeof item['start'] === 'string' ? item['start'].trim() : ''
-      const end = typeof item['end'] === 'string' ? item['end'].trim() : ''
-      const startMinutes = parseDayPlanMinute(start, false)
-      const endMinutes = parseDayPlanMinute(end, true)
-      const activity = clipBoundedText(item['activity'], 40)
-      if (startMinutes === undefined || endMinutes === undefined || endMinutes <= startMinutes || !activity) continue
-      candidateItems.push({
-        start,
-        end,
-        activity,
-        location: clipBoundedText(item['location'], 40, '虚拟小屋'),
-        detail: clipBoundedText(item['detail'], 160),
-        with: clipBoundedText(item['with'], 40),
-      })
-    }
-    const items = normalizeDayPlanItems(candidateItems)
-    const existingPlan = expected.kind === 'dayplan' ? expected.value : null
-    return {
-      kind: 'dayplan',
-      date,
-      title: clipBoundedText(parsed['title'], 80, `${date} 的日常`),
-      mood: clipBoundedText(parsed['mood'], 40, '温和'),
-      dayType: clipBoundedText(parsed['dayType'], 40, weekdayLabel(date).weekend ? '周末' : '工作日'),
-      hint: clipBoundedText(parsed['hint'], 120, '随状态和约定自然更新'),
-      items,
-      ...(existingPlan === null ? {} : { expected: existingPlan }),
-    }
-  }
-  if (kind === 'diary') {
-    const text = clipBoundedText(parsed['text'], 1800)
-    if (!text) throw new Error('companion: 生成的日记内容为空。')
-    return {
-      kind: 'diary',
-      date,
-      text,
-      ...(typeof parsed['moodLabel'] === 'string' && parsed['moodLabel'].trim().length > 0
-        ? { moodLabel: clipBoundedText(parsed['moodLabel'], 60) }
-        : {}),
-    }
-  }
-  if (kind === 'daily' || kind === 'weekly' || kind === 'monthly') {
-    const text = clipBoundedText(parsed['text'], 3800)
-    if (!text) throw new Error('companion: 生成的复盘内容为空。')
-    return {
-      kind: 'review',
-      period: kind,
-      date,
-      text,
-    }
-  }
-  const wakeHour = typeof parsed['wakeHour'] === 'number' && Number.isFinite(parsed['wakeHour'])
-    ? Math.max(0, Math.min(23, Math.round(parsed['wakeHour'] * 2) / 2))
-    : 8
-  const sleepHour = typeof parsed['sleepHour'] === 'number' && Number.isFinite(parsed['sleepHour'])
-    ? Math.max(0, Math.min(23, Math.round(parsed['sleepHour'] * 2) / 2))
-    : 23
-  const note = clipBoundedText(parsed['note'], 180, '顺着最近节奏调整的规律作息安排。')
-  const rawBlocks = Array.isArray(parsed['blocks']) ? parsed['blocks'] : []
-  const rawValidatedBlocks: { start: number; end: number; text: string }[] = []
-  for (const row of rawBlocks) {
-    if (typeof row !== 'object' || row === null || Array.isArray(row)) continue
-    const block = row as Record<string, unknown>
-    const start = typeof block['start'] === 'number' && Number.isFinite(block['start']) ? block['start'] : NaN
-    const end = typeof block['end'] === 'number' && Number.isFinite(block['end']) ? block['end'] : NaN
-    const text = clipBoundedText(block['text'], 80)
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= 24 || end <= start || !text) {
-      continue
-    }
-    if (end <= 24) {
-      rawValidatedBlocks.push({ start, end, text })
-    } else if (end <= 48) {
-      rawValidatedBlocks.push({ start, end: 24, text })
-      rawValidatedBlocks.push({ start: 0, end: end - 24, text })
-    }
-  }
-  const blocks = normalizeScheduleBlocks(rawValidatedBlocks)
-  return {
-    kind: 'schedule',
-    wakeHour,
-    sleepHour,
-    note,
-    ...(blocks.length > 0 ? { blocks } : {}),
   }
 }
 
@@ -328,8 +122,26 @@ function isLlmAvailabilityLike(value: unknown): value is LlmAvailabilityLike {
  * @param signal - 可选异步查询取消信号。
  * @returns 模型与生成通道均可用时返回 true，否则返回 false。
  */
+interface AgentPresetsPlanLookup {
+  serviceFor(agent: Agent, serviceName: string): unknown
+}
+
+function isAgentPresetsPlanLookup(value: unknown): value is AgentPresetsPlanLookup {
+  return typeof value === 'object' && value !== null && 'serviceFor' in value && typeof value.serviceFor === 'function'
+}
+
+/** 兼容 Preset 隔离与根宿主两种挂载方式解析目标 Agent 的 `planMode` 服务。 */
+function resolvePlanModeForAgent(ctx: Context, agent: Agent): unknown {
+  const presets: unknown = ctx.get('agentPresets')
+  if (isAgentPresetsPlanLookup(presets)) {
+    const scoped = presets.serviceFor(agent, 'planMode')
+    if (scoped !== undefined) return scoped
+  }
+  return agent.ctx.get('planMode') ?? ctx.get('planMode')
+}
+
 export async function isAgentModelAvailable(ctx: Context, agent: Agent, signal?: AbortSignal): Promise<boolean> {
-  const plan: unknown = agent.ctx.get('planMode') ?? ctx.get('planMode')
+  const plan: unknown = resolvePlanModeForAgent(ctx, agent)
   if (hasPlanRestriction(plan) && plan.isRestricted(agent) === true) return false
   const options: unknown = agent.options
   if (typeof options !== 'object' || options === null) return false
@@ -484,11 +296,6 @@ function writeGuide(kind: CompanionGenerationKind, date: string, requestId: stri
     `${tomorrow}只有工具返回保存成功后才能说已保存。只完成本次目标，不修改生活设置、周期或基础人设；不要把用户敏感事实复制到角色日记、复盘、日程或作息。`
 }
 
-function localDay(now: number): string {
-  const date = new Date(now)
-  return `${String(date.getFullYear()).padStart(4, '0')}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
 function lifeQuery(entry: PendingGeneration): LifeReadQuery {
   const period = entry.kind === 'schedule' ? 'weekly' : entry.kind === 'weekly' || entry.kind === 'monthly' ? entry.kind : 'daily'
   return { date: entry.date, period }
@@ -540,11 +347,6 @@ function matchesWriteOperation(command: LifeCommand, verb: string, instruction: 
 
 const MAX_DAILY_SCHEDULED_SILENT_CALLS = 24
 
-function localBudgetDay(now = Date.now()): string {
-  const d = new Date(now)
-  return `${String(d.getFullYear()).padStart(4, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-
 /** 发放并核验用户点击对应的单次生成授权，不持有或启动另一个模型。 */
 export class CompanionGenerationBridge {
   private readonly pending = new Map<string, PendingTask>()
@@ -558,15 +360,28 @@ export class CompanionGenerationBridge {
   private dailySilentCalls: { day: string; count: number } = { day: '', count: 0 }
   private readonly listeners: (() => void)[] = []
   private readonly scheduledCommitListeners = new Set<(info: { sessionId: string; kind: 'diary' | 'dayplan' }) => void>()
+  private readonly silentTimeoutMs: number
+  private readonly readUserRhythm: ((targetDate: string) => UserRhythm7dSummary | undefined) | undefined
   private disposed = false
-  private readonly onAbort = () =>{  this.dispose() }
+  private readonly onAbort = () => { this.dispose() }
 
   /**
    * @param ctx - 所属 Host 上下文，用于核对 live 根 Agent。
    * @param store - 唯一角色产物拥有者。
    * @param lifetime - 所属插件卸载信号。
+   * @param options - 可选静默生成超时与近 7 天脱敏节律读取器。
    */
-  constructor(private readonly ctx: Context, private readonly store: CompanionStore, private readonly lifetime: AbortSignal) {
+  constructor(
+    private readonly ctx: Context,
+    private readonly store: CompanionStore,
+    private readonly lifetime: AbortSignal,
+    options: {
+      readonly silentTimeoutMs?: number
+      readonly readUserRhythm?: (targetDate: string) => UserRhythm7dSummary | undefined
+    } = {},
+  ) {
+    this.silentTimeoutMs = resolvePositiveTimeoutMs(options.silentTimeoutMs, DEFAULT_SILENT_GENERATION_TIMEOUT_MS)
+    this.readUserRhythm = options.readUserRhythm
     if (lifetime.aborted) this.dispose()
     else {
       this.listeners.push(ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
@@ -626,8 +441,10 @@ export class CompanionGenerationBridge {
           const notRetained = entry.recorded.length - saved.length
           entry.completion.resolve({
             added: saved.length, traits: saved.map(item => item.text), scope: entry.scope,
-            ...(notRetained === 0 ? {} : { notRetained }),
-            ...(event.data.reason.kind === 'completed' ? {} : { interrupted: true }),
+            ...pickDefined({
+              notRetained: notRetained === 0 ? undefined : notRetained,
+              interrupted: event.data.reason.kind === 'completed' ? undefined : (true as const),
+            }),
             receipt: { requestId: id, sessionId: session.id, turn: event.data.turn,
               entries: saved.map(({ id, sourceSeq, revision }) => ({ id, sourceSeq, revision })) },
           })
@@ -682,7 +499,7 @@ export class CompanionGenerationBridge {
     options.signal?.throwIfAborted()
     if (this.disposed) throw new Error('companion: 角色生成桥已关闭。')
     if (!this.isLiveRoot(agent)) throw new Error('companion: 请选择当前主会话。')
-    const plan: unknown = agent.ctx.get('planMode') ?? this.ctx.get('planMode')
+    const plan: unknown = resolvePlanModeForAgent(this.ctx, agent)
     if (hasPlanRestriction(plan) && plan.isRestricted(agent) === true) {
       throw new Error('companion: 当前会话处于计划模式，请退出后再生成生活内容。')
     }
@@ -707,19 +524,9 @@ export class CompanionGenerationBridge {
       content: [{ type: 'text', text: promptText }],
     })
     this.pending.set(requestId, {
-      agent,
-      session: agent.session,
-      purpose: 'generation',
-      kind,
-      date,
-      expected,
-      createdAt: now,
-      target,
-      messageId: message.id,
-      message,
-      authorization: 'available',
-      ...(options.scheduled === true ? { scheduled: true } : {}),
-      ...(options.claimedTurn === undefined ? {} : { turn: options.claimedTurn }),
+      agent, session: agent.session, purpose: 'generation', kind, date, expected, createdAt: now, target,
+      messageId: message.id, message, authorization: 'available',
+      ...pickDefined({ scheduled: options.scheduled === true ? true : undefined, turn: options.claimedTurn }),
     })
     return {
       requestId,
@@ -746,9 +553,7 @@ export class CompanionGenerationBridge {
     options?: { signal?: AbortSignal; claimedTurn?: number },
   ): ScheduledGenerationTicket {
     return this.allocateGeneration(agent, kind, date, {
-      scheduled: true,
-      ...(options?.signal === undefined ? {} : { signal: options.signal }),
-      ...(options?.claimedTurn === undefined ? {} : { claimedTurn: options.claimedTurn }),
+      scheduled: true, ...pickDefined({ signal: options?.signal, claimedTurn: options?.claimedTurn }),
     })
   }
 
@@ -791,7 +596,7 @@ export class CompanionGenerationBridge {
     kind: CompanionGenerationKind,
     date: string,
     signal: AbortSignal,
-    options: { preferredAgent?: Agent; scheduled?: boolean } = {},
+    options: { preferredAgent?: Agent; scheduled?: boolean; timeoutMs?: number } = {},
   ): Promise<{ ok: true; command: LifeCommand }> {
     this.lifetime.throwIfAborted()
     signal.throwIfAborted()
@@ -802,104 +607,71 @@ export class CompanionGenerationBridge {
       ? (this.isLiveRoot(agent) && agent.status === 'idle')
       : (this.ctx.get('agents')?.roots().every(root => root.status === 'idle') ?? true)
     if (options.scheduled === true) {
-      const budgetDay = localBudgetDay(Date.now())
-      if (this.dailySilentCalls.day !== budgetDay) {
-        this.dailySilentCalls = { day: budgetDay, count: 0 }
-      }
+      const budgetDay = localDay(Date.now())
+      if (this.dailySilentCalls.day !== budgetDay) this.dailySilentCalls = { day: budgetDay, count: 0 }
       if (this.dailySilentCalls.count >= MAX_DAILY_SCHEDULED_SILENT_CALLS) {
-        throw new CompanionGenerationFailure(
-          'companion: 今日定时后台静默生成次数已达安全上限。',
-          'DAILY_BUDGET_EXCEEDED',
-        )
+        throw new CompanionGenerationFailure('companion: 今日定时后台静默生成次数已达安全上限。', 'DAILY_BUDGET_EXCEEDED')
       }
       this.dailySilentCalls.count += 1
     }
+    const timeoutMs = resolvePositiveTimeoutMs(options.timeoutMs, this.silentTimeoutMs)
+    const startedAt = Date.now()
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
     const silentCtrl = new AbortController()
     const silentJob = {
-      ...(agent === undefined ? {} : { sessionId: agent.session.id }),
-      scheduled: options.scheduled === true,
-      startedIdle,
-      ctrl: silentCtrl,
+      ...pickDefined({ sessionId: agent?.session.id }),
+      scheduled: options.scheduled === true, startedIdle, ctrl: silentCtrl,
     }
     this.silentJobs.add(silentJob)
-    const combined = AbortSignal.any([signal, this.lifetime, silentCtrl.signal])
+    const userCancelSignal = AbortSignal.any([signal, this.lifetime, silentCtrl.signal])
+    const hardAbortSignal = AbortSignal.any([this.lifetime, silentCtrl.signal, timeoutSignal])
+    const combined = AbortSignal.any([signal, hardAbortSignal])
     try {
       const expected = snapshot(this.store, kind, date)
       const persona = this.store.persona()
       const current = this.store.snapshot()
       const overview = this.store.lifeOverviewSlice(date, {
-        historyLimit: 4,
+        historyLimit: 7,
         historyTo: date,
-        diaryLimit: 3,
+        diaryLimit: 7,
         includeReviews: false,
       })
       const dayMeta = weekdayLabel(date)
+      // 后台静默产物以全局共享 `visibility: 'companion-role'` 落盘，严禁混入任意空闲根会话的私有日记/约定/日程。
+      const sharedSessionScope: string | undefined = undefined
       const memoryDigest = readOptionalMemoryDigest(this.ctx, Date.now(), kind)
-      const recentDiaries = overview.diary.slice(-3).map(entry => `${entry.date}(${entry.moodLabel || '日常'}): ${entry.text.slice(0, 120)}`)
-      const pendingPromises = overview.promises
+        .filter(item => isSafeRoleText([item]))
+      const safeDiaries = overview.diary.filter(entry =>
+        isCompanionLifeVisible(entry.source, entry.visibility, sharedSessionScope)
+        && isSafeRoleText([entry.text, entry.moodLabel]))
+      const recentDiaries = safeDiaries.slice(-4).map(entry => `${entry.date}(${entry.moodLabel || '日常'}): ${entry.text.slice(0, 120)}`)
+      const safePromises = overview.promises.filter(item =>
+        isCompanionPromiseVisible(item, sharedSessionScope)
+        && isSafeRoleText([item.text]))
+      const pendingPromises = safePromises
         .filter(item => item.status === 'pending')
         .slice(0, 5)
         .map(item => item.text)
-
-      const formatClockHour = (value: number): string => {
-        const h = Math.floor(value)
-        const m = Math.round((value - h) * 60)
-        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
-      }
-      const wakeClock = formatClockHour(overview.schedule.wakeHour)
-      const sleepClock = formatClockHour(overview.schedule.sleepHour)
 
       const recentPlanMap = new Map<string, DayPlan>()
       for (const candidate of [
         ...(kind === 'tomorrow' && overview.today !== null ? [overview.today] : []),
         ...overview.history,
       ]) {
-        if (candidate.date < date && !recentPlanMap.has(candidate.date)) {
-          recentPlanMap.set(candidate.date, candidate)
-        }
+        if (candidate.date >= date || recentPlanMap.has(candidate.date)) continue
+        if (!isCompanionLifeVisible(candidate.source, candidate.visibility, sharedSessionScope)) continue
+        const planTexts = [
+          candidate.title,
+          candidate.mood,
+          candidate.hint,
+          ...candidate.items.flatMap(item => [item.activity, item.location, item.detail, item.with]),
+        ]
+        if (!isSafeRoleText(planTexts)) continue
+        recentPlanMap.set(candidate.date, candidate)
       }
       const recentPlans = [...recentPlanMap.values()]
         .sort((a, b) => b.date.localeCompare(a.date))
-        .slice(0, 4)
-
-      const isSleepActivity = (activity: string): boolean => /睡觉|睡眠|入睡|熬夜|就寝|夜间休息|睡前/u.test(activity)
-      const recentActivities: string[] = []
-      const seenActivities = new Set<string>()
-      const recentLocations: string[] = []
-      const seenLocations = new Set<string>()
-      const recentPlanLines: string[] = []
-      for (const plan of recentPlans) {
-        const activeItems = plan.items.filter(item => !isSleepActivity(item.activity))
-        const summaryItems = (activeItems.length > 0 ? activeItems : plan.items).slice(0, 5)
-        recentPlanLines.push(
-          `${plan.date}《${plan.title}》：${summaryItems.map(item => `${item.start}-${item.end} ${item.activity}${item.location ? `@${item.location}` : ''}`).join('；')}`,
-        )
-        for (const item of activeItems) {
-          const act = item.activity.trim()
-          if (act.length > 0 && !seenActivities.has(act) && recentActivities.length < 14) {
-            seenActivities.add(act)
-            recentActivities.push(act)
-          }
-          const loc = item.location.trim()
-          if (loc.length > 0 && !seenLocations.has(loc) && recentLocations.length < 10) {
-            seenLocations.add(loc)
-            recentLocations.push(loc)
-          }
-        }
-      }
-
-      const antiRepetitionParts: string[] = []
-      if (recentPlanLines.length > 0) {
-        antiRepetitionParts.push(`近期 ${recentPlanLines.length} 日日程参考（延续近况但保持新鲜变化）：\n- ${recentPlanLines.join('\n- ')}`)
-      }
-      if (recentActivities.length > 0 || recentLocations.length > 0) {
-        const avoidBits = [
-          recentActivities.length > 0 ? `近期已用活动：${recentActivities.join('、')}` : '',
-          recentLocations.length > 0 ? `近期已用地点：${recentLocations.join('、')}` : '',
-        ].filter(Boolean).join('；')
-        antiRepetitionParts.push(`防重复约束：请主动避开或明显改换上述重复组合（${avoidBits}），不要连续几天复用同一套活动名与单一地点。`)
-      }
-      const antiRepetitionBlock = antiRepetitionParts.length > 0 ? `\n${antiRepetitionParts.join('\n')}` : ''
+        .slice(0, 7)
 
       const todayKey = localDay(Date.now())
       const bodyCue = this.store.bodyCueSummary(todayKey)
@@ -914,6 +686,38 @@ export class CompanionGenerationBridge {
         bodyValence !== undefined ? `愉悦度 ${bodyValence}%` : '',
         bodyIrritability !== undefined && bodyIrritability >= 50 ? `易怒 ${bodyIrritability}%` : '',
       ].filter(Boolean)
+
+      let day8Forecast: Day8ScheduleForecast | undefined
+      if (kind === 'dayplan' || kind === 'tomorrow') {
+        let userRhythm: UserRhythm7dSummary | undefined
+        if (this.readUserRhythm !== undefined) {
+          try {
+            userRhythm = this.readUserRhythm(date)
+          } catch (rhythmError: unknown) {
+            this.ctx.logger.debug('companion: optional user rhythm forecast read skipped: %s', rhythmError)
+          }
+        }
+        day8Forecast = forecastDaySchedule({
+          targetDate: date,
+          schedule: overview.schedule,
+          recentPlans,
+          recentDiaries: safeDiaries,
+          promises: safePromises,
+          memoryDigest,
+          body: {
+            enabled: bodyCue.config.enabled,
+            phase: bodyCue.phase,
+            symptoms: bodyCue.symptoms,
+            energy: bodyEnergy,
+            valence: bodyValence,
+            irritability: bodyIrritability,
+          },
+          userRhythm,
+        })
+      }
+      const wakeClock = day8Forecast?.predictedWakeClock ?? formatHalfHourClock(overview.schedule.wakeHour)
+      const sleepClock = day8Forecast?.predictedSleepClock ?? formatHalfHourClock(overview.schedule.sleepHour)
+      const forecastBlock = day8Forecast === undefined ? '' : `\n${formatForecastPromptBlock(day8Forecast, recentPlans)}`
       const styleCustom = clipBoundedText(persona.style.custom, 120)
       const styleSummary = `表达风格：篇幅 ${persona.style.length}，俏皮度 ${persona.style.playfulness}，主动度 ${persona.style.proactivity}${styleCustom ? `；习惯：${styleCustom}` : ''}`
       const growthTraits = current.growth
@@ -923,13 +727,13 @@ export class CompanionGenerationBridge {
 
       const schemaHint = kind === 'dayplan' || kind === 'tomorrow'
         ? `请只输出一个 JSON 对象，不要附加 markdown 代码块或额外解释：
-{"title":"标题(<=30字)","mood":"当天基调(<=16字)","dayType":"${dayMeta.weekend ? '周末' : '工作日'}","hint":"一句话说明(<=40字)","items":[{"start":"HH:MM","end":"HH:MM","activity":"活动名(<=20字)","location":"地点(<=16字)","detail":"细节(<=80字)","with":""}]}
+{"title":"标题(<=30字)","mood":"当天基调(<=16字)","dayType":"${dayMeta.weekend ? '周末' : '工作日'}","hint":"一句话说明为什么这样排(<=60字)","items":[{"start":"HH:MM","end":"HH:MM","activity":"活动名(<=20字)","location":"地点(<=16字)","detail":"细节(<=80字)","with":""}]}
 严格作息合理性要求：
 1. items 必须完整覆盖 00:00 到 24:00，时间递增且严禁重叠；
 2. 睡眠时间必须贴合作息（起床 ${wakeClock}、入睡 ${sleepClock}），夜间休息与清晨入睡时段保持睡眠，不要把吃饭/工作/散步排到凌晨两三点；
 3. 三餐时间合理（醒后不久吃早餐，午餐 11:30–13:30 含午休，晚餐 17:30–19:30），白天工作/学习与休息交替，单段活动约 1–3.5 小时，保持鲜活搭子日常感；
 4. 今日是 ${dayMeta.season}的 ${dayMeta.label}（${dayMeta.rhythm}）、当前心情（${current.mood.label}），活动细节要呼应季节氛围与搭子性格；
-5. 本日程仅代表搭子自身的模拟日常安排（with 字段默认留空 ""），请自然轮换屋内不同角落与周边虚拟去处（如窗边书桌、阳台绿植角、街角咖啡馆、社区旧书店、林荫步道、厨房操作台等），不要把全天都堆在同一个地点；严禁替用户安排现实日程，也严禁编造“和用户一起外出/赴约/共进晚餐”等未真实发生过的共同经历。${antiRepetitionBlock}`
+5. 本日程仅代表搭子自身的模拟日常安排（with 字段默认留空 ""），请自然轮换屋内不同角落与周边虚拟去处（如窗边书桌、阳台绿植角、街角咖啡馆、社区旧书店、林荫步道、厨房操作台等），不要把全天都堆在同一个地点；严禁替用户安排现实日程，也严禁编造“和用户一起外出/赴约/共进晚餐”等未真实发生过的共同经历。${forecastBlock}`
         : kind === 'diary'
           ? '请只输出一个 JSON 对象：{"text":"今日小日记(120-450字，第一人称、生活气息；必须严格区分搭子自己的模拟日常与真实和用户互动过的事，严禁把模拟行程写成和用户一起经历过，也严禁编造未发生的共同活动)","moodLabel":"2-6字心情词"}'
           : kind === 'daily' || kind === 'weekly' || kind === 'monthly'
@@ -949,98 +753,41 @@ export class CompanionGenerationBridge {
         schemaHint,
       ].filter(Boolean).join('\n\n')
 
-      let parsed: Record<string, unknown> | undefined
-      if (agent !== undefined && this.isLiveRoot(agent) && agent.status === 'idle') {
-        try {
-          const ephemeral = await agent.tryGenerateEphemeral({
-            prompt,
-            includeSystemContext: false,
-            maxOutputTokens: 2048,
-            preferLowReasoning: true,
-            signal: combined,
-          })
-          if (ephemeral.kind === 'text' && ephemeral.text.trim().length > 0) {
-            try {
-              parsed = extractJsonObject(ephemeral.text)
-            } catch {
-              parsed = undefined
-            }
-          }
-        } catch (error) {
-          if (combined.aborted) throw error
-          parsed = undefined
-        }
-      }
-
-      if (parsed === undefined) {
-        let rawText = ''
-        const llm = readOptionalServiceValue(this.ctx, 'llm')
-        const defaultModel = readOptionalServiceValue(this.ctx, 'agentDefaultModel') as DefaultModelSelectionLike | undefined
-        const selection = typeof defaultModel?.currentSelection === 'function' ? defaultModel.currentSelection() : undefined
-        const fallbackOptions = agent?.options
-        const provider = fallbackOptions?.provider?.trim() || selection?.provider?.trim() || ''
-        const model = fallbackOptions?.model?.trim() || selection?.model?.trim() || ''
-        if (!isLlmAvailabilityLike(llm) || llm.available === false || typeof llm.prepareCall !== 'function' || !provider || !model) {
-          throw new Error('companion: 当前尚未配置可用的默认模型，无法后台生成。')
-        }
-        const tokenBudgets = kind === 'dayplan' || kind === 'tomorrow'
-          ? [4096, 8192]
-          : [3072, 6144]
-        for (const [attempt, budget] of tokenBudgets.entries()) {
-          const prepared = await llm.prepareCall({ provider, model, maxTokens: budget }, combined, pickLowReasoningEffort)
-          let deltaText = ''
-          let endedText = ''
-          let truncated = false
-          const streamRequest = {
-            ...prepared.config,
-            system: '请严格输出一个合法的 JSON 对象，不要包含任何工具调用或代码块以外的多余解释。',
-            messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: prompt }] }],
-            signal: combined,
-          }
-          const chunkStream = prepared.streamEphemeral !== undefined
-            ? prepared.streamEphemeral(streamRequest)
-            : prepared.stream(streamRequest)
-          for await (const chunk of chunkStream) {
-            combined.throwIfAborted()
-            if (chunk.type === 'text-delta') {
-              deltaText += chunk.text
-            } else if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
-              endedText += chunk.block.text
-            } else if (chunk.type === 'finish') {
-              if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
-                const failureCode = typeof chunk.reason.failure?.code === 'string' ? chunk.reason.failure.code.trim() : ''
-                const failureMessage = typeof chunk.reason.failure?.message === 'string' ? chunk.reason.failure.message.trim() : ''
-                const detail = failureMessage || failureCode || chunk.reason.kind
-                throw new CompanionGenerationFailure(
-                  `companion: 后台生成失败（${detail}）。`,
-                  failureCode.length > 0 ? failureCode : undefined,
-                )
-              }
-              if (chunk.reason.kind === 'max-tokens') {
-                truncated = true
+      const parsed = await this.requestStructuredJson(kind, prompt, agent, hardAbortSignal, combined)
+      let command = buildSilentLifeCommand(kind, date, parsed, expected, {
+        defaultHint: day8Forecast?.rationale,
+      })
+      if (command.kind === 'dayplan' && day8Forecast !== undefined) {
+        const firstAssessment = evaluateDayPlanQuality(command, day8Forecast, recentPlans)
+        const remainingMs = timeoutMs - (Date.now() - startedAt)
+        if (!firstAssessment.passed && remainingMs >= 5_000) {
+          userCancelSignal.throwIfAborted()
+          const retryTimeoutMs = Math.min(15_000, Math.max(5_000, Math.floor(timeoutMs / 2)), remainingMs)
+          const retryHardSignal = AbortSignal.any([this.lifetime, silentCtrl.signal, AbortSignal.timeout(retryTimeoutMs)])
+          const retryCombined = AbortSignal.any([signal, retryHardSignal])
+          try {
+            const retryPrompt = `${prompt}\n\n${firstAssessment.retryFeedback}`
+            const retryParsed = await this.requestStructuredJson(kind, retryPrompt, agent, retryHardSignal, retryCombined)
+            const retryCommand = buildSilentLifeCommand(kind, date, retryParsed, expected, {
+              defaultHint: day8Forecast.rationale,
+            })
+            if (retryCommand.kind === 'dayplan') {
+              const retryAssessment = evaluateDayPlanQuality(retryCommand, day8Forecast, recentPlans)
+              if (retryAssessment.score >= firstAssessment.score) {
+                command = retryCommand
               }
             }
+          } catch (retryError: unknown) {
+            userCancelSignal.throwIfAborted()
+            this.ctx.logger.debug('companion: dayplan quality retry fell back to first candidate: %s', retryError)
           }
-          if (truncated) {
-            if (attempt + 1 < tokenBudgets.length) continue
-            throw new CompanionGenerationFailure(
-              'companion: 后台生成输出因达到 max-tokens 上限被截断，已拒绝保存不完整结果。',
-              'MAX_TOKENS_TRUNCATED',
-            )
-          }
-          rawText = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
-          break
         }
-        combined.throwIfAborted()
-        parsed = extractJsonObject(rawText)
-      } else {
-        combined.throwIfAborted()
       }
-      const command = buildSilentLifeCommand(kind, date, parsed, expected)
+      userCancelSignal.throwIfAborted()
       await this.store.applyLife(
         command,
         { human: false, autonomous: true, approvedOverwrite: true, expected },
-        combined,
+        userCancelSignal,
       )
       if (options.scheduled === true && (kind === 'diary' || kind === 'dayplan' || kind === 'tomorrow')) {
         const broadcastKind: 'diary' | 'dayplan' = kind === 'diary' ? 'diary' : 'dayplan'
@@ -1052,6 +799,94 @@ export class CompanionGenerationBridge {
     } finally {
       this.silentJobs.delete(silentJob)
     }
+  }
+
+  private async requestStructuredJson(
+    kind: CompanionGenerationKind,
+    prompt: string,
+    agent: Agent | undefined,
+    hardAbortSignal: AbortSignal,
+    combined: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    if (agent !== undefined && this.isLiveRoot(agent) && agent.status === 'idle') {
+      let ephemeral: Awaited<ReturnType<Agent['tryGenerateEphemeral']>> | undefined
+      try {
+        ephemeral = await raceAbortSignal(
+          agent.tryGenerateEphemeral({
+            prompt,
+            includeSystemContext: false,
+            maxOutputTokens: EPHEMERAL_MAX_TOKENS_BY_KIND[kind],
+            preferLowReasoning: true,
+            signal: combined,
+          }),
+          hardAbortSignal,
+          'companion: 后台静默生成超时。',
+        )
+      } catch (error) {
+        if (combined.aborted) throw error
+        ephemeral = undefined
+      }
+      if (ephemeral?.kind === 'text' && ephemeral.text.trim().length > 0) {
+        combined.throwIfAborted()
+        return extractJsonObject(ephemeral.text)
+      }
+    }
+    return raceAbortSignal(
+      this.generateFallbackJson(kind, prompt, agent, combined),
+      hardAbortSignal,
+      'companion: 后台静默生成超时。',
+    )
+  }
+
+  private async generateFallbackJson(
+    kind: CompanionGenerationKind,
+    prompt: string,
+    agent: Agent | undefined,
+    combined: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const llm = getOptionalService(this.ctx, 'llm')
+    const defaultModel = getOptionalService(this.ctx, 'agentDefaultModel') as DefaultModelSelectionLike | undefined
+    const selection = typeof defaultModel?.currentSelection === 'function' ? defaultModel.currentSelection() : undefined
+    const provider = agent?.options.provider?.trim() || selection?.provider?.trim() || ''
+    const model = agent?.options.model?.trim() || selection?.model?.trim() || ''
+    if (!isLlmAvailabilityLike(llm) || llm.available === false || typeof llm.prepareCall !== 'function' || !provider || !model) {
+      throw new Error('companion: 当前尚未配置可用的默认模型，无法后台生成。')
+    }
+    const tokenBudgets = kind === 'dayplan' || kind === 'tomorrow' ? [4096, 8192] : [3072, 6144]
+    let rawText = ''
+    for (const [attempt, budget] of tokenBudgets.entries()) {
+      const prepared = await llm.prepareCall({ provider, model, maxTokens: budget }, combined, pickLowReasoningEffort)
+      let deltaText = '', endedText = '', truncated = false
+      const streamRequest = {
+        ...prepared.config,
+        system: '请严格输出一个合法的 JSON 对象，不要包含任何工具调用或代码块以外的多余解释。',
+        messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: prompt }] }],
+        signal: combined,
+      }
+      const chunkStream = prepared.streamEphemeral !== undefined ? prepared.streamEphemeral(streamRequest) : prepared.stream(streamRequest)
+      for await (const chunk of chunkStream) {
+        combined.throwIfAborted()
+        if (chunk.type === 'text-delta') deltaText += chunk.text
+        else if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') endedText += chunk.block.text
+        else if (chunk.type === 'finish') {
+          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+            const failureCode = typeof chunk.reason.failure?.code === 'string' ? chunk.reason.failure.code.trim() : ''
+            const failureMessage = typeof chunk.reason.failure?.message === 'string' ? chunk.reason.failure.message.trim() : ''
+            const detail = failureMessage || failureCode || chunk.reason.kind
+            throw new CompanionGenerationFailure(`companion: 后台生成失败（${detail}）。`, failureCode || undefined)
+          }
+          if (chunk.reason.kind === 'max-tokens') truncated = true
+        }
+      }
+      if (truncated) {
+        if (attempt + 1 < tokenBudgets.length) continue
+        throw new CompanionGenerationFailure('companion: 后台生成输出因达到 max-tokens 上限被截断，已拒绝保存不完整结果。', 'MAX_TOKENS_TRUNCATED')
+      }
+      rawText = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
+      break
+    }
+    combined.throwIfAborted()
+    return extractJsonObject(rawText)
   }
 
   /**
@@ -1098,7 +933,7 @@ export class CompanionGenerationBridge {
 
   private submitGrowth(agent: Agent, scope: GrowthEvolutionScope, budget: PendingGrowth['budget'], signal: AbortSignal, completion?: PromiseWithResolvers<GrowthTurnResult>): string {
     this.checkLive(agent, signal)
-    const plan: unknown = agent.ctx.get('planMode') ?? this.ctx.get('planMode')
+    const plan: unknown = resolvePlanModeForAgent(this.ctx, agent)
     if (hasPlanRestriction(plan) && plan.isRestricted(agent) === true) throw new Error('companion: 当前会话处于计划模式，请退出后再发起成长。')
     if (!this.store.persona().growthEnabled) throw new Error('companion: growth is disabled by the user')
     const now = Date.now()
@@ -1111,8 +946,10 @@ export class CompanionGenerationBridge {
     if (this.pending.has(requestId)) throw new Error('companion: 无法分配唯一请求。')
     const instruction = GROWTH_EVOLUTION_INSTRUCTION.replace('最多 3 条', `最多 ${budget.remaining} 条`)
     const message = createUserMessage({ source: { kind: 'avenlo-companion-generation', requestId, purpose: 'growth-evolution' }, content: [{ type: 'text', text: instruction }] })
-    this.pending.set(requestId, { agent, session: agent.session, purpose: 'growth-evolution', createdAt: now, messageId: message.id,
-      message, scope, budget, recorded: [], ...(completion === undefined ? {} : { completion }) })
+    this.pending.set(requestId, {
+      agent, session: agent.session, purpose: 'growth-evolution', createdAt: now, messageId: message.id,
+      message, scope, budget, recorded: [], ...pickDefined({ completion }),
+    })
     try {
       agent.followup(message)
     } catch (error) {
@@ -1166,8 +1003,13 @@ export class CompanionGenerationBridge {
       })
     })
     const notRetained = proposals - traits.length
-    return { added: traits.length, traits, scope, roots, ...(notRetained === 0 ? {} : { notRetained }),
-      ...(skippedRoots === 0 ? {} : { skippedRoots }) }
+    return {
+      added: traits.length, traits, scope, roots,
+      ...pickDefined({
+        notRetained: notRetained === 0 ? undefined : notRetained,
+        skippedRoots: skippedRoots === 0 ? undefined : skippedRoots,
+      }),
+    }
   }
 
   private async waitForGrowth(agent: Agent, scope: GrowthEvolutionScope, budget: PendingGrowth['budget'], signal: AbortSignal): Promise<GrowthTurnResult> {

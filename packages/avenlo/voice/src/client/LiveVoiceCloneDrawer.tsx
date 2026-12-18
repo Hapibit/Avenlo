@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Button, Checkbox, Input, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
+import { closeAudioContext, logAudioFallback } from './audio-utils.js'
 import { arrayBufferToBase64 } from './builtin-whale-voice.js'
 import {
   DESIGN_PREFIX_PATTERN,
   formatMessage,
+  VoiceFeedback,
+  VoiceTextField,
   type CustomVoiceEntry,
   type LiveProviderSettings,
   type StudioTab,
@@ -32,15 +35,12 @@ async function audioInfo(file: File): Promise<{ duration: number; channels: numb
       const buffer = await context.decodeAudioData(await file.arrayBuffer())
       return { duration: buffer.duration, channels: buffer.numberOfChannels }
     } finally {
-      void context.close()
+      closeAudioContext(context, 'clone audio decode context close skipped')
     }
-  } catch {
+  } catch (error) {
+    logAudioFallback('clone audio metadata decode skipped', error)
     return undefined
   }
-}
-
-async function fileToBase64(file: File): Promise<string> {
-  return arrayBufferToBase64(await file.arrayBuffer())
 }
 
 async function validateCloneAudioFile(
@@ -57,6 +57,124 @@ async function validateCloneAudioFile(
   if (info !== undefined && info.duration > 60) return { ok: false, error: t('settings.provider.voiceUploadTooLong') }
   if (info !== undefined && info.channels > 1) return { ok: false, error: t('settings.provider.voiceUploadNotMono') }
   return { ok: true, file }
+}
+
+async function submitCloneVoice(opts: {
+  readonly t: VoiceTranslateFn
+  readonly guardRef: { current: boolean }
+  readonly getUnmountSignal: () => AbortSignal | undefined
+  readonly consent: boolean
+  readonly file: File | undefined
+  readonly voiceName: string
+  readonly ttsKind?: 'clone'
+  readonly warnOnFailure: boolean
+  readonly trackRecoveryId?: boolean
+  readonly onSubmitEnrollment: SubmitVoiceEnrollment
+  readonly setUploading: (busy: boolean) => void
+  readonly setNotice: (msg: string) => void
+  readonly setError: (msg: string) => void
+  readonly onRecoveryId?: (id: string) => void
+  readonly onSuccess: (result: Extract<VoiceEnrollmentResult, { ok: true }>) => void
+}): Promise<void> {
+  if (opts.guardRef.current) return
+  opts.guardRef.current = true
+  const signal = opts.getUnmountSignal()
+  opts.setUploading(true)
+  opts.setNotice('')
+  opts.setError('')
+  try {
+    const check = await validateCloneAudioFile(opts.t, opts.consent, opts.file, signal)
+    if (!check.ok) {
+      if (check.aborted !== true && check.error !== undefined) opts.setError(check.error)
+      return
+    }
+    const data = arrayBufferToBase64(await check.file.arrayBuffer())
+    const result = await opts.onSubmitEnrollment({
+      body: {
+        data,
+        mime: check.file.type || 'audio/wav',
+        name: opts.voiceName.trim() || check.file.name,
+        consent: true,
+        ...(opts.ttsKind === undefined ? {} : { ttsKind: opts.ttsKind }),
+      },
+      fallbackError: opts.t('settings.provider.voiceUploadFailed'),
+      warnOnFailure: opts.warnOnFailure,
+      ...(opts.trackRecoveryId === undefined ? {} : { trackRecoveryId: opts.trackRecoveryId }),
+    })
+    if (signal?.aborted) return
+    if (!result.ok) {
+      if (result.recoveryId !== undefined) opts.onRecoveryId?.(result.recoveryId)
+      opts.setError(result.errorMessage)
+      return
+    }
+    opts.onSuccess(result)
+  } catch (error) {
+    logAudioFallback('voice clone submission failed', error)
+    if (signal?.aborted) return
+    opts.setError(opts.t('settings.provider.voiceUploadFailed'))
+  } finally {
+    opts.guardRef.current = false
+    if (!signal?.aborted) opts.setUploading(false)
+  }
+}
+
+function VoiceCloneFields(props: {
+  readonly t: VoiceTranslateFn
+  readonly nameInputId: string
+  readonly nameValue: string
+  readonly onNameChange: (next: string) => void
+  readonly file: File | undefined
+  readonly onFileSelected: (file: File | undefined) => void
+  readonly consent: boolean
+  readonly onConsentChange: (checked: boolean) => void
+  readonly uploading: boolean
+  readonly error: string
+  readonly notice: string
+  readonly extraTop?: ReactNode
+  readonly onSubmit: () => void
+}) {
+  return (
+    <>
+      <p className={css.fieldHint}>{props.t('settings.voice.reqSummary')}</p>
+      {props.extraTop}
+      <div className={css.formGrid}>
+        <VoiceTextField
+          id={props.nameInputId}
+          label={props.t('settings.voice.cloneName')}
+          placeholder={props.t('settings.voice.cloneNamePlaceholder')}
+          maxLength={40}
+          value={props.nameValue}
+          onValueChange={props.onNameChange}
+        />
+        <div className={css.field}>
+          <span className={css.fieldLabel}>{props.t('settings.voice.chooseFile')}</span>
+          <label className={css.filePick}>
+            <span>{props.file?.name ?? props.t('settings.voice.chooseFile')}</span>
+            <input
+              aria-label={props.t('settings.provider.voiceFile')}
+              type="file"
+              accept="audio/wav,audio/x-wav,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,.wav,.mp3,.m4a"
+              onChange={(event) => { props.onFileSelected(event.target.files?.[0]) }}
+            />
+          </label>
+        </div>
+      </div>
+      <Checkbox checked={props.consent} onChange={props.onConsentChange} label={props.t('settings.voice.consent')} />
+      <VoiceFeedback error={props.error} />
+      <div className={css.actionRow}>
+        <Button
+          variant="primary"
+          size="md"
+          className={css.submitBtn}
+          disabled={props.uploading || props.file === undefined || !props.consent}
+          onClick={props.onSubmit}
+        >
+          {props.t(props.uploading ? 'settings.provider.voiceUploading' : 'settings.voice.cloneButton')}
+        </Button>
+        <VoiceFeedback notice={props.notice} />
+      </div>
+    </>
+  )
 }
 
 /** `LiveOmniCloneDrawer` 组件入参。 */
@@ -81,108 +199,54 @@ export function LiveOmniCloneDrawer(props: LiveOmniCloneDrawerProps) {
   const [omniCloneError, setOmniCloneError] = useState('')
   const cloningOmniRef = useRef(false)
 
-  const onCloneOmniVoice = async (): Promise<void> => {
-    if (cloningOmniRef.current) return
-    cloningOmniRef.current = true
-    const signal = props.getUnmountSignal()
-    setUploadingOmniVoice(true)
-    setOmniCloneNotice('')
-    setOmniCloneError('')
-    try {
-      const check = await validateCloneAudioFile(props.t, omniCloneConsent, omniCloneFile, signal)
-      if (!check.ok) {
-        if (check.aborted !== true && check.error !== undefined) setOmniCloneError(check.error)
-        return
-      }
-      const data = await fileToBase64(check.file)
-      const result = await props.onSubmitEnrollment({
-        body: {
-          data,
-          mime: check.file.type || 'audio/wav',
-          name: omniCloneName.trim() || check.file.name,
-          consent: true,
-        },
-        fallbackError: props.t('settings.provider.voiceUploadFailed'),
-        warnOnFailure: false,
-      })
-      if (signal?.aborted) return
-      if (!result.ok) {
-        setOmniCloneError(result.errorMessage)
-        return
-      }
+  const onCloneOmniVoice = (): Promise<void> => submitCloneVoice({
+    t: props.t,
+    guardRef: cloningOmniRef,
+    getUnmountSignal: props.getUnmountSignal,
+    consent: omniCloneConsent,
+    file: omniCloneFile,
+    voiceName: omniCloneName,
+    warnOnFailure: false,
+    onSubmitEnrollment: props.onSubmitEnrollment,
+    setUploading: setUploadingOmniVoice,
+    setNotice: setOmniCloneNotice,
+    setError: setOmniCloneError,
+    onSuccess: (result) => {
       setOmniCloneName('')
       setOmniCloneFile(undefined)
       setOmniCloneNotice(
         formatMessage(props.t, 'settings.provider.voiceUploaded', { voice: result.settings.voiceName || result.settings.voiceId }),
       )
-    } catch {
-      if (signal?.aborted) return
-      setOmniCloneError(props.t('settings.provider.voiceUploadFailed'))
-    } finally {
-      cloningOmniRef.current = false
-      if (!signal?.aborted) setUploadingOmniVoice(false)
-    }
-  }
+    },
+  })
 
   return (
     <details className={css.studioDrawer}>
       <summary>{props.t('settings.voice.cloneSummary')}</summary>
       <div className={css.studioDrawerBody}>
-        <p className={css.fieldHint}>{props.t('settings.voice.reqSummary')}</p>
-        {props.selectedCustom !== undefined && (
-          <p className={css.infoNote}>
-            {formatMessage(props.t, 'settings.voice.cloned', { voice: props.selectedCustom.name || props.selectedCustom.id })}
-          </p>
-        )}
-        <div className={css.formGrid}>
-          <div className={css.field}>
-            <label htmlFor="live-omni-clone-name" className={css.fieldLabel}>
-              {props.t('settings.voice.cloneName')}
-            </label>
-            <Input
-              id="live-omni-clone-name"
-              aria-label={props.t('settings.voice.cloneName')}
-              placeholder={props.t('settings.voice.cloneNamePlaceholder')}
-              maxLength={40}
-              value={omniCloneName}
-              onChange={(event) => { setOmniCloneName(event.target.value) }}
-            />
-          </div>
-          <div className={css.field}>
-            <span className={css.fieldLabel}>{props.t('settings.voice.chooseFile')}</span>
-            <label className={css.filePick}>
-              <span>{omniCloneFile?.name ?? props.t('settings.voice.chooseFile')}</span>
-              <input
-                aria-label={props.t('settings.provider.voiceFile')}
-                type="file"
-                accept="audio/wav,audio/x-wav,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,.wav,.mp3,.m4a"
-                onChange={(event) => {
-                  setOmniCloneFile(event.target.files?.[0])
-                  setOmniCloneNotice('')
-                  setOmniCloneError('')
-                }}
-              />
-            </label>
-          </div>
-        </div>
-        <Checkbox
-          checked={omniCloneConsent}
-          onChange={setOmniCloneConsent}
-          label={props.t('settings.voice.consent')}
+        <VoiceCloneFields
+          t={props.t}
+          nameInputId="live-omni-clone-name"
+          nameValue={omniCloneName}
+          onNameChange={setOmniCloneName}
+          file={omniCloneFile}
+          onFileSelected={(file) => {
+            setOmniCloneFile(file)
+            setOmniCloneNotice('')
+            setOmniCloneError('')
+          }}
+          consent={omniCloneConsent}
+          onConsentChange={setOmniCloneConsent}
+          uploading={uploadingOmniVoice}
+          error={omniCloneError}
+          notice={omniCloneNotice}
+          extraTop={props.selectedCustom !== undefined && (
+            <p className={css.infoNote}>
+              {formatMessage(props.t, 'settings.voice.cloned', { voice: props.selectedCustom.name || props.selectedCustom.id })}
+            </p>
+          )}
+          onSubmit={() => { void onCloneOmniVoice() }}
         />
-        {omniCloneError.length > 0 && <div className={css.formError} role="alert">{omniCloneError}</div>}
-        <div className={css.actionRow}>
-          <Button
-            variant="primary"
-            size="md"
-            className={css.submitBtn}
-            disabled={uploadingOmniVoice || omniCloneFile === undefined || !omniCloneConsent}
-            onClick={() => { void onCloneOmniVoice() }}
-          >
-            {props.t(uploadingOmniVoice ? 'settings.provider.voiceUploading' : 'settings.voice.cloneButton')}
-          </Button>
-          {omniCloneNotice.length > 0 && <span className={css.statusText} role="status">{omniCloneNotice}</span>}
-        </div>
       </div>
     </details>
   )
@@ -243,48 +307,26 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
   const prefixValid = DESIGN_PREFIX_PATTERN.test(trimmedPrefix)
   const canSubmitDesign = promptLen >= 1 && promptLen <= 500 && !previewOutOfRange && prefixValid
 
-  const onCloneVoice = async (): Promise<void> => {
-    if (cloningTtsRef.current) return
-    cloningTtsRef.current = true
-    const signal = props.getUnmountSignal()
-    setUploadingVoice(true)
-    setStudioNotice('')
-    setStudioError('')
-    try {
-      const check = await validateCloneAudioFile(props.t, cloneConsent, voiceFile, signal)
-      if (!check.ok) {
-        if (check.aborted !== true && check.error !== undefined) setStudioError(check.error)
-        return
-      }
-      const data = await fileToBase64(check.file)
-      const result = await props.onSubmitEnrollment({
-        body: {
-          data,
-          mime: check.file.type || 'audio/wav',
-          name: props.voiceName.trim() || check.file.name,
-          consent: true,
-          ttsKind: 'clone',
-        },
-        fallbackError: props.t('settings.provider.voiceUploadFailed'),
-        warnOnFailure: true,
-        trackRecoveryId: true,
-      })
-      if (signal?.aborted) return
-      if (!result.ok) {
-        if (result.recoveryId !== undefined) setRecoveryId(result.recoveryId)
-        setStudioError(result.errorMessage)
-        return
-      }
+  const onCloneVoice = (): Promise<void> => submitCloneVoice({
+    t: props.t,
+    guardRef: cloningTtsRef,
+    getUnmountSignal: props.getUnmountSignal,
+    consent: cloneConsent,
+    file: voiceFile,
+    voiceName: props.voiceName,
+    ttsKind: 'clone',
+    warnOnFailure: true,
+    trackRecoveryId: true,
+    onSubmitEnrollment: props.onSubmitEnrollment,
+    setUploading: setUploadingVoice,
+    setNotice: setStudioNotice,
+    setError: setStudioError,
+    onRecoveryId: setRecoveryId,
+    onSuccess: () => {
       setStudioNotice(props.t('settings.tts.cloneCreated'))
       setVoiceFile(undefined)
-    } catch {
-      if (signal?.aborted) return
-      setStudioError(props.t('settings.provider.voiceUploadFailed'))
-    } finally {
-      cloningTtsRef.current = false
-      if (!signal?.aborted) setUploadingVoice(false)
-    }
-  }
+    },
+  })
 
   const onDesignVoice = async (): Promise<void> => {
     if (designingVoiceRef.current) return
@@ -336,7 +378,8 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
       setDesignName('')
       setDesignPrefix('')
       setStudioNotice(props.t('settings.tts.designed'))
-    } catch {
+    } catch (error) {
+      logAudioFallback('voice design submission failed', error)
       if (signal?.aborted) return
       setStudioError(props.t('settings.tts.designFailed'))
     } finally {
@@ -399,38 +442,24 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
               <p className={css.infoNote}>{props.t('settings.tts.designNote')}</p>
 
               <div className={css.formGrid}>
-                <div className={css.field}>
-                  <label htmlFor="live-design-name" className={css.fieldLabel}>
-                    {props.t('settings.tts.designName')}
-                  </label>
-                  <Input
-                    id="live-design-name"
-                    aria-label={props.t('settings.tts.designName')}
-                    placeholder={props.t('settings.tts.designNamePlaceholder')}
-                    maxLength={40}
-                    value={designName}
-                    onChange={(event) => { setDesignName(event.target.value) }}
-                  />
-                </div>
-                <div className={css.field}>
-                  <label htmlFor="live-design-prefix" className={css.fieldLabel}>
-                    {props.t('settings.tts.designPrefix')}
-                  </label>
-                  <Input
-                    id="live-design-prefix"
-                    aria-label={props.t('settings.tts.designPrefix')}
-                    placeholder={props.t('settings.tts.designPrefixPlaceholder')}
-                    maxLength={10}
-                    spellCheck={false}
-                    value={designPrefix}
-                    onChange={(event) => { setDesignPrefix(event.target.value) }}
-                  />
-                  {!prefixValid && (
-                    <p className={css.fieldErrorHint} role="alert">
-                      {props.t('settings.tts.designPrefixInvalid')}
-                    </p>
-                  )}
-                </div>
+                <VoiceTextField
+                  id="live-design-name"
+                  label={props.t('settings.tts.designName')}
+                  placeholder={props.t('settings.tts.designNamePlaceholder')}
+                  maxLength={40}
+                  value={designName}
+                  onValueChange={setDesignName}
+                />
+                <VoiceTextField
+                  id="live-design-prefix"
+                  label={props.t('settings.tts.designPrefix')}
+                  placeholder={props.t('settings.tts.designPrefixPlaceholder')}
+                  maxLength={10}
+                  spellCheck={false}
+                  value={designPrefix}
+                  onValueChange={setDesignPrefix}
+                  error={prefixValid ? undefined : props.t('settings.tts.designPrefixInvalid')}
+                />
               </div>
 
               <div className={css.field}>
@@ -484,7 +513,7 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
                 </div>
               )}
 
-              {studioError.length > 0 && <div className={css.formError} role="alert">{studioError}</div>}
+              <VoiceFeedback error={studioError} />
 
               <div className={css.actionRow}>
                 <Button
@@ -496,7 +525,7 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
                 >
                   {props.t(designingVoice ? 'settings.tts.creating' : 'settings.tts.create')}
                 </Button>
-                {studioNotice.length > 0 && <span className={css.statusText} role="status">{studioNotice}</span>}
+                <VoiceFeedback notice={studioNotice} />
               </div>
             </div>
           )
@@ -507,60 +536,24 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
               aria-labelledby="live-voice-studio-clone"
               className={css.subBlock}
             >
-              <p className={css.fieldHint}>{props.t('settings.voice.reqSummary')}</p>
-
-              <div className={css.formGrid}>
-                <div className={css.field}>
-                  <label htmlFor="live-clone-name" className={css.fieldLabel}>
-                    {props.t('settings.voice.cloneName')}
-                  </label>
-                  <Input
-                    id="live-clone-name"
-                    aria-label={props.t('settings.voice.cloneName')}
-                    placeholder={props.t('settings.voice.cloneNamePlaceholder')}
-                    maxLength={40}
-                    value={props.voiceName}
-                    onChange={(event) => { props.onVoiceNameChange(event.target.value) }}
-                  />
-                </div>
-                <div className={css.field}>
-                  <span className={css.fieldLabel}>{props.t('settings.voice.chooseFile')}</span>
-                  <label className={css.filePick}>
-                    <span>{voiceFile?.name ?? props.t('settings.voice.chooseFile')}</span>
-                    <input
-                      aria-label={props.t('settings.provider.voiceFile')}
-                      type="file"
-                      accept="audio/wav,audio/x-wav,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,.wav,.mp3,.m4a"
-                      onChange={(event) => {
-                        setVoiceFile(event.target.files?.[0])
-                        setStudioNotice('')
-                        setStudioError('')
-                      }}
-                    />
-                  </label>
-                </div>
-              </div>
-
-              <Checkbox
-                checked={cloneConsent}
-                onChange={setCloneConsent}
-                label={props.t('settings.voice.consent')}
+              <VoiceCloneFields
+                t={props.t}
+                nameInputId="live-clone-name"
+                nameValue={props.voiceName}
+                onNameChange={props.onVoiceNameChange}
+                file={voiceFile}
+                onFileSelected={(file) => {
+                  setVoiceFile(file)
+                  setStudioNotice('')
+                  setStudioError('')
+                }}
+                consent={cloneConsent}
+                onConsentChange={setCloneConsent}
+                uploading={uploadingVoice}
+                error={studioError}
+                notice={studioNotice}
+                onSubmit={() => { void onCloneVoice() }}
               />
-
-              {studioError.length > 0 && <div className={css.formError} role="alert">{studioError}</div>}
-
-              <div className={css.actionRow}>
-                <Button
-                  variant="primary"
-                  size="md"
-                  className={css.submitBtn}
-                  disabled={uploadingVoice || voiceFile === undefined || !cloneConsent}
-                  onClick={() => { void onCloneVoice() }}
-                >
-                  {props.t(uploadingVoice ? 'settings.provider.voiceUploading' : 'settings.voice.cloneButton')}
-                </Button>
-                {studioNotice.length > 0 && <span className={css.statusText} role="status">{studioNotice}</span>}
-              </div>
             </div>
           )}
 
@@ -590,8 +583,7 @@ export function LiveTtsStudioDrawer(props: LiveTtsStudioDrawerProps) {
               {props.t('settings.tts.addVoice')}
             </Button>
           </div>
-          {recoverError.length > 0 && <div className={css.formError} role="alert">{recoverError}</div>}
-          {recoverNotice.length > 0 && <span className={css.statusText} role="status">{recoverNotice}</span>}
+          <VoiceFeedback notice={recoverNotice} error={recoverError} />
         </div>
       </div>
     </details>

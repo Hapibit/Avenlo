@@ -14,10 +14,26 @@ import { briefLiveDelegation, type TranscriptLine } from './handoff.js'
 import { PLUGIN_ID } from './ids.js'
 import { VOICE_SESSION_SUMMARY_GUIDANCE } from './prompts.js'
 import type { LivePhase, LiveServerEvent, LiveUsageMetric, LiveUsageSource } from './protocol.js'
-import type { VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
+import type { SkydiveOmniFastAction, VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
 import type { LiveTaskReceipt } from './receipts.js'
 import type { LiveTranscript } from './transcript.js'
 import { liveWorkRoute } from './work.js'
+import { addBoundedSetEntry, asPlainRecord, briefErrorMessage, setBoundedMapEntry } from './host-utils.js'
+export {
+  buildPlaybackTracePayload,
+  logVoiceTrace,
+  markTraceToolsDone,
+  shortTraceId,
+  VoiceTraceTracker,
+  type ActiveUtterance,
+  type VoiceTurnTrace,
+} from './voice-trace-tracker.js'
+export {
+  computeVoiceContinuationRemainingMs,
+  VOICE_CONTINUATION_MAX_MS,
+  VoiceInputBuffer,
+  type PendingVoiceInput,
+} from './voice-input-buffer.js'
 
 /** 绑定到会话的实时语音插件状态域名称。 */
 export const VOICE_STATE_DOMAIN = 'avenlo-voice'
@@ -35,8 +51,6 @@ export const MAX_OMNI_PLAYBACK_GRANTS = 16
 export const MAX_BLOCKED_RESPONSE_IDS = 256
 /** 通话关闭等待排空出站控制消息的超时时间（毫秒）。 */
 export const SEND_CHAIN_CLOSE_TIMEOUT_MS = 1_000
-/** 连续发言场景下允许延后提交的最长等待时间（毫秒）。 */
-export const VOICE_CONTINUATION_MAX_MS = 6_000
 /** 客户端按住说话（PTT）触发立即提交的帧前缀。 */
 export const PTT_COMMIT_FRAME_PREFIX = '__ptt_commit__:'
 
@@ -50,6 +64,16 @@ interface DuckVoicePulseFrame {
   readonly pngBytes: Uint8Array
 }
 
+/** Fresh screen capture payload returned by `avenloDesktopPulse.captureSkydiveInitialFrame`. */
+export interface SkydiveInitialFramePayload {
+  readonly attachment: Extract<ContentBlock, { type: 'image' }>['attachment']
+  readonly target: 'screen'
+  readonly width?: number
+  readonly height?: number
+  readonly activeWindow?: { readonly processName: string; readonly title: string }
+  readonly captureMs?: number
+}
+
 interface DuckVoicePulseService {
   current(): {
     readonly enabled: boolean
@@ -58,12 +82,18 @@ interface DuckVoicePulseService {
     readonly processTag?: string
     readonly continuousCategoryMs: number
   }
+  isLiveVisionActive?(sessionId: string): boolean
+  interruptForRedirect?(sessionId: string, reason: 'voice_barge_in' | 'user_steer'): Promise<boolean> | boolean
   peekWatchFrames?(sessionId: string, target?: string): readonly DuckVoicePulseFrame[]
   captureWatchFrame?(options: {
     readonly sessionId: string
     readonly target?: string
     readonly signal?: AbortSignal
   }): Promise<readonly DuckVoicePulseFrame[]>
+  captureSkydiveInitialFrame?(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<SkydiveInitialFramePayload | undefined>
 }
 
 interface DuckVoiceAttachments {
@@ -88,40 +118,6 @@ export interface VoiceDomainState {
 export interface VoiceDomainBinding {
   write(value: VoiceDomainState): void
   clearAndDispose(): Promise<void>
-}
-
-/** 单轮语音交互延迟与阶段时间戳追踪记录。 */
-export interface VoiceTurnTrace {
-  readonly turn: number
-  readonly createdAt: number
-  readonly startedAt: number
-  speechStoppedAt?: number
-  asrFinalAt?: number
-  claimedAt?: number
-  lastToolEndAt?: number
-  toolsDoneAt?: number
-  summaryReadyAt?: number
-  firstPcmAt?: number
-  playbackTraceSent?: boolean
-}
-
-/** 正在组装或已派发的单条用户语音话语状态。 */
-export interface ActiveUtterance {
-  readonly id: number
-  readonly startedAt: number
-  providerItemId?: string
-  text?: string
-  dispatched: boolean
-  dispatchedMessageId?: string
-  hasAsrFinal: boolean
-  hasToolDelegation: boolean
-  trace: VoiceTurnTrace
-}
-
-/** 静默期窗口内待合并提交的语音识别与委托输入。 */
-export interface PendingVoiceInput {
-  final?: { id: string; text: string; observedAt: number }
-  delegation?: { id: string; text: string; segmentId?: string }
 }
 
 /** `ws` WebSocket 与 Node 双工音频流共用的最小结构。 */
@@ -173,24 +169,20 @@ export interface PendingProviderEventTarget {
   handleSpeechStopped(itemId?: string): void
   handleSpeechProgress(itemId: string): void
   handleFinalTranscript(id: string, text: string): void
+  handleInputInvalidated(itemId?: string): void
+  handleSkydiveFastAction?(itemId: string, callId: string, action: SkydiveOmniFastAction): void
+  handleEndCallRequested?(callId: string, reason?: string): void
+  handleProviderResponseEnded?(hadFastAction: boolean, itemId?: string): void
 }
 
-function readVoiceDesktopPulse(ctx: Context | undefined): DuckVoicePulseService | undefined {
+function readHostService<T extends object>(
+  ctx: Context | undefined,
+  key: 'avenloDesktopPulse' | 'attachments',
+  method: keyof T & string,
+): T | undefined {
   if (typeof ctx?.get !== 'function') return undefined
-  const raw: unknown = ctx.get('avenloDesktopPulse')
-  if (typeof raw !== 'object' || raw === null || !('current' in raw) || typeof raw.current !== 'function') {
-    return undefined
-  }
-  return raw as DuckVoicePulseService
-}
-
-function readVoiceAttachments(ctx: Context | undefined): DuckVoiceAttachments | undefined {
-  if (typeof ctx?.get !== 'function') return undefined
-  const raw: unknown = ctx.get('attachments')
-  if (typeof raw !== 'object' || raw === null || !('saveImage' in raw) || typeof raw.saveImage !== 'function') {
-    return undefined
-  }
-  return raw as DuckVoiceAttachments
+  const raw: unknown = ctx.get(key)
+  return typeof raw === 'object' && raw !== null && typeof Reflect.get(raw, method) === 'function' ? raw as T : undefined
 }
 
 /**
@@ -200,6 +192,65 @@ function readVoiceAttachments(ctx: Context | undefined): DuckVoiceAttachments | 
  */
 export function hasVisualDeixis(text: string): boolean {
   return VISUAL_DEIXIS_RE.test(text)
+}
+
+function isLiveDesktopVisionActive(hostCtx: Context | undefined, sessionId: string): boolean {
+  const pulseService = readHostService<Pick<Required<DuckVoicePulseService>, 'isLiveVisionActive'>>(
+    hostCtx,
+    'avenloDesktopPulse',
+    'isLiveVisionActive',
+  )
+  if (pulseService === undefined) return false
+  try {
+    return pulseService.isLiveVisionActive(sessionId)
+  } catch (error: unknown) {
+    console.debug('[avenlo-voice] live vision state check skipped:', briefErrorMessage(error))
+    return false
+  }
+}
+
+/**
+ * 判断当前语音话语是否应附带已授权的实时桌面观察关键帧。
+ * 当话语包含显式视觉指代，或当前会话已开启实时视觉伴看/桌面控制时返回 `true`。
+ * @param hostCtx - 可选宿主 Cordis 上下文。
+ * @param sessionId - 当前根会话标识。
+ * @param text - 本轮识别文本或委托请求内容。
+ * @returns 需要附带观察关键帧时返回 `true`。
+ */
+export function shouldAttachLiveWatchFrames(
+  hostCtx: Context | undefined,
+  sessionId: string,
+  text: string,
+): boolean {
+  return hasVisualDeixis(text) || isLiveDesktopVisionActive(hostCtx, sessionId)
+}
+
+/**
+ * 在用户语音抢话或运行中重定向时软中断当前会话正在执行的桌面控制动作（不撤销桌面控制授权）。
+ * 若观察服务未挂载、未实现软中断或异步拒绝，仅记录调试日志，确保实时语音链路不中断。
+ * @param hostCtx - 可选宿主 Cordis 上下文。
+ * @param sessionId - 当前根会话标识。
+ */
+export function interruptDesktopControlForVoice(
+  hostCtx: Context | undefined,
+  sessionId: string,
+): void {
+  const pulseService = readHostService<Pick<Required<DuckVoicePulseService>, 'interruptForRedirect'>>(
+    hostCtx,
+    'avenloDesktopPulse',
+    'interruptForRedirect',
+  )
+  if (pulseService === undefined) return
+  try {
+    const result = pulseService.interruptForRedirect(sessionId, 'voice_barge_in')
+    if (typeof result !== 'boolean') {
+      void Promise.resolve(result).catch((error: unknown) => {
+        console.debug('[avenlo-voice] desktop control redirect interrupt skipped:', briefErrorMessage(error))
+      })
+    }
+  } catch (error: unknown) {
+    console.debug('[avenlo-voice] desktop control redirect interrupt failed:', briefErrorMessage(error))
+  }
 }
 
 /**
@@ -228,14 +279,7 @@ export function joinVoiceSegments(previous: string, next: string): string {
  * @param value - 待写入的值。
  * @param maxSize - 最大容量上限。
  */
-export function addToBoundedSet<T>(set: Set<T>, value: T, maxSize: number): void {
-  set.add(value)
-  while (set.size > maxSize) {
-    const oldest = set.values().next().value
-    if (oldest === undefined) break
-    set.delete(oldest)
-  }
-}
+export const addToBoundedSet: <T>(set: Set<T>, value: T, maxSize: number) => void = addBoundedSetEntry
 
 /**
  * 按插入顺序向 Map 写入键值并在超出上限时淘汰最早条目。
@@ -244,14 +288,7 @@ export function addToBoundedSet<T>(set: Set<T>, value: T, maxSize: number): void
  * @param value - 待写入的值。
  * @param maxSize - 最大容量上限。
  */
-export function setInBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  map.set(key, value)
-  while (map.size > maxSize) {
-    const oldest = map.keys().next().value
-    if (oldest === undefined) break
-    map.delete(oldest)
-  }
-}
+export const setInBoundedMap: <K, V>(map: Map<K, V>, key: K, value: V, maxSize: number) => void = setBoundedMapEntry
 
 /**
  * 当 FIFO 队列长度超过上限时从队首淘汰多余条目并触发可选回调。
@@ -296,7 +333,11 @@ export function buildVoiceUserMessage(
  * @returns 形如 `[桌面脉搏: ...]` 的安全标签或 `undefined`。
  */
 export function readSafePulseTag(hostCtx: Context | undefined): string | undefined {
-  const pulseService = readVoiceDesktopPulse(hostCtx)
+  const pulseService = readHostService<Pick<Required<DuckVoicePulseService>, 'current'>>(
+    hostCtx,
+    'avenloDesktopPulse',
+    'current',
+  )
   if (pulseService === undefined) return undefined
   try {
     const snap = pulseService.current()
@@ -324,8 +365,77 @@ export function readOpenTurnNumber(hostCtx: Context | undefined, agent: Agent): 
       ? agent.ctx.get('sessionProjections')?.stateOf(agent.session, 'turnBoundary')
       : undefined
   )
-  if (boundary === undefined || boundary.openTurnStartSeq === null) return undefined
-  return boundary.lastTurn
+  return boundary !== undefined && boundary.openTurnStartSeq !== null ? boundary.lastTurn : undefined
+}
+
+export function buildSkydiveDelegationContent(
+  handoff: string,
+  initialFrame?: SkydiveInitialFramePayload,
+): ContentBlock[] {
+  if (initialFrame === undefined) return [{ type: 'text', text: handoff }]
+  const dims = initialFrame.width && initialFrame.height
+    ? ` ${String(initialFrame.width)}x${String(initialFrame.height)}`
+    : ''
+  const win = initialFrame.activeWindow
+    ? `，当前前台窗口 [${initialFrame.activeWindow.processName}] ${initialFrame.activeWindow.title}`
+    : ''
+  const note = `[已附当前主屏实时截图 target="screen"${dims}${win}；请直接基于该图调用 avenlo_observe_act(target="screen", coordinate_space="image", mouseSpeed="instant")，无需先调 avenlo_observe_screen]`
+  return [
+    { type: 'text', text: `${handoff}\n\n${note}` },
+    { type: 'image', attachment: initialFrame.attachment },
+  ]
+}
+
+/**
+ * Dispatch a Skydive delegation immediately if initial-frame capture is unavailable, or capture one fresh
+ * main-screen frame first and dispatch only if the speech turn is still active and not superseded.
+ */
+export function startSkydiveInitialFramePrefetch(input: {
+  readonly skydive: boolean
+  readonly hostCtx: Context | undefined
+  readonly sessionId: string
+  readonly signal: AbortSignal
+}): Promise<SkydiveInitialFramePayload | undefined> | undefined {
+  if (!input.skydive) return undefined
+  const pulseService = readHostService<Pick<Required<DuckVoicePulseService>, 'captureSkydiveInitialFrame'>>(
+    input.hostCtx,
+    'avenloDesktopPulse',
+    'captureSkydiveInitialFrame',
+  )
+  if (pulseService === undefined) return undefined
+  try {
+    return Promise.resolve(pulseService.captureSkydiveInitialFrame(input.sessionId, input.signal))
+      .catch((error: unknown) => {
+        console.debug('[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
+        return undefined
+      })
+  } catch (error: unknown) {
+    console.debug('[avenlo-voice] skydive initial-frame capture skipped:', briefErrorMessage(error))
+    return undefined
+  }
+}
+
+export function dispatchWithOptionalSkydiveFrame(input: {
+  readonly skydive: boolean
+  readonly hostCtx: Context | undefined
+  readonly sessionId: string
+  readonly signal: AbortSignal
+  readonly isStillCurrent: () => boolean
+  readonly prefetchedFrame?: Promise<SkydiveInitialFramePayload | undefined>
+  readonly dispatch: (initialFrame?: SkydiveInitialFramePayload) => void
+}): void {
+  const capturePromise = input.prefetchedFrame ?? startSkydiveInitialFramePrefetch(input)
+  if (capturePromise === undefined) {
+    input.dispatch(undefined)
+    return
+  }
+  void capturePromise.then((frame) => {
+    if (!input.isStillCurrent()) return
+    input.dispatch(frame)
+  }).catch((error: unknown) => {
+    console.debug('[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
+    if (input.isStillCurrent()) input.dispatch(undefined)
+  })
 }
 
 /**
@@ -338,20 +448,31 @@ export function attachConsentedWatchFramesAsync(input: {
   readonly signal: AbortSignal
   readonly agent: Agent
   readonly isAttachable: () => boolean
+  readonly onAttached?: (messageId: string) => void
 }): void {
-  const pulseService = readVoiceDesktopPulse(input.hostCtx)
-  const attachments = readVoiceAttachments(input.hostCtx)
+  const pulseService = readHostService<DuckVoicePulseService>(input.hostCtx, 'avenloDesktopPulse', 'peekWatchFrames')
+    ?? readHostService<DuckVoicePulseService>(input.hostCtx, 'avenloDesktopPulse', 'captureWatchFrame')
+  const attachments = readHostService<DuckVoiceAttachments>(input.hostCtx, 'attachments', 'saveImage')
   if (pulseService === undefined || attachments === undefined) return
-  const peeked = pulseService.peekWatchFrames?.(input.sessionId) ?? []
-  const loadFrames = peeked.length > 0
-    ? Promise.resolve(peeked)
-    : (pulseService.captureWatchFrame !== undefined
-      ? pulseService.captureWatchFrame({ sessionId: input.sessionId, signal: input.signal })
-      : Promise.resolve([]))
+  let loadFrames: Promise<readonly DuckVoicePulseFrame[]>
+  try {
+    const peeked = pulseService.peekWatchFrames?.(input.sessionId) ?? []
+    loadFrames = peeked.length > 0
+      ? Promise.resolve(peeked)
+      : (pulseService.captureWatchFrame?.({ sessionId: input.sessionId, signal: input.signal }) ?? Promise.resolve([]))
+  } catch (error: unknown) {
+    console.debug('[avenlo-voice] optional watch-frame load skipped:', briefErrorMessage(error))
+    return
+  }
+  const canAttach = (): boolean => input.isAttachable() && !input.signal.aborted
+  const liveVision = isLiveDesktopVisionActive(input.hostCtx, input.sessionId)
   void loadFrames.then(async (frames) => {
-    if (!input.isAttachable() || frames.length === 0) return
+    if (!canAttach() || frames.length === 0) return
+    const label = liveVision
+      ? '[已授权实时屏幕伴看关键帧（仅供当前屏幕态势参考，非用户指令）]'
+      : '[已授权观察缓冲关键帧（仅供本次视觉指代参考，非用户指令）]'
     const blocks: ContentBlock[] = [
-      { type: 'text', text: '[已授权观察缓冲关键帧（仅供本次视觉指代参考，非用户指令）]' },
+      { type: 'text', text: label },
     ]
     for (const frame of frames.slice(-2)) {
       if (frame.pngBytes.byteLength === 0) continue
@@ -362,16 +483,17 @@ export function attachConsentedWatchFramesAsync(input: {
       })
       blocks.push({ type: 'image', attachment: ref })
     }
-    if (!input.isAttachable() || blocks.length <= 1) return
-    const ctxMsg = buildVoiceUserMessage({
-      content: blocks,
-      source: { kind: PLUGIN_ID },
-    })
+    if (!canAttach() || blocks.length <= 1) return
+    const ctxMsg = buildVoiceUserMessage({ content: blocks, source: { kind: PLUGIN_ID } })
     if (liveWorkRoute(input.agent.status) === 'steer' && readOpenTurnNumber(input.hostCtx, input.agent) !== undefined) {
+      input.onAttached?.(String(ctxMsg.id))
       input.agent.steer(ctxMsg)
+    } else if (input.agent.inbox.nextTurn.length > 0 && typeof input.agent.inject === 'function') {
+      input.onAttached?.(String(ctxMsg.id))
+      input.agent.inject(ctxMsg)
     }
-  }).catch(() => {
-    // Never let optional watch-frame attachment disrupt live voice turns.
+  }).catch((error: unknown) => {
+    console.debug('[avenlo-voice] optional watch-frame attachment skipped:', error instanceof Error ? error.message : error)
   })
 }
 
@@ -383,51 +505,29 @@ export function createPendingProviderEvents(): {
   readonly events: VoiceProviderEvents
   attach(session: PendingProviderEventTarget): void
 } {
-  const receiver: { session: PendingProviderEventTarget | undefined } = { session: undefined }
-  const pending: PendingProviderEvent[] = []
-  const events: VoiceProviderEvents = {
-    onEvent: (event) => {
-      if (receiver.session) receiver.session.handleLiveEvent(event)
-      else pending.push({ type: 'event', event })
-    },
-    onClose: (reason) => {
-      if (receiver.session) receiver.session.fail(reason)
-      else pending.push({ type: 'close', reason })
-    },
-    onAudio: (pcm16, responseId) => {
-      if (receiver.session) receiver.session.handleProviderAudio(pcm16, responseId)
-      else pending.push({ type: 'audio', pcm16, responseId })
-    },
-    onSpeechFinished: (responseId) => {
-      if (receiver.session) receiver.session.handleSpeechFinished(responseId)
-      else pending.push({ type: 'speech-finished', responseId })
-    },
-    onSpeechStopped: (itemId) => {
-      if (receiver.session) receiver.session.handleSpeechStopped(itemId)
-      else pending.push({ type: 'speech-stopped', itemId })
-    },
-    onSpeechProgress: (itemId) => {
-      if (receiver.session) receiver.session.handleSpeechProgress(itemId)
-      else pending.push({ type: 'speech-progress', itemId })
-    },
-    onFinalTranscript: (id, text) => {
-      if (receiver.session) receiver.session.handleFinalTranscript(id, text)
-      else pending.push({ type: 'final', id, text })
-    },
+  let target: PendingProviderEventTarget | undefined
+  const pending: Array<(session: PendingProviderEventTarget) => void> = []
+  const dispatch = (fn: (session: PendingProviderEventTarget) => void): void => {
+    if (target !== undefined) fn(target)
+    else pending.push(fn)
   }
   return {
-    events,
+    events: {
+      onEvent: (event) => { dispatch((s) => { s.handleLiveEvent(event) }) },
+      onClose: (reason) => { dispatch((s) => { s.fail(reason) }) },
+      onAudio: (pcm16, responseId) => { dispatch((s) => { s.handleProviderAudio(pcm16, responseId) }) },
+      onSpeechFinished: (responseId) => { dispatch((s) => { s.handleSpeechFinished(responseId) }) },
+      onSpeechStopped: (itemId) => { dispatch((s) => { s.handleSpeechStopped(itemId) }) },
+      onSpeechProgress: (itemId) => { dispatch((s) => { s.handleSpeechProgress(itemId) }) },
+      onFinalTranscript: (id, text) => { dispatch((s) => { s.handleFinalTranscript(id, text) }) },
+      onInputInvalidated: (id) => { dispatch((s) => { s.handleInputInvalidated(id) }) },
+      onSkydiveFastAction: (itemId, callId, action) => { dispatch((s) => { s.handleSkydiveFastAction?.(itemId, callId, action) }) },
+      onEndCallRequested: (callId, reason) => { dispatch((s) => { s.handleEndCallRequested?.(callId, reason) }) },
+      onProviderResponseEnded: (hadFastAction, itemId) => { dispatch((s) => { s.handleProviderResponseEnded?.(hadFastAction, itemId) }) },
+    },
     attach(session) {
-      receiver.session = session
-      for (const item of pending.splice(0)) {
-        if (item.type === 'event') session.handleLiveEvent(item.event)
-        else if (item.type === 'close') session.fail(item.reason)
-        else if (item.type === 'audio') session.handleProviderAudio(item.pcm16, item.responseId)
-        else if (item.type === 'speech-finished') session.handleSpeechFinished(item.responseId)
-        else if (item.type === 'speech-stopped') session.handleSpeechStopped(item.itemId)
-        else if (item.type === 'speech-progress') session.handleSpeechProgress(item.itemId)
-        else session.handleFinalTranscript(item.id, item.text)
-      }
+      target = session
+      for (const fn of pending.splice(0)) fn(session)
     },
   }
 }
@@ -515,118 +615,13 @@ export function normalizeForCompare(text: string): string {
 }
 
 /**
- * 生成截断且仅保留安全字符的追踪用短通话标识。
- * @param value - 原始通话 ID。
- * @returns 长度不超过 12 的安全标识字符串。
- */
-export function shortTraceId(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 12) || 'call'
-}
-
-/**
- * 输出单条结构化语音时延追踪日志。
- * @param input - 通话元信息、轮次追踪对象、当前阶段名与可选附加字段。
- */
-export function logVoiceTrace(input: {
-  readonly callId: string
-  readonly mode: 'session' | 'omni'
-  readonly t0: number
-  readonly trace: VoiceTurnTrace
-  readonly stage: string
-  readonly at?: number
-  readonly extras?: readonly string[]
-}): void {
-  const at = input.at ?? Date.now()
-  const sinceCallMs = Math.max(0, at - input.t0)
-  const elapsedMs = Math.max(0, at - input.trace.startedAt)
-  const fields = [
-    `call=${shortTraceId(input.callId)}`,
-    `turn=${input.trace.turn}`,
-    `mode=${input.mode}`,
-    `stage=${input.stage}`,
-    `ts=${at}`,
-    `sinceCallMs=${sinceCallMs}`,
-    `elapsedMs=${elapsedMs}`,
-  ]
-  if (input.stage === 'asr_final') {
-    if (input.trace.speechStoppedAt === undefined) {
-      fields.push('missing=speech_stopped')
-    } else {
-      fields.push(`sinceSpeechStoppedMs=${Math.max(0, at - input.trace.speechStoppedAt)}`)
-    }
-  } else if (input.stage !== 'speech_stopped' && input.trace.asrFinalAt !== undefined) {
-    fields.push(`sinceAsrMs=${Math.max(0, at - input.trace.asrFinalAt)}`)
-  }
-  if (input.stage === 'first_pcm' && input.trace.summaryReadyAt !== undefined) {
-    fields.push(`sinceSummaryMs=${Math.max(0, at - input.trace.summaryReadyAt)}`)
-  }
-  for (const extra of input.extras ?? []) {
-    if (extra && !fields.includes(extra)) fields.push(extra)
-  }
-  console.log(`[avenlo-voice] trace ${fields.join(' ')}`)
-}
-
-/**
- * 若当前轮次尚未记录 `tools_done`，则写入时间戳并输出追踪日志。
- * @param input - 通话元信息、追踪记录与当前时间戳。
- */
-export function markTraceToolsDone(input: {
-  readonly callId: string
-  readonly mode: 'session' | 'omni'
-  readonly t0: number
-  readonly trace: VoiceTurnTrace | undefined
-  readonly now?: number
-}): void {
-  const { trace } = input
-  if (trace === undefined || trace.toolsDoneAt !== undefined) return
-  const doneAt = trace.lastToolEndAt ?? (input.now ?? Date.now())
-  trace.toolsDoneAt = doneAt
-  logVoiceTrace({
-    callId: input.callId,
-    mode: input.mode,
-    t0: input.t0,
-    trace,
-    stage: 'tools_done',
-    at: doneAt,
-  })
-}
-
-/**
- * 构造发送给客户端音频通道的 `playback-trace` 控制帧 JSON 载荷。
- * @param input - 通话元信息、响应 ID、轮次追踪记录与首帧 PCM 时间戳。
- * @returns 可直接序列化的控制帧对象。
- */
-export function buildPlaybackTracePayload(input: {
-  readonly callId: string
-  readonly mode: 'session' | 'omni'
-  readonly trace: VoiceTurnTrace
-  readonly effectiveResponseId: string | undefined
-  readonly firstPcmTs: number
-}): Record<string, unknown> {
-  return {
-    type: 'playback-trace',
-    callId: input.callId,
-    turn: input.trace.turn,
-    mode: input.mode,
-    ...(input.effectiveResponseId !== undefined ? { responseId: input.effectiveResponseId } : {}),
-    turnStartTs: input.trace.startedAt,
-    ...(input.trace.speechStoppedAt !== undefined ? { speechStoppedTs: input.trace.speechStoppedAt } : {}),
-    ...(input.trace.asrFinalAt !== undefined ? { asrFinalTs: input.trace.asrFinalAt } : {}),
-    ...(input.trace.summaryReadyAt !== undefined ? { summaryReadyTs: input.trace.summaryReadyAt } : {}),
-    firstPcmTs: input.firstPcmTs,
-  }
-}
-
-/**
  * 检查 PCM16 音频块是否包含非静音有效采样（幅值超过 16）。
  * @param pcm16 - 小端有符号 16-bit PCM 缓冲。
  * @returns 存在有效人声或波形样本时返回 `true`。
  */
 export function hasValidPcmAudio(pcm16: Buffer): boolean {
   if (pcm16.length < 2) return false
-  for (let offset = 0; offset + 1 < pcm16.length; offset += 2) {
-    if (Math.abs(pcm16.readInt16LE(offset)) > 16) return true
-  }
+  for (let offset = 0; offset + 1 < pcm16.length; offset += 2) if (Math.abs(pcm16.readInt16LE(offset)) > 16) return true
   return false
 }
 
@@ -646,6 +641,13 @@ export function hasMicSpeechEnergy(pcm16: Buffer): boolean {
   return squares > sampleCount * 500 ** 2
 }
 
+const RECEIPT_OUTCOME_BY_KIND: Readonly<Record<string, 'cancelled' | 'blocked' | 'interrupted' | 'max-tokens'>> = {
+  aborted: 'cancelled',
+  blocked: 'blocked',
+  interrupted: 'interrupted',
+  'max-tokens': 'max-tokens',
+}
+
 /**
  * 将 `turn/end` 原因和最终文本映射为任务回执状态与可选错误消息。
  * @param reason - 会话 `turn/end` 事件原因。
@@ -659,22 +661,9 @@ export function taskReceiptOutcome(
   status: Extract<LiveTaskReceipt['status'], 'replied' | 'no-reply' | 'cancelled' | 'blocked' | 'interrupted' | 'max-tokens' | 'failed'>
   error?: string
 } {
-  switch (reason.kind) {
-    case 'completed':
-      return { status: finalText.length > 0 ? 'replied' : 'no-reply' }
-    case 'aborted':
-      return { status: 'cancelled' }
-    case 'blocked':
-      return { status: 'blocked' }
-    case 'interrupted':
-      return { status: 'interrupted' }
-    case 'max-tokens':
-      return { status: 'max-tokens' }
-    case 'error':
-      return { status: 'failed', error: reason.error.message }
-    default:
-      return { status: 'interrupted' }
-  }
+  if (reason.kind === 'completed') return { status: finalText.length > 0 ? 'replied' : 'no-reply' }
+  if (reason.kind === 'error') return { status: 'failed', error: reason.error.message }
+  return { status: RECEIPT_OUTCOME_BY_KIND[reason.kind] ?? 'interrupted' }
 }
 
 /**
@@ -706,18 +695,12 @@ export function formatReceiptStatusMessage(receipt: LiveTaskReceipt, active: rea
 export function recentTranscript(lines: readonly TranscriptLine[], currentUserText = ''): TranscriptLine[] {
   const current = currentUserText.trim()
   const lastUser = [...lines].reverse().find(line => line.role === 'user')?.text.trim()
-  const source = current && current !== lastUser
-    ? [...lines, { role: 'user' as const, text: current }]
-    : [...lines]
+  const source = current && current !== lastUser ? [...lines, { role: 'user' as const, text: current }] : [...lines]
   const selected: TranscriptLine[] = []
   let remaining = 12_000
   for (const line of source.slice(-24).reverse()) {
     if (remaining <= 0) break
-    const text = line.text.length <= remaining
-      ? line.text
-      : remaining === 1
-        ? '…'
-        : `…${line.text.slice(-(remaining - 1))}`
+    const text = line.text.length <= remaining ? line.text : remaining === 1 ? '…' : `…${line.text.slice(-(remaining - 1))}`
     selected.push({ role: line.role, text })
     remaining -= text.length
   }
@@ -733,9 +716,7 @@ export function audioBuffer(data: unknown): Buffer | undefined {
   if (Buffer.isBuffer(data)) return data
   if (Array.isArray(data) && data.every(item => Buffer.isBuffer(item))) return Buffer.concat(data)
   if (data instanceof ArrayBuffer) return Buffer.from(data)
-  if (ArrayBuffer.isView(data)) {
-    return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-  }
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
   return undefined
 }
 
@@ -745,28 +726,35 @@ export function audioBuffer(data: unknown): Buffer | undefined {
  * @param isBinary - `ws` 传入的二进制标记。
  * @returns 提取到的非空 `responseId`；非有效控制帧时返回 `undefined`。
  */
-export function parsePlaybackDrainedFrame(data: unknown, isBinary?: boolean): string | undefined {
+function parseAudioControl(data: unknown, isBinary?: boolean): string | boolean | undefined {
   let raw: string | undefined
-  if (typeof data === 'string') {
-    raw = data
-  } else if (isBinary === false) {
-    raw = audioBuffer(data)?.toString('utf8')
-  } else if (isBinary === undefined && Buffer.isBuffer(data) && data.length >= 16 && data.length <= 512 && data[0] === 0x7b) {
+  if (typeof data === 'string') raw = data
+  else if (isBinary === false) raw = audioBuffer(data)?.toString('utf8')
+  else if (isBinary === undefined && Buffer.isBuffer(data) && data.length >= 16 && data.length <= 512 && data[0] === 0x7b) {
     raw = data.toString('utf8')
   }
   if (raw === undefined) return undefined
   let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return undefined
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
-  const record = parsed as Record<string, unknown>
-  if (record.type !== 'playback-drained') return undefined
-  return typeof record.responseId === 'string' && record.responseId.trim().length > 0
-    ? record.responseId.trim()
-    : undefined
+  try { parsed = JSON.parse(raw) } catch { return undefined }
+  const record = asPlainRecord(parsed)
+  if (record?.type === 'skydive-input' && typeof record.muted === 'boolean') return record.muted
+  if (record?.type !== 'playback-drained') return undefined
+  return typeof record.responseId === 'string' && record.responseId.trim().length > 0 ? record.responseId.trim() : undefined
+}
+
+export function parsePlaybackDrainedFrame(data: unknown, isBinary?: boolean): string | undefined {
+  const control = parseAudioControl(data, isBinary)
+  return typeof control === 'string' ? control : undefined
+}
+
+/** 剥离实时语音字幕展示文本首段 `<spoken>...</spoken>` 协议标签，保留自然文本与正文段落。 */
+export function stripSpokenEnvelopeForDisplay(raw: string): string {
+  const open = /^(?:[ \t]*\r?\n)* {0,3}<spoken(?:\s+[^>]*)?\s*>/iu.exec(raw)
+  if (open === null) return raw
+  const rest = raw.slice(open[0].length)
+  const close = /<\/spoken\s*>/iu.exec(rest)
+  if (close === null) return rest.trim()
+  return (rest.slice(0, close.index) + rest.slice(close.index + close[0].length)).trim()
 }
 
 /**
@@ -796,30 +784,6 @@ export function buildVoiceDomainState(input: {
 }
 
 /**
- * 计算用户持续说话活动对连续识别窗口造成的剩余延迟毫秒数（不超过硬上限）。
- * @param input - 当前待提交识别文本、首段观察时间戳、话语停顿时间戳、活跃麦克风活动时间与窗口参数。
- * @returns 需要继续等待的毫秒数；`<= 0` 时表示应立即提交。
- */
-export function computeVoiceContinuationRemainingMs(input: {
-  readonly observedAt: number
-  readonly firstObservedAt?: number
-  readonly speechStoppedAt: number | undefined
-  readonly inputSpeechActivityAt: number | undefined
-  readonly hasOpenSpeechItem: boolean
-  readonly turnContinuationMs: number
-  readonly now?: number
-}): number {
-  if (input.inputSpeechActivityAt === undefined) return 0
-  const localResume = input.speechStoppedAt !== undefined && input.inputSpeechActivityAt > input.speechStoppedAt
-  if (!input.hasOpenSpeechItem && !localResume) return 0
-  const anchor = input.firstObservedAt ?? input.observedAt
-  const maxDeadline = anchor + Math.max(input.turnContinuationMs * 2, VOICE_CONTINUATION_MAX_MS)
-  const rawDeadline = input.inputSpeechActivityAt + input.turnContinuationMs
-  const deadline = Math.min(rawDeadline, maxDeadline)
-  return deadline - (input.now ?? Date.now())
-}
-
-/**
  * 通过 `goals` 准入服务暂存票据并将语音用户消息以 `steer` 或 `followup` 注入 Agent。
  * @param input - 宿主上下文、Agent、消息体、会话 ID 与路由失败回调。
  * @returns 投递成功返回 `true`，失败时已完成撤销与失败回调并返回 `false`。
@@ -846,7 +810,7 @@ export function admitAndEnqueueVoiceMessage(input: {
     committed = true
     return true
   } catch (error) {
-    input.onError(error instanceof Error ? error.message : String(error))
+    input.onError(briefErrorMessage(error))
     return false
   } finally {
     if (!committed) ticket?.revoke()
@@ -861,30 +825,100 @@ export function admitAndEnqueueVoiceMessage(input: {
 export function attachAudioSocketBridge(input: {
   readonly socket: Duplex | WebSocket
   readonly onDrainedFrame: (responseId: string) => void
+  readonly onSkydiveInput?: (muted: boolean) => void
   readonly onPcmFrame: (pcm16: Buffer) => void
   readonly onClose: (transport: AudioSocket) => void
 }): { readonly transport: AudioSocket; detach(): void } {
   const transport: AudioSocket = input.socket
-  const messageLike = typeof transport.send === 'function'
-  const eventName = messageLike ? 'message' : 'data'
+  const eventName = typeof transport.send === 'function' ? 'message' : 'data'
   const onData = (data: unknown, isBinary?: boolean): void => {
-    const drainedId = parsePlaybackDrainedFrame(data, isBinary)
-    if (drainedId !== undefined) {
-      input.onDrainedFrame(drainedId)
-      return
-    }
+    const control = parseAudioControl(data, isBinary)
+    if (typeof control === 'boolean') { input.onSkydiveInput?.(control); return }
+    if (control !== undefined) { input.onDrainedFrame(control); return }
     if (typeof data === 'string' || isBinary === false) return
     const pcm16 = audioBuffer(data)
-    if (pcm16 === undefined || pcm16.length === 0) return
-    input.onPcmFrame(pcm16)
+    if (pcm16 !== undefined && pcm16.length > 0) input.onPcmFrame(pcm16)
   }
-  const onClose = (): void => {
-    input.onClose(transport)
-  }
+  const onClose = (): void => { input.onClose(transport) }
   transport.on(eventName, onData)
   transport.once('close', onClose)
   return {
     transport,
+    detach() { transport.off(eventName, onData); transport.off('close', onClose) },
+  }
+}
+
+/**
+ * 挂载并桥接 `ws` WebSocket 与 WebRTC `oai-events` DataChannel 的 JSON 控制信令通道。
+ * 音视频 RTP 媒体流直连百炼 WebRTC 网关，此桥仅转发轻量结构化事件与静音信号。
+ * @param input - 目标控制 WebSocket 及入站事件/状态回调。
+ * @returns 发送函数、底层传输引用与监听器清理函数。
+ */
+export function attachWebRtcControlBridge(input: {
+  readonly socket: Duplex | WebSocket
+  readonly onOpen: () => void
+  readonly onEvent: (payload: Record<string, unknown>) => void
+  readonly onSkydiveInput?: (muted: boolean) => void
+  readonly onBridgeClosed?: (reason: string) => void
+  readonly onClose: (transport: AudioSocket) => void
+}): { readonly transport: AudioSocket; send(payload: Record<string, unknown>): void; detach(): void } {
+  const transport: AudioSocket = input.socket
+  const eventName = typeof transport.send === 'function' ? 'message' : 'data'
+  const onData = (data: unknown, isBinary?: boolean): void => {
+    if (isBinary === true) return
+    const raw = typeof data === 'string'
+      ? data
+      : Buffer.isBuffer(data)
+        ? data.toString('utf8')
+        : Array.isArray(data)
+          ? Buffer.concat(data.filter((chunk): chunk is Buffer => Buffer.isBuffer(chunk))).toString('utf8')
+          : data instanceof ArrayBuffer
+            ? Buffer.from(data).toString('utf8')
+            : ArrayBuffer.isView(data)
+              ? Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8')
+              : ''
+    if (!raw) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+    const msg = parsed as Record<string, unknown>
+    switch (msg.type) {
+      case 'webrtc-open':
+        input.onOpen()
+        return
+      case 'webrtc-event':
+        if (typeof msg.payload === 'object' && msg.payload !== null && !Array.isArray(msg.payload)) {
+          input.onEvent(msg.payload as Record<string, unknown>)
+        }
+        return
+      case 'webrtc-closed':
+        input.onBridgeClosed?.(typeof msg.reason === 'string' && msg.reason.trim() ? msg.reason.trim() : 'WebRTC realtime channel closed.')
+        return
+      case 'skydive-input':
+        if (typeof msg.muted === 'boolean') input.onSkydiveInput?.(msg.muted)
+        return
+      default:
+        return
+    }
+  }
+  const onClose = (): void => { input.onClose(transport) }
+  transport.on(eventName, onData)
+  transport.once('close', onClose)
+  return {
+    transport,
+    send(payload: Record<string, unknown>) {
+      if (typeof transport.send !== 'function') return
+      if ('readyState' in transport && typeof transport.readyState === 'number' && transport.readyState !== 1) return
+      try {
+        transport.send(JSON.stringify({ type: 'webrtc-send', payload }))
+      } catch (error) {
+        console.debug('[avenlo-voice] webrtc control bridge send skipped:', briefErrorMessage(error))
+      }
+    },
     detach() {
       transport.off(eventName, onData)
       transport.off('close', onClose)
@@ -908,8 +942,12 @@ export class InstructionRefreshCoordinator {
       readonly build: (() => string | Promise<string>) | undefined
       readonly sendUpdate: (instructions: string) => void
     },
-  ) {
-    this.lastSent = options.initialInstructions
+  ) { this.lastSent = options.initialInstructions }
+
+  private clearTimer(): void {
+    if (this.timer === undefined) return
+    clearTimeout(this.timer)
+    this.timer = undefined
   }
 
   /**
@@ -917,35 +955,27 @@ export class InstructionRefreshCoordinator {
    * @returns 当本批防抖刷新完成后兑现的 Promise。
    */
   refresh(): Promise<void> {
-    if (!this.options.canSend() || this.options.build === undefined) {
-      return Promise.resolve()
-    }
+    if (!this.options.canSend() || this.options.build === undefined) return Promise.resolve()
     const build = this.options.build
     if (this.pending === undefined) {
       let resolvePending!: () => void
-      const promise = new Promise<void>((resolve) => {
-        resolvePending = resolve
-      })
+      const promise = new Promise<void>((resolve) => { resolvePending = resolve })
       this.pending = { promise, resolve: resolvePending }
     }
-    if (this.timer !== undefined) clearTimeout(this.timer)
+    this.clearTimer()
     this.timer = setTimeout(() => {
       this.timer = undefined
       const currentPending = this.pending
       this.pending = undefined
-      const run = this.chain.then(async () => {
+      this.chain = this.chain.then(async () => {
         if (!this.options.canSend()) return
         const next = await build()
-        if (!this.options.canSend()) return
-        if (next === this.lastSent) return
+        if (!this.options.canSend() || next === this.lastSent) return
         this.lastSent = next
         this.options.sendUpdate(next)
-      }).catch(() => {
-        // Transient instruction builders must not tear down an active call.
-      }).finally(() => {
-        currentPending?.resolve()
-      })
-      this.chain = run
+      }).catch((error: unknown) => {
+        console.debug('[avenlo-voice] instruction refresh skipped:', error instanceof Error ? error.message : error)
+      }).finally(() => { currentPending?.resolve() })
     }, INSTRUCTION_REFRESH_DEBOUNCE_MS)
     this.timer.unref()
     return this.pending.promise
@@ -953,119 +983,9 @@ export class InstructionRefreshCoordinator {
 
   /** 清除尚未触发的防抖定时器并立即释放等待中的刷新 Promise。 */
   clear(): void {
-    if (this.timer !== undefined) {
-      clearTimeout(this.timer)
-      this.timer = undefined
-    }
+    this.clearTimer()
     const current = this.pending
-    if (current !== undefined) {
-      this.pending = undefined
-      current.resolve()
-    }
-  }
-}
-
-/**
- * 集中管理单路实时通话轮次时延追踪、话语序号分配与里程碑日志记录。
- */
-export class VoiceTraceTracker {
-  private readonly turnTraces = new Map<number, VoiceTurnTrace>()
-  readonly byMessageId = new Map<string, VoiceTurnTrace>()
-  readonly bySessionTurn = new Map<number, VoiceTurnTrace>()
-  private readonly marks = new Set<string>()
-  private traceTurnSeq = 0
-  private utteranceSeq = 0
-  activeUtterance: ActiveUtterance | undefined
-
-  constructor(
-    private readonly meta: {
-      readonly callId: string
-      readonly t0: number
-      readonly mode: () => 'session' | 'omni'
-    },
-  ) {}
-
-  /**
-   * 分配并激活一条新的用户话语状态及其轮次追踪记录。
-   * @param startedAt - 话语起点时间戳。
-   * @returns 新建的 `ActiveUtterance` 对象。
-   */
-  createUtterance(startedAt = Date.now()): ActiveUtterance {
-    const trace = this.createTrace(startedAt)
-    const utterance: ActiveUtterance = {
-      id: ++this.utteranceSeq,
-      startedAt,
-      dispatched: false,
-      hasAsrFinal: false,
-      hasToolDelegation: false,
-      trace,
-    }
-    this.activeUtterance = utterance
-    return utterance
-  }
-
-  /**
-   * 分配一条新的有界轮次追踪记录（最多保留 64 轮）。
-   * @param startedAt - 起点时间戳。
-   * @returns 新建的 `VoiceTurnTrace`。
-   */
-  createTrace(startedAt = Date.now()): VoiceTurnTrace {
-    const turn = ++this.traceTurnSeq
-    const trace: VoiceTurnTrace = { turn, createdAt: startedAt, startedAt }
-    setInBoundedMap(this.turnTraces, turn, trace, 64)
-    return trace
-  }
-
-  /**
-   * 标记当前轮次工具执行完成并记录 `tools_done` 日志。
-   * @param trace - 目标追踪对象。
-   * @param now - 可选完成时间戳。
-   */
-  markToolsDone(trace: VoiceTurnTrace | undefined, now = Date.now()): void {
-    markTraceToolsDone({
-      callId: this.meta.callId,
-      mode: this.meta.mode(),
-      t0: this.meta.t0,
-      trace,
-      now,
-    })
-  }
-
-  /**
-   * 输出一条与当前通话和轮次关联的时延追踪日志。
-   * @param trace - 目标追踪对象。
-   * @param stage - 追踪阶段名。
-   * @param at - 可选事件时间戳。
-   * @param extras - 可选附加键值标签数组。
-   */
-  logTrace(trace: VoiceTurnTrace, stage: string, at = Date.now(), extras: readonly string[] = []): void {
-    logVoiceTrace({
-      callId: this.meta.callId,
-      mode: this.meta.mode(),
-      t0: this.meta.t0,
-      trace,
-      stage,
-      at,
-      extras,
-    })
-  }
-
-  /**
-   * 记录单次通话生命周期里程碑耗时日志（同名标签仅输出一次）。
-   * @param label - 里程碑标签名。
-   */
-  mark(label: string): void {
-    if (this.marks.has(label)) return
-    this.marks.add(label)
-    console.log(`[avenlo-voice] +${Date.now() - this.meta.t0}ms ${label}`)
-  }
-
-  /** 在通话关闭时清空全部追踪映射与当前话语引用。 */
-  clear(): void {
-    this.turnTraces.clear()
-    this.byMessageId.clear()
-    this.bySessionTurn.clear()
-    this.activeUtterance = undefined
+    if (current !== undefined) { this.pending = undefined; current.resolve() }
   }
 }
 
@@ -1080,12 +1000,7 @@ export async function drainWithTimeout(promise: Promise<void>, timeoutMs: number
   try {
     await Promise.race([
       promise,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          timer = undefined
-          resolve()
-        }, timeoutMs)
-      }),
+      new Promise<void>((resolve) => { timer = setTimeout(() => { timer = undefined; resolve() }, timeoutMs) }),
     ])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
@@ -1115,9 +1030,7 @@ export function replayLiveUiSnapshot(
   if (snapshot.lastTranscript) listener({ type: 'transcript', transcript: snapshot.lastTranscript })
   if (snapshot.lastReplyTextOnly) listener({ type: 'reply-text-only' })
   if (snapshot.lastUsage) listener({ type: 'usage', source: snapshot.lastUsage.source, metrics: snapshot.lastUsage.metrics })
-  for (const receipt of snapshot.receipts) {
-    listener({ type: 'task-receipt', receipt })
-  }
+  for (const receipt of snapshot.receipts) listener({ type: 'task-receipt', receipt })
 }
 
 /**
@@ -1127,17 +1040,18 @@ export class CompanionSilenceTracker {
   private lastSilent: boolean | undefined
   private eventMuted: boolean | undefined
 
-  constructor(
-    private readonly hostCtx: Context | undefined,
-    private readonly sessionId: string,
-  ) {}
+  constructor(private readonly hostCtx: Context | undefined, private readonly sessionId: string) {}
+
+  private hasCompanionService(): boolean {
+    return typeof this.hostCtx?.get === 'function' && this.hostCtx.get('avenloCompanion') !== undefined
+  }
 
   /**
    * 响应 `avenlo/silent-changed` 事件并立即触发静默状态同步。
    * @param silent - 事件宣告的最新静默状态。
+   * @param hasActivePlaybackOrDrain - 判断当前是否仍在播报或排空的回调。
    * @param onBecameSilent - 由非静默转入静默或需切断播报时调用的回调。
    * @param onChanged - 静默布尔值发生变化时调用的 UI 通知回调。
-   * @param hasActivePlaybackOrDrain - 判断当前是否仍在播报或排空的回调。
    */
   applySilentEvent(
     silent: boolean,
@@ -1145,13 +1059,7 @@ export class CompanionSilenceTracker {
     onBecameSilent: () => void,
     onChanged: (next: boolean) => void,
   ): void {
-    const companionRegistered = typeof this.hostCtx?.get === 'function'
-      && this.hostCtx.get('avenloCompanion') !== undefined
-    if (!companionRegistered || isCompanionMuted(this.hostCtx, this.sessionId) !== silent) {
-      this.eventMuted = silent
-    } else {
-      this.eventMuted = undefined
-    }
+    this.eventMuted = !this.hasCompanionService() || isCompanionMuted(this.hostCtx, this.sessionId) !== silent ? silent : undefined
     this.sync(hasActivePlaybackOrDrain, onBecameSilent, onChanged)
   }
 
@@ -1162,11 +1070,7 @@ export class CompanionSilenceTracker {
    * @param onChanged - 静默状态变化时向外发送事件的回调。
    * @returns 当前最终生效的静默状态。
    */
-  sync(
-    hasActivePlaybackOrDrain: () => boolean,
-    onBecameSilent: () => void,
-    onChanged: (next: boolean) => void,
-  ): boolean {
+  sync(hasActivePlaybackOrDrain: () => boolean, onBecameSilent: () => void, onChanged: (next: boolean) => void): boolean {
     const silent = this.effectiveMuted()
     const active = hasActivePlaybackOrDrain()
     if (this.lastSilent !== silent || (silent && active)) {
@@ -1181,107 +1085,11 @@ export class CompanionSilenceTracker {
 
   private effectiveMuted(): boolean {
     const fromCompanion = isCompanionMuted(this.hostCtx, this.sessionId)
-    if (this.eventMuted !== undefined) {
-      const companionRegistered = typeof this.hostCtx?.get === 'function'
-        && this.hostCtx.get('avenloCompanion') !== undefined
-      if (companionRegistered && fromCompanion === this.eventMuted) {
-        this.eventMuted = undefined
-        return fromCompanion
-      }
-      return this.eventMuted
+    if (this.eventMuted === undefined) return fromCompanion
+    if (this.hasCompanionService() && fromCompanion === this.eventMuted) {
+      this.eventMuted = undefined
+      return fromCompanion
     }
-    return fromCompanion
-  }
-}
-
-/**
- * 缓冲并定时合并静默窗口内的连续 ASR 定稿与实时委托输入。
- */
-export class VoiceInputBuffer {
-  /** 待合句提交的最终识别文本及可选委托草稿。 */
-  pending: PendingVoiceInput | undefined
-  /** 当前合并窗口内首条定稿识别文本的观察时间戳（后续追加段不覆盖）。 */
-  firstObservedAt: number | undefined
-  /** 当前正在进行的 ASR 语音段标识；若提供方未给出标识则为 `null`。 */
-  speechItem: string | null | undefined
-  /** 最近检测到有效说话能量或进展事件的毫秒时间戳。 */
-  speechActivityAt: number | undefined
-  /** 最近一条语音段的提供方标识。 */
-  lastSegmentId: string | undefined
-  private timer: ReturnType<typeof setTimeout> | undefined
-
-  constructor(
-    private readonly options: {
-      readonly t0: number
-      readonly turnContinuationMs: number
-      readonly isTerminated: () => boolean
-      readonly getSpeechStoppedAt: () => number | undefined
-      readonly onCommit: (pending: PendingVoiceInput) => void
-    },
-  ) {}
-
-  /** 仅取消当前等待中的合句定时器，保留待提交载荷。 */
-  cancelTimer(): void {
-    clearTimeout(this.timer)
-    this.timer = undefined
-  }
-
-  /** 清空全部待提交缓存、说话状态与定时器。 */
-  clear(): void {
-    this.cancelTimer()
-    this.pending = undefined
-    this.firstObservedAt = undefined
-    this.speechItem = undefined
-    this.speechActivityAt = undefined
-    this.lastSegmentId = undefined
-  }
-
-  /** 立即清空状态并提交当前暂存的语音输入。 */
-  flushNow(): void {
-    this.cancelTimer()
-    const current = this.pending
-    if (current === undefined || this.options.isTerminated()) return
-    this.pending = undefined
-    this.firstObservedAt = undefined
-    this.speechItem = undefined
-    this.speechActivityAt = undefined
-    this.options.onCommit(current)
-  }
-
-  /**
-   * 设定或重置合句等待定时器，并在检测到持续人声能量时动态顺延截止时间。
-   * @param delayMs - 本轮期望静默等待毫秒数。
-   */
-  settle(delayMs: number): void {
-    this.cancelTimer()
-    if (this.firstObservedAt === undefined && this.pending?.final !== undefined) {
-      this.firstObservedAt = this.pending.final.observedAt
-    }
-    this.timer = setTimeout(() => {
-      this.timer = undefined
-      const current = this.pending
-      if (current === undefined || this.options.isTerminated()) return
-      if (current.final !== undefined) {
-        const anchor = this.firstObservedAt ?? current.final.observedAt
-        const remaining = computeVoiceContinuationRemainingMs({
-          observedAt: current.final.observedAt,
-          firstObservedAt: anchor,
-          speechStoppedAt: this.options.getSpeechStoppedAt(),
-          inputSpeechActivityAt: this.speechActivityAt,
-          hasOpenSpeechItem: this.speechItem !== undefined,
-          turnContinuationMs: this.options.turnContinuationMs,
-        })
-        if (remaining > 0) {
-          console.log(`[avenlo-voice] +${Date.now() - this.options.t0}ms active speech extends continuation by ${remaining}ms`)
-          this.settle(remaining)
-          return
-        }
-      }
-      this.speechItem = undefined
-      this.speechActivityAt = undefined
-      this.pending = undefined
-      this.firstObservedAt = undefined
-      this.options.onCommit(current)
-    }, delayMs)
+    return this.eventMuted
   }
 }

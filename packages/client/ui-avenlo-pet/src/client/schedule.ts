@@ -1,7 +1,7 @@
 /** 机械动作调度：只按配置权重和当前状态选下一段，不做语义、人格或模型请求。 */
 import type { PetChatAffectMood, PetFeedingTreat, PetNoticeActionHint } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type {
-  PetActionMeta, PetActionPool, PetCompanionState, PetMovement, PetSchedulerConfig, PetSleepPhase,
+  PetActionMeta, PetCompanionState, PetMovement, PetSchedulerConfig, PetSleepPhase,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 
 /** 调度只看当前朝向、上一动作、固定模式和睡眠阶段。 */
@@ -178,16 +178,6 @@ export function chooseEvent(
 ): PetActionMeta | undefined {
   const pool = actions.filter(action => action.pool === 'event' && action.category === category)
   return pick(pool, current, rng, action => action.name)
-}
-
-/**
- * 动作池是否包含某类，供菜单隐藏空组。
- * @param actions Available actions or callbacks supplied by the caller.
- * @param pool Configured pool of actions to consider.
- * @returns Whether the requested action pool is present in the catalog.
- */
-export function hasPool(actions: readonly PetActionMeta[], pool: PetActionPool): boolean {
-  return actions.some(action => action.pool === pool)
 }
 
 const SLEEPY_CATEGORY_RE = /sleep|rest|yawn|drowsy|nap|stretch|困|睡|小憩|沉眠|哈欠|打盹|瞌睡|懒腰|休息|发呆/iu

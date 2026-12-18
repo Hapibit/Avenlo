@@ -434,5 +434,183 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
     expect(meta.html).toContain('<script>')
     expect(meta.html).toContain('window.avenloExplain?.setState')
     expect(meta.html).toContain('if (a < b && b > 0)')
+
+    // Accepts decimal preferredHeight and snake_case preferred_height alias (rounded to integer) and warns about SVG sandbox bans.
+    const toolSchema = rootAgent.ctx.tools.get(explainPlugin.EXPLAIN_TOOL_NAME, rootAgent)?.parameters as {
+      properties?: Record<string, { description?: string }>
+    } | undefined
+    expect(toolSchema?.properties?.html?.description).toContain('<foreignObject>')
+
+    const decimalRes = await host.ctx.tools.execute({
+      name: explainPlugin.EXPLAIN_TOOL_NAME,
+      callId: ToolCallId('call-decimal-height'),
+      arguments: {
+        title: 'Decimal Height',
+        html: '<div>ok</div>',
+        preferredHeight: 512.6,
+      },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(decimalRes.isError).toBe(false)
+    if (!decimalRes.isError && isExplainWidgetMeta(decimalRes.meta)) {
+      expect(decimalRes.meta.preferredHeight).toBe(513)
+    }
+
+    const snakeRes = await host.ctx.tools.execute({
+      name: explainPlugin.EXPLAIN_TOOL_NAME,
+      callId: ToolCallId('call-snake-height'),
+      arguments: {
+        title: 'Snake Height',
+        html: '<div>ok</div>',
+        preferred_height: 620.4,
+      },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(snakeRes.isError).toBe(false)
+    if (!snakeRes.isError && isExplainWidgetMeta(snakeRes.meta)) {
+      expect(snakeRes.meta.preferredHeight).toBe(620)
+    }
+
+    // Rejects wrong-typed preferred_height, dual keys, and unknown top-level parameters instead of silently defaulting.
+    const badHeightType = await host.ctx.tools.execute({
+      name: explainPlugin.EXPLAIN_TOOL_NAME,
+      callId: ToolCallId('call-bad-snake-height'),
+      arguments: { title: 'Bad Height', html: '<div>ok</div>', preferred_height: '600' },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(badHeightType.isError).toBe(true)
+    const dualHeight = await host.ctx.tools.execute({
+      name: explainPlugin.EXPLAIN_TOOL_NAME,
+      callId: ToolCallId('call-dual-height'),
+      arguments: { title: 'Dual Height', html: '<div>ok</div>', preferredHeight: 500, preferred_height: 600 },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(dualHeight.isError).toBe(true)
+  })
+
+  it('blocks HTML5 comment closure desyncs, <table background>, and non-finite/non-positive maxWidgetBytes', () => {
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'Abrupt Comment External Img',
+      html: '<!--><img src="https://example.invalid/x.png" onerror="probe()">-->',
+    })).toThrow('离线沙箱')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'Triple Dash Comment SMIL',
+      html: '<!---><svg><animate attributeName="x" values="0;1"/></svg>-->',
+    })).toThrow('animate')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'Bang Close Comment JS Href',
+      html: '<!-- ok --!><a href="javascript:probe()">click</a>-->',
+    })).toThrow('javascript:')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'Abrupt Comment foreignObject',
+      html: '<!--><svg><foreignObject><div>hi</div></foreignObject></svg>-->',
+    })).toThrow('foreignObject')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'Doc Wrapper After Abrupt Comment',
+      html: '<!--><!doctype html><html><body><table background="https://example.invalid/bg.png"><tr><td>x</td></tr></table></body></html>',
+    })).toThrow('离线沙箱')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'Table Background URL',
+      html: '<table background="https://example.invalid/bg.png"><tr><td>x</td></tr></table>',
+    })).toThrow('离线沙箱')
+
+    for (const invalidLimit of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -1]) {
+      expect(() => explainPlugin.prepareExplainWidgetMeta({
+        title: 'Invalid Byte Cap',
+        html: '<div>ok</div>',
+      }, invalidLimit)).toThrow('maxWidgetBytes')
+    }
+  })
+
+  it('sanitizes foreign-content <style> bodies, decodes <meta http-equiv> entities, and ignores commented <head> raw tags', () => {
+    // 1. Foreign content (<svg>/<math>, respecting nested depth and self-closing />) must not treat <style> as rawtext.
+    const svgStyleImg = explainPlugin.prepareExplainWidgetMeta({
+      title: 'SVG Style Img Onerror',
+      html: '<svg><style><img onerror="alert(1)" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></style></svg>',
+    })
+    expect(svgStyleImg.html).not.toMatch(/\bonerror\b/iu)
+    expect(svgStyleImg.html).toContain('<img ')
+
+    const mathStyleImg = explainPlugin.prepareExplainWidgetMeta({
+      title: 'Math Style Img Onerror',
+      html: '<math><style><img onerror="alert(2)"></style></math>',
+    })
+    expect(mathStyleImg.html).not.toMatch(/\bonerror\b/iu)
+
+    const nestedSelfClosingSvg = explainPlugin.prepareExplainWidgetMeta({
+      title: 'Nested Self-Closing SVG Style',
+      html: '<svg><svg/><style><img onerror="alert(3)"></style></svg>',
+    })
+    expect(nestedSelfClosingSvg.html).not.toMatch(/\bonerror\b/iu)
+
+    const afterSelfClosingSvg = explainPlugin.prepareExplainWidgetMeta({
+      title: 'HTML Style After Self-Closing SVG',
+      html: '<svg/><style>.ok{content:"<img onerror=alert(4)>"}</style><div>ok</div>',
+    })
+    expect(afterSelfClosingSvg.html).toContain('.ok{content:"<img onerror=alert(4)>"}')
+    expect(afterSelfClosingSvg.html).toContain('<div>ok</div>')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'SVG Style foreignObject',
+      html: '<svg><style><foreignObject><div>x</div></foreignObject></style></svg>',
+    })).toThrow('foreignObject')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'SVG Style External Link',
+      html: '<svg><style><link rel="stylesheet" href="https://evil.example/x.css"></style></svg>',
+    })).toThrow('离线沙箱')
+
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'SVG Style External CSS URL',
+      html: '<svg><style>rect{fill:url(https://evil.example/x.png)}</style></svg>',
+    })).toThrow('离线沙箱')
+
+    const svgStyleMeta = explainPlugin.prepareExplainWidgetMeta({
+      title: 'SVG Style Meta Refresh',
+      html: '<svg><style><meta http-equiv="refresh" content="0;url=https://evil.example"></style></svg>',
+    })
+    expect(svgStyleMeta.html).not.toContain('http-equiv')
+    expect(svgStyleMeta.html).not.toContain('refresh')
+
+    // 2. Entity-encoded <meta http-equiv> values must be decoded before checking refresh / CSP.
+    for (const encoded of ['&#x72;efresh', '&#114;efresh', 'content-security-&#x70;olicy']) {
+      const cleaned = explainPlugin.prepareExplainWidgetMeta({
+        title: `Entity Meta ${encoded}`,
+        html: `<meta http-equiv="${encoded}" content="0;url=https://evil.example"><div>safe</div>`,
+      })
+      expect(cleaned.html, encoded).not.toContain('http-equiv')
+      expect(cleaned.html, encoded).toContain('<div>safe</div>')
+    }
+
+    // 3. Commented-out <style>/<script> in <head> must not be hoisted into preservedHeadTags.
+    const commentedHead = explainPlugin.prepareExplainWidgetMeta({
+      title: 'Commented Head Raw Tags',
+      html: '<!doctype html><html><head><!--<style>.ghost{color:red}</style><script>window.ghost=1</script>--><style>.real{color:green}</style><!--<script>window.ghost2=1</script>--></head><body><div class="real">ok</div></body></html>',
+    })
+    expect(commentedHead.html).toContain('<style>.real{color:green}</style>')
+    expect(commentedHead.html).not.toContain('.ghost')
+    expect(commentedHead.html).not.toContain('window.ghost')
+    expect(commentedHead.html).not.toContain('window.ghost2')
+
+    const unclosedHeadComment = explainPlugin.prepareExplainWidgetMeta({
+      title: 'Unclosed Head Comment',
+      html: '<html><head><!-- unclosed <style>.never{}</style></head><body><div>ok</div></body></html>',
+    })
+    expect(unclosedHeadComment.html).not.toContain('.never')
+
+    const abruptHeadComment = explainPlugin.prepareExplainWidgetMeta({
+      title: 'Abrupt Head Comment',
+      html: '<html><head><!--><style>.after-abrupt{color:blue}</style>--></head><body><div>ok</div></body></html>',
+    })
+    expect(abruptHeadComment.html).toContain('.after-abrupt')
   })
 })

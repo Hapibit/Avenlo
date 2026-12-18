@@ -249,6 +249,7 @@ export class Session implements SessionFace {
    * @param content - text, browser-owned temporary image uploads, and staged-file receipts.
    * @param mode - queue appends after the current turn; steer interrupts it.
    * @param signal - optional caller cancellation for the complete admission round-trip.
+   * @param skydive - request the GUI-only tool policy for a root chat.
    * @param requestId - identity from {@link beginSubmission}; a failed identified prompt retires its echo.
    * @returns the prompt result (also mirrored into promptError on failure).
    */
@@ -257,7 +258,9 @@ export class Session implements SessionFace {
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
     requestId?: SessionRequestId,
+    skydive?: true,
   ): Promise<RemoteResult<{ accepted: true }>> {
+    if (skydive && this.address !== undefined) throw new Error('Desktop control requires a root session')
     this.promptError = null
     this.lastAgentError = null
     // Synchronous, before the first await: the blank → engaging edge must be
@@ -275,6 +278,7 @@ export class Session implements SessionFace {
         mode,
         content,
         clientTimeZone,
+        ...(skydive ? { skydive } : {}),
       }, signal)
     } else if (content.some(part => part.type === 'file')) {
       result = {

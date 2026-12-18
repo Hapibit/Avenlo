@@ -16,6 +16,7 @@ import { AssistantStreamAccumulator } from '@deepseek-ai/dsh-llm/assistant-strea
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { hasAssistantReplyContent } from '../src/client/contract/assistant-content.ts'
+import { assistantText } from '../src/client/chat/turn-assistant.ts'
 import { assistantDefinition } from '../src/client/conversation-nodes/assistant.ts'
 import { chatViewDefinition } from '../src/client/conversation-nodes/chat-snapshot-builder.ts'
 import { commandDefinition } from '../src/client/conversation-nodes/command.ts'
@@ -314,6 +315,68 @@ describe('built-in conversation node Definitions', () => {
     expect(current.order).toHaveLength(1)
     expect(current.nodes.get(current.order[0] ?? '')?.kind).toBe('command')
     expect(chatViewDefinition.isActive?.(current)).toBe(false)
+  })
+
+  it('presents a split voice envelope as prose in Chat and copy without changing the durable answer', () => {
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'user/message', textMessage('voice-question', '<spoken>user text</spoken>'), { surfaceOp: 'append' }),
+      at(3, 'step/start', { turn: 1, step: 1 }),
+    ])
+    const delta = (seq: number, text: string) => {
+      value.append(at(seq, 'assistant/live-chunk', { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text } }))
+      value.flush()
+    }
+    delta(4, '<spo')
+    expect(node(snapshot(value), 'assistant-step')?.visibility).not.toBe('visible')
+    delta(5, 'ken>刚认识。</spo')
+    expect(snapshot(value).navigation.items()[0]?.response).toBe('刚认识。')
+    delta(6, 'ken>\n\n**详情**')
+    const message = assistantMessage('voice-result', '<spoken>刚认识。</spoken>\n\n**详情**')
+    value.append(at(7, 'assistant/message', { turn: 1, step: 1, message }, { surfaceOp: 'append' }))
+    value.append(at(8, 'step/end', { turn: 1, step: 1 }))
+    value.append(at(9, 'turn/end', { turn: 1, reason: { kind: 'completed' } }))
+    value.flush()
+    const tail = node(snapshot(value), 'turn-tail')?.data as TurnTailChatData
+    expect(assistantText(tail.closing?.blocks ?? [])).toBe('刚认识。\n\n**详情**')
+    expect(tail.closing?.finalNode.blocks).toEqual(tail.closing?.blocks)
+    expect(message.content[0]?.text).toBe('<spoken>刚认识。</spoken>\n\n**详情**')
+    expect(node(snapshot(value), 'user')?.data).toMatchObject({ content: [{ text: '<spoken>user text</spoken>' }] })
+  })
+
+  it.each(['`<spoken>example</spoken>`', '    <spoken>code</spoken>', 'Use <spoken>text</spoken> here.'])(
+    'preserves literal Markdown examples in historical assistant replies: %s', (text) => {
+      const value = assembler([
+        at(1, 'turn/start', { turn: 1 }),
+        at(2, 'step/start', { turn: 1, step: 1 }),
+        at(3, 'assistant/message', { turn: 1, step: 1, message: assistantMessage('literal', text) }, { surfaceOp: 'append' }),
+      ])
+      expect(node(snapshot(value), 'assistant-step')?.data).toMatchObject({ blocks: [{ kind: 'text', text }] })
+    },
+  )
+
+  it('strips <spoken> tags after tool-call blocks, with attributes, or when unclosed on settled replies', () => {
+    const afterToolMsg = {
+      ...assistantMessage('after-tool', ''),
+      content: [
+        { type: 'tool-call' as const, id: 'tc-1' as never, name: 'avenlo_voice_hangup', arguments: '{}' },
+        { type: 'text' as const, text: '\n<spoken lang="zh">好的，马上挂断。</spoken>\n\n详情保留。' },
+      ],
+    }
+    const afterTool = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'assistant/message', { turn: 1, step: 1, message: afterToolMsg }, { surfaceOp: 'append' }),
+    ])
+    const afterToolBlocks = (node(snapshot(afterTool), 'assistant-step')?.data as { blocks: Array<{ kind: string; text?: string }> }).blocks
+    expect(afterToolBlocks.find(b => b.kind === 'text')?.text).toBe('好的，马上挂断。\n\n详情保留。')
+
+    const unclosed = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'assistant/message', { turn: 1, step: 1, message: assistantMessage('unclosed', '<spoken>这轮确实没开。') }, { surfaceOp: 'append' }),
+    ])
+    expect(node(snapshot(unclosed), 'assistant-step')?.data).toMatchObject({ blocks: [{ kind: 'text', text: '这轮确实没开。' }] })
   })
 
   it('keeps the Turn rail projection current when a chunk updates one node in place', () => {

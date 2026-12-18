@@ -2,13 +2,12 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, Input, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PetOrganizeUserRules, PetPlacement, PetProfile, PetUpdate, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { LEGACY_PET_ID } from './desktop-bridge.ts'
 import type { NS, PetKey } from './locales.ts'
 import {
   PetAppearanceSection,
-  PetAppearanceSummaryCard,
   PetAvatarPreview,
   PetBuiltinBox,
   synthesizeStage2Manifest,
@@ -85,7 +84,7 @@ export function PetPage({
   useStartupGreetingStatus, previewStartupGreeting, desktopAvailable, isWebCarrier, companionName,
   configure, importAppearance, selectPet, retryCollection, addPet, removePet,
   configurePet, importPetAppearance, previewAsset, importBuiltinPetAppearance, listCustomAppearances, removeCustomAppearance,
-  setProactiveSettings, previewOrganizeFiles,
+  setProactiveSettings, previewOrganizeFiles, previewOrganizePlan, organizeFiles,
   listOrganizedEntries, listOrganizeCategories, openOrganizedEntry, refileOrganizedEntry, undoOrganizedEntry,
 }: PetPageProps): React.JSX.Element {
   const legacyView = usePetView(value => value)
@@ -197,6 +196,8 @@ export function PetPage({
   const fieldId = useId()
   const greetingHelpId = useId()
   const greetingDraft = profileDraft?.startupGreeting
+  const greetingMode = greetingDraft?.mode
+    ?? (greetingDraft?.enabled === false ? 'off' : profileDraft?.voiceBroadcast === false ? 'display' : 'speak')
   const greetingLines = greetingDraft?.lines?.map(sanitizeGreetingLine).filter(Boolean)
   const greetingLineError = (greetingLines?.length ?? 0) > 20 ? 'startupGreetingTooMany'
     : greetingLines?.some(line => new TextEncoder().encode(line).byteLength > 240) ? 'startupGreetingLineTooLong' : undefined
@@ -672,8 +673,6 @@ export function PetPage({
       <p className={css.hint}>{t('profileConflictHint')}</p>
     )}
     {data !== undefined && <>
-      <PetAppearanceSummaryCard data={data} t={t} />
-
       <section className={css.card}>
         <div className={css.cardHead}>
           <div className={css.cardTitleGroup}>
@@ -695,6 +694,8 @@ export function PetPage({
             {t(data.enabled ? 'hide' : 'show')}
           </Button>
         </div>
+        {data.appearance === null && <p className={css.empty}>{t('empty')}</p>}
+        {data.pendingAppearance !== null && <p className={css.hint}>{t('pending')}</p>}
         {collection === undefined && <><div className={css.kindTabs}>
           <span className={css.kindTabActive}>{t('builtin')}</span>
         </div>
@@ -755,6 +756,26 @@ export function PetPage({
                   />
                   {!validSizePx && <small className={css.hint}>{t('invalidPetSize')}</small>}
                 </div>
+                <PetSelectMenu<PetProfile['anchor']>
+                  label={t('positionCorner')}
+                  value={profileDraft.anchor}
+                  disabled={!ready}
+                  onChange={(nextAnchor) => { setProfileDraft({ ...profileDraft, anchor: nextAnchor }) }}
+                  options={[
+                    { value: 'top-left', label: t('topLeft') },
+                    { value: 'top-right', label: t('topRight') },
+                    { value: 'bottom-left', label: t('bottomLeft') },
+                    { value: 'bottom-right', label: t('bottomRight') },
+                  ]}
+                />
+              </div>
+            </div>
+          </div>
+
+          <details className={css.detailsCard} data-invalid={!validSizePercent || !validOffsetX || !validOffsetY || undefined}>
+            <summary>{t('sizeAndMargins')}</summary>
+            <div className={css.detailsBody}>
+              <div className={css.fieldGridThree}>
                 <label htmlFor={`${fieldId}-screen-limit`} className={css.field}>
                   <span className={css.fieldLabel}>{t('screenLimit')}</span>
                   <Input
@@ -770,123 +791,41 @@ export function PetPage({
                   />
                   {!validSizePercent && <small className={css.hint} role="alert">{t('invalidScreenLimit')}</small>}
                 </label>
+                <label htmlFor={`${fieldId}-offset-x`} className={css.field}>
+                  <span className={css.fieldLabel}>{t('offsetX')}</span>
+                  <Input
+                    className={css.pixelInput ?? ''}
+                    id={`${fieldId}-offset-x`}
+                    type="number"
+                    aria-invalid={!validOffsetX || undefined}
+                    value={numericProfileDrafts.offsetX ?? String(profileDraft.offsetX)}
+                    disabled={!ready}
+                    onChange={(event) => { editNumericProfileField('offsetX', event.target.value) }}
+                    onBlur={() => { blurNumericProfileField('offsetX') }}
+                  />
+                  {!validOffsetX && <small className={css.hint} role="alert">{t('invalidOffset')}</small>}
+                </label>
+                <label htmlFor={`${fieldId}-offset-y`} className={css.field}>
+                  <span className={css.fieldLabel}>{t('offsetY')}</span>
+                  <Input
+                    className={css.pixelInput ?? ''}
+                    id={`${fieldId}-offset-y`}
+                    type="number"
+                    aria-invalid={!validOffsetY || undefined}
+                    value={numericProfileDrafts.offsetY ?? String(profileDraft.offsetY)}
+                    disabled={!ready}
+                    onChange={(event) => { editNumericProfileField('offsetY', event.target.value) }}
+                    onBlur={() => { blurNumericProfileField('offsetY') }}
+                  />
+                  {!validOffsetY && <small className={css.hint} role="alert">{t('invalidOffset')}</small>}
+                </label>
               </div>
             </div>
-          </div>
-
-          <div className={css.placementBand}>
-            <div className={css.fieldGridThree}>
-              <PetSelectMenu<PetProfile['anchor']>
-                label={t('positionCorner')}
-                value={profileDraft.anchor}
-                disabled={!ready}
-                onChange={(nextAnchor) => { setProfileDraft({ ...profileDraft, anchor: nextAnchor }) }}
-                options={[
-                  { value: 'top-left', label: t('topLeft') },
-                  { value: 'top-right', label: t('topRight') },
-                  { value: 'bottom-left', label: t('bottomLeft') },
-                  { value: 'bottom-right', label: t('bottomRight') },
-                ]}
-              />
-              <label htmlFor={`${fieldId}-offset-x`} className={css.field}>
-                <span className={css.fieldLabel}>{t('offsetX')}</span>
-                <Input
-                  className={css.pixelInput ?? ''}
-                  id={`${fieldId}-offset-x`}
-                  type="number"
-                  aria-invalid={!validOffsetX || undefined}
-                  value={numericProfileDrafts.offsetX ?? String(profileDraft.offsetX)}
-                  disabled={!ready}
-                  onChange={(event) => { editNumericProfileField('offsetX', event.target.value) }}
-                  onBlur={() => { blurNumericProfileField('offsetX') }}
-                />
-                {!validOffsetX && <small className={css.hint} role="alert">{t('invalidOffset')}</small>}
-              </label>
-              <label htmlFor={`${fieldId}-offset-y`} className={css.field}>
-                <span className={css.fieldLabel}>{t('offsetY')}</span>
-                <Input
-                  className={css.pixelInput ?? ''}
-                  id={`${fieldId}-offset-y`}
-                  type="number"
-                  aria-invalid={!validOffsetY || undefined}
-                  value={numericProfileDrafts.offsetY ?? String(profileDraft.offsetY)}
-                  disabled={!ready}
-                  onChange={(event) => { editNumericProfileField('offsetY', event.target.value) }}
-                  onBlur={() => { blurNumericProfileField('offsetY') }}
-                />
-                {!validOffsetY && <small className={css.hint} role="alert">{t('invalidOffset')}</small>}
-              </label>
-            </div>
-          </div>
+          </details>
 
           <PetBuiltinBox data={data} controller={appearance} ready={ready} desktopAvailable={desktopAvailable} t={t} />
 
           <div className={css.settingList}>
-            <div className={css.settingItem}>
-              <div className={css.settingRow}>
-                <div className={css.settingMeta}>
-                  <PetSelectMenu<'off' | 'display' | 'speak'>
-                    label={t('startupGreetingFeature')}
-                    disabled={!ready}
-                    value={greetingDraft?.mode ?? (greetingDraft?.enabled === false ? 'off' : profileDraft.voiceBroadcast === false ? 'display' : 'speak')}
-                    onChange={(mode) => { setProfileDraft({ ...profileDraft, startupGreeting: { ...greetingDraft, enabled: mode !== 'off', mode } }) }}
-                    options={[
-                      { value: 'off', label: t('startupGreetingOff') },
-                      { value: 'display', label: t('startupGreetingDisplay') },
-                      { value: 'speak', label: t('startupGreetingSpeak') },
-                    ]}
-                  />
-                  <label className={css.field}>
-                    <span className={css.fieldLabel}>{t('startupGreetingLines')}</span>
-                    <textarea
-                      className={css.greetingInput}
-                      disabled={!ready}
-                      rows={2}
-                      aria-describedby={greetingHelpId}
-                      aria-invalid={greetingLineError !== undefined}
-                      value={(greetingDraft?.lines ?? []).join('\n')}
-                      placeholder={t('startupGreetingDefault')}
-                      onChange={(event) => {
-                        setProfileDraft({
-                          ...profileDraft,
-                          startupGreeting: {
-                            ...greetingDraft,
-                            enabled: greetingDraft?.enabled ?? true,
-                            lines: event.target.value.split('\n'),
-                          },
-                        })
-                      }}
-                    />
-                  </label>
-                  <small id={greetingHelpId} className={`${css.hint} ${css.greetingHelp}`} role={greetingLineError === undefined ? undefined : 'alert'}>
-                    {t(greetingLineError ?? 'startupGreetingLimits')}
-                  </small>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={!ready || !desktopAvailable || greetingLineError !== undefined}
-                    title={
-                      !desktopAvailable
-                        ? t('disabledHintDesktopOnly')
-                        : greetingLineError !== undefined
-                          ? t(greetingLineError)
-                          : undefined
-                    }
-                    onClick={() => {
-                      void run(signal => previewStartupGreeting(buildClientStartupGreeting({
-                        name: profileDraft.name,
-                        ...(greetingLines === undefined ? {} : { lines: greetingLines }),
-                      }), signal, petId), 'startupPreviewDone')
-                    }}
-                  >
-                    {t('startupGreetingPreview')}
-                  </Button>
-                  {startupStatuses[petId] !== undefined && <small role="status" className={css.hint}>{t(`startupStatus_${startupStatuses[petId]}`)}</small>}
-                  <small className={css.hint}>{t('startupGreetingHint')}</small>
-                </div>
-              </div>
-            </div>
-
             <PetProactiveSection
               petId={petId} fieldId={fieldId} data={data} ready={ready} t={t}
               isWebCarrier={isWebCarrier === true}
@@ -898,12 +837,10 @@ export function PetPage({
               profileEdit={profileEdit} setIntervalEdit={setIntervalEdit} setWhisperInterval={setWhisperInterval}
               setProfileBaseRevision={setProfileBaseRevision} setProfileEdit={setProfileEdit}
               writeProfile={writeProfile} run={run} setProactiveSettings={setProactiveSettings}
-              {...(previewOrganizeFiles === undefined ? {} : { previewOrganizeFiles })}
-              {...(listOrganizedEntries === undefined ? {} : { listOrganizedEntries })}
-              {...(listOrganizeCategories === undefined ? {} : { listOrganizeCategories })}
-              {...(openOrganizedEntry === undefined ? {} : { openOrganizedEntry })}
-              {...(refileOrganizedEntry === undefined ? {} : { refileOrganizedEntry })}
-              {...(undoOrganizedEntry === undefined ? {} : { undoOrganizedEntry })}
+              {...pickDefined({
+                previewOrganizeFiles, previewOrganizePlan, organizeFiles,
+                listOrganizedEntries, listOrganizeCategories, openOrganizedEntry, refileOrganizedEntry, undoOrganizedEntry,
+              })}
               onProactiveSettingsConfirmed={(patch) => {
                 const nextPatch = { ...(confirmedProactive?.patch ?? {}), ...patch }
                 setConfirmedProactive({
@@ -914,8 +851,10 @@ export function PetPage({
                   try {
                     const parsedBase = JSON.parse(profileBaseSnapshot) as PetProfile
                     setProfileBaseSnapshot(JSON.stringify(applyConfirmedProactiveToProfile(parsedBase, patch, false)))
-                  } catch {
-                    // Ignore malformed snapshot JSON.
+                  } catch (error) {
+                    if (!(error instanceof SyntaxError)) {
+                      console.debug('[ui-avenlo-pet] parse profileBaseSnapshot failed:', error)
+                    }
                   }
                 }
                 if (profileEdit !== null) {
@@ -926,162 +865,221 @@ export function PetPage({
 
             <div className={css.settingItem}>
               <div className={css.checkGrid}>
-                <Checkbox
-                  label={t('workFeature')} checked={profileDraft.workEnabled} disabled={!ready}
-                  onChange={(checked) => { setProfileDraft({ ...profileDraft, workEnabled: checked }) }}
-                />
-                <Checkbox
-                  label={t('fixedFeature')} checked={profileDraft.fixed} disabled={!ready}
-                  onChange={(checked) => { setProfileDraft({ ...profileDraft, fixed: checked }) }}
-                />
+                {([
+                  { key: 'workEnabled', labelKey: 'workFeature', checked: profileDraft.workEnabled },
+                  { key: 'fixed', labelKey: 'fixedFeature', checked: profileDraft.fixed },
+                ] as const).map(item => (
+                  <Checkbox
+                    key={item.key}
+                    label={t(item.labelKey)}
+                    checked={item.checked}
+                    disabled={!ready}
+                    onChange={(checked) => { setProfileDraft({ ...profileDraft, [item.key]: checked }) }}
+                  />
+                ))}
               </div>
             </div>
 
           </div>
+          <details className={css.detailsCard} data-invalid={greetingLineError !== undefined || undefined}>
+            <summary>
+              {t('startupGreetingFeature')}
+              <span className={css.summaryValue}>
+                {t(greetingMode === 'off' ? 'startupGreetingOff' : greetingMode === 'display' ? 'startupGreetingDisplay' : 'startupGreetingSpeak')}
+              </span>
+            </summary>
+            <div className={css.detailsBody}>
+              <div className={css.settingMeta}>
+                <PetSelectMenu<'off' | 'display' | 'speak'>
+                  label={t('startupGreetingFeature')}
+                  disabled={!ready}
+                  value={greetingMode}
+                  onChange={(mode) => { setProfileDraft({ ...profileDraft, startupGreeting: { ...greetingDraft, enabled: mode !== 'off', mode } }) }}
+                  options={[
+                    { value: 'off', label: t('startupGreetingOff') },
+                    { value: 'display', label: t('startupGreetingDisplay') },
+                    { value: 'speak', label: t('startupGreetingSpeak') },
+                  ]}
+                />
+                <label className={css.field}>
+                  <span className={css.fieldLabel}>{t('startupGreetingLines')}</span>
+                  <textarea
+                    className={css.greetingInput}
+                    disabled={!ready}
+                    rows={2}
+                    aria-describedby={greetingHelpId}
+                    aria-invalid={greetingLineError !== undefined}
+                    value={(greetingDraft?.lines ?? []).join('\n')}
+                    placeholder={t('startupGreetingDefault')}
+                    onChange={(event) => {
+                      setProfileDraft({
+                        ...profileDraft,
+                        startupGreeting: {
+                          ...greetingDraft,
+                          enabled: greetingDraft?.enabled ?? true,
+                          lines: event.target.value.split('\n'),
+                        },
+                      })
+                    }}
+                  />
+                </label>
+                <small id={greetingHelpId} className={`${css.hint} ${css.greetingHelp}`} role={greetingLineError === undefined ? undefined : 'alert'}>
+                  {t(greetingLineError ?? 'startupGreetingLimits')}
+                </small>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!ready || !desktopAvailable || greetingLineError !== undefined}
+                  title={
+                    !desktopAvailable
+                      ? t('disabledHintDesktopOnly')
+                      : greetingLineError !== undefined
+                        ? t(greetingLineError)
+                        : undefined
+                  }
+                  onClick={() => {
+                    void run(signal => previewStartupGreeting(buildClientStartupGreeting({
+                      name: profileDraft.name,
+                      ...(greetingLines === undefined ? {} : { lines: greetingLines }),
+                    }), signal, petId), 'startupPreviewDone')
+                  }}
+                >
+                  {t('startupGreetingPreview')}
+                </Button>
+                {startupStatuses[petId] !== undefined && <small role="status" className={css.hint}>{t(`startupStatus_${startupStatuses[petId]}`)}</small>}
+              </div>
+            </div>
+          </details>
         </>}
       </section>
 
-      <PetAppearanceSection
-        petId={petId} fieldId={fieldId} data={data} ready={ready} desktopAvailable={desktopAvailable} t={t}
-        controller={appearance} feedbackScope={feedbackScope} feedback={feedback} failed={failed}
-        failureDetail={failureDetail} update={update}
-        {...(listCustomAppearances === undefined ? {} : { listCustomAppearances })}
-        {...(removeCustomAppearance === undefined ? {} : { removeCustomAppearance })}
-      />
+      <div className={`${css.card} ${css.preferenceList}`}>
+        <PetAppearanceSection
+          petId={petId} fieldId={fieldId} data={data} ready={ready} desktopAvailable={desktopAvailable} t={t}
+          controller={appearance} feedbackScope={feedbackScope} feedback={feedback} failed={failed}
+          failureDetail={failureDetail} update={update}
+          {...(listCustomAppearances === undefined ? {} : { listCustomAppearances })}
+          {...(removeCustomAppearance === undefined ? {} : { removeCustomAppearance })}
+        />
 
-      <details className={css.detailsCard}>
-        <summary>{t('physicsTitle')}</summary>
-        <div className={css.detailsBody}>
-          {profileDraft !== null && <>
-            {renderGridFields(physicsFields)}
-            <div className={css.checkGrid}>
-              <Checkbox
-                label={t('topBounce')} checked={profileDraft.physics.topBounce} disabled={!ready}
-                onChange={(checked) => { setProfileDraft({ ...profileDraft, physics: { ...profileDraft.physics, topBounce: checked } }) }}
-              />
-              <Checkbox
-                label={t('collisionShake')} checked={profileDraft.physics.collisionShake} disabled={!ready}
-                onChange={(checked) => {
-                  setProfileDraft({ ...profileDraft, physics: { ...profileDraft.physics, collisionShake: checked } })
-                }}
-              />
-            </div>
-          </>}
-        </div>
-      </details>
-
-      <details className={css.detailsCard}>
-        <summary>{t('frequencyTitle')}</summary>
-        <div className={css.detailsBody}>
-          {profileDraft !== null && renderGridFields(frequencyFields)}
-        </div>
-      </details>
-
-      {isWebCarrier === true ? (
-        <details className={css.detailsCard} data-pet-desktop-only="true">
-          <summary>
-            <span>{t('globalTitle')}</span>
-            <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
-          </summary>
+        <details className={css.detailsCard} data-invalid={!validPhysics || !validFrequency || undefined}>
+          <summary>{t('physicsTitle')}</summary>
           <div className={css.detailsBody}>
-            <small className={css.hint}>{t('webDesktopOnlyHint')}</small>
-            {profileDraft !== null && <div className={css.checkGrid}>
-              <Checkbox
-                label={t('systemNotify')} checked={profileDraft.notifications} disabled={!ready}
-                onChange={(checked) => { setProfileDraft({ ...profileDraft, notifications: checked }) }}
-              />
-              <Checkbox
-                label={t('clickSound')} checked={profileDraft.clickSound} disabled={!ready}
-                onChange={(checked) => { setProfileDraft({ ...profileDraft, clickSound: checked }) }}
-              />
-              <Checkbox
-                label={t('lockScreen')} checked={profileDraft.lockScreen} disabled={!ready}
-                onChange={(checked) => { setProfileDraft({ ...profileDraft, lockScreen: checked }) }}
-              />
-            </div>}
+            {profileDraft !== null && <>
+              {renderGridFields(physicsFields)}
+              <div className={css.checkGrid}>
+                {([
+                  { key: 'topBounce', labelKey: 'topBounce', checked: profileDraft.physics.topBounce },
+                  { key: 'collisionShake', labelKey: 'collisionShake', checked: profileDraft.physics.collisionShake },
+                ] as const).map(item => (
+                  <Checkbox
+                    key={item.key}
+                    label={t(item.labelKey)}
+                    checked={item.checked}
+                    disabled={!ready}
+                    onChange={(checked) => {
+                      setProfileDraft({ ...profileDraft, physics: { ...profileDraft.physics, [item.key]: checked } })
+                    }}
+                  />
+                ))}
+              </div>
+            </>}
+            <h2>{t('frequencyTitle')}</h2>
+            {profileDraft !== null && renderGridFields(frequencyFields)}
           </div>
         </details>
-      ) : (
-        <section className={css.card}>
-          <div className={css.cardHead}>
-            <div className={css.cardTitleGroup}><h2>{t('globalTitle')}</h2></div>
-          </div>
-          {profileDraft !== null && <div className={css.checkGrid}>
-            <Checkbox
-              label={t('systemNotify')} checked={profileDraft.notifications} disabled={!ready}
-              onChange={(checked) => { setProfileDraft({ ...profileDraft, notifications: checked }) }}
-            />
-            <Checkbox
-              label={t('clickSound')} checked={profileDraft.clickSound} disabled={!ready}
-              onChange={(checked) => { setProfileDraft({ ...profileDraft, clickSound: checked }) }}
-            />
-            <Checkbox
-              label={t('lockScreen')} checked={profileDraft.lockScreen} disabled={!ready}
-              onChange={(checked) => { setProfileDraft({ ...profileDraft, lockScreen: checked }) }}
-            />
-          </div>}
-        </section>
-      )}
 
-      <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
-        <summary>
-          <span>{t('placement')}</span>
-          {isWebCarrier === true && (
-            <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
-          )}
-        </summary>
-        <div className={css.detailsBody}>
-          <span className={css.hint}>{t('placementHint')}</span>
-          <div className={css.form}>
-            {(['x', 'y'] as const).map(field => <label key={field} htmlFor={`${fieldId}-placement-${field}`}>
-              {t(field)}
-              <Input
-                id={`${fieldId}-placement-${field}`} type="number" step={1} disabled={!ready}
-                value={placementDraftText[field] ?? String((placement ?? data.placement)[field])}
-                onChange={(event) => {
-                  const raw = event.target.value
-                  setPlacementDraftText({ ...placementDraftText, [field]: raw })
-                  const trimmed = raw.trim()
-                  const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN
-                  setPlacement({ ...(placement ?? data.placement), [field]: parsed })
-                }}
-                onBlur={() => {
-                  const raw = placementDraftText[field]
-                  if (raw === undefined) return
-                  const trimmed = raw.trim()
-                  if (trimmed.length > 0 && Number.isFinite(Number(trimmed))) {
-                    setPlacementDraftText({
-                      ...(field !== 'x' && placementDraftText.x !== undefined ? { x: placementDraftText.x } : {}),
-                      ...(field !== 'y' && placementDraftText.y !== undefined ? { y: placementDraftText.y } : {}),
-                    })
-                  }
-                }}
-              />
-            </label>)}
-          </div>
-          <div className={css.toolbar}>
-            <Button
-              size="sm" variant="primary"
-              disabled={!ready || placement === null || !Object.values(placement).every(Number.isInteger)
-                || placement.width <= 0 || placement.height <= 0}
-              title={placement === null ? t('disabledHintModifyPlacementToSave') : undefined}
-              onClick={() => {
-                if (placement === null) return
-                void update({ placement }).then((ok) => {
-                  if (ok) {
-                    setPlacement(null)
-                    setPlacementDraftText({})
-                  }
-                })
-              }}
-            >
-              {t('savePlacement')}
-            </Button>
-          </div>
-        </div>
-      </details>
+        {(() => {
+          const globalCheckGrid = profileDraft !== null && (
+            <div className={css.checkGrid}>
+              {([
+                { key: 'notifications', labelKey: 'systemNotify', checked: profileDraft.notifications },
+                { key: 'clickSound', labelKey: 'clickSound', checked: profileDraft.clickSound },
+                { key: 'lockScreen', labelKey: 'lockScreen', checked: profileDraft.lockScreen },
+              ] as const).map(item => (
+                <Checkbox
+                  key={item.key}
+                  label={t(item.labelKey)}
+                  checked={item.checked}
+                  disabled={!ready}
+                  onChange={(checked) => { setProfileDraft({ ...profileDraft, [item.key]: checked }) }}
+                />
+              ))}
+            </div>
+          )
+          return (
+            <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
+              <summary>
+                <span>{t('globalTitle')}</span>
+                {isWebCarrier === true && (
+                  <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+                )}
+              </summary>
+              <div className={css.detailsBody}>{globalCheckGrid}</div>
+            </details>
+          )
+        })()}
 
-      <section className={css.saveBar} aria-label={hasUnsavedChanges ? t('unsavedChangesTitle') : undefined}>
+        <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
+          <summary>
+            <span>{t('placement')}</span>
+            {isWebCarrier === true && (
+              <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
+            )}
+          </summary>
+          <div className={css.detailsBody}>
+            <span className={css.hint}>{t('placementHint')}</span>
+            <div className={css.form}>
+              {(['x', 'y'] as const).map(field => <label key={field} htmlFor={`${fieldId}-placement-${field}`}>
+                {t(field)}
+                <Input
+                  id={`${fieldId}-placement-${field}`} type="number" step={1} disabled={!ready}
+                  value={placementDraftText[field] ?? String((placement ?? data.placement)[field])}
+                  onChange={(event) => {
+                    const raw = event.target.value
+                    setPlacementDraftText({ ...placementDraftText, [field]: raw })
+                    const trimmed = raw.trim()
+                    const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN
+                    setPlacement({ ...(placement ?? data.placement), [field]: parsed })
+                  }}
+                  onBlur={() => {
+                    const raw = placementDraftText[field]
+                    if (raw === undefined) return
+                    const trimmed = raw.trim()
+                    if (trimmed.length > 0 && Number.isFinite(Number(trimmed))) {
+                      setPlacementDraftText({
+                        ...(field !== 'x' && placementDraftText.x !== undefined ? { x: placementDraftText.x } : {}),
+                        ...(field !== 'y' && placementDraftText.y !== undefined ? { y: placementDraftText.y } : {}),
+                      })
+                    }
+                  }}
+                />
+              </label>)}
+            </div>
+            <div className={css.toolbar}>
+              <Button
+                size="sm" variant="primary"
+                disabled={!ready || placement === null || !Object.values(placement).every(Number.isInteger)
+                  || placement.width <= 0 || placement.height <= 0}
+                title={placement === null ? t('disabledHintModifyPlacementToSave') : undefined}
+                onClick={() => {
+                  if (placement === null) return
+                  void update({ placement }).then((ok) => {
+                    if (ok) {
+                      setPlacement(null)
+                      setPlacementDraftText({})
+                    }
+                  })
+                }}
+              >
+                {t('savePlacement')}
+              </Button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <section className={css.saveBar} data-dirty={hasUnsavedChanges || undefined} aria-label={hasUnsavedChanges ? t('unsavedChangesTitle') : undefined}>
         {hasUnsavedChanges && (
           <>
             <span className={css.hint}>{t('unsavedChangesTitle')}</span>

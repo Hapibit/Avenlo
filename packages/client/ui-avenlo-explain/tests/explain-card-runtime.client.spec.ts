@@ -289,4 +289,57 @@ describe('explain-card-runtime pure helpers and message router', () => {
     expect(innerWin.postMessage).toHaveBeenCalledTimes(2)
     expect(innerWin.postMessage).toHaveBeenLastCalledWith(restoreMsg, '*')
   })
+
+  it('excludes password and file inputs from fallback DOM summary postMessage payloads', () => {
+    const innerDoc = buildExplainFrameDoc({
+      html: '<input id="pw" type="password" aria-label="Password" value="secret"><input id="up" type="file" aria-label="Upload" value="C:\\\\secret.pdf"><input id="note" type="text" aria-label="Note" value="hello">',
+      token: 'tok-pw-1',
+      theme: { colorScheme: 'light', vars: {} },
+    })
+    const bridgeCode = innerDoc.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? ''
+    const fakeBody = document.createElement('body')
+    fakeBody.innerHTML = '<input id="pw" type="password" aria-label="Password"><input id="up" type="file" aria-label="Upload"><input id="note" type="text" aria-label="Note" value="hello">'
+    const pwInput = fakeBody.querySelector<HTMLInputElement>('#pw')!
+    pwInput.value = 'SECRET_VALUE'
+    const upInput = fakeBody.querySelector<HTMLInputElement>('#up')!
+    Object.defineProperty(upInput, 'value', { configurable: true, value: 'C:\\private.pem' })
+    const docListeners = new Map<string, (() => void)[]>()
+    const posted: unknown[] = []
+    const fakeParent = { postMessage: (msg: unknown) => { posted.push(msg) } }
+    const fakeWin = {
+      parent: fakeParent,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+    runInNewContext(bridgeCode, {
+      window: fakeWin,
+      parent: fakeParent,
+      document: {
+        readyState: 'complete',
+        documentElement: document.createElement('html'),
+        body: fakeBody,
+        addEventListener: (name: string, cb: () => void) => {
+          const list = docListeners.get(name) ?? []
+          list.push(cb)
+          docListeners.set(name, list)
+        },
+        currentScript: null,
+      },
+      navigator: { userActivation: { isActive: false } },
+      Event,
+      CustomEvent,
+      Date,
+      setTimeout: (cb: () => void) => { cb(); return 1 },
+      clearTimeout: () => {},
+    })
+
+    for (const cb of docListeners.get('input') ?? []) cb()
+    expect(posted).toHaveLength(1)
+    expect(JSON.stringify(posted[0])).not.toContain('SECRET_VALUE')
+    expect(JSON.stringify(posted[0])).not.toContain('private.pem')
+    expect(posted[0]).toMatchObject({
+      summary: 'Note=hello',
+      snapshot: { summary: 'Note=hello', controls: { 'id:note': 'hello' } },
+    })
+  })
 })

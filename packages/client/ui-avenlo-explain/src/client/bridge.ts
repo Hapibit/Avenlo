@@ -17,6 +17,7 @@ import {
   EXPLAIN_REACTION_KINDS,
   EXPLAIN_REACTION_WIRE_KIND,
   EXPLAIN_STATE_WIRE_KIND,
+  isExplainRecord,
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
   MAX_EXPLAIN_ERROR_REPORTS,
   MAX_EXPLAIN_ERROR_STACK_CHARS,
@@ -80,10 +81,6 @@ export type ValidatedExplainMessage =
   | { readonly kind: 'state'; readonly summary: string; readonly snapshot?: ExplainStateSnapshot }
   | { readonly kind: 'escape' }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
 function stripMultilineControlChars(raw: string): string {
   // Strip C0/DEL control characters except \t (0x09) and \n (0x0A).
   let chars = ''
@@ -145,7 +142,7 @@ export function sanitizeExplainLiveState(data: Record<string, unknown>): string 
     if (typeof data.params === 'string') {
       const cleaned = stripSingleLineControlChars(data.params).replace(/\s+/gu, ' ').trim()
       if (cleaned.length > 0) parts.push(cleaned)
-    } else if (isPlainRecord(data.params)) {
+    } else if (isExplainRecord(data.params)) {
       const entries: string[] = []
       for (const [key, val] of Object.entries(data.params)) {
         if (entries.length >= 8) break
@@ -176,7 +173,7 @@ export function sanitizeExplainLiveState(data: Record<string, unknown>): string 
  * @returns Bounded {@link ExplainStateSnapshot}, or `null` when malformed or empty.
  */
 export function sanitizeExplainStateSnapshot(raw: unknown): ExplainStateSnapshot | null {
-  if (!isPlainRecord(raw)) return null
+  if (!isExplainRecord(raw)) return null
   let step: string | number | undefined
   if (raw.step !== undefined) {
     if (typeof raw.step === 'string') {
@@ -193,7 +190,7 @@ export function sanitizeExplainStateSnapshot(raw: unknown): ExplainStateSnapshot
     if (typeof raw.params === 'string') {
       const cleaned = stripSingleLineControlChars(raw.params).replace(/\s+/gu, ' ').trim().slice(0, 240)
       if (cleaned.length > 0) params = cleaned
-    } else if (isPlainRecord(raw.params)) {
+    } else if (isExplainRecord(raw.params)) {
       const paramMap: Record<string, string | number | boolean> = {}
       let count = 0
       for (const [key, val] of Object.entries(raw.params)) {
@@ -221,7 +218,7 @@ export function sanitizeExplainStateSnapshot(raw: unknown): ExplainStateSnapshot
   }
   let controls: Record<string, string | boolean> | undefined
   if (raw.controls !== undefined) {
-    if (!isPlainRecord(raw.controls)) return null
+    if (!isExplainRecord(raw.controls)) return null
     const controlMap: Record<string, string | boolean> = {}
     let count = 0
     for (const [key, val] of Object.entries(raw.controls)) {
@@ -282,7 +279,7 @@ export function validateExplainFrameMessage(
   if (expectedWindow === null || expectedWindow === undefined || event.source !== expectedWindow) {
     return null
   }
-  if (!isPlainRecord(event.data) || event.data.token !== expectedToken) {
+  if (!isExplainRecord(event.data) || event.data.token !== expectedToken) {
     return null
   }
   if (event.data.type === EXPLAIN_HEIGHT_WIRE_KIND) {

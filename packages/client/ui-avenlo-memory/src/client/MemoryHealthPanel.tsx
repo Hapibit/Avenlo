@@ -4,6 +4,7 @@ import type React from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
+  ConflictArbitrationAction,
   MemoryContradictionPair,
   MemoryDomain,
   MemoryDuplicateCluster,
@@ -29,6 +30,7 @@ export interface MemoryHealthPanelProps {
   readonly onStageHygiene?: () => void
   readonly onReverifyRecord?: (id: MemoryId) => void
   readonly onResolveConflictKeepNewer?: (olderId: MemoryId) => void
+  readonly onResolveConflict?: (olderId: MemoryId, newerId: MemoryId, action: ConflictArbitrationAction) => void
   readonly onFilterTopic?: (query: string) => void
   readonly compact?: boolean
 }
@@ -225,6 +227,7 @@ export function MemoryHealthPanel({
   onStageHygiene,
   onReverifyRecord,
   onResolveConflictKeepNewer,
+  onResolveConflict,
   onFilterTopic,
   compact = false,
 }: MemoryHealthPanelProps): React.JSX.Element {
@@ -590,9 +593,40 @@ export function MemoryHealthPanel({
                               </>
                             )}
                           </div>
-                          {(onFilterTopic !== undefined && locateQuery.length > 0 || onResolveConflictKeepNewer !== undefined) && (
+                          {(
+                            (onFilterTopic !== undefined && locateQuery.length > 0)
+                            || onResolveConflictKeepNewer !== undefined
+                            || onResolveConflict !== undefined
+                          ) && (
                             <div className={css.itemActions}>
-                              {onResolveConflictKeepNewer !== undefined && (confirmingConflictKey === pair.key ? (
+                              {onResolveConflict !== undefined ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className={`${css.inlineAction} ${css.inlineActionPrimary}`}
+                                    disabled={controlsDisabled}
+                                    onClick={() => { onResolveConflict(pair.olderId, pair.newerId, 'keep_newer') }}
+                                  >
+                                    {t('conflictKeepNewerBtn')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={css.inlineAction}
+                                    disabled={controlsDisabled}
+                                    onClick={() => { onResolveConflict(pair.olderId, pair.newerId, 'keep_older') }}
+                                  >
+                                    {t('conflictKeepOlderBtn')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={css.inlineAction}
+                                    disabled={controlsDisabled}
+                                    onClick={() => { onResolveConflict(pair.olderId, pair.newerId, 'coexist_evolved') }}
+                                  >
+                                    {t('conflictCoexistBtn')}
+                                  </button>
+                                </>
+                              ) : onResolveConflictKeepNewer !== undefined && (confirmingConflictKey === pair.key ? (
                                 <>
                                   <button
                                     type="button"

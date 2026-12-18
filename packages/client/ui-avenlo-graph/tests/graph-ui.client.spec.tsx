@@ -813,6 +813,47 @@ describe('GraphReader, GraphTab, and GraphPanel UI behavior', () => {
     expect(updateSpy.mock.calls.some(call => call[0] === s2)).toBe(false)
   })
 
+  it.each(['toolbar', 'close', 'escape'])('clears the search on %s and only reports misses for a nonblank query', (exit) => {
+    act(() => {
+      root?.render(
+        <ReactFlowProvider>
+          <GraphCanvas
+            t={translateGraph}
+            sessionId="search-exits"
+            useSessions={selector => selector(emptySessionList)}
+            useWorkspaces={selector => selector(emptyWorkspaces)}
+          />
+        </ReactFlowProvider>,
+      )
+    })
+    makeVisible(container.querySelector('section')!)
+    const trigger = container.querySelector<HTMLButtonElement>(`button[aria-label="${zh.searchPlaceholder}"]`)!
+    const search = () => container.querySelector<HTMLInputElement>(`input[aria-label="${zh.searchPlaceholder}"]`)
+    act(() => { trigger.click() })
+    const input = search()!
+    const typeQuery = (value: string) => {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value)
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    }
+    expect(container.textContent).not.toContain(zh.searchNoResults)
+    typeQuery('   ')
+    expect(container.textContent).not.toContain(zh.searchNoResults)
+    typeQuery('missing-node-8342')
+    expect(container.textContent).toContain(zh.searchNoResults)
+    act(() => {
+      if (exit === 'toolbar') trigger.click()
+      else if (exit === 'close') input.parentElement!.querySelector<HTMLButtonElement>(`button[aria-label="${zh.close}"]`)!.click()
+      else input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(search()).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    act(() => { trigger.click() })
+    expect(search()?.value).toBe('')
+    expect(container.textContent).not.toContain(zh.searchNoResults)
+  })
+
   it('stops immediate propagation on Ctrl+Shift+F, triggers save on Ctrl+S, guards SequenceEditor IME Enter, and stops Escape bubble in GraphFrameView', async () => {
     const sessionId = 'session-shortcuts'
     const savePickerSpy = vi.fn().mockRejectedValue(new DOMException('aborted', 'AbortError'))

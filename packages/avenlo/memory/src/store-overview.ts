@@ -4,23 +4,16 @@ import { createBM25Index, STOP_HAN_CHARS, type WeightedToken } from './bm25.ts'
 import { memoryId, type MemoryDocument } from './durable.ts'
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { contentRevision, needsSensitiveConfirmation, visible as inScope } from './evolution.ts'
+import { pickDefined, touchLruMap } from './internal-helpers.ts'
 import { preferenceScore } from './preferences.ts'
 import { closureRootsOf, effectiveRecordDomain } from './store-evolution.ts'
+import { buildEmergentScenes, matchesMemoryScene, type MemorySceneSummary } from './emergent-scenes.ts'
+import type { CausalRippleAlert } from './causal-belief-ripple.ts'
+import { computeEffectiveTier } from './memory-governance.ts'
 import type {
-  MemoryCategory,
-  MemoryDraft,
-  MemoryEvolutionView,
-  MemoryId,
-  MemoryOverview,
-  MemoryOwnerFilter,
-  MemoryOwnerQuery,
-  MemoryPreference,
-  MemoryProposal,
-  MemoryRecallStrategy,
-  MemoryRecord,
-  MemoryScope,
-  MemoryView,
-  RecentNote,
+  MemoryCategory, MemoryDraft, MemoryEvolutionView, MemoryId, MemoryOverview,
+  MemoryOwnerFilter, MemoryOwnerQuery, MemoryPreference, MemoryProposal,
+  MemoryRecallStrategy, MemoryRecord, MemoryScope, MemoryView, RecentNote,
 } from './types.ts'
 import { factDependency, memoryValidity } from './validity.ts'
 
@@ -45,13 +38,15 @@ export type EmbeddingOverviewFields = Pick<
  */
 function validSearchQuery(query: unknown): boolean {
   if (query === null || typeof query !== 'object') return false
-  const { text, source, category, historyStatus, domain, mastery, filePath } = query as Record<string, unknown>
+  const { text, source, category, historyStatus, domain, mastery, filePath, scene, tier } = query as Record<string, unknown>
   return typeof text === 'string' && text.length <= 256 && ['all', 'conversation', 'manual'].some(value => value === source)
     && ['all', 'user_fact', 'ai_background', 'shared_experience'].some(value => value === (category ?? 'all'))
     && ['all', 'active', 'superseded', 'deleted', 'invalidated', 'expired', 'needs_reverify', 'stale_suspect'].some(value => value === (historyStatus ?? 'all'))
     && ['all', 'daily', 'project', 'study'].some(value => value === (domain ?? 'all'))
     && ['all', 'active', 'weak', 'reviewing', 'mastered', 'resolved'].some(value => value === (mastery ?? 'all'))
+    && ['all', 'short_term', 'long_term'].some(value => value === (tier ?? 'all'))
     && (filePath === undefined || (typeof filePath === 'string' && filePath.length <= 256))
+    && (scene === undefined || (typeof scene === 'string' && scene.length <= 128))
 }
 
 /**
@@ -148,16 +143,20 @@ export function buildEmbeddingOverviewFields(
  */
 function buildUndoBlockedPredicate(
   document: MemoryDocument,
+  precomputedActive?: (id: MemoryId) => boolean,
 ): (entry: MemoryDocument['evolutions'][number]) => boolean {
+  if (document.evolutions.length === 0) return () => false
   const records = new Map(document.records.map(record => [record.id, record]))
-  const active = memoryValidity(document)
+  const active = precomputedActive ?? memoryValidity(document)
   const activeByFact = new Map(document.records.filter(record => active(record.id)).map(record => [record.factId, record.id]))
-  return entry => entry.newIds.some(id => !active(id)) || entry.guards.some((guard) => {
-    const current = records.get(guard.id)
-    const conflicting = activeByFact.get(guard.factId)
-    return current === undefined || !isDeepStrictEqual(contentRevision(current), contentRevision(guard))
-      || (conflicting !== undefined && !entry.newIds.includes(conflicting))
-  })
+  return entry => (entry.before.length === 0 && entry.newIds.length > 0)
+    || entry.newIds.some(id => !active(id))
+    || entry.guards.some((guard) => {
+      const current = records.get(guard.id)
+      const conflicting = activeByFact.get(guard.factId)
+      return current === undefined || !isDeepStrictEqual(contentRevision(current), contentRevision(guard))
+        || (conflicting !== undefined && !entry.newIds.includes(conflicting))
+    })
 }
 
 /**
@@ -237,19 +236,30 @@ interface OverviewMatchers {
   readonly matchesFilePath: (record: Pick<MemoryProposal, 'bodyRef' | 'topic'>) => boolean
 }
 
-function createOverviewMatchers(query: MemoryOwnerQuery): OverviewMatchers {
+function createOverviewMatchers(
+  query: MemoryOwnerQuery,
+  getNormalizedLower?: (record: MemoryRecord) => string,
+): OverviewMatchers {
   const category = query.category ?? 'all'
   const historyStatus = query.historyStatus ?? 'all'
   const domain = query.domain ?? 'all'
   const mastery = query.mastery ?? 'all'
+  const tierFilter = query.tier ?? 'all'
   const filePath = query.filePath?.trim().toLocaleLowerCase() ?? ''
   const terms = query.text.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean)
   const matchesQuery = (record: MemoryRecord): boolean => {
     const manual = record.source.kind === 'owner-ui'
     if ((query.source === 'manual' && !manual) || (query.source === 'conversation' && manual)) return false
-    const tagText = record.tags === undefined || record.tags.length === 0 ? '' : record.tags.join(' ')
-    const content = `${record.text}\n${record.source.detail}\n${record.topic ?? ''}\n${tagText}`.toLocaleLowerCase()
-    return terms.every(term => content.includes(term))
+    if (tierFilter !== 'all' && computeEffectiveTier(record) !== tierFilter) return false
+    if (terms.length === 0) return true
+    const textLower = getNormalizedLower !== undefined ? getNormalizedLower(record) : record.text.toLocaleLowerCase()
+    const hasMeta = record.source.detail.length > 0
+      || (record.topic !== undefined && record.topic.length > 0)
+      || (record.tags !== undefined && record.tags.length > 0)
+    const metaLower = hasMeta
+      ? `${record.source.detail}\n${record.topic ?? ''}\n${record.tags?.join(' ') ?? ''}`.toLocaleLowerCase()
+      : ''
+    return terms.every(term => textLower.includes(term) || (metaLower.length > 0 && metaLower.includes(term)))
   }
   const matchesCategory = (record: { category: MemoryCategory }): boolean =>
     category === 'all' || record.category === category
@@ -284,79 +294,93 @@ function clampPage(page: number, totalItems: number, pageSize: number): { readon
  * @param params - 记忆文档、偏好、目录、近期要点、分页筛选参数及使用统计叠加回调。
  * @returns 已克隆隔离的全局管理总览对象。
  */
-export function buildOwnerOverview(params: {
-  readonly directory: string
+function buildOverviewCore(params: {
+  readonly directory?: string
   readonly memories: MemoryDocument
   readonly preferences: readonly MemoryPreference[]
   readonly recent: readonly RecentNote[]
   readonly embeddingFields: EmbeddingOverviewFields
   readonly overlayUsage: (record: MemoryRecord) => MemoryRecord
+  readonly resolvedView?: MemoryView
   readonly filter: MemoryOwnerFilter
   readonly pendingPage: number
   readonly approvedPage: number
   readonly historyPage: number
   readonly evolutionPage: number
   readonly query: MemoryOwnerQuery
+  readonly rippleAlerts?: readonly CausalRippleAlert[]
+  readonly getEmergentScenes?: ((activeScoped: readonly MemoryRecord[]) => readonly MemorySceneSummary[]) | undefined
+  readonly getNormalizedLower?: ((record: MemoryRecord) => string) | undefined
+  readonly epistemicStatus?: MemoryOverview['epistemicStatus'] | undefined
 }): MemoryOverview {
-  const {
-    directory,
-    memories,
-    preferences: preferenceItems,
-    recent,
-    embeddingFields,
-    overlayUsage,
-    filter,
-    query,
-  } = params
-  validateOverviewParams(
-    filter,
-    [params.pendingPage, params.approvedPage, params.historyPage, params.evolutionPage],
-    query,
-    'owner',
-  )
-  const m = createOverviewMatchers(query)
-  const matches = (scope: MemoryScope | undefined) => filter === 'all' || (scope?.kind ?? 'global') === filter
+  const { memories, preferences: preferenceItems, recent, embeddingFields,
+    overlayUsage, resolvedView, filter, query, rippleAlerts, getEmergentScenes, getNormalizedLower, epistemicStatus } = params
+  const m = createOverviewMatchers(query, getNormalizedLower)
+  const matches = (scope: MemoryScope | undefined): boolean => {
+    const eff = scope ?? { kind: 'global' as const }
+    return (resolvedView === undefined || inScope(eff, resolvedView)) && (filter === 'all' || eff.kind === filter)
+  }
+  const matchesMeta = (row: MemoryProposal): boolean =>
+    m.matchesCategory(row) && m.matchesDomain(row) && m.matchesMastery(row) && m.matchesFilePath(row)
+
   const active = memoryValidity(memories)
-  const pending = memories.drafts.filter(
-    r => matches(r.scope) && m.matchesCategory(r) && m.matchesDomain(r) && m.matchesMastery(r) && m.matchesFilePath(r),
-  )
-  const preferences = new Map(preferenceItems.map(item => [item.factId, item]))
-  const approved = memories.records
-    .filter(
-      r => active(r.id)
-        && matches(r.scope)
-        && m.matchesCategory(r)
-        && m.matchesDomain(r)
-        && m.matchesMastery(r)
-        && m.matchesFilePath(r)
-        && m.matchesQuery(r),
-    )
-    .reverse()
-    .sort((first, second) => preferenceScore(preferences.get(second.factId)) - preferenceScore(preferences.get(first.factId)))
+  const activeScoped = memories.records.filter(row => active(row.id) && matches(row.scope))
+  const emergentScenes = getEmergentScenes !== undefined ? getEmergentScenes(activeScoped) : buildEmergentScenes(activeScoped)
+  const sceneFilter = query.scene?.trim() ?? ''
+  const matchesScene = (row: MemoryRecord): boolean => sceneFilter === '' || sceneFilter === 'all' || matchesMemoryScene(row, sceneFilter, emergentScenes)
+  const pending = memories.drafts.filter(row => matches(row.scope) && matchesMeta(row))
+  const preferences = resolvedView === undefined ? new Map(preferenceItems.map(item => [item.factId, item])) : undefined
+  const approved = activeScoped.filter(row => matchesMeta(row) && matchesScene(row) && m.matchesQuery(row))
+  if (preferences !== undefined) {
+    approved.reverse()
+    if (preferences.size > 0) {
+      approved.sort((a, b) => preferenceScore(preferences.get(b.factId)) - preferenceScore(preferences.get(a.factId)))
+    }
+  } else {
+    approved.sort((a, b) => (b.createdAt > a.createdAt ? 1 : b.createdAt < a.createdAt ? -1 : a.id > b.id ? 1 : a.id < b.id ? -1 : 0))
+  }
   const history = memories.records
-    .filter(
-      r => !active(r.id)
-        && matches(r.scope)
-        && m.matchesCategory(r)
-        && m.matchesDomain(r)
-        && m.matchesMastery(r)
-        && m.matchesFilePath(r)
-        && (m.historyStatus === 'all' || r.status === m.historyStatus)
-        && m.matchesQuery(r),
-    )
+    .filter(row => !active(row.id) && matches(row.scope) && matchesMeta(row)
+      && matchesScene(row)
+      && (m.historyStatus === 'all' || row.status === m.historyStatus) && m.matchesQuery(row))
     .reverse()
-  const undone = new Set(memories.evolutions.flatMap(e => e.undoOf === undefined ? [] : [e.undoOf]))
-  const undoBlocked = buildUndoBlockedPredicate(memories)
-  const evolutions = memories.evolutions.filter((e) => {
-    const records = [...e.before, ...e.guards]
-    if (!records.some(r => matches(r.scope))) return false
-    if (m.category !== 'all' && !records.some(m.matchesCategory)) return false
-    if (m.domain !== 'all' && !records.some(m.matchesDomain)) return false
-    if (m.mastery !== 'all' && !records.some(m.matchesMastery)) return false
-    if (m.filePath !== '' && !records.some(m.matchesFilePath)) return false
+
+  const undone = memories.evolutions.length === 0
+    ? new Set<string>()
+    : new Set(memories.evolutions.flatMap(e => e.undoOf === undefined ? [] : [e.undoOf]))
+  const undoBlocked = buildUndoBlockedPredicate(memories, active)
+  const recordById = resolvedView === undefined || memories.evolutions.length === 0
+    ? undefined
+    : new Map(memories.records.map(row => [row.id, row]))
+  const visibleRow = (row: MemoryRecord | undefined): boolean =>
+    row !== undefined && (resolvedView === undefined || inScope(row.scope, resolvedView))
+
+  const mappedEvolutions = resolvedView === undefined
+    ? memories.evolutions.map(e => ({ ...e, undone: undone.has(e.id), undoBlocked: undoBlocked(e) }))
+    : memories.evolutions
+      .filter(e => e.newIds.length > 0 ? e.newIds.some(id => visibleRow(recordById?.get(id))) : visibleRow(e.before[0]))
+      .map(e => ({
+        ...e,
+        undone: undone.has(e.id),
+        undoBlocked: undoBlocked(e),
+        before: e.before.filter(visibleRow),
+        guards: e.guards.filter(visibleRow),
+        oldIds: e.oldIds.filter(id => visibleRow(recordById?.get(id))),
+        newIds: e.newIds.filter(id => visibleRow(recordById?.get(id))),
+      }))
+      .reverse()
+
+  const evolutions = mappedEvolutions.filter((e) => {
+    const rows = [...e.before, ...e.guards]
+    if (!rows.some(r => matches(r.scope))) return false
+    if (m.category !== 'all' && !rows.some(m.matchesCategory)) return false
+    if (m.domain !== 'all' && !rows.some(m.matchesDomain)) return false
+    if (m.mastery !== 'all' && !rows.some(m.matchesMastery)) return false
+    if (m.filePath !== '' && !rows.some(m.matchesFilePath)) return false
     if (m.terms.length === 0 && query.source === 'all') return true
-    return records.some(m.matchesQuery) || m.terms.every(term => e.summary.toLocaleLowerCase().includes(term))
-  }).map(e => ({ ...e, undone: undone.has(e.id), undoBlocked: undoBlocked(e) })).reverse()
+    return rows.some(m.matchesQuery) || m.terms.every(term => e.summary.toLocaleLowerCase().includes(term))
+  })
+  if (resolvedView === undefined) evolutions.reverse()
 
   const pendingPaging = clampPage(params.pendingPage, pending.length, 8)
   const approvedPaging = clampPage(params.approvedPage, approved.length, 20)
@@ -365,7 +389,7 @@ export function buildOwnerOverview(params: {
   const pageApproved = approved.slice(approvedPaging.page * 20, approvedPaging.page * 20 + 20).map(overlayUsage)
 
   return structuredClone({
-    storageDir: directory,
+    ...pickDefined({ storageDir: params.directory }),
     pending: pending.slice(pendingPaging.page * 8, pendingPaging.page * 8 + 8),
     approved: pageApproved,
     ...embeddingFields,
@@ -386,7 +410,58 @@ export function buildOwnerOverview(params: {
     evolutionPages: evolutionPaging.pages,
     recent: [...recent],
     cautious: memories.cautious,
+    emergentScenes,
+    ...pickDefined({
+      rippleAlerts: rippleAlerts && rippleAlerts.length > 0 ? [...rippleAlerts] : undefined,
+      epistemicStatus,
+    }),
   })
+}
+
+/**
+ * 构建全局所有权视角（ownerOverview）的有界筛选与分页只读快照。
+ * @param params - 存储目录、记忆文档、偏好、近期要点、分页筛选参数及使用统计叠加回调。
+ * @returns 已克隆隔离的全局管理总览对象。
+ */
+export function cachedOverviewBuild(
+  cache: Map<string, MemoryOverview>,
+  key: string,
+  compute: () => MemoryOverview,
+): MemoryOverview {
+  const cached = cache.get(key)
+  if (cached !== undefined) {
+    touchLruMap(cache, key, cached, 24)
+    return structuredClone(cached)
+  }
+  const built = compute()
+  touchLruMap(cache, key, built, 24)
+  return structuredClone(built)
+}
+
+export function buildOwnerOverview(params: {
+  readonly directory: string
+  readonly memories: MemoryDocument
+  readonly preferences: readonly MemoryPreference[]
+  readonly recent: readonly RecentNote[]
+  readonly embeddingFields: EmbeddingOverviewFields
+  readonly overlayUsage: (record: MemoryRecord) => MemoryRecord
+  readonly filter: MemoryOwnerFilter
+  readonly pendingPage: number
+  readonly approvedPage: number
+  readonly historyPage: number
+  readonly evolutionPage: number
+  readonly query: MemoryOwnerQuery
+  readonly rippleAlerts?: readonly CausalRippleAlert[]
+  readonly getEmergentScenes?: ((activeScoped: readonly MemoryRecord[]) => readonly MemorySceneSummary[]) | undefined
+  readonly getNormalizedLower?: ((record: MemoryRecord) => string) | undefined
+}): MemoryOverview {
+  validateOverviewParams(
+    params.filter,
+    [params.pendingPage, params.approvedPage, params.historyPage, params.evolutionPage],
+    params.query,
+    'owner',
+  )
+  return buildOverviewCore(params)
 }
 
 /**
@@ -407,107 +482,12 @@ export function buildSessionOverview(params: {
   readonly historyPage: number
   readonly evolutionPage: number
   readonly query: MemoryOwnerQuery
+  readonly rippleAlerts?: readonly CausalRippleAlert[]
+  readonly getEmergentScenes?: ((activeScoped: readonly MemoryRecord[]) => readonly MemorySceneSummary[]) | undefined
+  readonly getNormalizedLower?: ((record: MemoryRecord) => string) | undefined
+  readonly epistemicStatus?: MemoryOverview['epistemicStatus'] | undefined
 }): MemoryOverview {
-  const {
-    memories,
-    preferences: preferenceItems,
-    recent,
-    embeddingFields,
-    overlayUsage,
-    resolvedView,
-    filter,
-    query,
-  } = params
-  const m = createOverviewMatchers(query)
-  const matchesScope = (scope: MemoryScope | undefined) => {
-    const effectiveScope = scope ?? { kind: 'global' as const }
-    return inScope(effectiveScope, resolvedView) && (filter === 'all' || effectiveScope.kind === filter)
-  }
-  const pending = memories.drafts.filter(
-    row => matchesScope(row.scope) && m.matchesCategory(row) && m.matchesDomain(row) && m.matchesMastery(row) && m.matchesFilePath(row),
-  )
-  const active = memoryValidity(memories)
-  const approved = memories.records
-    .filter(
-      row => active(row.id)
-        && matchesScope(row.scope)
-        && m.matchesCategory(row)
-        && m.matchesDomain(row)
-        && m.matchesMastery(row)
-        && m.matchesFilePath(row)
-        && m.matchesQuery(row),
-    )
-    .sort((first, second) => second.createdAt.localeCompare(first.createdAt) || first.id.localeCompare(second.id))
-  const history = memories.records
-    .filter(
-      row => inScope(row.scope, resolvedView)
-        && !active(row.id)
-        && matchesScope(row.scope)
-        && m.matchesCategory(row)
-        && m.matchesDomain(row)
-        && m.matchesMastery(row)
-        && m.matchesFilePath(row)
-        && (m.historyStatus === 'all' || row.status === m.historyStatus)
-        && m.matchesQuery(row),
-    )
-    .reverse()
-  const recordById = new Map(memories.records.map(row => [row.id, row]))
-  const undone = new Set(memories.evolutions.flatMap(entry => entry.undoOf === undefined ? [] : [entry.undoOf]))
-  const visibleRow = (row: MemoryRecord | undefined) => row !== undefined && inScope(row.scope, resolvedView)
-  const undoBlocked = buildUndoBlockedPredicate(memories)
-  const evolutions = memories.evolutions
-    .filter(entry => entry.newIds.length > 0
-      ? entry.newIds.some(id => visibleRow(recordById.get(id)))
-      : visibleRow(entry.before[0]))
-    .map(entry => ({
-      ...entry,
-      undone: undone.has(entry.id),
-      undoBlocked: undoBlocked(entry),
-      before: entry.before.filter(visibleRow),
-      guards: entry.guards.filter(visibleRow),
-      oldIds: entry.oldIds.filter(id => visibleRow(recordById.get(id))),
-      newIds: entry.newIds.filter(id => visibleRow(recordById.get(id))),
-    }))
-    .reverse()
-    .filter((entry) => {
-      const rows = [...entry.before, ...entry.guards]
-      if (filter !== 'all' && !rows.some(r => matchesScope(r.scope))) return false
-      if (m.category !== 'all' && !rows.some(m.matchesCategory)) return false
-      if (m.domain !== 'all' && !rows.some(m.matchesDomain)) return false
-      if (m.mastery !== 'all' && !rows.some(m.matchesMastery)) return false
-      if (m.filePath !== '' && !rows.some(m.matchesFilePath)) return false
-      if (m.terms.length === 0 && query.source === 'all') return true
-      return rows.some(m.matchesQuery) || m.terms.every(term => entry.summary.toLocaleLowerCase().includes(term))
-    })
-
-  const pendingPaging = clampPage(params.pendingPage, pending.length, 8)
-  const approvedPaging = clampPage(params.approvedPage, approved.length, 20)
-  const historyPaging = clampPage(params.historyPage, history.length, 20)
-  const evolutionPaging = clampPage(params.evolutionPage, evolutions.length, 20)
-  const pageApproved = approved.slice(approvedPaging.page * 20, (approvedPaging.page + 1) * 20).map(overlayUsage)
-
-  return structuredClone({
-    pending: pending.slice(pendingPaging.page * 8, (pendingPaging.page + 1) * 8),
-    approved: pageApproved,
-    preferences: preferenceItems.filter(item => pageApproved.some(record => record.factId === item.factId)),
-    ...embeddingFields,
-    pendingTotal: pending.length,
-    approvedTotal: approved.length,
-    historyTotal: history.length,
-    evolutionTotal: evolutions.length,
-    pendingPage: pendingPaging.page,
-    approvedPage: approvedPaging.page,
-    pendingPages: pendingPaging.pages,
-    approvedPages: approvedPaging.pages,
-    historyPage: historyPaging.page,
-    historyPages: historyPaging.pages,
-    evolutionPage: evolutionPaging.page,
-    evolutionPages: evolutionPaging.pages,
-    history: history.slice(historyPaging.page * 20, (historyPaging.page + 1) * 20).map(overlayUsage),
-    evolutions: evolutions.slice(evolutionPaging.page * 20, (evolutionPaging.page + 1) * 20),
-    recent: [...recent],
-    cautious: memories.cautious,
-  })
+  return buildOverviewCore(params)
 }
 
 /**
@@ -667,6 +647,12 @@ export function rankLexicalAndPprSearch(params: {
     readonly lexicalScore: number
   }[]
   readonly expandWithPpr: (seedWeights: ReadonlyMap<string, number>, visibleSet: ReadonlySet<string>) => ReadonlyMap<string, number>
+  readonly associativeExpand?: ((
+    query: string,
+    seedIds: readonly MemoryId[],
+    visibleIds: ReadonlySet<MemoryId>,
+  ) => readonly { readonly recordId: MemoryId; readonly score: number }[]) | undefined
+  readonly getNormalizedLower?: ((record: MemoryRecord) => { readonly textLower: string; readonly metaLower: string }) | undefined
   readonly now?: number | undefined
 }): MemoryRecord[] {
   const {
@@ -683,6 +669,8 @@ export function rankLexicalAndPprSearch(params: {
     getSearchIds,
     getScoredSearch,
     expandWithPpr,
+    associativeExpand,
+    getNormalizedLower,
     now = Date.now(),
   } = params
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('memory: search limit must be 1–20')
@@ -723,51 +711,31 @@ export function rankLexicalAndPprSearch(params: {
     : undefined
 
   const bm25ScoreById = new Map<MemoryId, number>()
+  const mergeBm25Hit = (id: MemoryId, score: number) => {
+    if (score > (bm25ScoreById.get(id) ?? 0)) bm25ScoreById.set(id, score)
+  }
+  const hasExpanded = expandedQuery !== undefined && expandedQuery !== query
   if (getScoredSearch !== undefined) {
     const scoredSearch = getScoredSearch()
-    const primaryHits = scoredSearch(query)
-    for (const hit of primaryHits) {
-      const scaled = Math.min(3.0, hit.lexicalScore * 0.25)
-      if (scaled > (bm25ScoreById.get(hit.id) ?? 0)) {
-        bm25ScoreById.set(hit.id, scaled)
-      }
-    }
-    if (expandedQuery !== undefined && expandedQuery !== query) {
-      for (const hit of scoredSearch(expandedQuery)) {
-        const scaled = Math.min(2.6, hit.lexicalScore * 0.20)
-        if (scaled > (bm25ScoreById.get(hit.id) ?? 0)) {
-          bm25ScoreById.set(hit.id, scaled)
-        }
-      }
-    }
+    for (const hit of scoredSearch(query)) mergeBm25Hit(hit.id, Math.min(3.0, hit.lexicalScore * 0.25))
+    if (hasExpanded) for (const hit of scoredSearch(expandedQuery)) mergeBm25Hit(hit.id, Math.min(2.6, hit.lexicalScore * 0.20))
   } else {
     const searchIds = getSearchIds()
-    const primaryBm25Ids = searchIds(query)
-    for (let rank = 0; rank < primaryBm25Ids.length; rank += 1) {
-      const id = primaryBm25Ids[rank]
-      if (id !== undefined && !bm25ScoreById.has(id)) {
-        bm25ScoreById.set(id, 1.25 / (rank + 1))
-      }
-    }
-    if (expandedQuery !== undefined && expandedQuery !== query) {
-      const expandedBm25Ids = searchIds(expandedQuery)
-      for (let rank = 0; rank < expandedBm25Ids.length; rank += 1) {
-        const id = expandedBm25Ids[rank]
-        if (id !== undefined) {
-          const prev = bm25ScoreById.get(id) ?? 0
-          const next = 0.85 / (rank + 1)
-          if (next > prev) bm25ScoreById.set(id, next)
-        }
-      }
-    }
+    searchIds(query).forEach((id, rank) => { mergeBm25Hit(id, 1.25 / (rank + 1)) })
+    if (hasExpanded) searchIds(expandedQuery).forEach((id, rank) => { mergeBm25Hit(id, 0.85 / (rank + 1)) })
   }
 
   const scoredRows: { readonly item: MemoryRecord; readonly relevance: number; readonly usageScore: number }[] = []
   const denom = Math.max(1, compiledTerms.length)
   for (const item of effective) {
-    const textLower = item.text.normalize('NFKC').toLocaleLowerCase()
-    const metaRaw = [item.topic ?? '', ...(item.tags ?? []), item.proceduralSkill?.goal ?? ''].filter(Boolean).join(' ')
-    const metaLower = metaRaw.length > 0 ? metaRaw.normalize('NFKC').toLocaleLowerCase() : ''
+    const cachedLower = getNormalizedLower?.(item)
+    const textLower = cachedLower !== undefined ? cachedLower.textLower : item.text.normalize('NFKC').toLocaleLowerCase()
+    const metaLower = cachedLower !== undefined
+      ? cachedLower.metaLower
+      : (() => {
+        const metaRaw = [item.topic ?? '', ...(item.tags ?? []), item.proceduralSkill?.goal ?? ''].filter(Boolean).join(' ')
+        return metaRaw.length > 0 ? metaRaw.normalize('NFKC').toLocaleLowerCase() : ''
+      })()
     let termScore = 0
     for (const compiled of compiledTerms) {
       const { term, isAscii, isExactIdent, boundaryRe } = compiled
@@ -811,20 +779,29 @@ export function rankLexicalAndPprSearch(params: {
   scoredRows.sort(
     (a, b) => (b.relevance + b.usageScore * 0.25) - (a.relevance + a.usageScore * 0.25)
       || b.usageScore - a.usageScore
-      || b.item.createdAt.localeCompare(a.item.createdAt)
-      || a.item.id.localeCompare(b.item.id),
+      || (b.item.createdAt > a.item.createdAt ? 1 : b.item.createdAt < a.item.createdAt ? -1 : 0)
+      || (a.item.id > b.item.id ? 1 : a.item.id < b.item.id ? -1 : 0),
   )
 
   const combined: MemoryRecord[] = scoredRows.slice(0, returnLimit).map(row => row.item)
-  if (combined.length > 0 && combined.length < returnLimit) {
+  if (combined.length === 0 && associativeExpand !== undefined) {
     const effectiveById = new Map(effective.map(item => [item.id, item]))
+    const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
+    const assocHits = associativeExpand(query, [], visibleIds)
+    for (const hit of assocHits) {
+      if (combined.length >= returnLimit) break
+      const rec = effectiveById.get(hit.recordId)
+      if (rec !== undefined) combined.push(rec)
+    }
+  } else if (combined.length > 0 && combined.length < returnLimit) {
+    const effectiveById = new Map(effective.map(item => [item.id, item]))
+    const combinedIds = new Set(combined.map(item => item.id))
+    const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
     const seedWeights = new Map<string, number>()
     for (const [idx, item] of combined.slice(0, 5).entries()) {
       seedWeights.set(item.id, 1 / (idx + 1))
     }
-    const visibleSet = new Set<string>(effective.map(item => item.id))
-    const pprScores = expandWithPpr(seedWeights, visibleSet)
-    const combinedIds = new Set(combined.map(item => item.id))
+    const pprScores = expandWithPpr(seedWeights, visibleIds)
     const expanded = [...pprScores.entries()]
       .filter(([id, score]) => !combinedIds.has(id as MemoryId) && score >= 0.0075)
       .sort((a, b) => b[1] - a[1])
@@ -832,7 +809,13 @@ export function rankLexicalAndPprSearch(params: {
         const item = effectiveById.get(id as MemoryId)
         return item === undefined ? [] : [item]
       })
-    combined.push(...expanded)
+    for (const rec of expanded) {
+      if (combined.length >= returnLimit) break
+      if (!combinedIds.has(rec.id)) {
+        combinedIds.add(rec.id)
+        combined.push(rec)
+      }
+    }
   }
   return combined.slice(0, returnLimit).map(overlayUsage)
 }
@@ -852,13 +835,9 @@ export function fuseCloudAndLexicalRecall(params: {
   // 双变量严格单调融合：f(lex, vec) = max(0.985*lex, 0.984*vec) + 0.015*min(lex, vec)，
   // 既保证任意通道排名提升严格增分（双通道 > 单通道），又保持非云端词法 Rank-0 > 云端 (lex=1, vec=0) > 云端单通道 > 非云端词法 Rank-1。
   const lexScoreMap = new Map<MemoryId, number>()
-  lexicalHitIds.forEach((id, rank) => {
-    lexScoreMap.set(id, 1 / (60 + rank + 1))
-  })
+  lexicalHitIds.forEach((id, rank) => { lexScoreMap.set(id, 1 / (60 + rank + 1)) })
   const vecScoreMap = new Map<MemoryId, number>()
-  pureVectorIds.forEach((rawId, rank) => {
-    vecScoreMap.set(memoryId(rawId), 1 / (60 + rank + 1))
-  })
+  pureVectorIds.forEach((rawId, rank) => { vecScoreMap.set(memoryId(rawId), 1 / (60 + rank + 1)) })
   const rrfScores = new Map<MemoryId, number>()
   const allIds = new Set<MemoryId>([...lexScoreMap.keys(), ...vecScoreMap.keys()])
   for (const id of allIds) {
@@ -902,10 +881,7 @@ export function rankCrossWorkspaceRecords(params: {
   )
   if (foreign.length === 0) return []
   const bm25 = createBM25Index(foreign.map(item => ({
-    id: item.id,
-    content: item.text,
-    boost: item.transferability === 'portable' ? 1.2 : 1.0,
-    tokens: tokensFor(item),
+    id: item.id, content: item.text, boost: item.transferability === 'portable' ? 1.2 : 1.0, tokens: tokensFor(item),
   })))
   const byId = new Map(foreign.map(item => [item.id, item]))
   const out: CrossWorkspaceRecallHit[] = []

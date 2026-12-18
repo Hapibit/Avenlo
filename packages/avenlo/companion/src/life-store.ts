@@ -2,8 +2,19 @@
 import { mkdir, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { readTextStatCached, writeUtf8IfChanged } from './json-io-cache.ts'
+import { readTextStatCached } from './json-io-cache.ts'
 import { withCompanionFileLock } from './storage-locks.ts'
+import {
+  dayEndMs,
+  isCompanionLifeVisible,
+  isCompanionPromiseVisible,
+  isEnoent,
+  isRecord,
+  isTimestampMs,
+  localDay,
+  pickDefined,
+  writeJsonAtomic,
+} from './shared.ts'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { builtinDayPlan, builtinLifeSource, builtinSchedule, calendarDate, defaultLifeSettings, defaultSchedule, initializationDay, nextCalendarDay, normalizeDayPlanItems, periodKey } from './life.ts'
 import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, LifeHistoryTarget, LifeOverview, LifeSettings, PromiseItem, Review } from './life.ts'
@@ -24,8 +35,8 @@ type LifeSource = {
 }
 
 function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('companion life: invalid object')
-  return value as Record<string, unknown>
+  if (!isRecord(value)) throw new Error('companion life: invalid object')
+  return value
 }
 function string(value: unknown): string {
   if (typeof value !== 'string') throw new Error('companion life: invalid string')
@@ -36,9 +47,8 @@ function number(value: unknown): number {
   return value
 }
 function timestamp(value: unknown): number {
-  const result = number(value)
-  if (result < 0 || !Number.isFinite(new Date(result).getTime())) throw new Error('companion life: invalid timestamp')
-  return result
+  if (!isTimestampMs(value)) throw new Error('companion life: invalid timestamp')
+  return value
 }
 function array(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new Error('companion life: invalid array')
@@ -116,69 +126,35 @@ function validSettings(settings: LifeSettings): void {
       throw new Error(`companion life: invalid ${key}`)
     }
   }
-  const autoEnabled: unknown = settings.autoScheduleEnabled
-  if (autoEnabled !== undefined && typeof autoEnabled !== 'boolean') {
-    throw new Error('companion life: invalid autoScheduleEnabled')
+  for (const key of ['autoScheduleEnabled', 'proactiveEnabled', 'proactiveVoiceEnabled'] as const) {
+    const val: unknown = settings[key]
+    if (val !== undefined && typeof val !== 'boolean') throw new Error(`companion life: invalid ${key}`)
   }
   const autoSession: unknown = settings.autoScheduleSessionId
   if (autoSession !== undefined && autoSession !== null) {
     if (
-      typeof autoSession !== 'string'
-      || autoSession.trim().length === 0
-      || autoSession.trim() !== autoSession
-      || Buffer.byteLength(autoSession) > 512
-      || autoSession === 'owner-ui'
-      || autoSession === 'companion-role'
+      typeof autoSession !== 'string' || autoSession.trim().length === 0 || autoSession.trim() !== autoSession
+      || Buffer.byteLength(autoSession) > 512 || autoSession === 'owner-ui' || autoSession === 'companion-role'
     ) {
       throw new Error('companion life: invalid autoScheduleSessionId')
     }
   }
   const teachingStyle: unknown = settings.teachingStyle
   if (
-    teachingStyle !== undefined
-    && teachingStyle !== 'balanced'
-    && teachingStyle !== 'analogy-first'
-    && teachingStyle !== 'hands-on-lab'
-    && teachingStyle !== 'concise-direct'
+    teachingStyle !== undefined && teachingStyle !== 'balanced' && teachingStyle !== 'analogy-first'
+    && teachingStyle !== 'hands-on-lab' && teachingStyle !== 'concise-direct'
   ) {
     throw new Error('companion life: invalid teachingStyle')
   }
-  const proactiveEnabled: unknown = settings.proactiveEnabled
-  if (proactiveEnabled !== undefined && typeof proactiveEnabled !== 'boolean') {
-    throw new Error('companion life: invalid proactiveEnabled')
-  }
-  const proactiveVoiceEnabled: unknown = settings.proactiveVoiceEnabled
-  if (proactiveVoiceEnabled !== undefined && typeof proactiveVoiceEnabled !== 'boolean') {
-    throw new Error('companion life: invalid proactiveVoiceEnabled')
-  }
-  const proactiveVoiceHotkey: unknown = settings.proactiveVoiceHotkey
-  if (
-    proactiveVoiceHotkey !== undefined
-    && (typeof proactiveVoiceHotkey !== 'string'
-      || Array.from(proactiveVoiceHotkey).length > 64
-      || /[\x00-\x1f\x7f]/u.test(proactiveVoiceHotkey))
-  ) {
+  const hotkey: unknown = settings.proactiveVoiceHotkey
+  if (hotkey !== undefined && (typeof hotkey !== 'string' || Array.from(hotkey).length > 64 || /[\x00-\x1f\x7f]/u.test(hotkey))) {
     throw new Error('companion life: invalid proactiveVoiceHotkey')
   }
-  const proactiveDailyMaxTurns: unknown = settings.proactiveDailyMaxTurns
-  if (
-    proactiveDailyMaxTurns !== undefined
-    && (typeof proactiveDailyMaxTurns !== 'number'
-      || !Number.isInteger(proactiveDailyMaxTurns)
-      || proactiveDailyMaxTurns < 0
-      || proactiveDailyMaxTurns > 100)
-  ) {
-    throw new Error('companion life: invalid proactiveDailyMaxTurns')
-  }
-  const proactiveDailyMaxTokens: unknown = settings.proactiveDailyMaxTokens
-  if (
-    proactiveDailyMaxTokens !== undefined
-    && (typeof proactiveDailyMaxTokens !== 'number'
-      || !Number.isInteger(proactiveDailyMaxTokens)
-      || proactiveDailyMaxTokens < 0
-      || proactiveDailyMaxTokens > 500_000)
-  ) {
-    throw new Error('companion life: invalid proactiveDailyMaxTokens')
+  for (const [key, max] of [['proactiveDailyMaxTurns', 100], ['proactiveDailyMaxTokens', 500_000]] as const) {
+    const val: unknown = settings[key]
+    if (val !== undefined && (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > max)) {
+      throw new Error(`companion life: invalid ${key}`)
+    }
   }
 }
 function parseSettings(value: unknown): LifeSettings {
@@ -249,7 +225,9 @@ function parsePromises(value: unknown): PromiseDocument {
 function validateBlocks(value: unknown): HomeSchedule['blocks'] {
   return array(value).map((value) => {
     const block = object(value), start = number(block.start), end = number(block.end), text = string(block.text)
-    if (start < 0 || start >= 24 || end > 24 || end <= start || Array.from(text).length > 200) throw new Error('companion life: invalid schedule block')
+    if (start < 0 || start >= 24 || end > 24 || end <= start || text.trim().length === 0 || Array.from(text).length > 200) {
+      throw new Error('companion life: invalid schedule block')
+    }
     return { ...block, start, end, text }
   })
 }
@@ -260,12 +238,31 @@ function validateSchedule(schedule: HomeSchedule): void {
   validateBlocks(schedule.blocks)
   timestamp(schedule.evolvedAt); timestamp(schedule.updatedAt)
 }
+function parseSourceAndVisibility(raw: Record<string, unknown>): { source?: string; visibility?: 'companion-role' } {
+  return {
+    ...pickDefined({ source: raw.source === undefined ? undefined : string(raw.source) }),
+    ...parseVisibility(raw.visibility),
+  }
+}
+
+function isCrossSourceOverwrite(
+  previous: { readonly source?: string } | undefined,
+  source: LifeSource,
+  label: string,
+  kind: 'schedule' | 'dayplan',
+): boolean {
+  const crossSource = previous !== undefined && !source.human && previous.source !== label
+  if (crossSource && previous.source !== builtinLifeSource && source.approvedOverwrite !== true) {
+    throw new Error(`companion life: ${kind} belongs to another source`)
+  }
+  return crossSource
+}
+
 function parseSchedule(value: unknown): HomeSchedule {
   const raw = object(value), result = {
     ...raw, wakeHour: number(raw.wakeHour), sleepHour: number(raw.sleepHour), blocks: validateBlocks(raw.blocks),
     note: string(raw.note), evolvedAt: timestamp(raw.evolvedAt), updatedAt: timestamp(raw.updatedAt),
-    ...(raw.source === undefined ? {} : { source: string(raw.source) }),
-    ...parseVisibility(raw.visibility),
+    ...parseSourceAndVisibility(raw),
   }
   validateSchedule(result)
   return result
@@ -290,8 +287,7 @@ function parseDayPlan(value: unknown, expectedDate: string): DayPlan {
   return {
     ...raw, date, dayType: string(raw.dayType), hint: string(raw.hint), generatedAt: string(raw.generatedAt),
     changes, title: string(raw.title), mood: string(raw.mood), items,
-    ...(raw.source === undefined ? {} : { source: string(raw.source) }),
-    ...parseVisibility(raw.visibility),
+    ...parseSourceAndVisibility(raw),
   }
 }
 async function read<T>(path: string, parse: (value: unknown) => T): Promise<T | undefined> {
@@ -307,7 +303,7 @@ async function readPlans(directory: string): Promise<Map<string, DayPlan>> {
   let names: string[]
   try { names = await readdir(directory) }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map()
+    if (isEnoent(error)) return new Map()
     throw error
   }
   const plans = new Map<string, DayPlan>()
@@ -332,12 +328,12 @@ async function initializeLife(directory: string, now: number): Promise<void> {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
       await withCompanionFileLock(path, async () => {
         if (await read(path, parse) !== undefined) return
-        await writeUtf8IfChanged(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+        await writeJsonAtomic(path, value)
       })
     }
     await seed(join(directory, 'schedule.json'), parseSchedule, builtinSchedule(now))
     for (const date of [day, tomorrow]) await seed(join(directory, 'dayplan', `${date}.json`), value => parseDayPlan(value, date), builtinDayPlan(date, now))
-    await writeUtf8IfChanged(marker, `${JSON.stringify(defaultLifeSettings(), null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeJsonAtomic(marker, defaultLifeSettings())
   })
 }
 
@@ -362,11 +358,6 @@ export interface LifeSchedulerSnapshot {
   readonly tomorrow: { readonly date: string; readonly source: string | undefined } | null
   hasDiaryForDate(date: string): boolean
   hasReview(kind: 'weekly' | 'monthly', key: string): boolean
-}
-
-function localDayKey(ms: number): string {
-  const date = new Date(ms)
-  return `${String(date.getFullYear()).padStart(4, '0')}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
 /** 由 CompanionStore 持有的原件日记、承诺、作息与逐日日程；无独立服务或后台任务。 */
@@ -453,23 +444,13 @@ export class HomeLifeStore {
   ambientInput(day: string, now: number, sessionId?: string): AmbientLifeInput {
     calendarDate(day)
     const safeNow = Number.isFinite(now) ? now : Date.now()
-    const date = new Date(safeNow)
-    const endOfDayMs = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 23, 59, 59, 999).getTime()
+    const endOfDayMs = dayEndMs(safeNow)
 
     let latestDiaryMoodLabel = ''
     let latestDiaryDate = ''
     let latestCreatedAt = -1
     for (const entry of this.diary.entries) {
-      if (
-        sessionId !== undefined
-        && entry.source !== sessionId
-        && entry.source !== 'owner-ui'
-        && entry.source !== builtinLifeSource
-        && entry.source !== 'companion-role'
-        && entry.visibility !== 'companion-role'
-      ) {
-        continue
-      }
+      if (!isCompanionLifeVisible(entry.source, entry.visibility, sessionId)) continue
       if (entry.date > day) continue
       if (entry.date > latestDiaryDate || (entry.date === latestDiaryDate && entry.createdAt > latestCreatedAt)) {
         latestDiaryDate = entry.date
@@ -482,19 +463,35 @@ export class HomeLifeStore {
       .filter(item =>
         item.status === 'pending'
         && (item.dueAt === 0 || item.dueAt <= endOfDayMs)
-        && (sessionId === undefined || item.source === 'owner-ui' || item.source === sessionId
-          || item.conversation === sessionId || item.conversation === ''))
+        && isCompanionPromiseVisible(item, sessionId))
       .sort((a, b) => (a.dueAt === 0 ? Number.MAX_SAFE_INTEGER : a.dueAt)
         - (b.dueAt === 0 ? Number.MAX_SAFE_INTEGER : b.dueAt) || a.createdAt - b.createdAt)
       .slice(0, 2)
       .map(item => ({
         id: item.id,
         text: item.text.slice(0, 80),
-        targetDate: item.dueAt > 0 ? localDayKey(item.dueAt) : day,
+        targetDate: item.dueAt > 0 ? localDay(item.dueAt) : day,
       }))
 
+    const rawToday = this.plans.get(day) ?? null
+    const todayPlan = rawToday !== null && isCompanionLifeVisible(rawToday.source, rawToday.visibility, sessionId) ? rawToday : null
+    let history: readonly DayPlan[] | undefined
+    if (todayPlan === null && this.plans.size > 0) {
+      const prior: DayPlan[] = []
+      for (const candidate of this.plans.values()) {
+        if (candidate.date < day && isCompanionLifeVisible(candidate.source, candidate.visibility, sessionId)) {
+          prior.push(candidate)
+        }
+      }
+      if (prior.length > 0) {
+        prior.sort((a, b) => b.date.localeCompare(a.date))
+        history = prior.slice(0, 7)
+      }
+    }
+
     return {
-      today: this.plans.get(day) ?? null,
+      today: todayPlan,
+      ...(history === undefined ? {} : { history }),
       schedule: this.schedule,
       latestDiaryMoodLabel,
       duePromises,
@@ -527,7 +524,7 @@ export class HomeLifeStore {
       schedule: {
         wakeHour: this.schedule.wakeHour,
         sleepHour: this.schedule.sleepHour,
-        ...(this.schedule.source === undefined ? {} : { source: this.schedule.source }),
+        ...pickDefined({ source: this.schedule.source }),
         evolvedAt: this.schedule.evolvedAt,
         updatedAt: this.schedule.updatedAt,
       },
@@ -667,7 +664,7 @@ export class HomeLifeStore {
       const result = update(previous)
       if (result.write) {
         signal.throwIfAborted()
-        await writeUtf8IfChanged(path, `${JSON.stringify(result.value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+        await writeJsonAtomic(path, result.value)
       }
       publish(result.value)
     }, { signal })
@@ -713,7 +710,7 @@ export class HomeLifeStore {
             checkGenerationExpected(source, { kind: 'diary', date: command.date, entries: diary.entries.filter(entry => entry.date === command.date) })
             const entry: DiaryEntry = {
               id: `d-${randomUUID()}`, date: command.date, text, moodLabel, source: label, createdAt: Date.now(),
-              ...(isSharedRoleGeneration(source) ? { visibility: 'companion-role' as const } : {}),
+              ...pickDefined({ visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined }),
             }
             return { value: { ...diary, entries: [...diary.entries, entry] }, write: true }
           }, (value) => { this.diary = value }, signal)
@@ -731,9 +728,11 @@ export class HomeLifeStore {
             if (!source.human && current.source !== label) throw new Error('companion life: diary belongs to another source')
             if (current.text !== expectedText
               || (command.expectedDate === undefined ? command.date !== current.date : command.expectedDate !== current.date)
-              || (command.expectedMoodLabel === undefined ? moodLabel !== undefined && moodLabel !== current.moodLabel : command.expectedMoodLabel !== current.moodLabel)) throw new Error('companion life: diary changed since editing began')
+              || (command.expectedMoodLabel === undefined
+                ? moodLabel !== undefined && current.moodLabel !== '' && moodLabel !== current.moodLabel
+                : command.expectedMoodLabel !== current.moodLabel)) throw new Error('companion life: diary changed since editing began')
             const entries = diary.entries.map(entry => entry.id !== id ? entry : {
-              ...entry, date: command.date, text, ...(moodLabel === undefined ? {} : { moodLabel }),
+              ...entry, date: command.date, text, ...pickDefined({ moodLabel }),
             })
             return { value: { ...diary, entries }, write: true }
           }, (value) => { this.diary = value }, signal)
@@ -751,10 +750,10 @@ export class HomeLifeStore {
             const base = crossSource ? undefined : old
             const count = diary.entries.filter(entry =>
               (source.human || entry.source === label) && periodKey(command.period, entry.date) === key).length
-            const meta = { ...(base?.meta ?? {}), count, source: label, ...(source.turn === undefined ? {} : { turn: source.turn }) }
+            const meta = { ...(base?.meta ?? {}), count, source: label, ...pickDefined({ turn: source.turn }) }
             const review: Review = {
               ...(base ?? {}), kind: command.period, key, text, createdAt: Date.now(), meta,
-              ...(isSharedRoleGeneration(source) ? { visibility: 'companion-role' as const } : {}),
+              ...pickDefined({ visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined }),
             }
             if (!isSharedRoleGeneration(source)) delete review.visibility
             return { value: { ...diary, reviews: { ...diary.reviews, [index]: review } }, write: true }
@@ -798,7 +797,7 @@ export class HomeLifeStore {
             wakeHour: command.wakeHour,
             sleepHour: command.sleepHour,
             note,
-            ...(blocks === undefined ? {} : { blocks }),
+            ...pickDefined({ blocks }),
           }
           validateSchedule(candidate)
           await this.change(join(this.directory, 'schedule.json'), parseSchedule, (previous) => {
@@ -807,14 +806,17 @@ export class HomeLifeStore {
               && (!source.human || !isDeepStrictEqual(command.expectedBlocks, (previous ?? defaultSchedule()).blocks))) {
               throw new Error('companion life: schedule blocks changed since editing began')
             }
-            const crossSource = previous !== undefined && !source.human && previous.source !== label
-            if (crossSource && previous.source !== builtinLifeSource && source.approvedOverwrite !== true) throw new Error('companion life: schedule belongs to another source')
+            const crossSource = isCrossSourceOverwrite(previous, source, label, 'schedule')
             const base = crossSource ? { ...defaultSchedule(), blocks: [] } : (previous ?? defaultSchedule())
             const now = Date.now()
             const next: HomeSchedule = {
               ...base, wakeHour: command.wakeHour, sleepHour: command.sleepHour, note,
-              ...(blocks === undefined ? {} : { blocks }), ...(!source.human ? { evolvedAt: now } : {}), updatedAt: now, source: label,
-              ...(isSharedRoleGeneration(source) ? { visibility: 'companion-role' as const } : {}),
+              ...pickDefined({
+                blocks,
+                evolvedAt: source.human ? undefined : now,
+                visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined,
+              }),
+              updatedAt: now, source: label,
             }
             if (!isSharedRoleGeneration(source)) delete next.visibility
             validateSchedule(next)
@@ -832,13 +834,14 @@ export class HomeLifeStore {
           await this.change(path, value => parseDayPlan(value, command.date), (previous) => {
             checkGenerationExpected(source, { kind: 'dayplan', date: command.date, value: previous ?? null })
             if (source.human && !isDeepStrictEqual(structuredClone(previous ?? null), command.expected ?? null)) throw new Error('companion life: dayplan changed since editing began')
-            const crossSource = previous !== undefined && !source.human && previous.source !== label
-            if (crossSource && previous.source !== builtinLifeSource && source.approvedOverwrite !== true) throw new Error('companion life: dayplan belongs to another source')
+            const crossSource = isCrossSourceOverwrite(previous, source, label, 'dayplan')
             const base = crossSource ? { date: command.date, dayType: '', hint: '', changes: [] } : (previous ?? { date: command.date, dayType: '', hint: '', changes: [] })
             const next: DayPlan = {
               ...base, date: command.date, generatedAt: new Date(Date.now()).toISOString(), title, mood, items, source: label,
-              ...(dayType === undefined ? {} : { dayType }), ...(hint === undefined ? {} : { hint }),
-              ...(isSharedRoleGeneration(source) ? { visibility: 'companion-role' as const } : {}),
+              ...pickDefined({
+                dayType, hint,
+                visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined,
+              }),
             }
             if (!isSharedRoleGeneration(source)) delete next.visibility
             return { value: next, write: true }

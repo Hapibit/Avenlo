@@ -1,4 +1,5 @@
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import { getOptionalMethod } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ComposerVoiceControls } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -16,12 +17,22 @@ import {
   type SingleUtteranceRecorder,
   type SingleUtteranceRecorderOptions,
 } from './ptt-recorder.js'
-import { LiveVoiceOwner, type LiveClientSession, type LiveVoiceStopFence, type LiveVoiceActivity } from './session.js'
+import {
+  startStreamingAsrSession,
+  StreamingAsrError,
+  type StreamingAsrOptions,
+  type StreamingAsrSession,
+} from './streaming-asr.js'
+import { LiveVoiceOwner, type CallLaunchIntent, type LiveClientSession, type LiveVoiceStopFence, type LiveVoiceActivity } from './session.js'
 
 export {
   startSingleUtteranceRecorder,
+  startStreamingAsrSession,
+  StreamingAsrError,
   type SingleUtteranceRecorder,
   type SingleUtteranceRecorderOptions,
+  type StreamingAsrOptions,
+  type StreamingAsrSession,
 }
 
 const NS = 'liveVoice'
@@ -36,13 +47,37 @@ interface ActiveRootClient {
 const activeRootClients = new WeakMap<object, ActiveRootClient>()
 
 function resolveRootKey(ctx: ClientContext): object {
-  const candidate = (ctx as { readonly root?: unknown }).root
+  const candidate: unknown = Reflect.get(ctx, 'root')
   return typeof candidate === 'object' && candidate !== null ? candidate : ctx
 }
 
 function isFiberDisposed(ctx: ClientContext): boolean {
-  const fiber = (ctx as { readonly fiber?: { readonly uid?: unknown } }).fiber
-  return fiber !== undefined && fiber.uid === null
+  const fiber: unknown = Reflect.get(ctx, 'fiber')
+  return typeof fiber === 'object' && fiber !== null && Reflect.get(fiber, 'uid') === null
+}
+
+function logClientVoiceLifecycle(ctx: ClientContext | undefined, scope: string, error: unknown): void {
+  const logger: unknown = ctx === undefined ? undefined : Reflect.get(ctx, 'logger')
+  const debug = getOptionalMethod(logger, 'debug')
+  if (debug !== undefined) {
+    Reflect.apply(debug, logger, ['[avenlo-voice] %s: %s', scope, error])
+    return
+  }
+  console.debug(`[avenlo-voice] ${scope}:`, error)
+}
+
+function runDisposerSafely(
+  ctx: ClientContext | undefined,
+  label: string,
+  factory: () => unknown,
+): () => void {
+  try {
+    const disposer = factory()
+    return typeof disposer === 'function' ? (disposer as () => void) : () => {}
+  } catch (error) {
+    logClientVoiceLifecycle(ctx, label, error)
+    return () => {}
+  }
 }
 
 function safeEffect(
@@ -50,75 +85,46 @@ function safeEffect(
   factory: () => void | (() => void),
   label: string,
 ): void {
-  if (typeof ctx.effect !== 'function') return
+  const effect = getOptionalMethod(ctx, 'effect')
+  if (effect === undefined) return
   try {
-    ctx.effect(() => {
-      try {
-        const disposer = factory()
-        return typeof disposer === 'function' ? disposer : () => {}
-      } catch {
-        return () => {}
-      }
-    }, label)
-  } catch {
+    Reflect.apply(effect, ctx, [() => runDisposerSafely(ctx, `effect callback failed (${label})`, factory), label])
+  } catch (error) {
     // Isolate effect attachment failures during degraded host teardown/boot.
+    logClientVoiceLifecycle(ctx, `effect attachment skipped (${label})`, error)
   }
 }
 
 function safeProvide(ctx: ClientContext, key: 'avenloVoice' | 'composerVoiceControls', value: unknown): void {
-  if (typeof ctx.provide !== 'function') return
+  const provide = getOptionalMethod(ctx, 'provide')
+  if (provide === undefined) return
   try {
-    if (typeof ctx.get === 'function' && ctx.get(key) !== undefined) return
-    ctx.provide(key, value)
-  } catch {
+    const get = getOptionalMethod(ctx, 'get')
+    if (get !== undefined && Reflect.apply(get, ctx, [key]) !== undefined) return
+    Reflect.apply(provide, ctx, [key, value])
+  } catch (error) {
     // Ignore duplicate or raced service registration during fast reload.
+    logClientVoiceLifecycle(ctx, `service provide skipped (${key})`, error)
   }
 }
 
-interface OptionalLocaleContract {
-  register(ns: string, dict: { readonly zh: Record<string, string>; readonly en: Record<string, string> }): () => void
-  bind?(ns: string): (key: LiveVoiceKey) => string
-}
-
-function hasLocaleContract(ctx: ClientContext): ctx is ClientContext & { readonly locale: OptionalLocaleContract } {
-  const candidate = (ctx as { readonly locale?: unknown }).locale
-  return typeof candidate === 'object'
-    && candidate !== null
-    && 'register' in candidate
-    && typeof candidate.register === 'function'
-}
-
-interface OptionalSlotRegistry {
-  inject(name: string, applySlot: () => () => void): unknown
-  register(spec: unknown, component: unknown): () => void
-}
-
-function hasSlotRegistry(ctx: ClientContext): ctx is ClientContext & { readonly slots: OptionalSlotRegistry } {
-  const candidate = (ctx as { readonly slots?: unknown }).slots
-  return typeof candidate === 'object'
-    && candidate !== null
-    && 'inject' in candidate
-    && typeof candidate.inject === 'function'
-    && 'register' in candidate
-    && typeof candidate.register === 'function'
-}
-
 function safeSlotInject(
-  slots: OptionalSlotRegistry,
-  slotName: string,
-  registerCell: () => () => void,
+  slots: object,
+  injectSlot: (...args: readonly unknown[]) => unknown,
+  registerSlot: (...args: readonly unknown[]) => unknown,
+  spec: Record<string, unknown>,
+  component: unknown,
+  ctx?: ClientContext,
 ): void {
+  const slotName = typeof spec.name === 'string' ? spec.name : ''
   try {
-    slots.inject(slotName, () => {
-      try {
-        const disposer = registerCell()
-        return typeof disposer === 'function' ? disposer : () => {}
-      } catch {
-        return () => {}
-      }
-    })
-  } catch {
+    Reflect.apply(injectSlot, slots, [
+      slotName,
+      () => runDisposerSafely(ctx, `slot cell register failed (${slotName})`, () => Reflect.apply(registerSlot, slots, [spec, component])),
+    ])
+  } catch (error) {
     // Isolate missing or duplicate slot registrations so client boot never enters FAILED.
+    logClientVoiceLifecycle(ctx, `slot inject skipped (${slotName})`, error)
   }
 }
 
@@ -138,12 +144,16 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export interface LiveVoiceControl {
   /** 取得（或创建）指定 Session 的唯一语音客户端会话。 */
   sessionOf(sessionId: string): LiveClientSession
+  /** Close and release a controller-owned call after remote confirmation. */
+  closeSkydiveCall?(sessionId: string): Promise<void>
   /** 返回当前处于非 idle 通话状态的首个 Session 身份。 */
   activeSessionId?(): string | undefined
-  /** 按住说话（PTT）：按住开麦/零拨号热重入，松手延迟 200ms commit 并静音待命 3 分钟。 */
-  setPushToTalk?(active: boolean, sessionId?: string): Promise<boolean | void>
+  /** 按住说话（PTT）：按住开麦/零拨号热重入，松手延迟 100ms commit 并静音待命 3 分钟。 */
+  setPushToTalk?(active: boolean, sessionId?: string, intent?: CallLaunchIntent): Promise<boolean | void>
   /** 启动一次本地 16 kHz PCM16 单句录音，用于桌宠轻量语音回复。 */
   recordUtterance?(options?: SingleUtteranceRecorderOptions): Promise<SingleUtteranceRecorder>
+  /** 启动一次全链路流式 ASR 识别会话（实时推流 PCM16 + 边说边出字 + 松手即出最终稿）。 */
+  startStreamingAsr?(options?: StreamingAsrOptions): Promise<StreamingAsrSession>
   /** 同步 `<5ms` 紧急秒停：立即清空播放队列、闭麦、重置本地 AudioContext 并异步确认远端挂断。 */
   panicStopLocal?(sessionId?: string): void
   /** 所有 Session 共用的停止确认门槛。 */
@@ -152,39 +162,6 @@ export interface LiveVoiceControl {
   readonly activity: LiveVoiceActivity
   /** 同步提供快照并订阅后续变化。 */
   subscribeActivity(listener: (activity: LiveVoiceActivity) => void): () => void
-}
-
-interface LiveCommandUiContract {
-  decorate(decoration: {
-    readonly name: string
-    available(session: { readonly sessionId: string }): boolean
-    readonly ui: {
-      readonly kind: 'action'
-      run(session: { readonly sessionId: string }): void | Promise<void>
-    }
-  }): () => void
-}
-
-interface DynamicCommandUiInjector {
-  inject(deps: readonly string[], callback: (scope: ClientContext) => void): unknown
-}
-
-interface OptionalCommandUiLookup {
-  get(name: string): unknown
-}
-
-function isLiveCommandUiContract(value: unknown): value is LiveCommandUiContract {
-  return typeof value === 'object'
-    && value !== null
-    && 'decorate' in value
-    && typeof value.decorate === 'function'
-}
-
-function isDynamicCommandUiInjector(value: unknown): value is DynamicCommandUiInjector {
-  return typeof value === 'object'
-    && value !== null
-    && 'inject' in value
-    && typeof value.inject === 'function'
 }
 
 export function apply(ctx: ClientContext): void {
@@ -204,23 +181,32 @@ export function apply(ctx: ClientContext): void {
     }
     try {
       owner.dispose()
-    } catch {
+    } catch (error) {
       // Best-effort voice session cleanup on teardown.
+      logClientVoiceLifecycle(ctx, 'owner dispose cleanup failed', error)
     }
   }, 'avenlo-voice: activity cleanup')
 
-  if (hasLocaleContract(ctx)) {
-    const locale = ctx.locale
-    safeEffect(ctx, () => locale.register(NS, { zh, en }), 'avenlo-voice: dictionaries')
+  const locale: unknown = Reflect.get(ctx, 'locale')
+  const registerLocale = getOptionalMethod(locale, 'register')
+  if (registerLocale !== undefined) {
+    safeEffect(
+      ctx,
+      () => runDisposerSafely(ctx, 'locale register failed', () => Reflect.apply(registerLocale, locale, [NS, { zh, en }])),
+      'avenlo-voice: dictionaries',
+    )
   }
 
   const translateLabel = (key: LiveVoiceKey): string => {
     try {
-      if (hasLocaleContract(ctx) && typeof ctx.locale.bind === 'function') {
-        return ctx.locale.bind(NS)(key)
+      const bindLocale = getOptionalMethod(locale, 'bind')
+      if (bindLocale !== undefined) {
+        const bound = Reflect.apply(bindLocale, locale, [NS])
+        if (typeof bound === 'function') return String(Reflect.apply(bound, locale, [key]))
       }
-    } catch {
+    } catch (error) {
       // Fall back to the static translation key when locale binding is unavailable.
+      logClientVoiceLifecycle(ctx, `locale translate fallback (${key})`, error)
     }
     return key
   }
@@ -228,11 +214,13 @@ export function apply(ctx: ClientContext): void {
   const sessionOf = (sessionId: string): LiveClientSession => owner.sessionOf(sessionId)
   // 产品入口（桌宠通话）复用同一实例；Session 绑定与切换页面无关。
   safeProvide(ctx, 'avenloVoice', owner)
-  const activeCalls = () => [...owner.values()].filter(session => session.snapshot.phase !== 'idle')
+  const isChatCall = (session?: LiveClientSession): session is LiveClientSession =>
+    session?.callOwner === 'chat' && session.snapshot.phase !== 'idle'
+  const activeCalls = () => [...owner.values()].filter(isChatCall)
   const composerVoiceControls: ComposerVoiceControls = {
     isActive(sessionId) {
       const session = owner.get(sessionId)
-      return session !== undefined && session.snapshot.phase !== 'idle'
+      return isChatCall(session)
     },
     subscribe(listener) {
       let active = activeCalls()
@@ -245,7 +233,7 @@ export function apply(ctx: ClientContext): void {
     },
     hangUp(sessionId) {
       const session = owner.get(sessionId)
-      if (session !== undefined && session.snapshot.phase !== 'idle') return session.stop()
+      if (isChatCall(session)) return session.stop()
     },
   }
   safeProvide(ctx, 'composerVoiceControls', composerVoiceControls)
@@ -266,84 +254,81 @@ export function apply(ctx: ClientContext): void {
         const selectedId = currentSessionId(owner, ctx)
         const preferred = selectedId !== undefined ? owner.get(selectedId) : undefined
         const calls = activeCalls()
-        const live = preferred !== undefined && preferred.snapshot.phase !== 'idle'
+        const live = isChatCall(preferred)
           ? preferred
           : calls.length === 1 ? calls[0] : undefined
         if (live) {
           event.preventDefault()
           void live.stop()
-        } else if (preferred?.snapshot.error) {
+        } else if (preferred?.callOwner === 'chat' && preferred.snapshot.error) {
           event.preventDefault()
           preferred.dismissError()
         }
-      } catch {
+      } catch (error) {
         // Guard keyboard shortcuts against unexpected DOM or state errors.
+        logClientVoiceLifecycle(ctx, 'keyboard shortcut handler failed', error)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('keydown', onKey) }
   }, 'avenlo-voice: keys')
 
-  if (hasSlotRegistry(ctx)) {
-    const slots = ctx.slots
-    safeSlotInject(slots, 'settings.section', () => slots.register({
-      name: 'settings.section',
-      id: 'avenlo-voice',
-      order: 35,
-      label: () => translateLabel('settings.page.nav'),
-      locale: NS,
-    }, LiveVoiceSettings))
-
-    // Avenlo: mount voice mic button beside send in conversation.input.right (aligned with prototype).
-    safeSlotInject(slots, 'conversation.input.right', () => slots.register({
-      name: 'conversation.input.right',
-      id: 'live',
-      order: 30,
-      label: () => translateLabel('chip'),
-      locale: NS,
-      inject: () => ({ liveOf: sessionOf }),
-    }, LiveChip))
-
-    safeSlotInject(slots, 'conversation.chat.commandview', () => slots.register({
-      name: 'conversation.chat.commandview',
-      key: LIVE_SAY_COMMAND,
-      locale: NS,
-    }, LiveSay))
-
-    safeSlotInject(slots, 'conversation.chat.commandview', () => slots.register({
-      name: 'conversation.chat.commandview',
-      key: LIVE_HEAR_COMMAND,
-      locale: NS,
-    }, LiveHear))
+  const slots: unknown = Reflect.get(ctx, 'slots')
+  const injectSlot = getOptionalMethod(slots, 'inject')
+  const registerSlot = getOptionalMethod(slots, 'register')
+  if (typeof slots === 'object' && slots !== null && injectSlot !== undefined && registerSlot !== undefined) {
+    const slotEntries: readonly (readonly [Record<string, unknown>, unknown])[] = [
+      [{
+        name: 'settings.section',
+        id: 'avenlo-voice',
+        order: 35,
+        label: () => translateLabel('settings.page.nav'),
+        locale: NS,
+      }, LiveVoiceSettings],
+      // The call glyph and live orb share the same fixed composer slot.
+      [{
+        name: 'conversation.input.right',
+        id: 'live',
+        order: 30,
+        label: () => translateLabel('chip'),
+        locale: NS,
+        inject: () => ({ liveOf: sessionOf }),
+      }, LiveChip],
+      [{ name: 'conversation.chat.commandview', key: LIVE_SAY_COMMAND, locale: NS }, LiveSay],
+      [{ name: 'conversation.chat.commandview', key: LIVE_HEAR_COMMAND, locale: NS }, LiveHear],
+    ]
+    for (const [spec, component] of slotEntries) {
+      safeSlotInject(slots, injectSlot, registerSlot, spec, component, ctx)
+    }
   }
 
   // Bare `/live` (menu pick, bare Enter, or Cmd/Ctrl+K palette) directly toggles the active voice call;
   // argued `/live 帮助` / `/live help` still routes to the Host help handler.
-  if (isDynamicCommandUiInjector(ctx)) {
+  const injectDynamic = getOptionalMethod(ctx, 'inject')
+  if (injectDynamic !== undefined) {
     try {
-      ctx.inject(['commandUi'], (scope: ClientContext) => {
+      Reflect.apply(injectDynamic, ctx, [['commandUi'], (scope: ClientContext) => {
         if (disposed || isFiberDisposed(scope)) return
-        const lookup: OptionalCommandUiLookup = scope
-        const commandUi = lookup.get('commandUi')
-        if (!isLiveCommandUiContract(commandUi)) return
-        safeEffect(scope, () => {
-          try {
-            const disposer = commandUi.decorate({
-              name: 'live',
-              available: session => session.sessionId.length > 0,
-              ui: {
-                kind: 'action',
-                run: (session) => { void sessionOf(session.sessionId).toggle() },
-              },
-            })
-            return typeof disposer === 'function' ? disposer : () => {}
-          } catch {
-            return () => {}
-          }
-        }, 'avenlo-voice: /live decoration')
-      })
-    } catch {
+        const getService = getOptionalMethod(scope, 'get')
+        const commandUi = getService === undefined ? undefined : Reflect.apply(getService, scope, ['commandUi'])
+        const decorate = getOptionalMethod(commandUi, 'decorate')
+        if (decorate === undefined) return
+        safeEffect(scope, () => runDisposerSafely(
+          scope,
+          'commandUi live decorate failed',
+          () => Reflect.apply(decorate, commandUi, [{
+            name: 'live',
+            available: (session: { readonly sessionId: string }) => session.sessionId.length > 0,
+            ui: {
+              kind: 'action',
+              run: (session: { readonly sessionId: string }) => { void sessionOf(session.sessionId).toggle() },
+            },
+          }]),
+        ), 'avenlo-voice: /live decoration')
+      }])
+    } catch (error) {
       // Ignore optional commandUi injection failures if host runtime is shutting down.
+      logClientVoiceLifecycle(ctx, 'commandUi injection skipped', error)
     }
   }
 }
@@ -363,15 +348,17 @@ export function currentSessionId(owner: LiveVoiceOwner, ctx?: ClientContext): st
       const main = Object.values(byId).find(row => (row.retainedBy.mainView ?? 0) > 0)?.id
       if (main) return String(main)
     }
-  } catch {
+  } catch (error) {
     // Ignore transient sessions snapshot errors and fall back to URL / DOM.
+    logClientVoiceLifecycle(ctx, 'currentSessionId snapshot lookup fallback', error)
   }
   if (typeof window !== 'undefined' && typeof window.location.pathname === 'string') {
     const match = window.location.pathname.match(/\/sessions\/([^/]+)/)
     if (match?.[1]) {
       try {
         return decodeURIComponent(match[1])
-      } catch {
+      } catch (error) {
+        logClientVoiceLifecycle(ctx, 'decodeURIComponent session path fallback', error)
         return match[1]
       }
     }

@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-avenlo-knowledge",
-  "description": "Avenlo workspace knowledge base with built-in native node:sqlite FTS5/vector indexing, immutable originals, and optional Codfish/remote RAGFlow backends.",
+  "description": "Avenlo workspace knowledge base with built-in native node:sqlite FTS5/vector indexing, immutable originals, and optional remote RAGFlow backend.",
   "icon": "./icon.svg",
   "version": "0.2.1-rc.5",
   "type": "module",
@@ -10,7 +10,6 @@
     ".": { "types": "./lib/types/index.d.ts", "default": "./lib/index.js" },
     "./ragflow": { "types": "./lib/types/ragflow.d.ts", "default": "./lib/ragflow.js" },
     "./raglite": { "types": "./lib/types/raglite.d.ts", "default": "./lib/raglite.js" },
-    "./codfish": { "types": "./lib/types/codfish.d.ts", "default": "./lib/codfish.js" },
     "./types": { "types": "./lib/types/types.d.ts", "default": "./lib/types/types.js" },
     "./typert": { "types": "./lib/typert.host.d.ts", "default": "./lib/typert.host.js" },
     "./remote": { "types": "./lib/typert.remote-client.d.ts", "default": "./lib/typert.remote-client.js" },
@@ -28,7 +27,6 @@
     "cordis.raglite.patch.yml",
     "lib/ragflow.js",
     "lib/raglite.js",
-    "lib/codfish.js",
     "lib/index-worker.js",
     "assets/local-pdf-ocr.mjs",
     "THIRD_PARTY_NOTICES.md",

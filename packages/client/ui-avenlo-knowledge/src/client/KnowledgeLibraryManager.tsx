@@ -1,11 +1,10 @@
 /** Independent named library shelf & multi-library workspace binding controls for RAGLite settings. */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
 import type { KnowledgeLibrarySummary, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
-import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, SelectMenu, isImeComposing, type SelectMenuOption } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import css from './KnowledgeSettingsPage.module.css'
-import { KnowledgeSelectMenu, type KnowledgeSelectOption } from './KnowledgeSelectMenu.tsx'
 import { formatKnowledgeError, type NS } from './locales.ts'
 import type { KnowledgeLibraryActions } from './remote.ts'
 
@@ -67,6 +66,7 @@ export function KnowledgeLibraryManager({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [retryCount, setRetryCount] = useState(0)
+  const [managing, setManaging] = useState(false)
   const [newName, setNewName] = useState('')
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
@@ -254,14 +254,14 @@ export function KnowledgeLibraryManager({
     name === 'default-workspace' ? t('libraryDefaultName') : name
 
   const attachedIds = new Set(binding?.attachedLibraryIds ?? [])
-  const defaultSelectOptions: readonly KnowledgeSelectOption[] = (binding?.attachedLibraryIds ?? [])
+  const defaultSelectOptions: readonly SelectMenuOption[] = (binding?.attachedLibraryIds ?? [])
     .map((id) => {
       const lib = catalog.find(item => item.id === id)
       return lib === undefined ? null : { value: lib.id, label: displayLibraryName(lib.name) }
     })
-    .filter((item): item is KnowledgeSelectOption => item !== null)
+    .filter((item): item is SelectMenuOption => item !== null)
 
-  const manageOptions: readonly KnowledgeSelectOption[] = catalog.map(lib => ({
+  const manageOptions: readonly SelectMenuOption[] = catalog.map(lib => ({
     value: lib.id,
     label: displayLibraryName(lib.name),
   }))
@@ -299,7 +299,7 @@ export function KnowledgeLibraryManager({
             <p className={css.hint}>{t('libraryNoneAttached')}</p>
           )}
           {defaultSelectOptions.length > 0 && (
-            <KnowledgeSelectMenu
+            <SelectMenu
               id="knowledge-default-library-select"
               label={t('libraryDefaultUploadLabel')}
               value={binding?.defaultLibraryId ?? defaultSelectOptions[0]?.value ?? ''}
@@ -314,13 +314,6 @@ export function KnowledgeLibraryManager({
 
       {showShelf && (
         <div className={css.libraryBlock}>
-          <div className={css.cardHeader}>
-            <div className={css.cardTitleGroup}>
-              <h3>{t('librariesShelfTitle')}</h3>
-              <p className={css.hint}>{t('libraryGlobalHint')}</p>
-            </div>
-          </div>
-
           {catalog.length === 0 && !loading && (
             <p className={css.hint}>{t('libraryEmptyShelf')}</p>
           )}
@@ -328,7 +321,7 @@ export function KnowledgeLibraryManager({
           {manageOptions.length > 0 && (
             <div className={css.libraryControlRow}>
               <div className={css.librarySelectCol}>
-                <KnowledgeSelectMenu
+                <SelectMenu
                   id="knowledge-manage-library-select"
                   label={t('libraryManageSelect')}
                   value={inspected?.id ?? ''}
@@ -341,6 +334,25 @@ export function KnowledgeLibraryManager({
                   }}
                 />
               </div>
+              <Button
+                variant="outline"
+                size="sm"
+                aria-expanded={managing}
+                aria-controls="knowledge-library-management"
+                disabled={busy}
+                onClick={() => {
+                  setRenamingId(null)
+                  setConfirmDeleteId(null)
+                  setManaging(current => !current)
+                }}
+              >
+                {t('librariesShelfTitle')}
+              </Button>
+            </div>
+          )}
+          <p className={css.hint}>{t('libraryGlobalHint')}</p>
+          <div id="knowledge-library-management" hidden={!managing && manageOptions.length > 0}>
+            <div className={css.management}>
               {inspected !== null && renamingId !== inspected.id && (
                 <div className={css.libraryInlineActions}>
                   <Button variant="outline" size="sm" disabled={busy} onClick={() => {
@@ -352,9 +364,9 @@ export function KnowledgeLibraryManager({
                   </Button>
                   {confirmDeleteId !== inspected.id && (
                     <Button
-                      variant="ghost"
+                      variant="outline"
                       size="sm"
-                      className={css.deleteLibrary}
+                      className={css.dangerButton}
                       disabled={busy}
                       onClick={() => { setConfirmDeleteId(inspected.id) }}
                     >
@@ -363,98 +375,97 @@ export function KnowledgeLibraryManager({
                   )}
                 </div>
               )}
-            </div>
-          )}
+              {inspected !== null && renamingId === inspected.id && (
+                <div className={css.inlineCreateRow}>
+                  <input
+                    type="text"
+                    className={css.textInput}
+                    maxLength={80}
+                    autoFocus
+                    aria-label={t('libraryRenameAriaLabel')}
+                    disabled={busy}
+                    value={renameText}
+                    onChange={(event) => { setRenameText(event.currentTarget.value) }}
+                    onKeyDown={(event) => {
+                      if (isImeComposing(event)) return
+                      if (event.key === 'Enter' && !busy && renameText.trim() !== '') {
+                        event.preventDefault()
+                        handleRenameSubmit(inspected.id)
+                      } else if (event.key === 'Escape') {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        setRenamingId(null)
+                      }
+                    }}
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || renameText.trim() === ''}
+                    onClick={() => { handleRenameSubmit(inspected.id) }}
+                  >
+                    {t('libraryRenameSave')}
+                  </Button>
+                  <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setRenamingId(null) }}>
+                    {t('libraryRenameCancel')}
+                  </Button>
+                </div>
+              )}
 
-          {inspected !== null && renamingId === inspected.id && (
-            <div className={css.inlineCreateRow}>
-              <input
-                type="text"
-                className={css.textInput}
-                maxLength={80}
-                autoFocus
-                aria-label={t('libraryRenameAriaLabel')}
-                disabled={busy}
-                value={renameText}
-                onChange={(event) => { setRenameText(event.currentTarget.value) }}
-                onKeyDown={(event) => {
-                  if (isImeComposing(event)) return
-                  if (event.key === 'Enter' && !busy && renameText.trim() !== '') {
-                    event.preventDefault()
-                    handleRenameSubmit(inspected.id)
-                  } else if (event.key === 'Escape') {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    setRenamingId(null)
-                  }
-                }}
-              />
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={busy || renameText.trim() === ''}
-                onClick={() => { handleRenameSubmit(inspected.id) }}
-              >
-                {t('libraryRenameSave')}
-              </Button>
-              <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setRenamingId(null) }}>
-                {t('libraryRenameCancel')}
-              </Button>
-            </div>
-          )}
+              {inspected !== null && confirmDeleteId === inspected.id && (
+                <div className={css.confirmPrompt}>
+                  <p className={css.hint}>{t('libraryDeletePrompt', { name: inspected.name })}</p>
+                  <div className={css.actions}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className={css.dangerButton}
+                      disabled={busy}
+                      onClick={() => { handleDeleteConfirm(inspected.id) }}
+                    >
+                      {t('fileRemoveConfirm')}
+                    </Button>
+                    <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setConfirmDeleteId(null) }}>
+                      {t('libraryRenameCancel')}
+                    </Button>
+                  </div>
+                </div>
+              )}
 
-          {inspected !== null && confirmDeleteId === inspected.id && (
-            <div className={css.confirmPrompt}>
-              <p className={css.hint}>{t('libraryDeletePrompt', { name: inspected.name })}</p>
-              <div className={css.actions}>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className={css.dangerButton}
-                  disabled={busy}
-                  onClick={() => { handleDeleteConfirm(inspected.id) }}
-                >
-                  {t('fileRemoveConfirm')}
-                </Button>
-                <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setConfirmDeleteId(null) }}>
-                  {t('libraryRenameCancel')}
-                </Button>
+              <div className={css.createStrip}>
+                <div className={css.inlineCreateRow}>
+                  <input
+                    type="text"
+                    className={css.textInput}
+                    maxLength={80}
+                    disabled={busy}
+                    placeholder={t('libraryNewPlaceholder')}
+                    aria-label={t('libraryNewPlaceholder')}
+                    value={newName}
+                    onChange={(event) => { setNewName(event.currentTarget.value) }}
+                    onKeyDown={(event) => {
+                      if (isImeComposing(event)) return
+                      if (event.key === 'Enter' && !busy && newName.trim() !== '') {
+                        event.preventDefault()
+                        handleCreate()
+                      } else if (event.key === 'Escape') {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        setNewName('')
+                      }
+                    }}
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || newName.trim() === ''}
+                    title={!busy && newName.trim() === '' ? t('libraryCreateDisabledHint') : undefined}
+                    onClick={handleCreate}
+                  >
+                    {t('libraryCreateButton')}
+                  </Button>
+                </div>
               </div>
-            </div>
-          )}
-
-          <div className={css.createStrip}>
-            <div className={css.inlineCreateRow}>
-              <input
-                type="text"
-                className={css.textInput}
-                maxLength={80}
-                disabled={busy}
-                placeholder={t('libraryNewPlaceholder')}
-                aria-label={t('libraryNewPlaceholder')}
-                value={newName}
-                onChange={(event) => { setNewName(event.currentTarget.value) }}
-                onKeyDown={(event) => {
-                  if (isImeComposing(event)) return
-                  if (event.key === 'Enter' && !busy && newName.trim() !== '') {
-                    event.preventDefault()
-                    handleCreate()
-                  } else if (event.key === 'Escape') {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    setNewName('')
-                  }
-                }}
-              />
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={busy || newName.trim() === ''}
-                title={!busy && newName.trim() === '' ? t('libraryCreateDisabledHint') : undefined}
-                onClick={handleCreate}
-              >
-                {t('libraryCreateButton')}
-              </Button>
             </div>
           </div>
         </div>

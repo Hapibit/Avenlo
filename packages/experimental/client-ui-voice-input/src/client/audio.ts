@@ -1,4 +1,11 @@
-/** Browser-owned microphone capture and native Web Audio resampling. */
+/** Browser-owned microphone capture, live streaming PCM16 tap, and native Web Audio resampling. */
+import {
+  ComposerStreamingChannel,
+  type ComposerStreamingOptions,
+  type ComposerStreamingStopResult,
+} from './streaming.ts'
+
+export type { ComposerStreamingOptions, ComposerStreamingStopResult }
 
 /** Capture failure whose message is localized by the caller. */
 export class RecordingError extends Error {
@@ -42,7 +49,9 @@ export class Recording {
   private stream: MediaStream | undefined
   private recorder: MediaRecorder | undefined
   private context: AudioContext | undefined
+  private sourceNode: MediaStreamAudioSourceNode | undefined
   private analyser: AnalyserNode | undefined
+  private streaming: ComposerStreamingChannel | undefined
   private samples = new Float32Array(256)
   private chunks: Blob[] = []
   private readonly lifetime = new AbortController()
@@ -75,7 +84,8 @@ export class Recording {
       this.context = new AudioContext()
       this.analyser = this.context.createAnalyser()
       this.analyser.fftSize = this.samples.length
-      this.context.createMediaStreamSource(stream).connect(this.analyser)
+      this.sourceNode = this.context.createMediaStreamSource(stream)
+      this.sourceNode.connect(this.analyser)
       for (const track of stream.getTracks()) track.addEventListener('ended', () => {
         this.interrupted(onError)
       }, { signal: this.lifetime.signal })
@@ -87,7 +97,7 @@ export class Recording {
    * @param onError - receives failures during capture, before asynchronous resource release finishes.
    * @returns after capture starts; a cancelled permission grant immediately releases its tracks.
    */
-  async start(onError?: (error: RecordingError) => void): Promise<void> {
+  async start(onError?: (error: RecordingError) => void, streaming?: ComposerStreamingOptions): Promise<void> {
     if (typeof MediaRecorder === 'undefined') throw new RecordingError('unavailable')
     await this.preview(onError)
     if (this.lifetime.signal.aborted) throw new RecordingError('cancelled')
@@ -96,12 +106,51 @@ export class Recording {
       this.recorder.ondataavailable = (event) => { if (!this.lifetime.signal.aborted && event.data.size > 0) this.chunks.push(event.data) }
       this.recorder.onerror = () => { this.interrupted(onError) }
       this.recorder.start()
+      if (this.context && this.sourceNode) {
+        this.streaming = ComposerStreamingChannel.tryCreate(this.context, this.sourceNode, streaming)
+      }
     } catch (error) { await this.dispose(); throw error }
+  }
+
+  /** Whether a real-time Host streaming ASR WebSocket is actively streaming this recording. */
+  isStreaming(): boolean {
+    return this.streaming?.isReady() === true
+  }
+
+  /**
+   * Finalize an active streaming ASR capture without WAV encoding or batch upload.
+   * Returns `{ mode: 'fallback' }` if streaming is unavailable so the caller can use {@link stop}.
+   */
+  async stopStreaming(): Promise<ComposerStreamingStopResult> {
+    const channel = this.streaming
+    if (!channel?.isReady()) {
+      channel?.close()
+      this.streaming = undefined
+      return { mode: 'fallback' }
+    }
+    let result: ComposerStreamingStopResult = { mode: 'fallback' }
+    try {
+      result = await channel.finish(() => {})
+    } catch (error) {
+      await this.dispose()
+      throw error
+    } finally {
+      if (this.streaming === channel) this.streaming = undefined
+      if (result.mode === 'fallback') {
+        channel.close()
+      }
+    }
+    if (result.mode === 'streamed') {
+      await this.dispose()
+    }
+    return result
   }
 
   private interrupted(onError: ((error: RecordingError) => void) | undefined): void {
     if (this.lifetime.signal.aborted) return
-    void this.dispose().catch(() => undefined)
+    void this.dispose().catch((error: unknown) => {
+      console.warn('Speech recording disposal failed after interruption', error)
+    })
     try { onError?.(new RecordingError('interrupted')) } catch (error) {
       console.error('Speech recording error handler failed', error)
     }
@@ -175,9 +224,13 @@ export class Recording {
 
   private async release(): Promise<void> {
     this.lifetime.abort(new RecordingError('cancelled'))
+    this.streaming?.close()
+    this.streaming = undefined
     if (this.recorder?.state === 'recording') this.recorder.stop()
     this.stream?.getTracks().forEach((track) => { track.stop() })
     this.stream = undefined
+    try { this.sourceNode?.disconnect() } catch { /* node already disconnected */ }
+    this.sourceNode = undefined
     const context = this.context
     this.context = undefined
     this.analyser = undefined

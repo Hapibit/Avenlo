@@ -37,7 +37,15 @@ export function isLiveFailureKind(value: string): value is LiveFailureKind {
 /** Session-owned ASR+TTS is the default for an unconfigured installation. */
 export const DEFAULT_LIVE_TRANSPORT = 'asr-tts'
 
+/** Per-call intent. Screen sharing is opt-in and only applies to Skydive. */
+export interface VoiceCallIntent {
+  readonly skydive?: true
+  readonly shareScreen?: boolean
+}
+
 const CONNECTION_CODES = [
+  'CALL_BUSY',
+  'SKYDIVE_REALTIME_REQUIRED',
   'API_KEY_REQUIRED',
   'API_KEY_INVALID',
   'WORKSPACE_ID_REQUIRED',

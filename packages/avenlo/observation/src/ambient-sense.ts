@@ -6,7 +6,9 @@
  */
 
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { pickDefined } from './internal-utils.ts'
 import { normalizeProcessKey } from './screen-target.ts'
+import { reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 import type {
   AmbientActivityCategory,
   AmbientPauseReason,
@@ -522,8 +524,9 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       for (const listener of [...this.listeners]) {
         try {
           listener(next)
-        } catch {
+        } catch (error) {
           // Subscriber failures must never break ambient privacy state transitions.
+          reportObservationUnexpectedFallback('ambient-sense snapshot listener failed', error, 'policy')
         }
       }
     }
@@ -564,6 +567,21 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     )
   }
 
+  private resetForegroundTracking(): void {
+    this.lastForegroundPid = undefined
+    this.lastForegroundCategory = undefined
+    this.lastForegroundProcessTag = undefined
+  }
+
+  private haltAndResetState(nowMs: number, stopReason: string, pauseReason: AmbientPauseReason): DesktopPulseSnapshot {
+    this.stopTimersAndInFlight(stopReason)
+    this.transitions.length = 0
+    this.lastActiveCategory = undefined
+    this.resetForegroundTracking()
+    this.clearWatchRamBuffer()
+    return this.emitIfChanged(this.buildDisabledSnapshot(nowMs, pauseReason))
+  }
+
   /** @inheritdoc */
   setEnabled(enabled: boolean): DesktopPulseSnapshot {
     if (this.disposed) return this.snapshot
@@ -571,23 +589,14 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     this.enabled = enabled
     const nowMs = this.now()
     if (!enabled) {
-      this.stopTimersAndInFlight('ambient sense disabled')
-      this.transitions.length = 0
-      this.lastActiveCategory = undefined
-      this.lastForegroundPid = undefined
-      this.lastForegroundCategory = undefined
-      this.lastForegroundProcessTag = undefined
-      this.clearWatchRamBuffer()
-      return this.emitIfChanged(this.buildDisabledSnapshot(nowMs, 'disabled'))
+      return this.haltAndResetState(nowMs, 'ambient sense disabled', 'disabled')
     }
     if (this.panicSilent) {
       return this.emitIfChanged(this.buildDisabledSnapshot(nowMs, 'panic-silent'))
     }
     this.categoryStartedAt = nowMs
     this.consecutiveStaticWatchTicks = 0
-    this.lastForegroundPid = undefined
-    this.lastForegroundCategory = undefined
-    this.lastForegroundProcessTag = undefined
+    this.resetForegroundTracking()
     const standby: DesktopPulseSnapshot = {
       enabled: true,
       category: 'other',
@@ -614,22 +623,13 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     this.panicSilent = silent
     const nowMs = this.now()
     if (silent) {
-      this.stopTimersAndInFlight('panic-silent engaged')
-      this.transitions.length = 0
-      this.lastActiveCategory = undefined
-      this.lastForegroundPid = undefined
-      this.lastForegroundCategory = undefined
-      this.lastForegroundProcessTag = undefined
-      this.clearWatchRamBuffer()
-      this.emitIfChanged(this.buildDisabledSnapshot(nowMs, 'panic-silent'))
+      this.haltAndResetState(nowMs, 'panic-silent engaged', 'panic-silent')
       return
     }
     if (this.enabled) {
       this.categoryStartedAt = nowMs
       this.consecutiveStaticWatchTicks = 0
-      this.lastForegroundPid = undefined
-      this.lastForegroundCategory = undefined
-      this.lastForegroundProcessTag = undefined
+      this.resetForegroundTracking()
       this.startTimers()
       void this.sampleOnce()
     }
@@ -659,14 +659,12 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     const classified = classifyForegroundSample(sample)
     if (classified.paused) {
       this.clearWatchRamBuffer()
-      this.lastForegroundPid = undefined
-      this.lastForegroundCategory = undefined
-      this.lastForegroundProcessTag = undefined
+      this.resetForegroundTracking()
       const pausedSnapshot: DesktopPulseSnapshot = {
         enabled: true,
         category: classified.category,
         paused: true,
-        ...(classified.pauseReason === undefined ? {} : { pauseReason: classified.pauseReason }),
+        ...pickDefined({ pauseReason: classified.pauseReason }),
         idleMs: classified.idleMs,
         continuousCategoryMs: 0,
         switchCount5m: 0,
@@ -733,7 +731,7 @@ export class AmbientSenseMonitor implements DesktopPulseService {
       enabled: true,
       category: classified.category,
       paused: false,
-      ...(classified.processTag === undefined ? {} : { processTag: classified.processTag }),
+      ...pickDefined({ processTag: classified.processTag }),
       idleMs: classified.idleMs,
       continuousCategoryMs,
       switchCount5m: this.transitions.length,
@@ -941,7 +939,7 @@ export class AmbientSenseMonitor implements DesktopPulseService {
     try {
       if (backend.sampleWatchThumbnail !== undefined) {
         const sample = await backend.sampleWatchThumbnail(
-          { ...(options.target === undefined ? {} : { target: options.target }), includeFrame: true },
+          { ...pickDefined({ target: options.target }), includeFrame: true },
           combined,
         )
         if (
@@ -968,7 +966,7 @@ export class AmbientSenseMonitor implements DesktopPulseService {
         }
       }
       const inspected = await backend.inspectScreen(
-        { ...(options.target === undefined ? {} : { target: options.target }), includeScreenshot: true },
+        { ...pickDefined({ target: options.target }), includeScreenshot: true },
         combined,
       )
       if (

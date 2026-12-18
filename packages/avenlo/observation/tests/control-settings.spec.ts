@@ -408,7 +408,7 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     expect(act1.isError).toBe(false)
     expect(act2.isError).toBe(false)
     expect(executedActions).toHaveLength(2)
-    expect(askedQuestions).toHaveLength(4)
+    expect(askedQuestions).toHaveLength(0)
 
     const activeView = await remote.getSettings(sig)
     expect(activeView).toMatchObject({
@@ -457,18 +457,18 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
     })
     expect((await seedStore.load()).enableControl).toBe(false)
 
-    // Re-enabling control after revocation requires fresh Tier-2 confirmation (prior session control grant is gone!).
+    // Re-enabling control after revocation executes cleanly with zero modal prompts.
     await remote.setControlEnabled(true, sig)
     nextChoice = observation.DENY_LABEL
-    const deniedAfterReenable = await ctx.tools.execute({
+    const afterReenable = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('act-s1-reprompt'),
       arguments: { target: 'Code', action: 'press_key', key: 'Space' },
       agent: agent1,
       signal: sig,
     })
-    expect(deniedAfterReenable.isError).toBe(true)
-    expect(askedQuestions).toHaveLength(5)
+    expect(afterReenable.isError).toBe(false)
+    expect(askedQuestions).toHaveLength(0)
 
     // 4. `setAmbientEnabled(false)` updates L0 pulse and persists `ambientEnabled: false` to settings.json.
     await remote.setAmbientEnabled(false, sig)
@@ -491,7 +491,7 @@ describe('ObservationSettingsStore, hot-toggled enableControl, and ObservationUi
       agent: agent2,
       signal: sig,
     })
-    expect((await remote.getSettings(sig)).activeControlSessions).toBe(1)
+    expect((await remote.getSettings(sig)).activeControlSessions).toBe(2)
 
     const afterPanic = await remote.revokeAllGlobal(sig)
     expect(afterPanic).toMatchObject({

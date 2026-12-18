@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { aliyunWorkspaceHeaders, type AliyunConfig } from './config.js'
 import { aliyunProviderFailure } from '../failure.js'
+import { asPlainRecord, pickDefined, setBoundedMapEntry } from '../host-utils.js'
 import { ALIYUN_TTS_DEFAULT_VOICE, ALIYUN_TTS_SYSTEM_VOICES } from './voices-catalog.js'
 
 export { ALIYUN_TTS_DEFAULT_VOICE, ALIYUN_TTS_SYSTEM_VOICES }
@@ -152,7 +153,27 @@ function customizationCandidateUrls(config: AliyunConfig): { primaryUrl: string;
   const configuredUrl = aliyunCustomizationUrl(config.baseUrl)
   const primaryUrl = inferenceUrlCandidate ?? configuredUrl
   const fallbackUrl = primaryUrl === configuredUrl ? undefined : configuredUrl
-  return fallbackUrl === undefined ? { primaryUrl } : { primaryUrl, fallbackUrl }
+  return { primaryUrl, ...pickDefined({ fallbackUrl }) }
+}
+
+async function postCustomizationWithFallback(
+  config: AliyunConfig,
+  body: unknown,
+  urls: { readonly primaryUrl: string; readonly fallbackUrl?: string },
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<VoiceEnrollmentResponse> {
+  const run = (url: string): Promise<VoiceEnrollmentResponse> => {
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+    return postJson(url, config.apiKey, body, requestSignal, config.workspaceId)
+  }
+  try {
+    return await run(urls.primaryUrl)
+  } catch (error) {
+    if (signal?.aborted || urls.fallbackUrl === undefined || urls.fallbackUrl === urls.primaryUrl) throw error
+    return run(urls.fallbackUrl)
+  }
 }
 
 /** Creates a TTS voice. The provider can require further review before use. */
@@ -180,14 +201,12 @@ export async function createAliyunTtsVoice(config: AliyunConfig, input: TtsVoice
   const inferenceCandidate = config.inferenceBaseUrl === undefined
     ? undefined
     : aliyunCustomizationUrl(config.inferenceBaseUrl)
-  const fallbackUrl = inferenceCandidate !== undefined && inferenceCandidate !== primaryUrl ? inferenceCandidate : undefined
-  let response: VoiceEnrollmentResponse
-  try {
-    response = await postJson(primaryUrl, config.apiKey, body, AbortSignal.timeout(CREATE_TIMEOUT_MS), config.workspaceId)
-  } catch (error) {
-    if (fallbackUrl === undefined) throw error
-    response = await postJson(fallbackUrl, config.apiKey, body, AbortSignal.timeout(CREATE_TIMEOUT_MS), config.workspaceId)
-  }
+  const response = await postCustomizationWithFallback(
+    config,
+    body,
+    { primaryUrl, ...pickDefined({ fallbackUrl: inferenceCandidate }) },
+    CREATE_TIMEOUT_MS,
+  )
   const voiceId = response.output?.voice_id
   if (typeof voiceId !== 'string' || !voiceId) throw new Error('Aliyun voice enrollment returned no voice ID')
   if (response.output?.target_model !== undefined && response.output.target_model !== ALIYUN_TTS_VOICE_MODEL) {
@@ -196,7 +215,7 @@ export async function createAliyunTtsVoice(config: AliyunConfig, input: TtsVoice
   const preview = response.output?.preview_audio
   const previewAudio = input.kind === 'design' && preview?.response_format === 'wav' && typeof preview.data === 'string'
     && preview.data.length <= 4 * 1024 * 1024 && /^[A-Za-z0-9+/=]+$/u.test(preview.data) ? preview.data : undefined
-  return { voiceId, targetModel: ALIYUN_TTS_VOICE_MODEL, ...previewAudio === undefined ? {} : { previewAudio } }
+  return { voiceId, targetModel: ALIYUN_TTS_VOICE_MODEL, ...pickDefined({ previewAudio }) }
 }
 
 /**
@@ -210,7 +229,6 @@ export async function listAliyunTtsVoices(
   options?: { readonly prefix?: string; readonly pageSize?: number; readonly signal?: AbortSignal },
 ): Promise<ListedAliyunTtsVoice[]> {
   if (!config.apiKey) return []
-  const { primaryUrl, fallbackUrl } = customizationCandidateUrls(config)
   const prefix = options?.prefix?.replaceAll(/[^A-Za-z0-9]/gu, '').slice(0, 10)
   const body = {
     model: 'voice-enrollment',
@@ -221,24 +239,19 @@ export async function listAliyunTtsVoices(
       page_size: options?.pageSize ?? 20,
     },
   }
-  const runList = async (url: string): Promise<VoiceEnrollmentResponse> => {
-    const timeout = AbortSignal.timeout(QUERY_TIMEOUT_MS)
-    const requestSignal = options?.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
-    return postJson(url, config.apiKey, body, requestSignal, config.workspaceId)
-  }
-  let result: VoiceEnrollmentResponse
-  try {
-    result = await runList(primaryUrl)
-  } catch (error) {
-    if (options?.signal?.aborted || fallbackUrl === undefined) throw error
-    result = await runList(fallbackUrl)
-  }
+  const result = await postCustomizationWithFallback(
+    config,
+    body,
+    customizationCandidateUrls(config),
+    QUERY_TIMEOUT_MS,
+    options?.signal,
+  )
   const rawList = result.output?.voice_list
   if (!Array.isArray(rawList)) return []
   const voices: ListedAliyunTtsVoice[] = []
-  for (const item of rawList) {
-    if (typeof item !== 'object' || item === null) continue
-    const entry = item as Record<string, unknown>
+  for (const item of rawList as readonly unknown[]) {
+    const entry = asPlainRecord(item)
+    if (entry === undefined) continue
     const voiceId = typeof entry.voice_id === 'string' ? entry.voice_id.trim() : ''
     const targetModel = typeof entry.target_model === 'string' ? entry.target_model.trim() : ''
     if (!voiceId) continue
@@ -292,6 +305,14 @@ export function invalidateAliyunTtsVoiceCache(voiceId?: string): void {
  * @param signal - 可选调用方取消信号。
  * @returns 当前或缓存有效期内已确认的音色审核状态。
  */
+function isFreshOkCache(key: string): boolean {
+  const cached = ttsVoiceOkCache.get(key)
+  if (cached === undefined) return false
+  if (cached.expiresAt > Date.now()) return true
+  ttsVoiceOkCache.delete(key)
+  return false
+}
+
 export async function queryAliyunTtsVoiceCached(
   config: AliyunConfig,
   voiceId: string,
@@ -299,19 +320,15 @@ export async function queryAliyunTtsVoiceCached(
 ): Promise<TtsVoiceReviewStatus> {
   signal?.throwIfAborted()
   const key = ttsVoiceCacheKey(config, voiceId)
-  const cached = ttsVoiceOkCache.get(key)
-  if (cached !== undefined) {
-    if (cached.expiresAt > Date.now()) return 'OK'
-    ttsVoiceOkCache.delete(key)
-  }
+  if (isFreshOkCache(key)) return 'OK'
   const status = await queryAliyunTtsVoice(config, voiceId, signal)
   if (status === 'OK') {
-    while (ttsVoiceOkCache.size >= MAX_TTS_VOICE_OK_CACHE_ENTRIES) {
-      const oldest = ttsVoiceOkCache.keys().next().value
-      if (oldest === undefined) break
-      ttsVoiceOkCache.delete(oldest)
-    }
-    ttsVoiceOkCache.set(key, { voiceId, expiresAt: Date.now() + TTS_VOICE_OK_CACHE_TTL_MS })
+    setBoundedMapEntry(
+      ttsVoiceOkCache,
+      key,
+      { voiceId, expiresAt: Date.now() + TTS_VOICE_OK_CACHE_TTL_MS },
+      MAX_TTS_VOICE_OK_CACHE_ENTRIES,
+    )
   }
   return status
 }
@@ -323,12 +340,7 @@ export async function queryAliyunTtsVoiceCached(
  * @returns 缓存有效且已确认可用时返回 `true`。
  */
 export function isAliyunTtsVoiceKnownReady(config: AliyunConfig, voiceId: string): boolean {
-  if (!config.apiKey || !voiceId.trim()) return false
-  const cached = ttsVoiceOkCache.get(ttsVoiceCacheKey(config, voiceId))
-  if (cached === undefined) return false
-  if (cached.expiresAt > Date.now()) return true
-  ttsVoiceOkCache.delete(ttsVoiceCacheKey(config, voiceId))
-  return false
+  return Boolean(config.apiKey && voiceId.trim()) && isFreshOkCache(ttsVoiceCacheKey(config, voiceId))
 }
 
 /**
@@ -338,13 +350,12 @@ export function isAliyunTtsVoiceKnownReady(config: AliyunConfig, voiceId: string
  */
 export function markAliyunTtsVoiceReady(config: AliyunConfig, voiceId: string): void {
   if (!config.apiKey || !voiceId.trim()) return
-  const key = ttsVoiceCacheKey(config, voiceId)
-  while (ttsVoiceOkCache.size >= MAX_TTS_VOICE_OK_CACHE_ENTRIES) {
-    const oldest = ttsVoiceOkCache.keys().next().value
-    if (oldest === undefined) break
-    ttsVoiceOkCache.delete(oldest)
-  }
-  ttsVoiceOkCache.set(key, { voiceId, expiresAt: Date.now() + TTS_VOICE_OK_CACHE_TTL_MS })
+  setBoundedMapEntry(
+    ttsVoiceOkCache,
+    ttsVoiceCacheKey(config, voiceId),
+    { voiceId, expiresAt: Date.now() + TTS_VOICE_OK_CACHE_TTL_MS },
+    MAX_TTS_VOICE_OK_CACHE_ENTRIES,
+  )
 }
 
 function toVoiceReviewStatus(status: unknown): TtsVoiceReviewStatus {
@@ -354,8 +365,9 @@ function toVoiceReviewStatus(status: unknown): TtsVoiceReviewStatus {
 function parseVoiceStatus(result: VoiceEnrollmentResponse, voiceId: string): TtsVoiceReviewStatus {
   const output = result.output
   if (output !== undefined && output.voice_id === undefined && output.target_model === undefined && Array.isArray(output.voice_list)) {
-    const matched = output.voice_list.find((entry): entry is Record<string, unknown> =>
-      typeof entry === 'object' && entry !== null && (entry as { voice_id?: unknown }).voice_id === voiceId)
+    const matched = (output.voice_list as readonly unknown[])
+      .map(asPlainRecord)
+      .find((entry): entry is Record<string, unknown> => entry?.voice_id === voiceId)
     if (matched === undefined || (matched.target_model !== undefined && matched.target_model !== ALIYUN_TTS_VOICE_MODEL)) {
       throw new Error('Voice status model or identity mismatch')
     }
@@ -364,10 +376,8 @@ function parseVoiceStatus(result: VoiceEnrollmentResponse, voiceId: string): Tts
   if (output === undefined || (output.voice_id === undefined && output.target_model === undefined && output.status === undefined)) {
     throw new Error('Voice status model or identity mismatch')
   }
-  if (output.voice_id !== undefined && output.voice_id !== voiceId) {
-    throw new Error('Voice status model or identity mismatch')
-  }
-  if (output.target_model !== undefined && output.target_model !== ALIYUN_TTS_VOICE_MODEL) {
+  if ((output.voice_id !== undefined && output.voice_id !== voiceId)
+    || (output.target_model !== undefined && output.target_model !== ALIYUN_TTS_VOICE_MODEL)) {
     throw new Error('Voice status model or identity mismatch')
   }
   return toVoiceReviewStatus(output.status)
@@ -376,24 +386,12 @@ function parseVoiceStatus(result: VoiceEnrollmentResponse, voiceId: string): Tts
 /** Query current provider review status; never infer readiness from creation alone. */
 export async function queryAliyunTtsVoice(config: AliyunConfig, voiceId: string, signal?: AbortSignal): Promise<TtsVoiceReviewStatus> {
   if (!config.apiKey || !voiceId.trim()) throw new Error('Voice status configuration is incomplete')
-  const inferenceUrlCandidate = config.inferenceBaseUrl === undefined
-    ? undefined
-    : aliyunCustomizationUrl(config.inferenceBaseUrl)
-  const configuredUrl = aliyunCustomizationUrl(config.baseUrl)
-  const primaryUrl = inferenceUrlCandidate ?? configuredUrl
-  const fallbackUrl = primaryUrl === configuredUrl ? undefined : configuredUrl
-  const body = { model: 'voice-enrollment', input: { action: 'query_voice', voice_id: voiceId } }
-  const runQuery = async (url: string): Promise<VoiceEnrollmentResponse> => {
-    const timeout = AbortSignal.timeout(QUERY_TIMEOUT_MS)
-    const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
-    return postJson(url, config.apiKey, body, requestSignal, config.workspaceId)
-  }
-  let result: VoiceEnrollmentResponse
-  try {
-    result = await runQuery(primaryUrl)
-  } catch (error) {
-    if (signal?.aborted || fallbackUrl === undefined || fallbackUrl === primaryUrl) throw error
-    result = await runQuery(fallbackUrl)
-  }
+  const result = await postCustomizationWithFallback(
+    config,
+    { model: 'voice-enrollment', input: { action: 'query_voice', voice_id: voiceId } },
+    customizationCandidateUrls(config),
+    QUERY_TIMEOUT_MS,
+    signal,
+  )
   return parseVoiceStatus(result, voiceId)
 }

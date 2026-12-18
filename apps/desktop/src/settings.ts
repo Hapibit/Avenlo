@@ -45,8 +45,9 @@ export function readDesktopSettings(userData: string): DesktopSettings {
   } catch (error) {
     try {
       console.warn(`desktop settings: ${path}: using defaults because settings could not be loaded`, error)
-    } catch (_logError) {
+    } catch (logError: unknown) {
       // Diagnostic output is best effort; startup continues with defaults when console output is unavailable.
+      if (logError instanceof ReferenceError || logError instanceof SyntaxError) throw logError
     }
     return defaults
   }

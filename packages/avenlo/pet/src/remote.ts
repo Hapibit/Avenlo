@@ -12,6 +12,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   asRecord as record,
   buildEphemeralChatSystemPrompt,
+  debugPetOptionalError,
   generateFallbackEphemeralChat,
   isAbortFailure,
   readCompanionAmbient,
@@ -28,14 +29,22 @@ import { executePetRichInput } from './remote-rich-input.ts'
 import { buildWhisperContextJson, fallbackStillEligible, generateFallbackStreamWhisper } from './remote-whisper.ts'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { normalizeOrganizeUserRules } from './file-organizer-rules.ts'
+import {
+  buildFileOrganizePreview,
+  previewOrganizeItems,
+  resolveOrganizeRequestArgs,
+  runOrganizerSanitized,
+  type OrganizeRequestArgsInput,
+} from './organizer-preview.ts'
 import { PetFileOrganizer } from './file-organizer.ts'
 import type { ProactiveEngine } from './proactive-engine.ts'
 import { buildUnifiedProspectiveIntents } from './prospective-intents.ts'
+import { finiteNumber, isRecord, localDayKey, lruSet, nonEmptyTrimmed, pickDefined } from './shared.ts'
 import type { PetStore } from './store.ts'
 import type { TodoStore } from './todo-store.ts'
 import type { TodoReminderLeases } from './todo-reminder-lease.ts'
 import type {
-  NormalizedOrganizeUserRules, TodoRecord, TodoPatch, ReminderLease, ReminderVersion,
+  NormalizedOrganizeUserRules, TodoRecord, TodoPatch, ReminderLease, ReminderVersion, FileOrganizePreviewPlan,
   PetOrganizeBatchResult, PetOrganizePreviewItem, PetOrganizeUserRules, PetOrganizedEntry,
 } from './types.ts'
 import { PET_OWNER_SESSION, extractPetChatReplyText } from './store.ts'
@@ -56,60 +65,44 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-function isReminderSpeechService(value: unknown): value is {
+type ReminderSpeechService = {
   synthesize(text: string, signal: AbortSignal): Promise<Buffer>
   synthesizeStream?(text: string, signal: AbortSignal): AsyncIterable<Buffer>
-} {
-  return typeof value === 'object' && value !== null && 'synthesize' in value && typeof value.synthesize === 'function'
 }
-
-type PetCompanionInteractionKind =
-  | 'sleep'
-  | 'wake'
-  | 'feed'
-  | 'drink'
-  | 'petting'
-  | 'poke'
-  | 'tickle'
-  | 'soothe'
-  | 'tail-slap'
-  | 'sulking'
-
+type PetCompanionInteractionKind = 'sleep' | 'wake' | 'feed' | 'drink' | 'petting' | 'poke' | 'tickle' | 'soothe' | 'tail-slap' | 'sulking'
 type PetLocalStoreInteractionKind = 'sleep' | 'wake' | 'feed' | 'drink' | 'petting' | 'poke' | 'tickle' | 'soothe'
-
-function toLocalStoreInteractionKind(kind: PetCompanionInteractionKind): PetLocalStoreInteractionKind {
-  return kind === 'tail-slap' || kind === 'sulking' ? 'poke' : kind
-}
-
-function isPetInteractionService(value: unknown): value is {
+type PetInteractionService = {
   recordPetInteraction(sessionId: SessionId | null, action: PetCompanionInteractionKind, signal: AbortSignal): Promise<boolean>
-} {
-  return typeof value === 'object' && value !== null && 'recordPetInteraction' in value
-    && typeof value.recordPetInteraction === 'function'
 }
+type BalanceModelService = { currentSelection(): { provider: string } }
+type BalanceAccountService = { getBalance(client: { version: string; locale: string; timezoneOffsetSeconds: number }): Promise<unknown> }
+type BalanceCredentialService = { resolve(ref: string): Promise<{ value: string } | undefined> }
 
-function isValidGestureKind(
-  value: unknown,
-): value is 'petting' | 'poke' | 'tickle' | 'soothe' | 'tail-slap' | 'sulking' {
-  return value === 'petting'
-    || value === 'poke'
-    || value === 'tickle'
-    || value === 'soothe'
-    || value === 'tail-slap'
-    || value === 'sulking'
-}
-
-function isValidFeedingTreat(value: unknown): value is 'meal' | 'drink' | 'token' {
-  return value === 'meal' || value === 'drink' || value === 'token'
-}
-
-function asAbortSignalLike(value: unknown): AbortSignal | undefined {
-  return typeof value === 'object' && value !== null && 'aborted' in value ? (value as AbortSignal) : undefined
-}
-
-function isSilentObject(value: unknown): boolean {
+const toLocalStoreInteractionKind = (kind: PetCompanionInteractionKind): PetLocalStoreInteractionKind => (
+  kind === 'tail-slap' || kind === 'sulking' ? 'poke' : kind
+)
+const hasServiceMethod = <T>(value: unknown, method: keyof T & string): value is T => (
+  isRecord(value) && typeof value[method] === 'function'
+)
+const isValidGestureKind = (v: unknown): v is 'petting' | 'poke' | 'tickle' | 'soothe' | 'tail-slap' | 'sulking' => (
+  typeof v === 'string' && ['petting', 'poke', 'tickle', 'soothe', 'tail-slap', 'sulking'].includes(v)
+)
+const isValidFeedingTreat = (v: unknown): v is 'meal' | 'drink' | 'token' => (
+  v === 'meal' || v === 'drink' || v === 'token'
+)
+const asAbortSignalLike = (value: unknown): AbortSignal | undefined => (
+  typeof value === 'object' && value !== null && 'aborted' in value ? (value as AbortSignal) : undefined
+)
+const isSilentObject = (value: unknown): boolean => {
   const state = record(value)
   return state?.silent === true || state?.muted === true || state?.proactivity === 0
+}
+const FEEDBACK_OUTCOMES = new Set<string>(['replied', 'dismissed', 'ignored', 'silenced_after'])
+
+function assertReminderAudioBuffer(buf: unknown): asserts buf is Buffer {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > 2_400_000 || buf.length % 2 !== 0) {
+    throw new Error('pet: invalid reminder audio')
+  }
 }
 
 /**
@@ -145,21 +138,6 @@ export function readCompanionPosture(ctx: Context, sessionId?: string): { silent
   return typeof label === 'string' && label.trim().length > 0 ? { silent, moodLabel: label.trim() } : { silent }
 }
 
-function isBalanceModelService(value: unknown): value is { currentSelection(): { provider: string } } {
-  return typeof value === 'object' && value !== null && 'currentSelection' in value && typeof value.currentSelection === 'function'
-}
-
-function isBalanceAccountService(value: unknown): value is {
-  getBalance(client: { version: string; locale: string; timezoneOffsetSeconds: number }): Promise<unknown>
-} {
-  return typeof value === 'object' && value !== null && 'getBalance' in value && typeof value.getBalance === 'function'
-}
-
-function isBalanceCredentialService(value: unknown): value is {
-  resolve(ref: string): Promise<{ value: string } | undefined>
-} {
-  return typeof value === 'object' && value !== null && 'resolve' in value && typeof value.resolve === 'function'
-}
 declare module '@deepseek-ai/dsh-llm' { interface MessageSourceMap { 'avenlo-pet': { kind: 'avenlo-pet'; sessionId: SessionId; requestId: string } } }
 
 type EphemeralChatResult = {
@@ -168,14 +146,25 @@ type EphemeralChatResult = {
   error?: string
 }
 
+type EphemeralChatIdentity = {
+  readonly text: string
+  readonly petId: string | undefined
+  readonly sessionId: string | undefined
+}
+
+function sameEphemeralChatIdentity(left: EphemeralChatIdentity, right: EphemeralChatIdentity): boolean {
+  return left.text === right.text && left.petId === right.petId && left.sessionId === right.sessionId
+}
+
 /** 原根Session的桌宠owner控制面，非用户输入明确标注avenlo-pet来源。 */
 export class PetUiRemote extends TypertRemoteService {
   private version = 0
   private readonly observers = new Set<() => void>()
   private readonly inputs = new Map<string, { sessionId: SessionId; text: string }>()
   private readonly whispers = new Map<string, { petId: PetId; sessionId: SessionId; imageName: string | undefined }>()
-  private readonly ephemeralResults = new Map<string, EphemeralChatResult>()
+  private readonly ephemeralResults = new Map<string, { readonly identity: EphemeralChatIdentity; readonly result: EphemeralChatResult }>()
   private readonly ephemeralInFlight = new Map<string, {
+    readonly identity: EphemeralChatIdentity
     readonly promise: Promise<EphemeralChatResult>
     readonly attachCaller: (signal: AbortSignal) => () => void
   }>()
@@ -211,7 +200,14 @@ export class PetUiRemote extends TypertRemoteService {
     private readonly onDesktopInteractionChanged?: () => void,
   ) {
     super(ctx, 'avenloPetUi', { namespace: 'avenloPet' })
-    void todos.refreshCache(lifetime).catch(() => [])
+    void todos.refreshCache(lifetime).catch((error: unknown) => {
+      if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) {
+        ctx.logger.warn('pet: unexpected todos refreshCache fault (%s)', error.name)
+      } else {
+        debugPetOptionalError(ctx, 'todos-refresh-cache', error)
+      }
+      return []
+    })
     ctx.effect(() => store.subscribe(() => { this.version++; for (const notify of this.observers) notify() }))
     ctx.effect(() => () => {
       this.fallbackOrganizer?.close()
@@ -243,6 +239,93 @@ export class PetUiRemote extends TypertRemoteService {
    * @param signal 当前界面请求取消信号。
    * @returns 去重后的今日待兑现条目列表，附带一键勾选所需的原始主键与版本号。
    */
+  private collectCompanionPromises(
+    nowMs: number,
+    sessionId: string | undefined,
+    seenIds: Set<string>,
+  ): (string | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number })[] {
+    const out: (string | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number })[] = []
+    const svc = record(readOptionalService(this.ctx, 'avenloCompanion'))
+    if (svc === undefined) return out
+    const pushItem = (raw: Record<string, unknown>, withTargetDate: boolean): void => {
+      const text = nonEmptyTrimmed(raw.text)
+      if (text === undefined) return
+      const id = nonEmptyTrimmed(raw.id)
+      const targetDate = withTargetDate ? nonEmptyTrimmed(raw.targetDate) : undefined
+      const dueRaw = finiteNumber(raw.dueAt)
+      const dueAt = dueRaw !== undefined && dueRaw > 0 ? dueRaw : undefined
+      if (id !== undefined) seenIds.add(id)
+      out.push({ ...pickDefined({ id, targetDate, dueAt }), text })
+    }
+    try {
+      let loadedFromOverview = false
+      if (typeof svc.lifeOverview === 'function') {
+        const lifeRaw = record(svc.lifeOverview.call(svc, localDayKey(nowMs)))
+        if (Array.isArray(lifeRaw?.promises)) {
+          loadedFromOverview = true
+          for (const entry of lifeRaw.promises) {
+            const item = record(entry)
+            if (item !== undefined && item.status === 'pending') pushItem(item, false)
+          }
+        }
+      }
+      if (!loadedFromOverview && typeof svc.ambientNow === 'function') {
+        const cleanSession = nonEmptyTrimmed(sessionId)
+        const ambientRaw = record(cleanSession === undefined ? svc.ambientNow.call(svc) : svc.ambientNow.call(svc, cleanSession))
+        for (const entry of Array.isArray(ambientRaw?.duePromises) ? ambientRaw.duePromises : []) {
+          if (typeof entry === 'string') {
+            const trimmed = entry.trim()
+            if (trimmed.length > 0) out.push(trimmed)
+          } else {
+            const item = record(entry)
+            if (item !== undefined) pushItem(item, true)
+          }
+        }
+      }
+    } catch (error) {
+      this.ctx.logger.warn('桌宠：读取搭子临期约定失败', error instanceof Error ? error.name : typeof error)
+    }
+    return out
+  }
+
+  private collectMemoryPromises(
+    nowMs: number,
+    seenIds: Set<string>,
+  ): (string | { readonly id?: string; readonly text: string })[] {
+    const out: (string | { readonly id?: string; readonly text: string })[] = []
+    const svc = record(readOptionalService(this.ctx, 'avenloMemoryDigest'))
+    if (svc === undefined || typeof svc.getPetDigest !== 'function') return out
+    const pushDigestEntries = (entries: readonly unknown[]): void => {
+      for (const entry of entries) {
+        const item = record(entry)
+        if (item === undefined || item.kind !== 'promise') continue
+        const text = nonEmptyTrimmed(item.summary) ?? nonEmptyTrimmed(item.text)
+        if (text === undefined) continue
+        const id = nonEmptyTrimmed(item.id)
+        if (id !== undefined) seenIds.add(id)
+        out.push(id === undefined ? { text } : { id, text })
+      }
+    }
+    try {
+      const rawDigest: unknown = svc.getPetDigest.call(svc, nowMs)
+      if (Array.isArray(rawDigest)) {
+        pushDigestEntries(rawDigest)
+      } else {
+        const digestObj = record(rawDigest)
+        if (Array.isArray(digestObj?.items)) pushDigestEntries(digestObj.items)
+        else if (Array.isArray(digestObj?.promises)) {
+          for (const entry of digestObj.promises) {
+            const trimmed = nonEmptyTrimmed(entry)
+            if (trimmed !== undefined) out.push(trimmed)
+          }
+        }
+      }
+    } catch (error) {
+      this.ctx.logger.warn('桌宠：读取记忆约定摘要失败', error instanceof Error ? error.name : typeof error)
+    }
+    return out
+  }
+
   @Remote
   async getDailyBriefing(
     request: { readonly sessionId?: string; readonly maxItems?: number } | undefined,
@@ -251,164 +334,28 @@ export class PetUiRemote extends TypertRemoteService {
     const combined = this.owner(signal)
     const nowMs = Date.now()
     const maxItems = Math.max(1, Math.min(10, Math.trunc(request?.maxItems ?? 6)))
-    const allTodos = await this.todos.list(combined)
+    const openTodos = (await this.todos.list(combined)).filter(todo => !todo.done)
     combined.throwIfAborted()
-    const openTodos = allTodos.filter(todo => !todo.done)
-    const todoById = new Map<string, TodoRecord>()
-    for (const todo of openTodos) {
-      todoById.set(todo.id, todo)
-    }
-
-    const companionPromises: (
-      | string
-      | { readonly id?: string; readonly text: string; readonly targetDate?: string; readonly dueAt?: number }
-    )[] = []
+    const todoById = new Map(openTodos.map(todo => [todo.id, todo]))
     const companionPromiseIds = new Set<string>()
-    const companionSvc = record(readOptionalService(this.ctx, 'avenloCompanion'))
-    if (companionSvc !== undefined) {
-      try {
-        let loadedFromLifeOverview = false
-        if (typeof companionSvc.lifeOverview === 'function') {
-          const nowDate = new Date(nowMs)
-          const todayDay = `${String(nowDate.getFullYear()).padStart(4, '0')}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`
-          const lifeRaw = record(companionSvc.lifeOverview.call(companionSvc, todayDay))
-          if (Array.isArray(lifeRaw?.promises)) {
-            loadedFromLifeOverview = true
-            for (const entry of lifeRaw.promises) {
-              const item = record(entry)
-              if (item === undefined || item.status !== 'pending') continue
-              const text = typeof item.text === 'string' ? item.text.trim() : ''
-              if (text.length === 0) continue
-              const id = typeof item.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
-              const dueAt = typeof item.dueAt === 'number' && Number.isFinite(item.dueAt) && item.dueAt > 0
-                ? item.dueAt
-                : undefined
-              if (id !== undefined) companionPromiseIds.add(id)
-              companionPromises.push({
-                ...(id === undefined ? {} : { id }),
-                text,
-                ...(dueAt === undefined ? {} : { dueAt }),
-              })
-            }
-          }
-        }
-        if (!loadedFromLifeOverview && typeof companionSvc.ambientNow === 'function') {
-          const cleanSession = typeof request?.sessionId === 'string' && request.sessionId.trim().length > 0
-            ? request.sessionId.trim()
-            : undefined
-          const ambientRaw = record(
-            cleanSession === undefined
-              ? companionSvc.ambientNow.call(companionSvc)
-              : companionSvc.ambientNow.call(companionSvc, cleanSession),
-          )
-          if (Array.isArray(ambientRaw?.duePromises)) {
-            for (const entry of ambientRaw.duePromises) {
-              if (typeof entry === 'string') {
-                const trimmed = entry.trim()
-                if (trimmed.length > 0) companionPromises.push(trimmed)
-                continue
-              }
-              const item = record(entry)
-              const text = typeof item?.text === 'string' ? item.text.trim() : ''
-              if (text.length === 0) continue
-              const id = typeof item?.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
-              const targetDate = typeof item?.targetDate === 'string' && item.targetDate.trim().length > 0
-                ? item.targetDate.trim()
-                : undefined
-              const dueAt = typeof item?.dueAt === 'number' && Number.isFinite(item.dueAt) && item.dueAt > 0
-                ? item.dueAt
-                : undefined
-              if (id !== undefined) companionPromiseIds.add(id)
-              companionPromises.push({
-                ...(id === undefined ? {} : { id }),
-                text,
-                ...(targetDate === undefined ? {} : { targetDate }),
-                ...(dueAt === undefined ? {} : { dueAt }),
-              })
-            }
-          }
-        }
-      } catch (error) {
-        this.ctx.logger.warn('桌宠：读取搭子临期约定失败', error instanceof Error ? error.name : typeof error)
-      }
-    }
-
-    const memoryPromises: (string | { readonly id?: string; readonly text: string })[] = []
     const memoryPromiseIds = new Set<string>()
-    const digestSvc = record(readOptionalService(this.ctx, 'avenloMemoryDigest'))
-    if (digestSvc !== undefined && typeof digestSvc.getPetDigest === 'function') {
-      try {
-        const rawDigest: unknown = digestSvc.getPetDigest.call(digestSvc, nowMs)
-        if (Array.isArray(rawDigest)) {
-          for (const entry of rawDigest) {
-            const item = record(entry)
-            if (item === undefined || item.kind !== 'promise') continue
-            const text = typeof item.summary === 'string' && item.summary.trim().length > 0
-              ? item.summary.trim()
-              : typeof item.text === 'string' && item.text.trim().length > 0
-                ? item.text.trim()
-                : ''
-            if (text.length === 0) continue
-            const id = typeof item.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
-            if (id !== undefined) memoryPromiseIds.add(id)
-            memoryPromises.push(id === undefined ? { text } : { id, text })
-          }
-        } else {
-          const digestObj = record(rawDigest)
-          if (Array.isArray(digestObj?.items)) {
-            for (const entry of digestObj.items) {
-              const item = record(entry)
-              if (item === undefined || item.kind !== 'promise') continue
-              const text = typeof item.text === 'string' && item.text.trim().length > 0
-                ? item.text.trim()
-                : typeof item.summary === 'string' && item.summary.trim().length > 0
-                  ? item.summary.trim()
-                  : ''
-              if (text.length === 0) continue
-              const id = typeof item.id === 'string' && item.id.trim().length > 0 ? item.id.trim() : undefined
-              if (id !== undefined) memoryPromiseIds.add(id)
-              memoryPromises.push(id === undefined ? { text } : { id, text })
-            }
-          } else if (Array.isArray(digestObj?.promises)) {
-            for (const entry of digestObj.promises) {
-              if (typeof entry === 'string' && entry.trim().length > 0) {
-                memoryPromises.push(entry.trim())
-              }
-            }
-          }
-        }
-      } catch (error) {
-        this.ctx.logger.warn('桌宠：读取记忆约定摘要失败', error instanceof Error ? error.name : typeof error)
-      }
-    }
-
     const unified = buildUnifiedProspectiveIntents({
       petTodos: openTodos.map(todo => ({ id: todo.id, text: todo.text, dueAt: todo.dueAt })),
-      companionPromises,
-      memoryPromises,
+      companionPromises: this.collectCompanionPromises(nowMs, request?.sessionId, companionPromiseIds),
+      memoryPromises: this.collectMemoryPromises(nowMs, memoryPromiseIds),
       nowMs,
       maxItems,
     })
-
     return unified.map((item): DailyBriefingItem => {
       if (item.source === 'pet-todo' && item.id.startsWith('todo:')) {
-        const rawId = item.id.slice(5)
-        const todo = todoById.get(rawId)
-        if (todo !== undefined) {
-          return { ...item, rawId: todo.id, updatedAt: todo.updatedAt }
-        }
-      }
-      if (item.source === 'companion-promise' && item.id.startsWith('promise:')) {
+        const todo = todoById.get(item.id.slice(5))
+        if (todo !== undefined) return { ...item, rawId: todo.id, updatedAt: todo.updatedAt }
+      } else if (item.source === 'companion-promise' && item.id.startsWith('promise:')) {
         const rawId = item.id.slice(8)
-        if (companionPromiseIds.has(rawId)) {
-          return { ...item, rawId }
-        }
-      }
-      if (item.source === 'memory-promise' && item.id.startsWith('mem:')) {
+        if (companionPromiseIds.has(rawId)) return { ...item, rawId }
+      } else if (item.source === 'memory-promise' && item.id.startsWith('mem:')) {
         const rawId = item.id.slice(4)
-        if (memoryPromiseIds.has(rawId)) {
-          return { ...item, rawId }
-        }
+        if (memoryPromiseIds.has(rawId)) return { ...item, rawId }
       }
       return item
     })
@@ -453,11 +400,14 @@ export class PetUiRemote extends TypertRemoteService {
    * @param signal 当前界面请求取消信号。
    * @returns 租约；已有其他租约时为 null。
    */
+  private requireLeases(): TodoReminderLeases {
+    if (!this.reminderLeases) throw new Error('pet: reminder lease unavailable')
+    return this.reminderLeases
+  }
   @Remote
   async acquireTodoReminder(version: ReminderVersion, durationMs: number, signal: AbortSignal): Promise<ReminderLease | null> {
     const combined = this.owner(signal)
-    if (!this.reminderLeases) throw new Error('pet: reminder lease unavailable')
-    return this.reminderLeases.acquire(version, durationMs, combined)
+    return this.requireLeases().acquire(version, durationMs, combined)
   }
   /**
    * 展示前复核租约与待办版本。
@@ -468,8 +418,7 @@ export class PetUiRemote extends TypertRemoteService {
   @Remote
   async validateTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean> {
     const combined = this.owner(signal)
-    if (!this.reminderLeases) throw new Error('pet: reminder lease unavailable')
-    return this.reminderLeases.validate(lease, combined)
+    return this.requireLeases().validate(lease, combined)
   }
   /**
    * 仅在实际显示后确认，并持锁重验待办版本。
@@ -480,8 +429,7 @@ export class PetUiRemote extends TypertRemoteService {
   @Remote
   async confirmTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean> {
     const combined = this.owner(signal)
-    if (!this.reminderLeases) throw new Error('pet: reminder lease unavailable')
-    return this.reminderLeases.confirm(lease, combined)
+    return this.requireLeases().confirm(lease, combined)
   }
   /**
    * 取消或失败后释放租约。
@@ -492,8 +440,7 @@ export class PetUiRemote extends TypertRemoteService {
   @Remote
   async releaseTodoReminder(lease: ReminderLease, signal: AbortSignal): Promise<boolean> {
     const combined = this.owner(signal)
-    if (!this.reminderLeases) throw new Error('pet: reminder lease unavailable')
-    return this.reminderLeases.release(lease, combined)
+    return this.requireLeases().release(lease, combined)
   }
   /**
    * 合成任意宠物播报文本，返回 24 kHz 单声道 PCM16 的 base64。
@@ -506,6 +453,14 @@ export class PetUiRemote extends TypertRemoteService {
     return this.synthesizeTodoReminder(text, signal)
   }
 
+  private resolveReminderSpeechService(text: string) {
+    if (readCompanionPosture(this.ctx).silent) throw new Error('pet: reminder speech suppressed while silent')
+    if (typeof text !== 'string' || !text.trim() || text.length > 500) throw new Error('pet: invalid reminder text')
+    const rawSpeech = readOptionalService(this.ctx, 'avenloReminderSpeech')
+    if (!hasServiceMethod<ReminderSpeechService>(rawSpeech, 'synthesize')) throw new Error('pet: reminder speech unavailable')
+    return rawSpeech
+  }
+
   /**
    * 流式合成宠物播报音频，逐块推送 24 kHz 单声道 PCM16 的 base64 编码分片以降低首音延迟。
    * @param text 播报正文。
@@ -515,10 +470,7 @@ export class PetUiRemote extends TypertRemoteService {
   @Remote({ mode: 'stream' })
   async *synthesizeSpeechStream(text: string, signal: AbortSignal): AsyncIterable<string> {
     const combined = this.owner(signal)
-    if (readCompanionPosture(this.ctx).silent) throw new Error('pet: reminder speech suppressed while silent')
-    if (typeof text !== 'string' || !text.trim() || text.length > 500) throw new Error('pet: invalid reminder text')
-    const rawSpeech = readOptionalService(this.ctx, 'avenloReminderSpeech')
-    if (!isReminderSpeechService(rawSpeech)) throw new Error('pet: reminder speech unavailable')
+    const rawSpeech = this.resolveReminderSpeechService(text)
     if (typeof rawSpeech.synthesizeStream === 'function') {
       let totalBytes = 0
       let carry: Buffer | undefined
@@ -539,9 +491,7 @@ export class PetUiRemote extends TypertRemoteService {
     }
     const pcm = await rawSpeech.synthesize(text, combined)
     combined.throwIfAborted()
-    if (!Buffer.isBuffer(pcm) || pcm.length === 0 || pcm.length > 2_400_000 || pcm.length % 2 !== 0) {
-      throw new Error('pet: invalid reminder audio')
-    }
+    assertReminderAudioBuffer(pcm)
     yield pcm.toString('base64')
   }
 
@@ -554,13 +504,9 @@ export class PetUiRemote extends TypertRemoteService {
   @Remote
   async synthesizeTodoReminder(text: string, signal: AbortSignal): Promise<string> {
     const combined = this.owner(signal)
-    if (readCompanionPosture(this.ctx).silent) throw new Error('pet: reminder speech suppressed while silent')
-    if (typeof text !== 'string' || !text.trim() || text.length > 500) throw new Error('pet: invalid reminder text')
-    const rawSpeech = readOptionalService(this.ctx, 'avenloReminderSpeech')
-    if (!isReminderSpeechService(rawSpeech)) throw new Error('pet: reminder speech unavailable')
-    const pcm = await rawSpeech.synthesize(text, combined)
+    const pcm = await this.resolveReminderSpeechService(text).synthesize(text, combined)
     combined.throwIfAborted()
-    if (!Buffer.isBuffer(pcm) || pcm.length === 0 || pcm.length > 2_400_000 || pcm.length % 2 !== 0) throw new Error('pet: invalid reminder audio')
+    assertReminderAudioBuffer(pcm)
     return pcm.toString('base64')
   }
 
@@ -606,11 +552,11 @@ export class PetUiRemote extends TypertRemoteService {
   async queryBalance(signal: AbortSignal): Promise<PetBalanceResult> {
     const combined = this.owner(signal)
     const rawModel = readOptionalService(this.ctx, 'agentDefaultModel')
-    const model = isBalanceModelService(rawModel) ? rawModel : undefined
+    const model = hasServiceMethod<BalanceModelService>(rawModel, 'currentSelection') ? rawModel : undefined
     const rawAccount = readOptionalService(this.ctx, 'deepseekAccount')
-    const account = isBalanceAccountService(rawAccount) ? rawAccount : undefined
+    const account = hasServiceMethod<BalanceAccountService>(rawAccount, 'getBalance') ? rawAccount : undefined
     const rawCredentials = readOptionalService(this.ctx, 'credentials')
-    const credentials = isBalanceCredentialService(rawCredentials) ? rawCredentials : undefined
+    const credentials = hasServiceMethod<BalanceCredentialService>(rawCredentials, 'resolve') ? rawCredentials : undefined
     const provider = model?.currentSelection().provider ?? 'unknown'
     const client = { version: process.env.DSH_CLIENT_VERSION ?? '0.0.0', locale: 'zh-CN', timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60 }
     const resolveKey = credentials === undefined ? undefined : async (ref: string): Promise<string | undefined> => {
@@ -623,7 +569,7 @@ export class PetUiRemote extends TypertRemoteService {
       return resolved?.value
     }
     const result = await queryPetBalance(provider, account === undefined ? undefined : () => account.getBalance(client), combined,
-      resolveKey === undefined ? {} : { resolveKey })
+      pickDefined({ resolveKey }))
     combined.throwIfAborted()
     if (model !== undefined && model.currentSelection().provider !== provider) throw new Error('pet: model provider changed during balance query')
     return result
@@ -845,8 +791,10 @@ export class PetUiRemote extends TypertRemoteService {
           recent: snapshot.recent,
           previousWhisper,
           recentWhispers,
-          ...(ambient === undefined ? {} : { ambient }),
-          ...(upcomingTodos.length === 0 ? {} : { upcomingTodos }),
+          ...pickDefined({
+            ambient,
+            upcomingTodos: upcomingTodos.length === 0 ? undefined : upcomingTodos,
+          }),
         })
         const variation = previousWhisper === undefined && recentWhispers.length === 0
           ? ''
@@ -863,14 +811,16 @@ export class PetUiRemote extends TypertRemoteService {
           : await this.store.commitAutomaticWhisper(id, agent, requestId, message, lease, automaticLease, result.text, workSignal,
             () => valid() && automaticAllowed()))
         if (!published) this.store.failTransientWhisper(id, requestId, lease)
-      })().catch(() => { this.store.failTransientWhisper(id, requestId, lease) })
+      })().catch((error: unknown) => {
+        if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) {
+          this.ctx.logger.warn('pet: unexpected whisper generation fault (%s)', error.name)
+        } else {
+          debugPetOptionalError(this.ctx, 'whisper-generation', error)
+        }
+        this.store.failTransientWhisper(id, requestId, lease)
+      })
     } catch (error) { this.store.cancelWhisperFor(id, requestId, lease); throw error }
-    this.whispers.set(requestId, { petId: id, sessionId, imageName })
-    while (this.whispers.size > this.store.limits.maxPlaybackRecords) {
-      const oldest = this.whispers.keys().next()
-      if (oldest.done) break
-      this.whispers.delete(oldest.value)
-    }
+    lruSet(this.whispers, requestId, { petId: id, sessionId, imageName }, this.store.limits.maxPlaybackRecords)
     return { queued: true, requestId }
   }
   /** 撤销尚未生效的短句请求。
@@ -1048,6 +998,25 @@ export class PetUiRemote extends TypertRemoteService {
     return agent !== undefined && agent.session.header.origin !== 'subagent' && agents.roots().includes(agent)
   }
 
+  private async dispatchCompanionInteraction(
+    companion: {
+      recordPetInteraction(sessionId: SessionId | null, kind: PetCompanionInteractionKind, signal: AbortSignal): Promise<boolean>
+    },
+    petId: PetId,
+    sessionId: SessionId | null,
+    companionKind: PetCompanionInteractionKind,
+    storeKind: PetLocalStoreInteractionKind,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const accepted = await companion.recordPetInteraction(sessionId, companionKind, signal)
+    if (signal.aborted) return false
+    this.proactiveEngine?.recordUserActivity()
+    if (!accepted) return false
+    this.store.recordPetInteraction(petId, storeKind)
+    this.noteRecentInteraction(petId, companionKind)
+    return true
+  }
+
   private async commitDirectInteraction(
     petId: PetId,
     sessionId: SessionId | null,
@@ -1057,14 +1026,8 @@ export class PetUiRemote extends TypertRemoteService {
   ): Promise<boolean> {
     if (!this.resolveValidatedRootSession(sessionId)) return false
     const companion = readOptionalService(this.ctx, 'avenloCompanion')
-    if (isPetInteractionService(companion)) {
-      const accepted = await companion.recordPetInteraction(sessionId, companionKind, signal)
-      if (signal.aborted) return false
-      this.proactiveEngine?.recordUserActivity()
-      if (!accepted) return false
-      this.store.recordPetInteraction(petId, storeKind)
-      this.noteRecentInteraction(petId, companionKind)
-      return true
+    if (hasServiceMethod<PetInteractionService>(companion, 'recordPetInteraction')) {
+      return this.dispatchCompanionInteraction(companion, petId, sessionId, companionKind, storeKind, signal)
     }
     const localAccepted = this.store.recordPetInteraction(petId, storeKind)
     if (localAccepted) {
@@ -1087,16 +1050,10 @@ export class PetUiRemote extends TypertRemoteService {
     }
     const id = parsePetId(petId)
     const companion = readOptionalService(this.ctx, 'avenloCompanion')
-    if (!isPetInteractionService(companion) || !this.store.claimUserInteraction(id, generation, marker)) {
+    if (!hasServiceMethod<PetInteractionService>(companion, 'recordPetInteraction') || !this.store.claimUserInteraction(id, generation, marker)) {
       return false
     }
-    const accepted = await companion.recordPetInteraction(sessionId, kind, combined)
-    if (combined.aborted) return false
-    this.proactiveEngine?.recordUserActivity()
-    if (!accepted) return false
-    this.store.recordPetInteraction(id, toLocalStoreInteractionKind(kind))
-    this.noteRecentInteraction(id, kind)
-    return true
+    return this.dispatchCompanionInteraction(companion, id, sessionId, kind, toLocalStoreInteractionKind(kind), combined)
   }
 
   /**
@@ -1247,6 +1204,41 @@ export class PetUiRemote extends TypertRemoteService {
    * @param signal - Request cancellation signal.
    * @returns Persisted proactive settings and usage counters.
    */
+  private readProactiveSettingsView(petId?: string, overrideUsage?: import('./proactive-engine.ts').ProactiveDailyUsage) {
+    const view = this.store.viewFor(this.defaultPetId(petId))
+    const proactive = proactiveChatSettings(view.profile)
+    const desktop = desktopInteractionSettings(view.profile)
+    const usage = overrideUsage ?? this.proactiveEngine?.getDailyUsage() ?? {
+      dailyTurnsUsed: 0,
+      dailyTokensUsed: 0,
+      dailyMaxTurns: proactive.vibePreset === 'focus-silent' ? 0 : proactive.dailyMaxTurns,
+      dailyMaxTokens: proactive.vibePreset === 'focus-silent' ? 0 : proactive.dailyMaxTokens,
+    }
+    const pulse = (this.ctx.get as (key: string) => unknown)('avenloDesktopPulse') as { readonly isEnabled?: () => boolean } | undefined
+    const ambientSightEnabled = overrideUsage === undefined && typeof pulse?.isEnabled === 'function'
+      ? pulse.isEnabled()
+      : (view.profile.ambientSightEnabled ?? false)
+    return {
+      enabled: proactive.enabled,
+      vibePreset: proactive.vibePreset,
+      ambientSightEnabled,
+      voiceEnabled: proactive.voiceEnabled,
+      voiceHotkey: proactive.voiceHotkey,
+      desktopWatchEnabled: desktop.desktopWatchEnabled,
+      warehouseDir: desktop.warehouseDir,
+      organizeRules: desktop.organizeRules,
+      edgePeekEnabled: desktop.edgePeekEnabled,
+      windowSupervisorEnabled: desktop.windowSupervisorEnabled,
+      ...usage,
+    }
+  }
+
+  /**
+   * Read the authoritative persisted proactive chat preset, opt-in state, ambient sight flag, and daily usage.
+   * @param request - Optional `{ petId }` selector (defaults to legacy or first available pet).
+   * @param signal - Request cancellation signal.
+   * @returns Persisted proactive settings and usage counters.
+   */
   @Remote
   getProactiveSettings(
     request: { petId?: string },
@@ -1268,35 +1260,7 @@ export class PetUiRemote extends TypertRemoteService {
     dailyMaxTokens: number
   } {
     this.owner(signal)
-    const targetId = this.defaultPetId(request.petId)
-    const view = this.store.viewFor(targetId)
-    const proactive = proactiveChatSettings(view.profile)
-    const desktop = desktopInteractionSettings(view.profile)
-    const usage = this.proactiveEngine?.getDailyUsage() ?? {
-      dailyTurnsUsed: 0,
-      dailyTokensUsed: 0,
-      dailyMaxTurns: proactive.vibePreset === 'focus-silent' ? 0 : proactive.dailyMaxTurns,
-      dailyMaxTokens: proactive.vibePreset === 'focus-silent' ? 0 : proactive.dailyMaxTokens,
-    }
-    const pulse = (this.ctx.get as (key: string) => unknown)('avenloDesktopPulse') as
-      | { readonly isEnabled?: () => boolean }
-      | undefined
-    const ambientSightEnabled = typeof pulse?.isEnabled === 'function'
-      ? pulse.isEnabled()
-      : (view.profile.ambientSightEnabled ?? false)
-    return {
-      enabled: proactive.enabled,
-      vibePreset: proactive.vibePreset,
-      ambientSightEnabled,
-      voiceEnabled: proactive.voiceEnabled,
-      voiceHotkey: proactive.voiceHotkey,
-      desktopWatchEnabled: desktop.desktopWatchEnabled,
-      warehouseDir: desktop.warehouseDir,
-      organizeRules: desktop.organizeRules,
-      edgePeekEnabled: desktop.edgePeekEnabled,
-      windowSupervisorEnabled: desktop.windowSupervisorEnabled,
-      ...usage,
-    }
+    return this.readProactiveSettingsView(request.petId)
   }
 
   /**
@@ -1345,97 +1309,53 @@ export class PetUiRemote extends TypertRemoteService {
     if (request.vibePreset !== undefined && !isValidVibePreset(request.vibePreset)) {
       throw new Error('pet: invalid proactive vibe preset')
     }
-    const sanitizedOrganizeRules = request.organizeRules === undefined
-      ? undefined
-      : normalizeOrganizeUserRules(request.organizeRules)
-    const desktopPatch = (
-      request.desktopWatchEnabled !== undefined
-      || request.warehouseDir !== undefined
-      || sanitizedOrganizeRules !== undefined
-      || request.edgePeekEnabled !== undefined
-      || request.windowSupervisorEnabled !== undefined
-    )
-      ? {
-        ...(request.desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled: request.desktopWatchEnabled }),
-        ...(request.warehouseDir === undefined ? {} : { warehouseDir: request.warehouseDir }),
-        ...(sanitizedOrganizeRules === undefined ? {} : { organizeRules: sanitizedOrganizeRules }),
-        ...(request.edgePeekEnabled === undefined ? {} : { edgePeekEnabled: request.edgePeekEnabled }),
-        ...(request.windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled: request.windowSupervisorEnabled }),
-      }
-      : undefined
-    const storeRequest = {
-      ...(request.petId === undefined ? {} : { petId: request.petId }),
-      ...(request.enabled === undefined ? {} : { enabled: request.enabled }),
-      ...(request.vibePreset === undefined ? {} : { vibePreset: request.vibePreset }),
-      ...(request.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: request.ambientSightEnabled }),
-      ...(request.voiceEnabled === undefined ? {} : { voiceEnabled: request.voiceEnabled }),
-      ...(request.voiceHotkey === undefined ? {} : { voiceHotkey: request.voiceHotkey }),
-      ...(request.dailyMaxTurns === undefined ? {} : { dailyMaxTurns: request.dailyMaxTurns }),
-      ...(request.dailyMaxTokens === undefined ? {} : { dailyMaxTokens: request.dailyMaxTokens }),
-      ...(desktopPatch === undefined ? {} : { desktopInteraction: desktopPatch }),
-    }
-    await this.store.updateProactiveSettings(storeRequest, combined)
-    if (desktopPatch !== undefined) {
-      this.onDesktopInteractionChanged?.()
-    }
+    const sanitizedOrganizeRules = request.organizeRules === undefined ? undefined : normalizeOrganizeUserRules(request.organizeRules)
+    const desktopPatchRaw = pickDefined({
+      desktopWatchEnabled: request.desktopWatchEnabled,
+      warehouseDir: request.warehouseDir,
+      organizeRules: sanitizedOrganizeRules,
+      edgePeekEnabled: request.edgePeekEnabled,
+      windowSupervisorEnabled: request.windowSupervisorEnabled,
+    })
+    const desktopPatch = Object.keys(desktopPatchRaw).length > 0 ? desktopPatchRaw : undefined
+    await this.store.updateProactiveSettings(pickDefined({
+      petId: request.petId,
+      enabled: request.enabled,
+      vibePreset: request.vibePreset,
+      ambientSightEnabled: request.ambientSightEnabled,
+      voiceEnabled: request.voiceEnabled,
+      voiceHotkey: request.voiceHotkey,
+      dailyMaxTurns: request.dailyMaxTurns,
+      dailyMaxTokens: request.dailyMaxTokens,
+      desktopInteraction: desktopPatch,
+    }), combined)
+    if (desktopPatch !== undefined) this.onDesktopInteractionChanged?.()
     if (request.ambientSightEnabled !== undefined) {
       const pulse = record(readOptionalService(this.ctx, 'avenloDesktopPulse'))
       if (pulse !== undefined && typeof pulse.setEnabled === 'function') {
-        try { pulse.setEnabled.call(pulse, request.ambientSightEnabled) } catch { /* ignore optional pulse errors */ }
+        try {
+          pulse.setEnabled.call(pulse, request.ambientSightEnabled)
+        } catch (error: unknown) {
+          debugPetOptionalError(this.ctx, 'desktop-pulse-sync', error)
+        }
       }
     }
     if (request.vibePreset !== undefined) {
       const companionUi = record(readOptionalService(this.ctx, 'avenloCompanionUi'))
-      if (companionUi !== undefined && typeof companionUi.setVibePreset === 'function') {
+      const companion = companionUi ?? record(readOptionalService(this.ctx, 'avenloCompanion'))
+      if (companion !== undefined && typeof companion.setVibePreset === 'function') {
         try {
-          await Promise.resolve(companionUi.setVibePreset.call(companionUi, request.vibePreset, combined))
-        } catch {
-          /* optional sync */
-        }
-      } else {
-        const companion = record(readOptionalService(this.ctx, 'avenloCompanion'))
-        if (companion !== undefined && typeof companion.setVibePreset === 'function') {
-          try { await Promise.resolve(companion.setVibePreset.call(companion, request.vibePreset)) } catch { /* optional sync */ }
+          await Promise.resolve(
+            companionUi !== undefined
+              ? companion.setVibePreset.call(companion, request.vibePreset, combined)
+              : companion.setVibePreset.call(companion, request.vibePreset),
+          )
+        } catch (error: unknown) {
+          debugPetOptionalError(this.ctx, companionUi !== undefined ? 'companion-ui-vibe-sync' : 'companion-vibe-sync', error)
         }
       }
     }
-    const resolved = proactiveChatSettings(this.store.viewFor(this.defaultPetId(request.petId)).profile)
-    const desktop = desktopInteractionSettings(this.store.viewFor(this.defaultPetId(request.petId)).profile)
-    const ambientSightEnabled = this.store.viewFor(this.defaultPetId(request.petId)).profile.ambientSightEnabled ?? false
-    if (this.proactiveEngine !== undefined) {
-      const usage = this.proactiveEngine.syncSettings()
-      return {
-        ok: true,
-        enabled: resolved.enabled,
-        vibePreset: resolved.vibePreset,
-        ambientSightEnabled,
-        voiceEnabled: resolved.voiceEnabled,
-        voiceHotkey: resolved.voiceHotkey,
-        desktopWatchEnabled: desktop.desktopWatchEnabled,
-        warehouseDir: desktop.warehouseDir,
-        organizeRules: desktop.organizeRules,
-        edgePeekEnabled: desktop.edgePeekEnabled,
-        windowSupervisorEnabled: desktop.windowSupervisorEnabled,
-        ...usage,
-      }
-    }
-    return {
-      ok: true,
-      enabled: resolved.enabled,
-      vibePreset: resolved.vibePreset,
-      ambientSightEnabled,
-      voiceEnabled: resolved.voiceEnabled,
-      voiceHotkey: resolved.voiceHotkey,
-      desktopWatchEnabled: desktop.desktopWatchEnabled,
-      warehouseDir: desktop.warehouseDir,
-      organizeRules: desktop.organizeRules,
-      edgePeekEnabled: desktop.edgePeekEnabled,
-      windowSupervisorEnabled: desktop.windowSupervisorEnabled,
-      dailyTurnsUsed: 0,
-      dailyTokensUsed: 0,
-      dailyMaxTurns: resolved.vibePreset === 'focus-silent' ? 0 : resolved.dailyMaxTurns,
-      dailyMaxTokens: resolved.vibePreset === 'focus-silent' ? 0 : resolved.dailyMaxTokens,
-    }
+    return { ok: true, ...this.readProactiveSettingsView(request.petId, this.proactiveEngine?.syncSettings()) }
   }
 
   /**
@@ -1461,8 +1381,7 @@ export class PetUiRemote extends TypertRemoteService {
   } {
     this.owner(signal)
     const rawRequest: unknown = request
-    const validOutcomes = new Set(['replied', 'dismissed', 'ignored', 'silenced_after'])
-    if (typeof rawRequest !== 'object' || rawRequest === null || !validOutcomes.has(request.outcome)) {
+    if (typeof rawRequest !== 'object' || rawRequest === null || !FEEDBACK_OUTCOMES.has(request.outcome)) {
       throw new Error('pet: invalid proactive notice feedback outcome')
     }
     if (request.outcome === 'dismissed') {
@@ -1471,10 +1390,10 @@ export class PetUiRemote extends TypertRemoteService {
     if (this.proactiveEngine === undefined) {
       return { ok: false }
     }
-    const snap = this.proactiveEngine.recordNoticeFeedback(request.outcome, {
-      ...(typeof request.noticeId === 'string' && request.noticeId.trim().length > 0 ? { noticeId: request.noticeId.trim() } : {}),
-      ...(typeof request.kind === 'string' && request.kind.trim().length > 0 ? { kind: request.kind.trim() } : {}),
-    })
+    const snap = this.proactiveEngine.recordNoticeFeedback(request.outcome, pickDefined({
+      noticeId: nonEmptyTrimmed(request.noticeId),
+      kind: nonEmptyTrimmed(request.kind),
+    }))
     return {
       ok: true,
       kind: snap.kind,
@@ -1504,12 +1423,20 @@ export class PetUiRemote extends TypertRemoteService {
   ): Promise<{ ok: boolean; mode: 'ask' | 'kb'; error?: string }> {
     const combined = this.owner(signal)
     return executePetRichInput({
-      ctx: this.ctx,
-      store: this.store,
-      proactiveEngine: this.proactiveEngine,
-      resolveRoot: (sessionId, rootSignal) => this.resolveRoot(sessionId, rootSignal),
-      getRoot: sessionId => this.root(sessionId),
+      ctx: this.ctx, store: this.store, proactiveEngine: this.proactiveEngine,
+      resolveRoot: (sessionId, rootSignal) => this.resolveRoot(sessionId, rootSignal), getRoot: sessionId => this.root(sessionId),
     }, request, combined)
+  }
+
+  private prepareOrganize(req: OrganizeRequestArgsInput) {
+    return resolveOrganizeRequestArgs(req, id => this.defaultPetId(id), id => desktopInteractionSettings(this.store.viewFor(id).profile))
+  }
+
+  private async runOrganizerEntryOp(
+    op: () => Promise<PetOrganizedEntry>,
+  ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }> {
+    try { return { ok: true, entry: await op() } }
+    catch (err) { return { ok: false, error: sanitizeModelFailureReason(err instanceof Error ? err.message : String(err)) } }
   }
 
   /**
@@ -1524,21 +1451,9 @@ export class PetUiRemote extends TypertRemoteService {
     request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
     signal: AbortSignal,
   ): Promise<PetOrganizeBatchResult> {
-    const combined = this.owner(signal)
-    if (!Array.isArray(request.paths)) throw new Error('pet: organize paths must be an array')
-    if (request.paths.length > 200) throw new Error('pet: organize paths exceed maximum batch size (200)')
-    const petId = this.defaultPetId(request.petId)
-    const desktop = desktopInteractionSettings(this.store.viewFor(petId).profile)
-    const configuredWarehouse = request.warehouseDir ?? desktop.warehouseDir
-    const effectiveRules = request.rules === undefined
-      ? desktop.organizeRules
-      : normalizeOrganizeUserRules(request.rules)
-    return this.resolveOrganizer().organizeFiles(request.paths, {
-      petId,
-      ...(configuredWarehouse.trim().length > 0 ? { warehouseDir: configuredWarehouse } : {}),
-      rules: effectiveRules,
-      signal: combined,
-    })
+    const combined = this.owner(signal), org = this.resolveOrganizer()
+    const opts = { ...this.prepareOrganize(request), signal: combined }
+    return runOrganizerSanitized(() => org.organizeFiles(request.paths, opts), sanitizeModelFailureReason)
   }
 
   /**
@@ -1554,19 +1469,22 @@ export class PetUiRemote extends TypertRemoteService {
     signal: AbortSignal,
   ): Promise<readonly PetOrganizePreviewItem[]> {
     const combined = this.owner(signal)
-    if (!Array.isArray(request.paths)) throw new Error('pet: organize paths must be an array')
-    if (request.paths.length > 200) throw new Error('pet: organize paths exceed maximum batch size (200)')
-    const petId = this.defaultPetId(request.petId)
-    const desktop = desktopInteractionSettings(this.store.viewFor(petId).profile)
-    const configuredWarehouse = request.warehouseDir ?? desktop.warehouseDir
-    const effectiveRules = request.rules === undefined
-      ? desktop.organizeRules
-      : normalizeOrganizeUserRules(request.rules)
-    return this.resolveOrganizer().previewOrganizeFiles(request.paths, {
-      ...(configuredWarehouse.trim().length > 0 ? { warehouseDir: configuredWarehouse } : {}),
-      rules: effectiveRules,
-      signal: combined,
-    })
+    return runOrganizerSanitized(() => previewOrganizeItems(request.paths, this.previewOpts(request, combined)), sanitizeModelFailureReason)
+  }
+
+  private previewOpts(request: OrganizeRequestArgsInput, signal: AbortSignal) {
+    const { petId: _unused, ...opts } = this.prepareOrganize(request)
+    return { warehouseDir: this.resolveOrganizer().resolveWarehouseRoot(opts.warehouseDir), rules: opts.rules, signal }
+  }
+
+  /** Build a structured R1 exact-undo preview plan without creating folders or moving files on disk. */
+  @Remote
+  async previewOrganizePlan(
+    request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules },
+    signal: AbortSignal,
+  ): Promise<FileOrganizePreviewPlan> {
+    const combined = this.owner(signal), s = sanitizeModelFailureReason
+    return runOrganizerSanitized(() => buildFileOrganizePreview(request.paths, this.previewOpts(request, combined)), s)
   }
 
   /**
@@ -1583,18 +1501,14 @@ export class PetUiRemote extends TypertRemoteService {
     const combined = this.owner(signal)
     validateText(request.entryId)
     validateText(request.category)
-    const petId = this.defaultPetId(request.petId)
-    const configuredWarehouse = request.warehouseDir
-      ?? desktopInteractionSettings(this.store.viewFor(petId).profile).warehouseDir
-    try {
-      const entry = await this.resolveOrganizer().refileEntry(request.entryId, request.category, {
-        ...(configuredWarehouse.trim().length > 0 ? { warehouseDir: configuredWarehouse } : {}),
-        signal: combined,
-      })
-      return { ok: true, entry }
-    } catch (error) {
-      return { ok: false, error: sanitizeModelFailureReason(error instanceof Error ? error.message : String(error)) }
+    if (request.warehouseDir !== undefined && typeof request.warehouseDir !== 'string') {
+      return { ok: false, error: sanitizeModelFailureReason('pet: warehouseDir must be a string') }
     }
+    const profile = this.store.viewFor(this.defaultPetId(request.petId)).profile
+    const configured = request.warehouseDir ?? desktopInteractionSettings(profile).warehouseDir.trim()
+    const warehouseOpt = request.warehouseDir !== undefined || configured.length > 0 ? { warehouseDir: configured } : {}
+    const org = this.resolveOrganizer()
+    return this.runOrganizerEntryOp(() => org.refileEntry(request.entryId, request.category, { ...warehouseOpt, signal: combined }))
   }
 
   /**
@@ -1610,12 +1524,7 @@ export class PetUiRemote extends TypertRemoteService {
   ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }> {
     const combined = this.owner(signal)
     validateText(request.entryId)
-    try {
-      const entry = await this.resolveOrganizer().undoEntry(request.entryId, combined)
-      return { ok: true, entry }
-    } catch (error) {
-      return { ok: false, error: sanitizeModelFailureReason(error instanceof Error ? error.message : String(error)) }
-    }
+    return this.runOrganizerEntryOp(() => this.resolveOrganizer().undoEntry(request.entryId, combined))
   }
 
   /**
@@ -1631,12 +1540,7 @@ export class PetUiRemote extends TypertRemoteService {
   ): Promise<{ ok: boolean; entry?: PetOrganizedEntry; error?: string }> {
     const combined = this.owner(signal)
     validateText(request.entryId)
-    try {
-      const entry = await this.resolveOrganizer().openEntryInExplorer(request.entryId, combined)
-      return { ok: true, entry }
-    } catch (error) {
-      return { ok: false, error: sanitizeModelFailureReason(error instanceof Error ? error.message : String(error)) }
-    }
+    return this.runOrganizerEntryOp(() => this.resolveOrganizer().openEntryInExplorer(request.entryId, combined))
   }
 
   /**
@@ -1684,9 +1588,8 @@ export class PetUiRemote extends TypertRemoteService {
   playPet(petId: string, name: string, appearanceRevision: number, signal: AbortSignal): Promise<PlaybackRecord> {
     return new Promise((resolve) => {
       this.owner(signal)
-      resolve(this.store.playFor(
-        brandString<PetId>(petId), PET_OWNER_SESSION, name, appearanceRevision, brandString<PetCommandId>(randomUUID()),
-      ))
+      const cmdId = brandString<PetCommandId>(randomUUID())
+      resolve(this.store.playFor(brandString<PetId>(petId), PET_OWNER_SESSION, name, appearanceRevision, cmdId))
     })
   }
   /** 请求停止该宠当前动作，返回停止记录。
@@ -1732,8 +1635,7 @@ export class PetUiRemote extends TypertRemoteService {
    */
   @Remote
   catalog(appearanceId: string, version: string, signal: AbortSignal): PetCatalog {
-    this.owner(signal)
-    return this.store.catalog(appearanceId, version)
+    this.owner(signal); return this.store.catalog(appearanceId, version)
   }
   /** 读取指定形象的单个素材。
    * @param appearanceId 当前或候选形象。
@@ -1839,12 +1741,7 @@ export class PetUiRemote extends TypertRemoteService {
       const message = createUserMessage({ source: { kind: 'avenlo-pet', sessionId, requestId }, content: [{ type: 'text', text }] })
       this.store.recordVerifiedPetMessage(sessionId, message.id, requestId, text)
       agent.followup(message)
-      this.inputs.set(requestId, { sessionId, text })
-      while (this.inputs.size > this.store.limits.maxPlaybackRecords) {
-        const oldest = this.inputs.keys().next()
-        if (oldest.done) break
-        this.inputs.delete(oldest.value)
-      }
+      lruSet(this.inputs, requestId, { sessionId, text }, this.store.limits.maxPlaybackRecords)
     }
     return { queued: true, requestId }
   }
@@ -1872,103 +1769,68 @@ export class PetUiRemote extends TypertRemoteService {
     error?: string
   }> {
     const callerCombined = this.owner(signal)
-    validateText(request.text, 4096)
-    validateText(request.requestId)
+    validateText(request.text, 4096); validateText(request.requestId)
+    const identity: EphemeralChatIdentity = { text: request.text, petId: request.petId, sessionId: request.sessionId }
     const cached = this.ephemeralResults.get(request.requestId)
-    if (cached !== undefined) return cached
-
-    const awaitWithCallerAbort = (
-      entry: { readonly promise: Promise<EphemeralChatResult>; readonly attachCaller: (callerSig: AbortSignal) => () => void },
-    ): Promise<EphemeralChatResult> => {
+    if (cached !== undefined) {
+      if (!sameEphemeralChatIdentity(cached.identity, identity)) throw new Error('pet: ephemeral chat request identity mismatch')
+      return cached.result
+    }
+    const awaitWithCallerAbort = (entry: {
+      readonly promise: Promise<EphemeralChatResult>
+      readonly attachCaller: (callerSig: AbortSignal) => () => void
+    }): Promise<EphemeralChatResult> => {
       const detach = entry.attachCaller(callerCombined)
       if (callerCombined.aborted) {
         detach()
         return Promise.reject(callerCombined.reason instanceof Error ? callerCombined.reason : new Error('Aborted'))
       }
       return new Promise<EphemeralChatResult>((resolve, reject) => {
-        const onAbort = (): void => {
-          reject(callerCombined.reason instanceof Error ? callerCombined.reason : new Error('Aborted'))
-        }
+        const onAbort = (): void => { reject(callerCombined.reason instanceof Error ? callerCombined.reason : new Error('Aborted')) }
         callerCombined.addEventListener('abort', onAbort, { once: true })
         void entry.promise.then(
-          (val) => {
-            callerCombined.removeEventListener('abort', onAbort)
-            detach()
-            resolve(val)
-          },
+          (val) => { callerCombined.removeEventListener('abort', onAbort); detach(); resolve(val) },
           (err: unknown) => {
-            callerCombined.removeEventListener('abort', onAbort)
-            detach()
+            callerCombined.removeEventListener('abort', onAbort); detach()
             reject(err instanceof Error ? err : new Error(String(err)))
           },
         )
       })
     }
-
     const existingFlight = this.ephemeralInFlight.get(request.requestId)
     if (existingFlight !== undefined) {
+      if (!sameEphemeralChatIdentity(existingFlight.identity, identity)) throw new Error('pet: ephemeral chat request identity mismatch')
       return awaitWithCallerAbort(existingFlight)
     }
-
-    const sharedAbort = new AbortController()
-    const combined = this.owner(sharedAbort.signal)
+    const sharedAbort = new AbortController(), combined = this.owner(sharedAbort.signal)
     let activeCallers = 0
     const attachCaller = (callerSig: AbortSignal): (() => void) => {
-      activeCallers += 1
-      let released = false
+      activeCallers += 1; let released = false
       const release = (): void => {
         if (released) return
-        released = true
-        callerSig.removeEventListener('abort', onCallerAbort)
-        activeCallers = Math.max(0, activeCallers - 1)
-        if (activeCallers === 0) sharedAbort.abort()
+        released = true; callerSig.removeEventListener('abort', onCallerAbort)
+        if ((activeCallers = Math.max(0, activeCallers - 1)) === 0) sharedAbort.abort()
       }
       const onCallerAbort = (): void => { release() }
-      if (callerSig.aborted) {
-        release()
-      } else {
-        callerSig.addEventListener('abort', onCallerAbort, { once: true })
-      }
+      if (callerSig.aborted) release(); else callerSig.addEventListener('abort', onCallerAbort, { once: true })
       return release
     }
-
     const runExecution = async (): Promise<EphemeralChatResult> => {
-      const userText = request.text.trim()
-      const targetId = this.defaultPetId(request.petId)
-      const petKey = String(targetId)
-      const view = this.store.viewFor(targetId)
-      const now = Date.now()
-
+      const userText = request.text.trim(), targetId = this.defaultPetId(request.petId), petKey = String(targetId)
+      const view = this.store.viewFor(targetId), now = Date.now()
       const commitTurn = (replyText: string): EphemeralChatResult => {
-        const recordedUserText = request.synthetic === true
-          ? (request.displayUserText?.trim() || '（和桌宠互动了一下）')
-          : userText
+        const recordedUserText = request.synthetic === true ? (request.displayUserText?.trim() || '（和桌宠互动了一下）') : userText
         this.proactiveEngine?.recordUserActivity()
-
         if (request.synthetic !== true) {
           recordOptionalEphemeralMemoryCue(this.ctx, {
-            petId: petKey,
-            userText: recordedUserText,
-            replyText,
-            ...(request.sessionId ? { sessionId: request.sessionId } : {}),
-            at: now,
+            petId: petKey, userText: recordedUserText, replyText, ...pickDefined({ sessionId: request.sessionId || undefined }), at: now,
           })
         }
-
         this.store.publishChatReply({
-          requestId: request.requestId,
-          ...(request.sessionId ? { sessionId: request.sessionId } : {}),
-          turn: 0,
-          text: replyText,
+          requestId: request.requestId, ...pickDefined({ sessionId: request.sessionId || undefined }), turn: 0, text: replyText,
         })
-
         const response = { ok: true, reply: replyText }
-        this.ephemeralResults.set(request.requestId, response)
-        while (this.ephemeralResults.size > 64) {
-          const oldest = this.ephemeralResults.keys().next()
-          if (oldest.done) break
-          this.ephemeralResults.delete(oldest.value)
-        }
+        lruSet(this.ephemeralResults, request.requestId, { identity, result: response }, 64)
         return response
       }
 
@@ -1983,25 +1845,23 @@ export class PetUiRemote extends TypertRemoteService {
       const systemPrompt = buildEphemeralChatSystemPrompt({
         petName: view.profile.name,
         nowMs: now,
-        ...(personaContext === undefined ? {} : { personaContext }),
-        ...(posture.moodLabel === undefined ? {} : { moodLabel: posture.moodLabel }),
-        ...(recentTactile === undefined ? {} : { recentTactile }),
-        ...(recentLearning === undefined ? {} : { recentLearning }),
-        ...(ambient?.summary === undefined ? {} : { ambientSummary: ambient.summary }),
-        ...(digest === undefined ? {} : { digest }),
+        ...pickDefined({
+          personaContext,
+          moodLabel: posture.moodLabel,
+          recentTactile,
+          recentLearning,
+          ambientSummary: ambient?.summary,
+          digest,
+        }),
         upcomingTodos,
       })
 
-      const ephemeralPrompt = [
-        systemPrompt,
-        `用户：${userText}`,
-        `${view.profile.name}：`,
-      ].join('\n')
-
+      const ephemeralPrompt = [systemPrompt, `用户：${userText}`, `${view.profile.name}：`].join('\n')
       const roots = this.ctx.get('agents')?.roots() ?? []
       const preferredAgent = (request.sessionId ? roots.find(agent => agent.session.id === request.sessionId) : undefined)
         ?? roots.find(agent => fallbackStillEligible(agent, combined))
         ?? roots[0]
+      const cleanReply = (raw: string): string | undefined => extractPetChatReplyText(raw) ?? trimBounded(stripToolCallMarkup(raw), 140)
 
       let result: { kind: 'text'; text: string } | { kind: 'unavailable'; reason?: string } = { kind: 'unavailable' }
       let primaryErrorReason: string | undefined
@@ -2013,17 +1873,13 @@ export class PetUiRemote extends TypertRemoteService {
             signal: combined,
           })
           if (ephemeralResult.kind === 'text') {
-            const cleanPrimary = extractPetChatReplyText(ephemeralResult.text)
-              ?? trimBounded(stripToolCallMarkup(ephemeralResult.text), 140)
-            if (cleanPrimary !== undefined) {
-              result = { kind: 'text', text: cleanPrimary }
-            }
+            const cleanPrimary = cleanReply(ephemeralResult.text)
+            if (cleanPrimary !== undefined) result = { kind: 'text', text: cleanPrimary }
           }
         } catch (error) {
           if (!isAbortFailure(error, combined)) {
             primaryErrorReason = sanitizeModelFailureReason(error instanceof Error ? error.message : String(error))
           }
-          result = { kind: 'unavailable' }
         }
       }
 
@@ -2041,24 +1897,17 @@ export class PetUiRemote extends TypertRemoteService {
         }
       }
 
-      if (combined.aborted) {
-        combined.throwIfAborted()
-      }
+      if (combined.aborted) combined.throwIfAborted()
 
-      const concise = result.kind === 'text'
-        ? (extractPetChatReplyText(result.text) ?? trimBounded(stripToolCallMarkup(result.text), 140))
-        : undefined
+      const concise = result.kind === 'text' ? cleanReply(result.text) : undefined
       if (concise === undefined || concise.length === 0) {
-        const reason = result.kind === 'unavailable' && result.reason
-          ? result.reason
-          : '当前暂时无法回应，请稍后再试试～'
-        return { ok: false, error: reason }
+        return { ok: false, error: (result.kind === 'unavailable' && result.reason) || '当前暂时无法回应，请稍后再试试～' }
       }
-
       return commitTurn(concise)
     }
 
     const entry = {
+      identity,
       promise: runExecution().finally(() => {
         if (this.ephemeralInFlight.get(request.requestId) === entry) {
           this.ephemeralInFlight.delete(request.requestId)

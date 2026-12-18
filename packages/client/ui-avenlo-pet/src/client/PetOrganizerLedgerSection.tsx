@@ -1,14 +1,15 @@
 /** Visual desktop file organizer history ledger with status/search filtering and reveal/refile/undo actions. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Input, Menu, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PetOrganizedEntry } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
-import { PetSelectMenu } from './PetSelectMenu.tsx'
+import { PetOrganizerLedgerRow, type LedgerCategoryOption } from './PetOrganizerLedgerRow.tsx'
 import type { PetOrganizedEntryStatusFilter, PetPageInjected } from './types.ts'
 import css from './PetPage.module.css'
 
 const DEFAULT_LEDGER_LIMIT = 50
+const SEARCH_DEBOUNCE_MS = 200
 
 const STATUS_FILTER_ITEMS: readonly {
   readonly status: PetOrganizedEntryStatusFilter
@@ -49,97 +50,13 @@ function matchesStatusFilter(
   return entry.status !== 'undone'
 }
 
-function statusBadgeKey(status: PetOrganizedEntry['status']): PetKey {
-  if (status === 'undone') return 'organizerLedgerStatusUndone'
-  if (status === 'refiled') return 'organizerLedgerStatusRefiled'
-  return 'organizerLedgerStatusMoved'
+const EMPTY_ENTRIES_STATE: { readonly hasLoaded: boolean; readonly items: readonly PetOrganizedEntry[] } = {
+  hasLoaded: false,
+  items: [],
 }
-
-function LedgerMenu({ fileName, disabled, canReveal, canRefile, canUndo, onSelect, t }: {
-  readonly fileName: string
-  readonly disabled: boolean
-  readonly canReveal: boolean
-  readonly canRefile: boolean
-  readonly canUndo: boolean
-  readonly onSelect: (action: EntryBusyKind) => void
-  readonly t: TranslateNS<typeof NS>
-}): React.JSX.Element {
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    if (disabled) setOpen(false)
-  }, [disabled])
-  return (
-    <Menu
-      open={open && !disabled}
-      portal
-      autoFocus
-      align="end"
-      selection="fill"
-      onClose={() => { setOpen(false) }}
-      onSelect={(action) => {
-        setOpen(false)
-        if (action === 'reveal' || action === 'refile' || action === 'undo') onSelect(action)
-      }}
-      items={[
-        { id: 'reveal', label: t('organizerLedgerActionReveal'), disabled: !canReveal },
-        { id: 'refile', label: t('organizerLedgerActionRefile'), disabled: !canRefile },
-        { id: 'undo', label: t('organizerLedgerActionUndo'), disabled: !canUndo, danger: true },
-      ]}
-      anchor={(
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={disabled}
-          aria-label={t('organizerLedgerMoreLabel', { fileName })}
-          aria-expanded={open && !disabled}
-          aria-haspopup="menu"
-          onClick={() => { setOpen(value => !value) }}
-        >
-          {t('organizerLedgerMore')}
-        </Button>
-      )}
-    />
-  )
-}
-
-function destinationFolder(entry: PetOrganizedEntry): string {
-  const folders = entry.targetPath.split(/[\\/]/u).slice(0, -1)
-  return folders.at(-1) || entry.category
-}
-
-function formatLedgerTimestamp(timestamp: number): {
-  readonly iso: string
-  readonly short: string
-  readonly full: string
-} | null {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return null
-  const date = new Date(timestamp)
-  if (Number.isNaN(date.getTime())) return null
-  const iso = date.toISOString()
-  const nowYear = new Date().getFullYear()
-  const includeYear = date.getFullYear() !== nowYear
-  try {
-    const short = new Intl.DateTimeFormat(undefined, {
-      ...(includeYear ? { year: 'numeric' } : {}),
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(date)
-    const full = new Intl.DateTimeFormat(undefined, {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).format(date)
-    return { iso, short, full }
-  } catch {
-    return { iso, short: iso.slice(0, 16).replace('T', ' '), full: iso }
-  }
+const EMPTY_CATEGORIES_STATE: { readonly loaded: boolean; readonly items: readonly string[] } = {
+  loaded: false,
+  items: [],
 }
 
 function extractErrorDetail(error: unknown): string | undefined {
@@ -175,22 +92,21 @@ export function PetOrganizerLedgerSection({
 }: PetOrganizerLedgerSectionProps): React.JSX.Element {
   const [statusFilter, setStatusFilter] = useState<PetOrganizedEntryStatusFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
-  const [entries, setEntries] = useState<readonly PetOrganizedEntry[]>([])
-  const [hasLoaded, setHasLoaded] = useState(false)
-  const [loading, setLoading] = useState(false)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [categories, setCategories] = useState<readonly string[]>([])
-  const [categoriesLoaded, setCategoriesLoaded] = useState(false)
-  const [categoriesLoading, setCategoriesLoading] = useState(false)
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('')
   const [refilingEntryId, setRefilingEntryId] = useState<string | null>(null)
   const [refileCategory, setRefileCategory] = useState('')
   const [confirmingUndoEntryId, setConfirmingUndoEntryId] = useState<string | null>(null)
   const [busyByEntry, setBusyByEntry] = useState<Readonly<Record<string, EntryBusyKind>>>({})
   const [actionFeedback, setActionFeedback] = useState<LedgerFeedback | null>(null)
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery)
+    }, SEARCH_DEBOUNCE_MS)
+    return () => { window.clearTimeout(timer) }
+  }, [searchQuery])
+
   const mountedRef = useRef(true)
-  const loadAbortRef = useRef<AbortController | null>(null)
-  const categoriesAbortRef = useRef<AbortController | null>(null)
   const actionAbortRefs = useRef<Map<string, AbortController>>(new Map())
 
   useEffect(() => {
@@ -198,10 +114,6 @@ export function PetOrganizerLedgerSection({
     const actionMap = actionAbortRefs.current
     return () => {
       mountedRef.current = false
-      loadAbortRef.current?.abort()
-      loadAbortRef.current = null
-      categoriesAbortRef.current?.abort()
-      categoriesAbortRef.current = null
       for (const controller of actionMap.values()) {
         controller.abort()
       }
@@ -216,44 +128,41 @@ export function PetOrganizerLedgerSection({
     setActionFeedback(null)
   }, [petId])
 
-  const loadEntries = useCallback(async (targetStatus: PetOrganizedEntryStatusFilter): Promise<void> => {
-    if (listOrganizedEntries === undefined) return
-    loadAbortRef.current?.abort()
-    const controller = new AbortController()
-    loadAbortRef.current = controller
-    setLoading(true)
-    setLoadError(null)
-    setConfirmingUndoEntryId(null)
-    try {
-      const nextEntries = await listOrganizedEntries(
-        { limit: DEFAULT_LEDGER_LIMIT, status: targetStatus },
-        controller.signal,
-      )
-      if (controller.signal.aborted || !mountedRef.current) return
-      setEntries(nextEntries)
-      setHasLoaded(true)
-    } catch (error) {
-      if (controller.signal.aborted || !mountedRef.current) return
-      setLoadError(extractErrorDetail(error) ?? t('organizerLedgerActionFailed'))
-    } finally {
-      if (loadAbortRef.current === controller) {
-        loadAbortRef.current = null
-      }
-      if (mountedRef.current) {
-        setLoading(false)
-      }
-    }
-  }, [listOrganizedEntries, t])
+  const {
+    data: entriesState,
+    loading,
+    error: rawLoadError,
+    refresh: refreshEntries,
+    setData: setEntriesState,
+  } = useAbortableResource(
+    async (signal) => {
+      if (listOrganizedEntries === undefined) return EMPTY_ENTRIES_STATE
+      setConfirmingUndoEntryId(null)
+      const items = await listOrganizedEntries({ limit: DEFAULT_LEDGER_LIMIT, status: statusFilter }, signal)
+      return { hasLoaded: true, items }
+    },
+    [listOrganizedEntries, statusFilter],
+    {
+      enabled: listOrganizedEntries !== undefined,
+      initialData: EMPTY_ENTRIES_STATE,
+      resetOnDisable: true,
+    },
+  )
+  const entries = entriesState.items
+  const hasLoaded = entriesState.hasLoaded
+  const loadError = rawLoadError === null ? null : (extractErrorDetail(rawLoadError) ?? t('organizerLedgerActionFailed'))
+  const setEntries = useCallback((updater: (prev: readonly PetOrganizedEntry[]) => readonly PetOrganizedEntry[]): void => {
+    setEntriesState(prev => ({ ...prev, items: updater(prev.items) }))
+  }, [setEntriesState])
 
-  const loadCategories = useCallback(async (): Promise<void> => {
-    if (listOrganizeCategories === undefined) return
-    categoriesAbortRef.current?.abort()
-    const controller = new AbortController()
-    categoriesAbortRef.current = controller
-    setCategoriesLoading(true)
-    try {
-      const listed = await listOrganizeCategories(controller.signal)
-      if (controller.signal.aborted || !mountedRef.current) return
+  const {
+    data: categoriesState,
+    loading: categoriesLoading,
+    refresh: loadCategories,
+  } = useAbortableResource(
+    async (signal) => {
+      if (listOrganizeCategories === undefined) return EMPTY_CATEGORIES_STATE
+      const listed = await listOrganizeCategories(signal)
       const unique: string[] = []
       const seen = new Set<string>()
       for (const raw of listed) {
@@ -262,42 +171,19 @@ export function PetOrganizerLedgerSection({
         seen.add(trimmed)
         unique.push(trimmed)
       }
-      setCategories(unique)
-      setCategoriesLoaded(true)
-    } catch {
-      if (controller.signal.aborted || !mountedRef.current) return
-      setCategoriesLoaded(false)
-    } finally {
-      if (categoriesAbortRef.current === controller) {
-        categoriesAbortRef.current = null
-      }
-      if (mountedRef.current) {
-        setCategoriesLoading(false)
-      }
-    }
-  }, [listOrganizeCategories])
+      return { loaded: true, items: unique }
+    },
+    [listOrganizeCategories],
+    {
+      enabled: listOrganizeCategories !== undefined,
+      initialData: EMPTY_CATEGORIES_STATE,
+      resetOnDisable: true,
+    },
+  )
+  const categories = categoriesState.items
+  const categoriesLoaded = categoriesState.loaded
 
-  useEffect(() => {
-    if (listOrganizedEntries === undefined) {
-      setEntries([])
-      setHasLoaded(false)
-      setLoading(false)
-      setLoadError(null)
-      return
-    }
-    void loadEntries(statusFilter)
-  }, [listOrganizedEntries, loadEntries, statusFilter])
-
-  useEffect(() => {
-    if (listOrganizeCategories === undefined) {
-      setCategories([])
-      setCategoriesLoaded(false)
-      return
-    }
-    void loadCategories()
-  }, [listOrganizeCategories, loadCategories])
-
-  const beginEntryAction = (entryId: string, kind: EntryBusyKind): AbortController => {
+  const beginEntryAction = useCallback((entryId: string, kind: EntryBusyKind): AbortController => {
     const previous = actionAbortRefs.current.get(entryId)
     previous?.abort()
     const controller = new AbortController()
@@ -305,9 +191,9 @@ export function PetOrganizerLedgerSection({
     setBusyByEntry(prev => ({ ...prev, [entryId]: kind }))
     setActionFeedback(null)
     return controller
-  }
+  }, [])
 
-  const endEntryAction = (entryId: string, controller: AbortController): void => {
+  const endEntryAction = useCallback((entryId: string, controller: AbortController): void => {
     if (actionAbortRefs.current.get(entryId) === controller) {
       actionAbortRefs.current.delete(entryId)
     }
@@ -321,18 +207,18 @@ export function PetOrganizerLedgerSection({
         return next
       })
     }
-  }
+  }, [])
 
-  const reportActionError = (detail: string | undefined): void => {
+  const reportActionError = useCallback((detail: string | undefined): void => {
     setActionFeedback({
       tone: 'error',
       message: detail !== undefined && detail.length > 0
         ? t('organizerLedgerActionFailedDetail', { detail })
         : t('organizerLedgerActionFailed'),
     })
-  }
+  }, [t])
 
-  const handleReveal = async (entry: PetOrganizedEntry): Promise<void> => {
+  const handleReveal = useCallback(async (entry: PetOrganizedEntry): Promise<void> => {
     if (!ready || openOrganizedEntry === undefined) return
     const controller = beginEntryAction(entry.entryId, 'reveal')
     try {
@@ -353,9 +239,9 @@ export function PetOrganizerLedgerSection({
     } finally {
       endEntryAction(entry.entryId, controller)
     }
-  }
+  }, [beginEntryAction, endEntryAction, openOrganizedEntry, ready, reportActionError, t])
 
-  const handleToggleRefile = (entry: PetOrganizedEntry): void => {
+  const handleToggleRefile = useCallback((entry: PetOrganizedEntry): void => {
     if (refilingEntryId === entry.entryId) {
       setRefilingEntryId(null)
       setRefileCategory('')
@@ -366,11 +252,11 @@ export function PetOrganizerLedgerSection({
     setConfirmingUndoEntryId(null)
     setActionFeedback(null)
     if (listOrganizeCategories !== undefined && !categoriesLoaded && !categoriesLoading) {
-      void loadCategories()
+      loadCategories()
     }
-  }
+  }, [categoriesLoaded, categoriesLoading, listOrganizeCategories, loadCategories, refilingEntryId])
 
-  const handleConfirmRefile = async (entry: PetOrganizedEntry): Promise<void> => {
+  const handleConfirmRefile = useCallback(async (entry: PetOrganizedEntry): Promise<void> => {
     const nextCategory = refileCategory.trim()
     if (!ready || refileOrganizedEntry === undefined || nextCategory.length === 0 || nextCategory === entry.category) {
       return
@@ -414,9 +300,9 @@ export function PetOrganizerLedgerSection({
     } finally {
       endEntryAction(entry.entryId, controller)
     }
-  }
+  }, [beginEntryAction, endEntryAction, petId, ready, refileCategory, refileOrganizedEntry, reportActionError, setEntries, t, warehouseDir])
 
-  const handleUndo = async (entry: PetOrganizedEntry): Promise<void> => {
+  const handleUndo = useCallback(async (entry: PetOrganizedEntry): Promise<void> => {
     if (!ready || undoOrganizedEntry === undefined) return
     setConfirmingUndoEntryId(null)
     const controller = beginEntryAction(entry.entryId, 'undo')
@@ -448,14 +334,43 @@ export function PetOrganizerLedgerSection({
     } finally {
       endEntryAction(entry.entryId, controller)
     }
-  }
+  }, [beginEntryAction, endEntryAction, ready, refilingEntryId, reportActionError, setEntries, t, undoOrganizedEntry])
+
+  const onRowReveal = useCallback((entry: PetOrganizedEntry) => { void handleReveal(entry) }, [handleReveal])
+  const onRowConfirmUndo = useCallback((entry: PetOrganizedEntry) => { void handleUndo(entry) }, [handleUndo])
+  const onRowConfirmRefile = useCallback((entry: PetOrganizedEntry) => { void handleConfirmRefile(entry) }, [handleConfirmRefile])
+  const onRowStartUndoConfirm = useCallback((entryId: string) => {
+    setRefilingEntryId(null)
+    setRefileCategory('')
+    setConfirmingUndoEntryId(entryId)
+  }, [])
+  const onRowCancelUndo = useCallback(() => { setConfirmingUndoEntryId(null) }, [])
+  const onRowCancelRefile = useCallback(() => {
+    setRefilingEntryId(null)
+    setRefileCategory('')
+  }, [])
+
+  const categoryOptionsMap = useMemo(() => {
+    const baseOptions: readonly LedgerCategoryOption[] = categories.map(cat => ({ value: cat, label: cat }))
+    const byCategory = new Map<string, readonly LedgerCategoryOption[]>()
+    for (const entry of entries) {
+      if (byCategory.has(entry.category)) continue
+      byCategory.set(
+        entry.category,
+        categories.includes(entry.category)
+          ? baseOptions
+          : [{ value: entry.category, label: entry.category }, ...baseOptions],
+      )
+    }
+    return { baseOptions, byCategory }
+  }, [categories, entries])
 
   const statusScopedEntries = useMemo(
     () => entries.filter(entry => matchesStatusFilter(entry, statusFilter)),
     [entries, statusFilter],
   )
 
-  const trimmedSearch = searchQuery.trim().toLowerCase()
+  const trimmedSearch = debouncedSearchQuery.trim().toLowerCase()
   const visibleEntries = useMemo(() => {
     if (trimmedSearch.length === 0) return statusScopedEntries
     return statusScopedEntries.filter(entry => (
@@ -496,7 +411,7 @@ export function PetOrganizerLedgerSection({
             size="sm"
             variant="outline"
             disabled={!ready || loading}
-            onClick={() => { void loadEntries(statusFilter) }}
+            onClick={refreshEntries}
           >
             {t(loading ? 'organizerLedgerRefreshing' : 'organizerLedgerRefresh')}
           </Button>
@@ -575,7 +490,10 @@ export function PetOrganizerLedgerSection({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => { setSearchQuery('') }}
+                  onClick={() => {
+                    setSearchQuery('')
+                    setDebouncedSearchQuery('')
+                  }}
                 >
                   {t('organizerLedgerClearSearch')}
                 </Button>
@@ -585,157 +503,33 @@ export function PetOrganizerLedgerSection({
             {visibleEntries.length > 0 && (
               <ul className={css.organizerLedgerList} aria-label={t('organizerLedgerListLabel')}>
                 {visibleEntries.map((entry) => {
-                  const busyKind = busyByEntry[entry.entryId]
-                  const isRowBusy = busyKind !== undefined
                   const isActiveMoved = entry.status !== 'undone'
                   const isPickerOpen = refilingEntryId === entry.entryId && isActiveMoved
-                  const timestamp = formatLedgerTimestamp(entry.updatedAt || entry.createdAt)
-                  const categoryOptions = (
-                    categories.includes(entry.category)
-                      ? categories
-                      : [entry.category, ...categories]
-                  ).map(category => ({ value: category, label: category }))
-
+                  const isConfirmingUndo = confirmingUndoEntryId === entry.entryId && isActiveMoved
                   return (
-                    <li
+                    <PetOrganizerLedgerRow
                       key={entry.entryId}
-                      className={css.organizerLedgerItem}
-                      data-ledger-entry-id={entry.entryId}
-                      data-ledger-status={entry.status}
-                    >
-                      <div className={css.organizerLedgerItemHead}>
-                        <div className={css.organizerLedgerIdentity}>
-                          <span
-                            className={css.organizerLedgerFileName}
-                            role="group"
-                            title={entry.sourcePath}
-                            aria-label={t('organizerLedgerSourcePathAria', { path: entry.sourcePath })}
-                          >
-                            {entry.fileName}
-                          </span>
-                          <span
-                            className={css.organizerLedgerDestination}
-                            role="group"
-                            title={entry.targetPath}
-                            aria-label={t('organizerLedgerTargetPathAria', { path: entry.targetPath })}
-                          >
-                            {destinationFolder(entry)}
-                          </span>
-                        </div>
-                        <span className={css.organizerLedgerStatus}>
-                          <StateDot state={isActiveMoved ? 'done' : 'idle'} size={7} />
-                          {t(statusBadgeKey(entry.status))}
-                        </span>
-                        {timestamp !== null && (
-                          <time
-                            className={css.organizerLedgerTime}
-                            dateTime={timestamp.iso}
-                            title={timestamp.full}
-                          >
-                            {timestamp.short}
-                          </time>
-                        )}
-                        {isActiveMoved && (
-                          <LedgerMenu
-                            t={t}
-                            fileName={entry.fileName}
-                            disabled={!ready || isRowBusy}
-                            canReveal={openOrganizedEntry !== undefined}
-                            canRefile={refileOrganizedEntry !== undefined}
-                            canUndo={undoOrganizedEntry !== undefined}
-                            onSelect={(action) => {
-                              if (action === 'reveal') {
-                                void handleReveal(entry)
-                              } else if (action === 'refile') {
-                                handleToggleRefile(entry)
-                              } else {
-                                setRefilingEntryId(null)
-                                setRefileCategory('')
-                                setConfirmingUndoEntryId(entry.entryId)
-                              }
-                            }}
-                          />
-                        )}
-                      </div>
-
-                      {isActiveMoved && confirmingUndoEntryId === entry.entryId && (
-                        <div className={css.organizerLedgerActions} role="group" aria-label={t('organizerLedgerActionUndo')}>
-                          <span className={css.hint}>{t('organizerLedgerSourcePathAria', { path: entry.sourcePath })}</span>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className={css.dangerButton}
-                            data-danger-confirm=""
-                            disabled={!ready || isRowBusy || undoOrganizedEntry === undefined}
-                            onClick={() => { void handleUndo(entry) }}
-                          >
-                            {t('organizerLedgerActionUndoConfirm')}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={isRowBusy}
-                            onClick={() => { setConfirmingUndoEntryId(null) }}
-                          >
-                            {t('cancel')}
-                          </Button>
-                        </div>
-                      )}
-
-                      {isPickerOpen && (
-                        <div
-                          className={css.organizerLedgerRefileBar}
-                          data-ledger-refile-picker={entry.entryId}
-                        >
-                          {categoryOptions.length === 0
-                            ? <small className={css.hint}>{t('organizerLedgerRefileNoCategories')}</small>
-                            : (
-                              <>
-                                <div className={css.organizerLedgerRefileSelect}>
-                                  <PetSelectMenu
-                                    label={t('organizerLedgerRefileSelectLabel')}
-                                    value={refileCategory || entry.category}
-                                    options={categoryOptions}
-                                    disabled={!ready || isRowBusy || categoriesLoading}
-                                    onChange={(nextCategory) => { setRefileCategory(nextCategory) }}
-                                  />
-                                </div>
-                                <div className={css.organizerLedgerRefileBtns}>
-                                  <Button
-                                    size="sm"
-                                    variant="primary"
-                                    disabled={
-                                      !ready
-                                      || isRowBusy
-                                      || refileCategory.trim().length === 0
-                                      || refileCategory.trim() === entry.category
-                                    }
-                                    title={
-                                      (refileCategory.trim().length === 0 || refileCategory.trim() === entry.category)
-                                        ? t('disabledHintSelectDifferentCategory')
-                                        : undefined
-                                    }
-                                    onClick={() => { void handleConfirmRefile(entry) }}
-                                  >
-                                    {t('organizerLedgerRefileConfirm')}
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    disabled={isRowBusy}
-                                    onClick={() => {
-                                      setRefilingEntryId(null)
-                                      setRefileCategory('')
-                                    }}
-                                  >
-                                    {t('cancel')}
-                                  </Button>
-                                </div>
-                              </>
-                            )}
-                        </div>
-                      )}
-                    </li>
+                      entry={entry}
+                      ready={ready}
+                      isRowBusy={busyByEntry[entry.entryId] !== undefined}
+                      isConfirmingUndo={isConfirmingUndo}
+                      isPickerOpen={isPickerOpen}
+                      refileCategory={isPickerOpen ? refileCategory : ''}
+                      categoriesLoading={categoriesLoading}
+                      categoryOptions={categoryOptionsMap.byCategory.get(entry.category) ?? categoryOptionsMap.baseOptions}
+                      canReveal={openOrganizedEntry !== undefined}
+                      canRefile={refileOrganizedEntry !== undefined}
+                      canUndo={undoOrganizedEntry !== undefined}
+                      t={t}
+                      onReveal={onRowReveal}
+                      onToggleRefile={handleToggleRefile}
+                      onStartUndoConfirm={onRowStartUndoConfirm}
+                      onConfirmUndo={onRowConfirmUndo}
+                      onCancelUndo={onRowCancelUndo}
+                      onRefileCategoryChange={setRefileCategory}
+                      onConfirmRefile={onRowConfirmRefile}
+                      onCancelRefile={onRowCancelRefile}
+                    />
                   )
                 })}
               </ul>

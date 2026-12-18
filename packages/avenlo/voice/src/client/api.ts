@@ -1,4 +1,6 @@
+import { isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { LiveUiEvent } from '../events.js'
+import { linkAbortSignal } from './audio-utils.js'
 import {
   LIVE_CALLS_ROUTE,
   LIVE_EVENTS_ROUTE,
@@ -14,6 +16,7 @@ import {
   type LiveConnectionCode,
   type LiveFailureKind,
   type VoiceProviderKind,
+  type VoiceCallIntent,
 } from '../kinds.js'
 import type { LiveServerEvent } from '../protocol.js'
 import type { LiveVoice } from '../voices.js'
@@ -23,9 +26,30 @@ export type { LiveUiEvent }
 const CONTROL_HTTP_TIMEOUT_MS = 12_000
 const CALL_START_TIMEOUT_MS = 40_000
 
-export type LiveCallTransport = 'aliyun-websocket'
+import type { WebRtcVideoQosProfile } from './webrtc-qos.js'
+
+export type LiveCallTransport = 'aliyun-websocket' | 'aliyun-webrtc'
+
+/** Real-time WebRTC outbound video telemetry sampled from `RTCPeerConnection.getStats()`. */
+export interface LiveVideoTelemetry {
+  readonly transport: 'aliyun-webrtc'
+  readonly codec: string
+  readonly fps: number
+  readonly width: number
+  readonly height: number
+  readonly bitrateKbps: number
+  readonly framesSent: number
+  readonly capturedAt: number
+  /** Active adaptive H.264 QoS profile (`idle_static | reading | active | turbo`). */
+  readonly qosProfile?: WebRtcVideoQosProfile
+  /** Estimated bandwidth/token reduction percentage vs constant 1.5 Mbps streaming. */
+  readonly estimatedSavingsPct?: number
+}
 
 export interface LiveStatus {
+  skydive?: true
+  /** True when the configured Model Studio workspace supports native WebRTC H.264 video+audio. */
+  webrtc?: boolean
   microphone?: 'missing-audio-entitlement' | 'unknown'
   ready: boolean
   silent?: boolean
@@ -43,10 +67,12 @@ export interface LiveStatus {
   defaultVoice: LiveVoice
 }
 
-export interface LiveCallResponse {
+export interface LiveCallResponse extends VoiceCallIntent {
   callToken: string
   callId: string
   transport: LiveCallTransport
+  /** Server-returned WebRTC Answer SDP when `transport === 'aliyun-webrtc'`. */
+  answer?: string
   audioPath?: string
   voice: LiveVoice
 }
@@ -88,20 +114,20 @@ export class VoicePreviewApiError extends Error {
 }
 
 function liveErrorFromBody(parsed: unknown, status: number, fallback: string): LiveCallError {
-  if (typeof parsed !== 'object' || parsed === null) {
-    return new LiveCallError(fallback, status === 401 ? 'auth' : 'unknown', status, undefined, status)
+  if (!isPlainRecord(parsed)) {
+    return new LiveCallError(fallback, status === 401 ? 'auth' : status >= 500 ? 'network' : 'unknown', status, undefined, status)
   }
-  const record = parsed as { error?: unknown; kind?: unknown; upstreamStatus?: unknown; code?: unknown }
-  const message = typeof record.error === 'string' && record.error.length > 0 ? record.error : fallback
-  const kind = typeof record.kind === 'string' && isLiveFailureKind(record.kind)
-    ? record.kind
+  const message = typeof parsed.error === 'string' && parsed.error.length > 0 ? parsed.error : fallback
+  const kind = typeof parsed.kind === 'string' && isLiveFailureKind(parsed.kind)
+    ? parsed.kind
     : status === 401 ? 'auth'
       : status === 403 ? 'forbidden'
         : status === 429 ? 'quota'
           : status === 409 ? 'session'
-            : 'unknown'
-  const upstream = typeof record.upstreamStatus === 'number' ? record.upstreamStatus : status
-  return new LiveCallError(message, kind, upstream, isLiveClientErrorCode(record.code) ? record.code : undefined, status)
+            : status >= 500 ? 'network'
+              : 'unknown'
+  const upstream = typeof parsed.upstreamStatus === 'number' ? parsed.upstreamStatus : status
+  return new LiveCallError(message, kind, upstream, isLiveClientErrorCode(parsed.code) ? parsed.code : undefined, status)
 }
 
 async function readJson<T>(response: Response): Promise<T> {
@@ -120,10 +146,9 @@ async function readJson<T>(response: Response): Promise<T> {
   return parsed as T
 }
 
-export async function fetchLiveStatus(signal?: AbortSignal): Promise<LiveStatus> {
-  return readJson<LiveStatus>(await fetchWithTimeout(LIVE_STATUS_ROUTE, {
-    ...(signal === undefined ? {} : { signal }),
-  }, CONTROL_HTTP_TIMEOUT_MS))
+export async function fetchLiveStatus(signal?: AbortSignal, skydive = false, dial = false): Promise<LiveStatus> {
+  const route = skydive ? `${LIVE_STATUS_ROUTE}?skydive=1` : dial ? `${LIVE_STATUS_ROUTE}?dial=1` : LIVE_STATUS_ROUTE
+  return readJson<LiveStatus>(await fetchWithTimeout(route, pickDefined({ signal }), CONTROL_HTTP_TIMEOUT_MS))
 }
 
 /**
@@ -142,19 +167,24 @@ export async function fetchVoicePreview(input: {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ kind: input.kind, voiceId: input.voiceId }),
     credentials: 'same-origin',
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...pickDefined({ signal: input.signal }),
   })
   if (!response.ok) {
     let code = 'PREVIEW_FAILED'
     let message = ''
     let supported = true
     try {
-      const parsed = await response.json() as { error?: unknown; message?: unknown; supported?: unknown }
-      if (typeof parsed.error === 'string' && parsed.error.length > 0) code = parsed.error
-      if (typeof parsed.message === 'string' && parsed.message.length > 0) message = parsed.message
-      if (typeof parsed.supported === 'boolean') supported = parsed.supported
-    } catch {
+      const parsed: unknown = await response.json()
+      if (isPlainRecord(parsed)) {
+        if (typeof parsed.error === 'string' && parsed.error.length > 0) code = parsed.error
+        if (typeof parsed.message === 'string' && parsed.message.length > 0) message = parsed.message
+        if (typeof parsed.supported === 'boolean') supported = parsed.supported
+      }
+    } catch (error) {
       // Fall back to status-based error when non-JSON body is returned.
+      if (!(error instanceof SyntaxError)) {
+        console.debug('[avenlo-voice] voice preview error body parse skipped:', error)
+      }
     }
     throw new VoicePreviewApiError(response.status, code, message, supported)
   }
@@ -168,13 +198,10 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
   if (callerSignal?.aborted === true) {
     throw new LiveCallError('Live voice request was cancelled.', 'network', undefined, undefined, undefined, true)
   }
-  const onCallerAbort = (): void => {
+  const detachCallerAbort = linkAbortSignal(callerSignal ?? undefined, () => {
     state.abortedByCaller = true
     abort.abort()
-  }
-  if (callerSignal !== undefined && callerSignal !== null) {
-    callerSignal.addEventListener('abort', onCallerAbort, { once: true })
-  }
+  })
   const timer = globalThis.setTimeout(() => {
     state.timedOut = true
     abort.abort()
@@ -194,37 +221,53 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
     throw error
   } finally {
     globalThis.clearTimeout(timer)
-    callerSignal?.removeEventListener('abort', onCallerAbort)
+    detachCallerAbort()
   }
 }
 
-export async function startLiveCall(input: {
-  sessionId: string
-  voice: LiveVoice
-  signal?: AbortSignal
-}): Promise<LiveCallResponse> {
-  return readJson<LiveCallResponse>(await fetchWithTimeout(LIVE_CALLS_ROUTE, {
+async function postJson<T = unknown>(
+  route: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  return readJson<T>(await fetchWithTimeout(route, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId: input.sessionId, voice: input.voice }),
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  }, CALL_START_TIMEOUT_MS))
+    body: JSON.stringify(payload),
+    ...pickDefined({ signal }),
+  }, timeoutMs))
+}
+
+export async function startLiveCall(input: VoiceCallIntent & {
+  sessionId: string
+  voice: LiveVoice
+  transport?: LiveCallTransport
+  offerSdp?: string
+  signal?: AbortSignal
+}): Promise<LiveCallResponse> {
+  return postJson<LiveCallResponse>(
+    LIVE_CALLS_ROUTE,
+    {
+      sessionId: input.sessionId, voice: input.voice,
+      ...(input.skydive ? { skydive: true, shareScreen: input.shareScreen === true } : {}),
+      ...pickDefined({ transport: input.transport, offerSdp: input.offerSdp }),
+    },
+    CALL_START_TIMEOUT_MS,
+    input.signal,
+  )
 }
 
 export async function stopLiveCall(callToken: string): Promise<void> {
-  await readJson(await fetchWithTimeout(LIVE_STOP_ROUTE, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ callToken }),
-  }, CONTROL_HTTP_TIMEOUT_MS))
+  await postJson(LIVE_STOP_ROUTE, { callToken }, CONTROL_HTTP_TIMEOUT_MS)
 }
 
 async function requestConfirmedStop(payload: { callToken: string } | { sessionId: string }): Promise<void> {
-  const result = await readJson<{ stopped?: boolean; confirmation?: string }>(await fetchWithTimeout(LIVE_STOP_ROUTE, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...payload, requireConfirmation: true }),
-  }, CONTROL_HTTP_TIMEOUT_MS))
+  const result = await postJson<{ stopped?: boolean; confirmation?: string }>(
+    LIVE_STOP_ROUTE,
+    { ...payload, requireConfirmation: true },
+    CONTROL_HTTP_TIMEOUT_MS,
+  )
   if (result.stopped !== true || result.confirmation !== 'provider-close-v1') {
     throw new LiveCallError('Live voice stop was not confirmed.', 'session')
   }
@@ -242,11 +285,7 @@ export async function stopLiveSessionConfirmed(sessionId: string): Promise<void>
 
 /** Ask the provider to cancel the current spoken response; the call stays up. */
 export async function cancelLiveSpeech(callToken: string): Promise<void> {
-  await readJson(await fetchWithTimeout(LIVE_CANCEL_ROUTE, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ callToken }),
-  }, CONTROL_HTTP_TIMEOUT_MS))
+  await postJson(LIVE_CANCEL_ROUTE, { callToken }, CONTROL_HTTP_TIMEOUT_MS)
 }
 
 export function subscribeLiveEvents(
@@ -259,8 +298,11 @@ export function subscribeLiveEvents(
     if (!(message instanceof MessageEvent) || typeof message.data !== 'string') return
     try {
       onEvent(JSON.parse(message.data) as LiveUiEvent)
-    } catch {
+    } catch (error) {
       // Ignore a malformed frame; the next event still updates the UI.
+      if (!(error instanceof SyntaxError)) {
+        console.debug('[avenlo-voice] live event listener handling failed:', error)
+      }
     }
   }
   const handleSourceError = (event: Event): void => {
@@ -277,15 +319,10 @@ export function subscribeLiveEvents(
       kind: 'network',
     })
   }
-  source.addEventListener('phase', handle)
-  source.addEventListener('silent', handle)
-  source.addEventListener('ready', handle)
-  source.addEventListener('transcript', handle)
-  source.addEventListener('reply-text-only', handle)
-  source.addEventListener('task-receipt', handle)
-  source.addEventListener('usage', handle)
+  for (const eventName of ['phase', 'silent', 'ready', 'transcript', 'reply-text-only', 'task-receipt', 'usage', 'closed']) {
+    source.addEventListener(eventName, handle)
+  }
   source.addEventListener('error', handleSourceError)
-  source.addEventListener('closed', handle)
   return () => { source.close() }
 }
 

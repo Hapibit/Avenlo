@@ -3,18 +3,19 @@
  * work-rail positioning, input hit-region computation, and display-change clamping
  * extracted from `pet-document.ts`.
  */
-import type { PetDesktopLayout } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import type { PetDesktopBounds, PetDesktopLayout } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { createPetEdgePeekController, rotatedRegionBounds } from './pet-edge-peek.ts'
 import type { BodyBox } from './pet-motion-runner.ts'
 import {
   indexAtPoint,
-  nearestIndex,
   screenOfBox,
   throwBoundsIn,
   type Rect,
   type ThrowSpace,
 } from './pet-motion/index.ts'
 import {
+  clamp,
+  pickWorkArea,
   requireItem,
   STATUS_GAP,
   type PetAnchorMetrics,
@@ -52,10 +53,13 @@ export interface InputHitRegionParams {
 export interface PetLayoutController {
   readonly geometry: PetDocumentGeometry
   readonly edgePeek: ReturnType<typeof createPetEdgePeekController>
+  readonly getAnchorScreen: () => { x: number; y: number }
   readonly getAnchorMetrics: () => PetAnchorMetrics
   readonly defaultArea: () => Rect
   readonly workAreas: () => Rect[]
   readonly applyLayout: (layout: PetDesktopLayout) => void
+  readonly positionAnchor: (screenX: number, screenY: number) => void
+  readonly syncViewport: (viewport: PetDesktopBounds) => void
   readonly updateBodyHit: () => void
   readonly layoutStatus: () => void
   readonly layoutTodoPanel: (panel: HTMLElement) => void
@@ -65,21 +69,52 @@ export interface PetLayoutController {
   readonly evaluateEdgePeekAtRest: () => void
 }
 
-/**
- * 创建桌宠文档几何、元素排布与穿透命中区计算控制器。
- * @param host - 布局控制器宿主依赖。
- * @returns 布局控制器实例。
- */
+const measuredHeight = (el: HTMLElement): number => {
+  if (el.hidden) return 0
+  const h = el.getBoundingClientRect().height
+  return h > 0 ? h : el.offsetHeight
+}
+
+/** 创建桌宠文档几何、元素排布与穿透命中区计算控制器。 */
 export function createPetLayoutController(host: PetLayoutHost): PetLayoutController {
   const { document: doc, view, container, dom, state } = host
 
-  /** 逻辑宠物锚点与透明窗口分开；只有主进程布局投影可改变其尺寸。 */
   const normalWindow = { width: view.innerWidth, height: view.innerHeight }
   const normalScreen = { x: view.screenX, y: view.screenY }
   const geometry: PetDocumentGeometry = {
     normalWindow,
     normalScreen,
     viewport: { x: view.screenX, y: view.screenY, width: view.innerWidth, height: view.innerHeight },
+  }
+  let anchorBaseLeft = normalScreen.x - geometry.viewport.x
+  let anchorBaseTop = normalScreen.y - geometry.viewport.y
+  const anchorScreen = { x: normalScreen.x, y: normalScreen.y }
+  let lastAnchorTransform = ''
+  let lastBodyHitKey = ''
+  const getAnchorScreen = (): { x: number; y: number } => ({ x: anchorScreen.x, y: anchorScreen.y })
+
+  const applyAnchorTransform = (dx: number, dy: number): void => {
+    const nextTransform = dx === 0 && dy === 0 ? '' : `translate3d(${dx}px, ${dy}px, 0)`
+    if (nextTransform !== lastAnchorTransform) {
+      lastAnchorTransform = nextTransform
+      dom.anchor.style.transform = nextTransform
+    }
+  }
+
+  const positionAnchor = (screenX: number, screenY: number): void => {
+    const targetX = Math.round(screenX)
+    const targetY = Math.round(screenY)
+    anchorScreen.x = targetX
+    anchorScreen.y = targetY
+    applyAnchorTransform(targetX - geometry.viewport.x - anchorBaseLeft, targetY - geometry.viewport.y - anchorBaseTop)
+  }
+
+  const syncViewport = (viewport: PetDesktopBounds): void => {
+    geometry.viewport = { ...viewport }
+    applyAnchorTransform(
+      anchorScreen.x - geometry.viewport.x - anchorBaseLeft,
+      anchorScreen.y - geometry.viewport.y - anchorBaseTop,
+    )
   }
 
   const getAnchorMetrics = (): PetAnchorMetrics => {
@@ -88,20 +123,18 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const height = Math.max(160, anchorRect.height > 0 ? anchorRect.height : normalWindow.height)
     const centerX = anchorRect.width > 0
       ? anchorRect.left + anchorRect.width / 2
-      : normalScreen.x - geometry.viewport.x + normalWindow.width / 2
+      : anchorScreen.x - geometry.viewport.x + normalWindow.width / 2
     const centerY = anchorRect.height > 0
       ? anchorRect.top + anchorRect.height / 2
-      : normalScreen.y - geometry.viewport.y + normalWindow.height / 2
+      : anchorScreen.y - geometry.viewport.y + normalWindow.height / 2
     return { centerX, centerY, width, height }
   }
 
   const defaultArea = (): Rect => {
-    const screen = view.screen as Screen & { availLeft?: number; availTop?: number }
+    const scr = view.screen as Screen & { availLeft?: number; availTop?: number }
     return {
-      x: screen.availLeft ?? 0,
-      y: screen.availTop ?? 0,
-      width: screen.availWidth || view.innerWidth,
-      height: screen.availHeight || view.innerHeight,
+      x: scr.availLeft ?? 0, y: scr.availTop ?? 0,
+      width: scr.availWidth || view.innerWidth, height: scr.availHeight || view.innerHeight,
     }
   }
 
@@ -111,13 +144,9 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
 
   const layoutStatus = (): void => {
     host.syncStatusPill()
-    const areas = workAreas()
-    const centerX = normalScreen.x + normalWindow.width / 2
-    const centerY = normalScreen.y + normalWindow.height / 2
-    const index = indexAtPoint(areas, centerX, centerY)
-    const area = requireItem(areas[index >= 0 ? index : nearestIndex(areas, centerX, centerY)])
-    const originX = normalScreen.x - geometry.viewport.x
-    const originY = normalScreen.y - geometry.viewport.y
+    const area = requireItem(pickWorkArea(workAreas(), anchorScreen.x + normalWindow.width / 2, anchorScreen.y + normalWindow.height / 2))
+    const originX = anchorScreen.x - geometry.viewport.x
+    const originY = anchorScreen.y - geometry.viewport.y
     const pillRect = !dom.statusPill.hidden ? dom.statusPill.getBoundingClientRect() : undefined
     const minX = Math.max(0, area.x - geometry.viewport.x) + 4
     const minY = Math.max(0, area.y - geometry.viewport.y) + 4
@@ -129,38 +158,29 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     const bottom = top + (parseFloat(dom.body.style.height) || 0)
 
     if (!dom.composer.hidden) {
-      const stackLeftInset = Math.max(8, Math.round(minX - originX))
-      const stackRightInset = Math.max(8, Math.round(originX + normalWindow.width - maxX))
-      dom.composerStack.style.left = `${String(stackLeftInset)}px`
-      dom.composerStack.style.right = `${String(stackRightInset)}px`
-      const stagedRect = !dom.stagedFilesBar.hidden ? dom.stagedFilesBar.getBoundingClientRect() : undefined
-      const stagedHeight = stagedRect !== undefined && stagedRect.height > 0
-        ? stagedRect.height
-        : dom.stagedFilesBar.offsetHeight
+      dom.composerStack.style.left = `${String(Math.max(8, Math.round(minX - originX)))}px`
+      dom.composerStack.style.right = `${String(Math.max(8, Math.round(originX + normalWindow.width - maxX)))}px`
+      const stagedHeight = measuredHeight(dom.stagedFilesBar)
       if (!dom.failedInputs.hidden) {
-        const failedOffset = !dom.stagedFilesBar.hidden && stagedHeight > 0 ? stagedHeight + 12 : 6
-        dom.failedInputs.style.setProperty('--pet-failed-above-offset', `${String(failedOffset)}px`)
+        dom.failedInputs.style.setProperty('--pet-failed-above-offset', `${String(stagedHeight > 0 ? stagedHeight + 12 : 6)}px`)
       } else {
         dom.failedInputs.style.removeProperty('--pet-failed-above-offset')
       }
       if (!dom.chatLog.hidden) {
         const stackRect = dom.composerStack.getBoundingClientRect()
-        const roomBelow = workBottom - stackRect.bottom
-        const isAbove = roomBelow < 110
+        const isAbove = workBottom - stackRect.bottom < 110
         dom.chatLog.classList.toggle('is-above', isAbove)
         if (isAbove) {
-          const failedRect = !dom.failedInputs.hidden ? dom.failedInputs.getBoundingClientRect() : undefined
-          const failedHeight = failedRect !== undefined && failedRect.height > 0
-            ? failedRect.height
-            : dom.failedInputs.offsetHeight
-          const blockingAboveHeight = (!dom.failedInputs.hidden && failedHeight > 0 ? failedHeight + 6 : 0)
-            + (!dom.stagedFilesBar.hidden && stagedHeight > 0 ? stagedHeight + 6 : 0)
-          const aboveOffset = blockingAboveHeight > 0 ? blockingAboveHeight + 6 : 6
+          const failedHeight = measuredHeight(dom.failedInputs)
+          const blockingAbove = (failedHeight > 0 ? failedHeight + 6 : 0) + (stagedHeight > 0 ? stagedHeight + 6 : 0)
+          const aboveOffset = blockingAbove > 0 ? blockingAbove + 6 : 6
           dom.chatLog.style.setProperty('--pet-chat-log-above-offset', `${aboveOffset}px`)
           if (stackRect.height > 0) {
-            const faceClearance = Math.floor((bottom - top) * 0.55 + 8 - aboveOffset)
-            const screenClearance = Math.floor(stackRect.top - aboveOffset - minY)
-            const cap = Math.max(0, Math.min(220, Math.max(96, faceClearance), screenClearance))
+            const cap = Math.max(0, Math.min(
+              220,
+              Math.max(96, Math.floor((bottom - top) * 0.55 + 8 - aboveOffset)),
+              Math.floor(stackRect.top - aboveOffset - minY),
+            ))
             dom.chatLog.style.maxHeight = `${cap}px`
           } else {
             dom.chatLog.style.maxHeight = ''
@@ -172,33 +192,31 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       }
     }
 
-    const blockingControls = !dom.composer.hidden
-      ? [
+    let blockingControls: HTMLElement[] = []
+    if (!dom.composer.hidden) {
+      blockingControls = [
         dom.composer,
         ...(!dom.stagedFilesBar.hidden ? [dom.stagedFilesBar] : []),
         ...(!dom.failedInputs.hidden ? [dom.failedInputs] : []),
         ...(!dom.chatLog.hidden && dom.chatLog.classList.contains('is-above') ? [dom.chatLog] : []),
       ]
-      : !dom.callPanel.hidden ? [dom.callPanel]
-        : []
-    const bottomControls = blockingControls.length > 0 ? blockingControls : []
-    const bottomFloor = Math.max(minY, bottomControls.reduce((edge, control) => {
+    } else if (!dom.callPanel.hidden) {
+      blockingControls = [dom.callPanel]
+    }
+    const bottomFloor = Math.max(minY, blockingControls.reduce((edge, control) => {
       const rect = control.getBoundingClientRect()
       return rect.width > 0 && rect.height > 0 && rect.bottom > minY ? Math.min(edge, rect.top - STATUS_GAP) : edge
     }, workBottom))
     const floorEdge = blockingControls.length > 0 ? bottomFloor : workBottom
     dom.status.style.left = ''
     const hasImg = dom.status.classList.contains('has-img')
-    const hasActions = dom.status.classList.contains('has-actions')
-    const maxBubbleWidth = hasImg ? (hasActions ? 290 : 210) : 410
+    const maxBubbleWidth = hasImg ? (dom.status.classList.contains('has-actions') ? 290 : 210) : 410
     dom.status.style.maxWidth = `${Math.max(0, Math.min(maxBubbleWidth, maxX - minX))}px`
     dom.status.style.maxHeight = `${Math.max(0, floorEdge - minY)}px`
     const width = dom.status.offsetWidth
     const height = dom.status.offsetHeight
-    const clamp = (value: number, low: number, high: number): number => Math.max(low, Math.min(value, Math.max(low, high)))
-    const headAnchorTop = top
     let x = clamp((left + right - width) / 2, minX, maxX - width)
-    let y = headAnchorTop - STATUS_GAP - height
+    let y = top - STATUS_GAP - height
     dom.status.classList.toggle('is-off-head', y < minY)
     if (y < minY) {
       if (right + STATUS_GAP + width <= maxX) {
@@ -217,26 +235,15 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     dom.status.style.top = `${y - originY}px`
     dom.status.classList.toggle('is-obscured', width > maxX - minX || height > workBottom - minY || workBottom - minY < 30)
     dom.status.classList.toggle('is-scrollable', dom.status.scrollHeight > dom.status.clientHeight)
-    const bubbleVisible = dom.status.classList.contains('is-on') && !dom.status.classList.contains('is-obscured')
-    if (
-      bubbleVisible
-      && pillRect !== undefined
-      && pillRect.width > 0
-      && pillRect.height > 0
-      && x < pillRect.right
-      && x + width > pillRect.left
-      && y < pillRect.bottom
-      && y + height > pillRect.top
-    ) {
+    const bubbleActive = dom.status.classList.contains('is-on') && !dom.status.classList.contains('is-obscured')
+    if (bubbleActive && pillRect && pillRect.width > 0 && pillRect.height > 0
+      && x < pillRect.right && x + width > pillRect.left && y < pillRect.bottom && y + height > pillRect.top) {
       dom.statusPill.hidden = true
     }
 
     const centerAnchorX = (left + right) / 2
     for (const control of [dom.dock, dom.feedTray, dom.callPanel]) {
-      if (control !== dom.dock && control.hidden) {
-        control.style.left = ''
-        continue
-      }
+      if (control !== dom.dock && control.hidden) { control.style.left = ''; continue }
       const controlW = control.offsetWidth || control.getBoundingClientRect().width
       const clampedCenter = controlW > 0
         ? (controlW >= maxX - minX ? (minX + maxX) / 2 : clamp(centerAnchorX, minX + controlW / 2, maxX - controlW / 2))
@@ -249,26 +256,17 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       dom.workRail.style.maxHeight = `${String(railMaxHeight)}px`
       const railW = dom.workRail.offsetWidth || 176
       const railH = Math.min(railMaxHeight, dom.workRail.offsetHeight || 48)
-      const railEdgePad = maxX - minX >= railW + 8 ? 4 : 0
-      const railMinX = minX + railEdgePad
-      const railMaxX = Math.max(railMinX, maxX - railW - railEdgePad)
-      const bubbleActive = dom.status.classList.contains('is-on') && !dom.status.classList.contains('is-obscured')
+      const pad = maxX - minX >= railW + 8 ? 4 : 0
+      const railMinX = minX + pad
+      const railMaxX = Math.max(railMinX, maxX - railW - pad)
       let railX = clamp((left + right - railW) / 2, railMinX, railMaxX)
       let railY = clamp(top - STATUS_GAP - railH, minY, bottomFloor - railH)
       if (bubbleActive) {
         const belowBubble = Math.max(top + 4, y + height + 8)
-        if (right + 6 <= railMaxX) {
-          railX = right + 6
-          railY = clamp(belowBubble, minY, bottomFloor - railH)
-        } else if (left - 6 - railW >= railMinX) {
-          railX = left - 6 - railW
-          railY = clamp(belowBubble, minY, bottomFloor - railH)
-        } else if (y - 6 - railH >= minY) {
-          railY = y - 6 - railH
-        } else {
-          railX = railMaxX
-          railY = clamp(Math.max(top + 16, y + height + 8), minY, bottomFloor - railH)
-        }
+        if (right + 6 <= railMaxX) { railX = right + 6; railY = clamp(belowBubble, minY, bottomFloor - railH) }
+        else if (left - 6 - railW >= railMinX) { railX = left - 6 - railW; railY = clamp(belowBubble, minY, bottomFloor - railH) }
+        else if (y - 6 - railH >= minY) railY = y - 6 - railH
+        else { railX = railMaxX; railY = clamp(Math.max(top + 16, y + height + 8), minY, bottomFloor - railH) }
       }
       dom.workRail.style.left = `${railX - originX}px`
       dom.workRail.style.top = `${railY - originY}px`
@@ -276,57 +274,83 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     }
   }
 
-  // bodyHit 是视频画布内的近似人物区域，并非透明像素轮廓。
+  const bodyHitRect = (box: BodyBox): Rect => ({
+    x: box.offsetX + box.width * 0.3125,
+    y: box.offsetY + box.height * (50 / 360),
+    width: box.width * 0.375,
+    height: box.height * (285 / 360),
+  })
+
   const updateBodyHit = (): void => {
-    const box = state.current
+    const box: BodyBox = state.current
       ? host.bodyBox(state.current)
       : {
-        width: normalWindow.width,
-        height: Math.min(normalWindow.height, normalWindow.width * 9 / 16),
-        offsetX: 0,
-        offsetY: Math.max(0, (normalWindow.height - normalWindow.width * 9 / 16) / 2),
+        width: normalWindow.width, height: Math.min(normalWindow.height, normalWindow.width * 9 / 16),
+        offsetX: 0, offsetY: Math.max(0, (normalWindow.height - normalWindow.width * 9 / 16) / 2),
       }
-    dom.body.style.left = `${box.offsetX + box.width * 0.3125}px`
-    dom.body.style.top = `${box.offsetY + box.height * (50 / 360)}px`
-    dom.body.style.width = `${box.width * 0.375}px`
-    dom.body.style.height = `${box.height * (285 / 360)}px`
-    dom.body.style.right = 'auto'
-    dom.body.style.bottom = 'auto'
+    const hit = bodyHitRect(box)
     const controlsTop = box.offsetY + box.height * (335 / 360) + 8
-    for (const element of [dom.dock, dom.composerStack, dom.callPanel]) {
-      element.style.top = `${controlsTop}px`
-      element.style.bottom = 'auto'
+    const nextHitKey = `${hit.x}|${hit.y}|${hit.width}|${hit.height}|${controlsTop}`
+    if (nextHitKey !== lastBodyHitKey) {
+      lastBodyHitKey = nextHitKey
+      dom.body.style.left = `${hit.x}px`
+      dom.body.style.top = `${hit.y}px`
+      dom.body.style.width = `${hit.width}px`
+      dom.body.style.height = `${hit.height}px`
+      dom.body.style.right = 'auto'
+      dom.body.style.bottom = 'auto'
+      for (const el of [dom.dock, dom.composerStack, dom.callPanel]) { el.style.top = `${controlsTop}px`; el.style.bottom = 'auto' }
+      dom.feedTray.style.top = `${Math.max(4, controlsTop - 36)}px`
+      dom.feedTray.style.bottom = 'auto'
     }
-    dom.feedTray.style.top = `${Math.max(4, controlsTop - 36)}px`
-    dom.feedTray.style.bottom = 'auto'
-    layoutStatus()
+    if (state.current?.motion?.kind !== 'drag') layoutStatus()
   }
 
   const applyLayout = (layout: PetDesktopLayout): void => {
-    const previousWidth = normalWindow.width
-    const previousHeight = normalWindow.height
-    normalScreen.x = layout.bounds.x
-    normalScreen.y = layout.bounds.y
-    normalWindow.width = layout.bounds.width
-    normalWindow.height = layout.bounds.height
+    const sizeChanged = layout.bounds.width !== normalWindow.width || layout.bounds.height !== normalWindow.height
+    const viewportChanged = layout.viewport.x !== geometry.viewport.x || layout.viewport.y !== geometry.viewport.y
+      || layout.viewport.width !== geometry.viewport.width || layout.viewport.height !== geometry.viewport.height
+    normalScreen.x = layout.bounds.x; normalScreen.y = layout.bounds.y
+    normalWindow.width = layout.bounds.width; normalWindow.height = layout.bounds.height
     geometry.viewport = { ...layout.viewport }
-    dom.anchor.style.left = `${normalScreen.x - geometry.viewport.x}px`
-    dom.anchor.style.top = `${normalScreen.y - geometry.viewport.y}px`
-    dom.anchor.style.right = 'auto'
-    dom.anchor.style.bottom = 'auto'
-    dom.anchor.style.width = `${normalWindow.width}px`
-    dom.anchor.style.height = `${normalWindow.height}px`
-    const sizeChanged = layout.bounds.width !== previousWidth || layout.bounds.height !== previousHeight
-    if (
-      sizeChanged
-      && state.current?.motion !== undefined
-      && (state.current.motion.kind === 'flight' || state.current.motion.kind === 'move' || state.current.motion.kind === 'walk-to')
-    ) {
-      host.stopMotion(state.current)
+    const nextBaseLeft = normalScreen.x - geometry.viewport.x
+    const nextBaseTop = normalScreen.y - geometry.viewport.y
+    if (nextBaseLeft !== anchorBaseLeft || nextBaseTop !== anchorBaseTop || dom.anchor.style.left === '') {
+      anchorBaseLeft = nextBaseLeft
+      anchorBaseTop = nextBaseTop
+      dom.anchor.style.left = `${anchorBaseLeft}px`
+      dom.anchor.style.top = `${anchorBaseTop}px`
+      dom.anchor.style.right = 'auto'; dom.anchor.style.bottom = 'auto'
     }
-    if (sizeChanged && edgePeek.isActive()) {
-      edgePeek.exit(false)
+    if (sizeChanged || dom.anchor.style.width !== `${normalWindow.width}px` || dom.anchor.style.height !== `${normalWindow.height}px`) {
+      dom.anchor.style.width = `${normalWindow.width}px`
+      dom.anchor.style.height = `${normalWindow.height}px`
     }
+    const currentShape = state.current
+    const activeMotion = currentShape?.motion
+    if (sizeChanged && currentShape !== undefined
+      && (activeMotion?.kind === 'flight' || activeMotion?.kind === 'move' || activeMotion?.kind === 'walk-to')) {
+      host.stopMotion(currentShape)
+    }
+    const liveMotion = currentShape?.motion
+    if (liveMotion?.kind === 'drag') {
+      if (sizeChanged) {
+        liveMotion.width = normalWindow.width
+        liveMotion.height = normalWindow.height
+      }
+      positionAnchor(liveMotion.x, liveMotion.y)
+    } else if (!sizeChanged && liveMotion !== undefined) {
+      if (liveMotion.kind === 'flight') {
+        positionAnchor(liveMotion.x - liveMotion.body.offsetX, liveMotion.y - liveMotion.body.offsetY)
+      } else {
+        positionAnchor(anchorScreen.x, anchorScreen.y)
+      }
+    } else {
+      anchorScreen.x = normalScreen.x; anchorScreen.y = normalScreen.y
+      applyAnchorTransform(0, 0)
+    }
+    if (sizeChanged && edgePeek.isActive()) edgePeek.exit(false)
+    if (!sizeChanged && !viewportChanged && liveMotion !== undefined) return
     updateBodyHit()
     host.layoutMenu()
     host.requestInputSync()
@@ -335,17 +359,13 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
   const layoutTodoPanel = (panel: HTMLElement): void => {
     const anchorRect = dom.anchor.getBoundingClientRect()
     const bodyRect = dom.body.getBoundingClientRect()
-    const width = panel.offsetWidth
-    const height = panel.offsetHeight
-    if (width > 0 && height > 0) {
-      const x = Math.max(8, Math.min(view.innerWidth - width - 8, bodyRect.right - width))
-      const above = bodyRect.top - height - 8
-      const y = Math.max(8, Math.min(view.innerHeight - height - 8, above >= 8 ? above : bodyRect.bottom + 8))
-      panel.style.left = `${x - anchorRect.left}px`
-      panel.style.top = `${y - anchorRect.top}px`
-      panel.style.right = 'auto'
-      panel.style.bottom = 'auto'
-    }
+    const width = panel.offsetWidth, height = panel.offsetHeight
+    if (width <= 0 || height <= 0) return
+    const x = clamp(bodyRect.right - width, 8, view.innerWidth - width - 8)
+    const above = bodyRect.top - height - 8
+    const y = clamp(above >= 8 ? above : bodyRect.bottom + 8, 8, view.innerHeight - height - 8)
+    panel.style.left = `${x - anchorRect.left}px`; panel.style.top = `${y - anchorRect.top}px`
+    panel.style.right = 'auto'; panel.style.bottom = 'auto'
   }
 
   const collectInputHitRegions = (params: InputHitRegionParams): { rects: Rect[]; body: Rect } => {
@@ -354,9 +374,7 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       && !dom.status.classList.contains('is-obscured')
     // 注意：.pet-fx-stage 绝不放入 rects，保证破屏特效 100% 鼠标穿透零抢焦点。
     const rects = [
-      dom.dock,
-      dom.feedTray,
-      dom.composer,
+      dom.dock, dom.feedTray, dom.composer,
       ...(dom.composer.hidden || dom.chatLog.hidden ? [] : [dom.chatLog]),
       ...(dom.composer.hidden || dom.stagedFilesBar.hidden ? [] : [dom.stagedFilesBar]),
       ...(dom.composer.hidden ? [] : [dom.failedInputs]),
@@ -368,36 +386,34 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       ...dom.actions.querySelectorAll<HTMLElement>('.pet-menu-column'),
       ...(state.scorePopup ? [...doc.querySelectorAll<HTMLElement>('.pet-score')] : []),
     ]
-      .filter(element => !element.hidden
-        && (element !== dom.dock || (dom.composer.hidden && dom.callPanel.hidden && (dom.dock.classList.contains('is-visible') || params.holdDock)))
-        && (!element.classList.contains('pet-menu-column') || dom.menu.open))
-      .map(element => element.getBoundingClientRect())
+      .filter(el => !el.hidden
+        && (el !== dom.dock || (dom.composer.hidden && dom.callPanel.hidden && (dom.dock.classList.contains('is-visible') || params.holdDock)))
+        && (!el.classList.contains('pet-menu-column') || dom.menu.open))
+      .map(el => el.getBoundingClientRect())
       .filter(rect => rect.width > 0 && rect.height > 0)
       .map(rect => ({ x: rect.x, y: rect.y, width: rect.width, height: rect.height }))
 
     const measured = dom.body.getBoundingClientRect()
-    const rawBodyRect: Rect = measured.width > 0
-      ? { x: measured.x, y: measured.y, width: measured.width, height: measured.height }
-      : {
-        x: normalScreen.x - geometry.viewport.x + (parseFloat(dom.body.style.left) || normalWindow.width * 0.3125),
-        y: normalScreen.y - geometry.viewport.y + (parseFloat(dom.body.style.top) || normalWindow.height * 0.25),
+    let rawBodyRect: Rect
+    if (measured.width > 0) {
+      rawBodyRect = { x: measured.x, y: measured.y, width: measured.width, height: measured.height }
+    } else {
+      rawBodyRect = {
+        x: anchorScreen.x - geometry.viewport.x + (parseFloat(dom.body.style.left) || normalWindow.width * 0.3125),
+        y: anchorScreen.y - geometry.viewport.y + (parseFloat(dom.body.style.top) || normalWindow.height * 0.25),
         width: parseFloat(dom.body.style.width) || normalWindow.width * 0.375,
         height: parseFloat(dom.body.style.height) || normalWindow.height * 0.5,
       }
+    }
     const peekAngle = edgePeek.getAngleDeg()
     const stageRect = dom.stage.getBoundingClientRect()
     const pivotRect: Rect = stageRect.width > 0 && stageRect.height > 0
       ? { x: stageRect.x, y: stageRect.y, width: stageRect.width, height: stageRect.height }
       : {
-        x: normalScreen.x - geometry.viewport.x,
-        y: normalScreen.y - geometry.viewport.y,
-        width: normalWindow.width,
-        height: normalWindow.height,
+        x: anchorScreen.x - geometry.viewport.x, y: anchorScreen.y - geometry.viewport.y,
+        width: normalWindow.width, height: normalWindow.height,
       }
-    const bodyRect = Math.abs(peekAngle) > 0.01
-      ? rotatedRegionBounds(rawBodyRect, pivotRect, peekAngle)
-      : rawBodyRect
-    return { rects, body: bodyRect }
+    return { rects, body: Math.abs(peekAngle) > 0.01 ? rotatedRegionBounds(rawBodyRect, pivotRect, peekAngle) : rawBodyRect }
   }
 
   const reclampMotionForDisplays = (shape: Shape): void => {
@@ -406,46 +422,34 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
       host.stopMotion(shape)
       const box = host.bodyBox(shape)
       const areas = workAreas()
-      if (areas.length > 0) {
-        const centerX = normalScreen.x + box.offsetX + box.width / 2
-        const centerY = normalScreen.y + box.offsetY + box.height / 2
-        if (indexAtPoint(areas, centerX, centerY) < 0) {
-          const target = requireItem(areas[nearestIndex(areas, centerX, centerY)])
-          const bounds = throwBoundsIn(target, box.width, 0, box.height)
-          const clampedX = Math.max(bounds.minX, Math.min(normalScreen.x + box.offsetX, bounds.maxX)) - box.offsetX
-          const clampedY = Math.max(bounds.minY, Math.min(normalScreen.y + box.offsetY, bounds.maxY)) - box.offsetY
-          host.moveWindow(shape, clampedX, clampedY, normalWindow.width, normalWindow.height)
-        }
+      const cx = normalScreen.x + box.offsetX + box.width / 2
+      const cy = normalScreen.y + box.offsetY + box.height / 2
+      if (areas.length > 0 && indexAtPoint(areas, cx, cy) < 0) {
+        const b = throwBoundsIn(requireItem(pickWorkArea(areas, cx, cy)), box.width, 0, box.height)
+        host.moveWindow(shape, clamp(normalScreen.x + box.offsetX, b.minX, b.maxX) - box.offsetX,
+          clamp(normalScreen.y + box.offsetY, b.minY, b.maxY) - box.offsetY, normalWindow.width, normalWindow.height)
       }
-    } else if (shape.motion.kind === 'flight') {
-      const motion = shape.motion
-      const space = host.motionSpace(motion.body)
-      if (space.bounds.length === 0) {
-        host.stopMotion(shape)
-      } else {
-        if (motion.lockScreen >= 0 && motion.lockScreen >= space.bounds.length) {
-          motion.lockScreen = shape.behavior.switches.lockScreen
-            ? Math.max(0, Math.min(screenOfBox(space, motion.x, motion.y), space.bounds.length - 1))
-            : -1
-        }
-        const targetIdx = motion.lockScreen >= 0
-          ? motion.lockScreen
-          : screenOfBox(space, motion.x, motion.y)
-        const panelIdx = indexAtPoint(space.panels, motion.x + motion.body.width / 2, motion.y + motion.body.height / 2)
-        const needsClamp = motion.lockScreen >= 0
-          ? panelIdx !== motion.lockScreen
-          : panelIdx < 0
-        if (needsClamp) {
-          const targetBounds = requireItem(space.bounds[targetIdx])
-          const clampedX = Math.max(targetBounds.minX, Math.min(motion.x, targetBounds.maxX))
-          const clampedY = Math.max(targetBounds.minY, Math.min(motion.y, targetBounds.maxY))
-          if (clampedX !== motion.x) motion.vx = 0
-          if (clampedY !== motion.y) motion.vy = 0
-          motion.x = clampedX
-          motion.y = clampedY
-          host.moveWindow(shape, motion.x - motion.body.offsetX, motion.y - motion.body.offsetY, motion.width, motion.height)
-        }
-      }
+      return
+    }
+    if (shape.motion.kind !== 'flight') return
+    const motion = shape.motion
+    const space = host.motionSpace(motion.body)
+    if (space.bounds.length === 0) { host.stopMotion(shape); return }
+    if (motion.lockScreen >= 0 && motion.lockScreen >= space.bounds.length) {
+      motion.lockScreen = shape.behavior.switches.lockScreen
+        ? clamp(screenOfBox(space, motion.x, motion.y), 0, space.bounds.length - 1)
+        : -1
+    }
+    const targetIdx = motion.lockScreen >= 0 ? motion.lockScreen : screenOfBox(space, motion.x, motion.y)
+    const panelIdx = indexAtPoint(space.panels, motion.x + motion.body.width / 2, motion.y + motion.body.height / 2)
+    if (motion.lockScreen >= 0 ? panelIdx !== motion.lockScreen : panelIdx < 0) {
+      const tb = requireItem(space.bounds[targetIdx])
+      const cx = clamp(motion.x, tb.minX, tb.maxX)
+      const cy = clamp(motion.y, tb.minY, tb.maxY)
+      if (cx !== motion.x) motion.vx = 0
+      if (cy !== motion.y) motion.vy = 0
+      motion.x = cx; motion.y = cy
+      host.moveWindow(shape, motion.x - motion.body.offsetX, motion.y - motion.body.offsetY, motion.width, motion.height)
     }
   }
 
@@ -455,62 +459,40 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     onPose: (pose) => {
       const shape = state.current
       if (state.disposed || shape === undefined || shape.disposed) return
-      const nextTransform = Math.abs(pose.angleDeg) > 0.01 && pose.side !== null
-        ? `rotateZ(${pose.angleDeg.toFixed(2)}deg)`
-        : ''
-      const transformChanged = dom.stage.style.transform !== nextTransform
-      if (nextTransform !== '') {
-        dom.stage.style.transformOrigin = '50% 50%'
-        dom.stage.style.transform = nextTransform
-      } else {
-        dom.stage.style.transformOrigin = ''
-        dom.stage.style.transform = ''
-      }
+      const nextTransform = Math.abs(pose.angleDeg) > 0.01 && pose.side !== null ? `rotateZ(${pose.angleDeg.toFixed(2)}deg)` : ''
+      const changed = dom.stage.style.transform !== nextTransform
+      dom.stage.style.transformOrigin = nextTransform ? '50% 50%' : ''
+      dom.stage.style.transform = nextTransform
       if (pose.state !== 'NORMAL' && pose.windowX !== undefined && shape.motion === undefined) {
         state.edgePeekWindowX = Math.round(pose.windowX)
         host.moveWindow(shape, pose.windowX, normalScreen.y, normalWindow.width, normalWindow.height, true)
       } else if (pose.state === 'NORMAL') {
         state.edgePeekWindowX = undefined
       }
-      if (transformChanged) host.requestInputSync()
+      if (changed) host.requestInputSync()
     },
     onRestore: (restoreX) => {
       const shape = state.current
-      const transformChanged = dom.stage.style.transform !== ''
-      dom.stage.style.transformOrigin = ''
-      dom.stage.style.transform = ''
-      state.edgePeekWindowX = undefined
-      if (transformChanged) host.requestInputSync()
-      if (state.disposed || shape === undefined || shape.disposed || shape.motion !== undefined) return
-      host.moveWindow(shape, restoreX, normalScreen.y, normalWindow.width, normalWindow.height, false)
+      const changed = dom.stage.style.transform !== ''
+      dom.stage.style.transformOrigin = ''; dom.stage.style.transform = ''; state.edgePeekWindowX = undefined
+      if (changed) host.requestInputSync()
+      if (!state.disposed && shape !== undefined && !shape.disposed && shape.motion === undefined) {
+        host.moveWindow(shape, restoreX, normalScreen.y, normalWindow.width, normalWindow.height, false)
+      }
     },
   })
 
   const syncEdgePeekSuppression = (): void => {
     const shape = state.current
-    const shouldSuppress = state.disposed
-      || shape === undefined
-      || shape.disposed
-      || shape.sleep !== 'awake'
-      || shape.work.state !== 'idle'
+    edgePeek.setSuppressed(
+      state.disposed || shape === undefined || shape.disposed || shape.sleep !== 'awake' || shape.work.state !== 'idle'
       || (shape.motion !== undefined && !(shape.motion.kind === 'drag' && !shape.motion.dragging))
-      || Boolean(container.hidden)
-      || doc.hidden
-      || container.dataset.panicHidden === 'true'
-      || state.companionState?.fullscreenSuppressed === true
-      || dom.menu.open
-      || dom.dock.classList.contains('is-visible')
-      || dom.status.classList.contains('is-on')
-      || !dom.composer.hidden
-      || !dom.callPanel.hidden
-      || !dom.workRail.hidden
-      || !dom.feedTray.hidden
-      || !dom.statusPill.hidden
-      || shape.commands.size > 0
-      || shape.callSpeaking
-      || host.isAffectUpset()
-      || state.todoPanel !== undefined
-    edgePeek.setSuppressed(shouldSuppress)
+      || Boolean(container.hidden) || doc.hidden || container.dataset.panicHidden === 'true'
+      || state.companionState?.fullscreenSuppressed === true || dom.menu.open || dom.dock.classList.contains('is-visible')
+      || dom.status.classList.contains('is-on') || !dom.composer.hidden || !dom.callPanel.hidden
+      || !dom.workRail.hidden || !dom.feedTray.hidden || !dom.statusPill.hidden || shape.commands.size > 0
+      || shape.callSpeaking || host.isAffectUpset() || state.todoPanel !== undefined,
+    )
   }
 
   const evaluateEdgePeekAtRest = (): void => {
@@ -518,41 +500,18 @@ export function createPetLayoutController(host: PetLayoutHost): PetLayoutControl
     if (state.disposed || shape === undefined || shape.disposed || !edgePeek.isEnabled()) return
     syncEdgePeekSuppression()
     const box = host.bodyBox(shape)
-    const areas = workAreas()
-    const cx = normalScreen.x + box.offsetX + box.width / 2
-    const cy = normalScreen.y + box.offsetY + box.height / 2
-    const idx = indexAtPoint(areas, cx, cy)
-    const area = areas[idx >= 0 ? idx : nearestIndex(areas, cx, cy)]
+    const area = pickWorkArea(workAreas(), normalScreen.x + box.offsetX + box.width / 2, normalScreen.y + box.offsetY + box.height / 2)
     if (area === undefined) return
     edgePeek.evaluateEdge({
-      windowX: normalScreen.x,
-      windowY: normalScreen.y,
-      windowWidth: normalWindow.width,
-      windowHeight: normalWindow.height,
-      bodyLocal: {
-        x: box.offsetX + box.width * 0.3125,
-        y: box.offsetY + box.height * (50 / 360),
-        width: box.width * 0.375,
-        height: box.height * (285 / 360),
-      },
-      workArea: area,
-      adjacentAreas: host.displayPanels(),
+      windowX: normalScreen.x, windowY: normalScreen.y, windowWidth: normalWindow.width, windowHeight: normalWindow.height,
+      bodyLocal: bodyHitRect(box),
+      workArea: area, adjacentAreas: host.displayPanels(),
     })
   }
 
   return {
-    geometry,
-    edgePeek,
-    getAnchorMetrics,
-    defaultArea,
-    workAreas,
-    applyLayout,
-    updateBodyHit,
-    layoutStatus,
-    layoutTodoPanel,
-    collectInputHitRegions,
-    reclampMotionForDisplays,
-    syncEdgePeekSuppression,
-    evaluateEdgePeekAtRest,
+    geometry, edgePeek, getAnchorScreen, getAnchorMetrics, defaultArea, workAreas, applyLayout, positionAnchor, syncViewport,
+    updateBodyHit, layoutStatus, layoutTodoPanel, collectInputHitRegions, reclampMotionForDisplays,
+    syncEdgePeekSuppression, evaluateEdgePeekAtRest,
   }
 }

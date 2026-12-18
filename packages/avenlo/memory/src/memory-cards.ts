@@ -3,25 +3,15 @@
  * 受控 CAS 外部编辑差异对账（禁止覆写 trustTier 与不可变 Frontmatter 头，带 >50% 误删熔断），
  * 以及零 `git` CLI 依赖的纯 Node.js 工作区 4 级多锚定解析。
  */
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { refuseSecrets } from './evolution.ts'
+import { errorMessage, pickDefined, writeTextAtomic } from './internal-helpers.ts'
+import { reportMemoryUnexpectedFallback } from './ops-log.ts'
 import type { MemoryCardEditDiff, MemoryCardScanReport, MemoryId, MemoryRecord } from './types.ts'
 export type { MemoryCardEditDiff, MemoryCardScanReport } from './types.ts'
-
-async function atomicWriteCardText(targetPath: string, content: string): Promise<void> {
-  await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 })
-  const tmpPath = `${targetPath}.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`
-  await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
-  try {
-    await rename(tmpPath, targetPath)
-  } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => {})
-    throw err
-  }
-}
 
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu
 
@@ -88,7 +78,8 @@ export async function resolveWorkspaceAnchors(rawRoot: string): Promise<Workspac
   let canonicalRoot = resolved
   try {
     canonicalRoot = await realpath(resolved)
-  } catch {
+  } catch (error) {
+    reportMemoryUnexpectedFallback('workspace realpath fallback', error, 'fs')
     canonicalRoot = resolved
   }
   const canonicalRootHash = createHash('sha256').update(canonicalRoot, 'utf8').digest('hex').slice(0, 24)
@@ -117,13 +108,15 @@ export async function resolveWorkspaceAnchors(rawRoot: string): Promise<Workspac
         if (commonRel.length > 0) {
           commonDir = isAbsolute(commonRel) ? commonRel : resolve(gitDir, commonRel)
         }
-      } catch {
+      } catch (error) {
         // 标准非 worktree 仓库无 commondir 文件，commonDir 即 gitDir。
+        reportMemoryUnexpectedFallback('git commondir read fallback', error, 'fs')
       }
       let canonicalCommon = commonDir
       try {
         canonicalCommon = await realpath(commonDir)
-      } catch {
+      } catch (error) {
+        reportMemoryUnexpectedFallback('git commonDir realpath fallback', error, 'fs')
         canonicalCommon = resolve(commonDir)
       }
       gitCommonDirHash = createHash('sha256').update(canonicalCommon, 'utf8').digest('hex').slice(0, 24)
@@ -134,20 +127,21 @@ export async function resolveWorkspaceAnchors(rawRoot: string): Promise<Workspac
         if (urlMatch?.[1]) {
           gitOriginSlug = stripOriginCredentials(urlMatch[1])
         }
-      } catch {
+      } catch (error) {
         // 本地无 remote origin 时忽略。
+        reportMemoryUnexpectedFallback('git origin config read fallback', error, 'fs')
       }
     }
-  } catch {
+  } catch (error) {
     // 非 Git 目录或无读取权限时平滑退回 canonicalRootHash。
+    reportMemoryUnexpectedFallback('git anchor probe fallback', error, 'fs')
   }
 
   return {
     canonicalRoot,
     canonicalRootHash,
     folderSlug,
-    ...(gitCommonDirHash === undefined ? {} : { gitCommonDirHash }),
-    ...(gitOriginSlug === undefined ? {} : { gitOriginSlug }),
+    ...pickDefined({ gitCommonDirHash, gitOriginSlug }),
     primaryAnchor: gitCommonDirHash ?? canonicalRootHash,
   }
 }
@@ -243,7 +237,7 @@ function parseCardBodyFromMarkdown(markdown: string): { readonly id?: string; re
   if (notesStart >= 0) {
     rest = rest.slice(0, notesStart)
   }
-  return { ...(id === undefined ? {} : { id }), body: rest.trim() }
+  return { ...pickDefined({ id }), body: rest.trim() }
 }
 
 /**
@@ -278,19 +272,20 @@ export async function syncMaterializedCards(
     const targetRelPath = record.status !== 'active'
       ? computeCardRelativePath(record)
       : (record.bodyRef ?? computeCardRelativePath(record, {
-        ...(anchorLabel === undefined ? {} : { workspaceAnchorLabel: anchorLabel }),
+        ...pickDefined({ workspaceAnchorLabel: anchorLabel }),
         useTwoLevelBucket,
       }))
     const absPath = join(filesRoot, targetRelPath)
     let existing: string | undefined
     try {
       existing = await readFile(absPath, 'utf8')
-    } catch {
+    } catch (error) {
+      reportMemoryUnexpectedFallback('syncMaterializedCards existing read', error, 'fs')
       existing = undefined
     }
     const content = renderMemoryCardMarkdown(record, existing)
     if (existing !== content) {
-      await atomicWriteCardText(absPath, content)
+      await writeTextAtomic(absPath, content)
     }
     if (record.status !== 'active') {
       const staleCandidates = new Set<string>([
@@ -301,13 +296,44 @@ export async function syncMaterializedCards(
       for (const staleRel of staleCandidates) {
         const staleAbs = join(filesRoot, staleRel)
         if (staleAbs !== absPath) {
-          await rm(staleAbs, { force: true }).catch(() => {})
+          await rm(staleAbs, { force: true }).catch((error: unknown) => {
+            reportMemoryUnexpectedFallback('syncMaterializedCards stale removal', error, 'fs')
+          })
         }
       }
     }
   }
 
-  // 编译只读根 INDEX.md（硬顶 <= 120 行）
+  const subDirForRecord = (row: MemoryRecord): string | undefined => {
+    if (row.domain === 'study') {
+      return `study/${sanitizePathSegment(row.topic ?? 'general', 'general', 28)}`
+    }
+    if (row.scope.kind === 'workspace') {
+      return `workspaces/${sanitizePathSegment(anchorLabelFor(row) ?? row.scope.workspaceId, 'ws', 36)}`
+    }
+    return undefined
+  }
+  const touchedSubDirs = touchedIds === undefined ? undefined : new Set<string>()
+  if (touchedSubDirs !== undefined) {
+    for (const row of toWrite) {
+      const subDir = subDirForRecord(row)
+      if (subDir !== undefined) touchedSubDirs.add(subDir)
+    }
+  }
+
+  const stripUpdatedTimestamp = (md: string): string => md.replace(/^> Active cards: (\d+) \| Updated: [^\n]+$/mu, '> Active cards: $1')
+  const writeIndexIfChanged = async (absIndexPath: string, nextContent: string): Promise<void> => {
+    let existing: string | undefined
+    try {
+      existing = await readFile(absIndexPath, 'utf8')
+    } catch (err: unknown) {
+      reportMemoryUnexpectedFallback('syncMaterializedCards index read', err, 'fs')
+    }
+    if (existing !== undefined && stripUpdatedTimestamp(existing) === stripUpdatedTimestamp(nextContent)) return
+    await writeTextAtomic(absIndexPath, nextContent)
+  }
+
+  // 编译只读根 INDEX.md（硬顶 <= 120 行，内容未变跳过写盘）
   const nowIso = new Date().toISOString()
   const indexLines: string[] = [
     '# Avenlo Memory Index (Read-Only Projection)',
@@ -319,7 +345,7 @@ export async function syncMaterializedCards(
     for (const row of activeRecords) {
       const anchorLabel = anchorLabelFor(row)
       const rel = row.bodyRef ?? computeCardRelativePath(row, {
-        ...(anchorLabel === undefined ? {} : { workspaceAnchorLabel: anchorLabel }),
+        ...pickDefined({ workspaceAnchorLabel: anchorLabel }),
         useTwoLevelBucket,
       })
       const snippet = row.text.replaceAll(/\s+/gu, ' ').trim().slice(0, 72)
@@ -344,18 +370,15 @@ export async function syncMaterializedCards(
       indexLines.push(`- **${bucket}** (${String(items.length)} cards) — e.g. ${sample}`)
     }
   }
-  await atomicWriteCardText(join(filesRoot, 'INDEX.md'), `${indexLines.slice(0, 120).join('\n')}\n`)
+  await writeIndexIfChanged(join(filesRoot, 'INDEX.md'), `${indexLines.slice(0, 120).join('\n')}\n`)
 
-  // 同步派生只读学科子索引 `study/<subject>/INDEX.md` 与工作区子索引 `workspaces/<slug>/INDEX.md`
+  // 同步派生只读学科子索引 `study/<subject>/INDEX.md` 与工作区子索引 `workspaces/<slug>/INDEX.md`（仅重建受 touched 影响的目录）
+  if (touchedSubDirs !== undefined && touchedSubDirs.size === 0) return
   const subGroups = new Map<string, MemoryRecord[]>()
   for (const row of activeRecords) {
-    let subDir: string | undefined
-    if (row.domain === 'study') {
-      subDir = `study/${sanitizePathSegment(row.topic ?? 'general', 'general', 28)}`
-    } else if (row.scope.kind === 'workspace') {
-      subDir = `workspaces/${sanitizePathSegment(anchorLabelFor(row) ?? row.scope.workspaceId, 'ws', 36)}`
-    }
+    const subDir = subDirForRecord(row)
     if (subDir === undefined) continue
+    if (touchedSubDirs !== undefined && !touchedSubDirs.has(subDir)) continue
     const list = subGroups.get(subDir) ?? []
     list.push(row)
     subGroups.set(subDir, list)
@@ -372,7 +395,7 @@ export async function syncMaterializedCards(
       const snippet = row.text.replaceAll(/\s+/gu, ' ').trim().slice(0, 72)
       subLines.push(`- [${row.kind ?? row.category}${row.mastery && row.mastery !== 'active' ? `:${row.mastery}` : ''}] ${snippet} -> \`${rel}\``)
     }
-    await atomicWriteCardText(join(filesRoot, subDir, 'INDEX.md'), `${subLines.slice(0, 80).join('\n')}\n`)
+    await writeIndexIfChanged(join(filesRoot, subDir, 'INDEX.md'), `${subLines.slice(0, 80).join('\n')}\n`)
   }
 }
 
@@ -388,7 +411,8 @@ async function listMarkdownFiles(dir: string): Promise<string[]> {
         results.push(full)
       }
     }
-  } catch {
+  } catch (error) {
+    reportMemoryUnexpectedFallback('listMarkdownFiles readdir fallback', error, 'fs')
     return []
   }
   return results
@@ -415,8 +439,9 @@ export async function scanLocalCardEdits(
       if (parsed.id) {
         diskById.set(parsed.id, { path: relative(join(memoryDir, 'files'), fullPath).replaceAll('\\', '/'), body: parsed.body })
       }
-    } catch {
+    } catch (error) {
       // 跳过无法读取的文件
+      reportMemoryUnexpectedFallback('scanLocalCardEdits read skipped', error, 'fs')
     }
   }
 
@@ -449,7 +474,7 @@ export async function scanLocalCardEdits(
         try {
           refuseSecrets(found.body)
         } catch (err) {
-          blockedReason = err instanceof Error ? err.message : '包含禁止保存的敏感内容'
+          blockedReason = err instanceof Error ? errorMessage(err) : '包含禁止保存的敏感内容'
         }
       }
       diffs.push({
@@ -458,7 +483,7 @@ export async function scanLocalCardEdits(
         kind: 'modified',
         oldText: record.text,
         newText: found.body,
-        ...(blockedReason === undefined ? {} : { blockedReason }),
+        ...pickDefined({ blockedReason }),
       })
     }
   }

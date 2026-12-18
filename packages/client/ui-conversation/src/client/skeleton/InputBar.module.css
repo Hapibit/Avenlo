@@ -503,8 +503,19 @@
   transform: scale(0.93);
 }
 
-/* Call hang-up variant: uses danger red so a concurrent running task's blue
-   Stop circle and the active call's Hang Up circle read as distinct actions. */
+/* Keep cancellation visually distinct from Send and Hang Up. */
+.primary.stop:not(:disabled) {
+  background: var(--dsw-alias-label-primary);
+  color: var(--dsw-alias-bg-layer-1);
+  box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .primary.stop:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-label-primary) 84%, var(--dsw-alias-bg-layer-1));
+  }
+}
+
 .hangUp {
   background: var(--dsw-alias-state-error-primary);
   color: var(--dsw-static-neutral-00, #fff);

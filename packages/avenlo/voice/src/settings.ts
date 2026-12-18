@@ -4,13 +4,14 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { credentialKey, type CredentialProvider, type CredentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialKey, type CredentialKey, type CredentialProvider, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { inferenceUrl } from './aliyun/asr.js'
 import { ALIYUN_TTS_SYSTEM_VOICES, aliyunCustomizationUrl } from './aliyun/voices.js'
 import { ALIYUN_TTS_VOICE_MODEL } from './aliyun/voices.js'
 import { aliyunEndpointRegion, aliyunInferenceBaseUrl, requiresOmniWorkspace, resolveAliyunConfig, type AliyunConfig } from './aliyun/config.js'
 import { aliyunWorkspaceBaseUrl, type AliyunRegion } from './aliyun/protocol.js'
 import { voiceConnectionError, LiveVoiceError } from './failure.js'
+import { asPlainRecord, pickDefined, setBoundedMapEntry } from './host-utils.js'
 import { PLUGIN_ID } from './ids.js'
 import {
   DEFAULT_OPENAI_ASR_MODEL,
@@ -261,12 +262,6 @@ function providerConfigPath(): string {
   return join(dshHomeDir(), PROVIDER_CONFIG_DIR, PROVIDER_CONFIG_FILE)
 }
 
-function objectBody(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined
-}
-
 const MAX_PROVIDER_CONFIG_CACHE_ENTRIES = 32
 
 interface ProviderConfigCacheEntry {
@@ -287,69 +282,70 @@ function touchProviderConfigCache(key: string, entry: ProviderConfigCacheEntry):
   providerConfigCache.set(key, entry)
 }
 
-function setProviderConfigCache(key: string, entry: ProviderConfigCacheEntry): void {
-  if (providerConfigCache.has(key)) {
-    providerConfigCache.delete(key)
-  }
-  providerConfigCache.set(key, entry)
-  while (providerConfigCache.size > MAX_PROVIDER_CONFIG_CACHE_ENTRIES) {
-    const oldestKey = providerConfigCache.keys().next().value
-    if (oldestKey === undefined) break
-    providerConfigCache.delete(oldestKey)
-  }
-}
+const SANITIZE_TRIMMED_STRING_FIELDS = ['model', 'voiceId', 'customVoiceId'] as const
+const SANITIZE_CONTROL_FREE_OPENAI_FIELDS = ['openaiAsrModel', 'openaiTtsModel', 'openaiTtsVoice'] as const
 
 /** 清空进程内语音配置读取缓存（用于测试隔离或显式失效）。 */
 export function clearProviderConfigCache(): void {
   providerConfigCache.clear()
 }
 
+function sanitizeMatchedString(value: unknown, pattern: RegExp): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return pattern.test(trimmed) ? trimmed : undefined
+}
+
+function sanitizeBoundedString(value: unknown, maxLen?: number, rejectControl = false): string | undefined {
+  if (typeof value !== 'string' || (rejectControl && CONTROL_CHAR_RE.test(value))) return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return undefined
+  return maxLen === undefined ? trimmed : trimmed.slice(0, maxLen)
+}
+
+function readAliyunRegion(value: unknown): AliyunRegion | undefined {
+  return value === 'beijing' || value === 'singapore' ? value : undefined
+}
+
+function sanitizeHint(value: unknown, rejectControl = false): string | undefined {
+  return typeof value === 'string' && (!rejectControl || !CONTROL_CHAR_RE.test(value)) && value.length > 0 && value.length <= 8
+    ? value
+    : undefined
+}
+
 function sanitizeStoredProviderConfig(raw: unknown): StoredProviderConfig {
-  const record = objectBody(raw)
+  const record = asPlainRecord(raw)
   if (record === undefined) return {}
   const config: StoredProviderConfig = {}
-  if (isVoiceProviderKind(record.provider)) {
-    config.provider = record.provider
-  }
+  if (isVoiceProviderKind(record.provider)) config.provider = record.provider
   if (record.transportMode === 'omni' || record.transportMode === 'asr-tts') config.transportMode = record.transportMode
   const normalizedSpeechRate = normalizeSpeechRate(record.speechRate)
   if (normalizedSpeechRate !== undefined) config.speechRate = normalizedSpeechRate
-  if (typeof record.workspaceId === 'string' && /^[A-Za-z0-9-]+$/u.test(record.workspaceId.trim())) {
-    config.workspaceId = record.workspaceId.trim()
-  }
-  if (record.region === 'beijing' || record.region === 'singapore') {
-    config.region = record.region
-  }
+  const workspaceId = sanitizeMatchedString(record.workspaceId, /^[A-Za-z0-9-]+$/u)
+  if (workspaceId !== undefined) config.workspaceId = workspaceId
+  const region = readAliyunRegion(record.region)
+  if (region !== undefined) config.region = region
   if (typeof record.baseUrl === 'string') {
     const baseUrl = parseBaseUrl(record.baseUrl)
     if (baseUrl !== undefined) config.baseUrl = baseUrl
   }
-  if (typeof record.model === 'string' && record.model.trim().length > 0) {
-    config.model = record.model.trim()
+  for (const field of SANITIZE_TRIMMED_STRING_FIELDS) {
+    const val = sanitizeBoundedString(record[field])
+    if (val !== undefined) config[field] = val
   }
-  if (typeof record.voiceId === 'string' && record.voiceId.trim().length > 0) {
-    config.voiceId = record.voiceId.trim()
-  }
-  if (typeof record.customVoiceId === 'string' && record.customVoiceId.trim().length > 0) {
-    config.customVoiceId = record.customVoiceId.trim()
-  }
-  if (typeof record.voiceName === 'string' && record.voiceName.trim().length > 0) {
-    config.voiceName = record.voiceName.trim().slice(0, 40)
-  }
+  const voiceName = sanitizeBoundedString(record.voiceName, 40)
+  if (voiceName !== undefined) config.voiceName = voiceName
   if (Array.isArray(record.customVoices)) {
     const voices: StoredCustomVoice[] = []
     for (const entry of record.customVoices) {
-      const item = objectBody(entry)
-      if (item === undefined) continue
-      const id = typeof item.id === 'string' ? item.id.trim() : ''
-      if (id.length === 0) continue
-      const name = typeof item.name === 'string' && item.name.trim().length > 0
-        ? item.name.trim().slice(0, 40)
-        : id
-      const targetModel = typeof item.targetModel === 'string' && item.targetModel.trim().length > 0
-        ? item.targetModel.trim()
-        : undefined
-      voices.push({ id, name, ...targetModel === undefined ? {} : { targetModel } })
+      const item = asPlainRecord(entry)
+      const id = sanitizeBoundedString(item?.id)
+      if (id === undefined) continue
+      voices.push({
+        id,
+        name: sanitizeBoundedString(item?.name, 40) ?? id,
+        ...pickDefined({ targetModel: sanitizeBoundedString(item?.targetModel) }),
+      })
       if (voices.length >= 20) break
     }
     if (voices.length > 0) config.customVoices = voices
@@ -362,85 +358,50 @@ function sanitizeStoredProviderConfig(raw: unknown): StoredProviderConfig {
   if (config.customVoices === undefined && config.customVoiceId !== undefined) {
     config.customVoices = [{ id: config.customVoiceId, name: config.voiceName ?? config.customVoiceId }]
   }
-  if (typeof record.targetModel === 'string' && record.targetModel.trim().length > 0) {
-    config.targetModel = record.targetModel.trim()
-  }
-  if (typeof record.keyHint === 'string' && record.keyHint.length > 0 && record.keyHint.length <= 8) {
-    config.keyHint = record.keyHint
-  }
+  const targetModel = sanitizeBoundedString(record.targetModel)
+  if (targetModel !== undefined) config.targetModel = targetModel
+  const keyHint = sanitizeHint(record.keyHint)
+  if (keyHint !== undefined) config.keyHint = keyHint
   if (typeof record.openaiBaseUrl === 'string') {
     const openaiBaseUrl = parseOpenAiCompatibleBaseUrl(record.openaiBaseUrl)
     if (openaiBaseUrl !== undefined) config.openaiBaseUrl = openaiBaseUrl
   }
-  if (
-    typeof record.openaiAsrModel === 'string'
-    && !CONTROL_CHAR_RE.test(record.openaiAsrModel)
-    && record.openaiAsrModel.trim().length > 0
-  ) {
-    config.openaiAsrModel = record.openaiAsrModel.trim().slice(0, MAX_OPENAI_MODEL_OR_VOICE_LENGTH)
+  for (const field of SANITIZE_CONTROL_FREE_OPENAI_FIELDS) {
+    const val = sanitizeBoundedString(record[field], MAX_OPENAI_MODEL_OR_VOICE_LENGTH, true)
+    if (val !== undefined) config[field] = val
   }
-  if (
-    typeof record.openaiTtsModel === 'string'
-    && !CONTROL_CHAR_RE.test(record.openaiTtsModel)
-    && record.openaiTtsModel.trim().length > 0
-  ) {
-    config.openaiTtsModel = record.openaiTtsModel.trim().slice(0, MAX_OPENAI_MODEL_OR_VOICE_LENGTH)
-  }
-  if (
-    typeof record.openaiTtsVoice === 'string'
-    && !CONTROL_CHAR_RE.test(record.openaiTtsVoice)
-    && record.openaiTtsVoice.trim().length > 0
-  ) {
-    config.openaiTtsVoice = record.openaiTtsVoice.trim().slice(0, MAX_OPENAI_MODEL_OR_VOICE_LENGTH)
-  }
-  if (
-    typeof record.openaiKeyHint === 'string'
-    && !CONTROL_CHAR_RE.test(record.openaiKeyHint)
-    && record.openaiKeyHint.length > 0
-    && record.openaiKeyHint.length <= 8
-  ) {
-    config.openaiKeyHint = record.openaiKeyHint
-  }
-  const whaleRecord = objectBody(record.builtinWhale)
+  const openaiKeyHint = sanitizeHint(record.openaiKeyHint, true)
+  if (openaiKeyHint !== undefined) config.openaiKeyHint = openaiKeyHint
+  const whaleRecord = asPlainRecord(record.builtinWhale)
   if (whaleRecord !== undefined) {
-    const binding: StoredBuiltinWhaleBinding = {}
-    if (typeof whaleRecord.ttsVoiceId === 'string' && whaleRecord.ttsVoiceId.trim().length > 0) {
-      binding.ttsVoiceId = whaleRecord.ttsVoiceId.trim()
-    }
-    if (typeof whaleRecord.omniVoiceId === 'string' && whaleRecord.omniVoiceId.trim().length > 0) {
-      binding.omniVoiceId = whaleRecord.omniVoiceId.trim()
-    }
-    if (whaleRecord.region === 'beijing' || whaleRecord.region === 'singapore') {
-      binding.region = whaleRecord.region
-    }
-    if (typeof whaleRecord.workspaceId === 'string' && /^[A-Za-z0-9-]+$/u.test(whaleRecord.workspaceId.trim())) {
-      binding.workspaceId = whaleRecord.workspaceId.trim()
-    }
-    if (typeof whaleRecord.keyHash === 'string' && /^[0-9a-f]{16}$/u.test(whaleRecord.keyHash)) {
-      binding.keyHash = whaleRecord.keyHash
-    }
-    if (binding.ttsVoiceId !== undefined || binding.omniVoiceId !== undefined) {
-      config.builtinWhale = binding
-    }
+    const binding: StoredBuiltinWhaleBinding = pickDefined({
+      ttsVoiceId: sanitizeBoundedString(whaleRecord.ttsVoiceId),
+      omniVoiceId: sanitizeBoundedString(whaleRecord.omniVoiceId),
+      region: readAliyunRegion(whaleRecord.region),
+      workspaceId: sanitizeMatchedString(whaleRecord.workspaceId, /^[A-Za-z0-9-]+$/u),
+      keyHash: typeof whaleRecord.keyHash === 'string' && /^[0-9a-f]{16}$/u.test(whaleRecord.keyHash) ? whaleRecord.keyHash : undefined,
+    })
+    if (binding.ttsVoiceId !== undefined || binding.omniVoiceId !== undefined) config.builtinWhale = binding
   }
   return config
 }
 
-async function readStoredProviderConfigFromDisk(file: string, key: string): Promise<StoredProviderConfig> {
-  let raw: unknown
-  try {
-    raw = JSON.parse(await readFile(file, 'utf8'))
-  } catch {
-    providerConfigCache.delete(key)
-    return {}
-  }
-  const config = sanitizeStoredProviderConfig(raw)
+async function cacheProviderConfigStat(file: string, key: string, config: StoredProviderConfig): Promise<void> {
   try {
     const info = await stat(file)
-    setProviderConfigCache(key, { mtimeMs: info.mtimeMs, size: info.size, config })
+    setBoundedMapEntry(providerConfigCache, key, { mtimeMs: info.mtimeMs, size: info.size, config }, MAX_PROVIDER_CONFIG_CACHE_ENTRIES)
   } catch {
     providerConfigCache.delete(key)
   }
+}
+
+async function readStoredProviderConfigFromDisk(file: string, key: string): Promise<StoredProviderConfig> {
+  let raw: unknown
+  try { raw = JSON.parse(await readFile(file, 'utf8')) } catch {
+    providerConfigCache.delete(key); return {}
+  }
+  const config = sanitizeStoredProviderConfig(raw)
+  await cacheProviderConfigStat(file, key, config)
   return structuredClone(config)
 }
 
@@ -472,10 +433,25 @@ export async function readStoredProviderConfig(): Promise<StoredProviderConfig> 
 }
 
 const WINDOWS_TRANSIENT_RENAME_ERRORS: ReadonlySet<string> = new Set(['EACCES', 'EBUSY', 'EPERM'])
+const EXPECTED_FS_CLEANUP_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR', 'EPERM', 'EACCES', 'EBUSY', 'ENOSYS', 'ENOTSUP'])
+
+function ignoreExpectedFsCleanup(scope: string) {
+  return (error: unknown): void => {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code !== undefined && EXPECTED_FS_CLEANUP_CODES.has(code)) return
+    console.warn(`[avenlo-voice] ${scope}:`, error)
+  }
+}
 const LOCK_RETRY_INITIAL_MS = 20
 const LOCK_RETRY_MAX_MS = 200
 const LOCK_WAIT_MS = 10_000
 const providerConfigQueues = new Map<string, Promise<void>>()
+
+const sleepMs = (ms: number): Promise<void> => new Promise<void>(resolveSleep => setTimeout(resolveSleep, ms))
+
+function errnoCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null)?.code
+}
 
 async function renameWithWindowsRetry(temp: string, file: string): Promise<void> {
   let delay = 20
@@ -484,69 +460,48 @@ async function renameWithWindowsRetry(temp: string, file: string): Promise<void>
       await rename(temp, file)
       return
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code ?? ''
+      const code = errnoCode(error) ?? ''
       if (process.platform !== 'win32' || !WINDOWS_TRANSIENT_RENAME_ERRORS.has(code) || retries >= 8) {
         throw error
       }
     }
-    await new Promise<void>(resolveSleep => setTimeout(resolveSleep, delay))
+    await sleepMs(delay)
     delay = Math.min(delay * 2, 200)
   }
 }
 
 async function isConfigLockContention(error: unknown, lockPath: string): Promise<boolean> {
-  const code = (error as NodeJS.ErrnoException | null)?.code
+  const code = errnoCode(error)
   if (code === 'EEXIST') return true
   if (code !== 'EPERM') return false
-  try {
-    await lstat(lockPath)
-    return true
-  } catch {
-    return false
-  }
+  try { await lstat(lockPath); return true } catch { return false }
 }
 
 function lockHolderExited(record: string): boolean {
   if (!/^\d+\n$/u.test(record)) return false
   const pid = Number(record.trim())
   if (pid === 0 || pid > 0x7fffffff || pid === process.pid) return false
-  try {
-    process.kill(pid, 0)
-    return false
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ESRCH'
-  }
+  try { process.kill(pid, 0); return false } catch (error) { return errnoCode(error) === 'ESRCH' }
 }
 
 async function takeOverExitedConfigLock(lockPath: string): Promise<boolean> {
   let record: string
-  try {
-    record = await readFile(lockPath, 'utf8')
-  } catch {
-    return false
-  }
+  try { record = await readFile(lockPath, 'utf8') } catch { return false }
   if (!lockHolderExited(record)) return false
   const claim = `${lockPath}.takeover-${createHash('sha256').update(record).digest('hex').slice(0, 16)}`
   try {
     await writeFile(claim, `${String(process.pid)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code
+    const code = errnoCode(error)
     if (code === 'EEXIST' || code === 'EPERM') return false
     throw error
   }
   try {
     const current = await readFile(lockPath, 'utf8').catch(() => undefined)
     if (current !== record || !lockHolderExited(record)) return false
-    try {
-      await rm(lockPath, { force: true })
-      return true
-    } catch {
-      return false
-    }
+    try { await rm(lockPath, { force: true }); return true } catch { return false }
   } finally {
-    await rm(claim, { force: true }).catch(() => {
-      // Best-effort takeover claim cleanup.
-    })
+    await rm(claim, { force: true }).catch(ignoreExpectedFsCleanup('takeover claim cleanup failed'))
   }
 }
 
@@ -562,26 +517,18 @@ async function withProviderConfigLock<T>(file: string, operation: () => Promise<
       break
     } catch (error) {
       if (!await isConfigLockContention(error, lockPath)) {
-        if (process.platform !== 'win32'
-          || (error as NodeJS.ErrnoException | null)?.code !== 'EPERM'
-          || retriedUnconfirmedEperm) throw error
+        if (process.platform !== 'win32' || errnoCode(error) !== 'EPERM' || retriedUnconfirmedEperm) throw error
         retriedUnconfirmedEperm = true
       } else if (await takeOverExitedConfigLock(lockPath)) {
         continue
       }
     }
-    if (Date.now() >= deadline) {
-      throw new Error(`Timed out waiting for voice settings lock at ${lockPath}`)
-    }
-    await new Promise<void>(resolveSleep => setTimeout(resolveSleep, delay))
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for voice settings lock at ${lockPath}`)
+    await sleepMs(delay)
     delay = Math.min(delay * 2, LOCK_RETRY_MAX_MS)
   }
-  try {
-    return await operation()
-  } finally {
-    await rm(lockPath, { force: true }).catch(() => {
-      // Best-effort lock removal.
-    })
+  try { return await operation() } finally {
+    await rm(lockPath, { force: true }).catch(ignoreExpectedFsCleanup('provider config lock removal failed'))
   }
 }
 
@@ -598,22 +545,11 @@ export async function writeProviderConfig(config: StoredProviderConfig): Promise
   try {
     await writeFile(temp, serialized, { encoding: 'utf8', mode: 0o600 })
     await renameWithWindowsRetry(temp, file)
-    await chmod(file, 0o600).catch(() => {
-      // Windows has no POSIX mode bits; the atomic write still owns the value.
-    })
-    try {
-      const parsed: unknown = JSON.parse(serialized)
-      const normalized = sanitizeStoredProviderConfig(parsed)
-      const info = await stat(file)
-      setProviderConfigCache(key, { mtimeMs: info.mtimeMs, size: info.size, config: normalized })
-    } catch {
-      providerConfigCache.delete(key)
-    }
+    await chmod(file, 0o600).catch(ignoreExpectedFsCleanup('provider config chmod skipped'))
+    await cacheProviderConfigStat(file, key, sanitizeStoredProviderConfig(JSON.parse(serialized)))
   } catch (error) {
     providerConfigCache.delete(key)
-    await unlink(temp).catch(() => {
-      // The temp file may never have been created; cleanup is best effort.
-    })
+    await unlink(temp).catch(ignoreExpectedFsCleanup('provider config temp unlink failed'))
     throw error
   }
 }
@@ -672,8 +608,10 @@ export async function resolveAliyunKeyState(ctx: Context): Promise<AliyunKeyStat
   try {
     const current = extractApiKey(await credentials.readRecord(ALIYUN_CREDENTIAL_KEY))
     if (current !== undefined) return { apiKey: current }
-  } catch {
+  } catch (error: unknown) {
     // Fall through to legacy lookup if the primary read fails.
+    const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
+    logger?.debug?.('voice: primary aliyun credential read failed (%s)', error instanceof Error ? error.name : typeof error)
   }
 
   let legacyRecord: Awaited<ReturnType<CredentialProvider['readRecord']>>
@@ -734,14 +672,15 @@ export async function aliyunKeyConfigured(ctx: Context, env: NodeJS.ProcessEnv =
   return (await resolveAliyunConfigFor(ctx, env)).apiKey.length > 0
 }
 
-export async function storeAliyunKey(ctx: Context, apiKey: string): Promise<boolean> {
+async function storeCredentialApiKey(ctx: Context, ref: CredentialKey, apiKey: string): Promise<boolean> {
   const credentials = credentialProvider(ctx)
   if (credentials === undefined || typeof credentials.modifyRecord !== 'function') return false
-  await credentials.modifyRecord(ALIYUN_CREDENTIAL_KEY, () => Promise.resolve({
-    kind: 'api-key' as const,
-    key: apiKey,
-  }))
+  await credentials.modifyRecord(ref, () => Promise.resolve({ kind: 'api-key' as const, key: apiKey }))
   return true
+}
+
+export function storeAliyunKey(ctx: Context, apiKey: string): Promise<boolean> {
+  return storeCredentialApiKey(ctx, ALIYUN_CREDENTIAL_KEY, apiKey)
 }
 
 /**
@@ -765,14 +704,8 @@ export async function readOpenAiCompatibleKey(ctx: Context): Promise<string | un
  * @param apiKey - 待保存的非空密钥。
  * @returns 成功写入时返回 `true`，凭据服务不可用时返回 `false`。
  */
-export async function storeOpenAiCompatibleKey(ctx: Context, apiKey: string): Promise<boolean> {
-  const credentials = credentialProvider(ctx)
-  if (credentials === undefined || typeof credentials.modifyRecord !== 'function') return false
-  await credentials.modifyRecord(OPENAI_COMPATIBLE_CREDENTIAL_KEY, () => Promise.resolve({
-    kind: 'api-key' as const,
-    key: apiKey,
-  }))
-  return true
+export function storeOpenAiCompatibleKey(ctx: Context, apiKey: string): Promise<boolean> {
+  return storeCredentialApiKey(ctx, OPENAI_COMPATIBLE_CREDENTIAL_KEY, apiKey)
 }
 
 /**
@@ -836,7 +769,8 @@ export async function resolveAliyunConfigFor(
     ? await readAliyunKey(ctx)
     : (resolvedKeyOverride === null ? undefined : resolvedKeyOverride)
   const region = resolveConfiguredAliyunRegion(stored, base.region)
-  const workspaceId = stored.workspaceId ?? base.workspaceId
+  const inheritWorkspace = stored.region === undefined || stored.region === base.region
+  const workspaceId = stored.workspaceId ?? (inheritWorkspace ? base.workspaceId : undefined)
   const workspaceBase = workspaceId === undefined
     ? undefined
     : aliyunWorkspaceBaseUrl(workspaceId, region)

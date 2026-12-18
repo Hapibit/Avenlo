@@ -1127,6 +1127,34 @@ describe('collaborative practice slot guard and handoff leases', () => {
     expect(specOnly?.pathHints).toEqual(['binary-search.spec.ts'])
     const excludeProtected = practice.parseExplicitHandoffDirective('帮我把 helper.ts 写完，别碰 practice/binary-search.ts')
     expect(excludeProtected?.pathHints).toEqual(['helper.ts'])
+    // Meta-negation, hypothetical clauses, and self-contradicting negated target paths must fail closed to undefined.
+    for (const rejected of [
+      '帮我把 src/a.ts 写完，不要碰 src/a.ts',
+      '帮我把 src/a.ts 写完，千万别改 src/a.ts',
+      '不是让你帮我写完 src/a.ts',
+      '如果我让你帮我写完 src/a.ts 会怎样',
+      '如果我让你把 auth.ts 写完，你会怎么写？先帮我把 login.ts 写完',
+      '假如我让你把 auth.ts 写完，请帮我把 login.ts 写完',
+      '假设我叫你实现 auth.ts，先帮我把 login.ts 写完',
+      '先帮我把 login.ts 写完，如果我让你把 auth.ts 写完你会怎么写？',
+      '先帮我把 login.ts 写完，给我一个提示就行',
+      'What if I asked you to finish auth.ts? Please finish login.ts for me',
+      'Suppose I told you to implement auth.ts. Please write login.ts for me',
+      '这段直接帮我写完，不要碰 src/a.ts',
+      '帮我把 foo.ts 写完，不要碰 src/foo.ts',
+    ]) {
+      expect(practice.parseExplicitHandoffDirective(rejected), rejected).toBeUndefined()
+    }
+    expect(practice.parseExplicitHandoffDirective('请帮我把 src/a.ts 写完，不要碰 src/b.ts')).toEqual({
+      text: '请帮我把 src/a.ts 写完，不要碰 src/b.ts',
+      pathHints: ['src/a.ts'],
+      symbolHints: [],
+    })
+    expect(practice.parseExplicitHandoffDirective("please finish src/a.ts for me, don't touch src/b.ts")).toEqual({
+      text: "please finish src/a.ts for me, don't touch src/b.ts",
+      pathHints: ['src/a.ts'],
+      symbolHints: [],
+    })
   })
 
   it('uses bounded async hashing for >1MiB protected files, exempts valid .graph.json writes under ** except when corrupt, and reports truncatedAllowCount', async () => {

@@ -2,10 +2,18 @@
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+import { resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
 
 const require = createRequire(import.meta.url)
 const templates = join(dirname(require.resolve('app-builder-lib/package.json')), 'templates/nsis')
 const patched = Symbol.for('@deepseek-ai/dsh-desktop/directory-installer')
+
+function assertSafeNsisDefineValue(name, value) {
+  if (typeof value !== 'string' || /["\r\n]/u.test(value)) {
+    throw new Error(`Unsafe character in NSIS define ${name}`)
+  }
+  return value
+}
 
 function replaceOnce(source, before, after) {
   if (source.split(before).length !== 2) throw new Error(`Desktop NSIS template changed: ${before}`)
@@ -78,6 +86,14 @@ export function installWindowsDirectoryInstaller() {
   const prototype = NsisTarget.prototype
   if (prototype[patched]) return
   prototype[patched] = true
+  const execMakensis = prototype.executeMakensis
+  prototype.executeMakensis = async function (defines, ...args) {
+    const nextDefines = {
+      INSTALLER_BUILD_DIR: join(resolveDesktopTargetBuildPaths().root, 'installer-ui'),
+      ...defines,
+    }
+    return execMakensis.call(this, nextDefines, ...args)
+  }
   const compute = prototype.computeFinalScript
   prototype.computeFinalScript = async function (source, ...args) {
     const directory = join(this.outDir, '.nsis-directory-installer')
@@ -100,7 +116,10 @@ export function installWindowsDirectoryInstaller() {
     const uninstaller = join(directory, 'uninstaller.nsh')
     await writeFile(uninstaller, directoryUninstaller(await readFile(join(templates, 'uninstaller.nsh'), 'utf8')))
     adapted = replaceOnce(adapted, '!include "uninstaller.nsh"', `!include "${uninstaller}"`)
-    return `!define DSH_UPDATER_CACHE_NAME "${this.packager.appInfo.updaterCacheDirName}"\n!define DSH_SEVENZIP_PATH "${tool}"\n!define DSH_SEVENZIP_LICENSE_DIR "${dirname(dirname(sourceTool))}"\n${await compute.call(this, adapted, ...args)}`
+    const updaterCacheName = assertSafeNsisDefineValue('DSH_UPDATER_CACHE_NAME', this.packager.appInfo.updaterCacheDirName)
+    const sevenZipPath = assertSafeNsisDefineValue('DSH_SEVENZIP_PATH', tool)
+    const sevenZipLicenseDir = assertSafeNsisDefineValue('DSH_SEVENZIP_LICENSE_DIR', dirname(dirname(sourceTool)))
+    return `!define DSH_UPDATER_CACHE_NAME "${updaterCacheName}"\n!define DSH_SEVENZIP_PATH "${sevenZipPath}"\n!define DSH_SEVENZIP_LICENSE_DIR "${sevenZipLicenseDir}"\n${await compute.call(this, adapted, ...args)}`
   }
 }
 

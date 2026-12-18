@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto'
 import type { ContentBlock, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { deriveEventMessage, type Session, type SessionSeq } from '@deepseek-ai/dsh-session'
+import type { CompactionFoldMode } from './agent-fold.ts'
 import type { SummaryResult } from './summarizer.ts'
 
 /** Default idle retention in milliseconds for ready background pre-compaction summaries. */
@@ -23,10 +24,12 @@ export interface PreCompactionKey {
   readonly replaceGeneration: number
   /** Canonical routed `provider/model` target identifier. */
   readonly targetKey: string
-  /** Deterministic SHA-256 hex digest over exact seqs, message roles/block types, and lengths in `[start, end]`. */
+  /** Deterministic SHA-256 hex digest over exact seqs, message roles/block types, and content digests in `[start, end]`. */
   readonly rangeDigest: string
   /** Deterministic SHA-256 hex digest over the latest `request/header` tool catalog, or `'no-tools'` when absent. */
   readonly toolsDigest: string
+  /** Fold granularity mode (`'deep'` vs `'granular'`) that produced this pre-compacted summary. */
+  readonly foldMode: CompactionFoldMode
 }
 
 /** Options configuring {@link PreCompactionCache}. */
@@ -53,25 +56,29 @@ interface PreCompactionEntry {
 
 const toolsDigestCache = new WeakMap<readonly ToolSchema[], string>()
 
+function contentDigest(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
 function blockSignature(block: ContentBlock): string {
   switch (block.type) {
     case 'text':
-      return `text:${String(block.text.length)}`
+      return `text:${String(block.text.length)}:${contentDigest(block.text)}`
     case 'reasoning':
-      return `reasoning:${String(block.text.length)}`
+      return `reasoning:${String(block.text.length)}:${contentDigest(block.text)}`
     case 'image':
       return `image:${block.attachment.attachmentId}:${block.offloaded === true ? '1' : '0'}`
     case 'file':
       return `file:${block.attachment.attachmentId}:${String(block.attachment.bytes)}`
     case 'tool-call':
-      return `tool-call:${block.name}:${String(block.arguments.length)}`
+      return `tool-call:${block.name}:${String(block.arguments.length)}:${contentDigest(block.arguments)}`
     case 'tool-addition':
       return `tool-addition:${block.toolName}`
     case 'tool-removal':
       return `tool-removal:${block.toolName}`
     default: {
       const other: { readonly type: string } = block
-      return `other:${other.type}`
+      return `other:${other.type}:${contentDigest(stableJsonStringify(other))}`
     }
   }
 }
@@ -166,8 +173,8 @@ export function computeToolsDigest(session: Session): string {
 }
 
 /**
- * Compute a fast deterministic digest over the exact seqs, message roles, block
- * types, and content lengths in `[start, end]` (plus any leading system head).
+ * Compute a deterministic digest over the exact seqs, message roles, block
+ * types, and content digests in `[start, end]` (plus any leading system head).
  * @param session - session supplying the surface events and projection state.
  * @param shadowedSeqs - ordered surface node seqs covering `[start, end]`.
  * @returns deterministic SHA-256 hex digest.
@@ -226,6 +233,7 @@ export function buildPreCompactionKey(
   end: SessionSeq,
   shadowedSeqs: readonly SessionSeq[],
   targetKey: string,
+  foldMode: CompactionFoldMode = 'deep',
 ): PreCompactionKey {
   return Object.freeze({
     start,
@@ -234,6 +242,7 @@ export function buildPreCompactionKey(
     targetKey,
     rangeDigest: computeRangeDigest(session, shadowedSeqs),
     toolsDigest: computeToolsDigest(session),
+    foldMode,
   })
 }
 
@@ -250,6 +259,7 @@ export function preCompactionKeysEqual(a: PreCompactionKey, b: PreCompactionKey)
     && a.targetKey === b.targetKey
     && a.rangeDigest === b.rangeDigest
     && a.toolsDigest === b.toolsDigest
+    && a.foldMode === b.foldMode
 }
 
 /**

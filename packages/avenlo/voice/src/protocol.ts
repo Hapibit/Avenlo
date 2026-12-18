@@ -36,10 +36,10 @@ export type LiveServerEvent =
     session: { id: string; instructions?: string }
   }
   | { type: 'output_audio.delta'; audio: string }
-  | { type: 'input_transcript.added' | 'output_transcript.added'; item: { text: string } }
-  | { type: 'turn.created'; turn: { role: 'user' | 'assistant'; transcript: string } }
-  | { type: 'turn.delta'; delta: string }
-  | { type: 'turn.done'; turn: { role: 'user' | 'assistant'; transcript: string } }
+  | { type: 'input_transcript.added' | 'output_transcript.added'; item: { text: string; itemId?: string; snapshot?: boolean } }
+  | { type: 'turn.created'; turn: { role: 'user' | 'assistant'; transcript: string }; responseId?: string }
+  | { type: 'turn.delta'; delta: string; responseId?: string }
+  | { type: 'turn.done'; turn: { role: 'user' | 'assistant'; transcript: string }; responseId?: string }
   | { type: 'user.speech.started'; itemId?: string }
   | {
     type: 'delegation.created'
@@ -223,10 +223,6 @@ export function parseUsageMetrics(payload: UnknownRecord): LiveUsageMetric[] {
     addUsageMetric(metrics, seen, name, value)
   }
   return metrics
-}
-
-export function formatLiveUsageMetrics(metrics: readonly LiveUsageMetric[]): string {
-  return metrics.map(metric => `${metric.name} ${metric.value}`).join(' · ')
 }
 
 export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {

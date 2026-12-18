@@ -123,68 +123,17 @@ const PENTATONIC_RATIOS = [0.944, 1.0, 1.059, 1.122, 1.189, 1.26] as const
 const LONG_DECAY_CURVE = [1.0, 1.0, 0.98, 0.91, 0.83, 0.74, 0.66, 0.58, 0.51] as const
 
 const SYSTEM_STATUS_PREFIXES = [
-  // pet-document.ts labels & renderer lifecycle statuses
-  '等待所属会话连接桌宠',
-  '等待连接',
-  '正在准备形象',
-  '准备形象',
-  '形象素材准备失败',
-  '桌宠连接暂不可用',
-  '无法识别桌宠消息',
-  '当前形象尚未就绪',
-  '已入睡',
-  '已保留原形象',
-  '形象已准备',
-  '桌宠画面恢复失败',
-  '动作播放失败',
-  '睡眠动作播放失败',
-  '无法连接桌面桥接',
-  '收到未知桌面消息',
-  '动作未执行：',
-  // Balance, whisper, and file-drop error/status notices
-  '正在查询余额',
-  '余额不可用',
-  '余额查询失败',
-  '正在想',
-  '碎碎念暂不可用',
-  '拖入文件发送失败',
-  '附带文件发送失败',
-  '发送附带文件失败',
-  '没有读到可用的文件内容',
-  '投喂文件未完成',
-  '已将附带文件发送到对话',
-  '当前对话暂不支持直接读取内联媒体',
-  // Voice call & PTT status notices
-  '正在接通语音',
-  '桌宠正在说话',
-  '正在处理这轮对话',
-  '通话已静音',
-  '通话中',
-  '通话已结束',
-  '通话失败',
-  '通话停止未确认',
-  '语音模块尚未接通',
-  '多宠语音暂未接通',
-  '当前没有进行中的通话',
-  '已打断当前语音',
-  '正在按住对讲',
-  '已松开对讲',
-  '正在识别发送',
-  '正在听你说',
-  '正在听写',
-  // Chat composer & session status notices
-  '正在发送',
-  '已发送到对话',
-  '已切换会话',
-  '已切换对话',
-  '已回应',
-  '发送失败',
-  '发送未确认',
-  '消息须为',
-  '待处理消息已满',
-  '此消息重试次数已达上限',
-  '请先发送或清空当前草稿',
-  '请先选择一个对话',
+  '等待所属会话连接桌宠', '等待连接', '正在准备形象', '准备形象', '形象素材准备失败', '桌宠连接暂不可用',
+  '无法识别桌宠消息', '当前形象尚未就绪', '已入睡', '已保留原形象', '形象已准备', '桌宠画面恢复失败',
+  '动作播放失败', '睡眠动作播放失败', '无法连接桌面桥接', '收到未知桌面消息', '动作未执行：',
+  '正在查询余额', '余额不可用', '余额查询失败', '正在想', '碎碎念暂不可用', '拖入文件发送失败',
+  '附带文件发送失败', '发送附带文件失败', '没有读到可用的文件内容', '投喂文件未完成',
+  '已将附带文件发送到对话', '当前对话暂不支持直接读取内联媒体',
+  '正在接通语音', '桌宠正在说话', '正在处理这轮对话', '通话已静音', '通话中', '通话已结束', '通话失败',
+  '通话停止未确认', '语音模块尚未接通', '多宠语音暂未接通', '当前没有进行中的通话', '已打断当前语音',
+  '正在按住对讲', '已松开对讲', '正在识别发送', '正在听你说', '正在听写',
+  '正在发送', '已发送到对话', '已切换会话', '已切换对话', '已回应', '发送失败', '发送未确认',
+  '消息须为', '待处理消息已满', '此消息重试次数已达上限', '请先发送或清空当前草稿', '请先选择一个对话',
   '无法打开新会话',
 ] as const
 
@@ -216,160 +165,76 @@ interface VoiceProfileTuning {
 }
 
 const VOICE_PROFILE_TUNINGS: Record<Exclude<PetSpeechVoiceProfile, 'off'>, VoiceProfileTuning> = {
-  soft: {
-    baseHzScale: 1,
-    filterHzScale: 1,
-    durationScale: 1,
-    stepScale: 1,
-    harmonicGainRatio: 0.24,
-    filterQ: 1.35,
-  },
-  bright: {
-    baseHzScale: 1.14,
-    filterHzScale: 1.18,
-    durationScale: 0.96,
-    stepScale: 0.96,
-    harmonicGainRatio: 0.28,
-    filterQ: 1.25,
-  },
-  'warm-low': {
-    baseHzScale: 0.78,
-    filterHzScale: 0.78,
-    durationScale: 1.08,
-    stepScale: 1.04,
-    harmonicGainRatio: 0.18,
-    filterQ: 1.1,
-  },
-  crisp: {
-    baseHzScale: 1.06,
-    filterHzScale: 1.24,
-    durationScale: 0.78,
-    stepScale: 0.88,
-    harmonicGainRatio: 0.34,
-    filterQ: 1.45,
-  },
+  soft: { baseHzScale: 1, filterHzScale: 1, durationScale: 1, stepScale: 1, harmonicGainRatio: 0.24, filterQ: 1.35 },
+  bright: { baseHzScale: 1.14, filterHzScale: 1.18, durationScale: 0.96, stepScale: 0.96, harmonicGainRatio: 0.28, filterQ: 1.25 },
+  'warm-low': { baseHzScale: 0.78, filterHzScale: 0.78, durationScale: 1.08, stepScale: 1.04, harmonicGainRatio: 0.18, filterQ: 1.1 },
+  crisp: { baseHzScale: 1.06, filterHzScale: 1.24, durationScale: 0.78, stepScale: 0.88, harmonicGainRatio: 0.34, filterQ: 1.45 },
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value))
+const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(max, value))
+
+interface MoodMatchCtx {
+  affect: string
+  affectPhase: string
+  resting: string
+  sleepiness: number
+  anger: number
+  valence: number
+  energy: number
+  warmth: number
 }
+
+const MOOD_PRESETS: ReadonlyArray<{
+  readonly match: (ctx: MoodMatchCtx) => boolean
+  readonly profile: MoodVoiceProfile
+}> = [
+  {
+    match: c => c.sleepiness >= 0.62 || c.resting === 'nap' || c.resting === 'sleep'
+      || c.affect === 'sleepy' || c.affect === 'tired' || c.affectPhase === 'groggy',
+    profile: { baseHz: 372, filterHz: 1280, stepMs: 110, durationMs: 68, gainScale: 0.74, pitchSwing: 0.75 },
+  },
+  {
+    match: c => c.anger >= 0.45 || ['sulking', 'pout', 'grumpy', 'angry'].includes(c.affect)
+      || ['sulking', 'protest', 'tail-slap'].includes(c.affectPhase),
+    profile: { baseHz: 404, filterHz: 1480, stepMs: 88, durationMs: 56, gainScale: 0.94, pitchSwing: 1.05 },
+  },
+  {
+    match: c => c.affect === 'tsundere' || c.affectPhase === 'warn',
+    profile: { baseHz: 432, filterHz: 1620, stepMs: 82, durationMs: 52, gainScale: 0.96, pitchSwing: 1.12 },
+  },
+  {
+    match: c => c.affect === 'shy',
+    profile: { baseHz: 486, filterHz: 1520, stepMs: 96, durationMs: 56, gainScale: 0.82, pitchSwing: 0.88 },
+  },
+  {
+    match: c => c.affect === 'curious',
+    profile: { baseHz: 492, filterHz: 1840, stepMs: 82, durationMs: 56, gainScale: 0.97, pitchSwing: 1.2 },
+  },
+  {
+    match: c => ['happy', 'playful', 'celebrate', 'excited'].includes(c.affect) || (c.valence >= 0.68 && c.energy >= 0.62),
+    profile: { baseHz: 508, filterHz: 1920, stepMs: 78, durationMs: 54, gainScale: 1.03, pitchSwing: 1.15 },
+  },
+  {
+    match: c => ['warm', 'comfort', 'gentle'].includes(c.affect) || c.warmth >= 0.72,
+    profile: { baseHz: 446, filterHz: 1560, stepMs: 92, durationMs: 62, gainScale: 0.92, pitchSwing: 0.9 },
+  },
+]
 
 function resolveMoodProfile(mood?: PetSpeechSfxMood): MoodVoiceProfile {
-  const affect = mood?.chatAffect?.toLowerCase() ?? ''
-  const affectPhase = mood?.affectPhase?.toLowerCase() ?? ''
-  const resting = mood?.resting?.toLowerCase() ?? ''
-  const sleepiness = mood?.sleepiness ?? 0
-  const anger = mood?.anger ?? 0
-  const valence = mood?.valence ?? 0.55
-  const energy = mood?.energy ?? 0.55
-  const warmth = mood?.warmth ?? 0.55
-
-  if (
-    sleepiness >= 0.62
-    || resting === 'nap'
-    || resting === 'sleep'
-    || affect === 'sleepy'
-    || affect === 'tired'
-    || affectPhase === 'groggy'
-  ) {
-    return {
-      baseHz: 372,
-      filterHz: 1280,
-      stepMs: 110,
-      durationMs: 68,
-      gainScale: 0.74,
-      pitchSwing: 0.75,
-    }
+  const ctx: MoodMatchCtx = {
+    affect: mood?.chatAffect?.toLowerCase() ?? '',
+    affectPhase: mood?.affectPhase?.toLowerCase() ?? '',
+    resting: mood?.resting?.toLowerCase() ?? '',
+    sleepiness: mood?.sleepiness ?? 0,
+    anger: mood?.anger ?? 0,
+    valence: mood?.valence ?? 0.55,
+    energy: mood?.energy ?? 0.55,
+    warmth: mood?.warmth ?? 0.55,
   }
-
-  if (
-    anger >= 0.45
-    || affect === 'sulking'
-    || affect === 'pout'
-    || affect === 'grumpy'
-    || affect === 'angry'
-    || affectPhase === 'sulking'
-    || affectPhase === 'protest'
-    || affectPhase === 'tail-slap'
-  ) {
-    return {
-      baseHz: 404,
-      filterHz: 1480,
-      stepMs: 88,
-      durationMs: 56,
-      gainScale: 0.94,
-      pitchSwing: 1.05,
-    }
-  }
-
-  if (affect === 'tsundere' || affectPhase === 'warn') {
-    return {
-      baseHz: 432,
-      filterHz: 1620,
-      stepMs: 82,
-      durationMs: 52,
-      gainScale: 0.96,
-      pitchSwing: 1.12,
-    }
-  }
-
-  if (affect === 'shy') {
-    return {
-      baseHz: 486,
-      filterHz: 1520,
-      stepMs: 96,
-      durationMs: 56,
-      gainScale: 0.82,
-      pitchSwing: 0.88,
-    }
-  }
-
-  if (affect === 'curious') {
-    return {
-      baseHz: 492,
-      filterHz: 1840,
-      stepMs: 82,
-      durationMs: 56,
-      gainScale: 0.97,
-      pitchSwing: 1.2,
-    }
-  }
-
-  if (
-    affect === 'happy'
-    || affect === 'playful'
-    || affect === 'celebrate'
-    || affect === 'excited'
-    || (valence >= 0.68 && energy >= 0.62)
-  ) {
-    return {
-      baseHz: 508,
-      filterHz: 1920,
-      stepMs: 78,
-      durationMs: 54,
-      gainScale: 1.03,
-      pitchSwing: 1.15,
-    }
-  }
-
-  if (
-    affect === 'warm'
-    || affect === 'comfort'
-    || affect === 'gentle'
-    || warmth >= 0.72
-  ) {
-    return {
-      baseHz: 446,
-      filterHz: 1560,
-      stepMs: 92,
-      durationMs: 62,
-      gainScale: 0.92,
-      pitchSwing: 0.9,
-    }
-  }
-
-  const valenceOffset = (clamp(valence, 0, 1) - 0.55) * 44
-  const energyOffset = (clamp(energy, 0, 1) - 0.55) * 28
+  const hit = MOOD_PRESETS.find(preset => preset.match(ctx))
+  if (hit !== undefined) return hit.profile
+  const valenceOffset = (clamp(ctx.valence, 0, 1) - 0.55) * 44
+  const energyOffset = (clamp(ctx.energy, 0, 1) - 0.55) * 28
   return {
     baseHz: Math.round(clamp(462 + valenceOffset + energyOffset, 390, 535)),
     filterHz: Math.round(clamp(1680 + energyOffset * 8, 1380, 1980)),
@@ -386,10 +251,7 @@ function resolveMoodProfile(mood?: PetSpeechSfxMood): MoodVoiceProfile {
  */
 export function shouldPlaySpeechSfxForText(rawText: string): boolean {
   const text = rawText.trim()
-  if (text.length === 0) return false
-  for (const prefix of SYSTEM_STATUS_PREFIXES) {
-    if (text.startsWith(prefix)) return false
-  }
+  if (text.length === 0 || SYSTEM_STATUS_PREFIXES.some(prefix => text.startsWith(prefix))) return false
   for (const ch of text) {
     if (CJK_RE.test(ch) || LATIN_WORD_CHAR_RE.test(ch)) return true
   }
@@ -406,6 +268,47 @@ interface MutableSyllable {
   gain: number
   harmonicGain: number
   char: string
+}
+
+function applyPunctuationProsody(
+  ch: string,
+  prev: MutableSyllable | undefined,
+  harmonicGainRatio: number,
+): number {
+  if (QUESTION_RE.test(ch)) {
+    if (prev !== undefined) {
+      prev.startHz = Math.round(clamp(prev.startHz * 1.05, 180, 1100))
+      prev.endHz = Math.round(clamp(prev.startHz * 1.13, 190, 1200))
+      prev.harmonicHz = Math.round(prev.startHz * 2)
+    }
+    return 118
+  }
+  if (EXCLAIM_RE.test(ch)) {
+    if (prev !== undefined) {
+      prev.startHz = Math.round(clamp(prev.startHz * 1.07, 180, 1120))
+      prev.endHz = Math.round(clamp(prev.endHz * 1.08, 180, 1200))
+      prev.harmonicHz = Math.round(prev.startHz * 2)
+      prev.gain = Number(clamp(prev.gain * 1.09, 0.008, MAX_SYLLABLE_GAIN).toFixed(4))
+      prev.harmonicGain = Number((prev.gain * harmonicGainRatio).toFixed(4))
+    }
+    return 102
+  }
+  if (TILDE_RE.test(ch)) {
+    if (prev !== undefined) {
+      prev.durationMs = Math.round(prev.durationMs * 1.16)
+      prev.endHz = Math.round(clamp(prev.startHz * 1.06, 180, 1160))
+    }
+    return 88
+  }
+  if (PERIOD_RE.test(ch)) {
+    if (prev !== undefined) {
+      prev.endHz = Math.round(clamp(prev.startHz * 0.93, 160, 1080))
+    }
+    return 120
+  }
+  if (ELLIPSIS_RE.test(ch)) return 110
+  if (SOFT_PAUSE_RE.test(ch)) return 82
+  return 0
 }
 
 /**
@@ -455,15 +358,12 @@ export function planSpeechSyllables(
     const tunedRatio = 1 + (baseRatio - 1) * profile.pitchSwing
     const microDetune = 1 + (((code * 13 + idx * 17) % 7) - 3) * 0.005
     const startHz = Math.round(clamp(profile.baseHz * tunedRatio * microDetune, 180, 1080))
-    const glideRatio = idx % 2 === 0 ? 1.038 : 0.978
-    const endHz = Math.round(clamp(startHz * glideRatio, 160, 1160))
+    const endHz = Math.round(clamp(startHz * (idx % 2 === 0 ? 1.038 : 0.978), 160, 1160))
     const decay = LONG_DECAY_CURVE[idx] ?? 0.5
     const gain = Number(clamp(0.039 * profile.gainScale * decay, 0.008, MAX_SYLLABLE_GAIN).toFixed(4))
     const harmonicGain = Number((gain * tuning.harmonicGainRatio).toFixed(4))
 
-    if (idx > 0) {
-      cursorMs += profile.stepMs + pendingPauseMs
-    }
+    if (idx > 0) cursorMs += profile.stepMs + pendingPauseMs
     pendingPauseMs = 0
 
     syllables.push({
@@ -486,13 +386,9 @@ export function planSpeechSyllables(
     if (CJK_RE.test(ch)) {
       cjkCount += 1
       // First 4 CJK characters play naturally; beyond that, stride every 2nd char to avoid machine-gun chatter.
-      const shouldEmit = syllables.length < 4 || cjkCount % 2 === 1
-      if (shouldEmit) pushSyllable(ch)
+      if (syllables.length < 4 || cjkCount % 2 === 1) pushSyllable(ch)
       i += 1
-      continue
-    }
-
-    if (LATIN_WORD_CHAR_RE.test(ch)) {
+    } else if (LATIN_WORD_CHAR_RE.test(ch)) {
       let wordLen = 0
       const wordStartChar = ch
       let midChar = ch
@@ -504,53 +400,18 @@ export function planSpeechSyllables(
         i += 1
       }
       pushSyllable(wordStartChar)
-      if (wordLen >= 7 && syllables.length < MAX_SYLLABLES) {
-        pushSyllable(midChar)
-      }
-      continue
+      if (wordLen >= 7 && syllables.length < MAX_SYLLABLES) pushSyllable(midChar)
+    } else {
+      const pause = applyPunctuationProsody(ch, syllables[syllables.length - 1], tuning.harmonicGainRatio)
+      if (pause > 0) pendingPauseMs = Math.max(pendingPauseMs, pause)
+      i += 1
     }
-
-    const prev = syllables[syllables.length - 1]
-    if (QUESTION_RE.test(ch)) {
-      if (prev !== undefined) {
-        prev.startHz = Math.round(clamp(prev.startHz * 1.05, 180, 1100))
-        prev.endHz = Math.round(clamp(prev.startHz * 1.13, 190, 1200))
-        prev.harmonicHz = Math.round(prev.startHz * 2)
-      }
-      pendingPauseMs = Math.max(pendingPauseMs, 118)
-    } else if (EXCLAIM_RE.test(ch)) {
-      if (prev !== undefined) {
-        prev.startHz = Math.round(clamp(prev.startHz * 1.07, 180, 1120))
-        prev.endHz = Math.round(clamp(prev.endHz * 1.08, 180, 1200))
-        prev.harmonicHz = Math.round(prev.startHz * 2)
-        prev.gain = Number(clamp(prev.gain * 1.09, 0.008, MAX_SYLLABLE_GAIN).toFixed(4))
-        prev.harmonicGain = Number((prev.gain * tuning.harmonicGainRatio).toFixed(4))
-      }
-      pendingPauseMs = Math.max(pendingPauseMs, 102)
-    } else if (TILDE_RE.test(ch)) {
-      if (prev !== undefined) {
-        prev.durationMs = Math.round(prev.durationMs * 1.16)
-        prev.endHz = Math.round(clamp(prev.startHz * 1.06, 180, 1160))
-      }
-      pendingPauseMs = Math.max(pendingPauseMs, 88)
-    } else if (PERIOD_RE.test(ch)) {
-      if (prev !== undefined) {
-        prev.endHz = Math.round(clamp(prev.startHz * 0.93, 160, 1080))
-      }
-      pendingPauseMs = Math.max(pendingPauseMs, 120)
-    } else if (ELLIPSIS_RE.test(ch)) {
-      pendingPauseMs = Math.max(pendingPauseMs, 110)
-    } else if (SOFT_PAUSE_RE.test(ch)) {
-      pendingPauseMs = Math.max(pendingPauseMs, 82)
-    }
-    i += 1
   }
 
   const last = syllables[syllables.length - 1]
-  const totalDurationMs = last === undefined ? 0 : last.delayMs + last.durationMs + 16
   return {
     syllables,
-    totalDurationMs,
+    totalDurationMs: last === undefined ? 0 : last.delayMs + last.durationMs + 16,
     baseHz: profile.baseHz,
     filterHz: profile.filterHz,
   }
@@ -565,9 +426,56 @@ interface ActivePlayback {
   fadeTimer?: ReturnType<typeof setTimeout> | undefined
 }
 
+function reportSfxCleanupFallback(scope: string, error: unknown): void {
+  if (error instanceof DOMException || error instanceof TypeError) return
+  if (error instanceof Error && /stopped|disconnect|state|synth/iu.test(error.message)) return
+  console.warn(`pet-speech-sfx: unexpected ${scope} fallback`, error instanceof Error ? error.name : typeof error)
+}
+
+function stopOscillatorSafely(osc: { stop?: () => void }): void {
+  if (typeof osc.stop !== 'function') return
+  try {
+    osc.stop()
+  } catch (error: unknown) {
+    reportSfxCleanupFallback('oscillator-stop', error)
+  }
+}
+
 function safeDisconnect(node: { disconnect?: () => void } | undefined): void {
   if (node !== undefined && typeof node.disconnect === 'function') {
-    try { node.disconnect() } catch { /* Ignore disconnect errors in synthetic or closed contexts. */ }
+    try {
+      node.disconnect()
+    } catch (error: unknown) {
+      reportSfxCleanupFallback('node-disconnect', error)
+    }
+  }
+}
+
+function cleanupAudioNodes(
+  oscillators: PetSpeechOscillatorNode[],
+  syllableGains: PetSpeechGainNode[],
+  filter: PetSpeechFilterNode | undefined,
+  masterGain: PetSpeechGainNode | undefined,
+): void {
+  for (const osc of oscillators) {
+    stopOscillatorSafely(osc)
+    safeDisconnect(osc)
+  }
+  oscillators.length = 0
+  for (const gain of syllableGains) safeDisconnect(gain)
+  syllableGains.length = 0
+  safeDisconnect(filter)
+  safeDisconnect(masterGain)
+}
+
+function clearPlaybackTimers(playback: ActivePlayback): void {
+  if (playback.cleanupTimer !== undefined) {
+    clearTimeout(playback.cleanupTimer)
+    playback.cleanupTimer = undefined
+  }
+  if (playback.fadeTimer !== undefined) {
+    clearTimeout(playback.fadeTimer)
+    playback.fadeTimer = undefined
   }
 }
 
@@ -589,45 +497,19 @@ export function createPetSpeechSfxPlayer(
 
   const teardownPlayback = (playback: ActivePlayback): void => {
     fadingInstances.delete(playback)
-    if (playback.cleanupTimer !== undefined) {
-      clearTimeout(playback.cleanupTimer)
-      playback.cleanupTimer = undefined
-    }
-    if (playback.fadeTimer !== undefined) {
-      clearTimeout(playback.fadeTimer)
-      playback.fadeTimer = undefined
-    }
-    for (const osc of playback.oscillators) {
-      try { osc.stop() } catch { /* Oscillator may already have stopped. */ }
-      safeDisconnect(osc)
-    }
-    playback.oscillators.length = 0
-    for (const gain of playback.syllableGains) {
-      safeDisconnect(gain)
-    }
-    playback.syllableGains.length = 0
-    safeDisconnect(playback.filter)
-    safeDisconnect(playback.masterGain)
+    clearPlaybackTimers(playback)
+    cleanupAudioNodes(playback.oscillators, playback.syllableGains, playback.filter, playback.masterGain)
     if (active === playback) active = undefined
   }
 
   const stop = (fadeMs = DEFAULT_INTERRUPT_FADE_MS): void => {
     if (fadeMs <= 0) {
-      for (const fading of Array.from(fadingInstances)) {
-        teardownPlayback(fading)
-      }
+      for (const fading of Array.from(fadingInstances)) teardownPlayback(fading)
     }
     const current = active
     if (current === undefined) return
     active = undefined
-    if (current.cleanupTimer !== undefined) {
-      clearTimeout(current.cleanupTimer)
-      current.cleanupTimer = undefined
-    }
-    if (current.fadeTimer !== undefined) {
-      clearTimeout(current.fadeTimer)
-      current.fadeTimer = undefined
-    }
+    clearPlaybackTimers(current)
     const ctx = host.getAudioContext()
     if (fadeMs <= 0 || ctx === undefined || ctx.state !== 'running') {
       teardownPlayback(current)
@@ -637,9 +519,7 @@ export function createPetSpeechSfxPlayer(
       const t0 = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0
       const fadeSec = Math.max(0.008, fadeMs / 1000)
       const param = current.masterGain.gain
-      if (typeof param.cancelScheduledValues === 'function') {
-        param.cancelScheduledValues(t0)
-      }
+      param.cancelScheduledValues?.(t0)
       const currentVal = typeof param.value === 'number' && Number.isFinite(param.value) && param.value > MIN_GAIN_FLOOR
         ? param.value
         : 1
@@ -655,11 +535,7 @@ export function createPetSpeechSfxPlayer(
     }
   }
 
-  const play = (
-    rawText: string,
-    mood?: PetSpeechSfxMood,
-    options?: PetSpeechSfxPlayOptions,
-  ): boolean => {
+  const play = (rawText: string, mood?: PetSpeechSfxMood, options?: PetSpeechSfxPlayOptions): boolean => {
     const voiceProfile = options?.voiceProfile ?? currentVoiceProfile
     if (disposed || voiceProfile === 'off' || !host.canPlay()) {
       stop()
@@ -672,15 +548,11 @@ export function createPetSpeechSfxPlayer(
     }
     const dedupeWindowMs = options?.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS
     const timestamp = now()
-    if (normalized === lastPlayedText && timestamp - lastPlayedAt < dedupeWindowMs) {
-      return false
-    }
+    if (normalized === lastPlayedText && timestamp - lastPlayedAt < dedupeWindowMs) return false
 
     const ctx = host.getAudioContext()
     // Never auto-resume a suspended AudioContext on passive bubble updates; wait for user gesture unlock.
-    if (ctx === undefined || ctx.state !== 'running') {
-      return false
-    }
+    if (ctx === undefined || ctx.state !== 'running') return false
 
     const plan = planSpeechSyllables(normalized, mood, voiceProfile)
     if (plan.syllables.length === 0) {
@@ -710,43 +582,45 @@ export function createPetSpeechSfxPlayer(
       }
       const targetNode: PetSpeechFilterNode | PetSpeechGainNode = filter ?? masterGain
 
+      const scheduleLayer = (
+        type: OscillatorType,
+        start: number,
+        attackSec: number,
+        durationSec: number,
+        stopAt: number,
+        startHz: number,
+        endHz: number,
+        peakGain: number,
+        gainScale: number,
+        freqScale: number,
+      ): void => {
+        const gainNode = ctx.createGain()
+        gainNode.gain.setValueAtTime(MIN_GAIN_FLOOR, start)
+        gainNode.gain.linearRampToValueAtTime?.(peakGain, start + attackSec)
+        gainNode.gain.exponentialRampToValueAtTime?.(MIN_GAIN_FLOOR, start + durationSec * gainScale)
+        gainNode.connect(targetNode)
+        syllableGains.push(gainNode)
+
+        const osc = ctx.createOscillator()
+        osc.type = type
+        osc.frequency.setValueAtTime(startHz, start)
+        osc.frequency.exponentialRampToValueAtTime?.(endHz, start + durationSec * freqScale)
+        osc.connect(gainNode)
+        osc.start(start)
+        osc.stop(stopAt)
+        oscillators.push(osc)
+      }
+
       for (const syl of plan.syllables) {
         const start = t0 + syl.delayMs / 1000
         const durationSec = Math.max(0.032, syl.durationMs / 1000)
         const attackSec = Math.min(0.011, durationSec * 0.24)
         const stopAt = start + durationSec + 0.008
-
-        const sylGain = ctx.createGain()
-        sylGain.gain.setValueAtTime(MIN_GAIN_FLOOR, start)
-        sylGain.gain.linearRampToValueAtTime?.(syl.gain, start + attackSec)
-        sylGain.gain.exponentialRampToValueAtTime?.(MIN_GAIN_FLOOR, start + durationSec)
-        sylGain.connect(targetNode)
-        syllableGains.push(sylGain)
-
-        const fundamental = ctx.createOscillator()
-        fundamental.type = 'triangle'
-        fundamental.frequency.setValueAtTime(syl.startHz, start)
-        fundamental.frequency.exponentialRampToValueAtTime?.(syl.endHz, start + durationSec)
-        fundamental.connect(sylGain)
-        fundamental.start(start)
-        fundamental.stop(stopAt)
-        oscillators.push(fundamental)
-
-        const harmonicGain = ctx.createGain()
-        harmonicGain.gain.setValueAtTime(MIN_GAIN_FLOOR, start)
-        harmonicGain.gain.linearRampToValueAtTime?.(syl.harmonicGain, start + attackSec)
-        harmonicGain.gain.exponentialRampToValueAtTime?.(MIN_GAIN_FLOOR, start + durationSec * 0.88)
-        harmonicGain.connect(targetNode)
-        syllableGains.push(harmonicGain)
-
-        const harmonic = ctx.createOscillator()
-        harmonic.type = 'sine'
-        harmonic.frequency.setValueAtTime(syl.harmonicHz, start)
-        harmonic.frequency.exponentialRampToValueAtTime?.(Math.round(syl.endHz * 2), start + durationSec * 0.9)
-        harmonic.connect(harmonicGain)
-        harmonic.start(start)
-        harmonic.stop(stopAt)
-        oscillators.push(harmonic)
+        scheduleLayer('triangle', start, attackSec, durationSec, stopAt, syl.startHz, syl.endHz, syl.gain, 1, 1)
+        scheduleLayer(
+          'sine', start, attackSec, durationSec, stopAt, syl.harmonicHz,
+          Math.round(syl.endHz * 2), syl.harmonicGain, 0.88, 0.9,
+        )
       }
 
       const playback: ActivePlayback = {
@@ -765,39 +639,23 @@ export function createPetSpeechSfxPlayer(
       lastPlayedAt = timestamp
       return true
     } catch {
-      for (const osc of oscillators) {
-        try { osc.stop() } catch { /* Ignore partially started oscillators. */ }
-        safeDisconnect(osc)
-      }
-      for (const gain of syllableGains) {
-        safeDisconnect(gain)
-      }
-      safeDisconnect(filter)
-      safeDisconnect(masterGain)
+      cleanupAudioNodes(oscillators, syllableGains, filter, masterGain)
       return false
     }
-  }
-
-  const setVoiceProfile = (profile: PetSpeechVoiceProfile): void => {
-    currentVoiceProfile = profile
-    if (profile === 'off') {
-      stop()
-    }
-  }
-
-  const getVoiceProfile = (): PetSpeechVoiceProfile => currentVoiceProfile
-
-  const dispose = (): void => {
-    disposed = true
-    stop(0)
   }
 
   return {
     play,
     stop,
-    dispose,
+    dispose: () => {
+      disposed = true
+      stop(0)
+    },
     isPlaying: () => active !== undefined,
-    setVoiceProfile,
-    getVoiceProfile,
+    setVoiceProfile: (profile) => {
+      currentVoiceProfile = profile
+      if (profile === 'off') stop()
+    },
+    getVoiceProfile: () => currentVoiceProfile,
   }
 }

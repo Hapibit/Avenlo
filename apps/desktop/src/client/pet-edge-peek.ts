@@ -4,6 +4,7 @@
  * 使用 ±45° 旋转投影宽度作为分母，按 0.55（常驻探头）与 1（点击拉直）曝光比例定位窗口 X。
  */
 import type { Rect } from './pet-motion/types.ts'
+import { clamp, pickDefined } from './pet-document-types.ts'
 
 export const EDGE_PROBE_ANGLE = 45
 export const EDGE_PEEK_EXPOSURE = 0.55
@@ -70,8 +71,7 @@ export interface PetEdgePeekController {
 /** OutCubic 缓动进度，与 Qt `QEasingCurve.Type.OutCubic` 一致。 */
 export function easedProgress(elapsedMs: number, durationMs: number): number {
   if (durationMs <= 0) return 1
-  const raw = Math.max(0, Math.min(1, elapsedMs / durationMs))
-  return 1 - (1 - raw) ** 3
+  return 1 - (1 - clamp(elapsedMs / durationMs, 0, 1)) ** 3
 }
 
 /** 计算 `region` 绕 `pivotRect` 中心旋转 `angleDeg` 后的轴对齐包围盒（对齐整数 DIP）。 */
@@ -82,25 +82,21 @@ export function rotatedRegionBounds(region: Rect, pivotRect: Rect, angleDeg: num
   const rad = (angleDeg * Math.PI) / 180
   const cosA = Math.cos(rad)
   const sinA = Math.sin(rad)
-  const corners: readonly (readonly [number, number])[] = [
-    [region.x, region.y],
-    [region.x + region.width, region.y],
-    [region.x, region.y + region.height],
-    [region.x + region.width, region.y + region.height],
-  ]
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
-  for (const [px, py] of corners) {
-    const dx = px - cx
-    const dy = py - cy
-    const rx = cx + dx * cosA - dy * sinA
-    const ry = cy + dx * sinA + dy * cosA
-    minX = Math.min(minX, rx)
-    maxX = Math.max(maxX, rx)
-    minY = Math.min(minY, ry)
-    maxY = Math.max(maxY, ry)
+  for (const px of [region.x, region.x + region.width]) {
+    for (const py of [region.y, region.y + region.height]) {
+      const dx = px - cx
+      const dy = py - cy
+      const rx = cx + dx * cosA - dy * sinA
+      const ry = cy + dx * sinA + dy * cosA
+      minX = Math.min(minX, rx)
+      maxX = Math.max(maxX, rx)
+      minY = Math.min(minY, ry)
+      maxY = Math.max(maxY, ry)
+    }
   }
   const alignedX = Math.floor(minX)
   const alignedY = Math.floor(minY)
@@ -114,14 +110,10 @@ export function rotatedRegionBounds(region: Rect, pivotRect: Rect, angleDeg: num
 
 /** 按曝光比例计算角色贴边时的窗口 X 坐标。 */
 export function probeWindowX(side: PetEdgeSide, exposure: number, visLocal: Rect, workArea: Rect): number {
-  const clamped = Math.max(0, Math.min(1, exposure))
-  const offscreen = (1 - clamped) * visLocal.width
-  if (side === 'left') {
-    return Math.round(workArea.x - offscreen - visLocal.x)
-  }
-  const visRight = visLocal.x + visLocal.width
-  const availRight = workArea.x + workArea.width
-  return Math.round(availRight + offscreen - visRight)
+  const offscreen = (1 - clamp(exposure, 0, 1)) * visLocal.width
+  return side === 'left'
+    ? Math.round(workArea.x - offscreen - visLocal.x)
+    : Math.round(workArea.x + workArea.width + offscreen - (visLocal.x + visLocal.width))
 }
 
 /** 检测宠物身体框是否贴近当前工作区左/右外缘（多屏时自动排除紧邻另一块显示器的内接缝）。 */
@@ -140,29 +132,14 @@ export function detectEdgeSide(
   const bodyBottom = bodyTop + bodyLocal.height
   const workRight = workArea.x + workArea.width
   const seamMargin = tolerance + 2
-  const hasLeftNeighbor = adjacentAreas !== undefined && adjacentAreas.some(other => (
-    other.width > 0
-    && other.height > 0
-    && other.x < workArea.x
-    && other.x + other.width >= workArea.x - seamMargin
-    && other.y < bodyBottom
-    && other.y + other.height > bodyTop
-  ))
-  const hasRightNeighbor = adjacentAreas !== undefined && adjacentAreas.some(other => (
-    other.width > 0
-    && other.height > 0
-    && other.x <= workRight + seamMargin
-    && other.x + other.width > workRight
-    && other.y < bodyBottom
-    && other.y + other.height > bodyTop
-  ))
-  const atLeft = !hasLeftNeighbor && bodyLeft <= workArea.x + tolerance
-  const atRight = !hasRightNeighbor && bodyRight >= workRight - tolerance
+  const touchesSeam = (check: (other: Rect) => boolean): boolean =>
+    adjacentAreas !== undefined && adjacentAreas.some(other =>
+      other.width > 0 && other.height > 0 && other.y < bodyBottom && other.y + other.height > bodyTop && check(other))
+  const atLeft = !touchesSeam(o => o.x < workArea.x && o.x + o.width >= workArea.x - seamMargin) && bodyLeft <= workArea.x + tolerance
+  const atRight = !touchesSeam(o => o.x <= workRight + seamMargin && o.x + o.width > workRight) && bodyRight >= workRight - tolerance
   if (preferredSide === 'left') return atLeft ? 'left' : null
   if (preferredSide === 'right') return atRight ? 'right' : null
-  if (atLeft) return 'left'
-  if (atRight) return 'right'
-  return null
+  return atLeft ? 'left' : atRight ? 'right' : null
 }
 
 type ActiveTransitionKind = 'enter' | 'engage' | 'leave'
@@ -221,21 +198,14 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
     }
   }
 
-  const computeCurrentWindowX = (): number | undefined => {
-    if (side === null || visLocal === undefined || pivotRect === undefined || workArea === undefined) return undefined
-    const projected = rotatedRegionBounds(visLocal, pivotRect, angleDeg)
-    return probeWindowX(side, exposure, projected, workArea)
-  }
+  const computeCurrentWindowX = (): number | undefined =>
+    side === null || visLocal === undefined || pivotRect === undefined || workArea === undefined
+      ? undefined
+      : probeWindowX(side, exposure, rotatedRegionBounds(visLocal, pivotRect, angleDeg), workArea)
 
   const emitPose = (includeWindowX = true): void => {
     const windowX = includeWindowX ? computeCurrentWindowX() : undefined
-    options.onPose?.({
-      state,
-      side,
-      angleDeg,
-      exposure,
-      ...(windowX === undefined ? {} : { windowX }),
-    })
+    options.onPose?.({ state, side, angleDeg, exposure, ...pickDefined({ windowX }) })
   }
 
   const resetToNormal = (restorePosition: boolean): void => {
@@ -253,16 +223,9 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
     pivotRect = undefined
     restoreX = undefined
     if (wasActive) {
-      options.onPose?.({
-        state: 'NORMAL',
-        side: null,
-        angleDeg: 0,
-        exposure: 1,
-        ...(restorePosition && prevRestoreX !== undefined ? { windowX: prevRestoreX } : {}),
-      })
-      if (restorePosition && prevRestoreX !== undefined) {
-        options.onRestore?.(prevRestoreX)
-      }
+      const windowX = restorePosition ? prevRestoreX : undefined
+      options.onPose?.({ state: 'NORMAL', side: null, angleDeg: 0, exposure: 1, ...pickDefined({ windowX }) })
+      if (windowX !== undefined) options.onRestore?.(windowX)
     }
   }
 
@@ -287,18 +250,21 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
     ensureLoop()
   }
 
+  const startPeekEnter = (currentMs: number): void => {
+    if (side === null) {
+      resetToNormal(false)
+      return
+    }
+    beginTransition('PEEK_ENTER', 'enter', EDGE_ENTER_MS, (side === 'left' ? 1 : -1) * EDGE_PROBE_ANGLE, EDGE_PEEK_EXPOSURE, currentMs)
+    emitPose(true)
+  }
+
   const tick = (nowMs?: number): void => {
     if (disposed || state === 'NORMAL' || state === 'SUPPRESSED' || state === 'PEEKING') return
     const currentMs = nowMs ?? now()
 
     if (state === 'PROBED') {
-      if (side === null) {
-        resetToNormal(false)
-        return
-      }
-      const sign = side === 'left' ? 1 : -1
-      beginTransition('PEEK_ENTER', 'enter', EDGE_ENTER_MS, sign * EDGE_PROBE_ANGLE, EDGE_PEEK_EXPOSURE, currentMs)
-      emitPose(true)
+      startPeekEnter(currentMs)
       return
     }
 
@@ -307,17 +273,14 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
       lastTickMs = currentMs
       idleRemainingMs = Math.max(0, idleRemainingMs - dt)
       if (idleRemainingMs <= 0 && side !== null) {
-        const sign = side === 'left' ? 1 : -1
-        beginTransition('PEEK_ENTER', 'enter', EDGE_ENTER_MS, sign * EDGE_PROBE_ANGLE, EDGE_PEEK_EXPOSURE, currentMs)
-        emitPose(true)
+        startPeekEnter(currentMs)
         return
       }
       ensureLoop()
       return
     }
 
-    const elapsedMs = Math.max(0, currentMs - transitionStartMs)
-    const progress = easedProgress(elapsedMs, transitionDurationMs)
+    const progress = easedProgress(Math.max(0, currentMs - transitionStartMs), transitionDurationMs)
     angleDeg = fromAngle + (toAngle - fromAngle) * progress
     exposure = fromExposure + (toExposure - fromExposure) * progress
     emitPose(true)
@@ -326,14 +289,12 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
       ensureLoop()
       return
     }
-
     if (state === 'PEEK_ENTER') {
       state = 'PEEKING'
       stopLoop()
       emitPose(true)
       return
     }
-
     if (transitionKind === 'engage') {
       engageHolding = true
       idleRemainingMs = EDGE_IDLE_MS
@@ -344,143 +305,6 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
     resetToNormal(true)
   }
 
-  const setEnabled = (nextEnabled: boolean, nextSide?: PetEdgeSide | 'auto'): void => {
-    if (disposed) return
-    if (nextSide !== undefined) preferredSide = nextSide
-    if (enabled === nextEnabled) return
-    enabled = nextEnabled
-    if (!enabled) {
-      resetToNormal(true)
-    }
-  }
-
-  const setSuppressed = (nextSuppressed: boolean): void => {
-    if (disposed || suppressedFlag === nextSuppressed) return
-    suppressedFlag = nextSuppressed
-    if (nextSuppressed) {
-      if (state === 'NORMAL' || state === 'SUPPRESSED') return
-      stopLoop()
-      frozen = {
-        state,
-        transitionKind,
-        pausedAtMs: now(),
-        idleRemainingMs,
-      }
-      state = 'SUPPRESSED'
-      angleDeg = 0
-      exposure = 1
-      options.onPose?.({
-        state: 'SUPPRESSED',
-        side,
-        angleDeg: 0,
-        exposure: 1,
-        ...(restoreX === undefined ? {} : { windowX: restoreX }),
-      })
-      return
-    }
-    if (state !== 'SUPPRESSED') return
-    if (!enabled || frozen === undefined || side === null) {
-      resetToNormal(false)
-      return
-    }
-    const snap = frozen
-    frozen = undefined
-    const resumedAt = now()
-    if (snap.state === 'PEEKING') {
-      const sign = side === 'left' ? 1 : -1
-      state = 'PEEKING'
-      angleDeg = sign * EDGE_PROBE_ANGLE
-      exposure = EDGE_PEEK_EXPOSURE
-      emitPose(true)
-      return
-    }
-    if (snap.state === 'PEEK_EXIT' && snap.transitionKind === 'engage' && engageHolding) {
-      state = 'PEEK_EXIT'
-      angleDeg = 0
-      exposure = EDGE_ENGAGE_EXPOSURE
-      idleRemainingMs = snap.idleRemainingMs
-      lastTickMs = resumedAt
-      ensureLoop()
-      emitPose(true)
-      return
-    }
-    const elapsedBeforePause = Math.max(0, snap.pausedAtMs - transitionStartMs)
-    transitionStartMs = resumedAt - elapsedBeforePause
-    lastTickMs = resumedAt
-    state = snap.state
-    ensureLoop()
-  }
-
-  const evaluateEdge = (input: PetEdgeEvaluateInput): boolean => {
-    if (disposed || !enabled || suppressedFlag || state !== 'NORMAL') return false
-    const detected = detectEdgeSide(
-      { x: input.windowX, y: input.windowY },
-      input.bodyLocal,
-      input.workArea,
-      preferredSide,
-      2,
-      input.adjacentAreas,
-    )
-    if (detected === null) return false
-    side = detected
-    restoreX = input.windowX
-    visLocal = { ...input.bodyLocal }
-    pivotRect = { x: 0, y: 0, width: input.windowWidth, height: input.windowHeight }
-    workArea = { ...input.workArea }
-    angleDeg = 0
-    exposure = 1
-    engageHolding = false
-    idleRemainingMs = 0
-    state = 'PROBED'
-    emitPose(false)
-    ensureLoop()
-    return true
-  }
-
-  const onClick = (): boolean => {
-    if (disposed || suppressedFlag || side === null) return false
-    const currentMs = now()
-    if (state === 'PEEKING' || (state === 'PEEK_EXIT' && transitionKind === 'leave')) {
-      beginTransition('PEEK_EXIT', 'engage', EDGE_STRAIGHTEN_MS, 0, EDGE_ENGAGE_EXPOSURE, currentMs)
-      emitPose(true)
-      return true
-    }
-    if (state === 'PEEK_EXIT' && transitionKind === 'engage') {
-      if (engageHolding) {
-        idleRemainingMs = EDGE_IDLE_MS
-        lastTickMs = currentMs
-      }
-      return true
-    }
-    return false
-  }
-
-  const onDragStarted = (): void => {
-    if (disposed || state === 'NORMAL') return
-    resetToNormal(false)
-  }
-
-  const exit = (animate = true): void => {
-    if (disposed || state === 'NORMAL') return
-    if (!animate || state === 'SUPPRESSED' || state === 'PROBED') {
-      resetToNormal(true)
-      return
-    }
-    beginTransition('PEEK_EXIT', 'leave', EDGE_RETURN_MS, 0, 1, now())
-    emitPose(true)
-  }
-
-  const dispose = (): void => {
-    if (disposed) return
-    disposed = true
-    stopLoop()
-    frozen = undefined
-    state = 'NORMAL'
-    side = null
-    angleDeg = 0
-    exposure = 1
-  }
-
   return {
     getState: () => state,
     getSide: () => side,
@@ -488,13 +312,128 @@ export function createPetEdgePeekController(options: PetEdgePeekOptions = {}): P
     getExposure: () => exposure,
     isEnabled: () => enabled,
     isActive: () => state !== 'NORMAL',
-    setEnabled,
-    setSuppressed,
-    evaluateEdge,
-    onClick,
-    onDragStarted,
-    exit,
+
+    setEnabled: (nextEnabled, nextSide) => {
+      if (disposed) return
+      if (nextSide !== undefined) preferredSide = nextSide
+      if (enabled === nextEnabled) return
+      enabled = nextEnabled
+      if (!enabled) resetToNormal(true)
+    },
+
+    setSuppressed: (nextSuppressed) => {
+      if (disposed || suppressedFlag === nextSuppressed) return
+      suppressedFlag = nextSuppressed
+      if (nextSuppressed) {
+        if (state === 'NORMAL' || state === 'SUPPRESSED') return
+        stopLoop()
+        frozen = { state, transitionKind, pausedAtMs: now(), idleRemainingMs }
+        state = 'SUPPRESSED'
+        angleDeg = 0
+        exposure = 1
+        options.onPose?.({ state: 'SUPPRESSED', side, angleDeg: 0, exposure: 1, ...pickDefined({ windowX: restoreX }) })
+        return
+      }
+      if (state !== 'SUPPRESSED') return
+      if (!enabled || frozen === undefined || side === null) {
+        resetToNormal(false)
+        return
+      }
+      const snap = frozen
+      frozen = undefined
+      const resumedAt = now()
+      if (snap.state === 'PEEKING') {
+        state = 'PEEKING'
+        angleDeg = (side === 'left' ? 1 : -1) * EDGE_PROBE_ANGLE
+        exposure = EDGE_PEEK_EXPOSURE
+        emitPose(true)
+        return
+      }
+      if (snap.state === 'PEEK_EXIT' && snap.transitionKind === 'engage' && engageHolding) {
+        state = 'PEEK_EXIT'
+        angleDeg = 0
+        exposure = EDGE_ENGAGE_EXPOSURE
+        idleRemainingMs = snap.idleRemainingMs
+        lastTickMs = resumedAt
+        ensureLoop()
+        emitPose(true)
+        return
+      }
+      transitionStartMs = resumedAt - Math.max(0, snap.pausedAtMs - transitionStartMs)
+      lastTickMs = resumedAt
+      state = snap.state
+      ensureLoop()
+    },
+
+    evaluateEdge: (input) => {
+      if (disposed || !enabled || suppressedFlag || state !== 'NORMAL') return false
+      const detected = detectEdgeSide(
+        { x: input.windowX, y: input.windowY },
+        input.bodyLocal,
+        input.workArea,
+        preferredSide,
+        2,
+        input.adjacentAreas,
+      )
+      if (detected === null) return false
+      side = detected
+      restoreX = input.windowX
+      visLocal = { ...input.bodyLocal }
+      pivotRect = { x: 0, y: 0, width: input.windowWidth, height: input.windowHeight }
+      workArea = { ...input.workArea }
+      angleDeg = 0
+      exposure = 1
+      engageHolding = false
+      idleRemainingMs = 0
+      state = 'PROBED'
+      emitPose(false)
+      ensureLoop()
+      return true
+    },
+
+    onClick: () => {
+      if (disposed || suppressedFlag || side === null) return false
+      const currentMs = now()
+      if (state === 'PEEKING' || (state === 'PEEK_EXIT' && transitionKind === 'leave')) {
+        beginTransition('PEEK_EXIT', 'engage', EDGE_STRAIGHTEN_MS, 0, EDGE_ENGAGE_EXPOSURE, currentMs)
+        emitPose(true)
+        return true
+      }
+      if (state === 'PEEK_EXIT' && transitionKind === 'engage') {
+        if (engageHolding) {
+          idleRemainingMs = EDGE_IDLE_MS
+          lastTickMs = currentMs
+        }
+        return true
+      }
+      return false
+    },
+
+    onDragStarted: () => {
+      if (!disposed && state !== 'NORMAL') resetToNormal(false)
+    },
+
+    exit: (animate = true) => {
+      if (disposed || state === 'NORMAL') return
+      if (!animate || state === 'SUPPRESSED' || state === 'PROBED') {
+        resetToNormal(true)
+        return
+      }
+      beginTransition('PEEK_EXIT', 'leave', EDGE_RETURN_MS, 0, 1, now())
+      emitPose(true)
+    },
+
     tick,
-    dispose,
+
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      stopLoop()
+      frozen = undefined
+      state = 'NORMAL'
+      side = null
+      angleDeg = 0
+      exposure = 1
+    },
   }
 }

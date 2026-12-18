@@ -1,0 +1,28 @@
+.trigger {
+  white-space: nowrap;
+}
+
+.ghostOpen[aria-expanded='true']:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.trigger:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.chevron {
+  flex: none;
+  transition: transform var(--dsw-duration-fast, 150ms) var(--dsw-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.trigger[aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chevron {
+    transition: none;
+  }
+}

@@ -7,7 +7,8 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { HomeBodyStore } from './body-store.ts'
 import { checkNoCredentialRetention, growthCandidateKey } from './growth-retention.ts'
-import { readTextStatCached, writeUtf8IfChanged } from './json-io-cache.ts'
+import { readTextStatCached } from './json-io-cache.ts'
+import { collectLifeCommandTexts, hasAsciiControlChar, isEnoent, isRecord, isTimestampMs, localDay, lockOption, pickDefined, writeJsonAtomic } from './shared.ts'
 import {
   assertPersonaTreeAcyclic,
   isValidEvidenceStatus,
@@ -153,13 +154,8 @@ function sanitizeLearningHighlights(raw: unknown): CompanionLearningHighlight[] 
     const sourceDoc = sanitizeLearningSourceDoc(candidate.sourceDoc)
     seenTopics.add(topic)
     result.push({
-      topic,
-      ...(title === undefined ? {} : { title }),
-      kind,
-      at: rawAt,
-      ...(sessionId === undefined ? {} : { sessionId }),
-      ...(graphFilePath === undefined ? {} : { graphFilePath }),
-      ...(sourceDoc === undefined ? {} : { sourceDoc }),
+      topic, kind, at: rawAt,
+      ...pickDefined({ title, sessionId, graphFilePath, sourceDoc }),
     })
   }
   return result
@@ -191,14 +187,8 @@ export function defaultPersona(maxGrowth: number): PersonaRecord {
   }
 }
 
-/** 格式化给定时间戳对应的本地公历 YYYY-MM-DD 键。
- * @param now - 可选毫秒时间戳，默认当前时间。
- * @returns 本地公历日期字符串。
- */
-export function currentDay(now = Date.now()): string {
-  const date = new Date(now)
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
+/** 格式化给定时间戳对应的本地公历 YYYY-MM-DD 键。 */
+export const currentDay = localDay
 
 /** 将基础人设的显式部分更新应用到目标记录副本上。
  * @param next - 待原位修改的人设记录。
@@ -220,40 +210,13 @@ function bounded(text: string, bytes: number, field: string, empty = false): voi
   if ((!empty && text.trim().length === 0) || Buffer.byteLength(text) > bytes) throw new Error(`companion: ${field} exceeds UTF-8 byte limit or is empty`)
 }
 
-/** 校验并收窄未知值为普通 JSON 对象。
- * @param value - 待校验未知值。
- * @returns 普通键值记录。
- */
 function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('companion: invalid JSON object')
-  return value as Record<string, unknown>
+  if (!isRecord(value)) throw new Error('companion: invalid JSON object')
+  return value
 }
-
-/** 校验并收窄未知值为字符串。
- * @param value - 待校验未知值。
- * @returns 校验通过的字符串。
- */
 function string(value: unknown): string { if (typeof value !== 'string') throw new Error('companion: invalid string'); return value }
-
-/** 校验并收窄未知值为布尔值。
- * @param value - 待校验未知值。
- * @returns 校验通过的布尔值。
- */
 export function boolean(value: unknown): boolean { if (typeof value !== 'boolean') throw new Error('companion: invalid boolean'); return value }
-
-/** 校验并收窄未知值为有限数值。
- * @param value - 待校验未知值。
- * @returns 校验通过的有限数值。
- */
 function number(value: unknown): number { if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('companion: invalid number'); return value }
-
-function isEnoent(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
-}
-
-function lockOption(signal?: AbortSignal): { signal: AbortSignal } | undefined {
-  return signal === undefined ? undefined : { signal }
-}
 
 /** 解析并规范化人设表达风格配置。
  * @param value - JSON 中读取的风格字段对象。
@@ -280,7 +243,7 @@ export function parseStyle(value: unknown): CompanionStyle {
       const name = string(item.name)
       const scene = item.scene
       if (scene !== undefined && !isUserAddressScene(scene)) throw new Error('companion: invalid user address scene')
-      return scene === undefined ? { name } : { name, scene }
+      return { name, ...pickDefined({ scene }) }
     })
     userAddresses = sanitizeUserAddresses(rawEntries)
   }
@@ -288,7 +251,7 @@ export function parseStyle(value: unknown): CompanionStyle {
     length, sass: rawSass, playfulness, proactivity, cute: number(style.cute), action: number(style.action), swearLevel,
     swearWords: style.swearWords.map(string), filler: boolean(style.filler),
     selfMock: boolean(style.selfMock), custom: string(style.custom),
-    ...(userAddresses === undefined ? {} : { userAddresses }),
+    ...pickDefined({ userAddresses }),
   }
 }
 
@@ -450,6 +413,18 @@ export interface PersistedPersonaDocument {
   readonly learningHighlights: CompanionLearningHighlight[]
 }
 
+function parseOptionalGuard<T>(value: unknown, guard: (v: unknown) => v is T, msg: string): T | undefined {
+  if (value === undefined) return undefined
+  if (!guard(value)) throw new Error(msg)
+  return value
+}
+
+function parseOptionalEvidenceIds(value: unknown, msg: string): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error(msg)
+  return sanitizeEvidenceMemoryIds(value as string[])
+}
+
 function parsePersonaDocument(value: unknown): PersistedPersonaDocument {
   const document = object(value)
   if (document.format !== 1) throw new Error('companion: unsupported file format')
@@ -457,25 +432,17 @@ function parsePersonaDocument(value: unknown): PersistedPersonaDocument {
   if (!Array.isArray(raw.growth)) throw new Error('companion: invalid arrays')
   const growth = raw.growth.map((entry): GrowthTrait => {
     const item = object(entry)
-    const parsedLayer = item.layer === undefined ? undefined : (isValidGrowthLayer(item.layer) ? item.layer : (() => { throw new Error('companion: invalid growth layer') })())
-    const parsedStream = item.stream === undefined ? undefined : (isValidGrowthStream(item.stream) ? item.stream : (() => { throw new Error('companion: invalid growth stream') })())
-    const parsedStatus = item.evidenceStatus === undefined ? undefined : (isValidEvidenceStatus(item.evidenceStatus) ? item.evidenceStatus : (() => { throw new Error('companion: invalid growth evidence status') })())
-    const parsedParentId = item.parentId === undefined ? undefined : (string(item.parentId) as GrowthId)
-    const parsedEvidenceIds = item.evidenceMemoryIds === undefined
-      ? undefined
-      : sanitizeEvidenceMemoryIds(Array.isArray(item.evidenceMemoryIds) ? item.evidenceMemoryIds as string[] : (() => { throw new Error('companion: invalid evidenceMemoryIds') })())
-    const parsedInvalidatedIds = item.invalidatedEvidenceIds === undefined
-      ? undefined
-      : sanitizeEvidenceMemoryIds(Array.isArray(item.invalidatedEvidenceIds) ? item.invalidatedEvidenceIds as string[] : (() => { throw new Error('companion: invalid invalidatedEvidenceIds') })())
     return {
       id: string(item.id) as GrowthId, text: string(item.text), source: string(item.source), weight: number(item.weight),
       pinned: boolean(item.pinned), enabled: boolean(item.enabled), createdAt: number(item.createdAt), updatedAt: number(item.updatedAt),
-      ...(parsedLayer === undefined ? {} : { layer: parsedLayer }),
-      ...(parsedStream === undefined ? {} : { stream: parsedStream }),
-      ...(parsedParentId === undefined ? {} : { parentId: parsedParentId }),
-      ...(parsedEvidenceIds === undefined ? {} : { evidenceMemoryIds: parsedEvidenceIds }),
-      ...(parsedStatus === undefined ? {} : { evidenceStatus: parsedStatus }),
-      ...(parsedInvalidatedIds === undefined ? {} : { invalidatedEvidenceIds: parsedInvalidatedIds }),
+      ...pickDefined({
+        layer: parseOptionalGuard(item.layer, isValidGrowthLayer, 'companion: invalid growth layer'),
+        stream: parseOptionalGuard(item.stream, isValidGrowthStream, 'companion: invalid growth stream'),
+        evidenceStatus: parseOptionalGuard(item.evidenceStatus, isValidEvidenceStatus, 'companion: invalid growth evidence status'),
+        parentId: item.parentId === undefined ? undefined : (string(item.parentId) as GrowthId),
+        evidenceMemoryIds: parseOptionalEvidenceIds(item.evidenceMemoryIds, 'companion: invalid evidenceMemoryIds'),
+        invalidatedEvidenceIds: parseOptionalEvidenceIds(item.invalidatedEvidenceIds, 'companion: invalid invalidatedEvidenceIds'),
+      }),
     }
   })
   const persona: PersonaRecord = {
@@ -530,10 +497,8 @@ export async function writePersona(
   learningHighlights?: readonly CompanionLearningHighlight[],
 ): Promise<void> {
   const sanitized = learningHighlights === undefined ? [] : sanitizeLearningHighlights(learningHighlights)
-  const payload = sanitized.length > 0
-    ? { format: 1, persona, learningHighlights: sanitized }
-    : { format: 1, persona }
-  await writeUtf8IfChanged(path, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+  const payload = sanitized.length > 0 ? { format: 1, persona, learningHighlights: sanitized } : { format: 1, persona }
+  await writeJsonAtomic(path, payload)
 }
 
 /** 持锁原子更新 `persona.json` 中的共学亮点列表，保留现有人设字段不变。
@@ -574,6 +539,14 @@ export async function readBaseline(path: string): Promise<PersonaBaseline | unde
   return parseBaseline(JSON.parse(text))
 }
 
+function parseEventLastSource(raw: unknown, allowUndefined: boolean, errKind: 'mood' | 'vitals'): MoodState['lastSource'] {
+  if (raw === null || (allowUndefined && raw === undefined)) return null
+  const source = object(raw)
+  const parsed = { sessionId: SessionId(string(source.sessionId)), eventNo: number(source.eventNo) }
+  if (!Number.isSafeInteger(parsed.eventNo) || parsed.eventNo < 1) throw new Error(`companion: invalid ${errKind} event number`)
+  return parsed
+}
+
 /** 读取并校验 `mood.json`，缺失时返回 `undefined`。
  * @param path - `mood.json` 文件路径。
  * @returns 校验通过的 {@link MoodState}，缺失时为 `undefined`。
@@ -586,9 +559,7 @@ export async function readMood(path: string): Promise<MoodState | undefined> {
   const mood = object(raw.mood), values = object(mood.current)
   const current = { energy: number(values.energy), warmth: number(values.warmth), calm: number(values.calm) }
   if (Object.values(current).some(value => value < 0 || value > 1)) throw new Error('companion: invalid mood dimension')
-  const source = mood.lastSource === null ? null : object(mood.lastSource)
-  const lastSource = source === null ? null : { sessionId: SessionId(string(source.sessionId)), eventNo: number(source.eventNo) }
-  if (lastSource !== null && (!Number.isSafeInteger(lastSource.eventNo) || lastSource.eventNo < 1)) throw new Error('companion: invalid mood event number')
+  const lastSource = parseEventLastSource(mood.lastSource, false, 'mood')
   const result = { label: string(mood.label), reason: string(mood.reason), updatedAt: number(mood.updatedAt), current, lastSource }
   bounded(result.label, 128, 'mood label'); bounded(result.reason, 256, 'mood reason')
   return result
@@ -599,7 +570,7 @@ export async function readMood(path: string): Promise<MoodState | undefined> {
  * @param mood - 待持久化的心情状态。
  */
 export async function writeMood(path: string, mood: MoodState): Promise<void> {
-  await writeUtf8IfChanged(path, `${JSON.stringify({ format: 1, mood }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+  await writeJsonAtomic(path, { format: 1, mood })
 }
 
 /** 读取并校验 `vitals.json`，缺失时返回 `undefined`。
@@ -621,10 +592,8 @@ export async function readVitals(path: string): Promise<VitalsState | undefined>
   }
   if (Object.values(current).some(value => value < 0 || value > 1)) throw new Error('companion: invalid vitals dimension')
   const updatedAt = raw.updatedAt === undefined ? 0 : number(raw.updatedAt)
-  if (updatedAt < 0 || !Number.isFinite(new Date(updatedAt).getTime())) throw new Error('companion: invalid vitals timestamp')
-  const source = raw.lastSource === undefined || raw.lastSource === null ? null : object(raw.lastSource)
-  const lastSource = source === null ? null : { sessionId: SessionId(string(source.sessionId)), eventNo: number(source.eventNo) }
-  if (lastSource !== null && (!Number.isSafeInteger(lastSource.eventNo) || lastSource.eventNo < 1)) throw new Error('companion: invalid vitals event number')
+  if (!isTimestampMs(updatedAt)) throw new Error('companion: invalid vitals timestamp')
+  const lastSource = parseEventLastSource(raw.lastSource, true, 'vitals')
   return { current, updatedAt, lastSource }
 }
 
@@ -633,7 +602,7 @@ export async function readVitals(path: string): Promise<VitalsState | undefined>
  * @param vitals - 待持久化的生理状态。
  */
 export async function writeVitals(path: string, vitals: VitalsState): Promise<void> {
-  await writeUtf8IfChanged(path, `${JSON.stringify({ format: 1, vitals }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+  await writeJsonAtomic(path, { format: 1, vitals })
 }
 
 /** 创建目录并按统一初始化时刻打开生活、身体及人设/心情/生理持久化档案。
@@ -737,7 +706,7 @@ export function initializeLegacyPersonaFile(
     if (backup === undefined) await writeFileAtomic(backupPath, original, { mode: 0o600, dirMode: 0o700 })
     signal?.throwIfAborted()
     const document = object(JSON.parse(original.toString('utf8')))
-    await writeUtf8IfChanged(path, `${JSON.stringify({ ...document, persona: initial }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeJsonAtomic(path, { ...document, persona: initial })
     return initial
   }, lockOption(signal))
 }
@@ -757,7 +726,7 @@ export function saveBaselineRecord(personaPath: string, signal?: AbortSignal): P
     checkBase(current)
     const baseline: PersonaBaseline = { name: current.name, description: current.description, style: structuredClone(current.style) }
     signal?.throwIfAborted()
-    await writeUtf8IfChanged(baselinePath, `${JSON.stringify({ format: 1, baseline }, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+    await writeJsonAtomic(baselinePath, { format: 1, baseline })
   }, lockOption(signal))
 }
 
@@ -886,21 +855,7 @@ export function assertLifeCommandAllowed(
   source: Parameters<HomeLifeStore['apply']>[1],
   readSettings: () => LifeSettings,
 ): void {
-  const texts: string[] = []
-  if ('text' in command) texts.push(command.text)
-  const moodLabel = 'moodLabel' in command ? command.moodLabel : undefined
-  if (moodLabel !== undefined) texts.push(moodLabel)
-  if (command.kind === 'schedule') texts.push(command.note, ...(command.blocks ?? []).map(block => block.text))
-  if (command.kind === 'dayplan') {
-    texts.push(
-      command.title,
-      command.mood,
-      command.dayType ?? '',
-      command.hint ?? '',
-      ...command.items.flatMap(item => [item.activity, item.location, item.detail, item.with]),
-    )
-  }
-  checkNoCredentialRetention(texts)
+  checkNoCredentialRetention(collectLifeCommandTexts(command))
   if (!source.human) {
     if (String(source.sessionId) === 'owner-ui' || String(source.sessionId) === 'companion-role') throw new Error('companion: reserved owner source')
     if (command.kind === 'settings') throw new Error('companion: settings belong to the human owner')
@@ -949,14 +904,6 @@ export function mutatePersonaFile<T>(input: {
     onCommitted(next)
     return structuredClone(result)
   }, lockOption(signal))
-}
-
-function hasAsciiControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
 }
 
 /** 校验根会话短时表达姿态字段长度、控制字符、数量与域字节上限。
@@ -1010,10 +957,13 @@ export function appendGrowthTrait(
     enabled: input.enabled ?? true,
     createdAt: now,
     updatedAt: now,
-    ...(input.layer === undefined ? {} : { layer: input.layer }),
-    ...(input.stream === undefined ? {} : { stream: input.stream }),
-    ...(input.parentId === undefined ? {} : { parentId: input.parentId }),
-    ...(evidenceMemoryIds === undefined ? {} : { evidenceMemoryIds, evidenceStatus: 'grounded' as const }),
+    ...pickDefined({
+      layer: input.layer,
+      stream: input.stream,
+      parentId: input.parentId,
+      evidenceMemoryIds,
+      evidenceStatus: evidenceMemoryIds === undefined ? undefined : ('grounded' as const),
+    }),
   }
   if (distinct && next.growth.some(entry => growthCandidateKey(entry.text) === growthCandidateKey(item.text))) {
     return { id, retained: false, evicted: [], revision: now }

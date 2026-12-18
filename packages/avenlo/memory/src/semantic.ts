@@ -4,6 +4,7 @@
  * 完整许可见 THIRD_PARTY_NOTICES.md。
  */
 import { EMBEDDING_BATCH_LIMIT, embedTextsDetailed, type EmbeddingConfig } from './embedding.ts'
+import { isAbortError, pickDefined, touchLruMap } from './internal-helpers.ts'
 import type { VectorCacheLike } from './vector-cache.ts'
 
 /** 已由调用方筛选范围和有效性的记忆快照；revision 必须随正文变更。 */
@@ -196,10 +197,6 @@ function containsExactSemanticIdent(textLower: string, ident: string, precompile
   return textLower.includes(ident)
 }
 
-function isAbortError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
-}
-
 async function runAbortably<T>(work: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted()
   const cancelled = Promise.withResolvers<never>()
@@ -237,14 +234,49 @@ export class SemanticIndex {
   }
 
   private putQueryCache(key: string, vector: Float32Array): void {
-    if (this.queryCache.has(key)) {
-      this.queryCache.delete(key)
+    touchLruMap(this.queryCache, key, { vector, expiresAt: this.now() + this.queryCacheTtlMs }, this.queryCacheMaxEntries)
+  }
+
+  private hydrateMissingFromCache(candidates: readonly SemanticCandidate[], fingerprint: string): void {
+    const missing = candidates.filter((c) => {
+      const entry = this.entries.get(c.id)
+      return entry?.revision !== c.revision || entry.fingerprint !== fingerprint
+    })
+    const cached = this.cache?.load(missing, fingerprint)
+    if (cached === undefined) return
+    for (const c of missing) {
+      const vec = cached.get(c.id)
+      if (vec === undefined || (this.dimension !== undefined && this.dimension !== vec.length)) continue
+      const unit = normalizeUnitFloat32Vector(vec)
+      if (unit === undefined) continue
+      this.dimension = unit.length
+      this.entries.set(c.id, { revision: c.revision, fingerprint, vector: unit, persisted: true })
     }
-    this.queryCache.set(key, { vector, expiresAt: this.now() + this.queryCacheTtlMs })
-    while (this.queryCache.size > this.queryCacheMaxEntries) {
-      const oldestKey = this.queryCache.keys().next().value
-      if (oldestKey === undefined) break
-      this.queryCache.delete(oldestKey)
+  }
+
+  private resetOnDimensionMismatch(fingerprint: string, resetStore: boolean): void {
+    this.clear()
+    this.fingerprint = fingerprint
+    if (resetStore) this.cache?.resetModel(fingerprint)
+  }
+
+  private commitAcceptedVectors(
+    accepted: readonly { id: string; revision: string; rawVector: number[]; unit: Float32Array }[],
+    fingerprint: string,
+    allowPersist: boolean,
+  ): void {
+    const persisted = allowPersist && accepted.length > 0 && (this.cache?.saveEmbeddings(
+      accepted.map(({ id, revision, rawVector }) => ({ id, revision, vector: rawVector })),
+      fingerprint,
+    ) ?? false)
+    for (const item of accepted) {
+      this.entries.set(item.id, {
+        revision: item.revision,
+        fingerprint,
+        vector: item.unit,
+        persisted,
+        ...pickDefined({ rawVector: !persisted && this.cache !== undefined ? item.rawVector : undefined }),
+      })
     }
   }
 
@@ -266,8 +298,7 @@ export class SemanticIndex {
     const cached = this.queryCache.get(cacheKey)
     if (cached !== undefined) {
       if (this.now() < cached.expiresAt) {
-        this.queryCache.delete(cacheKey)
-        this.queryCache.set(cacheKey, cached)
+        touchLruMap(this.queryCache, cacheKey, cached, this.queryCacheMaxEntries)
         return cached.vector
       }
       this.queryCache.delete(cacheKey)
@@ -433,19 +464,7 @@ export class SemanticIndex {
     if (!query.trim()) return keyword('empty-query', false)
     const initial = visible()
     if (initial.length === 0) return keyword('no-candidates')
-    const missing = initial.filter((candidate) => {
-      const entry = this.entries.get(candidate.id)
-      return entry?.revision !== candidate.revision || entry.fingerprint !== fingerprint
-    })
-    const cached = this.cache?.load(missing, fingerprint)
-    if (cached !== undefined) for (const candidate of missing) {
-      const vector = cached.get(candidate.id)
-      if (vector === undefined || (this.dimension !== undefined && this.dimension !== vector.length)) continue
-      const unit = normalizeUnitFloat32Vector(vector)
-      if (unit === undefined) continue
-      this.dimension = unit.length
-      this.entries.set(candidate.id, { revision: candidate.revision, fingerprint, vector: unit, persisted: true })
-    }
+    this.hydrateMissingFromCache(initial, fingerprint)
 
     // 留一个配额给查询；只有 1 次配额时先推进一条候选，下次再查询。
     const candidateBudget = budget === 0 ? 0 : Math.max(1, budget - 1)
@@ -538,29 +557,13 @@ export class SemanticIndex {
           if (vector === undefined || unit === undefined) return keyword('index-incomplete')
           if (!pending.valid || !isCurrent(candidate.id, candidate.revision)) continue
           if (this.dimension !== undefined && this.dimension !== unit.length) {
-            this.clear()
-            this.fingerprint = fingerprint
-            if (!options.readOnly) this.cache?.resetModel(fingerprint)
+            this.resetOnDimensionMismatch(fingerprint, !options.readOnly)
             return keyword('index-incomplete')
           }
           this.dimension = unit.length
           accepted.push({ id: candidate.id, revision: candidate.revision, rawVector: [...vector], unit })
         }
-        const persisted = !options.readOnly
-          && accepted.length > 0
-          && (this.cache?.saveEmbeddings(
-            accepted.map(({ id, revision, rawVector }) => ({ id, revision, vector: rawVector })),
-            fingerprint,
-          ) ?? false)
-        for (const item of accepted) {
-          this.entries.set(item.id, {
-            revision: item.revision,
-            fingerprint,
-            vector: item.unit,
-            persisted,
-            ...(!persisted && this.cache !== undefined ? { rawVector: item.rawVector } : {}),
-          })
-        }
+        this.commitAcceptedVectors(accepted, fingerprint, !options.readOnly)
         newCandidatesEmbedded += accepted.length
       }
     } else if (embed !== undefined) {
@@ -610,9 +613,7 @@ export class SemanticIndex {
         const unit = normalizeUnitFloat32Vector(vector)
         if (unit === undefined) return keyword('index-incomplete')
         if (this.dimension !== undefined && this.dimension !== unit.length) {
-          this.clear()
-          this.fingerprint = fingerprint
-          if (!options.readOnly) this.cache?.resetModel(fingerprint)
+          this.resetOnDimensionMismatch(fingerprint, !options.readOnly)
           return keyword('index-incomplete')
         }
         this.dimension = unit.length
@@ -622,7 +623,7 @@ export class SemanticIndex {
           fingerprint,
           vector: unit,
           persisted,
-          ...(!persisted && this.cache !== undefined ? { rawVector: [...vector] } : {}),
+          ...pickDefined({ rawVector: !persisted && this.cache !== undefined ? [...vector] : undefined }),
         })
         newCandidatesEmbedded += 1
       }
@@ -664,9 +665,7 @@ export class SemanticIndex {
     if (coverage(rows).embedded === 0) return keyword('index-incomplete')
     if (queryUnit === undefined) return keyword('invalid-vector')
     if (queryUnit.length !== this.dimension) {
-      this.clear()
-      this.fingerprint = fingerprint
-      if (!options.readOnly) this.cache?.resetModel(fingerprint)
+      this.resetOnDimensionMismatch(fingerprint, !options.readOnly)
       return keyword('dimension-mismatch')
     }
 
@@ -741,7 +740,7 @@ export class SemanticIndex {
     return {
       mode: currentCoverage.complete ? 'hybrid' : 'hybrid-partial',
       ids,
-      ...(options.includeVectorIds ? { vectorIds: vectorRank } : {}),
+      ...pickDefined({ vectorIds: options.includeVectorIds ? vectorRank : undefined }),
       ...currentCoverage,
     }
   }
@@ -777,21 +776,7 @@ export class SemanticIndex {
 
     const liveCandidates = candidates.filter(c => isCurrent(c.id, c.revision))
     if (liveCandidates.length === 0) return 0
-    const missingInMem = liveCandidates.filter((c) => {
-      const entry = this.entries.get(c.id)
-      return entry?.revision !== c.revision || entry.fingerprint !== fingerprint
-    })
-    const cached = this.cache?.load(missingInMem, fingerprint)
-    if (cached !== undefined) {
-      for (const c of missingInMem) {
-        const vec = cached.get(c.id)
-        if (vec === undefined || (this.dimension !== undefined && this.dimension !== vec.length)) continue
-        const unit = normalizeUnitFloat32Vector(vec)
-        if (unit === undefined) continue
-        this.dimension = unit.length
-        this.entries.set(c.id, { revision: c.revision, fingerprint, vector: unit, persisted: true })
-      }
-    }
+    this.hydrateMissingFromCache(liveCandidates, fingerprint)
     const toEmbed = liveCandidates.filter((c) => {
       const entry = this.entries.get(c.id)
       return entry === undefined || entry.revision !== c.revision || entry.fingerprint !== fingerprint
@@ -806,16 +791,10 @@ export class SemanticIndex {
       let vectors: number[][]
       try {
         vectors = await runAbortably(
-          abortSignal => embedBatch(
-            slice.map(c => c.text),
-            abortSignal,
-            { purpose: 'candidates', candidateIds: slice.map(c => c.id) },
-          ),
+          abortSignal => embedBatch(slice.map(c => c.text), abortSignal, { purpose: 'candidates', candidateIds: slice.map(c => c.id) }),
           signal,
         )
-      } catch {
-        break
-      }
+      } catch { break }
       if (!active() || vectors.length !== slice.length) break
       const accepted: { id: string; revision: string; rawVector: number[]; unit: Float32Array }[] = []
       for (const [idx, c] of slice.entries()) {
@@ -823,28 +802,14 @@ export class SemanticIndex {
         const unit = vec === undefined ? undefined : normalizeUnitFloat32Vector(vec)
         if (vec === undefined || unit === undefined || !isCurrent(c.id, c.revision)) continue
         if (this.dimension !== undefined && this.dimension !== unit.length) {
-          this.clear()
-          this.fingerprint = fingerprint
-          this.cache?.resetModel(fingerprint)
+          this.resetOnDimensionMismatch(fingerprint, true)
           return warmed
         }
         this.dimension = unit.length
         accepted.push({ id: c.id, revision: c.revision, rawVector: [...vec], unit })
       }
       if (accepted.length > 0) {
-        const persisted = this.cache?.saveEmbeddings(
-          accepted.map(({ id, revision, rawVector }) => ({ id, revision, vector: rawVector })),
-          fingerprint,
-        ) ?? false
-        for (const item of accepted) {
-          this.entries.set(item.id, {
-            revision: item.revision,
-            fingerprint,
-            vector: item.unit,
-            persisted,
-            ...(!persisted && this.cache !== undefined ? { rawVector: item.rawVector } : {}),
-          })
-        }
+        this.commitAcceptedVectors(accepted, fingerprint, true)
         warmed += accepted.length
       }
     }

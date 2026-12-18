@@ -107,10 +107,10 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     await waitFor(() => (sendAudio.mock.calls.length > 0 ? true : undefined))
     await new Promise(resolve => setTimeout(resolve, 40))
 
-    // Sent once via attachAudio -> handlePlaybackDrained -> setPushToTalk(false) (10_240 byte silence tail),
+    // Sent once via attachAudio -> handlePlaybackDrained -> setPushToTalk(false) (6_400 byte / 200ms silence tail),
     // and never re-dispatched by a duplicate routes.ts message listener.
     expect(sendAudio).toHaveBeenCalledTimes(1)
-    expect(sendAudio.mock.calls[0]?.[0].length).toBe(10_240)
+    expect(sendAudio.mock.calls[0]?.[0].length).toBe(6_400)
     expect(notifySpy).not.toHaveBeenCalled()
   })
 
@@ -1089,6 +1089,113 @@ describe('voice backend P0/P1/P2 regression coverage', () => {
     events.onFinalTranscript?.('barge-seg-1', '继续检查一下报错')
     await settle()
     expect(built.followup).toHaveBeenCalled()
+    await expect(call.close()).resolves.toBeUndefined()
+  })
+
+  it('resets pairSpeechAfterReset on fresh speech_started after reset and removes retired Skydive commands from inbox', async () => {
+    const built = createTestAgent('skydive-reset-and-inbox')
+    const removeSpy = vi.spyOn(built.agent.inbox, 'remove')
+    let events!: VoiceProviderEvents
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      sessionOwned: false,
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async (_input, nextEvents) => {
+        events = nextEvents
+        return {
+          kind: 'aliyun',
+          callId: 'skydive-reset-call',
+          transport: 'aliyun-websocket',
+          sessionOwned: false,
+          connect: async () => { events.onEvent({ type: 'session.started', session: { id: 'skydive-reset-call' } }) },
+          send: async () => {},
+          sendAudio: async () => {},
+          cancelSpeech: async () => {},
+          close: async () => {},
+        }
+      },
+    }
+    const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, turnSettleMs: 0 })
+    const call = await registry.start({ sessionId: 'skydive-reset-and-inbox', skydive: true })
+    cleanups.push(() => call.close())
+
+    // Simulate initial reset/invalidation (latches pairSpeechAfterReset = true).
+    events.onInputInvalidated?.()
+    // Fresh speech_started WITHOUT itemId must clear pairSpeechAfterReset so the final transcript is accepted!
+    events.onEvent({ type: 'user.speech.started' })
+    events.onFinalTranscript?.('seg-after-reset', '打开我的谷歌浏览器')
+    await settle()
+    expect(built.followup).toHaveBeenCalledTimes(1)
+    const firstMsgId = built.followup.mock.calls[0]?.[0]?.id
+    expect(firstMsgId).toBeDefined()
+
+    // Transient speech_started alone must NOT retire/remove the active Skydive command (anti-disconnect on noise/breath).
+    events.onEvent({ type: 'user.speech.started', itemId: 'seg-2' })
+    expect(removeSpy).not.toHaveBeenCalled()
+
+    // Verified non-noise final transcript atomically retires and removes the prior unclaimed command.
+    events.onFinalTranscript?.('seg-2', '打开记事本')
+    await settle()
+    expect(removeSpy).toHaveBeenCalledWith(firstMsgId)
+    expect(built.followup).toHaveBeenCalledTimes(2)
+    const secondMsgId = built.followup.mock.calls[1]?.[0]?.id
+    expect(secondMsgId).toBeDefined()
+
+    // Explicit input invalidation also retires and removes the active queued command.
+    events.onInputInvalidated?.('seg-2')
+    expect(removeSpy).toHaveBeenCalledWith(secondMsgId)
+    await expect(call.close()).resolves.toBeUndefined()
+  })
+
+  it('preserves a transcribing Skydive utterance when overlapping ambient noise triggers speech_started, while still rejecting late finals after newer verified speech', async () => {
+    const built = createTestAgent('skydive-overlapping-speech')
+    let events!: VoiceProviderEvents
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      sessionOwned: false,
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async (_input, nextEvents) => {
+        events = nextEvents
+        return {
+          kind: 'aliyun',
+          callId: 'skydive-overlap-call',
+          transport: 'aliyun-websocket',
+          sessionOwned: false,
+          connect: async () => { events.onEvent({ type: 'session.started', session: { id: 'skydive-overlap-call' } }) },
+          send: async () => {},
+          sendAudio: async () => {},
+          cancelSpeech: async () => {},
+          close: async () => {},
+        }
+      },
+    }
+    const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, turnSettleMs: 0 })
+    const call = await registry.start({ sessionId: 'skydive-overlapping-speech', skydive: true })
+    cleanups.push(() => call.close())
+
+    // 1. User says phrase A, then a brief breath/click starts B before A's ASR returns; B resolves to empty noise.
+    // A MUST still be dispatched (not silently swallowed by B's speech_started).
+    events.onEvent({ type: 'user.speech.started', itemId: 'utt-a' })
+    events.onSpeechStopped?.('utt-a')
+    events.onEvent({ type: 'user.speech.started', itemId: 'noise-b' })
+    events.onFinalTranscript?.('noise-b', '')
+    events.onFinalTranscript?.('utt-a', '帮我打开谷歌浏览器')
+    await settle()
+    expect(built.followup).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(built.followup.mock.calls[0])).toContain('帮我打开谷歌浏览器')
+
+    // 2. User starts C, then immediately says real correction D which completes first; late C MUST be rejected.
+    events.onEvent({ type: 'user.speech.started', itemId: 'utt-c' })
+    events.onEvent({ type: 'user.speech.started', itemId: 'utt-d' })
+    events.onFinalTranscript?.('utt-d', '不用了，打开记事本')
+    await settle()
+    expect(built.followup).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(built.followup.mock.calls[1])).toContain('不用了，打开记事本')
+
+    events.onFinalTranscript?.('utt-c', '迟到的旧指令')
+    await settle()
+    expect(built.followup).toHaveBeenCalledTimes(2)
+
     await expect(call.close()).resolves.toBeUndefined()
   })
 })

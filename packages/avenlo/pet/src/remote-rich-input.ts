@@ -4,14 +4,21 @@
  */
 import { randomUUID } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
-import { basename, extname, isAbsolute, normalize, sep } from 'node:path'
+import { basename, extname, isAbsolute, normalize } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { asRecord as record, readOptionalService, stripAsciiControls, trimBounded } from './ephemeral-chat.ts'
+import {
+  asRecord as record,
+  debugPetOptionalError,
+  readOptionalService,
+  stripAsciiControls,
+  trimBounded,
+} from './ephemeral-chat.ts'
 import type { ProactiveEngine } from './proactive-engine.ts'
+import { isSensitiveCredentialPath } from './shared.ts'
 import type { PetStore } from './store.ts'
 
 const MAX_RICH_PATHS = 12
@@ -19,16 +26,6 @@ const MAX_RICH_INLINE_IMAGES = 6
 const MAX_RICH_FILE_BYTES = 25 * 1024 * 1024
 const MAX_RICH_INLINE_IMAGE_BYTES = 12 * 1024 * 1024
 const MAX_RICH_TEXT_EXCERPT_BYTES = 16 * 1024
-
-const SENSITIVE_FILE_BASENAME_RE = new RegExp(
-  [
-    '^(?:\\.env(?:\\..+)?|\\.npmrc|\\.netrc|\\.git-credentials',
-    'id_(?:rsa|dsa|ecdsa|ed25519)(?:\\.pub)?|credentials\\.json|secrets?\\.json|cookies\\.sqlite)$',
-  ].join('|'),
-  'iu',
-)
-const SENSITIVE_FILE_EXTS = new Set(['.pem', '.key', '.pfx', '.p12', '.kdbx', '.jks', '.keystore'])
-const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube'])
 
 const IMAGE_MIME_BY_EXT: Readonly<Record<string, 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'>> = {
   '.png': 'image/png',
@@ -65,12 +62,7 @@ function isAllowedImageMime(mime: string): mime is 'image/png' | 'image/jpeg' | 
 
 function isSensitiveLocalPath(resolvedPath: string): boolean {
   const normalized = normalize(resolvedPath)
-  const base = basename(normalized)
-  if (SENSITIVE_FILE_BASENAME_RE.test(base)) return true
-  const ext = extname(base).toLowerCase()
-  if (SENSITIVE_FILE_EXTS.has(ext)) return true
-  const parts = normalized.split(sep).map(part => part.toLowerCase())
-  if (parts.some(part => SENSITIVE_DIR_SEGMENTS.has(part))) return true
+  if (isSensitiveCredentialPath(normalized)) return true
   if (process.platform === 'win32' && normalized.toLowerCase().includes('\\windows\\system32\\config\\')) return true
   return false
 }
@@ -232,8 +224,9 @@ export async function executePetRichInput(
         const ref = await attachments.saveImage({ data: bytes, mediaType: mime, name: safeName })
         imageBlocks.push({ type: 'image', attachment: ref })
         continue
-      } catch {
+      } catch (error: unknown) {
         // Degrade gracefully to metadata tag if attachment store rejects or is unconfigured
+        debugPetOptionalError(deps.ctx, 'rich-input-inline-image', error)
       }
     }
     textSections.push(`[附带图片: ${safeName} (${mime}, ${bytes.byteLength} bytes)]`)
@@ -249,8 +242,9 @@ export async function executePetRichInput(
           imageBlocks.push({ type: 'image', attachment: ref })
           textSections.push(`@${file.canonicalPath}`)
           continue
-        } catch {
+        } catch (error: unknown) {
           // Fall through to @path reference
+          debugPetOptionalError(deps.ctx, 'rich-input-file-image', error)
         }
       }
       textSections.push(`@${file.canonicalPath} [图片 ${imageMime}, ${bytes.byteLength} bytes]`)
@@ -268,8 +262,9 @@ export async function executePetRichInput(
           textSections.push(`<file path="${file.name}">\n${snippet}${truncated}\n</file>`)
           remainingExcerptBytes = Math.max(0, remainingExcerptBytes - sliceLen)
         }
-      } catch {
+      } catch (error: unknown) {
         // Keep @path reference even if UTF-8 decode fails
+        debugPetOptionalError(deps.ctx, 'rich-input-text-excerpt', error)
       }
     }
   }

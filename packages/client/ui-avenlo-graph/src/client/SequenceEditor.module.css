@@ -1,29 +1,18 @@
 /* Structured 2-row sequence message editor inside the DSH inspector card. */
-.root {
+.root,
+.group,
+.rows,
+.messageCard {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  width: 100%;
 }
 
-.group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.groupTitle {
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.chips {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-}
+.root { gap: 10px; width: 100%; }
+.group,
+.rows,
+.messageCard { gap: 6px; }
+.groupTitle { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; }
+.chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 
 .chip {
   display: inline-flex;
@@ -40,7 +29,8 @@
   line-height: 18px;
 }
 
-.chipName {
+.chipName,
+.select {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -63,100 +53,13 @@
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.participantEntry {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
+.participantEntry { display: flex; align-items: center; gap: 6px; }
 
-.chipInput {
-  flex: 1 1 auto;
-  min-width: 0;
-  box-sizing: border-box;
-  padding: 5px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-xs);
-  background: var(--tdag-card);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.rows {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.messageCard {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 6px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-bg-layer-1);
-}
-
-.messageRoute {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-
-.routeArrow {
-  flex: none;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.selectWrap {
-  position: relative;
-  flex: 1 1 0;
-  min-width: 0;
-}
-
-.select {
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  appearance: none;
-  padding: 4px 22px 4px 7px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-xs);
-  background: var(--tdag-card);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 12px;
-  line-height: 18px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.selectChevron {
-  position: absolute;
-  top: 50%;
-  right: 6px;
-  color: var(--dsw-alias-label-tertiary);
-  pointer-events: none;
-  transform: translateY(-50%);
-}
-
-.messageBottom {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
+.chipInput,
+.select,
 .labelInput {
-  flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  padding: 4px 7px;
   border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-xs);
   background: var(--tdag-card);
@@ -165,6 +68,16 @@
   font-size: 12px;
   line-height: 18px;
 }
+
+.chipInput { flex: 1 1 auto; padding: 5px 8px; }
+.messageCard { padding: 6px 8px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); }
+.messageRoute { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.routeArrow { flex: none; color: var(--dsw-alias-label-tertiary); }
+.selectWrap { position: relative; flex: 1 1 0; min-width: 0; }
+.select { width: 100%; appearance: none; padding: 4px 22px 4px 7px; cursor: pointer; }
+.selectChevron { position: absolute; top: 50%; right: 6px; color: var(--dsw-alias-label-tertiary); pointer-events: none; transform: translateY(-50%); }
+.messageBottom { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.labelInput { flex: 1 1 auto; padding: 4px 7px; }
 
 .dashed {
   display: inline-flex;
@@ -192,10 +105,7 @@
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.checkbox:checked {
-  border-color: var(--dsw-alias-state-business-primary);
-  background: var(--dsw-alias-state-business-primary);
-}
+.checkbox:checked { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-state-business-primary); }
 
 .checkbox:checked::after {
   content: '';
@@ -240,10 +150,7 @@
   transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
 
-.addButton:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
+.addButton:disabled { opacity: 0.4; cursor: default; }
 
 .chipInput:focus-visible,
 .select:focus-visible,
@@ -263,10 +170,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .chipRemove:hover,
-  .remove:hover {
-    background: var(--dsw-alias-interactive-bg-hover-danger);
-    color: var(--dsw-alias-state-error-primary);
-  }
+  .remove:hover { background: var(--dsw-alias-interactive-bg-hover-danger); color: var(--dsw-alias-state-error-primary); }
 
   .addButton:hover:not(:disabled) {
     border-color: var(--dsw-alias-state-business-primary);
@@ -279,7 +183,5 @@
   .chipRemove,
   .checkbox,
   .remove,
-  .addButton {
-    transition: none;
-  }
+  .addButton { transition: none; }
 }

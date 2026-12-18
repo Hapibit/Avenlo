@@ -10,7 +10,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   mountAgentLoopTestDependencies,
@@ -869,5 +869,26 @@ describe('@deepseek-ai/dsh-avenlo-practice hardening', () => {
     await teardown2
     expect(existsSync(normalStore.filePathFor(session2Id))).toBe(false)
     expect(controller2.boundaryForSession(session2Id).mode).toBe('free')
+  })
+
+  it('catches and logs teardownSession rejections during session disposal without unhandled promise rejections', async () => {
+    const h = await createHardeningHarness({ sessionId: 'teardown-catch-session' })
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    cleanups.push(() => { process.off('unhandledRejection', onUnhandled) })
+
+    const warnSpy = vi.spyOn(h.ctx.logger, 'warn')
+    vi.spyOn(practice.PracticeBoundaryController.prototype, 'teardownSession').mockRejectedValueOnce(new Error('teardown boom'))
+
+    h.ctx.emit('session/disposed', h.agent.session)
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 20))
+
+    expect(unhandled).toEqual([])
+    expect(warnSpy).toHaveBeenCalledWith(
+      'Practice boundary teardown failed for %s (%s)',
+      h.agent.session.id,
+      'Error',
+    )
   })
 })

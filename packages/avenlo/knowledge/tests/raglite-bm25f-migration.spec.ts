@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { disposeAllKnowledgeWorkers } from '../src/codfish/index.ts'
+import { disposeAllKnowledgeWorkers } from '../src/shared/sqlite-worker.ts'
 import {
   buildRagliteQueryPlan,
   closeRagliteDatabases,

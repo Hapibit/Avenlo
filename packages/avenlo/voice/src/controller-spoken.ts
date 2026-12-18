@@ -3,6 +3,7 @@ import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isAliyunSocketCloseTimeoutError } from './aliyun/asr.js'
 import { renderAgentFinalMessage } from './prompts.js'
+import { isMilestoneOrQuestionSpeech } from './skydive-reflex.js'
 import type { LiveContextChannel, LivePhase } from './protocol.js'
 import type { VoiceProviderSession } from './provider/types.js'
 import type { LiveTaskReceipt } from './receipts.js'
@@ -31,6 +32,7 @@ import {
   type AudioSocket,
   type VoiceTurnTrace,
 } from './controller-helpers.js'
+import { briefErrorMessage } from './host-utils.js'
 
 /** `asr-tts` 模式下单步流式 `<spoken>` 切片与语音合成协调状态。 */
 export interface OwnedStreamSpeechState {
@@ -81,6 +83,7 @@ export interface SpokenPlaybackHost {
   hasSessionTurnWithTools(turn: number): boolean
   markToolsDone(trace: VoiceTurnTrace | undefined): void
   settleOwnedIdlePhase(): void
+  onOralSelectionSettled?(): void
 }
 
 /**
@@ -133,61 +136,35 @@ export class SpokenPlaybackCoordinator {
   constructor(private readonly host: SpokenPlaybackHost) {}
 
   /** 当前播报代数，打断或静默时递增。 */
-  get speechGeneration(): number {
-    return this.speechGenerationValue
-  }
-
+  get speechGeneration(): number { return this.speechGenerationValue }
   /** 当前主动语音取消代数，用于抑制迟到委托回复播报。 */
-  get speechCancellationGeneration(): number {
-    return this.speechCancellationGenerationValue
-  }
-
+  get speechCancellationGeneration(): number { return this.speechCancellationGenerationValue }
   /** 是否存在尚未排空结束的活动响应 ID。 */
-  get hasActiveResponse(): boolean {
-    return this.activeResponseIdValue !== undefined
-  }
-
+  get hasActiveResponse(): boolean { return this.activeResponseIdValue !== undefined }
   /** 是否存在待触发的播报排空定时器。 */
-  get hasActiveDrainTimer(): boolean {
-    return this.speechDrainTimer !== undefined
-  }
-
+  get hasActiveDrainTimer(): boolean { return this.speechDrainTimer !== undefined }
+  /** 是否正在执行异步口播摘录选句（尚未进入 TTS 合成）。 */
+  get hasPendingOralSelection(): boolean { return this.oralSelection !== undefined }
+  /** 是否存在仍在运行中的 `asr-tts` 流式播报切片会话。 */
+  get hasActiveOwnedStream(): boolean { return this.ownedStreamSpeech !== undefined && !this.ownedStreamSpeech.abandoned }
   /** 本轮用户发言期间是否曾拦截未授权的 Omni 主动播报。 */
-  get blockedUnsolicitedThisTurn(): boolean {
-    return this.blockedUnsolicitedFlag
-  }
-
+  get blockedUnsolicitedThisTurn(): boolean { return this.blockedUnsolicitedFlag }
   /** 清除本轮未授权播报拦截标记。 */
-  clearBlockedUnsolicited(): void {
-    this.blockedUnsolicitedFlag = false
-  }
-
+  clearBlockedUnsolicited(): void { this.blockedUnsolicitedFlag = false }
   /** 递增主动语音取消代数。 */
-  bumpCancellationGeneration(): void {
-    this.speechCancellationGenerationValue++
-  }
-
+  bumpCancellationGeneration(): void { this.speechCancellationGenerationValue++ }
   /** 递增播报代数。 */
-  bumpSpeechGeneration(): void {
-    this.speechGenerationValue++
-  }
-
+  bumpSpeechGeneration(): void { this.speechGenerationValue++ }
   /** 中止在途的选句模型请求。 */
-  abortOralSelection(): void {
-    this.oralSelection?.abort()
-  }
-
+  abortOralSelection(): void { this.oralSelection?.abort() }
   /** 重置已向当前音频 socket 宣告的 `responseId` 去重集合。 */
-  resetAnnouncedResponses(): void {
-    this.announcedResponseIds.clear()
-  }
+  resetAnnouncedResponses(): void { this.announcedResponseIds.clear() }
 
   /** 清除播报排空安全定时器。 */
   clearSpeechDrainTimer(): void {
-    if (this.speechDrainTimer !== undefined) {
-      clearTimeout(this.speechDrainTimer)
-      this.speechDrainTimer = undefined
-    }
+    if (this.speechDrainTimer === undefined) return
+    clearTimeout(this.speechDrainTimer)
+    this.speechDrainTimer = undefined
   }
 
   /** 重置活动响应、播报计时与排空定时器。 */
@@ -199,8 +176,39 @@ export class SpokenPlaybackCoordinator {
   }
 
   private rememberBlockedResponseId(responseId: string | undefined): void {
-    if (responseId === undefined || responseId.length === 0) return
-    addToBoundedSet(this.blockedResponseIds, responseId, MAX_BLOCKED_RESPONSE_IDS)
+    if (responseId) addToBoundedSet(this.blockedResponseIds, responseId, MAX_BLOCKED_RESPONSE_IDS)
+  }
+
+  private clearUnheardTraceSummary(trace: VoiceTurnTrace | undefined): void {
+    if (trace !== undefined && trace.firstPcmAt === undefined) trace.summaryReadyAt = undefined
+  }
+
+  private emitIdleOrWorkingPhase(useActiveDelegations = false): void {
+    if (this.host.isTerminated()) return
+    const working = useActiveDelegations ? this.host.hasActiveDelegations() : this.host.hasActiveWork()
+    this.host.emitPhase(working ? 'working' : 'listening')
+  }
+
+  private traceCall(
+    trace: VoiceTurnTrace | undefined,
+    stage: Parameters<typeof logVoiceTrace>[0]['stage'],
+    extras?: readonly string[],
+    at?: number,
+  ): void {
+    if (trace === undefined) return
+    logVoiceTrace({
+      callId: this.host.callId,
+      mode: this.host.provider.sessionOwned ? 'session' : 'omni',
+      t0: this.host.t0,
+      trace, stage,
+      ...(extras === undefined ? {} : { extras }),
+      ...(at === undefined ? {} : { at }),
+    })
+  }
+
+  private sendSocketJson(socket: ReturnType<SpokenPlaybackHost['getAudioSocket']>, payload: unknown): boolean {
+    if (!socket || typeof socket.send !== 'function') return false
+    try { socket.send(JSON.stringify(payload)); return true } catch { this.host.detachAudio(); return false }
   }
 
   /**
@@ -211,6 +219,18 @@ export class SpokenPlaybackCoordinator {
     return this.omniPlaybackGrants.some(grant => grant.generation === this.speechGenerationValue)
   }
 
+  /** Bind captions and audio to the same response, even when text arrives before its first sample. */
+  admitOmniCaption(responseId?: string): boolean {
+    if (this.host.isTerminated() || this.host.syncSilentState()) return false
+    if (!this.hasValidOmniGrant()) {
+      // An unsolicited caption must not cancel an unrelated tool delegation.
+      this.blockedUnsolicitedFlag = true
+      this.rememberBlockedResponseId(responseId)
+      return false
+    }
+    return this.resolveOmniPlaybackTarget(responseId) !== undefined
+  }
+
   /**
    * 授予一笔与当前代数绑定的 Omni 播报票据。
    * @param trace - 可选的轮次时延追踪记录。
@@ -219,30 +239,18 @@ export class SpokenPlaybackCoordinator {
   grantOmniPlayback(trace?: VoiceTurnTrace, turn = trace?.turn ?? 0): void {
     this.blockedUnsolicitedFlag = false
     for (let i = this.omniPlaybackGrants.length - 1; i >= 0; i -= 1) {
-      if (this.omniPlaybackGrants[i]?.generation !== this.speechGenerationValue) {
-        this.omniPlaybackGrants.splice(i, 1)
-      }
+      if (this.omniPlaybackGrants[i]?.generation !== this.speechGenerationValue) this.omniPlaybackGrants.splice(i, 1)
     }
-    if (this.omniPlaybackGrants.length === 0) {
-      this.activeOmniSpeakTrace = trace
-    }
-    this.omniPlaybackGrants.push({
-      generation: this.speechGenerationValue,
-      turn,
-      ...(trace === undefined ? {} : { trace }),
-    })
-    trimQueueToCap(this.omniPlaybackGrants, MAX_OMNI_PLAYBACK_GRANTS, (evicted) => {
-      this.rememberBlockedResponseId(evicted.responseId)
-    })
+    if (this.omniPlaybackGrants.length === 0) this.activeOmniSpeakTrace = trace
+    this.omniPlaybackGrants.push({ generation: this.speechGenerationValue, turn, ...(trace === undefined ? {} : { trace }) })
+    trimQueueToCap(this.omniPlaybackGrants, MAX_OMNI_PLAYBACK_GRANTS, (evicted) => { this.rememberBlockedResponseId(evicted.responseId) })
   }
 
   /** 撤销所有既有 Omni 播报授权并递增代数。 */
   revokeOmniGrant(): void {
     this.speechGenerationValue++
     this.oralSelection?.abort()
-    for (const grant of this.omniPlaybackGrants.splice(0)) {
-      this.rememberBlockedResponseId(grant.responseId)
-    }
+    for (const grant of this.omniPlaybackGrants.splice(0)) this.rememberBlockedResponseId(grant.responseId)
     this.activeOmniSpeakTrace = undefined
   }
 
@@ -256,56 +264,39 @@ export class SpokenPlaybackCoordinator {
     await this.cancelCurrentPlayback()
   }
 
+  private clearPlaybackForInterrupt(acceptNewAudioImmediately: boolean): void {
+    this.discardOwnedStreamState(); this.revokeOmniGrant(); this.resetSpeechPlayback(); this.clearAudio(acceptNewAudioImmediately)
+  }
+
   /**
    * 清理流式状态、撤销授权、清空浏览器端队列并向提供方发送取消指令。
    * @returns 提供方取消操作完成后兑现的 Promise。
    */
   async cancelCurrentPlayback(): Promise<void> {
-    this.discardOwnedStreamState()
-    this.revokeOmniGrant()
-    this.resetSpeechPlayback()
-    this.clearAudio(true)
-    try {
-      await this.queueSpeechCancellation()
-    } finally {
-      if (!this.host.isTerminated()) {
-        this.host.emitPhase(this.host.hasActiveWork() ? 'working' : 'listening')
-      }
-    }
+    this.clearPlaybackForInterrupt(true)
+    try { await this.queueSpeechCancellation() } finally { this.emitIdleOrWorkingPhase() }
   }
 
   /** 静默切换生效时立即中断所有活动播报并禁止浏览器端接收新音频。 */
   handleSilentBecameActive(): void {
     this.speechGenerationValue++
-    this.discardOwnedStreamState()
-    this.revokeOmniGrant()
-    this.resetSpeechPlayback()
-    this.clearAudio(false)
+    this.clearPlaybackForInterrupt(false)
     this.cancelSpeechInBackground()
-    if (this.host.getPhase() === 'speaking') {
-      this.host.emitPhase(this.host.hasActiveWork() ? 'working' : 'listening')
-    }
+    if (this.host.getPhase() === 'speaking') this.emitIdleOrWorkingPhase()
   }
 
   /** 废弃当前未完成的 `asr-tts` 流式播报状态。 */
   discardOwnedStreamState(): void {
     const current = this.ownedStreamSpeech
     if (current === undefined) return
-    current.abandoned = true
-    current.chunker.reset()
-    this.ownedStreamSpeech = undefined
+    current.abandoned = true; current.chunker.reset(); this.ownedStreamSpeech = undefined
   }
 
   /** 在通话关闭阶段释放全部播报缓存与定时器。 */
   close(): void {
-    this.clearSpeechDrainTimer()
-    this.discardOwnedStreamState()
-    this.revokeOmniGrant()
+    this.clearSpeechDrainTimer(); this.discardOwnedStreamState(); this.revokeOmniGrant()
     this.activeResponseIdValue = undefined
-    this.blockedResponseIds.clear()
-    this.announcedResponseIds.clear()
-    this.drainedResponseIds.clear()
-    this.traceByResponseId.clear()
+    this.blockedResponseIds.clear(); this.announcedResponseIds.clear(); this.drainedResponseIds.clear(); this.traceByResponseId.clear()
     this.resetSpeechPlayback()
   }
 
@@ -314,9 +305,41 @@ export class SpokenPlaybackCoordinator {
    * @param pcm16 - 提供方下发的音频字节缓冲。
    * @param responseId - 关联的 TTS/Omni 响应标识。
    */
+  private resolveOmniPlaybackTarget(
+    responseId?: string,
+  ): { trace: VoiceTurnTrace | undefined; effectiveResponseId: string | undefined } | undefined {
+    const normalizedId = responseId !== undefined && responseId.length > 0 ? responseId : undefined
+    if (normalizedId !== undefined && this.blockedResponseIds.has(normalizedId)) return undefined
+    while (this.omniPlaybackGrants.length > 0 && this.omniPlaybackGrants[0]?.generation !== this.speechGenerationValue) {
+      this.rememberBlockedResponseId(this.omniPlaybackGrants.shift()?.responseId)
+    }
+    let grant = this.omniPlaybackGrants.at(0)
+    if (grant === undefined) {
+      this.blockedUnsolicitedFlag = true
+      if (normalizedId !== undefined) {
+        this.rememberBlockedResponseId(normalizedId); this.cancelSpeechInBackground()
+      } else if (this.cancelledUnauthorizedGeneration !== this.speechGenerationValue) {
+        this.cancelledUnauthorizedGeneration = this.speechGenerationValue; this.cancelSpeechInBackground()
+      }
+      return undefined
+    }
+    if (normalizedId !== undefined) {
+      if (grant.responseId === undefined) grant.responseId = normalizedId
+      else if (grant.responseId !== normalizedId) {
+        const nextIndex = this.omniPlaybackGrants.findIndex(
+          (candidate, index) => index > 0 && candidate.generation === this.speechGenerationValue && candidate.responseId === undefined,
+        )
+        const nextGrant = nextIndex > 0 ? this.omniPlaybackGrants.at(nextIndex) : undefined
+        if (nextGrant === undefined) { this.rememberBlockedResponseId(normalizedId); this.cancelSpeechInBackground(); return undefined }
+        for (const prior of this.omniPlaybackGrants.splice(0, nextIndex)) this.rememberBlockedResponseId(prior.responseId)
+        grant = nextGrant; grant.responseId = normalizedId; this.activeOmniSpeakTrace = grant.trace
+      }
+    }
+    return { trace: grant.trace ?? this.activeOmniSpeakTrace, effectiveResponseId: grant.responseId }
+  }
+
   handleProviderAudio(pcm16: Buffer, responseId?: string): void {
-    if (this.host.isTerminated()) return
-    if (this.host.syncSilentState()) return
+    if (this.host.isTerminated() || this.host.syncSilentState()) return
     const mode: 'session' | 'omni' = this.host.provider.sessionOwned ? 'session' : 'omni'
     let trace: VoiceTurnTrace | undefined
     let effectiveResponseId: string | undefined
@@ -334,47 +357,9 @@ export class SpokenPlaybackCoordinator {
         this.host.emitPhase('speaking')
       }
     } else {
-      const normalizedId = responseId !== undefined && responseId.length > 0 ? responseId : undefined
-      if (normalizedId !== undefined && this.blockedResponseIds.has(normalizedId)) return
-      while (this.omniPlaybackGrants.length > 0 && this.omniPlaybackGrants[0]?.generation !== this.speechGenerationValue) {
-        const stale = this.omniPlaybackGrants.shift()
-        this.rememberBlockedResponseId(stale?.responseId)
-      }
-      let grant = this.omniPlaybackGrants.at(0)
-      if (grant === undefined) {
-        this.blockedUnsolicitedFlag = true
-        if (normalizedId !== undefined) {
-          this.rememberBlockedResponseId(normalizedId)
-          this.cancelSpeechInBackground()
-        } else if (this.cancelledUnauthorizedGeneration !== this.speechGenerationValue) {
-          this.cancelledUnauthorizedGeneration = this.speechGenerationValue
-          this.cancelSpeechInBackground()
-        }
-        return
-      }
-      if (normalizedId !== undefined) {
-        if (grant.responseId === undefined) {
-          grant.responseId = normalizedId
-        } else if (grant.responseId !== normalizedId) {
-          const nextIndex = this.omniPlaybackGrants.findIndex(
-            (candidate, index) => index > 0 && candidate.generation === this.speechGenerationValue && candidate.responseId === undefined,
-          )
-          const nextGrant = nextIndex > 0 ? this.omniPlaybackGrants.at(nextIndex) : undefined
-          if (nextGrant !== undefined) {
-            const retired = this.omniPlaybackGrants.splice(0, nextIndex)
-            for (const prior of retired) this.rememberBlockedResponseId(prior.responseId)
-            grant = nextGrant
-            grant.responseId = normalizedId
-            this.activeOmniSpeakTrace = grant.trace
-          } else {
-            this.rememberBlockedResponseId(normalizedId)
-            this.cancelSpeechInBackground()
-            return
-          }
-        }
-      }
-      trace = grant.trace ?? this.activeOmniSpeakTrace
-      effectiveResponseId = grant.responseId
+      const target = this.resolveOmniPlaybackTarget(responseId)
+      if (target === undefined) return
+      trace = target.trace; effectiveResponseId = target.effectiveResponseId
     }
     const socket = this.host.getAudioSocket()
     if (socket === undefined) return
@@ -382,24 +367,15 @@ export class SpokenPlaybackCoordinator {
       if (trace !== undefined && hasValidPcmAudio(pcm16) && trace.firstPcmAt === undefined) {
         const now = Date.now()
         trace.firstPcmAt = now
-        logVoiceTrace({ callId: this.host.callId, mode, t0: this.host.t0, trace, stage: 'first_pcm', at: now })
+        this.traceCall(trace, 'first_pcm', undefined, now)
         if (!trace.playbackTraceSent && typeof socket.send === 'function') {
           trace.playbackTraceSent = true
           if (effectiveResponseId !== undefined) addToBoundedSet(this.announcedResponseIds, effectiveResponseId, 16)
-          socket.send(JSON.stringify(buildPlaybackTracePayload({
-            callId: this.host.callId,
-            mode,
-            trace,
-            effectiveResponseId,
-            firstPcmTs: now,
-          })))
+          const payload = buildPlaybackTracePayload({ callId: this.host.callId, mode, trace, effectiveResponseId, firstPcmTs: now })
+          socket.send(JSON.stringify(payload))
         }
       }
-      if (
-        effectiveResponseId !== undefined
-        && !this.announcedResponseIds.has(effectiveResponseId)
-        && typeof socket.send === 'function'
-      ) {
+      if (effectiveResponseId !== undefined && !this.announcedResponseIds.has(effectiveResponseId) && typeof socket.send === 'function') {
         addToBoundedSet(this.announcedResponseIds, effectiveResponseId, 16)
         socket.send(JSON.stringify({ type: 'playback-response', responseId: effectiveResponseId }))
       }
@@ -418,31 +394,18 @@ export class SpokenPlaybackCoordinator {
     if (this.host.isTerminated() || !this.host.provider.sessionOwned || responseId !== this.activeResponseIdValue) return
     const timing = this.activeSpeechTiming?.responseId === responseId ? this.activeSpeechTiming : undefined
     if (timing !== undefined) timing.finished = true
-    const socket = this.host.getAudioSocket()
-    if (socket !== undefined && typeof socket.send === 'function') {
-      try { socket.send(JSON.stringify({ type: 'speech-finished', responseId })) } catch { this.host.detachAudio() }
-    }
+    this.sendSocketJson(this.host.getAudioSocket(), { type: 'speech-finished', responseId })
     this.clearSpeechDrainTimer()
     const settle = (): void => {
       if (this.host.isTerminated() || this.activeResponseIdValue !== responseId) return
-      this.resetSpeechPlayback()
-      this.host.emitPhase(this.host.hasActiveWork() ? 'working' : 'listening')
+      this.resetSpeechPlayback(); this.emitIdleOrWorkingPhase()
     }
-    if (this.drainedResponseIds.delete(responseId)) {
-      settle()
-      return
-    }
+    if (this.drainedResponseIds.delete(responseId)) { settle(); return }
     const totalMs = timing !== undefined ? Math.floor(timing.audioBytes / 48) : 0
     const elapsedMs = timing?.firstAudioAt !== undefined ? Math.max(0, Date.now() - timing.firstAudioAt) : 0
     const remainingMs = Math.min(30_000, Math.max(0, totalMs - elapsedMs))
-    if (remainingMs <= 5) {
-      settle()
-      return
-    }
-    this.speechDrainTimer = setTimeout(() => {
-      this.speechDrainTimer = undefined
-      settle()
-    }, remainingMs)
+    if (remainingMs <= 5) { settle(); return }
+    this.speechDrainTimer = setTimeout(() => { this.speechDrainTimer = undefined; settle() }, remainingMs)
     this.speechDrainTimer.unref()
   }
 
@@ -452,23 +415,21 @@ export class SpokenPlaybackCoordinator {
    */
   handlePlaybackDrained(responseId: string): void {
     if (this.host.provider.sessionOwned) {
-      if (responseId !== this.activeResponseIdValue) {
-        addToBoundedSet(this.drainedResponseIds, responseId, 16)
-        return
-      }
-      if (this.ownedStreamSpeech?.responseId === responseId && !this.ownedStreamSpeech.finishedSpeaking) {
-        return
-      }
-      this.drainedResponseIds.delete(responseId)
-      this.clearSpeechDrainTimer()
-      this.resetSpeechPlayback()
-      this.host.emitPhase(this.host.hasActiveWork() ? 'working' : 'listening')
+      if (responseId !== this.activeResponseIdValue) { addToBoundedSet(this.drainedResponseIds, responseId, 16); return }
+      if (this.ownedStreamSpeech?.responseId === responseId && !this.ownedStreamSpeech.finishedSpeaking) return
+      this.drainedResponseIds.delete(responseId); this.clearSpeechDrainTimer(); this.resetSpeechPlayback(); this.emitIdleOrWorkingPhase()
       return
     }
     if (this.omniPlaybackGrants[0]?.responseId === responseId && this.host.getPhase() === 'speaking') {
-      this.clearSpeechDrainTimer()
-      this.host.emitPhase(this.host.hasActiveDelegations() ? 'working' : 'listening')
+      this.clearSpeechDrainTimer(); this.emitIdleOrWorkingPhase(true)
     }
+  }
+
+  private authStreamTurn(state: OwnedStreamSpeechState): { generation: number; trace: VoiceTurnTrace | undefined } | undefined {
+    const turnAuth = this.host.canStreamOwnedTurn(state.turn)
+    if (turnAuth === undefined || state.generation !== this.speechGenerationValue) { this.abortStepStreamSpeech(state); return undefined }
+    state.trace ??= turnAuth.trace
+    return turnAuth
   }
 
   /**
@@ -476,9 +437,7 @@ export class SpokenPlaybackCoordinator {
    * @param frame - Agent 循环发出的助手流式帧。
    */
   handleAssistantStream(frame: AssistantStreamFrame): void {
-    if (this.host.isTerminated() || !this.host.provider.sessionOwned || typeof this.host.provider.speakSegment !== 'function') {
-      return
-    }
+    if (this.host.isTerminated() || !this.host.provider.sessionOwned || typeof this.host.provider.speakSegment !== 'function') return
     if (frame.type === 'start') {
       const turnAuth = this.host.canStreamOwnedTurn(frame.turn)
       if (turnAuth === undefined) {
@@ -486,26 +445,14 @@ export class SpokenPlaybackCoordinator {
         return
       }
       const prev = this.ownedStreamSpeech
-      if (prev !== undefined && !prev.abandoned && (prev.startedSpeaking || prev.preparedSpeech) && !prev.finishedSpeaking) {
+      if (prev && !prev.abandoned && (prev.startedSpeaking || prev.preparedSpeech) && !prev.finishedSpeaking) {
         this.abortStepStreamSpeech(prev)
       }
       this.ownedStreamSpeech = {
-        turn: frame.turn,
-        step: frame.step,
-        attemptId: String(frame.attemptId),
-        revision: frame.revision,
-        generation: turnAuth.generation,
-        responseId: randomUUID(),
-        extractor: new SpokenStreamExtractor(),
-        chunker: new SentenceChunker(),
-        trace: turnAuth.trace,
-        sentenceCount: 0,
-        charCount: 0,
-        hasToolCall: false,
-        preparedSpeech: false,
-        startedSpeaking: false,
-        finishedSpeaking: false,
-        abandoned: false,
+        turn: frame.turn, step: frame.step, attemptId: String(frame.attemptId), revision: frame.revision,
+        generation: turnAuth.generation, responseId: randomUUID(), extractor: new SpokenStreamExtractor(),
+        chunker: new SentenceChunker(), trace: turnAuth.trace, sentenceCount: 0, charCount: 0,
+        hasToolCall: false, preparedSpeech: false, startedSpeaking: false, finishedSpeaking: false, abandoned: false,
       }
       return
     }
@@ -513,41 +460,22 @@ export class SpokenPlaybackCoordinator {
     if (state === undefined || state.attemptId !== String(frame.attemptId) || frame.revision < state.revision) return
     state.revision = frame.revision
     if (frame.type === 'end') {
-      if (frame.outcome.kind === 'abandoned' || frame.outcome.eventType !== 'assistant/message') {
-        this.abortStepStreamSpeech(state)
-        return
-      }
+      if (frame.outcome.kind === 'abandoned' || frame.outcome.eventType !== 'assistant/message') { this.abortStepStreamSpeech(state); return }
       if (!state.abandoned && !state.hasToolCall && (state.startedSpeaking || state.preparedSpeech) && !state.finishedSpeaking) {
-        const turnAuth = this.host.canStreamOwnedTurn(state.turn)
-        if (turnAuth === undefined || state.generation !== this.speechGenerationValue) {
-          this.abortStepStreamSpeech(state)
-          return
-        }
-        state.trace ??= turnAuth.trace
-        const finalSlice = state.extractor.finish()
-        this.feedOwnedStreamSlice(state, finalSlice, turnAuth.trace)
+        const turnAuth = this.authStreamTurn(state)
+        if (turnAuth !== undefined) this.feedOwnedStreamSlice(state, state.extractor.finish(), turnAuth.trace)
       }
       return
     }
     if (state.abandoned || state.hasToolCall) return
-    const turnAuth = this.host.canStreamOwnedTurn(state.turn)
-    if (turnAuth === undefined || state.generation !== this.speechGenerationValue) {
-      this.abortStepStreamSpeech(state)
-      return
-    }
-    state.trace ??= turnAuth.trace
-    if (
-      (frame.chunk.type === 'block-start' && frame.chunk.blockType === 'tool-call')
-      || (frame.chunk.type === 'block-end' && frame.chunk.block.type === 'tool-call')
-    ) {
-      state.hasToolCall = true
-      this.host.markSessionTurnWithTools(state.turn)
-      this.abortStepStreamSpeech(state)
-      return
+    const turnAuth = this.authStreamTurn(state)
+    if (turnAuth === undefined) return
+    if ((frame.chunk.type === 'block-start' && frame.chunk.blockType === 'tool-call')
+      || (frame.chunk.type === 'block-end' && frame.chunk.block.type === 'tool-call')) {
+      state.hasToolCall = true; this.host.markSessionTurnWithTools(state.turn); this.abortStepStreamSpeech(state); return
     }
     if (frame.chunk.type === 'text-delta' && !state.finishedSpeaking) {
-      const slice = state.extractor.push(frame.chunk.text)
-      this.feedOwnedStreamSlice(state, slice, turnAuth.trace)
+      this.feedOwnedStreamSlice(state, state.extractor.push(frame.chunk.text), turnAuth.trace)
     }
   }
 
@@ -571,11 +499,7 @@ export class SpokenPlaybackCoordinator {
   abandonStreamOnIncompleteTurn(state: OwnedStreamSpeechState | undefined): boolean {
     if (state === undefined) return false
     const hadPrewarmedOrActiveStream = state.startedSpeaking || state.preparedSpeech
-    state.abandoned = true
-    state.chunker.reset()
-    if (state.trace !== undefined && state.trace.firstPcmAt === undefined) {
-      state.trace.summaryReadyAt = undefined
-    }
+    state.abandoned = true; state.chunker.reset(); this.clearUnheardTraceSummary(state.trace)
     return hadPrewarmedOrActiveStream
   }
 
@@ -584,23 +508,13 @@ export class SpokenPlaybackCoordinator {
    * @param state - 待中止的步骤流式状态。
    */
   abortStepStreamSpeech(state: OwnedStreamSpeechState): void {
-    const hadSpeechOrPrewarm = state.startedSpeaking || state.preparedSpeech
-    state.abandoned = true
+    const hadSpeechOrPrewarm = this.abandonStreamOnIncompleteTurn(state)
     state.preparedSpeech = false
-    state.chunker.reset()
     if (this.ownedStreamSpeech === state) this.ownedStreamSpeech = undefined
-    if (state.trace !== undefined && state.trace.firstPcmAt === undefined) {
-      state.trace.summaryReadyAt = undefined
-    }
     if (!hadSpeechOrPrewarm) return
-    if (this.activeResponseIdValue === state.responseId) {
-      this.resetSpeechPlayback()
-      this.clearAudio(true)
-    }
+    if (this.activeResponseIdValue === state.responseId) { this.resetSpeechPlayback(); this.clearAudio(true) }
     this.cancelSpeechInBackground()
-    if (this.host.getPhase() === 'speaking') {
-      this.host.emitPhase(this.host.hasActiveWork() ? 'working' : 'listening')
-    }
+    if (this.host.getPhase() === 'speaking') this.emitIdleOrWorkingPhase()
   }
 
   /**
@@ -620,22 +534,15 @@ export class SpokenPlaybackCoordinator {
       if (finalSlice.matched) {
         this.feedOwnedStreamSlice(streamState, finalSlice, trace)
         if (streamState.startedSpeaking) {
-          if (!streamState.finishedSpeaking) {
-            streamState.finishedSpeaking = true
-            this.enqueueOwnedFinishSpeech(streamState)
-          }
+          if (!streamState.finishedSpeaking) { streamState.finishedSpeaking = true; this.enqueueOwnedFinishSpeech(streamState) }
           return
         }
-        this.noteTextOnlyReply(trace, 'no-candidates')
-        return
+        this.noteTextOnlyReply(trace, 'no-candidates'); return
       }
     }
     const spoken = selectSessionSpokenAnswer(finalText)
-    if (spoken !== undefined) {
-      this.speakOwnedAnswer(generation, spoken.text, spoken.source, trace)
-    } else {
-      void this.selectOwnedSpokenExcerpt(generation, questions, finalText, trace)
-    }
+    if (spoken !== undefined) this.speakOwnedAnswer(generation, spoken.text, spoken.source, trace)
+    else void this.selectOwnedSpokenExcerpt(generation, questions, finalText, trace)
   }
 
   /**
@@ -646,6 +553,7 @@ export class SpokenPlaybackCoordinator {
     readonly turn: number
     readonly reasonKind: Extract<SessionEvent, { type: 'turn/end' }>['data']['reason']['kind']
     readonly usedTools: boolean
+    readonly suppressRoutineSpeech?: boolean
     readonly trace: VoiceTurnTrace | undefined
     readonly results: readonly { readonly liveId: string; readonly text: string }[]
     readonly receipts: readonly LiveTaskReceipt[]
@@ -656,39 +564,25 @@ export class SpokenPlaybackCoordinator {
   }): void {
     const canSpeak = input.reasonKind !== 'aborted'
     const hasPlayback = (id: string) => input.getDelegationGeneration(id) === this.speechCancellationGenerationValue
-    let canSpeakReceipt = canSpeak && !input.results.some(result => hasPlayback(result.liveId) && result.text.trim())
+    let canSpeakReceipt = canSpeak && input.suppressRoutineSpeech !== true
+      && !input.results.some(result => hasPlayback(result.liveId) && result.text.trim())
     for (const receipt of input.receipts) {
       const speakReceipt = canSpeakReceipt && hasPlayback(receipt.id) && !isCommentaryReceiptStatus(receipt.status)
-      if (speakReceipt) {
-        this.grantOmniPlayback(input.trace, input.turn)
-        canSpeakReceipt = false
-      }
+      if (speakReceipt) { this.grantOmniPlayback(input.trace, input.turn); canSpeakReceipt = false }
       input.emitReceipt(receipt, speakReceipt ? 'speakable' : 'commentary')
     }
     if (!canSpeak) return
     for (const result of input.results) {
-      if (!result.text) continue
-      const distilled = spokenResultText(result.text, input.usedTools)
+      const distilled = result.text ? spokenResultText(result.text, input.usedTools) : ''
       if (!distilled) continue
       const text = input.reasonKind === 'completed'
         ? renderAgentFinalMessage(distilled)
         : `Partial worker response; turn ended ${input.reasonKind}, not successfully completed.\n\n${distilled}`
       const logicalKey = `${input.turn}:${normalizeForCompare(result.text)}`
-      if (hasPlayback(result.liveId) && !input.spokenLogicalResults.has(logicalKey)) {
+      const shouldSpeakNow = input.suppressRoutineSpeech !== true || isMilestoneOrQuestionSpeech(distilled)
+      if (shouldSpeakNow && hasPlayback(result.liveId) && !input.spokenLogicalResults.has(logicalKey)) {
         addToBoundedSet(input.spokenLogicalResults, logicalKey, 256)
-        if (input.trace !== undefined && input.trace.summaryReadyAt === undefined) {
-          const readyAt = Date.now()
-          input.trace.summaryReadyAt = readyAt
-          logVoiceTrace({
-            callId: this.host.callId,
-            mode: this.traceMode(),
-            t0: this.host.t0,
-            trace: input.trace,
-            stage: 'summary_ready',
-            at: readyAt,
-          })
-        }
-        this.grantOmniPlayback(input.trace, input.turn)
+        this.markSummaryReady(input.trace); this.grantOmniPlayback(input.trace, input.turn)
         input.fanout([result.liveId], text, 'speakable')
       } else {
         input.fanout([result.liveId], text, 'commentary')
@@ -701,14 +595,8 @@ export class SpokenPlaybackCoordinator {
    * @param acceptNewAudioImmediately - 为 `false` 时禁止在静音期间继续接收后续帧。
    */
   clearAudio(acceptNewAudioImmediately = true): void {
-    const socket = this.host.getAudioSocket()
-    if (socket && typeof socket.send === 'function') {
-      try {
-        socket.send(JSON.stringify(this.host.provider.sessionOwned
-          ? { type: 'clear-audio', acceptNewAudioImmediately }
-          : { type: 'clear-audio' }))
-      } catch { this.host.detachAudio() }
-    }
+    this.sendSocketJson(this.host.getAudioSocket(),
+      this.host.provider.sessionOwned ? { type: 'clear-audio', acceptNewAudioImmediately } : { type: 'clear-audio' })
   }
 
   /**
@@ -719,19 +607,13 @@ export class SpokenPlaybackCoordinator {
     // Provider cancellation releases synthesis that is still waiting for readiness.
     const attempt = this.providerCancellation.then(() => this.host.provider.cancelSpeech()).catch((error: unknown) => {
       if (isAliyunSocketCloseTimeoutError(error)) {
-        console.warn(
-          '[avenlo-voice] old TTS stream close timed out during cancellation',
-          error instanceof Error ? error.message : String(error),
-        )
+        console.warn('[avenlo-voice] old TTS stream close timed out during cancellation', briefErrorMessage(error))
         return
       }
       throw error
     })
     this.providerCancellation = attempt.catch((error: unknown) => {
-      console.warn(
-        '[avenlo-voice] provider speech cancellation failed',
-        error instanceof Error ? error.message : String(error),
-      )
+      console.warn('[avenlo-voice] provider speech cancellation failed', briefErrorMessage(error))
     })
     this.speechCancel = Promise.all([this.speechCancel, this.providerCancellation]).then(() => undefined)
     return attempt
@@ -739,97 +621,80 @@ export class SpokenPlaybackCoordinator {
 
   /** 在后台排队取消提供方播报，吸收超时或旧流关闭异常以免触发未处理拒绝。 */
   cancelSpeechInBackground(): void {
-    void this.queueSpeechCancellation().catch(() => {
-      // Diagnostic warning already emitted by providerCancellation chain.
+    void this.queueSpeechCancellation().catch((error: unknown) => {
+      console.debug('[avenlo-voice] background speech cancellation settled:', briefErrorMessage(error))
+    })
+  }
+
+  private markSummaryReady(trace: VoiceTurnTrace | undefined): void {
+    if (trace === undefined || trace.summaryReadyAt !== undefined) return
+    const now = Date.now()
+    trace.summaryReadyAt = now
+    this.traceCall(trace, 'summary_ready', undefined, now)
+  }
+
+  private logTtsInput(trace: VoiceTurnTrace | undefined, text: string, source: string): void {
+    if (trace === undefined) return
+    this.traceCall(trace, 'tts_input', [`source=${source}`, `sha256=${createHash('sha256').update(text).digest('hex')}`, `chars=${text.length}`])
+  }
+
+  private beginSpeechResponse(responseId: string, trace: VoiceTurnTrace | undefined): void {
+    this.activeResponseIdValue = responseId
+    this.activeSpeechTiming = { responseId, audioBytes: 0, finished: false }
+    this.clearSpeechDrainTimer()
+    if (trace !== undefined) { this.traceByResponseId.set(responseId, trace); this.markSummaryReady(trace) }
+    this.host.emitPhase('speaking')
+  }
+
+  private isOwnedStreamActive(state: OwnedStreamSpeechState, requireActiveResponse: boolean): boolean {
+    return !(this.host.isTerminated() || state.abandoned || state.hasToolCall
+      || state.generation !== this.speechGenerationValue
+      || (requireActiveResponse && this.activeResponseIdValue !== state.responseId)
+      || this.host.syncSilentState())
+  }
+
+  private enqueueOwnedSpeechTask(state: OwnedStreamSpeechState, requireActiveResponse: boolean, task: () => void | Promise<void>): void {
+    const responseId = state.responseId
+    this.speechCancel = this.speechCancel.then(async () => {
+      if (this.isOwnedStreamActive(state, requireActiveResponse)) await task()
+    }).catch((error: unknown) => {
+      if (requireActiveResponse && this.activeResponseIdValue === responseId && !state.abandoned) this.host.fail(briefErrorMessage(error))
     })
   }
 
   private enqueueOwnedPrepareSpeech(state: OwnedStreamSpeechState): void {
-    if (typeof this.host.provider.prepareSpeech !== 'function') return
-    const responseId = state.responseId
-    this.speechCancel = this.speechCancel.then(() => {
-      if (
-        this.host.isTerminated()
-        || state.abandoned
-        || state.hasToolCall
-        || state.generation !== this.speechGenerationValue
-        || this.host.syncSilentState()
-      ) {
-        return
-      }
-      return this.host.provider.prepareSpeech?.(responseId)
-    }).catch(() => {
-      // Pre-warm errors are surfaced through provider failure / speakSegment.
-    })
+    if (typeof this.host.provider.prepareSpeech === 'function') {
+      this.enqueueOwnedSpeechTask(state, false, () => this.host.provider.prepareSpeech?.(state.responseId))
+    }
   }
 
-  private feedOwnedStreamSlice(
-    state: OwnedStreamSpeechState,
-    slice: SpokenStreamSlice,
-    trace: VoiceTurnTrace | undefined,
-  ): void {
-    if (!slice.matched || this.host.isTerminated() || state.abandoned || state.hasToolCall) return
-    if (state.generation !== this.speechGenerationValue || this.host.syncSilentState()) return
+  private feedOwnedStreamSlice(state: OwnedStreamSpeechState, slice: SpokenStreamSlice, trace: VoiceTurnTrace | undefined): void {
+    if (!slice.matched || !this.isOwnedStreamActive(state, false)) return
     state.trace ??= trace
-    if (slice.delta.length > 0 && this.host.hasSessionTurnWithTools(state.turn)) {
-      this.host.markToolsDone(trace)
-    }
+    if (slice.delta.length > 0 && this.host.hasSessionTurnWithTools(state.turn)) this.host.markToolsDone(trace)
     const candidates: Array<{ readonly text: string; readonly sentenceEnd: boolean }> = []
-    if (slice.delta.length > 0) {
-      for (const rawChunk of state.chunker.pushChunks(slice.delta)) {
-        const cleaned = sanitizeSpeechSegment(rawChunk.text)
-        if (/[\p{L}\p{N}]/u.test(cleaned)) {
-          candidates.push({ text: cleaned, sentenceEnd: rawChunk.sentenceEnd })
-        }
-      }
+    const pushSpeakable = (raw: { readonly text: string; readonly sentenceEnd: boolean }): void => {
+      const cleaned = sanitizeSpeechSegment(raw.text)
+      if (/[\p{L}\p{N}]/u.test(cleaned)) candidates.push({ text: cleaned, sentenceEnd: raw.sentenceEnd })
     }
-    if (slice.closed) {
-      const tailChunk = state.chunker.flushChunk()
-      if (tailChunk !== undefined) {
-        const tail = sanitizeSpeechSegment(tailChunk.text)
-        if (/[\p{L}\p{N}]/u.test(tail)) {
-          candidates.push({ text: tail, sentenceEnd: tailChunk.sentenceEnd })
-        }
-      }
-    }
+    if (slice.delta.length > 0) for (const chunk of state.chunker.pushChunks(slice.delta)) pushSpeakable(chunk)
+    if (slice.closed) { const tailChunk = state.chunker.flushChunk(); if (tailChunk !== undefined) pushSpeakable(tailChunk) }
     const accepted: string[] = []
     let budgetReached = false
     for (const candidate of candidates) {
-      if (state.sentenceCount >= MAX_SPOKEN_SENTENCES || state.charCount >= MAX_SPOKEN_CHARS) {
-        budgetReached = true
-        break
-      }
+      if (state.sentenceCount >= MAX_SPOKEN_SENTENCES || state.charCount >= MAX_SPOKEN_CHARS) { budgetReached = true; break }
       const remaining = MAX_SPOKEN_CHARS - state.charCount
       const trimmed = candidate.text.length <= remaining ? candidate.text : candidate.text.slice(0, remaining).trimEnd()
       if (!/[\p{L}\p{N}]/u.test(trimmed)) continue
       accepted.push(trimmed)
-      if (candidate.sentenceEnd || trimmed.length < candidate.text.length) {
-        state.sentenceCount += 1
-      }
+      if (candidate.sentenceEnd || trimmed.length < candidate.text.length) state.sentenceCount += 1
       state.charCount += trimmed.length
-      if (state.sentenceCount >= MAX_SPOKEN_SENTENCES || state.charCount >= MAX_SPOKEN_CHARS) {
-        budgetReached = true
-        break
-      }
+      if (state.sentenceCount >= MAX_SPOKEN_SENTENCES || state.charCount >= MAX_SPOKEN_CHARS) { budgetReached = true; break }
     }
     const shouldFinish = slice.closed || budgetReached
     if (accepted.length > 0) {
       state.preparedSpeech = true
-      if (!state.startedSpeaking) {
-        state.startedSpeaking = true
-        this.activeResponseIdValue = state.responseId
-        this.activeSpeechTiming = { responseId: state.responseId, audioBytes: 0, finished: false }
-        this.clearSpeechDrainTimer()
-        if (trace !== undefined) {
-          this.traceByResponseId.set(state.responseId, trace)
-          if (trace.summaryReadyAt === undefined) {
-            const now = Date.now()
-            trace.summaryReadyAt = now
-            logVoiceTrace({ callId: this.host.callId, mode: this.traceMode(), t0: this.host.t0, trace, stage: 'summary_ready', at: now })
-          }
-        }
-        this.host.emitPhase('speaking')
-      }
+      if (!state.startedSpeaking) { state.startedSpeaking = true; this.beginSpeechResponse(state.responseId, trace) }
       for (const [index, sentence] of accepted.entries()) {
         const isFinalSegment = shouldFinish && index === accepted.length - 1
         if (isFinalSegment) state.finishedSpeaking = true
@@ -838,83 +703,29 @@ export class SpokenPlaybackCoordinator {
       return
     }
     if (!shouldFinish && !state.preparedSpeech && !state.startedSpeaking) {
-      state.preparedSpeech = true
-      this.enqueueOwnedPrepareSpeech(state)
-      return
+      state.preparedSpeech = true; this.enqueueOwnedPrepareSpeech(state); return
     }
     if (shouldFinish && state.startedSpeaking && !state.finishedSpeaking) {
-      state.finishedSpeaking = true
-      this.enqueueOwnedFinishSpeech(state)
-      return
+      state.finishedSpeaking = true; this.enqueueOwnedFinishSpeech(state); return
     }
     if (shouldFinish && !state.startedSpeaking && state.preparedSpeech) {
-      state.preparedSpeech = false
-      if (trace !== undefined && trace.firstPcmAt === undefined) {
-        trace.summaryReadyAt = undefined
-      }
-      this.cancelSpeechInBackground()
+      state.preparedSpeech = false; this.clearUnheardTraceSummary(trace); this.cancelSpeechInBackground()
     }
   }
 
   private enqueueOwnedSpeakSegment(
-    state: OwnedStreamSpeechState,
-    sentence: string,
-    finish: boolean,
-    trace: VoiceTurnTrace | undefined,
+    state: OwnedStreamSpeechState, sentence: string, finish: boolean, trace: VoiceTurnTrace | undefined,
   ): void {
-    const responseId = state.responseId
-    this.speechCancel = this.speechCancel.then(async () => {
-      if (
-        this.host.isTerminated()
-        || state.abandoned
-        || state.hasToolCall
-        || state.generation !== this.speechGenerationValue
-        || this.activeResponseIdValue !== responseId
-        || this.host.syncSilentState()
-      ) {
-        return
-      }
-      if (trace !== undefined) {
-        const digest = createHash('sha256').update(sentence).digest('hex')
-        logVoiceTrace({
-          callId: this.host.callId,
-          mode: this.traceMode(),
-          t0: this.host.t0,
-          trace,
-          stage: 'tts_input',
-          extras: ['source=spoken-stream', `sha256=${digest}`, `chars=${sentence.length}`],
-        })
-      }
-      await this.host.provider.speakSegment?.(sentence, responseId, { finish })
-    }).catch((error: unknown) => {
-      if (this.activeResponseIdValue === responseId && !state.abandoned) {
-        this.host.fail(error instanceof Error ? error.message : String(error))
-      }
+    this.enqueueOwnedSpeechTask(state, true, async () => {
+      this.logTtsInput(trace, sentence, 'spoken-stream')
+      await this.host.provider.speakSegment?.(sentence, state.responseId, { finish })
     })
   }
 
   private enqueueOwnedFinishSpeech(state: OwnedStreamSpeechState): void {
-    const responseId = state.responseId
-    this.speechCancel = this.speechCancel.then(async () => {
-      if (
-        this.host.isTerminated()
-        || state.abandoned
-        || state.hasToolCall
-        || state.generation !== this.speechGenerationValue
-        || this.activeResponseIdValue !== responseId
-        || this.host.syncSilentState()
-      ) {
-        return
-      }
-      if (typeof this.host.provider.finishSpeech === 'function') {
-        await this.host.provider.finishSpeech(responseId)
-      } else {
-        await this.host.provider.speakSegment?.('', responseId, { finish: true })
-      }
-    }).catch((error: unknown) => {
-      if (this.activeResponseIdValue === responseId && !state.abandoned) {
-        this.host.fail(error instanceof Error ? error.message : String(error))
-      }
+    this.enqueueOwnedSpeechTask(state, true, async () => {
+      if (typeof this.host.provider.finishSpeech === 'function') await this.host.provider.finishSpeech(state.responseId)
+      else await this.host.provider.speakSegment?.('', state.responseId, { finish: true })
     })
   }
 
@@ -946,8 +757,8 @@ export class SpokenPlaybackCoordinator {
         this.speechCancel = this.speechCancel.then(() => {
           if (!valid() || this.host.syncSilentState()) return
           return this.host.provider.prepareSpeech?.(prewarmResponseId)
-        }).catch(() => {
-          // Pre-warm errors are surfaced through provider failure / speak.
+        }).catch((error: unknown) => {
+          console.debug('[avenlo-voice] speech pre-warm skipped:', briefErrorMessage(error))
         })
       }
       const selection = await this.host.agent.tryGenerateEphemeral({
@@ -974,23 +785,16 @@ export class SpokenPlaybackCoordinator {
         this.oralSelection = undefined
         if (spoken === undefined && valid() && !this.host.syncSilentState()) this.noteTextOnlyReply(trace, reason)
         else this.host.settleOwnedIdlePhase()
+        if (spoken === undefined) this.host.onOralSelectionSettled?.()
       }
     }
   }
 
   private noteTextOnlyReply(trace: VoiceTurnTrace | undefined, reason: string): void {
-    if (trace !== undefined) {
-      logVoiceTrace({
-        callId: this.host.callId,
-        mode: this.traceMode(),
-        t0: this.host.t0,
-        trace,
-        stage: 'tts_selection_unavailable',
-        extras: [`reason=${reason}`],
-      })
-    }
+    this.traceCall(trace, 'tts_selection_unavailable', [`reason=${reason}`])
     this.host.emitReplyTextOnly()
     this.host.settleOwnedIdlePhase()
+    this.host.onOralSelectionSettled?.()
   }
 
   private speakOwnedAnswer(
@@ -1002,45 +806,17 @@ export class SpokenPlaybackCoordinator {
   ): void {
     const canSpeak = typeof this.host.provider.speak === 'function'
     const canSpeakSegment = typeof this.host.provider.speakSegment === 'function'
-    if (!canSpeak && !canSpeakSegment) {
-      this.noteTextOnlyReply(trace, 'no-speech-provider')
-      return
-    }
+    if (!canSpeak && !canSpeakSegment) { this.noteTextOnlyReply(trace, 'no-speech-provider'); return }
     const responseId = prewarmedResponseId ?? randomUUID()
-    this.activeResponseIdValue = responseId
-    this.activeSpeechTiming = { responseId, audioBytes: 0, finished: false }
-    this.clearSpeechDrainTimer()
-    if (trace !== undefined) {
-      this.traceByResponseId.set(responseId, trace)
-      if (trace.summaryReadyAt === undefined) {
-        const now = Date.now()
-        trace.summaryReadyAt = now
-        logVoiceTrace({ callId: this.host.callId, mode: this.traceMode(), t0: this.host.t0, trace, stage: 'summary_ready', at: now })
-      }
-    }
-    this.host.emitPhase('speaking')
+    this.beginSpeechResponse(responseId, trace)
     this.speechCancel = this.speechCancel.then(async () => {
       if (this.host.isTerminated() || generation !== this.speechGenerationValue
         || this.activeResponseIdValue !== responseId || this.host.syncSilentState()) return
-      if (trace !== undefined) {
-        const digest = createHash('sha256').update(summary).digest('hex')
-        logVoiceTrace({
-          callId: this.host.callId,
-          mode: this.traceMode(),
-          t0: this.host.t0,
-          trace,
-          stage: 'tts_input',
-          extras: [`source=${source}`, `sha256=${digest}`, `chars=${summary.length}`],
-        })
-      }
+      this.logTtsInput(trace, summary, source)
       if (canSpeak) await this.host.provider.speak?.(summary, responseId)
       else await this.host.provider.speakSegment?.(summary, responseId, { finish: true })
     }).catch((error: unknown) => {
-      if (this.activeResponseIdValue === responseId) this.host.fail(error instanceof Error ? error.message : String(error))
+      if (this.activeResponseIdValue === responseId) this.host.fail(briefErrorMessage(error))
     })
-  }
-
-  private traceMode(): 'session' | 'omni' {
-    return this.host.provider.sessionOwned ? 'session' : 'omni'
   }
 }

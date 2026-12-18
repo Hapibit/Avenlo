@@ -50,7 +50,51 @@ export function emitKnowledgeRevisionChanged(
     if (typeof ctx.emit === 'function') {
       ctx.emit('avenlo/knowledge-revision-changed', sanitized)
     }
-  } catch (emitError) {
-    void emitError
+  } catch (emitError: unknown) {
+    debugKnowledgeOptionalError(ctx, 'revision-event-emit', emitError)
   }
+}
+
+function formatKnowledgeError(error: unknown, nameOnly = false): string {
+  if (nameOnly) return error instanceof Error ? error.name : typeof error
+  return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+}
+
+/**
+ * Emit optional diagnostic telemetry through Cordis `ctx.logger.debug` when available,
+ * falling back to stderr `console.warn` only when no logger is attached.
+ */
+export function debugKnowledgeOptionalError(
+  ctx: Context | undefined,
+  scope: string,
+  error: unknown,
+  nameOnly = false,
+): void {
+  if (error instanceof DOMException && error.name === 'AbortError') return
+  if (ctx !== undefined) {
+    const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
+    if (typeof logger?.debug === 'function') {
+      logger.debug('knowledge: optional %s fallback (%s)', scope, formatKnowledgeError(error, nameOnly))
+      return
+    }
+  }
+  console.warn(`knowledge: optional ${scope} fallback (${formatKnowledgeError(error, nameOnly)})`)
+}
+
+/**
+ * Report truly unexpected fallback errors in `ctx`-less knowledge storage/parser helpers
+ * while keeping benign abort and allowed errno teardown paths quiet.
+ */
+export function reportKnowledgeUnexpectedFallback(
+  scope: string,
+  error: unknown,
+  allowedCodes?: ReadonlySet<string>,
+  nameOnly = false,
+): void {
+  if (error instanceof DOMException && error.name === 'AbortError') return
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : undefined
+  if (code !== undefined && allowedCodes?.has(code) === true) return
+  console.warn(`knowledge: unexpected ${scope} fallback (${formatKnowledgeError(error, nameOnly)})`)
 }

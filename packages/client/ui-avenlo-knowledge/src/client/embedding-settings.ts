@@ -62,8 +62,11 @@ function parseWorkspaceIds(text: string): readonly string[] {
   try {
     const ids: unknown = JSON.parse(text)
     if (Array.isArray(ids) && ids.every((id: unknown): id is string => typeof id === 'string' && id.trim() !== '')) return ids
-  } catch (_error) {
-    // An unset field has no saved workspace authorizations.
+  } catch (error) {
+    // An unset or malformed JSON field falls back to empty authorizations; log unexpected non-SyntaxError faults.
+    if (!(error instanceof SyntaxError)) {
+      console.warn('[ui-avenlo-knowledge] failed to parse saved embedding workspaceIds:', error)
+    }
   }
   return []
 }
@@ -174,7 +177,7 @@ export function createEmbeddingSettings(profile: ConfigForm<KnowledgeProfileConf
     const incomplete = (hasEndpoint !== hasModel) || (draftMode === 'local' && !hasEndpoint)
     const mode = draftMode || (hasEndpoint || hasModel ? 'local' : 'lexical')
     const invalidBailian = !Object.hasOwn(MODEL_OPTIONS, bailianModel) || !Object.hasOwn(REGION_OPTIONS, region)
-    const showLocal = draftMode === '' || draftMode === 'local'
+    const showLocal = mode === 'local'
     return {
       ...shell, endpoint, model, incomplete: showLocal && incomplete, configured, showLocal, mode, region, bailianModel, workspaceIds,
       savedMode, savedWorkspaceIds,

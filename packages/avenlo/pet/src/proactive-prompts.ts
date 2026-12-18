@@ -3,7 +3,8 @@
  */
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PetBubbleAction } from './desktop.ts'
-import { formatTemporalGroundingLine, stripAsciiControls } from './ephemeral-chat.ts'
+import { formatTemporalGroundingLine } from './ephemeral-chat.ts'
+import { buildQuickChatBubbleActions, collapseWhitespace } from './shared.ts'
 import type { PetNoticeActionHint } from './types.ts'
 
 /** Supported proactive opener trigger kinds evaluated by `ProactiveEngine`. */
@@ -91,10 +92,10 @@ export function formatLearningHighlightsNote(
   }[] = []
   for (const [index, entry] of highlights.entries()) {
     if (!VALID_LEARNING_HIGHLIGHT_KINDS.has(entry.kind)) continue
-    const cleanTopic = Array.from(stripPromptControls(entry.topic)).slice(0, 28).join('')
+    const cleanTopic = Array.from(collapseWhitespace(entry.topic)).slice(0, 28).join('')
     if (!cleanTopic) continue
     const cleanTitle = typeof entry.title === 'string'
-      ? Array.from(stripPromptControls(entry.title)).slice(0, 24).join('')
+      ? Array.from(collapseWhitespace(entry.title)).slice(0, 24).join('')
       : ''
     const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Number.NEGATIVE_INFINITY
     normalized.push({
@@ -219,38 +220,9 @@ export function getAmbientCheckinFallbackLines(
  * @param value - Raw text string.
  * @returns Single-line trimmed text string.
  */
-function stripPromptControls(value: string): string {
-  return stripAsciiControls(value).replace(/\s+/gu, ' ').trim()
-}
-
-/**
- * Build the default interactive action chip set (`语音回复` / `打字回` / `连续通话`) for a proactive bubble.
- * @param draft - Pre-filled user reply draft text.
- * @param sessionId - Optional target root session identifier.
- * @returns Read-only array of bubble action chips.
- */
 export function quickChatPair(draft: string, sessionId?: SessionId | null): readonly PetBubbleAction[] {
-  const trimmedDraft = Array.from(stripPromptControls(draft)).slice(0, 220).join('')
-  return [
-    {
-      id: 'voice-reply',
-      label: '语音回复',
-      primary: true,
-      ...(sessionId ? { sessionId } : {}),
-      draft: trimmedDraft,
-    },
-    {
-      id: 'quick-chat',
-      label: '打字回',
-      ...(sessionId ? { sessionId } : {}),
-      draft: trimmedDraft,
-    },
-    {
-      id: 'start-call',
-      label: '连续通话',
-      ...(sessionId ? { sessionId } : {}),
-    },
-  ]
+  const trimmedDraft = Array.from(collapseWhitespace(draft)).slice(0, 220).join('')
+  return buildQuickChatBubbleActions(trimmedDraft, sessionId)
 }
 
 function readSurfacedAt(
@@ -282,7 +254,7 @@ export function pickDigestHook(
   const seenTexts = new Set<string>()
   const pushCandidate = (rawId: string | undefined, rawText: string | undefined): void => {
     if (typeof rawText !== 'string') return
-    const cleaned = stripPromptControls(rawText)
+    const cleaned = collapseWhitespace(rawText)
     if (!cleaned) return
     const bounded = Array.from(cleaned).slice(0, 36).join('')
     if (!bounded || seenTexts.has(bounded)) return
@@ -312,6 +284,18 @@ export function pickDigestHook(
   return undefined
 }
 
+const PROACTIVE_ACTION_HINTS: Readonly<Record<string, PetNoticeActionHint>> = {
+  'afk-welcome': 'greet',
+  'daily-first-open': 'greet',
+  'next-day-continuation': 'greet',
+  'next-day-digest': 'greet',
+  'focus-to-video': 'tease',
+  'ide-terminal-stuck': 'comfort',
+  'late-night-anger': 'scold',
+  'late-night-grind': 'scold',
+  'neglected-3h': 'care',
+}
+
 /**
  * Map a proactive moment + current companion activity to an expressive body action hint.
  * @param moment - Proactive trigger kind identifier.
@@ -322,20 +306,21 @@ export function resolveProactiveActionHint(
   moment: string,
   ambientActivity?: string,
 ): PetNoticeActionHint {
-  if (moment === 'afk-welcome' || moment === 'daily-first-open' || moment === 'next-day-continuation' || moment === 'next-day-digest') {
-    return 'greet'
-  }
-  if (moment === 'focus-to-video') return 'tease'
-  if (moment === 'ide-terminal-stuck') return 'comfort'
-  if (moment === 'late-night-anger' || moment === 'late-night-grind') return 'scold'
-  if (moment === 'neglected-3h') return 'care'
   if (moment === 'schedule-shift') {
     const text = ambientActivity?.trim() ?? ''
     if (/餐|吃|饭|食|喝|茶/u.test(text)) return 'hungry'
     if (/睡|眠|休憩|小憩|午休/u.test(text)) return 'sleepy'
     return 'care'
   }
-  return 'greet'
+  return PROACTIVE_ACTION_HINTS[moment] ?? 'greet'
+}
+
+const QUICK_CHAT_DRAFTS: Readonly<Record<string, (petName: string) => string>> = {
+  'late-night-anger': () => '别生气别生气，我把这行保存好马上就去睡～',
+  'ide-terminal-stuck': () => '刚好被一个小报错卡住了，帮我一起捋捋思路？',
+  'focus-to-video': () => '刚专注完一段，偷闲看会儿视频歇两分钟～',
+  'afk-welcome': petName => `刚回来，${petName}刚才自己在桌边干嘛呀？`,
+  'schedule-shift': () => '你刚换状态啦，我也刚好喘口气聊两句～',
 }
 
 /**
@@ -349,24 +334,9 @@ export function buildProactiveQuickChatDraft(input: {
   readonly digestHook?: string
 }): string {
   const petName = input.petName?.trim() || '大肥鱼'
-  if (input.moment === 'late-night-anger') {
-    return '别生气别生气，我把这行保存好马上就去睡～'
-  }
-  if (input.moment === 'ide-terminal-stuck') {
-    return '刚好被一个小报错卡住了，帮我一起捋捋思路？'
-  }
-  if (input.moment === 'focus-to-video') {
-    return '刚专注完一段，偷闲看会儿视频歇两分钟～'
-  }
-  if (input.moment === 'afk-welcome') {
-    return `刚回来，${petName}刚才自己在桌边干嘛呀？`
-  }
-  if (input.moment === 'schedule-shift') {
-    return '你刚换状态啦，我也刚好喘口气聊两句～'
-  }
-  if (input.digestHook !== undefined) {
-    return `好呀，我们接着看看「${input.digestHook}」～`
-  }
+  const fixed = QUICK_CHAT_DRAFTS[input.moment]
+  if (fixed !== undefined) return fixed(petName)
+  if (input.digestHook !== undefined) return `好呀，我们接着看看「${input.digestHook}」～`
   return `嗨${petName}，今天也一起加油～`
 }
 
@@ -393,7 +363,7 @@ export function buildTierBPrompt(input: {
 }): string {
   const petName = input.petName?.trim() || '大肥鱼'
   const temporalLine = formatTemporalGroundingLine(input.nowMs, input.lastUserInteractionAt)
-  const personaContext = input.personaContext ? stripPromptControls(input.personaContext) : ''
+  const personaContext = input.personaContext ? collapseWhitespace(input.personaContext) : ''
   const learningNote = LEARNING_HIGHLIGHT_MOMENTS.has(input.moment)
     ? formatLearningHighlightsNote(input.learningHighlights)
     : undefined
@@ -403,12 +373,12 @@ export function buildTierBPrompt(input: {
     input.moodLabel && !personaContext.includes(`此刻心情:${input.moodLabel}`) ? `心情:${input.moodLabel}` : '',
     input.ambientActivity ? `搭子自身模拟日常（仅虚拟背景，非用户行程）:${input.ambientActivity}` : '',
     input.ambientSummary ? `搭子模拟动态:${input.ambientSummary}` : '',
-    input.duePromise ? `即将到期的共同约定:${stripPromptControls(input.duePromise).slice(0, 140)}` : '',
+    input.duePromise ? `即将到期的共同约定:${collapseWhitespace(input.duePromise).slice(0, 140)}` : '',
     input.digestHook ? `用户近期真实未完话题:${input.digestHook}` : '',
     learningNote ?? '',
     input.upcomingTodo ? `用户待办提醒:${input.upcomingTodo}` : '',
-    input.prospectiveIntentNote ? stripPromptControls(input.prospectiveIntentNote).slice(0, 180) : '',
-    input.recentOpener ? `刚说过（勿重复相似句式）:${stripPromptControls(input.recentOpener).slice(0, 36)}` : '',
+    input.prospectiveIntentNote ? collapseWhitespace(input.prospectiveIntentNote).slice(0, 180) : '',
+    input.recentOpener ? `刚说过（勿重复相似句式）:${collapseWhitespace(input.recentOpener).slice(0, 36)}` : '',
   ].filter(Boolean).join('；')
   const contextSuffix = `参考背景（${contextNotes}）。回忆与开口前先做五步情境审查（此刻时机是否合适、旧事是否仍相关、是否冒犯隐私、是否制造愧疚感、现在轻提是否真的帮到对方；只要不合适就只回复 [SKIP]）。底线：一切以用户真实体验为准，严禁把搭子自身的模拟日常说成用户正在做的事或双方共同经历，严禁使用情绪勒索或愧疚话术，不编造未发生的共同活动；只说适合直接语音播报的自然纯口语，禁写括号动作描写、颜文字或 Markdown。`
   const hour = new Date(input.nowMs).getHours()

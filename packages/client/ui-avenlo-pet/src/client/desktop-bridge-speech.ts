@@ -7,6 +7,7 @@ import { inferChatAffectFromText } from './schedule.ts'
 import { buildClientStartupGreeting, randomUUID } from './uuid.ts'
 import { watchPetWithRetry } from './watch-retry.ts'
 import {
+  reportOptionalBridgeFailure,
   sanitizeNoticeText,
   type BridgeProjection,
   type BridgeWhisperAttempt,
@@ -576,8 +577,8 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
           whisperAvailable = true
           receiveWhisper(result)
         }
-      } catch {
-        // The pet can open a new watch on its next explicit whisper request.
+      } catch (error) {
+        reportOptionalBridgeFailure('whisper watch closed; resetting whisperAvailable', error, lifetimeSignal)
         whisperAvailable = false
       } finally {
         whisperWatching = false
@@ -702,13 +703,18 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
     const historyKey = 'avenlo.startup-greetings'
     let history: [string, string][] = []
     try {
-      const raw = globalThis.localStorage.getItem(historyKey)
+      const storage = Reflect.get(globalThis, 'localStorage') as Storage | undefined
+      const raw = storage !== undefined && typeof storage.getItem === 'function' ? storage.getItem(historyKey) : null
       const parsed: unknown = raw !== null && raw.length <= 16_384 ? JSON.parse(raw) : {}
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         history = Object.entries(parsed).filter((entry): entry is [string, string] => entry[0].length <= 128 && typeof entry[1] === 'string' && entry[1].length <= 256).slice(-32)
         previous = history.find(([id]) => id === greetKey)?.[1]
       }
-    } catch { /* Disabled or invalid local history falls back to local variation. */ }
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && !(error instanceof DOMException)) {
+        reportOptionalBridgeFailure('startup greeting history read degraded', error)
+      }
+    }
     const lines = frame.profile.startupGreeting?.lines
     const text = (lines?.length || offeredText === previous || offeredText === undefined
       ? buildClientStartupGreeting({
@@ -717,10 +723,17 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
       })
       : offeredText).trim()
     try {
-      const otherPets = history.filter(([id]) => id !== greetKey).slice(-31)
-      const nextHistory = Object.fromEntries([...otherPets, [greetKey, text.slice(0, 256)]])
-      globalThis.localStorage.setItem(historyKey, JSON.stringify(nextHistory))
-    } catch { /* Best-effort rotation does not mutate profile revisions. */ }
+      const storage = Reflect.get(globalThis, 'localStorage') as Storage | undefined
+      if (storage !== undefined && typeof storage.setItem === 'function') {
+        const otherPets = history.filter(([id]) => id !== greetKey).slice(-31)
+        const nextHistory = Object.fromEntries([...otherPets, [greetKey, text.slice(0, 256)]])
+        storage.setItem(historyKey, JSON.stringify(nextHistory))
+      }
+    } catch (error) {
+      if (!(error instanceof DOMException)) {
+        reportOptionalBridgeFailure('startup greeting history write degraded', error)
+      }
+    }
     const cleanText = sanitizeNoticeText(text)
     if (cleanText.length === 0) { onStartupStatus?.('skipped'); return }
     onStartupStatus?.('selected')
@@ -855,8 +868,8 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
           seenChatReplies.set(reply.requestId, reply.expiresAt)
           presentChatReplyBubble(item.generation, reply.requestId, text, reply.sessionId)
         }
-      } catch {
-        // Closed on bridge disposal or transient disconnect after retry budget.
+      } catch (error) {
+        reportOptionalBridgeFailure('chat reply watch closed', error, lifetimeSignal)
       }
     })()
   }

@@ -6,6 +6,7 @@ import type {
   GraphSelectionState,
   GraphWorkspaceFilePayload,
 } from '@deepseek-ai/dsh-avenlo-graph/types'
+import { isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   emptyGraph, fromGraph, isGraphType, isSafeRelativeSourcePath, parseGraph, toEdges, toNodes,
   type AnyGraphNode, type GraphDocumentMeta, type GraphEdge, type GraphFile, type GraphNodeData, type GraphType,
@@ -109,6 +110,18 @@ export const NO_WORKSPACE_FILE = {
   lastWriteSha256: undefined,
 }
 
+/** Cleared external/conflict recovery fields applied whenever local graph state settles. */
+export const NO_EXTERNAL_GRAPH = {
+  externalText: undefined,
+  externalFileName: undefined,
+  externalWorkspaceFilePath: undefined,
+  externalWorkspaceId: undefined,
+  externalSha256: undefined,
+  externalFileHandle: undefined,
+  conflictDetails: [] as readonly GraphMergeConflict[],
+  conflictPreview: undefined,
+}
+
 /** Monotonic cursor identifying one Host graph write stream position. */
 export interface WriteCursor {
   readonly streamId: string
@@ -133,9 +146,8 @@ export interface PersistedMetaRecord {
  * @returns Validated cursor, or `undefined` when absent/malformed.
  */
 export function writeCursorOf(value: unknown): WriteCursor | undefined {
-  if (value === null || typeof value !== 'object') return undefined
-  const streamId: unknown = Reflect.get(value, 'streamId')
-  const sequence: unknown = Reflect.get(value, 'sequence')
+  if (!isPlainRecord(value)) return undefined
+  const { streamId, sequence } = value
   return typeof streamId === 'string' && streamId.length > 0 && typeof sequence === 'number'
     && Number.isSafeInteger(sequence) && sequence > 0 ? { streamId, sequence } : undefined
 }
@@ -333,15 +345,15 @@ function parseValidatedGraphObject(candidate: unknown): GraphFile | undefined {
 }
 
 function readHistoryBinding(candidate: unknown): GraphHistoryBinding | undefined {
-  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return undefined
-  const fileName: unknown = Reflect.get(candidate, 'fileName')
+  if (!isPlainRecord(candidate)) return undefined
+  const fileName = candidate.fileName
   if (typeof fileName !== 'string' || fileName.trim() === '' || fileName.length > 512) return undefined
-  const path: unknown = Reflect.get(candidate, 'workspaceFilePath')
-  const workspaceId = workspaceIdentity(Reflect.get(candidate, 'workspaceId'))
+  const path = candidate.workspaceFilePath
+  const workspaceId = workspaceIdentity(candidate.workspaceId)
   if (path !== undefined && (typeof path !== 'string' || path.length > 1024 || /(^[\\/]|[:\0]|(?:^|[\\/])\.\.(?:[\\/]|$))/u.test(path))) {
     return undefined
   }
-  const baseGraph = parseValidatedGraphObject(Reflect.get(candidate, 'baseGraph'))
+  const baseGraph = parseValidatedGraphObject(candidate.baseGraph)
   // Cross-restart writes must acquire the current disk hash again.
   return { fileName, fileHandle: undefined, workspaceFilePath: path, workspaceId, lastWriteSha256: undefined, baseGraph, syncedText: '' }
 }
@@ -371,17 +383,23 @@ export function readStoredMeta(metaKey: string): PersistedMetaRecord | undefined
     const raw = localStorage.getItem(metaKey)
     if (raw === null) return undefined
     const parsed: unknown = JSON.parse(raw)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
-    const name: unknown = Reflect.get(parsed, 'name')
-    const graphType: unknown = Reflect.get(parsed, 'graphType')
-    const dirty: unknown = Reflect.get(parsed, 'dirty')
-    const rawWorkspaceFilePath: unknown = Reflect.get(parsed, 'workspaceFilePath')
-    const workspaceFilePath = typeof rawWorkspaceFilePath === 'string' && rawWorkspaceFilePath.trim() !== '' ? rawWorkspaceFilePath : undefined
-    const workspaceId = workspaceIdentity(Reflect.get(parsed, 'workspaceId'))
-    const writeCursor = writeCursorOf(Reflect.get(parsed, 'writeCursor'))
-    const rawBase: unknown = Reflect.get(parsed, 'baseGraph')
-    const rawHistory: unknown = Reflect.get(parsed, 'history')
-    const historyBindings: unknown = Reflect.get(parsed, 'historyBindings')
+    if (!isPlainRecord(parsed)) return undefined
+    const {
+      name,
+      graphType,
+      dirty,
+      workspaceFilePath: rawWorkspaceFilePath,
+      workspaceId: rawWorkspaceId,
+      writeCursor: rawWriteCursor,
+      baseGraph: rawBase,
+      history: rawHistory,
+      historyBindings,
+    } = parsed
+    const workspaceFilePath = typeof rawWorkspaceFilePath === 'string' && rawWorkspaceFilePath.trim() !== ''
+      ? rawWorkspaceFilePath
+      : undefined
+    const workspaceId = workspaceIdentity(rawWorkspaceId)
+    const writeCursor = writeCursorOf(rawWriteCursor)
 
     const baseGraph = parseValidatedGraphObject(rawBase)
     const history: GraphHistoryEntry[] = []
@@ -395,19 +413,21 @@ export function readStoredMeta(metaKey: string): PersistedMetaRecord | undefined
           && binding.workspaceFilePath === workspaceFilePath && binding.workspaceId === workspaceId) {
           binding = { ...binding, baseGraph }
         }
-        history.push({ ...historyEntryFromGraphFile(graph), ...(binding === undefined ? {} : { binding }) })
+        history.push({ ...historyEntryFromGraphFile(graph), ...pickDefined({ binding }) })
       }
     }
 
     return {
-      ...(typeof name === 'string' && name.trim() !== '' ? { name } : {}),
-      ...(isGraphType(graphType) ? { graphType } : {}),
       dirty: dirty === true,
-      ...(workspaceFilePath === undefined ? {} : { workspaceFilePath }),
-      ...(workspaceId === undefined ? {} : { workspaceId }),
-      ...(writeCursor === undefined ? {} : { writeCursor }),
-      ...(baseGraph === undefined ? {} : { baseGraph }),
-      ...(history.length > 0 ? { history } : {}),
+      ...pickDefined({
+        name: typeof name === 'string' && name.trim() !== '' ? name : undefined,
+        graphType: isGraphType(graphType) ? graphType : undefined,
+        workspaceFilePath,
+        workspaceId,
+        writeCursor,
+        baseGraph,
+        history: history.length > 0 ? history : undefined,
+      }),
     }
   } catch {
     return undefined
@@ -577,14 +597,7 @@ export function hydrateGraphSessionState(
       workspaceFilePath: storedMeta?.workspaceFilePath,
       workspaceId: storedMeta?.workspaceId,
       lastWriteSha256: undefined,
-      externalText: undefined,
-      externalFileName: undefined,
-      externalWorkspaceFilePath: undefined,
-      externalWorkspaceId: undefined,
-      externalSha256: undefined,
-      externalFileHandle: undefined,
-      conflictDetails: [],
-      conflictPreview: undefined,
+      ...NO_EXTERNAL_GRAPH,
       status: stored === undefined || untouchedStarter ? undefined : { key: 'opened' },
     },
   }
@@ -670,10 +683,34 @@ export function listStoredWorkspaceGraphPaths(
       const path = key.slice(prefix.length)
       if (isSafeRelativeSourcePath(path)) paths.add(path)
     }
-  } catch {
-    // The current file remains selectable when browser storage is disabled.
+  } catch (error: unknown) {
+    reportStorageFallback('listStoredWorkspaceGraphPaths', error)
   }
   return [...paths].sort()
+}
+
+/** Report non-storage/non-JSON unexpected errors without disturbing restricted browser contexts. */
+export function reportStorageFallback(context: string, error: unknown): void {
+  if (
+    error instanceof SyntaxError
+    || error instanceof ReferenceError
+    || (typeof DOMException !== 'undefined' && error instanceof DOMException)
+  ) {
+    return
+  }
+  console.debug(`[avenlo-graph] ${context}:`, error instanceof Error ? error.message : String(error))
+}
+
+/** Report unexpected non-abort errors from optional background graph watches or clipboard/file calls. */
+export function reportOptionalGraphError(context: string, error: unknown, signal?: AbortSignal): void {
+  if (signal?.aborted) return
+  if (
+    (error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException))
+    && error.name === 'AbortError'
+  ) {
+    return
+  }
+  console.debug(`[avenlo-graph] ${context}:`, error instanceof Error ? error.message : String(error))
 }
 
 /**
@@ -695,8 +732,8 @@ export function readStoredWorkspaceViewport(
     const { x, y, zoom } = saved
     if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)
       && typeof zoom === 'number' && Number.isFinite(zoom) && zoom > 0) return { x, y, zoom }
-  } catch {
-    // An unavailable or corrupt viewport does not block opening its graph.
+  } catch (error: unknown) {
+    reportStorageFallback('readStoredWorkspaceViewport', error)
   }
   return undefined
 }
@@ -716,8 +753,8 @@ export function writeStoredWorkspaceViewport(
 ): void {
   if (workspaceId === undefined || workspaceFilePath === undefined) return
   try { localStorage.setItem(`${fileStorageKeyOf(storageKey, workspaceId, workspaceFilePath)}:view`, JSON.stringify(viewport)) }
-  catch {
-    // Position changes remain usable in the active canvas without storage.
+  catch (error: unknown) {
+    reportStorageFallback('writeStoredWorkspaceViewport', error)
   }
 }
 
@@ -782,7 +819,7 @@ export function migrateWorkspaceRenameStorage(
     localStorage.removeItem(oldBaseKey)
     localStorage.removeItem(oldViewKey)
     localStorage.removeItem(`${oldBaseKey}:meta`)
-  } catch {
-    // Storage unavailable; keep memory state authoritative.
+  } catch (error: unknown) {
+    reportStorageFallback('migrateWorkspaceRenameStorage', error)
   }
 }

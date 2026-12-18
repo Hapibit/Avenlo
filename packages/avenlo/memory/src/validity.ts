@@ -12,11 +12,12 @@ import type { MemoryId, MemoryRecord } from './types.ts'
  * @returns 记录在 `nowMs` 有效时返回 `true`。
  */
 export function isRecordValidAtTime(
-  record: Pick<MemoryRecord, 'validFrom' | 'validTo'>,
+  record: Pick<MemoryRecord, 'validFrom' | 'validTo' | 'supersededAt'>,
   nowMs = Date.now(),
 ): boolean {
-  if (record.validTo !== undefined) {
-    const validToMs = Date.parse(record.validTo)
+  const txEnd = record.supersededAt ?? record.validTo
+  if (txEnd !== undefined) {
+    const validToMs = Date.parse(txEnd)
     if (Number.isFinite(validToMs) && validToMs <= nowMs) return false
   }
   if (record.validFrom !== undefined) {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { prepareKnowledgeChunk, rankPreparedKnowledgeChunks } from '../src/bm25.ts'
-import { disposeAllKnowledgeWorkers } from '../src/codfish/index.ts'
+import { disposeAllKnowledgeWorkers } from '../src/shared/sqlite-worker.ts'
 import { parseDocumentBytes } from '../src/parsers.ts'
 import {
   closeRagliteDatabases,

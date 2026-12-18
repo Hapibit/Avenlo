@@ -33,6 +33,7 @@ import { installModelSelectionProjection } from './model-selection-projection.ts
 import { SessionSkillCatalog } from './skill-catalog.ts'
 import { SessionMediaReferences } from './media-references.ts'
 import { ArchivedSessionGate } from './archived-session-gate.ts'
+import { isControllerSessionId } from './types.ts'
 import type {
   ModelCatalog,
   SessionWorkspacePathApplication,
@@ -190,13 +191,14 @@ export class SessionController extends TypertRemoteService {
     ctx.plugin(ArchivedSessionGate)
 
     ctx.on('session/created', (session) => {
+      if (isControllerSessionId(session.id)) return
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
       ctx.emit('api-session/removed', session.id)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
-      if (ctx.sessions.get(agent.id) === agent.session) {
+      if (!isControllerSessionId(agent.id) && ctx.sessions.get(agent.id) === agent.session) {
         ctx.emit('api-session/added', this.listState.summaryFor(agent.session))
       }
     }
@@ -300,6 +302,14 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('create')
   create(request: SessionCreateRequest): Promise<SessionCreateValue> {
+    if (isControllerSessionId(request.sessionId) || request.inheritModelFrom !== undefined) {
+      const source = request.inheritModelFrom
+      if (this.ctx.invocation?.peer.principal.kind !== 'owner' || !isControllerSessionId(request.sessionId)
+        || request.workspaceId !== undefined || (source !== undefined && (isControllerSessionId(source)
+          || !this.ctx.remoteAccess.allows({ kind: 'session', id: source })))) {
+        throw new RemoteError('gateway/bad-request', 'Invalid controller Session creation request.', {})
+      }
+    }
     return this.commands.create(request)
   }
 
@@ -310,6 +320,9 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('selectModel')
   selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
+    if (isControllerSessionId(request.sessionId)) {
+      throw new RemoteError('gateway/bad-request', 'A controller cannot change the default conversation model.', {})
+    }
     return this.commands.selectModel(request)
   }
 
@@ -442,6 +455,9 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('fork')
   async fork(request: SessionForkRequest): Promise<SessionForkValue> {
+    if (isControllerSessionId(request.sessionId)) {
+      throw new RemoteError('gateway/bad-request', 'A controller Session cannot be forked into a conversation.', {})
+    }
     if (request.allowMigration === false && this.ctx.sessions.get(request.sessionId) === undefined) {
       const stored = await this.ctx.get('sessionPersistence')?.stat(request.sessionId)
       if (stored?.formatStatus === 'migration-required' && this.ctx.sessions.get(request.sessionId) === undefined) {
@@ -462,6 +478,10 @@ export class SessionController extends TypertRemoteService {
   @Remote('prompt')
   async prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<SessionPromptValue> {
     signal.throwIfAborted()
+    // Only the host voice controller can admit a desktop command. A client flag cannot prove its origin.
+    if (isControllerSessionId(request.sessionId) || request.skydive === true) {
+      throw new RemoteError('gateway/bad-request', 'Skydive accepts commands only through its live voice call.', {})
+    }
     if (!hasPromptContent(request.content)) {
       throw new RemoteError('gateway/bad-request', 'prompt content must include non-whitespace text or an attachment', {})
     }
@@ -504,6 +524,10 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('updateQueue')
   updateQueue(request: SessionUpdateQueueRequest): Promise<SessionUpdateQueueValue> {
+    if (isControllerSessionId(request.sessionId)
+      && (request.action.kind !== 'remove' || this.ctx.invocation?.peer.principal.kind !== 'owner')) {
+      throw new RemoteError('gateway/bad-request', 'Pending controller requests may only be cancelled by the owner.', {})
+    }
     return this.commands.updateQueue(request)
   }
 

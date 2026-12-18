@@ -12,11 +12,10 @@ const mocks = vi.hoisted(() => ({
   onSseEvent: undefined as undefined | ((event: LiveUiEvent) => void),
 }))
 
-vi.mock('../src/client/api.js', () => ({
-  LiveCallError: class LiveCallError extends Error {
-    constructor(message: string, readonly kind = 'unknown') { super(message) }
-  },
-  fetchLiveStatus: vi.fn(async () => ({
+vi.mock('../src/client/api.js', async () => ({
+  ...(await vi.importActual<typeof import('../src/client/api.js')>('../src/client/api.js')),
+  fetchLiveStatus: vi.fn(async (_signal?: AbortSignal, skydive = false) => ({
+    ...(skydive ? { skydive: true } : {}),
     ready: true,
     transport: 'aliyun-websocket',
     voices: [],
@@ -65,6 +64,7 @@ class FixtureAudioContext extends EventTarget {
 }
 
 import { chooseStoredVoice, LiveVoiceOwner } from '../src/client/session.ts'
+import { fetchLiveStatus, startLiveCall } from '../src/client/api.ts'
 
 describe('LiveVoiceOwner and LiveClientSession teardown', () => {
   beforeEach(() => {
@@ -83,6 +83,75 @@ describe('LiveVoiceOwner and LiveClientSession teardown', () => {
     window.localStorage.clear()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it.each([
+    [false, 'API_KEY_REQUIRED'],
+    [true, 'API_KEY_REQUIRED'],
+    [false, 'WORKSPACE_ID_REQUIRED'],
+    [true, 'WORKSPACE_ID_REQUIRED'],
+  ] as const)('preflights Skydive sharing=%s before audio and exposes %s', async (shareScreen, errorCode) => {
+    const owner = new LiveVoiceOwner()
+    const session = owner.sessionOf('preflight')
+    vi.mocked(startLiveCall).mockClear()
+    vi.mocked(fetchLiveStatus).mockResolvedValueOnce({
+      skydive: true, ready: false, voices: [], defaultVoice: 'Tina',
+      provider: { kind: 'aliyun', ready: false, errorCode },
+    })
+    try {
+      await session.toggle({ skydive: true, shareScreen })
+      expect(fetchLiveStatus).toHaveBeenLastCalledWith(expect.any(AbortSignal), true)
+      expect(session.snapshot).toMatchObject({ phase: 'idle', errorCode, microphoneBlocked: false })
+      expect(mocks.audioContextCtorCount).toBe(0)
+      expect(mocks.peerOptions).toBeUndefined()
+      expect(startLiveCall).not.toHaveBeenCalled()
+      await session.start()
+      expect(session.snapshot.phase).toBe('listening')
+      expect(session.snapshot.errorCode).toBeUndefined()
+    } finally { owner.dispose() }
+  })
+
+  it('ignores an ordinary status from an older host before opening audio', async () => {
+    const owner = new LiveVoiceOwner()
+    const session = owner.sessionOf('old-host')
+    vi.mocked(fetchLiveStatus).mockResolvedValueOnce({
+      ready: true, voices: [], defaultVoice: 'Tina', provider: { kind: 'aliyun', ready: true },
+    })
+    try {
+      await session.toggle({ skydive: true })
+      expect(session.snapshot.errorCode).toBe('SKYDIVE_REALTIME_REQUIRED')
+      expect(mocks.audioContextCtorCount).toBe(0)
+    } finally { owner.dispose() }
+  })
+
+  it('requires explicit confirmation from the host before connecting a Skydive microphone', async () => {
+    const owner = new LiveVoiceOwner()
+    const session = owner.sessionOf('sky')
+    try {
+      await session.toggle({ skydive: true, shareScreen: false })
+      expect(vi.mocked(startLiveCall).mock.lastCall?.[0]).toMatchObject({ skydive: true, shareScreen: false })
+      expect(session.snapshot.phase).toBe('idle')
+      expect(mocks.peerOptions).toBeUndefined()
+      expect(mocks.stopConfirmed).toHaveBeenCalledTimes(1)
+      await session.start()
+      expect(vi.mocked(startLiveCall).mock.lastCall?.[0]).not.toHaveProperty('skydive')
+      expect(mocks.peerOptions).toBeDefined()
+    } finally { owner.dispose() }
+  })
+
+  it('does not dial another cloud service from an OpenAI-compatible voice configuration', async () => {
+    const owner = new LiveVoiceOwner()
+    vi.mocked(fetchLiveStatus).mockResolvedValueOnce({
+      skydive: true, ready: true, voices: [], defaultVoice: 'Tina', provider: { kind: 'openai-compatible', ready: true },
+    })
+    vi.mocked(startLiveCall).mockClear()
+    try {
+      const session = owner.sessionOf('local-only')
+      await session.toggle({ skydive: true })
+      expect(session.snapshot).toMatchObject({ phase: 'idle', errorCode: 'SKYDIVE_REALTIME_REQUIRED' })
+      expect(mocks.audioContextCtorCount).toBe(0)
+      expect(startLiveCall).not.toHaveBeenCalled()
+    } finally { owner.dispose() }
   })
 
   it('unsubscribes disposed sessions from stored voice broadcasts', () => {
@@ -118,5 +187,41 @@ describe('LiveVoiceOwner and LiveClientSession teardown', () => {
     expect(mocks.stopPlayback).toHaveBeenCalledTimes(1)
     expect(mocks.closePeer).toHaveBeenCalledTimes(1)
     expect(mocks.stopConfirmed).toHaveBeenCalledWith('call-token-1')
+  })
+
+  it('blocks cross-surface dials with CALL_BUSY and broadcasts setVoice across sibling idle sessions', async () => {
+    const owner = new LiveVoiceOwner()
+    try {
+      const chatA = owner.sessionOf('chat-a')
+      const chatB = owner.sessionOf('chat-b')
+      const skydive = owner.sessionOf('avenlo-skydive-1')
+      const pet = owner.sessionOf('pet-session')
+
+      // setVoice propagates through voiceHub to sibling idle sessions.
+      chatA.setVoice('Momo')
+      expect(chatA.snapshot.voice).toBe('Momo')
+      expect(chatB.snapshot.voice).toBe('Momo')
+      expect(skydive.snapshot.voice).toBe('Momo')
+
+      // Active chat call blocks Skydive and Pet dials with CALL_BUSY without mutating rejected session callOwner.
+      await chatA.start()
+      expect(chatA.snapshot.phase).toBe('listening')
+      expect(pet.callOwner).toBe('chat')
+      await skydive.start({ skydive: true, shareScreen: true })
+      expect(skydive.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
+      expect(skydive.callOwner).toBe('chat')
+      await pet.start({ pet: true, petId: 'pet-1' })
+      expect(pet.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
+      expect(pet.callOwner).toBe('chat')
+      await chatA.stop()
+
+      // Active pet call blocks chat dial with CALL_BUSY.
+      await pet.start({ pet: true, petId: 'pet-1' })
+      expect(pet.snapshot.phase).toBe('listening')
+      await chatB.start()
+      expect(chatB.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
+    } finally {
+      owner.dispose()
+    }
   })
 })

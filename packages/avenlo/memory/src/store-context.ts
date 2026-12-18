@@ -17,6 +17,7 @@ import {
   visible as inScope,
 } from './evolution.ts'
 import { computeStudyReviewUrgency, createInitialFsrsState, isFsrsTrackedStudyRecord, extractEntityKeys } from './fsrs.ts'
+import { pickDefined } from './internal-helpers.ts'
 import { MIN_INDEX_BUDGET_BYTES, renderMemoryIndexBlock } from './memory-index-dir.ts'
 import { AUTO_RECALL_CIRCUIT_BREAK_SCORE, CORE_MEMORY_CIRCUIT_BREAK_SCORE } from './retrieval-harness.ts'
 import { evaluateSlotFirewall, type ActiveSlotProfile } from './slot-firewall.ts'
@@ -40,6 +41,7 @@ import type {
   MemoryView,
   RecentNote,
   RecentNoteInput,
+  SessionMemoryLens,
 } from './types.ts'
 import { historySources, isRecordValidAtTime, memoryValidity } from './validity.ts'
 
@@ -80,10 +82,9 @@ export interface CoreContextResult {
 
 /** `<recalled_memory>` 渲染结果及其实际纳入的记忆 ID 列表。 */
 export interface RecalledContextResult {
-  /** 渲染完成的 `<recalled_memory>` 文本块；无合格命中时为空字符串。 */
   readonly text: string
-  /** 实际纳入渲染结果的记忆 ID 列表（按展示顺序）。 */
   readonly ids: readonly MemoryId[]
+  readonly topScore?: number
 }
 
 /** 稳定态上下文快照的拆分布局结果。 */
@@ -190,10 +191,10 @@ function compactProceduralHintsOf(
   }
   const steps = skill.steps.slice(0, 4).map(clampHint).filter(Boolean)
   const pitfalls = (skill.pitfallCues ?? []).slice(0, 3).map(clampHint).filter(Boolean)
-  return {
-    ...(steps.length > 0 ? { steps } : {}),
-    ...(pitfalls.length > 0 ? { pitfalls } : {}),
-  }
+  return pickDefined({
+    steps: steps.length > 0 ? steps : undefined,
+    pitfalls: pitfalls.length > 0 ? pitfalls : undefined,
+  })
 }
 
 /**
@@ -215,11 +216,7 @@ export function appendBoundedContextEntry(
   const baseItem: ContextEntryItem = { category: row.category, scope: row.scope.kind, text: row.text }
   if (options?.includeProceduralHints === true && row.proceduralSkill !== undefined) {
     const hints = compactProceduralHintsOf(row)
-    const fullItem: ContextEntryItem = {
-      ...baseItem,
-      ...(hints.steps === undefined ? {} : { steps: hints.steps }),
-      ...(hints.pitfalls === undefined ? {} : { pitfalls: hints.pitfalls }),
-    }
+    const fullItem: ContextEntryItem = { ...baseItem, ...hints }
     if (Buffer.byteLength(wrap([...entries, fullItem]), 'utf8') <= budget) {
       entries.push(fullItem)
       return true
@@ -437,11 +434,7 @@ export function renderRecentContext(params: {
   return formatRecentContextText(trimmed)
 }
 
-/**
- * 折叠不在当前可见窗口内的核心长期记忆为稳定态 `<core_memory>`（排序严禁依赖易变 useCount/lastUsedAt）。
- * @param params - 核心记忆渲染参数（含有效记录、偏好、默认预算、会话序号与当前时刻）。
- * @returns 包含 `<core_memory>` 文本及纳入 ID 集合的结构化结果。
- */
+/** 折叠不在当前可见窗口内的核心长期记忆为稳定态 `<core_memory>`（排序严禁依赖易变 useCount/lastUsedAt）。 */
 export function renderCoreContextFromRecords(params: {
   readonly approvedRecords: readonly MemoryRecord[]
   readonly preferences: readonly MemoryPreference[]
@@ -456,17 +449,8 @@ export function renderCoreContextFromRecords(params: {
   readonly activeSlotProfile?: ActiveSlotProfile | undefined
 }): CoreContextResult {
   const {
-    approvedRecords,
-    preferences,
-    maxBytesCap,
-    sessionId,
-    visible,
-    maxBytes,
-    now = Date.now(),
-    contextHint,
-    utilityScoreOf,
-    isCodeDrifted,
-    activeSlotProfile,
+    approvedRecords, preferences, maxBytesCap, sessionId, visible,
+    maxBytes, now = Date.now(), contextHint, utilityScoreOf, isCodeDrifted, activeSlotProfile,
   } = params
   const empty: CoreContextResult = { text: '', ids: new Set<MemoryId>() }
   const defaultBudget = Math.min(maxBytesCap, 4096)
@@ -527,35 +511,16 @@ export function renderCoreContextFromRecords(params: {
     return cond === contextHint
   }
   const nonPinnedPool = outOfWindow.filter(row => !isPinnedRow(row) && (row.kind !== 'feedback' || feedbackMatchesContext(row)))
-  const topFeedback = nonPinnedPool
-    .filter(row => row.kind === 'feedback' && !picked.has(row.id))
-    .sort(byPriority)
-    .slice(0, 4)
-  for (const row of topFeedback) picked.set(row.id, row)
-
-  const topWorkspace = nonPinnedPool
-    .filter(row => row.scope.kind === 'workspace' && !picked.has(row.id))
-    .sort(byPriority)
-    .slice(0, 6)
-  for (const row of topWorkspace) picked.set(row.id, row)
-
-  const topUserFacts = nonPinnedPool
-    .filter(row => row.category === 'user_fact' && !picked.has(row.id))
-    .sort(byPriority)
-    .slice(0, 5)
-  for (const row of topUserFacts) picked.set(row.id, row)
-
-  const topSharedExperiences = nonPinnedPool
-    .filter(row => row.category === 'shared_experience' && !picked.has(row.id))
-    .sort(byPriority)
-    .slice(0, 3)
-  for (const row of topSharedExperiences) picked.set(row.id, row)
-
-  const topAiBackgrounds = nonPinnedPool
-    .filter(row => row.category === 'ai_background' && !picked.has(row.id))
-    .sort(byPriority)
-    .slice(0, 2)
-  for (const row of topAiBackgrounds) picked.set(row.id, row)
+  const pickCoreBucket = (limit: number, match: (row: MemoryRecord) => boolean): void => {
+    for (const row of nonPinnedPool.filter(row => !picked.has(row.id) && match(row)).sort(byPriority).slice(0, limit)) {
+      picked.set(row.id, row)
+    }
+  }
+  pickCoreBucket(4, row => row.kind === 'feedback')
+  pickCoreBucket(6, row => row.scope.kind === 'workspace')
+  pickCoreBucket(5, row => row.category === 'user_fact')
+  pickCoreBucket(3, row => row.category === 'shared_experience')
+  pickCoreBucket(2, row => row.category === 'ai_background')
 
   const nonPinnedPickedCount = picked.size - pinnedPrimary.length
   const orderedCore = [...picked.values()].sort(byPriority)
@@ -755,11 +720,12 @@ export function buildActiveCoreCandidates(
 export function renderStableWithFrozenCoreText(params: {
   readonly frozenCoreText: string
   readonly maxBytes: number
+  readonly lens?: SessionMemoryLens | undefined
   readonly renderRecent: (budget: number) => string
   readonly renderFallbackStable: (budget: number) => string
 }): string {
-  const { frozenCoreText, maxBytes, renderRecent, renderFallbackStable } = params
-  if (maxBytes <= 0) return ''
+  const { frozenCoreText, maxBytes, lens, renderRecent, renderFallbackStable } = params
+  if (maxBytes <= 0 || lens === 'incognito') return ''
   const frozenBytes = frozenCoreText.length > 0 ? Buffer.byteLength(frozenCoreText, 'utf8') : 0
   if (frozenBytes === 0) {
     return renderRecent(maxBytes)
@@ -895,12 +861,71 @@ function recallScopeMultiplier(record: MemoryRecord): number {
         : 1.0
 }
 
-/**
- * 对词法 BM25 命中做分差剪枝、可选 2-hop 二分图 PPR 扩展、多样性筛选并按字节预算打包为 `<recalled_memory>`，
- * 同时返回实际纳入渲染结果的记忆 ID 列表。
- * @param params - 预召回评分、扩展与打包所需上下文。
- * @returns 包含 `<recalled_memory>` 文本块及纳入 ID 列表的结构化结果。
- */
+function createPassiveRecallEvaluator(params: {
+  readonly sessionId: SessionId
+  readonly visible: ReadonlySet<number>
+  readonly preferences: ReadonlyMap<string, MemoryPreference>
+  readonly excludeIds: ReadonlySet<MemoryId>
+  readonly excludeTexts: ReadonlySet<string> | undefined
+  readonly utilityScoreOf: ((id: MemoryId) => number) | undefined
+  readonly now: number
+  readonly isCodeDrifted: ((record: MemoryRecord) => boolean) | undefined
+  readonly activeSlotProfile: ActiveSlotProfile | undefined
+  readonly turnCompartment: TurnCompartment | undefined
+  readonly query: string
+  readonly queryEntities: ReadonlySet<string> | undefined
+}): (record: MemoryRecord) => { readonly pinned: boolean; readonly compartmentMultiplier: number } | undefined {
+  const {
+    sessionId, visible, preferences, excludeIds, excludeTexts, utilityScoreOf,
+    now, isCodeDrifted, activeSlotProfile, turnCompartment, query, queryEntities,
+  } = params
+  const resolvedQueryEntities = queryEntities ?? (
+    turnCompartment !== undefined && query.trim().length > 0 ? new Set(extractEntityKeys({ text: query })) : new Set<string>()
+  )
+  return (record: MemoryRecord) => {
+    if (excludeIds.has(record.id) || record.mastery === 'mastered' || record.mastery === 'resolved') return undefined
+    if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) return undefined
+    if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return undefined
+    if (!isRecordValidAtTime(record, now) || isCodeDrifted?.(record) === true) return undefined
+    if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') return undefined
+    const pinned = preferences.get(record.factId)?.pinned === true
+    if (utilityScoreOf !== undefined && !pinned && utilityScoreOf(record.id) < AUTO_RECALL_CIRCUIT_BREAK_SCORE) return undefined
+    if (isSessionSource(record.source) && record.source.sessionId === sessionId && record.source.seqs.some(seq => visible.has(seq))) {
+      return undefined
+    }
+    if (turnCompartment === undefined) return { pinned, compartmentMultiplier: 1 }
+    const comp = evaluateCompartmentForPassiveRecall({
+      compartment: turnCompartment, record, query, queryEntities: resolvedQueryEntities,
+    })
+    return comp.eligible ? { pinned, compartmentMultiplier: comp.multiplier } : undefined
+  }
+}
+
+function sortScoredCandidates(candidates: ScoredMemoryRecord[]): void {
+  candidates.sort((a, b) =>
+    b.score - a.score || b.record.createdAt.localeCompare(a.record.createdAt) || a.record.id.localeCompare(b.record.id))
+}
+
+function packDiverseRecalledEntries(
+  candidates: readonly ScoredMemoryRecord[],
+  maxHits: number,
+  budget: number,
+  tokenSetOf?: (record: MemoryRecord) => ReadonlySet<string>,
+): RecalledContextResult {
+  const picked = pickDiverseRecords(candidates, maxHits, tokenSetOf)
+  if (picked.length === 0) return { text: '', ids: [] }
+  const entries: ContextEntryItem[] = []
+  const includedIds: MemoryId[] = []
+  for (const row of picked) {
+    if (appendBoundedContextEntry(entries, row, budget, wrapRecalledContext, { includeProceduralHints: true })) includedIds.push(row.id)
+  }
+  const topScore = candidates[0]?.score
+  return entries.length === 0 ? { text: '', ids: [] } : {
+    text: wrapRecalledContext(entries), ids: includedIds, ...(topScore !== undefined ? { topScore } : {}),
+  }
+}
+
+/** 对词法 BM25 命中做分差剪枝、可选 2-hop 二分图 PPR 扩展、多样性筛选并按字节预算打包为 `<recalled_memory>`。 */
 export function renderRelevantContextDetailedFromHits(params: {
   readonly sessionId: SessionId
   readonly visible: ReadonlySet<number>
@@ -928,111 +953,38 @@ export function renderRelevantContextDetailedFromHits(params: {
   readonly tokenSetOf?: ((record: MemoryRecord) => ReadonlySet<string>) | undefined
 }): RecalledContextResult {
   const {
-    sessionId,
-    visible,
-    effective,
-    preferences,
-    scoredHits,
-    expandWithPpr,
-    effectiveEbbinghausScore,
-    utilityMultiplierOf,
-    utilityScoreOf,
-    lexicalNoiseRatio,
-    pprMinScore,
-    excludeIds,
-    excludeTexts,
-    budget,
-    limit,
-    now = Date.now(),
-    isCodeDrifted,
-    activeSlotProfile,
-    turnCompartment,
-    query = '',
-    queryEntities,
-    tokenSetOf,
+    sessionId, visible, effective, preferences, scoredHits, expandWithPpr, effectiveEbbinghausScore, utilityMultiplierOf,
+    utilityScoreOf, lexicalNoiseRatio, pprMinScore, excludeIds, excludeTexts, budget, limit, now = Date.now(),
+    isCodeDrifted, activeSlotProfile, turnCompartment, query = '', queryEntities, tokenSetOf,
   } = params
-  const resolvedQueryEntities = queryEntities ?? (
-    turnCompartment !== undefined && query.trim().length > 0
-      ? new Set(extractEntityKeys({ text: query }))
-      : new Set<string>()
-  )
   const effectiveById = params.effectiveById ?? new Map(effective.map(item => [item.id, item]))
-  const maxHits = Math.min(limit, 5)
-  const candidateLimit = Math.min(24, Math.max(maxHits * 4, 16))
-  const compartmentMultiplierById = new Map<MemoryId, number>()
-  const isEligibleRecord = (record: MemoryRecord): boolean => {
-    if (excludeIds.has(record.id)) return false
-    if (record.mastery === 'mastered' || record.mastery === 'resolved') return false
-    if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) return false
-    if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) return false
-    if (!isRecordValidAtTime(record, now)) return false
-    if (isCodeDrifted?.(record) === true) return false
-    if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') {
-      return false
-    }
-    if (
-      utilityScoreOf !== undefined
-      && preferences.get(record.factId)?.pinned !== true
-      && utilityScoreOf(record.id) < AUTO_RECALL_CIRCUIT_BREAK_SCORE
-    ) {
-      return false
-    }
-    const inCurrentWindow = isSessionSource(record.source)
-      && record.source.sessionId === sessionId
-      && record.source.seqs.some(seq => visible.has(seq))
-    if (inCurrentWindow) return false
-    if (turnCompartment !== undefined) {
-      const comp = evaluateCompartmentForPassiveRecall({
-        compartment: turnCompartment,
-        record,
-        query,
-        queryEntities: resolvedQueryEntities,
-      })
-      if (!comp.eligible) return false
-      compartmentMultiplierById.set(record.id, comp.multiplier)
-    }
-    return true
-  }
-  const scoreMultiplierOf = (record: MemoryRecord): number => {
-    const pinned = preferences.get(record.factId)?.pinned === true
-    const compartmentMultiplier = compartmentMultiplierById.get(record.id) ?? 1
-    return recallScopeMultiplier(record)
-      * effectiveEbbinghausScore(record, pinned, now)
-      * utilityMultiplierOf(record.id)
-      * compartmentMultiplier
-  }
+  const maxHits = Math.min(limit, 5), candidateLimit = Math.min(24, Math.max(maxHits * 4, 16))
+  const evaluateCandidate = createPassiveRecallEvaluator({
+    sessionId, visible, preferences, excludeIds, excludeTexts, utilityScoreOf,
+    now, isCodeDrifted, activeSlotProfile, turnCompartment, query, queryEntities,
+  })
+  const scoreFor = (record: MemoryRecord, meta: { readonly pinned: boolean; readonly compartmentMultiplier: number }): number =>
+    recallScopeMultiplier(record) * effectiveEbbinghausScore(record, meta.pinned, now)
+    * utilityMultiplierOf(record.id) * meta.compartmentMultiplier
   const scoredCandidates: ScoredMemoryRecord[] = []
-  let topEligibleLexicalScore = 0
-  let strongLexicalHits = 0
+  let topEligibleLexicalScore = 0, strongLexicalHits = 0
   for (const hit of scoredHits) {
     const record = effectiveById.get(hit.id)
-    if (record === undefined || !isEligibleRecord(record)) continue
-    if (topEligibleLexicalScore === 0) {
-      topEligibleLexicalScore = hit.lexicalScore
-    } else if (hit.lexicalScore < Math.max(MIN_BM25_SCORE, topEligibleLexicalScore * lexicalNoiseRatio)) {
-      // MemGAS + MemoHarness 纯词法相关性分差剪枝（不受置顶/重要度 boost 扭曲）：过滤远低于最优词法命中的噪声尾巴。
-      continue
-    }
-    if (hit.lexicalScore >= topEligibleLexicalScore * 0.65) {
-      strongLexicalHits += 1
-    }
-    // Preserve real BM25 score margin (scaled to 0..0.5 matching PPR scale) instead of an arbitrary 1/(rank+2) cliff.
-    const lexicalWeight = 0.5 * (hit.lexicalScore / topEligibleLexicalScore)
-    scoredCandidates.push({
-      record,
-      score: lexicalWeight * scoreMultiplierOf(record),
-    })
+    if (record === undefined) continue
+    const meta = evaluateCandidate(record)
+    if (meta === undefined) continue
+    if (topEligibleLexicalScore === 0) topEligibleLexicalScore = hit.lexicalScore
+    else if (hit.lexicalScore < Math.max(MIN_BM25_SCORE, topEligibleLexicalScore * lexicalNoiseRatio)) continue
+    if (hit.lexicalScore >= topEligibleLexicalScore * 0.65) strongLexicalHits += 1
+    scoredCandidates.push({ record, score: (0.5 * (hit.lexicalScore / topEligibleLexicalScore)) * scoreFor(record, meta) })
     if (scoredCandidates.length >= candidateLimit) break
   }
   if (
-    scoredCandidates.length > 0
-    && scoredCandidates.length < candidateLimit
+    scoredCandidates.length > 0 && scoredCandidates.length < candidateLimit
     && (scoredCandidates.length < maxHits || strongLexicalHits < maxHits)
   ) {
     const seedWeights = new Map<string, number>()
-    for (const [idx, item] of scoredCandidates.slice(0, 5).entries()) {
-      seedWeights.set(item.record.id, 1 / (idx + 1))
-    }
+    for (const [idx, item] of scoredCandidates.slice(0, 5).entries()) seedWeights.set(item.record.id, 1 / (idx + 1))
     const visibleSet = params.visibleIdSet ?? new Set<string>(effective.map(item => item.id))
     const pprScores = expandWithPpr(seedWeights, visibleSet)
     const existingIds = new Set<MemoryId>(scoredCandidates.map(c => c.record.id))
@@ -1042,42 +994,18 @@ export function renderRelevantContextDetailedFromHits(params: {
       const id = rawId as MemoryId
       if (existingIds.has(id)) continue
       const record = effectiveById.get(id)
-      if (record === undefined || !isEligibleRecord(record)) continue
+      const meta = record === undefined ? undefined : evaluateCandidate(record)
+      if (record === undefined || meta === undefined) continue
       existingIds.add(id)
-      scoredCandidates.push({
-        record,
-        score: Math.min(0.45, pprScore) * scoreMultiplierOf(record),
-      })
+      scoredCandidates.push({ record, score: Math.min(0.45, pprScore) * scoreFor(record, meta) })
       if (scoredCandidates.length >= candidateLimit) break
     }
   }
-  scoredCandidates.sort(
-    (a, b) => b.score - a.score
-      || b.record.createdAt.localeCompare(a.record.createdAt)
-      || a.record.id.localeCompare(b.record.id),
-  )
-  const picked = pickDiverseRecords(scoredCandidates, maxHits, tokenSetOf)
-  if (picked.length === 0) return { text: '', ids: [] }
-
-  const entries: ContextEntryItem[] = []
-  const includedIds: MemoryId[] = []
-  for (const row of picked) {
-    if (appendBoundedContextEntry(entries, row, budget, wrapRecalledContext, { includeProceduralHints: true })) {
-      includedIds.push(row.id)
-    }
-  }
-  return entries.length === 0
-    ? { text: '', ids: [] }
-    : { text: wrapRecalledContext(entries), ids: includedIds }
+  sortScoredCandidates(scoredCandidates)
+  return packDiverseRecalledEntries(scoredCandidates, maxHits, budget, tokenSetOf)
 }
 
-
-/**
- * 对异步混合召回结果执行窗口去重、保持率与效用重排、多样性筛选及字节预算打包，
- * 同时返回实际纳入渲染结果的记忆 ID 列表。
- * @param params - 混合召回候选记录、偏好、排除集与预算配置。
- * @returns 包含 `<recalled_memory>` 文本块及纳入 ID 列表的结构化结果。
- */
+/** 对异步混合召回结果执行窗口去重、保持率与效用重排、多样性筛选及字节预算打包。 */
 export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly records: readonly MemoryRecord[]
   readonly preferences: readonly MemoryPreference[]
@@ -1098,106 +1026,37 @@ export function rankAndFormatAsyncRecalledContextDetailed(params: {
   readonly queryEntities?: ReadonlySet<string> | undefined
 }): RecalledContextResult {
   const {
-    records,
-    preferences,
-    sessionId,
-    visible,
-    coreIds,
-    excludeTexts,
-    utilityMultiplierOf,
-    utilityScoreOf,
-    relativeNoiseRatio = 0.2,
-    maxHits,
-    budget,
-    now = Date.now(),
-    isCodeDrifted,
-    activeSlotProfile,
-    turnCompartment,
-    query = '',
-    queryEntities,
+    records, preferences, sessionId, visible, coreIds, excludeTexts, utilityMultiplierOf, utilityScoreOf,
+    relativeNoiseRatio = 0.2, maxHits, budget, now = Date.now(), isCodeDrifted, activeSlotProfile,
+    turnCompartment, query = '', queryEntities,
   } = params
-  const resolvedQueryEntities = queryEntities ?? (
-    turnCompartment !== undefined && query.trim().length > 0
-      ? new Set(extractEntityKeys({ text: query }))
-      : new Set<string>()
-  )
-  const prefMap = new Map(preferences.map(item => [item.factId, item]))
+  const evaluateCandidate = createPassiveRecallEvaluator({
+    sessionId, visible, preferences: new Map(preferences.map(item => [item.factId, item])),
+    excludeIds: coreIds, excludeTexts, utilityScoreOf, now, isCodeDrifted, activeSlotProfile,
+    turnCompartment, query, queryEntities,
+  })
   const scoredCandidates: ScoredMemoryRecord[] = []
   let rank = 0
   for (const record of records) {
-    if (coreIds.has(record.id)) continue
-    if (record.mastery === 'mastered' || record.mastery === 'resolved') continue
-    if (excludeTexts !== undefined && excludeTexts.has(record.text.trim())) continue
-    if (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= now) continue
-    if (!isRecordValidAtTime(record, now)) continue
-    if (isCodeDrifted?.(record) === true) continue
-    if (activeSlotProfile !== undefined && evaluateSlotFirewall(record, activeSlotProfile).action === 'suppress') {
-      continue
-    }
-    const pinned = prefMap.get(record.factId)?.pinned === true
-    if (utilityScoreOf !== undefined && !pinned && utilityScoreOf(record.id) < AUTO_RECALL_CIRCUIT_BREAK_SCORE) {
-      continue
-    }
-    const inCurrentWindow = isSessionSource(record.source)
-      && record.source.sessionId === sessionId
-      && record.source.seqs.some(seq => visible.has(seq))
-    if (inCurrentWindow) continue
-    let compartmentMultiplier = 1
-    if (turnCompartment !== undefined) {
-      const comp = evaluateCompartmentForPassiveRecall({
-        compartment: turnCompartment,
-        record,
-        query,
-        queryEntities: resolvedQueryEntities,
-      })
-      if (!comp.eligible) continue
-      compartmentMultiplier = comp.multiplier
-    }
+    const meta = evaluateCandidate(record)
+    if (meta === undefined) continue
     scoredCandidates.push({
       record,
-      score:
-        (1 / (rank + 2))
-        * recallScopeMultiplier(record)
-        * computeEbbinghausScore(record, pinned, now)
-        * utilityMultiplierOf(record.id)
-        * compartmentMultiplier,
+      score: (1 / (rank + 2)) * recallScopeMultiplier(record) * computeEbbinghausScore(record, meta.pinned, now)
+        * utilityMultiplierOf(record.id) * meta.compartmentMultiplier,
     })
     rank += 1
   }
   if (scoredCandidates.length === 0) return { text: '', ids: [] }
-  scoredCandidates.sort(
-    (a, b) => b.score - a.score
-      || b.record.createdAt.localeCompare(a.record.createdAt)
-      || a.record.id.localeCompare(b.record.id),
-  )
-  // 对异步召回尾部低分噪声执行相对置信剪枝，避免与当前话题无关的长尾旧记忆污染回合上下文。
+  sortScoredCandidates(scoredCandidates)
   const topScore = scoredCandidates[0]?.score ?? 0
-  const boundedNoiseRatio = Number.isFinite(relativeNoiseRatio)
-    ? Math.max(0.12, Math.min(0.45, relativeNoiseRatio))
-    : 0.2
+  const boundedNoiseRatio = Number.isFinite(relativeNoiseRatio) ? Math.max(0.12, Math.min(0.45, relativeNoiseRatio)) : 0.2
   const noiseCutoff = Math.max(0.02, topScore * boundedNoiseRatio)
-  const qualityCandidates = topScore > 0
-    ? scoredCandidates.filter((item, idx) => idx === 0 || item.score >= noiseCutoff)
-    : scoredCandidates
-  const picked = pickDiverseRecords(qualityCandidates, maxHits)
-  const entries: ContextEntryItem[] = []
-  const includedIds: MemoryId[] = []
-  for (const row of picked) {
-    if (appendBoundedContextEntry(entries, row, budget, wrapRecalledContext, { includeProceduralHints: true })) {
-      includedIds.push(row.id)
-    }
-  }
-  return entries.length === 0
-    ? { text: '', ids: [] }
-    : { text: wrapRecalledContext(entries), ids: includedIds }
+  const qualityCandidates = topScore > 0 ? scoredCandidates.filter((item, idx) => idx === 0 || item.score >= noiseCutoff) : scoredCandidates
+  return packDiverseRecalledEntries(qualityCandidates, maxHits, budget)
 }
 
-
-/**
- * 按总字节预算组合单轮 `<recent_memory>`、`<core_memory>` 与 `<recalled_memory>` 三段上下文。
- * @param params - 总预算、查询文本及三段渲染回调。
- * @returns 合并后的单轮上下文块；无内容时返回空字符串。
- */
+/** 按总字节预算组合单轮 `<recent_memory>`、`<core_memory>` 与 `<recalled_memory>` 三段上下文。 */
 export function renderTurnContextWithBudget(params: {
   readonly query: string
   readonly maxBytes: number
@@ -1212,36 +1071,21 @@ export function renderTurnContextWithBudget(params: {
   if (!hasQuery || maxBytes < 512) {
     const stable = renderStable(maxBytes)
     const remAfterCore = maxBytes - Buffer.byteLength(stable.text, 'utf8') - (stable.text.length > 0 ? 1 : 0)
-    const recalled = hasQuery && remAfterCore > 0
-      ? renderRelevant(stable.coreIds, remAfterCore, 3)
-      : ''
+    const recalled = hasQuery && remAfterCore > 0 ? renderRelevant(stable.coreIds, remAfterCore, 3) : ''
     return [stable.text, recalled].filter(Boolean).join('\n')
   }
-
-  // 有用户检索意图的回合为 <core_memory> 与 <recalled_memory> 预留保底空间，防止 <recent_memory> 饿死召回段。
   const reservedForRecalled = Math.min(1024, Math.floor(maxBytes * 0.25))
   const reservedForCore = Math.min(1536, Math.floor(maxBytes * 0.35))
-  const recentSoftCap = Math.max(0, maxBytes - reservedForCore - reservedForRecalled - 2)
-  const recent = renderRecent(recentSoftCap)
+  const recent = renderRecent(Math.max(0, maxBytes - reservedForCore - reservedForRecalled - 2))
   const remAfterRecent = maxBytes - Buffer.byteLength(recent, 'utf8') - (recent.length > 0 ? 1 : 0)
-  const coreBudget = Math.max(0, remAfterRecent - reservedForRecalled - 1)
-  const core = renderCore(coreBudget)
+  const core = renderCore(Math.max(0, remAfterRecent - reservedForRecalled - 1))
   const prefix = [recent, core.text].filter(Boolean).join('\n')
   const remForRecalled = maxBytes - Buffer.byteLength(prefix, 'utf8') - (prefix.length > 0 ? 1 : 0)
-  const recalled = remForRecalled > 0
-    ? renderRelevant(core.ids, remForRecalled, 3)
-    : ''
-  if (recalled.length === 0) {
-    return renderStable(maxBytes).text
-  }
-  return [recent, core.text, recalled].filter(Boolean).join('\n')
+  const recalled = remForRecalled > 0 ? renderRelevant(core.ids, remForRecalled, 3) : ''
+  return recalled.length === 0 ? renderStable(maxBytes).text : [recent, core.text, recalled].filter(Boolean).join('\n')
 }
 
-/**
- * 仅从已核准全局记忆及未巩固安全线索提取供桌宠使用的脱敏短摘，并计算最早失效时间戳。
- * @param params - 全局活跃记忆、文档快照、排序偏好、未巩固线索、当前时刻与可选窗口配置。
- * @returns 脱敏短摘列表与最早过期/出窗时间戳（无界时为 `Number.POSITIVE_INFINITY`）。
- */
+/** 仅从已核准全局记忆及未巩固安全线索提取供桌宠使用的脱敏短摘，并计算最早失效时间戳。 */
 export function buildPetDigestSnapshot(params: {
   readonly approvedRecords: readonly MemoryRecord[]
   readonly memories: MemoryDocument
@@ -1249,45 +1093,30 @@ export function buildPetDigestSnapshot(params: {
   readonly unconsolidatedCues?: readonly MemoryCue[] | undefined
   readonly now?: number | undefined
   readonly options?: MemoryPetDigestOptions | undefined
-}): {
-  readonly items: readonly MemoryPetDigestItem[]
-  readonly nextStaleAt: number
-} {
+}): { readonly items: readonly MemoryPetDigestItem[]; readonly nextStaleAt: number } {
   const { approvedRecords, memories, preferences, unconsolidatedCues, now = Date.now(), options } = params
   const safeNow = Number.isFinite(now) ? now : Date.now()
   const rawMax = options?.maxItems
-  const maxItems = rawMax !== undefined && Number.isFinite(rawMax)
-    ? Math.min(12, Math.max(1, Math.trunc(rawMax)))
-    : 3
+  const maxItems = rawMax !== undefined && Number.isFinite(rawMax) ? Math.min(12, Math.max(1, Math.trunc(rawMax))) : 3
   const rawWindow = options?.windowDays
-  const windowDays = rawWindow !== undefined && Number.isFinite(rawWindow)
-    ? Math.min(30, Math.max(1, Math.trunc(rawWindow)))
-    : 7
+  const windowDays = rawWindow !== undefined && Number.isFinite(rawWindow) ? Math.min(30, Math.max(1, Math.trunc(rawWindow))) : 7
   const windowMs = windowDays * 86_400_000
   let nextStaleAt = Number.POSITIVE_INFINITY
   const trackStaleAt = (candidateAt: number) => {
-    if (Number.isFinite(candidateAt) && candidateAt > safeNow && candidateAt < nextStaleAt) {
-      nextStaleAt = candidateAt
-    }
+    if (Number.isFinite(candidateAt) && candidateAt > safeNow && candidateAt < nextStaleAt) nextStaleAt = candidateAt
   }
   const prefs = new Map(preferences.map(item => [item.factId, item]))
   const isSafeText = (text: string, detail = ''): boolean => {
     if (needsSensitiveConfirmation(text, detail)) return false
     try {
-      refuseSecrets(text)
-      if (detail.length > 0) refuseSecrets(detail)
-      return true
-    } catch (blocked) {
-      // 桌宠摘要严禁透出任何疑似凭据或敏感个人隐私。
-      void blocked
-      return false
-    }
+      refuseSecrets(text); if (detail.length > 0) refuseSecrets(detail); return true
+    } catch { return false }
   }
+  const cleanDigestText = (raw: string) => raw.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
 
   const candidates: { item: MemoryPetDigestItem; score: number }[] = []
   for (const row of approvedRecords) {
-    if (row.scope.kind !== 'global') continue
-    if (row.category === 'ai_background' || row.source.nature === 'fictional') continue
+    if (row.scope.kind !== 'global' || row.category === 'ai_background' || row.source.nature === 'fictional') continue
     if (row.domain === 'project' || row.domain === 'study' || row.kind === 'feedback') continue
     if (row.mastery === 'mastered' || row.mastery === 'resolved') continue
     if (row.expiresAt !== undefined) {
@@ -1300,23 +1129,14 @@ export function buildPetDigestSnapshot(params: {
     if (!Number.isFinite(anchorMs) || safeNow - anchorMs > windowMs) continue
     trackStaleAt(anchorMs + windowMs + 1)
     if (!isSafeText(row.text, row.source.detail)) continue
-    const clean = row.text.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
+    const clean = cleanDigestText(row.text)
     if (clean.length < 2) continue
     const kind: MemoryPetDigestItem['kind'] = /约定|答应|下次|明天|周末|待续|一起|\b(?:promise|next time|tomorrow|weekend|continue)\b/iu.test(clean)
       ? 'promise'
-      : row.category === 'shared_experience' || /探索|研究|排查|重构|架构|实验|学习/u.test(clean)
-        ? 'topic'
-        : 'habit'
+      : row.category === 'shared_experience' || /探索|研究|排查|重构|架构|实验|学习/u.test(clean) ? 'topic' : 'habit'
     const pinned = prefs.get(row.factId)?.pinned === true
     candidates.push({
-      item: {
-        id: row.id,
-        kind,
-        category: row.category,
-        text: clean,
-        summary: clean,
-        updatedAt: anchorStr,
-      },
+      item: { id: row.id, kind, category: row.category, text: clean, summary: clean, updatedAt: anchorStr },
       score: computeEbbinghausScore(row, pinned, safeNow) * (kind === 'promise' ? 1.25 : kind === 'topic' ? 1.15 : 1),
     })
   }
@@ -1333,19 +1153,14 @@ export function buildPetDigestSnapshot(params: {
       if (/仅本会话/u.test(cue.snippet)) continue
       if (cue.kind !== 'promise' && defaultScope(cue.snippet, { sessionId: cue.sessionId }).kind !== 'global') continue
       if (!isSafeText(cue.snippet)) continue
-      if (blockedRecords.some(row => copies(cue.snippet, row.text))) continue
-      if (pendingDrafts.some(draft => copies(cue.snippet, draft.text))) continue
-      const clean = cue.snippet.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
-      if (clean.length < 2) continue
-      if (candidates.some(existing => normalized(existing.item.text) === normalized(clean))) continue
+      if (blockedRecords.some(row => copies(cue.snippet, row.text))
+        || pendingDrafts.some(draft => copies(cue.snippet, draft.text))) continue
+      const clean = cleanDigestText(cue.snippet)
+      if (clean.length < 2 || candidates.some(existing => normalized(existing.item.text) === normalized(clean))) continue
       candidates.push({
         item: {
-          id: `cue:${cue.id}`,
-          kind: cue.kind === 'promise' ? 'promise' : 'topic',
-          category: 'cue',
-          text: clean,
-          summary: clean,
-          updatedAt: cue.at,
+          id: `cue:${cue.id}`, kind: cue.kind === 'promise' ? 'promise' : 'topic',
+          category: 'cue', text: clean, summary: clean, updatedAt: cue.at,
         },
         score: cue.salience,
       })

@@ -14,7 +14,7 @@ import { CompanionPage } from '../src/client/CompanionPage.tsx'
 import { CompanionPromises } from '../src/client/CompanionPromises.tsx'
 import { MemoryToolChip, type MemoryToolChipProps } from '../src/client/MemoryToolChip.tsx'
 import { inject as mountInject, mountMemoryUi } from '../src/client/mount.ts'
-import { createPanicController, PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT, PanicSwitch } from '../src/client/PanicSwitch.tsx'
+import { createPanicController, PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT } from '../src/client/PanicSwitch.tsx'
 import { NS, zh } from '../src/client/locales.ts'
 import { lifestyleFixture } from './lifestyle-fixture.ts'
 
@@ -86,8 +86,7 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
     expect(requestReview).toHaveBeenCalledWith('r-new', expect.any(AbortSignal))
   })
 
-  it('fans out global panic silence, hides pet transiently, shows 1.5s toast, and unmutes without reopening mic or observation', async () => {
-    vi.useFakeTimers()
+  it('fans out global panic silence, hides pet transiently, and unmutes without reopening mic or observation', async () => {
     const setCompanionSilent = vi.fn(async () => {})
     const stopAllVoice = vi.fn(async () => {})
     const revokeAllObservation = vi.fn(async () => {})
@@ -99,25 +98,20 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
 
     try {
       const controller = createPanicController({ setCompanionSilent, stopAllVoice, revokeAllObservation })
-      render(<PanicSwitch wide t={t} controller={controller} />)
-      const btn = screen.getByRole('button', { name: zh.panicMute })
-      await act(async () => { fireEvent.click(btn) })
+      await controller.toggle(true)
 
       expect(setCompanionSilent).toHaveBeenCalledWith(true, expect.any(AbortSignal))
       expect(stopAllVoice).toHaveBeenCalledTimes(1)
       expect(revokeAllObservation).toHaveBeenCalledTimes(1)
       expect(petEvents).toEqual([true])
-      expect(screen.getByRole('button', { name: zh.panicMuted }).getAttribute('aria-pressed')).toBe('true')
-      expect(screen.getByRole('status').textContent).toBe(zh.panicToastOn)
+      expect(controller.getState()).toEqual({ muted: true, pending: false })
 
-      act(() => { vi.advanceTimersByTime(1500) })
-      expect(screen.queryByRole('status')).toBeNull()
-
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.panicMuted })) })
+      await controller.toggle(false)
       expect(setCompanionSilent).toHaveBeenLastCalledWith(false, expect.any(AbortSignal))
       expect(stopAllVoice).toHaveBeenCalledTimes(1)
       expect(revokeAllObservation).toHaveBeenCalledTimes(1)
       expect(petEvents).toEqual([true, false])
+      expect(controller.getState()).toEqual({ muted: false, pending: false })
       controller.dispose()
     } finally {
       window.removeEventListener(PANIC_HIDE_PET_EVENT, listener)
@@ -125,7 +119,6 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
   })
 
   it('reverts panic muted state, rolls back setCompanionSilent(false), and restores pet visibility when downstream revocation fails', async () => {
-    vi.useFakeTimers()
     let failRevoke = true
     const setCompanionSilent = vi.fn(async () => {})
     const petEvents: boolean[] = []
@@ -142,34 +135,23 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
           if (failRevoke) throw new Error('observation rpc failed')
         },
       })
-      render(<PanicSwitch wide t={t} controller={controller} />)
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.panicMute })) })
+      await controller.toggle(true)
       expect(setCompanionSilent).toHaveBeenNthCalledWith(1, true, expect.any(AbortSignal))
       expect(setCompanionSilent).toHaveBeenNthCalledWith(2, false, expect.any(AbortSignal))
       expect(petEvents).toEqual([true, false])
-      expect(screen.getByRole('button', { name: zh.panicMute }).getAttribute('aria-pressed')).toBe('false')
-      const alertEl = screen.getByRole('alert')
-      expect(alertEl.textContent).toContain(zh.panicToastPartialFailed)
-      expect(within(alertEl).getByRole('button', { name: zh.retry })).toBeTruthy()
-      expect(within(alertEl).getByRole('button', { name: zh.close })).toBeTruthy()
+      expect(controller.getState().muted).toBe(false)
 
-      // Alert stays persistent beyond 1500ms rather than auto-dismissing.
-      act(() => { vi.advanceTimersByTime(5000) })
-      expect(screen.getByRole('alert').textContent).toContain(zh.panicToastPartialFailed)
-
-      // Retry succeeds once downstream recovers.
       failRevoke = false
-      await act(async () => { fireEvent.click(within(alertEl).getByRole('button', { name: zh.retry })) })
-      expect(screen.queryByRole('alert')).toBeNull()
-      expect(screen.getByRole('status').textContent).toBe(zh.panicToastOn)
-      expect(screen.getByRole('button', { name: zh.panicMuted }).getAttribute('aria-pressed')).toBe('true')
+      await controller.toggle(true)
+      expect(controller.getState().muted).toBe(true)
+      expect(petEvents).toEqual([true, false, true])
       controller.dispose()
     } finally {
       window.removeEventListener(PANIC_HIDE_PET_EVENT, listener)
     }
   })
 
-  it('keeps muted=true truthfully when rollback setCompanionSilent(false) also fails, supports dismiss, and hydrates initialMuted/syncMuted', async () => {
+  it('keeps muted=true truthfully when rollback setCompanionSilent(false) also fails and hydrates initialMuted/syncMuted', async () => {
     const setCompanionSilent = vi.fn(async (silent: boolean) => {
       if (!silent) throw new Error('rollback failed')
     })
@@ -185,28 +167,20 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
         stopAllVoice: async () => {},
         revokeAllObservation: async () => { throw new Error('observation rpc failed') },
       })
-      const { unmount } = render(<PanicSwitch wide t={t} controller={controller} />)
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.panicMute })) })
+      await controller.toggle(true)
       expect(setCompanionSilent).toHaveBeenCalledTimes(2)
       expect(controller.getState().muted).toBe(true)
       expect(petEvents).toEqual([true])
-      expect(screen.getByRole('button', { name: zh.panicMuted }).getAttribute('aria-pressed')).toBe('true')
-      const alertEl = screen.getByRole('alert')
-      expect(alertEl.textContent).toContain(zh.panicToastPartialFailed)
-      fireEvent.click(within(alertEl).getByRole('button', { name: zh.close }))
-      expect(screen.queryByRole('alert')).toBeNull()
       controller.dispose()
-      unmount()
 
       petEvents.length = 0
       const hydrated = createPanicController({ initialMuted: true })
-      render(<PanicSwitch wide t={t} controller={hydrated} />)
-      expect(screen.getByRole('button', { name: zh.panicMuted }).getAttribute('aria-pressed')).toBe('true')
-      act(() => { hydrated.syncMuted(false, { syncPetHide: true }) })
-      expect(screen.getByRole('button', { name: zh.panicMute }).getAttribute('aria-pressed')).toBe('false')
+      expect(hydrated.getState().muted).toBe(true)
+      hydrated.syncMuted(false, { syncPetHide: true })
+      expect(hydrated.getState().muted).toBe(false)
       expect(petEvents).toEqual([false])
-      act(() => { hydrated.syncMuted(true, { syncPetHide: true }) })
-      expect(screen.getByRole('button', { name: zh.panicMuted }).getAttribute('aria-pressed')).toBe('true')
+      hydrated.syncMuted(true, { syncPetHide: true })
+      expect(hydrated.getState().muted).toBe(true)
       expect(petEvents).toEqual([false, true])
       hydrated.dispose()
     } finally {
@@ -512,7 +486,7 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
     expect(applyLife).toHaveBeenCalledWith({ kind: 'promise-status', id: view.life.promises[0]!.id, status: 'done' }, expect.any(AbortSignal))
   })
 
-  it('aborts in-flight rollback signal on re-toggle and syncs state via useSyncExternalStore without missing pre-effect updates', async () => {
+  it('aborts in-flight rollback signal on re-toggle and syncs state across subscribers', async () => {
     let rollbackSignal: AbortSignal | undefined
     let resolveRollback: (() => void) | undefined
     let failOnce = true
@@ -531,31 +505,25 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
         }
       },
     })
+    const seen: boolean[] = []
+    const unsub = controller.subscribe(() => { seen.push(controller.getState().muted) })
 
-    const view = render(<PanicSwitch wide t={t} controller={controller} />)
-    const muteBtn = screen.getByRole('button', { name: zh.panicMute })
-    await act(async () => {
-      fireEvent.click(muteBtn)
-      await Promise.resolve()
-    })
-    expect(rollbackSignal).toBeDefined()
+    const togglePromise = controller.toggle(true)
+    await vi.waitFor(() => { expect(rollbackSignal).toBeDefined() })
     expect(rollbackSignal?.aborted).toBe(false)
 
     // Re-trigger toggle(true) while rollback is still in flight -> aborts old rollback and keeps muted=true
-    await act(async () => {
-      await controller.toggle(true)
-    })
+    await controller.toggle(true)
     expect(rollbackSignal?.aborted).toBe(true)
-    await act(async () => {
-      resolveRollback?.()
-      await Promise.resolve()
-    })
+    resolveRollback?.()
+    await togglePromise
+    await Promise.resolve()
     expect(controller.getState().muted).toBe(true)
-    expect(screen.getByRole('button', { name: zh.panicMuted }).getAttribute('aria-pressed')).toBe('true')
+    expect(seen.at(-1)).toBe(true)
 
-    act(() => { controller.syncMuted(false) })
-    expect(screen.getByRole('button', { name: zh.panicMute }).getAttribute('aria-pressed')).toBe('false')
-    view.unmount()
+    controller.syncMuted(false)
+    expect(controller.getState().muted).toBe(false)
+    unsub()
     controller.dispose()
   })
 })

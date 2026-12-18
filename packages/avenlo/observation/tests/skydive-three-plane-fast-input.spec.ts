@@ -1,0 +1,850 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { AttachmentId } from '@deepseek-ai/dsh-attachment'
+import { createUserMessage, LlmAdapter, ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { ExtendedObservationBackend } from '../src/backend.ts'
+import { ObservationCaptureStore } from '../src/capture-store.ts'
+import { normalizeObservationTarget, ObservationConsentManager } from '../src/consent.ts'
+import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
+import * as observation from '../src/index.ts'
+import { resolveSecurityWindowIdentity } from '../src/skydive-security.ts'
+import {
+  SkydiveCapabilityService,
+  type ActiveTakeoverLeaseSnapshot,
+  type PreparedControlCapability,
+} from '../src/skydive-capability.ts'
+import {
+  FAST_PATH_HARD_DEADLINE_MS,
+  FastInputDispatcher,
+  type ActionEnvelope,
+  type FastInputAckEvent,
+} from '../src/skydive-fast-input.ts'
+import {
+  SkydiveInputVerificationService,
+  type SkydiveVerificationOutcome,
+} from '../src/skydive-input-verify.ts'
+import { tryExecuteSkydiveFastToolAction } from '../src/skydive-three-plane.ts'
+import { ObservationStateRegistry } from '../src/state.ts'
+import { ObservationGuardStore } from '../src/tools-verify.ts'
+import type {
+  ObservationAtomicAction,
+  ObservationBackend,
+  ObservationControlReceipt,
+  ObservedWindow,
+  RoiGrayscaleSample,
+} from '../src/types.ts'
+
+const TINY_PNG_A = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73, 0x01,
+])
+const TINY_PNG_B = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73, 0x02,
+])
+
+function percentile(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return 0
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+  return sorted[idx] ?? 0
+}
+
+function summarizeMs(samples: readonly number[]) {
+  const sorted = [...samples].sort((a, b) => a - b)
+  const round = (v: number) => Number(v.toFixed(3))
+  return {
+    count: sorted.length,
+    min: round(sorted[0] ?? 0),
+    p50: round(percentile(sorted, 50)),
+    p95: round(percentile(sorted, 95)),
+    p99: round(percentile(sorted, 99)),
+    max: round(sorted[sorted.length - 1] ?? 0),
+  }
+}
+
+interface ThreePlaneHarness {
+  readonly ctx: Context
+  readonly sessionId: SessionId
+  readonly consent: ObservationConsentManager
+  readonly states: ObservationStateRegistry
+  readonly captureStore: ObservationCaptureStore
+  readonly guardStore: ObservationGuardStore
+  readonly redirector: InFlightControlRedirector
+  readonly capabilities: SkydiveCapabilityService
+  readonly verification: SkydiveInputVerificationService
+  readonly fastInput: FastInputDispatcher
+  readonly ackEvents: FastInputAckEvent[]
+  readonly coDriveEvents: Array<Record<string, unknown>>
+  readonly executeSpy: ReturnType<typeof vi.fn>
+  readonly setClock: (nowMs: number) => void
+  readonly setLease: (next: ActiveTakeoverLeaseSnapshot) => void
+  readonly setHeld: (held: boolean) => void
+  readonly setUnavailable: (unavail: boolean) => void
+  readonly setFocusedPassword: (pwd: boolean) => void
+  readonly setForegroundWindow: (win: ObservedWindow) => void
+  readonly setExecuteImpl: (
+    fn: (action: ObservationAtomicAction, opts: unknown, signal?: AbortSignal) => Promise<ObservationControlReceipt>,
+  ) => void
+  readonly setRoiImpl: (fn: () => Promise<RoiGrayscaleSample | null>) => void
+  readonly grantControl: (targetLabel?: string) => Promise<void>
+  readonly armCapability: (targetLabel?: string) => Promise<PreparedControlCapability>
+  readonly makeEnvelope: (
+    cap: PreparedControlCapability,
+    action: ObservationAtomicAction,
+    overrides?: Partial<ActionEnvelope>,
+  ) => ActionEnvelope
+  readonly dispose: () => Promise<void>
+}
+
+function createThreePlaneHarness(options: {
+  readonly targetLabel?: string
+  readonly initialWindow?: ObservedWindow
+  readonly ttlMs?: number
+  readonly useRealClock?: boolean
+} = {}): ThreePlaneHarness {
+  const ctx = new Context()
+  const sessionId = SessionId('avenlo-skydive-three-plane')
+  const targetLabel = options.targetLabel ?? 'notepad'
+  const initialWindow: ObservedWindow = options.initialWindow ?? {
+    id: 4040,
+    processName: 'notepad.exe',
+    title: 'Notes',
+    windowId: '7788',
+    exePath: 'C:\\Windows\\notepad.exe',
+    isForeground: true,
+  }
+
+  let virtualNow = 100_000
+  const nowFn = options.useRealClock ? () => Date.now() : () => virtualNow
+  const perfNowFn = options.useRealClock ? () => performance.now() : () => virtualNow
+
+  let lease: ActiveTakeoverLeaseSnapshot = {
+    leaseId: 'lease-armed-1',
+    armed: true,
+    required: true,
+    listenersConnected: true,
+  }
+  let held = false
+  let unavailable = false
+  let focusedPassword = false
+  let currentWindow = initialWindow
+  let reqSeq = 0
+
+  const fakeAgent = {
+    id: sessionId,
+    session: { id: sessionId, status: 'running', isSubagent: false },
+    ctx,
+  } as unknown as Agent
+  ctx.provide('agents', {
+    get: (id: SessionId) => (id === sessionId ? fakeAgent : undefined),
+    roots: () => [fakeAgent],
+  } as never)
+  ctx.provide('avenloSkydiveTurns', new Set<SessionId>([sessionId]) as never)
+
+  const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
+  const states = new ObservationStateRegistry(ctx)
+  const captureStore = new ObservationCaptureStore()
+  const guardStore = new ObservationGuardStore(nowFn)
+  const redirector = new InFlightControlRedirector()
+
+  let executeImpl: (
+    action: ObservationAtomicAction,
+    opts: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ObservationControlReceipt> = async action => ({
+    performed: action.kind,
+    coordinateSpace: 'screen',
+    deliveryMode: 'foreground',
+    ...(action.kind === 'press_key' || action.kind === 'hotkey' || action.kind === 'type_text'
+      ? { fastKeyboard: true }
+      : { fastMouse: true, observedCursorX: 'x' in action ? action.x : 120, observedCursorY: 'y' in action ? action.y : 140 }),
+  })
+
+  let roiImpl: () => Promise<RoiGrayscaleSample | null> = async () => ({
+    roiBounds: { left: 100, top: 100, width: 8, height: 8 },
+    luma: new Uint8Array(64).fill(200),
+    captureMs: 1,
+    fallbackUsed: false,
+  })
+
+  const executeSpy = vi.fn(
+    async (action: ObservationAtomicAction, opts: unknown, signal?: AbortSignal) => executeImpl(action, opts, signal),
+  )
+  const performExtendedAction = Object.assign(executeSpy, { verifiedPointer: true as const })
+
+  const nextScreenshotBytes = TINY_PNG_B
+  let savedSeq = 0
+  ctx.provide('attachments', {
+    saveImage: async (input: { data: Uint8Array; mediaType: 'image/png' | 'image/jpeg'; name?: string }) => ({
+      attachmentId: AttachmentId(`att-3p-${String(++savedSeq)}`),
+      mediaType: input.mediaType,
+      bytes: input.data.byteLength,
+      width: 1280,
+      height: 720,
+      ...(input.name ? { name: input.name } : {}),
+    }),
+    encodePreviewJpeg: async (data: Uint8Array) => data,
+  } as never)
+
+  const backend: ObservationBackend & Partial<ExtendedObservationBackend> = {
+    listWindows: async () => [currentWindow],
+    inspectScreen: async req => ({
+      target: req.target ?? targetLabel,
+      windows: [currentWindow],
+      activeWindow: currentWindow,
+      screenshotPng: nextScreenshotBytes,
+      screenshotWidth: 1280,
+      screenshotHeight: 720,
+      captureGeometry: {
+        outputWidth: 1280,
+        outputHeight: 720,
+        captureLeft: 0,
+        captureTop: 0,
+        cropWidth: 1280,
+        cropHeight: 720,
+        pid: currentWindow.id,
+        hwnd: Number(currentWindow.windowId ?? 7788),
+        capturedAt: new Date(nowFn()).toISOString(),
+      },
+    }),
+    performAction: async action => ({ performed: action.kind }),
+    performExtendedAction: performExtendedAction as never,
+    probeFocusedElement: async () => ({
+      activeWindow: `[${currentWindow.processName}] ${currentWindow.title}`,
+      focusedElement: focusedPassword ? 'PasswordEdit' : 'Document',
+      ...(focusedPassword ? { isPassword: true } : {}),
+    }),
+    sampleRoiGrayscale: async () => roiImpl(),
+  }
+
+  const abortCtrl = new AbortController()
+  const ackEvents: FastInputAckEvent[] = []
+  const coDriveEvents: Array<Record<string, unknown>> = []
+
+  const capabilities = new SkydiveCapabilityService({
+    consent,
+    states,
+    getCaptureStore: () => captureStore,
+    getGuardStore: () => guardStore,
+    resolveBackend: () => backend,
+    getTakeoverLease: () => lease,
+    isHeld: () => held,
+    isUnavailable: () => unavailable,
+    signal: abortCtrl.signal,
+    ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
+    now: nowFn,
+  })
+
+  const verification = new SkydiveInputVerificationService({
+    ctx,
+    resolveBackend: () => backend,
+    getCaptureStore: () => captureStore,
+    getGuardStore: () => guardStore,
+    states,
+    onSceneChanged: (sid) => {
+      capabilities.invalidate(sid)
+    },
+    now: perfNowFn,
+  })
+
+  const fastInput = new FastInputDispatcher({
+    capabilities,
+    verification,
+    consent,
+    getCaptureStore: () => captureStore,
+    getGuardStore: () => guardStore,
+    resolveBackend: () => backend,
+    redirector,
+    isHeld: () => held,
+    isUnavailable: () => unavailable,
+    publishCoDrive: (ev) => { coDriveEvents.push(ev as unknown as Record<string, unknown>) },
+    onInputAck: (ev) => { ackEvents.push(ev) },
+    platform: 'win32',
+    now: perfNowFn,
+    wallClockNow: nowFn,
+  })
+
+  const grantControl = async (label = targetLabel): Promise<void> => {
+    consent.clearSkydiveAutoSuppression(sessionId)
+    await consent.authorize(fakeAgent, 'observe', label, abortCtrl.signal)
+    await consent.authorize(fakeAgent, 'control', label, abortCtrl.signal)
+  }
+
+  const armCapability = async (label = targetLabel): Promise<PreparedControlCapability> => {
+    await grantControl(label)
+    captureStore.mergeLastWindows(sessionId, [currentWindow], currentWindow)
+    const targetKey = normalizeObservationTarget(label).key
+    const winIdentity = resolveSecurityWindowIdentity({
+      captureStore,
+      sessionId,
+      targetKey,
+      targetLabel: label,
+      observedWindow: currentWindow,
+    })
+    guardStore.markSecurityUiScanned(sessionId, targetKey, winIdentity)
+    const prepared = capabilities.prepare(sessionId, { targetLabel: label })
+    if (prepared === undefined) throw new Error('expected capability to arm')
+    return prepared
+  }
+
+  const makeEnvelope = (
+    cap: PreparedControlCapability,
+    action: ObservationAtomicAction,
+    overrides: Partial<ActionEnvelope> = {},
+  ): ActionEnvelope => ({
+    requestId: `req-${String(++reqSeq)}`,
+    sessionId,
+    leaseId: cap.leaseId,
+    targetLabel: cap.targetLabel,
+    targetIdentity: cap.target,
+    perceptionGeneration: cap.perceptionGeneration,
+    securityGeneration: cap.securityGeneration,
+    action,
+    riskTier: 'R1',
+    deadlineAt: perfNowFn() + FAST_PATH_HARD_DEADLINE_MS,
+    source: 'voice-reflex',
+    requiresVerification: false,
+    mouseSpeed: 'instant',
+    ...overrides,
+  })
+
+  return {
+    ctx,
+    sessionId,
+    consent,
+    states,
+    captureStore,
+    guardStore,
+    redirector,
+    capabilities,
+    verification,
+    fastInput,
+    ackEvents,
+    coDriveEvents,
+    executeSpy,
+    setClock: (ms) => { virtualNow = ms },
+    setLease: (next) => { lease = next },
+    setHeld: (next) => { held = next },
+    setUnavailable: (next) => { unavailable = next },
+    setFocusedPassword: (pwd) => { focusedPassword = pwd },
+    setForegroundWindow: (win) => {
+      currentWindow = win
+      captureStore.mergeLastWindows(sessionId, [win], win)
+    },
+    setExecuteImpl: (fn) => { executeImpl = fn },
+    setRoiImpl: (fn) => { roiImpl = fn },
+    grantControl,
+    armCapability,
+    makeEnvelope,
+    dispose: async () => {
+      abortCtrl.abort()
+      fastInput.dispose()
+      verification.dispose()
+      capabilities.dispose()
+      consent.dispose()
+      await states.dispose()
+      await ctx.fiber.dispose()
+    },
+  }
+}
+
+describe('Skydive 3-plane < 100 ms fast input architecture', () => {
+  const tempDirs: string[] = []
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()
+      if (dir) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('meets < 100 ms hot-path SLA across 1,050 samples (click, press_key, scroll) with zero OCR/UIA/IPC/LLM waits', async () => {
+    const h = createThreePlaneHarness({ useRealClock: true, ttlMs: 60_000 })
+    try {
+      const toNativeAll: number[] = []
+      const toAckAll: number[] = []
+      const perKind: Record<'click' | 'press_key' | 'scroll', number[]> = { click: [], press_key: [], scroll: [] }
+
+      let cap = await h.armCapability('notepad')
+      const kinds: readonly ('click' | 'press_key' | 'scroll')[] = ['click', 'press_key', 'scroll']
+
+      for (let i = 0; i < 1050; i += 1) {
+        const kind = kinds[i % 3]!
+        const action: ObservationAtomicAction = kind === 'click'
+          ? { kind: 'click', target: 'notepad', x: 220 + (i % 40), y: 180 + (i % 30), button: 'left' }
+          : kind === 'press_key'
+            ? { kind: 'press_key', target: 'notepad', key: 'ArrowRight' }
+            : { kind: 'scroll', target: 'notepad', deltaY: -3 }
+
+        const env = h.makeEnvelope(cap, action, {
+          source: kind === 'press_key' ? 'voice-reflex' : kind === 'click' ? 'omni' : 'model-tool',
+          requiresVerification: false,
+        })
+        const res = await h.fastInput.dispatchFast(env, cap, { requireSecurityCoverage: true })
+        expect(res.status).toBe('input_ack')
+        if (res.status !== 'input_ack') continue
+        expect(res.verified).toBe(false)
+        expect(res.timings.native_dispatch_start_at).toBeDefined()
+        expect(res.timings.native_input_ack_at).toBeDefined()
+
+        const toNative = (res.timings.native_dispatch_start_at ?? 0) - res.timings.fast_dispatch_received_at
+        const toAck = (res.timings.native_input_ack_at ?? 0) - res.timings.fast_dispatch_received_at
+        expect(toNative).toBeGreaterThanOrEqual(0)
+        expect(toAck).toBeGreaterThanOrEqual(toNative)
+        toNativeAll.push(toNative)
+        toAckAll.push(toAck)
+        perKind[kind].push(toAck)
+
+        // Mutating click invalidates capability by design; Control Plane re-arms off the hot path.
+        if (kind === 'click') {
+          cap = await h.armCapability('notepad')
+        }
+      }
+
+      const nativeStats = summarizeMs(toNativeAll)
+      const ackStats = summarizeMs(toAckAll)
+      const byKindStats = {
+        click: summarizeMs(perKind.click),
+        press_key: summarizeMs(perKind.press_key),
+        scroll: summarizeMs(perKind.scroll),
+      }
+      console.log(JSON.stringify({
+        benchmark: 'skydive-three-plane-fast-input',
+        samples: 1050,
+        dispatchToNativeMs: nativeStats,
+        dispatchToAckMs: ackStats,
+        byKindDispatchToAckMs: byKindStats,
+      }))
+
+      expect(h.executeSpy).toHaveBeenCalledTimes(1050)
+      expect(h.ackEvents).toHaveLength(1050)
+      expect(nativeStats.p95).toBeLessThanOrEqual(10)
+      expect(ackStats.p50).toBeLessThanOrEqual(20)
+      expect(ackStats.p95).toBeLessThanOrEqual(50)
+      expect(ackStats.max).toBeLessThanOrEqual(100)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('enforces all 14 mandatory failure paths: stale/revoked/mismatched/R2/password/abort/no-retry/concurrency', async () => {
+    const h = createThreePlaneHarness({ ttlMs: 4_000 })
+    try {
+      const click: ObservationAtomicAction = { kind: 'click', target: 'notepad', x: 200, y: 200, button: 'left' }
+
+      // 1 & 10. Expired capability returns fast_path_unavailable immediately without waiting or remediating.
+      const cap1 = await h.armCapability()
+      h.setClock(105_000)
+      const t0 = performance.now()
+      const expired = await h.fastInput.dispatchFast(h.makeEnvelope(cap1, click), cap1)
+      expect(performance.now() - t0).toBeLessThan(20)
+      expect(expired.status).toBe('fast_path_unavailable')
+      if (expired.status === 'fast_path_unavailable') expect(expired.reason).toBe('capability_expired')
+      expect(h.executeSpy).toHaveBeenCalledTimes(0)
+
+      // 2. Lease not armed.
+      h.setClock(100_000)
+      const cap2 = await h.armCapability()
+      h.setLease({ leaseId: 'lease-armed-1', armed: false, required: true, listenersConnected: true })
+      const notArmed = await h.fastInput.dispatchFast(h.makeEnvelope(cap2, click), cap2)
+      expect(notArmed).toMatchObject({ status: 'fast_path_unavailable', reason: 'lease_not_armed' })
+
+      // 3. Lease revoked.
+      h.setLease({ armed: false, required: true, listenersConnected: true })
+      const revoked = await h.fastInput.dispatchFast(h.makeEnvelope(cap2, click), cap2)
+      expect(revoked).toMatchObject({ status: 'fast_path_unavailable', reason: 'lease_revoked' })
+      h.setLease({ leaseId: 'lease-armed-1', armed: true, required: true, listenersConnected: true })
+
+      // 4. controlGeneration changed.
+      const cap4 = await h.armCapability()
+      h.consent.revokeControlSession(h.sessionId)
+      await h.grantControl('notepad')
+      const ctrlGen = await h.fastInput.dispatchFast(h.makeEnvelope(cap4, click), cap4)
+      expect(ctrlGen).toMatchObject({ status: 'fast_path_unavailable', reason: 'control_generation_changed' })
+
+      // 5. sessionGeneration changed.
+      const cap5 = await h.armCapability()
+      h.states.clear(h.sessionId)
+      const sessGen = await h.fastInput.dispatchFast(h.makeEnvelope(cap5, click), cap5)
+      expect(sessGen).toMatchObject({ status: 'fast_path_unavailable', reason: 'session_generation_changed' })
+
+      // 6. HWND / PID changed.
+      const cap6 = await h.armCapability()
+      h.setForegroundWindow({
+        id: 9999,
+        processName: 'notepad.exe',
+        title: 'Other Window',
+        windowId: '99999',
+        exePath: 'C:\\Windows\\notepad.exe',
+        isForeground: true,
+      })
+      const targetChanged = await h.fastInput.dispatchFast(h.makeEnvelope(cap6, click), cap6)
+      expect(targetChanged).toMatchObject({ status: 'fast_path_unavailable', reason: 'stale_target' })
+
+      // 7. exePath mismatch (same HWND/PID reused or spoofed binary).
+      h.setForegroundWindow({
+        id: 4040,
+        processName: 'notepad.exe',
+        title: 'Notes',
+        windowId: '7788',
+        exePath: 'C:\\Windows\\notepad.exe',
+        isForeground: true,
+      })
+      const cap7 = await h.armCapability()
+      h.setForegroundWindow({
+        id: 4040,
+        processName: 'notepad.exe',
+        title: 'Notes',
+        windowId: '7788',
+        exePath: 'C:\\Temp\\impostor.exe',
+        isForeground: true,
+      })
+      const exeMismatch = await h.fastInput.dispatchFast(h.makeEnvelope(cap7, click), cap7)
+      expect(exeMismatch).toMatchObject({ status: 'fast_path_unavailable', reason: 'exe_mismatch' })
+
+      // Restore valid window.
+      h.setForegroundWindow({
+        id: 4040,
+        processName: 'notepad.exe',
+        title: 'Notes',
+        windowId: '7788',
+        exePath: 'C:\\Windows\\notepad.exe',
+        isForeground: true,
+      })
+
+      // 8. User takeover / hold before action.
+      const cap8 = await h.armCapability()
+      h.setHeld(true)
+      const heldRes = await h.fastInput.dispatchFast(h.makeEnvelope(cap8, click), cap8)
+      expect(heldRes).toMatchObject({ status: 'fast_path_unavailable', reason: 'control_stopped' })
+      h.setHeld(false)
+
+      // 11. R2 action strictly blocked from fast path.
+      const cap11 = await h.armCapability()
+      const r2Blocked = await h.fastInput.dispatchFast(h.makeEnvelope(cap11, click, { riskTier: 'R2' }), cap11)
+      expect(r2Blocked).toMatchObject({ status: 'fast_path_unavailable', reason: 'r2_requires_transactional' })
+
+      // Live ES_PASSWORD focus blocks fast keyboard input with zero OS dispatch.
+      h.setFocusedPassword(true)
+      const pwdRes = await h.fastInput.dispatchFast(
+        h.makeEnvelope(cap11, { kind: 'press_key', target: 'notepad', key: 'Space' }),
+        cap11,
+      )
+      expect(pwdRes).toMatchObject({ status: 'fast_path_unavailable', reason: 'password_blocked' })
+      h.setFocusedPassword(false)
+      expect(h.executeSpy).toHaveBeenCalledTimes(0)
+
+      // 9 & 12. User Esc / abort during action fails cleanly and NEVER auto-retries.
+      const cap9 = await h.armCapability()
+      const inFlightGate = Promise.withResolvers<undefined>()
+      h.setExecuteImpl(async (_action, _opts, sig) => {
+        await inFlightGate.promise
+        if (sig?.aborted) throw new Error('aborted by esc')
+        return { performed: 'click', coordinateSpace: 'screen', deliveryMode: 'foreground', fastMouse: true }
+      })
+      const escPromise = h.fastInput.dispatchFast(h.makeEnvelope(cap9, click), cap9)
+      await Promise.resolve()
+      h.consent.revokeControlSession(h.sessionId)
+      inFlightGate.resolve(undefined)
+      const escResult = await escPromise
+      expect(escResult.status).toBe('failed')
+      expect(h.executeSpy).toHaveBeenCalledTimes(1)
+
+      // 14. Concurrent multi-source dispatches never cross-wire requestId / leaseId (2nd gets control_busy).
+      const cap14 = await h.armCapability()
+      const gate14 = Promise.withResolvers<undefined>()
+      h.setExecuteImpl(async (action) => {
+        await gate14.promise
+        return { performed: action.kind, coordinateSpace: 'screen', deliveryMode: 'foreground', fastKeyboard: true }
+      })
+      const envA = h.makeEnvelope(cap14, { kind: 'press_key', target: 'notepad', key: 'ArrowUp' }, {
+        requestId: 'req-source-A',
+        source: 'voice-reflex',
+      })
+      const envB = h.makeEnvelope(cap14, { kind: 'scroll', target: 'notepad', deltaY: -2 }, {
+        requestId: 'req-source-B',
+        source: 'omni',
+      })
+      const pA = h.fastInput.dispatchFast(envA, cap14)
+      await Promise.resolve()
+      expect(h.fastInput.currentInFlightRequest(h.sessionId)).toEqual({
+        requestId: 'req-source-A',
+        leaseId: cap14.leaseId,
+      })
+      const resB = await h.fastInput.dispatchFast(envB, cap14)
+      expect(resB).toMatchObject({
+        status: 'fast_path_unavailable',
+        requestId: 'req-source-B',
+        leaseId: cap14.leaseId,
+        reason: 'control_busy',
+      })
+      gate14.resolve(undefined)
+      const resA = await pA
+      expect(resA).toMatchObject({
+        status: 'input_ack',
+        requestId: 'req-source-A',
+        leaseId: cap14.leaseId,
+        verified: false,
+      })
+      expect(h.executeSpy).toHaveBeenCalledTimes(2)
+
+      // 13. Background verification failure (`unknown`) never auto-resends input.
+      const cap13 = await h.armCapability()
+      h.setExecuteImpl(async action => ({
+        performed: action.kind,
+        coordinateSpace: 'screen',
+        deliveryMode: 'foreground',
+        fastKeyboard: true,
+      }))
+      h.setRoiImpl(async () => { throw new Error('roi sensor crashed') })
+      const beforeVerifyFail = h.executeSpy.mock.calls.length
+      const res13 = await h.fastInput.dispatchFast(
+        h.makeEnvelope(cap13, { kind: 'press_key', target: 'notepad', key: 'ArrowDown' }, { requiresVerification: true }),
+        cap13,
+        {
+          baseline: {
+            roiPoint: { x: 100, y: 100 },
+            roi: {
+              roiBounds: { left: 100, top: 100, width: 8, height: 8 },
+              luma: new Uint8Array(64).fill(10),
+              captureMs: 1,
+              fallbackUsed: false,
+            },
+          },
+        },
+      )
+      expect(res13.status).toBe('input_ack')
+      if (res13.status === 'input_ack') {
+        const outcome = await res13.verificationPromise
+        expect(outcome?.status).toBe('unknown')
+        expect(outcome?.requestId).toBe(res13.requestId)
+      }
+      expect(h.executeSpy).toHaveBeenCalledTimes(beforeVerifyFail + 1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('separates input_ack from async verification, shares requestId, invalidates capability on scene change, and supports stream wait vs non-wait', async () => {
+    const h = createThreePlaneHarness({ useRealClock: true, ttlMs: 10_000 })
+    try {
+      const cap = await h.armCapability()
+      const verifyGate = Promise.withResolvers<undefined>()
+      let verifyStarted = false
+      h.setRoiImpl(async () => {
+        verifyStarted = true
+        await verifyGate.promise
+        return {
+          roiBounds: { left: 100, top: 100, width: 8, height: 8 },
+          luma: new Uint8Array(64).fill(220),
+          captureMs: 1,
+          fallbackUsed: false,
+        }
+      })
+
+      // 1, 2, 3. input_ack arrives BEFORE verification starts/completes, has verified=false, and shares exact requestId.
+      const env = h.makeEnvelope(cap, { kind: 'press_key', target: 'notepad', key: 'ArrowRight' }, {
+        requestId: 'req-verify-corr-1',
+        requiresVerification: true,
+      })
+      const fastRes = await h.fastInput.dispatchFast(env, cap, {
+        baseline: {
+          roiPoint: { x: 100, y: 100 },
+          roi: {
+            roiBounds: { left: 100, top: 100, width: 8, height: 8 },
+            luma: new Uint8Array(64).fill(10),
+            captureMs: 1,
+            fallbackUsed: false,
+          },
+        },
+      })
+      expect(fastRes.status).toBe('input_ack')
+      if (fastRes.status !== 'input_ack') return
+      expect(fastRes.verified).toBe(false)
+      expect(fastRes.requestId).toBe('req-verify-corr-1')
+      expect(h.verification.getResult('req-verify-corr-1')).toBeUndefined()
+      expect(verifyStarted).toBe(false)
+
+      // CoDrive pause frame emitted after active spotlight so Desktop wmInputLease returns to pauseLease.
+      expect(h.coDriveEvents.some(e => e.active === true && e.phase === 'spotlight')).toBe(true)
+      expect(h.coDriveEvents.at(-1)).toMatchObject({ active: false, phase: 'paused' })
+
+      // 5. Scene change during async verification bumps perceptionGeneration and invalidates old capability.
+      const priorPercGen = h.captureStore.perceptionGeneration(h.sessionId)
+      verifyGate.resolve(undefined)
+      const outcome: SkydiveVerificationOutcome | undefined = await fastRes.verificationPromise
+      expect(outcome).toMatchObject({
+        status: 'verified',
+        requestId: 'req-verify-corr-1',
+        changed: true,
+        verificationSource: 'roi',
+      })
+      expect(h.verification.getResult('req-verify-corr-1')?.status).toBe('verified')
+      expect(fastRes.timings.verification_start_at).toBeGreaterThanOrEqual(fastRes.timings.native_input_ack_at ?? 0)
+      expect(fastRes.timings.verification_done_at).toBeGreaterThanOrEqual(fastRes.timings.verification_start_at ?? 0)
+      expect(h.captureStore.perceptionGeneration(h.sessionId)).toBeGreaterThan(priorPercGen)
+      expect(h.capabilities.get(h.sessionId)).toBeUndefined()
+
+      // Reusing old capability immediately rejects with stale_perception (never dispatches on changed scene).
+      const staleAttempt = await h.fastInput.dispatchFast(
+        h.makeEnvelope(cap, { kind: 'press_key', target: 'notepad', key: 'ArrowRight' }),
+        cap,
+      )
+      expect(staleAttempt).toMatchObject({ status: 'fast_path_unavailable', reason: 'stale_perception' })
+
+      // 6. Stream / tool caller waiting for verification gets verified=true + screenshotRef; non-waiting gets verified=false.
+      await h.armCapability()
+      h.captureStore.setLastScreenshot(h.sessionId, {
+        png: TINY_PNG_A,
+        targetKey: normalizeObservationTarget('notepad').key,
+        attachmentId: 'att-before-click',
+        expiresAt: Date.now() + 60_000,
+      })
+      const awaitedAttempt = await tryExecuteSkydiveFastToolAction({
+        sessionId: h.sessionId,
+        fastInput: h.fastInput,
+        capabilities: h.capabilities,
+        captureStore: h.captureStore,
+        guardStore: h.guardStore,
+        states: h.states,
+        raw: { action: 'click', target: 'notepad', x: 200, y: 200 },
+        preliminary: { kind: 'click', target: 'notepad', x: 200, y: 200, button: 'left' },
+        preliminaryTarget: 'notepad',
+        stepMeta: [],
+        fastControl: { mouseSpeed: 'instant', cornerFailSafe: true, dryRun: false },
+        actionSource: 'stream',
+        fusedScreenshotMode: 'standard',
+        awaitVerification: true,
+      })
+      expect(awaitedAttempt.kind).toBe('handled')
+      if (awaitedAttempt.kind === 'handled') {
+        expect(awaitedAttempt.receipt.verified).toBe(true)
+        expect(awaitedAttempt.receipt.postActionDiff).toMatchObject({ changed: true, verificationSource: 'mad' })
+        expect(awaitedAttempt.screenshotRef).toBeDefined()
+      }
+
+      const capNoWait = await h.armCapability()
+      const noWaitAttempt = await tryExecuteSkydiveFastToolAction({
+        sessionId: h.sessionId,
+        fastInput: h.fastInput,
+        capabilities: h.capabilities,
+        captureStore: h.captureStore,
+        guardStore: h.guardStore,
+        states: h.states,
+        raw: { action: 'press_key', target: 'notepad', key: 'ArrowUp' },
+        preliminary: { kind: 'press_key', target: 'notepad', key: 'ArrowUp' },
+        preliminaryTarget: 'notepad',
+        stepMeta: [],
+        fastControl: { mouseSpeed: 'instant', cornerFailSafe: true, dryRun: false },
+        actionSource: 'model-tool',
+        awaitVerification: false,
+      })
+      expect(capNoWait.armed).toBe(true)
+      expect(noWaitAttempt.kind).toBe('handled')
+      if (noWaitAttempt.kind === 'handled') {
+        expect(noWaitAttempt.receipt.verified).toBe(false)
+        expect(noWaitAttempt.receipt.requestId).toBeDefined()
+      }
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('keeps ordinary non-Skydive chat strictly on the transactional path with explicit consent prompts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'avenlo-3p-normal-'))
+    tempDirs.push(dir)
+    const prevHome = process.env.DSH_HOME
+    process.env.DSH_HOME = dir
+    const ctx = new Context()
+    try {
+      await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+      await ctx.plugin(PluginState)
+
+      const asked: string[] = []
+      ctx.provide('userQuestions', {
+        ask: async (req: { questions: Array<{ id: string; options: Array<{ label: string }> }> }) => {
+          const q = req.questions[0]!
+          asked.push(q.id)
+          const opt = q.options.find(item => item.label.includes('本会话')) ?? q.options[0]!
+          return { answers: [{ id: q.id, selected: [opt.label] }] }
+        },
+      } as never)
+
+      let fastPreparedTargetSeen = false
+      const win: ObservedWindow = { id: 601, processName: 'notepad.exe', title: 'Doc', windowId: '6010', isForeground: true }
+      const performExtendedAction = Object.assign(
+        vi.fn(async (action: ObservationAtomicAction, opts?: { fastPreparedTarget?: boolean }) => {
+          if (opts?.fastPreparedTarget === true) fastPreparedTargetSeen = true
+          return { performed: action.kind, deliveryMode: 'foreground', fastMouse: true, observedCursorX: 100, observedCursorY: 100 }
+        }),
+        { verifiedPointer: true as const },
+      )
+      ctx.provide('avenloObservationBackend', {
+        listWindows: async () => [win],
+        inspectScreen: async (req: { target?: string }) => ({
+          target: req.target ?? 'notepad',
+          windows: [win],
+          activeWindow: win,
+          screenshotPng: TINY_PNG_A,
+          screenshotWidth: 1280,
+          screenshotHeight: 720,
+        }),
+        performAction: async (action: ObservationAtomicAction) => ({ performed: action.kind }),
+        performExtendedAction,
+      } as never)
+
+      await ctx.plugin(observation, { enableControl: true })
+
+      let runErr: unknown
+      const turnHook: { run?: () => Promise<void> } = {}
+      ctx.llm.registerAdapter(['mock'], new (class extends LlmAdapter {
+        override async resolveModel(provider: string, model: string) {
+          return { provider, id: model, name: model, context: { contextWindow: 8192 }, inputModalities: ['text'] as const }
+        }
+        override async *stream(): AsyncIterable<StreamChunk> {
+          try { await turnHook.run?.() } catch (err: unknown) { runErr = err }
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'normal-chat-done' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      })())
+
+      const loop = await mountAgentLoopTestHarness(ctx)
+      const normalAgent = await loop.create(SessionId('normal-chat-transactional-only'), { provider: 'mock', model: 'mock' })
+      const ackFired: unknown[] = []
+      ctx.on('avenlo/skydive-input-ack', (ev: unknown) => { ackFired.push(ev) })
+
+      turnHook.run = async () => {
+        const res = await ctx.tools.execute({
+          name: 'avenlo_observe_act',
+          callId: ToolCallId('normal-click-1'),
+          arguments: { action: 'click', target: 'notepad', x: 100, y: 100, return_screenshot: 'none' },
+          agent: normalAgent,
+          signal: new AbortController().signal,
+        })
+        expect(res.isError).toBe(false)
+      }
+
+      normalAgent.followup(createUserMessage({
+        source: { kind: 'user', rpcId: 'normal-tx-1', skydive: false },
+        content: [{ type: 'text', text: '帮我点一下记事本' }],
+      }))
+      await normalAgent.whenIdle()
+      if (runErr !== undefined) throw runErr
+
+      expect(asked).toHaveLength(0)
+      expect(fastPreparedTargetSeen).toBe(false)
+      expect(ackFired).toHaveLength(0)
+    } finally {
+      await ctx.fiber.dispose()
+      if (prevHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevHome
+    }
+  })
+})

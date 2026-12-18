@@ -13,6 +13,8 @@ export const MAX_HIGHLIGHT_TOKENS = 16
 export const MAX_RECENT_SEARCH_QUERIES = 5
 
 const MAX_QUERY_SCAN_CHARS = 512
+const MAX_HIGHLIGHT_TOKEN_CACHE = 32
+const highlightTokenCache = new Map<string, readonly string[]>()
 const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u
 const WORD_CHAR_PATTERN = /[\p{L}\p{N}]/u
 const WORD_CONNECTOR_PATTERN = /^[-_.]$/u
@@ -45,6 +47,12 @@ function isAsciiAlnum(char: string | undefined): boolean {
  * @returns Deduplicated lowercase tokens (at most `16`).
  */
 export function extractSearchHighlightTokens(query: string): readonly string[] {
+  const cached = highlightTokenCache.get(query)
+  if (cached !== undefined) {
+    highlightTokenCache.delete(query)
+    highlightTokenCache.set(query, cached)
+    return cached
+  }
   const bounded = query.slice(0, MAX_QUERY_SCAN_CHARS)
   const chars = Array.from(bounded)
   const tokens: string[] = []
@@ -98,6 +106,11 @@ export function extractSearchHighlightTokens(query: string): readonly string[] {
     index += 1
   }
 
+  if (highlightTokenCache.size >= MAX_HIGHLIGHT_TOKEN_CACHE) {
+    const oldest = highlightTokenCache.keys().next().value
+    if (oldest !== undefined) highlightTokenCache.delete(oldest)
+  }
+  highlightTokenCache.set(query, tokens)
   return tokens
 }
 

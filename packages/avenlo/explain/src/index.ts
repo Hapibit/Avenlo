@@ -8,7 +8,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import {
+import { peekPtcRuntime, registerReadonlyPtcTool } from './readonly-ptc.ts'
+import { registerExplainTools } from './tools.ts'
+import { DEFAULT_MAX_WIDGET_BYTES } from './types.ts'
+import type { ExplainLimits } from './types.ts'
+
+export {
   MAX_READONLY_PTC_CODE_BYTES,
   MAX_READONLY_PTC_OUTPUT_BYTES,
   MAX_READONLY_PTC_TOOL_CALLS,
@@ -20,7 +25,7 @@ import {
   registerReadonlyPtcTool,
   truncateUtf8Bytes,
 } from './readonly-ptc.ts'
-import type {
+export type {
   CollectedReadonlyTool,
   ReadonlyPtcBindingFunction,
   ReadonlyPtcBindingNamespace,
@@ -36,9 +41,25 @@ import type {
   ReadonlyPtcToolOutput,
   Utf8TruncationResult,
 } from './readonly-ptc.ts'
-import { prepareExplainWidgetMeta } from './sanitize.ts'
-import { registerExplainTools } from './tools.ts'
-import {
+export { prepareExplainWidgetMeta } from './sanitize.ts'
+export { registerExplainTools } from './tools.ts'
+export {
+  ToolCallReliabilityTracker,
+  buildCompactSchemaSkeleton,
+  classifyToolErrorKind,
+  compactKey,
+  diagnoseMalformedJsonArgs,
+  diagnoseToolArgumentsAgainstSchema,
+  enrichInvalidToolArgsContent,
+  findClosestEnumValue,
+  findClosestParameterName,
+} from './tool-call-diagnostics.ts'
+export type {
+  ToolCallErrorKind,
+  ToolCallFailureDiagnosis,
+  ToolCallReliabilitySnapshot,
+} from './tool-call-diagnostics.ts'
+export {
   AVENLO_TOOLS_SEARCH_NAME,
   AvenloToolDeferralConfigSchema,
   DEFAULT_EAGER_AVENLO_TOOLS,
@@ -53,7 +74,7 @@ import {
   searchDeferredTools,
   tokenizeToolSearchText,
 } from './tool-deferral.ts'
-import type {
+export type {
   AvenloToolDeferralConfig,
   AvenloToolDeferralContract,
   DeferredReadonlyToolDescriptor,
@@ -61,74 +82,16 @@ import type {
   DeferredToolSearchHit,
   IndexedDeferredTool,
   ToolDeferralSavingsReport,
+  ToolUpdateMode,
 } from './tool-deferral.ts'
-import {
+export {
   DEFAULT_MAX_WIDGET_BYTES,
   EXPLAIN_META_KIND,
   EXPLAIN_TOOL_NAME,
   MAX_PREFERRED_HEIGHT,
   MIN_PREFERRED_HEIGHT,
 } from './types.ts'
-import type { ExplainLimits, ExplainWidgetInput, ExplainWidgetMeta } from './types.ts'
-
-export {
-  AVENLO_TOOLS_SEARCH_NAME,
-  AvenloToolDeferralConfigSchema,
-  AvenloToolDeferralService,
-  DEFAULT_EAGER_AVENLO_TOOLS,
-  DEFAULT_EAGER_INHERITED_TOOLS,
-  DEFAULT_PREWARM_TTL_TURNS,
-  DEFERRED_TOOL_CATEGORIES,
-  DEFAULT_MAX_WIDGET_BYTES,
-  EXPLAIN_META_KIND,
-  EXPLAIN_TOOL_NAME,
-  MAX_PREFERRED_HEIGHT,
-  MAX_READONLY_PTC_CODE_BYTES,
-  MAX_READONLY_PTC_OUTPUT_BYTES,
-  MAX_READONLY_PTC_TOOL_CALLS,
-  MIN_PREFERRED_HEIGHT,
-  READONLY_PTC_EXCLUDED_TOOLS,
-  READONLY_PTC_TIMEOUT_MS,
-  READONLY_PTC_TOOL_NAME,
-  clearToolSearchIndexCache,
-  collectReadonlyTools,
-  detectPlainLanguageToolPrewarm,
-  getToolSearchIndexCacheStats,
-  measureToolDeferralSavings,
-  peekPtcRuntime,
-  prepareExplainWidgetMeta,
-  registerExplainTools,
-  registerReadonlyPtcTool,
-  searchDeferredTools,
-  tokenizeToolSearchText,
-  truncateUtf8Bytes,
-}
-export type {
-  AvenloToolDeferralConfig,
-  AvenloToolDeferralContract,
-  CollectedReadonlyTool,
-  DeferredReadonlyToolDescriptor,
-  DeferredToolRegisterOptions,
-  DeferredToolSearchHit,
-  ExplainLimits,
-  ExplainWidgetInput,
-  ExplainWidgetMeta,
-  IndexedDeferredTool,
-  ReadonlyPtcBindingFunction,
-  ReadonlyPtcBindingNamespace,
-  ReadonlyPtcJsonValue,
-  ReadonlyPtcOptions,
-  ReadonlyPtcRunFailure,
-  ReadonlyPtcRunRequest,
-  ReadonlyPtcRunResult,
-  ReadonlyPtcRunSandbox,
-  ReadonlyPtcRunSpec,
-  ReadonlyPtcRuntimeLike,
-  ReadonlyPtcSandboxPolicy,
-  ReadonlyPtcToolOutput,
-  ToolDeferralSavingsReport,
-  Utf8TruncationResult,
-}
+export type { ExplainLimits, ExplainWidgetInput, ExplainWidgetMeta } from './types.ts'
 
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-explain`. */
 export interface Config extends ExplainLimits {}
@@ -140,6 +103,31 @@ export const Config: z<Config> = z.object({
 
 /** Cordis plugin name. */
 export const name = 'avenlo-explain'
+
+function mountOnRootAgents(
+  scope: Pick<Context, 'agents' | 'on' | 'effect'>,
+  register: (agent: Agent) => () => void,
+): void {
+  const installed = new Map<Agent, () => void>()
+  const install = (agent: Agent): void => {
+    if (installed.has(agent)) return
+    if (!scope.agents.roots().includes(agent) || agent.session.header.origin === 'subagent') return
+    installed.set(agent, register(agent))
+  }
+  for (const agent of scope.agents.list()) install(agent)
+  scope.on('agent/created', ({ agent }) => { install(agent) })
+  scope.on('agent/disposed', ({ agent }) => {
+    try {
+      installed.get(agent)?.()
+    } finally {
+      installed.delete(agent)
+    }
+  })
+  scope.effect(() => () => {
+    for (const dispose of installed.values()) dispose()
+    installed.clear()
+  })
+}
 
 /**
  * Mount `avenlo_explain_widget` on all live and newly created root Agents.
@@ -155,52 +143,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const maxWidgetBytes = config.maxWidgetBytes ?? DEFAULT_MAX_WIDGET_BYTES
 
   await ctx.inject(['agents', 'tools'], (scope) => {
-    const installed = new Map<Agent, () => void>()
-    const install = (agent: Agent): void => {
-      if (installed.has(agent)) return
-      if (!scope.agents.roots().includes(agent) || agent.session.header.origin === 'subagent') return
-      installed.set(agent, registerExplainTools(agent, maxWidgetBytes, lifetime.signal))
-    }
-
-    for (const agent of scope.agents.list()) install(agent)
-    scope.on('agent/created', ({ agent }) => { install(agent) })
-    scope.on('agent/disposed', ({ agent }) => {
-      try {
-        installed.get(agent)?.()
-      } finally {
-        installed.delete(agent)
-      }
-    })
-    scope.effect(() => () => {
-      for (const dispose of installed.values()) dispose()
-      installed.clear()
-    })
+    mountOnRootAgents(scope, agent => registerExplainTools(agent, maxWidgetBytes, lifetime.signal))
   })
 
   const mountReadonlyPtc = ctx.inject(['agents', 'tools', 'ptcRuntime' as keyof Context], (scope) => {
-    if (peekPtcRuntime(scope) === undefined) return
-    const installed = new Map<Agent, () => void>()
-    const install = (agent: Agent): void => {
-      if (installed.has(agent)) return
-      if (!scope.agents.roots().includes(agent) || agent.session.header.origin === 'subagent') return
-      installed.set(agent, registerReadonlyPtcTool(agent, scope, lifetime.signal))
-    }
-
-    for (const agent of scope.agents.list()) install(agent)
-    scope.on('agent/created', ({ agent }) => { install(agent) })
-    scope.on('agent/disposed', ({ agent }) => {
-      try {
-        installed.get(agent)?.()
-      } finally {
-        installed.delete(agent)
-      }
-    })
-    scope.effect(() => () => {
-      for (const dispose of installed.values()) dispose()
-      installed.clear()
-    })
+    if (peekPtcRuntime(scope)?.supportsStrictReadOnlyProcess !== true) return
+    mountOnRootAgents(scope, agent => registerReadonlyPtcTool(agent, scope, lifetime.signal))
   })
-  if (peekPtcRuntime(ctx) !== undefined) {
+  if (peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true) {
     await mountReadonlyPtc
   }
 }

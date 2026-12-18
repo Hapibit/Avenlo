@@ -52,6 +52,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
 
   afterEach(() => {
     cleanup()
+    document.documentElement.lang = ''
     vi.unstubAllGlobals()
     vi.unstubAllEnvs()
     vi.restoreAllMocks()
@@ -78,8 +79,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
       expect(entries).toHaveLength(1)
       expect(entries[0]?.component).toBe(SupportMenu)
       expect(entries[0]?.locale).toBe('avenlo.support')
+      const injected = entries[0]?.inject?.() as { hooks?: { activeLocale?: { getSnapshot: () => string | undefined } } } | undefined
+      expect(injected?.hooks?.activeLocale?.getSnapshot()).toBe('en')
+      ctx.locale.setLocale('zh')
+      expect(injected?.hooks?.activeLocale?.getSnapshot()).toBe('zh')
       const bound = ctx.locale.bind('avenlo.support')
-      expect(bound('trigger')).toBe(en.trigger)
+      expect(bound('trigger')).toBe(zh.trigger)
     } finally {
       await fiber.dispose()
     }
@@ -310,7 +315,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     expect(openSpy).not.toHaveBeenCalled()
   })
 
-  it('renders About dialog with MIT attribution without version badge, and restores focus on close', () => {
+  it('renders About dialog with formatted client version and MIT attribution, and restores focus on close', () => {
     vi.stubEnv('DSH_CLIENT_VERSION', '')
     renderMenu({}, en)
     const trigger = screen.getByRole('button', { name: en.trigger })
@@ -319,8 +324,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
 
     const dialog = screen.getByRole('dialog', { name: en.aboutTitle })
     expect(dialog.textContent).toContain('Avenlo')
-    expect(dialog.textContent).not.toContain('Version ')
-    expect(dialog.textContent).not.toContain('版本 ')
+    expect(dialog.textContent).toContain(`${en.diagnosticsVersion}: ${en.versionFallback}`)
     expect(dialog.textContent).toContain(en.aboutTagline)
     expect(dialog.textContent).toContain('Built on DeepSeek Harness (MIT License)')
     expect(dialog.textContent).toContain(en.aboutPrivacy)
@@ -336,7 +340,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
     fireEvent.click(screen.getByRole('menuitem', { name: zh.about }))
     const zhDialog = screen.getByRole('dialog', { name: zh.aboutTitle })
-    expect(zhDialog.textContent).not.toContain('0.2.1-test-abc1234-dirty')
+    expect(zhDialog.textContent).toContain(`${zh.diagnosticsVersion}: 0.2.1-test-abc1234-dirty`)
     expect(zhDialog.textContent).toContain('基于 DeepSeek Harness（MIT 许可）二次开发')
 
     // Feedback diagnostics still includes formatted version metadata for bug reports.
@@ -344,5 +348,40 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-support', () => {
     fireEvent.click(screen.getByRole('button', { name: zh.trigger }))
     fireEvent.click(screen.getByRole('menuitem', { name: zh.feedback }))
     expect(screen.getByRole('dialog', { name: zh.feedbackTitle }).textContent).toContain('0.2.1-test-abc1234-dirty')
+  })
+
+  it('prefers active app locale (hook and <html lang>) over raw navigator.language in diagnostics', async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>(async () => undefined)
+    vi.stubGlobal('navigator', {
+      userAgent: 'AvenloTestBrowser/1.0',
+      language: 'zh-CN',
+      clipboard: { writeText },
+    })
+
+    // 1. Injected useActiveLocale hook overrides navigator.language
+    renderMenu({
+      useActiveLocale: <S,>(selector: (snapshot: string | undefined) => S) => selector('en'),
+    }, en)
+    fireEvent.click(screen.getByRole('button', { name: en.trigger }))
+    fireEvent.click(screen.getByRole('menuitem', { name: en.feedback }))
+    const preview = screen.getByRole('dialog', { name: en.feedbackTitle }).textContent ?? ''
+    expect(preview).toContain(`${en.diagnosticsLocale}: en`)
+    expect(preview).not.toContain(`${en.diagnosticsLocale}: zh-CN`)
+
+    fireEvent.click(screen.getByRole('button', { name: en.feedbackCopyDiagnosticsOnly }))
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledOnce()
+    })
+    expect(writeText.mock.calls[0]?.[0]).toContain(`${en.diagnosticsLocale}: en`)
+
+    // 2. document.documentElement.lang also takes precedence over navigator.language when hook is omitted
+    cleanup()
+    document.documentElement.lang = 'en-GB'
+    renderMenu({}, en)
+    fireEvent.click(screen.getByRole('button', { name: en.trigger }))
+    fireEvent.click(screen.getByRole('menuitem', { name: en.feedback }))
+    const docPreview = screen.getByRole('dialog', { name: en.feedbackTitle }).textContent ?? ''
+    expect(docPreview).toContain(`${en.diagnosticsLocale}: en-GB`)
+    expect(docPreview).not.toContain(`${en.diagnosticsLocale}: zh-CN`)
   })
 })

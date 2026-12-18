@@ -6,6 +6,7 @@ import type {
   CompanionRelationshipStageId,
   CompanionRelationshipSummary,
 } from './types.ts'
+import { pickDefined } from './shared.ts'
 
 /** 关系成长阶段计算所需的轻量生活计量摘要，避免全量深克隆日记与日计划历史。 */
 export interface RelationshipLifeDigest {
@@ -182,14 +183,8 @@ export function summarizeRelationshipLife(life: {
     : Object.keys(life.reviews).length
 
   return {
-    authenticDiaryCount,
-    ...(firstDiary === undefined ? {} : { firstDiary }),
-    ...(earliestDiaryDayIndex === undefined ? {} : { earliestDiaryDayIndex }),
-    promisesCount: life.promises.length,
-    promisesKeptCount,
-    ...(firstKeptPromiseAt === undefined ? {} : { firstKeptPromiseAt }),
-    ...(earliestPromiseCreatedAt === undefined ? {} : { earliestPromiseCreatedAt }),
-    reviewsCount,
+    authenticDiaryCount, promisesCount: life.promises.length, promisesKeptCount, reviewsCount,
+    ...pickDefined({ firstDiary, earliestDiaryDayIndex, firstKeptPromiseAt, earliestPromiseCreatedAt }),
   }
 }
 
@@ -232,13 +227,7 @@ function buildMilestone(
   achievedAt?: number,
 ): CompanionRelationshipMilestone {
   const validAt = achieved ? positiveTimestamp(achievedAt) : undefined
-  return {
-    id,
-    title,
-    detail,
-    achieved,
-    ...(validAt !== undefined ? { achievedAt: validAt } : {}),
-  }
+  return { id, title, detail, achieved, ...pickDefined({ achievedAt: validAt }) }
 }
 
 /**
@@ -368,14 +357,9 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
   ]
 
   return {
-    stageId: stage.id,
-    stageLabel: stage.label,
+    stageId: stage.id, stageLabel: stage.label,
     toneHint: refineToneHint(stage.toneHint, stage.id, companionDays, promisesKept),
-    score,
-    progressPercent,
-    ...(nextStage !== undefined ? { nextStageLabel: nextStage.label } : {}),
-    companionDays,
-    promisesKept,
-    milestones,
+    score, progressPercent, ...pickDefined({ nextStageLabel: nextStage?.label }),
+    companionDays, promisesKept, milestones,
   }
 }

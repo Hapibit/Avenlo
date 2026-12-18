@@ -7,18 +7,25 @@
  * @module @deepseek-ai/dsh-avenlo-observation/src/skill-store
  */
 
-import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { readdir, readFile, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ExtendedObservationBackend } from './backend.ts'
 import { filterTargetWindows } from './backend.ts'
+import { isExtendedBackend } from './tools-capture.ts'
 import { classifyObservationRisk, PASSWORD_GUARDED_ACTIONS } from './consent.ts'
 import type { AuthorizeRiskContext, ObservationConsentManager } from './consent.ts'
+import { clampInt, errorMessage, pickDefined, resolveObservationDataSubpath, writeSecureFileAtomic } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
+import {
+  buildAtomicActionsFromStep,
+  matchOcrLineFuzzy,
+  matchUiElement,
+  parseSkillRecipeJson,
+  SKILL_ID_RE,
+} from './skill-store-helpers.ts'
 import { ObservationError, toAbortedObservationError } from './types.ts'
+import { reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 import type {
   DesktopSkillRecipe,
   DesktopSkillRecipeStep,
@@ -31,21 +38,14 @@ import type {
   OcrTextLine,
   UiElementNode,
 } from './types.ts'
-import { assertSignalNotAborted, isPlainObject, sanitizeUiText, scrubUiSecretValue } from './ui-tree-utils.ts'
+import { assertSignalNotAborted, sanitizeUiText, scrubUiSecretValue } from './ui-tree-utils.ts'
 
-const DSH_HOME_DIR_NAME = '.dsh'
-const DSH_HOME_ENV = 'DSH_HOME'
-const SKILL_FILE_MODE = 0o600
-const SKILL_DIR_MODE = 0o700
-const SKILL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/iu
 const TEMPLATE_PARAM_RE = /\{\{\s*([a-zA-Z0-9_.-]{1,64})\s*\}\}/gu
 const EMAIL_PII_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/giu
 const PHONE_PII_RE = /(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)\d{3,4}[-.\s]?\d{4}\b/gu
 const LONG_DIGIT_ID_RE = /\b\d{12,19}[0-9Xx]?\b/gu
 const PASSWORD_SELECTOR_RE = /(?:password|passcode|passwd|pwd|pin|密码|口令|密钥)/iu
-const WINDOWS_TRANSIENT_RENAME_ERRORS: ReadonlySet<string> = new Set(['EACCES', 'EBUSY', 'EPERM'])
 const DEFAULT_STEP_BUDGET_MS = 500
-const OCR_FUZZY_MIN_SCORE = 0.6
 
 /** Filesystem options configuring {@link DesktopSkillStore} and {@link resolveObservationSkillsDir}. */
 export interface DesktopSkillStoreOptions {
@@ -118,63 +118,8 @@ export interface ConfirmAndSaveSkillOptions {
   readonly signal?: AbortSignal
 }
 
-function expandHomePrefix(rawPath: string): string {
-  if (rawPath === '~') return homedir()
-  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
-    return join(homedir(), rawPath.slice(2))
-  }
-  return rawPath
-}
-
-function isTransientWindowsRenameError(error: unknown): boolean {
-  if (process.platform !== 'win32') return false
-  const code = (error as NodeJS.ErrnoException | null)?.code ?? ''
-  return WINDOWS_TRANSIENT_RENAME_ERRORS.has(code)
-}
-
-async function writeSkillFileAtomic(targetPath: string, content: string): Promise<void> {
-  await mkdir(dirname(targetPath), { recursive: true, mode: SKILL_DIR_MODE })
-  const tempPath = `${targetPath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
-  try {
-    await writeFile(tempPath, content, { encoding: 'utf8', mode: SKILL_FILE_MODE, flag: 'wx' })
-    if (process.platform !== 'win32') {
-      await chmod(tempPath, SKILL_FILE_MODE)
-    }
-    let delayMs = 20
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await rename(tempPath, targetPath)
-        return
-      } catch (error: unknown) {
-        if (!isTransientWindowsRenameError(error) || attempt >= 8) throw error
-      }
-      await new Promise<void>((done) => { setTimeout(done, delayMs) })
-      delayMs = Math.min(delayMs * 2, 200)
-    }
-  } catch (error: unknown) {
-    await rm(tempPath, { force: true })
-    throw error
-  }
-}
-
-/**
- * Resolve `$DSH_HOME/avenlo/observation/skills` following `home-paths` precedence:
- * explicit `skillsDir`, explicit `dshHome`, non-blank `$DSH_HOME`, then `~/.dsh`.
- * @param options - Optional directory or `$DSH_HOME` overrides.
- * @returns Normalized absolute skills directory path.
- */
 export function resolveObservationSkillsDir(options: DesktopSkillStoreOptions = {}): string {
-  if (options.skillsDir !== undefined && options.skillsDir.trim().length > 0) {
-    return resolve(expandHomePrefix(options.skillsDir.trim()))
-  }
-  const env = options.env ?? process.env
-  const configuredHome = options.dshHome !== undefined && options.dshHome.trim().length > 0
-    ? options.dshHome.trim()
-    : undefined
-  const envHome = env[DSH_HOME_ENV]
-  const rootRaw = configuredHome
-    ?? (envHome !== undefined && envHome.trim().length > 0 ? envHome.trim() : join(homedir(), DSH_HOME_DIR_NAME))
-  return join(resolve(expandHomePrefix(rootRaw)), 'avenlo', 'observation', 'skills')
+  return resolveObservationDataSubpath(options.skillsDir, 'skills', options)
 }
 
 /**
@@ -332,10 +277,7 @@ export function sanitizeAndParameterizeRecipe(
   }
 }
 
-function renderTemplate(
-  template: string,
-  params: Readonly<Record<string, string>>,
-): string {
+function renderTemplate(template: string, params: Readonly<Record<string, string>>): string {
   return template.replace(TEMPLATE_PARAM_RE, (_full, rawName: string) => {
     const name = rawName.trim()
     if (!Object.hasOwn(params, name)) {
@@ -343,313 +285,6 @@ function renderTemplate(
     }
     return params[name] ?? ''
   })
-}
-
-const VALID_ATOMIC_ACTIONS = new Set<ObservationAtomicAction['kind']>([
-  'click',
-  'double_click',
-  'triple_click',
-  'hover',
-  'drag',
-  'scroll',
-  'type_text',
-  'press_key',
-  'hotkey',
-  'invoke_element',
-  'set_value',
-  'wait',
-])
-
-function parseSkillStepJson(raw: unknown): DesktopSkillRecipeStep | null {
-  if (!isPlainObject(raw)) return null
-  if (typeof raw.stepIndex !== 'number' || !Number.isInteger(raw.stepIndex) || raw.stepIndex < 0) return null
-  if (typeof raw.action !== 'string' || !VALID_ATOMIC_ACTIONS.has(raw.action as ObservationAtomicAction['kind'])) return null
-  if (raw.riskTier !== 'R0' && raw.riskTier !== 'R1' && raw.riskTier !== 'R2') return null
-
-  let elementSelector: DesktopSkillRecipeStep['elementSelector']
-  if (raw.elementSelector !== undefined) {
-    if (!isPlainObject(raw.elementSelector)) return null
-    if (raw.elementSelector.role !== undefined && typeof raw.elementSelector.role !== 'string') return null
-    if (raw.elementSelector.name !== undefined && typeof raw.elementSelector.name !== 'string') return null
-    if (raw.elementSelector.automationId !== undefined && typeof raw.elementSelector.automationId !== 'string') return null
-    elementSelector = {
-      ...(typeof raw.elementSelector.role === 'string' ? { role: raw.elementSelector.role } : {}),
-      ...(typeof raw.elementSelector.name === 'string' ? { name: raw.elementSelector.name } : {}),
-      ...(typeof raw.elementSelector.automationId === 'string'
-        ? { automationId: raw.elementSelector.automationId }
-        : {}),
-    }
-  }
-
-  let keys: readonly string[] | undefined
-  if (raw.keys !== undefined) {
-    if (!Array.isArray(raw.keys) || !raw.keys.every(k => typeof k === 'string')) return null
-    keys = [...raw.keys]
-  }
-
-  let coords: { readonly x: number; readonly y: number } | undefined
-  if (raw.coords !== undefined) {
-    if (
-      !isPlainObject(raw.coords)
-      || typeof raw.coords.x !== 'number'
-      || !Number.isFinite(raw.coords.x)
-      || typeof raw.coords.y !== 'number'
-      || !Number.isFinite(raw.coords.y)
-    ) {
-      return null
-    }
-    coords = { x: raw.coords.x, y: raw.coords.y }
-  }
-
-  if (raw.targetSelector !== undefined && typeof raw.targetSelector !== 'string') return null
-  if (raw.textTemplate !== undefined && typeof raw.textTemplate !== 'string') return null
-  if (raw.expectedState !== undefined && !isPlainObject(raw.expectedState)) return null
-
-  return {
-    stepIndex: raw.stepIndex,
-    action: raw.action as ObservationAtomicAction['kind'],
-    riskTier: raw.riskTier,
-    ...(typeof raw.targetSelector === 'string' ? { targetSelector: raw.targetSelector } : {}),
-    ...(elementSelector === undefined ? {} : { elementSelector }),
-    ...(typeof raw.textTemplate === 'string' ? { textTemplate: raw.textTemplate } : {}),
-    ...(keys === undefined ? {} : { keys }),
-    ...(coords === undefined ? {} : { coords }),
-    ...(isPlainObject(raw.expectedState) ? { expectedState: raw.expectedState } : {}),
-  }
-}
-
-function parseSkillRecipeJson(raw: string): DesktopSkillRecipe | null {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return null
-  }
-  if (!isPlainObject(parsed)) return null
-  if (
-    typeof parsed.id !== 'string'
-    || typeof parsed.name !== 'string'
-    || typeof parsed.description !== 'string'
-    || !Array.isArray(parsed.parameters)
-    || !parsed.parameters.every(p => typeof p === 'string')
-    || !Array.isArray(parsed.steps)
-    || typeof parsed.createdAt !== 'string'
-    || typeof parsed.updatedAt !== 'string'
-  ) {
-    return null
-  }
-  if (!SKILL_ID_RE.test(parsed.id.trim())) return null
-  const steps: DesktopSkillRecipeStep[] = []
-  for (const rawStep of parsed.steps) {
-    const parsedStep = parseSkillStepJson(rawStep)
-    if (parsedStep === null) return null
-    steps.push(parsedStep)
-  }
-  return {
-    id: parsed.id,
-    name: parsed.name,
-    description: parsed.description,
-    parameters: [...parsed.parameters],
-    steps,
-    createdAt: parsed.createdAt,
-    updatedAt: parsed.updatedAt,
-  }
-}
-
-function normalizeFuzzyText(text: string): string {
-  return text.trim().toLowerCase().replace(/\s+/gu, ' ')
-}
-
-function bigramDiceSimilarity(left: string, right: string): number {
-  const a = normalizeFuzzyText(left)
-  const b = normalizeFuzzyText(right)
-  if (a.length === 0 || b.length === 0) return 0
-  if (a === b) return 1
-  if (a.includes(b) || b.includes(a)) {
-    return Math.max(0.85, Math.min(a.length, b.length) / Math.max(a.length, b.length))
-  }
-  if (a.length < 2 || b.length < 2) return 0
-  const gramsA = new Map<string, number>()
-  for (let i = 0; i < a.length - 1; i += 1) {
-    const g = a.slice(i, i + 2)
-    gramsA.set(g, (gramsA.get(g) ?? 0) + 1)
-  }
-  let intersection = 0
-  for (let i = 0; i < b.length - 1; i += 1) {
-    const g = b.slice(i, i + 2)
-    const count = gramsA.get(g) ?? 0
-    if (count > 0) {
-      intersection += 1
-      gramsA.set(g, count - 1)
-    }
-  }
-  return (2 * intersection) / ((a.length - 1) + (b.length - 1))
-}
-
-/**
- * Find the best fuzzy OCR text line match (`ocr_<n>`) for a target control label.
- * @param lines - OCR text lines from Dual-Layer OCR.
- * @param needle - Expected UI label text.
- * @returns Best matching OCR line meeting threshold, or `undefined`.
- */
-function matchOcrLineFuzzy(
-  lines: readonly OcrTextLine[],
-  needle: string,
-): OcrTextLine | undefined {
-  const trimmed = normalizeFuzzyText(needle)
-  if (trimmed.length === 0) return undefined
-  let bestLine: OcrTextLine | undefined
-  let bestScore = 0
-  for (const line of lines) {
-    const score = bigramDiceSimilarity(line.text, trimmed)
-    if (score >= OCR_FUZZY_MIN_SCORE && score > bestScore) {
-      bestScore = score
-      bestLine = line
-    }
-  }
-  return bestLine
-}
-
-function matchUiElement(
-  elements: readonly UiElementNode[],
-  selector: NonNullable<DesktopSkillRecipeStep['elementSelector']>,
-): UiElementNode | undefined {
-  const expectedAutoId = selector.automationId?.trim()
-  const expectedName = selector.name?.trim().toLowerCase()
-  const expectedRole = selector.role?.trim().toLowerCase()
-
-  if (expectedAutoId !== undefined && expectedAutoId.length > 0) {
-    const byId = elements.find(el =>
-      el.automationId === expectedAutoId
-      && (expectedRole === undefined || el.role.toLowerCase() === expectedRole),
-    )
-    if (byId !== undefined) return byId
-  }
-
-  if (expectedName !== undefined && expectedName.length > 0) {
-    const exact = elements.find(el =>
-      el.name.trim().toLowerCase() === expectedName
-      && (expectedRole === undefined || el.role.toLowerCase() === expectedRole),
-    )
-    if (exact !== undefined) return exact
-    const partial = elements.find(el =>
-      el.name.trim().toLowerCase().includes(expectedName)
-      && (expectedRole === undefined || el.role.toLowerCase() === expectedRole),
-    )
-    if (partial !== undefined) return partial
-  }
-
-  if (expectedRole !== undefined && expectedAutoId === undefined && expectedName === undefined) {
-    return elements.find(el => el.role.toLowerCase() === expectedRole)
-  }
-  return undefined
-}
-
-function isExtendedBackend(backend: ObservationBackend): backend is ExtendedObservationBackend {
-  return 'performExtendedAction' in backend || 'verifyState' in backend
-}
-
-function buildAtomicActionsFromStep(
-  step: DesktopSkillRecipeStep,
-  target: string,
-  textValue: string | undefined,
-  coords: { readonly x: number; readonly y: number } | undefined,
-  selector: DesktopSkillRecipeStep['elementSelector'],
-  matchedUiaElement: boolean,
-): readonly ObservationAtomicAction[] {
-  switch (step.action) {
-    case 'click':
-    case 'double_click':
-    case 'triple_click':
-      return [{
-        kind: step.action,
-        target,
-        x: coords?.x ?? 0,
-        y: coords?.y ?? 0,
-        button: 'left',
-      }]
-    case 'hover':
-      return [{
-        kind: 'hover',
-        target,
-        x: coords?.x ?? 0,
-        y: coords?.y ?? 0,
-      }]
-    case 'drag':
-      return [{
-        kind: 'drag',
-        target,
-        x: coords?.x ?? 0,
-        y: coords?.y ?? 0,
-        toX: coords?.x ?? 0,
-        toY: coords?.y ?? 0,
-        button: 'left',
-      }]
-    case 'scroll':
-      return [{
-        kind: 'scroll',
-        target,
-        ...(coords === undefined ? {} : { x: coords.x, y: coords.y }),
-        deltaY: -3,
-      }]
-    case 'type_text':
-      return [{
-        kind: 'type_text',
-        target,
-        text: textValue ?? '',
-      }]
-    case 'press_key':
-      return [{
-        kind: 'press_key',
-        target,
-        key: step.keys?.[0] ?? 'Enter',
-      }]
-    case 'hotkey':
-      return [{
-        kind: 'hotkey',
-        target,
-        keys: step.keys ?? ['Enter'],
-      }]
-    case 'invoke_element':
-      return [{
-        kind: 'invoke_element',
-        target,
-        ...(selector?.automationId === undefined ? {} : { automationId: selector.automationId }),
-        ...(selector?.name === undefined ? {} : { name: selector.name }),
-        ...(selector?.role === undefined ? {} : { controlType: selector.role }),
-      }]
-    case 'set_value':
-      if (!matchedUiaElement && coords !== undefined) {
-        return [
-          {
-            kind: 'click',
-            target,
-            x: coords.x,
-            y: coords.y,
-            button: 'left',
-          },
-          {
-            kind: 'type_text',
-            target,
-            text: textValue ?? '',
-          },
-        ]
-      }
-      return [{
-        kind: 'set_value',
-        target,
-        ...(selector?.automationId === undefined ? {} : { automationId: selector.automationId }),
-        ...(selector?.name === undefined ? {} : { name: selector.name }),
-        ...(selector?.role === undefined ? {} : { controlType: selector.role }),
-        text: textValue ?? '',
-      }]
-    case 'wait':
-      return [{
-        kind: 'wait',
-        target,
-        durationMs: 100,
-      }]
-  }
 }
 
 /**
@@ -661,6 +296,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
   private readonly defaultReplayRuntime: DesktopSkillReplayRuntime | undefined
   private writeQueue: Promise<void> = Promise.resolve()
   private skillsCache: readonly DesktopSkillRecipe[] | null = null
+  private skillsDirMtimeMs: number | null = null
   private readonly skillEntryCache = new Map<string, {
     readonly mtimeMs: number
     readonly size: number
@@ -670,6 +306,11 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
   constructor(options: DesktopSkillStoreOptions = {}) {
     this.dirPath = resolveObservationSkillsDir(options)
     this.defaultReplayRuntime = options.defaultReplayRuntime
+  }
+
+  private invalidateDirCache(): void {
+    this.skillsCache = null
+    this.skillsDirMtimeMs = null
   }
 
   /**
@@ -690,44 +331,99 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
     return join(this.dirPath, `${validated}.json`)
   }
 
-  /** List all persisted {@link DesktopSkillRecipe} entries in deterministic order. */
-  async listSkills(): Promise<readonly DesktopSkillRecipe[]> {
-    if (this.skillsCache !== null) {
-      return this.skillsCache
-    }
-    let entries: string[]
+  private async readCachedRecipe(id: string, filePath: string): Promise<DesktopSkillRecipe | null> {
+    const fileStat = await stat(filePath)
+    const cached = this.skillEntryCache.get(id)
+    if (cached !== undefined && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) return cached.recipe
+    const recipe = parseSkillRecipeJson(await readFile(filePath, 'utf8'))
+    this.skillEntryCache.set(id, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe })
+    return recipe
+  }
+
+  private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(task, task)
+    this.writeQueue = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async revalidateCachedList(): Promise<readonly DesktopSkillRecipe[] | null> {
+    const previousList = this.skillsCache
+    if (previousList === null) return null
+    const sortedEntries = [...this.skillEntryCache.entries()].sort(([a], [b]) => a.localeCompare(b))
     try {
-      entries = await readdir(this.dirPath)
+      const validated = await Promise.all(sortedEntries.map(async ([id, cached]) => {
+        const filePath = join(this.dirPath, `${id}.json`)
+        const fileStat = await stat(filePath)
+        if (fileStat.mtimeMs === cached.mtimeMs && fileStat.size === cached.size) {
+          return { id, entry: cached, changed: false }
+        }
+        const recipe = parseSkillRecipeJson(await readFile(filePath, 'utf8'))
+        const updated = { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe }
+        return { id, entry: updated, changed: true }
+      }))
+      let anyChanged = false
+      const recipes: DesktopSkillRecipe[] = []
+      for (const item of validated) {
+        if (item.changed) {
+          anyChanged = true
+          this.skillEntryCache.set(item.id, item.entry)
+        }
+        if (item.entry.recipe !== null) recipes.push(item.entry.recipe)
+      }
+      if (
+        !anyChanged
+        && recipes.length === previousList.length
+        && recipes.every((recipe, idx) => recipe === previousList[idx])
+      ) {
+        return previousList
+      }
+      this.skillsCache = recipes
+      return recipes
+    } catch (error) {
+      reportObservationUnexpectedFallback('skill-store listSkills cache revalidation fallback', error, 'fs')
+      return null
+    }
+  }
+
+  /**
+   * List all persisted {@link DesktopSkillRecipe} entries in deterministic order, validating
+   * cached entry stats on directory `mtimeMs` hits so in-place overwrites are reflected immediately.
+   */
+  async listSkills(): Promise<readonly DesktopSkillRecipe[]> {
+    let dirStat: Awaited<ReturnType<typeof stat>>
+    try {
+      dirStat = await stat(this.dirPath)
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-        this.skillsCache = []
+        this.invalidateDirCache()
+        this.skillEntryCache.clear()
         return []
       }
       throw error
     }
+    if (this.skillsCache !== null && this.skillsDirMtimeMs === dirStat.mtimeMs) {
+      const revalidated = await this.revalidateCachedList()
+      if (revalidated !== null) return revalidated
+    }
+    const entries = await readdir(this.dirPath)
+    const activeIds = new Set<string>()
     const recipes: DesktopSkillRecipe[] = []
     for (const name of entries.sort()) {
       if (!name.endsWith('.json')) continue
+      const id = name.slice(0, -5)
+      activeIds.add(id)
       try {
-        const filePath = join(this.dirPath, name)
-        const fileStat = await stat(filePath)
-        const id = name.slice(0, -5)
-        const cachedEntry = this.skillEntryCache.get(id)
-        let parsed: DesktopSkillRecipe | null
-        if (cachedEntry !== undefined && cachedEntry.mtimeMs === fileStat.mtimeMs && cachedEntry.size === fileStat.size) {
-          parsed = cachedEntry.recipe
-        } else {
-          const raw = await readFile(filePath, 'utf8')
-          parsed = parseSkillRecipeJson(raw)
-          this.skillEntryCache.set(id, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe: parsed })
-        }
-        if (parsed !== null) {
-          recipes.push(parsed)
-        }
-      } catch {
+        const parsed = await this.readCachedRecipe(id, join(this.dirPath, name))
+        if (parsed !== null) recipes.push(parsed)
+      } catch (error) {
         // Ignore unreadable or malformed recipe files rather than crashing listing.
+        reportObservationUnexpectedFallback('skill-store listSkills recipe parse skipped', error, 'fs')
       }
     }
+    for (const cachedId of [...this.skillEntryCache.keys()]) {
+      if (!activeIds.has(cachedId)) this.skillEntryCache.delete(cachedId)
+    }
+    this.skillsDirMtimeMs = dirStat.mtimeMs
     this.skillsCache = recipes
     return recipes
   }
@@ -735,22 +431,11 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
   /** Load a single {@link DesktopSkillRecipe} by ID using `stat`-validated cache, or `null` if missing/corrupt. */
   async getSkill(skillId: string): Promise<DesktopSkillRecipe | null> {
     const validatedId = validateSkillId(skillId)
-    const path = join(this.dirPath, `${validatedId}.json`)
     try {
-      const fileStat = await stat(path)
-      const cached = this.skillEntryCache.get(validatedId)
-      if (cached !== undefined && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
-        return cached.recipe
-      }
-      const raw = await readFile(path, 'utf8')
-      const recipe = parseSkillRecipeJson(raw)
-      this.skillEntryCache.set(validatedId, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe })
-      return recipe
+      return await this.readCachedRecipe(validatedId, join(this.dirPath, `${validatedId}.json`))
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-        this.skillEntryCache.delete(validatedId)
-        this.skillsCache = null
-        return null
+        this.skillEntryCache.delete(validatedId); this.invalidateDirCache(); return null
       }
       throw error
     }
@@ -772,20 +457,20 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
     }
     const sanitized = sanitizeAndParameterizeRecipe(recipe)
     const targetPath = this.skillFilePath(sanitized.id)
-    const runWrite = async (): Promise<DesktopSkillRecipe> => {
-      this.skillsCache = null
+    return this.enqueueWrite(async (): Promise<DesktopSkillRecipe> => {
+      this.invalidateDirCache()
       this.skillEntryCache.delete(sanitized.id)
-      await writeSkillFileAtomic(targetPath, `${JSON.stringify(sanitized, null, 2)}\n`)
-      this.skillsCache = null
-      const fileStat = await stat(targetPath).catch(() => undefined)
+      await writeSecureFileAtomic(targetPath, `${JSON.stringify(sanitized, null, 2)}\n`)
+      this.invalidateDirCache()
+      const fileStat = await stat(targetPath).catch((error: unknown) => {
+        reportObservationUnexpectedFallback('skill-store saveSkill stat probe', error, 'fs')
+        return undefined
+      })
       if (fileStat !== undefined) {
         this.skillEntryCache.set(sanitized.id, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe: sanitized })
       }
       return sanitized
-    }
-    const next = this.writeQueue.then(runWrite, runWrite)
-    this.writeQueue = next.then(() => undefined, () => undefined)
-    return next
+    })
   }
 
   /**
@@ -796,65 +481,52 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
    */
   async confirmAndSaveSkill(options: ConfirmAndSaveSkillOptions): Promise<DesktopSkillRecipe> {
     const sanitized = sanitizeAndParameterizeRecipe(options.recipe, options.parameterValues)
-    if (
-      options.confirmToken !== undefined
-      && options.expectedConfirmToken !== undefined
-      && options.confirmToken.length > 0
-      && options.confirmToken === options.expectedConfirmToken
-    ) {
+    if (options.confirmToken !== undefined && options.expectedConfirmToken !== undefined
+      && options.confirmToken.length > 0 && options.confirmToken === options.expectedConfirmToken) {
       return this.saveSkill(sanitized, true)
     }
-
     const questions = options.ctx?.get('userQuestions')
     if (questions === undefined || options.agent === undefined) {
-      throw new ObservationError(
-        'CONTROL_DENIED',
-        'observation: 保存桌面技能配方需要用户显式确认令牌或 userQuestions 交互确认',
-      )
+      throw new ObservationError('CONTROL_DENIED', 'observation: 保存桌面技能配方需要用户显式确认令牌或 userQuestions 交互确认')
     }
-
     const paramList = sanitized.parameters.length > 0 ? sanitized.parameters.join(', ') : '无'
     const approveLabel = '确认保存技能配方 (Save skill recipe)'
     const denyLabel = '拒绝 (Deny)'
     const answerBatch = await questions.ask({
       agent: options.agent,
       signal: options.signal ?? new AbortController().signal,
-      questions: [
-        {
-          id: 'avenlo-skill-save-confirm',
-          header: '保存自动化技能配方',
-          question: `是否将「${sanitized.name}」保存为可复用的桌面技能配方（共 ${String(sanitized.steps.length)} 步）？`,
-          detail: `技能 ID：${sanitized.id}；已脱敏并提取参数：${paramList}。高风险 R2 步骤回放时仍会强制暂停并要求截图确认。`,
-          options: [
-            { label: approveLabel },
-            { label: denyLabel },
-          ],
-        },
-      ],
+      questions: [{
+        id: 'avenlo-skill-save-confirm',
+        header: '保存自动化技能配方',
+        question: `是否将「${sanitized.name}」保存为可复用的桌面技能配方（共 ${String(sanitized.steps.length)} 步）？`,
+        detail: `技能 ID：${sanitized.id}；已脱敏并提取参数：${paramList}。高风险 R2 步骤回放时仍会强制暂停并要求截图确认。`,
+        options: [{ label: approveLabel }, { label: denyLabel }],
+      }],
     })
     const chosen = answerBatch.answers[0]?.selected[0]
-    if (chosen !== approveLabel) {
-      throw new ObservationError('CONTROL_DENIED', 'observation: 用户取消了保存桌面技能配方')
-    }
+    if (chosen !== approveLabel) throw new ObservationError('CONTROL_DENIED', 'observation: 用户取消了保存桌面技能配方')
     return this.saveSkill(sanitized, true)
   }
 
-  /** Delete a persisted recipe by ID. Returns `true` if deleted, `false` if absent. */
+  /** Delete a persisted recipe by ID serialized on `writeQueue`. Returns `true` if deleted, `false` if absent. */
   async deleteSkill(skillId: string): Promise<boolean> {
     const validatedId = validateSkillId(skillId)
     const path = join(this.dirPath, `${validatedId}.json`)
-    try {
-      await rm(path)
-      this.skillsCache = null
-      this.skillEntryCache.delete(validatedId)
-      return true
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+    return this.enqueueWrite(async () => {
+      try {
+        await rm(path)
+        this.invalidateDirCache()
         this.skillEntryCache.delete(validatedId)
-        return false
+        return true
+      } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+          this.invalidateDirCache()
+          this.skillEntryCache.delete(validatedId)
+          return false
+        }
+        throw error
       }
-      throw error
-    }
+    })
   }
 
   /**
@@ -875,35 +547,29 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
     runtimeOverride?: DesktopSkillReplayRuntime,
   ): Promise<DesktopSkillReplayResult> {
     const startedAt = Date.now()
-    if (signal.aborted) {
-      throw toAbortedObservationError(signal.reason)
-    }
+    if (signal.aborted) throw toAbortedObservationError(signal.reason)
+    let completedSteps = 0
+    let totalSteps = 0
+    let activeSkillId = skillId
+    const failReplay = (error: string, pendingR2StepIndex?: number): DesktopSkillReplayResult => ({
+      ok: false,
+      skillId: activeSkillId,
+      completedSteps,
+      totalSteps,
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      ...(pendingR2StepIndex === undefined ? {} : { pendingR2StepIndex }),
+      error,
+    })
+
     const recipe = await this.getSkill(skillId)
-    if (recipe === null) {
-      return {
-        ok: false,
-        skillId,
-        completedSteps: 0,
-        totalSteps: 0,
-        elapsedMs: Math.max(0, Date.now() - startedAt),
-        error: `observation: 未找到技能配方 "${skillId}"`,
-      }
-    }
+    if (recipe === null) return failReplay(`observation: 未找到技能配方 "${skillId}"`)
+    activeSkillId = recipe.id
+    totalSteps = recipe.steps.length
 
     const runtime = runtimeOverride ?? this.defaultReplayRuntime
-    if (runtime === undefined) {
-      return {
-        ok: false,
-        skillId: recipe.id,
-        completedSteps: 0,
-        totalSteps: recipe.steps.length,
-        elapsedMs: Math.max(0, Date.now() - startedAt),
-        error: 'observation: 未提供桌面技能回放执行后端 (DesktopSkillReplayRuntime)',
-      }
-    }
+    if (runtime === undefined) return failReplay('observation: 未提供桌面技能回放执行后端 (DesktopSkillReplayRuntime)')
 
-    const totalSteps = recipe.steps.length
-    const stepBudgetMs = Math.max(50, runtime.stepBudgetMs ?? DEFAULT_STEP_BUDGET_MS)
+    const stepBudgetMs = clampInt(runtime.stepBudgetMs ?? DEFAULT_STEP_BUDGET_MS, 50, Number.MAX_SAFE_INTEGER)
     const initialControlGen = runtime.consent !== undefined && runtime.agent !== undefined
       ? runtime.consent.controlGeneration(runtime.agent.session.id)
       : 0
@@ -915,31 +581,20 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
       readonly title?: string
       readonly processName?: string
     }
-    let completedSteps = 0
     let cachedWindowsTarget: string | undefined
     let cachedActiveWindowMeta: ReplayWindowMeta = {}
-    const resolveWindowMetaForTarget = async (
-      target: string,
-      stepSignal: AbortSignal,
-    ): Promise<ReplayWindowMeta> => {
+    const resolveWindowMetaForTarget = async (target: string, stepSignal: AbortSignal): Promise<ReplayWindowMeta> => {
       const windows = await runtime.backend.listWindows(stepSignal)
       const candidates = target !== 'screen'
-        ? (() => {
-          try {
-            return filterTargetWindows(windows, target)
-          } catch {
-            return []
-          }
-        })()
+        ? (() => { try { return filterTargetWindows(windows, target) } catch { return [] } })()
         : windows
-      const matchedWindow = candidates.find(w => w.isForeground === true) ?? candidates[0]
-      if (matchedWindow === undefined) return {}
+      const matched = candidates.find(w => w.isForeground === true) ?? candidates[0]
+      if (matched === undefined) return {}
       return {
-        pid: matchedWindow.id,
-        ...(matchedWindow.windowId === undefined ? {} : { windowId: matchedWindow.windowId }),
-        ...(matchedWindow.exePath === undefined ? {} : { exePath: matchedWindow.exePath }),
-        title: matchedWindow.title,
-        processName: matchedWindow.processName,
+        pid: matched.id,
+        title: matched.title,
+        processName: matched.processName,
+        ...pickDefined({ windowId: matched.windowId, exePath: matched.exePath }),
       }
     }
     const doesMetaCoverTarget = (meta: ReplayWindowMeta, target: string): boolean => {
@@ -951,8 +606,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
             id: meta.pid,
             processName: meta.processName ?? '',
             title: meta.title ?? '',
-            ...(meta.windowId === undefined ? {} : { windowId: meta.windowId }),
-            ...(meta.exePath === undefined ? {} : { exePath: meta.exePath }),
+            ...pickDefined({ windowId: meta.windowId, exePath: meta.exePath }),
           }],
           target,
         ).length > 0
@@ -960,9 +614,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         return false
       }
     }
-    const knownPasswordNodes: UiElementNode[] = [
-      ...(runtime.cachedPasswordNodes ?? []).filter(node => node.isPassword === true),
-    ]
+    const knownPasswordNodes: UiElementNode[] = [...(runtime.cachedPasswordNodes ?? []).filter(node => node.isPassword === true)]
     const inspectedTargetsForPassword = new Set<string>()
     const recordPasswordNodes = (elements: readonly UiElementNode[] | undefined): void => {
       if (elements === undefined) return
@@ -970,18 +622,21 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         if (el.isPassword !== true) continue
         const duplicate = knownPasswordNodes.some(existing =>
           (el.elementToken !== undefined && existing.elementToken === el.elementToken)
-          || (
-            existing.bounds.x === el.bounds.x
-            && existing.bounds.y === el.bounds.y
-            && existing.bounds.w === el.bounds.w
-            && existing.bounds.h === el.bounds.h
-            && existing.name === el.name
-          ),
+          || (existing.bounds.x === el.bounds.x && existing.bounds.y === el.bounds.y
+            && existing.bounds.w === el.bounds.w && existing.bounds.h === el.bounds.h && existing.name === el.name),
         )
-        if (!duplicate) {
-          knownPasswordNodes.push(el)
-        }
+        if (!duplicate) knownPasswordNodes.push(el)
       }
+    }
+    const preScanPasswordBoxes = async (target: string, stepSignal: AbortSignal, tag: string): Promise<void> => {
+      if (inspectedTargetsForPassword.has(target)) return
+      inspectedTargetsForPassword.add(target)
+      const scan = await runtime.backend.inspectScreen({ target, includeScreenshot: false, includeUiTree: true }, stepSignal)
+        .catch((error: unknown) => {
+          reportObservationUnexpectedFallback(tag, error, 'policy')
+          return undefined
+        })
+      recordPasswordNodes(scan?.uiTree?.elements)
     }
 
     for (const step of recipe.steps) {
@@ -991,19 +646,10 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         && runtime.agent !== undefined
         && runtime.consent.controlGeneration(runtime.agent.session.id) !== initialControlGen
       ) {
-        return {
-          ok: false,
-          skillId: recipe.id,
-          completedSteps,
-          totalSteps,
-          elapsedMs: Math.max(0, Date.now() - startedAt),
-          error: 'observation: 控制权限已在技能回放期间被撤销，已停止后续步骤',
-        }
+        return failReplay('observation: 控制权限已在技能回放期间被撤销，已停止后续步骤')
       }
 
-      const stepStartedAt = Date.now()
       const stepSignal = AbortSignal.any([signal])
-
       let targetLabel: string
       let renderedText: string | undefined
       let renderedSelector: DesktopSkillRecipeStep['elementSelector']
@@ -1014,22 +660,15 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         renderedText = step.textTemplate === undefined ? undefined : renderTemplate(step.textTemplate, params)
         renderedSelector = step.elementSelector === undefined
           ? undefined
-          : {
-            ...(step.elementSelector.role === undefined ? {} : { role: step.elementSelector.role }),
-            ...(step.elementSelector.name === undefined ? {} : { name: renderTemplate(step.elementSelector.name, params) }),
-            ...(step.elementSelector.automationId === undefined
-              ? {}
-              : { automationId: renderTemplate(step.elementSelector.automationId, params) }),
-          }
+          : pickDefined({
+            role: step.elementSelector.role,
+            name: step.elementSelector.name === undefined ? undefined : renderTemplate(step.elementSelector.name, params),
+            automationId: step.elementSelector.automationId === undefined
+              ? undefined
+              : renderTemplate(step.elementSelector.automationId, params),
+          })
       } catch (err: unknown) {
-        return {
-          ok: false,
-          skillId: recipe.id,
-          completedSteps,
-          totalSteps,
-          elapsedMs: Math.max(0, Date.now() - startedAt),
-          error: err instanceof Error ? err.message : String(err),
-        }
+        return failReplay(errorMessage(err))
       }
 
       let matchedElement: UiElementNode | undefined
@@ -1044,32 +683,19 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
       if (renderedSelector !== undefined) {
         const uiQuery = renderedSelector.name ?? renderedSelector.automationId ?? renderedSelector.role
         const initialInspect = await runtime.backend.inspectScreen(
-          {
-            target: targetLabel,
-            includeScreenshot: false,
-            includeUiTree: true,
-            ...(uiQuery === undefined ? {} : { uiQuery }),
-          },
+          { target: targetLabel, includeScreenshot: false, includeUiTree: true, ...pickDefined({ uiQuery }) },
           stepSignal,
         )
         recordPasswordNodes(initialInspect.uiTree?.elements)
-        if (initialInspect.uiTree !== undefined) {
-          matchedElement = matchUiElement(initialInspect.uiTree.elements, renderedSelector)
-        }
+        if (initialInspect.uiTree !== undefined) matchedElement = matchUiElement(initialInspect.uiTree.elements, renderedSelector)
 
         if (matchedElement === undefined && uiQuery !== undefined) {
           const broadInspect = await runtime.backend.inspectScreen(
-            {
-              target: targetLabel,
-              includeScreenshot: false,
-              includeUiTree: true,
-            },
+            { target: targetLabel, includeScreenshot: false, includeUiTree: true },
             stepSignal,
           )
           recordPasswordNodes(broadInspect.uiTree?.elements)
-          if (broadInspect.uiTree !== undefined) {
-            matchedElement = matchUiElement(broadInspect.uiTree.elements, renderedSelector)
-          }
+          if (broadInspect.uiTree !== undefined) matchedElement = matchUiElement(broadInspect.uiTree.elements, renderedSelector)
         } else if (uiQuery === undefined) {
           inspectedTargetsForPassword.add(targetLabel)
         }
@@ -1081,70 +707,34 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
           )
           if (ocrShot.screenshotPng !== undefined && ocrShot.screenshotPng.byteLength > 0) {
             const ocrRes = await runtime.ocrProvider.recognizePng(ocrShot.screenshotPng, stepSignal)
-            if (ocrRes.ok) {
-              matchedOcrLine = matchOcrLineFuzzy(ocrRes.lines, renderedSelector.name)
-            }
+            if (ocrRes.ok) matchedOcrLine = matchOcrLineFuzzy(ocrRes.lines, renderedSelector.name)
           }
         }
 
         if (matchedElement === undefined && matchedOcrLine === undefined) {
           if (runtime.llmRecovery === undefined) {
-            return {
-              ok: false,
-              skillId: recipe.id,
-              completedSteps,
-              totalSteps,
-              elapsedMs: Math.max(0, Date.now() - startedAt),
-              error: `observation: 技能「${recipe.id}」第 ${String(step.stepIndex + 1)} 步元素未匹配且无自愈恢复器`,
-            }
+            return failReplay(`observation: 技能「${recipe.id}」第 ${String(step.stepIndex + 1)} 步元素未匹配且无自愈恢复器`)
           }
           const recovered = await runtime.llmRecovery(
-            {
-              skillId: recipe.id,
-              step,
-              resolvedTarget: targetLabel,
-              attempt: 1,
-              reason: 'uia_and_ocr_selector_miss',
-            },
+            { skillId: recipe.id, step, resolvedTarget: targetLabel, attempt: 1, reason: 'uia_and_ocr_selector_miss' },
             stepSignal,
           )
-          if (recovered === null) {
-            return {
-              ok: false,
-              skillId: recipe.id,
-              completedSteps,
-              totalSteps,
-              elapsedMs: Math.max(0, Date.now() - startedAt),
-              error: `observation: 技能「${recipe.id}」第 ${String(step.stepIndex + 1)} 步单步自愈恢复失败`,
-            }
-          }
-          if (recovered.action !== undefined) {
-            recoveredAction = recovered.action
-          }
+          if (recovered === null) return failReplay(`observation: 技能「${recipe.id}」第 ${String(step.stepIndex + 1)} 步单步自愈恢复失败`)
+          recoveredAction = recovered.action
           if (recovered.x !== undefined && recovered.y !== undefined) {
             resolvedCoords = { x: Math.round(recovered.x), y: Math.round(recovered.y) }
           }
           if (recovered.elementName !== undefined || recovered.automationId !== undefined) {
             renderedSelector = {
               ...renderedSelector,
-              ...(recovered.elementName === undefined ? {} : { name: recovered.elementName }),
-              ...(recovered.automationId === undefined ? {} : { automationId: recovered.automationId }),
+              ...pickDefined({ name: recovered.elementName, automationId: recovered.automationId }),
             }
           }
         }
-
-        if (matchedElement !== undefined) {
-          resolvedCoords = matchedElement.center
-        } else if (matchedOcrLine !== undefined) {
-          resolvedCoords = matchedOcrLine.center
-        }
-      } else if (PASSWORD_GUARDED_ACTIONS.has(step.action) && !inspectedTargetsForPassword.has(targetLabel)) {
-        inspectedTargetsForPassword.add(targetLabel)
-        const passwordScan = await runtime.backend.inspectScreen(
-          { target: targetLabel, includeScreenshot: false, includeUiTree: true },
-          stepSignal,
-        ).catch(() => undefined)
-        recordPasswordNodes(passwordScan?.uiTree?.elements)
+        if (matchedElement !== undefined) resolvedCoords = matchedElement.center
+        else if (matchedOcrLine !== undefined) resolvedCoords = matchedOcrLine.center
+      } else if (PASSWORD_GUARDED_ACTIONS.has(step.action)) {
+        await preScanPasswordBoxes(targetLabel, stepSignal, 'skill-store password box pre-scan')
       }
 
       const effectiveTarget = recoveredAction !== undefined
@@ -1154,9 +744,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         ? recoveredAction.target.trim()
         : targetLabel
       const effectiveActionKind = recoveredAction?.kind ?? step.action
-      const effectiveKeys = recoveredAction?.kind === 'hotkey'
-        ? recoveredAction.keys
-        : step.keys
+      const effectiveKeys = recoveredAction?.kind === 'hotkey' ? recoveredAction.keys : step.keys
       const effectiveElementName = (recoveredAction !== undefined && 'name' in recoveredAction && typeof recoveredAction.name === 'string'
         ? recoveredAction.name
         : undefined) ?? matchedElement?.name ?? renderedSelector?.name
@@ -1171,71 +759,37 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         ? { x: Math.round(recoveredAction.x), y: Math.round(recoveredAction.y) }
         : resolvedCoords
 
-      if (
-        effectiveTarget !== targetLabel
-        && PASSWORD_GUARDED_ACTIONS.has(effectiveActionKind)
-        && !inspectedTargetsForPassword.has(effectiveTarget)
-      ) {
-        inspectedTargetsForPassword.add(effectiveTarget)
-        const recoveredScan = await runtime.backend.inspectScreen(
-          { target: effectiveTarget, includeScreenshot: false, includeUiTree: true },
-          stepSignal,
-        ).catch(() => undefined)
-        recordPasswordNodes(recoveredScan?.uiTree?.elements)
+      if (effectiveTarget !== targetLabel && PASSWORD_GUARDED_ACTIONS.has(effectiveActionKind)) {
+        await preScanPasswordBoxes(effectiveTarget, stepSignal, 'skill-store recovered password scan')
       }
 
-      const isPasswordGuardedAction = PASSWORD_GUARDED_ACTIONS.has(effectiveActionKind)
-        || PASSWORD_GUARDED_ACTIONS.has(step.action)
-      const hitsKnownPasswordBox = effectiveCoords !== undefined
-        && knownPasswordNodes.some(node => isPointInPasswordNodeBounds(effectiveCoords, node))
-      const selectorAutomationIds = new Set<string>(
-        [effectiveAutomationId, renderedSelector?.automationId]
-          .filter((v): v is string => v !== undefined && v.trim().length > 0)
-          .map(v => v.trim()),
+      const isPasswordGuarded = PASSWORD_GUARDED_ACTIONS.has(effectiveActionKind) || PASSWORD_GUARDED_ACTIONS.has(step.action)
+      const selectorAutoIds = new Set(
+        [effectiveAutomationId, renderedSelector?.automationId].map(v => v?.trim()).filter((v): v is string => Boolean(v)),
       )
-      const selectorNamesLower = new Set<string>(
-        [effectiveElementName, renderedSelector?.name]
-          .filter((v): v is string => v !== undefined && v.trim().length > 0)
-          .map(v => v.trim().toLowerCase()),
+      const selectorNamesLower = new Set(
+        [effectiveElementName, renderedSelector?.name].map(v => v?.trim().toLowerCase()).filter((v): v is string => Boolean(v)),
       )
-      const matchesKnownPasswordSelector = (selectorAutomationIds.size > 0 || selectorNamesLower.size > 0)
-        && knownPasswordNodes.some((node) => {
-          if (node.automationId !== undefined && selectorAutomationIds.has(node.automationId.trim())) {
-            return true
-          }
-          const nodeNameLower = node.name.trim().toLowerCase()
-          if (nodeNameLower.length > 0 && selectorNamesLower.has(nodeNameLower)) {
-            return true
-          }
-          return false
-        })
-      const matchesPasswordSemantic = isPasswordSelector(renderedSelector)
+      const hitsPasswordTarget =
+        matchedElement?.isPassword === true
+        || (effectiveCoords !== undefined && knownPasswordNodes.some(node => isPointInPasswordNodeBounds(effectiveCoords, node)))
+        || ((selectorAutoIds.size > 0 || selectorNamesLower.size > 0) && knownPasswordNodes.some(node =>
+          (node.automationId !== undefined && selectorAutoIds.has(node.automationId.trim()))
+          || (node.name.trim().length > 0 && selectorNamesLower.has(node.name.trim().toLowerCase())),
+        ))
+        || isPasswordSelector(renderedSelector)
         || (effectiveElementName !== undefined && PASSWORD_SELECTOR_RE.test(effectiveElementName))
         || (effectiveAutomationId !== undefined && PASSWORD_SELECTOR_RE.test(effectiveAutomationId))
-
-      if (
-        isPasswordGuardedAction
-        && (matchedElement?.isPassword === true || hitsKnownPasswordBox || matchesKnownPasswordSelector || matchesPasswordSemantic)
-      ) {
-        return {
-          ok: false,
-          skillId: recipe.id,
-          completedSteps,
-          totalSteps,
-          elapsedMs: Math.max(0, Date.now() - startedAt),
-          pendingR2StepIndex: step.stepIndex,
-          error: 'observation: 密码框禁止自动回放操作 (CONTROL_DENIED)',
-        }
+      if (isPasswordGuarded && hitsPasswordTarget) {
+        return failReplay('observation: 密码框禁止自动回放操作 (CONTROL_DENIED)', step.stepIndex)
       }
 
       let activeWindowMeta = cachedActiveWindowMeta
       if (
         effectiveTarget !== targetLabel
         || effectiveTarget !== cachedWindowsTarget
-        || (
-          recoveredAction !== undefined
-          && (!doesMetaCoverTarget(activeWindowMeta, effectiveTarget) || parseScreenScope(effectiveTarget) !== undefined)
-        )
+        || (recoveredAction !== undefined
+          && (!doesMetaCoverTarget(activeWindowMeta, effectiveTarget) || parseScreenScope(effectiveTarget) !== undefined))
       ) {
         activeWindowMeta = await resolveWindowMetaForTarget(effectiveTarget, stepSignal)
         cachedWindowsTarget = effectiveTarget
@@ -1246,121 +800,70 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         tier: 'control' as const,
         rawTarget: effectiveTarget,
         actionKind: effectiveActionKind,
-        ...(effectiveElementName === undefined ? {} : { elementName: effectiveElementName }),
-        ...(effectiveAutomationId === undefined ? {} : { automationId: effectiveAutomationId }),
-        ...(matchedOcrLine !== undefined ? { ocrText: matchedOcrLine.text } : {}),
-        ...(activeWindowMeta.title !== undefined ? { windowTitle: activeWindowMeta.title } : {}),
-        ...(activeWindowMeta.processName !== undefined ? { processName: activeWindowMeta.processName } : {}),
-        ...(effectiveKeys !== undefined ? { keys: effectiveKeys } : {}),
         skillStepRiskTier: step.riskTier,
+        ...pickDefined({
+          elementName: effectiveElementName,
+          automationId: effectiveAutomationId,
+          ocrText: matchedOcrLine?.text,
+          windowTitle: activeWindowMeta.title,
+          processName: activeWindowMeta.processName,
+          keys: effectiveKeys,
+        }),
       }
       const riskEval = classifyObservationRisk(riskInput)
-
-      if (riskEval.rule.tier === 'R2') {
-        const previewShot = await runtime.backend.inspectScreen(
-          { target: effectiveTarget, includeScreenshot: true, includeUiTree: false },
-          stepSignal,
-        ).catch(() => undefined)
-        const targetBounds = matchedElement?.bounds
-          ?? matchedOcrLine?.bounds
-          ?? (effectiveCoords !== undefined
-            ? { x: Math.max(0, effectiveCoords.x - 24), y: Math.max(0, effectiveCoords.y - 14), w: 48, h: 28 }
-            : undefined)
-        const triggerReason = riskEval.triggerReason ?? '技能步骤标记为高风险 R2'
-
-        const snippetText = matchedOcrLine?.text ?? effectiveElementName
-        if (runtime.consent !== undefined && runtime.agent !== undefined) {
-          const authCtx: AuthorizeRiskContext = {
-            riskInput: {
-              ...riskInput,
-              skillStepRiskTier: 'R2',
-            },
-            actionSummary: `技能回放 R2 确认：${recipe.name} 第 ${String(step.stepIndex + 1)} 步 (${effectiveActionKind})`,
-            ...(activeWindowMeta.windowId === undefined ? {} : { windowId: activeWindowMeta.windowId }),
-            ...(activeWindowMeta.pid === undefined ? {} : { pid: activeWindowMeta.pid }),
-            ...(activeWindowMeta.exePath === undefined ? {} : { exePath: activeWindowMeta.exePath }),
-            ...(effectiveElementName === undefined ? {} : { controlName: effectiveElementName }),
-            ...(targetBounds === undefined ? {} : { bounds: targetBounds }),
-            ...(snippetText === undefined ? {} : { ocrOrUiaSnippet: snippetText }),
-            ...(previewShot?.screenshotPng === undefined ? {} : { screenshotPng: previewShot.screenshotPng }),
-            ...(previewShot?.captureGeometry === undefined ? {} : { screenshotGeometry: previewShot.captureGeometry }),
-          }
-          try {
-            await runtime.consent.authorize(runtime.agent, 'control', effectiveTarget, stepSignal, authCtx)
-          } catch (err: unknown) {
-            return {
-              ok: false,
-              skillId: recipe.id,
-              completedSteps,
-              totalSteps,
-              elapsedMs: Math.max(0, Date.now() - startedAt),
-              pendingR2StepIndex: step.stepIndex,
-              error: err instanceof Error ? err.message : String(err),
-            }
-          }
-        } else if (runtime.onR2Confirm !== undefined) {
+      const isR2 = riskEval.rule.tier === 'R2'
+      const previewShot = isR2
+        ? await runtime.backend.inspectScreen({ target: effectiveTarget, includeScreenshot: true, includeUiTree: false }, stepSignal)
+          .catch((error: unknown) => {
+            reportObservationUnexpectedFallback('skill-store R2 preview screenshot', error, 'policy')
+            return undefined
+          })
+        : undefined
+      const targetBounds = !isR2 ? undefined : (
+        matchedElement?.bounds ?? matchedOcrLine?.bounds
+        ?? (effectiveCoords === undefined
+          ? undefined
+          : { x: Math.max(0, effectiveCoords.x - 24), y: Math.max(0, effectiveCoords.y - 14), w: 48, h: 28 })
+      )
+      const triggerReason = riskEval.triggerReason ?? '技能步骤标记为高风险 R2'
+      if (runtime.consent !== undefined && runtime.agent !== undefined) {
+        const authCtx: AuthorizeRiskContext = {
+          riskInput: isR2 ? { ...riskInput, skillStepRiskTier: 'R2' } : riskInput,
+          actionSummary: `${isR2 ? '技能回放 R2 确认' : '技能回放控制'}：${recipe.name} 第 ${String(step.stepIndex + 1)} 步 (${effectiveActionKind})`,
+          ...pickDefined({
+            windowId: activeWindowMeta.windowId,
+            pid: activeWindowMeta.pid,
+            exePath: activeWindowMeta.exePath,
+            controlName: effectiveElementName,
+            bounds: targetBounds,
+            ocrOrUiaSnippet: isR2 ? (matchedOcrLine?.text ?? effectiveElementName) : undefined,
+            screenshotPng: previewShot?.screenshotPng,
+            screenshotGeometry: previewShot?.captureGeometry,
+          }),
+        }
+        try {
+          await runtime.consent.authorize(runtime.agent, 'control', effectiveTarget, stepSignal, authCtx)
+        } catch (err: unknown) {
+          return failReplay(errorMessage(err), isR2 ? step.stepIndex : undefined)
+        }
+      } else if (isR2) {
+        if (runtime.onR2Confirm !== undefined) {
           const approved = await runtime.onR2Confirm({
             skillId: recipe.id,
             step,
             target: effectiveTarget,
             triggerReason,
-            ...(previewShot?.screenshotPng === undefined ? {} : { screenshotPng: previewShot.screenshotPng }),
-            ...(targetBounds === undefined ? {} : { bounds: targetBounds }),
+            ...pickDefined({ screenshotPng: previewShot?.screenshotPng, bounds: targetBounds }),
           })
-          if (!approved) {
-            return {
-              ok: false,
-              skillId: recipe.id,
-              completedSteps,
-              totalSteps,
-              elapsedMs: Math.max(0, Date.now() - startedAt),
-              pendingR2StepIndex: step.stepIndex,
-              error: `observation: 技能第 ${String(step.stepIndex + 1)} 步 R2 确认被拒绝 (${triggerReason})`,
-            }
-          }
+          if (!approved) return failReplay(`observation: 技能第 ${String(step.stepIndex + 1)} 步 R2 确认被拒绝 (${triggerReason})`, step.stepIndex)
         } else {
-          return {
-            ok: false,
-            skillId: recipe.id,
-            completedSteps,
-            totalSteps,
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            pendingR2StepIndex: step.stepIndex,
-            error: `observation: 技能第 ${String(step.stepIndex + 1)} 步为 R2 高风险操作（${triggerReason}），已强制暂停等待截图确认`,
-          }
-        }
-      } else if (runtime.consent !== undefined && runtime.agent !== undefined) {
-        try {
-          await runtime.consent.authorize(runtime.agent, 'control', effectiveTarget, stepSignal, {
-            riskInput,
-            actionSummary: `技能回放控制：${recipe.name} 第 ${String(step.stepIndex + 1)} 步 (${effectiveActionKind})`,
-            ...(activeWindowMeta.windowId === undefined ? {} : { windowId: activeWindowMeta.windowId }),
-            ...(activeWindowMeta.pid === undefined ? {} : { pid: activeWindowMeta.pid }),
-            ...(activeWindowMeta.exePath === undefined ? {} : { exePath: activeWindowMeta.exePath }),
-            ...(effectiveElementName === undefined ? {} : { controlName: effectiveElementName }),
-          })
-        } catch (err: unknown) {
-          return {
-            ok: false,
-            skillId: recipe.id,
-            completedSteps,
-            totalSteps,
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            error: err instanceof Error ? err.message : String(err),
-          }
+          return failReplay(`observation: 技能第 ${String(step.stepIndex + 1)} 步为 R2 高风险操作（${triggerReason}），已强制暂停等待截图确认`, step.stepIndex)
         }
       }
 
-      const actionsToDispatch: readonly ObservationAtomicAction[] = recoveredAction !== undefined
+      const actionsToDispatch = recoveredAction !== undefined
         ? [recoveredAction]
-        : buildAtomicActionsFromStep(
-          step,
-          effectiveTarget,
-          renderedText,
-          effectiveCoords,
-          renderedSelector,
-          matchedElement !== undefined,
-        )
+        : buildAtomicActionsFromStep(step, effectiveTarget, renderedText, effectiveCoords, renderedSelector, matchedElement !== undefined)
 
       for (const atomicAction of actionsToDispatch) {
         assertSignalNotAborted(stepSignal)
@@ -1370,35 +873,18 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
             atomicAction,
             {
               deliveryMode: 'background',
-              ...(matchedElement?.elementToken === undefined ? {} : { elementToken: matchedElement.elementToken }),
-              ...(matchedElement?.snapshotId === undefined ? {} : { snapshotId: matchedElement.snapshotId }),
+              ...pickDefined({ elementToken: matchedElement?.elementToken, snapshotId: matchedElement?.snapshotId }),
             },
             stepSignal,
           )
         } else if (runtime.backend.performAction !== undefined) {
           dispatchReceipt = await runtime.backend.performAction(atomicAction, stepSignal)
         } else {
-          return {
-            ok: false,
-            skillId: recipe.id,
-            completedSteps,
-            totalSteps,
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            error: 'observation: 当前后端未挂载 performAction 控制执行驱动',
-          }
+          return failReplay('observation: 当前后端未挂载 performAction 控制执行驱动')
         }
         if (dispatchReceipt.escalated === true) {
-          const escReason = typeof dispatchReceipt.escalationReason === 'string'
-            ? dispatchReceipt.escalationReason
-            : 'route_unavailable'
-          return {
-            ok: false,
-            skillId: recipe.id,
-            completedSteps,
-            totalSteps,
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            error: `observation: 技能第 ${String(step.stepIndex + 1)} 步触发 ActionEscalation (${escReason})，已中止回放`,
-          }
+          const escReason = typeof dispatchReceipt.escalationReason === 'string' ? dispatchReceipt.escalationReason : 'route_unavailable'
+          return failReplay(`observation: 技能第 ${String(step.stepIndex + 1)} 步触发 ActionEscalation (${escReason})，已中止回放`)
         }
       }
 
@@ -1420,28 +906,14 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
           stepSignal,
         )
         if (!verifyOut.ok) {
-          return {
-            ok: false,
-            skillId: recipe.id,
-            completedSteps,
-            totalSteps,
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            error: `observation: 第 ${String(step.stepIndex + 1)} 步状态校验未通过 (${verifyOut.reason ?? 'verify_state_failed'})`,
-          }
+          return failReplay(`observation: 第 ${String(step.stepIndex + 1)} 步状态校验未通过 (${verifyOut.reason ?? 'verify_state_failed'})`)
         }
       }
 
-      void stepStartedAt
       completedSteps += 1
     }
 
-    return {
-      ok: true,
-      skillId: recipe.id,
-      completedSteps,
-      totalSteps,
-      elapsedMs: Math.max(0, Date.now() - startedAt),
-    }
+    return { ok: true, skillId: recipe.id, completedSteps, totalSteps, elapsedMs: Math.max(0, Date.now() - startedAt) }
   }
 }
 

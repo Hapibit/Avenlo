@@ -84,7 +84,11 @@ function stopAudioElement(audio: HTMLAudioElement): void {
     if (typeof audio.pause === 'function') audio.pause()
     if (typeof audio.removeAttribute === 'function') audio.removeAttribute('src')
     if (typeof audio.load === 'function') audio.load()
-  } catch { /* 合成 DOM 或无媒体后端环境下静默忽略清理异常。 */ }
+  } catch (error: unknown) {
+    if (!(error instanceof DOMException || error instanceof TypeError)) {
+      console.warn('pet-voice-pack: audio cleanup fallback', error instanceof Error ? error.name : typeof error)
+    }
+  }
 }
 
 /**
@@ -129,10 +133,17 @@ export function createPetVoicePackPlayer(options: PetVoicePackOptions): PetVoice
       audio.volume = volume
       try {
         audio.currentTime = 0
-      } catch { /* 部分 mock Audio 只读 currentTime。 */ }
+      } catch (seekError: unknown) {
+        if (!(seekError instanceof DOMException || seekError instanceof TypeError)) {
+          console.warn('pet-voice-pack: reset currentTime fallback', seekError instanceof Error ? seekError.name : typeof seekError)
+        }
+      }
       activeAudio = audio
-      void Promise.resolve(audio.play()).catch(() => {
+      void Promise.resolve(audio.play()).catch((error: unknown) => {
         if (activeAudio === audio) activeAudio = undefined
+        if (!(error instanceof DOMException && error.name === 'NotAllowedError')) {
+          console.debug('pet-voice-pack: audio playback skipped:', error)
+        }
       })
       return true
     } catch {

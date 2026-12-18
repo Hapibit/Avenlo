@@ -361,7 +361,14 @@ export function formatFriendlySessionLabel(id: string, rawLabel: string | undefi
 export function validPlanItem(item: DayPlanItem): boolean {
   const start = planMinute(item.start, false)
   const end = planMinute(item.end, true)
-  return start !== null && end !== null && start < end && item.activity.trim().length > 0
+  return start !== null
+    && end !== null
+    && start < end
+    && item.activity.trim().length > 0
+    && Array.from(item.activity).length <= 40
+    && Array.from(item.location).length <= 40
+    && Array.from(item.detail).length <= 160
+    && Array.from(item.with).length <= 40
 }
 
 /**

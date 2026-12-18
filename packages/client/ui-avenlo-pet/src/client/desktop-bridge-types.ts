@@ -135,16 +135,24 @@ export interface PetVoiceState {
   muted?: boolean
 }
 
+/** Local presentation origin. Never sent to a speech provider. */
+interface PetCallIntent {
+  readonly pet: true
+  readonly petId?: string
+}
+
 /** 一个明确 Session 的唯一语音会话；与现有语音模块共用实例。 */
 export interface PetVoiceSession {
+  readonly callOwner?: 'chat' | 'skydive' | 'pet'
+  readonly petCallId?: string | undefined
   readonly snapshot: PetVoiceState
   subscribe(listener: (state: PetVoiceState) => void): () => void
-  start(): Promise<void>
+  start(intent?: PetCallIntent): Promise<void>
   stop(): Promise<void>
   stopConfirmed?(): Promise<void>
   interrupt(): void
   toggleMute(): void
-  setPushToTalk?(active: boolean): Promise<void> | void
+  setPushToTalk?(active: boolean, intent?: PetCallIntent): Promise<void> | void
 }
 
 /** 由现有语音拥有者跨桌宠挂载维护的停止确认门槛。 */
@@ -158,7 +166,7 @@ export interface PetVoiceStopFence {
 export interface PetVoiceControl {
   sessionOf(sessionId: string): PetVoiceSession
   activeSessionId?(): string | undefined
-  setPushToTalk?(active: boolean, sessionId?: string): Promise<boolean | void> | void
+  setPushToTalk?(active: boolean, sessionId?: string, intent?: PetCallIntent): Promise<boolean | void> | void
   recordUtterance?(options?: { maxDurationMs?: number; signal?: AbortSignal; onAutoStop?: () => void }): Promise<{
     stop(): Promise<string>
     cancel(): void
@@ -184,7 +192,7 @@ export interface PetVoiceParticipant {
   leave(generation?: number): Promise<void>
 }
 
-/** 多个桌宠桥共享的一次通话协调；底层语音会话仍由 avenloVoice 拥有。 */
+/** 多个桌宠桥共享拨号协调器，只有发起通话的桌宠可接收状态和操作通话。 */
 export interface PetVoiceCoordinator {
   participant(petId: string): PetVoiceParticipant
   dispose(): Promise<void>
@@ -203,6 +211,20 @@ export interface PetVoiceCoordinatorOptions {
   sessionFailedText: string
   onError(this: void, error: unknown): void
   onRecovered?(this: void): void
+}
+
+/** Active streaming ASR utterance session sending 16 kHz PCM16 frames over WebSocket. */
+export interface PetStreamingSpeechRecorder {
+  finish(): Promise<string>
+  cancel(): void
+}
+
+/** Options for starting a streaming ASR utterance capture session. */
+export interface PetStreamingSpeechOptions {
+  readonly maxDurationMs?: number
+  readonly signal?: AbortSignal
+  readonly onPartial?: (text: string) => void
+  readonly onAutoStop?: () => void
 }
 
 /** Native availability is checked at mount; browsers do not create a fake carrier. */
@@ -250,6 +272,8 @@ export interface PetBridgeOptions {
     stop(): Promise<string>
     cancel(): void
   }>
+  /** 全流式 16 kHz PCM16 WebSocket ASR 录音器；可用时实时上屏 partial 并直接提交 done 文本，否则回退 `recordSpeech`。 */
+  recordSpeechStream?(this: void, options?: PetStreamingSpeechOptions): Promise<PetStreamingSpeechRecorder>
   onError(this: void, error: unknown): void
   /** 载体重新完成一次激活后清除瞬态错误横幅。 */
   onAlive?(this: void): void
@@ -391,4 +415,67 @@ export function sanitizeNoticeText(raw: string, maxLength = 256): string {
     result += ch
   }
   return result.trim()
+}
+
+/**
+ * Map `items` asynchronously with bounded sliding-window concurrency, preserving input order.
+ * @param items - Ordered input elements to process.
+ * @param limit - Maximum concurrent workers in flight.
+ * @param run - Async mapper called with each item and its original index.
+ * @returns Ordered resolved results array.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  const iterator = items.entries()
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    for (const [index, item] of iterator) {
+      results[index] = await run(item, index)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+/**
+ * Build a wire-safe `companion-state` desktop command payload from a partial companion state snapshot.
+ * @param generation - Active pet renderer generation.
+ * @param payloadState - Normalized companion state including optional `voiceCallActive` flag.
+ * @returns Wire command accepted by `PetDesktopApi.command`.
+ */
+export function buildCompanionStateCommand(
+  generation: number,
+  payloadState: PetCompanionState,
+): Extract<import('@deepseek-ai/dsh-avenlo-pet/desktop').PetDesktopCommand, { kind: 'companion-state' }> {
+  return {
+    kind: 'companion-state',
+    generation,
+    ...(payloadState.petName === undefined ? {} : { petName: payloadState.petName }),
+    ...(payloadState.mood === undefined ? {} : { mood: { ...payloadState.mood } }),
+    ...(payloadState.vitals === undefined ? {} : { vitals: { ...payloadState.vitals } }),
+    ...(payloadState.resting === undefined ? {} : { resting: payloadState.resting }),
+    ...(payloadState.activity === undefined ? {} : { activity: payloadState.activity }),
+    ...(payloadState.moodLabel === undefined ? {} : { moodLabel: payloadState.moodLabel }),
+    ...(payloadState.anger === undefined ? {} : { anger: payloadState.anger }),
+    ...(payloadState.primarySide === undefined ? {} : { primarySide: payloadState.primarySide }),
+    ...(payloadState.vibePreset === undefined ? {} : { vibePreset: payloadState.vibePreset }),
+    ...(payloadState.fullscreenSuppressed === undefined ? {} : { fullscreenSuppressed: payloadState.fullscreenSuppressed }),
+    ...(payloadState.silent === undefined ? {} : { silent: payloadState.silent }),
+    ...(payloadState.voiceCallActive === undefined ? {} : { voiceCallActive: payloadState.voiceCallActive }),
+  }
+}
+
+/**
+ * Log optional desktop bridge degradations without triggering user-facing failure banners.
+ * @param scope - Short diagnostic context label.
+ * @param error - Caught error value.
+ * @param signal - Optional cancellation signal; aborted callers suppress logging.
+ */
+export function reportOptionalBridgeFailure(scope: string, error: unknown, signal?: AbortSignal): void {
+  if (signal?.aborted === true || (error instanceof DOMException && error.name === 'AbortError')) return
+  console.debug(`[ui-avenlo-pet] ${scope}:`, error)
 }

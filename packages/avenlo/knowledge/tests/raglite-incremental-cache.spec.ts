@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync, StatementSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { WorkerTaskAbortedError } from '../src/codfish/search.ts'
-import { cosine, normalizeVector } from '../src/codfish/tokenize.ts'
+import { WorkerTaskAbortedError } from '../src/shared/abort.ts'
+import { cosine, normalizeVector } from '../src/shared/vector.ts'
 import {
   closeRagliteDatabases,
   executeRagliteRemove,

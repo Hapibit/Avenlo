@@ -638,7 +638,7 @@ it('escalates maxTokens after max-tokens truncation, picks low reasoningEffort, 
   })
 })
 
-it('extracts first balanced JSON object with braces/escapes in strings and falls back when ephemeral fails or returns invalid JSON', async () => {
+it('extracts first balanced JSON object with braces/escapes in strings, sizes maxOutputTokens by kind, avoids duplicate fallback on invalid JSON, and bounds hung calls with timeout', async () => {
   const h = await fixture()
   const provideFn: unknown = Reflect.get(h.ctx, 'provide')
   if (typeof provideFn === 'function') {
@@ -662,28 +662,68 @@ it('extracts first balanced JSON object with braces/escapes in strings and falls
   }) as never)
 
   // 1) Ephemeral throws non-aborted error -> falls back to direct LLM
-  const ephemeralSpy = vi.spyOn(h.a, 'tryGenerateEphemeral')
-    .mockRejectedValueOnce(new Error('ephemeral transient failure'))
+  const seenMaxOutputTokens: number[] = []
+  const origEphemeral = h.a.tryGenerateEphemeral.bind(h.a)
+  const ephemeralSpy = vi.spyOn(h.a, 'tryGenerateEphemeral').mockImplementation(async (input) => {
+    if (input.maxOutputTokens !== undefined) seenMaxOutputTokens.push(input.maxOutputTokens)
+    return origEphemeral(input)
+  })
+  ephemeralSpy.mockRejectedValueOnce(new Error('ephemeral transient failure'))
   await h.bridge.generateSilently('diary', '2026-11-13', signal(), { preferredAgent: h.a })
   expect(llmCallCount).toBe(1)
   expect(h.store.lifeOverview('2026-11-13').diary.at(-1)?.text).toBe('回退直连生成的日记内容')
 
-  // 2) Ephemeral returns truncated/invalid JSON -> falls back to direct LLM
-  ephemeralSpy.mockResolvedValueOnce({ kind: 'text', text: '{"text":"截断的未闭合' })
+  // 2) Ephemeral returns truncated/invalid JSON -> rejects cleanly WITHOUT triggering a second fallback LLM call
+  ephemeralSpy.mockImplementationOnce(async (input) => {
+    if (input.maxOutputTokens !== undefined) seenMaxOutputTokens.push(input.maxOutputTokens)
+    return { kind: 'text', text: '{"text":"截断的未闭合' }
+  })
+  await expect(
+    h.bridge.generateSilently('diary', '2026-11-14', signal(), { preferredAgent: h.a }),
+  ).rejects.toThrow(/有效 JSON|JSON/u)
+  expect(llmCallCount).toBe(1)
+
+  // 3) Ephemeral returns transport 'unavailable' -> falls back to direct LLM cleanly
+  ephemeralSpy.mockImplementationOnce(async (input) => {
+    if (input.maxOutputTokens !== undefined) seenMaxOutputTokens.push(input.maxOutputTokens)
+    return { kind: 'unavailable' }
+  })
   await h.bridge.generateSilently('diary', '2026-11-14', signal(), { preferredAgent: h.a })
   expect(llmCallCount).toBe(2)
   expect(h.store.lifeOverview('2026-11-14').diary.at(-1)?.text).toBe('回退直连生成的日记内容')
 
-  // 3) Ephemeral returns valid balanced JSON with string braces/escapes & trailing prose -> accepted directly
-  ephemeralSpy.mockResolvedValueOnce({
-    kind: 'text',
-    text: '```json\n{"text":"今天写了 \\"} 花括号测试 } 也很顺利","moodLabel":"开心"}\n```\n说明：额外 {prose}',
+  // 4) Ephemeral returns valid balanced JSON with string braces/escapes & trailing prose -> accepted directly
+  ephemeralSpy.mockImplementationOnce(async (input) => {
+    if (input.maxOutputTokens !== undefined) seenMaxOutputTokens.push(input.maxOutputTokens)
+    return {
+      kind: 'text',
+      text: '```json\n{"text":"今天写了 \\"} 花括号测试 } 也很顺利","moodLabel":"开心"}\n```\n说明：额外 {prose}',
+    }
   })
   await h.bridge.generateSilently('diary', '2026-11-15', signal(), { preferredAgent: h.a })
   expect(llmCallCount).toBe(2)
   expect(h.store.lifeOverview('2026-11-15').diary.at(-1)?.text).toBe('今天写了 "} 花括号测试 } 也很顺利')
 
-  // 4) Ephemeral rejects when signal is aborted -> rethrows without falling back
+  // Verify kind-based maxOutputTokens sizing (diary=1024, weekly=1536, dayplan=2048)
+  ephemeralSpy.mockImplementationOnce(async (input) => {
+    if (input.maxOutputTokens !== undefined) seenMaxOutputTokens.push(input.maxOutputTokens)
+    return { kind: 'text', text: JSON.stringify({ text: '本周复盘内容足够完整。' }) }
+  })
+  await h.bridge.generateSilently('weekly', '2026-11-15', signal(), { preferredAgent: h.a })
+  ephemeralSpy.mockImplementationOnce(async (input) => {
+    if (input.maxOutputTokens !== undefined) seenMaxOutputTokens.push(input.maxOutputTokens)
+    return {
+      kind: 'text',
+      text: JSON.stringify({
+        title: '计划', mood: '平和', dayType: '周末', hint: '轻松',
+        items: [{ start: '00:00', end: '24:00', activity: '休息', location: '虚拟小屋', detail: '', with: '' }],
+      }),
+    }
+  })
+  await h.bridge.generateSilently('dayplan', '2026-11-15', signal(), { preferredAgent: h.a })
+  expect(seenMaxOutputTokens.slice(-3)).toEqual([1024, 1536, 2048])
+
+  // 5) Ephemeral rejects when signal is aborted -> rethrows without falling back
   const abortController = new AbortController()
   ephemeralSpy.mockImplementationOnce(async () => {
     abortController.abort(new Error('user aborted'))
@@ -692,6 +732,13 @@ it('extracts first balanced JSON object with braces/escapes in strings and falls
   await expect(
     h.bridge.generateSilently('diary', '2026-11-16', abortController.signal, { preferredAgent: h.a }),
   ).rejects.toThrow('aborted during ephemeral')
+  expect(llmCallCount).toBe(2)
+
+  // 6) Hung ephemeral / hung fallback LLM stream aborts deterministically via AbortSignal.timeout
+  ephemeralSpy.mockImplementationOnce(() => new Promise(() => {}))
+  await expect(
+    h.bridge.generateSilently('diary', '2026-11-17', signal(), { preferredAgent: h.a, timeoutMs: 25 }),
+  ).rejects.toThrow(/timeout|timed out|超时|aborted/iu)
   expect(llmCallCount).toBe(2)
 })
 

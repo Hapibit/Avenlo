@@ -4,7 +4,7 @@
  */
 import type React from 'react'
 import { useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import { Button, Input, isImeComposing, Modal, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, isImeComposing, Modal, RangeField, Switch, Tag, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   PersonaRecord,
@@ -61,317 +61,40 @@ type Props = CompanionPageView & { t: PropsLocale<typeof NS>['t']
   drafts: CompanionEditDrafts
   setDrafts: Dispatch<SetStateAction<CompanionEditDrafts>> }
 
-/** Stable starting archetype preset that populates identity & style drafts without auto-saving. */
-export interface CompanionArchetypePreset {
-  readonly id: 'dafeiyu-desk' | 'calm-architect' | 'sharp-buddy' | 'gentle-study'
-  readonly labelKey: MemoryKey
-  readonly tagKey: MemoryKey
-  readonly identityNameKey: MemoryKey
-  readonly descriptionKey: MemoryKey
-  readonly customPromptKey: MemoryKey
-  readonly style: Readonly<Omit<CompanionStyle, 'custom'>>
+import {
+  ADDRESS_SCENE_LABELS,
+  COMPANION_ARCHETYPE_PRESETS,
+  type CompanionArchetypePreset,
+  EditorBar,
+  normalizeAddressList,
+  normalizePlayfulness,
+  normalizeProactivity,
+  parseSwearWords,
+  personaBaseOf,
+  PersonaPreview,
+  resolveArchetypeStyle,
+  sameCompanionStyle,
+  samePersonaBase,
+  samePersonaIdentity,
+  samePersonaStyle,
+  sameUserAddresses,
+  sameWords,
+} from './companion-settings-helpers.tsx'
+export {
+  COMPANION_ARCHETYPE_PRESETS,
+  type CompanionArchetypePreset,
+  normalizePlayfulness,
+  normalizeProactivity,
+  parseSwearWords,
+  personaBaseOf,
+  sameCompanionStyle,
+  samePersonaBase,
+  samePersonaIdentity,
+  samePersonaStyle,
+  sassFromPlayfulness,
 }
 
-/** Four curated companion starting archetypes; applying only fills editable drafts. */
-export const COMPANION_ARCHETYPE_PRESETS: readonly CompanionArchetypePreset[] = [
-  {
-    id: 'dafeiyu-desk',
-    labelKey: 'archetypeDafeiyuName',
-    tagKey: 'archetypeDafeiyuTag',
-    identityNameKey: 'archetypeDafeiyuIdentityName',
-    descriptionKey: 'archetypeDafeiyuDescription',
-    customPromptKey: 'archetypeDafeiyuCustomPrompt',
-    style: {
-      length: 'short',
-      sass: 1,
-      playfulness: 58,
-      proactivity: 55,
-      cute: 1,
-      action: 1,
-      swearLevel: 'off',
-      swearWords: [],
-      filler: true,
-      selfMock: true,
-    },
-  },
-  {
-    id: 'calm-architect',
-    labelKey: 'archetypeArchitectName',
-    tagKey: 'archetypeArchitectTag',
-    identityNameKey: 'archetypeArchitectIdentityName',
-    descriptionKey: 'archetypeArchitectDescription',
-    customPromptKey: 'archetypeArchitectCustomPrompt',
-    style: {
-      length: 'short',
-      sass: 0,
-      playfulness: 12,
-      proactivity: 30,
-      cute: 0,
-      action: 0,
-      swearLevel: 'off',
-      swearWords: [],
-      filler: false,
-      selfMock: false,
-    },
-  },
-  {
-    id: 'sharp-buddy',
-    labelKey: 'archetypeSharpBuddyName',
-    tagKey: 'archetypeSharpBuddyTag',
-    identityNameKey: 'archetypeSharpBuddyIdentityName',
-    descriptionKey: 'archetypeSharpBuddyDescription',
-    customPromptKey: 'archetypeSharpBuddyCustomPrompt',
-    style: {
-      length: 'normal',
-      sass: 2,
-      playfulness: 84,
-      proactivity: 72,
-      cute: 0,
-      action: 1,
-      swearLevel: 'light',
-      swearWords: [],
-      filler: true,
-      selfMock: true,
-    },
-  },
-  {
-    id: 'gentle-study',
-    labelKey: 'archetypeGentleStudyName',
-    tagKey: 'archetypeGentleStudyTag',
-    identityNameKey: 'archetypeGentleStudyIdentityName',
-    descriptionKey: 'archetypeGentleStudyDescription',
-    customPromptKey: 'archetypeGentleStudyCustomPrompt',
-    style: {
-      length: 'normal',
-      sass: 0,
-      playfulness: 28,
-      proactivity: 45,
-      cute: 1,
-      action: 0,
-      swearLevel: 'off',
-      swearWords: [],
-      filler: false,
-      selfMock: false,
-    },
-  },
-] as const
-
-function resolveArchetypeStyle(
-  preset: CompanionArchetypePreset,
-  resolveCopy: (key: MemoryKey) => string,
-): CompanionStyle {
-  return {
-    ...preset.style,
-    swearWords: [...preset.style.swearWords],
-    custom: resolveCopy(preset.customPromptKey),
-  }
-}
-
-/**
- * Resolve playfulness (0..100), falling back from legacy sass (0|1|2 -> 15|50|85).
- * @param style - Style record or legacy partial style.
- * @returns Playfulness integer in 0..100.
- */
-export function normalizePlayfulness(style: Pick<CompanionStyle, 'sass'> & { playfulness?: number }): number {
-  return typeof style.playfulness === 'number' && Number.isInteger(style.playfulness)
-    ? style.playfulness
-    : style.sass === 0 ? 15 : style.sass === 2 ? 85 : 50
-}
-/**
- * Resolve proactivity (0..100), defaulting to 50 independently of playfulness.
- * @param style - Style record or legacy partial style.
- * @returns Proactivity integer in 0..100.
- */
-export function normalizeProactivity(style: { proactivity?: number }): number {
-  return typeof style.proactivity === 'number' && Number.isInteger(style.proactivity) ? style.proactivity : 50
-}
-export { sassFromPlayfulness }
-
-/** Copy the committed base so drafts never retain a Host object reference. */
-export function personaBaseOf(persona: Base): Base {
-  return structuredClone({ name: persona.name, description: persona.description, style: persona.style })
-}
-/** Whether the identity card's own committed fields still match the current base. */
-export function samePersonaIdentity(left: Base, right: Base): boolean {
-  return left.name === right.name && left.description === right.description
-}
-const ADDRESS_SCENE_LABELS: Readonly<Record<UserAddressScene, MemoryKey>> = {
-  default: 'userAddressesSceneDefault',
-  casual: 'userAddressesSceneCasual',
-  focus: 'userAddressesSceneFocus',
-  late_night: 'userAddressesSceneLateNight',
-  hype: 'userAddressesSceneHype',
-}
 type CompanionSettingsSection = 'identity' | 'expression' | 'growth'
-
-function normalizeAddressList(entries: readonly UserAddressEntry[] | undefined): readonly UserAddressEntry[] {
-  if (entries === undefined || entries.length === 0) return []
-  return entries
-    .map(entry => ({
-      name: entry.name.trim(),
-      ...(entry.scene === undefined || entry.scene === 'default' ? {} : { scene: entry.scene }),
-    }))
-    .filter(entry => entry.name.length > 0)
-}
-
-function sameUserAddresses(left: readonly UserAddressEntry[] | undefined, right: readonly UserAddressEntry[] | undefined): boolean {
-  const a = normalizeAddressList(left)
-  const b = normalizeAddressList(right)
-  return a.length === b.length && a.every((entry, idx) => {
-    const other = b[idx]
-    return other !== undefined && entry.name === other.name && entry.scene === other.scene
-  })
-}
-
-function formatUserAddressesSummary(entries: readonly UserAddressEntry[] | undefined, t: Props['t']): string {
-  const list = normalizeAddressList(entries)
-  if (list.length === 0) return t('userAddressesPreviewEmpty')
-  return list.map((entry) => {
-    const scene = entry.scene
-    return scene === undefined ? entry.name : `${entry.name}（${t(ADDRESS_SCENE_LABELS[scene])}）`
-  }).join('、')
-}
-
-/** Deep value comparison for the expression card; the Host always returns every style field. */
-export function sameCompanionStyle(left: CompanionStyle, right: CompanionStyle): boolean {
-  return left.length === right.length
-    && left.sass === right.sass
-    && normalizePlayfulness(left) === normalizePlayfulness(right)
-    && normalizeProactivity(left) === normalizeProactivity(right)
-    && left.cute === right.cute && left.action === right.action
-    && left.swearLevel === right.swearLevel && left.filler === right.filler
-    && left.selfMock === right.selfMock && left.custom === right.custom
-    && left.swearWords.length === right.swearWords.length && left.swearWords.every((word, index) => word === right.swearWords[index])
-    && sameUserAddresses(left.userAddresses, right.userAddresses)
-}
-/** Whether the expression card's own committed fields still match the current base. */
-export function samePersonaStyle(left: Base, right: Base): boolean { return sameCompanionStyle(left.style, right.style) }
-/** Whether both cards still rest on the same committed base. */
-export function samePersonaBase(left: Base, right: Base): boolean {
-  return samePersonaIdentity(left, right) && samePersonaStyle(left, right)
-}
-/** Parse the word list only at save time; typing keeps its separators. */
-export function parseSwearWords(value: string): string[] { return value.split(/[、,，\n]/u).map(word => word.trim()).filter(Boolean) }
-function sameWords(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((word, index) => word === right[index])
-}
-
-/** Quiet normal-flow card footer: preserves per-card sync state and independent cancel/save actions. */
-function EditorBar({ t, dirty, disabled, saveDisabled, saveLabel, draftHint, onCancel, onSave }: {
-  t: Props['t']
-  dirty: boolean
-  disabled: boolean
-  saveDisabled: boolean
-  saveLabel: string
-  draftHint?: string | undefined
-  onCancel: () => void
-  onSave: () => void
-}) {
-  return <div className={`${css.homeSaveRow} ${settings.actionBar}`} data-dirty={dirty ? 'true' : undefined}>
-    <div className={settings.syncMeta}>
-      <small className={settings.syncState} data-dirty={dirty}>{t(dirty ? 'homeUnsaved' : 'homeSynced')}</small>
-      {draftHint !== undefined && <small className={settings.baselineDraftHint}>{draftHint}</small>}
-    </div>
-    <span className={settings.actionButtons}>
-      <Button size="sm" variant="ghost" className={settings.quietActionBtn} disabled={disabled} onClick={onCancel}>
-        {t('cancelSettings')}
-      </Button>
-      <Button size="sm" variant="outline" className={settings.quietSaveBtn} disabled={saveDisabled} onClick={onSave}>
-        {saveLabel}
-      </Button>
-    </span>
-  </div>
-}
-
-function formatCuteValue(cute: number, t: Props['t']): string {
-  return cute === 0 ? t('styleCuteOff') : cute === 1 ? t('styleSometimes') : cute === 2 ? t('styleMore') : String(cute)
-}
-
-function formatActionValue(action: number, t: Props['t']): string {
-  return action === 0 ? t('styleActionOff') : action === 1 ? t('styleSometimes') : action === 2 ? t('styleActionMore') : String(action)
-}
-
-function IdentityPreviewBlock({ value, compare, t }: { value: Base; compare?: Base | undefined; t: Props['t'] }): React.JSX.Element {
-  const nameChanged = compare !== undefined && compare.name !== value.name
-  const descChanged = compare !== undefined && compare.description !== value.description
-  return <>
-    <strong data-changed={nameChanged || undefined}>{value.name}</strong>
-    <p data-changed={descChanged || undefined}>{value.description || t('descriptionEmpty')}</p>
-  </>
-}
-
-function StylePreviewBlock({ value, compare, t }: { value: Base; compare?: Base | undefined; t: Props['t'] }): React.JSX.Element {
-  const style = value.style
-  const prevStyle = compare?.style
-  const playfulness = normalizePlayfulness(style)
-  const prevPlayfulness = prevStyle === undefined ? playfulness : normalizePlayfulness(prevStyle)
-  const proactivity = normalizeProactivity(style)
-  const prevProactivity = prevStyle === undefined ? proactivity : normalizeProactivity(prevStyle)
-  const band = sassFromPlayfulness(playfulness)
-  const bandLabel = band === 0 ? t('styleGentle') : band === 1 ? t('normal') : t('styleSassy')
-  const rows: readonly { label: string; text: string; changed: boolean }[] = [
-    { label: t('length'), text: t(style.length), changed: prevStyle !== undefined && prevStyle.length !== style.length },
-    { label: t('sass'), text: `${playfulness} · ${bandLabel}`, changed: prevStyle !== undefined && prevPlayfulness !== playfulness },
-    { label: t('proactivity'), text: String(proactivity), changed: prevStyle !== undefined && prevProactivity !== proactivity },
-    { label: t('cute'), text: formatCuteValue(style.cute, t), changed: prevStyle !== undefined && prevStyle.cute !== style.cute },
-    { label: t('action'), text: formatActionValue(style.action, t), changed: prevStyle !== undefined && prevStyle.action !== style.action },
-    {
-      label: t('swearLevel'),
-      text: t(style.swearLevel === 'custom' ? 'customLevel' : style.swearLevel),
-      changed: prevStyle !== undefined && prevStyle.swearLevel !== style.swearLevel,
-    },
-    {
-      label: t('words'),
-      text: style.swearWords.join('、') || t('noWords'),
-      changed: prevStyle !== undefined && !sameWords(prevStyle.swearWords, style.swearWords),
-    },
-    { label: t('filler'), text: t(style.filler ? 'on' : 'off'), changed: prevStyle !== undefined && prevStyle.filler !== style.filler },
-    {
-      label: t('selfMock'),
-      text: t(style.selfMock ? 'on' : 'off'),
-      changed: prevStyle !== undefined && prevStyle.selfMock !== style.selfMock,
-    },
-    {
-      label: t('userAddressesTitle'),
-      text: formatUserAddressesSummary(style.userAddresses, t),
-      changed: prevStyle !== undefined && !sameUserAddresses(prevStyle.userAddresses, style.userAddresses),
-    },
-    {
-      label: t('customStyle'),
-      text: style.custom || t('noWords'),
-      changed: prevStyle !== undefined && prevStyle.custom !== style.custom,
-    },
-  ]
-  return <dl className={settings.previewValues}>
-    {rows.map(row => <div key={row.label} className={settings.previewPair} data-changed={row.changed || undefined}>
-      <dt>{row.label}</dt><dd>{row.text}</dd>
-    </div>)}
-  </dl>
-}
-
-function PersonaPreview({ value, section, compare, t }: {
-  value: Base
-  section: 'identity' | 'style' | 'all'
-  compare?: Base
-  t: Props['t']
-}): React.JSX.Element {
-  if (section === 'identity') {
-    return <div className={settings.previewBody}><IdentityPreviewBlock value={value} compare={compare} t={t} /></div>
-  }
-  if (section === 'style') {
-    return <div className={settings.previewBody}><StylePreviewBlock value={value} compare={compare} t={t} /></div>
-  }
-  return <div className={settings.previewBody}>
-    <div className={settings.previewGroup}>
-      <span className={settings.previewGroupLabel}>{t('confirmAllIdentityTitle')}</span>
-      <IdentityPreviewBlock value={value} compare={compare} t={t} />
-    </div>
-    <div className={settings.previewGroup}>
-      <span className={settings.previewGroupLabel}>{t('confirmAllStyleTitle')}</span>
-      <StylePreviewBlock value={value} compare={compare} t={t} />
-    </div>
-  </div>
-}
 
 /**
  * Edit the one global persona and simulated growth without sending a model prompt.
@@ -514,10 +237,8 @@ export function CompanionSettings({
     ? (growthStatus.roots?.filter(root => root.status === 'skipped').length ?? 0) + (growthStatus.skippedRoots ?? 0)
     : 0
   const [trialPreview, setTrialPreview] = useState<{ sessionId: SessionId; text: string; base: Base } | null>(null)
-  const [baseline, setBaseline] = useState<PersonaBaseline | null | undefined>(undefined)
   const [confirmRestoreBaseline, setConfirmRestoreBaseline] = useState(false)
   const [clearGrowthOpen, setClearGrowthOpen] = useState(false)
-  const [draggingSlider, setDraggingSlider] = useState<'playfulness' | 'proactivity' | null>(null)
   const [addressInput, setAddressInput] = useState('')
   const [addressScene, setAddressScene] = useState<UserAddressScene>('default')
   const [previewAddressScene, setPreviewAddressScene] = useState<UserAddressScene | undefined>(undefined)
@@ -530,14 +251,15 @@ export function CompanionSettings({
   const prevSectionIndexRef = useRef<number>(actions?.savePersona !== undefined ? 0 : 2)
   const pending = useRef<AbortController | null>(null)
   useEffect(() => () => { pending.current?.abort() }, [])
-  useEffect(() => {
-    const load = actions?.personaBaseline
-    if (load === undefined) return
-    const controller = new AbortController()
-    void load(controller.signal).then((value) => { if (!controller.signal.aborted) setBaseline(value) },
-      () => { if (!controller.signal.aborted) setBaseline(null) })
-    return () =>{  controller.abort() }
-  }, [actions?.personaBaseline])
+  const { data: baseline, setData: setBaseline } = useAbortableResource<PersonaBaseline | null | undefined>(
+    signal => (actions?.personaBaseline === undefined ? Promise.resolve(null) : actions.personaBaseline(signal)),
+    [actions?.personaBaseline],
+    {
+      enabled: actions?.personaBaseline !== undefined,
+      initialData: undefined,
+      onError: () => { setBaseline(null) },
+    },
+  )
   const available = ready && !busy
   const submit = async <T,>(
     operation: (signal: AbortSignal) => Promise<T>, settled: (outcome: { value: T } | { message: string }) => void,
@@ -990,80 +712,7 @@ export function CompanionSettings({
             data-section-active={activeSection === 'identity' ? 'true' : 'false'}
             data-nav-dir={activeSection === 'identity' ? sectionNavDir : undefined}
           >
-            <HomeCard
-              title={t('archetypeSectionTitle')}
-              subtitle={<span className={settings.archetypeTag}>{t('archetypeSectionHint')}</span>}
-              className={settings.templateSection ?? ''}
-              extra={<div className={settings.cardPortabilityActions}>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!available}
-                  title={t('personaCardExportHint')}
-                  onClick={exportPersonaCard}
-                >
-                  {t('personaCardExport')}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!available}
-                  title={t('personaCardImportHint')}
-                  onClick={() => { cardFileInputRef.current?.click() }}
-                >
-                  {t('personaCardImport')}
-                </Button>
-                <input
-                  ref={cardFileInputRef}
-                  className={settings.hiddenFileInput}
-                  type="file"
-                  accept=".json,application/json"
-                  tabIndex={-1}
-                  aria-label={t('personaCardImportInputAria')}
-                  onChange={(event) => { void importPersonaCardFile(event) }}
-                />
-              </div>}
-            >
-              <div className={settings.archetypeBody}>
-                <div className={settings.archetypeGrid} role="group" aria-label={t('archetypeSectionTitle')}>
-                  {COMPANION_ARCHETYPE_PRESETS.map((preset) => {
-                    const selected = matchedDraftArchetype?.id === preset.id
-                    return <button
-                      key={preset.id}
-                      type="button"
-                      className={settings.archetypeButton}
-                      aria-pressed={selected}
-                      data-selected={selected ? 'true' : undefined}
-                      disabled={!available}
-                      onClick={() => { applyArchetype(preset) }}
-                    >
-                      <span className={settings.archetypeHead}>
-                        <span className={settings.archetypeName}>{t(preset.labelKey)}</span>
-                      </span>
-                      <span className={settings.archetypeTag}>{t(preset.tagKey)}</span>
-                    </button>
-                  })}
-                </div>
-                {showImportedCardNotice ? (
-                  <p className={settings.archetypeFeedback} role="status">
-                    {t('personaCardImportedStatus', { name: importedCardName })}
-                  </p>
-                ) : matchedDraftArchetype !== undefined && (
-                  <p className={settings.archetypeFeedback} role="status">
-                    {t('archetypeAppliedStatus', { name: t(matchedDraftArchetype.labelKey) })}
-                  </p>
-                )}
-              </div>
-            </HomeCard>
-            <HomeCard title={t('homePersonaTitle')} className={settings.editorCard ?? ''}
-              extra={actions.savePersonaBaseline !== undefined ? <div className={settings.baselineHeaderActions}>
-                <span className={settings.baselineStatus} data-saved={baseline ? 'true' : undefined}>{t(baseline ? 'baselineSaved' : 'baselineEmpty')}</span>
-                <Button size="sm" variant="outline" disabled={!available} title={t('baselineHint')} onClick={saveBaseline}>{t('saveBaseline')}</Button>
-                {confirmRestoreBaseline ? <>
-                  <Button size="sm" variant="primary" disabled={!available || baseline === null || baseline === undefined} onClick={restoreBaseline}>{t('confirmRestoreBaseline')}</Button>
-                  <Button size="sm" variant="outline" disabled={!available} onClick={() => { setConfirmRestoreBaseline(false) }}>{t('cancelSettings')}</Button>
-                </> : <Button size="sm" variant="outline" disabled={!available || baseline === null || baseline === undefined} title={t('baselineHint')} onClick={() => { setConfirmRestoreBaseline(true) }}>{t('restoreBaseline')}</Button>}
-              </div> : undefined}>
+            <HomeCard title={t('homePersonaTitle')} className={settings.editorCard ?? ''}>
               <div className={settings.cardBody}>
                 <div className={settings.identityFields}>
                   <div className={settings.identityNameRow}>
@@ -1073,6 +722,86 @@ export function CompanionSettings({
                   <HomeField label={t('personaDescription')}><textarea className={css.textareaInput} aria-label={t('personaDescription')} value={identity.description} disabled={!available} rows={6}
                     onChange={(event) => { const value = event.currentTarget.value; updateIdentity({ description: value }) }} /></HomeField>
                 </div>
+                <details className={settings.personaTools}>
+                  <summary className={settings.customDisclosureSummary}>{t('personaTools')}</summary>
+                  <div className={settings.templateSection}>
+                    <span className={settings.archetypeTag}>{t('archetypeSectionHint')}</span>
+                    <div className={settings.archetypeBody}>
+                      <div className={settings.archetypeGrid} role="group" aria-label={t('archetypeSectionTitle')}>
+                        {COMPANION_ARCHETYPE_PRESETS.map((preset) => {
+                          const selected = matchedDraftArchetype?.id === preset.id
+                          return <button
+                            key={preset.id}
+                            type="button"
+                            className={settings.archetypeButton}
+                            aria-pressed={selected}
+                            data-selected={selected ? 'true' : undefined}
+                            disabled={!available}
+                            onClick={() => { applyArchetype(preset) }}
+                          >
+                            <span className={settings.archetypeHead}>
+                              <span className={settings.archetypeName}>{t(preset.labelKey)}</span>
+                            </span>
+                            <span className={settings.archetypeTag}>{t(preset.tagKey)}</span>
+                          </button>
+                        })}
+                      </div>
+                      {showImportedCardNotice ? (
+                        <p className={settings.archetypeFeedback} role="status">
+                          {t('personaCardImportedStatus', { name: importedCardName })}
+                        </p>
+                      ) : matchedDraftArchetype !== undefined && (
+                        <p className={settings.archetypeFeedback} role="status">
+                          {t('archetypeAppliedStatus', { name: t(matchedDraftArchetype.labelKey) })}
+                        </p>
+                      )}
+                    </div>
+                    <div className={settings.cardPortabilityActions}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!available}
+                        title={t('personaCardExportHint')}
+                        onClick={exportPersonaCard}
+                      >
+                        {t('personaCardExport')}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!available}
+                        title={t('personaCardImportHint')}
+                        onClick={() => { cardFileInputRef.current?.click() }}
+                      >
+                        {t('personaCardImport')}
+                      </Button>
+                      <input
+                        ref={cardFileInputRef}
+                        className={settings.hiddenFileInput}
+                        type="file"
+                        accept=".json,application/json"
+                        tabIndex={-1}
+                        aria-label={t('personaCardImportInputAria')}
+                        onChange={(event) => { void importPersonaCardFile(event) }}
+                      />
+                    </div>
+                  </div>
+                </details>
+                {actions.savePersonaBaseline !== undefined && (
+                  <details className={settings.personaTools} onToggle={(event) => {
+                    if (!event.currentTarget.open) setConfirmRestoreBaseline(false)
+                  }}>
+                    <summary className={settings.customDisclosureSummary}>{t('personaBaselineTools')}</summary>
+                    <div className={settings.baselineHeaderActions}>
+                      <span className={settings.baselineStatus} data-saved={baseline ? 'true' : undefined}>{t(baseline ? 'baselineSaved' : 'baselineEmpty')}</span>
+                      <Button size="sm" variant="outline" disabled={!available} title={t('baselineHint')} onClick={saveBaseline}>{t('saveBaseline')}</Button>
+                      {confirmRestoreBaseline ? <>
+                        <Button size="sm" variant="primary" disabled={!available || baseline === null || baseline === undefined} onClick={restoreBaseline}>{t('confirmRestoreBaseline')}</Button>
+                        <Button size="sm" variant="outline" disabled={!available} onClick={() => { setConfirmRestoreBaseline(false) }}>{t('cancelSettings')}</Button>
+                      </> : <Button size="sm" variant="outline" disabled={!available || baseline === null || baseline === undefined} title={t('baselineHint')} onClick={() => { setConfirmRestoreBaseline(true) }}>{t('restoreBaseline')}</Button>}
+                    </div>
+                  </details>
+                )}
               </div>
               <EditorBar t={t} dirty={identityDirty} disabled={!available || identityDraft === null} saveDisabled={!available || !identityDirty || !identity.name.trim()} saveLabel={t('savePersona')}
                 draftHint={actions.savePersonaBaseline !== undefined && hasPersonaDraft ? t('baselineDraftHint') : undefined}
@@ -1095,7 +824,6 @@ export function CompanionSettings({
                 <div
                   className={settings.livePreviewCard}
                   data-avenlo-live-preview=""
-                  data-dragging={draggingSlider !== null ? 'true' : undefined}
                   style={{
                     '--preview-playfulness': `${playfulnessValue}%`,
                     '--preview-proactivity': `${proactivityValue}%`,
@@ -1150,82 +878,28 @@ export function CompanionSettings({
                 </div>
 
                 <div className={settings.sliderGrid}>
-                  <div className={settings.sliderCell} data-dragging={draggingSlider === 'playfulness' ? 'true' : undefined}>
-                    <div className={settings.sliderHeader}>
-                      <span>{t('sass')}</span>
-                      <span className={settings.sliderValue}>
-                        {playfulnessValue} · {sassFromPlayfulness(playfulnessValue) === 0
-                          ? t('styleGentle')
-                          : sassFromPlayfulness(playfulnessValue) === 1
-                            ? t('normal')
-                            : t('styleSassy')}
-                      </span>
-                    </div>
-                    <div
-                      className={settings.sliderTrackWrap}
-                      style={{ '--slider-fill': `${playfulnessValue}%` } as React.CSSProperties}
-                    >
-                      <span className={settings.sliderBubble} aria-hidden="true">{playfulnessValue}</span>
-                      <input
-                        className={settings.sliderInput}
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={1}
-                        aria-label={t('sass')}
-                        value={playfulnessValue}
-                        disabled={!available}
-                        style={{ '--slider-fill': `${playfulnessValue}%` } as React.CSSProperties}
-                        onPointerDown={() => { setDraggingSlider('playfulness') }}
-                        onPointerUp={() => { setDraggingSlider(null) }}
-                        onPointerCancel={() => { setDraggingSlider(null) }}
-                        onBlur={() => { setDraggingSlider(null) }}
-                        onChange={(event) => {
-                          const next = Number(event.currentTarget.value)
-                          updateStyle(previous => ({ ...previous, playfulness: next, sass: sassFromPlayfulness(next) }))
-                        }}
-                      />
-                    </div>
-                    <div className={settings.sliderScale}><span>{t('styleGentle')}</span><span>{t('normal')}</span><span>{t('styleSassy')}</span></div>
-                  </div>
-                  <div className={settings.sliderCell} data-dragging={draggingSlider === 'proactivity' ? 'true' : undefined}>
-                    <div className={settings.sliderHeader}>
-                      <span>{t('proactivity')}</span>
-                      <span className={settings.sliderValue}>
-                        {proactivityValue} · {proactivityValue < 33
-                          ? t('proactivityQuiet')
-                          : proactivityValue < 67
-                            ? t('normal')
-                            : t('proactivityActive')}
-                      </span>
-                    </div>
-                    <div
-                      className={settings.sliderTrackWrap}
-                      style={{ '--slider-fill': `${proactivityValue}%` } as React.CSSProperties}
-                    >
-                      <span className={settings.sliderBubble} aria-hidden="true">{proactivityValue}</span>
-                      <input
-                        className={settings.sliderInput}
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={1}
-                        aria-label={t('proactivity')}
-                        value={proactivityValue}
-                        disabled={!available}
-                        style={{ '--slider-fill': `${proactivityValue}%` } as React.CSSProperties}
-                        onPointerDown={() => { setDraggingSlider('proactivity') }}
-                        onPointerUp={() => { setDraggingSlider(null) }}
-                        onPointerCancel={() => { setDraggingSlider(null) }}
-                        onBlur={() => { setDraggingSlider(null) }}
-                        onChange={(event) => {
-                          const next = Number(event.currentTarget.value)
-                          updateStyle(previous => ({ ...previous, proactivity: next }))
-                        }}
-                      />
-                    </div>
-                    <div className={settings.sliderScale}><span>{t('proactivityQuiet')}</span><span>{t('normal')}</span><span>{t('proactivityActive')}</span></div>
-                  </div>
+                  <RangeField
+                    label={t('sass')}
+                    className={settings.sliderCell}
+                    value={playfulnessValue}
+                    disabled={!available}
+                    formatValue={val => `${val} · ${t(sassFromPlayfulness(val) === 0 ? 'styleGentle' : sassFromPlayfulness(val) === 1 ? 'normal' : 'styleSassy')}`}
+                    scaleLabels={[t('styleGentle'), t('normal'), t('styleSassy')]}
+                    onChange={(next) => {
+                      updateStyle(previous => ({ ...previous, playfulness: next, sass: sassFromPlayfulness(next) }))
+                    }}
+                  />
+                  <RangeField
+                    label={t('proactivity')}
+                    className={settings.sliderCell}
+                    value={proactivityValue}
+                    disabled={!available}
+                    formatValue={val => `${val} · ${t(val < 33 ? 'proactivityQuiet' : val < 67 ? 'normal' : 'proactivityActive')}`}
+                    scaleLabels={[t('proactivityQuiet'), t('normal'), t('proactivityActive')]}
+                    onChange={(next) => {
+                      updateStyle(previous => ({ ...previous, proactivity: next }))
+                    }}
+                  />
                 </div>
 
                 <div className={settings.settingRows}>
@@ -1235,20 +909,23 @@ export function CompanionSettings({
                     items={[{ value: 0, label: t('styleCuteOff') }, { value: 1, label: t('styleSometimes') }, { value: 2, label: t('styleMore') }]} />
                   <HomeChoices className={settings.settingRowChoices} label={t('action')} value={style.action} disabled={!available} onChange={(value) => { setStyle('action', value) }}
                     items={[{ value: 0, label: t('styleActionOff') }, { value: 1, label: t('styleSometimes') }, { value: 2, label: t('styleActionMore') }]} />
-                  <div className={settings.settingSwitchRow}>
-                    <div className={settings.settingSwitchMeta}>
-                      <strong>{t('filler')}</strong>
-                      <small>{t('styleFillerHint')}</small>
+                  {([
+                    { field: 'filler', labelKey: 'filler', hintKey: 'styleFillerHint', checked: style.filler },
+                    { field: 'selfMock', labelKey: 'selfMock', hintKey: 'styleSelfMockHint', checked: style.selfMock },
+                  ] as const).map(item => (
+                    <div key={item.field} className={settings.settingSwitchRow}>
+                      <div className={settings.settingSwitchMeta}>
+                        <strong>{t(item.labelKey)}</strong>
+                        <small>{t(item.hintKey)}</small>
+                      </div>
+                      <Switch
+                        checked={item.checked}
+                        label={t(item.labelKey)}
+                        disabled={!available}
+                        onChange={(value) => { setStyle(item.field, value) }}
+                      />
                     </div>
-                    <Switch checked={style.filler} label={t('filler')} disabled={!available} onChange={(value) => { setStyle('filler', value) }} />
-                  </div>
-                  <div className={settings.settingSwitchRow}>
-                    <div className={settings.settingSwitchMeta}>
-                      <strong>{t('selfMock')}</strong>
-                      <small>{t('styleSelfMockHint')}</small>
-                    </div>
-                    <Switch checked={style.selfMock} label={t('selfMock')} disabled={!available} onChange={(value) => { setStyle('selfMock', value) }} />
-                  </div>
+                  ))}
                   <div className={settings.wordBand}>
                     <HomeChoices className={settings.settingRowChoices} label={t('swearLevel')} value={style.swearLevel} disabled={!available} onChange={(value) => { setStyle('swearLevel', value) }}
                       items={[{ value: 'off', label: t('styleSwearOff') }, { value: 'light', label: t('light') }, { value: 'mid', label: t('styleSwearMid') }, { value: 'custom', label: t('customLevel') }]} />

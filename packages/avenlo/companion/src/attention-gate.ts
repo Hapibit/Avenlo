@@ -1,5 +1,24 @@
 /** 宿主级双通道注意力门控：隔离低优陪伴提醒（ambient）与高优结构化升级（escalation）。 */
 import { randomUUID } from 'node:crypto'
+import {
+  replanAmbientQueue,
+  type AmbientLiveContext,
+  type AmbientPresentationMode,
+  type ReplannedAmbientQueueResult,
+} from './attention-gate-replanner.ts'
+import { localDay, lruSet, pickDefined } from './shared.ts'
+
+export {
+  evaluateBoundaryDelivery,
+  replanAmbientQueue,
+  type AmbientLiveContext,
+  type AmbientPresentationMode,
+  type BoundaryDecisionReason,
+  type BoundaryDeliveryAction,
+  type BoundaryDeliveryEvaluation,
+  type ReplannableAmbientCandidate,
+  type ReplannedAmbientQueueResult,
+} from './attention-gate-replanner.ts'
 
 const DEFAULT_AMBIENT_MIN_GAP_MS = 20 * 60_000
 const DEFAULT_AMBIENT_MAX_DAILY = 4
@@ -9,11 +28,6 @@ const DEFAULT_AMBIENT_MAX_CANDIDATES = 5
 const DEFAULT_AMBIENT_CANDIDATE_TTL_MS = 15 * 60_000
 const DEFAULT_MAX_ESCALATIONS_PER_SESSION = 16
 const GLOBAL_SESSION_BUCKET = '__global__'
-
-function localDayKey(epochMs: number): string {
-  const date = new Date(epochMs)
-  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
-}
 
 function normalizeSessionId(sessionId: string | null | undefined): string | null {
   if (typeof sessionId !== 'string') return null
@@ -70,12 +84,17 @@ export interface AmbientEmitOptions {
 
 /** 入队 `ambient` 候选池时的输入结构。 */
 export interface AmbientCandidateInput {
+  readonly id?: string
   readonly category: string
   readonly dedupeKey?: string
   readonly sessionId?: string | null
   readonly text: string
   readonly ttlMs?: number
   readonly createdAt?: number
+  readonly expiresAt?: number
+  readonly contextFingerprint?: string
+  readonly requireWorkflowBoundary?: boolean
+  readonly presentationMode?: AmbientPresentationMode
   readonly payload?: Record<string, unknown>
 }
 
@@ -88,6 +107,9 @@ export interface AmbientCandidate {
   readonly text: string
   readonly createdAt: number
   readonly expiresAt: number
+  readonly contextFingerprint?: string
+  readonly requireWorkflowBoundary?: boolean
+  readonly presentationMode?: AmbientPresentationMode
   readonly payload?: Record<string, unknown>
 }
 
@@ -187,6 +209,18 @@ export interface AttentionGateService {
    */
   drainAmbient(nowMs?: number): readonly AmbientCandidate[]
   /**
+   * Replan queued ambient candidates against live workflow-boundary and flow context without
+   * breaking existing `drainAmbient` callers: context-shifted/expired items are silently
+   * withdrawn, boundary-gated items remain held mid-flow, and eligible items drain for delivery.
+   * @param liveContext - Live context fingerprint, deep-flow state, and workflow-boundary flags.
+   * @param filter - Optional channel predicate; non-matching candidates stay untouched in the pool.
+   * @returns Partitioned `deliver`, `held`, `withdrawn`, `withdrawnIds`, and `peripheralGlowIds`.
+   */
+  replanAmbient?(
+    liveContext: AmbientLiveContext,
+    filter?: (candidate: AmbientCandidate) => boolean,
+  ): ReplannedAmbientQueueResult<AmbientCandidate>
+  /**
    * Raise or deduplicate-update a high-priority structured attention escalation isolated from ambient budgets.
    * @param item - Structured escalation input payload.
    * @returns Created or updated escalation snapshot.
@@ -267,6 +301,23 @@ interface StoredCalibration {
   }
 }
 
+function emptyCalibration(): StoredCalibration {
+  return { cooldownMultiplier: 1, consecutiveNegative: 0, positiveStreak: 0, replied: 0, dismissed: 0, ignored: 0, silencedAfter: 0 }
+}
+
+const FEEDBACK_RULES: Record<ProactiveFeedbackOutcome, {
+  readonly counter: 'replied' | 'dismissed' | 'ignored' | 'silencedAfter'
+  readonly factor: number
+  readonly negDelta: number | 'reset'
+  readonly posDelta: number | 'reset'
+  readonly rollbackIgnored?: true
+}> = {
+  replied: { counter: 'replied', factor: 0.85, negDelta: 'reset', posDelta: 1 },
+  dismissed: { counter: 'dismissed', factor: 1.5, negDelta: 1, posDelta: 'reset' },
+  ignored: { counter: 'ignored', factor: 1.2, negDelta: 1, posDelta: 'reset', rollbackIgnored: true },
+  silenced_after: { counter: 'silencedAfter', factor: 2.0, negDelta: 2, posDelta: 'reset' },
+}
+
 const MIN_CALIBRATION_MULTIPLIER = 0.65
 const MAX_CALIBRATION_MULTIPLIER = 4.0
 
@@ -338,7 +389,7 @@ export class AttentionGate implements AttentionGateService {
   }
 
   private refreshDay(nowMs: number): void {
-    const key = localDayKey(nowMs)
+    const key = localDay(nowMs)
     if (this.currentDayKey !== key) {
       this.currentDayKey = key
       this.ambientCountToday = 0
@@ -373,13 +424,12 @@ export class AttentionGate implements AttentionGateService {
       kind: stored.kind,
       dedupeKey: stored.dedupeKey,
       title: stored.title,
-      ...(stored.detail === undefined ? {} : { detail: stored.detail }),
       severity: stored.severity,
       createdAt: stored.createdAt,
       updatedAt: stored.updatedAt,
       occurrences: stored.occurrences,
       suspended: this.isEffectivelyPanicSilent(),
-      ...(stored.metadata === undefined ? {} : { metadata: { ...stored.metadata } }),
+      ...pickDefined({ detail: stored.detail, metadata: stored.metadata === undefined ? undefined : { ...stored.metadata } }),
     }
   }
 
@@ -393,7 +443,7 @@ export class AttentionGate implements AttentionGateService {
       this.onEscalationChanged({
         action,
         sessionId,
-        ...(escalationId === undefined ? {} : { escalationId }),
+        ...pickDefined({ escalationId }),
         panicSilent: this.isEffectivelyPanicSilent(),
         count: this.totalEscalationCount(),
       })
@@ -473,58 +523,22 @@ export class AttentionGate implements AttentionGateService {
     nowMs = this.now(),
   ): AmbientCalibrationSnapshot {
     const normalizedCategory = category.trim() || 'default'
-    let entry = this.calibrationByCategory.get(normalizedCategory)
-    if (entry === undefined) {
-      entry = {
-        cooldownMultiplier: 1,
-        consecutiveNegative: 0,
-        positiveStreak: 0,
-        replied: 0,
-        dismissed: 0,
-        ignored: 0,
-        silencedAfter: 0,
+    const entry = this.calibrationByCategory.get(normalizedCategory) ?? emptyCalibration()
+    lruSet(this.calibrationByCategory, normalizedCategory, entry, 64)
+    const rule = FEEDBACK_RULES[outcome]
+    if (rule.rollbackIgnored) {
+      entry.lastIgnoredRollback = {
+        cooldownMultiplier: entry.cooldownMultiplier,
+        consecutiveNegative: entry.consecutiveNegative,
+        positiveStreak: entry.positiveStreak,
       }
-      this.calibrationByCategory.set(normalizedCategory, entry)
-      while (this.calibrationByCategory.size > 64) {
-        const oldest = this.calibrationByCategory.keys().next()
-        if (oldest.done) break
-        this.calibrationByCategory.delete(oldest.value)
-      }
+    } else {
+      delete entry.lastIgnoredRollback
     }
-    switch (outcome) {
-      case 'replied':
-        entry.replied += 1
-        entry.positiveStreak += 1
-        entry.consecutiveNegative = 0
-        entry.cooldownMultiplier = roundMultiplier(entry.cooldownMultiplier * 0.85)
-        delete entry.lastIgnoredRollback
-        break
-      case 'dismissed':
-        entry.dismissed += 1
-        entry.consecutiveNegative += 1
-        entry.positiveStreak = 0
-        entry.cooldownMultiplier = roundMultiplier(entry.cooldownMultiplier * 1.5)
-        delete entry.lastIgnoredRollback
-        break
-      case 'ignored':
-        entry.lastIgnoredRollback = {
-          cooldownMultiplier: entry.cooldownMultiplier,
-          consecutiveNegative: entry.consecutiveNegative,
-          positiveStreak: entry.positiveStreak,
-        }
-        entry.ignored += 1
-        entry.consecutiveNegative += 1
-        entry.positiveStreak = 0
-        entry.cooldownMultiplier = roundMultiplier(entry.cooldownMultiplier * 1.2)
-        break
-      case 'silenced_after':
-        entry.silencedAfter += 1
-        entry.consecutiveNegative += 2
-        entry.positiveStreak = 0
-        entry.cooldownMultiplier = roundMultiplier(entry.cooldownMultiplier * 2.0)
-        delete entry.lastIgnoredRollback
-        break
-    }
+    entry[rule.counter] += 1
+    entry.consecutiveNegative = rule.negDelta === 'reset' ? 0 : entry.consecutiveNegative + rule.negDelta
+    entry.positiveStreak = rule.posDelta === 'reset' ? 0 : entry.positiveStreak + rule.posDelta
+    entry.cooldownMultiplier = roundMultiplier(entry.cooldownMultiplier * rule.factor)
     entry.lastFeedbackAt = nowMs
     return this.getAmbientCalibration(normalizedCategory)
   }
@@ -564,9 +578,9 @@ export class AttentionGate implements AttentionGateService {
         dismissed: Math.max(0, Math.trunc(snap.dismissed)),
         ignored: Math.max(0, Math.trunc(snap.ignored)),
         silencedAfter: Math.max(0, Math.trunc(snap.silencedAfter)),
-        ...(snap.lastFeedbackAt !== undefined && Number.isFinite(snap.lastFeedbackAt)
-          ? { lastFeedbackAt: snap.lastFeedbackAt }
-          : {}),
+        ...pickDefined({
+          lastFeedbackAt: snap.lastFeedbackAt !== undefined && Number.isFinite(snap.lastFeedbackAt) ? snap.lastFeedbackAt : undefined,
+        }),
       })
       if (this.calibrationByCategory.size >= 64) break
     }
@@ -578,18 +592,7 @@ export class AttentionGate implements AttentionGateService {
   getAmbientCalibration(category: string): AmbientCalibrationSnapshot {
     const normalizedCategory = category.trim() || 'default'
     const entry = this.calibrationByCategory.get(normalizedCategory)
-    if (entry === undefined) {
-      return {
-        category: normalizedCategory,
-        cooldownMultiplier: 1,
-        consecutiveNegative: 0,
-        positiveStreak: 0,
-        replied: 0,
-        dismissed: 0,
-        ignored: 0,
-        silencedAfter: 0,
-      }
-    }
+    if (entry === undefined) return { category: normalizedCategory, ...emptyCalibration() }
     return {
       category: normalizedCategory,
       cooldownMultiplier: entry.cooldownMultiplier,
@@ -599,7 +602,7 @@ export class AttentionGate implements AttentionGateService {
       dismissed: entry.dismissed,
       ignored: entry.ignored,
       silencedAfter: entry.silencedAfter,
-      ...(entry.lastFeedbackAt === undefined ? {} : { lastFeedbackAt: entry.lastFeedbackAt }),
+      ...pickDefined({ lastFeedbackAt: entry.lastFeedbackAt }),
     }
   }
 
@@ -611,15 +614,7 @@ export class AttentionGate implements AttentionGateService {
     this.ambientCountToday += 1
     this.lastAmbientAt = nowMs
     const normalizedCategory = category.trim()
-    if (normalizedCategory.length > 0) {
-      this.lastAmbientByCategory.delete(normalizedCategory)
-      this.lastAmbientByCategory.set(normalizedCategory, nowMs)
-      while (this.lastAmbientByCategory.size > 64) {
-        const oldest = this.lastAmbientByCategory.keys().next()
-        if (oldest.done) break
-        this.lastAmbientByCategory.delete(oldest.value)
-      }
-    }
+    if (normalizedCategory.length > 0) lruSet(this.lastAmbientByCategory, normalizedCategory, nowMs, 64)
   }
 
   /**
@@ -630,44 +625,40 @@ export class AttentionGate implements AttentionGateService {
     this.pruneExpiredAmbient(createdAt)
     const category = candidate.category.trim()
     const dedupeKey = (candidate.dedupeKey?.trim() ?? '') || category
+    const cleanId = typeof candidate.id === 'string' && candidate.id.trim().length > 0
+      ? candidate.id.trim()
+      : undefined
     const ttlMs = candidate.ttlMs ?? this.defaultCandidateTtlMs
-    const expiresAt = createdAt + ttlMs
+    const expiresAt = typeof candidate.expiresAt === 'number' && Number.isFinite(candidate.expiresAt)
+      ? candidate.expiresAt
+      : createdAt + ttlMs
     const sessionId = normalizeSessionId(candidate.sessionId)
+    const contextFingerprint = typeof candidate.contextFingerprint === 'string' && candidate.contextFingerprint.trim().length > 0
+      ? candidate.contextFingerprint.trim()
+      : undefined
+    const requireWorkflowBoundary = typeof candidate.requireWorkflowBoundary === 'boolean'
+      ? candidate.requireWorkflowBoundary
+      : undefined
+    const presentationMode = candidate.presentationMode === 'peripheral-glow' || candidate.presentationMode === 'bubble'
+      ? candidate.presentationMode
+      : undefined
     const payload = candidate.payload === undefined ? undefined : { ...candidate.payload }
 
     const existingIndex = this.ambientPool.findIndex(item => item.dedupeKey === dedupeKey)
     const existing = existingIndex >= 0 ? this.ambientPool[existingIndex] : undefined
+    const candidateRecord: AmbientCandidate = {
+      id: existing?.id ?? cleanId ?? `amb-${randomUUID()}`,
+      category, dedupeKey, sessionId, text: candidate.text, createdAt, expiresAt,
+      ...pickDefined({ contextFingerprint, requireWorkflowBoundary, presentationMode, payload }),
+    }
     if (existing !== undefined) {
-      const merged: AmbientCandidate = {
-        id: existing.id,
-        category,
-        dedupeKey,
-        sessionId,
-        text: candidate.text,
-        createdAt,
-        expiresAt,
-        ...(payload === undefined ? {} : { payload }),
-      }
       this.ambientPool.splice(existingIndex, 1)
-      this.ambientPool.push(merged)
-      return merged
+      this.ambientPool.push(candidateRecord)
+      return candidateRecord
     }
-
-    const created: AmbientCandidate = {
-      id: `amb-${randomUUID()}`,
-      category,
-      dedupeKey,
-      sessionId,
-      text: candidate.text,
-      createdAt,
-      expiresAt,
-      ...(payload === undefined ? {} : { payload }),
-    }
-    while (this.ambientPool.length >= this.maxCandidates) {
-      this.ambientPool.shift()
-    }
-    this.ambientPool.push(created)
-    return created
+    while (this.ambientPool.length >= this.maxCandidates) this.ambientPool.shift()
+    this.ambientPool.push(candidateRecord)
+    return candidateRecord
   }
 
   /**
@@ -678,10 +669,43 @@ export class AttentionGate implements AttentionGateService {
     if (this.ambientPool.length === 0) return []
     const drained = this.ambientPool.map(item => ({
       ...item,
-      ...(item.payload === undefined ? {} : { payload: { ...item.payload } }),
+      ...pickDefined({ payload: item.payload === undefined ? undefined : { ...item.payload } }),
     }))
     this.ambientPool.length = 0
     return drained
+  }
+
+  /**
+   * 按实时上下文指纹、心流保护与工作流边界重规划 `ambient` 队列：
+   * 上下文漂移或过期条目静默撤回，受心流保护的条目留在队列，可投递条目出队返回。
+   * 当传入 `filter` 时，仅重排匹配条目，其余通道条目原封不动留在队列中（不被无关上下文误判撤回）。
+   */
+  replanAmbient(
+    liveContext: AmbientLiveContext = {},
+    filter?: (candidate: AmbientCandidate) => boolean,
+  ): ReplannedAmbientQueueResult<AmbientCandidate> {
+    const nowMs = liveContext.nowMs ?? this.now()
+    const targeted: AmbientCandidate[] = []
+    const entries = this.ambientPool.map((item) => {
+      const clone: AmbientCandidate = {
+        ...item,
+        ...pickDefined({ payload: item.payload === undefined ? undefined : { ...item.payload } }),
+      }
+      const selected = filter === undefined || filter(clone)
+      if (selected) targeted.push(clone)
+      return { item, clone, selected }
+    })
+    const plan = replanAmbientQueue(targeted, { ...liveContext, nowMs })
+    const heldClones = new Set(plan.held)
+    this.ambientPool.length = 0
+    for (const entry of entries) {
+      if (!entry.selected) {
+        this.ambientPool.push(entry.item)
+      } else if (heldClones.has(entry.clone)) {
+        this.ambientPool.push(entry.clone)
+      }
+    }
+    return plan
   }
 
   /**
@@ -698,19 +722,8 @@ export class AttentionGate implements AttentionGateService {
     const detail = item.detail
     const metadata = item.metadata === undefined ? undefined : { ...item.metadata }
 
-    let bucket = this.escalationsByBucket.get(bucketKey)
-    if (bucket === undefined) {
-      bucket = []
-      while (this.escalationsByBucket.size >= 256) {
-        const oldest = this.escalationsByBucket.keys().next()
-        if (oldest.done) break
-        this.escalationsByBucket.delete(oldest.value)
-      }
-      this.escalationsByBucket.set(bucketKey, bucket)
-    } else {
-      this.escalationsByBucket.delete(bucketKey)
-      this.escalationsByBucket.set(bucketKey, bucket)
-    }
+    const bucket = this.escalationsByBucket.get(bucketKey) ?? []
+    lruSet(this.escalationsByBucket, bucketKey, bucket, 256)
 
     const existing = bucket.find(entry => entry.dedupeKey === dedupeKey)
     if (existing !== undefined) {
@@ -731,16 +744,8 @@ export class AttentionGate implements AttentionGateService {
 
     const stored: StoredEscalation = {
       id: item.id?.trim() || `esc-${randomUUID()}`,
-      sessionId,
-      kind,
-      dedupeKey,
-      title,
-      ...(detail === undefined ? {} : { detail }),
-      severity,
-      createdAt: nowMs,
-      updatedAt: nowMs,
-      occurrences: 1,
-      ...(metadata === undefined ? {} : { metadata }),
+      sessionId, kind, dedupeKey, title, severity, createdAt: nowMs, updatedAt: nowMs, occurrences: 1,
+      ...pickDefined({ detail, metadata }),
     }
     bucket.push(stored)
     const snapshot = this.toPublicEscalation(stored)

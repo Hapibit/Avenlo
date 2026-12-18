@@ -5,6 +5,7 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { z } from 'zod'
 import type { KnowledgeLibrarySummary, WorkspaceLibraryBinding } from '../types.ts'
+import { reportKnowledgeUnexpectedFallback } from '../events.ts'
 import { assertRealpathInsideWorkspace } from '../workspace.ts'
 import { isMissing } from './originals.ts'
 
@@ -26,6 +27,7 @@ const libraryRecordSchema = z.object({
   updatedAt: z.string(),
   legacyWorkspaceId: z.string().optional(),
   legacyWorkspaceRoot: z.string().optional(),
+  linkedFolders: z.array(z.string()).optional(),
 })
 
 const workspaceBindingSchema = z.object({
@@ -61,6 +63,7 @@ export interface RagliteLibraryRecord {
   readonly updatedAt: string
   readonly legacyWorkspaceId?: string | undefined
   readonly legacyWorkspaceRoot?: string | undefined
+  readonly linkedFolders?: readonly string[] | undefined
 }
 
 type LibraryRecord = z.infer<typeof libraryRecordSchema>
@@ -174,8 +177,9 @@ export class RagliteLibraryRegistry {
     for (const listener of this.bindingListeners) {
       try {
         listener(workspaceIds)
-      } catch {
+      } catch (error: unknown) {
         // Ignore subscriber failures.
+        reportKnowledgeUnexpectedFallback('raglite-binding-listener', error)
       }
     }
   }
@@ -465,6 +469,7 @@ export class RagliteLibraryRegistry {
         totalChunks: manifest?.totalChunks ?? 0,
         lastSyncedAt: manifest?.lastSyncedAt ?? null,
         attachedWorkspaceIds: attachedByLib.get(lib.id) ?? [],
+        ...(lib.linkedFolders !== undefined && lib.linkedFolders.length > 0 ? { linkedFolders: lib.linkedFolders } : {}),
       })
     }
     summaries.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
@@ -839,6 +844,41 @@ export class RagliteLibraryRegistry {
         },
         notify: adopted ? null : resolvedState.notify,
       }
+    })
+  }
+
+  /** Return persisted canonical local folder paths linked to a standalone library. */
+  async listLinkedFolders(libraryId: string, signal?: AbortSignal): Promise<readonly string[]> {
+    if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) throw new Error('knowledge: 资料库编号无效。')
+    const record = await this.getLibrary(libraryId, signal)
+    if (record === undefined) throw new Error('knowledge: 未找到指定资料库。')
+    return record.linkedFolders ?? []
+  }
+
+  /** Atomically update `linkedFolders` on one standalone library record inside the registry lock. */
+  async updateLinkedFolders(
+    libraryId: string,
+    transform: (current: readonly string[]) => readonly string[],
+    signal?: AbortSignal,
+  ): Promise<readonly string[]> {
+    if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) throw new Error('knowledge: 资料库编号无效。')
+    return this.mutate(signal, async (current) => {
+      await this.adoptLegacyUnlocked(current)
+      const target = current.libraries[libraryId]
+      if (target === undefined) throw new Error('knowledge: 未找到指定资料库。')
+      const prev = target.linkedFolders ?? []
+      const next = [...new Set(transform(prev))]
+      const changed = next.length !== prev.length || next.some((item, idx) => item !== prev[idx])
+      if (changed) {
+        current.initialized = true
+        const { linkedFolders: _ignored, ...rest } = target
+        current.libraries[libraryId] = {
+          ...rest,
+          ...(next.length > 0 ? { linkedFolders: next } : {}),
+          updatedAt: new Date().toISOString(),
+        }
+      }
+      return { doc: current, dirty: changed, result: next, notify: changed ? null : undefined }
     })
   }
 }

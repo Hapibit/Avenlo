@@ -38,7 +38,7 @@ declare module '@deepseek-ai/dsh-session/types' {
      * Complete validated model selection requested for subsequent prompt
      * assembly. Log-only: it never enters derived model history.
      */
-    'model/selection': ModelSelection
+    'model/selection': ModelSelection & { readonly effortSource?: 'default' | 'explicit' }
   }
 }
 
@@ -292,6 +292,11 @@ export interface SessionSearchValue {
   readonly hasMore: boolean
 }
 
+/** Reserved controller-owned roots use a full UUIDv4 suffix. Ordinary named Sessions keep their existing semantics. */
+export function isControllerSessionId(id: string | undefined): boolean {
+  return id !== undefined && /^avenlo-skydive-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id)
+}
+
 /** Request for a Session for a new conversation. */
 export interface SessionCreateRequest {
   /** Workspace the Session joins; exclusive with `cwd`. */
@@ -302,6 +307,8 @@ export interface SessionCreateRequest {
   readonly sessionId?: SessionId
   /** Preset the Session runs, replacing a reused Session's recorded preset; the configured default when omitted. */
   readonly agentPreset?: string
+  /** Owner-only source for a controller root's model choice. Never copies messages, grants or attachments. */
+  readonly inheritModelFrom?: SessionId
 }
 
 /** Session creation response value. */
@@ -350,6 +357,8 @@ export interface SessionForkValue {
 
 /** Session prompt request. */
 export interface SessionPromptRequest {
+  /** Restrict this request to interactive desktop tools. Grants no additional permission. */
+  readonly skydive?: true
   /** Client-minted identity persisted on the exact accepted user message. */
   readonly requestId: SessionRequestId
   readonly sessionId: SessionId
@@ -431,7 +440,7 @@ declare module '@deepseek-ai/dsh-llm' {
      * caller that submitted the prompt. `principal` is written only for a
      * caller other than the owner, so an absent `principal` means the owner.
      */
-    'user-rpc': { kind: 'user'; rpcId: SessionRequestId; clientTimeZone?: string; principal?: Principal }
+    'user-rpc': { kind: 'user'; rpcId: SessionRequestId; clientTimeZone?: string; principal?: Principal; skydive?: true }
   }
 }
 

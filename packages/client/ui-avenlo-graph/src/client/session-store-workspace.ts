@@ -2,6 +2,7 @@
  * Workspace graph synchronization, 3-way external merge computation, disk CAS reconciliation,
  * linked subgraph opening, and Host write-event handling for `GraphSessionStore`.
  */
+import { pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   GraphFileWriteEvent,
   GraphWorkspaceFilePayload,
@@ -21,6 +22,7 @@ import {
   isUntouchedStarterGraph,
   MAX_MEMORY_HISTORY,
   metaFromGraph,
+  NO_EXTERNAL_GRAPH,
   NO_WORKSPACE_FILE,
   preserveSelectionOnEdges,
   preserveSelectionOnNodes,
@@ -179,14 +181,7 @@ export function computeExternalGraphTransition(
             dirty: !revertedMatchesCanvas,
           }),
           syncGeneration: state.syncGeneration + 1,
-          externalText: undefined,
-          externalFileName: undefined,
-          externalWorkspaceFilePath: undefined,
-          externalWorkspaceId: undefined,
-          externalSha256: undefined,
-          externalFileHandle: undefined,
-          conflictDetails: [],
-          conflictPreview: undefined,
+          ...NO_EXTERNAL_GRAPH,
           status: state.status?.key === 'externalConflict' || state.status?.key === 'externalChange'
             ? undefined
             : state.status,
@@ -235,14 +230,7 @@ export function computeExternalGraphTransition(
         syncedText: incomingText,
         dirty: nextDirty,
         syncGeneration: state.syncGeneration + 1,
-        externalText: undefined,
-        externalFileName: undefined,
-        externalWorkspaceFilePath: undefined,
-        externalWorkspaceId: undefined,
-        externalSha256: undefined,
-        externalFileHandle: undefined,
-        conflictDetails: [],
-        conflictPreview: undefined,
+        ...NO_EXTERNAL_GRAPH,
         status: state.status?.key === 'externalConflict' || state.status?.key === 'externalChange'
           ? undefined
           : state.status,
@@ -281,14 +269,7 @@ export function computeExternalGraphTransition(
         syncedText: incomingText,
         syncGeneration: state.syncGeneration + 1,
         ...nextWorkspaceBinding,
-        externalText: undefined,
-        externalFileName: undefined,
-        externalWorkspaceFilePath: undefined,
-        externalWorkspaceId: undefined,
-        externalSha256: undefined,
-        externalFileHandle: undefined,
-        conflictDetails: [],
-        conflictPreview: undefined,
+        ...NO_EXTERNAL_GRAPH,
         status: { key: 'autoMerged' },
       },
     }
@@ -331,14 +312,7 @@ export function computeExternalGraphTransition(
           syncedText: incomingText,
           syncGeneration: state.syncGeneration + 1,
           ...nextWorkspaceBinding,
-          externalText: undefined,
-          externalFileName: undefined,
-          externalWorkspaceFilePath: undefined,
-          externalWorkspaceId: undefined,
-          externalSha256: undefined,
-          externalFileHandle: undefined,
-          conflictDetails: [],
-          conflictPreview: undefined,
+          ...NO_EXTERNAL_GRAPH,
           status: { key: result.ok ? 'autoMerged' : 'partiallyMerged' },
         },
       }
@@ -380,6 +354,43 @@ export function computeExternalGraphTransition(
   }
 }
 
+function restoreOrLoadWorkspaceFile(
+  host: WorkspaceSyncHost,
+  params: {
+    readonly text: string
+    readonly displayName: string
+    readonly filePath: string
+    readonly workspaceId: string | undefined
+    readonly sha256: string
+    readonly nextSyncGeneration: number
+  },
+): void {
+  const { text, displayName, filePath, workspaceId, sha256, nextSyncGeneration } = params
+  if (workspaceId !== undefined) {
+    const restored = host.restoreWorkspaceFileSnapshot(workspaceId, filePath, displayName)
+    if (restored !== undefined) {
+      const localDraftName = restored.dirty ? restored.documentMeta.name?.trim() : undefined
+      const resolvedName = localDraftName !== undefined && localDraftName !== '' ? localDraftName : displayName
+      host.setState({ ...restored, fileName: resolvedName, syncGeneration: nextSyncGeneration })
+      host.bumpDocumentRevisions()
+      const outcome = host.receiveExternalGraph(text, {
+        fileName: resolvedName,
+        workspaceFilePath: filePath,
+        workspaceId,
+        sha256,
+      })
+      if (outcome === 'noop') host.emit(true)
+      return
+    }
+  }
+  host.loadSynchronizedText(text, displayName, {
+    workspaceFilePath: filePath,
+    sha256,
+    fileHandle: undefined,
+    ...pickDefined({ workspaceId }),
+  })
+}
+
 /**
  * Open a linked workspace subgraph through the owning Session's graph Remote while preserving
  * any archived per-file draft via 3-way merge.
@@ -407,28 +418,13 @@ export async function openLinkedWorkspaceGraphFile(
   // Persist/clear any unbound dirty draft cleanly instead of 3-way merging it into an explicitly opened workspace file.
   if (state.workspaceId === undefined && state.dirty) {
     host.flush(true)
-    if (file.workspaceId !== undefined) {
-      const restored = host.restoreWorkspaceFileSnapshot(file.workspaceId, file.filePath, preferredName)
-      if (restored !== undefined) {
-        const localDraftName = restored.dirty ? restored.documentMeta.name?.trim() : undefined
-        const resolvedName = localDraftName !== undefined && localDraftName !== '' ? localDraftName : preferredName
-        host.setState({ ...restored, fileName: resolvedName, syncGeneration: startingGeneration + 1 })
-        host.bumpDocumentRevisions()
-        const outcome = host.receiveExternalGraph(file.text, {
-          fileName: resolvedName,
-          workspaceFilePath: file.filePath,
-          workspaceId: file.workspaceId,
-          sha256: file.sha256,
-        })
-        if (outcome === 'noop') host.emit(true)
-        return
-      }
-    }
-    host.loadSynchronizedText(file.text, preferredName, {
-      workspaceFilePath: file.filePath,
-      ...(file.workspaceId === undefined ? {} : { workspaceId: file.workspaceId }),
+    restoreOrLoadWorkspaceFile(host, {
+      text: file.text,
+      displayName: preferredName,
+      filePath: file.filePath,
+      workspaceId: file.workspaceId,
       sha256: file.sha256,
-      fileHandle: undefined,
+      nextSyncGeneration: startingGeneration + 1,
     })
     return
   }
@@ -436,27 +432,14 @@ export async function openLinkedWorkspaceGraphFile(
     && isDifferentWorkspaceTarget(state, file.filePath, file.workspaceId)) {
     host.saveCurrentFileSnapshot()
     host.flush(true)
-    const saved = host.restoreWorkspaceFileSnapshot(file.workspaceId, file.filePath, preferredName)
-    if (saved === undefined) {
-      host.loadSynchronizedText(file.text, preferredName, {
-        workspaceFilePath: file.filePath,
-        workspaceId: file.workspaceId,
-        sha256: file.sha256,
-        fileHandle: undefined,
-      })
-      return
-    }
-    const localDraftName = saved.dirty ? saved.documentMeta.name?.trim() : undefined
-    const resolvedName = localDraftName !== undefined && localDraftName !== '' ? localDraftName : preferredName
-    host.setState({ ...saved, fileName: resolvedName, syncGeneration: startingGeneration + 1 })
-    host.bumpDocumentRevisions()
-    const outcome = host.receiveExternalGraph(file.text, {
-      fileName: resolvedName,
-      workspaceFilePath: file.filePath,
+    restoreOrLoadWorkspaceFile(host, {
+      text: file.text,
+      displayName: preferredName,
+      filePath: file.filePath,
       workspaceId: file.workspaceId,
       sha256: file.sha256,
+      nextSyncGeneration: startingGeneration + 1,
     })
-    if (outcome === 'noop') host.emit(true)
     return
   }
   if (isDifferentWorkspaceTarget(state, file.filePath, file.workspaceId)) {
@@ -805,35 +788,14 @@ export async function applyHostWriteToSession(
       host.saveCurrentFileSnapshot()
       host.flush(true)
       const displayName = parsedIncoming.name?.trim() || basenameOfPath(filePath)
-      if (workspaceId !== undefined) {
-        const saved = host.restoreWorkspaceFileSnapshot(workspaceId, filePath, displayName)
-        if (saved !== undefined) {
-          const localDraftName = saved.dirty ? saved.documentMeta.name?.trim() : undefined
-          const resolvedName = localDraftName !== undefined && localDraftName !== '' ? localDraftName : displayName
-          host.setState({ ...saved, fileName: resolvedName, syncGeneration: host.getState().syncGeneration + 1 })
-          host.bumpDocumentRevisions()
-          const switchedOutcome = host.receiveExternalGraph(payload.text, {
-            fileName: resolvedName,
-            workspaceFilePath: filePath,
-            workspaceId,
-            sha256,
-          })
-          if (switchedOutcome === 'noop') host.emit(true)
-        } else {
-          host.loadSynchronizedText(payload.text, displayName, {
-            workspaceFilePath: filePath,
-            workspaceId,
-            sha256,
-            fileHandle: undefined,
-          })
-        }
-      } else {
-        host.loadSynchronizedText(payload.text, displayName, {
-          workspaceFilePath: filePath,
-          sha256,
-          fileHandle: undefined,
-        })
-      }
+      restoreOrLoadWorkspaceFile(host, {
+        text: payload.text,
+        displayName,
+        filePath,
+        workspaceId,
+        sha256,
+        nextSyncGeneration: host.getState().syncGeneration + 1,
+      })
       host.notifyWriteConsumers(remote, event, cancelled)
       return
     }

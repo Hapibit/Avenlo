@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { parseRealtimeDelegation } from './handoff.js'
+import { asPlainRecord } from './host-utils.js'
 import { hasToolCalls, textFromBlocks } from './text.js'
 
 interface CompanionStyleLike {
@@ -53,10 +54,6 @@ interface SanitizedLearningSignal {
   readonly detail: string
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
@@ -83,14 +80,15 @@ function formatUserAddresses(raw: unknown): string {
   if (!Array.isArray(raw) || raw.length === 0) return ''
   const seen = new Set<string>()
   const formatted: string[] = []
-  for (const entry of raw) {
-    if (!isRecord(entry)) continue
-    const safeName = clean(entry.name, 24)
+  for (const entry of raw as readonly unknown[]) {
+    const rec = asPlainRecord(entry)
+    if (rec === undefined) continue
+    const safeName = clean(rec.name, 24)
     if (safeName.length === 0 || VOICE_CREDENTIAL_LIKE_RE.test(safeName)) continue
     const dedupKey = safeName.toLowerCase()
     if (seen.has(dedupKey)) continue
     seen.add(dedupKey)
-    const rawScene = typeof entry.scene === 'string' ? entry.scene.trim() : ''
+    const rawScene = typeof rec.scene === 'string' ? rec.scene.trim() : ''
     const sceneLabel = Object.hasOwn(USER_ADDRESS_SCENE_LABELS, rawScene)
       ? USER_ADDRESS_SCENE_LABELS[rawScene]
       : undefined
@@ -122,81 +120,69 @@ function styleLine(style: CompanionStyleLike | undefined): string {
   return parts.join('; ')
 }
 
-function renderRelationshipLine(api: CompanionApi | undefined): string {
+function logCompanionFallback(ctx: Context | undefined, scope: string, error: unknown): void {
+  ctx?.logger.debug('[avenlo-voice] %s: %s', scope, error)
+}
+
+function tryCompanionRead<T>(ctx: Context | undefined, scope: string, fallback: T, fn: () => T): T {
   try {
-    const rel = typeof api?.relationshipSummary === 'function' ? api.relationshipSummary() : undefined
-    if (!isRecord(rel)) return ''
-    const stageLabel = clean(rel.stageLabel, 40)
+    return fn()
+  } catch (error) {
+    logCompanionFallback(ctx, scope, error)
+    return fallback
+  }
+}
+
+function renderRelationshipLine(api: CompanionApi | undefined, ctx?: Context): string {
+  return tryCompanionRead(ctx, 'relationshipSummary read skipped', '', () => {
+    const rel = asPlainRecord(typeof api?.relationshipSummary === 'function' ? api.relationshipSummary() : undefined)
+    const stageLabel = clean(rel?.stageLabel, 40)
     if (stageLabel.length === 0) return ''
-    const toneHint = clean(rel.toneHint, 120)
+    const toneHint = clean(rel?.toneHint, 120)
     return `Relationship: ${stageLabel}${toneHint.length > 0 ? ` (${toneHint})` : ''}`
-  } catch {
-    return ''
-  }
+  })
 }
 
-function renderRecentPetMomentLine(api: CompanionApi | undefined): string {
-  try {
-    const moment = typeof api?.recentPetMoment === 'function' ? api.recentPetMoment() : undefined
-    if (!isRecord(moment)) return ''
-    const summary = clean(moment.summary, 140)
+function renderRecentPetMomentLine(api: CompanionApi | undefined, ctx?: Context): string {
+  return tryCompanionRead(ctx, 'recentPetMoment read skipped', '', () => {
+    const moment = asPlainRecord(typeof api?.recentPetMoment === 'function' ? api.recentPetMoment() : undefined)
+    const summary = clean(moment?.summary, 140)
     if (summary.length === 0) return ''
-    const kind = clean(moment.kind, 24)
+    const kind = clean(moment?.kind, 24)
     return `Recent pet moment (simulated, expression only): ${kind.length > 0 ? `[${kind}] ` : ''}${summary}`
-  } catch {
-    return ''
-  }
+  })
 }
 
-function renderTeachingStyleLine(api: CompanionApi | undefined): string {
-  try {
-    const raw = typeof api?.teachingStyle === 'function' ? api.teachingStyle() : undefined
-    const style = clean(raw, 40)
+function renderTeachingStyleLine(api: CompanionApi | undefined, ctx?: Context): string {
+  return tryCompanionRead(ctx, 'teachingStyle read skipped', '', () => {
+    const style = clean(typeof api?.teachingStyle === 'function' ? api.teachingStyle() : undefined, 40)
     if (style.length === 0 || style === 'balanced') return ''
     return `Teaching style: ${TEACHING_STYLE_HINTS[style] ?? style}`
-  } catch {
-    return ''
-  }
+  })
 }
 
 function parseLearningSignal(value: unknown): SanitizedLearningSignal | undefined {
-  if (!isRecord(value)) return undefined
-  const kind = value.kind
+  const rec = asPlainRecord(value)
+  if (rec === undefined) return undefined
+  const kind = rec.kind
   if (kind !== 'explored' && kind !== 'aha' && kind !== 'confused') return undefined
-  const topic = clean(value.topic, 40)
+  const topic = clean(rec.topic, 40)
   if (topic.length === 0) return undefined
-  return {
-    kind,
-    topic,
-    title: clean(value.title, 48),
-    detail: clean(value.detail, 100),
-  }
+  return { kind, topic, title: clean(rec.title, 48), detail: clean(rec.detail, 100) }
 }
 
-function readLearningTrail(api: CompanionApi | undefined, sessionId: string): SanitizedLearningSignal[] {
+function readLearningTrail(api: CompanionApi | undefined, sessionId: string, ctx?: Context): SanitizedLearningSignal[] {
   if (sessionId.trim().length === 0) return []
-  try {
-    if (typeof api?.learningTrailFor === 'function') {
-      const rawTrail = api.learningTrailFor(sessionId)
-      if (Array.isArray(rawTrail)) {
-        const parsed = rawTrail
-          .map(parseLearningSignal)
-          .filter((item): item is SanitizedLearningSignal => item !== undefined)
-        if (parsed.length > 0) return parsed.slice(-5)
-      }
-    }
-  } catch {
-    // Fall through to single-signal lookup.
-  }
-  try {
-    if (typeof api?.learningSignalFor === 'function') {
-      const single = parseLearningSignal(api.learningSignalFor(sessionId))
-      if (single !== undefined) return [single]
-    }
-  } catch {
-    return []
-  }
-  return []
+  const trail = tryCompanionRead(ctx, 'learningTrailFor read skipped', [] as SanitizedLearningSignal[], () => {
+    const raw = typeof api?.learningTrailFor === 'function' ? api.learningTrailFor(sessionId) : undefined
+    if (!Array.isArray(raw)) return []
+    return (raw as readonly unknown[]).map(parseLearningSignal).filter((x): x is SanitizedLearningSignal => x !== undefined).slice(-5)
+  })
+  if (trail.length > 0) return trail
+  return tryCompanionRead(ctx, 'learningSignalFor read skipped', [], () => {
+    const single = typeof api?.learningSignalFor === 'function' ? parseLearningSignal(api.learningSignalFor(sessionId)) : undefined
+    return single === undefined ? [] : [single]
+  })
 }
 
 function learningHint(latest: SanitizedLearningSignal, trail: readonly SanitizedLearningSignal[]): string {
@@ -212,8 +198,8 @@ function learningHint(latest: SanitizedLearningSignal, trail: readonly Sanitized
   return 'continue naturally from this interactive state'
 }
 
-function renderLearningLine(api: CompanionApi | undefined, sessionId: string): string {
-  const trail = readLearningTrail(api, sessionId)
+function renderLearningLine(api: CompanionApi | undefined, sessionId: string, ctx?: Context): string {
+  const trail = readLearningTrail(api, sessionId, ctx)
   const latest = trail.at(-1)
   if (latest === undefined) return ''
   const label = latest.title.length > 0 && !latest.topic.includes(latest.title)
@@ -242,26 +228,34 @@ function renderLearningLine(api: CompanionApi | undefined, sessionId: string): s
   return `${prefix}${clippedLabel}${clippedDetail}${keptTrail}${suffix}`
 }
 
-function isMutedNode(value: unknown): boolean {
-  if (!isRecord(value)) return false
-  return value.silent === true || value.muted === true
-}
-
-function isProactiveSilentNode(value: unknown): boolean {
-  return isMutedNode(value) || (isRecord(value) && value.proactivity === 0)
-}
-
-/** Read one snapshot-shaped value from the companion service without throwing. */
-function companionSnapshot(ctx: Context, sessionId?: string): unknown {
-  try {
+function hasCompanionPostureFlag(ctx: Context | undefined, sessionId: string | undefined, includeZeroProactivity: boolean): boolean {
+  if (ctx === undefined || typeof ctx.get !== 'function') return false
+  const direct = tryCompanionRead<boolean | undefined>(
+    ctx,
+    includeZeroProactivity ? 'isCompanionSilent read skipped' : 'isCompanionMuted read skipped',
+    false,
+    () => {
+      const api = ctx.get('avenloCompanion') as CompanionApi | undefined
+      if (typeof api?.silent === 'function' && api.silent()) return true
+      if (includeZeroProactivity && typeof api?.proactivity === 'function' && api.proactivity() === 0) return true
+      return undefined
+    },
+  )
+  if (direct !== undefined) return direct
+  const raw = tryCompanionRead<unknown>(ctx, 'companionSnapshot read skipped', undefined, () => {
     const api = ctx.get('avenloCompanion') as CompanionApi | undefined
     return (sessionId !== undefined ? api?.snapshotFor?.(sessionId) : undefined)
       ?? api?.snapshot?.()
       ?? api?.getSnapshot?.()
       ?? api
-  } catch {
-    return undefined
-  }
+  })
+  const rec = asPlainRecord(raw)
+  if (rec === undefined) return false
+  const persona = asPlainRecord(rec.persona)
+  const nodes = [rec, persona, asPlainRecord(persona?.style), asPlainRecord(rec.posture), asPlainRecord(rec.settings)]
+  return nodes.some(
+    node => node !== undefined && (node.silent === true || node.muted === true || (includeZeroProactivity && node.proactivity === 0)),
+  )
 }
 
 /**
@@ -272,20 +266,7 @@ function companionSnapshot(ctx: Context, sessionId?: string): unknown {
  * @returns true when explicit silence or zero proactivity is active.
  */
 export function isCompanionSilent(ctx: Context | undefined, sessionId?: string): boolean {
-  if (ctx === undefined || typeof ctx.get !== 'function') return false
-  try {
-    const api = ctx.get('avenloCompanion') as CompanionApi | undefined
-    if (typeof api?.silent === 'function' && api.silent()) return true
-    if (typeof api?.proactivity === 'function' && api.proactivity() === 0) return true
-  } catch {
-    return false
-  }
-  const raw = companionSnapshot(ctx, sessionId)
-  if (!isRecord(raw)) return false
-  const persona = isRecord(raw.persona) ? raw.persona : undefined
-  const style = persona !== undefined && isRecord(persona.style) ? persona.style : undefined
-  return isProactiveSilentNode(raw) || isProactiveSilentNode(persona) || isProactiveSilentNode(style)
-    || isProactiveSilentNode(raw.posture) || isProactiveSilentNode(raw.settings)
+  return hasCompanionPostureFlag(ctx, sessionId, true)
 }
 
 /**
@@ -296,19 +277,7 @@ export function isCompanionSilent(ctx: Context | undefined, sessionId?: string):
  * @returns true only when explicit silence or mute is active.
  */
 export function isCompanionMuted(ctx: Context | undefined, sessionId?: string): boolean {
-  if (ctx === undefined || typeof ctx.get !== 'function') return false
-  try {
-    const api = ctx.get('avenloCompanion') as CompanionApi | undefined
-    if (typeof api?.silent === 'function' && api.silent()) return true
-  } catch {
-    return false
-  }
-  const raw = companionSnapshot(ctx, sessionId)
-  if (!isRecord(raw)) return false
-  const persona = isRecord(raw.persona) ? raw.persona : undefined
-  const style = persona !== undefined && isRecord(persona.style) ? persona.style : undefined
-  return isMutedNode(raw) || isMutedNode(persona) || isMutedNode(style)
-    || isMutedNode(raw.posture) || isMutedNode(raw.settings)
+  return hasCompanionPostureFlag(ctx, sessionId, false)
 }
 
 /**
@@ -324,10 +293,11 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
   try {
     api = typeof ctx.get === 'function' ? ctx.get('avenloCompanion') as CompanionApi | undefined : undefined
     raw = api?.snapshotFor?.(sessionId) ?? api?.snapshot?.()
-  } catch {
+  } catch (error) {
+    logCompanionFallback(ctx, 'renderCompanionContext snapshot skipped', error)
     return ''
   }
-  if (!isRecord(raw)) return ''
+  if (asPlainRecord(raw) === undefined) return ''
   const snapshot = raw as CompanionSnapshotLike
   const lines: string[] = []
   const name = clean(snapshot.persona?.name, 80)
@@ -346,7 +316,7 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
   }
   const moodLabel = clean(snapshot.mood?.label, 120)
   if (moodLabel.length > 0) {
-    const values = isRecord(snapshot.mood?.current) ? snapshot.mood.current : {}
+    const values = asPlainRecord(snapshot.mood?.current) ?? {}
     const dims = (['energy', 'warmth', 'calm'] as const)
       .flatMap((key) => {
         const value = values[key]
@@ -361,25 +331,26 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
   }
   const posture = clean(snapshot.posture?.label, 120)
   if (posture.length > 0) lines.push(`Current posture: ${posture}`)
-  const relationship = renderRelationshipLine(api)
+  const relationship = renderRelationshipLine(api, ctx)
   if (relationship.length > 0) lines.push(relationship)
-  const recentPetMoment = renderRecentPetMomentLine(api)
+  const recentPetMoment = renderRecentPetMomentLine(api, ctx)
   if (recentPetMoment.length > 0) lines.push(recentPetMoment)
-  const teachingStyle = renderTeachingStyleLine(api)
+  const teachingStyle = renderTeachingStyleLine(api, ctx)
   if (teachingStyle.length > 0) lines.push(teachingStyle)
-  const learning = renderLearningLine(api, sessionId)
+  const learning = renderLearningLine(api, sessionId, ctx)
   if (learning.length > 0) lines.push(learning)
-  try {
-    const ambient = typeof api?.ambientNow === 'function' ? api.ambientNow(sessionId) : undefined
-    if (isRecord(ambient) && text(ambient.activity).length > 0) {
+  tryCompanionRead(ctx, 'ambientNow projection skipped', undefined, () => {
+    const ambient = asPlainRecord(typeof api?.ambientNow === 'function' ? api.ambientNow(sessionId) : undefined)
+    if (ambient !== undefined && text(ambient.activity).length > 0) {
       const activity = clean(ambient.activity, 60)
       const location = clean(ambient.location, 30)
       const start = clean(ambient.start, 10)
       const end = clean(ambient.end, 10)
       const resting = ambient.resting === 'nap' || ambient.resting === 'sleep' ? `, ${ambient.resting}` : ''
       const promises = Array.isArray(ambient.duePromises)
-        ? ambient.duePromises
-          .filter((item): item is { text?: unknown } => isRecord(item))
+        ? (ambient.duePromises as readonly unknown[])
+          .map(asPlainRecord)
+          .filter((item): item is Record<string, unknown> => item !== undefined)
           .map(item => clean(item.text, 40))
           .filter(Boolean)
           .slice(0, 2)
@@ -387,9 +358,7 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
       const nowLine = `Now (simulated): ${activity}${location ? ` @ ${location}` : ''}${start && end ? ` (${start}-${end}${resting})` : ''}${promises.length > 0 ? `; due: ${promises.join(' / ')}` : ''}`
       lines.push(nowLine.slice(0, 220))
     }
-  } catch {
-    // Optional fast ambient projection never blocks call instructions.
-  }
+  })
   if (lines.length === 0) return ''
   const body = lines.join('\n').slice(0, 1750)
   return `<companion>\n${body}\nStay in this character. Let the mood colour wording and pace, but NEVER refuse, delay, or shorten a reply because of mood, hunger, thirst, or sleepiness.\n</companion>`
@@ -408,13 +377,11 @@ interface MemoryContextApi {
  */
 export function renderMemoryContext(ctx: Context, sessionId: string): string {
   if (typeof ctx.get !== 'function') return ''
-  let raw = ''
-  try {
+  const raw = tryCompanionRead(ctx, 'renderMemoryContext read skipped', '', () => {
     const api = ctx.get('avenloMemoryContext') as MemoryContextApi | undefined
-    raw = typeof api?.renderForSession === 'function' ? api.renderForSession(sessionId) : ''
-  } catch {
-    return ''
-  }
+    return typeof api?.renderForSession === 'function' ? api.renderForSession(sessionId) : ''
+  })
+  if (raw.length === 0) return ''
   const body = raw.replaceAll(/<\/?memory>/giu, '').trim().slice(0, 1200)
   if (!body) return ''
   return [
@@ -429,8 +396,16 @@ function summarizeTurnText(value: string): string {
   return value.replaceAll(/<\/?recent_conversation>/giu, '').replaceAll(/\s+/gu, ' ').trim().slice(0, 160)
 }
 
+function isUserFacingVoiceSource(source: unknown): boolean {
+  if (source === undefined || source === null || typeof source !== 'object') return true
+  const kind: unknown = Reflect.get(source, 'kind')
+  if (kind !== 'user' && kind !== 'avenlo-voice' && kind !== 'avenlo-pet') return false
+  return Reflect.get(source, 'principal') === undefined
+}
+
 function extractTurnLine(message: Message): string | undefined {
   if (message.role === 'user') {
+    if (!isUserFacingVoiceSource(message.source)) return undefined
     const raw = textFromBlocks(message.content)
     if (!raw) return undefined
     const envelopeIdx = raw.indexOf('<realtime_delegation>')
@@ -455,15 +430,11 @@ function extractTurnLine(message: Message): string | undefined {
  */
 export function renderRecentConversationContext(ctx: Context, sessionId: string): string {
   if (typeof ctx.get !== 'function') return ''
-  let messages: readonly Message[] = []
-  try {
-    const agents = ctx.get('agents')
-    const agent = agents?.roots().find(candidate => candidate.session.id === sessionId)
-    if (agent === undefined) return ''
-    messages = agent.session.deriveMessages()
-  } catch {
-    return ''
-  }
+  const messages = tryCompanionRead(ctx, 'renderRecentConversationContext read skipped', [] as readonly Message[], () => {
+    const agent = ctx.get('agents')?.roots().find(candidate => candidate.session.id === sessionId)
+    return agent === undefined ? [] : agent.session.deriveMessages()
+  })
+  if (messages.length === 0) return ''
   const selected: string[] = []
   let total = 0
   for (let index = messages.length - 1; index >= 0; index -= 1) {

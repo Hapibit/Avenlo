@@ -1,4 +1,4 @@
-/* 输入区图选区提示：紧凑胶囊，宽度封顶避免挤压输入区。 */
+/* Compact graph selection pill for chat composer */
 .chip {
   box-sizing: border-box;
   display: inline-flex;
@@ -21,9 +21,7 @@
 }
 
 @media (forced-colors: active) {
-  .chip {
-    border: 1px solid CanvasText;
-  }
+  .chip { border: 1px solid CanvasText; }
 }
 
 .dot {
@@ -35,14 +33,7 @@
   background: var(--dsw-alias-state-business-primary);
 }
 
-.text {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 4px;
-  overflow: hidden;
-  white-space: nowrap;
-}
+.text { display: flex; min-width: 0; align-items: center; gap: 4px; overflow: hidden; white-space: nowrap; }
 
 .srOnly {
   position: absolute;
@@ -56,25 +47,9 @@
   border: 0;
 }
 
-.name {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--dsw-alias-label-primary);
-  font-weight: 500;
-  text-overflow: ellipsis;
-}
-
-.counts {
-  flex: none;
-  color: var(--dsw-alias-label-tertiary);
-  font-variant-numeric: tabular-nums;
-}
-
-.dirty {
-  flex: none;
-  color: var(--dsw-alias-state-warn-primary);
-  font-weight: 600;
-}
+.name { min-width: 0; overflow: hidden; color: var(--dsw-alias-label-primary); font-weight: 500; text-overflow: ellipsis; }
+.counts { flex: none; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
+.dirty { flex: none; color: var(--dsw-alias-state-warn-primary); font-weight: 600; }
 
 .clear {
   display: inline-flex;
@@ -93,10 +68,7 @@
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.clear:active {
-  background: var(--dsw-alias-interactive-bg-active);
-  color: var(--dsw-alias-label-primary);
-}
+.clear:active { background: var(--dsw-alias-interactive-bg-active); color: var(--dsw-alias-label-primary); }
 
 .clear:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -104,30 +76,18 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .clear:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
-  }
+  .clear:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 }
 
 @container (min-width: 520px) {
-  .chip {
-    max-width: min(100%, 240px);
-  }
+  .chip { max-width: min(100%, 240px); }
 }
 
 @container (max-width: 340px) {
-  .chip {
-    max-width: 140px;
-  }
-
-  .counts {
-    display: none;
-  }
+  .chip { max-width: 140px; }
+  .counts { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .clear {
-    transition: none;
-  }
+  .clear { transition: none; }
 }

@@ -1,20 +1,28 @@
-import { useState, type RefObject } from 'react'
+import type { ComponentProps, ReactNode, RefObject } from 'react'
 import {
   Button,
-  IconChevronDownOutlineRegular,
   Input,
-  Menu,
   SegmentedControl,
-  type MenuItem,
+  SelectMenu,
+  isPlainRecord,
+  pickDefined,
+  type SelectMenuOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { LIVE_SETTINGS_ROUTE } from '../ids.js'
 import {
+  isLiveClientErrorCode,
   isLiveConnectionCode,
   isVoiceProviderKind,
   type LiveConnectionCode,
   type VoiceProviderKind,
 } from '../kinds.js'
+import { linkAbortSignal, logAudioFallback } from './audio-utils.js'
+import {
+  LiveLocalDiscoveryBox,
+  type LocalVoiceDiscoveryCandidate,
+  type LocalVoiceDiscoveryCapabilityTag,
+} from './LiveLocalDiscoveryBox.js'
 import css from './LiveSettings.module.css'
 
 /** 本地化文案翻译函数类型。 */
@@ -43,8 +51,6 @@ export const DESIGN_PREFIX_PATTERN = /^[A-Za-z0-9]{0,10}$/u
 export const SETTINGS_HTTP_TIMEOUT_MS = 15_000
 /** 音色复刻与设计请求的超时时间（毫秒）。 */
 export const VOICE_ENROLL_TIMEOUT_MS = 60_000
-/** 音色试听请求超时时间（毫秒）。 */
-export const VOICE_PREVIEW_TIMEOUT_MS = 30_000
 
 /** 已保存或待同步的自定义音色条目。 */
 export interface CustomVoiceEntry {
@@ -90,21 +96,22 @@ export interface LiveProviderSettings {
   migrationWarning?: string
 }
 
-/** 地域或通用单选下拉项结构。 */
-export interface VoiceSelectOption {
-  id: string
-  label: string
-  disabled?: boolean
+/** 从本机环回语音发现接口解析出的可点击候选服务条目。 */
+export type { LocalVoiceDiscoveryCandidate, LocalVoiceDiscoveryCapabilityTag }
+
+function optString(raw: Record<string, unknown>, key: string): string | undefined {
+  const val = raw[key]
+  return typeof val === 'string' ? val : undefined
 }
 
-/** 从本机环回语音发现接口解析出的可点击候选服务条目。 */
-export interface LocalVoiceDiscoveryCandidate {
-  readonly baseUrl: string
-  readonly label: string
-  readonly asrModels: readonly string[]
-  readonly ttsModels: readonly string[]
-  readonly recommendedAsrModel?: string
-  readonly recommendedTtsModel?: string
+function optTrimmed(raw: Record<string, unknown>, key: string): string | undefined {
+  const val = optString(raw, key)?.trim()
+  return val !== undefined && val.length > 0 ? val : undefined
+}
+
+function optBoolean(raw: Record<string, unknown>, key: string): boolean | undefined {
+  const val = raw[key]
+  return typeof val === 'boolean' ? val : undefined
 }
 
 function parseStringList(raw: unknown): string[] {
@@ -118,8 +125,18 @@ function parseStringList(raw: unknown): string[] {
   return items
 }
 
+function parseCapabilityTags(raw: unknown): LocalVoiceDiscoveryCapabilityTag[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const tags: LocalVoiceDiscoveryCapabilityTag[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    if ((entry === 'fast-local-asr' || entry === 'natural-local-tts') && !tags.includes(entry)) tags.push(entry)
+  }
+  return tags.length > 0 ? tags : undefined
+}
+
 /**
- * 解析本机语音服务发现响应中的候选列表，过滤非法条目并保留推荐模型字段。
+ * 解析本机语音服务发现响应中的候选列表，过滤非法条目并保留推荐模型与能力标签字段。
  * @param raw - 服务端 `/local-discovery` 返回的 JSON 根对象。
  * @returns 归一化后的候选本机语音服务数组；结构无效时返回 `undefined`。
  */
@@ -128,29 +145,23 @@ export function parseLocalVoiceCandidates(raw: Record<string, unknown> | undefin
   const seen = new Set<string>()
   const result: LocalVoiceDiscoveryCandidate[] = []
   for (const item of raw.candidates) {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
-    const candidate = item as Record<string, unknown>
-    const baseUrl = typeof candidate.baseUrl === 'string' ? candidate.baseUrl.trim() : ''
+    if (!isPlainRecord(item)) continue
+    const baseUrl = optTrimmed(item, 'baseUrl') ?? ''
     if (baseUrl.length === 0 || !isClientLoopbackUrl(baseUrl) || seen.has(baseUrl)) continue
     seen.add(baseUrl)
-    const label = typeof candidate.label === 'string' && candidate.label.trim().length > 0
-      ? candidate.label.trim()
-      : baseUrl
-    const asrModels = parseStringList(candidate.asrModels)
-    const ttsModels = parseStringList(candidate.ttsModels)
-    const recommendedAsrModel = typeof candidate.recommendedAsrModel === 'string' && candidate.recommendedAsrModel.trim().length > 0
-      ? candidate.recommendedAsrModel.trim()
-      : asrModels.at(0)
-    const recommendedTtsModel = typeof candidate.recommendedTtsModel === 'string' && candidate.recommendedTtsModel.trim().length > 0
-      ? candidate.recommendedTtsModel.trim()
-      : ttsModels.at(0)
+    const label = optTrimmed(item, 'label') ?? baseUrl
+    const asrModels = parseStringList(item.asrModels)
+    const ttsModels = parseStringList(item.ttsModels)
     result.push({
       baseUrl,
       label,
       asrModels,
       ttsModels,
-      ...(recommendedAsrModel === undefined ? {} : { recommendedAsrModel }),
-      ...(recommendedTtsModel === undefined ? {} : { recommendedTtsModel }),
+      ...pickDefined({
+        recommendedAsrModel: optTrimmed(item, 'recommendedAsrModel') ?? asrModels.at(0),
+        recommendedTtsModel: optTrimmed(item, 'recommendedTtsModel') ?? ttsModels.at(0),
+        capabilityTags: parseCapabilityTags(item.capabilityTags),
+      }),
     })
   }
   return result
@@ -217,8 +228,9 @@ export function parseJsonRecord(text: string): Record<string, unknown> | undefin
   if (text.length === 0) return undefined
   try {
     const parsed: unknown = JSON.parse(text)
-    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : undefined
-  } catch {
+    return isPlainRecord(parsed) ? parsed : undefined
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) logAudioFallback('parseJsonRecord fallback', error)
     return undefined
   }
 }
@@ -260,24 +272,11 @@ export async function fetchWithTimeout(
 ): Promise<Response> {
   const abort = new AbortController()
   const state = { timedOut: false, abortedByUnmount: false }
-  const callerSignal = init?.signal
-  const onCallerAbort = (): void => { abort.abort() }
-  const onUnmountAbort = (): void => {
+  const detachCaller = linkAbortSignal(init?.signal ?? undefined, () => { abort.abort() })
+  const detachUnmount = linkAbortSignal(unmountSignal, () => {
     state.abortedByUnmount = true
     abort.abort()
-  }
-  if (callerSignal !== undefined && callerSignal !== null) {
-    if (callerSignal.aborted) abort.abort()
-    else callerSignal.addEventListener('abort', onCallerAbort, { once: true })
-  }
-  if (unmountSignal !== undefined) {
-    if (unmountSignal.aborted) {
-      state.abortedByUnmount = true
-      abort.abort()
-    } else {
-      unmountSignal.addEventListener('abort', onUnmountAbort, { once: true })
-    }
-  }
+  })
   const timer = globalThis.setTimeout(() => {
     state.timedOut = true
     abort.abort()
@@ -291,8 +290,8 @@ export async function fetchWithTimeout(
     throw error
   } finally {
     globalThis.clearTimeout(timer)
-    callerSignal?.removeEventListener('abort', onCallerAbort)
-    unmountSignal?.removeEventListener('abort', onUnmountAbort)
+    detachCaller()
+    detachUnmount()
   }
 }
 
@@ -313,8 +312,8 @@ export function readTtsReviewCache(settings: LiveProviderSettings): Record<strin
     return Object.fromEntries((settings.customVoices ?? [])
       .filter(voice => voice.targetModel === ALIYUN_TTS_MODEL && values[voice.id] === 'OK')
       .map(voice => [voice.id, 'OK']))
-  } catch {
-    // Blocked storage leaves the refresh button available.
+  } catch (error) {
+    logAudioFallback('readTtsReviewCache storage fallback', error)
     return {}
   }
 }
@@ -333,8 +332,8 @@ export function writeTtsReviewCache(
       .filter(voice => voice.targetModel === ALIYUN_TTS_MODEL && statuses[voice.id] === 'OK')
       .map(voice => [voice.id, 'OK'])
     window.localStorage.setItem(ttsReviewCacheKey(settings), JSON.stringify(Object.fromEntries(approved)))
-  } catch {
-    // The current settings page keeps the result when storage is unavailable.
+  } catch (error) {
+    logAudioFallback('writeTtsReviewCache storage fallback', error)
   }
 }
 
@@ -342,16 +341,16 @@ function parseCustomVoiceEntries(raw: unknown): CustomVoiceEntry[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const entries: CustomVoiceEntry[] = []
   for (const item of raw) {
-    if (typeof item !== 'object' || item === null) continue
-    const candidate = item as Record<string, unknown>
-    const id = typeof candidate.id === 'string' ? candidate.id : ''
-    const name = typeof candidate.name === 'string' ? candidate.name : ''
+    if (!isPlainRecord(item)) continue
+    const id = optString(item, 'id') ?? ''
     if (!id) continue
     entries.push({
       id,
-      name,
-      ...(typeof candidate.targetModel === 'string' ? { targetModel: candidate.targetModel } : {}),
-      ...(typeof candidate.status === 'string' ? { status: candidate.status } : {}),
+      name: optString(item, 'name') ?? '',
+      ...pickDefined({
+        targetModel: optString(item, 'targetModel'),
+        status: optString(item, 'status'),
+      }),
     })
   }
   return entries
@@ -364,38 +363,42 @@ function parseBuiltinWhaleTtsState(raw: unknown): BuiltinWhaleTtsState | undefin
 }
 
 function toLiveProviderSettings(raw: Record<string, unknown>): LiveProviderSettings {
-  const customVoices = parseCustomVoiceEntries(raw.customVoices)
-  const whaleTtsState = parseBuiltinWhaleTtsState(raw.builtinWhaleTtsState)
+  const region: AliyunRegion | undefined =
+    raw.region === 'beijing' || raw.region === 'singapore' ? raw.region : undefined
+  const transportMode: TransportMode | undefined =
+    raw.transportMode === 'omni' || raw.transportMode === 'asr-tts' ? raw.transportMode : undefined
   return {
     provider: isVoiceProviderKind(raw.provider) ? raw.provider : 'aliyun',
-    ...(raw.region === 'beijing' || raw.region === 'singapore' ? { region: raw.region } : {}),
-    baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : '',
-    ...(raw.transportMode === 'omni' || raw.transportMode === 'asr-tts' ? { transportMode: raw.transportMode } : {}),
-    ...(typeof raw.ttsVoiceId === 'string' ? { ttsVoiceId: raw.ttsVoiceId } : {}),
-    ...(typeof raw.speechRate === 'number' && Number.isFinite(raw.speechRate) ? { speechRate: raw.speechRate } : {}),
-    voiceId: typeof raw.voiceId === 'string' ? raw.voiceId : '',
-    customVoiceId: typeof raw.customVoiceId === 'string' ? raw.customVoiceId : '',
-    voiceName: typeof raw.voiceName === 'string' ? raw.voiceName : '',
-    ...(customVoices === undefined ? {} : { customVoices }),
-    ...(typeof raw.builtinWhaleTtsBound === 'boolean' ? { builtinWhaleTtsBound: raw.builtinWhaleTtsBound } : {}),
-    ...(whaleTtsState === undefined ? {} : { builtinWhaleTtsState: whaleTtsState }),
-    workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : '',
+    baseUrl: optString(raw, 'baseUrl') ?? '',
+    voiceId: optString(raw, 'voiceId') ?? '',
+    customVoiceId: optString(raw, 'customVoiceId') ?? '',
+    voiceName: optString(raw, 'voiceName') ?? '',
+    workspaceId: optString(raw, 'workspaceId') ?? '',
     hasKey: raw.hasKey === true,
-    ...(typeof raw.ready === 'boolean' ? { ready: raw.ready } : {}),
-    ...(isLiveConnectionCode(raw.errorCode) ? { errorCode: raw.errorCode } : {}),
-    ...(typeof raw.keyHint === 'string' ? { keyHint: raw.keyHint } : {}),
-    ...(typeof raw.aliyunHasKey === 'boolean' ? { aliyunHasKey: raw.aliyunHasKey } : {}),
-    ...(typeof raw.aliyunReady === 'boolean' ? { aliyunReady: raw.aliyunReady } : {}),
-    ...(isLiveConnectionCode(raw.aliyunErrorCode) ? { aliyunErrorCode: raw.aliyunErrorCode } : {}),
-    ...(typeof raw.openaiBaseUrl === 'string' ? { openaiBaseUrl: raw.openaiBaseUrl } : {}),
-    ...(typeof raw.openaiAsrModel === 'string' ? { openaiAsrModel: raw.openaiAsrModel } : {}),
-    ...(typeof raw.openaiTtsModel === 'string' ? { openaiTtsModel: raw.openaiTtsModel } : {}),
-    ...(typeof raw.openaiTtsVoice === 'string' ? { openaiTtsVoice: raw.openaiTtsVoice } : {}),
-    ...(typeof raw.openaiHasKey === 'boolean' ? { openaiHasKey: raw.openaiHasKey } : {}),
-    ...(typeof raw.openaiReady === 'boolean' ? { openaiReady: raw.openaiReady } : {}),
-    ...(typeof raw.openaiKeyHint === 'string' ? { openaiKeyHint: raw.openaiKeyHint } : {}),
-    ...(isLiveConnectionCode(raw.openaiErrorCode) ? { openaiErrorCode: raw.openaiErrorCode } : {}),
-    ...(typeof raw.migrationWarning === 'string' ? { migrationWarning: raw.migrationWarning } : {}),
+    ...pickDefined({
+      region,
+      transportMode,
+      ttsVoiceId: optString(raw, 'ttsVoiceId'),
+      speechRate: typeof raw.speechRate === 'number' && Number.isFinite(raw.speechRate) ? raw.speechRate : undefined,
+      customVoices: parseCustomVoiceEntries(raw.customVoices),
+      builtinWhaleTtsBound: optBoolean(raw, 'builtinWhaleTtsBound'),
+      builtinWhaleTtsState: parseBuiltinWhaleTtsState(raw.builtinWhaleTtsState),
+      ready: optBoolean(raw, 'ready'),
+      errorCode: isLiveConnectionCode(raw.errorCode) ? raw.errorCode : undefined,
+      keyHint: optString(raw, 'keyHint'),
+      aliyunHasKey: optBoolean(raw, 'aliyunHasKey'),
+      aliyunReady: optBoolean(raw, 'aliyunReady'),
+      aliyunErrorCode: isLiveConnectionCode(raw.aliyunErrorCode) ? raw.aliyunErrorCode : undefined,
+      openaiBaseUrl: optString(raw, 'openaiBaseUrl'),
+      openaiAsrModel: optString(raw, 'openaiAsrModel'),
+      openaiTtsModel: optString(raw, 'openaiTtsModel'),
+      openaiTtsVoice: optString(raw, 'openaiTtsVoice'),
+      openaiHasKey: optBoolean(raw, 'openaiHasKey'),
+      openaiReady: optBoolean(raw, 'openaiReady'),
+      openaiKeyHint: optString(raw, 'openaiKeyHint'),
+      openaiErrorCode: isLiveConnectionCode(raw.openaiErrorCode) ? raw.openaiErrorCode : undefined,
+      migrationWarning: optString(raw, 'migrationWarning'),
+    }),
   }
 }
 
@@ -434,56 +437,77 @@ export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** 基于 DSH Menu 原语封装的 32px 单选下拉控件，替代浏览器原生下拉框。 */
-function VoiceSelectMenu(props: {
-  id?: string
-  labelId?: string
-  label: string
-  value: string
-  options: readonly VoiceSelectOption[]
-  onChange: (next: string) => void
-  disabled?: boolean
-}) {
-  const [open, setOpen] = useState(false)
-  const selectedOption = props.options.find(opt => opt.id === props.value)
-  const selectedLabel = selectedOption ? selectedOption.label : props.value
-  const items: MenuItem[] = props.options.map(opt => ({
-    id: opt.id,
-    label: opt.label,
-    ...(opt.disabled === true ? { disabled: true } : {}),
-  }))
+/** 将连接校验错误码按当前语音提供方映射为本地化提示文案。 */
+export function localizeConnectionError(
+  t: VoiceTranslateFn,
+  code: unknown,
+  provider?: VoiceProviderKind,
+): string | undefined {
+  if (!isLiveClientErrorCode(code)) return undefined
+  if (provider === 'openai-compatible') {
+    if (code === 'API_KEY_REQUIRED') return t('settings.openai.errorApiKeyRequired')
+    if (code === 'INVALID_BASE_URL') return t('settings.openai.errorInvalidBaseUrl')
+    if (code === 'API_KEY_INVALID') return t('settings.openai.errorApiKeyInvalid')
+  }
+  return t(`connection.error.${code}`)
+}
 
+/** 语音设置表单单行输入域（标签 + Input + 可选提示或校验错文案）。 */
+export function VoiceTextField(props: {
+  readonly id: string
+  readonly label: string
+  readonly hint?: string | undefined
+  readonly error?: string | undefined
+  readonly inputRef?: RefObject<HTMLInputElement>
+  readonly value: string
+  readonly onValueChange: (next: string) => void
+} & Omit<ComponentProps<typeof Input>, 'id' | 'aria-label' | 'value' | 'onChange' | 'ref'>) {
+  const { id, label, hint, error, inputRef, value, onValueChange, ...inputProps } = props
   return (
-    <Menu
-      open={open}
-      portal
-      minWidthFromAnchor
-      selection="check"
-      selectedId={props.value}
-      items={items}
-      onSelect={(next) => {
-        props.onChange(next)
-        setOpen(false)
-      }}
-      onClose={() => { setOpen(false) }}
-      className={css.selectMenuWrap}
-      anchor={(
-        <button
-          id={props.id}
-          type="button"
-          aria-labelledby={props.labelId}
-          aria-label={props.labelId === undefined ? props.label : undefined}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          disabled={props.disabled}
-          className={css.selectMenuTrigger}
-          onClick={() => { setOpen(current => !current) }}
-        >
-          <span className={css.selectMenuValue}>{selectedLabel}</span>
-          <IconChevronDownOutlineRegular className={css.selectMenuChevron} aria-hidden="true" />
-        </button>
-      )}
-    />
+    <div className={css.field}>
+      <label htmlFor={id} className={css.fieldLabel}>{label}</label>
+      <Input
+        ref={inputRef}
+        id={id}
+        aria-label={label}
+        value={value}
+        onChange={(event) => { onValueChange(event.target.value) }}
+        {...inputProps}
+      />
+      {error !== undefined && error.length > 0
+        ? <p className={css.fieldErrorHint} role="alert">{error}</p>
+        : hint !== undefined && hint.length > 0 && <p className={css.fieldHint}>{hint}</p>}
+    </div>
+  )
+}
+
+/** 语音设置区块内共用的状态提示条与告警横幅。 */
+export function VoiceFeedback(props: {
+  readonly notice?: string | undefined
+  readonly error?: string | undefined
+  readonly wrappedNotice?: boolean
+  readonly errorAction?: ReactNode
+}) {
+  const hasNotice = props.notice !== undefined && props.notice.length > 0
+  const hasError = props.error !== undefined && props.error.length > 0
+  return (
+    <>
+      {hasNotice && (props.wrappedNotice === true ? (
+        <div className={css.ttsFeedback}>
+          <span className={css.statusText} role="status">{props.notice}</span>
+        </div>
+      ) : (
+        <span className={css.statusText} role="status">{props.notice}</span>
+      ))}
+      {hasError && (props.errorAction !== undefined ? (
+        <div className={css.formErrorRow} role="alert">
+          <span>{props.error}</span>
+          {props.errorAction}
+        </div>
+      ) : (
+        <div className={css.formError} role="alert">{props.error}</div>
+      ))}
+    </>
   )
 }
 
@@ -504,9 +528,6 @@ export function LiveTransportModeControl(props: LiveTransportModeControlProps) {
   const locked = props.disabled === true
   return (
     <div className={css.subBlock}>
-      <div className={css.fieldLabelRow}>
-        <span className={css.fieldLabel}>{props.t('settings.tts.path')}</span>
-      </div>
       <SegmentedControl
         id="live-transport-mode"
         className={css.transportControl}
@@ -533,7 +554,8 @@ function isClientLoopbackUrl(raw: string): boolean {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
     const host = parsed.hostname.toLowerCase()
     return host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
-  } catch {
+  } catch (error) {
+    if (!(error instanceof TypeError)) logAudioFallback('isClientLoopbackUrl parse fallback', error)
     return false
   }
 }
@@ -565,9 +587,11 @@ export interface LiveSettingsConnectionSectionProps {
   readonly testingOpenaiPreview?: boolean
   readonly openaiPreviewBadge?: string
   readonly scanningLocalVoice?: boolean
+  readonly includeOnnxPresets?: boolean
   readonly localVoiceCandidates?: readonly LocalVoiceDiscoveryCandidate[]
   readonly localVoiceScanDone?: boolean
   readonly localVoiceScanError?: string
+  readonly onIncludeOnnxPresetsChange?: (next: boolean) => void
   readonly onProviderChange: (next: VoiceProviderKind) => void
   readonly onRegionChange: (next: string) => void
   readonly onWorkspaceIdChange: (next: string) => void
@@ -593,9 +617,9 @@ export interface LiveSettingsConnectionSectionProps {
 export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSectionProps) {
   const locked = props.disabled === true
   const isOpenAi = props.provider === 'openai-compatible'
-  const regionOptions: VoiceSelectOption[] = [
-    { id: 'beijing', label: props.t('settings.connection.regionBeijing') },
-    { id: 'singapore', label: props.t('settings.connection.regionSingapore') },
+  const regionOptions: readonly SelectMenuOption<AliyunRegion>[] = [
+    { value: 'beijing', label: props.t('settings.connection.regionBeijing') },
+    { value: 'singapore', label: props.t('settings.connection.regionSingapore') },
   ]
   const trimmedKeyHint = props.keyHint?.trim() ?? ''
   const trimmedOpenaiKeyHint = props.openaiKeyHint?.trim() ?? ''
@@ -603,13 +627,16 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
     ? formatMessage(props.t, 'settings.provider.keyConfiguredHint', { hint: trimmedKeyHint })
     : props.keyState
   const openaiLocalNoKey = !props.openaiHasKey && isClientLoopbackUrl(props.openaiBaseUrl)
+  const openaiEmptyUrl = !props.openaiHasKey && props.openaiBaseUrl.trim().length === 0
   const openaiKeyBadgeText = props.openaiHasKey
     ? (trimmedOpenaiKeyHint.length > 0
       ? formatMessage(props.t, 'settings.provider.keyConfiguredHint', { hint: trimmedOpenaiKeyHint })
       : props.t('settings.provider.keyConfigured'))
     : openaiLocalNoKey
       ? props.t('settings.openai.localNoKey')
-      : props.t('settings.provider.keyMissing')
+      : openaiEmptyUrl
+        ? props.t('settings.openai.urlNeeded')
+        : props.t('settings.provider.keyMissing')
   const keyBadgeText = isOpenAi ? openaiKeyBadgeText : aliyunKeyBadgeText
   const keyBadgePositive = isOpenAi ? (props.openaiHasKey || openaiLocalNoKey) : props.hasKey
 
@@ -619,31 +646,25 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
         <span id="live-connection-region-label" className={css.fieldLabel}>
           {props.t('settings.connection.region')}
         </span>
-        <VoiceSelectMenu
+        <SelectMenu
           id="live-connection-region"
-          labelId="live-connection-region-label"
-          label={props.t('settings.connection.region')}
+          ariaLabelledBy="live-connection-region-label"
           value={props.region}
           options={regionOptions}
           disabled={locked}
           onChange={props.onRegionChange}
         />
       </div>
-      <div className={css.field}>
-        <label htmlFor="live-connection-url" className={css.fieldLabel}>
-          {props.t('settings.tts.apiUrl')}
-        </label>
-        <Input
-          id="live-connection-url"
-          aria-label={props.t('settings.tts.apiUrl')}
-          type="url"
-          spellCheck={false}
-          disabled={locked}
-          value={props.baseUrl}
-          onChange={(event) => { props.onBaseUrlChange(event.target.value) }}
-        />
-        <p className={css.fieldHint}>{props.t('settings.tts.apiUrlHint')}</p>
-      </div>
+      <VoiceTextField
+        id="live-connection-url"
+        label={props.t('settings.tts.apiUrl')}
+        hint={props.t('settings.tts.apiUrlHint')}
+        type="url"
+        spellCheck={false}
+        disabled={locked}
+        value={props.baseUrl}
+        onValueChange={props.onBaseUrlChange}
+      />
     </div>
   )
 
@@ -652,7 +673,7 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
       <div className={css.sectionHead}>
         <div className={css.sectionHeading}>
           <div className={css.sectionTitle}>
-            {props.t(isOpenAi ? 'settings.connection.titleOpenai' : 'settings.connection.title')}
+            {props.t('settings.connection.title')}
           </div>
         </div>
         {props.loading !== true && keyBadgeText.length > 0 && (
@@ -671,9 +692,6 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
       ) : (
         <>
           <div className={css.subBlock}>
-            <div className={css.fieldLabelRow}>
-              <span className={css.fieldLabel}>{props.t('settings.provider.kind')}</span>
-            </div>
             <SegmentedControl
               id="live-voice-provider"
               className={css.transportControl}
@@ -685,202 +703,133 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
                 { value: 'openai-compatible', label: props.t('settings.provider.openaiCompatible'), disabled: locked },
               ]}
             />
-            {isOpenAi && (
-              <p className={css.fieldHint}>{props.t('settings.provider.openaiCompatibleHint')}</p>
-            )}
           </div>
 
           {isOpenAi ? (
             <>
-              {props.onScanLocalVoice !== undefined && (
-                <div className={css.localDiscoveryBox} data-voice-local-discovery="true">
-                  <div className={css.localDiscoveryHeader}>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={locked || props.scanningLocalVoice === true}
-                      onClick={props.onScanLocalVoice}
-                    >
-                      {props.t(props.scanningLocalVoice === true ? 'settings.openai.scanningLocal' : 'settings.openai.scanLocal')}
-                    </Button>
-                    <span className={css.fieldHint}>{props.t('settings.openai.scanHint')}</span>
-                  </div>
-                  {props.localVoiceScanError !== undefined && props.localVoiceScanError.length > 0 && (
-                    <div className={css.formError} role="alert">{props.localVoiceScanError}</div>
-                  )}
-                  {props.localVoiceCandidates !== undefined && props.localVoiceCandidates.length > 0 && (
-                    <div className={css.discoveryPillList}>
-                      {props.localVoiceCandidates.map((candidate) => {
-                        const asr = candidate.recommendedAsrModel ?? candidate.asrModels.at(0)
-                        const tts = candidate.recommendedTtsModel ?? candidate.ttsModels.at(0)
-                        const modelSummary = asr !== undefined && tts !== undefined
-                          ? formatMessage(props.t, 'settings.openai.scanCandidateModelsBoth', { asr, tts })
-                          : asr !== undefined
-                            ? formatMessage(props.t, 'settings.openai.scanCandidateModelsAsr', { asr })
-                            : tts !== undefined
-                              ? formatMessage(props.t, 'settings.openai.scanCandidateModelsTts', { tts })
-                              : ''
-                        const selected = props.openaiBaseUrl.trim() === candidate.baseUrl
-                        return (
-                          <button
-                            key={candidate.baseUrl}
-                            type="button"
-                            className={css.discoveryPill}
-                            data-selected={selected ? 'true' : undefined}
-                            disabled={locked}
-                            aria-label={formatMessage(props.t, 'settings.openai.scanCandidateAria', {
-                              label: candidate.label,
-                              url: candidate.baseUrl,
-                            })}
-                            onClick={() => { props.onApplyLocalVoiceCandidate?.(candidate) }}
-                          >
-                            <span className={css.discoveryPillTitle}>{candidate.label}</span>
-                            <span className={css.discoveryPillUrl}>{candidate.baseUrl}</span>
-                            {modelSummary.length > 0 && (
-                              <span className={css.discoveryPillMeta}>{modelSummary}</span>
-                            )}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                  {props.localVoiceScanDone === true
-                    && (props.localVoiceCandidates === undefined || props.localVoiceCandidates.length === 0)
-                    && !(props.localVoiceScanError !== undefined && props.localVoiceScanError.length > 0) && (
-                    <p className={css.fieldHint} role="status">{props.t('settings.openai.scanEmpty')}</p>
-                  )}
-                </div>
-              )}
-
               <div className={css.formGrid}>
-                <div className={css.field}>
-                  <label htmlFor="live-openai-base-url" className={css.fieldLabel}>
-                    {props.t('settings.openai.baseUrl')}
-                  </label>
-                  <Input
-                    id="live-openai-base-url"
-                    aria-label={props.t('settings.openai.baseUrl')}
-                    type="url"
-                    placeholder={props.t('settings.openai.baseUrlPlaceholder')}
-                    spellCheck={false}
-                    disabled={locked}
-                    value={props.openaiBaseUrl}
-                    onChange={(event) => { props.onOpenaiBaseUrlChange(event.target.value) }}
-                  />
-                  <p className={css.fieldHint}>{props.t('settings.openai.baseUrlHint')}</p>
-                </div>
-                <div className={css.field}>
-                  <label htmlFor="live-openai-api-key" className={css.fieldLabel}>
-                    {props.t('settings.openai.apiKey')}
-                  </label>
-                  <Input
-                    ref={props.apiKeyInputRef}
-                    id="live-openai-api-key"
-                    aria-label={props.t('settings.openai.apiKey')}
-                    autoComplete="new-password"
-                    placeholder={props.t('settings.openai.apiKeyPlaceholder')}
-                    type="password"
-                    disabled={locked}
-                    value={props.openaiApiKey}
-                    onChange={(event) => { props.onOpenaiApiKeyChange(event.target.value) }}
-                  />
-                  <p className={css.fieldHint}>{props.t('settings.openai.apiKeyHint')}</p>
-                </div>
+                <VoiceTextField
+                  id="live-openai-base-url"
+                  label={props.t('settings.openai.baseUrl')}
+                  hint={props.t('settings.openai.baseUrlHint')}
+                  type="url"
+                  placeholder={props.t('settings.openai.baseUrlPlaceholder')}
+                  spellCheck={false}
+                  disabled={locked}
+                  value={props.openaiBaseUrl}
+                  onValueChange={props.onOpenaiBaseUrlChange}
+                />
+                <VoiceTextField
+                  inputRef={props.apiKeyInputRef}
+                  id="live-openai-api-key"
+                  label={props.t('settings.openai.apiKey')}
+                  hint={props.t('settings.openai.apiKeyHint')}
+                  autoComplete="new-password"
+                  placeholder={props.t(props.openaiHasKey ? 'settings.openai.apiKeyPlaceholderSaved' : 'settings.openai.apiKeyPlaceholder')}
+                  type="password"
+                  disabled={locked}
+                  value={props.openaiApiKey}
+                  onValueChange={props.onOpenaiApiKeyChange}
+                />
               </div>
 
-              <div className={css.formGrid}>
-                <div className={css.field}>
-                  <label htmlFor="live-openai-asr-model" className={css.fieldLabel}>
-                    {props.t('settings.openai.asrModel')}
-                  </label>
-                  <Input
+              <details className={css.studioDrawer}>
+                <summary>{props.t('settings.openai.advanced')}</summary>
+                <div className={css.formGridThree}>
+                  <VoiceTextField
                     id="live-openai-asr-model"
-                    aria-label={props.t('settings.openai.asrModel')}
+                    label={props.t('settings.openai.asrModel')}
                     placeholder={props.t('settings.openai.asrModelPlaceholder')}
                     spellCheck={false}
                     disabled={locked}
                     value={props.openaiAsrModel}
-                    onChange={(event) => { props.onOpenaiAsrModelChange(event.target.value) }}
+                    onValueChange={props.onOpenaiAsrModelChange}
                   />
-                </div>
-                <div className={css.field}>
-                  <label htmlFor="live-openai-tts-model" className={css.fieldLabel}>
-                    {props.t('settings.openai.ttsModel')}
-                  </label>
-                  <Input
+                  <VoiceTextField
                     id="live-openai-tts-model"
-                    aria-label={props.t('settings.openai.ttsModel')}
+                    label={props.t('settings.openai.ttsModel')}
                     placeholder={props.t('settings.openai.ttsModelPlaceholder')}
                     spellCheck={false}
                     disabled={locked}
                     value={props.openaiTtsModel}
-                    onChange={(event) => { props.onOpenaiTtsModelChange(event.target.value) }}
+                    onValueChange={props.onOpenaiTtsModelChange}
                   />
-                </div>
-              </div>
-
-              <div className={css.formGrid}>
-                <div className={css.field}>
-                  <label htmlFor="live-openai-tts-voice" className={css.fieldLabel}>
-                    {props.t('settings.openai.ttsVoice')}
-                  </label>
-                  <Input
+                  <VoiceTextField
                     id="live-openai-tts-voice"
-                    aria-label={props.t('settings.openai.ttsVoice')}
+                    label={props.t('settings.openai.ttsVoice')}
                     placeholder={props.t('settings.openai.ttsVoicePlaceholder')}
                     spellCheck={false}
                     disabled={locked}
                     value={props.openaiTtsVoice}
-                    onChange={(event) => { props.onOpenaiTtsVoiceChange(event.target.value) }}
+                    onValueChange={props.onOpenaiTtsVoiceChange}
                   />
-                  <p className={css.fieldHint}>{props.t('settings.openai.ttsVoiceHint')}</p>
                 </div>
-              </div>
+                <div className={css.actionRow}>
+                  <p className={css.fieldHint}>{props.t('settings.openai.ttsVoiceHint')}</p>
+                  {props.onTestOpenaiPreview !== undefined && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={locked || props.savingProvider || props.testingOpenaiPreview === true}
+                      onClick={props.onTestOpenaiPreview}
+                    >
+                      {props.t(props.testingOpenaiPreview === true ? 'settings.openai.testingPreview' : 'settings.openai.testPreview')}
+                    </Button>
+                  )}
+                </div>
+              </details>
+
+              {props.onScanLocalVoice !== undefined && (
+                <LiveLocalDiscoveryBox
+                  locked={locked}
+                  scanning={props.scanningLocalVoice === true}
+                  includeOnnxPresets={props.includeOnnxPresets === true}
+                  {...pickDefined({
+                    onIncludeOnnxPresetsChange: props.onIncludeOnnxPresetsChange,
+                    scanError: props.localVoiceScanError,
+                    onApplyCandidate: props.onApplyLocalVoiceCandidate,
+                  })}
+                  scanDone={props.localVoiceScanDone === true}
+                  candidates={props.localVoiceCandidates ?? []}
+                  selectedBaseUrl={props.openaiBaseUrl}
+                  onScan={props.onScanLocalVoice}
+                  t={props.t}
+                  format={(key, params) => formatMessage(props.t, key, params)}
+                />
+              )}
             </>
           ) : (
             <>
               <div className={css.formGrid}>
-                <div className={css.field}>
-                  <label htmlFor="live-connection-workspace" className={css.fieldLabel}>
-                    {props.t('settings.connection.workspace')}
-                  </label>
-                  <Input
-                    id="live-connection-workspace"
-                    aria-label={props.t('settings.connection.workspace')}
-                    placeholder={props.t('settings.connection.workspacePlaceholder')}
-                    spellCheck={false}
-                    disabled={locked}
-                    value={props.workspaceId}
-                    onChange={(event) => { props.onWorkspaceIdChange(event.target.value) }}
-                  />
-                </div>
-                <div className={css.field}>
-                  <label htmlFor="live-connection-key" className={css.fieldLabel}>
-                    {props.t('settings.provider.apiKey')}
-                  </label>
-                  <Input
-                    ref={props.apiKeyInputRef}
-                    id="live-connection-key"
-                    aria-label={props.t('settings.provider.apiKey')}
-                    autoComplete="new-password"
-                    placeholder={props.t(props.hasKey ? 'settings.connection.placeholder' : 'settings.connection.placeholderEmpty')}
-                    type="password"
-                    disabled={locked}
-                    value={props.apiKey}
-                    onChange={(event) => { props.onApiKeyChange(event.target.value) }}
-                  />
-                </div>
+                <VoiceTextField
+                  id="live-connection-workspace"
+                  label={props.t('settings.connection.workspace')}
+                  placeholder={props.t('settings.connection.workspacePlaceholder')}
+                  spellCheck={false}
+                  disabled={locked}
+                  value={props.workspaceId}
+                  onValueChange={props.onWorkspaceIdChange}
+                />
+                <VoiceTextField
+                  inputRef={props.apiKeyInputRef}
+                  id="live-connection-key"
+                  label={props.t('settings.provider.apiKey')}
+                  autoComplete="new-password"
+                  placeholder={props.t(props.hasKey ? 'settings.connection.placeholder' : 'settings.connection.placeholderEmpty')}
+                  type="password"
+                  disabled={locked}
+                  value={props.apiKey}
+                  onValueChange={props.onApiKeyChange}
+                />
               </div>
-              {props.hasKey ? advancedFields : (
-                <details className={css.studioDrawer}>
-                  <summary>{props.t('settings.provider.advanced')}</summary>
-                  {advancedFields}
-                </details>
-              )}
+              <details className={css.studioDrawer}>
+                <summary>{props.t('settings.provider.advanced')}</summary>
+                {advancedFields}
+              </details>
             </>
           )}
 
-          {props.providerError.length > 0 && <div className={css.formError} role="alert">{props.providerError}</div>}
+          <VoiceFeedback error={props.providerError} />
 
           <div className={css.actionRow}>
             <Button
@@ -892,16 +841,6 @@ export function LiveSettingsConnectionSection(props: LiveSettingsConnectionSecti
             >
               {props.t(props.savingProvider ? 'settings.connection.saving' : 'settings.connection.save')}
             </Button>
-            {isOpenAi && props.onTestOpenaiPreview !== undefined && (
-              <Button
-                variant="outline"
-                size="md"
-                disabled={locked || props.savingProvider || props.testingOpenaiPreview === true}
-                onClick={props.onTestOpenaiPreview}
-              >
-                {props.t(props.testingOpenaiPreview === true ? 'settings.openai.testingPreview' : 'settings.openai.testPreview')}
-              </Button>
-            )}
             {isOpenAi && props.openaiHasKey && props.onClearOpenaiApiKey !== undefined && (
               <Button
                 variant="outline"

@@ -1,126 +1,24 @@
+import {
+  addWorkletModule,
+  buildPcm16WorkletSource,
+  closeAudioContext,
+  createMonoWorkletNode,
+  detachWorkletPort,
+  disconnectAudioNode,
+  linkAbortSignal,
+  logAudioFallback,
+  Pcm16CaptureResampler,
+  stopMediaStream,
+} from './audio-utils.js'
+import { arrayBufferToBase64 } from './builtin-whale-voice.js'
 import { captureMicrophone } from './microphone.js'
 
-const TARGET_SAMPLE_RATE = 16_000
-const FRAME_SAMPLES = 640
 const DEFAULT_MAX_DURATION_MS = 45_000
 const MAX_PCM_BYTES = 1_920_000
 const RESUME_TIMEOUT_MS = 1_500
 
 const PTT_WORKLET_PROCESSOR = 'avenlo-pet-ptt-capture'
-const PTT_WORKLET_SOURCE = `
-class AvenloPetPttProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super()
-    this.inputRate = sampleRate
-    this.frame = new Int16Array(${FRAME_SAMPLES})
-    this.offset = 0
-    this.weight = 0
-    this.sum = 0
-    this.previous = undefined
-    this.port.onmessage = (event) => {
-      if (event && event.data === 'flush') {
-        if (this.offset > 0) {
-          const tail = this.frame.slice(0, this.offset)
-          this.port.postMessage(tail.buffer, [tail.buffer])
-          this.frame = new Int16Array(${FRAME_SAMPLES})
-          this.offset = 0
-        }
-        this.port.postMessage('flushed')
-      }
-    }
-  }
-
-  process(inputs) {
-    const channel = inputs[0] && inputs[0][0]
-    if (!channel || channel.length === 0) return true
-    for (let index = 0; index < channel.length; index += 1) {
-      const sample = channel[index]
-      const previous = this.previous ?? sample
-      let remaining = ${TARGET_SAMPLE_RATE}
-      while (remaining > 0) {
-        const weight = Math.min(remaining, this.inputRate - this.weight)
-        const value = this.inputRate < ${TARGET_SAMPLE_RATE}
-          ? previous + (sample - previous) * (1 - (remaining - weight / 2) / ${TARGET_SAMPLE_RATE})
-          : sample
-        this.sum += value * weight
-        this.weight += weight
-        remaining -= weight
-        if (this.weight < this.inputRate) continue
-        const clamped = Math.min(1, Math.max(-1, this.sum / this.inputRate))
-        this.frame[this.offset++] = Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff)
-        this.weight = 0
-        this.sum = 0
-        if (this.offset < this.frame.length) continue
-        this.port.postMessage(this.frame.buffer, [this.frame.buffer])
-        this.frame = new Int16Array(${FRAME_SAMPLES})
-        this.offset = 0
-      }
-      this.previous = sample
-    }
-    return true
-  }
-}
-
-registerProcessor('${PTT_WORKLET_PROCESSOR}', AvenloPetPttProcessor)
-`
-
-class Pcm16Resampler {
-  private frame = new Int16Array(FRAME_SAMPLES)
-  private offset = 0
-  private weight = 0
-  private sum = 0
-  private previous: number | undefined
-
-  constructor(
-    private readonly inputRate: number,
-    private readonly emit: (frame: ArrayBuffer) => void,
-  ) {}
-
-  push(samples: Float32Array): void {
-    for (let index = 0; index < samples.length; index += 1) {
-      const sample = samples[index] ?? 0
-      const previous = this.previous ?? sample
-      let remaining = TARGET_SAMPLE_RATE
-      while (remaining > 0) {
-        const weight = Math.min(remaining, this.inputRate - this.weight)
-        const value = this.inputRate < TARGET_SAMPLE_RATE
-          ? previous + (sample - previous) * (1 - (remaining - weight / 2) / TARGET_SAMPLE_RATE)
-          : sample
-        this.sum += value * weight
-        this.weight += weight
-        remaining -= weight
-        if (this.weight < this.inputRate) continue
-        const clamped = Math.min(1, Math.max(-1, this.sum / this.inputRate))
-        this.frame[this.offset] = Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff)
-        this.offset += 1
-        this.weight = 0
-        this.sum = 0
-        if (this.offset < this.frame.length) continue
-        this.emit(this.frame.buffer)
-        this.frame = new Int16Array(FRAME_SAMPLES)
-        this.offset = 0
-      }
-      this.previous = sample
-    }
-  }
-
-  flushPartial(): void {
-    if (this.offset <= 0) return
-    this.emit(this.frame.buffer.slice(0, this.offset * 2))
-    this.frame = new Int16Array(FRAME_SAMPLES)
-    this.offset = 0
-  }
-}
-
-function uint8ArrayToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x4000
-  let binary = ''
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    const slice = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length))
-    binary += String.fromCharCode(...slice)
-  }
-  return btoa(binary)
-}
+const PTT_WORKLET_SOURCE = buildPcm16WorkletSource(PTT_WORKLET_PROCESSOR, { flushable: true })
 
 /** Handle representing one active local single-utterance microphone recording. */
 export interface SingleUtteranceRecorder {
@@ -168,7 +66,7 @@ export async function startSingleUtteranceRecorder(
     autoTriggered: false,
   }
   const isCancelled = (): boolean => captureState.cancelled
-  let resampler: Pcm16Resampler | undefined
+  let resampler: Pcm16CaptureResampler | undefined
   let autoTimer: ReturnType<typeof setTimeout> | undefined
   let resumeTimer: ReturnType<typeof setTimeout> | undefined
   let audioCtx: AudioContext | undefined
@@ -177,13 +75,14 @@ export async function startSingleUtteranceRecorder(
   let sinkNode: GainNode | undefined
   let workletPort: MessagePort | undefined
   let detachCaptureHandlers: (() => void) | undefined
+  let detachExternalAbort: (() => void) | undefined
   let workletFlushedWaiter: (() => void) | undefined
   let rejectStartupAbort: ((error: Error) => void) | undefined
 
   const stopStreamTracks = (target: MediaStream | undefined): void => {
     if (target === undefined || stoppedStreams.has(target)) return
     stoppedStreams.add(target)
-    target.getTracks().forEach((track) => { track.stop() })
+    stopMediaStream(target)
   }
 
   const triggerAutoStop = (): void => {
@@ -214,16 +113,17 @@ export async function startSingleUtteranceRecorder(
       clearTimeout(resumeTimer)
       resumeTimer = undefined
     }
-    abortSignal?.removeEventListener('abort', onExternalAbort)
+    detachExternalAbort?.()
+    detachExternalAbort = undefined
     controller.abort()
     detachCaptureHandlers?.()
     detachCaptureHandlers = undefined
     workletPort = undefined
-    try { sourceNode?.disconnect() } catch { /* Already disconnected. */ }
-    try { captureNode?.disconnect() } catch { /* Already disconnected. */ }
-    try { sinkNode?.disconnect() } catch { /* Already disconnected. */ }
+    disconnectAudioNode(sourceNode, 'PTT sourceNode disconnect skipped')
+    disconnectAudioNode(captureNode, 'PTT captureNode disconnect skipped')
+    disconnectAudioNode(sinkNode, 'PTT sinkNode disconnect skipped')
     stopStreamTracks(stream)
-    void audioCtx?.close().catch(() => {})
+    closeAudioContext(audioCtx, 'PTT AudioContext close skipped')
   }
 
   const cancelRecorder = (): void => {
@@ -239,15 +139,14 @@ export async function startSingleUtteranceRecorder(
     releaseHardware()
   }
 
-  const onExternalAbort = (): void => {
+  detachExternalAbort = linkAbortSignal(abortSignal, () => {
     const err = abortSignal?.reason instanceof Error
       ? abortSignal.reason
       : new Error('Single-utterance recording was cancelled')
     cancelRecorder()
     rejectStartupAbort?.(err)
     rejectStartupAbort = undefined
-  }
-  abortSignal?.addEventListener('abort', onExternalAbort, { once: true })
+  })
 
   const streamPromise = captureMicrophone(controller.signal).then((resolved) => {
     stream = resolved
@@ -286,18 +185,12 @@ export async function startSingleUtteranceRecorder(
         )
       })
       : Promise.resolve()
-    const { audioWorklet } = ctx as Partial<Pick<AudioContext, 'audioWorklet'>>
     const workletReadyTask = (async (): Promise<boolean> => {
-      if (audioWorklet === undefined || typeof AudioWorkletNode === 'undefined') return false
       try {
-        const moduleUrl = URL.createObjectURL(new Blob([PTT_WORKLET_SOURCE], { type: 'text/javascript' }))
-        try {
-          await audioWorklet.addModule(moduleUrl)
-        } finally {
-          URL.revokeObjectURL(moduleUrl)
-        }
+        await addWorkletModule(ctx, PTT_WORKLET_SOURCE)
         return true
-      } catch {
+      } catch (error) {
+        logAudioFallback('PTT AudioWorklet unavailable, falling back to ScriptProcessor', error)
         return false
       }
     })()
@@ -327,31 +220,24 @@ export async function startSingleUtteranceRecorder(
     sinkNode.gain.value = 0
     if (workletLoaded) {
       try {
-        const workletNode = new AudioWorkletNode(ctx, PTT_WORKLET_PROCESSOR, {
-          numberOfInputs: 1,
-          numberOfOutputs: 1,
-          outputChannelCount: [1],
-          channelCount: 1,
-          channelCountMode: 'explicit',
-        })
-        workletNode.port.onmessage = (event: MessageEvent) => {
+        const workletNode = createMonoWorkletNode(ctx, PTT_WORKLET_PROCESSOR, (event: MessageEvent) => {
           if (event.data instanceof ArrayBuffer) pushFrame(event.data)
           else if (event.data === 'flushed') workletFlushedWaiter?.()
-        }
+        })
         workletPort = workletNode.port
         detachCaptureHandlers = () => {
-          workletNode.port.onmessage = null
-          try { workletNode.port.close() } catch { /* Port may already be closed. */ }
+          detachWorkletPort(workletNode.port, 'PTT worklet port close skipped')
         }
         captureNode = workletNode
-      } catch {
+      } catch (error) {
+        logAudioFallback('PTT AudioWorkletNode setup fallback to ScriptProcessor', error)
         captureNode = undefined
       }
     }
     if (captureNode === undefined) {
-      /* oxlint-disable typescript/no-deprecated */
+      /* oxlint-disable typescript/no-deprecated -- Legacy Web Audio fallback when AudioWorklet is unavailable. */
       const scriptNode = ctx.createScriptProcessor(4096, 1, 1)
-      resampler = new Pcm16Resampler(ctx.sampleRate, pushFrame)
+      resampler = new Pcm16CaptureResampler(ctx.sampleRate, pushFrame)
       scriptNode.onaudioprocess = (event) => {
         resampler?.push(event.inputBuffer.getChannelData(0))
       }
@@ -374,7 +260,9 @@ export async function startSingleUtteranceRecorder(
     releaseHardware()
     await streamPromise.then((lateStream) => {
       stopStreamTracks(lateStream)
-    }, () => {})
+    }, (streamErr: unknown) => {
+      logAudioFallback('PTT late stream acquire failed during abort', streamErr)
+    })
     throw error
   }
 
@@ -403,7 +291,8 @@ export async function startSingleUtteranceRecorder(
           workletFlushedWaiter = done
           try {
             port.postMessage('flush')
-          } catch {
+          } catch (error) {
+            logAudioFallback('PTT worklet flush message skipped', error)
             done()
           }
         })
@@ -425,7 +314,7 @@ export async function startSingleUtteranceRecorder(
         offset += take
       }
       chunks.length = 0
-      return uint8ArrayToBase64(combined)
+      return arrayBufferToBase64(combined.buffer)
     },
     cancel: cancelRecorder,
   }

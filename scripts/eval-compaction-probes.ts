@@ -10,7 +10,7 @@
  *       `extractStructuredAnchors`, `BasicCompactionEngine`) including spill locator
  *       preservation, Windows `C:/...` paths, and read/grep `"0 errors"` non-clearing
  * - P5: Real `GoalService` + `todo_write` tail `<task_anchor>` recitation
- *       (step interval, post-compaction `replaceGeneration`, Step 1 compaction, KV-prefix invariance)
+ *       (step interval, post-compaction `compaction/summary`, Layer-1 replace silence, Step 1 compaction, KV-prefix invariance)
  * - P6: Layer-1 context economics (>=60% reduction, 0 LLM calls via adapter spy,
  *       2,000-turn aged prune latency <25ms, stale-read + superseded-search +
  *       `compaction/prune` + temp spill cleanup verification)
@@ -661,32 +661,60 @@ async function runP5TailTaskAnchor(): Promise<ProbeOutcome> {
       failures.push('tail <task_anchor> fired again at step 7 without interval or compaction')
     }
 
-    // Post-compaction replaceGeneration bump -> Step 8 must re-anchor immediately
+    // Layer-1 surfaceOp: replace WITHOUT compaction/summary -> Step 8 must stay silent
+    const u1Pruned = workAgent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '[pruned large tool result]' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: u1.seq }, sourceEventSeqs: [u1.seq] })
+    const step8 = await runPreStep(workAgent, 8)
+    if (step8.kind === 'enter' && step8.messages.length > 0) {
+      failures.push('tail <task_anchor> falsely fired on Layer-1 surfaceOp replace without compaction/summary')
+    }
+
+    // Real Layer-2 compaction (compaction/summary + checkpoint replacement) -> Step 9 must re-anchor immediately
+    const summaryEv = workAgent.session.append('compaction/summary', {
+      compactionId: CompactionId('cmp-p5-step9'),
+      summary: [{ type: 'text', text: 'checkpoint' }],
+      shadowedRange: { start: u1Pruned.seq, end: u1Pruned.seq },
+      shadowedSeqs: [u1Pruned.seq],
+      shadowedTokenCount: 1000,
+      provider: 'mock',
+      model: 'mock',
+    })
     workAgent.session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '<compacted-summary>checkpoint</compacted-summary>' }],
       source: { kind: 'user' },
-    }), { surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: u1.seq }, sourceEventSeqs: [u1.seq] })
+    }), { surfaceOp: { op: 'replace', startSeq: u1Pruned.seq, endSeq: u1Pruned.seq }, sourceEventSeqs: [summaryEv.seq, u1Pruned.seq] })
 
-    const step8 = await runPreStep(workAgent, 8)
-    const step8Text = step8.kind === 'enter' && step8.messages[0]?.content[0]?.type === 'text'
-      ? step8.messages[0].content[0].text
+    const step9 = await runPreStep(workAgent, 9)
+    const step9Text = step9.kind === 'enter' && step9.messages[0]?.content[0]?.type === 'text'
+      ? step9.messages[0].content[0].text
       : ''
-    const postCompactionAnchored = step8Text.includes('<task_anchor>')
-      && step8Text.includes('Verify SOTA compaction probes')
+    const postCompactionAnchored = step9Text.includes('<task_anchor>')
+      && step9Text.includes('Verify SOTA compaction probes')
     if (!postCompactionAnchored) {
-      failures.push('tail <task_anchor> failed to re-emit immediately after replaceGeneration compaction')
+      failures.push('tail <task_anchor> failed to re-emit immediately after Layer-2 compaction/summary')
     }
 
-    // Step 1 compaction inside downstream agent/pre-step -> preNextGen guard must trigger <task_anchor>
+    // Step 1 Layer-2 compaction inside downstream agent/pre-step -> preNextSummary guard must trigger <task_anchor>
     const step1Agent = await ctx.agentLoop.create(SessionId('probe-p5-step1-compact'), { provider: 'mock', model: 'mock' })
     ctx.goals.create(step1Agent, { objective: 'Step 1 post-compaction anchor probe' })
     const s1User = step1Agent.session.append('user/message', prefixMsg, { surfaceOp: 'append' })
     ctx.on('agent/pre-step', async ({ agent: target, messages }, next) => {
       if (target === step1Agent) {
+        const sumEv = target.session.append('compaction/summary', {
+          compactionId: CompactionId('cmp-p5-step1'),
+          summary: [{ type: 'text', text: 'step-1 checkpoint' }],
+          shadowedRange: { start: s1User.seq, end: s1User.seq },
+          shadowedSeqs: [s1User.seq],
+          shadowedTokenCount: 1000,
+          provider: 'mock',
+          model: 'mock',
+        })
         target.session.append('user/message', createUserMessage({
           content: [{ type: 'text', text: '<compacted-summary>step-1 checkpoint</compacted-summary>' }],
           source: { kind: 'user' },
-        }), { surfaceOp: { op: 'replace', startSeq: s1User.seq, endSeq: s1User.seq }, sourceEventSeqs: [s1User.seq] })
+        }), { surfaceOp: { op: 'replace', startSeq: s1User.seq, endSeq: s1User.seq }, sourceEventSeqs: [sumEv.seq, s1User.seq] })
       }
       const base = await next()
       return base.kind === 'enter' && base.messages.length === 0 ? { kind: 'enter', messages } : base
@@ -699,7 +727,7 @@ async function runP5TailTaskAnchor(): Promise<ProbeOutcome> {
       t => t.includes('<task_anchor>') && t.includes('Step 1 post-compaction anchor probe'),
     )
     if (!step1PostCompactionAnchored) {
-      failures.push('Step 1 compaction failed to emit <task_anchor> via preNextGen capture')
+      failures.push('Step 1 compaction failed to emit <task_anchor> after compaction/summary')
     }
     if (llmSpy.callCount !== 0) failures.push(`unexpected LLM calls in P5: ${llmSpy.callCount}`)
 
@@ -707,7 +735,7 @@ async function runP5TailTaskAnchor(): Promise<ProbeOutcome> {
       llmCalls: llmSpy.callCount,
       probe: {
         id: 'p5-tail-task-anchor',
-        label: 'P5: Real GoalService + post-compaction replaceGeneration <task_anchor> & KV-prefix',
+        label: 'P5: Real GoalService + post-compaction compaction/summary <task_anchor> & KV-prefix',
         passed: failures.length === 0,
         durationMs: Number((performance.now() - t0).toFixed(3)),
         summary: `casualFired=${String(casualFired)}, kvInvariant=${String(kvPrefixInvariant)}, step6=${String(hasAnchor)}, postCompact=${String(postCompactionAnchored)}, step1Compact=${String(step1PostCompactionAnchored)}, estTok=${estTokens}`,

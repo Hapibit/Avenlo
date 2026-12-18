@@ -353,30 +353,20 @@ const InputBar = memo(function InputBar({
     }
   }
 
-  // An ordinary running session keeps Stop while the composer is empty or
-  // owner-blocked; an actionable draft gets the busy Send action, delivered
-  // through the same mode plain Enter resolves to. The label names that mode
-  // only when the click would deliver a plain message right now — an enabled
-  // button (no pending upload) over a non-empty draft that is neither a
-  // claimed command nor a `/` line headed for adjudication — so it never
-  // describes a delivery the click cannot or does not perform; every other
-  // state keeps plain Send. A continuable child keeps Send primary and
-  // exposes Stop independently.
-  const ordinaryStop = running && subagent === null && (empty || blocked !== undefined)
+  // Stop stays at the trailing edge. A running ordinary chat with no draft
+  // or blocked input uses the primary button for it unless a call is active.
   const callActive = voiceActive && hangUpVoice !== undefined && !removed && !inert
   // The draft may carry attachment IDs before their display metadata resolves.
   const primaryHangsUp = callActive && empty && input?.attachmentIds.length === 0 && !composing
-  const primaryStops = ordinaryStop && !callActive
+  const primaryStops = running && subagent === null && (empty || blocked !== undefined) && !callActive
   const sendDisabled = empty || disabled || machineBusy || uploadsPending || (callActive && composing)
-  // Disabled native buttons may omit mouseleave; their tooltip must close from state.
-  const primaryDisabled = !primaryHangsUp && (primaryStops ? stop === undefined : sendDisabled)
-  const interruptible = (running && continuable) || (ordinaryStop && callActive)
+  const showSeparateStop = running && steeringAvailable && !primaryStops
   const primarySubmitMode = resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
+  // Only label an available plain-message send with its actual delivery mode.
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
   const sendLabel = running && steeringAvailable && !sendDisabled && plainMessageDraft
     ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
     : t('input.send')
-  const primaryLabel = primaryHangsUp ? t('input.hangUpVoice') : primaryStops ? t('input.stop') : sendLabel
   const onPrimary = (): void => {
     if (primaryHangsUp) {
       void hangUpVoice().catch(() => {
@@ -384,13 +374,37 @@ const InputBar = memo(function InputBar({
       })
       return
     }
-    if (primaryStops) {
-      stop?.()
-      return
-    }
     if (keyboard === undefined) return // absent machine: the button is disabled
     /* v8 ignore next -- defensive: the primary button is disabled in these states. */
     if (!sendDisabled) keyboard.submit(primarySubmitMode, 'click')
+  }
+
+  const renderAction = (action: 'send' | 'stop' | 'hangUp') => {
+    const stopping = action === 'stop'
+    const label = stopping ? t('input.stop') : action === 'hangUp' ? t('input.hangUpVoice') : sendLabel
+    const unavailable = stopping ? stop === undefined : action === 'send' && sendDisabled
+    return (
+      <Tooltip label={label} shortcutKeys={stopping ? stopKeys : undefined} side="top" delayMs={500} disabled={unavailable}>
+        <button
+          type="button"
+          className={clsx(css.primary, action === 'hangUp' && css.hangUp, stopping && css.stop)}
+          aria-label={label}
+          disabled={unavailable}
+          onMouseDown={keepFocus}
+          onClick={stopping ? stop : onPrimary}
+        >
+          {stopping ? (
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
+              <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
+            </svg>
+          ) : action === 'hangUp' ? <IconCloseOutlineMedium size={16} /> : (
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden>
+              <path d="M12 19V5.5M6.5 11 12 5.5 17.5 11" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          )}
+        </button>
+      </Tooltip>
+    )
   }
 
   // Claim ghost hint: rendered by CSS as generated content after the last
@@ -530,48 +544,8 @@ const InputBar = memo(function InputBar({
             {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
               {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
             </div>}
-            {interruptible && (
-              <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stop === undefined}>
-                <button
-                  type="button"
-                  className={css.primary}
-                  aria-label={t('input.stop')}
-                  disabled={stop === undefined}
-                  onMouseDown={keepFocus}
-                  onClick={stop}
-                >
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                    <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
-                  </svg>
-                </button>
-              </Tooltip>
-            )}
-            <Tooltip label={primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled}>
-              <button
-                type="button"
-                className={clsx(css.primary, primaryHangsUp && css.hangUp)}
-                aria-label={primaryLabel}
-                disabled={primaryDisabled}
-                onMouseDown={keepFocus}
-                onClick={onPrimary}
-              >
-                {primaryHangsUp ? <IconCloseOutlineMedium size={16} /> : primaryStops ? (
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                    <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
-                  </svg>
-                ) : (
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden>
-                    <path
-                      d="M12 19V5.5M6.5 11 12 5.5 17.5 11"
-                      stroke="currentColor"
-                      strokeWidth="2.3"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                )}
-              </button>
-            </Tooltip>
+            {renderAction(primaryStops ? 'stop' : primaryHangsUp ? 'hangUp' : 'send')}
+            {showSeparateStop && renderAction('stop')}
           </div>
         </div>
       </div>

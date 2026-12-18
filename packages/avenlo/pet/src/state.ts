@@ -1,10 +1,12 @@
 /** pet.json format1的唯一读取和验证；不包含人格、记忆或动作记录。 */
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { z } from 'zod'
 import {
   normalizeOrganizeUserRules,
   type NormalizedOrganizeUserRules,
   type PetOrganizeUserRules,
 } from './file-organizer-rules.ts'
+import { hasAsciiControl, isRecord, pickDefined, stripAsciiControls } from './shared.ts'
 import type {
   PetDesktopInteractionConfig,
   PetGrowthStage,
@@ -76,22 +78,9 @@ export interface PetState {
  * @param value 待解析对象。
  * @returns JSON对象；其他形状抛错。
  */
-export function object(value: unknown): Record<string, unknown> { if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('pet: invalid object'); return value as Record<string, unknown> }
-function hasAsciiControl(value: string): boolean {
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
-}
-
-function stripAsciiControls(value: string): string {
-  let out = ''
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0
-    if (code > 0x1f && code !== 0x7f) out += ch
-  }
-  return out
+export function object(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error('pet: invalid object')
+  return value
 }
 
 /**
@@ -100,14 +89,14 @@ function stripAsciiControls(value: string): string {
  * @param limit UTF-8字节上限。
  * @returns 非空无控制字符文本。
  */
-export function text(value: unknown, limit = 128): string { if (typeof value !== 'string' || !value.trim() || hasAsciiControl(value) || Buffer.byteLength(value) > limit) throw new Error('pet: invalid text byte limit'); return value }
-function integer(value: unknown): number { if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('pet: invalid revision'); return value }
-function finite(value: unknown, min: number, max: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) throw new Error('pet: invalid profile number')
+export function text(value: unknown, limit = 128): string {
+  if (typeof value !== 'string' || !value.trim() || hasAsciiControl(value) || Buffer.byteLength(value) > limit) {
+    throw new Error('pet: invalid text byte limit')
+  }
   return value
 }
-function boolean(value: unknown): boolean { if (typeof value !== 'boolean') throw new Error('pet: invalid boolean'); return value }
-function nullable(value: unknown): string | null { return value === null ? null : text(value) }
+const nonNegIntSchema = z.number().int().nonnegative().refine(n => Number.isSafeInteger(n))
+const nullable = (value: unknown): string | null => (value === null ? null : text(value))
 /**
  * Read the effective settings used to schedule automatic chatter.
  * @param profile 桌宠设定。
@@ -123,17 +112,19 @@ export function automaticWhisperSettings(profile: PetProfile): NonNullable<PetPr
  * @returns 安全有界的可持久化规则；无有效规则时返回 `undefined`。
  */
 export function sanitizePersistedOrganizeRules(raw: unknown): PetOrganizeUserRules | undefined {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  if (!isRecord(raw)) return undefined
   const normalized = normalizeOrganizeUserRules(raw)
-  const hasExclude = normalized.excludePatterns.length > 0
-  const hasExt = Object.keys(normalized.extensionOverrides).length > 0
-  const hasKeyword = normalized.keywordOverrides.length > 0
-  if (!hasExclude && !hasExt && !hasKeyword) return undefined
-  return {
-    ...(hasExclude ? { excludePatterns: [...normalized.excludePatterns] } : {}),
-    ...(hasExt ? { extensionOverrides: { ...normalized.extensionOverrides } } : {}),
-    ...(hasKeyword ? { keywordOverrides: normalized.keywordOverrides.map(rule => ({ ...rule })) } : {}),
+  const excludePatterns = normalized.excludePatterns.length > 0 ? [...normalized.excludePatterns] : undefined
+  const extensionOverrides = Object.keys(normalized.extensionOverrides).length > 0
+    ? { ...normalized.extensionOverrides }
+    : undefined
+  const keywordOverrides = normalized.keywordOverrides.length > 0
+    ? normalized.keywordOverrides.map(rule => ({ ...rule }))
+    : undefined
+  if (excludePatterns === undefined && extensionOverrides === undefined && keywordOverrides === undefined) {
+    return undefined
   }
+  return pickDefined({ excludePatterns, extensionOverrides, keywordOverrides })
 }
 
 /**
@@ -170,11 +161,7 @@ const DEFAULT_PET_VOICE_HOTKEY = 'Alt+Space'
 export function normalizeVoiceHotkey(value: unknown): string {
   if (typeof value !== 'string') throw new Error('pet: invalid proactive voiceHotkey')
   const trimmed = value.trim()
-  if (trimmed.length > 64) throw new Error('pet: invalid proactive voiceHotkey')
-  for (const ch of trimmed) {
-    const code = ch.codePointAt(0) ?? 0
-    if (code <= 0x1f || code === 0x7f) throw new Error('pet: invalid proactive voiceHotkey')
-  }
+  if (trimmed.length > 64 || hasAsciiControl(trimmed)) throw new Error('pet: invalid proactive voiceHotkey')
   return trimmed
 }
 
@@ -253,9 +240,11 @@ export function setVibePreset(state: PetState, vibePreset: PetVibePreset, enable
       enabled: nextEnabled,
       vibePreset,
       voiceEnabled: nextVoiceEnabled,
-      ...(prev?.voiceHotkey === undefined ? {} : { voiceHotkey: prev.voiceHotkey }),
-      ...(prev?.dailyMaxTurns === undefined ? {} : { dailyMaxTurns: prev.dailyMaxTurns }),
-      ...(prev?.dailyMaxTokens === undefined ? {} : { dailyMaxTokens: prev.dailyMaxTokens }),
+      ...pickDefined({
+        voiceHotkey: prev?.voiceHotkey,
+        dailyMaxTurns: prev?.dailyMaxTurns,
+        dailyMaxTokens: prev?.dailyMaxTokens,
+      }),
     },
   }
   return next
@@ -282,6 +271,39 @@ export function startupGreetingSettings(profile: PetProfile): NonNullable<PetPro
   return { ...settings, enabled: mode !== 'off', mode }
 }
 
+interface GreetingBand {
+  readonly minHour: number
+  readonly maxHour: number
+  readonly tag: '早' | '午' | '晚' | '夜'
+  readonly greeting: string
+  readonly lines: (safeName: string) => readonly [string, string]
+}
+
+const bandOf = (
+  minHour: number,
+  maxHour: number,
+  tag: GreetingBand['tag'],
+  greeting: string,
+  lines: GreetingBand['lines'],
+): GreetingBand => ({ minHour, maxHour, tag, greeting, lines })
+
+const GREETING_TIME_BANDS: readonly GreetingBand[] = [
+  bandOf(5, 9, '早', '早安', n => [`早安！${n}已经冒泡就位啦～`, `清晨好呀，${n}精神满满来陪你啦！`]),
+  bandOf(9, 12, '早', '上午好', n => [`上午好！${n}准备就绪，今天想先推进哪件事？`, `嗨，上午好呀～${n}在桌角守着你！`]),
+  bandOf(12, 14, '午', '中午好', n => [`中午好呀，记得好好吃饭休息，${n}陪你充充电～`, `午安！${n}端着小碗来打个招呼～`]),
+  bandOf(14, 18, '午', '下午好', n => [`下午好！累了就伸个懒腰，${n}陪你稳稳推进～`, `嗨，下午好呀～${n}来给你鼓鼓劲！`]),
+  bandOf(18, 23, '晚', '晚上好', n => [`晚上好呀，${n}上线陪你啦～`, `傍晚好！忙完手头的事记得歇一歇，${n}在这儿呢。`]),
+]
+
+const NIGHT_GREETING_BAND: GreetingBand = bandOf(
+  23, 24, '夜', '夜深啦', n => [`夜深啦，${n}揉揉眼睛陪着你，忙完早点休息哦～`, `这么晚还在呀，${n}安静陪你把收尾做完～`],
+)
+
+/**
+ * 生成零模型调用的大肥鱼/桌宠本地动态启动问候。
+ * @param options 宠物名称、可选当前时间、可选搭子心情标签、自定义模板与随机源。
+ * @returns 无控制字符且字节有界的单句本地问候台词。
+ */
 const WEEKDAY_HINTS: Readonly<Record<number, readonly string[]>> = {
   0: ['周日放轻松一点～', '周末尾巴也要开开心心！'],
   1: ['新的一周慢慢热身，别给自己太大压力～', '周一元气补给已送达！'],
@@ -320,24 +342,7 @@ export function buildStartupGreeting(options: {
     if (picked === undefined) throw new Error('pet greeting pool is empty')
     return picked
   }
-  const periodTag: '早' | '午' | '晚' | '夜' = hour >= 5 && hour < 12
-    ? '早'
-    : hour >= 12 && hour < 18
-      ? '午'
-      : hour >= 18 && hour < 23
-        ? '晚'
-        : '夜'
-  const periodGreeting = hour >= 5 && hour < 9
-    ? '早安'
-    : hour >= 9 && hour < 12
-      ? '上午好'
-      : hour >= 12 && hour < 14
-        ? '中午好'
-        : hour >= 14 && hour < 18
-          ? '下午好'
-          : hour >= 18 && hour < 23
-            ? '晚上好'
-            : '夜深啦'
+  const band = GREETING_TIME_BANDS.find(entry => hour >= entry.minHour && hour < entry.maxHour) ?? NIGHT_GREETING_BAND
   const cleanMood = (options.moodLabel ? stripAsciiControls(options.moodLabel) : '').trim().slice(0, 16)
   const rawTemplates = [
     ...(options.lines ?? []),
@@ -353,7 +358,7 @@ export function buildStartupGreeting(options: {
     for (const entry of customTemplates) {
       const match = /^\[(早|午|晚|夜)\]\s*(.+)$/u.exec(entry)
       if (match) {
-        if (match[1] === periodTag && match[2] !== undefined && match[2].trim().length > 0) taggedMatching.push(match[2].trim())
+        if (match[1] === band.tag && match[2] !== undefined && match[2].trim().length > 0) taggedMatching.push(match[2].trim())
       } else {
         untagged.push(entry)
       }
@@ -364,28 +369,16 @@ export function buildStartupGreeting(options: {
       const rendered = stripAsciiControls(
         chosen
           .replaceAll('{name}', safeName)
-          .replaceAll('{greeting}', periodGreeting)
+          .replaceAll('{greeting}', band.greeting)
           .replaceAll('{mood}', cleanMood || '平常'),
       ).trim()
       if (rendered.length > 0) return Array.from(rendered).slice(0, 80).join('')
     }
   }
-  const timePool = hour >= 5 && hour < 9
-    ? [`早安！${safeName}已经冒泡就位啦～`, `清晨好呀，${safeName}精神满满来陪你啦！`]
-    : hour >= 9 && hour < 12
-      ? [`上午好！${safeName}准备就绪，今天想先推进哪件事？`, `嗨，上午好呀～${safeName}在桌角守着你！`]
-      : hour >= 12 && hour < 14
-        ? [`中午好呀，记得好好吃饭休息，${safeName}陪你充充电～`, `午安！${safeName}端着小碗来打个招呼～`]
-        : hour >= 14 && hour < 18
-          ? [`下午好！累了就伸个懒腰，${safeName}陪你稳稳推进～`, `嗨，下午好呀～${safeName}来给你鼓鼓劲！`]
-          : hour >= 18 && hour < 23
-            ? [`晚上好呀，${safeName}上线陪你啦～`, `傍晚好！忙完手头的事记得歇一歇，${safeName}在这儿呢。`]
-            : [`夜深啦，${safeName}揉揉眼睛陪着你，忙完早点休息哦～`, `这么晚还在呀，${safeName}安静陪你把收尾做完～`]
-  const base = pick(timePool)
+  const base = pick(band.lines(safeName))
   const dayPool = WEEKDAY_HINTS[day]
   const dayTail = dayPool !== undefined ? ` ${pick(dayPool)}` : ''
-  const combined = `${base}${dayTail}`.trim()
-  return Array.from(combined).slice(0, 80).join('')
+  return Array.from(`${base}${dayTail}`.trim()).slice(0, 80).join('')
 }
 /**
  * Construct the default durable state of one desktop pet.
@@ -407,6 +400,94 @@ export function initialState(): PetState {
     placement: { x: 100, y: 100, width: 462, height: 462 },
   }
 }
+const i32 = z.number().int().min(-0x7fffffff).max(0x7fffffff)
+const pct = z.number().min(0).max(1000)
+const bool = z.boolean()
+const PlacementSchema = z.object({ x: i32, y: i32, width: i32.positive(), height: i32.positive() })
+const FrequencySchema = z.object({ idle: pct, turn: pct, move: pct, action: pct })
+const PhysicsSchema = z.object({
+  gravity: z.number().min(0).max(100000), elasticity: z.number().min(0).max(1),
+  friction: z.number().min(0).max(100), force: z.number().min(0).max(100),
+  topBounce: bool, petCollision: bool, collisionShake: bool, tiltGravity: bool, shakeThrow: bool,
+})
+const WhisperSchema = z.object({ enabled: bool, minMinutes: z.number().int().min(2), maxMinutes: z.number().int().max(35791) })
+  .refine(v => v.maxMinutes > v.minMinutes)
+const CoreSchema = z.object({
+  sizePercent: z.number().min(1).max(100), anchor: z.enum(['top-left', 'top-right', 'bottom-left', 'bottom-right']),
+  offsetX: nonNegIntSchema, offsetY: nonNegIntSchema, fixed: bool, workEnabled: bool,
+  clickSound: bool.default(true), notifications: bool.default(true), lockScreen: bool.default(false), tray: bool.default(true),
+  ambientSightEnabled: bool.optional(), voiceBroadcast: bool.optional(),
+})
+const mustParse = <T>(schema: z.ZodType<T>, value: unknown, message: string): T => {
+  const parsed = schema.safeParse(value)
+  if (!parsed.success) throw new Error(message)
+  return parsed.data
+}
+const parseOptBool = (value: unknown): boolean | undefined => (value === undefined ? undefined : mustParse(bool, value, 'pet: invalid boolean'))
+
+const parseOptInt = (v: unknown, min: number, max: number, msg: string): number | undefined => (
+  v === undefined ? undefined : mustParse(z.number().int().min(min).max(max), v, msg)
+)
+const OptWarehouseDirSchema = z.string().refine(s => !hasAsciiControl(s) && Buffer.byteLength(s) <= 512)
+
+function parseProfileSection(rawProfile: unknown, defaultWidth: number): PetProfile {
+  const defaults = initialState().profile
+  if (rawProfile === undefined) return { ...defaults, sizePx: defaultWidth }
+  const raw = object(rawProfile)
+  const name = text(raw.name, 64)
+  const sizePx = raw.sizePx === undefined ? defaultWidth : mustParse(i32.positive(), raw.sizePx, 'pet: invalid profile sizePx')
+  const { ambientSightEnabled, voiceBroadcast, ...coreFields } = mustParse(CoreSchema, raw, 'pet: invalid profile field')
+  const automaticWhisper = raw.automaticWhisper === undefined
+    ? undefined
+    : mustParse(WhisperSchema, raw.automaticWhisper, 'pet: invalid automatic whisper interval')
+  const proactiveChat = raw.proactiveChat === undefined ? undefined : ((): PetProactiveChatConfig => {
+    const cfg = object(raw.proactiveChat)
+    if (!isValidVibePreset(cfg.vibePreset)) throw new Error('pet: invalid proactive vibe preset')
+    return {
+      enabled: mustParse(bool, cfg.enabled, 'pet: invalid boolean'),
+      vibePreset: cfg.vibePreset,
+      ...pickDefined({
+        dailyMaxTurns: parseOptInt(cfg.dailyMaxTurns, 0, 100, 'pet: invalid proactive dailyMaxTurns'),
+        dailyMaxTokens: parseOptInt(cfg.dailyMaxTokens, 0, 100_000, 'pet: invalid proactive dailyMaxTokens'),
+        voiceEnabled: parseOptBool(cfg.voiceEnabled),
+        voiceHotkey: cfg.voiceHotkey === undefined ? undefined : normalizeVoiceHotkey(cfg.voiceHotkey),
+      }),
+    }
+  })()
+  const startupGreeting = raw.startupGreeting === undefined ? undefined : ((): NonNullable<PetProfile['startupGreeting']> => {
+    const cfg = object(raw.startupGreeting)
+    const mode = cfg.mode
+    if (mode !== undefined && mode !== 'off' && mode !== 'display' && mode !== 'speak') {
+      throw new Error('pet: invalid startup greeting mode')
+    }
+    const lines = cfg.lines
+    if (lines !== undefined && (!Array.isArray(lines) || lines.length > 20)) throw new Error('pet: invalid startup greeting lines')
+    return {
+      enabled: mode === undefined ? mustParse(bool, cfg.enabled, 'pet: invalid boolean') : mode !== 'off',
+      ...pickDefined({ mode, lines: lines === undefined ? undefined : [...new Set(lines.map(l => text(l, 240).trim()))] }),
+    }
+  })()
+  const desktopInteraction = raw.desktopInteraction === undefined ? undefined : ((): PetDesktopInteractionConfig => {
+    const cfg = object(raw.desktopInteraction)
+    const warehouseDir = cfg.warehouseDir === undefined
+      ? undefined
+      : (mustParse(OptWarehouseDirSchema, cfg.warehouseDir, 'pet: invalid desktopInteraction warehouseDir').trim() || undefined)
+    return pickDefined({
+      desktopWatchEnabled: parseOptBool(cfg.desktopWatchEnabled),
+      warehouseDir,
+      organizeRules: cfg.organizeRules === undefined ? undefined : sanitizePersistedOrganizeRules(cfg.organizeRules),
+      edgePeekEnabled: parseOptBool(cfg.edgePeekEnabled),
+      windowSupervisorEnabled: parseOptBool(cfg.windowSupervisorEnabled),
+    })
+  })()
+  return {
+    name, sizePx, ...coreFields,
+    ...pickDefined({ ambientSightEnabled, voiceBroadcast, automaticWhisper, proactiveChat, startupGreeting, desktopInteraction }),
+    frequency: raw.frequency === undefined ? defaults.frequency : mustParse(FrequencySchema, raw.frequency, 'pet: invalid profile number'),
+    physics: raw.physics === undefined ? defaults.physics : mustParse(PhysicsSchema, raw.physics, 'pet: invalid profile'),
+  }
+}
+
 /**
  * Validate a persisted pet record against the current resource and field limits.
  * @param value 磁盘或变更后的完整JSON。
@@ -416,19 +497,25 @@ export function initialState(): PetState {
 export function parseState(value: unknown, limits: PetLimits): PetState {
   const input = object(value)
   if (input.format !== 1) throw new Error('pet: unsupported format')
-  const growth = object(input.growth), placement = object(input.placement)
-  if (!Array.isArray(growth.stages) || growth.stages.length > limits.maxGrowthStages || !Array.isArray(input.processedGrowthEvents) || input.processedGrowthEvents.length > limits.maxGrowthEvents) throw new Error('pet: state array limit')
+  const growth = object(input.growth)
+  const placement = mustParse(PlacementSchema, object(input.placement), 'pet: invalid placement')
+  if (
+    !Array.isArray(growth.stages) || growth.stages.length > limits.maxGrowthStages
+    || !Array.isArray(input.processedGrowthEvents) || input.processedGrowthEvents.length > limits.maxGrowthEvents
+  ) {
+    throw new Error('pet: state array limit')
+  }
   const stages = growth.stages.map((item): PetGrowthStage => {
     const row = object(item)
     return {
-      id: text(row.id), label: text(row.label), appearanceId: text(row.appearanceId),
+      id: text(row.id),
+      label: text(row.label),
+      appearanceId: text(row.appearanceId),
       appearanceVersion: text(row.appearanceVersion),
     }
   })
   if (new Set(stages.map(row => row.id)).size !== stages.length) throw new Error('pet: duplicate stage')
   const selected = input.appearance === null ? null : object(input.appearance)
-  const coordinates = ['x', 'y', 'width', 'height'].map(key => placement[key])
-  if (coordinates.some(value => typeof value !== 'number' || !Number.isInteger(value) || Math.abs(value) > 0x7fffffff) || Number(placement.width) <= 0 || Number(placement.height) <= 0) throw new Error('pet: invalid placement')
   const currentStageId = nullable(growth.currentStageId)
   if (currentStageId !== null && !stages.some(row => row.id === currentStageId)) throw new Error('pet: unknown current stage')
   const events = input.processedGrowthEvents.map((item) => {
@@ -437,125 +524,28 @@ export function parseState(value: unknown, limits: PetLimits): PetState {
   })
   if (new Set(events.map(row => row.id)).size !== events.length) throw new Error('pet: duplicate growth event')
   const bound = nullable(input.boundSessionId)
-  const profile = input.profile === undefined ? { ...initialState().profile, sizePx: Number(placement.width) } : (() => {
-    const raw = object(input.profile)
-    const name = text(raw.name, 64)
-    const sizePx = raw.sizePx === undefined ? Number(placement.width) : finite(raw.sizePx, 1, 0x7fffffff)
-    if (!Number.isInteger(sizePx)) throw new Error('pet: invalid profile sizePx')
-    const sizePercent = finite(raw.sizePercent, 1, 100)
-    const anchor = raw.anchor
-    if (anchor !== 'top-left' && anchor !== 'top-right' && anchor !== 'bottom-left' && anchor !== 'bottom-right') throw new Error('pet: invalid profile anchor')
-    const offsetX = integer(raw.offsetX), offsetY = integer(raw.offsetY)
-    const fixed = boolean(raw.fixed), workEnabled = boolean(raw.workEnabled)
-    const flag = (key: string, fallback: boolean): boolean => raw[key] === undefined ? fallback : boolean(raw[key])
-    const automaticWhisper = raw.automaticWhisper === undefined ? undefined : (() => {
-      const input = object(raw.automaticWhisper)
-      const minMinutes = integer(input.minMinutes), maxMinutes = integer(input.maxMinutes)
-      if (minMinutes < 2 || maxMinutes <= minMinutes || maxMinutes > 35791) throw new Error('pet: invalid automatic whisper interval')
-      return { enabled: boolean(input.enabled), minMinutes, maxMinutes }
-    })()
-    const proactiveChat = raw.proactiveChat === undefined ? undefined : ((): PetProactiveChatConfig => {
-      const input = object(raw.proactiveChat)
-      const enabled = boolean(input.enabled)
-      if (!isValidVibePreset(input.vibePreset)) throw new Error('pet: invalid proactive vibe preset')
-      const dailyMaxTurns = input.dailyMaxTurns === undefined ? undefined : finite(input.dailyMaxTurns, 0, 100)
-      if (dailyMaxTurns !== undefined && !Number.isInteger(dailyMaxTurns)) throw new Error('pet: invalid proactive dailyMaxTurns')
-      const dailyMaxTokens = input.dailyMaxTokens === undefined ? undefined : finite(input.dailyMaxTokens, 0, 100_000)
-      if (dailyMaxTokens !== undefined && !Number.isInteger(dailyMaxTokens)) throw new Error('pet: invalid proactive dailyMaxTokens')
-      const voiceEnabled = input.voiceEnabled === undefined ? undefined : boolean(input.voiceEnabled)
-      const voiceHotkey = input.voiceHotkey === undefined ? undefined : normalizeVoiceHotkey(input.voiceHotkey)
-      return {
-        enabled,
-        vibePreset: input.vibePreset,
-        ...(dailyMaxTurns === undefined ? {} : { dailyMaxTurns }),
-        ...(dailyMaxTokens === undefined ? {} : { dailyMaxTokens }),
-        ...(voiceEnabled === undefined ? {} : { voiceEnabled }),
-        ...(voiceHotkey === undefined ? {} : { voiceHotkey }),
-      }
-    })()
-    const ambientSightEnabled = raw.ambientSightEnabled === undefined ? undefined : boolean(raw.ambientSightEnabled)
-    const startupGreeting = raw.startupGreeting === undefined ? undefined : ((): NonNullable<PetProfile['startupGreeting']> => {
-      const input = object(raw.startupGreeting)
-      const enabled = boolean(input.enabled)
-      const mode = input.mode
-      if (mode !== undefined && mode !== 'off' && mode !== 'display' && mode !== 'speak') throw new Error('pet: invalid startup greeting mode')
-      const lines = input.lines
-      if (lines !== undefined && (!Array.isArray(lines) || lines.length > 20)) throw new Error('pet: invalid startup greeting lines')
-      return {
-        enabled: mode === undefined ? enabled : mode !== 'off',
-        ...(mode === undefined ? {} : { mode }),
-        ...(lines === undefined ? {} : { lines: [...new Set(lines.map((line: unknown) => text(line, 240).trim()))] }),
-      }
-    })()
-    const clickSound = flag('clickSound', true), notifications = flag('notifications', true)
-    const voiceBroadcast = raw.voiceBroadcast === undefined ? undefined : boolean(raw.voiceBroadcast)
-    const lockScreen = flag('lockScreen', false), tray = flag('tray', true)
-    const desktopInteraction = raw.desktopInteraction === undefined ? undefined : ((): PetDesktopInteractionConfig => {
-      const cfg = object(raw.desktopInteraction)
-      const desktopWatchEnabled = cfg.desktopWatchEnabled === undefined ? undefined : boolean(cfg.desktopWatchEnabled)
-      const edgePeekEnabled = cfg.edgePeekEnabled === undefined ? undefined : boolean(cfg.edgePeekEnabled)
-      const windowSupervisorEnabled = cfg.windowSupervisorEnabled === undefined ? undefined : boolean(cfg.windowSupervisorEnabled)
-      const warehouseDir = cfg.warehouseDir === undefined ? undefined : (() => {
-        if (typeof cfg.warehouseDir !== 'string' || hasAsciiControl(cfg.warehouseDir) || Buffer.byteLength(cfg.warehouseDir) > 512) {
-          throw new Error('pet: invalid desktopInteraction warehouseDir')
-        }
-        return cfg.warehouseDir.trim()
-      })()
-      const organizeRules = cfg.organizeRules === undefined ? undefined : sanitizePersistedOrganizeRules(cfg.organizeRules)
-      return {
-        ...(desktopWatchEnabled === undefined ? {} : { desktopWatchEnabled }),
-        ...(warehouseDir === undefined || warehouseDir.length === 0 ? {} : { warehouseDir }),
-        ...(organizeRules === undefined ? {} : { organizeRules }),
-        ...(edgePeekEnabled === undefined ? {} : { edgePeekEnabled }),
-        ...(windowSupervisorEnabled === undefined ? {} : { windowSupervisorEnabled }),
-      }
-    })()
-    const frequency = raw.frequency === undefined ? initialState().profile.frequency : (() => {
-      const row = object(raw.frequency)
-      return { idle: finite(row.idle, 0, 1000), turn: finite(row.turn, 0, 1000),
-        move: finite(row.move, 0, 1000), action: finite(row.action, 0, 1000) }
-    })()
-    const physics = raw.physics === undefined ? initialState().profile.physics : (() => {
-      const row = object(raw.physics)
-      const flag = (key: string): boolean => boolean(row[key])
-      return { gravity: finite(row.gravity, 0, 100000), elasticity: finite(row.elasticity, 0, 1), friction: finite(row.friction, 0, 100),
-        force: finite(row.force, 0, 100), topBounce: flag('topBounce'), petCollision: flag('petCollision'),
-        collisionShake: flag('collisionShake'), tiltGravity: flag('tiltGravity'), shakeThrow: flag('shakeThrow') }
-    })()
-    return { name, sizePx, sizePercent, anchor, offsetX, offsetY, fixed, workEnabled,
-      ...automaticWhisper === undefined ? {} : { automaticWhisper },
-      ...proactiveChat === undefined ? {} : { proactiveChat },
-      ...ambientSightEnabled === undefined ? {} : { ambientSightEnabled },
-      ...startupGreeting === undefined ? {} : { startupGreeting },
-      ...voiceBroadcast === undefined ? {} : { voiceBroadcast },
-      ...desktopInteraction === undefined ? {} : { desktopInteraction },
-      clickSound, notifications, lockScreen, tray, frequency, physics,
-    } as const
+  const surfacedDigestIds = input.surfacedDigestIds === undefined ? undefined : (() => {
+    const parsed: Record<string, number> = {}
+    for (const [rawId, rawAt] of Object.entries(object(input.surfacedDigestIds))) {
+      if (rawId === '__proto__' || rawId === 'prototype' || rawId === 'constructor') throw new Error('pet: invalid surfaced digest id')
+      const cleanId = text(rawId, 256)
+      if (typeof rawAt !== 'number' || !Number.isFinite(rawAt) || rawAt < 0) throw new Error('pet: invalid surfaced digest timestamp')
+      parsed[cleanId] = rawAt
+    }
+    return pruneSurfacedDigestIds(parsed)
   })()
-  const surfacedDigestIds = input.surfacedDigestIds === undefined
-    ? undefined
-    : (() => {
-      const rawMap = object(input.surfacedDigestIds)
-      const parsed: Record<string, number> = {}
-      for (const [rawId, rawAt] of Object.entries(rawMap)) {
-        if (rawId === '__proto__' || rawId === 'prototype' || rawId === 'constructor') {
-          throw new Error('pet: invalid surfaced digest id')
-        }
-        const cleanId = text(rawId, 256)
-        if (typeof rawAt !== 'number' || !Number.isFinite(rawAt) || rawAt < 0) {
-          throw new Error('pet: invalid surfaced digest timestamp')
-        }
-        parsed[cleanId] = rawAt
-      }
-      return pruneSurfacedDigestIds(parsed)
-    })()
   return {
-    format: 1, revision: integer(input.revision), enabled: boolean(input.enabled), boundSessionId: bound === null ? null : SessionId(bound),
-    profile,
-    appearance: selected === null ? null : { id: text(selected.id), version: text(selected.version), revision: integer(selected.revision) },
-    growth: { enabled: boolean(growth.enabled), currentStageId, stages }, processedGrowthEvents: events,
-    placement: { x: Number(placement.x), y: Number(placement.y), width: Number(placement.width), height: Number(placement.height) },
-    ...(surfacedDigestIds === undefined ? {} : { surfacedDigestIds }),
+    format: 1, revision: mustParse(nonNegIntSchema, input.revision, 'pet: invalid revision'),
+    enabled: mustParse(bool, input.enabled, 'pet: invalid boolean'),
+    boundSessionId: bound === null ? null : SessionId(bound),
+    profile: parseProfileSection(input.profile, placement.width),
+    appearance: selected === null
+      ? null
+      : { id: text(selected.id), version: text(selected.version), revision: mustParse(nonNegIntSchema, selected.revision, 'pet: invalid revision') },
+    growth: { enabled: mustParse(bool, growth.enabled, 'pet: invalid boolean'), currentStageId, stages },
+    processedGrowthEvents: events,
+    placement,
+    ...pickDefined({ surfacedDigestIds }),
   }
 }
 /**

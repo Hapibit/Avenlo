@@ -1158,6 +1158,12 @@ export function createWebPetStageFx(): WebPetStageFxHandle {
   const mediaQuery = typeof view.matchMedia === 'function' ? view.matchMedia('(prefers-reduced-motion: reduce)') : null
   mediaQuery?.addEventListener('change', onReducedMotionChange)
 
+  const logStageAudioFallback = (scope: string, error: unknown): void => {
+    if (!(error instanceof DOMException)) {
+      console.debug(`[ui-avenlo-pet] ${scope}:`, error)
+    }
+  }
+
   const ensureAudioContext = (): AudioContext | undefined => {
     if (disposed) return undefined
     if (audioCtx !== undefined) {
@@ -1165,7 +1171,9 @@ export function createWebPetStageFx(): WebPetStageFxHandle {
         audioCtx = undefined
       } else {
         if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
-          void audioCtx.resume().catch(() => {})
+          void audioCtx.resume().catch((error: unknown) => {
+            logStageAudioFallback('stage fx AudioContext resume deferred', error)
+          })
         }
         return audioCtx
       }
@@ -1175,10 +1183,13 @@ export function createWebPetStageFx(): WebPetStageFxHandle {
     try {
       audioCtx = new Ctor()
       if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
-        void audioCtx.resume().catch(() => {})
+        void audioCtx.resume().catch((error: unknown) => {
+          logStageAudioFallback('stage fx AudioContext initial resume deferred', error)
+        })
       }
       return audioCtx
-    } catch {
+    } catch (error) {
+      logStageAudioFallback('stage fx AudioContext creation failed', error)
       return undefined
     }
   }
@@ -1365,8 +1376,8 @@ export function createWebPetStageFx(): WebPetStageFxHandle {
           pingOsc.start(pingStart)
           pingOsc.stop(pingStart + spec.dur + 0.006)
         }
-      } catch {
-        // 浏览器音频策略或测试替身不支持部分 WebAudio 节点时静默降级。
+      } catch (error) {
+        logStageAudioFallback('stage fx tail-slap audio fallback', error)
       }
     },
 
@@ -1389,8 +1400,8 @@ export function createWebPetStageFx(): WebPetStageFxHandle {
         osc.connect(gain)
         osc.start(t0)
         osc.stop(t0 + 0.125)
-      } catch {
-        // 音频上下文受限时静默降级。
+      } catch (error) {
+        logStageAudioFallback('stage fx bounce audio fallback', error)
       }
     },
 
@@ -1480,7 +1491,9 @@ export function createWebPetStageFx(): WebPetStageFxHandle {
         const closing = audioCtx
         audioCtx = undefined
         if (typeof closing.close === 'function') {
-          void closing.close().catch(() => {})
+          void closing.close().catch((error: unknown) => {
+            logStageAudioFallback('stage fx AudioContext close failed', error)
+          })
         }
       }
     },

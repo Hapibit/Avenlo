@@ -521,7 +521,7 @@ describe('avenlo_readonly_ptc', () => {
     expect(JSON.stringify(oversizedCode)).toContain('超过上限')
   })
 
-  it('fails closed when ptcRuntime.supportsStrictReadOnlyProcess is undefined or false', async () => {
+  it('skips registration and fails closed when ptcRuntime.supportsStrictReadOnlyProcess is undefined or false', async () => {
     for (const strictFlag of [undefined, false] as const) {
       let ran = false
       const host = await createHost({
@@ -534,16 +534,27 @@ describe('avenlo_readonly_ptc', () => {
         },
       })
       const rootAgent = await host.createRoot(`ro-ptc-strict-${String(strictFlag)}`)
-      const res = await host.ctx.tools.execute({
-        name: explainPlugin.READONLY_PTC_TOOL_NAME,
-        callId: ToolCallId(`call-ro-strict-${String(strictFlag)}`),
-        arguments: { code: 'return 1' },
-        agent: rootAgent,
-        signal: new AbortController().signal,
-      })
-      expect(res.isError).toBe(true)
-      expect(ran).toBe(false)
-      expect(JSON.stringify(res)).toContain('strictReadOnly')
+      // Plugin-level registration gate: never expose avenlo_readonly_ptc on non-strict runtimes.
+      expect(rootAgent.ctx.tools.get(explainPlugin.READONLY_PTC_TOOL_NAME, rootAgent)).toBeUndefined()
+
+      // Defense-in-depth: direct registerReadonlyPtcTool still fails closed at execution time.
+      const lifetime = new AbortController()
+      const disposeDirect = explainPlugin.registerReadonlyPtcTool(rootAgent, host.ctx, lifetime.signal)
+      try {
+        const res = await host.ctx.tools.execute({
+          name: explainPlugin.READONLY_PTC_TOOL_NAME,
+          callId: ToolCallId(`call-ro-strict-${String(strictFlag)}`),
+          arguments: { code: 'return 1' },
+          agent: rootAgent,
+          signal: new AbortController().signal,
+        })
+        expect(res.isError).toBe(true)
+        expect(ran).toBe(false)
+        expect(JSON.stringify(res)).toContain('strictReadOnly')
+      } finally {
+        disposeDirect()
+        lifetime.abort()
+      }
     }
   })
 

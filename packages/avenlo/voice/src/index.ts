@@ -31,6 +31,7 @@ import { BOOT_MARKER, PLUGIN_NAME } from './ids.js'
 import { DEFAULT_LIVE_TRANSPORT } from './kinds.js'
 import { LiveVoiceError, voiceConnectionError } from './failure.js'
 import { renderLiveInstructions } from './prompts.js'
+import { registerAsrStreamRoute } from './asr-stream-route.js'
 import { registerLiveVoiceRoutes } from './routes.js'
 import {
   DEFAULT_SPEECH_RATE,
@@ -51,6 +52,7 @@ import {
 } from './edge-whale-tts.js'
 import { disposeWindowsLocalSpeechHost, synthesizeWindowsLocalSpeech } from './local-sapi-tts.js'
 import { cleanSpokenBroadcastText, createReminderSpeech, scrubReminderSecrets } from './reminder-speech.js'
+import { briefErrorMessage, pickDefined, setBoundedMapEntry } from './host-utils.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -91,6 +93,8 @@ declare module '@deepseek-ai/cordis' {
        * @returns 核实通过时返回非空真 ASR 原文；未核实或已过期/已清理时返回 `undefined`。
        */
       verifiedAsrTextForMessage?(sessionId: string, messageId: string): string | undefined
+      /** 只核验当前控屏通话仍有效的指令，历史转写不能授权执行。 */
+      currentSkydiveInstruction?(sessionId: string, messageId: string): string | undefined
     }
     /** 桌宠轻量单句语音转写服务（复用阿里云流式 ASR，不启动实时通话与会话）。 */
     avenloVoiceAsr: {
@@ -104,6 +108,26 @@ declare module '@deepseek-ai/cordis' {
     }
   }
   interface Events {
+    /**
+     * First backend-confirmed input for a foreground Skydive tool call.
+     * @mode emit
+     * @param payload - Process-local correlation and timestamp only.
+     */
+    'avenlo/skydive-input-ack'(payload: {
+      readonly sessionId: string
+      readonly callId: string
+      readonly requestId?: string
+      readonly at: number
+      readonly timings?: {
+        readonly fast_dispatch_received_at: number
+        readonly capability_check_start_at: number
+        readonly capability_check_end_at: number
+        readonly native_dispatch_start_at?: number
+        readonly native_input_ack_at?: number
+        readonly verification_start_at?: number
+        readonly verification_done_at?: number
+      }
+    }): void
     /**
      * 全局紧急静默姿态变更通知。
      * @mode emit
@@ -200,18 +224,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }, 'avenlo-voice: key migration timer')
 
-  let omniInstance: AliyunVoiceProvider | undefined
-  const getOmni = (): AliyunVoiceProvider => {
-    if (omniInstance === undefined) {
-      omniInstance = new AliyunVoiceProvider(async () => {
-        const resolved = await resolveAliyunConfigFor(ctx)
-        const issue = aliyunConfigError(resolved, 'omni')
-        if (issue !== undefined) throw issue
-        return resolved
-      }, { transcriptionOnly: false })
-    }
-    return omniInstance
+  const lazy = <T>(create: () => T): (() => T) => {
+    let instance: T | undefined
+    return () => (instance ??= create())
   }
+  const getOmni = lazy(() => new AliyunVoiceProvider(async () => {
+    const resolved = await resolveAliyunConfigFor(ctx)
+    const issue = aliyunConfigError(resolved, 'omni')
+    if (issue !== undefined) throw issue
+    return resolved
+  }, { transcriptionOnly: false }))
   const activeReminderAborts = new Set<AbortController>()
   const abortActiveReminders = (): void => {
     for (const controller of [...activeReminderAborts]) {
@@ -223,17 +245,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   const CACHE_STREAM_CHUNK_BYTES = 32_768
   const failedCustomVoices = new Map<string, number>()
   let broadcastCacheInstance: ReturnType<typeof createBroadcastAudioCache> | undefined
-  const getBroadcastCache = (): ReturnType<typeof createBroadcastAudioCache> => {
-    if (broadcastCacheInstance === undefined) {
-      broadcastCacheInstance = createBroadcastAudioCache()
-    }
-    return broadcastCacheInstance
-  }
+  const getBroadcastCache = (): ReturnType<typeof createBroadcastAudioCache> =>
+    (broadcastCacheInstance ??= createBroadcastAudioCache())
   const pendingCacheWrites = new Set<Promise<void>>()
   const enqueueCacheWrite = (input: BroadcastCacheInput, pcm: Buffer): void => {
-    const writePromise = getBroadcastCache().write(input, pcm).finally(() => {
-      pendingCacheWrites.delete(writePromise)
-    })
+    const writePromise = getBroadcastCache().write(input, pcm).finally(() => { pendingCacheWrites.delete(writePromise) })
     pendingCacheWrites.add(writePromise)
   }
   const isCustomVoiceRecentlyFailed = (key: string): boolean => {
@@ -244,20 +260,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     return false
   }
   const markCustomVoiceFailed = (key: string): void => {
-    if (failedCustomVoices.size >= 32) {
-      const oldest = failedCustomVoices.keys().next().value
-      if (oldest !== undefined) failedCustomVoices.delete(oldest)
-    }
-    failedCustomVoices.set(key, Date.now() + FAILED_CUSTOM_VOICE_TTL_MS)
+    setBoundedMapEntry(failedCustomVoices, key, Date.now() + FAILED_CUSTOM_VOICE_TTL_MS, 32)
   }
-  const readReminderPlan = async (signal: AbortSignal) => {
+  const assertReminderActive = (signal: AbortSignal): void => {
     signal.throwIfAborted()
     if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
+  }
+  const readReminderPlan = async (signal: AbortSignal) => {
+    assertReminderActive(signal)
     const stored = await readStoredProviderConfig()
     const resolved = await resolveAliyunConfigFor(ctx, process.env, stored)
     const issue = aliyunConfigError(resolved, 'asr-tts')
-    signal.throwIfAborted()
-    if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
+    assertReminderActive(signal)
     if (issue !== undefined && issue.code !== 'API_KEY_REQUIRED') throw issue
     return { stored, resolved, issue }
   }
@@ -273,49 +287,22 @@ export function apply(ctx: Context, config: Config = {}): void {
     const builtinWhaleVoice = stored.ttsVoiceId === undefined
       ? await resolveBuiltinWhaleTtsVoiceForPlayback(resolved, stored, signal)
       : undefined
-    signal.throwIfAborted()
-    if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
+    assertReminderActive(signal)
     const configuredVoice = builtinWhaleVoice ?? resolveTtsVoiceInRegion(resolved.region, stored.ttsVoiceId)
     const isCustom = !ALIYUN_TTS_SYSTEM_VOICES.some(item => item === configuredVoice)
     const failureKey = isCustom ? `${region}|${resolved.workspaceId ?? ''}|${configuredVoice}` : undefined
     const skippedCustom = failureKey !== undefined && isCustomVoiceRecentlyFailed(failureKey)
     const effectiveVoice = skippedCustom ? systemVoice : configuredVoice
     const useCustom = isCustom && !skippedCustom
-    ctx.logger.debug(
-      '[avenlo-voice] resolved broadcast TTS target region=%s custom=%s voice=%s',
-      region,
-      useCustom,
-      effectiveVoice,
-    )
-    const target = {
-      resolved,
-      baseUrl,
-      region,
-      systemVoice,
-      failureKey,
-      useCustom,
-      effectiveVoice,
-    }
+    ctx.logger.debug('[avenlo-voice] resolved broadcast TTS target region=%s custom=%s voice=%s', region, useCustom, effectiveVoice)
     const speechRate = stored.speechRate ?? DEFAULT_SPEECH_RATE
-    const cacheInput: BroadcastCacheInput = {
-      baseUrl: target.baseUrl,
-      region: target.region,
-      workspaceId: target.useCustom ? target.resolved.workspaceId : undefined,
-      voice: target.effectiveVoice,
-      apiKey: target.resolved.apiKey,
-      speakText,
-      speechRate,
+    const mkCache = (voice: string, workspaceId?: string): BroadcastCacheInput =>
+      ({ baseUrl, region, workspaceId, voice, apiKey: resolved.apiKey, speakText, speechRate })
+    return {
+      target: { resolved, baseUrl, region, systemVoice, failureKey, useCustom, effectiveVoice },
+      cacheInput: mkCache(effectiveVoice, useCustom ? resolved.workspaceId : undefined),
+      systemCacheInput: mkCache(systemVoice),
     }
-    const systemCacheInput: BroadcastCacheInput = {
-      baseUrl: target.baseUrl,
-      region: target.region,
-      workspaceId: undefined,
-      voice: target.systemVoice,
-      apiKey: target.resolved.apiKey,
-      speakText,
-      speechRate,
-    }
-    return { target, cacheInput, systemCacheInput }
   }
   const synthesizeTargetSpeech = (target: {
     readonly baseUrl: string
@@ -324,456 +311,248 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly workspaceId?: string
     readonly rate?: number
   }) => createReminderSpeech({ resolve: () => Promise.resolve(target) })
-  const canFallbackRuntimeErrorToLocalSapi = (signal: AbortSignal): boolean =>
-    process.platform === 'win32'
-    && !signal.aborted
-    && !isCompanionSilent(ctx)
+  const canFallbackToLocalSapi = (signal: AbortSignal): boolean =>
+    process.platform === 'win32' && !signal.aborted && !isCompanionSilent(ctx)
   const buildEdgeWhaleCacheInput = (speakText: string, speechRate: number): BroadcastCacheInput => ({
-    baseUrl: 'edge://ms-tts',
-    region: 'global',
-    workspaceId: undefined,
-    voice: EDGE_WHALE_VOICE_ID,
-    apiKey: 'edge-free',
-    speakText,
-    speechRate,
+    baseUrl: 'edge://ms-tts', region: 'global', workspaceId: undefined,
+    voice: EDGE_WHALE_VOICE_ID, apiKey: 'edge-free', speakText, speechRate,
   })
-  const synthesizeEdgeWhaleWithCache = async (speakText: string, speechRate: number, signal: AbortSignal): Promise<Buffer> => {
-    const edgeCacheInput = buildEdgeWhaleCacheInput(speakText, speechRate)
-    const cached = await getBroadcastCache().read(edgeCacheInput, signal)
+  const runCachedSpeech = async (input: BroadcastCacheInput, signal: AbortSignal, synthesize: () => Promise<Buffer>): Promise<Buffer> => {
+    const cached = await getBroadcastCache().read(input, signal)
     if (cached !== undefined) return cached
-    ctx.logger.debug('[avenlo-voice] synthesizing broadcast with free Edge Whale Girl (%s rate=%s)', EDGE_WHALE_VOICE_ID, speechRate)
-    const pcm = await synthesizeEdgeWhaleSpeech(speakText, signal, { speechRate })
-    if (!signal.aborted && !isCompanionSilent(ctx)) {
-      enqueueCacheWrite(edgeCacheInput, pcm)
-    }
+    const pcm = await synthesize()
+    if (!signal.aborted && !isCompanionSilent(ctx)) enqueueCacheWrite(input, pcm)
     return pcm
   }
+  const synthesizeEdgeWhaleWithCache = (speakText: string, speechRate: number, signal: AbortSignal): Promise<Buffer> =>
+    runCachedSpeech(buildEdgeWhaleCacheInput(speakText, speechRate), signal, () => {
+      ctx.logger.debug('[avenlo-voice] synthesizing broadcast with free Edge Whale Girl (%s rate=%s)', EDGE_WHALE_VOICE_ID, speechRate)
+      return synthesizeEdgeWhaleSpeech(speakText, signal, { speechRate })
+    })
+  const yieldBufferedPcm = function* (pcm: Buffer, signal: AbortSignal): Iterable<Buffer> {
+    for (let offset = 0; offset < pcm.length; offset += CACHE_STREAM_CHUNK_BYTES) {
+      assertReminderActive(signal)
+      yield pcm.subarray(offset, Math.min(offset + CACHE_STREAM_CHUNK_BYTES, pcm.length))
+    }
+  }
+  const emitPcm = function* (pcm: Buffer, streamMode: boolean, signal: AbortSignal): Iterable<Buffer> {
+    if (streamMode) yield* yieldBufferedPcm(pcm, signal)
+    else yield pcm
+  }
   const streamEdgeWhaleWithCache = async function* (
-    speakText: string,
-    speechRate: number,
-    signal: AbortSignal,
-    state: { emitted: boolean },
+    speakText: string, speechRate: number, signal: AbortSignal, state: { emitted: boolean },
   ): AsyncIterable<Buffer> {
     const edgeCacheInput = buildEdgeWhaleCacheInput(speakText, speechRate)
     const cached = await getBroadcastCache().read(edgeCacheInput, signal)
     if (cached !== undefined && cached.length > 0) {
-      for (let offset = 0; offset < cached.length; offset += CACHE_STREAM_CHUNK_BYTES) {
-        signal.throwIfAborted()
-        if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
-        state.emitted = true
-        yield cached.subarray(offset, Math.min(offset + CACHE_STREAM_CHUNK_BYTES, cached.length))
-      }
+      for (const chunk of yieldBufferedPcm(cached, signal)) { state.emitted = true; yield chunk }
       return
     }
     ctx.logger.debug('[avenlo-voice] streaming broadcast with free Edge Whale Girl (%s rate=%s)', EDGE_WHALE_VOICE_ID, speechRate)
     const collected: Buffer[] = []
     for await (const chunk of synthesizeEdgeWhaleSpeechStream(speakText, signal, { speechRate })) {
-      signal.throwIfAborted()
-      if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
+      assertReminderActive(signal)
       if (chunk.length === 0) continue
       state.emitted = true
       collected.push(chunk)
       yield chunk
     }
-    if (collected.length === 0) {
-      throw new Error('Edge Whale Girl TTS stream yielded zero audio chunks')
-    }
-    if (!signal.aborted && !isCompanionSilent(ctx)) {
-      enqueueCacheWrite(edgeCacheInput, Buffer.concat(collected))
-    }
+    if (collected.length === 0) throw new Error('Edge Whale Girl TTS stream yielded zero audio chunks')
+    if (!signal.aborted && !isCompanionSilent(ctx)) enqueueCacheWrite(edgeCacheInput, Buffer.concat(collected))
   }
-  const synthesizeLocalBroadcastWithCache = async (speakText: string, speechRate: number, signal: AbortSignal): Promise<Buffer> => {
+  const emitEdgeChoice = async function* (
+    speakText: string, speechRate: number, signal: AbortSignal, streamMode: boolean, state: { emitted: boolean },
+  ): AsyncIterable<Buffer> {
+    if (streamMode) { yield* streamEdgeWhaleWithCache(speakText, speechRate, signal, state); return }
+    yield await synthesizeEdgeWhaleWithCache(speakText, speechRate, signal)
+  }
+  const emitLocalChoice = async function* (
+    speakText: string, speechRate: number, signal: AbortSignal, streamMode: boolean,
+  ): AsyncIterable<Buffer> {
     ctx.logger.debug('[avenlo-voice] using local Windows SAPI TTS fallback for broadcast')
-    const localCacheInput: BroadcastCacheInput = {
-      baseUrl: 'local://win32-sapi',
-      region: 'beijing',
-      workspaceId: undefined,
-      voice: 'win32-sapi-default',
-      apiKey: 'local-sapi',
-      speakText,
-      speechRate,
-    }
-    const cached = await getBroadcastCache().read(localCacheInput, signal)
-    if (cached !== undefined) return cached
-    const pcm = await synthesizeWindowsLocalSpeech(speakText, signal, { speechRate })
-    if (!signal.aborted && !isCompanionSilent(ctx)) {
-      enqueueCacheWrite(localCacheInput, pcm)
-    }
-    return pcm
+    const pcm = await runCachedSpeech(
+      { baseUrl: 'local://win32-sapi', region: 'beijing', workspaceId: undefined, voice: 'win32-sapi-default', apiKey: 'local-sapi', speakText, speechRate },
+      signal,
+      () => synthesizeWindowsLocalSpeech(speakText, signal, { speechRate }),
+    )
+    yield* emitPcm(pcm, streamMode, signal)
   }
-  const isSignalAborted = (signal: AbortSignal): boolean => signal.aborted
-  const yieldBufferedPcm = function* (pcm: Buffer, signal: AbortSignal): Iterable<Buffer> {
-    for (let offset = 0; offset < pcm.length; offset += CACHE_STREAM_CHUNK_BYTES) {
-      signal.throwIfAborted()
-      if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
-      yield pcm.subarray(offset, Math.min(offset + CACHE_STREAM_CHUNK_BYTES, pcm.length))
+  const executeReminderPipeline = async function* (text: string, signal: AbortSignal, streamMode: boolean): AsyncIterable<Buffer> {
+    assertReminderActive(signal)
+    if (!text.trim() || text.length > 500) throw new Error('Invalid reminder text')
+    const speakText = scrubReminderSecrets(text)
+    const reminderAbort = new AbortController()
+    activeReminderAborts.add(reminderAbort)
+    const combinedSignal = AbortSignal.any([signal, reminderAbort.signal])
+    const isSpeechSuppressed = (sig: AbortSignal): boolean => sig.aborted || isCompanionSilent(ctx)
+    const runEdgeAndLocalFallback = async function* (
+      primaryFailure: unknown,
+      primaryLabel: string,
+      speechRate: number,
+      edgeAttempted: boolean,
+    ): AsyncIterable<Buffer> {
+      if (isSpeechSuppressed(combinedSignal)) throw primaryFailure
+      if (!edgeAttempted && isEdgeWhaleTtsEnabled()) {
+        const edgeState = { emitted: false }
+        try {
+          ctx.logger.warn(
+            streamMode
+              ? `[avenlo-voice] ${primaryLabel} stream failed before first chunk; falling back to free Edge Whale Girl TTS`
+              : `[avenlo-voice] ${primaryLabel} failed for broadcast; falling back to free Edge Whale Girl TTS`,
+          )
+          yield* emitEdgeChoice(speakText, speechRate, combinedSignal, streamMode, edgeState)
+          return
+        } catch (edgeError) {
+          if (edgeState.emitted || isSpeechSuppressed(combinedSignal)) throw edgeError
+          ctx.logger.warn(
+            streamMode
+              ? '[avenlo-voice] free Edge Whale Girl TTS fallback stream failed; falling back to local Windows SAPI TTS'
+              : '[avenlo-voice] free Edge Whale Girl TTS fallback failed; falling back to local Windows SAPI TTS',
+          )
+        }
+      }
+      if (canFallbackToLocalSapi(combinedSignal)) {
+        ctx.logger.warn(
+          streamMode
+            ? `[avenlo-voice] ${primaryLabel} stream failed before first audio chunk; falling back to local Windows SAPI TTS`
+            : `[avenlo-voice] ${primaryLabel} failed for broadcast; falling back to local Windows SAPI TTS`,
+        )
+        yield* emitLocalChoice(speakText, speechRate, combinedSignal, streamMode)
+        return
+      }
+      throw primaryFailure
+    }
+    try {
+      const storedForProvider = await readStoredProviderConfig()
+      if (storedForProvider.provider === 'openai-compatible') {
+        assertReminderActive(combinedSignal)
+        const speechRate = storedForProvider.speechRate ?? DEFAULT_SPEECH_RATE
+        const cleanedSpeakText = cleanSpokenBroadcastText(speakText)
+        const openaiConfig = await resolveOpenAiCompatibleConfigFor(ctx, process.env, storedForProvider)
+        const openaiIssue = openAiCompatibleConfigError(openaiConfig)
+        if (openaiIssue !== undefined) {
+          yield* runEdgeAndLocalFallback(openaiIssue, 'OpenAI-compatible TTS', speechRate, false); return
+        }
+        const openaiCacheInput: BroadcastCacheInput = {
+          baseUrl: openaiConfig.baseUrl, region: 'openai-compatible', workspaceId: openaiConfig.ttsModel,
+          voice: openaiConfig.ttsVoice, apiKey: openaiConfig.apiKey ?? 'local-no-key', speakText: cleanedSpeakText, speechRate,
+        }
+        const cached = await getBroadcastCache().read(openaiCacheInput, combinedSignal)
+        if (cached !== undefined && (!streamMode || cached.length > 0)) {
+          yield* emitPcm(cached, streamMode, combinedSignal); return
+        }
+        try {
+          const pcm = await synthesizeOpenAiCompatibleSpeech(openaiConfig, cleanedSpeakText, combinedSignal)
+          if (!combinedSignal.aborted && !isCompanionSilent(ctx)) enqueueCacheWrite(openaiCacheInput, pcm)
+          yield* emitPcm(pcm, streamMode, combinedSignal)
+          return
+        } catch (openaiError) {
+          yield* runEdgeAndLocalFallback(openaiError, 'OpenAI-compatible TTS', speechRate, false)
+          return
+        }
+      }
+
+      const plan = await readReminderPlan(combinedSignal)
+      const speechRate = plan.stored.speechRate ?? DEFAULT_SPEECH_RATE
+      const edgeEnabled = isEdgeWhaleTtsEnabled()
+      let edgeAttempted = false
+      if (edgeEnabled && (plan.stored.ttsVoiceId === undefined || plan.issue?.code === 'API_KEY_REQUIRED')) {
+        edgeAttempted = true
+        const edgeState = { emitted: false }
+        try {
+          yield* emitEdgeChoice(speakText, speechRate, combinedSignal, streamMode, edgeState); return
+        } catch (edgeError) {
+          if (edgeState.emitted || isSpeechSuppressed(combinedSignal)) throw edgeError
+          ctx.logger.warn(
+            streamMode
+              ? '[avenlo-voice] free Edge Whale Girl TTS stream failed before first chunk (%s); falling back'
+              : '[avenlo-voice] free Edge Whale Girl TTS failed for broadcast (%s); falling back',
+            briefErrorMessage(edgeError),
+          )
+          if (plan.issue?.code === 'API_KEY_REQUIRED') {
+            if (canFallbackToLocalSapi(combinedSignal)) {
+              yield* emitLocalChoice(speakText, speechRate, combinedSignal, streamMode); return
+            }
+            throw edgeError
+          }
+        }
+      }
+      if (plan.issue !== undefined) {
+        if (plan.issue.code === 'API_KEY_REQUIRED' && canFallbackToLocalSapi(combinedSignal)) {
+          yield* emitLocalChoice(speakText, speechRate, combinedSignal, streamMode); return
+        }
+        throw plan.issue
+      }
+
+      const { target, cacheInput, systemCacheInput } = await prepareAliyunBroadcastTarget(
+        speakText, plan.resolved, plan.stored, combinedSignal,
+      )
+      const cached = await getBroadcastCache().read(cacheInput, combinedSignal)
+      if (cached !== undefined && (!streamMode || cached.length > 0)) {
+        yield* emitPcm(cached, streamMode, combinedSignal); return
+      }
+      const mkSpeech = (voice: string, workspaceId?: string) => synthesizeTargetSpeech({
+        baseUrl: target.baseUrl, apiKey: target.resolved.apiKey, voice, rate: speechRate, ...pickDefined({ workspaceId }),
+      })
+      const runSpeechAttempt = async function* (
+        speech: ReturnType<typeof mkSpeech>, input: BroadcastCacheInput, emptyErr: string, emittedRef: { emitted: boolean },
+      ): AsyncIterable<Buffer> {
+        if (!streamMode) {
+          const pcm = await speech.synthesize(text, combinedSignal)
+          enqueueCacheWrite(input, pcm)
+          yield pcm
+          return
+        }
+        const collected: Buffer[] = []
+        for await (const chunk of speech.synthesizeStream(text, combinedSignal)) {
+          if (chunk.length === 0) continue
+          emittedRef.emitted = true
+          collected.push(chunk)
+          yield chunk
+        }
+        if (collected.length === 0) throw new Error(emptyErr)
+        if (!combinedSignal.aborted) enqueueCacheWrite(input, Buffer.concat(collected))
+      }
+
+      const primarySpeech = mkSpeech(target.effectiveVoice, target.useCustom ? target.resolved.workspaceId : undefined)
+      const primaryEmitted = { emitted: false }
+      try {
+        yield* runSpeechAttempt(primarySpeech, cacheInput, 'Reminder TTS stream yielded zero audio chunks', primaryEmitted)
+      } catch (error) {
+        if (primaryEmitted.emitted || isSpeechSuppressed(combinedSignal)) throw error
+        if (!target.useCustom) { yield* runEdgeAndLocalFallback(error, 'cloud TTS', speechRate, edgeAttempted); return }
+        if (target.failureKey !== undefined) markCustomVoiceFailed(target.failureKey)
+        ctx.logger.warn(
+          streamMode
+            ? '[avenlo-voice] custom TTS stream failed before first audio chunk; retrying with default system voice'
+            : '[avenlo-voice] custom TTS synthesis failed for broadcast; retrying with default system voice',
+        )
+        const fallbackEmitted = { emitted: false }
+        try {
+          const systemCached = await getBroadcastCache().read(systemCacheInput, combinedSignal)
+          if (systemCached !== undefined && (!streamMode || systemCached.length > 0)) {
+            yield* emitPcm(systemCached, streamMode, combinedSignal); return
+          }
+          yield* runSpeechAttempt(
+            mkSpeech(target.systemVoice), systemCacheInput, 'Fallback system TTS stream yielded zero audio chunks', fallbackEmitted,
+          )
+        } catch (fallbackError) {
+          if (fallbackEmitted.emitted || isSpeechSuppressed(combinedSignal)) throw fallbackError
+          yield* runEdgeAndLocalFallback(fallbackError, 'cloud TTS', speechRate, edgeAttempted)
+        }
+      }
+    } finally {
+      activeReminderAborts.delete(reminderAbort)
     }
   }
   ctx.provide('avenloReminderSpeech', {
     async synthesize(text: string, signal: AbortSignal): Promise<Buffer> {
-      signal.throwIfAborted()
-      if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
-      if (!text.trim() || text.length > 500) throw new Error('Invalid reminder text')
-      const speakText = scrubReminderSecrets(text)
-      const reminderAbort = new AbortController()
-      activeReminderAborts.add(reminderAbort)
-      const combinedSignal = AbortSignal.any([signal, reminderAbort.signal])
-      try {
-        const storedForProvider = await readStoredProviderConfig()
-        if (storedForProvider.provider === 'openai-compatible') {
-          combinedSignal.throwIfAborted()
-          if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
-          const speechRate = storedForProvider.speechRate ?? DEFAULT_SPEECH_RATE
-          const cleanedSpeakText = cleanSpokenBroadcastText(speakText)
-          const edgeEnabled = isEdgeWhaleTtsEnabled()
-          const openaiConfig = await resolveOpenAiCompatibleConfigFor(ctx, process.env, storedForProvider)
-          const openaiIssue = openAiCompatibleConfigError(openaiConfig)
-          const fallbackOpenAi = async (failure: unknown): Promise<Buffer> => {
-            if (combinedSignal.aborted || isCompanionSilent(ctx)) throw failure
-            if (edgeEnabled) {
-              try {
-                ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS failed for broadcast; falling back to free Edge Whale Girl TTS')
-                return await synthesizeEdgeWhaleWithCache(speakText, speechRate, combinedSignal)
-              } catch (edgeError) {
-                if (isSignalAborted(combinedSignal) || isCompanionSilent(ctx)) throw edgeError
-                ctx.logger.warn('[avenlo-voice] free Edge Whale Girl TTS fallback failed; falling back to local Windows SAPI TTS')
-              }
-            }
-            if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-              ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS failed for broadcast; falling back to local Windows SAPI TTS')
-              return await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-            }
-            throw failure
-          }
-          if (openaiIssue !== undefined) {
-            return await fallbackOpenAi(openaiIssue)
-          }
-          const openaiCacheInput: BroadcastCacheInput = {
-            baseUrl: openaiConfig.baseUrl,
-            region: 'openai-compatible',
-            workspaceId: openaiConfig.ttsModel,
-            voice: openaiConfig.ttsVoice,
-            apiKey: openaiConfig.apiKey ?? 'local-no-key',
-            speakText: cleanedSpeakText,
-            speechRate,
-          }
-          const cached = await getBroadcastCache().read(openaiCacheInput, combinedSignal)
-          if (cached !== undefined) return cached
-          try {
-            const pcm = await synthesizeOpenAiCompatibleSpeech(openaiConfig, cleanedSpeakText, combinedSignal)
-            if (!combinedSignal.aborted && !isCompanionSilent(ctx)) {
-              enqueueCacheWrite(openaiCacheInput, pcm)
-            }
-            return pcm
-          } catch (openaiError) {
-            return await fallbackOpenAi(openaiError)
-          }
-        }
-        const plan = await readReminderPlan(combinedSignal)
-        const speechRate = plan.stored.speechRate ?? DEFAULT_SPEECH_RATE
-        const edgeEnabled = isEdgeWhaleTtsEnabled()
-        let edgeAttempted = false
-
-        // Default built-in Whale Girl uses free Edge Xiaoyi Neural TTS directly (with or without Bailian key).
-        if (edgeEnabled && (plan.stored.ttsVoiceId === undefined || plan.issue?.code === 'API_KEY_REQUIRED')) {
-          edgeAttempted = true
-          try {
-            return await synthesizeEdgeWhaleWithCache(speakText, speechRate, combinedSignal)
-          } catch (edgeError) {
-            if (combinedSignal.aborted || isCompanionSilent(ctx)) throw edgeError
-            ctx.logger.warn(
-              '[avenlo-voice] free Edge Whale Girl TTS failed for broadcast (%s); falling back',
-              edgeError instanceof Error ? edgeError.message : String(edgeError),
-            )
-            if (plan.issue?.code === 'API_KEY_REQUIRED') {
-              if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-                return await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-              }
-              throw edgeError
-            }
-          }
-        }
-
-        if (plan.issue !== undefined) {
-          if (plan.issue.code === 'API_KEY_REQUIRED' && canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-            return await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-          }
-          throw plan.issue
-        }
-
-        const { target, cacheInput, systemCacheInput } = await prepareAliyunBroadcastTarget(
-          speakText,
-          plan.resolved,
-          plan.stored,
-          combinedSignal,
-        )
-        const cached = await getBroadcastCache().read(cacheInput, combinedSignal)
-        if (cached !== undefined) return cached
-        const primarySpeech = synthesizeTargetSpeech({
-          baseUrl: target.baseUrl,
-          apiKey: target.resolved.apiKey,
-          voice: target.effectiveVoice,
-          rate: speechRate,
-          ...(target.useCustom ? { workspaceId: target.resolved.workspaceId } : {}),
-        })
-        const fallbackSystemSpeech = synthesizeTargetSpeech({
-          baseUrl: target.baseUrl,
-          apiKey: target.resolved.apiKey,
-          voice: target.systemVoice,
-          rate: speechRate,
-        })
-        const fallbackAfterCloudFailure = async (cloudError: unknown): Promise<Buffer> => {
-          if (combinedSignal.aborted || isCompanionSilent(ctx)) throw cloudError
-          if (!edgeAttempted && edgeEnabled) {
-            edgeAttempted = true
-            try {
-              ctx.logger.warn('[avenlo-voice] cloud TTS synthesis failed for broadcast; falling back to free Edge Whale Girl TTS')
-              return await synthesizeEdgeWhaleWithCache(speakText, speechRate, combinedSignal)
-            } catch (edgeError) {
-              if (isSignalAborted(combinedSignal) || isCompanionSilent(ctx)) throw edgeError
-              ctx.logger.warn('[avenlo-voice] free Edge Whale Girl TTS fallback failed; falling back to local Windows SAPI TTS')
-            }
-          }
-          if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-            ctx.logger.warn('[avenlo-voice] cloud TTS synthesis failed for broadcast; falling back to local Windows SAPI TTS')
-            return await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-          }
-          throw cloudError
-        }
-        try {
-          const pcm = await primarySpeech.synthesize(text, combinedSignal)
-          enqueueCacheWrite(cacheInput, pcm)
-          return pcm
-        } catch (error) {
-          if (combinedSignal.aborted || isCompanionSilent(ctx)) throw error
-          if (!target.useCustom) {
-            return await fallbackAfterCloudFailure(error)
-          }
-          if (target.failureKey !== undefined) markCustomVoiceFailed(target.failureKey)
-          ctx.logger.warn('[avenlo-voice] custom TTS synthesis failed for broadcast; retrying with default system voice')
-          try {
-            const systemCached = await getBroadcastCache().read(systemCacheInput, combinedSignal)
-            if (systemCached !== undefined) return systemCached
-            const fallbackPcm = await fallbackSystemSpeech.synthesize(text, combinedSignal)
-            enqueueCacheWrite(systemCacheInput, fallbackPcm)
-            return fallbackPcm
-          } catch (fallbackError) {
-            return await fallbackAfterCloudFailure(fallbackError)
-          }
-        }
-      } finally {
-        activeReminderAborts.delete(reminderAbort)
-      }
+      const chunks: Buffer[] = []
+      for await (const chunk of executeReminderPipeline(text, signal, false)) chunks.push(chunk)
+      return chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks)
     },
-    async *synthesizeStream(text: string, signal: AbortSignal): AsyncIterable<Buffer> {
-      signal.throwIfAborted()
-      if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
-      if (!text.trim() || text.length > 500) throw new Error('Invalid reminder text')
-      const speakText = scrubReminderSecrets(text)
-      const reminderAbort = new AbortController()
-      activeReminderAborts.add(reminderAbort)
-      const combinedSignal = AbortSignal.any([signal, reminderAbort.signal])
-      try {
-        const storedForProvider = await readStoredProviderConfig()
-        if (storedForProvider.provider === 'openai-compatible') {
-          combinedSignal.throwIfAborted()
-          if (isCompanionSilent(ctx)) throw new Error('Reminder speech suppressed while companion is silent')
-          const speechRate = storedForProvider.speechRate ?? DEFAULT_SPEECH_RATE
-          const cleanedSpeakText = cleanSpokenBroadcastText(speakText)
-          const edgeEnabled = isEdgeWhaleTtsEnabled()
-          const openaiConfig = await resolveOpenAiCompatibleConfigFor(ctx, process.env, storedForProvider)
-          const openaiIssue = openAiCompatibleConfigError(openaiConfig)
-          const streamFallbackOpenAi = async function* (failure: unknown): AsyncIterable<Buffer> {
-            if (combinedSignal.aborted || isCompanionSilent(ctx)) throw failure
-            if (edgeEnabled) {
-              const edgeState = { emitted: false }
-              try {
-                ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS stream failed; falling back to free Edge Whale Girl TTS')
-                yield* streamEdgeWhaleWithCache(speakText, speechRate, combinedSignal, edgeState)
-                return
-              } catch (edgeError) {
-                if (edgeState.emitted || isSignalAborted(combinedSignal) || isCompanionSilent(ctx)) throw edgeError
-                ctx.logger.warn('[avenlo-voice] free Edge Whale Girl TTS fallback stream failed; falling back to local Windows SAPI TTS')
-              }
-            }
-            if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-              ctx.logger.warn('[avenlo-voice] OpenAI-compatible TTS stream failed; falling back to local Windows SAPI TTS')
-              const localPcm = await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-              yield* yieldBufferedPcm(localPcm, combinedSignal)
-              return
-            }
-            throw failure
-          }
-          if (openaiIssue !== undefined) {
-            yield* streamFallbackOpenAi(openaiIssue)
-            return
-          }
-          const openaiCacheInput: BroadcastCacheInput = {
-            baseUrl: openaiConfig.baseUrl,
-            region: 'openai-compatible',
-            workspaceId: openaiConfig.ttsModel,
-            voice: openaiConfig.ttsVoice,
-            apiKey: openaiConfig.apiKey ?? 'local-no-key',
-            speakText: cleanedSpeakText,
-            speechRate,
-          }
-          const cached = await getBroadcastCache().read(openaiCacheInput, combinedSignal)
-          if (cached !== undefined && cached.length > 0) {
-            yield* yieldBufferedPcm(cached, combinedSignal)
-            return
-          }
-          try {
-            const pcm = await synthesizeOpenAiCompatibleSpeech(openaiConfig, cleanedSpeakText, combinedSignal)
-            if (!combinedSignal.aborted && !isCompanionSilent(ctx)) {
-              enqueueCacheWrite(openaiCacheInput, pcm)
-            }
-            yield* yieldBufferedPcm(pcm, combinedSignal)
-            return
-          } catch (openaiError) {
-            yield* streamFallbackOpenAi(openaiError)
-            return
-          }
-        }
-        const plan = await readReminderPlan(combinedSignal)
-        const speechRate = plan.stored.speechRate ?? DEFAULT_SPEECH_RATE
-        const edgeEnabled = isEdgeWhaleTtsEnabled()
-        let edgeAttempted = false
-
-        // Default built-in Whale Girl streams directly from free Edge Xiaoyi Neural TTS.
-        if (edgeEnabled && (plan.stored.ttsVoiceId === undefined || plan.issue?.code === 'API_KEY_REQUIRED')) {
-          edgeAttempted = true
-          const edgeState = { emitted: false }
-          try {
-            yield* streamEdgeWhaleWithCache(speakText, speechRate, combinedSignal, edgeState)
-            return
-          } catch (edgeError) {
-            if (edgeState.emitted || combinedSignal.aborted || isCompanionSilent(ctx)) throw edgeError
-            ctx.logger.warn(
-              '[avenlo-voice] free Edge Whale Girl TTS stream failed before first chunk (%s); falling back',
-              edgeError instanceof Error ? edgeError.message : String(edgeError),
-            )
-            if (plan.issue?.code === 'API_KEY_REQUIRED') {
-              if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-                const localPcm = await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-                yield* yieldBufferedPcm(localPcm, combinedSignal)
-                return
-              }
-              throw edgeError
-            }
-          }
-        }
-
-        if (plan.issue !== undefined) {
-          if (plan.issue.code === 'API_KEY_REQUIRED' && canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-            const localPcm = await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-            yield* yieldBufferedPcm(localPcm, combinedSignal)
-            return
-          }
-          throw plan.issue
-        }
-
-        const { target, cacheInput, systemCacheInput } = await prepareAliyunBroadcastTarget(
-          speakText,
-          plan.resolved,
-          plan.stored,
-          combinedSignal,
-        )
-        const cached = await getBroadcastCache().read(cacheInput, combinedSignal)
-        if (cached !== undefined && cached.length > 0) {
-          yield* yieldBufferedPcm(cached, combinedSignal)
-          return
-        }
-        const collected: Buffer[] = []
-        let emittedFirstChunk = false
-        const primaryStreamSpeech = synthesizeTargetSpeech({
-          baseUrl: target.baseUrl,
-          apiKey: target.resolved.apiKey,
-          voice: target.effectiveVoice,
-          rate: speechRate,
-          ...(target.useCustom ? { workspaceId: target.resolved.workspaceId } : {}),
-        })
-        const fallbackStreamSpeech = synthesizeTargetSpeech({
-          baseUrl: target.baseUrl,
-          apiKey: target.resolved.apiKey,
-          voice: target.systemVoice,
-          rate: speechRate,
-        })
-        const streamFallbackAfterCloudFailure = async function* (cloudError: unknown): AsyncIterable<Buffer> {
-          if (combinedSignal.aborted || isCompanionSilent(ctx)) throw cloudError
-          if (!edgeAttempted && edgeEnabled) {
-            edgeAttempted = true
-            const edgeState = { emitted: false }
-            try {
-              ctx.logger.warn('[avenlo-voice] cloud TTS stream failed before first chunk; falling back to free Edge Whale Girl TTS')
-              yield* streamEdgeWhaleWithCache(speakText, speechRate, combinedSignal, edgeState)
-              return
-            } catch (edgeError) {
-              if (edgeState.emitted || isSignalAborted(combinedSignal) || isCompanionSilent(ctx)) throw edgeError
-              ctx.logger.warn('[avenlo-voice] free Edge Whale Girl TTS fallback stream failed; falling back to local Windows SAPI TTS')
-            }
-          }
-          if (canFallbackRuntimeErrorToLocalSapi(combinedSignal)) {
-            ctx.logger.warn('[avenlo-voice] cloud TTS stream failed before first audio chunk; falling back to local Windows SAPI TTS')
-            const localPcm = await synthesizeLocalBroadcastWithCache(speakText, speechRate, combinedSignal)
-            yield* yieldBufferedPcm(localPcm, combinedSignal)
-            return
-          }
-          throw cloudError
-        }
-        try {
-          for await (const chunk of primaryStreamSpeech.synthesizeStream(text, combinedSignal)) {
-            if (chunk.length === 0) continue
-            emittedFirstChunk = true
-            collected.push(chunk)
-            yield chunk
-          }
-          if (!combinedSignal.aborted && collected.length > 0) {
-            enqueueCacheWrite(cacheInput, Buffer.concat(collected))
-            return
-          }
-          if (collected.length === 0) {
-            throw new Error('Reminder TTS stream yielded zero audio chunks')
-          }
-          return
-        } catch (error) {
-          if (emittedFirstChunk || combinedSignal.aborted || isCompanionSilent(ctx)) throw error
-          if (!target.useCustom) {
-            yield* streamFallbackAfterCloudFailure(error)
-            return
-          }
-          if (target.failureKey !== undefined) markCustomVoiceFailed(target.failureKey)
-          ctx.logger.warn('[avenlo-voice] custom TTS stream failed before first audio chunk; retrying with default system voice')
-          let emittedFallbackChunk = false
-          const readAborted = (sig: AbortSignal): boolean => sig.aborted
-          try {
-            const systemCached = await getBroadcastCache().read(systemCacheInput, combinedSignal)
-            if (systemCached !== undefined && systemCached.length > 0) {
-              yield* yieldBufferedPcm(systemCached, combinedSignal)
-              return
-            }
-            const fallbackCollected: Buffer[] = []
-            for await (const chunk of fallbackStreamSpeech.synthesizeStream(text, combinedSignal)) {
-              if (chunk.length === 0) continue
-              emittedFallbackChunk = true
-              fallbackCollected.push(chunk)
-              yield chunk
-            }
-            if (!readAborted(combinedSignal) && fallbackCollected.length > 0) {
-              enqueueCacheWrite(systemCacheInput, Buffer.concat(fallbackCollected))
-              return
-            }
-            if (fallbackCollected.length === 0) {
-              throw new Error('Fallback system TTS stream yielded zero audio chunks')
-            }
-          } catch (fallbackError) {
-            if (emittedFallbackChunk || readAborted(combinedSignal) || isCompanionSilent(ctx)) throw fallbackError
-            yield* streamFallbackAfterCloudFailure(fallbackError)
-            return
-          }
-        }
-      } finally {
-        activeReminderAborts.delete(reminderAbort)
-      }
+    synthesizeStream(text: string, signal: AbortSignal): AsyncIterable<Buffer> {
+      return executeReminderPipeline(text, signal, true)
     },
   })
   const sessionSpeech: AliyunSessionVoiceProviderOptions = {
@@ -799,28 +578,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       return voice
     },
   }
-  let asrTtsInstance: AliyunSessionVoiceProvider | undefined
-  const getAsrTts = (): AliyunSessionVoiceProvider => {
-    if (asrTtsInstance === undefined) {
-      asrTtsInstance = new AliyunSessionVoiceProvider(sessionSpeech)
-    }
-    return asrTtsInstance
-  }
-  let openaiCompatibleInstance: OpenAiCompatibleSessionVoiceProvider | undefined
-  const getOpenAiCompatible = (): OpenAiCompatibleSessionVoiceProvider => {
-    if (openaiCompatibleInstance === undefined) {
-      openaiCompatibleInstance = new OpenAiCompatibleSessionVoiceProvider({
-        resolveConfig: async () => {
-          const stored = await readStoredProviderConfig()
-          const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
-          const issue = openAiCompatibleConfigError(resolved)
-          if (issue !== undefined) throw issue
-          return resolved
-        },
-      })
-    }
-    return openaiCompatibleInstance
-  }
+  const getAsrTts = lazy(() => new AliyunSessionVoiceProvider(sessionSpeech))
+  const getOpenAiCompatible = lazy(() => new OpenAiCompatibleSessionVoiceProvider({
+    resolveConfig: async () => {
+      const stored = await readStoredProviderConfig()
+      const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
+      const issue = openAiCompatibleConfigError(resolved)
+      if (issue !== undefined) throw issue
+      return resolved
+    },
+  }))
   const selectedAliyun = async (): Promise<VoiceProvider> =>
     ((await readStoredProviderConfig()).transportMode ?? DEFAULT_LIVE_TRANSPORT) === 'asr-tts' ? getAsrTts() : getOmni()
   const aliyun: VoiceProvider = {
@@ -852,16 +619,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       aliyun,
       turnSettleMs: config.turnSettleMs ?? DEFAULT_TURN_SETTLE_MS,
       turnContinuationMs: config.turnContinuationMs ?? DEFAULT_TURN_CONTINUATION_MS,
-      instructions: sessionId => renderLiveInstructions(
+      instructions: (sessionId, options) => renderLiveInstructions(
         renderCompanionContext(ctx, sessionId),
         {
           memory: renderMemoryContext(ctx, sessionId),
           recentConversation: renderRecentConversationContext(ctx, sessionId),
+          ...options,
         },
       ),
-      prepareDial: async ({ voice: requestedVoice, signal }) => {
+      prepareDial: async ({ voice: requestedVoice, signal, skydive }) => {
         const stored = await readStoredProviderConfig()
         if (stored.provider === 'openai-compatible') {
+          if (skydive) throw voiceConnectionError('SKYDIVE_REALTIME_REQUIRED')
           const resolved = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
           const issue = openAiCompatibleConfigError(resolved)
           if (issue !== undefined) throw issue
@@ -876,7 +645,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             },
           }
         }
-        const transportMode = stored.transportMode ?? DEFAULT_LIVE_TRANSPORT
+        const transportMode = skydive ? 'omni' : stored.transportMode ?? DEFAULT_LIVE_TRANSPORT
         const resolved = await resolveAliyunConfigFor(ctx, process.env, stored)
         const issue = aliyunConfigError(resolved, transportMode)
         if (issue !== undefined) throw issue
@@ -938,68 +707,53 @@ export function apply(ctx: Context, config: Config = {}): void {
     activeCallCount: () => registry.activeCallCount(),
     verifiedAsrTextForMessage: (sessionId: string, messageId: string) =>
       registry.verifiedAsrTextForMessage(sessionId, messageId),
+    currentSkydiveInstruction: (sessionId: string, messageId: string) =>
+      registry.currentSkydiveInstruction(sessionId, messageId),
   })
   const MAX_SINGLE_UTTERANCE_ASR_BYTES = 1_920_000
   const SINGLE_UTTERANCE_CHUNK_BYTES = 6_400
-  const friendlyAsrError = (error: unknown): Error => {
+  const ALIYUN_ASR_ERROR_BY_CODE: Readonly<Record<string, string>> = {
+    API_KEY_REQUIRED: '请先在「设置 → 语音通话」配置阿里云百炼 API Key 后再使用语音回复哦~',
+    API_KEY_INVALID: '阿里云百炼 API Key 无效或无权限，请检查「设置 → 语音通话」中的 Key 与地域配置。',
+    INVALID_BASE_URL: '阿里云百炼服务地址配置无效，请检查「设置 → 语音通话」接口地址设置。',
+    REGION_MISMATCH: '阿里云百炼工作空间与当前地域不匹配或未填写，请检查「设置 → 语音通话」配置。',
+    WORKSPACE_ID_REQUIRED: '阿里云百炼工作空间与当前地域不匹配或未填写，请检查「设置 → 语音通话」配置。',
+  }
+  const OPENAI_ASR_ERROR_BY_CODE: Readonly<Record<string, string>> = {
+    API_KEY_REQUIRED: '远端 OpenAI 兼容语音服务需要配置 API Key，请在「设置 → 语音通话」填写后重试~',
+    API_KEY_INVALID: 'OpenAI 兼容语音服务 API Key 无效或无权限，请检查「设置 → 语音通话」中的密钥配置。',
+    INVALID_BASE_URL: 'OpenAI 兼容语音服务地址无效，请填写 https:// 地址或本机 http://127.0.0.1 / localhost 地址。',
+  }
+  const formatAsrError = (error: unknown, isOpenAi: boolean): Error => {
+    const codeTable = isOpenAi ? OPENAI_ASR_ERROR_BY_CODE : ALIYUN_ASR_ERROR_BY_CODE
     if (error instanceof LiveVoiceError) {
-      if (error.code === 'API_KEY_REQUIRED') {
-        return new Error('请先在「设置 → 语音通话」配置阿里云百炼 API Key 后再使用语音回复哦~')
-      }
-      if (error.code === 'API_KEY_INVALID') {
-        return new Error('阿里云百炼 API Key 无效或无权限，请检查「设置 → 语音通话」中的 Key 与地域配置。')
-      }
-      if (error.code === 'INVALID_BASE_URL') {
-        return new Error('阿里云百炼服务地址配置无效，请检查「设置 → 语音通话」接口地址设置。')
-      }
-      if (error.code === 'REGION_MISMATCH' || error.code === 'WORKSPACE_ID_REQUIRED') {
-        return new Error('阿里云百炼工作空间与当前地域不匹配或未填写，请检查「设置 → 语音通话」配置。')
-      }
+      const mapped = error.code !== undefined ? codeTable[error.code] : undefined
+      if (mapped !== undefined) return new Error(mapped)
+      const errorMsg = (zh: string, openai: string): Error => new Error(isOpenAi ? openai : zh)
       if (error.kind === 'quota' || error.status === 429 || error.upstreamStatus === 429) {
-        return new Error('阿里云语音识别配额或请求频率已达上限，请稍后再试~')
+        return errorMsg('阿里云语音识别配额或请求频率已达上限，请稍后再试~', 'OpenAI 兼容语音识别请求频率已达上限，请稍后再试~')
       }
       if (error.kind === 'network') {
-        return new Error('语音识别网络连接异常，请检查网络或代理设置后重试~')
+        return errorMsg('语音识别网络连接异常，请检查网络或代理设置后重试~',
+          '无法连接到 OpenAI 兼容语音识别服务，请确认本机服务已启动或网络正常后重试~')
       }
-      return new Error('语音识别服务暂时不可用，请稍后重试~')
+      return errorMsg('语音识别服务暂时不可用，请稍后重试~', 'OpenAI 兼容语音识别服务暂时不可用，请稍后重试~')
     }
     if (error instanceof Error) {
-      if (error.name === 'AbortError' || error.name === 'TimeoutError' || /语音识别(?:超时|已取消)/.test(error.message)) {
+      if (error.name === 'AbortError' || error.name === 'TimeoutError' || (!isOpenAi && /语音识别(?:超时|已取消)/.test(error.message))) {
         return error
       }
-      if (/fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|network/i.test(error.message)) {
-        return new Error('语音识别网络连接异常，请检查网络或代理设置后重试~')
+      if (!isOpenAi) {
+        if (/fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|network/i.test(error.message)) {
+          return new Error('语音识别网络连接异常，请检查网络或代理设置后重试~')
+        }
+        if (/429|quota|rate limit|too many requests/i.test(error.message)) {
+          return new Error('阿里云语音识别配额或请求频率已达上限，请稍后再试~')
+        }
+        return error
       }
-      if (/429|quota|rate limit|too many requests/i.test(error.message)) {
-        return new Error('阿里云语音识别配额或请求频率已达上限，请稍后再试~')
-      }
-      return error
     }
-    return new Error(String(error))
-  }
-  const friendlyOpenAiAsrError = (error: unknown): Error => {
-    if (error instanceof LiveVoiceError) {
-      if (error.code === 'API_KEY_REQUIRED') {
-        return new Error('远端 OpenAI 兼容语音服务需要配置 API Key，请在「设置 → 语音通话」填写后重试~')
-      }
-      if (error.code === 'API_KEY_INVALID') {
-        return new Error('OpenAI 兼容语音服务 API Key 无效或无权限，请检查「设置 → 语音通话」中的密钥配置。')
-      }
-      if (error.code === 'INVALID_BASE_URL') {
-        return new Error('OpenAI 兼容语音服务地址无效，请填写 https:// 地址或本机 http://127.0.0.1 / localhost 地址。')
-      }
-      if (error.kind === 'quota' || error.status === 429 || error.upstreamStatus === 429) {
-        return new Error('OpenAI 兼容语音识别请求频率已达上限，请稍后再试~')
-      }
-      if (error.kind === 'network') {
-        return new Error('无法连接到 OpenAI 兼容语音识别服务，请确认本机服务已启动或网络正常后重试~')
-      }
-      return new Error('OpenAI 兼容语音识别服务暂时不可用，请稍后重试~')
-    }
-    if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
-      return error
-    }
-    return new Error('OpenAI 兼容语音识别服务暂时不可用，请稍后重试~')
+    return isOpenAi ? new Error('OpenAI 兼容语音识别服务暂时不可用，请稍后重试~') : new Error(String(error))
   }
   ctx.provide('avenloVoiceAsr', {
     async transcribe(pcm16: Buffer, signal: AbortSignal): Promise<string> {
@@ -1011,52 +765,28 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (stored.provider === 'openai-compatible') {
         const openaiConfig = await resolveOpenAiCompatibleConfigFor(ctx, process.env, stored)
         const issue = openAiCompatibleConfigError(openaiConfig)
-        if (issue !== undefined) {
-          throw friendlyOpenAiAsrError(issue)
-        }
-        try {
-          return await transcribeOpenAiCompatible(openaiConfig, pcm16, signal)
-        } catch (error) {
-          throw friendlyOpenAiAsrError(error)
-        }
+        if (issue !== undefined) throw formatAsrError(issue, true)
+        try { return await transcribeOpenAiCompatible(openaiConfig, pcm16, signal) }
+        catch (error) { throw formatAsrError(error, true) }
       }
       const config = await resolveAliyunConfigFor(ctx, process.env, stored)
       const issue = aliyunConfigError(config, 'asr-tts')
-      if (issue !== undefined) {
-        throw friendlyAsrError(issue)
-      }
+      if (issue !== undefined) throw formatAsrError(issue, false)
       const inferenceBaseUrl = config.inferenceBaseUrl ?? config.baseUrl
       const segments: string[] = []
       await new Promise<void>((resolve, reject) => {
         let settled = false
-        const timeout = setTimeout(() => {
-          finishError(new Error('语音识别超时，请再试一次~'))
-        }, 20_000)
-        const onAbort = () => {
-          finishError(signal.reason instanceof Error ? signal.reason : new Error('语音识别已取消'))
-        }
+        const timeout = setTimeout(() => { finishError(new Error('语音识别超时，请再试一次~')) }, 20_000)
+        const onAbort = () => { finishError(signal.reason instanceof Error ? signal.reason : new Error('语音识别已取消')) }
         let asr: ReturnType<typeof createAliyunAsr> | undefined
         const cleanup = () => {
           clearTimeout(timeout)
           signal.removeEventListener('abort', onAbort)
-          void asr?.close().catch(() => {})
+          void asr?.close().catch((error: unknown) => { ctx.logger.debug('[avenlo-voice] live ASR close cleanup skipped: %s', error) })
         }
-        const finishOk = () => {
-          if (settled) return
-          settled = true
-          cleanup()
-          resolve()
-        }
-        const finishError = (error: unknown) => {
-          if (settled) return
-          settled = true
-          cleanup()
-          reject(friendlyAsrError(error))
-        }
-        if (signal.aborted) {
-          onAbort()
-          return
-        }
+        const settleWith = (fn: () => void) => { if (settled) return; settled = true; cleanup(); fn() }
+        const finishError = (error: unknown) => { settleWith(() => { reject(formatAsrError(error, false)) }) }
+        if (signal.aborted) { onAbort(); return }
         signal.addEventListener('abort', onAbort, { once: true })
         try {
           asr = createAliyunAsr({
@@ -1070,20 +800,13 @@ export function apply(ctx: Context, config: Config = {}): void {
                   asr.appendPcm(pcm16.subarray(offset, Math.min(offset + SINGLE_UTTERANCE_CHUNK_BYTES, pcm16.length)))
                 }
                 asr.finish()
-              } catch (sendError) {
-                finishError(sendError instanceof Error ? sendError : new Error(String(sendError)))
-              }
+              } catch (sendError) { finishError(sendError instanceof Error ? sendError : new Error(String(sendError))) }
             },
-            onFinal: (text) => {
-              const trimmed = text.trim()
-              if (trimmed.length > 0) segments.push(trimmed)
-            },
-            onFinished: () => { finishOk() },
-            onError: (error) => { finishError(error) },
+            onFinal: (text) => { const trimmed = text.trim(); if (trimmed.length > 0) segments.push(trimmed) },
+            onFinished: () => { settleWith(resolve) },
+            onError: finishError,
           })
-        } catch (initError) {
-          finishError(initError instanceof Error ? initError : new Error(String(initError)))
-        }
+        } catch (initError) { finishError(initError instanceof Error ? initError : new Error(String(initError))) }
       })
       return segments.join(' ').trim()
     },
@@ -1099,18 +822,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (silent) abortActiveReminders()
     registry.handleSilentChanged(silent)
   }, { global: true })
-  ctx.on('avenlo/memory-changed', () => {
-    void registry.refreshMemoryInstructions()
-  }, { global: true })
-  ctx.on('avenlo/memory-updated', () => {
-    void registry.refreshMemoryInstructions()
-  }, { global: true })
-  ctx.on('avenlo/companion-updated', () => {
-    void registry.refreshMemoryInstructions()
-  }, { global: true })
-  ctx.on('avenlo/companion-life-generated', () => {
-    void registry.refreshMemoryInstructions()
-  }, { global: true })
+  const onRefreshMemory = (): void => { void registry.refreshMemoryInstructions() }
+  for (const eventName of [
+    'avenlo/memory-changed',
+    'avenlo/memory-updated',
+    'avenlo/companion-updated',
+    'avenlo/companion-life-generated',
+  ] as const) {
+    ctx.on(eventName, onRefreshMemory, { global: true })
+  }
   ctx.on('session/disposed', (session) => {
     registry.clearVerifiedAsrForSession(session.id)
   }, { global: true })
@@ -1127,6 +847,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   registerLiveVoiceRoutes(ctx, registry, {
     clearBroadcastCache: () => { broadcastCacheInstance?.clear() },
   })
+  registerAsrStreamRoute(ctx)
   ctx.effect(() => ctx.commands.register({
     name: 'live',
     description: LIVE_COMMAND_DESCRIPTION,

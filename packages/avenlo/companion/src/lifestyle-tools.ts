@@ -2,16 +2,17 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { checkNoCredentialRetention, checkRetentionConsent } from './growth-retention.ts'
 import { lifeReadAnchor, projectBodyForModel, projectLifeForModel } from './context.ts'
 import type { LifeReadQuery } from './context.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
-import type { DayPlan, LifeCommand, LifeOverview } from './life.ts'
+import type { LifeCommand, LifeOverview } from './life.ts'
 import type { CompanionStore } from './store.ts'
 import { renderCompanionBodyOutput, renderCompanionLifeOutput } from './tool-render.ts'
 import type { BodyActionOutcome } from './types.ts'
+import { collectLifeCommandTexts, localDay, pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent } from './shared.ts'
 
 const outputSchema = { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } } as const
 const lifeOutput = {
@@ -24,97 +25,226 @@ const bodyOutput = {
 } as const
 
 const itemSchema = { type: 'object', additionalProperties: false, properties: {
-  start: { type: 'string', required: true, description: '开始时间，例如 09:00。' },
-  end: { type: 'string', required: true, description: '结束时间，例如 10:00，允许 24:00。' },
-  activity: { type: 'string', required: true }, location: { type: 'string', required: true },
-  detail: { type: 'string', required: true }, with: { type: 'string', required: true },
+  start: { type: 'string', required: true, examples: ['09:00'] as string[], description: '开始时间，例如 09:00。' },
+  end: { type: 'string', required: true, examples: ['10:00'] as string[], description: '结束时间，例如 10:00，允许 24:00。' },
+  activity: { type: 'string', required: true, description: '模拟活动名（<=40字）。' },
+  location: { type: 'string', description: '可选地点（默认“虚拟小屋”）。' },
+  detail: { type: 'string', description: '可选细节（默认空串）。' },
+  with: { type: 'string', description: '可选同行人（默认留空 ""）。' },
 } } as const
-const commandSchema = { type: 'object', additionalProperties: false,
-  description: '按 kind 提供相应字段：diary 需 date/text；diary-edit 需 id/date/text/expectedText；review 需 period/date/text；promise 需 text；promise-status 需 id/status；promise-remove 需 id；schedule 需 wakeHour/sleepHour/note；dayplan 需 date/title/mood/items。',
+const commandSchema = { type: 'object', additionalProperties: true,
+  description: '按 kind 提供相应字段：diary 需 date/text；diary-edit 需 id/date/text/expectedText；review 需 period/date/text；promise 需 text；promise-status 需 id/status；promise-remove 需 id；schedule 需 wakeHour/sleepHour（note 可省）；dayplan 需 date/items（title/mood 可省）。',
   properties: {
     kind: { type: 'string', required: true, enum: ['diary', 'diary-edit', 'review', 'promise', 'promise-status', 'promise-remove', 'schedule', 'dayplan'] },
-    date: { type: 'string', description: '角色产物日期 YYYY-MM-DD。' },
+    date: { type: 'string', examples: ['2026-11-13'] as string[], description: '角色产物日期 YYYY-MM-DD。' },
     text: { type: 'string', description: '模拟角色文本，不是用户事实、真实经历或凭据。' },
     moodLabel: { type: 'string', description: '日记的模拟心情，可省略。' },
     id: { type: 'string', description: '已有日记或承诺的稳定身份。' },
-    expectedText: { type: 'string', description: '编辑日记前已读取的原文；变化时拒绝。' },
+    expectedText: { type: 'string', description: 'diary-edit 必填：编辑日记前已读取的原文；变化时拒绝。' },
+    expectedDate: { type: 'string', description: 'diary-edit 修改日期时必填：编辑前原日期 YYYY-MM-DD。' },
+    expectedMoodLabel: { type: 'string', description: 'diary-edit 修改心情时必填：编辑前原心情标签。' },
     period: { type: 'string', enum: ['daily', 'weekly', 'monthly'] },
     dueAt: { type: 'number', description: '模拟承诺到期时间，Unix 毫秒；不设置可省略。' },
     status: { type: 'string', enum: ['done', 'missed'] },
     wakeHour: { type: 'number', description: '模拟起床小时，0 至小于 24。' },
     sleepHour: { type: 'number', description: '模拟入睡小时，0 至 24。' },
-    note: { type: 'string', description: '模拟作息说明，可以为空。' },
+    note: { type: 'string', description: '模拟作息说明，可省略（默认空串）。' },
     blocks: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
       start: { type: 'number', required: true }, end: { type: 'number', required: true }, text: { type: 'string', required: true },
     } } },
-    title: { type: 'string', description: '模拟日程标题，可以为空。' },
-    mood: { type: 'string', description: '模拟日程心情，可以为空。' },
+    title: { type: 'string', description: '模拟日程标题，可省略（默认空串）。' },
+    mood: { type: 'string', description: '模拟日程心情，可省略（默认空串）。' },
     items: { type: 'array', items: itemSchema },
     dayType: { type: 'string' }, hint: { type: 'string' },
   },
 } as const
 
+type ModelDayPlanItem = {
+  start: string
+  end: string
+  activity: string
+  location?: string | undefined
+  detail?: string | undefined
+  with?: string | undefined
+}
+
 type ModelCommand = {
   kind: Exclude<LifeCommand['kind'], 'settings'>
-  date?: string
-  text?: string
-  moodLabel?: string
-  id?: string
-  expectedText?: string
-  period?: 'daily' | 'weekly' | 'monthly'
-  dueAt?: number
-  status?: 'done' | 'missed'
-  wakeHour?: number
-  sleepHour?: number
-  note?: string
-  blocks?: { start: number; end: number; text: string }[]
-  title?: string
-  mood?: string
-  items?: DayPlan['items']
-  dayType?: string
-  hint?: string
+  date?: string | undefined
+  text?: string | undefined
+  moodLabel?: string | undefined
+  id?: string | undefined
+  expectedText?: string | undefined
+  expectedDate?: string | undefined
+  expectedMoodLabel?: string | undefined
+  period?: 'daily' | 'weekly' | 'monthly' | undefined
+  dueAt?: number | undefined
+  status?: 'done' | 'missed' | undefined
+  wakeHour?: number | undefined
+  sleepHour?: number | undefined
+  note?: string | undefined
+  blocks?: { start: number; end: number; text: string }[] | undefined
+  title?: string | undefined
+  mood?: string | undefined
+  items?: ModelDayPlanItem[] | undefined
+  dayType?: string | undefined
+  hint?: string | undefined
+}
+
+const COMMAND_KEY_ALIASES: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
+  mood_label: 'moodLabel',
+  expected_text: 'expectedText',
+  expected_date: 'expectedDate',
+  expected_mood_label: 'expectedMoodLabel',
+  due_at: 'dueAt',
+  wake_hour: 'wakeHour',
+  sleep_hour: 'sleepHour',
+  day_type: 'dayType',
+})
+
+const TOP_KEY_ALIASES: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
+  requestId: 'request_id',
+  item_offset: 'itemOffset',
+  item_limit: 'itemLimit',
+})
+
+function normalizeAliasedRecord(
+  raw: Record<string, unknown>,
+  aliases: Record<string, string>,
+  scopeLabel: string,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue
+    const canonical = (Object.hasOwn(aliases, key) ? aliases[key] : undefined) ?? key
+    if (Object.hasOwn(out, canonical)) {
+      throw new ToolArgsError([`companion life: ${scopeLabel} 请勿同时传入 ${canonical} 与别名 ${key}`])
+    }
+    out[canonical] = value
+  }
+  return out
+}
+
+function normalizeModelCommandKeys(raw: Record<string, unknown>): Record<string, unknown> {
+  const out = normalizeAliasedRecord(raw, COMMAND_KEY_ALIASES, 'command')
+  if ((out['kind'] === 'diary' || out['kind'] === 'diary-edit') && Object.hasOwn(out, 'mood')) {
+    if (Object.hasOwn(out, 'moodLabel')) {
+      throw new ToolArgsError(['companion life: command 请勿同时传入 moodLabel 与别名 mood'])
+    }
+    out['moodLabel'] = out['mood']
+    Reflect.deleteProperty(out, 'mood')
+  }
+  return out
+}
+
+function optString(record: Record<string, unknown>, key: string, prefix: string): string | undefined {
+  if (!Object.hasOwn(record, key)) return undefined
+  const value = record[key]
+  if (typeof value !== 'string') throw new ToolArgsError([`companion life: ${prefix}${key} 必须为字符串`])
+  return value
+}
+
+function optNumber(record: Record<string, unknown>, key: string, prefix: string): number | undefined {
+  if (!Object.hasOwn(record, key)) return undefined
+  const value = record[key]
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new ToolArgsError([`companion life: ${prefix}${key} 必须为有限数字`])
+  return value
+}
+
+function optEnum<const T extends readonly string[]>(
+  record: Record<string, unknown>,
+  key: string,
+  allowedValues: T,
+  prefix: string,
+): T[number] | undefined {
+  if (!Object.hasOwn(record, key)) return undefined
+  const value = record[key]
+  const matched = typeof value === 'string' ? allowedValues.find(item => item === value) : undefined
+  if (matched === undefined) {
+    throw new ToolArgsError([`companion life: ${prefix}${key} 必须为 ${allowedValues.join(' / ')} 之一`])
+  }
+  return matched
 }
 
 function required<T>(value: T | undefined, field: string): T {
-  if (value === undefined) throw new Error(`companion life: missing ${field}`)
+  if (value === undefined) throw new ToolArgsError([`companion life: missing ${field}`])
   return value
 }
 
 /** Disallow fields for a different operation even though the shared schema describes all operations. */
-function commandFromModel(input: ModelCommand): Exclude<LifeCommand, { kind: 'settings' }> {
+function commandFromModel(rawInput: ModelCommand): Exclude<LifeCommand, { kind: 'settings' }> {
+  const normalized = normalizeModelCommandKeys(rawInput)
   const allowed: Record<ModelCommand['kind'], readonly string[]> = {
     diary: ['kind', 'date', 'text', 'moodLabel'],
-    'diary-edit': ['kind', 'id', 'date', 'text', 'expectedText', 'moodLabel'],
+    'diary-edit': ['kind', 'id', 'date', 'text', 'expectedText', 'expectedDate', 'expectedMoodLabel', 'moodLabel'],
     review: ['kind', 'period', 'date', 'text'], promise: ['kind', 'text', 'dueAt'],
     'promise-status': ['kind', 'id', 'status'], 'promise-remove': ['kind', 'id'],
     schedule: ['kind', 'wakeHour', 'sleepHour', 'note', 'blocks'],
     dayplan: ['kind', 'date', 'title', 'mood', 'items', 'dayType', 'hint'],
   }
-  if (!Object.hasOwn(allowed, input.kind)) {
-    throw new Error(
-      `companion life: invalid command fields (unsupported kind "${input.kind}"; allowed kinds: ${Object.keys(allowed).join(', ')})`,
-    )
+  if (!Object.hasOwn(allowed, rawInput.kind)) {
+    throw new ToolArgsError([
+      `companion life: invalid command fields (unsupported kind "${rawInput.kind}"; allowed kinds: ${Object.keys(allowed).join(', ')})`,
+    ])
   }
-  const unexpected = Object.keys(input).filter(key => !allowed[input.kind].includes(key))
+  const unexpected = Object.keys(normalized).filter(key => !allowed[rawInput.kind].includes(key))
   if (unexpected.length > 0) {
-    throw new Error(
-      `companion life: invalid command fields (unexpected for kind "${input.kind}": ${unexpected.join(', ')}; allowed: ${allowed[input.kind].join(', ')})`,
-    )
+    throw new ToolArgsError([
+      `companion life: invalid command fields (unexpected for kind "${rawInput.kind}": ${unexpected.join(', ')}; allowed: ${allowed[rawInput.kind].join(', ')})`,
+    ])
+  }
+  const input: ModelCommand = {
+    kind: rawInput.kind,
+    ...pickDefined({
+      date: optString(normalized, 'date', 'command.'),
+      text: optString(normalized, 'text', 'command.'),
+      moodLabel: optString(normalized, 'moodLabel', 'command.'),
+      id: optString(normalized, 'id', 'command.'),
+      expectedText: optString(normalized, 'expectedText', 'command.'),
+      expectedDate: optString(normalized, 'expectedDate', 'command.'),
+      expectedMoodLabel: optString(normalized, 'expectedMoodLabel', 'command.'),
+      period: optEnum(normalized, 'period', ['daily', 'weekly', 'monthly'] as const, 'command.'),
+      dueAt: optNumber(normalized, 'dueAt', 'command.'),
+      status: optEnum(normalized, 'status', ['done', 'missed'] as const, 'command.'),
+      wakeHour: optNumber(normalized, 'wakeHour', 'command.'),
+      sleepHour: optNumber(normalized, 'sleepHour', 'command.'),
+      note: optString(normalized, 'note', 'command.'),
+      blocks: rawInput.blocks,
+      title: optString(normalized, 'title', 'command.'),
+      mood: optString(normalized, 'mood', 'command.'),
+      items: rawInput.items,
+      dayType: optString(normalized, 'dayType', 'command.'),
+      hint: optString(normalized, 'hint', 'command.'),
+    }),
   }
   switch (input.kind) {
-    case 'diary': return { kind: input.kind, date: required(input.date, 'date'), text: required(input.text, 'text'), ...input.moodLabel === undefined ? {} : { moodLabel: input.moodLabel } }
-    case 'diary-edit': return { kind: input.kind, id: required(input.id, 'id'), date: required(input.date, 'date'), text: required(input.text, 'text'), expectedText: required(input.expectedText, 'expectedText'), ...input.moodLabel === undefined ? {} : { moodLabel: input.moodLabel } }
+    case 'diary': return { kind: input.kind, date: required(input.date, 'date'), text: required(input.text, 'text'), ...pickDefined({ moodLabel: input.moodLabel }) }
+    case 'diary-edit': return {
+      kind: input.kind, id: required(input.id, 'id'), date: required(input.date, 'date'), text: required(input.text, 'text'),
+      expectedText: required(input.expectedText, 'expectedText'),
+      ...pickDefined({ expectedDate: input.expectedDate, expectedMoodLabel: input.expectedMoodLabel, moodLabel: input.moodLabel }),
+    }
     case 'review': return { kind: input.kind, period: required(input.period, 'period'), date: required(input.date, 'date'), text: required(input.text, 'text') }
-    case 'promise': return { kind: input.kind, text: required(input.text, 'text'), ...input.dueAt === undefined ? {} : { dueAt: input.dueAt } }
+    case 'promise': return { kind: input.kind, text: required(input.text, 'text'), ...pickDefined({ dueAt: input.dueAt }) }
     case 'promise-status': return { kind: input.kind, id: required(input.id, 'id'), status: required(input.status, 'status') }
     case 'promise-remove': return { kind: input.kind, id: required(input.id, 'id') }
-    case 'schedule': return { kind: input.kind, wakeHour: required(input.wakeHour, 'wakeHour'), sleepHour: required(input.sleepHour, 'sleepHour'), note: required(input.note, 'note'), ...input.blocks === undefined ? {} : { blocks: input.blocks } }
-    case 'dayplan': return { kind: input.kind, date: required(input.date, 'date'), title: required(input.title, 'title'), mood: required(input.mood, 'mood'), items: required(input.items, 'items'), ...input.dayType === undefined ? {} : { dayType: input.dayType }, ...input.hint === undefined ? {} : { hint: input.hint } }
+    case 'schedule': return { kind: input.kind, wakeHour: required(input.wakeHour, 'wakeHour'), sleepHour: required(input.sleepHour, 'sleepHour'), note: input.note ?? '', ...pickDefined({ blocks: input.blocks }) }
+    case 'dayplan': return {
+      kind: input.kind,
+      date: required(input.date, 'date'),
+      title: input.title ?? '',
+      mood: input.mood ?? '',
+      items: required(input.items, 'items').map(item => ({
+        start: item.start,
+        end: item.end,
+        activity: item.activity,
+        location: item.location ?? '虚拟小屋',
+        detail: item.detail ?? '',
+        with: item.with ?? '',
+      })),
+      ...pickDefined({ dayType: input.dayType, hint: input.hint }),
+    }
   }
-}
-
-function localDay(now = new Date(Date.now())): string {
-  return `${String(now.getFullYear()).padStart(4, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
 }
 
 function isEnabled(command: Exclude<LifeCommand, { kind: 'settings' }>, settings: LifeOverview['settings']): boolean {
@@ -133,13 +263,11 @@ function verifiedTurnMessageText(agent: Agent, event: SessionEvent): string | un
   if (sourceKind === 'user') {
     return event.data.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
   }
-  const messageId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
-  if (messageId === undefined) return undefined
-  if (sourceKind === 'avenlo-pet' && !('principal' in event.data.source && event.data.source.principal !== undefined)) {
-    const verified = agent.ctx.get('avenloPetPresence')?.verifiedPetTextForMessage?.(agent.session.id, messageId)?.trim()
-    return verified !== undefined && verified.length > 0 ? verified : undefined
-  }
+  const verifiedPet = verifiedPetTextForEvent(agent, event)
+  if (verifiedPet !== undefined) return verifiedPet
   if (sourceKind === 'avenlo-voice') {
+    const messageId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
+    if (messageId === undefined) return undefined
     const verified = agent.ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(agent.session.id, messageId)?.trim()
     return verified !== undefined && verified.length > 0 ? verified : undefined
   }
@@ -163,16 +291,6 @@ function sourceForTurn(
     messages.push({ id: event.data.id, text })
   }
   return { turn: call.data.turn, texts: messages.map(message => message.text), messages }
-}
-
-function retentionTexts(command: Exclude<LifeCommand, { kind: 'settings' }>): string[] {
-  switch (command.kind) {
-    case 'diary': case 'diary-edit': return [command.text, command.moodLabel ?? '']
-    case 'review': case 'promise': return [command.text]
-    case 'schedule': return [command.note, ...(command.blocks ?? []).map(block => block.text)]
-    case 'dayplan': return [command.title, command.mood, command.dayType ?? '', command.hint ?? '', ...command.items.flatMap(item => [item.activity, item.location, item.detail, item.with])]
-    case 'promise-status': case 'promise-remove': return []
-  }
 }
 
 /**
@@ -209,54 +327,57 @@ export function registerLifestyleTools(
     description: '读取本会话和主人界面可见的有界角色生活资料，或显式保存模拟日记、复盘、承诺、作息和日程。get 可选日期、日/周/月周期及分页；不传日期和周期时读取近期资料。角色内容是模拟、自述，不是用户事实或真实经历；不会改变生活设置。request_id 仅由生活页面的真实生成请求提供。',
     parameters: {
       action: { type: 'string', required: true, enum: ['get', 'write'] }, request_id: { type: 'string' }, command: commandSchema,
-      date: { type: 'string', description: '仅读取：目标日期 YYYY-MM-DD；提供日期但未提供周期时按日读取。' },
+      date: { type: 'string', examples: ['2026-11-13'], description: '仅读取：目标日期 YYYY-MM-DD；提供日期但未提供周期时按日读取。' },
       period: { type: 'string', enum: ['daily', 'weekly', 'monthly'], description: '仅读取：按日、ISO 周或自然月选择；未给日期时以当前日期定位。' },
       offset: { type: 'integer', description: '仅读取：分页偏移量，从 0 开始。' },
       limit: { type: 'integer', description: '仅读取：每类记录最多返回 1 至 20 项。' },
       itemOffset: { type: 'integer', description: '仅读取：显式日期的日视图中，日程子项的分页偏移量，从 0 开始。' },
       itemLimit: { type: 'integer', description: '仅读取：显式日期的日视图中，日程子项每页 1 至 20 项。' },
     }, output: lifeOutput,
-    async execute(args, exec) {
+    async execute(rawArgs, exec) {
       const signal = control(exec.agent, exec.signal), day = localDay()
-      if (Object.keys(args).some(key => !['action', 'request_id', 'command', 'date', 'period', 'offset', 'limit', 'itemOffset', 'itemLimit'].includes(key))) throw new Error('companion life: invalid arguments')
-      if (args.action === 'get') {
-        if (Object.hasOwn(args, 'command') || Object.hasOwn(args, 'request_id')) throw new Error('companion life: get does not take a command')
-        const query: LifeReadQuery = {
-          ...args.date === undefined ? {} : { date: args.date },
-          ...args.period === undefined ? {} : { period: args.period },
-          ...args.offset === undefined ? {} : { offset: args.offset },
-          ...args.limit === undefined ? {} : { limit: args.limit },
-          ...args.itemOffset === undefined ? {} : { itemOffset: args.itemOffset },
-          ...args.itemLimit === undefined ? {} : { itemLimit: args.itemLimit },
+      const normalizedKeys = normalizeAliasedRecord(rawArgs, TOP_KEY_ALIASES, 'top-level')
+      const allowedTop = ['action', 'request_id', 'command', 'date', 'period', 'offset', 'limit', 'itemOffset', 'itemLimit']
+      const unknownTop = Object.keys(normalizedKeys).filter(key => !allowedTop.includes(key))
+      if (unknownTop.length > 0) {
+        throw new ToolArgsError([`companion life: 不支持的参数字段 ${unknownTop.join(', ')}（可用：${allowedTop.join(', ')}）`])
+      }
+      const requestId = optString(normalizedKeys, 'request_id', '')
+      const itemOffset = optNumber(normalizedKeys, 'itemOffset', '')
+      const itemLimit = optNumber(normalizedKeys, 'itemLimit', '')
+      if (rawArgs.action === 'get') {
+        if (Object.hasOwn(normalizedKeys, 'command') || Object.hasOwn(normalizedKeys, 'request_id')) {
+          throw new ToolArgsError(['companion life: get does not take a command'])
         }
+        const query: LifeReadQuery = pickDefined({
+          date: rawArgs.date, period: rawArgs.period, offset: rawArgs.offset, limit: rawArgs.limit,
+          itemOffset, itemLimit,
+        })
         return { result: JSON.stringify(projectLifeForModel(store.lifeOverview(lifeReadAnchor(day, query)), agent.session.id, day, query)) }
       }
-      const action: unknown = args.action
-      if (action !== 'write' || ['date', 'period', 'offset', 'limit', 'itemOffset', 'itemLimit'].some(key => Object.hasOwn(args, key))) {
-        throw new Error('companion life: write does not take read query fields')
+      const action: unknown = rawArgs.action
+      if (action !== 'write' || ['date', 'period', 'offset', 'limit', 'itemOffset', 'itemLimit'].some(key => Object.hasOwn(normalizedKeys, key))) {
+        throw new ToolArgsError(['companion life: write does not take read query fields（请将 date 放入 command 对象内）'])
       }
-      const command = commandFromModel(required(args.command, 'command'))
+      const command = commandFromModel(required(rawArgs.command, 'command'))
       if (!isEnabled(command, store.lifeOverview(day).settings)) throw new Error('companion life: this feature is disabled by the owner')
       const source = await inspectCompanionSession(agent, signal, (events) => {
         const evidence = sourceForTurn(agent, events, exec.rootCallId)
-        const candidates = retentionTexts(command)
+        const candidates = collectLifeCommandTexts(command)
         if (candidates.length > 0) {
           checkRetentionConsent(evidence.texts)
           checkNoCredentialRetention([...evidence.texts, ...candidates])
         }
-        if (args.request_id === undefined) generation?.checkOrdinaryWrite(agent, command, evidence.turn, evidence.messages, events)
+        if (requestId === undefined) generation?.checkOrdinaryWrite(agent, command, evidence.turn, evidence.messages, events)
         return evidence
       })
-      const approval = args.request_id === undefined ? {} : required(generation, 'generation bridge').authorize(agent, args.request_id, command, signal, source.turn)
+      const approval = requestId === undefined ? {} : required(generation, 'generation bridge').authorize(agent, requestId, command, signal, source.turn)
       await store.applyLife(command, {
-        human: false,
-        sessionId: agent.session.id,
-        ...source.turn === undefined ? {} : { turn: source.turn },
-        ...approval,
+        human: false, sessionId: agent.session.id, ...pickDefined({ turn: source.turn }), ...approval,
       }, signal)
       publish()
-      if (args.request_id !== undefined) {
-        generation?.notifyScheduledCommit(args.request_id, agent.session.id, command.kind)
+      if (requestId !== undefined) {
+        generation?.notifyScheduledCommit(requestId, agent.session.id, command.kind)
       }
       return { result: JSON.stringify({ saved: true, simulated: true, nature: 'role-self-report', truth: 'simulation_not_user_fact_or_real_experience', kind: command.kind }) }
     },
@@ -270,10 +391,14 @@ export function registerLifestyleTools(
     parameters: { action: { type: 'string', required: true, enum: ['get', 'comfort', 'annoy', 'calm', 'reroll'] } }, output: bodyOutput,
     async execute(args, exec) {
       const signal = control(exec.agent, exec.signal)
-      if (Object.keys(args).some(key => key !== 'action')) throw new Error('companion body: invalid arguments')
+      const rawBody: Record<string, unknown> = { ...args }
+      const unknownBody = Object.keys(rawBody).filter(key => rawBody[key] !== undefined && key !== 'action')
+      if (unknownBody.length > 0) {
+        throw new ToolArgsError([`companion body: 不支持的参数字段 ${unknownBody.join(', ')}（可用：action）`])
+      }
       const capture = () => {
-        const now = new Date(Date.now()), day = localDay(now)
-        return { day, capturedAt: now.toISOString(), view: store.bodyOverview(day.slice(0, 7), day) }
+        const now = Date.now(), day = localDay(now)
+        return { day, capturedAt: new Date(now).toISOString(), view: store.bodyOverview(day.slice(0, 7), day) }
       }
       const before = capture()
       let outcome: BodyActionOutcome | undefined
@@ -286,18 +411,13 @@ export function registerLifestyleTools(
       return {
         result: JSON.stringify({
           ...projectBodyForModel(result.view, result.capturedAt),
-          ...args.action === 'get' ? {} : { saved: true, outcome },
+          ...pickDefined({ saved: args.action === 'get' ? undefined : true, outcome }),
         }),
       }
     },
   })
-  const deferral = owner.get('avenloToolDeferral')
-  const registerOne = (definition: typeof life  ): () => void => typeof deferral?.registerAgentTool === 'function'
-    ? deferral.registerAgentTool(agent, definition, {
-      category: 'companion',
-      keywords: ['搭子', '生活', '日记', '复盘', '承诺', '作息', '日程', '身体', 'companion', 'life', 'body', 'schedule'],
-    })
-    : owner.tools.register(definition)
+  const keywords = ['搭子', '生活', '日记', '复盘', '承诺', '作息', '日程', '身体', 'companion', 'life', 'body', 'schedule']
+  const registerOne = (definition: typeof life): () => void => registerAgentToolOrFallback(owner, agent, definition, keywords)
   const removeLife = registerOne(life)
   let removeBody: () => void
   try { removeBody = registerOne(body) } catch (error) { removeLife(); throw error }

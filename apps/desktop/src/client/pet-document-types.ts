@@ -6,6 +6,7 @@ import type { PetActionMeta, PetCompanionState } from '@deepseek-ai/dsh-avenlo-p
 import type {
   PetChatAffectMood,
   PetDesktopAppearance,
+  PetDesktopBounds,
   PetDesktopCommand,
   PetDesktopDisplay,
   PetGestureKind,
@@ -17,6 +18,7 @@ import type { PetDropMode } from './pet-drop-files.ts'
 import type { PetCoDrivePhase } from './pet-behavior-brain.ts'
 import type { Behavior, Motion } from './pet-motion-runner.ts'
 import type { ScorePopupMount } from './pet-motion/index.ts'
+import { indexAtPoint, nearestIndex, type Rect } from './pet-motion/index.ts'
 import type { PetTodoPanel } from './pet-todo.ts'
 
 /** R2 高风险操作确认卡片载荷（仅驻留内存，不落盘）。 */
@@ -49,6 +51,11 @@ export type DesktopPetHudMessage =
     readonly type: 'r2-confirm'
     readonly generation: number
     readonly payload: PetR2ConfirmPayload | null
+  }
+  | {
+    readonly type: 'viewport'
+    readonly generation: number
+    readonly viewport: PetDesktopBounds
   }
 
 /** 文档内的媒体超时与可替换播放器；不改变 Host 或原生桥接口。 */
@@ -439,43 +446,118 @@ export function hasControlCharacter(value: string): boolean {
   return false
 }
 
-/**
- * 创建线性描边风格的 24x24 工具按钮图标 SVG。
- * @param doc - 所属 DOM 文档。
- * @param path - SVG path `d` 数据。
- * @returns 构建完成的 SVG 元素。
- */
-export function createIconSvg(doc: Document, path: string): SVGSVGElement {
-  const namespace = 'http://www.w3.org/2000/svg'
-  const svg = doc.createElementNS(namespace, 'svg')
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+type DefinedResult<T extends Record<string, unknown>> = {
+  [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined>
+} & {
+  [K in keyof T as undefined extends T[K] ? never : K]: T[K]
+}
+
+export const pickDefined = <T extends Record<string, unknown>>(obj: T): DefinedResult<T> =>
+  Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as DefinedResult<T>
+
+export const clamp = (value: number, low: number, high: number): number => (
+  Math.max(low, Math.min(value, Math.max(low, high)))
+)
+
+export const round4 = (value: number): number => Math.round(value * 10_000) / 10_000
+
+export const prefersReducedMotion = (view: Pick<Window, 'matchMedia'>): boolean => (
+  typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches
+)
+
+export const pickWorkArea = (areas: Rect[], x: number, y: number): Rect | undefined => {
+  if (areas.length === 0) return undefined
+  const idx = indexAtPoint(areas, x, y)
+  return areas[idx >= 0 ? idx : nearestIndex(areas, x, y)]
+}
+
+export const stopProp = (event: Event): void => { event.stopPropagation() }
+
+export function el<K extends keyof HTMLElementTagNameMap>(
+  doc: Document,
+  tag: K,
+  opts?: {
+    className?: string
+    text?: string
+    title?: string
+    hidden?: boolean
+    attrs?: Readonly<Record<string, string>>
+    dataset?: Readonly<Record<string, string>>
+    children?: ReadonlyArray<Node | string>
+  },
+): HTMLElementTagNameMap[K] {
+  const node = doc.createElement(tag)
+  if (opts?.className !== undefined) node.className = opts.className
+  if (opts?.text !== undefined) node.textContent = opts.text
+  if (opts?.title !== undefined) node.title = opts.title
+  if (opts?.hidden !== undefined) node.hidden = opts.hidden
+  if (opts?.attrs !== undefined) for (const [k, v] of Object.entries(opts.attrs)) node.setAttribute(k, v)
+  if (opts?.dataset !== undefined) for (const [k, v] of Object.entries(opts.dataset)) node.dataset[k] = v
+  if (opts?.children !== undefined) node.append(...opts.children)
+  return node
+}
+
+export function setShapeFacing(shape: { facing: 'left' | 'right'; element: HTMLElement }, facing: 'left' | 'right'): void {
+  if (shape.facing === facing) return
+  shape.facing = facing
+  shape.element.style.transform = facing === 'right' ? 'scaleX(-1)' : ''
+}
+
+export function clearShapeSpeechVisuals(shape: { element: HTMLElement }): void {
+  delete shape.element.dataset.speaking
+  delete shape.element.dataset.speakingFallback
+  shape.element.style.removeProperty('--pet-output-level')
+}
+
+export function applyPetGazeFocus(
+  host: {
+    readonly livingRig: { setCursorTarget(nx: number, ny: number): void }
+    readonly layoutCtrl: { getAnchorMetrics(): PetAnchorMetrics }
+    readonly stageFx: {
+      setGazeHighlight(input: {
+        anchorCenterX: number
+        anchorCenterY: number
+        anchorWidth: number
+        anchorHeight: number
+        nx: number
+        ny: number
+      } | null): void
+    }
+  },
+  nx: number,
+  ny: number,
+): void {
+  host.livingRig.setCursorTarget(nx, ny)
+  const metrics = host.layoutCtrl.getAnchorMetrics()
+  host.stageFx.setGazeHighlight({
+    anchorCenterX: metrics.centerX, anchorCenterY: metrics.centerY,
+    anchorWidth: metrics.width, anchorHeight: metrics.height, nx, ny,
+  })
+}
+
+function makeSvgIcon(doc: Document, pathData: string, attrs: Readonly<Record<string, string>>): SVGSVGElement {
+  const svg = doc.createElementNS(SVG_NS, 'svg')
   svg.setAttribute('viewBox', '0 0 24 24')
   svg.setAttribute('aria-hidden', 'true')
-  const element = doc.createElementNS(namespace, 'path')
-  element.setAttribute('d', path)
-  element.setAttribute('fill', 'none')
-  element.setAttribute('stroke', 'currentColor')
-  element.setAttribute('stroke-width', '1.9')
-  element.setAttribute('stroke-linecap', 'round')
-  element.setAttribute('stroke-linejoin', 'round')
-  svg.append(element)
+  const path = doc.createElementNS(SVG_NS, 'path')
+  path.setAttribute('d', pathData)
+  for (const [k, v] of Object.entries(attrs)) path.setAttribute(k, v)
+  svg.append(path)
   return svg
 }
 
-/**
- * 创建实心填充风格的 24x24 抚摸粒子图标 SVG。
- * @param doc - 所属 DOM 文档。
- * @param pathData - SVG path `d` 数据。
- * @returns 构建完成的 SVG 元素。
- */
+/** 创建线性描边风格的 24x24 工具按钮图标 SVG。 */
+export function createIconSvg(doc: Document, path: string): SVGSVGElement {
+  return makeSvgIcon(doc, path, {
+    fill: 'none', stroke: 'currentColor', 'stroke-width': '1.9', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  })
+}
+
+/** 创建实心填充风格的 24x24 抚摸粒子图标 SVG。 */
 export function createPulseSvg(doc: Document, pathData: string): SVGSVGElement {
-  const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  svg.setAttribute('viewBox', '0 0 24 24')
-  svg.setAttribute('aria-hidden', 'true')
-  const path = doc.createElementNS('http://www.w3.org/2000/svg', 'path')
-  path.setAttribute('fill', 'currentColor')
-  path.setAttribute('d', pathData)
-  svg.append(path)
-  return svg
+  return makeSvgIcon(doc, pathData, { fill: 'currentColor' })
 }
 
 /**
@@ -601,4 +683,82 @@ export function resolveWalkClip(shape: Shape, requestedClip?: string): PetAction
     ?? available.find(action => action.role === 'action')
     ?? available.find(action => action.pool === 'idle')
     ?? available[0]
+}
+
+/**
+ * Report unexpected client-side fallback errors while letting expected DOM, WebAudio,
+ * WAAPI, and pointer-capture environment limits degrade silently.
+ */
+export function reportPetClientFallback(scope: string, error: unknown): void {
+  if (error instanceof DOMException || error instanceof TypeError) return
+  if (error instanceof Error && /AudioContext|WebAudio|Notification|pointer|selection|animate/iu.test(error.message)) return
+  console.warn(`pet-client: unexpected ${scope} fallback`, error instanceof Error ? error.name : typeof error)
+}
+
+/**
+ * Execute an optional DOM/WebAudio/WAAPI cleanup or best-effort UI call without breaking
+ * caller flow when synthetic or restricted renderer environments reject it.
+ */
+export function runPetClientBestEffort(scope: string, action: () => void): void {
+  try {
+    action()
+  } catch (error: unknown) {
+    reportPetClientFallback(scope, error)
+  }
+}
+
+/**
+ * 创建瞬态窗口移动 IPC 合并调度器，防止主进程未确认时堆积未完成 `api.move` 队列；
+ * 仅在确有瞬态调用在途时保留最新坐标，非瞬态提交或重置立即递增单调世代使在途瞬态失效。
+ * @param options - 发送判定、移动 IPC 调用与失败回调。
+ * @returns 合并后的 `move` 与世代重置 `reset` 控制句柄。
+ */
+export function createCoalescedPetMoveDispatcher(options: {
+  readonly canSend: (generation: number) => boolean
+  readonly sendMove: (generation: number, bounds: PetDesktopBounds, transient?: boolean) => Promise<void>
+  readonly onError: (generation: number) => void
+}): {
+  readonly move: (generation: number, bounds: PetDesktopBounds, transient?: boolean) => void
+  readonly reset: () => void
+} {
+  let epoch = 0
+  let inFlightTransient = false
+  let pendingTransient: { generation: number; bounds: PetDesktopBounds } | undefined
+  const supersede = (): void => {
+    epoch += 1
+    inFlightTransient = false
+    pendingTransient = undefined
+  }
+  const dispatch = (generation: number, bounds: PetDesktopBounds, transient: boolean): void => {
+    if (!options.canSend(generation)) return
+    if (!transient) {
+      supersede()
+      const activeEpoch = epoch
+      void options.sendMove(generation, bounds).catch(() => {
+        if (activeEpoch === epoch) options.onError(generation)
+      })
+      return
+    }
+    if (inFlightTransient) {
+      pendingTransient = { generation, bounds }
+      return
+    }
+    const activeEpoch = epoch
+    inFlightTransient = true
+    void options.sendMove(generation, bounds, true).catch(() => {
+      if (activeEpoch === epoch) options.onError(generation)
+    }).finally(() => {
+      if (activeEpoch !== epoch) return
+      inFlightTransient = false
+      const queued = pendingTransient
+      pendingTransient = undefined
+      if (queued !== undefined && options.canSend(queued.generation)) {
+        dispatch(queued.generation, queued.bounds, true)
+      }
+    })
+  }
+  return {
+    move: (generation, bounds, transient = false) => { dispatch(generation, bounds, transient) },
+    reset: supersede,
+  }
 }

@@ -1,0 +1,325 @@
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  atomicSafeMoveFile,
+  isUncOrDevicePath,
+  validateExplicitWarehouseDir,
+} from '../src/file-organizer-security.ts'
+import { isRestrictedOrganizerPath, PetFileOrganizer } from '../src/file-organizer.ts'
+import {
+  buildFileOrganizePreview,
+  resolveOrganizeRequestArgs,
+  resolvePreviewWarehouseRoot,
+} from '../src/organizer-preview.ts'
+import { PetUiRemote } from '../src/remote.ts'
+import { PetStore } from '../src/store.ts'
+import { TodoStore } from '../src/todo-store.ts'
+
+async function makeLinkOrJunction(targetDir: string, linkPath: string): Promise<boolean> {
+  try {
+    await symlink(targetDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+    return true
+  } catch {
+    return false
+  }
+}
+
+describe('file-organizer security hardening, atomic non-overwriting moves, and @Remote error redaction', () => {
+  const cleanups: Array<() => Promise<void> | void> = []
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn()
+    }
+    vi.restoreAllMocks()
+  })
+
+  it('rejects UNC and Windows device paths across preview, execution, and warehouse overrides', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-org-unc-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const organizer = new PetFileOrganizer({
+      dbPath: join(root, 'organizer.sqlite'),
+      defaultWarehouseDir: join(root, 'warehouse'),
+      openInExplorer: () => {},
+    })
+    cleanups.push(() => { organizer.close() })
+
+    expect(isUncOrDevicePath('\\\\server\\share\\file.txt')).toBe(true)
+    expect(isUncOrDevicePath('//server/share/file.txt')).toBe(true)
+    expect(isUncOrDevicePath('\\\\?\\C:\\Windows\\System32\\drivers\\etc\\hosts')).toBe(true)
+    expect(isUncOrDevicePath('\\\\.\\pipe\\secret')).toBe(true)
+    expect(isUncOrDevicePath(join(root, 'safe.txt'))).toBe(false)
+
+    const uncPaths = [
+      '\\\\server\\share\\secret.txt',
+      '//server/share/secret.txt',
+      '\\\\?\\C:\\Users\\demo\\secret.txt',
+      '\\\\.\\C:\\Users\\demo\\secret.txt',
+    ]
+
+    const preview = await organizer.previewOrganizeFiles(uncPaths)
+    expect(preview).toHaveLength(uncPaths.length)
+    for (const item of preview) {
+      expect(item.action).toBe('skip')
+      if (item.action === 'skip') expect(item.reason).toBe('invalid-path')
+    }
+
+    const r1 = await buildFileOrganizePreview(uncPaths, {
+      warehouseDir: join(root, 'warehouse'),
+      pure: true,
+    })
+    expect(r1.items).toEqual([])
+    expect(r1.skippedItems).toHaveLength(uncPaths.length)
+
+    expect(() => organizer.resolveWarehouseRoot('\\\\server\\share\\warehouse')).toThrow(/warehouseDir|UNC/iu)
+    expect(() => organizer.resolveWarehouseRoot('\\\\?\\C:\\temp\\warehouse')).toThrow(/warehouseDir|UNC/iu)
+    expect(() => resolvePreviewWarehouseRoot('\\\\server\\share\\warehouse')).toThrow(/warehouseDir|UNC/iu)
+    await expect(
+      organizer.organizeFiles([], { warehouseDir: '\\\\server\\share\\warehouse' }),
+    ).rejects.toThrow(/warehouseDir|UNC/iu)
+  })
+
+  it('blocks directory-level symlinks and Windows junctions pointing to sensitive credential directories in preview and organize', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-org-junction-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+
+    const fakeSensitiveDir = join(root, '.ssh')
+    const warehouseDir = join(root, 'warehouse')
+    const linkedSourceParent = join(root, 'linked-docs')
+    const linkedWarehouse = join(root, 'linked-warehouse')
+    const nestedUncreatedWarehouse = join(linkedWarehouse, 'uncreated-sub')
+    await mkdir(fakeSensitiveDir, { recursive: true })
+    const secretFile = join(fakeSensitiveDir, 'id_rsa_backup.txt')
+    await writeFile(secretFile, 'PRIVATE KEY MATERIAL', 'utf8')
+
+    const createdLink = await makeLinkOrJunction(fakeSensitiveDir, linkedSourceParent)
+    const createdWarehouseLink = await makeLinkOrJunction(fakeSensitiveDir, linkedWarehouse)
+    expect(createdLink).toBe(true)
+    expect(createdWarehouseLink).toBe(true)
+
+    const aliasedSecret = join(linkedSourceParent, 'id_rsa_backup.txt')
+    const organizer = new PetFileOrganizer({
+      dbPath: join(root, 'organizer.sqlite'),
+      defaultWarehouseDir: warehouseDir,
+      openInExplorer: () => {},
+    })
+    cleanups.push(() => { organizer.close() })
+
+    const preview = await organizer.previewOrganizeFiles([aliasedSecret])
+    expect(preview).toHaveLength(1)
+    expect(preview[0]).toMatchObject({ action: 'skip', reason: 'restricted' })
+
+    const organized = await organizer.organizeFiles([aliasedSecret])
+    expect(organized.ok).toBe(false)
+    expect(organized.entries).toEqual([])
+    expect(organized.failed).toHaveLength(1)
+    expect(existsSync(secretFile)).toBe(true)
+
+    // Custom warehouseDir pointing through a junction/symlink into `.ssh` (even with uncreated subdirs) MUST reject
+    await expect(
+      buildFileOrganizePreview([join(root, 'normal.txt')], { warehouseDir: nestedUncreatedWarehouse }),
+    ).rejects.toThrow(/restricted|sensitive/iu)
+    await expect(
+      organizer.organizeFiles([], { warehouseDir: nestedUncreatedWarehouse }),
+    ).rejects.toThrow(/restricted|sensitive/iu)
+  })
+
+  it('prevents overwrite under concurrent atomicSafeMoveFile calls to the same destination filename', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-org-race-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+
+    const destDir = join(root, 'dest')
+    const count = 6
+    const sources: string[] = []
+    for (let i = 0; i < count; i += 1) {
+      const srcDir = join(root, `src-${String(i)}`)
+      await mkdir(srcDir, { recursive: true })
+      const srcFile = join(srcDir, 'report.txt')
+      await writeFile(srcFile, `payload-${String(i)}`, 'utf8')
+      sources.push(srcFile)
+    }
+
+    const movedPaths = await Promise.all(
+      sources.map(srcPath => atomicSafeMoveFile(srcPath, destDir, 'report.txt')),
+    )
+
+    expect(new Set(movedPaths).size).toBe(count)
+    const contents = await Promise.all(movedPaths.map(path => readFile(path, 'utf8')))
+    expect(new Set(contents)).toEqual(new Set(Array.from({ length: count }, (_, i) => `payload-${String(i)}`)))
+    for (const srcPath of sources) {
+      expect(existsSync(srcPath)).toBe(false)
+    }
+  })
+
+  it('validates explicit invalid warehouseDir without silent fallback and redacts secret errors across @Remote organizer endpoints', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-org-remote-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+
+    const sourceDir = join(root, 'source')
+    const warehouseDir = join(root, 'warehouse')
+    await mkdir(sourceDir, { recursive: true })
+    const docPath = join(sourceDir, 'note.txt')
+    await writeFile(docPath, 'hello organizer', 'utf8')
+
+    const invalidRequest = JSON.parse('null') as Parameters<typeof resolveOrganizeRequestArgs>[0]
+    expect(() => resolveOrganizeRequestArgs(
+      invalidRequest,
+      () => brandString('avenlo-pet'),
+      () => ({ warehouseDir: '', organizeRules: { excludePatterns: [], extensionOverrides: {}, keywordOverrides: [] } }),
+    )).toThrow(/object/iu)
+
+    const numericWarehouseReq = JSON.parse(
+      JSON.stringify({ paths: [docPath], warehouseDir: 42 }),
+    ) as Parameters<typeof resolveOrganizeRequestArgs>[0]
+    expect(() => resolveOrganizeRequestArgs(
+      numericWarehouseReq,
+      () => brandString('avenlo-pet'),
+      () => ({ warehouseDir: '', organizeRules: { excludePatterns: [], extensionOverrides: {}, keywordOverrides: [] } }),
+    )).toThrow(/string/iu)
+
+    expect(() => resolveOrganizeRequestArgs(
+      { paths: [docPath], warehouseDir: 'relative/warehouse' },
+      () => brandString('avenlo-pet'),
+      () => ({ warehouseDir: '', organizeRules: { excludePatterns: [], extensionOverrides: {}, keywordOverrides: [] } }),
+    )).toThrow(/warehouseDir|UNC/iu)
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    const life = new AbortController()
+    const store = await PetStore.open(join(root, 'pet.json'))
+    const organizer = new PetFileOrganizer({
+      dbPath: join(root, 'organizer.sqlite'),
+      defaultWarehouseDir: warehouseDir,
+      openInExplorer: () => {},
+    })
+    cleanups.push(async () => {
+      organizer.close()
+      life.abort(new Error('disposed'))
+      await store.close()
+    })
+    new PetUiRemote(ctx, store, life.signal, new TodoStore(join(root, 'todos.json')), undefined, undefined, organizer)
+    const signal = new AbortController().signal
+    const invocation: RemoteInvocation = {
+      request: { namespace: 'avenloPet', method: 'organizeFiles', args: {} },
+      service: 'avenloPetUi',
+      peer: {
+        id: brandString<PeerId>('pet-sec-owner'),
+        ctx,
+        principal: { kind: 'owner' },
+        interactions: 'none',
+        signal,
+        dispose: async () => {},
+      },
+      signal,
+      uplink: <In>(): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+    }
+    const owner = ctx.extend({ invocation }).avenloPetUi
+
+    // Explicit restricted/UNC warehouseDir rejects instead of falling back to defaultWarehouseDir
+    await expect(
+      owner.previewOrganizePlan({ paths: [docPath], warehouseDir: '\\\\evil\\share\\dump' }, signal),
+    ).rejects.toThrow(/warehouseDir|UNC/iu)
+    await expect(
+      owner.organizeFiles({ paths: [docPath], warehouseDir: 'relative-dir' }, signal),
+    ).rejects.toThrow(/warehouseDir|UNC/iu)
+
+    // Unexpected errors containing credentials/tokens are scrubbed via sanitizeModelFailureReason
+    vi.spyOn(organizer, 'organizeFiles').mockRejectedValueOnce(new Error('Authorization: Bearer sk-secret1234567890'))
+    await expect(owner.organizeFiles({ paths: [docPath] }, signal)).rejects.toThrow(/凭据|鉴权/)
+    try {
+      vi.spyOn(organizer, 'organizeFiles').mockRejectedValueOnce(new Error('api_key=sk-leakvalue999'))
+      await owner.organizeFiles({ paths: [docPath] }, signal)
+    } catch (err) {
+      expect(err instanceof Error ? err.message : '').not.toContain('sk-leakvalue999')
+    }
+  })
+
+  it('rejects category destination subdirectories escaping warehouseDir via symlink or junction across preview, organize, and refile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-org-cat-escape-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+
+    const inboxDir = join(root, 'inbox')
+    const warehouseDir = join(root, 'warehouse')
+    const outsideDir = join(root, 'outside-escape')
+    await mkdir(inboxDir, { recursive: true })
+    await mkdir(warehouseDir, { recursive: true })
+    await mkdir(outsideDir, { recursive: true })
+
+    const escapeLink = join(warehouseDir, '文档')
+    const linked = await makeLinkOrJunction(outsideDir, escapeLink)
+    expect(linked).toBe(true)
+
+    const sourceFile = join(inboxDir, 'draft-spec.txt')
+    await writeFile(sourceFile, 'keep-inside-inbox', 'utf8')
+
+    const organizer = new PetFileOrganizer({
+      dbPath: join(root, 'organizer.sqlite'),
+      defaultWarehouseDir: warehouseDir,
+      openInExplorer: () => {},
+    })
+    cleanups.push(() => { organizer.close() })
+
+    const preview = await organizer.previewOrganizeFiles([sourceFile], { warehouseDir })
+    expect(preview).toHaveLength(1)
+    expect(preview[0]).toMatchObject({ action: 'skip', reason: 'restricted' })
+
+    const r1Plan = await buildFileOrganizePreview([sourceFile], { warehouseDir })
+    expect(r1Plan.items).toEqual([])
+    expect(r1Plan.skippedItems).toHaveLength(1)
+
+    const batch = await organizer.organizeFiles([sourceFile], { warehouseDir })
+    expect(batch.ok).toBe(false)
+    expect(batch.entries).toEqual([])
+    expect(batch.failed).toHaveLength(1)
+    expect(batch.failed[0]?.reason).toMatch(/outside warehouseDir|越界/iu)
+    expect(existsSync(sourceFile)).toBe(true)
+    expect(await readdir(outsideDir)).toEqual([])
+
+    // Also verify refileEntry rejects moving an already archived item into an escaped symlink category folder
+    const safeDoc = join(inboxDir, 'photo-ref.png')
+    await writeFile(safeDoc, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    const safeMove = await organizer.organizeFiles([safeDoc], { warehouseDir })
+    expect(safeMove.ok).toBe(true)
+    expect(safeMove.entries).toHaveLength(1)
+    const entryId = safeMove.entries[0]!.entryId
+    await expect(organizer.refileEntry(entryId, '文档', { warehouseDir })).rejects.toThrow(/outside warehouseDir/iu)
+    expect(await readdir(outsideDir)).toEqual([])
+  })
+
+  it('uses same-directory temp staging during EXDEV cross-volume fallback in atomicSafeMoveFile without leftover .tmp files', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-org-exdev-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+
+    const srcDir = join(root, 'src')
+    const destDir = join(root, 'dest')
+    await mkdir(srcDir, { recursive: true })
+    const srcPath = join(srcDir, 'archive.txt')
+    await writeFile(srcPath, 'atomic-cross-volume-payload', 'utf8')
+
+    // Simulate cross-volume EXDEV on link(src, dest), followed by EXDEV on link(temp, dest) -> rename(temp, dest)
+    const exdev = (): never => {
+      throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' })
+    }
+    const moved = await atomicSafeMoveFile(srcPath, destDir, 'archive.txt', {
+      link: async () => exdev(),
+    })
+
+    expect(existsSync(srcPath)).toBe(false)
+    expect(await readFile(moved, 'utf8')).toBe('atomic-cross-volume-payload')
+    expect(await readdir(destDir)).toEqual(['archive.txt'])
+  })
+
+  it.skipIf(process.platform !== 'win32')('rejects bare Windows drive roots and classifies NTFS ADS paths as restricted', () => {
+    expect(() => validateExplicitWarehouseDir('C:\\', isRestrictedOrganizerPath)).toThrow(/bare drive root/iu)
+    expect(() => validateExplicitWarehouseDir('D:\\', isRestrictedOrganizerPath)).toThrow(/bare drive root/iu)
+    expect(() => validateExplicitWarehouseDir('C:/', isRestrictedOrganizerPath)).toThrow(/bare drive root/iu)
+    expect(isRestrictedOrganizerPath('C:\\Users\\alice\\Desktop\\secret.txt:ads_stream')).toBe(true)
+    expect(isRestrictedOrganizerPath('C:\\Users\\alice\\Desktop\\note.txt')).toBe(false)
+  })
+})

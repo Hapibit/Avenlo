@@ -1,0 +1,685 @@
+/** Hard token & extra-call budget ledger plus SQLite-backed policy epoch tracking. */
+import { existsSync, mkdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { pickDefined } from './internal-helpers.ts'
+import { reportMemoryUnexpectedFallback } from './ops-log.ts'
+import {
+  budgetDynamicPreStepBlocks,
+  configureTurnDynamicTokenBudget,
+  DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET,
+  estimateMemoryTokenCount,
+} from './prestep-token-budget.ts'
+
+function closeSqliteHandleSafely(db: DatabaseSync, context: string): void {
+  try {
+    db.close()
+  } catch (error: unknown) {
+    if (error instanceof Error && /not open|closed/iu.test(error.message)) return
+    reportMemoryUnexpectedFallback(`budget-ledger ${context}`, error)
+  }
+}
+
+/** 后台额外模型调用（巩固、索引扩写等）默认共享预算窗口前缀（按 UTC 日期滚动）。 */
+export const DEFAULT_BACKGROUND_BUDGET_WINDOW = 'bg:extra-calls'
+
+/**
+ * 解析按 UTC 日期滚动的后台额外调用默认预算窗口名（`bg:extra-calls:YYYY-MM-DD`）。
+ * @param now - 可选参考时间（`Date` 或毫秒时间戳），默认取当前系统时间。
+ * @returns 当日滚动预算窗口标识。
+ */
+export function resolveDailyBackgroundBudgetWindow(now: Date | number = Date.now()): string {
+  const date = now instanceof Date ? now : new Date(now)
+  return `${DEFAULT_BACKGROUND_BUDGET_WINDOW}:${date.toISOString().slice(0, 10)}`
+}
+
+/** 后台额外模型调用默认日度预算上限，确保正常场景不误触发限制。 */
+export const DEFAULT_BACKGROUND_TOKEN_BUDGET = 2_000_000
+
+export {
+  budgetDynamicPreStepBlocks,
+  configureTurnDynamicTokenBudget,
+  DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET,
+  estimateMemoryTokenCount,
+}
+
+const BUDGET_SQLITE_FILENAME = 'memory-budget.sqlite'
+
+/** 单窗口预算快照。 */
+export interface BudgetWindowSnapshot {
+  readonly window: string
+  readonly granted: number
+  readonly used: number
+  readonly remaining: number
+}
+
+/** 整个预算账本的只读汇总快照。 */
+export interface BudgetSnapshot {
+  readonly policyEpoch: number
+  readonly generation: number
+  readonly backend: 'sqlite' | 'memory'
+  readonly windows: readonly BudgetWindowSnapshot[]
+}
+
+/** 原子预算授予结果。 */
+export interface BudgetGrantResult {
+  readonly applied: boolean
+  readonly window: string
+  readonly granted: number
+  readonly used: number
+  readonly remaining: number
+}
+
+/** 原子预算预占与扣减结果。 */
+export interface BudgetReserveResult {
+  readonly allowed: boolean
+  readonly deduplicated: boolean
+  readonly window: string
+  readonly granted: number
+  readonly used: number
+  readonly remaining: number
+  readonly backend?: 'sqlite' | 'memory'
+  readonly reason?: string
+}
+
+/** 构造 `BudgetLedger` 的可选依赖。 */
+export interface BudgetLedgerOptions {
+  /** 测试或调用方传入的已打开 `DatabaseSync` 实例（例如 `:memory:`）。 */
+  readonly db?: DatabaseSync
+  /** 记忆库目录路径；存在写入时才按需延迟创建 `memory-budget.sqlite`。 */
+  readonly directory?: string
+  /** 显式强制禁用 SQLite，仅使用进程内内存账本。 */
+  readonly inMemoryOnly?: boolean
+}
+
+function normalizePositiveInt(value: number): number | undefined {
+  if (!Number.isSafeInteger(value) || value <= 0) return undefined
+  return value
+}
+
+function normalizeNonNegativeInt(value: number): number | undefined {
+  if (!Number.isSafeInteger(value) || value < 0) return undefined
+  return value
+}
+
+function isTransientSqliteContentionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const code = 'code' in error && typeof error.code === 'string' ? error.code.toUpperCase() : ''
+  const errstr = 'errstr' in error && typeof error.errstr === 'string' ? error.errstr.toLowerCase() : ''
+  const message = error.message.toLowerCase()
+  return code === 'SQLITE_BUSY'
+    || code === 'SQLITE_LOCKED'
+    || code === 'EBUSY'
+    || errstr.includes('database is locked')
+    || errstr.includes('database table is locked')
+    || message.includes('database is locked')
+    || message.includes('database table is locked')
+    || message.includes('sqlite_busy')
+    || message.includes('sqlite_locked')
+    || message.includes('ebusy')
+}
+
+function applyBudgetSchema(db: DatabaseSync): void {
+  db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = DELETE;
+    CREATE TABLE IF NOT EXISTS am_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      epoch INTEGER NOT NULL DEFAULT 0,
+      generation INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0);
+    CREATE TABLE IF NOT EXISTS am_budget (
+      window TEXT PRIMARY KEY,
+      granted INTEGER NOT NULL DEFAULT 0,
+      used INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS am_credit (
+      id TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL
+    );
+  `)
+}
+
+/** 管理策略代次（`policyEpoch`）、窗口额度授予与幂等原子扣减的预算账本。 */
+export class BudgetLedger {
+  private readonly directory: string | undefined
+  private readonly dbPath: string | undefined
+  private readonly inMemoryOnly: boolean
+  private db: DatabaseSync | undefined
+  private ownsDb = false
+  private sqliteDisabled: boolean
+  private memEpoch = 0
+  private memGeneration = 0
+  private readonly memBudgets = new Map<string, { granted: number; used: number }>()
+  private readonly memCredits = new Set<string>()
+  private readonly explicitGrantedWindows = new Set<string>()
+  private closed = false
+
+  constructor(options: BudgetLedgerOptions = {}) {
+    this.directory = options.directory === undefined ? undefined : resolve(options.directory)
+    this.dbPath = this.directory === undefined ? undefined : join(this.directory, BUDGET_SQLITE_FILENAME)
+    this.inMemoryOnly = options.inMemoryOnly === true || (options.db === undefined && options.directory === undefined)
+    this.sqliteDisabled = options.inMemoryOnly === true
+    if (options.db !== undefined) {
+      this.db = options.db
+      this.ownsDb = false
+      applyBudgetSchema(this.db)
+    }
+  }
+
+  /** 判断指定窗口是否在本账本生命周期内被显式 `grant` 授信过。 */
+  hasExplicitWindowGrant(window: string): boolean {
+    return this.explicitGrantedWindows.has(window)
+  }
+
+  private withDb<T>(forWrite: boolean, fallback: () => T, fn: (db: DatabaseSync) => T): T {
+    if (this.closed || this.sqliteDisabled) return fallback()
+    if (this.db !== undefined) return fn(this.db)
+    if (this.dbPath === undefined || this.directory === undefined) return fallback()
+    if (!forWrite && !existsSync(this.dbPath)) return fallback()
+    let handle: DatabaseSync | undefined
+    try {
+      if (forWrite && !existsSync(this.directory)) {
+        mkdirSync(this.directory, { recursive: true })
+      }
+      handle = forWrite
+        ? new DatabaseSync(this.dbPath)
+        : new DatabaseSync(this.dbPath, { readOnly: true })
+      if (!forWrite) {
+        handle.exec('PRAGMA busy_timeout = 5000;')
+      } else {
+        applyBudgetSchema(handle)
+        if (this.memEpoch > 0 || this.memGeneration > 0) {
+          handle.prepare('UPDATE am_state SET epoch = MAX(epoch, ?), generation = MAX(generation, ?) WHERE id = 1')
+            .run(this.memEpoch, this.memGeneration)
+        }
+        for (const [win, entry] of this.memBudgets) {
+          handle.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, ?)')
+            .run(win, entry.granted, entry.used)
+        }
+        for (const creditId of this.memCredits) {
+          handle.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
+            .run(creditId, new Date().toISOString())
+        }
+      }
+      return fn(handle)
+    } catch (error: unknown) {
+      if (forWrite) {
+        if (!isTransientSqliteContentionError(error)) this.sqliteDisabled = true
+        reportMemoryUnexpectedFallback('budget-ledger sqlite write fallback', error)
+      }
+      return fallback()
+    } finally {
+      if (handle !== undefined) closeSqliteHandleSafely(handle, 'transient close')
+    }
+  }
+
+  private runInTx<T>(db: DatabaseSync, immediate: boolean, fn: () => T): T {
+    db.exec(immediate ? 'BEGIN IMMEDIATE' : 'BEGIN')
+    try {
+      const res = fn()
+      db.exec('COMMIT')
+      return res
+    } catch (error: unknown) {
+      try {
+        db.exec('ROLLBACK')
+      } catch (rollbackError: unknown) {
+        reportMemoryUnexpectedFallback('budget-ledger rollback', rollbackError)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * 读取当前持久化或内存中的策略代次序号（`policyEpoch`）。
+   * @returns 当前单调非负整数策略代次。
+   */
+  getPolicyEpoch(): number {
+    return this.withDb(false, () => this.memEpoch, (db) => {
+      const row = db.prepare('SELECT epoch FROM am_state WHERE id = 1').get()
+      return typeof row?.epoch === 'number' ? row.epoch : this.memEpoch
+    })
+  }
+
+  /**
+   * 读取当前代次序号（`generation`）。
+   * @returns 当前代次整数。
+   */
+  getGeneration(): number {
+    return this.withDb(false, () => this.memGeneration, (db) => {
+      const row = db.prepare('SELECT generation FROM am_state WHERE id = 1').get()
+      return typeof row?.generation === 'number' ? row.generation : this.memGeneration
+    })
+  }
+
+  /**
+   * 获取 `policyEpoch` 与 `generation` 的原子快照。
+   * @returns 当前状态代次快照。
+   */
+  snapshotEpoch(): { readonly policyEpoch: number; readonly generation: number } {
+    return this.withDb(false, () => ({ policyEpoch: this.memEpoch, generation: this.memGeneration }), (db) => {
+      const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
+      return {
+        policyEpoch: typeof row?.epoch === 'number' ? row.epoch : this.memEpoch,
+        generation: typeof row?.generation === 'number' ? row.generation : this.memGeneration,
+      }
+    })
+  }
+
+  /**
+   * 原子递增策略代次（`policyEpoch`），用于忘记/撤回/隐私滤镜变更后失效在途后台写入。
+   * @returns 递增后的最新策略代次。
+   */
+  bumpPolicyEpoch(): number {
+    return this.withDb(true, () => {
+      this.memEpoch += 1
+      this.memGeneration += 1
+      return this.memEpoch
+    }, db => this.runInTx(db, true, () => {
+      db.prepare('UPDATE am_state SET epoch = epoch + 1, generation = generation + 1 WHERE id = 1').run()
+      const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
+      const next = typeof row?.epoch === 'number' ? row.epoch : this.memEpoch + 1
+      const nextGen = typeof row?.generation === 'number' ? row.generation : this.memGeneration + 1
+      this.memEpoch = next
+      this.memGeneration = nextGen
+      return next
+    }))
+  }
+
+  /**
+   * 按窗口与封顶上限原子授予预算；传入已存在 `creditId` 时幂等跳过重复加额。
+   * @param window - 预算窗口标识（如 `bg:extra-calls` 或日期窗口）。
+   * @param amount - 本次请求新增额度（非负整数）。
+   * @param cap - 窗口累计授信硬封顶（非负整数）。
+   * @param creditId - 可选幂等授信键，用于防止重试刷爆额度。
+   * @returns 授予是否实际生效及最新窗口余量。
+   */
+  grant(window: string, amount: number, cap: number, creditId?: string): BudgetGrantResult {
+    const safeAmount = normalizeNonNegativeInt(amount)
+    const safeCap = normalizeNonNegativeInt(cap)
+    if (window.trim().length === 0 || safeAmount === undefined || safeCap === undefined) {
+      throw new RangeError('memory: invalid budget grant parameters')
+    }
+    return this.withDb(true, () => {
+      if (!this.inMemoryOnly) {
+        return { applied: false, window, granted: 0, used: 0, remaining: 0 }
+      }
+      const creditKey = creditId === undefined ? undefined : `grant:${creditId}`
+      if (creditKey !== undefined && this.memCredits.has(creditKey)) {
+        const cur = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
+        return {
+          applied: false,
+          window,
+          granted: cur.granted,
+          used: cur.used,
+          remaining: Math.max(0, cur.granted - cur.used),
+        }
+      }
+      if (creditKey !== undefined) this.memCredits.add(creditKey)
+      const prev = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
+      const nextGranted = Math.max(prev.used, Math.min(safeCap, prev.granted + safeAmount))
+      this.memBudgets.set(window, { granted: nextGranted, used: prev.used })
+      this.explicitGrantedWindows.add(window)
+      return {
+        applied: true,
+        window,
+        granted: nextGranted,
+        used: prev.used,
+        remaining: Math.max(0, nextGranted - prev.used),
+      }
+    }, db => this.runInTx(db, true, () => {
+      this.explicitGrantedWindows.add(window)
+      if (creditId !== undefined) {
+        const inserted = db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
+          .run(`grant:${creditId}`, new Date().toISOString())
+        if (Number(inserted.changes) === 0) {
+          const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
+          const g = typeof existing?.granted === 'number' ? existing.granted : 0
+          const u = typeof existing?.used === 'number' ? existing.used : 0
+          return { applied: false, window, granted: g, used: u, remaining: Math.max(0, g - u) }
+        }
+      }
+      const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
+      const curGranted = typeof existing?.granted === 'number' ? existing.granted : 0
+      const curUsed = typeof existing?.used === 'number' ? existing.used : 0
+      const nextGranted = Math.max(curUsed, Math.min(safeCap, curGranted + safeAmount))
+      db.prepare(
+        'INSERT INTO am_budget (window, granted, used) VALUES (?, ?, 0) '
+        + 'ON CONFLICT(window) DO UPDATE SET granted = excluded.granted',
+      ).run(window, nextGranted)
+      this.memBudgets.set(window, { granted: nextGranted, used: curUsed })
+      return {
+        applied: true,
+        window,
+        granted: nextGranted,
+        used: curUsed,
+        remaining: Math.max(0, nextGranted - curUsed),
+      }
+    }))
+  }
+
+  /**
+   * 原子预占并扣减预算额度；若提供相同 `creditId` 且先前已成功扣减，则幂等放行且不重复计费。
+   * @param window - 预算窗口标识。
+   * @param cost - 本次请求需要预占的正整数代价。
+   * @param creditId - 可选幂等消费键；重试同一键不会二次扣减。
+   * @returns 扣减结果（`allowed`、`deduplicated` 与窗口余量）。
+   */
+  reserve(window: string, cost: number, creditId?: string): BudgetReserveResult {
+    const safeCost = normalizePositiveInt(cost)
+    if (window.trim().length === 0 || safeCost === undefined) {
+      return { allowed: false, deduplicated: false, window, granted: 0, used: 0, remaining: 0 }
+    }
+    const unavailable = (): BudgetReserveResult => ({
+      allowed: false,
+      deduplicated: false,
+      window,
+      granted: 0,
+      used: 0,
+      remaining: 0,
+      backend: 'memory',
+      reason: 'ledger-unavailable',
+    })
+    if (this.closed || (!this.inMemoryOnly && this.sqliteDisabled)) {
+      return unavailable()
+    }
+    return this.withDb(true, () => {
+      if (!this.inMemoryOnly) return unavailable()
+      const creditKey = creditId === undefined ? undefined : `reserve:${creditId}`
+      const entry = this.memBudgets.get(window) ?? { granted: 0, used: 0 }
+      if (creditKey !== undefined && this.memCredits.has(creditKey)) {
+        return {
+          allowed: true,
+          deduplicated: true,
+          window,
+          granted: entry.granted,
+          used: entry.used,
+          remaining: Math.max(0, entry.granted - entry.used),
+          backend: 'memory',
+        }
+      }
+      if (entry.granted - entry.used < safeCost) {
+        return {
+          allowed: false,
+          deduplicated: false,
+          window,
+          granted: entry.granted,
+          used: entry.used,
+          remaining: Math.max(0, entry.granted - entry.used),
+          backend: 'memory',
+        }
+      }
+      const nextUsed = entry.used + safeCost
+      this.memBudgets.set(window, { granted: entry.granted, used: nextUsed })
+      if (creditKey !== undefined) this.memCredits.add(creditKey)
+      return {
+        allowed: true,
+        deduplicated: false,
+        window,
+        granted: entry.granted,
+        used: nextUsed,
+        remaining: Math.max(0, entry.granted - nextUsed),
+        backend: 'memory',
+      }
+    }, db => this.runInTx(db, true, () => {
+      const creditKey = creditId === undefined ? undefined : `reserve:${creditId}`
+      const existing = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
+      const granted = typeof existing?.granted === 'number' ? existing.granted : 0
+      const used = typeof existing?.used === 'number' ? existing.used : 0
+      if (creditKey !== undefined) {
+        const seen = db.prepare('SELECT id FROM am_credit WHERE id = ?').get(creditKey)
+        if (seen !== undefined) {
+          return {
+            allowed: true,
+            deduplicated: true,
+            window,
+            granted,
+            used,
+            remaining: Math.max(0, granted - used),
+            backend: 'sqlite',
+          }
+        }
+      }
+      const updated = db.prepare(
+        'UPDATE am_budget SET used = used + ? WHERE window = ? AND granted - used >= ?',
+      ).run(safeCost, window, safeCost)
+      if (Number(updated.changes) !== 1) {
+        return {
+          allowed: false,
+          deduplicated: false,
+          window,
+          granted,
+          used,
+          remaining: Math.max(0, granted - used),
+          backend: 'sqlite',
+        }
+      }
+      if (creditKey !== undefined) {
+        db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
+          .run(creditKey, new Date().toISOString())
+      }
+      const nextUsed = used + safeCost
+      this.memBudgets.set(window, { granted, used: nextUsed })
+      return {
+        allowed: true,
+        deduplicated: false,
+        window,
+        granted,
+        used: nextUsed,
+        remaining: Math.max(0, granted - nextUsed),
+        backend: 'sqlite',
+      }
+    }))
+  }
+
+  /**
+   * 仅当指定窗口尚未建账时，为其初始化默认基线额度，避免覆盖测试或宿主显式配额。
+   * @param window - 预算窗口标识。
+   * @param defaultGrant - 默认初始授信额度。
+   */
+  ensureDefaultWindowGrant(window: string, defaultGrant: number): void {
+    const safeGrant = normalizeNonNegativeInt(defaultGrant)
+    if (safeGrant === undefined || window.trim().length === 0) return
+    if (this.closed || (!this.inMemoryOnly && this.sqliteDisabled)) return
+    this.withDb(false, () => {
+      if (!this.memBudgets.has(window)) {
+        this.memBudgets.set(window, { granted: safeGrant, used: 0 })
+      }
+    }, (db) => {
+      const row = db.prepare('SELECT granted, used FROM am_budget WHERE window = ?').get(window)
+      if (row !== undefined && typeof row.granted === 'number' && typeof row.used === 'number') {
+        this.memBudgets.set(window, { granted: row.granted, used: row.used })
+      } else {
+        if (this.db !== undefined) {
+          db.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, 0)').run(window, safeGrant)
+        }
+        if (!this.memBudgets.has(window)) {
+          this.memBudgets.set(window, { granted: safeGrant, used: 0 })
+        }
+      }
+    })
+  }
+
+  /**
+   * 读取所有窗口或指定窗口的只读预算快照。
+   * @param window - 可选窗口筛选键；省略时返回全部窗口快照。
+   * @returns 当前策略代次、代次计数与各窗口余额快照。
+   */
+  getBudgetSnapshot(window?: string): BudgetSnapshot {
+    return this.withDb<BudgetSnapshot>(false, () => {
+      const entries = window === undefined
+        ? [...this.memBudgets.entries()]
+        : (() => {
+          const item = this.memBudgets.get(window)
+          return item === undefined ? [] : [[window, item] as const]
+        })()
+      return {
+        policyEpoch: this.memEpoch,
+        generation: this.memGeneration,
+        backend: 'memory',
+        windows: entries.map(([win, item]) => ({
+          window: win,
+          granted: item.granted,
+          used: item.used,
+          remaining: Math.max(0, item.granted - item.used),
+        })),
+      }
+    }, (db) => {
+      const stateRow = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
+      const policyEpoch = typeof stateRow?.epoch === 'number' ? stateRow.epoch : this.memEpoch
+      const generation = typeof stateRow?.generation === 'number' ? stateRow.generation : this.memGeneration
+      const rows = window === undefined
+        ? db.prepare('SELECT window, granted, used FROM am_budget ORDER BY window ASC').all()
+        : db.prepare('SELECT window, granted, used FROM am_budget WHERE window = ?').all(window)
+      const windows: BudgetWindowSnapshot[] = []
+      for (const row of rows) {
+        if (typeof row.window !== 'string' || typeof row.granted !== 'number' || typeof row.used !== 'number') continue
+        windows.push({
+          window: row.window,
+          granted: row.granted,
+          used: row.used,
+          remaining: Math.max(0, row.granted - row.used),
+        })
+      }
+      return { policyEpoch, generation, backend: 'sqlite', windows }
+    })
+  }
+
+  /** 释放自身打开的 SQLite 文件句柄（外部传入的句柄由调用方自行管理）。 */
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    if (this.ownsDb && this.db !== undefined) {
+      closeSqliteHandleSafely(this.db, 'close')
+      this.db = undefined
+    }
+  }
+}
+
+const storeLedgerPool = new Map<string, BudgetLedger>()
+const contextLedgerWeakMap = new WeakMap<object, BudgetLedger>()
+const storeObjLedgerWeakMap = new WeakMap<object, BudgetLedger>()
+let activeBackgroundLedgerOverride: BudgetLedger | undefined
+let defaultBackgroundLedger = new BudgetLedger({ inMemoryOnly: true })
+let exitCleanupRegistered = false
+
+function ensureExitCleanup(): void {
+  if (exitCleanupRegistered) return
+  exitCleanupRegistered = true
+  process.once('exit', () => {
+    for (const ledger of storeLedgerPool.values()) ledger.close()
+    storeLedgerPool.clear()
+  })
+}
+
+/**
+ * 获取或创建绑定到指定记忆目录的持久化预算账本实例（惰性建库，兼容 Plan 只读模式）。
+ * @param directory - 记忆库根目录。
+ * @returns 共享的目录级 `BudgetLedger` 实例。
+ */
+export function getOrCreateStoreBudgetLedger(directory: string): BudgetLedger {
+  const key = resolve(directory)
+  const existing = storeLedgerPool.get(key)
+  if (existing !== undefined) return existing
+  ensureExitCleanup()
+  const ledger = new BudgetLedger({ directory: key })
+  storeLedgerPool.set(key, ledger)
+  return ledger
+}
+
+/**
+ * 关闭并从进程池移除指定记忆目录的预算账本句柄，避免测试清理残留文件锁。
+ * @param directory - 记忆库根目录。
+ */
+export function closeStoreBudgetLedger(directory: string): void {
+  const key = resolve(directory)
+  const existing = storeLedgerPool.get(key)
+  if (existing === undefined) return
+  storeLedgerPool.delete(key)
+  existing.close()
+}
+
+/**
+ * 将宿主 `Context` 或 `MemoryStore` 对象关联到特定 `BudgetLedger` 供后台调用路径读取。
+ * @param owner - `Context` 或 `MemoryStore` 实例引用。
+ * @param ledger - 目标预算账本。
+ */
+export function bindBudgetLedgerOwner(owner: object, ledger: BudgetLedger): void {
+  if (owner instanceof Object) {
+    contextLedgerWeakMap.set(owner, ledger)
+    storeObjLedgerWeakMap.set(owner, ledger)
+  }
+}
+
+/**
+ * 覆盖或重置进程级默认后台额外调用预算账本（主要用于确定性配额测试与宿主注入）。
+ * @param ledger - 自定义预算账本，传 `undefined` 时重置为干净的默认内存账本。
+ */
+export function configureBackgroundBudgetLedger(ledger: BudgetLedger | undefined): void {
+  activeBackgroundLedgerOverride = ledger
+  if (ledger === undefined) {
+    defaultBackgroundLedger = new BudgetLedger({ inMemoryOnly: true })
+  }
+}
+
+/**
+ * 解析后台额外模型调用当前适用的预算账本（按显式覆盖 -> Store 目录 -> Context 绑定 -> 进程默认）。
+ * @param options - 可选 Store、目录路径、Context 或显式账本。
+ * @returns 解析到的 `BudgetLedger` 实例。
+ */
+export function resolveActiveBackgroundBudgetLedger(options?: {
+  readonly ledger?: BudgetLedger
+  readonly storeDirectory?: string
+  readonly store?: object
+  readonly ctx?: object
+}): BudgetLedger {
+  if (options?.ledger !== undefined) return options.ledger
+  if (activeBackgroundLedgerOverride !== undefined) return activeBackgroundLedgerOverride
+  if (options?.storeDirectory !== undefined) return getOrCreateStoreBudgetLedger(options.storeDirectory)
+  if (options?.store !== undefined) {
+    const storeBound = storeObjLedgerWeakMap.get(options.store)
+    if (storeBound !== undefined) return storeBound
+  }
+  if (options?.ctx !== undefined) {
+    const ctxBound = contextLedgerWeakMap.get(options.ctx)
+    if (ctxBound !== undefined) return ctxBound
+  }
+  return defaultBackgroundLedger
+}
+
+/**
+ * 在后台额外模型调用（`tryBackgroundText` / `enrichMemoryCardsWithModel`）前执行原子预算预占。
+ * @param options - 账本来源、窗口名、消费估值及可选幂等键配置。
+ * @returns 预算扣减结果；配额耗尽时返回 `allowed: false`。
+ */
+export function reserveBackgroundExtraCall(options: {
+  readonly ledger?: BudgetLedger
+  readonly storeDirectory?: string
+  readonly store?: object
+  readonly ctx?: object
+  readonly window?: string
+  readonly estimatedCost: number
+  readonly creditId?: string
+  readonly defaultGrant?: number
+}): BudgetReserveResult {
+  const ledger = resolveActiveBackgroundBudgetLedger({
+    ...pickDefined({
+      ledger: options.ledger,
+      storeDirectory: options.storeDirectory,
+      store: options.store,
+      ctx: options.ctx,
+    }),
+  })
+  let window = options.window
+  if (window === undefined) {
+    const dailyWindow = resolveDailyBackgroundBudgetWindow()
+    const hasDailyWindow = ledger.getBudgetSnapshot(dailyWindow).windows.length > 0
+    window = !hasDailyWindow && ledger.hasExplicitWindowGrant(DEFAULT_BACKGROUND_BUDGET_WINDOW)
+      ? DEFAULT_BACKGROUND_BUDGET_WINDOW
+      : dailyWindow
+  }
+  const defaultGrant = options.defaultGrant ?? DEFAULT_BACKGROUND_TOKEN_BUDGET
+  ledger.ensureDefaultWindowGrant(window, defaultGrant)
+  return ledger.reserve(window, Math.max(1, Math.ceil(options.estimatedCost)), options.creditId)
+}

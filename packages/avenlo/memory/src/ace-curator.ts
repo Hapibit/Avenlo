@@ -15,6 +15,7 @@
 import { refuseDeniedWrite } from './authority.ts'
 import { createInitialBeliefState } from './belief-engine.ts'
 import { refuseSecrets } from './evolution.ts'
+import { pickDefined } from './internal-helpers.ts'
 import type { MemoryBeliefState, MemoryRecord, ProceduralSkillSpec } from './types.ts'
 
 /** Maximum UTF-8 bytes allowed for an ACE-curated merged memory string. */
@@ -145,7 +146,7 @@ export function curateAceDeltaMerge(
     working = candidate
     seenClauseKeys.add(key)
     addedDeltaClauses.push(clean)
-    deltaOps.push({ kind, clause: clean, ...(anchor === undefined ? {} : { anchor }) })
+    deltaOps.push({ kind, clause: clean, ...pickDefined({ anchor }) })
     return true
   }
 

@@ -207,7 +207,7 @@ it('includes the visible memory label in the manual editor accessible name', () 
   expect(screen.getByRole('textbox', { name: '手动记下 · 记忆正文' })).toBeTruthy()
 })
 
-it('searches owner memories by source without displaying repeated scope controls', () => {
+it('searches owner memories by source without displaying repeated scope controls', async () => {
   const value = data(false), f = ownerFixture(value), addresses: string[] = []
   value.approved[0] = { ...value.approved[0]!, scope: { kind: 'session', sessionId: 'old-session' as SessionId } }
   const useResource = f.props.useResource
@@ -225,10 +225,12 @@ it('searches owner memories by source without displaying repeated scope controls
   fireEvent.change(search, { target: { value: '共同经历' } })
   fireEvent.click(screen.getByRole('button', { name: '记忆来源' }))
   fireEvent.click(screen.getByRole('menuitem', { name: '手动添加' }))
-  const address = new URL(addresses.findLast(address => address.startsWith('dsh-resource://avenloowner/'))!)
-  expect(address.pathname).toMatch(/^\/all\//u)
-  expect(address.searchParams.get('text')).toBe('共同经历')
-  expect(address.searchParams.get('source')).toBe('manual')
+  await waitFor(() => {
+    const address = new URL(addresses.findLast(address => address.startsWith('dsh-resource://avenloowner/'))!)
+    expect(address.pathname).toMatch(/^\/all\//u)
+    expect(address.searchParams.get('text')).toBe('共同经历')
+    expect(address.searchParams.get('source')).toBe('manual')
+  })
   expect(screen.getByRole('searchbox', { name: '搜索记忆' })).toHaveProperty('value', '共同经历')
   expect(screen.getByRole('button', { name: '记忆来源' }).textContent).toContain('手动添加')
   expect(screen.queryByText('搜索已记下的内容。')).toBeNull()
@@ -271,7 +273,23 @@ it('filters owner memories by category and scope and reports the filtered count'
   expect(screen.queryByRole('button', { name: '清空筛选' })).toBeNull()
 })
 
-it('filters history by status and search, resets pages, and keeps the change and evolution tabs separate', () => {
+it('shows inherited source and scope on history and resets them from its empty state', () => {
+  const f = ownerFixture(data(false))
+  render(<CompanionPage {...f.props} />)
+  fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
+  fireEvent.click(screen.getByRole('button', { name: zh.memorySource }))
+  fireEvent.click(screen.getByRole('menuitem', { name: zh.sourceManual }))
+  fireEvent.click(screen.getByRole('button', { name: zh.filterScopeGlobal }))
+  fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+  expect(screen.getByText(`${zh.memoryAppliedFilters} · ${zh.sourceManual} · ${zh.filterScopeGlobal}`)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: zh.clearFilters }))
+  expect(screen.queryByText(new RegExp(zh.memoryAppliedFilters))).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
+  expect(screen.getByRole('button', { name: zh.memorySource }).textContent).toContain(zh.sourceAll)
+  expect(screen.getByRole('button', { name: zh.filterScopeAll }).getAttribute('aria-pressed')).toBe('true')
+})
+
+it('filters history by status and search, resets pages, and keeps the change and evolution tabs separate', async () => {
   const value = data(false), sample = value.approved[0]!
   value.history = [
     { ...sample, id: 'history-one' as MemoryId, status: 'superseded' as const, text: '旧版本内容', useCount: 2 },
@@ -294,9 +312,11 @@ it('filters history by status and search, resets pages, and keeps the change and
   expect(address.searchParams.get('historyStatus')).toBe('superseded')
   expect(address.pathname).toMatch(/\/all\/0\/0\/0\/0\//u)
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索记忆' }), { target: { value: '旧版本' } })
-  address = new URL(addresses.findLast(candidate => candidate.startsWith('dsh-resource://avenloowner/'))!)
-  expect(address.searchParams.get('text')).toBe('旧版本')
-  expect(address.searchParams.get('historyStatus')).toBe('superseded')
+  await waitFor(() => {
+    address = new URL(addresses.findLast(candidate => candidate.startsWith('dsh-resource://avenloowner/'))!)
+    expect(address.searchParams.get('text')).toBe('旧版本')
+    expect(address.searchParams.get('historyStatus')).toBe('superseded')
+  })
   fireEvent.click(screen.getByRole('button', { name: '全部' }))
   address = new URL(addresses.findLast(candidate => candidate.startsWith('dsh-resource://avenloowner/'))!)
   expect(address.searchParams.get('historyStatus')).toBe('all')
@@ -316,19 +336,23 @@ it('distinguishes an empty memory library from a filtered empty result and clear
   const f = ownerFixture(value)
   render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '记忆' }))
-  expect(screen.getByText('还没有记下的内容，你可以直接在这里记一条。')).toBeTruthy()
-  fireEvent.change(screen.getByRole('searchbox', { name: '搜索记忆' }), { target: { value: '不存在' } })
+  expect(screen.getByText(zh.memoryFirstTitle)).toBeTruthy()
+  expect(screen.getByRole('button', { name: zh.memoryImportAction })).toBeTruthy()
+  expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
+  expect(screen.queryByText(zh.recent)).toBeNull()
+  fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
+  fireEvent.change(screen.getByRole('searchbox', { name: zh.searchMemory }), { target: { value: '不存在' } })
+  fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
   expect(screen.getByText('没有符合当前筛选的内容。')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: '清空筛选' }))
   expect(screen.getByText('还没有记下的内容，你可以直接在这里记一条。')).toBeTruthy()
-  expect(screen.getByRole('searchbox', { name: '搜索记忆' })).toHaveProperty('value', '')
+  expect(screen.queryByRole('searchbox', { name: zh.searchMemory })).toBeNull()
   fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
+  expect(screen.getByRole('searchbox', { name: zh.searchMemory })).toHaveProperty('value', '')
   expect(screen.getByText('还没有历史记录')).toBeTruthy()
   expect(screen.getByText(zh.emptyHistoryHint)).toBeTruthy()
   expect(screen.getByRole('tab', { name: '变更记录 0' })).toBeTruthy()
-  fireEvent.click(screen.getByRole('tab', { name: '记忆' }))
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索记忆' }), { target: { value: '不存在' } })
-  fireEvent.click(screen.getByRole('tab', { name: '历史与演化' }))
   expect(screen.getByText('没有符合当前筛选的内容。')).toBeTruthy()
   expect(screen.getByRole('tab', { name: '变更记录 0' })).toBeTruthy()
   fireEvent.click(screen.getByRole('tab', { name: '演化 0' }))
@@ -703,6 +727,14 @@ it('keeps drafts when saving a baseline and clears them only after restoring it'
 
   const identityCard = screen.getByRole('region', { name: zh.homePersonaTitle })
   const styleCard = screen.getByRole('region', { name: zh.style })
+  const tools = within(identityCard).getByText(zh.personaTools)
+  expect(tools.closest('details')?.open).toBe(false)
+  fireEvent.click(tools)
+  expect(tools.closest('details')?.open).toBe(true)
+  expect(within(identityCard).getByRole('button', { name: zh.personaCardImport })).toBeTruthy()
+  const baselineTools = within(identityCard).getByText(zh.personaBaselineTools)
+  expect(baselineTools.closest('details')?.open).toBe(false)
+  fireEvent.click(baselineTools)
   const saveBaselineBtn = within(identityCard).getByRole('button', { name: zh.saveBaseline })
   const restoreBaselineBtn = within(identityCard).getByRole('button', { name: zh.restoreBaseline })
   expect(saveBaselineBtn.getAttribute('title')).toBe(zh.baselineHint)
@@ -1341,7 +1373,7 @@ it('toggles global silent mode from hero vibe control on CompanionPage without r
   expect(setSilent).toHaveBeenCalledWith(true, expect.any(AbortSignal))
 })
 
-it('enables search box, category and scope tags/filters in session popover mode', () => {
+it('enables search box, category and scope tags/filters in session popover mode', async () => {
   const value = data(false)
   const f = fixture(value)
   render(<MemoryEntry {...f.props} />)
@@ -1352,11 +1384,13 @@ it('enables search box, category and scope tags/filters in session popover mode'
   fireEvent.change(screen.getByRole('searchbox', { name: '搜索记忆' }), { target: { value: '网络' } })
   fireEvent.click(within(screen.getByRole('group', { name: '记忆类别' })).getByRole('button', { name: '用户事实' }))
   fireEvent.click(within(screen.getByRole('group', { name: '查看范围' })).getByRole('button', { name: '全局' }))
-  const last = f.addresses.findLast(address => address.startsWith('dsh-resource://avenlomemory/'))!
-  const url = new URL(last)
-  expect(url.searchParams.get('text')).toBe('网络')
-  expect(url.searchParams.get('category')).toBe('user_fact')
-  expect(url.searchParams.get('filter')).toBe('global')
+  await waitFor(() => {
+    const last = f.addresses.findLast(address => address.startsWith('dsh-resource://avenlomemory/'))!
+    const url = new URL(last)
+    expect(url.searchParams.get('text')).toBe('网络')
+    expect(url.searchParams.get('category')).toBe('user_fact')
+    expect(url.searchParams.get('filter')).toBe('global')
+  })
 })
 
 it('opens a pure memory popover without CompanionCapsuleDeck or companion tab via avenlo:open-memory-entry, and auto-expands manual add in add mode', () => {

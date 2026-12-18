@@ -23,7 +23,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
-import { installModelSelectionProjection } from '../../../api/session-controller/src/model-selection-projection.ts'
+import { installModelSelectionProjection, modelSelectionProjection } from '../../../api/session-controller/src/model-selection-projection.ts'
 import { agentPresetProjectionDefinition } from '../../../preset/agent-preset-registry/src/session.ts'
 import * as JsonlSessionPersistence from '../../../session/session-persistence-jsonl/src/index.ts'
 import adaptiveRouting, {
@@ -37,6 +37,20 @@ const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
 })
+
+function runAgentRequest(ctx: Context, agent: unknown, reasoningEffort: string, turn = 1, step = 1) {
+  return ctx.serial('agent/request', {
+    agent: agent as never,
+    turn,
+    step,
+    signal: new AbortController().signal,
+  }, async () => ({
+    provider: 'deepseek',
+    model: 'deepseek-flash',
+    reasoningEffort: ReasoningEffortId(reasoningEffort),
+    messages: [],
+  }))
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
@@ -1367,6 +1381,15 @@ describe('Adaptive reasoning-effort routing', () => {
       distinctWriteTargets: 0,
     })).toMatchObject({ tier: 'light', reason: 'lightweight-tool-continuation' })
     expect(classifyStepComplexity({
+      userText: '看看搭子状态',
+      step: 2,
+      turnToolNames: ['avenlo_companion_get'],
+      turnErrorCount: 0,
+      lastStepToolNames: ['avenlo_companion_get'],
+      lastStepHadError: false,
+      distinctWriteTargets: 0,
+    })).toMatchObject({ tier: 'light', reason: 'lightweight-tool-continuation' })
+    expect(classifyStepComplexity({
       userText: '查一下版本号',
       step: 2,
       turnToolNames: ['read'],
@@ -2081,5 +2104,407 @@ describe('Adaptive reasoning-effort routing', () => {
     recAgent.followup(userMessage('继续点击完成'))
     await recAgent.whenIdle()
     expect(recAdapter.requests[5]?.reasoningEffort).toBe('low')
+  })
+
+  it('prevents non-user turn text bleed, fixes LRU/resume effort lock bugs, and wires tool-call failure streak escalation', async () => {
+    // 1. Pure classifyStepComplexity: repeated tool-call failure streak escalates light prompts out of light while healthy stays light.
+    const escalated = classifyStepComplexity({
+      userText: '查一下 package.json 的版本号',
+      step: 1,
+      turnToolNames: [],
+      turnErrorCount: 0,
+      lastStepToolNames: [],
+      lastStepHadError: false,
+      distinctWriteTargets: 0,
+      toolCallFailureStreak: 2,
+    })
+    expect(escalated.tier).toBe('heavy')
+    expect(escalated.reason).toBe('tool-call-failure-streak')
+
+    const healthy = classifyStepComplexity({
+      userText: '查一下 package.json 的版本号',
+      step: 1,
+      turnToolNames: [],
+      turnErrorCount: 0,
+      lastStepToolNames: [],
+      lastStepHadError: false,
+      distinctWriteTargets: 0,
+      toolCallFailureStreak: 0,
+    })
+    expect(healthy.tier).toBe('light')
+
+    // 2. Non-user turn (pet/schedule/voice) MUST use its own trigger text and NEVER bleed previous human heavy prompt!
+    const ctxBleed = new Context()
+    cleanups.push(() => ctxBleed.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxBleed, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    installModelSelectionProjection(ctxBleed)
+    const bleedAdapter = new MultiModelRoutingAdapter()
+    ctxBleed.llm.registerAdapter(['deepseek'], bleedAdapter)
+    const bleedLoop = await mountAgentLoopTestHarness(ctxBleed)
+    await ctxBleed.plugin(adaptiveRouting)
+
+    const bleedAgent = await bleedLoop.create(SessionId('adaptive-non-user-bleed'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
+    // Turn 1 (human): heavy architecture/race-condition prompt -> 'max'
+    bleedAgent.followup(userMessage('请排查这个并发 race condition 并给出架构重构方案'))
+    await bleedAgent.whenIdle()
+    expect(bleedAdapter.requests[0]?.reasoningEffort).toBe('max')
+
+    // Turn 2 (non-user pet/schedule trigger): routine light message -> MUST NOT bleed Turn 1's architecture keywords!
+    bleedAgent.followup(createUserMessage({
+      content: [{ type: 'text', text: '桌宠打个招呼，问候一下主人' }],
+      source: { kind: 'schedule' },
+    }))
+    await bleedAgent.whenIdle()
+    expect(bleedAdapter.requests[1]?.reasoningEffort).toBe('low')
+
+    // Turn 3 (non-user schedule trigger WITH real error text): uses Turn 3's own trigger text -> 'xhigh'/'max'!
+    bleedAgent.followup(createUserMessage({
+      content: [{ type: 'text', text: '定时巡检发现 TypeError: boom at src/job.ts:10:2' }],
+      source: { kind: 'schedule' },
+    }))
+    await bleedAgent.whenIdle()
+    expect(bleedAdapter.requests[2]?.reasoningEffort).toBe('xhigh')
+
+    // 3. >256-session LRU eviction with unlocked session (explicitUserEffort === null) MUST NOT false-lock
+    // even when baseConfig supplies default 'high' OR prior auto-routed header 'off'!
+    const ctxLru = new Context()
+    cleanups.push(() => ctxLru.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxLru, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    installModelSelectionProjection(ctxLru)
+    const lruAdapter = new MultiModelRoutingAdapter()
+    ctxLru.llm.registerAdapter(['deepseek', 'aliyun-bailian'], lruAdapter)
+    const lruLoop = await mountAgentLoopTestHarness(ctxLru)
+    await ctxLru.plugin(adaptiveRouting)
+
+    const lruQwen = await lruLoop.create(SessionId('adaptive-lru-qwen'), {
+      provider: 'aliyun-bailian',
+      model: 'qwen-plus',
+    })
+    const lruQwenSel: ModelSelectionRef = {
+      get current() {
+        const header = lruQwen.session.requestHeader()
+        if (header === undefined) return { provider: 'aliyun-bailian', model: 'qwen-plus' }
+        return {
+          provider: header.config.provider,
+          model: header.config.model,
+          ...(header.config.reasoningEffort === undefined ? {} : { reasoningEffort: header.config.reasoningEffort }),
+        }
+      },
+      assembled: undefined,
+    }
+    installModelSelection(lruQwen.ctx, lruQwenSel)
+    const lruDeepseek = await lruLoop.create(SessionId('adaptive-lru-deepseek'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEffort: ReasoningEffortId('high'),
+    })
+
+    // Turn 1: light -> routes 'off' (qwen) and 'low' (deepseek), logging auto-routed request/header.
+    lruQwen.followup(userMessage('早安'))
+    await lruQwen.whenIdle()
+    expect(lruAdapter.requests[0]?.reasoningEffort).toBe('off')
+
+    lruDeepseek.followup(userMessage('早安'))
+    await lruDeepseek.whenIdle()
+    expect(lruAdapter.requests[1]?.reasoningEffort).toBe('low')
+
+    // Evict both sessions from the 256-entry LRU map!
+    const lruEmitter: { emit(name: string, ...args: unknown[]): void } = ctxLru
+    for (let i = 0; i < 270; i += 1) {
+      const fakeSession = { id: SessionId(`evict-filler-${i}`), seq: 0, inheritedEventCount: 0, snapshotEvents: () => [] }
+      lruEmitter.emit('session/event', fakeSession, { type: 'plan/mode', seq: 0, time: 0, data: { active: false } })
+    }
+
+    // Post-eviction Turn 2 on qwen (prior header was auto-routed 'off'): medium edit MUST restore 'high'!
+    lruQwen.followup(userMessage('帮我在 src/math.ts 里修改 clamp 函数边界'))
+    await lruQwen.whenIdle()
+    expect(lruAdapter.requests[2]?.reasoningEffort).toBe('high')
+
+    // Post-eviction Turn 2 on deepseek (agent.options supplies 'high', prior header was auto-routed 'low'):
+    // light greeting MUST STILL route to 'low' (NOT falsely locked to 'high')!
+    lruDeepseek.followup(userMessage('晚安呀'))
+    await lruDeepseek.whenIdle()
+    expect(lruAdapter.requests[3]?.reasoningEffort).toBe('low')
+
+    // 4. Optional ctx.get('avenloToolDeferral')?.getToolCallStats(agent) escalation + healthy recovery!
+    const ctxTel = new Context()
+    cleanups.push(() => ctxTel.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxTel, {
+      systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
+    })
+    installModelSelectionProjection(ctxTel)
+    const telAdapter = new MultiModelRoutingAdapter()
+    ctxTel.llm.registerAdapter(['deepseek'], telAdapter)
+    let fakeStreak = 0
+    let fakeInvalidArgs = 0
+    let fakeUnresolved = 0
+    const telProvider: { provide(name: string, value: unknown): void } = ctxTel
+    telProvider.provide('avenloToolDeferral', {
+      getToolCallStats: () => ({
+        totalCalls: 4,
+        succeededCalls: fakeStreak === 0 ? 4 : 2,
+        failedCalls: fakeStreak === 0 ? 0 : 2,
+        firstTrySuccessRate: fakeStreak === 0 ? 1 : 0.5,
+        selfHealedRecoveries: fakeUnresolved === 0 ? 2 : 0,
+        recoveryOpportunities: 2,
+        selfHealRate: fakeUnresolved === 0 ? 1 : 0,
+        consecutiveSchemaOrUnknownErrors: fakeStreak,
+        unresolvedRecoveryCount: fakeUnresolved,
+        byErrorKind: {
+          malformed_json: 0,
+          unknown_tool: 0,
+          deferred_auto_activated: 0,
+          invalid_args: fakeInvalidArgs,
+          domain_error: 0,
+          aborted: 0,
+        },
+        topFailingTools: [],
+      }),
+    })
+    const telLoop = await mountAgentLoopTestHarness(ctxTel)
+    await ctxTel.plugin(adaptiveRouting)
+
+    const telAgent = await telLoop.create(SessionId('adaptive-telemetry-esc'), {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
+    // Healthy turn -> 'low'
+    telAgent.followup(userMessage('查一下 package.json 的版本号'))
+    await telAgent.whenIdle()
+    expect(telAdapter.requests[0]?.reasoningEffort).toBe('low')
+
+    // Active consecutive invalid_args streak >= 2 -> escalates out of light to 'xhigh'!
+    fakeStreak = 2
+    fakeInvalidArgs = 2
+    fakeUnresolved = 1
+    telAgent.followup(userMessage('查一下 package.json 的版本号'))
+    await telAgent.whenIdle()
+    expect(telAdapter.requests[1]?.reasoningEffort).toBe('xhigh')
+
+    // After recovery (streak resets to 0) -> returns to 'low'!
+    fakeStreak = 0
+    fakeUnresolved = 0
+    telAgent.followup(userMessage('查一下 package.json 的版本号'))
+    await telAgent.whenIdle()
+    expect(telAdapter.requests[2]?.reasoningEffort).toBe('low')
+
+    // Single unrecovered schema/arg failure (streak = 1) lifts light lookup to medium ('high' baseline).
+    expect(classifyStepComplexity({
+      userText: '查一下 package.json 的版本号',
+      step: 1,
+      turnToolNames: [],
+      turnErrorCount: 0,
+      lastStepToolNames: [],
+      lastStepHadError: false,
+      distinctWriteTargets: 0,
+      toolCallFailureStreak: 1,
+    })).toMatchObject({ tier: 'medium', reason: 'tool-call-recovery-pressure' })
+  })
+
+  it('preserves a same-route pre-commit explicit pending effort while still unlocking default efforts', async () => {
+    const baseCtx = new Context()
+    cleanups.push(() => baseCtx.fiber.dispose())
+    let pending: { provider: string; model: string; reasoningEffort?: string; effortSource?: string } | null = null
+    const projState = {
+      route: { provider: 'deepseek', model: 'deepseek-flash' },
+      explicitUserEffort: null,
+      explicitRoute: null,
+      lastDefaultEffort: 'medium',
+      lastHeaderRoute: null,
+      lastHeaderEffort: null,
+      lastUserText: '',
+      activeTurn: 1,
+      turnToolNames: [],
+      turnErrorCount: 0,
+      currentStepToolNames: [],
+      currentStepHadError: false,
+      lastStepToolNames: [],
+      lastStepHadError: false,
+      writeTargets: [],
+      healthyGuiStepCount: 0,
+      consecutiveGuiErrors: 0,
+    }
+    const stubSession = {
+      id: SessionId('adaptive-pending-explicit'),
+      header: { origin: 'root' as const },
+      requestHeader: () => undefined,
+    }
+    const stubAgent = { id: stubSession.id, status: 'running', session: stubSession, ctx: baseCtx }
+    const rootsList = [stubAgent]
+    const mutableCtx: { provide(name: string, value: unknown): void } = baseCtx
+    mutableCtx.provide('llm', {
+      resolveModelInfo: async () => ({
+        provider: 'deepseek',
+        model: 'deepseek-flash',
+        reasoning: {
+          defaultEffort: ReasoningEffortId('medium'),
+          efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }],
+        },
+      }),
+    })
+    mutableCtx.provide('agents', { roots: () => rootsList })
+    mutableCtx.provide('sessionProjections', {
+      register: () => () => {},
+      stateOf: (_s: unknown, key: string) => {
+        if (key === 'avenloAdaptiveRouting') return projState
+        if (key === 'modelSelection') return { lastUsed: null, pending }
+        return undefined
+      },
+    })
+    await baseCtx.plugin(adaptiveRouting)
+
+    const runReq = (reasoningEffort: string) => runAgentRequest(baseCtx, stubAgent, reasoningEffort)
+
+    // Same-route pre-commit explicit selection ('xhigh') overrides earlier default ('medium') and stays locked.
+    pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'xhigh' }
+    await expect(runReq('xhigh')).resolves.toMatchObject({ reasoningEffort: 'xhigh' })
+
+    // Explicit effortSource: 'explicit' stays locked even when matching previous default effort.
+    pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'explicit' }
+    await expect(runReq('medium')).resolves.toMatchObject({ reasoningEffort: 'medium' })
+
+    // Explicit effortSource: 'default' unlocks routing.
+    pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'high', effortSource: 'default' }
+    await expect(runReq('high')).resolves.toMatchObject({ reasoningEffort: 'low' })
+
+    // Stripped effortSource matching lastDefaultEffort ('medium') stays unlocked (test on a fresh session to avoid prior baseline).
+    projState.lastDefaultEffort = 'medium'
+    const freshSession = {
+      id: SessionId('adaptive-pending-stripped-default'),
+      header: { origin: 'root' as const },
+      requestHeader: () => undefined,
+    }
+    const freshAgent = { id: freshSession.id, status: 'running', session: freshSession, ctx: baseCtx }
+    rootsList.push(freshAgent)
+    pending = { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium' }
+    await expect(baseCtx.serial('agent/request', {
+      agent: freshAgent as never,
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+    }, async () => ({
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEffort: ReasoningEffortId('medium'),
+      messages: [],
+    }))).resolves.toMatchObject({ reasoningEffort: 'low' })
+  })
+
+  it('retains effortSource through the real modelSelectionProjection reducer across reload while keeping wire view clean', async () => {
+    expect(modelSelectionProjection.stateVersion).toBe(3)
+    const roundTrip = (state: ReturnType<typeof modelSelectionProjection.apply>) =>
+      modelSelectionProjection.stateSchema.parse(JSON.parse(JSON.stringify(state)) as unknown)
+
+    let msState: ReturnType<typeof modelSelectionProjection.apply> = modelSelectionProjection.init()
+    msState = modelSelectionProjection.apply(msState, {
+      type: 'model/selection',
+      seq: SessionSeq(0),
+      time: 1,
+      data: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'default' },
+    })
+    msState = roundTrip(msState)
+    expect(msState.pending).toEqual({
+      provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'default',
+    })
+    expect(modelSelectionProjection.wire.view(msState)).toEqual({
+      lastUsed: null,
+      next: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium' },
+    })
+
+    const baseCtx = new Context()
+    cleanups.push(() => baseCtx.fiber.dispose())
+    const projState = {
+      route: { provider: 'deepseek', model: 'deepseek-flash' },
+      explicitUserEffort: null,
+      explicitRoute: null,
+      lastDefaultEffort: null as string | null,
+      lastHeaderRoute: null,
+      lastHeaderEffort: null,
+      lastUserText: '',
+      activeTurn: 1,
+      turnToolNames: [],
+      turnErrorCount: 0,
+      currentStepToolNames: [],
+      currentStepHadError: false,
+      lastStepToolNames: [],
+      lastStepHadError: false,
+      writeTargets: [],
+      healthyGuiStepCount: 0,
+      consecutiveGuiErrors: 0,
+    }
+    const stubSession = {
+      id: SessionId('adaptive-real-projection-default'),
+      header: { origin: 'root' as const },
+      requestHeader: () => undefined,
+    }
+    const stubAgent = { id: stubSession.id, status: 'running', session: stubSession, ctx: baseCtx }
+    const mutableCtx: { provide(name: string, value: unknown): void } = baseCtx
+    mutableCtx.provide('llm', {
+      resolveModelInfo: async () => ({
+        provider: 'deepseek',
+        model: 'deepseek-flash',
+        reasoning: {
+          defaultEffort: ReasoningEffortId('medium'),
+          efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }],
+        },
+      }),
+    })
+    mutableCtx.provide('agents', { roots: () => [stubAgent] })
+    mutableCtx.provide('sessionProjections', {
+      register: () => () => {},
+      stateOf: (_s: unknown, key: string) => {
+        if (key === 'avenloAdaptiveRouting') return projState
+        if (key === 'modelSelection') return msState
+        return undefined
+      },
+    })
+    await baseCtx.plugin(adaptiveRouting)
+
+    // Stale default pending MUST stay unlocked even after reload when lastDefaultEffort is null.
+    await expect(runAgentRequest(baseCtx, stubAgent, 'medium')).resolves.toMatchObject({ reasoningEffort: 'low' })
+
+    // Flipping effortSource from 'default' to 'explicit' on the SAME route & effort MUST update pending and lock routing.
+    msState = modelSelectionProjection.apply(msState, {
+      type: 'model/selection',
+      seq: SessionSeq(1),
+      time: 2,
+      data: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'explicit' },
+    })
+    msState = roundTrip(msState)
+    expect(msState.pending).toEqual({
+      provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'explicit',
+    })
+    projState.lastDefaultEffort = 'medium'
+    await expect(runAgentRequest(baseCtx, stubAgent, 'medium')).resolves.toMatchObject({ reasoningEffort: 'medium' })
+
+    // Matching request/header clears pending, records adapter default effortSource in lastUsed, and keeps wire view clean.
+    msState = modelSelectionProjection.apply(msState, {
+      type: 'request/header',
+      seq: SessionSeq(2),
+      time: 3,
+      data: {
+        reason: 'initial',
+        header: {
+          config: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: ReasoningEffortId('medium') },
+          adapterDefaults: { reasoningEffort: true },
+        },
+      },
+    })
+    msState = roundTrip(msState)
+    expect(msState.pending).toBeNull()
+    expect(msState.lastUsed).toEqual({
+      provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium', effortSource: 'default',
+    })
+    expect(modelSelectionProjection.wire.view(msState)).toEqual({
+      lastUsed: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium' },
+      next: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'medium' },
+    })
   })
 })

@@ -295,10 +295,10 @@ describe('CompanionSettings persona card export & import UI', () => {
 })
 
 describe('MemoryEntry Markdown backup export button', () => {
-  it('disables the export backup button when there are 0 active memories', () => {
+  it('hides the export backup button when there are 0 active memories', () => {
     const view = makeMemoryPageView([])
     render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
-    expect(screen.getByRole('button', { name: zh.memoryExportMenu })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('button', { name: zh.memoryExportMenu })).toBeNull()
   })
 
   it('downloads domain-grouped Markdown backup when active memories exist', async () => {
@@ -528,10 +528,10 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
     }
   }
 
-  it('disables Export JSON when 0 active memories while keeping Import Backup enabled', () => {
+  it('hides Export JSON when 0 active memories while keeping Import Backup enabled', () => {
     const view = makeMemoryPageView([])
     render(<MemoryEntry {...makeMemoryEntryProps(view)} />)
-    expect(screen.getByRole('button', { name: zh.memoryExportMenu })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('button', { name: zh.memoryExportMenu })).toBeNull()
     expect(screen.queryByRole('button', { name: zh.memoryExportJsonAction })).toBeNull()
     expect(screen.getByRole('button', { name: zh.memoryImportAction })).toHaveProperty('disabled', false)
   })

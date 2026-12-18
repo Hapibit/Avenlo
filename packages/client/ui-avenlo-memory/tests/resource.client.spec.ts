@@ -74,8 +74,9 @@ it('reads both existing owners and never invokes review while displaying data', 
   expect(frames).toMatchObject([{ ok: true, value: { pending: [], persona: { name: '小鱼' } } }])
 })
 
-it('reads current and owner memories when the companion service rejects independently', async () => {
+it('reads current and owner memories when the companion service rejects independently and logs unexpected errors', async () => {
   const f = fixture(), signal = new AbortController().signal
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
   const unavailable = vi.fn(async () => { throw new Error('companion unavailable') })
   const current = memoryResourceProvider({ avenloMemory: { overview: f.overview }, avenloCompanion: { current: unavailable } })
   const owner = ownerMemoryResourceProvider({
@@ -86,6 +87,14 @@ it('reads current and owner memories when the companion service rejects independ
   for await (const frame of current.open(memoryAddress('one' as SessionId, 0, 0, 0, 0, 0), { signal })) frames.push(frame)
   for await (const frame of owner.open(ownerMemoryAddress('all', 0, 0, 0, 0, 0), { signal })) frames.push(frame)
   expect(frames).toEqual([{ ok: true, value: f.page }, { ok: true, value: f.page }])
+  expect(warnSpy).toHaveBeenCalledWith('[ui-avenlo-memory] companion current read failed:', expect.any(Error))
+  warnSpy.mockClear()
+  const aborted = new AbortController()
+  const aborting = vi.fn(async () => { throw new DOMException('aborted', 'AbortError') })
+  const currentAbort = memoryResourceProvider({ avenloMemory: { overview: f.overview }, avenloCompanion: { current: aborting } })
+  for await (const _frame of currentAbort.open(memoryAddress('one' as SessionId, 0, 0, 0, 0, 0), { signal: aborted.signal })) { /* drain */ }
+  expect(warnSpy).not.toHaveBeenCalled()
+  warnSpy.mockRestore()
 })
 
 it('publishes a failed resource frame for malformed addresses and carrier errors', async () => {

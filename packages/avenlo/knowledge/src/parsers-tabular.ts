@@ -6,7 +6,7 @@
 import { Readable } from 'node:stream'
 import Papa from 'papaparse'
 import { toAbortError } from './abort-error.ts'
-import { decodeSourceText, decodeSourceTextAsync } from './codfish/decode.ts'
+import { decodeSourceText, decodeSourceTextAsync } from './shared/decode.ts'
 
 /** Batch cadence for yielding back to the Node.js event loop during line/row loops. */
 export const YIELD_ROW_BATCH = 500

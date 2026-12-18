@@ -62,19 +62,30 @@ export function clearStageTilt(slot: PetSlotState, animateSettle = false): void 
   const prevTransform = slot.stage.style.transform
   slot.stage.style.transform = ''
   slot.stage.style.transformOrigin = ''
+  slot.tiltAnimation?.cancel()
+  slot.tiltAnimation = undefined
   if (
     animateSettle
     && prevTransform !== ''
     && typeof slot.stage.animate === 'function'
     && !prefersReducedMotion()
   ) {
-    slot.squashAnimation?.cancel()
+    const rotateMatch = /rotateZ\(\s*([^)]+)\s*\)/iu.exec(prevTransform)
     try {
-      slot.squashAnimation = slot.stage.animate(
-        [{ transform: prevTransform }, { transform: 'rotateZ(0deg)' }],
-        { duration: 140, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
-      )
-    } catch { /* 旧版或合成 DOM 不支持 WAAPI 时直接归零。 */ }
+      slot.tiltAnimation = rotateMatch?.[1] !== undefined
+        ? slot.stage.animate(
+          [{ rotate: rotateMatch[1] }, { rotate: '0deg' }],
+          { duration: 140, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+        )
+        : slot.stage.animate(
+          [{ transform: prevTransform }, { transform: 'rotateZ(0deg)' }],
+          { duration: 140, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', composite: 'add' },
+        )
+    } catch (error) {
+      if (!(error instanceof DOMException)) {
+        console.debug('[ui-avenlo-pet] WAAPI drag settle animate fallback:', error)
+      }
+    }
   }
 }
 
@@ -112,7 +123,11 @@ export function startStageSquash(
     })
     try {
       slot.squashAnimation = slot.stage.animate(frames, { duration: SQ_DURATION_MS, easing: 'linear' })
-    } catch { /* 合成 DOM 不支持 WAAPI 时静默降级。 */ }
+    } catch (error) {
+      if (!(error instanceof DOMException)) {
+        console.debug('[ui-avenlo-pet] WAAPI squash animate fallback:', error)
+      }
+    }
   }
   if (slot.squashTimer !== undefined) clearTimeout(slot.squashTimer)
   slot.squashTimer = setTimeout(() => {
@@ -495,7 +510,6 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
 
   let gazeRafId: number | undefined
   let latestPointerX = 0
-  let latestPointerY = 0
   const flushPointerGaze = (): void => {
     gazeRafId = undefined
     if (host.isDisposed()) return
@@ -519,19 +533,15 @@ export function createWebPetMotionController(host: WebPetMotionHost): WebPetMoti
       const rect = slot.stage.getBoundingClientRect()
       if (rect.width <= 0 || rect.height <= 0) continue
       const cx = rect.left + rect.width * 0.5
-      const cy = rect.top + rect.height * 0.5
       const normX = Math.max(-1, Math.min(1, (latestPointerX - cx) / 420))
-      const normY = Math.max(-1, Math.min(1, (latestPointerY - cy) / 420))
       const gazeX = normX * 3
-      const gazeRot = Math.max(-2.2, Math.min(2.2, normX * 2.0 - normY * 0.2))
       slot.stage.style.setProperty('--pet-gaze-x', `${gazeX.toFixed(2)}px`)
-      slot.stage.style.setProperty('--pet-gaze-rot', `${gazeRot.toFixed(2)}deg`)
+      slot.stage.style.setProperty('--pet-gaze-rot', '0deg')
     }
   }
   const onWindowPointerMove = (event: PointerEvent): void => {
     if (host.isDisposed() || !host.hasSlots() || prefersReducedMotion()) return
     latestPointerX = event.clientX
-    latestPointerY = event.clientY
     if (gazeRafId === undefined && typeof window.requestAnimationFrame === 'function') {
       gazeRafId = window.requestAnimationFrame(flushPointerGaze)
     }

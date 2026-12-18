@@ -4,6 +4,8 @@
  * and `memory` 14-day promises — into one deduplicated, cue-annotated, one-shot-retirable view.
  */
 
+import { collapseWhitespace, pickDefined } from './shared.ts'
+
 /** Authoritative origin island of a unified prospective intent. */
 export type ProspectiveIntentSource = 'companion-promise' | 'pet-todo' | 'memory-promise'
 
@@ -49,13 +51,6 @@ const HOUR_MS = 60 * 60_000
 const DUE_SOON_WINDOW_MS = 2 * HOUR_MS
 const DAY_MS = 24 * HOUR_MS
 
-function stripControls(raw: string): string {
-  return raw
-    .replaceAll(/[\x00-\x1f\x7f]/gu, ' ')
-    .replaceAll(/\s+/gu, ' ')
-    .trim()
-}
-
 function stripDateSuffix(text: string): string {
   return text.replace(/（约定日期：\d{4}-\d{2}-\d{2}）$/u, '').trim()
 }
@@ -66,14 +61,14 @@ function extractInlineTargetDate(text: string): string | undefined {
 }
 
 function normalizeFingerprint(text: string): string {
-  return stripDateSuffix(stripControls(text))
+  return stripDateSuffix(collapseWhitespace(text))
     .normalize('NFKC')
     .toLocaleLowerCase()
     .replaceAll(/[\p{P}\p{S}\s]+/gu, '')
 }
 
 function intentTokens(text: string): Set<string> {
-  const cleaned = stripDateSuffix(stripControls(text)).normalize('NFKC').toLocaleLowerCase()
+  const cleaned = stripDateSuffix(collapseWhitespace(text)).normalize('NFKC').toLocaleLowerCase()
   const tokens = new Set<string>()
   for (const word of cleaned.match(/[a-z0-9]{2,}/gu) ?? []) {
     tokens.add(word)
@@ -164,70 +159,55 @@ export function buildUnifiedProspectiveIntents(
   const retired = input.retiredIntentIds
 
   const rawCandidates: ProspectiveIntentItem[] = []
-
-  // 1. Pet Todos (exact dueAt authority)
-  for (const [idx, todo] of (input.petTodos ?? []).entries()) {
-    const cleanText = stripControls(todo.text).slice(0, 72)
-    if (cleanText.length < 2) continue
-    const id = todo.id?.trim() ? `todo:${todo.id.trim()}` : `todo:${normalizeFingerprint(cleanText) || String(idx)}`
-    if (retired?.has(id)) continue
-    const dueAt = todo.dueAt !== null && Number.isFinite(todo.dueAt) && todo.dueAt > 0 ? todo.dueAt : undefined
-    const targetDate = dueAt !== undefined ? localDayOf(dueAt) : undefined
-    const { triggerCue, priority } = classifyCueAndPriority('pet-todo', dueAt, targetDate, nowMs)
+  const pushCandidate = (
+    source: ProspectiveIntentSource,
+    idPrefix: string,
+    idx: number,
+    explicitId: string | undefined,
+    cleanText: string,
+    dueAt?: number,
+    targetDate?: string,
+  ): void => {
+    if (cleanText.length < 2) return
+    const id = explicitId?.trim()
+      ? `${idPrefix}:${explicitId.trim()}`
+      : `${idPrefix}:${normalizeFingerprint(cleanText) || String(idx)}`
+    if (retired?.has(id)) return
+    const { triggerCue, priority } = classifyCueAndPriority(source, dueAt, targetDate, nowMs)
     rawCandidates.push({
       id,
-      source: 'pet-todo',
+      source,
       text: cleanText,
-      ...(dueAt === undefined ? {} : { dueAt }),
-      ...(targetDate === undefined ? {} : { targetDate }),
+      ...pickDefined({ dueAt, targetDate }),
       triggerCue,
       priority,
     })
   }
 
-  // 2. Companion Promises
+  for (const [idx, todo] of (input.petTodos ?? []).entries()) {
+    const cleanText = collapseWhitespace(todo.text).slice(0, 72)
+    const dueAt = todo.dueAt !== null && Number.isFinite(todo.dueAt) && todo.dueAt > 0 ? todo.dueAt : undefined
+    pushCandidate('pet-todo', 'todo', idx, todo.id, cleanText, dueAt, dueAt === undefined ? undefined : localDayOf(dueAt))
+  }
+
   for (const [idx, entry] of (input.companionPromises ?? []).entries()) {
     const rawText = typeof entry === 'string' ? entry : entry.text
-    const inlineDate = extractInlineTargetDate(rawText)
-    const cleanText = stripDateSuffix(stripControls(rawText)).slice(0, 72)
-    if (cleanText.length < 2) continue
-    const explicitId = typeof entry === 'string' ? undefined : entry.id?.trim()
-    const id = explicitId ? `promise:${explicitId}` : `promise:${normalizeFingerprint(cleanText) || String(idx)}`
-    if (retired?.has(id)) continue
-    const dueAt = typeof entry === 'string' ? undefined : (
-      entry.dueAt !== undefined && Number.isFinite(entry.dueAt) && entry.dueAt > 0 ? entry.dueAt : undefined
-    )
+    const cleanText = stripDateSuffix(collapseWhitespace(rawText)).slice(0, 72)
+    const explicitId = typeof entry === 'string' ? undefined : entry.id
+    const dueAt = typeof entry === 'string'
+      ? undefined
+      : (entry.dueAt !== undefined && Number.isFinite(entry.dueAt) && entry.dueAt > 0 ? entry.dueAt : undefined)
     const targetDate = (typeof entry === 'string' ? undefined : entry.targetDate?.trim())
-      || inlineDate
+      || extractInlineTargetDate(rawText)
       || (dueAt !== undefined ? localDayOf(dueAt) : undefined)
-    const { triggerCue, priority } = classifyCueAndPriority('companion-promise', dueAt, targetDate, nowMs)
-    rawCandidates.push({
-      id,
-      source: 'companion-promise',
-      text: cleanText,
-      ...(dueAt === undefined ? {} : { dueAt }),
-      ...(targetDate === undefined ? {} : { targetDate }),
-      triggerCue,
-      priority,
-    })
+    pushCandidate('companion-promise', 'promise', idx, explicitId, cleanText, dueAt, targetDate)
   }
 
-  // 3. Memory 14-day Promises
   for (const [idx, entry] of (input.memoryPromises ?? []).entries()) {
     const rawText = typeof entry === 'string' ? entry : entry.text
-    const cleanText = stripControls(rawText).slice(0, 72)
-    if (cleanText.length < 2) continue
-    const explicitId = typeof entry === 'string' ? undefined : entry.id?.trim()
-    const id = explicitId ? `mem:${explicitId}` : `mem:${normalizeFingerprint(cleanText) || String(idx)}`
-    if (retired?.has(id)) continue
-    const { triggerCue, priority } = classifyCueAndPriority('memory-promise', undefined, undefined, nowMs)
-    rawCandidates.push({
-      id,
-      source: 'memory-promise',
-      text: cleanText,
-      triggerCue,
-      priority,
-    })
+    const cleanText = collapseWhitespace(rawText).slice(0, 72)
+    const explicitId = typeof entry === 'string' ? undefined : entry.id
+    pushCandidate('memory-promise', 'mem', idx, explicitId, cleanText)
   }
 
   rawCandidates.sort((a, b) =>

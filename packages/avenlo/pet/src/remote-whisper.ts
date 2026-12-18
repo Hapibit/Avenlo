@@ -4,7 +4,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { pickLowReasoningEffort, readCompanionAmbient, resolveModelSelection } from './ephemeral-chat.ts'
+import { type readCompanionAmbient, runPetLlmFallbackStream } from './ephemeral-chat.ts'
 
 /**
  * Check whether an Agent currently has queued next-turn or next-step inbox items.
@@ -37,36 +37,24 @@ export function buildWhisperContextJson(payload: {
   ambient?: ReturnType<typeof readCompanionAmbient>
   upcomingTodos?: { text: string; dueAt: number | null }[]
 }): string {
-  const candidates: Array<Record<string, unknown>> = [
-    {
-      recent: payload.recent,
-      ...(payload.previousWhisper === undefined ? {} : { previousWhisper: payload.previousWhisper }),
-      ...(payload.recentWhispers.length > 0 ? { recentWhispers: payload.recentWhispers } : {}),
-      ...(payload.ambient === undefined ? {} : { ambient: payload.ambient }),
-      ...(payload.upcomingTodos && payload.upcomingTodos.length > 0 ? { upcomingTodos: payload.upcomingTodos } : {}),
-    },
-    {
-      recent: payload.recent,
-      ...(payload.previousWhisper === undefined ? {} : { previousWhisper: payload.previousWhisper }),
-      ...(payload.recentWhispers.length > 0 ? { recentWhispers: payload.recentWhispers } : {}),
-      ...(payload.ambient === undefined ? {} : { ambient: payload.ambient }),
-    },
-    {
-      recent: payload.recent,
-      ...(payload.previousWhisper === undefined ? {} : { previousWhisper: payload.previousWhisper }),
-      ...(payload.recentWhispers.length > 0 ? { recentWhispers: payload.recentWhispers } : {}),
-    },
-    {
-      recent: payload.recent,
-      ...(payload.previousWhisper === undefined ? {} : { previousWhisper: payload.previousWhisper }),
-    },
-  ]
-  for (const candidate of candidates) {
+  const optional: (readonly [string, unknown])[] = []
+  if (payload.previousWhisper !== undefined) optional.push(['previousWhisper', payload.previousWhisper])
+  if (payload.recentWhispers.length > 0) optional.push(['recentWhispers', payload.recentWhispers])
+  if (payload.ambient !== undefined) optional.push(['ambient', payload.ambient])
+  if (payload.upcomingTodos && payload.upcomingTodos.length > 0) optional.push(['upcomingTodos', payload.upcomingTodos])
+  for (let keep = optional.length; keep >= 0; keep -= 1) {
+    const candidate: Record<string, unknown> = { recent: payload.recent, ...Object.fromEntries(optional.slice(0, keep)) }
     const json = JSON.stringify(candidate)
     if (Buffer.byteLength(json) <= 5000) return json
   }
   throw new Error('pet: whisper context exceeds limit')
 }
+
+const WHISPER_SYSTEM_PROMPT = [
+  '你是陪伴用户的桌宠搭子，一切以用户真实体验为准；ambient 仅代表你自己在虚拟小屋的模拟日常，绝不是用户正在做的事或双方共同经历，',
+  '严禁混淆或编造未发生的共同活动。请只回复一句适合直接语音朗读的简短温暖纯口语（禁止括号动作描写、颜文字或 Markdown）；',
+  '如果不适合打扰请只回复 [SKIP]。不要调用工具。',
+].join('')
 
 /**
  * Generate a short fallback whisper via `ctx.llm` when the Agent lacks a native ephemeral streaming hook.
@@ -83,45 +71,18 @@ export async function generateFallbackStreamWhisper(
   signal: AbortSignal,
 ): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> {
   if (!fallbackStillEligible(agent, signal)) return { kind: 'unavailable' }
-  const llm = ctx.get('llm')
-  if (llm === undefined) return { kind: 'unavailable' }
-  const resolved = resolveModelSelection(ctx, agent)
-  if (resolved === undefined) return { kind: 'unavailable' }
   try {
-    const budgets = [512, 1536] as const
-    for (const [attempt, budget] of budgets.entries()) {
-      const prepared = await llm.prepareCall(
-        { provider: resolved.provider, model: resolved.model, maxTokens: budget },
-        signal,
-        pickLowReasoningEffort,
-      )
-      if (prepared.streamEphemeral !== undefined || !fallbackStillEligible(agent, signal)) {
-        return { kind: 'unavailable' }
-      }
-      let deltaText = ''
-      let endedText = ''
-      let finishedStop = false
-      let hitMaxTokens = false
-      for await (const chunk of prepared.stream({
-        ...prepared.config,
-        system: '你是陪伴用户的桌宠搭子，一切以用户真实体验为准；ambient 仅代表你自己在虚拟小屋的模拟日常，绝不是用户正在做的事或双方共同经历，严禁混淆或编造未发生的共同活动。请只回复一句适合直接语音朗读的简短温暖纯口语（禁止括号动作描写、颜文字或 Markdown）；如果不适合打扰请只回复 [SKIP]。不要调用工具。',
-        messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
-        signal,
-      })) {
-        if (!fallbackStillEligible(agent, signal)) return { kind: 'unavailable' }
-        if (chunk.type === 'text-delta') deltaText += chunk.text
-        else if (chunk.type === 'block-end' && chunk.block.type === 'text') endedText += chunk.block.text
-        else if (chunk.type === 'finish') {
-          finishedStop = chunk.reason.kind === 'stop'
-          hitMaxTokens = chunk.reason.kind === 'max-tokens'
-        }
-      }
-      const text = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
-      if (text.length > 0 && finishedStop) return { kind: 'text', text }
-      if (hitMaxTokens && attempt + 1 < budgets.length && text.length === 0) continue
-      return finishedStop && text.length > 0 ? { kind: 'text', text } : { kind: 'unavailable' }
-    }
-    return { kind: 'unavailable' }
+    const res = await runPetLlmFallbackStream({
+      ctx,
+      agent,
+      system: WHISPER_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+      budgets: [512, 1536],
+      signal,
+      requireNoEphemeralHook: true,
+      shouldContinue: () => fallbackStillEligible(agent, signal),
+    })
+    return res.text !== undefined ? { kind: 'text', text: res.text } : { kind: 'unavailable' }
   } catch {
     return { kind: 'unavailable' }
   }

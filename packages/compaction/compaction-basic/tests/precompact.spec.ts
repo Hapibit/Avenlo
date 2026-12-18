@@ -850,7 +850,7 @@ describe('Dual-watermark zero-stall async pre-compaction', () => {
     expect(foldEngine.calls[1]?.input.foldMode).toBeUndefined()
   })
 
-  it('orders preCompactRatio strictly below proactiveFold.triggerRatio in all shipped Web presets while preserving 1M ceilings', () => {
+  it('orders preCompactRatio strictly below proactiveFold.triggerRatio in all shipped Web presets without artificial low maxThresholdTokens caps', () => {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..')
     for (const preset of ['standard', 'ptc', 'cordis', 'super-agent'] as const) {
       const yaml = readFileSync(resolve(repoRoot, `packages/bundle/web-app/presets/${preset}.patch.yml`), 'utf8')
@@ -863,13 +863,13 @@ describe('Dual-watermark zero-stall async pre-compaction', () => {
       const proactiveEnabled = proactiveMatch![1] === 'true'
       const triggerRatio = Number(proactiveMatch![2])
       expect(proactiveEnabled).toBe(true)
-      expect(preCompactRatio).toBe(0.72)
-      expect(triggerRatio).toBe(0.85)
+      expect(preCompactRatio).toBe(0.85)
+      expect(triggerRatio).toBe(preset === 'super-agent' ? 0.9 : 0.92)
       expect(preCompactRatio).toBeLessThan(triggerRatio)
 
-      expect(yaml).toContain('maxProgressiveMaskTokens: 48000')
-      expect(yaml).toContain('maxThresholdTokens: 96000')
-      expect(yaml).toContain('maxRetainTokens: 16384')
+      expect(yaml).not.toContain('maxProgressiveMaskTokens:')
+      expect(yaml).not.toContain('maxThresholdTokens:')
+      expect(yaml).not.toContain('maxRetainTokens:')
     }
   })
 
@@ -966,5 +966,50 @@ describe('Dual-watermark zero-stall async pre-compaction', () => {
     const rebuilt = buildSummarizationInput(session, session.surface.nodes)
     const systemCount = rebuilt.messages.filter(m => m.role === 'system').length
     expect(systemCount).toBe(1)
+  })
+
+  it('hashes actual block content so same-length surface updates produce distinct rangeDigests and invalidate cache', async () => {
+    const sessionA = Session.create(SessionId('precompact-digest-a'))
+    const seqA1 = sessionA.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'ALLOW' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' }).seq
+    const seqA2 = sessionA.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: ToolCallId('tc-1'), name: 'gate', arguments: '{"v":"11111"}' }],
+        source: { kind: 'model', provider: PROVIDER, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' }).seq
+
+    const sessionB = Session.create(SessionId('precompact-digest-b'))
+    const seqB1 = sessionB.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'BLOCK' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' }).seq
+    const seqB2 = sessionB.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: ToolCallId('tc-1'), name: 'gate', arguments: '{"v":"99999"}' }],
+        source: { kind: 'model', provider: PROVIDER, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' }).seq
+
+    const keyA = buildPreCompactionKey(sessionA, seqA1, seqA2, [seqA1, seqA2], `${PROVIDER}/${MODEL}`)
+    const keyB = buildPreCompactionKey(sessionB, seqB1, seqB2, [seqB1, seqB2], `${PROVIDER}/${MODEL}`)
+    expect(keyA.rangeDigest).not.toBe(keyB.rangeDigest)
+    expect(preCompactionKeysEqual(keyA, keyB)).toBe(false)
+
+    const cache = new PreCompactionCache({ ttlMs: 0 })
+    onTestFinished(() => { cache.dispose() })
+    cache.start(sessionA, keyA, async () => makeSummary('summary-of-ALLOW'))
+    await flushMicrotasks()
+    expect(await cache.consume(sessionA, keyB)).toBeNull()
   })
 })

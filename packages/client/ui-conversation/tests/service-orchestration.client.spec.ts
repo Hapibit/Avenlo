@@ -86,6 +86,22 @@ describe('ConversationController', () => {
     await b.runtime.dispose()
   })
 
+  it('forwards explicit steering and cancellation while retaining default queue delivery', async () => {
+    const b = await bench()
+    try {
+      const { signal } = new AbortController()
+      await b.scoped.send('change direction', 'steer', signal)
+      expect(b.prompt).toHaveBeenLastCalledWith([{ type: 'text', text: 'change direction' }], 'steer', signal)
+      await b.scoped.send('follow up', undefined, signal)
+      expect(b.prompt).toHaveBeenLastCalledWith([{ type: 'text', text: 'follow up' }], 'queue', signal)
+      const requestId = 'req-skydive' as Parameters<typeof b.scoped.send>[3]
+      await b.scoped.send('redirect', 'steer', signal, requestId)
+      expect(b.prompt).toHaveBeenLastCalledWith([{ type: 'text', text: 'redirect' }], 'steer', signal, requestId)
+    } finally {
+      await b.runtime.dispose()
+    }
+  })
+
   it('folds Session business failures into callback rejections', async () => {
     const b = await bench()
     b.prompt.mockResolvedValueOnce({ ok: false, error: new RemoteError('session/agent-busy', 'busy', { reason: 'busy' }) } as never)

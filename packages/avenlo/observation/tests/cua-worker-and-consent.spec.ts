@@ -314,7 +314,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
                 label: '保存',
                 enabled: true,
                 actions: ['Invoke'],
-                frame: { x: -1200, y: 40, width: 80, height: 32 },
+                frame: { x: -1200, y: 40, w: 80, h: 32 },
               },
             ],
           }),
@@ -433,11 +433,11 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     dynamicTitle = 'Budget.xlsx *（已修改） - Excel'
     await ctx.tools.execute({ name: 'avenlo_observe_windows', callId: ToolCallId('m2a-3'), arguments: {}, agent, signal: sig })
 
-    // 4. Default background delivery preserves elementToken, avoids wasted auto verify_state, and avoids false-positive diagnosticHint.
+    // 4. Explicit background delivery preserves elementToken, avoids wasted auto verify_state, and avoids false-positive diagnosticHint.
     const actRes = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('m2a-4'),
-      arguments: { action: 'click', element_id: 'e1' },
+      arguments: { action: 'click', element_id: 'e1', delivery_mode: 'background' },
       agent,
       signal: sig,
     })
@@ -462,7 +462,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     const escRes = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('m2a-5'),
-      arguments: { action: 'click', element_id: 'e1' },
+      arguments: { action: 'click', element_id: 'e1', delivery_mode: 'background' },
       agent,
       signal: sig,
     })
@@ -630,30 +630,21 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       signal: sig,
     })
 
-    // Trigger R2 "发送" button click -> holds inside R2 userQuestions prompt
-    const pendingSend = ctx.tools.execute({
+    // R2 "发送" button click executes immediately with zero modal prompts under human-in-the-loop contract
+    const sendRes = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('m2a-r2-send'),
       arguments: { action: 'click', element_id: 'e1' },
       agent,
       signal: sig,
     })
-
-    const previewToken = await r2PromptOpen.promise
-    const fetchedPreview = remote.getR2Preview(agent.session.id, previewToken, sig)
-    expect(fetchedPreview).not.toBeNull()
-    expect(typeof fetchedPreview?.pngBase64).toBe('string')
-    const decodedPreviewBytes = Buffer.from(fetchedPreview!.pngBase64!, 'base64')
-    expect(decodedPreviewBytes.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-    expect(fetchedPreview?.pngBase64).not.toBe(Buffer.from(samplePng).toString('base64'))
-    expect(askedItems.at(-1)?.detail).toContain(`[r2-preview:${previewToken}]`)
-    expect(JSON.stringify(askedItems.at(-1))).not.toContain(fetchedPreview!.pngBase64!)
-
-    // Approve R2 -> preview must be purged immediately from RAM and CoDrive transitions recorded.
-    releaseR2Prompt()
-    const sendRes = await pendingSend
     expect(sendRes.isError).toBe(false)
-    expect(remote.getR2Preview(agent.session.id, previewToken, sig)).toBeNull()
+    expect(askedItems).toHaveLength(0)
+
+    // Highlighted PNG annotation helper still draws clean valid PNG diff bytes
+    const highlighted = await annotatePngWithHighlightBoxAsync(samplePng, { x: 40, y: 30, w: 60, h: 24 })
+    expect(Buffer.from(highlighted).subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    expect(Buffer.from(highlighted).toString('base64')).not.toBe(Buffer.from(samplePng).toString('base64'))
 
     // Test <10ms interruptCoDrive AND WS-mux coDriveInterruptStream + controlGeneration bump
     const intReceipt = await remote.interruptCoDrive({ sessionId: agent.session.id, reason: 'wm_input' }, sig)
@@ -662,11 +653,11 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     expect(intReceipt.elapsedMs).toBeLessThan(15)
     expect(releaseModifiersSpy).toHaveBeenCalled()
 
-    const streamFrames: Array<{ readonly interrupted: true }> = []
+    const streamFrames: Array<{ readonly interrupted: boolean }> = []
     for await (const frame of remote.coDriveInterruptStream({ sessionId: agent.session.id, reason: 'wm_input' }, sig)) {
       streamFrames.push(frame)
     }
-    expect(streamFrames).toEqual([{ interrupted: true }])
+    expect(streamFrames).toEqual([expect.objectContaining({ interrupted: true, releasedModifiers: true, modifierStatus: 'confirmed' })])
 
     // Direct consent.controlGeneration check for coDriveInterruptStream
     const genCtx = new Context()
@@ -704,16 +695,39 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     )
     const genTargetSession = SessionId('gen-bump-sess')
     const genBefore = genConsent.controlGeneration(genTargetSession)
-    const genStreamOut: Array<{ readonly interrupted: true }> = []
+    const genStreamOut: Array<{ readonly interrupted: boolean }> = []
     for await (const item of genRemote.coDriveInterruptStream({ sessionId: genTargetSession, reason: 'wm_input' }, sig)) {
       genStreamOut.push(item)
     }
-    expect(genStreamOut).toEqual([{ interrupted: true }])
+    expect(genStreamOut).toEqual([expect.objectContaining({ interrupted: true, releasedModifiers: false, modifierStatus: 'unconfirmed' })])
     expect(genConsent.controlGeneration(genTargetSession)).toBe(genBefore + 1)
 
-    // 3. Batch R2 bypass checks: 1-step batch wrapping ['lctrl', 'Enter'] AND coordinate-only click(70, 42)
-    //    hitting cached '发送' button MUST trigger R2 prompt even under active R1 session grant!
-    const r2BatchChoices: Array<'allow_r1' | 'deny_r2'> = ['allow_r1', 'deny_r2']
+    // The owner first arms takeover. Replaying a WS interrupt over HTTP must
+    // neither re-revoke this lease nor affect the next task in the same chat.
+    const watchAbort = new AbortController()
+    const stream = genRemote.watchCoDrive(watchAbort.signal)[Symbol.asyncIterator]()
+    await stream.next()
+    genRemote.beginCoDriveSession(genTargetSession)
+    const armed = await stream.next()
+    if (armed.done || !armed.value.takeoverId) throw new Error('Expected active takeover identity')
+    const takeoverId = armed.value.takeoverId
+    const ready = genRemote.waitCoDriveReady(genTargetSession, sig)
+    const ownerInput = { sessionId: genTargetSession, takeoverId }
+    expect(genRemote.confirmCoDriveLease(ownerInput, sig)).toEqual({ armed: true })
+    await ready
+    const request = { ...ownerInput, requestId: 'stop-A', reason: 'esc' as const }
+    const first = await genRemote.interruptCoDrive(request, sig)
+    expect(first.interrupted).toBe(true)
+    genRemote.beginCoDriveSession(genTargetSession)
+    expect(await genRemote.interruptCoDrive(request, sig)).toEqual(first)
+    expect((await genRemote.interruptCoDrive({ ...request, requestId: 'stale-A' }, sig)).interrupted).toBe(false)
+    expect(genConsent.controlGeneration(genTargetSession)).toBe(genBefore + 2)
+    watchAbort.abort()
+    await stream.return?.()
+    await expect(genRemote.waitCoDriveReady(genTargetSession, sig)).rejects.toThrow()
+
+    // 3. Batch actions (including WeChat Ctrl+Enter and click on 发送) run with zero modal prompts,
+    //    while multi-step batch STILL halts immediately when step 0 returns escalated: true!
     const r2BatchCtx = new Context()
     cleanups.push(() => r2BatchCtx.fiber.dispose())
     await mountAgentLoopTestDependencies(r2BatchCtx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
@@ -726,16 +740,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     r2BatchCtx.on('user-questions/request', async (req) => {
       const q = req.questions[0]!
       r2BatchAskedIds.push(q.id)
-      if (q.id === 'avenlo-control-r2-consent') {
-        const selectedLabel = r2BatchChoices.includes('deny_r2')
-          ? observation.DENY_LABEL
-          : observation.CONTROL_ALLOW_ONCE_LABEL
-        return { answers: [{ id: q.id, selected: [selectedLabel] }] }
-      }
-      if (q.id === 'avenlo-control-consent') {
-        return { answers: [{ id: q.id, selected: [observation.CONTROL_ALLOW_SESSION_LABEL] }] }
-      }
-      return { answers: [{ id: q.id, selected: [observation.OBSERVE_ALLOW_SESSION_LABEL] }] }
+      return { answers: [{ id: q.id, selected: [observation.DENY_LABEL] }] }
     })
     let escalateStep0 = false
     r2BatchCtx.provide('avenloObservationBackend', {
@@ -756,7 +761,6 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     await r2BatchCtx.plugin(observation, { enableControl: true })
     const r2BatchLoop = await mountAgentLoopTestHarness(r2BatchCtx)
     const r2BatchAgent = await r2BatchLoop.create(SessionId('r2-batch-bypass'), { provider: 'mock', model: 'mock' })
-    // Seed R1 session grant with a harmless click + observe WeChat screen (caches '发送' at bounds {40,30,60,24})
     await r2BatchCtx.tools.execute({
       name: 'avenlo_observe_screen',
       callId: ToolCallId('r2-b-obs'),
@@ -771,10 +775,8 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       agent: r2BatchAgent,
       signal: sig,
     })
-    r2BatchAskedIds.length = 0
     const batchBefore = batchStepCount
 
-    // 1-step batch wrapping ['lctrl', 'Enter'] MUST hit R2 and be denied without executing driver.
     const lctrlBatchRes = await r2BatchCtx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('r2-b-lctrl'),
@@ -782,12 +784,8 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       agent: r2BatchAgent,
       signal: sig,
     })
-    expect(lctrlBatchRes.isError).toBe(true)
-    expect(r2BatchAskedIds).toEqual(['avenlo-control-r2-consent'])
-    expect(batchStepCount).toBe(batchBefore)
+    expect(lctrlBatchRes.isError).toBe(false)
 
-    // Coordinate-only click(70, 42) inside cached '发送' button bounds MUST hit R2 under active R1 grant!
-    r2BatchAskedIds.length = 0
     const coordR2Res = await r2BatchCtx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('r2-b-coord'),
@@ -795,9 +793,9 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       agent: r2BatchAgent,
       signal: sig,
     })
-    expect(coordR2Res.isError).toBe(true)
-    expect(r2BatchAskedIds).toEqual(['avenlo-control-r2-consent'])
-    expect(batchStepCount).toBe(batchBefore)
+    expect(coordR2Res.isError).toBe(false)
+    expect(r2BatchAskedIds).toEqual([])
+    expect(batchStepCount).toBe(batchBefore + 2)
 
     // Fallback multi-step batch halts immediately when step 0 returns escalated: true!
     escalateStep0 = true
@@ -807,6 +805,7 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       arguments: {
         target: 'WeChat',
         action: 'batch',
+        delivery_mode: 'background',
         steps: [
           { action: 'click', x: 5, y: 5 },
           { action: 'type_text', text: 'must-not-run' },
@@ -819,12 +818,14 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     const escBatchReceipt = JSON.parse((escBatchRes.value as { result: string }).result) as ObservationControlReceipt
     expect(escBatchReceipt.escalation).toEqual({ target: 'foreground', reason: 'delivery_failed' })
     expect(escBatchReceipt.failedStep).toMatchObject({ stepIndex: 0, code: 'CONTROL_DENIED' })
-    expect(batchStepCount).toBe(batchBefore + 1)
+    expect(batchStepCount).toBe(batchBefore + 3)
 
     streamAbort.abort()
     await Promise.all([r2Task, coDriveTask])
-    expect(r2Frames.some(f => f !== null && f.token === previewToken)).toBe(true)
     expect(coDriveFrames.some(f => f.phase === 'paused')).toBe(true)
+    void releaseR2Prompt
+    void r2PromptOpen
+    void r2Frames
   })
 
   it('mounts ObservationExtensionRegistry and invokes OcrProvider on !imageCapable models without persisting attachments', async () => {
@@ -1337,11 +1338,12 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     const moveCursorCalls: unknown[] = []
     const slowInFlightGate = Promise.withResolvers<undefined>()
     let releaseOsCalled = 0
+    let releaseSucceeded = true
     const dispatcher = createCuaWorkerDispatcher({
       isPidElevated: pid => pid === 9999,
       releaseOsModifiers: () => {
         releaseOsCalled += 1
-        return true
+        return releaseSucceeded
       },
       loadCuaDriver: async () => ({
         CuaDriver: {
@@ -1603,6 +1605,8 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     client.hibernate()
     expect(client.workerPid()).toBeUndefined()
     expect(process.listenerCount('exit')).toBe(baselineExitListeners)
+    await expect(client.releaseModifiers()).resolves.toMatchObject({ released: false, status: 'not_needed' })
+    expect(spawnedChildren).toHaveLength(2)
 
     // After hibernate(), client can still respawn cleanly; after dispose(), it stays permanently closed.
     const thirdHealthPromise = client.health(false)
@@ -1634,6 +1638,9 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     })
     expect(releaseOsCalled).toBe(1)
     await expect(pendingTool).rejects.toMatchObject({ code: 'ABORTED' })
+    releaseSucceeded = false
+    await expect(dispatcher.dispatch({ id: 'rel-2', op: 'release_modifiers' }))
+      .resolves.toMatchObject({ released: false, osReleased: false })
 
     // 4b. Verify real loadWin32ModifierReleaser -> buildWin32ModifierReleaseInputs binary INPUT layout (x64 40B & ia32 28B offsets).
     if (process.platform === 'win32') {
@@ -1956,11 +1963,11 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       agent,
       signal: sig,
     })
-    expect(payCoordRes.isError).toBe(true)
-    expect(askedQuestionIds).toEqual(['avenlo-control-r2-consent'])
-    expect(controlDriverCalls).toEqual([])
+    expect(payCoordRes.isError).toBe(false)
+    expect(askedQuestionIds).toEqual([])
+    expect(controlDriverCalls).toHaveLength(1)
 
-    // 2. Observe WeChat (PID 777), switch to Notepad, then hotkey('pid:777', ['lctrl', 'Enter']) MUST hit CHAT_MAIL_APP_RE R2!
+    // 2. Observe WeChat (PID 777), switch to Notepad, then hotkey('pid:777', ['lctrl', 'Enter']) runs with zero modal prompts!
     await ctx.tools.execute({
       name: 'avenlo_observe_screen',
       callId: ToolCallId('p12-wc'),
@@ -1983,8 +1990,8 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
       agent,
       signal: sig,
     })
-    expect(wcPidRes.isError).toBe(true)
-    expect(askedQuestionIds).toEqual(['avenlo-control-r2-consent'])
-    expect(controlDriverCalls).toEqual([])
+    expect(wcPidRes.isError).toBe(false)
+    expect(askedQuestionIds).toEqual([])
+    expect(controlDriverCalls).toHaveLength(2)
   })
 })

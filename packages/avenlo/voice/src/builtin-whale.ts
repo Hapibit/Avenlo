@@ -11,6 +11,7 @@ import {
   markAliyunTtsVoiceReady,
   queryAliyunTtsVoiceCached,
 } from './aliyun/voices.js'
+import { briefErrorMessage } from './host-utils.js'
 import {
   mutateStoredProviderConfig,
   type StoredBuiltinWhaleBinding,
@@ -30,20 +31,19 @@ const WHALE_CUSTOM_NAME_RE = /鲸鱼娘|大肥鱼|whale|bigfish/iu
 /** 内置鲸鱼娘云端 CosyVoice 复刻状态（供设置界面与诊断回显，绝不含密钥）。 */
 export type BuiltinWhaleTtsState = 'unconfigured' | 'idle' | 'deploying' | 'ready' | 'failed'
 
-function findClonedWhaleCustomVoiceId(
-  stored: StoredProviderConfig,
-  kind: 'tts' | 'omni',
-): string | undefined {
-  const custom = stored.customVoices
-  if (custom === undefined || custom.length === 0) return undefined
-  for (const entry of custom) {
+function findClonedWhaleCustomVoiceId(stored: StoredProviderConfig, kind: 'tts' | 'omni'): string | undefined {
+  return stored.customVoices?.find((entry) => {
     const isTts = entry.targetModel === ALIYUN_TTS_VOICE_MODEL
-    if (kind === 'tts' ? !isTts : isTts) continue
-    if (WHALE_CUSTOM_NAME_RE.test(entry.name) || entry.id.toLowerCase().includes('whale')) {
-      return entry.id
-    }
-  }
-  return undefined
+    return (kind === 'tts' ? isTts : !isTts)
+      && (WHALE_CUSTOM_NAME_RE.test(entry.name) || entry.id.toLowerCase().includes('whale'))
+  })?.id
+}
+
+function resolveBoundOrClonedWhaleVoice(kind: 'tts' | 'omni', config: AliyunConfig, stored: StoredProviderConfig): string | undefined {
+  const bound = isBuiltinWhaleBindingCurrent(stored.builtinWhale, config)
+    ? (kind === 'tts' ? stored.builtinWhale?.ttsVoiceId : stored.builtinWhale?.omniVoiceId)
+    : undefined
+  return bound ?? findClonedWhaleCustomVoiceId(stored, kind)
 }
 
 async function awaitWithinBudget<T>(
@@ -102,14 +102,12 @@ async function clearStaleBuiltinWhaleTtsId(config: AliyunConfig, staleVoiceId: s
   await mutateStoredProviderConfig((current) => {
     if (!isBuiltinWhaleBindingCurrent(current.builtinWhale, config)) return current
     if (current.builtinWhale?.ttsVoiceId !== staleVoiceId) return current
-    const nextBinding: StoredBuiltinWhaleBinding = { ...current.builtinWhale }
-    delete nextBinding.ttsVoiceId
-    if (nextBinding.omniVoiceId === undefined) {
-      const next = { ...current }
-      delete next.builtinWhale
-      return next
+    const { ttsVoiceId: _stale, ...restBinding } = current.builtinWhale
+    if (restBinding.omniVoiceId === undefined) {
+      const { builtinWhale: _dropped, ...rest } = current
+      return rest
     }
-    return { ...current, builtinWhale: nextBinding }
+    return { ...current, builtinWhale: restBinding }
   })
 }
 
@@ -141,7 +139,9 @@ function scheduleWarmupReadinessPoll(config: AliyunConfig, voiceId: string, step
       }
       if (status === 'UNDEPLOYED') {
         runtimeTtsStates.set(key, 'failed')
-        void clearStaleBuiltinWhaleTtsId(config, voiceId).catch(() => {})
+        void clearStaleBuiltinWhaleTtsId(config, voiceId).catch((error: unknown) => {
+          console.debug('[avenlo-voice] stale builtin-whale TTS id cleanup skipped:', error instanceof Error ? error.message : error)
+        })
       }
     }).catch(() => {
       if (stepIndex + 1 < WARMUP_POLL_DELAYS_MS.length) {
@@ -190,7 +190,7 @@ function inFailureCooldown(key: string): boolean {
 }
 
 /** 读取内置鲸鱼娘（大肥鱼）参考原声并编码为 `data:audio/mpeg;base64,...` URI。 */
-export async function loadBuiltinWhaleAudioDataUri(sourceUrl: string = BUILTIN_WHALE_ASSET_URL): Promise<string> {
+async function loadBuiltinWhaleAudioDataUri(sourceUrl: string = BUILTIN_WHALE_ASSET_URL): Promise<string> {
   if (/^data:audio\/[^;]+;base64,[a-z0-9+/=]+$/iu.test(sourceUrl)) {
     return sourceUrl
   }
@@ -229,6 +229,33 @@ async function persistBuiltinWhaleId(
  * @param stored - 当前持久化语音配置。
  * @returns 已就绪或新提交的 CosyVoice 音色 ID；未配置密钥或失败时返回 `undefined`。
  */
+function runDeduplicatedEnroll(
+  kind: 'tts' | 'omni',
+  config: AliyunConfig,
+  forceRetry: boolean | undefined,
+  run: (key: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+  const key = enrollDedupKey(kind, config)
+  if (forceRetry === true) {
+    failedEnrollCooldowns.delete(key)
+    if (kind === 'tts' && runtimeTtsStates.get(key) === 'failed') runtimeTtsStates.delete(key)
+  }
+  if (inFailureCooldown(key)) return Promise.resolve(undefined)
+  const pending = inflightEnrollments.get(key)
+  if (pending !== undefined) return pending
+  if (kind === 'tts') runtimeTtsStates.set(key, 'deploying')
+  const task = run(key).catch((error: unknown) => {
+    console.warn(`[avenlo-voice] builtin whale ${kind === 'tts' ? 'TTS' : 'Omni'} enrollment failed: ${briefErrorMessage(error)}`)
+    if (kind === 'tts') runtimeTtsStates.set(key, 'failed')
+    failedEnrollCooldowns.set(key, Date.now() + ENROLL_FAILURE_COOLDOWN_MS)
+    return undefined
+  }).finally(() => {
+    inflightEnrollments.delete(key)
+  })
+  inflightEnrollments.set(key, task)
+  return task
+}
+
 export async function ensureBuiltinWhaleTtsVoice(
   config: AliyunConfig,
   stored: StoredProviderConfig,
@@ -238,58 +265,30 @@ export async function ensureBuiltinWhaleTtsVoice(
   if (isBuiltinWhaleBindingCurrent(stored.builtinWhale, config) && stored.builtinWhale?.ttsVoiceId !== undefined) {
     return stored.builtinWhale.ttsVoiceId
   }
-  const key = enrollDedupKey('tts', config)
-  if (options?.forceRetry === true) {
-    failedEnrollCooldowns.delete(key)
-    if (runtimeTtsStates.get(key) === 'failed') runtimeTtsStates.delete(key)
-  }
-  if (inFailureCooldown(key)) return undefined
-  const pending = inflightEnrollments.get(key)
-  if (pending !== undefined) return pending
-  runtimeTtsStates.set(key, 'deploying')
-  const task = (async (): Promise<string | undefined> => {
+  return runDeduplicatedEnroll('tts', config, options?.forceRetry, async (key) => {
+    // 优先复用当前账号下已存在的 whaletts 音色，避免重复创建消耗百炼复刻配额。
     try {
-      // 优先复用当前账号下已存在的 whaletts 音色，避免重复创建消耗百炼复刻配额。
-      try {
-        const listed = await listAliyunTtsVoices(config, { prefix: BUILTIN_WHALE_TTS_PREFIX })
-        const readyExisting = listed.find(item => item.status === 'OK')
-        if (readyExisting !== undefined) {
-          await persistBuiltinWhaleId('tts', config, readyExisting.voiceId)
-          markAliyunTtsVoiceReady(config, readyExisting.voiceId)
-          runtimeTtsStates.set(key, 'ready')
-          return readyExisting.voiceId
-        }
-        const deployingExisting = listed.find(item => item.status === 'DEPLOYING')
-        if (deployingExisting !== undefined) {
-          await persistBuiltinWhaleId('tts', config, deployingExisting.voiceId)
-          runtimeTtsStates.set(key, 'deploying')
-          return deployingExisting.voiceId
-        }
-      } catch {
-        // 列表查询不可用或地域不支持时静默回退直接复刻。
+      const listed = await listAliyunTtsVoices(config, { prefix: BUILTIN_WHALE_TTS_PREFIX })
+      const existing = listed.find(item => item.status === 'OK') ?? listed.find(item => item.status === 'DEPLOYING')
+      if (existing !== undefined) {
+        await persistBuiltinWhaleId('tts', config, existing.voiceId)
+        if (existing.status === 'OK') markAliyunTtsVoiceReady(config, existing.voiceId)
+        runtimeTtsStates.set(key, existing.status === 'OK' ? 'ready' : 'deploying')
+        return existing.voiceId
       }
-      const audioDataUri = await loadBuiltinWhaleAudioDataUri()
-      const created = await createAliyunTtsVoice(config, {
-        kind: 'clone',
-        audioDataUri,
-        prefix: BUILTIN_WHALE_TTS_PREFIX,
-        languageHints: ['zh'],
-      })
-      await persistBuiltinWhaleId('tts', config, created.voiceId)
-      runtimeTtsStates.set(key, 'deploying')
-      return created.voiceId
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : 'unknown error'
-      console.warn(`[avenlo-voice] builtin whale TTS enrollment failed: ${reason}`)
-      runtimeTtsStates.set(key, 'failed')
-      failedEnrollCooldowns.set(key, Date.now() + ENROLL_FAILURE_COOLDOWN_MS)
-      return undefined
-    } finally {
-      inflightEnrollments.delete(key)
+    } catch (error: unknown) {
+      console.debug('[avenlo-voice] builtin-whale TTS voice list unavailable, falling back to clone:', error instanceof Error ? error.message : error)
     }
-  })()
-  inflightEnrollments.set(key, task)
-  return task
+    const created = await createAliyunTtsVoice(config, {
+      kind: 'clone',
+      audioDataUri: await loadBuiltinWhaleAudioDataUri(),
+      prefix: BUILTIN_WHALE_TTS_PREFIX,
+      languageHints: ['zh'],
+    })
+    await persistBuiltinWhaleId('tts', config, created.voiceId)
+    runtimeTtsStates.set(key, 'deploying')
+    return created.voiceId
+  })
 }
 
 /**
@@ -307,32 +306,15 @@ export async function ensureBuiltinWhaleOmniVoice(
   if (isBuiltinWhaleBindingCurrent(stored.builtinWhale, config) && stored.builtinWhale?.omniVoiceId !== undefined) {
     return stored.builtinWhale.omniVoiceId
   }
-  const key = enrollDedupKey('omni', config)
-  if (options?.forceRetry === true) failedEnrollCooldowns.delete(key)
-  if (inFailureCooldown(key)) return undefined
-  const pending = inflightEnrollments.get(key)
-  if (pending !== undefined) return pending
-  const task = (async (): Promise<string | undefined> => {
-    try {
-      const audioDataUri = await loadBuiltinWhaleAudioDataUri()
-      const created = await createAliyunVoice(config, {
-        audioDataUri,
-        targetModel: ALIYUN_DEFAULT_MODEL,
-        prefix: BUILTIN_WHALE_OMNI_PREFIX,
-      })
-      await persistBuiltinWhaleId('omni', config, created.voiceId)
-      return created.voiceId
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : 'unknown error'
-      console.warn(`[avenlo-voice] builtin whale Omni enrollment failed: ${reason}`)
-      failedEnrollCooldowns.set(key, Date.now() + ENROLL_FAILURE_COOLDOWN_MS)
-      return undefined
-    } finally {
-      inflightEnrollments.delete(key)
-    }
-  })()
-  inflightEnrollments.set(key, task)
-  return task
+  return runDeduplicatedEnroll('omni', config, options?.forceRetry, async () => {
+    const created = await createAliyunVoice(config, {
+      audioDataUri: await loadBuiltinWhaleAudioDataUri(),
+      targetModel: ALIYUN_DEFAULT_MODEL,
+      prefix: BUILTIN_WHALE_OMNI_PREFIX,
+    })
+    await persistBuiltinWhaleId('omni', config, created.voiceId)
+    return created.voiceId
+  })
 }
 
 /**
@@ -363,7 +345,9 @@ async function waitForTtsVoiceReady(
       }
       if (status === 'UNDEPLOYED') {
         runtimeTtsStates.set(key, 'failed')
-        void clearStaleBuiltinWhaleTtsId(config, voiceId).catch(() => {})
+        void clearStaleBuiltinWhaleTtsId(config, voiceId).catch((error: unknown) => {
+          console.debug('[avenlo-voice] stale builtin-whale TTS id cleanup skipped:', error instanceof Error ? error.message : error)
+        })
         return false
       }
       if (status === 'DEPLOYING') {
@@ -394,18 +378,14 @@ export async function resolveBuiltinWhaleTtsVoiceForPlayback(
   const defaultPollBudget = process.env.VITEST === 'true' ? 0 : PLAYBACK_DEPLOY_POLL_BUDGET_MS
   const pollBudgetMs = options?.pollBudgetMs ?? defaultPollBudget
   const pollIntervalMs = options?.pollIntervalMs ?? PLAYBACK_DEPLOY_POLL_INTERVAL_MS
-  const existingVoiceId = (isBuiltinWhaleBindingCurrent(stored.builtinWhale, config)
-    ? stored.builtinWhale?.ttsVoiceId
-    : undefined) ?? findClonedWhaleCustomVoiceId(stored, 'tts')
+  const existingVoiceId = resolveBoundOrClonedWhaleVoice('tts', config, stored)
   if (existingVoiceId !== undefined) {
-    const ready = await waitForTtsVoiceReady(config, existingVoiceId, signal, pollBudgetMs, pollIntervalMs)
-    return ready ? existingVoiceId : undefined
+    return (await waitForTtsVoiceReady(config, existingVoiceId, signal, pollBudgetMs, pollIntervalMs)) ? existingVoiceId : undefined
   }
   if (isAutoEnrollAllowed()) {
     const enrolled = await awaitWithinBudget(ensureBuiltinWhaleTtsVoice(config, stored), PLAYBACK_ENROLL_WAIT_MS, signal)
     if (enrolled !== undefined) {
-      const ready = await waitForTtsVoiceReady(config, enrolled, signal, pollBudgetMs, pollIntervalMs)
-      return ready ? enrolled : undefined
+      return (await waitForTtsVoiceReady(config, enrolled, signal, pollBudgetMs, pollIntervalMs)) ? enrolled : undefined
     }
   }
   return undefined
@@ -423,12 +403,9 @@ export async function resolveBuiltinWhaleOmniVoiceForDial(
   stored: StoredProviderConfig,
 ): Promise<string | undefined> {
   if (config.apiKey.length === 0 || requiresOmniWorkspace(config)) return undefined
-  const existingVoiceId = (isBuiltinWhaleBindingCurrent(stored.builtinWhale, config)
-    ? stored.builtinWhale?.omniVoiceId
-    : undefined) ?? findClonedWhaleCustomVoiceId(stored, 'omni')
+  const existingVoiceId = resolveBoundOrClonedWhaleVoice('omni', config, stored)
   if (existingVoiceId !== undefined) return existingVoiceId
-  if (!isAutoEnrollAllowed()) return undefined
-  return ensureBuiltinWhaleOmniVoice(config, stored)
+  return isAutoEnrollAllowed() ? ensureBuiltinWhaleOmniVoice(config, stored) : undefined
 }
 
 /**
@@ -443,18 +420,13 @@ export function describeBuiltinWhaleTtsState(
 ): { readonly bound: boolean; readonly state: BuiltinWhaleTtsState } {
   if (config.apiKey.length === 0) return { bound: false, state: 'unconfigured' }
   const key = enrollDedupKey('tts', config)
-  const boundVoiceId = (isBuiltinWhaleBindingCurrent(stored.builtinWhale, config)
-    ? stored.builtinWhale?.ttsVoiceId
-    : undefined) ?? findClonedWhaleCustomVoiceId(stored, 'tts')
+  const boundVoiceId = resolveBoundOrClonedWhaleVoice('tts', config, stored)
   const runtimeState = runtimeTtsStates.get(key)
   if (boundVoiceId !== undefined) {
-    if (isAliyunTtsVoiceKnownReady(config, boundVoiceId) || runtimeState === 'ready') {
+    if (isAliyunTtsVoiceKnownReady(config, boundVoiceId) || runtimeState !== 'deploying') {
       return { bound: true, state: 'ready' }
     }
-    if (runtimeState === 'deploying') {
-      return { bound: true, state: 'deploying' }
-    }
-    return { bound: true, state: 'ready' }
+    return { bound: true, state: 'deploying' }
   }
   if (inflightEnrollments.has(key) || runtimeState === 'deploying') {
     return { bound: false, state: 'deploying' }
@@ -463,44 +435,6 @@ export function describeBuiltinWhaleTtsState(
     return { bound: false, state: 'failed' }
   }
   return { bound: false, state: 'idle' }
-}
-
-/**
- * 在用户保存阿里云连接配置、选用鲸鱼娘或插件启动凭据就绪后，后台预热默认鲸鱼娘云端复刻与审核缓存。
- * @param config - 已解析的阿里云配置。
- * @param stored - 最新落盘的语音配置。
- * @param options - 可选重试选项。
- */
-export function warmBuiltinWhaleVoices(
-  config: AliyunConfig,
-  stored: StoredProviderConfig,
-  options?: { readonly forceRetry?: boolean },
-): void {
-  if (!isAutoEnrollAllowed() || config.apiKey.length === 0) return
-  if (stored.ttsVoiceId === undefined) {
-    const key = enrollDedupKey('tts', config)
-    void ensureBuiltinWhaleTtsVoice(config, stored, options).then(async (voiceId) => {
-      if (voiceId === undefined) return
-      try {
-        const status = await queryAliyunTtsVoiceCached(config, voiceId)
-        if (status === 'OK') {
-          runtimeTtsStates.set(key, 'ready')
-          cancelWarmupPoll(key)
-        } else if (status === 'DEPLOYING') {
-          runtimeTtsStates.set(key, 'deploying')
-          scheduleWarmupReadinessPoll(config, voiceId, 0)
-        } else if (status === 'UNDEPLOYED') {
-          runtimeTtsStates.set(key, 'failed')
-          await clearStaleBuiltinWhaleTtsId(config, voiceId)
-        }
-      } catch {
-        scheduleWarmupReadinessPoll(config, voiceId, 0)
-      }
-    }).catch(() => {})
-  }
-  if (stored.voiceId === undefined && !requiresOmniWorkspace(config)) {
-    void ensureBuiltinWhaleOmniVoice(config, stored, options)
-  }
 }
 
 /** 清理后台内置鲸鱼娘审核轮询定时器（供插件卸载时调用）。 */

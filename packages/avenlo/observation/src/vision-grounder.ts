@@ -5,15 +5,12 @@
  * @module @deepseek-ai/dsh-avenlo-observation/src/vision-grounder
  */
 
+import { errorMessage } from './internal-utils.ts'
 import { toAbortedObservationError } from './types.ts'
 import type { VisionGrounderProvider, VisionGrounderRequest, VisionGrounderResult } from './types.ts'
-import { assertSignalNotAborted, isPlainObject, scrubUiSecretValue } from './ui-tree-utils.ts'
+import { assertSignalNotAborted, detectImageMediaType, isPlainObject, scrubUiSecretValue } from './ui-tree-utils.ts'
 
 const DEFAULT_GROUNDING_TIMEOUT_MS = 15_000
-const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47] as const
-const JPEG_MAGIC = [0xff, 0xd8, 0xff] as const
-const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const
-const WEBP_MAGIC = [0x57, 0x45, 0x42, 0x50] as const
 
 /** Supported wire request protocols for the Vision Grounder HTTP sidecar. */
 export type VisionGrounderProtocol = 'openai_chat' | 'custom_json'
@@ -34,19 +31,6 @@ export interface VisionGrounderConfig {
   readonly timeoutMs?: number
   /** Optional `fetch` implementation injected by deterministic unit tests. */
   readonly fetchImpl?: typeof fetch
-}
-
-function detectImageMimeType(bytes: Uint8Array): 'image/png' | 'image/jpeg' | 'image/webp' | null {
-  if (bytes.byteLength < 12) return null
-  if (PNG_MAGIC.every((b, idx) => bytes[idx] === b)) return 'image/png'
-  if (JPEG_MAGIC.every((b, idx) => bytes[idx] === b)) return 'image/jpeg'
-  if (
-    RIFF_MAGIC.every((b, idx) => bytes[idx] === b)
-    && WEBP_MAGIC.every((b, idx) => bytes[8 + idx] === b)
-  ) {
-    return 'image/webp'
-  }
-  return null
 }
 
 function validateHttpEndpoint(raw: string | undefined): string | undefined {
@@ -131,7 +115,10 @@ function parseTextCoordinates(text: string): {
       const direct = parseJsonCoordinatesFromRecord(parsed)
       if (direct !== null) return direct
     }
-  } catch {
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      console.warn('[avenlo-observation] parseTextCoordinates unexpected failure:', error)
+    }
   }
 
   // UI-TARS `<point>x y</point>`
@@ -305,8 +292,8 @@ export class HttpVisionGrounderProvider implements VisionGrounderProvider {
     if (instruction.length === 0) {
       return { ok: false, reason: 'empty_instruction' }
     }
-    const mimeType = detectImageMimeType(request.pngBytes)
-    if (mimeType === null) {
+    const mimeType = detectImageMediaType(request.pngBytes)
+    if (mimeType === undefined) {
       return { ok: false, reason: 'invalid_image_bytes' }
     }
 
@@ -360,8 +347,7 @@ export class HttpVisionGrounderProvider implements VisionGrounderProvider {
       })
     } catch (error: unknown) {
       assertSignalNotAborted(signal)
-      const msg = error instanceof Error ? error.message : String(error)
-      return { ok: false, reason: `grounder_network_error:${scrubUiSecretValue(msg).slice(0, 120)}` }
+      return { ok: false, reason: `grounder_network_error:${scrubUiSecretValue(errorMessage(error)).slice(0, 120)}` }
     }
 
     if (!response.ok) {

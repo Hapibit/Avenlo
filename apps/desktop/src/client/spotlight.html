@@ -26,6 +26,10 @@
     #spotlight-root[data-visible="false"] {
       opacity: 0;
     }
+    #spotlight-root[data-visible="false"] .spotlight-dot,
+    #spotlight-root[data-visible="false"] .spotlight-frame {
+      animation: none;
+    }
     .spotlight-badge {
       position: absolute;
       top: 4px;
@@ -37,8 +41,8 @@
       align-items: center;
       gap: 6px;
       border-radius: 999px;
-      background: rgba(15, 23, 42, 0.88);
-      border: 1px solid rgba(56, 189, 248, 0.55);
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(56, 189, 248, 0.62);
       color: #f8fafc;
       font-size: 11.5px;
       font-weight: 600;
@@ -46,7 +50,8 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.28);
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.3);
+      pointer-events: none;
     }
     .spotlight-badge[hidden] {
       display: none;
@@ -69,35 +74,144 @@
       border-radius: 10px;
       border: 2px solid rgba(56, 189, 248, 0.92);
       box-shadow:
+        0 0 0 1px rgba(15, 23, 42, 0.4),
         0 0 0 2px rgba(14, 165, 233, 0.22),
         0 0 18px rgba(56, 189, 248, 0.42),
         inset 0 0 12px rgba(56, 189, 248, 0.14);
       animation: spotlightFramePulse 1.6s ease-in-out infinite;
+      pointer-events: none;
+    }
+    #spotlight-root[data-mode="dry_run"] .spotlight-frame {
+      border-style: dashed;
+      border-width: 2px;
+      border-color: rgba(56, 189, 248, 0.96);
+      background: rgba(14, 165, 233, 0.08);
+      box-shadow:
+        0 0 0 1px rgba(15, 23, 42, 0.45),
+        0 0 12px rgba(56, 189, 248, 0.28);
+      animation: none;
+    }
+    #spotlight-root[data-mode="dry_run"] .spotlight-badge {
+      background: rgba(15, 23, 42, 0.94);
+      border-style: dashed;
+      border-color: rgba(125, 211, 252, 0.85);
+    }
+    #spotlight-root[data-mode="dry_run"] .spotlight-dot {
+      background: transparent;
+      border: 1.5px solid #7dd3fc;
+      box-shadow: none;
+      animation: none;
+    }
+    .spotlight-bullseye {
+      position: absolute;
+      width: 28px;
+      height: 28px;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+    }
+    .spotlight-bullseye[hidden],
+    .spotlight-pointer,
+    [data-pointer-confirmed="true"] :is(.spotlight-frame, .spotlight-badge, .spotlight-crosshair-h, .spotlight-crosshair-v, .spotlight-core) {
+      display: none;
+    }
+    [data-pointer-confirmed="true"] .spotlight-pointer {
+      display: block;
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      overflow: visible;
+      transform-origin: 0 0;
+      filter: drop-shadow(0 1px 1.5px rgba(15, 23, 42, 0.35));
+    }
+    [data-pointer-confirmed="true"] .spotlight-ring {
+      width: 28px;
+      height: 28px;
+      border-color: #36c9ff;
+      background: rgba(56, 189, 248, 0.14);
+      box-shadow: 0 0 0 1px rgba(3, 105, 161, 0.55), 0 0 8px rgba(56, 189, 248, 0.6);
+    }
+    .spotlight-crosshair-h,
+    .spotlight-crosshair-v,
+    .spotlight-ring,
+    .spotlight-core,
+    .spotlight-ripple {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+    }
+    .spotlight-crosshair-h {
+      width: 22px;
+      height: 1px;
+      background: rgba(56, 189, 248, 0.92);
+      box-shadow: 0 0 1px rgba(15, 23, 42, 0.78);
+    }
+    .spotlight-crosshair-v {
+      width: 1px;
+      height: 22px;
+      background: rgba(56, 189, 248, 0.92);
+      box-shadow: 0 0 1px rgba(15, 23, 42, 0.78);
+    }
+    .spotlight-ring {
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      border: 1.5px solid #38bdf8;
+      box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.55);
+    }
+    .spotlight-core {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: #f8fafc;
+      border: 1.5px solid #0284c7;
+      box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.45);
+    }
+    .spotlight-ripple {
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      border: 2px solid rgba(56, 189, 248, 0.92);
+      box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.3);
+      opacity: 0;
+    }
+    .spotlight-ripple[hidden] {
+      display: none;
+    }
+    .spotlight-ripple.is-active {
+      animation: spotlightClickRipple 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
     }
     #spotlight-root[data-phase="paused"] .spotlight-frame {
+      border-style: solid;
       border-color: rgba(245, 158, 11, 0.92);
+      background: transparent;
       box-shadow:
         0 0 0 2px rgba(245, 158, 11, 0.2),
         0 0 14px rgba(245, 158, 11, 0.35);
       animation: none;
     }
     #spotlight-root[data-phase="paused"] .spotlight-badge {
+      border-style: solid;
       border-color: rgba(245, 158, 11, 0.65);
     }
     #spotlight-root[data-phase="paused"] .spotlight-dot {
       background: #f59e0b;
+      border: none;
       box-shadow: 0 0 6px rgba(245, 158, 11, 0.85);
       animation: none;
     }
     @keyframes spotlightFramePulse {
       0%, 100% {
         box-shadow:
+          0 0 0 1px rgba(15, 23, 42, 0.4),
           0 0 0 2px rgba(14, 165, 233, 0.22),
           0 0 16px rgba(56, 189, 248, 0.38),
           inset 0 0 10px rgba(56, 189, 248, 0.12);
       }
       50% {
         box-shadow:
+          0 0 0 1px rgba(15, 23, 42, 0.4),
           0 0 0 4px rgba(56, 189, 248, 0.3),
           0 0 24px rgba(56, 189, 248, 0.6),
           inset 0 0 16px rgba(56, 189, 248, 0.2);
@@ -107,21 +221,123 @@
       0%, 100% { opacity: 0.72; transform: scale(0.92); }
       50% { opacity: 1; transform: scale(1.1); }
     }
+    @keyframes spotlightClickRipple {
+      0% {
+        opacity: 0.92;
+        transform: translate(-50%, -50%) scale(0.35);
+      }
+      100% {
+        opacity: 0;
+        transform: translate(-50%, -50%) scale(1.65);
+      }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      [data-pointer-confirmed="true"] .spotlight-pointer {
+        animation: pointerLand 135ms cubic-bezier(.2, .85, .3, 1.35);
+      }
+    }
+    @keyframes pointerLand {
+      from { opacity: 0; transform: scale(.65); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    #spotlight-root[data-accent="amber"] { --ann-color: #f59e0b; --ann-glow: rgba(245, 158, 11, 0.55); }
+    #spotlight-root[data-accent="emerald"] { --ann-color: #10b981; --ann-glow: rgba(16, 185, 129, 0.55); }
+    #spotlight-root[data-accent="rose"] { --ann-color: #f43f5e; --ann-glow: rgba(244, 63, 94, 0.55); }
+    #spotlight-root { --ann-color: #38bdf8; --ann-glow: rgba(56, 189, 248, 0.55); }
+    #spotlight-root[data-annotation="circle"] .spotlight-frame,
+    #spotlight-root[data-annotation="arrow"] .spotlight-frame,
+    #spotlight-root[data-annotation="step_pin"] .spotlight-frame {
+      opacity: 0;
+    }
+    .spotlight-annotation {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+      pointer-events: none;
+    }
+    .spotlight-annotation[hidden] { display: none; }
+    .spotlight-ann-circle {
+      fill: color-mix(in srgb, var(--ann-color) 12%, transparent);
+      stroke: var(--ann-color);
+      stroke-width: 3;
+      stroke-linecap: round;
+      stroke-dasharray: 196;
+      stroke-dashoffset: 0;
+      filter: drop-shadow(0 0 8px var(--ann-glow));
+      animation: spotlightDrawCircle 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+    .spotlight-ann-arrow-line {
+      stroke: var(--ann-color);
+      stroke-width: 3;
+      stroke-linecap: round;
+      filter: drop-shadow(0 0 6px var(--ann-glow));
+    }
+    .spotlight-ann-arrow-head {
+      fill: var(--ann-color);
+      filter: drop-shadow(0 0 6px var(--ann-glow));
+    }
+    .spotlight-ann-pin {
+      position: absolute;
+      min-width: 22px;
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--ann-color);
+      color: #0b1120;
+      font-size: 12px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      transform: translate(-50%, -50%);
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.42), 0 0 0 2px rgba(255, 255, 255, 0.92);
+      pointer-events: none;
+    }
+    .spotlight-ann-pin[hidden] { display: none; }
+    @keyframes spotlightDrawCircle {
+      from { stroke-dashoffset: 196; opacity: 0.4; }
+      to { stroke-dashoffset: 0; opacity: 1; }
+    }
     @media (prefers-reduced-motion: reduce) {
       .spotlight-frame,
-      .spotlight-dot {
+      .spotlight-dot,
+      .spotlight-ann-circle,
+      .spotlight-ripple,
+      .spotlight-ripple.is-active {
         animation: none;
+      }
+      .spotlight-ripple,
+      .spotlight-ripple.is-active {
+        opacity: 0.65;
+        transform: translate(-50%, -50%) scale(1);
       }
     }
   </style>
 </head>
 <body>
-  <div id="spotlight-root" data-phase="spotlight" data-visible="false" aria-hidden="true">
+  <div id="spotlight-root" data-phase="spotlight" data-mode="live" data-visible="false" data-has-point="false" aria-hidden="true">
     <div id="spotlight-badge" class="spotlight-badge" hidden>
       <span class="spotlight-dot"></span>
       <span id="spotlight-label">Avenlo 协同操作中</span>
     </div>
     <div id="spotlight-frame" class="spotlight-frame"></div>
+    <svg id="spotlight-annotation" class="spotlight-annotation" hidden>
+      <circle id="spotlight-ann-circle" class="spotlight-ann-circle" cx="0" cy="0" r="28" />
+      <line id="spotlight-ann-arrow-line" class="spotlight-ann-arrow-line" x1="0" y1="0" x2="0" y2="0" />
+      <polygon id="spotlight-ann-arrow-head" class="spotlight-ann-arrow-head" points="0,0 0,0 0,0" />
+    </svg>
+    <span id="spotlight-ann-pin" class="spotlight-ann-pin" hidden></span>
+    <div id="spotlight-bullseye" class="spotlight-bullseye" hidden>
+      <span id="spotlight-ripple" class="spotlight-ripple" hidden></span>
+      <span class="spotlight-crosshair-h"></span>
+      <span class="spotlight-crosshair-v"></span>
+      <span class="spotlight-ring"></span>
+      <span class="spotlight-core"></span>
+      <svg class="spotlight-pointer" width="16" height="16" viewBox="0 0 16 16">
+        <path d="M0 0 14.8 6.6 8.6 8.6 6.6 14.8Z" fill="#101d35" stroke="white" stroke-width="1.5" stroke-linejoin="round"/>
+      </svg>
+    </div>
   </div>
   <script type="module" src="./spotlight.js"></script>
 </body>

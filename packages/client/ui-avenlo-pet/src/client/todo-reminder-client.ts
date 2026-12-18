@@ -10,6 +10,12 @@ function reminderError(error: unknown): Error {
   return error instanceof Error ? error : new Error('Reminder operation interrupted', { cause: error })
 }
 
+function logReminderCleanup(scope: string, error: unknown): void {
+  if (!(error instanceof DOMException)) {
+    console.debug(`[ui-avenlo-pet] ${scope}:`, error)
+  }
+}
+
 /** Pet, owner token, and renderer generation eligible for reminder delivery. */
 export interface ReminderTarget { petId: string; ownerToken: string; generation: number }
 interface ReminderTargets {
@@ -193,10 +199,12 @@ export function installReminderAudioUnlock(): () => void {
     try {
       const audioCtx = acquireReminderAudioContext()
       if (audioCtx.state === 'suspended') {
-        void audioCtx.resume().catch(() => {})
+        void audioCtx.resume().catch((error: unknown) => {
+          logReminderCleanup('reminder AudioContext pre-warm resume deferred', error)
+        })
       }
-    } catch {
-      /* Ignore pre-warm AudioContext failures until explicit playback. */
+    } catch (error) {
+      logReminderCleanup('reminder AudioContext pre-warm skipped', error)
     }
   }
   window.addEventListener('pointerdown', onGesture, { capture: true, passive: true })
@@ -234,7 +242,7 @@ export async function playReminderPcm(
   if (!bytes.length || bytes.length % 2 !== 0 || bytes.length > 2_400_000) throw new Error('invalid reminder audio')
   const context = acquireReminderAudioContext()
   let levelTimer: ReturnType<typeof setInterval> | undefined
-  const playback = { started: false }
+  const playback = { started: false, autoplayBlocked: false }
   let sourceNode: AudioBufferSourceNode | undefined
   let analyzerNode: AnalyserNode | undefined
   try {
@@ -253,6 +261,7 @@ export async function playReminderPcm(
     }
     await new Promise<void>((resolve, reject) => {
       if (context.state !== 'running' && isBrowserColdStartAutoplayBlocked()) {
+        playback.autoplayBlocked = true
         reject(new Error('Audio context did not start'))
         return
       }
@@ -275,7 +284,11 @@ export async function playReminderPcm(
         if (ended) return
         ended = true
         signal.removeEventListener('abort', abort)
-        try { source.stop() } catch (_stopErr) { /* source may not have started */ }
+        try {
+          source.stop()
+        } catch (error) {
+          logReminderCleanup('reminder source.stop on abort skipped', error)
+        }
         reject(reminderError(signal.reason))
       }
       source.onended = () => { if (ended) return; ended = true; signal.removeEventListener('abort', abort); resolve() }
@@ -308,7 +321,7 @@ export async function playReminderPcm(
     if (analyzerNode !== undefined && typeof analyzerNode.disconnect === 'function') {
       analyzerNode.disconnect()
     }
-    if (!playback.started) {
+    if (!playback.started && !playback.autoplayBlocked) {
       discardReminderAudioContext(context)
     }
   }
@@ -330,7 +343,7 @@ export async function playReminderPcmStream(
 ): Promise<void> {
   signal.throwIfAborted()
   const context = acquireReminderAudioContext()
-  const playback = { started: false }
+  const playback = { started: false, autoplayBlocked: false }
   let levelTimer: ReturnType<typeof setInterval> | undefined
   let analyzerNode: AnalyserNode | undefined
   const activeSources = new Set<AudioBufferSourceNode>()
@@ -342,7 +355,11 @@ export async function playReminderPcmStream(
     resolvePlayback = resolve
     rejectPlayback = reject
   })
-  void playbackDone.catch(() => {})
+  const observeEarlyRejection = (phase: string) => (error: unknown): void => {
+    if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
+    console.debug(`[ui-avenlo-pet] reminder ${phase} early rejection (awaited later):`, error)
+  }
+  void playbackDone.catch(observeEarlyRejection('playbackDone'))
 
   const finishDone = (): void => {
     if (playbackSettled) return
@@ -371,6 +388,7 @@ export async function playReminderPcmStream(
     }
     abortResumeHandler = () => { failResume(signal.reason) }
     if (context.state !== 'running' && isBrowserColdStartAutoplayBlocked()) {
+      playback.autoplayBlocked = true
       failResume(new Error('Audio context did not start'))
     } else {
       resumeTimer = setTimeout(() => { failResume(new Error('Audio context resume timed out')) }, 8000)
@@ -394,12 +412,16 @@ export async function playReminderPcmStream(
       }, failResume)
     }
   })
-  void resumeWork.catch(() => {})
+  void resumeWork.catch(observeEarlyRejection('resumeWork'))
 
   const stopAllActiveSources = () => {
     for (const src of activeSources) {
       src.onended = null
-      try { src.stop() } catch (_stopErr) { /* source may not have started or already stopped */ }
+      try {
+        src.stop()
+      } catch (error) {
+        logReminderCleanup('reminder stream source.stop cleanup skipped', error)
+      }
       if (typeof src.disconnect === 'function') src.disconnect()
     }
     activeSources.clear()
@@ -511,7 +533,9 @@ export async function playReminderPcmStream(
         chunkIndex += 1
       }
     } finally {
-      void iterator.return?.().catch(() => {})
+      void iterator.return?.().catch((error: unknown) => {
+        logReminderCleanup('reminder stream iterator.return cleanup skipped', error)
+      })
     }
 
     signal.throwIfAborted()
@@ -533,7 +557,7 @@ export async function playReminderPcmStream(
     if (analyzerNode !== undefined && typeof analyzerNode.disconnect === 'function') {
       analyzerNode.disconnect()
     }
-    if (!playback.started) {
+    if (!playback.started && !playback.autoplayBlocked) {
       discardReminderAudioContext(context)
     }
   }

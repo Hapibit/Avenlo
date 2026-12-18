@@ -12,6 +12,21 @@ export interface KnowledgeCitation {
   readonly format: 'pdf'
 }
 
+/** Verified preview citation metadata for non-PDF documents rendered via `CitationPreviewModal`. */
+export interface KnowledgePreviewCitationEntry {
+  readonly workspaceId: string
+  readonly libraryId?: string
+  readonly libraryName?: string
+  readonly path: string
+  readonly sha256: string
+  readonly revisionId?: string
+  readonly format: string
+  readonly page?: number
+  readonly startLine?: number
+  readonly endLine?: number
+  readonly quote: string
+}
+
 /** Host-generated RAGLite version identity. */
 export const KNOWLEDGE_REVISION_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u
 
@@ -54,6 +69,67 @@ export function verifiedPdfCitations(
       ...(entryLibraryId === undefined ? {} : { libraryId: entryLibraryId }),
       ...(entryLibraryName === undefined ? {} : { libraryName: entryLibraryName }),
       path, sha256, revisionId, page, format,
+    })
+  }
+  return Array.from(citations.values())
+}
+
+/**
+ * Validate non-PDF citation preview entries attached by the Host for the active workspace or library.
+ * @param metadata - Recorded tool result metadata or settings search response.
+ * @param workspaceId - Workspace of the original Session or current view.
+ * @param libraryId - Optional standalone library ID when previewing outside a workspace context.
+ * @returns Unique verified non-PDF citation references carrying bounded quote text and line/page coordinates.
+ */
+export function verifiedPreviewCitations(
+  metadata: unknown,
+  workspaceId: string,
+  libraryId?: string,
+): readonly KnowledgePreviewCitationEntry[] {
+  if (!isRecord(metadata) || !Array.isArray(metadata.avenloKnowledgePreviewCitations)) return []
+  const citations = new Map<string, KnowledgePreviewCitationEntry>()
+  for (const value of metadata.avenloKnowledgePreviewCitations.slice(0, 20) as unknown[]) {
+    if (!isRecord(value)) continue
+    const { path, sha256, format, quote } = value
+    const entryLibraryId = typeof value.libraryId === 'string' && KNOWLEDGE_REVISION_ID.test(value.libraryId)
+      ? value.libraryId
+      : undefined
+    const entryLibraryName = typeof value.libraryName === 'string' && value.libraryName.trim() !== ''
+      ? value.libraryName
+      : undefined
+    const revisionId = typeof value.revisionId === 'string' && KNOWLEDGE_REVISION_ID.test(value.revisionId)
+      ? value.revisionId
+      : undefined
+    const ownerMatches = (value.workspaceId === workspaceId && (workspaceId !== '' || entryLibraryId !== undefined))
+      || (libraryId !== undefined && entryLibraryId !== undefined && entryLibraryId === libraryId)
+    if (!ownerMatches || typeof format !== 'string' || format === 'pdf' || format.trim() === ''
+      || typeof path !== 'string'
+      || /[\\:\p{Cc}]/u.test(path) || path.split('/').some(part => part === '' || part === '.' || part === '..')
+      || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(sha256)
+      || typeof quote !== 'string' || quote.trim() === '') continue
+    const page = typeof value.page === 'number' && Number.isSafeInteger(value.page) && value.page >= 1
+      ? value.page
+      : undefined
+    const startLine = typeof value.startLine === 'number' && Number.isSafeInteger(value.startLine) && value.startLine >= 1
+      ? value.startLine
+      : undefined
+    const endLine = typeof value.endLine === 'number' && Number.isSafeInteger(value.endLine) && value.endLine >= 1
+      ? value.endLine
+      : undefined
+    const trimmedQuote = quote.trim().slice(0, 280)
+    const key = JSON.stringify([entryLibraryId ?? '', path, sha256, page ?? null, startLine ?? null, trimmedQuote.slice(0, 80)])
+    citations.set(key, {
+      workspaceId: typeof value.workspaceId === 'string' ? value.workspaceId : workspaceId,
+      ...(entryLibraryId === undefined ? {} : { libraryId: entryLibraryId }),
+      ...(entryLibraryName === undefined ? {} : { libraryName: entryLibraryName }),
+      path,
+      sha256,
+      ...(revisionId === undefined ? {} : { revisionId }),
+      format,
+      ...(page === undefined ? {} : { page }),
+      ...(startLine === undefined ? {} : { startLine }),
+      ...(endLine === undefined ? {} : { endLine }),
+      quote: trimmedQuote,
     })
   }
   return Array.from(citations.values())

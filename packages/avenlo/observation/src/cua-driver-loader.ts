@@ -10,12 +10,17 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ObservationError } from './types.ts'
 import type { CuaDriverInstance, CuaDriverModule } from './types.ts'
+import { reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 
 const CUA_DRIVER_PACKAGE_SPECIFIER = '@trycua/cua-driver'
 const PNPM_CUA_DRIVER_ENTRY_RE = /^@trycua\+cua-driver@0\.28\.0/u
 const ASAR_SEGMENT_RE = /([\\/])app\.asar(?=[\\/])/u
 const KOFFI_PACKAGE_SPECIFIER = 'koffi'
 const PNPM_KOFFI_ENTRY_RE = /^koffi@3\.1\.1(?:_|$)/u
+/** Win32 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` sentinel handle (`(DPI_AWARENESS_CONTEXT)-4`). */
+export const WIN32_DPI_AWARENESS_CONTEXT_PER_MONITOR_V2 = -4
+
+let processDpiAwarenessAttempted = false
 
 /** Structural `koffi` native FFI library handle interface. */
 export interface KoffiDllLike {
@@ -161,6 +166,59 @@ export function loadWin32KoffiModule(options: LoadWin32KoffiOptions = {}): Koffi
 }
 
 /**
+ * Promote the current Windows process to Per-Monitor DPI Awareness v2 so `GetSystemMetrics`,
+ * `GetCursorPos`, `SendInput`, and `BitBlt` operate in the same physical coordinate space as
+ * `@trycua/cua-driver` window bounds on HiDPI multi-monitor displays.
+ * Falls back to `SetProcessDPIAware()` on older Windows builds and ignores `0` when the host
+ * (e.g. Electron) has already locked process DPI awareness.
+ * @param user32 - Loaded `user32.dll` handle from `koffi`.
+ * @param options - Optional cache bypass for deterministic unit testing with mock DLL handles.
+ * @returns `true` if a DPI awareness Win32 call succeeded or returned a non-zero status.
+ */
+export function ensureWin32PerMonitorDpiAwareness(
+  user32: KoffiDllLike,
+  options: { readonly bypassCache?: boolean } = {},
+): boolean {
+  if (!options.bypassCache && processDpiAwarenessAttempted) return true
+  if (!options.bypassCache) processDpiAwarenessAttempted = true
+  let contextApplied = false
+  try {
+    const setDpiCtx = user32.func('SetProcessDpiAwarenessContext', 'int', ['intptr'])
+    const raw = setDpiCtx(WIN32_DPI_AWARENESS_CONTEXT_PER_MONITOR_V2)
+    contextApplied = typeof raw === 'number' ? raw !== 0 : Boolean(raw)
+  } catch {
+    contextApplied = false
+  }
+  if (contextApplied) return true
+  try {
+    const setDpiAware = user32.func('SetProcessDPIAware', 'int', [])
+    const raw = setDpiAware()
+    return typeof raw === 'number' ? raw !== 0 : Boolean(raw)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Convenience helper initializing Per-Monitor DPI Awareness v2 on Windows using `loadWin32KoffiModule`.
+ * Safe no-op on non-Windows platforms or when `koffi` is unavailable.
+ * @param options - Optional directory and `directRequire` test seams passed to `loadWin32KoffiModule`.
+ * @returns `true` if DPI awareness initialization was invoked cleanly.
+ */
+export function ensureCurrentProcessDpiAware(options: LoadWin32KoffiOptions = {}): boolean {
+  if (process.platform !== 'win32') return false
+  const bypassCache = options.directRequire !== undefined || options.startDir !== undefined
+  if (!bypassCache && processDpiAwarenessAttempted) return true
+  const koffi = loadWin32KoffiModule(options)
+  if (koffi === null) return false
+  try {
+    return ensureWin32PerMonitorDpiAwareness(koffi.load('user32.dll'), { bypassCache })
+  } catch {
+    return false
+  }
+}
+
+/**
  * Walk upward from `startDir` (stopping at repository root `pnpm-workspace.yaml` or `.git`)
  * to locate `@trycua+cua-driver@0.28.0*` inside `node_modules/.pnpm` when workspace linking is absent.
  * Never traverses `packages/experimental/*`.
@@ -214,8 +272,9 @@ function readCuaDriverPackageEntryRelative(pkgJsonPath: string): string {
     if (typeof mainField === 'string' && mainField.length > 0) {
       return mainField
     }
-  } catch {
+  } catch (error) {
     // Fall back to the canonical package entry when package.json cannot be parsed.
+    reportObservationUnexpectedFallback('cua-driver package.json parse fallback', error, 'fs')
   }
   return './dist/index.js'
 }

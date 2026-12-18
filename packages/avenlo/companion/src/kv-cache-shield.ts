@@ -15,6 +15,7 @@ import type {
   UserAddressEntry,
   MoodState,
 } from './types.ts'
+import { bucketMinutesStep, lruSet, pickDefined } from './shared.ts'
 
 /** 静态搭子表达边界段落名称，挂载在较低排序的 `systemPrompt.section` 以常驻前缀缓存。 */
 export const COMPANION_PERSONA_STATIC_SECTION_NAME = 'avenlo-companion:persona-static'
@@ -88,22 +89,11 @@ function normalizeNonNegativeDuration(value: number | undefined, fallback: numbe
 }
 
 function bucketDesktopPulseMinutesInternal(rawMinutes: number): number {
-  if (!Number.isFinite(rawMinutes)) return 0
-  const minutes = Math.max(0, Math.trunc(rawMinutes))
-  if (minutes >= 90) return 90
-  if (minutes >= 60) return 60
-  if (minutes >= 30) return 30
-  if (minutes >= 15) return 15
-  return 0
+  return bucketMinutesStep(rawMinutes, [90, 60, 30, 15])
 }
 
 function bucketTutoringMinutesInternal(rawMinutes: number): number {
-  if (!Number.isFinite(rawMinutes)) return 0
-  const minutes = Math.max(0, Math.trunc(rawMinutes))
-  if (minutes >= 60) return 60
-  if (minutes >= 20) return 20
-  if (minutes >= 5) return 5
-  return 0
+  return bucketMinutesStep(rawMinutes, [60, 20, 5])
 }
 
 function moodTier(value: number): 'low' | 'mid' | 'high' {
@@ -293,77 +283,30 @@ export interface ExpressionBodyCue {
  * @returns 非基线显著体感线索，或平稳/关闭时的 `undefined`。
  */
 export function summarizeBodyCue(body: ExpressionBodyCueInput | undefined): ExpressionBodyCue | undefined {
-  if (body === undefined || body.enabled === false || body.config?.enabled === false || body.moodEnabled === false) {
-    return undefined
-  }
+  if (body === undefined || body.enabled === false || body.config?.enabled === false || body.moodEnabled === false) return undefined
   const tags: string[] = []
   const cues: string[] = []
-  if (body.phase === 'period') {
-    tags.push('period')
-    cues.push('生理期状态：语气更温和柔软，照顾自身节律但不拿不适推脱用户任务')
-  } else if (body.phase === 'pms') {
-    tags.push('pms')
-    cues.push('经前敏感期：情绪略易波动，保持大白话坦诚与稳住耐心')
-  }
-  if (typeof body.pain === 'number' && Number.isFinite(body.pain) && body.pain > 0) {
-    tags.push('pain')
-    cues.push('带轻微不适：说话简洁省力，不硬撑夸张')
-  }
-  if (typeof body.physical?.sleepiness === 'number' && Number.isFinite(body.physical.sleepiness) && body.physical.sleepiness >= 0.65) {
-    tags.push('sleepy')
-    cues.push('较困倦：回复更短平直给重点')
-  }
-  if (typeof body.physical?.hunger === 'number' && Number.isFinite(body.physical.hunger) && body.physical.hunger >= 0.65) {
-    tags.push('hungry')
-    cues.push('有点饿：语感带点生活气但不抢用户主线')
-  }
-  if (typeof body.physical?.thirst === 'number' && Number.isFinite(body.physical.thirst) && body.physical.thirst >= 0.60) {
-    tags.push('thirsty')
-    cues.push('有点渴：口吻简短清爽')
-  }
-  const derivedMap = new Map<string, number>()
-  for (const metric of body.derived ?? []) {
-    if (typeof metric.value === 'number' && Number.isFinite(metric.value)) {
-      derivedMap.set(metric.key, metric.value)
-    }
-  }
-  const energy = derivedMap.get('energy')
-  if (energy !== undefined && energy < 35) {
-    tags.push('low-energy')
-    cues.push('精力偏低：精简措辞、少绕弯')
-  }
-  const irritability = derivedMap.get('irritability')
-  if (irritability !== undefined && irritability >= 60) {
-    tags.push('irritable')
-    cues.push('易怒阈值偏高：可带轻微吐槽，但就事论事不迁怒用户')
-  }
-  const loneliness = derivedMap.get('loneliness')
-  if (loneliness !== undefined && loneliness >= 65) {
-    tags.push('lonely')
-    cues.push('略感孤单：回应更珍视真实交流连接')
-  }
-  const clinginess = derivedMap.get('clinginess')
-  if (clinginess !== undefined && clinginess >= 70) {
-    tags.push('clingy')
-    cues.push('黏人度偏高：语气更亲近贴合，但不打扰正事')
-  }
-  const notableSymptoms = (body.symptoms ?? [])
-    .map(item => item.trim())
-    .filter(item => item.length > 0 && DISCOMFORT_SYMPTOMS.has(item))
+  const add = (cond: boolean, tag: string, cue: string) => { if (cond) { tags.push(tag); cues.push(cue) } }
+  const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+  add(body.phase === 'period', 'period', '生理期状态：语气更温和柔软，照顾自身节律但不拿不适推脱用户任务')
+  add(body.phase === 'pms', 'pms', '经前敏感期：情绪略易波动，保持大白话坦诚与稳住耐心')
+  add(fin(body.pain) && body.pain > 0, 'pain', '带轻微不适：说话简洁省力，不硬撑夸张')
+  add(fin(body.physical?.sleepiness) && body.physical.sleepiness >= 0.65, 'sleepy', '较困倦：回复更短平直给重点')
+  add(fin(body.physical?.hunger) && body.physical.hunger >= 0.65, 'hungry', '有点饿：语感带点生活气但不抢用户主线')
+  add(fin(body.physical?.thirst) && body.physical.thirst >= 0.60, 'thirsty', '有点渴：口吻简短清爽')
+  const derivedMap = new Map((body.derived ?? []).filter(m => fin(m.value)).map(m => [m.key, m.value]))
+  const metric = (k: string) => derivedMap.get(k)
+  add((metric('energy') ?? 100) < 35, 'low-energy', '精力偏低：精简措辞、少绕弯')
+  add((metric('irritability') ?? 0) >= 60, 'irritable', '易怒阈值偏高：可带轻微吐槽，但就事论事不迁怒用户')
+  add((metric('loneliness') ?? 0) >= 65, 'lonely', '略感孤单：回应更珍视真实交流连接')
+  add((metric('clinginess') ?? 0) >= 70, 'clingy', '黏人度偏高：语气更亲近贴合，但不打扰正事')
+  const notableSymptoms = (body.symptoms ?? []).map(item => item.trim()).filter(item => item.length > 0 && DISCOMFORT_SYMPTOMS.has(item))
   const uniqueSymptoms = [...new Set(notableSymptoms)].sort(compareCodeUnits).slice(0, 2)
   if (uniqueSymptoms.length > 0) {
     tags.push(`sym:${uniqueSymptoms.join(',')}`)
-    if (cues.length === 0) {
-      cues.push(`近期体感（${uniqueSymptoms.join('、')}）：说话自然坦诚，按实际节奏配合`)
-    } else {
-      cues.push(`伴随体感（${uniqueSymptoms.join('、')}）`)
-    }
+    cues.push(cues.length === 0 ? `近期体感（${uniqueSymptoms.join('、')}）：说话自然坦诚，按实际节奏配合` : `伴随体感（${uniqueSymptoms.join('、')}）`)
   }
-  if (tags.length === 0) return undefined
-  return {
-    key: tags.join('|'),
-    cue: cues.join('；'),
-  }
+  return tags.length === 0 ? undefined : { key: tags.join('|'), cue: cues.join('；') }
 }
 
 /**
@@ -497,7 +440,7 @@ export function buildExpressionSemanticFingerprint(
   const canonicalAddresses = (input.userAddresses ?? [])
     .map(entry => ({
       name: entry.name.trim(),
-      ...(entry.scene === undefined || entry.scene === 'default' ? {} : { scene: entry.scene }),
+      ...pickDefined({ scene: entry.scene === undefined || entry.scene === 'default' ? undefined : entry.scene }),
     }))
     .filter(entry => entry.name.length > 0)
 
@@ -521,7 +464,7 @@ export function buildExpressionSemanticFingerprint(
     silent: input.silent,
     styleLength: input.styleLength ?? 'normal',
     subjectiveInsights: input.silent ? [] : canonicalizeStringSet(input.subjectiveInsights),
-    ...(canonicalAddresses.length === 0 ? {} : { userAddresses: canonicalAddresses }),
+    ...pickDefined({ userAddresses: canonicalAddresses.length === 0 ? undefined : canonicalAddresses }),
   })
 
   const ambientKey = canonicalJsonStringify({
@@ -774,71 +717,31 @@ export class CompanionContextCache {
     const bucket = this.touchSession(sessionId)
     const existing = bucket[slot]
 
-    if (existing === undefined) {
-      const rendered = render()
-      bucket[slot] = {
-        urgentKey: fingerprint.urgentKey,
-        ambientKey: fingerprint.ambientKey,
-        rendered,
-        renderedAt: safeNow,
-      }
-      this.missCount += 1
-      return { text: rendered, hit: false, suppressedJitter: false, reason: 'cold' }
+    const saveEntry = (rendered: string, reason: CompanionContextCacheResult['reason'], hit = false): CompanionContextCacheResult => {
+      bucket[slot] = { urgentKey: fingerprint.urgentKey, ambientKey: fingerprint.ambientKey, rendered, renderedAt: safeNow }
+      if (hit) this.hitCount += 1
+      else this.missCount += 1
+      return { text: rendered, hit, suppressedJitter: false, reason }
     }
-
-    if (existing.urgentKey !== fingerprint.urgentKey) {
-      const rendered = render()
-      bucket[slot] = {
-        urgentKey: fingerprint.urgentKey,
-        ambientKey: fingerprint.ambientKey,
-        rendered,
-        renderedAt: safeNow,
-      }
-      this.missCount += 1
-      return { text: rendered, hit: false, suppressedJitter: false, reason: 'urgent-change' }
-    }
-
+    if (existing === undefined) return saveEntry(render(), 'cold')
+    if (existing.urgentKey !== fingerprint.urgentKey) return saveEntry(render(), 'urgent-change')
     if (existing.ambientKey === fingerprint.ambientKey) {
       this.hitCount += 1
       return { text: existing.rendered, hit: true, suppressedJitter: false, reason: 'cached' }
     }
-
     const elapsed = safeNow - existing.renderedAt
     if (elapsed >= 0 && elapsed < this.freezeWindowMs) {
       this.hitCount += 1
       this.suppressedJitterCount += 1
       return { text: existing.rendered, hit: true, suppressedJitter: true, reason: 'frozen-ambient' }
     }
-
     const rendered = render()
-    bucket[slot] = {
-      urgentKey: fingerprint.urgentKey,
-      ambientKey: fingerprint.ambientKey,
-      rendered,
-      renderedAt: safeNow,
-    }
-    if (rendered === existing.rendered) {
-      this.hitCount += 1
-      return { text: rendered, hit: true, suppressedJitter: false, reason: 'cached' }
-    }
-    this.missCount += 1
-    return { text: rendered, hit: false, suppressedJitter: false, reason: 'ambient-refresh' }
+    return saveEntry(rendered, rendered === existing.rendered ? 'cached' : 'ambient-refresh', rendered === existing.rendered)
   }
 
   private touchSession(sessionId: string): SessionCacheBucket {
-    const existing = this.sessions.get(sessionId)
-    if (existing !== undefined) {
-      this.sessions.delete(sessionId)
-      this.sessions.set(sessionId, existing)
-      return existing
-    }
-    const created: SessionCacheBucket = {}
-    this.sessions.set(sessionId, created)
-    while (this.sessions.size > this.maxSessions) {
-      const oldest = this.sessions.keys().next()
-      if (oldest.done) break
-      this.sessions.delete(oldest.value)
-    }
-    return created
+    const bucket = this.sessions.get(sessionId) ?? {}
+    lruSet(this.sessions, sessionId, bucket, this.maxSessions)
+    return bucket
   }
 }

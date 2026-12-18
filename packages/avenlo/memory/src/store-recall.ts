@@ -6,29 +6,24 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { createBM25ScoredIndex, prepareBM25Tokens, type WeightedToken } from './bm25.ts'
+import { AssociativeGraphIndex, mergeAssociativeScoredHits } from './associative-consolidation.ts'
+import { createBM25ScoredIndex, MIN_BM25_SCORE, prepareBM25Tokens, type WeightedToken } from './bm25.ts'
 import type { TurnCompartment } from './confirmation-policy.ts'
 import { memoryId, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { embedTextsDetailed, type EmbeddingConfig, type ResolvedMemoryEmbedding } from './embedding.ts'
 import { recordVisible } from './evolution.ts'
 import { isSessionSource } from './store-evolution.ts'
 import { extractEntityKeys } from './fsrs.ts'
+import { filterLiveModelIndexEntries, isAbortError, matchesDomainAndTopic, normalizeTopicFilter, pickDefined, touchLruMap } from './internal-helpers.ts'
 import { preferenceScore, type MemoryPreferencesDocument } from './preferences.ts'
 import { inferRecallQueryDomain } from './retrieval-harness.ts'
 import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { SemanticCandidate, SemanticIndex } from './semantic.ts'
 import type { ActiveSlotProfile } from './slot-firewall.ts'
 import {
-  buildActiveCoreCandidates,
-  buildCoreSnippets,
-  buildStableContextCacheKey,
-  computeStableContextParts,
-  rankAndFormatAsyncRecalledContextDetailed,
-  renderRelevantContextDetailedFromHits,
-  renderStableWithFrozenCoreText,
-  sanitizeRecallQuery,
-  type ActiveCoreCandidate,
-  type RecalledContextResult,
+  buildActiveCoreCandidates, buildCoreSnippets, buildStableContextCacheKey, computeStableContextParts,
+  rankAndFormatAsyncRecalledContextDetailed, renderRelevantContextDetailedFromHits, renderStableWithFrozenCoreText,
+  sanitizeRecallQuery, type ActiveCoreCandidate, type RecalledContextResult,
 } from './store-context.ts'
 export type { RecalledContextResult } from './store-context.ts'
 import { newerIsoTimestamp, semanticRevision } from './store-lifecycle.ts'
@@ -38,16 +33,10 @@ import {
   rankLexicalAndPprSearch,
 } from './store-overview.ts'
 import type { MemoryUsageTracker } from './store-usage.ts'
+import { computeFadeMemTieBreakBonus } from './surprise-fade.ts'
 import type {
-  MemoryCategory,
-  MemoryId,
-  MemoryIndexEntry,
-  MemoryLimits,
-  MemoryPreference,
-  MemoryRecallOutcome,
-  MemoryRecord,
-  MemoryScope,
-  MemoryView,
+  MemoryCategory, MemoryDomain, MemoryId, MemoryIndexEntry, MemoryLimits, MemoryPreference, MemoryRecallOutcome,
+  MemoryRecord, MemoryScope, MemoryView,
 } from './types.ts'
 import { isRecordValidAtTime, memoryValidity } from './validity.ts'
 
@@ -361,6 +350,65 @@ export interface ResolvedStoreRuntimeConfig {
   readonly resolveEmbeddingFn: () => ResolvedMemoryEmbedding
 }
 
+interface StableContextCacheParams {
+  readonly memories: MemoryDocument
+  readonly recent: RecentDocument
+  readonly stableContextGeneration: number
+  readonly prefsGeneration: number
+  readonly sessionId: SessionId
+  readonly visible: ReadonlySet<number>
+  readonly resolvedView: MemoryView
+  readonly maxBytes: number
+  readonly slotProfileKey?: string | undefined
+  readonly codeDriftKey?: string | undefined
+  readonly renderCore: (budget: number) => { readonly text: string; readonly ids: ReadonlySet<MemoryId> }
+  readonly renderRecent: (budget: number) => string
+}
+
+interface StableContextCacheEntry {
+  readonly stableContextGeneration: number
+  readonly prefsGeneration: number
+  readonly recentRef: RecentDocument
+  readonly minExpiresAt: number
+  readonly text: string
+  readonly recentText: string
+  readonly coreText: string
+  readonly coreIds: ReadonlySet<MemoryId>
+  coreSnippets?: ReadonlyMap<MemoryId, string>
+  candidates?: readonly ActiveCoreCandidate[]
+}
+
+function viewCacheKey(resolvedView: MemoryView, categoryTag?: string): string {
+  const lens = resolvedView.lens !== undefined && resolvedView.lens !== 'full' ? `|lens:${resolvedView.lens}` : ''
+  const muted = resolvedView.mutedIds !== undefined && resolvedView.mutedIds.size > 0
+    ? `|muted:${[...resolvedView.mutedIds].sort().join(',')}`
+    : ''
+  const cat = categoryTag === undefined ? '' : `|${categoryTag}`
+  return `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}${cat}${lens}${muted}`
+}
+
+function resolveCandidateScopes(
+  scopeById: ReadonlyMap<string, MemoryScope>,
+  candidateIds?: readonly string[],
+): MemoryScope[] {
+  const batchScopes = candidateIds?.map(id => scopeById.get(id))
+  return batchScopes !== undefined && batchScopes.every((s): s is MemoryScope => s !== undefined)
+    ? batchScopes
+    : []
+}
+
+function computeMemRlUtilityMultiplier(
+  usageTracker: MemoryUsageTracker,
+  id: MemoryId,
+  record: MemoryRecord | undefined,
+): number {
+  const base = usageTracker.utilityMultiplierOf(id)
+  const stage = record !== undefined && isProceduralSkillCandidate(record)
+    ? computeMemRlProceduralMultiplier(base)
+    : base
+  return record === undefined ? stage : stage * usageTracker.beliefMultiplierOf(record)
+}
+
 /**
  * Validate `MemoryLimits` recent bounds and optional static embedding settings,
  * returning the active embedding route resolver function.
@@ -397,8 +445,7 @@ export function resolveStoreLimitsAndEmbedding(
       embeddingConfig = {
         baseUrl,
         model,
-        ...(apiKey ? { apiKey } : {}),
-        ...(dims === undefined ? {} : { dimensions: dims }),
+        ...pickDefined({ apiKey: apiKey || undefined, dimensions: dims }),
       }
     }
   }
@@ -418,7 +465,7 @@ export function resolveStoreLimitsAndEmbedding(
   return {
     maxItems,
     maxBytes,
-    ...(embeddingConfig === undefined ? {} : { embeddingConfig }),
+    ...pickDefined({ embeddingConfig }),
     resolveEmbeddingFn,
   }
 }
@@ -434,12 +481,15 @@ export function selectRecallRecordsFromDocument(params: {
   readonly selectedIds: readonly MemoryId[]
   readonly currentView: MemoryView
   readonly category?: MemoryCategory
+  readonly domain?: MemoryDomain
+  readonly topic?: string
   readonly limit: number
   readonly updateUsageInPlace: boolean
   readonly usageTracker: MemoryUsageTracker
   readonly byId?: ReadonlyMap<MemoryId, MemoryRecord>
 }): MemoryRecord[] {
-  const { document, selectedIds, currentView, category, limit, updateUsageInPlace, usageTracker } = params
+  const { document, selectedIds, currentView, category, domain, topic, limit, updateUsageInPlace, usageTracker } = params
+  const topicFilter = normalizeTopicFilter(topic)
   const byId = params.byId ?? new Map(document.records.map(candidate => [candidate.id, candidate]))
   const active = memoryValidity(document)
   const now = updateUsageInPlace ? new Date(Date.now()).toISOString() : undefined
@@ -447,7 +497,7 @@ export function selectRecallRecordsFromDocument(params: {
   for (const id of selectedIds) {
     const row = byId.get(id)
     if (row === undefined || !active(row.id) || !recordVisible(row, currentView)) continue
-    if (category !== undefined && row.category !== category) continue
+    if ((category !== undefined && row.category !== category) || !matchesDomainAndTopic(row, domain, topicFilter)) continue
     if (now !== undefined) {
       row.lastUsedAt = newerIsoTimestamp(usageTracker.effectiveLastUsedAtOf(row), now)
       row.useCount = usageTracker.effectiveUseCountOf(row) + 1
@@ -494,10 +544,28 @@ export function selectMatchedRecordsByIds(params: {
   return matched
 }
 
-/**
- * Encapsulates in-memory retrieval caches (`bm25Cache`, `tokenCache`, `modelIndexCache`,
- * `stableContextCache`, `cachedLiveIndex`) and hybrid lexical/vector recall selection.
- */
+interface RenderRecalledAsyncBase {
+  readonly sessionId: SessionId
+  readonly visible: ReadonlySet<number>
+  readonly query: string
+  readonly view: MemoryView
+  readonly maxBytes?: number
+  readonly maxBytesCap: number
+  readonly limit: number
+  readonly signal?: AbortSignal
+  readonly excludeTexts?: ReadonlySet<string>
+  readonly coreIds: ReadonlySet<MemoryId>
+  readonly embeddingMode: ResolvedMemoryEmbedding['mode']
+  readonly preferences: readonly MemoryPreference[]
+  readonly usageTracker: MemoryUsageTracker
+  readonly recallReadOnly: (cleaned: string, candidateLimit: number, combinedSignal: AbortSignal) => Promise<MemoryRecallOutcome>
+}
+
+function toSemanticCandidates(records: readonly MemoryRecord[]): SemanticCandidate[] {
+  return records.map(item => ({ id: item.id, revision: semanticRevision(item), text: item.text }))
+}
+
+/** Encapsulates in-memory retrieval caches and hybrid lexical/vector recall selection. */
 export class MemoryRecallEngine {
   private readonly modelIndexCache = new Map<
     string,
@@ -516,21 +584,7 @@ export class MemoryRecallEngine {
   private bm25CacheInvalidations = 0
   private bm25QueryReuseHits = 0
   private bm25QueryRawExecutions = 0
-  private readonly stableContextCache = new Map<
-    string,
-    {
-      readonly stableContextGeneration: number
-      readonly prefsGeneration: number
-      readonly recentRef: RecentDocument
-      readonly minExpiresAt: number
-      readonly text: string
-      readonly recentText: string
-      readonly coreText: string
-      readonly coreIds: ReadonlySet<MemoryId>
-      coreSnippets?: ReadonlyMap<MemoryId, string>
-      candidates?: readonly ActiveCoreCandidate[]
-    }
-  >()
+  private readonly stableContextCache = new Map<string, StableContextCacheEntry>()
   private readonly frozenStableContextCache = new Map<
     string,
     {
@@ -546,6 +600,7 @@ export class MemoryRecallEngine {
     string,
     {
       readonly docRef: MemoryDocument
+      readonly builtAt: number
       readonly minExpiresAt: number
       readonly records: MemoryRecord[]
       readonly hasTemporalBounds: boolean
@@ -557,6 +612,7 @@ export class MemoryRecallEngine {
     MemoryRecord,
     { readonly text: string; readonly tokens: ReadonlySet<string> }
   >()
+  readonly associativeIndex = new AssociativeGraphIndex()
   private cachedLiveIndex?: {
     readonly docRef: MemoryDocument
     readonly minExpiresAt: number
@@ -610,137 +666,59 @@ export class MemoryRecallEngine {
     return idx.bySession.get(sessionId) ?? EMPTY_SEQ_SET
   }
 
-  private getPreferencesMap(
-    preferencesDoc: MemoryPreferencesDocument,
-    prefsGeneration: number,
-  ): ReadonlyMap<string, MemoryPreference> {
-    if (
-      this.cachedPrefsMap !== undefined
-      && this.cachedPrefsDoc === preferencesDoc
-      && this.cachedPrefsGen === prefsGeneration
-    ) {
-      return this.cachedPrefsMap
-    }
+  private getPreferencesMap(doc: MemoryPreferencesDocument, gen: number): ReadonlyMap<string, MemoryPreference> {
+    if (this.cachedPrefsMap !== undefined && this.cachedPrefsDoc === doc && this.cachedPrefsGen === gen) return this.cachedPrefsMap
     const map = new Map<string, MemoryPreference>()
-    for (const item of preferencesDoc.items) {
-      map.set(item.factId, item)
-    }
-    this.cachedPrefsDoc = preferencesDoc
-    this.cachedPrefsGen = prefsGeneration
-    this.cachedPrefsMap = map
+    for (const item of doc.items) map.set(item.factId, item)
+    this.cachedPrefsDoc = doc; this.cachedPrefsGen = gen; this.cachedPrefsMap = map
     return map
   }
 
-  /**
-   * Hydrate cached model-index aliases/tags from SQLite on store open.
-   * @param runtimeDb - SQLite runtime sidecar database for the memory store.
-   */
+  /** Hydrate cached model-index aliases/tags from SQLite on store open. */
   hydrateModelIndex(runtimeDb: MemoryRuntimeDb): void {
-    const hydratedModelIndex = runtimeDb.loadModelIndexMap()
-    for (const [cardId, entry] of hydratedModelIndex.entries()) {
-      this.modelIndexCache.set(cardId, entry)
-    }
+    for (const [cardId, entry] of runtimeDb.loadModelIndexMap().entries()) this.modelIndexCache.set(cardId, entry)
   }
 
-  /**
-   * Reload cached model-index entries from SQLite during cross-process disk sync.
-   * @param runtimeDb - SQLite runtime sidecar database to reload from.
-   * @param allowCreate - Whether missing sidecar database tables may be initialized on read.
-   * @returns `true` when model-index entries were reloaded successfully; otherwise `false`.
-   */
+  /** Reload cached model-index entries from SQLite during cross-process disk sync. */
   reloadModelIndexFromDb(runtimeDb: MemoryRuntimeDb, allowCreate: boolean): boolean {
     const loadedModelIndex = runtimeDb.tryLoadModelIndexMap(allowCreate)
     if (loadedModelIndex === undefined) return false
     this.modelIndexCache.clear()
-    for (const [cardId, entry] of loadedModelIndex.entries()) {
-      this.modelIndexCache.set(cardId, entry)
-    }
+    for (const [cardId, entry] of loadedModelIndex.entries()) this.modelIndexCache.set(cardId, entry)
     return true
   }
 
   private composedTextFor(item: MemoryRecord): string {
     const modelExtra = this.modelIndexCache.get(item.id)
     return [
-      item.text,
-      item.topic ?? '',
-      item.proceduralSkill?.goal ?? '',
-      ...(item.tags ?? []),
-      ...(modelExtra?.tags ?? []),
-      ...(modelExtra?.aliases ?? []),
+      item.text, item.topic ?? '', item.proceduralSkill?.goal ?? '',
+      ...(item.tags ?? []), ...(modelExtra?.tags ?? []), ...(modelExtra?.aliases ?? []),
     ].filter(Boolean).join(' ')
   }
 
-  /**
-   * Clear BM25 view cache and prune stale token entries after a committed store change.
-   * @param memories - Latest committed memory document snapshot.
-   */
+  /** Clear BM25 view cache and prune stale token entries after a committed store change. */
   onContentChanged(memories: MemoryDocument): void {
-    this.bm25Cache.clear()
-    this.effectiveViewCache.clear()
-    this.bm25CacheInvalidations += 1
+    this.bm25Cache.clear(); this.effectiveViewCache.clear(); this.bm25CacheInvalidations += 1
     const activeTexts = new Map<MemoryId, string>()
-    for (const row of memories.records) {
-      if (row.status === 'active') activeTexts.set(row.id, this.composedTextFor(row))
-    }
-    for (const [id, entry] of this.tokenCache) {
-      if (activeTexts.get(id) !== entry.text) this.tokenCache.delete(id)
-    }
+    for (const row of memories.records) if (row.status === 'active') activeTexts.set(row.id, this.composedTextFor(row))
+    for (const [id, entry] of this.tokenCache) if (activeTexts.get(id) !== entry.text) this.tokenCache.delete(id)
   }
 
-  /**
-   * Return current BM25 cache keys in LRU order for read-only diagnostics and tests.
-   * @returns Ordered list of active BM25 cache keys from oldest to most recently used.
-   */
-  bm25CacheKeys(): readonly string[] {
-    return [...this.bm25Cache.keys()]
-  }
-
-  /**
-   * Return read-only BM25 cache hit/build/invalidation counters for diagnostics and tests.
-   * @returns Snapshot of BM25 cache entry count, hits, builds, and invalidations.
-   */
+  bm25CacheKeys(): readonly string[] { return [...this.bm25Cache.keys()] }
   getBM25CacheStats(): BM25CacheStats {
-    return {
-      entries: this.bm25Cache.size,
-      hits: this.bm25CacheHits,
-      builds: this.bm25CacheBuilds,
-      invalidations: this.bm25CacheInvalidations,
-    }
+    const { size: entries } = this.bm25Cache
+    return { entries, hits: this.bm25CacheHits, builds: this.bm25CacheBuilds, invalidations: this.bm25CacheInvalidations }
   }
-
-  /**
-   * Return read-only per-query BM25 scored-hit reuse vs raw scoring execution counts for diagnostics and tests.
-   * @returns Counts of cached query reuses and raw scoring evaluations.
-   */
   getBM25QueryReuseStats(): { readonly hits: number; readonly rawExecutions: number } {
-    return {
-      hits: this.bm25QueryReuseHits,
-      rawExecutions: this.bm25QueryRawExecutions,
-    }
+    return { hits: this.bm25QueryReuseHits, rawExecutions: this.bm25QueryRawExecutions }
   }
 
-  /**
-   * Build or reuse a validity index for `memories` valid until its next record expiry.
-   * @param memories - Memory document snapshot to index.
-   * @param now - Reference epoch milliseconds for expiry bounds checking.
-   * @returns Cached or newly built live validity and record lookup index.
-   */
+  /** Build or reuse a validity index for `memories` valid until its next record expiry. */
   getLiveIndex(memories: MemoryDocument, now = Date.now()): LiveMemoryIndex {
     const cached = this.cachedLiveIndex
-    if (cached !== undefined && cached.docRef === memories && now < cached.minExpiresAt) {
-      return cached
-    }
-    const byId = new Map<MemoryId, MemoryRecord>()
-    for (const row of memories.records) {
-      byId.set(row.id, row)
-    }
-    const isValid = memoryValidity(memories)
-    const built = {
-      docRef: memories,
-      minExpiresAt: computeMinExpiresAt(memories, now),
-      byId,
-      isValid,
-    }
+    if (cached !== undefined && cached.docRef === memories && now < cached.minExpiresAt) return cached
+    const byId = new Map(memories.records.map(row => [row.id, row]))
+    const built = { docRef: memories, minExpiresAt: computeMinExpiresAt(memories, now), byId, isValid: memoryValidity(memories) }
     this.cachedLiveIndex = built
     return built
   }
@@ -762,12 +740,10 @@ export class MemoryRecallEngine {
     readonly byId: ReadonlyMap<MemoryId, MemoryRecord>
     readonly visibleIdSet: ReadonlySet<string>
   } {
-    const policyKey = `${resolvedView.lens !== undefined && resolvedView.lens !== 'full' ? `|lens:${resolvedView.lens}` : ''}${resolvedView.mutedIds !== undefined && resolvedView.mutedIds.size > 0 ? `|muted:${[...resolvedView.mutedIds].sort().join(',')}` : ''}`
-    const viewKey = `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}${policyKey}`
+    const viewKey = viewCacheKey(resolvedView)
     const cached = this.effectiveViewCache.get(viewKey)
-    if (cached !== undefined && cached.docRef === memories && now < cached.minExpiresAt) {
-      this.effectiveViewCache.delete(viewKey)
-      this.effectiveViewCache.set(viewKey, cached)
+    if (cached !== undefined && cached.docRef === memories && now >= cached.builtAt && now < cached.minExpiresAt) {
+      touchLruMap(this.effectiveViewCache, viewKey, cached, 16)
       return cached
     }
     const { isValid } = this.getLiveIndex(memories, now)
@@ -776,28 +752,13 @@ export class MemoryRecallEngine {
     const visibleIdSet = new Set<string>()
     let hasTemporalBounds = false
     for (const record of memories.records) {
-      if (!isValid(record.id) || !recordVisible(record, resolvedView)) continue
-      if (record.validFrom !== undefined || record.validTo !== undefined) {
-        hasTemporalBounds = true
-      }
-      records.push(record)
-      byId.set(record.id, record)
-      visibleIdSet.add(record.id)
+      if (!isValid(record.id) || !isRecordValidAtTime(record, now) || !recordVisible(record, resolvedView)) continue
+      if (record.validTo !== undefined || (record.validFrom !== undefined && Date.parse(record.validFrom) > now)) hasTemporalBounds = true
+      records.push(record); byId.set(record.id, record); visibleIdSet.add(record.id)
     }
-    while (this.effectiveViewCache.size >= 16) {
-      const oldest = this.effectiveViewCache.keys().next().value
-      if (oldest === undefined) break
-      this.effectiveViewCache.delete(oldest)
-    }
-    const built = {
-      docRef: memories,
-      minExpiresAt: computeMinExpiresAt(memories, now),
-      records,
-      hasTemporalBounds,
-      byId,
-      visibleIdSet,
-    }
-    this.effectiveViewCache.set(viewKey, built)
+    const minExpiresAt = computeMinExpiresAt(memories, now)
+    const built = { docRef: memories, builtAt: now, minExpiresAt, records, hasTemporalBounds, byId, visibleIdSet }
+    touchLruMap(this.effectiveViewCache, viewKey, built, 16)
     return built
   }
 
@@ -839,29 +800,17 @@ export class MemoryRecallEngine {
     readonly prefsGeneration: number
     readonly resolvedView?: MemoryView
     readonly category?: MemoryCategory
+    readonly bypassViewCache?: boolean
     readonly nowMs?: number
   }): Pick<BM25CacheEntry, 'searchFn' | 'scoredSearchFn'> {
     const {
-      document,
-      effective,
-      preferences,
-      preferencesDoc,
-      liveMemories,
-      livePreferences,
-      contentGeneration,
-      prefsGeneration,
-      resolvedView,
-      category,
+      document, effective, preferences, preferencesDoc, liveMemories, livePreferences,
+      contentGeneration, prefsGeneration, resolvedView, category, bypassViewCache,
     } = params
     const now = params.nowMs ?? Date.now()
     const sameLiveStore = document === liveMemories && preferencesDoc === livePreferences
-    const canUseViewCache = resolvedView !== undefined && sameLiveStore
-    const policyKey = resolvedView === undefined
-      ? ''
-      : `${resolvedView.lens !== undefined && resolvedView.lens !== 'full' ? `|lens:${resolvedView.lens}` : ''}${resolvedView.mutedIds !== undefined && resolvedView.mutedIds.size > 0 ? `|muted:${[...resolvedView.mutedIds].sort().join(',')}` : ''}`
-    const cacheKey = resolvedView === undefined
-      ? undefined
-      : `${resolvedView.sessionId}|${resolvedView.workspaceId ?? ''}|${category ?? '*'}${policyKey}`
+    const canUseViewCache = resolvedView !== undefined && sameLiveStore && bypassViewCache !== true
+    const cacheKey = resolvedView === undefined ? undefined : viewCacheKey(resolvedView, category ?? '*')
     const cached = canUseViewCache && cacheKey !== undefined ? this.bm25Cache.get(cacheKey) : undefined
     if (
       cached !== undefined
@@ -875,8 +824,7 @@ export class MemoryRecallEngine {
       const refreshed: BM25CacheEntry = cached.docRef === document && cached.prefsRef === preferencesDoc
         ? cached
         : { ...cached, docRef: document, prefsRef: preferencesDoc }
-      this.bm25Cache.delete(cacheKey)
-      this.bm25Cache.set(cacheKey, refreshed)
+      touchLruMap(this.bm25Cache, cacheKey, refreshed, MAX_BM25_CACHE)
       return refreshed
     }
     this.bm25CacheBuilds += 1
@@ -892,17 +840,12 @@ export class MemoryRecallEngine {
       const cachedHits = queryHitsMemo.get(q)
       if (cachedHits !== undefined) {
         this.bm25QueryReuseHits += 1
-        queryHitsMemo.delete(q)
-        queryHitsMemo.set(q, cachedHits)
+        touchLruMap(queryHitsMemo, q, cachedHits, 128)
         return cachedHits
       }
       this.bm25QueryRawExecutions += 1
       const computed = rawScored(q).map(row => ({ id: row.document.id, score: row.score, lexicalScore: row.lexicalScore }))
-      if (queryHitsMemo.size >= 128) {
-        const oldestQuery = queryHitsMemo.keys().next().value
-        if (oldestQuery !== undefined) queryHitsMemo.delete(oldestQuery)
-      }
-      queryHitsMemo.set(q, computed)
+      touchLruMap(queryHitsMemo, q, computed, 128)
       return computed
     }
     const searchFn = (q: string) => scoredSearchFn(q).map(row => row.id)
@@ -917,21 +860,12 @@ export class MemoryRecallEngine {
       scoredSearchFn,
     }
     if (canUseViewCache && cacheKey !== undefined) {
-      while (this.bm25Cache.size >= MAX_BM25_CACHE) {
-        const oldestKey = this.bm25Cache.keys().next().value
-        if (oldestKey === undefined) break
-        this.bm25Cache.delete(oldestKey)
-      }
-      this.bm25Cache.set(cacheKey, entry)
+      touchLruMap(this.bm25Cache, cacheKey, entry, MAX_BM25_CACHE)
     }
     return entry
   }
 
-  /**
-   * Execute lexical + 2-hop bipartite PPR search over active records in `document`.
-   * @param params - Document snapshot, search query, limits, view filter, and runtime collaborators.
-   * @returns Top-ranked active memory records in scope up to the requested limit.
-   */
+  /** Execute lexical + 2-hop bipartite PPR search over active records in `document`. */
   findRecords(params: {
     readonly document: MemoryDocument
     readonly query: string
@@ -947,22 +881,13 @@ export class MemoryRecallEngine {
     readonly usageTracker: MemoryUsageTracker
     readonly runtimeDb: MemoryRuntimeDb
     readonly effective?: readonly MemoryRecord[]
+    readonly effectiveById?: ReadonlyMap<MemoryId, MemoryRecord>
+    readonly bypassViewCache?: boolean
     readonly nowMs?: number
   }): MemoryRecord[] {
     const {
-      document,
-      query,
-      category,
-      limit,
-      poolLimit,
-      resolvedView,
-      preferencesDoc,
-      liveMemories,
-      livePreferences,
-      contentGeneration,
-      prefsGeneration,
-      usageTracker,
-      runtimeDb,
+      document, query, category, limit, poolLimit, resolvedView, preferencesDoc,
+      liveMemories, livePreferences, contentGeneration, prefsGeneration, usageTracker, runtimeDb, bypassViewCache,
     } = params
     if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
       throw new Error('memory: search limit must be 1–20')
@@ -972,62 +897,58 @@ export class MemoryRecallEngine {
     }
     const returnLimit = poolLimit ?? limit
     const nowMs = params.nowMs ?? Date.now()
-    const effective = params.effective ?? (() => {
-      const { isValid } = this.getLiveIndex(document, nowMs)
-      return document.records.filter(
-        item => isValid(item.id)
-          && isRecordValidAtTime(item, nowMs)
-          && recordVisible(item, resolvedView)
-          && (category === undefined || item.category === category),
-      )
-    })()
-    const effectiveById = new Map<string, MemoryRecord>()
-    for (const item of effective) effectiveById.set(item.id, item)
+    const viewSnap = params.effective === undefined && category === undefined && resolvedView !== undefined
+      ? this.getEffectiveViewSnapshot(document, resolvedView, nowMs) : undefined
+    const effective = params.effective ?? (viewSnap !== undefined
+      ? (viewSnap.hasTemporalBounds ? viewSnap.records.filter(item => isRecordValidAtTime(item, nowMs)) : viewSnap.records)
+      : (() => {
+        const { isValid } = this.getLiveIndex(document, nowMs)
+        return document.records.filter(item => isValid(item.id) && isRecordValidAtTime(item, nowMs)
+          && recordVisible(item, resolvedView) && (category === undefined || item.category === category))
+      })())
+    const effectiveById = params.effectiveById ?? (viewSnap !== undefined && !viewSnap.hasTemporalBounds
+      ? viewSnap.byId : new Map(effective.map(item => [item.id, item])))
     const preferences = this.getPreferencesMap(preferencesDoc, prefsGeneration)
     const stage1PoolLimit = Math.min(200, Math.max(returnLimit * 2, 40))
     const expandedQuery = expandBilingualRecallQuery(query)
+    const bm25Args = {
+      document,
+      effective,
+      preferences,
+      preferencesDoc,
+      liveMemories,
+      livePreferences,
+      contentGeneration,
+      prefsGeneration,
+      nowMs,
+      ...pickDefined({ resolvedView, category, bypassViewCache }),
+    }
+    const getBm25 = () => this.getBM25Entry(bm25Args)
+    this.associativeIndex.ensureBuilt(document.records, contentGeneration)
     const stage1Raw = rankLexicalAndPprSearch({
       effective,
       preferences,
       query,
       limit,
       poolLimit: stage1PoolLimit,
-      ...(expandedQuery === undefined ? {} : { expandedQuery }),
-      ...(resolvedView === undefined ? {} : { resolvedView }),
+      ...pickDefined({ expandedQuery, resolvedView }),
       effectiveUseCountOf: item => usageTracker.effectiveUseCountOf(item),
       effectiveLastUsedAtOf: item => usageTracker.effectiveLastUsedAtOf(item),
       overlayUsage: item => usageTracker.overlayUsage(item),
-      getSearchIds: () => this.getBM25Entry({
-        document,
-        effective,
-        preferences,
-        preferencesDoc,
-        liveMemories,
-        livePreferences,
-        contentGeneration,
-        prefsGeneration,
-        ...(resolvedView === undefined ? {} : { resolvedView }),
-        ...(category === undefined ? {} : { category }),
-        nowMs,
-      }).searchFn,
-      getScoredSearch: () => this.getBM25Entry({
-        document,
-        effective,
-        preferences,
-        preferencesDoc,
-        liveMemories,
-        livePreferences,
-        contentGeneration,
-        prefsGeneration,
-        ...(resolvedView === undefined ? {} : { resolvedView }),
-        ...(category === undefined ? {} : { category }),
-        nowMs,
-      }).scoredSearchFn,
+      getSearchIds: () => getBm25().searchFn,
+      getScoredSearch: () => getBm25().scoredSearchFn,
+      getNormalizedLower: item => ({
+        textLower: this.associativeIndex.getLowerText(item),
+        metaLower: this.associativeIndex.getMetaLower(item),
+      }),
+      associativeExpand: (q, seeds, visibleIds) => this.associativeIndex.spreadActivation({
+        query: q, seedIds: seeds, visibleIds, ...pickDefined({ resolvedView }), limit: Math.max(4, limit),
+      }),
       expandWithPpr: (seedWeights, visibleSet) => runtimeDb.expandWithBipartitePPR(
         seedWeights,
         visibleSet,
         (cardId) => {
-          const rec = effectiveById.get(cardId)
+          const rec = effectiveById.get(memoryId(cardId))
           return rec !== undefined && isRecordValidAtTime(rec, nowMs)
         },
       ),
@@ -1039,18 +960,15 @@ export class MemoryRecallEngine {
     ).slice(0, returnLimit)
   }
 
-  /**
-   * Perform lock-free lexical + local/cloud SemanticIndex candidate recall and channel fusion
-   * for `MemoryStore.recallDetailed`.
-   * @param params - Snapshot getters, query, view, embedding resolver, semantic index, and runtime DB.
-   * @returns Fused candidate IDs, execution flags, and diagnostics for downstream scoring.
-   */
+  /** Perform lock-free lexical + local/cloud SemanticIndex candidate recall and channel fusion. */
   async selectHybridRecallCandidates(params: {
     readonly snapshotDoc: MemoryDocument
     readonly snapshotPrefs: MemoryPreferencesDocument
     readonly query: string
     readonly resolvedView: MemoryView
     readonly category?: MemoryCategory
+    readonly domain?: MemoryDomain
+    readonly topic?: string
     readonly limit: number
     readonly readOnly: boolean
     readonly signal?: AbortSignal
@@ -1065,202 +983,116 @@ export class MemoryRecallEngine {
     readonly getLiveRecord: (id: MemoryId, view: MemoryView) => MemoryRecord | undefined
   }): Promise<HybridRecallSelection> {
     const {
-      snapshotDoc,
-      snapshotPrefs,
-      query,
-      resolvedView,
-      category,
-      limit,
-      readOnly,
-      signal,
-      resolvedEmbedding,
-      semanticIndex,
-      usageTracker,
-      runtimeDb,
-      liveMemories,
-      livePreferences,
-      contentGeneration,
-      prefsGeneration,
-      getLiveRecord,
+      snapshotDoc, snapshotPrefs, query, resolvedView, category, domain, topic, limit, readOnly, signal, resolvedEmbedding,
+      semanticIndex, usageTracker, runtimeDb, liveMemories, livePreferences, contentGeneration, prefsGeneration, getLiveRecord,
     } = params
 
     const nowMs = Date.now()
-    const { isValid: activeAtRead } = this.getLiveIndex(snapshotDoc, nowMs)
-    const visibleCandidates = snapshotDoc.records.filter(
-      item => activeAtRead(item.id)
-        && isRecordValidAtTime(item, nowMs)
-        && recordVisible(item, resolvedView)
-        && (category === undefined || item.category === category),
-    )
-    const visibleById = new Map<MemoryId, MemoryRecord>(visibleCandidates.map(item => [item.id, item]))
-    const recencyOrdered = visibleCandidates
-      .map((item, idx) => ({ item, idx }))
-      .sort((a, b) => {
-        const usedDiff = usageTracker.effectiveLastUsedAtOf(b.item).localeCompare(usageTracker.effectiveLastUsedAtOf(a.item))
-        if (usedDiff !== 0) return usedDiff
-        const createdDiff = b.item.createdAt.localeCompare(a.item.createdAt)
-        return createdDiff !== 0 ? createdDiff : b.idx - a.idx
-      })
-      .map(entry => entry.item)
+    const topicFilter = normalizeTopicFilter(topic)
+    const hasSubsetFilter = domain !== undefined || topicFilter !== undefined
+    const viewSnap = this.getEffectiveViewSnapshot(snapshotDoc, resolvedView, nowMs)
+    const needsPostFilter = hasSubsetFilter || category !== undefined || viewSnap.hasTemporalBounds
+    const visibleCandidates = needsPostFilter
+      ? viewSnap.records.filter(
+        item => (!viewSnap.hasTemporalBounds || isRecordValidAtTime(item, nowMs))
+          && (category === undefined || item.category === category)
+          && matchesDomainAndTopic(item, domain, topicFilter),
+      )
+      : viewSnap.records
 
     const lexicalPoolLimit = Math.min(200, Math.max(40, limit * 4))
     const lexicalHits = this.findRecords({
-      document: snapshotDoc,
-      query,
-      category,
-      limit,
-      poolLimit: lexicalPoolLimit,
-      resolvedView,
-      preferencesDoc: snapshotPrefs,
-      liveMemories: liveMemories(),
-      livePreferences: livePreferences(),
-      contentGeneration: contentGeneration(),
-      prefsGeneration: prefsGeneration(),
-      usageTracker,
-      runtimeDb,
-      effective: visibleCandidates,
-      nowMs,
+      document: snapshotDoc, query, category, limit, poolLimit: lexicalPoolLimit, resolvedView, preferencesDoc: snapshotPrefs,
+      liveMemories: liveMemories(), livePreferences: livePreferences(), contentGeneration: contentGeneration(),
+      prefsGeneration: prefsGeneration(), usageTracker, runtimeDb, effective: visibleCandidates,
+      ...pickDefined({ effectiveById: needsPostFilter ? undefined : viewSnap.byId }),
+      bypassViewCache: hasSubsetFilter, nowMs,
     })
 
-    let mode: MemoryRecallOutcome['mode'] = 'keyword'
-    let reason: string | undefined = 'embedding-unconfigured'
+    if (resolvedEmbedding.mode === 'lexical') {
+      return {
+        mode: 'keyword', reason: 'embedding-unconfigured', selectedIds: lexicalHits.slice(0, limit).map(r => r.id),
+        embedded: 0, missing: visibleCandidates.length, complete: visibleCandidates.length === 0,
+      }
+    }
+    const visibleById = needsPostFilter ? new Map(visibleCandidates.map(item => [item.id, item])) : viewSnap.byId
+    const getRecencyOrdered = () => visibleCandidates.map((item, idx) => ({ item, idx })).sort((a, b) => {
+      const uA = usageTracker.effectiveLastUsedAtOf(a.item), uB = usageTracker.effectiveLastUsedAtOf(b.item)
+      return uB > uA ? 1 : uB < uA ? -1 : b.item.createdAt > a.item.createdAt ? 1 : b.item.createdAt < a.item.createdAt ? -1 : b.idx - a.idx
+    }).map(e => e.item)
+
+    let mode: MemoryRecallOutcome['mode'] = 'keyword', reason: string | undefined = 'embedding-unconfigured'
     let selectedIds: MemoryId[] = lexicalHits.slice(0, limit).map(row => row.id)
-    let embedded = 0
-    let missing = visibleCandidates.length
-    let complete = visibleCandidates.length === 0
+    let embedded = 0, missing = visibleCandidates.length, complete = visibleCandidates.length === 0
+    const semanticSignal = signal ?? new AbortController().signal
 
     if (resolvedEmbedding.mode === 'local') {
-      const candidates: SemanticCandidate[] = recencyOrdered.map(item => ({
-        id: item.id,
-        revision: semanticRevision(item),
-        text: item.text,
-      }))
-      const semanticSignal = signal ?? new AbortController().signal
-      const semantic = await semanticIndex.recall(candidates, query, {
-        fingerprint: resolvedEmbedding.fingerprint,
-        embedBatch: resolvedEmbedding.embedBatch,
-        limit,
-        keywordIds: lexicalHits.map(row => row.id),
-        signal: semanticSignal,
-        readOnly,
+      const semantic = await semanticIndex.recall(toSemanticCandidates(getRecencyOrdered()), query, {
+        fingerprint: resolvedEmbedding.fingerprint, embedBatch: resolvedEmbedding.embedBatch, limit,
+        keywordIds: lexicalHits.map(row => row.id), signal: semanticSignal, readOnly,
         isCurrent: (id, revision) => {
           const { byId, isValid } = this.getLiveIndex(liveMemories())
           const targetId = memoryId(id)
           const current = byId.get(targetId)
-          return current !== undefined
-            && isValid(targetId)
+          return current !== undefined && isValid(targetId)
             && recordVisible(current, resolvedView)
+            && matchesDomainAndTopic(current, domain, topicFilter)
             && semanticRevision(current) === revision
         },
       })
-      mode = semantic.mode
-      reason = semantic.reason
+      ;({ mode, reason, embedded, missing, complete } = semantic)
       selectedIds = semantic.ids.map(id => memoryId(id))
-      embedded = semantic.embedded
-      missing = semantic.missing
-      complete = semantic.complete
-    } else if (resolvedEmbedding.mode === 'bailian' || resolvedEmbedding.mode === 'remote') {
-      const cloudRecords = recencyOrdered.filter(item => resolvedEmbedding.isScopeAuthorized(item.scope))
+    } else {
+      const cloudRecords = getRecencyOrdered().filter(item => resolvedEmbedding.isScopeAuthorized(item.scope))
       if (cloudRecords.length === 0) {
-        mode = 'keyword'
         reason = visibleCandidates.length === 0 ? 'no-candidates' : 'cloud-scope-unauthorized'
-        selectedIds = lexicalHits.slice(0, limit).map(row => row.id)
-        embedded = 0
-        missing = visibleCandidates.length
-        complete = visibleCandidates.length === 0
       } else {
-        const cloudCandidates: SemanticCandidate[] = cloudRecords.map(item => ({
-          id: item.id,
-          revision: semanticRevision(item),
-          text: item.text,
-        }))
         const cloudScopes = cloudRecords.map(item => item.scope)
         const scopeById = new Map<string, MemoryScope>(cloudRecords.map(item => [item.id, item.scope]))
         const cloudIdSet = new Set<string>(cloudRecords.map(item => item.id))
-        const semanticSignal = signal ?? new AbortController().signal
-        const semanticLimit = cloudRecords.length < visibleCandidates.length
-          ? Math.min(20, Math.max(limit, 10))
-          : limit
-        const semantic = await semanticIndex.recall(cloudCandidates, query, {
+        const semanticLimit = cloudRecords.length < visibleCandidates.length ? Math.min(20, Math.max(limit, 10)) : limit
+        const semantic = await semanticIndex.recall(toSemanticCandidates(cloudRecords), query, {
           fingerprint: resolvedEmbedding.fingerprint,
-          embedBatch: (texts, abortSignal, meta) => {
-            if (meta?.purpose === 'query') {
-              return resolvedEmbedding.embedBatch(texts, cloudScopes, 'query', abortSignal)
-            }
-            const batchScopes = meta?.candidateIds?.map(id => scopeById.get(id))
-            const resolvedScopes = batchScopes !== undefined && batchScopes.every((scope): scope is MemoryScope => scope !== undefined)
-              ? batchScopes
-              : []
-            return resolvedEmbedding.embedBatch(texts, resolvedScopes, 'candidates', abortSignal)
-          },
+          embedBatch: (texts, abortSignal, meta) => resolvedEmbedding.embedBatch(
+            texts,
+            meta?.purpose === 'query' ? cloudScopes : resolveCandidateScopes(scopeById, meta?.candidateIds),
+            meta?.purpose === 'query' ? 'query' : 'candidates',
+            abortSignal,
+          ),
           limit: semanticLimit,
           keywordIds: lexicalHits.filter(row => cloudIdSet.has(row.id)).map(row => row.id),
-          signal: semanticSignal,
-          readOnly,
-          includeVectorIds: true,
+          signal: semanticSignal, readOnly, includeVectorIds: true,
           isCurrent: (id, revision) => {
             const current = getLiveRecord(memoryId(id), resolvedView)
-            return current !== undefined
-              && resolvedEmbedding.isScopeAuthorized(current.scope)
-              && semanticRevision(current) === revision
+            return current !== undefined && resolvedEmbedding.isScopeAuthorized(current.scope)
+              && matchesDomainAndTopic(current, domain, topicFilter) && semanticRevision(current) === revision
           },
         })
         if (semantic.mode === 'keyword') {
-          mode = 'keyword'
-          reason = semantic.reason
-          selectedIds = lexicalHits.slice(0, limit).map(row => row.id)
-          embedded = semantic.embedded
-          missing = visibleCandidates.length - semantic.embedded
-          complete = visibleCandidates.length === 0
+          mode = 'keyword'; reason = semantic.reason; embedded = semantic.embedded
+          missing = visibleCandidates.length - semantic.embedded; complete = visibleCandidates.length === 0
         } else if (cloudRecords.length === visibleCandidates.length) {
-          mode = semantic.mode
-          reason = semantic.reason
+          ;({ mode, reason, embedded, missing, complete } = semantic)
           selectedIds = semantic.ids.map(id => memoryId(id))
-          embedded = semantic.embedded
-          missing = semantic.missing
-          complete = semantic.complete
         } else {
           selectedIds = fuseCloudAndLexicalRecall({
             lexicalHitIds: lexicalHits.map(row => row.id),
-            pureVectorIds: semantic.vectorIds ?? semantic.ids,
-            cloudIdSet,
-            limit,
+            pureVectorIds: semantic.vectorIds ?? semantic.ids, cloudIdSet, limit,
           })
-          mode = 'hybrid-partial'
-          reason = undefined
-          embedded = semantic.embedded
-          missing = visibleCandidates.length - semantic.embedded
-          complete = false
+          mode = 'hybrid-partial'; reason = undefined; embedded = semantic.embedded
+          missing = visibleCandidates.length - semantic.embedded; complete = false
         }
       }
     }
 
-    const stage2Input = selectedIds.flatMap((id) => {
-      const rec = visibleById.get(id)
-      return rec === undefined ? [] : [{ record: rec }]
-    })
+    const stage2Input = selectedIds.flatMap((id) => { const r = visibleById.get(id); return r === undefined ? [] : [{ record: r }] })
     const rerankedSelectedIds = stage2Input.length > 1
-      ? rerankProceduralCandidatesWithQValue(
-        stage2Input,
-        id => usageTracker.utilityMultiplierOf(id),
-      ).slice(0, limit).map(rec => rec.id)
+      ? rerankProceduralCandidatesWithQValue(stage2Input, id => usageTracker.utilityMultiplierOf(id)).slice(0, limit).map(r => r.id)
       : selectedIds
-
-    return {
-      mode,
-      ...(reason === undefined ? {} : { reason }),
-      selectedIds: rerankedSelectedIds,
-      embedded,
-      missing,
-      complete,
-    }
+    return { mode, ...pickDefined({ reason }), selectedIds: rerankedSelectedIds, embedded, missing, complete }
   }
 
-  /**
-   * Render low-latency local BM25 + PPR `<recalled_memory>` context and included IDs for one user turn.
-   * @param params - Recall documents, view, query, budget, liveness/firewall/compartment filters, and runtime trackers.
-   * @returns Formatted `<recalled_memory>` block and included record IDs.
-   */
+  /** Render low-latency local BM25 + PPR `<recalled_memory>` context and included IDs for one user turn. */
   renderRelevantContextDetailed(params: {
     readonly memories: MemoryDocument
     readonly preferencesDoc: MemoryPreferencesDocument
@@ -1286,24 +1118,9 @@ export class MemoryRecallEngine {
     readonly nowMs?: number | undefined
   }): RecalledContextResult {
     const {
-      memories,
-      preferencesDoc,
-      contentGeneration,
-      prefsGeneration,
-      maxBytesCap,
-      sessionId,
-      visible,
-      query,
-      resolvedView,
-      excludeIds,
-      maxBytes,
-      limit,
-      excludeTexts,
-      usageTracker,
-      runtimeDb,
-      isCodeDrifted,
-      activeSlotProfile,
-      turnCompartment,
+      memories, preferencesDoc, contentGeneration, prefsGeneration, maxBytesCap, sessionId, visible, query,
+      resolvedView, excludeIds, maxBytes, limit, excludeTexts, usageTracker, runtimeDb, isCodeDrifted,
+      activeSlotProfile, turnCompartment,
     } = params
     const empty: RecalledContextResult = { text: '', ids: [] }
     const cleaned = sanitizeRecallQuery(query)
@@ -1349,16 +1166,19 @@ export class MemoryRecallEngine {
     })
     const primaryHits = scoredSearchFn(cleaned)
     const expandedQuery = expandBilingualRecallQuery(cleaned)
-    let combinedScoredHits = primaryHits
+    let combinedScoredHits: readonly { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }[] = primaryHits
     if (expandedQuery !== undefined) {
       const seenHitIds = new Set(primaryHits.map(h => h.id))
       const extraHits = scoredSearchFn(expandedQuery)
         .filter(h => !seenHitIds.has(h.id))
         .map(h => ({ id: h.id, score: h.score * 0.75, lexicalScore: h.lexicalScore * 0.75 }))
-      if (extraHits.length > 0) {
-        combinedScoredHits = [...primaryHits, ...extraHits]
-      }
+      if (extraHits.length > 0) combinedScoredHits = [...primaryHits, ...extraHits]
     }
+    combinedScoredHits = mergeAssociativeScoredHits({
+      associativeIndex: this.associativeIndex, records: memories.records, contentGeneration,
+      query: cleaned, scoredHits: combinedScoredHits, visibleIds: new Set(effective.map(r => r.id)),
+      resolvedView, limit, minBm25Score: MIN_BM25_SCORE,
+    })
     const queryDomain = inferRecallQueryDomain(cleaned)
     const { lexicalNoiseRatio, pprMinScore } = usageTracker.getHarnessKnobs(queryDomain)
     const queryEntities = turnCompartment !== undefined ? new Set(extractEntityKeys({ text: cleaned })) : undefined
@@ -1376,103 +1196,48 @@ export class MemoryRecallEngine {
           return rec !== undefined && isRecordValidAtTime(rec, nowMs)
         },
       ),
-      effectiveEbbinghausScore: (record, pinned, nowMsArg) => usageTracker.effectiveEbbinghausScore(record, pinned, nowMsArg),
-      utilityMultiplierOf: (id) => {
-        const base = usageTracker.utilityMultiplierOf(id)
-        const rec = effectiveById.get(id)
-        const stage = rec !== undefined && isProceduralSkillCandidate(rec)
-          ? computeMemRlProceduralMultiplier(base)
-          : base
-        return rec === undefined ? stage : stage * usageTracker.beliefMultiplierOf(rec)
-      },
+      effectiveEbbinghausScore: (record, pinned, nowMsArg) =>
+        usageTracker.effectiveEbbinghausScore(record, pinned, nowMsArg)
+        * (1 + computeFadeMemTieBreakBonus({ ...record, pinned }, nowMsArg)),
+      utilityMultiplierOf: id => computeMemRlUtilityMultiplier(usageTracker, id, effectiveById.get(id)),
       utilityScoreOf: id => usageTracker.utilityScoreOf(id),
       lexicalNoiseRatio,
       pprMinScore,
       excludeIds,
-      ...(excludeTexts === undefined ? {} : { excludeTexts }),
       budget,
       limit,
       now: nowMs,
-      ...(isCodeDrifted === undefined ? {} : { isCodeDrifted }),
-      ...(activeSlotProfile === undefined ? {} : { activeSlotProfile }),
-      ...(turnCompartment === undefined ? {} : { turnCompartment, query: cleaned, queryEntities }),
       effectiveById,
-      ...(visibleIdSet === undefined ? {} : { visibleIdSet }),
       tokenSetOf: record => this.diverseTokenSetFor(record),
+      ...pickDefined({
+        excludeTexts, isCodeDrifted, activeSlotProfile, visibleIdSet, turnCompartment,
+        query: turnCompartment === undefined ? undefined : cleaned, queryEntities,
+      }),
     })
   }
 
-  /**
-   * Render low-latency local BM25 + PPR `<recalled_memory>` context for one user turn.
-   * @param params - Same recall parameters accepted by {@link MemoryRecallEngine.renderRelevantContextDetailed}.
-   * @returns Formatted `<recalled_memory>` block or `''`.
-   */
+  /** Render low-latency local BM25 + PPR `<recalled_memory>` context for one user turn. */
   renderRelevantContext(params: Parameters<MemoryRecallEngine['renderRelevantContextDetailed']>[0]): string {
     return this.renderRelevantContextDetailed(params).text
   }
 
-  private getOrComputeStableContextEntry(params: {
-    readonly memories: MemoryDocument
-    readonly recent: RecentDocument
-    readonly stableContextGeneration: number
-    readonly prefsGeneration: number
-    readonly sessionId: SessionId
-    readonly visible: ReadonlySet<number>
-    readonly resolvedView: MemoryView
-    readonly maxBytes: number
-    readonly slotProfileKey?: string | undefined
-    readonly codeDriftKey?: string | undefined
-    readonly renderCore: (budget: number) => { readonly text: string; readonly ids: ReadonlySet<MemoryId> }
-    readonly renderRecent: (budget: number) => string
-  }): {
-    readonly stableContextGeneration: number
-    readonly prefsGeneration: number
-    readonly recentRef: RecentDocument
-    readonly minExpiresAt: number
-    readonly text: string
-    readonly recentText: string
-    readonly coreText: string
-    readonly coreIds: ReadonlySet<MemoryId>
-    coreSnippets?: ReadonlyMap<MemoryId, string>
-    candidates?: readonly ActiveCoreCandidate[]
-  } {
+  private getOrComputeStableContextEntry(params: StableContextCacheParams): StableContextCacheEntry {
     const {
-      memories,
-      recent,
-      stableContextGeneration,
-      prefsGeneration,
-      sessionId,
-      visible,
-      resolvedView,
-      maxBytes,
-      slotProfileKey,
-      codeDriftKey,
-      renderCore,
-      renderRecent,
+      memories, recent, stableContextGeneration, prefsGeneration, sessionId,
+      visible, resolvedView, maxBytes, slotProfileKey, codeDriftKey, renderCore, renderRecent,
     } = params
     const referencedSeqs = this.getReferencedSeqsForSession(memories, recent, stableContextGeneration, sessionId)
     const cacheKey = buildStableContextCacheKey({
-      notes: recent.notes,
-      records: memories.records,
-      sessionId,
-      resolvedView,
-      visible,
-      maxBytes,
-      slotProfileKey,
-      codeDriftKey,
-      referencedSeqs,
+      notes: recent.notes, records: memories.records, sessionId, resolvedView, visible,
+      maxBytes, slotProfileKey, codeDriftKey, referencedSeqs,
     })
     const now = Date.now()
     const cached = this.stableContextCache.get(cacheKey)
     if (
-      cached !== undefined
-      && cached.stableContextGeneration === stableContextGeneration
-      && cached.prefsGeneration === prefsGeneration
-      && cached.recentRef === recent
-      && now < cached.minExpiresAt
+      cached !== undefined && cached.stableContextGeneration === stableContextGeneration
+      && cached.prefsGeneration === prefsGeneration && cached.recentRef === recent && now < cached.minExpiresAt
     ) {
-      this.stableContextCache.delete(cacheKey)
-      this.stableContextCache.set(cacheKey, cached)
+      touchLruMap(this.stableContextCache, cacheKey, cached, 16)
       return cached
     }
     let lastCoreBudget: number | undefined
@@ -1480,124 +1245,50 @@ export class MemoryRecallEngine {
     const memoizedRenderCore = (budget: number) => {
       const clamped = Math.min(budget, 4096)
       if (lastCoreResult !== undefined && lastCoreBudget === clamped) return lastCoreResult
-      const res = renderCore(budget)
-      lastCoreBudget = clamped
-      lastCoreResult = res
-      return res
+      const res = renderCore(budget); lastCoreBudget = clamped; lastCoreResult = res; return res
     }
     const parts = computeStableContextParts({ maxBytes, renderCore: memoizedRenderCore, renderRecent })
-    while (this.stableContextCache.size >= 16) {
-      const oldest = this.stableContextCache.keys().next().value
-      if (oldest === undefined) break
-      this.stableContextCache.delete(oldest)
-    }
     const entry = {
-      stableContextGeneration,
-      prefsGeneration,
-      recentRef: recent,
-      minExpiresAt: computeMinExpiresAt(memories, now),
-      text: parts.text,
-      recentText: parts.recentText,
-      coreText: parts.coreText,
-      coreIds: parts.coreIds,
+      stableContextGeneration, prefsGeneration, recentRef: recent, minExpiresAt: computeMinExpiresAt(memories, now),
+      text: parts.text, recentText: parts.recentText, coreText: parts.coreText, coreIds: parts.coreIds,
     }
-    this.stableContextCache.set(cacheKey, entry)
+    touchLruMap(this.stableContextCache, cacheKey, entry, 16)
     return entry
   }
 
-  /**
-   * Compute or serve cached stable `<recent_memory>` + `<core_memory>` context parts.
-   * @param params - Stable context generation keys, view, budget, slot/drift cache keys, and core/recent renderers.
-   * @returns Cached or computed stable text and injected core IDs.
-   */
-  renderStableContextCached(params: {
-    readonly memories: MemoryDocument
-    readonly recent: RecentDocument
-    readonly stableContextGeneration: number
-    readonly prefsGeneration: number
-    readonly sessionId: SessionId
-    readonly visible: ReadonlySet<number>
-    readonly resolvedView: MemoryView
-    readonly maxBytes: number
-    readonly slotProfileKey?: string | undefined
-    readonly codeDriftKey?: string | undefined
-    readonly renderCore: (budget: number) => { readonly text: string; readonly ids: ReadonlySet<MemoryId> }
-    readonly renderRecent: (budget: number) => string
-  }): { readonly text: string; readonly coreIds: ReadonlySet<MemoryId> } {
+  /** Compute or serve cached stable `<recent_memory>` + `<core_memory>` context parts. */
+  renderStableContextCached(params: StableContextCacheParams): { readonly text: string; readonly coreIds: ReadonlySet<MemoryId> } {
     if (params.maxBytes <= 0) return { text: '', coreIds: new Set() }
     const entry = this.getOrComputeStableContextEntry(params)
     return { text: entry.text, coreIds: entry.coreIds }
   }
 
-  /**
-   * Compute or serve cached stable context snapshot including core text and snippets for root KV-cache freeze.
-   * @param params - Stable context generation keys, view, budget, slot/drift cache keys, and core/recent renderers.
-   * @returns Structured snapshot containing recent/core text, core IDs, and snippets.
-   */
-  renderStableContextSnapshotCached(params: {
-    readonly memories: MemoryDocument
-    readonly recent: RecentDocument
-    readonly stableContextGeneration: number
-    readonly prefsGeneration: number
-    readonly sessionId: SessionId
-    readonly visible: ReadonlySet<number>
-    readonly resolvedView: MemoryView
-    readonly maxBytes: number
-    readonly slotProfileKey?: string | undefined
-    readonly codeDriftKey?: string | undefined
-    readonly renderCore: (budget: number) => { readonly text: string; readonly ids: ReadonlySet<MemoryId> }
-    readonly renderRecent: (budget: number) => string
-  }): {
+  /** Compute or serve cached stable context snapshot including core text and snippets for root KV-cache freeze. */
+  renderStableContextSnapshotCached(params: StableContextCacheParams): {
     readonly text: string
     readonly recentText: string
     readonly coreText: string
     readonly coreIds: ReadonlySet<MemoryId>
     readonly coreSnippets: ReadonlyMap<MemoryId, string>
   } {
-    if (params.maxBytes <= 0) {
-      return { text: '', recentText: '', coreText: '', coreIds: new Set(), coreSnippets: new Map() }
-    }
+    if (params.maxBytes <= 0) return { text: '', recentText: '', coreText: '', coreIds: new Set(), coreSnippets: new Map() }
     const entry = this.getOrComputeStableContextEntry(params)
     entry.coreSnippets ??= buildCoreSnippets(params.memories.records, entry.coreIds)
     return {
-      text: entry.text,
-      recentText: entry.recentText,
-      coreText: entry.coreText,
-      coreIds: entry.coreIds,
-      coreSnippets: entry.coreSnippets,
+      text: entry.text, recentText: entry.recentText, coreText: entry.coreText,
+      coreIds: entry.coreIds, coreSnippets: entry.coreSnippets,
     }
   }
 
-  /**
-   * Compute or serve cached active core candidates for frozen-prefix `<memory_update>` deltas.
-   * @param params - Stable context generation keys, view, budget, slot/drift cache keys, and core/recent renderers.
-   * @returns Ordered list of active core candidate summaries.
-   */
-  listActiveCoreCandidatesCached(params: {
-    readonly memories: MemoryDocument
-    readonly recent: RecentDocument
-    readonly stableContextGeneration: number
-    readonly prefsGeneration: number
-    readonly sessionId: SessionId
-    readonly visible: ReadonlySet<number>
-    readonly resolvedView: MemoryView
-    readonly maxBytes: number
-    readonly slotProfileKey?: string | undefined
-    readonly codeDriftKey?: string | undefined
-    readonly renderCore: (budget: number) => { readonly text: string; readonly ids: ReadonlySet<MemoryId> }
-    readonly renderRecent: (budget: number) => string
-  }): readonly ActiveCoreCandidate[] {
+  /** Compute or serve cached active core candidates for frozen-prefix `<memory_update>` deltas. */
+  listActiveCoreCandidatesCached(params: StableContextCacheParams): readonly ActiveCoreCandidate[] {
     if (params.maxBytes <= 0) return []
     const entry = this.getOrComputeStableContextEntry(params)
     entry.candidates ??= buildActiveCoreCandidates(params.memories.records, entry.coreIds)
     return entry.candidates
   }
 
-  /**
-   * Compute or serve cached frozen-core stable context (`<recent_memory>` + frozen `<core_memory>`).
-   * @param params - Memory/recent snapshots, generations, view, frozen core block, and byte budget.
-   * @returns Rendered stable context text bounded by `maxBytes`.
-   */
+  /** Compute or serve cached frozen-core stable context (`<recent_memory>` + frozen `<core_memory>`). */
   renderStableWithFrozenCoreCached(params: {
     readonly memories: MemoryDocument
     readonly recent: RecentDocument
@@ -1612,109 +1303,45 @@ export class MemoryRecallEngine {
     readonly renderFallbackStable: (budget: number) => string
   }): string {
     const {
-      memories,
-      recent,
-      stableContextGeneration,
-      prefsGeneration,
-      sessionId,
-      visible,
-      resolvedView,
-      frozenCoreText,
-      maxBytes,
-      renderRecent,
-      renderFallbackStable,
+      memories, recent, stableContextGeneration, prefsGeneration, sessionId, visible,
+      resolvedView, frozenCoreText, maxBytes, renderRecent, renderFallbackStable,
     } = params
-    if (maxBytes <= 0) return ''
+    if (maxBytes <= 0 || resolvedView.lens === 'incognito') return ''
     const referencedSeqs = this.getReferencedSeqsForSession(memories, recent, stableContextGeneration, sessionId)
     const cacheKey = buildStableContextCacheKey({
-      notes: recent.notes,
-      records: memories.records,
-      sessionId,
-      resolvedView,
-      visible,
-      maxBytes,
-      referencedSeqs,
+      notes: recent.notes, records: memories.records, sessionId, resolvedView, visible, maxBytes, referencedSeqs,
     })
     const now = Date.now()
     const cached = this.frozenStableContextCache.get(cacheKey)
     if (
-      cached !== undefined
-      && cached.stableContextGeneration === stableContextGeneration
-      && cached.prefsGeneration === prefsGeneration
-      && cached.recentRef === recent
-      && cached.frozenCoreText === frozenCoreText
-      && now < cached.minExpiresAt
+      cached !== undefined && cached.stableContextGeneration === stableContextGeneration
+      && cached.prefsGeneration === prefsGeneration && cached.recentRef === recent
+      && cached.frozenCoreText === frozenCoreText && now < cached.minExpiresAt
     ) {
-      this.frozenStableContextCache.delete(cacheKey)
-      this.frozenStableContextCache.set(cacheKey, cached)
+      touchLruMap(this.frozenStableContextCache, cacheKey, cached, 16)
       return cached.text
     }
     const text = renderStableWithFrozenCoreText({
-      frozenCoreText,
-      maxBytes,
-      renderRecent,
-      renderFallbackStable,
+      frozenCoreText, maxBytes, lens: resolvedView.lens, renderRecent, renderFallbackStable,
     })
-    while (this.frozenStableContextCache.size >= 16) {
-      const oldest = this.frozenStableContextCache.keys().next().value
-      if (oldest === undefined) break
-      this.frozenStableContextCache.delete(oldest)
-    }
-    this.frozenStableContextCache.set(cacheKey, {
-      stableContextGeneration,
-      prefsGeneration,
-      recentRef: recent,
-      frozenCoreText,
-      minExpiresAt: computeMinExpiresAt(memories, now),
-      text,
-    })
+    touchLruMap(this.frozenStableContextCache, cacheKey, {
+      stableContextGeneration, prefsGeneration, recentRef: recent, frozenCoreText,
+      minExpiresAt: computeMinExpiresAt(memories, now), text,
+    }, 16)
     return text
   }
 
-  /**
-   * Asynchronously render per-turn `<recalled_memory>` and included record IDs using read-only
-   * hybrid semantic recall under a 1.5s timeout budget, falling back cleanly to local BM25.
-   * @param params - Session view, query, budget, liveness/firewall/compartment filters, and recall callbacks.
-   * @returns Formatted `<recalled_memory>` block and included record IDs.
-   */
-  async renderRecalledContextAsyncDetailed(params: {
-    readonly sessionId: SessionId
-    readonly visible: ReadonlySet<number>
-    readonly query: string
-    readonly view: MemoryView
-    readonly maxBytes?: number
-    readonly maxBytesCap: number
-    readonly limit: number
-    readonly signal?: AbortSignal
-    readonly excludeTexts?: ReadonlySet<string>
-    readonly coreIds: ReadonlySet<MemoryId>
-    readonly embeddingMode: ResolvedMemoryEmbedding['mode']
-    readonly preferences: readonly MemoryPreference[]
-    readonly usageTracker: MemoryUsageTracker
+  /** Asynchronously render per-turn `<recalled_memory>` and included record IDs (1.5s timeout, BM25 fallback). */
+  async renderRecalledContextAsyncDetailed(params: RenderRecalledAsyncBase & {
     readonly isCodeDrifted?: ((record: MemoryRecord) => boolean) | undefined
     readonly activeSlotProfile?: ActiveSlotProfile | undefined
     readonly turnCompartment?: TurnCompartment | undefined
+    readonly onFallbackError?: ((error: unknown) => void) | undefined
     readonly renderLexicalFallback: (cleaned: string, coreIds: ReadonlySet<MemoryId>) => RecalledContextResult
-    readonly recallReadOnly: (cleaned: string, candidateLimit: number, combinedSignal: AbortSignal) => Promise<MemoryRecallOutcome>
   }): Promise<RecalledContextResult> {
     const {
-      sessionId,
-      visible,
-      query,
-      maxBytes,
-      maxBytesCap,
-      limit,
-      signal,
-      excludeTexts,
-      coreIds,
-      embeddingMode,
-      preferences,
-      usageTracker,
-      isCodeDrifted,
-      activeSlotProfile,
-      turnCompartment,
-      renderLexicalFallback,
-      recallReadOnly,
+      sessionId, visible, query, maxBytes, maxBytesCap, limit, signal, excludeTexts, coreIds, embeddingMode,
+      preferences, usageTracker, isCodeDrifted, activeSlotProfile, turnCompartment, renderLexicalFallback, recallReadOnly,
     } = params
     const empty: RecalledContextResult = { text: '', ids: [] }
     const cleaned = sanitizeRecallQuery(query)
@@ -1740,69 +1367,32 @@ export class MemoryRecallEngine {
       const recordById = new Map<MemoryId, MemoryRecord>(outcome.records.map(r => [r.id, r]))
       const queryEntities = turnCompartment !== undefined ? new Set(extractEntityKeys({ text: cleaned })) : undefined
       return rankAndFormatAsyncRecalledContextDetailed({
-        records: outcome.records,
-        preferences,
-        sessionId,
-        visible,
-        coreIds,
-        ...(excludeTexts === undefined ? {} : { excludeTexts }),
-        utilityMultiplierOf: (id) => {
-          const base = usageTracker.utilityMultiplierOf(id)
-          const rec = recordById.get(id)
-          const stage = rec !== undefined && isProceduralSkillCandidate(rec)
-            ? computeMemRlProceduralMultiplier(base)
-            : base
-          return rec === undefined ? stage : stage * usageTracker.beliefMultiplierOf(rec)
-        },
+        records: outcome.records, preferences, sessionId, visible, coreIds,
+        utilityMultiplierOf: id => computeMemRlUtilityMultiplier(usageTracker, id, recordById.get(id)),
         utilityScoreOf: id => usageTracker.utilityScoreOf(id),
-        relativeNoiseRatio,
-        maxHits,
-        budget,
-        ...(isCodeDrifted === undefined ? {} : { isCodeDrifted }),
-        ...(activeSlotProfile === undefined ? {} : { activeSlotProfile }),
-        ...(turnCompartment === undefined ? {} : { turnCompartment, query: cleaned, queryEntities }),
+        relativeNoiseRatio, maxHits, budget,
+        ...pickDefined({
+          excludeTexts, isCodeDrifted, activeSlotProfile, turnCompartment,
+          query: turnCompartment === undefined ? undefined : cleaned, queryEntities,
+        }),
       })
-    } catch {
+    } catch (error: unknown) {
       signal?.throwIfAborted()
+      if (!isAbortError(error) || timeoutSignal.aborted) {
+        params.onFallbackError?.(error)
+      }
       return renderLexicalFallback(cleaned, coreIds)
     }
   }
 
-  /**
-   * Asynchronously render per-turn `<recalled_memory>` using read-only hybrid semantic recall
-   * under a 1.5s timeout budget, falling back cleanly to local BM25.
-   * @param params - Session metadata, query, view, byte cap, exclusion set, and recall callbacks.
-   * @returns Rendered `<recalled_memory>` text block, or empty string when nothing qualifies.
-   */
-  async renderRecalledContextAsync(params: {
-    readonly sessionId: SessionId
-    readonly visible: ReadonlySet<number>
-    readonly query: string
-    readonly view: MemoryView
-    readonly maxBytes?: number
-    readonly maxBytesCap: number
-    readonly limit: number
-    readonly signal?: AbortSignal
-    readonly excludeTexts?: ReadonlySet<string>
-    readonly coreIds: ReadonlySet<MemoryId>
-    readonly embeddingMode: ResolvedMemoryEmbedding['mode']
-    readonly preferences: readonly MemoryPreference[]
-    readonly usageTracker: MemoryUsageTracker
+  /** Asynchronously render per-turn `<recalled_memory>` using read-only hybrid semantic recall (1.5s timeout, BM25 fallback). */
+  async renderRecalledContextAsync(params: RenderRecalledAsyncBase & {
     readonly renderLexicalFallback: (cleaned: string, coreIds: ReadonlySet<MemoryId>) => string
-    readonly recallReadOnly: (cleaned: string, candidateLimit: number, combinedSignal: AbortSignal) => Promise<MemoryRecallOutcome>
   }): Promise<string> {
-    const {
-      maxBytes,
-      signal,
-      excludeTexts,
-      renderLexicalFallback,
-      ...rest
-    } = params
+    const { maxBytes, signal, excludeTexts, renderLexicalFallback, ...rest } = params
     const result = await this.renderRecalledContextAsyncDetailed({
       ...rest,
-      ...(maxBytes === undefined ? {} : { maxBytes }),
-      ...(signal === undefined ? {} : { signal }),
-      ...(excludeTexts === undefined ? {} : { excludeTexts }),
+      ...pickDefined({ maxBytes, signal, excludeTexts }),
       renderLexicalFallback: (cleaned, coreIds) => ({
         text: renderLexicalFallback(cleaned, coreIds),
         ids: [],
@@ -1811,11 +1401,7 @@ export class MemoryRecallEngine {
     return result.text
   }
 
-  /**
-   * Incrementally warm vector embeddings for active, authorized, unmastered records.
-   * @param params - Embedding config, memory getter, semantic index, usage tracker, signal, and cap.
-   * @returns Count of newly warmed vectors and whether warming was skipped.
-   */
+  /** Incrementally warm vector embeddings for active, authorized, unmastered records. */
   async warmVectorsAsync(params: {
     readonly resolved: ResolvedMemoryEmbedding
     readonly memories: () => MemoryDocument
@@ -1831,108 +1417,63 @@ export class MemoryRecallEngine {
     const now = Date.now()
     const eligible = snapshot.records
       .filter(row =>
-        active(row.id)
-        && row.mastery !== 'mastered'
-        && row.mastery !== 'resolved'
+        active(row.id) && row.mastery !== 'mastered' && row.mastery !== 'resolved'
         && (row.expiresAt === undefined || Date.parse(row.expiresAt) > now)
         && (resolved.mode === 'local' || resolved.isScopeAuthorized(row.scope)),
       )
-      .sort(
-        (a, b) =>
-          usageTracker.effectiveLastUsedAtOf(b).localeCompare(usageTracker.effectiveLastUsedAtOf(a))
-          || b.createdAt.localeCompare(a.createdAt),
-      )
+      .sort((a, b) =>
+        usageTracker.effectiveLastUsedAtOf(b).localeCompare(usageTracker.effectiveLastUsedAtOf(a))
+        || b.createdAt.localeCompare(a.createdAt))
     if (eligible.length === 0) return { warmed: 0, skipped: true }
-
-    const candidates: SemanticCandidate[] = eligible.map(item => ({
-      id: item.id,
-      revision: semanticRevision(item),
-      text: item.text,
-    }))
     const scopeById = new Map<string, MemoryScope>(eligible.map(item => [item.id, item.scope]))
-    const effectiveSignal = signal ?? new AbortController().signal
-    const warmed = await semanticIndex.warm(candidates, {
+    const warmed = await semanticIndex.warm(toSemanticCandidates(eligible), {
       fingerprint: resolved.fingerprint,
       embedBatch: resolved.mode === 'local'
         ? resolved.embedBatch
-        : (texts, abortSignal, meta) => {
-          const batchScopes = meta?.candidateIds?.map(id => scopeById.get(id))
-          const resolvedScopes = batchScopes !== undefined && batchScopes.every((s): s is MemoryScope => s !== undefined)
-            ? batchScopes
-            : []
-          return resolved.embedBatch(texts, resolvedScopes, 'candidates', abortSignal)
-        },
-      signal: effectiveSignal,
-      maxNewEmbeddings: maxCards,
+        : (texts, abortSignal, meta) => resolved.embedBatch(
+          texts, resolveCandidateScopes(scopeById, meta?.candidateIds), 'candidates', abortSignal,
+        ),
+      signal: signal ?? new AbortController().signal, maxNewEmbeddings: maxCards,
       isCurrent: (id, revision) => {
         const { byId, isValid } = this.getLiveIndex(memories())
         const targetId = memoryId(id)
         const current = byId.get(targetId)
-        return current !== undefined
-          && isValid(targetId)
-          && semanticRevision(current) === revision
+        return current !== undefined && isValid(targetId) && semanticRevision(current) === revision
           && (resolved.mode === 'local' || resolved.isScopeAuthorized(current.scope))
       },
     })
     return { warmed, skipped: false }
   }
 
-  /**
-   * Save model-enriched bilingual aliases/tags, sync PPR entity edges, and clear BM25 cache.
-   * @param runtimeDb - SQLite runtime sidecar database to update.
-   * @param memories - Current memory document snapshot for finding active enriched cards.
-   * @param commitSeq - Current store commit sequence recorded alongside synced records.
-   * @param entries - Enriched model-index entries generated for active cards.
-   * @returns Next model-index revision string after persistence, or `undefined` when `entries` is empty.
-   */
+  /** Save model-enriched bilingual aliases/tags, sync PPR entity edges, and clear BM25 cache. */
   applyModelIndexEntries(
-    runtimeDb: MemoryRuntimeDb,
-    memories: MemoryDocument,
-    commitSeq: number,
-    entries: readonly MemoryIndexEntry[],
+    runtimeDb: MemoryRuntimeDb, memories: MemoryDocument, commitSeq: number, entries: readonly MemoryIndexEntry[],
   ): string | undefined {
     if (entries.length === 0) return undefined
-    runtimeDb.saveModelIndexEntries(entries)
-    const entryIds = new Set<string>()
-    for (const entry of entries) {
-      entryIds.add(entry.id)
+    const { liveEntries, enrichedRecords } = filterLiveModelIndexEntries(memories.records, memoryValidity(memories), entries)
+    if (liveEntries.length === 0) return undefined
+    runtimeDb.saveModelIndexEntries(liveEntries)
+    for (const entry of liveEntries) {
       this.modelIndexCache.set(entry.id, {
-        summary: entry.summary ?? '',
-        aliases: entry.aliases,
-        tags: entry.tags,
-        enrichedBy: entry.enrichedBy,
-        revisionHash: entry.revisionHash,
+        summary: entry.summary ?? '', aliases: entry.aliases, tags: entry.tags,
+        enrichedBy: entry.enrichedBy, revisionHash: entry.revisionHash,
       })
       this.tokenCache.delete(entry.id)
     }
-    const active = memoryValidity(memories)
-    const enrichedRecords = memories.records.filter(r => entryIds.has(r.id) && active(r.id))
-    if (enrichedRecords.length > 0) {
-      runtimeDb.syncRecords(enrichedRecords, commitSeq > 0 ? commitSeq : undefined)
-    }
+    if (enrichedRecords.length > 0) runtimeDb.syncRecords(enrichedRecords, commitSeq > 0 ? commitSeq : undefined)
     const nextRevision = runtimeDb.getModelIndexRevision()
-    this.bm25Cache.clear()
-    this.bm25CacheInvalidations += 1
+    this.bm25Cache.clear(); this.bm25CacheInvalidations += 1
     return nextRevision
   }
 
-  /**
-   * Remove purged card IDs from model-index and lexical token caches.
-   * @param ids - Deleted or purged memory record IDs to evict from caches.
-   */
+  /** Remove purged card IDs from model-index and lexical token caches. */
   purgeCardIds(ids: readonly MemoryId[]): void {
-    for (const id of ids) {
-      this.modelIndexCache.delete(id)
-      this.tokenCache.delete(id)
-    }
+    for (const id of ids) { this.modelIndexCache.delete(id); this.tokenCache.delete(id) }
   }
 
   /** Clear all recall caches on store close. */
   clearAll(): void {
-    this.bm25Cache.clear()
-    this.stableContextCache.clear()
-    this.frozenStableContextCache.clear()
-    this.tokenCache.clear()
-    this.stableReferencedSeqsIndex = undefined
+    this.bm25Cache.clear(); this.stableContextCache.clear(); this.frozenStableContextCache.clear()
+    this.tokenCache.clear(); this.associativeIndex.clear(); this.stableReferencedSeqsIndex = undefined
   }
 }

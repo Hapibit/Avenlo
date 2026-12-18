@@ -25,6 +25,7 @@ import {
 } from './graph-tab-helpers.ts'
 import type { GraphKey } from './locales.ts'
 import { selectionResult, type GraphSelectionRemote } from './selection-remote.ts'
+import { reportOptionalGraphError } from './session-store-helpers.ts'
 import type { GraphSessionState, GraphSessionStore } from './session-store.ts'
 
 const isAborted = (signal: AbortSignal): boolean => signal.aborted
@@ -156,7 +157,9 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
 
   const executeWorkspaceAutoSave = useCallback(async (): Promise<void> => {
     if (inFlightAutoSave.current !== undefined) {
-      await inFlightAutoSave.current.catch(() => {})
+      await inFlightAutoSave.current.catch((error: unknown) => {
+        reportOptionalGraphError('autoSaveAwait', error)
+      })
       return
     }
     const current = store.getState()
@@ -242,15 +245,21 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
     })()
     taskRef.current = task
     inFlightAutoSave.current = task
-    await task.catch(() => {})
+    await task.catch((error: unknown) => {
+      reportOptionalGraphError('autoSaveRun', error, signal)
+    })
   }, [rpcSignal, selection, sessionId, store])
 
   const flushSave = useCallback(async (): Promise<void> => {
     cancelAutoSaveTimer()
     if (inFlightAutoSave.current !== undefined) {
-      await inFlightAutoSave.current.catch(() => {})
+      await inFlightAutoSave.current.catch((error: unknown) => {
+        reportOptionalGraphError('flushAutoSaveAwait', error)
+      })
     }
-    await executeWorkspaceAutoSave().catch(() => {})
+    await executeWorkspaceAutoSave().catch((error: unknown) => {
+      reportOptionalGraphError('flushAutoSaveRun', error)
+    })
   }, [cancelAutoSaveTimer, executeWorkspaceAutoSave])
 
   const draggingNow = nodes.some(node => node.dragging === true)
@@ -274,7 +283,9 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
     cancelAutoSaveTimer()
     autoSaveTimer.current = setTimeout(() => {
       autoSaveTimer.current = undefined
-      void executeWorkspaceAutoSave().catch(() => {})
+      void executeWorkspaceAutoSave().catch((error: unknown) => {
+        reportOptionalGraphError('debouncedAutoSave', error)
+      })
     }, AUTO_SAVE_DEBOUNCE_MS)
     return () => {
       cancelAutoSaveTimer()
@@ -620,7 +631,10 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
           : `${current.fileName.replace(/\.graph$/u, '')}.graph.json`,
       })
       if (store.getSaveGuard().documentEpoch !== saveGuard.documentEpoch) return
-      const diskText = await handle.getFile().then(file => file.text()).catch(() => '')
+      const diskText = await handle.getFile().then(file => file.text()).catch((error: unknown) => {
+        reportOptionalGraphError('readSaveHandleFile', error)
+        return ''
+      })
       if (store.getSaveGuard().documentEpoch !== saveGuard.documentEpoch) return
       if (diskText.length > 0 && diskText !== current.syncedText) {
         const outcome = store.receiveExternalGraph(diskText, { fileName: handle.name, fileHandle: handle })
@@ -731,7 +745,9 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       store.keepLocalOverExternal()
       const after = store.getState()
       if (after.workspaceFilePath !== undefined && after.workspaceId !== undefined && selection !== undefined) {
-        void executeWorkspaceAutoSave().catch(() => {})
+        void executeWorkspaceAutoSave().catch((error: unknown) => {
+          reportOptionalGraphError('keepLocalAutoSave', error)
+        })
       }
       return
     }
@@ -747,7 +763,9 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
       let activeGen = current.syncGeneration
       try {
         if (pendingAutoSave !== undefined) {
-          await pendingAutoSave.catch(() => {})
+          await pendingAutoSave.catch((error: unknown) => {
+            reportOptionalGraphError('keepLocalPendingAutoSave', error, signal)
+          })
           if (isAborted(signal)) return
           const settled = store.getState()
           if (
@@ -850,8 +868,8 @@ export function useGraphWorkspaceSync(params: UseGraphWorkspaceSyncParams): Grap
     setWorkspaceSaving(true)
     void store.saveToWorkspace({ remote: selection, filePath: workspaceSavePath, signal }).then((outcome) => {
       if (!signal.aborted && outcome.status === 'saved') setWorkspaceSavePath(undefined)
-    }).catch(() => {
-      // The Store keeps the localized conflict/error notice; preserve the entered path for correction.
+    }).catch((error: unknown) => {
+      reportOptionalGraphError('workspaceSaveSubmit', error, signal)
     }).finally(() => { setWorkspaceSaving(false) })
   }, [rpcSignal, selection, store, workspaceSavePath, workspaceSaving])
 

@@ -1,18 +1,9 @@
 import { createHash } from 'node:crypto'
-import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { codfishBackend } from '../src/codfish/backend.ts'
-import { parseDocumentBytes as parseCodfishBytes } from '../src/codfish/import.ts'
-import {
-  closeCodfishDatabases,
-  disposeAllKnowledgeWorkers,
-  getCodfishCacheStats,
-  publishKnowledgeSnapshot,
-  searchCodfishIndex,
-} from '../src/codfish/index.ts'
 import { parseDocumentBytes, readDocumentSlice } from '../src/parsers.ts'
 import { extractPdfPages, resolvePdfOutcomeStatusAndDiagnostic } from '../src/parsers-pdf.ts'
 import { extractCsvLines } from '../src/parsers-tabular.ts'
@@ -26,15 +17,10 @@ import {
   getRagliteVectorCacheStats,
 } from '../src/raglite/sqlite-index.ts'
 import { createNodeRagliteEngine, RagliteWorkspaceStore } from '../src/raglite/store.ts'
-import { WorkspaceKnowledgeStore } from '../src/store.ts'
+import { disposeAllKnowledgeWorkers } from '../src/shared/sqlite-worker.ts'
 import type { KnowledgeEmbeddingProvider } from '../src/local-embedding.ts'
-import type {
-  KnowledgeFileEntry,
-  KnowledgeIndexDocument,
-  KnowledgeReadResult,
-  KnowledgeSearchResponse,
-} from '../src/types.ts'
-import { canonicalWorkspaceRoot, computeWorkspaceHash } from '../src/workspace.ts'
+import type { KnowledgeReadResult, KnowledgeSearchResponse } from '../src/types.ts'
+import { computeWorkspaceHash } from '../src/workspace.ts'
 import { buildTestDocx, buildTestPdf } from './fixtures.ts'
 
 function sha256Hex(value: string | Uint8Array): string {
@@ -68,119 +54,13 @@ describe('Knowledge Base 5 architectural upgrades', () => {
     while (disposables.length > 0) {
       await disposables.pop()?.()
     }
-    closeCodfishDatabases()
     closeRagliteDatabases()
     await disposeAllKnowledgeWorkers()
     vi.unstubAllEnvs()
     await rm(rootDir, { recursive: true, force: true })
   })
 
-  describe('1. Codfish connection/corpus caching & RAGLite PRAGMA data_version invalidation', () => {
-    it('reuses Codfish read-only SQLite handles, statements, and parsed corpus across searches, invalidates on new snapshot, and closes cleanly', async () => {
-      const indexDir = join(rootDir, 'codfish-cache')
-      await mkdir(indexDir, { recursive: true })
-      const indexPath = join(indexDir, 'codfish-v1.2.6.sqlite')
-
-      const makeDoc = (gen: number, bodyA: string, bodyB: string): KnowledgeIndexDocument => {
-        const entryA: KnowledgeFileEntry = {
-          relativePath: 'notes/alpha.md',
-          format: 'text',
-          size: bodyA.length,
-          mtimeMs: gen,
-          sha256: sha256Hex(`alpha:${gen}`),
-          status: 'indexed',
-          chunks: [{ text: bodyA, section: 'Alpha Guide' }],
-        }
-        const entryB: KnowledgeFileEntry = {
-          relativePath: 'notes/beta.md',
-          format: 'text',
-          size: bodyB.length,
-          mtimeMs: gen,
-          sha256: sha256Hex(`beta:${gen}`),
-          status: 'indexed',
-          chunks: [{ text: bodyB, section: 'Beta Guide' }],
-        }
-        return {
-          version: 1,
-          workspaceRoot: rootDir,
-          workspaceHash: 'ws-codfish-cache',
-          embeddingModel: 'test-embed-v1',
-          lastSyncedAt: new Date(gen * 1_000).toISOString(),
-          files: {
-            [entryA.relativePath]: entryA,
-            [entryB.relativePath]: entryB,
-          },
-        }
-      }
-
-      const embeddings1 = new Map<string, readonly (readonly number[])[]>([
-        ['notes/alpha.md', [[1, 0, 0]]],
-        ['notes/beta.md', [[0, 1, 0]]],
-      ])
-      await publishKnowledgeSnapshot(
-        indexPath,
-        makeDoc(1, 'nebula consensus failover protocol', 'legacy archive cold backup'),
-        ['notes/alpha.md', 'notes/beta.md'],
-        embeddings1,
-        async () => {},
-        null,
-      )
-      await disposeAllKnowledgeWorkers()
-
-      const baseline = getCodfishCacheStats(indexPath)
-      const firstHit = searchCodfishIndex(indexPath, 'nebula', 1, 5, undefined, [1, 0, 0], 'ws-codfish-cache')
-      expect(firstHit.hits[0]?.path).toBe('notes/alpha.md')
-
-      const afterFirst = getCodfishCacheStats(indexPath)
-      expect(afterFirst.openHandles).toBe(1)
-      expect(afterFirst.dbOpens).toBe(baseline.dbOpens + 1)
-      expect(afterFirst.corpusLoads).toBe(baseline.corpusLoads + 1)
-      expect(afterFirst.corpusEntries).toBe(1)
-      expect(afterFirst.preparedStatements).toBeGreaterThan(0)
-
-      const prepareSpy = vi.spyOn(DatabaseSync.prototype, 'prepare')
-      try {
-        for (let i = 0; i < 4; i += 1) {
-          const repeat = searchCodfishIndex(indexPath, 'nebula', 1, 5, undefined, [1, 0, 0], 'ws-codfish-cache')
-          expect(repeat.hits[0]?.path).toBe('notes/alpha.md')
-        }
-        expect(prepareSpy).not.toHaveBeenCalled()
-      } finally {
-        prepareSpy.mockRestore()
-      }
-
-      const afterRepeats = getCodfishCacheStats(indexPath)
-      expect(afterRepeats.dbOpens).toBe(afterFirst.dbOpens)
-      expect(afterRepeats.corpusLoads).toBe(afterFirst.corpusLoads)
-      expect(afterRepeats.corpusHits).toBe(afterFirst.corpusHits + 4)
-
-      const embeddings2 = new Map<string, readonly (readonly number[])[]>([
-        ['notes/alpha.md', [[0, 1, 0]]],
-        ['notes/beta.md', [[1, 0, 0]]],
-      ])
-      await publishKnowledgeSnapshot(
-        indexPath,
-        makeDoc(2, 'retired legacy document', 'zephyr quorum recovery handbook'),
-        ['notes/alpha.md', 'notes/beta.md'],
-        embeddings2,
-        async () => {},
-        1,
-      )
-      await disposeAllKnowledgeWorkers()
-
-      const staleCheck = searchCodfishIndex(indexPath, 'nebula', 2, 5, undefined, undefined, 'ws-codfish-cache')
-      expect(staleCheck.total).toBe(0)
-      const freshHit = searchCodfishIndex(indexPath, 'zephyr', 2, 5, undefined, [1, 0, 0], 'ws-codfish-cache')
-      expect(freshHit.hits[0]?.path).toBe('notes/beta.md')
-
-      closeCodfishDatabases(indexPath)
-      const afterClose = getCodfishCacheStats(indexPath)
-      expect(afterClose.openHandles).toBe(0)
-      expect(afterClose.preparedStatements).toBe(0)
-      expect(afterClose.corpusEntries).toBe(0)
-      await rm(indexDir, { recursive: true, force: true })
-    })
-
+  describe('1. RAGLite PRAGMA data_version invalidation', () => {
     it('invalidates RAGLite dense vector cache via PRAGMA data_version when external DB deletes 1 and inserts 1 keeping equal totalCount', () => {
       const dbPath = join(rootDir, 'raglite-dv', 'raglite-sqlite-v1.sqlite')
       const docA = { path: '.avenlo/knowledge/a.md', sha256: sha256Hex('docA'), format: 'text' as const, chunks: [{ text: 'alpha anchor' }] }
@@ -268,7 +148,7 @@ describe('Knowledge Base 5 architectural upgrades', () => {
     })
   })
 
-  describe('2. AND + OR union pool, adjacent/parent context expansion & Codfish multi-concept proximity', () => {
+  describe('2. AND + OR union pool & adjacent/parent context expansion', () => {
     it('prevents pure-OR 256-row truncation via AND + OR union pool and expands controlled neighbor/parent context', () => {
       const dbPath = join(rootDir, 'raglite-union', 'raglite-sqlite-v1.sqlite')
       const active: Array<{ path: string; sha256: string }> = []
@@ -337,123 +217,9 @@ describe('Knowledge Base 5 architectural upgrades', () => {
       expect(supportText.length).toBeLessThanOrEqual(1_200)
       expect(supportText).toMatch(/45 seconds|epoch fencing/)
     })
-
-    it('ranks multi-concept ordered proximity matches ahead of scattered chunks in Codfish', async () => {
-      const indexDir = join(rootDir, 'codfish-proximity')
-      await mkdir(indexDir, { recursive: true })
-      const indexPath = join(indexDir, 'codfish-v1.2.6.sqlite')
-      const near: KnowledgeFileEntry = {
-        relativePath: 'notes/near.md',
-        format: 'text',
-        size: 120,
-        mtimeMs: 1,
-        sha256: sha256Hex('near'),
-        status: 'indexed',
-        chunks: [{ text: 'Configure rate limit backoff policy before downstream retry.' }],
-      }
-      const scattered: KnowledgeFileEntry = {
-        relativePath: 'notes/scattered.md',
-        format: 'text',
-        size: 300,
-        mtimeMs: 1,
-        sha256: sha256Hex('scattered'),
-        status: 'indexed',
-        chunks: [{ text: `backoff parameter appears first. ${'padding '.repeat(35)} limit and rate settings are configured elsewhere.` }],
-      }
-      await publishKnowledgeSnapshot(
-        indexPath,
-        {
-          version: 1,
-          workspaceRoot: rootDir,
-          workspaceHash: 'ws-prox',
-          lastSyncedAt: null,
-          files: {
-            [near.relativePath]: near,
-            [scattered.relativePath]: scattered,
-          },
-        },
-        [near.relativePath, scattered.relativePath],
-        new Map(),
-        async () => {},
-        null,
-      )
-      await disposeAllKnowledgeWorkers()
-      const res = searchCodfishIndex(indexPath, 'rate limit backoff', 1, 5, undefined, undefined, 'ws-prox')
-      expect(res.hits[0]?.path).toBe('notes/near.md')
-    })
   })
 
   describe('3. SHA-256 incremental dedup/skip & no whole-package re-parse on readback', () => {
-    it('skips duplicate parsing and embedding via SHA-256 donors and serves DOCX chunk readback without unpacking', async () => {
-      const wsDir = join(rootDir, 'sha-codfish-ws')
-      const dshHome = join(rootDir, 'sha-codfish-dsh')
-      await mkdir(wsDir, { recursive: true })
-      await mkdir(dshHome, { recursive: true })
-      vi.stubEnv('DSH_HOME', dshHome)
-
-      const docxBytes = buildTestDocx([
-        { style: 'Heading1', text: 'Deployment Runbook' },
-        { text: 'Verify replica quorum state before cutting over traffic.' },
-      ])
-      await writeFile(join(wsDir, 'runbook.docx'), docxBytes)
-
-      let parseCalls = 0
-      let readSliceCalls = 0
-      let embedCalls = 0
-      const instrumentedBackend = {
-        ...codfishBackend,
-        async parseDocumentBytes(...args: Parameters<typeof codfishBackend.parseDocumentBytes>) {
-          parseCalls += 1
-          return codfishBackend.parseDocumentBytes(...args)
-        },
-        async readDocumentSlice(...args: Parameters<typeof codfishBackend.readDocumentSlice>) {
-          readSliceCalls += 1
-          return codfishBackend.readDocumentSlice(...args)
-        },
-      }
-      const embedProvider: KnowledgeEmbeddingProvider = {
-        modelKey: 'sha-test-embed-v1',
-        async embed(texts) {
-          embedCalls += 1
-          return texts.map(() => [1, 0, 0])
-        },
-      }
-
-      const canonicalRoot = await canonicalWorkspaceRoot(wsDir)
-      const store = new WorkspaceKnowledgeStore(
-        canonicalRoot,
-        computeWorkspaceHash(canonicalRoot),
-        instrumentedBackend,
-        {},
-        embedProvider,
-      )
-      disposables.push(() => store.close())
-
-      const sync1 = await store.sync()
-      expect(sync1.added).toEqual(['runbook.docx'])
-      expect(parseCalls).toBe(1)
-      expect(embedCalls).toBe(1)
-
-      // Identical workspace triggers 0 parses and 0 embeds.
-      const sync2 = await store.sync()
-      expect(sync2.unchangedCount).toBe(1)
-      expect(parseCalls).toBe(1)
-      expect(embedCalls).toBe(1)
-
-      // Copying exact bytes to a new path reuses both parsed chunks and SQLite vectors.
-      await cp(join(wsDir, 'runbook.docx'), join(wsDir, 'runbook-copy.docx'))
-      const sync3 = await store.sync()
-      expect(sync3.added).toEqual(['runbook-copy.docx'])
-      expect(parseCalls).toBe(1)
-      expect(embedCalls).toBe(1)
-
-      // Exact chunk readback avoids unzipping runbook.docx via readDocumentSlice.
-      const readRes = await store.read('runbook.docx', { startLine: 1, endLine: 2 })
-      expect(readRes.stale).toBe(false)
-      expect(readRes.content).toContain('Deployment Runbook')
-      expect(readSliceCalls).toBe(0)
-    })
-
     it('reuses SQLite chunks & SHA vectors in RAGLite store and skips re-parsing on exact chunk slice readback', async () => {
       const base = join(rootDir, 'sha-raglite')
       const wsDir = join(base, 'ws')
@@ -646,12 +412,6 @@ describe('Knowledge Base 5 architectural upgrades', () => {
       expect(mainParsed.chunks.length).toBeGreaterThanOrEqual(1)
       expect(mainParsed.chunks[0]?.text).toContain('Page 1 healthy summary')
       expect(mainParsed.diagnostic).toContain('部分 PDF 页面解析失败已隔离跳过')
-
-      const codfishParsed = await parseCodfishBytes('partial.pdf', badPage3Bytes)
-      expect(codfishParsed.status).toBe('indexed')
-      expect(codfishParsed.chunks.length).toBeGreaterThanOrEqual(1)
-      expect(codfishParsed.chunks[0]?.text).toContain('Page 1 healthy summary')
-      expect(codfishParsed.diagnostic).toContain('部分 PDF 页面解析失败已隔离跳过')
 
       expect(resolvePdfOutcomeStatusAndDiagnostic([1, 2], 2, false, false)).toEqual({
         status: 'error',

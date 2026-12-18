@@ -5,7 +5,8 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { assertSafeWorkspaceMetadataPaths, MemoryCodeLivenessChecker } from './code-grounding.ts'
 import { parseProceduralSkillSpec, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
-import type { WorkspaceAnchorIdentity } from './memory-cards.ts'
+import { evictMapHead, FILE_LOCK_WAIT_MS, lockOptions, pickDefined } from './internal-helpers.ts'
+import type { MemoryCardEditDiff, WorkspaceAnchorIdentity } from './memory-cards.ts'
 import {
   extractSlotsFromTextReadonly,
   formatActiveSlotProfileKey,
@@ -16,7 +17,10 @@ import {
 } from './slot-firewall.ts'
 import { boundedText } from './store-evolution.ts'
 import type {
+  MemoryDomain,
   MemoryId,
+  MemoryKind,
+  MemoryMastery,
   MemoryProposal,
   MemoryRecord,
   MemoryScope,
@@ -25,6 +29,7 @@ import type {
   SessionMemoryLens,
   SessionMemoryPolicy,
 } from './types.ts'
+import type { WriteGateSnapshot } from './write-gate.ts'
 
 /** 产品近期上限；配置只能下调，包含输出包装和元数据。 */
 export const RECENT_HARD_BYTES = 4096
@@ -32,19 +37,10 @@ export const RECENT_HARD_BYTES = 4096
 export const RECENT_HARD_ITEMS = 8
 
 /** 跨进程文件锁等待上限（毫秒），避免并发操作命中默认 2 秒超时。 */
-export const FILE_LOCK_WAIT_MS = 15_000
+export { FILE_LOCK_WAIT_MS, lockOptions }
 
 const MAX_SESSION_POLICIES = 512
 const MAX_MUTED_RECORDS_PER_SESSION = 128
-
-/**
- * 构造跨进程文件锁等待与取消选项。
- * @param signal - 可选取消信号。
- * @returns 带 `waitMs` 与可选 `signal` 的文件锁选项对象。
- */
-export function lockOptions(signal?: AbortSignal): { readonly signal?: AbortSignal; readonly waitMs: number } {
-  return { ...(signal === undefined ? {} : { signal }), waitMs: FILE_LOCK_WAIT_MS }
-}
 
 /**
  * 构造空的长期记忆真源文档结构。
@@ -75,6 +71,67 @@ function validateProposalProceduralSkill(skill: MemoryProposal['proceduralSkill'
   for (const cue of parsed.pitfallCues ?? []) refuseSecrets(cue)
 }
 
+function validateBoundedSecretStringList(
+  list: readonly string[] | undefined,
+  maxItems: number,
+  maxItemBytes: number,
+  label: string,
+): void {
+  if (list === undefined) return
+  if (list.length > maxItems) throw new Error(`memory: ${label} exceeds ${String(maxItems)} items`)
+  for (const item of list) {
+    boundedText(item, maxItemBytes, label)
+    refuseSecrets(item)
+  }
+}
+
+/**
+ * 校验长期记忆可选元数据字段的凭据拒绝与 `durable.ts` 落盘字节/条数硬界，防止写入可破坏 `memories.json` 的值。
+ * @param fields - 待校验的可选元数据字段集合。
+ */
+export function validateProposalMetadataFields(fields: {
+  readonly topic?: string
+  readonly tags?: readonly string[]
+  readonly globs?: readonly string[]
+  readonly anchoredPaths?: readonly string[]
+  readonly artifactRef?: string
+  readonly facets?: readonly string[]
+}): void {
+  if (fields.topic !== undefined) {
+    boundedText(fields.topic, 128, 'topic')
+    refuseSecrets(fields.topic)
+  }
+  if (fields.artifactRef !== undefined) {
+    boundedText(fields.artifactRef, 512, 'artifactRef')
+    refuseSecrets(fields.artifactRef)
+  }
+  validateBoundedSecretStringList(fields.tags, 16, 64, 'tags')
+  validateBoundedSecretStringList(fields.globs, 16, 128, 'globs')
+  validateBoundedSecretStringList(fields.anchoredPaths, 16, 256, 'anchoredPaths')
+  validateBoundedSecretStringList(fields.facets, 12, 64, 'facets')
+}
+
+/**
+ * 将客户端提交的本地卡片编辑差异与服务端实时扫描结果逐条核验，阻断伪造差异与被阻断项提交。
+ * @param requested - 客户端提交的待确认差异列表。
+ * @param scanned - 服务端刚重新扫描磁盘得到的真实差异列表。
+ * @returns 通过服务端核验的可执行差异列表。
+ */
+export function verifyLocalCardEditDiffs(
+  requested: readonly MemoryCardEditDiff[],
+  scanned: readonly MemoryCardEditDiff[],
+): MemoryCardEditDiff[] {
+  const byId = new Map(scanned.map(item => [item.id, item] as const))
+  const verified: MemoryCardEditDiff[] = []
+  for (const diff of requested) {
+    const actual = byId.get(diff.id)
+    if (actual === undefined || actual.blockedReason !== undefined || actual.kind !== diff.kind) continue
+    if (actual.kind === 'modified' && diff.newText !== actual.newText) continue
+    verified.push(actual)
+  }
+  return verified
+}
+
 /**
  * 对长期记忆提案或写入请求执行统一的密钥拒绝、UTF-8 长度限制、程序性技能检查及工作区路径安全校验。
  * @param params - 待校验输入、已核验原话及可选工作区物理根目录。
@@ -100,13 +157,21 @@ export function validateProposalWriteInputs(params: {
   refuseSecrets(input.source.detail)
   boundedText(input.text, 4096, 'memory text')
   boundedText(input.source.detail, 1024, 'source detail')
+  validateProposalMetadataFields(pickDefined({
+    topic: input.topic,
+    tags: input.tags,
+    globs: input.globs,
+    anchoredPaths: input.anchoredPaths,
+    artifactRef: input.artifactRef,
+    facets: input.facets,
+  }))
   validateProposalProceduralSkill(input.proceduralSkill)
   assertSafeWorkspaceMetadataPaths(
-    {
-      ...(input.globs === undefined ? {} : { globs: input.globs }),
-      ...(input.artifactRef === undefined ? {} : { artifactRef: input.artifactRef }),
-      ...(input.anchoredPaths === undefined ? {} : { anchoredPaths: input.anchoredPaths }),
-    },
+    pickDefined({
+      globs: input.globs,
+      artifactRef: input.artifactRef,
+      anchoredPaths: input.anchoredPaths,
+    }),
     workspaceRoot,
   )
   if (
@@ -146,21 +211,29 @@ export function resolveScopedView(
   if (view.lens === undefined && view.mutedIds === undefined) return base
   return {
     ...base,
-    ...(view.lens === undefined ? {} : { lens: view.lens }),
-    ...(view.mutedIds === undefined ? {} : { mutedIds: view.mutedIds }),
+    ...pickDefined({ lens: view.lens, mutedIds: view.mutedIds }),
   }
 }
 
 /** 管理每会话纯内存临时记忆滤镜与单条忽略列表（有界 LRU，绝不落盘）。 */
 export class SessionPolicyRegistry {
   private readonly sessionPolicies = new Map<SessionId, { lens: SessionMemoryLens; mutedIds: Set<MemoryId> }>()
+  private policyEpoch = 0
+
+  constructor(private readonly onPolicyChange?: () => void) {}
+
+  /** 读取纯内存会话策略变更累计代次（每次切换滤镜或忽略均单调递增）。 */
+  get currentPolicyEpoch(): number {
+    return this.policyEpoch
+  }
+
+  private bumpEpoch(): void {
+    this.policyEpoch += 1
+    this.onPolicyChange?.()
+  }
 
   private evictOldestIfNeeded(): void {
-    while (this.sessionPolicies.size > MAX_SESSION_POLICIES) {
-      const oldest = this.sessionPolicies.keys().next()
-      if (oldest.done) break
-      this.sessionPolicies.delete(oldest.value)
-    }
+    evictMapHead(this.sessionPolicies, MAX_SESSION_POLICIES)
   }
 
   /**
@@ -186,6 +259,7 @@ export class SessionPolicyRegistry {
       throw new Error('memory: invalid session memory lens')
     }
     const existing = this.sessionPolicies.get(sessionId)
+    this.bumpEpoch()
     if (lens === 'full' && (existing === undefined || existing.mutedIds.size === 0)) {
       this.sessionPolicies.delete(sessionId)
       return { lens: 'full', mutedIds: [] }
@@ -214,6 +288,7 @@ export class SessionPolicyRegistry {
     this.sessionPolicies.delete(sessionId)
     this.sessionPolicies.set(sessionId, existing)
     this.evictOldestIfNeeded()
+    this.bumpEpoch()
     return { lens: existing.lens, mutedIds: [...existing.mutedIds] }
   }
 
@@ -226,7 +301,8 @@ export class SessionPolicyRegistry {
   unmuteRecord(sessionId: SessionId, id: MemoryId): SessionMemoryPolicy {
     const existing = this.sessionPolicies.get(sessionId)
     if (existing === undefined) return { lens: 'full', mutedIds: [] }
-    existing.mutedIds.delete(id)
+    const removed = existing.mutedIds.delete(id)
+    if (removed) this.bumpEpoch()
     if (existing.lens === 'full' && existing.mutedIds.size === 0) {
       this.sessionPolicies.delete(sessionId)
       return { lens: 'full', mutedIds: [] }
@@ -255,8 +331,10 @@ export class SessionPolicyRegistry {
     if (!hasLens && !hasMuted) return view
     return {
       ...view,
-      ...(hasLens ? { lens: entry.lens } : {}),
-      ...(hasMuted ? { mutedIds: new Set(entry.mutedIds) } : {}),
+      ...pickDefined({
+        lens: hasLens ? entry.lens : undefined,
+        mutedIds: hasMuted ? new Set(entry.mutedIds) : undefined,
+      }),
     }
   }
 }
@@ -303,9 +381,7 @@ export class WorkspaceLivenessCoordinator {
     }
     const slots = extractSlotsFromTextReadonly(record.text, {
       mode: 'record',
-      ...(record.topic === undefined ? {} : { topic: record.topic }),
-      ...(record.tags === undefined ? {} : { tags: record.tags }),
-      ...(record.slotKey === undefined ? {} : { slotKey: record.slotKey }),
+      ...pickDefined({ topic: record.topic, tags: record.tags, slotKey: record.slotKey }),
     })
     this.recordSlotMemo.set(record, {
       text: record.text,
@@ -530,8 +606,7 @@ export class WorkspaceLivenessCoordinator {
     }
 
     const activeSlotProfile = resolveActiveSlotProfile({
-      ...(query === undefined ? {} : { query }),
-      ...(wsRoot === undefined ? {} : { workspaceRoot: wsRoot, manifestCache: this.manifestCache }),
+      ...pickDefined({ query, workspaceRoot: wsRoot, manifestCache: wsRoot === undefined ? undefined : this.manifestCache }),
       precomputedWorkspaceSlots: wsAggregated,
     })
     const slotProfileKey = includeKeys ? formatActiveSlotProfileKey(activeSlotProfile) : ''
@@ -554,6 +629,7 @@ export class WorkspaceLivenessCoordinator {
 export class RevisionObserverHub {
   private revision = 0
   private readonly observers = new Set<() => void>()
+  get currentRevision(): number { return this.revision }
 
   /**
    * 递增修订版本号并唤醒所有挂起的变更观察者。
@@ -635,10 +711,7 @@ export class ConsolidationFlightRegistry {
     const lastDelayIdx = CONSOLIDATION_PARSE_FAILURE_BACKOFF_MS.length - 1
     const delay = CONSOLIDATION_PARSE_FAILURE_BACKOFF_MS[Math.min(failures - 1, lastDelayIdx)] ?? 60 * 60_000
     this.parseFailureBackoff.delete(sessionKey)
-    if (this.parseFailureBackoff.size >= MAX_CONSOLIDATION_BACKOFF_SESSIONS) {
-      const oldest = this.parseFailureBackoff.keys().next().value
-      if (oldest !== undefined) this.parseFailureBackoff.delete(oldest)
-    }
+    evictMapHead(this.parseFailureBackoff, MAX_CONSOLIDATION_BACKOFF_SESSIONS - 1)
     this.parseFailureBackoff.set(sessionKey, { failures, nextRetryAt: now + delay })
   }
 
@@ -667,4 +740,37 @@ export class ConsolidationFlightRegistry {
     this.inFlight.clear()
     this.parseFailureBackoff.clear()
   }
+}
+
+/** 记忆写入及替换目标并发控制的可选参数。 */
+export type RememberWriteOptions = {
+  confirmed?: boolean
+  allowTombstoneResurrection?: boolean
+  approval?: string
+  verifiedSourceText?: string
+  expectedTargets?: readonly MemoryId[]
+  baseCommitSeq?: number
+  allowCoexistIds?: readonly MemoryId[]
+  beforeCommit?: () => void
+  expectedRev?: number
+  policyEpoch?: number
+  writeGate?: WriteGateSnapshot
+}
+
+/** 单条记忆局部字段或作用域迁移的更新载荷。 */
+export type MoveOrPromoteUpdate = {
+  readonly domain?: MemoryDomain
+  readonly kind?: MemoryKind
+  readonly topic?: string
+  readonly mastery?: MemoryMastery
+  readonly scope?: MemoryScope
+  readonly text?: string
+}
+
+/** Auto-Dream 离线体检与整理调度选项。 */
+export type DreamHygieneOptions = {
+  readonly view?: MemoryView
+  readonly signal?: AbortSignal
+  readonly maxDrafts?: number
+  readonly beforeCommit?: () => void
 }

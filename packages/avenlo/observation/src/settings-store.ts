@@ -5,22 +5,13 @@
  * @module @deepseek-ai/dsh-avenlo-observation/src/settings-store
  */
 
-import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { pickDefined, resolveObservationDataSubpath, writeSecureFileAtomic } from './internal-utils.ts'
+import { isMouseSpeedProfile, type MouseSpeedProfile, type ResolvedFastControlSettings } from './types-fast-control.ts'
+import { isPlainObject } from './ui-tree-utils.ts'
 
 /** Schema version tag persisted in `settings.json`. */
 export const OBSERVATION_SETTINGS_FORMAT = 1
-
-const DSH_HOME_DIR_NAME = '.dsh'
-const DSH_HOME_ENV = 'DSH_HOME'
-const SETTINGS_FILE_MODE = 0o600
-const SETTINGS_DIR_MODE = 0o700
-const WINDOWS_TRANSIENT_RENAME_ERRORS: ReadonlySet<string> = new Set(['EACCES', 'EBUSY', 'EPERM'])
-const WINDOWS_RENAME_RETRY_INITIAL_MS = 20
-const WINDOWS_RENAME_RETRY_MAX_MS = 200
-const WINDOWS_RENAME_RETRY_LIMIT = 8
 
 /** Persisted JSON document stored at `$DSH_HOME/avenlo/observation/settings.json`. */
 export interface ObservationSettingsDocument {
@@ -38,7 +29,16 @@ export interface ObservationSettingsDocument {
   readonly coDriveEnabled?: boolean
   /** Optional preference enabling Ghost Spotlight visual target highlight overlay (defaults to `true` when omitted). */
   readonly spotlightEnabled?: boolean
+  /** Optional mouse speed profile for Windows foreground fast control (`'instant' | 'fast' | 'natural'`). */
+  readonly mouseSpeed?: MouseSpeedProfile
+  /** Optional default dry-run mode suppressing physical Win32 `SendInput` dispatch. */
+  readonly dryRunDefault?: boolean
+  /** Optional corner-slam fail-safe toggle aborting macros when cursor hits screen corners. */
+  readonly cornerFailSafe?: boolean
 }
+
+/** Public alias for persisted observation settings document {@link ObservationSettingsDocument}. */
+export type ObservationSettings = ObservationSettingsDocument
 
 /** Initial fallback values derived from validated plugin `Config` when `settings.json` is absent. */
 export interface ObservationSettingsDefaults {
@@ -54,6 +54,12 @@ export interface ObservationSettingsDefaults {
   readonly coDriveEnabled?: boolean
   /** Default Ghost Spotlight overlay preference. */
   readonly spotlightEnabled?: boolean
+  /** Default Windows fast mouse speed profile. */
+  readonly mouseSpeed?: MouseSpeedProfile
+  /** Default dry-run preference. */
+  readonly dryRunDefault?: boolean
+  /** Default corner fail-safe toggle. */
+  readonly cornerFailSafe?: boolean
 }
 
 /** Resolved runtime feature settings with explicit defaults applied for optional fields. */
@@ -85,6 +91,22 @@ export function resolveObservationFeatureSettings(
   }
 }
 
+/**
+ * Resolve optional fast-control & fail-safe settings on {@link ObservationSettingsDocument} with safe defaults
+ * (`mouseSpeed: 'instant'`, `dryRunDefault: false`, `cornerFailSafe: true`).
+ * @param doc - Persisted or fallback settings document (or partial fast-control fields).
+ * @returns Fully populated {@link ResolvedFastControlSettings}.
+ */
+export function resolveFastControlSettings(
+  doc?: Pick<ObservationSettingsDocument, 'mouseSpeed' | 'dryRunDefault' | 'cornerFailSafe'>,
+): ResolvedFastControlSettings {
+  return {
+    mouseSpeed: doc?.mouseSpeed ?? 'instant',
+    dryRunDefault: doc?.dryRunDefault ?? false,
+    cornerFailSafe: doc?.cornerFailSafe ?? true,
+  }
+}
+
 /** Filesystem path overrides accepted by {@link ObservationSettingsStore} and {@link resolveObservationSettingsPath}. */
 export interface ObservationSettingsStoreOptions {
   /** Explicit `$DSH_HOME` directory override. */
@@ -95,55 +117,6 @@ export interface ObservationSettingsStoreOptions {
   readonly filePath?: string
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function expandHomePrefix(rawPath: string): string {
-  if (rawPath === '~') return homedir()
-  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
-    return join(homedir(), rawPath.slice(2))
-  }
-  return rawPath
-}
-
-function isTransientWindowsRenameError(error: unknown): boolean {
-  if (process.platform !== 'win32') return false
-  const code = (error as NodeJS.ErrnoException | null)?.code ?? ''
-  return WINDOWS_TRANSIENT_RENAME_ERRORS.has(code)
-}
-
-async function renameAtomicTemp(tempPath: string, targetPath: string): Promise<void> {
-  let delayMs = WINDOWS_RENAME_RETRY_INITIAL_MS
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rename(tempPath, targetPath)
-      return
-    } catch (error: unknown) {
-      if (!isTransientWindowsRenameError(error) || attempt >= WINDOWS_RENAME_RETRY_LIMIT) {
-        throw error
-      }
-    }
-    await new Promise<void>((done) => { setTimeout(done, delayMs) })
-    delayMs = Math.min(delayMs * 2, WINDOWS_RENAME_RETRY_MAX_MS)
-  }
-}
-
-async function writeSettingsFileAtomic(targetPath: string, content: string): Promise<void> {
-  await mkdir(dirname(targetPath), { recursive: true, mode: SETTINGS_DIR_MODE })
-  const tempPath = `${targetPath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
-  try {
-    await writeFile(tempPath, content, { encoding: 'utf8', mode: SETTINGS_FILE_MODE, flag: 'wx' })
-    if (process.platform !== 'win32') {
-      await chmod(tempPath, SETTINGS_FILE_MODE)
-    }
-    await renameAtomicTemp(tempPath, targetPath)
-  } catch (error: unknown) {
-    await rm(tempPath, { force: true })
-    throw error
-  }
-}
-
 /**
  * Resolve the absolute path to `$DSH_HOME/avenlo/observation/settings.json` following `home-paths` precedence:
  * explicit `filePath`, explicit `dshHome`, non-blank `$DSH_HOME`, then `~/.dsh`.
@@ -151,18 +124,7 @@ async function writeSettingsFileAtomic(targetPath: string, content: string): Pro
  * @returns Normalized absolute path to `settings.json`.
  */
 export function resolveObservationSettingsPath(options: ObservationSettingsStoreOptions = {}): string {
-  if (options.filePath !== undefined && options.filePath.trim().length > 0) {
-    return resolve(expandHomePrefix(options.filePath.trim()))
-  }
-  const env = options.env ?? process.env
-  const configuredHome = options.dshHome !== undefined && options.dshHome.trim().length > 0
-    ? options.dshHome.trim()
-    : undefined
-  const envHome = env[DSH_HOME_ENV]
-  const rootRaw = configuredHome
-    ?? (envHome !== undefined && envHome.trim().length > 0 ? envHome.trim() : join(homedir(), DSH_HOME_DIR_NAME))
-  const resolvedRoot = resolve(expandHomePrefix(rootRaw))
-  return join(resolvedRoot, 'avenlo', 'observation', 'settings.json')
+  return resolveObservationDataSubpath(options.filePath, 'settings.json', options)
 }
 
 function normalizeOptionalHttpUrl(raw: string): string | undefined {
@@ -220,15 +182,29 @@ export function parseObservationSettingsJson(raw: string): ObservationSettingsDo
   if (parsed.spotlightEnabled !== undefined && typeof parsed.spotlightEnabled !== 'boolean') {
     return null
   }
+  if (parsed.mouseSpeed !== undefined && !isMouseSpeedProfile(parsed.mouseSpeed)) {
+    return null
+  }
+  if (parsed.dryRunDefault !== undefined && typeof parsed.dryRunDefault !== 'boolean') {
+    return null
+  }
+  if (parsed.cornerFailSafe !== undefined && typeof parsed.cornerFailSafe !== 'boolean') {
+    return null
+  }
 
   return {
     format: OBSERVATION_SETTINGS_FORMAT,
     enableControl: parsed.enableControl,
     ambientEnabled: parsed.ambientEnabled,
-    ...(groundingEndpoint === undefined ? {} : { groundingEndpoint }),
-    ...(groundingModel === undefined ? {} : { groundingModel }),
-    ...(typeof parsed.coDriveEnabled === 'boolean' ? { coDriveEnabled: parsed.coDriveEnabled } : {}),
-    ...(typeof parsed.spotlightEnabled === 'boolean' ? { spotlightEnabled: parsed.spotlightEnabled } : {}),
+    ...pickDefined({
+      groundingEndpoint,
+      groundingModel,
+      coDriveEnabled: typeof parsed.coDriveEnabled === 'boolean' ? parsed.coDriveEnabled : undefined,
+      spotlightEnabled: typeof parsed.spotlightEnabled === 'boolean' ? parsed.spotlightEnabled : undefined,
+      mouseSpeed: isMouseSpeedProfile(parsed.mouseSpeed) ? parsed.mouseSpeed : undefined,
+      dryRunDefault: typeof parsed.dryRunDefault === 'boolean' ? parsed.dryRunDefault : undefined,
+      cornerFailSafe: typeof parsed.cornerFailSafe === 'boolean' ? parsed.cornerFailSafe : undefined,
+    }),
   }
 }
 
@@ -258,6 +234,25 @@ export class ObservationSettingsStore {
    */
   filePath(): string {
     return resolveObservationSettingsPath(this.options)
+  }
+
+  /**
+   * Synchronously seed in-memory defaults when `settings.json` is absent on disk so lazy boot avoids
+   * unnecessary `readFile` I/O while subsequent partial `update()` calls still preserve boot config.
+   * @param defaults - Boot-time fallback flags (`enableControl`, `ambientEnabled`).
+   * @returns Seeded in-memory {@link ObservationSettingsDocument}.
+   */
+  seedDefaults(defaults: {
+    readonly enableControl?: boolean
+    readonly ambientEnabled?: boolean
+  } = {}): ObservationSettingsDocument {
+    this.loadedFromDisk = false
+    this.cached = {
+      format: OBSERVATION_SETTINGS_FORMAT,
+      enableControl: defaults.enableControl === true,
+      ambientEnabled: defaults.ambientEnabled === true,
+    }
+    return this.cached
   }
 
   /**
@@ -302,6 +297,9 @@ export class ObservationSettingsStore {
       ...(defaultModel === undefined ? {} : { groundingModel: defaultModel }),
       ...(typeof defaults.coDriveEnabled === 'boolean' ? { coDriveEnabled: defaults.coDriveEnabled } : {}),
       ...(typeof defaults.spotlightEnabled === 'boolean' ? { spotlightEnabled: defaults.spotlightEnabled } : {}),
+      ...(isMouseSpeedProfile(defaults.mouseSpeed) ? { mouseSpeed: defaults.mouseSpeed } : {}),
+      ...(typeof defaults.dryRunDefault === 'boolean' ? { dryRunDefault: defaults.dryRunDefault } : {}),
+      ...(typeof defaults.cornerFailSafe === 'boolean' ? { cornerFailSafe: defaults.cornerFailSafe } : {}),
     }
     const failClosed: ObservationSettingsDocument = {
       format: OBSERVATION_SETTINGS_FORMAT,
@@ -365,18 +363,33 @@ export class ObservationSettingsStore {
       const nextSpotlight = typeof patch.spotlightEnabled === 'boolean'
         ? patch.spotlightEnabled
         : this.cached.spotlightEnabled
+      if (patch.mouseSpeed !== undefined && !isMouseSpeedProfile(patch.mouseSpeed)) {
+        throw new Error('mouseSpeed must be one of instant, fast, natural')
+      }
+      const nextMouseSpeed = patch.mouseSpeed !== undefined ? patch.mouseSpeed : this.cached.mouseSpeed
+      const nextDryRunDefault = typeof patch.dryRunDefault === 'boolean'
+        ? patch.dryRunDefault
+        : this.cached.dryRunDefault
+      const nextCornerFailSafe = typeof patch.cornerFailSafe === 'boolean'
+        ? patch.cornerFailSafe
+        : this.cached.cornerFailSafe
 
       const doc: ObservationSettingsDocument = {
         format: OBSERVATION_SETTINGS_FORMAT,
         enableControl: typeof patch.enableControl === 'boolean' ? patch.enableControl : this.cached.enableControl,
         ambientEnabled: typeof patch.ambientEnabled === 'boolean' ? patch.ambientEnabled : this.cached.ambientEnabled,
-        ...(nextEndpoint === undefined ? {} : { groundingEndpoint: nextEndpoint }),
-        ...(nextModel === undefined ? {} : { groundingModel: nextModel }),
-        ...(nextCoDrive === undefined ? {} : { coDriveEnabled: nextCoDrive }),
-        ...(nextSpotlight === undefined ? {} : { spotlightEnabled: nextSpotlight }),
+        ...pickDefined({
+          groundingEndpoint: nextEndpoint,
+          groundingModel: nextModel,
+          coDriveEnabled: nextCoDrive,
+          spotlightEnabled: nextSpotlight,
+          mouseSpeed: nextMouseSpeed,
+          dryRunDefault: nextDryRunDefault,
+          cornerFailSafe: nextCornerFailSafe,
+        }),
       }
       const payload = `${JSON.stringify(doc, null, 2)}\n`
-      await writeSettingsFileAtomic(this.filePath(), payload)
+      await writeSecureFileAtomic(this.filePath(), payload)
       this.cached = doc
       this.loadedFromDisk = true
       return doc

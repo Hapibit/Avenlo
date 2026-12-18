@@ -176,6 +176,26 @@ function isDoubleDashCommentAt(line: string, col: number, firstNonWs: number): b
   return /\s/u.test(prev) && (next === '' || /\s|-/u.test(next))
 }
 
+const LEXER_CLOSERS: Readonly<
+  Partial<Record<LexerMode, { readonly token: string; readonly backslash?: boolean; readonly singleContinue?: boolean }>>
+> = {
+  'block-comment': { token: '*/' },
+  'html-comment': { token: '-->' },
+  'triple-double': { token: '"""', backslash: true },
+  'triple-single': { token: "'''", backslash: true },
+  'double-quote': { token: '"', backslash: true },
+  'single-quote': { token: "'", backslash: true, singleContinue: true },
+}
+
+const LEXER_OPENERS: ReadonlyArray<{ readonly token: string; readonly mode: LexerMode }> = [
+  { token: '/*', mode: 'block-comment' },
+  { token: '<!--', mode: 'html-comment' },
+  { token: '"""', mode: 'triple-double' },
+  { token: "'''", mode: 'triple-single' },
+  { token: '`', mode: 'template' },
+  { token: '"', mode: 'double-quote' },
+]
+
 function advanceLexerAcrossLine(
   line: string,
   state: { mode: LexerMode; readonly templateExprBraces: number[] },
@@ -191,56 +211,27 @@ function advanceLexerAcrossLine(
 
   for (let col = 0; col < line.length; col += 1) {
     const ch = line[col]
-    if (state.mode === 'block-comment') {
-      if (ch === '*' && line[col + 1] === '/') {
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-        col += 1
-      }
-      continue
-    }
-    if (state.mode === 'html-comment') {
-      if (line.startsWith('-->', col)) {
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-        col += 2
-      }
-      continue
-    }
-    if (state.mode === 'triple-double') {
-      if (ch === '\\') {
+    const closer = LEXER_CLOSERS[state.mode]
+    if (closer !== undefined) {
+      if (closer.backslash && ch === '\\') {
+        if (closer.singleContinue && col + 1 >= line.length) {
+          continuedSingle = true
+          break
+        }
+        if (state.mode === 'double-quote' && col + 1 >= line.length) break
         col += 1
         continue
       }
-      if (line.startsWith('"""', col)) {
+      if (line.startsWith(closer.token, col)) {
         state.mode = 'normal'
         onCodeChar?.(' ')
-        col += 2
-      }
-      continue
-    }
-    if (state.mode === 'triple-single') {
-      if (ch === '\\') {
-        col += 1
-        continue
-      }
-      if (line.startsWith("'''", col)) {
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-        col += 2
+        col += closer.token.length - 1
       }
       continue
     }
     if (state.mode === 'template') {
-      if (ch === '\\') {
-        col += 1
-        continue
-      }
-      if (ch === '`') {
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-        continue
-      }
+      if (ch === '\\') { col += 1; continue }
+      if (ch === '`') { state.mode = 'normal'; onCodeChar?.(' '); continue }
       if (ch === '$' && line[col + 1] === '{') {
         state.templateExprBraces.push(0)
         state.mode = 'normal'
@@ -249,43 +240,11 @@ function advanceLexerAcrossLine(
       }
       continue
     }
-    if (state.mode === 'double-quote') {
-      if (ch === '\\') {
-        if (col + 1 >= line.length) break
-        col += 1
-        continue
-      }
-      if (ch === '"') {
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-      }
-      continue
-    }
-    if (state.mode === 'single-quote') {
-      if (ch === '\\') {
-        if (col + 1 >= line.length) {
-          continuedSingle = true
-          break
-        }
-        col += 1
-        continue
-      }
-      if (ch === '\'') {
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-      }
-      continue
-    }
 
-    // state.mode === 'normal'
     if (state.templateExprBraces.length > 0) {
       const topIdx = state.templateExprBraces.length - 1
       const currentDepth = state.templateExprBraces[topIdx] ?? 0
-      if (ch === '{') {
-        state.templateExprBraces[topIdx] = currentDepth + 1
-        onCodeChar?.('{')
-        continue
-      }
+      if (ch === '{') { state.templateExprBraces[topIdx] = currentDepth + 1; onCodeChar?.('{'); continue }
       if (ch === '}') {
         if (currentDepth === 0) {
           state.templateExprBraces.pop()
@@ -300,58 +259,23 @@ function advanceLexerAcrossLine(
     }
 
     if (ch === '/' && line[col + 1] === '/') break
-    if (ch === '/' && line[col + 1] === '*') {
-      state.mode = 'block-comment'
-      onCodeChar?.(' ')
-      col += 1
-      continue
-    }
-    if (line.startsWith('<!--', col)) {
-      state.mode = 'html-comment'
-      onCodeChar?.(' ')
-      col += 3
-      continue
-    }
     if (ch === '#' && isHashCommentAt(line, col, firstNonWs)) break
     if (ch === '-' && line[col + 1] === '-' && isDoubleDashCommentAt(line, col, firstNonWs)) break
-
     if (ch === '/' && canStartRegexLiteral(line, col, firstNonWs)) {
       const regexEnd = tryFindRegexEnd(line, col)
-      if (regexEnd !== undefined) {
-        onCodeChar?.(' ')
-        col = regexEnd
-        continue
-      }
+      if (regexEnd !== undefined) { onCodeChar?.(' '); col = regexEnd; continue }
     }
-
-    if (line.startsWith('"""', col)) {
-      state.mode = 'triple-double'
+    const opener = LEXER_OPENERS.find(entry => line.startsWith(entry.token, col))
+    if (opener !== undefined) {
+      state.mode = opener.mode
       onCodeChar?.(' ')
-      col += 2
-      continue
-    }
-    if (line.startsWith("'''", col)) {
-      state.mode = 'triple-single'
-      onCodeChar?.(' ')
-      col += 2
-      continue
-    }
-    if (ch === '`') {
-      state.mode = 'template'
-      onCodeChar?.(' ')
-      continue
-    }
-    if (ch === '"') {
-      state.mode = 'double-quote'
-      onCodeChar?.(' ')
+      col += opener.token.length - 1
       continue
     }
     if (ch === '\'') {
       const lifetimeMatch = /^'[A-Za-z_][A-Za-z0-9_]*(?!')/u.exec(line.slice(col))
       if (lifetimeMatch !== null) {
-        if (onCodeChar !== undefined) {
-          for (const ltChar of lifetimeMatch[0]) onCodeChar(ltChar)
-        }
+        if (onCodeChar !== undefined) for (const ltChar of lifetimeMatch[0]) onCodeChar(ltChar)
         col += lifetimeMatch[0].length - 1
         continue
       }
@@ -362,9 +286,7 @@ function advanceLexerAcrossLine(
     if (ch !== undefined) onCodeChar?.(ch)
   }
 
-  if (state.mode === 'single-quote' && !continuedSingle) {
-    state.mode = 'normal'
-  }
+  if (state.mode === 'single-quote' && !continuedSingle) state.mode = 'normal'
   return canCarryDirective
 }
 
@@ -546,54 +468,20 @@ export function inspectFileSlots(
     const directive = parseLineDirective(span.text)
     if (directive === null || directive.type !== 'avenlo') continue
 
-    if (directive.slotKind === 'human') {
-      if (directive.edge === 'start') {
-        if (active !== undefined) {
-          malformed.push(`Nested AVENLO:${active.kind.toUpperCase()} / HUMAN-START at line ${String(span.lineNumber)}`)
-          continue
-        }
-        autoId += 1
-        active = {
-          kind: 'human',
-          id: directive.id ?? `human-${String(autoId)}`,
-          startLine: span.lineNumber,
-          startOffset: span.startOffset,
-        }
-        continue
-      }
-
-      const endId = directive.id
-      if (active === undefined || active.kind !== 'human') {
-        malformed.push(`Unexpected AVENLO:HUMAN-END at line ${String(span.lineNumber)}`)
-        continue
-      }
-      if (endId !== undefined && endId !== active.id && !active.id.startsWith('human-')) {
-        malformed.push(`Mismatched AVENLO:HUMAN-END id "${endId}" for "${active.id}" at line ${String(span.lineNumber)}`)
-        active = undefined
-        continue
-      }
-      humanSlots.push({
-        kind: 'human',
-        id: active.id,
-        startOffset: active.startOffset,
-        endOffset: span.endOffset,
-        startLine: active.startLine,
-        endLine: span.lineNumber,
-        rawSlice: content.slice(active.startOffset, span.endOffset),
-      })
-      active = undefined
-      continue
-    }
-
+    const upperKind = directive.slotKind.toUpperCase()
     if (directive.edge === 'start') {
       if (active !== undefined) {
-        malformed.push(`Nested AVENLO:AI-START inside "${active.id}" at line ${String(span.lineNumber)}`)
+        malformed.push(
+          directive.slotKind === 'human'
+            ? `Nested AVENLO:${active.kind.toUpperCase()} / HUMAN-START at line ${String(span.lineNumber)}`
+            : `Nested AVENLO:AI-START inside "${active.id}" at line ${String(span.lineNumber)}`,
+        )
         continue
       }
       autoId += 1
       active = {
-        kind: 'ai',
-        id: directive.id ?? `ai-${String(autoId)}`,
+        kind: directive.slotKind,
+        id: directive.id ?? `${directive.slotKind}-${String(autoId)}`,
         startLine: span.lineNumber,
         startOffset: span.startOffset,
       }
@@ -601,17 +489,18 @@ export function inspectFileSlots(
     }
 
     const endId = directive.id
-    if (active === undefined || active.kind !== 'ai') {
-      malformed.push(`Unexpected AVENLO:AI-END at line ${String(span.lineNumber)}`)
+    if (active === undefined || active.kind !== directive.slotKind) {
+      malformed.push(`Unexpected AVENLO:${upperKind}-END at line ${String(span.lineNumber)}`)
       continue
     }
-    if (endId !== undefined && endId !== active.id && !active.id.startsWith('ai-')) {
-      malformed.push(`Mismatched AVENLO:AI-END id "${endId}" for "${active.id}" at line ${String(span.lineNumber)}`)
+    if (endId !== undefined && endId !== active.id && !active.id.startsWith(`${directive.slotKind}-`)) {
+      malformed.push(`Mismatched AVENLO:${upperKind}-END id "${endId}" for "${active.id}" at line ${String(span.lineNumber)}`)
       active = undefined
       continue
     }
-    aiSlots.push({
-      kind: 'ai',
+    const targetList = directive.slotKind === 'human' ? humanSlots : aiSlots
+    targetList.push({
+      kind: directive.slotKind,
       id: active.id,
       startOffset: active.startOffset,
       endOffset: span.endOffset,

@@ -3,12 +3,12 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Input, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
-  PetOrganizePreviewItem,
-  PetOrganizeSkipReason,
+  FileOrganizePreviewPlan,
   PetOrganizeUserRules,
 } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { NS, PetKey } from './locales.ts'
 import { usePetDraft } from './PetAppearanceSection.tsx'
+import { PetOrganizerPreviewCard, previewItemsToR1Plan } from './PetOrganizerPreviewCard.tsx'
 import type { PetPageInjected } from './types.ts'
 import css from './PetPage.module.css'
 
@@ -21,17 +21,6 @@ const MAX_PREVIEW_PATHS = 200
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu
 const VALID_EXTENSION_BARE_RE = /^[a-z0-9][a-z0-9_+-]*$/u
 const ILLEGAL_CATEGORY_CHARS_RE = /[<>:"/\\|?*]/u
-
-const SKIP_REASON_KEYS: Readonly<Record<PetOrganizeSkipReason, PetKey>> = {
-  restricted: 'organizerSkipReasonRestricted',
-  'excluded-by-rule': 'organizerSkipReasonExcluded',
-  missing: 'organizerSkipReasonMissing',
-  'not-a-file': 'organizerSkipReasonNotAFile',
-  'too-large': 'organizerSkipReasonTooLarge',
-  'already-in-warehouse': 'organizerSkipReasonAlreadyInWarehouse',
-  transient: 'organizerSkipReasonTransient',
-  'invalid-path': 'organizerSkipReasonInvalidPath',
-}
 
 interface ExtensionRuleRow {
   readonly ext: string
@@ -60,6 +49,9 @@ export interface PetOrganizerRulesSectionProps {
   readonly failureDetail?: string | null | undefined
   readonly onSaveRules: (rules: PetOrganizeUserRules) => Promise<boolean>
   readonly previewOrganizeFiles?: PetPageInjected['previewOrganizeFiles'] | undefined
+  readonly previewOrganizePlan?: PetPageInjected['previewOrganizePlan'] | undefined
+  readonly organizeFiles?: PetPageInjected['organizeFiles'] | undefined
+  readonly undoOrganizedEntry?: PetPageInjected['undoOrganizedEntry'] | undefined
 }
 
 function hasControlChars(value: string): boolean {
@@ -184,6 +176,9 @@ export function PetOrganizerRulesSection({
   failureDetail,
   onSaveRules,
   previewOrganizeFiles,
+  previewOrganizePlan,
+  organizeFiles,
+  undoOrganizedEntry,
 }: PetOrganizerRulesSectionProps): React.JSX.Element {
   const savedDraft = useMemo(() => draftFromSaved(savedRules), [savedRules])
   const [rulesDraft, setRulesDraft] = usePetDraft<OrganizerRulesDraft | null>(petId, null)
@@ -193,16 +188,25 @@ export function PetOrganizerRulesSection({
   const [keywordInput, setKeywordInput] = usePetDraft<string>(petId, '')
   const [keywordCategoryInput, setKeywordCategoryInput] = usePetDraft<string>(petId, '')
   const [previewInput, setPreviewInput] = usePetDraft<string>(petId, '')
-  const [previewItems, setPreviewItems] = usePetDraft<readonly PetOrganizePreviewItem[] | null>(petId, null)
+  const [previewPlan, setPreviewPlan] = usePetDraft<FileOrganizePreviewPlan | null>(petId, null)
+  const [previewSnapshot, setPreviewSnapshot] = usePetDraft<{
+    readonly warehouseDir?: string
+    readonly rules: PetOrganizeUserRules
+  } | null>(petId, null)
+  const [previewGeneration, setPreviewGeneration] = useState(0)
 
   const [validationError, setValidationError] = useState<PetKey | null>(null)
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saved' | 'error'>('idle')
   const [previewBusy, setPreviewBusy] = useState(false)
+  const [applyBusy, setApplyBusy] = useState(false)
+  const [previewEmpty, setPreviewEmpty] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewValidationError, setPreviewValidationError] = useState<PetKey | null>(null)
 
   const mountedRef = useRef(true)
   const previewAbortRef = useRef<AbortController | null>(null)
+  const applyAbortRef = useRef<AbortController | null>(null)
+  const undoAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -210,15 +214,25 @@ export function PetOrganizerRulesSection({
       mountedRef.current = false
       previewAbortRef.current?.abort()
       previewAbortRef.current = null
+      applyAbortRef.current?.abort()
+      applyAbortRef.current = null
+      undoAbortRef.current?.abort()
+      undoAbortRef.current = null
     }
   }, [])
 
   useEffect(() => {
     previewAbortRef.current?.abort()
     previewAbortRef.current = null
+    applyAbortRef.current?.abort()
+    applyAbortRef.current = null
+    undoAbortRef.current?.abort()
+    undoAbortRef.current = null
     setValidationError(null)
     setSaveStatus('idle')
     setPreviewBusy(false)
+    setApplyBusy(false)
+    setPreviewEmpty(false)
     setPreviewError(null)
     setPreviewValidationError(null)
   }, [petId])
@@ -342,9 +356,14 @@ export function PetOrganizerRulesSection({
     [previewInput],
   )
 
+  const canPreview = previewOrganizePlan !== undefined || previewOrganizeFiles !== undefined
+
   const handlePreview = async (): Promise<void> => {
-    if (!ready || previewOrganizeFiles === undefined || parsedPreviewPaths.length === 0) return
+    if (!ready || previewBusy || applyBusy || !canPreview || parsedPreviewPaths.length === 0) return
     if (parsedPreviewPaths.length > MAX_PREVIEW_PATHS) {
+      setPreviewPlan(null)
+      setPreviewSnapshot(null)
+      setPreviewEmpty(false)
       setPreviewValidationError('organizerPreviewTooManyPaths')
       return
     }
@@ -352,23 +371,45 @@ export function PetOrganizerRulesSection({
     const controller = new AbortController()
     previewAbortRef.current = controller
     setPreviewBusy(true)
+    setPreviewPlan(null)
+    setPreviewSnapshot(null)
+    setPreviewEmpty(false)
     setPreviewError(null)
     setPreviewValidationError(null)
     try {
+      const frozenRules = structuredClone(draftToUserRules(activeDraft))
       const trimmedWarehouse = warehouseDir.trim()
-      const items = await previewOrganizeFiles(
-        {
-          petId,
-          paths: parsedPreviewPaths,
-          ...(trimmedWarehouse.length > 0 ? { warehouseDir: trimmedWarehouse } : {}),
-          rules: draftToUserRules(activeDraft),
-        },
-        controller.signal,
-      )
+      const requestPayload = {
+        petId,
+        paths: parsedPreviewPaths,
+        ...(trimmedWarehouse.length > 0 ? { warehouseDir: trimmedWarehouse } : {}),
+        rules: frozenRules,
+      }
+      let nextPlan: FileOrganizePreviewPlan | null = null
+      if (previewOrganizePlan !== undefined) {
+        nextPlan = await previewOrganizePlan(requestPayload, controller.signal)
+      } else if (previewOrganizeFiles !== undefined) {
+        nextPlan = previewItemsToR1Plan(await previewOrganizeFiles(requestPayload, controller.signal), trimmedWarehouse)
+      }
       if (controller.signal.aborted || !mountedRef.current) return
-      setPreviewItems(items)
+      if (nextPlan === null || nextPlan.totalCount === 0) {
+        setPreviewSnapshot(null)
+        setPreviewPlan(null)
+        setPreviewEmpty(true)
+        return
+      }
+      setPreviewSnapshot({
+        ...(trimmedWarehouse.length > 0 ? { warehouseDir: trimmedWarehouse } : {}),
+        rules: frozenRules,
+      })
+      setPreviewPlan(nextPlan)
+      setPreviewEmpty(false)
+      setPreviewGeneration(current => current + 1)
     } catch (error) {
       if (controller.signal.aborted || !mountedRef.current) return
+      setPreviewSnapshot(null)
+      setPreviewPlan(null)
+      setPreviewEmpty(false)
       setPreviewError(error instanceof Error ? error.message : String(error))
     } finally {
       if (previewAbortRef.current === controller) {
@@ -380,8 +421,36 @@ export function PetOrganizerRulesSection({
     }
   }
 
-  const moveCount = previewItems?.filter(item => item.action === 'move').length ?? 0
-  const skipCount = previewItems?.filter(item => item.action === 'skip').length ?? 0
+  const handleApplyOrganize = organizeFiles === undefined ? undefined : async (paths: readonly string[]) => {
+    applyAbortRef.current?.abort()
+    const controller = new AbortController()
+    applyAbortRef.current = controller
+    const frozen = previewSnapshot ?? {
+      ...(warehouseDir.trim().length > 0 ? { warehouseDir: warehouseDir.trim() } : {}),
+      rules: draftToUserRules(activeDraft),
+    }
+    try {
+      return await organizeFiles({
+        petId,
+        paths,
+        ...(frozen.warehouseDir !== undefined && frozen.warehouseDir.length > 0 ? { warehouseDir: frozen.warehouseDir } : {}),
+        rules: frozen.rules,
+      }, controller.signal)
+    } finally {
+      if (applyAbortRef.current === controller) applyAbortRef.current = null
+    }
+  }
+
+  const handleUndoOrganizedEntry = undoOrganizedEntry === undefined ? undefined : async (entryId: string) => {
+    undoAbortRef.current?.abort()
+    const controller = new AbortController()
+    undoAbortRef.current = controller
+    try {
+      return await undoOrganizedEntry({ entryId }, controller.signal)
+    } finally {
+      if (undoAbortRef.current === controller) undoAbortRef.current = null
+    }
+  }
 
   return (
     <div className={css.organizerRulesPanel} data-pet-organizer-rules="">
@@ -442,135 +511,104 @@ export function PetOrganizerRulesSection({
           )}
       </div>
 
-      <div className={css.organizerRuleGroup}>
-        <label htmlFor={`${fieldId}-organizer-ext-key`} className={css.fieldLabel}>
-          {t('organizerExtLabel')}
-        </label>
-        <div className={css.organizerPairRow}>
-          <Input
-            id={`${fieldId}-organizer-ext-key`}
-            type="text"
-            value={extInput}
-            placeholder={t('organizerExtPlaceholder')}
-            aria-label={t('organizerExtPlaceholder')}
-            disabled={!ready}
-            onChange={(event) => { setExtInput(event.target.value) }}
-          />
-          <Input
-            id={`${fieldId}-organizer-ext-category`}
-            type="text"
-            value={extCategoryInput}
-            placeholder={t('organizerCategoryPlaceholder')}
-            aria-label={t('organizerCategoryPlaceholder')}
-            disabled={!ready}
-            onChange={(event) => { setExtCategoryInput(event.target.value) }}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isImeComposing(event)) {
-                event.preventDefault()
-                handleAddExtension()
-              }
-            }}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!ready || extInput.trim().length === 0 || extCategoryInput.trim().length === 0}
-            title={(extInput.trim().length === 0 || extCategoryInput.trim().length === 0) ? t('disabledHintEnterContentToAdd') : undefined}
-            onClick={handleAddExtension}
-          >
-            {t('organizerRuleAdd')}
-          </Button>
-        </div>
-        <small className={css.hint}>{t('organizerExtHint')}</small>
-        {activeDraft.extensionRows.length === 0
-          ? <small className={css.hint}>{t('organizerExtEmpty')}</small>
-          : (
-            <ul className={css.organizerRuleList} aria-label={t('organizerExtLabel')}>
-              {activeDraft.extensionRows.map((row) => {
-                const mappingText = t('organizerRuleMapping', { key: row.ext, category: row.category })
-                return (
-                  <li key={row.ext} className={css.organizerRuleRow}>
-                    <span className={css.organizerRuleText}>{mappingText}</span>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={!ready}
-                      aria-label={t('organizerRemoveRuleAria', { item: mappingText })}
-                      onClick={() => { handleRemoveExtension(row.ext) }}
-                    >
-                      {t('organizerRuleRemove')}
-                    </Button>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-      </div>
-
-      <div className={css.organizerRuleGroup}>
-        <label htmlFor={`${fieldId}-organizer-kw-key`} className={css.fieldLabel}>
-          {t('organizerKeywordLabel')}
-        </label>
-        <div className={css.organizerPairRow}>
-          <Input
-            id={`${fieldId}-organizer-kw-key`}
-            type="text"
-            value={keywordInput}
-            placeholder={t('organizerKeywordPlaceholder')}
-            aria-label={t('organizerKeywordPlaceholder')}
-            disabled={!ready}
-            onChange={(event) => { setKeywordInput(event.target.value) }}
-          />
-          <Input
-            id={`${fieldId}-organizer-kw-category`}
-            type="text"
-            value={keywordCategoryInput}
-            placeholder={t('organizerCategoryPlaceholder')}
-            aria-label={t('organizerCategoryPlaceholder')}
-            disabled={!ready}
-            onChange={(event) => { setKeywordCategoryInput(event.target.value) }}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isImeComposing(event)) {
-                event.preventDefault()
-                handleAddKeyword()
-              }
-            }}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!ready || keywordInput.trim().length === 0 || keywordCategoryInput.trim().length === 0}
-            title={(keywordInput.trim().length === 0 || keywordCategoryInput.trim().length === 0) ? t('disabledHintEnterContentToAdd') : undefined}
-            onClick={handleAddKeyword}
-          >
-            {t('organizerRuleAdd')}
-          </Button>
-        </div>
-        <small className={css.hint}>{t('organizerKeywordHint')}</small>
-        {activeDraft.keywordRows.length === 0
-          ? <small className={css.hint}>{t('organizerKeywordEmpty')}</small>
-          : (
-            <ul className={css.organizerRuleList} aria-label={t('organizerKeywordLabel')}>
-              {activeDraft.keywordRows.map((row) => {
-                const mappingText = t('organizerRuleMapping', { key: row.keyword, category: row.category })
-                return (
-                  <li key={row.keyword} className={css.organizerRuleRow}>
-                    <span className={css.organizerRuleText}>{mappingText}</span>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={!ready}
-                      aria-label={t('organizerRemoveRuleAria', { item: mappingText })}
-                      onClick={() => { handleRemoveKeyword(row.keyword) }}
-                    >
-                      {t('organizerRuleRemove')}
-                    </Button>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-      </div>
+      {([
+        {
+          idPrefix: 'ext',
+          labelKey: 'organizerExtLabel',
+          keyPlaceholderKey: 'organizerExtPlaceholder',
+          hintKey: 'organizerExtHint',
+          emptyKey: 'organizerExtEmpty',
+          keyValue: extInput,
+          setKeyValue: setExtInput,
+          categoryValue: extCategoryInput,
+          setCategoryValue: setExtCategoryInput,
+          rows: activeDraft.extensionRows.map(row => ({ key: row.ext, category: row.category })),
+          onAdd: handleAddExtension,
+          onRemove: handleRemoveExtension,
+        },
+        {
+          idPrefix: 'kw',
+          labelKey: 'organizerKeywordLabel',
+          keyPlaceholderKey: 'organizerKeywordPlaceholder',
+          hintKey: 'organizerKeywordHint',
+          emptyKey: 'organizerKeywordEmpty',
+          keyValue: keywordInput,
+          setKeyValue: setKeywordInput,
+          categoryValue: keywordCategoryInput,
+          setCategoryValue: setKeywordCategoryInput,
+          rows: activeDraft.keywordRows.map(row => ({ key: row.keyword, category: row.category })),
+          onAdd: handleAddKeyword,
+          onRemove: handleRemoveKeyword,
+        },
+      ] as const).map((group) => {
+        const addDisabled = !ready || group.keyValue.trim().length === 0 || group.categoryValue.trim().length === 0
+        return (
+          <div key={group.idPrefix} className={css.organizerRuleGroup}>
+            <label htmlFor={`${fieldId}-organizer-${group.idPrefix}-key`} className={css.fieldLabel}>
+              {t(group.labelKey)}
+            </label>
+            <div className={css.organizerPairRow}>
+              <Input
+                id={`${fieldId}-organizer-${group.idPrefix}-key`}
+                type="text"
+                value={group.keyValue}
+                placeholder={t(group.keyPlaceholderKey)}
+                aria-label={t(group.keyPlaceholderKey)}
+                disabled={!ready}
+                onChange={(event) => { group.setKeyValue(event.target.value) }}
+              />
+              <Input
+                id={`${fieldId}-organizer-${group.idPrefix}-category`}
+                type="text"
+                value={group.categoryValue}
+                placeholder={t('organizerCategoryPlaceholder')}
+                aria-label={t('organizerCategoryPlaceholder')}
+                disabled={!ready}
+                onChange={(event) => { group.setCategoryValue(event.target.value) }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !isImeComposing(event)) {
+                    event.preventDefault()
+                    group.onAdd()
+                  }
+                }}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={addDisabled}
+                title={addDisabled ? t('disabledHintEnterContentToAdd') : undefined}
+                onClick={group.onAdd}
+              >
+                {t('organizerRuleAdd')}
+              </Button>
+            </div>
+            <small className={css.hint}>{t(group.hintKey)}</small>
+            {group.rows.length === 0
+              ? <small className={css.hint}>{t(group.emptyKey)}</small>
+              : (
+                <ul className={css.organizerRuleList} aria-label={t(group.labelKey)}>
+                  {group.rows.map((row) => {
+                    const mappingText = t('organizerRuleMapping', { key: row.key, category: row.category })
+                    return (
+                      <li key={row.key} className={css.organizerRuleRow}>
+                        <span className={css.organizerRuleText}>{mappingText}</span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!ready}
+                          aria-label={t('organizerRemoveRuleAria', { item: mappingText })}
+                          onClick={() => { group.onRemove(row.key) }}
+                        >
+                          {t('organizerRuleRemove')}
+                        </Button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+          </div>
+        )
+      })}
 
       {validationError !== null && (
         <p role="alert" className={css.feedback}>{t(validationError)}</p>
@@ -625,9 +663,16 @@ export function PetOrganizerRulesSection({
             rows={3}
             value={previewInput}
             placeholder={t('organizerPreviewPathsPlaceholder')}
-            disabled={!ready || previewBusy || previewOrganizeFiles === undefined}
+            disabled={!ready || previewBusy || applyBusy || !canPreview}
             onChange={(event) => {
-              setPreviewInput(event.target.value)
+              const nextValue = event.target.value
+              setPreviewInput(nextValue)
+              if (nextValue.trim().length === 0) {
+                setPreviewPlan(null)
+                setPreviewSnapshot(null)
+                setPreviewEmpty(false)
+                setPreviewError(null)
+              }
               if (previewValidationError !== null) setPreviewValidationError(null)
             }}
           />
@@ -636,9 +681,9 @@ export function PetOrganizerRulesSection({
           <Button
             size="sm"
             variant="outline"
-            disabled={!ready || previewBusy || previewOrganizeFiles === undefined || parsedPreviewPaths.length === 0}
+            disabled={!ready || previewBusy || applyBusy || !canPreview || parsedPreviewPaths.length === 0}
             title={
-              previewOrganizeFiles === undefined
+              !canPreview
                 ? t('disabledHintDesktopOnly')
                 : parsedPreviewPaths.length === 0
                   ? t('disabledHintEnterPathsToPreview')
@@ -649,7 +694,7 @@ export function PetOrganizerRulesSection({
             {t(previewBusy ? 'organizerPreviewRunning' : 'organizerPreviewRun')}
           </Button>
         </div>
-        {previewOrganizeFiles === undefined && (
+        {!canPreview && (
           <small className={css.hint}>{t('organizerPreviewUnavailable')}</small>
         )}
         {previewValidationError !== null && (
@@ -658,56 +703,25 @@ export function PetOrganizerRulesSection({
         {previewError !== null && (
           <p role="alert" className={css.feedback}>{t('organizerPreviewFailed')} {previewError}</p>
         )}
-        {previewItems !== null && previewItems.length === 0 && (
+        {previewEmpty && (
           <p role="status" className={css.hint}>{t('organizerPreviewEmpty')}</p>
         )}
-        {previewItems !== null && previewItems.length > 0 && (
-          <>
-            <p role="status" className={css.hint}>
-              {t('organizerPreviewSummary', {
-                total: previewItems.length,
-                moveCount,
-                skipCount,
-              })}
-            </p>
-            <ul className={css.organizerPreviewList} aria-label={t('organizerPreviewTitle')}>
-              {previewItems.map((item, index) => (
-                <li
-                  key={`${item.action}:${item.sourcePath}:${String(index)}`}
-                  className={css.organizerPreviewItem}
-                  data-preview-action={item.action}
-                >
-                  <div className={css.organizerPreviewHead}>
-                    <span className={item.action === 'move' ? css.organizerBadgeMove : css.organizerBadgeSkip}>
-                      {t(item.action === 'move' ? 'organizerPreviewActionMove' : 'organizerPreviewActionSkip')}
-                    </span>
-                    {item.action === 'move' && item.matchedCustomRule && (
-                      <span className={css.organizerBadgeCustom}>{t('organizerPreviewCustomRuleBadge')}</span>
-                    )}
-                    {item.action === 'skip' && (
-                      <span className={css.organizerPreviewMeta}>{t(SKIP_REASON_KEYS[item.reason])}</span>
-                    )}
-                  </div>
-                  <code className={css.organizerPath}>{item.sourcePath}</code>
-                  {item.action === 'move'
-                    ? (
-                      <>
-                        <span className={css.organizerPreviewMeta}>
-                          {t('organizerPreviewTargetCategory', { category: item.targetCategory })}
-                        </span>
-                        <code className={css.organizerPath}>
-                          {t('organizerPreviewPlannedDest', { path: item.plannedDestPath })}
-                        </code>
-                        <small className={css.hint}>{item.reason}</small>
-                      </>
-                    )
-                    : (
-                      item.detail.trim().length > 0 && <small className={css.hint}>{item.detail}</small>
-                    )}
-                </li>
-              ))}
-            </ul>
-          </>
+        {previewPlan !== null && previewPlan.totalCount > 0 && (
+          <PetOrganizerPreviewCard
+            key={previewGeneration}
+            plan={previewPlan}
+            ready={ready}
+            t={t}
+            onApply={handleApplyOrganize}
+            onUndoEntry={handleUndoOrganizedEntry}
+            onBusyChange={setApplyBusy}
+            onCancel={() => {
+              setPreviewPlan(null)
+              setPreviewSnapshot(null)
+              setPreviewEmpty(false)
+              setApplyBusy(false)
+            }}
+          />
         )}
       </div>
     </div>

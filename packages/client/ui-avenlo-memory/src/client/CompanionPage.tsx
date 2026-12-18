@@ -63,6 +63,14 @@ export function CompanionPage({
   setMemoryPreference,
   removeRecent,
   unshareRecent,
+  listProspectiveTriggers,
+  addProspectiveTrigger,
+  resolveProspectiveTrigger,
+  snoozeProspectiveTrigger,
+  removeProspectiveTrigger,
+  dismissRippleAlert,
+  resolveConflictPair,
+  loadGraphRecords,
 }: CompanionPageProps): React.JSX.Element {
   const actionSessionId = useSessions((list) => {
     const isRoot = (row: (typeof list.byId)[keyof typeof list.byId]) => row.parentId === undefined && row.origin !== 'subagent'
@@ -196,9 +204,27 @@ export function CompanionPage({
         await unshareRecent(id, signal)
         return {}
       } }}
+      {...listProspectiveTriggers === undefined ? {} : { listProspectiveTriggers }}
+      {...addProspectiveTrigger === undefined ? {} : { addProspectiveTrigger }}
+      {...resolveProspectiveTrigger === undefined ? {} : { resolveProspectiveTrigger }}
+      {...snoozeProspectiveTrigger === undefined ? {} : { snoozeProspectiveTrigger }}
+      {...removeProspectiveTrigger === undefined ? {} : { removeProspectiveTrigger }}
+      {...dismissRippleAlert === undefined ? {} : { dismissRippleAlert }}
+      {...resolveConflictPair === undefined ? {} : { resolveConflictPair }}
+      {...loadGraphRecords === undefined ? {} : { loadGraphRecords }}
       review={(ids, signal) => execute({ kind: 'review', approveIds: ids, rejectIds: [] }, signal)}
       reject={(ids, signal) => execute({ kind: 'review', approveIds: [], rejectIds: ids }, signal)}
-      remember={(text, category, _scope, expiresAt, signal) => execute({ kind: 'remember', text, category, scope: { kind: 'global' }, ...expiresAt === undefined ? {} : { expiresAt } }, signal)}
+      remember={(text, category, scope, expiresAt, signal) => execute({
+        kind: 'remember',
+        text,
+        category,
+        scope: scope === 'workspace' && actionWorkspaceId !== undefined
+          ? { kind: 'workspace', workspaceId: actionWorkspaceId }
+          : scope === 'session' && actionSessionId !== undefined
+            ? { kind: 'session', sessionId: actionSessionId }
+            : { kind: 'global' },
+        ...expiresAt === undefined ? {} : { expiresAt },
+      }, signal)}
       correct={(id, text, expiresAt, signal) => execute({ kind: 'correct', id, text, ...expiresAt === undefined ? {} : { expiresAt } }, signal)}
       forget={(ids, signal) => execute({ kind: 'forget', ids }, signal)} changeScope={changeScope}
       undo={(id, signal) => execute({ kind: 'undo', id }, signal)}

@@ -24,6 +24,7 @@ import {
   type PetCollectionState,
 } from './collection.ts'
 import { PlaybackStore } from './playback.ts'
+import { pickDefined } from './shared.ts'
 import {
   applyMoodLabel as sanitizeMoodLabel,
   buildStartupGreeting,
@@ -310,7 +311,7 @@ function projectRawRuntimeView(
     renderer: { generation: runtime.generation, ready: runtime.ready },
     command: runtime.command ? runtime.playback.get(runtime.command) ?? null : null,
     work: state.profile.workEnabled ? arbitrateWork(work, now) : { state: 'idle', task: null },
-    ...(workSessions.length > 0 ? { workSessions } : {}),
+    ...pickDefined({ workSessions: workSessions.length > 0 ? workSessions : undefined }),
     pendingAppearance: pending && !pending.revoked ? {
       requestId: pending.requestId,
       ...projectPublicAppearance(pending.appearance, pending.next.appearance.revision),
@@ -588,11 +589,8 @@ export function applyStartupGreetingIfEligible(params: {
     const greetingText = buildStartupGreeting({
       name: runtime.state.profile.name,
       now,
-      ...(runtime.state.profile.startupGreeting?.lines === undefined
-        ? {}
-        : { lines: runtime.state.profile.startupGreeting.lines }),
+      ...pickDefined({ lines: runtime.state.profile.startupGreeting?.lines, moodLabel: effectiveMood }),
       ...(greetingOptions?.random === undefined ? { cursor: nextCursor } : { random: greetingOptions.random }),
-      ...(effectiveMood === undefined ? {} : { moodLabel: effectiveMood }),
     })
     return {
       ...view,

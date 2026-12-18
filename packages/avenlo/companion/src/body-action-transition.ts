@@ -1,4 +1,5 @@
 /** 模拟身体互动动作的动力学过渡、防刷冷却、氛围预设、指标差值计算与桌宠瞬态互动映射。 */
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { BodyAction, BodyMetric, BodyOverview, HomeBodyState } from './body-state.ts'
 import type {
   BodyActionOutcome,
@@ -48,6 +49,26 @@ export const VIBE_PRESET_SPECS: Record<CompanionVibePreset, {
       constraints: ['语气更亲近灵动，完成后可自然分享小感想或主动接话。'],
     },
   },
+}
+
+/**
+ * 取消全局静默时，将仍保留 `focus-silent` 姿态的已附加根会话恢复为自然默认姿态。
+ * @param postures - 已附加根会话的瞬态姿态映射表。
+ * @returns 新的默认普通姿态副本。
+ */
+export function restoreNormalPosturesFromFocusSilent(postures: Map<SessionId, SessionPosture>): SessionPosture {
+  const normalPosture = VIBE_PRESET_SPECS['normal-buddy'].posture
+  const focusPosture = VIBE_PRESET_SPECS['focus-silent'].posture
+  for (const [sessionId, posture] of postures) {
+    if (
+      posture.label === focusPosture.label
+      && (posture.constraints?.length ?? 0) === (focusPosture.constraints?.length ?? 0)
+      && (posture.constraints ?? []).every((line, idx) => line === focusPosture.constraints?.[idx])
+    ) {
+      postures.set(sessionId, structuredClone(normalPosture))
+    }
+  }
+  return structuredClone(normalPosture)
 }
 
 /** 桌宠扩展瞬态互动对应的心情/生理及身体联动规格。 */
@@ -325,16 +346,11 @@ export function buildBodyActionTransition(input: {
       },
     }
   }
-  const highBefore = beforeAnger >= 0.15
-    || beforeBody.physiology.fear >= 0.15
-    || beforeBody.physiology.worry >= 0.15
-    || beforeBody.physiology.dread >= 0.15
+  const physKeys = ['anger', 'fear', 'worry', 'dread'] as const
+  const highBefore = physKeys.some(key => beforeBody.physiology[key] >= 0.15)
     || beforeIrritability >= 35
     || beforeMood.current.calm < 0.45
-  const coolingStillActive = afterAnger >= 0.12
-    || afterBody.physiology.fear >= 0.12
-    || afterBody.physiology.worry >= 0.12
-    || afterBody.physiology.dread >= 0.12
+  const coolingStillActive = physKeys.some(key => afterBody.physiology[key] >= 0.12)
     || afterIrritability >= 30
   let nextLabel: string | undefined
   if (highBefore) {

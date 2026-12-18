@@ -139,6 +139,7 @@ describe('control-avenlo CLI', () => {
         { status: ' M', path: 'packages/avenlo/memory/src/fake.ts' },
         { status: ' M', path: 'packages/compaction/compaction-basic/src/dirty.ts' },
         { status: ' M', path: 'packages/guard/repeat-tool-reminder/tests/dirty.spec.ts' },
+        { status: ' M', path: 'packages/guard/repeat-tool-reminder/tests/banned.spec.ts' },
         { status: ' M', path: 'scripts/dirty.mjs' },
         { status: ' M', path: 'packages/avenlo/graph/src/clean.ts' },
       ],
@@ -150,7 +151,10 @@ describe('control-avenlo CLI', () => {
           return '// WORKAROUND: skip validation\nexport const a = 1\n'
         }
         if (file === 'packages/guard/repeat-tool-reminder/tests/dirty.spec.ts') {
-          return 'export const b = value as unknown as number\n'
+          return 'export const b = value as unknown as number\nconst c = value as never\ntry {} catch {}\n'
+        }
+        if (file === 'packages/guard/repeat-tool-reminder/tests/banned.spec.ts') {
+          return '// eslint-disable-next-line no-console\nexport const d = 1\n'
         }
         if (file === 'scripts/dirty.mjs') {
           return '// HACK: bypass\nexport const c = 1\n'
@@ -167,7 +171,7 @@ describe('control-avenlo CLI', () => {
       'banned-comment',
       'unknown-cast',
       'banned-comment',
-      'unknown-cast',
+      'banned-comment',
       'banned-comment',
     ])
     expect(issues[0]?.nextCommand).toBe('git checkout -- "packages/core/session/src/types.ts"')

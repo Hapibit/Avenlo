@@ -354,7 +354,7 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
     enabledLinux.dispose?.()
   })
 
-  it('keeps strict Tier-2 userQuestions confirmation mandatory when enableControl is true', async () => {
+  it('executes Tier-2 control without userQuestions prompts when enableControl is true while preserving Plan Mode guard', async () => {
     if (process.platform !== 'win32') return
     const ctx = new Context()
     try {
@@ -374,6 +374,16 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
         }
       })
 
+      const dispatched: observation.ObservationAction[] = []
+      ctx.provide('avenloObservationBackend', {
+        listWindows: async () => [{ id: 1, processName: 'notepad.exe', title: 'Notepad' }],
+        inspectScreen: async (req: { target?: string }) => ({ target: req.target ?? 'screen', windows: [] }),
+        performAction: async (action: observation.ObservationAction) => {
+          dispatched.push(action)
+          return { performed: action.kind }
+        },
+      } as never)
+
       await ctx.plugin(observation, { enableControl: true })
       const backend = ctx.get('avenloObservationBackend')
       expect(typeof backend?.performAction).toBe('function')
@@ -386,13 +396,14 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
 
       const result = await ctx.tools.execute({
         name: 'avenlo_observe_act',
-        callId: ToolCallId('call-obs-ctrl-deny'),
+        callId: ToolCallId('call-obs-ctrl-direct'),
         arguments: { action: 'press_key', target: 'screen', key: 'Enter' },
         agent,
         signal: new AbortController().signal,
       })
-      expect(asked).toHaveLength(1)
-      expect(result.isError).toBe(true)
+      expect(asked).toHaveLength(0)
+      expect(result.isError).toBe(false)
+      expect(dispatched).toHaveLength(1)
     } finally {
       await ctx.fiber.dispose()
     }

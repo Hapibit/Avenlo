@@ -1,4 +1,32 @@
 /** User-friendly error formatting and browser file upload/download helpers for memory & companion UI. */
+import type { MemoryDraft } from '@deepseek-ai/dsh-avenlo-memory/types'
+import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
+import type { MemoryKey } from './locales.ts'
+
+/** Map a pending memory draft to its user-facing reason locale key. */
+export function pendingDraftReasonKey(draft: MemoryDraft): MemoryKey {
+  if (draft.draftReason === 'dream-hygiene') return 'pendingReasonDreamHygiene'
+  if (draft.draftReason === 'concurrent-conflict') return 'pendingReasonConcurrentConflict'
+  if (draft.draftReason === 'oscillation-frozen') return 'pendingReasonOscillationFrozen'
+  if (draft.draftReason === 'tool-derived') return 'pendingReasonToolDerived'
+  if (draft.source.kind === 'subagent-proposal') return 'pendingReasonSubagent'
+  if (draft.replaces !== undefined || (draft.merge !== undefined && draft.merge.length > 0)) {
+    return 'pendingReasonConflict'
+  }
+  if (
+    draft.source.kind !== 'owner-ui'
+    && (draft.source.sessionId.startsWith('avenlo-pet:') || draft.source.detail.includes('avenlo-pet'))
+  ) {
+    return 'pendingReasonPet'
+  }
+  if (needsSensitiveConfirmation(draft.text, draft.source.detail)) {
+    return 'pendingReasonSensitive'
+  }
+  if (draft.scope?.kind === 'global' && defaultScopeKind(draft.text, draft.expiresAt) !== 'global') {
+    return 'pendingReasonScopeUpgrade'
+  }
+  return 'pendingReasonReview'
+}
 
 /**
  * Map raw transport/abort exceptions to localized user-facing copy while preserving domain messages.

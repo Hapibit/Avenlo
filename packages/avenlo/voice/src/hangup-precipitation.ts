@@ -1,11 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { TranscriptLine } from './handoff.js'
+import { asPlainRecord, pickDefined } from './host-utils.js'
 
 const MAX_PRECIPITATION_EXCHANGES = 8
 const MAX_COMMITMENTS = 4
 const MAX_USER_TEXT_CHARS = 320
 const MAX_REPLY_TEXT_CHARS = 240
 const MAX_SUMMARY_CHARS = 420
+const MAX_PRECIPITATED_EXCHANGE_KEYS = 256
+
+const precipitatedExchangeKeys = new Set<string>()
 
 const FILLER_ONLY_RE = new RegExp(
   '^(?:你好|收到|谢谢|可以|没事|拜拜|再见'
@@ -26,11 +30,23 @@ const COMMITMENT_CUE_RE = new RegExp(
   'iu',
 )
 
+/** Spoken turn recorded during a realtime voice call, with optional session-emission metadata. */
+export interface VoiceSpokenTurn extends TranscriptLine {
+  /** Whether this utterance was already emitted as a live session cue (`voice-final` / verified delegation). */
+  readonly emittedToSession?: boolean
+  /** Optional provider segment / utterance identifier for replay deduplication. */
+  readonly utteranceId?: string
+}
+
 /** Single meaningful user/assistant voice exchange extracted for post-hangup precipitation. */
 export interface VoiceHangupExchange {
   readonly userText: string
   readonly replyText?: string
   readonly isCommitment: boolean
+  /** True when the user turn was already persisted into the live session cue stream. */
+  readonly emittedToSession?: boolean
+  /** Optional utterance identifier preserved from the recorded spoken turn. */
+  readonly utteranceId?: string
 }
 
 /** Structured summary & oral commitments extracted from a finished realtime voice call. */
@@ -49,12 +65,6 @@ export interface VoiceHangupPrecipitationResult {
   readonly submittedToMemory: number
   readonly submittedToCompanion: number
   readonly skippedReason?: 'no-meaningful-transcript' | 'no-target-service'
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
 }
 
 function cleanLine(raw: string, maxChars: number): string {
@@ -81,15 +91,48 @@ function isMeaningfulUserUtterance(text: string): boolean {
   return true
 }
 
+function logPrecipitationFallback(ctx: Context | undefined, scope: string, error: unknown): void {
+  if (ctx !== undefined) {
+    ctx.logger.debug('[avenlo-voice] %s: %s', scope, error)
+    return
+  }
+  if (error instanceof TypeError || error instanceof ReferenceError) {
+    console.warn(`[avenlo-voice] ${scope}:`, error)
+  }
+}
+
 function safeReadService(ctx: Context | undefined, key: string): Record<string, unknown> | undefined {
   if (ctx === undefined) return undefined
   try {
     const getter: unknown = Reflect.get(ctx, 'get')
     if (typeof getter !== 'function') return undefined
-    return asRecord(Reflect.apply(getter, ctx, [key]))
-  } catch {
+    return asPlainRecord(Reflect.apply(getter, ctx, [key]))
+  } catch (error) {
+    logPrecipitationFallback(ctx, `hangup precipitation service lookup failed (${key})`, error)
     return undefined
   }
+}
+
+function touchBoundedDedupeKey(key: string): boolean {
+  if (precipitatedExchangeKeys.has(key)) return false
+  precipitatedExchangeKeys.add(key)
+  while (precipitatedExchangeKeys.size > MAX_PRECIPITATED_EXCHANGE_KEYS) {
+    const oldest = precipitatedExchangeKeys.keys().next().value
+    if (oldest === undefined) break
+    precipitatedExchangeKeys.delete(oldest)
+  }
+  return true
+}
+
+function shouldForwardExchangeToMemory(callId: string, exchange: VoiceHangupExchange): boolean {
+  if (exchange.emittedToSession === true) return false
+  const normalized = normalizeDedupeKey(exchange.userText)
+  if (normalized.length === 0) return false
+  if (!touchBoundedDedupeKey(`${callId}:${normalized}`)) return false
+  if (exchange.utteranceId !== undefined && !touchBoundedDedupeKey(`${callId}:uid:${exchange.utteranceId}`)) {
+    return false
+  }
+  return true
 }
 
 /**
@@ -99,13 +142,13 @@ function safeReadService(ctx: Context | undefined, key: string): Record<string, 
  * @returns Structured payload ready for non-blocking precipitation, or `undefined` if nothing meaningful was spoken.
  */
 export function extractVoicePrecipitationPayload(
-  spoken: readonly TranscriptLine[],
+  spoken: readonly VoiceSpokenTurn[],
   meta: { readonly sessionId: string; readonly callId: string; readonly at?: number },
 ): VoiceHangupPrecipitationPayload | undefined {
   if (spoken.length === 0) return undefined
   const exchanges: VoiceHangupExchange[] = []
   const commitments: string[] = []
-  const seenUserKeys = new Set<string>()
+  const seenExchangeIdxByKey = new Map<string, number>()
 
   for (let i = 0; i < spoken.length; i += 1) {
     const line = spoken.at(i)
@@ -113,8 +156,19 @@ export function extractVoicePrecipitationPayload(
     const userText = cleanLine(line.text, MAX_USER_TEXT_CHARS)
     if (!isMeaningfulUserUtterance(userText)) continue
     const dedupeKey = normalizeDedupeKey(userText)
-    if (dedupeKey.length === 0 || seenUserKeys.has(dedupeKey)) continue
-    seenUserKeys.add(dedupeKey)
+    if (dedupeKey.length === 0) continue
+    const existingIdx = seenExchangeIdxByKey.get(dedupeKey)
+    if (existingIdx !== undefined) {
+      const existing = exchanges.at(existingIdx)
+      if (existing !== undefined && line.emittedToSession === true && existing.emittedToSession !== true) {
+        exchanges[existingIdx] = {
+          ...existing,
+          emittedToSession: true,
+          ...pickDefined({ utteranceId: line.utteranceId ?? existing.utteranceId }),
+        }
+      }
+      continue
+    }
 
     let replyText: string | undefined
     const next = spoken.at(i + 1)
@@ -129,9 +183,14 @@ export function extractVoicePrecipitationPayload(
     if (isCommitment && commitments.length < MAX_COMMITMENTS) {
       commitments.push(userText)
     }
+    seenExchangeIdxByKey.set(dedupeKey, exchanges.length)
     exchanges.push({
       userText,
-      ...(replyText === undefined ? {} : { replyText }),
+      ...pickDefined({
+        replyText,
+        emittedToSession: line.emittedToSession === true ? true : undefined,
+        utteranceId: line.utteranceId,
+      }),
       isCommitment,
     })
     if (exchanges.length >= MAX_PRECIPITATION_EXCHANGES) break
@@ -164,14 +223,14 @@ export async function precipitateVoiceCallOnHangup(options: {
   readonly ctx?: Context
   readonly sessionId: string
   readonly callId: string
-  readonly spoken: readonly TranscriptLine[]
+  readonly spoken: readonly VoiceSpokenTurn[]
   readonly at?: number
   readonly onSettled?: (payload: VoiceHangupPrecipitationPayload) => void | Promise<void>
 }): Promise<VoiceHangupPrecipitationResult> {
   const payload = extractVoicePrecipitationPayload(options.spoken, {
     sessionId: options.sessionId,
     callId: options.callId,
-    ...(options.at === undefined ? {} : { at: options.at }),
+    ...pickDefined({ at: options.at }),
   })
   if (payload === undefined) {
     return {
@@ -204,19 +263,21 @@ export async function precipitateVoiceCallOnHangup(options: {
   if (memoryTarget !== undefined) {
     foundAnyTarget = true
     for (const exchange of payload.exchanges) {
+      if (!shouldForwardExchangeToMemory(payload.callId, exchange)) continue
       try {
         await Promise.resolve(
           memoryTarget.fn.call(memoryTarget.service, {
             petId: 'voice',
             userText: exchange.userText,
-            ...(exchange.replyText === undefined ? {} : { replyText: exchange.replyText }),
+            ...pickDefined({ replyText: exchange.replyText }),
             sessionId: payload.sessionId,
             at: payload.at,
           }),
         )
         submittedToMemory += 1
-      } catch {
+      } catch (error) {
         // Downstream memory service failures must never surface as unhandled rejections on hangup.
+        logPrecipitationFallback(options.ctx, 'hangup precipitation memory cue write skipped', error)
       }
     }
   }
@@ -242,8 +303,9 @@ export async function precipitateVoiceCallOnHangup(options: {
               }),
             )
             submittedToCompanion += 1
-          } catch {
+          } catch (error) {
             // Optional companion commitment hook failure must be silently isolated.
+            logPrecipitationFallback(options.ctx, 'hangup precipitation companion commitment skipped', error)
           }
         }
       }
@@ -255,8 +317,9 @@ export async function precipitateVoiceCallOnHangup(options: {
     foundAnyTarget = true
     try {
       await Promise.resolve(options.onSettled(payload))
-    } catch {
+    } catch (error) {
       // Observer errors must never escape post-hangup precipitation.
+      logPrecipitationFallback(options.ctx, 'hangup precipitation onSettled observer skipped', error)
     }
   }
 

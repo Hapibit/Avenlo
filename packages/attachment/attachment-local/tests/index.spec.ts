@@ -65,6 +65,21 @@ describe('local attachment service', () => {
     }
   })
 
+  it('encodes a bounded JPEG in memory without storing the original or preview', async () => {
+    const dshHome = await mkdtemp(join(tmpdir(), 'dsh-preview-'))
+    try {
+      const service = new LocalAttachmentStore(new Context(), { dshHome })
+      const png = await sharp({ create: { width: 1920, height: 1080, channels: 4, background: 'white' } }).png().toBuffer()
+      const jpeg = await service.encodePreviewJpeg(png, 190 * 1024)
+      expect(jpeg?.byteLength).toBeLessThanOrEqual(190 * 1024)
+      expect(await sharp(jpeg).metadata()).toMatchObject({ format: 'jpeg', width: 1280, height: 720 })
+      await expect(service.encodePreviewJpeg(png, 1)).resolves.toBeUndefined()
+      expect(existsSync(service.root)).toBe(false)
+    } finally {
+      await rm(dshHome, { recursive: true, force: true })
+    }
+  })
+
   it('saves and reads through the service boundary', async () => {
     const dshHome = await mkdtemp(join(tmpdir(), 'dsh-attachment-service-'))
     try {

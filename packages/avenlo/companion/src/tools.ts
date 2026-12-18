@@ -2,8 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { CompanionStore } from './store.ts'
 import type { CompanionStyle, GrowthId, GrowthUpdate } from './types.ts'
 import { CompanionHost } from './approval.ts'
@@ -14,6 +13,7 @@ import type { CompanionGenerationBridge } from './generation.ts'
 import { emitCompanionUpdated } from './events.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
 import { renderCompanionGetOutput } from './tool-render.ts'
+import { pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent } from './shared.ts'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-user-questions'
 
@@ -31,23 +31,12 @@ declare module '@deepseek-ai/cordis' {
       hasActiveCall(sessionId?: string): boolean
       activeCallCount(): number
       verifiedAsrTextForMessage?(sessionId: string, messageId: string): string | undefined
+      currentSkydiveInstruction?(sessionId: string, messageId: string): string | undefined
     }
     /** Host 侧只读已核验桌宠输入来源服务（绑定 sessionId + messageId + requestId，纯内存零落盘）。 */
     avenloPetPresence: {
       verifiedPetTextForMessage?(sessionId: string, messageId: string): string | undefined
       isVerifiedPetMessage?(sessionId: string, messageId: string, requestId?: string): boolean
-    }
-    /** Optional Avenlo deferred-tool discovery and dynamic activation hub. */
-    avenloToolDeferral?: {
-      registerAgentTool(
-        agent: Agent,
-        definition: ToolDefinition,
-        options?: {
-          readonly category?: string
-          readonly keywords?: readonly string[]
-          readonly eager?: boolean
-        },
-      ): () => void
     }
   }
 }
@@ -76,6 +65,73 @@ function isOwnerUserSource(source: OwnerSourceLike): boolean {
   return isVoiceFinalSource(source) || isHostTextSource(source)
 }
 
+function assertNoUnknownCompanionKeys(
+  raw: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  canonical: readonly string[],
+  label: string,
+): void {
+  const unknown = Object.keys(raw).filter(key => raw[key] !== undefined && !allowed.has(key))
+  if (unknown.length > 0) {
+    throw new ToolArgsError([`companion ${label}: 不支持的参数字段 ${unknown.join(', ')}${canonical.length > 0 ? `（可用：${canonical.join(', ')}）` : '（该工具不接受参数）'}`])
+  }
+}
+
+function pickCompanionAlias(
+  raw: Record<string, unknown>,
+  primary: string,
+  alias: string,
+  label: string,
+): { readonly present: boolean; readonly value: unknown } {
+  const hasPrimary = Object.hasOwn(raw, primary) && raw[primary] !== undefined
+  const hasAlias = Object.hasOwn(raw, alias) && raw[alias] !== undefined
+  if (hasPrimary && hasAlias) throw new ToolArgsError([`companion ${label}: 请勿同时传入 ${primary} 与别名 ${alias}`])
+  if (hasPrimary) return { present: true, value: raw[primary] }
+  if (hasAlias) return { present: true, value: raw[alias] }
+  return { present: false, value: undefined }
+}
+
+function readCompanionNumberAlias(raw: Record<string, unknown>, primary: string, alias: string, label: string): number | undefined {
+  const picked = pickCompanionAlias(raw, primary, alias, label)
+  if (!picked.present) return undefined
+  if (typeof picked.value !== 'number' || !Number.isFinite(picked.value)) {
+    throw new ToolArgsError([`companion ${label}: ${primary} 必须为有限数字`])
+  }
+  return picked.value
+}
+
+function readCompanionIntAlias(raw: Record<string, unknown>, primary: string, alias: string, label: string): number | undefined {
+  const picked = pickCompanionAlias(raw, primary, alias, label)
+  if (!picked.present) return undefined
+  if (typeof picked.value !== 'number' || !Number.isSafeInteger(picked.value)) {
+    throw new ToolArgsError([`companion ${label}: ${primary} 必须为安全整数`])
+  }
+  return picked.value
+}
+
+function readCompanionStringAlias(raw: Record<string, unknown>, primary: string, alias: string, label: string): string | undefined {
+  const picked = pickCompanionAlias(raw, primary, alias, label)
+  if (!picked.present) return undefined
+  if (typeof picked.value !== 'string') throw new ToolArgsError([`companion ${label}: ${primary} 必须为字符串`])
+  return picked.value
+}
+
+function readCompanionBoolAlias(raw: Record<string, unknown>, primary: string, alias: string, label: string): boolean | undefined {
+  const picked = pickCompanionAlias(raw, primary, alias, label)
+  if (!picked.present) return undefined
+  if (typeof picked.value !== 'boolean') throw new ToolArgsError([`companion ${label}: ${primary} 必须为布尔值`])
+  return picked.value
+}
+
+function readCompanionStringArrayAlias(raw: Record<string, unknown>, primary: string, alias: string, label: string): string[] | undefined {
+  const picked = pickCompanionAlias(raw, primary, alias, label)
+  if (!picked.present) return undefined
+  if (!Array.isArray(picked.value) || picked.value.some(item => typeof item !== 'string')) {
+    throw new ToolArgsError([`companion ${label}: ${primary} 必须为字符串数组`])
+  }
+  return picked.value as string[]
+}
+
 const output = {
   schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } },
   render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: value.result }],
@@ -85,17 +141,6 @@ const companionGetOutput = {
   schema: output.schema,
   render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: renderCompanionGetOutput(value.result) }],
 } as const
-
-function verifiedPetTextForEvent(agent: Agent, event: SessionEvent): string | undefined {
-  if (event.type !== 'user/message') return undefined
-  const sourceKind: string = event.data.source.kind
-  if (sourceKind !== 'avenlo-pet') return undefined
-  if ('principal' in event.data.source && event.data.source.principal !== undefined) return undefined
-  const messageId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
-  if (messageId === undefined) return undefined
-  const verified = agent.ctx.get('avenloPetPresence')?.verifiedPetTextForMessage?.(agent.session.id, messageId)?.trim()
-  return verified !== undefined && verified.length > 0 ? verified : undefined
-}
 
 function inputTextForEvent(agent: Agent, event: SessionEvent): string {
   if (event.type !== 'user/message') return ''
@@ -223,9 +268,10 @@ export function registerCompanionTools(
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 10_000,
-      execute(_args, exec) {
+      execute(rawArgs, exec) {
         return new Promise((resolve) => {
           control(exec.agent, exec.signal)
+          assertNoUnknownCompanionKeys({ ...rawArgs }, new Set(), [], 'get')
           resolve({ result: JSON.stringify({ persona: store.persona(), current: store.snapshot(agent.session.id) }) })
         })
       },
@@ -262,30 +308,62 @@ export function registerCompanionTools(
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
-        const style: Partial<CompanionStyle> = {
-          ...args.style_length === undefined ? {} : { length: args.style_length },
-          ...args.sass === undefined ? {} : { sass: args.sass },
-          ...args.playfulness === undefined ? {} : { playfulness: args.playfulness },
-          ...args.proactivity === undefined ? {} : { proactivity: args.proactivity },
-          ...args.cute === undefined ? {} : { cute: args.cute },
-          ...args.action === undefined ? {} : { action: args.action },
-          ...args.swear_level === undefined ? {} : { swearLevel: args.swear_level },
-          ...args.swear_words === undefined ? {} : { swearWords: args.swear_words },
-          ...args.filler === undefined ? {} : { filler: args.filler },
-          ...args.self_mock === undefined ? {} : { selfMock: args.self_mock },
-          ...args.custom_style === undefined ? {} : { custom: args.custom_style },
-          ...args.user_addresses === undefined
-            ? {}
-            : {
-              userAddresses: args.user_addresses.map(item =>
-                item.scene === undefined ? { name: item.name } : { name: item.name, scene: item.scene }),
-            },
+        const canonicalKeys = [
+          'name', 'description', 'style_length', 'sass', 'playfulness', 'proactivity',
+          'cute', 'action', 'swear_level', 'swear_words', 'filler', 'self_mock', 'custom_style', 'user_addresses',
+        ]
+        const allowedKeys = new Set([
+          ...canonicalKeys,
+          'styleLength', 'swearLevel', 'swearWords', 'selfMock', 'customStyle', 'userAddresses',
+        ])
+        const rawArgs: Record<string, unknown> = { ...args }
+        assertNoUnknownCompanionKeys(rawArgs, allowedKeys, canonicalKeys, 'profile')
+        const rawStyleLength = readCompanionStringAlias(rawArgs, 'style_length', 'styleLength', 'profile')
+        if (rawStyleLength !== undefined && rawStyleLength !== 'short' && rawStyleLength !== 'normal' && rawStyleLength !== 'long') {
+          throw new ToolArgsError(['companion profile: style_length 必须为 short / normal / long'])
         }
-        const decision = await host.updatePersona({
-          ...args.name === undefined ? {} : { name: args.name },
-          ...args.description === undefined ? {} : { description: args.description },
-          ...Object.keys(style).length === 0 ? {} : { style },
-        }, { agent, signal })
+        const rawSwearLevel = readCompanionStringAlias(rawArgs, 'swear_level', 'swearLevel', 'profile')
+        if (rawSwearLevel !== undefined && rawSwearLevel !== 'off' && rawSwearLevel !== 'light' && rawSwearLevel !== 'mid' && rawSwearLevel !== 'custom') {
+          throw new ToolArgsError(['companion profile: swear_level 必须为 off / light / mid / custom'])
+        }
+        const rawSwearWords = readCompanionStringArrayAlias(rawArgs, 'swear_words', 'swearWords', 'profile')
+        const rawSelfMock = readCompanionBoolAlias(rawArgs, 'self_mock', 'selfMock', 'profile')
+        const rawCustomStyle = readCompanionStringAlias(rawArgs, 'custom_style', 'customStyle', 'profile')
+        const pickedAddresses = pickCompanionAlias(rawArgs, 'user_addresses', 'userAddresses', 'profile')
+        let userAddresses: CompanionStyle['userAddresses']
+        if (pickedAddresses.present) {
+          if (!Array.isArray(pickedAddresses.value)) {
+            throw new ToolArgsError(['companion profile: user_addresses 必须为数组'])
+          }
+          userAddresses = pickedAddresses.value.map((entry: unknown) => {
+            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+              throw new ToolArgsError(['companion profile: user_addresses 每项必须为对象'])
+            }
+            const item = entry as Record<string, unknown>
+            const badItemKeys = Object.keys(item).filter(k => item[k] !== undefined && k !== 'name' && k !== 'scene')
+            if (badItemKeys.length > 0) {
+              throw new ToolArgsError([`companion profile: user_addresses[] 不支持的参数字段 ${badItemKeys.join(', ')}（可用：name, scene）`])
+            }
+            if (typeof item['name'] !== 'string') throw new ToolArgsError(['companion profile: user_addresses[].name 必须为字符串'])
+            const scene = item['scene']
+            if (scene !== undefined && scene !== 'default' && scene !== 'casual' && scene !== 'focus' && scene !== 'late_night' && scene !== 'hype') {
+              throw new ToolArgsError(['companion profile: user_addresses[].scene 必须为 default / casual / focus / late_night / hype'])
+            }
+            return { name: item['name'], ...pickDefined({ scene }) }
+          })
+        }
+        const style: Partial<CompanionStyle> = pickDefined({
+          length: rawStyleLength, sass: args.sass, playfulness: args.playfulness, proactivity: args.proactivity,
+          cute: args.cute, action: args.action, swearLevel: rawSwearLevel, swearWords: rawSwearWords,
+          filler: args.filler, selfMock: rawSelfMock, custom: rawCustomStyle, userAddresses,
+        })
+        const patch = pickDefined({
+          name: args.name, description: args.description, style: Object.keys(style).length === 0 ? undefined : style,
+        })
+        if (Object.keys(patch).length === 0) {
+          throw new ToolArgsError(['companion profile: 请至少提供一个要修改的合法设定字段（如 name / description / custom_style）。'])
+        }
+        const decision = await host.updatePersona(patch, { agent, signal })
         if (decision.applied) {
           publish()
           onUpdated('persona')
@@ -309,8 +387,38 @@ export function registerCompanionTools(
         evidence_status: { type: 'string', enum: ['grounded', 'needs_review', 'demoted'], description: '可选溯源状态（仅 edit 时用于复核后恢复 grounded 或显式降权）。' },
         source_seq: { type: 'integer', description: '本会话本轮用户原话seq，仅唯一合格输入可省。' },
       }, output,
-      async execute(args, exec) {
+      async execute(rawArgs, exec) {
         const signal = control(exec.agent, exec.signal)
+        const rawRecord: Record<string, unknown> = { ...rawArgs }
+        const canonicalKeys = [
+          'action', 'id', 'text', 'weight', 'pinned', 'enabled', 'layer', 'stream',
+          'parent_id', 'evidence_memory_ids', 'evidence_status', 'source_seq',
+        ]
+        assertNoUnknownCompanionKeys(
+          rawRecord,
+          new Set([...canonicalKeys, 'parentId', 'evidenceMemoryIds', 'evidenceStatus', 'sourceSeq']),
+          canonicalKeys,
+          'growth',
+        )
+        const parentIdRaw = readCompanionStringAlias(rawRecord, 'parent_id', 'parentId', 'growth')
+        const evidenceMemoryIds = readCompanionStringArrayAlias(rawRecord, 'evidence_memory_ids', 'evidenceMemoryIds', 'growth')
+        const evidenceStatusRaw = readCompanionStringAlias(rawRecord, 'evidence_status', 'evidenceStatus', 'growth')
+        let evidenceStatus: 'grounded' | 'needs_review' | 'demoted' | undefined
+        if (evidenceStatusRaw !== undefined) {
+          if (evidenceStatusRaw === 'grounded' || evidenceStatusRaw === 'needs_review' || evidenceStatusRaw === 'demoted') {
+            evidenceStatus = evidenceStatusRaw
+          } else {
+            throw new ToolArgsError(['companion growth: evidence_status 必须为 grounded / needs_review / demoted'])
+          }
+        }
+        const sourceSeq = readCompanionIntAlias(rawRecord, 'source_seq', 'sourceSeq', 'growth')
+        const args = {
+          ...rawArgs,
+          parent_id: parentIdRaw,
+          evidence_memory_ids: evidenceMemoryIds,
+          evidence_status: evidenceStatus,
+          source_seq: sourceSeq,
+        }
         const evidence = await inspectCompanionSession(agent, signal,
           events => origin(agent, events, signal, args.action, args.source_seq, exec.rootCallId, generation))
         const source = evidence.source
@@ -320,51 +428,41 @@ export function registerCompanionTools(
         }
         let result: object = {}
         let committedGrowth = false
+        const commonGrowth = {
+          weight: args.weight, pinned: args.pinned, enabled: args.enabled,
+          layer: args.layer, stream: args.stream, evidenceMemoryIds: args.evidence_memory_ids,
+        }
         if (args.action === 'add') {
-          if (args.text === undefined) throw new Error('companion: 添加模拟附录需要正文。')
+          if (args.text === undefined) throw new ToolArgsError(['companion: 添加模拟附录需要正文。'])
+          if (args.evidence_status !== undefined) {
+            throw new ToolArgsError(['companion: evidence_status 仅在 action="edit" 时可用，新增时请省略。'])
+          }
           if (
             evidence.record !== undefined
-            && (
-              args.weight !== undefined
-              || args.pinned !== undefined
-              || args.enabled !== undefined
-              || args.layer !== undefined
-              || args.stream !== undefined
-              || args.parent_id !== undefined
-              || args.evidence_status !== undefined
-            )
+            && (Object.values(commonGrowth).some(v => v !== undefined) || args.parent_id !== undefined)
           ) {
-            throw new Error('companion: 设置页演化仅提交成长正文。')
+            throw new ToolArgsError(['companion: 设置页演化仅提交成长正文。'])
           }
           const text = evidence.record === undefined ? args.text : growthCandidate(args.text)
+          const parentId = args.parent_id !== undefined && args.parent_id.trim().length > 0
+            ? args.parent_id as GrowthId
+            : undefined
           const saved = await store.addGrowth({
-            text, source,
-            ...args.weight === undefined ? {} : { weight: args.weight },
-            ...args.pinned === undefined ? {} : { pinned: args.pinned },
-            ...args.enabled === undefined ? {} : { enabled: args.enabled },
-            ...args.layer === undefined ? {} : { layer: args.layer },
-            ...args.stream === undefined ? {} : { stream: args.stream },
-            ...args.parent_id === undefined ? {} : { parentId: args.parent_id as GrowthId },
-            ...args.evidence_memory_ids === undefined ? {} : { evidenceMemoryIds: args.evidence_memory_ids },
+            text, source, ...pickDefined({ ...commonGrowth, parentId }),
           }, signal, evidence.record !== undefined)
           evidence.record?.({ id: saved.id, source, sourceSeq: evidence.sourceSeq, revision: saved.revision, retained: saved.retained })
           committedGrowth = saved.retained
           result = saved
         } else {
-          if (args.id === undefined || args.id.length === 0) throw new Error('companion: 编辑/撤销需要条目身份。')
+          if (args.id === undefined || args.id.length === 0) throw new ToolArgsError(['companion: 编辑/撤销需要条目身份。'])
           if (args.action === 'remove') await store.removeGrowth(args.id as GrowthId, signal)
           else {
+            const parentId = args.parent_id === undefined
+              ? undefined
+              : args.parent_id.trim().length === 0 ? null : args.parent_id as GrowthId
             const change: GrowthUpdate = {
               source,
-              ...args.text === undefined ? {} : { text: args.text },
-              ...args.weight === undefined ? {} : { weight: args.weight },
-              ...args.pinned === undefined ? {} : { pinned: args.pinned },
-              ...args.enabled === undefined ? {} : { enabled: args.enabled },
-              ...args.layer === undefined ? {} : { layer: args.layer },
-              ...args.stream === undefined ? {} : { stream: args.stream },
-              ...args.parent_id === undefined ? {} : { parentId: args.parent_id.trim().length === 0 ? null : args.parent_id as GrowthId },
-              ...args.evidence_memory_ids === undefined ? {} : { evidenceMemoryIds: args.evidence_memory_ids },
-              ...args.evidence_status === undefined ? {} : { evidenceStatus: args.evidence_status },
+              ...pickDefined({ ...commonGrowth, text: args.text, parentId, evidenceStatus: args.evidence_status }),
             }
             await store.editGrowth(args.id as GrowthId, change, signal)
           }
@@ -384,13 +482,20 @@ export function registerCompanionTools(
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
+        const rawRecord: Record<string, unknown> = { ...args }
+        const canonicalKeys = ['label', 'reason', 'energy_delta', 'warmth_delta', 'calm_delta']
+        assertNoUnknownCompanionKeys(
+          rawRecord,
+          new Set([...canonicalKeys, 'energyDelta', 'warmthDelta', 'calmDelta']),
+          canonicalKeys,
+          'mood',
+        )
+        const energy = readCompanionNumberAlias(rawRecord, 'energy_delta', 'energyDelta', 'mood')
+        const warmth = readCompanionNumberAlias(rawRecord, 'warmth_delta', 'warmthDelta', 'mood')
+        const calm = readCompanionNumberAlias(rawRecord, 'calm_delta', 'calmDelta', 'mood')
         await store.setMood(agent.session.id, {
-          ...args.label === undefined ? {} : { label: args.label }, reason: args.reason,
-          deltas: {
-            ...args.energy_delta === undefined ? {} : { energy: args.energy_delta },
-            ...args.warmth_delta === undefined ? {} : { warmth: args.warmth_delta },
-            ...args.calm_delta === undefined ? {} : { calm: args.calm_delta },
-          },
+          ...pickDefined({ label: args.label }), reason: args.reason,
+          deltas: pickDefined({ energy, warmth, calm }),
         }, signal)
         publish()
         onUpdated('mood')
@@ -410,11 +515,8 @@ export function registerCompanionTools(
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
-        if (Object.keys(args).some(key => key !== 'event' && key !== 'delta')) throw new Error('companion: invalid vitals arguments')
-        await store.setVitals(agent.session.id, {
-          event: args.event,
-          ...args.delta === undefined ? {} : { delta: args.delta },
-        }, signal)
+        assertNoUnknownCompanionKeys({ ...args }, new Set(['event', 'delta']), ['event', 'delta'], 'vitals')
+        await store.setVitals(agent.session.id, { event: args.event, ...pickDefined({ delta: args.delta }) }, signal)
         publish()
         return { result: JSON.stringify(store.snapshot(agent.session.id).vitals) }
       },
@@ -424,25 +526,16 @@ export function registerCompanionTools(
       parameters: { label: { type: 'string', required: true }, constraints: { type: 'array', items: { type: 'string' } } }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
-        await store.setPosture(agent.session.id, {
-          label: args.label,
-          ...args.constraints === undefined ? {} : { constraints: args.constraints },
-        }, signal)
+        assertNoUnknownCompanionKeys({ ...args }, new Set(['label', 'constraints']), ['label', 'constraints'], 'posture')
+        await store.setPosture(agent.session.id, { label: args.label, ...pickDefined({ constraints: args.constraints }) }, signal)
         publish()
         return { result: JSON.stringify(store.snapshot(agent.session.id).posture) }
       },
     }),
   ]
-  const deferral = owner.get('avenloToolDeferral')
+  const keywords = ['搭子', '人设', '心情', '生理', '姿态', '成长', 'companion', 'persona', 'mood', 'vitals', 'posture']
   for (const definition of definitions) {
-    if (typeof deferral?.registerAgentTool === 'function') {
-      owner.effect(() => deferral.registerAgentTool(agent, definition, {
-        category: 'companion',
-        keywords: ['搭子', '人设', '心情', '生理', '姿态', '成长', 'companion', 'persona', 'mood', 'vitals', 'posture'],
-      }))
-    } else {
-      owner.tools.register(definition)
-    }
+    owner.effect(() => registerAgentToolOrFallback(owner, agent, definition, keywords))
   }
   if (owner.get('agents')?.roots().includes(agent)) {
     owner.effect(() => registerLifestyleTools(owner, agent, store, publish, lifetime, generation))

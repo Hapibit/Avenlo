@@ -43,11 +43,6 @@ const NS = 'plan'
 /** Injected business face of the composer plan seat. */
 export interface PlanChipInjected {
   /**
-   * Enter plan mode by executing `/plan`.
-   * @returns null on admitted execution; a user-visible failure line otherwise.
-   */
-  enterPlanMode: () => Promise<string | null>
-  /**
    * Leave plan mode by executing `/plan off`.
    * @returns null on admitted execution; a user-visible failure line otherwise.
    */
@@ -143,20 +138,17 @@ export function apply(ctx: ClientContext): void {
     name: 'sidebar.right.pane.tab.title', key: previewId,
   }, PlanTitle))
 
-  const runPlanCommand = async (sessionId: SessionId, line: '/plan' | '/plan off'): Promise<string | null> => {
-    const result = await ctx.remote.commands.execute(sessionId, line, [])
-    if (!result.ok) return `${result.error.message} (${result.error.code})`
-    if (result.value === undefined) return `unknown command: ${line}`
-    return null
-  }
-
   ctx.slots.inject('conversation.input.plan', () => ctx.slots.register({
     name: 'conversation.input.plan',
     locale: NS,
     inject: (sessionId: SessionId): PlanChipInjected => ({
       // Failure strings stay English (error-surface policy: not localized).
-      enterPlanMode: () => runPlanCommand(sessionId, '/plan'),
-      exitPlanMode: () => runPlanCommand(sessionId, '/plan off'),
+      exitPlanMode: async () => {
+        const result = await ctx.remote.commands.execute(sessionId, '/plan off', [])
+        if (!result.ok) return `${result.error.message} (${result.error.code})`
+        if (result.value === undefined) return 'unknown command: /plan off'
+        return null
+      },
     }),
   }, PlanChip))
 }

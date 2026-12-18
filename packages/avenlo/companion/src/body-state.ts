@@ -6,6 +6,7 @@
 import { cycleCalendar, cycleDay, cycleForecast, hormoneLevels, phaseOf } from './body.ts'
 import { calendarDate, initializationDay } from './life.ts'
 import { toReferenceCircadianHour } from './model.ts'
+import { pickDefined } from './shared.ts'
 import type { CyclePhase } from './body.ts'
 
 /** 身体面板可由用户修改的完整设置与向后兼容的可选互动计数。 */
@@ -193,41 +194,37 @@ export type BodyInteractionKind = 'petting' | 'soothe' | 'treat' | 'tail-slap'
  * @param now - 可选动作发生的毫秒时间。
  * @returns 更新后的身体设置副本。
  */
+const BODY_INTERACTION_SPECS: Record<BodyInteractionKind, {
+  readonly field: 'petCount' | 'sootheCount' | 'treatCount' | 'tailSlapCount'
+  readonly intimacyDelta: number
+}> = {
+  petting: { field: 'petCount', intimacyDelta: 1 },
+  soothe: { field: 'sootheCount', intimacyDelta: COMFORT_INTIMACY_DELTA },
+  treat: { field: 'treatCount', intimacyDelta: 1 },
+  'tail-slap': { field: 'tailSlapCount', intimacyDelta: 0 },
+}
+
 export function applyBodyInteractionCount(
   config: HomeBodyConfig,
   kind: BodyInteractionKind,
   now?: number,
 ): HomeBodyConfig {
   const counts = readBodyInteractionCounts(config)
+  const spec = BODY_INTERACTION_SPECS[kind]
   const nextFirstMetAt = config.firstMetAt === undefined && typeof now === 'number' && Number.isFinite(now) && now > 0
     ? now
     : config.firstMetAt
-  let nextPet = counts.petCount
-  let nextSoothe = counts.sootheCount
-  let nextTreat = counts.treatCount
-  let nextTailSlap = counts.tailSlapCount
-  let intimacyDelta = 0
-  if (kind === 'soothe') {
-    nextSoothe = Math.min(Number.MAX_SAFE_INTEGER, counts.sootheCount + 1)
-    intimacyDelta = COMFORT_INTIMACY_DELTA
-  } else if (kind === 'petting') {
-    nextPet = Math.min(Number.MAX_SAFE_INTEGER, counts.petCount + 1)
-    intimacyDelta = 1
-  } else if (kind === 'treat') {
-    nextTreat = Math.min(Number.MAX_SAFE_INTEGER, counts.treatCount + 1)
-    intimacyDelta = 1
-  } else {
-    nextTailSlap = Math.min(Number.MAX_SAFE_INTEGER, counts.tailSlapCount + 1)
-  }
-  const nextIntimacy = Math.min(MAX_BODY_INTIMACY, Math.max(0, config.intimacy + intimacyDelta))
   return {
     ...config,
-    ...(kind === 'petting' || config.petCount !== undefined ? { petCount: nextPet } : {}),
-    ...(kind === 'soothe' || config.sootheCount !== undefined ? { sootheCount: nextSoothe } : {}),
-    ...(kind === 'treat' || config.treatCount !== undefined ? { treatCount: nextTreat } : {}),
-    ...(kind === 'tail-slap' || config.tailSlapCount !== undefined ? { tailSlapCount: nextTailSlap } : {}),
-    intimacy: nextIntimacy,
-    ...(nextFirstMetAt !== undefined ? { firstMetAt: nextFirstMetAt } : {}),
+    ...pickDefined({
+      petCount: config.petCount !== undefined ? counts.petCount : undefined,
+      sootheCount: config.sootheCount !== undefined ? counts.sootheCount : undefined,
+      treatCount: config.treatCount !== undefined ? counts.treatCount : undefined,
+      tailSlapCount: config.tailSlapCount !== undefined ? counts.tailSlapCount : undefined,
+      firstMetAt: nextFirstMetAt,
+    }),
+    [spec.field]: Math.min(Number.MAX_SAFE_INTEGER, counts[spec.field] + 1),
+    intimacy: Math.min(MAX_BODY_INTIMACY, Math.max(0, config.intimacy + spec.intimacyDelta)),
   }
 }
 
@@ -251,7 +248,7 @@ export function builtinBodyState(now: number): HomeBodyState {
   const start = date.toISOString().slice(0, 10)
   calendarDate(start)
   initial.config = { ...initial.config, cycleStart: start,
-    ...(now > 0 ? { firstMetAt: now } : {}),
+    ...pickDefined({ firstMetAt: now > 0 ? now : undefined }),
     note: '平时状态平稳，精神和身体感受随休息、活动与作息节律自然变化。',
     alwaysPrompt: '这些数据描述当前角色的模拟身体状态。回应时自然参考当前精力、饥渴、困倦和周期感受，语气与行动服从逻辑模型的当前安排。' }
   return initial
@@ -522,19 +519,44 @@ function rollSymptoms(config: HomeBodyConfig, day: string, random: () => number)
  * @param schedule - 可选的作息时间。
  * @returns 不修改输入或文件的模拟面板。
  */
-export function projectBodyState(
-  source: HomeBodyState, month: string, day: string, canonical: CanonicalVitals, now: number, schedule: BodySchedule = defaultSchedule,
-): BodyOverview {
+function prepareBodyProjection(
+  source: HomeBodyState,
+  day: string,
+  canonical: CanonicalVitals,
+  now: number,
+  schedule: BodySchedule,
+) {
   validateBodyInputs(canonical, schedule)
   if (!Number.isFinite(now) || now < 0) throw new Error('companion: invalid body time')
   const config = { ...source.config }
   if (source.daily.extraPromptDate && source.daily.extraPromptDate !== day) config.extraPrompt = ''
-  const calendar = cycleCalendar(config, month, day), n = cycleDay(config, day), phase = n ? phaseOf(n, config) : null
-  const selected = !phase ? { symptoms: [], flow: 0, pain: 0 } : source.daily.symptomDate === day
-    ? { symptoms: [...source.daily.symptoms], flow: source.daily.flow, pain: source.daily.pain }
-    : rollSymptoms(config, day, dailyRandom(`${day}|${config.cycleStart}|${config.cycleDays}|${config.periodDays}|${config.jitter}`))
+  const n = cycleDay(config, day)
+  const phase = n ? phaseOf(n, config) : null
+  const selected = !phase
+    ? { symptoms: [], flow: 0, pain: 0 }
+    : source.daily.symptomDate === day
+      ? { symptoms: [...source.daily.symptoms], flow: source.daily.flow, pain: source.daily.pain }
+      : rollSymptoms(config, day, dailyRandom(`${day}|${config.cycleStart}|${config.cycleDays}|${config.periodDays}|${config.jitter}`))
+  const p = settlePhysiology(source.physiology, canonical, now, schedule)
+  return { config, phase, selected, p, current: affect(p, canonical) }
+}
+
+/**
+ * 在请求时计算身体模拟结果，不写入文件、日志或健康推断。
+ * @param source - 已持有的身体设置、每日记录和独立模拟递质。
+ * @param month - 日历年月，格式YYYY-MM。
+ * @param day - 当前日期，格式YYYY-MM-DD。
+ * @param canonical - 当前唯一的饥、渴、困值。
+ * @param now - 当前毫秒时间，决定昼夜漂移。
+ * @param schedule - 可选的作息时间。
+ * @returns 不修改输入或文件的模拟面板。
+ */
+export function projectBodyState(
+  source: HomeBodyState, month: string, day: string, canonical: CanonicalVitals, now: number, schedule: BodySchedule = defaultSchedule,
+): BodyOverview {
+  const { config, phase, selected, p, current } = prepareBodyProjection(source, day, canonical, now, schedule)
+  const calendar = cycleCalendar(config, month, day)
   const dream = source.daily.dreamDate === day ? source.daily.dream : dailyRandom(`${day}|dream`)() < 0.35
-  const p = settlePhysiology(source.physiology, canonical, now, schedule), current = affect(p, canonical)
   const offsets: Record<CyclePhase, number> = { period: -0.15, follicular: 0, ovulation: 0.1, luteal: 0.35, pms: 0.3 }
   return {
     simulated: true, config, day, month, calendar, hormones: hormoneLevels(config, day), forecast: cycleForecast(config, day), phase,
@@ -567,19 +589,7 @@ export function projectBodyCueSummary(
   now: number,
   schedule: BodySchedule = defaultSchedule,
 ): BodyCueSummary {
-  validateBodyInputs(canonical, schedule)
-  if (!Number.isFinite(now) || now < 0) throw new Error('companion: invalid body time')
-  const config = { ...source.config }
-  if (source.daily.extraPromptDate && source.daily.extraPromptDate !== day) config.extraPrompt = ''
-  const n = cycleDay(config, day)
-  const phase = n ? phaseOf(n, config) : null
-  const selected = !phase
-    ? { symptoms: [], flow: 0, pain: 0 }
-    : source.daily.symptomDate === day
-      ? { symptoms: [...source.daily.symptoms], flow: source.daily.flow, pain: source.daily.pain }
-      : rollSymptoms(config, day, dailyRandom(`${day}|${config.cycleStart}|${config.cycleDays}|${config.periodDays}|${config.jitter}`))
-  const p = settlePhysiology(source.physiology, canonical, now, schedule)
-  const current = affect(p, canonical)
+  const { config, phase, selected, p, current } = prepareBodyProjection(source, day, canonical, now, schedule)
   return {
     config,
     day,
@@ -637,23 +647,20 @@ export function applyBodyStateAction(
     }
   } else if (action === 'annoy') {
     p.anger = stepRise(p.anger, 0.36 * (1 - p.anger) + 0.08)
-    p.resentment = stepRise(p.resentment, 0.14 * (1 - p.resentment))
+    for (const [key, scale] of [
+      ['resentment', 0.14], ['adrenaline', 0.16], ['noradrenaline', 0.14], ['cortisol', 0.06], ['vasopressin', 0.06],
+    ] as const) {
+      p[key] = stepRise(p[key], scale * (1 - p[key]))
+    }
     p.soothe = stepRatio(p.soothe, 0.45)
-    p.adrenaline = stepRise(p.adrenaline, 0.16 * (1 - p.adrenaline))
-    p.noradrenaline = stepRise(p.noradrenaline, 0.14 * (1 - p.noradrenaline))
-    p.cortisol = stepRise(p.cortisol, 0.06 * (1 - p.cortisol))
-    p.vasopressin = stepRise(p.vasopressin, 0.06 * (1 - p.vasopressin))
     p.serotonin = stepRatio(p.serotonin, 0.90)
   } else if (action === 'calm') {
-    p.anger = stepRatio(p.anger, 0.35)
-    p.fear = stepRatio(p.fear, 0.35)
-    p.worry = stepRatio(p.worry, 0.45)
-    p.dread = stepRatio(p.dread, 0.50)
-    p.resentment = stepRatio(p.resentment, 0.65)
-    p.soothe = stepRatio(p.soothe, 0.55)
-    p.adrenaline = stepRatio(p.adrenaline, 0.72)
-    p.noradrenaline = stepRatio(p.noradrenaline, 0.72)
-    p.cortisol = stepRatio(p.cortisol, 0.72)
+    for (const [key, ratio] of [
+      ['anger', 0.35], ['fear', 0.35], ['worry', 0.45], ['dread', 0.50],
+      ['resentment', 0.65], ['soothe', 0.55], ['adrenaline', 0.72], ['noradrenaline', 0.72], ['cortisol', 0.72],
+    ] as const) {
+      p[key] = stepRatio(p[key], ratio)
+    }
   } else throw new Error('companion: invalid body action')
   p.lastUpdate = now
   result.physiology = p

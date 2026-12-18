@@ -2,8 +2,8 @@
  * Phase status cards, sandboxed iframe stage, exploration footer, inline quick-ask bar,
  * send confirmation region, and source pane for `ExplainWidgetCard`.
  */
+import { memo, useState } from 'react'
 import type * as React from 'react'
-import { useState } from 'react'
 import { isImeComposing, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import { sanitizeFollowUpPrompt } from './bridge.ts'
 import {
@@ -32,12 +32,28 @@ export interface ExplainPhaseStatusCardProps {
   readonly t: ExplainTranslate
 }
 
+function areExplainPhaseStatusPropsEqual(
+  prev: ExplainPhaseStatusCardProps,
+  next: ExplainPhaseStatusCardProps,
+): boolean {
+  if (prev.t !== next.t) return false
+  if (prev.call === next.call) return true
+  if (prev.call.phase !== next.call.phase || prev.call.callId !== next.call.callId) return false
+  if (prev.call.phase === 'preparing') return true
+  if (prev.call.phase === 'start' && next.call.phase === 'start') {
+    const fallback = next.t('fallbackTitle')
+    return readStreamedWidgetTitle(prev.call.argsRaw, fallback)
+      === readStreamedWidgetTitle(next.call.argsRaw, fallback)
+  }
+  return false
+}
+
 /**
  * Fallback status card for `preparing`, streaming `start`, and error/malformed `result` tool phases.
  * @param props - Normalized call stage and localized translator.
  * @returns Status or alert card element.
  */
-export function ExplainPhaseStatusCard({ call, t }: ExplainPhaseStatusCardProps): React.JSX.Element {
+export const ExplainPhaseStatusCard = memo(function ExplainPhaseStatusCard({ call, t }: ExplainPhaseStatusCardProps): React.JSX.Element {
   if (call.phase === 'preparing') {
     return (
       <div className={css.card} data-avenlo-explain-card="preparing">
@@ -59,7 +75,7 @@ export function ExplainPhaseStatusCard({ call, t }: ExplainPhaseStatusCardProps)
       <div className={css.errorRow} role="alert">{t('errorStatus', { reason })}</div>
     </div>
   )
-}
+}, areExplainPhaseStatusPropsEqual)
 
 /** Props for {@link ExplainInlineAskBar}. */
 export interface ExplainInlineAskBarProps {
@@ -80,7 +96,7 @@ export interface ExplainInlineAskBarProps {
  * @param props - Input ref, draft text, busy/error state, and action callbacks.
  * @returns Inline quick-ask `<section>` element.
  */
-export function ExplainInlineAskBar({
+export const ExplainInlineAskBar = memo(function ExplainInlineAskBar({
   t,
   inlineAskInputRef,
   inlineAskText,
@@ -182,7 +198,7 @@ export function ExplainInlineAskBar({
       )}
     </section>
   )
-}
+})
 
 /** Props for {@link ExplainConfirmRegion}. */
 export interface ExplainConfirmRegionProps {
@@ -200,7 +216,7 @@ export interface ExplainConfirmRegionProps {
  * @param props - Pending prompt text, busy/error state, and confirmation handlers.
  * @returns Confirmation `<section>` or `null` when idle.
  */
-export function ExplainConfirmRegion({
+export const ExplainConfirmRegion = memo(function ExplainConfirmRegion({
   t,
   pendingSend,
   sendBusy,
@@ -247,7 +263,7 @@ export function ExplainConfirmRegion({
       )}
     </section>
   )
-}
+})
 
 /** Props for {@link ExplainExploreBar}. */
 export interface ExplainExploreBarProps {
@@ -270,7 +286,7 @@ export interface ExplainExploreBarProps {
  * @param props - Reaction/state/receipt values and footer action callbacks.
  * @returns Exploration footer `<section>` element.
  */
-export function ExplainExploreBar({
+export const ExplainExploreBar = memo(function ExplainExploreBar({
   expanded = false,
   t,
   recentReaction,
@@ -395,7 +411,7 @@ export function ExplainExploreBar({
       )}
     </section>
   )
-}
+})
 
 /** Props for {@link ExplainCardStage}. */
 export interface ExplainCardStageProps {
@@ -441,7 +457,7 @@ export interface ExplainCardStageProps {
  * @param props - Stage layout/theme state, iframe refs/document, and fullscreen toolbar/footer props.
  * @returns Stage slot wrapper element.
  */
-export function ExplainCardStage({
+export const ExplainCardStage = memo(function ExplainCardStage({
   t,
   title,
   summary,
@@ -583,7 +599,7 @@ export function ExplainCardStage({
       )}
     </div>
   )
-}
+})
 
 /** Props for {@link ExplainSourcePane}. */
 export interface ExplainSourcePaneProps {
@@ -596,7 +612,7 @@ export interface ExplainSourcePaneProps {
  * @param props - Locale lookup and raw HTML string.
  * @returns Source region `<section>` element.
  */
-export function ExplainSourcePane({ t, html }: ExplainSourcePaneProps): React.JSX.Element {
+export const ExplainSourcePane = memo(function ExplainSourcePane({ t, html }: ExplainSourcePaneProps): React.JSX.Element {
   return (
     <section aria-label={t('sourceRegionLabel')}>
       <pre className={css.sourcePane}>
@@ -604,4 +620,4 @@ export function ExplainSourcePane({ t, html }: ExplainSourcePaneProps): React.JS
       </pre>
     </section>
   )
-}
+})

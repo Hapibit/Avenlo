@@ -3,20 +3,43 @@
  * password/R2 guard enforcement, and risk-context builders for `@deepseek-ai/dsh-avenlo-observation`.
  */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { classifyForegroundSample, computeLumaMadScore } from './ambient-sense.ts'
-import { filterTargetWindows, mapImageCoordsToScreen, matchesStableExePath } from './backend.ts'
+import { filterTargetWindows, MAX_CUA_ELEMENTS } from './backend.ts'
 import { classifyObservationRisk, normalizeObservationTarget, PASSWORD_GUARDED_ACTIONS } from './consent.ts'
 import type { AuthorizeRiskContext } from './consent.ts'
 import { collapseTargetWhitespace, normalizeProcessKey, parseScreenScope, parseWindowTargetSelector } from './screen-target.ts'
+import {
+  isActivationKeyAction,
+  isFocusedPasswordProbe,
+  isFocusPasswordProtectedAction,
+  type PendingBackgroundUiScan,
+} from './skydive-security.ts'
+import { pickDefined } from './internal-utils.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import {
   buildCachedWindowIdentity,
-  runWithAbortSignal,
   type CachedFallbackWindowMeta,
   type CachedUiTreeEntry,
   type ObservationCaptureStore,
 } from './tools-capture.ts'
 import type { RawActionInput } from './tools-schemas.ts'
+import {
+  doesCachedEntryMatchTarget,
+  extractWindowMetaFromCachedEntry,
+  isPointInsideBounds,
+  isR2SemanticElement,
+  nonEmptyGuardText,
+  r2ElementDedupKey,
+  resolvePasswordGuardScreenPoints,
+  type ResolvedTargetWindowMeta,
+} from './tools-verify-matchers.ts'
+import {
+  DIRTY_RECT_HASH_TIMEOUT_MS,
+  POST_ACTION_MAD_CHANGE_THRESHOLD,
+  resolvePostActionDiff,
+  sampleActionBaseline,
+  type ActionBaselineOptions,
+  type ActionVerificationBaseline,
+} from './tools-verify-roi.ts'
 import { ObservationError } from './types.ts'
 import type {
   BatchFailedStep,
@@ -24,20 +47,19 @@ import type {
   CoordinateSpace,
   FocusedElementProbe,
   ObservationAction,
-  ObservationBackend,
   ObservationErrorCode,
   PostActionDiff,
-  PostActionVerificationSource,
   UiElementNode,
   UiTreeSnapshot,
 } from './types.ts'
-import { sanitizeUiText } from './ui-tree-utils.ts'
 
-/** Normalized `64x36` luma MAD threshold marking a visible UI change after a control action. */
-export const POST_ACTION_MAD_CHANGE_THRESHOLD = 0.015
-
-/** Bounded timeout (`<= 150ms`) for lightweight post-action dirty-rect/luma hash probes. */
-export const DIRTY_RECT_HASH_TIMEOUT_MS = 150
+export {
+  DIRTY_RECT_HASH_TIMEOUT_MS,
+  POST_ACTION_MAD_CHANGE_THRESHOLD,
+  resolvePostActionDiff,
+  sampleActionBaseline,
+}
+export type { ActionBaselineOptions, ActionVerificationBaseline, ResolvedTargetWindowMeta }
 
 /** Default timeout for native `@trycua/cua-driver` `verify_state` predicate sampling. */
 export const DEFAULT_VERIFY_STATE_TIMEOUT_MS = 250
@@ -55,11 +77,12 @@ const TERMINAL_CONTROL_ERROR_CODES = new Set<ObservationErrorCode>([
 const MAX_GUARD_WINDOWS_PER_SESSION = 16
 const MAX_R2_ELEMENTS_PER_WINDOW = 64
 
-/** Pre-action visual luma and UIA focus baseline sampled before dispatching a control action. */
-export interface ActionVerificationBaseline {
-  readonly luma?: Uint8Array
-  readonly activeWindow?: string
-  readonly focusedElement?: string
+/** Short TTL in milliseconds caching per-window security UIA scan coverage across rapid clicks. */
+export const SECURITY_UI_SCAN_TTL_MS = 4_000
+
+interface SecurityScanCoverageEntry {
+  readonly activeWindowId: string
+  readonly expiresAt: number
 }
 
 /** Normalized step payload enriched with resolved element ID, handle tokens, and delivery mode. */
@@ -72,15 +95,6 @@ export interface ResolvedRawStep {
   readonly zoomId?: string
   readonly deliveryMode?: 'background' | 'foreground'
   readonly elementNode?: UiElementNode
-}
-
-/** Target window metadata resolved from cached UI tree, window list, or persistent guard boxes. */
-export interface ResolvedTargetWindowMeta {
-  readonly processName?: string
-  readonly windowTitle?: string
-  readonly windowId?: string
-  readonly pid?: number
-  readonly exePath?: string
 }
 
 function parseActiveWindowDescriptor(label: string): { readonly processName: string; readonly title: string } | undefined {
@@ -117,10 +131,11 @@ export function isWindowNotForeground(targetLabel: string, activeWindowAfter: st
 /**
  * Produce a concise actionable diagnostic hint when a control action failed or produced no visible UI change.
  * @param params - Action kind, target, coordinate space, post-action diff, and optional failed batch step.
- * @returns Diagnostic hint string, or `undefined` when action succeeded visibly or verification was unavailable.
+ * @returns Diagnostic hint when the caller needs to verify the outcome before further input.
  */
 export function resolvePostActionDiagnosticHint(params: {
   readonly actionKind: ObservationAction['kind']
+  readonly skydive: boolean
   readonly targetLabel: string
   readonly coordinateSpace: CoordinateSpace
   readonly hasCoordinates: boolean
@@ -128,13 +143,12 @@ export function resolvePostActionDiagnosticHint(params: {
   readonly postActionDiff: PostActionDiff
   readonly failedStep?: BatchFailedStep
 }): string | undefined {
-  if (
-    params.actionKind === 'wait'
-    || params.postActionDiff.changed
-    || (params.postActionDiff.verificationSource === 'none' && params.failedStep === undefined)
-  ) {
-    return undefined
+  if (params.actionKind === 'wait' || params.postActionDiff.changed) return undefined
+  if (params.skydive && !params.failedStep) {
+    const status = params.postActionDiff.verificationSource === 'none' ? '缺少可比较的画面' : '未检测到画面变化'
+    return `${status}，请先核对最新画面，勿重复执行已发送的操作。`
   }
+  if (params.postActionDiff.verificationSource === 'none' && params.failedStep === undefined) return undefined
   if (isWindowNotForeground(params.targetLabel, params.postActionDiff.activeWindowAfter)) {
     return `未检测到视觉或焦点变化：当前前台窗口（${params.postActionDiff.activeWindowAfter ?? ''}）与目标窗口「${params.targetLabel}」不一致（目标窗口可能未前置或被遮挡）；请先点击激活目标窗口，或先采集 avenlo_observe_screen(include_ui_tree=true) 后改用 element_id / invoke_element / set_value。`
   }
@@ -155,183 +169,6 @@ export function resolvePostActionDiagnosticHint(params: {
     return '未检测到视觉或焦点变化：按键或文本可能未落入可编辑焦点控件（受窗口未前置或 IME 漂移影响）；建议先点击目标输入框或改用 set_value 配合 element_id / automation_id 直接写入。'
   }
   return '未检测到视觉或焦点变化：UIA 语义操作已派发但界面未产生显著变化（控件可能已处于目标状态或窗口未重绘）；可调用 avenlo_observe_screen(include_ui_tree=true) 核对最新控件状态。'
-}
-
-async function runBoundedProbe<T>(
-  outerSignal: AbortSignal | undefined,
-  timeoutMs: number,
-  task: (probeSignal: AbortSignal) => Promise<T>,
-): Promise<T | undefined> {
-  if (outerSignal?.aborted) return undefined
-  const timeoutController = new AbortController()
-  const onOuterAbort = (): void => {
-    timeoutController.abort(outerSignal?.reason)
-  }
-  outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
-  const timer = setTimeout(() => {
-    timeoutController.abort(new Error('post-action probe timed out'))
-  }, timeoutMs)
-  timer.unref()
-  try {
-    return await runWithAbortSignal(timeoutController.signal, () => task(timeoutController.signal))
-  } catch {
-    return undefined
-  } finally {
-    clearTimeout(timer)
-    outerSignal?.removeEventListener('abort', onOuterAbort)
-  }
-}
-
-async function probeUiaOrForegroundState(
-  backend: ObservationBackend,
-  targetLabel: string,
-  outerSignal: AbortSignal | undefined,
-): Promise<FocusedElementProbe | undefined> {
-  if (backend.probeFocusedElement !== undefined) {
-    const probed = await runBoundedProbe(
-      outerSignal,
-      DIRTY_RECT_HASH_TIMEOUT_MS,
-      probeSignal => backend.probeFocusedElement?.({ target: targetLabel }, probeSignal) ?? Promise.resolve(null),
-    )
-    if (probed !== undefined && probed !== null) {
-      const activeWindow = probed.activeWindow === undefined ? undefined : sanitizeUiText(probed.activeWindow, 160)
-      const focusedElement = probed.focusedElement === undefined ? undefined : sanitizeUiText(probed.focusedElement, 160)
-      if ((activeWindow !== undefined && activeWindow.length > 0) || (focusedElement !== undefined && focusedElement.length > 0)) {
-        return {
-          ...(activeWindow !== undefined && activeWindow.length > 0 ? { activeWindow } : {}),
-          ...(focusedElement !== undefined && focusedElement.length > 0 ? { focusedElement } : {}),
-        }
-      }
-    }
-  }
-  if (backend.senseForeground !== undefined) {
-    const sample = await runBoundedProbe(
-      outerSignal,
-      DIRTY_RECT_HASH_TIMEOUT_MS,
-      probeSignal => backend.senseForeground?.(probeSignal) ?? Promise.resolve(null),
-    )
-    if (sample !== undefined && sample !== null) {
-      const classified = classifyForegroundSample(sample)
-      if (!classified.paused) {
-        const proc = sanitizeUiText(sample.processName, 80)
-        const title = sanitizeUiText(sample.title, 120)
-        const label = proc.length > 0 && title.length > 0
-          ? `[${proc}] ${title}`
-          : (title.length > 0 ? title : proc)
-        if (label.length > 0) {
-          return { activeWindow: label }
-        }
-      }
-    }
-  }
-  return undefined
-}
-
-/**
- * Sample a bounded `64x36` luma thumbnail and UIA focus baseline prior to dispatching an input action.
- * @param backend - Active observation backend.
- * @param targetLabel - Normalized action target label.
- * @param outerSignal - Combined session/turn cancellation signal.
- * @returns Baseline sample (empty object when backend exposes no lightweight probe).
- */
-export async function sampleActionBaseline(
-  backend: ObservationBackend,
-  targetLabel: string,
-  outerSignal: AbortSignal,
-): Promise<ActionVerificationBaseline> {
-  const canThumb = backend.sampleWatchThumbnail !== undefined
-  const canUia = backend.probeFocusedElement !== undefined || backend.senseForeground !== undefined
-  if (!canThumb && !canUia) return {}
-  const [thumb, uia] = await Promise.all([
-    canThumb
-      ? runBoundedProbe(
-        outerSignal,
-        DIRTY_RECT_HASH_TIMEOUT_MS,
-        probeSignal => backend.sampleWatchThumbnail?.({ target: targetLabel, includeFrame: false }, probeSignal) ?? Promise.resolve(null),
-      )
-      : Promise.resolve(undefined),
-    canUia ? probeUiaOrForegroundState(backend, targetLabel, outerSignal) : Promise.resolve(undefined),
-  ])
-  const luma = thumb !== undefined && thumb !== null && thumb.luma64x36.byteLength > 0 ? thumb.luma64x36 : undefined
-  return {
-    ...(luma === undefined ? {} : { luma }),
-    ...(uia?.activeWindow === undefined ? {} : { activeWindow: uia.activeWindow }),
-    ...(uia?.focusedElement === undefined ? {} : { focusedElement: uia.focusedElement }),
-  }
-}
-
-/**
- * Compare post-action visual luma and UIA focus against `baseline` to measure observable state change.
- * @param backend - Active observation backend.
- * @param targetLabel - Normalized action target label.
- * @param baseline - Pre-action sample captured by {@link sampleActionBaseline}.
- * @param outerSignal - Combined session/turn cancellation signal.
- * @returns Structured {@link PostActionDiff} verification summary.
- */
-export async function resolvePostActionDiff(
-  backend: ObservationBackend,
-  targetLabel: string,
-  baseline: ActionVerificationBaseline,
-  outerSignal: AbortSignal,
-): Promise<PostActionDiff> {
-  try {
-    const canThumb = baseline.luma !== undefined && backend.sampleWatchThumbnail !== undefined
-    const canUia = backend.probeFocusedElement !== undefined || backend.senseForeground !== undefined
-    if ((!canThumb && !canUia) || outerSignal.aborted) {
-      return { changed: false, verificationSource: 'none' }
-    }
-    const [afterThumb, afterUia] = await Promise.all([
-      canThumb
-        ? runBoundedProbe(
-          outerSignal,
-          DIRTY_RECT_HASH_TIMEOUT_MS,
-          probeSignal => backend.sampleWatchThumbnail?.({ target: targetLabel, includeFrame: false }, probeSignal) ?? Promise.resolve(null),
-        )
-        : Promise.resolve(undefined),
-      canUia ? probeUiaOrForegroundState(backend, targetLabel, outerSignal) : Promise.resolve(undefined),
-    ])
-
-    let visualDiffMad: number | undefined
-    if (
-      baseline.luma !== undefined
-      && afterThumb !== undefined
-      && afterThumb !== null
-      && afterThumb.luma64x36.byteLength === baseline.luma.byteLength
-      && afterThumb.luma64x36.byteLength > 0
-    ) {
-      visualDiffMad = Number(computeLumaMadScore(baseline.luma, afterThumb.luma64x36).toFixed(4))
-    }
-
-    const activeWindowAfter = afterUia?.activeWindow
-    const focusedElementAfter = afterUia?.focusedElement
-    const hasMad = visualDiffMad !== undefined
-    const hasUia = activeWindowAfter !== undefined || focusedElementAfter !== undefined
-
-    let verificationSource: PostActionVerificationSource
-    if (hasMad && hasUia) verificationSource = 'mad-and-uia'
-    else if (hasUia) verificationSource = 'uia'
-    else if (hasMad) verificationSource = 'mad'
-    else verificationSource = 'none'
-
-    const madChanged = visualDiffMad !== undefined && visualDiffMad >= POST_ACTION_MAD_CHANGE_THRESHOLD
-    const windowChanged = baseline.activeWindow !== undefined
-      && activeWindowAfter !== undefined
-      && baseline.activeWindow !== activeWindowAfter
-    const focusChanged = baseline.focusedElement !== undefined
-      && focusedElementAfter !== undefined
-      && baseline.focusedElement !== focusedElementAfter
-    const changed = verificationSource === 'none' ? false : (madChanged || windowChanged || focusChanged)
-
-    return {
-      changed,
-      ...(visualDiffMad === undefined ? {} : { visualDiffMad }),
-      ...(activeWindowAfter === undefined ? {} : { activeWindowAfter }),
-      ...(focusedElementAfter === undefined ? {} : { focusedElementAfter }),
-      verificationSource,
-    }
-  } catch {
-    return { changed: false, verificationSource: 'none' }
-  }
 }
 
 /**
@@ -399,215 +236,56 @@ export function matchFreshUiElementNode(
 }
 
 /**
- * Test whether screen point `(x, y)` lies inside `bounds` (inclusive).
- * @param x - Physical screen X coordinate.
- * @param y - Physical screen Y coordinate.
- * @param bounds - Element bounding rectangle.
- * @returns `true` when `(x, y)` falls inside `bounds`.
- */
-function isPointInsideBounds(
-  x: number,
-  y: number,
-  bounds: UiElementNode['bounds'],
-): boolean {
-  return x >= bounds.x && x <= bounds.x + bounds.w && y >= bounds.y && y <= bounds.y + bounds.h
-}
-
-/**
- * Check whether `el` carries an `R2` high-risk semantic label or `automationId` worth preserving across refreshes.
- * @param el - Candidate UI element node.
- * @returns `true` when `el` classifies as tier `R2`.
- */
-function isR2SemanticElement(el: UiElementNode): boolean {
-  if (el.bounds.w <= 0 || el.bounds.h <= 0) return false
-  const name = el.name.trim()
-  const autoId = el.automationId?.trim() ?? ''
-  if (name.length === 0 && autoId.length === 0) return false
-  return classifyObservationRisk({
-    tier: 'control',
-    ...(name.length > 0 ? { elementName: name } : {}),
-    ...(autoId.length > 0 ? { automationId: autoId } : {}),
-  }).rule.tier === 'R2'
-}
-
-/**
- * Build a stable deduplication key for persisted `R2` semantic guard entries.
- * @param el - R2 semantic UI element node.
- * @returns Composite deduplication key covering role, name, automationId, and bounds.
- */
-function r2ElementDedupKey(el: UiElementNode): string {
-  return `${el.role}\0${el.name}\0${el.automationId ?? ''}\0${String(el.bounds.x)},${String(el.bounds.y)},${String(el.bounds.w)},${String(el.bounds.h)}`
-}
-
-/**
- * Determine whether a cached UI tree or guard entry matches a target key/label across process, PID, title, and monitor selectors.
- * @param cached - Cached UI tree or persistent guard entry.
- * @param targetKey - Normalized target key.
- * @param targetLabel - Optional target label.
- * @returns `true` when `cached` belongs to the requested target.
- */
-function doesCachedEntryMatchTarget(
-  cached: CachedUiTreeEntry,
-  targetKey: string,
-  targetLabel?: string,
-): boolean {
-  if (cached.targetKey === targetKey) return true
-  const rawCandidate = targetLabel?.trim() || (
-    targetKey.startsWith('window:') ? targetKey.slice('window:'.length) : targetKey
-  )
-  const collapsed = collapseTargetWhitespace(rawCandidate)
-  if (collapsed.length === 0) return false
-  if (parseScreenScope(collapsed) !== undefined) return false
-
-  const handle = cached.windowHandle
-  const identity = cached.windowIdentity
-  if (handle !== undefined) {
-    const syntheticWindow = {
-      id: handle.pid,
-      title: handle.lastTitle,
-      processName: handle.processName,
-      exePath: handle.exePath,
-      windowId: handle.windowId,
-      ...(handle.displayId === undefined ? {} : { displayId: handle.displayId }),
-      isForeground: handle.isForeground,
-    }
-    if (filterTargetWindows([syntheticWindow], collapsed).length > 0) {
-      return true
-    }
-  }
-
-  const selector = parseWindowTargetSelector(collapsed)
-  const cachedRawProc = handle?.processName
-    || identity?.processName
-    || cached.targetLabel.replace(/^process:/iu, '')
-  const cachedProcKey = cachedRawProc.length > 0 ? normalizeProcessKey(cachedRawProc) : ''
-  const cachedPid = handle?.pid ?? identity?.pid
-  const cachedTitle = (handle?.lastTitle ?? identity?.title ?? '').toLowerCase()
-
-  switch (selector.kind) {
-    case 'pid':
-      return cachedPid !== undefined && cachedPid > 0 && cachedPid === selector.pid
-    case 'process': {
-      const needleKey = normalizeProcessKey(selector.processName)
-      if (
-        cachedProcKey.length > 0
-        && (cachedProcKey === needleKey || cachedProcKey.includes(needleKey) || needleKey.includes(cachedProcKey))
-      ) {
-        return true
-      }
-      return handle !== undefined && matchesStableExePath(handle.exePath, selector.processName)
-    }
-    case 'title':
-      return cachedTitle.length > 0 && cachedTitle.includes(selector.title.toLowerCase())
-    case 'monitor':
-      return cached.targetKey === selector.key
-        || handle?.displayId === String(selector.monitorNumber)
-        || handle?.displayId === `screen:${String(selector.monitorNumber)}`
-    case 'fallback': {
-      const needleKey = normalizeProcessKey(selector.query)
-      if (cachedProcKey.length > 0 && (cachedProcKey === needleKey || cachedProcKey.includes(needleKey))) {
-        return true
-      }
-      if (handle !== undefined && matchesStableExePath(handle.exePath, selector.query)) {
-        return true
-      }
-      if (cachedTitle.length > 0 && cachedTitle.includes(selector.query.toLowerCase())) {
-        return true
-      }
-      return cached.targetLabel.toLowerCase() === collapsed.toLowerCase()
-    }
-  }
-}
-
-/**
- * Resolve all candidate physical screen coordinates corresponding to a raw action's `(x, y)` for guard hit-testing.
- * @param captureStore - Session capture cache store.
- * @param sessionId - Root session identity.
- * @param raw - Raw action parameters.
- * @param cached - Cached UI tree or guard entry providing fallback screenshot geometry.
- * @param targetKey - Normalized target key.
- * @returns Candidate physical screen coordinates to test against guarded element bounding boxes.
- */
-function resolvePasswordGuardScreenPoints(
-  captureStore: ObservationCaptureStore,
-  sessionId: SessionId,
-  raw: RawActionInput,
-  cached: CachedUiTreeEntry,
-  targetKey: string,
-): readonly { readonly x: number; readonly y: number }[] {
-  if (typeof raw.x !== 'number' || !Number.isFinite(raw.x) || typeof raw.y !== 'number' || !Number.isFinite(raw.y)) {
-    return []
-  }
-  const points: Array<{ readonly x: number; readonly y: number }> = []
-  const rawSpace = (raw.coordinate_space ?? raw.coordinateSpace)?.trim().toLowerCase()
-  const fromZoom = raw.from_zoom === true || raw.fromZoom === true
-  const zoomId = (raw.zoom_id ?? raw.zoomId)?.trim()
-  const hasZoom = fromZoom || (zoomId !== undefined && zoomId.length > 0)
-
-  const zoomGeometries: CaptureGeometry[] = []
-  if (zoomId !== undefined && zoomId.length > 0) {
-    const byId = captureStore.getZoomGeometryById(sessionId, zoomId)
-    if (byId !== undefined) zoomGeometries.push(byId)
-  }
-  const zoomForCached = captureStore.getZoomGeometry(sessionId, cached.targetKey)
-  if (zoomForCached !== undefined) zoomGeometries.push(zoomForCached)
-  if (targetKey !== cached.targetKey) {
-    const zoomForTarget = captureStore.getZoomGeometry(sessionId, targetKey)
-    if (zoomForTarget !== undefined) zoomGeometries.push(zoomForTarget)
-  }
-
-  const screenshotGeometries: CaptureGeometry[] = []
-  const geomForCached = captureStore.getGeometry(sessionId, cached.targetKey)
-  if (geomForCached !== undefined) screenshotGeometries.push(geomForCached)
-  if (targetKey !== cached.targetKey) {
-    const geomForTarget = captureStore.getGeometry(sessionId, targetKey)
-    if (geomForTarget !== undefined) screenshotGeometries.push(geomForTarget)
-  }
-  if (cached.lastScreenshotGeometry !== undefined) {
-    screenshotGeometries.push(cached.lastScreenshotGeometry)
-  }
-
-  if (hasZoom) {
-    const candidates = zoomGeometries.length > 0 ? zoomGeometries : screenshotGeometries
-    for (const geometry of candidates) {
-      points.push(mapImageCoordsToScreen(raw.x, raw.y, geometry))
-    }
-    if (rawSpace !== 'image' && zoomGeometries.length === 0) {
-      points.push({ x: raw.x, y: raw.y }, { x: Math.round(raw.x), y: Math.round(raw.y) })
-    }
-  } else if (rawSpace === 'image') {
-    for (const geometry of screenshotGeometries) {
-      points.push(mapImageCoordsToScreen(raw.x, raw.y, geometry))
-    }
-  } else {
-    points.push({ x: raw.x, y: raw.y }, { x: Math.round(raw.x), y: Math.round(raw.y) })
-  }
-
-  return points
-}
-
-function extractWindowMetaFromCachedEntry(entry: CachedUiTreeEntry): ResolvedTargetWindowMeta {
-  const processName = entry.windowHandle?.processName || entry.windowIdentity?.processName
-  const windowTitle = entry.windowHandle?.lastTitle || entry.windowIdentity?.title
-  const pid = entry.windowHandle?.pid ?? entry.windowIdentity?.pid
-  return {
-    ...(processName !== undefined && processName.length > 0 ? { processName } : {}),
-    ...(windowTitle !== undefined && windowTitle.length > 0 ? { windowTitle } : {}),
-    ...(entry.windowHandle?.windowId !== undefined ? { windowId: entry.windowHandle.windowId } : {}),
-    ...(pid !== undefined && pid > 0 ? { pid } : {}),
-    ...(entry.windowHandle?.exePath !== undefined && entry.windowHandle.exePath.length > 0
-      ? { exePath: entry.windowHandle.exePath }
-      : {}),
-  }
-}
-
-/**
  * Persistent session guard store retaining password-field bounds and `R2` semantic elements
  * across `ui_query` misses, window switches, and control revocation.
  */
 export class ObservationGuardStore {
   private readonly passwordGuardsBySession = new Map<SessionId, readonly CachedUiTreeEntry[]>()
   private readonly r2SemanticGuardsBySession = new Map<SessionId, readonly CachedUiTreeEntry[]>()
+  private readonly securityScanCoveredBySession = new Map<SessionId, Map<string, SecurityScanCoverageEntry>>()
+  private readonly securityScanEpochBySession = new Map<SessionId, number>()
+  private readonly pendingBgUiScans = new Map<string, PendingBackgroundUiScan>()
+  private readonly observedWithoutUiTreeBySession = new Map<SessionId, Set<string>>()
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  private bumpSecurityScanEpoch(sessionId: SessionId): void {
+    this.securityScanEpochBySession.set(sessionId, (this.securityScanEpochBySession.get(sessionId) ?? 0) + 1)
+  }
+
+  /** Monotonic invalidation epoch used to discard stale background UIA security scans after clicks or resets. */
+  securityScanEpoch(sessionId: SessionId): number {
+    return this.securityScanEpochBySession.get(sessionId) ?? 0
+  }
+
+  /** Monotonic security generation matching {@link securityScanEpoch} for capability validation. */
+  securityGeneration(sessionId: SessionId): number {
+    return this.securityScanEpoch(sessionId)
+  }
+
+  getPendingBgUiScan(key: string): PendingBackgroundUiScan | undefined {
+    return this.pendingBgUiScans.get(key)
+  }
+
+  setPendingBgUiScan(key: string, scan: PendingBackgroundUiScan): void {
+    this.pendingBgUiScans.set(key, scan)
+  }
+
+  deletePendingBgUiScan(key: string, controller?: AbortController): void {
+    const existing = this.pendingBgUiScans.get(key)
+    if (existing === undefined) return
+    if (controller !== undefined && existing.controller !== controller) return
+    this.pendingBgUiScans.delete(key)
+  }
+
+  cancelPendingBgUiScans(sessionId?: SessionId): void {
+    const prefix = sessionId === undefined ? undefined : `${sessionId}\0`
+    for (const [key, entry] of this.pendingBgUiScans.entries()) {
+      if (prefix !== undefined && !key.startsWith(prefix)) continue
+      entry.controller.abort(new Error('background UIA security scan superseded'))
+      this.pendingBgUiScans.delete(key)
+    }
+  }
 
   /**
    * Clear persistent password-field guard boxes for one root session.
@@ -615,11 +293,19 @@ export class ObservationGuardStore {
    */
   clearSessionPasswordGuards(sessionId: SessionId): void {
     this.passwordGuardsBySession.delete(sessionId)
+    this.securityScanCoveredBySession.delete(sessionId)
+    this.bumpSecurityScanEpoch(sessionId)
+    this.cancelPendingBgUiScans(sessionId)
+    this.observedWithoutUiTreeBySession.delete(sessionId)
   }
 
   /** Clear persistent password-field guard boxes across all sessions. */
   clearAllPasswordGuards(): void {
     this.passwordGuardsBySession.clear()
+    this.securityScanCoveredBySession.clear()
+    for (const sid of this.securityScanEpochBySession.keys()) this.bumpSecurityScanEpoch(sid)
+    this.cancelPendingBgUiScans()
+    this.observedWithoutUiTreeBySession.clear()
   }
 
   /**
@@ -628,11 +314,197 @@ export class ObservationGuardStore {
    */
   clearSessionR2SemanticGuards(sessionId: SessionId): void {
     this.r2SemanticGuardsBySession.delete(sessionId)
+    this.securityScanCoveredBySession.delete(sessionId)
+    this.bumpSecurityScanEpoch(sessionId)
+    this.cancelPendingBgUiScans(sessionId)
+    this.observedWithoutUiTreeBySession.delete(sessionId)
   }
 
   /** Clear persistent `R2` semantic guard boxes across all sessions. */
   clearAllR2SemanticGuards(): void {
     this.r2SemanticGuardsBySession.clear()
+    this.securityScanCoveredBySession.clear()
+    for (const sid of this.securityScanEpochBySession.keys()) this.bumpSecurityScanEpoch(sid)
+    this.cancelPendingBgUiScans()
+    this.observedWithoutUiTreeBySession.clear()
+  }
+
+  /**
+   * Record whether `targetKey` was observed with or without a sanitized UIA snapshot for the current frame.
+   * @param sessionId - Root session identity.
+   * @param targetKey - Normalized target key.
+   * @param hasUiTree - Whether a sanitized full UIA tree was inspected.
+   */
+  markObservedWithoutUiTree(
+    sessionId: SessionId,
+    targetKey: string,
+    hasUiTree: boolean,
+    options?: { readonly preserveCoverage?: boolean },
+  ): void {
+    if (hasUiTree) {
+      this.markSecurityUiScanned(sessionId, targetKey)
+      return
+    }
+    if (options?.preserveCoverage !== true) {
+      this.invalidateSecurityUiScan(sessionId, targetKey)
+    }
+    const set = this.observedWithoutUiTreeBySession.get(sessionId) ?? new Set<string>()
+    set.add(targetKey)
+    this.observedWithoutUiTreeBySession.set(sessionId, set)
+  }
+
+  /**
+   * Mark `(sessionId, targetKey, activeWindowId)` as having fresh UIA security guard extraction for {@link SECURITY_UI_SCAN_TTL_MS}.
+   * @param sessionId - Root session identity.
+   * @param targetKey - Normalized target key.
+   * @param activeWindowId - Active window identity key at scan time.
+   */
+  markSecurityUiScanned(sessionId: SessionId, targetKey: string, activeWindowId = 'unknown'): void {
+    const covered = this.securityScanCoveredBySession.get(sessionId) ?? new Map<string, SecurityScanCoverageEntry>()
+    covered.set(targetKey, {
+      activeWindowId,
+      expiresAt: this.now() + SECURITY_UI_SCAN_TTL_MS,
+    })
+    this.securityScanCoveredBySession.set(sessionId, covered)
+  }
+
+  /**
+   * Invalidate cached security UIA freshness for `(sessionId, targetKey)` on explicit capture, window switch, or revocation.
+   * @param sessionId - Root session identity.
+   * @param targetKey - Normalized target key.
+   */
+  invalidateSecurityUiScan(sessionId: SessionId, targetKey: string): void {
+    this.bumpSecurityScanEpoch(sessionId)
+    const covered = this.securityScanCoveredBySession.get(sessionId)
+    if (covered === undefined) return
+    covered.delete(targetKey)
+    if (covered.size === 0) {
+      this.securityScanCoveredBySession.delete(sessionId)
+    }
+  }
+
+  /** Invalidate cached security UIA freshness across all targets for `sessionId` (e.g. after pointer clicks). */
+  invalidateAllSecurityUiScans(sessionId: SessionId): void {
+    this.bumpSecurityScanEpoch(sessionId)
+    this.securityScanCoveredBySession.delete(sessionId)
+  }
+
+  /**
+   * Return whether `(sessionId, targetKey, activeWindowId)` holds unexpired UIA security scan coverage.
+   * Automatically invalidates on TTL expiry or active window identity change.
+   * @param _captureStore - Session capture store.
+   * @param sessionId - Root session identity.
+   * @param targetKey - Normalized target key.
+   * @param activeWindowId - Current active window identity key.
+   * @returns `true` when current window still has fresh UIA security coverage.
+   */
+  hasSecurityUiCoverage(
+    _captureStore: ObservationCaptureStore,
+    sessionId: SessionId,
+    targetKey: string,
+    activeWindowId = 'unknown',
+  ): boolean {
+    const covered = this.securityScanCoveredBySession.get(sessionId)
+    const entry = covered?.get(targetKey)
+    if (entry === undefined) return false
+    if (this.now() >= entry.expiresAt || entry.activeWindowId !== activeWindowId) {
+      covered?.delete(targetKey)
+      if (covered !== undefined && covered.size === 0) {
+        this.securityScanCoveredBySession.delete(sessionId)
+      }
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Return whether `targetKey` was explicitly observed with `include_ui_tree=false` or via fused screenshot.
+   * @param sessionId - Root session identity.
+   * @param targetKey - Normalized target key.
+   * @returns `true` when a visual-only observation occurred in this session for `targetKey`.
+   */
+  wasObservedWithoutUiTree(sessionId: SessionId, targetKey: string): boolean {
+    return this.observedWithoutUiTreeBySession.get(sessionId)?.has(targetKey) === true
+  }
+
+  /**
+   * Remove stale password-field guard boxes for a window when a full UIA security scan finds zero password inputs.
+   * @param sessionId - Root session identity.
+   * @param targetKey - Normalized target key.
+   * @param targetLabel - Target label.
+   * @param uiTreeMeta - Optional UIA metadata for window matching.
+   * @param fallbackWindow - Optional window list entry.
+   */
+  clearPasswordGuardsForWindow(
+    sessionId: SessionId,
+    targetKey: string,
+    targetLabel: string,
+    uiTreeMeta?: Pick<UiTreeSnapshot, 'pid' | 'processName' | 'windowTitle' | 'windowId' | 'snapshotId'>,
+    fallbackWindow?: CachedFallbackWindowMeta,
+  ): void {
+    const current = this.passwordGuardsBySession.get(sessionId)
+    if (current === undefined || current.length === 0) return
+    const { windowHandle } = buildCachedWindowIdentity(uiTreeMeta, fallbackWindow)
+    const next = current.filter((item) => {
+      if (windowHandle !== undefined && item.windowHandle !== undefined) {
+        return item.windowHandle.windowId !== windowHandle.windowId || item.windowHandle.pid !== windowHandle.pid
+      }
+      return item.targetKey !== targetKey && !doesCachedEntryMatchTarget(item, targetKey, targetLabel)
+    })
+    if (next.length === 0) {
+      this.passwordGuardsBySession.delete(sessionId)
+    } else if (next.length !== current.length) {
+      this.passwordGuardsBySession.set(sessionId, next)
+    }
+  }
+
+  /**
+   * Synchronously verify in memory that a fast-path action does not land on a cached password box
+   * or R2 high-risk semantic element (zero I/O, zero async wait).
+   */
+  checkFastActionGuards(
+    captureStore: ObservationCaptureStore,
+    sessionId: SessionId,
+    targetLabel: string,
+    action: import('./types.ts').ObservationAtomicAction,
+  ): 'ok' | 'password_blocked' | 'r2_requires_transactional' {
+    const targetKey = normalizeObservationTarget(targetLabel).key
+    const pointerPoints: Array<{ readonly x: number; readonly y: number }> = []
+    if ('x' in action && typeof action.x === 'number' && typeof action.y === 'number') {
+      pointerPoints.push({ x: action.x, y: action.y })
+    }
+    if ('toX' in action && typeof action.toX === 'number' && typeof action.toY === 'number') {
+      pointerPoints.push({ x: action.toX, y: action.toY })
+    }
+    if (pointerPoints.length > 0) {
+      const passwordNodes = this.getSessionPasswordNodes(captureStore, sessionId)
+      for (const pt of pointerPoints) {
+        for (const node of passwordNodes) {
+          if (isPointInsideBounds(pt.x, pt.y, node.bounds)) return 'password_blocked'
+        }
+      }
+      const r2Entries = this.r2SemanticGuardsBySession.get(sessionId) ?? []
+      for (const entry of r2Entries) {
+        if (!doesCachedEntryMatchTarget(entry, targetKey, targetLabel) && parseScreenScope(targetLabel) === undefined) continue
+        for (const el of entry.elementsById.values()) {
+          for (const pt of pointerPoints) {
+            if (isPointInsideBounds(pt.x, pt.y, el.bounds)) return 'r2_requires_transactional'
+          }
+        }
+      }
+    }
+    if (action.kind === 'type_text' || action.kind === 'press_key' || action.kind === 'hotkey') {
+      if (this.hasFocusedPasswordGuard(captureStore, sessionId)) return 'password_blocked'
+    }
+    return 'ok'
+  }
+
+  /** Return `true` when any cached UIA or persistent password guard marks an active focused password control. */
+  hasFocusedPasswordGuard(captureStore: ObservationCaptureStore, sessionId: SessionId): boolean {
+    for (const el of this.getSessionPasswordNodes(captureStore, sessionId)) {
+      if (el.isPassword === true && el.isFocused === true) return true
+    }
+    return false
   }
 
   /**
@@ -658,35 +530,53 @@ export class ObservationGuardStore {
     return out
   }
 
+  private appendBoundedGuardEntry(
+    map: Map<SessionId, readonly CachedUiTreeEntry[]>,
+    sessionId: SessionId,
+    guardEntry: CachedUiTreeEntry,
+    matchesReplacedWindow: (item: CachedUiTreeEntry) => boolean,
+  ): void {
+    const next = (map.get(sessionId) ?? []).filter(item => !matchesReplacedWindow(item))
+    next.push(guardEntry)
+    if (next.length > MAX_GUARD_WINDOWS_PER_SESSION) {
+      next.splice(0, next.length - MAX_GUARD_WINDOWS_PER_SESSION)
+    }
+    map.set(sessionId, next)
+  }
+
   /**
    * Persist any `isPassword === true` nodes from `entry` so password guards survive `uiTree` eviction.
    * @param sessionId - Root session identity.
    * @param entry - Newly captured {@link CachedUiTreeEntry}.
    */
-  recordSessionPasswordGuards(sessionId: SessionId, entry: CachedUiTreeEntry): void {
+  recordSessionPasswordGuards(sessionId: SessionId, entry: CachedUiTreeEntry, replaceForWindow = false): void {
+    const sameWindow = (item: CachedUiTreeEntry): boolean => {
+      if (entry.windowHandle && item.windowHandle) {
+        return item.windowHandle.windowId === entry.windowHandle.windowId && item.windowHandle.pid === entry.windowHandle.pid
+      }
+      return item.targetKey === entry.targetKey
+    }
+    // IDs such as e1 are local to one snapshot. A partial query may reuse an old ID for a different box.
     const passwordElements = new Map<string, UiElementNode>()
-    for (const [id, el] of entry.elementsById.entries()) {
-      if (el.isPassword === true) {
-        passwordElements.set(id, el)
+    const add = (el: UiElementNode) => {
+      if (!el.isPassword || passwordElements.size >= MAX_CUA_ELEMENTS) return
+      const key = r2ElementDedupKey(el)
+      if (!passwordElements.has(key)) passwordElements.set(key, el)
+    }
+    for (const el of entry.elementsById.values()) add(el)
+    const previous = this.passwordGuardsBySession.get(sessionId)
+    if (!passwordElements.size) {
+      if (replaceForWindow && previous) {
+        const retained = previous.filter(item => !sameWindow(item))
+        if (retained.length) this.passwordGuardsBySession.set(sessionId, retained)
+        else this.passwordGuardsBySession.delete(sessionId)
       }
+      return
     }
-    if (passwordElements.size === 0) return
-    const guardEntry: CachedUiTreeEntry = {
-      ...entry,
-      elementsById: passwordElements,
+    if (!replaceForWindow) {
+      for (const el of previous?.find(sameWindow)?.elementsById.values() ?? []) add(el)
     }
-    const existing = this.passwordGuardsBySession.get(sessionId) ?? []
-    const next = existing.filter((item) => {
-      if (guardEntry.windowHandle !== undefined && item.windowHandle !== undefined) {
-        return item.windowHandle.windowId !== guardEntry.windowHandle.windowId
-      }
-      return item.targetKey !== guardEntry.targetKey
-    })
-    next.push(guardEntry)
-    if (next.length > MAX_GUARD_WINDOWS_PER_SESSION) {
-      next.splice(0, next.length - MAX_GUARD_WINDOWS_PER_SESSION)
-    }
-    this.passwordGuardsBySession.set(sessionId, next)
+    this.appendBoundedGuardEntry(this.passwordGuardsBySession, sessionId, { ...entry, elementsById: passwordElements }, sameWindow)
   }
 
   /**
@@ -720,7 +610,7 @@ export class ObservationGuardStore {
 
     const matchesSameWindow = (item: CachedUiTreeEntry): boolean => {
       if (windowHandle !== undefined && item.windowHandle !== undefined) {
-        return item.windowHandle.windowId === windowHandle.windowId
+        return item.windowHandle.windowId === windowHandle.windowId && item.windowHandle.pid === windowHandle.pid
       }
       if (
         windowIdentity !== undefined
@@ -761,19 +651,16 @@ export class ObservationGuardStore {
     const guardEntry: CachedUiTreeEntry = {
       targetKey,
       targetLabel,
-      ...(windowHandle === undefined ? {} : { windowHandle }),
-      ...(uiTreeMeta?.snapshotId === undefined ? {} : { snapshotId: uiTreeMeta.snapshotId }),
-      ...(windowIdentity === undefined ? {} : { windowIdentity }),
       elementsById: mergedElements,
-      ...(lastScreenshotGeometry === undefined ? {} : { lastScreenshotGeometry }),
+      ...pickDefined({
+        windowHandle,
+        snapshotId: uiTreeMeta?.snapshotId,
+        windowIdentity,
+        lastScreenshotGeometry,
+      }),
     }
 
-    const next = existing.filter(item => !matchesSameWindow(item))
-    next.push(guardEntry)
-    if (next.length > MAX_GUARD_WINDOWS_PER_SESSION) {
-      next.splice(0, next.length - MAX_GUARD_WINDOWS_PER_SESSION)
-    }
-    this.r2SemanticGuardsBySession.set(sessionId, next)
+    this.appendBoundedGuardEntry(this.r2SemanticGuardsBySession, sessionId, guardEntry, matchesSameWindow)
   }
 
   /**
@@ -787,8 +674,9 @@ export class ObservationGuardStore {
     readonly targetKey: string
     readonly resolvedElementNode?: UiElementNode
     readonly targetLabel?: string
+    readonly focusedProbe?: FocusedElementProbe | null | undefined
   }): void {
-    const { captureStore, sessionId, raw, targetKey, resolvedElementNode, targetLabel } = options
+    const { captureStore, sessionId, raw, targetKey, resolvedElementNode, targetLabel, focusedProbe } = options
     const actionKind = raw.action.trim()
     if (!PASSWORD_GUARDED_ACTIONS.has(actionKind)) return
 
@@ -796,6 +684,14 @@ export class ObservationGuardStore {
       throw new ObservationError(
         'CONTROL_DENIED',
         `observation: 目标控件为密码输入框（isPassword=true），禁止执行 ${actionKind} 操作`,
+      )
+    }
+
+    const focusProtected = isFocusPasswordProtectedAction(actionKind)
+    if (focusProtected && isFocusedPasswordProbe(focusedProbe)) {
+      throw new ObservationError(
+        'CONTROL_DENIED',
+        `observation: 当前焦点位于密码输入框（isPassword=true），禁止执行 ${actionKind} 操作`,
       )
     }
 
@@ -826,6 +722,9 @@ export class ObservationGuardStore {
     const name = raw.name?.trim()
     const ctrlType = (raw.controlType ?? raw.control_type)?.trim().toLowerCase()
     const hasSelector = (autoId !== undefined && autoId.length > 0) || (name !== undefined && name.length > 0)
+    const activeWindows = captureStore.getLastWindows(sessionId)
+    const activeFgWindow = activeWindows.find(w => w.isForeground === true)
+      ?? (isScreenTarget ? activeWindows[0] : undefined)
 
     for (const cached of candidates) {
       const targetMatches = doesCachedEntryMatchTarget(cached, targetKey, targetLabel)
@@ -839,6 +738,20 @@ export class ObservationGuardStore {
               throw new ObservationError(
                 'CONTROL_DENIED',
                 `observation: 目标坐标落入密码输入框（isPassword=true）区域，禁止执行 ${actionKind} 操作`,
+              )
+            }
+          }
+        }
+        const sameActiveWindow =
+          activeFgWindow?.windowId === undefined
+          || cached.windowHandle?.windowId === undefined
+          || activeFgWindow.windowId === cached.windowHandle.windowId
+        if (focusProtected && sameActiveWindow && actionKind !== 'set_value' && actionKind !== 'invoke_element') {
+          for (const node of cached.elementsById.values()) {
+            if (node.isPassword === true && node.isFocused === true) {
+              throw new ObservationError(
+                'CONTROL_DENIED',
+                `observation: 焦点控件为密码输入框（isPassword=true），禁止执行 ${actionKind} 操作`,
               )
             }
           }
@@ -906,17 +819,13 @@ export class ObservationGuardStore {
       }
     }
     if (matchedWindow !== undefined) {
-      return {
-        ...(matchedWindow.processName.length > 0 ? { processName: matchedWindow.processName } : {}),
-        ...(matchedWindow.title.length > 0 ? { windowTitle: matchedWindow.title } : {}),
-        ...(matchedWindow.windowId !== undefined && matchedWindow.windowId.length > 0
-          ? { windowId: matchedWindow.windowId }
-          : {}),
-        ...(matchedWindow.id > 0 ? { pid: matchedWindow.id } : {}),
-        ...(matchedWindow.exePath !== undefined && matchedWindow.exePath.length > 0
-          ? { exePath: matchedWindow.exePath }
-          : {}),
-      }
+      return pickDefined({
+        processName: nonEmptyGuardText(matchedWindow.processName),
+        windowTitle: nonEmptyGuardText(matchedWindow.title),
+        windowId: nonEmptyGuardText(matchedWindow.windowId),
+        pid: matchedWindow.id > 0 ? matchedWindow.id : undefined,
+        exePath: nonEmptyGuardText(matchedWindow.exePath),
+      })
     }
 
     if (isScreenTarget && cached !== undefined) {
@@ -962,9 +871,19 @@ export class ObservationGuardStore {
 
     const r2Hits: UiElementNode[] = []
     const normalHits: UiElementNode[] = []
+    const activationKey = isActivationKeyAction(stepItem.raw)
     for (const entry of candidateEntries) {
       const candidatePoints = resolvePasswordGuardScreenPoints(captureStore, sessionId, stepItem.raw, entry, targetKey)
-      if (candidatePoints.length === 0) continue
+      if (candidatePoints.length === 0) {
+        if (activationKey) {
+          for (const node of entry.elementsById.values()) {
+            if (node.isFocused === true && isR2SemanticElement(node)) {
+              r2Hits.push(node)
+            }
+          }
+        }
+        continue
+      }
       for (const node of entry.elementsById.values()) {
         if (node.bounds.w <= 0 || node.bounds.h <= 0) continue
         if (candidatePoints.some(pt => isPointInsideBounds(pt.x, pt.y, node.bounds))) {
@@ -1006,7 +925,9 @@ export class ObservationGuardStore {
       const isStepScreenTarget = stepTargetKey === 'screen' || parseScreenScope(stepTarget) !== undefined
       const hitNode = this.findHitElementForStep({ captureStore, sessionId, cached, targetLabel: stepTarget, stepItem })
       const windowMeta = this.resolveWindowMetaForTarget({ captureStore, states, sessionId, targetLabel: stepTarget, cached })
-      const stepOcrText = cached !== undefined
+      const hasExplicitCoords = typeof stepItem.raw.x === 'number' && typeof stepItem.raw.y === 'number'
+      const stepOcrText = !hasExplicitCoords
+        && cached !== undefined
         && (isStepScreenTarget || doesCachedEntryMatchTarget(cached, stepTargetKey, stepTarget))
         ? cached.lastOcrText
         : undefined
@@ -1016,12 +937,14 @@ export class ObservationGuardStore {
         tier: 'control',
         rawTarget: stepTarget,
         actionKind: stepItem.raw.action,
-        ...(stepName === undefined ? {} : { elementName: stepName }),
-        ...(stepAutoId === undefined ? {} : { automationId: stepAutoId }),
-        ...(stepOcrText === undefined ? {} : { ocrText: stepOcrText }),
-        ...(windowMeta.windowTitle === undefined ? {} : { windowTitle: windowMeta.windowTitle }),
-        ...(windowMeta.processName === undefined ? {} : { processName: windowMeta.processName }),
-        ...(stepItem.raw.keys === undefined ? {} : { keys: stepItem.raw.keys }),
+        ...pickDefined({
+          elementName: stepName,
+          automationId: stepAutoId,
+          ocrText: stepOcrText,
+          windowTitle: windowMeta.windowTitle,
+          processName: windowMeta.processName,
+          keys: stepItem.raw.keys,
+        }),
       })
       return { stepItem, hitNode, stepName, stepAutoId, windowMeta, stepOcrText, risk }
     })
@@ -1052,29 +975,27 @@ export class ObservationGuardStore {
     return {
       riskInput: {
         actionKind: r2Step?.stepItem.raw.action ?? raw.action,
-        ...(r2Step !== undefined ? { skillStepRiskTier: 'R2' as const } : {}),
-        ...(aggregatedNames.length > 0 || rawName !== undefined
-          ? { elementName: aggregatedNames.length > 0 ? aggregatedNames : (rawName ?? '') }
-          : {}),
-        ...(aggregatedAutoIds.length > 0 || rawAutoId !== undefined
-          ? { automationId: aggregatedAutoIds.length > 0 ? aggregatedAutoIds : (rawAutoId ?? '') }
-          : {}),
-        ...(topOcrText === undefined ? {} : { ocrText: topOcrText }),
-        ...(topWindowMeta.windowTitle === undefined ? {} : { windowTitle: topWindowMeta.windowTitle }),
-        ...(topWindowMeta.processName === undefined ? {} : { processName: topWindowMeta.processName }),
-        ...(rawKeys === undefined ? {} : { keys: rawKeys }),
+        ...pickDefined({
+          skillStepRiskTier: r2Step === undefined ? undefined : ('R2' as const),
+          elementName: aggregatedNames.length > 0 ? aggregatedNames : rawName,
+          automationId: aggregatedAutoIds.length > 0 ? aggregatedAutoIds : rawAutoId,
+          ocrText: topOcrText,
+          windowTitle: topWindowMeta.windowTitle,
+          processName: topWindowMeta.processName,
+          keys: rawKeys,
+        }),
       },
       actionSummary: `${raw.action}${rawName ? `「${rawName}」` : ''}`,
-      ...(topWindowMeta.windowId === undefined ? {} : { windowId: topWindowMeta.windowId }),
-      ...(topWindowMeta.pid === undefined ? {} : { pid: topWindowMeta.pid }),
-      ...(topWindowMeta.exePath === undefined ? {} : { exePath: topWindowMeta.exePath }),
-      ...(rawName === undefined ? {} : { controlName: rawName }),
-      ...(elementNode?.bounds === undefined ? {} : { bounds: elementNode.bounds }),
-      ...(topOcrText !== undefined
-        ? { ocrOrUiaSnippet: topOcrText }
-        : (rawName !== undefined ? { ocrOrUiaSnippet: rawName } : {})),
-      ...(screenshotPng === undefined ? {} : { screenshotPng }),
-      ...(screenshotGeometry === undefined ? {} : { screenshotGeometry }),
+      ...pickDefined({
+        windowId: topWindowMeta.windowId,
+        pid: topWindowMeta.pid,
+        exePath: topWindowMeta.exePath,
+        controlName: rawName,
+        bounds: elementNode?.bounds,
+        ocrOrUiaSnippet: topOcrText ?? rawName,
+        screenshotPng,
+        screenshotGeometry,
+      }),
     }
   }
 }

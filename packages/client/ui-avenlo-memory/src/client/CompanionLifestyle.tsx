@@ -163,8 +163,10 @@ export function CompanionLifestyle({
           const frame = await ambientOverview(controller.signal)
           if (!controller.signal.aborted) setAmbient(frame)
         }
-      } catch {
-        // Optional ambient strip degrades silently when unavailable.
+      } catch (error: unknown) {
+        if (!controller.signal.aborted) {
+          console.debug('[avenlo-memory] ambient overview unavailable:', error instanceof Error ? error.message : String(error))
+        }
       }
     })()
     return () => { controller.abort() }

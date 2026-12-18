@@ -74,7 +74,15 @@ it('routes explicit pet IDs through real scoped tools and rejects omitted IDs fo
   const added = await store.addPet(legacy, '第二只', 0, signal())
   expect(parsed(await call('avenlo_pet_get', { pet_id: 'avenlo-pet' }))).toMatchObject({ petId: 'avenlo-pet', profile: { name: '大肥鱼' } })
   expect(parsed(await call('avenlo_pet_get', { pet_id: added.petId }))).toMatchObject({ petId: added.petId, profile: { name: '第二只' } })
+  expect(parsed(await call('avenlo_pet_get', { petId: added.petId }))).toMatchObject({ petId: added.petId, profile: { name: '第二只' } })
   expect(parsed(await call('avenlo_pet_catalog', { pet_id: added.petId }))).toMatchObject({ petId: added.petId, id: null })
+  const actionParams = ctx.tools.get('avenlo_pet_action', agent)?.parameters as { properties?: Record<string, { description?: string }> } | undefined
+  const growParams = ctx.tools.get('avenlo_pet_grow', agent)?.parameters as { properties?: Record<string, { description?: string }> } | undefined
+  expect(actionParams?.properties?.appearance_revision?.description).toContain('avenlo_pet_get')
+  expect(growParams?.properties?.expected_revision?.description).toContain('avenlo_pet_get')
+  expect(growParams?.properties?.expected_revision?.description).not.toContain('growth.revision')
+  expect((await call('avenlo_pet_get', { petId: 123 })).isError).toBe(true)
+  expect((await call('avenlo_pet_get', { pet_id: added.petId, petId: added.petId })).isError).toBe(true)
   const before = store.collectionView()
   for (const [name, args] of [
     ['avenlo_pet_get', {}], ['avenlo_pet_catalog', {}], ['avenlo_pet_stop', {}],

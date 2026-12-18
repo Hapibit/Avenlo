@@ -269,6 +269,14 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
           }}
         />)
       })
+      const localTab = container.querySelector<HTMLButtonElement>('#knowledge-embedding-provider-local')
+      const engine = localTab?.closest('details')?.querySelector('summary')
+      assert(localTab && engine)
+      await act(async () => { engine.click() })
+      expect(container.querySelector('#knowledge-embedding-endpoint')).toBeNull()
+      expect(container.querySelector('#knowledge-embedding-model')).toBeNull()
+      expect(container.textContent).not.toContain(zh.embeddingScanLocal)
+      await act(async () => { localTab.click() })
       const endpoint = container.querySelector<HTMLInputElement>('#knowledge-embedding-endpoint')
       const model = container.querySelector<HTMLInputElement>('#knowledge-embedding-model')
       const save = [...container.querySelectorAll('button')].find(button => button.textContent === zh.embeddingSave)
@@ -293,6 +301,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-knowledge', () => {
       expect(mutate).toHaveBeenCalledExactlyOnceWith([
         { op: 'set', path: ['localEmbedding', 'endpoint'], value: 'http://127.0.0.1:8765/v1/embeddings' },
         { op: 'set', path: ['localEmbedding', 'model'], value: 'synthetic-embed' },
+        { op: 'set', path: ['embeddingMode'], value: 'local' },
       ], 14)
       expect(ctx.slots.entries('conversation.input.left')).toHaveLength(0)
       expect(ctx.slots.entries('conversation.input.right')).toHaveLength(0)

@@ -255,10 +255,11 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-avenlo-companion': ['THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-avenlo-explain': ['THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-avenlo-knowledge': [
-    'cordis.raglite.patch.yml', 'lib/ragflow.js', 'lib/raglite.js', 'lib/codfish.js', 'lib/index-worker.js', 'assets/local-pdf-ocr.mjs',
+    'cordis.raglite.patch.yml', 'lib/ragflow.js', 'lib/raglite.js', 'lib/index-worker.js', 'assets/local-pdf-ocr.mjs',
     'THIRD_PARTY_NOTICES.md',
   ],
   '@deepseek-ai/dsh-avenlo-memory': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-avenlo-observation': ['FREEFALL-LICENSE.txt'],
   '@deepseek-ai/dsh-avenlo-pet': ['assets/dsh-pet/**/*', 'THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-avenlo-voice': ['THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-client-ui-avenlo-explain': ['THIRD_PARTY_NOTICES.md'],

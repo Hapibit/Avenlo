@@ -7,6 +7,10 @@ import { mountObservationUi, mountPracticeUi } from './mount.ts'
 export { inject, mountObservationUi, mountPracticeUi } from './mount.ts'
 export { ObservationCapsule } from './ObservationCapsule.tsx'
 export type { ObservationCapsuleProps } from './ObservationCapsule.tsx'
+export { SkydiveFloatingBar } from './SkydiveFloatingBar.tsx'
+export type { SkydiveFloatingBarProps, SkydiveVoicePhase } from './SkydiveFloatingBar.tsx'
+export { SkydiveLauncher } from './SkydiveLauncher.tsx'
+export type { SkydiveLauncherProps } from './SkydiveLauncher.tsx'
 export {
   OBSERVATION_SETTINGS_SECTION_ID,
   OBSERVATION_SETTINGS_SECTION_ORDER,
@@ -16,6 +20,8 @@ export type {
   ObservationSettingsPageProps,
   ObservationSettingsSectionOwnerProps,
 } from './ObservationSettingsPage.tsx'
+export { ObservationSkillsPanel } from './ObservationSkillsPanel.tsx'
+export type { ObservationSkillsPanelProps } from './ObservationSkillsPanel.tsx'
 export { NS, en, zh } from './locales.ts'
 export type { ObservationUiKey } from './locales.ts'
 export {
@@ -38,6 +44,8 @@ export type {
   ObservationCapsuleInjected,
   ObservationRemoteNamespace,
   ObservationSettingsInjected,
+  SkydiveLauncherInjected,
+  SkydiveVoiceBridge,
 } from './remote.ts'
 
 /**

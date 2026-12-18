@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
 import type { MemoryDocument } from './durable.ts'
 import { audit, canonicalFact, includesPlan, isTemporaryMemory, sameFact, visible as inScope } from './evolution.ts'
-import { classifyTransferability, createInitialFsrsState, extractDeterministicSlotKey, isFsrsTrackedStudyRecord } from './fsrs.ts'
+import { createInitialFsrsState, classifyTransferability, extractDeterministicSlotKey, isFsrsTrackedStudyRecord } from './fsrs.ts'
+import { pickDefined } from './internal-helpers.ts'
 import { computeBodySha256, computeCardRelativePath } from './memory-cards.ts'
 import { computeEffectClosureHash } from './ops-log.ts'
 import type {
@@ -18,6 +19,7 @@ import type {
   MemoryView,
 } from './types.ts'
 import { factDependency, memoryValidity } from './validity.ts'
+import { resolveEffectiveEvolutionIntent } from './write-gate.ts'
 
 /**
  * 判断记忆来源是否属于会话内来源（非 owner-ui / subagent-proposal）。
@@ -253,15 +255,29 @@ export function computeDraftEffectClosureHash(
  * @param document - 将被原地更新的记忆文档。
  * @param id - 待停用的目标记录 ID。
  * @param replacement - 可选的新版本替换记录 ID。
+ * @param intent - 可选演化意图：`change` 标为 `superseded`，`correct` 标为 `invalidated`。
  */
-export function invalidate(document: MemoryDocument, id: MemoryId, replacement?: MemoryId): void {
+export function invalidate(
+  document: MemoryDocument,
+  id: MemoryId,
+  replacement?: MemoryId,
+  intent: 'change' | 'correct' = 'change',
+): void {
   const target = document.records.find(row => row.id === id)
   if (target === undefined) throw new Error('memory: unknown fact')
   const affected = factDependency(document, target.factId)
   for (const row of document.records) {
     if (!affected(row.id)) continue
     if (replacement !== undefined && row.factId === target.factId) {
-      if (row.status === 'active') { row.status = 'superseded'; row.supersededBy = replacement }
+      if (row.status === 'active') {
+        if (intent === 'correct') {
+          row.status = 'invalidated'
+          row.invalidatedBy = replacement
+        } else {
+          row.status = 'superseded'
+          row.supersededBy = replacement
+        }
+      }
     } else {
       row.status = row.factId === target.factId ? 'deleted' : 'invalidated'
       row.invalidatedBy = replacement ?? id
@@ -336,20 +352,15 @@ export function resolveEvolution(
   return {
     ...input,
     scope,
-    ...(inputSlot === undefined ? {} : { slotKey: inputSlot }),
-    ...(targets.length > 1 ? { merge: targets } : targets[0] === undefined ? {} : { replaces: targets[0] }),
+    ...pickDefined({
+      slotKey: inputSlot,
+      merge: targets.length > 1 ? targets : undefined,
+      replaces: targets.length <= 1 ? targets[0] : undefined,
+    }),
   }
 }
 
-/**
- * 判断一条现有记录与待写入提案在语义/槽位及可见范围上是否存在冲突。
- * @param record - 账本中已有的有效记录。
- * @param input - 待写入的提案字段摘要。
- * @param scope - 提案目标可见范围。
- * @param view - 可选的当前会话/工作区视图。
- * @param overlap - 可选的跨类型 scope 重叠判定回调。
- * @returns 存在实质冲突且范围共见时返回 true。
- */
+/** 判断一条现有记录与待写入提案在语义/槽位及可见范围上是否存在冲突。 */
 export function conflictsWith(
   record: MemoryRecord, input: Pick<MemoryProposal, 'text' | 'category' | 'source' | 'slotKey' | 'domain' | 'kind'>, scope: MemoryScope,
   view?: MemoryView, overlap?: (first: MemoryScope, second: MemoryScope) => boolean,
@@ -374,19 +385,11 @@ export function conflictsWith(
   return coVisible
 }
 
-/**
- * 执行确定性演化提交：在重验范围、目标有效性与冲突后，停用旧版本、写入新记录并追加审计日志。
- * @param document - 将被原地更新的记忆文档。
- * @param draft - 已构造完成的记忆草稿。
- * @param approvedBy - 批准来源标识（如 direct、owner-ui 或 review id）。
- * @param view - 可选的当前会话/工作区视图。
- * @param owner - 是否以 owner 权限提交。
- * @param overlap - 可选的跨类型 scope 重叠判定回调。
- * @returns 新提交并追加到文档的 active 记忆记录。
- */
+/** 执行确定性演化提交：重验范围、目标有效性与冲突后，停用旧版本、写入新记录并追加审计日志。 */
 export function applyEvolution(
   document: MemoryDocument, draft: MemoryDraft, approvedBy: string, view?: MemoryView, owner = false,
   overlap?: (first: MemoryScope, second: MemoryScope) => boolean,
+  allowCoexistIds?: ReadonlySet<MemoryId>,
 ): MemoryRecord {
   validateReferences(document, draft)
   const scope = draft.scope ?? { kind: 'global' }
@@ -411,7 +414,7 @@ export function applyEvolution(
   const before = structuredClone(document.records.filter(row => active(row.id) && affected.some(depends => depends(row.id))))
   const invalidated = new Set(before.map(row => row.id))
   const conflictingRows = document.records.filter(
-    row => active(row.id) && !invalidated.has(row.id) && conflictsWith(row, draft, scope, view, overlap),
+    row => active(row.id) && !invalidated.has(row.id) && !allowCoexistIds?.has(row.id) && conflictsWith(row, draft, scope, view, overlap),
   )
   if (conflictingRows.length > 0) {
     const visibleConflicts = conflictingRows
@@ -428,22 +431,24 @@ export function applyEvolution(
     throw new Error(`memory: 当前现状或本批结果存在冲突，请重新选择或创建草稿。${detail}`)
   }
   const nowIso = new Date(Date.now()).toISOString()
+  const evolutionIntent = resolveEffectiveEvolutionIntent(draft)
   for (const target of targets) {
-    invalidate(document, target, draft.id)
+    invalidate(document, target, draft.id, evolutionIntent)
     const oldRow = document.records.find(row => row.id === target)
-    if (oldRow !== undefined && oldRow.validTo === undefined) oldRow.validTo = nowIso
+    if (oldRow !== undefined) {
+      if (oldRow.validTo === undefined) oldRow.validTo = nowIso
+      if (evolutionIntent === 'change' && oldRow.supersededAt === undefined) oldRow.supersededAt = nowIso
+      if (oldRow.occurredTo === undefined) oldRow.occurredTo = nowIso
+    }
   }
   const draftDomain = effectiveRecordDomain({ domain: draft.domain, text: draft.text, scope, source: draft.source })
   const slotKey = draft.slotKey ?? extractDeterministicSlotKey(draft.text, draftDomain, draft.kind)
-  const transferability = draft.transferability ?? classifyTransferability({
-    text: draft.text,
-    ...(draft.kind === undefined ? {} : { kind: draft.kind }),
-  })
-  const needsInitialFsrs = draft.fsrs === undefined && isFsrsTrackedStudyRecord({
-    ...(draft.domain === undefined ? {} : { domain: draft.domain }),
-    ...(draft.kind === undefined ? {} : { kind: draft.kind }),
-    ...(draft.mastery === undefined ? {} : { mastery: draft.mastery }),
-  })
+  const transferability = draft.transferability ?? classifyTransferability({ text: draft.text, ...pickDefined({ kind: draft.kind }) })
+  const needsInitialFsrs = draft.fsrs === undefined && isFsrsTrackedStudyRecord(pickDefined({
+    domain: draft.domain,
+    kind: draft.kind,
+    mastery: draft.mastery,
+  }))
   const record: MemoryRecord = {
     ...structuredClone(draft),
     scope,
@@ -454,10 +459,13 @@ export function applyEvolution(
     approvedBy,
     validFrom: draft.createdAt || nowIso,
     bodySha256: computeBodySha256(draft.text),
-    ...(slotKey === undefined ? {} : { slotKey }),
     transferability,
-    ...(needsInitialFsrs ? { fsrs: createInitialFsrsState(nowIso, draft.mastery === 'weak') } : {}),
-    ...(targets[0] === undefined ? {} : { replaces: targets[0], historyFrom: targets }),
+    ...pickDefined({
+      slotKey,
+      fsrs: needsInitialFsrs ? createInitialFsrsState(nowIso, draft.mastery === 'weak') : undefined,
+      replaces: targets[0],
+      historyFrom: targets[0] === undefined ? undefined : targets,
+    }),
   }
   record.bodyRef = computeCardRelativePath(record)
   document.records.push(record)

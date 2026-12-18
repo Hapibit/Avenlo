@@ -3,11 +3,15 @@ import type { Context } from '@deepseek-ai/cordis'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { join } from 'node:path'
-import { z } from 'zod'
-import type { KnowledgeLibraryAccessManager, WorkspaceKnowledgeAccess } from '../access.ts'
-import { CodfishIndexIdentityError, disposeKnowledgeWorker, WorkerTaskAbortedError } from '../codfish/index.ts'
+import type {
+  KnowledgeLibraryAccessManager,
+  KnowledgeSearchOptions,
+  KnowledgeSyncOptions,
+  WorkspaceKnowledgeAccess,
+} from '../access.ts'
+import { disposeKnowledgeWorker } from '../shared/sqlite-worker.ts'
+import { debugKnowledgeOptionalError, reportKnowledgeUnexpectedFallback } from '../events.ts'
 import type { DocumentSliceRequest } from '../parsers.ts'
-import type { KnowledgeSearchOptions, KnowledgeSyncOptions } from '../store.ts'
 import type { BoundedWorkspaceStores } from '../store-lru.ts'
 import type {
   KnowledgeFileDetail,
@@ -15,16 +19,33 @@ import type {
   KnowledgeFilePage,
   KnowledgeOutlineResult,
   KnowledgeReadResult,
-  KnowledgeSearchHit,
   KnowledgeSearchResponse,
   KnowledgeStatus,
   KnowledgeSyncSummary,
   KnowledgeUploadReceipt,
 } from '../types.ts'
 import { KnowledgeUploadError, type WorkspaceKnowledgeUpload } from '../upload.ts'
+import {
+  createLinkedFolderLibraryHandlers,
+  type LinkedFolderStoreTarget,
+  type LibraryFolderWatcher,
+  reconcileStartupLibraryWatchers,
+} from './folder-watcher.ts'
+import {
+  collectAllFiles,
+  compareFiles,
+  fuseMultiLibraryHits,
+  isFatalMultiLibrarySearchError,
+  mergeRetrievalMode,
+} from './multi-fusion.ts'
 import { UnavailableOriginalError } from './originals.ts'
 import { KNOWLEDGE_LIBRARY_ID, RagliteLibraryRegistry, type RagliteLibraryRecord } from './registry.ts'
-import { ragliteSearchBatchScope, type RagliteWorkspaceStore } from './store.ts'
+import {
+  ragliteSearchBatchScope,
+  type RagliteWorkspaceStore,
+} from './store.ts'
+
+export { fuseMultiLibraryHits }
 
 /** Request-scoped workspace identity passed through AsyncLocalStorage to evaluate Bailian consent dynamically. */
 export interface RagliteConsentScope {
@@ -38,123 +59,7 @@ const EMPTY_CONSENT_SCOPE: RagliteConsentScope = { root: '', hash: '', workspace
 /** Async-scoped consent context read by shared per-library `createNodeRagliteEngine` providers. */
 export const ragliteConsentScope = new AsyncLocalStorage<RagliteConsentScope>()
 
-function mergeRetrievalMode(
-  modes: readonly (KnowledgeSearchResponse['retrievalMode'] | undefined)[],
-): KnowledgeSearchResponse['retrievalMode'] | undefined {
-  const present = modes.filter((m): m is NonNullable<KnowledgeSearchResponse['retrievalMode']> => m !== undefined)
-  if (present.length === 0) return undefined
-  if (present.includes('hybrid')) return 'hybrid'
-  const unique = new Set(present)
-  if (unique.size > 1) return 'hybrid'
-  return present[0]
-}
 
-function compareFiles(a: KnowledgeFileDetail, b: KnowledgeFileDetail): number {
-  return a.path.localeCompare(b.path) || (a.libraryId ?? '').localeCompare(b.libraryId ?? '')
-}
-
-const MULTI_LIBRARY_RRF_K = 60
-const MULTI_LIBRARY_SCORE_FLOOR = 0.2
-
-function normalizeLibraryHitScore(
-  score: number,
-  retrievalMode: KnowledgeSearchResponse['retrievalMode'],
-  reranked: boolean | undefined,
-  maxAbsScore: number,
-): number {
-  if (!Number.isFinite(score) || score <= 0) return 0
-  if (reranked) return Math.min(1, score)
-  if ((retrievalMode === 'hybrid' || retrievalMode === 'vector' || retrievalMode === 'lexical') && maxAbsScore <= 0.02) {
-    return Math.min(1, score * MULTI_LIBRARY_RRF_K)
-  }
-  return Math.min(1, score)
-}
-
-/**
- * Fuse per-library search responses using score-floored reciprocal rank fusion.
- * @param perStore - Ranked search responses collected from each queried RAGLite library.
- * @param topK - Maximum fused hits to retain.
- * @returns Deduplicated, fused top-K search hits ordered by fused score.
- */
-export function fuseMultiLibraryHits(
-  perStore: readonly KnowledgeSearchResponse[],
-  topK: number,
-): readonly KnowledgeSearchHit[] {
-  const rankedCandidates: Array<{
-    readonly hit: KnowledgeSearchHit
-    readonly fusedScore: number
-    readonly absScore: number
-    readonly normalizedScore: number
-  }> = []
-  for (const response of perStore) {
-    const maxAbsScore = Math.max(...response.hits.map(hit => Math.abs(hit.score)), 1e-9)
-    for (const [rank, hit] of response.hits.entries()) {
-      const absScore = normalizeLibraryHitScore(hit.score, response.retrievalMode, response.reranked, maxAbsScore)
-      const confidence = absScore <= 0 ? 0 : Math.min(1, absScore / MULTI_LIBRARY_SCORE_FLOOR)
-      const fusedScore = confidence / (MULTI_LIBRARY_RRF_K + rank + 1)
-      const normalizedScore = hit.score > 0 ? hit.score / maxAbsScore : 0
-      rankedCandidates.push({ hit, fusedScore, absScore, normalizedScore })
-    }
-  }
-  rankedCandidates.sort((a, b) =>
-    b.fusedScore - a.fusedScore
-    || b.absScore - a.absScore
-    || b.normalizedScore - a.normalizedScore
-    || (a.hit.libraryId ?? '').localeCompare(b.hit.libraryId ?? '')
-    || a.hit.path.localeCompare(b.hit.path)
-    || (a.hit.page ?? 0) - (b.hit.page ?? 0))
-  return rankedCandidates.slice(0, topK).map(({ hit, fusedScore }) => ({
-    ...hit,
-    score: fusedScore,
-  }))
-}
-
-function isFatalMultiLibrarySearchError(reason: unknown): reason is Error {
-  if (reason instanceof z.ZodError
-    || reason instanceof SyntaxError
-    || reason instanceof RangeError
-    || reason instanceof CodfishIndexIdentityError
-    || reason instanceof UnavailableOriginalError
-    || reason instanceof WorkerTaskAbortedError) {
-    return true
-  }
-  if (!(reason instanceof Error)) return false
-  if ('errcode' in reason && (reason.errcode === 11 || reason.errcode === 26)) return true
-  if (reason.name === 'AbortError'
-    || reason.name === 'ZodError'
-    || reason.name === 'SyntaxError'
-    || reason.name === 'RangeError'
-    || reason.name === 'CodfishIndexIdentityError'
-    || reason.name === 'UnavailableOriginalError'
-    || reason.name === 'WorkerTaskAbortedError') {
-    return true
-  }
-  const msg = reason.message
-  return msg.includes('database disk image is malformed')
-    || msg.includes('file is not a database')
-    || msg.includes('SQLITE_CORRUPT')
-    || msg.includes('SQLITE_NOTADB')
-    || msg.includes('清单格式')
-    || msg.includes('版本或归属不匹配')
-    || msg.includes('SHA-256')
-    || msg.includes('已损坏')
-    || msg.includes('已删除或不可用')
-    || msg.includes('向量模型设置已变化')
-    || msg.includes('检索条数无效')
-}
-
-async function collectAllFiles(store: WorkspaceKnowledgeAccess, signal?: AbortSignal): Promise<readonly KnowledgeFileDetail[]> {
-  const items: KnowledgeFileDetail[] = []
-  let offset = 0
-  for (;;) {
-    signal?.throwIfAborted()
-    const page = await store.files(offset, 100, signal)
-    items.push(...page.items)
-    offset += page.items.length
-    if (offset >= page.total || page.items.length === 0) break
-  }
-  return items
-}
 
 class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
   constructor(
@@ -166,6 +71,7 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
     private readonly resolveStore: (record: RagliteLibraryRecord) => RagliteWorkspaceStore,
     private readonly subscribeStoreChanges?: (listener: () => void) => () => void,
     private readonly knownTitles?: () => ReadonlyMap<string, string> | undefined,
+    private readonly syncLinkedFolders?: (libraryId: string, signal?: AbortSignal) => Promise<void>,
   ) {}
 
   private runWithConsent<T>(fn: () => Promise<T>): Promise<T> {
@@ -284,8 +190,11 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
               }
               trigger()
             }
-          } catch {
+          } catch (error: unknown) {
             // Child watcher terminates cleanly on abort or binding change.
+            if (!combined.aborted) {
+              reportKnowledgeUnexpectedFallback('raglite-child-watch-status', error)
+            }
           }
         })
       }
@@ -335,6 +244,9 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
         : attached
       const summaries: KnowledgeSyncSummary[] = []
       for (const record of targets) {
+        if (options.paths === undefined && (record.linkedFolders?.length ?? 0) > 0) {
+          await this.syncLinkedFolders?.(record.id, options.signal)
+        }
         summaries.push(await this.resolveStore(record).sync(options))
       }
       if (summaries.length === 0) {
@@ -629,6 +541,7 @@ class RagliteScopedStoreAdapter implements WorkspaceKnowledgeAccess {
   constructor(
     private readonly store: RagliteWorkspaceStore,
     private readonly scope: RagliteConsentScope,
+    private readonly beforeSync?: (signal?: AbortSignal) => Promise<void>,
   ) {}
 
   private run<T>(fn: () => Promise<T>): Promise<T> {
@@ -643,7 +556,12 @@ class RagliteScopedStoreAdapter implements WorkspaceKnowledgeAccess {
     }
   }
 
-  sync(options?: KnowledgeSyncOptions) { return this.run(() => this.store.sync(options)) }
+  sync(options?: KnowledgeSyncOptions) {
+    return this.run(async () => {
+      if (options?.paths === undefined && this.beforeSync !== undefined) await this.beforeSync(options?.signal)
+      return this.store.sync(options)
+    })
+  }
   files(offset: number, limit: number, signal?: AbortSignal) { return this.run(() => this.store.files(offset, limit, signal)) }
   search(query: string, options?: KnowledgeSearchOptions) { return this.run(() => this.store.search(query, options)) }
   importOriginal(upload: WorkspaceKnowledgeUpload) { return this.run(() => this.store.importOriginal(upload)) }
@@ -654,6 +572,20 @@ class RagliteScopedStoreAdapter implements WorkspaceKnowledgeAccess {
     path: string, expectedSha256: string, signal?: AbortSignal, validateWorkspace?: () => Promise<void>, expectedRevisionId?: string,
   ) {
     return this.run(() => this.store.removeOriginal(path, expectedSha256, signal, validateWorkspace, expectedRevisionId))
+  }
+  indexedFileRefs(signal?: AbortSignal) { return this.run(() => this.store.indexedFileRefs(signal)) }
+  importOriginalsBatch(
+    uploads: readonly (WorkspaceKnowledgeUpload | (() => WorkspaceKnowledgeUpload | Promise<WorkspaceKnowledgeUpload>))[],
+    signal?: AbortSignal,
+  ) {
+    return this.run(() => this.store.importOriginalsBatch(uploads, signal))
+  }
+  removeOriginalsBatch(
+    items: readonly { readonly path: string; readonly expectedSha256: string; readonly expectedRevisionId?: string }[],
+    signal?: AbortSignal,
+    validateWorkspace?: () => Promise<void>,
+  ) {
+    return this.run(() => this.store.removeOriginalsBatch(items, signal, validateWorkspace))
   }
   currentRevisionIds(signal?: AbortSignal) { return this.run(() => this.store.currentRevisionIds(signal)) }
   read(
@@ -685,6 +617,7 @@ export function createRagliteLibraryManager(
   stores: BoundedWorkspaceStores<RagliteWorkspaceStore>,
   createStore: (record: RagliteLibraryRecord, directory: string) => RagliteWorkspaceStore,
   ragliteRootDir = dshHomePath('avenlo', 'raglite'),
+  watcher?: LibraryFolderWatcher,
 ): {
   readonly registry: RagliteLibraryRegistry
   readonly libraries: KnowledgeLibraryAccessManager
@@ -692,6 +625,8 @@ export function createRagliteLibraryManager(
   readonly forGlobal: () => WorkspaceKnowledgeAccess
   readonly evictWorkspaceView: (workspaceId: string) => void
   readonly clearWorkspaceViews: () => void
+  readonly notifyStoreChanges: () => void
+  readonly reconcileStartupWatchers: (signal: AbortSignal) => Promise<void>
 } {
   const registry = new RagliteLibraryRegistry(ragliteRootDir)
   const deletedLibraries = new Set<string>()
@@ -718,8 +653,9 @@ export function createRagliteLibraryManager(
     for (const listener of storeChangeListeners) {
       try {
         listener()
-      } catch {
+      } catch (error: unknown) {
         // Ignore subscriber failures.
+        debugKnowledgeOptionalError(ctx, 'raglite-store-change-listener', error)
       }
     }
   }
@@ -729,6 +665,31 @@ export function createRagliteLibraryManager(
     if (workspaces === undefined) return undefined
     return new Map(workspaces.map(ws => [ws.id, ws.title]))
   }
+
+  const buildWatcherTarget = (record: RagliteLibraryRecord): LinkedFolderStoreTarget => ({
+    libraryId: record.id,
+    libraryDir: registry.resolveStorageDirectory(record.storageDir),
+    store: new RagliteScopedStoreAdapter(resolveLibraryStore(record), ragliteConsentScope.getStore() ?? EMPTY_CONSENT_SCOPE),
+  })
+
+  const folderHandlers = createLinkedFolderLibraryHandlers({
+    listFolders: (libraryId, signal) => registry.listLinkedFolders(libraryId, signal),
+    updateFolders: (libraryId, transform, signal) => registry.updateLinkedFolders(libraryId, transform, signal),
+    resolveTarget: async (libraryId, signal) => {
+      const record = await registry.getLibrary(libraryId, signal)
+      if (record === undefined) throw new Error('knowledge: 未找到指定资料库。')
+      return buildWatcherTarget(record)
+    },
+    getLibraryStorage: async (libraryId, signal) => {
+      if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) return undefined
+      const rec = await registry.getLibrary(libraryId, signal)
+      return rec === undefined
+        ? undefined
+        : { libraryDir: registry.resolveStorageDirectory(rec.storageDir), linkedFolders: rec.linkedFolders ?? [] }
+    },
+    ...(watcher === undefined ? {} : { watcher }),
+    onMutated: notifyStoreChanges,
+  })
 
   const libraries: KnowledgeLibraryAccessManager = {
     listLibraries(signal) {
@@ -747,6 +708,7 @@ export function createRagliteLibraryManager(
     },
     async deleteLibrary(libraryId, signal) {
       signal?.throwIfAborted()
+      watcher?.unwatchLibrary(libraryId)
       const alreadyTombstoned = deletedLibraries.has(libraryId)
       deletedLibraries.add(libraryId)
       let removed: Awaited<ReturnType<RagliteLibraryRegistry['removeLibraryMetadata']>>
@@ -778,16 +740,15 @@ export function createRagliteLibraryManager(
       return registry.setWorkspaceBinding(workspaceId, attachedLibraryIds, defaultLibraryId, resolvedTitle, signal, titles)
     },
     async forLibrary(libraryId, consentWorkspace, signal) {
-      if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) {
-        throw new Error('knowledge: 资料库编号无效。')
-      }
+      if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) throw new Error('knowledge: 资料库编号无效。')
       const record = await registry.getLibrary(libraryId, signal)
-      if (record === undefined) {
-        throw new Error('knowledge: 未找到指定资料库。')
-      }
+      if (record === undefined) throw new Error('knowledge: 未找到指定资料库。')
       const store = resolveLibraryStore(record)
       const scope = consentWorkspace ?? EMPTY_CONSENT_SCOPE
-      return { store: new RagliteScopedStoreAdapter(store, scope), name: record.name }
+      return {
+        store: new RagliteScopedStoreAdapter(store, scope, syncSig => folderHandlers.syncLibraryFolders(record.id, syncSig)),
+        name: record.name,
+      }
     },
     async isLibraryAttached(workspaceId, workspaceRoot, workspaceTitle, libraryId, signal) {
       if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) return false
@@ -796,6 +757,11 @@ export function createRagliteLibraryManager(
       const { attached } = await registry.ensureWorkspaceBinding(workspaceId, workspaceRoot, resolvedTitle, signal, titles)
       return attached.some(item => item.id === libraryId)
     },
+    listLinkedFolders: folderHandlers.listLinkedFolders,
+    linkLibraryFolder: folderHandlers.linkLibraryFolder,
+    unlinkLibraryFolder: folderHandlers.unlinkLibraryFolder,
+    syncLinkedFolders: folderHandlers.syncLibraryFolders,
+    resolveLibraryStorage: folderHandlers.resolveLibraryStorage,
   }
 
   let globalView: RagliteWorkspaceCompositeAccess | undefined
@@ -811,6 +777,7 @@ export function createRagliteLibraryManager(
       const resolvedTitle = workspaceTitle ?? ctx.get('workspaceRegistry')?.get(WorkspaceId(workspaceId))?.title
       const created = new RagliteWorkspaceCompositeAccess(
         root, hash, workspaceId, resolvedTitle, registry, resolveLibraryStore, subscribeStoreChanges, knownTitles,
+        folderHandlers.syncLibraryFolders,
       )
       workspaceViews.set(key, created)
       return created
@@ -818,6 +785,7 @@ export function createRagliteLibraryManager(
     forGlobal(): WorkspaceKnowledgeAccess {
       globalView ??= new RagliteWorkspaceCompositeAccess(
         '', 'global', undefined, undefined, registry, resolveLibraryStore, subscribeStoreChanges, knownTitles,
+        folderHandlers.syncLibraryFolders,
       )
       return globalView
     },
@@ -830,6 +798,18 @@ export function createRagliteLibraryManager(
     clearWorkspaceViews() {
       workspaceViews.clear()
       globalView = undefined
+    },
+    notifyStoreChanges,
+    reconcileStartupWatchers(signal: AbortSignal) {
+      return reconcileStartupLibraryWatchers<RagliteLibraryRecord>({
+        watcher,
+        ragliteRootDir,
+        listRecords: s => registry.listGlobalRecords(s, knownTitles()),
+        isDeleted: id => deletedLibraries.has(id),
+        buildTarget: buildWatcherTarget,
+        onSyncError: (err) => { debugKnowledgeOptionalError(ctx, 'raglite-startup-folder-sync', err) },
+        signal,
+      })
     },
   }
 }

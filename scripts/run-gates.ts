@@ -12,7 +12,7 @@ import { performance } from 'node:perf_hooks'
 import { CLIENT_BUILD_PROFILE_SELECTOR } from './client-build-environment.ts'
 import { COVERAGE_EXEMPT_ENV, coverageExemptHeavySuites } from './coverage-exempt.ts'
 import { COVERAGE_PARTITIONS_ENV, parseCoveragePartitionCount } from './coverage-partitions.ts'
-import { LOCAL_TEST_PARALLELISM_CAP, defaultParallelism, describeDefaultParallelism } from './parallelism.ts'
+import { LOCAL_PARALLELISM_CAP, defaultParallelism, describeDefaultParallelism, vitestParallelism } from './parallelism.ts'
 import { pnpmInvocation } from './pnpm-invocation.ts'
 
 /** A named aggregate exposed by the gate runner. */
@@ -188,9 +188,10 @@ export function defaultConcurrency(
   total: number,
   cpus = availableParallelism(),
   env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): ConcurrencyDefault {
-  const budget = defaultParallelism(env, cpus)
-  const budgetSource = describeDefaultParallelism(env, cpus)
+  const budget = defaultParallelism(env, cpus, LOCAL_PARALLELISM_CAP, platform)
+  const budgetSource = describeDefaultParallelism(env, cpus, LOCAL_PARALLELISM_CAP, platform)
   // These modes cap workers: several doc gates each build a full ts.Program,
   // so an uncapped default on a large host trades wall clock for memory blowups.
   const localCap = selectedMode === 'check-all'
@@ -216,6 +217,7 @@ export function ciWorkerEnvironment(
   mode: Mode,
   env: NodeJS.ProcessEnv,
   cpus = availableParallelism(),
+  platform: NodeJS.Platform = process.platform,
 ): Record<string, string> {
   // ci-unit's gates read none of these settings, while the inventory it runs
   // reads the same variables (run-gates.spec.ts builds coverage gates from
@@ -223,8 +225,8 @@ export function ciWorkerEnvironment(
   // reads DSH_OXLINT_THREADS), so the aggregate leaves the environment as
   // `pnpm run test` finds it.
   if (!mode.startsWith('ci-') || mode === 'ci-unit') return {}
-  const budget = defaultParallelism(env, cpus)
-  const testBudget = defaultParallelism(env, cpus, LOCAL_TEST_PARALLELISM_CAP)
+  const budget = defaultParallelism(env, cpus, LOCAL_PARALLELISM_CAP, platform)
+  const testBudget = vitestParallelism(env, cpus, undefined, platform)
   const additions: Record<string, string> = {}
   const setDefault = (name: string, value: number): void => {
     if (env[name] === undefined || env[name] === '') additions[name] = String(value)

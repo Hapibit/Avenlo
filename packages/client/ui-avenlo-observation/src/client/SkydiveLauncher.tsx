@@ -1,0 +1,457 @@
+/**
+ * Bottom-left sidebar rail Skydive launcher (`sidebar.footer.action`) modeled after
+ * OpenAI Skydive's 8-petal cloud + pointer emblem, with global shortcuts
+ * (`Ctrl/Cmd+Shift+Space` toggle, double-`Esc` instant stop) and portalled {@link SkydiveFloatingBar}.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type * as React from 'react'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import type { NS } from './locales.ts'
+import { createPortal } from 'react-dom'
+import { useSkydiveDesktop, type DesktopState, type SkydiveVoicePhase } from './skydive-desktop.ts'
+import type { ObservationCapsuleStatus, SkydiveLauncherInjected, SkydiveTarget } from './remote.ts'
+import { SkydiveFloatingBar } from './SkydiveFloatingBar.tsx'
+import { SkydiveCloudGlyph } from './SkydiveCloudGlyph.tsx'
+import css from './SkydiveLauncher.module.css'
+
+/** Props supplied to {@link SkydiveLauncher} by `sidebar.footer.action`. */
+export type SkydiveLauncherProps =
+  PropsLocale<typeof NS>
+  & InjectFace<SkydiveLauncherInjected>
+  & { readonly wide?: boolean }
+
+const DOUBLE_ESC_WINDOW_MS = 900
+type Operation = { kind: 'open' | 'exit' | 'stop'; id: string; ownerOnly?: boolean; emergency?: boolean }
+const failureKey = { open: 'skydiveToggleFailed', stop: 'skydiveStopFailed', exit: 'skydiveExitFailed' } as const
+
+function voiceIssue(code?: string) {
+  switch (code) {
+    case 'CALL_BUSY': return 'skydiveCallBusy'
+    case 'WORKSPACE_ID_REQUIRED': return 'skydiveNeedWorkspace'
+    case 'API_KEY_REQUIRED': return 'skydiveNeedKey'
+    case 'SKYDIVE_REALTIME_REQUIRED': return 'skydiveNeedRealtime'
+    case 'REGION_MISMATCH':
+    case 'INVALID_BASE_URL': return 'skydiveNeedRegion'
+    case 'MICROPHONE_BLOCKED': return 'skydiveNeedMic'
+    default: return 'skydiveVoiceUnavailable'
+  }
+}
+
+function isSkydiveToggleShortcut(event: KeyboardEvent): boolean {
+  if (event.defaultPrevented || event.isComposing || event.altKey) return false
+  if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return false
+  return event.code === 'Space' || event.key === ' '
+}
+
+/**
+ * Render the bottom-left sidebar Skydive cloud-pointer launcher (OpenAI Skydive placement next to Settings)
+ * and drive the portalled {@link SkydiveFloatingBar} + global in-app shortcuts.
+ * @param props - Localized helper and injected observation/session/voice callbacks.
+ * @returns Sidebar rail Skydive emblem button plus portalled luminous sky-glass floating capsule when enabled.
+ */
+export function SkydiveLauncher({
+  t,
+  getSettings,
+  watchSettings,
+  setControlEnabled,
+  prepareControl,
+  releaseControl,
+  detachControl,
+  watchControlQuestion,
+  watchTarget,
+  watchPreview,
+  watchAccess,
+  stopTask,
+  revokeAllGlobal,
+  desktop,
+  voice,
+  subscribeReset,
+}: SkydiveLauncherProps): React.JSX.Element {
+  const [enabled, setEnabled] = useState(false)
+  const [target, setTarget] = useState<SkydiveTarget>({ id: '', running: false })
+  const [access, setAccess] = useState<{ id: string; status: ObservationCapsuleStatus } | null>(null)
+  const [failure, setFailure] = useState<Operation | null>(null)
+  const [pending, setPending] = useState<Operation['kind'] | null>(null)
+  const visibleFailure = failure?.kind === 'stop' && failure.id !== target.id ? null : failure
+  const [notice, setNotice] = useState<{ id: string; text: string; error?: true } | null>(null)
+  const [ready, setReady] = useState(false)
+  const [epoch, setEpoch] = useState(0)
+  const [voiceLevel, setVoiceLevel] = useState(0)
+  const [caption, setCaption] = useState('')
+  const [questionPending, setQuestionPending] = useState(false)
+  const enabledHere = useRef(false)
+  const [voicePhase, setVoicePhase] = useState<SkydiveVoicePhase>(() => voice?.getPhase() ?? 'idle')
+
+  const exiting = pending === 'exit' || failure?.kind === 'exit'
+  const externalExit = useRef<(ownerOnly?: boolean) => void>(() => {})
+
+  const lifetimeRef = useRef<AbortController | null>(null)
+  const operation = useRef<Operation | null>(null)
+  const revision = useRef(0)
+  const ownerId = useRef<string | null>(null)
+  const selected = useRef(target)
+  const opening = useRef<AbortController | null>(null)
+  const lastEscAtRef = useRef(0)
+  const previewId = enabled && !exiting && pending !== 'stop' ? target.id : ''
+  const detach = useRef(detachControl)
+  detach.current = detachControl
+  useEffect(() => () => {
+    const id = ownerId.current
+    if (id && detach.current) {
+      void detach.current(id).catch(() => { console.warn('Skydive shutdown pending confirmation') })
+    }
+  }, [])
+
+  useEffect(() => {
+    setQuestionPending(false)
+    if (previewId && watchControlQuestion) return watchControlQuestion(previewId, setQuestionPending)
+  }, [previewId, watchControlQuestion, epoch])
+
+  useEffect(() => {
+    setCaption('')
+    if (!previewId || !watchPreview) return
+    return watchPreview(previewId, (text) => {
+      if (ownerId.current === previewId) setCaption(text)
+    })
+  }, [previewId, watchPreview, epoch])
+
+  useEffect(() => subscribeReset?.(() => {
+    lifetimeRef.current?.abort()
+    if (operation.current) setFailure(operation.current)
+    operation.current = null
+    lastEscAtRef.current = 0
+    setReady(false)
+    setPending(null)
+    setEpoch(current => current + 1)
+  }), [subscribeReset])
+
+  useEffect(() => {
+    setAccess(null)
+    if (!enabled || !target.id || !watchAccess) return
+    const controller = new AbortController()
+    void (async () => {
+      let stream: ReturnType<typeof watchAccess> | undefined
+      try {
+        stream = watchAccess(target.id, controller.signal)
+        for await (const status of stream) {
+          if (controller.signal.aborted) break
+          setAccess({ id: target.id, status })
+        }
+      } catch {
+        if (!controller.signal.aborted) setAccess(null)
+      } finally {
+        stream?.dispose()
+      }
+    })()
+    return () => { controller.abort() }
+  }, [watchAccess, enabled, target.id, epoch])
+
+  useEffect(() => {
+    if (!notice) return
+    const timer = setTimeout(() => { setNotice(null) }, 4300)
+    return () => { clearTimeout(timer) }
+  }, [notice])
+  useEffect(() => {
+    if (!enabled || exiting) return
+    if (voice === undefined) {
+      setVoiceLevel(0)
+      setVoicePhase('idle')
+      return
+    }
+    setVoicePhase(voice.getPhase())
+    return voice.subscribe((phase, level = 0) => {
+      setVoiceLevel(level)
+      setVoicePhase(phase)
+      if (phase === 'listening' || phase === 'working' || phase === 'speaking') {
+        setNotice(current => (current && !current.error ? null : current))
+      }
+    })
+  }, [enabled, exiting, voice])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    lifetimeRef.current = controller
+    let sawStreamFrame = false
+    let streamHandle: ReturnType<NonNullable<typeof watchSettings>> | undefined
+    const initialSeq = revision.current
+
+    const applySnapshot = (snapshot: {
+      readonly enableControl: boolean
+      readonly activeControlSessions: number
+      readonly activeObserveSessions: number
+    }): void => {
+      if (operation.current && operation.current.kind !== 'stop') return
+      // A persisted capability is not a request to start sharing this chat.
+      if (!snapshot.enableControl && ownerId.current !== null) externalExit.current()
+      setReady(true)
+    }
+
+    void getSettings(controller.signal)
+      .then((snapshot) => {
+        if (controller.signal.aborted || sawStreamFrame || revision.current !== initialSeq) return
+        applySnapshot(snapshot)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setReady(true)
+      })
+
+    if (watchSettings !== undefined) {
+      void (async () => {
+        try {
+          streamHandle = watchSettings(controller.signal)
+          for await (const frame of streamHandle) {
+            if (controller.signal.aborted) return
+            sawStreamFrame = true
+            applySnapshot(frame)
+          }
+        } catch {
+          if (!controller.signal.aborted) setReady(true)
+        } finally {
+          streamHandle?.dispose()
+          streamHandle = undefined
+        }
+      })()
+    }
+
+    return () => {
+      controller.abort()
+      if (lifetimeRef.current === controller) lifetimeRef.current = null
+      streamHandle?.dispose()
+      streamHandle = undefined
+    }
+  }, [epoch, getSettings, watchSettings])
+
+  // Subscribe after installing the current connection lifetime. The first
+  // synchronous snapshot can itself require a handoff after reconnecting.
+  useEffect(() => watchTarget?.((next) => {
+    selected.current = next
+    if (operation.current?.kind === 'open' && operation.current.id !== next.id) {
+      // Cancel admission even if the user switches back before the RPC resolves.
+      operation.current = null
+      opening.current?.abort()
+      setPending(null)
+    }
+    if (ownerId.current !== null && ownerId.current !== next.id) {
+      // Keep the active dedicated Skydive session alive across sidebar chat switches until explicit exit or double-Esc.
+      return
+    }
+    setTarget(next)
+    setFailure(last => last?.kind === 'open' && last.id !== next.id ? null : last)
+  }), [watchTarget, epoch])
+
+  const connect = useCallback((id: string) => {
+    const issue = voice ? voice.connect(id) : 'unavailable'
+    if (issue) {
+      const key = issue === 'busy' ? 'skydiveCallBusy' : issue === 'no-session' ? 'skydiveNoActiveSession' : 'skydiveVoiceUnavailable'
+      setNotice({ id, text: t(key), error: true })
+    }
+  }, [voice, t])
+
+  // Bind a retry to the original control session. An emergency exit may supersede a pending stop.
+  const perform = useCallback(async (op: Operation): Promise<void> => {
+    const { kind, id } = op
+    const lifetime = lifetimeRef.current
+    if (!lifetime || lifetime.signal.aborted || (operation.current && (kind !== 'exit' || operation.current.kind === 'exit'))) return
+    if (kind === 'open') {
+      if (ownerId.current !== null || id !== selected.current.id) return
+      if (watchTarget && !id) { setNotice({ id, text: t('skydiveNoActiveSession') }); return }
+    } else if (ownerId.current !== id) return
+    operation.current = op
+    if (kind !== 'stop') revision.current++
+    lastEscAtRef.current = 0
+    setPending(kind)
+    setFailure(null)
+    setNotice(null)
+    const attempt = kind === 'open' ? new AbortController() : null
+    opening.current = attempt
+    const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000), ...(attempt ? [attempt.signal] : [])])
+    const superseded = () => signal.aborted || operation.current !== op
+    const finish = (ok: boolean): void => {
+      if (operation.current !== op || lifetime.signal.aborted) return
+      operation.current = null
+      setPending(null)
+      if (!ok) setFailure(op)
+      else if (kind === 'stop') setNotice({ id, text: t('skydiveStopped') })
+    }
+    const timedOut = (): void => {
+      finish(false)
+      if (kind === 'open') releaseControl?.(id)
+    }
+    signal.addEventListener('abort', timedOut, { once: true })
+    try {
+      if (kind === 'open') {
+        if (prepareControl) await prepareControl(id, signal)
+        if (superseded()) return
+        const prior = prepareControl ? await getSettings(signal) : undefined
+        if (superseded()) return
+        const updated = prior?.enableControl ? prior : await setControlEnabled(true, signal)
+        if (superseded()) return
+        enabledHere.current = updated.enableControl && prior?.enableControl === false
+        ownerId.current = updated.enableControl ? id : null
+        setEnabled(updated.enableControl)
+        setReady(true)
+        finish(updated.enableControl)
+        if (!updated.enableControl) return
+        connect(id)
+        return
+      }
+      // Always dispatch cancellation and revocation, including when local audio teardown fails.
+      const stopAudio = async () => {
+        if (kind === 'stop') voice?.mute(id)
+        else await voice?.stop(id)
+      }
+      const audio = stopAudio()
+      const cancel = Promise.resolve().then(() => id ? stopTask?.(id, signal) : undefined)
+      let confirmed: boolean
+      if (kind === 'stop' || (!op.emergency && (op.ownerOnly || prepareControl))) {
+        // stopTask revokes this chat's grants and cancels its work. A handoff
+        // must not revoke another chat's access or stop its voice session.
+        const outcomes = await Promise.allSettled([cancel, audio])
+        confirmed = outcomes.every(item => item.status === 'fulfilled')
+        if (confirmed && kind === 'exit' && enabledHere.current && !op.ownerOnly) {
+          const snapshot = await getSettings(signal)
+          if (snapshot.enableControl && snapshot.activeControlSessions === 0) {
+            const updated = await setControlEnabled(false, signal)
+            confirmed &&= !updated.enableControl
+          }
+        }
+      } else {
+        const [off, grants, stopped, hungUp] = await Promise.allSettled([
+          Promise.resolve().then(() => setControlEnabled(false, signal)),
+          Promise.resolve().then(() => revokeAllGlobal(signal)),
+          cancel,
+          audio,
+        ])
+        confirmed = hungUp.status === 'fulfilled' && off.status === 'fulfilled' && !off.value.enableControl
+          && grants.status === 'fulfilled' && !grants.value.activeControlSessions && !grants.value.activeObserveSessions
+          && stopped.status === 'fulfilled'
+      }
+      if (signal.aborted || operation.current !== op) return
+      if (kind === 'exit' && confirmed) {
+        ownerId.current = null
+        releaseControl?.(id)
+        setTarget(selected.current)
+        setEnabled(false)
+      }
+      finish(confirmed)
+    } catch {
+      finish(false)
+    } finally {
+      if (kind === 'open' && ownerId.current !== id) releaseControl?.(id)
+      if (opening.current === attempt) opening.current = null
+      signal.removeEventListener('abort', timedOut)
+    }
+  }, [connect, prepareControl, releaseControl, getSettings, revokeAllGlobal, setControlEnabled, stopTask, t, voice, watchTarget])
+
+  const run = useCallback((kind: Operation['kind'], ownerOnly = false, emergency = false): void => {
+    if (failure?.kind === 'exit') {
+      if (kind === 'exit') void perform({ ...failure, ...(emergency ? { emergency: true, ownerOnly: false } : {}) })
+      return
+    }
+    void perform({ kind, id: ownerId.current ?? target.id, ownerOnly, emergency })
+  }, [failure, perform, target.id])
+  externalExit.current = (ownerOnly) => { if (!exiting) run('exit', ownerOnly) }
+  const toggleSkydive = useCallback(() => { run(ownerId.current !== null ? 'exit' : 'open') }, [run])
+
+  const scoped = access?.id === target.id ? access.status : undefined
+  const toggleMicrophone = () => {
+    if (!voice || ownerId.current !== target.id || operation.current || exiting) return
+    setNotice(null)
+    const phase = voice.getPhase()
+    if (phase === 'idle' || phase === 'error') connect(target.id)
+    else voice.toggleMute(target.id)
+  }
+  const feedback = exiting ? t(pending === 'exit' ? 'skydiveExiting' : 'skydiveExitFailed')
+    : visibleFailure?.kind === 'stop' ? t('skydiveStopFailed')
+      : notice?.id === target.id ? notice.text
+        : !voice ? t('skydiveVoiceUnavailable')
+          : voicePhase === 'error' ? t(voiceIssue(voice.errorCode?.())) : undefined
+  const state: DesktopState = {
+    enabled, sessionId: target.id, running: target.running, questionPending,
+    voicePhase: exiting ? 'idle' : voicePhase, voiceLevel: exiting ? 0 : voiceLevel,
+    caption: previewId ? caption : '',
+    controlling: Boolean(scoped?.inFlightControl), liveVision: Boolean(scoped?.liveVisionActive),
+    busy: exiting || pending !== null,
+    ...(feedback ? {
+      feedback,
+      feedbackKind: visibleFailure || voicePhase === 'error' || !voice || notice?.error ? 'error' : 'success',
+    } : {}),
+  }
+  const native = useSkydiveDesktop(desktop, state, (action) => {
+    if (action.type === 'toggle') { toggleSkydive(); return }
+    if (ownerId.current === null) return
+    if (action.type === 'exit' || action.type === 'emergency') { run('exit', false, action.type === 'emergency'); return }
+    if (!('sessionId' in action) || action.sessionId !== ownerId.current || action.sessionId !== target.id) return
+    switch (action.type) {
+      case 'stop': run('stop'); break
+      case 'voice': toggleMicrophone(); break
+    }
+  })
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.repeat || event.isComposing) return
+      if (isSkydiveToggleShortcut(event) && !native.shortcut) {
+        event.preventDefault()
+        toggleSkydive()
+        return
+      }
+      if (event.key === 'Escape' && ownerId.current !== null) {
+        const now = Date.now()
+        if (now - lastEscAtRef.current <= DOUBLE_ESC_WINDOW_MS) {
+          lastEscAtRef.current = 0
+          event.preventDefault()
+          run('exit', false, true)
+        } else {
+          lastEscAtRef.current = now
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }, [run, toggleSkydive, native.shortcut])
+
+  const ariaLabel = t(enabled ? 'skydiveLauncherDisable' : 'skydiveLauncherEnable')
+  const tooltip = t(enabled ? 'skydiveLauncherTooltipOn' : 'skydiveLauncherTooltipOff')
+
+  return (
+    <>
+      <Tooltip label={tooltip} side="right" portal>
+        <button
+          type="button"
+          className={css.launcher}
+          data-avenlo-skydive-launcher=""
+          data-active={enabled ? '' : undefined}
+          data-error={visibleFailure ? '' : undefined}
+          aria-pressed={enabled}
+          aria-label={ariaLabel}
+          disabled={!enabled && (pending !== null || !ready)}
+          onClick={() => { toggleSkydive() }}
+        >
+          <SkydiveCloudGlyph active={enabled} />
+        </button>
+      </Tooltip>
+
+      {!enabled && (visibleFailure || notice?.id === target.id) && createPortal(
+        <div className={css.notice} role={visibleFailure ? 'alert' : 'status'}>
+          {visibleFailure ? t(failureKey[visibleFailure.kind]) : notice?.text}
+          {visibleFailure && (
+            <button type="button" disabled={!ready} onClick={() => { void perform({ ...visibleFailure }) }}>
+              {t('settingsRetryButton')}
+            </button>
+          )}
+        </div>, document.body,
+      )}
+      <SkydiveFloatingBar
+        t={t}
+        state={state}
+        enabled={enabled && !native.available}
+        onMicrophone={toggleMicrophone}
+        onStop={() => { run('stop') }}
+        onExit={() => { run('exit') }}
+      />
+    </>
+  )
+}

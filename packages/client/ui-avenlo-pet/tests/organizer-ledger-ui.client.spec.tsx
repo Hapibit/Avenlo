@@ -215,13 +215,19 @@ describe('PetOrganizerLedgerSection visual history ledger UI', () => {
 
     const searchInput = within(ledger).getByPlaceholderText(zh.organizerLedgerSearchPlaceholder)
     fireEvent.change(searchInput, { target: { value: '模板素材' } })
-    expect(ledger.querySelectorAll('[data-ledger-entry-id]')).toHaveLength(1)
-    expect(ledger.querySelector('[data-ledger-entry-id="org-2"]')).not.toBeNull()
+    await waitFor(() => {
+      expect(ledger.querySelectorAll('[data-ledger-entry-id]')).toHaveLength(1)
+      expect(ledger.querySelector('[data-ledger-entry-id="org-2"]')).not.toBeNull()
+    })
 
     fireEvent.change(searchInput, { target: { value: 'does-not-exist' } })
-    expect(within(ledger).getByText(zh.organizerLedgerNoMatches)).toBeTruthy()
+    await waitFor(() => {
+      expect(within(ledger).getByText(zh.organizerLedgerNoMatches)).toBeTruthy()
+    })
     fireEvent.click(within(ledger).getByRole('button', { name: zh.organizerLedgerClearSearch }))
-    expect(ledger.querySelectorAll('[data-ledger-entry-id]')).toHaveLength(3)
+    await waitFor(() => {
+      expect(ledger.querySelectorAll('[data-ledger-entry-id]')).toHaveLength(3)
+    })
 
     // Refresh button triggers reload
     const callsBeforeRefresh = listOrganizedEntries.mock.calls.length

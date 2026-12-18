@@ -15,6 +15,8 @@
   padding: 0 8px;
   border: 0.5px solid transparent;
   border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
   font-size: 13px;
   font-weight: 500;
   line-height: 20px;
@@ -26,23 +28,8 @@
   transform: scale(0.97);
 }
 
-.chipIdle {
-  background: transparent;
-  color: var(--dsw-alias-label-primary-dimmed);
-}
-
-.chipActive {
-  background: var(--dsw-alias-state-business-tertiary);
-  color: var(--dsw-alias-state-business-primary);
-}
-
 @media (hover: hover) and (pointer: fine) {
-  .chipIdle:hover:not(:disabled) {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
-  }
-
-  .chipActive:hover:not(:disabled) {
+  .chip:hover:not(:disabled) {
     background: color-mix(
       in oklab,
       var(--dsw-alias-state-business-tertiary),
@@ -83,13 +70,13 @@
 }
 
 .hoverGlyph,
-.chipActive:hover:not(:disabled) .restGlyph,
-.chipActive:focus-visible .restGlyph {
+.chip:hover:not(:disabled) .restGlyph,
+.chip:focus-visible .restGlyph {
   display: none;
 }
 
-.chipActive:hover:not(:disabled) .hoverGlyph,
-.chipActive:focus-visible .hoverGlyph {
+.chip:hover:not(:disabled) .hoverGlyph,
+.chip:focus-visible .hoverGlyph {
   display: block;
 }
 

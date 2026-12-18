@@ -88,7 +88,6 @@ export const zh = {
   teachingStyleAnalogy: '类比直观',
   teachingStyleHandsOn: '动手实验',
   teachingStyleConcise: '极简直达',
-  ahaNextDistillGraph: '沉淀到图',
   ahaNextBoundaryVariant: '看边界变式',
   ahaNextRememberBreakthrough: '记住这个突破',
   ahaBoundaryVariantWithStatePrompt:
@@ -209,7 +208,6 @@ export const en: Record<ExplainUiKey, string> = {
   teachingStyleAnalogy: 'Analogy-first',
   teachingStyleHandsOn: 'Hands-on lab',
   teachingStyleConcise: 'Concise & direct',
-  ahaNextDistillGraph: 'Save to graph',
   ahaNextBoundaryVariant: 'Boundary variant',
   ahaNextRememberBreakthrough: 'Remember breakthrough',
   ahaBoundaryVariantWithStatePrompt:

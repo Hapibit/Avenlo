@@ -1,6 +1,9 @@
 /** Source-safe boundary between generated Remote contributions and the UI. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, unwrapDynamicReply,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-avenlo-memory/remote'
@@ -13,9 +16,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type { MemoryDreamHygieneResult, MemoryHealthReport, MemoryId, MemoryRecord, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type {
-  CompanionAmbientNow,
-  CompanionAmbientPromiseItem,
-  CompanionAmbientTimelineItem,
+  CompanionAmbientNow, CompanionAmbientPromiseItem, CompanionAmbientTimelineItem,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createMemoryEmbeddingSettings, type MemoryProfileConfig } from './embedding-settings.ts'
@@ -26,10 +27,7 @@ import { createPanicController, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
 import { ownerMemoryResourceProvider, memoryResourceProvider, lifestyleResourceProvider } from './resource.ts'
 import { COMPANION_PANEL_ID, CompanionIcon, CompanionPage } from './CompanionPage.tsx'
 import type {
-  CompanionCapsuleRuntime,
-  CompanionConsolidateResult,
-  CompanionProactiveBudget,
-  CompanionVibePreset,
+  CompanionCapsuleRuntime, CompanionConsolidateResult, CompanionProactiveBudget, CompanionVibePreset,
 } from './CompanionCapsule.tsx'
 import type { MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import { NS, en, zh } from './locales.ts'
@@ -54,10 +52,9 @@ import type {
   MemoryEntryInjected,
   MemoryOwnerInjected,
   MemoryPendingSuggestionsSummary,
-  MemorySettingsInjected,
-  PersonalTodo,
-  PersonalTodoActions,
+  MemorySettingsInjected, PersonalTodo, PersonalTodoActions,
 } from './types.ts'
+import { bindMemoryV4EntryActions } from './v4-actions.ts'
 import { parseBodyActionOutcome } from './body-action-outcome.ts'
 import { requestStyleTrial } from './style-trial.ts'
 
@@ -71,23 +68,7 @@ const VIBE_PROACTIVITY_FALLBACK: Readonly<Record<CompanionVibePreset, number>> =
   'chatty-clingy': 85,
 }
 
-function replyValue<T>(reply: RemoteResult<T>): T {
-  if (!reply.ok) throw reply.error
-  return reply.value
-}
-
-function unwrapDynamicReply(raw: unknown): unknown {
-  if (raw !== null && typeof raw === 'object' && 'ok' in raw && typeof Reflect.get(raw, 'ok') === 'boolean') {
-    if (Reflect.get(raw, 'ok') === false) {
-      const err: unknown = Reflect.get(raw, 'error')
-      throw err instanceof Error ? err : new Error(typeof err === 'string' && err.length > 0 ? err : 'Remote request failed')
-    }
-    return Reflect.get(raw, 'value')
-  }
-  return raw
-}
-
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
+function isRecordObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
@@ -95,14 +76,37 @@ function isVibePreset(value: unknown): value is CompanionVibePreset {
   return value === 'focus-silent' || value === 'quiet-companion' || value === 'normal-buddy' || value === 'chatty-clingy'
 }
 
-function getOptionalMethod(
-  target: object,
+type DebugLogger = { debug(message: string, ...args: unknown[]): void }
+
+function finiteNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+}
+
+function callBestEffort(
+  logger: DebugLogger | undefined,
+  label: string,
+  target: unknown,
   name: string,
-): ((...args: readonly unknown[]) => unknown) | undefined {
-  const candidate: unknown = Reflect.get(target, name)
-  return typeof candidate === 'function'
-    ? (candidate as (...args: readonly unknown[]) => unknown)
-    : undefined
+  signal: AbortSignal | undefined,
+  ...args: readonly unknown[]
+): void {
+  void callOptionalMethod(target, name, ...args).catch((error: unknown) => {
+    logOptionalError(logger, label, error, signal)
+  })
+}
+
+function isAbortError(error: unknown): boolean {
+  return (error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException))
+    && error.name === 'AbortError'
+}
+
+function logOptionalError(logger: DebugLogger | undefined, context: string, error: unknown, signal?: AbortSignal): void {
+  if (signal?.aborted || isAbortError(error)) return
+  logger?.debug('%s: %s', context, error instanceof Error ? error.message : String(error))
 }
 
 function emptyMemoryHealthReport(): MemoryHealthReport {
@@ -170,8 +174,9 @@ function optionalCompanion(ctx: Context): Context['remote']['avenloCompanion'] |
 function optionalService(ctx: Context, name: string): Record<string, unknown> | undefined {
   try {
     const target: unknown = (ctx.get as (key: string) => unknown)(name)
-    return isObjectRecord(target) ? target : undefined
-  } catch {
+    return isRecordObject(target) ? target : undefined
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, `optionalService(${name})`, error)
     return undefined
   }
 }
@@ -339,96 +344,32 @@ function registerUi(ctx: Context): void {
     inject: (): MemoryOwnerInjected => ({
       ...optionalCompanion(ctx) === undefined ? {} : { companionActions: humanCompanionActions(ctx, liveExpression) },
       todoActions: personalTodoActions(ctx),
-      getProactiveBudget: (signal, sessionId) => readProactiveBudgetFromRemotes(ctx, sessionId, signal),
-      setProactiveBudget: (patch, signal) => writeProactiveBudgetToRemotes(ctx, patch, signal, liveExpression),
-      consolidateNow: (sessionId, trigger, signal) =>
-        runConsolidateNowOnRemote(ctx.remote.avenloMemory, sessionId, trigger, signal, liveExpression),
-      getCueStatus: async (sessionId, signal) =>
-        (await readCueStatusFromRemote(ctx.remote.avenloMemory, sessionId, signal, liveExpression))
-        ?? { count: 0, shouldPrompt: false },
-      getPetDigest: (signal, sessionId) => readPetDigestFromRemote(ctx, ctx.remote.avenloMemory, sessionId, signal),
-      getDailyBriefing: (signal, sessionId) => readDailyBriefingFromRemotes(ctx, sessionId, signal),
+      ...sharedCompanionBriefingActions(ctx, liveExpression),
       subscribeChanges,
-      listEscalations: (sessionId, signal) => listEscalationsFromCompanion(ctx, sessionId, signal),
-      acknowledgeEscalation: (id, signal) => acknowledgeEscalationOnCompanion(ctx, id, signal),
-      requestReview: async (sessionId, signal) => replyValue(await ctx.remote.avenloMemory.requestReview(sessionId, signal)),
-      verifyLedger: async signal => replyValue(await ctx.remote.avenloMemory.verifyLedger(signal)),
-      inspectHealth: async (signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'inspectOwnerHealth')
-        if (fn === undefined) return emptyMemoryHealthReport()
-        return replyValue(await (
-          fn.call(ctx.remote.avenloMemory, signal) as ReturnType<typeof ctx.remote.avenloMemory.inspectOwnerHealth>
-        ))
-      },
-      runDreamHygiene: async (signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'runOwnerDreamHygiene')
-        if (fn === undefined) return emptyDreamHygieneResult()
-        return replyValue(await (
-          fn.call(ctx.remote.avenloMemory, signal) as ReturnType<typeof ctx.remote.avenloMemory.runOwnerDreamHygiene>
-        ))
-      },
-      promoteToGlobal: async (id, signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'moveOrPromoteOwner')
-        if (fn === undefined) return {}
-        replyValue(await (fn.call(ctx.remote.avenloMemory, id, { scope: { kind: 'global' } }, signal) as ReturnType<typeof ctx.remote.avenloMemory.moveOrPromoteOwner>))
-        return {}
-      },
-      reverifyRecord: async (id, signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'moveOrPromoteOwner')
-        if (fn === undefined) return {}
-        const callResult = await (
-          fn.call(ctx.remote.avenloMemory, id, {}, signal) as ReturnType<typeof ctx.remote.avenloMemory.moveOrPromoteOwner>
-        )
-        replyValue(callResult)
-        return {}
-      },
-      listDueStudyReviews: (signal, limit = 10) =>
-        readDueStudyReviewsFromRemote(ctx.remote.avenloMemory, undefined, limit, signal),
-      recordStudyReview: async (id, rating, signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'recordOwnerStudyReview')
-        if (fn === undefined) return {}
-        const callResult = await (
-          fn.call(ctx.remote.avenloMemory, id, rating, signal) as ReturnType<typeof ctx.remote.avenloMemory.recordOwnerStudyReview>
-        )
-        const res = replyValue(callResult)
-        return { promotedToMastered: res.promotedToMastered }
-      },
-      listPendingSuggestions: (sessionId, signal) =>
-        readPendingSuggestionsFromRemote(ctx.remote.avenloMemory, sessionId, signal),
-      settlePendingSuggestions: (sessionId, signal) =>
-        settlePendingSuggestionsOnRemote(ctx.remote.avenloMemory, sessionId, signal),
-      dismissPendingSuggestions: (sessionId, signal) =>
-        dismissPendingSuggestionsOnRemote(ctx.remote.avenloMemory, sessionId, signal),
-      rollbackCausalClosure: async (targetId, signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'rollbackOwnerCausalClosure')
-        if (fn === undefined) return {}
-        const callResult = await (
-          fn.call(ctx.remote.avenloMemory, targetId, signal) as ReturnType<typeof ctx.remote.avenloMemory.rollbackOwnerCausalClosure>
-        )
-        replyValue(callResult)
-        return {}
-      },
-      scanLocalCardEdits: async (signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'scanLocalCardEdits')
-        if (fn === undefined) return { scannedFiles: 0, diffs: [], bulkDeleteTripped: false, deletedRatio: 0 }
-        return replyValue(await (fn.call(ctx.remote.avenloMemory, signal) as ReturnType<typeof ctx.remote.avenloMemory.scanLocalCardEdits>))
-      },
-      commitLocalCardEdits: async (diffs, signal) => {
-        const fn = getOptionalMethod(ctx.remote.avenloMemory, 'commitLocalCardEdits')
-        if (fn === undefined) return { updated: 0, deleted: 0, skipped: 0 }
-        const callResult = await (
-          fn.call(ctx.remote.avenloMemory, [...diffs], signal) as ReturnType<typeof ctx.remote.avenloMemory.commitLocalCardEdits>
-        )
-        return replyValue(callResult)
-      },
+      ...sharedMemoryEntryActions(ctx, undefined),
+      requestReview: async (sessionId, signal) => unwrapDynamicReply(await ctx.remote.avenloMemory.requestReview(sessionId, signal)),
+      verifyLedger: async signal => unwrapDynamicReply(await ctx.remote.avenloMemory.verifyLedger(signal)),
+      scanLocalCardEdits: async signal =>
+        await callOptionalMethod<Awaited<ReturnType<NonNullable<MemoryOwnerInjected['scanLocalCardEdits']>>>>(
+          ctx.remote.avenloMemory,
+          'scanLocalCardEdits',
+          signal,
+        ) ?? { scannedFiles: 0, diffs: [], bulkDeleteTripped: false, deletedRatio: 0 },
+      commitLocalCardEdits: async (diffs, signal) =>
+        await callOptionalMethod<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>(
+          ctx.remote.avenloMemory,
+          'commitLocalCardEdits',
+          [...diffs],
+          signal,
+        ) ?? { updated: 0, deleted: 0, skipped: 0 },
       setMemoryPreference: async (id, update, expected, signal) => {
-        replyValue(await ctx.remote.avenloMemory.setOwnerPreference(id, update, expected, signal))
+        unwrapDynamicReply(await ctx.remote.avenloMemory.setOwnerPreference(id, update, expected, signal))
       },
-      prepareMemory: async (command, signal) => replyValue(await ctx.remote.avenloMemory.prepareOwner(command, signal)),
-      commitMemory: async (id, signal) => replyValue(await ctx.remote.avenloMemory.commitOwner(id, signal)),
-      cancelMemory: async (id, signal) => { replyValue(await ctx.remote.avenloMemory.cancelOwner(id, signal)) },
-      removeRecent: async (id, signal) => { replyValue(await ctx.remote.avenloMemory.removeOwnerRecent(id, signal)) },
-      unshareRecent: async (id, signal) => { replyValue(await ctx.remote.avenloMemory.unshareOwnerRecent(id, signal)) },
+      prepareMemory: async (command, signal) => unwrapDynamicReply(await ctx.remote.avenloMemory.prepareOwner(command, signal)),
+      commitMemory: async (id, signal) => unwrapDynamicReply(await ctx.remote.avenloMemory.commitOwner(id, signal)),
+      cancelMemory: async (id, signal) => { unwrapDynamicReply(await ctx.remote.avenloMemory.cancelOwner(id, signal)) },
+      removeRecent: async (id, signal) => { unwrapDynamicReply(await ctx.remote.avenloMemory.removeOwnerRecent(id, signal)) },
+      unshareRecent: async (id, signal) => { unwrapDynamicReply(await ctx.remote.avenloMemory.unshareOwnerRecent(id, signal)) },
     }),
   }, CompanionPage))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
@@ -446,12 +387,10 @@ function registerUi(ctx: Context): void {
 
   const undoMemoryWrite = async (sessionId: SessionId, memoryId: string, signal: AbortSignal): Promise<void> => {
     const memoryRemote = ctx.remote.avenloMemory as MemoryRemoteWithRevert
-    replyValue(await memoryRemote.revertWrite(sessionId, memoryId as MemoryId, signal))
+    unwrapDynamicReply(await memoryRemote.revertWrite(sessionId, memoryId as MemoryId, signal))
   }
   const muteMemoryForSession = async (sessionId: SessionId, memoryId: string, signal: AbortSignal): Promise<void> => {
-    const muteFn = getOptionalMethod(ctx.remote.avenloMemory, 'muteRecordForSession')
-    if (muteFn === undefined) return
-    unwrapDynamicReply(await Promise.resolve(muteFn.call(ctx.remote.avenloMemory, sessionId, memoryId as MemoryId, signal)))
+    await callOptionalMethod(ctx.remote.avenloMemory, 'muteRecordForSession', sessionId, memoryId as MemoryId, signal)
   }
   const openMemoryPanel = (sessionId: SessionId): void => {
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
@@ -487,32 +426,17 @@ function registerUi(ctx: Context): void {
       const remote = optionalCompanion(ctx)
       if (remote === undefined) return
       const companionRemote: CompanionRemoteWithPanic = remote
-      if (silent) {
-        const reply = typeof companionRemote.panicSilence === 'function'
-          ? await companionRemote.panicSilence(signal)
-          : await companionRemote.setSilent(true, signal)
-        replyValue(reply)
+      if (silent && getOptionalMethod(companionRemote, 'panicSilence') !== undefined) {
+        await callOptionalMethod(companionRemote, 'panicSilence', signal)
         return
       }
-      replyValue(await companionRemote.setSilent(false, signal))
+      unwrapDynamicReply(await companionRemote.setSilent(silent, signal))
     },
     stopAllVoice: async () => {
-      const voice = ctx.get('avenloVoice') as { stopAllSessions?: () => unknown } | undefined
-      if (typeof voice?.stopAllSessions === 'function') {
-        await Promise.resolve(voice.stopAllSessions())
-      }
+      await callOptionalMethod(ctx.get('avenloVoice'), 'stopAllSessions')
     },
     revokeAllObservation: async (signal) => {
-      const obs = (ctx.get as (key: string) => { revokeAll?: (sig: AbortSignal) => unknown } | undefined)(
-        'remote.avenloObservation',
-      )
-      if (typeof obs?.revokeAll === 'function') {
-        const res: unknown = await Promise.resolve(obs.revokeAll(signal))
-        if (res !== null && typeof res === 'object' && Reflect.get(res, 'ok') === false) {
-          const err: unknown = Reflect.get(res, 'error')
-          throw err instanceof Error ? err : new Error(typeof err === 'string' && err.length > 0 ? err : 'Failed to revoke observation')
-        }
-      }
+      await callOptionalMethod((ctx.get as (key: string) => unknown)('remote.avenloObservation'), 'revokeAll', signal)
     },
   })
   ctx.effect(() => {
@@ -553,14 +477,14 @@ function registerUi(ctx: Context): void {
     const bridgeAbort = new AbortController()
     const recentSent = new Map<string, number>()
     const forwardLearningReaction = (raw: unknown): void => {
-      if (bridgeAbort.signal.aborted || !isObjectRecord(raw)) return
-      const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : ''
+      if (bridgeAbort.signal.aborted || !isRecordObject(raw)) return
+      const sessionId = nonEmptyString(raw.sessionId) ?? ''
       const kind = raw.kind
-      const topic = typeof raw.topic === 'string' ? raw.topic.trim() : ''
+      const topic = nonEmptyString(raw.topic) ?? ''
       if (!sessionId || !topic || (kind !== 'explored' && kind !== 'aha' && kind !== 'confused')) return
-      const title = typeof raw.title === 'string' && raw.title.trim().length > 0 ? raw.title.trim() : undefined
-      const detail = typeof raw.detail === 'string' && raw.detail.trim().length > 0 ? raw.detail.trim() : undefined
-      const callId = typeof raw.callId === 'string' ? raw.callId.trim() : ''
+      const title = nonEmptyString(raw.title)
+      const detail = nonEmptyString(raw.detail)
+      const callId = nonEmptyString(raw.callId) ?? ''
       const now = Date.now()
       for (const [key, exp] of recentSent) {
         if (exp <= now) recentSent.delete(key)
@@ -568,30 +492,30 @@ function registerUi(ctx: Context): void {
       const dedupKey = `${sessionId}|${callId}|${kind}|${topic}|${detail ?? ''}`
       if (recentSent.has(dedupKey)) return
       recentSent.set(dedupKey, now + 1500)
-      const companion = optionalCompanion(ctx)
-      const recordFn = companion === undefined ? undefined : getOptionalMethod(companion, 'recordLearningSignal')
-      if (recordFn !== undefined) {
-        void Promise.resolve(
-          recordFn.call(companion, sessionId, kind, topic, title, detail, bridgeAbort.signal),
-        ).catch(() => {})
-      }
+      callBestEffort(
+        ctx.logger,
+        'companion.recordLearningSignal',
+        optionalCompanion(ctx),
+        'recordLearningSignal',
+        bridgeAbort.signal,
+        sessionId,
+        kind,
+        topic,
+        title,
+        detail,
+        bridgeAbort.signal,
+      )
       if (kind === 'aha' || kind === 'confused') {
-        const memoryExplainFn = getOptionalMethod(ctx.remote.avenloMemory, 'recordExplainReaction')
-        if (memoryExplainFn !== undefined) {
-          void Promise.resolve(
-            memoryExplainFn.call(
-              ctx.remote.avenloMemory,
-              sessionId,
-              {
-                kind,
-                topic,
-                ...(title === undefined ? {} : { title }),
-                ...(detail === undefined ? {} : { detail }),
-              },
-              bridgeAbort.signal,
-            ),
-          ).catch(() => {})
-        }
+        callBestEffort(
+          ctx.logger,
+          'avenloMemory.recordExplainReaction',
+          ctx.remote.avenloMemory,
+          'recordExplainReaction',
+          bridgeAbort.signal,
+          sessionId,
+          pickDefined({ kind, topic, title, detail }),
+          bridgeAbort.signal,
+        )
       }
     }
     const onWindowExplainReaction = (event: Event): void => {
@@ -643,30 +567,16 @@ function registerUi(ctx: Context): void {
       void panic.toggle(muted)
     }
     const onProactiveSyncEvent = (event: Event) => {
-      const custom = event as CustomEvent<Record<string, unknown> | null | undefined>
-      const detail = custom.detail
-      if (!isObjectRecord(detail)) return
-      const preset = detail.vibePreset
-      if (isVibePreset(preset)) {
-        const companion = optionalCompanion(ctx)
-        const setVibe = companion !== undefined ? getOptionalMethod(companion, 'setVibePreset') : undefined
-        if (setVibe !== undefined && companion !== undefined) {
-          void Promise.resolve(setVibe.call(companion, preset, syncAbort.signal)).catch(() => {})
-        }
+      const detail = (event as CustomEvent<Record<string, unknown> | null | undefined>).detail
+      if (!isRecordObject(detail)) return
+      if (isVibePreset(detail.vibePreset)) {
+        callBestEffort(ctx.logger, 'companion.setVibePreset', optionalCompanion(ctx), 'setVibePreset', syncAbort.signal, detail.vibePreset, syncAbort.signal)
       }
       if (typeof detail.ambientSightEnabled === 'boolean') {
-        const obs = optionalService(ctx, 'remote.avenloObservation')
-        const setAmbient = obs !== undefined ? getOptionalMethod(obs, 'setAmbientEnabled') : undefined
-        if (setAmbient !== undefined && obs !== undefined) {
-          void Promise.resolve(setAmbient.call(obs, detail.ambientSightEnabled, syncAbort.signal)).catch(() => {})
-        }
+        callBestEffort(ctx.logger, 'avenloObservation.setAmbientEnabled', optionalService(ctx, 'remote.avenloObservation'), 'setAmbientEnabled', syncAbort.signal, detail.ambientSightEnabled, syncAbort.signal)
       }
       if (detail.source !== 'pet-settings') {
-        const pet = optionalService(ctx, 'remote.avenloPet')
-        const setProactive = pet !== undefined ? getOptionalMethod(pet, 'setProactiveSettings') : undefined
-        if (setProactive !== undefined && pet !== undefined) {
-          void Promise.resolve(setProactive.call(pet, detail, syncAbort.signal)).catch(() => {})
-        }
+        callBestEffort(ctx.logger, 'avenloPet.setProactiveSettings', optionalService(ctx, 'remote.avenloPet'), 'setProactiveSettings', syncAbort.signal, detail, syncAbort.signal)
       }
     }
     if (typeof window !== 'undefined') {
@@ -702,20 +612,16 @@ function registerUi(ctx: Context): void {
         readStorageDir: async (signal?: AbortSignal) => {
           try {
             const raw = await ctx.remote.avenloMemory.ownerOverview('all', 0, 0, 0, 0, signal ?? new AbortController().signal)
-            const overview = replyValue(raw)
-            return typeof overview.storageDir === 'string' && overview.storageDir.trim() !== ''
-              ? overview.storageDir
-              : undefined
-          } catch {
+            const overview = unwrapDynamicReply(raw)
+            return nonEmptyString(overview.storageDir)
+          } catch (error: unknown) {
+            logOptionalError(ctx.logger, 'avenloMemory.readStorageDir', error, signal)
             return undefined
           }
         },
         warmVectors: async (signal?: AbortSignal) => {
-          const fn = getOptionalMethod(ctx.remote.avenloMemory, 'warmVectors')
-          if (fn === undefined) return { warmed: 0, skipped: true }
-          const raw = await Promise.resolve(fn.call(ctx.remote.avenloMemory, signal ?? new AbortController().signal))
-          const val = unwrapDynamicReply(raw)
-          if (isObjectRecord(val) && typeof val.warmed === 'number') {
+          const val = await callOptionalMethod(ctx.remote.avenloMemory, 'warmVectors', signal ?? new AbortController().signal)
+          if (isPlainRecord(val) && typeof val.warmed === 'number') {
             return { warmed: val.warmed, skipped: val.skipped === true }
           }
           return { warmed: 0, skipped: true }
@@ -726,55 +632,54 @@ function registerUi(ctx: Context): void {
 }
 
 function parseProactiveReply(raw: unknown): Partial<CompanionProactiveBudget> {
-  if (!isObjectRecord(raw)) return {}
-  return {
-    ...(typeof raw.enabled === 'boolean' ? { enabled: raw.enabled } : {}),
-    ...(isVibePreset(raw.vibePreset) ? { vibePreset: raw.vibePreset } : {}),
-    ...(typeof raw.ambientSightEnabled === 'boolean' ? { ambientSightEnabled: raw.ambientSightEnabled } : {}),
-    ...(typeof raw.voiceEnabled === 'boolean' ? { voiceEnabled: raw.voiceEnabled } : {}),
-    ...(typeof raw.voiceHotkey === 'string' ? { voiceHotkey: raw.voiceHotkey } : {}),
-    ...(typeof raw.dailyTurnsUsed === 'number' && Number.isFinite(raw.dailyTurnsUsed) ? { dailyTurnsUsed: raw.dailyTurnsUsed } : {}),
-    ...(typeof raw.dailyTokensUsed === 'number' && Number.isFinite(raw.dailyTokensUsed) ? { dailyTokensUsed: raw.dailyTokensUsed } : {}),
-    ...(typeof raw.dailyMaxTurns === 'number' && Number.isFinite(raw.dailyMaxTurns) ? { dailyMaxTurns: raw.dailyMaxTurns } : {}),
-    ...(typeof raw.dailyMaxTokens === 'number' && Number.isFinite(raw.dailyMaxTokens) ? { dailyMaxTokens: raw.dailyMaxTokens } : {}),
-  }
+  if (!isPlainRecord(raw)) return {}
+  return pickDefined({
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : undefined,
+    vibePreset: isVibePreset(raw.vibePreset) ? raw.vibePreset : undefined,
+    ambientSightEnabled: typeof raw.ambientSightEnabled === 'boolean' ? raw.ambientSightEnabled : undefined,
+    voiceEnabled: typeof raw.voiceEnabled === 'boolean' ? raw.voiceEnabled : undefined,
+    voiceHotkey: typeof raw.voiceHotkey === 'string' ? raw.voiceHotkey : undefined,
+    dailyTurnsUsed: finiteNum(raw.dailyTurnsUsed),
+    dailyTokensUsed: finiteNum(raw.dailyTokensUsed),
+    dailyMaxTurns: finiteNum(raw.dailyMaxTurns),
+    dailyMaxTokens: finiteNum(raw.dailyMaxTokens),
+  })
 }
 
-async function readInitialPetSnapshot(pet: Record<string, unknown>, signal: AbortSignal): Promise<Partial<CompanionProactiveBudget>> {
+async function readInitialPetSnapshot(
+  pet: Record<string, unknown>,
+  signal: AbortSignal,
+  logger?: DebugLogger,
+): Promise<Partial<CompanionProactiveBudget>> {
   const watchFn = getOptionalMethod(pet, 'watch')
   if (watchFn === undefined) return {}
   const firstFrameAbort = new AbortController()
   const combined = AbortSignal.any([signal, firstFrameAbort.signal])
   try {
     const iterable = watchFn.call(pet, combined)
-    if (!isObjectRecord(iterable) || typeof Reflect.get(iterable, Symbol.asyncIterator) !== 'function') return {}
+    if (!isRecordObject(iterable) || typeof Reflect.get(iterable, Symbol.asyncIterator) !== 'function') return {}
     const iteratorFactory = Reflect.get(iterable, Symbol.asyncIterator) as () => AsyncIterator<unknown>
     const iterator = iteratorFactory.call(iterable)
     try {
       const step = await iterator.next()
-      if (step.done || !isObjectRecord(step.value)) return {}
-      const profile: unknown = Reflect.get(step.value, 'profile')
-      if (!isObjectRecord(profile)) return {}
-      const proactiveChat: unknown = Reflect.get(profile, 'proactiveChat')
-      const chatRecord = isObjectRecord(proactiveChat) ? proactiveChat : undefined
-      return {
-        ...(typeof chatRecord?.enabled === 'boolean' ? { enabled: chatRecord.enabled } : {}),
-        ...(isVibePreset(chatRecord?.vibePreset) ? { vibePreset: chatRecord.vibePreset } : {}),
-        ...(typeof profile.ambientSightEnabled === 'boolean' ? { ambientSightEnabled: profile.ambientSightEnabled } : {}),
-        ...(typeof chatRecord?.voiceEnabled === 'boolean' ? { voiceEnabled: chatRecord.voiceEnabled } : {}),
-        ...(typeof chatRecord?.voiceHotkey === 'string' ? { voiceHotkey: chatRecord.voiceHotkey } : {}),
-        ...(typeof chatRecord?.dailyMaxTurns === 'number' && Number.isFinite(chatRecord.dailyMaxTurns)
-          ? { dailyMaxTurns: chatRecord.dailyMaxTurns }
-          : {}),
-        ...(typeof chatRecord?.dailyMaxTokens === 'number' && Number.isFinite(chatRecord.dailyMaxTokens)
-          ? { dailyMaxTokens: chatRecord.dailyMaxTokens }
-          : {}),
-      }
+      if (step.done || !isPlainRecord(step.value)) return {}
+      const profile = isPlainRecord(step.value.profile) ? step.value.profile : undefined
+      if (profile === undefined) return {}
+      const chatRecord = isPlainRecord(profile.proactiveChat) ? profile.proactiveChat : undefined
+      return pickDefined({
+        ...parseProactiveReply(chatRecord),
+        ambientSightEnabled: typeof profile.ambientSightEnabled === 'boolean' ? profile.ambientSightEnabled : undefined,
+        dailyTurnsUsed: undefined,
+        dailyTokensUsed: undefined,
+      })
     } finally {
       firstFrameAbort.abort()
-      void iterator.return?.().catch(() => {})
+      void iterator.return?.().catch((error: unknown) => {
+        logOptionalError(logger, 'avenloPet.watch.return', error, firstFrameAbort.signal)
+      })
     }
-  } catch {
+  } catch (error: unknown) {
+    logOptionalError(logger, 'avenloPet.readInitialSnapshot', error, signal)
     return {}
   }
 }
@@ -786,18 +691,12 @@ function createCapsuleRuntime(
 ): CompanionCapsuleRuntime {
   const memoryRemote = ctx.remote.avenloMemory
   const reviewDraftSingle = async (id: string, approve: boolean, signal: AbortSignal): Promise<void> => {
-    if (!approve) {
-      const rejectMethod = getOptionalMethod(memoryRemote, 'reject')
-      if (rejectMethod !== undefined) {
-        unwrapDynamicReply(await Promise.resolve(rejectMethod.call(memoryRemote, sessionId, [id], signal)))
-        return
-      }
+    if (!approve && getOptionalMethod(memoryRemote, 'reject') !== undefined) {
+      await callOptionalMethod(memoryRemote, 'reject', sessionId, [id], signal)
+      return
     }
-    const prepareOwner = getOptionalMethod(memoryRemote, 'prepareOwner')
-    const commitOwner = getOptionalMethod(memoryRemote, 'commitOwner')
-    const cancelOwner = getOptionalMethod(memoryRemote, 'cancelOwner')
-    if (prepareOwner !== undefined && commitOwner !== undefined) {
-      const plan = replyValue(await memoryRemote.prepareOwner({
+    if (getOptionalMethod(memoryRemote, 'prepareOwner') !== undefined && getOptionalMethod(memoryRemote, 'commitOwner') !== undefined) {
+      const plan = unwrapDynamicReply(await memoryRemote.prepareOwner({
         kind: 'review',
         approveIds: approve ? [id as MemoryId] : [],
         rejectIds: approve ? [] : [id as MemoryId],
@@ -805,19 +704,17 @@ function createCapsuleRuntime(
       let committed = false
       try {
         signal.throwIfAborted()
-        replyValue(await memoryRemote.commitOwner(plan.id, signal))
+        unwrapDynamicReply(await memoryRemote.commitOwner(plan.id, signal))
         committed = true
         return
       } finally {
-        if (!committed && cancelOwner !== undefined) {
-          void Promise.resolve(cancelOwner.call(memoryRemote, plan.id, new AbortController().signal)).catch(() => {})
+        if (!committed) {
+          callBestEffort(ctx.logger, 'avenloMemory.cancelOwner', memoryRemote, 'cancelOwner', undefined, plan.id, new AbortController().signal)
         }
       }
     }
-    if (!approve) {
-      throw new Error('memory: reject unavailable')
-    }
-    replyValue(await memoryRemote.review(sessionId, [id as MemoryId], signal))
+    if (!approve) throw new Error('memory: reject unavailable')
+    unwrapDynamicReply(await memoryRemote.review(sessionId, [id as MemoryId], signal))
   }
 
   return {
@@ -826,75 +723,63 @@ function createCapsuleRuntime(
     async readCapsuleStatus(targetSessionId, signal) {
       const effectiveSession = targetSessionId ?? sessionId
       const [cueStatus, pendingDraftsCount, proactive, dueReviews] = await Promise.all([
-        readCueStatusFromRemote(memoryRemote, effectiveSession, signal),
-        readPendingDraftCountFromRemote(memoryRemote, effectiveSession, signal),
+        readCueStatusFromRemote(memoryRemote, effectiveSession, signal, undefined, ctx.logger),
+        readPendingDraftCountFromRemote(memoryRemote, effectiveSession, signal, ctx.logger),
         readProactiveBudgetFromRemotes(ctx, effectiveSession, signal),
-        readDueStudyReviewsFromRemote(memoryRemote, effectiveSession, 10, signal),
+        readDueStudyReviewsFromRemote(memoryRemote, effectiveSession, 10, signal, ctx.logger),
       ])
       liveExpression.update({ pendingCount: (cueStatus?.count ?? 0) + pendingDraftsCount }, effectiveSession)
       let teachingStyle: CompanionTeachingStyle | undefined
-      const companion = optionalCompanion(ctx)
-      const readHero = companion === undefined ? undefined : getOptionalMethod(companion, 'getLifeHeroSnapshot')
-      if (readHero !== undefined && companion !== undefined) {
-        try {
-          const rawHero = unwrapDynamicReply(await Promise.resolve(readHero.call(companion, effectiveSession, signal)))
-          if (isObjectRecord(rawHero)) {
-            teachingStyle = parseLifeHeroSnapshot(rawHero).teachingStyle
-          }
-        } catch {
-          // 教学风格读取失败时静默回退默认档位，不阻断胶囊面板。
-        }
+      try {
+        const rawHero = await callOptionalMethod(optionalCompanion(ctx), 'getLifeHeroSnapshot', effectiveSession, signal)
+        if (isPlainRecord(rawHero)) teachingStyle = parseLifeHeroSnapshot(rawHero).teachingStyle
+      } catch (error: unknown) {
+        logOptionalError(ctx.logger, 'companion.getLifeHeroSnapshot', error, signal)
       }
       let sessionLens: SessionMemoryLens | undefined
-      const getPolicyFn = getOptionalMethod(memoryRemote, 'getSessionPolicy')
-      if (getPolicyFn !== undefined) {
-        try {
-          const rawPolicy = unwrapDynamicReply(await Promise.resolve(getPolicyFn.call(memoryRemote, effectiveSession, signal)))
-          if (isObjectRecord(rawPolicy)) {
-            const rawLens = rawPolicy.lens
-            if (rawLens === 'full' || rawLens === 'workspace' || rawLens === 'incognito') {
-              sessionLens = rawLens
-              liveExpression.update({ sessionLens: rawLens }, effectiveSession)
-            }
-          }
-        } catch {
-          // Optional session lens read degrades silently when unavailable.
+      try {
+        const rawPolicy = await callOptionalMethod(memoryRemote, 'getSessionPolicy', effectiveSession, signal)
+        if (isPlainRecord(rawPolicy) && (rawPolicy.lens === 'full' || rawPolicy.lens === 'workspace' || rawPolicy.lens === 'incognito')) {
+          sessionLens = rawPolicy.lens
+          liveExpression.update({ sessionLens }, effectiveSession)
         }
+      } catch (error: unknown) {
+        logOptionalError(ctx.logger, 'avenloMemory.getSessionPolicy', error, signal)
       }
-      return {
-        ...(cueStatus === undefined ? {} : { cueStatus }),
+      return pickDefined({
+        cueStatus,
         pendingDraftsCount,
         dueStudyReviewCount: dueReviews.length,
         proactive,
-        ...(teachingStyle === undefined ? {} : { teachingStyle }),
-        ...(sessionLens === undefined ? {} : { sessionLens }),
-      }
+        teachingStyle,
+        sessionLens,
+      })
     },
     async setSessionLens(targetSessionId, lens, signal) {
-      const setLensFn = getOptionalMethod(memoryRemote, 'setSessionLens')
-      if (setLensFn === undefined) return
-      unwrapDynamicReply(await Promise.resolve(setLensFn.call(memoryRemote, targetSessionId, lens, signal)))
+      if (getOptionalMethod(memoryRemote, 'setSessionLens') === undefined) return
+      await callOptionalMethod(memoryRemote, 'setSessionLens', targetSessionId, lens, signal)
       liveExpression.update({ sessionLens: lens }, targetSessionId)
     },
     listDueStudyReviews: (targetSessionId, signal) =>
-      readDueStudyReviewsFromRemote(memoryRemote, targetSessionId ?? sessionId, 10, signal),
+      readDueStudyReviewsFromRemote(memoryRemote, targetSessionId ?? sessionId, 10, signal, ctx.logger),
     recordStudyReview: async (targetSessionId, id, rating, signal) => {
-      const fn = getOptionalMethod(memoryRemote, 'recordStudyReview')
-      if (fn === undefined) return {}
-      const result = await (
-        fn.call(memoryRemote, targetSessionId ?? sessionId, id, rating, signal) as ReturnType<typeof memoryRemote.recordStudyReview>
+      const value = await callOptionalMethod<{ readonly promotedToMastered?: boolean }>(
+        memoryRemote,
+        'recordStudyReview',
+        targetSessionId ?? sessionId,
+        id,
+        rating,
+        signal,
       )
-      if (!result.ok) throw result.error
-      return { promotedToMastered: result.value.promotedToMastered }
+      return pickDefined({ promotedToMastered: value?.promotedToMastered })
     },
     setVibePreset: (preset, signal) => setVibePresetOnCompanion(ctx, preset, signal, liveExpression),
     async setTeachingStyle(style, signal) {
       const companion = optionalCompanion(ctx)
-      const setFn = companion === undefined ? undefined : getOptionalMethod(companion, 'setTeachingStyle')
-      if (setFn === undefined || companion === undefined) {
+      if (companion === undefined || getOptionalMethod(companion, 'setTeachingStyle') === undefined) {
         throw new Error('avenloCompanion: setTeachingStyle is unavailable')
       }
-      unwrapDynamicReply(await Promise.resolve(setFn.call(companion, style, signal)))
+      await callOptionalMethod(companion, 'setTeachingStyle', style, signal)
     },
     prefillSessionDraft: (targetSessionId, text) => prefillSessionDraftInContext(ctx, targetSessionId, text),
     setProactiveSettings: (patch, signal) => writeProactiveBudgetToRemotes(ctx, patch, signal, liveExpression),
@@ -902,39 +787,30 @@ function createCapsuleRuntime(
       runConsolidateNowOnRemote(memoryRemote, targetSessionId, trigger, signal, liveExpression),
     async dismissCuePrompt(targetSessionId, signal) {
       const effectiveSession = targetSessionId ?? sessionId
-      const dismissFn = getOptionalMethod(memoryRemote, 'dismissCuePrompt')
-      if (dismissFn !== undefined) {
-        unwrapDynamicReply(
-          await Promise.resolve(dismissFn.call(memoryRemote, effectiveSession, signal)),
-        )
-      }
-      const remainingDrafts = await readPendingDraftCountFromRemote(memoryRemote, effectiveSession, signal)
+      await callOptionalMethod(memoryRemote, 'dismissCuePrompt', effectiveSession, signal)
+      const remainingDrafts = await readPendingDraftCountFromRemote(memoryRemote, effectiveSession, signal, ctx.logger)
       liveExpression.update({ pendingCount: remainingDrafts }, effectiveSession)
     },
     approveDraft: (id, signal) => reviewDraftSingle(id, true, signal),
     rejectDraft: (id, signal) => reviewDraftSingle(id, false, signal),
     async revertMemoryWrite(id, signal) {
-      const revertFn = getOptionalMethod(memoryRemote, 'revertWrite')
-      if (revertFn !== undefined) {
-        unwrapDynamicReply(
-          await Promise.resolve(revertFn.call(memoryRemote, sessionId, id as MemoryId, signal)),
-        )
+      if (getOptionalMethod(memoryRemote, 'revertWrite') !== undefined) {
+        await callOptionalMethod(memoryRemote, 'revertWrite', sessionId, id as MemoryId, signal)
         return
       }
-      replyValue(await memoryRemote.forget(sessionId, [id as MemoryId], signal))
+      unwrapDynamicReply(await memoryRemote.forget(sessionId, [id as MemoryId], signal))
     },
     openStudio() {
       const layout = optionalService(ctx, 'layout')
-      const selectPanel = layout !== undefined ? getOptionalMethod(layout, 'selectPanel') : undefined
-      if (selectPanel !== undefined && layout !== undefined) {
-        try {
-          selectPanel.call(layout, COMPANION_PANEL_ID)
-          return true
-        } catch {
-          return false
-        }
+      const selectPanel = getOptionalMethod(layout, 'selectPanel')
+      if (selectPanel === undefined || layout === undefined) return false
+      try {
+        selectPanel.call(layout, COMPANION_PANEL_ID)
+        return true
+      } catch (error: unknown) {
+        logOptionalError(ctx.logger, 'layout.selectPanel', error)
+        return false
       }
-      return false
     },
   }
 }
@@ -954,155 +830,162 @@ function personalTodoActions(ctx: Context): PersonalTodoActions {
     const value: unknown = ctx.get('remote.avenloPet')
     if (value === null || typeof value !== 'object') return undefined
     const supportedMethods = ['listTodos', 'addTodo', 'updateTodo', 'removeTodo']
-    if (!supportedMethods.every(name => typeof Reflect.get(value, name) === 'function')) return undefined
+    if (!supportedMethods.every(name => getOptionalMethod(value, name) !== undefined)) return undefined
     return value as Remote
   }
   const required = (): Remote => { const remote = getRemote(); if (!remote) throw new Error('个人待办暂不可用'); return remote }
-  const value = async (result: Promise<Result>): Promise<unknown> => {
-    const reply = await result
-    if (!reply.ok) throw reply.error
-    return reply.value
-  }
   return {
     available: () => getRemote() !== undefined,
     async list(signal) {
-      const result = await value(required().listTodos(signal))
+      const result = unwrapDynamicReply(await required().listTodos(signal))
       if (!Array.isArray(result)) throw new Error('invalid todo list')
       return result.map((item: unknown): PersonalTodo => {
         if (item === null || typeof item !== 'object') throw new Error('invalid todo item')
         const id: unknown = Reflect.get(item, 'id'), text: unknown = Reflect.get(item, 'text')
         const done: unknown = Reflect.get(item, 'done'), dueAt: unknown = Reflect.get(item, 'dueAt')
         const updatedAt: unknown = Reflect.get(item, 'updatedAt')
-        if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)
-          || typeof id !== 'string' || typeof text !== 'string' || typeof done !== 'boolean'
-          || !(dueAt === null || typeof dueAt === 'number' && Number.isFinite(dueAt))) throw new Error('invalid todo item')
-        return { id, text, done, dueAt, updatedAt }
+        if (finiteNum(updatedAt) === undefined || typeof id !== 'string' || typeof text !== 'string'
+          || typeof done !== 'boolean' || !(dueAt === null || finiteNum(dueAt) !== undefined)) {
+          throw new Error('invalid todo item')
+        }
+        return { id, text, done, dueAt: dueAt as number | null, updatedAt: updatedAt as number }
       })
     },
-    async add(input, signal) { await value(required().addTodo(input, signal)) },
+    async add(input, signal) { unwrapDynamicReply(await required().addTodo(input, signal)) },
     async update(id, patch, expected, signal) {
-      if (await value(required().updateTodo(id, patch, expected, signal)) === null) throw new Error('待办不存在')
+      if (unwrapDynamicReply(await required().updateTodo(id, patch, expected, signal)) === null) throw new Error('待办不存在')
     },
-    async remove(id, expected, signal) { if (await value(required().removeTodo(id, expected, signal)) === 0) throw new Error('待办不存在') },
+    async remove(id, expected, signal) {
+      if (unwrapDynamicReply(await required().removeTodo(id, expected, signal)) === 0) throw new Error('待办不存在')
+    },
+  }
+}
+
+function sharedCompanionBriefingActions(
+  ctx: Context,
+  liveExpression?: LiveExpressionTracker,
+): Pick<
+  CompanionHumanActions,
+  'getProactiveBudget' | 'setProactiveBudget' | 'consolidateNow' | 'getCueStatus' | 'getPetDigest' | 'getDailyBriefing'
+> {
+  return {
+    getProactiveBudget: (signal, sessionId) => readProactiveBudgetFromRemotes(ctx, sessionId, signal),
+    setProactiveBudget: (patch, signal) => writeProactiveBudgetToRemotes(ctx, patch, signal, liveExpression),
+    consolidateNow: (sessionId, trigger, signal) =>
+      runConsolidateNowOnRemote(ctx.remote.avenloMemory, sessionId, trigger, signal, liveExpression),
+    getCueStatus: async (sessionId, signal) =>
+      (await readCueStatusFromRemote(ctx.remote.avenloMemory, sessionId, signal, liveExpression, ctx.logger))
+      ?? { count: 0, shouldPrompt: false },
+    getPetDigest: (signal, sessionId) => readPetDigestFromRemote(ctx, ctx.remote.avenloMemory, sessionId, signal),
+    getDailyBriefing: (signal, sessionId) => readDailyBriefingFromRemotes(ctx, sessionId, signal),
+  }
+}
+
+function sharedMemoryEntryActions(
+  ctx: Context,
+  sessionId: SessionId | undefined,
+): Pick<
+  MemoryEntryInjected,
+  | 'listEscalations' | 'acknowledgeEscalation' | 'inspectHealth' | 'runDreamHygiene'
+  | 'promoteToGlobal' | 'reverifyRecord' | 'listDueStudyReviews' | 'recordStudyReview'
+  | 'listPendingSuggestions' | 'settlePendingSuggestions' | 'dismissPendingSuggestions' | 'rollbackCausalClosure'
+  | 'listProspectiveTriggers' | 'addProspectiveTrigger' | 'resolveProspectiveTrigger'
+  | 'snoozeProspectiveTrigger' | 'removeProspectiveTrigger' | 'dismissRippleAlert' | 'resolveConflictPair' | 'loadGraphRecords' | 'correctWithIntent'
+> {
+  const memoryRemote = ctx.remote.avenloMemory
+  const moveOrPromote = async (id: MemoryId, scopePatch: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, never>> => {
+    if (sessionId === undefined) {
+      await callOptionalMethod(memoryRemote, 'moveOrPromoteOwner', id, scopePatch, signal)
+    } else {
+      await callOptionalMethod(memoryRemote, 'moveOrPromote', sessionId, id, scopePatch, signal)
+    }
+    return {}
+  }
+  return {
+    listEscalations: (targetSessionId, signal) => listEscalationsFromCompanion(ctx, targetSessionId ?? sessionId, signal),
+    acknowledgeEscalation: (id, signal) => acknowledgeEscalationOnCompanion(ctx, id, signal),
+    inspectHealth: async signal =>
+      (sessionId === undefined
+        ? await callOptionalMethod<MemoryHealthReport>(memoryRemote, 'inspectOwnerHealth', signal)
+        : await callOptionalMethod<MemoryHealthReport>(memoryRemote, 'inspectHealth', sessionId, signal))
+      ?? emptyMemoryHealthReport(),
+    runDreamHygiene: async signal =>
+      (sessionId === undefined
+        ? await callOptionalMethod<MemoryDreamHygieneResult>(memoryRemote, 'runOwnerDreamHygiene', signal)
+        : await callOptionalMethod<MemoryDreamHygieneResult>(memoryRemote, 'runDreamHygiene', sessionId, signal))
+      ?? emptyDreamHygieneResult(),
+    promoteToGlobal: (id, signal) =>
+      moveOrPromote(id, sessionId === undefined ? { scope: { kind: 'global' } } : { scopeKind: 'global' }, signal),
+    reverifyRecord: (id, signal) => moveOrPromote(id, {}, signal),
+    listDueStudyReviews: (signal, limit = 10) =>
+      readDueStudyReviewsFromRemote(memoryRemote, sessionId, limit, signal, ctx.logger),
+    recordStudyReview: async (id, rating, signal) => {
+      const value = sessionId === undefined
+        ? await callOptionalMethod<{ readonly promotedToMastered?: boolean }>(memoryRemote, 'recordOwnerStudyReview', id, rating, signal)
+        : await callOptionalMethod<{ readonly promotedToMastered?: boolean }>(memoryRemote, 'recordStudyReview', sessionId, id, rating, signal)
+      return pickDefined({ promotedToMastered: value?.promotedToMastered })
+    },
+    listPendingSuggestions: (targetSessionId, signal) =>
+      readPendingSuggestionsFromRemote(memoryRemote, targetSessionId, signal, ctx.logger),
+    settlePendingSuggestions: (targetSessionId, signal) =>
+      settlePendingSuggestionsOnRemote(memoryRemote, targetSessionId, signal),
+    dismissPendingSuggestions: (targetSessionId, signal) =>
+      dismissPendingSuggestionsOnRemote(memoryRemote, targetSessionId, signal),
+    rollbackCausalClosure: async (targetId, signal) => {
+      if (sessionId === undefined) {
+        await callOptionalMethod(memoryRemote, 'rollbackOwnerCausalClosure', targetId, signal)
+      } else {
+        await callOptionalMethod(memoryRemote, 'rollbackCausalClosure', sessionId, targetId, signal)
+      }
+      return {}
+    },
+    ...bindMemoryV4EntryActions(memoryRemote, sessionId),
   }
 }
 
 function entryActions(ctx: Context, sessionId: SessionId, liveExpression?: LiveExpressionTracker): MemoryEntryInjected {
   const companion = optionalCompanion(ctx)
+  const memoryRemote = ctx.remote.avenloMemory
   return {
     sessionId,
-    listEscalations: (targetSessionId, signal) => listEscalationsFromCompanion(ctx, targetSessionId ?? sessionId, signal),
-    acknowledgeEscalation: (id, signal) => acknowledgeEscalationOnCompanion(ctx, id, signal),
     ...(companion === undefined ? {} : {
       companionActions: humanCompanionActions(ctx, liveExpression),
       setGrowthEnabled: async (enabled: boolean, signal: AbortSignal) => {
-        replyValue(await companion.setGrowthEnabled(sessionId, enabled, signal))
+        unwrapDynamicReply(await companion.setGrowthEnabled(sessionId, enabled, signal))
         return {}
       },
     }),
+    ...sharedMemoryEntryActions(ctx, sessionId),
     setPreference: async (id, update, expected, signal) => {
-      const result = await ctx.remote.avenloMemory.setSessionPreference(sessionId, id, update, expected, signal)
-      if (!result.ok) throw result.error
+      unwrapDynamicReply(await memoryRemote.setSessionPreference(sessionId, id, update, expected, signal))
     },
     review: async (ids, signal) => {
-      const result = await ctx.remote.avenloMemory.review(sessionId, ids, signal)
-      if (!result.ok) throw result.error
-      return { cancelled: result.value.approve.length + result.value.reject.length === 0 }
+      const value = unwrapDynamicReply(await memoryRemote.review(sessionId, ids, signal))
+      return { cancelled: value.approve.length + value.reject.length === 0 }
     },
-    remember: async (text, category, scope, expiresAt, signal) => {
-      const result = await ctx.remote.avenloMemory.remember(sessionId, text, category, scope, expiresAt, signal)
-      if (!result.ok) throw result.error
-      return result.value
-    },
-    correct: async (id, text, expiresAt, signal) => {
-      const result = await ctx.remote.avenloMemory.correct(sessionId, id, text, expiresAt, signal)
-      if (!result.ok) throw result.error
-      return result.value
-    },
+    remember: async (text, category, scope, expiresAt, signal) =>
+      unwrapDynamicReply(await memoryRemote.remember(sessionId, text, category, scope, expiresAt, signal)),
+    correct: async (id, text, expiresAt, signal) =>
+      unwrapDynamicReply(await memoryRemote.correct(sessionId, id, text, expiresAt, signal)),
     forget: async (ids, signal) => {
-      const result = await ctx.remote.avenloMemory.forget(sessionId, ids, signal)
-      if (!result.ok) throw result.error
+      unwrapDynamicReply(await memoryRemote.forget(sessionId, ids, signal))
       return {}
     },
-    changeScope: async (id, kind, signal) => {
-      const result = await ctx.remote.avenloMemory.changeScope(sessionId, id, kind, signal)
-      if (!result.ok) throw result.error
-      return result.value
-    },
+    changeScope: async (id, kind, signal) => unwrapDynamicReply(await memoryRemote.changeScope(sessionId, id, kind, signal)),
     undo: async (id, signal) => {
-      const result = await ctx.remote.avenloMemory.undo(sessionId, id, signal)
-      if (!result.ok) throw result.error
+      unwrapDynamicReply(await memoryRemote.undo(sessionId, id, signal))
       return {}
-    },
-    promoteToGlobal: async (id, signal) => {
-      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'moveOrPromote')
-      if (fn === undefined) return {}
-      const result = await (fn.call(ctx.remote.avenloMemory, sessionId, id, { scopeKind: 'global' }, signal) as ReturnType<typeof ctx.remote.avenloMemory.moveOrPromote>)
-      if (!result.ok) throw result.error
-      return {}
-    },
-    reverifyRecord: async (id, signal) => {
-      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'moveOrPromote')
-      if (fn === undefined) return {}
-      const result = await (
-        fn.call(ctx.remote.avenloMemory, sessionId, id, {}, signal) as ReturnType<typeof ctx.remote.avenloMemory.moveOrPromote>
-      )
-      if (!result.ok) throw result.error
-      return {}
-    },
-    listDueStudyReviews: (signal, limit = 10) =>
-      readDueStudyReviewsFromRemote(ctx.remote.avenloMemory, sessionId, limit, signal),
-    recordStudyReview: async (id, rating, signal) => {
-      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'recordStudyReview')
-      if (fn === undefined) return {}
-      const result = await (
-        fn.call(ctx.remote.avenloMemory, sessionId, id, rating, signal) as ReturnType<typeof ctx.remote.avenloMemory.recordStudyReview>
-      )
-      if (!result.ok) throw result.error
-      return { promotedToMastered: result.value.promotedToMastered }
-    },
-    listPendingSuggestions: (targetSessionId, signal) =>
-      readPendingSuggestionsFromRemote(ctx.remote.avenloMemory, targetSessionId, signal),
-    settlePendingSuggestions: (targetSessionId, signal) =>
-      settlePendingSuggestionsOnRemote(ctx.remote.avenloMemory, targetSessionId, signal),
-    dismissPendingSuggestions: (targetSessionId, signal) =>
-      dismissPendingSuggestionsOnRemote(ctx.remote.avenloMemory, targetSessionId, signal),
-    rollbackCausalClosure: async (targetId, signal) => {
-      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'rollbackCausalClosure')
-      if (fn === undefined) return {}
-      const result = await (
-        fn.call(ctx.remote.avenloMemory, sessionId, targetId, signal) as ReturnType<typeof ctx.remote.avenloMemory.rollbackCausalClosure>
-      )
-      if (!result.ok) throw result.error
-      return {}
-    },
-    inspectHealth: async (signal) => {
-      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'inspectHealth')
-      if (fn === undefined) return emptyMemoryHealthReport()
-      return replyValue(await (
-        fn.call(ctx.remote.avenloMemory, sessionId, signal) as ReturnType<typeof ctx.remote.avenloMemory.inspectHealth>
-      ))
-    },
-    runDreamHygiene: async (signal) => {
-      const fn = getOptionalMethod(ctx.remote.avenloMemory, 'runDreamHygiene')
-      if (fn === undefined) return emptyDreamHygieneResult()
-      return replyValue(await (
-        fn.call(ctx.remote.avenloMemory, sessionId, signal) as ReturnType<typeof ctx.remote.avenloMemory.runDreamHygiene>
-      ))
     },
     setCautious: async (enabled, signal) => {
-      const result = await ctx.remote.avenloMemory.setCautious(sessionId, enabled, signal)
-      if (!result.ok) throw result.error
+      unwrapDynamicReply(await memoryRemote.setCautious(sessionId, enabled, signal))
       return {}
     },
     removeRecent: async (id, signal) => {
-      const result = await ctx.remote.avenloMemory.removeRecent(sessionId, id, signal)
-      if (!result.ok) throw result.error
+      unwrapDynamicReply(await memoryRemote.removeRecent(sessionId, id, signal))
       return {}
     },
     unshareRecent: async (id, signal) => {
-      const result = await ctx.remote.avenloMemory.unshareRecent(sessionId, id, signal)
-      if (!result.ok) throw result.error
+      unwrapDynamicReply(await memoryRemote.unshareRecent(sessionId, id, signal))
       return {}
     },
   }
@@ -1111,9 +994,9 @@ function entryActions(ctx: Context, sessionId: SessionId, liveExpression?: LiveE
 function parseEscalationList(raw: unknown): readonly CompanionAttentionEscalation[] {
   if (!Array.isArray(raw)) return []
   return raw
-    .filter(isObjectRecord)
+    .filter(isPlainRecord)
     .flatMap((entry): readonly CompanionAttentionEscalation[] => {
-      const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+      const id = nonEmptyString(entry.id) ?? ''
       const title = typeof entry.title === 'string' ? entry.title.trim() : ''
       if (!id || !title) return []
       const severity: CompanionAttentionEscalation['severity'] = entry.severity === 'critical'
@@ -1151,14 +1034,10 @@ async function listEscalationsFromCompanion(
   sessionId: string | undefined,
   signal: AbortSignal,
 ): Promise<readonly CompanionAttentionEscalation[]> {
-  const companion = optionalCompanion(ctx)
-  if (companion === undefined) return []
-  const listFn = getOptionalMethod(companion, 'listEscalations')
-  if (listFn === undefined) return []
   try {
-    const raw = unwrapDynamicReply(await Promise.resolve(listFn.call(companion, sessionId, signal)))
-    return parseEscalationList(raw)
-  } catch {
+    return parseEscalationList(await callOptionalMethod(optionalCompanion(ctx), 'listEscalations', sessionId, signal))
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'companion.listEscalations', error, signal)
     return []
   }
 }
@@ -1168,14 +1047,10 @@ async function acknowledgeEscalationOnCompanion(
   id: string,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const companion = optionalCompanion(ctx)
-  if (companion === undefined) return false
-  const ackFn = getOptionalMethod(companion, 'acknowledgeEscalation')
-  if (ackFn === undefined) return false
   try {
-    const raw = unwrapDynamicReply(await Promise.resolve(ackFn.call(companion, id, signal)))
-    return raw === true
-  } catch {
+    return (await callOptionalMethod(optionalCompanion(ctx), 'acknowledgeEscalation', id, signal)) === true
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'companion.acknowledgeEscalation', error, signal)
     return false
   }
 }
@@ -1221,7 +1096,8 @@ function readAvailableRootSessions(ctx: Context): readonly CompanionRootSessionO
     return items.map(({ id, label, live }) => (
       live === undefined ? { id, label } : { id, label, live }
     ))
-  } catch {
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'sessions.getSnapshot', error)
     return []
   }
 }
@@ -1230,25 +1106,19 @@ async function readPendingDraftCountFromRemote(
   memoryRemote: object,
   sessionId: SessionId | undefined,
   signal: AbortSignal,
+  logger?: DebugLogger,
 ): Promise<number> {
   try {
-    const overviewFn = sessionId !== undefined ? getOptionalMethod(memoryRemote, 'overview') : undefined
-    if (overviewFn !== undefined && sessionId !== undefined) {
-      const raw = unwrapDynamicReply(await Promise.resolve(overviewFn.call(memoryRemote, sessionId, 0, 0, 0, 0, signal)))
-      if (isObjectRecord(raw) && typeof raw.pendingTotal === 'number' && Number.isFinite(raw.pendingTotal)) {
-        return Math.max(0, Math.floor(raw.pendingTotal))
-      }
-    }
-    const ownerOverviewFn = getOptionalMethod(memoryRemote, 'ownerOverview')
-    if (ownerOverviewFn !== undefined) {
-      const raw = unwrapDynamicReply(await Promise.resolve(ownerOverviewFn.call(memoryRemote, 'all', 0, 0, 0, 0, signal)))
-      if (isObjectRecord(raw) && typeof raw.pendingTotal === 'number' && Number.isFinite(raw.pendingTotal)) {
-        return Math.max(0, Math.floor(raw.pendingTotal))
-      }
-    }
-  } catch (err) {
-    // 忽略可选待确认草稿计数读取失败，避免阻塞胶囊状态刷新。
-    void err
+    const raw = sessionId !== undefined
+      ? await callOptionalMethod(memoryRemote, 'overview', sessionId, 0, 0, 0, 0, signal)
+      : undefined
+    const pending = isPlainRecord(raw) ? finiteNum(raw.pendingTotal) : undefined
+    if (pending !== undefined) return Math.max(0, Math.floor(pending))
+    const ownerRaw = await callOptionalMethod(memoryRemote, 'ownerOverview', 'all', 0, 0, 0, 0, signal)
+    const ownerPending = isPlainRecord(ownerRaw) ? finiteNum(ownerRaw.pendingTotal) : undefined
+    if (ownerPending !== undefined) return Math.max(0, Math.floor(ownerPending))
+  } catch (error: unknown) {
+    logOptionalError(logger, 'avenloMemory.readPendingDraftCount', error, signal)
   }
   return 0
 }
@@ -1258,25 +1128,21 @@ async function readCueStatusFromRemote(
   sessionId: string | undefined,
   signal: AbortSignal,
   liveExpression?: LiveExpressionTracker,
+  logger?: DebugLogger,
 ): Promise<MemoryDigestCueInfo | undefined> {
-  const getCueStatus = getOptionalMethod(memoryRemote, 'getCueStatus')
-  if (getCueStatus === undefined) return undefined
   try {
-    const rawCue = unwrapDynamicReply(
-      await Promise.resolve(getCueStatus.call(memoryRemote, sessionId, signal)),
-    )
-    if (isObjectRecord(rawCue) && typeof rawCue.count === 'number') {
-      const cueStatus: MemoryDigestCueInfo = {
+    const rawCue = await callOptionalMethod(memoryRemote, 'getCueStatus', sessionId, signal)
+    if (isPlainRecord(rawCue) && typeof rawCue.count === 'number') {
+      const cueStatus: MemoryDigestCueInfo = pickDefined({
         count: rawCue.count,
         shouldPrompt: rawCue.shouldPrompt === true,
-        ...(typeof rawCue.lastDreamDay === 'string' ? { lastDreamDay: rawCue.lastDreamDay } : {}),
-      }
+        lastDreamDay: typeof rawCue.lastDreamDay === 'string' ? rawCue.lastDreamDay : undefined,
+      })
       liveExpression?.update({ pendingCount: rawCue.count }, sessionId)
       return cueStatus
     }
-  } catch (err) {
-    // Optional cue status is skipped when unsupported by the connected Host.
-    void err
+  } catch (error: unknown) {
+    logOptionalError(logger, 'avenloMemory.getCueStatus', error, signal)
   }
   return undefined
 }
@@ -1284,7 +1150,7 @@ async function readCueStatusFromRemote(
 function parsePetDigestItems(raw: unknown): readonly CompanionPetDigestItem[] {
   if (!Array.isArray(raw)) return []
   return raw
-    .filter(isObjectRecord)
+    .filter(isPlainRecord)
     .filter(item => typeof item.id === 'string' && (typeof item.summary === 'string' || typeof item.text === 'string'))
     .slice(0, 3)
     .map((item): CompanionPetDigestItem => {
@@ -1296,7 +1162,7 @@ function parsePetDigestItems(raw: unknown): readonly CompanionPetDigestItem[] {
           ? rawCategory
           : 'cue'
       const body = typeof item.text === 'string' ? item.text : typeof item.summary === 'string' ? item.summary : ''
-      const brief = typeof item.summary === 'string' && item.summary.trim().length > 0 ? item.summary : body
+      const brief = nonEmptyString(item.summary) !== undefined ? String(item.summary) : body
       return {
         id: String(item.id),
         kind,
@@ -1314,13 +1180,11 @@ async function readPetDigestFromRemote(
   sessionId: string | undefined,
   signal: AbortSignal,
 ): Promise<readonly CompanionPetDigestItem[]> {
-  const remoteFn = getOptionalMethod(memoryRemote, 'getPetDigest')
-  if (remoteFn !== undefined) {
-    const raw = unwrapDynamicReply(await Promise.resolve(remoteFn.call(memoryRemote, sessionId, signal)))
-    return parsePetDigestItems(raw)
+  if (getOptionalMethod(memoryRemote, 'getPetDigest') !== undefined) {
+    return parsePetDigestItems(await callOptionalMethod(memoryRemote, 'getPetDigest', sessionId, signal))
   }
   const digestSvc = optionalService(ctx, 'avenloMemoryDigest')
-  const localFn = digestSvc !== undefined ? getOptionalMethod(digestSvc, 'getPetDigest') : undefined
+  const localFn = getOptionalMethod(digestSvc, 'getPetDigest')
   if (localFn !== undefined && digestSvc !== undefined) {
     return parsePetDigestItems(localFn.call(digestSvc))
   }
@@ -1335,33 +1199,36 @@ function localCalendarDay(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
 }
 
-function readLocalProactiveFallback(): Partial<CompanionProactiveBudget> {
+function readLocalProactiveFallback(logger?: DebugLogger): Partial<CompanionProactiveBudget> {
   if (typeof window === 'undefined') return {}
   try {
     const raw = window.localStorage.getItem(PROACTIVE_FALLBACK_STORAGE_KEY)
     if (raw === null || raw.trim() === '') return {}
     return parseProactiveReply(JSON.parse(raw))
-  } catch {
+  } catch (error: unknown) {
+    logOptionalError(logger, 'localStorage.readProactiveFallback', error)
     return {}
   }
 }
 
-function writeLocalProactiveFallback(patch: CompanionProactiveBudgetPatch): Partial<CompanionProactiveBudget> {
+function writeLocalProactiveFallback(patch: CompanionProactiveBudgetPatch, logger?: DebugLogger): Partial<CompanionProactiveBudget> {
   const merged: Partial<CompanionProactiveBudget> = {
-    ...readLocalProactiveFallback(),
-    ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
-    ...(patch.vibePreset === undefined ? {} : { vibePreset: patch.vibePreset }),
-    ...(patch.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: patch.ambientSightEnabled }),
-    ...(patch.voiceEnabled === undefined ? {} : { voiceEnabled: patch.voiceEnabled }),
-    ...(patch.voiceHotkey === undefined ? {} : { voiceHotkey: patch.voiceHotkey }),
-    ...(patch.dailyMaxTurns === undefined ? {} : { dailyMaxTurns: patch.dailyMaxTurns }),
-    ...(patch.dailyMaxTokens === undefined ? {} : { dailyMaxTokens: patch.dailyMaxTokens }),
+    ...readLocalProactiveFallback(logger),
+    ...pickDefined({
+      enabled: patch.enabled,
+      vibePreset: patch.vibePreset,
+      ambientSightEnabled: patch.ambientSightEnabled,
+      voiceEnabled: patch.voiceEnabled,
+      voiceHotkey: patch.voiceHotkey,
+      dailyMaxTurns: patch.dailyMaxTurns,
+      dailyMaxTokens: patch.dailyMaxTokens,
+    }),
   }
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.setItem(PROACTIVE_FALLBACK_STORAGE_KEY, JSON.stringify(merged))
-    } catch {
-      // Blocked storage degrades silently; companion-side persistence still carries settings.
+    } catch (error: unknown) {
+      logOptionalError(logger, 'localStorage.writeProactiveFallback', error)
     }
   }
   return merged
@@ -1372,49 +1239,39 @@ async function readProactiveFromCompanionFallback(
   sessionId: string | undefined,
   signal: AbortSignal,
 ): Promise<Partial<CompanionProactiveBudget>> {
-  const local = readLocalProactiveFallback()
+  const local = readLocalProactiveFallback(ctx.logger)
   const companion = optionalCompanion(ctx)
   if (companion === undefined) return local
   let lifePart: Partial<CompanionProactiveBudget> = {}
-  const lifeOverviewFn = getOptionalMethod(companion, 'lifeOverview')
-  if (lifeOverviewFn !== undefined) {
-    try {
-      const raw = unwrapDynamicReply(await Promise.resolve(lifeOverviewFn.call(companion, localCalendarDay(), signal)))
-      const settings = isObjectRecord(raw) && isObjectRecord(raw.settings) ? raw.settings : undefined
-      if (settings !== undefined) {
-        lifePart = {
-          ...(typeof settings.proactiveEnabled === 'boolean' ? { enabled: settings.proactiveEnabled } : {}),
-          ...(typeof settings.proactiveVoiceEnabled === 'boolean' ? { voiceEnabled: settings.proactiveVoiceEnabled } : {}),
-          ...(typeof settings.proactiveVoiceHotkey === 'string' ? { voiceHotkey: settings.proactiveVoiceHotkey } : {}),
-          ...(typeof settings.proactiveDailyMaxTurns === 'number' && Number.isFinite(settings.proactiveDailyMaxTurns)
-            ? { dailyMaxTurns: settings.proactiveDailyMaxTurns }
-            : {}),
-          ...(typeof settings.proactiveDailyMaxTokens === 'number' && Number.isFinite(settings.proactiveDailyMaxTokens)
-            ? { dailyMaxTokens: settings.proactiveDailyMaxTokens }
-            : {}),
-        }
-      }
-    } catch {
-      // Older companion hosts without lifeOverview or proactive keys safely fall back to local mirror.
+  try {
+    const raw = await callOptionalMethod(companion, 'lifeOverview', localCalendarDay(), signal)
+    const settings = isPlainRecord(raw) && isPlainRecord(raw.settings) ? raw.settings : undefined
+    if (settings !== undefined) {
+      lifePart = pickDefined({
+        enabled: typeof settings.proactiveEnabled === 'boolean' ? settings.proactiveEnabled : undefined,
+        voiceEnabled: typeof settings.proactiveVoiceEnabled === 'boolean' ? settings.proactiveVoiceEnabled : undefined,
+        voiceHotkey: typeof settings.proactiveVoiceHotkey === 'string' ? settings.proactiveVoiceHotkey : undefined,
+        dailyMaxTurns: finiteNum(settings.proactiveDailyMaxTurns),
+        dailyMaxTokens: finiteNum(settings.proactiveDailyMaxTokens),
+      })
     }
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'companion.lifeOverview', error, signal)
   }
   let heroVibe: CompanionVibePreset | undefined
-  const heroFn = getOptionalMethod(companion, 'getLifeHeroSnapshot')
-  if (heroFn !== undefined) {
-    try {
-      const rawHero = unwrapDynamicReply(await Promise.resolve(heroFn.call(companion, sessionId, signal)))
-      if (isObjectRecord(rawHero) && isVibePreset(rawHero.vibePreset)) {
-        heroVibe = rawHero.vibePreset
-      }
-    } catch {
-      // Ignore optional hero vibe hydration errors.
+  try {
+    const rawHero = await callOptionalMethod(companion, 'getLifeHeroSnapshot', sessionId, signal)
+    if (isPlainRecord(rawHero) && isVibePreset(rawHero.vibePreset)) {
+      heroVibe = rawHero.vibePreset
     }
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'companion.getLifeHeroSnapshot', error, signal)
   }
-  return {
+  return pickDefined({
     ...local,
     ...lifePart,
-    ...(heroVibe === undefined ? {} : { vibePreset: heroVibe }),
-  }
+    vibePreset: heroVibe ?? lifePart.vibePreset ?? local.vibePreset,
+  })
 }
 
 /**
@@ -1431,19 +1288,20 @@ export async function readProactiveBudgetFromRemotes(
 ): Promise<Partial<CompanionProactiveBudget>> {
   const pet = optionalService(ctx, 'remote.avenloPet')
   if (pet === undefined) return readProactiveFromCompanionFallback(ctx, sessionId, signal)
-  const getProactive = getOptionalMethod(pet, 'getProactiveSettings') ?? getOptionalMethod(pet, 'getProactiveBudget')
-  if (getProactive !== undefined) {
+  const hasSettingsReader = getOptionalMethod(pet, 'getProactiveSettings') !== undefined
+  const hasBudgetReader = hasSettingsReader || getOptionalMethod(pet, 'getProactiveBudget') !== undefined
+  if (hasBudgetReader) {
     try {
-      const raw = getProactive.name === 'getProactiveSettings' || getOptionalMethod(pet, 'getProactiveSettings') === getProactive
-        ? await Promise.resolve(getProactive.call(pet, {}, signal))
-        : await Promise.resolve(getProactive.call(pet, signal))
-      return parseProactiveReply(unwrapDynamicReply(raw))
-    } catch (err) {
-      void err
-      return readInitialPetSnapshot(pet, signal)
+      const raw = hasSettingsReader
+        ? await callOptionalMethod(pet, 'getProactiveSettings', {}, signal)
+        : await callOptionalMethod(pet, 'getProactiveBudget', signal)
+      return parseProactiveReply(raw)
+    } catch (error: unknown) {
+      logOptionalError(ctx.logger, 'avenloPet.getProactiveSettings', error, signal)
+      return readInitialPetSnapshot(pet, signal, ctx.logger)
     }
   }
-  return readInitialPetSnapshot(pet, signal)
+  return readInitialPetSnapshot(pet, signal, ctx.logger)
 }
 
 async function setVibePresetOnCompanion(
@@ -1454,18 +1312,12 @@ async function setVibePresetOnCompanion(
 ): Promise<void> {
   const companion = optionalCompanion(ctx)
   if (companion !== undefined) {
-    const setVibe = getOptionalMethod(companion, 'setVibePreset')
-    if (setVibe !== undefined) {
-      unwrapDynamicReply(await Promise.resolve(setVibe.call(companion, preset, signal)))
-    } else {
-      const setProactivity = getOptionalMethod(companion, 'setProactivity')
-      if (setProactivity !== undefined) {
-        unwrapDynamicReply(
-          await Promise.resolve(setProactivity.call(companion, VIBE_PROACTIVITY_FALLBACK[preset], signal)),
-        )
-      } else if (typeof companion.setSilent === 'function') {
-        replyValue(await companion.setSilent(preset === 'focus-silent', signal))
-      }
+    if (getOptionalMethod(companion, 'setVibePreset') !== undefined) {
+      await callOptionalMethod(companion, 'setVibePreset', preset, signal)
+    } else if (getOptionalMethod(companion, 'setProactivity') !== undefined) {
+      await callOptionalMethod(companion, 'setProactivity', VIBE_PROACTIVITY_FALLBACK[preset], signal)
+    } else if (typeof companion.setSilent === 'function') {
+      unwrapDynamicReply(await companion.setSilent(preset === 'focus-silent', signal))
     }
   }
   liveExpression?.update({ silent: preset === 'focus-silent' })
@@ -1486,45 +1338,41 @@ export async function writeProactiveBudgetToRemotes(
   liveExpression?: LiveExpressionTracker,
 ): Promise<Partial<CompanionProactiveBudget>> {
   const pet = optionalService(ctx, 'remote.avenloPet')
-  const writer = pet !== undefined
-    ? (getOptionalMethod(pet, 'setProactiveBudget') ?? getOptionalMethod(pet, 'setProactiveSettings'))
-    : undefined
-  if (writer !== undefined && pet !== undefined) {
-    const raw = unwrapDynamicReply(await Promise.resolve(writer.call(pet, patch, signal)))
+  const methodName = pet === undefined
+    ? undefined
+    : getOptionalMethod(pet, 'setProactiveBudget') !== undefined
+      ? 'setProactiveBudget'
+      : getOptionalMethod(pet, 'setProactiveSettings') !== undefined
+        ? 'setProactiveSettings'
+        : undefined
+  if (methodName !== undefined && pet !== undefined) {
+    const raw = await callOptionalMethod(pet, methodName, patch, signal)
     if (patch.vibePreset !== undefined) {
       liveExpression?.update({ silent: patch.vibePreset === 'focus-silent' })
     }
     const parsed = parseProactiveReply(raw)
-    writeLocalProactiveFallback(patch)
+    writeLocalProactiveFallback(patch, ctx.logger)
     return parsed
   }
   if (patch.vibePreset !== undefined) {
     await setVibePresetOnCompanion(ctx, patch.vibePreset, signal, liveExpression)
   }
-  const lifeSettingsPatch: Record<string, unknown> = {}
-  if (patch.enabled !== undefined) lifeSettingsPatch.proactiveEnabled = patch.enabled
-  if (patch.voiceEnabled !== undefined) lifeSettingsPatch.proactiveVoiceEnabled = patch.voiceEnabled
-  if (patch.voiceHotkey !== undefined) lifeSettingsPatch.proactiveVoiceHotkey = patch.voiceHotkey
-  if (patch.dailyMaxTurns !== undefined) lifeSettingsPatch.proactiveDailyMaxTurns = patch.dailyMaxTurns
-  if (patch.dailyMaxTokens !== undefined) lifeSettingsPatch.proactiveDailyMaxTokens = patch.dailyMaxTokens
+  const lifeSettingsPatch = pickDefined({
+    proactiveEnabled: patch.enabled,
+    proactiveVoiceEnabled: patch.voiceEnabled,
+    proactiveVoiceHotkey: patch.voiceHotkey,
+    proactiveDailyMaxTurns: patch.dailyMaxTurns,
+    proactiveDailyMaxTokens: patch.dailyMaxTokens,
+  })
   if (Object.keys(lifeSettingsPatch).length > 0) {
-    const companion = optionalCompanion(ctx)
-    const applyLifeFn = companion === undefined ? undefined : getOptionalMethod(companion, 'applyLife')
-    if (applyLifeFn !== undefined && companion !== undefined) {
-      try {
-        unwrapDynamicReply(await Promise.resolve(applyLifeFn.call(companion, {
-          kind: 'settings',
-          settings: lifeSettingsPatch,
-        }, signal)))
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        if (!message.includes('unknown setting')) {
-          throw err
-        }
-      }
+    try {
+      await callOptionalMethod(optionalCompanion(ctx), 'applyLife', { kind: 'settings', settings: lifeSettingsPatch }, signal)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (!message.includes('unknown setting')) throw err
     }
   }
-  return writeLocalProactiveFallback(patch)
+  return writeLocalProactiveFallback(patch, ctx.logger)
 }
 
 function isBriefingSource(value: unknown): value is CompanionDailyBriefingSource {
@@ -1542,34 +1390,23 @@ function isBriefingCue(value: unknown): value is CompanionDailyBriefingCue {
 function parseDailyBriefingItems(raw: unknown): readonly CompanionDailyBriefingItem[] {
   if (!Array.isArray(raw)) return []
   return raw
-    .filter(isObjectRecord)
+    .filter(isPlainRecord)
     .flatMap((entry): readonly CompanionDailyBriefingItem[] => {
-      const id = typeof entry.id === 'string' ? entry.id.trim() : ''
-      const text = typeof entry.text === 'string' ? entry.text.trim() : ''
+      const id = nonEmptyString(entry.id) ?? ''
+      const text = nonEmptyString(entry.text) ?? ''
       if (id.length === 0 || text.length === 0 || !isBriefingSource(entry.source)) return []
-      const triggerCue: CompanionDailyBriefingCue = isBriefingCue(entry.triggerCue) ? entry.triggerCue : 'idle-gentle'
-      const priority = typeof entry.priority === 'number' && Number.isFinite(entry.priority) ? entry.priority : 30
-      const dueAt = typeof entry.dueAt === 'number' && Number.isFinite(entry.dueAt) && entry.dueAt > 0
-        ? entry.dueAt
-        : undefined
-      const targetDate = typeof entry.targetDate === 'string' && entry.targetDate.trim().length > 0
-        ? entry.targetDate.trim()
-        : undefined
-      const rawId = typeof entry.rawId === 'string' && entry.rawId.trim().length > 0 ? entry.rawId.trim() : undefined
-      const updatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
-        ? entry.updatedAt
-        : undefined
-      return [{
+      const dueAt = finiteNum(entry.dueAt)
+      return [pickDefined({
         id,
         source: entry.source,
         text,
-        ...(dueAt === undefined ? {} : { dueAt }),
-        ...(targetDate === undefined ? {} : { targetDate }),
-        triggerCue,
-        priority,
-        ...(rawId === undefined ? {} : { rawId }),
-        ...(updatedAt === undefined ? {} : { updatedAt }),
-      }]
+        dueAt: dueAt !== undefined && dueAt > 0 ? dueAt : undefined,
+        targetDate: nonEmptyString(entry.targetDate),
+        triggerCue: isBriefingCue(entry.triggerCue) ? entry.triggerCue : 'idle-gentle',
+        priority: finiteNum(entry.priority) ?? 30,
+        rawId: nonEmptyString(entry.rawId),
+        updatedAt: finiteNum(entry.updatedAt),
+      })]
     })
 }
 
@@ -1591,15 +1428,13 @@ export async function readDailyBriefingFromRemotes(
   signal: AbortSignal,
 ): Promise<readonly CompanionDailyBriefingItem[]> {
   const pet = optionalService(ctx, 'remote.avenloPet')
-  const remoteBriefing = pet === undefined ? undefined : getOptionalMethod(pet, 'getDailyBriefing')
-  if (remoteBriefing !== undefined && pet !== undefined) {
+  if (getOptionalMethod(pet, 'getDailyBriefing') !== undefined) {
     try {
-      const raw = unwrapDynamicReply(
-        await Promise.resolve(remoteBriefing.call(pet, { ...(sessionId ? { sessionId } : {}), maxItems: 6 }, signal)),
+      return parseDailyBriefingItems(
+        await callOptionalMethod(pet, 'getDailyBriefing', { ...(sessionId ? { sessionId } : {}), maxItems: 6 }, signal),
       )
-      return parseDailyBriefingItems(raw)
-    } catch {
-      // Fall back to client-side aggregation across companion/memory/todos when pet remote is unavailable.
+    } catch (error: unknown) {
+      logOptionalError(ctx.logger, 'avenloPet.getDailyBriefing', error, signal)
     }
   }
 
@@ -1655,39 +1490,35 @@ export async function readDailyBriefingFromRemotes(
           updatedAt: todo.updatedAt,
         })
       }
-    } catch {
-      // Ignore optional todo fallback failures.
+    } catch (error: unknown) {
+      logOptionalError(ctx.logger, 'avenloPet.todos.list', error, signal)
     }
   }
 
-  const companion = optionalCompanion(ctx)
-  const readHero = companion === undefined ? undefined : getOptionalMethod(companion, 'getLifeHeroSnapshot')
-  if (readHero !== undefined && companion !== undefined) {
-    try {
-      const rawHero = unwrapDynamicReply(await Promise.resolve(readHero.call(companion, sessionId, signal)))
-      if (isObjectRecord(rawHero)) {
-        const hero = parseLifeHeroSnapshot(rawHero)
-        for (const promise of hero.ambientNow.duePromises) {
-          const triggerCue: CompanionDailyBriefingCue = promise.targetDate && promise.targetDate < today
-            ? 'overdue'
-            : promise.targetDate === today
-              ? 'time-window'
-              : 'idle-gentle'
-          const priority = triggerCue === 'overdue' ? 92 : triggerCue === 'time-window' ? 72 : 42
-          pushUnique({
-            id: `promise:${promise.id}`,
-            source: 'companion-promise',
-            text: promise.text,
-            ...(promise.targetDate ? { targetDate: promise.targetDate } : {}),
-            triggerCue,
-            priority,
-            rawId: promise.id,
-          })
-        }
+  try {
+    const rawHero = await callOptionalMethod(optionalCompanion(ctx), 'getLifeHeroSnapshot', sessionId, signal)
+    if (isPlainRecord(rawHero)) {
+      const hero = parseLifeHeroSnapshot(rawHero)
+      for (const promise of hero.ambientNow.duePromises) {
+        const triggerCue: CompanionDailyBriefingCue = promise.targetDate && promise.targetDate < today
+          ? 'overdue'
+          : promise.targetDate === today
+            ? 'time-window'
+            : 'idle-gentle'
+        const priority = triggerCue === 'overdue' ? 92 : triggerCue === 'time-window' ? 72 : 42
+        pushUnique({
+          id: `promise:${promise.id}`,
+          source: 'companion-promise',
+          text: promise.text,
+          ...(promise.targetDate ? { targetDate: promise.targetDate } : {}),
+          triggerCue,
+          priority,
+          rawId: promise.id,
+        })
       }
-    } catch {
-      // Ignore optional companion hero fallback failures.
     }
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'companion.getLifeHeroSnapshot', error, signal)
   }
 
   try {
@@ -1703,8 +1534,8 @@ export async function readDailyBriefingFromRemotes(
         rawId: item.id,
       })
     }
-  } catch {
-    // Ignore optional memory digest fallback failures.
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'avenloMemory.getPetDigest', error, signal)
   }
 
   return [...byKey.values()]
@@ -1713,17 +1544,16 @@ export async function readDailyBriefingFromRemotes(
 }
 
 function isMemoryRecordLike(value: unknown): value is MemoryRecord {
-  return isObjectRecord(value) && typeof value.id === 'string' && typeof value.text === 'string'
+  return isPlainRecord(value) && typeof value.id === 'string' && typeof value.text === 'string'
 }
 
 function parseDueStudyReviewItems(raw: unknown): readonly MemoryDueStudyReviewItem[] {
   if (!Array.isArray(raw)) return []
   return raw
-    .filter(isObjectRecord)
+    .filter(isPlainRecord)
     .flatMap((entry): readonly MemoryDueStudyReviewItem[] => {
       if (!isMemoryRecordLike(entry.record)) return []
-      const urgency = typeof entry.urgency === 'number' && Number.isFinite(entry.urgency) ? entry.urgency : 0.5
-      return [{ record: entry.record, urgency }]
+      return [{ record: entry.record, urgency: finiteNum(entry.urgency) ?? 0.5 }]
     })
 }
 
@@ -1732,19 +1562,15 @@ async function readDueStudyReviewsFromRemote(
   sessionId: SessionId | undefined,
   limit: number,
   signal: AbortSignal,
+  logger?: DebugLogger,
 ): Promise<readonly MemoryDueStudyReviewItem[]> {
   try {
-    if (sessionId === undefined) {
-      const ownerFn = getOptionalMethod(memoryRemote, 'listOwnerDueStudyReviews')
-      if (ownerFn === undefined) return []
-      const raw = unwrapDynamicReply(await Promise.resolve(ownerFn.call(memoryRemote, limit, signal)))
-      return parseDueStudyReviewItems(raw)
-    }
-    const fn = getOptionalMethod(memoryRemote, 'listDueStudyReviews')
-    if (fn === undefined) return []
-    const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, limit, signal)))
+    const raw = sessionId === undefined
+      ? await callOptionalMethod(memoryRemote, 'listOwnerDueStudyReviews', limit, signal)
+      : await callOptionalMethod(memoryRemote, 'listDueStudyReviews', sessionId, limit, signal)
     return parseDueStudyReviewItems(raw)
-  } catch {
+  } catch (error: unknown) {
+    logOptionalError(logger, 'avenloMemory.listDueStudyReviews', error, signal)
     return []
   }
 }
@@ -1753,20 +1579,20 @@ async function readPendingSuggestionsFromRemote(
   memoryRemote: object,
   sessionId: SessionId,
   signal: AbortSignal,
+  logger?: DebugLogger,
 ): Promise<MemoryPendingSuggestionsSummary> {
-  const fn = getOptionalMethod(memoryRemote, 'listPendingSubagentProposals')
-  if (fn === undefined) return { count: 0, previews: [] }
   try {
-    const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, signal)))
-    if (!isObjectRecord(raw) || typeof raw.count !== 'number') return { count: 0, previews: [] }
+    const raw = await callOptionalMethod(memoryRemote, 'listPendingSubagentProposals', sessionId, signal)
+    if (!isPlainRecord(raw) || typeof raw.count !== 'number') return { count: 0, previews: [] }
     const previews = Array.isArray(raw.previews)
       ? raw.previews
-        .filter(isObjectRecord)
+        .filter(isPlainRecord)
         .filter(item => typeof item.id === 'string' && typeof item.text === 'string')
         .map(item => ({ id: String(item.id), text: String(item.text) }))
       : []
     return { count: Math.max(0, Math.floor(raw.count)), previews }
-  } catch {
+  } catch (error: unknown) {
+    logOptionalError(logger, 'avenloMemory.listPendingSubagentProposals', error, signal)
     return { count: 0, previews: [] }
   }
 }
@@ -1776,14 +1602,12 @@ async function settlePendingSuggestionsOnRemote(
   sessionId: SessionId,
   signal: AbortSignal,
 ): Promise<{ readonly committed: number; readonly drafts: number; readonly abstained: number }> {
-  const fn = getOptionalMethod(memoryRemote, 'settleSubagentProposals')
-  if (fn === undefined) return { committed: 0, drafts: 0, abstained: 0 }
-  const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, signal)))
-  if (!isObjectRecord(raw)) return { committed: 0, drafts: 0, abstained: 0 }
+  const raw = await callOptionalMethod(memoryRemote, 'settleSubagentProposals', sessionId, signal)
+  if (!isPlainRecord(raw)) return { committed: 0, drafts: 0, abstained: 0 }
   return {
     committed: Array.isArray(raw.committed) ? raw.committed.length : 0,
     drafts: Array.isArray(raw.drafts) ? raw.drafts.length : 0,
-    abstained: typeof raw.abstained === 'number' && Number.isFinite(raw.abstained) ? raw.abstained : 0,
+    abstained: finiteNum(raw.abstained) ?? 0,
   }
 }
 
@@ -1792,10 +1616,8 @@ async function dismissPendingSuggestionsOnRemote(
   sessionId: SessionId,
   signal: AbortSignal,
 ): Promise<{ readonly dismissed: number }> {
-  const fn = getOptionalMethod(memoryRemote, 'dismissSubagentProposals')
-  if (fn === undefined) return { dismissed: 0 }
-  const raw = unwrapDynamicReply(await Promise.resolve(fn.call(memoryRemote, sessionId, signal)))
-  if (!isObjectRecord(raw) || typeof raw.dismissed !== 'number') return { dismissed: 0 }
+  const raw = await callOptionalMethod(memoryRemote, 'dismissSubagentProposals', sessionId, signal)
+  if (!isPlainRecord(raw) || typeof raw.dismissed !== 'number') return { dismissed: 0 }
   return { dismissed: Math.max(0, Math.floor(raw.dismissed)) }
 }
 
@@ -1806,15 +1628,12 @@ async function runConsolidateNowOnRemote(
   signal: AbortSignal,
   liveExpression?: LiveExpressionTracker,
 ): Promise<CompanionConsolidateResult> {
-  const consolidateFn = getOptionalMethod(memoryRemote, 'consolidateNow')
-  if (consolidateFn !== undefined) {
-    const raw = unwrapDynamicReply(
-      await Promise.resolve(consolidateFn.call(memoryRemote, targetSessionId, trigger, signal)),
-    )
-    if (isObjectRecord(raw)) {
+  if (getOptionalMethod(memoryRemote, 'consolidateNow') !== undefined) {
+    const raw = await callOptionalMethod(memoryRemote, 'consolidateNow', targetSessionId, trigger, signal)
+    if (isPlainRecord(raw)) {
       const committed = Array.isArray(raw.committed)
         ? raw.committed
-          .filter(isObjectRecord)
+          .filter(isPlainRecord)
           .filter(row => typeof row.id === 'string' && typeof row.text === 'string')
           .map(row => ({
             id: String(row.id),
@@ -1826,7 +1645,7 @@ async function runConsolidateNowOnRemote(
         : []
       const drafts = Array.isArray(raw.drafts)
         ? raw.drafts
-          .filter(isObjectRecord)
+          .filter(isPlainRecord)
           .filter(row => typeof row.id === 'string' && typeof row.text === 'string')
           .map(row => ({
             id: String(row.id),
@@ -1835,15 +1654,15 @@ async function runConsolidateNowOnRemote(
           }))
         : []
       liveExpression?.update({ pendingCount: drafts.length }, targetSessionId)
-      return {
+      return pickDefined({
         committed,
         drafts,
-        ...(typeof raw.skippedReason === 'string' ? { skippedReason: raw.skippedReason } : {}),
-      }
+        skippedReason: typeof raw.skippedReason === 'string' ? raw.skippedReason : undefined,
+      })
     }
   }
   if (typeof memoryRemote.requestReview === 'function') {
-    const fallback = replyValue(await memoryRemote.requestReview(targetSessionId, signal))
+    const fallback = unwrapDynamicReply(await memoryRemote.requestReview(targetSessionId, signal))
     return {
       committed: [],
       drafts: [],
@@ -1875,10 +1694,10 @@ function isExtendedPetAction(value: unknown): value is CompanionExtendedPetActio
 }
 
 function parseAmbientSnapshot(raw: unknown): CompanionAmbientNow {
-  const obj = isObjectRecord(raw) ? raw : {}
+  const obj = isPlainRecord(raw) ? raw : {}
   const duePromises: CompanionAmbientPromiseItem[] = Array.isArray(obj.duePromises)
     ? obj.duePromises
-      .filter(isObjectRecord)
+      .filter(isPlainRecord)
       .filter(p => typeof p.id === 'string' && typeof p.text === 'string')
       .map(p => ({
         id: String(p.id),
@@ -1888,16 +1707,19 @@ function parseAmbientSnapshot(raw: unknown): CompanionAmbientNow {
     : []
   const timeline: CompanionAmbientTimelineItem[] = Array.isArray(obj.timeline)
     ? obj.timeline
-      .filter(isObjectRecord)
+      .filter(isPlainRecord)
       .filter(row => typeof row.title === 'string')
-      .map((row): CompanionAmbientTimelineItem => ({
-        title: String(row.title),
-        ...(typeof row.location === 'string' ? { location: row.location } : {}),
-        start: typeof row.start === 'string' ? row.start : '',
-        end: typeof row.end === 'string' ? row.end : '',
-        kind: row.kind === 'plan' || row.kind === 'rest' ? row.kind : 'routine',
-        active: row.active === true,
-      }))
+      .map((row): CompanionAmbientTimelineItem => {
+        const kind: CompanionAmbientTimelineItem['kind'] = row.kind === 'plan' || row.kind === 'rest' ? row.kind : 'routine'
+        return pickDefined({
+          title: String(row.title),
+          location: typeof row.location === 'string' ? row.location : undefined,
+          start: typeof row.start === 'string' ? row.start : '',
+          end: typeof row.end === 'string' ? row.end : '',
+          kind,
+          active: row.active === true,
+        })
+      })
     : []
   return {
     simulated: true,
@@ -1913,47 +1735,47 @@ function parseAmbientSnapshot(raw: unknown): CompanionAmbientNow {
 }
 
 function parseRelationshipSnapshot(raw: unknown): CompanionRelationshipSummary {
-  const obj = isObjectRecord(raw) ? raw : {}
+  const obj = isPlainRecord(raw) ? raw : {}
   const milestones: CompanionRelationshipMilestone[] = Array.isArray(obj.milestones)
     ? obj.milestones
-      .filter(isObjectRecord)
+      .filter(isPlainRecord)
       .filter(m => typeof m.id === 'string' && typeof m.title === 'string')
-      .map((m): CompanionRelationshipMilestone => ({
+      .map((m): CompanionRelationshipMilestone => pickDefined({
         id: String(m.id),
         title: String(m.title),
         detail: typeof m.detail === 'string' ? m.detail : '',
         achieved: m.achieved === true,
-        ...(typeof m.achievedAt === 'number' && Number.isFinite(m.achievedAt) ? { achievedAt: m.achievedAt } : {}),
+        achievedAt: finiteNum(m.achievedAt),
       }))
     : []
-  return {
+  return pickDefined({
     stageId: isRelationshipStageId(obj.stageId) ? obj.stageId : 'acquaintance',
     stageLabel: typeof obj.stageLabel === 'string' ? obj.stageLabel : '',
     toneHint: typeof obj.toneHint === 'string' ? obj.toneHint : '',
-    score: typeof obj.score === 'number' && Number.isFinite(obj.score) ? obj.score : 0,
-    progressPercent: typeof obj.progressPercent === 'number' && Number.isFinite(obj.progressPercent) ? obj.progressPercent : 0,
-    ...(typeof obj.nextStageLabel === 'string' ? { nextStageLabel: obj.nextStageLabel } : {}),
-    companionDays: typeof obj.companionDays === 'number' && Number.isFinite(obj.companionDays) ? obj.companionDays : 1,
-    promisesKept: typeof obj.promisesKept === 'number' && Number.isFinite(obj.promisesKept) ? obj.promisesKept : 0,
+    score: finiteNum(obj.score) ?? 0,
+    progressPercent: finiteNum(obj.progressPercent) ?? 0,
+    nextStageLabel: typeof obj.nextStageLabel === 'string' ? obj.nextStageLabel : undefined,
+    companionDays: finiteNum(obj.companionDays) ?? 1,
+    promisesKept: finiteNum(obj.promisesKept) ?? 0,
     milestones,
-  }
+  })
 }
 
 function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLifeHeroSnapshot {
-  const vitalsObj = isObjectRecord(raw.vitals) ? raw.vitals : {}
-  const momentObj = isObjectRecord(raw.recentPetMoment) ? raw.recentPetMoment : undefined
+  const vitalsObj = isPlainRecord(raw.vitals) ? raw.vitals : {}
+  const momentObj = isPlainRecord(raw.recentPetMoment) ? raw.recentPetMoment : undefined
   const recentPetMoment = momentObj !== undefined
     && isExtendedPetAction(momentObj.kind)
     && typeof momentObj.summary === 'string'
     ? {
       kind: momentObj.kind,
-      at: typeof momentObj.at === 'number' && Number.isFinite(momentObj.at) ? momentObj.at : 0,
-      expiresAt: typeof momentObj.expiresAt === 'number' && Number.isFinite(momentObj.expiresAt) ? momentObj.expiresAt : 0,
+      at: finiteNum(momentObj.at) ?? 0,
+      expiresAt: finiteNum(momentObj.expiresAt) ?? 0,
       summary: momentObj.summary,
     }
     : undefined
   const rawTeachingStyle = raw.teachingStyle
-  const teachingStyle = rawTeachingStyle === 'analogy-first'
+  const teachingStyle: CompanionTeachingStyle = rawTeachingStyle === 'analogy-first'
     || rawTeachingStyle === 'hands-on-lab'
     || rawTeachingStyle === 'concise-direct'
     || rawTeachingStyle === 'balanced'
@@ -1961,9 +1783,9 @@ function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLifeHeroS
     : 'balanced'
   const recentLearningHighlights = Array.isArray(raw.recentLearningHighlights)
     ? raw.recentLearningHighlights
-      .filter((entry): entry is Record<string, unknown> => isObjectRecord(entry))
+      .filter(isPlainRecord)
       .flatMap((entry): readonly CompanionLearningHighlight[] => {
-        const topic = typeof entry.topic === 'string' ? entry.topic.trim() : ''
+        const topic = nonEmptyString(entry.topic) ?? ''
         const kind: CompanionLearningHighlight['kind'] | undefined = entry.kind === 'aha'
           ? 'aha'
           : entry.kind === 'confused'
@@ -1971,103 +1793,94 @@ function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLifeHeroS
             : entry.kind === 'explored'
               ? 'explored'
               : undefined
-        const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : 0
         if (!topic || kind === undefined) return []
-        const title = typeof entry.title === 'string' && entry.title.trim().length > 0 ? entry.title.trim() : undefined
-        const sessionId = typeof entry.sessionId === 'string' && entry.sessionId.trim().length > 0
-          ? entry.sessionId.trim()
-          : undefined
-        const graphFilePath = typeof entry.graphFilePath === 'string' && entry.graphFilePath.trim().length > 0
-          ? entry.graphFilePath.trim()
-          : undefined
         let sourceDoc: { readonly path: string; readonly page?: number } | undefined
-        if (isObjectRecord(entry.sourceDoc)) {
-          const docPath = typeof entry.sourceDoc.path === 'string' ? entry.sourceDoc.path.trim() : ''
+        if (isPlainRecord(entry.sourceDoc)) {
+          const docPath = nonEmptyString(entry.sourceDoc.path) ?? ''
           if (docPath.length > 0) {
             const rawPage = entry.sourceDoc.page
-            const page = typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage >= 1
-              ? rawPage
-              : undefined
-            sourceDoc = page === undefined ? { path: docPath } : { path: docPath, page }
+            const page = typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : undefined
+            sourceDoc = pickDefined({ path: docPath, page })
           }
         }
-        return [{
+        return [pickDefined({
           topic,
-          ...(title === undefined ? {} : { title }),
+          title: nonEmptyString(entry.title),
           kind,
-          at,
-          ...(sessionId === undefined ? {} : { sessionId }),
-          ...(graphFilePath === undefined ? {} : { graphFilePath }),
-          ...(sourceDoc === undefined ? {} : { sourceDoc }),
-        }]
+          at: finiteNum(entry.at) ?? 0,
+          sessionId: nonEmptyString(entry.sessionId),
+          graphFilePath: nonEmptyString(entry.graphFilePath),
+          sourceDoc,
+        })]
       })
       .slice(0, 16)
     : undefined
-  return {
+  return pickDefined({
     name: typeof raw.name === 'string' ? raw.name : '',
     silent: raw.silent === true,
     moodLabel: typeof raw.moodLabel === 'string' ? raw.moodLabel : '',
     vitals: {
-      hunger: typeof vitalsObj.hunger === 'number' && Number.isFinite(vitalsObj.hunger) ? vitalsObj.hunger : 0,
-      thirst: typeof vitalsObj.thirst === 'number' && Number.isFinite(vitalsObj.thirst) ? vitalsObj.thirst : 0,
-      sleepiness: typeof vitalsObj.sleepiness === 'number' && Number.isFinite(vitalsObj.sleepiness) ? vitalsObj.sleepiness : 0,
+      hunger: finiteNum(vitalsObj.hunger) ?? 0,
+      thirst: finiteNum(vitalsObj.thirst) ?? 0,
+      sleepiness: finiteNum(vitalsObj.sleepiness) ?? 0,
       label: typeof vitalsObj.label === 'string' ? vitalsObj.label : '',
     },
     ambientNow: parseAmbientSnapshot(raw.ambientNow),
-    ...(recentPetMoment === undefined ? {} : { recentPetMoment }),
+    recentPetMoment,
     relationship: parseRelationshipSnapshot(raw.relationship),
     autoScheduleEnabled: raw.autoScheduleEnabled === true,
-    diaryHour: typeof raw.diaryHour === 'number' && Number.isFinite(raw.diaryHour) ? raw.diaryHour : 23,
+    diaryHour: finiteNum(raw.diaryHour) ?? 23,
     vibePreset: isVibePreset(raw.vibePreset) ? raw.vibePreset : 'normal-buddy',
     teachingStyle,
-    ...(recentLearningHighlights !== undefined && recentLearningHighlights.length > 0
-      ? { recentLearningHighlights }
-      : {}),
-  }
+    recentLearningHighlights: recentLearningHighlights !== undefined && recentLearningHighlights.length > 0
+      ? recentLearningHighlights
+      : undefined,
+  })
 }
 
 function openSessionInWorkspace(ctx: Context, sessionId: SessionId): void {
   const uiWorkspace = optionalService(ctx, 'uiWorkspace')
-  const openSession = uiWorkspace !== undefined ? getOptionalMethod(uiWorkspace, 'openSession') : undefined
-  if (openSession !== undefined && uiWorkspace !== undefined) {
-    try {
-      openSession.call(uiWorkspace, String(sessionId))
-    } catch {
-      /* 导航失败不影响已写入的草稿。 */
-    }
+  const openSession = getOptionalMethod(uiWorkspace, 'openSession')
+  if (openSession === undefined || uiWorkspace === undefined) return
+  try {
+    openSession.call(uiWorkspace, String(sessionId))
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'uiWorkspace.openSession', error)
+  }
+}
+
+function focusSessionInput(ctx: Context, sessionInput: unknown): void {
+  const focus = getOptionalMethod(sessionInput, 'focus')
+  if (focus === undefined || !isRecordObject(sessionInput)) return
+  try {
+    focus.call(sessionInput)
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'conversation.input.focus', error)
   }
 }
 
 function prefillSessionDraftViaScope(ctx: Context, sessionId: SessionId, text: string): boolean {
   try {
     const sessions = optionalService(ctx, 'sessions')
-    const scopeFn = sessions !== undefined ? getOptionalMethod(sessions, 'scope') : undefined
-    const scope = scopeFn !== undefined && sessions !== undefined ? scopeFn.call(sessions, sessionId) : undefined
-    if (!isObjectRecord(scope)) return false
-    const scopeGet = getOptionalMethod(scope, 'get')
-    const conversation = scopeGet !== undefined ? scopeGet.call(scope, 'conversation') : undefined
-    if (!isObjectRecord(conversation)) return false
-    const input = isObjectRecord(conversation.input) ? conversation.input : undefined
-    const forFn = input !== undefined ? getOptionalMethod(input, 'for') : undefined
-    const sessionInput = forFn !== undefined && input !== undefined ? forFn.call(input, scope) : undefined
-    if (!isObjectRecord(sessionInput)) return false
+    const scope = getOptionalMethod(sessions, 'scope')?.call(sessions, sessionId)
+    if (!isRecordObject(scope)) return false
+    const conversation = getOptionalMethod(scope, 'get')?.call(scope, 'conversation')
+    if (!isRecordObject(conversation)) return false
+    const input = isRecordObject(conversation.input) ? conversation.input : undefined
+    const sessionInput = getOptionalMethod(input, 'for')?.call(input, scope)
     const setDraft = getOptionalMethod(sessionInput, 'setDraft')
-    if (setDraft === undefined) return false
-    const stateObj = isObjectRecord(sessionInput.state) ? sessionInput.state : undefined
-    const getSnapshot = stateObj !== undefined ? getOptionalMethod(stateObj, 'getSnapshot') : undefined
-    const snap = getSnapshot !== undefined && stateObj !== undefined ? getSnapshot.call(stateObj) : undefined
-    const currentDraft = isObjectRecord(snap) && typeof snap.draft === 'string' ? snap.draft : ''
-    const phase = isObjectRecord(snap) && typeof snap.phase === 'string' ? snap.phase : undefined
+    if (!isRecordObject(sessionInput) || setDraft === undefined) return false
+    const stateObj = isRecordObject(sessionInput.state) ? sessionInput.state : undefined
+    const snap = getOptionalMethod(stateObj, 'getSnapshot')?.call(stateObj)
+    const currentDraft = isRecordObject(snap) && typeof snap.draft === 'string' ? snap.draft : ''
+    const phase = isRecordObject(snap) && typeof snap.phase === 'string' ? snap.phase : undefined
     if (phase !== undefined && phase !== 'plain') return false
-    const nextDraft = currentDraft.trim().length === 0
-      ? text
-      : `${currentDraft.replace(/\s+$/u, '')}\n\n${text}`
-    setDraft.call(sessionInput, nextDraft)
-    const focus = getOptionalMethod(sessionInput, 'focus')
-    if (focus !== undefined) focus.call(sessionInput)
+    setDraft.call(sessionInput, currentDraft.trim().length === 0 ? text : `${currentDraft.replace(/\s+$/u, '')}\n\n${text}`)
+    focusSessionInput(ctx, sessionInput)
     openSessionInWorkspace(ctx, sessionId)
     return true
-  } catch {
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'sessions.scope.prefill', error)
     return false
   }
 }
@@ -2077,10 +1890,10 @@ function prefillSessionDraftInContext(ctx: Context, sessionId: SessionId, rawTex
   if (text.length === 0) return false
   try {
     const sessions = optionalService(ctx, 'sessions')
-    const usingFn = sessions !== undefined ? getOptionalMethod(sessions, 'using') : undefined
+    const usingFn = getOptionalMethod(sessions, 'using')
     const conversation = optionalService(ctx, 'conversation')
-    const input = conversation !== undefined && isObjectRecord(conversation.input) ? conversation.input : undefined
-    const requestInit = input !== undefined ? getOptionalMethod(input, 'requestDraftInitialization') : undefined
+    const input = conversation !== undefined && isRecordObject(conversation.input) ? conversation.input : undefined
+    const requestInit = getOptionalMethod(input, 'requestDraftInitialization')
     if (usingFn !== undefined && sessions !== undefined && requestInit !== undefined && input !== undefined) {
       const inputFor = getOptionalMethod(input, 'for')
       return Promise.resolve(
@@ -2089,20 +1902,12 @@ function prefillSessionDraftInContext(ctx: Context, sessionId: SessionId, rawTex
           sessionId,
           { source: 'avenloCompanion' },
           (reference: unknown) => {
-            if (!isObjectRecord(reference) || !isObjectRecord(reference.binding)) return false
-            const result = requestInit.call(input, reference.binding, {
-              prompt: text,
-              whenDraftExists: 'append',
-            })
-            if (result === 'blocked') return false
+            if (!isRecordObject(reference) || !isRecordObject(reference.binding)) return false
+            if (requestInit.call(input, reference.binding, { prompt: text, whenDraftExists: 'append' }) === 'blocked') {
+              return false
+            }
             if (inputFor !== undefined && 'ctx' in reference.binding) {
-              try {
-                const sessionInput = inputFor.call(input, reference.binding.ctx)
-                const focus = isObjectRecord(sessionInput) ? getOptionalMethod(sessionInput, 'focus') : undefined
-                focus?.call(sessionInput)
-              } catch {
-                /* 目标会话尚未挂载 Composer 时忽略 focus 失败。 */
-              }
+              focusSessionInput(ctx, inputFor.call(input, reference.binding.ctx))
             }
             openSessionInWorkspace(ctx, sessionId)
             return true
@@ -2110,10 +1915,13 @@ function prefillSessionDraftInContext(ctx: Context, sessionId: SessionId, rawTex
         ),
       )
         .then(applied => Boolean(applied))
-        .catch(() => prefillSessionDraftViaScope(ctx, sessionId, text))
+        .catch((error: unknown) => {
+          logOptionalError(ctx.logger, 'sessions.using.prefill', error)
+          return prefillSessionDraftViaScope(ctx, sessionId, text)
+        })
     }
-  } catch {
-    // Fall through to legacy sessions.scope prefill path.
+  } catch (error: unknown) {
+    logOptionalError(ctx.logger, 'sessions.using.prefillSetup', error)
   }
   return prefillSessionDraftViaScope(ctx, sessionId, text)
 }
@@ -2124,21 +1932,24 @@ function humanCompanionActions(ctx: Context, liveExpression?: LiveExpressionTrac
     if (remote === undefined) throw new Error('Avenlo companion Remote is unavailable')
     return remote
   }
+  const runSilentGeneration = async (kind: Parameters<NonNullable<CompanionHumanActions['generate']>>[1], date: string, signal: AbortSignal): Promise<boolean> => {
+    const remote = companion()
+    if (getOptionalMethod(remote, 'generateLifeSilently') === undefined) return false
+    await callOptionalMethod(remote, 'generateLifeSilently', kind, date, signal)
+    return true
+  }
   return {
-    readDayPlan: async (date, signal) => replyValue(await companion().readDayPlan(date, signal)),
-    applyLife: async (command, signal) => { replyValue(await companion().applyLife(command, signal)) },
+    readDayPlan: async (date, signal) => unwrapDynamicReply(await companion().readDayPlan(date, signal)),
+    applyLife: async (command, signal) => { unwrapDynamicReply(await companion().applyLife(command, signal)) },
     configureAutoSchedule: async (enabled, sessionId, signal) =>
-      replyValue(await companion().configureAutoSchedule(enabled, sessionId, signal)),
+      unwrapDynamicReply(await companion().configureAutoSchedule(enabled, sessionId, signal)),
     getLifeHeroSnapshot: async (signal, sessionId) => {
       const remote = companion()
-      const readHero = getOptionalMethod(remote, 'getLifeHeroSnapshot')
-      if (readHero === undefined) {
+      if (getOptionalMethod(remote, 'getLifeHeroSnapshot') === undefined) {
         throw new Error('avenloCompanion: getLifeHeroSnapshot is unavailable')
       }
-      const raw = unwrapDynamicReply(
-        await Promise.resolve(readHero.call(remote, sessionId, signal)),
-      )
-      if (!isObjectRecord(raw)) {
+      const raw = await callOptionalMethod(remote, 'getLifeHeroSnapshot', sessionId, signal)
+      if (!isPlainRecord(raw)) {
         throw new Error('avenloCompanion: invalid hero snapshot response')
       }
       return parseLifeHeroSnapshot(raw)
@@ -2146,69 +1957,47 @@ function humanCompanionActions(ctx: Context, liveExpression?: LiveExpressionTrac
     setVibePreset: (preset, signal) => setVibePresetOnCompanion(ctx, preset, signal, liveExpression),
     async setTeachingStyle(style, signal) {
       const remote = companion()
-      const setFn = getOptionalMethod(remote, 'setTeachingStyle')
-      if (setFn === undefined) {
+      if (getOptionalMethod(remote, 'setTeachingStyle') === undefined) {
         throw new Error('avenloCompanion: setTeachingStyle is unavailable')
       }
-      unwrapDynamicReply(await Promise.resolve(setFn.call(remote, style, signal)))
+      await callOptionalMethod(remote, 'setTeachingStyle', style, signal)
     },
     prefillSessionDraft: (sessionId, text) => prefillSessionDraftInContext(ctx, sessionId, text),
-    getProactiveBudget: (signal, sessionId) => readProactiveBudgetFromRemotes(ctx, sessionId, signal),
-    setProactiveBudget: (patch, signal) => writeProactiveBudgetToRemotes(ctx, patch, signal, liveExpression),
-    consolidateNow: (sessionId, trigger, signal) =>
-      runConsolidateNowOnRemote(ctx.remote.avenloMemory, sessionId, trigger, signal, liveExpression),
-    getCueStatus: async (sessionId, signal) =>
-      (await readCueStatusFromRemote(ctx.remote.avenloMemory, sessionId, signal, liveExpression))
-      ?? { count: 0, shouldPrompt: false },
-    getPetDigest: (signal, sessionId) => readPetDigestFromRemote(ctx, ctx.remote.avenloMemory, sessionId, signal),
-    getDailyBriefing: (signal, sessionId) => readDailyBriefingFromRemotes(ctx, sessionId, signal),
+    ...sharedCompanionBriefingActions(ctx, liveExpression),
     listRootSessions: () => readAvailableRootSessions(ctx),
-    removeLifeHistory: async (target, signal) => { replyValue(await companion().removeLifeHistory(target, signal)) },
-    updateBody: async (update, signal) => { replyValue(await companion().updateBody(update, signal)) },
-    actBody: async (action, day, signal) => {
-      const reply: unknown = await companion().actBody(action, day, signal)
-      return parseBodyActionOutcome(unwrapDynamicReply(reply))
-    },
+    removeLifeHistory: async (target, signal) => { unwrapDynamicReply(await companion().removeLifeHistory(target, signal)) },
+    updateBody: async (update, signal) => { unwrapDynamicReply(await companion().updateBody(update, signal)) },
+    actBody: async (action, day, signal) =>
+      parseBodyActionOutcome(unwrapDynamicReply(await companion().actBody(action, day, signal))),
     generate: async (sessionId, kind, date, signal) => {
-      const remote = companion()
-      const silentMethod = getOptionalMethod(remote, 'generateLifeSilently')
-      if (silentMethod !== undefined) {
-        unwrapDynamicReply(await Promise.resolve(silentMethod.call(remote, kind, date, signal)))
-        return
-      }
-      replyValue(await remote.enqueueGeneration(sessionId, kind, date, signal))
+      if (await runSilentGeneration(kind, date, signal)) return
+      unwrapDynamicReply(await companion().enqueueGeneration(sessionId, kind, date, signal))
     },
     generateSilently: async (kind, date, signal) => {
-      const remote = companion()
-      const silentMethod = getOptionalMethod(remote, 'generateLifeSilently')
-      if (silentMethod !== undefined) {
-        unwrapDynamicReply(await Promise.resolve(silentMethod.call(remote, kind, date, signal)))
-        return
+      if (!await runSilentGeneration(kind, date, signal)) {
+        throw new Error('companion: 后台静默生成暂不可用。')
       }
-      throw new Error('companion: 后台静默生成暂不可用。')
     },
     tryStyle: (sessionId, signal) => requestStyleTrial(async (target, requestSignal) => {
-      const result = await companion().enqueueStyleTrial(target, requestSignal)
-      if (!result.ok) throw result.error
-      const value: unknown = result.value
+      const value: unknown = unwrapDynamicReply(await companion().enqueueStyleTrial(target, requestSignal))
       if (typeof value !== 'object' || value === null || !('text' in value) || typeof value.text !== 'string') {
         throw new Error('companion: style preview did not return text')
       }
       return value.text
     }, sessionId, signal),
     evolveGrowth: async (sessionId, signal, scope = 'current') =>
-      replyValue(await companion().requestGrowthEvolution(sessionId, scope, signal)),
-    clearGrowth: async signal => replyValue(await companion().clearGrowth(signal)),
-    personaBaseline: async signal => replyValue(await companion().personaBaseline(signal)),
-    savePersonaBaseline: async (signal) => { replyValue(await companion().savePersonaBaseline(signal)) },
-    restorePersonaBaseline: async signal => replyValue(await companion().restorePersonaBaseline(signal)),
-    setSilent: async (silent, signal) => { replyValue(await companion().setSilent(silent, signal)) },
-    ambientOverview: async signal => replyValue(await companion().ambientOverview(signal)),
+      unwrapDynamicReply(await companion().requestGrowthEvolution(sessionId, scope, signal)),
+    clearGrowth: async signal => unwrapDynamicReply(await companion().clearGrowth(signal)),
+    personaBaseline: async signal => unwrapDynamicReply(await companion().personaBaseline(signal)),
+    savePersonaBaseline: async (signal) => { unwrapDynamicReply(await companion().savePersonaBaseline(signal)) },
+    restorePersonaBaseline: async signal => unwrapDynamicReply(await companion().restorePersonaBaseline(signal)),
+    setSilent: async (silent, signal) => { unwrapDynamicReply(await companion().setSilent(silent, signal)) },
+    ambientOverview: async signal => unwrapDynamicReply(await companion().ambientOverview(signal)),
     watchAmbient: signal => companion().watchAmbient(signal),
-    savePersona: async (update, expected, signal) => replyValue(await companion().savePersona(update, expected, signal)).persona,
-    setGrowthEnabled: async (enabled, signal) => { replyValue(await companion().setGlobalGrowthEnabled(enabled, signal)) },
-    addGrowth: async (text, signal) => replyValue(await companion().addGrowth(text, signal)),
-    editGrowth: async (id, update, signal) => replyValue(await companion().editGrowth(id, update, signal)).persona,
-    removeGrowth: async (id, signal) => replyValue(await companion().removeGrowth(id, signal)).persona,
+    savePersona: async (update, expected, signal) => unwrapDynamicReply(await companion().savePersona(update, expected, signal)).persona,
+    setGrowthEnabled: async (enabled, signal) => { unwrapDynamicReply(await companion().setGlobalGrowthEnabled(enabled, signal)) },
+    addGrowth: async (text, signal) => unwrapDynamicReply(await companion().addGrowth(text, signal)),
+    editGrowth: async (id, update, signal) => unwrapDynamicReply(await companion().editGrowth(id, update, signal)).persona,
+    removeGrowth: async (id, signal) => unwrapDynamicReply(await companion().removeGrowth(id, signal)).persona,
   }
 }

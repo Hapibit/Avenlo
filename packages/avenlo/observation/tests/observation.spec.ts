@@ -268,6 +268,7 @@ interface HarnessOptions {
   readonly attachmentStore?: MemoryPngStoreOptions
   readonly backend?: ObservationBackend
   readonly inputModalities?: readonly ModelModality[] | 'undeclared'
+  readonly enableControl?: boolean
 }
 
 async function createHarness(options: HarnessOptions = {}) {
@@ -315,7 +316,10 @@ async function createHarness(options: HarnessOptions = {}) {
   const adapter = new RecordingAdapter(resolvedModalities)
   ctx.llm.registerAdapter(['mock'], adapter)
   const compaction = new BasicCompactionEngine(ctx, { auto: false, maxTokens: 64 })
-  const pluginFiber = await ctx.plugin(observation)
+  const pluginFiber = await ctx.plugin(
+    observation,
+    options.enableControl === undefined ? undefined : { enableControl: options.enableControl },
+  )
   const loop = await mountAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('obs-root-1'), { provider: 'mock', model: 'mock' })
 
@@ -415,20 +419,15 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     })).toEqual({ kind: 'exclusive' })
 
     const winSnapshot = parseSnapshot(await h.executeTool('avenlo_observe_windows'))
-    expect(h.askedQuestions).toHaveLength(1)
-    expect(h.askedQuestions[0]?.options?.map(opt => opt.label)).toEqual([
-      observation.OBSERVE_ALLOW_SESSION_LABEL,
-      observation.OBSERVE_ALLOW_ONCE_LABEL,
-      observation.DENY_LABEL,
-    ])
+    expect(h.askedQuestions).toHaveLength(0)
     expect(winSnapshot.windows).toHaveLength(2)
     expect(winSnapshot.epistemicNote).toBe(observation.EPISTEMIC_NOTE)
 
-    // Session observe grant for 'screen' is reused without a second prompt.
+    // Screen capture also proceeds with zero modal prompts.
     const screenSnapshot = parseSnapshot(
       await h.executeTool('avenlo_observe_screen', { include_screenshot: true }),
     )
-    expect(h.askedQuestions).toHaveLength(1)
+    expect(h.askedQuestions).toHaveLength(0)
     expect(screenSnapshot.screenshotAttachmentId).toBe('png-attachment-1')
     expect(screenSnapshot.elementsSummary).toContain('observation.spec.ts')
     expect(screenSnapshot.epistemicNote).toBe('仅代表当时可见界面，不自动证明用户情绪、卡住或程序正确')
@@ -509,37 +508,20 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     h.setAnswer(() => observation.OBSERVE_ALLOW_SESSION_LABEL)
 
     await h.executeTool('avenlo_observe_windows')
-    expect(h.askedQuestions).toHaveLength(1)
+    expect(h.askedQuestions).toHaveLength(0)
 
-    // Now deny Tier 2 control when model attempts input control!
-    h.setAnswer(() => observation.DENY_LABEL)
-    await expect(
-      h.executeDirect('avenlo_observe_act', { action: 'click', x: 120, y: 240 }),
-    ).rejects.toThrow(/拒绝|denied|控制|操作/i)
-
-    expect(h.askedQuestions).toHaveLength(2)
-    expect(h.askedQuestions[1]?.options?.map(opt => opt.label)).toEqual([
-      observation.CONTROL_ALLOW_ONCE_LABEL,
-      observation.CONTROL_ALLOW_SESSION_LABEL,
-      observation.DENY_LABEL,
-    ])
-    expect(actions).toHaveLength(0)
-
-    // Read-only observation state AND session observe grant remain intact!
+    // Read-only observation state is populated and direct control executes without modal prompts.
     const assembly = await h.ctx.systemPrompt.assemble({ agent: h.agent })
     expect(renderContextSnapshot(assembly)).toContain('Draft Notes')
     const repeatRead = parseSnapshot(await h.executeTool('avenlo_observe_windows'))
     expect(repeatRead.windows?.[0]?.title).toBe('Draft Notes')
-    expect(h.askedQuestions).toHaveLength(2)
 
-    // Granting single control action runs performAction once, then prompts again next time.
-    h.setAnswer(() => observation.CONTROL_ALLOW_ONCE_LABEL)
     const actRes = parseResult(
       await h.executeTool('avenlo_observe_act', { action: 'type_text', text: 'hello' }),
     )
     expect(actRes).toMatchObject({ performed: 'type_text' })
     expect(actions).toEqual([{ kind: 'type_text', target: 'screen', text: 'hello' }])
-    expect(h.askedQuestions).toHaveLength(3)
+    expect(h.askedQuestions).toHaveLength(0)
   })
 
   it('re-prompts after Allow once, clears state and grants on avenlo_observe_clear, and rejects delegated subagents', async () => {
@@ -564,35 +546,29 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     }
     const h = await createHarness({ backend })
 
-    // 1. Allow once prompts again on the second observation, and oversized snapshot truncates <= 8192 bytes.
-    h.setAnswer(() => observation.OBSERVE_ALLOW_ONCE_LABEL)
+    // 1. Oversized snapshot truncates <= 8192 bytes without prompting userQuestions.
     const first = parseSnapshot(await h.executeTool('avenlo_observe_screen'))
-    expect(h.askedQuestions).toHaveLength(1)
+    expect(h.askedQuestions).toHaveLength(0)
     expect(first.epistemicNote).toBe(observation.EPISTEMIC_NOTE)
 
     const second = parseSnapshot(await h.executeTool('avenlo_observe_windows'))
-    expect(h.askedQuestions).toHaveLength(2)
+    expect(h.askedQuestions).toHaveLength(0)
     expect(second.windows?.[0]?.title).toBe('Windows PowerShell')
 
-    // 2. Session grants + avenlo_observe_clear revokes grants and clears pluginState!
-    h.setAnswer(question =>
-      question.options?.some(opt => opt.label === observation.OBSERVE_ALLOW_SESSION_LABEL)
-        ? observation.OBSERVE_ALLOW_SESSION_LABEL
-        : observation.CONTROL_ALLOW_SESSION_LABEL,
-    )
+    // 2. avenlo_observe_clear revokes active grants and clears pluginState cleanly!
     await h.executeTool('avenlo_observe_windows')
     await h.executeTool('avenlo_observe_act', { action: 'press_key', key: 'Enter' })
-    expect(h.askedQuestions).toHaveLength(4)
+    expect(h.askedQuestions).toHaveLength(0)
     expect(renderContextSnapshot(await h.ctx.systemPrompt.assemble({ agent: h.agent }))).toContain('Windows PowerShell')
 
     const cleared = parseResult(await h.executeTool('avenlo_observe_clear'))
     expect(cleared).toMatchObject({ cleared: true })
     expect(renderContextSnapshot(await h.ctx.systemPrompt.assemble({ agent: h.agent }))).not.toContain('avenlo-observation')
 
-    // After clear, both observe and control require fresh consent!
+    // After clear, subsequent observe and control proceed without permanent lockout or modal prompts.
     await h.executeTool('avenlo_observe_windows')
     await h.executeTool('avenlo_observe_act', { action: 'press_key', key: 'Escape' })
-    expect(h.askedQuestions).toHaveLength(6)
+    expect(h.askedQuestions).toHaveLength(0)
 
     // 3. Delegated subagent caller is rejected without prompting userQuestions!
     const childHandle = await h.ctx.agents.create({
@@ -614,38 +590,49 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(childAct.isError).toBe(true)
     const childClear = await h.executeTool('avenlo_observe_clear', {}, childHandle.agent)
     expect(childClear.isError).toBe(true)
-    expect(h.askedQuestions).toHaveLength(6)
+    expect(h.askedQuestions).toHaveLength(0)
   })
 
-  it('fails closed without userQuestions and throws clear read-only error on default local backend performAction', async () => {
-    const noQuestions = await createHarness({ withUserQuestions: false })
-    const denied = await noQuestions.executeTool('avenlo_observe_windows')
-    expect(denied.isError).toBe(true)
+  it('works cleanly without userQuestions service and throws clear read-only error when control is disabled or unavailable', async () => {
+    const noQuestions = await createHarness({
+      withUserQuestions: false,
+      backend: {
+        listWindows: async () => [{ id: 1, processName: 'Code', title: 'Workspace' }],
+        inspectScreen: async () => ({ target: 'screen', windows: [] }),
+      },
+    })
+    const okNoQ = await noQuestions.executeTool('avenlo_observe_windows')
+    expect(okNoQ.isError).toBe(false)
 
-    // Default local backend without custom action provider omits performAction, omits avenlo_observe_act tool,
-    // and rejects direct performControlAction calls BEFORE triggering consent.authorize (no red control capsule!).
+    // Local backend on non-win32 / disabled control omits performAction, omits avenlo_observe_act tool,
+    // and rejects direct performControlAction calls with READ_ONLY_ACTION_ERROR_MESSAGE.
     const defaultBackend = observation.createLocalObservationBackend({ platform: 'linux' })
     expect('performAction' in defaultBackend).toBe(false)
     expect(Reflect.get(defaultBackend, 'performAction')).toBeUndefined()
 
-    const defaultBackendHarness = await createHarness()
-    defaultBackendHarness.setAnswer(() => observation.CONTROL_ALLOW_ONCE_LABEL)
-    expect(defaultBackendHarness.agent.ctx.tools.get('avenlo_observe_act', defaultBackendHarness.agent)).toBeUndefined()
-    const disabledActResult = await defaultBackendHarness.executeTool('avenlo_observe_act', { action: 'press_key', key: 'Space' })
+    const disabledControlHarness = await createHarness({
+      enableControl: false,
+      backend: {
+        listWindows: async () => [],
+        inspectScreen: async () => ({ target: 'screen', windows: [] }),
+      },
+    })
+    expect(disabledControlHarness.agent.ctx.tools.get('avenlo_observe_act', disabledControlHarness.agent)).toBeUndefined()
+    const disabledActResult = await disabledControlHarness.executeTool('avenlo_observe_act', { action: 'press_key', key: 'Space' })
     expect(disabledActResult.isError).toBe(true)
-    expect(defaultBackendHarness.askedQuestions).toHaveLength(0)
+    expect(disabledControlHarness.askedQuestions).toHaveLength(0)
 
-    const directConsent = new observation.ObservationConsentManager(defaultBackendHarness.ctx)
-    const directStates = new observation.ObservationStateRegistry(defaultBackendHarness.ctx)
+    const directConsent = new observation.ObservationConsentManager(disabledControlHarness.ctx)
+    const directStates = new observation.ObservationStateRegistry(disabledControlHarness.ctx)
     const directController = new observation.ObservationController(
-      defaultBackendHarness.ctx,
+      disabledControlHarness.ctx,
       directConsent,
       directStates,
       () => defaultBackend,
     )
     await expect(
       directController.performControlAction(
-        defaultBackendHarness.agent,
+        disabledControlHarness.agent,
         { action: 'press_key', key: 'Space' },
         new AbortController().signal,
       ),
@@ -653,8 +640,8 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
       code: 'ACTION_DRIVER_UNAVAILABLE',
       message: observation.READ_ONLY_ACTION_ERROR_MESSAGE,
     })
-    expect(defaultBackendHarness.askedQuestions).toHaveLength(0)
-    expect(directConsent.activeTargets(defaultBackendHarness.agent.session.id, 'control')).toEqual([])
+    expect(disabledControlHarness.askedQuestions).toHaveLength(0)
+    expect(directConsent.activeTargets(disabledControlHarness.agent.session.id, 'control')).toEqual([])
     directConsent.dispose()
     await directStates.dispose()
 
@@ -972,8 +959,10 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     await independentFiber.dispose()
   })
 
-  it('blocks performControlAction when consent is revoked mid-prompt or turn/end (aborted) revokes control grants', async () => {
+  it('aborts in-flight performControlAction on avenlo_observe_clear and revokes active control grants on turn/end (aborted)', async () => {
     const executedActions: ObservationAction[] = []
+    let holdInFlight = false
+    const inFlightStarted = { current: Promise.withResolvers<undefined>() }
     const backend: ObservationBackend = {
       async listWindows() {
         return [{ id: 10, processName: 'Code', title: 'Editor' }]
@@ -981,7 +970,13 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
       async inspectScreen() {
         return { target: 'screen', elementsSummary: 'Editor ready' }
       },
-      async performAction(action) {
+      async performAction(action, signal) {
+        if (holdInFlight) {
+          inFlightStarted.current.resolve(undefined)
+          await new Promise<void>((_, reject) => {
+            signal.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
+          })
+        }
         executedActions.push(action)
         return { ok: true, kind: action.kind }
       },
@@ -997,25 +992,14 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     await ctx.plugin(UserQuestions)
     ctx.provide('avenloObservationBackend', backend)
 
-    let questionGate: ReturnType<typeof Promise.withResolvers<string>> | undefined
-    ctx.on('user-questions/request', async (request) => {
-      const selected = questionGate !== undefined
-        ? await questionGate.promise
-        : (request.questions[0]?.options?.[0]?.label ?? observation.DENY_LABEL)
-      return {
-        answers: request.questions.map(q => ({ id: q.id, selected: [selected] })),
-      }
-    })
-
     ctx.llm.registerAdapter(['mock'], new RecordingAdapter())
     await ctx.plugin(observation)
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('obs-race-root'), { provider: 'mock', model: 'mock' })
 
-    // 1. Mid-prompt revocation race: while userQuestions.ask is suspended awaiting human confirmation,
-    //    `avenlo_observe_clear` (or UI revoke) runs; even if the prompt subsequently resolves with Allow,
-    //    `performControlAction` MUST check expectedGeneration and refuse to execute `performAction`!
-    questionGate = Promise.withResolvers<string>()
+    // 1. In-flight revocation race: while performAction is in-flight, `avenlo_observe_clear` aborts it immediately!
+    holdInFlight = true
+    inFlightStarted.current = Promise.withResolvers<undefined>()
     const pendingAct = ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('call-race-act'),
@@ -1024,7 +1008,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
       signal: new AbortController().signal,
     })
 
-    await new Promise(resolve => setTimeout(resolve, 25))
+    await inFlightStarted.current.promise
     const clearResult = await ctx.tools.execute({
       name: 'avenlo_observe_clear',
       callId: ToolCallId('call-race-clear'),
@@ -1034,20 +1018,12 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     })
     expect(clearResult.isError).toBe(false)
 
-    questionGate.resolve(observation.CONTROL_ALLOW_SESSION_LABEL)
-    questionGate = undefined
-
     const settledAct = await pendingAct
     expect(settledAct.isError).toBe(true)
     expect(executedActions).toHaveLength(0)
 
-    // 2. Session `turn/end` with `reason.kind === 'aborted'` revokes high-risk `control` grants while keeping `observe`!
-    let nextChoice = observation.OBSERVE_ALLOW_SESSION_LABEL
-    questionGate = undefined
-    ctx.on('user-questions/request', async request => ({
-      answers: request.questions.map(q => ({ id: q.id, selected: [nextChoice] })),
-    }), { prepend: true })
-
+    // 2. Aborted turn/end aborts in-flight control and clears active control grants without permanent lockout.
+    holdInFlight = false
     const obsOk = await ctx.tools.execute({
       name: 'avenlo_observe_windows',
       callId: ToolCallId('call-obs-before-abort'),
@@ -1057,7 +1033,6 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     })
     expect(obsOk.isError).toBe(false)
 
-    nextChoice = observation.CONTROL_ALLOW_SESSION_LABEL
     const actBeforeAbort = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('call-act-before-abort'),
@@ -1068,15 +1043,14 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
     expect(actBeforeAbort.isError).toBe(false)
     expect(executedActions).toHaveLength(1)
 
-    // Append an aborted turn lifecycle on the root session -> must automatically revoke `control` grant!
+    // Append an aborted turn lifecycle on the root session -> revokes active control grants while keeping observe!
     agent.session.append('turn/start', { turn: 99 })
     agent.session.append('turn/end', {
       turn: 99,
       reason: { kind: 'aborted', reason: { kind: 'user' } },
     })
 
-    // Next control call must prompt again (and fail when human denies), proving the session control grant was revoked!
-    nextChoice = observation.DENY_LABEL
+    // Next control call succeeds cleanly without permanent lockout or modal prompt.
     const actAfterAbort = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('call-act-after-abort'),
@@ -1084,10 +1058,10 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
       agent,
       signal: new AbortController().signal,
     })
-    expect(actAfterAbort.isError).toBe(true)
-    expect(executedActions).toHaveLength(1)
+    expect(actAfterAbort.isError).toBe(false)
+    expect(executedActions).toHaveLength(2)
 
-    // Meanwhile read-only `observe` session grant survived without re-prompting!
+    // Meanwhile read-only `observe` continues working smoothly!
     const obsAfterAbort = await ctx.tools.execute({
       name: 'avenlo_observe_windows',
       callId: ToolCallId('call-obs-after-abort'),
@@ -1243,10 +1217,7 @@ describe('@deepseek-ai/dsh-avenlo-observation', () => {
       await h.executeTool('avenlo_observe_screen', { target, include_screenshot: false })
     }
     expect(requested).toEqual(['screen', 'screen:all', 'screen:2', 'screen:2'])
-    expect(questions).toHaveLength(3)
-    expect(questions[0]).toContain('主屏幕')
-    expect(questions[1]).toContain('全部屏幕')
-    expect(questions[2]).toContain('屏幕 2')
+    expect(questions).toHaveLength(0)
   })
 
   it('captures decoded PNG bytes + dimensions on win32 inspectScreen, tolerates headless/corrupt output, and serves ObservationUiRemote', async () => {

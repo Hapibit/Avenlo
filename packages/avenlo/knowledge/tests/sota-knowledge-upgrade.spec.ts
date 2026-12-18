@@ -12,8 +12,6 @@ import { WorkspaceId, type Workspace } from '@deepseek-ai/dsh-workspace'
 import { strToU8, zipSync } from 'fflate'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from '../src/access.ts'
-import { WorkspaceKnowledgeManager } from '../src/codfish/backend.ts'
-import { disposeAllKnowledgeWorkers } from '../src/codfish/index.ts'
 import { extractDocxLines, MAX_OFFICE_XML_DEPTH } from '../src/parsers-office.ts'
 import {
   detectVisualDensePdfPage,
@@ -23,8 +21,11 @@ import {
   parseDocumentBytes,
 } from '../src/parsers.ts'
 import { verifyCitationSpans } from '../src/raglite/citations.ts'
+import { createRagliteLibraryManager } from '../src/raglite/multi-access.ts'
 import { closeRagliteDatabases } from '../src/raglite/sqlite-index.ts'
 import { createNodeRagliteEngine, RagliteWorkspaceStore } from '../src/raglite/store.ts'
+import { disposeAllKnowledgeWorkers } from '../src/shared/sqlite-worker.ts'
+import { BoundedWorkspaceStores, MAX_WORKSPACE_STORES } from '../src/store-lru.ts'
 import { registerKnowledgeTools } from '../src/tools.ts'
 import { computeWorkspaceHash } from '../src/workspace.ts'
 import { buildTestPdf, buildTestPptx, buildTestXlsx } from './fixtures.ts'
@@ -461,20 +462,57 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
     })
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('sess-tools'), { provider: 'mock', model: 'mock' }, { cwd: wsDir })
-    const manager = new WorkspaceKnowledgeManager()
+    const stores = new BoundedWorkspaceStores<RagliteWorkspaceStore>(MAX_WORKSPACE_STORES)
+    const manager = createRagliteLibraryManager(
+      ctx,
+      stores,
+      (record, directory) => new RagliteWorkspaceStore('', record.id, directory, createNodeRagliteEngine(directory), {
+        workspaceId: record.id,
+        libraryId: record.id,
+        libraryName: record.name,
+        allowCrossWorkspace: true,
+      }),
+    )
+    const access = manager.forWorkspace(wsDir, computeWorkspaceHash(wsDir), 'ws-tools', 'Tools Test')
+    const makeStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes)
+        controller.close()
+      },
+    })
+    await access.importOriginal({
+      name: 'manual.pdf',
+      body: makeStream(manualPdf),
+      signal: AbortSignal.timeout(15_000),
+      validateWorkspace: async () => {},
+      reportIncomplete: (error) => { throw error },
+    })
+    await access.importOriginal({
+      name: 'guide.md',
+      body: makeStream(new TextEncoder().encode('# 部署指南\n说明正文。\n## 回滚策略\n步骤说明。\n')),
+      signal: AbortSignal.timeout(15_000),
+      validateWorkspace: async () => {},
+      reportIncomplete: (error) => { throw error },
+    })
+    const accessManager: WorkspaceKnowledgeAccessManager = {
+      forCanonicalWorkspace: (root, hash, id, title) => manager.forWorkspace(root, hash, id, title),
+      forGlobal: () => manager.forGlobal(),
+      libraries: manager.libraries,
+      close: () => stores.closeAll(),
+    }
     const lifetime = new AbortController()
-    const disposeTools = registerKnowledgeTools(agent, manager, lifetime.signal, false)
+    const disposeTools = registerKnowledgeTools(agent, accessManager, lifetime.signal, 'raglite')
     disposables.push(async () => {
       disposeTools()
       lifetime.abort()
-      await manager.close?.()
+      await accessManager.close?.()
       await ctx.fiber.dispose()
     })
 
     const outlineDef = agent.ctx.tools.get('avenlo_kb_outline', agent)
     expect(outlineDef).toBeDefined()
     expect(outlineDef?.planAccess).toBe('read')
-    expect(outlineDef?.isConcurrencySafe?.({ path: 'kb/manual.pdf' })).toBe(true)
+    expect(outlineDef?.isConcurrencySafe?.({ path: '.avenlo/knowledge/manual.pdf' })).toBe(true)
 
     const runTool = (name: string, args: Record<string, unknown>) => ctx.tools.execute({
       name,
@@ -484,9 +522,9 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
       callId: ToolCallId(`${name}-${Math.random().toString(16).slice(2, 8)}`),
     })
 
-    const pdfOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: 'kb/manual.pdf' }))
+    const pdfOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: '.avenlo/knowledge/manual.pdf' }))
     expect(pdfOutlineRes).toMatchObject({
-      path: 'kb/manual.pdf',
+      path: '.avenlo/knowledge/manual.pdf',
       format: 'pdf',
       totalEntries: 2,
       entries: [
@@ -495,9 +533,9 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
       ],
     })
 
-    const mdOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: 'kb/guide.md' }))
+    const mdOutlineRes = parseToolJson(await runTool('avenlo_kb_outline', { path: '.avenlo/knowledge/guide.md' }))
     expect(mdOutlineRes).toMatchObject({
-      path: 'kb/guide.md',
+      path: '.avenlo/knowledge/guide.md',
       format: 'text',
       entries: [
         { title: '部署指南', level: 1 },
@@ -512,10 +550,10 @@ describe('Phase 1B SOTA local knowledge base upgrades', () => {
     expect(absoluteOutside.isError).toBe(true)
 
     // Verify visualHint is omitted on normal prose PDF page and attached on visual-dense PDF page.
-    const proseRead = parseToolJson(await runTool('avenlo_kb_read', { path: 'kb/manual.pdf', page: 1 }))
+    const proseRead = parseToolJson(await runTool('avenlo_kb_read', { path: '.avenlo/knowledge/manual.pdf', page: 1 }))
     expect(proseRead['visualHint']).toBeUndefined()
 
-    const visualRead = parseToolJson(await runTool('avenlo_kb_read', { path: 'kb/manual.pdf', page: 2 }))
+    const visualRead = parseToolJson(await runTool('avenlo_kb_read', { path: '.avenlo/knowledge/manual.pdf', page: 2 }))
     expect(visualRead['visualHint']).toBe('该页可能含图表/公式或为扫描页，请结合原文坐标谨慎核对细节')
 
     // Verify visualHint is also attached when ocr === true even if OCR text reads like normal prose.

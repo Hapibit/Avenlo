@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
 import { link, lstat, mkdir, open, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { KnowledgeUploadErrorCode, KnowledgeUploadResult } from './types.ts'
 
 /** Owner-only streaming endpoint on the Connection Fetch registry. */
@@ -33,6 +33,8 @@ export class KnowledgeUploadError extends Error {
 /** Context of one authenticated upload, confined to its registered workspace. */
 export interface WorkspaceKnowledgeUpload {
   readonly name: string
+  /** Optional multi-segment relative path under `.avenlo/knowledge/` for Host-watched linked folders. */
+  readonly linkedRelativePath?: string
   /** Target independent library identifier when routing into a multi-library workspace. */
   readonly libraryId?: string
   /** The revision observed when the owner explicitly chose to replace this file. */
@@ -152,7 +154,14 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
   readonly size: number
   readonly sha256: string
 }> {
-  const { name, body, signal, validateWorkspace, reportIncomplete } = upload
+  const { name, linkedRelativePath, body, signal, validateWorkspace, reportIncomplete } = upload
+  const normalizedLinked = linkedRelativePath?.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '')
+  const segments = normalizedLinked === undefined ? [name] : normalizedLinked.split('/')
+  if (segments.length === 0 || segments.some(seg => seg.length === 0)) {
+    throw new KnowledgeUploadError('knowledge/invalid-name', '请选择名称有效的单个文件。')
+  }
+  for (const seg of segments) assertKnowledgeUploadName(seg)
+  const relativeTarget = segments.join('/')
   const avenlo = join(root, '.avenlo')
   const directory = join(root, KNOWLEDGE_ORIGINAL_DIRECTORY)
   await validateWorkspace()
@@ -168,7 +177,7 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
   await validateWorkspace()
   await checkStorageDirectories()
   const staging = join(directory, `.upload-${randomUUID()}.tmp`)
-  const destination = join(directory, name)
+  const destination = join(directory, ...segments)
   const target = await open(staging, 'wx', 0o600)
   let stagedIdentity: BigIntStats | undefined
   let size = 0
@@ -201,6 +210,9 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
       throw new KnowledgeUploadError('knowledge/workspace-unavailable', '工作区的上传暂存文件已变化，请重试。')
     }
     signal.throwIfAborted()
+    if (segments.length > 1) {
+      await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
+    }
     try {
       await link(staging, destination)
     } catch (error) {
@@ -211,7 +223,7 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
       await validateWorkspace()
       await checkStorageDirectories()
     }
-    return { path: `.avenlo/knowledge/${name}`, size, sha256 }
+    return { path: `${KNOWLEDGE_ORIGINAL_DIRECTORY}/${relativeTarget}`, size, sha256 }
   } finally {
     try {
       await checkStorageDirectories()

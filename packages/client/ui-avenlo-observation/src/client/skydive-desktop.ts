@@ -1,0 +1,102 @@
+/** Electron displays the call. The primary renderer owns the microphone, task and approvals. */
+import { useEffect, useRef, useState } from 'react'
+
+export type SkydiveVoicePhase = 'idle' | 'connecting' | 'listening' | 'working' | 'speaking' | 'muted' | 'error'
+
+export type DesktopAction =
+  | { readonly type: 'toggle' | 'exit' | 'emergency' | 'unavailable' }
+  | { readonly type: 'stop' | 'voice'; readonly sessionId: string }
+
+export interface DesktopState {
+  readonly enabled: boolean
+  readonly sessionId: string
+  readonly caption?: string
+  readonly feedback?: string
+  readonly feedbackKind?: 'success' | 'error'
+  readonly questionPending?: boolean
+  readonly running: boolean
+  readonly voicePhase: SkydiveVoicePhase
+  readonly voiceLevel: number
+  readonly controlling: boolean
+  readonly liveVision: boolean
+  readonly busy: boolean
+}
+
+export interface SkydiveDesktopBridge {
+  subscribe(listener: (action: DesktopAction) => void): () => void
+  sync(state: DesktopState & { dark: boolean; locale: 'en' | 'zh' }): Promise<{ available: boolean; shortcut: boolean }>
+}
+
+// Keep shortcut registration alive without forwarding unrelated chat or
+// microphone changes to the satellite while desktop control is closed.
+const idle: DesktopState = {
+  enabled: false, sessionId: '', running: false,
+  voicePhase: 'idle', voiceLevel: 0, controlling: false, liveVision: false, busy: false,
+}
+
+/** Locate only the constrained preload API on the current shell. */
+export function desktopBridge(): SkydiveDesktopBridge | undefined {
+  const shell: unknown = Reflect.get(globalThis, 'dshDesktop')
+  if (typeof shell !== 'object' || shell === null) return undefined
+  const bridge: unknown = Reflect.get(shell, 'skydive')
+  if (typeof bridge !== 'object' || bridge === null) return undefined
+  const subscribe: unknown = Reflect.get(bridge, 'subscribe')
+  const sync: unknown = Reflect.get(bridge, 'sync')
+  if (typeof subscribe !== 'function' || typeof sync !== 'function') return undefined
+  return {
+    subscribe: listener => Reflect.apply(subscribe, bridge, [listener]) as () => void,
+    sync: state => Reflect.apply(sync, bridge, [state]) as Promise<{ available: boolean; shortcut: boolean }>,
+  }
+}
+
+/** Restore the web bar if the satellite terminates or declines a sync. */
+export function useSkydiveDesktop(
+  bridge: SkydiveDesktopBridge | undefined,
+  state: DesktopState,
+  onAction: (action: DesktopAction) => void,
+): { available: boolean; shortcut: boolean } {
+  const [status, setStatus] = useState({ available: false, shortcut: false })
+  const [appearance, setAppearance] = useState(0)
+  const suspendedAtEnabled = useRef<boolean | null>(null)
+  const latestEnabled = useRef(state.enabled)
+  latestEnabled.current = state.enabled
+  const handler = useRef(onAction)
+  handler.current = onAction
+  useEffect(() => {
+    if (!bridge) return
+    suspendedAtEnabled.current = null
+    const unsubscribe = bridge.subscribe((action) => {
+      if (action.type === 'unavailable') {
+        suspendedAtEnabled.current = latestEnabled.current
+        setStatus({ available: false, shortcut: false })
+      } else handler.current(action)
+    })
+    const observer = new MutationObserver(() => { setAppearance(value => value + 1) })
+    observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] })
+    return () => { unsubscribe(); observer.disconnect() }
+  }, [bridge])
+  const current = state.enabled ? state : idle
+  const { enabled, sessionId, running, voicePhase, voiceLevel, controlling, liveVision,
+    busy, feedback, feedbackKind, caption, questionPending } = current
+  useEffect(() => {
+    if (!bridge) return
+    // Recover automatically once Skydive's enabled state transitions after a transient unavailable signal.
+    if (suspendedAtEnabled.current !== null) {
+      if (suspendedAtEnabled.current === enabled) return
+      suspendedAtEnabled.current = null
+    }
+    let disposed = false
+    const dark = document.body.hasAttribute('data-ds-dark-theme')
+    const locale = (document.documentElement.lang || navigator.language).startsWith('zh') ? 'zh' : 'en'
+    void bridge.sync({ ...current, dark, locale }).then((next) => {
+      if (!disposed && suspendedAtEnabled.current === null) setStatus(prev =>
+        prev.available === next.available && prev.shortcut === next.shortcut ? prev : next)
+    }).catch(() => {
+      if (!disposed) setStatus({ available: false, shortcut: false })
+    })
+    return () => { disposed = true }
+  }, [bridge, appearance, enabled, sessionId, running, voicePhase, voiceLevel,
+    controlling, liveVision, busy, feedback, feedbackKind, caption, questionPending])
+  return status
+}

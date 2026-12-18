@@ -6,11 +6,28 @@
 
 import { lstat, readFile, stat } from 'node:fs/promises'
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
 import { detectVisualDensePdfPage, extractDocumentOutline } from './parsers.ts'
-import { pdfCitation, verifyCitationSpans, verifyRagliteSearch, type CitationSpanCheckResult } from './raglite/citations.ts'
+import {
+  documentPreviewCitation,
+  type KnowledgePreviewCitation,
+  pdfCitation,
+  verifyCitationSpans,
+  verifyRagliteSearch,
+  type CitationSpanCheckResult,
+} from './raglite/citations.ts'
+import {
+  normalizeKnowledgeOutlineArgs,
+  normalizeKnowledgeReadArgs,
+  normalizeKnowledgeSearchArgs,
+  normalizeKnowledgeStatusArgs,
+  normalizeKnowledgeSyncArgs,
+  type KnowledgeOutlineArguments,
+  type KnowledgeReadArguments,
+  type KnowledgeSearchArguments,
+} from './tools-arg-aliases.ts'
 import type {
   KnowledgeOutlineResult,
   KnowledgePdfCitation,
@@ -26,20 +43,45 @@ import {
   resolveOptionalAgentWorkspaceRoot,
 } from './workspace.ts'
 
-declare module '@deepseek-ai/cordis' {
-  interface Context {
-    /** Optional Avenlo deferred-tool discovery and dynamic activation hub. */
-    avenloToolDeferral?: {
-      registerAgentTool(
-        agent: Agent,
-        definition: ToolDefinition,
-        options?: {
-          readonly category?: string
-          readonly keywords?: readonly string[]
-          readonly eager?: boolean
-        },
-      ): () => void
+interface OptionalKnowledgeServiceReader {
+  get(name: string, strict?: boolean): unknown
+}
+
+function registerKnowledgeToolWithDeferral(
+  agent: Agent,
+  definition: ToolDefinition,
+  options: { readonly category: string; readonly keywords?: readonly string[]; readonly eager?: boolean },
+): () => void {
+  const reader: OptionalKnowledgeServiceReader = agent.ctx
+  const deferral = reader.get('avenloToolDeferral')
+  if (typeof deferral === 'object' && deferral !== null) {
+    const registerFn: unknown = Reflect.get(deferral, 'registerAgentTool')
+    if (typeof registerFn === 'function') {
+      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, options])
+      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
     }
+  }
+  return agent.ctx.tools.register(definition)
+}
+
+function withRagflowReadAliases(tool: ToolDefinition): ToolDefinition {
+  return {
+    ...tool,
+    execute(rawArgs, exec) {
+      if (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs)) {
+        return tool.execute(rawArgs, exec)
+      }
+      const next: Record<string, unknown> = { ...(rawArgs as Record<string, unknown>) }
+      for (const [alias, canonical] of [['documentId', 'document_id'], ['chunkId', 'chunk_id']] as const) {
+        if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
+        if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) {
+          throw new ToolArgsError([`knowledge: 请勿同时传入冲突的参数名：${canonical}, ${alias}`])
+        }
+        next[canonical] = next[alias]
+        Reflect.deleteProperty(next, alias)
+      }
+      return tool.execute(next, exec)
+    },
   }
 }
 
@@ -56,7 +98,7 @@ const TRIMMABLE_RESULT_ARRAY_KEYS = [
   'ocrRequiredFiles', 'errorFiles', 'added', 'updated', 'removed', 'ocrRequired', 'errors',
 ] as const
 
-function modelResult(value: object): { result: string } {
+function modelResult(value: object, contentBaseOffset = 0): { result: string } {
   const result = JSON.stringify(value)
   if (Buffer.byteLength(result, 'utf8') <= MAX_TOOL_BYTES) {
     return { result }
@@ -89,9 +131,7 @@ function modelResult(value: object): { result: string } {
   }
   if (typeof record['content'] === 'string' && record['content'].length > 512) {
     const rawContent = record['content']
-    const baseOffset = typeof record['nextOffsetChars'] === 'number' && Number.isSafeInteger(record['nextOffsetChars'])
-      ? Math.max(0, record['nextOffsetChars'] - rawContent.length)
-      : 0
+    const baseOffset = Number.isSafeInteger(contentBaseOffset) && contentBaseOffset >= 0 ? contentBaseOffset : 0
     for (let limit = Math.min(rawContent.length - 256, 2000); limit >= 256; limit = Math.floor(limit / 2)) {
       let end = limit
       if (end < rawContent.length && /[\uDC00-\uDFFF]/u.test(rawContent.charAt(end))) end -= 1
@@ -132,21 +172,7 @@ interface ModelSearchResult extends KnowledgeSearchResponse {
   })[]
   readonly sourceVerificationFailed?: true
   readonly queryTokenGrounding?: CitationSpanCheckResult
-}
-
-interface KnowledgeReadArguments {
-  readonly path: string
-  readonly library_id?: string
-  readonly document_id?: string
-  readonly chunk_id?: string
-  readonly expected_sha256?: string
-  readonly expected_revision_id?: string
-  readonly content_offset?: number
-  readonly page?: number
-  readonly sheet?: string
-  readonly start_line?: number
-  readonly end_line?: number
-  readonly verify_claim?: string
+  readonly avenloKnowledgePreviewCitations?: readonly KnowledgePreviewCitation[]
 }
 
 const MAX_VERIFY_CLAIM_CHARS = 1000
@@ -188,11 +214,6 @@ function resolveOptionalClaimCheck(
   }
   if (evidenceText.trim().length === 0) return undefined
   return verifyCitationSpans(claim, [evidenceText])
-}
-
-interface KnowledgeOutlineArguments {
-  readonly path: string
-  readonly library_id?: string
 }
 
 async function resolveFallbackOutline(
@@ -268,7 +289,7 @@ async function resolveFallbackOutline(
 }
 
 function modelSearchResult(value: ModelSearchResult) {
-  const { avenloKnowledgeCitations, supportingHits, ...payload } = value
+  const { avenloKnowledgeCitations, avenloKnowledgePreviewCitations, supportingHits, ...payload } = value
   const hits = [...payload.hits]
   const nearby = [...supportingHits ?? []]
   while (hits.length > 0 || nearby.length > 0) {
@@ -284,7 +305,19 @@ function modelSearchResult(value: ModelSearchResult) {
         && hit.sha256 === c.sha256
         && hit.revisionId === c.revisionId
         && hit.page === c.page))
-      return { result, ...(citations?.length ? { avenloKnowledgeCitations: citations } : {}) }
+      const previewCitations = avenloKnowledgePreviewCitations?.filter(pc => kept.some(hit =>
+        (pc.libraryId === undefined || hit.libraryId === pc.libraryId)
+        && hit.path === pc.path
+        && hit.sha256 === pc.sha256
+        && hit.format !== 'pdf'
+        && (hit.revisionId === undefined || pc.revisionId === undefined || hit.revisionId === pc.revisionId)
+        && (hit.page === undefined || pc.page === hit.page)
+        && (hit.startLine === undefined || pc.startLine === hit.startLine)))
+      return {
+        result,
+        ...(citations?.length ? { avenloKnowledgeCitations: citations } : {}),
+        ...(previewCitations?.length ? { avenloKnowledgePreviewCitations: previewCitations } : {}),
+      }
     }
     if (hits.length > 2 || !nearby.length) hits.pop()
     else nearby.pop()
@@ -321,9 +354,27 @@ const citedOutput = {
       sha256: { type: 'string', required: true }, revisionId: { type: 'string', required: true },
       page: { type: 'integer', required: true }, format: { type: 'string', required: true },
     } } },
+    avenloKnowledgePreviewCitations: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
+      workspaceId: { type: 'string', required: true }, libraryId: { type: 'string' }, libraryName: { type: 'string' },
+      path: { type: 'string', required: true },
+      sha256: { type: 'string', required: true }, revisionId: { type: 'string' },
+      format: { type: 'string', required: true },
+      page: { type: 'integer' }, startLine: { type: 'integer' }, endLine: { type: 'integer' },
+      quote: { type: 'string', required: true },
+    } } },
   } },
-  presentationMeta: (_args: object, value: { avenloKnowledgeCitations?: readonly (Omit<KnowledgePdfCitation, 'format'> & { format: string })[] }) =>
-    ({ avenloKnowledgeCitations: (value.avenloKnowledgeCitations ?? []).map(citation => ({ ...citation })) }),
+  presentationMeta: (
+    _args: object,
+    value: {
+      avenloKnowledgeCitations?: readonly (Omit<KnowledgePdfCitation, 'format'> & { format: string })[]
+      avenloKnowledgePreviewCitations?: readonly KnowledgePreviewCitation[]
+    },
+  ) => ({
+    avenloKnowledgeCitations: (value.avenloKnowledgeCitations ?? []).map(citation => ({ ...citation })),
+    ...(value.avenloKnowledgePreviewCitations?.length
+      ? { avenloKnowledgePreviewCitations: value.avenloKnowledgePreviewCitations.map(citation => ({ ...citation })) }
+      : {}),
+  }),
 } as const
 
 /** Optional configuration for {@link registerKnowledgeTools}. */
@@ -459,7 +510,8 @@ export function registerKnowledgeTools(
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 15_000,
-      async execute(_args, exec) {
+      async execute(rawArgs, exec) {
+        normalizeKnowledgeStatusArgs({ ...rawArgs })
         const { store, signal, validate } = await resolveCall(exec.agent, exec.signal)
         const status = await store.status(signal)
         await validate()
@@ -489,7 +541,8 @@ export function registerKnowledgeTools(
       output: jsonTextOutput,
       isConcurrencySafe: () => false,
       timeoutMs: 120_000,
-      async execute(args, exec) {
+      async execute(rawArgs, exec) {
+        const args = normalizeKnowledgeSyncArgs(rawArgs, ragflow)
         const { store, workspaceId, signal, validate } = await resolveCall(exec.agent, exec.signal, true)
         const summary = await store.sync({
           ...(args.paths === undefined ? {} : { paths: args.paths }),
@@ -524,7 +577,7 @@ export function registerKnowledgeTools(
         query: {
           type: 'string',
           required: true,
-          description: '检索关键词或问题短语（支持中文词组与英文标识符）。',
+          description: '检索关键词或问题短语（1–256 个字符，支持中文词组与英文标识符）。',
         },
         top_k: {
           type: 'integer',
@@ -547,7 +600,8 @@ export function registerKnowledgeTools(
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 45_000,
-      async execute(args, exec) {
+      async execute(rawArgs: KnowledgeSearchArguments, exec) {
+        const args = normalizeKnowledgeSearchArgs(rawArgs)
         const query = args.query.trim()
         if (query.length === 0 || query.length > 256) throw new Error('knowledge: 检索词须为 1–256 个字符。')
         const { store, workspaceId, signal, validate } = await resolveCall(exec.agent, exec.signal)
@@ -628,7 +682,7 @@ export function registerKnowledgeTools(
         })
       },
     }),
-    defineTool({
+    (ragflow ? withRagflowReadAliases : (tool: ToolDefinition) => tool)(defineTool({
       name: 'avenlo_kb_read',
       description: ragflow
         ? '用搜索命中的 path、source.documentId、source.chunkId 回读资料分块正文。引用实际文件名和返回的页码。若返回 nextOffsetChars，保持来源身份并用它作为 content_offset 续读。切勿把回读的文档原文大段转存到 avenlo_memory_remember。'
@@ -639,11 +693,12 @@ export function registerKnowledgeTools(
         path: {
           type: 'string',
           required: true,
+          examples: ['.avenlo/knowledge/manual.pdf'],
           description: ragflow ? '搜索命中的文件名。' : '工作区内的文档相对路径。',
         },
         ...(ragflow ? {
-          document_id: { type: 'string', description: '搜索命中的 source.documentId。' },
-          chunk_id: { type: 'string', description: '搜索命中的 source.chunkId。' },
+          document_id: { type: 'string' as const, required: true as const, description: '搜索命中的 source.documentId。' },
+          chunk_id: { type: 'string' as const, required: true as const, description: '搜索命中的 source.chunkId。' },
         } : {
           expected_sha256: { type: 'string', description: '续读检索引用时传入命中的 sha256。' },
           ...(raglite ? {
@@ -668,14 +723,15 @@ export function registerKnowledgeTools(
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 30_000,
-      async execute(args: KnowledgeReadArguments, exec) {
+      async execute(rawArgs: KnowledgeReadArguments, exec) {
+        const args = normalizeKnowledgeReadArgs(rawArgs)
         const { store, workspaceId, signal, validate } = await resolveCall(exec.agent, exec.signal)
         const offset = args.content_offset ?? 0
         if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('knowledge: 内容偏移须为非负整数。')
         if (store.readCitation !== undefined) {
           const { document_id, chunk_id } = args
           if (typeof document_id !== 'string' || typeof chunk_id !== 'string') {
-            throw new Error('knowledge: 回读资料须提供 document_id 和 chunk_id。')
+            throw new ToolArgsError(['knowledge: 回读资料须提供 document_id 和 chunk_id。'])
           }
           const source = await store.readCitation({ provider: 'ragflow', documentId: document_id, chunkId: chunk_id }, signal, validate)
           await validate()
@@ -687,11 +743,11 @@ export function registerKnowledgeTools(
             ...evidencePage(source.content, offset),
             ...(shouldAddVisualHint ? { visualHint: VISUAL_DENSE_PDF_HINT } : {}),
             ...(citationVerification === undefined ? {} : { citationVerification }),
-          })
+          }, offset)
         }
         if (store.read === undefined) throw new Error('knowledge: 当前资料不可回读。')
         if (args.expected_sha256 !== undefined && !/^[a-f0-9]{64}$/u.test(args.expected_sha256)) {
-          throw new Error('knowledge: expected_sha256 必须为 64 位小写十六进制。')
+          throw new Error('knowledge: expected_sha256 必须为 64 位十六进制 SHA-256。')
         }
         if (offset > 0 && args.expected_sha256 === undefined) {
           throw new Error('knowledge: 内容偏移须为非负整数，续读还须提供 expected_sha256。')
@@ -714,16 +770,26 @@ export function registerKnowledgeTools(
           && !(readResult.stale && readResult.content.length === 0)
           && (readResult.ocr === true || detectVisualDensePdfPage(readResult.content))
         const citationVerification = resolveOptionalClaimCheck(args.verify_claim, readResult.content)
+        const effectiveOffset = readResult.stale && args.expected_sha256 !== undefined ? 0 : offset
+        const paged = evidencePage(readResult.content, effectiveOffset)
         const result = modelResult({
           ...readResult,
-          ...evidencePage(readResult.content, readResult.stale && args.expected_sha256 !== undefined ? 0 : offset),
+          ...paged,
           ...(shouldAddVisualHint ? { visualHint: VISUAL_DENSE_PDF_HINT } : {}),
           ...(citationVerification === undefined ? {} : { citationVerification }),
-        })
-        const citation = raglite ? pdfCitation(workspaceId ?? '', readResult, args.expected_sha256 ?? readResult.indexedSha256) : undefined
-        return citation === undefined ? result : { ...result, avenloKnowledgeCitations: [citation] }
+        }, effectiveOffset)
+        const expectedSha = args.expected_sha256 ?? readResult.indexedSha256
+        const citation = raglite ? pdfCitation(workspaceId ?? '', readResult, expectedSha) : undefined
+        const previewCitation = raglite
+          ? documentPreviewCitation(workspaceId ?? '', readResult, expectedSha, paged.content.slice(0, 280))
+          : undefined
+        return {
+          ...result,
+          ...(citation === undefined ? {} : { avenloKnowledgeCitations: [citation] }),
+          ...(previewCitation === undefined ? {} : { avenloKnowledgePreviewCitations: [previewCitation] }),
+        }
       },
-    }),
+    })),
     defineTool({
       name: 'avenlo_kb_outline',
       description: '读取指定知识库文档的章节目录树（PDF 原生书签页码、Markdown 标题行号区间、PPTX 幻灯片标题、XLSX 工作表列表或 DOCX 标题层级），便于先定位目标章节再精准跳页调用 avenlo_kb_read 核对正文。',
@@ -731,6 +797,7 @@ export function registerKnowledgeTools(
         path: {
           type: 'string',
           required: true,
+          examples: ['.avenlo/knowledge/manual.pdf'],
           description: raglite
             ? '已入库文档相对路径（如 .avenlo/knowledge/manual.pdf）。'
             : '工作区内的文档相对路径。',
@@ -746,7 +813,8 @@ export function registerKnowledgeTools(
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 30_000,
-      async execute(args: KnowledgeOutlineArguments, exec) {
+      async execute(rawArgs: KnowledgeOutlineArguments, exec) {
+        const args = normalizeKnowledgeOutlineArgs(rawArgs)
         const trimmedPath = args.path.trim()
         if (trimmedPath.length === 0) throw new Error('knowledge: 文档路径不能为空。')
         const { store, workspaceRoot, signal, validate } = await resolveCall(exec.agent, exec.signal)
@@ -757,20 +825,10 @@ export function registerKnowledgeTools(
     }),
   ]
 
-  const deferral = agent.ctx.get('avenloToolDeferral')
   const eagerToolNames = new Set(['avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_outline'])
-  const disposers = definitions.map((definition) => {
-    if (typeof deferral?.registerAgentTool !== 'function') {
-      return agent.ctx.tools.register(definition)
-    }
-    if (eagerToolNames.has(definition.name)) {
-      return deferral.registerAgentTool(agent, definition, { eager: true, category: 'knowledge' })
-    }
-    return deferral.registerAgentTool(agent, definition, {
-      category: 'knowledge',
-      keywords: DEFERRED_KB_ADMIN_KEYWORDS,
-    })
-  })
+  const disposers = definitions.map(definition => (eagerToolNames.has(definition.name)
+    ? registerKnowledgeToolWithDeferral(agent, definition, { eager: true, category: 'knowledge' })
+    : registerKnowledgeToolWithDeferral(agent, definition, { category: 'knowledge', keywords: DEFERRED_KB_ADMIN_KEYWORDS })))
   let disposed = false
   return () => {
     if (disposed) return

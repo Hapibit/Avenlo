@@ -9,9 +9,9 @@
   max-width: 100%;
 }
 
-/* Avenlo: minimalist circular microphone button at rest (28px, borderless, matching prototype),
-   expanding smoothly into a live status pill while a voice call is active. */
+/* Keep the call button beside dictation. Optional call controls grow toward the left. */
 .trigger {
+  order: 1;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -32,62 +32,15 @@
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition:
-    background-color 140ms ease-out,
-    border-color 140ms ease-out,
-    color 140ms ease-out,
-    transform 100ms ease-out;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
 }
 
-.triggerLabel {
-  display: inline;
-}
+.trigger:active:not(:disabled) { transform: scale(0.96); }
+.trigger:disabled { cursor: default; opacity: 0.55; }
 
-@media (hover: hover) and (pointer: fine) {
-  .trigger:hover:not(:disabled) {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
-  }
-}
-
-.trigger:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
-.trigger:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover);
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
-}
-
-.trigger[data-live] {
-  width: auto;
-  gap: 5px;
-  padding: 0 9px 0 6px;
-  border: 0.5px solid var(--dsw-alias-button-ghost-active-border);
-  background: var(--dsw-alias-button-ghost-active-fill);
-  color: var(--dsw-alias-state-business-primary);
-}
-
-.trigger[data-error] {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.trigger:disabled {
-  cursor: default;
-  opacity: 0.55;
-}
-
-.icon {
-  width: 16px;
-  height: 16px;
-  flex: none;
-}
-
-.inlineOrb {
-  display: block;
-  flex: none;
-}
+.icon, .inlineOrb { width: 20px; height: 20px; display: block; flex: none; }
+.icon { color: var(--dsw-alias-state-business-primary, #1677ff); }
+.trigger[data-error] .icon { color: var(--dsw-alias-state-error-primary); }
 
 .announcedStatus {
   position: absolute;
@@ -98,12 +51,16 @@
   white-space: nowrap;
 }
 
-.errorNoticeMessage {
-  min-width: 0;
+.errorNoticeMessage,
+.error {
   max-width: 100%;
   color: var(--dsw-alias-state-error-primary);
   font-size: 12px;
   line-height: 18px;
+}
+
+.errorNoticeMessage {
+  min-width: 0;
   overflow-wrap: anywhere;
   white-space: normal;
 }
@@ -136,40 +93,11 @@
   cursor: pointer;
 }
 
-.callAction[aria-pressed='true'] {
-  color: var(--dsw-alias-state-warn-label);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .callAction:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-}
-
-.callAction:focus-visible,
-.errorNoticeMessage:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
-}
-
-.microphoneDetails {
-  max-width: 100%;
-  min-width: 0;
-}
-
-.microphoneDetails[open] {
-  flex-basis: 100%;
-}
-
-.microphoneDetails summary {
-  display: inline-grid;
-  place-items: center;
-  list-style: none;
-}
-
-.microphoneDetails summary::-webkit-details-marker {
-  display: none;
-}
+.callAction[aria-pressed='true'] { color: var(--dsw-alias-state-warn-label); }
+.microphoneDetails { max-width: 100%; min-width: 0; }
+.microphoneDetails[open] { flex-basis: 100%; }
+.microphoneDetails summary { display: inline-grid; place-items: center; list-style: none; }
+.microphoneDetails summary::-webkit-details-marker { display: none; }
 
 .meta {
   display: block;
@@ -182,13 +110,6 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: default;
-}
-
-.error {
-  max-width: 100%;
-  color: var(--dsw-alias-state-error-primary);
-  font-size: 12px;
-  line-height: 18px;
 }
 
 .say {
@@ -232,14 +153,25 @@
   gap: 8px;
 }
 
-.recovery .meta {
-  white-space: normal;
-  height: auto;
-  padding: 2px 8px;
+.recovery .meta { white-space: normal; height: auto; padding: 2px 8px; }
+
+.trigger:focus-visible,
+.callAction:focus-visible,
+.errorNoticeMessage:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.trigger:focus-visible { background: var(--dsw-alias-interactive-bg-hover); }
+
+@media (hover: hover) and (pointer: fine) {
+  .trigger:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+  .callAction:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .trigger {
-    transition: none;
-  }
+  .trigger { transition: none; }
 }

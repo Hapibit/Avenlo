@@ -8,6 +8,11 @@ import type {
 } from '@deepseek-ai/dsh-user-questions/types'
 import type { createQuestionDraftStore } from '../draft-store.ts'
 
+/** Match only the reserved controller root format, never an ordinary named chat. */
+export function isControlSession(id: string): boolean {
+  return /^avenlo-skydive-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id)
+}
+
 declare module '@deepseek-ai/dsh-client-ui-session/client' {
   interface SessionPendingInteractionMap {
     /** Pending question or plan-review request. */
@@ -17,6 +22,8 @@ declare module '@deepseek-ai/dsh-client-ui-session/client' {
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
+    /** Optional desktop-control host; same root outlet supplied by ui-layout. */
+    'shell.overlay': { kind: 'list'; scope: 'root' }
     /** Actions for the exact plan under review; approval remains with the question composer. */
     'conversation.plan-review.actions': { kind: 'list'; scope: 'session'; owner: { review: PlanReview; requestKey: PendingQuestion['key'] } }
   }
@@ -247,7 +254,10 @@ export class PendingQuestion {
    * persists nothing. A card the Host never named has no way back, so closing
    * it ends the request (`cancel`).
    */
-  readonly dismissal: 'hide' | 'cancel'
+  get dismissal(): 'hide' | 'cancel' {
+    if (this.callId === undefined) return 'cancel'
+    return isControlSession(this.sessionId) && this.#state === 'open' && !this.review ? 'cancel' : 'hide'
+  }
 
   #state: UserQuestionState = 'open'
   #waterfall: QuestionWaterfallChannel | undefined
@@ -284,7 +294,6 @@ export class PendingQuestion {
     this.kind = planReviewOf(questions) === undefined ? 'question' : 'plan-review'
     this.callId = callId
     this.review = review
-    this.dismissal = callId === undefined ? 'cancel' : 'hide'
     this.#siblings = siblings
     if (callId === undefined) nextQuestionKey += 1
     this.key = callId === undefined

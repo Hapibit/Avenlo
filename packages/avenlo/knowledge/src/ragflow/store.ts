@@ -2,8 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstat, unlink } from 'node:fs/promises'
 import { extname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import type { WorkspaceKnowledgeAccess } from '../access.ts'
-import type { KnowledgeSearchOptions, KnowledgeSyncOptions } from '../store.ts'
+import type { KnowledgeSearchOptions, KnowledgeSyncOptions, WorkspaceKnowledgeAccess } from '../access.ts'
 import type {
   KnowledgeFileDetail, KnowledgeFileFormat, KnowledgeFilePage, KnowledgeSearchResponse, KnowledgeStatus,
   KnowledgeSyncSummary, KnowledgeUploadReceipt, RagflowKnowledgeReadResult, RagflowKnowledgeStatus, RagflowSource,

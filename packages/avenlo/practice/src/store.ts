@@ -6,29 +6,46 @@
  */
 
 import {
-  closeSync,
-  copyFileSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeSync,
+  closeSync, copyFileSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs'
 import { mkdir, open, rename, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { normalizeGlobList } from './matcher.ts'
+import { normalizeGlobList, reportPracticeUnexpectedFallback } from './matcher.ts'
+import { errnoCode, isPlainRecord, pickDefined } from './shared.ts'
 import { PRACTICE_CORRUPT_NOTE } from './types.ts'
 import type { PracticeBoundaryState } from './types.ts'
 
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
 const SCHEMA_VERSION = 1
-const RETRYABLE_RENAME_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY'])
-const RENAME_DELAYS_MS = [5, 15, 30, 60, 100] as const
+const RETRYABLE_WINDOWS_IO_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const WINDOWS_RETRY_DELAYS_MS = [5, 15, 30, 60, 100] as const
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+const CLEANUP_CLOSE_CODES = new Set(['EBADF'])
+const CLEANUP_UNLINK_CODES = new Set(['ENOENT'])
+const FALLBACK_REWRITE_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EROFS', 'EBUSY'])
+
+function sleepSync(delayMs: number): void {
+  if (delayMs <= 0) return
+  Atomics.wait(SLEEP_BUFFER, 0, 0, delayMs)
+}
+
+function retryWindowsSyncIo<T>(operation: () => T): T {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return operation()
+    } catch (error: unknown) {
+      const code = errnoCode(error)
+      const delay = WINDOWS_RETRY_DELAYS_MS[attempt]
+      if (process.platform !== 'win32' || code === undefined || !RETRYABLE_WINDOWS_IO_ERRORS.has(code) || delay === undefined) {
+        throw error
+      }
+      sleepSync(delay)
+    }
+  }
+}
 
 interface PersistedBoundaryRecord {
   readonly version: number
@@ -42,43 +59,25 @@ interface PersistedBoundaryRecord {
 
 /** Result of synchronously loading one root Session's persisted boundary from disk. */
 export interface LoadedBoundaryRecord {
-  /** Effective boundary state restored from disk (fail-closed `'protected-core'` on corruption). */
   readonly state: PracticeBoundaryState
-  /** True when the on-disk file was corrupt and moved aside to a backup file. */
   readonly corrupt: boolean
-  /** Backup path written when corruption was detected, if any. */
   readonly backupPath?: string
 }
 
 let tempCounter = 0
 let corruptSeq = 0
 
-function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function errnoCode(error: unknown): string | undefined {
-  if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
-    return error.code
-  }
-  return undefined
-}
-
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === 'string')
 }
 
-function delayMs(ms: number): Promise<void> {
-  return new Promise(resolveDelay => setTimeout(resolveDelay, ms))
+function nextTempPath(targetPath: string): string {
+  tempCounter += 1
+  return join(dirname(targetPath), `.practice.${String(process.pid)}.${String(Date.now())}.${String(tempCounter)}.tmp`)
 }
 
 function freeBoundary(sessionId: SessionId): PracticeBoundaryState {
-  return {
-    sessionId,
-    mode: 'free',
-    protectedGlobs: [],
-    allowGlobs: [],
-  }
+  return { sessionId, mode: 'free', protectedGlobs: [], allowGlobs: [] }
 }
 
 function failClosedBoundary(sessionId: SessionId): PracticeBoundaryState {
@@ -99,8 +98,7 @@ function serializeBoundary(state: PracticeBoundaryState): string {
     mode: state.mode,
     protectedGlobs: [...state.protectedGlobs],
     allowGlobs: [...state.allowGlobs],
-    ...state.updatedAt === undefined ? {} : { updatedAt: state.updatedAt },
-    ...state.note === undefined ? {} : { note: state.note },
+    ...pickDefined({ updatedAt: state.updatedAt, note: state.note }),
   }
   return `${JSON.stringify(payload, null, 2)}\n`
 }
@@ -112,37 +110,41 @@ function safeFileStem(sessionId: SessionId): string {
   return encodeURIComponent(sessionId)
 }
 
-/**
- * Resolve the `$DSH_HOME/avenlo/practice` directory storing persisted session boundaries.
- * @param configuredHome - Optional explicit `$DSH_HOME` override from plugin configuration.
- * @returns Absolute path to the practice persistence directory.
- */
+let cachedStoreConfigured: string | undefined
+let cachedStoreEnv: string | undefined
+let cachedStoreDirResult: string | undefined
+
+/** Resolve the `$DSH_HOME/avenlo/practice` directory storing persisted session boundaries. */
 export function resolvePracticeStoreDir(configuredHome?: string): string {
   const trimmedConfigured = configuredHome?.trim()
   const trimmedEnv = process.env.DSH_HOME?.trim()
+  if (
+    cachedStoreDirResult !== undefined
+    && cachedStoreConfigured === trimmedConfigured
+    && cachedStoreEnv === trimmedEnv
+  ) {
+    return cachedStoreDirResult
+  }
   const baseHome = trimmedConfigured !== undefined && trimmedConfigured.length > 0
     ? resolve(trimmedConfigured)
     : trimmedEnv !== undefined && trimmedEnv.length > 0
       ? resolve(trimmedEnv)
       : join(homedir(), '.dsh')
-  return join(baseHome, 'avenlo', 'practice')
+  const resolved = join(baseHome, 'avenlo', 'practice')
+  cachedStoreConfigured = trimmedConfigured
+  cachedStoreEnv = trimmedEnv
+  cachedStoreDirResult = resolved
+  return resolved
 }
 
-/**
- * Resolve the per-session JSON file path inside `storeDir`.
- * @param storeDir - Practice persistence directory from {@link resolvePracticeStoreDir}.
- * @param sessionId - Owning root Session identifier.
- * @returns Absolute path to `<sessionId>.json`.
- */
+/** Resolve the per-session JSON file path inside `storeDir`. */
 export function resolvePracticeSessionFilePath(storeDir: string, sessionId: SessionId): string {
   return join(storeDir, `${safeFileStem(sessionId)}.json`)
 }
 
 function writeAtomicSync(targetPath: string, content: string): void {
-  const dir = dirname(targetPath)
-  mkdirSync(dir, { recursive: true, mode: DIR_MODE })
-  tempCounter += 1
-  const tempPath = join(dir, `.practice.${String(process.pid)}.${String(Date.now())}.${String(tempCounter)}.tmp`)
+  mkdirSync(dirname(targetPath), { recursive: true, mode: DIR_MODE })
+  const tempPath = nextTempPath(targetPath)
   let fd: number | undefined
   try {
     fd = openSync(tempPath, 'wx', FILE_MODE)
@@ -150,20 +152,22 @@ function writeAtomicSync(targetPath: string, content: string): void {
     fsyncSync(fd)
     closeSync(fd)
     fd = undefined
-    renameSync(tempPath, targetPath)
+    retryWindowsSyncIo(() => { renameSync(tempPath, targetPath) })
   } finally {
     if (fd !== undefined) {
-      try { closeSync(fd) } catch { /* best-effort cleanup */ }
+      try { closeSync(fd) } catch (error: unknown) {
+        reportPracticeUnexpectedFallback('boundary-close-sync', error, CLEANUP_CLOSE_CODES)
+      }
     }
-    try { unlinkSync(tempPath) } catch { /* already renamed or absent */ }
+    try { unlinkSync(tempPath) } catch (error: unknown) {
+      reportPracticeUnexpectedFallback('boundary-unlink-sync', error, CLEANUP_UNLINK_CODES)
+    }
   }
 }
 
 async function writeAtomicAsync(targetPath: string, content: string): Promise<void> {
-  const dir = dirname(targetPath)
-  await mkdir(dir, { recursive: true, mode: DIR_MODE })
-  tempCounter += 1
-  const tempPath = join(dir, `.practice.${String(process.pid)}.${String(Date.now())}.${String(tempCounter)}.tmp`)
+  await mkdir(dirname(targetPath), { recursive: true, mode: DIR_MODE })
+  const tempPath = nextTempPath(targetPath)
   let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
     handle = await open(tempPath, 'wx', FILE_MODE)
@@ -171,56 +175,52 @@ async function writeAtomicAsync(targetPath: string, content: string): Promise<vo
     await handle.sync()
     await handle.close()
     handle = undefined
-
     for (let attempt = 0; ; attempt += 1) {
       try {
         await rename(tempPath, targetPath)
         return
       } catch (error: unknown) {
         const code = errnoCode(error)
-        const delay = RENAME_DELAYS_MS[attempt]
-        if (process.platform !== 'win32' || code === undefined || !RETRYABLE_RENAME_ERRORS.has(code) || delay === undefined) {
+        const delay = WINDOWS_RETRY_DELAYS_MS[attempt]
+        if (process.platform !== 'win32' || code === undefined || !RETRYABLE_WINDOWS_IO_ERRORS.has(code) || delay === undefined) {
           throw error
         }
-        await delayMs(delay)
+        await new Promise(resolveDelay => setTimeout(resolveDelay, delay))
       }
     }
   } finally {
     if (handle !== undefined) {
-      try { await handle.close() } catch { /* best-effort cleanup */ }
+      try { await handle.close() } catch (error: unknown) {
+        reportPracticeUnexpectedFallback('boundary-handle-close', error, CLEANUP_CLOSE_CODES)
+      }
     }
-    try { await unlink(tempPath) } catch { /* already renamed or absent */ }
+    try { await unlink(tempPath) } catch (error: unknown) {
+      reportPracticeUnexpectedFallback('boundary-unlink', error, CLEANUP_UNLINK_CODES)
+    }
   }
 }
 
 function parsePersistedBoundary(sessionId: SessionId, rawText: string): PracticeBoundaryState | undefined {
   let parsed: unknown
-  try {
-    parsed = JSON.parse(rawText)
-  } catch {
+  try { parsed = JSON.parse(rawText) } catch { return undefined }
+  if (!isPlainRecord(parsed)) return undefined
+  if ((parsed.version !== undefined && parsed.version !== SCHEMA_VERSION)
+    || parsed.sessionId !== sessionId
+    || (parsed.mode !== 'free' && parsed.mode !== 'protected-core')
+    || !isStringArray(parsed.protectedGlobs)
+    || !isStringArray(parsed.allowGlobs)
+    || (parsed.updatedAt !== undefined && typeof parsed.updatedAt !== 'string')
+    || (parsed.note !== undefined && typeof parsed.note !== 'string')) {
     return undefined
   }
-  if (!isPlainRecord(parsed)) return undefined
-  if (parsed.version !== undefined && parsed.version !== SCHEMA_VERSION) return undefined
-  if (parsed.sessionId !== sessionId) return undefined
-  if (parsed.mode !== 'free' && parsed.mode !== 'protected-core') return undefined
-  if (!isStringArray(parsed.protectedGlobs) || !isStringArray(parsed.allowGlobs)) return undefined
-  if (parsed.updatedAt !== undefined && typeof parsed.updatedAt !== 'string') return undefined
-  if (parsed.note !== undefined && typeof parsed.note !== 'string') return undefined
-
   try {
-    if (parsed.mode === 'free') {
-      return freeBoundary(sessionId)
-    }
-    const protectedGlobs = normalizeGlobList(parsed.protectedGlobs, { requiredNonEmpty: true })
-    const allowGlobs = normalizeGlobList(parsed.allowGlobs)
+    if (parsed.mode === 'free') return freeBoundary(sessionId)
     return {
       sessionId,
       mode: 'protected-core',
-      protectedGlobs,
-      allowGlobs,
-      ...parsed.updatedAt === undefined ? {} : { updatedAt: parsed.updatedAt },
-      ...parsed.note === undefined ? {} : { note: parsed.note },
+      protectedGlobs: normalizeGlobList(parsed.protectedGlobs, { requiredNonEmpty: true }),
+      allowGlobs: normalizeGlobList(parsed.allowGlobs),
+      ...pickDefined({ updatedAt: parsed.updatedAt, note: parsed.note }),
     }
   } catch {
     return undefined
@@ -229,12 +229,9 @@ function parsePersistedBoundary(sessionId: SessionId, rawText: string): Practice
 
 function backupCorruptFileSync(filePath: string, sessionId: SessionId): string | undefined {
   corruptSeq += 1
-  const backupPath = join(
-    dirname(filePath),
-    `${safeFileStem(sessionId)}.corrupt.${String(Date.now())}-${String(corruptSeq)}.json`,
-  )
+  const backupPath = join(dirname(filePath), `${safeFileStem(sessionId)}.corrupt.${String(Date.now())}-${String(corruptSeq)}.json`)
   try {
-    renameSync(filePath, backupPath)
+    retryWindowsSyncIo(() => { renameSync(filePath, backupPath) })
     return backupPath
   } catch {
     try {
@@ -246,85 +243,53 @@ function backupCorruptFileSync(filePath: string, sessionId: SessionId): string |
   }
 }
 
-/**
- * Per-session atomic JSON boundary store rooted at `$DSH_HOME/avenlo/practice/<sessionId>.json`.
- */
+/** Per-session atomic JSON boundary store rooted at `$DSH_HOME/avenlo/practice/<sessionId>.json`. */
 export class PracticeBoundaryStore {
   private readonly writeQueues = new Map<string, Promise<void>>()
 
-  /**
-   * Construct a persistent boundary store.
-   * @param configuredHome - Optional `$DSH_HOME` root override (defaults to `process.env.DSH_HOME` or `~/.dsh`).
-   */
+  /** @param configuredHome - Optional `$DSH_HOME` root override (defaults to `process.env.DSH_HOME` or `~/.dsh`). */
   constructor(private readonly configuredHome?: string) {}
 
-  /**
-   * Compute the on-disk file path for `sessionId`.
-   * @param sessionId - Root Session identifier.
-   * @returns Absolute JSON path inside `$DSH_HOME/avenlo/practice`.
-   */
+  /** Compute the on-disk file path for `sessionId`. */
   filePathFor(sessionId: SessionId): string {
     return resolvePracticeSessionFilePath(resolvePracticeStoreDir(this.configuredHome), sessionId)
   }
 
-  /**
-   * Synchronously load `sessionId`'s persisted boundary state.
-   * Missing files yield `'free'`. Corrupt JSON or schema mismatches are backed up to a
-   * `.corrupt.` file and fail closed as full-workspace `'protected-core'` (`['**']`).
-   * @param sessionId - Root Session identifier.
-   * @returns Restored boundary state and corruption diagnostics, if any.
-   */
+  /** Synchronously load `sessionId`'s persisted boundary state (fail-closed on corruption). */
   loadSync(sessionId: SessionId): LoadedBoundaryRecord {
     const filePath = this.filePathFor(sessionId)
     let rawText: string
     try {
-      rawText = readFileSync(filePath, 'utf8')
+      rawText = retryWindowsSyncIo(() => readFileSync(filePath, 'utf8'))
     } catch (error: unknown) {
-      if (errnoCode(error) === 'ENOENT') {
-        return { state: freeBoundary(sessionId), corrupt: false }
-      }
-      const failClosed = failClosedBoundary(sessionId)
-      return { state: failClosed, corrupt: true }
+      return errnoCode(error) === 'ENOENT'
+        ? { state: freeBoundary(sessionId), corrupt: false }
+        : { state: failClosedBoundary(sessionId), corrupt: true }
     }
-
     const parsed = parsePersistedBoundary(sessionId, rawText)
-    if (parsed !== undefined) {
-      return { state: parsed, corrupt: false }
-    }
+    if (parsed !== undefined) return { state: parsed, corrupt: false }
 
     const backupPath = backupCorruptFileSync(filePath, sessionId)
     const failClosed = failClosedBoundary(sessionId)
     try {
       writeAtomicSync(filePath, serializeBoundary(failClosed))
-    } catch {
+    } catch (error: unknown) {
       // Fail closed in memory even if the fallback disk rewrite cannot write.
+      reportPracticeUnexpectedFallback('corrupt-fail-closed-rewrite', error, FALLBACK_REWRITE_CODES)
     }
-    return {
-      state: failClosed,
-      corrupt: true,
-      ...backupPath === undefined ? {} : { backupPath },
-    }
+    return { state: failClosed, corrupt: true, ...pickDefined({ backupPath }) }
   }
 
-  /**
-   * Atomically persist `state` to `$DSH_HOME/avenlo/practice/<sessionId>.json`.
-   * @param state - Boundary snapshot to serialize and write atomically.
-   * @returns Completion once the atomic rename finishes.
-   */
+  /** Atomically persist `state` to `$DSH_HOME/avenlo/practice/<sessionId>.json`. */
   write(state: PracticeBoundaryState): Promise<void> {
     const filePath = this.filePathFor(state.sessionId)
     const serialized = serializeBoundary(state)
     const previous = this.writeQueues.get(filePath) ?? Promise.resolve()
-    const next = previous.then(
-      () => writeAtomicAsync(filePath, serialized),
-      () => writeAtomicAsync(filePath, serialized),
-    )
+    const next = previous.then(() => writeAtomicAsync(filePath, serialized), () => writeAtomicAsync(filePath, serialized))
     const settled = next.then(() => undefined, () => undefined)
     this.writeQueues.set(filePath, settled)
     return next.finally(() => {
-      if (this.writeQueues.get(filePath) === settled) {
-        this.writeQueues.delete(filePath)
-      }
+      if (this.writeQueues.get(filePath) === settled) this.writeQueues.delete(filePath)
     })
   }
 }

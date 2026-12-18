@@ -762,9 +762,9 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
       expect(beforeShot.isError).toBe(true)
       expect(h.askedQuestions).toHaveLength(0)
 
-      // 2. Capture screenshot -> caches CaptureGeometry for target 'Code'.
+      // 2. Capture screenshot -> caches CaptureGeometry for target 'Code' with zero modal prompts.
       await h.execTool('avenlo_observe_screen', { target: 'Code', include_screenshot: true })
-      expect(h.askedQuestions).toHaveLength(1)
+      expect(h.askedQuestions).toHaveLength(0)
 
       // 3. Omitting coordinate_space MUST still default to 'screen' (NEVER auto-guess 'image'!).
       const defaultScreenClick = parseToolJson(
@@ -922,7 +922,6 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
           ['avenlo_browser_act', { tool_name: 'browser_click', args: { selector: '#ok' } }],
           ['avenlo_observe_save_skill', { id: 'hyb-sk', name: 'sk', description: 'd', steps: [{ stepIndex: 0, action: 'wait', riskTier: 'R0' }] }],
           ['avenlo_observe_replay_skill', { skill_id: 'hyb-sk' }],
-          ['avenlo_observe_l1', { connector: 'wincom', operation: 'write_range', params: { app: 'excel', range: 'A1', values: [[1]] } }],
         ] as const) {
           const mutDef = h.agent.ctx.tools.get(toolName, h.agent)
           expect(mutDef?.planAccess).toBeUndefined()
@@ -931,6 +930,21 @@ describe('Direction 6: Computer-Use Hybrid (UIA + Geometry + SendInput)', () => 
               mutDef.execute(toolArgs, { ...readOnlyRunCtx, name: toolName, arguments: toolArgs }),
             ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
           }
+        }
+        const l1Def = h.agent.ctx.tools.get('avenlo_observe_l1', h.agent)
+        expect(typeof l1Def?.planAccess).toBe('function')
+        if (typeof l1Def?.planAccess === 'function') {
+          expect(l1Def.planAccess({ connector: 'wincom', operation: 'write_range' })).toBeUndefined()
+          expect(l1Def.planAccess({ connector: 'wincom', operation: 'read_range' })).toBe('read')
+          expect(l1Def.planAccess({ connector: 'wincom' })).toBeUndefined()
+          expect(l1Def.planAccess({ operation: 'read_range' })).toBeUndefined()
+          expect(l1Def.planAccess(null)).toBeUndefined()
+        }
+        if (l1Def !== undefined) {
+          const l1WriteArgs = { connector: 'wincom', operation: 'write_range', params: { app: 'excel', range: 'A1', values: [[1]] } }
+          await expect(
+            l1Def.execute(l1WriteArgs, { ...readOnlyRunCtx, name: 'avenlo_observe_l1', arguments: l1WriteArgs }),
+          ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
         }
       } finally {
         h.agent.ctx.tools.isReadOnly = origIsReadOnly

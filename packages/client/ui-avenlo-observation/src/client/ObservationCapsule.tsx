@@ -1,16 +1,39 @@
-/** Session-header privacy indicator capsule, live R2 confirmation modal, and one-click revocation. */
+/** Session-scoped live R2 confirmation modal host mounted in the conversation header utilities slot. */
 import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import type { R2ConfirmationPreview } from '@deepseek-ai/dsh-avenlo-observation/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { Button, Modal, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { NS } from './locales.ts'
 import css from './ObservationCapsule.module.css'
-import type { ObservationCapsuleInjected, ObservationCapsuleStatus } from './remote.ts'
+import type { ObservationCapsuleInjected } from './remote.ts'
 
 /** Decision choices emitted by the live session R2 confirmation modal. */
 export type ObservationR2Decision = 'allow-once' | 'allow-session' | 'deny'
+
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface SlotMap {
+    /** Optional frame-wide outlet supplied by ui-layout. */
+    'shell.overlay': { kind: 'list'; scope: 'root' }
+  }
+}
+
+export type SkydiveApproval = { readonly sessionId: SessionId; readonly token: string }
+
+/** Only the actual control question owns this modal. An unsolicited preview cannot open it. */
+export function SkydiveApprovalHost(props: Omit<ObservationCapsuleProps, 'sessionId'> & InjectFace<{
+  hooks: { skydiveApproval: HostObservable<SkydiveApproval | undefined> }
+}>) {
+  const pending = props.useSkydiveApproval(value => value)
+  return pending ? <ObservationCapsule {...props} key={pending.token} sessionId={pending.sessionId} r2PreviewToken={pending.token} /> : null
+}
+
+function logOptionalR2Error(signal: AbortSignal, scope: string, error: unknown): void {
+  if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
+  console.debug(`[ui-avenlo-observation] ${scope}:`, error)
+}
 
 /** Optional callbacks wiring live session R2 highlighted PNG previews and settlement into {@link ObservationCapsule}. */
 export interface ObservationCapsuleR2Callbacks {
@@ -48,27 +71,15 @@ export type ObservationCapsuleProps =
   & InjectFace<ObservationCapsuleInjected>
   & ObservationCapsuleR2Callbacks
 
-const INACTIVE_STATUS: ObservationCapsuleStatus = {
-  active: false,
-  observeTargets: [],
-  controlTargets: [],
-  lastTarget: null,
-  updatedAt: null,
-}
-const RETRY_DELAYS = [250, 1000, 4000, 15_000] as const
-
 /**
- * Render a privacy indicator capsule with a one-click Stop button only when the Session holds
- * active Tier-1 `observe` or Tier-2 `control` grants.
- * @param props - Session identity, localized dictionary, and injected `avenloObservation` Remote actions.
- * @returns Privacy capsule element when active, or `null` when observation/control grants are inactive.
+ * Host the session-scoped live R2 high-risk action confirmation modal without rendering any
+ * status pill into the conversation header utility bar.
+ * @param props - Session identity, localized dictionary, and injected `avenloObservation` R2 callbacks.
+ * @returns High-risk R2 confirmation modal portal when an active prompt exists, otherwise `null`.
  */
 export function ObservationCapsule({
   sessionId,
   t,
-  status,
-  watch,
-  revoke,
   watchR2Prompt,
   getR2Preview,
   r2PreviewToken,
@@ -76,106 +87,12 @@ export function ObservationCapsule({
   onR2Decision,
   subscribeReset,
 }: ObservationCapsuleProps): React.JSX.Element | null {
-  const [uiState, setUiState] = useState<ObservationCapsuleStatus>(INACTIVE_STATUS)
-  const [hasConfirmedState, setHasConfirmedState] = useState(false)
-  const [stopping, setStopping] = useState(false)
-  const [revokeFailed, setRevokeFailed] = useState(false)
-  const [connectionLost, setConnectionLost] = useState(false)
-  const [retryNonce, setRetryNonce] = useState(0)
   const [r2Preview, setR2Preview] = useState<R2ConfirmationPreview | null>(null)
   const [subscribedR2Token, setSubscribedR2Token] = useState<string | undefined>(undefined)
   const [r2Busy, setR2Busy] = useState(false)
   const [r2DecisionFailed, setR2DecisionFailed] = useState(false)
   const [r2StreamEpoch, setR2StreamEpoch] = useState(0)
-  const lifetime = useRef<AbortController | null>(null)
-  const stoppingRef = useRef(false)
   const r2BusyRef = useRef(false)
-
-  useEffect(() => {
-    setUiState(INACTIVE_STATUS)
-    setHasConfirmedState(false)
-    setStopping(false)
-    stoppingRef.current = false
-    setRevokeFailed(false)
-    setConnectionLost(false)
-    const controller = new AbortController()
-    lifetime.current = controller
-    const stopped = () => controller.signal.aborted
-    let sawFrame = false
-    let retryTimer: ReturnType<typeof setTimeout> | undefined
-    let stream: ReturnType<typeof watch> | undefined
-    let observing = false
-
-    void status(sessionId, controller.signal)
-      .then((initial) => {
-        if (!stopped() && !sawFrame) {
-          setUiState(initial)
-          setHasConfirmedState(true)
-          setConnectionLost(false)
-        }
-      })
-      .catch(() => {
-        if (!stopped() && !sawFrame) setConnectionLost(true)
-      })
-
-    const observe = async (attempt: number): Promise<void> => {
-      if (stopped() || observing) return
-      observing = true
-      const startedAt = performance.now()
-      try {
-        stream = watch(sessionId, controller.signal)
-        for await (const frame of stream) {
-          if (stopped()) return
-          sawFrame = true
-          setUiState(frame)
-          setHasConfirmedState(true)
-          setConnectionLost(false)
-          if (!frame.active) setRevokeFailed(false)
-        }
-      } catch {
-        if (!stopped()) setConnectionLost(true)
-      } finally {
-        observing = false
-        stream?.dispose()
-        stream = undefined
-      }
-      if (stopped()) return
-      setConnectionLost(true)
-      const next = performance.now() - startedAt >= 15_000 ? 0 : attempt
-      const delay = RETRY_DELAYS[Math.min(next, RETRY_DELAYS.length - 1)]
-      if (delay !== undefined) {
-        clearTimeout(retryTimer)
-        retryTimer = setTimeout(() => {
-          retryTimer = undefined
-          void observe(next + 1)
-        }, delay)
-      }
-    }
-
-    const handleOnline = (): void => {
-      if (stopped() || retryTimer === undefined) return
-      clearTimeout(retryTimer)
-      retryTimer = undefined
-      void observe(0)
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('online', handleOnline)
-    }
-    void observe(0)
-
-    return () => {
-      controller.abort()
-      lifetime.current = null
-      stoppingRef.current = false
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('online', handleOnline)
-      }
-      clearTimeout(retryTimer)
-      retryTimer = undefined
-      stream?.dispose()
-      stream = undefined
-    }
-  }, [retryNonce, sessionId, status, watch])
 
   useEffect(() => subscribeReset?.(() => {
     setR2StreamEpoch(value => value + 1)
@@ -203,15 +120,16 @@ export function ObservationCapsule({
         r2Handle = watchR2Prompt(sessionId, controller.signal)
         for await (const frame of r2Handle) {
           if (controller.signal.aborted) return
-          if (frame === null || frame.expiresAt <= Date.now()) {
+          if (frame === null || frame.expiresAt <= Date.now() || frame.sessionId !== sessionId
+            || (r2PreviewToken && frame.token !== r2PreviewToken)) {
             setR2Preview(null)
           } else {
             setR2Preview(frame)
             setR2DecisionFailed(false)
           }
         }
-      } catch {
-        // Optional R2 stream errors degrade cleanly to explicit token lookup via getR2Preview.
+      } catch (error) {
+        logOptionalR2Error(controller.signal, 'optional R2 stream degraded to token lookup', error)
       }
     })()
 
@@ -219,7 +137,7 @@ export function ObservationCapsule({
       controller.abort()
       r2Handle?.dispose?.()
     }
-  }, [sessionId, watchR2Prompt, r2StreamEpoch])
+  }, [sessionId, watchR2Prompt, r2StreamEpoch, r2PreviewToken])
 
   const effectiveR2Token = r2PreviewToken?.trim() || subscribedR2Token?.trim() || ''
 
@@ -229,15 +147,15 @@ export function ObservationCapsule({
     void getR2Preview(sessionId, effectiveR2Token, controller.signal)
       .then((fetched) => {
         if (controller.signal.aborted) return
-        if (fetched === null || fetched.expiresAt <= Date.now()) {
+        if (fetched === null || fetched.expiresAt <= Date.now() || fetched.sessionId !== sessionId || fetched.token !== effectiveR2Token) {
           setR2Preview(prev => (prev?.token === effectiveR2Token ? null : prev))
         } else {
           setR2Preview(fetched)
           setR2DecisionFailed(false)
         }
       })
-      .catch(() => {
-        // Keep current stream state when preview fetch fails or token already purged.
+      .catch((error: unknown) => {
+        logOptionalR2Error(controller.signal, 'R2 preview fetch unavailable', error)
       })
     return () => {
       controller.abort()
@@ -374,105 +292,5 @@ export function ObservationCapsule({
       </Modal>
     )
 
-  if (!uiState.active) {
-    if (!hasConfirmedState && connectionLost) {
-      return (
-        <>
-          <div
-            className={`${css.capsule} ${css.unavailableTier}`}
-            role="alert"
-            aria-label={t('capsuleAriaLabel')}
-            data-avenlo-observation-capsule="unavailable"
-          >
-            <span className={css.pulseDot} aria-hidden="true" />
-            <span className={css.statusText} title={t('statusUnavailable')}>{t('statusUnavailable')}</span>
-            <button
-              type="button"
-              className={css.stopBtn}
-              title={t('settingsRetryButton')}
-              aria-label={t('settingsRetryButton')}
-              onClick={() => { setRetryNonce(current => current + 1) }}
-            >
-              {t('settingsRetryButton')}
-            </button>
-          </div>
-          {r2ModalNode}
-        </>
-      )
-    }
-    return r2ModalNode === null ? null : <>{r2ModalNode}</>
-  }
-
-  const handleStop = async (): Promise<void> => {
-    const controller = lifetime.current
-    if (stoppingRef.current || stopping || controller === null || controller.signal.aborted) return
-    stoppingRef.current = true
-    setStopping(true)
-    setRevokeFailed(false)
-    try {
-      const next = await revoke(sessionId, controller.signal)
-      if (lifetime.current === controller) {
-        setUiState(next)
-        setHasConfirmedState(true)
-      }
-    } catch {
-      if (lifetime.current === controller) setRevokeFailed(true)
-    } finally {
-      if (lifetime.current === controller) {
-        stoppingRef.current = false
-        setStopping(false)
-      }
-    }
-  }
-
-  const hasControl = uiState.controlTargets.length > 0
-  const targets = hasControl ? uiState.controlTargets : uiState.observeTargets
-  const lastTarget = uiState.lastTarget
-  const target = targets.includes('screen:all')
-    ? 'screen:all'
-    : lastTarget !== null && targets.includes(lastTarget)
-      ? lastTarget
-      : targets[0] ?? lastTarget ?? 'screen'
-  const displayNumber = /^screen:([1-9][0-9]*)$/u.exec(target)?.[1]
-  const displayTarget = target === 'screen'
-    ? t('screenTarget')
-    : target === 'screen:all'
-      ? t('allScreensTarget')
-      : displayNumber === undefined ? target : t('numberedScreenTarget', { number: displayNumber })
-  const tierLabel = hasControl
-    ? t('controlStatus', { target: displayTarget })
-    : t('observingStatus', { target: displayTarget })
-
-  return (
-    <>
-      <div className={css.wrapper}>
-        <div
-          className={`${css.capsule} ${hasControl ? css.controlTier : css.observeTier}`}
-          role="status"
-          aria-label={t('capsuleAriaLabel')}
-          data-avenlo-observation-capsule={hasControl ? 'control' : 'observe'}
-          data-ambient-state={uiState.ambientEnabled ? (uiState.ambientPaused ? 'paused' : 'active') : 'off'}
-        >
-          <span className={css.pulseDot} aria-hidden="true" />
-          <span className={css.statusText} title={tierLabel}>{tierLabel}</span>
-          <button
-            type="button"
-            className={css.stopBtn}
-            title={t('stopTitle')}
-            disabled={stopping}
-            onClick={() => { void handleStop() }}
-          >
-            {stopping ? t('stoppingButton') : t('stopButton')}
-          </button>
-        </div>
-        {(revokeFailed || connectionLost) && (
-          <div className={css.alertBubble} data-avenlo-observation-alert="">
-            {revokeFailed && <span role="alert" className={css.alertText}>{t('revokeFailed')}</span>}
-            {connectionLost && <span role="status" className={css.noticeText}>{t('statusUnavailable')}</span>}
-          </div>
-        )}
-      </div>
-      {r2ModalNode}
-    </>
-  )
+  return r2ModalNode === null ? null : <>{r2ModalNode}</>
 }

@@ -2,21 +2,34 @@
  * 追加型版本级双时态事务账本（memory-ops.jsonl）、权威跨进程水位线（commit-head.json）、
  * 审批影响闭包哈希（防 Approval Laundering）与版本级前向因果闭包外科回滚。
  */
-import { createHash, randomBytes } from 'node:crypto'
-import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { appendFile, mkdir, open, readdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { isAbortError, writeTextAtomic } from './internal-helpers.ts'
 import type { MemoryId, MemoryProposal, MemoryRecord, MemoryScope, MemoryTrustTier } from './types.ts'
 
-async function atomicWriteLocalText(targetPath: string, content: string): Promise<void> {
-  await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 })
-  const tmpPath = `${targetPath}.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`
-  await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
-  try {
-    await rename(tmpPath, targetPath)
-  } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => {})
-    throw err
-  }
+const EXPECTED_FS_FALLBACK_CODES = new Set([
+  'ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EBUSY', 'ELOOP', 'ENAMETOOLONG',
+])
+
+/** Report unexpected non-benign fallback errors in memory storage helpers while keeping expected FS/JSON/policy rejections silent. */
+export function reportMemoryUnexpectedFallback(
+  scope: string,
+  error: unknown,
+  allowed?: 'fs' | 'json' | 'fs-or-json' | 'stream-cancel' | 'policy' | 'credential',
+): void {
+  if (isAbortError(error)) return
+  const fsExpected = EXPECTED_FS_FALLBACK_CODES.has(
+    typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : '',
+  )
+  if ((allowed === 'fs' || allowed === 'fs-or-json') && fsExpected) return
+  if ((allowed === 'json' || allowed === 'fs-or-json') && error instanceof SyntaxError) return
+  if (allowed === 'stream-cancel' && error instanceof TypeError) return
+  if (allowed === 'policy' && error instanceof Error && !(error instanceof TypeError) && !(error instanceof ReferenceError)) return
+  if (allowed === 'credential' && error instanceof Error && !(error instanceof TypeError) && !(error instanceof ReferenceError)) return
+  console.warn(`[avenlo-memory] ${scope}:`, error)
 }
 
 /** 不可变版本级双时态事务记录。 */
@@ -111,7 +124,8 @@ export async function readCommitHead(directory: string): Promise<MemoryCommitHea
       lastTxId: typeof obj.lastTxId === 'string' ? obj.lastTxId : '',
       instanceId: typeof obj.instanceId === 'string' ? obj.instanceId : '',
     }
-  } catch {
+  } catch (error) {
+    reportMemoryUnexpectedFallback('readCommitHead fallback', error, 'fs-or-json')
     return undefined
   }
 }
@@ -123,11 +137,21 @@ function opsShardFileName(isoTimestamp: string): string {
 }
 
 async function needsLeadingNewline(filePath: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
-    const raw = await readFile(filePath, 'utf8')
-    return raw.length > 0 && !raw.endsWith('\n')
-  } catch {
+    handle = await open(filePath, 'r')
+    const st = await handle.stat()
+    if (st.size <= 0) return false
+    const tail = Buffer.allocUnsafe(1)
+    const { bytesRead } = await handle.read(tail, 0, 1, st.size - 1)
+    return bytesRead === 1 && tail[0] !== 0x0a
+  } catch (error) {
+    reportMemoryUnexpectedFallback('needsLeadingNewline stat/read fallback', error, 'fs')
     return false
+  } finally {
+    await handle?.close().catch((closeErr: unknown) => {
+      reportMemoryUnexpectedFallback('needsLeadingNewline close fallback', closeErr, 'fs')
+    })
   }
 }
 
@@ -156,7 +180,7 @@ export async function appendMemoryOpAndHead(
     lastTxId: finalEntry.txId,
     instanceId,
   }
-  await atomicWriteLocalText(join(directory, 'commit-head.json'), `${JSON.stringify(head)}\n`)
+  await writeTextAtomic(join(directory, 'commit-head.json'), `${JSON.stringify(head)}\n`)
   return head
 }
 
@@ -178,7 +202,8 @@ export async function readMemoryOpsSince(directory: string, afterCommitSeq: numb
       let raw = ''
       try {
         raw = await readFile(join(directory, fileName), 'utf8')
-      } catch {
+      } catch (error) {
+        reportMemoryUnexpectedFallback('readMemoryOpsSince shard read skipped', error, 'fs')
         continue
       }
       for (const line of raw.split('\n')) {
@@ -189,13 +214,15 @@ export async function readMemoryOpsSince(directory: string, afterCommitSeq: numb
           if (Number.isSafeInteger(parsed.commitSeq) && parsed.commitSeq > safeAfter) {
             out.push(parsed)
           }
-        } catch {
+        } catch (error) {
           // 忽略尾部半行崩溃残留，保障前滚健壮性。
+          reportMemoryUnexpectedFallback('readMemoryOpsSince partial tail line skipped', error, 'json')
         }
       }
     }
     return out.sort((a, b) => a.commitSeq - b.commitSeq)
-  } catch {
+  } catch (error) {
+    reportMemoryUnexpectedFallback('readMemoryOpsSince readdir fallback', error, 'fs')
     return []
   }
 }

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installMandatoryUpdateOverlay } from '../src/preload-mandatory-overlay.ts'
 import { syncWindowsAppearance } from '../src/preload-windows.ts'
 import { DESKTOP_IPC, type DshDesktopProductApi } from '../src/ipc.ts'
+import { SKYDIVE_IPC, SKYDIVE_URL } from '../src/skydive-protocol.ts'
 
 const electron = vi.hoisted(() => ({
   contextBridge: { exposeInMainWorld: vi.fn() },
@@ -18,6 +19,29 @@ vi.mock('../src/preload-mandatory-overlay.ts', () => ({ installMandatoryUpdateOv
 
 beforeEach(() => { vi.stubGlobal('process', { ...process, isMainFrame: true }) })
 afterEach(() => { document.body.replaceChildren(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.clearAllMocks(); vi.resetModules() })
+
+it('separates desktop-control actions from the primary API and forwards no Electron event objects', async () => {
+  vi.stubGlobal('location', new URL('dsh-app://app/index.html'))
+  await import('../src/preload-app.ts')
+  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
+  const listener = vi.fn()
+  const unsubscribe = api.skydive.subscribe(listener)
+  const receive = electron.ipcRenderer.on.mock.calls.find(([name]) => name === SKYDIVE_IPC.action)![1] as
+    (event: unknown, action: unknown) => void
+  receive({}, { type: 'toggle' })
+  expect(listener).toHaveBeenCalledExactlyOnceWith({ type: 'toggle' })
+  unsubscribe()
+  expect(electron.ipcRenderer.off).toHaveBeenCalledWith(SKYDIVE_IPC.action, receive)
+  vi.stubGlobal('location', new URL(SKYDIVE_URL))
+  await import('../src/preload-skydive.ts')
+  const satellite = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshSkydive')![1] as object
+  expect(Object.keys(satellite).sort()).toEqual(['input', 'ready', 'subscribe'])
+  vi.resetModules()
+  vi.stubGlobal('process', { ...process, isMainFrame: false })
+  electron.contextBridge.exposeInMainWorld.mockClear()
+  await import('../src/preload-skydive.ts')
+  expect(electron.contextBridge.exposeInMainWorld).not.toHaveBeenCalled()
+})
 
 it('reads only native login API-key presence through the onboarding bridge', async () => {
   vi.stubGlobal('location', new URL('dsh-app://app/'))
@@ -92,6 +116,14 @@ it('exposes asynchronous boot only to the local application document', async () 
   vi.stubGlobal('location', new URL('https://other.example/'))
   await import('../src/preload-app.ts')
   expect(electron.contextBridge.exposeInMainWorld.mock.calls.some(([name]) => name === 'dshDesktopBoot')).toBe(false)
+  vi.resetModules()
+  electron.contextBridge.exposeInMainWorld.mockClear()
+  vi.stubGlobal('location', new URL('dsh-app://app/'))
+  vi.stubGlobal('process', { ...process, isMainFrame: false })
+  await import('../src/preload-app.ts')
+  expect(electron.contextBridge.exposeInMainWorld.mock.calls.some(([name]) => name === 'dshOnboarding')).toBe(false)
+  expect(electron.contextBridge.exposeInMainWorld.mock.calls.some(([name]) => name === 'dshDesktopBoot')).toBe(false)
+  expect(electron.contextBridge.exposeInMainWorld.mock.calls.some(([name]) => name === '__DSH_LOCALE__')).toBe(false)
 })
 
 it('exposes a directory picker only to the local application document', async () => {

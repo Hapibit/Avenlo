@@ -29,7 +29,7 @@ import {
 } from './parsers-pdf.ts'
 import type { DetectVisualDensePdfPageOptions, ExtractedPdfPages, ExtractPdfPagesOptions } from './parsers-pdf.ts'
 import { isStructuralTocChunk } from './bm25.ts'
-import { decodeSourceText, decodeSourceTextAsync } from './codfish/decode.ts'
+import { decodeSourceText, decodeSourceTextAsync } from './shared/decode.ts'
 import {
   annotateMarkdownLines,
   annotatePlainTextHeadings,
@@ -855,13 +855,12 @@ export async function readDocumentSlice(
   slice: DocumentSliceRequest = {},
   signal?: AbortSignal,
   ocrPages?: readonly KnowledgeOcrPage[],
+  knownBlankPages?: readonly number[],
 ): Promise<DocumentSliceOutput> {
   signal?.throwIfAborted()
   const format = detectKnowledgeFormat(relativePath)
-  if (format === undefined) {
-    throw new Error(`knowledge: 不支持读取该后缀的知识库文件：${relativePath}`)
-  }
-  return readSourceSlice(format, relativePath, bytes, slice, signal, ocrPages)
+  if (format === undefined) throw new Error(`knowledge: 不支持读取该后缀的知识库文件：${relativePath}`)
+  return readSourceSlice(format, relativePath, bytes, slice, signal, ocrPages, decodeSourceText, knownBlankPages)
 }
 
 /**
@@ -873,6 +872,7 @@ export async function readDocumentSlice(
  * @param signal - Optional cancellation signal.
  * @param ocrPages - Saved OCR pages verified for this revision.
  * @param decodeText - UTF-8 text decoder function.
+ * @param knownBlankPages - Optional 1-based blank page numbers cached in manifest metadata.
  * @returns Extracted text slice and resolved coordinates.
  */
 export async function readSourceSlice(
@@ -883,11 +883,10 @@ export async function readSourceSlice(
   signal?: AbortSignal,
   ocrPages?: readonly KnowledgeOcrPage[],
   decodeText: (bytes: Uint8Array) => string | Promise<string> = decodeSourceText,
+  knownBlankPages?: readonly number[],
 ): Promise<DocumentSliceOutput> {
   signal?.throwIfAborted()
-  if (slice.sheet !== undefined && format !== 'xlsx') {
-    throw new Error(`knowledge: sheet 仅适用于 XLSX 表格：${relativePath}`)
-  }
+  if (slice.sheet !== undefined && format !== 'xlsx') throw new Error(`knowledge: sheet 仅适用于 XLSX 表格：${relativePath}`)
 
   const maxLine = slice.endLine !== undefined
     ? Math.max(slice.startLine === undefined ? 1 : Math.max(1, slice.startLine), slice.endLine)
@@ -897,7 +896,7 @@ export async function readSourceSlice(
 
   switch (format) {
     case 'pdf':
-      return readPdfSlice(relativePath, bytes, slice.page, signal, ocrPages)
+      return readPdfSlice(relativePath, bytes, slice.page, signal, ocrPages, knownBlankPages)
     case 'pptx':
       return readPptxSlice(relativePath, bytes, slice.page, signal)
     case 'docx': {

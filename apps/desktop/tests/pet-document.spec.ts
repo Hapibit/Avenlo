@@ -3,6 +3,8 @@ import { afterEach, expect, it, vi, type Mock } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { URL as FileURL } from 'node:url'
 import type { PetDesktopAppearance, PetDesktopMessage, PetRendererApi } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import { createPetLayoutController } from '../src/client/pet-document-layout.ts'
+import { createInitialPetDocumentState, type DesktopPetHudMessage, type Shape } from '../src/client/pet-document-types.ts'
 import type { PlaybackIdentity } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type {
   PetPlayer, PetPlayerOptions, PetPlayerReceipt, PetPlayerAppearance, PetPlayerCommand,
@@ -1016,6 +1018,7 @@ it.each([0, 1, 100])('follows the latest drag target without stalling or oversho
   expect(api.move).not.toHaveBeenCalled()
 
   vi.advanceTimersToNextFrame()
+  await flush()
   expect(api.move).toHaveBeenCalledTimes(1)
   const first = api.move.mock.calls[0]![1]
   expect(first.x).toBeGreaterThan(100)
@@ -1025,23 +1028,28 @@ it.each([0, 1, 100])('follows the latest drag target without stalling or oversho
   if (force === 0) expect(first.x).toBeLessThan(180)
   if (force === 100) expect(first.x).toBe(180)
 
-  for (let frame = 1; frame < 6; frame++) vi.advanceTimersToNextFrame()
+  for (let frame = 1; frame < 6; frame++) { vi.advanceTimersToNextFrame(); await flush() }
   if (force === 1) expect(api.move.mock.lastCall![1].x).toBeGreaterThanOrEqual(176)
-  for (let frame = 6; frame < 20; frame++) vi.advanceTimersToNextFrame()
+  for (let frame = 6; frame < 20; frame++) { vi.advanceTimersToNextFrame(); await flush() }
 
   let previous = { x: 100, y: 60 }
-  for (const [, position] of api.move.mock.calls) {
+  for (const [, position, moveOpts] of api.move.mock.calls) {
     expect(position.x).toBeGreaterThanOrEqual(previous.x)
     expect(position.y).toBeGreaterThanOrEqual(previous.y)
     expect(position.x).toBeLessThanOrEqual(180)
     expect(position.y).toBeLessThanOrEqual(90)
+    // While the mouse button stays held, every drag move stays transient (zero mid-drag disk/layout commits)
+    expect(moveOpts).toEqual({ transient: true })
     previous = position
   }
-  expect(api.move).toHaveBeenLastCalledWith(1, { x: 180, y: 90, width: 160, height: 160 })
+  expect(api.move).toHaveBeenLastCalledWith(1, { x: 180, y: 90, width: 160, height: 160 }, { transient: true })
   const count = api.move.mock.calls.length
   vi.advanceTimersToNextFrame()
+  await flush()
   expect(api.move).toHaveBeenCalledTimes(count)
   window.dispatchEvent(pointer('pointercancel', 220, 130, 0))
+  await flush()
+  expect(api.move).toHaveBeenLastCalledWith(1, { x: 180, y: 90, width: 160, height: 160 })
 })
 
 it.each(['pointerup', 'pointercancel'] as const)('settles an accepted drag before the next frame on %s', async (event) => {
@@ -1220,6 +1228,7 @@ it('shows call connection/speaking states and stops the speaking action on hangu
   dispatch({ type: 'notice', generation: 1, text: '正在接通语音…', call: 'connecting' })
   expect(container.querySelector('[data-pet-call-panel]')!.hasAttribute('hidden')).toBe(false)
   expect(container.querySelector('[data-pet-call-state]')!.textContent).toBe('正在接通语音…')
+  expect(container.querySelector('.pet-bubble')!.textContent).not.toContain('正在接通语音…')
   dispatch({ type: 'notice', generation: 1, text: '桌宠正在说话…', call: 'speaking' })
   expect(players[0]!.play.mock.calls.some(([command]) => command.name === 'talk')).toBe(true)
   container.querySelector<HTMLButtonElement>('[data-pet-hangup]')!.click()
@@ -1230,7 +1239,7 @@ it('shows call connection/speaking states and stops the speaking action on hangu
   expect(players[0]!.cancel.mock.calls.some(([id]) => id === talkCalls[0]![0].commandId)).toBe(true)
 })
 
-it('syncs main-window active call notices into callPanel and hides callPanel on call failure', async () => {
+it('shows a pet call in its toolbar only and keeps errors visible after the toolbar closes', async () => {
   const { container, dispatch, players } = await activated()
   const callPanel = container.querySelector<HTMLElement>('[data-pet-call-panel]')!
   expect(callPanel.hidden).toBe(true)
@@ -1239,6 +1248,7 @@ it('syncs main-window active call notices into callPanel and hides callPanel on 
   dispatch({ type: 'notice', generation: 1, text: '通话中，点击可静音或挂断', call: 'connected', sessionId: 'main-s1' })
   expect(callPanel.hidden).toBe(false)
   expect(container.querySelector('[data-pet-call-state]')!.textContent).toBe('通话中，点击可静音或挂断')
+  expect(container.querySelector('.pet-bubble')!.textContent).not.toContain('通话中')
   openMenu(container)
   expect(container.querySelector('[data-pet-call-item]')?.textContent).toBe('结束通话')
 
@@ -3852,10 +3862,11 @@ it('eliminates 4-click dead zone, throttles gestures per kind, protects local re
     expect(chatLog.textContent).toContain('休息一下伸个懒腰吧')
     chatBtn.click()
 
-    // 5. cursor-gaze drives rig and returns to center after 4s stillness
+    // 5. cursor-gaze drives rig upright parallax and returns to center after 4s stillness
     dispatch({ type: 'cursor-gaze', generation: 1, nx: 0.9, ny: -0.3 })
     vi.advanceTimersByTime(100)
-    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).toContain('perspective(680px)')
+    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).toContain('translate3d(')
+    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).not.toMatch(/perspective|rotate[XYZ]?/i)
     await vi.advanceTimersByTimeAsync(4100)
     expect(container.querySelector('[data-pet-fx-stage]')?.getAttribute('data-fx-gaze')).toBeNull()
 
@@ -3988,6 +3999,7 @@ it('preserves L3 tail-slap during 4th-poke catch-up, avoids suspended AudioConte
     const scheduledOscs: { kind: string }[] = []
     const resumeSpy = vi.fn(async () => { fakeCtxState = 'running' })
     const audioPlaySpy = vi.fn(async () => {})
+    const audioUrls: string[] = []
 
     class FakeAudioContext {
       get state() { return fakeCtxState }
@@ -4019,6 +4031,9 @@ it('preserves L3 tail-slap during 4th-poke catch-up, avoids suspended AudioConte
       currentTime = 0
       volume = 1
       play = audioPlaySpy
+      constructor(public readonly src?: string) {
+        if (src !== undefined) audioUrls.push(src)
+      }
     }
     Object.defineProperty(window, 'AudioContext', { configurable: true, writable: true, value: FakeAudioContext })
     Object.defineProperty(window, 'Audio', { configurable: true, writable: true, value: FakeAudio })
@@ -4074,11 +4089,12 @@ it('preserves L3 tail-slap during 4th-poke catch-up, avoids suspended AudioConte
     expect(scheduledOscs).toHaveLength(0)
     expect(resumeSpy).not.toHaveBeenCalled()
 
-    // User-gesture head pat resumes AudioContext and plays clickSound without synthetic pat oscillators
+    // User-gesture head pat resumes AudioContext and plays click-duck.wav + clickSound without synthetic pat oscillators
     body.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 150, clientY: 120 }))
     await flush()
     expect(resumeSpy).toHaveBeenCalledTimes(1)
     expect(audioPlaySpy).toHaveBeenCalled()
+    expect(audioUrls.some(url => url.includes('click-duck.wav'))).toBe(true)
     expect(scheduledOscs).toHaveLength(0)
 
     // 2. Companion silent:true with normal-buddy suppresses click/tactile sounds, stageFx, sleep zzz, and notice actionHint cues
@@ -5244,6 +5260,348 @@ it('renders validActions, refile-organized picker, and voice-reply hold even whe
       noticeId: 'org-detail-2',
       draft: 'entry-42|工作项目',
     })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('positions dom.anchor via GPU translate3d during transient drag/flight frames, syncs viewport across monitors, coalesces slow move IPC, skips mid-drag layout storms, and disables CSS blur while moving', async () => {
+  vi.useFakeTimers()
+  let now = 1000
+  vi.spyOn(performance, 'now').mockImplementation(() => now)
+  const { container, api, dispatch } = await activated(dragAppearance())
+  const sendHud = (message: PetDesktopMessage | DesktopPetHudMessage): void => {
+    Reflect.apply(dispatch, undefined, [message])
+  }
+  dispatch({
+    type: 'displays',
+    displays: [
+      { bounds: { x: 0, y: 0, width: 1536, height: 824 }, workArea: { x: 0, y: 0, width: 1536, height: 824 } },
+      { bounds: { x: 1536, y: 0, width: 1536, height: 824 }, workArea: { x: 1536, y: 0, width: 1536, height: 824 } },
+    ],
+  })
+  dispatch({
+    type: 'layout',
+    generation: 1,
+    layout: {
+      bounds: { x: 200, y: 150, width: 240, height: 240 },
+      viewport: { x: -92, y: -228, width: 1720, height: 1280 },
+    },
+  })
+  const anchor = container.querySelector<HTMLElement>('[data-pet-anchor]')!
+  expect(anchor.style.left).toBe('292px')
+  expect(anchor.style.top).toBe('378px')
+  expect(anchor.style.transform).toBe('')
+
+  // 1. Coalesce in-flight transient api.move while updating dom.anchor.style.transform synchronously on every frame
+  let resolveSlowMove!: () => void
+  const slowMovePromise = new Promise<void>((resolve) => { resolveSlowMove = resolve })
+  api.move.mockReset()
+  api.move.mockImplementationOnce(() => slowMovePromise).mockImplementation(async () => {})
+
+  const body = container.querySelector('[data-pet-body]')!
+  body.dispatchEvent(pointer('pointerdown', 300, 250, 1))
+  now += 16
+  window.dispatchEvent(pointer('pointermove', 380, 290, 1))
+  vi.advanceTimersToNextFrame()
+  expect(api.move).toHaveBeenCalledTimes(1)
+  expect(anchor.style.transform).toMatch(/^translate3d\(-?\d+px, -?\d+px, 0\)$/)
+
+  // While slowMovePromise is pending, intermediate transient frames do NOT backlog IPC
+  now += 16
+  window.dispatchEvent(pointer('pointermove', 520, 350, 1))
+  vi.advanceTimersToNextFrame()
+  now += 16
+  window.dispatchEvent(pointer('pointermove', 640, 390, 1))
+  vi.advanceTimersToNextFrame()
+  expect(api.move).toHaveBeenCalledTimes(1)
+  const latestMoveTransform = anchor.style.transform
+  expect(latestMoveTransform).toMatch(/^translate3d\(-?\d+px, -?\d+px, 0\)$/)
+
+  // Mid-drag layout echo at an earlier point must NOT trigger input sync storm or snap anchor backwards
+  api.input.mockClear()
+  dispatch({
+    type: 'layout',
+    generation: 1,
+    layout: {
+      bounds: { x: 260, y: 180, width: 240, height: 240 },
+      viewport: { x: -92, y: -228, width: 1720, height: 1280 },
+    },
+  })
+  expect(api.input).not.toHaveBeenCalled()
+  expect(anchor.style.left).toBe('352px')
+  expect(anchor.style.transform).not.toBe('')
+
+  // Viewport sync across monitors re-anchors transform cleanly without full layout/input sync
+  sendHud({
+    type: 'viewport',
+    generation: 1,
+    viewport: { x: 1400, y: -228, width: 1720, height: 1280 },
+  })
+  expect(api.input).not.toHaveBeenCalled()
+  expect(anchor.style.transform).toMatch(/^translate3d\(-?\d+px, -?\d+px, 0\)$/)
+
+  // Resolving in-flight transient move flushes only the latest pending transient position
+  resolveSlowMove()
+  await flush()
+  expect(api.move).toHaveBeenCalledTimes(2)
+  expect(api.move.mock.calls[1]?.[2]).toEqual({ transient: true })
+
+  // Non-transient pointerup commit fires immediately and layout at rest resets transform to ''
+  window.dispatchEvent(pointer('pointerup', 640, 390, 0))
+  await flush()
+  dispatch({
+    type: 'layout',
+    generation: 1,
+    layout: {
+      bounds: { x: 540, y: 290, width: 240, height: 240 },
+      viewport: { x: -92, y: -228, width: 1720, height: 1280 },
+    },
+  })
+  expect(anchor.style.transform).toBe('')
+  expect(anchor.style.left).toBe('632px')
+  expect(anchor.style.top).toBe('518px')
+
+  // 2. Verify pet.css promotes .pet-anchor, disables blur while moving (including score/todo/menu), and hides .pet-dock
+  const css = readFileSync(new FileURL('../src/client/pet.css', import.meta.url), 'utf8')
+  expect(css).toContain('will-change: transform;')
+  expect(css).toContain('backdrop-filter: none;')
+  const motionBlurRule = /\[data-pet-motion="drag"\][\s\S]*?backdrop-filter:\s*none;/u.exec(css)?.[0] ?? ''
+  expect(motionBlurRule).toContain('.pet-score')
+  expect(motionBlurRule).toContain('.pet-todo-panel')
+  expect(motionBlurRule).toContain('.pet-menu-column')
+  expect(motionBlurRule).toContain('~ .pet-score')
+  expect(css).toMatch(/\[data-pet-motion="drag"\][\s\S]*?\.pet-dock[\s\S]*?opacity:\s*0;[\s\S]*?pointer-events:\s*none;/)
+})
+
+it('preserves live anchor transform during active flight, walk-to, and move when !sizeChanged layout arrives, and updates normalWindow on mid-drag sizePercent layout', async () => {
+  vi.useFakeTimers()
+  try {
+    let now = 2000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const { container, api, dispatch } = await activated(dragAppearance())
+    dispatch({
+      type: 'displays',
+      displays: [{ bounds: { x: 0, y: 0, width: 1536, height: 824 }, workArea: { x: 0, y: 0, width: 1536, height: 824 } }],
+    })
+    const baseViewport = { x: -92, y: -228, width: 1720, height: 1280 }
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 200, y: 150, width: 240, height: 240 }, viewport: baseViewport },
+    })
+    const anchor = container.querySelector<HTMLElement>('[data-pet-anchor]')!
+    const body = container.querySelector('[data-pet-body]')!
+    const parseVisualPos = (): { x: number; y: number } => {
+      const left = parseFloat(anchor.style.left) || 0
+      const top = parseFloat(anchor.style.top) || 0
+      const m = /^translate3d\((-?\d+)px, (-?\d+)px, 0\)$/.exec(anchor.style.transform)
+      return { x: left + (m ? Number(m[1]) : 0), y: top + (m ? Number(m[2]) : 0) }
+    }
+
+    // 1. Mid-drag cross-monitor sizePercent layout updates dom.anchor size & normalWindow while preserving live drag position
+    body.dispatchEvent(pointer('pointerdown', 300, 250, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 420, 310, 1))
+    vi.advanceTimersToNextFrame()
+    const dragPosBeforeResize = parseVisualPos()
+    api.input.mockClear()
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: {
+        bounds: { x: 310, y: 200, width: 320, height: 320 },
+        viewport: { x: -92, y: -228, width: 1720, height: 1280 },
+      },
+    })
+    expect(anchor.style.width).toBe('320px')
+    expect(anchor.style.height).toBe('320px')
+    expect(parseVisualPos()).toEqual(dragPosBeforeResize)
+    expect(api.input).toHaveBeenCalled()
+
+    // 2. Fast release enters active flight; stale !sizeChanged layout must NOT snap anchor back to server bounds
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 620, 310, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 840, 310, 1))
+    window.dispatchEvent(pointer('pointerup', 840, 310, 0))
+    expect(container.dataset.petMotion).toBe('flight')
+    now += 32
+    vi.advanceTimersToNextFrame()
+    now += 32
+    vi.advanceTimersToNextFrame()
+    const flightPos = parseVisualPos()
+    api.input.mockClear()
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 200, y: 150, width: 320, height: 320 }, viewport: baseViewport },
+    })
+    expect(container.dataset.petMotion).toBe('flight')
+    expect(anchor.style.transform).not.toBe('')
+    expect(parseVisualPos()).toEqual(flightPos)
+    expect(api.input).not.toHaveBeenCalled()
+
+    // A sizeChanged layout stops active flight and resets transform cleanly to rest
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 200, y: 150, width: 240, height: 240 }, viewport: baseViewport },
+    })
+    expect(container.dataset.petMotion).toBe('idle')
+    expect(anchor.style.transform).toBe('')
+    expect(anchor.style.width).toBe('240px')
+
+    // 3. Active walk-to: stale !sizeChanged layout preserves live walking position without snapback
+    dispatch({
+      type: 'command',
+      command: { kind: 'walk-to', generation: 1, x: 960, y: 420 },
+    })
+    expect(container.dataset.petMotion).toBe('walk-to')
+    for (let i = 0; i < 6; i++) {
+      now += 120
+      vi.advanceTimersToNextFrame()
+    }
+    const walkPos = parseVisualPos()
+    expect(anchor.style.transform).not.toBe('')
+    api.input.mockClear()
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 220, y: 170, width: 240, height: 240 }, viewport: baseViewport },
+    })
+    expect(container.dataset.petMotion).toBe('walk-to')
+    expect(anchor.style.transform).not.toBe('')
+    expect(parseVisualPos()).toEqual(walkPos)
+    expect(api.input).not.toHaveBeenCalled()
+
+    // 4. Active ambient move: layout controller preserves live anchorScreen/transform when !sizeChanged
+    const state = createInitialPetDocumentState()
+    const domAnchor = document.createElement('div')
+    const domBody = document.createElement('div')
+    const domStage = document.createElement('div')
+    const domStatus = document.createElement('div')
+    const domStatusPill = document.createElement('div')
+    const domDock = document.createElement('div')
+    const domFeedTray = document.createElement('div')
+    const domCallPanel = document.createElement('div')
+    const domComposer = document.createElement('form')
+    const domComposerStack = document.createElement('div')
+    const domChatLog = document.createElement('div')
+    const domStagedFilesBar = document.createElement('div')
+    const domFailedInputs = document.createElement('div')
+    const domWorkRail = document.createElement('div')
+    domComposer.hidden = true
+    domCallPanel.hidden = true
+    domFeedTray.hidden = true
+    domWorkRail.hidden = true
+    domStatusPill.hidden = true
+    const requestInputSync = vi.fn()
+    const stopMotion = vi.fn((s: Shape) => { s.motion = undefined })
+    const layoutCtrl = createPetLayoutController({
+      document,
+      view: window,
+      container: document.createElement('div'),
+      dom: {
+        anchor: domAnchor, body: domBody, stage: domStage, status: domStatus, statusPill: domStatusPill,
+        dock: domDock, feedTray: domFeedTray, callPanel: domCallPanel, composer: domComposer,
+        composerStack: domComposerStack, chatLog: domChatLog, stagedFilesBar: domStagedFilesBar,
+        failedInputs: domFailedInputs, workRail: domWorkRail,
+      } as Parameters<typeof createPetLayoutController>[0]['dom'],
+      state,
+      bodyBox: () => ({ width: 240, height: 135, offsetX: 0, offsetY: 52 }),
+      motionSpace: () => ({ areas: [], panels: [], bounds: [], size: 240, height: 240, sideAllow: 0 }),
+      displayPanels: () => [],
+      stopMotion,
+      moveWindow: () => {},
+      isAffectUpset: () => false,
+      syncStatusPill: () => {},
+      layoutMenu: () => {},
+      requestInputSync,
+    })
+    layoutCtrl.applyLayout({ bounds: { x: 200, y: 150, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1720, height: 1280 } })
+    state.current = {
+      motion: { kind: 'move', fromX: 200, fromY: 150, toX: 520, started: 0, lead: 0, tail: 0, nominal: 1500, width: 240, height: 240 },
+    } as Shape
+    layoutCtrl.positionAnchor(380, 150)
+    expect(domAnchor.style.transform).toBe('translate3d(180px, 0px, 0)')
+    requestInputSync.mockClear()
+    layoutCtrl.applyLayout({ bounds: { x: 230, y: 150, width: 240, height: 240 }, viewport: { x: 0, y: 0, width: 1720, height: 1280 } })
+    expect(domAnchor.style.left).toBe('230px')
+    expect(domAnchor.style.transform).toBe('translate3d(150px, 0px, 0)')
+    expect(stopMotion).not.toHaveBeenCalled()
+    expect(requestInputSync).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('avoids mid-drag non-transient commits, forced reflows, and mid-flight re-grab snapback', async () => {
+  vi.useFakeTimers()
+  try {
+    let now = 5000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const { container, api, dispatch } = await activated(dragAppearance())
+    dispatch({
+      type: 'displays',
+      displays: [{ bounds: { x: 0, y: 0, width: 2048, height: 1152 }, workArea: { x: 0, y: 0, width: 2048, height: 1152 } }],
+    })
+    dispatch({
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 400, y: 300, width: 462, height: 462 }, viewport: { x: 186, y: -135, width: 1863, height: 1423 } },
+    })
+    const body = container.querySelector<HTMLElement>('[data-pet-body]')!
+    const stage = container.querySelector<HTMLElement>('.pet-stage')!
+    const bodyMeasureSpy = vi.spyOn(body, 'getBoundingClientRect')
+    api.move.mockClear()
+    api.input.mockClear()
+    bodyMeasureSpy.mockClear()
+
+    // 1. Slow/pausing drag stays 100% transient with zero forced body reflows and ignores drag video loadeddata
+    body.dispatchEvent(pointer('pointerdown', 600, 500, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 620, 504, 1))
+    for (let i = 0; i < 12; i++) {
+      now += 16
+      vi.advanceTimersToNextFrame()
+      await flush()
+    }
+    stage.dispatchEvent(new Event('loadeddata'))
+    vi.advanceTimersToNextFrame()
+    await flush()
+    expect(bodyMeasureSpy).not.toHaveBeenCalled()
+    expect(api.move.mock.calls.length).toBeGreaterThan(0)
+    expect(api.move.mock.calls.every(([, , opts]) => opts?.transient === true)).toBe(true)
+
+    // 2. Fast flick into flight, then re-grab mid-flight starts from live anchorScreen without snapping back to 400
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 860, 504, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 1100, 504, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 1340, 504, 1))
+    window.dispatchEvent(pointer('pointerup', 1340, 504, 0))
+    expect(container.dataset.petMotion).toBe('flight')
+    for (let i = 0; i < 4; i++) {
+      now += 16
+      vi.advanceTimersToNextFrame()
+      await flush()
+    }
+    const flightX = Math.round(apiMotion(container).x ?? 0)
+    expect(flightX).toBeGreaterThan(800)
+
+    api.move.mockClear()
+    body.dispatchEvent(pointer('pointerdown', 1340, 504, 1))
+    now += 16
+    window.dispatchEvent(pointer('pointermove', 1360, 504, 1))
+    vi.advanceTimersToNextFrame()
+    await flush()
+    const regrabX = api.move.mock.calls[0]?.[1].x ?? 0
+    expect(regrabX).toBeGreaterThan(750)
+    window.dispatchEvent(pointer('pointerup', 1360, 504, 0))
+    await flush()
+    expect(api.move.mock.calls.filter(([, , opts]) => opts?.transient !== true)).toHaveLength(1)
   } finally {
     vi.useRealTimers()
   }

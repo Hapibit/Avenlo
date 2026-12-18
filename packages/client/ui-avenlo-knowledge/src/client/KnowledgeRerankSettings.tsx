@@ -1,23 +1,25 @@
 /** Profile configuration card for optional cross-encoder reranking and independent Bailian workspace authorization. */
-import { useEffect, useRef } from 'react'
+import { useRef } from 'react'
 import type * as React from 'react'
 import type { KnowledgeRerankMode } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store'
 import {
   Button,
   SegmentedControl,
+  SelectMenu,
   SettingsForm,
   SettingsValueField,
   StateDot,
   Tag,
   type SegmentedControlOption,
+  type SelectMenuOption,
   type SettingsFormActions,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import { KnowledgeSelectMenu, type KnowledgeSelectOption } from './KnowledgeSelectMenu.tsx'
 import css from './KnowledgeSettingsPage.module.css'
 import type { KnowledgeUiKey, NS } from './locales.ts'
 import { bailianRerankModels, type RerankSettingsState } from './rerank-settings.ts'
+import { useDisabledSaveButtonHint } from './save-button-hint.ts'
 
 /** Injected rerank form actions, state selector hook, optional selected workspace, and localized translator. */
 export type KnowledgeRerankSettingsProps = PropsLocale<typeof NS> & {
@@ -48,29 +50,21 @@ export function KnowledgeRerankSettings({
 }: KnowledgeRerankSettingsProps): React.JSX.Element {
   const state = useRerankSettings(snapshot => snapshot)
   const disabled = !state.writable || state.saving
-  const sectionRef = useRef<HTMLElement | null>(null)
+  const sectionRef = useRef<HTMLDetailsElement | null>(null)
 
-  useEffect(() => {
-    const section = sectionRef.current
-    if (section === null) return
-    const saveText = t('rerankSave')
-    const savingText = t('rerankSaving')
-    const saveButton = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
-      button => button.textContent === saveText || button.textContent === savingText,
-    )
-    if (saveButton === undefined) return
-    const hint = !state.writable
-      ? t('rerankReadOnly')
-      : state.saving
-        ? savingText
-        : state.invalid
-          ? t('settingsSaveInvalidHint')
-          : !state.dirty
-            ? t('settingsSaveCleanHint')
-            : undefined
-    if (hint !== undefined && saveButton.disabled) saveButton.title = hint
-    else saveButton.removeAttribute('title')
-  }, [state.available, state.dirty, state.invalid, state.saving, state.writable, t])
+  useDisabledSaveButtonHint({
+    sectionRef,
+    saveText: t('rerankSave'),
+    savingText: t('rerankSaving'),
+    readOnlyHint: t('rerankReadOnly'),
+    invalidHint: t('settingsSaveInvalidHint'),
+    cleanHint: t('settingsSaveCleanHint'),
+    writable: state.writable,
+    saving: state.saving,
+    invalid: state.invalid,
+    dirty: state.dirty,
+    available: state.available,
+  })
 
   const modeOptions: readonly SegmentedControlOption<KnowledgeRerankMode>[] = [
     { value: 'off', label: t('rerankOffChoice') },
@@ -78,31 +72,32 @@ export function KnowledgeRerankSettings({
     { value: 'bailian', label: t('rerankBailianChoice') },
   ]
 
-  const regionOptions: readonly KnowledgeSelectOption[] = [
+  const regionOptions: readonly SelectMenuOption[] = [
     { value: 'beijing', label: t('embeddingRegionBeijing') },
     { value: 'singapore', label: t('embeddingRegionSingapore') },
   ]
 
-  const modelOptions: readonly KnowledgeSelectOption[] = bailianRerankModels.map(model => ({
+  const modelOptions: readonly SelectMenuOption[] = bailianRerankModels.map(model => ({
     value: model,
     label: model,
   }))
 
   return (
-    <section ref={sectionRef} className={css.card} aria-label={t('rerankTitle')}>
-      <div className={css.cardHeader}>
-        <h3>{t('rerankTitle')}</h3>
+    <details ref={sectionRef} className={css.optionDisclosure} aria-label={t('rerankTitle')}>
+      <summary>
+        <span className={css.optionTitle}>{t('rerankTitle')}</span>
         {state.available && (
-          <div role="status">
+          <span role="status">
             <Tag tone={state.configured ? 'success' : 'neutral'} className={css.statusTag}>
               <span className={css.statusInner}>
                 <StateDot state={state.configured ? 'done' : 'idle'} size={8} />
                 <span>{t(state.configured ? 'rerankConfigured' : 'rerankOffStatus')}</span>
               </span>
             </Tag>
-          </div>
+          </span>
         )}
-      </div>
+        {state.failed && <span className={css.error}>{t('rerankSaveFailed')}</span>}
+      </summary>
       <SettingsForm
         labels={{
           unavailable: t('rerankUnavailable'),
@@ -136,7 +131,7 @@ export function KnowledgeRerankSettings({
             {state.mode === 'bailian' && (
               <>
                 <div className={css.fieldGrid}>
-                  <KnowledgeSelectMenu
+                  <SelectMenu
                     id="knowledge-rerank-bailian-region"
                     label={t('rerankBailianRegion')}
                     value={state.region}
@@ -144,7 +139,7 @@ export function KnowledgeRerankSettings({
                     options={regionOptions}
                     onChange={(next) => { rerank.edit('region', next) }}
                   />
-                  <KnowledgeSelectMenu
+                  <SelectMenu
                     id="knowledge-rerank-bailian-model"
                     label={t('rerankBailianModel')}
                     value={state.bailianModel}
@@ -222,6 +217,6 @@ export function KnowledgeRerankSettings({
           )}
         </div>
       </SettingsForm>
-    </section>
+    </details>
   )
 }

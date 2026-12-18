@@ -5,16 +5,21 @@
  * @module @deepseek-ai/dsh-avenlo-practice/tools-patch
  */
 
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { dirname, isAbsolute, posix as posixPath, relative, resolve, sep } from 'node:path'
-import {
-  canonicalRealpathSync,
-  inspectWindowsPathPrefix,
-  isTestFilePath,
-} from './matcher.ts'
+import { cachedLstatSync, canonicalRealpathSync, inspectWindowsPathPrefix, isTestFilePath } from './matcher.ts'
+import { errnoCode, isPlainRecord, MAX_PRACTICE_SYNC_READ_BYTES } from './shared.ts'
 
-function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+function readBoundedExistingUtf8Sync(filePath: string): string | undefined {
+  try {
+    const stats = cachedLstatSync(filePath)
+    if (stats.isSymbolicLink() || !stats.isFile() || stats.size > MAX_PRACTICE_SYNC_READ_BYTES) {
+      return undefined
+    }
+    return readFileSync(filePath, 'utf8')
+  } catch {
+    return undefined
+  }
 }
 
 function isInsideLexicalRoot(root: string, candidate: string): boolean {
@@ -22,9 +27,15 @@ function isInsideLexicalRoot(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
+const WINDOWS_RESERVED_DEVICE_NAME_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(?:\.|$)/iu
+
+function hasWindowsReservedDeviceSegment(rawPath: string): boolean {
+  return rawPath.split(/[\\/]+/u).some(seg => WINDOWS_RESERVED_DEVICE_NAME_RE.test(seg))
+}
+
 /**
  * Resolve a raw tool file path against `workspaceRoot` and `callerCwd`, checking lexical
- * containment, symlink traversal, Windows device prefixes, and NTFS alternate data streams.
+ * containment, symlink traversal, Windows device prefixes, reserved DOS device names, and NTFS alternate data streams.
  * @param workspaceRoot - Canonical or lexical workspace root directory.
  * @param callerCwd - Effective working directory of the calling agent/subagent.
  * @param rawPath - Raw path argument supplied to a tool call.
@@ -41,11 +52,20 @@ export function resolveWorkspaceFileStatus(
   readonly throughSymlink: boolean
 } | undefined {
   const rawInspection = inspectWindowsPathPrefix(rawPath)
-  if (rawInspection.normalizedPath.length === 0 || rawInspection.isUnsafeDevice || rawInspection.hasNtfsAds) {
+  if (
+    rawInspection.normalizedPath.length === 0
+    || rawInspection.isUnsafeDevice
+    || rawInspection.hasNtfsAds
+    || hasWindowsReservedDeviceSegment(rawInspection.normalizedPath)
+  ) {
     return undefined
   }
   const rootInspection = inspectWindowsPathPrefix(workspaceRoot)
-  if (rootInspection.normalizedPath.length === 0 || rootInspection.isUnsafeDevice) {
+  if (
+    rootInspection.normalizedPath.length === 0
+    || rootInspection.isUnsafeDevice
+    || hasWindowsReservedDeviceSegment(rootInspection.normalizedPath)
+  ) {
     return undefined
   }
   if (rawInspection.isUnc && !rootInspection.isUnc) {
@@ -55,7 +75,12 @@ export function resolveWorkspaceFileStatus(
   let effectiveCallerCwd: string | undefined
   if (callerCwd !== undefined && callerCwd.trim().length > 0) {
     const cwdInspection = inspectWindowsPathPrefix(callerCwd)
-    if (cwdInspection.isUnsafeDevice || cwdInspection.hasNtfsAds || (cwdInspection.isUnc && !rootInspection.isUnc)) {
+    if (
+      cwdInspection.isUnsafeDevice
+      || cwdInspection.hasNtfsAds
+      || hasWindowsReservedDeviceSegment(cwdInspection.normalizedPath)
+      || (cwdInspection.isUnc && !rootInspection.isUnc)
+    ) {
       return undefined
     }
     effectiveCallerCwd = cwdInspection.normalizedPath
@@ -84,7 +109,7 @@ export function resolveWorkspaceFileStatus(
       if (seg.length === 0 || seg === '.') continue
       if (seg === '..') {
         try {
-          const stats = lstatSync(current)
+          const stats = cachedLstatSync(current)
           if (stats.isSymbolicLink()) {
             throughSymlink = true
             const real = canonicalRealpathSync(current)
@@ -103,7 +128,7 @@ export function resolveWorkspaceFileStatus(
       }
       current = resolve(current, seg)
       try {
-        const stats = lstatSync(current)
+        const stats = cachedLstatSync(current)
         if (stats.isSymbolicLink()) {
           throughSymlink = true
           const real = canonicalRealpathSync(current)
@@ -166,7 +191,7 @@ export function resolveWorkspaceFileStatus(
   let canonicalCandidateAbs: string | undefined
   while (true) {
     try {
-      const stats = lstatSync(cursor)
+      const stats = cachedLstatSync(cursor)
       if (stats.isSymbolicLink()) throughSymlink = true
       const real = canonicalRealpathSync(cursor)
       if (!isInsideLexicalRoot(canonicalRoot, real)) return undefined
@@ -387,8 +412,7 @@ function resolveSiblingPathFromTarget(
   if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) return undefined
   try {
     const realRoot = canonicalRealpathSync(rootPrefix)
-    if (!existsSync(candidate)) return undefined
-    const stats = lstatSync(candidate)
+    const stats = cachedLstatSync(candidate)
     if (stats.isSymbolicLink() || !stats.isFile()) return undefined
     const realCandidate = canonicalRealpathSync(candidate)
     const realRel = relative(realRoot, realCandidate)
@@ -512,70 +536,51 @@ function reconstructPatchContent(
     renameFromTarget = undefined
   }
 
+  const enterTargetSection = (kind: 'delete' | 'add' | 'update', target: string): void => {
+    sawTargetSection = true
+    inTargetSection = true
+    sectionKind = kind
+    targetSectionKind = kind
+    sectionSourceTarget = target
+  }
+
   for (const line of lines) {
     if (activeHunk !== undefined && activeHunk.hasCounts && (activeHunk.oldRemaining > 0 || activeHunk.newRemaining > 0)) {
-      if (line.startsWith(' ')) {
+      const prefix = line[0]
+      if (prefix === ' ') {
         if (activeHunk.oldRemaining <= 0 || activeHunk.newRemaining <= 0) return { known: false }
         activeHunk.oldRemaining -= 1
         activeHunk.newRemaining -= 1
         activeHunk.ops.push({ kind: ' ', text: line.slice(1) })
         continue
       }
-      if (line.startsWith('-')) {
+      if (prefix === '-') {
         if (activeHunk.oldRemaining <= 0) return { known: false }
         activeHunk.oldRemaining -= 1
         activeHunk.ops.push({ kind: '-', text: line.slice(1) })
         continue
       }
-      if (line.startsWith('+')) {
+      if (prefix === '+') {
         if (activeHunk.newRemaining <= 0) return { known: false }
         activeHunk.newRemaining -= 1
         activeHunk.ops.push({ kind: '+', text: line.slice(1) })
         continue
       }
-      if (line.startsWith('\\')) continue
+      if (prefix === '\\') continue
       return { known: false }
     }
     closeHunk()
 
-    if (line.startsWith('*** Delete File:')) {
+    const headerMatch = /^(\*\*\* (?:Delete|Add|Update|Rename) File:)(.*)$/u.exec(line)
+    if (headerMatch !== null) {
       resetSection()
-      const target = line.slice('*** Delete File:'.length).trim()
-      inTargetSection = patchMatchesAnyTarget(target, targetAbsPaths)
-      if (inTargetSection) {
+      const prefix = headerMatch[1] ?? ''
+      const target = (headerMatch[2] ?? '').trim()
+      const kind: 'delete' | 'add' | 'update' = prefix.includes('Delete') ? 'delete' : prefix.includes('Add') ? 'add' : 'update'
+      if (kind === 'update') currentUpdateSource = target
+      if (patchMatchesAnyTarget(target, targetAbsPaths)) {
         if (sawTargetSection) return { known: false }
-        sawTargetSection = true
-        sectionKind = 'delete'
-        targetSectionKind = 'delete'
-        sectionSourceTarget = target
-      }
-      continue
-    }
-    if (line.startsWith('*** Add File:')) {
-      resetSection()
-      const target = line.slice('*** Add File:'.length).trim()
-      inTargetSection = patchMatchesAnyTarget(target, targetAbsPaths)
-      if (inTargetSection) {
-        if (sawTargetSection) return { known: false }
-        sawTargetSection = true
-        sectionKind = 'add'
-        targetSectionKind = 'add'
-        sectionSourceTarget = target
-      }
-      continue
-    }
-    if (line.startsWith('*** Update File:') || line.startsWith('*** Rename File:')) {
-      resetSection()
-      const prefix = line.startsWith('*** Update File:') ? '*** Update File:' : '*** Rename File:'
-      const target = line.slice(prefix.length).trim()
-      currentUpdateSource = target
-      inTargetSection = patchMatchesAnyTarget(target, targetAbsPaths)
-      if (inTargetSection) {
-        if (sawTargetSection) return { known: false }
-        sawTargetSection = true
-        sectionKind = 'update'
-        targetSectionKind = 'update'
-        sectionSourceTarget = target
+        enterTargetSection(kind, target)
       }
       continue
     }
@@ -590,16 +595,9 @@ function reconstructPatchContent(
           if (sawTargetSection || currentUpdateSource === undefined) return { known: false }
           const srcAbs = resolveSiblingPathFromTarget(currentUpdateSource, dest, matchedDestAbs)
           if (srcAbs === undefined) return { known: false }
-          try {
-            effectiveOldContent = readFileSync(srcAbs, 'utf8')
-          } catch {
-            return { known: false }
-          }
-          inTargetSection = true
-          sawTargetSection = true
-          sectionKind = 'update'
-          targetSectionKind = 'update'
-          sectionSourceTarget = currentUpdateSource
+          effectiveOldContent = readBoundedExistingUtf8Sync(srcAbs)
+          if (effectiveOldContent === undefined) return { known: false }
+          enterTargetSection('update', currentUpdateSource)
         }
       }
       continue
@@ -613,11 +611,7 @@ function reconstructPatchContent(
       renameFromTarget = line.slice('rename from '.length).trim()
       if (patchMatchesAnyTarget(renameFromTarget, targetAbsPaths)) {
         if (sawTargetSection) return { known: false }
-        inTargetSection = true
-        sawTargetSection = true
-        sectionKind = 'update'
-        targetSectionKind = 'update'
-        sectionSourceTarget = renameFromTarget
+        enterTargetSection('update', renameFromTarget)
       } else {
         inTargetSection = false
         sectionSourceTarget = undefined
@@ -635,11 +629,8 @@ function reconstructPatchContent(
           if (renameFromTarget === undefined) return { known: false }
           const srcAbs = resolveSiblingPathFromTarget(renameFromTarget, dest, matchedDestAbs)
           if (srcAbs === undefined) return { known: false }
-          try {
-            return { known: true, oldContent, newContent: readFileSync(srcAbs, 'utf8') }
-          } catch {
-            return { known: false }
-          }
+          const movedContent = readBoundedExistingUtf8Sync(srcAbs)
+          return movedContent === undefined ? { known: false } : { known: true, oldContent, newContent: movedContent }
         }
       }
       continue
@@ -647,17 +638,8 @@ function reconstructPatchContent(
     if (line.startsWith('--- ')) {
       const target = line.slice(4).trim()
       pendingGitSectionReset = false
-      if (target !== '/dev/null' && patchMatchesAnyTarget(target, targetAbsPaths)) {
-        inTargetSection = true
-        sawTargetSection = true
-        sectionKind = 'update'
-        targetSectionKind = 'update'
-        sectionSourceTarget = target
-      } else {
-        inTargetSection = false
-        sectionKind = undefined
-        sectionSourceTarget = undefined
-      }
+      if (target !== '/dev/null' && patchMatchesAnyTarget(target, targetAbsPaths)) enterTargetSection('update', target)
+      else { inTargetSection = false; sectionKind = undefined; sectionSourceTarget = undefined }
       continue
     }
     if (line.startsWith('+++ ')) {
@@ -679,8 +661,7 @@ function reconstructPatchContent(
       pendingGitSectionReset = false
       continue
     }
-    if (pendingGitSectionReset) continue
-    if (!inTargetSection) continue
+    if (pendingGitSectionReset || !inTargetSection) continue
 
     const parsedHunk = parseHunkHeader(line)
     if (parsedHunk !== undefined) {
@@ -694,21 +675,14 @@ function reconstructPatchContent(
     }
 
     if (sectionKind === 'add') {
-      if (line.startsWith('+') && !line.startsWith('+++')) {
-        addedLines.push(line.slice(1))
-      }
+      if (line.startsWith('+') && !line.startsWith('+++')) addedLines.push(line.slice(1))
       continue
     }
 
-    if (line.startsWith(' ') || line.startsWith('-') || line.startsWith('+')) {
+    const opKind = line[0]
+    if (opKind === ' ' || opKind === '-' || opKind === '+') {
       activeHunk ??= { hasCounts: false, oldRemaining: 0, newRemaining: 0, ops: [] }
-      if (line.startsWith(' ')) {
-        activeHunk.ops.push({ kind: ' ', text: line.slice(1) })
-      } else if (line.startsWith('-')) {
-        activeHunk.ops.push({ kind: '-', text: line.slice(1) })
-      } else {
-        activeHunk.ops.push({ kind: '+', text: line.slice(1) })
-      }
+      activeHunk.ops.push({ kind: opKind, text: line.slice(1) })
     }
   }
   closeHunk()
@@ -756,13 +730,11 @@ export function reconstructCandidateContent(
   const targetAbsPaths = lexicalAbsPath === absPath ? [absPath] : [absPath, lexicalAbsPath]
   let oldContent: string | undefined
   try {
-    if (existsSync(absPath)) {
-      const stats = lstatSync(absPath)
-      if (stats.isSymbolicLink() || !stats.isFile()) return { known: false }
-      oldContent = readFileSync(absPath, 'utf8')
-    }
-  } catch {
-    return { known: false }
+    const stats = cachedLstatSync(absPath)
+    if (stats.isSymbolicLink() || !stats.isFile() || stats.size > MAX_PRACTICE_SYNC_READ_BYTES) return { known: false }
+    oldContent = readFileSync(absPath, 'utf8')
+  } catch (error: unknown) {
+    if (errnoCode(error) !== 'ENOENT') return { known: false }
   }
 
   const normalized = toolName.trim().toLowerCase()
@@ -789,11 +761,8 @@ export function reconstructCandidateContent(
     if (matchedDstAbs !== undefined) {
       const srcAbs = resolveSiblingPathFromTarget(srcRaw, dstRaw, matchedDstAbs)
       if (srcAbs === undefined) return { known: false }
-      try {
-        return { known: true, oldContent, newContent: readFileSync(srcAbs, 'utf8') }
-      } catch {
-        return { known: false }
-      }
+      const copiedContent = readBoundedExistingUtf8Sync(srcAbs)
+      return copiedContent === undefined ? { known: false } : { known: true, oldContent, newContent: copiedContent }
     }
     if (patchMatchesAnyTarget(srcRaw, targetAbsPaths)) {
       if (isCopy) return { known: true, oldContent, newContent: oldContent ?? '' }

@@ -1,12 +1,29 @@
+import { pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
+import { closeAudioContext, shortTraceCallId } from './audio-utils.js'
+import { prepareAliyunCapture, type PreparedCapture } from './capture-prepare.js'
 import { MicrophoneAccessError } from './microphone-error.js'
 import { DEFAULT_LIVE_VOICE, type LiveVoice, resolveLiveVoice } from '../voices.js'
 import {
   isLiveClientErrorCode,
-  isLiveFailureKind,
   type LiveClientErrorCode,
   type LiveFailureKind,
   type VoiceProviderKind,
 } from '../kinds.js'
+import {
+  liveFailureKind,
+  LiveVoiceStopFence,
+  loadVoice,
+  statusFetchFailure,
+} from './session-helpers.js'
+import {
+  callOwnerOf,
+  chooseStoredVoice,
+  LiveVoiceOwnerBase,
+  storedLiveVoice,
+  subscribeStoredVoice,
+  type CallLaunchIntent,
+  type LiveVoiceActivity,
+} from './owner.js'
 import type { LiveUsageMetric, LiveUsageSource } from '../protocol.js'
 import {
   cancelLiveSpeech,
@@ -17,16 +34,15 @@ import {
   stopLiveSessionConfirmed,
   subscribeLiveEvents,
   type LiveCallResponse,
+  type LiveCallTransport,
   type LiveStatus,
   type LiveUiEvent,
+  type LiveVideoTelemetry,
 } from './api.js'
 import { createAliyunPeer } from './aliyun.js'
+import { canUseAliyunWebRtc } from './aliyun-webrtc.js'
+import { dialAliyunWebRtcCall } from './webrtc-dial.js'
 import { shouldGateEcho } from './levels.js'
-import {
-  startSingleUtteranceRecorder,
-  type SingleUtteranceRecorder,
-  type SingleUtteranceRecorderOptions,
-} from './ptt-recorder.js'
 import type { LivePhase } from '../protocol.js'
 import {
   mergeLiveTaskReceipt,
@@ -34,19 +50,27 @@ import {
   type LiveTaskReceipt,
 } from '../receipts.js'
 
-const VOICE_KEY = 'avenlo-voice.voice'
-const LEGACY_VOICE_KEY = 'dsh-livevoice.voice'
 const AUDIO_RECONNECT_DELAYS_MS = [250, 1_000, 3_000] as const
+const AUDIO_RECONNECT_FLAP_WINDOW_MS = 60_000
+const AUDIO_RECONNECT_MAX_CYCLES_PER_WINDOW = 5
 const ECHO_TAIL_WINDOW_MS = 150
 const BARGE_IN_MIN_LEVEL = 0.10
 const BARGE_IN_ECHO_RATIO = 0.85
 const BARGE_IN_REQUIRED_FRAMES = 2
 /** Delay after PTT key/button release before committing buffered speech and muting mic (prevents tail clipping). */
-export const PTT_COMMIT_TAIL_MS = 200
+export const PTT_COMMIT_TAIL_MS = 100
 /** Warm standby duration in milliseconds after PTT release before auto-closing the idle voice session (3 minutes). */
 export const PTT_STANDBY_TIMEOUT_MS = 3 * 60_000
 const PTT_COMMIT_FRAME_PREFIX = '__ptt_commit__:'
-const voiceHub = new Set<() => void>()
+
+export {
+  chooseStoredVoice,
+  LiveVoiceStopFence,
+  storedLiveVoice,
+  subscribeStoredVoice,
+  type CallLaunchIntent,
+  type LiveVoiceActivity,
+}
 
 /** 阿里云实时语音 WebSocket 音频对端公共接口。 */
 interface LiveSessionPeer {
@@ -65,20 +89,7 @@ interface LiveSessionPeer {
   close(): void
 }
 
-export function storedLiveVoice(): LiveVoice {
-  return loadVoice()
-}
-
-export function subscribeStoredVoice(listener: () => void): () => void {
-  voiceHub.add(listener)
-  return () => { voiceHub.delete(listener) }
-}
-
-export function chooseStoredVoice(voice: LiveVoice): void {
-  saveVoice(voice)
-  for (const listener of voiceHub) listener()
-}
-
+/** 客户端实时语音会话的只读状态快照。 */
 export interface LiveClientState {
   phase: LivePhase | 'idle'
   stage?: string | undefined
@@ -99,6 +110,8 @@ export interface LiveClientState {
   usageMetrics?: readonly LiveUsageMetric[] | undefined
   voice: LiveVoice
   provider?: VoiceProviderKind | undefined
+  transport?: LiveCallTransport | undefined
+  videoTelemetry?: LiveVideoTelemetry | undefined
   status?: LiveStatus
   capture?: string | undefined
   receipts: readonly LiveTaskReceipt[]
@@ -106,188 +119,10 @@ export interface LiveClientState {
 
 export type LiveClientListener = (state: LiveClientState) => void
 
-type StopEntry = {
-  action: () => Promise<void>
-  state: 'pending' | 'unknown'
-  pending: Promise<void> | undefined
-}
-
-/** 与同一语音拥有者关联的停止确认状态；unknown 不能用于推断远端已停。 */
-export class LiveVoiceStopFence {
-  private readonly entries = new Map<object, StopEntry>()
-  private readonly listeners = new Set<() => void>()
-
-  /** @param listener 停止确认状态改变时调用。 @returns 解除监听函数。 */
-  subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  private notify(): void { for (const listener of this.listeners) listener() }
-
-  /** 当前停止是否仍需确认。 */
-  get state(): 'clear' | 'pending' | 'unknown' {
-    if ([...this.entries.values()].some(entry => entry.state === 'unknown')) return 'unknown'
-    return this.entries.size === 0 ? 'clear' : 'pending'
-  }
-
-  /** @param owner 原语音会话。 @param action 可重试的关闭对账操作（不立即执行）。 */
-  markUnknown(owner: object, action: () => Promise<void>): void {
-    this.entries.set(owner, { action, state: 'unknown', pending: undefined })
-    this.notify()
-  }
-
-  /** @param owner 原语音会话。 @param action 可重试的原关闭操作。 @returns 同一停止尝试。 */
-  track(owner: object, action: () => Promise<void>): Promise<void> {
-    const entry: StopEntry = this.entries.get(owner) ?? { action, state: 'pending', pending: undefined }
-    if (entry.pending !== undefined) return entry.pending
-    entry.action = action
-    entry.state = 'pending'
-    this.entries.set(owner, entry)
-    this.notify()
-    const operation = Promise.resolve().then(action)
-    const tracked = operation.then(() => {
-      if (this.entries.get(owner) === entry && entry.pending === tracked) { this.entries.delete(owner); this.notify() }
-    }, (error: unknown) => {
-      if (this.entries.get(owner) === entry && entry.pending === tracked) { entry.state = 'unknown'; entry.pending = undefined; this.notify() }
-      throw error
-    })
-    entry.pending = tracked
-    return tracked
-  }
-
-  /** @param target 受同一拥有者管理的语音会话。 @returns 确认关闭后的完成信号。 */
-  stop(target: { stopConfirmed?(): Promise<void> }): Promise<void> {
-    if (target.stopConfirmed === undefined) return Promise.reject(new Error('voice stop confirmation unavailable'))
-    return target.stopConfirmed()
-  }
-
-  /** @returns 对未确认的原操作重试，或等待同一在途操作。 */
-  retry(): Promise<void> {
-    return Promise.all([...this.entries].map(([owner, entry]) => this.track(owner, entry.action))).then(() => undefined)
-  }
-}
-
-/** 同一 Client 所有实时语音会话的只读活动状态。 */
-export interface LiveVoiceActivity {
-  /** 所有会话均 idle 且关闭已确认；销毁后为 false。 */
-  idle: boolean
-  /** 是否有会话处于通话静音。不是全局持久静音设置。 */
-  muted: boolean
-  stopState: 'clear' | 'pending' | 'unknown'
-}
-
 /** 拥有同一 Client 中按 Session 唯一的语音会话及其停止门槛。 */
-export class LiveVoiceOwner {
-  private readonly sessions = new Map<string, LiveClientSession>()
-  readonly stopFence = new LiveVoiceStopFence()
-  private readonly listeners = new Set<(activity: LiveVoiceActivity) => void>()
-  private readonly sessionUnsubscribers = new Map<string, () => void>()
-  private readonly unsubscribeFence = this.stopFence.subscribe(() => { this.notifyActivity() })
-  private disposed = false
-
-  /** @returns 此 Client 的所有会话及停止确认状态。 */
-  get activity(): LiveVoiceActivity {
-    const snapshots = [...this.sessions.values()].map(session => session.snapshot)
-    const stopState = this.stopFence.state
-    return { idle: !this.disposed && stopState === 'clear' && snapshots.every(state => state.phase === 'idle'),
-      muted: snapshots.some(state => state.muted), stopState }
-  }
-
-  /** @param listener 同步接收当前状态和后续变化。 @returns 解除监听函数。 */
-  subscribeActivity(listener: (activity: LiveVoiceActivity) => void): () => void {
-    if (this.disposed) { listener(this.activity); return () => {} }
-    this.listeners.add(listener); listener(this.activity)
-    return () => { this.listeners.delete(listener) }
-  }
-  private notifyActivity(): void {
-    const state = this.activity
-    for (const listener of this.listeners) {
-      try { listener(state) } catch (error) { console.warn('voice: activity observer failed', error instanceof Error ? error.name : typeof error) }
-    }
-  }
-
-  /** 释放聚合监听并关闭所有活跃语音会话，销毁后的状态保持不可用。 */
-  dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
-    for (const unsubscribe of this.sessionUnsubscribers.values()) unsubscribe()
-    this.sessionUnsubscribers.clear()
-    for (const session of this.sessions.values()) session.dispose()
-    this.sessions.clear()
-    this.notifyActivity()
-    this.listeners.clear()
-    this.unsubscribeFence()
-  }
-
-  /** @param sessionId 原 Session 身份。 @returns 此拥有者为该 Session 保留的唯一客户端实例。 */
-  sessionOf(sessionId: string): LiveClientSession {
-    if (this.disposed) throw new Error('Live voice owner disposed')
-    const existing = this.sessions.get(sessionId)
-    if (existing !== undefined) return existing
-    const created = new LiveClientSession(sessionId, this.stopFence)
-    this.sessions.set(sessionId, created)
-    this.sessionUnsubscribers.set(sessionId, created.subscribe(() => { this.notifyActivity() }))
-    return created
-  }
-
-  /** @param sessionId 原 Session 身份。 @returns 已创建的语音客户端会话，不会惰性插入 idle 项。 */
-  get(sessionId: string): LiveClientSession | undefined { return this.sessions.get(sessionId) }
-
-  /** @returns 当前处于非 idle 通话状态的首个 Session 身份；全部 idle 时返回 undefined。 */
-  activeSessionId(): string | undefined {
-    for (const [sessionId, session] of this.sessions) {
-      if (session.snapshot.phase !== 'idle') return sessionId
-    }
-    return undefined
-  }
-
-  /** @returns 当前可见的语音客户端会话。 */
-  values(): IterableIterator<LiveClientSession> { return this.sessions.values() }
-
-  /** @returns 第一个已建立的 Session 身份。 */
-  firstSessionId(): string | undefined { return this.sessions.keys().next().value }
-
-  /**
-   * 立即挂断当前全部语音通话会话，停止本地播放队列与麦克风采样（全局防社死总闸使用）。
-   * @returns 所有会话挂断流程结束时完成。
-   */
-  async stopAllSessions(): Promise<void> {
-    await Promise.allSettled([...this.sessions.values()].map(session => session.stop()))
-  }
-
-  /**
-   * 按住说话（PTT）：按住立即开麦（若尚未建连则自动拨号并就绪后开麦），松手延迟 200ms 提交并保持 3 分钟静音热待命。
-   * @param active - `true` 表示按住开麦，`false` 表示松手收尾待命。
-   * @param sessionId - 可选目标 Session 身份；省略时取当前活跃或首个已建会话。
-   * @returns 是否成功调度到目标会话的 PTT 状态切换。
-   */
-  async setPushToTalk(active: boolean, sessionId?: string): Promise<boolean> {
-    if (this.disposed) return false
-    const targetId = sessionId ?? this.activeSessionId() ?? this.firstSessionId()
-    if (!targetId) return false
-    await this.sessionOf(targetId).setPushToTalk(active)
-    return true
-  }
-
-  /**
-   * Capture a single local 16 kHz mono PCM16 utterance without opening a live voice call.
-   * @param options - Optional maximum recording duration and auto-stop hook.
-   * @returns Single-utterance recorder handle.
-   */
-  recordUtterance(options?: SingleUtteranceRecorderOptions): Promise<SingleUtteranceRecorder> {
-    if (this.disposed) return Promise.reject(new Error('语音模块尚未就绪，请稍后重试~'))
-    return startSingleUtteranceRecorder(options)
-  }
-
-  /**
-   * 同步 `<5ms` 本地紧急秒停：立即清空播放缓冲、闭麦、关闭全部会话的本地 `AudioContext` 并异步归档远端关闭。
-   * @param sessionId - 可选目标 Session 身份；省略时立即秒停全部会话。
-   */
-  panicStopLocal(sessionId?: string): void {
-    if (sessionId !== undefined) {
-      this.sessions.get(sessionId)?.panicStopLocal()
-      return
-    }
-    for (const session of this.sessions.values()) {
-      session.panicStopLocal()
-    }
+export class LiveVoiceOwner extends LiveVoiceOwnerBase<LiveClientSession> {
+  constructor() {
+    super((sessionId, stopFence, canDial, prepareDial) => new LiveClientSession(sessionId, stopFence, canDial, prepareDial))
   }
 }
 
@@ -301,6 +136,7 @@ export class LiveClientSession {
   private pendingCall: Promise<LiveCallResponse> | undefined
   private stopAction: (() => Promise<void>) | undefined
   private dialStopMarkedUnknown = false
+  private callIntent: CallLaunchIntent = {}
   private lastConfirmedToken: string | undefined
   private phaseBeforeMute: LivePhase | undefined
   private startAbort: AbortController | undefined
@@ -311,6 +147,8 @@ export class LiveClientSession {
   private deferredListening = false
   private audioReconnectTimer: ReturnType<typeof setTimeout> | undefined
   private audioReconnecting = false
+  private audioReconnectTimestamps: number[] = []
+  private statusFetchError: { readonly message: string; readonly kind: LiveFailureKind; readonly code?: LiveClientErrorCode } | undefined
   private pttHolding = false
   private pttStandby = false
   private pttStandbyOnReady = false
@@ -324,7 +162,7 @@ export class LiveClientSession {
   private sessionProofWaiter: {
     resolve(): void
     reject(error: Error): void
-    timer: number
+    timer: ReturnType<typeof setTimeout>
   } | undefined
   private readonly unsubscribeVoice: () => void
   private disposed = false
@@ -337,7 +175,12 @@ export class LiveClientSession {
     receipts: [],
   }
 
-  constructor(private readonly sessionId: string, private readonly stopFence = new LiveVoiceStopFence()) {
+  constructor(
+    private readonly sessionId: string,
+    private readonly stopFence = new LiveVoiceStopFence(),
+    private readonly canDial: (intent: CallLaunchIntent) => boolean = () => true,
+    private readonly prepareDial: (intent: CallLaunchIntent) => Promise<void> | undefined = () => undefined,
+  ) {
     this.unsubscribeVoice = subscribeStoredVoice(() => {
       const next = loadVoice()
       if (next === this.state.voice) return
@@ -355,6 +198,22 @@ export class LiveClientSession {
     this.listeners.clear()
   }
 
+  get callOwner(): 'chat' | 'skydive' | 'pet' { return callOwnerOf(this.callIntent) }
+  get petCallId(): string | undefined { return this.callOwner === 'pet' ? this.callIntent.petId : undefined }
+  ownedBy(intent: CallLaunchIntent): boolean {
+    return this.callOwner === callOwnerOf(intent) && (this.callOwner !== 'pet' || this.petCallId === intent.petId)
+  }
+
+  /** The control bar may subscribe to this call's captions even when visual sharing is off. */
+  get skydiveActive(): boolean {
+    return this.callIntent.skydive === true && !this.disposed && this.state.phase !== 'idle' && this.state.phase !== 'error'
+  }
+
+  /** Per-call consent to share approved windows. No frame is available until the desktop grants access. */
+  get skydiveShareEnabled(): boolean {
+    return this.skydiveActive && this.callIntent.shareScreen === true
+  }
+
   get snapshot(): LiveClientState {
     return this.state
   }
@@ -365,10 +224,11 @@ export class LiveClientSession {
     return () => { this.listeners.delete(listener) }
   }
 
-  async refreshStatus(expectedGen?: number): Promise<void> {
+  async refreshStatus(expectedGen?: number, dial = false): Promise<void> {
     try {
-      const status = await fetchLiveStatus()
+      const status = dial ? await fetchLiveStatus(this.startAbort?.signal, false, true) : await fetchLiveStatus()
       if (expectedGen !== undefined && expectedGen !== this.startGen) return
+      this.statusFetchError = undefined
       const effectiveVoice = resolveLiveVoice(
         status.voiceId ?? status.provider?.voiceId ?? status.defaultVoice,
         { fallback: status.defaultVoice },
@@ -376,25 +236,29 @@ export class LiveClientSession {
       this.patch({
         status,
         provider: status.provider?.kind,
-        ...(status.silent === undefined ? {} : { silent: status.silent }),
+        ...pickDefined({ silent: status.silent }),
         ...(!this.starting && this.state.phase === 'idle' ? { voice: effectiveVoice } : {}),
       })
     } catch (error) {
       if (expectedGen !== undefined && expectedGen !== this.startGen) return
+      const failure = statusFetchFailure(error)
+      this.statusFetchError = failure
       this.patch({
         status: {
           ready: false,
           voices: [],
           defaultVoice: DEFAULT_LIVE_VOICE,
         },
-        error: error instanceof Error ? error.message : String(error),
+        error: failure.message,
+        errorKind: failure.kind,
+        ...pickDefined({ errorCode: failure.code }),
       })
     }
   }
 
   setVoice(voice: LiveVoice): void {
-    saveVoice(voice)
-    this.patch({ voice })
+    chooseStoredVoice(voice)
+    if (this.state.voice !== voice) this.patch({ voice })
   }
 
   async switchVoice(voice: LiveVoice): Promise<void> {
@@ -402,16 +266,18 @@ export class LiveClientSession {
     this.setVoice(voice)
     if (voice === previous) return
     if (this.state.phase === 'idle' && !this.starting) return
+    const intent = this.callIntent
     await this.stop()
-    await this.start()
+    await this.start(intent)
   }
 
-  async toggle(): Promise<void> {
+  async toggle(intent: CallLaunchIntent = {}): Promise<void> {
     if (this.state.phase !== 'idle') {
+      if (!this.ownedBy(intent)) return
       await this.stop()
       return
     }
-    await this.start()
+    await this.start(intent)
   }
 
   retryPlayback(): void {
@@ -433,6 +299,11 @@ export class LiveClientSession {
       errorCode: undefined,
       microphoneBlocked: undefined,
     })
+  }
+
+  /** Stop accepting new desktop commands while keeping this real-time call connected. */
+  muteSkydiveInput(): void {
+    if (this.skydiveActive && !this.state.muted) this.toggleMute()
   }
 
   toggleMute(): void {
@@ -460,6 +331,7 @@ export class LiveClientSession {
           ? 'muted'
           : restored === 'working' ? 'working' : 'listening',
       inputLevel: muted ? 0 : this.state.inputLevel,
+      ...(muted && this.callIntent.skydive ? { transcript: undefined } : {}),
       ...(muted ? { outputLevel: 0 } : {}),
     })
     if (!muted) this.phaseBeforeMute = undefined
@@ -498,12 +370,12 @@ export class LiveClientSession {
    * Push-to-talk (PTT) control:
    * - `active = true`: cancels standby/commit timers, interrupts ongoing TTS, and opens the mic with 0ms dial latency
    *   when warm-standby is active (or dials once if currently `idle`).
-   * - `active = false`: waits 200ms to capture trailing syllables, sends an immediate PTT commit frame, mutes the mic,
+   * - `active = false`: waits 100ms to capture trailing syllables, sends an immediate PTT commit frame, mutes the mic,
    *   and keeps the session warm in standby for 3 minutes (`PTT_STANDBY_TIMEOUT_MS`) while allowing assistant replies to play.
    * @param active - Whether the PTT trigger is currently held down.
    */
-  async setPushToTalk(active: boolean): Promise<void> {
-    if (this.disposed) return
+  async setPushToTalk(active: boolean, intent: CallLaunchIntent = {}): Promise<void> {
+    if (this.disposed || (this.state.phase !== 'idle' && !this.ownedBy(intent))) return
     this.clearPttTimers()
     if (active) {
       this.pttHolding = true
@@ -511,7 +383,7 @@ export class LiveClientSession {
       this.pttStandbyOnReady = false
       if (this.state.phase === 'idle' && !this.starting) {
         if (this.state.muted) this.patch({ muted: false })
-        await this.start()
+        await this.start(intent)
         if (this.canUnmuteAfterDial()) {
           this.peer?.setMuted(false)
           if (this.snapshot.muted || this.snapshot.phase === 'muted') {
@@ -587,7 +459,9 @@ export class LiveClientSession {
     this.peer?.clearPlayback?.()
     this.peer?.setMuted(true)
     const stopping = this.initiateStop()
-    void stopping.catch(() => { /* Unconfirmed remote stop stays tracked in stopFence. */ })
+    void stopping.catch((error: unknown) => {
+      console.debug('[avenlo-voice] panicStopLocal remote stop deferred:', error)
+    })
   }
 
   private updateOutputLevel(expectedGen: number, level: number): void {
@@ -642,13 +516,96 @@ export class LiveClientSession {
   private cancelSpokenResponse(): void {
     const token = this.callToken
     if (token === undefined) return
-    void cancelLiveSpeech(token).catch(() => {
+    void cancelLiveSpeech(token).catch((error: unknown) => {
       // A call that ended between the click and the request needs no retry.
+      console.debug('[avenlo-voice] cancelLiveSpeech skipped after call close:', error)
     })
   }
 
-  async start(): Promise<void> {
+  private resetTurnState(): void {
+    this.pttHolding = false
+    this.pttStandby = false
+    this.pttStandbyOnReady = false
+    this.bargeInStreak = 0
+    this.lastActiveOutputAt = 0
+    this.lastActiveOutputLevel = 0
+    this.firstInputLevelLogged = false
+    this.clearPttTimers()
+    this.audioReconnecting = false
+    this.clearAudioReconnectTimer()
+    this.sessionProofReady = false
+    this.pendingPhase = undefined
+    this.deferredListening = false
+  }
+
+  private peerOptionsFor(
+    gen: number,
+    call: LiveCallResponse,
+    abort: AbortController,
+    context: AudioContext,
+    dialStart: number,
+    startMuted: boolean,
+    onClose: (reason: string, detail?: { readonly code?: number; readonly serverClosed?: boolean }) => void,
+    preparedCapture?: PreparedCapture,
+  ) {
+    return {
+      context,
+      callToken: call.callToken,
+      callId: call.callId,
+      audioPath: call.audioPath,
+      startMuted,
+      skydive: this.callIntent.skydive === true,
+      signal: abort.signal,
+      ...(preparedCapture === undefined ? {} : { preparedCapture }),
+      onInputLevel: (level: number) => { this.handleInputLevel(gen, dialStart, level) },
+      onOutputLevel: (level: number) => { this.updateOutputLevel(gen, level) },
+      onPlaybackIdle: (responseId?: string) => { this.handlePlaybackIdle(gen, responseId) },
+      onMicrophoneEnded: (reason: string) => {
+        if (gen === this.startGen && this.state.phase !== 'idle') void this.stop(reason, 'media')
+      },
+      onMicrophoneMuted: (micMuted: boolean) => {
+        if (gen !== this.startGen || this.state.phase === 'idle') return
+        if (micMuted) {
+          this.patch({ mediaWarning: 'media.microphoneMuted' })
+        } else if (this.state.mediaWarning === 'media.microphoneMuted') {
+          this.patch({ mediaWarning: context.state === 'running' ? undefined : 'media.playbackBlocked' })
+        }
+      },
+      onClose,
+    }
+  }
+
+  private openCallAudio(): AudioContext {
+    const context = new AudioContext({ latencyHint: 'interactive' })
+    const syncState = (): void => {
+      if (this.callAudio?.context !== context) return
+      this.patch({ mediaWarning: context.state === 'running' ? undefined : 'media.playbackBlocked' })
+    }
+    this.callAudio = { context, syncState }
+    context.addEventListener('statechange', syncState)
+    this.retryPlayback()
+    return context
+  }
+
+  private canStillStartAfterAwait(): boolean {
+    return !this.disposed && this.state.phase === 'idle'
+  }
+
+  async start(intent: CallLaunchIntent = {}): Promise<void> {
     if (this.disposed || this.state.phase !== 'idle') return
+    if (!this.canDial(intent)) {
+      this.patch({ error: '已有通话正在进行，请先在原入口结束通话。', errorKind: 'session', errorCode: 'CALL_BUSY' })
+      return
+    }
+    const stopPeerPromise = this.prepareDial(intent)
+    if (stopPeerPromise !== undefined) {
+      await stopPeerPromise
+      if (!this.canStillStartAfterAwait()) return
+      if (!this.canDial(intent)) {
+        this.patch({ error: '已有通话正在进行，请先在原入口结束通话。', errorKind: 'session', errorCode: 'CALL_BUSY' })
+        return
+      }
+    }
     if (this.stopFence.state !== 'clear') {
       this.patch({
         error: '上次语音启动或停止结果未确认，暂不能重拨。',
@@ -657,44 +614,47 @@ export class LiveClientSession {
       })
       return
     }
+    this.audioReconnectTimestamps = []
+    this.callIntent = intent
     const gen = ++this.startGen
     const abort = new AbortController()
     this.startAbort = abort
     this.starting = true
     this.dialStopMarkedUnknown = false
-    this.pttStandbyOnReady = false
-    this.bargeInStreak = 0
-    this.lastActiveOutputAt = 0
-    this.lastActiveOutputLevel = 0
-    this.firstInputLevelLogged = false
-    this.sessionProofReady = false
-    this.pendingPhase = undefined
-    this.deferredListening = false
+    this.statusFetchError = undefined
+    this.resetTurnState()
     this.patch({
       phase: 'connecting',
-      stage: 'dial.mic',
+      stage: intent.skydive ? 'dial.offer' : 'dial.mic',
       dialStartedAt: Date.now(),
       error: undefined,
+      errorKind: undefined,
       errorCode: undefined,
       microphoneBlocked: false,
       transcript: undefined,
       voice: loadVoice(),
     })
     try {
-      const context = new AudioContext({ latencyHint: 'interactive' })
-      const syncState = (): void => {
-        if (this.callAudio?.context !== context) return
-        this.patch({ mediaWarning: context.state === 'running' ? undefined : 'media.playbackBlocked' })
+      // Ordinary calls unlock playback on the user gesture. Skydive checks Omni before any audio access.
+      const context = intent.skydive ? undefined : this.openCallAudio()
+      let status: LiveStatus | undefined
+      if (intent.skydive) {
+        status = await fetchLiveStatus(abort.signal, true)
+        if (gen !== this.startGen) return
+        if (status.skydive !== true || status.provider?.kind !== 'aliyun') {
+          throw new LiveCallError('Skydive requires Bailian realtime voice.', 'signaling', undefined, 'SKYDIVE_REALTIME_REQUIRED')
+        }
+        this.patch({ provider: status.provider.kind })
+      } else {
+        await this.refreshStatus(gen, true)
+        if (gen !== this.startGen) return
+        const fetchError = this.getStatusFetchError()
+        if (fetchError !== undefined) {
+          throw new LiveCallError(fetchError.message, fetchError.kind, undefined, fetchError.code)
+        }
+        status = this.state.status
       }
-      this.callAudio = { context, syncState }
-      context.addEventListener('statechange', syncState)
-      this.retryPlayback()
-      // Settings can change between calls; always re-read the active provider
-      // before choosing the transport instead of trusting a stale mount-time status.
-      await this.refreshStatus(gen)
-      if (gen !== this.startGen) return
-      if (this.state.status?.ready !== true) {
-        const status = this.state.status
+      if (status?.ready !== true) {
         const providerKind = status?.provider?.kind ?? this.state.provider
         if (providerKind !== undefined && providerKind !== this.state.provider) {
           this.patch({ provider: providerKind })
@@ -710,18 +670,21 @@ export class LiveClientSession {
           status?.provider?.errorCode,
         )
       }
-      const aligned = this.state.status.voiceId ?? this.state.status.provider?.voiceId ?? this.state.status.defaultVoice
+      const aligned = status.voiceId ?? status.provider?.voiceId ?? status.defaultVoice
       if (aligned) {
-        this.patch({ voice: resolveLiveVoice(aligned, { fallback: this.state.status.defaultVoice }) })
+        this.patch({ voice: resolveLiveVoice(aligned, { fallback: status.defaultVoice }) })
       }
-      await this.startAliyun(gen, abort, context)
+      const allowWebRtc = intent.skydive === true && intent.shareScreen === true && status.webrtc === true && canUseAliyunWebRtc()
+      await this.startAliyun(gen, abort, context ?? this.openCallAudio(), allowWebRtc)
     } catch (error) {
       if (!this.isDialCurrent(gen)) return
       this.patch({ microphoneBlocked: error instanceof MicrophoneAccessError })
       await this.stop(
         error instanceof Error ? error.message : String(error),
         liveFailureKind(error),
-        error instanceof LiveCallError && isLiveClientErrorCode(error.code) ? error.code : this.state.status?.provider?.errorCode,
+        error instanceof LiveCallError && isLiveClientErrorCode(error.code)
+          ? error.code
+          : intent.skydive ? undefined : this.state.status?.provider?.errorCode,
       )
     } finally {
       if (this.startAbort === abort) this.startAbort = undefined
@@ -729,28 +692,114 @@ export class LiveClientSession {
     }
   }
 
-  /** 阿里云拨号：由 Host 创建实时会话并下发音频通道路径。 */
-  private async startAliyun(gen: number, abort: AbortController, context: AudioContext): Promise<void> {
-    this.patch({ stage: 'dial.offer' })
+  /** 阿里云拨号：Skydive 共享屏幕且工作空间支持时优先走 H.264/WebRTC 视频流，否则自动回落 WebSocket。 */
+  private async startAliyun(gen: number, abort: AbortController, context: AudioContext, allowWebRtc = false): Promise<void> {
+    if (allowWebRtc) {
+      const connected = await this.tryStartAliyunWebRtc(gen, abort, context)
+      if (connected || gen !== this.startGen || abort.signal.aborted) return
+    }
+    this.patch({ stage: 'dial.offer', transport: 'aliyun-websocket', videoTelemetry: undefined })
+    const preparedCapture = this.callIntent.skydive ? undefined : prepareAliyunCapture(context, abort.signal)
     const request = startLiveCall({
+      ...this.callIntent,
       sessionId: this.sessionId,
       voice: this.state.voice,
       signal: abort.signal,
     })
-    const call = await this.receiveCall(request, gen)
-    if (gen !== this.startGen) {
-      try { await this.closeLateCall(call.callToken) } catch { /* 停止门槛保留未确认状态。 */ }
-      return
+    let handedToDial = false
+    try {
+      const call = await this.receiveCall(request, gen)
+      if (gen !== this.startGen) {
+        try {
+          await this.closeLateCall(call.callToken)
+        } catch (error) {
+          console.debug('[avenlo-voice] closeLateCall retained by stopFence:', error)
+        }
+        return
+      }
+      this.callToken = call.callToken
+      if (this.callIntent.skydive && (call.skydive !== true || call.shareScreen !== (this.callIntent.shareScreen === true))) {
+        throw new LiveCallError('Host did not confirm Skydive realtime voice.', 'signaling', undefined, 'SKYDIVE_REALTIME_REQUIRED')
+      }
+      this.stopEvents = subscribeLiveEvents(call.callToken, (event) => {
+        if (gen === this.startGen) this.handleEvent(event)
+      })
+      const dialStart = this.state.dialStartedAt ?? Date.now()
+      const traceCall = shortTraceCallId(call.callId)
+      console.info(`[avenlo-voice] trace call=${traceCall} turn=0 mode=dial stage=dial_click ts=${dialStart} elapsedMs=0`)
+      this.patch({ stage: 'dial.mic', transport: call.transport })
+      handedToDial = true
+      await this.completeAliyunDial(gen, call, abort, context, preparedCapture)
+    } finally {
+      if (!handedToDial) preparedCapture?.dispose()
     }
-    this.callToken = call.callToken
-    this.stopEvents = subscribeLiveEvents(call.callToken, (event) => {
-      if (gen === this.startGen) this.handleEvent(event)
-    })
+  }
+
+  /**
+   * 尝试建立连续 H.264 / WebRTC 桌面视频 + 双向音频直连。
+   * 若用户取消屏幕共享或上游 SDP 协商不可用，自动清理并返回 `false` 回落 WebSocket。
+   */
+  private async tryStartAliyunWebRtc(gen: number, abort: AbortController, context: AudioContext): Promise<boolean> {
     const dialStart = this.state.dialStartedAt ?? Date.now()
-    const traceCall = call.callId.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 12) || 'unknown'
-    console.info(`[avenlo-voice] trace call=${traceCall} turn=0 mode=dial stage=dial_click ts=${dialStart} elapsedMs=0`)
-    this.patch({ stage: 'dial.mic' })
-    await this.completeAliyunDial(gen, call, abort, context)
+    const outcome = await dialAliyunWebRtcCall({
+      sessionId: this.sessionId,
+      intent: this.callIntent,
+      voice: this.state.voice,
+      abort,
+      context,
+      dialStart,
+      isCurrent: () => gen === this.startGen,
+      onStage: (stage) => { this.patch({ stage, transport: 'aliyun-webrtc', videoTelemetry: undefined }) },
+      receiveCall: request => this.receiveCall(request, gen),
+      closeLateCall: token => this.closeLateCall(token),
+      bindLiveCall: (call) => {
+        this.callToken = call.callToken
+        this.stopEvents = subscribeLiveEvents(call.callToken, (event) => {
+          if (gen === this.startGen) this.handleEvent(event)
+        })
+      },
+      cleanupBoundCall: async () => {
+        if (this.callToken === undefined) return
+        const failedToken = this.callToken
+        this.callToken = undefined
+        this.stopEvents?.()
+        this.stopEvents = undefined
+        await this.closeLateCall(failedToken).catch((closeErr: unknown) => {
+          console.debug('[avenlo-voice] failed webrtc call cleanup skipped:', closeErr)
+        })
+        if (this.unconfirmedToken === failedToken) this.unconfirmedToken = undefined
+      },
+      onInputLevel: (level) => { this.handleInputLevel(gen, dialStart, level) },
+      onOutputLevel: (level) => { this.updateOutputLevel(gen, level) },
+      onPlaybackIdle: () => { this.handlePlaybackIdle(gen) },
+      onVideoTelemetry: (telemetry) => {
+        if (gen === this.startGen && this.state.phase !== 'idle') this.patch({ videoTelemetry: telemetry })
+      },
+      onMicrophoneEnded: (reason) => {
+        if (gen === this.startGen && this.state.phase !== 'idle') void this.stop(reason, 'media')
+      },
+      onMicrophoneMuted: (micMuted) => {
+        if (gen !== this.startGen || this.state.phase === 'idle') return
+        if (micMuted) {
+          this.patch({ mediaWarning: 'media.microphoneMuted' })
+        } else if (this.state.mediaWarning === 'media.microphoneMuted') {
+          this.patch({ mediaWarning: context.state === 'running' ? undefined : 'media.playbackBlocked' })
+        }
+      },
+      onScreenShareEnded: (reason) => {
+        if (gen === this.startGen && this.state.phase !== 'idle') void this.stop(reason, 'media')
+      },
+      onClose: (reason) => {
+        if (gen === this.startGen && this.state.phase !== 'idle') void this.stop(reason, 'media')
+      },
+    })
+    if (outcome.status === 'fallback') return false
+    if (outcome.status === 'stale') return true
+    this.peer = outcome.peer
+    outcome.peer.setMuted(true)
+    this.patch({ capture: outcome.peer.captureLabel, transport: 'aliyun-webrtc', stage: 'dial.ear' })
+    await this.finalizeDialReady(gen, outcome.peer, outcome.call, outcome.dialStart, 'WebRTC live session')
+    return true
   }
 
   /** 建立阿里云 WebSocket 音频对端，并等待 SSE ready 证明后宣布就绪。 */
@@ -759,6 +808,7 @@ export class LiveClientSession {
     call: LiveCallResponse,
     abort: AbortController,
     context: AudioContext,
+    preparedCapture?: PreparedCapture,
   ): Promise<void> {
     const dialStart = this.state.dialStartedAt ?? Date.now()
     const handlePeerClose = (
@@ -772,40 +822,9 @@ export class LiveClientSession {
       }
       void this.stop(reason, 'media')
     }
-    const handleMicEnded = (reason: string): void => {
-      if (gen !== this.startGen || this.state.phase === 'idle') return
-      void this.stop(reason, 'media')
-    }
-    const handleMicMuted = (micMuted: boolean): void => {
-      if (gen !== this.startGen || this.state.phase === 'idle') return
-      if (micMuted) {
-        this.patch({ mediaWarning: 'media.microphoneMuted' })
-        return
-      }
-      if (this.state.mediaWarning === 'media.microphoneMuted') {
-        this.patch({ mediaWarning: context.state === 'running' ? undefined : 'media.playbackBlocked' })
-      }
-    }
-    const peer = await createAliyunPeer({
-      context,
-      callToken: call.callToken,
-      callId: call.callId,
-      audioPath: call.audioPath,
-      startMuted: true,
-      signal: abort.signal,
-      onInputLevel: (level) => {
-        this.handleInputLevel(gen, dialStart, level)
-      },
-      onOutputLevel: (level) => {
-        this.updateOutputLevel(gen, level)
-      },
-      onPlaybackIdle: (responseId) => {
-        this.handlePlaybackIdle(gen, responseId)
-      },
-      onMicrophoneEnded: handleMicEnded,
-      onMicrophoneMuted: handleMicMuted,
-      onClose: handlePeerClose,
-    })
+    const peer = await createAliyunPeer(
+      this.peerOptionsFor(gen, call, abort, context, dialStart, true, handlePeerClose, preparedCapture),
+    )
     if (gen !== this.startGen) {
       peer.close()
       return
@@ -817,18 +836,29 @@ export class LiveClientSession {
     this.patch({ stage: 'dial.media' })
     this.trace('aliyun-audio')
     this.patch({ stage: 'dial.ear' })
-    await this.waitForSessionProof(20_000, 'Live session')
+    await this.finalizeDialReady(gen, peer, call, dialStart, 'Live session')
+  }
+
+  /** 等待 Host `session.updated` 证明、解除拨号静音并切换至监听或 PTT 待机态。 */
+  private async finalizeDialReady(
+    gen: number,
+    peer: { isMicrophoneUsable(): boolean; setMuted(muted: boolean): void },
+    call: LiveCallResponse,
+    dialStart: number,
+    label: string,
+  ): Promise<void> {
+    await this.waitForSessionProof(20_000, label)
     if (gen !== this.startGen || !this.hasPeer()) return
     console.info(`[avenlo-voice] +${Date.now() - dialStart}ms session proof`)
     if (!peer.isMicrophoneUsable()) {
-      throw new Error('Microphone capture ended before the live session became ready.')
+      throw new Error(`Microphone capture ended before the ${label.toLowerCase()} became ready.`)
     }
     const enterStandby = this.pttStandbyOnReady && !this.pttHolding
     this.pttStandbyOnReady = false
     const finalMuted = this.state.muted || enterStandby
     peer.setMuted(finalMuted)
     console.info(`[avenlo-voice] +${Date.now() - dialStart}ms microphone ${finalMuted ? 'muted' : 'live'}`)
-    const traceCall = call.callId.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 12) || 'unknown'
+    const traceCall = shortTraceCallId(call.callId)
     const readyAt = Date.now()
     console.info(
       `[avenlo-voice] trace call=${traceCall} turn=0 mode=dial stage=dial_ready ts=${readyAt} elapsedMs=${readyAt - dialStart}`,
@@ -914,7 +944,18 @@ export class LiveClientSession {
     lastReason: string,
     attempt: number,
   ): void {
-    if (attempt === 1 && this.audioReconnecting) return
+    if (attempt === 1) {
+      if (this.audioReconnecting) return
+      const now = Date.now()
+      this.audioReconnectTimestamps = this.audioReconnectTimestamps.filter(ts => now - ts < AUDIO_RECONNECT_FLAP_WINDOW_MS)
+      if (this.audioReconnectTimestamps.length >= AUDIO_RECONNECT_MAX_CYCLES_PER_WINDOW) {
+        this.audioReconnecting = false
+        this.clearAudioReconnectTimer()
+        void this.stop(lastReason, 'media')
+        return
+      }
+      this.audioReconnectTimestamps.push(now)
+    }
     if (attempt > AUDIO_RECONNECT_DELAYS_MS.length) {
       this.audioReconnecting = false
       this.clearAudioReconnectTimer()
@@ -950,29 +991,9 @@ export class LiveClientSession {
       } else {
         currentPeer?.close()
         const dialStart = this.state.connectedAt ?? this.state.dialStartedAt ?? Date.now()
-        const nextPeer = await createAliyunPeer({
-          context,
-          callToken: call.callToken,
-          callId: call.callId,
-          audioPath: call.audioPath,
-          startMuted: this.starting || this.state.muted,
-          signal: abort.signal,
-          onInputLevel: (level) => { this.handleInputLevel(gen, dialStart, level) },
-          onOutputLevel: (level) => { this.updateOutputLevel(gen, level) },
-          onPlaybackIdle: (responseId) => { this.handlePlaybackIdle(gen, responseId) },
-          onMicrophoneEnded: (reason) => {
-            if (gen === this.startGen && this.state.phase !== 'idle') void this.stop(reason, 'media')
-          },
-          onMicrophoneMuted: (micMuted) => {
-            if (gen !== this.startGen || this.state.phase === 'idle') return
-            if (micMuted) {
-              this.patch({ mediaWarning: 'media.microphoneMuted' })
-            } else if (this.state.mediaWarning === 'media.microphoneMuted') {
-              this.patch({ mediaWarning: context.state === 'running' ? undefined : 'media.playbackBlocked' })
-            }
-          },
-          onClose,
-        })
+        const nextPeer = await createAliyunPeer(
+          this.peerOptionsFor(gen, call, abort, context, dialStart, this.starting || this.state.muted, onClose),
+        )
         if (!this.canReconnectActiveAudio(gen, call.callToken)) {
           nextPeer.close()
           this.audioReconnecting = false
@@ -986,7 +1007,7 @@ export class LiveClientSession {
         return
       }
       this.audioReconnecting = false
-      const traceCall = call.callId.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 12) || 'unknown'
+      const traceCall = shortTraceCallId(call.callId)
       console.info(
         `[avenlo-voice] trace call=${traceCall} mode=client stage=audio_ws_reconnected attempt=${attempt} ts=${Date.now()}`,
       )
@@ -1048,12 +1069,13 @@ export class LiveClientSession {
   }
 
   private initiateStop(error?: string, kind?: LiveFailureKind, code?: LiveClientErrorCode): Promise<void> {
-    const token = this.callToken ?? this.unconfirmedToken
+    const activeToken = this.callToken
+    const token = activeToken ?? this.unconfirmedToken
     const pendingCall = this.pendingCall
     const skipTrack = this.dialStopMarkedUnknown && code === 'CALL_STOP_UNCONFIRMED'
     this.dialStopMarkedUnknown = false
     this.callToken = undefined
-    if (this.stopAction === undefined || this.stopFence.state === 'clear') {
+    if (activeToken !== undefined || this.stopAction === undefined || this.stopFence.state === 'clear') {
       if (token !== undefined) this.stopAction = this.tokenStop(token)
       else if (pendingCall !== undefined) {
         const action = async (): Promise<void> => {
@@ -1087,22 +1109,10 @@ export class LiveClientSession {
       : this.stopFence.track(this, this.stopAction)
     this.startGen += 1
     this.starting = false
-    this.pttHolding = false
-    this.pttStandby = false
-    this.pttStandbyOnReady = false
-    this.bargeInStreak = 0
-    this.lastActiveOutputAt = 0
-    this.lastActiveOutputLevel = 0
-    this.firstInputLevelLogged = false
-    this.clearPttTimers()
-    this.audioReconnecting = false
-    this.clearAudioReconnectTimer()
+    this.resetTurnState()
     this.startAbort?.abort()
     this.startAbort = undefined
     this.rejectSessionProof(new Error('Live voice start was cancelled'))
-    this.sessionProofReady = false
-    this.pendingPhase = undefined
-    this.deferredListening = false
     this.stopEvents?.()
     this.stopEvents = undefined
     this.peer?.clearPlayback?.()
@@ -1113,9 +1123,7 @@ export class LiveClientSession {
     this.callAudio = undefined
     if (audio !== undefined) {
       audio.context.removeEventListener('statechange', audio.syncState)
-      if (audio.context.state !== 'closed') {
-        void audio.context.close().catch(() => { console.warn('[avenlo-voice] call audio context close failed') })
-      }
+      closeAudioContext(audio.context, 'call audio context close failed')
     }
     this.patch({
       phase: 'idle',
@@ -1126,6 +1134,8 @@ export class LiveClientSession {
       silent: undefined,
       inputLevel: 0,
       outputLevel: 0,
+      transport: undefined,
+      videoTelemetry: undefined,
       capture: undefined,
       mediaWarning: undefined,
       replyTextOnly: undefined,
@@ -1162,110 +1172,115 @@ export class LiveClientSession {
     }
   }
 
-  /** 结束本地音画；关闭失败由拥有者门槛保留，不改变旧调用方的返回语义。 */
+  /** 结束本地音画；关闭失败由拥有者门槛保留。 */
   async stop(error?: string, kind?: LiveFailureKind, code?: LiveClientErrorCode): Promise<void> {
     const awaitingDial = this.callToken === undefined && this.unconfirmedToken === undefined && this.pendingCall !== undefined
     const stopping = this.initiateStop(error, kind, code)
     if (awaitingDial) {
-      void stopping.catch(() => { console.warn('[avenlo-voice] pending call stop remains unconfirmed') })
+      void stopping.catch((stopErr: unknown) => { console.warn('[avenlo-voice] pending call stop remains unconfirmed:', stopErr) })
       return
     }
-    try { await stopping } catch { /* 未确认状态由 stopFence 保存并阻止后续启动。 */ }
+    try {
+      await stopping
+    } catch (stopErr) {
+      console.debug('[avenlo-voice] stop retained by stopFence:', stopErr)
+    }
+  }
+
+  private handlePhaseEvent(phase: LivePhase): void {
+    if (this.starting) {
+      this.pendingPhase = phase
+      return
+    }
+    if (this.state.muted) {
+      if (this.pttStandby && (phase === 'working' || phase === 'speaking')) {
+        this.deferredListening = false
+        this.patch({
+          phase,
+          ...(phase === 'working' ? { outputLevel: 0 } : {}),
+          stage: undefined,
+          dialStartedAt: undefined,
+        })
+        return
+      }
+      if (this.pttStandby && phase === 'listening') {
+        if (this.state.phase === 'speaking' && this.peer?.isPlayingOutput?.() === true) {
+          this.deferredListening = true
+          return
+        }
+        this.deferredListening = false
+        this.patch({ phase: 'muted', outputLevel: 0 })
+        return
+      }
+      // Keep the real phase so unmuting does not resurrect a finished task.
+      this.deferredListening = false
+      this.phaseBeforeMute = phase
+      return
+    }
+    if (phase === 'listening' && this.state.phase === 'speaking' && this.peer?.isPlayingOutput?.() === true) {
+      this.deferredListening = true
+      return
+    }
+    this.deferredListening = false
+    this.patch({
+      phase,
+      ...(phase === 'listening' || phase === 'working' ? { outputLevel: 0 } : {}),
+      ...(phase === 'listening' || phase === 'speaking' || phase === 'working' || phase === 'error'
+        ? { stage: undefined, dialStartedAt: undefined }
+        : {}),
+    })
   }
 
   private handleEvent(event: LiveUiEvent): void {
-    if (event.type === 'ready') {
-      const dialStart = this.state.dialStartedAt ?? Date.now()
-      console.info(`[avenlo-voice] +${Date.now() - dialStart}ms ready event`)
-      this.markSessionProofReady()
-      return
-    }
-    if (event.type === 'silent') {
-      this.patch({ silent: event.silent })
-      return
-    }
-    if (event.type === 'phase') {
-      if (this.starting) {
-        this.pendingPhase = event.phase
+    switch (event.type) {
+      case 'ready': {
+        const dialStart = this.state.dialStartedAt ?? Date.now()
+        console.info(`[avenlo-voice] +${Date.now() - dialStart}ms ready event`)
+        this.markSessionProofReady()
         return
       }
-      if (this.state.muted) {
-        if (this.pttStandby && (event.phase === 'working' || event.phase === 'speaking')) {
-          this.deferredListening = false
-          this.patch({
-            phase: event.phase,
-            ...(event.phase === 'working' ? { outputLevel: 0 } : {}),
-            stage: undefined,
-            dialStartedAt: undefined,
-          })
-          return
-        }
-        if (this.pttStandby && event.phase === 'listening') {
-          if (this.state.phase === 'speaking' && this.peer?.isPlayingOutput?.() === true) {
-            this.deferredListening = true
-            return
-          }
-          this.deferredListening = false
-          this.patch({ phase: 'muted', outputLevel: 0 })
-          return
-        }
-        // Keep the real phase so unmuting does not resurrect a finished task.
-        this.deferredListening = false
-        this.phaseBeforeMute = event.phase
+      case 'silent':
+        this.patch({ silent: event.silent })
         return
-      }
-      if (event.phase === 'listening' && this.state.phase === 'speaking' && this.peer?.isPlayingOutput?.() === true) {
-        this.deferredListening = true
+      case 'phase':
+        this.handlePhaseEvent(event.phase)
         return
-      }
-      this.deferredListening = false
-      const phase = event.phase
-      this.patch({
-        phase,
-        ...(phase === 'listening' || phase === 'working' ? { outputLevel: 0 } : {}),
-        ...event.phase === 'listening' || event.phase === 'speaking' || event.phase === 'working' || event.phase === 'error'
-          ? { stage: undefined, dialStartedAt: undefined }
-          : {},
-      })
-      return
+      case 'transcript':
+        this.patch({
+          transcript: event.transcript
+            ? { role: event.transcript.role, text: event.transcript.text, final: event.transcript.final }
+            : undefined,
+          ...(event.transcript?.role === 'user' && event.transcript.final ? { replyTextOnly: undefined } : {}),
+          ...(this.starting ? {} : { stage: undefined }),
+        })
+        return
+      case 'reply-text-only':
+        this.patch({ replyTextOnly: true })
+        return
+      case 'task-receipt':
+        this.patch({ receipts: mergeLiveTaskReceipt(this.state.receipts, event.receipt) })
+        return
+      case 'usage':
+        this.patch({ usageSource: event.source, usageMetrics: event.metrics })
+        return
+      case 'error':
+        void this.stop(event.message, event.kind, event.code)
+        return
+      default:
+        void this.stop()
     }
-    if (event.type === 'transcript') {
-      this.patch({
-        transcript: event.transcript
-          ? { role: event.transcript.role, text: event.transcript.text, final: event.transcript.final }
-          : undefined,
-        ...(event.transcript?.role === 'user' && event.transcript.final ? { replyTextOnly: undefined } : {}),
-        ...this.starting ? {} : { stage: undefined },
-      })
-      return
-    }
-    if (event.type === 'reply-text-only') {
-      this.patch({ replyTextOnly: true })
-      return
-    }
-    if (event.type === 'task-receipt') {
-      this.patch({ receipts: mergeLiveTaskReceipt(this.state.receipts, event.receipt) })
-      return
-    }
-    if (event.type === 'usage') {
-      this.patch({ usageSource: event.source, usageMetrics: event.metrics })
-      return
-    }
-    if (event.type === 'error') {
-      void this.stop(event.message, event.kind, event.code)
-      return
-    }
-    void this.stop()
   }
 
   private isDialCurrent(gen: number): boolean { return gen === this.startGen && this.state.phase !== 'idle' }
+
+  private getStatusFetchError() { return this.statusFetchError }
 
   private hasPeer(): boolean { return this.peer !== undefined }
 
   private waitForSessionProof(ms: number, subject = 'Live voice session'): Promise<void> {
     if (this.sessionProofReady) return Promise.resolve()
     return new Promise((resolve, reject) => {
-      const timer = window.setTimeout(() => {
+      const timer = globalThis.setTimeout(() => {
         this.sessionProofWaiter = undefined
         reject(new Error(`${subject} did not become ready within 20 seconds.`))
       }, ms)
@@ -1278,7 +1293,7 @@ export class LiveClientSession {
     this.sessionProofReady = true
     const waiter = this.sessionProofWaiter
     if (!waiter) return
-    window.clearTimeout(waiter.timer)
+    globalThis.clearTimeout(waiter.timer)
     this.sessionProofWaiter = undefined
     waiter.resolve()
   }
@@ -1286,7 +1301,7 @@ export class LiveClientSession {
   private rejectSessionProof(error: Error): void {
     const waiter = this.sessionProofWaiter
     if (!waiter) return
-    window.clearTimeout(waiter.timer)
+    globalThis.clearTimeout(waiter.timer)
     this.sessionProofWaiter = undefined
     waiter.reject(error)
   }
@@ -1300,42 +1315,5 @@ export class LiveClientSession {
   private patch(patch: Partial<LiveClientState>): void {
     this.state = { ...this.state, ...patch }
     for (const listener of this.listeners) listener(this.state)
-  }
-}
-
-function liveFailureKind(error: unknown): LiveFailureKind {
-  if (typeof error !== 'object' || error === null || !('kind' in error)) return 'unknown'
-  const kind = error.kind
-  return typeof kind === 'string' && isLiveFailureKind(kind) ? kind : 'unknown'
-}
-
-function loadVoice(): LiveVoice {
-  try {
-    const current = window.localStorage.getItem(VOICE_KEY)
-    if (current !== null && current.trim().length > 0) {
-      return resolveLiveVoice(current)
-    }
-    const legacy = window.localStorage.getItem(LEGACY_VOICE_KEY)
-    if (legacy !== null) {
-      const migrated = resolveLiveVoice(legacy)
-      try {
-        window.localStorage.setItem(VOICE_KEY, migrated)
-        window.localStorage.removeItem(LEGACY_VOICE_KEY)
-      } catch {
-        // Ignore storage write refusal; return the migrated value anyway.
-      }
-      return migrated
-    }
-    return DEFAULT_LIVE_VOICE
-  } catch {
-    return DEFAULT_LIVE_VOICE
-  }
-}
-
-function saveVoice(voice: LiveVoice): void {
-  try {
-    window.localStorage.setItem(VOICE_KEY, voice)
-  } catch {
-    // Private mode can refuse localStorage.
   }
 }

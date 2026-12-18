@@ -1205,4 +1205,41 @@ describe('voice goal prompt admission', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('strips <spoken> tags from LiveTranscript and preserves reply/TTS when user.speech.started fires silently during tool execution', async () => {
+    const f = await fixture()
+    try {
+      f.providerEvents.onFinalTranscript!('u-tool-1', '帮我查一下状态')
+      f.claim(0, 1)
+      f.ctx.emit('session/event', f.session, {
+        type: 'assistant/message',
+        seq: SessionSeq(1),
+        time: 1,
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [],
+          message: createAssistantMessage({
+            content: [{ type: 'tool-call', id: ToolCallId('tc-silent-barge'), name: 'lookup', arguments: '{}' }],
+            source: { provider: 'fake', model: 'fake' },
+          }),
+        },
+      })
+      // Background noise / speech_started while tool runs (before any TTS starts) MUST NOT drop the turn's answer!
+      f.providerEvents.onEvent({ type: 'user.speech.started', itemId: 'noise-mid-tool' })
+      f.reply(1, '<spoken>已经查完了，一切正常。</spoken>\n\n详细日志如下。', 2)
+      f.end(1)
+      await settle()
+      expect(f.speak).toHaveBeenCalledTimes(1)
+      expect(f.speak.mock.calls[0]?.[0]).toBe('已经查完了，一切正常。')
+      const assistantTranscript = f.ui.find(
+        event => event.type === 'transcript' && event.transcript?.role === 'assistant',
+      )
+      expect(assistantTranscript?.type === 'transcript' ? assistantTranscript.transcript?.text : '').not.toContain('<spoken>')
+      expect(assistantTranscript?.type === 'transcript' ? assistantTranscript.transcript?.text : '').toContain('已经查完了，一切正常。')
+    } finally {
+      await f.call.close()
+    }
+  })
 })

@@ -1,8 +1,27 @@
 import { randomUUID } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import {
+  buildAmbientContextFingerprint,
+  buildLiveAmbientContext,
+  dispatchReplannedAmbientQueue,
+  drainOwnedAmbientCandidates,
+  enqueueDeferredAmbient,
+  isDeepFlowPulse,
+  parseQueuedBubbleMetadata,
+  type AmbientAttentionGate,
+  type AmbientCandidate,
+  type AmbientCandidateInput,
+  type AmbientEmitOptions,
+  type AmbientLiveContext,
+  type AmbientPresentationMode,
+  type AmbientPulseContextSlice,
+  type ProactiveFeedbackOutcome,
+  type ReplannedAmbientQueueResult,
+} from './ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from './desktop.ts'
 import type { CompanionVoiceTier } from './proactive-prompts.ts'
+import { buildQuickChatBubbleActions, localDayKey, lruSet, pickDefined } from './shared.ts'
 
 const DEFAULT_GLOBAL_MIN_GAP_MS = 20 * 60_000
 const DEFAULT_MAX_DAILY_NOTICES = 4
@@ -18,11 +37,6 @@ export const HUNGER_THRESHOLD = 0.56
 export const THIRST_THRESHOLD = 0.55
 /** Sleepiness threshold `[0..1]` triggering a proactive sleep nudge (`0.72`). */
 export const SLEEPINESS_THRESHOLD = 0.72
-
-function localDayKey(epochMs: number): string {
-  const date = new Date(epochMs)
-  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
-}
 
 /** Options configuring the unified global proactive cooldown budget. */
 export interface ProactiveNoticeBudgetOptions {
@@ -120,48 +134,15 @@ export interface InnerStateSnapshot {
   readonly userSleeping?: boolean
 }
 
-/** User response outcome recorded against proactive ambient notices for cooldown self-calibration. */
-export type ProactiveFeedbackOutcome = 'replied' | 'dismissed' | 'ignored' | 'silenced_after'
-
-/** Minimal ambient-channel contract of host `avenloAttentionGate` service. */
-export interface AmbientAttentionGate {
-  canEmitAmbient(
-    category: string,
-    nowMs?: number,
-    options?: {
-      readonly silent?: boolean
-      readonly panicSilent?: boolean
-      readonly hasActiveCall?: boolean
-      readonly proactivity?: number | undefined
-      readonly minProactivity?: number
-      readonly minGapMs?: number
-      readonly maxDailyNotices?: number
-      readonly categoryCooldownMs?: number
-      readonly bypassCategoryCooldown?: boolean
-    },
-  ): boolean
-  recordAmbientEmitted(category: string, nowMs?: number): void
-  recordAmbientFeedback?(category: string, outcome: ProactiveFeedbackOutcome, nowMs?: number): unknown
-  supersedeAmbientIgnored?(
-    category: string,
-    outcome: Exclude<ProactiveFeedbackOutcome, 'ignored'>,
-    nowMs?: number,
-  ): unknown
-  hydrateAmbientCalibration?(entries: readonly {
-    readonly category: string
-    readonly cooldownMultiplier: number
-    readonly consecutiveNegative: number
-    readonly positiveStreak: number
-    readonly replied: number
-    readonly dismissed: number
-    readonly ignored: number
-    readonly silencedAfter: number
-    readonly lastFeedbackAt?: number
-  }[]): void
-  getAmbientCalibration?(category: string): {
-    readonly cooldownMultiplier: number
-    readonly consecutiveNegative: number
-  } | undefined
+export type {
+  AmbientAttentionGate,
+  AmbientCandidate,
+  AmbientCandidateInput,
+  AmbientEmitOptions,
+  AmbientLiveContext,
+  AmbientPresentationMode,
+  ProactiveFeedbackOutcome,
+  ReplannedAmbientQueueResult,
 }
 
 /** Options configuring the proactive inner-state & diary-share bubble scheduler. */
@@ -196,6 +177,8 @@ export interface InnerStateNoticeSchedulerOptions {
   hasActiveCall?: () => boolean
   /** Reader returning current simulated companion vitals and resting phase. */
   readCompanionState: () => InnerStateSnapshot | undefined
+  /** Optional reader returning the latest L0 `DesktopPulseSnapshot` for boundary replanning. */
+  readDesktopPulse?: () => AmbientPulseContextSlice | undefined
   /** Bubble-only silent notice publisher (zero unsolicited TTS). */
   pushNotice: (
     sessionId: SessionId | null,
@@ -247,20 +230,51 @@ const INNER_STATE_NOTICE_LINES: Readonly<Record<
   },
 }
 
-function buildQuickChatActions(
-  draft: string,
-  sessionId?: SessionId | null,
-  directAction?: { readonly id: 'feed' | 'drink' | 'sleep'; readonly label: string },
-): readonly PetBubbleAction[] {
-  const thirdAction: PetBubbleAction = directAction === undefined
-    ? { id: 'start-call', label: '连续通话', ...(sessionId ? { sessionId } : {}) }
-    : { id: directAction.id, label: directAction.label, ...(sessionId ? { sessionId } : {}) }
-  return [
-    { id: 'voice-reply', label: '语音回复', primary: true, ...(sessionId ? { sessionId } : {}), draft },
-    { id: 'quick-chat', label: '打字回', ...(sessionId ? { sessionId } : {}), draft },
-    thirdAction,
-  ]
+type VitalCategory = 'sleepiness' | 'thirst' | 'hunger'
+
+interface VitalNoticeSpec {
+  readonly key: VitalCategory
+  readonly prefix: string
+  readonly threshold: number
+  readonly quickDraft: string
+  readonly directAction: { readonly id: 'feed' | 'drink' | 'sleep'; readonly label: string }
+  readonly dismissLabel: string
+  readonly dismissId: 'dismiss' | 'snooze'
+  readonly actionHint: 'sleepy' | 'thirsty' | 'hungry'
 }
+
+const VITAL_NOTICE_SPECS: readonly VitalNoticeSpec[] = [
+  {
+    key: 'sleepiness',
+    prefix: 'inner-sleep',
+    threshold: SLEEPINESS_THRESHOLD,
+    quickDraft: '困了就乖乖去睡会儿吧，晚点叫你～',
+    directAction: { id: 'sleep', label: '去睡觉' },
+    dismissLabel: '再陪会儿',
+    dismissId: 'dismiss',
+    actionHint: 'sleepy',
+  },
+  {
+    key: 'thirst',
+    prefix: 'inner-thirst',
+    threshold: THIRST_THRESHOLD,
+    quickDraft: '来，快喝口冰饮润润嗓子～',
+    directAction: { id: 'drink', label: '喂喝水' },
+    dismissLabel: '晚点',
+    dismissId: 'dismiss',
+    actionHint: 'thirsty',
+  },
+  {
+    key: 'hunger',
+    prefix: 'inner-hunger',
+    threshold: HUNGER_THRESHOLD,
+    quickDraft: '肚子饿啦？来吃口好吃的补补能量～',
+    directAction: { id: 'feed', label: '喂一口' },
+    dismissLabel: '晚点',
+    dismissId: 'snooze',
+    actionHint: 'hungry',
+  },
+]
 
 /**
  * Schedules zero-token desktop pet notices for companion diary shares and inner vitals (hunger, thirst, sleepiness)
@@ -282,6 +296,7 @@ export class InnerStateNoticeScheduler {
   private readonly proactivity: () => number | undefined
   private readonly hasActiveCall: () => boolean
   private readonly readCompanionState: () => InnerStateSnapshot | undefined
+  private readonly readDesktopPulse: () => AmbientPulseContextSlice | undefined
   private readonly pushNotice: InnerStateNoticeSchedulerOptions['pushNotice']
   private readonly clearNotices: () => void
 
@@ -291,6 +306,7 @@ export class InnerStateNoticeScheduler {
   private lastThirstAt = Number.NEGATIVE_INFINITY
   private lastSleepinessAt = Number.NEGATIVE_INFINITY
   private pendingDiary: { sessionId: SessionId; createdAt: number } | undefined
+  private readonly recentlyReplannedKeys = new Map<string, number>()
   private pollTimer: ReturnType<typeof setInterval> | undefined
   private settleTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -309,6 +325,7 @@ export class InnerStateNoticeScheduler {
     this.proactivity = options.proactivity
     this.hasActiveCall = options.hasActiveCall ?? (() => false)
     this.readCompanionState = options.readCompanionState
+    this.readDesktopPulse = options.readDesktopPulse ?? (() => undefined)
     this.pushNotice = options.pushNotice
     this.clearNotices = options.clearNotices
 
@@ -330,17 +347,6 @@ export class InnerStateNoticeScheduler {
   private resolveAttentionGate(): AmbientAttentionGate | undefined {
     if (this.attentionGate === undefined) return undefined
     return typeof this.attentionGate === 'function' ? this.attentionGate() : this.attentionGate
-  }
-
-  private canSurfaceBase(): { readonly allowed: boolean; readonly proactivity?: number } {
-    if (this.disposed) return { allowed: false }
-    if (this.panicSilent || this.isPanicSilent()) return { allowed: false }
-    if (this.isSilent()) return { allowed: false }
-    const level = this.proactivity()
-    if (level === undefined || level < DEFAULT_MIN_PROACTIVITY) return { allowed: false }
-    if (this.hasActiveCall()) return { allowed: false }
-    if (!this.allRootsIdle()) return { allowed: false }
-    return { allowed: true, proactivity: level }
   }
 
   private canEmitCategory(
@@ -378,6 +384,10 @@ export class InnerStateNoticeScheduler {
     this.budget.recordEmit(nowMs)
   }
 
+  private hasPendingDiary(): boolean {
+    return this.pendingDiary !== undefined
+  }
+
   /**
    * Handle `'avenlo/companion-life-generated'` events. Queues diary share and surfaces once roots are idle.
    * @param info - Generated life artifact descriptor (`sessionId` and `kind`).
@@ -388,24 +398,40 @@ export class InnerStateNoticeScheduler {
     const trimmed = info.sessionId.trim()
     if (!trimmed) return false
     if (this.panicSilent || this.isPanicSilent() || this.isSilent()) return false
-    this.pendingDiary = {
-      sessionId: brandString<SessionId>(trimmed),
-      createdAt: this.now(),
+    const sessionId = brandString<SessionId>(trimmed)
+    const nowMs = this.now()
+    this.pendingDiary = { sessionId, createdAt: nowMs }
+    const emitted = this.evaluateNow()
+    if (!emitted && this.hasPendingDiary()) {
+      const level = this.proactivity()
+      if (level !== undefined && level >= DEFAULT_MIN_PROACTIVITY && !this.hasActiveCall()) {
+        this.enqueueDeferredCategory('diary', sessionId, INNER_STATE_NOTICE_LINES.diary[this.voiceTier()],
+          this.diaryActions(sessionId), 'celebrate', DIARY_QUEUE_TTL_MS, nowMs)
+      }
     }
-    return this.evaluateNow()
+    return emitted
   }
 
-  /**
-   * Schedule a brief post-turn check after a root Session finishes so queued diary shares surface cleanly.
-   */
+  /** Schedule a brief post-turn check after a root Session finishes so queued diary/inner-state notices flush cleanly. */
   onRootTurnSettled(): void {
-    if (this.disposed || this.pendingDiary === undefined) return
+    const gate = this.resolveAttentionGate()
+    if (this.disposed || (this.pendingDiary === undefined && gate?.replanAmbient === undefined)) return
     this.cancelSettleTimer()
     this.settleTimer = setTimeout(() => {
       this.settleTimer = undefined
-      this.evaluateNow()
+      if (!this.replanQueued(true, this.now())) {
+        this.evaluateNow()
+      }
     }, this.settleDelayMs)
     this.settleTimer.unref()
+  }
+
+  private resetOnSilence(): void {
+    this.pendingDiary = undefined
+    this.recentlyReplannedKeys.clear()
+    drainOwnedAmbientCandidates(this.resolveAttentionGate(), 'inner-state', this.now())
+    this.cancelSettleTimer()
+    this.clearNotices()
   }
 
   /**
@@ -414,10 +440,7 @@ export class InnerStateNoticeScheduler {
    */
   onPanicSilent(silent: boolean): void {
     this.panicSilent = silent
-    if (!silent) return
-    this.pendingDiary = undefined
-    this.cancelSettleTimer()
-    this.clearNotices()
+    if (silent) this.resetOnSilence()
   }
 
   /**
@@ -429,9 +452,112 @@ export class InnerStateNoticeScheduler {
       this.panicSilent = false
       return
     }
-    this.pendingDiary = undefined
-    this.cancelSettleTimer()
-    this.clearNotices()
+    this.resetOnSilence()
+  }
+
+  private diaryActions(targetSession: SessionId): readonly PetBubbleAction[] {
+    return this.quickChatActions
+      ? buildQuickChatBubbleActions('快给我看看你刚写的小日记～', targetSession)
+      : [{ id: 'open-session', label: '去看看', primary: true, sessionId: targetSession }, { id: 'dismiss', label: '晚点看' }]
+  }
+
+  private enqueueDeferredCategory(
+    category: 'diary' | VitalCategory,
+    targetSession: SessionId | null,
+    text: string,
+    actions: readonly PetBubbleAction[],
+    actionHint: 'celebrate' | 'sleepy' | 'thirsty' | 'hungry',
+    ttlMs: number,
+    nowMs: number,
+  ): void {
+    const gate = this.resolveAttentionGate()
+    if (gate?.enqueueAmbient === undefined) return
+    const pulse = this.readDesktopPulse()
+    const inFlow = !this.allRootsIdle() || isDeepFlowPulse(pulse)
+    const contextFingerprint = buildAmbientContextFingerprint(pulse, targetSession)
+    enqueueDeferredAmbient(gate, {
+      category,
+      dedupeKey: `inner-state:${category}:${targetSession ?? 'global'}`,
+      sessionId: targetSession,
+      text,
+      ttlMs,
+      createdAt: nowMs,
+      requireWorkflowBoundary: true,
+      presentationMode: inFlow ? 'peripheral-glow' : 'bubble',
+      ...pickDefined({ contextFingerprint }),
+      payload: { source: 'inner-state', kind: category, actions, actionHint, ttlMs: this.noticeTtlMs },
+    })
+  }
+
+  private replanQueued(atWorkflowBoundary: boolean, nowMs: number): boolean {
+    if (this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) return false
+    const level = this.proactivity()
+    if (level === undefined || level < DEFAULT_MIN_PROACTIVITY || !this.allRootsIdle()) return false
+    const gate = this.resolveAttentionGate()
+    if (gate?.replanAmbient === undefined) return false
+    const pulse = this.readDesktopPulse()
+    const outcome = dispatchReplannedAmbientQueue({
+      gate,
+      liveContext: buildLiveAmbientContext({
+        pulse,
+        sessionId: this.pendingDiary?.sessionId ?? this.readCompanionState()?.sessionId,
+        allRootsIdle: this.allRootsIdle(),
+        atWorkflowBoundary,
+        nowMs,
+      }),
+      nowMs,
+      recentlyDispatchedKeys: this.recentlyReplannedKeys,
+      acceptCandidate: item => parseQueuedBubbleMetadata(item).source === 'inner-state',
+      shouldDropBlocked: () => this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall(),
+      canEmitCandidate: (candidate, emitOpts) => gate.canEmitAmbient(candidate.category, nowMs, {
+        silent: this.isSilent(),
+        panicSilent: this.panicSilent || this.isPanicSilent(),
+        hasActiveCall: this.hasActiveCall(),
+        proactivity: level,
+        minProactivity: DEFAULT_MIN_PROACTIVITY,
+        categoryCooldownMs: this.kindCooldownMs,
+        bypassCategoryCooldown: candidate.category === 'diary',
+        ...emitOpts,
+      }),
+      emitCandidate: (candidate, resolvedMode, isGlow) => {
+        const meta = parseQueuedBubbleMetadata(candidate)
+        const category = candidate.category === 'diary' || candidate.category === 'sleepiness'
+          || candidate.category === 'thirst' || candidate.category === 'hunger' ? candidate.category : 'sleepiness'
+        const targetSid = candidate.sessionId ? brandString<SessionId>(candidate.sessionId) : null
+        const prefix = category === 'diary' ? 'inner-diary' : VITAL_NOTICE_SPECS.find(s => s.key === category)?.prefix ?? 'inner-vital'
+        const hint = meta.actionHint === 'celebrate' || meta.actionHint === 'thirsty' || meta.actionHint === 'hungry'
+          ? meta.actionHint
+          : 'sleepy'
+        return this.emitCategoryNotice(category, `${prefix}-${randomUUID()}`, targetSid, candidate.text,
+          meta.actions ?? [], hint, nowMs,
+          resolvedMode === 'peripheral-glow' || isGlow ? 'normal' : 'interactive')
+      },
+    })
+    return outcome.delivered > 0
+  }
+
+  private emitCategoryNotice(
+    category: 'diary' | VitalCategory,
+    noticeId: string,
+    targetSession: SessionId | null,
+    text: string,
+    actions: readonly PetBubbleAction[],
+    actionHint: 'celebrate' | 'sleepy' | 'thirsty' | 'hungry',
+    nowMs: number,
+    priority: 'normal' | 'interactive' = 'interactive',
+  ): boolean {
+    if (!this.pushNotice(targetSession, text, this.noticeTtlMs, {
+      noticeId,
+      actions,
+      priority,
+      actionHint,
+    })) {
+      return false
+    }
+    if (category === 'diary') this.pendingDiary = undefined
+    lruSet(this.recentlyReplannedKeys, `inner-state:${category}:${targetSession ?? 'global'}`, nowMs, 32)
+    this.recordCategoryEmitted(category, nowMs)
+    return true
   }
 
   /**
@@ -443,30 +569,33 @@ export class InnerStateNoticeScheduler {
     if (this.pendingDiary !== undefined && nowMs - this.pendingDiary.createdAt > DIARY_QUEUE_TTL_MS) {
       this.pendingDiary = undefined
     }
-    const base = this.canSurfaceBase()
-    if (!base.allowed) return false
-
+    if (this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) return false
+    const level = this.proactivity()
+    if (level === undefined || level < DEFAULT_MIN_PROACTIVITY) return false
     const tier = this.voiceTier()
 
-    if (this.pendingDiary !== undefined && this.canEmitCategory('diary', nowMs, base.proactivity)) {
-      const targetSession = this.pendingDiary.sessionId
-      const noticeId = `inner-diary-${randomUUID()}`
-      const actions: readonly PetBubbleAction[] = this.quickChatActions
-        ? buildQuickChatActions('快给我看看你刚写的小日记～', targetSession)
-        : [
-          { id: 'open-session', label: '去看看', primary: true, sessionId: targetSession },
-          { id: 'dismiss', label: '晚点看' },
-        ]
-      if (this.pushNotice(targetSession, INNER_STATE_NOTICE_LINES.diary[tier], this.noticeTtlMs, {
-        noticeId,
-        actions,
-        priority: 'interactive',
-        actionHint: 'celebrate',
-      })) {
-        this.pendingDiary = undefined
-        this.recordCategoryEmitted('diary', nowMs)
-        return true
+    if (!this.allRootsIdle()) {
+      if (this.pendingDiary !== undefined) {
+        const targetSession = this.pendingDiary.sessionId
+        this.enqueueDeferredCategory('diary', targetSession, INNER_STATE_NOTICE_LINES.diary[tier],
+          this.diaryActions(targetSession), 'celebrate', DIARY_QUEUE_TTL_MS, nowMs)
       }
+      return false
+    }
+
+    if (this.replanQueued(false, nowMs)) return true
+
+    if (this.pendingDiary !== undefined) {
+      const targetSession = this.pendingDiary.sessionId
+      const actions = this.diaryActions(targetSession)
+      if (this.canEmitCategory('diary', nowMs, level)) {
+        return this.emitCategoryNotice(
+          'diary', `inner-diary-${randomUUID()}`, targetSession,
+          INNER_STATE_NOTICE_LINES.diary[tier], actions, 'celebrate', nowMs,
+        )
+      }
+      this.enqueueDeferredCategory('diary', targetSession, INNER_STATE_NOTICE_LINES.diary[tier],
+        actions, 'celebrate', DIARY_QUEUE_TTL_MS, nowMs)
       return false
     }
 
@@ -475,63 +604,23 @@ export class InnerStateNoticeScheduler {
     if (vitals === undefined || snapshot?.userSleeping === true) return false
     const targetSession = snapshot?.sessionId ?? null
 
-    if (vitals.sleepiness >= SLEEPINESS_THRESHOLD && this.canEmitCategory('sleepiness', nowMs, base.proactivity)) {
-      const noticeId = `inner-sleep-${randomUUID()}`
+    for (const spec of VITAL_NOTICE_SPECS) {
+      if (vitals[spec.key] < spec.threshold) continue
       const actions: readonly PetBubbleAction[] = this.quickChatActions
-        ? buildQuickChatActions('困了就乖乖去睡会儿吧，晚点叫你～', targetSession, { id: 'sleep', label: '去睡觉' })
+        ? buildQuickChatBubbleActions(spec.quickDraft, targetSession, spec.directAction)
         : [
-          { id: 'sleep', label: '去睡觉', primary: true },
-          { id: 'dismiss', label: '再陪会儿' },
+          { id: spec.directAction.id, label: spec.directAction.label, primary: true },
+          { id: spec.dismissId, label: spec.dismissLabel },
         ]
-      if (this.pushNotice(targetSession, INNER_STATE_NOTICE_LINES.sleepiness[tier], this.noticeTtlMs, {
-        noticeId,
-        actions,
-        priority: 'interactive',
-        actionHint: 'sleepy',
-      })) {
-        this.recordCategoryEmitted('sleepiness', nowMs)
-        return true
+      if (!this.canEmitCategory(spec.key, nowMs, level)) {
+        this.enqueueDeferredCategory(spec.key, targetSession, INNER_STATE_NOTICE_LINES[spec.key][tier],
+          actions, spec.actionHint, Math.min(this.kindCooldownMs, 30 * 60_000), nowMs)
+        continue
       }
-      return false
-    }
-
-    if (vitals.thirst >= THIRST_THRESHOLD && this.canEmitCategory('thirst', nowMs, base.proactivity)) {
-      const noticeId = `inner-thirst-${randomUUID()}`
-      const actions: readonly PetBubbleAction[] = this.quickChatActions
-        ? buildQuickChatActions('来，快喝口冰饮润润嗓子～', targetSession, { id: 'drink', label: '喂喝水' })
-        : [
-          { id: 'drink', label: '喂喝水', primary: true },
-          { id: 'dismiss', label: '晚点' },
-        ]
-      if (this.pushNotice(targetSession, INNER_STATE_NOTICE_LINES.thirst[tier], this.noticeTtlMs, {
-        noticeId,
-        actions,
-        priority: 'interactive',
-        actionHint: 'thirsty',
-      })) {
-        this.recordCategoryEmitted('thirst', nowMs)
-        return true
-      }
-      return false
-    }
-
-    if (vitals.hunger >= HUNGER_THRESHOLD && this.canEmitCategory('hunger', nowMs, base.proactivity)) {
-      const noticeId = `inner-hunger-${randomUUID()}`
-      const actions: readonly PetBubbleAction[] = this.quickChatActions
-        ? buildQuickChatActions('肚子饿啦？来吃口好吃的补补能量～', targetSession, { id: 'feed', label: '喂一口' })
-        : [
-          { id: 'feed', label: '喂一口', primary: true },
-          { id: 'snooze', label: '晚点' },
-        ]
-      if (this.pushNotice(targetSession, INNER_STATE_NOTICE_LINES.hunger[tier], this.noticeTtlMs, {
-        noticeId,
-        actions,
-        priority: 'interactive',
-        actionHint: 'hungry',
-      })) {
-        this.recordCategoryEmitted('hunger', nowMs)
-        return true
-      }
+      return this.emitCategoryNotice(
+        spec.key, `${spec.prefix}-${randomUUID()}`, targetSession,
+        INNER_STATE_NOTICE_LINES[spec.key][tier], actions, spec.actionHint, nowMs,
+      )
     }
 
     return false

@@ -322,7 +322,8 @@ it('shows growth stages without internal appearance identifiers', () => {
   f.view.growth.currentStageId = 'first'
   f.view.growth.stages = [{ id: 'first', label: '第一形态', appearanceId: 'dafeiyu-form1', appearanceVersion: '1' }]
   render(<PetPage {...f.props} />)
-  const section = screen.getByRole('heading', { name: '形态成长' }).closest('section')!
+  fireEvent.click(screen.getByText(zh.growth))
+  const section = screen.getByRole('region', { name: zh.growth })
   expect(within(section).getByText('先切换到喜欢的形象，再将它添加为成长阶段。')).toBeTruthy()
   expect(within(section).getByText('新阶段将使用当前形象。')).toBeTruthy()
   expect(within(section).getByText('第一形态')).toBeTruthy()
@@ -611,6 +612,26 @@ it('saves automatic whisper intervals and rejects an invalid interval', async ()
   expect(screen.getByRole('button', { name: zh.save })).toHaveProperty('disabled', true)
 })
 
+it('keeps daily controls visible and groups advanced pet preferences behind disclosures', () => {
+  const f = fixture()
+  render(<PetPage {...f.props} />)
+  for (const label of [zh.petName, zh.petSize, zh.positionCorner, zh.proactiveChatFeature, zh.proactiveVoiceEnabled]) {
+    expect(screen.getByLabelText(label).closest('details')).toBeNull()
+  }
+  for (const label of [zh.sizeAndMargins, zh.growth, zh.importTitle, zh.physicsTitle, zh.desktopInteractionTitle]) {
+    const summary = screen.getByText(label).closest('summary')!
+    const group = summary.closest('details')!
+    expect(group.open).toBe(false)
+    fireEvent.click(summary)
+    expect(group.open).toBe(true)
+    fireEvent.click(summary)
+    expect(group.open).toBe(false)
+  }
+  expect(screen.getByLabelText(zh.startupGreetingLines).closest('details')?.open).toBe(false)
+  expect(screen.getByLabelText(zh.screenLimit).closest('details')?.open).toBe(false)
+  expect(screen.queryByText('拖文件喂桌宠')).toBeNull()
+})
+
 it('hides unsupported placeholders in the legacy pet view while keeping implemented controls', () => {
   const f = fixture()
   render(<PetPage {...f.props} />)
@@ -787,7 +808,7 @@ it('explicitly requests the full Dafeiyu actions for the selected pet without re
   const importBuiltinPetAppearance = vi.fn(async () => f.view)
   Object.assign(f.props, { importBuiltinPetAppearance })
   render(<PetPage {...f.props} />)
-  const configuration = screen.getByRole('heading', { name: '桌宠配置' }).closest('section')!
+  const configuration = screen.getByRole('heading', { name: zh.configTitle }).closest('section')!
   expect(within(configuration).getByText('当前形象动作素材： 0')).toBeTruthy()
   expect(within(configuration).getByRole('button', { name: '使用大肥鱼完整动作' })).toBeTruthy()
   expect(within(configuration).getByText('切换成功后会退出当前成长阶段；已保存的成长阶段仍会保留。')).toBeTruthy()

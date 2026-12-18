@@ -28,6 +28,7 @@
  * SOFTWARE.
  */
 import { isAbsolute, relative, sep } from 'node:path'
+import { hasAsciiControl, isRecord, pickDefined } from './shared.ts'
 import type { PetActionMeta, PetActionPool, PetMovement, PetSchedulerConfig, PetSleepPhase } from './types.ts'
 
 /** 获准素材根的解析能力；由 Host 校验真实文件与符号链接。 */
@@ -58,14 +59,12 @@ export interface ValidatedAppearance {
 }
 
 function record(value: unknown, field: string): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`invalid appearance ${field}`)
-  }
-  return value as Record<string, unknown>
+  if (!isRecord(value)) throw new Error(`invalid appearance ${field}`)
+  return value
 }
 
 function text(value: unknown, field: string): string {
-  if (typeof value !== 'string' || value.trim() !== value || value.length === 0 || /[\u0000-\u001f\u007f]/u.test(value)) {
+  if (typeof value !== 'string' || value.trim() !== value || value.length === 0 || hasAsciiControl(value)) {
     throw new Error(`invalid appearance ${field}`)
   }
   return value
@@ -74,14 +73,14 @@ function text(value: unknown, field: string): string {
 function assetPath(value: unknown): string {
   const file = text(value, 'path')
   // 相对 POSIX 路径避免 Windows 分隔符、盘符、ADS、URL 及二次解码歧义。
-  if (/[\\:%?#\u0000-\u001f<>"|*]/u.test(file) || file.split('/').some(part => !part || part === '.' || part === '..' || /[. ]$/u.test(part))) {
+  if (/[\\:%?#<>"|*]/u.test(file) || file.split('/').some(part => !part || part === '.' || part === '..' || /[. ]$/u.test(part))) {
     throw new Error('invalid appearance asset path')
   }
   return file
 }
 
 function localRoot(root: string): void {
-  if (!isAbsolute(root) || /^[\\/]{2}/u.test(root) || /[\u0000-\u001f]/u.test(root)) {
+  if (!isAbsolute(root) || /^[\\/]{2}/u.test(root) || hasAsciiControl(root)) {
     throw new Error('appearance asset root must be an absolute local canonical directory')
   }
 }
@@ -189,13 +188,15 @@ export function resolveAppearance(manifest: unknown, assets: AppearanceAssets): 
     if (absolutePath === undefined) throw new Error(`missing appearance asset: ${file}`)
     containedFile(assets.root, absolutePath)
     return {
-      name, file, absolutePath, mediaType, role, pool,
-      ...(category === undefined ? {} : { category }),
-      ...(weight === undefined ? {} : { weight }),
-      ...(noMirror === undefined ? {} : { noMirror }),
-      ...(movement === undefined ? {} : { movement }),
-      ...(sleepPhase === undefined ? {} : { sleepPhase }),
-      appearanceId: id, appearanceVersion: version,
+      name,
+      file,
+      absolutePath,
+      mediaType,
+      role,
+      pool,
+      ...pickDefined({ category, weight, noMirror, movement, sleepPhase }),
+      appearanceId: id,
+      appearanceVersion: version,
       identity: JSON.stringify([id, version, name, file]),
     }
   })

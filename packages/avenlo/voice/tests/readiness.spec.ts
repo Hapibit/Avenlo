@@ -783,4 +783,22 @@ describe('barge-in, PTT dial release, playback wakeups, reconnect states, and CA
     expect(mocks.stop).toHaveBeenLastCalledWith('late-token-recover')
     expect(owner.stopFence.state).toBe('clear')
   })
+
+  it('preserves network failure diagnostics when /live/status fails instead of blaming auth configuration, and passes dial=1 on normal dial', async () => {
+    mocks.status.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const live = session()
+    await live.start()
+    expect(mocks.status).toHaveBeenCalledWith(expect.any(AbortSignal), false, true)
+    expect(live.snapshot.phase).toBe('idle')
+    expect(live.snapshot.errorKind).toBe('network')
+    expect(live.snapshot.error).toContain('Failed to fetch')
+    expect(live.snapshot.error).not.toContain('not configured')
+
+    const { LiveCallError } = await import('../src/client/api.js')
+    mocks.status.mockRejectedValueOnce(new LiveCallError('Live voice request failed (500)', 'network', 500))
+    await live.start()
+    expect(live.snapshot.errorKind).toBe('network')
+    expect(live.snapshot.error).toContain('500')
+    expect(live.snapshot.error).not.toContain('not configured')
+  })
 })

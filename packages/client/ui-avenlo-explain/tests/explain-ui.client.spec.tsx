@@ -3342,4 +3342,167 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       await Promise.resolve()
     })
   })
+
+  it('isolates preparing explain call tracking across concurrent sessions reusing call_0', () => {
+    const sessAStart = {
+      type: 'assistant/live-chunk' as const,
+      seq: SessionSeq(1),
+      time: 100,
+      data: {
+        attemptId: 'att-cross-a' as never,
+        turn: 1,
+        step: 1,
+        chunk: {
+          type: 'tool-call-delta' as const,
+          index: 0,
+          id: 'call_0' as never,
+          name: EXPLAIN_WIDGET_TOOL_NAME,
+          argumentsDelta: '{"title":',
+        },
+      },
+    }
+    const sessANameless = {
+      type: 'assistant/live-chunk' as const,
+      seq: SessionSeq(2),
+      time: 110,
+      data: {
+        attemptId: 'att-cross-a' as never,
+        turn: 1,
+        step: 1,
+        chunk: {
+          type: 'tool-call-delta' as const,
+          index: 0,
+          id: 'call_0' as never,
+          name: '',
+          argumentsDelta: '"Session A"',
+        },
+      },
+    }
+    const sessAEnd = {
+      type: 'assistant/live-chunk' as const,
+      seq: SessionSeq(3),
+      time: 120,
+      data: {
+        attemptId: 'att-cross-a' as never,
+        turn: 1,
+        step: 1,
+        chunk: {
+          type: 'block-end' as const,
+          index: 0,
+          block: {
+            type: 'tool-call' as const,
+            id: 'call_0' as never,
+            name: EXPLAIN_WIDGET_TOOL_NAME,
+            arguments: '{"title":"Session A","html":"<div/>"}',
+          },
+        },
+      },
+    }
+    const sessBReadStart = {
+      type: 'assistant/live-chunk' as const,
+      seq: SessionSeq(1),
+      time: 105,
+      data: {
+        attemptId: 'att-cross-b-read' as never,
+        turn: 1,
+        step: 1,
+        chunk: {
+          type: 'tool-call-delta' as const,
+          index: 0,
+          id: 'call_0' as never,
+          name: 'read',
+          argumentsDelta: '{"path":',
+        },
+      },
+    }
+    const sessBReadNameless = {
+      type: 'assistant/live-chunk' as const,
+      seq: SessionSeq(2),
+      time: 106,
+      data: {
+        attemptId: 'att-cross-b-read' as never,
+        turn: 1,
+        step: 1,
+        chunk: {
+          type: 'tool-call-delta' as const,
+          index: 0,
+          id: 'call_0' as never,
+          name: '',
+          argumentsDelta: '"a.ts"}',
+        },
+      },
+    }
+    const sessBReadEnd = {
+      type: 'assistant/live-chunk' as const,
+      seq: SessionSeq(3),
+      time: 107,
+      data: {
+        attemptId: 'att-cross-b-read' as never,
+        turn: 1,
+        step: 1,
+        chunk: {
+          type: 'block-end' as const,
+          index: 0,
+          block: { type: 'tool-call' as const, id: 'call_0' as never, name: 'read', arguments: '{"path":"a.ts"}' },
+        },
+      },
+    }
+    const sessBReadCall = {
+      type: 'tool/call' as const,
+      seq: SessionSeq(4),
+      time: 108,
+      data: { callId: 'call_0' as never, name: 'read', arguments: '{"path":"a.ts"}', turn: 1, step: 1 },
+    }
+    const sessBReadResult = {
+      type: 'tool/result' as const,
+      seq: SessionSeq(5),
+      time: 109,
+      surfaceOp: 'append' as const,
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'tool' as const,
+          id: 'msg-b-read' as never,
+          toolCallId: 'call_0' as never,
+          source: { kind: 'tool' as const, callId: 'call_0' as never },
+          content: [{ type: 'text' as const, text: 'ok' }],
+          isError: false,
+        },
+      },
+    }
+
+    // 1. Session B running `read` with `call_0` never steals or deletes Session A's preparing explain call.
+    expect(explainWidgetDefinition.match(sessAStart)).toEqual({ id: 'call_0', role: 'start' })
+    expect(explainWidgetDefinition.match(sessBReadStart)).toBeNull()
+    expect(explainWidgetDefinition.match(sessBReadNameless)).toBeNull()
+    expect(explainWidgetDefinition.match(sessBReadEnd)).toBeNull()
+    expect(explainWidgetDefinition.match(sessBReadCall)).toBeNull()
+    expect(explainWidgetDefinition.match(sessBReadResult)).toEqual({ id: 'call_0', role: 'update' })
+    expect(explainWidgetDefinition.match(sessANameless)).toEqual({ id: 'call_0', role: 'update' })
+
+    // 2. Session B ALSO running `avenlo_explain_widget` with `call_0` and settling first still keeps Session A intact.
+    const sessBExplainStart = {
+      ...sessAStart,
+      data: { ...sessAStart.data, attemptId: 'att-cross-b-explain' as never },
+    }
+    const sessBExplainEnd = {
+      ...sessAEnd,
+      data: { ...sessAEnd.data, attemptId: 'att-cross-b-explain' as never },
+    }
+    const sessBExplainCall = {
+      type: 'tool/call' as const,
+      seq: SessionSeq(4),
+      time: 108,
+      data: { callId: 'call_0' as never, name: EXPLAIN_WIDGET_TOOL_NAME, arguments: '{}', turn: 1, step: 1 },
+    }
+    expect(explainWidgetDefinition.match(sessBExplainStart)).toEqual({ id: 'call_0', role: 'start' })
+    expect(explainWidgetDefinition.match(sessBExplainEnd)).toEqual({ id: 'call_0', role: 'start' })
+    expect(explainWidgetDefinition.match(sessBExplainCall)).toEqual({ id: 'call_0', role: 'start' })
+    expect(explainWidgetDefinition.match(sessANameless)).toEqual({ id: 'call_0', role: 'update' })
+
+    // Clean up Session A cleanly.
+    expect(explainWidgetDefinition.match(sessAEnd)).toEqual({ id: 'call_0', role: 'start' })
+    expect(explainWidgetDefinition.match(sessANameless)).toBeNull()
+  })
 })

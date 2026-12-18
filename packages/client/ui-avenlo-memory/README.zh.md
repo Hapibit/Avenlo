@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-从左侧栏打开「搭子」即可查看首页摘要（`CompanionLifeHero`）、编辑人设与特质、管理个人待办（`PersonalTodos`）、查看记忆健康审计（`MemoryHealthPanel`）、发起 FSRS-6 学习复习（`StudyReviewModal`）、导入导出备份（`memory-export.ts`）或触发静默开关（`PanicSwitch`），均无需选定会话。会话头部「记忆簿」提供按范围搜索、更正、忘记、草稿审阅与历史记录，「设置 → 记忆」（`MemorySettingsPage`）管理检索模式与云端授权；搭子服务不可用时记忆仍独立可用。
+从左侧栏打开「搭子」即可查看首页摘要（`CompanionLifeHero`）、编辑人设与特质、管理个人待办（`PersonalTodos`）、查看记忆健康审计（`MemoryHealthPanel`）、发起 FSRS-6 学习复习（`StudyReviewModal`）、导入导出备份（`memory-export.ts`）或通过全局快捷键（`Ctrl/Cmd+Shift+M`）触发静默（`PanicSwitch`），均无需选定会话。会话头部「记忆簿」提供按范围搜索、更正、忘记、草稿审阅与历史记录，「设置 → 记忆」（`MemorySettingsPage`）管理检索模式与云端授权；搭子服务不可用时记忆仍独立可用。
 
 ## 目录
 
@@ -38,12 +38,13 @@ kind: "package-reference"
 ### 健康审计、学习复习、迁移备份与全局控制
 
 - **`CompanionLifeHero` 在首页显示搭子身份、今日简报和快捷操作。展开「状态、日程与成长」查看体征、日程和里程碑，展开「近况与学习」处理约定或继续学习。「陪伴偏好」保留四档相处氛围、与讲解卡片同步的教学风格、主动陪伴、语音和自动日记开关。
-- **`MemoryHealthPanel`**：搜索与筛选下方的记忆健康与 Auto-Dream 2.0 面板，没有有效记录时提示积累记忆，有记录后呈现 0–100 健康圆环与评级、指标账本、重复聚类及幂等合并草稿暂存（`onStageHygiene`）、同槽/极性冲突的保留新值处理、抗腐化候选、第三层主题筛选桶，以及低可靠度程序性记忆（`flakyProcedures`）的一键复核入口。
+- **记忆** 在空库时优先提供手动记下和导入备份。前瞻提醒在列表下方按需展开。「历史与演化」显示从记忆页沿用的来源、类型、领域、场景和范围筛选，可一键清空。「本机索引」只标识索引类型。搭子基础人设中的模板、人设卡导入导出与基准操作按需展开。
+- **`MemoryHealthPanel`** 在已有记录或筛选时显示于搜索与筛选下方，呈现 0–100 健康圆环与评级、指标账本、重复聚类及幂等合并草稿暂存（`onStageHygiene`）、同槽/极性冲突的保留新值处理、抗腐化候选、第三层主题筛选桶，以及低可靠度程序性记忆（`flakyProcedures`）的一键复核入口。
 - **`StudyReviewModal`**：FSRS-6 主动回忆自测弹窗，逐条展示待复习学习条目，先隐藏答案待主动揭晓后再记录 4 档评分（`1` Again、`2` Hard、`3` Good、`4` Easy）并提示掌握晋升。
 - **`PersonalTodos`**：与桌宠 Host（`avenloPetTodos`）共享同一数据源的个人待办面板（遵循 `TODO_TEXT_MAX` 长度限制），支持新建、到期时间与逾期标签、基于乐观锁版本的行内编辑、完成勾选及确认删除。
 - **迁移与导出（`memory-export.ts`、`companion-card.ts`、`companion-diary-export.ts`）**：纯前端长期记忆 Markdown 与 schema-v1 JSON 备份导入导出（`exportMemoriesToJson`、`parseMemoryBackupJson`、`deduplicateImportedMemories`，受 `256 KB` / `200` 条 / 单条 `4096` UTF-8 字节上限保护）、可分享搭子人设卡（`.avenlo-companion.json`，`64 KB` 上限，仅含身份与 `CompanionStyle`，严格排除私人记忆、心情、生理与日记），以及搭子日记/复盘/约定/里程碑 Markdown 手账导出（`exportCompanionJournalToMarkdown`）。
-- **`PanicSwitch`**：全局静默协调器（`createPanicController`）与底栏开关，联动搭子静默、挂断实时通话、全局撤销电脑观察授权与桌宠瞬态隐藏（`PANIC_TOGGLE_EVENT = 'avenlo:panic-toggle'`、`PANIC_HIDE_PET_EVENT = 'avenlo:panic-hide-pet'`，不改写 `pet.json` 持久开关），失败时展示可重试持久告警。
-- **`MemorySettingsPage`**：「检索」「授权」「存储」三组共用一个系统设置页（`settings.section`），配置长期记忆检索模式（`lexical`、`local`、`bailian`、`remote`）、`recallStrategy`（`model-first`、`embedding-only`、`lexical`）、分域云端授权、存储目录复制与按需向量预热（`warmVectors`）。
+- **`PanicSwitch`**：绑定全局快捷键 `Ctrl/Cmd+Shift+M` 与 `PANIC_TOGGLE_EVENT = 'avenlo:panic-toggle'` 的全局静默协调器（`createPanicController`，已从侧栏底栏隐藏以保持导航整洁），联动搭子静默、挂断实时通话、全局撤销电脑观察授权与桌宠瞬态隐藏（`PANIC_HIDE_PET_EVENT = 'avenlo:panic-hide-pet'`，不改写 `pet.json` 持久开关），失败时展示可重试持久告警。
+- **`MemorySettingsPage`** 将本机索引或向量服务与对话模型辅助分开设置。选择远程向量服务时显示授权范围，标题标记未保存的改动。记忆管理提供复制目录和备份说明。开启模型辅助时，云端对话模型可能接收检索词和记忆片段。
 
 -----
 

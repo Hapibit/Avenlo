@@ -8,8 +8,16 @@
 
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { dirname, join, posix as posixPath, relative, resolve } from 'node:path'
-import { PracticeError } from './types.ts'
+import {
+  compileGlob,
+  findMatchingGlob,
+  normalizeGlobList,
+  normalizeGlobPattern,
+} from './glob-engine.ts'
+import { errnoCode, isPlainRecord, pickDefined, toPosixSlashes } from './shared.ts'
 import type { PracticeBoundaryState } from './types.ts'
+
+export { compileGlob, findMatchingGlob, normalizeGlobList, normalizeGlobPattern }
 
 const FILE_MUTATION_TOOLS = new Set([
   'write',
@@ -113,13 +121,7 @@ const POSIX_OS_ROOT_PREFIXES = new Set([
 
 const MAX_SYMLINK_DEPTH = 32
 
-function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function toPosixSlashes(value: string): string {
-  return value.replaceAll('\\', '/')
-}
+// Shared guards live in ./shared.ts.
 
 function isWindowsDrivePath(posixValue: string): boolean {
   return /^[a-zA-Z]:(?:\/|$)/u.test(posixValue)
@@ -223,7 +225,8 @@ export function withPracticeFsProbeCache<T>(fn: () => T): T {
   }
 }
 
-function cachedLstatSync(targetPath: string): LstatResult {
+/** Cached `lstatSync` scoped to {@link withPracticeFsProbeCache} when active. */
+export function cachedLstatSync(targetPath: string): LstatResult {
   const cache = activeFsProbeCache
   if (cache === undefined) return lstatSync(targetPath)
   const existing = cache.lstatCache.get(targetPath)
@@ -313,155 +316,6 @@ function isOutOfWorkspaceOsAbsolutePath(
   return false
 }
 
-/**
- * Normalize and validate a single workspace-relative glob pattern.
- * @param raw - Raw glob string supplied by a caller.
- * @returns Canonical forward-slash glob stripped of redundant `./` or `/` prefixes.
- */
-export function normalizeGlobPattern(raw: string): string {
-  if (raw.includes('\0')) {
-    throw new PracticeError('INVALID_BOUNDARY', 'practice: glob 规则不能包含空字符（NUL）')
-  }
-  const normalized = toPosixSlashes(raw.trim())
-    .replace(/^(?:\.\/)+/u, '')
-    .replace(/^\/+/u, '')
-    .replace(/\/{2,}/gu, '/')
-    .replace(/\/+$/u, '')
-  if (normalized.length === 0) {
-    throw new PracticeError('INVALID_BOUNDARY', 'practice: glob 规则不能为空字符串')
-  }
-  const segments = normalized.split('/')
-  if (segments.some(segment => segment === '..' || segment === '.')) {
-    throw new PracticeError('INVALID_BOUNDARY', `practice: glob 规则「${raw}」不能包含上级或当前目录跳转片段`)
-  }
-  return normalized
-}
-
-/**
- * Normalize, validate, and deduplicate a list of glob patterns.
- * @param patterns - Optional raw glob list.
- * @param options - Validation options (`requiredNonEmpty` rejects empty lists).
- * @returns Deduplicated canonical glob list in first-seen order.
- */
-export function normalizeGlobList(
-  patterns: readonly string[] | undefined,
-  options: { readonly requiredNonEmpty?: boolean } = {},
-): string[] {
-  const seen = new Set<string>()
-  for (const item of patterns ?? []) {
-    seen.add(normalizeGlobPattern(item))
-  }
-  const result = [...seen]
-  if (options.requiredNonEmpty === true && result.length === 0) {
-    throw new PracticeError('INVALID_BOUNDARY', 'practice: 开启 protected-core 至少需要一条有效的 protectedGlobs 规则')
-  }
-  return result
-}
-
-function escapeRegexChar(ch: string): string {
-  return /[.+^$()|[\]\\]/u.test(ch) ? `\\${ch}` : ch
-}
-
-function globSegmentBodyToRegex(pattern: string): string {
-  let index = 0
-  let out = ''
-  while (index < pattern.length) {
-    const ch = pattern.charAt(index)
-    if (ch === '*') {
-      if (pattern[index + 1] === '*') {
-        const prevIsStartOrSlash = index === 0 || pattern[index - 1] === '/'
-        const nextIndex = index + 2
-        if (prevIsStartOrSlash && pattern[nextIndex] === '/') {
-          out += '(?:.+/)?'
-          index += 3
-          continue
-        }
-        if (prevIsStartOrSlash && nextIndex === pattern.length) {
-          out = out.endsWith('/') ? `${out.slice(0, -1)}(?:/.*)?` : `${out}.*`
-          index += 2
-          continue
-        }
-        out += '.*'
-        index += 2
-        continue
-      }
-      out += '[^/]*'
-      index += 1
-      continue
-    }
-    if (ch === '?') {
-      out += '[^/]'
-      index += 1
-      continue
-    }
-    if (ch === '{') {
-      const close = pattern.indexOf('}', index + 1)
-      if (close > index + 1) {
-        const inner = pattern.slice(index + 1, close)
-        if (!inner.includes('{') && inner.includes(',')) {
-          const alts = inner
-            .split(',')
-            .map(part => globSegmentBodyToRegex(part))
-            .join('|')
-          out += `(?:${alts})`
-          index = close + 1
-          continue
-        }
-      }
-    }
-    out += escapeRegexChar(ch)
-    index += 1
-  }
-  return out
-}
-
-const MAX_COMPILED_GLOB_CACHE = 512
-const compiledGlobCache = new Map<string, RegExp>()
-
-/**
- * Compile a canonical workspace-relative glob into an anchored regular expression.
- * @param pattern - Normalized glob pattern from {@link normalizeGlobPattern}.
- * @param caseInsensitive - Whether matching ignores ASCII/Unicode case (defaults to `win32`).
- * @returns Compiled regular expression matching normalized relative paths.
- */
-export function compileGlob(
-  pattern: string,
-  caseInsensitive: boolean = process.platform === 'win32',
-): RegExp {
-  const key = `${caseInsensitive ? 'i' : 's'}\0${pattern}`
-  const cached = compiledGlobCache.get(key)
-  if (cached !== undefined) return cached
-  const normalized = normalizeGlobPattern(pattern)
-  const regexBody = globSegmentBodyToRegex(normalized)
-  const compiled = new RegExp(`^${regexBody}$`, caseInsensitive ? 'iu' : 'u')
-  if (compiledGlobCache.size >= MAX_COMPILED_GLOB_CACHE) {
-    const oldest = compiledGlobCache.keys().next().value
-    if (oldest !== undefined) compiledGlobCache.delete(oldest)
-  }
-  compiledGlobCache.set(key, compiled)
-  return compiled
-}
-
-/**
- * Test whether a normalized relative path matches at least one glob pattern.
- * @param relativePath - Forward-slash workspace-relative path.
- * @param globs - Normalized glob patterns.
- * @returns The first matched glob pattern, or `undefined` when none match.
- */
-export function findMatchingGlob(
-  relativePath: string,
-  globs: readonly string[],
-): string | undefined {
-  const clean = toPosixSlashes(relativePath)
-    .replace(/^(?:\.\/)+/u, '')
-    .replace(/^\/+/u, '')
-  if (clean.length === 0) return undefined
-  for (const glob of globs) {
-    if (compileGlob(glob).test(clean)) return glob
-  }
-  return undefined
-}
-
 function normalizeWindowsDrivePosixPath(posixValue: string): string {
   const drive = posixValue.slice(0, 2)
   const rest = posixValue.slice(2)
@@ -492,13 +346,6 @@ interface WorkspaceCandidateCollection {
   readonly candidates: readonly string[]
   readonly guardTag?: '<symlink-loop>' | '<workspace-escape>'
   readonly guardPath?: string
-}
-
-function errnoCode(error: unknown): string | undefined {
-  if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
-    return error.code
-  }
-  return undefined
 }
 
 function normalizeReadlinkTarget(linkTarget: string): string {
@@ -644,16 +491,24 @@ function walkSegmentsFromState(
     }
 
     const visitKey = process.platform === 'win32' ? nextPath.toLowerCase() : nextPath
+    const loopResult = (
+      tag: '<symlink-loop>' | '<workspace-escape>' = '<symlink-loop>',
+      guardPath = entryRel ?? nextPath,
+      path = currentPath,
+      depth = missingDepth,
+      extraCandidates: readonly string[] = [],
+    ) => ({
+      currentPath: path,
+      missingDepth: depth,
+      ...(tag === '<symlink-loop>' ? { loopOrError: true as const } : {}),
+      guardTag: tag,
+      guardPath,
+      ...pickDefined({ finalEntryPath }),
+      traversedCandidates: extraCandidates.length === 0 ? traversedCandidates : [...traversedCandidates, ...extraCandidates],
+    })
+
     if (depth >= MAX_SYMLINK_DEPTH || visited.has(visitKey)) {
-      return {
-        currentPath,
-        missingDepth,
-        loopOrError: true,
-        guardTag: '<symlink-loop>',
-        guardPath: entryRel ?? nextPath,
-        ...(finalEntryPath === undefined ? {} : { finalEntryPath }),
-        traversedCandidates,
-      }
+      return loopResult()
     }
 
     let rawLinkTarget: string
@@ -662,15 +517,7 @@ function walkSegmentsFromState(
     } catch (error: unknown) {
       // Unreadable symlink target fails closed as a symlink resolution error.
       void error
-      return {
-        currentPath,
-        missingDepth,
-        loopOrError: true,
-        guardTag: '<symlink-loop>',
-        guardPath: entryRel ?? nextPath,
-        ...(finalEntryPath === undefined ? {} : { finalEntryPath }),
-        traversedCandidates,
-      }
+      return loopResult()
     }
 
     const nextVisited = new Set(visited)
@@ -680,15 +527,7 @@ function walkSegmentsFromState(
       ? { currentPath, missingDepth: 0 }
       : resolveRealPathState(targetSplit.anchor)
     if (targetInitial.loopOrError === true) {
-      return {
-        currentPath,
-        missingDepth,
-        loopOrError: true,
-        guardTag: '<symlink-loop>',
-        guardPath: entryRel ?? nextPath,
-        ...(finalEntryPath === undefined ? {} : { finalEntryPath }),
-        traversedCandidates,
-      }
+      return loopResult()
     }
 
     const resolvedTarget = walkSegmentsFromState(
@@ -700,23 +539,20 @@ function walkSegmentsFromState(
     )
     if (resolvedTarget.loopOrError === true) {
       return {
-        currentPath,
-        missingDepth,
+        ...loopResult(
+          resolvedTarget.guardTag ?? '<symlink-loop>',
+          resolvedTarget.guardPath ?? entryRel ?? nextPath,
+          currentPath,
+          missingDepth,
+          resolvedTarget.traversedCandidates,
+        ),
         loopOrError: true,
-        guardTag: resolvedTarget.guardTag ?? '<symlink-loop>',
-        guardPath: resolvedTarget.guardPath ?? entryRel ?? nextPath,
-        ...(finalEntryPath === undefined ? {} : { finalEntryPath }),
-        traversedCandidates: [...traversedCandidates, ...resolvedTarget.traversedCandidates],
       }
     }
     if (resolvedTarget.guardTag !== undefined) {
       return {
         ...resolvedTarget,
-        ...(finalEntryPath !== undefined
-          ? { finalEntryPath }
-          : resolvedTarget.finalEntryPath === undefined
-            ? {}
-            : { finalEntryPath: resolvedTarget.finalEntryPath }),
+        ...pickDefined({ finalEntryPath: finalEntryPath ?? resolvedTarget.finalEntryPath }),
         traversedCandidates: [...traversedCandidates, ...resolvedTarget.traversedCandidates],
       }
     }
@@ -724,14 +560,13 @@ function walkSegmentsFromState(
     if (realRoot !== undefined && entryRel !== undefined && entryRel !== '.' && entryRel.length > 0) {
       const targetRel = pathWithinRealRoot(realRoot, resolvedTarget.currentPath)
       if (targetRel === undefined || (targetRel === '.' && index === segments.length - 1)) {
-        return {
-          currentPath: resolvedTarget.currentPath,
-          missingDepth: resolvedTarget.missingDepth,
-          guardTag: '<workspace-escape>',
-          guardPath: entryRel,
-          ...(finalEntryPath === undefined ? {} : { finalEntryPath }),
-          traversedCandidates: [...traversedCandidates, ...resolvedTarget.traversedCandidates],
-        }
+        return loopResult(
+          '<workspace-escape>',
+          entryRel,
+          resolvedTarget.currentPath,
+          resolvedTarget.missingDepth,
+          resolvedTarget.traversedCandidates,
+        )
       }
     }
 
@@ -747,7 +582,7 @@ function walkSegmentsFromState(
   return {
     currentPath,
     missingDepth,
-    ...(finalEntryPath === undefined ? {} : { finalEntryPath }),
+    ...pickDefined({ finalEntryPath }),
     traversedCandidates,
   }
 }
@@ -790,7 +625,7 @@ function resolveRealPathState(targetPath: string): {
   const out = {
     currentPath: walked.currentPath,
     missingDepth: walked.missingDepth,
-    ...(walked.loopOrError === true ? { loopOrError: true } : {}),
+    ...pickDefined({ loopOrError: walked.loopOrError === true ? true : undefined }),
   }
   activeFsProbeCache?.realPathStateCache.set(resolvedTarget, out)
   return out
@@ -816,7 +651,7 @@ function resolveEffectiveBaseWalkSync(
   const walked = walkSegmentsFromState(realRoot, startState, segments, new Set(), 0)
   return {
     currentPath: walked.currentPath,
-    ...(walked.guardTag === undefined ? {} : { guardTag: walked.guardTag }),
+    ...pickDefined({ guardTag: walked.guardTag }),
   }
 }
 
@@ -860,18 +695,16 @@ function resolveLexicalOrRealCandidateSync(
   const walked = walkSegmentsFromState(realRoot, startState, segments, new Set(), 0)
   if (walked.guardTag !== undefined) {
     return {
-      ...(walked.finalEntryPath === undefined ? {} : { entryCandidate: walked.finalEntryPath }),
+      ...pickDefined({ entryCandidate: walked.finalEntryPath, guardPath: walked.guardPath }),
       traversedCandidates: walked.traversedCandidates,
       guardTag: walked.guardTag,
-      ...(walked.guardPath === undefined ? {} : { guardPath: walked.guardPath }),
     }
   }
 
   const rel = pathWithinRealRoot(realRoot, walked.currentPath)
   const candidate = rel !== undefined && rel.length > 0 && rel !== '.' ? rel : undefined
   return {
-    ...(candidate === undefined ? {} : { candidate }),
-    ...(walked.finalEntryPath === undefined ? {} : { entryCandidate: walked.finalEntryPath }),
+    ...pickDefined({ candidate, entryCandidate: walked.finalEntryPath }),
     traversedCandidates: walked.traversedCandidates,
   }
 }
@@ -970,17 +803,17 @@ function collectWorkspaceCandidatesSync(
   const posixRoot = normalizedRootSource.replace(/^\/+/u, '').replace(/\/+$/u, '')
   const workspaceIsPosixRoot = normalizedRootSource.startsWith('/') && !workspaceIsUnc
 
-  if (rawInspection.isUnc || posixRaw.startsWith('//')) {
-    if (!workspaceIsUnc) return { candidates: [] }
-    const res = resolveLexicalOrRealCandidateSync(baseRoot, baseRoot, trimmed)
+  const resolveWithLexicalFallback = (
+    walkBase: string,
+    walkTarget: string,
+    getFallbackRel: () => string | undefined,
+  ): WorkspaceCandidateCollection => {
+    const res = resolveLexicalOrRealCandidateSync(baseRoot, walkBase, walkTarget)
     addResolutionCandidates(res, candidates)
     let guardTag = res.guardTag
     let guardPath = res.guardPath
     if (guardTag === undefined) {
-      const rootState = resolveRealPathState(baseRoot)
-      const realRoot = rootState.loopOrError === true ? baseRoot : rootState.currentPath
-      const lexicalTarget = resolve(trimmed)
-      const lexicalRel = pathWithinRealRoot(baseRoot, lexicalTarget) ?? pathWithinRealRoot(realRoot, lexicalTarget)
+      const lexicalRel = getFallbackRel()
       if (lexicalRel !== undefined && lexicalRel.length > 0 && lexicalRel !== '.') {
         const lexRes = resolveLexicalOrRealCandidateSync(baseRoot, baseRoot, lexicalRel)
         addResolutionCandidates(lexRes, candidates)
@@ -988,46 +821,30 @@ function collectWorkspaceCandidatesSync(
         guardPath = lexRes.guardPath
       }
     }
-    return {
-      candidates: [...candidates],
-      ...(guardTag === undefined ? {} : { guardTag }),
-      ...(guardPath === undefined ? {} : { guardPath }),
-    }
+    return { candidates: [...candidates], ...pickDefined({ guardTag, guardPath }) }
+  }
+
+  const rootLexicalFallbackRel = (): string | undefined => {
+    const rootState = resolveRealPathState(baseRoot)
+    const realRoot = rootState.loopOrError === true ? baseRoot : rootState.currentPath
+    const lexicalTarget = resolve(trimmed)
+    return pathWithinRealRoot(baseRoot, lexicalTarget) ?? pathWithinRealRoot(realRoot, lexicalTarget)
+  }
+
+  if (rawInspection.isUnc || posixRaw.startsWith('//')) {
+    return workspaceIsUnc ? resolveWithLexicalFallback(baseRoot, trimmed, rootLexicalFallbackRel) : { candidates: [] }
   }
 
   if (isWindowsDrivePath(posixRaw)) {
     if (process.platform === 'win32') {
-      if (isWindowsDrivePath(posixRoot)) {
-        const res = resolveLexicalOrRealCandidateSync(baseRoot, baseRoot, trimmed)
-        addResolutionCandidates(res, candidates)
-        let guardTag = res.guardTag
-        let guardPath = res.guardPath
-        if (guardTag === undefined) {
-          const rootState = resolveRealPathState(baseRoot)
-          const realRoot = rootState.loopOrError === true ? baseRoot : rootState.currentPath
-          const lexicalTarget = resolve(trimmed)
-          const lexicalRel = pathWithinRealRoot(baseRoot, lexicalTarget) ?? pathWithinRealRoot(realRoot, lexicalTarget)
-          if (lexicalRel !== undefined && lexicalRel.length > 0 && lexicalRel !== '.') {
-            const lexRes = resolveLexicalOrRealCandidateSync(baseRoot, baseRoot, lexicalRel)
-            addResolutionCandidates(lexRes, candidates)
-            guardTag = lexRes.guardTag
-            guardPath = lexRes.guardPath
-          }
-        }
-        return {
-          candidates: [...candidates],
-          ...(guardTag === undefined ? {} : { guardTag }),
-          ...(guardPath === undefined ? {} : { guardPath }),
-        }
-      }
-      return { candidates: [] }
+      return isWindowsDrivePath(posixRoot)
+        ? resolveWithLexicalFallback(baseRoot, trimmed, rootLexicalFallbackRel)
+        : { candidates: [] }
     }
     const normalizedRaw = normalizeWindowsDrivePosixPath(posixRaw)
     if (isWindowsDrivePath(posixRoot) && normalizedRaw.startsWith(`${posixRoot}/`)) {
       const slice = normalizedRaw.slice(posixRoot.length + 1).replace(/^\/+/u, '')
-      if (slice.length > 0 && slice !== '.' && !slice.split('/').includes('..')) {
-        candidates.add(slice)
-      }
+      if (slice.length > 0 && slice !== '.' && !slice.split('/').includes('..')) candidates.add(slice)
     }
     return { candidates: [...candidates] }
   }
@@ -1036,99 +853,58 @@ function collectWorkspaceCandidatesSync(
   if (effectiveCallerCwd !== undefined) {
     const cwdWalk = resolveEffectiveBaseWalkSync(baseRoot, effectiveCallerCwd)
     if (cwdWalk.guardTag !== undefined) {
-      return {
-        candidates: [],
-        guardTag: cwdWalk.guardTag,
-        guardPath: callerCwd ?? effectiveCallerCwd,
-      }
+      return { candidates: [], guardTag: cwdWalk.guardTag, guardPath: callerCwd ?? effectiveCallerCwd }
     }
     effectiveBase = cwdWalk.currentPath
   }
 
   if (!posixRaw.startsWith('/')) {
-    const res = resolveLexicalOrRealCandidateSync(baseRoot, effectiveBase, trimmed)
-    addResolutionCandidates(res, candidates)
-    let guardTag = res.guardTag
-    let guardPath = res.guardPath
-    if (guardTag === undefined) {
-      // Win32/tool path resolution collapses `..` lexically before symlink lookup; include the union.
-      const lexicalRel = resolveLexicalRelativePath(trimmed, baseRoot, posixRoot, workspaceIsPosixRoot, effectiveCallerCwd)
-      if (lexicalRel !== undefined) {
-        const lexRes = resolveLexicalOrRealCandidateSync(baseRoot, baseRoot, lexicalRel)
-        addResolutionCandidates(lexRes, candidates)
-        guardTag = lexRes.guardTag
-        guardPath = lexRes.guardPath
-      }
-    }
-    return {
-      candidates: [...candidates],
-      ...(guardTag === undefined ? {} : { guardTag }),
-      ...(guardPath === undefined ? {} : { guardPath }),
-    }
+    return resolveWithLexicalFallback(
+      effectiveBase,
+      trimmed,
+      () => resolveLexicalRelativePath(trimmed, baseRoot, posixRoot, workspaceIsPosixRoot, effectiveCallerCwd),
+    )
   }
 
   if (!posixRaw.startsWith('//')) {
     const normalizedPosixRaw = posixPath.normalize(posixRaw)
     const rawStripped = posixRaw.replace(/^\/+/u, '').replace(/\/{2,}/gu, '/')
     const normStripped = normalizedPosixRaw.replace(/^\/+/u, '').replace(/\/+$/u, '')
-    if (isAbsolutePosix(rawStripped) || isAbsolutePosix(normStripped)) {
-      return { candidates: [] }
-    }
+    if (isAbsolutePosix(rawStripped) || isAbsolutePosix(normStripped)) return { candidates: [] }
 
     if (process.platform !== 'win32' || workspaceIsPosixRoot) {
       const osRes = resolveLexicalOrRealCandidateSync(baseRoot, resolve('/'), posixRaw)
       if (osRes.guardTag !== undefined) {
         addResolutionCandidates(osRes, candidates)
-        return {
-          candidates: [...candidates],
-          guardTag: osRes.guardTag,
-          ...(osRes.guardPath === undefined ? {} : { guardPath: osRes.guardPath }),
-        }
+        return { candidates: [...candidates], guardTag: osRes.guardTag, ...pickDefined({ guardPath: osRes.guardPath }) }
       }
       if (osRes.candidate !== undefined || osRes.entryCandidate !== undefined || osRes.traversedCandidates.length > 0) {
         addResolutionCandidates(osRes, candidates)
         if (normalizedPosixRaw !== posixRaw) {
           const lexOsRes = resolveLexicalOrRealCandidateSync(baseRoot, resolve('/'), normalizedPosixRaw)
+          addResolutionCandidates(lexOsRes, candidates)
           if (lexOsRes.guardTag !== undefined) {
-            addResolutionCandidates(lexOsRes, candidates)
             return {
               candidates: [...candidates],
               guardTag: lexOsRes.guardTag,
-              ...(lexOsRes.guardPath === undefined ? {} : { guardPath: lexOsRes.guardPath }),
+              ...pickDefined({ guardPath: lexOsRes.guardPath }),
             }
           }
-          addResolutionCandidates(lexOsRes, candidates)
         }
         return { candidates: [...candidates] }
       }
     }
 
     if (
-      normStripped.length > 0
-      && normStripped !== '.'
-      && normStripped !== posixRoot
+      normStripped.length > 0 && normStripped !== '.' && normStripped !== posixRoot
       && !normStripped.split('/').includes('..')
       && !isOutOfWorkspaceOsAbsolutePath(posixRaw, posixRoot, baseRoot, rawStripped, workspaceIsPosixRoot)
       && !isOutOfWorkspaceOsAbsolutePath(normalizedPosixRaw, posixRoot, baseRoot, normStripped, workspaceIsPosixRoot)
     ) {
-      const virtualRes = resolveLexicalOrRealCandidateSync(baseRoot, baseRoot, rawStripped)
-      addResolutionCandidates(virtualRes, candidates)
-      let guardTag = virtualRes.guardTag
-      let guardPath = virtualRes.guardPath
-      if (guardTag === undefined) {
-        const foldedVirtual = foldNonEscapingTail(rawStripped.split('/').filter(seg => seg.length > 0 && seg !== '.'))
-        if (foldedVirtual !== undefined && foldedVirtual.length > 0 && foldedVirtual !== rawStripped) {
-          const lexVirtualRes = resolveLexicalOrRealCandidateSync(baseRoot, baseRoot, foldedVirtual)
-          addResolutionCandidates(lexVirtualRes, candidates)
-          guardTag = lexVirtualRes.guardTag
-          guardPath = lexVirtualRes.guardPath
-        }
-      }
-      return {
-        candidates: [...candidates],
-        ...(guardTag === undefined ? {} : { guardTag }),
-        ...(guardPath === undefined ? {} : { guardPath }),
-      }
+      return resolveWithLexicalFallback(baseRoot, rawStripped, () => {
+        const folded = foldNonEscapingTail(rawStripped.split('/').filter(seg => seg.length > 0 && seg !== '.'))
+        return folded !== rawStripped ? folded : undefined
+      })
     }
   }
 
@@ -1229,37 +1005,18 @@ function evaluatePathProtectionUncached(
   allowGlobs: readonly string[],
   callerCwd?: string,
 ): PathProtectionVerdict {
+  const block = (matchedGlob: string, matchedPath = rawPath): PathProtectionVerdict => ({
+    protected: true,
+    matchedPath,
+    matchedGlob,
+  })
   const rawInspection = inspectWindowsPathPrefix(rawPath)
-  if (rawInspection.isUnsafeDevice) {
-    return {
-      protected: true,
-      matchedPath: rawPath,
-      matchedGlob: '<windows-device-path>',
-    }
-  }
-  if (rawInspection.hasNtfsAds) {
-    return {
-      protected: true,
-      matchedPath: rawPath,
-      matchedGlob: '<windows-ads-path>',
-    }
-  }
+  if (rawInspection.isUnsafeDevice) return block('<windows-device-path>')
+  if (rawInspection.hasNtfsAds) return block('<windows-ads-path>')
   if (callerCwd !== undefined && callerCwd.trim() !== '') {
     const cwdInspection = inspectWindowsPathPrefix(callerCwd)
-    if (cwdInspection.isUnsafeDevice) {
-      return {
-        protected: true,
-        matchedPath: callerCwd,
-        matchedGlob: '<windows-device-path>',
-      }
-    }
-    if (cwdInspection.hasNtfsAds) {
-      return {
-        protected: true,
-        matchedPath: callerCwd,
-        matchedGlob: '<windows-ads-path>',
-      }
-    }
+    if (cwdInspection.isUnsafeDevice) return block('<windows-device-path>', callerCwd)
+    if (cwdInspection.hasNtfsAds) return block('<windows-ads-path>', callerCwd)
   }
 
   const rootInspection = inspectWindowsPathPrefix(workspaceRoot)
@@ -1280,62 +1037,30 @@ function evaluatePathProtectionUncached(
       rootBroken = true
     }
   }
-  if (rootBroken) {
-    return {
-      protected: true,
-      matchedPath: rawPath,
-      matchedGlob: '<workspace-root-error>',
-    }
-  }
+  if (rootBroken) return block('<workspace-root-error>')
 
   let realRoot: string | undefined
   if (rootExists) {
     const resolvedRoot = resolveRealPathState(baseRoot)
     if (resolvedRoot.loopOrError === true || resolvedRoot.missingDepth > 0) {
-      return {
-        protected: true,
-        matchedPath: rawPath,
-        matchedGlob: '<workspace-root-error>',
-      }
+      return block('<workspace-root-error>')
     }
     realRoot = resolvedRoot.currentPath
 
     if (effectiveCallerCwd !== undefined) {
       const resolvedCwd = resolveEffectiveBaseWalkSync(baseRoot, effectiveCallerCwd)
-      if (resolvedCwd.guardTag === '<symlink-loop>') {
-        return {
-          protected: true,
-          matchedPath: callerCwd ?? effectiveCallerCwd,
-          matchedGlob: '<symlink-loop>',
-        }
-      }
+      const cwdTarget = callerCwd ?? effectiveCallerCwd
+      if (resolvedCwd.guardTag === '<symlink-loop>') return block('<symlink-loop>', cwdTarget)
       if (resolvedCwd.guardTag === '<workspace-escape>' || pathWithinRealRoot(realRoot, resolvedCwd.currentPath) === undefined) {
-        return {
-          protected: true,
-          matchedPath: callerCwd ?? effectiveCallerCwd,
-          matchedGlob: '<workspace-escape>',
-        }
+        return block('<workspace-escape>', cwdTarget)
       }
     }
   }
 
   const evaluation = collectWorkspaceCandidatesSync(rawInspection.normalizedPath, effectiveWorkspaceRoot, effectiveCallerCwd)
-  if (evaluation.guardTag !== undefined) {
-    return {
-      protected: true,
-      matchedPath: evaluation.guardPath ?? rawPath,
-      matchedGlob: evaluation.guardTag,
-    }
-  }
+  if (evaluation.guardTag !== undefined) return block(evaluation.guardTag, evaluation.guardPath ?? rawPath)
   if (evaluation.candidates.length === 0) {
-    if (rawInspection.isUnc) {
-      return {
-        protected: true,
-        matchedPath: rawPath,
-        matchedGlob: '<windows-unc-path>',
-      }
-    }
-    return { protected: false }
+    return rawInspection.isUnc ? block('<windows-unc-path>') : { protected: false }
   }
 
   for (const candidate of evaluation.candidates) {
@@ -1933,11 +1658,8 @@ export function isPureTestCommand(command: string): boolean {
 
   if (t0 === 'vitest') return t1 !== 'watch' && t1 !== 'ui'
   if (t0 === 'pytest' || t0 === 'jest' || t0 === 'ctest') return true
-  if (t0 === 'go' && t1 === 'test') return true
-  if (t0 === 'cargo' && t1 === 'test') return true
   if (t0 === 'node') return isPureNodeTestCommand(tokens, lowerTokens)
-  if (t0 === 'dotnet' && t1 === 'test') return true
-  if ((t0 === 'mvn' || t0 === 'gradle' || t0 === './gradlew') && t1 === 'test') return true
+  if ((t0 === 'go' || t0 === 'cargo' || t0 === 'dotnet' || t0 === 'mvn' || t0 === 'gradle' || t0 === './gradlew') && t1 === 'test') return true
   if ((t0 === 'python' || t0 === 'python3') && t1 === '-m' && t2 === 'pytest') return true
   if (t0 === 'uv' && t1 === 'run' && t2 === 'pytest') return true
   if ((t0 === 'pnpm' || t0 === 'npm' || t0 === 'yarn') && (t1 === 'test' || (t1 === 'run' && t2 === 'test'))) return true
@@ -1966,4 +1688,21 @@ export function extractCommandTextFromArgs(toolName: string, args: unknown): str
   if (args.sandbox_permissions !== undefined) return undefined
   const raw = args.command
   return typeof raw === 'string' && raw.trim().length > 0 ? raw : undefined
+}
+
+/**
+ * Report truly unexpected fallback errors in headless practice helpers without `ctx`,
+ * while keeping benign expected errno/JSON fallback paths silent.
+ */
+export function reportPracticeUnexpectedFallback(
+  scope: string,
+  error: unknown,
+  allowedCodes?: ReadonlySet<string>,
+): void {
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : undefined
+  if (code !== undefined && allowedCodes?.has(code) === true) return
+  if (allowedCodes === undefined && error instanceof SyntaxError) return
+  console.warn(`practice: unexpected ${scope} fallback (${error instanceof Error ? error.message : String(error)})`)
 }

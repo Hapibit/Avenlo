@@ -2,6 +2,7 @@
  * Header toolbar, teaching-style radiogroup, style-replay banner, runtime error banner,
  * and fullscreen lab toolbar for `ExplainWidgetCard`.
  */
+import { memo } from 'react'
 import type * as React from 'react'
 import { IconEllipsisOutlineRegular, Menu, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ExplainRuntimeError } from './bridge.ts'
@@ -28,7 +29,7 @@ export interface ExplainTeachingStyleSwitcherProps {
  * @param props - Active style, busy flag, locale lookup, and style-change callbacks.
  * @returns Radiogroup element or `null` when style persistence is unavailable.
  */
-export function ExplainTeachingStyleSwitcher({
+export const ExplainTeachingStyleSwitcher = memo(function ExplainTeachingStyleSwitcher({
   t,
   enabled,
   teachingStyle,
@@ -94,7 +95,7 @@ export function ExplainTeachingStyleSwitcher({
       ))}
     </div>
   )
-}
+})
 
 /** Props for {@link ExplainStyleReplayBanner}. */
 export interface ExplainStyleReplayBannerProps {
@@ -109,7 +110,7 @@ export interface ExplainStyleReplayBannerProps {
  * @param props - Offered style, replay callback, and dismiss callback.
  * @returns Status banner element or `null`.
  */
-export function ExplainStyleReplayBanner({
+export const ExplainStyleReplayBanner = memo(function ExplainStyleReplayBanner({
   t,
   styleReplayOffer,
   onReplayWithStyle,
@@ -144,7 +145,7 @@ export function ExplainStyleReplayBanner({
       </button>
     </div>
   )
-}
+})
 
 /** Props for {@link ExplainRuntimeErrorBanner}. */
 export interface ExplainRuntimeErrorBannerProps {
@@ -159,7 +160,7 @@ export interface ExplainRuntimeErrorBannerProps {
  * @param props - Captured error list and repair/dismiss callbacks.
  * @returns Alert banner or `null` when no errors are recorded.
  */
-export function ExplainRuntimeErrorBanner({
+export const ExplainRuntimeErrorBanner = memo(function ExplainRuntimeErrorBanner({
   t,
   runtimeErrors,
   onRequestFix,
@@ -199,7 +200,7 @@ export function ExplainRuntimeErrorBanner({
       </div>
     </div>
   )
-}
+})
 
 /** Props for {@link ExplainCardHeader}. */
 export interface ExplainCardHeaderProps {
@@ -225,7 +226,7 @@ export interface ExplainCardHeaderProps {
  * @param props - Header copy, control states, overflow menu entries, and action callbacks.
  * @returns Card header element.
  */
-export function ExplainCardHeader({
+export const ExplainCardHeader = memo(function ExplainCardHeader({
   t,
   title,
   summary,
@@ -301,7 +302,7 @@ export function ExplainCardHeader({
       </div>
     </div>
   )
-}
+})
 
 /** Props for {@link ExplainLabToolbar}. */
 export interface ExplainLabToolbarProps {
@@ -324,7 +325,7 @@ export interface ExplainLabToolbarProps {
  * @param props - Widget title/summary, companion pill state, repair action flag, and modal controls.
  * @returns Expanded lab toolbar element.
  */
-export function ExplainLabToolbar({
+export const ExplainLabToolbar = memo(function ExplainLabToolbar({
   t,
   title,
   summary,
@@ -392,4 +393,4 @@ export function ExplainLabToolbar({
       </div>
     </div>
   )
-}
+})

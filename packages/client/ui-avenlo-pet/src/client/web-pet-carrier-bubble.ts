@@ -482,7 +482,13 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
     const releaseBtnPointerCapture = (): void => {
       if (capturedPointerId !== undefined && btn.isConnected && typeof btn.hasPointerCapture === 'function'
         && btn.hasPointerCapture(capturedPointerId)) {
-        try { btn.releasePointerCapture(capturedPointerId) } catch (_capErr) { /* Pointer already released. */ }
+        try {
+          btn.releasePointerCapture(capturedPointerId)
+        } catch (error) {
+          if (!(error instanceof DOMException)) {
+            console.debug('[ui-avenlo-pet] bubble releasePointerCapture fallback:', error)
+          }
+        }
       }
       capturedPointerId = undefined
     }
@@ -573,7 +579,11 @@ export function createPetBubbleController(host: WebPetBubbleHost): WebPetBubbleC
         try {
           btn.setPointerCapture(pointerId)
           capturedPointerId = pointerId
-        } catch (_capErr) { /* Synthetic event without active pointer. */ }
+        } catch (error) {
+          if (!(error instanceof DOMException)) {
+            console.debug('[ui-avenlo-pet] bubble setPointerCapture fallback:', error)
+          }
+        }
       }
       startHoldTimer()
     })

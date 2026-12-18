@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type JSX, type ReactNode } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { KnowledgeProfileConfig } from './embedding-settings.ts'
 import type { KnowledgeUiKey } from './locales.ts'
@@ -99,8 +99,6 @@ interface Props {
  * @returns Either the remote RAGFlow configuration card or the local knowledge engine cards.
  */
 export function RagflowSettings({ controls, workspaceId, t, onChanged, onActiveChange, children }: Props): JSX.Element {
-  const [info, setInfo] = useState<Connection | null>(null)
-  const [failed, setFailed] = useState(false)
   const [retry, setRetry] = useState(0)
   const [disabledLocally, setDisabledLocally] = useState(false)
   const [disabledNotice, setDisabledNotice] = useState(false)
@@ -108,15 +106,17 @@ export function RagflowSettings({ controls, workspaceId, t, onChanged, onActiveC
   const [pendingMessage, setPendingMessage] = useState<KnowledgeUiKey | null>(null)
   const activeChangeRef = useRef(onActiveChange)
   activeChangeRef.current = onActiveChange
-  useEffect(() => {
-    void retry
-    if (controls === undefined) return
-    const request = new AbortController()
-    void controls.connection(request.signal).then((result) => {
-      if (!request.signal.aborted) { setInfo(result); setFailed(false) }
-    }, () => { if (!request.signal.aborted) setFailed(true) })
-    return () => { request.abort() }
-  }, [controls, retry])
+  const connectionResource = useAbortableResource<Connection | null>(
+    signal => (controls === undefined ? Promise.resolve(null) : controls.connection(signal)),
+    [controls],
+    { enabled: controls !== undefined, initialData: null },
+  )
+  const info = connectionResource.data
+  const failed = connectionResource.error !== null
+  const refreshConnection = (): void => {
+    connectionResource.refresh()
+    setRetry(value => value + 1)
+  }
   const effectiveActive = info !== null && info.active && !disabledLocally
   useEffect(() => {
     if (controls === undefined) {
@@ -127,7 +127,7 @@ export function RagflowSettings({ controls, workspaceId, t, onChanged, onActiveC
   }, [controls, effectiveActive, info])
   if (controls === undefined) return <>{children}</>
   if (failed) return <div className={css.feedback} role="alert">{t('statusUnavailable')}
-    <Button variant="outline" size="sm" onClick={() => { setRetry(value => value + 1) }}>{t('retryStatus')}</Button></div>
+    <Button variant="outline" size="sm" onClick={refreshConnection}>{t('retryStatus')}</Button></div>
   if (info === null) return <p role="status" className={css.hint}>{t('ragflowLoading')}</p>
   if (!effectiveActive) {
     return <>
@@ -163,12 +163,12 @@ export function RagflowSettings({ controls, workspaceId, t, onChanged, onActiveC
       setDisabledNotice(true)
       setPendingDataset(null)
       setPendingMessage(null)
-      setRetry(value => value + 1)
+      refreshConnection()
       onChanged()
     }}
     onChanged={(nextMessage) => {
       setPendingMessage(nextMessage ?? null)
-      setRetry(value => value + 1)
+      refreshConnection()
       onChanged()
     }}
   />

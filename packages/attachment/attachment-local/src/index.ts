@@ -17,6 +17,8 @@ import type {
 } from '@deepseek-ai/dsh-attachment'
 import { dshCachePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { NormalizationPolicy } from './normalization.ts'
+import { requireSharp } from './sharp.ts'
+import { encodeFirstWithinLimit, encodingLadder, isExhaustedEncoding } from './encoding.ts'
 import { CompressionLimiter, compressionFailure } from './compression-limiter.ts'
 import { commitPreparedImageFile, normalizedImagePath, prepareImageFile, readImageFile, validateImageFile } from './store.ts'
 import {
@@ -145,6 +147,27 @@ class SharedRequest<T> {
 
 /** Persistent content-addressed local attachment store. */
 export class LocalAttachmentStore extends AttachmentStore {
+  /** Encode an ephemeral screen image in RAM. Do not commit attachments or write the variant cache. */
+  async encodePreviewJpeg(data: Uint8Array, maxBytes: number): Promise<Uint8Array | undefined> {
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0 || data.byteLength === 0) return undefined
+    return this.compression.run(async () => {
+      const sharp = requireSharp()
+      const raster = sharp(data, { failOn: 'error', limitInputPixels: this.imageLimits.maxImagePixels })
+      const meta = await raster.metadata()
+      const srcWidth = meta.width
+      const preferDirectFit = (srcWidth > 1920 && maxBytes <= 190 * 1024)
+        || maxBytes < 128 * 1024
+        || (srcWidth > 1280 && maxBytes <= 190 * 1024 && data.byteLength > maxBytes * 3)
+      const widths = preferDirectFit ? [896, 854] : [1280, 854]
+      for (const width of widths) {
+        const scaled = raster.clone().resize({ width, height: Math.round(width * 9 / 16), fit: 'inside', withoutEnlargement: true })
+        const encoded = await encodeFirstWithinLimit(encodingLadder(scaled, false), maxBytes)
+        if (!isExhaustedEncoding(encoded)) return encoded.data
+      }
+      return undefined
+    })
+  }
+
   static Config: z<Config> = z.object({
     dshHome: z.string(),
     maxImageBytes: z.number().step(1).min(1).default(DEFAULT_MAX_IMAGE_BYTES),

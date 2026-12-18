@@ -3,6 +3,7 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { curateAceDeltaMerge } from './ace-curator.ts'
 import { refuseSecrets } from './evolution.ts'
+import { isAbortError, pickDefined, sameMemoryScope } from './internal-helpers.ts'
 import type {
   MemoryDraft,
   MemoryDreamHygieneResult,
@@ -10,7 +11,6 @@ import type {
   MemoryId,
   MemoryProposal,
   MemoryRecord,
-  MemoryScope,
   MemorySource,
 } from './types.ts'
 
@@ -36,6 +36,12 @@ export interface DreamHygieneDraftSink {
   readonly stageMergeDraft: (proposal: MemoryProposal, signal: AbortSignal) => Promise<MemoryDraft | undefined>
   /** 可选：列出因反复被更正或忽略而可靠性偏低的程序性记忆 ID（只读诊断，绝不静默删除）。 */
   readonly listLowReliabilityProceduralIds?: () => readonly MemoryId[]
+  /** 可选：列出可清理的零命中过期短期非置顶、非 `T0_OWNER` 记忆 ID。 */
+  readonly listExpiredShortTermIds?: () => readonly MemoryId[]
+  /** 可选：将长期零命中过期短期记忆移入待审/清理态（绝不静默删除，并豁免 `T0_OWNER`/pinned）。 */
+  readonly cleanupExpiredShortTermIds?: (ids: readonly MemoryId[], signal: AbortSignal) => Promise<readonly MemoryId[]>
+  /** 可选：判断合并结果正文是否命中已遗忘墓碑，防止 Auto-Dream 复活被删记忆。 */
+  readonly isTombstonedText?: (text: string, scope: MemoryRecord['scope']) => boolean
 }
 
 /**
@@ -62,22 +68,6 @@ function clampMaxDrafts(maxDrafts: number | undefined): number {
     MAX_DREAM_HYGIENE_DRAFTS_LIMIT,
     Math.max(MIN_DREAM_HYGIENE_DRAFTS_PER_RUN, Math.floor(maxDrafts)),
   )
-}
-
-function sameScope(first: MemoryScope, second: MemoryScope): boolean {
-  if (first.kind !== second.kind) return false
-  if (first.kind === 'global') return true
-  if (first.kind === 'workspace' && second.kind === 'workspace') {
-    return first.workspaceId === second.workspaceId
-  }
-  if (first.kind === 'session' && second.kind === 'session') {
-    return first.sessionId === second.sessionId
-  }
-  return false
-}
-
-function isAbortError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
 }
 
 function isLeaseExpiredError(error: unknown): boolean {
@@ -120,7 +110,7 @@ function resolveEligibleCluster(
   }
 
   for (const record of records) {
-    if (record.category !== canonical.category || !sameScope(record.scope, canonical.scope)) {
+    if (record.category !== canonical.category || !sameMemoryScope(record.scope, canonical.scope)) {
       return undefined
     }
   }
@@ -155,19 +145,12 @@ function buildMergeProposal(
     scope: { ...canonical.scope },
     merge: [...memberIds],
     trustTier: 'T2_CONSOLIDATED',
-    ...(canonical.domain === undefined ? {} : { domain: canonical.domain }),
-    ...(canonical.kind === undefined ? {} : { kind: canonical.kind }),
-    ...(canonical.topic === undefined ? {} : { topic: canonical.topic }),
+    ...pickDefined({ domain: canonical.domain, kind: canonical.kind, topic: canonical.topic }),
     source,
   }
 }
 
-/**
- * 判断待审草稿列表中是否已存在与目标聚类等价或重叠的合并/替换草稿，保障重复 Auto-Dream 执行的 100% 幂等性。
- * @param pendingDrafts - 当前尚未审批的待审草稿列表。
- * @param memberIds - 目标重复聚类的成员记忆 ID 列表。
- * @returns 存在与 `memberIds` 重叠至少 2 项或集合等价的 `merge` 草稿，或 `replaces` 命中任一成员时返回 true。
- */
+/** 判断待审草稿列表中是否已存在与目标聚类等价或重叠的合并/替换草稿。 */
 export function hasEquivalentPendingMergeDraft(
   pendingDrafts: readonly MemoryDraft[],
   memberIds: readonly MemoryId[],
@@ -195,12 +178,7 @@ export function hasEquivalentPendingMergeDraft(
   return false
 }
 
-/**
- * 执行 Auto-Dream 2.0 安全维护暂存：读取健康报告中的重复记忆聚类，经幂等、同作用域同类别与凭据安全检查后，
- * 仅暂存可人工审阅的合并草稿，绝不静默删除或覆写任何用户记忆。
- * @param params - 维护暂存适配器、取消信号、单次草稿上限与来源上下文。
- * @returns 健康报告、本次新暂存的合并草稿回执与幂等跳过的聚类计数。
- */
+/** 执行 Auto-Dream 2.0 安全维护暂存：仅暂存可人工审阅的合并草稿，绝不静默删除或覆写记忆。 */
 export async function runDreamHygieneStaging(
   params: RunDreamHygieneStagingParams,
 ): Promise<MemoryDreamHygieneResult> {
@@ -240,7 +218,7 @@ export async function runDreamHygieneStaging(
 
     const curated = curateAceDeltaMerge(eligible.records, rawMergedText, MAX_MERGED_TEXT_BYTES)
     const mergedText = curated.mergedText
-    if (!isSafeMergedText(mergedText)) {
+    if (!isSafeMergedText(mergedText) || params.sink.isTombstonedText?.(mergedText, eligible.canonical.scope) === true) {
       continue
     }
 
@@ -279,10 +257,21 @@ export async function runDreamHygieneStaging(
   }
 
   const flakyProceduralIds = params.sink.listLowReliabilityProceduralIds?.() ?? []
+  const expiredCandidates = params.sink.listExpiredShortTermIds?.() ?? []
+  let expiredShortTermIds: readonly MemoryId[] = expiredCandidates
+  if (expiredCandidates.length > 0 && params.sink.cleanupExpiredShortTermIds !== undefined) {
+    expiredShortTermIds = await params.sink.cleanupExpiredShortTermIds(expiredCandidates, params.signal)
+  }
+  const finalReport = expiredShortTermIds.length > 0 && params.sink.cleanupExpiredShortTermIds !== undefined
+    ? params.sink.inspectHealth()
+    : report
   return {
-    report,
+    report: finalReport,
     stagedDrafts,
     skippedExisting,
-    ...(flakyProceduralIds.length > 0 ? { flakyProceduralIds } : {}),
+    ...pickDefined({
+      flakyProceduralIds: flakyProceduralIds.length > 0 ? flakyProceduralIds : undefined,
+      expiredShortTermIds: expiredShortTermIds.length > 0 ? expiredShortTermIds : undefined,
+    }),
   }
 }

@@ -66,8 +66,30 @@ export function logicalLibraryOriginalPath(candidate: string): string {
   const normalized = candidate.replace(/\\/gu, '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
   const prefix = `${KNOWLEDGE_ORIGINAL_DIRECTORY}/`
   if (!normalized.startsWith(prefix)) throw new UnavailableOriginalError()
-  assertKnowledgeUploadName(normalized.slice(prefix.length))
+  const suffix = normalized.slice(prefix.length)
+  if (suffix.length === 0 || suffix.length > 1024) throw new UnavailableOriginalError()
+  for (const segment of suffix.split('/')) {
+    assertKnowledgeUploadName(segment)
+  }
   return normalized
+}
+
+/**
+ * Resolve and validate the logical `.avenlo/knowledge/` path for an incoming upload or linked-folder sync.
+ * @param allowNested - Whether multi-segment relative paths are permitted (standalone libraries only).
+ * @param upload - Upload metadata holding `name` and optional `linkedRelativePath`.
+ * @returns Validated POSIX logical path under `.avenlo/knowledge/`.
+ */
+export function resolveUploadLogicalPath(
+  allowNested: boolean,
+  upload: Pick<WorkspaceKnowledgeUpload, 'name' | 'linkedRelativePath'>,
+): string {
+  if (allowNested && upload.linkedRelativePath !== undefined) {
+    const cleanRel = upload.linkedRelativePath.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '')
+    return logicalLibraryOriginalPath(`${KNOWLEDGE_ORIGINAL_DIRECTORY}/${cleanRel}`)
+  }
+  assertKnowledgeUploadName(upload.name)
+  return `${KNOWLEDGE_ORIGINAL_DIRECTORY}/${upload.name}`
 }
 
 /**
@@ -130,7 +152,7 @@ export async function stageOriginal(
 export async function discardOriginal(directory: string, slot: string): Promise<void> {
   const target = originalSlot(directory, slot)
   await assertRealpathInsideWorkspace(directory, target)
-  await rm(target, { recursive: true, force: true })
+  await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 }
 
 async function originalFile(

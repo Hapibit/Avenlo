@@ -1,10 +1,8 @@
 /** 高频只读搭子工具的模型侧紧凑文本/JSON 渲染，不改变 execute() 结构化返回与 schema 契约。 */
 
-type JsonRecord = Record<string, unknown>
+import { isRecord } from './shared.ts'
 
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
+type JsonRecord = Record<string, unknown>
 
 function parseJson(raw: string): unknown {
   try {
@@ -173,28 +171,21 @@ function compactPromiseItem(item: JsonRecord): JsonRecord {
   return out
 }
 
-function compactPlanItem(item: JsonRecord): JsonRecord {
-  const out: JsonRecord = { start: item.start, end: item.end, activity: item.activity }
-  const location = nonEmptyString(item.location)
-  if (location !== undefined) out.location = location
-  const detail = nonEmptyString(item.detail)
-  if (detail !== undefined) out.detail = detail
-  const withWho = nonEmptyString(item.with)
-  if (withWho !== undefined) out.with = withWho
+function assignNonEmptyStrings(out: JsonRecord, src: JsonRecord, keys: readonly string[]): JsonRecord {
+  for (const key of keys) {
+    const val = nonEmptyString(src[key])
+    if (val !== undefined) out[key] = val
+  }
   return out
+}
+
+function compactPlanItem(item: JsonRecord): JsonRecord {
+  return assignNonEmptyStrings({ start: item.start, end: item.end, activity: item.activity }, item, ['location', 'detail', 'with'])
 }
 
 function compactDayPlan(raw: unknown): JsonRecord | null {
   if (!isRecord(raw)) return null
-  const out: JsonRecord = { date: raw.date }
-  const title = nonEmptyString(raw.title)
-  if (title !== undefined) out.title = title
-  const mood = nonEmptyString(raw.mood)
-  if (mood !== undefined) out.mood = mood
-  const dayType = nonEmptyString(raw.dayType)
-  if (dayType !== undefined) out.dayType = dayType
-  const hint = nonEmptyString(raw.hint)
-  if (hint !== undefined) out.hint = hint
+  const out = assignNonEmptyStrings({ date: raw.date }, raw, ['title', 'mood', 'dayType', 'hint'])
   const itemsPage = compactPage(raw.items, compactPlanItem, false)
   if (itemsPage !== undefined) out.items = itemsPage
   if (isRecord(raw.itemsReadMore)) out.itemsReadMore = raw.itemsReadMore
@@ -345,12 +336,10 @@ export function renderCompanionBodyOutput(args: { action?: string }, resultJson:
     if (physParts.length > 0) lines.push(`physical: ${physParts.join(', ')}`)
   }
 
-  const stateText = formatMetricList(parsed.state)
-  if (stateText !== undefined) lines.push(`state: ${stateText}`)
-  const derivedText = formatMetricList(parsed.derived)
-  if (derivedText !== undefined) lines.push(`derived: ${derivedText}`)
-  const neuroText = formatMetricList(parsed.neurotransmitters)
-  if (neuroText !== undefined) lines.push(`neurotransmitters: ${neuroText}`)
+  for (const key of ['state', 'derived', 'neurotransmitters'] as const) {
+    const text = formatMetricList(parsed[key])
+    if (text !== undefined) lines.push(`${key}: ${text}`)
+  }
 
   if (isRecord(parsed.hormones)) {
     const hormoneParts = Object.entries(parsed.hormones)

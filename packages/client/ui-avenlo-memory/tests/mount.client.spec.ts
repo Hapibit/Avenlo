@@ -581,3 +581,44 @@ it('forwards listEscalations and acknowledgeEscalation through companion Remote 
     await fiber.dispose()
   } finally { await fallback.ctx.fiber.dispose() }
 })
+
+it('wires correctWithIntent to Session Remote and gracefully falls back to legacy correct when omitted', async () => {
+  // 1. Remote exposes correctWithIntent -> forwards evolutionIntent & unwraps reply
+  const withIntent = await fixture()
+  try {
+    const correct = vi.fn(async () => ({ ok: true as const, value: { cancelled: false as const } }))
+    const correctWithIntent = vi.fn(async () => ({ ok: true as const, value: { cancelled: true as const } }))
+    Object.assign(withIntent.ctx.get('remote.avenloMemory') as object, { correct, correctWithIntent })
+
+    const fiber = withIntent.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+    const entry = withIntent.ctx.slots.entries('conversation.session.header.utilities').find(item => item.component === MemoryEntry)!
+    const injected = Reflect.apply(entry.inject!, undefined, ['sess-intent' as SessionId]) as MemoryEntryInjected
+    const signal = new AbortController().signal
+
+    const result = await injected.correctWithIntent?.('rec-1' as MemoryId, '状态已更新', '2026-12-31', 'change', signal)
+    expect(result).toEqual({ cancelled: true })
+    expect(correctWithIntent).toHaveBeenCalledWith('sess-intent', 'rec-1', '状态已更新', '2026-12-31', 'change', signal)
+    expect(correct).not.toHaveBeenCalled()
+    await fiber.dispose()
+  } finally { await withIntent.ctx.fiber.dispose() }
+
+  // 2. Remote omits correctWithIntent -> falls back cleanly to legacy correct
+  const legacyOnly = await fixture()
+  try {
+    const correct = vi.fn(async () => ({ ok: true as const, value: { cancelled: false as const } }))
+    Object.assign(legacyOnly.ctx.get('remote.avenloMemory') as object, { correct })
+
+    const fiber = legacyOnly.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+    const entry = legacyOnly.ctx.slots.entries('conversation.session.header.utilities').find(item => item.component === MemoryEntry)!
+    const injected = Reflect.apply(entry.inject!, undefined, ['sess-legacy' as SessionId]) as MemoryEntryInjected
+    const signal = new AbortController().signal
+
+    await expect(injected.correctWithIntent?.('rec-2' as MemoryId, '纠正错别字', undefined, 'correct', signal)).resolves.toEqual({
+      cancelled: false,
+    })
+    expect(correct).toHaveBeenCalledWith('sess-legacy', 'rec-2', '纠正错别字', undefined, signal)
+    await fiber.dispose()
+  } finally { await legacyOnly.ctx.fiber.dispose() }
+})

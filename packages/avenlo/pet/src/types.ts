@@ -388,3 +388,9 @@ export interface PetLimits {
   actionWaitMs: number
 }
 export type { PetBalanceResult } from './balance.ts'
+export type {
+  BuildFileOrganizePreviewOptions,
+  FileOrganizePreviewPlan,
+  FileOrganizePreviewPlanItem,
+  FileOrganizeReversibilityLevel,
+} from './organizer-preview.ts'

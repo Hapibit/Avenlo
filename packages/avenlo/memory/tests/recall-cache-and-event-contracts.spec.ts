@@ -22,7 +22,7 @@ import { MemoryStore, MAX_BM25_CACHE, writeRecent } from '../src/store.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'avenlo-voice': { kind: 'avenlo-voice' }
+    'avenlo-voice': { kind: 'avenlo-voice'; skydive?: true }
   }
 }
 
@@ -574,7 +574,7 @@ describe('Dual memory events and verified Omni ASR / pet owner confirmation cont
     expect(changedEvents).toEqual([])
   })
 
-  it('verifies avenlo-voice messages through avenloVoicePresence.verifiedAsrTextForMessage into userQuestions while rejecting unverified voice handoffs', async () => {
+  it('verifies avenlo-voice messages via avenloVoicePresence for direct owner writes, rejects unverified handoffs, and still confirms sensitive facts', async () => {
     const root = await createTempDir()
     vi.stubEnv('DSH_HOME', root)
     const ctx = new Context()
@@ -633,58 +633,44 @@ describe('Dual memory events and verified Omni ASR / pet owner confirmation cont
     expect(firstResult?.isError).toBe(true)
     expect(questionCount).toBe(0)
 
-    // 2. Verified ASR text registered on avenloVoicePresence -> treated as direct: false candidate entering userQuestions!
+    // 2. Verified ASR text registered on avenloVoicePresence -> treated as direct owner input without userQuestions!
     const verifiedMsg = createUserMessage({
       content: [{ type: 'text', text: '[voice handoff summary wrapper]' }],
       source: { kind: 'avenlo-voice' },
     })
     verifiedMap.set(`${agent.session.id}:${verifiedMsg.id}`, '请记住我喜欢茉莉花茶')
 
-    // First attempt: user clicks '取消' -> cancelled cleanly without saving
-    selectedChoice = '取消'
     adapter.nextCall = {
       name: 'avenlo_memory_remember',
       args: { category: 'user_fact', text: '我喜欢茉莉花茶', detail: '已核实语音原话', nature: 'reported' },
     }
     agent.followup(verifiedMsg)
     await agent.whenIdle()
+    const directResult = agent.session.snapshotEvents().findLast(e => e.type === 'tool/result')?.data.message
+    expect(directResult?.isError).not.toBe(true)
+    expect(questionCount).toBe(0)
+
+    // 3. Verified ASR text with sensitive health content STILL enters userQuestions and respects cancellation.
+    const verifiedSensitiveMsg = createUserMessage({
+      content: [{ type: 'text', text: '[voice handoff summary wrapper 2]' }],
+      source: { kind: 'avenlo-voice' },
+    })
+    verifiedMap.set(`${agent.session.id}:${verifiedSensitiveMsg.id}`, '记住我有糖尿病')
+    selectedChoice = '取消'
+    adapter.nextCall = {
+      name: 'avenlo_memory_remember',
+      args: { category: 'user_fact', text: '我有糖尿病', detail: '已核实语音原话', nature: 'reported' },
+    }
+    agent.followup(verifiedSensitiveMsg)
+    await agent.whenIdle()
     const cancelledResult = agent.session.snapshotEvents().findLast(e => e.type === 'tool/result')?.data.message
     expect(cancelledResult?.isError).not.toBe(true)
     expect(questionCount).toBe(1)
     expect(JSON.stringify(cancelledResult)).toMatch(/cancelled[^a-z]+true/u)
 
-    // Second attempt: user clicks '保存记忆' -> saved into store!
-    const verifiedMsg2 = createUserMessage({
-      content: [{ type: 'text', text: '[voice handoff summary wrapper 2]' }],
-      source: { kind: 'avenlo-voice' },
-    })
-    verifiedMap.set(`${agent.session.id}:${verifiedMsg2.id}`, '请记住我喜欢茉莉花茶')
-    const secondExpectedSeq = () =>
-      agent.session.snapshotEvents().findLast(e => e.type === 'user/message')?.seq
-    selectedChoice = '保存记忆'
-    const origStream = adapter.stream.bind(adapter)
-    vi.spyOn(adapter, 'stream').mockImplementationOnce(async function* (req) {
-      adapter.nextCall = {
-        name: 'avenlo_memory_remember',
-        args: {
-          category: 'user_fact',
-          text: '我喜欢茉莉花茶',
-          detail: '已核实语音原话',
-          nature: 'reported',
-          source_seq: secondExpectedSeq(),
-        },
-      }
-      yield* origStream(req)
-    })
-    agent.followup(verifiedMsg2)
-    await agent.whenIdle()
-    const approvedResult = agent.session.snapshotEvents().findLast(e => e.type === 'tool/result')?.data.message
-    expect(approvedResult?.isError).not.toBe(true)
-    expect(questionCount).toBe(2)
-
     const reopened = await MemoryStore.open(join(root, 'avenlo', 'memory'))
     cleanup.push(() => { reopened.close() })
-    expect(reopened.listApproved({ sessionId: agent.session.id }).map(r => r.text)).toContain('我喜欢茉莉花茶')
+    expect(reopened.listApproved({ sessionId: agent.session.id }).map(r => r.text)).toEqual(['我喜欢茉莉花茶'])
   })
 
   it('verifies avenlo-pet messages via avenloPetPresence for direct owner writes and rejects unverified pet messages', async () => {

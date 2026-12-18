@@ -4,6 +4,7 @@
 
 export type { CodeToolbarLabels } from './CodeToolbar.tsx'
 export { StateDot } from './StateDot.tsx'
+export { mountVoiceCloud } from './voice-cloud.ts'
 export type { StateDotState } from './StateDot.tsx'
 export { DisclosureRow } from './DisclosureRow.tsx'
 export type { DisclosureRowProps } from './DisclosureRow.tsx'
@@ -118,3 +119,19 @@ export {
 export { GuideArtworkBrowser, GuideArtworkFiles } from './guide-artwork.tsx'
 export { ImageLightbox } from './ImageLightbox.tsx'
 export type { ImageLightboxLabels } from './ImageLightbox.tsx'
+export { SelectMenu } from './SelectMenu.tsx'
+export type { SelectMenuOption, SelectMenuProps, SelectMenuSize } from './SelectMenu.tsx'
+export { ActionMenu } from './ActionMenu.tsx'
+export type { ActionMenuItem, ActionMenuProps } from './ActionMenu.tsx'
+export { RangeField } from './RangeField.tsx'
+export type { RangeFieldProps } from './RangeField.tsx'
+export { useAbortableResource } from './useAbortableResource.ts'
+export type { AbortableResourceResult, UseAbortableResourceOptions } from './useAbortableResource.ts'
+export {
+  callOptionalMethod,
+  getOptionalMethod,
+  isPlainRecord,
+  pickDefined,
+  unwrapDynamicReply,
+} from './dynamic-rpc.ts'
+export type { DefinedProperties, DynamicReply, OptionalMethod } from './dynamic-rpc.ts'

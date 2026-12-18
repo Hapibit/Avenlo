@@ -9,9 +9,12 @@ import {
   type ConfigureCall,
   type LlmCallControls,
   type LlmResolvedModelInfo,
-  type ReasoningEffortId,
   type RequestMessage,
+  type ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
+import { errnoCode, isRecord, pickDefined, stripAsciiControls } from './shared.ts'
+
+export { stripAsciiControls }
 
 const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
 
@@ -25,31 +28,52 @@ export function readOptionalService(ctx: Context, name: string): unknown {
   return ctx.get(name)
 }
 
+function errorKindLabel(error: unknown): string {
+  return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+}
+
+/**
+ * Emit optional diagnostic telemetry through Cordis `ctx.logger.debug` when present,
+ * falling back to stderr `console.warn` only for unexpected non-abort faults when `ctx` is absent.
+ */
+export function debugPetOptionalError(ctx: Context | undefined, scope: string, error: unknown): void {
+  if (error instanceof DOMException && error.name === 'AbortError') return
+  if (ctx !== undefined) {
+    const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
+    if (typeof logger?.debug === 'function') {
+      logger.debug('pet: optional %s fallback (%s)', scope, errorKindLabel(error))
+      return
+    }
+  }
+  console.warn(`pet: optional ${scope} fallback (${errorKindLabel(error)})`)
+}
+
+/**
+ * Report truly unexpected fallback errors in `ctx`-less storage/worker helpers while keeping
+ * expected errno/abort cleanup paths silent.
+ */
+export function reportPetUnexpectedFallback(
+  scope: string,
+  error: unknown,
+  allowedCodes?: ReadonlySet<string>,
+): void {
+  if (error instanceof DOMException && error.name === 'AbortError') return
+  const code = errnoCode(error)
+  if (code !== undefined && allowedCodes?.has(code) === true) return
+  console.warn(`pet: unexpected ${scope} fallback (${errorKindLabel(error)})`)
+}
+
 /**
  * Narrow an unknown value to a non-null plain object record.
  * @param value - Unknown value to inspect.
  * @returns Value cast as `Record<string, unknown>`, or `undefined` if primitive or null.
  */
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
+  return isRecord(value) ? value : undefined
 }
 
 function isSelectionModelService(value: unknown): value is { currentSelection(): { provider?: string; model?: string } } {
   return typeof value === 'object' && value !== null && 'currentSelection' in value && typeof value.currentSelection === 'function'
-}
-
-/**
- * Replace ASCII control characters (`0x00`–`0x1f`, `0x7f`) with spaces for safe single-line display.
- * @param value - Raw text string.
- * @returns Sanitized text string without ASCII control codes.
- */
-export function stripAsciiControls(value: string): string {
-  let out = ''
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0
-    out += code <= 0x1f || code === 0x7f ? ' ' : ch
-  }
-  return out
 }
 
 const DSML_OR_TOOL_BLOCK_RE = new RegExp([
@@ -352,8 +376,8 @@ export function readCompanionPersonaContext(
       try {
         const teachingHint = formatTeachingStyleHint(service.teachingStyle.call(service))
         if (teachingHint) parts.push(`教学偏好:${teachingHint}`)
-      } catch {
-        /* ignore optional teachingStyle failures */
+      } catch (error: unknown) {
+        debugPetOptionalError(ctx, 'companion-teaching-style', error)
       }
     }
     return parts.length > 0 ? parts.join('；') : undefined
@@ -432,12 +456,12 @@ export function readCompanionAmbient(ctx: Context, sessionId?: string): {
         .slice(0, 2)
       : []
     if (activity === undefined && resting === undefined && summary === undefined && promises.length === 0) return undefined
-    return {
-      ...(activity === undefined ? {} : { activity }),
-      ...(resting === undefined ? {} : { resting }),
-      ...(summary === undefined ? {} : { summary }),
-      ...(promises.length === 0 ? {} : { duePromises: promises }),
-    }
+    return pickDefined({
+      activity,
+      resting,
+      summary,
+      duePromises: promises.length === 0 ? undefined : promises,
+    })
   } catch (error) {
     ctx.logger.warn('桌宠：读取搭子此刻状态失败', error instanceof Error ? error.name : typeof error)
     return undefined
@@ -485,9 +509,11 @@ export function recordOptionalEphemeralMemoryCue(
       const fn = service[method]
       if (typeof fn === 'function') {
         try {
-          void Promise.resolve(fn.call(service, payload)).catch(() => undefined)
-        } catch {
-          /* ignore optional memory cue failures */
+          void Promise.resolve(fn.call(service, payload)).catch((error: unknown) => {
+            debugPetOptionalError(ctx, 'memory-cue', error)
+          })
+        } catch (error: unknown) {
+          debugPetOptionalError(ctx, 'memory-cue', error)
         }
         return
       }
@@ -540,6 +566,90 @@ export function buildEphemeralChatSystemPrompt(input: {
   ].join('\n')
 }
 
+/** Options for {@link runPetLlmFallbackStream}. */
+export interface PetLlmFallbackStreamOptions {
+  readonly ctx: Context
+  readonly agent?: Agent | undefined
+  readonly system: string
+  readonly messages: RequestMessage[]
+  readonly budgets: readonly number[]
+  readonly signal: AbortSignal
+  readonly shouldContinue?: () => boolean
+  readonly requireNoEphemeralHook?: boolean
+  readonly acceptMaxTokensFinish?: boolean
+  readonly allowUnfinishedText?: boolean
+}
+
+/** Shared budget-retry LLM streaming collector used by ephemeral chat, fallback whispers, and Tier-B proactive bubbles. */
+export async function runPetLlmFallbackStream(
+  options: PetLlmFallbackStreamOptions,
+): Promise<{
+  readonly text?: string
+  readonly attempts: number
+  readonly lastErrorDetail: string
+  readonly exhaustedMaxTokens: boolean
+  readonly missingLlm?: boolean
+  readonly missingModel?: boolean
+}> {
+  const { ctx, agent, signal, budgets, shouldContinue } = options
+  const isAborted = (): boolean => signal.aborted
+  const llm = ctx.get('llm')
+  if (llm === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingLlm: true }
+  const resolved = resolveModelSelection(ctx, agent)
+  if (resolved === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingModel: true }
+  let attempts = 0
+  let lastErrorDetail = ''
+  let exhaustedMaxTokens = false
+  for (const [attempt, budget] of budgets.entries()) {
+    const prepared = await llm.prepareCall(
+      { provider: resolved.provider, model: resolved.model, maxTokens: budget },
+      signal,
+      pickLowReasoningEffort,
+    )
+    if (options.requireNoEphemeralHook && prepared.streamEphemeral !== undefined) break
+    if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) break
+    attempts += 1
+    let deltaText = ''
+    let endedText = ''
+    let finishedStop = false
+    let hitMaxTokens = false
+    let streamErrorDetail = ''
+    const request = { ...prepared.config, system: options.system, messages: options.messages, signal }
+    const stream = prepared.streamEphemeral !== undefined ? prepared.streamEphemeral(request) : prepared.stream(request)
+    for await (const chunk of stream) {
+      if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) {
+        return { attempts, lastErrorDetail, exhaustedMaxTokens }
+      }
+      if (chunk.type === 'text-delta') deltaText += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block.type === 'text') endedText += chunk.block.text
+      else if (chunk.type === 'finish') {
+        finishedStop = chunk.reason.kind === 'stop'
+          || (options.acceptMaxTokensFinish === true && chunk.reason.kind === 'max-tokens')
+        hitMaxTokens = chunk.reason.kind === 'max-tokens'
+        if (chunk.reason.kind === 'error') {
+          const msg = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message.trim() : ''
+          const code = typeof chunk.reason.failure.code === 'string' ? chunk.reason.failure.code.trim() : ''
+          streamErrorDetail = msg || code || 'stream error'
+        }
+      }
+    }
+    if (streamErrorDetail) lastErrorDetail = streamErrorDetail
+    if (hitMaxTokens) exhaustedMaxTokens = true
+    const text = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
+    if (text.length > 0 && finishedStop) return { text, attempts, lastErrorDetail, exhaustedMaxTokens }
+    if (hitMaxTokens && attempt + 1 < budgets.length && text.length === 0) continue
+    if (options.allowUnfinishedText && text.length > 0) return { text, attempts, lastErrorDetail, exhaustedMaxTokens }
+    if (streamErrorDetail) break
+    return {
+      ...pickDefined({ text: finishedStop && text.length > 0 ? text : undefined }),
+      attempts,
+      lastErrorDetail,
+      exhaustedMaxTokens,
+    }
+  }
+  return { attempts, lastErrorDetail, exhaustedMaxTokens }
+}
+
 /**
  * Generate an ephemeral pet reply directly through `ctx.llm` when no root Agent ephemeral seam is available.
  * @param ctx - Host Cordis context.
@@ -559,62 +669,21 @@ export async function generateFallbackEphemeralChat(
   petName = '大肥鱼',
 ): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable'; reason?: string }> {
   if (signal.aborted) return { kind: 'unavailable' }
-  const llm = ctx.get('llm')
-  if (llm === undefined) return { kind: 'unavailable', reason: '模型服务暂未就绪，请稍后再试～' }
-  const resolved = resolveModelSelection(ctx, agent)
-  if (resolved === undefined) return { kind: 'unavailable', reason: '尚未配置默认模型，请先在设置中选好模型哦～' }
   try {
-    const messages: RequestMessage[] = [
-      { role: 'user' as const, content: [{ type: 'text' as const, text: userText }] },
-    ]
-    const budgets = [1024, 2048] as const
-    let lastErrorDetail = ''
-    let exhaustedMaxTokens = false
-    for (const [attempt, budget] of budgets.entries()) {
-      const prepared = await llm.prepareCall(
-        { provider: resolved.provider, model: resolved.model, maxTokens: budget },
-        signal,
-        pickLowReasoningEffort,
-      )
-      signal.throwIfAborted()
-      let deltaText = ''
-      let endedText = ''
-      let finishedStop = false
-      let hitMaxTokens = false
-      let streamErrorDetail = ''
-      const streamRequest = {
-        ...prepared.config,
-        system,
-        messages,
-        signal,
-      }
-      const chunkStream = prepared.streamEphemeral !== undefined
-        ? prepared.streamEphemeral(streamRequest)
-        : prepared.stream(streamRequest)
-      for await (const chunk of chunkStream) {
-        signal.throwIfAborted()
-        if (chunk.type === 'text-delta') deltaText += chunk.text
-        else if (chunk.type === 'block-end' && chunk.block.type === 'text') endedText += chunk.block.text
-        else if (chunk.type === 'finish') {
-          finishedStop = chunk.reason.kind === 'stop'
-          hitMaxTokens = chunk.reason.kind === 'max-tokens'
-          if (chunk.reason.kind === 'error') {
-            const msg = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message.trim() : ''
-            const code = typeof chunk.reason.failure.code === 'string' ? chunk.reason.failure.code.trim() : ''
-            streamErrorDetail = msg || code || 'stream error'
-          }
-        }
-      }
-      if (streamErrorDetail) lastErrorDetail = streamErrorDetail
-      if (hitMaxTokens) exhaustedMaxTokens = true
-      const text = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
-      if (text.length > 0 && finishedStop) return { kind: 'text', text }
-      if (hitMaxTokens && attempt + 1 < budgets.length && text.length === 0) continue
-      if (text.length > 0) return { kind: 'text', text }
-      if (streamErrorDetail) return { kind: 'unavailable', reason: sanitizeModelFailureReason(streamErrorDetail) }
-    }
-    if (lastErrorDetail) return { kind: 'unavailable', reason: sanitizeModelFailureReason(lastErrorDetail) }
-    if (exhaustedMaxTokens) {
+    const res = await runPetLlmFallbackStream({
+      ctx,
+      agent,
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+      budgets: [1024, 2048],
+      signal,
+      allowUnfinishedText: true,
+    })
+    if (res.missingLlm) return { kind: 'unavailable', reason: '模型服务暂未就绪，请稍后再试～' }
+    if (res.missingModel) return { kind: 'unavailable', reason: '尚未配置默认模型，请先在设置中选好模型哦～' }
+    if (res.text !== undefined) return { kind: 'text', text: res.text }
+    if (res.lastErrorDetail) return { kind: 'unavailable', reason: sanitizeModelFailureReason(res.lastErrorDetail) }
+    if (res.exhaustedMaxTokens) {
       const label = petName.trim() || '大肥鱼'
       return { kind: 'unavailable', reason: `${label}想太多超出了输出上限，再说一次试试～` }
     }

@@ -384,4 +384,24 @@ describe('graph-export domain module', () => {
     const emptyCanvasSvg = buildGraphSvgString([], [])
     expect(emptyCanvasSvg).toContain('viewBox="0 0 480 280"')
   })
+
+  it('escapes brackets and parentheses in Markdown footnote link text and URLs', () => {
+    const doc: GraphExportDocument = {
+      name: 'Escaped Footnotes',
+      nodes: [
+        {
+          id: 'n1',
+          label: 'Node 1',
+          x: 0,
+          y: 0,
+          sources: [
+            { kind: 'url', label: 'a]b(c)[d]', href: 'https://example.invalid/p)q(r)[s]' },
+          ],
+        },
+      ],
+      edges: [],
+    }
+    const md = exportGraphToMarkdown(doc)
+    expect(md).toContain('[^1]: [URL] [a\\]b\\(c\\)\\[d\\]](https://example.invalid/p%29q%28r%29%5Bs%5D)')
+  })
 })

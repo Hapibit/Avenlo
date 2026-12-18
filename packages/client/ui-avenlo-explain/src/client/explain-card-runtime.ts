@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import type * as React from 'react'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { isImeComposing, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, pickDefined, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -22,10 +22,25 @@ import {
   createExplainRestoreMessage,
   EXPLAIN_REACTION_WIRE_KIND,
   EXPLAIN_STATE_THROTTLE_MS,
+  isExplainRecord,
   MAX_EXPLAIN_ERROR_REPORTS,
   MAX_EXPLAIN_REACTION_TOPIC_CHARS,
 } from './frame.ts'
 import type { ExplainReactionKind, ExplainStateSnapshot } from './frame.ts'
+import {
+  ExplainFrameMessageRouter,
+  explainFrameMessageRouter,
+  HostThemeStore,
+  HostThemeStoreImpl,
+} from './explain-card-stores.ts'
+import type { SharedHostThemeSnapshot } from './explain-card-stores.ts'
+export {
+  ExplainFrameMessageRouter,
+  explainFrameMessageRouter,
+  HostThemeStore,
+  HostThemeStoreImpl,
+}
+export type { SharedHostThemeSnapshot }
 import type { ExplainUiKey, NS } from './locales.ts'
 
 /** Viewport margin pre-mounting explanation widget iframes before scrolling into view. */
@@ -121,151 +136,6 @@ export type ExplainWidgetCardProps = ExplainChatNodeCardProps | ExplainToolViewC
 /** Localized translate function signature owned by `avenloExplain`. */
 export type ExplainTranslate = PropsLocale<typeof NS>['t']
 
-/** Reference-counted store observing host theme attribute and `prefers-color-scheme` mutations. */
-export class HostThemeStoreImpl {
-  private version = 0
-  private readonly listeners = new Set<() => void>()
-  private observer: MutationObserver | null = null
-  private media: MediaQueryList | null = null
-
-  private readonly bump = (): void => {
-    this.version += 1
-    for (const listener of this.listeners) {
-      listener()
-    }
-  }
-
-  private start(): void {
-    if (typeof document !== 'undefined' && typeof MutationObserver === 'function') {
-      const themeAttributeFilter = ['data-ds-dark-theme', 'data-theme', 'class', 'style']
-      const obs = new MutationObserver(this.bump)
-      obs.observe(document.documentElement, { attributes: true, attributeFilter: themeAttributeFilter })
-      const bodyEl = document.querySelector('body')
-      if (bodyEl !== null) {
-        obs.observe(bodyEl, { attributes: true, attributeFilter: themeAttributeFilter })
-      }
-      this.observer = obs
-    }
-    if (typeof matchMedia === 'function') {
-      const mq = matchMedia('(prefers-color-scheme: dark)')
-      mq.addEventListener('change', this.bump)
-      this.media = mq
-    }
-  }
-
-  private stop(): void {
-    this.observer?.disconnect()
-    this.observer = null
-    this.media?.removeEventListener('change', this.bump)
-    this.media = null
-  }
-
-  /**
-   * Subscribe to host theme mutations with reference-counted `MutationObserver` and `matchMedia` listeners.
-   * @param listener - External store change callback.
-   * @returns Cleanup callback detaching the listener and disconnecting observers when count drops to zero.
-   */
-  readonly subscribe = (listener: () => void): (() => void) => {
-    const wasEmpty = this.listeners.size === 0
-    this.listeners.add(listener)
-    if (wasEmpty) {
-      this.start()
-    }
-    let active = true
-    return () => {
-      if (!active) return
-      active = false
-      this.listeners.delete(listener)
-      if (this.listeners.size === 0) {
-        this.stop()
-      }
-    }
-  }
-
-  /**
-   * Read the monotonic theme revision counter for `useSyncExternalStore`.
-   * @returns Monotonic theme version integer.
-   */
-  readonly getSnapshot = (): number => this.version
-
-  /**
-   * Read the active subscriber count for diagnostics and tests.
-   * @returns Number of mounted subscribers sharing the singleton theme observer.
-   */
-  subscriberCount(): number {
-    return this.listeners.size
-  }
-}
-
-/** Reference-counted module singleton tracking host theme attribute and `prefers-color-scheme` changes. */
-export const HostThemeStore = new HostThemeStoreImpl()
-
-/** Reference-counted `window` `'message'` router indexing widget frame subscriptions by `frameToken`. */
-export class ExplainFrameMessageRouter {
-  private readonly routes = new Map<string, Set<(event: MessageEvent) => void>>()
-  private totalSubscribers = 0
-
-  private readonly handleWindowMessage = (event: MessageEvent): void => {
-    const rawData: unknown = event.data
-    if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData)) return
-    const token = 'token' in rawData && typeof rawData.token === 'string' ? rawData.token : null
-    if (token === null || token.length === 0) return
-    const bucket = this.routes.get(token)
-    if (bucket === undefined) return
-    for (const callback of [...bucket]) {
-      callback(event)
-    }
-  }
-
-  /**
-   * Subscribe a card callback to `window` `'message'` events routed in O(1) by `frameToken`.
-   * @param frameToken - Exact per-card correlation token embedded in the iframe `srcDoc`.
-   * @param handler - Callback invoked only when `event.data.token === frameToken`.
-   * @returns Cleanup callback removing the route and detaching the single `window` listener when empty.
-   */
-  subscribe(frameToken: string, handler: (event: MessageEvent) => void): () => void {
-    const wasEmpty = this.totalSubscribers === 0
-    let bucket = this.routes.get(frameToken)
-    if (bucket === undefined) {
-      bucket = new Set()
-      this.routes.set(frameToken, bucket)
-    }
-    let active = true
-    if (!bucket.has(handler)) {
-      bucket.add(handler)
-      this.totalSubscribers += 1
-      if (wasEmpty && typeof window !== 'undefined') {
-        window.addEventListener('message', this.handleWindowMessage)
-      }
-    }
-    return () => {
-      if (!active) return
-      active = false
-      const currentBucket = this.routes.get(frameToken)
-      if (currentBucket?.delete(handler) === true) {
-        this.totalSubscribers -= 1
-        if (currentBucket.size === 0) {
-          this.routes.delete(frameToken)
-        }
-        if (this.totalSubscribers === 0 && typeof window !== 'undefined') {
-          window.removeEventListener('message', this.handleWindowMessage)
-        }
-      }
-    }
-  }
-
-  /**
-   * Read the active routed subscriber count for diagnostics and tests.
-   * @returns Number of active `frameToken` subscriptions.
-   */
-  subscriberCount(): number {
-    return this.totalSubscribers
-  }
-}
-
-/** Reference-counted singleton routing widget `postMessage` frames by `frameToken`. */
-export const explainFrameMessageRouter = new ExplainFrameMessageRouter()
-
 /** Maximum number of widget state snapshots retained across LRU sleep cycles. */
 export const MAX_EXPLAIN_STATE_SNAPSHOTS = 64
 
@@ -357,6 +227,22 @@ export function useHostThemeVersion(): number {
   )
 }
 
+/** Clear and reset a nullable `setTimeout` ref handle. */
+export function clearTimerRef(timerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>): void {
+  if (timerRef.current !== null) {
+    clearTimeout(timerRef.current)
+    timerRef.current = null
+  }
+}
+
+/** Composer target and fallback draft callbacks shared between {@link writeExplainDraftToSession} and {@link dispatchExplainPromptText}. */
+export interface ExplainComposerDraftBindings {
+  readonly resolveConversationTarget: () => ExplainComposerTarget | null
+  readonly readFallbackDraft: () => { readonly draft: string; readonly phase?: string }
+  readonly setFallbackDraft: (text: string) => void
+  readonly submitFallbackDraft: () => void
+}
+
 /**
  * Normalize either promoted Chat node props or direct Tool view props into a unified call stage descriptor.
  * @param props - Raw {@link ExplainWidgetCardProps}.
@@ -394,11 +280,13 @@ export function normalizeCardInput(props: ExplainWidgetCardProps): {
     call: {
       phase: 'result',
       callId: props.callId,
-      ...(props.block.call?.argsRaw === undefined ? {} : { argsRaw: props.block.call.argsRaw }),
       content: props.block.content,
       isError: props.block.isError,
-      ...(props.block.error === undefined ? {} : { error: props.block.error }),
-      ...(props.block.meta === undefined ? {} : { meta: props.block.meta }),
+      ...pickDefined({
+        argsRaw: props.block.call?.argsRaw,
+        error: props.block.error,
+        meta: props.block.meta,
+      }),
     },
     callId: props.callId,
     inspect: props.inspect,
@@ -540,12 +428,9 @@ export function emitExplainReactionEvent(
  * Write a sanitized prompt into the Session composer draft, optionally suppressing host focus theft.
  * @param params - Prompt text, focus suppression flag, conversation resolver, latest draft snapshot, and slot actions.
  */
-export function writeExplainDraftToSession(params: {
+export function writeExplainDraftToSession(params: Omit<ExplainComposerDraftBindings, 'submitFallbackDraft'> & {
   readonly promptText: string
   readonly suppressHostFocus: boolean
-  readonly resolveConversationTarget: () => ExplainComposerTarget | null
-  readonly readFallbackDraft: () => { readonly draft: string; readonly phase?: string }
-  readonly setFallbackDraft: (text: string) => void
 }): void {
   const { promptText, suppressHostFocus, resolveConversationTarget, readFallbackDraft, setFallbackDraft } = params
   const conversationTarget = resolveConversationTarget()
@@ -564,14 +449,10 @@ export function writeExplainDraftToSession(params: {
  * Send a user-confirmed follow-up prompt via `sendPrompt` with clean fallback to the Session input composer.
  * @param params - Raw prompt, localized translator, sender/composer adapters, staleness guard, and outcome callbacks.
  */
-export async function dispatchExplainPromptText(params: {
+export async function dispatchExplainPromptText(params: ExplainComposerDraftBindings & {
   readonly rawPrompt: string
   readonly t: ExplainTranslate
   readonly sendPrompt?: ((text: string) => Promise<ExplainSendResult>) | undefined
-  readonly resolveConversationTarget: () => ExplainComposerTarget | null
-  readonly readFallbackDraft: () => { readonly draft: string; readonly phase?: string }
-  readonly setFallbackDraft: (text: string) => void
-  readonly submitFallbackDraft: () => void
   readonly onSuccess: () => void
   readonly onError: (msg: string) => void
   readonly isStillCurrent: () => boolean
@@ -675,8 +556,11 @@ export function useExplainLabModal(params: UseExplainLabModalParams): void {
       if (stageEl !== null && typeof stageEl.hidePopover === 'function') {
         try {
           stageEl.hidePopover()
-        } catch {
-          // Already hidden or detached.
+        } catch (error) {
+          // Fixed-overlay CSS environments or already-hidden popovers throw InvalidStateError/DOMException.
+          if (!(error instanceof DOMException)) {
+            console.debug('[ui-avenlo-explain] hidePopover cleanup failed:', error)
+          }
         }
         stageEl.removeAttribute('popover')
       }
@@ -824,20 +708,24 @@ export function useExplainFrameLifecycle(params: UseExplainFrameLifecycleParams)
     }
   }, [cardRef, enabled])
 
+  const touchAndMount = useCallback((pinned: boolean, syncInViewport: boolean): void => {
+    hasActivatedRef.current = true
+    pool.touch({
+      key: poolKey,
+      sessionId: String(sessionId),
+      inViewport: syncInViewport,
+      pinned,
+      onEvict: handlePoolEvict,
+    })
+    setIsSlept(false)
+    setIsMounted(true)
+  }, [handlePoolEvict, pool, poolKey, sessionId])
+
   useEffect(() => {
     if (!enabled) return
     if (!hasActivatedRef.current) {
       if (!inViewport && !isLabExpanded) return
-      hasActivatedRef.current = true
-      pool.touch({
-        key: poolKey,
-        sessionId: String(sessionId),
-        inViewport,
-        pinned: isLabExpanded,
-        onEvict: handlePoolEvict,
-      })
-      setIsSlept(false)
-      setIsMounted(true)
+      touchAndMount(isLabExpanded, inViewport)
       return
     }
     pool.syncState(poolKey, {
@@ -845,20 +733,11 @@ export function useExplainFrameLifecycle(params: UseExplainFrameLifecycleParams)
       pinned: isLabExpanded,
       onEvict: handlePoolEvict,
     })
-  }, [enabled, pool, poolKey, sessionId, inViewport, isLabExpanded, handlePoolEvict])
+  }, [enabled, pool, poolKey, inViewport, isLabExpanded, handlePoolEvict, touchAndMount])
 
   const activateFrame = useCallback((pinned: boolean): void => {
-    hasActivatedRef.current = true
-    pool.touch({
-      key: poolKey,
-      sessionId: String(sessionId),
-      inViewport: inViewportRef.current,
-      pinned,
-      onEvict: handlePoolEvict,
-    })
-    setIsSlept(false)
-    setIsMounted(true)
-  }, [handlePoolEvict, pool, poolKey, sessionId])
+    touchAndMount(pinned, inViewportRef.current)
+  }, [touchAndMount])
 
   return {
     inViewport,
@@ -975,10 +854,7 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
   }
 
   useEffect(() => () => {
-    if (stateTimerRef.current !== null) {
-      clearTimeout(stateTimerRef.current)
-      stateTimerRef.current = null
-    }
+    clearTimerRef(stateTimerRef)
   }, [poolKey])
 
   useEffect(() => {
@@ -987,10 +863,7 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
     reactionGateRef.current = new ReactionRateGate()
     lastStateAtRef.current = -Infinity
     pendingStateValRef.current = null
-    if (stateTimerRef.current !== null) {
-      clearTimeout(stateTimerRef.current)
-      stateTimerRef.current = null
-    }
+    clearTimerRef(stateTimerRef)
     callbacksRef.current.onResetRuntimeErrors()
   }, [frameToken])
 
@@ -1011,11 +884,9 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
       }
       if (validated.kind === 'height') {
         if (!isLabExpandedRef.current) {
-          const rawData: unknown = event.data
-          const candidateHeight: unknown = typeof rawData === 'object' && rawData !== null && 'height' in rawData
-            ? Reflect.get(rawData, 'height')
-            : undefined
-          const rawHeight = typeof candidateHeight === 'number' ? candidateHeight : validated.height
+          const rawHeight = isExplainRecord(event.data) && typeof event.data.height === 'number'
+            ? event.data.height
+            : validated.height
           callbacksRef.current.onHeightUpdate(validated.height, rawHeight > validated.height)
         }
         return
@@ -1027,10 +898,7 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
         const now = Date.now()
         const elapsed = now - lastStateAtRef.current
         if (elapsed >= EXPLAIN_STATE_THROTTLE_MS) {
-          if (stateTimerRef.current !== null) {
-            clearTimeout(stateTimerRef.current)
-            stateTimerRef.current = null
-          }
+          clearTimerRef(stateTimerRef)
           pendingStateValRef.current = null
           lastStateAtRef.current = now
           callbacksRef.current.onLiveStateChange(validated.summary)
@@ -1054,42 +922,38 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
         const candidate: ExplainRuntimeError = {
           sourceKind: validated.sourceKind,
           message: validated.message,
-          ...(validated.line === undefined ? {} : { line: validated.line }),
-          ...(validated.col === undefined ? {} : { col: validated.col }),
-          ...(validated.stack === undefined ? {} : { stack: validated.stack }),
+          ...pickDefined({
+            line: validated.line,
+            col: validated.col,
+            stack: validated.stack,
+          }),
         }
         callbacksRef.current.onAppendRuntimeError(candidate)
         return
       }
       if (validated.kind === 'reaction') {
-        let reactionGate = reactionGateRef.current
-        if (reactionGate === null) {
-          reactionGate = new ReactionRateGate()
-          reactionGateRef.current = reactionGate
-        }
+        reactionGateRef.current ??= new ReactionRateGate()
         const now = Date.now()
-        if (!reactionGate.tryAcquire(validated.reactionKind, validated.topic, now)) {
+        if (!reactionGateRef.current.tryAcquire(validated.reactionKind, validated.topic, now)) {
           return
         }
         callbacksRef.current.onRecentReaction(validated.reactionKind)
         const reactionPayload: ExplainReactionEvent = {
           sessionId,
           callId,
-          ...(settledNameRef.current.length > 0 ? { title: settledNameRef.current } : {}),
           kind: validated.reactionKind,
           topic: validated.topic,
-          ...(validated.detail === undefined ? {} : { detail: validated.detail }),
           timestamp: now,
+          ...pickDefined({
+            title: settledNameRef.current.length > 0 ? settledNameRef.current : undefined,
+            detail: validated.detail,
+          }),
         }
         emitExplainReactionEvent(reactionPayload, latestActionsRef.current.onReaction)
         return
       }
-      let rateGate = rateGateRef.current
-      if (rateGate === null) {
-        rateGate = new PromptRateGate()
-        rateGateRef.current = rateGate
-      }
-      if (!rateGate.tryAcquire()) {
+      rateGateRef.current ??= new PromptRateGate()
+      if (!rateGateRef.current.tryAcquire()) {
         return
       }
       if (validated.mode === 'send') {
@@ -1155,10 +1019,7 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
   }, [getSnapshot, iframeRef, poolKey, snapshotStore])
 
   const preserveSnapshotBeforeEvict = useCallback((): void => {
-    if (stateTimerRef.current !== null) {
-      clearTimeout(stateTimerRef.current)
-      stateTimerRef.current = null
-    }
+    clearTimerRef(stateTimerRef)
     const pendingSummary = pendingStateValRef.current
     pendingStateValRef.current = null
     if (pendingSummary !== null) {
@@ -1173,10 +1034,7 @@ export function useExplainFrameBridge(params: UseExplainFrameBridgeParams): Expl
   }, [poolKey, snapshotStore])
 
   const clearSnapshot = useCallback((): void => {
-    if (stateTimerRef.current !== null) {
-      clearTimeout(stateTimerRef.current)
-      stateTimerRef.current = null
-    }
+    clearTimerRef(stateTimerRef)
     pendingStateValRef.current = null
     latestSnapshotRef.current = null
     snapshotStore.deleteSnapshot(poolKey)

@@ -1252,6 +1252,14 @@ it('deduplicates concurrent in-flight sendEphemeralChat calls sharing requestId 
   const p1 = ownerCtx.sendEphemeralChat({ text: '摸摸头回应', requestId: 'req-same-1' }, ac1.signal)
   const p2 = ownerCtx.sendEphemeralChat({ text: '摸摸头回应', requestId: 'req-same-1' }, ac2.signal)
 
+  // Mismatched in-flight identity sharing requestId must reject immediately
+  await expect(ownerCtx.sendEphemeralChat({ text: '不同问题', requestId: 'req-same-1' }, new AbortController().signal))
+    .rejects.toThrow(/identity mismatch/u)
+  await expect(ownerCtx.sendEphemeralChat({ text: '摸摸头回应', petId: 'other-pet', requestId: 'req-same-1' }, new AbortController().signal))
+    .rejects.toThrow(/identity mismatch/u)
+  await expect(ownerCtx.sendEphemeralChat({ text: '摸摸头回应', sessionId: 'other-session', requestId: 'req-same-1' }, new AbortController().signal))
+    .rejects.toThrow(/identity mismatch/u)
+
   // Canceling caller 1 must not abort caller 2 waiting on the same in-flight execution
   ac1.abort()
   await expect(p1).rejects.toThrow()
@@ -1265,6 +1273,14 @@ it('deduplicates concurrent in-flight sendEphemeralChat calls sharing requestId 
   const r3 = await ownerCtx.sendEphemeralChat({ text: '摸摸头回应', requestId: 'req-same-1' }, new AbortController().signal)
   expect(r3).toEqual({ ok: true, reply: '开心回应-1' })
   expect(calls).toBe(1)
+
+  // Mismatched cached identity sharing requestId must reject instead of returning stale reply
+  await expect(ownerCtx.sendEphemeralChat({ text: '不同问题', requestId: 'req-same-1' }, new AbortController().signal))
+    .rejects.toThrow(/identity mismatch/u)
+  await expect(ownerCtx.sendEphemeralChat({ text: '摸摸头回应', petId: 'other-pet', requestId: 'req-same-1' }, new AbortController().signal))
+    .rejects.toThrow(/identity mismatch/u)
+  await expect(ownerCtx.sendEphemeralChat({ text: '摸摸头回应', sessionId: 'other-session', requestId: 'req-same-1' }, new AbortController().signal))
+    .rejects.toThrow(/identity mismatch/u)
 
   // Different requestId runs a fresh single-turn call
   const r4 = await ownerCtx.sendEphemeralChat({ text: '摸摸头回应', requestId: 'req-diff-2' }, new AbortController().signal)

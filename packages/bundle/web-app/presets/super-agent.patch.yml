@@ -118,54 +118,50 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
-                  preCompactRatio: 0.72
+                  thresholdRatio: 0.90
+                  progressiveMaskRatio: 0.72
+                  headroomTokens: 24576
+                  maxReservedCompletionTokens: 32768
+                  preCompactRatio: 0.85
                   proactiveFold:
                     enabled: true
-                    triggerRatio: 0.85
-                    minSpanTokens: 4096
-                    minToolCalls: 4
+                    triggerRatio: 0.90
+                    minSpanTokens: 8192
+                    minToolCalls: 6
                     retainRecentSubtasks: 2
                   modelPolicies:
                     - provider: aliyun-bailian
                       model: qwen-plus
-                      thresholdRatio: 0.35
-                      progressiveMaskRatio: 0.16
+                      thresholdRatio: 0.90
+                      progressiveMaskRatio: 0.72
                       headroomTokens: 32768
-                      retainRatio: 0.1
+                      maxReservedCompletionTokens: 32768
+                      retainRatio: 0.14
                       maxTokens: 16384
-                      maxProgressiveMaskTokens: 48000
-                      maxThresholdTokens: 96000
-                      maxRetainTokens: 16384
                     - provider: aliyun-bailian
                       model: qwen-flash
-                      thresholdRatio: 0.35
-                      progressiveMaskRatio: 0.16
+                      thresholdRatio: 0.90
+                      progressiveMaskRatio: 0.72
                       headroomTokens: 32768
-                      retainRatio: 0.1
+                      maxReservedCompletionTokens: 32768
+                      retainRatio: 0.14
                       maxTokens: 16384
-                      maxProgressiveMaskTokens: 48000
-                      maxThresholdTokens: 96000
-                      maxRetainTokens: 16384
                     - provider: deepseek-official
                       model: deepseek-flash
-                      thresholdRatio: 0.42
-                      progressiveMaskRatio: 0.18
-                      headroomTokens: 49152
-                      retainRatio: 0.1
+                      thresholdRatio: 0.90
+                      progressiveMaskRatio: 0.72
+                      headroomTokens: 32768
+                      maxReservedCompletionTokens: 32768
+                      retainRatio: 0.14
                       maxTokens: 16384
-                      maxProgressiveMaskTokens: 48000
-                      maxThresholdTokens: 96000
-                      maxRetainTokens: 16384
                     - provider: deepseek-official
                       model: deepseek-v4-flash
-                      thresholdRatio: 0.42
-                      progressiveMaskRatio: 0.18
-                      headroomTokens: 49152
-                      retainRatio: 0.1
+                      thresholdRatio: 0.90
+                      progressiveMaskRatio: 0.72
+                      headroomTokens: 32768
+                      maxReservedCompletionTokens: 32768
+                      retainRatio: 0.14
                       maxTokens: 16384
-                      maxProgressiveMaskTokens: 48000
-                      maxThresholdTokens: 96000
-                      maxRetainTokens: 16384
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner

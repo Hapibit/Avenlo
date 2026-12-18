@@ -11,8 +11,12 @@ import {
 import '@xyflow/react/dist/style.css'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
-import { GraphCanvasActions, GraphFlowHighlightContext, type GraphFlowHighlight } from './canvas-actions.ts'
+import { EMPTY_GRAPH_FLOW_HIGHLIGHT, GraphCanvasActions, GraphFlowHighlightContext, type GraphFlowHighlight } from './canvas-actions.ts'
 import type { EdgeRoutingMode } from './edge-path.ts'
+import {
+  DEFAULT_EDGE_OPTIONS, EdgeDraggingContext, FlowHighlightStoreContext,
+  MINIMAP_STYLE, PAN_ON_DRAG, useFlowHighlightBridge, useGraphDragState,
+} from './flow-highlight-store.ts'
 import { EdgeRoutingContext, GraphEdgeView } from './GraphEdgeView.tsx'
 import { GraphFrameView } from './GraphFrameView.tsx'
 import { GraphInspector, type GraphInspectorNodePatch } from './GraphInspector.tsx'
@@ -26,7 +30,8 @@ import {
   GraphWorkspaceLeadOverlays,
 } from './GraphTabOverlays.tsx'
 import { GraphToolbar } from './GraphToolbar.tsx'
-import { projectCollapsedFrames } from './frames.ts'
+import { reportOptionalGraphError, reportStorageFallback } from './session-store-helpers.ts'
+import { useCollapsedFrameProjection } from './useCollapsedFrameProjection.ts'
 import {
   buildGraphTemplate,
   GRAPH_TEMPLATES,
@@ -131,6 +136,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const [sendMenu, setSendMenu] = useState<{ x: number; y: number } | undefined>(undefined)
   const [sendTargetId, setSendTargetId] = useState<string>(sessionId)
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null)
+  const { isDraggingNode, updateDraggingNode } = useGraphDragState()
   const [showGuide, setShowGuide] = useState(() => {
     try { return localStorage.getItem('avenlo.guide.seen') === null } catch { return false }
   })
@@ -342,11 +348,28 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     ...(readerNode.data.mime === undefined ? {} : { mime: readerNode.data.mime }),
   }
 
-  const projected = useMemo(() => projectCollapsedFrames(nodes, edges), [nodes, edges])
+  const projected = useCollapsedFrameProjection(nodes, edges, isDraggingNode)
+  const effectiveHoveredNodeId = useMemo(() => {
+    if (hoveredNodeId === null || projected.hiddenNodeIds.has(hoveredNodeId)) return null
+    const target = projected.nodes.find(node => node.id === hoveredNodeId)
+    return target !== undefined && target.hidden !== true ? hoveredNodeId : null
+  }, [hoveredNodeId, projected])
+  useEffect(() => {
+    void sessionState.syncGeneration
+    setHoveredNodeId(null)
+  }, [sessionState.syncGeneration])
+  useEffect(() => {
+    if (hoveredNodeId !== null && effectiveHoveredNodeId === null) {
+      setHoveredNodeId(null)
+    }
+  }, [hoveredNodeId, effectiveHoveredNodeId])
   const flowHighlight = useMemo<GraphFlowHighlight>(
-    () => computeFlowHighlight(projected.nodes, projected.edges, hoveredNodeId, query),
-    [projected.nodes, projected.edges, hoveredNodeId, query],
+    () => (isDraggingNode
+      ? EMPTY_GRAPH_FLOW_HIGHLIGHT
+      : computeFlowHighlight(projected.nodes, projected.edges, effectiveHoveredNodeId, query)),
+    [isDraggingNode, projected.nodes, projected.edges, effectiveHoveredNodeId, query],
   )
+  const flowHighlightStore = useFlowHighlightBridge(flowHighlight)
   const viewNodes = useMemo(
     () => computeViewNodes(projected.nodes, query, hitIds, activeHitId, flowHighlight),
     [projected.nodes, query, hitIds, activeHitId, flowHighlight],
@@ -385,14 +408,18 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     const byId = new Map(currentNodes.map(node => [node.id, node]))
     let dragMoved = false
     let structuralChange = false
+    let sawDragging = false
+    let sawDragEnd = false
     for (const change of changes) {
       if (change.type === 'position') {
         const existing = byId.get(change.id)
         if (change.dragging === true) {
+          sawDragging = true
           if (existing !== undefined && !dragOriginRef.current.has(change.id)) {
             dragOriginRef.current.set(change.id, { x: existing.position.x, y: existing.position.y })
           }
         } else if (change.dragging === false) {
+          sawDragEnd = true
           const origin = dragOriginRef.current.get(change.id)
           dragOriginRef.current.delete(change.id)
           const finalPos = change.position ?? existing?.position
@@ -406,6 +433,8 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
         structuralChange = true
       }
     }
+    if (sawDragging) updateDraggingNode(true)
+    else if (sawDragEnd) updateDraggingNode(false)
     store.setNodes((current) => {
       const collapsedFrameIds = new Set(
         current.filter(node => isFrameNode(node) && node.data.collapsed === true).map(node => node.id),
@@ -415,7 +444,7 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
         : changes.filter(change => !(change.type === 'dimensions' && collapsedFrameIds.has(change.id)))
       return applyNodeChanges(filtered, current)
     }, { markDirty: dragMoved, persist: dragMoved || structuralChange })
-  }, [store])
+  }, [store, updateDraggingNode])
 
   const edgesChange = useCallback((changes: EdgeChange<GraphEdge>[]) => {
     const structuralChange = changes.some(change => change.type === 'add' || change.type === 'remove' || change.type === 'replace')
@@ -531,8 +560,8 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     const text = [node.data.label, node.data.description].filter(part => part !== undefined && part !== '').join('\n\n')
     const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
     if (typeof clipboard?.writeText !== 'function') return
-    void Promise.resolve(clipboard.writeText(text)).catch(() => {
-      // Ignore clipboard permission denials in restricted browser contexts.
+    void Promise.resolve(clipboard.writeText(text)).catch((error: unknown) => {
+      reportOptionalGraphError('clipboardWriteText', error)
     })
   }, [store])
 
@@ -679,12 +708,15 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
   const closeSearch = useCallback(() => {
     setSearchOpen(false)
     setQuery('')
+    setHitIndex(0)
     searchButtonRef.current?.focus({ preventScroll: true })
   }, [])
 
   const dismissGuide = useCallback(() => {
     setShowGuide(false)
-    try { localStorage.setItem('avenlo.guide.seen', '1') } catch { /* storage is optional */ }
+    try { localStorage.setItem('avenlo.guide.seen', '1') } catch (error: unknown) {
+      reportStorageFallback('dismissGuide', error)
+    }
   }, [])
 
   const hasOpenOverlay = menu !== undefined
@@ -741,6 +773,39 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
     updateInspectorCollapsed(false)
     window.setTimeout(() => labelInput.current?.focus(), 60)
   }, [selectOnly, updateInspectorCollapsed])
+
+  const onNodeDragStart = useCallback((ev: unknown, node: AnyGraphNode) => {
+    updateDraggingNode(true); handleDragStart(ev, node)
+  }, [handleDragStart, updateDraggingNode])
+  const onNodeDragStop = useCallback(() => { updateDraggingNode(false); handleDragStop() }, [handleDragStop, updateDraggingNode])
+  const handleMoveStart = useCallback((e: MouseEvent | TouchEvent | null) => {
+    if (e !== null) window.clearTimeout(fitTimer.current)
+  }, [])
+  const handleMoveEnd = useCallback((e: MouseEvent | TouchEvent | null, vp: { x: number; y: number; zoom: number }) => {
+    if (e !== null) store.rememberWorkspaceViewport(vp)
+  }, [store])
+  const handleNodeMouseEnter = useCallback((_: React.MouseEvent, n: AnyGraphNode) => {
+    if (!isFrameNode(n)) setHoveredNodeId(n.id)
+  }, [])
+  const handleNodeMouseLeave = useCallback((_: React.MouseEvent, n: AnyGraphNode) => {
+    setHoveredNodeId(cur => (cur === n.id ? null : cur))
+  }, [])
+  const handlePaneClick = useCallback(() => { setMenu(undefined); setHoveredNodeId(null) }, [])
+  const handleEdgeContextMenu = useCallback((e: React.MouseEvent, edge: GraphEdge) => {
+    e.preventDefault(); edgeLabelHistory.current = false; setEdgeMenu({ x: e.clientX, y: e.clientY, edgeId: edge.id })
+  }, [])
+  const handleNodeContextMenu = useCallback((e: React.MouseEvent, n: AnyGraphNode) => {
+    e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, nodeId: n.id })
+  }, [])
+  const handleNodeDoubleClick = useCallback((_: React.MouseEvent, node: AnyGraphNode) => {
+    if (isMaterialNode(node)) { setReaderId(node.id); return }
+    const childPath = linkedWorkspaceGraph(node)
+    if (selection !== undefined && childPath !== undefined && childPath !== sessionState.workspaceFilePath) {
+      void openLinkedGraph(childPath, 'down', undefined, node.id)
+      return
+    }
+    renameNode(node.id)
+  }, [openLinkedGraph, renameNode, selection, sessionState.workspaceFilePath])
 
   const canvasActions = useMemo(() => ({
     deleteEdge(id: string): void {
@@ -935,96 +1000,65 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
               }
             }}
             onAddNode={addNode}
-            onOpenShapeMenu={(x, y) => {
-              setShapeMenu(current => (current !== undefined ? undefined : { x, y }))
-            }}
-            onOpenTemplateMenu={(x, y) => {
-              setTemplateMenu(current => (current !== undefined ? undefined : { x, y }))
-            }}
-            onOpenLinkedGraph={(path, nav, parentIdx, focusId) => {
-              void openLinkedGraph(path, nav, parentIdx, focusId)
-            }}
+            onOpenShapeMenu={(x, y) => { setShapeMenu(current => (current !== undefined ? undefined : { x, y })) }}
+            onOpenTemplateMenu={(x, y) => { setTemplateMenu(current => (current !== undefined ? undefined : { x, y })) }}
+            onOpenLinkedGraph={(path, nav, parentIdx, focusId) => { void openLinkedGraph(path, nav, parentIdx, focusId) }}
             onCreateChildGraph={() => { void createChildGraphForSelected() }}
             onUndo={undo}
             onRedo={redo}
             onAutoLayout={() => { autoLayout('auto') }}
-            onToggleLayoutMenu={(x, y) => {
-              setLayoutMenu(current => (current !== undefined ? undefined : { x, y }))
-            }}
-            onOpenSearch={() => { setSearchOpen(current => !current) }}
+            onToggleLayoutMenu={(x, y) => { setLayoutMenu(current => (current !== undefined ? undefined : { x, y })) }}
+            onOpenSearch={searchOpen ? closeSearch : () => { setSearchOpen(true) }}
             onSave={() => { void save(false) }}
-            onToggleExportMenu={(x, y) => {
-              setExportMenu(current => (current !== undefined ? undefined : { x, y }))
-            }}
-            onOpenSendMenu={(x, y) => {
-              setSendMenu(current => (current !== undefined ? undefined : { x, y }))
-            }}
-            onToggleMoreMenu={(x, y) => {
-              setMoreMenu(current => (current !== undefined ? undefined : { x, y }))
-            }}
+            onToggleExportMenu={(x, y) => { setExportMenu(current => (current !== undefined ? undefined : { x, y })) }}
+            onOpenSendMenu={(x, y) => { setSendMenu(current => (current !== undefined ? undefined : { x, y })) }}
+            onToggleMoreMenu={(x, y) => { setMoreMenu(current => (current !== undefined ? undefined : { x, y })) }}
           />
           <GraphCanvasActions.Provider value={canvasActions}>
-            <GraphFlowHighlightContext.Provider value={flowHighlight}>
-              <EdgeRoutingContext.Provider value={routingMode}>
-                <ReactFlow<AnyGraphNode, GraphEdge>
-                  onMoveStart={(event) => { if (event !== null) window.clearTimeout(fitTimer.current) }}
-                  onMoveEnd={(event, viewport) => { if (event !== null) store.rememberWorkspaceViewport(viewport) }}
-                  nodes={viewNodes}
-                  edges={viewEdges}
-                  nodeTypes={nodeTypes}
-                  edgeTypes={edgeTypes}
-                  onNodesChange={nodesChange}
-                  onEdgesChange={edgesChange}
-                  onConnect={connect}
-                  onConnectEnd={connectEnd}
-                  connectionMode={ConnectionMode.Loose}
-                  onNodeDragStart={handleDragStart}
-                  onNodeDrag={handleDrag}
-                  onNodeDragStop={handleDragStop}
-                  onNodeMouseEnter={(_, node) => { if (!isFrameNode(node)) setHoveredNodeId(node.id) }}
-                  onNodeMouseLeave={(_, node) => { setHoveredNodeId(current => (current === node.id ? null : current)) }}
-                  onPaneClick={() => { setMenu(undefined); setHoveredNodeId(null) }}
-                  onEdgeContextMenu={(event, edge) => {
-                    event.preventDefault()
-                    edgeLabelHistory.current = false
-                    setEdgeMenu({ x: event.clientX, y: event.clientY, edgeId: edge.id })
-                  }}
-                  onNodeContextMenu={(event, node) => {
-                    event.preventDefault()
-                    setMenu({ x: event.clientX, y: event.clientY, nodeId: node.id })
-                  }}
-                  onNodeDoubleClick={(_, node) => {
-                    if (isMaterialNode(node)) {
-                      setReaderId(node.id)
-                      return
-                    }
-                    const childPath = linkedWorkspaceGraph(node)
-                    if (selection !== undefined && childPath !== undefined && childPath !== sessionState.workspaceFilePath) {
-                      void openLinkedGraph(childPath, 'down', undefined, node.id)
-                      return
-                    }
-                    renameNode(node.id)
-                  }}
-                  selectionOnDrag
-                  selectionMode={SelectionMode.Partial}
-                  panOnDrag={[1, 2]}
-                  deleteKeyCode={null}
-                  fitView
-                  fitViewOptions={FIT_VIEW_OPTIONS}
-                  minZoom={0.04}
-                  maxZoom={2}
-                  nodeDragThreshold={5}
-                  connectionRadius={40}
-                  zoomOnDoubleClick={false}
-                  defaultEdgeOptions={{
-                    type: 'smoothstep',
-                    markerEnd: { type: MarkerType.ArrowClosed, width: 18, height: 18 },
-                  }}
-                >
-                  <Background variant={BackgroundVariant.Dots} gap={24} size={1.4} />
-                  <MiniMap position="bottom-left" pannable zoomable style={{ width: 148, height: 100 }} />
-                </ReactFlow>
-              </EdgeRoutingContext.Provider>
+            <GraphFlowHighlightContext.Provider value={EMPTY_GRAPH_FLOW_HIGHLIGHT}>
+              <FlowHighlightStoreContext.Provider value={flowHighlightStore}>
+                <EdgeDraggingContext.Provider value={isDraggingNode}>
+                  <EdgeRoutingContext.Provider value={routingMode}>
+                    <ReactFlow<AnyGraphNode, GraphEdge>
+                      onMoveStart={handleMoveStart}
+                      onMoveEnd={handleMoveEnd}
+                      nodes={viewNodes}
+                      edges={viewEdges}
+                      nodeTypes={nodeTypes}
+                      edgeTypes={edgeTypes}
+                      onNodesChange={nodesChange}
+                      onEdgesChange={edgesChange}
+                      onConnect={connect}
+                      onConnectEnd={connectEnd}
+                      connectionMode={ConnectionMode.Loose}
+                      onNodeDragStart={onNodeDragStart}
+                      onNodeDrag={handleDrag}
+                      onNodeDragStop={onNodeDragStop}
+                      onNodeMouseEnter={handleNodeMouseEnter}
+                      onNodeMouseLeave={handleNodeMouseLeave}
+                      onPaneClick={handlePaneClick}
+                      onEdgeContextMenu={handleEdgeContextMenu}
+                      onNodeContextMenu={handleNodeContextMenu}
+                      onNodeDoubleClick={handleNodeDoubleClick}
+                      selectionOnDrag
+                      selectionMode={SelectionMode.Partial}
+                      panOnDrag={PAN_ON_DRAG}
+                      deleteKeyCode={null}
+                      fitView
+                      fitViewOptions={FIT_VIEW_OPTIONS}
+                      minZoom={0.04}
+                      maxZoom={2}
+                      nodeDragThreshold={5}
+                      connectionRadius={40}
+                      zoomOnDoubleClick={false}
+                      defaultEdgeOptions={DEFAULT_EDGE_OPTIONS}
+                    >
+                      <Background variant={BackgroundVariant.Dots} gap={24} size={1.4} />
+                      <MiniMap position="bottom-left" pannable zoomable style={MINIMAP_STYLE} />
+                    </ReactFlow>
+                  </EdgeRoutingContext.Provider>
+                </EdgeDraggingContext.Provider>
+              </FlowHighlightStoreContext.Provider>
             </GraphFlowHighlightContext.Provider>
           </GraphCanvasActions.Provider>
           <GraphCanvasChromeOverlays
@@ -1193,40 +1227,23 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           onChangeRenameTarget: setRenameTarget,
           onSubmitRename: () => { void submitRenameDialog() },
         }}
-        sendMenu={sendMenu}
-        sendBoundEdit={sendBoundEdit}
-        sendTargetId={sendTargetId}
-        useSessions={useSessions}
-        useWorkspaces={useWorkspaces}
-        onSendTargetChange={setSendTargetId}
+        sendMenu={sendMenu} sendBoundEdit={sendBoundEdit} sendTargetId={sendTargetId}
+        useSessions={useSessions} useWorkspaces={useWorkspaces}
+        onSendTargetChange={setSendTargetId} onCloseSendMenu={closeSendMenu}
         onSendPick={(intent) => { void sendGraphToSession(intent) }}
-        onCloseSendMenu={closeSendMenu}
-        edgeMenu={edgeMenu}
-        edges={edges}
-        onEdgeLabelChange={updateEdgeLabel}
-        onEdgePickKind={applyEdgeKind}
-        onCloseEdgeMenu={closeEdgeMenu}
-        templateMenu={templateMenu}
-        onPickTemplate={loadTemplate}
-        onCloseTemplateMenu={() => { setTemplateMenu(undefined) }}
-        shapeMenu={shapeMenu}
-        onPickShape={addShape}
-        onCloseShapeMenu={() => { setShapeMenu(undefined) }}
-        nodeMenu={menu}
-        menuNode={menuNode}
-        menuChildGraph={menuChildGraph}
-        onRenameNode={renameNode}
-        onCopyNodeText={copyNodeText}
-        onOpenReader={setReaderId}
+        edgeMenu={edgeMenu} edges={edges}
+        onEdgeLabelChange={updateEdgeLabel} onEdgePickKind={applyEdgeKind} onCloseEdgeMenu={closeEdgeMenu}
+        templateMenu={templateMenu} onPickTemplate={loadTemplate} onCloseTemplateMenu={() => { setTemplateMenu(undefined) }}
+        shapeMenu={shapeMenu} onPickShape={addShape} onCloseShapeMenu={() => { setShapeMenu(undefined) }}
+        nodeMenu={menu} menuNode={menuNode} menuChildGraph={menuChildGraph}
+        onRenameNode={renameNode} onCopyNodeText={copyNodeText} onOpenReader={setReaderId}
         onOpenSubgraph={(childGraph, nodeId) => { void openLinkedGraph(childGraph, 'down', undefined, nodeId) }}
         onExpandSubgraphAi={(nodeId) => { void expandSubgraphWithAi(nodeId) }}
         onCreateBlankSubgraph={(nodeId) => { void createChildGraphForSelected(nodeId) }}
         onInteractiveExplainNode={(nodeId) => { void explainSelectionInteractive(nodeId) }}
         onDuplicateNode={(nodeId) => { duplicateNodes(store.getState().nodes.filter(node => node.id === nodeId)) }}
-        onDeleteNode={deleteNode}
-        onCloseNodeMenu={() => { setMenu(undefined) }}
-        shortcutsOpen={shortcutsOpen}
-        onCloseShortcuts={closeShortcuts}
+        onDeleteNode={deleteNode} onCloseNodeMenu={() => { setMenu(undefined) }}
+        shortcutsOpen={shortcutsOpen} onCloseShortcuts={closeShortcuts}
       />
       <footer className={css.footer}>
         <span
@@ -1235,24 +1252,14 @@ export function GraphCanvas({ t, sessionId, useSessions, useWorkspaces, selectio
           className={statusIsError ? css.statusError : statusIsWarning ? css.statusWarning : undefined}
         >{activeNotice ?? graphKey('help')}</span>
         {(statusNotice?.key === 'deletedNodesUndoHint' || statusNotice?.key === 'deletedSingleNodeUndoHint') && canUndo && (
-          <button
-            type="button"
-            className={css.footerUndoBtn}
-            onClick={() => {
-              undo()
-              store.setStatus(undefined)
-            }}
-          >
+          <button type="button" className={css.footerUndoBtn} onClick={() => { undo(); store.setStatus(undefined) }}>
             {graphKey('undo')}
           </button>
         )}
         {dirty && <span className={css.dirty}>{graphKey('unsaved')}</span>}
       </footer>
       <input
-        ref={upload}
-        className={css.upload}
-        type="file"
-        accept=".json,.graph.json,application/json"
+        ref={upload} className={css.upload} type="file" accept=".json,.graph.json,application/json"
         onChange={(event) => { void uploadFile(event.target.files?.[0]); event.target.value = '' }}
       />
     </section>
@@ -1264,12 +1271,8 @@ export function GraphTab({ t, sessionId, useSessions, useWorkspaces, selection, 
   return (
     <ReactFlowProvider key={sessionId}>
       <GraphCanvas
-        t={t}
-        sessionId={sessionId}
-        useSessions={useSessions}
-        useWorkspaces={useWorkspaces}
-        selection={selection}
-        managedWrites={managedWrites}
+        t={t} sessionId={sessionId} useSessions={useSessions}
+        useWorkspaces={useWorkspaces} selection={selection} managedWrites={managedWrites}
       />
     </ReactFlowProvider>
   )

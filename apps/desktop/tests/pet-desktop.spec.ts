@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { resolve } from 'node:path'
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, screen } from 'electron'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installDesktopPet, PET_IPC } from '../src/pet-desktop.ts'
 import type { PetDesktopEvent, PetDesktopMessage } from '@deepseek-ai/dsh-avenlo-pet/desktop'
@@ -1146,6 +1146,37 @@ it('rejects mismatched acknowledgement and times out a stalled renderer without 
   expect(win.webContents.send).toHaveBeenCalledWith(PET_IPC.message, expect.objectContaining({ type: 'appearance-abort' }))
 })
 
+it('fails presentFinish immediately when renderer reports prepared ok=false during asset-ack wait', async () => {
+  install()
+  const win = await opened(1)
+  const full = appearance(1, 2)
+  const { assets, ...header } = full
+  await invoke(PET_IPC.presentBegin, primary, header)
+  for (const item of assets) {
+    await invoke(PET_IPC.presentAsset, primary, { generation: 1, requestId: full.requestId, appearanceRevision: 2, asset: item })
+  }
+  const finishing = invoke(PET_IPC.presentFinish, primary, { generation: 1, requestId: full.requestId, appearanceRevision: 2 })
+  const rejected = expect(finishing).rejects.toThrow(/asset-fetch-failed/)
+  await flush()
+  await invoke(PET_IPC.rendererReport, win, {
+    type: 'prepared',
+    generation: 1,
+    requestId: full.requestId,
+    appearanceRevision: 2,
+    ok: false,
+    reason: 'asset-fetch-failed',
+  })
+  await rejected
+  expect(primary.webContents.send).toHaveBeenCalledWith(PET_IPC.event, {
+    type: 'prepared',
+    generation: 1,
+    requestId: full.requestId,
+    appearanceRevision: 2,
+    ok: false,
+    reason: 'asset-fetch-failed',
+  })
+})
+
 it('rejects excess transfer size and permits abort without preparing a candidate', async () => {
   install()
   await opened()
@@ -2158,26 +2189,45 @@ it('publishes CoDrive gaze/notices, sanitizes & replays pending R2 confirmations
   expect(rightDownMsg?.ny).toBeGreaterThan(0)
   expect(rightDownMsg?.ny).toBeLessThanOrEqual(1)
 
-  // Renderer bubble-action for r2-confirm: routes all 3 decisions to onR2Decision instead of primary webContents.
+  // Renderer bubble-action for r2-confirm: requires a live matching token and uses matched.sessionId (never renderer override).
   for (const [actionId, expectedDecision] of [
     ['r2-approve-once', 'allow-once'],
     ['r2-approve-session', 'allow-session'],
     ['r2-deny', 'deny'],
   ] as const) {
+    expect(broker.presentR2Confirm({
+      token: 'tok-unsafe',
+      eventId: 'ev-unsafe',
+      sessionId: 'sess-2',
+      actionSummary: '运行危险命令',
+      targetLabel: 'Terminal',
+    })).toBe(true)
     await invoke(PET_IPC.rendererReport, win, {
       type: 'bubble-action',
       generation: 1,
       actionId,
       noticeId: 'r2-confirm:tok-unsafe',
-      sessionId: 'sess-2',
+      sessionId: 'evil-override',
     })
     expect(decisions.at(-1)).toEqual({
       token: 'tok-unsafe',
-      ...(actionId === 'r2-approve-once' ? { eventId: 'ev-unsafe' } : {}),
+      eventId: 'ev-unsafe',
       sessionId: 'sess-2',
       decision: expectedDecision,
     })
   }
+  const decisionCount = decisions.length
+  // Replaying an already-consumed token or sending an unknown/empty token must not forward onR2Decision.
+  for (const staleNoticeId of ['r2-confirm:tok-unsafe', 'r2-confirm:unknown', 'r2-confirm:']) {
+    await invoke(PET_IPC.rendererReport, win, {
+      type: 'bubble-action',
+      generation: 1,
+      actionId: 'r2-approve-once',
+      noticeId: staleNoticeId,
+      sessionId: 'sess-2',
+    })
+  }
+  expect(decisions).toHaveLength(decisionCount)
 
   // presentR2Confirm(null) explicitly clears the active R2 HUD prompt on live renderers.
   win.webContents.send.mockClear()
@@ -2187,4 +2237,80 @@ it('publishes CoDrive gaze/notices, sanitizes & replays pending R2 confirmations
     generation: 1,
     payload: null,
   })
+})
+
+it('returns updated viewport from transient rendererMove only when viewport slides, without emitting layout IPC', async () => {
+  install()
+  const window = await opened()
+  window.webContents.send.mockClear()
+  // Default opened() places pet at bottom-right (1600, 760) with viewport x=200..1920; moving nearby keeps viewport fixed
+  const sameViewportResult = await invoke(PET_IPC.rendererMove, window, {
+    generation: 1,
+    transient: true,
+    bounds: { x: 1500, y: 700, width: 320, height: 320 },
+  })
+  expect(sameViewportResult).toBeUndefined()
+  expect(window.webContents.send).not.toHaveBeenCalledWith(PET_IPC.message, expect.objectContaining({ type: 'layout' }))
+
+  const shiftedResult = await invoke(PET_IPC.rendererMove, window, {
+    generation: 1,
+    transient: true,
+    bounds: { x: -900, y: 200, width: 320, height: 320 },
+  })
+  expect(shiftedResult).toEqual({ viewport: window.bounds })
+  expect(window.webContents.send).not.toHaveBeenCalledWith(PET_IPC.message, expect.objectContaining({ type: 'layout' }))
+})
+
+it('pushes full layout sync on cross-monitor transient rendererMove when sizePercent changes pet dimensions without persisting placement', async () => {
+  const large = { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }
+  const small = { bounds: { x: -600, y: 0, width: 600, height: 900 }, workArea: { x: -600, y: 0, width: 600, height: 900 } }
+  const displaysSpy = vi.spyOn(screen, 'getAllDisplays').mockReturnValue([large, small] as ReturnType<typeof screen.getAllDisplays>)
+  const matchSpy = vi.spyOn(screen, 'getDisplayMatching').mockImplementation(
+    rect => (rect.x < 0 ? small : large) as ReturnType<typeof screen.getDisplayMatching>,
+  )
+  try {
+    install()
+    await invoke(PET_IPC.open, primary, {
+      generation: 1,
+      bounds: { x: 100, y: 100, width: 1000, height: 1000 },
+      sizePercent: 20,
+    })
+    const window = windows[0]!
+    window.resolveLoad()
+    await flush()
+    window.webContents.send.mockClear()
+    primary.webContents.send.mockClear()
+
+    // Drag onto smaller secondary display: effective bounds shrink 1000 -> 320, pushing full layout sync
+    const shrinkResult = await invoke(PET_IPC.rendererMove, window, {
+      generation: 1,
+      transient: true,
+      bounds: { x: -550, y: 50, width: 1000, height: 1000 },
+    })
+    expect(shrinkResult).toBeUndefined()
+    expect(window.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: -550, y: 50, width: 320, height: 320 }, viewport: window.bounds },
+    })
+    expect(primary.webContents.send).not.toHaveBeenCalledWith(PET_IPC.event, expect.objectContaining({ type: 'placement' }))
+
+    // Drag back onto larger primary display using renderer's current 320x320: restores configured 1000x1000 live
+    window.webContents.send.mockClear()
+    const restoreResult = await invoke(PET_IPC.rendererMove, window, {
+      generation: 1,
+      transient: true,
+      bounds: { x: 100, y: 50, width: 320, height: 320 },
+    })
+    expect(restoreResult).toBeUndefined()
+    expect(window.webContents.send).toHaveBeenCalledWith(PET_IPC.message, {
+      type: 'layout',
+      generation: 1,
+      layout: { bounds: { x: 100, y: 50, width: 1000, height: 1000 }, viewport: window.bounds },
+    })
+    expect(primary.webContents.send).not.toHaveBeenCalledWith(PET_IPC.event, expect.objectContaining({ type: 'placement' }))
+  } finally {
+    displaysSpy.mockRestore()
+    matchSpy.mockRestore()
+  }
 })

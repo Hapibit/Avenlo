@@ -365,6 +365,7 @@ describe('desktop bridge ephemeral voice and single-pet call safety', () => {
       let fenceState: 'clear' | 'unknown' = 'unknown'
       let sessionPhase: 'idle' | 'listening' = 'idle'
       const liveSession = {
+        callOwner: 'pet' as const,
         get snapshot() { return { phase: sessionPhase } },
         subscribe: () => () => {},
         start: vi.fn(async () => {}),

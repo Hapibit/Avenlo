@@ -1,30 +1,12 @@
 /** 模型工具：读写当前会话工作目录内的 Avenlo 图文件（AI 画图）。 */
-import { createHash } from 'node:crypto'
 import { lstat, mkdir, open, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
-import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
-
-declare module '@deepseek-ai/cordis' {
-  interface Context {
-    avenloToolDeferral?: {
-      registerAgentTool(
-        agent: Agent,
-        definition: ToolDefinition,
-        options?: {
-          readonly category?: string
-          readonly keywords?: readonly string[]
-          readonly eager?: boolean
-        },
-      ): () => void
-    }
-  }
-}
 import {
   isSafeRelativeSourcePath,
   parseGraphJson,
@@ -33,20 +15,32 @@ import {
   resolveInside,
   type GraphRecord,
 } from './graph-file.ts'
-import { applyGraphPatch } from './patch.ts'
+import { applyGraphPatch, assertGraphToolKeys, normalizeGraphExpectedHash, normalizeGraphWriteArgs, resolveGraphSummaryOnly } from './patch.ts'
 import type { PreparedGraphEdit } from './remote.ts'
 import {
-  EDGE_KINDS, FRAME_COLORS, GRAPH_SOURCE_KINDS, GRAPH_TYPES, MAX_GRAPH_ATTACHMENT_BYTES,
+  EDGE_KINDS, FRAME_COLORS, GRAPH_SOURCE_KINDS, GRAPH_TYPES,
   NODE_CERTAINTIES, NODE_KINDS, NODE_SHAPES,
   type GraphFileWriteEvent, type GraphWorkspaceFilePayload,
 } from './selection-types.ts'
+import {
+  hashBytes,
+  isErrnoException,
+  isRecord,
+  lstatOptional,
+  lruSet,
+  parseValidatedGraphAttachmentRef,
+  pickDefined,
+  readCheckedRegularFileBytes,
+  relativePosixPath,
+  withSortedFileLocks,
+} from './shared.ts'
+
+export { hashBytes }
 
 /** 对话提示和工具登记共用的模型工具名称。 */
 export const GRAPH_WRITE_TOOL = 'avenlo_graph_write'
-
 /** 结构化增量图补丁工具名称。 */
 export const GRAPH_PATCH_TOOL = 'avenlo_graph_patch'
-
 /** 读取图节点资料与源码摘录的模型只读工具名称。 */
 export const GRAPH_READ_MATERIAL_TOOL = 'avenlo_graph_read_material'
 
@@ -67,20 +61,16 @@ const readOutput = {
   ],
 } as const
 
-const maxReadBytes = 2 * 1024 * 1024
-const maxWriteBytes = 2 * 1024 * 1024
-const graphFileMode = 0o644
+const MAX_GRAPH_BYTES = 2 * 1024 * 1024
+const GRAPH_FILE_MODE = 0o644
 const MAX_SOURCE_EXCERPT_BYTES = 64 * 1024
 const MAX_ATTACHMENT_TEXT_BYTES = 128 * 1024
 const MAX_MATERIAL_SOURCES = 16
 const MAX_MATERIAL_TOTAL_BYTES = 256 * 1024
+const MAX_GRAPH_READ_INLINE_BYTES = 128 * 1024
 const ATTACHMENT_NAME_SUFFIX = /\.(?:pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|txt|md|csv|json)$/iu
 const TEXT_MATERIAL_EXTS: ReadonlySet<string> = new Set(['.txt', '.md', '.csv', '.json'])
 
-/** Read the current explicit working directory without using the Host's deployment fallback.
- * @param agent - Agent whose Session owns the graph.
- * @returns An absolute directory, or undefined when no workspace or explicit directory is active.
- */
 function graphWorkingDirectory(agent: Agent): string | undefined {
   const cwd = agent.session.header.cwd
   const directory = agent.ctx.get('workingDirectory')
@@ -89,8 +79,19 @@ function graphWorkingDirectory(agent: Agent): string | undefined {
   return cwd !== undefined && isAbsolute(cwd) ? cwd : undefined
 }
 
-interface OptionalServiceReader {
-  get(name: string, strict?: boolean): unknown
+const getOptionalService = (ctx: { get(name: string, strict?: boolean): unknown }, name: string): unknown => ctx.get(name)
+
+function withGraphKeyAliases(tool: ToolDefinition, aliases: Readonly<Record<string, string>>, label: string): ToolDefinition {
+  return { ...tool, execute(rawArgs, exec) {
+    if (!isRecord(rawArgs)) return tool.execute(rawArgs, exec)
+    const next: Record<string, unknown> = { ...rawArgs }
+    for (const [alias, canonical] of Object.entries(aliases)) {
+      if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
+      if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) throw new ToolArgsError([`graph (${label}): 请勿同时传入 ${canonical} 与别名 ${alias}。`])
+      next[canonical] = next[alias]; Reflect.deleteProperty(next, alias)
+    }
+    return tool.execute(next, exec)
+  } }
 }
 
 interface SandboxPolicyLike {
@@ -98,63 +99,16 @@ interface SandboxPolicyLike {
   readonly resolve?: (input: { readonly session?: Agent['session'] }) => { readonly mode?: string } | undefined
 }
 
-function isSandboxPolicyLike(value: unknown): value is SandboxPolicyLike {
-  return typeof value === 'object' && value !== null
-}
-
 function assertGraphWriteAllowedBySandbox(agent: Agent): void {
-  const reader: OptionalServiceReader = agent.ctx
-  const policy = reader.get('sandboxPolicy')
-  if (!isSandboxPolicyLike(policy)) return
-  const readOnlyProcess = typeof policy.requiresReadOnlyProcess === 'function'
-    && policy.requiresReadOnlyProcess(agent.session)
-  const readOnlyMode = typeof policy.resolve === 'function'
-    && policy.resolve({ session: agent.session })?.mode === 'read-only'
-  if (readOnlyProcess || readOnlyMode) {
+  const policy = getOptionalService(agent.ctx, 'sandboxPolicy')
+  if (!isRecord(policy)) return
+  const typed = policy as SandboxPolicyLike
+  const readOnlyProcess = typeof typed.requiresReadOnlyProcess === 'function'
+    && typed.requiresReadOnlyProcess(agent.session)
+  const resolved = typeof typed.resolve === 'function' ? typed.resolve({ session: agent.session }) : undefined
+  if (readOnlyProcess || (isRecord(resolved) && resolved.mode === 'read-only')) {
     throw new Error('graph: 当前会话处于只读沙箱模式（read-only），禁止写入或修改图文件。')
   }
-}
-
-interface KnowledgeSourceReaderLike {
-  readSourceForSession?(
-    sessionId: string,
-    request: {
-      readonly path?: string
-      readonly label?: string
-      readonly page?: number
-      readonly line?: number
-      readonly maxChars?: number
-    },
-    signal?: AbortSignal,
-  ): Promise<{
-    readonly found: boolean
-    readonly path?: string
-    readonly content?: string
-    readonly page?: number
-    readonly startLine?: number
-    readonly endLine?: number
-    readonly section?: string
-    readonly libraryName?: string
-    readonly truncated?: boolean
-    readonly reason?: string
-  }>
-}
-
-function isKnowledgeSourceReaderLike(value: unknown): value is KnowledgeSourceReaderLike {
-  return typeof value === 'object' && value !== null && 'readSourceForSession' in value
-    && typeof Reflect.get(value, 'readSourceForSession') === 'function'
-}
-
-/**
- * Resolve the dedicated global Avenlo graph directory (`$DSH_HOME/avenlo/graphs`, or `~/.dsh/avenlo/graphs`),
- * used automatically when a pure-learning session has no explicit workspace folder open.
- * @param env - Optional environment map (defaults to `process.env`).
- * @returns Absolute path to the global graph storage directory.
- */
-export function defaultGlobalGraphDirectory(env: Readonly<Record<string, string | undefined>> = process.env): string {
-  const rawHome = env.DSH_HOME?.trim()
-  const base = rawHome !== undefined && rawHome.length > 0 ? resolve(rawHome) : join(homedir(), '.dsh')
-  return join(base, 'avenlo', 'graphs')
 }
 
 /**
@@ -164,23 +118,19 @@ export function defaultGlobalGraphDirectory(env: Readonly<Record<string, string 
  * @param agent - Agent whose Session owns the graph.
  * @returns An absolute directory for reading and writing `.graph.json` files.
  */
-export function cwdOfAgent(agent: Agent): string {
-  const cwd = graphWorkingDirectory(agent)
-  if (cwd !== undefined) return cwd
-  return defaultGlobalGraphDirectory()
+export function defaultGlobalGraphDirectory(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const rawHome = env.DSH_HOME?.trim()
+  const base = rawHome !== undefined && rawHome.length > 0 ? resolve(rawHome) : join(homedir(), '.dsh')
+  return join(base, 'avenlo', 'graphs')
 }
 
-function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && 'code' in error
+export function cwdOfAgent(agent: Agent): string {
+  return graphWorkingDirectory(agent) ?? defaultGlobalGraphDirectory()
 }
 
 function isInsideOrEqual(root: string, candidate: string): boolean {
   const rel = relative(root, candidate)
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
-}
-
-function relativePosixPath(cwd: string, target: string): string {
-  return relative(resolve(cwd), target).split(sep).join('/')
 }
 
 /**
@@ -200,9 +150,7 @@ export async function resolveCanonicalInside(cwd: string, rawPath: string): Prom
     if (isErrnoException(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined
     throw error
   })
-  if (targetStat?.isSymbolicLink()) {
-    throw new Error(`路径超出当前会话工作目录（拒绝符号链接）：${rawPath}`)
-  }
+  if (targetStat?.isSymbolicLink()) throw new Error(`路径超出当前会话工作目录（拒绝符号链接）：${rawPath}`)
   let ancestor = lexicalTarget
   let first = true
   while (true) {
@@ -220,26 +168,13 @@ export async function resolveCanonicalInside(cwd: string, rawPath: string): Prom
         }
         throw error
       })
-      if (!isInsideOrEqual(canonicalRoot, canonicalAncestor)) {
-        throw new Error(`路径超出当前会话工作目录：${rawPath}`)
-      }
+      if (!isInsideOrEqual(canonicalRoot, canonicalAncestor)) throw new Error(`路径超出当前会话工作目录：${rawPath}`)
       return resolve(canonicalAncestor, relative(ancestor, lexicalTarget))
     }
     const parent = dirname(ancestor)
-    if (parent === ancestor) {
-      throw new Error(`路径超出当前会话工作目录：${rawPath}`)
-    }
+    if (parent === ancestor) throw new Error(`路径超出当前会话工作目录：${rawPath}`)
     ancestor = parent
   }
-}
-
-/**
- * 计算字节的 SHA-256（小写十六进制），供读结果与写入前并发校验共用。
- * @param bytes - 待计算摘要的原始字节。
- * @returns 64 位小写十六进制 SHA-256 摘要。
- */
-export function hashBytes(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex')
 }
 
 /** Canonical scope captured by a graph operation, never serialized as a path. */
@@ -253,9 +188,7 @@ export interface GraphWorkspace {
  * @returns A frozen target scope and its opaque identity.
  */
 export async function captureGraphWorkspace(cwd: string): Promise<GraphWorkspace> {
-  if (resolve(cwd) === resolve(defaultGlobalGraphDirectory())) {
-    await mkdir(cwd, { recursive: true })
-  }
+  if (resolve(cwd) === resolve(defaultGlobalGraphDirectory())) await mkdir(cwd, { recursive: true })
   const directory = await realpath(cwd)
   return { directory, id: hashBytes(Buffer.from(directory)) }
 }
@@ -287,12 +220,7 @@ export function assertGraphFileExtension(filePath: string): void {
 }
 
 async function assertTargetDoesNotExist(target: string): Promise<void> {
-  try {
-    await lstat(target)
-  } catch (error: unknown) {
-    if (isErrnoException(error) && error.code === 'ENOENT') return
-    throw error
-  }
+  if (await lstatOptional(target) === undefined) return
   throw new Error(`目标文件已存在，请先使用 avenlo_graph_read 读取并携带 expected_hash：${target}`)
 }
 
@@ -302,30 +230,18 @@ export interface GraphReadCache {
   set(target: string, mtimeMs: number, ctimeMs: number, size: number, text: string, sha256: string): void
 }
 
-/** 读取会话 cwd 内的图文件原文与字节哈希；不存在或超限都报错。 */
-async function readGraphFile(
-  target: string,
-  signal?: AbortSignal,
-  cache?: GraphReadCache,
-): Promise<{ text: string; hash: string; mtimeMs: number; ctimeMs: number; size: number; fromCache: boolean }> {
+async function readGraphFile(target: string, signal?: AbortSignal, cache?: GraphReadCache) {
   const info = await stat(target).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`图文件不存在：${target}`)
+    if (isErrnoException(error) && error.code === 'ENOENT') throw new Error(`图文件不存在：${target}`)
     throw error
   })
-  if (info.size > maxReadBytes) throw new Error(`图文件超过 2MB，拒绝读取：${target}`)
+  if (info.size > MAX_GRAPH_BYTES) throw new Error(`图文件超过 2MB，拒绝读取：${target}`)
   const cached = cache?.get(target, info.mtimeMs, info.ctimeMs, info.size)
   if (cached !== undefined) {
     return { text: cached.text, hash: cached.sha256, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size, fromCache: true }
   }
   const bytes = await readFile(target, signal === undefined ? undefined : { signal })
-  return {
-    text: bytes.toString('utf8'),
-    hash: hashBytes(bytes),
-    mtimeMs: info.mtimeMs,
-    ctimeMs: info.ctimeMs,
-    size: info.size,
-    fromCache: false,
-  }
+  return { text: bytes.toString('utf8'), hash: hashBytes(bytes), mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size, fromCache: false }
 }
 
 /**
@@ -360,29 +276,23 @@ export async function readValidatedWorkspaceGraph(cwd: string, rawPath: string, 
     await assertLiveWorkspace(scope, binding.currentCwd)
     binding.verifyTarget?.(filePath, scope)
   }
-  return {
-    filePath,
-    text,
-    sha256: hash,
-    workspaceId: scope.id,
-  }
+  return { filePath, text, sha256: hash, workspaceId: scope.id }
 }
 
-/** 校验 expected_hash；读取前先按 2MB 上限检查，文件已不存在或内容已变化时抛冲突错误，不写入。 */
 async function assertExpectedHash(target: string, expected: string): Promise<void> {
   let current: Buffer
   try {
     const info = await stat(target)
-    if (info.size > maxReadBytes) throw new Error(`图文件超过 2MB，拒绝写入：${target}`)
+    if (info.size > MAX_GRAPH_BYTES) throw new Error(`图文件超过 2MB，拒绝写入：${target}`)
     current = await readFile(target)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    if (isErrnoException(error) && error.code === 'ENOENT') {
       throw new Error(`expected_hash 校验失败：图文件不存在，拒绝写入；请重新调用 avenlo_graph_read 确认路径：${target}`)
     }
     throw error
   }
   const actual = hashBytes(current)
-  if (actual !== expected) {
+  if (actual !== expected.trim().toLowerCase()) {
     throw new Error(`expected_hash 校验失败：图文件自读取后已被修改（当前 hash ${actual}），拒绝写入以免覆盖用户编辑；请重新调用 avenlo_graph_read 获取最新 hash 并合并修改后再写：${target}`)
   }
 }
@@ -410,7 +320,7 @@ export async function writeGraphAtomically(
     else await assertTargetDoesNotExist(target)
     if (verifyWorkspace !== undefined) await verifyWorkspace()
     signal?.throwIfAborted()
-    await writeFileAtomic(target, text, { mode: graphFileMode })
+    await writeFileAtomic(target, text, { mode: GRAPH_FILE_MODE })
   }, signal === undefined ? undefined : { signal })
 }
 
@@ -438,10 +348,10 @@ async function writeGraphInWorkspace(
   assertGraphFileExtension(target)
   const filePath = relativePosixPath(scope.directory, target)
   binding?.verifyTarget?.(filePath, scope)
-  if (Buffer.byteLength(text, 'utf8') > maxWriteBytes) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${target}`)
+  if (Buffer.byteLength(text, 'utf8') > MAX_GRAPH_BYTES) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${target}`)
   const payload = binding?.prevalidated ?? (modelWrite ? prepareGraphToolWrite(text) : { graph: parseGraphJson(text), text })
   const payloadBytes = Buffer.from(payload.text, 'utf8')
-  if (payloadBytes.byteLength > maxWriteBytes) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${target}`)
+  if (payloadBytes.byteLength > MAX_GRAPH_BYTES) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${target}`)
   if (expectedHash !== undefined) await assertExpectedHash(target, expectedHash)
   else await assertTargetDoesNotExist(target)
   await mkdir(dirname(target), { recursive: true })
@@ -482,55 +392,7 @@ export async function writeValidatedWorkspaceGraph(
   binding?: { readonly expectedId?: string; readonly currentCwd: () => string },
 ): Promise<GraphWorkspaceFilePayload> {
   const written = await writeGraphInWorkspace(cwd, rawPath, text, expectedHash, signal, false, binding)
-  return {
-    filePath: written.filePath,
-    text: written.text,
-    sha256: written.sha256,
-    workspaceId: written.workspaceId,
-  }
-}
-
-function isPlainJsonRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function validateAttachmentNameSuffix(name: string): string {
-  const suffix = ATTACHMENT_NAME_SUFFIX.exec(name)?.[0]
-  if (suffix === undefined || name.trim() !== name || /[\\/:\p{Cc}]/u.test(name) || name.length > 200) {
-    throw new Error('graph: 不支持此附件文件名。')
-  }
-  return suffix.toLowerCase()
-}
-
-function parseMaterialAttachmentRef(
-  raw: unknown,
-  workspaceId: string,
-): { readonly attachmentId: string; readonly name: string; readonly objectName: string; readonly bytes: number; readonly ext: string } {
-  if (!isPlainJsonRecord(raw)) throw new Error('graph: 附件引用无效。')
-  const { attachmentId, name, objectName, bytes } = raw
-  if (
-    typeof attachmentId !== 'string'
-    || typeof name !== 'string'
-    || typeof objectName !== 'string'
-    || typeof bytes !== 'number'
-  ) {
-    throw new Error('graph: 附件引用无效。')
-  }
-  const aliasPrefix = `avenlo-graph-${workspaceId}-`
-  if (!objectName.startsWith(aliasPrefix)) throw new Error('graph: 附件不属于当前工作目录。')
-  const ext = validateAttachmentNameSuffix(name)
-  const alias = objectName.slice(aliasPrefix.length)
-  if (
-    !/^sha256:[a-f0-9]{64}$/u.test(attachmentId)
-    || !Number.isSafeInteger(bytes)
-    || bytes < 0
-    || bytes > MAX_GRAPH_ATTACHMENT_BYTES
-    || !alias.endsWith(ext)
-    || !/^[a-f0-9-]{36}$/u.test(alias.slice(0, -ext.length))
-  ) {
-    throw new Error('graph: 附件引用无效。')
-  }
-  return { attachmentId, name, objectName, bytes, ext }
+  return { filePath: written.filePath, text: written.text, sha256: written.sha256, workspaceId: written.workspaceId }
 }
 
 /**
@@ -545,29 +407,15 @@ export function clipUtf8Buffer(buf: Buffer, maxBytes: number): Buffer {
   const last = buf[end - 1]
   if (last === undefined || (last & 0x80) === 0) return buf.subarray(0, end)
   let pos = end - 1
-  while (pos >= 0) {
-    const byte = buf[pos]
-    if (byte === undefined || (byte & 0xc0) !== 0x80) break
-    pos -= 1
-  }
-  if (pos < 0) return buf.subarray(0, 0)
-  const lead = buf[pos]
+  while (pos >= 0 && ((buf[pos] ?? 0) & 0xc0) === 0x80) pos -= 1
+  const lead = pos >= 0 ? buf[pos] : undefined
   if (lead === undefined) return buf.subarray(0, 0)
-  let expectedLen = 1
-  if ((lead & 0xe0) === 0xc0) expectedLen = 2
-  else if ((lead & 0xf0) === 0xe0) expectedLen = 3
-  else if ((lead & 0xf8) === 0xf0) expectedLen = 4
-  else if ((lead & 0xc0) === 0xc0) return buf.subarray(0, pos)
-  else return buf.subarray(0, end)
+  const expectedLen = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : (lead & 0xc0) === 0xc0 ? -1 : 1
+  if (expectedLen < 0) return buf.subarray(0, pos)
   return end - pos >= expectedLen ? buf.subarray(0, end) : buf.subarray(0, pos)
 }
 
-async function readBoundedTextFile(absPath: string, limit: number): Promise<{
-  readonly binary: boolean
-  readonly bytes: number
-  readonly content?: string
-  readonly truncated?: boolean
-}> {
+async function readBoundedTextFile(absPath: string, limit: number) {
   const info = await lstat(absPath)
   if (info.isSymbolicLink()) throw new Error(`路径超出当前会话工作目录（拒绝符号链接）：${absPath}`)
   if (!info.isFile()) throw new Error(`源路径不是常规文件：${absPath}`)
@@ -577,15 +425,10 @@ async function readBoundedTextFile(absPath: string, limit: number): Promise<{
     const buf = Buffer.allocUnsafe(safeLimit + 1)
     const { bytesRead } = await handle.read(buf, 0, safeLimit + 1, 0)
     const rawSlice = buf.subarray(0, Math.min(bytesRead, safeLimit))
-    if (rawSlice.includes(0)) return { binary: true, bytes: info.size }
+    if (rawSlice.includes(0)) return { binary: true as const, bytes: info.size }
     const truncated = bytesRead > safeLimit
     const slice = truncated ? clipUtf8Buffer(buf, safeLimit) : rawSlice
-    return {
-      binary: false,
-      bytes: info.size,
-      content: slice.toString('utf8'),
-      truncated,
-    }
+    return { binary: false as const, bytes: info.size, content: slice.toString('utf8'), truncated }
   } finally {
     await handle.close()
   }
@@ -599,16 +442,14 @@ async function readMaterialAttachment(
   signal: AbortSignal | undefined,
   maxTextBytes = MAX_ATTACHMENT_TEXT_BYTES,
 ): Promise<{ readonly payload: Record<string, unknown>; readonly consumedBytes: number }> {
-  const ref = parseMaterialAttachmentRef(rawAttachment, workspaceId)
+  const ref = parseValidatedGraphAttachmentRef(rawAttachment, workspaceId, ATTACHMENT_NAME_SUFFIX, false)
   const textReadable = TEXT_MATERIAL_EXTS.has(ref.ext)
     || (typeof nodeMime === 'string' && /^(?:text\/|application\/json\b)/iu.test(nodeMime))
   if (!textReadable) {
     return {
       payload: {
-        binary: true,
-        name: ref.name,
-        bytes: ref.bytes,
-        ...(typeof nodeMime === 'string' ? { mime: nodeMime } : {}),
+        binary: true, name: ref.name, bytes: ref.bytes,
+        ...pickDefined({ mime: typeof nodeMime === 'string' ? nodeMime : undefined }),
         note: '二进制或富文档附件不直接输出原始字节。',
       },
       consumedBytes: 0,
@@ -619,10 +460,7 @@ async function readMaterialAttachment(
     return { payload: { available: false, name: ref.name, bytes: ref.bytes }, consumedBytes: 0 }
   }
   if (maxTextBytes <= 0) {
-    return {
-      payload: { binary: false, name: ref.name, bytes: ref.bytes, content: '', truncated: true },
-      consumedBytes: 0,
-    }
+    return { payload: { binary: false, name: ref.name, bytes: ref.bytes, content: '', truncated: true }, consumedBytes: 0 }
   }
   const chunks: Buffer[] = []
   let collected = 0
@@ -634,10 +472,7 @@ async function readMaterialAttachment(
   }
   for await (const chunk of attachments.readFileStream(streamRef, signal)) {
     const remaining = maxTextBytes - collected
-    if (remaining <= 0) {
-      truncated = true
-      break
-    }
+    if (remaining <= 0) { truncated = true; break }
     if (chunk.byteLength > remaining) {
       chunks.push(Buffer.from(chunk.subarray(0, remaining)))
       collected += remaining
@@ -648,128 +483,87 @@ async function readMaterialAttachment(
     collected += chunk.byteLength
   }
   const combined = Buffer.concat(chunks)
-  if (combined.includes(0)) {
-    return { payload: { binary: true, name: ref.name, bytes: ref.bytes }, consumedBytes: 0 }
-  }
+  if (combined.includes(0)) return { payload: { binary: true, name: ref.name, bytes: ref.bytes }, consumedBytes: 0 }
   const finalBuf = truncated ? clipUtf8Buffer(combined, maxTextBytes) : combined
   return {
-    payload: {
-      binary: false,
-      name: ref.name,
-      bytes: ref.bytes,
-      content: finalBuf.toString('utf8'),
-      truncated,
-    },
+    payload: { binary: false, name: ref.name, bytes: ref.bytes, content: finalBuf.toString('utf8'), truncated },
     consumedBytes: finalBuf.byteLength,
   }
 }
 
-interface SessionHeaderLike {
-  readonly origin?: unknown
-  readonly parentSession?: unknown
+interface SessionHeaderLike { readonly origin?: unknown; readonly parentSession?: unknown }
+interface AgentEntryLike { readonly id?: unknown; readonly session: { readonly id: unknown; readonly header?: SessionHeaderLike } }
+
+function isAgentEntry(value: unknown): value is AgentEntryLike {
+  return isRecord(value) && isRecord(value.session)
 }
 
-interface AgentEntryLike {
-  readonly id?: unknown
-  readonly session: {
-    readonly id: unknown
-    readonly header?: SessionHeaderLike
-  }
+interface KbReaderLike {
+  readSourceForSession?(
+    sessionId: string,
+    request: Readonly<Record<string, unknown>>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>
 }
 
-interface AgentRegistryReaderLike {
-  get?(id: unknown): AgentEntryLike | undefined
-  list?(): readonly AgentEntryLike[]
-  roots?(): readonly AgentEntryLike[]
+interface AgentRegistryLike {
+  get?(id: unknown): unknown
+  list?(): readonly unknown[]
+  roots?(): readonly unknown[]
   isOwnedBy?(id: unknown, owner: AgentEntryLike): boolean
 }
 
-interface SessionEntryLike {
-  readonly header?: SessionHeaderLike
+interface SessionRegistryLike {
+  get?(id: unknown): unknown
 }
 
-interface SessionRegistryReaderLike {
-  get?(id: unknown): SessionEntryLike | undefined
-}
-
-function isAgentEntryLike(value: unknown): value is AgentEntryLike {
-  return typeof value === 'object'
-    && value !== null
-    && 'session' in value
-    && typeof Reflect.get(value, 'session') === 'object'
-    && Reflect.get(value, 'session') !== null
-}
-
-function isAgentRegistryReaderLike(value: unknown): value is AgentRegistryReaderLike {
-  return typeof value === 'object' && value !== null
-}
-
-function isSessionRegistryReaderLike(value: unknown): value is SessionRegistryReaderLike {
-  return typeof value === 'object' && value !== null && 'get' in value && typeof Reflect.get(value, 'get') === 'function'
-}
-
-function resolveKbSessionId(
-  agent: Agent,
-  resolveRootOption?: (sessionId: string) => string | undefined,
-): string {
+function resolveKbSessionId(agent: Agent, resolveRootOption?: (sessionId: string) => string | undefined): string {
   const selfId = String(agent.session.id)
-  if (resolveRootOption !== undefined) {
-    const resolved = resolveRootOption(selfId)
-    if (resolved !== undefined && resolved.trim() !== '') return resolved
-  }
+  const resolved = resolveRootOption?.(selfId)
+  if (resolved !== undefined && resolved.trim() !== '') return resolved
   if (agent.session.header.origin !== 'subagent') return selfId
 
-  const reader: OptionalServiceReader = agent.ctx
-  const rawAgents = reader.get('agents')
-  const agents = isAgentRegistryReaderLike(rawAgents) ? rawAgents : undefined
-  const rawSessions = reader.get('sessions')
-  const sessions = isSessionRegistryReaderLike(rawSessions) ? rawSessions : undefined
+  const rawAgents = getOptionalService(agent.ctx, 'agents')
+  const agents = isRecord(rawAgents) ? (rawAgents as AgentRegistryLike) : undefined
+  const rawSessions = getOptionalService(agent.ctx, 'sessions')
+  const sessions = isRecord(rawSessions) ? (rawSessions as SessionRegistryLike) : undefined
   const roots = typeof agents?.roots === 'function' ? agents.roots() : undefined
-  const all = typeof agents?.list === 'function' ? agents.list() : undefined
+  const all = typeof agents?.list === 'function' ? agents.list().filter(isAgentEntry) : undefined
 
   let currentId = selfId
   let currentHeader: SessionHeaderLike = agent.session.header
   let currentAgent: AgentEntryLike | undefined = agent
   let lastParentId: string | undefined
   const visited = new Set<string>()
-
   while (!visited.has(currentId)) {
     visited.add(currentId)
     if (currentHeader.origin !== 'subagent') return currentId
-
-    const rawParent = currentHeader.parentSession
-    const parentId = typeof rawParent === 'string' && rawParent.trim() !== '' ? rawParent : undefined
-
+    const parentId = typeof currentHeader.parentSession === 'string' && currentHeader.parentSession.trim() !== ''
+      ? currentHeader.parentSession
+      : undefined
     let nextAgent: AgentEntryLike | undefined
-    if (agents !== undefined && currentAgent !== undefined && typeof agents.isOwnedBy === 'function' && all !== undefined) {
+    if (currentAgent !== undefined && all !== undefined && typeof agents?.isOwnedBy === 'function') {
       const ownerId = currentAgent.id ?? currentId
-      nextAgent = all.find(candidate => isAgentEntryLike(candidate) && agents.isOwnedBy?.(ownerId, candidate) === true)
+      nextAgent = all.find(candidate => agents.isOwnedBy?.(ownerId, candidate) === true)
     }
     if (nextAgent === undefined && parentId !== undefined) {
       const byGet = typeof agents?.get === 'function' ? agents.get(parentId) : undefined
-      if (isAgentEntryLike(byGet)) {
-        nextAgent = byGet
-      } else if (all !== undefined) {
-        nextAgent = all.find(candidate => isAgentEntryLike(candidate) && String(candidate.session.id) === parentId)
-      }
+      nextAgent = isAgentEntry(byGet) ? byGet : all?.find(candidate => String(candidate.session.id) === parentId)
     }
     if (nextAgent !== undefined) {
       const nextHeader = nextAgent.session.header ?? {}
       const nextSessionId = String(nextAgent.session.id)
-      if (roots !== undefined && roots.includes(nextAgent) && nextHeader.origin !== 'subagent') {
-        return nextSessionId
-      }
+      if (roots !== undefined && roots.includes(nextAgent) && nextHeader.origin !== 'subagent') return nextSessionId
       currentAgent = nextAgent
       currentId = nextSessionId
       currentHeader = nextHeader
       lastParentId = undefined
       continue
     }
-
     if (parentId === undefined) break
     lastParentId = parentId
-    const parentSession = sessions?.get?.(parentId)
-    if (parentSession?.header !== undefined) {
+    const parentSession = typeof sessions?.get === 'function' ? sessions.get(parentId) : undefined
+    if (isRecord(parentSession) && isRecord(parentSession.header)) {
       currentAgent = undefined
       currentId = parentId
       currentHeader = parentSession.header
@@ -777,7 +571,6 @@ function resolveKbSessionId(
     }
     break
   }
-
   return lastParentId ?? selfId
 }
 
@@ -790,67 +583,55 @@ async function readNodeMaterialPayload(
   resolveRootSessionId?: (sessionId: string) => string | undefined,
 ): Promise<Record<string, unknown>> {
   const rawDoc: unknown = JSON.parse(loaded.text)
-  if (!isPlainJsonRecord(rawDoc) || !Array.isArray(rawDoc.nodes)) {
-    throw new Error(`图 "${loaded.filePath}" 结构无效。`)
-  }
-  const rawNodes: readonly unknown[] = rawDoc.nodes
-  const rawNode = rawNodes.find(item => isPlainJsonRecord(item) && item.id === nodeId)
-  if (!isPlainJsonRecord(rawNode)) {
-    throw new Error(`图 "${loaded.filePath}" 中不存在节点 "${nodeId}"。`)
-  }
+  if (!isRecord(rawDoc) || !Array.isArray(rawDoc.nodes)) throw new Error(`图 "${loaded.filePath}" 结构无效。`)
+  const rawNode = rawDoc.nodes.find((item): item is Record<string, unknown> => isRecord(item) && item.id === nodeId)
+  if (rawNode === undefined) throw new Error(`图 "${loaded.filePath}" 中不存在节点 "${nodeId}"。`)
+
   const workspaceId = loaded.workspaceId ?? scope.id
   const currentCwd = () => cwdOfAgent(agent)
   let remainingBytes = MAX_MATERIAL_TOTAL_BYTES
   const sourceExcerpts: Array<Record<string, unknown>> = []
   const rawSources = Array.isArray(rawNode.sources) ? rawNode.sources : []
   const sourcesTruncated = rawSources.length > MAX_MATERIAL_SOURCES
-  const boundedSources = rawSources.slice(0, MAX_MATERIAL_SOURCES)
-  for (const item of boundedSources) {
-    if (!isPlainJsonRecord(item)) continue
+
+  for (const item of rawSources.slice(0, MAX_MATERIAL_SOURCES)) {
+    if (!isRecord(item)) continue
     signal?.throwIfAborted()
     if (item.kind === 'kb') {
-      const reader: OptionalServiceReader = agent.ctx
-      const kbService = reader.get('avenloKnowledgeUi')
       const baseMeta: Record<string, unknown> = {
         kind: 'kb',
         label: item.label,
-        ...(typeof item.path === 'string' ? { path: item.path } : {}),
-        ...(typeof item.page === 'number' ? { page: item.page } : {}),
-        ...(typeof item.line === 'number' ? { line: item.line } : {}),
+        ...pickDefined({
+          path: typeof item.path === 'string' ? item.path : undefined,
+          page: typeof item.page === 'number' ? item.page : undefined,
+          line: typeof item.line === 'number' ? item.line : undefined,
+        }),
       }
-      if (!isKnowledgeSourceReaderLike(kbService)) {
+      const kbService = getOptionalService(agent.ctx, 'avenloKnowledgeUi')
+      const reader = isRecord(kbService) ? (kbService as KbReaderLike) : undefined
+      if (typeof reader?.readSourceForSession !== 'function') {
         sourceExcerpts.push({ ...baseMeta, available: false })
         continue
       }
-      if (remainingBytes <= 0) {
-        sourceExcerpts.push({ ...baseMeta, truncated: true })
-        continue
-      }
+      if (remainingBytes <= 0) { sourceExcerpts.push({ ...baseMeta, truncated: true }); continue }
       const kbBudget = Math.min(MAX_SOURCE_EXCERPT_BYTES, remainingBytes)
-      const kbSessionId = resolveKbSessionId(agent, resolveRootSessionId)
-      if (kbService.readSourceForSession === undefined) {
-        sourceExcerpts.push({ ...baseMeta, available: false })
-        continue
-      }
       try {
-        const kbResult = await kbService.readSourceForSession(
-          kbSessionId,
+        const kbResult = await reader.readSourceForSession(
+          resolveKbSessionId(agent, resolveRootSessionId),
           {
-            ...(typeof item.path === 'string' ? { path: item.path } : {}),
-            ...(typeof item.label === 'string' ? { label: item.label } : {}),
-            ...(typeof item.page === 'number' ? { page: item.page } : {}),
-            ...(typeof item.line === 'number' ? { line: item.line } : {}),
+            ...pickDefined({
+              path: baseMeta.path,
+              label: typeof item.label === 'string' ? item.label : undefined,
+              page: baseMeta.page,
+              line: baseMeta.line,
+            }),
             maxChars: kbBudget,
           },
           signal,
         )
         await assertLiveWorkspace(scope, currentCwd)
-        if (!kbResult.found || kbResult.content === undefined) {
-          sourceExcerpts.push({
-            ...baseMeta,
-            missing: true,
-            ...(kbResult.reason === undefined ? {} : { reason: kbResult.reason }),
-          })
+        if (kbResult.found !== true || typeof kbResult.content !== 'string') {
+          sourceExcerpts.push({ ...baseMeta, missing: true, ...pickDefined({ reason: kbResult.reason }) })
           continue
         }
         const rawBytes = Buffer.byteLength(kbResult.content, 'utf8')
@@ -860,14 +641,12 @@ async function readNodeMaterialPayload(
         remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(clipped, 'utf8'))
         sourceExcerpts.push({
           ...baseMeta,
-          ...(kbResult.path === undefined ? {} : { path: kbResult.path }),
-          ...(kbResult.page === undefined ? {} : { page: kbResult.page }),
-          ...(kbResult.startLine === undefined ? {} : { startLine: kbResult.startLine }),
-          ...(kbResult.endLine === undefined ? {} : { endLine: kbResult.endLine }),
-          ...(kbResult.section === undefined ? {} : { section: kbResult.section }),
-          ...(kbResult.libraryName === undefined ? {} : { libraryName: kbResult.libraryName }),
+          ...pickDefined({
+            path: kbResult.path, page: kbResult.page, startLine: kbResult.startLine,
+            endLine: kbResult.endLine, section: kbResult.section, libraryName: kbResult.libraryName,
+          }),
           content: clipped,
-          ...(kbResult.truncated === true || rawBytes > kbBudget ? { truncated: true } : {}),
+          ...pickDefined({ truncated: kbResult.truncated === true || rawBytes > kbBudget ? true : undefined }),
         })
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
@@ -880,41 +659,27 @@ async function readNodeMaterialPayload(
       sourceExcerpts.push({
         kind: item.kind,
         label: item.label,
-        ...(typeof item.href === 'string' ? { href: item.href } : {}),
-        ...(typeof item.path === 'string' ? { path: item.path } : {}),
-        ...(typeof item.page === 'number' ? { page: item.page } : {}),
+        ...pickDefined({
+          href: typeof item.href === 'string' ? item.href : undefined,
+          path: typeof item.path === 'string' ? item.path : undefined,
+          page: typeof item.page === 'number' ? item.page : undefined,
+        }),
       })
       continue
     }
-    if (!isSafeRelativeSourcePath(item.path)) {
-      throw new Error(`路径超出当前会话工作目录：${item.path}`)
-    }
+    if (!isSafeRelativeSourcePath(item.path)) throw new Error(`路径超出当前会话工作目录：${item.path}`)
     const targetAbs = await resolveCanonicalInside(scope.directory, item.path)
+    const lineMeta = pickDefined({ line: typeof item.line === 'number' ? item.line : undefined })
     if (remainingBytes <= 0) {
       await assertLiveWorkspace(scope, currentCwd)
-      sourceExcerpts.push({
-        kind: 'file',
-        label: item.label,
-        path: item.path,
-        ...(typeof item.line === 'number' ? { line: item.line } : {}),
-        truncated: true,
-      })
+      sourceExcerpts.push({ kind: 'file', label: item.label, path: item.path, ...lineMeta, truncated: true })
       continue
     }
-    const sourceLimit = Math.min(MAX_SOURCE_EXCERPT_BYTES, remainingBytes)
     try {
-      const excerpt = await readBoundedTextFile(targetAbs, sourceLimit)
+      const excerpt = await readBoundedTextFile(targetAbs, Math.min(MAX_SOURCE_EXCERPT_BYTES, remainingBytes))
       await assertLiveWorkspace(scope, currentCwd)
-      if (excerpt.content !== undefined) {
-        remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(excerpt.content, 'utf8'))
-      }
-      sourceExcerpts.push({
-        kind: 'file',
-        label: item.label,
-        path: item.path,
-        ...(typeof item.line === 'number' ? { line: item.line } : {}),
-        ...excerpt,
-      })
+      if (excerpt.content !== undefined) remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(excerpt.content, 'utf8'))
+      sourceExcerpts.push({ kind: 'file', label: item.label, path: item.path, ...lineMeta, ...excerpt })
     } catch (error: unknown) {
       if (isErrnoException(error) && error.code === 'ENOENT') {
         await assertLiveWorkspace(scope, currentCwd)
@@ -924,17 +689,12 @@ async function readNodeMaterialPayload(
       }
     }
   }
+
   let attachment: Record<string, unknown> | undefined
   if (rawNode.attachment !== undefined) {
     signal?.throwIfAborted()
-    const attachmentLimit = Math.min(MAX_ATTACHMENT_TEXT_BYTES, remainingBytes)
     const readAttachmentResult = await readMaterialAttachment(
-      agent,
-      rawNode.attachment,
-      workspaceId,
-      rawNode.mime,
-      signal,
-      attachmentLimit,
+      agent, rawNode.attachment, workspaceId, rawNode.mime, signal, Math.min(MAX_ATTACHMENT_TEXT_BYTES, remainingBytes),
     )
     await assertLiveWorkspace(scope, currentCwd)
     remainingBytes = Math.max(0, remainingBytes - readAttachmentResult.consumedBytes)
@@ -944,26 +704,25 @@ async function readNodeMaterialPayload(
     graphPath: loaded.filePath,
     nodeId,
     label: rawNode.label,
-    ...(typeof rawNode.kind === 'string' ? { kind: rawNode.kind } : {}),
-    ...(typeof rawNode.fileName === 'string' ? { fileName: rawNode.fileName } : {}),
-    ...(typeof rawNode.mime === 'string' ? { mime: rawNode.mime } : {}),
-    ...(typeof rawNode.href === 'string' ? { href: rawNode.href } : {}),
-    ...(typeof rawNode.description === 'string' ? { description: rawNode.description } : {}),
-    ...(typeof rawNode.content === 'string' ? { content: rawNode.content } : {}),
-    ...(attachment === undefined ? {} : { attachment }),
-    ...(sourceExcerpts.length > 0 ? { sources: sourceExcerpts } : {}),
-    ...(sourcesTruncated ? { sourcesTruncated: true } : {}),
+    ...pickDefined({
+      kind: typeof rawNode.kind === 'string' ? rawNode.kind : undefined,
+      fileName: typeof rawNode.fileName === 'string' ? rawNode.fileName : undefined,
+      mime: typeof rawNode.mime === 'string' ? rawNode.mime : undefined,
+      href: typeof rawNode.href === 'string' ? rawNode.href : undefined,
+      description: typeof rawNode.description === 'string' ? rawNode.description : undefined,
+      content: typeof rawNode.content === 'string' ? rawNode.content : undefined,
+      attachment,
+      sources: sourceExcerpts.length > 0 ? sourceExcerpts : undefined,
+      sourcesTruncated: sourcesTruncated ? true : undefined,
+    }),
   }
 }
 
 /** `registerGraphTools` 的可选宿主回调。 */
 export interface RegisterGraphToolsOptions {
-  /** 当前所属根会话的文件绑定；省略时保持工作区内通用图文件操作。 */
   readonly currentBinding?: () => { readonly filePath?: string; readonly workspaceId?: string } | undefined
   readonly currentPreparedEdit?: (signal?: AbortSignal) => Promise<PreparedGraphEdit | undefined>
-  /** 解析指定会话所属的活体根会话 ID，供多层子代理读取根会话知识库等资源。 */
   readonly resolveRootSessionId?: (sessionId: string) => string | undefined
-  /** `avenlo_graph_write` / `avenlo_graph_patch` 成功落盘后触发，用于通知所属根会话的前端图工作台。 */
   readonly onWrite?: (
     event: GraphFileWriteEvent & {
       readonly workspaceId: string
@@ -973,6 +732,36 @@ export interface RegisterGraphToolsOptions {
   ) => void | Promise<void>
 }
 
+function summarizeLargeGraph(rawText: string, byteLength: number): string {
+  try {
+    const doc: unknown = JSON.parse(rawText)
+    if (!isRecord(doc)) return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
+    const rawNodes: unknown[] = Array.isArray(doc.nodes) ? doc.nodes : []
+    const rawEdges: unknown[] = Array.isArray(doc.edges) ? doc.edges : []
+    const nodes = rawNodes.slice(0, 200).map(item => isRecord(item)
+      ? { id: item.id, label: item.label, ...pickDefined({ kind: item.kind, parentId: item.parentId, childGraph: item.childGraph }) }
+      : item)
+    const edges = rawEdges.slice(0, 300).map(item => isRecord(item)
+      ? { id: item.id, source: item.source, target: item.target, ...pickDefined({ label: item.label }) }
+      : item)
+    return JSON.stringify({
+      summaryOnly: true,
+      truncated: byteLength > MAX_GRAPH_READ_INLINE_BYTES || rawNodes.length > nodes.length || rawEdges.length > edges.length,
+      originalBytes: byteLength,
+      format: doc.format,
+      version: doc.version,
+      ...pickDefined({ name: doc.name, graphType: doc.graphType }),
+      totalNodes: rawNodes.length,
+      totalEdges: rawEdges.length,
+      nodes,
+      edges,
+      hint: '图文件较大，已返回结构索引（含准确全文件 hash）；请使用 avenlo_graph_patch 增量修改，或用 avenlo_graph_read_material 按 node_id 读取节点详情。',
+    })
+  } catch {
+    return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
+  }
+}
+
 /**
  * 在一个 Agent scope 注册图工具，返回幂等的登记清理函数。
  * @param agent - 官方解析的确切 live Agent，路径以它的会话工作目录为边界。
@@ -980,10 +769,9 @@ export interface RegisterGraphToolsOptions {
  * @returns 可幂等撤回本次登记的清理函数。
  */
 export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOptions): () => void {
-  const resolvePreparedEditHash = (edit: PreparedGraphEdit, filePath: string): string | undefined => {
-    if (edit.path === filePath) return edit.sha256
-    return edit.linkedFiles?.get(filePath)
-  }
+  const resolvePreparedEditHash = (edit: PreparedGraphEdit, filePath: string): string | undefined =>
+    (edit.path === filePath ? edit.sha256 : edit.linkedFiles?.get(filePath))
+
   const verifyPreparedEdit = (
     edit: PreparedGraphEdit | undefined,
     filePath: string,
@@ -991,45 +779,27 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     linkedParentPath?: string,
   ): void => {
     if (edit === undefined) return
-    const allowedTarget = linkedParentPath !== undefined
-      ? (edit.path === linkedParentPath || (edit.linkedFiles?.has(linkedParentPath) ?? false))
-      : (edit.path === filePath || (edit.linkedFiles?.has(filePath) ?? false))
-    if (edit.workspaceId !== scope.id || !allowedTarget) {
+    const targetPath = linkedParentPath ?? filePath
+    const allowed = edit.path === targetPath || (edit.linkedFiles?.has(targetPath) ?? false)
+    if (edit.workspaceId !== scope.id || !allowed) {
       throw new Error('graph: 本次修改只能访问发起请求时绑定的原图。')
     }
   }
   const verifyCurrentBinding = (filePath: string, scope: GraphWorkspace): void => {
     const binding = options?.currentBinding?.()
-    if (binding?.filePath === filePath && binding.workspaceId !== scope.id) {
-      throw workspaceChanged()
-    }
+    if (binding?.filePath === filePath && binding.workspaceId !== scope.id) throw workspaceChanged()
   }
   const observedHashes = new Map<string, Set<string>>()
   const recordObservedHash = (filePath: string, sha256: string, workspaceId: string | undefined): void => {
     if (workspaceId === undefined) return
     const key = `${filePath}\0${sha256.toLowerCase()}`
-    let workspaces = observedHashes.get(key)
-    if (workspaces === undefined) {
-      if (observedHashes.size >= 256) {
-        const oldest = observedHashes.keys().next().value
-        if (oldest !== undefined) observedHashes.delete(oldest)
-      }
-      workspaces = new Set<string>()
-      observedHashes.set(key, workspaces)
-    }
+    const workspaces = observedHashes.get(key) ?? new Set<string>()
     workspaces.add(workspaceId)
-  }
-  const verifyObservedHash = (filePath: string, expectedHash: string | undefined, scope: GraphWorkspace): void => {
-    if (expectedHash === undefined) return
-    const workspaces = observedHashes.get(`${filePath}\0${expectedHash.toLowerCase()}`)
-    if (workspaces !== undefined && !workspaces.has(scope.id)) throw workspaceChanged()
+    lruSet(observedHashes, 256, key, workspaces)
   }
   const verifyWriteScope = (
-    edit: PreparedGraphEdit | undefined,
-    filePath: string,
-    scope: GraphWorkspace,
-    expectedHash: string | undefined,
-    linkedParentPath?: string,
+    edit: PreparedGraphEdit | undefined, filePath: string, scope: GraphWorkspace,
+    expectedHash: string | undefined, linkedParentPath?: string,
   ): void => {
     if (edit === undefined) {
       verifyCurrentBinding(filePath, scope)
@@ -1037,59 +807,54 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     } else {
       verifyPreparedEdit(edit, filePath, scope, linkedParentPath)
       const expectedEditSha = resolvePreparedEditHash(edit, filePath)
-      if (expectedEditSha !== undefined && expectedHash !== expectedEditSha) {
+      if (expectedEditSha !== undefined && expectedHash?.trim().toLowerCase() !== expectedEditSha.toLowerCase()) {
         throw new Error('graph: 原图版本与本次修改请求不符。')
       }
       if (linkedParentPath === undefined && expectedEditSha === undefined) {
         throw new Error('graph: 本次修改只能访问发起请求时绑定的原图。')
       }
     }
-    verifyObservedHash(filePath, expectedHash, scope)
+    if (expectedHash !== undefined) {
+      const workspaces = observedHashes.get(`${filePath}\0${expectedHash.trim().toLowerCase()}`)
+      if (workspaces !== undefined && !workspaces.has(scope.id)) throw workspaceChanged()
+    }
+  }
+  const emitWrite = async (
+    filePath: string,
+    sha256: string,
+    workspaceId: string,
+    extra?: {
+      readonly previousSha256?: string | undefined
+      readonly openInCanvas?: boolean | undefined
+      readonly linkedParentPath?: string | undefined
+    },
+  ): Promise<void> => {
+    recordObservedHash(filePath, sha256, workspaceId)
+    await options?.onWrite?.({ filePath, sha256, workspaceId, updatedAt: Date.now(), ...pickDefined(extra ?? {}) })
   }
   const commitGraphWrite = async (
-    directory: string,
-    rawPath: string,
-    text: string,
-    expectedHash: string | undefined,
-    edit: PreparedGraphEdit | undefined,
-    signal: AbortSignal | undefined,
-    openInCanvas?: boolean,
+    directory: string, rawPath: string, text: string, expectedHash: string | undefined,
+    edit: PreparedGraphEdit | undefined, signal: AbortSignal | undefined, openInCanvas?: boolean,
     prevalidated?: { readonly graph: GraphRecord; readonly text: string },
   ) => {
     const written = await writeGraphInWorkspace(directory, rawPath, text, expectedHash, signal, true, {
       currentCwd: () => cwdOfAgent(agent),
       verifyTarget: (filePath, scope) => { verifyWriteScope(edit, filePath, scope, expectedHash) },
-      ...(prevalidated === undefined ? {} : { prevalidated }),
+      ...pickDefined({ prevalidated }),
     })
-    recordObservedHash(written.filePath, written.sha256, written.workspaceId)
-    await options?.onWrite?.({
-      filePath: written.filePath,
-      sha256: written.sha256,
-      workspaceId: written.workspaceId,
-      ...(expectedHash === undefined ? {} : { previousSha256: expectedHash }),
-      ...(typeof openInCanvas === 'boolean' ? { openInCanvas } : {}),
-      updatedAt: Date.now(),
-    })
+    await emitWrite(written.filePath, written.sha256, written.workspaceId, { previousSha256: expectedHash, openInCanvas })
     return written
   }
   const commitLinkedChildGraphWrite = async (
-    directory: string,
-    rawChildPath: string,
-    rawParentPath: string,
-    parentNodeId: string,
-    rawJson: string,
-    expectedHash: string | undefined,
-    edit: PreparedGraphEdit | undefined,
-    signal: AbortSignal | undefined,
-    openInCanvas: boolean | undefined,
+    directory: string, rawChildPath: string, rawParentPath: string, parentNodeId: string,
+    rawJson: string, expectedHash: string | undefined, edit: PreparedGraphEdit | undefined,
+    signal: AbortSignal | undefined, openInCanvas: boolean | undefined,
   ) => {
     assertGraphFileExtension(rawChildPath)
     assertGraphFileExtension(rawParentPath)
     const trimmedNodeId = parentNodeId.trim()
     if (trimmedNodeId === '') throw new Error('graph: parent_node_id 不能为空。')
-    if (Buffer.byteLength(rawJson, 'utf8') > maxWriteBytes) {
-      throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${rawChildPath}`)
-    }
+    if (Buffer.byteLength(rawJson, 'utf8') > MAX_GRAPH_BYTES) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${rawChildPath}`)
 
     const scope = await captureGraphWorkspace(directory)
     await assertLiveWorkspace(scope, () => cwdOfAgent(agent))
@@ -1102,18 +867,13 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     if (childAbs === parentAbs) throw new Error('graph: 父图与子图路径不能相同。')
 
     const parentRel = relativePosixPath(scope.directory, parentAbs)
-    const initialChildRel = relativePosixPath(scope.directory, childAbs)
-    verifyWriteScope(edit, initialChildRel, scope, expectedHash, parentRel)
+    verifyWriteScope(edit, relativePosixPath(scope.directory, childAbs), scope, expectedHash, parentRel)
 
     let parsedRawChild: unknown
-    try {
-      parsedRawChild = JSON.parse(rawJson)
-    } catch (error) {
+    try { parsedRawChild = JSON.parse(rawJson) } catch (error) {
       throw new Error(`图文件不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
     }
-    if (!isPlainJsonRecord(parsedRawChild)) {
-      throw new Error('图文件顶层必须是对象。')
-    }
+    if (!isRecord(parsedRawChild)) throw new Error('图文件顶层必须是对象。')
 
     await mkdir(dirname(childAbs), { recursive: true })
     childAbs = await resolveCanonicalInside(scope.directory, childInWs)
@@ -1122,49 +882,33 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
     const childRel = relativePosixPath(scope.directory, childAbs)
     verifyWriteScope(edit, childRel, scope, expectedHash, parentRel)
 
-    const enrichedChild: Record<string, unknown> = {
-      ...parsedRawChild,
-      parentGraph: parentRel,
-      parentNodeId: trimmedNodeId,
-    }
-    const childPayload = prepareGraphObjectWrite(enrichedChild, { fillMissingCoordinates: true })
+    const childPayload = prepareGraphObjectWrite(
+      { ...parsedRawChild, parentGraph: parentRel, parentNodeId: trimmedNodeId },
+      { fillMissingCoordinates: true },
+    )
     const childBytes = Buffer.from(childPayload.text, 'utf8')
-    if (childBytes.byteLength > maxWriteBytes) {
-      throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${childAbs}`)
-    }
+    if (childBytes.byteLength > MAX_GRAPH_BYTES) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${childAbs}`)
 
-    const [firstLock, secondLock] = parentAbs <= childAbs ? [parentAbs, childAbs] : [childAbs, parentAbs]
-    const lockOpts = signal === undefined ? undefined : { signal }
-    const committed = await withFileLock(firstLock, () => withFileLock(secondLock, async () => {
+    const committed = await withSortedFileLocks([parentAbs, childAbs], async () => {
       signal?.throwIfAborted()
       await assertLiveWorkspace(scope, () => cwdOfAgent(agent))
-      if (
-        (await resolveCanonicalInside(scope.directory, parentInWs)) !== parentAbs
-        || (await resolveCanonicalInside(scope.directory, childInWs)) !== childAbs
-      ) {
+      if ((await resolveCanonicalInside(scope.directory, parentInWs)) !== parentAbs
+        || (await resolveCanonicalInside(scope.directory, childInWs)) !== childAbs) {
         throw workspaceChanged()
       }
       verifyWriteScope(edit, childRel, scope, expectedHash, parentRel)
       if (expectedHash !== undefined) await assertExpectedHash(childAbs, expectedHash)
       else await assertTargetDoesNotExist(childAbs)
 
-      const parentStat = await lstat(parentAbs).catch((error: unknown) => {
-        if (isErrnoException(error) && error.code === 'ENOENT') {
-          throw new Error(`图文件不存在：${parentAbs}`)
-        }
-        throw error
-      })
-      if (parentStat.isSymbolicLink() || !parentStat.isFile()) {
-        throw new Error(`父图路径必须是工作区内的常规文件：${parentRel}`)
-      }
-      if (parentStat.size > maxReadBytes) {
-        throw new Error(`图文件超过 2MB，拒绝写入：${parentAbs}`)
-      }
-      const parentRawBytes = await readFile(parentAbs, signal === undefined ? undefined : { signal })
+      const parentRawBytes = await readCheckedRegularFileBytes(parentAbs, MAX_GRAPH_BYTES, {
+        missing: `图文件不存在：${parentAbs}`,
+        nonFile: `父图路径必须是工作区内的常规文件：${parentRel}`,
+        oversized: `图文件超过 2MB，拒绝写入：${parentAbs}`,
+      }, signal)
       const oldParentHash = hashBytes(parentRawBytes)
       if (edit !== undefined) {
         const expectedParentHash = resolvePreparedEditHash(edit, parentRel)
-        if (expectedParentHash !== undefined && oldParentHash !== expectedParentHash) {
+        if (expectedParentHash !== undefined && oldParentHash.toLowerCase() !== expectedParentHash.toLowerCase()) {
           throw new Error('graph: 原图版本与本次修改请求不符。')
         }
       }
@@ -1172,12 +916,8 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       parseGraphJson(parentRawText)
       const parsedParent = JSON.parse(parentRawText) as Record<string, unknown>
       const parentNodes = Array.isArray(parsedParent.nodes) ? parsedParent.nodes : []
-      const targetNode = parentNodes.find(
-        (item): item is Record<string, unknown> => isPlainJsonRecord(item) && item.id === trimmedNodeId,
-      )
-      if (targetNode === undefined) {
-        throw new Error(`图 "${parentRel}" 中不存在节点 "${trimmedNodeId}"。`)
-      }
+      const targetNode = parentNodes.find((item): item is Record<string, unknown> => isRecord(item) && item.id === trimmedNodeId)
+      if (targetNode === undefined) throw new Error(`图 "${parentRel}" 中不存在节点 "${trimmedNodeId}"。`)
 
       const parentNeedsUpdate = targetNode.childGraph !== childRel
       let nextParentText = parentRawText
@@ -1186,102 +926,44 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         targetNode.childGraph = childRel
         nextParentText = `${JSON.stringify(parsedParent, null, 2)}\n`
         const nextParentBytes = Buffer.from(nextParentText, 'utf8')
-        if (nextParentBytes.byteLength > maxWriteBytes) {
-          throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${parentAbs}`)
-        }
+        if (nextParentBytes.byteLength > MAX_GRAPH_BYTES) throw new Error(`图文件 JSON 超过 2MB，拒绝写入：${parentAbs}`)
         parseGraphJson(nextParentText)
         nextParentHash = hashBytes(nextParentBytes)
       }
-
       signal?.throwIfAborted()
-      await writeFileAtomic(childAbs, childPayload.text, { mode: graphFileMode })
-      if (parentNeedsUpdate) {
-        await writeFileAtomic(parentAbs, nextParentText, { mode: graphFileMode })
-      }
+      await writeFileAtomic(childAbs, childPayload.text, { mode: GRAPH_FILE_MODE })
+      if (parentNeedsUpdate) await writeFileAtomic(parentAbs, nextParentText, { mode: GRAPH_FILE_MODE })
       return {
-        childRel,
-        childSha: hashBytes(childBytes),
-        nodeCount: childPayload.graph.nodes.length,
-        edgeCount: childPayload.graph.edges.length,
-        parentRel,
-        oldParentHash,
-        nextParentHash,
-        parentNeedsUpdate,
-        workspaceId: scope.id,
+        childRel, childSha: hashBytes(childBytes),
+        nodeCount: childPayload.graph.nodes.length, edgeCount: childPayload.graph.edges.length,
+        parentRel, oldParentHash, nextParentHash, parentNeedsUpdate, workspaceId: scope.id,
       }
-    }, lockOpts), lockOpts)
+    }, signal)
 
     if (committed.parentNeedsUpdate) {
-      recordObservedHash(committed.parentRel, committed.nextParentHash, committed.workspaceId)
-      await options?.onWrite?.({
-        filePath: committed.parentRel,
-        sha256: committed.nextParentHash,
-        workspaceId: committed.workspaceId,
-        previousSha256: committed.oldParentHash,
-        updatedAt: Date.now(),
-      })
+      await emitWrite(committed.parentRel, committed.nextParentHash, committed.workspaceId, { previousSha256: committed.oldParentHash })
     }
-    recordObservedHash(committed.childRel, committed.childSha, committed.workspaceId)
-    await options?.onWrite?.({
-      filePath: committed.childRel,
-      sha256: committed.childSha,
-      workspaceId: committed.workspaceId,
-      linkedParentPath: committed.parentRel,
-      ...(expectedHash === undefined ? {} : { previousSha256: expectedHash }),
-      ...(typeof openInCanvas === 'boolean' ? { openInCanvas } : {}),
-      updatedAt: Date.now(),
+    await emitWrite(committed.childRel, committed.childSha, committed.workspaceId, {
+      linkedParentPath: committed.parentRel, previousSha256: expectedHash, openInCanvas,
     })
     return committed
   }
-  const MAX_GRAPH_READ_INLINE_BYTES = 128 * 1024
-  const summarizeLargeGraph = (rawText: string, byteLength: number): string => {
-    try {
-      const parsed: unknown = JSON.parse(rawText)
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
-      }
-      const doc = parsed as Record<string, unknown>
-      const rawNodes: unknown[] = Array.isArray(doc['nodes']) ? (doc['nodes'] as unknown[]) : []
-      const rawEdges: unknown[] = Array.isArray(doc['edges']) ? (doc['edges'] as unknown[]) : []
-      const nodes = rawNodes.slice(0, 200).map((item): unknown => {
-        if (typeof item !== 'object' || item === null) return item
-        const n = item as Record<string, unknown>
-        return {
-          id: n['id'],
-          label: n['label'],
-          ...(n['kind'] === undefined ? {} : { kind: n['kind'] }),
-          ...(n['parentId'] === undefined ? {} : { parentId: n['parentId'] }),
-          ...(n['childGraph'] === undefined ? {} : { childGraph: n['childGraph'] }),
-        }
-      })
-      const edges = rawEdges.slice(0, 300).map((item): unknown => {
-        if (typeof item !== 'object' || item === null) return item
-        const e = item as Record<string, unknown>
-        return {
-          id: e['id'],
-          source: e['source'],
-          target: e['target'],
-          ...(e['label'] === undefined ? {} : { label: e['label'] }),
-        }
-      })
-      return JSON.stringify({
-        summaryOnly: true,
-        truncated: byteLength > MAX_GRAPH_READ_INLINE_BYTES || rawNodes.length > nodes.length || rawEdges.length > edges.length,
-        originalBytes: byteLength,
-        format: doc['format'],
-        version: doc['version'],
-        ...(doc['name'] === undefined ? {} : { name: doc['name'] }),
-        ...(doc['graphType'] === undefined ? {} : { graphType: doc['graphType'] }),
-        totalNodes: rawNodes.length,
-        totalEdges: rawEdges.length,
-        nodes,
-        edges,
-        hint: '图文件较大，已返回结构索引（含准确全文件 hash）；请使用 avenlo_graph_patch 增量修改，或用 avenlo_graph_read_material 按 node_id 读取节点详情。',
-      })
-    } catch {
-      return rawText.slice(0, MAX_GRAPH_READ_INLINE_BYTES)
-    }
+
+  const readForPreparedBinding = async (rawPath: string, signal: AbortSignal | undefined) => {
+    assertGraphFileExtension(rawPath)
+    const directory = cwdOfAgent(agent)
+    const edit = await options?.currentPreparedEdit?.(signal)
+    const loaded = await readValidatedWorkspaceGraph(directory, rawPath, {
+      currentCwd: () => cwdOfAgent(agent),
+      verifyTarget: (path, scope) => {
+        if (edit === undefined) verifyCurrentBinding(path, scope)
+        else verifyPreparedEdit(edit, path, scope)
+      },
+      ...pickDefined({ signal }),
+    })
+    return { directory, edit, loaded }
   }
+
   const definitions = [
     defineTool({
       name: 'avenlo_graph_read',
@@ -1289,33 +971,25 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       parameters: {
         path: { type: 'string', required: true, description: '图文件路径，相对会话工作目录或该目录内的绝对路径。' },
         summary_only: { type: 'boolean', description: '可选。设为 true 时仅返回节点/连线结构索引与精确 hash，节省上下文。' },
-      }, output: readOutput,
+      },
+      output: readOutput,
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 15_000,
       async execute(args, execCtx: { readonly signal?: AbortSignal } = {}) {
-        assertGraphFileExtension(args.path)
-        const directory = cwdOfAgent(agent)
-        const edit = await options?.currentPreparedEdit?.(execCtx.signal)
-        const loaded = await readValidatedWorkspaceGraph(directory, args.path, {
-          currentCwd: () => cwdOfAgent(agent), verifyTarget: (path, scope) => {
-            if (edit === undefined) verifyCurrentBinding(path, scope)
-            else verifyPreparedEdit(edit, path, scope)
-          },
-          ...(execCtx.signal === undefined ? {} : { signal: execCtx.signal }),
-        })
-        if (edit !== undefined) {
-          const expectedEditSha = resolvePreparedEditHash(edit, loaded.filePath)
-          if (expectedEditSha === undefined || loaded.sha256 !== expectedEditSha) {
-            throw new Error('graph: 原图版本已变化，请重新发起修改。')
-          }
+        const summaryOnly = resolveGraphSummaryOnly(args)
+        const { edit, loaded } = await readForPreparedBinding(args.path, execCtx.signal)
+        if (edit !== undefined && loaded.sha256 !== resolvePreparedEditHash(edit, loaded.filePath)) {
+          throw new Error('graph: 原图版本已变化，请重新发起修改。')
         }
         recordObservedHash(loaded.filePath, loaded.sha256, loaded.workspaceId)
         const byteLength = Buffer.byteLength(loaded.text, 'utf8')
-        const resultText = args.summary_only === true || byteLength > MAX_GRAPH_READ_INLINE_BYTES
-          ? summarizeLargeGraph(loaded.text, byteLength)
-          : loaded.text
-        return { result: resultText, hash: loaded.sha256 }
+        return {
+          result: summaryOnly || byteLength > MAX_GRAPH_READ_INLINE_BYTES
+            ? summarizeLargeGraph(loaded.text, byteLength)
+            : loaded.text,
+          hash: loaded.sha256,
+        }
       },
     }),
     defineTool({
@@ -1331,75 +1005,38 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         '安全：覆盖前先 avenlo_graph_read 取 hash 传 expected_hash（冲突先读合并），省略仅限新建；读写上限 2 MiB。',
       ].join(' '),
       parameters: {
-        path: {
-          type: 'string',
-          required: true,
-          description: '图文件路径，相对会话工作目录（推荐 .avenlo/graphs/<readable-topic>.graph.json，严禁 session-<uuid>）。',
-        },
-        json: {
-          type: 'string',
-          required: true,
-          description: '完整图 JSON。推荐省略全部节点 x/y 触发自动排版；显式坐标须水平>=420px、垂直>=220px。',
-        },
-        expected_hash: {
-          type: 'string',
-          description: '新建省略；覆盖传 avenlo_graph_read 返回的 64 位小写 SHA-256。',
-        },
-        parent_path: {
-          type: 'string',
-          description: '可选。关联子图时传父图相对路径（须与 parent_node_id 同传），原子回写父节点 childGraph。',
-        },
-        parent_node_id: {
-          type: 'string',
-          description: '可选。父图中挂载该子图的节点或 frame id（须与 parent_path 同传）。',
-        },
-        open_in_canvas: {
-          type: 'boolean',
-          description: '可选。写子图时是否切画布：展开节点传 true，后台预建保留总图传 false。',
-        },
-      }, output: writeOutput,
+        path: { type: 'string', required: true, examples: ['.avenlo/graphs/architecture.graph.json'], description: '图文件路径，相对会话工作目录（推荐 .avenlo/graphs/<readable-topic>.graph.json，严禁 session-<uuid>）。' },
+        json: { type: 'string', required: true, description: '完整图 JSON。推荐省略全部节点 x/y 触发自动排版；显式坐标须水平>=420px、垂直>=220px。' },
+        expected_hash: { type: 'string', description: '新建省略；覆盖传 avenlo_graph_read 返回的 64 位小写 SHA-256。' },
+        parent_path: { type: 'string', description: '可选。关联子图时传父图相对路径（须与 parent_node_id 同传），原子回写父节点 childGraph。' },
+        parent_node_id: { type: 'string', description: '可选。父图中挂载该子图的节点或 frame id（须与 parent_path 同传）。' },
+        open_in_canvas: { type: 'boolean', description: '可选。写子图时是否切画布：展开节点传 true，后台预建保留总图传 false。' },
+      },
+      output: readOutput,
       timeoutMs: 30_000,
-      async execute(args, execCtx: { readonly signal?: AbortSignal } = {}) {
-        const hasParentPath = args.parent_path !== undefined
-        const hasParentNodeId = args.parent_node_id !== undefined
-        if (hasParentPath !== hasParentNodeId) {
+      async execute(rawArgs, execCtx: { readonly signal?: AbortSignal } = {}) {
+        const args = normalizeGraphWriteArgs(rawArgs)
+        if ((args.parent_path !== undefined) !== (args.parent_node_id !== undefined)) {
           throw new Error('graph: parent_path 与 parent_node_id 必须同时提供。')
         }
         assertGraphWriteAllowedBySandbox(agent)
-        const directory = cwdOfAgent(agent)
-        const edit = await options?.currentPreparedEdit?.(execCtx.signal)
+        const directory = cwdOfAgent(agent), edit = await options?.currentPreparedEdit?.(execCtx.signal)
+        const expectedHash = normalizeGraphExpectedHash(args.expected_hash)
         if (args.parent_path !== undefined && args.parent_node_id !== undefined) {
           const linked = await commitLinkedChildGraphWrite(
-            directory,
-            args.path,
-            args.parent_path,
-            args.parent_node_id,
-            args.json,
-            args.expected_hash,
-            edit,
-            execCtx.signal,
-            args.open_in_canvas,
+            directory, args.path, args.parent_path, args.parent_node_id,
+            args.json, expectedHash, edit, execCtx.signal, args.open_in_canvas,
           )
           return {
-            result: [
-              `已写入子图 ${linked.nodeCount} 个节点、${linked.edgeCount} 条边到 ${linked.childRel}，`,
-              `并关联到父图 ${linked.parentRel} 的节点 "${args.parent_node_id.trim()}"`,
-            ].join(''),
+            result: `已写入子图 ${linked.nodeCount} 个节点、${linked.edgeCount} 条边到 ${linked.childRel}，并关联到父图 ${linked.parentRel} 的节点 "${args.parent_node_id.trim()}"`,
+            hash: linked.childSha,
           }
         }
-        const written = await commitGraphWrite(
-          directory,
-          args.path,
-          args.json,
-          args.expected_hash,
-          edit,
-          execCtx.signal,
-          args.open_in_canvas,
-        )
-        return { result: `已写入 ${written.nodeCount} 个节点、${written.edgeCount} 条边到 ${written.filePath}` }
+        const written = await commitGraphWrite(directory, args.path, args.json, expectedHash, edit, execCtx.signal, args.open_in_canvas)
+        return { result: `已写入 ${written.nodeCount} 个节点、${written.edgeCount} 条边到 ${written.filePath}`, hash: written.sha256 }
       },
     }),
-    defineTool({
+    withGraphKeyAliases(defineTool({
       name: GRAPH_PATCH_TOOL,
       description: [
         '对已有 .graph.json / .json 图文件执行结构化增量补丁（每次 1 至 100 步），保留未涉及的节点、坐标、附件与扩展字段（禁退回 Mermaid/SVG）。',
@@ -1414,14 +1051,9 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
           description: '按顺序应用的增量补丁数组（1 至 100 步）。例：[{"op":"add_node","node":{"id":"n1","label":"网关"}},{"op":"add_edge","edge":{"id":"e1","source":"n1","target":"n2","label":"转发"}},{"op":"update_node","id":"n1","patch":{"label":"API 网关"}}]',
           items: {
             type: 'object',
-            additionalProperties: false,
+            additionalProperties: true,
             properties: {
-              op: {
-                type: 'string',
-                required: true,
-                enum: ['add_node', 'update_node', 'remove_node', 'add_edge', 'update_edge', 'remove_edge', 'set_meta'] as const,
-                description: '补丁操作类型。',
-              },
+              op: { type: 'string', required: true, enum: ['add_node', 'update_node', 'remove_node', 'add_edge', 'update_edge', 'remove_edge', 'set_meta'] as const, description: '补丁操作类型。' },
               id: { type: 'string', description: 'update_node/remove_node/update_edge/remove_edge 目标 id。' },
               node: { type: 'object', additionalProperties: true, description: 'add_node 完整节点对象。' },
               patch: { type: 'object', additionalProperties: true, description: 'update_node/update_edge 待修改字段；传 null 删除可选字段。' },
@@ -1437,38 +1069,26 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       output: readOutput,
       timeoutMs: 30_000,
       async execute(args, execCtx: { readonly signal?: AbortSignal } = {}) {
-        assertGraphWriteAllowedBySandbox(agent)
-        assertGraphFileExtension(args.path)
-        const directory = cwdOfAgent(agent)
-        const edit = await options?.currentPreparedEdit?.(execCtx.signal)
+        assertGraphToolKeys({ ...args }, ['path', 'expected_hash', 'ops'], GRAPH_PATCH_TOOL); assertGraphWriteAllowedBySandbox(agent); assertGraphFileExtension(args.path)
+        const directory = cwdOfAgent(agent), edit = await options?.currentPreparedEdit?.(execCtx.signal)
+        const expectedHash = normalizeGraphExpectedHash(args.expected_hash, true)
         const loaded = await readValidatedWorkspaceGraph(directory, args.path, {
           currentCwd: () => cwdOfAgent(agent),
-          verifyTarget: (filePath, scope) => { verifyWriteScope(edit, filePath, scope, args.expected_hash) },
+          verifyTarget: (filePath, scope) => { verifyWriteScope(edit, filePath, scope, expectedHash) },
         })
-        if (loaded.sha256 !== args.expected_hash) {
-          throw new Error(
-            `expected_hash 校验失败：图文件自读取后已被修改（当前 hash ${loaded.sha256}），请重新调用 avenlo_graph_read：${loaded.filePath}`,
-          )
+        if (loaded.sha256 !== expectedHash) {
+          throw new Error(`expected_hash 校验失败：图文件自读取后已被修改（当前 hash ${loaded.sha256}），请重新调用 avenlo_graph_read：${loaded.filePath}`)
         }
         const patched = applyGraphPatch(loaded.text, args.ops, { skipInitialValidation: true })
         const written = await commitGraphWrite(
-          directory,
-          args.path,
-          patched.text,
-          args.expected_hash,
-          edit,
-          execCtx.signal,
-          undefined,
+          directory, args.path, patched.text, expectedHash, edit, execCtx.signal, undefined,
           { graph: patched.graph, text: patched.text },
         )
         const pruned = patched.prunedEdgeCount > 0 ? `，清理 ${patched.prunedEdgeCount} 条关联边` : ''
-        return {
-          result: `已应用 ${patched.appliedCount} 步补丁到 ${written.filePath}${pruned}（现含 ${written.nodeCount} 节点、${written.edgeCount} 边）`,
-          hash: written.sha256,
-        }
+        return { result: `已应用 ${patched.appliedCount} 步补丁到 ${written.filePath}${pruned}（现含 ${written.nodeCount} 节点、${written.edgeCount} 边）`, hash: written.sha256 }
       },
-    }),
-    defineTool({
+    }), { expectedHash: 'expected_hash' }, GRAPH_PATCH_TOOL),
+    withGraphKeyAliases(defineTool({
       name: GRAPH_READ_MATERIAL_TOOL,
       description: '只读读取当前工作区图文件内指定节点的资料内容、工作区附件摘录与关联本地源码摘录（拒绝符号链接或工作区越界路径）。',
       parameters: {
@@ -1480,38 +1100,24 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       isConcurrencySafe: () => true,
       timeoutMs: 30_000,
       async execute(args, execCtx: { readonly signal?: AbortSignal } = {}) {
-        assertGraphFileExtension(args.path)
-        const directory = cwdOfAgent(agent)
-        const edit = await options?.currentPreparedEdit?.(execCtx.signal)
-        const loaded = await readValidatedWorkspaceGraph(directory, args.path, {
-          currentCwd: () => cwdOfAgent(agent),
-          verifyTarget: (filePath, scope) => {
-            if (edit === undefined) verifyCurrentBinding(filePath, scope)
-            else verifyPreparedEdit(edit, filePath, scope)
-          },
-          ...(execCtx.signal === undefined ? {} : { signal: execCtx.signal }),
-        })
+        assertGraphToolKeys({ ...args }, ['path', 'node_id'], GRAPH_READ_MATERIAL_TOOL); const { directory, loaded } = await readForPreparedBinding(args.path, execCtx.signal)
         const scope = await captureGraphWorkspace(directory)
         if (loaded.workspaceId !== undefined && loaded.workspaceId !== scope.id) throw workspaceChanged()
         await assertLiveWorkspace(scope, () => cwdOfAgent(agent))
-        const summary = await readNodeMaterialPayload(
-          agent,
-          scope,
-          loaded,
-          args.node_id,
-          execCtx.signal,
-          options?.resolveRootSessionId,
-        )
+        const summary = await readNodeMaterialPayload(agent, scope, loaded, args.node_id, execCtx.signal, options?.resolveRootSessionId)
         return { result: JSON.stringify(summary, null, 2) }
       },
-    }),
+    }), { nodeId: 'node_id' }, GRAPH_READ_MATERIAL_TOOL),
   ]
-  const deferral = agent.ctx.get('avenloToolDeferral')
-  const disposers = definitions.map(definition => typeof deferral?.registerAgentTool === 'function'
-    ? deferral.registerAgentTool(agent, definition, {
-      category: 'graph',
-      keywords: ['画图', '图工作台', '架构图', '流程图', '知识图谱', '节点', '补丁', 'graph', 'diagram', 'canvas', 'patch'],
-    })
-    : agent.ctx.tools.register(definition))
+  const deferral = getOptionalService(agent.ctx, 'avenloToolDeferral')
+  const registerFn: unknown = typeof deferral === 'object' && deferral !== null ? Reflect.get(deferral, 'registerAgentTool') : undefined
+  const deferralOpts = { category: 'graph', keywords: ['画图', '图工作台', '架构图', '流程图', '知识图谱', '节点', '补丁', 'graph', 'diagram', 'canvas', 'patch'] }
+  const disposers = definitions.map((definition) => {
+    if (typeof registerFn === 'function') {
+      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, deferralOpts])
+      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
+    }
+    return agent.ctx.tools.register(definition)
+  })
   return () => { for (const dispose of disposers) dispose() }
 }

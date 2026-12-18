@@ -9,6 +9,8 @@ import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-sessio
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { PetAssets } from './assets.ts'
 import { resolveLimits } from './config.ts'
+import { pickDefined } from './shared.ts'
+import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
 import {
   automaticWhisperSettings,
   parseState,
@@ -205,8 +207,9 @@ export class PetStore {
         this.persistedStat = { mtimeMs: info.mtimeMs, size: info.size }
         return
       }
-    } catch {
+    } catch (error: unknown) {
       // Fall back to uncached disk read on next check when stat fails.
+      reportPetUnexpectedFallback('store-record-stat', error, new Set(['ENOENT', 'ENOTDIR']))
     }
     this.persistedStat = undefined
   }
@@ -217,8 +220,9 @@ export class PetStore {
       if (info.mtimeMs === this.persistedStat.mtimeMs && info.size === this.persistedStat.size) {
         return true
       }
-    } catch {
+    } catch (error: unknown) {
       // Clear cached stat so caller proceeds with synchronous disk read / recovery.
+      reportPetUnexpectedFallback('store-match-stat', error, new Set(['ENOENT', 'ENOTDIR']))
     }
     this.persistedStat = undefined
     return false
@@ -774,15 +778,24 @@ export class PetStore {
       })
       try {
         signal.throwIfAborted(); this.live()
-        await writeFileAtomic(this.path, staged.serialized, { mode: 0o600, dirMode: 0o700 })
+        await this.persistCollection(staged.serialized, staged.committed.state)
       } catch (error) { staged.runtime.playback.dispose(); throw error }
-      this.persistedBytes = Buffer.from(staged.serialized)
-      this.recordPersistedStat()
-      this.collection = staged.committed.state
       this.runtimes.set(staged.petId, staged.runtime)
       this.changedCollection()
       return { petId: staged.petId, collection: buildCollectionSummary(this.collection) }
     })
+  }
+  private withPreparedPet<T>(
+    petId: PetId,
+    signal: AbortSignal,
+    run: (id: PetId, runtime: PetRuntime) => Promise<T>,
+  ): Promise<T> {
+    this.live(); signal.throwIfAborted()
+    const id = parsePetId(petId)
+    if (this.needsPetRefresh(id)) {
+      return this.refreshFromDisk(signal).then(() => run(id, this.runtime(id)))
+    }
+    return run(id, this.runtime(id))
   }
   /**
    * 删除集合成员但保留共享素材；至少保留一只宠物。
@@ -792,19 +805,12 @@ export class PetStore {
    * @returns 提交后的集合摘要。
    */
   async removePet(petId: PetId, expectedCollectionRevision: number, signal: AbortSignal): Promise<PetCollectionView> {
-    this.live(); signal.throwIfAborted()
-    const id = parsePetId(petId)
-    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(id)
-    return this.locked(signal, async (collection) => {
+    return this.withPreparedPet(petId, signal, (id, runtime) => this.locked(signal, async (collection) => {
       const staged = stageRemovedPetCollection({ collection, petId: id, expectedCollectionRevision, limits: this.limits })
       signal.throwIfAborted(); this.live()
       runtime.writing = true
       try {
-        await writeFileAtomic(this.path, staged.serialized, { mode: 0o600, dirMode: 0o700 })
-        this.persistedBytes = Buffer.from(staged.serialized)
-        this.recordPersistedStat()
-        this.collection = staged.committed.state
+        await this.persistCollection(staged.serialized, staged.committed.state)
         teardownRemovedRuntime(runtime, (rt, removal) => { this.whispers.clearWhisper(rt, removal) })
         this.runtimes.delete(id)
         this.notify(runtime.observers)
@@ -812,7 +818,7 @@ export class PetStore {
         this.changedCollection()
         return buildCollectionSummary(this.collection)
       } finally { runtime.writing = false }
-    })
+    }))
   }
   private async reconcile(collection: PetCollectionRead, bytes: Buffer, signal: AbortSignal): Promise<void> {
     if (bytes.equals(this.persistedBytes)) {
@@ -881,6 +887,12 @@ export class PetStore {
     runtime.generation++
     runtime.ready = false
   }
+  private async persistCollection(serialized: string, state: PetCollectionState): Promise<void> {
+    await writeFileAtomic(this.path, serialized, { mode: 0o600, dirMode: 0o700 })
+    this.persistedBytes = Buffer.from(serialized)
+    this.recordPersistedStat()
+    this.collection = state
+  }
   private async commit(
     petId: PetId, runtime: PetRuntime, next: PetState, appearance: ValidatedAppearance | null, signal: AbortSignal,
     collection: PetCollectionRead, preparedLease?: Pending,
@@ -893,14 +905,12 @@ export class PetStore {
     const serialized = JSON.stringify(root) + '\n'
     runtime.writing = true
     try {
-      await writeFileAtomic(this.path, serialized, { mode: 0o600, dirMode: 0o700 })
-      this.persistedBytes = Buffer.from(serialized)
-      this.recordPersistedStat()
+      await this.persistCollection(serialized, committed.state)
       // Inspect the transaction after I/O, not a boolean captured before a possible detach.
       const invalidates = preparedLease === undefined
         ? runtime.pending !== undefined || runtime.state.boundSessionId !== valid.boundSessionId || runtime.state.enabled !== valid.enabled
         : preparedLease.revoked || runtime.pending !== preparedLease
-      this.collection = committed.state; runtime.state = valid; runtime.appearance = appearance; replacePending(runtime)
+      runtime.state = valid; runtime.appearance = appearance; replacePending(runtime)
       if (invalidates) this.invalidate(runtime)
       this.changedPet(runtime); return this.runtimeView(runtime)
     } finally { runtime.writing = false }
@@ -1059,7 +1069,7 @@ export class PetStore {
    * @returns Updated `PetView` after atomic persistence.
    */
   async setVibePreset(petId: PetId | string | undefined, vibePreset: PetVibePreset, signal: AbortSignal): Promise<PetView> {
-    return this.updateProactiveSettings({ ...(petId === undefined ? {} : { petId }), vibePreset }, signal)
+    return this.updateProactiveSettings({ ...pickDefined({ petId }), vibePreset }, signal)
   }
   /**
    * Atomically update proactive chat & L0 ambient sight settings in `pet.json` under file lock without CAS races.
@@ -1100,25 +1110,24 @@ export class PetStore {
    * @returns 已提交或待确认视图。
    */
   async configureFor(petId: PetId, update: PetUpdate, expectedRevision: number, signal: AbortSignal): Promise<PetView> {
-    this.live(); signal.throwIfAborted()
-    const id = parsePetId(petId)
-    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(id), pending = runtime.pending
-    // 关闭成长可撤销尚未进入writer的候选，包括仍在异步验证素材的确认。
-    if (pending && pending.origin === 'growth' && pending.phase === 'prepared' && pending.expected === expectedRevision
-      && runtime.state.revision === expectedRevision && update.growth?.enabled === false
-      && Object.keys(update).length === 1 && Object.keys(update.growth).length === 1) {
-      pending.revoked = true
-      replacePending(runtime)
-      this.invalidate(runtime); this.changedPet(runtime)
-    }
-    return this.lockedFor(id, runtime, signal, async (current, collection) => {
-      this.compare(current, expectedRevision)
-      const adjustsGrowth = runtime.pending?.origin === 'growth' && update.growth !== undefined && Object.keys(update).length === 1
-      if (runtime.pending && !adjustsGrowth && !(update.enabled === false && Object.keys(update).length === 1)) throw new Error('pet: pending appearance confirmation')
-      const stageSelected = update.growth?.currentStageId !== undefined && update.growth.currentStageId !== null
-      const stageMappingChanged = update.appearance === undefined && update.growth?.stages !== undefined
-      return this.prepare(id, runtime, current, updateState(current, update), signal, stageSelected || stageMappingChanged ? 'growth' : 'appearance', collection)
+    return this.withPreparedPet(petId, signal, (id, runtime) => {
+      const pending = runtime.pending
+      // 关闭成长可撤销尚未进入writer的候选，包括仍在异步验证素材的确认。
+      if (pending && pending.origin === 'growth' && pending.phase === 'prepared' && pending.expected === expectedRevision
+        && runtime.state.revision === expectedRevision && update.growth?.enabled === false
+        && Object.keys(update).length === 1 && Object.keys(update.growth).length === 1) {
+        pending.revoked = true
+        replacePending(runtime)
+        this.invalidate(runtime); this.changedPet(runtime)
+      }
+      return this.lockedFor(id, runtime, signal, async (current, collection) => {
+        this.compare(current, expectedRevision)
+        const adjustsGrowth = runtime.pending?.origin === 'growth' && update.growth !== undefined && Object.keys(update).length === 1
+        if (runtime.pending && !adjustsGrowth && !(update.enabled === false && Object.keys(update).length === 1)) throw new Error('pet: pending appearance confirmation')
+        const stageSelected = update.growth?.currentStageId !== undefined && update.growth.currentStageId !== null
+        const stageMappingChanged = update.appearance === undefined && update.growth?.stages !== undefined
+        return this.prepare(id, runtime, current, updateState(current, update), signal, stageSelected || stageMappingChanged ? 'growth' : 'appearance', collection)
+      })
     })
   }
   /**
@@ -1139,11 +1148,7 @@ export class PetStore {
     loadPreview: () => Promise<ValidatedAppearance> | ValidatedAppearance,
     installCandidate: () => Promise<ValidatedAppearance>,
   ): Promise<PetView> {
-    this.live(); signal.throwIfAborted()
-    const id = parsePetId(petId)
-    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(id)
-    return this.lockedFor(id, runtime, signal, async (current, collection) => {
+    return this.withPreparedPet(petId, signal, (id, runtime) => this.lockedFor(id, runtime, signal, async (current, collection) => {
       if (runtime.pending) throw new Error('pet: pending appearance confirmation')
       this.compare(current, expectedRevision)
       const preview = await loadPreview()
@@ -1153,7 +1158,7 @@ export class PetStore {
       signal.throwIfAborted()
       const candidate = await installCandidate()
       return this.prepare(id, runtime, current, updateState(current, { appearance: { id: candidate.id, version: candidate.version } }), signal, 'appearance', collection)
-    })
+    }))
   }
   /**
    * Prepare a validated custom appearance candidate for the selected pet.
@@ -1210,10 +1215,7 @@ export class PetStore {
   async confirmAppearanceFor(petId: PetId, requestId: string, success: boolean, reason: string, signal: AbortSignal): Promise<PetView> {
     this.live(); signal.throwIfAborted()
     if (Buffer.byteLength(reason) > 512) throw new Error('pet: confirmation reason byte limit')
-    const id = parsePetId(petId)
-    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(id)
-    return this.lockedFor(id, runtime, signal, async (current, collection) => {
+    return this.withPreparedPet(petId, signal, (id, runtime) => this.lockedFor(id, runtime, signal, async (current, collection) => {
       const pending = runtime.pending
       if (!pending || pending.requestId !== requestId) throw new Error('pet: unknown pending request')
       if (!success) { replacePending(runtime); this.invalidate(runtime); this.changedPet(runtime); return this.runtimeView(runtime) }
@@ -1231,7 +1233,7 @@ export class PetStore {
           else pending.phase = 'prepared'
         }
       }
-    })
+    }))
   }
   private wasRevoked(pending: Pending): boolean { return pending.revoked }
   /**
@@ -1255,17 +1257,15 @@ export class PetStore {
    * @returns 单素材。
    */
   async assetFor(petId: PetId, id: string, version: string, name: string, signal: AbortSignal): Promise<PetAsset> {
-    this.live(); signal.throwIfAborted()
-    const key = parsePetId(petId)
-    if (this.needsPetRefresh(key)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(key)
-    if (![runtime.appearance, runtime.pending?.appearance].some(row => row?.id === id && row.version === version)) throw new Error('pet: asset appearance not current or pending')
-    const asset = await this.assets.asset(id, version, name, signal)
-    signal.throwIfAborted(); this.live()
-    if (this.needsPetRefresh(key)) await this.refreshFromDisk(signal)
-    if (this.runtimes.get(key) !== runtime) throw new Error('pet: unknown or removed pet')
-    if (![runtime.appearance, runtime.pending?.appearance].some(row => row?.id === id && row.version === version)) throw new Error('pet: asset appearance not current or pending')
-    return asset
+    return this.withPreparedPet(petId, signal, async (key, runtime) => {
+      if (![runtime.appearance, runtime.pending?.appearance].some(row => row?.id === id && row.version === version)) throw new Error('pet: asset appearance not current or pending')
+      const asset = await this.assets.asset(id, version, name, signal)
+      signal.throwIfAborted(); this.live()
+      if (this.needsPetRefresh(key)) await this.refreshFromDisk(signal)
+      if (this.runtimes.get(key) !== runtime) throw new Error('pet: unknown or removed pet')
+      if (![runtime.appearance, runtime.pending?.appearance].some(row => row?.id === id && row.version === version)) throw new Error('pet: asset appearance not current or pending')
+      return asset
+    })
   }
   /**
    * Apply a growth event through the single-pet entry point.
@@ -1305,10 +1305,9 @@ export class PetStore {
       }
       return this.applyGrowth(id, runtime, current, collection, targetStageId, eventId, expectedRevision, signal)
     })
-    if (this.needsPetRefresh(id)) await this.refreshFromDisk(signal)
-    const runtime = this.runtime(id)
-    return this.lockedFor(id, runtime, signal, async (current, collection) =>
-      this.applyGrowth(id, runtime, current, collection, targetStageId, eventId, expectedRevision, signal))
+    return this.withPreparedPet(id, signal, (resolvedId, runtime) =>
+      this.lockedFor(resolvedId, runtime, signal, async (current, collection) =>
+        this.applyGrowth(resolvedId, runtime, current, collection, targetStageId, eventId, expectedRevision, signal)))
   }
   private async applyGrowth(
     id: PetId, runtime: PetRuntime, current: PetState, collection: PetCollectionRead,
@@ -1400,7 +1399,7 @@ export class PetStore {
       runtime,
       startupGreetedPets: this.startupGreetedPets,
       greetingCursorByPet: this.greetingCursorByPet,
-      ...(greetingOptions === undefined ? {} : { greetingOptions }),
+      ...pickDefined({ greetingOptions }),
     })
   }
   /**

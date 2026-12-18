@@ -8,6 +8,7 @@ import {
   BELIEF_MAX_CONFIDENCE,
   BELIEF_MIN_CONFIDENCE,
 } from './belief-engine.ts'
+import { isErrorCode, isPlainRecord, pickDefined } from './internal-helpers.ts'
 import type {
   ApprovalRecord,
   MemoryBeliefState,
@@ -21,9 +22,11 @@ import type {
   MemoryKind,
   MemoryMastery,
   MemoryRecord,
+  MemoryReusableKind,
   MemoryScope,
   MemorySessionSource,
   MemorySource,
+  MemoryTier,
   MemoryTrustTier,
   ProceduralSkillSpec,
   RecentNote,
@@ -33,6 +36,8 @@ import {
   MEMORY_DOMAINS,
   MEMORY_KINDS,
   MEMORY_MASTERIES,
+  MEMORY_REUSABLE_KINDS,
+  MEMORY_TIERS,
   MEMORY_TRUST_TIERS,
 } from './types.ts'
 
@@ -49,8 +54,8 @@ export interface MemoryDocument {
 export interface RecentDocument { format: 1; notes: RecentNote[] }
 
 function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('memory: invalid JSON object')
-  return value as Record<string, unknown>
+  if (!isPlainRecord(value)) throw new Error('memory: invalid JSON object')
+  return value
 }
 function array(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new Error('memory: invalid JSON array')
@@ -114,8 +119,10 @@ function source(value: unknown): MemorySource {
       baseCommitSeq,
       detail: boundedString(raw.detail, 1024),
       nature: raw.nature,
-      ...raw.evidenceRefs === undefined ? {} : { evidenceRefs: boundedStringList(raw.evidenceRefs, 16, 256) },
-      ...typeof raw.taintedByExternal === 'boolean' ? { taintedByExternal: raw.taintedByExternal } : {},
+      ...pickDefined({
+        evidenceRefs: raw.evidenceRefs === undefined ? undefined : boundedStringList(raw.evidenceRefs, 16, 256),
+        taintedByExternal: typeof raw.taintedByExternal === 'boolean' ? raw.taintedByExternal : undefined,
+      }),
     }
   }
   if (raw.kind !== undefined && raw.kind !== 'session') throw new Error('memory: invalid source kind')
@@ -123,30 +130,18 @@ function source(value: unknown): MemorySource {
   if (nature !== 'reported' && nature !== 'observed' && nature !== 'fictional') throw new Error('memory: invalid source nature')
   return { sessionId: SessionId(string(raw.sessionId)), seqs: sequences(raw.seqs), detail: boundedString(raw.detail, 1024), nature }
 }
-function category(value: unknown): MemoryCategory {
-  if (value !== 'user_fact' && value !== 'ai_background' && value !== 'shared_experience') throw new Error('memory: invalid category')
-  return value
+function oneOf<const T extends string>(value: unknown, allowed: readonly T[], errMsg: string): T {
+  if (typeof value !== 'string' || !allowed.includes(value as T)) throw new Error(errMsg)
+  return value as T
 }
-function domain(value: unknown): MemoryDomain {
-  if (typeof value !== 'string' || !(MEMORY_DOMAINS as readonly string[]).includes(value)) throw new Error('memory: invalid domain')
-  return value as MemoryDomain
-}
-function kind(value: unknown): MemoryKind {
-  if (typeof value !== 'string' || !(MEMORY_KINDS as readonly string[]).includes(value)) throw new Error('memory: invalid memory kind')
-  return value as MemoryKind
-}
-function mastery(value: unknown): MemoryMastery {
-  if (typeof value !== 'string' || !(MEMORY_MASTERIES as readonly string[]).includes(value)) throw new Error('memory: invalid mastery')
-  return value as MemoryMastery
-}
-function trustTier(value: unknown): MemoryTrustTier {
-  if (typeof value !== 'string' || !(MEMORY_TRUST_TIERS as readonly string[]).includes(value)) throw new Error('memory: invalid trustTier')
-  return value as MemoryTrustTier
-}
-function contextCondition(value: unknown): MemoryContextCondition {
-  if (typeof value !== 'string' || !(MEMORY_CONTEXT_CONDITIONS as readonly string[]).includes(value)) throw new Error('memory: invalid contextCondition')
-  return value as MemoryContextCondition
-}
+const category = (v: unknown): MemoryCategory => oneOf(v, ['user_fact', 'ai_background', 'shared_experience'], 'memory: invalid category')
+const domain = (v: unknown): MemoryDomain => oneOf(v, MEMORY_DOMAINS, 'memory: invalid domain')
+const kind = (v: unknown): MemoryKind => oneOf(v, MEMORY_KINDS, 'memory: invalid memory kind')
+const mastery = (v: unknown): MemoryMastery => oneOf(v, MEMORY_MASTERIES, 'memory: invalid mastery')
+const trustTier = (v: unknown): MemoryTrustTier => oneOf(v, MEMORY_TRUST_TIERS, 'memory: invalid trustTier')
+const contextCondition = (v: unknown): MemoryContextCondition => oneOf(v, MEMORY_CONTEXT_CONDITIONS, 'memory: invalid contextCondition')
+const memoryTier = (v: unknown): MemoryTier => oneOf(v, MEMORY_TIERS, 'memory: invalid tier')
+const reusableKind = (v: unknown): MemoryReusableKind => oneOf(v, MEMORY_REUSABLE_KINDS, 'memory: invalid reusableKind')
 function fsrsState(value: unknown): MemoryFsrsState {
   const raw = object(value)
   const num = (v: unknown, field: string) => {
@@ -202,10 +197,12 @@ export function parseProceduralSkillSpec(value: unknown): ProceduralSkillSpec {
   }
   return {
     goal,
-    ...(applicability === undefined ? {} : { applicability }),
     steps,
-    ...(pitfallCues === undefined || pitfallCues.length === 0 ? {} : { pitfallCues }),
     outcome,
+    ...pickDefined({
+      applicability,
+      pitfallCues: pitfallCues !== undefined && pitfallCues.length > 0 ? pitfallCues : undefined,
+    }),
   }
 }
 
@@ -246,8 +243,10 @@ export function parseBeliefState(value: unknown): MemoryBeliefState {
     confidence: Math.round(raw.confidence * 10_000) / 10_000,
     supportingEvidence: Math.round(raw.supportingEvidence * 100) / 100,
     refutingEvidence: Math.round(raw.refutingEvidence * 100) / 100,
-    ...(conditions === undefined || conditions.length === 0 ? {} : { conditions }),
-    ...(updatedAt === undefined ? {} : { updatedAt }),
+    ...pickDefined({
+      conditions: conditions !== undefined && conditions.length > 0 ? conditions : undefined,
+      updatedAt,
+    }),
   }
 }
 const VALID_DRAFT_REASONS = new Set([
@@ -262,32 +261,48 @@ function draft(value: unknown): MemoryDraft {
   return {
     id: memoryId(raw.id), category: category(raw.category), text: boundedString(raw.text, 4096),
     source: source(raw.source), createdAt: timestamp(raw.createdAt),
-    ...raw.replaces === undefined ? {} : { replaces: memoryId(raw.replaces) },
-    ...raw.derivedFrom === undefined ? {} : { derivedFrom: ids(raw.derivedFrom) },
-    ...raw.merge === undefined ? {} : { merge: ids(raw.merge) },
-    ...raw.scope === undefined ? {} : { scope: parseScope(raw.scope) },
-    ...raw.expiresAt === undefined ? {} : { expiresAt: timestamp(raw.expiresAt) },
-    ...raw.domain === undefined ? {} : { domain: domain(raw.domain) },
-    ...raw.kind === undefined ? {} : { kind: kind(raw.kind) },
-    ...raw.topic === undefined ? {} : { topic: boundedString(raw.topic, 128) },
-    ...raw.mastery === undefined ? {} : { mastery: mastery(raw.mastery) },
-    ...raw.tags === undefined ? {} : { tags: boundedStringList(raw.tags, 16, 64) },
-    ...raw.globs === undefined ? {} : { globs: boundedStringList(raw.globs, 16, 128) },
-    ...raw.anchoredPaths === undefined ? {} : { anchoredPaths: boundedStringList(raw.anchoredPaths, 16, 256) },
-    ...raw.artifactRef === undefined ? {} : { artifactRef: boundedString(raw.artifactRef, 512) },
-    ...raw.facets === undefined ? {} : { facets: boundedStringList(raw.facets, 12, 64) },
-    ...raw.contextCondition === undefined ? {} : { contextCondition: contextCondition(raw.contextCondition) },
-    ...raw.trustTier === undefined ? {} : { trustTier: trustTier(raw.trustTier) },
-    ...raw.slotKey === undefined ? {} : { slotKey: boundedString(raw.slotKey, 128) },
-    ...(raw.transferability === 'portable' || raw.transferability === 'workspace_bound' ? { transferability: raw.transferability } : {}),
-    ...raw.bodyRef === undefined ? {} : { bodyRef: boundedString(raw.bodyRef, 256) },
-    ...raw.bodySha256 === undefined ? {} : { bodySha256: boundedString(raw.bodySha256, 64) },
-    ...raw.fsrs === undefined ? {} : { fsrs: fsrsState(raw.fsrs) },
-    ...raw.proceduralSkill === undefined ? {} : { proceduralSkill: parseProceduralSkillSpec(raw.proceduralSkill) },
-    ...raw.beliefState === undefined ? {} : { beliefState: parseBeliefState(raw.beliefState) },
-    ...draftReason === undefined ? {} : { draftReason },
-    ...raw.effectClosureHash === undefined ? {} : { effectClosureHash: boundedString(raw.effectClosureHash, 64) },
-    ...raw.conflictPeerIds === undefined ? {} : { conflictPeerIds: ids(raw.conflictPeerIds) },
+    ...pickDefined({
+      replaces: raw.replaces === undefined ? undefined : memoryId(raw.replaces),
+      derivedFrom: raw.derivedFrom === undefined ? undefined : ids(raw.derivedFrom),
+      merge: raw.merge === undefined ? undefined : ids(raw.merge),
+      scope: raw.scope === undefined ? undefined : parseScope(raw.scope),
+      expiresAt: raw.expiresAt === undefined ? undefined : timestamp(raw.expiresAt),
+      domain: raw.domain === undefined ? undefined : domain(raw.domain),
+      kind: raw.kind === undefined ? undefined : kind(raw.kind),
+      topic: raw.topic === undefined ? undefined : boundedString(raw.topic, 128),
+      mastery: raw.mastery === undefined ? undefined : mastery(raw.mastery),
+      tags: raw.tags === undefined ? undefined : boundedStringList(raw.tags, 16, 64),
+      globs: raw.globs === undefined ? undefined : boundedStringList(raw.globs, 16, 128),
+      anchoredPaths: raw.anchoredPaths === undefined ? undefined : boundedStringList(raw.anchoredPaths, 16, 256),
+      artifactRef: raw.artifactRef === undefined ? undefined : boundedString(raw.artifactRef, 512),
+      facets: raw.facets === undefined ? undefined : boundedStringList(raw.facets, 12, 64),
+      contextCondition: raw.contextCondition === undefined ? undefined : contextCondition(raw.contextCondition),
+      trustTier: raw.trustTier === undefined ? undefined : trustTier(raw.trustTier),
+      slotKey: raw.slotKey === undefined ? undefined : boundedString(raw.slotKey, 128),
+      transferability: raw.transferability === 'portable' || raw.transferability === 'workspace_bound' ? raw.transferability : undefined,
+      bodyRef: raw.bodyRef === undefined ? undefined : boundedString(raw.bodyRef, 256),
+      bodySha256: raw.bodySha256 === undefined ? undefined : boundedString(raw.bodySha256, 64),
+      fsrs: raw.fsrs === undefined ? undefined : fsrsState(raw.fsrs),
+      proceduralSkill: raw.proceduralSkill === undefined ? undefined : parseProceduralSkillSpec(raw.proceduralSkill),
+      beliefState: raw.beliefState === undefined ? undefined : parseBeliefState(raw.beliefState),
+      draftReason,
+      effectClosureHash: raw.effectClosureHash === undefined ? undefined : boundedString(raw.effectClosureHash, 64),
+      conflictPeerIds: raw.conflictPeerIds === undefined ? undefined : ids(raw.conflictPeerIds),
+      scene: raw.scene === undefined ? undefined : boundedString(raw.scene, 128),
+      occurredFrom: raw.occurredFrom === undefined ? undefined : timestamp(raw.occurredFrom),
+      occurredTo: raw.occurredTo === undefined ? undefined : timestamp(raw.occurredTo),
+      tier: raw.tier === undefined ? undefined : memoryTier(raw.tier),
+      reusableKind: raw.reusableKind === undefined ? undefined : reusableKind(raw.reusableKind),
+      reuseCount: typeof raw.reuseCount === 'number' && Number.isSafeInteger(raw.reuseCount) && raw.reuseCount >= 0 ? raw.reuseCount : undefined,
+      valueScore: typeof raw.valueScore === 'number' && Number.isFinite(raw.valueScore) && raw.valueScore >= 0 && raw.valueScore <= 100
+        ? Math.round(raw.valueScore * 100) / 100
+        : undefined,
+      sourceIds: raw.sourceIds === undefined ? undefined : ids(raw.sourceIds),
+      conflictGroupId: raw.conflictGroupId === undefined ? undefined : boundedString(raw.conflictGroupId, 128),
+      evolutionIntent: raw.evolutionIntent === 'change' || raw.evolutionIntent === 'correct'
+        ? raw.evolutionIntent
+        : undefined,
+    }),
   }
 }
 function record(value: unknown): MemoryRecord {
@@ -306,21 +321,26 @@ function record(value: unknown): MemoryRecord {
     ...parsed, scope: raw.scope === undefined ? { kind: 'global' } : parseScope(raw.scope),
     useCount, lastUsedAt: raw.lastUsedAt === undefined ? parsed.createdAt : timestamp(raw.lastUsedAt),
     factId: memoryId(raw.factId), status, approvedBy: string(raw.approvedBy),
-    ...raw.historyFrom === undefined ? {} : { historyFrom: ids(raw.historyFrom) },
-    ...raw.supersededBy === undefined ? {} : { supersededBy: memoryId(raw.supersededBy) },
-    ...raw.invalidatedBy === undefined ? {} : { invalidatedBy: memoryId(raw.invalidatedBy) },
-    ...serialNo === undefined ? {} : { serialNo },
-    ...raw.validFrom === undefined ? {} : { validFrom: timestamp(raw.validFrom) },
-    ...raw.validTo === undefined ? {} : { validTo: timestamp(raw.validTo) },
-    ...raw.txId === undefined ? {} : { txId: boundedString(raw.txId, 64) },
+    ...pickDefined({
+      historyFrom: raw.historyFrom === undefined ? undefined : ids(raw.historyFrom),
+      supersededBy: raw.supersededBy === undefined ? undefined : memoryId(raw.supersededBy),
+      invalidatedBy: raw.invalidatedBy === undefined ? undefined : memoryId(raw.invalidatedBy),
+      serialNo,
+      validFrom: raw.validFrom === undefined ? undefined : timestamp(raw.validFrom),
+      validTo: raw.validTo === undefined ? undefined : timestamp(raw.validTo),
+      supersededAt: raw.supersededAt === undefined ? undefined : timestamp(raw.supersededAt),
+      txId: raw.txId === undefined ? undefined : boundedString(raw.txId, 64),
+    }),
   }
 }
 function evolution(value: unknown): MemoryEvolution {
   const raw = object(value), kind = raw.kind
   if (kind !== 'replace' && kind !== 'merge' && kind !== 'expire' && kind !== 'undo') throw new Error('memory: invalid evolution kind')
-  return { id: string(raw.id), at: timestamp(raw.at), kind, oldIds: ids(raw.oldIds), newIds: ids(raw.newIds),
+  return {
+    id: string(raw.id), at: timestamp(raw.at), kind, oldIds: ids(raw.oldIds), newIds: ids(raw.newIds),
     summary: boundedString(raw.summary, 4096), before: array(raw.before).map(record), guards: array(raw.guards).map(record),
-    ...raw.undoOf === undefined ? {} : { undoOf: string(raw.undoOf) } }
+    ...pickDefined({ undoOf: raw.undoOf === undefined ? undefined : string(raw.undoOf) }),
+  }
 }
 function approval(value: unknown): ApprovalRecord {
   const raw = object(value)
@@ -339,8 +359,10 @@ function note(value: unknown): RecentNote {
   return {
     id: string(raw.id), at: string(raw.at), text: boundedString(raw.text, 4096), source: sessionSource(raw.source), sharing,
     shadowedSeqs: sequences(raw.shadowedSeqs),
-    ...raw.workspaceId === undefined ? {} : { workspaceId: string(raw.workspaceId) },
-    ...raw.memoryIds === undefined ? {} : { memoryIds: ids(raw.memoryIds) },
+    ...pickDefined({
+      workspaceId: raw.workspaceId === undefined ? undefined : string(raw.workspaceId),
+      memoryIds: raw.memoryIds === undefined ? undefined : ids(raw.memoryIds),
+    }),
   }
 }
 function format(value: unknown): Record<string, unknown> {
@@ -372,7 +394,17 @@ export function parseRecent(value: unknown): RecentDocument {
   const raw = format(value)
   return { format: 1, notes: array(raw.notes).map(note) }
 }
-/** 只有首次不存在可创建空库；损坏、权限及 IO 错误向上传递。
+const TRANSIENT_WINDOWS_READ_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'UNKNOWN'])
+const READ_DOCUMENT_RETRY_DELAYS_MS = [10, 25, 50] as const
+
+function isTransientWindowsReadError(error: unknown): boolean {
+  for (const code of TRANSIENT_WINDOWS_READ_ERROR_CODES) {
+    if (isErrorCode(error, code)) return true
+  }
+  return false
+}
+
+/** 只有首次不存在可创建空库；损坏、权限及 IO 错误向上传递；Windows 原子替换瞬态读锁最多退避重试 3 次。
  * @param path - 领域拥有者的本地持久文件路径。
  * @param parse - 完整文件解析器，字段错误必须上抛。
  * @param empty - 仅文件首次不存在时的初值工厂。
@@ -380,10 +412,19 @@ export function parseRecent(value: unknown): RecentDocument {
  */
 export async function readDocument<T>(path: string, parse: (value: unknown) => T, empty: () => T): Promise<T> {
   let text: string
-  try { text = await readFile(path, 'utf8') }
-  catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return empty()
-    throw error
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      text = await readFile(path, 'utf8')
+      break
+    } catch (error) {
+      if (isErrorCode(error, 'ENOENT')) return empty()
+      const delayMs = READ_DOCUMENT_RETRY_DELAYS_MS[attempt]
+      if (delayMs !== undefined && isTransientWindowsReadError(error)) {
+        await new Promise(resolve => setTimeout(resolve, delayMs))
+        continue
+      }
+      throw error
+    }
   }
   const value: unknown = JSON.parse(text)
   return parse(value)

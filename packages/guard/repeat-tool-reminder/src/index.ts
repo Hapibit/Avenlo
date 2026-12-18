@@ -18,7 +18,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
-import type { UserMessage } from '@deepseek-ai/dsh-session'
+import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
 import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 
 export const name = 'repeat-tool-reminder'
@@ -171,16 +171,66 @@ const INVALID_CALL_CODES: ReadonlySet<string> = new Set([
 interface ToolSearchVisibility {
   readonly hasToolsSearch: boolean
   readonly isPtcMode: boolean
+  readonly schemaHint?: string
 }
 
-/** Crisp recovery guidance after 2 consecutive invalid-tool or schema-argument errors. */
+/** Extract a compact, bounded parameter roster from a visible tool's live JSON Schema. */
+function summarizeVisibleToolSchema(ctx: Context, agent: Agent, toolName: string): string | undefined {
+  const registry = readOptionalToolRegistry(agent.ctx) ?? readOptionalToolRegistry(ctx)
+  const def: unknown = registry?.get(toolName, agent)
+  if (typeof def !== 'object' || def === null) return undefined
+  const params: unknown = Reflect.get(def, 'parameters')
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) return undefined
+  const props: unknown = Reflect.get(params, 'properties')
+  if (typeof props !== 'object' || props === null || Array.isArray(props)) return undefined
+  const rawReq: unknown = Reflect.get(params, 'required')
+  const requiredSet = new Set(Array.isArray(rawReq) ? rawReq.filter((v): v is string => typeof v === 'string') : [])
+  const reqList: string[] = []
+  const optList: string[] = []
+  for (const [key, node] of Object.entries(props as Record<string, unknown>)) {
+    let typeStr = 'any'
+    let enumRaw: unknown
+    if (typeof node === 'object' && node !== null) {
+      const directType: unknown = Reflect.get(node, 'type')
+      if (typeof directType === 'string') {
+        typeStr = directType
+      } else {
+        const oneOf: unknown = Reflect.get(node, 'oneOf')
+        const anyOf: unknown = Reflect.get(node, 'anyOf')
+        const branches = Array.isArray(oneOf) && oneOf.length > 0 ? oneOf : anyOf
+        if (Array.isArray(branches) && branches.length > 0) {
+          const types = branches
+            .map(b => (typeof b === 'object' && b !== null && typeof Reflect.get(b, 'type') === 'string' ? String(Reflect.get(b, 'type')) : 'any'))
+          typeStr = types.join('|')
+        }
+      }
+      enumRaw = Reflect.get(node, 'enum')
+    }
+    const enumSuffix = Array.isArray(enumRaw) && enumRaw.length > 0 && enumRaw.length <= 6
+      ? `(${enumRaw.map(v => JSON.stringify(v)).join('|')})`
+      : ''
+    const label = `${key}:${typeStr}${enumSuffix}`
+    if (requiredSet.has(key)) reqList.push(label)
+    else optList.push(label)
+  }
+  if (reqList.length === 0 && optList.length === 0) return '(no parameters; pass {})'
+  const parts: string[] = []
+  if (reqList.length > 0) parts.push(`required=[${reqList.slice(0, 8).join(', ')}${reqList.length > 8 ? ', ...' : ''}]`)
+  if (optList.length > 0) parts.push(`optional=[${optList.slice(0, 8).join(', ')}${optList.length > 8 ? ', ...' : ''}]`)
+  const summary = parts.join('; ')
+  return summary.length <= 280 ? summary : `${summary.slice(0, 277)}...`
+}
+
+/** Crisp recovery guidance after 2 (or 4) consecutive invalid-tool or schema-argument errors. */
 function invalidCallStreakReminder(
   toolName: string,
   errorCode: string,
   visibility: ToolSearchVisibility,
+  streakCount = 2,
 ): string {
+  const streakLabel = streakCount === 2 ? 'twice in a row' : `${String(streakCount)} times in a row`
   if (errorCode === 'UNKNOWN_TOOL') {
-    const header = `Repeated invalid tool call ("${toolName}" failed with UNKNOWN_TOOL twice in a row). `
+    const header = `Repeated invalid tool call ("${toolName}" failed with UNKNOWN_TOOL ${streakLabel}). `
     if (visibility.hasToolsSearch && visibility.isPtcMode) {
       return `${header}Stop guessing tool names: inspect the declared \`tools.*\` SDK or call \`await tools.avenlo_tools_search(...)\` inside \`run_code\` to discover and activate the right tool (never call SDK tools directly outside \`run_code\`).`
     }
@@ -192,8 +242,11 @@ function invalidCallStreakReminder(
     }
     return `${header}Stop guessing tool names: inspect your currently visible tools and their parameters directly before retrying.`
   }
-  return `Repeated invalid tool arguments ("${toolName}" failed with ${errorCode} twice in a row). `
-    + 'Stop retrying with guessed parameters: verify the exact required schema field names, types, and formats before calling again.'
+  const schemaSuffix = visibility.schemaHint !== undefined
+    ? ` Live schema for "${toolName}": ${visibility.schemaHint}.`
+    : ''
+  return `Repeated invalid tool arguments ("${toolName}" failed with ${errorCode} ${streakLabel}). `
+    + `Stop retrying with guessed parameters: verify the exact required schema field names, types, and formats before calling again.${schemaSuffix}`
 }
 
 const SHELL_READ_NUDGE_MESSAGE =
@@ -558,10 +611,10 @@ interface AgentState {
   turnRecoveredAfterError: boolean
   /** Whether the turn-stopping recovery self-critique steer has already fired this turn. */
   selfCritiqueSteered: boolean
-  /** Highest context pressure tier (`0 | 1 | 2`) emitted for the current compaction generation. */
+  /** Highest context pressure tier (`0 | 1 | 2`) emitted for the current Layer-2 compaction count. */
   meterGen: number
   meterTier: 0 | 1 | 2
-  /** Last compaction `replaceGeneration` observed by tail `<task_anchor>` recitation. */
+  /** Last Layer-2 `compaction/summary` count observed by tail `<task_anchor>` recitation. */
   anchorGen: number
   /** Last turn step number where a tail `<task_anchor>` was emitted (0 if none yet in this turn). */
   lastAnchoredStep: number
@@ -694,6 +747,16 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const states = new WeakMap<Agent, AgentState>()
+  const compactionCounts = new WeakMap<Session, number>()
+
+  function readCompactionCount(session: Session): number {
+    return compactionCounts.get(session) ?? 0
+  }
+
+  ctx.on('session/event', (session, event) => {
+    if ((event.type as string) !== 'compaction/summary') return
+    compactionCounts.set(session, (compactionCounts.get(session) ?? 0) + 1)
+  }, { global: true })
 
   /** Whether a tool participates in the guard (untracked calls are transparent: they neither count nor reset). */
   function tracked(toolName: string): boolean {
@@ -760,6 +823,7 @@ export function apply(ctx: Context, config: Config): void {
       turnRecoveredAfterError = false
     } else {
       recentErrorTools.length = 0
+      consecutiveSchemaOrUnknownErrors = 0
     }
 
     // 4. Track per-file edit thrashing and mutation/verification state for pre-completion checks.
@@ -809,9 +873,9 @@ export function apply(ctx: Context, config: Config): void {
       turnErrorCount,
       turnRecoveredAfterError,
       selfCritiqueSteered: prev?.selfCritiqueSteered ?? false,
-      meterGen: prev?.meterGen ?? exec.agent.session.surface.replaceGeneration,
+      meterGen: prev?.meterGen ?? readCompactionCount(exec.agent.session),
       meterTier: prev?.meterTier ?? 0,
-      anchorGen: prev?.anchorGen ?? exec.agent.session.surface.replaceGeneration,
+      anchorGen: prev?.anchorGen ?? readCompactionCount(exec.agent.session),
       lastAnchoredStep: prev?.lastAnchoredStep ?? 0,
     })
 
@@ -860,15 +924,19 @@ export function apply(ctx: Context, config: Config): void {
       })
     }
 
-    // Priority 6: repeated invalid-call streak (`=== 2` for unknown tool or schema/arg error).
-    if (result.isError && consecutiveSchemaOrUnknownErrors === 2) {
+    // Priority 6: repeated invalid-call streak (`=== 2` or `=== 4` for unknown tool or schema/arg error).
+    if (result.isError && (consecutiveSchemaOrUnknownErrors === 2 || consecutiveSchemaOrUnknownErrors === 4)) {
+      const schemaHint = errorCode === 'UNKNOWN_TOOL'
+        ? undefined
+        : summarizeVisibleToolSchema(ctx, exec.agent, exec.name)
       const visibility: ToolSearchVisibility = {
         hasToolsSearch: isToolVisible(ctx, exec.agent, 'avenlo_tools_search'),
         isPtcMode: isToolVisible(ctx, exec.agent, 'run_code'),
+        ...(schemaHint === undefined ? {} : { schemaHint }),
       }
       return createUserMessage({
-        content: [{ type: 'text', text: invalidCallStreakReminder(exec.name, errorCode, visibility) }],
-        source: { ...REMINDER_SOURCE, form: 'notice', summary: `${exec.name} invalid × 2` },
+        content: [{ type: 'text', text: invalidCallStreakReminder(exec.name, errorCode, visibility, consecutiveSchemaOrUnknownErrors) }],
+        source: { ...REMINDER_SOURCE, form: 'notice', summary: `${exec.name} invalid × ${consecutiveSchemaOrUnknownErrors}` },
       })
     }
 
@@ -890,11 +958,9 @@ export function apply(ctx: Context, config: Config): void {
         if (downstream.kind === 'block') {
           if (!result.isError) {
             state.turnErrorCount += 1
-            state.consecutiveSchemaOrUnknownErrors = 0
           }
           state.turnRecoveredAfterError = false
         } else if (!result.isError) {
-          state.consecutiveSchemaOrUnknownErrors = 0
           if (state.turnErrorCount >= 2) {
             state.turnRecoveredAfterError = true
           }
@@ -939,7 +1005,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next): Promise<PreStepDecision> => {
     const isFreshUserInput = messages.some(message => message.source.kind === 'user')
     const prevMeter = states.get(agent)
-    const preNextGen = agent.session.surface.replaceGeneration
+    const preNextGen = readCompactionCount(agent.session)
     if (isFreshUserInput) {
       if (step > 1 && prevMeter !== undefined) {
         // Mid-run steer (`step > 1`): reset only repeat, oscillation, and consecutive-error
@@ -983,7 +1049,7 @@ export function apply(ctx: Context, config: Config): void {
     }
 
     const appendedNotices: UserMessage[] = []
-    const currentGen = agent.session.surface.replaceGeneration
+    const currentGen = readCompactionCount(agent.session)
 
     if (contextPressureMeter) {
       const meter = readOptionalTokenMeter(agent.ctx) ?? readOptionalTokenMeter(ctx)

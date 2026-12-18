@@ -1,4 +1,4 @@
-/** The opt-in Codfish compatibility profile retains its existing embedding controls. */
+/** The shipped RAGLite profile retains its embedding settings controls. */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { expect, it } from 'vitest'
 import { withDefaultWeb, webGet, webRequest } from './default-web-process.ts'
-import { prepareCodfish } from './fixtures/knowledge-bundle.ts'
+import { prepareRaglite } from './fixtures/knowledge-bundle.ts'
 
 interface Form {
   ns: string
@@ -27,23 +27,26 @@ async function connectOwner(url: string, signal: AbortSignal) {
   const cookie = auth.headers['set-cookie']?.[0]?.split(';', 1)[0]
   if (cookie === undefined) throw new Error('Web did not issue the owner authentication cookie')
 
-  return async <Value>(method: string, args: Record<string, unknown>): Promise<Value> => {
-    const rpcId = randomUUID()
-    const reply = await webRequest(new URL(`/api/${method}`, url), signal, {
-      method: 'POST',
-      headers: { cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args } }),
-    })
-    expect(reply.status, reply.text).toBe(200)
-    const envelope = JSON.parse(reply.text) as {
-      result: { ok: true; value: Value } | { ok: false; error: { message: string } }
-    }
-    if (!envelope.result.ok) throw new Error(`${method}: ${envelope.result.error.message}`)
-    return envelope.result.value
+  return {
+    cookie,
+    rpc: async <Value>(method: string, args: Record<string, unknown>): Promise<Value> => {
+      const rpcId = randomUUID()
+      const reply = await webRequest(new URL(`/api/${method}`, url), signal, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args } }),
+      })
+      expect(reply.status, reply.text).toBe(200)
+      const envelope = JSON.parse(reply.text) as {
+        result: { ok: true; value: Value } | { ok: false; error: { message: string } }
+      }
+      if (!envelope.result.ok) throw new Error(`${method}: ${envelope.result.error.message}`)
+      return envelope.result.value
+    },
   }
 }
 
-it('updates and resets dense retrieval through the explicit Codfish compatibility profile', async (test) => {
+it('updates and resets dense retrieval through the RAGLite profile', async (test) => {
   const firstSource = '# Astronomy\n\nStars appear in this document.\n'
   const secondSource = '# Gardening\n\nSeedlings appear in this document.\n'
   const query = 'ultrasonictestquery'
@@ -71,15 +74,23 @@ it('updates and resets dense retrieval through the explicit Codfish compatibilit
     await withDefaultWeb(test, async ({ root, url }) => {
       const workspaceRoot = join(root, 'workspace')
       await mkdir(workspaceRoot)
-      await writeFile(join(workspaceRoot, 'astronomy.md'), firstSource)
-      await writeFile(join(workspaceRoot, 'gardening.md'), secondSource)
-      const owner = await connectOwner(url, test.signal)
+      const { cookie, rpc: owner } = await connectOwner(url, test.signal)
       const { workspace: { workspaceId } } = await owner<{ workspace: { workspaceId: string } }>(
         'workspace/create', { request: { path: workspaceRoot } },
       )
+      for (const [name, content] of [['astronomy.md', firstSource], ['gardening.md', secondSource]] as const) {
+        const queryParams = new URLSearchParams({ workspaceId, name })
+        const upload = await webRequest(new URL(`/api/avenlo/knowledge/upload?${queryParams}`, url), test.signal, {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/octet-stream' },
+          body: content,
+        })
+        expect(upload.status, upload.text).toBe(200)
+      }
       const search = () => owner<{ retrievalMode: string; hits: Array<{ path: string; sha256: string }> }>(
         'avenloKnowledge/searchWorkspaceIndex', { workspaceId, query },
       )
+      const sync = () => owner('avenloKnowledge/syncWorkspace', { workspaceId })
       async function readForm(): Promise<Form> {
         const { namespaces } = await owner<{ namespaces: Form[] }>('settings/describe', {})
         const form = namespaces.find(item => item.ns === 'avenlo-knowledge')
@@ -128,14 +139,16 @@ it('updates and resets dense retrieval through the explicit Codfish compatibilit
       ])
       expect(first).toMatchObject({ value: { localEmbedding: { endpoint, model: 'model-one' } } })
       expect(new z(first.schema)(first.value)).toEqual(first.value)
+      await sync()
       expect(await search()).toMatchObject({ retrievalMode: 'vector', hits: [{
-        path: 'astronomy.md', sha256: createHash('sha256').update(firstSource).digest('hex'),
+        path: '.avenlo/knowledge/astronomy.md', sha256: createHash('sha256').update(firstSource).digest('hex'),
       }] })
       const second = await set(first.revision, { endpoint, model: 'model-two' })
       await expect(set(first.revision, { endpoint, model: 'model-one' })).rejects.toThrow()
       expect(await readFile(patch, 'utf8')).toContain('model: model-two')
+      await sync()
       expect(await search()).toMatchObject({ retrievalMode: 'vector', hits: [{
-        path: 'gardening.md', sha256: createHash('sha256').update(secondSource).digest('hex'),
+        path: '.avenlo/knowledge/gardening.md', sha256: createHash('sha256').update(secondSource).digest('hex'),
       }] })
 
       expect(await mutate(second.revision, [{ op: 'unset', path: ['localEmbedding'] }]))
@@ -148,7 +161,7 @@ it('updates and resets dense retrieval through the explicit Codfish compatibilit
       expect(requests).toHaveLength(requestCount)
     }, {
       async prepare(root) {
-        await prepareCodfish(root)
+        await prepareRaglite(root)
         const patch = profilePatchPath(root)
         await mkdir(join(root, 'home', 'profiles', 'web'), { recursive: true })
         await writeFile(patch, '- id: avenlo-knowledge\n  config:\n    maxIndexedFiles: 20\n    localEmbedding: {}\n')

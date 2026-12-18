@@ -3,6 +3,7 @@
  * custom extension/keyword category overrides, and dry-run preview types.
  * Zero I/O, zero RegExp compiled from user input (ReDoS-immune).
  */
+import { hasAsciiControl, isRecord } from './shared.ts'
 import type { PetFileSniffResult } from './types.ts'
 
 /** Maximum number of entries retained per rule collection after normalization. */
@@ -11,7 +12,7 @@ export const MAX_ORGANIZE_USER_RULES = 64
 const MAX_PATTERN_LENGTH = 128
 const MAX_KEYWORD_LENGTH = 64
 const MAX_EXTENSION_LENGTH = 24
-const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|conin\$|conout\$|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/iu
 const VALID_EXTENSION_BARE_RE = /^[a-z0-9][a-z0-9_+-]*$/u
 const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 
@@ -81,11 +82,7 @@ export type PetOrganizePreviewItem = PetOrganizePreviewMoveItem | PetOrganizePre
  * @returns `true` if `value` contains at least one ASCII control character.
  */
 export function hasOrganizerControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= 31 || code === 127) return true
-  }
-  return false
+  return hasAsciiControl(value)
 }
 
 /**
@@ -134,10 +131,6 @@ function normalizeExtensionKey(rawExt: string): string | undefined {
   return `.${bare}`
 }
 
-function isReadonlyArray(value: unknown): value is readonly unknown[] {
-  return Array.isArray(value)
-}
-
 function normalizeExclusionPattern(rawPattern: unknown): string | undefined {
   if (typeof rawPattern !== 'string') return undefined
   const trimmed = rawPattern.trim()
@@ -165,7 +158,7 @@ export function normalizeOrganizeUserRules(
   const excludePatterns: string[] = []
   const seenPatterns = new Set<string>()
   const rawExcludePatterns: unknown = input?.excludePatterns
-  if (isReadonlyArray(rawExcludePatterns)) {
+  if (Array.isArray(rawExcludePatterns)) {
     for (const rawPattern of rawExcludePatterns) {
       if (excludePatterns.length >= MAX_ORGANIZE_USER_RULES) break
       const pattern = normalizeExclusionPattern(rawPattern)
@@ -180,7 +173,7 @@ export function normalizeOrganizeUserRules(
   const extensionOverrides: Record<string, string> = {}
   let extCount = 0
   const rawExtensions: unknown = input?.extensionOverrides
-  if (typeof rawExtensions === 'object' && rawExtensions !== null && !Array.isArray(rawExtensions)) {
+  if (isRecord(rawExtensions)) {
     const extRecord: Record<string, unknown> = { ...rawExtensions }
     for (const [rawExt, rawCategory] of Object.entries(extRecord)) {
       if (extCount >= MAX_ORGANIZE_USER_RULES) break
@@ -197,10 +190,10 @@ export function normalizeOrganizeUserRules(
   const keywordOverrides: OrganizeKeywordRule[] = []
   const seenKeywords = new Set<string>()
   const rawKeywordOverrides: unknown = input?.keywordOverrides
-  if (isReadonlyArray(rawKeywordOverrides)) {
+  if (Array.isArray(rawKeywordOverrides)) {
     for (const rawRule of rawKeywordOverrides) {
       if (keywordOverrides.length >= MAX_ORGANIZE_USER_RULES) break
-      if (typeof rawRule !== 'object' || rawRule === null || Array.isArray(rawRule)) continue
+      if (!isRecord(rawRule)) continue
       const ruleRecord: Record<string, unknown> = { ...rawRule }
       const rawKeyword = ruleRecord['keyword']
       if (typeof rawKeyword !== 'string') continue
@@ -287,7 +280,7 @@ export function findMatchingOrganizeExclusion(
   patterns: readonly string[] | undefined,
 ): string | undefined {
   const rawPatterns: unknown = patterns
-  if (!isReadonlyArray(rawPatterns) || rawPatterns.length === 0) return undefined
+  if (!Array.isArray(rawPatterns) || rawPatterns.length === 0) return undefined
   const { lowerPath, lowerBase } = normalizePosixForMatching(filePath)
   if (lowerBase.length === 0) return undefined
 

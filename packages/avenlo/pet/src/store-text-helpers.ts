@@ -3,10 +3,13 @@
  * whisper turn-end helpers, snapshot byte-budget guards, and proactive profile projection helpers
  * extracted from {@link PetStore}. Zero I/O, zero timers, zero global mutable state.
  */
+import { z } from 'zod'
 import type { ValidatedAppearance } from './appearance.ts'
 import { parsePetId, type PetCollectionState } from './collection.ts'
 import { stripToolCallMarkup } from './ephemeral-chat.ts'
 import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
+import { hasAsciiControl, pickDefined } from './shared.ts'
+export { hasAsciiControl }
 import {
   desktopInteractionSettings,
   isValidVibePreset,
@@ -81,20 +84,6 @@ export interface ProactiveSettingsPatch {
 export interface AssistantContentBlockLike {
   readonly type: string
   readonly text?: string
-}
-
-/**
- * Reject ASCII control characters (`0x00..0x1f`, `0x7f`) so invalid filenames or identifiers
- * never enter persisted pet state or transient bubbles.
- * @param value - Input string to inspect.
- * @returns `true` if `value` contains any ASCII control character.
- */
-export function hasAsciiControl(value: string): boolean {
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
 }
 
 /**
@@ -207,9 +196,22 @@ export function extractPetChatReplyText(raw: string): string | undefined {
   return combined
 }
 
-function isReadonlyArray(value: unknown): value is readonly unknown[] {
-  return Array.isArray(value)
-}
+const cleanTextField = (maxLen: number) => z.string()
+  .transform(s => s.trim())
+  .refine(s => s.length > 0 && s.length <= maxLen && !hasAsciiControl(s))
+
+const BubbleActionSchema = z.object({
+  id: cleanTextField(64),
+  label: cleanTextField(32),
+  primary: z.unknown().optional(),
+  sessionId: cleanTextField(128).optional(),
+  draft: cleanTextField(512).optional(),
+})
+
+const CapsuleSchema = z.object({
+  tone: z.enum(['green', 'dark']),
+  label: z.string().refine(s => s.trim().length > 0 && !hasAsciiControl(s)),
+})
 
 /**
  * Validate and sanitize up to 3 interactive bubble actions, rejecting malformed entries fail-closed.
@@ -221,34 +223,21 @@ function sanitizeBubbleActions(
 ): PetBubbleAction[] | undefined {
   if (actions === undefined) return undefined
   const rawActions: unknown = actions
-  if (!isReadonlyArray(rawActions) || rawActions.length > 3) return undefined
+  if (!Array.isArray(rawActions) || rawActions.length > 3) return undefined
   if (rawActions.length === 0) return []
   const validated: PetBubbleAction[] = []
   for (const rawItem of rawActions) {
-    if (typeof rawItem !== 'object' || rawItem === null || Array.isArray(rawItem)) return undefined
-    const item: Record<string, unknown> = { ...rawItem }
-    const id = typeof item['id'] === 'string' ? item['id'].trim() : ''
-    const label = typeof item['label'] === 'string' ? item['label'].trim() : ''
-    if (!id || id.length > 64 || hasAsciiControl(id)) return undefined
-    if (!label || label.length > 32 || hasAsciiControl(label)) return undefined
-    const rawSession = item['sessionId']
-    if (rawSession !== undefined && typeof rawSession !== 'string') return undefined
-    const sessionId = rawSession === undefined ? undefined : rawSession.trim()
-    if (sessionId !== undefined && (!sessionId || sessionId.length > 128 || hasAsciiControl(sessionId))) {
-      return undefined
-    }
-    const rawDraft = item['draft']
-    if (rawDraft !== undefined && typeof rawDraft !== 'string') return undefined
-    const draft = rawDraft === undefined ? undefined : rawDraft.trim()
-    if (draft !== undefined && (!draft || draft.length > 512 || hasAsciiControl(draft))) {
-      return undefined
-    }
+    const parsed = BubbleActionSchema.safeParse(rawItem)
+    if (!parsed.success) return undefined
+    const { id, label, primary, sessionId, draft } = parsed.data
     validated.push({
       id,
       label,
-      ...(item['primary'] === true ? { primary: true } : {}),
-      ...(sessionId === undefined ? {} : { sessionId }),
-      ...(draft === undefined ? {} : { draft }),
+      ...pickDefined({
+        primary: primary === true ? (true as const) : undefined,
+        sessionId,
+        draft,
+      }),
     })
   }
   return validated
@@ -280,18 +269,12 @@ export function normalizeSilentNoticePayload(
   const imageName = typeof options?.imageName === 'string' && Object.hasOwn(MEME_DESCRIPTIONS, options.imageName)
     ? options.imageName
     : undefined
-  const rawCapsule: { tone?: unknown; label?: unknown } | undefined = options?.capsule
-  const capsule: PetBubbleCapsule | undefined = rawCapsule !== undefined
-    && (rawCapsule.tone === 'green' || rawCapsule.tone === 'dark')
-    && typeof rawCapsule.label === 'string'
-    && rawCapsule.label.trim().length > 0
-    && !hasAsciiControl(rawCapsule.label)
-    ? { tone: rawCapsule.tone, label: rawCapsule.label.trim().slice(0, 80) }
+  const parsedCapsule = options?.capsule === undefined ? undefined : CapsuleSchema.safeParse(options.capsule)
+  const capsule: PetBubbleCapsule | undefined = parsedCapsule?.success
+    ? { tone: parsedCapsule.data.tone, label: parsedCapsule.data.label.trim().slice(0, 80) }
     : undefined
   const rawWalkTarget = options?.walkTarget
-  const walkTarget = rawWalkTarget !== undefined
-    && Number.isFinite(rawWalkTarget.x)
-    && Number.isFinite(rawWalkTarget.y)
+  const walkTarget = rawWalkTarget !== undefined && Number.isFinite(rawWalkTarget.x) && Number.isFinite(rawWalkTarget.y)
     ? { x: Math.round(rawWalkTarget.x), y: Math.round(rawWalkTarget.y) }
     : undefined
   const boundedTtl = Number.isFinite(ttlMs) ? Math.min(60_000, Math.max(500, Math.trunc(ttlMs))) : 6_000
@@ -299,13 +282,15 @@ export function normalizeSilentNoticePayload(
   return {
     text,
     ttlMs: boundedTtl,
-    ...(noticeId === undefined ? {} : { noticeId }),
-    ...(actions === undefined || actions.length === 0 ? {} : { actions }),
-    ...(priority === undefined ? {} : { priority }),
-    ...(actionHint === undefined ? {} : { actionHint }),
-    ...(imageName === undefined ? {} : { imageName }),
-    ...(capsule === undefined ? {} : { capsule }),
-    ...(walkTarget === undefined ? {} : { walkTarget }),
+    ...pickDefined({
+      noticeId,
+      actions: actions !== undefined && actions.length > 0 ? actions : undefined,
+      priority,
+      actionHint,
+      imageName,
+      capsule,
+      walkTarget,
+    }),
   }
 }
 
@@ -539,8 +524,7 @@ export function projectPublicAppearance(
     actions: appearance.actions.map(({ name, role, pool, category }) => ({
       name,
       role,
-      ...(metadata ? { pool } : {}),
-      ...(metadata && category !== undefined ? { category } : {}),
+      ...pickDefined({ pool: metadata ? pool : undefined, category: metadata ? category : undefined }),
     })),
   }
 }
@@ -561,11 +545,7 @@ export function buildPetCatalog(appearance: ValidatedAppearance, revision: numbe
         name,
         role,
         pool,
-        ...(category === undefined ? {} : { category }),
-        ...(weight === undefined ? {} : { weight }),
-        ...(noMirror === undefined ? {} : { noMirror }),
-        ...(movement === undefined ? {} : { movement }),
-        ...(sleepPhase === undefined ? {} : { sleepPhase }),
+        ...pickDefined({ category, weight, noMirror, movement, sleepPhase }),
       }),
     ),
     scheduler: structuredClone(appearance.scheduler),
@@ -679,7 +659,7 @@ export function mergeProactiveProfile(
     warehouseDir: typeof desktopReq?.warehouseDir === 'string'
       ? desktopReq.warehouseDir.trim()
       : baseDesktop.warehouseDir,
-    ...(persistedOrganizeRules === undefined ? {} : { organizeRules: persistedOrganizeRules }),
+    ...pickDefined({ organizeRules: persistedOrganizeRules }),
     edgePeekEnabled: typeof desktopReq?.edgePeekEnabled === 'boolean'
       ? desktopReq.edgePeekEnabled
       : baseDesktop.edgePeekEnabled,
@@ -690,7 +670,9 @@ export function mergeProactiveProfile(
   return {
     ...currentProfile,
     proactiveChat: nextProactive,
-    ...(request.ambientSightEnabled === undefined ? {} : { ambientSightEnabled: request.ambientSightEnabled }),
-    ...(desktopReq === undefined ? {} : { desktopInteraction: nextDesktopInteraction }),
+    ...pickDefined({
+      ambientSightEnabled: request.ambientSightEnabled,
+      desktopInteraction: desktopReq === undefined ? undefined : nextDesktopInteraction,
+    }),
   }
 }

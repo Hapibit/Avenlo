@@ -2,13 +2,44 @@
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { CompanionGenerationFailure, isAgentModelAvailable } from './generation.ts'
+import { CompanionGenerationFailure } from './generation.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
 import type { LifeSchedulerSnapshot } from './life-store.ts'
 import { builtinLifeSource, normalizeAutoScheduleSettings, periodKey } from './life.ts'
 import type { LifeSettings } from './life.ts'
+import {
+  awaitWithAbortSignal,
+  extractConfigCredentialError,
+  GENERATION_KIND_BY_SLOT,
+  inspectSilentModelAvailability,
+  isDesktopDndActive,
+  isManagedRecord,
+  isSilentModelAvailable,
+  isSlotEnabled,
+  isVoiceCallActive,
+  nextBackoffEntry,
+  nextLocalDay,
+  readSilentModelKey,
+  resolveScheduleService,
+  toIsoWeekday,
+  type ManagedScheduleRecord,
+  type ScheduleServiceAccess,
+  type SilentConfigIssue,
+} from './life-scheduler-probes.ts'
 import type { CompanionStore } from './store.ts'
 import type { CompanionGenerationKind } from './types.ts'
+import {
+  awaitWithTimeout,
+  DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
+  getOptionalService,
+  isRecord,
+  localDay,
+  pickDefined,
+  raceAbortSignal,
+  resolvePositiveTimeoutMs,
+} from './shared.ts'
+
+export { COMPANION_SCHEDULE_PREFIX } from './life-scheduler-probes.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -20,24 +51,6 @@ declare module '@deepseek-ai/cordis' {
     'avenlo/companion-life-generated'(info: { sessionId: string; kind: 'diary' | 'dayplan' }): void
   }
 }
-
-/** 托管定时任务统一使用的标题与标识前缀，用于精准识别与卸载清理。 */
-export const COMPANION_SCHEDULE_PREFIX = 'avenlo-companion:'
-
-/** 睡前记忆巩固属于临时阻塞或可重试失败的跳过原因；仅 `'already-dreamed-today'` 等终态不重置当日门闩。 */
-const RETRYABLE_DREAM_SKIP_REASONS = new Set<string>([
-  'missing-session-id',
-  'missing-root-session',
-  'no-unconsolidated-cues',
-  'agent-busy',
-  'model-unavailable',
-  'llm-failed',
-  'parse-failed',
-  'in-flight',
-  'voice-active',
-  'silent',
-  'candidates-rejected',
-])
 
 /** 支持受控自主调度的生活槽位标识。 */
 export type CompanionScheduleSlot = 'diary' | 'dayplan' | 'review-weekly' | 'review-monthly' | 'schedule'
@@ -61,394 +74,20 @@ export interface CompanionScheduleTriggerResult {
   readonly reason?: CompanionScheduleSkipReason
 }
 
-interface ManagedScheduleRecord {
-  readonly id: string
-  readonly kind: string
-  readonly title: string
-  readonly prompt: string
-  readonly time?: string
-  readonly timeZone?: string
-  readonly weekdays?: readonly number[]
-  readonly expression?: string
-  readonly sessionId?: string
-  readonly status?: 'active' | 'inactive'
-}
-
-interface ScheduleServiceAccess {
-  list(request: { sessionId: SessionId }): Promise<readonly ManagedScheduleRecord[]>
-  delete(request: { sessionId: SessionId; id: string }, signal?: AbortSignal): Promise<unknown>
-  catalog?(): Promise<readonly ManagedScheduleRecord[]>
-}
-
-interface OptionalServiceReader {
-  get(name: string, strict?: boolean): unknown
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function getOptionalService(ctx: Context, key: string): unknown {
-  const reader: OptionalServiceReader = ctx
-  return reader.get(key)
-}
-
-function isScheduleServiceAccess(value: unknown): value is ScheduleServiceAccess {
-  return isRecord(value)
-    && typeof value['list'] === 'function'
-    && typeof value['delete'] === 'function'
-}
-
-function resolveScheduleService(ctx: Context): ScheduleServiceAccess | undefined {
-  const candidate = getOptionalService(ctx, 'schedule')
-  return isScheduleServiceAccess(candidate) ? candidate : undefined
-}
-
-function localDay(now: number): string {
-  const date = new Date(now)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${String(date.getFullYear()).padStart(4, '0')}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
-function nextLocalDay(now: number): string {
-  const d = new Date(now)
-  const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${String(next.getFullYear()).padStart(4, '0')}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`
-}
-
-function slotToGenerationKind(slot: CompanionScheduleSlot): CompanionGenerationKind {
-  switch (slot) {
-    case 'diary': return 'diary'
-    case 'dayplan': return 'dayplan'
-    case 'review-weekly': return 'weekly'
-    case 'review-monthly': return 'monthly'
-    case 'schedule': return 'schedule'
-  }
-}
-
-function isSlotEnabled(slot: CompanionScheduleSlot, settings: LifeSettings): boolean {
-  switch (slot) {
-    case 'diary': return settings.diaryEnabled
-    case 'dayplan': return settings.dayplanEnabled
-    case 'review-weekly':
-    case 'review-monthly': return settings.reviewEnabled
-    case 'schedule': return settings.scheduleEnabled
-  }
-}
-
-interface SilentConfigIssue {
-  readonly signature: string
-  readonly message: string
-}
-
-interface SilentModelInspection {
-  readonly available: boolean
-  readonly modelKey: string
-  readonly issue?: SilentConfigIssue
-}
-
-function toIsoWeekday(jsWeekday: number): number {
-  return jsWeekday === 0 ? 7 : jsWeekday
-}
-
-function extractConfigCredentialError(error: unknown): SilentConfigIssue | undefined {
-  const queue: unknown[] = [error]
-  const seen = new Set<unknown>()
-  let firstMessage = ''
-  while (queue.length > 0 && seen.size < 6) {
-    const current = queue.shift()
-    if (current === undefined || current === null || seen.has(current)) continue
-    seen.add(current)
-    let code = ''
-    let msg = ''
-    if (current instanceof Error) {
-      msg = current.message.trim()
-      const maybeCode: unknown = Reflect.get(current, 'code')
-      if (typeof maybeCode === 'string') code = maybeCode.trim()
-      if (current.cause !== undefined) queue.push(current.cause)
-    } else if (isRecord(current)) {
-      if (typeof current['code'] === 'string') code = current['code'].trim()
-      if (typeof current['message'] === 'string') msg = current['message'].trim()
-      if (current['cause'] !== undefined) queue.push(current['cause'])
-    } else if (typeof current === 'string') {
-      msg = current.trim()
-    }
-    if (!firstMessage && msg) firstMessage = msg
-    if (code === 'MISSING_CREDENTIAL' || code === 'NO_ADAPTER' || code === 'INVALID_CREDENTIAL') {
-      return {
-        signature: `${code}:${msg || firstMessage}`,
-        message: msg || firstMessage || code,
-      }
-    }
-    const lower = msg.toLowerCase()
-    if (
-      lower.includes('missing_credential')
-      || lower.includes('no_adapter')
-      || lower.includes('invalid_credential')
-      || lower.includes('api key')
-      || lower.includes('api_key')
-      || lower.includes('missing credential')
-      || lower.includes('no adapter')
-      || msg.includes('尚未配置可用的默认模型')
-    ) {
-      return {
-        signature: `CONFIG:${msg}`,
-        message: msg,
-      }
-    }
-  }
-  return undefined
-}
-
-function readSilentModelKey(ctx: Context, preferredAgent?: Agent): string {
-  const llm = getOptionalService(ctx, 'llm')
-  const availableFlag = isRecord(llm) ? String(llm['available'] !== false) : 'no-llm'
-  if (preferredAgent !== undefined) {
-    const opts: unknown = preferredAgent.options
-    if (isRecord(opts)) {
-      const p = typeof opts['provider'] === 'string' ? opts['provider'].trim() : ''
-      const m = typeof opts['model'] === 'string' ? opts['model'].trim() : ''
-      if (p && m) return `agent:${p}:${m}:${availableFlag}`
-    }
-  }
-  const defaultModel = getOptionalService(ctx, 'agentDefaultModel')
-  if (isRecord(defaultModel) && typeof defaultModel['currentSelection'] === 'function') {
-    try {
-      const sel: unknown = Reflect.apply(defaultModel['currentSelection'], defaultModel, [])
-      if (isRecord(sel)) {
-        const p = typeof sel['provider'] === 'string' ? sel['provider'].trim() : ''
-        const m = typeof sel['model'] === 'string' ? sel['model'].trim() : ''
-        return `default:${p}:${m}:${availableFlag}`
-      }
-    } catch {
-      return `default:err:${availableFlag}`
-    }
-  }
-  return `default:none:${availableFlag}`
-}
-
-async function inspectSilentModelAvailability(
-  ctx: Context,
-  preferredAgent?: Agent,
-  signal?: AbortSignal,
-): Promise<SilentModelInspection> {
-  const modelKey = readSilentModelKey(ctx, preferredAgent)
-  if (preferredAgent !== undefined && await isAgentModelAvailable(ctx, preferredAgent, signal)) {
-    return { available: true, modelKey }
-  }
-  const llm = getOptionalService(ctx, 'llm')
-  if (!isRecord(llm) || llm['available'] === false || typeof llm['prepareCall'] !== 'function') {
-    return { available: false, modelKey }
-  }
-  const defaultModel = getOptionalService(ctx, 'agentDefaultModel')
-  if (!isRecord(defaultModel) || typeof defaultModel['currentSelection'] !== 'function') {
-    if (preferredAgent !== undefined) {
-      const opts: unknown = preferredAgent.options
-      if (isRecord(opts)) {
-        const p = typeof opts['provider'] === 'string' ? opts['provider'].trim() : ''
-        if (p && typeof llm['hasAdapter'] === 'function' && Reflect.apply(llm['hasAdapter'], llm, [p]) === false) {
-          return {
-            available: false,
-            modelKey,
-            issue: { signature: `NO_ADAPTER:${p}`, message: `no adapter registered for provider "${p}"` },
-          }
-        }
-      }
-    }
-    return { available: false, modelKey }
-  }
-  let selection: unknown
-  try {
-    selection = Reflect.apply(defaultModel['currentSelection'], defaultModel, [])
-  } catch (selectionError: unknown) {
-    const issue = extractConfigCredentialError(selectionError)
-    return { available: false, modelKey, ...(issue === undefined ? {} : { issue }) }
-  }
-  if (!isRecord(selection)) {
-    return {
-      available: false,
-      modelKey,
-      issue: { signature: 'NO_DEFAULT_MODEL', message: 'companion: 当前尚未配置可用的默认模型，无法后台生成。' },
-    }
-  }
-  const provider = typeof selection['provider'] === 'string' ? selection['provider'].trim() : ''
-  const model = typeof selection['model'] === 'string' ? selection['model'].trim() : ''
-  if (!provider || !model) {
-    return {
-      available: false,
-      modelKey,
-      issue: { signature: 'NO_DEFAULT_MODEL', message: 'companion: 当前尚未配置可用的默认模型，无法后台生成。' },
-    }
-  }
-  if (typeof llm['hasAdapter'] === 'function' && Reflect.apply(llm['hasAdapter'], llm, [provider]) === false) {
-    return {
-      available: false,
-      modelKey,
-      issue: { signature: `NO_ADAPTER:${provider}`, message: `no adapter registered for provider "${provider}"` },
-    }
-  }
-  if (typeof llm['providerRetryPolicy'] === 'function') {
-    try {
-      Reflect.apply(llm['providerRetryPolicy'], llm, [provider])
-    } catch (policyError: unknown) {
-      const issue = extractConfigCredentialError(policyError)
-      return { available: false, modelKey, ...(issue === undefined ? {} : { issue }) }
-    }
-  }
-  if (typeof llm['resolveModelInfo'] === 'function') {
-    try {
-      await Promise.resolve(Reflect.apply(llm['resolveModelInfo'], llm, [provider, model, signal]))
-    } catch (resolveError: unknown) {
-      const issue = extractConfigCredentialError(resolveError)
-      return { available: false, modelKey, ...(issue === undefined ? {} : { issue }) }
-    }
-  }
-  return { available: true, modelKey }
-}
-
-async function isSilentModelAvailable(
-  ctx: Context,
-  preferredAgent?: Agent,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  return (await inspectSilentModelAvailability(ctx, preferredAgent, signal)).available
-}
-
-function isManagedRecord(record: Pick<ManagedScheduleRecord, 'id' | 'title'>): boolean {
-  return record.title.startsWith(COMPANION_SCHEDULE_PREFIX) || record.id.startsWith(COMPANION_SCHEDULE_PREFIX)
-}
-
-function collectionHasEntries(value: unknown): boolean {
-  if (Array.isArray(value)) return value.length > 0
-  if (value instanceof Set || value instanceof Map) return value.size > 0
-  return false
-}
-
-/**
- * 通过结构化鸭子类型检查 `ctx.get('avenloVoice')` 是否处于活跃语音通话状态。
- * @param ctx - 插件宿主上下文。
- * @param sessionId - 可选目标根会话标识。
- * @returns 检测到任意活跃通话标志时返回 true，未安装或空闲时返回 false。
- */
-function isVoiceServiceActive(voice: unknown, sessionId?: string): boolean {
-  if (!isRecord(voice)) return false
-  for (const flag of ['active', 'inCall', 'calling', 'hasActiveCall'] as const) {
-    if (voice[flag] === true) return true
-  }
-  if (typeof voice['activeCallCount'] === 'number' && voice['activeCallCount'] > 0) return true
-  if (typeof voice['activeSessionId'] === 'string' && voice['activeSessionId'].trim().length > 0) return true
-  for (const collectionKey of ['activeCalls', 'activeSessions', 'calls'] as const) {
-    if (collectionHasEntries(voice[collectionKey])) return true
-  }
-  for (const methodName of ['hasActiveCall', 'isActive', 'isInCall', 'isCallActive', 'hasActiveCalls'] as const) {
-    const fn = voice[methodName]
-    if (typeof fn === 'function') {
-      try {
-        if (Reflect.apply(fn, voice, sessionId === undefined ? [] : [sessionId]) === true) return true
-        if (sessionId !== undefined && Reflect.apply(fn, voice, []) === true) return true
-      } catch {
-        // Ignore incompatible optional voice inspection signatures and continue checking.
-      }
-    }
-  }
-  for (const listMethod of ['activeSessions', 'listActiveCalls', 'activeCallCount', 'calls'] as const) {
-    const fn = voice[listMethod]
-    if (typeof fn === 'function') {
-      try {
-        const res: unknown = Reflect.apply(fn, voice, [])
-        if (typeof res === 'number' && res > 0) return true
-        if (collectionHasEntries(res)) return true
-      } catch {
-        // Ignore incompatible optional voice collection methods.
-      }
-    }
-  }
-  for (const statusMethod of ['status', 'getState'] as const) {
-    const fn = voice[statusMethod]
-    if (typeof fn === 'function') {
-      try {
-        const result: unknown = Reflect.apply(fn, voice, sessionId === undefined ? [] : [sessionId])
-        if (isRecord(result)) {
-          if (result['active'] === true || result['inCall'] === true) return true
-          const state = result['state']
-          if (state === 'active' || state === 'connected' || state === 'connecting' || state === 'speaking') {
-            return true
-          }
-        }
-      } catch {
-        // Ignore optional status errors.
-      }
-    }
-  }
-  return false
-}
-
-/**
- * 判断当前（或指定主会话）是否存在活跃语音通话，用于抑制主动搭话与打断冲突。
- * @param ctx - 当前 Cordis 上下文。
- * @param sessionId - 可选目标会话标识，缺省时检查全局通话状态。
- * @returns 当任一语音服务处于通话或播报活跃状态时返回 `true`。
- */
-function isVoiceCallActive(ctx: Context, sessionId?: string): boolean {
-  return isVoiceServiceActive(getOptionalService(ctx, 'avenloVoicePresence'), sessionId)
-    || isVoiceServiceActive(getOptionalService(ctx, 'avenloVoice'), sessionId)
-}
-
-/**
- * 检查可选 `avenloDesktopPulse` 是否处于全屏免打扰或会议暂停状态（`paused && (category === 'dnd' || category === 'meeting')`）。
- * @param ctx - 当前 Cordis 上下文。
- * @returns 命中免打扰或会议状态时返回 `true`，未安装、普通未启用或常规活动时返回 `false`。
- */
-function isDesktopDndActive(ctx: Context): boolean {
-  const pulse = getOptionalService(ctx, 'avenloDesktopPulse')
-  if (!isRecord(pulse) || typeof pulse['current'] !== 'function') return false
-  try {
-    const snap: unknown = Reflect.apply(pulse['current'], pulse, [])
-    if (!isRecord(snap) || snap['paused'] !== true) return false
-    const category = snap['category']
-    const pauseReason = snap['pauseReason']
-    return category === 'dnd'
-      || category === 'meeting'
-      || pauseReason === 'dnd-fullscreen'
-      || pauseReason === 'meeting'
-  } catch (pulseError) {
-    void pulseError
-    return false
-  }
-}
-
-function awaitWithAbortSignal(batch: Promise<void>, signal?: AbortSignal): Promise<void> {
-  if (signal === undefined) return batch
-  return new Promise<void>((resolve, reject) => {
-    const rejectAborted = (): void => {
-      try {
-        signal.throwIfAborted()
-        reject(new Error('companion: schedule sync aborted'))
-      } catch (error: unknown) {
-        reject(error instanceof Error ? error : new Error(String(error)))
-      }
-    }
-    if (signal.aborted) {
-      rejectAborted()
-      return
-    }
-    const onAbort = (): void => {
-      rejectAborted()
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    batch.then(
-      () => {
-        signal.removeEventListener('abort', onAbort)
-        resolve()
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error instanceof Error ? error : new Error(String(error)))
-      },
-    )
-  })
-}
+/** 睡前记忆巩固属于临时阻塞或可重试失败的跳过原因；仅 `'already-dreamed-today'` 等终态不重置当日门闩。 */
+const RETRYABLE_DREAM_SKIP_REASONS = new Set<string>([
+  'missing-session-id',
+  'missing-root-session',
+  'no-unconsolidated-cues',
+  'agent-busy',
+  'model-unavailable',
+  'llm-failed',
+  'parse-failed',
+  'in-flight',
+  'voice-active',
+  'silent',
+  'candidates-rejected',
+])
 
 /**
  * 管理搭子模拟生活的全静默后台调度与守卫，同时自动清理历史残留的 `avenlo-companion:` 显式定时任务。
@@ -483,6 +122,9 @@ export class CompanionLifeScheduler {
   private lastPrunedDay = ''
   private injectedSubfiber: Fiber | undefined
   private disposed = false
+  private readonly disposeController = new AbortController()
+  private readonly silentTimeoutMs: number
+  private readonly disposeTimeoutMs: number
   private readonly dreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private silentTimer: ReturnType<typeof setInterval> | undefined
   private readonly onAbort = (): void => {
@@ -495,6 +137,7 @@ export class CompanionLifeScheduler {
    * @param generation - 角色生成单次授权桥。
    * @param lifetime - 插件卸载取消信号。
    * @param onPublish - 可选的后台静默生成提交后状态发布回调，用于立即刷新订阅与 pluginState。
+   * @param options - 可选后台静默检查与销毁等待超时配置。
    */
   constructor(
     private readonly ctx: Context,
@@ -502,9 +145,16 @@ export class CompanionLifeScheduler {
     private readonly generation: CompanionGenerationBridge,
     private readonly lifetime: AbortSignal,
     private readonly onPublish?: () => void,
+    options: { readonly silentTimeoutMs?: number; readonly disposeTimeoutMs?: number } = {},
   ) {
+    this.silentTimeoutMs = resolvePositiveTimeoutMs(options.silentTimeoutMs, DEFAULT_SILENT_GENERATION_TIMEOUT_MS)
+    this.disposeTimeoutMs = resolvePositiveTimeoutMs(
+      options.disposeTimeoutMs,
+      Math.min(this.silentTimeoutMs + 100, 5_000),
+    )
     if (lifetime.aborted) {
       this.disposed = true
+      this.disposeController.abort(new Error('companion: life scheduler disposed'))
       return
     }
     this.listeners.push(
@@ -531,12 +181,12 @@ export class CompanionLifeScheduler {
     this.listeners.push(
       ctx.on('agent/created', () => {
         this.suppressedConfigError = undefined
-        void this.sync().catch(() => {})
+        void this.sync().catch(this.ignoreSyncError('agent/created'))
       }, { global: true }),
     )
     this.listeners.push(
       ctx.on('agent/disposed', () => {
-        void this.sync().catch(() => {})
+        void this.sync().catch(this.ignoreSyncError('agent/disposed'))
       }, { global: true }),
     )
     this.listeners.push(
@@ -568,8 +218,9 @@ export class CompanionLifeScheduler {
                     else this.pendingDreamSessions.add(petSid)
                   }
                 }
-              } catch {
+              } catch (error) {
                 // 忽略可选桌宠队列枚举异常，不阻断主会话睡前巩固。
+                this.ctx.logger.debug('companion: listPendingPetSessionIds on commit skipped: %s', error)
               }
             }
           }
@@ -577,17 +228,31 @@ export class CompanionLifeScheduler {
       }),
     )
     this.injectedSubfiber = ctx.inject(['schedule'], (subCtx: Context) => {
-      void this.sync().catch(() => {})
+      void this.sync().catch(this.ignoreSyncError('schedule-inject'))
       subCtx.effect(() => () => {
         this.tracked.clear()
       })
     })
     const pollSilent = setInterval(() => {
-      void this.runSilentBackgroundCheck().catch(() => {})
+      void this.runSilentBackgroundCheck().catch((error: unknown) => {
+        this.ctx.logger.warn('companion: silent background check failed: %s', error)
+      })
     }, 5 * 60_000)
     pollSilent.unref()
     this.silentTimer = pollSilent
     lifetime.addEventListener('abort', this.onAbort, { once: true })
+  }
+
+  private readonly ignoreSyncError = (source: string) => (error: unknown): void => {
+    this.ctx.logger.debug('companion: life schedule sync skipped (%s): %s', source, error)
+  }
+
+  private createSilentSignal(): { readonly signal: AbortSignal; readonly timeoutSignal: AbortSignal } {
+    const timeoutSignal = AbortSignal.timeout(this.silentTimeoutMs)
+    return {
+      timeoutSignal,
+      signal: AbortSignal.any([this.lifetime, this.disposeController.signal, timeoutSignal]),
+    }
   }
 
   private isInactive(): boolean {
@@ -686,8 +351,9 @@ export class CompanionLifeScheduler {
     for (const { sessionId, record } of existing) {
       try {
         await schedule.delete({ sessionId, id: record.id })
-      } catch {
+      } catch (error) {
         // Ignore transient deletion errors when the target service or row already closed.
+        this.ctx.logger.debug('companion: managed schedule delete skipped: %s', error)
       }
     }
     this.tracked.clear()
@@ -709,7 +375,9 @@ export class CompanionLifeScheduler {
     }
     if (this.pendingSyncBatch === undefined) {
       const nextBatch = Promise.withResolvers<void>()
-      nextBatch.promise.catch(() => {})
+      nextBatch.promise.catch((error: unknown) => {
+        this.ctx.logger.debug('companion: pending sync batch rejected before await: %s', error)
+      })
       this.pendingSyncBatch = nextBatch
     }
     const batchPromise = this.pendingSyncBatch.promise
@@ -781,8 +449,9 @@ export class CompanionLifeScheduler {
     if (this.isInactive()) return
     try {
       this.onPublish?.()
-    } catch {
+    } catch (error) {
       // 忽略后台写入触发界面刷新时的发布异常，避免影响主调度流程。
+      this.ctx.logger.debug('companion: onPublish notification skipped: %s', error)
     }
   }
 
@@ -790,6 +459,25 @@ export class CompanionLifeScheduler {
     if (this.warnedConfigSignatures.has(issue.signature)) return
     this.warnedConfigSignatures.add(issue.signature)
     console.warn(`companion: 后台生活自动生成已暂停（${issue.signature}）：${issue.message}`)
+  }
+
+  private isAnyVoiceActive(sessionId: string | null | undefined, agent?: Agent): boolean {
+    return isVoiceCallActive(this.ctx, sessionId ?? undefined)
+      || (agent !== undefined && isVoiceCallActive(this.ctx, agent.session.id))
+      || isVoiceCallActive(this.ctx)
+  }
+
+  private evaluateTriggerGuard(slot: CompanionScheduleSlot):
+    | { readonly ok: true; readonly settings: LifeSettings; readonly preferredAgent: Agent | undefined }
+    | { readonly ok: false; readonly reason: CompanionScheduleSkipReason } {
+    const settings = this.store.lifeSettings()
+    const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(settings)
+    if (!autoScheduleEnabled || !isSlotEnabled(slot, settings)) return { ok: false, reason: 'disabled' }
+    if (this.store.silent()) return { ok: false, reason: 'silent' }
+    if (isDesktopDndActive(this.ctx)) return { ok: false, reason: 'dnd' }
+    const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
+    if (this.isAnyVoiceActive(autoScheduleSessionId, preferredAgent)) return { ok: false, reason: 'voice-active' }
+    return { ok: true, settings, preferredAgent }
   }
 
   /**
@@ -801,132 +489,72 @@ export class CompanionLifeScheduler {
   async trigger(slot: CompanionScheduleSlot, now = Date.now()): Promise<CompanionScheduleTriggerResult> {
     try {
       const safeNow = Number.isFinite(now) ? now : Date.now()
-      if (this.isInactive()) {
-        return { executed: false, slot, reason: 'disposed' }
-      }
-      const today = localDay(safeNow)
-      const settings = this.store.lifeSettings()
-      const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(settings)
-      if (!autoScheduleEnabled || !isSlotEnabled(slot, settings)) {
-        return { executed: false, slot, reason: 'disabled' }
-      }
-      if (this.store.silent()) {
-        return { executed: false, slot, reason: 'silent' }
-      }
-      if (isDesktopDndActive(this.ctx)) {
-        return { executed: false, slot, reason: 'dnd' }
-      }
-      const initialPreferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
-      if (
-        isVoiceCallActive(this.ctx, autoScheduleSessionId ?? undefined)
-        || (initialPreferredAgent !== undefined && isVoiceCallActive(this.ctx, initialPreferredAgent.session.id))
-        || isVoiceCallActive(this.ctx)
-      ) {
-        return { executed: false, slot, reason: 'voice-active' }
-      }
+      if (this.isInactive()) return { executed: false, slot, reason: 'disposed' }
+      const initialGuard = this.evaluateTriggerGuard(slot)
+      if (!initialGuard.ok) return { executed: false, slot, reason: initialGuard.reason }
 
-      const targetDate = slot === 'dayplan' && settings.dayplanHour >= 12 ? nextLocalDay(safeNow) : today
+      const targetDate = slot === 'dayplan' && initialGuard.settings.dayplanHour >= 12 ? nextLocalDay(safeNow) : localDay(safeNow)
       const slotKey = `${slot}:${targetDate}`
       const existing = this.coalescedTriggers.get(slotKey)
-      if (existing !== undefined) {
-        return await existing
-      }
+      if (existing !== undefined) return await existing
 
       const run = (async (): Promise<CompanionScheduleTriggerResult> => {
         while (this.inFlightCheckPromise !== undefined) {
           const inflightCheck = this.inFlightCheckPromise
           await Promise.allSettled([inflightCheck])
-          if (this.isInactive()) {
-            return { executed: false, slot, reason: 'disposed' }
-          }
-          if (this.silentCheckGeneratedKeys.get(inflightCheck)?.has(slotKey)) {
-            return { executed: true, slot }
-          }
+          if (this.isInactive()) return { executed: false, slot, reason: 'disposed' }
+          if (this.silentCheckGeneratedKeys.get(inflightCheck)?.has(slotKey)) return { executed: true, slot }
         }
-        if (this.isInactive()) {
-          return { executed: false, slot, reason: 'disposed' }
-        }
+        if (this.isInactive()) return { executed: false, slot, reason: 'disposed' }
         const activeGen = this.activeSlotGenerating.get(slotKey)
         if (activeGen !== undefined) {
-          const succeeded = await activeGen.catch(() => false)
-          if (this.isInactive()) {
-            return { executed: false, slot, reason: 'disposed' }
-          }
-          if (succeeded) {
-            return { executed: true, slot }
-          }
+          const succeeded = await activeGen.catch((error: unknown) => {
+            this.ctx.logger.debug('companion: prior active slot generation skipped: %s', error)
+            return false
+          })
+          if (this.isInactive()) return { executed: false, slot, reason: 'disposed' }
+          if (succeeded) return { executed: true, slot }
         }
 
-        let settleGenerating: ((succeeded: boolean) => void) | undefined
-        const generatingPromise = new Promise<boolean>((resolve) => {
-          settleGenerating = resolve
+        const generating = Promise.withResolvers<boolean>()
+        generating.promise.catch((error: unknown) => {
+          this.ctx.logger.debug('companion: trigger slot generatingPromise unexpected error: %s', error)
         })
-        generatingPromise.catch(() => {})
-        this.activeSlotGenerating.set(slotKey, generatingPromise)
+        this.activeSlotGenerating.set(slotKey, generating.promise)
         let generatedOk = false
         try {
-          const currentSettings = this.store.lifeSettings()
-          const currentAuto = normalizeAutoScheduleSettings(currentSettings)
-          if (!currentAuto.autoScheduleEnabled || !isSlotEnabled(slot, currentSettings)) {
-            return { executed: false, slot, reason: 'disabled' }
-          }
-          if (this.store.silent()) {
-            return { executed: false, slot, reason: 'silent' }
-          }
-          if (isDesktopDndActive(this.ctx)) {
-            return { executed: false, slot, reason: 'dnd' }
-          }
-          const preferredAgent = this.resolvePreferredAgent(currentAuto.autoScheduleSessionId)
-          if (
-            isVoiceCallActive(this.ctx, currentAuto.autoScheduleSessionId ?? undefined)
-            || (preferredAgent !== undefined && isVoiceCallActive(this.ctx, preferredAgent.session.id))
-            || isVoiceCallActive(this.ctx)
-          ) {
-            return { executed: false, slot, reason: 'voice-active' }
-          }
-          const modelReady = await isSilentModelAvailable(this.ctx, preferredAgent, this.lifetime)
-          if (this.isInactive()) {
-            return { executed: false, slot, reason: 'disposed' }
-          }
-          if (!modelReady) {
-            return { executed: false, slot, reason: 'model-unavailable' }
-          }
-          if (this.store.silent()) {
-            return { executed: false, slot, reason: 'silent' }
-          }
-          const recheckSettings = this.store.lifeSettings()
-          const recheckAuto = normalizeAutoScheduleSettings(recheckSettings)
-          if (!recheckAuto.autoScheduleEnabled || !isSlotEnabled(slot, recheckSettings)) {
-            return { executed: false, slot, reason: 'disabled' }
-          }
-          if (isDesktopDndActive(this.ctx)) {
-            return { executed: false, slot, reason: 'dnd' }
-          }
-          const latestAgent = this.resolvePreferredAgent(recheckAuto.autoScheduleSessionId)
-          if (
-            isVoiceCallActive(this.ctx, recheckAuto.autoScheduleSessionId ?? undefined)
-            || (latestAgent !== undefined && isVoiceCallActive(this.ctx, latestAgent.session.id))
-            || isVoiceCallActive(this.ctx)
-          ) {
-            return { executed: false, slot, reason: 'voice-active' }
-          }
-          const kind = slotToGenerationKind(slot)
-          const resolvedDate = slot === 'dayplan' && recheckSettings.dayplanHour >= 12 ? nextLocalDay(safeNow) : today
-          await this.generation.generateSilently(kind, resolvedDate, this.lifetime, {
-            ...(latestAgent === undefined ? {} : { preferredAgent: latestAgent }),
+          const guard1 = this.evaluateTriggerGuard(slot)
+          if (!guard1.ok) return { executed: false, slot, reason: guard1.reason }
+          const { signal: triggerSignal, timeoutSignal: triggerTimeout } = this.createSilentSignal()
+          const modelReady = await raceAbortSignal(
+            isSilentModelAvailable(this.ctx, guard1.preferredAgent, triggerSignal),
+            triggerTimeout,
+            'companion: trigger model check timed out',
+          )
+          if (this.isInactive()) return { executed: false, slot, reason: 'disposed' }
+          if (!modelReady) return { executed: false, slot, reason: 'model-unavailable' }
+          const guard2 = this.evaluateTriggerGuard(slot)
+          if (!guard2.ok) return { executed: false, slot, reason: guard2.reason }
+          const kind = GENERATION_KIND_BY_SLOT[slot]
+          const today = localDay(safeNow)
+          const resolvedDate = slot === 'dayplan' && guard2.settings.dayplanHour >= 12 ? nextLocalDay(safeNow) : today
+          await this.generation.generateSilently(kind, resolvedDate, triggerSignal, {
+            ...pickDefined({ preferredAgent: guard2.preferredAgent }),
             scheduled: true,
+            timeoutMs: this.silentTimeoutMs,
           })
           generatedOk = true
           this.slotFailureCooldowns.delete(slot)
           this.notifyPublished()
           return { executed: true, slot }
         } finally {
-          if (this.activeSlotGenerating.get(slotKey) === generatingPromise) {
-            this.activeSlotGenerating.delete(slotKey)
-          }
-          settleGenerating?.(generatedOk)
+          if (this.activeSlotGenerating.get(slotKey) === generating.promise) this.activeSlotGenerating.delete(slotKey)
+          generating.resolve(generatedOk)
         }
-      })().catch((): CompanionScheduleTriggerResult => ({ executed: false, slot, reason: 'enqueue-failed' }))
+      })().catch((error: unknown): CompanionScheduleTriggerResult => {
+        this.ctx.logger.warn('companion: triggerSlot generation enqueue failed (%s): %s', slot, error)
+        return { executed: false, slot, reason: 'enqueue-failed' }
+      })
         .finally(() => {
           if (this.coalescedTriggers.get(slotKey) === run) {
             this.coalescedTriggers.delete(slotKey)
@@ -935,7 +563,8 @@ export class CompanionLifeScheduler {
 
       this.coalescedTriggers.set(slotKey, run)
       return await run
-    } catch {
+    } catch (error) {
+      this.ctx.logger.warn('companion: triggerSlot await failed (%s): %s', slot, error)
       return { executed: false, slot, reason: 'enqueue-failed' }
     }
   }
@@ -1036,29 +665,32 @@ export class CompanionLifeScheduler {
             try {
               needsHygiene = Reflect.apply(memoryConsolidate['needsHygieneConsolidation'], memoryConsolidate, [targetSessionId]) === true
             } catch (hygieneProbeError) {
-              void hygieneProbeError
+              this.ctx.logger.debug('companion: needsHygieneConsolidation probe skipped: %s', hygieneProbeError)
             }
           }
           if (!needsHygiene) return
         }
       } catch (probeError) {
         // 可选预检接口签名不兼容时交由 consolidateDream 自身守卫处理。
-        void probeError
+        this.ctx.logger.debug('companion: dream precheck probe skipped: %s', probeError)
       }
     }
     this.lastDreamDayBySession.set(targetSessionId, today)
     const recordDreamRetry = (): void => {
-      if (this.lastDreamDayBySession.get(targetSessionId) === today) {
-        this.lastDreamDayBySession.delete(targetSessionId)
-      }
-      const prev = this.dreamRetryBySession.get(targetSessionId)
-      const attempts = prev !== undefined && prev.day === today ? prev.attempts + 1 : 1
-      const backoffMs = attempts <= 2 ? 5 * 60_000 : attempts === 3 ? 15 * 60_000 : 30 * 60_000
-      this.dreamRetryBySession.set(targetSessionId, { day: today, attempts, nextRetryAt: now + backoffMs })
+      if (this.lastDreamDayBySession.get(targetSessionId) === today) this.lastDreamDayBySession.delete(targetSessionId)
+      this.dreamRetryBySession.set(
+        targetSessionId,
+        nextBackoffEntry(this.dreamRetryBySession.get(targetSessionId), today, now, [5, 5, 15, 30]),
+      )
     }
     try {
-      const outcome: unknown = await Promise.resolve(
-        Reflect.apply(memoryConsolidate['consolidateDream'], memoryConsolidate, [targetSessionId, today, this.lifetime]),
+      const { signal: dreamSignal, timeoutSignal: dreamTimeout } = this.createSilentSignal()
+      const outcome: unknown = await raceAbortSignal(
+        Promise.resolve(
+          Reflect.apply(memoryConsolidate['consolidateDream'], memoryConsolidate, [targetSessionId, today, dreamSignal]),
+        ),
+        dreamTimeout,
+        'companion: dream memory consolidation timed out',
       )
       const skippedReason = isRecord(outcome) ? outcome['skippedReason'] : undefined
       if (typeof skippedReason === 'string' && RETRYABLE_DREAM_SKIP_REASONS.has(skippedReason)) {
@@ -1090,8 +722,8 @@ export class CompanionLifeScheduler {
     const run = this.executeSilentBackgroundCheck(safeNow, generatedKeys).finally(() => {
       if (this.inFlightCheckPromise === run) {
         this.inFlightCheckPromise = undefined
+        this.inFlightCheck = false
       }
-      this.inFlightCheck = false
     })
     this.silentCheckGeneratedKeys.set(run, generatedKeys)
     this.inFlightCheckPromise = run
@@ -1107,19 +739,13 @@ export class CompanionLifeScheduler {
     const settings = overview.settings
     const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(settings)
     if (
-      !autoScheduleEnabled
-      || this.store.silent()
-      || this.store.currentVibePreset() === 'focus-silent'
+      !autoScheduleEnabled || this.store.silent() || this.store.currentVibePreset() === 'focus-silent'
       || isDesktopDndActive(this.ctx)
-      || isVoiceCallActive(this.ctx, autoScheduleSessionId ?? undefined)
-      || isVoiceCallActive(this.ctx)
     ) {
       return
     }
     const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
-    if (preferredAgent !== undefined && isVoiceCallActive(this.ctx, preferredAgent.session.id)) {
-      return
-    }
+    if (this.isAnyVoiceActive(autoScheduleSessionId, preferredAgent)) return
     const initialModelKey = readSilentModelKey(this.ctx, preferredAgent)
     if (this.suppressedConfigError !== undefined) {
       if (this.suppressedConfigError.day === today && this.suppressedConfigError.modelKey === initialModelKey) {
@@ -1127,7 +753,12 @@ export class CompanionLifeScheduler {
       }
       this.suppressedConfigError = undefined
     }
-    const modelCheck = await inspectSilentModelAvailability(this.ctx, preferredAgent, this.lifetime)
+    const { signal: checkModelSignal, timeoutSignal: checkModelTimeout } = this.createSilentSignal()
+    const modelCheck = await raceAbortSignal(
+      inspectSilentModelAvailability(this.ctx, preferredAgent, checkModelSignal),
+      checkModelTimeout,
+      'companion: silent model availability check timed out',
+    )
     if (!modelCheck.available) {
       if (modelCheck.issue !== undefined) {
         this.warnConfigIssueOnce(modelCheck.issue)
@@ -1148,16 +779,7 @@ export class CompanionLifeScheduler {
 
     type SlotOutcome = 'proceed' | 'abort-config' | 'abort-budget'
     const recordSlotFailureCooldown = (slot: CompanionScheduleSlot): void => {
-      const prev = this.slotFailureCooldowns.get(slot)
-      const attempts = prev !== undefined && prev.day === today ? prev.attempts + 1 : 1
-      const backoffMs = attempts === 1
-        ? 5 * 60_000
-        : attempts === 2
-          ? 15 * 60_000
-          : attempts === 3
-            ? 30 * 60_000
-            : 60 * 60_000
-      this.slotFailureCooldowns.set(slot, { day: today, attempts, nextRetryAt: safeNow + backoffMs })
+      this.slotFailureCooldowns.set(slot, nextBackoffEntry(this.slotFailureCooldowns.get(slot), today, safeNow, [5, 15, 30, 60]))
     }
     const maybeSilent = async (
       slot: CompanionScheduleSlot,
@@ -1174,7 +796,10 @@ export class CompanionLifeScheduler {
       const slotKey = `${slot}:${targetDate}`
       const inflightTrigger = this.activeSlotGenerating.get(slotKey)
       if (inflightTrigger !== undefined) {
-        const succeeded = await inflightTrigger.catch(() => false)
+        const succeeded = await inflightTrigger.catch((error: unknown) => {
+          this.ctx.logger.debug('companion: inflight silent slot trigger skipped: %s', error)
+          return false
+        })
         if (succeeded) {
           this.silentTriggeredSlots.add(marker)
           generatedKeys.add(slotKey)
@@ -1185,21 +810,13 @@ export class CompanionLifeScheduler {
       const latestSettings = latestOverview.settings
       const latestAuto = normalizeAutoScheduleSettings(latestSettings)
       if (
-        this.isInactive()
-        || !latestAuto.autoScheduleEnabled
-        || !isSlotEnabled(slot, latestSettings)
-        || this.store.silent()
-        || isDesktopDndActive(this.ctx)
-        || isVoiceCallActive(this.ctx, latestAuto.autoScheduleSessionId ?? undefined)
-        || isVoiceCallActive(this.ctx)
-        || !isStillDue(latestOverview, latestSettings)
+        this.isInactive() || !latestAuto.autoScheduleEnabled || !isSlotEnabled(slot, latestSettings)
+        || this.store.silent() || isDesktopDndActive(this.ctx) || !isStillDue(latestOverview, latestSettings)
       ) {
         return 'proceed'
       }
       const latestAgent = this.resolvePreferredAgent(latestAuto.autoScheduleSessionId)
-      if (latestAgent !== undefined && isVoiceCallActive(this.ctx, latestAgent.session.id)) {
-        return 'proceed'
-      }
+      if (this.isAnyVoiceActive(latestAuto.autoScheduleSessionId, latestAgent)) return 'proceed'
       const latestModelKey = readSilentModelKey(this.ctx, latestAgent)
       if (
         this.suppressedConfigError !== undefined
@@ -1213,13 +830,17 @@ export class CompanionLifeScheduler {
       const generatingPromise = new Promise<boolean>((resolve) => {
         settleGenerating = resolve
       })
-      generatingPromise.catch(() => {})
+      generatingPromise.catch((error: unknown) => {
+        this.ctx.logger.debug('companion: silent check generatingPromise unexpected error: %s', error)
+      })
       this.activeSlotGenerating.set(slotKey, generatingPromise)
       let generatedOk = false
       try {
-        await this.generation.generateSilently(kind, targetDate, this.lifetime, {
-          ...(latestAgent === undefined ? {} : { preferredAgent: latestAgent }),
+        const { signal: slotSignal } = this.createSilentSignal()
+        await this.generation.generateSilently(kind, targetDate, slotSignal, {
+          ...pickDefined({ preferredAgent: latestAgent }),
           scheduled: true,
+          timeoutMs: this.silentTimeoutMs,
         })
         generatedOk = true
         this.slotFailureCooldowns.delete(slot)
@@ -1362,8 +983,9 @@ export class CompanionLifeScheduler {
               if (typeof petSid === 'string') addCandidate(petSid)
             }
           }
-        } catch {
+        } catch (error) {
           // 忽略可选桌宠队列枚举异常，不阻断主会话睡前巩固。
+          this.ctx.logger.debug('companion: listPendingPetSessionIds in check skipped: %s', error)
         }
       }
       for (const dreamSessionId of candidateIds) {
@@ -1393,6 +1015,7 @@ export class CompanionLifeScheduler {
       return this.disposeTask
     }
     this.disposed = true
+    this.disposeController.abort(new Error('companion: life scheduler disposed'))
     this.suppressedConfigError = undefined
     this.warnedConfigSignatures.clear()
     this.slotFailureCooldowns.clear()
@@ -1409,17 +1032,26 @@ export class CompanionLifeScheduler {
     for (const off of this.listeners.splice(0)) off()
 
     this.disposeTask = (async () => {
-      await Promise.allSettled([
-        this.inFlightCheckPromise,
-        ...this.coalescedTriggers.values(),
-      ])
+      try {
+        await awaitWithTimeout(
+          Promise.allSettled([
+            this.inFlightCheckPromise,
+            ...this.coalescedTriggers.values(),
+          ]),
+          this.disposeTimeoutMs,
+        )
+      } finally {
+        this.inFlightCheck = false
+        this.inFlightCheckPromise = undefined
+      }
       const subfiber = this.injectedSubfiber
       this.injectedSubfiber = undefined
       if (subfiber !== undefined) {
         try {
           await subfiber.dispose()
-        } catch {
+        } catch (error) {
           // Ignore subfiber disposal errors during teardown.
+          this.ctx.logger.debug('companion: schedule subfiber dispose failed: %s', error)
         }
       }
       await this.serialize(async () => {
@@ -1431,7 +1063,8 @@ export class CompanionLifeScheduler {
         const sessionId = normalizeAutoScheduleSettings(this.store.lifeSettings()).autoScheduleSessionId
         try {
           await this.removeAllManaged(schedule, sessionId)
-        } catch {
+        } catch (error) {
+          this.ctx.logger.debug('companion: managed schedule cleanup failed on dispose: %s', error)
           this.tracked.clear()
         }
       })

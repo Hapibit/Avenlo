@@ -1,412 +1,29 @@
-/** Voice call coordination, ephemeral PTT/ASR voice reply turns, and LiveVoice PTT integration for the desktop pet bridge. */
+/** Ephemeral PTT/ASR voice reply turns and LiveVoice PTT integration for the desktop pet bridge. */
 import type { PetDesktopApi, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { zh, type PetKey } from './locales.ts'
+import { zh } from './locales.ts'
 import { randomUUID } from './uuid.ts'
 import {
+  reportOptionalBridgeFailure,
   sanitizeNoticeText,
   type PetBridgeOptions,
   type PetBridgeRemote,
   type PetCallPresentation,
   type PetCopyTranslate,
   type PetVoiceControl,
-  type PetVoiceCoordinator,
-  type PetVoiceCoordinatorOptions,
-  type PetVoiceParticipant,
   type PetVoiceSession,
-  type PetVoiceState,
-  type PetVoiceStopFence,
 } from './desktop-bridge-types.ts'
+import {
+  anyCallActive,
+  belongsToPet,
+  busyMessage,
+  otherCallActive,
+  resolveCallPhaseStatus,
+  voiceOutputLevel,
+} from './desktop-bridge-voice-coordinator.ts'
+import { AsrStreamUnavailableError } from './pet-asr-stream.ts'
 
-function resolveCallPhaseStatus(
-  speaking: boolean,
-  phase: string,
-  translate?: PetCopyTranslate,
-): string {
-  const key: PetKey = speaking
-    ? 'callSpeaking'
-    : phase === 'working'
-      ? 'callWorking'
-      : phase === 'muted'
-        ? 'callMuted'
-        : 'callActive'
-  return translate ? translate(key) : zh[key]
-}
-
-function voiceOutputLevel(state: PetVoiceState): number {
-  const level = state.outputLevel ?? 0
-  return state.phase === 'speaking' && Number.isFinite(level) && level > 0.01 ? Math.min(1, level) : 0
-}
-
-/**
- * Coordinate playback requests sharing the same local voice output.
- * @param options 同一 Client 内的现有会话、语音和桌面入口。
- * @returns 可跨桌宠桥共享且可释放的协调器。
- */
-export function createPetVoiceCoordinator(options: PetVoiceCoordinatorOptions): PetVoiceCoordinator {
-  const { desktop, ownerToken, t, newSession, currentSession, voice, watchActivity, sessionFailedText, onError, onRecovered } = options
-  type PendingNotice = { state: PetCallPresentation; text: string; sessionId: SessionId | string | undefined; muted: boolean | undefined }
-  type Member = { petId: string; generation: number; suspended?: boolean; pending?: PendingNotice; outputLevel?: number }
-  type Call = {
-    readonly external: boolean
-    members: Map<symbol, Member>
-    sessionId: SessionId | string | undefined
-    session: PetVoiceSession | undefined
-    unsubscribe: (() => void) | undefined
-    started: boolean
-    wasActive: boolean
-    presentation: PetCallPresentation
-    text: string
-    publishedSessionId: SessionId | string | undefined
-    outputLevel: number
-    muted: boolean | undefined
-    ownerFence: PetVoiceStopFence | undefined
-  }
-  type StopOutcome = 'stopped' | 'failed' | 'timeout'
-  type StopFence = { retry: () => Promise<void>; state: 'pending' | 'failed'; bounded: Promise<StopOutcome> }
-  let disposed = false
-  const isDisposed = (): boolean => disposed
-  let active: Call | undefined
-  let fence: StopFence | undefined
-  let stopUnconfirmed = false
-  const observers = new Map<symbol, Member>()
-
-  const notice = (member: Member, state: PetCallPresentation, text: string, sessionId?: SessionId | string, muted?: boolean): void => {
-    if (member.suspended) { member.pending = { state, text, sessionId, muted }; return }
-    void desktop.notice({
-      petId: member.petId, generation: member.generation, call: state, text: sanitizeNoticeText(text) || '...',
-      ...(ownerToken === undefined ? {} : { ownerToken }),
-      ...(sessionId === undefined ? {} : { sessionId: String(sessionId) }),
-      ...(muted === undefined ? {} : { muted }),
-    }).catch(onError)
-  }
-  const outputLevel = (member: Member, level: number): void => {
-    if (member.suspended || (member.outputLevel ?? 0) === level) return
-    member.outputLevel = level
-    void desktop.command({
-      kind: 'speaking', generation: member.generation, petId: member.petId, speaking: level > 0, level,
-      ...(ownerToken === undefined ? {} : { ownerToken }),
-    }).catch(onError)
-  }
-  const publish = (call: Call, state: PetCallPresentation, text: string, muted?: boolean): void => {
-    const nextMuted = muted ?? call.muted
-    if (call.presentation === state && call.text === text && call.publishedSessionId === call.sessionId && call.muted === nextMuted) return
-    call.presentation = state
-    call.text = text
-    call.publishedSessionId = call.sessionId
-    call.muted = nextMuted
-    for (const member of call.members.values()) notice(member, state, text, call.sessionId, call.muted)
-  }
-  const stopSession = (action: () => Promise<void>, retry: () => Promise<void>): StopFence => {
-    const entry: StopFence = { retry, state: 'pending', bounded: Promise.resolve('timeout') }
-    fence = entry
-    const completed: Promise<StopOutcome> = Promise.resolve().then(action).then(() => {
-      if (fence === entry) {
-        fence = undefined
-        if (stopUnconfirmed) { stopUnconfirmed = false; onRecovered?.() }
-      }
-      return 'stopped'
-    }, (error: unknown) => {
-      if (fence === entry) { entry.state = 'failed'; stopUnconfirmed = true }
-      onError(error)
-      return 'failed'
-    })
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<StopOutcome>((resolve) => { timer = setTimeout(() => { resolve('timeout') }, 3000) })
-    entry.bounded = Promise.race([completed, timeout]).then((outcome) => {
-      clearTimeout(timer)
-      if (outcome === 'timeout' && fence === entry) {
-        stopUnconfirmed = true
-        onError(new Error('pet: voice stop unconfirmed'))
-      }
-      return outcome
-    })
-    return entry
-  }
-  const retire = async (call: Call, state: PetCallPresentation, text: string, notifyMembers: boolean, stop: boolean): Promise<void> => {
-    if (active !== call) { if (fence !== undefined) await fence.bounded; return }
-    active = undefined
-    const members = [...call.members.values()]
-    call.members.clear()
-    for (const member of members) outputLevel(member, 0)
-    const unsubscribe = call.unsubscribe
-    call.unsubscribe = undefined
-    if (unsubscribe !== undefined) {
-      try { unsubscribe() } catch (error) { onError(error) }
-    }
-    const session = call.session
-    if (!stop || !call.started || session === undefined) {
-      if (notifyMembers) for (const member of members) notice(member, state, text, call.sessionId)
-      return
-    }
-    if (notifyMembers) for (const member of members) notice(member, 'connecting', '正在结束通话…', call.sessionId, call.muted)
-    const ownerFence = call.ownerFence
-    const outcome = await stopSession(
-      () => ownerFence !== undefined ? ownerFence.stop(session) : session.stop(),
-      () => ownerFence !== undefined ? ownerFence.retry() : session.stop(),
-    ).bounded
-    if (notifyMembers) for (const member of members) {
-      notice(member, outcome === 'stopped' ? state : 'failed', outcome === 'stopped' ? text : '通话停止未确认，请稍后重试。', call.sessionId)
-    }
-  }
-  const retirePendingStop = async (call: Call, errorText?: string): Promise<void> => {
-    if (active !== call) { if (fence !== undefined) await fence.bounded; return }
-    const ownerFence = call.ownerFence
-    if (ownerFence === undefined) {
-      await retire(call, errorText ? 'failed' : 'ended', errorText ? `通话失败：${errorText}` : '通话已结束。', true, false)
-      return
-    }
-    active = undefined
-    const members = [...call.members.values()]
-    call.members.clear()
-    for (const member of members) outputLevel(member, 0)
-    const unsubscribe = call.unsubscribe
-    call.unsubscribe = undefined
-    if (unsubscribe !== undefined) {
-      try { unsubscribe() } catch (error) { onError(error) }
-    }
-    for (const member of members) notice(member, 'connecting', '正在结束通话…', call.sessionId, call.muted)
-    const outcome = await stopSession(() => ownerFence.retry(), () => ownerFence.retry()).bounded
-    const state: PetCallPresentation = outcome === 'stopped' ? (errorText ? 'failed' : 'ended') : 'failed'
-    for (const member of members) {
-      if (outcome !== 'stopped') notice(member, state, '通话停止未确认，请稍后重试。', call.sessionId)
-      else notice(member, state, errorText ? `通话失败：${errorText}` : '通话已结束。', call.sessionId)
-    }
-  }
-  const consume = (call: Call, state: PetVoiceState): void => {
-    if (active !== call) return
-    if (state.phase === 'idle') {
-      if (call.started && call.ownerFence !== undefined && call.ownerFence.state !== 'clear') {
-        if (call.ownerFence.state === 'pending') { void retirePendingStop(call, state.error); return }
-        void retire(call, 'failed', '通话停止未确认，请稍后重试。', true, false)
-        return
-      }
-      if (call.started && state.error) void retire(call, 'failed', `通话失败：${state.error}`, true, false)
-      else if (call.wasActive) void retire(call, 'ended', '通话已结束。', true, false)
-      return
-    }
-    if (state.phase === 'error') { void retire(call, 'failed', `通话失败：${state.error ?? '语音服务错误'}`, true, true); return }
-    if (state.phase === 'connecting') {
-      call.wasActive = true
-      call.outputLevel = 0
-      for (const member of call.members.values()) outputLevel(member, 0)
-      publish(call, 'connecting', '正在接通语音…', state.muted)
-      return
-    }
-    call.wasActive = true
-    call.outputLevel = voiceOutputLevel(state)
-    for (const member of call.members.values()) outputLevel(member, call.outputLevel)
-    const speaking = call.outputLevel > 0
-    const label = resolveCallPhaseStatus(speaking, state.phase, t)
-    publish(call, speaking ? 'speaking' : 'connected', label, state.muted)
-  }
-  const syncExternalCall = (): void => {
-    if (isDisposed() || active !== undefined || fence !== undefined || observers.size === 0) return
-    const control = voice?.()
-    const externalId = control?.activeSessionId?.()
-    if (control === undefined || externalId === undefined) return
-    const session = control.sessionOf(externalId)
-    if (session.snapshot.phase === 'idle') return
-    const call: Call = {
-      external: true,
-      members: new Map(observers),
-      sessionId: externalId,
-      session,
-      unsubscribe: undefined,
-      started: true,
-      wasActive: true,
-      presentation: 'connecting',
-      text: '正在接通语音…',
-      publishedSessionId: undefined,
-      outputLevel: 0,
-      muted: undefined,
-      ownerFence: control.stopFence,
-    }
-    active = call
-    const unsubscribe = session.subscribe((state) => { consume(call, state) })
-    if (active !== call || isDisposed()) { unsubscribe(); return }
-    call.unsubscribe = unsubscribe
-    consume(call, session.snapshot)
-  }
-  const stopWatchActivity = (watchActivity ?? (listener => voice?.()?.subscribeActivity?.(listener) ?? (() => {})))(() => {
-    syncExternalCall()
-  })
-  const begin = async (call: Call, control: PetVoiceControl): Promise<void> => {
-    let sessionId: SessionId
-    const existingSession = currentSession?.()
-    if (existingSession !== undefined) {
-      sessionId = existingSession
-    } else {
-      try { sessionId = await newSession() }
-      catch {
-        if (active === call) await retire(call, 'failed', sessionFailedText, true, false)
-        return
-      }
-    }
-    if (active !== call || isDisposed()) return
-    try {
-      const session = control.sessionOf(String(sessionId))
-      call.sessionId = sessionId
-      call.session = session
-      const unsubscribe = session.subscribe((state) => { consume(call, state) })
-      if (active !== call || isDisposed()) { unsubscribe(); return }
-      call.unsubscribe = unsubscribe
-      call.started = true
-      await session.start()
-    } catch (error) {
-      if (active === call) await retire(call, 'failed', `通话失败：${error instanceof Error ? error.message : String(error)}`, true, true)
-    }
-  }
-
-  return {
-    participant(petId): PetVoiceParticipant {
-      const token = Symbol('pet-voice-participant')
-      let sequence = 0
-      let requestedGeneration: number | undefined
-      let member: Member | undefined
-      let liveObserver: Member | undefined
-      return {
-        present(generation) {
-          if (isDisposed()) return
-          const previousGeneration = liveObserver?.generation
-          const wasSuspended = liveObserver?.suspended === true
-          if (liveObserver === undefined) {
-            liveObserver = { petId, generation }
-          } else {
-            if (previousGeneration !== generation) delete liveObserver.outputLevel
-            liveObserver.generation = generation
-            liveObserver.suspended = false
-          }
-          observers.set(token, liveObserver)
-          const call = active
-          if (call === undefined) {
-            syncExternalCall()
-            return
-          }
-          if (!call.external) return
-          const isNewMember = call.members.get(token) !== liveObserver
-          call.members.set(token, liveObserver)
-          if (isNewMember || wasSuspended || previousGeneration !== generation || liveObserver.pending !== undefined) {
-            outputLevel(liveObserver, call.outputLevel)
-            const pending = liveObserver.pending
-            delete liveObserver.pending
-            if (pending !== undefined) notice(liveObserver, pending.state, pending.text, pending.sessionId, pending.muted)
-            else notice(liveObserver, call.presentation, call.text, call.sessionId, call.muted)
-          }
-        },
-        async join(generation) {
-          const ticket = ++sequence
-          requestedGeneration = generation
-          if (isDisposed() || ticket !== sequence) return
-          const previous = fence
-          if (previous !== undefined) {
-            if (previous.state === 'failed') {
-              const outcome = await stopSession(previous.retry, previous.retry).bounded
-              if (isDisposed() || ticket !== sequence) return
-              notice({ petId, generation }, 'failed', outcome === 'stopped' ? '上次通话已停止，请重新发起。' : '上次通话停止未确认，请稍后重试。')
-            } else notice({ petId, generation }, 'failed', '上次通话停止未确认，请稍后重试。')
-            return
-          }
-          if (active === undefined) syncExternalCall()
-          let call = active
-          if (call === undefined) {
-            const control = voice?.()
-            if (control === undefined) { notice({ petId, generation }, 'failed', '语音模块尚未接通。'); return }
-            const ownerFence = control.stopFence
-            if (ownerFence === undefined) { notice({ petId, generation }, 'failed', '语音停止确认不可用。'); return }
-            if (ownerFence.state === 'pending') { notice({ petId, generation }, 'failed', '上次通话停止未确认，请稍后重试。'); return }
-            if (ownerFence.state === 'unknown') {
-              const outcome = await stopSession(() => ownerFence.retry(), () => ownerFence.retry()).bounded
-              if (isDisposed() || ticket !== sequence) return
-              notice({ petId, generation }, 'failed', outcome === 'stopped' ? '上次通话已停止，请重新发起。' : '上次通话停止未确认，请稍后重试。')
-              return
-            }
-            call = {
-              external: false, members: new Map(), sessionId: undefined, session: undefined, unsubscribe: undefined,
-              started: false, wasActive: false, presentation: 'connecting', text: '正在接通语音…', publishedSessionId: undefined,
-              muted: undefined, outputLevel: 0, ownerFence,
-            }
-            active = call
-            member = { petId, generation }
-            call.members.set(token, member)
-            notice(member, call.presentation, call.text)
-            void begin(call, control).catch(onError)
-            return
-          }
-          member = { petId, generation }
-          call.members.set(token, member)
-          outputLevel(member, call.outputLevel)
-          notice(member, call.presentation, call.text, call.sessionId, call.muted)
-        },
-        async control(generation, action) {
-          const call = active, current = call?.members.get(token)
-          if (call === undefined || current?.generation !== generation || current.suspended) {
-            if (action === 'hangup' && requestedGeneration === generation) { sequence++; requestedGeneration = undefined }
-            notice({ petId, generation }, 'ended', '当前没有进行中的通话。')
-            return
-          }
-          if (action === 'hangup') { await retire(call, 'ended', '通话已结束。', true, true); return }
-          if (call.session === undefined) return
-          if (action === 'mute') { call.session.toggleMute(); return }
-          call.session.interrupt()
-        },
-        suspend(generation) {
-          if (requestedGeneration === generation && member?.generation === generation) member.suspended = true
-          if (liveObserver?.generation === generation) liveObserver.suspended = true
-        },
-        resume(generation) {
-          if (liveObserver !== undefined) {
-            if (liveObserver.generation !== generation) delete liveObserver.outputLevel
-            liveObserver.generation = generation
-            liveObserver.suspended = false
-          }
-          if (requestedGeneration === undefined || member === undefined) return
-          requestedGeneration = generation
-          if (member.generation !== generation) delete member.outputLevel
-          member.generation = generation
-          member.suspended = false
-          if (active?.members.get(token) === member) outputLevel(member, active.outputLevel)
-          const pending = member.pending
-          delete member.pending
-          if (pending !== undefined) notice(member, pending.state, pending.text, pending.sessionId, pending.muted)
-          else if (active?.members.get(token) === member) notice(member, active.presentation, active.text, active.sessionId, active.muted)
-        },
-        async leave(generation) {
-          if (generation === undefined || liveObserver?.generation === generation) {
-            observers.delete(token)
-            liveObserver = undefined
-          }
-          const matchesRequested = generation === undefined || requestedGeneration === generation
-          if (matchesRequested) {
-            sequence++
-            requestedGeneration = undefined
-            member = undefined
-          }
-          const call = active
-          if (call === undefined) return
-          if (call.external) {
-            const currentMember = call.members.get(token)
-            if (currentMember === undefined || (generation !== undefined && currentMember.generation !== generation)) return
-            call.members.delete(token)
-            if (call.members.size === 0) await retire(call, 'ended', '通话已结束。', false, false)
-            return
-          }
-          if (!matchesRequested || !call.members.delete(token) || call.members.size > 0) return
-          await retire(call, 'ended', '通话已结束。', false, true)
-        },
-      }
-    },
-    async dispose() {
-      if (disposed) { if (fence !== undefined) await fence.bounded; return }
-      disposed = true
-      stopWatchActivity()
-      observers.clear()
-      const call = active
-      if (call !== undefined) await retire(call, 'ended', '通话已结束。', true, !call.external)
-      else if (fence !== undefined) await fence.bounded
-    },
-  }
-}
+export { createPetVoiceCoordinator } from './desktop-bridge-voice-coordinator.ts'
 
 /** Bridge callbacks required by the single-pet voice call & ephemeral PTT controller. */
 export interface PetBridgeVoiceHost {
@@ -418,6 +35,7 @@ export interface PetBridgeVoiceHost {
   readonly lifetimeSignal: AbortSignal
   readonly voice?: (() => PetVoiceControl | undefined) | undefined
   readonly recordSpeech?: PetBridgeOptions['recordSpeech']
+  readonly recordSpeechStream?: PetBridgeOptions['recordSpeechStream']
   readonly currentSession?: (() => SessionId | undefined) | undefined
   newSession(this: void): Promise<SessionId>
   cancelled(this: void): boolean
@@ -474,12 +92,15 @@ export interface PetBridgeVoiceController {
  */
 export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBridgeVoiceController {
   const {
-    petId, desktop, remote, t, sessionFailedText, lifetimeSignal, voice, recordSpeech,
+    petId, desktop, remote, t, sessionFailedText, lifetimeSignal, voice, recordSpeech, recordSpeechStream,
     currentSession, newSession, cancelled, getCurrentGeneration, stopSpeech,
     markChatReplySeen, presentChatReplyBubble, onError,
   } = host
 
   let pttToggleActive = false
+  const petIntent = { pet: true as const, ...(petId === undefined ? {} : { petId }) }
+  const lostCall = (session: PetVoiceSession): boolean =>
+    session.snapshot.phase !== 'idle' && session.callOwner !== undefined && !belongsToPet(session, petId)
   let pttSessionId: string | undefined
   let pttSessionUnsubscribe: (() => void) | undefined
   let ephemeralStartSeq = 0
@@ -495,11 +116,20 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     notifySessionSwitched(): Promise<void>
     markSessionCancelled(): void
   } | undefined
-  let ephemeralRecorder: {
-    generation: number
-    recorder: { stop(): Promise<string>; cancel(): void }
-    finishing: boolean
-  } | undefined
+  type ActiveEphemeralRecorder =
+    | {
+      readonly kind: 'batch'
+      readonly generation: number
+      readonly recorder: { stop(): Promise<string>; cancel(): void }
+      finishing: boolean
+    }
+    | {
+      readonly kind: 'stream'
+      readonly generation: number
+      readonly recorder: { finish(): Promise<string>; cancel(): void }
+      finishing: boolean
+    }
+  let ephemeralRecorder: ActiveEphemeralRecorder | undefined
   let ephemeralRecorderStarting = false
   let micErrorHoldingBubble = false
 
@@ -530,8 +160,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
   lifetimeSignal.addEventListener('abort', clearEphemeralStartUnwindTimer, { once: true })
 
   const canUseEphemeralVoiceReply = (): boolean =>
-    recordSpeech !== undefined
-    && remote.transcribeSpeech !== undefined
+    (recordSpeechStream !== undefined || (recordSpeech !== undefined && remote.transcribeSpeech !== undefined))
     && (remote.sendInput !== undefined || remote.sendEphemeralChat !== undefined)
   const isPttToggleActive = (): boolean => pttToggleActive
   const clearPttSessionWatch = (): void => {
@@ -594,7 +223,11 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     const activeRec = ephemeralRecorder
     ephemeralRecorder = undefined
     if (activeRec !== undefined) {
-      try { activeRec.recorder.cancel() } catch { /* Ignore hardware release errors on teardown. */ }
+      try {
+        activeRec.recorder.cancel()
+      } catch (error) {
+        reportOptionalBridgeFailure('ephemeral recorder cancel on teardown', error)
+      }
     }
     if (!handledSessionAttempt && options?.clearBubble === true && options.generation !== undefined && !cancelled()) {
       micErrorHoldingBubble = false
@@ -620,7 +253,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     currentCall.unsubscribe()
     let stopError: unknown
     try {
-      await currentCall.session.stop()
+      if (!lostCall(currentCall.session)) await currentCall.session.stop()
     } catch (error) {
       stopError = error
       onError(error)
@@ -646,6 +279,10 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
       await desktop.notice({ generation: event.generation, text: '语音模块尚未接通。', call: 'failed' }).catch(onError)
       return
     }
+    if (otherCallActive(control, petId)) {
+      await desktop.notice({ generation: event.generation, text: busyMessage(t), call: 'failed' }).catch(onError)
+      return
+    }
     if (activeCall !== undefined) await stopCall('ended', '已结束上一通通话。')
     let sessionId: SessionId
     const existingSession = currentSession?.()
@@ -659,6 +296,11 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
       }
     }
     const session = control.sessionOf(String(sessionId))
+    if (cancelled() || getCurrentGeneration() !== event.generation) return
+    if (otherCallActive(control, petId) || (session.snapshot.phase !== 'idle' && !belongsToPet(session, petId))) {
+      await desktop.notice({ generation: event.generation, text: busyMessage(t), call: 'failed' }).catch(onError)
+      return
+    }
     const entry = { generation: event.generation, sessionId, session, unsubscribe: () => {} }
     activeCall = entry
     let sawConnecting = false
@@ -667,6 +309,10 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     let previousLevel = 0
     entry.unsubscribe = session.subscribe((state) => {
       if (cancelled() || activeCall !== entry) return
+      if (lostCall(session)) {
+        void stopCall('ended', '通话已结束。')
+        return
+      }
       if (state.phase === 'idle') {
         if (wasActive) {
           void stopCall('ended', '通话已结束。')
@@ -702,7 +348,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
       void callNotice(speaking ? 'speaking' : 'connected', label, state.muted)
     })
     try {
-      await session.start()
+      await session.start(petIntent)
       if (activeCall === entry && session.snapshot.phase === 'idle') {
         const errText = session.snapshot.error
         await stopCall(errText ? 'failed' : 'ended', errText ? `通话失败：${errText}` : '通话已结束。')
@@ -714,7 +360,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
 
   const callControl = async (event: Extract<PetDesktopEvent, { type: 'call-control' }>): Promise<void> => {
     const currentCall = activeCall
-    if (currentCall === undefined) {
+    if (currentCall === undefined || lostCall(currentCall.session)) {
       await desktop.notice({ generation: event.generation, text: '当前没有进行中的通话。', call: 'ended' }).catch(onError)
       return
     }
@@ -954,7 +600,11 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     voiceTurnAbort = turnAbort
     const onLifetimeAbort = () => { turnAbort.abort() }
     const onStopAbort = () => {
-      try { activeRec.recorder.cancel() } catch { /* Ignore hardware release errors on turn abort. */ }
+      try {
+        activeRec.recorder.cancel()
+      } catch (error) {
+        reportOptionalBridgeFailure('ephemeral recorder cancel on turn abort', error)
+      }
     }
     const turnAborted = (): boolean => cancelled() || turnAbort.signal.aborted
     const turnValid = (): boolean => !turnAborted() && currentSession?.() === expectedSession
@@ -962,18 +612,25 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     turnAbort.signal.addEventListener('abort', onStopAbort, { once: true })
     let voiceTranscriptSent = false
     try {
-      const pcm16Base64 = await activeRec.recorder.stop()
-      turnAbort.signal.removeEventListener('abort', onStopAbort)
-      if (!turnValid()) return false
-      if (!pcm16Base64) {
+      let transcript: string
+      if (activeRec.kind === 'stream') {
+        transcript = (await activeRec.recorder.finish()).trim()
+        turnAbort.signal.removeEventListener('abort', onStopAbort)
+        if (!turnValid()) return false
+      } else {
+        const pcm16Base64 = await activeRec.recorder.stop()
+        turnAbort.signal.removeEventListener('abort', onStopAbort)
+        if (!turnValid()) return false
+        if (!pcm16Base64) {
+          micErrorHoldingBubble = false
+          void desktop.notice({ generation, text: '没听清，再试试？' }).catch(onError)
+          return false
+        }
         micErrorHoldingBubble = false
-        void desktop.notice({ generation, text: '没听清，再试试？' }).catch(onError)
-        return false
+        await desktop.notice({ generation, text: '正在听写…', actionHint: 'think' }).catch(onError)
+        if (!turnValid()) return false
+        transcript = (await remote.transcribeSpeech?.(pcm16Base64, turnAbort.signal))?.trim() ?? ''
       }
-      micErrorHoldingBubble = false
-      await desktop.notice({ generation, text: '正在听写…', actionHint: 'think' }).catch(onError)
-      if (!turnValid()) return false
-      const transcript = (await remote.transcribeSpeech?.(pcm16Base64, turnAbort.signal))?.trim() ?? ''
       if (!turnValid()) return false
       if (!transcript) {
         micErrorHoldingBubble = false
@@ -1032,13 +689,28 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     mode: 'hold' | 'toggle' = 'toggle',
     toggleText?: string,
   ): Promise<boolean> => {
+    const control = voice?.()
+    const rejectBusy = async (): Promise<false> => {
+      clearPttSessionWatch()
+      pttToggleActive = false
+      pttSessionId = undefined
+      if (active && !cancelled()) {
+        micErrorHoldingBubble = true
+        await desktop.notice({ generation, text: busyMessage(t), call: 'failed' }).catch(onError)
+      }
+      return false
+    }
+    const isLiveCallBusy = (): boolean =>
+      (activeCall !== undefined && activeCall.session.snapshot.phase !== 'idle')
+      || (control !== undefined && anyCallActive(control))
+    if (active && isLiveCallBusy()) return rejectBusy()
     if (active) stopSpeech('push-to-talk started')
     const clearReleasedBubble = (): void => {
       if (!active && !micErrorHoldingBubble && !cancelled()) {
         void desktop.notice({ generation, text: '' }).catch(onError)
       }
     }
-    if (canUseEphemeralVoiceReply() && recordSpeech !== undefined) {
+    if (canUseEphemeralVoiceReply() && (recordSpeechStream !== undefined || recordSpeech !== undefined)) {
       if (active) {
         if (ephemeralRecorder !== undefined || ephemeralRecorderStarting) return true
         if (ephemeralStartPromise !== undefined) return false
@@ -1050,34 +722,76 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
         ephemeralStartAbort = startAbort
         ephemeralRecorderStarting = true
         pttToggleActive = true
+        const listeningActions = mode === 'hold'
+          ? [{ id: 'voice-reply-cancel', label: '取消' }]
+          : [
+            { id: 'voice-reply-send', label: '说完了，发送', primary: true },
+            { id: 'voice-reply-cancel', label: '取消' },
+          ]
         const recordOptions = {
           maxDurationMs: 45_000,
           signal: startAbort.signal,
           onAutoStop: () => { void finishEphemeralVoiceReply(generation) },
         }
-        const startTask = recordSpeech(recordOptions)
+        const startTask = (async (): Promise<ActiveEphemeralRecorder> => {
+          if (recordSpeechStream !== undefined) {
+            try {
+              const streamRec = await recordSpeechStream({
+                ...recordOptions,
+                onPartial: (partialText) => {
+                  const cleanPartial = sanitizeNoticeText(partialText)
+                  if (
+                    cleanPartial.length === 0
+                    || startSeq !== ephemeralStartSeq
+                    || cancelled()
+                    || ephemeralRecorder?.kind !== 'stream'
+                    || ephemeralRecorder.finishing
+                  ) return
+                  micErrorHoldingBubble = false
+                  void desktop.notice({
+                    generation,
+                    text: cleanPartial,
+                    priority: 'interactive',
+                    actionHint: 'listen',
+                    actions: listeningActions,
+                  }).catch(onError)
+                },
+              })
+              return { kind: 'stream', generation, recorder: streamRec, finishing: false }
+            } catch (error) {
+              if (!(error instanceof AsrStreamUnavailableError) || startAbort.signal.aborted
+                || recordSpeech === undefined || remote.transcribeSpeech === undefined) {
+                throw error
+              }
+            }
+          }
+          if (recordSpeech === undefined) {
+            throw new Error('语音录音模块尚未就绪，请先启用语音模块~')
+          }
+          const batchRec = await recordSpeech(recordOptions)
+          return { kind: 'batch', generation, recorder: batchRec, finishing: false }
+        })()
         const trackedStart = startTask.then(() => undefined, () => undefined)
         ephemeralStartPromise = trackedStart
         try {
-          const recorder = await startTask
+          const startedRec = await startTask
           if (startSeq === ephemeralStartSeq) ephemeralRecorderStarting = false
+          if (isLiveCallBusy()) {
+            startedRec.recorder.cancel()
+            return await rejectBusy()
+          }
           if (startSeq !== ephemeralStartSeq || startAbort.signal.aborted || cancelled() || !isPttToggleActive()) {
-            recorder.cancel()
+            startedRec.recorder.cancel()
             return false
           }
-          ephemeralRecorder = { generation, recorder, finishing: false }
+          ephemeralRecorder = startedRec
           micErrorHoldingBubble = false
           void desktop.notice({
             generation,
             text: mode === 'hold' ? '正在听你说，松开即发送…' : (sanitizeNoticeText(toggleText ?? '') || '正在听你说…'),
             priority: 'interactive',
             actionHint: 'listen',
-            actions: mode === 'hold'
-              ? [{ id: 'voice-reply-cancel', label: '取消' }]
-              : [
-                { id: 'voice-reply-send', label: '说完了，发送', primary: true },
-                { id: 'voice-reply-cancel', label: '取消' },
-              ],
+            actions: listeningActions,
           }).catch(onError)
           return true
         } catch (error) {
@@ -1119,7 +833,6 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
       }
       return finishEphemeralVoiceReply(generation)
     }
-    const control = voice?.()
     if (control === undefined) {
       clearPttSessionWatch()
       pttToggleActive = false
@@ -1136,8 +849,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     pttToggleActive = active
     let targetSessionId: string | undefined = active
       ? (currentSession?.() ?? control.activeSessionId?.() ?? pttSessionId)
-      : (pttSessionId ?? currentSession?.() ?? control.activeSessionId?.())
-    const hasDirectPtt = typeof control.setPushToTalk === 'function'
+      : pttSessionId
     if (targetSessionId === undefined && active) {
       try {
         targetSessionId = String(await newSession())
@@ -1150,6 +862,13 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
         return false
       }
     }
+    if (!targetSessionId || (active && (!isPttToggleActive() || cancelled()))) {
+      clearReleasedBubble()
+      return false
+    }
+    const liveSession = control.sessionOf(targetSessionId)
+    if (lostCall(liveSession) || (active && (otherCallActive(control, petId)
+      || (liveSession.snapshot.phase !== 'idle' && !belongsToPet(liveSession, petId))))) return rejectBusy()
     if (active) pttSessionId = targetSessionId
     else {
       clearPttSessionWatch()
@@ -1177,67 +896,34 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
       pttSessionUnsubscribe = detach
     }
     try {
-      if (hasDirectPtt) {
-        const started = await control.setPushToTalk?.(active, targetSessionId)
-        if (active) {
-          const liveSession = targetSessionId === undefined ? undefined : control.sessionOf(targetSessionId)
-          if (started === false || (liveSession !== undefined && liveSession.snapshot.phase === 'idle')) {
-            clearPttSessionWatch()
-            pttToggleActive = false
-            pttSessionId = undefined
-            if (!cancelled()) {
-              micErrorHoldingBubble = true
-              await desktop.notice({ generation, text: resolveLivePttIdleError(), call: 'failed' }).catch(onError)
-            }
-            return false
-          }
-          if (isPttToggleActive()) watchLivePttSession(liveSession)
-        } else {
-          clearReleasedBubble()
-        }
-        return true
-      }
-      if (targetSessionId === undefined) {
-        clearReleasedBubble()
-        return false
-      }
-      const liveSession = control.sessionOf(targetSessionId)
-      if (typeof liveSession.setPushToTalk === 'function') {
-        await liveSession.setPushToTalk(active)
-        if (active && liveSession.snapshot.phase === 'idle') {
-          clearPttSessionWatch()
-          pttToggleActive = false
-          pttSessionId = undefined
-          if (!cancelled()) {
-            micErrorHoldingBubble = true
-            await desktop.notice({ generation, text: resolveLivePttIdleError(), call: 'failed' }).catch(onError)
-          }
-          return false
-        }
-        if (active && isPttToggleActive()) watchLivePttSession(liveSession)
-        else clearReleasedBubble()
-        return true
-      }
-      if (active) {
-        if (liveSession.snapshot.phase === 'idle') await liveSession.start()
-        if (liveSession.snapshot.phase === 'idle') {
-          clearPttSessionWatch()
-          pttToggleActive = false
-          pttSessionId = undefined
-          if (!cancelled()) {
-            micErrorHoldingBubble = true
-            await desktop.notice({ generation, text: resolveLivePttIdleError(), call: 'failed' }).catch(onError)
-          }
-          return false
-        }
-        if (liveSession.snapshot.muted === true) liveSession.toggleMute()
-        if (isPttToggleActive()) watchLivePttSession(liveSession)
+      let started: boolean | void = true
+      if (control.setPushToTalk) {
+        started = await control.setPushToTalk(active, targetSessionId, petIntent)
+      } else if (liveSession.setPushToTalk) {
+        await liveSession.setPushToTalk(active, petIntent)
       } else {
-        if (liveSession.snapshot.phase !== 'idle' && liveSession.snapshot.muted !== true) {
+        if (active && liveSession.snapshot.phase === 'idle') await liveSession.start(petIntent)
+        if (lostCall(liveSession)) return await rejectBusy()
+        if (liveSession.snapshot.phase !== 'idle' && (liveSession.snapshot.muted === true) === isPttToggleActive()) {
           liveSession.toggleMute()
         }
-        clearReleasedBubble()
       }
+      if (lostCall(liveSession)) return await rejectBusy()
+      if (!active) {
+        clearReleasedBubble()
+        return started !== false
+      }
+      if (started === false || liveSession.snapshot.phase === 'idle') {
+        clearPttSessionWatch()
+        pttToggleActive = false
+        pttSessionId = undefined
+        if (!cancelled()) {
+          micErrorHoldingBubble = true
+          await desktop.notice({ generation, text: resolveLivePttIdleError(), call: 'failed' }).catch(onError)
+        }
+        return false
+      }
+      if (isPttToggleActive()) watchLivePttSession(liveSession)
       return true
     } catch (error) {
       clearPttSessionWatch()
@@ -1282,7 +968,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
       const call = activeCall
       activeCall = undefined
       call?.unsubscribe()
-      if (call !== undefined) {
+      if (call !== undefined && !lostCall(call.session)) {
         try {
           await call.session.stop()
         } catch (error) {

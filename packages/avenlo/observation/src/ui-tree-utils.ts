@@ -907,10 +907,7 @@ export function sanitizeUiTreeSnapshot(parsed: unknown): UiTreeSnapshot {
     const elementSnapshotId = typeof candidate.snapshotId === 'string' && candidate.snapshotId.trim().length > 0
       ? sanitizeUiText(candidate.snapshotId, 64)
       : undefined
-    const depth = typeof candidate.depth === 'number' && Number.isFinite(candidate.depth) && candidate.depth >= 0
-      ? Math.trunc(candidate.depth)
-      : undefined
-    const inWebContent = candidate.inWebContent === true ? true : undefined
+    const depth = typeof candidate.depth === 'number' && Number.isFinite(candidate.depth) && candidate.depth >= 0 ? Math.trunc(candidate.depth) : undefined
     elements.push({
       id,
       role,
@@ -922,10 +919,11 @@ export function sanitizeUiTreeSnapshot(parsed: unknown): UiTreeSnapshot {
       center: { x: cx, y: cy },
       enabled,
       ...(isPassword ? { isPassword: true } : {}),
+      ...(candidate.isFocused === true || candidate.focused === true ? { isFocused: true } : {}),
       ...(elementToken === undefined ? {} : { elementToken }),
       ...(elementSnapshotId === undefined ? {} : { snapshotId: elementSnapshotId }),
       ...(depth === undefined ? {} : { depth }),
-      ...(inWebContent === true ? { inWebContent: true } : {}),
+      ...(candidate.inWebContent === true ? { inWebContent: true } : {}),
     })
   }
   const omittedReason = sanitizeUiText(parsed.omittedReason, 160)
@@ -944,6 +942,23 @@ export function sanitizeUiTreeSnapshot(parsed: unknown): UiTreeSnapshot {
   }
 }
 
+function parseTrimmedJson(raw: string): { readonly empty: true } | { readonly invalid: true } | { readonly value: unknown } {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return { empty: true }
+  try {
+    return { value: JSON.parse(trimmed) }
+  } catch {
+    return { invalid: true }
+  }
+}
+
+function parseOkJsonRecord(raw: string, allowMissingOk = false): Record<string, unknown> | null {
+  const res = parseTrimmedJson(raw)
+  if (!('value' in res) || !isPlainObject(res.value)) return null
+  if (allowMissingOk ? res.value.ok === false : res.value.ok !== true) return null
+  return res.value
+}
+
 /**
  * Parse, sanitize, and bound raw UI Automation JSON into a safe {@link UiTreeSnapshot}.
  * Enforces `<= MAX_UI_TREE_ELEMENTS` elements, strips Unicode control characters, drops `value` whenever
@@ -952,8 +967,8 @@ export function sanitizeUiTreeSnapshot(parsed: unknown): UiTreeSnapshot {
  * @returns Validated, secret-scrubbed {@link UiTreeSnapshot}.
  */
 export function parsePowerShellUiTreeJson(raw: string): UiTreeSnapshot {
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) {
+  const res = parseTrimmedJson(raw)
+  if (!('value' in res)) {
     return {
       windowTitle: '',
       processName: '',
@@ -963,26 +978,10 @@ export function parsePowerShellUiTreeJson(raw: string): UiTreeSnapshot {
       visitedCount: 0,
       elapsedMs: 0,
       elements: [],
-      omittedReason: 'empty_uia_output',
+      omittedReason: 'empty' in res ? 'empty_uia_output' : 'invalid_uia_json',
     }
   }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return {
-      windowTitle: '',
-      processName: '',
-      pid: 0,
-      coordinateSpace: 'screen',
-      truncated: false,
-      visitedCount: 0,
-      elapsedMs: 0,
-      elements: [],
-      omittedReason: 'invalid_uia_json',
-    }
-  }
-  return sanitizeUiTreeSnapshot(parsed)
+  return sanitizeUiTreeSnapshot(res.value)
 }
 
 /**
@@ -996,16 +995,10 @@ export function parseScreenshotJson(
   stdout: string,
   maxDimension: number = MAX_SCREENSHOT_DIMENSION,
 ): ParsedScreenshotEnvelope {
-  const trimmed = stdout.trim()
-  if (trimmed.length === 0) {
-    return { ok: false, reason: '截图子进程返回空输出' }
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return { ok: false, reason: '截图子进程输出不是合法 JSON' }
-  }
+  const res = parseTrimmedJson(stdout)
+  if ('empty' in res) return { ok: false, reason: '截图子进程返回空输出' }
+  if ('invalid' in res) return { ok: false, reason: '截图子进程输出不是合法 JSON' }
+  const parsed = res.value
   if (!isPlainObject(parsed)) {
     return { ok: false, reason: '截图输出结构无效' }
   }
@@ -1020,7 +1013,7 @@ export function parseScreenshotJson(
   }
   return decodeBase64Screenshot(
     {
-      ...(typeof parsed.ok === 'boolean' ? { ok: parsed.ok } : {}),
+      ok: parsed.ok,
       ...(typeof parsed.error === 'string' ? { error: parsed.error } : {}),
       width: parsed.width,
       height: parsed.height,
@@ -1047,14 +1040,12 @@ export const parsePowerShellScreenshotJson = parseScreenshotJson
  * @returns Validated visible windows with non-empty titles.
  */
 export function parseWindowsJson(stdout: string): ObservedWindow[] {
-  const trimmed = stdout.trim()
-  if (trimmed.length === 0) return []
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch (error: unknown) {
-    throw new ObservationError('BACKEND_FAILED', 'observation: 无法解析本地窗口列表 JSON 输出', { cause: error })
+  const res = parseTrimmedJson(stdout)
+  if ('empty' in res) return []
+  if ('invalid' in res) {
+    throw new ObservationError('BACKEND_FAILED', 'observation: 无法解析本地窗口列表 JSON 输出')
   }
+  const parsed = res.value
   const rows = Array.isArray(parsed) ? parsed : isPlainObject(parsed) ? [parsed] : []
   const windows: ObservedWindow[] = []
   for (const row of rows) {
@@ -1069,11 +1060,7 @@ export function parseWindowsJson(stdout: string): ObservedWindow[] {
       && typeof title === 'string'
       && title.trim().length > 0
     ) {
-      windows.push({
-        id,
-        processName: processName.trim(),
-        title: title.trim(),
-      })
+      windows.push({ id, processName: processName.trim(), title: title.trim() })
     }
   }
   return windows
@@ -1088,36 +1075,18 @@ export const parsePowerShellWindowsJson = parseWindowsJson
  * @returns Validated sample or `null` when malformed.
  */
 export function parseSenseJson(stdout: string): RawForegroundSenseSample | null {
-  const trimmed = stdout.trim()
-  if (trimmed.length === 0) return null
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return null
-  }
-  if (!isPlainObject(parsed) || parsed.ok !== true) return null
-  const pid = typeof parsed.pid === 'number' && Number.isFinite(parsed.pid) && parsed.pid >= 0
-    ? Math.trunc(parsed.pid)
-    : 0
-  const processName = typeof parsed.processName === 'string' ? sanitizeUiText(parsed.processName, 80) : ''
-  const title = typeof parsed.title === 'string' ? sanitizeUiText(parsed.title, 160) : ''
-  const idleMs = typeof parsed.idleMs === 'number' && Number.isFinite(parsed.idleMs) && parsed.idleMs >= 0
-    ? Math.trunc(parsed.idleMs)
-    : 0
-  const displayAffinity = typeof parsed.displayAffinity === 'number' && Number.isFinite(parsed.displayAffinity)
-    ? Math.trunc(parsed.displayAffinity)
-    : 0
-  const notificationState = typeof parsed.notificationState === 'number' && Number.isFinite(parsed.notificationState)
-    ? Math.trunc(parsed.notificationState)
-    : 5
+  const parsed = parseOkJsonRecord(stdout)
+  if (parsed === null) return null
+  const intOr = (val: unknown, fallback: number, minZero = false): number => (
+    typeof val === 'number' && Number.isFinite(val) && (!minZero || val >= 0) ? Math.trunc(val) : fallback
+  )
   return {
-    pid,
-    processName,
-    title,
-    idleMs,
-    displayAffinity,
-    notificationState,
+    pid: intOr(parsed.pid, 0, true),
+    processName: typeof parsed.processName === 'string' ? sanitizeUiText(parsed.processName, 80) : '',
+    title: typeof parsed.title === 'string' ? sanitizeUiText(parsed.title, 160) : '',
+    idleMs: intOr(parsed.idleMs, 0, true),
+    displayAffinity: intOr(parsed.displayAffinity, 0),
+    notificationState: intOr(parsed.notificationState, 5),
   }
 }
 
@@ -1134,41 +1103,23 @@ export function parseWatchThumbJson(
   stdout: string,
   fallbackTarget = 'screen',
 ): RawWatchThumbnailSample | null {
-  const trimmed = stdout.trim()
-  if (trimmed.length === 0) return null
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return null
-  }
-  if (!isPlainObject(parsed) || parsed.ok !== true || typeof parsed.lumaBase64 !== 'string') {
-    return null
-  }
+  const parsed = parseOkJsonRecord(stdout)
+  if (parsed === null || typeof parsed.lumaBase64 !== 'string') return null
   const lumaBytes = new Uint8Array(Buffer.from(parsed.lumaBase64.replace(/\s+/gu, ''), 'base64'))
   if (lumaBytes.byteLength !== 64 * 36) return null
   if (typeof parsed.pngBase64 === 'string' && parsed.pngBase64.trim().length > 0) {
     const pngBytes = new Uint8Array(Buffer.from(parsed.pngBase64.replace(/\s+/gu, ''), 'base64'))
     if (pngBytes.byteLength > 0 && pngBytes.byteLength <= MAX_SCREENSHOT_PNG_BYTES && detectImageMediaType(pngBytes) !== undefined) {
-      const width = typeof parsed.width === 'number' && Number.isInteger(parsed.width) && parsed.width > 0
-        ? parsed.width
-        : 1280
-      const height = typeof parsed.height === 'number' && Number.isInteger(parsed.height) && parsed.height > 0
-        ? parsed.height
-        : 720
       return {
         target: fallbackTarget,
         luma64x36: lumaBytes,
         pngBytes,
-        width,
-        height,
+        width: typeof parsed.width === 'number' && Number.isInteger(parsed.width) && parsed.width > 0 ? parsed.width : 1280,
+        height: typeof parsed.height === 'number' && Number.isInteger(parsed.height) && parsed.height > 0 ? parsed.height : 720,
       }
     }
   }
-  return {
-    target: fallbackTarget,
-    luma64x36: lumaBytes,
-  }
+  return { target: fallbackTarget, luma64x36: lumaBytes }
 }
 
 /** Compatibility alias for {@link parseWatchThumbJson}. */
@@ -1181,28 +1132,17 @@ export const parsePowerShellWatchThumbJson = parseWatchThumbJson
  * @returns Sanitized {@link FocusedElementProbe}, or `null` when unavailable or invalid.
  */
 export function parseFocusProbeJson(raw: string): FocusedElementProbe | null {
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) return null
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return null
-  }
-  if (!isPlainObject(parsed) || parsed.ok === false) return null
-  const activeWindow = typeof parsed.activeWindow === 'string'
-    ? sanitizeUiText(scrubUiSecretValue(parsed.activeWindow), 160)
-    : ''
-  const focusedElement = typeof parsed.focusedElement === 'string'
-    ? sanitizeUiText(scrubUiSecretValue(parsed.focusedElement), 160)
-    : ''
-  if (activeWindow.length === 0 && focusedElement.length === 0) {
-    return null
-  }
-  return {
-    ...(activeWindow.length === 0 ? {} : { activeWindow }),
-    ...(focusedElement.length === 0 ? {} : { focusedElement }),
-  }
+  const parsed = parseOkJsonRecord(raw, true)
+  if (parsed === null) return null
+  const activeWindow = typeof parsed.activeWindow === 'string' ? sanitizeUiText(scrubUiSecretValue(parsed.activeWindow), 160) : ''
+  const focusedElement = typeof parsed.focusedElement === 'string' ? sanitizeUiText(scrubUiSecretValue(parsed.focusedElement), 160) : ''
+  const isPassword = parsed.isPassword === true
+  if (activeWindow.length === 0 && focusedElement.length === 0 && !isPassword) return null
+  const probe: { activeWindow?: string; focusedElement?: string; isPassword?: boolean } = {}
+  if (activeWindow.length > 0) probe.activeWindow = activeWindow
+  if (focusedElement.length > 0) probe.focusedElement = focusedElement
+  if (isPassword) probe.isPassword = true
+  return probe
 }
 
 /** Compatibility alias for {@link parseFocusProbeJson}. */
@@ -1322,4 +1262,35 @@ export function buildFilteredUiTree(
     truncated: metadata.truncated || capped,
     elements,
   }
+}
+
+const EXPECTED_OBS_FS_OR_PROC_CODES = new Set([
+  'ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EBUSY', 'ESRCH', 'ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND',
+  'ERR_STREAM_DESTROYED', 'EPIPE', 'ERR_IPC_CHANNEL_CLOSED',
+])
+
+/**
+ * Report unexpected errors during observation fallback paths on stderr (never stdout)
+ * while allowing expected OS, JSON parse, abort, or capability-probe rejections cleanly.
+ */
+export function reportObservationUnexpectedFallback(
+  scope: string,
+  error: unknown,
+  allowed?: 'fs' | 'json' | 'process' | 'child-stream' | 'module' | 'policy',
+): void {
+  if (error instanceof DOMException && error.name === 'AbortError') return
+  if (error instanceof Error && error.name === 'AbortError') return
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : undefined
+  if (
+    (allowed === 'fs' || allowed === 'process' || allowed === 'child-stream' || allowed === 'module')
+    && code !== undefined
+    && EXPECTED_OBS_FS_OR_PROC_CODES.has(code)
+  ) {
+    return
+  }
+  if (allowed === 'json' && error instanceof SyntaxError) return
+  if (allowed === 'policy' && error instanceof Error && !(error instanceof TypeError) && !(error instanceof ReferenceError)) return
+  console.warn(`[avenlo-observation] ${scope}:`, error)
 }

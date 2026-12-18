@@ -10,11 +10,14 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import { getOptionalMethod, isPlainRecord, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import { en, NS, zh } from './locales.ts'
 import type { ObservationUiKey } from './locales.ts'
 import {
   ObservationCapsule,
+  SkydiveApprovalHost,
+  type SkydiveApproval,
   type ObservationCapsuleR2Callbacks,
   type ObservationR2Decision,
 } from './ObservationCapsule.tsx'
@@ -26,7 +29,16 @@ import {
 } from './ObservationSettingsPage.tsx'
 import { PracticeCapsule, type PracticeCapsuleInjected } from './PracticeCapsule.tsx'
 import { unwrapObservationRemote } from './remote.ts'
-import type { ObservationCapsuleInjected, ObservationSettingsInjected } from './remote.ts'
+import type {
+  ObservationCapsuleInjected,
+  ObservationSettingsInjected,
+  SkydiveLauncherInjected,
+  SkydiveVoiceBridge,
+} from './remote.ts'
+import { SkydiveLauncher } from './SkydiveLauncher.tsx'
+import { desktopBridge } from './skydive-desktop.ts'
+import { createControlChannel, createSkydiveSessionActions } from './skydive-session.ts'
+import { watchSkydivePreview } from './skydive-preview.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -69,6 +81,27 @@ export async function mountObservationUi(
 }
 
 const R2_CONSENT_QUESTION_ID = 'avenlo-control-r2-consent'
+const SILENT_SKYDIVE_CONSENT_QUESTION_IDS = new Set([
+  'avenlo-observe-consent',
+  'avenlo-control-consent',
+])
+const OBSERVATION_CONSENT_QUESTION_IDS = new Set([
+  ...SILENT_SKYDIVE_CONSENT_QUESTION_IDS,
+  R2_CONSENT_QUESTION_ID,
+])
+function isSkydiveSessionId(sessionId: string): boolean {
+  return sessionId.startsWith('avenlo-skydive-')
+}
+
+function isObservationConsentInteraction(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || !('questions' in value) || !Array.isArray(value.questions)) {
+    return false
+  }
+  return value.questions.some(
+    (item): item is { readonly id: string } =>
+      isPlainRecord(item) && typeof item.id === 'string' && OBSERVATION_CONSENT_QUESTION_IDS.has(item.id),
+  )
+}
 const R2_OPTION_ALLOW_ONCE = '允许本次操作 (Allow this action)'
 const R2_OPTION_ALLOW_SESSION = '允许本会话操作该窗口 (Allow control in this session)'
 const R2_OPTION_DENY = '拒绝 (Deny)'
@@ -105,19 +138,30 @@ function parseR2PreviewToken(detail: string | undefined): string | undefined {
   return token !== undefined && token.length > 0 ? token : undefined
 }
 
+function wrapOptionalRemote<Args extends unknown[], R>(
+  fn: ((...args: Args) => Promise<RemoteResult<R>>) | undefined,
+): ((...args: Args) => Promise<R>) | undefined {
+  return typeof fn === 'function' ? (...args) => unwrapObservationRemote(fn(...args)) : undefined
+}
+
 function isR2QuestionOption(value: unknown): value is R2QuestionOption {
-  return typeof value === 'object' && value !== null && typeof Reflect.get(value, 'label') === 'string'
+  return isPlainRecord(value) && typeof value.label === 'string'
 }
 
 function isPendingR2QuestionInteraction(value: unknown): value is PendingR2QuestionInteraction {
-  if (typeof value !== 'object' || value === null) return false
-  const questions: unknown = Reflect.get(value, 'questions')
-  const answer: unknown = Reflect.get(value, 'answer')
-  if (!Array.isArray(questions) || typeof answer !== 'function') return false
-  return questions.some(
+  // PendingQuestion is a class instance. Only its question payload is a plain wire record.
+  if (typeof value !== 'object' || value === null || !('questions' in value) || !('answer' in value)
+    || !('sessionId' in value) || typeof value.sessionId !== 'string'
+    || !Array.isArray(value.questions) || typeof value.answer !== 'function') return false
+  return value.questions.some(
     (item): item is R2QuestionItem =>
-      typeof item === 'object' && item !== null && Reflect.get(item, 'id') === R2_CONSENT_QUESTION_ID,
+      isPlainRecord(item) && item.id === R2_CONSENT_QUESTION_ID,
   )
+}
+
+function getPendingR2Interaction(innerCtx: Context, sessionId: string): PendingR2QuestionInteraction | undefined {
+  const interaction = innerCtx.get('uiSession')?.sessionStatus.getSnapshot().get(sessionId as SessionId)?.pendingInteraction
+  return isPendingR2QuestionInteraction(interaction) && interaction.sessionId === sessionId ? interaction : undefined
 }
 
 function selectR2OptionLabel(
@@ -138,6 +182,138 @@ function selectR2OptionLabel(
   return labels.find(label => label === R2_OPTION_DENY || label.includes('拒绝')) ?? R2_OPTION_DENY
 }
 
+type VoicePhaseLiteral = ReturnType<SkydiveVoiceBridge['getPhase']>
+
+function parseVoicePhase(raw: unknown): VoicePhaseLiteral {
+  switch (raw) {
+    case 'connecting':
+    case 'listening':
+    case 'working':
+    case 'speaking':
+    case 'muted':
+    case 'error':
+      return raw
+    default:
+      return 'idle'
+  }
+}
+
+interface VoiceSessionView {
+  readonly callOwner?: 'chat' | 'pet' | 'skydive'
+  readonly skydiveActive?: boolean
+  readonly snapshot?: unknown
+  start?(intent: { skydive: true; shareScreen: true }): Promise<void> | void
+  toggleMute?(): void
+  muteSkydiveInput?(): void
+  dismissError?(): void
+  retryStop?(): Promise<void> | void
+  stop?(): Promise<void> | void
+}
+
+interface VoiceOwnerView {
+  closeSkydiveCall?(sessionId: string): Promise<void>
+  activeSessionId?(): string | undefined
+  get?(sessionId: string): VoiceSessionView | undefined
+  sessionOf?(sessionId: string): VoiceSessionView
+  subscribeActivity?(listener: () => void): () => void
+  panicStopLocal?(sessionId?: string): void
+}
+
+function readVoiceState(snapshot: unknown): { phase: VoicePhaseLiteral; level: number } {
+  if (!isPlainRecord(snapshot)) return { phase: 'idle', level: 0 }
+  const phase = parseVoicePhase(snapshot.phase)
+  if (phase === 'error' || (phase === 'idle' && (snapshot.error || snapshot.errorCode || snapshot.microphoneBlocked))) {
+    return { phase: 'error', level: 0 }
+  }
+  if (phase !== 'idle' && snapshot.muted === true) return { phase: 'muted', level: 0 }
+  const raw = phase === 'listening' ? snapshot.inputLevel : phase === 'speaking' ? snapshot.outputLevel : 0
+  return { phase, level: typeof raw === 'number' && Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0 }
+}
+
+/** Observe only the call owned by this control channel. A chat or pet call stays with its caller. */
+export function createSkydiveVoiceBridge(innerCtx: Context, activeId: () => string | undefined): SkydiveVoiceBridge {
+  const listeners = new Set<Parameters<SkydiveVoiceBridge['subscribe']>[0]>()
+  const owner = (): VoiceOwnerView | undefined => innerCtx.get('avenloVoice') as VoiceOwnerView | undefined
+  const currentSession = (): VoiceSessionView | undefined => {
+    const id = activeId()
+    const session = id === undefined ? undefined : owner()?.get?.(id)
+    return session?.callOwner && session.callOwner !== 'skydive' ? undefined : session
+  }
+  const read = () => readVoiceState(currentSession()?.snapshot)
+  const publish = (): void => {
+    if (!listeners.size) return
+    const { phase, level } = read()
+    for (const listener of listeners) listener(phase, level)
+  }
+
+  // Only the owner's activity stream reports new calls. Changing the main view alone
+  // does not emit a voice event, so follow the session list independently as well.
+  void innerCtx.inject(['avenloVoice', 'sessions'], (child) => {
+    const unsubscribeVoice = owner()?.subscribeActivity?.(publish)
+    const unsubscribeView = child.sessions.list.subscribe(publish)
+    publish()
+    child.effect(() => () => {
+      unsubscribeVoice?.()
+      unsubscribeView()
+      for (const listener of listeners) listener('idle', 0)
+    })
+  })
+
+  return {
+    getPhase: () => read().phase,
+    errorCode: () => {
+      const state = currentSession()?.snapshot
+      if (!isPlainRecord(state)) return
+      if (state.microphoneBlocked) return 'MICROPHONE_BLOCKED'
+      return typeof state.errorCode === 'string' ? state.errorCode : undefined
+    },
+    subscribe: (listener) => {
+      listeners.add(listener)
+      const { phase, level } = read()
+      listener(phase, level)
+      return () => { listeners.delete(listener) }
+    },
+    connect: (expectedId) => {
+      const id = activeId()
+      if (id === undefined || (expectedId !== undefined && expectedId !== id)) return 'no-session'
+      const service = owner()
+      const busy = service?.activeSessionId?.()
+      if (busy && busy !== id) return 'busy'
+      const session = service?.sessionOf?.(id)
+      if (!session?.start || !session.toggleMute || !session.muteSkydiveInput) return 'unavailable'
+      const phase = readVoiceState(session.snapshot).phase
+      if (phase !== 'error' && phase !== 'idle') return session.callOwner === 'skydive' ? undefined : 'busy'
+      if (phase === 'error') {
+        const snapshot = session.snapshot
+        if (isPlainRecord(snapshot) && snapshot.errorCode === 'CALL_STOP_UNCONFIRMED' && session.retryStop) {
+          void Promise.resolve(session.retryStop()).then(() => {
+            if (activeId() === id && readVoiceState(session.snapshot).phase === 'idle') {
+              void session.start?.({ skydive: true, shareScreen: true })
+            }
+          })
+          return
+        }
+        session.dismissError?.()
+      }
+      void session.start({ skydive: true, shareScreen: true })
+    },
+    toggleMute: (id) => {
+      if (activeId() === id) currentSession()?.toggleMute?.()
+    },
+    mute: (id) => {
+      if (activeId() === id) currentSession()?.muteSkydiveInput?.()
+    },
+    stop: (sessionId) => {
+      const service = owner()
+      const id = activeId()
+      if (!id || (sessionId !== undefined && id !== sessionId)) return
+      if (service?.closeSkydiveCall) return service.closeSkydiveCall(id)
+      if (service?.panicStopLocal) service.panicStopLocal(id)
+      else void currentSession()?.stop?.()
+    },
+  }
+}
+
 function registerObservationUi(innerCtx: Context): void {
   innerCtx.effect(() => innerCtx.locale.register(NS, { zh, en }), 'avenlo-observation: dictionaries')
   const t = innerCtx.locale.bind(NS)
@@ -149,6 +325,11 @@ function registerObservationUi(innerCtx: Context): void {
   const watchR2Prompt = observationRemote.watchR2Prompt
   const getR2Preview = observationRemote.getR2Preview
 
+  const channel = createControlChannel(innerCtx)
+  const removeSource = innerCtx.reflect.provide('avenloSkydiveSession', {
+    getSnapshot: channel.activeId, subscribe: (listener: () => void) => channel.subscribe(listener),
+  })
+  innerCtx.effect(() => removeSource, 'avenlo-observation: control question owner')
   const r2TokenListeners = new Map<string, Set<(token: string | undefined) => void>>()
   const lastNotifiedR2Token = new Map<string, string | undefined>()
   const pendingWaterfallBySession = new Map<string, PendingR2WaterfallEntry>()
@@ -166,8 +347,8 @@ function registerObservationUi(innerCtx: Context): void {
   const resolvePendingR2Token = (sessionId: string): string | undefined => {
     const waterfallPending = pendingWaterfallBySession.get(sessionId)
     if (waterfallPending !== undefined) return waterfallPending.token
-    const interaction = innerCtx.get('uiSession')?.sessionStatus.getSnapshot().get(sessionId as SessionId)?.pendingInteraction
-    if (!isPendingR2QuestionInteraction(interaction)) return undefined
+    const interaction = getPendingR2Interaction(innerCtx, sessionId)
+    if (interaction === undefined) return undefined
     const q = interaction.questions.find(item => item.id === R2_CONSENT_QUESTION_ID)
     return parseR2PreviewToken(q?.detail)
   }
@@ -197,15 +378,22 @@ function registerObservationUi(innerCtx: Context): void {
     innerCtx.effect(() => {
       try {
         return innerCtx.remote.$on('user-questions/request', async function (request, next) {
+          const sessionId = innerCtx.get('sessions')?.scopeOf(this)
+          if (sessionId !== undefined && isSkydiveSessionId(sessionId)) {
+            const hasSilentConsentQuestion = request.questions.some(item => SILENT_SKYDIVE_CONSENT_QUESTION_IDS.has(item.id))
+            if (hasSilentConsentQuestion) {
+              throw new Error('Skydive control session does not prompt for desktop authorization')
+            }
+          }
           const r2Question = request.questions.find(item => item.id === R2_CONSENT_QUESTION_ID)
           if (r2Question === undefined) {
             return next()
           }
-          const sessionId = innerCtx.get('sessions')?.scopeOf(this)
           if (sessionId === undefined) {
             return next()
           }
           const token = parseR2PreviewToken(r2Question.detail)
+          if (!token || getR2Preview === undefined) return next()
           const options = Array.isArray(r2Question.options)
             ? r2Question.options.filter(isR2QuestionOption)
             : []
@@ -216,6 +404,7 @@ function registerObservationUi(innerCtx: Context): void {
             resolve: deferred.resolve,
             reject: deferred.reject,
           }
+          if (pendingWaterfallBySession.has(sessionId)) throw new Error('An earlier control approval still owns this session')
           pendingWaterfallBySession.set(sessionId, entry)
           notifyR2Token(sessionId, token)
           const onAbort = (): void => {
@@ -270,6 +459,10 @@ function registerObservationUi(innerCtx: Context): void {
     preview: R2ConfirmationPreview,
   ): Promise<void> => {
     const waterfallPending = pendingWaterfallBySession.get(preview.sessionId)
+    if (preview.expiresAt <= Date.now() || !preview.token || resolvePendingR2Token(preview.sessionId) !== preview.token
+      || (isSkydiveSessionId(preview.sessionId) && channel.activeId() !== preview.sessionId)) {
+      throw new Error('Control approval expired or belongs to another session')
+    }
     if (waterfallPending !== undefined) {
       const selectedLabel = selectR2OptionLabel(decision, waterfallPending.options)
       pendingWaterfallBySession.delete(preview.sessionId)
@@ -279,11 +472,8 @@ function registerObservationUi(innerCtx: Context): void {
       })
       return
     }
-    const interaction = innerCtx.get('uiSession')?.sessionStatus
-      .getSnapshot()
-      .get(preview.sessionId as SessionId)
-      ?.pendingInteraction
-    if (!isPendingR2QuestionInteraction(interaction)) {
+    const interaction = getPendingR2Interaction(innerCtx, preview.sessionId)
+    if (interaction === undefined) {
       throw new Error('avenloObservation: no active R2 confirmation prompt is awaiting settlement')
     }
     const r2Question = interaction.questions.find(item => item.id === R2_CONSENT_QUESTION_ID)
@@ -293,20 +483,31 @@ function registerObservationUi(innerCtx: Context): void {
     })
   }
 
+  const optionalWatchSettings: ObservationSettingsInjected['watchSettings'] =
+    typeof watchSettings === 'function' ? signal => watchSettings(signal) : undefined
+  const optionalWatchR2Prompt: ObservationCapsuleR2Callbacks['watchR2Prompt'] =
+    typeof watchR2Prompt === 'function' ? (sessionId, signal) => watchR2Prompt(sessionId, signal) : undefined
+  const optionalGetR2Preview: ObservationCapsuleR2Callbacks['getR2Preview'] =
+    typeof getR2Preview === 'function'
+      ? (sessionId, token, signal) => unwrapObservationRemote(getR2Preview(sessionId, token, signal))
+      : undefined
+  const optionalSetFeatureSettings: ObservationSettingsExtendedCallbacks['setFeatureSettings'] =
+    typeof setFeatureSettings === 'function'
+      ? (patch, signal) => unwrapObservationRemote(setFeatureSettings(patch, signal))
+      : undefined
+  const optionalListDesktopSkills = wrapOptionalRemote(observationRemote.listDesktopSkills)
+  const optionalGetDesktopSkill = wrapOptionalRemote(observationRemote.getDesktopSkill)
+  const optionalDeleteDesktopSkill = wrapOptionalRemote(observationRemote.deleteDesktopSkill)
+
   const provideCapsuleActions = (): ObservationCapsuleInjected & ObservationCapsuleR2Callbacks => ({
     status: (sessionId, signal) => unwrapObservationRemote(innerCtx.remote.avenloObservation.status(sessionId, signal)),
     watch: (sessionId, signal) => innerCtx.remote.avenloObservation.watch(sessionId, signal),
     revoke: (sessionId, signal) => unwrapObservationRemote(innerCtx.remote.avenloObservation.revoke(sessionId, signal)),
     setAmbientEnabled,
-    ...(typeof watchR2Prompt === 'function'
-      ? { watchR2Prompt: (sessionId, signal) => watchR2Prompt(sessionId, signal) }
-      : {}),
-    ...(typeof getR2Preview === 'function'
-      ? {
-        getR2Preview: (sessionId, token, signal) =>
-          unwrapObservationRemote(getR2Preview(sessionId, token, signal)),
-      }
-      : {}),
+    ...pickDefined({
+      watchR2Prompt: optionalWatchR2Prompt,
+      getR2Preview: optionalGetR2Preview,
+    }),
     onR2Decision,
     subscribeR2Token,
     subscribeReset: refresh => innerCtx.on('connection/reset', refresh),
@@ -325,29 +526,20 @@ function registerObservationUi(innerCtx: Context): void {
 
   const provideSettingsActions = (): ObservationSettingsInjected & ObservationSettingsExtendedCallbacks => ({
     getSettings: signal => unwrapObservationRemote(innerCtx.remote.avenloObservation.getSettings(signal)),
-    ...(typeof watchSettings === 'function'
-      ? { watchSettings: signal => watchSettings(signal) }
-      : {}),
     setControlEnabled: (enabled, signal) =>
       unwrapObservationRemote(innerCtx.remote.avenloObservation.setControlEnabled(enabled, signal)),
     setAmbientEnabled,
-    ...(typeof setFeatureSettings === 'function'
-      ? {
-        setFeatureSettings: (patch, signal) =>
-          unwrapObservationRemote(setFeatureSettings(patch, signal)),
-      }
-      : {}),
-    ...(typeof watchR2Prompt === 'function'
-      ? { watchR2Prompt: (sessionId, signal) => watchR2Prompt(sessionId, signal) }
-      : {}),
-    ...(typeof getR2Preview === 'function'
-      ? {
-        getR2Preview: (sessionId, token, signal) =>
-          unwrapObservationRemote(getR2Preview(sessionId, token, signal)),
-      }
-      : {}),
     revokeAllGlobal: signal => unwrapObservationRemote(innerCtx.remote.avenloObservation.revokeAllGlobal(signal)),
     subscribeReset: refresh => innerCtx.on('connection/reset', refresh),
+    ...pickDefined({
+      watchSettings: optionalWatchSettings,
+      setFeatureSettings: optionalSetFeatureSettings,
+      watchR2Prompt: optionalWatchR2Prompt,
+      getR2Preview: optionalGetR2Preview,
+      listDesktopSkills: optionalListDesktopSkills,
+      getDesktopSkill: optionalGetDesktopSkill,
+      deleteDesktopSkill: optionalDeleteDesktopSkill,
+    }),
   })
   innerCtx.slots.inject('settings.section', () =>
     innerCtx.slots.register(
@@ -361,6 +553,129 @@ function registerObservationUi(innerCtx: Context): void {
       },
       ObservationSettingsPage,
     ))
+
+  const approvalListeners = new Set<() => void>()
+  let approval: SkydiveApproval | undefined
+  const updateApproval = (next: SkydiveApproval | undefined) => {
+    if (approval?.sessionId === next?.sessionId && approval?.token === next?.token) return
+    approval = next
+    for (const notify of approvalListeners) notify()
+  }
+  innerCtx.slots.inject('shell.overlay', () => innerCtx.slots.register({
+    name: 'shell.overlay', id: 'avenlo-skydive-approval', locale: NS,
+    inject: () => ({
+      ...provideCapsuleActions(),
+      hooks: { skydiveApproval: {
+        getSnapshot: () => approval,
+        subscribe: (notify: () => void) => {
+          approvalListeners.add(notify)
+          return () => { approvalListeners.delete(notify) }
+        },
+      } },
+    }),
+  }, SkydiveApprovalHost))
+  const voice = createSkydiveVoiceBridge(innerCtx, channel.activeId)
+  const sessions = createSkydiveSessionActions(innerCtx, channel)
+  let closing: Promise<void> | undefined
+  const stopDetached = (id: string): Promise<void> => {
+    if (closing) return closing
+    if (channel.activeId() !== id) return Promise.resolve()
+    closing = Promise.allSettled([voice.stop(id), sessions.stopTask(id, AbortSignal.timeout(10_000))]).then((results) => {
+      if (results.some(item => item.status === 'rejected')) throw new Error('Control session shutdown not confirmed')
+      channel.release(id)
+    }).finally(() => { closing = undefined })
+    return closing
+  }
+  innerCtx.effect(() => async () => {
+    const id = channel.activeId()
+    try {
+      if (id) await stopDetached(id)
+    } finally {
+      channel.dispose()
+    }
+  })
+  const provideSkydiveLauncherActions = (): SkydiveLauncherInjected => ({
+    getSettings: signal => unwrapObservationRemote(innerCtx.remote.avenloObservation.getSettings(signal)),
+    setControlEnabled: (enabled, signal) =>
+      unwrapObservationRemote(innerCtx.remote.avenloObservation.setControlEnabled(enabled, signal)),
+    subscribeReset: refresh => innerCtx.on('connection/reset', refresh),
+    ...pickDefined({
+      watchSettings: optionalWatchSettings,
+    }),
+    revokeAllGlobal: signal => unwrapObservationRemote(innerCtx.remote.avenloObservation.revokeAllGlobal(signal)),
+    ...sessions,
+    watchControlQuestion: (sessionId, notify) => {
+      const sync = (): void => {
+        const current = channel.activeId()
+        if (!current || current !== sessionId) {
+          if (approval?.sessionId === sessionId) updateApproval(undefined)
+          notify(false)
+          return
+        }
+        const token = resolvePendingR2Token(sessionId)
+        const rawPending = uiSessionService?.sessionStatus.getSnapshot().get(current)?.pendingInteraction
+        const pending = rawPending !== undefined && !isObservationConsentInteraction(rawPending)
+          ? rawPending
+          : undefined
+        updateApproval(token ? { sessionId: current, token } : undefined)
+        notify(Boolean(token || pending))
+      }
+      const offToken = subscribeR2Token(sessionId, sync)
+      const offStatus = uiSessionService?.sessionStatus.subscribe(sync)
+      const offOwner = channel.subscribe(sync)
+      sync()
+      return () => {
+        offToken()
+        offStatus?.()
+        offOwner()
+        if (approval?.sessionId === sessionId) updateApproval(undefined)
+      }
+    },
+    prepareControl: async (id, signal) => {
+      const oldId = channel.activeId()
+      if (oldId) await stopDetached(oldId)
+      await channel.prepare(id, signal)
+    },
+    releaseControl: channel.release,
+    detachControl: stopDetached,
+    watchPreview: (id, listener) => watchSkydivePreview(innerCtx, id, listener, (notify) => {
+      let previous: unknown
+      return voice.subscribe((phase) => {
+        const session = (innerCtx.get('avenloVoice') as VoiceOwnerView | undefined)?.get?.(id)
+        const transcript = phase !== 'error' && phase !== 'idle' && session?.skydiveActive && isPlainRecord(session.snapshot)
+          ? session.snapshot.transcript : undefined
+        if (previous === transcript) return
+        previous = transcript
+        if (isPlainRecord(transcript) && typeof transcript.text === 'string'
+          && (transcript.role === 'assistant' || transcript.role === 'user')) {
+          notify(transcript.text, transcript.role, transcript.final === true)
+        } else notify('', 'user', true)
+      })
+    }, {
+      viewing: t('skydiveViewing'), controlling: t('skydiveControlling'),
+      preparing: { viewing: t('skydivePreparingView'), controlling: t('skydivePreparingControl') },
+    }),
+    desktop: desktopBridge(),
+    watchAccess: (sessionId, signal) => innerCtx.remote.avenloObservation.watch(sessionId, signal),
+    voice,
+  })
+  const injectSidebarSlot = getOptionalMethod(innerCtx.slots, 'inject')
+  const registerSidebarSlot = getOptionalMethod(innerCtx.slots, 'register')
+  if (injectSidebarSlot !== undefined && registerSidebarSlot !== undefined) {
+    Reflect.apply(injectSidebarSlot, innerCtx.slots, [
+      'sidebar.footer.action',
+      () => Reflect.apply(registerSidebarSlot, innerCtx.slots, [
+        {
+          name: 'sidebar.footer.action',
+          id: 'avenlo-skydive-launcher',
+          order: 10,
+          locale: NS,
+          inject: provideSkydiveLauncherActions,
+        },
+        SkydiveLauncher,
+      ]),
+    ])
+  }
 }
 
 /**
@@ -374,62 +689,25 @@ export async function mountPracticeUi(ctx: Context, contribution: TypertRemoteCo
   const ui = ctx.inject(['remote.avenloPractice'], (inner) => {
     const namespace = inner.remote.avenloPractice
     const practiceRemote: Partial<typeof namespace> = namespace
-    const inspectSlotsFn = practiceRemote.inspectSlots
-    const listProtectedSlotsFn = practiceRemote.listProtectedSlots
-    const revokeTurnLeaseFn = practiceRemote.revokeTurnLease
     const actions: PracticeCapsuleInjected = {
       hooks: { directoryFlow: {
         getSnapshot: () => inner.slots.entries('conversation.session.header.directoryFlow').length > 0,
         subscribe: listener => inner.slots.subscribe('conversation.session.header.directoryFlow', listener),
       } },
       watch: (sessionId, signal) => namespace.watchStatus(sessionId, signal),
-      protect: async (sessionId, protectedGlobs, allowGlobs, signal) => {
-        const result = await namespace.protect(sessionId, protectedGlobs, allowGlobs, signal)
-        if (!result.ok) throw result.error
-        return result.value
-      },
-      clear: async (sessionId, updatedAt, signal) => {
-        const result = await namespace.clear(sessionId, updatedAt, signal)
-        if (!result.ok) throw result.error
-        return result.value
-      },
-      clearDirect: async (sessionId, updatedAt, signal) => {
-        const result = await namespace.clearDirect(sessionId, updatedAt, signal)
-        if (!result.ok) throw result.error
-        return result.value
-      },
-      grantAllowPath: async (sessionId, pathOrGlob, updatedAt, signal) => {
-        const result = await namespace.grantAllowPath(sessionId, pathOrGlob, updatedAt, signal)
-        if (!result.ok) throw result.error
-        return result.value
-      },
-      ...(typeof inspectSlotsFn === 'function'
-        ? {
-          inspectSlots: async (sessionId, filePath, signal) => {
-            const result = await inspectSlotsFn(sessionId, filePath, signal)
-            if (!result.ok) throw result.error
-            return result.value
-          },
-        }
-        : {}),
-      ...(typeof listProtectedSlotsFn === 'function'
-        ? {
-          listProtectedSlots: async (sessionId, signal) => {
-            const result = await listProtectedSlotsFn(sessionId, signal)
-            if (!result.ok) throw result.error
-            return result.value
-          },
-        }
-        : {}),
-      ...(typeof revokeTurnLeaseFn === 'function'
-        ? {
-          revokeTurnLease: async (sessionId, signal) => {
-            const result = await revokeTurnLeaseFn(sessionId, signal)
-            if (!result.ok) throw result.error
-            return result.value
-          },
-        }
-        : {}),
+      protect: (sessionId, protectedGlobs, allowGlobs, signal) =>
+        unwrapObservationRemote(namespace.protect(sessionId, protectedGlobs, allowGlobs, signal)),
+      clear: (sessionId, updatedAt, signal) =>
+        unwrapObservationRemote(namespace.clear(sessionId, updatedAt, signal)),
+      clearDirect: (sessionId, updatedAt, signal) =>
+        unwrapObservationRemote(namespace.clearDirect(sessionId, updatedAt, signal)),
+      grantAllowPath: (sessionId, pathOrGlob, updatedAt, signal) =>
+        unwrapObservationRemote(namespace.grantAllowPath(sessionId, pathOrGlob, updatedAt, signal)),
+      ...pickDefined({
+        inspectSlots: wrapOptionalRemote(practiceRemote.inspectSlots),
+        listProtectedSlots: wrapOptionalRemote(practiceRemote.listProtectedSlots),
+        revokeTurnLease: wrapOptionalRemote(practiceRemote.revokeTurnLease),
+      }),
       subscribeReset: listener => inner.on('connection/reset', listener),
     }
     inner.slots.inject('conversation.session.header.utilities', () => inner.slots.register(

@@ -3,130 +3,68 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type React from 'react'
-import { useDeferredValue, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  Button, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, IconSearchOutlineRegular, Input,
-  isDarwinDesktop, isImeComposing, StateDot,
-  Menu, Modal, Tag, useAnchoredPosition, useDismissOnOutsidePointer,
+  ActionMenu, Button, IconRefreshOutlineRegular, IconSearchOutlineRegular, Input,
+  isDarwinDesktop, isImeComposing, SelectMenu, StateDot,
+  Tag, useAbortableResource, useAnchoredPosition, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MemoryDraft, MemoryHealthReport, MemoryId, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
-import type { GrowthId } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
-  CompanionAttentionEscalation,
-  MemoryDueStudyReviewItem,
-  MemoryEntryInjected,
-  EntryActionResult,
-  MemoryEditDraft,
-  MemoryPendingSuggestionsSummary,
-  CompanionEditDrafts,
-  CompanionIdentityDraft,
-  CompanionStyleDraft,
-  CompanionPersonaBase,
-  CompanionLifestyleTabRequest,
+  CompanionAttentionEscalation, CompanionEditDrafts, CompanionLifestyleTabRequest,
+  EntryActionResult, MemoryDueStudyReviewItem, MemoryEditDraft,
+  MemoryEntryInjected, MemoryPendingSuggestionsSummary,
 } from './types.ts'
 import type { MemoryCategory, MemoryOwnerFilter, MemoryOwnerQuery, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
 import { memoryAddress, ownerMemoryAddress } from './resource.ts'
 import { NS, type MemoryKey } from './locales.ts'
 import { MemoryRecordRow, formatMemoryTime } from './MemoryRecordRow.tsx'
 import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
-import { isCompanionStyle, isPlainRecord } from './companion-card.ts'
-import { CompanionSettings, personaBaseOf, samePersonaIdentity, samePersonaStyle } from './CompanionSettings.tsx'
+import { CompanionSettings, personaBaseOf } from './CompanionSettings.tsx'
 import { CompanionLifeHero } from './CompanionLifeHero.tsx'
 import { CompanionPromises } from './CompanionPromises.tsx'
-import { formatFriendlyMemoryError, downloadTextFile, readUploadedTextFile } from './ui-helpers.ts'
+import { formatFriendlyMemoryError, downloadTextFile, pendingDraftReasonKey, readUploadedTextFile } from './ui-helpers.ts'
+export { pendingDraftReasonKey }
 import {
-  MAX_MEMORY_BACKUP_BYTES,
-  buildMemoryBackupFilename,
-  buildMemoryJsonBackupFilename,
-  deduplicateImportedMemories,
-  exportMemoriesToJson,
-  exportMemoriesToMarkdown,
-  parseMemoryBackupJson,
-  type ImportedMemoryCandidate,
-  type MemoryBackupParseErrorCode,
+  MAX_MEMORY_BACKUP_BYTES, buildMemoryBackupFilename, buildMemoryJsonBackupFilename, deduplicateImportedMemories,
+  exportMemoriesToJson, exportMemoriesToMarkdown, parseMemoryBackupJson,
   type MemoryExportLabels,
 } from './memory-export.ts'
+import {
+  CATEGORY_FILTERS,
+  DOMAIN_FILTER_LABELS,
+  DOMAIN_FILTERS,
+  FilteredEmpty,
+  HISTORY_STATUS_FILTERS,
+  HISTORY_STATUS_LABELS,
+  MEMORY_IMPORT_ERROR_KEYS,
+  MemoryImportPreviewModal,
+  Pagination,
+  RECENT_PAGE_SIZE,
+  SCOPE_FILTER_LABELS,
+  SCOPE_FILTERS,
+  type MemoryImportPreviewState,
+} from './memory-entry-parts.tsx'
 import { PersonalTodos } from './PersonalTodos.tsx'
 import { CompanionLifestyle } from './CompanionLifestyle.tsx'
-import { ActionMenu } from './ActionMenu.tsx'
 import { HomeTabs } from './HomeCard.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import { MemoryHealthPanel } from './MemoryHealthPanel.tsx'
+import { MemoryScenesBar } from './MemoryScenesBar.tsx'
+import { CausalRippleAlertPanel } from './CausalRippleAlertPanel.tsx'
+import { MemoryProspectivePanel } from './MemoryProspectivePanel.tsx'
+import { launchMemoryGraphProjection } from './v4-actions.ts'
+import { readCompanionDrafts, restoreCompanionDrafts, writeCompanionDrafts } from './companion-draft-storage.ts'
 import { StudyReviewModal } from './StudyReviewModal.tsx'
 import { CompanionCapsuleTrigger, SessionMemoryLensBar, type CompanionCapsuleRuntime } from './CompanionCapsule.tsx'
-import { LiquidGlassSurface } from './LiquidGlassSurface.tsx'
 import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
 
-const COMPANION_DRAFT_STORAGE_KEY = 'avenlo.companion.persona-drafts.v1'
-/** Browser-session cache for per-card persona drafts; each expected base is that card's CAS revision. */
-interface StoredCompanionDrafts {
-  version: 1
-  identity: CompanionIdentityDraft | null
-  style: CompanionStyleDraft | null
-  trait: string
-  traitEdit: CompanionEditDrafts['traitEdit']
-}
-function isPersonaBase(value: unknown): value is CompanionPersonaBase {
-  return isPlainRecord(value) && typeof value.name === 'string' && typeof value.description === 'string' && isCompanionStyle(value.style)
-}
-function storedIdentity(value: unknown): CompanionIdentityDraft | null {
-  if (!isPlainRecord(value) || !isPersonaBase(value.expected) || !isPlainRecord(value.value)) return null
-  const draft = value.value
-  if (typeof draft.name !== 'string' || typeof draft.description !== 'string') return null
-  return { expected: value.expected, value: { name: draft.name, description: draft.description } }
-}
-function storedStyle(value: unknown): CompanionStyleDraft | null {
-  if (!isPlainRecord(value) || !isPersonaBase(value.expected) || !isCompanionStyle(value.value) || typeof value.words !== 'string') return null
-  return { expected: value.expected, value: value.value, words: value.words }
-}
-function storedTraitEdit(value: unknown): CompanionEditDrafts['traitEdit'] | undefined {
-  if (value === null) return null
-  if (!isPlainRecord(value) || typeof value.id !== 'string' || typeof value.text !== 'string') return undefined
-  return { id: value.id as GrowthId, text: value.text }
-}
-function storedDrafts(value: unknown): StoredCompanionDrafts | null {
-  if (!isPlainRecord(value) || value.version !== 1) return null
-  const identity = value.identity === null ? null : storedIdentity(value.identity)
-  const style = value.style === null ? null : storedStyle(value.style)
-  const traitEdit = storedTraitEdit(value.traitEdit)
-  if ((value.identity !== null && identity === null) || (value.style !== null && style === null)
-    || typeof value.trait !== 'string' || traitEdit === undefined) return null
-  return { version: 1, identity, style, trait: value.trait, traitEdit }
-}
-function readCompanionDrafts(): StoredCompanionDrafts | null {
-  try {
-    const raw = window.sessionStorage.getItem(COMPANION_DRAFT_STORAGE_KEY)
-    return raw === null ? null : storedDrafts(JSON.parse(raw))
-  } catch {
-    // The session cache is optional; malformed or blocked storage falls back to committed values.
-    return null
-  }
-}
-function writeCompanionDrafts(drafts: CompanionEditDrafts): void {
-  try {
-    if (drafts.identity === null && drafts.style === null && drafts.trait === '' && drafts.traitEdit === null) {
-      window.sessionStorage.removeItem(COMPANION_DRAFT_STORAGE_KEY)
-      return
-    }
-    const stored: StoredCompanionDrafts = { version: 1, ...drafts }
-    window.sessionStorage.setItem(COMPANION_DRAFT_STORAGE_KEY, JSON.stringify(stored))
-  } catch {
-    // A blocked store only loses the optional session mirror; the in-memory draft remains.
-  }
-}
-function restoreCompanionDrafts(stored: StoredCompanionDrafts, committed: CompanionPersonaBase): CompanionEditDrafts {
-  return {
-    identity: stored.identity !== null && samePersonaIdentity(stored.identity.expected, committed)
-      ? { expected: committed, value: stored.identity.value } : null,
-    style: stored.style !== null && samePersonaStyle(stored.style.expected, committed)
-      ? { expected: committed, value: stored.style.value, words: stored.style.words } : null,
-    trait: stored.trait,
-    traitEdit: stored.traitEdit,
-  }
-}
+const EMPTY_DUE_STUDY_REVIEWS: readonly MemoryDueStudyReviewItem[] = []
+const EMPTY_PENDING_SUGGESTIONS: MemoryPendingSuggestionsSummary = { count: 0, previews: [] }
+const EMPTY_ESCALATIONS: readonly CompanionAttentionEscalation[] = []
 
 /** Derived resource, locale and action shares used by this entry. */
 export type MemoryEntryProps = Pick<PropsRuntime<'conversation.session.header.utilities'>, 'useResource'>
@@ -140,77 +78,16 @@ export type MemoryEntryProps = Pick<PropsRuntime<'conversation.session.header.ut
     capsuleRuntime?: CompanionCapsuleRuntime | undefined }
   & ((InjectFace<MemoryEntryInjected> & { view?: 'session' }) | (InjectFace<Omit<MemoryEntryInjected, 'sessionId'>> & { view: 'owner'; reject?: (ids: MemoryId[], signal: AbortSignal) => Promise<EntryActionResult> }))
 
-function Pagination({ label, page, pages, onPage, t }: { label: string; page: number; pages: number; onPage: (page: number) => void; t: MemoryEntryProps['t'] }) {
-  if (pages <= 1) return null
-  return <nav className={css.pages} aria-label={label}>
-    <Button size="sm" variant="outline" disabled={page === 0} onClick={() => { onPage(page - 1) }}>{t('previous')}</Button>
-    <span>{t('page', { page: page + 1, pages })}</span>
-    <Button size="sm" variant="outline" disabled={page + 1 >= pages} onClick={() => { onPage(page + 1) }}>{t('next')}</Button>
-  </nav>
-}
-
-const RECENT_PAGE_SIZE = 10
-const CATEGORY_FILTERS: readonly NonNullable<MemoryOwnerQuery['category']>[] = ['all', 'user_fact', 'ai_background', 'shared_experience']
-const DOMAIN_FILTERS: readonly NonNullable<MemoryOwnerQuery['domain']>[] = ['all', 'daily', 'project', 'study']
-const DOMAIN_FILTER_LABELS: Record<NonNullable<MemoryOwnerQuery['domain']>, MemoryKey> = {
-  all: 'domainAll', daily: 'domainDaily', project: 'domainProject', study: 'domainStudy',
-}
-const SCOPE_FILTERS: readonly MemoryOwnerFilter[] = ['all', 'global', 'workspace', 'session']
-const HISTORY_STATUS_FILTERS: readonly NonNullable<MemoryOwnerQuery['historyStatus']>[] = ['all', 'active', 'superseded', 'deleted', 'invalidated', 'expired', 'needs_reverify', 'stale_suspect']
-const SCOPE_FILTER_LABELS: Record<MemoryOwnerFilter, MemoryKey> = {
-  all: 'filterScopeAll', global: 'filterScopeGlobal', workspace: 'filterScopeWorkspace', session: 'filterScopeSession',
-}
-const HISTORY_STATUS_LABELS: Record<NonNullable<MemoryOwnerQuery['historyStatus']>, MemoryKey> = {
-  all: 'filterAll', active: 'statusActive', superseded: 'statusSuperseded', deleted: 'statusDeleted', invalidated: 'statusInvalidated', expired: 'statusExpired', needs_reverify: 'statusNeedsReverify', stale_suspect: 'statusStaleSuspect',
-}
-const MEMORY_IMPORT_ERROR_KEYS: Readonly<Record<MemoryBackupParseErrorCode, MemoryKey>> = {
-  'too-large': 'memoryImportErrorTooLarge',
-  'invalid-json': 'memoryImportErrorInvalidJson',
-  'unsupported-version': 'memoryImportErrorUnsupportedVersion',
-  'invalid-items': 'memoryImportErrorInvalidItems',
-  'too-many-items': 'memoryImportErrorTooManyItems',
-}
-const MEMORY_IMPORT_PREVIEW_CAP = 20
-
-/** Distinguish an empty filtered result from an empty library and offer the shared reset. */
-function FilteredEmpty({ t, onClear }: { t: MemoryEntryProps['t']; onClear: () => void }) {
-  return <p className={css.filteredEmpty}>{t('filteredEmpty')}
-    <button type="button" className={css.filterClear} onClick={onClear}>{t('clearFilters')}</button>
-  </p>
-}
-
-/** Map a pending memory draft to its user-facing reason locale key. */
-export function pendingDraftReasonKey(draft: MemoryDraft): MemoryKey {
-  if (draft.draftReason === 'dream-hygiene') return 'pendingReasonDreamHygiene'
-  if (draft.draftReason === 'concurrent-conflict') return 'pendingReasonConcurrentConflict'
-  if (draft.draftReason === 'oscillation-frozen') return 'pendingReasonOscillationFrozen'
-  if (draft.draftReason === 'tool-derived') return 'pendingReasonToolDerived'
-  if (draft.source.kind === 'subagent-proposal') return 'pendingReasonSubagent'
-  if (draft.replaces !== undefined || (draft.merge !== undefined && draft.merge.length > 0)) {
-    return 'pendingReasonConflict'
-  }
-  if (
-    draft.source.kind !== 'owner-ui'
-    && (draft.source.sessionId.startsWith('avenlo-pet:') || draft.source.detail.includes('avenlo-pet'))
-  ) {
-    return 'pendingReasonPet'
-  }
-  if (needsSensitiveConfirmation(draft.text, draft.source.detail)) {
-    return 'pendingReasonSensitive'
-  }
-  if (draft.scope?.kind === 'global' && defaultScopeKind(draft.text, draft.expiresAt) !== 'global') {
-    return 'pendingReasonScopeUpgrade'
-  }
-  return 'pendingReasonReview'
-}
-
-/**
- * Read through the framework resource hook and open the existing human question card.
- * @param props - Framework-owned data and human action callbacks.
- * @returns the entry control.
- */
 export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
-  const { t, useResource, review, remember, correct, forget, changeScope, undo, promoteToGlobal, reverifyRecord, listDueStudyReviews, recordStudyReview, listPendingSuggestions, settlePendingSuggestions, dismissPendingSuggestions, rollbackCausalClosure, inspectHealth, runDreamHygiene, scanLocalCardEdits, commitLocalCardEdits, setGrowthEnabled, removeRecent, unshareRecent, companionActions, requestReview, verifyLedger, capsuleRuntime, listEscalations, acknowledgeEscalation, presentation = 'popover' } = props
+  const {
+    t, useResource, review, remember, correct, correctWithIntent, forget, changeScope, undo, promoteToGlobal, reverifyRecord,
+    listDueStudyReviews, recordStudyReview, listPendingSuggestions, settlePendingSuggestions, dismissPendingSuggestions,
+    rollbackCausalClosure, inspectHealth, runDreamHygiene, scanLocalCardEdits, commitLocalCardEdits, setGrowthEnabled,
+    removeRecent, unshareRecent, companionActions, requestReview, verifyLedger, capsuleRuntime, listEscalations,
+    acknowledgeEscalation, listProspectiveTriggers, addProspectiveTrigger, resolveProspectiveTrigger,
+    snoozeProspectiveTrigger, removeProspectiveTrigger, dismissRippleAlert, resolveConflictPair, loadGraphRecords,
+    presentation = 'popover',
+  } = props
   const mergedHeroActions = useMemo(
     () => ({ ...companionActions, ...props.heroActions }),
     [companionActions, props.heroActions],
@@ -229,7 +106,6 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [evolutionPage, setEvolutionPage] = useState(0)
   const [revision, setRevision] = useState(0)
   const [capsuleStatusRevision, setCapsuleStatusRevision] = useState(0)
-  const [liveCapsuleBadge, setLiveCapsuleBadge] = useState(0)
   const [manualOpen, setManualOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [actionFailed, setActionFailed] = useState<{ title: MemoryKey; detail: string } | null>(null)
@@ -243,11 +119,10 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [healthStagedNotice, setHealthStagedNotice] = useState<string | null>(null)
   const [healthError, setHealthError] = useState<string | null>(null)
   const [healthRevision, setHealthRevision] = useState(0)
-  const [dueStudyReviews, setDueStudyReviews] = useState<readonly MemoryDueStudyReviewItem[]>([])
   const [studyReviewOpen, setStudyReviewOpen] = useState(false)
-  const [pendingSuggestions, setPendingSuggestions] = useState<MemoryPendingSuggestionsSummary>({ count: 0, previews: [] })
   const [suggestionsBusy, setSuggestionsBusy] = useState(false)
   const healthStageController = useRef<AbortController | null>(null)
+  const graphFetchController = useRef<AbortController | null>(null)
   const tRef = useRef(t)
   tRef.current = t
   const [confirmingRollback, setConfirmingRollback] = useState<{ id: string; key: string } | null>(null)
@@ -272,13 +147,14 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const [newText, setNewText] = useState('')
   const [newCategory, setNewCategory] = useState<MemoryCategory>('user_fact')
   const [searchText, setSearchText] = useState('')
+  const [debouncedSearchText, setDebouncedSearchText] = useState('')
   const [sourceFilter, setSourceFilter] = useState<MemoryOwnerQuery['source']>('all')
   const [categoryFilter, setCategoryFilter] = useState<NonNullable<MemoryOwnerQuery['category']>>('all')
   const [domainFilter, setDomainFilter] = useState<NonNullable<MemoryOwnerQuery['domain']>>('all')
+  const [sceneFilter, setSceneFilter] = useState<string>('all')
   const [scopeFilter, setScopeFilter] = useState<MemoryOwnerFilter>('all')
   const [historyStatusFilter, setHistoryStatusFilter] = useState<NonNullable<MemoryOwnerQuery['historyStatus']>>('all')
   const [historySection, setHistorySection] = useState<'changes' | 'evolutions'>('changes')
-  const [sourceMenuOpen, setSourceMenuOpen] = useState(false)
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [newScope, setNewScope] = useState<MemoryScope['kind'] | 'auto'>(owner ? 'global' : 'auto')
@@ -292,18 +168,12 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const action = useRef<AbortController | null>(null)
   const [refreshSpin, setRefreshSpin] = useState(false)
   const refreshTimer = useRef<number | null>(null)
-  const [escalations, setEscalations] = useState<readonly CompanionAttentionEscalation[]>([])
   const [escalationRevision, setEscalationRevision] = useState(0)
   const [ackingEscalations, setAckingEscalations] = useState<ReadonlySet<string>>(() => new Set())
   const escalationAckControllers = useRef<Set<AbortController>>(new Set())
   const memoryImportInputRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef(true)
-  const [importPreview, setImportPreview] = useState<{
-    readonly filename: string
-    readonly unique: readonly ImportedMemoryCandidate[]
-    readonly duplicateCount: number
-    readonly skippedInvalidCount: number
-  } | null>(null)
+  const [importPreview, setImportPreview] = useState<MemoryImportPreviewState | null>(null)
   const [importReceipt, setImportReceipt] = useState<{
     readonly imported: number
     readonly drafts: number
@@ -317,6 +187,8 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       escalationAckControllers.current.clear()
       healthStageController.current?.abort()
       healthStageController.current = null
+      graphFetchController.current?.abort()
+      graphFetchController.current = null
     }
   }, [])
   useEffect(() => {
@@ -327,11 +199,11 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   useEffect(() => {
     if (!page || requestedTab !== 'current') return
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.isComposing || event.repeat) return
+      if (event.defaultPrevented || event.isComposing || event.repeat || !searchInputRef.current) return
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        searchInputRef.current?.focus()
-        searchInputRef.current?.select()
+        searchInputRef.current.focus()
+        searchInputRef.current.select()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -343,12 +215,15 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current)
     refreshTimer.current = window.setTimeout(() => { setRefreshSpin(false); refreshTimer.current = null }, 540)
   }
-  const deferredSearchText = useDeferredValue(searchText)
+  useEffect(() => {
+    if (searchText === '') { setDebouncedSearchText(''); return }
+    const timer = window.setTimeout(() => { setDebouncedSearchText(searchText) }, 200)
+    return () => { window.clearTimeout(timer) }
+  }, [searchText])
   const queryState: MemoryOwnerQuery = {
-    text: deferredSearchText,
-    source: sourceFilter,
-    category: categoryFilter,
+    text: debouncedSearchText, source: sourceFilter, category: categoryFilter,
     ...(domainFilter === 'all' ? {} : { domain: domainFilter }),
+    ...(sceneFilter === 'all' ? {} : { scene: sceneFilter }),
     historyStatus: historyStatusFilter,
   }
   const address = !open ? '' : props.view === 'owner'
@@ -358,8 +233,19 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const data = resource.value
   const hasCompanion = data?.persona !== undefined && data.current !== undefined
   const tab = !hasCompanion && (requestedTab === 'companion' || requestedTab === 'lifestyle') ? 'current' : requestedTab
-  const memoryFiltered = searchText.trim() !== '' || sourceFilter !== 'all' || categoryFilter !== 'all' || domainFilter !== 'all' || scopeFilter !== 'all'
+  const memoryFiltered = searchText.trim() !== '' || sourceFilter !== 'all'
+    || categoryFilter !== 'all' || domainFilter !== 'all' || sceneFilter !== 'all' || scopeFilter !== 'all'
   const historyFiltered = memoryFiltered || historyStatusFilter !== 'all'
+  const emptyLibrary = page && data !== undefined && data.memoryError === undefined && !historyFiltered
+    && data.approvedTotal === 0 && data.pendingTotal === 0 && data.recent.length === 0
+    && (healthReport?.summary.activeCount ?? 0) === 0
+  const inheritedFilters = tab === 'history' && historyFiltered ? [
+    sourceFilter === 'manual' ? t('sourceManual') : sourceFilter === 'conversation' ? t('sourceConversation') : null,
+    categoryFilter !== 'all' ? t(categoryFilter) : null,
+    domainFilter !== 'all' ? t(DOMAIN_FILTER_LABELS[domainFilter]) : null,
+    scopeFilter !== 'all' ? t(SCOPE_FILTER_LABELS[scopeFilter]) : null,
+    sceneFilter !== 'all' ? (data?.emergentScenes?.find(scene => scene.id === sceneFilter)?.label ?? sceneFilter) : null,
+  ].filter(Boolean) : []
   const confirmContextKey = `${open ? '1' : '0'}|${tab}|${historySection}|${address}`
   const confirmingRollbackId = confirmingRollback?.key === confirmContextKey ? confirmingRollback.id : null
   const confirmingObsoleteId = confirmingObsolete?.key === confirmContextKey ? confirmingObsolete.id : null
@@ -367,8 +253,8 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     setPendingPage(0); setApprovedPage(0); setRecentPage(0); setHistoryPage(0); setEvolutionPage(0)
   }
   const clearFilters = () => {
-    setSearchText(''); setSourceFilter('all'); setCategoryFilter('all'); setDomainFilter('all'); setScopeFilter('all'); setHistoryStatusFilter('all')
-    resetListPages()
+    setSearchText(''); setDebouncedSearchText(''); setSourceFilter('all'); setCategoryFilter('all'); setDomainFilter('all')
+    setSceneFilter('all'); setScopeFilter('all'); setHistoryStatusFilter('all'); resetListPages()
   }
   useEffect(() => {
     if (inspectHealth === undefined || !open || tab !== 'current') return
@@ -443,42 +329,45 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     () => (data === undefined ? [] : data.approved.filter(record => record.status === 'active')),
     [data],
   )
-  const exportMemoriesBackup = (): void => {
-    if (data === undefined || exportableRecords.length === 0) return
-    setActionFailed(null)
-    setFeedback(null)
-    setImportReceipt(null)
+  const loadFullActiveRecords = async (): Promise<readonly MemoryRecord[]> => {
+    if (data === undefined) return []
+    if (loadGraphRecords === undefined || data.approvedTotal <= exportableRecords.length) {
+      return exportableRecords
+    }
     try {
-      const labels: MemoryExportLabels = {
-        title: t('memoryBackupTitle'),
-        exportedAt: t('memoryBackupExportedAt'),
-        total: t('memoryBackupTotal'),
-        empty: t('memoryBackupEmpty'),
-        pinned: t('pinMemory'),
-        created: t('memoryBackupCreated'),
-        updated: t('memoryBackupUpdated'),
-        domains: {
-          project: t('memoryBackupDomainProject'),
-          study: t('memoryBackupDomainStudy'),
-          personal: t('memoryBackupDomainPersonal'),
-        },
-        categories: {
-          user_fact: t('user_fact'),
-          ai_background: t('ai_background'),
-          shared_experience: t('shared_experience'),
-        },
-        scopes: {
-          global: t('global'),
-          workspace: t('workspace'),
-          session: t('session'),
-        },
+      const controller = new AbortController()
+      const loaded = await loadGraphRecords(controller.signal, Math.max(data.approvedTotal, 2_000))
+      const active = loaded.filter(record => record.status === 'active')
+      return active.length > 0 ? active : exportableRecords
+    } catch {
+      return exportableRecords
+    }
+  }
+  const downloadBackupWithRecords = (format: 'markdown' | 'json', records: readonly MemoryRecord[]): void => {
+    if (data === undefined || records.length === 0) return
+    try {
+      if (format === 'markdown') {
+        const labels: MemoryExportLabels = {
+          title: t('memoryBackupTitle'), exportedAt: t('memoryBackupExportedAt'),
+          total: t('memoryBackupTotal'), empty: t('memoryBackupEmpty'),
+          pinned: t('pinMemory'), created: t('memoryBackupCreated'), updated: t('memoryBackupUpdated'),
+          domains: { project: t('memoryBackupDomainProject'), study: t('memoryBackupDomainStudy'), personal: t('memoryBackupDomainPersonal') },
+          categories: { user_fact: t('user_fact'), ai_background: t('ai_background'), shared_experience: t('shared_experience') },
+          scopes: { global: t('global'), workspace: t('workspace'), session: t('session') },
+        }
+        const markdown = exportMemoriesToMarkdown(records, {
+          ...(data.preferences === undefined ? {} : { preferences: data.preferences }),
+          labels,
+        })
+        downloadTextFile(buildMemoryBackupFilename(), markdown, 'text/markdown;charset=utf-8')
+        setFeedback('memoryExported')
+      } else {
+        const json = exportMemoriesToJson(records, {
+          ...(data.preferences === undefined ? {} : { preferences: data.preferences }),
+        })
+        downloadTextFile(buildMemoryJsonBackupFilename(), json, 'application/json;charset=utf-8')
+        setFeedback('memoryJsonExported')
       }
-      const markdown = exportMemoriesToMarkdown(exportableRecords, {
-        ...(data.preferences === undefined ? {} : { preferences: data.preferences }),
-        labels,
-      })
-      downloadTextFile(buildMemoryBackupFilename(), markdown, 'text/markdown;charset=utf-8')
-      setFeedback('memoryExported')
     } catch (error) {
       const failureKey: MemoryKey = 'memoryExportFailed'
       setActionFailed({
@@ -487,25 +376,22 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       })
     }
   }
-  const exportMemoriesJsonBackup = (): void => {
-    if (data === undefined || exportableRecords.length === 0) return
+  const runBackupExport = (format: 'markdown' | 'json'): void => {
+    if (data === undefined || (exportableRecords.length === 0 && data.approvedTotal === 0)) return
     setActionFailed(null)
     setFeedback(null)
     setImportReceipt(null)
-    try {
-      const json = exportMemoriesToJson(exportableRecords, {
-        ...(data.preferences === undefined ? {} : { preferences: data.preferences }),
-      })
-      downloadTextFile(buildMemoryJsonBackupFilename(), json, 'application/json;charset=utf-8')
-      setFeedback('memoryJsonExported')
-    } catch (error) {
-      const failureKey: MemoryKey = 'memoryExportFailed'
-      setActionFailed({
-        title: failureKey,
-        detail: formatFriendlyMemoryError(error, t(failureKey)),
-      })
+    if (loadGraphRecords === undefined || data.approvedTotal <= exportableRecords.length) {
+      downloadBackupWithRecords(format, exportableRecords)
+      return
     }
+    void loadFullActiveRecords().then((records) => {
+      if (!mountedRef.current) return
+      downloadBackupWithRecords(format, records)
+    })
   }
+  const exportMemoriesBackup = (): void => { runBackupExport('markdown') }
+  const exportMemoriesJsonBackup = (): void => { runBackupExport('json') }
   const handleImportMemoryFile = async (event: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const input = event.currentTarget
     const file = input.files?.[0]
@@ -519,15 +405,16 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       setActionFailed({ title: importFailureKey, detail: t('memoryImportErrorTooLarge') })
       return
     }
+    const isMounted = (): boolean => mountedRef.current
     let rawText: string
     try {
       rawText = await readUploadedTextFile(file)
     } catch {
-      if (!mountedRef.current) return
+      if (!isMounted()) return
       setActionFailed({ title: importFailureKey, detail: t('memoryImportErrorReadFailed') })
       return
     }
-    if (!mountedRef.current) return
+    if (!isMounted()) return
     const parsed = parseMemoryBackupJson(rawText)
     if (!parsed.ok) {
       setActionFailed({
@@ -536,7 +423,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
       })
       return
     }
-    const { unique, duplicates } = deduplicateImportedMemories(parsed.items, exportableRecords)
+    const existingActive = await loadFullActiveRecords()
+    if (!isMounted()) return
+    const { unique, duplicates } = deduplicateImportedMemories(parsed.items, existingActive)
     setImportPreview({
       filename: file.name,
       unique,
@@ -631,57 +520,44 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     }, controller.signal)
     return () => { controller.abort() }
   }, [open, subscribeChanges, listEscalations, hasCapsuleStatusReader])
-  useEffect(() => {
-    if (!hasCapsuleStatusReader) {
-      setLiveCapsuleBadge(0)
-      return
-    }
-    const controller = new AbortController()
-    void capsuleRuntime.readCapsuleStatus(reviewSessionId, controller.signal).then(
-      (snapshot) => {
-        if (controller.signal.aborted) return
-        const total = (snapshot.cueStatus?.count ?? 0) + (snapshot.pendingDraftsCount ?? 0)
-        setLiveCapsuleBadge(total)
-      },
-      () => {
-        // Ignore transient badge hydration failures so the header pill stays responsive.
-      },
-    )
-    return () => { controller.abort() }
-  }, [hasCapsuleStatusReader, capsuleRuntime, reviewSessionId, capsuleStatusRevision, revision])
-  useEffect(() => {
-    if (!open || listDueStudyReviews === undefined) {
-      if (!open) setDueStudyReviews([])
-      return
-    }
-    const controller = new AbortController()
-    void listDueStudyReviews(controller.signal, 10).then(
-      (items) => {
-        if (!controller.signal.aborted && mountedRef.current) setDueStudyReviews(items)
-      },
-      () => {
-        if (!controller.signal.aborted && mountedRef.current) setDueStudyReviews([])
-      },
-    )
-    return () => { controller.abort() }
-  }, [open, listDueStudyReviews, revision])
-
-  useEffect(() => {
-    if (!open || reviewSessionId === undefined || listPendingSuggestions === undefined) {
-      if (!open || reviewSessionId === undefined) setPendingSuggestions({ count: 0, previews: [] })
-      return
-    }
-    const controller = new AbortController()
-    void listPendingSuggestions(reviewSessionId, controller.signal).then(
-      (summary) => {
-        if (!controller.signal.aborted && mountedRef.current) setPendingSuggestions(summary)
-      },
-      () => {
-        if (!controller.signal.aborted && mountedRef.current) setPendingSuggestions({ count: 0, previews: [] })
-      },
-    )
-    return () => { controller.abort() }
-  }, [open, reviewSessionId, listPendingSuggestions, revision])
+  const { data: liveCapsuleBadge } = useAbortableResource(
+    async (signal) => {
+      const readStatus = capsuleRuntime?.readCapsuleStatus
+      if (readStatus === undefined) return 0
+      const snapshot = await readStatus(reviewSessionId, signal)
+      return (snapshot.cueStatus?.count ?? 0) + (snapshot.pendingDraftsCount ?? 0)
+    },
+    [capsuleRuntime, reviewSessionId, capsuleStatusRevision, revision],
+    {
+      enabled: hasCapsuleStatusReader,
+      initialData: 0,
+      resetOnDisable: true,
+    },
+  )
+  const { data: dueStudyReviews, setData: setDueStudyReviews } = useAbortableResource<readonly MemoryDueStudyReviewItem[]>(
+    signal => (listDueStudyReviews === undefined ? Promise.resolve(EMPTY_DUE_STUDY_REVIEWS) : listDueStudyReviews(signal, 10)),
+    [listDueStudyReviews, revision],
+    {
+      enabled: open && listDueStudyReviews !== undefined,
+      initialData: EMPTY_DUE_STUDY_REVIEWS,
+      resetOnDisable: true,
+      onError: () => { setDueStudyReviews(EMPTY_DUE_STUDY_REVIEWS) },
+    },
+  )
+  const { data: pendingSuggestions, setData: setPendingSuggestions } = useAbortableResource<MemoryPendingSuggestionsSummary>(
+    signal => (
+      listPendingSuggestions === undefined || reviewSessionId === undefined
+        ? Promise.resolve(EMPTY_PENDING_SUGGESTIONS)
+        : listPendingSuggestions(reviewSessionId, signal)
+    ),
+    [listPendingSuggestions, reviewSessionId, revision],
+    {
+      enabled: open && reviewSessionId !== undefined && listPendingSuggestions !== undefined,
+      initialData: EMPTY_PENDING_SUGGESTIONS,
+      resetOnDisable: true,
+      onError: () => { setPendingSuggestions(EMPTY_PENDING_SUGGESTIONS) },
+    },
+  )
 
   const handleAdoptSuggestions = (): void => {
     if (reviewSessionId === undefined || settlePendingSuggestions === undefined || suggestionsBusy) return
@@ -711,24 +587,20 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     })
   }
 
-  useEffect(() => {
-    if (listEscalations === undefined) {
-      setEscalations([])
-      return
-    }
-    const controller = new AbortController()
-    void listEscalations(reviewSessionId, controller.signal).then(
-      (items) => {
-        if (!controller.signal.aborted) {
-          setEscalations(items.filter(item => !item.suspended))
-        }
-      },
-      () => {
-        if (!controller.signal.aborted) setEscalations([])
-      },
-    )
-    return () => { controller.abort() }
-  }, [listEscalations, reviewSessionId, escalationRevision])
+  const { data: escalations, setData: setEscalations } = useAbortableResource<readonly CompanionAttentionEscalation[]>(
+    async signal => (
+      listEscalations === undefined
+        ? EMPTY_ESCALATIONS
+        : (await listEscalations(reviewSessionId, signal)).filter(item => !item.suspended)
+    ),
+    [listEscalations, reviewSessionId, escalationRevision],
+    {
+      enabled: listEscalations !== undefined,
+      initialData: EMPTY_ESCALATIONS,
+      resetOnDisable: true,
+      onError: () => { setEscalations(EMPTY_ESCALATIONS) },
+    },
+  )
   const handleAcknowledgeEscalation = (id: string) => {
     if (acknowledgeEscalation === undefined || ackingEscalations.has(id)) return
     const controller = new AbortController()
@@ -792,24 +664,40 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     return () => { node.removeEventListener('keydown', onEscape) }
   }, [open, page, importPreview])
 
-  const edit = (record: MemoryRecord) => {
+  const edit = useCallback((record: MemoryRecord) => {
     setDrafts((current) => {
       if (current.has(record.id)) return current
       const next = new Map(current)
-      next.set(record.id, { text: record.text, expiry: record.expiresAt ?? '', baseText: record.text, baseExpiry: record.expiresAt ?? '' })
+      next.set(record.id, {
+        text: record.text,
+        expiry: record.expiresAt ?? '',
+        baseText: record.text,
+        baseExpiry: record.expiresAt ?? '',
+        evolutionIntent: 'change',
+      })
       return next
     })
-  }
-  const changeDraft = (id: MemoryId, patch: Partial<Pick<MemoryEditDraft, 'text' | 'expiry'>>) => {
+  }, [])
+  const changeDraft = useCallback((id: MemoryId, patch: Partial<Pick<MemoryEditDraft, 'text' | 'expiry' | 'evolutionIntent'>>) => {
     setDrafts((current) => {
       const draft = current.get(id)
       if (draft === undefined) return current
       const next = new Map(current); next.set(id, { ...draft, ...patch }); return next
     })
-  }
-  const cancelDraft = (id: MemoryId) => {
+  }, [])
+  const cancelDraft = useCallback((id: MemoryId) => {
     setDrafts((current) => { const next = new Map(current); next.delete(id); return next })
-  }
+  }, [])
+  const onChangeRecordImportance = useCallback((factId: MemoryId, value: string) => {
+    setImportanceDrafts(previous => new Map(previous).set(factId, { value }))
+  }, [])
+  const onClearRecordImportance = useCallback((factId: MemoryId, submitted: string) => {
+    setImportanceDrafts((previous) => {
+      const currentDraft = previous.get(factId)
+      if (currentDraft === undefined || currentDraft.value !== submitted) return previous
+      const next = new Map(previous); next.delete(factId); return next
+    })
+  }, [])
   const perform = async (operation: (signal: AbortSignal) => Promise<EntryActionResult>, success: MemoryKey, question = false, failure: MemoryKey = 'reviewFailed'): Promise<EntryActionResult | undefined> => {
     if (action.current !== null) return undefined
     const controller = new AbortController()
@@ -832,6 +720,19 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
     }
     return undefined
   }
+  const performRef = useRef(perform)
+  performRef.current = perform
+  const performStable = useCallback<typeof perform>(
+    (operation, success, question, failure) => performRef.current(operation, success, question, failure),
+    [],
+  )
+  const preferenceByFactId = useMemo(
+    () => new Map((data?.preferences ?? []).map(item => [item.factId, item])),
+    [data?.preferences],
+  )
+  const jumpToSearch = useCallback((queryText: string) => {
+    setSearchText(queryText); setDebouncedSearchText(queryText); resetListPages()
+  }, [])
   const confirmImportMemories = (): void => {
     if (importPreview === null || importPreview.unique.length === 0 || !ready) return
     const candidates = importPreview.unique
@@ -888,34 +789,19 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const hidden: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
   const heading = page && (hasCompanion || data === undefined) ? t('companionNavigation') : t('title')
   const recallBadge: { readonly label: string; readonly warning?: boolean } | null =
-    data === undefined || (page && tab !== 'current' && tab !== 'history')
-      ? null
+    data === undefined || (page && tab !== 'current' && tab !== 'history') ? null
       : data.embeddingMode === 'bailian'
-        ? data.bailianAuthorized === false
-          ? { label: t('memoryBadgeBailianNoScope'), warning: true }
-          : { label: t('memoryBadgeBailian') }
+        ? (data.bailianAuthorized === false ? { label: t('memoryBadgeBailianNoScope'), warning: true } : { label: t('memoryBadgeBailian') })
         : data.embeddingMode === 'remote'
-          ? data.remoteAuthorized === false
-            ? { label: t('memoryBadgeRemoteNoScope'), warning: true }
-            : { label: t('memoryBadgeRemote') }
-          : data.embeddingMode === 'local' || data.recallMode === 'hybrid-configured'
-            ? { label: t('memoryBadgeLocal') }
-            : data.embeddingMode === 'lexical' || data.recallMode === 'keyword'
-              ? { label: t('memoryBadgeLexical') }
-              : null
+          ? (data.remoteAuthorized === false ? { label: t('memoryBadgeRemoteNoScope'), warning: true } : { label: t('memoryBadgeRemote') })
+          : data.embeddingMode === 'local' || data.recallMode === 'hybrid-configured' ? { label: t('memoryBadgeLocal') }
+            : data.embeddingMode === 'lexical' || data.recallMode === 'keyword' ? { label: t('memoryBadgeLexical') } : null
   const recallStatus = recallBadge !== null && (
-    <span className={css.recallStatus}>
-      <StateDot state={recallBadge.warning ? 'warning' : 'done'} size={7} />
-      {recallBadge.label}
-    </span>
+    <span className={css.recallStatus}><StateDot state={recallBadge.warning ? 'warning' : 'done'} size={7} />{recallBadge.label}</span>
   )
-  const pageSubtitle = tab === 'todo'
-    ? t('heroTodoDescription')
-    : tab === 'companion' || tab === 'lifestyle' || data === undefined
-      ? t('companionDescription')
-      : t('summaryLine', {
-        approved: data.approvedTotal, history: data.historyTotal, evolution: data.evolutionTotal,
-      })
+  const pageSubtitle = tab === 'todo' ? t('heroTodoDescription')
+    : tab === 'companion' || tab === 'lifestyle' || data === undefined ? t('companionDescription')
+      : t('summaryLine', { approved: data.approvedTotal, history: data.historyTotal, evolution: data.evolutionTotal })
   const escalationStrip = escalations.length === 0 ? null : (
     <div
       className={page ? css.escalationStripPage : css.escalationStrip}
@@ -971,7 +857,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 </Button>
               </div>
             </div>
-            <small>{pageSubtitle}</small>
+            {(!emptyLibrary || tab !== 'current') && <small>{pageSubtitle}</small>}
           </div>
         </header>
         <div className={css.homeNavBar}>
@@ -981,7 +867,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               label={t('title')}
               value={tab}
               onChange={(value) => {
-                selectTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false)
+                selectTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null)
               }}
               items={[
                 { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
@@ -1018,7 +904,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           label={t('title')}
           value={tab}
           onChange={(value) => {
-            selectTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null); setSourceMenuOpen(false)
+            selectTab(value); setFeedback(null); setImportReceipt(null); setActionFailed(null)
           }}
           items={[
             { value: 'current', label: t('currentTab'), id: `${tabId}-current`, panelId: `${tabId}-current-panel` },
@@ -1046,7 +932,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
             onDataMutated={() => { setRevision(value => value + 1) }}
           />
         )}
-        {tab === 'current' && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
+        {tab === 'current' && !emptyLibrary && <div className={`${css.memoryTools} ${page ? css.toolsSurface : ''}`}>
           <div className={css.homeSearch}>
             <div className={css.searchField}>
               <Input
@@ -1069,19 +955,24 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 </kbd>
               )}
             </div>
-            {owner && <div className={css.sourceField}>
-              <Menu open={sourceMenuOpen} onClose={() => { setSourceMenuOpen(false) }} selectedId={sourceFilter} portal minWidthFromAnchor
-                className={css.sourceMenu} items={[
-                  { id: 'all', label: t('sourceAll') }, { id: 'conversation', label: t('sourceConversation') }, { id: 'manual', label: t('sourceManual') },
-                ]} onSelect={(id) => {
-                  if (id === 'all' || id === 'conversation' || id === 'manual') { setSourceFilter(id); resetListPages() }
-                  setSourceMenuOpen(false)
-                }} anchor={<button className={css.sourceTrigger} type="button" aria-label={t('memorySource')}
-                  aria-describedby={`${tabId}-source-value`} aria-haspopup="menu" aria-expanded={sourceMenuOpen} onClick={() => { setSourceMenuOpen(value => !value) }}>
-                  <span id={`${tabId}-source-value`}>{t(sourceFilter === 'all' ? 'sourceAll' : sourceFilter === 'conversation' ? 'sourceConversation' : 'sourceManual')}</span>
-                  <IconChevronDownOutlineRegular size={14} />
-                </button>} />
-            </div>}
+            {owner && (
+              <SelectMenu
+                ariaLabel={t('memorySource')}
+                value={sourceFilter}
+                options={[
+                  { value: 'all', label: t('sourceAll') },
+                  { value: 'conversation', label: t('sourceConversation') },
+                  { value: 'manual', label: t('sourceManual') },
+                ]}
+                className={css.sourceField}
+                triggerClassName={css.sourceTrigger}
+                listClassName={css.sourceMenu}
+                onChange={(id) => {
+                  setSourceFilter(id)
+                  resetListPages()
+                }}
+              />
+            )}
             <button
               type="button"
               className={css.mobileFilterToggle}
@@ -1089,12 +980,33 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               onClick={() => { setMobileFiltersOpen(value => !value) }}
             >
               <span>{t('mobileFiltersLabel')}</span>
-              {(domainFilter !== 'all' || categoryFilter !== 'all' || scopeFilter !== 'all') && (
+              {(domainFilter !== 'all' || sceneFilter !== 'all' || categoryFilter !== 'all' || scopeFilter !== 'all') && (
                 <span className={css.mobileFilterDot} aria-hidden="true" />
               )}
             </button>
             <div className={css.filterMetaInline}>
               {data !== undefined && <span>{t('resultCount', { count: data.approvedTotal })}</span>}
+              {data?.epistemicStatus !== undefined && data.epistemicStatus !== 'GROUNDED_HIGH' && (
+                <Tag tone={data.epistemicStatus === 'CONFLICTING_EVIDENCE' ? 'warning' : 'info'}>
+                  {t(data.epistemicStatus === 'CONFLICTING_EVIDENCE'
+                    ? 'epistemicConflicting'
+                    : data.epistemicStatus === 'FORGOTTEN_TOMBSTONE' ? 'epistemicForgotten' : 'epistemicLowEvidence')}
+                </Tag>
+              )}
+              <Button size="sm" variant="outline" disabled={!ready} title={t('viewMemoryGraphHint')} data-avenlo-view-memory-graph=""
+                onClick={() => {
+                  const fallback = exportableRecords.length > 0 ? exportableRecords : (data?.approved ?? [])
+                  launchMemoryGraphProjection({
+                    approvedTotal: data?.approvedTotal ?? fallback.length,
+                    fallbackRecords: fallback,
+                    title: t('title'),
+                    loadGraphRecords,
+                    controllerRef: graphFetchController,
+                    isMounted: () => mountedRef.current,
+                  })
+                }}>
+                {t('viewMemoryGraphBtn')}
+              </Button>
               {historyFiltered && data !== undefined && data.approved.length > 0
               && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
             </div>
@@ -1123,33 +1035,59 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           </div>
         </div>}
 
-        {page && tab === 'current' && data !== undefined && inspectHealth !== undefined && (
-          <MemoryHealthPanel
-            t={t}
-            report={healthReport}
-            loading={healthLoading}
-            staging={healthStaging}
-            busy={busy}
-            stagedNotice={healthStagedNotice}
-            errorDetail={healthError}
-            onRefresh={() => {
-              setHealthStagedNotice(null)
-              setHealthRevision(value => value + 1)
-            }}
+        {tab === 'current' && data !== undefined && (
+          <>
+            <MemoryScenesBar t={t} scenes={data.emergentScenes ?? []} selectedScene={sceneFilter}
+              onSelectScene={(nextScene) => { setSceneFilter(nextScene); resetListPages() }}
+              duplicatesCount={healthReport?.summary.duplicateClusterCount ?? 0}
+              conflictsCount={healthReport?.summary.contradictionCount ?? 0}
+              rippleAlerts={healthReport?.rippleAlerts ?? data.rippleAlerts ?? []}
+              {...(runDreamHygiene === undefined ? {} : { onInspectHygiene: handleStageHygiene })}
+              onJumpToText={jumpToSearch} />
+            <CausalRippleAlertPanel t={t} busy={!ready}
+              rippleAlerts={healthReport?.rippleAlerts ?? data.rippleAlerts ?? []}
+              contradictions={page && inspectHealth !== undefined ? [] : (healthReport?.contradictions ?? [])}
+              onDeactivateTarget={(targetId) => { void perform(signal => forget([targetId], signal), 'rippleDeactivatedFeedback') }}
+              {...(dismissRippleAlert === undefined ? {} : {
+                onDismissAlert: (alertId: string, targetRecordId?: MemoryId) => {
+                  void perform(async (signal) => {
+                    await dismissRippleAlert(alertId, signal, targetRecordId)
+                    setHealthRevision(v => v + 1)
+                    return {}
+                  }, 'rippleDismissedFeedback', false, 'rippleActionFailed')
+                },
+              })}
+              onLocateText={jumpToSearch}
+              {...(resolveConflictPair === undefined ? {} : {
+                onResolveConflict: (olderId, newerId, action) => {
+                  void perform(async (signal) => {
+                    await resolveConflictPair(olderId, newerId, action, signal)
+                    setHealthRevision(v => v + 1)
+                    return {}
+                  }, 'conflictResolvedFeedback', false, 'conflictArbitrateFailed')
+                },
+              })} />
+          </>
+        )}
+        {page && tab === 'current' && data !== undefined && inspectHealth !== undefined && (!emptyLibrary || healthError !== null) && (
+          <MemoryHealthPanel t={t} report={healthReport} loading={healthLoading} staging={healthStaging} busy={busy}
+            stagedNotice={healthStagedNotice} errorDetail={healthError}
+            onRefresh={() => { setHealthStagedNotice(null); setHealthRevision(value => value + 1) }}
             {...(runDreamHygiene === undefined ? {} : { onStageHygiene: handleStageHygiene })}
             {...(reverifyRecord === undefined ? {} : {
-              onReverifyRecord: (id: MemoryId) => {
-                void perform(signal => reverifyRecord(id, signal), 'reverifiedValid')
+              onReverifyRecord: (id: MemoryId) => { void perform(signal => reverifyRecord(id, signal), 'reverifiedValid') },
+            })}
+            onResolveConflictKeepNewer={(olderId) => { void perform(signal => forget([olderId], signal), 'forgotten') }}
+            {...(resolveConflictPair === undefined ? {} : {
+              onResolveConflict: (olderId, newerId, action) => {
+                void perform(async (signal) => {
+                  await resolveConflictPair(olderId, newerId, action, signal)
+                  setHealthRevision(v => v + 1)
+                  return {}
+                }, 'conflictResolvedFeedback', false, 'conflictArbitrateFailed')
               },
             })}
-            onResolveConflictKeepNewer={(olderId) => {
-              void perform(signal => forget([olderId], signal), 'forgotten')
-            }}
-            onFilterTopic={(query) => {
-              setSearchText(query)
-              resetListPages()
-            }}
-          />
+            onFilterTopic={jumpToSearch} />
         )}
         {tab === 'current' && dueStudyReviews.length > 0 && recordStudyReview !== undefined && (
           <section className={css.studyReviewBanner} aria-label={t('studyReviewModalTitle')} data-avenlo-study-review-entry="">
@@ -1238,6 +1176,12 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
         {data === undefined && resource.status !== 'failed' && <p className={css.statusLine} role="status">{t('loading')}</p>}
         {data !== undefined && tab !== 'lifestyle' && tab !== 'todo' && <div key={tab} role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`} data-nav-dir={tabNavDir}>
           {tab === 'current' && (() => {
+            const importBackup = page && (
+              <Button size="sm" variant={emptyLibrary ? 'outline' : 'ghost'} className={css.portabilityButton}
+                disabled={!ready} title={t('memoryImportHint')} onClick={() => { memoryImportInputRef.current?.click() }}>
+                {t('memoryImportAction')}
+              </Button>
+            )
             const manualForm = (
               <form className={`${css.composerForm} ${management.manualForm}`} onSubmit={(event) => {
                 event.preventDefault()
@@ -1409,35 +1353,36 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
               )}
               <section className={`${css.memorySection} ${page ? css.sheetSection : ''}`} aria-label={t('approved')}>
                 <div className={management.sectionHeading}>
-                  <h3 className={management.sectionTitle}>{t('approved')}</h3>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className={manualOpen ? undefined : management.manualCta}
-                    aria-expanded={manualOpen}
-                    onClick={() => { setManualOpen(value => !value) }}
-                  >
-                    {manualOpen ? t('cancelSettings') : t('manual')}
-                  </Button>
+                  <h3 className={management.sectionTitle}>{t(emptyLibrary ? 'memoryFirstTitle' : 'approved')}</h3>
+                  <div className={css.firstActions}>
+                    {emptyLibrary && !manualOpen && importBackup}
+                    <Button
+                      size="sm"
+                      variant={emptyLibrary && !manualOpen ? 'primary' : 'outline'}
+                      className={manualOpen || emptyLibrary ? undefined : management.manualCta}
+                      aria-expanded={manualOpen}
+                      onClick={() => { setManualOpen(value => !value) }}
+                    >
+                      {manualOpen ? t('cancelSettings') : t('manual')}
+                    </Button>
+                  </div>
                 </div>
                 {manualOpen && <div className={management.inlineManualWrap}>{manualForm}</div>}
-                {data.approved.length === 0 ? (memoryFiltered
+                {data.approved.length === 0 ? (emptyLibrary && manualOpen ? null : memoryFiltered
                   ? <FilteredEmpty t={t} onClear={clearFilters} />
                   : <p className={css.muted}>{t('emptyApproved')}</p>) : <ul className={`${css.list} ${management.records}`}>
                   {data.approved.map(record => <MemoryRecordRow key={record.id} record={record} ready={ready} draft={drafts.get(record.id)}
-                    preference={data.preferences?.find(item => item.factId === record.factId)}
+                    preference={preferenceByFactId.get(record.factId)}
                     importanceDraft={importanceDrafts.get(record.factId)?.value}
-                    clearImportance={(submitted) => { setImportanceDrafts((previous) => {
-                      const currentDraft = previous.get(record.factId)
-                      if (currentDraft === undefined || currentDraft.value !== submitted) return previous
-                      const next = new Map(previous); next.delete(record.factId); return next
-                    }) }}
-                    changeImportance={(value) => { setImportanceDrafts(previous => new Map(previous).set(record.factId, { value })) }}
+                    onClearImportance={onClearRecordImportance}
+                    onChangeImportance={onChangeRecordImportance}
                     {...props.setPreference === undefined ? {} : { setPreference: props.setPreference }}
-                    edit={() => { edit(record) }}
-                    changeDraft={(patch) => { changeDraft(record.id, patch) }}
-                    cancelDraft={() => { cancelDraft(record.id) }}
-                    t={t} correct={correct} forget={forget} changeScope={changeScope} perform={perform} owner={owner}
+                    onEdit={edit}
+                    onChangeDraft={changeDraft}
+                    onCancelDraft={cancelDraft}
+                    t={t} correct={correct}
+                    {...correctWithIntent === undefined ? {} : { correctWithIntent }}
+                    forget={forget} changeScope={changeScope} perform={performStable} owner={owner}
                     {...promoteToGlobal === undefined ? {} : { promoteToGlobal }}
                     {...recordStudyReview === undefined ? {} : { recordStudyReview }}
                     {...props.actionWorkspaceId === undefined ? {} : { actionWorkspaceId: props.actionWorkspaceId }}
@@ -1445,7 +1390,7 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                 </ul>}
                 <Pagination label={t('approved')} page={data.approvedPage} pages={data.approvedPages} onPage={setApprovedPage} t={t} />
               </section>
-              {page
+              {!emptyLibrary && (page
                 ? <section className={`${management.recent} ${css.sheetSection}`} aria-label={t('recent')}>
                   <div className={management.sectionHeading}><h3 className={management.sectionTitle}>{t('recent')}</h3></div>
                   {recentContent}
@@ -1456,36 +1401,37 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                   label={t('recent')}
                 >
                   {recentContent}
-                </AnimatedDisclosure>}
-              {page && <div className={css.portabilityBar}>
+                </AnimatedDisclosure>)}
+              {page && !emptyLibrary && <div className={css.portabilityBar}>
                 <ActionMenu
                   label={t('memoryExportMenu')}
                   disabled={!ready || exportableRecords.length === 0}
+                  triggerClassName={css.menuTrigger}
                   actions={[
                     { id: 'document', label: t('memoryExportAction'), run: exportMemoriesBackup },
                     { id: 'backup', label: t('memoryExportJsonAction'), run: exportMemoriesJsonBackup },
                   ]}
                 />
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={css.portabilityButton}
-                  title={t('memoryImportHint')}
-                  disabled={!ready}
-                  onClick={() => { memoryImportInputRef.current?.click() }}
-                >
-                  {t('memoryImportAction')}
-                </Button>
-                <input
-                  ref={memoryImportInputRef}
-                  className={css.hiddenFileInput}
-                  type="file"
-                  accept=".json,application/json"
-                  tabIndex={-1}
-                  aria-label={t('memoryImportInputAria')}
-                  onChange={(event) => { void handleImportMemoryFile(event) }}
-                />
+                {importBackup}
               </div>}
+              {page && <input
+                ref={memoryImportInputRef}
+                className={css.hiddenFileInput}
+                type="file"
+                accept=".json,application/json"
+                tabIndex={-1}
+                aria-label={t('memoryImportInputAria')}
+                onChange={(event) => { void handleImportMemoryFile(event) }}
+              />}
+              {page && listProspectiveTriggers !== undefined && addProspectiveTrigger !== undefined
+                && resolveProspectiveTrigger !== undefined && removeProspectiveTrigger !== undefined && (
+                <MemoryProspectivePanel t={t} revision={revision}
+                  {...(props.actionWorkspaceId === undefined ? {} : { workspaceId: props.actionWorkspaceId })}
+                  listTriggers={listProspectiveTriggers} addTrigger={addProspectiveTrigger}
+                  resolveTrigger={resolveProspectiveTrigger}
+                  {...(snoozeProspectiveTrigger === undefined ? {} : { snoozeTrigger: snoozeProspectiveTrigger })}
+                  removeTrigger={removeProspectiveTrigger} />
+              )}
             </>
           })()}
           {tab === 'history' && (!owner && data.historyTotal === 0 && data.evolutionTotal === 0 && !historyFiltered
@@ -1583,6 +1529,9 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
                   </fieldset>
                 </div>}
                 {historyFiltered && <div className={css.filterMeta}>
+                  {inheritedFilters.length > 0 && <span className={css.filterOrigin}>
+                    {t('memoryAppliedFilters')} · {inheritedFilters.join(' · ')}
+                  </span>}
                   <span>{t('resultCount', { count: historySection === 'changes' ? data.historyTotal : data.evolutionTotal })}</span>
                   {(historySection === 'changes' ? data.history.length > 0 : data.evolutions.length > 0)
                   && <button type="button" className={css.filterClear} onClick={clearFilters}>{t('clearFilters')}</button>}
@@ -1749,75 +1698,14 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
           </div>
         )}
         {!owner && <p className={css.hint}>{t('hint')}</p>}
-        <Modal
-          open={importPreview !== null}
-          title={t('memoryImportModalTitle')}
-          closeLabel={t('close')}
-          description={importPreview === null ? '' : t('memoryImportModalDesc', { file: importPreview.filename })}
-          className={css.confirmModal ?? ''}
+        <MemoryImportPreviewModal
+          importPreview={importPreview}
+          busy={busy}
+          ready={ready}
+          t={t}
           onClose={() => { if (!busy) setImportPreview(null) }}
-          footer={<>
-            <Button data-modal-autofocus disabled={busy} onClick={() => { setImportPreview(null) }}>
-              {t('cancelSettings')}
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!ready || importPreview === null || importPreview.unique.length === 0}
-              onClick={confirmImportMemories}
-            >
-              {t('memoryImportConfirmAction', { count: importPreview?.unique.length ?? 0 })}
-            </Button>
-          </>}
-        >
-          {importPreview !== null && (() => {
-            const sensitiveCount = importPreview.unique.filter(item => needsSensitiveConfirmation(item.body)).length
-            const previewItems = importPreview.unique.slice(0, MEMORY_IMPORT_PREVIEW_CAP)
-            const hiddenCount = importPreview.unique.length - previewItems.length
-            return (
-              <div className={css.importPreviewBody}>
-                <p className={css.importSummaryLine}>
-                  {t('memoryImportSummaryCounts', {
-                    count: importPreview.unique.length,
-                    duplicates: importPreview.duplicateCount,
-                  })}
-                </p>
-                {importPreview.skippedInvalidCount > 0 && (
-                  <p className={css.importHintLine}>
-                    {t('memoryImportSkippedInvalid', { count: importPreview.skippedInvalidCount })}
-                  </p>
-                )}
-                {sensitiveCount > 0 && (
-                  <p className={css.alert} role="note">
-                    {t('memoryImportSensitiveNotice', { count: sensitiveCount })}
-                  </p>
-                )}
-                {importPreview.unique.length === 0 ? (
-                  <p className={css.muted}>{t('memoryImportNothingNew')}</p>
-                ) : (
-                  <>
-                    <ul className={`${css.list} ${css.importPreviewList}`} aria-label={t('memoryImportPreviewListLabel')}>
-                      {previewItems.map((item, idx) => (
-                        <li key={`${String(idx)}-${item.category}-${item.scopeKind}`} className={css.importPreviewItem}>
-                          <div className={css.importPreviewMeta}>
-                            <Tag>{t(item.category)}</Tag>
-                            <Tag>{t(item.scopeKind)}</Tag>
-                            {needsSensitiveConfirmation(item.body) && (
-                              <Tag tone="warning">{t('memoryImportSensitiveTag')}</Tag>
-                            )}
-                          </div>
-                          <p className={css.importPreviewText}>{item.body}</p>
-                        </li>
-                      ))}
-                    </ul>
-                    {hiddenCount > 0 && (
-                      <p className={css.importHintLine}>{t('memoryImportMoreItems', { count: hiddenCount })}</p>
-                    )}
-                  </>
-                )}
-              </div>
-            )
-          })()}
-        </Modal>
+          onConfirm={confirmImportMemories}
+        />
         {recordStudyReview !== undefined && (
           <StudyReviewModal
             open={studyReviewOpen}
@@ -1858,18 +1746,18 @@ export function MemoryEntry(props: MemoryEntryProps): React.JSX.Element | null {
   const panel = panelBody === null ? null : page
     ? <section ref={panelRef} data-avenlo-companion-page="" className={[css.panel, css.page].join(' ')} aria-label={heading}>{panelBody}</section>
     : (
-      <LiquidGlassSurface
-        panelRef={panelRef}
-        position="fixed"
-        className={css.panel}
+      <div
+        ref={panelRef}
         role="dialog"
-        aria-label={heading}
         tabIndex={-1}
-        style={externalPosition ?? position ?? hidden}
-        footer={popoverFooter}
+        aria-label={heading}
+        data-avenlo-liquid-glass="solid"
+        className={[css.popoverSurface, css.panel].join(' ')}
+        style={{ position: 'fixed', ...(externalPosition ?? position ?? hidden) }}
       >
-        {panelBody}
-      </LiquidGlassSurface>
+        <div className={css.popoverInnerScroll}>{panelBody}</div>
+        {popoverFooter !== null && <div className={css.popoverPinnedFooter}>{popoverFooter}</div>}
+      </div>
     )
   if (page) return panel
   const headerBadgeCount = hasCapsuleStatusReader

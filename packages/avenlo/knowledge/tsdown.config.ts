@@ -2,7 +2,7 @@ import { defineConfig } from 'tsdown'
 
 /** Ship independent Loader entries and a self-contained SQLite worker entry. */
 export default defineConfig([
-  ...['index', 'ragflow', 'raglite', 'codfish'].map(name => ({
+  ...['index', 'ragflow', 'raglite'].map(name => ({
     entry: [`lib/types/${name}.js`],
     outDir: 'lib',
     format: ['esm'] as const,
@@ -13,7 +13,7 @@ export default defineConfig([
     clean: false,
   })),
   {
-    entry: { 'index-worker': 'lib/types/codfish/index-worker.js' },
+    entry: { 'index-worker': 'lib/types/shared/index-worker.js' },
     outDir: 'lib',
     format: ['esm'] as const,
     platform: 'node' as const,

@@ -175,13 +175,85 @@ it('pauses ambient sensing on avenlo/silent-changed(true) and recovers after pan
   })
   const callsAfterNormalResume = senseCalls
 
-  // 3. Emergency panic-silent(true) followed by silent-changed(false) also recovers without Host restart.
+  // 3. Emergency panic-silent(true) CANNOT be lifted by avenlo/silent-changed(false); only panic-silent(false) recovers.
   ctx.emit('avenlo/panic-silent', true)
   expect(pulse?.current().paused).toBe(true)
   ctx.emit('avenlo/silent-changed', false)
+  await new Promise<void>((resolve) => { setTimeout(resolve, 40) })
+  expect(pulse?.current().paused).toBe(true)
+  expect(pulse?.current().pauseReason).toBe('panic-silent')
+  expect(senseCalls).toBe(callsAfterNormalResume)
+
+  ctx.emit('avenlo/panic-silent', false)
   await vi.waitFor(() => {
     expect(senseCalls).toBeGreaterThan(callsAfterNormalResume)
     expect(pulse?.current().paused).toBe(false)
     expect(pulse?.current().category).toBe('coding')
   })
+})
+
+it('does not wipe active Skydive live-vision buffers on normal avenlo/silent-changed(true)', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'avenlo-obs-silent-live-'))
+  cleanups.push(() => rm(home, { recursive: true, force: true }))
+  vi.stubEnv('DSH_HOME', home)
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  await ctx.plugin(PluginState)
+  await ctx.plugin(UserQuestions)
+  ctx.on('user-questions/request', async request => ({
+    answers: request.questions.map(question => ({
+      id: question.id,
+      selected: [question.options?.find(opt => opt.label === observation.OBSERVE_ALLOW_SESSION_LABEL)?.label ?? observation.DENY_LABEL],
+    })),
+  }))
+
+  const backend: ObservationBackend = {
+    async listWindows() {
+      return [{ id: 301, processName: 'msedge.exe', title: '2048', windowId: '77', isForeground: true }]
+    },
+    async inspectScreen(req) {
+      return {
+        target: req.target ?? 'screen',
+        windows: [{ id: 301, processName: 'msedge.exe', title: '2048', windowId: '77', isForeground: true }],
+        activeWindow: { id: 301, processName: 'msedge.exe', title: '2048', windowId: '77', isForeground: true },
+        screenshotPng: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        screenshotWidth: 1280,
+        screenshotHeight: 720,
+      }
+    },
+  }
+  ctx.provide('avenloObservationBackend', backend)
+  await ctx.plugin(observation, { ambientEnabled: true, ambientIntervalMs: 60_000 })
+  const loop = await mountAgentLoopTestHarness(ctx)
+  const sid = SessionId('obs-normal-silent-live-vision')
+  const agent = await loop.create(sid, { provider: 'mock', model: 'mock' })
+
+  const obsRes = await ctx.tools.execute({
+    name: 'avenlo_observe_screen',
+    callId: ToolCallId('silent-live-obs'),
+    arguments: { target: 'screen', include_screenshot: false, include_ui_tree: false },
+    agent,
+    signal: new AbortController().signal,
+  })
+  expect(obsRes.isError).toBe(false)
+
+  const pulse = ctx.get('avenloDesktopPulse')!
+  expect(pulse.isLiveVisionActive?.(sid)).toBe(true)
+  const framesBefore = await pulse.captureWatchFrame({ sessionId: sid, target: 'screen' })
+  expect(framesBefore).toHaveLength(1)
+
+  // Normal silent-changed(true) pauses L0 ambient ONLY and keeps active Skydive live-vision buffers intact.
+  ctx.emit('avenlo/silent-changed', true)
+  expect(pulse.current().paused).toBe(true)
+  expect(pulse.isLiveVisionActive?.(sid)).toBe(true)
+  expect(pulse.peekWatchFrames?.(sid, 'screen')).toHaveLength(1)
+  // The local watch buffer survives ordinary silence, but screen scopes cannot enter voice.
+  expect(pulse.peekLiveFrame?.(sid)).toBeUndefined()
+
+  // Genuine panic-silent(true) immediately zero-wipes live-vision buffers and revokes consent.
+  ctx.emit('avenlo/panic-silent', true)
+  expect(pulse.isLiveVisionActive?.(sid)).toBe(false)
+  expect(pulse.peekWatchFrames?.(sid, 'screen')).toEqual([])
+  expect(pulse.peekLiveFrame?.(sid)).toBeUndefined()
 })

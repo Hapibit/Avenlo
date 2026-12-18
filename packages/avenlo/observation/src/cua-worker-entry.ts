@@ -5,119 +5,57 @@
  * without tearing down the worker process.
  */
 import { createInterface } from 'node:readline'
+import { setImmediate as yieldForInput } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
-import { loadCuaDriverModule, loadWin32KoffiModule } from './cua-driver-loader.ts'
+import { ensureCurrentProcessDpiAware, loadCuaDriverModule } from './cua-driver-loader.ts'
+import {
+  ESCALATION_REASONS,
+  ESCALATION_TARGETS,
+  parseBigIntWindowId,
+  parseFastMouseSteps,
+  parseToolRawJson,
+  serializeCallToolPayload,
+  serializeCuaWindow,
+  serializeCuaWindowState,
+  toFastMouseStepFromActParams,
+  type CuaWorkerDispatcher,
+  type CuaWorkerDispatcherOptions,
+  type CuaWorkerOp,
+  type CuaWorkerRequest,
+  type CuaWorkerResponse,
+  type CuaWorkerRoiCaptureResult,
+  type SerializedCuaElement,
+  type SerializedCuaWindow,
+  type SerializedCuaWindowState,
+  type SerializedDesktopState,
+} from './cua-worker-protocol.ts'
+import { asFiniteNumber, clampInt, errorMessage, pickDefined, setBoundedMapEntry } from './internal-utils.ts'
 import { ObservationError, toAbortedObservationError } from './types.ts'
-import type {
-  CuaActionResult,
-  CuaDriverInstance,
-  CuaDriverModule,
-  CuaWindowInfo,
-  CuaWindowState,
-} from './types.ts'
+import type { CuaActionResult, CuaDriverInstance, CuaDriverModule, CuaWindowState } from './types.ts'
+import { isMouseSpeedProfile, type FastMousePoint, type FastMouseStep } from './types-fast-control.ts'
+import { assertSignalNotAborted, isPlainObject, reportObservationUnexpectedFallback, waitWithAbortSignal } from './ui-tree-utils.ts'
+import { createWin32KeyboardFfi, FOREGROUND_TEXT_CHUNK_UNITS, tryDispatchWin32FastKeyAction, type Win32KeyboardFfi } from './win32-fast-keyboard.ts'
+import { executeFastMouseBatch, loadWin32FastMouseFfi, type Win32MouseFfi } from './win32-fast-mouse.ts'
+import { guardPointerOwner, loadPointerOwner, type PointerOwner } from './skydive-pointer.ts'
+import { captureRoiGrayscale, loadWin32RoiCaptureFfi, type Win32RoiCaptureFfi } from './win32-fast-roi-diff.ts'
+import {
+  captureWin32DesktopState,
+  loadWin32DesktopCaptureFfi,
+  selectVisibleForegroundWindow,
+} from './win32-desktop-capture.ts'
+import { loadWin32ElevationProbe, loadWin32ModifierReleaser } from './win32-worker-guard.ts'
 
-/** Supported NDJSON worker operation identifiers. */
-export type CuaWorkerOp =
-  | 'health'
-  | 'list_apps'
-  | 'list_windows'
-  | 'get_window_state'
-  | 'zoom'
-  | 'verify_state'
-  | 'act'
-  | 'batch_act'
-  | 'browser_tool'
-  | 'cursor_control'
-  | 'cancel'
-  | 'release_modifiers'
-  | 'end_session'
-
-/** Incoming framed NDJSON request envelope processed by the worker. */
-export interface CuaWorkerRequest {
-  readonly id: string
-  readonly op: CuaWorkerOp
-  readonly params?: Readonly<Record<string, unknown>>
-}
-
-/** Outgoing framed NDJSON response envelope emitted by the worker. */
-export type CuaWorkerResponse =
-  | {
-    readonly id: string
-    readonly ok: true
-    readonly result: unknown
-  }
-  | {
-    readonly id: string
-    readonly ok: false
-    readonly error: string
-    readonly errorCode?: string
-  }
-
-/** Serialized window entry returned by `list_windows` worker op. */
-export interface SerializedCuaWindow {
-  readonly windowId: string
-  readonly pid: number
-  readonly appName: string
-  readonly exePath: string
-  readonly title: string
-  readonly bounds: {
-    readonly x: number
-    readonly y: number
-    readonly width: number
-    readonly height: number
-  }
-  readonly isOnScreen: boolean
-  readonly isForeground: boolean
-  readonly zIndex?: string
-  readonly layer?: number
-  readonly minimized?: boolean
-  readonly displayId?: string
-}
-
-/** Serialized UI element entry returned by `get_window_state` worker op. */
-export interface SerializedCuaElement {
-  readonly elementIndex: string
-  readonly role: string
-  readonly depth: number
-  readonly elementToken?: string
-  readonly automationId?: string
-  readonly automation_id?: string
-  readonly label?: string
-  readonly value?: string
-  readonly valueDescription?: string
-  readonly enabled?: boolean
-  readonly selected?: boolean
-  readonly isPassword?: boolean
-  readonly inWebContent?: boolean
-  readonly actions?: readonly string[]
-  readonly frame?: {
-    readonly x: number
-    readonly y: number
-    readonly width: number
-    readonly height: number
-  }
-}
-
-/** Serialized window state returned by `get_window_state` worker op. */
-export interface SerializedCuaWindowState {
-  readonly pid: number
-  readonly windowId: string
-  readonly snapshotId?: string
-  readonly appName?: string
-  readonly windowTitle?: string
-  readonly elements?: readonly SerializedCuaElement[]
-  readonly truncated?: boolean
-  readonly truncationReason?: string
-  readonly screenshotWidth?: number
-  readonly screenshotHeight?: number
-  readonly windowBounds?: {
-    readonly x: number
-    readonly y: number
-    readonly width: number
-    readonly height: number
-  }
-  readonly images: ReadonlyArray<{ readonly mimeType: string; readonly dataBase64: string }>
+export type {
+  CuaWorkerDispatcher,
+  CuaWorkerDispatcherOptions,
+  CuaWorkerOp,
+  CuaWorkerRequest,
+  CuaWorkerResponse,
+  CuaWorkerRoiCaptureResult,
+  SerializedCuaElement,
+  SerializedCuaWindow,
+  SerializedCuaWindowState,
 }
 
 interface CachedSnapshotContext {
@@ -136,371 +74,23 @@ interface CachedZoomContext {
   readonly y2: number
 }
 
-/** Dispatcher interface shared by subprocess IPC and in-process mock-driver tests. */
-export interface CuaWorkerDispatcher {
-  dispatch(req: CuaWorkerRequest, externalSignal?: AbortSignal): Promise<unknown>
-  cancel(targetId: string, reason?: string): boolean
-  dispose(): Promise<void>
-}
-
-/** Options configuring {@link createCuaWorkerDispatcher}. */
-export interface CuaWorkerDispatcherOptions {
-  readonly loadCuaDriver?: () => Promise<CuaDriverModule>
-  /** Optional test hook overriding the Win32 UIPI elevation check (`true` = target is elevated). */
-  readonly isPidElevated?: (pid: number) => boolean
-  /** Optional test hook overriding OS-level modifier and mouse button release (`true` = released at OS level). */
-  readonly releaseOsModifiers?: () => boolean
-}
-
 const MAX_PID_CACHE_SIZE = 512
 
-function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number = MAX_PID_CACHE_SIZE): void {
-  if (map.has(key)) {
-    map.delete(key)
-  }
-  map.set(key, value)
-  while (map.size > maxEntries) {
-    const oldest = map.keys().next().value
-    if (oldest === undefined) break
-    map.delete(oldest)
-  }
-}
+const asString = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
+const asBoolean = (value: unknown): boolean | undefined => typeof value === 'boolean' ? value : undefined
 
-interface Win32ElevationProbe {
-  readonly isSelfElevated: () => boolean
-  readonly isTargetElevated: (pid: number) => boolean
-}
-
-let cachedWin32ElevationProbe: Win32ElevationProbe | null | undefined
-
-function loadWin32ElevationProbe(): Win32ElevationProbe | null {
-  if (cachedWin32ElevationProbe !== undefined) return cachedWin32ElevationProbe
-  if (process.platform !== 'win32') {
-    cachedWin32ElevationProbe = null
-    return null
-  }
+/** The planned endpoint alone cannot confirm where Windows put the shared cursor. */
+function readConfirmedCursor(ffi: Win32MouseFfi, expected: FastMousePoint) {
   try {
-    const koffi = loadWin32KoffiModule()
-    if (!koffi) {
-      cachedWin32ElevationProbe = null
-      return null
+    const point = ffi.getCursorPos()
+    if (point && Math.abs(point.x - expected.x) <= 1 && Math.abs(point.y - expected.y) <= 1) {
+      return { observedCursorX: point.x, observedCursorY: point.y }
     }
-    const kernel32 = koffi.load('kernel32.dll')
-    const advapi32 = koffi.load('advapi32.dll')
-    const openProcess = kernel32.func('OpenProcess', 'void*', ['uint32', 'int', 'uint32'])
-    const getCurrentProcess = kernel32.func('GetCurrentProcess', 'void*', [])
-    const getLastError = kernel32.func('GetLastError', 'uint32', [])
-    const closeHandle = kernel32.func('CloseHandle', 'int', ['void*'])
-    const openProcessToken = advapi32.func('OpenProcessToken', 'int', ['void*', 'uint32', '_Out_ void**'])
-    const getTokenInformation = advapi32.func(
-      'GetTokenInformation',
-      'int',
-      ['void*', 'int', '_Out_ uint32*', 'uint32', '_Out_ uint32*'],
-    )
-    const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    const TOKEN_QUERY = 0x0008
-    const TOKEN_ELEVATION = 20
-    const ERROR_ACCESS_DENIED = 5
-
-    const checkHandleElevated = (processHandle: unknown): boolean => {
-      const tokenOut: [unknown] = [null]
-      if (!openProcessToken(processHandle, TOKEN_QUERY, tokenOut) || !tokenOut[0]) {
-        return false
-      }
-      try {
-        const elevOut: [number] = [0]
-        const retLenOut: [number] = [0]
-        const ok = getTokenInformation(tokenOut[0], TOKEN_ELEVATION, elevOut, 4, retLenOut)
-        return Boolean(ok) && elevOut[0] !== 0
-      } finally {
-        closeHandle(tokenOut[0])
-      }
-    }
-
-    let selfElevatedCache: boolean | undefined
-    const isSelfElevated = (): boolean => {
-      if (selfElevatedCache !== undefined) return selfElevatedCache
-      try {
-        const selfProc = getCurrentProcess()
-        selfElevatedCache = selfProc ? checkHandleElevated(selfProc) : false
-      } catch {
-        selfElevatedCache = false
-      }
-      return selfElevatedCache
-    }
-
-    const isTargetElevated = (pid: number): boolean => {
-      if (pid <= 0 || !Number.isSafeInteger(pid)) return false
-      if (isSelfElevated()) return false
-      const proc = openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-      if (!proc) {
-        return getLastError() === ERROR_ACCESS_DENIED
-      }
-      try {
-        return checkHandleElevated(proc)
-      } finally {
-        closeHandle(proc)
-      }
-    }
-
-    cachedWin32ElevationProbe = { isSelfElevated, isTargetElevated }
-    return cachedWin32ElevationProbe
-  } catch {
-    cachedWin32ElevationProbe = null
-    return null
+  } catch (error) {
+    // The input has already been delivered. Never turn a failed visual readback into a retry.
+    reportObservationUnexpectedFallback('Skydive cursor readback', error, 'process')
   }
-}
-
-const WIN32_MODIFIER_RELEASE_VKS = [
-  0x11, // VK_CONTROL
-  0xa2, // VK_LCONTROL
-  0xa3, // VK_RCONTROL
-  0x10, // VK_SHIFT
-  0xa0, // VK_LSHIFT
-  0xa1, // VK_RSHIFT
-  0x12, // VK_MENU
-  0xa4, // VK_LMENU
-  0xa5, // VK_RMENU
-  0x5b, // VK_LWIN
-  0x5c, // VK_RWIN
-] as const
-
-const WIN32_EXTENDED_MODIFIER_VKS = new Set<number>([0xa3, 0xa5, 0x5b, 0x5c])
-
-const WIN32_MOUSE_UP_FLAGS = [
-  0x0004, // MOUSEEVENTF_LEFTUP
-  0x0010, // MOUSEEVENTF_RIGHTUP
-  0x0040, // MOUSEEVENTF_MIDDLEUP
-] as const
-
-interface Win32ModifierReleaser {
-  readonly releaseAll: () => boolean
-}
-
-let cachedWin32ModifierReleaser: Win32ModifierReleaser | null | undefined
-
-function buildWin32ModifierReleaseInputs(pointerSize: 4 | 8): Buffer {
-  const INPUT_MOUSE = 0
-  const INPUT_KEYBOARD = 1
-  const KEYEVENTF_EXTENDEDKEY = 0x0001
-  const KEYEVENTF_KEYUP = 0x0002
-  const inputSize = pointerSize === 8 ? 40 : 28
-  const unionOffset = pointerSize === 8 ? 8 : 4
-  const totalCount = WIN32_MODIFIER_RELEASE_VKS.length + WIN32_MOUSE_UP_FLAGS.length
-  const buf = Buffer.alloc(totalCount * inputSize)
-
-  let index = 0
-  for (const vk of WIN32_MODIFIER_RELEASE_VKS) {
-    const base = index * inputSize
-    buf.writeUInt32LE(INPUT_KEYBOARD, base)
-    buf.writeUInt16LE(vk, base + unionOffset)
-    const flags = KEYEVENTF_KEYUP | (WIN32_EXTENDED_MODIFIER_VKS.has(vk) ? KEYEVENTF_EXTENDEDKEY : 0)
-    buf.writeUInt32LE(flags, base + unionOffset + 4)
-    index += 1
-  }
-
-  const mouseFlagsOffset = unionOffset + 12
-  for (const mouseFlag of WIN32_MOUSE_UP_FLAGS) {
-    const base = index * inputSize
-    buf.writeUInt32LE(INPUT_MOUSE, base)
-    buf.writeUInt32LE(mouseFlag, base + mouseFlagsOffset)
-    index += 1
-  }
-
-  return buf
-}
-
-function loadWin32ModifierReleaser(): Win32ModifierReleaser | null {
-  if (cachedWin32ModifierReleaser !== undefined) return cachedWin32ModifierReleaser
-  if (process.platform !== 'win32') {
-    cachedWin32ModifierReleaser = null
-    return null
-  }
-  try {
-    const koffi = loadWin32KoffiModule()
-    if (!koffi) {
-      cachedWin32ModifierReleaser = null
-      return null
-    }
-    const user32 = koffi.load('user32.dll')
-    const sendInput = user32.func('SendInput', 'uint32', ['uint32', 'const void*', 'int32'])
-    const pointerSize: 4 | 8 = process.arch === 'ia32' ? 4 : 8
-    const inputSize = pointerSize === 8 ? 40 : 28
-    const totalCount = WIN32_MODIFIER_RELEASE_VKS.length + WIN32_MOUSE_UP_FLAGS.length
-    const releasePayload = buildWin32ModifierReleaseInputs(pointerSize)
-
-    cachedWin32ModifierReleaser = {
-      releaseAll: () => {
-        try {
-          const sent = sendInput(totalCount, releasePayload, inputSize)
-          return typeof sent === 'number' && sent === totalCount
-        } catch {
-          return false
-        }
-      },
-    }
-    return cachedWin32ModifierReleaser
-  } catch {
-    cachedWin32ModifierReleaser = null
-    return null
-  }
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined
-}
-
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function asBoolean(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined
-}
-
-function checkAborted(signal: AbortSignal): void {
-  if (signal.aborted) {
-    throw toAbortedObservationError(signal.reason)
-  }
-}
-
-function parseBigIntWindowId(value: unknown): bigint {
-  if (typeof value === 'bigint') return value
-  if (typeof value === 'string' && /^-?[0-9]+$/u.test(value.trim())) {
-    return BigInt(value.trim())
-  }
-  if (typeof value === 'number' && Number.isSafeInteger(value)) {
-    return BigInt(value)
-  }
-  throw new ObservationError('INVALID_TARGET', `observation: 无效的 windowId "${String(value)}"`)
-}
-
-function serializeCallToolPayload(
-  payload: Readonly<Record<string, unknown>>,
-  windowIdBig?: bigint,
-): string {
-  if (windowIdBig === undefined) {
-    return JSON.stringify(payload)
-  }
-  const num = Number(windowIdBig)
-  if (Number.isSafeInteger(num)) {
-    return JSON.stringify({ ...payload, window_id: num })
-  }
-  const sentinel = '__AVENLO_BIGINT_WID__'
-  const json = JSON.stringify({ ...payload, window_id: sentinel })
-  return json.replace(`"${sentinel}"`, String(windowIdBig))
-}
-
-function parseToolRawJson(rawJson: string): unknown {
-  if (rawJson.trim().length === 0) return undefined
-  try {
-    return JSON.parse(rawJson)
-  } catch {
-    return undefined
-  }
-}
-
-function mapActionTargetToEscalationTarget(target: number): string {
-  switch (target) {
-    case 0:
-      return 'pixel'
-    case 1:
-      return 'foreground'
-    case 2:
-      return 'page'
-    case 3:
-      return 'session'
-    default:
-      return 'foreground'
-  }
-}
-
-function mapActionReasonToEscalationReason(reason: number): string {
-  switch (reason) {
-    case 0:
-      return 'route_unavailable'
-    case 1:
-      return 'delivery_failed'
-    case 2:
-      return 'effect_unconfirmed'
-    case 3:
-      return 'suspected_noop'
-    case 4:
-      return 'permission_required'
-    default:
-      return 'delivery_failed'
-  }
-}
-
-function serializeCuaWindow(
-  win: CuaWindowInfo,
-  maxZ: bigint | undefined,
-  exePathByPid: ReadonlyMap<number, string>,
-): SerializedCuaWindow {
-  const pid = win.pid ?? 0
-  const isForeground = maxZ !== undefined && win.zIndex !== undefined && win.zIndex === maxZ
-  const exePath = exePathByPid.get(pid) ?? ''
-  return {
-    windowId: String(win.windowId),
-    pid,
-    appName: win.appName,
-    exePath,
-    title: win.title,
-    bounds: { ...win.bounds },
-    isOnScreen: win.isOnScreen,
-    isForeground,
-    ...(win.zIndex === undefined ? {} : { zIndex: String(win.zIndex) }),
-    ...(win.layer === undefined ? {} : { layer: win.layer }),
-    ...(win.minimized === undefined ? {} : { minimized: win.minimized }),
-  }
-}
-
-const WORKER_PASSWORD_ROLE_RE = /password|securetext/iu
-const WORKER_PASSWORD_LABEL_RE = /password|passcode|pin|密码|口令|密钥/iu
-
-function serializeCuaWindowState(state: CuaWindowState): SerializedCuaWindowState {
-  const elements: SerializedCuaElement[] | undefined = state.elements?.map((el) => {
-    const automationId = asString(el.automationId) ?? asString(el.automation_id)
-    const isPassword = Reflect.get(el, 'isPassword') === true
-      || Reflect.get(el, 'is_password') === true
-      || WORKER_PASSWORD_ROLE_RE.test(el.role)
-      || WORKER_PASSWORD_LABEL_RE.test(el.label ?? '')
-    return {
-      elementIndex: String(el.elementIndex),
-      role: el.role,
-      depth: el.depth,
-      ...(el.elementToken === undefined ? {} : { elementToken: el.elementToken }),
-      ...(automationId === undefined ? {} : { automationId }),
-      ...(el.label === undefined ? {} : { label: el.label }),
-      ...(isPassword ? { isPassword: true } : {}),
-      ...(!isPassword && el.value !== undefined ? { value: el.value } : {}),
-      ...(!isPassword && el.valueDescription !== undefined ? { valueDescription: el.valueDescription } : {}),
-      ...(el.enabled === undefined ? {} : { enabled: el.enabled }),
-      ...(el.selected === undefined ? {} : { selected: el.selected }),
-      ...(el.inWebContent === undefined ? {} : { inWebContent: el.inWebContent }),
-      ...(el.actions === undefined ? {} : { actions: [...el.actions] }),
-      ...(el.frame === undefined ? {} : { frame: { ...el.frame } }),
-    }
-  })
-
-  return {
-    pid: state.pid,
-    windowId: String(state.windowId),
-    ...(state.snapshotId === undefined ? {} : { snapshotId: state.snapshotId }),
-    ...(state.appName === undefined ? {} : { appName: state.appName }),
-    ...(state.windowTitle === undefined ? {} : { windowTitle: state.windowTitle }),
-    ...(elements === undefined ? {} : { elements }),
-    ...(state.truncated === undefined ? {} : { truncated: state.truncated }),
-    ...(state.truncationReason === undefined ? {} : { truncationReason: state.truncationReason }),
-    ...(state.screenshotWidth === undefined ? {} : { screenshotWidth: state.screenshotWidth }),
-    ...(state.screenshotHeight === undefined ? {} : { screenshotHeight: state.screenshotHeight }),
-    ...(state.windowBounds === undefined ? {} : { windowBounds: { ...state.windowBounds } }),
-    images: state.images.map(img => ({ mimeType: img.mimeType, dataBase64: img.dataBase64 })),
-  }
+  return undefined
 }
 
 /**
@@ -509,7 +99,13 @@ function serializeCuaWindowState(state: CuaWindowState): SerializedCuaWindowStat
  * @param options - Optional loader seam for unit tests.
  * @returns Stateful {@link CuaWorkerDispatcher}.
  */
-export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = {}): CuaWorkerDispatcher {
+export function createCuaWorkerDispatcher(
+  options: CuaWorkerDispatcherOptions & {
+    readonly pointerOwner?: PointerOwner
+    readonly win32KeyboardFfi?: Win32KeyboardFfi
+  } = {},
+): CuaWorkerDispatcher {
+  let pointerOwner = options.pointerOwner
   let mod: CuaDriverModule | undefined
   let driver: CuaDriverInstance | undefined
   let driverInitPromise: Promise<{ readonly mod: CuaDriverModule; readonly driver: CuaDriverInstance }> | undefined
@@ -560,17 +156,18 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
             const parsedTools = parseToolRawJson(rawTools)
             const toolList = Array.isArray(parsedTools)
               ? parsedTools
-              : (isPlainRecord(parsedTools) && Array.isArray(parsedTools.tools) ? parsedTools.tools : [])
+              : (isPlainObject(parsedTools) && Array.isArray(parsedTools.tools) ? parsedTools.tools : [])
             for (const entry of toolList) {
-              if (!isPlainRecord(entry) || typeof entry.name !== 'string') continue
-              const schema = isPlainRecord(entry.inputSchema) ? entry.inputSchema : undefined
-              const props = schema !== undefined && isPlainRecord(schema.properties) ? schema.properties : undefined
+              if (!isPlainObject(entry) || typeof entry.name !== 'string') continue
+              const schema = isPlainObject(entry.inputSchema) ? entry.inputSchema : undefined
+              const props = schema !== undefined && isPlainObject(schema.properties) ? schema.properties : undefined
               if (props !== undefined && 'delivery_mode' in props) {
                 callToolDeliveryModeTools.add(entry.name)
               }
             }
-          } catch {
+          } catch (error) {
             // Best-effort tool manifest inspection; mocked drivers without listToolsJson stay compatible.
+            reportObservationUnexpectedFallback('cua-worker listToolsJson inspection', error, 'policy')
           }
           mod = loaded
           driver = instance
@@ -584,6 +181,19 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
     return driverInitPromise
   }
 
+  const recordAppsExePaths = (parsed: unknown): readonly unknown[] | undefined => {
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.apps)) return undefined
+    for (const item of parsed.apps) {
+      if (!isPlainObject(item)) continue
+      const pid = asFiniteNumber(item.pid)
+      const launchPath = asString(item.launchPath) ?? asString(item.launch_path) ?? asString(item.bundleId) ?? asString(item.name)
+      if (pid !== undefined && launchPath !== undefined && launchPath.trim().length > 0) {
+        setBoundedMapEntry(exePathByPid, Math.trunc(pid), launchPath.trim(), MAX_PID_CACHE_SIZE)
+      }
+    }
+    return parsed.apps as readonly unknown[]
+  }
+
   const refreshExePaths = async (
     instance: CuaDriverInstance,
     requestedPids: readonly number[],
@@ -594,18 +204,10 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
     }
     try {
       const res = await instance.callTool('list_apps', '{}', { signal })
-      const parsed = parseToolRawJson(res.rawJson)
-      if (!isPlainRecord(parsed) || !Array.isArray(parsed.apps)) return
-      for (const item of parsed.apps) {
-        if (!isPlainRecord(item)) continue
-        const pid = asNumber(item.pid)
-        const launchPath = asString(item.launchPath) ?? asString(item.launch_path) ?? asString(item.bundleId) ?? asString(item.name)
-        if (pid !== undefined && launchPath !== undefined && launchPath.trim().length > 0) {
-          setBoundedMapEntry(exePathByPid, Math.trunc(pid), launchPath.trim(), MAX_PID_CACHE_SIZE)
-        }
-      }
-    } catch {
+      recordAppsExePaths(parseToolRawJson(res.rawJson))
+    } catch (error) {
       // Best-effort process path enrichment; never fails window enumeration.
+      reportObservationUnexpectedFallback('cua-worker list_apps exe path enrichment', error, 'policy')
     }
   }
 
@@ -617,15 +219,11 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
         tokens.add(el.elementToken)
       }
     }
-    snapshots.set(state.snapshotId, {
+    setBoundedMapEntry(snapshots, state.snapshotId, {
       pid: state.pid,
       windowId: String(state.windowId),
       tokens,
-    })
-    if (snapshots.size > 32) {
-      const oldest = snapshots.keys().next().value
-      if (oldest !== undefined) snapshots.delete(oldest)
-    }
+    }, 32)
   }
 
   const cancel = (targetId: string, reason?: string): boolean => {
@@ -651,7 +249,9 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
       driver = undefined
       mod = undefined
       driverInitPromise = undefined
-      await current.shutdown().catch(() => undefined)
+      await current.shutdown().catch((error: unknown) => {
+        reportObservationUnexpectedFallback('cua-worker driver shutdown on reset', error, 'policy')
+      })
       current.uniffiDestroy?.()
     }
   }
@@ -662,14 +262,26 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
     parsed: unknown,
   ): void => {
     if (!res.isError) return
-    const rawError = isPlainRecord(parsed)
-      ? (typeof parsed.error === 'string'
-        ? parsed.error
-        : (typeof parsed.message === 'string' ? parsed.message : undefined))
+    const rawError = isPlainObject(parsed)
+      ? (typeof parsed.error === 'string' ? parsed.error : (typeof parsed.message === 'string' ? parsed.message : undefined))
       : undefined
     const detail = rawError?.trim() || res.text.trim() || 'callTool returned isError=true'
     throw new ObservationError('BACKEND_FAILED', `observation: driver ${performed} 调用失败 (${detail})`)
   }
+
+  const escalateUnavailable = (
+    performed: string,
+    extra: Readonly<Record<string, unknown>> = {},
+    deliveryMode = 'background',
+    reason = 'route_unavailable',
+  ): Record<string, unknown> => ({
+    performed,
+    deliveryMode,
+    escalated: true,
+    escalationTarget: 'foreground',
+    escalationReason: reason,
+    ...extra,
+  })
 
   const normalizeCallToolOutcome = (
     performed: string,
@@ -678,7 +290,7 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
     extra: Readonly<Record<string, unknown>>,
   ): Record<string, unknown> => {
     const parsed = parseToolRawJson(res.rawJson)
-    if (isPlainRecord(parsed) && isPlainRecord(parsed.escalation)) {
+    if (isPlainObject(parsed) && isPlainObject(parsed.escalation)) {
       const rawTarget = parsed.escalation.target
       const rawReason = parsed.escalation.reason
       return {
@@ -686,10 +298,10 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
         deliveryMode: deliveryModeParam,
         escalated: true,
         escalationTarget: typeof rawTarget === 'number'
-          ? mapActionTargetToEscalationTarget(rawTarget)
+          ? (ESCALATION_TARGETS[rawTarget] ?? 'foreground')
           : (typeof rawTarget === 'string' ? rawTarget : 'foreground'),
         escalationReason: typeof rawReason === 'number'
-          ? mapActionReasonToEscalationReason(rawReason)
+          ? (ESCALATION_REASONS[rawReason] ?? 'delivery_failed')
           : (typeof rawReason === 'string' ? rawReason : 'route_unavailable'),
         escalation: parsed.escalation,
         ...extra,
@@ -697,25 +309,57 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
     }
     if (
       deliveryModeParam === 'background'
-      && (
-        (isPlainRecord(parsed) && (parsed.error === 'background_unavailable' || parsed.code === 'background_unavailable'))
-        || res.text.includes('background_unavailable')
-      )
+      && ((isPlainObject(parsed) && (parsed.error === 'background_unavailable' || parsed.code === 'background_unavailable'))
+        || res.text.includes('background_unavailable'))
     ) {
-      return {
-        performed,
-        deliveryMode: deliveryModeParam,
-        escalated: true,
-        escalationTarget: 'foreground',
-        escalationReason: 'route_unavailable',
-        ...extra,
-      }
+      return escalateUnavailable(performed, extra, deliveryModeParam, 'route_unavailable')
     }
     throwIfCallToolError(performed, res, parsed)
+    return { performed, deliveryMode: deliveryModeParam, ...extra }
+  }
+
+  const resolveFastMouseFfi = (): Win32MouseFfi | null => {
+    if (options.win32MouseFfi !== undefined) return options.win32MouseFfi
+    const effectivePlatform = options.fastMousePlatform ?? process.platform
+    if (effectivePlatform !== 'win32' || options.loadCuaDriver !== undefined || process.env.VITEST !== undefined) {
+      return null
+    }
+    return loadWin32FastMouseFfi()
+  }
+
+  const resolveFastKeyboardFfi = (): Win32KeyboardFfi | null => {
+    if (options.win32KeyboardFfi !== undefined) return options.win32KeyboardFfi
+    const effectivePlatform = options.fastMousePlatform ?? process.platform
+    if (effectivePlatform !== 'win32' || options.loadCuaDriver !== undefined || process.env.VITEST !== undefined) return null
+    return createWin32KeyboardFfi()
+  }
+
+  const resolveRoiCaptureFfi = (): Win32RoiCaptureFfi | null => {
+    if (options.win32RoiFfi !== undefined) return options.win32RoiFfi
+    const effectivePlatform = options.fastMousePlatform ?? process.platform
+    if (effectivePlatform !== 'win32' || options.loadCuaDriver !== undefined || process.env.VITEST !== undefined) {
+      return null
+    }
+    return loadWin32RoiCaptureFfi()
+  }
+
+  const extractFastMouseStepCandidate = (params: Readonly<Record<string, unknown>>): FastMouseStep | undefined => {
+    const deliveryMode = asString(params.deliveryMode) ?? 'background'
+    if (deliveryMode !== 'foreground' || asBoolean(params.fastMouse) === false) return undefined
+    const elementToken = asString(params.elementToken)
+    if (elementToken !== undefined) return undefined
+    const fromZoom = asBoolean(params.fromZoom) === true && asString(params.coordinateSpace) !== 'screen'
+    if (fromZoom) return undefined
+    return toFastMouseStepFromActParams(params)
+  }
+
+  const fastMouseOptionsFromParams = (params: Readonly<Record<string, unknown>>, signal: AbortSignal) => {
+    const rawSpeed = params.mouseSpeed ?? params.speedProfile
     return {
-      performed,
-      deliveryMode: deliveryModeParam,
-      ...extra,
+      ...(isMouseSpeedProfile(rawSpeed) ? { speedProfile: rawSpeed } : {}),
+      ...(typeof params.cornerFailSafe === 'boolean' ? { cornerFailSafe: params.cornerFailSafe } : {}),
+      ...(typeof params.dryRun === 'boolean' ? { dryRun: params.dryRun } : {}),
+      signal,
     }
   }
 
@@ -723,21 +367,84 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
     params: Readonly<Record<string, unknown>>,
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> => {
-    const { mod: loadedMod, driver: instance } = await ensureDriver()
     if (signal.aborted) throw toAbortedObservationError(signal.reason)
     const actionKind = asString(params.kind) ?? ''
-    const pid = asNumber(params.pid)
+    const pid = asFiniteNumber(params.pid)
     const rawWindowId = params.windowId
-    const hasWindow = pid !== undefined && rawWindowId !== undefined
-    const windowIdBig = hasWindow ? parseBigIntWindowId(rawWindowId) : undefined
+    const windowPid = pid !== undefined ? Math.trunc(pid) : undefined
+    const targetWinId = rawWindowId !== undefined ? parseBigIntWindowId(rawWindowId) : undefined
+    const expectedExePath = asString(params.expectedExePath)
     const displayId = asString(params.displayId) ?? 'primary'
 
-    if (pid !== undefined && actionKind !== 'bring_to_front') {
-      checkTargetUipiElevation(pid)
+    if (pid !== undefined && actionKind !== 'bring_to_front') checkTargetUipiElevation(pid)
+
+    const physical = params.skydivePointer === true
+    const fastStep = extractFastMouseStepCandidate(params)
+    if (fastStep !== undefined) {
+      const fastFfi = resolveFastMouseFfi()
+      if (fastFfi !== null) {
+        const rawSpeed = params.mouseSpeed ?? params.speedProfile
+        if (physical && rawSpeed !== undefined && !isMouseSpeedProfile(rawSpeed)) {
+          throw new ObservationError('INVALID_ACTION', '控屏鼠标移动轨迹参数无效。')
+        }
+        const mouseOptions = fastMouseOptionsFromParams(params, signal)
+        const effectiveMouseOptions = physical
+          ? { ...mouseOptions, speedProfile: mouseOptions.speedProfile ?? 'instant' }
+          : mouseOptions
+        const hasCoords = fastStep.kind !== 'scroll'
+          || (fastStep.x === undefined) === (fastStep.y === undefined)
+        if (physical && !hasCoords) {
+          throw new ObservationError('INVALID_ACTION', '控屏要求指定鼠标位置和受控移动轨迹。')
+        }
+        const fastRes = await executeFastMouseBatch([fastStep], fastFfi, physical
+          ? {
+            ...effectiveMouseOptions,
+            assertHit: guardPointerOwner(pointerOwner ??= loadPointerOwner(), windowPid, targetWinId, expectedExePath),
+          }
+          : effectiveMouseOptions)
+        if (fastRes.aborted) {
+          throw new ObservationError(
+            'ABORTED',
+            fastRes.abortDetail ?? `observation: Win32 fast mouse aborted (${fastRes.abortReason ?? 'manual_abort'})`,
+          )
+        }
+        const performed = actionKind === 'move' ? 'hover' : actionKind
+        const coordMeta: Record<string, unknown> = fastStep.kind === 'drag'
+          ? { x: fastStep.x, y: fastStep.y, toX: fastStep.toX, toY: fastStep.toY }
+          : (fastStep.kind === 'scroll' ? {} : { x: fastStep.x, y: fastStep.y })
+        const abortedAfterMouse = (s: AbortSignal): boolean => s.aborted
+        return {
+          performed,
+          deliveryMode: 'foreground',
+          fastMouse: true,
+          elapsedMs: fastRes.elapsedMs,
+          finalX: fastRes.finalPos.x,
+          finalY: fastRes.finalPos.y,
+          ...(physical && fastRes.dispatchedEvents > 0 && !abortedAfterMouse(signal)
+            ? readConfirmedCursor(fastFfi, fastRes.finalPos) : undefined),
+          ...coordMeta,
+        }
+      }
     }
 
-    const cuaTarget = hasWindow && windowIdBig !== undefined
-      ? new loadedMod.ActionTarget.Window({ pid: Math.trunc(pid), windowId: windowIdBig })
+    if (physical && (params.deliveryMode !== 'foreground' || !['type_text', 'press_key', 'hotkey'].includes(actionKind))) {
+      throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', '实体鼠标驱动不可用，已取消操作。')
+    }
+    const pointerGuard = physical
+      ? guardPointerOwner(pointerOwner ??= loadPointerOwner(), windowPid, targetWinId, expectedExePath)
+      : undefined
+    pointerGuard?.()
+    if ((params.deliveryMode === 'foreground' || physical) && (actionKind === 'press_key' || actionKind === 'hotkey' || actionKind === 'type_text')) {
+      const fastKeyReceipt = await tryDispatchWin32FastKeyAction(actionKind, params, resolveFastKeyboardFfi(), signal, pointerGuard)
+      if (fastKeyReceipt !== undefined) return fastKeyReceipt
+      assertSignalNotAborted(signal)
+    }
+    const { mod: loadedMod, driver: instance } = await ensureDriver()
+    assertSignalNotAborted(signal)
+    pointerGuard?.()
+
+    const cuaTarget = windowPid !== undefined && targetWinId !== undefined
+      ? new loadedMod.ActionTarget.Window({ pid: windowPid, windowId: targetWinId })
       : new loadedMod.ActionTarget.Desktop({ displayId })
     const deliveryModeParam = asString(params.deliveryMode) ?? 'background'
     const deliveryMode = deliveryModeParam === 'foreground'
@@ -749,357 +456,218 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
       && elementToken === undefined
       && asString(params.coordinateSpace) !== 'screen'
 
-    if (actionKind === 'click') {
-      const x = asNumber(params.x) ?? 0
-      const y = asNumber(params.y) ?? 0
-      const button = asString(params.button) ?? 'left'
-      if ((fromZoom || button !== 'left') && hasWindow && windowIdBig !== undefined) {
-        const jsonPayload = serializeCallToolPayload(
-          {
-            pid: Math.trunc(pid),
+    const tokenPayload = elementToken !== undefined
+      ? { element_token: elementToken, ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}) }
+      : {}
+    const runNormalizedCallTool = async (
+      toolName: string,
+      performed: string,
+      payload: Readonly<Record<string, unknown>>,
+      extra: Readonly<Record<string, unknown>>,
+    ): Promise<Record<string, unknown>> => {
+      const res = await instance.callTool(toolName, serializeCallToolPayload(payload, targetWinId), { signal })
+      return normalizeCallToolOutcome(performed, deliveryModeParam, res, extra)
+    }
+
+    const runDriverOrCallTool = async (
+      toolPayload: Readonly<Record<string, unknown>>,
+      extra: Readonly<Record<string, unknown>>,
+      fallbackCall: () => Promise<unknown>,
+    ): Promise<Record<string, unknown>> => {
+      if (windowPid === undefined && deliveryModeParam === 'background') return escalateUnavailable(actionKind, extra)
+      if (windowPid !== undefined && targetWinId !== undefined && callToolDeliveryModeTools.has(actionKind)) {
+        return runNormalizedCallTool(actionKind, actionKind, { pid: windowPid, delivery_mode: deliveryModeParam, ...toolPayload }, extra)
+      }
+      await fallbackCall()
+      return { performed: actionKind, deliveryMode: deliveryModeParam, ...extra }
+    }
+
+    switch (actionKind) {
+      case 'click': {
+        const x = asFiniteNumber(params.x) ?? 0
+        const y = asFiniteNumber(params.y) ?? 0
+        const button = asString(params.button) ?? 'left'
+        const clickExtra = elementToken === undefined ? { x, y } : { elementToken }
+        const clickOutcomeMeta = { ...clickExtra, ...pickDefined({ snapshotId }) }
+        if ((fromZoom || button !== 'left') && windowPid !== undefined && targetWinId !== undefined) {
+          return runNormalizedCallTool('click', 'click', {
+            pid: windowPid,
             delivery_mode: deliveryModeParam,
             button,
             count: 1,
             ...(fromZoom ? { from_zoom: true } : {}),
-            ...(elementToken !== undefined
-              ? { element_token: elementToken, ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}) }
-              : { x, y }),
-          },
-          windowIdBig,
-        )
-        const res = await instance.callTool('click', jsonPayload, { signal })
-        return normalizeCallToolOutcome('click', deliveryModeParam, res, {
-          ...(elementToken === undefined ? { x, y } : { elementToken }),
-          ...(snapshotId === undefined ? {} : { snapshotId }),
-        })
-      }
-      const position = elementToken !== undefined
-        ? new loadedMod.ClickPosition.Element({ elementToken })
-        : new loadedMod.ClickPosition.Coordinates({ x, y })
-      const clickRes: CuaActionResult = await instance.click(
-        {
-          target: cuaTarget,
-          position,
-          deliveryMode,
-        },
-        { signal },
-      )
-      if (clickRes.escalation !== undefined) {
+            ...(elementToken !== undefined ? tokenPayload : { x, y }),
+          }, clickOutcomeMeta)
+        }
+        const position = elementToken !== undefined
+          ? new loadedMod.ClickPosition.Element({ elementToken })
+          : new loadedMod.ClickPosition.Coordinates({ x, y })
+        const clickRes: CuaActionResult = await instance.click({ target: cuaTarget, position, deliveryMode }, { signal })
+        if (clickRes.escalation !== undefined) {
+          return {
+            performed: 'click',
+            deliveryMode: deliveryModeParam,
+            escalated: true,
+            escalationTarget: ESCALATION_TARGETS[clickRes.escalation.target] ?? 'foreground',
+            escalationReason: ESCALATION_REASONS[clickRes.escalation.reason] ?? 'delivery_failed',
+            ...clickOutcomeMeta,
+          }
+        }
+        if (clickRes.effect === 4) {
+          return escalateUnavailable('click', clickExtra, deliveryModeParam, 'permission_required')
+        }
         return {
           performed: 'click',
-          deliveryMode: deliveryModeParam,
-          escalated: true,
-          escalationTarget: mapActionTargetToEscalationTarget(clickRes.escalation.target),
-          escalationReason: mapActionReasonToEscalationReason(clickRes.escalation.reason),
-          ...(elementToken === undefined ? { x, y } : { elementToken }),
-          ...(snapshotId === undefined ? {} : { snapshotId }),
+          deliveryMode: clickRes.delivery?.mode === loadedMod.InputDeliveryMode.Foreground ? 'foreground' : deliveryModeParam,
+          ...clickOutcomeMeta,
         }
       }
-      if (clickRes.effect === 4) {
-        return {
-          performed: 'click',
-          deliveryMode: deliveryModeParam,
-          escalated: true,
-          escalationTarget: 'foreground',
-          escalationReason: 'permission_required',
-          ...(elementToken === undefined ? { x, y } : { elementToken }),
+      case 'right_click': {
+        const x = asFiniteNumber(params.x) ?? 0
+        const y = asFiniteNumber(params.y) ?? 0
+        const clickExtra = elementToken === undefined ? { x, y } : { elementToken }
+        const clickOutcomeMeta = { ...clickExtra, ...pickDefined({ snapshotId }) }
+        if (windowPid !== undefined && targetWinId !== undefined) {
+          return runNormalizedCallTool('click', 'right_click', {
+            pid: windowPid,
+            delivery_mode: deliveryModeParam,
+            button: 'right',
+            count: 1,
+            ...(fromZoom ? { from_zoom: true } : {}),
+            ...(elementToken !== undefined ? tokenPayload : { x, y }),
+          }, clickOutcomeMeta)
         }
+        return runNormalizedCallTool('click', 'right_click', {
+          delivery_mode: deliveryModeParam,
+          button: 'right',
+          count: 1,
+          ...(elementToken !== undefined ? tokenPayload : { x, y }),
+        }, clickOutcomeMeta)
       }
-      return {
-        performed: 'click',
-        deliveryMode: clickRes.delivery?.mode === loadedMod.InputDeliveryMode.Foreground ? 'foreground' : deliveryModeParam,
-        ...(elementToken === undefined ? { x, y } : { elementToken }),
-        ...(snapshotId === undefined ? {} : { snapshotId }),
-      }
-    }
-
-    if (actionKind === 'double_click' || actionKind === 'triple_click') {
-      const x = asNumber(params.x) ?? 0
-      const y = asNumber(params.y) ?? 0
-      const button = asString(params.button) ?? 'left'
-      const toolName = actionKind === 'double_click' ? 'double_click' : 'triple_click'
-      const jsonPayload = serializeCallToolPayload(
-        {
-          ...(hasWindow ? { pid: Math.trunc(pid) } : {}),
+      case 'double_click':
+      case 'triple_click': {
+        const x = asFiniteNumber(params.x) ?? 0
+        const y = asFiniteNumber(params.y) ?? 0
+        const button = asString(params.button) ?? 'left'
+        return runNormalizedCallTool(actionKind, actionKind, {
+          ...(windowPid !== undefined && targetWinId !== undefined ? { pid: windowPid } : {}),
           delivery_mode: deliveryModeParam,
           button,
           ...(fromZoom ? { from_zoom: true } : {}),
-          ...(elementToken !== undefined
-            ? { element_token: elementToken, ...(snapshotId !== undefined ? { snapshot_id: snapshotId } : {}) }
-            : { x, y }),
-        },
-        hasWindow ? windowIdBig : undefined,
-      )
-      const res = await instance.callTool(toolName, jsonPayload, { signal })
-      return normalizeCallToolOutcome(actionKind, deliveryModeParam, res, {
-        ...(elementToken === undefined ? { x, y } : { elementToken }),
-        ...(snapshotId === undefined ? {} : { snapshotId }),
-      })
-    }
-
-    if (actionKind === 'hover') {
-      const x = asNumber(params.x) ?? 0
-      const y = asNumber(params.y) ?? 0
-      if (deliveryModeParam === 'background') {
-        return {
-          performed: 'hover',
-          deliveryMode: 'background',
-          escalated: true,
-          escalationTarget: 'foreground',
-          escalationReason: 'route_unavailable',
-          x,
-          y,
-        }
+          ...(elementToken !== undefined ? tokenPayload : { x, y }),
+        }, { ...(elementToken === undefined ? { x, y } : { elementToken }), ...pickDefined({ snapshotId }) })
       }
-      await instance.moveCursor({ x, y, target: cuaTarget }, { signal })
-      return { performed: 'hover', deliveryMode: 'foreground', x, y }
-    }
-
-    if (actionKind === 'drag') {
-      const x = asNumber(params.x) ?? 0
-      const y = asNumber(params.y) ?? 0
-      const toX = asNumber(params.toX) ?? 0
-      const toY = asNumber(params.toY) ?? 0
-      if (!hasWindow && deliveryModeParam === 'background') {
-        return {
-          performed: 'drag',
-          deliveryMode: 'background',
-          escalated: true,
-          escalationTarget: 'foreground',
-          escalationReason: 'route_unavailable',
-          x,
-          y,
-          toX,
-          toY,
-        }
+      case 'hover': {
+        const x = asFiniteNumber(params.x) ?? 0
+        const y = asFiniteNumber(params.y) ?? 0
+        if (deliveryModeParam === 'background') return escalateUnavailable('hover', { x, y })
+        await instance.moveCursor({ x, y, target: cuaTarget }, { signal })
+        return { performed: 'hover', deliveryMode: 'foreground', x, y }
       }
-      if (hasWindow && windowIdBig !== undefined && callToolDeliveryModeTools.has('drag')) {
-        const res = await instance.callTool(
-          'drag',
-          serializeCallToolPayload(
-            {
-              pid: Math.trunc(pid),
-              delivery_mode: deliveryModeParam,
-              from_x: x,
-              from_y: y,
-              to_x: toX,
-              to_y: toY,
-              ...(fromZoom ? { from_zoom: true } : {}),
-            },
-            windowIdBig,
-          ),
-          { signal },
+      case 'drag': {
+        const x = asFiniteNumber(params.x) ?? 0
+        const y = asFiniteNumber(params.y) ?? 0
+        const toX = asFiniteNumber(params.toX) ?? 0
+        const toY = asFiniteNumber(params.toY) ?? 0
+        const coords = { x, y, toX, toY }
+        return runDriverOrCallTool(
+          { from_x: x, from_y: y, to_x: toX, to_y: toY, ...(fromZoom ? { from_zoom: true } : {}) },
+          coords,
+          () => instance.drag({ startX: x, startY: y, endX: toX, endY: toY, target: cuaTarget }, { signal }),
         )
-        return normalizeCallToolOutcome('drag', deliveryModeParam, res, { x, y, toX, toY })
       }
-      await instance.drag({ startX: x, startY: y, endX: toX, endY: toY, target: cuaTarget }, { signal })
-      return { performed: 'drag', deliveryMode: deliveryModeParam, x, y, toX, toY }
-    }
-
-    if (actionKind === 'scroll') {
-      const deltaX = asNumber(params.deltaX) ?? 0
-      const deltaY = asNumber(params.deltaY) ?? 0
-      const x = asNumber(params.x) ?? 0
-      const y = asNumber(params.y) ?? 0
-      if (!hasWindow && deliveryModeParam === 'background') {
-        return {
-          performed: 'scroll',
-          deliveryMode: 'background',
-          escalated: true,
-          escalationTarget: 'foreground',
-          escalationReason: 'route_unavailable',
-        }
-      }
-      if (hasWindow && windowIdBig !== undefined && callToolDeliveryModeTools.has('scroll')) {
-        const dirName = deltaY !== 0 ? (deltaY < 0 ? 'down' : 'up') : (deltaX < 0 ? 'left' : 'right')
+      case 'scroll': {
+        const deltaX = asFiniteNumber(params.deltaX) ?? 0
+        const deltaY = asFiniteNumber(params.deltaY) ?? 0
+        const rawX = asFiniteNumber(params.x)
+        const rawY = asFiniteNumber(params.y)
+        const fallbackCursor = rawX === undefined || rawY === undefined ? resolveFastMouseFfi()?.getCursorPos() : null
+        const x = rawX ?? fallbackCursor?.x ?? 0
+        const y = rawY ?? fallbackCursor?.y ?? 0
         const amount = Math.max(1, Math.abs(Math.round(deltaY !== 0 ? deltaY : deltaX)))
-        const res = await instance.callTool(
-          'scroll',
-          serializeCallToolPayload(
-            {
-              pid: Math.trunc(pid),
-              delivery_mode: deliveryModeParam,
-              direction: dirName,
-              amount,
-              x,
-              y,
-            },
-            windowIdBig,
-          ),
-          { signal },
+        const dirName = deltaY !== 0 ? (deltaY < 0 ? 'down' : 'up') : (deltaX < 0 ? 'left' : 'right')
+        const direction = deltaY !== 0
+          ? (deltaY < 0 ? (loadedMod.ScrollDirection?.Down ?? 1) : (loadedMod.ScrollDirection?.Up ?? 0))
+          : (deltaX < 0 ? (loadedMod.ScrollDirection?.Left ?? 2) : (loadedMod.ScrollDirection?.Right ?? 3))
+        return runDriverOrCallTool(
+          { direction: dirName, amount, ...pickDefined({ x: rawX, y: rawY }) },
+          {},
+          () => instance.scroll({ x, y, direction, amount: BigInt(amount), target: cuaTarget }, { signal }),
         )
-        return normalizeCallToolOutcome('scroll', deliveryModeParam, res, {})
       }
-      const direction = deltaY !== 0
-        ? (deltaY < 0 ? (loadedMod.ScrollDirection?.Down ?? 1) : (loadedMod.ScrollDirection?.Up ?? 0))
-        : (deltaX < 0 ? (loadedMod.ScrollDirection?.Left ?? 2) : (loadedMod.ScrollDirection?.Right ?? 3))
-      await instance.scroll(
-        {
-          x,
-          y,
-          direction,
-          amount: BigInt(Math.max(1, Math.abs(Math.round(deltaY !== 0 ? deltaY : deltaX)))),
-          target: cuaTarget,
-        },
-        { signal },
-      )
-      return { performed: 'scroll', deliveryMode: deliveryModeParam }
-    }
-
-    if (actionKind === 'type_text') {
-      const text = asString(params.text) ?? ''
-      if (!hasWindow && deliveryModeParam === 'background') {
-        return {
-          performed: 'type_text',
-          deliveryMode: 'background',
-          escalated: true,
-          escalationTarget: 'foreground',
-          escalationReason: 'route_unavailable',
-          length: text.length,
+      case 'type_text': {
+        const text = asString(params.text) ?? ''
+        const typePart = (part: string) => runDriverOrCallTool(
+          { text: part, ...tokenPayload },
+          { length: part.length },
+          () => instance.typeText({ text: part, target: cuaTarget }, { signal }),
+        )
+        if (!pointerGuard || text.length <= FOREGROUND_TEXT_CHUNK_UNITS) return typePart(text)
+        // A missing native fast path must not create an uninterruptible driver fallback.
+        let start = 0
+        while (start < text.length) {
+          if (start) {
+            await yieldForInput()
+            assertSignalNotAborted(signal)
+            pointerGuard()
+          }
+          let end = Math.min(text.length, start + FOREGROUND_TEXT_CHUNK_UNITS)
+          const last = text.charCodeAt(end - 1)
+          if (end < text.length && ((last >= 0xd800 && last <= 0xdbff) || (last === 13 && text.charCodeAt(end) === 10))) end--
+          const result = await typePart(text.slice(start, end))
+          if (result.escalated === true) {
+            if (!start) return result
+            throw new ObservationError('CONTROL_DENIED', '部分文字已输入，禁止自动重放。')
+          }
+          start = end
         }
+        return { performed: 'type_text', deliveryMode: deliveryModeParam, length: text.length }
       }
-      if (hasWindow && windowIdBig !== undefined && callToolDeliveryModeTools.has('type_text')) {
+      case 'press_key': {
+        const key = asString(params.key) ?? ''
+        return runDriverOrCallTool({ key }, { key }, () => instance.pressKey({ key, target: cuaTarget }, { signal }))
+      }
+      case 'hotkey': {
+        const keys = Array.isArray(params.keys) ? params.keys.filter((k): k is string => typeof k === 'string') : []
+        return runDriverOrCallTool({ keys }, {}, () => instance.hotkey({ keys, target: cuaTarget }, { signal }))
+      }
+      case 'invoke_element':
+      case 'set_value': {
+        const isSetValue = actionKind === 'set_value'
+        const text = asString(params.text) ?? ''
         const res = await instance.callTool(
-          'type_text',
+          actionKind,
           serializeCallToolPayload(
             {
-              pid: Math.trunc(pid),
+              ...(windowPid !== undefined && targetWinId !== undefined ? { pid: windowPid } : {}),
               delivery_mode: deliveryModeParam,
-              text,
-              ...(elementToken === undefined ? {} : { element_token: elementToken }),
-              ...(snapshotId === undefined ? {} : { snapshot_id: snapshotId }),
+              ...tokenPayload,
+              ...pickDefined({
+                automationId: asString(params.automationId),
+                name: asString(params.name),
+                controlType: asString(params.controlType),
+                ...(isSetValue ? { value: text } : { pattern: asString(params.pattern) }),
+              }),
             },
-            windowIdBig,
+            targetWinId,
           ),
           { signal },
         )
-        return normalizeCallToolOutcome('type_text', deliveryModeParam, res, { length: text.length })
+        return normalizeCallToolOutcome(
+          actionKind,
+          deliveryModeParam,
+          res,
+          isSetValue ? { valueLength: text.length } : {},
+        )
       }
-      await instance.typeText({ text, target: cuaTarget }, { signal })
-      return { performed: 'type_text', length: text.length, deliveryMode: deliveryModeParam }
-    }
-
-    if (actionKind === 'press_key') {
-      const key = asString(params.key) ?? ''
-      if (!hasWindow && deliveryModeParam === 'background') {
-        return {
-          performed: 'press_key',
-          deliveryMode: 'background',
-          escalated: true,
-          escalationTarget: 'foreground',
-          escalationReason: 'route_unavailable',
-          key,
+      case 'bring_to_front': {
+        if (windowPid !== undefined && targetWinId !== undefined) {
+          const res = await instance.callTool('bring_to_front', serializeCallToolPayload({ pid: windowPid }, targetWinId), { signal })
+          throwIfCallToolError('bring_to_front', res, parseToolRawJson(res.rawJson))
+          return { performed: 'bring_to_front' }
         }
+        break
       }
-      if (hasWindow && windowIdBig !== undefined && callToolDeliveryModeTools.has('press_key')) {
-        const res = await instance.callTool(
-          'press_key',
-          serializeCallToolPayload(
-            {
-              pid: Math.trunc(pid),
-              delivery_mode: deliveryModeParam,
-              key,
-            },
-            windowIdBig,
-          ),
-          { signal },
-        )
-        return normalizeCallToolOutcome('press_key', deliveryModeParam, res, { key })
-      }
-      await instance.pressKey({ key, target: cuaTarget }, { signal })
-      return { performed: 'press_key', key, deliveryMode: deliveryModeParam }
-    }
-
-    if (actionKind === 'hotkey') {
-      const keys = Array.isArray(params.keys)
-        ? params.keys.filter((k): k is string => typeof k === 'string')
-        : []
-      if (!hasWindow && deliveryModeParam === 'background') {
-        return {
-          performed: 'hotkey',
-          deliveryMode: 'background',
-          escalated: true,
-          escalationTarget: 'foreground',
-          escalationReason: 'route_unavailable',
-        }
-      }
-      if (hasWindow && windowIdBig !== undefined && callToolDeliveryModeTools.has('hotkey')) {
-        const res = await instance.callTool(
-          'hotkey',
-          serializeCallToolPayload(
-            {
-              pid: Math.trunc(pid),
-              delivery_mode: deliveryModeParam,
-              keys,
-            },
-            windowIdBig,
-          ),
-          { signal },
-        )
-        return normalizeCallToolOutcome('hotkey', deliveryModeParam, res, {})
-      }
-      await instance.hotkey({ keys, target: cuaTarget }, { signal })
-      return { performed: 'hotkey', deliveryMode: deliveryModeParam }
-    }
-
-    if (actionKind === 'invoke_element') {
-      const automationId = asString(params.automationId)
-      const name = asString(params.name)
-      const controlType = asString(params.controlType)
-      const pattern = asString(params.pattern)
-      const res = await instance.callTool(
-        'invoke_element',
-        serializeCallToolPayload(
-          {
-            ...(hasWindow ? { pid: Math.trunc(pid) } : {}),
-            ...(elementToken === undefined ? {} : { element_token: elementToken }),
-            ...(snapshotId === undefined ? {} : { snapshot_id: snapshotId }),
-            ...(automationId === undefined ? {} : { automationId }),
-            ...(name === undefined ? {} : { name }),
-            ...(controlType === undefined ? {} : { controlType }),
-            ...(pattern === undefined ? {} : { pattern }),
-          },
-          hasWindow ? windowIdBig : undefined,
-        ),
-        { signal },
-      )
-      throwIfCallToolError('invoke_element', res, parseToolRawJson(res.rawJson))
-      return { performed: 'invoke_element', deliveryMode: deliveryModeParam }
-    }
-
-    if (actionKind === 'set_value') {
-      const text = asString(params.text) ?? ''
-      const automationId = asString(params.automationId)
-      const name = asString(params.name)
-      const controlType = asString(params.controlType)
-      const res = await instance.callTool(
-        'set_value',
-        serializeCallToolPayload(
-          {
-            ...(hasWindow ? { pid: Math.trunc(pid) } : {}),
-            ...(elementToken === undefined ? {} : { element_token: elementToken }),
-            ...(snapshotId === undefined ? {} : { snapshot_id: snapshotId }),
-            ...(automationId === undefined ? {} : { automationId }),
-            ...(name === undefined ? {} : { name }),
-            ...(controlType === undefined ? {} : { controlType }),
-            value: text,
-          },
-          hasWindow ? windowIdBig : undefined,
-        ),
-        { signal },
-      )
-      throwIfCallToolError('set_value', res, parseToolRawJson(res.rawJson))
-      return { performed: 'set_value', valueLength: text.length, deliveryMode: deliveryModeParam }
-    }
-
-    if (actionKind === 'bring_to_front' && hasWindow && windowIdBig !== undefined) {
-      const res = await instance.callTool(
-        'bring_to_front',
-        serializeCallToolPayload({ pid: Math.trunc(pid) }, windowIdBig),
-        { signal },
-      )
-      throwIfCallToolError('bring_to_front', res, parseToolRawJson(res.rawJson))
-      return { performed: 'bring_to_front' }
     }
 
     throw new ObservationError('INVALID_ACTION', `observation: worker 不支持的动作 "${actionKind}"`)
@@ -1110,23 +678,21 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
     signal: AbortSignal,
   ): Promise<unknown> => {
     const params = req.params ?? {}
+    const readyDriver = async (abortSignal: AbortSignal) => {
+      const loaded = await ensureDriver()
+      assertSignalNotAborted(abortSignal)
+      return loaded
+    }
+
     switch (req.op) {
-      case 'cancel': {
-        const targetId = asString(params.targetId) ?? ''
-        return { cancelled: cancel(targetId, asString(params.reason)) }
-      }
+      case 'cancel':
+        return { cancelled: cancel(asString(params.targetId) ?? '', asString(params.reason)) }
       case 'health': {
         const probeDriver = asBoolean(params.probeDriver) === true
         if (!probeDriver && driver === undefined) {
-          return {
-            ok: true,
-            workerPid: process.pid,
-            driverLoaded: false,
-            available: false,
-          }
+          return { ok: true, workerPid: process.pid, driverLoaded: false, available: false }
         }
-        const loaded = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
+        const loaded = await readyDriver(signal)
         const meta = await loaded.driver.metadata({ signal })
         return {
           ok: true,
@@ -1138,136 +704,133 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
         }
       }
       case 'list_apps': {
-        const { driver: instance } = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
+        const { driver: instance } = await readyDriver(signal)
         const out = await instance.callTool('list_apps', '{}', { signal })
-        const parsed = parseToolRawJson(out.rawJson)
-        if (isPlainRecord(parsed) && Array.isArray(parsed.apps)) {
-          for (const item of parsed.apps) {
-            if (!isPlainRecord(item)) continue
-            const pid = asNumber(item.pid)
-            const launchPath = asString(item.launchPath) ?? asString(item.launch_path) ?? asString(item.name)
-            if (pid !== undefined && launchPath !== undefined && launchPath.trim().length > 0) {
-              setBoundedMapEntry(exePathByPid, Math.trunc(pid), launchPath.trim(), MAX_PID_CACHE_SIZE)
-            }
-          }
-          return { apps: parsed.apps }
-        }
-        return { apps: [], rawText: out.text }
+        const apps = recordAppsExePaths(parseToolRawJson(out.rawJson))
+        return apps !== undefined ? { apps } : { apps: [], rawText: out.text }
       }
       case 'list_windows': {
-        const { driver: instance } = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
-        const pid = asNumber(params.pid)
-        const onScreenOnly = asBoolean(params.onScreenOnly)
+        const { driver: instance } = await readyDriver(signal)
+        const pid = asFiniteNumber(params.pid)
         const out = await instance.listWindows(
-          {
-            ...(pid === undefined ? {} : { pid: Math.trunc(pid) }),
-            ...(onScreenOnly === undefined ? {} : { onScreenOnly }),
-          },
+          pickDefined({ pid: pid === undefined ? undefined : Math.trunc(pid), onScreenOnly: asBoolean(params.onScreenOnly) }),
           { signal },
         )
-        checkAborted(signal)
+        assertSignalNotAborted(signal)
         if (asBoolean(params.includeExePath) === true) {
           const unprobedPids = out.windows
             .map(w => w.pid)
             .filter((p): p is number => p !== undefined && p > 0 && !exePathByPid.has(p) && !exePathProbedPids.has(p))
-          if (unprobedPids.length > 0) {
-            await refreshExePaths(instance, unprobedPids, signal)
-          }
+          if (unprobedPids.length > 0) await refreshExePaths(instance, unprobedPids, signal)
         }
         let maxZ: bigint | undefined
         for (const win of out.windows) {
-          if (win.zIndex !== undefined && (maxZ === undefined || win.zIndex > maxZ)) {
-            maxZ = win.zIndex
-          }
+          if (win.zIndex !== undefined && (maxZ === undefined || win.zIndex > maxZ)) maxZ = win.zIndex
         }
+        const useNativeDesktop = process.platform === 'win32'
+          && options.loadCuaDriver === undefined
+          && process.env.VITEST === undefined
+        const liveForegroundHwnd = useNativeDesktop ? loadWin32DesktopCaptureFfi()?.getForegroundHwnd() : undefined
+        const foregroundWindowId = selectVisibleForegroundWindow(out.windows, liveForegroundHwnd)
+        return { windows: out.windows.map(win => serializeCuaWindow(win, maxZ, exePathByPid, foregroundWindowId)) }
+      }
+      case 'get_desktop_state': {
+        const scope = asString(params.scope) === 'all' ? 'all' : 'primary'
+        const rawMonitor = asFiniteNumber(params.monitorIndex)
+        const monitorIndex = rawMonitor !== undefined && Number.isInteger(rawMonitor) && rawMonitor >= 1
+          ? rawMonitor
+          : undefined
+        const maxDimension = clampInt(Math.trunc(asFiniteNumber(params.maxDimension) ?? 1280), 64, 4096)
+        const useNativeDesktop = process.platform === 'win32'
+          && options.loadCuaDriver === undefined
+          && process.env.VITEST === undefined
+        const focusWindowId = monitorIndex === undefined ? asString(params.focusWindowId) : undefined
+        if (useNativeDesktop) {
+          const nativeShot = await captureWin32DesktopState({
+            scope,
+            maxDimension,
+            ...(monitorIndex === undefined ? {} : { monitorIndex }),
+            ...(focusWindowId ? { focusWindowId } : {}),
+          })
+          if (nativeShot.available) return nativeShot
+        }
+        const { driver: instance } = await readyDriver(signal)
+        if (typeof instance.getDesktopState !== 'function') {
+          return { available: false, images: [] } satisfies SerializedDesktopState
+        }
+        const ds = await instance.getDesktopState({ includeScreenshot: true, maxDimension }, { signal })
+        assertSignalNotAborted(signal)
+        const img = ds.images?.[0]
+        if (ds.isError || img === undefined || img.dataBase64.trim().length === 0) {
+          return { available: false, images: [] } satisfies SerializedDesktopState
+        }
+        const meta = typeof ds.structuredJson === 'string' ? parseToolRawJson(ds.structuredJson) : undefined
+        const metaObj = isPlainObject(meta) ? meta : undefined
+        const cropWidth = asFiniteNumber(metaObj?.screen_width) ?? asFiniteNumber(metaObj?.screenshot_width)
+        const cropHeight = asFiniteNumber(metaObj?.screen_height) ?? asFiniteNumber(metaObj?.screenshot_height)
+        const screenshotWidth = asFiniteNumber(metaObj?.screenshot_width) ?? cropWidth
+        const screenshotHeight = asFiniteNumber(metaObj?.screenshot_height) ?? cropHeight
         return {
-          windows: out.windows.map(win => serializeCuaWindow(win, maxZ, exePathByPid)),
-        }
+          available: true,
+          captureLeft: 0,
+          captureTop: 0,
+          ...pickDefined({
+            cropWidth: cropWidth !== undefined ? Math.max(1, Math.round(cropWidth)) : undefined,
+            cropHeight: cropHeight !== undefined ? Math.max(1, Math.round(cropHeight)) : undefined,
+            screenshotWidth: screenshotWidth !== undefined ? Math.max(1, Math.round(screenshotWidth)) : undefined,
+            screenshotHeight: screenshotHeight !== undefined ? Math.max(1, Math.round(screenshotHeight)) : undefined,
+          }),
+          images: [{ mimeType: img.mimeType, dataBase64: img.dataBase64 }],
+        } satisfies SerializedDesktopState
       }
       case 'get_window_state': {
-        const { driver: instance } = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
-        const pid = Math.trunc(asNumber(params.pid) ?? 0)
-        const windowId = parseBigIntWindowId(params.windowId)
-        const query = asString(params.query)
-        const includeAccessibilityTree = asBoolean(params.includeAccessibilityTree)
-        const includeScreenshot = asBoolean(params.includeScreenshot)
-        const maxElements = asNumber(params.maxElements) ?? 300
-        const maxDepth = asNumber(params.maxDepth) ?? 32
-        const maxDimension = asNumber(params.maxDimension)
+        const { driver: instance } = await readyDriver(signal)
+        const maxDimension = asFiniteNumber(params.maxDimension)
         const state = await instance.getWindowState(
           {
-            pid,
-            windowId,
-            ...(query === undefined ? {} : { query }),
-            ...(includeAccessibilityTree === undefined ? {} : { includeAccessibilityTree }),
-            ...(includeScreenshot === undefined ? {} : { includeScreenshot }),
-            maxElements: Math.trunc(maxElements),
-            maxDepth: Math.trunc(maxDepth),
-            ...(maxDimension === undefined ? {} : { maxDimension: Math.trunc(maxDimension) }),
+            pid: Math.trunc(asFiniteNumber(params.pid) ?? 0),
+            windowId: parseBigIntWindowId(params.windowId),
+            maxElements: Math.trunc(asFiniteNumber(params.maxElements) ?? 300),
+            maxDepth: Math.trunc(asFiniteNumber(params.maxDepth) ?? 32),
+            ...pickDefined({
+              query: asString(params.query),
+              includeAccessibilityTree: asBoolean(params.includeAccessibilityTree),
+              includeScreenshot: asBoolean(params.includeScreenshot),
+              maxDimension: maxDimension === undefined ? undefined : Math.trunc(maxDimension),
+            }),
           },
           { signal },
         )
-        checkAborted(signal)
+        assertSignalNotAborted(signal)
         recordSnapshotTokens(state)
         return serializeCuaWindowState(state)
       }
       case 'zoom': {
-        const { driver: instance } = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
-        const pid = Math.trunc(asNumber(params.pid) ?? 0)
+        const { driver: instance } = await readyDriver(signal)
+        const pid = Math.trunc(asFiniteNumber(params.pid) ?? 0)
         const windowIdBig = parseBigIntWindowId(params.windowId)
         const windowIdStr = String(windowIdBig)
-        const x1 = asNumber(params.x1) ?? 0
-        const y1 = asNumber(params.y1) ?? 0
-        const x2 = asNumber(params.x2) ?? 0
-        const y2 = asNumber(params.y2) ?? 0
-        const toolResult = await instance.callTool(
-          'zoom',
-          serializeCallToolPayload({ pid, x1, y1, x2, y2 }, windowIdBig),
-          { signal },
-        )
-        checkAborted(signal)
+        const x1 = asFiniteNumber(params.x1) ?? 0
+        const y1 = asFiniteNumber(params.y1) ?? 0
+        const x2 = asFiniteNumber(params.x2) ?? 0
+        const y2 = asFiniteNumber(params.y2) ?? 0
+        const toolResult = await instance.callTool('zoom', serializeCallToolPayload({ pid, x1, y1, x2, y2 }, windowIdBig), { signal })
+        assertSignalNotAborted(signal)
         zoomSeq += 1
         const zoomId = `zoom_${String(zoomSeq)}`
-        zooms.set(zoomId, {
-          zoomId,
-          pid,
-          windowId: windowIdStr,
-          x1,
-          y1,
-          x2,
-          y2,
-        })
-        if (zooms.size > 16) {
-          const oldest = zooms.keys().next().value
-          if (oldest !== undefined) zooms.delete(oldest)
-        }
+        setBoundedMapEntry(zooms, zoomId, { zoomId, pid, windowId: windowIdStr, x1, y1, x2, y2 }, 16)
         return {
-          zoomId,
-          pid,
-          windowId: windowIdStr,
-          x1,
-          y1,
-          x2,
-          y2,
-          text: toolResult.text,
-          rawJson: toolResult.rawJson,
-          isError: toolResult.isError,
-          parsed: parseToolRawJson(toolResult.rawJson),
+          zoomId, pid, windowId: windowIdStr, x1, y1, x2, y2,
+          text: toolResult.text, rawJson: toolResult.rawJson, isError: toolResult.isError, parsed: parseToolRawJson(toolResult.rawJson),
         }
       }
       case 'verify_state': {
-        const { driver: instance } = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
-        const pid = Math.trunc(asNumber(params.pid) ?? 0)
+        const { driver: instance } = await readyDriver(signal)
+        const pid = Math.trunc(asFiniteNumber(params.pid) ?? 0)
         const windowIdBig = parseBigIntWindowId(params.windowId)
         const expect = Array.isArray(params.expect) ? params.expect : []
-        const timeoutMs = asNumber(params.timeoutMs)
-        const stableSamples = asNumber(params.stableSamples)
-        const includeScreenshot = asBoolean(params.includeScreenshot)
+        const timeoutMs = asFiniteNumber(params.timeoutMs)
+        const stableSamples = asFiniteNumber(params.stableSamples)
         try {
           const toolResult = await instance.callTool(
             'verify_state',
@@ -1275,174 +838,180 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
               {
                 pid,
                 expect,
-                ...(timeoutMs === undefined ? {} : { timeout_ms: Math.trunc(timeoutMs) }),
-                ...(stableSamples === undefined ? {} : { stable_samples: Math.trunc(stableSamples) }),
-                ...(includeScreenshot === undefined ? {} : { include_screenshot: includeScreenshot }),
+                ...pickDefined({
+                  timeout_ms: timeoutMs === undefined ? undefined : Math.trunc(timeoutMs),
+                  stable_samples: stableSamples === undefined ? undefined : Math.trunc(stableSamples),
+                  include_screenshot: asBoolean(params.includeScreenshot),
+                }),
               },
               windowIdBig,
             ),
             { signal },
           )
           const parsed = parseToolRawJson(toolResult.rawJson)
-          if (isPlainRecord(parsed)) {
-            return {
-              ok: !toolResult.isError,
-              ...parsed,
-              rawText: toolResult.text,
-            }
-          }
-          return {
-            ok: !toolResult.isError,
-            status: toolResult.isError ? 2 : 0,
-            stable: !toolResult.isError,
-            rawText: toolResult.text,
-          }
+          if (isPlainObject(parsed)) return { ok: !toolResult.isError, ...parsed, rawText: toolResult.text }
+          return { ok: !toolResult.isError, status: toolResult.isError ? 2 : 0, stable: !toolResult.isError, rawText: toolResult.text }
         } catch (err: unknown) {
-          checkAborted(signal)
+          assertSignalNotAborted(signal)
           // Timeout or driver verification unavailability degrades to VerificationStatus.Unknown (2) without killing the persistent worker.
-          return {
-            ok: false,
-            status: 2,
-            stable: false,
-            reason: err instanceof Error ? err.message : String(err),
-          }
+          return { ok: false, status: 2, stable: false, reason: errorMessage(err) }
         }
       }
-      case 'act': {
+      case 'act':
         return await executeActParams(params, signal)
-      }
       case 'batch_act': {
         const steps: readonly unknown[] = Array.isArray(params.steps) ? params.steps : []
-        const sharedPid = asNumber(params.pid)
-        const sharedWindowId = params.windowId
-        const sharedDisplayId = asString(params.displayId)
-        const sharedDeliveryMode = asString(params.deliveryMode)
+        const sharedBase = pickDefined({
+          pid: asFiniteNumber(params.pid),
+          windowId: params.windowId,
+          displayId: asString(params.displayId),
+          deliveryMode: asString(params.deliveryMode),
+          fastMouse: asBoolean(params.fastMouse),
+          mouseSpeed: isMouseSpeedProfile(params.mouseSpeed) ? params.mouseSpeed : undefined,
+          cornerFailSafe: asBoolean(params.cornerFailSafe),
+          dryRun: asBoolean(params.dryRun),
+        })
         const completedSteps: Readonly<Record<string, unknown>>[] = []
+        const failBatch = (stepIndex: number, action: string, code: string, error: string) => ({
+          batchSucceeded: false, totalSteps: steps.length, completedCount: completedSteps.length, completedSteps,
+          failedStep: { stepIndex, action, code, error },
+        })
+        const fastFfi = resolveFastMouseFfi()
         for (let idx = 0; idx < steps.length; idx += 1) {
-          checkAborted(signal)
+          assertSignalNotAborted(signal)
           const rawStep = steps[idx]
-          if (!isPlainRecord(rawStep)) {
-            return {
-              batchSucceeded: false,
-              totalSteps: steps.length,
-              completedCount: completedSteps.length,
-              completedSteps,
-              failedStep: {
-                stepIndex: idx,
-                action: 'wait',
-                code: 'INVALID_ACTION',
-                error: 'observation: batch 步骤格式无效',
-              },
+          if (!isPlainObject(rawStep)) return failBatch(idx, 'wait', 'INVALID_ACTION', 'observation: batch 步骤格式无效')
+          const mergedFirst = { ...sharedBase, ...rawStep }
+          const firstFast = fastFfi !== null ? extractFastMouseStepCandidate(mergedFirst) : undefined
+          if (fastFfi !== null && firstFast !== undefined) {
+            const runSteps: FastMouseStep[] = [firstFast]
+            const runKinds: string[] = [asString(rawStep.kind) ?? firstFast.kind]
+            const runPids: Array<number | undefined> = [asFiniteNumber(mergedFirst.pid)]
+            let endIdx = idx + 1
+            while (endIdx < steps.length) {
+              const nextRaw = steps[endIdx]
+              if (!isPlainObject(nextRaw)) break
+              const nextMerged = { ...sharedBase, ...nextRaw }
+              const nextFast = extractFastMouseStepCandidate(nextMerged)
+              if (nextFast === undefined) break
+              runSteps.push(nextFast)
+              runKinds.push(asString(nextRaw.kind) ?? nextFast.kind)
+              runPids.push(asFiniteNumber(nextMerged.pid))
+              endIdx += 1
+            }
+            let completedInRun = 0
+            try {
+              for (const stepPid of runPids) {
+                if (stepPid !== undefined) checkTargetUipiElevation(stepPid)
+              }
+              const fastBatch = await executeFastMouseBatch(runSteps, fastFfi, {
+                ...fastMouseOptionsFromParams(mergedFirst, signal),
+                onStepComplete: (done) => {
+                  completedInRun = done + 1
+                  const doneKind = runKinds[done] ?? 'move'
+                  completedSteps.push({
+                    stepIndex: idx + done,
+                    action: doneKind,
+                    performed: doneKind === 'move' ? 'hover' : doneKind,
+                    deliveryMode: 'foreground',
+                    fastMouse: true,
+                  })
+                },
+              })
+              if (fastBatch.aborted) {
+                if (signal.aborted) throw toAbortedObservationError(signal.reason)
+                const failedIdx = idx + completedInRun
+                const failedKind = runKinds[completedInRun] ?? 'move'
+                return failBatch(
+                  failedIdx,
+                  failedKind,
+                  'ABORTED',
+                  fastBatch.abortDetail ?? `observation: Win32 fast mouse aborted (${fastBatch.abortReason ?? 'manual_abort'})`,
+                )
+              }
+              idx = endIdx - 1
+              continue
+            } catch (err: unknown) {
+              if (signal.aborted) throw toAbortedObservationError(signal.reason)
+              const obsErr = err instanceof ObservationError ? err : new ObservationError('BACKEND_FAILED', errorMessage(err))
+              return failBatch(idx + completedInRun, runKinds[completedInRun] ?? 'move', obsErr.code, obsErr.message)
             }
           }
+
           const stepAction = asString(rawStep.kind) ?? 'wait'
           try {
             if (stepAction === 'wait') {
-              const durationMs = Math.max(50, Math.min(5000, Math.trunc(asNumber(rawStep.durationMs) ?? 250)))
-              await new Promise<void>((resolveWait, rejectWait) => {
-                if (signal.aborted) {
-                  rejectWait(toAbortedObservationError(signal.reason))
-                  return
-                }
-                const timer = setTimeout(() => {
-                  signal.removeEventListener('abort', onAbort)
-                  resolveWait()
-                }, durationMs)
-                const onAbort = (): void => {
-                  clearTimeout(timer)
-                  rejectWait(toAbortedObservationError(signal.reason))
-                }
-                signal.addEventListener('abort', onAbort, { once: true })
-              })
+              await waitWithAbortSignal(clampInt(asFiniteNumber(rawStep.durationMs) ?? 250, 50, 5000), signal)
               completedSteps.push({ stepIndex: idx, action: 'wait', performed: 'wait' })
             } else {
-              const stepParams: Record<string, unknown> = {
-                ...(sharedPid === undefined ? {} : { pid: sharedPid }),
-                ...(sharedWindowId === undefined ? {} : { windowId: sharedWindowId }),
-                ...(sharedDisplayId === undefined ? {} : { displayId: sharedDisplayId }),
-                ...(sharedDeliveryMode === undefined ? {} : { deliveryMode: sharedDeliveryMode }),
-                ...rawStep,
-              }
-              const stepResult = await executeActParams(stepParams, signal)
+              const stepResult = await executeActParams(mergedFirst, signal)
               if (stepResult.escalated === true) {
-                const reasonText = typeof stepResult.escalationReason === 'string'
-                  ? stepResult.escalationReason
-                  : 'route_unavailable'
-                return {
-                  batchSucceeded: false,
-                  totalSteps: steps.length,
-                  completedCount: completedSteps.length,
-                  completedSteps,
-                  failedStep: {
-                    stepIndex: idx,
-                    action: stepAction,
-                    code: 'CONTROL_DENIED',
-                    error: `observation: 后台控制未送达，需要升级为前台输入 (${reasonText})`,
-                  },
-                }
+                const reasonText = typeof stepResult.escalationReason === 'string' ? stepResult.escalationReason : 'route_unavailable'
+                return failBatch(idx, stepAction, 'CONTROL_DENIED', `observation: 后台控制未送达，需要升级为前台输入 (${reasonText})`)
               }
-              completedSteps.push({
-                stepIndex: idx,
-                action: stepAction,
-                ...stepResult,
-              })
+              completedSteps.push({ stepIndex: idx, action: stepAction, ...stepResult })
             }
           } catch (err: unknown) {
             if (signal.aborted) throw toAbortedObservationError(signal.reason)
-            const obsErr = err instanceof ObservationError
-              ? err
-              : new ObservationError('BACKEND_FAILED', err instanceof Error ? err.message : String(err))
-            return {
-              batchSucceeded: false,
-              totalSteps: steps.length,
-              completedCount: completedSteps.length,
-              completedSteps,
-              failedStep: {
-                stepIndex: idx,
-                action: stepAction,
-                code: obsErr.code,
-                error: obsErr.message,
-              },
-            }
+            const obsErr = err instanceof ObservationError ? err : new ObservationError('BACKEND_FAILED', errorMessage(err))
+            return failBatch(idx, stepAction, obsErr.code, obsErr.message)
           }
         }
-        return {
-          batchSucceeded: true,
-          totalSteps: steps.length,
-          completedCount: completedSteps.length,
-          completedSteps,
+        return { batchSucceeded: true, totalSteps: steps.length, completedCount: completedSteps.length, completedSteps }
+      }
+      case 'fast_mouse_batch': {
+        const pid = asFiniteNumber(params.pid)
+        if (pid !== undefined) checkTargetUipiElevation(pid)
+        const fastSteps = parseFastMouseSteps(params.steps)
+        const ffi = resolveFastMouseFfi()
+        if (ffi === null) {
+          throw new ObservationError(
+            'ACTION_DRIVER_UNAVAILABLE',
+            'observation: 当前环境未启用 Win32 fast_mouse_batch 硬件直连驱动',
+          )
         }
+        return await executeFastMouseBatch(fastSteps, ffi, fastMouseOptionsFromParams(params, signal))
+      }
+      case 'roi_diff_capture': {
+        const x = asFiniteNumber(params.x) ?? 0
+        const y = asFiniteNumber(params.y) ?? 0
+        const radius = asFiniteNumber(params.radius)
+        const ffi = resolveRoiCaptureFfi()
+        const sample = captureRoiGrayscale(x, y, {
+          ...(radius === undefined ? {} : { radius }),
+          ffi,
+        })
+        if (sample === undefined) {
+          return { available: false, fallbackUsed: true } satisfies CuaWorkerRoiCaptureResult
+        }
+        return {
+          available: true,
+          fallbackUsed: sample.fallbackUsed,
+          roiBounds: sample.roiBounds,
+          captureMs: sample.captureMs,
+          lumaBase64: Buffer.from(sample.luma).toString('base64'),
+        } satisfies CuaWorkerRoiCaptureResult
       }
       case 'browser_tool': {
-        const { driver: instance } = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
-        const toolName = asString(params.toolName) ?? ''
-        const args = isPlainRecord(params.args) ? params.args : {}
-        const toolResult = await instance.callTool(toolName, JSON.stringify(args), { signal })
+        const { driver: instance } = await readyDriver(signal)
+        const argsJson = JSON.stringify(isPlainObject(params.args) ? params.args : {})
+        const toolResult = await instance.callTool(asString(params.toolName) ?? '', argsJson, { signal })
         return {
-          text: toolResult.text,
-          rawJson: toolResult.rawJson,
-          isError: toolResult.isError,
-          parsed: parseToolRawJson(toolResult.rawJson),
+          text: toolResult.text, rawJson: toolResult.rawJson, isError: toolResult.isError, parsed: parseToolRawJson(toolResult.rawJson),
         }
       }
       case 'cursor_control': {
-        const { driver: instance } = await ensureDriver()
-        if (signal.aborted) throw toAbortedObservationError(signal.reason)
+        const { driver: instance } = await readyDriver(signal)
         const action = asString(params.action) ?? 'state'
         const session = asString(params.session) ?? 'avenlo'
         if (action === 'enabled') {
-          const enabled = asBoolean(params.enabled) ?? false
-          cursorEnabled = enabled
-          const res = await instance.callTool('set_agent_cursor_enabled', JSON.stringify({ session, enabled }), { signal })
-          return { ok: !res.isError, enabled, rawText: res.text }
+          cursorEnabled = asBoolean(params.enabled) ?? false
+          const res = await instance.callTool('set_agent_cursor_enabled', JSON.stringify({ session, enabled: cursorEnabled }), { signal })
+          return { ok: !res.isError, enabled: cursorEnabled, rawText: res.text }
         }
-        if (action === 'motion') {
-          const res = await instance.callTool('set_agent_cursor_motion', JSON.stringify({ session, ...params }), { signal })
-          return { ok: !res.isError, rawText: res.text }
-        }
-        if (action === 'theme') {
-          const res = await instance.callTool('set_agent_cursor_theme', JSON.stringify({ session, ...params }), { signal })
+        if (action === 'motion' || action === 'theme') {
+          const toolName = action === 'motion' ? 'set_agent_cursor_motion' : 'set_agent_cursor_theme'
+          const res = await instance.callTool(toolName, JSON.stringify({ session, ...params }), { signal })
           return { ok: !res.isError, rawText: res.text }
         }
         const res = await instance.callTool('get_agent_cursor_state', JSON.stringify({ session }), { signal })
@@ -1460,7 +1029,7 @@ export function createCuaWorkerDispatcher(options: CuaWorkerDispatcherOptions = 
           ? options.releaseOsModifiers()
           : (loadWin32ModifierReleaser()?.releaseAll() ?? false)
         return {
-          released: true,
+          released: osReleased,
           osReleased,
           abortedCount,
           modifiers: ['Control', 'Shift', 'Alt', 'Meta'],
@@ -1521,6 +1090,9 @@ function serializeWorkerError(error: unknown): { readonly error: string; readonl
 }
 
 function runWorkerProcess(): void {
+  if (process.platform === 'win32' && process.env.VITEST === undefined) {
+    ensureCurrentProcessDpiAware()
+  }
   const dispatcher = createCuaWorkerDispatcher()
   const rl = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY })
 
@@ -1534,14 +1106,14 @@ function runWorkerProcess(): void {
       writeNdjsonLine({ id: '', ok: false, errorCode: 'BACKEND_FAILED', error: 'Invalid worker NDJSON request' })
       return
     }
-    if (!isPlainRecord(parsed) || typeof parsed.id !== 'string' || typeof parsed.op !== 'string') {
+    if (!isPlainObject(parsed) || typeof parsed.id !== 'string' || typeof parsed.op !== 'string') {
       writeNdjsonLine({ id: '', ok: false, errorCode: 'BACKEND_FAILED', error: 'Malformed worker request envelope' })
       return
     }
     const req: CuaWorkerRequest = {
       id: parsed.id,
       op: parsed.op as CuaWorkerOp,
-      ...(isPlainRecord(parsed.params) ? { params: parsed.params } : {}),
+      ...(isPlainObject(parsed.params) ? { params: parsed.params } : {}),
     }
     void dispatcher
       .dispatch(req)

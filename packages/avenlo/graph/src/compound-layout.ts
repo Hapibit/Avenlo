@@ -82,6 +82,37 @@ interface BoxSize {
   readonly height: number
 }
 
+const DEFAULT_CARD_BOX: BoxSize = { width: 340, height: 150 }
+const KIND_FALLBACK_BOXES: Readonly<Record<string, BoxSize>> = {
+  note: { width: 260, height: 150 },
+  file: { width: 340, height: 120 },
+  link: { width: 340, height: 120 },
+}
+const SHAPE_FALLBACK_BOXES: Readonly<Record<string, BoxSize>> = {
+  sequence: { width: 560, height: 320 },
+  class: { width: 280, height: 180 },
+  entity: { width: 280, height: 180 },
+  decision: { width: 240, height: 140 },
+  startend: { width: 220, height: 110 },
+  state: { width: 220, height: 110 },
+  process: { width: 260, height: 140 },
+  usecase: { width: 260, height: 140 },
+  actor: { width: 260, height: 140 },
+  component: { width: 260, height: 140 },
+  database: { width: 260, height: 140 },
+  server: { width: 260, height: 140 },
+  cloud: { width: 260, height: 140 },
+}
+
+function pushBucket<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  let list = map.get(key)
+  if (list === undefined) {
+    list = []
+    map.set(key, list)
+  }
+  list.push(value)
+}
+
 function positiveFinite(value: number | undefined): number | undefined {
   return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined
 }
@@ -97,67 +128,14 @@ export function defaultNodeBox(
   const explicitW = positiveFinite(node.width)
   const explicitH = positiveFinite(node.height)
   if (node.kind === 'frame') {
-    if (node.collapsed === true) {
-      return {
-        width: Math.max(280, explicitW ?? COLLAPSED_FRAME_WIDTH),
-        height: COLLAPSED_FRAME_HEIGHT,
-      }
-    }
-    return {
-      width: explicitW ?? DEFAULT_FRAME_WIDTH,
-      height: explicitH ?? DEFAULT_FRAME_HEIGHT,
-    }
+    return node.collapsed === true
+      ? { width: Math.max(280, explicitW ?? COLLAPSED_FRAME_WIDTH), height: COLLAPSED_FRAME_HEIGHT }
+      : { width: explicitW ?? DEFAULT_FRAME_WIDTH, height: explicitH ?? DEFAULT_FRAME_HEIGHT }
   }
-  let fallbackW = 340
-  let fallbackH = 150
-  if (node.kind === 'note') {
-    fallbackW = 260
-    fallbackH = 150
-  } else if (node.kind === 'file' || node.kind === 'link') {
-    fallbackW = 340
-    fallbackH = 120
-  } else {
-    switch (node.shape) {
-      case 'sequence':
-        fallbackW = 560
-        fallbackH = 320
-        break
-      case 'class':
-      case 'entity':
-        fallbackW = 280
-        fallbackH = 180
-        break
-      case 'decision':
-        fallbackW = 240
-        fallbackH = 140
-        break
-      case 'startend':
-      case 'state':
-        fallbackW = 220
-        fallbackH = 110
-        break
-      case 'process':
-      case 'usecase':
-      case 'actor':
-      case 'component':
-      case 'database':
-      case 'server':
-      case 'cloud':
-        fallbackW = 260
-        fallbackH = 140
-        break
-      case 'card':
-      case undefined:
-      default:
-        fallbackW = 340
-        fallbackH = 150
-        break
-    }
-  }
-  return {
-    width: explicitW ?? fallbackW,
-    height: explicitH ?? fallbackH,
-  }
+  const fallback = (node.kind !== undefined ? KIND_FALLBACK_BOXES[node.kind] : undefined)
+    ?? (node.shape !== undefined ? SHAPE_FALLBACK_BOXES[node.shape] : undefined)
+    ?? DEFAULT_CARD_BOX
+  return { width: explicitW ?? fallback.width, height: explicitH ?? fallback.height }
 }
 
 function centerInsideFrame(child: CompoundLayoutNodeInput, frame: CompoundLayoutNodeInput): boolean {
@@ -349,12 +327,7 @@ function layoutConnectedComponent(
   const ids = items.map(item => item.id)
   const ranks = assignLongestPathRanks(ids, edges)
   const buckets = new Map<number, SubsetItem[]>()
-  for (const item of items) {
-    const rank = ranks.get(item.id) ?? 0
-    const bucket = buckets.get(rank) ?? []
-    bucket.push(item)
-    buckets.set(rank, bucket)
-  }
+  for (const item of items) pushBucket(buckets, ranks.get(item.id) ?? 0, item)
 
   const sortedRanks = [...buckets.keys()].sort((a, b) => a - b)
   for (const rank of sortedRanks) {
@@ -670,15 +643,7 @@ export function layoutCompoundGraph(
   }
 
   const childrenByParent = new Map<string | undefined, CompoundLayoutNodeInput[]>()
-  for (const node of graph.nodes) {
-    const parentId = parentOf.get(node.id)
-    let list = childrenByParent.get(parentId)
-    if (list === undefined) {
-      list = []
-      childrenByParent.set(parentId, list)
-    }
-    list.push(node)
-  }
+  for (const node of graph.nodes) pushBucket(childrenByParent, parentOf.get(node.id), node)
 
   const depthOf = new Map<string, number>()
   const computeDepth = (id: string): number => {
@@ -695,20 +660,8 @@ export function layoutCompoundGraph(
   const undirectedAdj = new Map<string, string[]>()
   for (const edge of graph.edges) {
     if (!indexById.has(edge.source) || !indexById.has(edge.target)) continue
-    let peerListA = undirectedAdj.get(edge.source)
-    if (peerListA === undefined) {
-      peerListA = []
-      undirectedAdj.set(edge.source, peerListA)
-    }
-    peerListA.push(edge.target)
-    if (edge.target !== edge.source) {
-      let peerListB = undirectedAdj.get(edge.target)
-      if (peerListB === undefined) {
-        peerListB = []
-        undirectedAdj.set(edge.target, peerListB)
-      }
-      peerListB.push(edge.source)
-    }
+    pushBucket(undirectedAdj, edge.source, edge.target)
+    if (edge.target !== edge.source) pushBucket(undirectedAdj, edge.target, edge.source)
 
     let a: string | undefined = edge.source
     let b: string | undefined = edge.target
@@ -726,12 +679,7 @@ export function layoutCompoundGraph(
       const pa = parentOf.get(a)
       const pb = parentOf.get(b)
       if (pa === pb) {
-        let bucket = scopeEdges.get(pa)
-        if (bucket === undefined) {
-          bucket = []
-          scopeEdges.set(pa, bucket)
-        }
-        bucket.push({ source: a, target: b })
+        pushBucket(scopeEdges, pa, { source: a, target: b })
         break
       }
       a = pa

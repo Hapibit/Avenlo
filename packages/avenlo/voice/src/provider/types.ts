@@ -1,10 +1,14 @@
+import type { RealtimeFrame } from '../realtime-frame.js'
 import type { VoiceProviderKind } from '../kinds.js'
 import type { LiveClientMessage, LiveServerEvent } from '../protocol.js'
+import type { SkydiveOmniFastAction } from '../skydive-reflex.js'
+
+export type { SkydiveOmniFastAction }
 
 /** 支持的实时语音底层服务提供方类型。 */
 export type { VoiceProviderKind }
 /** 实时语音会话底层传输通道类型。 */
-export type VoiceTransport = 'aliyun-websocket'
+export type VoiceTransport = 'aliyun-websocket' | 'aliyun-webrtc'
 
 export interface VoiceProviderStatus {
   kind: VoiceProviderKind
@@ -18,6 +22,13 @@ export interface VoiceProviderStatus {
 }
 
 export interface VoiceProviderStart {
+  skydive?: true
+  /** Preferred upstream transport; `'aliyun-webrtc'` requires a valid client `offerSdp`. */
+  transport?: VoiceTransport
+  /** Client-generated WebRTC Offer SDP (with H.264 screen video + Opus audio + `oai-events` DataChannel). */
+  offerSdp?: string
+  /** Installed only for a Skydive call with explicit visual sharing consent. */
+  readScreenFrame?: () => Promise<RealtimeFrame | undefined>
   sessionId: string
   realtimeSessionId: string
   voice: string
@@ -37,6 +48,14 @@ export interface VoiceProviderEvents {
   onSpeechProgress?(itemId: string): void
   /** Final recognition result with provider-assigned unique identity. */
   onFinalTranscript?(id: string, text: string): void
+  /** A failed recognition or disconnected input stream invalidated pending desktop commands. */
+  onInputInvalidated?(itemId?: string): void
+  /** Single-brain realtime video+audio model proposed a direct Skydive visual fast action. */
+  onSkydiveFastAction?(itemId: string, callId: string, action: SkydiveOmniFastAction): void
+  /** Realtime voice model requested ending the active call after a brief spoken farewell. */
+  onEndCallRequested?(callId: string, reason?: string): void
+  /** Provider finished a response turn (allows fast-action waiters to fall back immediately when unused). */
+  onProviderResponseEnded?(hadFastAction: boolean, itemId?: string): void
 }
 
 export interface VoiceProviderSession {
@@ -59,6 +78,18 @@ export interface VoiceProviderSession {
   connect(): Promise<void>
   send(message: LiveClientMessage): Promise<void>
   sendAudio(pcm16: Buffer): Promise<void>
+  /** Invalidate uncommitted Skydive audio and any screen frame being encoded for that input. */
+  discardInputAudio?(): Promise<void>
+  /** Attach the client `oai-events` DataChannel relay sender for WebRTC sessions. */
+  attachWebRtcSender?(send: (payload: Record<string, unknown>) => void): () => void
+  /** Notify a WebRTC session that the client's `oai-events` DataChannel is open. */
+  handleWebRtcOpen?(): void
+  /** Deliver an inbound JSON event received on the client's `oai-events` DataChannel. */
+  handleWebRtcEvent?(payload: Record<string, unknown>): void
+  /** Notify a WebRTC session that the client's `oai-events` DataChannel closed unexpectedly. */
+  notifyWebRtcClosed?(reason: string): void
+  /** Send a deferred `function_call_output` receipt for a host-handled realtime tool call. */
+  respondToFunctionCall?(callId: string, output: string): void
   cancelSpeech(): Promise<void>
   close(): Promise<void>
 }

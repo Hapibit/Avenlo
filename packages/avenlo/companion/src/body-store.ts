@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { invalidateCompanionIoCachePath, readTextStatCached, writeUtf8IfChanged } from './json-io-cache.ts'
 import { withCompanionFileLock } from './storage-locks.ts'
 import { cycleDay } from './body.ts'
+import { isRecord, localDay, writeJsonAtomic } from './shared.ts'
 import {
   applyBodyInteractionCount,
   applyBodyMeal,
@@ -28,8 +29,8 @@ const configFields = [
 const physicalFields = ['dopamine', 'oxytocin', 'cortisol', 'serotonin', 'noradrenaline', 'crh', 'acth', 'adrenaline', 'acetylcholine', 'endorphin', 'vasopressin', 'melatonin', 'ghrelin', 'leptin', 'glucose', 'anger', 'resentment', 'soothe', 'fear', 'worry', 'dread'] as const
 
 function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('companion: invalid body JSON object')
-  return value as Record<string, unknown>
+  if (!isRecord(value)) throw new Error('companion: invalid body JSON object')
+  return value
 }
 function field(raw: Record<string, unknown>, key: string, fallback: unknown): unknown {
   return Object.hasOwn(raw, key) ? raw[key] : fallback
@@ -124,12 +125,8 @@ async function restoreFileRaw(path: string, raw: string | undefined): Promise<vo
     }
   })
 }
-function localDate(now: number): string {
-  const value = new Date(now), part = (n: number) => String(n).padStart(2, '0')
-  return `${value.getFullYear()}-${part(value.getMonth() + 1)}-${part(value.getDate())}`
-}
 async function write(path: string, value: Record<string, unknown>): Promise<void> {
-  await writeUtf8IfChanged(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+  await writeJsonAtomic(path, value)
 }
 
 /** `HomeBodyStore.act` 的可选执行控制参数。 */
@@ -327,6 +324,13 @@ export class HomeBodyStore {
     return projectBodyState(source, month, day, canonical, safeNow, schedule)
   }
 
+  private async readBodySlot(bodyPath: string): Promise<{ current: Record<string, unknown>; config: HomeBodyConfig; daily: DailyBody }> {
+    const raw = await readJson(bodyPath)
+    if (raw === undefined && this.bodyExists) throw new Error('companion: body file disappeared')
+    const current = raw ?? {}
+    return { current, config: readConfig(current, this.state.config), daily: readDaily(current, this.state.daily) }
+  }
+
   private serialize(operation: () => Promise<void>, signal: AbortSignal): Promise<void> {
     const task = this.pending.then(() => { signal.throwIfAborted(); return operation() })
     this.pending = task.then(() => {}, () => {})
@@ -347,12 +351,9 @@ export class HomeBodyStore {
       await mkdir(this.directory, { recursive: true, mode: 0o700 })
       const path = join(this.directory, 'body.json')
       await withCompanionFileLock(path, async () => {
-        const raw = await readJson(path)
-        if (raw === undefined && this.bodyExists) throw new Error('companion: body file disappeared')
-        const current = raw ?? {}
-        const config = readConfig(current, this.state.config), daily = readDaily(current, this.state.daily)
+        const { current, config, daily } = await this.readBodySlot(path)
         const nextConfig = readConfig({ ...config, ...input }, config)
-        if (Object.hasOwn(input, 'extraPrompt')) daily.extraPromptDate = localDate(Date.now())
+        if (Object.hasOwn(input, 'extraPrompt')) daily.extraPromptDate = localDay(Date.now())
         if (['cycleStart', 'cycleDays', 'periodDays', 'jitter'].some(key => Object.hasOwn(input, key))) daily.symptomDate = ''
         signal.throwIfAborted()
         await write(path, { ...current, ...nextConfig, ...daily })
@@ -400,11 +401,8 @@ export class HomeBodyStore {
       if (action === 'reroll') {
         const path = join(this.directory, 'body.json')
         await withCompanionFileLock(path, async () => {
-          const raw = await readJson(path)
-          if (raw === undefined && this.bodyExists) throw new Error('companion: body file disappeared')
-          const current = raw ?? {}
-          const state = { ...this.state, config: readConfig(current, this.state.config), daily: readDaily(current, this.state.daily) }
-          const next = rerollBodyState(state, localDate(Date.now()))
+          const { current, config, daily } = await this.readBodySlot(path)
+          const next = rerollBodyState({ ...this.state, config, daily }, localDay(Date.now()))
           signal.throwIfAborted()
           await write(path, { ...current, ...next.config, ...next.daily })
           this.state = { ...this.state, config: next.config, daily: next.daily }; this.bodyExists = true
@@ -422,14 +420,7 @@ export class HomeBodyStore {
           const raw = prevPhysiologyRaw === undefined ? undefined : object(JSON.parse(prevPhysiologyRaw))
           if (raw === undefined && this.physiologyExists) throw new Error('companion: physiology file disappeared')
           if (input === undefined) throw new Error('companion: canonical vitals are required for body action')
-          if (action === 'comfort' && persistSoothe) {
-            const bodyRaw = await readJson(bodyPath)
-            if (bodyRaw === undefined && this.bodyExists) throw new Error('companion: body file disappeared')
-            if (bodyRaw !== undefined) {
-              readConfig(bodyRaw, this.state.config)
-              readDaily(bodyRaw, this.state.daily)
-            }
-          }
+          if (action === 'comfort' && persistSoothe) await this.readBodySlot(bodyPath)
           actionNow = Date.now()
           const physiology = raw
             ? readPhysiology(raw, this.state.physiology)
@@ -449,11 +440,7 @@ export class HomeBodyStore {
         if (action === 'comfort' && persistSoothe) {
           try {
             await withCompanionFileLock(bodyPath, async () => {
-              const raw = await readJson(bodyPath)
-              if (raw === undefined && this.bodyExists) throw new Error('companion: body file disappeared')
-              const current = raw ?? {}
-              const baseConfig = readConfig(current, this.state.config)
-              const daily = readDaily(current, this.state.daily)
+              const { current, config: baseConfig, daily } = await this.readBodySlot(bodyPath)
               const nextConfig = applyComfortConfigDelta(baseConfig, actionNow)
               signal.throwIfAborted()
               await write(bodyPath, { ...current, ...nextConfig, ...daily })
@@ -461,24 +448,44 @@ export class HomeBodyStore {
               this.bodyExists = true
             }, { signal })
           } catch (error) {
-            try {
-              await restoreFileRaw(path, prevPhysiologyRaw)
-              this.state = prevState
-              this.bodyExists = prevBodyExists
-              this.physiologyExists = prevPhysiologyExists
-            } catch (rollbackError) {
-              try {
-                await this.resyncFromDisk()
-              } catch (resyncError) {
-                console.warn('companion: body rollback and disk resync failed', { rollbackError, resyncError })
-              }
-              console.warn('companion: failed to restore physiology.json after body write error; resynced from disk', rollbackError)
-            }
+            await this.rollbackPhysiologyOrResync(path, {
+              state: prevState, bodyExists: prevBodyExists, physiologyExists: prevPhysiologyExists,
+              bodyRaw: undefined, physiologyRaw: prevPhysiologyRaw,
+            })
             throw error
           }
         }
       }
     }, signal)
+  }
+
+  private async rollbackPhysiologyOrResync(physiologyPath: string, snap: BodyStoreRollbackSnapshot): Promise<void> {
+    try {
+      await restoreFileRaw(physiologyPath, snap.physiologyRaw)
+      this.state = snap.state
+      this.bodyExists = snap.bodyExists
+      this.physiologyExists = snap.physiologyExists
+    } catch (rollbackError) {
+      try {
+        await this.resyncFromDisk()
+      } catch (resyncError) {
+        console.warn('companion: body rollback and disk resync failed', { rollbackError, resyncError })
+      }
+      console.warn('companion: failed to restore physiology.json after body write error; resynced from disk', rollbackError)
+    }
+  }
+
+  async rollbackOrResync(snapshot: BodyStoreRollbackSnapshot, context: string): Promise<void> {
+    try {
+      await this.restoreRollbackState(snapshot)
+    } catch (rollbackError) {
+      try {
+        await this.resyncFromDisk()
+      } catch (resyncError) {
+        console.warn(`companion: body rollback and disk resync failed ${context}`, { rollbackError, resyncError })
+      }
+      console.warn(`companion: failed to restore body rollback state ${context}; resynced from disk`, rollbackError)
+    }
   }
 
   /**
@@ -494,11 +501,7 @@ export class HomeBodyStore {
       await mkdir(this.directory, { recursive: true, mode: 0o700 })
       const bodyPath = join(this.directory, 'body.json')
       await withCompanionFileLock(bodyPath, async () => {
-        const raw = await readJson(bodyPath)
-        if (raw === undefined && this.bodyExists) throw new Error('companion: body file disappeared')
-        const current = raw ?? {}
-        const baseConfig = readConfig(current, this.state.config)
-        const daily = readDaily(current, this.state.daily)
+        const { current, config: baseConfig, daily } = await this.readBodySlot(bodyPath)
         const nextConfig = applyBodyInteractionCount(baseConfig, kind, now)
         signal.throwIfAborted()
         await write(bodyPath, { ...current, ...nextConfig, ...daily })

@@ -375,20 +375,6 @@ export function compileMathExpression(rawExpr: string): MathEvalFn {
   return fn
 }
 
-/**
- * Evaluate a mathematical expression against `scope`, returning `NaN` on syntax or domain failure.
- * @param expr - Raw mathematical expression string.
- * @param scope - Numeric variable bindings.
- * @returns Evaluated finite number or `NaN`.
- */
-export function safeEvaluateMath(expr: string, scope: MathScope): number {
-  try {
-    return compileMathExpression(expr)(scope)
-  } catch {
-    return Number.NaN
-  }
-}
-
 /** One sampled 2D Cartesian coordinate pair. */
 export interface SampledPoint2D {
   readonly x: number

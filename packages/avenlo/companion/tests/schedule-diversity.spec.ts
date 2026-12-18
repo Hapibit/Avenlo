@@ -198,7 +198,7 @@ describe('companion daily schedule diversity (M3)', () => {
     expect(computeAmbientNow({ ...overview, today: gappedPlan }, baseBody, morning + 15 * 60_000)).toEqual(gappedView)
   })
 
-  it('injects 4-day anti-repetition history, multi-scene prompts, persona/body/promises grounding, and anti-fabrication guard for both dayplan and tomorrow', async () => {
+  it('injects 7-day forecast history, D-7 same-weekday anchor, multi-scene prompts, persona/body/promises grounding, and anti-fabrication guard for both dayplan and tomorrow', async () => {
     const root = await makeTempDir('avenlo-gen-diversity-')
     vi.stubEnv('DSH_HOME', root)
     const store = await CompanionStore.open(join(root, 'persona.json'))
@@ -228,9 +228,12 @@ describe('companion daily schedule diversity (M3)', () => {
     }, signal())
     await store.applyLife({ kind: 'promise', text: '晚上记得提醒核对发布清单' }, { human: true }, signal())
 
-    // Seed 5 consecutive prior plans: 2026-11-08 (should be outside 4-day window for 11-13) through 2026-11-12
+    // Seed 8 consecutive prior plans: 2026-11-05 (outside 7-day window for 11-13) through 2026-11-12 (with 11-06 as D-7 Fri anchor)
     const priorDays = [
-      { date: '2026-11-08', title: '五天前旧日程', activity: '旧日远郊骑行', location: '郊外绿道' },
+      { date: '2026-11-05', title: '八天前旧日程', activity: '远古郊外骑行', location: '远郊绿道' },
+      { date: '2026-11-06', title: '上周五书店日', activity: '周五旧书摘抄', location: '社区旧书店' },
+      { date: '2026-11-07', title: '周六漫游', activity: '周六河畔慢走', location: '河畔小径' },
+      { date: '2026-11-08', title: '周日充电', activity: '周日阳台浇花', location: '阳台绿植角' },
       { date: '2026-11-09', title: '周一重启', activity: '周一代码梳理', location: '窗边书桌' },
       { date: '2026-11-10', title: '周二钻研', activity: '周二原型调试', location: '创意工作台' },
       { date: '2026-11-11', title: '周三外逛', activity: '周三旧书翻阅', location: '社区旧书店' },
@@ -282,16 +285,17 @@ describe('companion daily schedule diversity (M3)', () => {
       },
     })) as never)
 
-    // 1. Test kind === 'dayplan' for 2026-11-13
+    // 1. Test kind === 'dayplan' for 2026-11-13 (7-day window: 11-06 .. 11-12)
     await bridge.generateSilently('dayplan', '2026-11-13', signal())
     const dayplanPrompt = capturedPrompts[0]!
-    expect(dayplanPrompt).toContain('近期 4 日日程参考')
-    expect(dayplanPrompt).toContain('2026-11-12《周四打磨》')
-    expect(dayplanPrompt).toContain('2026-11-11《周三外逛》')
-    expect(dayplanPrompt).toContain('2026-11-10《周二钻研》')
-    expect(dayplanPrompt).toContain('2026-11-09《周一重启》')
-    expect(dayplanPrompt).not.toContain('五天前旧日程')
-    expect(dayplanPrompt).toContain('防重复约束')
+    expect(dayplanPrompt).toContain('近期 7 日日程窗口')
+    expect(dayplanPrompt).toContain('2026-11-12[用户调整]《周四打磨》')
+    expect(dayplanPrompt).toContain('2026-11-11[用户调整]《周三外逛》')
+    expect(dayplanPrompt).toContain('2026-11-06[上周同星期][用户调整]《上周五书店日》')
+    expect(dayplanPrompt).not.toContain('八天前旧日程')
+    expect(dayplanPrompt).toContain('第 8 天贴合度预测')
+    expect(dayplanPrompt).toContain('防重复冷却约束')
+    expect(dayplanPrompt).toContain('周期习惯豁免')
     expect(dayplanPrompt).toContain('周四咖啡写作')
     expect(dayplanPrompt).toContain('社区旧书店')
     expect(dayplanPrompt).not.toContain('在虚拟小屋')
@@ -305,14 +309,14 @@ describe('companion daily schedule diversity (M3)', () => {
     expect(dayplanPrompt).toContain('秋季')
     expect(dayplanPrompt).toContain('晚上记得提醒核对发布清单')
 
-    // 2. Test kind === 'tomorrow' for 2026-11-14 (must now include 2026-11-13 in its 4-day window)
+    // 2. Test kind === 'tomorrow' for 2026-11-14 (7-day window shifts to 11-07 .. 11-13)
     await bridge.generateSilently('tomorrow', '2026-11-14', signal())
     const tomorrowPrompt = capturedPrompts[1]!
-    expect(tomorrowPrompt).toContain('近期 4 日日程参考')
+    expect(tomorrowPrompt).toContain('近期 7 日日程窗口')
     expect(tomorrowPrompt).toContain('2026-11-13《2026-11-13 多场景新日程》')
     expect(tomorrowPrompt).toContain('阳台晨读与拉伸')
-    expect(tomorrowPrompt).toContain('2026-11-10《周二钻研》')
-    expect(tomorrowPrompt).not.toContain('2026-11-09《周一重启》')
+    expect(tomorrowPrompt).toContain('2026-11-07[上周同星期][用户调整]《周六漫游》')
+    expect(tomorrowPrompt).not.toContain('2026-11-06[上周同星期]')
     expect(tomorrowPrompt).not.toContain('在虚拟小屋')
     expect(tomorrowPrompt).toContain('严禁编造')
   })

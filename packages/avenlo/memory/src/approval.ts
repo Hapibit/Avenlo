@@ -6,6 +6,7 @@ import type { AskUserQuestionRequest, AskUserQuestionAnswer, AskUserQuestionItem
 import type { MemoryStore } from './store.ts'
 import type { MemoryId, MemoryDecision, MemoryDraft, RecentNote, RecentNoteInput, MemoryProposal, MemoryScope, MemoryView, MemoryWriteResult } from './types.ts'
 import { contentRevision, defaultScope, needsSensitiveConfirmation, refuseSecrets, visible as inScope } from './evolution.ts'
+import { pickDefined } from './internal-helpers.ts'
 
 function formatScopeLabel(scope: MemoryScope | undefined): string {
   if (scope === undefined || scope.kind === 'global') return '全局（global，所有会话可用）'
@@ -33,31 +34,17 @@ export interface RecentDecision { note?: RecentNote; cancelled: boolean }
 export class MemoryHost {
   constructor(private readonly store: MemoryStore, private readonly requestAnswer: AskMemoryApproval) {}
 
-  /** 出示一条或一批草稿，一次提交可分别批准、拒绝或保留。
-   * @param ids - 用户选择或工具点名的稳定条目身份。
-   * @param context - 真实发起 Agent、来源范围与取消信号。
-   * @returns 实际批准与拒绝的身份；未选项继续留在草稿。
-   */
+  /** 出示一条或一批草稿，一次提交可分别批准、拒绝或保留。 */
   confirm(ids: MemoryId | readonly MemoryId[], context: ReviewContext = {}): Promise<MemoryDecision> {
     return this.review(ids, false, context)
   }
 
-  /** 出示待拒绝草稿；跳过或取消仍保留。
-   * @param ids - 用户选择或工具点名的稳定条目身份。
-   * @param context - 真实发起 Agent、来源范围与取消信号。
-   * @returns 实际拒绝身份；跳过不改草稿。
-   */
+  /** 出示待拒绝草稿；跳过或取消仍保留。 */
   reject(ids: MemoryId | readonly MemoryId[], context: ReviewContext = {}): Promise<MemoryDecision> {
     return this.review(ids, true, context)
   }
 
-  /** 缺少可信原文授权、敏感内容或范围升级时展示精确正文与范围。
-   * @param input - 调用方准备并标注真实来源的候选值。
-   * @param view - Host 解析的当前会话/工作区身份；正式组合在提交时重新解析。
-   * @param context - 真实发起 Agent、来源范围与取消信号。
-   * @param confirm - 是否须先取得官方用户问答的明确保存选择。
-   * @returns 生效/草稿/去重结果或无提交的取消。
-   */
+  /** 缺少可信原文授权、敏感内容或范围升级时展示精确正文与范围。 */
   async write(
     input: MemoryProposal, view: MemoryView, context: ReviewContext, confirm: boolean,
   ): Promise<MemoryWriteResult | { cancelled: true }> {
@@ -76,18 +63,12 @@ export class MemoryHost {
     }
     return this.store.remember(input, view, context.signal, {
       baseCommitSeq,
-      ...(context.verifiedSourceText === undefined ? {} : { verifiedSourceText: context.verifiedSourceText }),
-      ...(approval === undefined ? {} : { confirmed: true, approval }),
-      ...(expectedTargets === undefined ? {} : { expectedTargets }),
+      ...pickDefined({ verifiedSourceText: context.verifiedSourceText, approval, expectedTargets }),
+      ...(approval === undefined ? {} : { confirmed: true }),
     })
   }
 
-  /** 提出草稿；敏感字段先取得保留许可，草稿仍不自动生效。
-   * @param input - 工具已校验真实来源与文字支持的候选。
-   * @param view - 当前调用范围，引用在展示和提交阶段分别验证。
-   * @param context - 当前操作的用户问答、取消和源全文证据。
-   * @returns 未生效草稿或未写入的取消。
-   */
+  /** 提出草稿；敏感字段先取得保留许可，草稿仍不自动生效。 */
   async propose(input: MemoryProposal, view: MemoryView, context: ReviewContext): Promise<{ state: 'draft'; draft: MemoryDraft } | { cancelled: true }> {
     context.signal?.throwIfAborted()
     input = structuredClone(input)
@@ -119,12 +100,7 @@ export class MemoryHost {
     return this.selected(await this.ask([question], context), question) === choice ? question.id : undefined
   }
 
-  /**
-   * 用户看过正文并确认后才失效事实及派生内容。
-   * @param input - 一条或最多20条已生效记忆的身份。
-   * @param context - 实际发起者与取消信号；省略view仅允许全局条目。
-   * @returns 已删除身份；用户取消不抛协议错误。
-   */
+  /** 用户看过正文并确认后才失效事实及派生内容。 */
   async forget(input: MemoryId | readonly MemoryId[], context: ReviewContext = {}): Promise<ForgetDecision> {
     const ids = typeof input === 'string' ? [input] : [...input]
     if (ids.length === 0 || ids.length > 20 || new Set(ids).size !== ids.length) throw new Error('memory: 需要1–20个不同的记忆身份。')
@@ -146,12 +122,7 @@ export class MemoryHost {
     return { forgotten: ids, cancelled: false }
   }
 
-  /**
-   * 共享近窗必须先取得用户选择；本会话事件无需跨会话许可。
-   * @param input - 已由调用工具绑定真实来源的短要点。
-   * @param context - 实际发起者与取消信号。
-   * @returns 实际保存的要点，或无写入的取消结果。
-   */
+  /** 共享近窗必须先取得用户选择；本会话事件无需跨会话许可。 */
   async retainRecent(input: RecentNoteInput, context: ReviewContext = {}): Promise<RecentDecision> {
     context.signal?.throwIfAborted()
     input = structuredClone(input)
@@ -186,9 +157,9 @@ export class MemoryHost {
   private async ask(questions: readonly AskUserQuestionItem[], context: ReviewContext): Promise<AskUserQuestionAnswer> {
     context.signal?.throwIfAborted()
     try {
-      const answer = await this.requestAnswer({ questions: [...questions],
-        ...context.agent === undefined ? {} : { agent: context.agent },
-        ...context.signal === undefined ? {} : { signal: context.signal },
+      const answer = await this.requestAnswer({
+        questions: [...questions],
+        ...pickDefined({ agent: context.agent, signal: context.signal }),
       })
       context.signal?.throwIfAborted()
       const expected = new Set(questions.map(question => question.id))
@@ -221,11 +192,17 @@ export class MemoryHost {
       const category = draft.category === 'user_fact' ? '用户事实' : draft.category === 'ai_background' ? 'AI 背景' : '共同经历'
       const nature = draft.source.nature === 'fictional' ? '角色设定或模拟经历' : draft.source.nature === 'observed' ? '原事件观察' : '用户原会话表述，未经外部核验'
       const replacement = draft.replaces === undefined ? '' : `\n更正：${this.store.get(draft.replaces, context.view)?.text ?? '原条目已失效'}，批准后停用旧事实及派生内容。`
+      const derivedParents = (draft.derivedFrom ?? [])
+        .map(parentId => this.store.get(parentId, context.view))
+        .filter((row): row is NonNullable<typeof row> => row !== undefined)
+      const parentDisclosure = derivedParents.length === 0
+        ? ''
+        : `\n派生自：${derivedParents.slice(0, 5).map(r => `[${formatScopeLabel(r.scope)}] ${r.text.slice(0, 60)}`).join('；')}`
       const derivedAffected = this.store.affectedDerivedForDraft(draft, context.view)
       const derivedNote = derivedAffected.length === 0
         ? ''
         : `\n连带影响派生条目（${String(derivedAffected.length)} 条）：${derivedAffected.slice(0, 5).map(r => r.text.slice(0, 60)).join('；')}`
-      const description = `${draft.text}\n类别：${category}\n性质：${nature}\n范围：${formatScopeLabel(draft.scope)}\n来源：${draft.source.detail}${replacement}${draft.merge === undefined ? '' : `\n合并：${draft.merge.join(', ')}`}${derivedNote}`
+      const description = `${draft.text}\n类别：${category}\n性质：${nature}\n范围：${formatScopeLabel(draft.scope)}\n来源：${draft.source.detail}${replacement}${draft.merge === undefined ? '' : `\n合并：${draft.merge.join(', ')}`}${parentDisclosure}${derivedNote}`
       const labels = rejectOnly ? ['拒绝', '保留草稿'] : ['批准', '拒绝', '保留草稿']
       return { id: `avenlo-memory:${review.id}:${draft.id}`, header: '记忆写回',
         question: '如何处理这条记忆草稿？', multiSelect: false,

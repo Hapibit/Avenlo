@@ -381,6 +381,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(controlCard).not.toBeNull()
     expect(ambientCard).not.toBeNull()
     expect(overviewCard).not.toBeNull()
+    expect(container.querySelector('[data-avenlo-settings-card="fast-control"]')).toBeNull()
     expect(controlCard?.textContent).toContain('允许协助操作电脑')
     expect(controlCard?.textContent).toContain(zh.settingsControlDesc)
     const safetyDetails = controlCard?.querySelector('details')
@@ -394,7 +395,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(ambientCard?.textContent).toContain('轻量桌面感知（不耗额度）')
     expect(ambientCard?.textContent).toContain('感知中')
     expect(ambientCard?.querySelector('[data-avenlo-ambient-status]')?.textContent).toContain('编写代码')
-    expect(overviewCard?.textContent).toContain('当前已授权权限')
+    expect(overviewCard?.textContent).toContain(zh.settingsOverviewTitle)
     expect(container.querySelector('[data-avenlo-active-observe-count="3"]')).not.toBeNull()
     expect(container.querySelector('[data-avenlo-active-control-count="2"]')).not.toBeNull()
 
@@ -1113,6 +1114,168 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     }
   })
 
+  it('P0-1: routes avenlo-control-r2-consent for avenlo-skydive-* sessions through SkydiveApprovalHost while still rejecting observe/control consent prompts', async () => {
+    const ctx = new Context()
+    let activeSessionId: SessionId = SessionId('avenlo-skydive-r2-test')
+    const capsulePngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII='
+    const makeR2Frame = (): R2ConfirmationPreview => ({
+      token: 'skydive-r2-tok-1',
+      sessionId: activeSessionId,
+      targetLabel: 'Chrome',
+      actionSummary: 'click「确认支付」',
+      pngBase64: capsulePngBase64,
+      expiresAt: Date.now() + 30_000,
+    })
+    const r2PromptStream: RemoteStreamHandle<R2ConfirmationPreview | null, never> = {
+      send(): void {},
+      end(): void {},
+      dispose: () => {},
+      async *[Symbol.asyncIterator]() {
+        yield makeR2Frame()
+      },
+    }
+    const emptyStatusValue: ObservationUiStatus = {
+      active: false, observeTargets: [], controlTargets: [], lastTarget: null, updatedAt: '2026-12-12T00:00:00Z',
+    }
+    const emptyStatusStream: RemoteStreamHandle<ObservationUiStatus, never> = {
+      send(): void {},
+      end(): void {},
+      dispose: () => {},
+      async *[Symbol.asyncIterator]() {
+        yield emptyStatusValue
+      },
+    }
+    type QuestionHandler = (
+      this: unknown,
+      req: { questions: Array<{ id: string; detail?: string; options?: Array<{ label: string }> }>; signal?: AbortSignal },
+      next: () => Promise<unknown>,
+    ) => Promise<unknown>
+    let userQuestionHandler: QuestionHandler | undefined
+
+    const baseCfg: ObservationSettingsView = {
+      enableControl: true, ambientEnabled: false, ambientCategory: 'blind',
+      ambientPaused: true, activeObserveSessions: 0, activeControlSessions: 0,
+    }
+    class AvenloObservationNamespace extends Service {
+      constructor(owner: Context) { super(owner, 'remote.avenloObservation') }
+      readonly status = vi.fn(async (): Promise<RemoteResult<ObservationUiStatus>> => ({ ok: true, value: emptyStatusValue }))
+      readonly watch = vi.fn(() => emptyStatusStream)
+      readonly revoke = vi.fn(async (): Promise<RemoteResult<ObservationUiStatus>> => ({ ok: true, value: emptyStatusValue }))
+      readonly setAmbientEnabled = vi.fn(async (): Promise<RemoteResult<ObservationUiStatus>> => ({ ok: true, value: emptyStatusValue }))
+      readonly getSettings = vi.fn(async (): Promise<RemoteResult<ObservationSettingsView>> => ({ ok: true, value: baseCfg }))
+      readonly setControlEnabled = vi.fn(async (): Promise<RemoteResult<ObservationSettingsView>> => ({ ok: true, value: baseCfg }))
+      readonly revokeAllGlobal = vi.fn(async (): Promise<RemoteResult<ObservationSettingsView>> => ({ ok: true, value: baseCfg }))
+      readonly watchR2Prompt = vi.fn(() => r2PromptStream)
+      readonly getR2Preview = vi.fn(async (): Promise<RemoteResult<R2ConfirmationPreview | null>> => ({ ok: true, value: makeR2Frame() }))
+    }
+    class AvenloPracticeNamespace extends Service {
+      constructor(owner: Context) { super(owner, 'remote.avenloPractice') }
+      readonly watchStatus = async function* () { yield { active: false, protectedGlobs: [], updatedAt: null } }
+      readonly clear = async () => ({ ok: true, value: { active: false, protectedGlobs: [], updatedAt: null } })
+    }
+    class RemoteService extends Service {
+      constructor() { super(ctx, 'remote') }
+      readonly $on = (name: string, fn: QuestionHandler) => {
+        if (name === 'user-questions/request') userQuestionHandler = fn
+        return () => { if (userQuestionHandler === fn) userQuestionHandler = undefined }
+      }
+      async $mount(contribution: TypertRemoteContribution) {
+        const pluginName = contribution.package === practiceRemote.package ? 'remote.avenloPractice' : 'remote.avenloObservation'
+        const mounted = ctx.plugin({
+          name: pluginName,
+          apply(subCtx) {
+            if (pluginName === 'remote.avenloPractice') new AvenloPracticeNamespace(subCtx)
+            else new AvenloObservationNamespace(subCtx)
+          },
+        })
+        await mounted
+        return async () => { await mounted.dispose() }
+      }
+    }
+    new RemoteService()
+    ctx.provide('sessions', {
+      scopeOf: () => activeSessionId,
+      list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} },
+      binding: () => undefined,
+      create: async ({ sessionId: id }: { sessionId: SessionId }) => id,
+      retain: (id: SessionId) => ({ sessionId: id, ready: Promise.resolve({ sessionId: id }), release: () => {} }),
+    } as never)
+    ctx.provide('locale', new LocaleRuntime(ctx))
+    await ctx.plugin(SlotRegistry)
+    ctx.slots.register({
+      name: 'root',
+      children: {
+        'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+        'settings.section': { kind: 'list', scope: 'root' },
+        'shell.overlay': { kind: 'list', scope: 'root' },
+        'sidebar.footer.action': { kind: 'list', scope: 'root' },
+      },
+    }, ({ renderSlot }) => (
+      <>
+        {renderSlot('conversation.session.header.utilities', {})}
+        {renderSlot('settings.section', { close: () => {} })}
+        {renderSlot('shell.overlay', {})}
+        {renderSlot('sidebar.footer.action', { wide: true })}
+      </>
+    ))
+
+    const fiber = ctx.plugin(observationUi)
+    try {
+      await fiber
+      await vi.waitFor(() => {
+        expect(userQuestionHandler).toBeDefined()
+        expect(ctx.slots.entries('sidebar.footer.action').some(e => e.component === observationUi.SkydiveLauncher)).toBe(true)
+      })
+
+      // Retain the live Skydive control session so channel.activeId() matches activeSessionId.
+      const launcherEntry = ctx.slots.entries('sidebar.footer.action')
+        .find(e => e.component === observationUi.SkydiveLauncher)!
+      const launcherInjected = Reflect.apply(launcherEntry.inject!, undefined, []) as {
+        watchTarget(listener: (target: { id: SessionId; running: boolean }) => void): () => void
+        prepareControl(id: string, signal: AbortSignal): Promise<void>
+      }
+      const stopWatchTarget = launcherInjected.watchTarget((target) => { activeSessionId = target.id })
+      stopWatchTarget()
+      expect(activeSessionId.startsWith('avenlo-skydive-')).toBe(true)
+      await launcherInjected.prepareControl(activeSessionId, new AbortController().signal)
+
+      // Non-R2 desktop consent prompts MUST still be rejected in avenlo-skydive-* sessions.
+      await expect(userQuestionHandler!.call({}, {
+        questions: [{ id: 'avenlo-control-consent', options: [{ label: 'Allow' }] }],
+      }, async () => ({ answers: [] }))).rejects.toThrow('Skydive control session does not prompt for desktop authorization')
+
+      // R2 confirmation prompt MUST NOT throw: it must suspend until onR2Decision settles it!
+      const r2Promise = userQuestionHandler!.call({}, {
+        questions: [{
+          id: 'avenlo-control-r2-consent',
+          detail: '[r2-preview:skydive-r2-tok-1]',
+          options: [
+            { label: '允许本次操作 (Allow this action)' },
+            { label: '拒绝 (Deny)' },
+          ],
+        }],
+      }, async () => ({ answers: [] }))
+
+      const capsuleEntry = ctx.slots.entries('conversation.session.header.utilities')
+        .find(e => e.component === ObservationCapsule)!
+      const injected: unknown = Reflect.apply(capsuleEntry.inject!, undefined, [])
+      assertCapsuleInjected(injected)
+
+      let seenToken: string | undefined
+      const off = injected.subscribeR2Token!(activeSessionId, (tok) => { seenToken = tok })
+      expect(seenToken).toBe('skydive-r2-tok-1')
+      off()
+
+      await injected.onR2Decision!('allow-once', makeR2Frame())
+      await expect(r2Promise).resolves.toEqual({
+        answers: [{ id: 'avenlo-control-r2-consent', selected: ['允许本次操作 (Allow this action)'] }],
+      })
+    } finally {
+      await fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('visually dims dependent coDrive/spotlight controls with prerequisite hint when enableControl is off while keeping them configurable', async () => {
     let state = {
       enableControl: false,
@@ -1151,6 +1314,10 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(coDriveCard?.querySelector('[data-avenlo-codrive-inactive-hint]')?.textContent)
       .toBe(zh.settingsCoDriveRequiresControl)
 
+    const preferences = coDriveCard?.querySelector('details')
+    expect(preferences?.open).toBe(false)
+    await act(async () => { preferences?.querySelector('summary')?.click() })
+    expect(preferences?.open).toBe(true)
     // Pre-configuration remains allowed even when master control switch is off
     const coDriveSwitches = coDriveCard?.querySelectorAll<HTMLButtonElement>('button[role="switch"]')
     const coDriveSwitch = coDriveSwitches?.[0]
@@ -1218,6 +1385,9 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     const details = groundingCard?.querySelector('details')
     const endpointInput = groundingCard?.querySelector<HTMLInputElement>('[data-avenlo-grounding-endpoint]')
     assert(details && endpointInput)
+    expect(details.open).toBe(false)
+    expect(details.querySelector('summary')?.textContent).toContain(zh.settingsGroundingConfigured)
+    await act(async () => { details.querySelector('summary')?.click() })
     expect(details.open).toBe(true)
 
     await act(async () => {
@@ -1226,5 +1396,84 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     })
     expect(details.open).toBe(true)
     expect(groundingCard?.querySelector('[data-avenlo-grounding-save]')).not.toBeNull()
+    expect(details.querySelector('summary')?.textContent).toContain(zh.settingsGroundingDraft)
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-avenlo-codrive-switch]')?.click() })
+    expect(endpointInput.value).toBe('')
+    expect(details.querySelector('summary')?.textContent).toContain(zh.settingsGroundingDraft)
+    expect(details.textContent).not.toContain(zh.settingsGroundingSavedNotice)
+  })
+
+  it('omits the redundant fast-control card and conveys built-in fast control, kill-switch, and redirect copy in zh and en', async () => {
+    const settingsWithFastFields: ObservationSettingsView = {
+      enableControl: true,
+      ambientEnabled: false,
+      ambientCategory: 'coding',
+      ambientPaused: false,
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+      mouseSpeed: 'instant',
+      dryRunDefault: false,
+      cornerFailSafe: true,
+    }
+    const formatDict = (
+      dict: Readonly<Record<ObservationUiKey, string>>,
+      key: ObservationUiKey,
+      params?: Readonly<Record<string, unknown>>,
+    ): string => {
+      let text = dict[key]
+      if (params !== undefined) {
+        for (const [k, v] of Object.entries(params)) {
+          text = text.replaceAll(`{${k}}`, String(v))
+        }
+      }
+      return text
+    }
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={((key: ObservationUiKey, params?: Readonly<Record<string, unknown>>) => formatDict(zh, key, params)) as SettingsProps['t']}
+          getSettings={async () => settingsWithFastFields}
+          setControlEnabled={async () => settingsWithFastFields}
+          revokeAllGlobal={async () => settingsWithFastFields}
+        />,
+      )
+    })
+
+    expect(container.querySelector('[data-avenlo-settings-card="fast-control"]')).toBeNull()
+    const zhControlCard = container.querySelector('[data-avenlo-settings-card="control"]')
+    expect(zhControlCard?.textContent).toContain('快速桌面操作')
+    expect(zhControlCard?.textContent).toContain('实时看屏')
+    expect(zhControlCard?.textContent).toContain('双击 Esc')
+    expect(zhControlCard?.textContent).toContain('屏幕四角')
+    expect(zhControlCard?.textContent).toContain('说话或打字')
+
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={((key: ObservationUiKey, params?: Readonly<Record<string, unknown>>) => formatDict(en, key, params)) as SettingsProps['t']}
+          getSettings={async () => settingsWithFastFields}
+          setControlEnabled={async () => settingsWithFastFields}
+          revokeAllGlobal={async () => settingsWithFastFields}
+        />,
+      )
+    })
+
+    expect(container.querySelector('[data-avenlo-settings-card="fast-control"]')).toBeNull()
+    const enControlCard = container.querySelector('[data-avenlo-settings-card="control"]')
+    expect(enControlCard?.textContent).toContain('fast desktop control')
+    expect(enControlCard?.textContent).toContain('live screen co-pilot')
+    expect(enControlCard?.textContent).toContain('double-tap Esc')
+    expect(enControlCard?.textContent).toContain('screen corner')
+    expect(enControlCard?.textContent).toContain('speak or type')
+
+    const removedKeyPattern = /^settings(?:FastControl|MouseSpeed|DryRun|CornerFailSafe)/
+    expect(Object.keys(zh).some(key => removedKeyPattern.test(key))).toBe(false)
+    expect(Object.keys(en).some(key => removedKeyPattern.test(key))).toBe(false)
+    const jargonPattern = /\b(?:Win32|WM_INPUT|Dry-Run|ROI)\b|<1ms/i
+    for (const copy of [zh.settingsControlDesc, zh.settingsControlGuard1, en.settingsControlDesc, en.settingsControlGuard1]) {
+      expect(copy).not.toMatch(jargonPattern)
+    }
   })
 })

@@ -7,9 +7,8 @@ import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId, type Workspace } from '@deepseek-ai/dsh-workspace'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { codfishBackend } from '../src/codfish/backend.ts'
-import { disposeAllKnowledgeWorkers } from '../src/codfish/index.ts'
 import * as raglitePlugin from '../src/raglite.ts'
+import { disposeAllKnowledgeWorkers } from '../src/shared/sqlite-worker.ts'
 import { verifyRagliteSearch } from '../src/raglite/citations.ts'
 import { closeRagliteDatabases } from '../src/raglite/sqlite-index.ts'
 import { createNodeRagliteEngine, RagliteWorkspaceStore } from '../src/raglite/store.ts'
@@ -19,7 +18,6 @@ import {
   createLocalRerankProvider,
   resolveLocalRerankConfig,
 } from '../src/rerank.ts'
-import { WorkspaceKnowledgeStore } from '../src/store.ts'
 import type { WorkspaceKnowledgeUpload } from '../src/upload.ts'
 import { computeWorkspaceHash } from '../src/workspace.ts'
 import { buildTestPdf, buildTestXlsx } from './fixtures.ts'
@@ -330,7 +328,7 @@ describe('optional cross-encoder rerank, neighbor re-assembly, authorization iso
     expect(rerankRequests[0]?.body).not.toContain('project secret file')
   })
 
-  it('filters by formats and pathPrefix across all 3 backends (raglite, codfish, and ragflow)', async () => {
+  it('filters by formats and pathPrefix across both backends (raglite and ragflow)', async () => {
     const ragliteWork = join(tempDir, 'filter-raglite-work')
     const ragliteState = join(tempDir, 'filter-raglite-state')
     await mkdir(ragliteWork, { recursive: true })
@@ -351,16 +349,6 @@ describe('optional cross-encoder rerank, neighbor re-assembly, authorization iso
     expect((await ragliteStore.search('commonfiltertoken', { pathPrefix: '.avenlo/knowledge/notes.md' })).hits.map(h => h.path))
       .toEqual(['.avenlo/knowledge/notes.md'])
 
-    const codfishWork = await realpath(await mkdtemp(join(tempDir, 'filter-codfish-')))
-    vi.stubEnv('DSH_HOME', join(tempDir, 'codfish-home'))
-    await mkdir(join(codfishWork, 'fixtures'), { recursive: true })
-    await mkdir(join(codfishWork, 'sheets'), { recursive: true })
-    await writeFile(join(codfishWork, 'fixtures', 'guide.md'), 'omnifilterkeyword in markdown\n', 'utf8')
-    await writeFile(join(codfishWork, 'sheets', 'budget.csv'), 'Item,Note\nA,omnifilterkeyword\n', 'utf8')
-    const codfishStore = new WorkspaceKnowledgeStore(codfishWork, computeWorkspaceHash(codfishWork), codfishBackend)
-    expect((await codfishStore.search('omnifilterkeyword', { formats: ['csv'] })).hits.map(h => h.format)).toEqual(['csv'])
-    expect((await codfishStore.search('omnifilterkeyword', { pathPrefix: 'fixtures' })).hits.map(h => h.path)).toEqual(['fixtures/guide.md'])
-
     const ragflowStore = new RagflowWorkspaceStore(
       '/repo/ragflow',
       'hash1234567890abcdef1234',
@@ -380,5 +368,70 @@ describe('optional cross-encoder rerank, neighbor re-assembly, authorization iso
     )
     const ragflowFiltered = await ragflowStore.search('ragflow match', { formats: ['pdf', 'xlsx'] })
     expect(ragflowFiltered.hits.map(h => h.format)).toEqual(['pdf', 'xlsx'])
+  })
+
+  it('[P2-1] runs knowledge-directory Bailian rerank on mixed workspace indices when all hits are authorized and skips when any hit is outside', async () => {
+    const stateDir = join(tempDir, 'mixed-rerank-state')
+    await mkdir(stateDir, { recursive: true })
+    const rerankCalls: Array<{ query: string; documents: readonly string[] }> = []
+    const engine = createNodeRagliteEngine(
+      join(stateDir, 'raglite.sqlite'),
+      undefined,
+      () => ({
+        modelKey: 'bailian:qwen3-rerank',
+        documentScope: 'knowledge-directory',
+        rerank: async (query, documents) => {
+          rerankCalls.push({ query, documents: [...documents] })
+          return documents.map((doc, index) => ({
+            index,
+            relevanceScore: doc.includes('AUTHORIZED-WINNER') ? 0.98 : 0.15,
+          }))
+        },
+      }),
+    )
+
+    const docAuthA = {
+      path: '.avenlo/knowledge/policy-a.md',
+      sha256: '1'.repeat(64),
+      format: 'text' as const,
+      chunks: [{ text: 'authonlytoken baseline overview paragraph for company handbook' }],
+    }
+    const docAuthB = {
+      path: '.avenlo/knowledge/policy-b.md',
+      sha256: '2'.repeat(64),
+      format: 'text' as const,
+      chunks: [{ text: 'authonlytoken AUTHORIZED-WINNER decisive exception clause and sharedmixedtoken' }],
+    }
+    const docWorkspaceOutside = {
+      path: 'src/private-workspace-notes.md',
+      sha256: '3'.repeat(64),
+      format: 'text' as const,
+      chunks: [{ text: 'sharedmixedtoken PRIVATE-WORKSPACE-SECRET never send to cloud rerank' }],
+    }
+    await engine.replace(docAuthA)
+    await engine.replace(docAuthB)
+    await engine.replace(docWorkspaceOutside)
+
+    const mixedActive = [
+      { path: docAuthA.path, sha256: docAuthA.sha256 },
+      { path: docAuthB.path, sha256: docAuthB.sha256 },
+      { path: docWorkspaceOutside.path, sha256: docWorkspaceOutside.sha256 },
+    ]
+
+    // 1. All matching hits come from authorized .avenlo/knowledge/ -> Bailian rerank MUST execute!
+    const authorizedOutcome = await engine.searchWithMode!('authonlytoken', mixedActive, 2)
+    expect(authorizedOutcome.reranked).toBe(true)
+    expect(rerankCalls).toHaveLength(1)
+    expect(authorizedOutcome.hits[0]?.path).toBe('.avenlo/knowledge/policy-b.md')
+    expect(rerankCalls[0]?.documents.join('\n')).not.toContain('PRIVATE-WORKSPACE-SECRET')
+
+    // 2. Query matching ANY regular workspace file outside .avenlo/knowledge/ -> MUST skip cloud rerank!
+    rerankCalls.length = 0
+    const mixedHitOutcome = await engine.searchWithMode!('sharedmixedtoken', mixedActive, 5)
+    expect(mixedHitOutcome.reranked).toBeUndefined()
+    expect(rerankCalls).toHaveLength(0)
+    expect(mixedHitOutcome.hits.some(hit => hit.path === 'src/private-workspace-notes.md')).toBe(true)
+
+    await engine.close?.()
   })
 })

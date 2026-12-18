@@ -2,6 +2,7 @@
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { MemoryDocument } from './durable.ts'
 import { defaultScopeKind } from './confirmation-policy.ts'
+import { pickDefined } from './internal-helpers.ts'
 export { defaultScopeKind, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation } from './confirmation-policy.ts'
 import type { MemoryScope, MemoryView, MemoryRecord, MemoryEvolution } from './types.ts'
 
@@ -197,16 +198,18 @@ export function audit(document: MemoryDocument, kind: MemoryEvolution['kind'], b
     summary: summary.slice(0, 1024),
     before: before.map(row => structuredClone(row)),
     guards,
-    ...(undoOf === undefined ? {} : { undoOf }),
+    ...pickDefined({ undoOf }),
   }
   document.evolutions.push(entry)
   return entry
 }
-/** 使用统计不算内容冲突；scope、正文、失效状态和来源必须未变。
+/** 使用统计与复用晋升状态不算内容冲突；scope、正文、失效状态和来源必须未变。
  * @param record - 用于比较内容版本的事实副本。
- * @returns 剔除使用统计、保留内容与失效字段的比较副本。
+ * @returns 剔除使用统计与自动复用晋升状态、保留内容与失效字段的比较副本。
  */
-export function contentRevision(record: MemoryRecord): Omit<MemoryRecord, 'lastUsedAt' | 'useCount'> {
-  const { lastUsedAt: _last, useCount: _count, ...content } = record
+export function contentRevision(
+  record: MemoryRecord,
+): Omit<MemoryRecord, 'lastUsedAt' | 'useCount' | 'reuseCount' | 'tier' | 'sourceIds'> {
+  const { lastUsedAt: _last, useCount: _count, reuseCount: _reuse, tier: _tier, sourceIds: _sources, ...content } = record
   return content
 }

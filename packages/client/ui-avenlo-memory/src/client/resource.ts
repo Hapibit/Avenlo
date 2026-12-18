@@ -36,14 +36,21 @@ function parseQuery(params: URLSearchParams): MemoryOwnerQuery | undefined {
   const category = categories.find(value => value === (params.get('category') ?? 'all'))
   const domain = domains.find(value => value === (params.get('domain') ?? 'all'))
   const historyStatus = statuses.find(value => value === (params.get('historyStatus') ?? 'all'))
+  const scene = params.get('scene') ?? undefined
   if (
     text.length > 256
     || source === undefined
     || category === undefined
     || domain === undefined
     || historyStatus === undefined
+    || (scene !== undefined && scene.length > 128)
   ) return undefined
-  return { text, source, category, ...(domain === 'all' ? {} : { domain }), historyStatus }
+  return {
+    text, source, category,
+    ...(domain === 'all' ? {} : { domain }),
+    ...(scene && scene !== 'all' ? { scene } : {}),
+    historyStatus,
+  }
 }
 
 function parsePages(captures: readonly string[]): [number, number, number, number] | undefined {
@@ -56,6 +63,11 @@ function parsePages(captures: readonly string[]): [number, number, number, numbe
 }
 
 function isActive(signal: AbortSignal): boolean { return !signal.aborted }
+function isAbortError(error: unknown): boolean {
+  return (error instanceof DOMException && error.name === 'AbortError')
+    || (error instanceof Error && error.name === 'AbortError')
+    || (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ABORT_ERR')
+}
 
 /** A memory-free overview for a partial read; only companion data is authoritative. */
 function emptyMemoryOverview(): MemoryOverview {
@@ -84,10 +96,14 @@ function failureText(error: unknown): string {
  */
 export function ownerMemoryAddress(filter: MemoryOwnerFilter, pending: number, approved: number, history: number, evolution: number, revision: number, query: MemoryOwnerQuery = { text: '', source: 'all' }): string {
   const address = `dsh-resource://avenloowner/${filter}/${pending}/${approved}/${history}/${evolution}/${revision}`
-  const category = query.category ?? 'all', domain = query.domain ?? 'all', historyStatus = query.historyStatus ?? 'all'
-  if (!query.text && query.source === 'all' && category === 'all' && domain === 'all' && historyStatus === 'all') return address
+  const category = query.category ?? 'all', domain = query.domain ?? 'all'
+  const historyStatus = query.historyStatus ?? 'all', scene = query.scene ?? 'all'
+  if (!query.text && query.source === 'all' && category === 'all' && domain === 'all' && historyStatus === 'all' && scene === 'all') {
+    return address
+  }
   const params = new URLSearchParams({ text: query.text, source: query.source, category, historyStatus })
   if (domain !== 'all') params.set('domain', domain)
+  if (scene !== 'all' && scene.length > 0) params.set('scene', scene)
   return `${address}?${params}`
 }
 
@@ -97,6 +113,9 @@ export function ownerMemoryAddress(filter: MemoryOwnerFilter, pending: number, a
  * @returns A finite resource provider; it does not call a model or mutate state.
  */
 export function ownerMemoryResourceProvider(remote: { avenloMemory: Pick<Context['remote']['avenloMemory'], 'ownerOverview'> & Partial<Pick<Context['remote']['avenloMemory'], 'ownerSearch'>>; avenloCompanion?: Pick<Context['remote']['avenloCompanion'], 'globalCurrent'> | undefined }): ResourceProvider<'avenloowner'> {
+  let cachedCompanion: Awaited<ReturnType<NonNullable<typeof remote.avenloCompanion>['globalCurrent']>> extends infer R
+    ? (R extends { ok: true; value: infer V } ? V | undefined : undefined)
+    : undefined
   return { protocol: 'avenloowner', async *open(address, { signal }): AsyncIterable<RemoteResult<MemoryPageView>> {
     if (signal.aborted) return
     const { pathname, params } = splitAddress(address)
@@ -109,16 +128,22 @@ export function ownerMemoryResourceProvider(remote: { avenloMemory: Pick<Context
       return
     }
     try {
-      const searching = query.text.length > 0 || query.source !== 'all' || query.category !== 'all' || (query.domain !== undefined && query.domain !== 'all') || query.historyStatus !== 'all'
+      const searching = query.text.length > 0 || query.source !== 'all' || query.category !== 'all'
+        || (query.domain !== undefined && query.domain !== 'all') || query.historyStatus !== 'all'
+        || (query.scene !== undefined && query.scene !== 'all')
       const search = remote.avenloMemory.ownerSearch
       if (searching && search === undefined) throw new Error('Memory search is unavailable. Reload the current client.')
       const memoryRead = searching && search !== undefined
         ? search.call(remote.avenloMemory, filter, ...pages, query, signal)
         : remote.avenloMemory.ownerOverview(filter, ...pages, signal)
-      const readCompanion = async () => remote.avenloCompanion?.globalCurrent(signal)
-      const [memoryResult, companionResult] = await Promise.allSettled([memoryRead, readCompanion()])
+      const companionRead = (!searching || cachedCompanion === undefined) && remote.avenloCompanion !== undefined
+        ? remote.avenloCompanion.globalCurrent(signal)
+        : Promise.resolve(undefined)
+      const [memoryResult, companionResult] = await Promise.allSettled([memoryRead, companionRead])
       if (!isActive(signal)) return
-      const companion = companionResult.status === 'fulfilled' && companionResult.value?.ok ? companionResult.value.value : undefined
+      const freshCompanion = companionResult.status === 'fulfilled' && companionResult.value?.ok ? companionResult.value.value : undefined
+      if (freshCompanion !== undefined) cachedCompanion = freshCompanion
+      const companion = freshCompanion ?? (searching ? cachedCompanion : undefined)
       if (memoryResult.status === 'rejected') {
         if (companion === undefined) yield { ok: false, error: remoteErrorOf(memoryResult.reason) ?? new RemoteError('avenlo-memory/read-failed', 'Memory view could not be read.', {}) }
         else yield { ok: true, value: { ...emptyMemoryOverview(), ...companion, memoryError: failureText(memoryResult.reason) } }
@@ -162,10 +187,12 @@ export function memoryAddress(
   const base = `dsh-resource://avenlomemory/${encodeURIComponent(sessionId)}/${pendingPage}/${approvedPage}/${historyPage}/${evolutionPage}/${revision}`
   const category = query.category ?? 'all'
   const domain = query.domain ?? 'all'
-  const historyStatus = query.historyStatus ?? 'all'
-  if (filter === 'all' && !query.text && query.source === 'all' && category === 'all' && domain === 'all' && historyStatus === 'all') return base
+  const historyStatus = query.historyStatus ?? 'all', scene = query.scene ?? 'all'
+  if (filter === 'all' && !query.text && query.source === 'all' && category === 'all'
+    && domain === 'all' && historyStatus === 'all' && scene === 'all') return base
   const params = new URLSearchParams({ filter, text: query.text, source: query.source, category, historyStatus })
   if (domain !== 'all') params.set('domain', domain)
+  if (scene !== 'all' && scene.length > 0) params.set('scene', scene)
   return `${base}?${params}`
 }
 
@@ -207,6 +234,10 @@ export function memoryResourceProvider(remote: {
   avenloMemory: Pick<Context['remote']['avenloMemory'], 'overview'> & Partial<Pick<Context['remote']['avenloMemory'], 'sessionSearch'>>
   avenloCompanion?: Pick<Context['remote']['avenloCompanion'], 'current'> | undefined
 }): ResourceProvider<'avenlomemory'> {
+  type SessionCompanionValue = Awaited<ReturnType<NonNullable<typeof remote.avenloCompanion>['current']>> extends infer R
+    ? (R extends { ok: true; value: infer V } ? V : never)
+    : never
+  const cachedBySession = new Map<SessionId, SessionCompanionValue>()
   return { protocol: 'avenlomemory',
     async *open(address, { signal }): AsyncIterable<RemoteResult<MemoryPageView>> {
       if (signal.aborted) return
@@ -222,17 +253,30 @@ export function memoryResourceProvider(remote: {
       }
       try {
         const sessionId = decodeURIComponent(encodedSession) as SessionId
-        const searching = filter !== 'all' || query.text.length > 0 || query.source !== 'all' || query.category !== 'all' || (query.domain !== undefined && query.domain !== 'all') || query.historyStatus !== 'all'
-        const readCompanion = async () => remote.avenloCompanion?.current(sessionId, signal)
-        const [memory, companion] = await Promise.all([
+        const searching = filter !== 'all' || query.text.length > 0 || query.source !== 'all'
+          || query.category !== 'all' || (query.domain !== undefined && query.domain !== 'all')
+          || query.historyStatus !== 'all' || (query.scene !== undefined && query.scene !== 'all')
+        const cached = cachedBySession.get(sessionId)
+        const companionRead = (!searching || cached === undefined) && remote.avenloCompanion !== undefined
+          ? remote.avenloCompanion.current(sessionId, signal).catch((error: unknown) => {
+            if (!signal.aborted && !isAbortError(error)) {
+              console.warn('[ui-avenlo-memory] companion current read failed:', error)
+            }
+            return undefined
+          })
+          : Promise.resolve(undefined)
+        const [memory, companionReply] = await Promise.all([
           searching && remote.avenloMemory.sessionSearch !== undefined
             ? remote.avenloMemory.sessionSearch(sessionId, filter, ...pages, query, signal)
             : remote.avenloMemory.overview(sessionId, ...pages, signal),
-          readCompanion().catch(() => undefined),
+          companionRead,
         ])
         if (!isActive(signal)) return
         if (!memory.ok) { yield memory; return }
-        yield { ok: true, value: { ...memory.value, ...(companion?.ok && companion.value) } }
+        const freshCompanion = companionReply?.ok ? companionReply.value : undefined
+        if (freshCompanion !== undefined) cachedBySession.set(sessionId, freshCompanion)
+        const companion = freshCompanion ?? (searching ? cached : undefined)
+        yield { ok: true, value: { ...memory.value, ...companion } }
       } catch (error) {
         if (isActive(signal)) yield { ok: false, error: remoteErrorOf(error) ?? new RemoteError('avenlo-memory/read-failed', 'Memory view could not be read.', {}) }
       }

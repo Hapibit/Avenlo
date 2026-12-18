@@ -109,6 +109,12 @@ describe('avenlo_memory_remember and avenlo_memory_correct self-healing errors',
     const seq1 = await h.sendUser('我平时用 pnpm 管理依赖')
     await h.sendUser('今天天气不错')
 
+    // 0. schema 守卫：avenlo_memory_correct 不暴露互斥的 merge 参数，avenlo_memory_remember 保留 merge
+    const rememberParams = h.agent.ctx.tools.get('avenlo_memory_remember', h.agent)?.parameters as { properties?: Record<string, unknown> } | undefined
+    const correctParams = h.agent.ctx.tools.get('avenlo_memory_correct', h.agent)?.parameters as { properties?: Record<string, unknown> } | undefined
+    expect(rememberParams?.properties).toHaveProperty('merge')
+    expect(correctParams?.properties).not.toHaveProperty('merge')
+
     // 1. 多条用户输入省略 source_seq：保留 source_refs=... 并给出下一步建议
     const missingSeq = await h.callTool('avenlo_memory_remember', {
       category: 'user_fact',
@@ -134,7 +140,7 @@ describe('avenlo_memory_remember and avenlo_memory_correct self-healing errors',
     expect(invalidSeqText).toContain('memory: source_seq 必须指向当前会话的真实用户输入。')
     expect(invalidSeqText).toContain('下一步建议')
 
-    // 3. correct 缺少 replaces：保留 memory: correct requires replaces 并建议先调用 avenlo_memory_search
+    // 3. correct 缺少 replaces：第一层 JSON Schema 即拦下缺少必填字段 replaces，空白 replaces 仍由运行时给出建议
     const missingReplaces = await h.callTool('avenlo_memory_correct', {
       category: 'user_fact',
       text: '我平时用 pnpm 管理依赖',
@@ -144,8 +150,20 @@ describe('avenlo_memory_remember and avenlo_memory_correct self-healing errors',
     }, 'missing-replaces')
     const missingReplacesText = JSON.stringify(missingReplaces.content)
     expect(missingReplaces.isError).toBe(true)
-    expect(missingReplacesText).toContain('memory: correct requires replaces')
-    expect(missingReplacesText).toContain('avenlo_memory_search')
+    expect(missingReplacesText).toContain('replaces')
+
+    const blankReplaces = await h.callTool('avenlo_memory_correct', {
+      category: 'user_fact',
+      text: '我平时用 pnpm 管理依赖',
+      detail: '用户原话',
+      nature: 'reported',
+      source_seq: seq1,
+      replaces: '   ',
+    }, 'blank-replaces')
+    const blankReplacesText = JSON.stringify(blankReplaces.content)
+    expect(blankReplaces.isError).toBe(true)
+    expect(blankReplacesText).toContain('memory: correct requires replaces')
+    expect(blankReplacesText).toContain('avenlo_memory_search')
 
     // 4. correct 传入不存在的 replaces id：提示更正目标无效或不可见并建议先调用 avenlo_memory_search
     const unknownReplaces = await h.callTool('avenlo_memory_correct', {

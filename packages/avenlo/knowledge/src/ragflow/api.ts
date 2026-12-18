@@ -268,7 +268,9 @@ function jsonBody(value: object): RequestInit {
 }
 
 function cancelBody(body: ReadableStream<Uint8Array> | null): void {
-  void body?.cancel().catch((_error: unknown) => { /* Already closed or cancelled by fetch. */ })
+  void body?.cancel().catch((error: unknown) => {
+    console.debug('[avenlo-ragflow] response body cancel ignored:', error instanceof Error ? error.name : error)
+  })
 }
 
 async function readBytes(response: Response, maxBytes: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -281,7 +283,9 @@ async function readBytes(response: Response, maxBytes: number, signal: AbortSign
   const chunks: Uint8Array[] = []
   let size = 0
   const cancel = () => {
-    void reader.cancel().catch((_error: unknown) => { /* Already closed or cancelled by fetch. */ })
+    void reader.cancel().catch((error: unknown) => {
+      console.debug('[avenlo-ragflow] stream reader cancel ignored:', error instanceof Error ? error.name : error)
+    })
   }
   signal.addEventListener('abort', cancel, { once: true })
   try {

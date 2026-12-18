@@ -384,6 +384,17 @@ describe('Wave 1 Knowledge UI: drag-drop upload retry, 3-backend search filters,
     const rerankOffTab = container.querySelector<HTMLButtonElement>('#knowledge-rerank-provider-off')
     const rerankBailianTab = container.querySelector<HTMLButtonElement>('#knowledge-rerank-provider-bailian')
     assert(rerankOffTab && rerankBailianTab)
+    const group = rerankOffTab.closest('details')
+    const ocrGroup = container.querySelector<HTMLDetailsElement>(`details[aria-label="${zh.ocrSettingsTitle}"]`)
+    const engineSummary = group?.parentElement?.closest('details')?.querySelector('summary')
+    const groupSummary = group?.querySelector('summary')
+    assert(group && groupSummary && ocrGroup && engineSummary)
+    await act(async () => { engineSummary.click() })
+    expect(group.open).toBe(false)
+    expect(ocrGroup.open).toBe(false)
+    await act(async () => { groupSummary.click() })
+    expect(group.open).toBe(true)
+    expect(ocrGroup.open).toBe(false)
     expect(rerankOffTab.getAttribute('aria-selected')).toBe('true')
 
     await act(async () => {
@@ -420,6 +431,11 @@ describe('Wave 1 Knowledge UI: drag-drop upload retry, 3-backend search filters,
     ], 7)
 
     // 2. Verify pre-save OCR diagnostics button & per-item whitelist display
+    const ocrSummary = ocrGroup.querySelector('summary')
+    assert(ocrSummary)
+    await act(async () => { ocrSummary.click() })
+    expect(ocrGroup.open).toBe(true)
+    expect(group.open).toBe(true)
     const rtInput = container.querySelector<HTMLInputElement>('#knowledge-ocr-runtime-directory')
     const modelInput = container.querySelector<HTMLInputElement>('#knowledge-ocr-model-directory')
     const diagBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ocrDiagnoseButton)

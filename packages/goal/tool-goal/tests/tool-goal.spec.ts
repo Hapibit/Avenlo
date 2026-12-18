@@ -31,8 +31,8 @@ import { createInboxStub, mountAgentLoopTestDependencies } from '@deepseek-ai/ds
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
-    'user-voice': { kind: 'user'; form: 'voice-final'; callToken: string; transcriptId: string }
-    'avenlo-voice': { kind: 'avenlo-voice' }
+    'user-voice': { kind: 'user'; form: 'voice-final'; skydive?: true; callToken: string; transcriptId: string }
+    'avenlo-voice': { kind: 'avenlo-voice'; skydive?: true }
   }
 }
 

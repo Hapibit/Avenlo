@@ -13,11 +13,20 @@ import {
   Toast,
   writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './SupportMenu.module.css'
 
+/** Optional reactive app locale hook supplied by the plugin entry. */
+export interface SupportMenuInjected {
+  readonly hooks: {
+    readonly activeLocale: HostObservable<string | undefined>
+  }
+}
+
 /** Sidebar launcher composed by the settings shell. */
-export type SupportMenuProps = PropsRuntime<'settings.launcher'> & PropsLocale<'avenlo.support'>
+export type SupportMenuProps = PropsRuntime<'settings.launcher'>
+  & PropsLocale<'avenlo.support'>
+  & Partial<InjectFace<SupportMenuInjected>>
 
 type ActiveModal = 'help' | 'feedback' | 'about' | null
 
@@ -40,7 +49,11 @@ function formatShortcutKeys(keys: readonly string[]): string {
   return keys.includes('+') ? keys.join(' ') : keys.join(' + ')
 }
 
-function resolveActiveLocale(fallbackLocale: string): string {
+function resolveActiveLocale(activeLocale: string | undefined, fallbackLocale: string): string {
+  const appLocale = activeLocale?.trim() ?? ''
+  if (appLocale !== '') return appLocale
+  const documentLocale = typeof document !== 'undefined' ? document.documentElement.lang.trim() : ''
+  if (documentLocale !== '') return documentLocale
   const navigatorLocale = typeof navigator !== 'undefined' && typeof navigator.language === 'string'
     ? navigator.language.trim()
     : ''
@@ -48,7 +61,7 @@ function resolveActiveLocale(fallbackLocale: string): string {
   return fallbackLocale
 }
 
-function buildDiagnosticsBlock(t: SupportMenuProps['t']): string {
+function buildDiagnosticsBlock(t: SupportMenuProps['t'], activeLocale: string | undefined): string {
   const version = resolveClientVersion(t('versionFallback'))
   const userAgent = typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
     ? navigator.userAgent
@@ -56,7 +69,7 @@ function buildDiagnosticsBlock(t: SupportMenuProps['t']): string {
   const screenMetrics = typeof window !== 'undefined'
     ? `${String(window.screen.width)}x${String(window.screen.height)}@${String(window.devicePixelRatio)}`
     : ''
-  const locale = resolveActiveLocale(t('localeTag'))
+  const locale = resolveActiveLocale(activeLocale, t('localeTag'))
   return [
     `[${t('diagnosticsHeading')}]`,
     `${t('diagnosticsVersion')}: ${version}`,
@@ -66,13 +79,20 @@ function buildDiagnosticsBlock(t: SupportMenuProps['t']): string {
   ].join('\n')
 }
 
-function buildFeedbackPayload(body: string, includeDiagnostics: boolean, t: SupportMenuProps['t']): string {
+function buildFeedbackPayload(
+  body: string,
+  includeDiagnostics: boolean,
+  t: SupportMenuProps['t'],
+  activeLocale: string | undefined,
+): string {
   const trimmed = body.trim()
   if (!includeDiagnostics) return trimmed
-  const diagnostics = buildDiagnosticsBlock(t)
+  const diagnostics = buildDiagnosticsBlock(t, activeLocale)
   if (trimmed === '') return diagnostics
   return `${t('feedbackBodyHeading')}:\n${trimmed}\n\n${diagnostics}`
 }
+
+const useAbsentLocale: NonNullable<SupportMenuProps['useActiveLocale']> = selector => selector(undefined)
 
 /**
  * Local-only sidebar launcher replacing the DeepSeek account menu with
@@ -86,7 +106,9 @@ export function SupportMenu({
   openSettings,
   openOnboarding,
   t,
+  useActiveLocale = useAbsentLocale,
 }: SupportMenuProps) {
+  const activeLocale = useActiveLocale(locale => locale)
   const [menuOpen, setMenuOpen] = useState(false)
   const [activeModal, setActiveModal] = useState<ActiveModal>(null)
   const [feedbackDraft, setFeedbackDraft] = useState('')
@@ -124,7 +146,7 @@ export function SupportMenu({
     if (copying || (!hasFeedbackBody && !includeDiagnostics)) return
     const session = feedbackSession.current
     const isDiagnosticsOnly = !hasFeedbackBody && includeDiagnostics
-    const payload = buildFeedbackPayload(feedbackDraft, includeDiagnostics, t)
+    const payload = buildFeedbackPayload(feedbackDraft, includeDiagnostics, t, activeLocale)
     setCopying(true)
     const copied = await writeClipboard(payload)
     if (feedbackSession.current !== session) return
@@ -139,7 +161,7 @@ export function SupportMenu({
   }
 
   const diagnosticsPreview = activeModal === 'feedback' && includeDiagnostics
-    ? buildDiagnosticsBlock(t)
+    ? buildDiagnosticsBlock(t, activeLocale)
     : ''
 
   return (
@@ -301,6 +323,7 @@ export function SupportMenu({
         footer={<Button variant="outline" onClick={closeModal}>{t('close')}</Button>}
       >
         <div className={css.aboutBody}>
+          <p className={css.metaText}>{`${t('diagnosticsVersion')}: ${resolveClientVersion(t('versionFallback'))}`}</p>
           <p className={css.tagline}>{t('aboutTagline')}</p>
           <p className={css.metaText}>{t('aboutAttribution')}</p>
           <p className={css.metaText}>{t('aboutPrivacy')}</p>

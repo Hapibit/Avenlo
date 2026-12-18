@@ -103,7 +103,11 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
 
   const emit = (event: PetDesktopEvent): void => {
     for (const listener of [...listeners]) {
-      try { listener(event) } catch { /* isolated listener */ }
+      try {
+        listener(event)
+      } catch (error) {
+        console.debug('[ui-avenlo-pet] isolated carrier listener failed:', error)
+      }
     }
   }
 
@@ -620,8 +624,7 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
       motionKind: 'idle',
       motionRafId: undefined,
       flightVelocity: null,
-      squashAnimation: undefined,
-      squashTimer: undefined,
+      squashAnimation: undefined, tiltAnimation: undefined, squashTimer: undefined,
       lastPressAt: 0,
       lastDizzyBounceAt: Number.NEGATIVE_INFINITY,
       physics: { ...DEFAULT_WEB_PHYSICS },
@@ -673,6 +676,7 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
       && !panelCtrl.isCallOpen()
       && state.companionState?.silent !== true
       && state.companionState?.fullscreenSuppressed !== true
+      && state.companionState?.voiceCallActive !== true
       && !panicHidden
       && state.root.dataset.panicHidden !== 'true'
     )
@@ -796,31 +800,24 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
         setSlotPanicHidden(slot, cmd.hidden)
         return
       case 'companion-state': {
-        const previous = slot.companionState
-        const nextPetName = cmd.petName ?? previous?.petName
-        const nextMood = cmd.mood === undefined ? previous?.mood : { ...cmd.mood }
-        const nextVitals = cmd.vitals === undefined ? previous?.vitals : { ...cmd.vitals }
-        const nextMoodLabel = cmd.moodLabel ?? previous?.moodLabel
-        const nextAnger = cmd.anger ?? previous?.anger
-        const nextActivity = cmd.activity ?? previous?.activity
-        const nextPrimarySide = cmd.primarySide ?? previous?.primarySide
-        const nextVibePreset = cmd.vibePreset ?? previous?.vibePreset
-        const nextSuppressed = cmd.fullscreenSuppressed ?? previous?.fullscreenSuppressed
-        const nextSilent = cmd.silent ?? previous?.silent
-        const nextResting = cmd.resting ?? previous?.resting
-        slot.companionState = {
-          ...(nextPetName === undefined ? {} : { petName: nextPetName }),
-          ...(nextMood === undefined ? {} : { mood: nextMood }),
-          ...(nextVitals === undefined ? {} : { vitals: nextVitals }),
-          ...(nextMoodLabel === undefined ? {} : { moodLabel: nextMoodLabel }),
-          ...(nextAnger === undefined ? {} : { anger: nextAnger }),
-          ...(nextActivity === undefined ? {} : { activity: nextActivity }),
-          ...(nextPrimarySide === undefined ? {} : { primarySide: nextPrimarySide }),
-          ...(nextVibePreset === undefined ? {} : { vibePreset: nextVibePreset }),
-          ...(nextSuppressed === undefined ? {} : { fullscreenSuppressed: nextSuppressed }),
-          ...(nextSilent === undefined ? {} : { silent: nextSilent }),
-          ...(nextResting === undefined ? {} : { resting: nextResting }),
+        const prev = slot.companionState
+        const next: Record<string, unknown> = {
+          ...(prev ?? {}),
+          ...(cmd.petName !== undefined ? { petName: cmd.petName } : {}),
+          ...(cmd.mood !== undefined ? { mood: { ...cmd.mood } } : {}),
+          ...(cmd.vitals !== undefined ? { vitals: { ...cmd.vitals } } : {}),
+          ...(cmd.moodLabel !== undefined ? { moodLabel: cmd.moodLabel } : {}),
+          ...(cmd.anger !== undefined ? { anger: cmd.anger } : {}),
+          ...(cmd.activity !== undefined ? { activity: cmd.activity } : {}),
+          ...(cmd.primarySide !== undefined ? { primarySide: cmd.primarySide } : {}),
+          ...(cmd.vibePreset !== undefined ? { vibePreset: cmd.vibePreset } : {}),
+          ...(cmd.fullscreenSuppressed !== undefined ? { fullscreenSuppressed: cmd.fullscreenSuppressed } : {}),
+          ...(cmd.silent !== undefined ? { silent: cmd.silent } : {}),
+          ...(cmd.voiceCallActive !== undefined ? { voiceCallActive: cmd.voiceCallActive } : {}),
+          ...(cmd.resting !== undefined ? { resting: cmd.resting } : {}),
         }
+        slot.companionState = next
+        if (next.voiceCallActive === true) slot.voicePack.stop()
         motion.armIdleLoop(slot)
         return
       }
@@ -1168,7 +1165,7 @@ export function createBrowserPetCarrier(): BrowserPetCarrier | undefined {
           if (!playingAction) playBaseLoop(slot)
         }
         if (!activeCall) motion.armIdleLoop(slot)
-        if (request.text) slot.bubbleCtrl.show(request.text, request.call === 'failed' ? 9000 : 5000, 'call')
+        if (!activeCall && request.text) slot.bubbleCtrl.show(request.text, request.call === 'failed' ? 9000 : 5000, 'call')
       } else if (request.chat !== undefined) {
         slot.panelCtrl.handleChatNotice(request)
       } else {

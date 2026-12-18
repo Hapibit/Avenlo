@@ -13,6 +13,12 @@ import {
   parseOpenAiCompatibleBaseUrl,
   type OpenAiCompatibleConfig,
 } from '../settings.js'
+import {
+  addBoundedSetEntry,
+  handleStreamCleanupError,
+  pickDefined,
+  readBoundedStreamBytes,
+} from '../host-utils.js'
 import type {
   VoiceProvider,
   VoiceProviderEvents,
@@ -123,52 +129,25 @@ export interface OpenAiCompatibleSessionVoiceProviderOptions {
 }
 
 function redactText(text: string, secret: string | undefined): string {
-  let sanitized = text
-  if (secret !== undefined && secret.length > 0) {
-    sanitized = sanitized.replaceAll(secret, '[REDACTED]')
-  }
-  return sanitized
-    .replace(/Bearer\s+\S+/giu, 'Bearer [REDACTED]')
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, '[REDACTED]')
+  const sanitized = secret && secret.length > 0 ? text.replaceAll(secret, '[REDACTED]') : text
+  return sanitized.replace(/Bearer\s+\S+/giu, 'Bearer [REDACTED]').replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, '[REDACTED]')
 }
 
 function makeAbortError(signal: AbortSignal, secret: string | undefined, fallback: string): Error {
   const reason: unknown = signal.reason
-  if (reason instanceof Error) {
-    const safeMessage = redactText(reason.message || fallback, secret)
-    const err = new Error(safeMessage)
-    err.name = reason.name || 'AbortError'
-    return err
-  }
-  const err = new Error(fallback)
-  err.name = 'AbortError'
+  const err = new Error(reason instanceof Error ? redactText(reason.message || fallback, secret) : fallback)
+  err.name = reason instanceof Error && reason.name ? reason.name : 'AbortError'
   return err
 }
 
 function classifyHttpError(status: number, operation: 'ASR' | 'TTS'): LiveVoiceError {
   if (status === 401 || status === 403) {
-    return new LiveVoiceError(
-      'auth',
-      401,
-      `OpenAI-compatible voice ${operation} rejected the API key.`,
-      status,
-      'API_KEY_INVALID',
-    )
+    return new LiveVoiceError('auth', 401, `OpenAI-compatible voice ${operation} rejected the API key.`, status, 'API_KEY_INVALID')
   }
   if (status === 429) {
-    return new LiveVoiceError(
-      'quota',
-      429,
-      `OpenAI-compatible voice ${operation} rate limit exceeded.`,
-      status,
-    )
+    return new LiveVoiceError('quota', 429, `OpenAI-compatible voice ${operation} rate limit exceeded.`, status)
   }
-  return new LiveVoiceError(
-    'signaling',
-    502,
-    `OpenAI-compatible voice ${operation} request failed (${String(status)}).`,
-    status,
-  )
+  return new LiveVoiceError('signaling', 502, `OpenAI-compatible voice ${operation} request failed (${String(status)}).`, status)
 }
 
 function resolveValidatedEndpoint(
@@ -177,24 +156,13 @@ function resolveValidatedEndpoint(
 ): { readonly baseUrl: string; readonly apiKey: string | undefined } {
   const baseUrl = parseOpenAiCompatibleBaseUrl(baseUrlRaw)
   if (baseUrl === undefined) {
-    throw new LiveVoiceError(
-      'signaling',
-      400,
-      'OpenAI-compatible voice base URL must be https:// or a local http:// loopback address.',
-      undefined,
-      'INVALID_BASE_URL',
-    )
+    throw new LiveVoiceError('signaling', 400,
+      'OpenAI-compatible voice base URL must be https:// or a local http:// loopback address.', undefined, 'INVALID_BASE_URL')
   }
   const trimmedKey = apiKeyRaw?.trim()
-  const apiKey = trimmedKey !== undefined && trimmedKey.length > 0 ? trimmedKey : undefined
+  const apiKey = trimmedKey && trimmedKey.length > 0 ? trimmedKey : undefined
   if (!isOpenAiCompatibleLoopbackUrl(baseUrl) && apiKey === undefined) {
-    throw new LiveVoiceError(
-      'auth',
-      401,
-      'API key is required for remote OpenAI-compatible voice endpoints.',
-      undefined,
-      'API_KEY_REQUIRED',
-    )
+    throw new LiveVoiceError('auth', 401, 'API key is required for remote OpenAI-compatible voice endpoints.', undefined, 'API_KEY_REQUIRED')
   }
   return { baseUrl, apiKey }
 }
@@ -208,61 +176,11 @@ export interface OpenAiCompatiblePreviewResult {
 }
 
 function positiveIntOr(value: number | undefined, fallback: number): number {
-  return value !== undefined && Number.isFinite(value) && value > 0
-    ? Math.trunc(value)
-    : fallback
+  return value !== undefined && Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback
 }
 
 function isAborted(signal: AbortSignal): boolean {
   return signal.aborted
-}
-
-async function readBoundedResponseBytes(
-  response: Response,
-  maxBytes: number,
-  signal: AbortSignal,
-  sizeErrorMessage: string,
-): Promise<Buffer> {
-  const contentLengthHeader = response.headers.get('content-length')
-  if (contentLengthHeader !== null) {
-    const declaredLength = Number(contentLengthHeader)
-    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-      await response.body?.cancel().catch(() => {})
-      throw new LiveVoiceError('signaling', 502, sizeErrorMessage)
-    }
-  }
-  if (response.body === null || typeof response.body.getReader !== 'function') {
-    const raw = Buffer.from(await response.arrayBuffer())
-    if (raw.length > maxBytes) {
-      throw new LiveVoiceError('signaling', 502, sizeErrorMessage)
-    }
-    return raw
-  }
-  const reader = response.body.getReader()
-  const chunks: Buffer[] = []
-  let total = 0
-  try {
-    for (;;) {
-      signal.throwIfAborted()
-      const step = await reader.read()
-      if (step.done) break
-      const value = step.value
-      if (value.byteLength === 0) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {})
-        throw new LiveVoiceError('signaling', 502, sizeErrorMessage)
-      }
-      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
-    }
-  } finally {
-    try {
-      reader.releaseLock()
-    } catch {
-      // Lock may already be released after cancel.
-    }
-  }
-  return Buffer.concat(chunks, total)
 }
 
 /**
@@ -272,35 +190,30 @@ async function readBoundedResponseBytes(
  * @returns 含 44 字节规范 WAV 文件头与 PCM 载荷的完整缓冲。
  */
 export function encodePcm16ToWav(pcm16: Buffer, sampleRate = ASR_INPUT_SAMPLE_RATE): Buffer {
-  if (!Buffer.isBuffer(pcm16) || pcm16.length % 2 !== 0) {
-    throw new Error('PCM16 audio must be an even-length Buffer')
-  }
-  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 192_000) {
-    throw new Error('Invalid WAV sample rate')
-  }
+  if (!Buffer.isBuffer(pcm16) || pcm16.length % 2 !== 0) throw new Error('PCM16 audio must be an even-length Buffer')
+  if (!Number.isInteger(sampleRate) || sampleRate <= 0 || sampleRate > 192_000) throw new Error('Invalid WAV sample rate')
   const dataLength = pcm16.length
   const wav = Buffer.allocUnsafe(44 + dataLength)
-  wav.write('RIFF', 0, 'ascii')
-  wav.writeUInt32LE(36 + dataLength, 4)
-  wav.write('WAVE', 8, 'ascii')
-  wav.write('fmt ', 12, 'ascii')
-  wav.writeUInt32LE(16, 16)
-  wav.writeUInt16LE(1, 20)
-  wav.writeUInt16LE(1, 22)
-  wav.writeUInt32LE(sampleRate, 24)
-  wav.writeUInt32LE(sampleRate * 2, 28)
-  wav.writeUInt16LE(2, 32)
-  wav.writeUInt16LE(16, 34)
-  wav.write('data', 36, 'ascii')
-  wav.writeUInt32LE(dataLength, 40)
+  wav.write('RIFF', 0, 'ascii'); wav.writeUInt32LE(36 + dataLength, 4); wav.write('WAVE', 8, 'ascii')
+  wav.write('fmt ', 12, 'ascii'); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(sampleRate, 24); wav.writeUInt32LE(sampleRate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34)
+  wav.write('data', 36, 'ascii'); wav.writeUInt32LE(dataLength, 40)
   pcm16.copy(wav, 44)
   return wav
 }
 
 function isRiffWav(buffer: Buffer): boolean {
-  return buffer.length >= 12
-    && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
-    && buffer.subarray(8, 12).toString('ascii') === 'WAVE'
+  return buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WAVE'
+}
+
+const WAV_SAMPLE_READERS: Readonly<Record<number, (slice: Buffer, offset: number) => number>> = {
+  8: (s, o) => (s.readUInt8(o) - 128) / 128,
+  16: (s, o) => s.readInt16LE(o) / 32_768,
+  24: (s, o) => {
+    const raw24 = (s[o] ?? 0) | ((s[o + 1] ?? 0) << 8) | ((s[o + 2] ?? 0) << 16)
+    return ((raw24 & 0x800000) !== 0 ? raw24 | ~0xffffff : raw24) / 8_388_608
+  },
+  32: (s, o) => s.readInt32LE(o) / 2_147_483_648,
 }
 
 function decodeWavToPcm24k(buffer: Buffer, maxAudioBytes: number): Buffer {
@@ -320,38 +233,22 @@ function decodeWavToPcm24k(buffer: Buffer, maxAudioBytes: number): Buffer {
       channels = buffer.readUInt16LE(chunkStart + 2)
       sampleRate = buffer.readUInt32LE(chunkStart + 4)
       bitsPerSample = buffer.readUInt16LE(chunkStart + 14)
-      if (audioFormat === 0xfffe && chunkSize >= 40 && chunkStart + 26 <= buffer.length) {
-        audioFormat = buffer.readUInt16LE(chunkStart + 24)
-      }
+      if (audioFormat === 0xfffe && chunkSize >= 40 && chunkStart + 26 <= buffer.length) audioFormat = buffer.readUInt16LE(chunkStart + 24)
     } else if (chunkId === 'data') {
       const available = buffer.length - chunkStart
-      const effectiveSize = (chunkSize === 0 || chunkSize === 0xffffffff || chunkSize > available)
-        ? available
-        : chunkSize
+      const effectiveSize = (chunkSize === 0 || chunkSize === 0xffffffff || chunkSize > available) ? available : chunkSize
       dataSlice = buffer.subarray(chunkStart, chunkStart + effectiveSize)
       break
     }
-    const paddedSize = chunkSize + (chunkSize % 2)
-    const nextOffset = chunkStart + paddedSize
+    const nextOffset = chunkStart + chunkSize + (chunkSize % 2)
     if (nextOffset <= offset || nextOffset > buffer.length) break
     offset = nextOffset
   }
 
-  if (
-    dataSlice === undefined
-    || dataSlice.length === 0
-    || (audioFormat !== 1 && audioFormat !== 3)
-    || channels === undefined
-    || channels < 1
-    || channels > 8
-    || sampleRate === undefined
-    || sampleRate < 8_000
-    || sampleRate > 192_000
-    || bitsPerSample === undefined
-  ) {
+  if (!dataSlice?.length || (audioFormat !== 1 && audioFormat !== 3) || !channels || channels < 1 || channels > 8
+    || !sampleRate || sampleRate < 8_000 || sampleRate > 192_000 || bitsPerSample === undefined) {
     throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned an unsupported WAV header.')
   }
-
   if (audioFormat === 1 && channels === 1 && sampleRate === TTS_OUTPUT_SAMPLE_RATE && bitsPerSample === 16) {
     const evenLen = dataSlice.length - (dataSlice.length % 2)
     if (evenLen === 0 || evenLen > maxAudioBytes) {
@@ -359,47 +256,21 @@ function decodeWavToPcm24k(buffer: Buffer, maxAudioBytes: number): Buffer {
     }
     return Buffer.from(dataSlice.subarray(0, evenLen))
   }
+  const pcmReader = audioFormat === 3 ? (bitsPerSample === 32 ? (s: Buffer, o: number) => s.readFloatLE(o) : undefined)
+    : WAV_SAMPLE_READERS[bitsPerSample]
+  if (pcmReader === undefined) throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned an unsupported WAV sample format.')
 
   const bytesPerSample = bitsPerSample / 8
-  const validFormat = (audioFormat === 1 && (bitsPerSample === 8 || bitsPerSample === 16 || bitsPerSample === 24 || bitsPerSample === 32))
-    || (audioFormat === 3 && bitsPerSample === 32)
-  if (!validFormat || !Number.isInteger(bytesPerSample)) {
-    throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned an unsupported WAV sample format.')
-  }
-
   const frameBytes = channels * bytesPerSample
   const frameCount = Math.floor(dataSlice.length / frameBytes)
-  if (frameCount <= 0) {
-    throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned empty WAV audio.')
-  }
+  if (frameCount <= 0) throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned empty WAV audio.')
 
   const mono = new Float32Array(frameCount)
   for (let frame = 0; frame < frameCount; frame += 1) {
     let sum = 0
-    for (let ch = 0; ch < channels; ch += 1) {
-      const sampleOffset = frame * frameBytes + ch * bytesPerSample
-      let sample = 0
-      if (audioFormat === 3) {
-        sample = dataSlice.readFloatLE(sampleOffset)
-      } else if (bitsPerSample === 8) {
-        sample = (dataSlice.readUInt8(sampleOffset) - 128) / 128
-      } else if (bitsPerSample === 16) {
-        sample = dataSlice.readInt16LE(sampleOffset) / 32_768
-      } else if (bitsPerSample === 24) {
-        const b0 = dataSlice[sampleOffset] ?? 0
-        const b1 = dataSlice[sampleOffset + 1] ?? 0
-        const b2 = dataSlice[sampleOffset + 2] ?? 0
-        const raw24 = b0 | (b1 << 8) | (b2 << 16)
-        const signed24 = (raw24 & 0x800000) !== 0 ? raw24 | ~0xffffff : raw24
-        sample = signed24 / 8_388_608
-      } else {
-        sample = dataSlice.readInt32LE(sampleOffset) / 2_147_483_648
-      }
-      sum += sample
-    }
+    for (let ch = 0; ch < channels; ch += 1) sum += pcmReader(dataSlice, frame * frameBytes + ch * bytesPerSample)
     mono[frame] = sum / channels
   }
-
   const pcm24k = floatChannelsToPcm16Le([mono], frameCount, sampleRate, TTS_OUTPUT_SAMPLE_RATE)
   if (pcm24k.length === 0 || pcm24k.length % 2 !== 0 || pcm24k.length > maxAudioBytes) {
     throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned empty or oversized audio.')
@@ -415,25 +286,13 @@ function decodeWavToPcm24k(buffer: Buffer, maxAudioBytes: number): Buffer {
  * @param maxAudioBytes - 允许产出的最大 PCM16 字节数（默认 `2400000`）。
  * @returns 校验通过的偶数长度 24 kHz 单声道 PCM16LE 缓冲。
  */
-export function decodeOpenAiSpeechAudio(
-  raw: Buffer,
-  contentType?: string,
-  maxAudioBytes = DEFAULT_MAX_TTS_AUDIO_BYTES,
-): Buffer {
+export function decodeOpenAiSpeechAudio(raw: Buffer, contentType?: string, maxAudioBytes = DEFAULT_MAX_TTS_AUDIO_BYTES): Buffer {
   const normalizedType = contentType?.split(';')[0]?.trim().toLowerCase() ?? ''
-  if (
-    normalizedType.startsWith('text/')
-    || normalizedType === 'application/json'
-    || normalizedType === 'application/problem+json'
-  ) {
+  if (normalizedType.startsWith('text/') || normalizedType === 'application/json' || normalizedType === 'application/problem+json') {
     throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned a non-audio response.')
   }
-  if (raw.length === 0) {
-    throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned empty audio.')
-  }
-  if (isRiffWav(raw)) {
-    return decodeWavToPcm24k(raw, maxAudioBytes)
-  }
+  if (raw.length === 0) throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned empty audio.')
+  if (isRiffWav(raw)) return decodeWavToPcm24k(raw, maxAudioBytes)
   if (raw.length > maxAudioBytes || raw.length % 2 !== 0) {
     throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible TTS returned malformed or oversized PCM16 audio.')
   }
@@ -448,83 +307,79 @@ export function decodeOpenAiSpeechAudio(
  * @param signal - 调用方取消信号。
  * @returns 去除首尾空白后的转写文本。
  */
-export async function transcribeOpenAiCompatible(
-  config: OpenAiCompatibleAsrConfig,
-  pcm16: Buffer,
-  signal: AbortSignal,
-): Promise<string> {
-  if (isAborted(signal)) throw makeAbortError(signal, config.apiKey, 'Voice transcription cancelled')
+async function fetchOpenAiEndpoint(params: {
+  action: 'ASR' | 'TTS'
+  cancelMessage: string
+  url: string
+  headers: HeadersInit
+  body: FormData | string
+  apiKey: string | undefined
+  timeoutMs: number
+  maxBytes: number
+  sizeErrorMessage: string
+  signal: AbortSignal
+  fetchImpl?: typeof fetch
+}): Promise<{ readonly bytes: Buffer; readonly contentType: string | undefined }> {
+  const timeoutController = new AbortController()
+  const timer = setTimeout(() => { timeoutController.abort(new Error(`OpenAI-compatible ${params.action} timed out`)) }, params.timeoutMs)
+  timer.unref()
+  const combinedSignal = AbortSignal.any([params.signal, timeoutController.signal])
+  try {
+    const response = await (params.fetchImpl ?? fetch)(params.url, {
+      method: 'POST', headers: params.headers, body: params.body, redirect: 'error', signal: combinedSignal,
+    })
+    if (!response.ok) {
+      await response.body?.cancel().catch((error: unknown) => {
+        handleStreamCleanupError(`openai-compatible ${params.action} non-ok body cancel`, error, combinedSignal)
+      })
+      throw classifyHttpError(response.status, params.action)
+    }
+    const bytes = (await readBoundedStreamBytes(
+      response, params.maxBytes, combinedSignal, 'openai-compatible',
+      () => new LiveVoiceError('signaling', 502, params.sizeErrorMessage),
+    )) ?? Buffer.alloc(0)
+    return { bytes, contentType: response.headers.get('content-type') ?? undefined }
+  } catch (error) {
+    if (error instanceof LiveVoiceError) throw error
+    if (timeoutController.signal.aborted) {
+      throw new LiveVoiceError('network', 504, `OpenAI-compatible voice ${params.action} request timed out.`)
+    }
+    if (params.signal.aborted) throw makeAbortError(params.signal, params.apiKey, params.cancelMessage)
+    throw new LiveVoiceError('network', 502, `OpenAI-compatible voice ${params.action} request failed.`)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function transcribeOpenAiCompatible(config: OpenAiCompatibleAsrConfig, pcm16: Buffer, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) throw makeAbortError(signal, config.apiKey, 'Voice transcription cancelled')
   const { baseUrl, apiKey } = resolveValidatedEndpoint(config.baseUrl, config.apiKey)
   const maxAudioBytes = positiveIntOr(config.maxAudioBytes, DEFAULT_MAX_ASR_PCM_BYTES)
   if (!Buffer.isBuffer(pcm16) || pcm16.length === 0 || pcm16.length % 2 !== 0 || pcm16.length > maxAudioBytes) {
     throw new Error('voice: invalid single-utterance PCM16 audio')
   }
-
   const wav = encodePcm16ToWav(pcm16, ASR_INPUT_SAMPLE_RATE)
   const wavCopy = new Uint8Array(wav.byteLength)
   wavCopy.set(wav)
   const form = new FormData()
   form.append('file', new Blob([wavCopy], { type: 'audio/wav' }), 'speech.wav')
   form.append('model', config.asrModel?.trim() || DEFAULT_OPENAI_ASR_MODEL)
-  if (config.language !== undefined && config.language.trim().length > 0) {
-    form.append('language', config.language.trim())
+  if (config.language?.trim()) form.append('language', config.language.trim())
+
+  const { bytes, contentType } = await fetchOpenAiEndpoint({
+    action: 'ASR', cancelMessage: 'Voice transcription cancelled', url: `${baseUrl}/audio/transcriptions`,
+    headers: apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }, body: form, apiKey,
+    timeoutMs: positiveIntOr(config.timeoutMs, DEFAULT_ASR_TIMEOUT_MS), maxBytes: MAX_ASR_RESPONSE_BYTES,
+    sizeErrorMessage: 'OpenAI-compatible ASR response too large.', signal, ...pickDefined({ fetchImpl: config.fetchImpl }),
+  })
+  const rawText = bytes.toString('utf8')
+  if ((contentType?.split(';')[0]?.trim().toLowerCase() ?? '') === 'text/plain') return rawText.trim()
+  let parsed: unknown
+  try { parsed = JSON.parse(rawText) } catch { throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible ASR returned invalid JSON.') }
+  if (typeof parsed !== 'object' || parsed === null || !('text' in parsed) || typeof parsed.text !== 'string') {
+    throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible ASR response is missing transcript text.')
   }
-
-  const timeoutMs = positiveIntOr(config.timeoutMs, DEFAULT_ASR_TIMEOUT_MS)
-  const timeoutController = new AbortController()
-  const timer = setTimeout(() => {
-    timeoutController.abort(new Error('OpenAI-compatible ASR timed out'))
-  }, timeoutMs)
-  timer.unref()
-
-  const combinedSignal = AbortSignal.any([signal, timeoutController.signal])
-  const fetchFn = config.fetchImpl ?? fetch
-
-  try {
-    const response = await fetchFn(`${baseUrl}/audio/transcriptions`, {
-      method: 'POST',
-      headers: apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` },
-      body: form,
-      redirect: 'error',
-      signal: combinedSignal,
-    })
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {})
-      throw classifyHttpError(response.status, 'ASR')
-    }
-    const rawBytes = await readBoundedResponseBytes(
-      response,
-      MAX_ASR_RESPONSE_BYTES,
-      combinedSignal,
-      'OpenAI-compatible ASR response too large.',
-    )
-    const rawText = rawBytes.toString('utf8')
-    const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? ''
-    if (contentType === 'text/plain') {
-      return rawText.trim()
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(rawText)
-    } catch {
-      throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible ASR returned invalid JSON.')
-    }
-    if (typeof parsed !== 'object' || parsed === null || !('text' in parsed) || typeof parsed.text !== 'string') {
-      throw new LiveVoiceError('signaling', 502, 'OpenAI-compatible ASR response is missing transcript text.')
-    }
-    return parsed.text.trim()
-  } catch (error) {
-    if (error instanceof LiveVoiceError) throw error
-    if (isAborted(timeoutController.signal)) {
-      throw new LiveVoiceError('network', 504, 'OpenAI-compatible voice ASR request timed out.')
-    }
-    if (isAborted(signal)) {
-      throw makeAbortError(signal, apiKey, 'Voice transcription cancelled')
-    }
-    throw new LiveVoiceError('network', 502, 'OpenAI-compatible voice ASR request failed.')
-  } finally {
-    clearTimeout(timer)
-  }
+  return parsed.text.trim()
 }
 
 /**
@@ -536,75 +391,32 @@ export async function transcribeOpenAiCompatible(
  * @returns 校验通过的 24 kHz 单声道 PCM16LE 音频缓冲。
  */
 export async function synthesizeOpenAiCompatibleSpeech(
-  config: OpenAiCompatibleTtsConfig,
-  text: string,
-  signal: AbortSignal,
+  config: OpenAiCompatibleTtsConfig, text: string, signal: AbortSignal,
 ): Promise<Buffer> {
-  if (isAborted(signal)) throw makeAbortError(signal, config.apiKey, 'Voice synthesis cancelled')
+  if (signal.aborted) throw makeAbortError(signal, config.apiKey, 'Voice synthesis cancelled')
   const { baseUrl, apiKey } = resolveValidatedEndpoint(config.baseUrl, config.apiKey)
   if (typeof text !== 'string' || text.trim().length === 0 || text.length > MAX_TTS_INPUT_CHARS) {
     throw new Error('Invalid speech synthesis text')
   }
-  const speakText = scrubReminderSecrets(text)
-
   const maxAudioBytes = positiveIntOr(config.maxAudioBytes, DEFAULT_MAX_TTS_AUDIO_BYTES)
-  const maxRawResponseBytes = maxAudioBytes * 2 + 65_536
   const rawSpeed = config.speechRate ?? DEFAULT_SPEECH_RATE
   const speed = Number.isFinite(rawSpeed)
     ? Math.max(MIN_OPENAI_TTS_SPEED, Math.min(MAX_OPENAI_TTS_SPEED, Math.round(rawSpeed * 100) / 100))
     : DEFAULT_SPEECH_RATE
 
-  const timeoutMs = positiveIntOr(config.timeoutMs, DEFAULT_TTS_TIMEOUT_MS)
-  const timeoutController = new AbortController()
-  const timer = setTimeout(() => {
-    timeoutController.abort(new Error('OpenAI-compatible TTS timed out'))
-  }, timeoutMs)
-  timer.unref()
-
-  const combinedSignal = AbortSignal.any([signal, timeoutController.signal])
-  const fetchFn = config.fetchImpl ?? fetch
-
-  try {
-    const response = await fetchFn(`${baseUrl}/audio/speech`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }),
-      },
-      body: JSON.stringify({
-        model: config.ttsModel?.trim() || DEFAULT_OPENAI_TTS_MODEL,
-        input: speakText,
-        voice: config.ttsVoice?.trim() || DEFAULT_OPENAI_TTS_VOICE,
-        response_format: 'pcm',
-        speed,
-      }),
-      redirect: 'error',
-      signal: combinedSignal,
-    })
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {})
-      throw classifyHttpError(response.status, 'TTS')
-    }
-    const rawAudio = await readBoundedResponseBytes(
-      response,
-      maxRawResponseBytes,
-      combinedSignal,
-      'OpenAI-compatible TTS audio too large.',
-    )
-    const contentType = response.headers.get('content-type') ?? undefined
-    return decodeOpenAiSpeechAudio(rawAudio, contentType, maxAudioBytes)
-  } catch (error) {
-    if (error instanceof LiveVoiceError) throw error
-    if (isAborted(timeoutController.signal)) {
-      throw new LiveVoiceError('network', 504, 'OpenAI-compatible voice TTS request timed out.')
-    }
-    if (isAborted(signal)) {
-      throw makeAbortError(signal, apiKey, 'Voice synthesis cancelled')
-    }
-    throw new LiveVoiceError('network', 502, 'OpenAI-compatible voice TTS request failed.')
-  } finally {
-    clearTimeout(timer)
-  }
+  const { bytes, contentType } = await fetchOpenAiEndpoint({
+    action: 'TTS', cancelMessage: 'Voice synthesis cancelled', url: `${baseUrl}/audio/speech`,
+    headers: { 'content-type': 'application/json', ...(apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }) },
+    body: JSON.stringify({
+      model: config.ttsModel?.trim() || DEFAULT_OPENAI_TTS_MODEL,
+      input: scrubReminderSecrets(text),
+      voice: config.ttsVoice?.trim() || DEFAULT_OPENAI_TTS_VOICE,
+      response_format: 'pcm', speed,
+    }),
+    apiKey, timeoutMs: positiveIntOr(config.timeoutMs, DEFAULT_TTS_TIMEOUT_MS), maxBytes: maxAudioBytes * 2 + 65_536,
+    sizeErrorMessage: 'OpenAI-compatible TTS audio too large.', signal, ...pickDefined({ fetchImpl: config.fetchImpl }),
+  })
+  return decodeOpenAiSpeechAudio(bytes, contentType, maxAudioBytes)
 }
 
 /**
@@ -616,29 +428,16 @@ export async function synthesizeOpenAiCompatibleSpeech(
  * @returns 包含标准 WAV 字节与耗时（毫秒）的试听结果。
  */
 export async function synthesizeOpenAiCompatiblePreview(
-  config: OpenAiCompatibleTtsConfig,
-  text: string | undefined,
-  signal: AbortSignal,
+  config: OpenAiCompatibleTtsConfig, text: string | undefined, signal: AbortSignal,
 ): Promise<OpenAiCompatiblePreviewResult> {
-  const trimmed = text?.trim() ?? ''
-  const previewText = trimmed.length > 0 ? trimmed : DEFAULT_OPENAI_PREVIEW_TEXT
+  const previewText = text?.trim() || DEFAULT_OPENAI_PREVIEW_TEXT
   if (previewText.length > OPENAI_PREVIEW_MAX_TEXT_CHARS) {
     throw new LiveVoiceError('signaling', 400, 'Preview text must be 200 characters or fewer.')
   }
-  const requestedTimeout = positiveIntOr(config.timeoutMs, OPENAI_PREVIEW_TIMEOUT_MS)
-  const boundedTimeoutMs = Math.min(requestedTimeout, OPENAI_PREVIEW_TIMEOUT_MS)
+  const boundedTimeoutMs = Math.min(positiveIntOr(config.timeoutMs, OPENAI_PREVIEW_TIMEOUT_MS), OPENAI_PREVIEW_TIMEOUT_MS)
   const startedAt = performance.now()
-  const pcm = await synthesizeOpenAiCompatibleSpeech(
-    {
-      ...config,
-      timeoutMs: boundedTimeoutMs,
-    },
-    previewText,
-    signal,
-  )
-  const wav = encodePcm16ToWav(pcm, OPENAI_PREVIEW_SAMPLE_RATE)
-  const latencyMs = Math.max(0, Math.round(performance.now() - startedAt))
-  return { wav, latencyMs }
+  const pcm = await synthesizeOpenAiCompatibleSpeech({ ...config, timeoutMs: boundedTimeoutMs }, previewText, signal)
+  return { wav: encodePcm16ToWav(pcm, OPENAI_PREVIEW_SAMPLE_RATE), latencyMs: Math.max(0, Math.round(performance.now() - startedAt)) }
 }
 
 function pcm16Rms(chunk: Buffer): number {
@@ -759,39 +558,29 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
     const inFlightTtsTasks = new Set<Promise<void>>()
     const finishedResponseIds = new Set<string>()
 
-    const rememberFinishedResponseId = (responseId: string): void => {
-      if (responseId.length === 0) return
-      finishedResponseIds.add(responseId)
-      while (finishedResponseIds.size > 512) {
-        const oldest = finishedResponseIds.values().next().value
-        if (oldest === undefined) break
-        finishedResponseIds.delete(oldest)
-      }
+    const appendSpeechSlice = (chunk: Buffer): number => {
+      const room = Math.max(0, DEFAULT_MAX_ASR_PCM_BYTES - speechBytes)
+      const takeLen = Math.min(chunk.length, room)
+      const alignedTake = takeLen - (takeLen % 2)
+      if (alignedTake < 2) return 0
+      speechChunks.push(Buffer.from(chunk.subarray(0, alignedTake)))
+      speechBytes += alignedTake
+      return alignedTake
     }
 
     const clearIdleCommitTimer = (): void => {
-      if (idleCommitTimer !== undefined) {
-        clearTimeout(idleCommitTimer)
-        idleCommitTimer = undefined
-      }
+      if (idleCommitTimer !== undefined) { clearTimeout(idleCommitTimer); idleCommitTimer = undefined }
     }
 
     const resetSpeechBuffers = (): void => {
-      speaking = false
-      activeSegmentId = ''
-      speechChunks.length = 0
-      speechBytes = 0
-      voicedBytes = 0
-      trailingSilenceBytes = 0
-      preRollChunks.length = 0
-      preRollBytes = 0
+      speaking = false; activeSegmentId = ''; speechChunks.length = 0
+      speechBytes = 0; voicedBytes = 0; trailingSilenceBytes = 0; preRollChunks.length = 0; preRollBytes = 0
       clearIdleCommitTimer()
     }
 
     const pushPreRoll = (frame: Buffer): void => {
       const copy = Buffer.from(frame)
-      preRollChunks.push(copy)
-      preRollBytes += copy.length
+      preRollChunks.push(copy); preRollBytes += copy.length
       while (preRollChunks.length > 0 && preRollBytes > VAD_PRE_ROLL_MAX_BYTES) {
         const dropped = preRollChunks.shift()
         if (dropped !== undefined) preRollBytes -= dropped.length
@@ -805,7 +594,7 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
       const hadVoiced = voicedBytes >= minSpeechBytes
       const pcm = speechBytes > 0 ? Buffer.concat(speechChunks, speechBytes) : Buffer.alloc(0)
       resetSpeechBuffers()
-      if (!hadVoiced || pcm.length < 2 || isClosed()) return
+      if (!hadVoiced || pcm.length < 2 || closed) return
 
       events.onSpeechStopped?.(segmentId)
       const requestAbort = new AbortController()
@@ -815,65 +604,45 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
         if (isClosed() || isAborted(combinedSignal)) return
         try {
           const transcript = await transcribeFn(
-            {
-              baseUrl: config.baseUrl,
-              ...(config.apiKey === undefined ? {} : { apiKey: config.apiKey }),
-              asrModel: config.asrModel,
-              ...(fetchImpl === undefined ? {} : { fetchImpl }),
-            },
-            pcm,
-            combinedSignal,
+            { baseUrl: config.baseUrl, asrModel: config.asrModel, ...pickDefined({ apiKey: config.apiKey, fetchImpl }) },
+            pcm, combinedSignal,
           )
           if (isClosed() || isAborted(combinedSignal)) return
           const trimmed = transcript.trim()
-          if (trimmed.length > 0) {
-            events.onFinalTranscript?.(segmentId, trimmed)
-          }
+          if (trimmed.length > 0) events.onFinalTranscript?.(segmentId, trimmed)
         } catch (error) {
           if (isClosed() || isAborted(combinedSignal)) return
-          const code = error instanceof LiveVoiceError ? error.code : undefined
           events.onEvent({
             type: 'error',
             message: error instanceof LiveVoiceError ? error.message : 'OpenAI-compatible ASR failed',
-            ...(code === undefined ? {} : { code }),
+            ...pickDefined({ code: error instanceof LiveVoiceError ? error.code : undefined }),
           })
         }
-      }).finally(() => {
-        inFlightAsrControllers.delete(requestAbort)
-      })
+      }).finally(() => { inFlightAsrControllers.delete(requestAbort) })
       asrChain = task.then(() => undefined, () => undefined)
     }
 
     const armIdleCommitTimer = (): void => {
       clearIdleCommitTimer()
       if (isClosed() || !speaking) return
-      idleCommitTimer = setTimeout(() => {
-        idleCommitTimer = undefined
-        if (!isClosed() && speaking) commitSpeech()
-      }, silenceCommitMs)
+      idleCommitTimer = setTimeout(() => { idleCommitTimer = undefined; if (!isClosed() && speaking) commitSpeech() }, silenceCommitMs)
       idleCommitTimer.unref()
     }
 
     const completeSpeechEntry = (entry: ActiveHttpTts): void => {
       if (entry.finished) return
       entry.finished = true
-      rememberFinishedResponseId(entry.responseId)
+      if (entry.responseId.length > 0) addBoundedSetEntry(finishedResponseIds, entry.responseId, 512)
       if (activeTts === entry) activeTts = undefined
-      if (!isClosed() && entry.generation === speechGeneration) {
-        events.onSpeechFinished?.(entry.responseId)
-      }
+      if (!closed && entry.generation === speechGeneration) events.onSpeechFinished?.(entry.responseId)
     }
 
     const cancelSpeech = async (): Promise<void> => {
       speechGeneration += 1
       const current = activeTts
       activeTts = undefined
-      if (current !== undefined) {
-        current.controller.abort(new Error('Speech cancelled'))
-      }
-      if (inFlightTtsTasks.size > 0) {
-        await Promise.allSettled([...inFlightTtsTasks])
-      }
+      current?.controller.abort(new Error('Speech cancelled'))
+      if (inFlightTtsTasks.size > 0) await Promise.allSettled([...inFlightTtsTasks])
     }
 
     const close = (): Promise<void> => {
@@ -882,190 +651,103 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
       resetSpeechBuffers()
       input.signal.removeEventListener('abort', onOuterAbort)
       sessionAbort.abort(new Error('Voice session closed'))
-      for (const controller of inFlightAsrControllers) {
-        controller.abort(new Error('Voice session closed'))
-      }
+      for (const controller of inFlightAsrControllers) controller.abort(new Error('Voice session closed'))
       closePromise = Promise.allSettled([cancelSpeech(), asrChain]).then(() => undefined)
       return closePromise
     }
 
-    const onOuterAbort = (): void => {
-      void close()
-    }
+    const onOuterAbort = (): void => { void close() }
     input.signal.addEventListener('abort', onOuterAbort, { once: true })
 
-    const speakSegment = async (
-      text: string,
-      responseId: string,
-      options?: { finish?: boolean },
-    ): Promise<void> => {
-      if (isClosed()) throw new Error('Voice session is closed')
-      if (finishedResponseIds.has(responseId)) throw new Error('Speech already finished')
-      if (activeTts !== undefined && activeTts.responseId !== responseId) {
-        await cancelSpeech()
+    const speakSegment = async (text: string, responseId: string, options?: { finish?: boolean }): Promise<void> => {
+      const assertOpen = (): void => {
+        if (closed) throw new Error('Voice session is closed')
+        if (finishedResponseIds.has(responseId)) throw new Error('Speech already finished')
       }
-      if (isClosed()) throw new Error('Voice session is closed')
-      if (finishedResponseIds.has(responseId)) throw new Error('Speech already finished')
-      if (activeTts === undefined) {
-        activeTts = {
-          responseId,
-          generation: ++speechGeneration,
-          controller: new AbortController(),
-          finished: false,
-        }
-      }
-      const entry = activeTts
+      assertOpen()
+      if (activeTts !== undefined && activeTts.responseId !== responseId) await cancelSpeech()
+      assertOpen()
+      const entry = (activeTts ??= { responseId, generation: ++speechGeneration, controller: new AbortController(), finished: false })
       const isCurrent = (): boolean =>
-        !isClosed()
-        && activeTts === entry
-        && entry.generation === speechGeneration
-        && !entry.finished
-        && !entry.controller.signal.aborted
+        !closed && activeTts === entry && entry.generation === speechGeneration && !entry.finished && !entry.controller.signal.aborted
 
       const trimmedText = text.trim()
       if (trimmedText.length > 0) {
         const combinedSignal = AbortSignal.any([sessionAbort.signal, entry.controller.signal])
         const synthPromise = (async (): Promise<void> => {
-          const pcm = await synthesizeFn(
-            {
-              baseUrl: config.baseUrl,
-              ...(config.apiKey === undefined ? {} : { apiKey: config.apiKey }),
-              ttsModel: config.ttsModel,
-              ttsVoice: effectiveVoice,
-              speechRate: config.speechRate,
-              ...(fetchImpl === undefined ? {} : { fetchImpl }),
-            },
-            trimmedText,
-            combinedSignal,
-          )
+          const pcm = await synthesizeFn({
+            baseUrl: config.baseUrl, ttsModel: config.ttsModel, ttsVoice: effectiveVoice, speechRate: config.speechRate,
+            ...pickDefined({ apiKey: config.apiKey, fetchImpl }),
+          }, trimmedText, combinedSignal)
           if (!isCurrent()) throw new Error('Speech cancelled')
           for (let offset = 0; offset < pcm.length; offset += ttsChunkBytes) {
             if (!isCurrent()) throw new Error('Speech cancelled')
-            const end = Math.min(offset + ttsChunkBytes, pcm.length)
-            events.onAudio?.(pcm.subarray(offset, end), responseId)
+            events.onAudio?.(pcm.subarray(offset, Math.min(offset + ttsChunkBytes, pcm.length)), responseId)
           }
           if (!isCurrent()) throw new Error('Speech cancelled')
         })()
         const tracked = synthPromise.then(() => undefined, () => undefined)
         inFlightTtsTasks.add(tracked)
         void tracked.finally(() => { inFlightTtsTasks.delete(tracked) })
-        try {
-          await synthPromise
-        } catch (error) {
+        try { await synthPromise } catch (error) {
           if (activeTts === entry) activeTts = undefined
           if (!isCurrent()) throw new Error('Speech cancelled')
           throw error
         }
       }
-
-      if (options?.finish === true && isCurrent()) {
-        completeSpeechEntry(entry)
-      }
+      if (options?.finish === true && isCurrent()) completeSpeechEntry(entry)
     }
 
     const finishSpeech = (responseId: string): Promise<void> => {
-      if (isClosed() || activeTts === undefined || activeTts.responseId !== responseId || activeTts.finished) {
-        return Promise.resolve()
-      }
-      completeSpeechEntry(activeTts)
+      if (!closed && activeTts?.responseId === responseId && !activeTts.finished) completeSpeechEntry(activeTts)
       return Promise.resolve()
     }
 
     return Promise.resolve({
-      kind: 'openai-compatible',
-      callId: input.realtimeSessionId,
-      transport: 'aliyun-websocket',
-      sessionOwned: true,
+      kind: 'openai-compatible', callId: input.realtimeSessionId, transport: 'aliyun-websocket', sessionOwned: true,
       connect: (): Promise<void> => {
-        if (isClosed() || connected) {
-          return Promise.reject(new Error('Voice session is closed or already connected'))
-        }
+        if (closed || connected) return Promise.reject(new Error('Voice session is closed or already connected'))
         connected = true
         events.onEvent({ type: 'session.started', session: { id: input.realtimeSessionId } })
         return Promise.resolve()
       },
-      send: async (message) => {
-        if (message.type === 'session.close') await close()
-      },
+      send: async (message) => { if (message.type === 'session.close') await close() },
       sendAudio: (pcm16): Promise<void> => {
-        if (isClosed() || !connected) return Promise.reject(new Error('ASR is not connected'))
+        if (closed || !connected) return Promise.reject(new Error('ASR is not connected'))
         const evenLength = pcm16.length - (pcm16.length % 2)
         if (evenLength === 0) return Promise.resolve()
         const aligned = evenLength === pcm16.length ? pcm16 : pcm16.subarray(0, evenLength)
 
         // Controller injects a 320 ms all-zero frame on PTT release to commit buffered speech immediately.
         if (speaking && aligned.length >= PTT_SILENCE_FLUSH_BYTES && pcm16Rms(aligned) === 0) {
-          const room = Math.max(0, DEFAULT_MAX_ASR_PCM_BYTES - speechBytes)
-          const tailLen = Math.min(aligned.length, room)
-          if (tailLen >= 2) {
-            speechChunks.push(Buffer.from(aligned.subarray(0, tailLen - (tailLen % 2))))
-            speechBytes += tailLen - (tailLen % 2)
-          }
-          commitSpeech()
-          return Promise.resolve()
+          appendSpeechSlice(aligned); commitSpeech(); return Promise.resolve()
         }
-
         for (let offset = 0; offset < aligned.length; offset += VAD_FRAME_BYTES) {
           const frame = aligned.subarray(offset, Math.min(offset + VAD_FRAME_BYTES, aligned.length))
           if (frame.length < 2) continue
-          const rms = pcm16Rms(frame)
-          if (rms >= speechRmsThreshold) {
+          if (pcm16Rms(frame) >= speechRmsThreshold) {
             if (!speaking) {
-              speaking = true
-              activeSegmentId = `oai-asr-${String(++segmentSeq)}`
-              for (const preChunk of preRollChunks.splice(0)) {
-                speechChunks.push(preChunk)
-                speechBytes += preChunk.length
-              }
-              preRollBytes = 0
-              lastProgressAt = Date.now()
+              speaking = true; activeSegmentId = `oai-asr-${String(++segmentSeq)}`
+              for (const preChunk of preRollChunks.splice(0)) { speechChunks.push(preChunk); speechBytes += preChunk.length }
+              preRollBytes = 0; lastProgressAt = Date.now()
               events.onEvent({ type: 'user.speech.started', itemId: activeSegmentId })
-            } else {
-              const now = Date.now()
-              if (now - lastProgressAt >= 200) {
-                lastProgressAt = now
-                events.onSpeechProgress?.(activeSegmentId)
-              }
+            } else if (Date.now() - lastProgressAt >= 200) {
+              lastProgressAt = Date.now(); events.onSpeechProgress?.(activeSegmentId)
             }
-            const room = Math.max(0, DEFAULT_MAX_ASR_PCM_BYTES - speechBytes)
-            const takeLen = Math.min(frame.length, room)
-            const alignedTake = takeLen - (takeLen % 2)
-            if (alignedTake >= 2) {
-              const copy = Buffer.from(frame.subarray(0, alignedTake))
-              speechChunks.push(copy)
-              speechBytes += copy.length
-              voicedBytes += copy.length
-            }
-            trailingSilenceBytes = 0
-            if (speechBytes >= DEFAULT_MAX_ASR_PCM_BYTES) {
-              commitSpeech()
-            }
+            voicedBytes += appendSpeechSlice(frame); trailingSilenceBytes = 0
+            if (speechBytes >= DEFAULT_MAX_ASR_PCM_BYTES) commitSpeech()
           } else if (speaking) {
-            const room = Math.max(0, DEFAULT_MAX_ASR_PCM_BYTES - speechBytes)
-            const takeLen = Math.min(frame.length, room)
-            const alignedTake = takeLen - (takeLen % 2)
-            if (alignedTake >= 2) {
-              const copy = Buffer.from(frame.subarray(0, alignedTake))
-              speechChunks.push(copy)
-              speechBytes += copy.length
-              trailingSilenceBytes += copy.length
-            }
-            if (trailingSilenceBytes >= silenceCommitBytes || speechBytes >= DEFAULT_MAX_ASR_PCM_BYTES) {
-              commitSpeech()
-            }
+            trailingSilenceBytes += appendSpeechSlice(frame)
+            if (trailingSilenceBytes >= silenceCommitBytes || speechBytes >= DEFAULT_MAX_ASR_PCM_BYTES) commitSpeech()
           } else {
             pushPreRoll(frame)
           }
         }
-
         if (speaking) armIdleCommitTimer()
         return Promise.resolve()
       },
       speak: (text, responseId) => speakSegment(text, responseId, { finish: true }),
-      speakSegment,
-      finishSpeech,
-      cancelSpeech,
-      close,
+      speakSegment, finishSpeech, cancelSpeech, close,
     })
   }
 }

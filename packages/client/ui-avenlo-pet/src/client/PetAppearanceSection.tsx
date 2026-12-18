@@ -593,47 +593,6 @@ export function usePetAppearanceController({
 }
 
 /**
- * Summary card displaying current appearance id and active growth stage.
- * @param props Active pet view and locale translator.
- * @returns Appearance summary card element.
- */
-export function PetAppearanceSummaryCard({
-  data,
-  t,
-}: {
-  readonly data: PetView
-  readonly t: TranslateNS<typeof NS>
-}): React.JSX.Element {
-  return <section className={css.card}>
-    <div className={css.cardHead}>
-      <div className={css.cardTitleGroup}><h2>{t('appearance')}</h2></div>
-    </div>
-    <dl className={css.summary}>
-      <div className={css.summaryItem}>
-        <dt>{t('currentAppearance')}</dt>
-        <dd>
-          {data.appearance === null
-            ? t('noAppearance')
-            : data.appearance.id === 'dsh-pet-original'
-              ? t('builtin')
-              : t('customAppearanceVersion', { version: data.appearance.version })}
-        </dd>
-      </div>
-      <div className={css.summaryItem}>
-        <dt>{t('growthStage')}</dt>
-        <dd>
-          {data.growth.currentStageId === null
-            ? t('growthOff')
-            : data.growth.stages.find(stage => stage.id === data.growth.currentStageId)?.label ?? data.growth.currentStageId}
-        </dd>
-      </div>
-    </dl>
-    {data.appearance === null && <p className={css.empty}>{t('empty')}</p>}
-    {data.pendingAppearance !== null && <p className={css.hint}>{t('pending')}</p>}
-  </section>
-}
-
-/**
  * Animated idle clip preview and fallback avatar tile shown inside the pet profile card.
  * @param props Active pet view, preview object URL state, and locale translator.
  * @returns Avatar preview block.
@@ -666,7 +625,16 @@ export function PetAvatarPreview({
     {data.appearance !== null && previewFailed === previewKey && (
       <small className={css.avatarMeta}>{t('previewUnavailable')}</small>
     )}
-    {data.appearance === null && <small className={css.avatarMeta}>{t('noAppearance')}</small>}
+    <small className={css.avatarMeta}>
+      <span>{data.appearance === null
+        ? t('noAppearance')
+        : data.appearance.id === 'dsh-pet-original'
+          ? t('builtin')
+          : t('customAppearanceVersion', { version: data.appearance.version })}</span>
+      {data.growth.currentStageId !== null && (
+        <span>{data.growth.stages.find(stage => stage.id === data.growth.currentStageId)?.label ?? t('growthOff')}</span>
+      )}
+    </small>
   </div>
 }
 
@@ -751,380 +719,382 @@ export function PetAppearanceSection({
   } = controller
 
   return <>
-    <section className={css.card} aria-labelledby="pet-growth-title">
-      <div className={css.cardHead}>
-        <div className={css.cardTitleGroup}>
-          <h2 id="pet-growth-title">{t('growth')}</h2>
-          <span className={css.hint}>{t('growthHint')}</span>
-        </div>
-        <div className={css.cardActions}>
-          <Switch
-            label={t('growthEnabled')}
-            checked={data.growth.enabled}
-            disabled={!ready}
-            onChange={(enabled) => { void update({ growth: { enabled } }, 'saved', 'growth') }}
-          />
-        </div>
-      </div>
-      {feedbackScope === 'growth' && feedback !== null && <p role={failed ? 'alert' : 'status'} className={css.feedback}>
-        {t(feedback)}{failureDetail !== null && <span data-pet-failure-detail=""> {failureDetail}</span>}
-      </p>}
-      {data.growth.stages.length === 0 ? <div className={css.stageConfirm}>
-        <p className={css.hint}>{t('noStages')}</p>
-        {data.appearance !== null && <Button
-          size="sm"
-          variant="outline"
-          disabled={!ready || data.pendingAppearance !== null}
-          onClick={() => {
-            const appearance = data.appearance
-            if (appearance === null) return
-            void update({
-              growth: {
-                stages: [{ id: 'stage-1', label: t('firstStageName'), appearanceId: appearance.id, appearanceVersion: appearance.version }],
-                currentStageId: 'stage-1',
-              },
-            }, 'saved', 'growth')
-          }}
-        >{t('useCurrentAsFirstStage')}</Button>}
-      </div> : <ul className={css.stages}>
-        {data.growth.stages.map(stage => <li key={stage.id}>
-          <div className={css.stageDetails}>
-            {stage.label}
-            {stage.id === data.growth.currentStageId && <Tag>{t('currentStage')}</Tag>}
+    <details className={css.detailsCard}>
+      <summary>{t('growth')}</summary>
+      <section className={css.detailsBody} aria-label={t('growth')}>
+        <div className={css.cardHead}>
+          <div className={css.cardTitleGroup}>
+            <span className={css.hint}>{t('growthHint')}</span>
           </div>
-          <div className={css.toolbar}>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
-              title={!desktopAvailable ? t('disabledHintDesktopOnly') : undefined}
-              aria-label={`${t('applyStage')} ${stage.label}`}
-              onClick={() => { void update({ growth: { currentStageId: stage.id } }, 'prepared', 'growth') }}
-            >
-              {t('applyStage')}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={
-                !ready
-                || data.pendingAppearance !== null
-                || data.appearance === null
-                || (stage.appearanceId === data.appearance.id && stage.appearanceVersion === data.appearance.version)
-              }
-              title={
-                data.appearance === null
-                  ? t('disabledHintNeedsAppearance')
-                  : (stage.appearanceId === data.appearance.id && stage.appearanceVersion === data.appearance.version)
-                    ? t('disabledHintAlreadyBound')
-                    : undefined
-              }
-              aria-label={`${t('useCurrentStageAppearance')} ${stage.label}`}
-              onClick={() => { setBindingStage({ id: stage.id, revision: data.revision }) }}
-            >
-              {t('useCurrentStageAppearance')}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
+          <div className={css.cardActions}>
+            <Switch
+              label={t('growthEnabled')}
+              checked={data.growth.enabled}
               disabled={!ready}
-              aria-label={`${t('editStage')} ${stage.label}`}
-              onClick={() => { setEditingStageId(stage.id); setStageLabel(stage.label); setRemovingStageId(null) }}
-            >
-              {t('editStage')}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!ready}
-              aria-label={`${t('deleteStage')} ${stage.label}`}
-              onClick={() => { setRemovingStageId(stage.id) }}
-            >
-              {t('deleteStage')}
-            </Button>
+              onChange={(enabled) => { void update({ growth: { enabled } }, 'saved', 'growth') }}
+            />
           </div>
-          {bindingStage?.id === stage.id && <div className={css.stageConfirm}>
-            <p className={css.hint}>{t('bindStageHint')}</p>
-            {bindingStage.revision !== data.revision && <p role="status" className={css.hint}>{t('staleStageBinding')}</p>}
-            <details><summary>{t('previousAppearanceDetails')}</summary><p>{stage.appearanceId} · {stage.appearanceVersion}</p></details>
-            <div className={css.toolbar}>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={
-                  !ready
-                  || data.pendingAppearance !== null
-                  || data.appearance === null
-                  || bindingStage.revision !== data.revision
-                }
-                aria-label={`${t('confirmBindStage')} ${stage.label}`}
-                onClick={() => {
-                  const currentAppearance = data.appearance
-                  if (currentAppearance === null) return
-                  const stages = data.growth.stages.map(row => (
-                    row.id === stage.id
-                      ? { ...row, appearanceId: currentAppearance.id, appearanceVersion: currentAppearance.version }
-                      : row
-                  ))
-                  void update({ growth: { stages } }, 'saved', 'growth', bindingStage.revision).then((ok) => {
-                    if (ok) setBindingStage(null)
-                  })
-                }}
-              >
-                {t('confirmBindStage')}
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => { setBindingStage(null) }}>{t('cancel')}</Button>
+        </div>
+        {feedbackScope === 'growth' && feedback !== null && <p role={failed ? 'alert' : 'status'} className={css.feedback}>
+          {t(feedback)}{failureDetail !== null && <span data-pet-failure-detail=""> {failureDetail}</span>}
+        </p>}
+        {data.growth.stages.length === 0 ? <div className={css.stageConfirm}>
+          <p className={css.hint}>{t('noStages')}</p>
+          {data.appearance !== null && <Button
+            size="sm"
+            variant="outline"
+            disabled={!ready || data.pendingAppearance !== null}
+            onClick={() => {
+              const appearance = data.appearance
+              if (appearance === null) return
+              void update({
+                growth: {
+                  stages: [{ id: 'stage-1', label: t('firstStageName'), appearanceId: appearance.id, appearanceVersion: appearance.version }],
+                  currentStageId: 'stage-1',
+                },
+              }, 'saved', 'growth')
+            }}
+          >{t('useCurrentAsFirstStage')}</Button>}
+        </div> : <ul className={css.stages}>
+          {data.growth.stages.map(stage => <li key={stage.id}>
+            <div className={css.stageDetails}>
+              {stage.label}
+              {stage.id === data.growth.currentStageId && <Tag>{t('currentStage')}</Tag>}
             </div>
-          </div>}
-          {removingStageId === stage.id && <div className={css.stageConfirm}>
-            <p className={css.hint}>{t('deleteStageHint')}</p>
             <div className={css.toolbar}>
               <Button
                 size="sm"
                 variant="outline"
-                className={css.dangerButton}
-                data-danger-confirm=""
-                disabled={!ready}
-                aria-label={`${t('confirmDeleteStage')} ${stage.label}`}
-                onClick={() => { void removeStage(stage.id) }}
+                disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
+                title={!desktopAvailable ? t('disabledHintDesktopOnly') : undefined}
+                aria-label={`${t('applyStage')} ${stage.label}`}
+                onClick={() => { void update({ growth: { currentStageId: stage.id } }, 'prepared', 'growth') }}
               >
-                {t('confirmDeleteStage')}
+                {t('applyStage')}
               </Button>
-              <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setRemovingStageId(null) }}>
-                {t('cancel')}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={
+                  !ready
+                  || data.pendingAppearance !== null
+                  || data.appearance === null
+                  || (stage.appearanceId === data.appearance.id && stage.appearanceVersion === data.appearance.version)
+                }
+                title={
+                  data.appearance === null
+                    ? t('disabledHintNeedsAppearance')
+                    : (stage.appearanceId === data.appearance.id && stage.appearanceVersion === data.appearance.version)
+                      ? t('disabledHintAlreadyBound')
+                      : undefined
+                }
+                aria-label={`${t('useCurrentStageAppearance')} ${stage.label}`}
+                onClick={() => { setBindingStage({ id: stage.id, revision: data.revision }) }}
+              >
+                {t('useCurrentStageAppearance')}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!ready}
+                aria-label={`${t('editStage')} ${stage.label}`}
+                onClick={() => { setEditingStageId(stage.id); setStageLabel(stage.label); setRemovingStageId(null) }}
+              >
+                {t('editStage')}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!ready}
+                aria-label={`${t('deleteStage')} ${stage.label}`}
+                onClick={() => { setRemovingStageId(stage.id) }}
+              >
+                {t('deleteStage')}
               </Button>
             </div>
-          </div>}
-        </li>)}
-      </ul>}
-      <form className={css.stageForm} onSubmit={(event) => { event.preventDefault(); void saveStage() }}>
-        <p className={css.hint}>
-          {editingStageId !== null
-            ? t('editStageHint')
-            : data.appearance === null
-              ? t('stageNeedsAppearance')
-              : t('stageUsesCurrent')}
-        </p>
-        <label htmlFor={`${fieldId}-stage-label`}>
-          {t('stageLabel')}
-          <Input
-            id={`${fieldId}-stage-label`}
-            value={stageLabel}
-            disabled={!ready}
-            onChange={(event) => { setStageLabel(event.target.value) }}
-          />
-        </label>
-        <div className={css.toolbar}>
-          <Button
-            size="sm"
-            variant={editingStageId === null ? 'outline' : 'primary'}
-            type="submit"
-            disabled={!ready || !stageLabel.trim() || (editingStageId === null && data.appearance === null)}
-            title={
-              !stageLabel.trim()
-                ? t('disabledHintEnterStageName')
-                : (editingStageId === null && data.appearance === null)
-                  ? t('disabledHintNeedsAppearance')
-                  : undefined
-            }
-          >
-            {t(editingStageId === null ? 'addStage' : 'saveStage')}
-          </Button>
-          {editingStageId !== null && (
-            <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setEditingStageId(null); setStageLabel('') }}>
-              {t('cancel')}
-            </Button>
-          )}
-        </div>
-      </form>
-    </section>
-
-    <section className={css.card}>
-      <div className={css.cardHead}>
-        <div className={css.cardTitleGroup}><h2>{t('importTitle')}</h2></div>
-      </div>
-      <div className={css.form}>
-        <div className={css.fileField}>
-          <label>
-            {t('quickImportStage2')}
-            <input
-              key={`${petId}-quick-stage2`}
-              type="file"
-              {...{ webkitdirectory: '' }}
-              disabled={!ready || !desktopAvailable}
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? [])
-                event.currentTarget.value = ''
-                quickImportStage2Folder(files)
-              }}
-            />
-          </label>
-          <small>{t('quickImportStage2Hint')}</small>
-        </div>
-        <div className={css.fileField}>
-          <label>
-            {t('appearanceFolder')}
-            <input
-              key={petId}
-              type="file"
-              {...{ webkitdirectory: '' }}
-              disabled={!ready}
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? [])
-                event.currentTarget.value = ''
-                selectAppearanceFolder(files)
-              }}
-            />
-          </label>
-          <small>{t('appearanceFolderHint')}</small>
-        </div>
-        <div className={css.fileField}>
-          <label>
-            {t('manifest')}
-            <input
-              key={petId}
-              type="file"
-              accept=".json,application/json"
-              disabled={!ready}
-              onChange={(event) => {
-                const picked = event.currentTarget.files?.[0] ?? null
-                event.currentTarget.value = ''
-                setManifest(picked)
-              }}
-            />
-          </label>
-          {manifest !== null && <small>{t('selectedFiles')} {manifest.name}</small>}
-        </div>
-        <div className={css.fileField}>
-          <label>
-            {t('videos')}
-            <input
-              key={petId}
-              type="file"
-              accept=".webm,.mov,video/webm,video/quicktime"
-              multiple
-              disabled={!ready}
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? [])
-                event.currentTarget.value = ''
-                setVideos(files)
-              }}
-            />
-          </label>
-          {videos.length > 0 && <small>{t('selectedFiles')} {videos.map(file => file.webkitRelativePath || file.name).join(', ')}</small>}
-        </div>
-      </div>
-      <div className={css.toolbar}>
-        <Button
-          size="sm"
-          variant="primary"
-          disabled={!ready || !desktopAvailable || manifest === null || videos.length === 0}
-          title={
-            !desktopAvailable
-              ? t('disabledHintDesktopOnly')
-              : (manifest === null || videos.length === 0)
-                ? t('disabledHintSelectFilesToImport')
-                : undefined
-          }
-          onClick={importSelected}
-        >
-          {t('import')}
-        </Button>
-      </div>
-      <div className={css.form}>
-        <label htmlFor={`${fieldId}-appearance-id`}>
-          {t('appearanceId')}
-          <Input
-            id={`${fieldId}-appearance-id`}
-            value={appearanceId}
-            disabled={!ready}
-            onChange={(event) => { setAppearanceId(event.target.value) }}
-          />
-        </label>
-        <label htmlFor={`${fieldId}-appearance-version`}>
-          {t('appearanceVersion')}
-          <Input
-            id={`${fieldId}-appearance-version`}
-            value={appearanceVersion}
-            disabled={!ready}
-            onChange={(event) => { setAppearanceVersion(event.target.value) }}
-          />
-        </label>
-      </div>
-      <div className={css.toolbar}>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={!ready || !desktopAvailable || !appearanceId.trim() || !appearanceVersion.trim()}
-          title={
-            !desktopAvailable
-              ? t('disabledHintDesktopOnly')
-              : (!appearanceId.trim() || !appearanceVersion.trim())
-                ? t('disabledHintEnterAppearanceInfo')
-                : undefined
-          }
-          onClick={() => {
-            void update({ appearance: { id: appearanceId.trim(), version: appearanceVersion.trim() } }, 'prepared')
-          }}
-        >
-          {t('applyAppearance')}
-        </Button>
-        {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && (
-          <Button size="sm" variant="outline" disabled={!ready} onClick={refreshAppearanceLibrary}>
-            {t(customAppearances === null ? 'loadCustomAppearances' : 'refreshCustomAppearances')}
-          </Button>
-        )}
-      </div>
-      {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && (
-        customAppearances !== null && (customAppearances.length === 0 ? <p className={css.hint}>{t('noCustomAppearances')}</p>
-          : <ul className={css.stages}>
-            {customAppearances.map(entry => <li key={JSON.stringify([entry.id, entry.version])}>
-              <div className={css.stageDetails}>
-                {entry.id} · {entry.version}
-                <small>{t('customAppearanceSize', { kb: Math.ceil(entry.bytes / 1024) })}</small>
-                {entry.used && <Tag>{t('customAppearanceUsed')}</Tag>}
+            {bindingStage?.id === stage.id && <div className={css.stageConfirm}>
+              <p className={css.hint}>{t('bindStageHint')}</p>
+              {bindingStage.revision !== data.revision && <p role="status" className={css.hint}>{t('staleStageBinding')}</p>}
+              <details><summary>{t('previousAppearanceDetails')}</summary><p>{stage.appearanceId} · {stage.appearanceVersion}</p></details>
+              <div className={css.toolbar}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={
+                    !ready
+                    || data.pendingAppearance !== null
+                    || data.appearance === null
+                    || bindingStage.revision !== data.revision
+                  }
+                  aria-label={`${t('confirmBindStage')} ${stage.label}`}
+                  onClick={() => {
+                    const currentAppearance = data.appearance
+                    if (currentAppearance === null) return
+                    const stages = data.growth.stages.map(row => (
+                      row.id === stage.id
+                        ? { ...row, appearanceId: currentAppearance.id, appearanceVersion: currentAppearance.version }
+                        : row
+                    ))
+                    void update({ growth: { stages } }, 'saved', 'growth', bindingStage.revision).then((ok) => {
+                      if (ok) setBindingStage(null)
+                    })
+                  }}
+                >
+                  {t('confirmBindStage')}
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => { setBindingStage(null) }}>{t('cancel')}</Button>
               </div>
+            </div>}
+            {removingStageId === stage.id && <div className={css.stageConfirm}>
+              <p className={css.hint}>{t('deleteStageHint')}</p>
               <div className={css.toolbar}>
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
-                  title={!desktopAvailable ? t('disabledHintDesktopOnly') : undefined}
-                  onClick={() => { void update({ appearance: { id: entry.id, version: entry.version } }, 'prepared') }}
+                  className={css.dangerButton}
+                  data-danger-confirm=""
+                  disabled={!ready}
+                  aria-label={`${t('confirmDeleteStage')} ${stage.label}`}
+                  onClick={() => { void removeStage(stage.id) }}
                 >
-                  {t('useCustomAppearance')}
+                  {t('confirmDeleteStage')}
                 </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!ready || entry.used}
-                  title={entry.used ? t('disabledHintInUseCannotDelete') : undefined}
-                  aria-label={t('removeCustomAppearanceNamed', { id: entry.id, version: entry.version })}
-                  onClick={() => { setRemoveAppearance(entry) }}
-                >
-                  {t('removeCustomAppearance')}
+                <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setRemovingStageId(null) }}>
+                  {t('cancel')}
                 </Button>
               </div>
-              {removeAppearance?.id === entry.id && removeAppearance.version === entry.version && <div className={css.stageConfirm}>
-                <p className={css.hint}>{t('removeCustomAppearanceHint')}</p>
+            </div>}
+          </li>)}
+        </ul>}
+        <form className={css.stageForm} onSubmit={(event) => { event.preventDefault(); void saveStage() }}>
+          <p className={css.hint}>
+            {editingStageId !== null
+              ? t('editStageHint')
+              : data.appearance === null
+                ? t('stageNeedsAppearance')
+                : t('stageUsesCurrent')}
+          </p>
+          <label htmlFor={`${fieldId}-stage-label`}>
+            {t('stageLabel')}
+            <Input
+              id={`${fieldId}-stage-label`}
+              value={stageLabel}
+              disabled={!ready}
+              onChange={(event) => { setStageLabel(event.target.value) }}
+            />
+          </label>
+          <div className={css.toolbar}>
+            <Button
+              size="sm"
+              variant={editingStageId === null ? 'outline' : 'primary'}
+              type="submit"
+              disabled={!ready || !stageLabel.trim() || (editingStageId === null && data.appearance === null)}
+              title={
+                !stageLabel.trim()
+                  ? t('disabledHintEnterStageName')
+                  : (editingStageId === null && data.appearance === null)
+                    ? t('disabledHintNeedsAppearance')
+                    : undefined
+              }
+            >
+              {t(editingStageId === null ? 'addStage' : 'saveStage')}
+            </Button>
+            {editingStageId !== null && (
+              <Button size="sm" variant="outline" disabled={!ready} onClick={() => { setEditingStageId(null); setStageLabel('') }}>
+                {t('cancel')}
+              </Button>
+            )}
+          </div>
+        </form>
+      </section>
+    </details>
+
+    <details className={css.detailsCard}>
+      <summary>{t('importTitle')}</summary>
+      <div className={css.detailsBody}>
+        <div className={css.form}>
+          <div className={css.fileField}>
+            <label>
+              {t('quickImportStage2')}
+              <input
+                key={`${petId}-quick-stage2`}
+                type="file"
+                {...{ webkitdirectory: '' }}
+                disabled={!ready || !desktopAvailable}
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files ?? [])
+                  event.currentTarget.value = ''
+                  quickImportStage2Folder(files)
+                }}
+              />
+            </label>
+            <small>{t('quickImportStage2Hint')}</small>
+          </div>
+          <div className={css.fileField}>
+            <label>
+              {t('appearanceFolder')}
+              <input
+                key={petId}
+                type="file"
+                {...{ webkitdirectory: '' }}
+                disabled={!ready}
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files ?? [])
+                  event.currentTarget.value = ''
+                  selectAppearanceFolder(files)
+                }}
+              />
+            </label>
+            <small>{t('appearanceFolderHint')}</small>
+          </div>
+          <div className={css.fileField}>
+            <label>
+              {t('manifest')}
+              <input
+                key={petId}
+                type="file"
+                accept=".json,application/json"
+                disabled={!ready}
+                onChange={(event) => {
+                  const picked = event.currentTarget.files?.[0] ?? null
+                  event.currentTarget.value = ''
+                  setManifest(picked)
+                }}
+              />
+            </label>
+            {manifest !== null && <small>{t('selectedFiles')} {manifest.name}</small>}
+          </div>
+          <div className={css.fileField}>
+            <label>
+              {t('videos')}
+              <input
+                key={petId}
+                type="file"
+                accept=".webm,.mov,video/webm,video/quicktime"
+                multiple
+                disabled={!ready}
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files ?? [])
+                  event.currentTarget.value = ''
+                  setVideos(files)
+                }}
+              />
+            </label>
+            {videos.length > 0 && <small>{t('selectedFiles')} {videos.map(file => file.webkitRelativePath || file.name).join(', ')}</small>}
+          </div>
+        </div>
+        <div className={css.toolbar}>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!ready || !desktopAvailable || manifest === null || videos.length === 0}
+            title={
+              !desktopAvailable
+                ? t('disabledHintDesktopOnly')
+                : (manifest === null || videos.length === 0)
+                  ? t('disabledHintSelectFilesToImport')
+                  : undefined
+            }
+            onClick={importSelected}
+          >
+            {t('import')}
+          </Button>
+        </div>
+        <div className={css.form}>
+          <label htmlFor={`${fieldId}-appearance-id`}>
+            {t('appearanceId')}
+            <Input
+              id={`${fieldId}-appearance-id`}
+              value={appearanceId}
+              disabled={!ready}
+              onChange={(event) => { setAppearanceId(event.target.value) }}
+            />
+          </label>
+          <label htmlFor={`${fieldId}-appearance-version`}>
+            {t('appearanceVersion')}
+            <Input
+              id={`${fieldId}-appearance-version`}
+              value={appearanceVersion}
+              disabled={!ready}
+              onChange={(event) => { setAppearanceVersion(event.target.value) }}
+            />
+          </label>
+        </div>
+        <div className={css.toolbar}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!ready || !desktopAvailable || !appearanceId.trim() || !appearanceVersion.trim()}
+            title={
+              !desktopAvailable
+                ? t('disabledHintDesktopOnly')
+                : (!appearanceId.trim() || !appearanceVersion.trim())
+                  ? t('disabledHintEnterAppearanceInfo')
+                  : undefined
+            }
+            onClick={() => {
+              void update({ appearance: { id: appearanceId.trim(), version: appearanceVersion.trim() } }, 'prepared')
+            }}
+          >
+            {t('applyAppearance')}
+          </Button>
+          {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && (
+            <Button size="sm" variant="outline" disabled={!ready} onClick={refreshAppearanceLibrary}>
+              {t(customAppearances === null ? 'loadCustomAppearances' : 'refreshCustomAppearances')}
+            </Button>
+          )}
+        </div>
+        {listCustomAppearances !== undefined && removeCustomAppearance !== undefined && (
+          customAppearances !== null && (customAppearances.length === 0 ? <p className={css.hint}>{t('noCustomAppearances')}</p>
+            : <ul className={css.stages}>
+              {customAppearances.map(entry => <li key={JSON.stringify([entry.id, entry.version])}>
+                <div className={css.stageDetails}>
+                  {entry.id} · {entry.version}
+                  <small>{t('customAppearanceSize', { kb: Math.ceil(entry.bytes / 1024) })}</small>
+                  {entry.used && <Tag>{t('customAppearanceUsed')}</Tag>}
+                </div>
                 <div className={css.toolbar}>
                   <Button
                     size="sm"
                     variant="outline"
-                    className={css.dangerButton}
-                    data-danger-confirm=""
+                    disabled={!ready || !desktopAvailable || data.pendingAppearance !== null}
+                    title={!desktopAvailable ? t('disabledHintDesktopOnly') : undefined}
+                    onClick={() => { void update({ appearance: { id: entry.id, version: entry.version } }, 'prepared') }}
+                  >
+                    {t('useCustomAppearance')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
                     disabled={!ready || entry.used}
                     title={entry.used ? t('disabledHintInUseCannotDelete') : undefined}
-                    onClick={() => { confirmAppearanceRemoval(entry) }}
+                    aria-label={t('removeCustomAppearanceNamed', { id: entry.id, version: entry.version })}
+                    onClick={() => { setRemoveAppearance(entry) }}
                   >
-                    {t('confirmRemoveCustomAppearance')}
+                    {t('removeCustomAppearance')}
                   </Button>
-                  <Button size="sm" variant="outline" onClick={() => { setRemoveAppearance(null) }}>{t('cancel')}</Button>
                 </div>
-              </div>}
-            </li>)}
-          </ul>)
-      )}
-    </section>
+                {removeAppearance?.id === entry.id && removeAppearance.version === entry.version && <div className={css.stageConfirm}>
+                  <p className={css.hint}>{t('removeCustomAppearanceHint')}</p>
+                  <div className={css.toolbar}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className={css.dangerButton}
+                      data-danger-confirm=""
+                      disabled={!ready || entry.used}
+                      title={entry.used ? t('disabledHintInUseCannotDelete') : undefined}
+                      onClick={() => { confirmAppearanceRemoval(entry) }}
+                    >
+                      {t('confirmRemoveCustomAppearance')}
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => { setRemoveAppearance(null) }}>{t('cancel')}</Button>
+                  </div>
+                </div>}
+              </li>)}
+            </ul>)
+        )}
+      </div>
+    </details>
   </>
 }

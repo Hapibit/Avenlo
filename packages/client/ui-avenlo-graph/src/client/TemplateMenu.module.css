@@ -1,7 +1,4 @@
-/* Shape picker menu. MenuSurface owns the menu material, backdrop filter, and
- * compact radius; this sheet owns the fixed corner anchor, elevation, and rows
- * (the same metrics as the shared menu items). */
-
+/* Template picker menu. MenuSurface owns the menu material, backdrop filter, and compact radius. */
 .menu {
   position: fixed;
   z-index: 1100;
@@ -17,8 +14,6 @@
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 20px;
-  /* Programmatic focus makes Escape work from the surface itself; the ring
-   * would otherwise outline the whole card before any row is focused. */
   outline: none;
 }
 
@@ -32,11 +27,7 @@
   white-space: nowrap;
 }
 
-.separator {
-  height: 0.5px;
-  margin: 3px 2px;
-  background: var(--dsw-alias-border-l2);
-}
+.separator { height: 0.5px; margin: 3px 2px; background: var(--dsw-alias-border-l2); }
 
 .item {
   display: flex;
@@ -55,18 +46,7 @@
   cursor: pointer;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .item:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-}
-
-/* Arrow/Tab focus keeps the hover fill instead of the browser ring, matching
- * the shared menu cell. */
-.item:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover);
-  outline: none;
-}
+.item:focus-visible { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
 
 .itemIcon {
   display: inline-flex;
@@ -78,7 +58,8 @@
   color: var(--dsw-alias-menu-icon);
 }
 
-.itemIcon svg {
-  width: 14px;
-  height: 14px;
+.itemIcon svg { width: 14px; height: 14px; }
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }

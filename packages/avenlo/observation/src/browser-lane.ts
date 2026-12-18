@@ -210,8 +210,9 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
 
     const agent = this.resolveAgent(request.sessionId)
     const consent = this.options.consent
-    const currentGen = consent !== undefined && request.sessionId !== undefined
-      ? consent.controlGeneration(SessionId(request.sessionId))
+    const trimmedSessionId = request.sessionId?.trim()
+    const currentGen = consent !== undefined && trimmedSessionId
+      ? consent.controlGeneration(SessionId(trimmedSessionId))
       : (consent !== undefined && agent !== undefined ? consent.controlGeneration(agent.session.id) : 0)
 
     let profileAttachHandled = false
@@ -342,148 +343,35 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
    * @param opts - Optional session scope override.
    * @returns Normalized browser lane execution result.
    */
-  page(
+  private readonly call = (
+    toolName: BrowserLaneRequest['toolName'],
     args: Readonly<Record<string, unknown>>,
     signal: AbortSignal,
     opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'page', args, ...opts }, signal)
-  }
+  ): Promise<BrowserLaneResult> => this.execute({ toolName, args, ...opts }, signal)
 
-  /**
-   * Read semantic DOM/accessibility state of the active browser page (`get_browser_state`).
-   * @param args - Tool arguments passed to `get_browser_state`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  getBrowserState(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'get_browser_state', args, ...opts }, signal)
-  }
-
-  /**
-   * Prepare/attach a browser session (`browser_prepare`).
-   * @param args - Tool arguments passed to `browser_prepare`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  prepare(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_prepare', args, ...opts }, signal)
-  }
-
-  /**
-   * Navigate to a URL (`browser_navigate`).
-   * @param args - Tool arguments passed to `browser_navigate`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  navigate(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_navigate', args, ...opts }, signal)
-  }
-
-  /**
-   * Click a DOM target or selector (`browser_click`).
-   * @param args - Tool arguments passed to `browser_click`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  click(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_click', args, ...opts }, signal)
-  }
-
-  /**
-   * Type into a DOM input (`browser_type`).
-   * @param args - Tool arguments passed to `browser_type`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  type(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_type', args, ...opts }, signal)
-  }
-
-  /**
-   * Handle a browser JS dialog (`browser_dialog`). `accept` enforces R2 confirmation.
-   * @param args - Tool arguments passed to `browser_dialog`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  dialog(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_dialog', args, ...opts }, signal)
-  }
-
-  /**
-   * Upload local file(s) to a file input (`browser_set_input_files`). Enforces R2 confirmation.
-   * @param args - Tool arguments passed to `browser_set_input_files`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  setInputFiles(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_set_input_files', args, ...opts }, signal)
-  }
-
-  /**
-   * Trigger or wait for a browser file download (`browser_download`). Enforces R2 confirmation.
-   * @param args - Tool arguments passed to `browser_download`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  download(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_download', args, ...opts }, signal)
-  }
-
-  /**
-   * Execute low-level browser pointer coordinates (`browser_pointer`).
-   * @param args - Tool arguments passed to `browser_pointer`.
-   * @param signal - Per-call cancellation signal.
-   * @param opts - Optional session scope override.
-   * @returns Normalized browser lane execution result.
-   */
-  pointer(
-    args: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-    opts?: { readonly sessionId?: string },
-  ): Promise<BrowserLaneResult> {
-    return this.execute({ toolName: 'browser_pointer', args, ...opts }, signal)
-  }
+  /** Execute `page` command in the browser lane. */
+  page = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('page', a, s, o)
+  /** Read DOM/accessibility state (`get_browser_state`). */
+  getBrowserState = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) =>
+    this.call('get_browser_state', a, s, o)
+  /** Prepare/attach browser session (`browser_prepare`). */
+  prepare = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('browser_prepare', a, s, o)
+  /** Navigate to a URL (`browser_navigate`). */
+  navigate = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('browser_navigate', a, s, o)
+  /** Click DOM target or selector (`browser_click`). */
+  click = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('browser_click', a, s, o)
+  /** Type into a DOM input (`browser_type`). */
+  type = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('browser_type', a, s, o)
+  /** Handle a JS dialog (`browser_dialog`; `accept` enforces R2 confirmation). */
+  dialog = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('browser_dialog', a, s, o)
+  /** Upload file(s) (`browser_set_input_files`; enforces R2 confirmation). */
+  setInputFiles = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) =>
+    this.call('browser_set_input_files', a, s, o)
+  /** Trigger or wait for download (`browser_download`; enforces R2 confirmation). */
+  download = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('browser_download', a, s, o)
+  /** Execute pointer coordinates (`browser_pointer`). */
+  pointer = (a: Readonly<Record<string, unknown>>, s: AbortSignal, o?: { readonly sessionId?: string }) => this.call('browser_pointer', a, s, o)
 
   /**
    * Clear cached profile attach confirmations (for example on session revocation or dispose).

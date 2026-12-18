@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi, type MockInstance } from 'vitest'
+import { LOCAL_POSIX_TEST_PARALLELISM_CAP, LOCAL_WINDOWS_TEST_PARALLELISM_CAP } from './parallelism.ts'
 import {
   cliGateOptions,
   ciWorkerEnvironment,
@@ -164,18 +165,39 @@ function withNodeVersion<T>(version: string, action: () => T): T {
 }
 
 describe('CI worker allocation', () => {
-  it.each([1, 2, 4, 8, 16, 64])('shares a %i CPU coverage budget without multiplying pools', (cpus) => {
-    const env = ciWorkerEnvironment('ci-coverage', { CI: 'true' }, cpus)
+  it.each([1, 2, 4, 8, 16, 64])('shares a %i CPU coverage budget without multiplying pools on POSIX CI', (cpus) => {
+    const env = ciWorkerEnvironment('ci-coverage', { CI: 'true' }, cpus, 'linux')
     const exempt = Math.max(1, Math.floor(cpus / 3))
     const instrumented = Number(env.DSH_COVERAGE_PARTITIONS ?? 1)
     expect(Number(env.DSH_COVERAGE_MAX_WORKERS)).toBe(cpus)
     expect(instrumented + exempt).toBe(Math.max(2, cpus))
-    expect(defaultConcurrency('ci-coverage', 3, cpus, { CI: 'true' }).workers).toBe(Math.min(3, cpus))
+    expect(defaultConcurrency('ci-coverage', 3, cpus, { CI: 'true' }, 'linux').workers).toBe(Math.min(3, cpus))
     if (cpus <= 2) expect(env.DSH_COVERAGE_PARTITIONS).toBeUndefined()
   })
 
+  it('caps Windows CI coverage forks safely while allowing bounded explicit Vitest overrides without leaking into oxlint/publint', () => {
+    const cappedWinCi = ciWorkerEnvironment('ci-coverage', { CI: '1' }, 64, 'win32')
+    expect(cappedWinCi).toMatchObject({
+      DSH_OXLINT_THREADS: '32',
+      DSH_PUBLINT_CONCURRENCY: '32',
+      DSH_WEB_SNAPSHOT_WORKERS: '64',
+      DSH_COVERAGE_MAX_WORKERS: String(LOCAL_WINDOWS_TEST_PARALLELISM_CAP),
+    })
+
+    const overriddenWinCi = ciWorkerEnvironment('ci-coverage', { CI: 'true', DSH_VITEST_MAX_WORKERS: '24' }, 64, 'win32')
+    expect(overriddenWinCi).toMatchObject({
+      DSH_OXLINT_THREADS: '32',
+      DSH_PUBLINT_CONCURRENCY: '32',
+      DSH_COVERAGE_MAX_WORKERS: '24',
+      DSH_COVERAGE_PARTITIONS: '16',
+    })
+
+    const boundedOverride = ciWorkerEnvironment('ci-coverage', { CI: '1', DSH_VITEST_MAX_WORKERS: '128' }, 16, 'linux')
+    expect(boundedOverride.DSH_COVERAGE_MAX_WORKERS).toBe('16')
+  })
+
   it('bounds overlapping readers and lets the isolated browser pool use the runner', () => {
-    const env = ciWorkerEnvironment('ci-consumers', { CI: 'true' }, 16)
+    const env = ciWorkerEnvironment('ci-consumers', { CI: '1' }, 16, 'linux')
     expect(env).toMatchObject({
       DSH_OXLINT_THREADS: '8',
       DSH_PUBLINT_CONCURRENCY: '8',
@@ -186,17 +208,23 @@ describe('CI worker allocation', () => {
   })
 
   it('caps local defaults below the CPU count Node reports', () => {
-    expect(ciWorkerEnvironment('ci-coverage', {}, 256)).toMatchObject({
+    const expectedCoverage = LOCAL_POSIX_TEST_PARALLELISM_CAP
+    const expectedPartitions = expectedCoverage - Math.max(1, Math.floor(expectedCoverage / 3))
+    expect(ciWorkerEnvironment('ci-coverage', {}, 256, 'linux')).toMatchObject({
       DSH_OXLINT_THREADS: '6',
-      DSH_COVERAGE_MAX_WORKERS: '48',
-      DSH_COVERAGE_PARTITIONS: '32',
+      DSH_COVERAGE_MAX_WORKERS: String(expectedCoverage),
+      DSH_COVERAGE_PARTITIONS: String(expectedPartitions),
       DSH_WEB_SNAPSHOT_WORKERS: '12',
     })
-    expect(defaultConcurrency('ci-static', 60, 256, {})).toEqual({
+    expect(ciWorkerEnvironment('ci-coverage', {}, 256, 'win32').DSH_COVERAGE_MAX_WORKERS).toBe(String(LOCAL_WINDOWS_TEST_PARALLELISM_CAP))
+    expect(defaultConcurrency('ci-static', 60, 256, {}, 'linux')).toEqual({
       workers: 12,
-      source: '12 local default worker(s) of 256 CPU(s)',
+      source: '12 local default worker(s) of 256 CPU(s) (local cap 12, linux)',
     })
-    expect(defaultConcurrency('ci-static', 60, 8, {}).workers).toBe(8)
+    expect(defaultConcurrency('ci-static', 60, 8, {}, 'linux')).toEqual({
+      workers: 8,
+      source: '8 local default worker(s) of 8 CPU(s) (local CPUs, cap 12, linux)',
+    })
   })
 
   it('preserves serial reference overrides on large hosts', () => {
@@ -359,13 +387,13 @@ describe('gate graph validation', () => {
   it('caps the local hygiene aggregate at eight workers', () => {
     const ids = withPnpmEntrypoint(() => gatesForMode('hygiene').map(subject => subject.id))
 
-    expect(defaultConcurrency('hygiene', ids.length, 16, { CI: 'true' })).toEqual({
+    expect(defaultConcurrency('hygiene', ids.length, 16, { CI: 'true' }, 'linux')).toEqual({
       workers: 8,
-      source: '16 available CPU(s), hygiene cap 8',
+      source: '16 CI worker(s) of 16 CPU(s) (linux), hygiene cap 8',
     })
-    expect(defaultConcurrency('doc-sync', 43, 256, {})).toEqual({
+    expect(defaultConcurrency('doc-sync', 43, 256, {}, 'linux')).toEqual({
       workers: 8,
-      source: '12 local default worker(s) of 256 CPU(s), doc-sync cap 8',
+      source: '12 local default worker(s) of 256 CPU(s) (local cap 12, linux), doc-sync cap 8',
     })
   })
 
@@ -900,9 +928,9 @@ describe('Node 24 lane ownership', () => {
   it('owns the build and orders its artifact consumers', () => {
     const subject = withPnpmEntrypoint(() => gatesForMode('ci-consumers'))
 
-    expect(defaultConcurrency('ci-consumers', subject.length, 4, { CI: 'true' })).toEqual({
+    expect(defaultConcurrency('ci-consumers', subject.length, 4, { CI: '1' }, 'linux')).toEqual({
       workers: 4,
-      source: '4 available CPU(s)',
+      source: '4 CI worker(s) of 4 CPU(s) (linux)',
     })
     expect(subject.map(item => item.id)).toEqual([
       'build',

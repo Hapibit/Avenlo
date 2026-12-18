@@ -15,6 +15,7 @@ import { zh } from './locales.ts'
 import { randomUUID } from './uuid.ts'
 import {
   formatPetLocaleCopy,
+  reportOptionalBridgeFailure,
   sanitizeNoticeText,
   type BridgeProjection,
   type PetBridgeRemote,
@@ -433,7 +434,11 @@ export function createPetBridgeRequestController(host: PetBridgeRequestHost): Pe
         await sendAcknowledged(sessionId)
         const focusOnSend = focusSessionOnQuickChat ?? (remote.watchChatReplies === undefined)
         if (focusOnSend && delivering() && (currentSession === undefined || currentSession() === sessionId)) {
-          try { openSession?.(sessionId) } catch { /* 导航失败不回滚已经入队的消息。 */ }
+          try {
+            openSession?.(sessionId)
+          } catch (error) {
+            reportOptionalBridgeFailure('openSession navigation degraded after message enqueue', error)
+          }
         }
       }
     } catch {
