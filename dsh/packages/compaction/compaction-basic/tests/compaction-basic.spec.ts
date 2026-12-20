@@ -443,6 +443,34 @@ describe('compact configuration and defaults', () => {
     })
   })
 
+  it('caps output completion reservation with maxReservedCompletionTokens so 1M windows can reach ~944K', () => {
+    const policy = resolveTargetPolicy(resolveConfig({
+      thresholdRatio: 0.90,
+      headroomTokens: 32_768,
+      maxReservedCompletionTokens: 32_768,
+      retainRatio: 0.14,
+    }), { provider: MODEL, model: MODEL })
+
+    // 1_048_576 * 0.90 = 943_718; capped reserve = 32_768 -> hard cap 1_048_576 - 32_768 - 32_768 = 983_040
+    expect(resolveCompactSpec(policy, 1_048_576, 256_000)).toMatchObject({
+      contextWindow: 1_048_576,
+      thresholdTokens: 943_718,
+    })
+    // Model-level policy override takes precedence over top-level cap.
+    const overridePolicy = resolveTargetPolicy(resolveConfig({
+      thresholdRatio: 0.90,
+      headroomTokens: 32_768,
+      maxReservedCompletionTokens: 65_536,
+      modelPolicies: [{
+        provider: 'override-provider',
+        model: 'override-model',
+        maxReservedCompletionTokens: 16_384,
+      }],
+    }), { provider: 'override-provider', model: 'override-model' })
+    expect(overridePolicy.maxReservedCompletionTokens).toBe(16_384)
+    expect(resolveCompactSpec(overridePolicy, 1_000_000, 256_000).thresholdTokens).toBe(900_000)
+  })
+
   it.each([500, 501])('rejects headroom %i that exhausts the remaining capacity', (headroomTokens) => {
     const policy = resolveTargetPolicy(resolveConfig({ headroomTokens }), { provider: MODEL, model: MODEL })
     expect(() => resolveCompactSpec(policy, 1_000, 500))
@@ -510,6 +538,12 @@ describe('compact configuration and defaults', () => {
       [{ headroomTokens: 0.5 }, /headroomTokens.*non-negative integer/],
       [{ headroomTokens: '65536' }, /headroomTokens.*non-negative integer/],
       [{ modelPolicies: [{ provider: MODEL, model: MODEL, headroomTokens: -1 }] }, /headroomTokens.*non-negative integer/],
+      [{ maxReservedCompletionTokens: -1 }, /maxReservedCompletionTokens.*non-negative integer/],
+      [{ maxReservedCompletionTokens: 0.5 }, /maxReservedCompletionTokens.*non-negative integer/],
+      [{ maxReservedCompletionTokens: '32768' }, /maxReservedCompletionTokens.*non-negative integer/],
+      [{
+        modelPolicies: [{ provider: MODEL, model: MODEL, maxReservedCompletionTokens: -1 }],
+      }, /maxReservedCompletionTokens.*non-negative integer/],
       [{ compactionRetries: -1 }, /compactionRetries/],
       [{ maxOverflowRetries: -1 }, /maxOverflowRetries/],
       [{ auto: 'yes' }, /auto must be a boolean/],

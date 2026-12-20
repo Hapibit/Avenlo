@@ -33,7 +33,20 @@ export function emptyTranscriptState(): TranscriptState {
 export function ingestLiveEvent(
   state: TranscriptState,
   event: LiveServerEvent,
+  skydive = false,
 ): TranscriptUpdate | TranscriptUpdate[] | null {
+  // Omni audio transcript deltas are literal fragments, including spaces and repeated
+  // syllables. Only the server's final transcript may replace the assembled answer.
+  if (skydive && (event.type === 'turn.delta'
+    || ((event.type === 'turn.created' || event.type === 'turn.done') && event.turn.role === 'assistant'))) {
+    const previous = state.assistant
+    const start = event.type === 'turn.created' || previous.final
+    const turn = start ? previous.turn + 1 : previous.turn
+    const text = event.type === 'turn.delta' ? (start ? '' : previous.text) + event.delta : event.turn.transcript
+    const bucket = { turn, text, final: event.type === 'turn.done' }
+    const emit: LiveTranscript = { role: 'assistant', ...bucket }
+    return { state: { ...state, assistant: bucket }, emit, ...(bucket.final ? { present: emit } : {}) }
+  }
   switch (event.type) {
     case 'input_transcript.added':
       return applyAdd(state, 'user', event.item.text)

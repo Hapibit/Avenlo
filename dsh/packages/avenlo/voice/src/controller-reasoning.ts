@@ -1,0 +1,204 @@
+/**
+ * Call-scoped reasoning effort downgrade and post-call restoration helpers for `sessionOwned` voice sessions.
+ * @module @deepseek-ai/dsh-avenlo-voice/src/controller-reasoning
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { LlmCallConfig, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+
+const LOW_VOICE_REASONING_EFFORTS = ['low', 'minimal', 'off', 'none'] as const
+const SKYDIVE_FAST_REASONING_EFFORTS = ['off', 'none', 'minimal', 'low'] as const
+
+/** Snapshot of pre-call reasoning settings recorded before downgrading a `sessionOwned` call. */
+export interface DowngradedReasoningBaseline {
+  readonly provider: string
+  readonly model: string
+  readonly explicitEffort: ReasoningEffortId | undefined
+  readonly effectiveEffort: ReasoningEffortId | undefined
+  readonly loweredEffort: ReasoningEffortId
+  headerRewritten: boolean
+}
+
+interface PendingReasoningRestore {
+  readonly baseline: DowngradedReasoningBaseline
+  readonly dispose: () => void
+}
+
+/** Pending post-hangup reasoning effort restorations keyed by root Agent. */
+export const pendingReasoningRestores = new WeakMap<Agent, PendingReasoningRestore>()
+
+/** Check whether a request header matches a downgraded call baseline. */
+export function matchesBaselineHeader(
+  header: ReturnType<Session['requestHeader']>,
+  baseline: DowngradedReasoningBaseline,
+): boolean {
+  return header !== undefined
+    && header.config.provider === baseline.provider
+    && header.config.model === baseline.model
+    && header.config.reasoningEffort === baseline.loweredEffort
+}
+
+/** Safely read the latest request header from an Agent session when supported. */
+export function readRequestHeader(agent: Agent): ReturnType<Session['requestHeader']> {
+  return typeof agent.session.requestHeader === 'function' ? agent.session.requestHeader() : undefined
+}
+
+/** Update call-scoped reasoning downgrade baseline on `model/selection` or `request/header` session events. */
+export function trackCallReasoningSessionEvent(
+  event: SessionEvent,
+  baseline: DowngradedReasoningBaseline | undefined,
+  onUserSelectionChanged: () => void,
+  onClearBaseline: () => void,
+): boolean {
+  if (event.type === 'model/selection') {
+    onUserSelectionChanged()
+    onClearBaseline()
+    return true
+  }
+  if (event.type === 'request/header') {
+    if (baseline !== undefined) {
+      const { provider, model, reasoningEffort } = event.data.header.config
+      if (provider === baseline.provider && model === baseline.model && reasoningEffort === baseline.loweredEffort) {
+        baseline.headerRewritten = true
+      } else if (provider !== baseline.provider || model !== baseline.model) {
+        onClearBaseline()
+      }
+    }
+    return true
+  }
+  return false
+}
+
+/** Lower reasoning effort during an active `sessionOwned` or Skydive voice call when supported by the model. */
+export async function resolveCallReasoningDowngrade(options: {
+  readonly hostCtx: Context | undefined
+  readonly agent: Agent
+  readonly sessionId: string
+  readonly skydive?: boolean
+  readonly isClosed: () => boolean
+  readonly userChanged: () => boolean
+  readonly getBaseline: () => DowngradedReasoningBaseline | undefined
+  readonly setBaseline: (next: DowngradedReasoningBaseline) => void
+  readonly signal: AbortSignal
+  readonly config: LlmCallConfig
+}): Promise<LlmCallConfig> {
+  const { config, signal } = options
+  if (options.isClosed() || options.agent.session.id !== options.sessionId || !config.provider || !config.model) {
+    return config
+  }
+  const llm = (typeof options.hostCtx?.get === 'function' ? options.hostCtx.get('llm') : undefined)
+    ?? (typeof options.agent.ctx.get === 'function' ? options.agent.ctx.get('llm') : undefined)
+  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return config
+  try {
+    const modelInfo = await llm.resolveModelInfo(config.provider, config.model, signal)
+    if (options.isClosed()) return config
+    signal.throwIfAborted()
+    const efforts = modelInfo.reasoning?.efforts
+    if (!efforts?.length) return config
+    const preferredOrder = options.skydive === true ? SKYDIVE_FAST_REASONING_EFFORTS : LOW_VOICE_REASONING_EFFORTS
+    const currentEffort = config.reasoningEffort ?? modelInfo.reasoning?.defaultEffort
+    const ids = efforts.map(item => item.id).filter((id): id is ReasoningEffortId => typeof id === 'string' && id.length > 0)
+    const match = preferredOrder.map(preferred => ids.find(id => String(id) === preferred)).find(Boolean)
+    if (match === undefined) return config
+    if (currentEffort !== undefined) {
+      if (options.skydive === true) {
+        const curRank = preferredOrder.findIndex(effort => effort === String(currentEffort))
+        const matchRank = preferredOrder.findIndex(effort => effort === String(match))
+        if (curRank !== -1 && curRank <= matchRank) return config
+      } else if (LOW_VOICE_REASONING_EFFORTS.some(effort => effort === String(currentEffort))) {
+        return config
+      }
+    }
+    if (!options.userChanged() && options.getBaseline() === undefined) {
+      const priorHeader = readRequestHeader(options.agent)
+      const priorMatchesRoute = priorHeader !== undefined
+        && priorHeader.config.provider === config.provider && priorHeader.config.model === config.model
+      const explicitEffort = config.reasoningEffort !== undefined
+        ? config.reasoningEffort
+        : priorMatchesRoute && priorHeader.adapterDefaults?.reasoningEffort !== true
+          ? priorHeader.config.reasoningEffort
+          : undefined
+      const priorEffort = priorMatchesRoute ? priorHeader.config.reasoningEffort : undefined
+      options.setBaseline({
+        provider: config.provider,
+        model: config.model,
+        explicitEffort,
+        effectiveEffort: explicitEffort ?? priorEffort ?? modelInfo.reasoning?.defaultEffort,
+        loweredEffort: match,
+        headerRewritten: false,
+      })
+    }
+    return { ...config, reasoningEffort: match }
+  } catch {
+    signal.throwIfAborted()
+    return config
+  }
+}
+
+/** Restore the pre-call reasoning effort after a `sessionOwned` voice call hangs up. */
+export function installPendingReasoningRestore(agent: Agent, baseline: DowngradedReasoningBaseline): void {
+  pendingReasoningRestores.get(agent)?.dispose()
+  const payload = {
+    provider: baseline.provider,
+    model: baseline.model,
+    ...(baseline.explicitEffort === undefined ? {} : { reasoningEffort: String(baseline.explicitEffort) }),
+  }
+  let deferredAppend = false
+  if (typeof agent.session.append === 'function') {
+    try {
+      agent.session.append('model/selection', payload)
+    } catch (error) {
+      // May be reentrant inside an active session/event publication; retry on a microtask.
+      deferredAppend = true
+      agent.ctx.logger.debug('[avenlo-voice] sync restore reasoning effort deferred: %s', error)
+    }
+  }
+  let disposed = false
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    if (pendingReasoningRestores.get(agent) === entry) pendingReasoningRestores.delete(agent)
+    offRequest()
+    offSessionEvent()
+    offDisposed()
+  }
+  const offRequest = agent.ctx.on('agent/request', async ({ agent: reqAgent }, next): Promise<LlmCallConfig> => {
+    const config = await next()
+    if (disposed || reqAgent !== agent) return config
+    if (config.provider !== baseline.provider || config.model !== baseline.model) {
+      dispose()
+      return config
+    }
+    if (config.reasoningEffort !== baseline.loweredEffort) return config
+    if (baseline.explicitEffort !== undefined) return { ...config, reasoningEffort: baseline.explicitEffort }
+    const { reasoningEffort: _lowered, ...withoutLoweredEffort } = config
+    return withoutLoweredEffort
+  }, { prepend: true })
+  let restoringSelfAppend = false
+  const offSessionEvent = agent.ctx.on('session/event', (session: Session, event: SessionEvent) => {
+    if (disposed || session.id !== agent.session.id || restoringSelfAppend) return
+    const mismatch = event.type === 'request/header' && !matchesBaselineHeader({ config: event.data.header.config }, baseline)
+    if (event.type === 'model/selection' || mismatch) dispose()
+  })
+  const offDisposed = agent.ctx.on('agent/disposed', ({ agent: disposedAgent }) => {
+    if (disposedAgent === agent) dispose()
+  })
+  const entry: PendingReasoningRestore = { baseline, dispose }
+  pendingReasoningRestores.set(agent, entry)
+  if (deferredAppend && typeof agent.session.append === 'function') {
+    queueMicrotask(() => {
+      if (disposed || pendingReasoningRestores.get(agent) !== entry) return
+      restoringSelfAppend = true
+      try {
+        agent.session.append('model/selection', payload)
+      } catch (error) {
+        // Session may already be disposed during teardown.
+        agent.ctx.logger.debug('[avenlo-voice] restore reasoning effort skipped: %s', error)
+      } finally {
+        restoringSelfAppend = false
+      }
+    })
+  }
+}

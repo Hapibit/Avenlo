@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   createAssistantMessage,
@@ -316,10 +317,13 @@ async function withIsolatedCordisMemoryHost<T>(
       await ctx.plugin(UserQuestions)
       if (options.workspaces !== undefined) {
         const entries = options.workspaces
-        ctx.provide('workspaceRegistry', {
-          list: () => entries,
-          get: (id: WorkspaceId) => entries.find(entry => entry.id === id),
-        } as never)
+        const provideFn: unknown = Reflect.get(ctx, 'provide')
+        if (typeof provideFn === 'function') {
+          Reflect.apply(provideFn, ctx, ['workspaceRegistry', {
+            list: () => entries,
+            get: (id: WorkspaceId) => entries.find(entry => entry.id === id),
+          }])
+        }
       }
       if (options.beforePlugin !== undefined) {
         await options.beforePlugin(ctx, home)
@@ -1177,7 +1181,7 @@ async function runScenario5(thresholds: MemorySotaThresholds): Promise<ScenarioE
         const turn1Core = extractTagContent(turn1Recent, 'core_memory')
         root.session.append('user/message', createUserMessage({
           content: [{ type: 'text', text: turn1Recent }],
-          source: { kind: 'runtime-context' } as never,
+          source: { kind: 'runtime-context' },
         }), { surfaceOp: 'append' })
 
         // Mid-session write via live avenlo_memory_remember tool
@@ -1469,10 +1473,13 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
             await liveCtx.plugin(teaching)
             await liveCtx.plugin(TokenMeter)
             await liveCtx.plugin(UserQuestions)
-            liveCtx.provide('workspaceRegistry', {
-              list: () => [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }],
-              get: (id: WorkspaceId) => (id === wsId ? { id: wsId, path: wsRoot, sessionIds: [rootSessionId] } : undefined),
-            } as never)
+            const provideLiveFn: unknown = Reflect.get(liveCtx, 'provide')
+            if (typeof provideLiveFn === 'function') {
+              Reflect.apply(provideLiveFn, liveCtx, ['workspaceRegistry', {
+                list: () => [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }],
+                get: (id: WorkspaceId) => (id === wsId ? { id: wsId, path: wsRoot, sessionIds: [rootSessionId] } : undefined),
+              }])
+            }
             await liveCtx.plugin(AvenloMemory)
             const liveAdapter = new CountingZeroCallAdapter()
             liveCtx.llm.registerAdapter(['mock'], liveAdapter)
@@ -1550,10 +1557,13 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
               await regCtx.plugin(teaching)
               await regCtx.plugin(TokenMeter)
               await regCtx.plugin(UserQuestions)
-              regCtx.provide('workspaceRegistry', {
-                list: () => [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }],
-                get: (id: WorkspaceId) => (id === wsId ? { id: wsId, path: wsRoot, sessionIds: [rootSessionId] } : undefined),
-              } as never)
+              const provideRegFn: unknown = Reflect.get(regCtx, 'provide')
+              if (typeof provideRegFn === 'function') {
+                Reflect.apply(provideRegFn, regCtx, ['workspaceRegistry', {
+                  list: () => [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }],
+                  get: (id: WorkspaceId) => (id === wsId ? { id: wsId, path: wsRoot, sessionIds: [rootSessionId] } : undefined),
+                }])
+              }
               await regCtx.plugin(AvenloMemory)
               const regAdapter = new CountingZeroCallAdapter()
               regCtx.llm.registerAdapter(['mock'], regAdapter)

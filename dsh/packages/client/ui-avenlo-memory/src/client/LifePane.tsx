@@ -1,8 +1,7 @@
 /** 搭子生活面板：管理日记/复盘、承诺、共同里程碑与生活/自动安排设置。 */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button, Checkbox, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { ActionMenu, Button, Checkbox, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { BodyOverview, LifeCommand, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
-import { ActionMenu } from './ActionMenu.tsx'
 import { HomeCard, HomeField } from './HomeCard.tsx'
 import {
   deriveLifeMilestones,
@@ -222,6 +221,7 @@ export function LifePane({
           <ActionMenu
             label={t('lifeMore')}
             disabled={disabled || !date}
+            triggerClassName={homeCss.menuTrigger}
             actions={[
               { id: 'manual', label: t('lifeManualReview'), run: () => { setReview({ period: 'daily', date, text: '' }) } },
               ...onGenerate ? (['daily', 'weekly', 'monthly'] as const).map(kind => ({
@@ -377,30 +377,20 @@ export function LifePane({
       }
     >
       <div className={css.toggleGrid}>
-        <Checkbox
-          label={t('lifeMoodEnabled')}
-          checked={settings.moodEnabled}
-          disabled={disabled}
-          onChange={(value) => { edit('moodEnabled', value) }}
-        />
-        <Checkbox
-          label={t('lifeDiaryEnabled')}
-          checked={settings.diaryEnabled}
-          disabled={disabled}
-          onChange={(value) => { edit('diaryEnabled', value) }}
-        />
-        <Checkbox
-          label={t('lifeReviewEnabled')}
-          checked={settings.reviewEnabled}
-          disabled={disabled}
-          onChange={(value) => { edit('reviewEnabled', value) }}
-        />
-        <Checkbox
-          label={t('lifePromiseEnabled')}
-          checked={settings.promiseEnabled}
-          disabled={disabled}
-          onChange={(value) => { edit('promiseEnabled', value) }}
-        />
+        {([
+          { key: 'moodEnabled', labelKey: 'lifeMoodEnabled', checked: settings.moodEnabled },
+          { key: 'diaryEnabled', labelKey: 'lifeDiaryEnabled', checked: settings.diaryEnabled },
+          { key: 'reviewEnabled', labelKey: 'lifeReviewEnabled', checked: settings.reviewEnabled },
+          { key: 'promiseEnabled', labelKey: 'lifePromiseEnabled', checked: settings.promiseEnabled },
+        ] as const).map(item => (
+          <Checkbox
+            key={item.key}
+            label={t(item.labelKey)}
+            checked={item.checked}
+            disabled={disabled}
+            onChange={(value) => { edit(item.key, value) }}
+          />
+        ))}
       </div>
       <div className={`${css.fields} ${css.fieldsThree}`}>
         <NumberField

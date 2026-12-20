@@ -225,9 +225,9 @@ it('ships super-agent operating discipline, tiered guardrails, and retains full 
   expect(compactionBasic).toMatchObject({
     proactiveFold: {
       enabled: true,
-      triggerRatio: 0.65,
-      minSpanTokens: 4096,
-      minToolCalls: 4,
+      triggerRatio: 0.9,
+      minSpanTokens: 8192,
+      minToolCalls: 6,
       retainRecentSubtasks: 2,
     },
   })
@@ -294,7 +294,7 @@ it('keeps compaction-basic modelPolicies and preCompactRatio aligned across ever
     return basic
   }
   const baseline = compactionConfig('standard')
-  expect(baseline['preCompactRatio']).toBe(0.72)
+  expect(baseline['preCompactRatio']).toBe(0.85)
   expect(Array.isArray(baseline['modelPolicies'])).toBe(true)
   expect((baseline['modelPolicies'] as readonly unknown[]).length).toBeGreaterThanOrEqual(4)
   for (const preset of presets) {
@@ -325,7 +325,7 @@ it('keeps compaction-basic modelPolicies and preCompactRatio aligned across ever
   }
 })
 
-it('resolves every preset compaction-basic config cleanly with 1M-window ceilings and progressiveMaskRatio below proactiveFold * thresholdRatio', () => {
+it('resolves every preset compaction-basic config cleanly with proportional 1M-window budgets and progressiveMaskRatio below proactiveFold * thresholdRatio', () => {
   for (const preset of presets) {
     const compaction = plugins(preset).find(row => row.id === 'compaction')
     if (!Array.isArray(compaction?.config)) throw new Error(`Missing compaction group in ${preset}`)
@@ -334,8 +334,10 @@ it('resolves every preset compaction-basic config cleanly with 1M-window ceiling
       throw new Error(`Missing compaction-basic config in ${preset}`)
     }
     const resolved = resolveCompactionBasicConfig(basic as Parameters<typeof resolveCompactionBasicConfig>[0])
+    expect(resolved.maxThresholdTokens, `${preset} top-level maxThresholdTokens`).toBeUndefined()
     expect(resolved.modelPolicies.length, `${preset} modelPolicies`).toBeGreaterThanOrEqual(4)
     for (const policy of resolved.modelPolicies) {
+      expect(policy.maxThresholdTokens, `${preset} ${policy.model} maxThresholdTokens`).toBeUndefined()
       if (policy.retainRatio !== undefined) {
         expect(policy.retainTokens, `${preset} ${policy.model} retainTokens`).toBeUndefined()
       }
@@ -352,17 +354,23 @@ it('resolves every preset compaction-basic config cleanly with 1M-window ceiling
     for (const model of ['qwen-plus', 'qwen-flash'] as const) {
       const qwenPolicy = resolveTargetPolicy(resolved, { provider: 'aliyun-bailian', model })
       const qwenSpec = resolveCompactSpec(qwenPolicy, 1_000_000, 16_384)
-      expect(qwenSpec.progressiveMaskTokens, `${preset} ${model} progressiveMaskTokens`).toBe(48_000)
-      expect(qwenSpec.thresholdTokens, `${preset} ${model} thresholdTokens`).toBe(96_000)
-      expect(qwenSpec.retainTokens, `${preset} ${model} retainTokens`).toBe(16_384)
-      expect(qwenSpec.preCompactTokens, `${preset} ${model} preCompactTokens`).toBe(69_120)
+      expect(qwenSpec.progressiveMaskTokens, `${preset} ${model} progressiveMaskTokens`).toBe(720_000)
+      expect(qwenSpec.thresholdTokens, `${preset} ${model} thresholdTokens`).toBe(900_000)
+      expect(qwenSpec.retainTokens, `${preset} ${model} retainTokens`).toBe(137_706)
+      expect(qwenSpec.preCompactTokens, `${preset} ${model} preCompactTokens`).toBe(765_000)
     }
 
     const deepseekPolicy = resolveTargetPolicy(resolved, { provider: 'deepseek-official', model: 'deepseek-flash' })
-    const deepseekSpec = resolveCompactSpec(deepseekPolicy, 128_000, 16_384)
-    expect(deepseekSpec.progressiveMaskTokens, `${preset} deepseek-flash progressiveMaskTokens`).toBe(23_040)
-    expect(deepseekSpec.thresholdTokens, `${preset} deepseek-flash thresholdTokens`).toBe(53_760)
-    expect(deepseekSpec.retainTokens, `${preset} deepseek-flash retainTokens`).toBe(11_161)
+    const deepseek1MSpec = resolveCompactSpec(deepseekPolicy, 1_048_576, 256_000)
+    expect(deepseek1MSpec.thresholdTokens, `${preset} deepseek-flash 1M thresholdTokens`).toBe(943_718)
+    expect(deepseek1MSpec.progressiveMaskTokens, `${preset} deepseek-flash 1M progressiveMaskTokens`).toBe(754_974)
+    expect(deepseek1MSpec.retainTokens, `${preset} deepseek-flash 1M retainTokens`).toBe(142_213)
+    expect(deepseek1MSpec.preCompactTokens, `${preset} deepseek-flash 1M preCompactTokens`).toBe(802_160)
+
+    const deepseek128Spec = resolveCompactSpec(deepseekPolicy, 128_000, 16_384)
+    expect(deepseek128Spec.progressiveMaskTokens, `${preset} deepseek-flash 128k progressiveMaskTokens`).toBe(63_078)
+    expect(deepseek128Spec.thresholdTokens, `${preset} deepseek-flash 128k thresholdTokens`).toBe(78_848)
+    expect(deepseek128Spec.retainTokens, `${preset} deepseek-flash 128k retainTokens`).toBe(15_626)
   }
 })
 

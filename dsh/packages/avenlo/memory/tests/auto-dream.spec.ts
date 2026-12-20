@@ -173,17 +173,17 @@ describe('Auto-Dream consolidation prompt/parser, 0-cue sleep hygiene, and @Remo
       source: { kind: 'user', rpcId: 'w12-u1' },
     }), { surfaceOp: 'append' })
     const msg2 = root.session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: '以后写 TypeScript 后端服务统一用 zod 校验参数并返回清晰错误码' }],
+      content: [{ type: 'text', text: '我习惯以后写 TypeScript 后端服务统一用 zod 校验参数并返回清晰错误码' }],
       source: { kind: 'user', rpcId: 'w12-u2' },
     }), { surfaceOp: 'append' })
     const msg3 = root.session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: '我每周三晚上固定去游泳馆游一公里自由泳' }],
+      content: [{ type: 'text', text: '我平时每周三晚上固定去游泳馆游一公里自由泳' }],
       source: { kind: 'user', rpcId: 'w12-u3' },
     }), { surfaceOp: 'append' })
 
     await store.recordUserCue(root.session.id, msg1.seq, '我平时手冲咖啡偏好浅烘耶加雪菲，不加糖')
-    await store.recordUserCue(root.session.id, msg2.seq, '以后写 TypeScript 后端服务统一用 zod 校验参数并返回清晰错误码')
-    await store.recordUserCue(root.session.id, msg3.seq, '我每周三晚上固定去游泳馆游一公里自由泳')
+    await store.recordUserCue(root.session.id, msg2.seq, '我习惯以后写 TypeScript 后端服务统一用 zod 校验参数并返回清晰错误码')
+    await store.recordUserCue(root.session.id, msg3.seq, '我平时每周三晚上固定去游泳馆游一公里自由泳')
     await store.idle()
 
     vi.spyOn(root, 'tryGenerateEphemeral').mockResolvedValueOnce({

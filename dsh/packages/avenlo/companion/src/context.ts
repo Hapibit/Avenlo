@@ -23,6 +23,7 @@ import type {
   UserAddressEntry,
   UserAddressScene,
 } from './types.ts'
+import { bucketMinutesStep, pickDefined } from './shared.ts'
 
 const BASE_TUTORING_AFFECT_LINES = [
   '学习探索与情绪陪伴指引（仅限本主会话，严禁出题、测验、打分或考核）：',
@@ -79,12 +80,7 @@ function isLearningTrailArray(
  * @returns 收敛后的分钟阶梯值。
  */
 export function bucketTutoringMinutes(rawMinutes: number): number {
-  if (!Number.isFinite(rawMinutes)) return 0
-  const minutes = Math.max(0, Math.trunc(rawMinutes))
-  if (minutes >= 60) return 60
-  if (minutes >= 20) return 20
-  if (minutes >= 5) return 5
-  return 0
+  return bucketMinutesStep(rawMinutes, [60, 20, 5])
 }
 
 /**
@@ -99,6 +95,45 @@ export function renderTutoringAffectGuide(): string {
   ].join('\n')
 }
 
+function buildTutoringAffectLines(
+  learningInput: CompanionLearningSignal | readonly CompanionLearningSignal[] | undefined,
+  nowOrStyle: number | CompanionTeachingStyle,
+  maybeNow: number | undefined,
+): { readonly styleHint: string; readonly signalLines: readonly string[] } {
+  const teachingStyle: CompanionTeachingStyle = typeof nowOrStyle === 'string' ? nowOrStyle : 'balanced'
+  const rawNow = typeof nowOrStyle === 'number' ? nowOrStyle : (maybeNow ?? Date.now())
+  const safeNow = Number.isFinite(rawNow) ? rawNow : Date.now()
+  const styleHint = TEACHING_STYLE_HINTS[teachingStyle]
+  const trail: readonly CompanionLearningSignal[] = learningInput === undefined
+    ? []
+    : (isLearningTrailArray(learningInput) ? learningInput : [learningInput])
+  const latest = trail.at(-1)
+  if (latest === undefined) return { styleHint, signalLines: [] }
+  const ageMinutes = bucketTutoringMinutes(Math.max(0, Math.floor((safeNow - latest.at) / 60_000)))
+  const trailSummary = trail.length > 1
+    ? trail.map(item => ({
+      kind: item.kind,
+      topic: clip(item.topic, 24),
+      ageMinutes: bucketTutoringMinutes(Math.max(0, Math.floor((safeNow - item.at) / 60_000))),
+    }))
+    : undefined
+  const signalPayload = {
+    kind: latest.kind,
+    topic: clip(latest.topic, 32),
+    ...pickDefined({
+      title: latest.title === undefined ? undefined : clip(latest.title, 48),
+      detail: latest.detail === undefined ? undefined : clip(latest.detail, 160),
+      trail: trailSummary,
+    }),
+    ageMinutes,
+    adaptationHint: learningAdaptationHint(latest, trail),
+  }
+  return {
+    styleHint,
+    signalLines: ['<recent_learning_signal>', canonicalJsonStringify(signalPayload), '</recent_learning_signal>'],
+  }
+}
+
 /**
  * 组装仅投影给主会话逻辑模型的动态教学风格覆盖与会话级学习探索现场（无风格切换且无近期信号时返回空串）。
  * @param learningInput - 当前主会话尚未过期的交互实验台反馈信号或微轨迹数组。
@@ -111,39 +146,9 @@ export function renderTutoringAffectDynamicContext(
   nowOrStyle: number | CompanionTeachingStyle = Date.now(),
   maybeNow?: number,
 ): string {
-  const teachingStyle: CompanionTeachingStyle = typeof nowOrStyle === 'string' ? nowOrStyle : 'balanced'
-  const rawNow = typeof nowOrStyle === 'number' ? nowOrStyle : (maybeNow ?? Date.now())
-  const safeNow = Number.isFinite(rawNow) ? rawNow : Date.now()
-  const styleHint = TEACHING_STYLE_HINTS[teachingStyle]
-  const trail: readonly CompanionLearningSignal[] = learningInput === undefined
-    ? []
-    : (isLearningTrailArray(learningInput) ? learningInput : [learningInput])
-  const latest = trail.at(-1)
-  if (!styleHint && latest === undefined) return ''
-  const parts: string[] = ['<companion_tutoring_affect>']
-  if (styleHint) parts.push(styleHint)
-  if (latest !== undefined) {
-    const ageMinutes = bucketTutoringMinutes(Math.max(0, Math.floor((safeNow - latest.at) / 60_000)))
-    const trailSummary = trail.length > 1
-      ? trail.map(item => ({
-        kind: item.kind,
-        topic: clip(item.topic, 24),
-        ageMinutes: bucketTutoringMinutes(Math.max(0, Math.floor((safeNow - item.at) / 60_000))),
-      }))
-      : undefined
-    const signalPayload = {
-      kind: latest.kind,
-      topic: clip(latest.topic, 32),
-      ...(latest.title === undefined ? {} : { title: clip(latest.title, 48) }),
-      ...(latest.detail === undefined ? {} : { detail: clip(latest.detail, 160) }),
-      ageMinutes,
-      ...(trailSummary === undefined ? {} : { trail: trailSummary }),
-      adaptationHint: learningAdaptationHint(latest, trail),
-    }
-    parts.push('<recent_learning_signal>', canonicalJsonStringify(signalPayload), '</recent_learning_signal>')
-  }
-  parts.push('</companion_tutoring_affect>')
-  return parts.join('\n')
+  const { styleHint, signalLines } = buildTutoringAffectLines(learningInput, nowOrStyle, maybeNow)
+  if (!styleHint && signalLines.length === 0) return ''
+  return ['<companion_tutoring_affect>', ...(styleHint ? [styleHint] : []), ...signalLines, '</companion_tutoring_affect>'].join('\n')
 }
 
 /**
@@ -158,47 +163,9 @@ export function renderTutoringAffectContext(
   nowOrStyle: number | CompanionTeachingStyle = Date.now(),
   maybeNow?: number,
 ): string {
-  const teachingStyle: CompanionTeachingStyle = typeof nowOrStyle === 'string' ? nowOrStyle : 'balanced'
-  const rawNow = typeof nowOrStyle === 'number' ? nowOrStyle : (maybeNow ?? Date.now())
-  const safeNow = Number.isFinite(rawNow) ? rawNow : Date.now()
-  const styleHint = TEACHING_STYLE_HINTS[teachingStyle]
-  const trail: readonly CompanionLearningSignal[] = learningInput === undefined
-    ? []
-    : (isLearningTrailArray(learningInput) ? learningInput : [learningInput])
-  const latest = trail.at(-1)
+  const { styleHint, signalLines } = buildTutoringAffectLines(learningInput, nowOrStyle, maybeNow)
   const headerLines = styleHint ? [...BASE_TUTORING_AFFECT_LINES, styleHint] : [...BASE_TUTORING_AFFECT_LINES]
-  if (latest === undefined) {
-    return [
-      '<companion_tutoring_affect>',
-      ...headerLines,
-      '</companion_tutoring_affect>',
-    ].join('\n')
-  }
-  const ageMinutes = bucketTutoringMinutes(Math.max(0, Math.floor((safeNow - latest.at) / 60_000)))
-  const trailSummary = trail.length > 1
-    ? trail.map(item => ({
-      kind: item.kind,
-      topic: clip(item.topic, 24),
-      ageMinutes: bucketTutoringMinutes(Math.max(0, Math.floor((safeNow - item.at) / 60_000))),
-    }))
-    : undefined
-  const signalPayload = {
-    kind: latest.kind,
-    topic: clip(latest.topic, 32),
-    ...(latest.title === undefined ? {} : { title: clip(latest.title, 48) }),
-    ...(latest.detail === undefined ? {} : { detail: clip(latest.detail, 160) }),
-    ageMinutes,
-    ...(trailSummary === undefined ? {} : { trail: trailSummary }),
-    adaptationHint: learningAdaptationHint(latest, trail),
-  }
-  return [
-    '<companion_tutoring_affect>',
-    ...headerLines,
-    '<recent_learning_signal>',
-    canonicalJsonStringify(signalPayload),
-    '</recent_learning_signal>',
-    '</companion_tutoring_affect>',
-  ].join('\n')
+  return ['<companion_tutoring_affect>', ...headerLines, ...signalLines, '</companion_tutoring_affect>'].join('\n')
 }
 
 /** `renderExpressionContext` 可选挂载的零冗余灵魂联动上下文输入。 */
@@ -334,79 +301,39 @@ function buildStyleCues(params: {
     bodyCue,
     relationship,
   } = params
-  if (isDefaultStyle && mood.isNeutral && bodyCue === undefined && relationship === undefined) {
-    return undefined
-  }
+  if (isDefaultStyle && mood.isNeutral && bodyCue === undefined && relationship === undefined) return undefined
   const cues: string[] = []
-  if (playfulness >= 75) {
-    cues.push('高调皮度：闲聊时自然带一点打趣、吐槽或轻量自嘲，切回正事时立刻利落收敛')
-  } else if (playfulness >= 58) {
-    cues.push('偏俏皮：日常交流可带轻松幽默感，不抢正事节奏')
-  } else if (playfulness <= 25 && !(isDefaultStyle && playfulness === 15)) {
-    cues.push('低调皮度：保持沉稳克制，少玩笑与插科打诨')
-  } else if (playfulness < 45) {
-    cues.push('偏稳重：语气温和平实，少用夸张吐槽')
-  }
+  if (playfulness >= 75) cues.push('高调皮度：闲聊时自然带一点打趣、吐槽或轻量自嘲，切回正事时立刻利落收敛')
+  else if (playfulness >= 58) cues.push('偏俏皮：日常交流可带轻松幽默感，不抢正事节奏')
+  else if (playfulness <= 25 && !(isDefaultStyle && playfulness === 15)) cues.push('低调皮度：保持沉稳克制，少玩笑与插科打诨')
+  else if (playfulness < 45) cues.push('偏稳重：语气温和平实，少用夸张吐槽')
 
-  if (proactivity >= 75) {
-    cues.push('高主动度：答完当前问题后可顺手补 1 个具体下一步或轻量提醒；无事不硬找话题')
-  } else if (proactivity >= 58) {
-    cues.push('偏主动：适时接住话茬或轻声提醒待办，保持分寸不刷屏')
-  } else if (proactivity <= 25) {
-    cues.push('低主动度：克制延展，只答当前所问，不主动追问或延伸闲聊')
-  } else if (proactivity < 45) {
-    cues.push('偏克制：按需简洁回应，减少多余建议')
-  }
+  if (proactivity >= 75) cues.push('高主动度：答完当前问题后可顺手补 1 个具体下一步或轻量提醒；无事不硬找话题')
+  else if (proactivity >= 58) cues.push('偏主动：适时接住话茬或轻声提醒待办，保持分寸不刷屏')
+  else if (proactivity <= 25) cues.push('低主动度：克制延展，只答当前所问，不主动追问或延伸闲聊')
+  else if (proactivity < 45) cues.push('偏克制：按需简洁回应，减少多余建议')
 
   if (!isDefaultStyle && styleLength !== undefined) {
-    if (styleLength === 'long') {
-      cues.push('篇幅偏详尽：把背景、依据与步骤讲透，仍用大白话不堆废话')
-    } else if (styleLength === 'short') {
-      cues.push('短句优先：日常简短直给，复杂问题先给结论再按追问展开')
-    } else {
-      cues.push('篇幅适中：结论先行，按需补充关键依据')
-    }
+    cues.push(styleLength === 'long'
+      ? '篇幅偏详尽：把背景、依据与步骤讲透，仍用大白话不堆废话'
+      : styleLength === 'short'
+        ? '短句优先：日常简短直给，复杂问题先给结论再按追问展开'
+        : '篇幅适中：结论先行，按需补充关键依据')
   }
-
   if (!isDefaultStyle && cute !== undefined) {
-    if (cute >= 2) {
-      cues.push('高亲切可爱感：语气更轻快软和，技术与事实表达仍保持直白准确')
-    } else if (cute === 0) {
-      cues.push('零卖萌：去掉软萌语气词，保持干净利落口吻')
-    } else {
-      cues.push('微亲切感：保持自然随和，不过度卖萌')
-    }
+    cues.push(cute >= 2 ? '高亲切可爱感：语气更轻快软和，技术与事实表达仍保持直白准确'
+      : cute === 0 ? '零卖萌：去掉软萌语气词，保持干净利落口吻' : '微亲切感：保持自然随和，不过度卖萌')
   }
-
   if (action !== undefined && action > 0) {
-    cues.push(
-      action >= 2
-        ? '明显动作神态：闲聊可带轻量神态小动作，代码与排障时自动收敛'
-        : '轻动作神态：偶尔点缀极简神态，不干扰主干信息',
-    )
+    cues.push(action >= 2 ? '明显动作神态：闲聊可带轻量神态小动作，代码与排障时自动收敛' : '轻动作神态：偶尔点缀极简神态，不干扰主干信息')
   }
-
-  if (customStyle.length > 0 && customStyle !== DEFAULT_PERSONA_STYLE_CUSTOM) {
-    cues.push(`偏好口吻：${clip(customStyle, 160)}`)
-  }
-
-  if (userAddressSummary !== undefined) {
-    cues.push(`用户自定称呼池（按当前场景自然低频穿插，不必每句都叫，专注排障时可省略）：${userAddressSummary}`)
-  }
-
+  if (customStyle.length > 0 && customStyle !== DEFAULT_PERSONA_STYLE_CUSTOM) cues.push(`偏好口吻：${clip(customStyle, 160)}`)
+  if (userAddressSummary !== undefined) cues.push(`用户自定称呼池（按当前场景自然低频穿插，不必每句都叫，专注排障时可省略）：${userAddressSummary}`)
   if (!mood.isNeutral) {
-    const tierPart = mood.level.split('|').slice(1).join('/')
-    cues.push(`此刻心境（${mood.label}，${tierPart}）：自然流露该情绪底色，不编造原因或耽误正事`)
+    cues.push(`此刻心境（${mood.label}，${mood.level.split('|').slice(1).join('/')}）：自然流露该情绪底色，不编造原因或耽误正事`)
   }
-
-  if (bodyCue !== undefined) {
-    cues.push(`体感参考：${bodyCue.cue}`)
-  }
-
-  if (relationship !== undefined) {
-    cues.push(`关系尺度（${relationship.stageLabel}）：${relationship.toneHint}`)
-  }
-
+  if (bodyCue !== undefined) cues.push(`体感参考：${bodyCue.cue}`)
+  if (relationship !== undefined) cues.push(`关系尺度（${relationship.stageLabel}）：${relationship.toneHint}`)
   cues.push('表达底线：用大白话直说真话，有依据给结论，不吹捧谄媚、不无条件附和错误前提')
   return cues
 }
@@ -417,12 +344,7 @@ function buildStyleCues(params: {
  * @returns 收敛后的分钟阶梯值。
  */
 export function bucketDesktopPulseMinutes(rawMinutes: number): number {
-  const minutes = Math.max(0, Math.trunc(rawMinutes))
-  if (minutes >= 90) return 90
-  if (minutes >= 60) return 60
-  if (minutes >= 30) return 30
-  if (minutes >= 15) return 15
-  return 0
+  return bucketMinutesStep(rawMinutes, [90, 60, 30, 15])
 }
 
 /**
@@ -477,24 +399,15 @@ export function renderExpressionContext(
       toneHint: clip(options.relationship.toneHint.trim(), 160),
     }
     : undefined
-  const rawDigest = !silent && options?.memoryDigest !== undefined
-    ? canonicalizeStringSet(
-      options.memoryDigest
-        .map(item => item.trim())
-        .filter(item => item.length > 0 && safeRoleText([item]))
-        .slice(0, 2)
-        .map(item => clip(item, 160)),
-    )
-    : []
-  const subjectiveInsights = !silent && options?.subjectiveInsights !== undefined
-    ? canonicalizeStringSet(
-      options.subjectiveInsights
-        .map(item => item.trim())
-        .filter(item => item.length > 0 && safeRoleText([item]))
-        .slice(0, 3)
-        .map(item => clip(item, 160)),
-    )
-    : []
+  const sanitizeRoleStrings = (items: readonly string[] | undefined, maxCount: number): readonly string[] => (
+    !silent && items !== undefined
+      ? canonicalizeStringSet(
+        items.map(s => s.trim()).filter(s => s.length > 0 && safeRoleText([s])).slice(0, maxCount).map(s => clip(s, 160)),
+      )
+      : []
+  )
+  const rawDigest = sanitizeRoleStrings(options?.memoryDigest, 2)
+  const subjectiveInsights = sanitizeRoleStrings(options?.subjectiveInsights, 3)
   const styleCues = buildStyleCues({
     playfulness,
     proactivity,
@@ -524,45 +437,25 @@ export function renderExpressionContext(
     return ''
   }
   const payload = {
-    silent,
-    playfulness,
-    proactivity,
-    ...(styleCues === undefined ? {} : { styleCues }),
-    ...(silent
-      ? { constraint: '全局静默免打扰已开启：禁止主动搭话、桌面提醒或外放打扰；仅在用户明确发起对话时简明回应。' }
-      : {}),
-    ...(stabilizedAmbient !== undefined
-      ? {
-        now: {
-          simulated: true,
-          owner: 'companion-self',
-          activity: stabilizedAmbient.activity,
-          location: stabilizedAmbient.location,
-          start: stabilizedAmbient.start,
-          end: stabilizedAmbient.end,
-          resting: stabilizedAmbient.resting,
-          ...(compactStaticProse
-            ? {}
-            : { boundary: '仅搭子自身虚拟小屋模拟日常，非用户行程或双方共同经历；一切以用户当下原话与体验为准。' }),
-        },
-        ...(duePromises.length > 0 ? { duePromises } : {}),
-      }
-      : {}),
-    ...(recentPetMoment !== undefined
-      ? {
-        recentPetMoment: {
-          kind: recentPetMoment.kind,
-          summary: clip(recentPetMoment.summary, 160),
-          ...(compactStaticProse
-            ? {}
-            : { triggerNote: '这是最近 10 分钟内在桌面刚发生的真实轻互动余韵；回应时可自然顺着这份小情绪接话，但不影响正常执行任务。' }),
-        },
-      }
-      : {}),
-    ...(desktopPulse !== undefined ? { desktopPulse } : {}),
-    ...(relationship !== undefined ? { relationship } : {}),
-    ...(rawDigest.length > 0 ? { memoryDigest: rawDigest } : {}),
-    ...(subjectiveInsights.length > 0 ? { subjectiveInsights } : {}),
+    silent, playfulness, proactivity,
+    ...pickDefined({
+      styleCues,
+      constraint: silent ? '全局静默免打扰已开启：禁止主动搭话、桌面提醒或外放打扰；仅在用户明确发起对话时简明回应。' : undefined,
+      now: stabilizedAmbient === undefined ? undefined : {
+        simulated: true, owner: 'companion-self', activity: stabilizedAmbient.activity,
+        location: stabilizedAmbient.location, start: stabilizedAmbient.start, end: stabilizedAmbient.end,
+        resting: stabilizedAmbient.resting,
+        ...pickDefined({ boundary: compactStaticProse ? undefined : '仅搭子自身虚拟小屋模拟日常，非用户行程或双方共同经历；一切以用户当下原话与体验为准。' }),
+      },
+      duePromises: stabilizedAmbient !== undefined && duePromises.length > 0 ? duePromises : undefined,
+      recentPetMoment: recentPetMoment === undefined ? undefined : {
+        kind: recentPetMoment.kind, summary: clip(recentPetMoment.summary, 160),
+        ...pickDefined({ triggerNote: compactStaticProse ? undefined : '这是最近 10 分钟内在桌面刚发生的真实轻互动余韵；回应时可自然顺着这份小情绪接话，但不影响正常执行任务。' }),
+      },
+      desktopPulse, relationship,
+      memoryDigest: rawDigest.length > 0 ? rawDigest : undefined,
+      subjectiveInsights: subjectiveInsights.length > 0 ? subjectiveInsights : undefined,
+    }),
   }
   return `<companion_expression>\n${canonicalJsonStringify(payload)}\n</companion_expression>`
 }
@@ -858,9 +751,7 @@ export function projectLifeForModel(
   } : undefined
   const read = {
     ...(explicit ? { date: target, period: period ?? 'daily' } : {}), offset,
-    ...(limit === undefined ? {} : { limit }),
-    ...(query.itemOffset === undefined ? {} : { itemOffset: query.itemOffset }),
-    ...(query.itemLimit === undefined ? {} : { itemLimit: query.itemLimit }),
+    ...pickDefined({ limit, itemOffset: query.itemOffset, itemLimit: query.itemLimit }),
   }
   return { simulated: true as const, nature: 'role-self-report' as const, truth: 'simulation_not_user_fact_or_real_experience' as const, day: today,
     range, query: read,
@@ -870,11 +761,14 @@ export function projectLifeForModel(
     },
     diary: page(diary, offset, limit ?? (explicit ? 20 : 5)), reviews: page(reviews, offset, limit ?? (explicit ? 20 : 5)),
     promises: page(promises, offset, limit ?? (explicit ? 20 : 10)), schedule, today: targetPlan, tomorrow: tomorrowPlan,
-    ...(explicit ? { dayplans: page(safePlans, offset, limit ?? 20) } : {}),
-    ...(recentPlans === undefined || recentPlanViews === undefined ? {} : {
-      recentPlans, recentPlansReadMore: { dates: recentPlanViews.map(plan => plan.date), via: 'life-date-query' as const },
+    ...pickDefined({
+      dayplans: explicit ? page(safePlans, offset, limit ?? 20) : undefined,
+      recentPlans,
+      recentPlansReadMore: recentPlans === undefined || recentPlanViews === undefined
+        ? undefined
+        : { dates: recentPlanViews.map(plan => plan.date), via: 'life-date-query' as const },
+      coverage,
     }),
-    ...(coverage === undefined ? {} : { coverage }),
     omitted: { count: omittedCount, reason: 'credential_or_id_pattern' as const, ...omitted },
   }
 }
@@ -985,11 +879,11 @@ export function renderTaskContexts(views: readonly TaskContextView[], maxBytes =
     const key = JSON.stringify(view.body)
     let index = bodyKeys.get(key)
     if (index === undefined) { index = bodies.length; bodies.push(view.body); bodyKeys.set(key, index) }
-    return { request: view.request, capturedAt: view.capturedAt, bodyRef: index, ...(view.life === undefined ? {} : { life: view.life }) }
+    return { request: view.request, capturedAt: view.capturedAt, bodyRef: index, ...pickDefined({ life: view.life }) }
   })
   const encode = (value: object): string => JSON.stringify(value)
   const byteLen = (json: string): number => Buffer.byteLength(json, 'utf8')
-  const readMore = '使用 avenlo_companion_life 的 date、period、offset、limit 查询；作息时段复用 offset、limit，单日日程用 date、itemOffset、itemLimit 续读。近期计划按 recentPlansReadMore.dates 逐日读取；身体说明可用 avenlo_companion_body 的 get 读取。'
+  const readMore = '使用 avenlo_companion_life(action="get") 搭配 date、period、offset、limit 查询；作息时段复用 offset、limit，单日日程用 date、itemOffset、itemLimit 续读。近期计划按 recentPlansReadMore.dates 逐日读取；身体说明用 avenlo_companion_body(action="get") 读取。'
   const fullJson = encode({ truncated: false, bodies, tasks, readMore })
   if (byteLen(fullJson) <= maxBytes) return fullJson
 

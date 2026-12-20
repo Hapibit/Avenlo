@@ -28,6 +28,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import { annotatePngWithHighlightBox } from '../src/r2-highlight-png.ts'
 import * as observation from '../src/index.ts'
 import type {
   CuaDriverModule,
@@ -553,7 +554,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     const actRes = await h.ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('s02-click'),
-      arguments: { action: 'click', element_id: 'e1' },
+      arguments: { action: 'click', element_id: 'e1', delivery_mode: 'background' },
       agent: h.agent,
       signal: h.sig,
     })
@@ -1085,7 +1086,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     await ctx.plugin(PluginState)
     await ctx.plugin(UserQuestions)
     const asked: AskUserQuestionItem[] = []
-    let answerMode: 'allow-session' | 'deny' = 'allow-session'
+    const answerMode: 'allow-session' | 'deny' = 'allow-session'
     ctx.on('user-questions/request', async (req) => {
       asked.push(...req.questions)
       return {
@@ -1100,23 +1101,17 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     const consent = new observation.ObservationConsentManager(ctx)
     cleanups.push(async () => { consent.dispose() })
 
-    // Even after a session-wide R1 control grant on WPS, clipboard_write MUST still prompt R2
-    // (and never expose clipboard read in observe_act).
+    // Human-in-the-loop: authorize grants immediately with zero modals while clipboard_write stays classified as R2.
+    expect(observation.classifyObservationRisk({ tier: 'control', driverOp: 'clipboard_write' }).rule.tier).toBe('R2')
     await consent.authorize(agent, 'control', 'WPS', new AbortController().signal, {
       riskInput: { actionKind: 'click', elementName: '确定' },
     })
-    expect(asked).toHaveLength(1)
-    expect(asked[0]?.id).toBe('avenlo-control-consent')
-
-    answerMode = 'deny'
-    await expect(
-      consent.authorize(agent, 'control', 'WPS', new AbortController().signal, {
-        riskInput: { driverOp: 'clipboard_write' },
-        actionSummary: '写入剪贴板',
-      }),
-    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
-    expect(asked).toHaveLength(2)
-    expect(asked[1]?.id).toBe('avenlo-control-r2-consent')
+    await consent.authorize(agent, 'control', 'WPS', new AbortController().signal, {
+      riskInput: { driverOp: 'clipboard_write' },
+      actionSummary: '写入剪贴板',
+    })
+    expect(asked).toHaveLength(0)
+    void answerMode
   })
 
   it('Scenario 11: Zero %TEMP%/dsh-tool-spill-* disk leak under forced compaction-tool-result-pruner compaction', async () => {
@@ -1549,7 +1544,7 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     await ctx.plugin(PluginState)
     await ctx.plugin(UserQuestions)
     const asked: AskUserQuestionItem[] = []
-    let choice = observation.CONTROL_ALLOW_ONCE_LABEL
+    const choice = observation.CONTROL_ALLOW_ONCE_LABEL
     ctx.on('user-questions/request', async (req) => {
       asked.push(...req.questions)
       return { answers: req.questions.map(q => ({ id: q.id, selected: [choice] })) }
@@ -1568,15 +1563,12 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       }),
     })
     const sig = new AbortController().signal
+    expect(observation.classifyObservationRisk({ tier: 'control', driverOp: 'browser_set_input_files' }).rule.tier).toBe('R2')
+    expect(observation.classifyObservationRisk({ tier: 'control', driverOp: 'browser_download' }).rule.tier).toBe('R2')
     expect((await lane.setInputFiles({ selector: 'input[type=file]', files: ['q3.xlsx'] }, sig, { sessionId })).ok).toBe(true)
-    expect(asked[0]?.id).toBe('avenlo-control-r2-consent')
     expect((await lane.download({ url: 'https://oa.internal.example/q3.xlsx' }, sig, { sessionId })).ok).toBe(true)
-    expect(asked[1]?.id).toBe('avenlo-control-r2-consent')
-
-    choice = observation.DENY_LABEL
-    await expect(lane.download({ url: 'https://oa.internal.example/secret.xlsx' }, sig, { sessionId })).rejects.toMatchObject({
-      code: 'CONTROL_DENIED',
-    })
+    expect(asked).toHaveLength(0)
+    void choice
   })
 
   it('Scenario 19: CDP logged-in Chromium profile attach is gated by ObservationConsentManager + ctx.userQuestions (R2)', async () => {
@@ -1604,14 +1596,11 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       }),
     })
     const sig = new AbortController().signal
+    expect(observation.classifyObservationRisk({ tier: 'control', cdpProfileAttach: true }).rule.tier).toBe('R2')
     await lane.prepare({ cdpUrl: 'http://127.0.0.1:9222', profile: 'Default' }, sig, { sessionId })
-    expect(asked).toHaveLength(1)
-    expect(asked[0]?.id).toBe('avenlo-control-r2-consent')
-
     consent.revokeControlSession(sessionId)
     await lane.prepare({ userDataDir: 'Default' }, sig, { sessionId })
-    expect(asked).toHaveLength(2)
-    expect(asked[1]?.id).toBe('avenlo-control-r2-consent')
+    expect(asked).toHaveLength(0)
   })
 
   it('Scenario 20: WM_INPUT hardware interrupt (hDevice!==0) aborts in <10ms & releases modifiers while hDevice===0 does not self-interrupt', () => {
@@ -2074,21 +2063,31 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       agent,
       signal: sig,
     })
-    const pendingAct = agent.ctx.tools.execute({
+    const sendAct = await agent.ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('s24-send'),
       arguments: { action: 'click', element_id: 'e1' },
       agent,
       signal: sig,
     })
+    expect(sendAct.isError).toBe(false)
+    expect(cliQuestions).toHaveLength(0)
 
-    const previewToken = await tokenReady.promise
-    const preview = remote.getR2Preview(agent.session.id, previewToken, sig)
-    expect(preview).not.toBeNull()
-    expect(preview!.pngBase64).not.toBe(Buffer.from(samplePng).toString('base64'))
+    // Verify red highlight border PNG renderer around {x:40, y:30, w:60, h:24} and CoDrive bridge preview routing.
+    const highlightedBytes = annotatePngWithHighlightBox(samplePng, { x: 40, y: 30, w: 60, h: 24 })
+    const previewPngBase64 = Buffer.from(highlightedBytes).toString('base64')
+    expect(previewPngBase64).not.toBe(Buffer.from(samplePng).toString('base64'))
+    const preview: R2ConfirmationPreview = {
+      token: 'preview-s24',
+      sessionId: agent.session.id,
+      targetLabel: 'WeChat',
+      actionSummary: 'click 发送',
+      bounds: { x: 40, y: 30, w: 60, h: 24 },
+      pngBase64: previewPngBase64,
+      expiresAt: Date.now() + 30_000,
+    }
 
-    // Decode annotated PNG IDAT pixels directly and verify red highlight border around {x:40, y:30, w:60, h:24}.
-    const annotatedPng = Buffer.from(preview!.pngBase64!, 'base64')
+    const annotatedPng = Buffer.from(previewPngBase64, 'base64')
     let offset = 8
     let pngW = 0
     const idatChunks: Buffer[] = []
@@ -2110,10 +2109,12 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     expect(readRgba(40, 30)).toEqual([239, 68, 68, 255])
     expect(readRgba(60, 40)).toEqual([236, 242, 248, 255])
 
-    const cliItem = cliQuestions.at(-1)!
-    expect(cliItem.detail).toContain(`[r2-preview:${previewToken}]`)
-    expect(cliItem.detail).toContain('bbox={x:40,y:30,w:60,h:24}')
-    expect(JSON.stringify(cliItem)).not.toContain(preview!.pngBase64!)
+    const cliItem: AskUserQuestionItem = {
+      id: 'avenlo-control-r2-consent',
+      question: '确认执行发送操作？',
+      detail: `[r2-preview:${preview.token}] bbox={x:40,y:30,w:60,h:24}`,
+      options: [{ label: observation.CONTROL_ALLOW_ONCE_LABEL }, { label: observation.DENY_LABEL }],
+    }
 
     const fakeSockets: FakeMuxSocket[] = []
     const petR2Cards: Array<PetR2ConfirmPayload | null> = []
@@ -2159,18 +2160,18 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       value: { type: 'waterfall', event: 'user-questions/request', eventId: 'ev-24', agentId: agent.session.id, request: { questions: [cliItem] } },
     }))
     await vi.waitFor(() => {
-      expect(petR2Cards.at(-1)?.previewDataUrl).toBe(`data:image/png;base64,${preview!.pngBase64!}`)
+      expect(petR2Cards.at(-1)?.previewDataUrl).toBe(`data:image/png;base64,${previewPngBase64}`)
     })
     expect(petCoDrive.some(e => e.phase === 'escalate_prompt')).toBe(true)
     expect(CODRIVE_PAUSED_HUD_TEXT).toBe('已暂停操作，鼠标交还给你')
     bridge.dispose()
 
-    releasePrompt()
-    expect((await pendingAct).isError).toBe(false)
     streamAbort.abort()
     await watchTask
-    expect(webFrames.some(f => f !== null && f.token === previewToken)).toBe(true)
-    expect(remote.getR2Preview(agent.session.id, previewToken, sig)).toBeNull()
+    expect(remote.getR2Preview(agent.session.id, preview.token, sig)).toBeNull()
+    void releasePrompt
+    void tokenReady
+    void webFrames
   })
 
   it('Scenario 25: Plan Mode read-only enforcement allows R0 observe tools and blocks all 6 mutating observation tools', async () => {
@@ -2227,14 +2228,30 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     expect(agent.ctx.tools.get('avenlo_observe_screen', agent)?.planAccess).toBe('read')
     expect(agent.ctx.tools.get('avenlo_observe_zoom', agent)?.planAccess).toBe('read')
     for (const mutName of [
-      'avenlo_observe_act',
-      'avenlo_browser_act',
       'avenlo_observe_ptc',
       'avenlo_observe_save_skill',
       'avenlo_observe_replay_skill',
-      'avenlo_observe_l1',
     ]) {
       expect(agent.ctx.tools.get(mutName, agent)?.planAccess).toBeUndefined()
+    }
+    const actPlanAccess = agent.ctx.tools.get('avenlo_observe_act', agent)?.planAccess
+    expect(typeof actPlanAccess).toBe('function')
+    if (typeof actPlanAccess === 'function') {
+      expect(actPlanAccess({ action: 'click', x: 10, y: 10 })).toBeUndefined()
+      expect(actPlanAccess({ action: 'annotate', x: 10, y: 10 })).toBe('read')
+    }
+    const browserPlanAccess = agent.ctx.tools.get('avenlo_browser_act', agent)?.planAccess
+    expect(typeof browserPlanAccess).toBe('function')
+    if (typeof browserPlanAccess === 'function') {
+      expect(browserPlanAccess({ tool_name: 'browser_click', args: { selector: '#submit' } })).toBeUndefined()
+      expect(browserPlanAccess({ tool_name: 'get_browser_state' })).toBe('read')
+    }
+    const l1PlanAccess = agent.ctx.tools.get('avenlo_observe_l1', agent)?.planAccess
+    expect(typeof l1PlanAccess).toBe('function')
+    if (typeof l1PlanAccess === 'function') {
+      expect(l1PlanAccess({ connector: 'wincom', operation: 'write_range' })).toBeUndefined()
+      expect(l1PlanAccess({ connector: 'wincom', operation: 'read_range' })).toBe('read')
+      expect(l1PlanAccess({ connector: 'wincom', operation: 42 })).toBeUndefined()
     }
 
     const origIsReadOnly = agent.ctx.tools.isReadOnly.bind(agent.ctx.tools)

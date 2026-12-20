@@ -9,6 +9,7 @@ import { existsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { clampInt, pickDefined, PNG_SIGNATURE, runWithAbortSignal } from './internal-utils.ts'
 import {
   ObservationError,
   toAbortedObservationError,
@@ -22,16 +23,17 @@ import {
   DEFAULT_PERSISTENT_IDLE_MS,
   isPlainObject,
   MAX_SCREENSHOT_PNG_BYTES,
+  reportObservationUnexpectedFallback,
   sanitizeUiText,
   scrubUiSecretValue,
 } from './ui-tree-utils.ts'
 
-const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const
 const MAX_OCR_TEXT_CODEPOINTS = 240
 const MAX_OCR_LINES = 400
 const DEFAULT_LAYER1_TIMEOUT_MS = 4_000
 const DEFAULT_LAYER2_TIMEOUT_MS = 15_000
 const GRACEFUL_SHUTDOWN_MS = 1_000
+const WINRT_HAN_SPACE_RE = /(?<=\p{Script=Han}) (?=\p{Script=Han})/gu
 
 const CLEAN_ENV_ALLOWLIST = [
   'TEMP',
@@ -88,6 +90,8 @@ export type OcrProcessSpawner = (
 
 /** Configuration and test-injection seams for {@link DualLayerOcrService}. */
 export interface DualLayerOcrServiceOptions {
+  /** Override primary OCR engine (defaults to `'windows_media_ocr'`; desktop sets `'paddle_ocr_v5_onnx'`). */
+  readonly primaryEngine?: OcrEngineKind
   /** Override host platform (defaults to `process.platform`). */
   readonly platform?: NodeJS.Platform
   /** Explicit `AVENLO_BUNDLED_OCR_DIR` override (defaults to `process.env.AVENLO_BUNDLED_OCR_DIR`). */
@@ -117,13 +121,8 @@ export interface DualLayerOcrServiceOptions {
 }
 
 function hasValidPngSignature(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < PNG_MAGIC.length || bytes.byteLength > MAX_SCREENSHOT_PNG_BYTES * 2) {
-    return false
-  }
-  for (let i = 0; i < PNG_MAGIC.length; i += 1) {
-    if (bytes[i] !== PNG_MAGIC[i]) return false
-  }
-  return true
+  if (bytes.byteLength < PNG_SIGNATURE.length || bytes.byteLength > MAX_SCREENSHOT_PNG_BYTES * 2) return false
+  return PNG_SIGNATURE.every((b, i) => bytes[i] === b)
 }
 
 function buildCleanWorkerEnv(bundledDirOverride?: string): Record<string, string> {
@@ -210,7 +209,8 @@ function normalizeOcrLines(
   if (rawLines !== undefined) {
     for (const raw of rawLines) {
       if (normalized.length >= MAX_OCR_LINES) break
-      const cleanText = sanitizeUiText(scrubUiSecretValue(raw.text), MAX_OCR_TEXT_CODEPOINTS)
+      const rawText = engine === 'windows_media_ocr' ? raw.text.replace(WINRT_HAN_SPACE_RE, '') : raw.text
+      const cleanText = sanitizeUiText(scrubUiSecretValue(rawText), MAX_OCR_TEXT_CODEPOINTS)
       if (cleanText.length === 0) continue
 
       const bx = raw.bounds?.x ?? raw.x ?? 0
@@ -240,6 +240,7 @@ function normalizeOcrLines(
   const sanitizedLines = typeof rawFullText === 'string'
     ? rawFullText
       .split(/\r?\n/u)
+      .map(s => engine === 'windows_media_ocr' ? s.replace(WINRT_HAN_SPACE_RE, '') : s)
       .map(segment => sanitizeUiText(scrubUiSecretValue(segment), 2048))
       .filter(segment => segment.length > 0)
     : []
@@ -297,7 +298,7 @@ const WINRT_PERSISTENT_SCRIPT = [
   '      $lang = New-Object Windows.Globalization.Language($tag)',
   '      $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)',
   '      if ($null -ne $eng) { break }',
-  '    } catch {}',
+  '    } catch { $null = $_ }',
   '  }',
   '}',
   'if ($null -eq $eng) {',
@@ -428,8 +429,9 @@ function attachParentExitKill(handle: ActiveWorkerHandle): () => void {
   const syncKill = (): void => {
     try {
       handle.process.kill('SIGKILL')
-    } catch {
+    } catch (error) {
       // Ignore already-exited worker.
+      reportObservationUnexpectedFallback('ocr worker parent-exit kill', error, 'process')
     }
   }
   process.once('exit', syncKill)
@@ -460,12 +462,18 @@ function parseWorkerLinesPayload(raw: unknown): readonly RawOcrBackendLine[] {
   return lines
 }
 
-function teardownWorkerHandle(handle: ActiveWorkerHandle, disposeReason: string): void {
+function teardownWorkerHandle(handle: ActiveWorkerHandle, disposeReason: string, immediateKill = false): void {
   handle.exited = true
   handle.onParentExit?.()
   for (const [id, pending] of handle.pending.entries()) {
     handle.pending.delete(id)
     pending.resolve({ ok: false, reason: disposeReason })
+  }
+  if (immediateKill) {
+    try { handle.process.kill('SIGKILL') } catch (error) {
+      reportObservationUnexpectedFallback('ocr worker teardown kill', error, 'process')
+    }
+    return
   }
   try {
     if (handle.usesIpc && handle.process.connected && typeof handle.process.send === 'function') {
@@ -474,14 +482,16 @@ function teardownWorkerHandle(handle: ActiveWorkerHandle, disposeReason: string)
       handle.process.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
       handle.process.stdin.end()
     }
-  } catch {
+  } catch (error) {
     // Ignore pipe/IPC teardown failures.
+    reportObservationUnexpectedFallback('ocr worker shutdown write', error, 'child-stream')
   }
   const killTimer = setTimeout(() => {
     try {
       handle.process.kill('SIGKILL')
-    } catch {
+    } catch (error) {
       // Ignore already-exited process.
+      reportObservationUnexpectedFallback('ocr worker teardown kill', error, 'process')
     }
   }, GRACEFUL_SHUTDOWN_MS)
   killTimer.unref()
@@ -499,7 +509,7 @@ function dispatchWorkerRequestWithTransport(params: {
   readonly writeFailedReason: string
   readonly signal: AbortSignal
   readonly onScheduleIdle: () => void
-  readonly onTeardown: (worker: ActiveWorkerHandle) => void
+  readonly onTeardown: (worker: ActiveWorkerHandle, reason?: 'timeout' | 'abort' | 'transport') => void
   readonly sendFrame: (worker: ActiveWorkerHandle) => 'ok' | 'closed' | 'failed'
 }): Promise<RawOcrBackendResult> {
   const {
@@ -522,7 +532,7 @@ function dispatchWorkerRequestWithTransport(params: {
       settled = true
       worker.pending.delete(reqId)
       signal.removeEventListener('abort', onAbort)
-      onScheduleIdle()
+      onTeardown(worker, 'timeout')
       resolve({ ok: false, reason: timeoutReason })
     }, timeoutMs)
     timer.unref()
@@ -532,7 +542,7 @@ function dispatchWorkerRequestWithTransport(params: {
       settled = true
       clearTimeout(timer)
       worker.pending.delete(reqId)
-      onScheduleIdle()
+      onTeardown(worker, 'abort')
       reject(toAbortedObservationError(signal.reason))
     }
 
@@ -563,22 +573,42 @@ function dispatchWorkerRequestWithTransport(params: {
   })
 }
 
-function dispatchNdjsonWorkerRequest(params: {
+/** Send one IPC message treating `send() === false` as normal >64KB backpressure unless `cb(err)` fails. */
+export function sendIpcRequestFrame(
+  proc: Pick<ChildProcess, 'connected' | 'send'>,
+  payload: Readonly<Record<string, unknown>>,
+  onError: () => void,
+): 'ok' | 'closed' | 'failed' {
+  if (!proc.connected || typeof proc.send !== 'function') return 'closed'
+  try {
+    proc.send(payload, (err: Error | null) => { if (err !== null) onError() })
+    return 'ok'
+  } catch { return 'failed' }
+}
+
+function dispatchWorkerRequest(params: {
   readonly worker: ActiveWorkerHandle
   readonly reqId: string
+  readonly transport: 'ndjson' | 'ipc'
   readonly requestPayload: Readonly<Record<string, unknown>>
   readonly timeoutMs: number
   readonly timeoutReason: string
   readonly pipeClosedReason: string
   readonly writeFailedReason: string
-  readonly disposeReason: string
   readonly signal: AbortSignal
   readonly onScheduleIdle: () => void
-  readonly onTeardown: (worker: ActiveWorkerHandle) => void
+  readonly onTeardown: (worker: ActiveWorkerHandle, reason?: 'timeout' | 'abort' | 'transport') => void
 }): Promise<RawOcrBackendResult> {
   return dispatchWorkerRequestWithTransport({
     ...params,
     sendFrame: (worker) => {
+      if (params.transport === 'ipc') {
+        return sendIpcRequestFrame(worker.process, params.requestPayload, () => {
+          const entry = worker.pending.get(params.reqId)
+          if (entry === undefined) return
+          worker.pending.delete(params.reqId); params.onTeardown(worker, 'transport'); entry.resolve({ ok: false, reason: params.writeFailedReason })
+        })
+      }
       const stdin = worker.process.stdin
       if (stdin === null || stdin.destroyed || !stdin.writable) return 'closed'
       try {
@@ -591,16 +621,28 @@ function dispatchNdjsonWorkerRequest(params: {
   })
 }
 
+const OCR_COOLDOWN_STEPS_MS = [5_000, 15_000, 60_000] as const
+
 class ManagedNdjsonWorker {
   protected active: ActiveWorkerHandle | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   protected seq = 0
   protected disposed = false
+  private unavailableUntilMs = 0
+  private consecutiveFailures = 0
 
   constructor(
     protected readonly idleTimeoutMs: number,
     private readonly disposeReason: string,
   ) {}
+
+  protected isInCooldown(): boolean { return Date.now() < this.unavailableUntilMs }
+  protected resetCooldown(): void { this.consecutiveFailures = 0; this.unavailableUntilMs = 0 }
+  protected markUnavailableCooldown(): void {
+    const idx = Math.min(this.consecutiveFailures, OCR_COOLDOWN_STEPS_MS.length - 1)
+    this.consecutiveFailures += 1
+    this.unavailableUntilMs = Date.now() + (OCR_COOLDOWN_STEPS_MS[idx] ?? 60_000)
+  }
 
   dispose(): void {
     if (this.disposed) return
@@ -611,10 +653,9 @@ class ManagedNdjsonWorker {
   recycleIdle(): void {
     this.clearIdleTimer()
     const current = this.active
+    if (current !== undefined && current.pending.size > 0 && !this.disposed) return
     this.active = undefined
-    if (current !== undefined && (current.pending.size === 0 || this.disposed)) {
-      teardownWorkerHandle(current, this.disposeReason)
-    }
+    if (current !== undefined) teardownWorkerHandle(current, this.disposeReason)
   }
 
   protected clearIdleTimer(): void {
@@ -640,20 +681,90 @@ class ManagedNdjsonWorker {
     this.idleTimer.unref()
   }
 
-  protected dropAndTeardown(handle: ActiveWorkerHandle): void {
-    if (this.active === handle) {
-      this.active = undefined
+  protected dropAndTeardown(handle: ActiveWorkerHandle, immediateKill = false): void {
+    if (this.active === handle) this.active = undefined
+    teardownWorkerHandle(handle, this.disposeReason, immediateKill)
+  }
+
+  protected attachWorkerChild(
+    child: ChildProcess,
+    opts: {
+      readonly usesIpc?: boolean
+      readonly readyResolved: boolean
+      readonly onMessage: (handle: ActiveWorkerHandle, parsed: unknown) => void
+      readonly onError?: () => void
+      readonly onExit: (handle: ActiveWorkerHandle) => void
+      readonly onJsonError?: (error: unknown) => void
+    },
+  ): ActiveWorkerHandle {
+    const handle: ActiveWorkerHandle & { onParentExit?: () => void } = {
+      process: child,
+      pending: new Map(),
+      exited: false,
+      readyResolved: opts.readyResolved,
+      ...(opts.usesIpc === undefined ? {} : { usesIpc: opts.usesIpc }),
     }
-    teardownWorkerHandle(handle, this.disposeReason)
+    const detachParentExit = attachParentExitKill(handle)
+    handle.onParentExit = detachParentExit
+    this.active = handle
+
+    if (opts.usesIpc === true) child.on('message', (msg) => { opts.onMessage(handle, msg) })
+    if (child.stdout !== null) {
+      createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+        const trimmed = line.trim()
+        if (trimmed.length === 0) return
+        try {
+          opts.onMessage(handle, JSON.parse(trimmed))
+        } catch (error) {
+          opts.onJsonError?.(error)
+        }
+      })
+    }
+    child.once('error', () => {
+      opts.onError?.()
+      opts.onExit(handle)
+    })
+    child.once('exit', () => {
+      detachParentExit()
+      opts.onExit(handle)
+    })
+    child.stdin?.on('error', () => undefined)
+    child.stderr?.resume()
+    return handle
+  }
+
+  protected resolveWorkerReply(handle: ActiveWorkerHandle, parsed: Readonly<Record<string, unknown>>, failFallback: string): void {
+    if (typeof parsed.id !== 'string') return
+    const pending = handle.pending.get(parsed.id)
+    if (pending === undefined) return
+    handle.pending.delete(parsed.id)
+    pending.resolve(
+      parsed.ok === true
+        ? {
+          ok: true,
+          fullText: typeof parsed.fullText === 'string' ? parsed.fullText : '',
+          lines: parseWorkerLinesPayload(parsed.lines),
+        }
+        : {
+          ok: false,
+          reason: typeof parsed.reason === 'string' ? parsed.reason : failFallback,
+        },
+    )
+  }
+
+  protected rejectPendingOnExit(handle: ActiveWorkerHandle, reason: string): void {
+    handle.exited = true
+    handle.onParentExit?.()
+    if (this.active === handle) this.active = undefined
+    for (const [id, pending] of handle.pending.entries()) {
+      handle.pending.delete(id)
+      pending.resolve({ ok: false, reason })
+    }
   }
 }
 
-const WINRT_COOLDOWN_STEPS_MS = [5_000, 15_000, 60_000] as const
-
 class PersistentWinRtOcrWorker extends ManagedNdjsonWorker {
   private readyPromise: Promise<boolean> | undefined
-  private unavailableUntilMs = 0
-  private consecutiveFailures = 0
 
   constructor(
     idleTimeoutMs: number,
@@ -663,48 +774,27 @@ class PersistentWinRtOcrWorker extends ManagedNdjsonWorker {
     super(idleTimeoutMs, 'winrt_ocr_disposed')
   }
 
-  private markUnavailableCooldown(): void {
-    const idx = Math.min(this.consecutiveFailures, WINRT_COOLDOWN_STEPS_MS.length - 1)
-    const cooldownMs = WINRT_COOLDOWN_STEPS_MS[idx] ?? 60_000
-    this.consecutiveFailures += 1
-    this.unavailableUntilMs = Date.now() + cooldownMs
-  }
-
-  private resetUnavailableCooldown(): void {
-    this.consecutiveFailures = 0
-    this.unavailableUntilMs = 0
-  }
-
   async recognize(pngBytes: Uint8Array, signal: AbortSignal): Promise<RawOcrBackendResult> {
-    if (this.disposed || Date.now() < this.unavailableUntilMs) {
-      return { ok: false, reason: 'winrt_ocr_unavailable' }
-    }
+    if (this.disposed || this.isInCooldown()) return { ok: false, reason: 'winrt_ocr_unavailable' }
     assertSignalNotAborted(signal)
 
     const ready = await this.ensureReady(signal)
     const worker = this.active
-    if (!ready || worker === undefined || worker.exited) {
-      return { ok: false, reason: 'winrt_ocr_unavailable' }
-    }
+    if (!ready || worker === undefined || worker.exited) return { ok: false, reason: 'winrt_ocr_unavailable' }
 
     const reqId = `winrt-${String(++this.seq)}`
     const pngBase64 = Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength).toString('base64')
     this.clearIdleTimer()
 
-    return dispatchNdjsonWorkerRequest({
-      worker,
-      reqId,
+    return dispatchWorkerRequest({
+      worker, reqId, transport: 'ndjson',
       requestPayload: { id: reqId, op: 'recognize', pngBase64 },
-      timeoutMs: this.timeoutMs,
-      timeoutReason: 'winrt_ocr_timeout',
-      pipeClosedReason: 'winrt_ocr_pipe_closed',
-      writeFailedReason: 'winrt_ocr_write_failed',
-      disposeReason: 'winrt_ocr_disposed',
-      signal,
-      onScheduleIdle: () => { this.scheduleIdleTimer() },
-      onTeardown: (handle) => {
-        this.readyPromise = undefined
-        this.dropAndTeardown(handle)
+      timeoutMs: this.timeoutMs, timeoutReason: 'winrt_ocr_timeout',
+      pipeClosedReason: 'winrt_ocr_pipe_closed', writeFailedReason: 'winrt_ocr_write_failed',
+      signal, onScheduleIdle: () => { this.scheduleIdleTimer() },
+      onTeardown: (handle, reason) => {
+        if (reason !== 'abort') this.markUnavailableCooldown()
+        this.readyPromise = undefined; this.dropAndTeardown(handle, reason === 'timeout' || reason === 'abort')
       },
     })
   }
@@ -715,15 +805,17 @@ class PersistentWinRtOcrWorker extends ManagedNdjsonWorker {
   }
 
   override recycleIdle(): void {
-    if (this.active !== undefined && this.active.pending.size === 0) {
-      this.readyPromise = undefined
-    }
+    if (this.active !== undefined && this.active.pending.size === 0) this.readyPromise = undefined
     super.recycleIdle()
   }
 
   private async ensureReady(signal: AbortSignal): Promise<boolean> {
     if (this.active !== undefined && !this.active.exited && this.readyPromise !== undefined) {
-      return this.waitReadyWithAbort(this.readyPromise, signal)
+      const readyPromise = this.readyPromise
+      return runWithAbortSignal(signal, () => readyPromise).catch(() => {
+        assertSignalNotAborted(signal)
+        return false
+      })
     }
 
     const encodedCommand = Buffer.from(WINRT_PERSISTENT_SCRIPT, 'utf16le').toString('base64')
@@ -732,92 +824,41 @@ class PersistentWinRtOcrWorker extends ManagedNdjsonWorker {
       child = this.spawnProc(
         'powershell.exe',
         ['-NoProfile', '-STA', '-EncodedCommand', encodedCommand],
-        {
-          env: buildCleanWorkerEnv(),
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        },
+        { env: buildCleanWorkerEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
       )
     } catch {
       this.markUnavailableCooldown()
       return false
     }
 
-    const handle: ActiveWorkerHandle = {
-      process: child,
-      pending: new Map(),
-      exited: false,
-      readyResolved: false,
-    }
-    const detachParentExit = attachParentExitKill(handle)
-    const mutableHandle: {
-      process: ChildProcess
-      pending: Map<string, PendingWorkerRequest>
-      exited: boolean
-      readyResolved: boolean
-      readyResolve?: (ready: boolean) => void
-      onParentExit?: () => void
-    } = handle
-    mutableHandle.onParentExit = detachParentExit
-    this.active = handle
-
-    const readyPromise = new Promise<boolean>((resolveReady) => {
-      handle.readyResolve = resolveReady
-    })
+    let resolveReadyFn: ((ready: boolean) => void) | undefined
+    const readyPromise = new Promise<boolean>((resolveReady) => { resolveReadyFn = resolveReady })
     this.readyPromise = readyPromise
 
-    if (child.stdout !== null) {
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-      rl.on('line', (line) => {
-        const trimmed = line.trim()
-        if (trimmed.length === 0) return
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(trimmed)
-        } catch {
+    const handle = this.attachWorkerChild(child, {
+      readyResolved: false,
+      onMessage: (h, msg) => {
+        if (!isPlainObject(msg)) return
+        if (!h.readyResolved && typeof msg.ready === 'boolean') {
+          h.readyResolved = true
+          if (!msg.ready) { this.markUnavailableCooldown() } else { this.resetCooldown() }
+          h.readyResolve?.(msg.ready)
           return
         }
-        if (!isPlainObject(parsed)) return
-        if (!handle.readyResolved && typeof parsed.ready === 'boolean') {
-          handle.readyResolved = true
-          if (!parsed.ready) {
-            this.markUnavailableCooldown()
-          } else {
-            this.resetUnavailableCooldown()
-          }
-          handle.readyResolve?.(parsed.ready)
-          return
+        if (msg.ok === true) this.resetCooldown()
+        this.resolveWorkerReply(h, msg, 'winrt_ocr_failed')
+      },
+      onError: () => { this.markUnavailableCooldown() },
+      onExit: (h) => {
+        if (this.active === h) this.readyPromise = undefined
+        if (!h.readyResolved) {
+          h.readyResolved = true
+          h.readyResolve?.(false)
         }
-        if (typeof parsed.id !== 'string') return
-        const pending = handle.pending.get(parsed.id)
-        if (pending === undefined) return
-        handle.pending.delete(parsed.id)
-        if (parsed.ok === true) {
-          this.resetUnavailableCooldown()
-          pending.resolve({
-            ok: true,
-            fullText: typeof parsed.fullText === 'string' ? parsed.fullText : '',
-            lines: parseWorkerLinesPayload(parsed.lines),
-          })
-        } else {
-          pending.resolve({
-            ok: false,
-            reason: typeof parsed.reason === 'string' ? parsed.reason : 'winrt_ocr_failed',
-          })
-        }
-      })
-    }
-
-    child.once('error', () => {
-      this.markUnavailableCooldown()
-      this.handleWorkerExit(handle)
+        this.rejectPendingOnExit(h, 'winrt_ocr_exited')
+      },
     })
-    child.once('exit', () => {
-      detachParentExit()
-      this.handleWorkerExit(handle)
-    })
-    child.stdin?.on('error', () => undefined)
-    child.stderr?.resume()
+    if (resolveReadyFn !== undefined) handle.readyResolve = resolveReadyFn
 
     const bootTimeout = setTimeout(() => {
       if (!handle.readyResolved) {
@@ -829,83 +870,13 @@ class PersistentWinRtOcrWorker extends ManagedNdjsonWorker {
       }
     }, Math.max(this.timeoutMs, 8_000))
     bootTimeout.unref()
+    void readyPromise.finally(() => { clearTimeout(bootTimeout) })
 
-    return this.waitReadyWithAbort(readyPromise, signal).finally(() => {
-      clearTimeout(bootTimeout)
+    return runWithAbortSignal(signal, () => readyPromise).catch(() => {
+      assertSignalNotAborted(signal)
+      return false
     })
   }
-
-  private waitReadyWithAbort(readyPromise: Promise<boolean>, signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) {
-      return Promise.reject(toAbortedObservationError(signal.reason))
-    }
-    return new Promise<boolean>((resolve, reject) => {
-      let settled = false
-      const onAbort = (): void => {
-        if (settled) return
-        settled = true
-        reject(toAbortedObservationError(signal.reason))
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-      readyPromise.then(
-        (ready) => {
-          if (settled) return
-          settled = true
-          signal.removeEventListener('abort', onAbort)
-          resolve(ready)
-        },
-        () => {
-          if (settled) return
-          settled = true
-          signal.removeEventListener('abort', onAbort)
-          resolve(false)
-        },
-      )
-    })
-  }
-
-  private handleWorkerExit(handle: ActiveWorkerHandle): void {
-    handle.exited = true
-    if (this.active === handle) {
-      this.active = undefined
-      this.readyPromise = undefined
-    }
-    if (!handle.readyResolved) {
-      handle.readyResolved = true
-      handle.readyResolve?.(false)
-    }
-    for (const [id, pending] of handle.pending.entries()) {
-      handle.pending.delete(id)
-      pending.resolve({ ok: false, reason: 'winrt_ocr_exited' })
-    }
-  }
-}
-
-function dispatchIpcWorkerRequest(params: {
-  readonly worker: ActiveWorkerHandle
-  readonly reqId: string
-  readonly requestPayload: Readonly<Record<string, unknown>>
-  readonly timeoutMs: number
-  readonly timeoutReason: string
-  readonly pipeClosedReason: string
-  readonly writeFailedReason: string
-  readonly signal: AbortSignal
-  readonly onScheduleIdle: () => void
-  readonly onTeardown: (worker: ActiveWorkerHandle) => void
-}): Promise<RawOcrBackendResult> {
-  return dispatchWorkerRequestWithTransport({
-    ...params,
-    sendFrame: (worker) => {
-      if (!worker.process.connected || typeof worker.process.send !== 'function') {
-        return 'closed'
-      }
-      try {
-        return worker.process.send(params.requestPayload) ? 'ok' : 'failed'
-      } catch {
-        return 'failed'
-      }
-    },
-  })
 }
 
 class PersistentPaddlePngWorker extends ManagedNdjsonWorker {
@@ -926,78 +897,43 @@ class PersistentPaddlePngWorker extends ManagedNdjsonWorker {
   }
 
   async recognize(pngBytes: Uint8Array, signal: AbortSignal): Promise<RawOcrBackendResult> {
-    if (this.disposed) {
-      return { ok: false, reason: 'ocr_worker_disposed' }
-    }
+    if (this.disposed) return { ok: false, reason: 'ocr_worker_disposed' }
+    if (this.isInCooldown()) return { ok: false, reason: 'ocr_worker_unavailable' }
     assertSignalNotAborted(signal)
 
-    const dirs = resolvePaddleOcrDirectories({
-      ...(this.options.bundledOcrDir === undefined ? {} : { bundledOcrDir: this.options.bundledOcrDir }),
-      ...(this.options.runtimeDirectory === undefined ? {} : { runtimeDirectory: this.options.runtimeDirectory }),
-      ...(this.options.modelDirectory === undefined ? {} : { modelDirectory: this.options.modelDirectory }),
-    })
-    if (dirs === undefined) {
-      return { ok: false, reason: 'ocr_runtime_missing' }
-    }
+    const dirs = resolvePaddleOcrDirectories(pickDefined({
+      bundledOcrDir: this.options.bundledOcrDir,
+      runtimeDirectory: this.options.runtimeDirectory,
+      modelDirectory: this.options.modelDirectory,
+    }))
+    if (dirs === undefined) return { ok: false, reason: 'ocr_runtime_missing' }
 
     const worker = this.ensureWorker()
-    if (worker === undefined) {
-      return { ok: false, reason: 'ocr_runtime_missing' }
-    }
+    if (worker === undefined) return { ok: false, reason: 'ocr_runtime_missing' }
 
     const reqId = `paddle-${String(++this.seq)}`
     this.clearIdleTimer()
+    const useIpcTransport = worker.usesIpc === true && typeof worker.process.send === 'function'
 
-    if (worker.usesIpc && typeof worker.process.send === 'function') {
-      return dispatchIpcWorkerRequest({
-        worker,
-        reqId,
-        requestPayload: {
-          id: reqId,
-          op: 'recognize_png',
-          bytes: pngBytes,
-          runtimeDirectory: dirs.runtimeDirectory,
-          modelDirectory: dirs.modelDirectory,
-        },
-        timeoutMs: this.options.timeoutMs,
-        timeoutReason: 'ocr_recognition_timeout',
-        pipeClosedReason: 'ocr_worker_pipe_closed',
-        writeFailedReason: 'ocr_worker_write_failed',
-        signal,
-        onScheduleIdle: () => { this.scheduleIdleTimer() },
-        onTeardown: (handle) => { this.dropAndTeardown(handle) },
-      })
-    }
-
-    const pngBase64 = Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength).toString('base64')
-    return dispatchNdjsonWorkerRequest({
-      worker,
-      reqId,
+    return dispatchWorkerRequest({
+      worker, reqId, transport: useIpcTransport ? 'ipc' : 'ndjson',
       requestPayload: {
-        id: reqId,
-        op: 'recognize_png',
-        pngBase64,
-        runtimeDirectory: dirs.runtimeDirectory,
-        modelDirectory: dirs.modelDirectory,
+        id: reqId, op: 'recognize_png',
+        ...(useIpcTransport
+          ? { bytes: pngBytes }
+          : { pngBase64: Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength).toString('base64') }),
+        runtimeDirectory: dirs.runtimeDirectory, modelDirectory: dirs.modelDirectory,
       },
-      timeoutMs: this.options.timeoutMs,
-      timeoutReason: 'ocr_recognition_timeout',
-      pipeClosedReason: 'ocr_worker_pipe_closed',
-      writeFailedReason: 'ocr_worker_write_failed',
-      disposeReason: 'ocr_worker_disposed',
-      signal,
-      onScheduleIdle: () => { this.scheduleIdleTimer() },
-      onTeardown: (handle) => { this.dropAndTeardown(handle) },
+      timeoutMs: this.options.timeoutMs, timeoutReason: 'ocr_recognition_timeout',
+      pipeClosedReason: 'ocr_worker_pipe_closed', writeFailedReason: 'ocr_worker_write_failed',
+      signal, onScheduleIdle: () => { this.scheduleIdleTimer() },
+      onTeardown: (handle, reason) => { if (reason !== 'abort') this.markUnavailableCooldown(); this.dropAndTeardown(handle, reason === 'timeout' || reason === 'abort') },
     })
   }
 
   private ensureWorker(): ActiveWorkerHandle | undefined {
-    if (this.active !== undefined && !this.active.exited) {
-      return this.active
-    }
-    if (!existsSync(this.options.workerScriptPath)) {
-      return undefined
-    }
+    if (this.active !== undefined && !this.active.exited) return this.active
+    if (!existsSync(this.options.workerScriptPath)) return undefined
     let child: ChildProcess
     try {
       child = this.options.spawnProc(
@@ -1005,108 +941,35 @@ class PersistentPaddlePngWorker extends ManagedNdjsonWorker {
         this.options.useIpc
           ? [this.options.workerScriptPath, '--persistent']
           : [this.options.workerScriptPath, '--persistent', '--ndjson'],
-        this.options.useIpc
-          ? {
-            env: buildCleanWorkerEnv(this.options.bundledOcrDir),
-            stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-            serialization: 'advanced',
-            windowsHide: true,
-          }
-          : {
-            env: buildCleanWorkerEnv(this.options.bundledOcrDir),
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          },
+        {
+          env: buildCleanWorkerEnv(this.options.bundledOcrDir),
+          stdio: this.options.useIpc ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['pipe', 'pipe', 'pipe'],
+          ...(this.options.useIpc ? { serialization: 'advanced' as const } : {}),
+          windowsHide: true,
+        },
       )
     } catch {
+      this.markUnavailableCooldown()
       return undefined
     }
 
-    const usesIpc = this.options.useIpc && typeof child.send === 'function'
-    const handle: ActiveWorkerHandle = {
-      process: child,
-      pending: new Map(),
-      exited: false,
+    return this.attachWorkerChild(child, {
+      usesIpc: this.options.useIpc && typeof child.send === 'function',
       readyResolved: true,
-      usesIpc,
-    }
-    const detachParentExit = attachParentExitKill(handle)
-    const mutableHandle: {
-      process: ChildProcess
-      pending: Map<string, PendingWorkerRequest>
-      exited: boolean
-      readyResolved: boolean
-      usesIpc?: boolean
-      onParentExit?: () => void
-    } = handle
-    mutableHandle.onParentExit = detachParentExit
-    this.active = handle
-
-    const handleReply = (parsed: unknown): void => {
-      if (!isPlainObject(parsed) || typeof parsed.id !== 'string') return
-      const pending = handle.pending.get(parsed.id)
-      if (pending === undefined) return
-      handle.pending.delete(parsed.id)
-      if (parsed.ok === true) {
-        pending.resolve({
-          ok: true,
-          fullText: typeof parsed.fullText === 'string' ? parsed.fullText : '',
-          lines: parseWorkerLinesPayload(parsed.lines),
-        })
-      } else {
-        pending.resolve({
-          ok: false,
-          reason: typeof parsed.reason === 'string' ? parsed.reason : 'ocr_recognition_failed',
-        })
-      }
-    }
-
-    if (usesIpc) {
-      child.on('message', handleReply)
-    }
-    if (child.stdout !== null) {
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-      rl.on('line', (line) => {
-        const trimmed = line.trim()
-        if (trimmed.length === 0) return
-        try {
-          handleReply(JSON.parse(trimmed))
-        } catch {
-          // Ignore non-JSON diagnostic lines.
+      onMessage: (h, msg) => {
+        if (isPlainObject(msg)) {
+          if (msg.ok === true) this.resetCooldown()
+          this.resolveWorkerReply(h, msg, 'ocr_recognition_failed')
         }
-      })
-    }
-
-    child.once('error', () => {
-      this.handleWorkerExit(handle)
+      },
+      onError: () => { this.markUnavailableCooldown() },
+      onJsonError: (error) => { reportObservationUnexpectedFallback('ocr paddle stdout JSON parse', error, 'json') },
+      onExit: (h) => { this.rejectPendingOnExit(h, 'ocr_worker_exited') },
     })
-    child.once('exit', () => {
-      detachParentExit()
-      this.handleWorkerExit(handle)
-    })
-    child.stdin?.on('error', () => undefined)
-    child.stderr?.resume()
-    return handle
-  }
-
-  private handleWorkerExit(handle: ActiveWorkerHandle): void {
-    handle.exited = true
-    handle.onParentExit?.()
-    if (this.active === handle) {
-      this.active = undefined
-    }
-    for (const [id, pending] of handle.pending.entries()) {
-      handle.pending.delete(id)
-      pending.resolve({ ok: false, reason: 'ocr_worker_exited' })
-    }
   }
 }
 
-/**
- * Dual-layer RAM-only local OCR service conforming to {@link OcrProvider}.
- * Layer 1 (`windows_media_ocr`) executes on `win32` via a warm persistent WinRT helper;
- * Layer 2 (`paddle_ocr_v5_onnx`) falls back to `local-pdf-ocr.mjs --persistent` `recognize_png`.
- */
+/** Dual-layer RAM-only OCR service: `Windows.Media.Ocr` (WinRT) and `PaddleOCR v5 ONNX`. */
 export class DualLayerOcrService implements OcrProvider {
   readonly id = 'dual-layer-local-ocr'
   private readonly platform: NodeJS.Platform
@@ -1115,22 +978,15 @@ export class DualLayerOcrService implements OcrProvider {
 
   constructor(private readonly options: DualLayerOcrServiceOptions = {}) {
     this.platform = options.platform ?? process.platform
-    const idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? DEFAULT_PERSISTENT_IDLE_MS))
-    const layer1TimeoutMs = Math.max(250, Math.trunc(options.layer1TimeoutMs ?? DEFAULT_LAYER1_TIMEOUT_MS))
-    const layer2TimeoutMs = Math.max(500, Math.trunc(options.layer2TimeoutMs ?? DEFAULT_LAYER2_TIMEOUT_MS))
-
+    const idleTimeoutMs = clampInt(options.idleTimeoutMs ?? DEFAULT_PERSISTENT_IDLE_MS, 0, Number.MAX_SAFE_INTEGER)
+    const layer1TimeoutMs = clampInt(options.layer1TimeoutMs ?? DEFAULT_LAYER1_TIMEOUT_MS, 250, Number.MAX_SAFE_INTEGER)
+    const layer2TimeoutMs = clampInt(options.layer2TimeoutMs ?? DEFAULT_LAYER2_TIMEOUT_MS, 500, Number.MAX_SAFE_INTEGER)
     if (options.layer1Recognize === undefined && this.platform === 'win32') {
-      this.winRtWorker = new PersistentWinRtOcrWorker(
-        idleTimeoutMs,
-        layer1TimeoutMs,
-        options.spawnWinRtWorker ?? defaultSpawnProcess,
-      )
+      this.winRtWorker = new PersistentWinRtOcrWorker(idleTimeoutMs, layer1TimeoutMs, options.spawnWinRtWorker ?? defaultSpawnProcess)
     }
-
     if (options.layer2Recognize === undefined) {
       this.paddleWorker = new PersistentPaddlePngWorker({
-        idleTimeoutMs,
-        timeoutMs: layer2TimeoutMs,
+        idleTimeoutMs, timeoutMs: layer2TimeoutMs,
         ...(options.bundledOcrDir === undefined ? {} : { bundledOcrDir: options.bundledOcrDir }),
         ...(options.runtimeDirectory === undefined ? {} : { runtimeDirectory: options.runtimeDirectory }),
         ...(options.modelDirectory === undefined ? {} : { modelDirectory: options.modelDirectory }),
@@ -1142,130 +998,62 @@ export class DualLayerOcrService implements OcrProvider {
     }
   }
 
-  /**
-   * Release idle OCR worker processes without permanently shutting down the service (safe for hibernation).
-   */
-  hibernate(): void {
-    this.winRtWorker?.recycleIdle()
-    this.paddleWorker?.recycleIdle()
-  }
+  /** Release idle OCR worker processes without permanently shutting down the service. */
+  hibernate(): void { this.winRtWorker?.recycleIdle(); this.paddleWorker?.recycleIdle() }
 
-  /**
-   * Recognize text lines from an in-memory PNG buffer using Layer 1 (`Windows.Media.Ocr`)
-   * with automatic fallback to Layer 2 (`PaddleOCR v5 ONNX`).
-   */
+  /** Recognize text lines from an in-memory PNG using `primaryEngine` with fallback. */
   async recognizePng(pngBytes: Uint8Array, signal: AbortSignal): Promise<DualLayerOcrResult> {
     assertSignalNotAborted(signal)
     const started = performance.now()
     const elapsed = (): number => Math.round((performance.now() - started) * 100) / 100
-
-    if (!hasValidPngSignature(pngBytes)) {
-      return {
-        ok: false,
-        elapsedMs: elapsed(),
-        fullText: '',
-        lines: [],
-        reason: 'invalid_png',
-      }
+    if (!hasValidPngSignature(pngBytes)) return { ok: false, elapsedMs: elapsed(), fullText: '', lines: [], reason: 'invalid_png' }
+    const hasWinRt = this.options.layer1Recognize !== undefined || (this.platform === 'win32' && this.winRtWorker !== undefined)
+    const runWinRt = () => hasWinRt
+      ? this.runLayer('windows_media_ocr', () => this.options.layer1Recognize?.(pngBytes, signal) ?? this.winRtWorker?.recognize(pngBytes, signal), signal, elapsed)
+      : Promise.resolve(undefined)
+    const runPaddle = () => this.runLayer('paddle_ocr_v5_onnx', () => this.options.layer2Recognize?.(pngBytes, signal) ?? this.paddleWorker?.recognize(pngBytes, signal), signal, elapsed)
+    const missing = (): DualLayerOcrResult => ({ ok: false, elapsedMs: elapsed(), fullText: '', lines: [], reason: 'ocr_runtime_missing' })
+    if (this.options.primaryEngine === 'paddle_ocr_v5_onnx') {
+      const paddleOut = await runPaddle()
+      if (paddleOut?.ok) return paddleOut
+      const winRtOut = await runWinRt()
+      return winRtOut?.ok ? winRtOut : (paddleOut ?? missing())
     }
-
-    const layer1Outcome = await this.tryLayer1(pngBytes, signal, elapsed)
-    if (layer1Outcome !== undefined) {
-      return layer1Outcome
-    }
-
-    return this.runLayer2(pngBytes, signal, elapsed)
+    const winRtOut = await runWinRt()
+    if (winRtOut?.ok) return winRtOut
+    return (await runPaddle()) ?? missing()
   }
 
-  private async tryLayer1(
-    pngBytes: Uint8Array,
+  private async runLayer(
+    engine: OcrEngineKind,
+    invoke: () => Promise<RawOcrBackendResult | undefined> | undefined,
     signal: AbortSignal,
     elapsed: () => number,
   ): Promise<DualLayerOcrResult | undefined> {
-    const fn = this.options.layer1Recognize
-    const worker = this.winRtWorker
-    if (fn === undefined && (this.platform !== 'win32' || worker === undefined)) {
-      return undefined
-    }
     try {
-      const layer1 = fn !== undefined
-        ? await fn(pngBytes, signal)
-        : await worker?.recognize(pngBytes, signal)
-      if (layer1?.ok === true) {
-        const normalized = normalizeOcrLines(layer1.lines, layer1.fullText, 'windows_media_ocr')
-        return {
-          ok: true,
-          engine: 'windows_media_ocr',
-          elapsedMs: elapsed(),
-          fullText: normalized.fullText,
-          lines: normalized.lines,
-        }
+      const outcome = await invoke()
+      if (outcome?.ok === true) {
+        const normalized = normalizeOcrLines(outcome.lines, outcome.fullText, engine)
+        return { ok: true, engine, elapsedMs: elapsed(), fullText: normalized.fullText, lines: normalized.lines }
       }
+      return engine === 'paddle_ocr_v5_onnx'
+        ? { ok: false, elapsedMs: elapsed(), fullText: '', lines: [], reason: outcome?.reason ?? 'ocr_runtime_missing' }
+        : undefined
     } catch (error: unknown) {
       if (signal.aborted || (error instanceof ObservationError && error.code === 'ABORTED')) {
         throw toAbortedObservationError(signal.aborted ? signal.reason : error)
       }
-    }
-    return undefined
-  }
-
-  private async runLayer2(
-    pngBytes: Uint8Array,
-    signal: AbortSignal,
-    elapsed: () => number,
-  ): Promise<DualLayerOcrResult> {
-    const fn = this.options.layer2Recognize
-    const worker = this.paddleWorker
-    if (fn === undefined && worker === undefined) {
-      return { ok: false, elapsedMs: elapsed(), fullText: '', lines: [], reason: 'ocr_runtime_missing' }
-    }
-    try {
-      const layer2 = fn !== undefined
-        ? await fn(pngBytes, signal)
-        : await worker?.recognize(pngBytes, signal)
-      if (layer2?.ok === true) {
-        const normalized = normalizeOcrLines(layer2.lines, layer2.fullText, 'paddle_ocr_v5_onnx')
-        return {
-          ok: true,
-          engine: 'paddle_ocr_v5_onnx',
-          elapsedMs: elapsed(),
-          fullText: normalized.fullText,
-          lines: normalized.lines,
-        }
-      }
-      return {
-        ok: false,
-        elapsedMs: elapsed(),
-        fullText: '',
-        lines: [],
-        reason: layer2?.reason ?? 'ocr_runtime_missing',
-      }
-    } catch (error: unknown) {
-      if (signal.aborted || (error instanceof ObservationError && error.code === 'ABORTED')) {
-        throw toAbortedObservationError(signal.aborted ? signal.reason : error)
-      }
-      return {
-        ok: false,
-        elapsedMs: elapsed(),
-        fullText: '',
-        lines: [],
-        reason: 'ocr_runtime_missing',
-      }
+      return engine === 'paddle_ocr_v5_onnx'
+        ? { ok: false, elapsedMs: elapsed(), fullText: '', lines: [], reason: 'ocr_runtime_missing' }
+        : undefined
     }
   }
 
   /** Dispose persistent Layer 1 and Layer 2 OCR helper subprocesses cleanly. */
-  dispose(): void {
-    this.winRtWorker?.dispose()
-    this.paddleWorker?.dispose()
-  }
+  dispose(): void { this.winRtWorker?.dispose(); this.paddleWorker?.dispose() }
 }
 
-/**
- * Convenience factory creating a {@link DualLayerOcrService} instance.
- * @param options - Optional OCR backend directory overrides, spawner, and language settings.
- * @returns Configured {@link DualLayerOcrService} implementing {@link OcrProvider}.
- */
+/** Convenience factory creating a {@link DualLayerOcrService} instance. */
 export function createDualLayerOcrService(options: DualLayerOcrServiceOptions = {}): DualLayerOcrService {
   return new DualLayerOcrService(options)
 }

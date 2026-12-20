@@ -139,12 +139,20 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
       if (active.capturedEl.hasPointerCapture(active.pointerId)) {
         active.capturedEl.releasePointerCapture(active.pointerId)
       }
-    } catch { /* 指针已释放或节点卸载时忽略。 */ }
+    } catch (error) {
+      if (!(error instanceof DOMException)) {
+        console.debug('[ui-avenlo-pet] drag releasePointerCapture fallback:', error)
+      }
+    }
     active.capturedEl = null
   }
 
   const updateDragVisualTilt = (active: ActiveDragGesture, velX: number, dtSec: number): void => {
     if (prefersReducedMotion()) return
+    if (slot.tiltAnimation !== undefined) {
+      slot.tiltAnimation.cancel()
+      slot.tiltAnimation = undefined
+    }
     const targetTiltDeg = Math.max(-16, Math.min(16, velX / 130))
     const alpha = 1 - Math.exp(-dtSec / 0.055)
     active.tiltDeg += (targetTiltDeg - active.tiltDeg) * alpha
@@ -653,7 +661,11 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
       try {
         stage.setPointerCapture(event.pointerId)
         capturedEl = stage
-      } catch { /* 合成事件或无指针捕获时退回 window 监听兜底。 */ }
+      } catch (error) {
+        if (!(error instanceof DOMException)) {
+          console.debug('[ui-avenlo-pet] drag setPointerCapture fallback to window:', error)
+        }
+      }
     }
     dragStart = {
       pointerId: event.pointerId,
@@ -750,7 +762,9 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
               mime: file.type,
               dataBase64: bytesToBase64(new Uint8Array(buffer)),
             })
-          } catch { /* skip unreadable file */ }
+          } catch (error) {
+            console.debug('[ui-avenlo-pet] skipped unreadable dropped image file:', file.name, error)
+          }
           continue
         }
         if (
@@ -763,7 +777,9 @@ export function bindSlotStageInteractions(host: WebPetSlotInteractionHost): WebP
             if (content.length > 0) {
               textChunks.push(`【${file.name || 'file'}】\n${content.slice(0, 6000)}`)
             }
-          } catch { /* skip unreadable file */ }
+          } catch (error) {
+            console.debug('[ui-avenlo-pet] skipped unreadable dropped text file:', file.name, error)
+          }
         }
       }
       if (host.isDisposed() || !slot.visible) return

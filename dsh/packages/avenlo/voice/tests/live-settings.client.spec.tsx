@@ -9,6 +9,7 @@ import { zh } from '../src/client/locales.js'
 
 let previousHome: string | undefined
 const settings = { provider: 'aliyun', baseUrl: 'https://dashscope.aliyuncs.com', voiceId: '', customVoiceId: '', voiceName: '', customVoices: [], workspaceId: '', hasKey: true }
+const omniSettings = { ...settings, transportMode: 'omni' }
 const translations: LiveVoiceSettingsProps['t'] = (key: string) => (key in zh ? zh[key as keyof typeof zh] : key)
 function unusedGlobalSource(): never {
   throw new Error('LiveVoiceSettings does not read this global runtime source')
@@ -41,13 +42,13 @@ afterEach(() => {
 
 it('shows failed Omni renames and removes a cloned voice only after confirmation', async () => {
   const voice = { id: 'unexpected', name: 'Unexpected fixture', targetModel: 'qwen3.8-omni' }
-  const saved = { ...settings, voiceId: voice.id, customVoiceId: voice.id, customVoices: [voice] }
+  const saved = { ...omniSettings, voiceId: voice.id, customVoiceId: voice.id, customVoices: [voice] }
   const writes: unknown[] = []
   const fakeFetch = vi.fn(async (_input: string, init?: RequestInit) => {
     if (init?.method !== 'PUT') return new Response(JSON.stringify(saved))
     writes.push(JSON.parse(typeof init.body === 'string' ? init.body : '{}'))
     if (writes.length === 1) return new Response(JSON.stringify({ error: 'Name write failed' }), { status: 503 })
-    return new Response(JSON.stringify(settings))
+    return new Response(JSON.stringify(omniSettings))
   })
   vi.stubGlobal('fetch', fakeFetch)
   render(<LiveVoiceSettings {...stubSettingsProps} />)
@@ -71,7 +72,7 @@ it('shows failed Omni renames and removes a cloned voice only after confirmation
   expect(writes[1]).toEqual({ customVoices: [] })
 })
 
-it('keeps workspace and key visible while folding editable endpoints until a key is configured', async () => {
+it('keeps workspace and key visible while folding the endpoint settings', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ...settings, hasKey: false }))))
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   const summary = await screen.findByText(zh['settings.provider.advanced'])
@@ -87,6 +88,40 @@ it('keeps workspace and key visible while folding editable endpoints until a key
   fireEvent.click(summary)
   fireEvent.click(summary)
   expect(url.value).toBe('https://dashscope-intl.aliyuncs.com')
+})
+
+it('distinguishes a mode change from saving a workspace and retains unconfirmed edits', async () => {
+  const current = { ...settings, workspaceId: 'ws-original', transportMode: 'asr-tts' }
+  const writes: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      const patch = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Partial<typeof current>
+      writes.push(patch)
+      if (patch.transportMode) current.transportMode = patch.transportMode
+      if (patch.workspaceId === 'ws-confirmed') current.workspaceId = patch.workspaceId
+    }
+    return new Response(JSON.stringify(current))
+  }))
+  render(<LiveVoiceSettings {...stubSettingsProps} />)
+  const input = await screen.findByLabelText<HTMLInputElement>(zh['settings.connection.workspace'])
+  const save = () => fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
+  fireEvent.change(input, { target: { value: 'ws-confirmed' } })
+  fireEvent.click(screen.getByRole('tab', { name: zh['settings.tts.omni'] }))
+  expect(await screen.findByText(zh['settings.connection.modeSaved'])).toBeTruthy()
+  expect(writes).toEqual([{ transportMode: 'omni' }])
+  expect(screen.getByText(zh['settings.connection.workspacePending'])).toBeTruthy()
+  save()
+  expect(await screen.findByText(zh['settings.connection.saved'])).toBeTruthy()
+  expect(writes[1]).toMatchObject({ workspaceId: 'ws-confirmed' })
+  fireEvent.change(input, { target: { value: 'ws-unconfirmed' } })
+  expect(screen.queryByText(zh['settings.connection.saved'])).toBeNull()
+  save()
+  expect(await screen.findByText(zh['settings.connection.workspaceMismatch'])).toBeTruthy()
+  expect(input.value).toBe('ws-unconfirmed')
+  fireEvent.change(input, { target: { value: '' } })
+  save()
+  expect(await screen.findByText(zh['settings.connection.workspaceInherited'])).toBeTruthy()
+  expect(input.value).toBe('ws-confirmed')
 })
 
 it('shows the active connection prerequisite in the settings header', async () => {
@@ -106,7 +141,7 @@ it('shows the Classic narration fallback in a saved Singapore setup without V3 v
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByText('API Key 已配置。')
   expect(Array.from(document.querySelectorAll('[data-voice-card]'), card => card.getAttribute('data-voice-card')))
-    .toEqual(['connection', 'tts', 'realtime', 'microphone-tester'])
+    .toEqual(['connection', 'tts', 'realtime'])
   const narration = within(screen.getByRole('radiogroup', { name: zh['settings.tts.voice'] }))
   const classic = narration.getByRole('radio', { name: /龙安欢（经典）/u })
   expect(classic.getAttribute('aria-checked')).toBe('true')
@@ -116,7 +151,7 @@ it('shows the Classic narration fallback in a saved Singapore setup without V3 v
 })
 
 it('uses reusable labels for cloning and narration voice design', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(settings))))
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(omniSettings))))
   const { container } = render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByText('API Key 已配置。')
   expect(screen.getAllByText('复刻声音').length).toBeGreaterThan(0)
@@ -189,13 +224,13 @@ it('edits address and key, never displays a returned key, and preserves a blank 
   expect(key.value).toBe('')
   fireEvent.change(address, { target: { value: 'https://test-work.cn-beijing.maas.aliyuncs.com' } })
   fireEvent.change(key, { target: { value: 'fake-secret' } })
-  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
   await waitFor(() => { expect(puts).toHaveLength(1) })
   expect(puts[0]).toMatchObject({ baseUrl: 'https://test-work.cn-beijing.maas.aliyuncs.com', apiKey: 'fake-secret' })
   await waitFor(() => { expect(key.value).toBe('') })
   expect(document.body.textContent).not.toContain('fake-secret')
   expect(document.body.textContent).not.toContain('SHOULD_NOT_DISPLAY')
-  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
   await waitFor(() => { expect(puts).toHaveLength(2) })
   expect(puts[1]).not.toHaveProperty('apiKey')
 })
@@ -208,7 +243,7 @@ it('clears the key and explains a partial save', async () => {
   const key = await screen.findByLabelText<HTMLInputElement>('API Key')
   await screen.findByText('API Key 已配置。')
   fireEvent.change(key, { target: { value: 'fake-secret' } })
-  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
   expect(await screen.findByText(zh['settings.tts.keyPartial'])).toBeTruthy()
   expect(key.value).toBe('')
   expect(document.body.textContent).not.toContain('fake-secret')
@@ -217,7 +252,7 @@ it('clears the key and explains a partial save', async () => {
 it('uses DSH Menu without raw select elements, saves CosyVoice TTS voice, and validates Bailian voice design rules', async () => {
   const puts: Record<string, unknown>[] = []
   const voicePosts: { url: string; body: Record<string, unknown> }[] = []
-  let currentSettings: Record<string, unknown> = { ...settings }
+  let currentSettings: Record<string, unknown> = { ...omniSettings }
 
   const fakeFetch = vi.fn(async (input: unknown, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : ''
@@ -376,7 +411,7 @@ it('shows TTS save feedback outside the collapsed drawer and renames/deletes cus
 })
 
 it('omits radio dots and card preview buttons while enforcing CJK/a11y CSS baselines', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(settings))))
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(omniSettings))))
 
   const tsxSource = await readFile(resolve(import.meta.dirname, '../src/client/LiveSettings.tsx'), 'utf8')
   expect(tsxSource).toContain("import css from './LiveSettings.module.css'")
@@ -415,7 +450,7 @@ it('omits radio dots and card preview buttons while enforcing CJK/a11y CSS basel
 
 it('serializes custom voice writes so blur rename never swallows delete, drops stale selection responses, and denoises settings layout', async () => {
   const voice = { id: 'cosyvoice-v3-flash-q1', name: '初始音色', targetModel: 'cosyvoice-v3-flash', status: 'OK' }
-  const initial = { ...settings, customVoices: [voice] }
+  const initial = { ...omniSettings, customVoices: [voice] }
   let releasePut1!: (res: Response) => void
   let releaseSelect1!: (res: Response) => void
   const putBodies: Array<Record<string, unknown>> = []
@@ -441,12 +476,12 @@ it('serializes custom voice writes so blur rename never swallows delete, drops s
   const view = render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByText('API Key 已配置。')
 
-  // Removed denoised chrome: orb preview banner, step list, page blurb; transport hint reflects default asr-tts mode.
+  // Removed denoised chrome: orb preview banner, step list, page blurb; transport hint reflects the configured direct call mode.
   expect(screen.queryByText(zh['settings.orbPreview.label'])).toBeNull()
   expect(screen.queryByText(zh['settings.connection.step1'])).toBeNull()
   expect(screen.queryByText(zh['settings.page.blurb'])).toBeNull()
-  expect(screen.getByText(zh['settings.tts.separateHint'])).toBeTruthy()
-  expect(screen.queryByText(zh['settings.tts.omniHint'])).toBeNull()
+  expect(screen.getByText(zh['settings.tts.omniHint'])).toBeTruthy()
+  expect(screen.queryByText(zh['settings.tts.separateHint'])).toBeNull()
   expect(screen.getAllByText(zh['settings.voice.reqSummary']).length).toBeGreaterThan(0)
 
   // Blur rename immediately followed by clicking delete must serialize both PUTs without swallowing delete.
@@ -514,7 +549,7 @@ it('aborts in-flight fetch and pauses designAudioRef on unmount', async () => {
   fireEvent.click(within(ttsCard).getByRole('button', { name: '生成音色' }))
   await waitFor(() => { expect(ttsCard.querySelector('audio[controls]')).not.toBeNull() })
 
-  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  fireEvent.click(screen.getByRole('button', { name: zh['settings.connection.save'] }))
   await waitFor(() => { expect(capturedSignal).toBeDefined() })
   expect(capturedSignal?.aborted).toBe(false)
   pauseSpy.mockClear()
@@ -539,7 +574,7 @@ it('guards Omni/TTS voice cloning synchronously before async audio decode and co
   vi.stubGlobal('AudioContext', SlowDecodeAudioContext)
 
   const initialWithCustom = {
-    ...settings,
+    ...omniSettings,
     customVoices: [
       { id: 'cosyvoice-v3-flash-del-1', name: '待删音色', targetModel: 'cosyvoice-v3-flash', status: 'OK' },
     ],
@@ -598,7 +633,7 @@ it('guards Omni/TTS voice cloning synchronously before async audio decode and co
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: zh['settings.voice.deleteVoice'] }))
   await waitFor(() => { expect(deleteRequested).toBe(true) })
 
-  releaseDeletePut(new Response(JSON.stringify(settings)))
+  releaseDeletePut(new Response(JSON.stringify(omniSettings)))
   await waitFor(() => { expect(within(ttsCard).queryByRole('radio', { name: /待删音色/u })).toBeNull() })
 })
 
@@ -769,15 +804,17 @@ it('serializes onSaveProvider and onRecoverVoiceId with customVoices edits and p
   })
 })
 
-it('locks writes with stable placeholder while initial GET is pending, supports reload on GET failure, and links asr-tts hint to Omni cards', async () => {
+it('locks writes with stable placeholder while initial GET is pending, supports reload on GET failure, and only displays the voice picker for direct calls', async () => {
   let resolveFirstGet!: (res: Response) => void
   let getCount = 0
   const puts: unknown[] = []
-  const currentSettings: Record<string, unknown> = { ...settings, workspaceId: 'ws-persisted' }
+  const currentSettings: Record<string, unknown> = { ...omniSettings, workspaceId: 'ws-persisted' }
 
   vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
     if (init?.method === 'PUT') {
-      puts.push(JSON.parse(typeof init.body === 'string' ? init.body : '{}'))
+      const patch = JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>
+      puts.push(patch)
+      Object.assign(currentSettings, patch)
       return new Response(JSON.stringify(currentSettings))
     }
     getCount += 1
@@ -803,15 +840,19 @@ it('locks writes with stable placeholder while initial GET is pending, supports 
   expect(document.querySelector('[data-voice-loading]')).toBeNull()
   expect(puts).toHaveLength(0)
 
-  // Switching to asr-tts renders separateHint and marks Omni voice grid as inactive.
+  // Streaming recognition reuses the narration voice and has no realtime-only fields.
   const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')!
   fireEvent.click(within(realtimeCard).getByRole('tab', { name: zh['settings.tts.separate'] }))
   await waitFor(() => {
+    expect(puts).toContainEqual({ transportMode: 'asr-tts' })
     expect(within(realtimeCard).getByText(zh['settings.tts.separateHint'])).toBeTruthy()
-    expect(within(realtimeCard).getByText(zh['settings.voice.omniOnlyBadge'])).toBeTruthy()
-    expect(within(realtimeCard).getByText(zh['settings.voice.omniInactiveInAsrTts'])).toBeTruthy()
-    expect(within(realtimeCard).getByRole('radiogroup').hasAttribute('data-inactive')).toBe(true)
+    expect(within(realtimeCard).queryByRole('radiogroup')).toBeNull()
+    expect(within(realtimeCard).queryByText(zh['settings.voice.cloneSummary'])).toBeNull()
   })
+  fireEvent.click(within(realtimeCard).getByRole('tab', { name: zh['settings.tts.omni'] }))
+  expect(within(realtimeCard).getAllByRole('radio')).toHaveLength(7)
+  expect(within(realtimeCard).getByText(zh['settings.voice.cloneSummary'])).toBeTruthy()
+  await waitFor(() => { expect(puts).toContainEqual({ transportMode: 'omni' }) })
   firstView.unmount()
 
   // 2. Initial GET failure shows localized error and Reload button which retries and hydrates.
@@ -932,7 +973,7 @@ it('supports WAI-ARIA roving tabIndex and arrow-key navigation in radiogroups wh
   const unapproved = { id: 'cosyvoice-v3-flash-unapproved', name: '未审核音色', targetModel: 'cosyvoice-v3-flash' }
   const approved = { id: 'cosyvoice-v3-flash-approved', name: '已过审音色', targetModel: 'cosyvoice-v3-flash', status: 'OK' }
   let current = {
-    ...settings,
+    ...omniSettings,
     voiceId: '',
     ttsVoiceId: '',
     customVoices: [unapproved, approved],
@@ -1175,9 +1216,14 @@ it('tests OpenAI-compatible connection with draft overrides, plays audio WAV, sh
   const connectionCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
     if (!card) throw new Error('missing connection card')
-    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    within(card).getByText(zh['settings.openai.advanced'])
     return card
   })
+  const advanced = within(connectionCard).getByText(zh['settings.openai.advanced'])
+  expect(advanced.closest('details')?.open).toBe(false)
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreview']).closest('details')).toBe(advanced.closest('details'))
+  fireEvent.click(advanced)
+  expect(advanced.closest('details')?.open).toBe(true)
 
   // Edit draft fields (without saving) and click Test & Preview -> sends draft payload and plays WAV.
   fireEvent.change(within(connectionCard).getByLabelText(zh['settings.openai.baseUrl']), {
@@ -1309,9 +1355,14 @@ it('does not kill the second preview playback when an earlier stale audio.play()
   const connectionCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
     if (!card) throw new Error('missing connection card')
-    within(card).getByRole('button', { name: zh['settings.openai.testPreview'] })
+    within(card).getByText(zh['settings.openai.advanced'])
     return card
   })
+  const advanced = within(connectionCard).getByText(zh['settings.openai.advanced'])
+  expect(advanced.closest('details')?.open).toBe(false)
+  expect(within(connectionCard).getByText(zh['settings.openai.testPreview']).closest('details')).toBe(advanced.closest('details'))
+  fireEvent.click(advanced)
+  expect(advanced.closest('details')?.open).toBe(true)
 
   // 1. Trigger preview #1 whose audio.play() remains pending.
   fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.testPreview'] }))
@@ -1373,7 +1424,7 @@ it('does not kill the second preview playback when an earlier stale audio.play()
   expect(revokedUrls).toContain('blob:rapid-preview-4')
 })
 
-it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 click, and mounts LiveMicrophoneTester', async () => {
+it('scans local loopback speech servers inside collapsed disclosure, fills Base URL / ASR / TTS models in 1 click, and omits standalone mic self-test', async () => {
   const puts: Array<Record<string, unknown>> = []
   let discoveryMode: 'found' | 'empty' | 'error' = 'found'
   const discoveryUrls: string[] = []
@@ -1390,7 +1441,7 @@ it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 
 
   vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
     const target = typeof url === 'string' ? url : ''
-    if (target.endsWith('/local-discovery')) {
+    if (target.includes('/local-discovery')) {
       discoveryUrls.push(target)
       if (discoveryMode === 'error') {
         return new Response(JSON.stringify({ error: 'failed' }), { status: 500 })
@@ -1407,6 +1458,7 @@ it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 
             ttsModels: ['speaches-ai/Kokoro-82M-v1.0-ONNX'],
             recommendedAsrModel: 'Systran/faster-whisper-large-v3',
             recommendedTtsModel: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+            capabilityTags: ['fast-local-asr', 'natural-local-tts'],
           },
           {
             baseUrl: 'http://127.0.0.1:8880/v1',
@@ -1414,6 +1466,15 @@ it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 
             asrModels: [],
             ttsModels: ['kokoro', 'tts-1'],
             recommendedTtsModel: 'kokoro',
+            capabilityTags: ['natural-local-tts'],
+          },
+          {
+            baseUrl: 'http://127.0.0.1:8080/v1',
+            label: 'SenseVoice Local ASR',
+            asrModels: ['FunAudioLLM/SenseVoiceSmall'],
+            ttsModels: [],
+            recommendedAsrModel: 'FunAudioLLM/SenseVoiceSmall',
+            capabilityTags: ['fast-local-asr'],
           },
         ],
         outcomes: [],
@@ -1431,17 +1492,19 @@ it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 
   const connectionCard = await waitFor(() => {
     const card = document.querySelector<HTMLElement>('[data-voice-card="connection"]')
     if (!card) throw new Error('missing connection card')
-    within(card).getByRole('button', { name: zh['settings.openai.scanLocal'] })
+    within(card).getByText(zh['settings.openai.scanSummary'])
     return card
   })
 
-  // LiveMicrophoneTester is mounted cleanly inside LiveVoiceSettings.
-  const micCard = document.querySelector<HTMLElement>('[data-voice-card="microphone-tester"]')
-  expect(micCard).not.toBeNull()
-  if (micCard) {
-    expect(within(micCard).getByRole('button', { name: zh['settings.micTester.start'] })).toBeTruthy()
-    expect(within(micCard).getByRole('meter', { name: zh['settings.micTester.meterLabel'] })).toBeTruthy()
-  }
+  // Redundant standalone microphone self-test card is intentionally omitted from Voice Settings.
+  expect(document.querySelector('[data-voice-card="microphone-tester"]')).toBeNull()
+
+  // Local speech discovery stays cleanly folded until expanded on demand.
+  const discoveryDetails = connectionCard.querySelector<HTMLDetailsElement>('[data-voice-local-discovery]')
+  expect(discoveryDetails).not.toBeNull()
+  expect(discoveryDetails?.open).toBe(false)
+  fireEvent.click(within(connectionCard).getByText(zh['settings.openai.scanSummary']))
+  expect(discoveryDetails?.open).toBe(true)
 
   // Click "扫描本机语音服务" -> calls document-relative route and renders clickable candidate pills.
   fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
@@ -1451,6 +1514,20 @@ it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 
       .replace('{url}', 'http://127.0.0.1:8000/v1'),
   })
   expect(discoveryUrls).toEqual(['plugins/avenlo-voice/local-discovery'])
+  expect(within(connectionCard).getAllByText(zh['settings.openai.scanCapabilityAsr']).length).toBeGreaterThanOrEqual(1)
+  expect(within(connectionCard).getAllByText(zh['settings.openai.scanCapabilityTts']).length).toBeGreaterThanOrEqual(1)
+
+  // Toggling ONNX presets appends includeOnnx=1 on subsequent scans.
+  const onnxToggle = within(connectionCard).getByLabelText<HTMLInputElement>(zh['settings.openai.scanOnnxPresets'])
+  fireEvent.click(onnxToggle)
+  expect(onnxToggle.checked).toBe(true)
+  fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
+  await waitFor(() => {
+    expect(discoveryUrls).toEqual([
+      'plugins/avenlo-voice/local-discovery',
+      'plugins/avenlo-voice/local-discovery?includeOnnx=1',
+    ])
+  })
 
   // Clicking the candidate pill fills Base URL, ASR Model, and TTS Model in 1 click.
   fireEvent.click(speachesPill)
@@ -1471,6 +1548,28 @@ it('scans local loopback speech servers, fills Base URL / ASR / TTS models in 1 
     openaiTtsModel: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
   })
 
+  // Switching to TTS-only Kokoro-FastAPI clears the stale Speaches ASR model instead of leaking it across endpoints.
+  const kokoroPill = within(connectionCard).getByRole('button', {
+    name: zh['settings.openai.scanCandidateAria']
+      .replace('{label}', 'Kokoro-FastAPI')
+      .replace('{url}', 'http://127.0.0.1:8880/v1'),
+  })
+  fireEvent.click(kokoroPill)
+  expect(baseUrlInput.value).toBe('http://127.0.0.1:8880/v1')
+  expect(asrInput.value).toBe('')
+  expect(ttsInput.value).toBe('kokoro')
+
+  // Switching to ASR-only SenseVoice clears the stale Kokoro TTS model instead of leaking it across endpoints.
+  const senseVoicePill = within(connectionCard).getByRole('button', {
+    name: zh['settings.openai.scanCandidateAria']
+      .replace('{label}', 'SenseVoice Local ASR')
+      .replace('{url}', 'http://127.0.0.1:8080/v1'),
+  })
+  fireEvent.click(senseVoicePill)
+  expect(baseUrlInput.value).toBe('http://127.0.0.1:8080/v1')
+  expect(asrInput.value).toBe('FunAudioLLM/SenseVoiceSmall')
+  expect(ttsInput.value).toBe('')
+
   // Empty scan shows helpful status hint; failed scan shows alert.
   discoveryMode = 'empty'
   fireEvent.click(within(connectionCard).getByRole('button', { name: zh['settings.openai.scanLocal'] }))
@@ -1486,7 +1585,7 @@ it('renders Omni voice and transport errors inline inside the Omni card instead 
     if (init?.method === 'PUT') {
       return new Response(JSON.stringify({ error: 'Omni voice save failed' }), { status: 500 })
     }
-    return new Response(JSON.stringify(settings))
+    return new Response(JSON.stringify(omniSettings))
   }))
 
   render(<LiveVoiceSettings {...stubSettingsProps} />)

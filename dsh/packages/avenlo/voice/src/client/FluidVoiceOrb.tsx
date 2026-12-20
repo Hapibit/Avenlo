@@ -169,14 +169,38 @@ export function isDarkVoiceTheme(): boolean {
     && window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
+const PHASE_PALETTE_KEY: Record<FluidOrbPhase, keyof OrbPaletteMap> = {
+  speaking: 'speaking',
+  connecting: 'working',
+  working: 'working',
+  muted: 'muted',
+  error: 'error',
+  listening: 'listening',
+  idle: 'listening',
+}
+
 /** 按状态与明暗主题选择声波光球配色。 */
 export function selectOrbPalette(phase: FluidOrbPhase, dark = isDarkVoiceTheme()): Palette {
   const palettes = dark ? DARK_PALETTES : LIGHT_PALETTES
-  if (phase === 'speaking') return palettes.speaking
-  if (phase === 'connecting' || phase === 'working') return palettes.working
-  if (phase === 'muted') return palettes.muted
-  if (phase === 'error') return palettes.error
-  return palettes.listening
+  return palettes[PHASE_PALETTE_KEY[phase]]
+}
+
+function fillRadialCircle(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  innerRadius: number,
+  outerRadius: number,
+  innerColor: string,
+  outerColor: string,
+): void {
+  const grad = ctx.createRadialGradient(cx, cy, innerRadius, cx, cy, outerRadius)
+  grad.addColorStop(0, innerColor)
+  grad.addColorStop(1, outerColor)
+  ctx.fillStyle = grad
+  ctx.beginPath()
+  ctx.arc(cx, cy, outerRadius, 0, Math.PI * 2)
+  ctx.fill()
 }
 
 function drawHarmonicWaveRing(
@@ -229,7 +253,8 @@ export function FluidVoiceOrb({
     let ctx: CanvasRenderingContext2D | null = null
     try {
       ctx = canvas.getContext('2d')
-    } catch {
+    } catch (error) {
+      console.debug('[avenlo-voice] orb 2d context unavailable:', error)
       ctx = null
     }
     if (!ctx) return
@@ -298,13 +323,7 @@ export function FluidVoiceOrb({
       const sphereR = size * 0.36 * (1 + smoothed * 0.08)
 
       const haloR = size * (0.48 + smoothed * 0.04)
-      const outerHalo = ctx.createRadialGradient(cx, cy, sphereR * 0.55, cx, cy, haloR)
-      outerHalo.addColorStop(0, palette.halo)
-      outerHalo.addColorStop(1, 'rgba(0, 0, 0, 0)')
-      ctx.fillStyle = outerHalo
-      ctx.beginPath()
-      ctx.arc(cx, cy, haloR, 0, Math.PI * 2)
-      ctx.fill()
+      fillRadialCircle(ctx, cx, cy, sphereR * 0.55, haloR, palette.halo, 'rgba(0, 0, 0, 0)')
 
       const rippleAmp = curPhase === 'muted' ? 0.5 : 1.5 + smoothed * 5.2
       drawHarmonicWaveRing(
@@ -347,16 +366,7 @@ export function FluidVoiceOrb({
         [palette.lobeC, Math.cos(t * 1.42 * speed + 2.8) * 0.32, Math.sin(-t * 1.08 * speed + 0.9) * 0.4, 0.72 + smoothed * 0.2],
       ]
       for (const [color, ox, oy, radScale] of lobes) {
-        const lx = cx + ox * sphereR
-        const ly = cy + oy * sphereR
-        const lr = sphereR * radScale
-        const grad = ctx.createRadialGradient(lx, ly, 0, lx, ly, lr)
-        grad.addColorStop(0, color)
-        grad.addColorStop(1, 'rgba(0, 0, 0, 0)')
-        ctx.fillStyle = grad
-        ctx.beginPath()
-        ctx.arc(lx, ly, lr, 0, Math.PI * 2)
-        ctx.fill()
+        fillRadialCircle(ctx, cx + ox * sphereR, cy + oy * sphereR, 0, sphereR * radScale, color, 'rgba(0, 0, 0, 0)')
       }
 
       const innerAmp = curPhase === 'muted' ? 0.8 : 2.4 + smoothed * (sphereR * 0.26)
@@ -364,13 +374,15 @@ export function FluidVoiceOrb({
       drawHarmonicWaveRing(ctx, cx, cy, sphereR * 0.54, innerAmp * 0.85, -t * 1.15 * speed, 4, 3, palette.wave3, 1.3, harmonicSteps)
 
       const coreGlowR = sphereR * (0.34 + smoothed * 0.22)
-      const coreGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreGlowR)
-      coreGlow.addColorStop(0, curPhase === 'muted' ? 'rgba(226, 232, 240, 0.22)' : 'rgba(240, 249, 255, 0.72)')
-      coreGlow.addColorStop(1, 'rgba(255, 255, 255, 0)')
-      ctx.fillStyle = coreGlow
-      ctx.beginPath()
-      ctx.arc(cx, cy, coreGlowR, 0, Math.PI * 2)
-      ctx.fill()
+      fillRadialCircle(
+        ctx,
+        cx,
+        cy,
+        0,
+        coreGlowR,
+        curPhase === 'muted' ? 'rgba(226, 232, 240, 0.22)' : 'rgba(240, 249, 255, 0.72)',
+        'rgba(255, 255, 255, 0)',
+      )
 
       ctx.globalCompositeOperation = 'source-over'
       const spec = ctx.createRadialGradient(
@@ -428,11 +440,12 @@ export function FluidVoiceOrb({
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange)
     }
+    const refreshTheme = (): void => {
+      darkTheme = isDarkVoiceTheme()
+      if (reducedMotion) requestReducedRedraw()
+    }
     const themeObserver = typeof MutationObserver === 'function' && typeof document !== 'undefined'
-      ? new MutationObserver(() => {
-        darkTheme = isDarkVoiceTheme()
-        if (reducedMotion) requestReducedRedraw()
-      })
+      ? new MutationObserver(refreshTheme)
       : undefined
     if (themeObserver !== undefined && typeof document !== 'undefined') {
       const observerOptions = { attributes: true, attributeFilter: ['data-ds-dark-theme', 'data-ds-theme-source'] }
@@ -442,12 +455,8 @@ export function FluidVoiceOrb({
     const colorSchemeQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-color-scheme: dark)')
       : undefined
-    const onColorSchemeChange = (): void => {
-      darkTheme = isDarkVoiceTheme()
-      if (reducedMotion) requestReducedRedraw()
-    }
     if (colorSchemeQuery !== undefined && typeof colorSchemeQuery.addEventListener === 'function') {
-      colorSchemeQuery.addEventListener('change', onColorSchemeChange)
+      colorSchemeQuery.addEventListener('change', refreshTheme)
     }
     scheduleNext()
     return () => {
@@ -457,7 +466,7 @@ export function FluidVoiceOrb({
       }
       themeObserver?.disconnect()
       if (colorSchemeQuery !== undefined && typeof colorSchemeQuery.removeEventListener === 'function') {
-        colorSchemeQuery.removeEventListener('change', onColorSchemeChange)
+        colorSchemeQuery.removeEventListener('change', refreshTheme)
       }
       if (rafId !== 0) {
         window.cancelAnimationFrame(rafId)

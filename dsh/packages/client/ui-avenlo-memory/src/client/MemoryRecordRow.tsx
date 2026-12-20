@@ -1,7 +1,7 @@
 /** A current record editor; drafts remain local until the Host commits the action. */
-import { useId, useState } from 'react'
+import { memo, useId, useState } from 'react'
 import type React from 'react'
-import type { MemoryRecord, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { MemoryId, MemoryRecord, MemoryReusableKind, MemoryScope } from '@deepseek-ai/dsh-avenlo-memory/types'
 import { needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
 import type { MemoryEntryProps } from './MemoryEntry.tsx'
 import type { MemoryEntryInjected, EntryActionResult, MemoryEditDraft } from './types.ts'
@@ -11,11 +11,13 @@ import css from './MemoryEntry.module.css'
 import management from './MemoryManagement.module.css'
 import type { MemoryPreference } from '@deepseek-ai/dsh-avenlo-memory/types'
 
-type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' | 'forget' | 'changeScope' | 'promoteToGlobal' | 'recordStudyReview'> & {
+type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' | 'correctWithIntent' | 'forget' | 'changeScope' | 'promoteToGlobal' | 'recordStudyReview'> & {
   preference?: MemoryPreference | undefined
   importanceDraft?: string | undefined
-  changeImportance?: (value: string) => void
-  clearImportance?: (submitted: string) => void
+  changeImportance?: ((value: string) => void) | undefined
+  clearImportance?: ((submitted: string) => void) | undefined
+  onChangeImportance?: ((factId: MemoryId, value: string) => void) | undefined
+  onClearImportance?: ((factId: MemoryId, submitted: string) => void) | undefined
   setPreference?: MemoryEntryInjected['setPreference']
   record: MemoryRecord
   ready: boolean
@@ -23,12 +25,25 @@ type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' |
   currentSessionId?: import('@deepseek-ai/dsh-session/types').SessionId | undefined
   actionWorkspaceId?: Extract<MemoryScope, { kind: 'workspace' }>['workspaceId']
   draft: MemoryEditDraft | undefined
-  edit: () => void
-  changeDraft: (patch: Partial<Pick<MemoryEditDraft, 'text' | 'expiry'>>) => void
-  cancelDraft: () => void
+  edit?: (() => void) | undefined
+  changeDraft?: ((patch: Partial<Pick<MemoryEditDraft, 'text' | 'expiry' | 'evolutionIntent'>>) => void) | undefined
+  cancelDraft?: (() => void) | undefined
+  onEdit?: ((record: MemoryRecord) => void) | undefined
+  onChangeDraft?: ((id: MemoryId, patch: Partial<Pick<MemoryEditDraft, 'text' | 'expiry' | 'evolutionIntent'>>) => void) | undefined
+  onCancelDraft?: ((id: MemoryId) => void) | undefined
   perform: (
     operation: (signal: AbortSignal) => Promise<EntryActionResult>, success: MemoryKey, question?: boolean,
   ) => Promise<EntryActionResult | undefined>
+}
+
+const MEMORY_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+
+const REUSABLE_KIND_KEYS: Readonly<Record<MemoryReusableKind, MemoryKey>> = {
+  preference: 'reusablePreference',
+  constraint: 'reusableConstraint',
+  procedure: 'reusableProcedure',
+  identity: 'reusableIdentity',
+  ephemeral: 'reusableEphemeral',
 }
 
 /**
@@ -39,7 +54,7 @@ type Props = Pick<MemoryEntryProps, 't'> & Pick<MemoryEntryInjected, 'correct' |
 export function formatMemoryTime(value: string): string {
   const timestamp = Date.parse(value)
   if (Number.isNaN(timestamp)) return value
-  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(timestamp)
+  return MEMORY_TIME_FORMATTER.format(timestamp)
 }
 
 function formatFriendlyCardRef(bodyRef: string): string {
@@ -50,10 +65,33 @@ function formatFriendlyCardRef(bodyRef: string): string {
 }
 
 /** Render correction, forgetting and safe scope controls across both session and owner views. */
-export function MemoryRecordRow({
-  record, ready, draft, edit, changeDraft, cancelDraft, t, correct, forget, changeScope, promoteToGlobal, recordStudyReview, perform,
-  owner = false, currentSessionId, actionWorkspaceId, preference, importanceDraft, changeImportance, clearImportance, setPreference,
+export const MemoryRecordRow = memo(function MemoryRecordRow({
+  record, ready, draft, edit, changeDraft, cancelDraft, onEdit, onChangeDraft, onCancelDraft,
+  t, correct, correctWithIntent, forget, changeScope, promoteToGlobal, recordStudyReview, perform,
+  owner = false, currentSessionId, actionWorkspaceId, preference, importanceDraft,
+  changeImportance, clearImportance, onChangeImportance, onClearImportance, setPreference,
 }: Props): React.JSX.Element {
+  const handleEdit = (): void => {
+    if (onEdit !== undefined) onEdit(record)
+    else edit?.()
+  }
+  const handleChangeDraft = (patch: Partial<Pick<MemoryEditDraft, 'text' | 'expiry' | 'evolutionIntent'>>): void => {
+    if (onChangeDraft !== undefined) onChangeDraft(record.id, patch)
+    else changeDraft?.(patch)
+  }
+  const handleCancelDraft = (): void => {
+    if (onCancelDraft !== undefined) onCancelDraft(record.id)
+    else cancelDraft?.()
+  }
+  const handleChangeImportance = (value: string): void => {
+    if (onChangeImportance !== undefined) onChangeImportance(record.factId, value)
+    else changeImportance?.(value)
+  }
+  const handleClearImportance = (submitted: string): void => {
+    if (onClearImportance !== undefined) onClearImportance(record.factId, submitted)
+    else clearImportance?.(submitted)
+  }
+  const reusableBadgeKey = record.reusableKind !== undefined ? REUSABLE_KIND_KEYS[record.reusableKind] : undefined
   const [confirmingForget, setConfirmingForget] = useState(false)
   const [confirmingPromote, setConfirmingPromote] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -89,7 +127,7 @@ export function MemoryRecordRow({
   return <li className={management.record} data-pinned={preference?.pinned ? 'true' : undefined}>
     <p className={management.recordText}>{record.text}</p>
     <div className={`${management.rowActions} ${management.recordActions}`}>
-      {draft === undefined && <Button size="sm" variant="ghost" disabled={!ready} onClick={() => { setConfirmingForget(false); setConfirmingPromote(false); edit() }}>{t('edit')}</Button>}
+      {draft === undefined && <Button size="sm" variant="ghost" disabled={!ready} onClick={() => { setConfirmingForget(false); setConfirmingPromote(false); handleEdit() }}>{t('edit')}</Button>}
       {promoteToGlobal !== undefined && record.scope.kind !== 'global' && (confirmingPromote ? <>
         <Button size="sm" variant="primary" disabled={!ready} onClick={() => {
           setConfirmingPromote(false)
@@ -117,6 +155,19 @@ export function MemoryRecordRow({
       )}
       {masteryBadgeKey !== undefined && <Tag tone={record.mastery === 'weak' ? 'warning' : record.mastery === 'mastered' ? 'success' : 'info'}>{t(masteryBadgeKey)}</Tag>}
       {record.trustTier === 'T3_UNTRUSTED' && <Tag tone="warning">{t('trustUntrustedBadge')}</Tag>}
+      {record.tier !== undefined && (
+        <span className={management.tierChip} data-tier={record.tier}>
+          {t(record.tier === 'short_term' ? 'tierShortTerm' : 'tierLongTerm')}
+        </span>
+      )}
+      {reusableBadgeKey !== undefined && (
+        <span className={management.reusableChip}>
+          {t(reusableBadgeKey)}
+        </span>
+      )}
+      {record.reuseCount !== undefined && record.reuseCount > 0 && (
+        <span>{t('reuseCountBadge', { count: record.reuseCount })}</span>
+      )}
       <span className={management.metaKind} data-category={record.category}>{t(record.category)}</span>
       <span>{t(scopeBadgeKey)}</span>
       {domainBadgeKey !== undefined && <span className={management.metaDomain} data-domain={record.domain}>{t(domainBadgeKey)}</span>}
@@ -159,16 +210,41 @@ export function MemoryRecordRow({
       ))}
     </div>}
     {draft !== undefined && <div className={`${css.editor} ${management.recordEditor}`}>
-      <label className={management.editorField}><span>{t('memoryText')}</span><textarea className={css.textareaInput} aria-label={t('memoryText')} value={draft.text} onChange={(event) => { changeDraft({ text: event.currentTarget.value }) }} disabled={!ready} /></label>
-      <label className={management.editorField}><span>{t('expiry')}</span><input className={css.textInput} aria-label={t('expiry')} placeholder={t('expiryPlaceholder')} value={draft.expiry} onChange={(event) => { changeDraft({ expiry: event.currentTarget.value }) }} disabled={!ready} /></label>
+      <label className={management.editorField}><span>{t('memoryText')}</span><textarea className={css.textareaInput} aria-label={t('memoryText')} value={draft.text} onChange={(event) => { handleChangeDraft({ text: event.currentTarget.value }) }} disabled={!ready} /></label>
+      <label className={management.editorField}><span>{t('expiry')}</span><input className={css.textInput} aria-label={t('expiry')} placeholder={t('expiryPlaceholder')} value={draft.expiry} onChange={(event) => { handleChangeDraft({ expiry: event.currentTarget.value }) }} disabled={!ready} /></label>
+      {correctWithIntent !== undefined && (
+        <div className={management.intentRow}>
+          <span className={css.filterLabel}>{t('correctionIntentLabel')}</span>
+          <div className={css.segmentedGroup} role="group" aria-label={t('correctionIntentLabel')}>
+            {(['change', 'correct'] as const).map(intent => (
+              <button
+                key={intent}
+                type="button"
+                className={css.filterChip}
+                aria-pressed={(draft.evolutionIntent ?? 'change') === intent}
+                disabled={!ready}
+                onClick={() => { handleChangeDraft({ evolutionIntent: intent }) }}
+              >
+                {t(intent === 'change' ? 'correctionIntentChange' : 'correctionIntentCorrect')}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {conflict && <p className={css.alert} role="alert">{t('editConflict')}</p>}
       <div className={management.formActions}><Button variant="primary" size="sm" disabled={!ready || conflict || draft.text.trim() === ''} onClick={() => {
-        void perform(signal => correct(record.id, draft.text, draft.expiry.trim() || undefined, signal),
-          'corrected', !owner && needsSensitiveConfirmation(draft.text)).then((result) => {
-          if (result !== undefined && !result.cancelled) cancelDraft()
+        const intent = draft.evolutionIntent ?? 'change'
+        void perform(
+          signal => (correctWithIntent !== undefined
+            ? correctWithIntent(record.id, draft.text, draft.expiry.trim() || undefined, intent, signal)
+            : correct(record.id, draft.text, draft.expiry.trim() || undefined, signal)),
+          'corrected',
+          !owner && needsSensitiveConfirmation(draft.text),
+        ).then((result) => {
+          if (result !== undefined && !result.cancelled) handleCancelDraft()
         })
       }}>{t('saveCorrection')}</Button>
-      <Button size="sm" variant="outline" disabled={!ready} onClick={cancelDraft}>{t('cancel')}</Button></div>
+      <Button size="sm" variant="outline" disabled={!ready} onClick={handleCancelDraft}>{t('cancel')}</Button></div>
     </div>}
     <div
       id={detailsPanelId}
@@ -183,6 +259,7 @@ export function MemoryRecordRow({
           {record.validFrom !== undefined && <p className={management.source}>{t('validFromLabel', { at: formatMemoryTime(record.validFrom) })}</p>}
           {record.validTo !== undefined && <p className={management.source}>{t('validToLabel', { at: formatMemoryTime(record.validTo) })}</p>}
           {record.expiresAt !== undefined && <p className={management.source}>{t('expiry')} · {record.expiresAt}</p>}
+          {record.valueScore !== undefined && <p className={management.source}>{t('valueScoreLabel', { score: Math.round(record.valueScore) })}</p>}
           {record.proceduralSkill !== undefined && (
             <div className={management.skillCard} data-avenlo-procedural-skill="">
               <p className={management.skillGoal}>{t('skillGoalLabel', { goal: record.proceduralSkill.goal })}</p>
@@ -209,10 +286,10 @@ export function MemoryRecordRow({
           )}
           {setPreference !== undefined && <div className={management.importanceRow}>
             <label>{t('importance')} <input className={`${css.textInput} ${css.numberInput}`} type="number" min={0} max={100} step={1} aria-label={t('importance')} value={importance} disabled={!ready}
-              onChange={(event) => { changeImportance?.(event.currentTarget.value) }} /></label>
+              onChange={(event) => { handleChangeImportance(event.currentTarget.value) }} /></label>
             <Button variant="outline" size="sm" disabled={!ready || !validImportance || Number(importance) === importanceScore} onClick={() => {
               void perform(signal => setPreference(record.id, { importance: Number(importance) }, preference ?? null, signal).then(() => ({})), 'preferenceSaved').then((result) => {
-                if (result !== undefined && !result.cancelled) clearImportance?.(importance)
+                if (result !== undefined && !result.cancelled) handleClearImportance(importance)
               })
             }}>{t('saveImportance')}</Button>
           </div>}
@@ -247,4 +324,4 @@ export function MemoryRecordRow({
       </div>
     </div>
   </li>
-}
+})

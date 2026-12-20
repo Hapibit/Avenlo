@@ -25,6 +25,8 @@ export interface DesktopMemoryHygieneHooks {
   readonly clearCodeCaches: (options: DesktopClearCodeCachesOptions) => Promise<void> | void
   /** Optional best-effort Host worker hibernation signal (e.g. `avenloObservation/hibernate`). */
   readonly hibernateHost?: (reason: DesktopHibernateReason) => Promise<void> | void
+  /** Optional predicate returning true while Skydive / realtime voice work requires full background speed. */
+  readonly isBackgroundWorkActive?: () => boolean
   /** Whether the window is currently visible. */
   readonly isVisible: () => boolean
   /** Whether the window is currently minimized. */
@@ -94,6 +96,11 @@ export class DesktopMemoryHygieneController {
       this.clearTimer()
       return
     }
+    if (this.safeIsBackgroundWorkActive()) {
+      this.clearTimer()
+      this.safeSetBackgroundThrottling(false)
+      return
+    }
     this.safeSetBackgroundThrottling(true)
     if (!this.hibernatedInCurrentCycle) {
       this.hibernatedInCurrentCycle = true
@@ -122,6 +129,25 @@ export class DesktopMemoryHygieneController {
   }
 
   /**
+   * Synchronize background throttling when active background work (such as Skydive) starts or ends.
+   * Disables throttling immediately while active; resumes normal hidden hygiene once inactive.
+   */
+  onBackgroundWorkStateChanged(active: boolean): void {
+    if (this.disposed || this.safeIsDestroyed()) {
+      this.clearTimer()
+      return
+    }
+    if (active) {
+      this.clearTimer()
+      this.safeSetBackgroundThrottling(false)
+      return
+    }
+    if (this.isBackgrounded()) {
+      this.onHiddenOrMinimized()
+    }
+  }
+
+  /**
    * Handle the window becoming restored or shown: cancel any pending trim timer
    * immediately and reset the per-hide-cycle trim latch for active foreground scheduling.
    */
@@ -146,7 +172,8 @@ export class DesktopMemoryHygieneController {
   private safeIsDestroyed(): boolean {
     try {
       return this.hooks.isDestroyed()
-    } catch {
+    } catch (error: unknown) {
+      this.warnUnexpectedHygieneFault('is-destroyed', error)
       return true
     }
   }
@@ -154,16 +181,34 @@ export class DesktopMemoryHygieneController {
   private isBackgrounded(): boolean {
     try {
       return !this.hooks.isVisible() || this.hooks.isMinimized()
-    } catch {
+    } catch (error: unknown) {
+      this.warnUnexpectedHygieneFault('is-backgrounded', error)
       return false
+    }
+  }
+
+  private safeIsBackgroundWorkActive(): boolean {
+    if (this.hooks.isBackgroundWorkActive === undefined) return false
+    try {
+      return this.hooks.isBackgroundWorkActive()
+    } catch (error: unknown) {
+      this.warnUnexpectedHygieneFault('is-background-work-active', error)
+      return false
+    }
+  }
+
+  private warnUnexpectedHygieneFault(scope: string, error: unknown): void {
+    if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) {
+      console.warn(`desktop memory hygiene: unexpected ${scope} fault`, error.name)
     }
   }
 
   private safeSetBackgroundThrottling(allowed: boolean): void {
     try {
       this.hooks.setBackgroundThrottling(allowed)
-    } catch {
+    } catch (error: unknown) {
       // Never allow background-throttling hints to interrupt window lifecycle events.
+      this.warnUnexpectedHygieneFault('background-throttling', error)
     }
   }
 
@@ -172,25 +217,35 @@ export class DesktopMemoryHygieneController {
     try {
       const pending = this.hooks.hibernateHost(reason)
       if (pending !== undefined) {
-        void Promise.resolve(pending).catch(() => undefined)
+        void Promise.resolve(pending).catch((error: unknown) => {
+          this.warnUnexpectedHygieneFault('hibernate-host-async', error)
+        })
       }
-    } catch {
+    } catch (error: unknown) {
       // Host hibernation is best-effort and must never surface fatal errors.
+      this.warnUnexpectedHygieneFault('hibernate-host', error)
     }
   }
 
   private runIdleTrim(): void {
     if (this.disposed || this.trimmedInCurrentCycle || this.safeIsDestroyed()) return
+    if (this.safeIsBackgroundWorkActive()) {
+      this.safeSetBackgroundThrottling(false)
+      return
+    }
     if (!this.isBackgrounded()) return
     this.trimmedInCurrentCycle = true
     this.safeHibernateHost('idle')
     try {
       const pending = this.hooks.clearCodeCaches({})
       if (pending !== undefined) {
-        void Promise.resolve(pending).catch(() => undefined)
+        void Promise.resolve(pending).catch((error: unknown) => {
+          this.warnUnexpectedHygieneFault('clear-code-caches-async', error)
+        })
       }
-    } catch {
+    } catch (error: unknown) {
       // Non-destructive code-cache trim is best-effort and must never surface fatal errors.
+      this.warnUnexpectedHygieneFault('clear-code-caches', error)
     }
   }
 }

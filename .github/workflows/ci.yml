@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'dsh/docs/assets/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DSH_TELEMETRY_DISABLED: '1'
+  # Shared GitHub-hosted runners contend on CPU across parallel Vitest forks.
+  DSH_COVERAGE_TEST_TIMEOUT_MS: '30000'
+
+jobs:
+  verify:
+    name: Verify Avenlo invariants, static gates & full tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: dsh
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reads pinned pnpm@11.28.5 from dsh/package.json packageManager.
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          version: 11.28.5
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: dsh/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify Avenlo invariants (code + outer docs)
+        run: pnpm run verify-avenlo-invariants
+
+      - name: Verify client UI i18n
+        run: pnpm run verify-client-ui-i18n
+
+      - name: Verify repository static invariants
+        run: |
+          pnpm run constraints
+          pnpm run verify-cordis-config
+          pnpm run verify-no-unknown-casts
+          pnpm run verify-client-route-resolution
+          pnpm run verify-no-top-level-await
+          pnpm run verify-client-domain-graph
+          pnpm run verify-no-bare-dispatcher
+
+      - name: Typecheck & Avenlo lint
+        run: |
+          pnpm run typecheck
+          pnpm exec tsx scripts/run-oxlint.ts packages/avenlo packages/client/ui-avenlo-* packages/attachment/attachment-local apps/desktop scripts
+
+      - name: Run control-avenlo quick doctor
+        shell: bash
+        run: |
+          tmp_home="$(mktemp -d)"
+          trap 'rm -rf "$tmp_home"' EXIT
+          DSH_HOME="$tmp_home" pnpm run control-avenlo -- doctor --quick
+
+      - name: Run full Avenlo, Desktop & Gate test suites
+        shell: bash
+        run: |
+          tmp_home="$(mktemp -d)"
+          trap 'rm -rf "$tmp_home"' EXIT
+          mapfile -t test_files < <(
+            find \
+              packages/avenlo \
+              packages/client/ui-avenlo-* \
+              packages/attachment/attachment-local/tests \
+              apps/desktop/tests \
+              -type f \( -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.test.ts' \) \
+              ! -name 'loader-composition.spec.ts' \
+              | sort
+          )
+          DSH_HOME="$tmp_home" pnpm exec vitest run \
+            scripts/verify-avenlo-invariants.spec.ts \
+            scripts/control-avenlo.spec.ts \
+            scripts/run-gates.spec.ts \
+            scripts/install-lefthook.spec.ts \
+            scripts/eval-avenlo-harness.spec.ts \
+            scripts/eval-memory-sota.spec.ts \
+            scripts/eval-compaction-probes.spec.ts \
+            "${test_files[@]}"

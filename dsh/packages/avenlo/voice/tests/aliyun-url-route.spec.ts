@@ -7,6 +7,7 @@ import type { mutateStoredProviderConfig, resolveAliyunConfigFor, StoredProvider
 const spies = vi.hoisted(() => ({
   write: vi.fn<typeof writeProviderConfig>(),
   key: vi.fn(),
+  openaiKey: vi.fn(),
   read: vi.fn<() => Promise<StoredProviderConfig | undefined>>(),
   query: vi.fn(),
 }))
@@ -22,6 +23,7 @@ vi.mock('../src/settings.js', async importOriginal => ({
     return next
   },
   storeAliyunKey: spies.key,
+  storeOpenAiCompatibleKey: spies.openaiKey,
   resolveAliyunConfigFor: vi.fn<typeof resolveAliyunConfigFor>(async (_ctx, _env, candidate) => ({ baseUrl: candidate?.baseUrl ?? 'https://dashscope.aliyuncs.com', apiKey: 'old-fake-key', model: 'omni' })),
 }))
 vi.mock('../src/aliyun/voices.js', async importOriginal => ({ ...await importOriginal<typeof import('../src/aliyun/voices.js')>(), queryAliyunTtsVoice: spies.query }))
@@ -95,6 +97,16 @@ it('persists an official workspace URL and key only in credential service', asyn
     expect(spies.query).not.toHaveBeenCalled(); expect(spies.key).not.toHaveBeenCalled(); expect(spies.write).not.toHaveBeenCalled()
     const bad = await invoke({ baseUrl: 'https://evil.test' })
     expect(bad.writeHead.mock.calls[0]?.[0]).toBe(400)
+    spies.key.mockResolvedValueOnce(true)
+    spies.openaiKey.mockRejectedValueOnce(new Error('openai store failed'))
+    const partialOpenAiThrow = await invoke({ apiKey: 'aliyun-ok-key', openaiApiKey: 'oai-fail-key' })
+    expect(partialOpenAiThrow.writeHead.mock.calls[0]?.[0]).toBe(503)
+    expect(JSON.parse(partialOpenAiThrow.bodyText())).toMatchObject({ keyUpdated: true, keyUpdateUnknown: true, settingsSaved: false })
+    spies.key.mockResolvedValueOnce(true)
+    spies.openaiKey.mockResolvedValueOnce(false)
+    const partialOpenAiFalse = await invoke({ apiKey: 'aliyun-ok-key', openaiApiKey: 'oai-fail-key' })
+    expect(partialOpenAiFalse.writeHead.mock.calls[0]?.[0]).toBe(503)
+    expect(JSON.parse(partialOpenAiFalse.bodyText())).toMatchObject({ keyUpdated: true, settingsSaved: false })
   } finally {
     await ctx.fiber.dispose()
     if (old === undefined) delete process.env.DSH_HOME

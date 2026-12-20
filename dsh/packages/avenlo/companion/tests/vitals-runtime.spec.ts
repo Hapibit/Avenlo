@@ -43,7 +43,18 @@ async function fixture() {
     await agent.whenIdle()
     expect(agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
   }
-  const current = (agent = a) => ctx.get('avenloCompanionUi')!.current(agent, new AbortController().signal).current
+  const peerSignal = new AbortController().signal
+  const ownerInvocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'current', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'vitals-runtime-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal: peerSignal, dispose: async () => {} },
+    signal: peerSignal,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  const ownerUi = ctx.extend({ invocation: ownerInvocation }).avenloCompanionUi
+  const current = (agent = a) => ownerUi.current(agent, new AbortController().signal).current
   const files = async () => Promise.all(['persona.json', 'mood.json', 'vitals.json'].map(name => readFile(join(root, 'avenlo', 'companion', name), 'utf8')))
   return { root, ctx, provider, adapter, a, b, call, send, current, files }
 }

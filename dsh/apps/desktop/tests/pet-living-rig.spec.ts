@@ -141,49 +141,52 @@ async function mountActivatedRichPet() {
 }
 
 describe('pet-living-rig 2.5D damped micro-expression engine', () => {
-  it('interpolates 60fps cursor gaze smoothly and enforces strict rotateY <= 6deg and rotateX in [-4deg, 4deg]', () => {
+  it('interpolates 60fps cursor gaze smoothly while keeping .pet-rig upright without perspective/rotate distortion', () => {
     vi.useFakeTimers()
     let now = 1000
     const rigEl = document.createElement('div')
     document.body.append(rigEl)
-    const rig = createPetLivingRig(rigEl, { now: () => now })
+    const rig = createPetLivingRig(rigEl, { now: () => now, breathingHz: 0 })
     cleanups.push(() => { rig.dispose() })
 
     rig.setState({ sleeping: false, sulking: false, dragging: false, hidden: false, panicHidden: false })
-    // Feed extreme out-of-bounds cursor inputs to prove strict angle clamping
+    // Feed extreme out-of-bounds cursor inputs to prove smooth parallax clamping & zero rotation
     rig.setCursorTarget(4.5, -3.2)
 
-    let prevYaw = 0
+    let prevX = 0
     for (let step = 0; step < 30; step += 1) {
       now += 16.67
       vi.advanceTimersToNextFrame()
       const snap = rig.snapshot()
       expect(snap.paused).toBe(false)
-      expect(Math.abs(snap.rotateYDeg)).toBeLessThanOrEqual(MAX_RIG_ROTATE_Y_DEG)
-      expect(snap.rotateXDeg).toBeGreaterThanOrEqual(-MAX_RIG_ROTATE_X_DEG)
-      expect(snap.rotateXDeg).toBeLessThanOrEqual(MAX_RIG_ROTATE_X_DEG)
-      expect(snap.rotateYDeg).toBeGreaterThanOrEqual(prevYaw)
-      prevYaw = snap.rotateYDeg
+      expect(snap.rotateYDeg).toBe(0)
+      expect(snap.rotateXDeg).toBe(0)
+      expect(snap.translateXPx).toBeGreaterThanOrEqual(prevX)
+      prevX = snap.translateXPx
     }
 
     const settled = rig.snapshot()
-    expect(settled.rotateYDeg).toBeCloseTo(6, 1)
-    expect(settled.rotateXDeg).toBeCloseTo(4, 1)
-    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).toContain('perspective(680px)')
-    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).toContain('rotateY(')
-    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).toContain('rotateX(')
+    expect(settled.rotateYDeg).toBe(0)
+    expect(settled.rotateXDeg).toBe(0)
+    expect(settled.translateXPx).toBeGreaterThan(2)
+    expect(rig.poseFrame?.().headAngleX).toBeCloseTo(MAX_RIG_ROTATE_Y_DEG * 5, 0)
+    expect(rig.poseFrame?.().headAngleY).toBeCloseTo(MAX_RIG_ROTATE_X_DEG * 5, 0)
+    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).toContain('translate3d(')
+    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).toContain('scale(')
+    expect(rigEl.style.getPropertyValue('--pet-rig-transform')).not.toMatch(/perspective|rotate[XYZ]?/i)
 
-    // Opposite extreme clamps to -6deg yaw and -4deg pitch
+    // Opposite extreme clamps Live2D head yaw/pitch while keeping DOM upright
     rig.setCursorTarget(-8, 9)
     for (let step = 0; step < 36; step += 1) {
       now += 16.67
       vi.advanceTimersToNextFrame()
     }
     const opposite = rig.snapshot()
-    expect(opposite.rotateYDeg).toBeGreaterThanOrEqual(-MAX_RIG_ROTATE_Y_DEG)
-    expect(opposite.rotateYDeg).toBeCloseTo(-6, 1)
-    expect(opposite.rotateXDeg).toBeGreaterThanOrEqual(-MAX_RIG_ROTATE_X_DEG)
-    expect(opposite.rotateXDeg).toBeCloseTo(-4, 1)
+    expect(opposite.rotateYDeg).toBe(0)
+    expect(opposite.rotateXDeg).toBe(0)
+    expect(opposite.translateXPx).toBeLessThan(-2)
+    expect(rig.poseFrame?.().headAngleX).toBeCloseTo(-MAX_RIG_ROTATE_Y_DEG * 5, 0)
+    expect(rig.poseFrame?.().headAngleY).toBeCloseTo(-MAX_RIG_ROTATE_X_DEG * 5, 0)
   })
 
   it('drives real RMS speech micro-pulse and converges to exact zero in <50ms with zero residual jitter', () => {
@@ -432,8 +435,9 @@ describe('pet-living-rig 2.5D damped micro-expression engine', () => {
     const inputCallsBeforeMove = vi.mocked(api.input).mock.calls.length
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 520, clientY: 180, buttons: 0 }))
     vi.advanceTimersToNextFrame()
-    // Transparent-area mousemove drives .pet-rig 2.5D gaze without touching .pet-shape flip or click-through
-    expect(rigEl?.style.getPropertyValue('--pet-rig-transform')).toContain('perspective(680px)')
+    // Transparent-area mousemove drives upright .pet-rig parallax without touching .pet-shape flip or click-through
+    expect(rigEl?.style.getPropertyValue('--pet-rig-transform')).toContain('translate3d(')
+    expect(rigEl?.style.getPropertyValue('--pet-rig-transform')).not.toMatch(/perspective|rotate[XYZ]?/i)
     expect(shapeEl?.style.transform).toBe('scaleX(-1)')
     expect(vi.mocked(api.input).mock.calls.length).toBe(inputCallsBeforeMove)
 
@@ -660,7 +664,8 @@ describe('pet-living-rig 2.5D damped micro-expression engine', () => {
       rig.setListening(true)
       vi.advanceTimersToNextFrame()
       expect(rigEl.dataset.rigListening).toBe('true')
-      expect(rig.snapshot().rotateXDeg).toBeLessThan(0)
+      expect(rig.poseFrame?.().posture).toBe('listening')
+      expect(rig.snapshot().rotateXDeg).toBe(0)
       rig.setListening(false)
       expect(rigEl.dataset.rigListening).toBeUndefined()
       rig.dispose()
@@ -676,7 +681,7 @@ describe('pet-living-rig 2.5D damped micro-expression engine', () => {
     }
   })
 
-  it('supports pulsePresence perk-up and subtle bounded autonomous idle glance drift', () => {
+  it('supports pulsePresence perk-up while keeping idle posture strictly upright with gentle breathing', () => {
     vi.useFakeTimers()
     try {
       let now = 2000
@@ -686,17 +691,17 @@ describe('pet-living-rig 2.5D damped micro-expression engine', () => {
       cleanups.push(() => { rig.dispose() })
 
       rig.setState({ sleeping: false, sulking: false, dragging: false, hidden: false, panicHidden: false })
-      // Autonomous idle glance drift produces subtle non-zero gaze while staying strictly clamped
-      let sawIdleYaw = false
+      // Idle posture keeps 0deg rotation (no persistent static tilt) while breathing softly
+      let sawBreathing = false
       for (let i = 0; i < 60; i += 1) {
         now += 80
         vi.advanceTimersToNextFrame()
         const snap = rig.snapshot()
-        expect(Math.abs(snap.rotateYDeg)).toBeLessThanOrEqual(MAX_RIG_ROTATE_Y_DEG)
-        expect(Math.abs(snap.rotateXDeg)).toBeLessThanOrEqual(MAX_RIG_ROTATE_X_DEG)
-        if (Math.abs(snap.rotateYDeg) > 0.05) sawIdleYaw = true
+        expect(snap.rotateYDeg).toBe(0)
+        expect(snap.rotateXDeg).toBe(0)
+        if (Math.abs(snap.breathingOffsetPx) > 0.3) sawBreathing = true
       }
-      expect(sawIdleYaw).toBe(true)
+      expect(sawBreathing).toBe(true)
 
       // pulsePresence produces an upward perk-up that decays smoothly back down
       rig.pulsePresence(1)
@@ -740,7 +745,7 @@ describe('pet-living-rig 2.5D damped micro-expression engine', () => {
     }
   })
 
-  it('weaves brain headAngleZ tilt into .pet-rig transform and renders slingshot line + treat fly-in within opacity <= 0.4', () => {
+  it('keeps thinking .pet-rig transform upright without rotateZ and renders slingshot line + treat fly-in within opacity <= 0.4', () => {
     vi.useFakeTimers()
     try {
       let now = 3000
@@ -756,8 +761,8 @@ describe('pet-living-rig 2.5D damped micro-expression engine', () => {
         vi.advanceTimersToNextFrame()
       }
       const rigTransform = rigEl.style.getPropertyValue('--pet-rig-transform')
-      expect(rigTransform).toContain('rotateZ(')
-      expect(rig.poseFrame?.().headAngleZ).toBeLessThan(-1)
+      expect(rigTransform).not.toContain('rotateZ(')
+      expect(rig.poseFrame?.().headAngleZ).toBe(0)
 
       const container = document.createElement('div')
       const anchor = document.createElement('div')
@@ -1251,5 +1256,108 @@ describe('pet-living-rig 2.5D damped micro-expression engine', () => {
     expect(resumeWork).toHaveBeenCalledWith(shape)
     currentShape = undefined
     vi.useRealTimers()
+  })
+
+  it('calls syncLivingRigState only on motion state transitions and skips redundant resetToZero DOM writes while paused', () => {
+    vi.useFakeTimers()
+    try {
+      let now = 2000
+      const rigEl = document.createElement('div')
+      document.body.append(rigEl)
+      const setPropSpy = vi.spyOn(rigEl.style, 'setProperty')
+      const removeAttrSpy = vi.spyOn(rigEl, 'removeAttribute')
+      const rig = createPetLivingRig(rigEl, { now: () => now, breathingHz: 0.25 })
+      cleanups.push(() => { rig.dispose() })
+
+      // Initial mount already zeroed: repeated paused calls must do 0 DOM style/attribute writes
+      setPropSpy.mockClear()
+      removeAttrSpy.mockClear()
+      rig.setState({ dragging: true })
+      rig.setSpeechLevel(0, false)
+      rig.setListening(false)
+      expect(setPropSpy).not.toHaveBeenCalled()
+      expect(removeAttrSpy).not.toHaveBeenCalled()
+
+      // Activate past 50ms idle frame interval then pause once -> resets once; second pause call is a DOM no-op
+      rig.setState({ dragging: false, sleeping: false })
+      now += 64
+      vi.advanceTimersToNextFrame()
+      setPropSpy.mockClear()
+      rig.setState({ dragging: true })
+      expect(setPropSpy).toHaveBeenCalledTimes(2)
+      setPropSpy.mockClear()
+      rig.setState({ dragging: true })
+      rig.setSpeechLevel(0, false)
+      expect(setPropSpy).not.toHaveBeenCalled()
+
+      // Flight runner calls syncLivingRigState once on flight start and once on rest, never per 60fps frame
+      const container = document.createElement('div')
+      const body = document.createElement('div')
+      const element = document.createElement('div')
+      const squashLayer = document.createElement('div')
+      element.append(squashLayer)
+      container.append(element, body)
+      document.body.append(container)
+      const normalScreen = { x: 100, y: 120 }
+      const shape: PetMotionShape = {
+        appearance: { generation: 1, catalog: { actions: [{ name: 'idle', role: 'idle', pool: 'idle' }] } },
+        element,
+        squashLayer,
+        disposed: false,
+        facing: 'left',
+        sleep: 'awake',
+        ambient: undefined,
+        motion: undefined,
+        motionFrame: undefined,
+        lastPressAt: 0,
+        justDraggedUntil: 0,
+        squashAnimation: undefined,
+        behavior: {
+          frequency: { idle: 40, turn: 10, move: 10, action: 40 },
+          physics: {
+            gravity: 1400, elasticity: 0.5, friction: 4, force: 1,
+            topBounce: true, petCollision: false, collisionShake: false, tiltGravity: false, shakeThrow: false,
+          },
+          switches: { clickSound: false, notifications: false, lockScreen: false, tray: false },
+          fixed: false,
+        },
+      }
+      const syncLivingRigState = vi.fn()
+      const positionAnchor = vi.fn()
+      const runner = createPetMotionRunner<PetMotionShape>({
+        view: window,
+        container,
+        body,
+        getCurrent: () => shape,
+        getDisplays: () => [],
+        getNormalScreen: () => normalScreen,
+        getNormalWindow: () => ({ width: 240, height: 135 }),
+        setNormalScreen: (x, y) => { normalScreen.x = x; normalScreen.y = y },
+        workAreas: () => [{ x: 0, y: 0, width: 1280, height: 800 }],
+        syncLivingRigState,
+        stopAmbient: () => {},
+        cancelHostCommands: () => {},
+        playLocal: () => false,
+        resumeWork: () => {},
+        isInteractiveBubbleLock: () => false,
+        setStatus: () => {},
+        onWallImpact: speed => createPetAffect({ now: () => Date.now() }).onWallImpact(speed),
+        applyAffectReaction: () => {},
+        positionAnchor,
+        moveNative: () => {},
+        syncInput: () => {},
+      })
+      cleanups.push(() => { runner.clearTimers() })
+      expect(runner.startFlight(shape, 400, -100, { x: 100, y: 120 })).toBe(true)
+      expect(syncLivingRigState).toHaveBeenCalledTimes(1)
+      for (let i = 0; i < 10; i++) vi.advanceTimersToNextFrame()
+      expect(positionAnchor.mock.calls.length).toBeGreaterThanOrEqual(5)
+      expect(syncLivingRigState).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(16_000)
+      expect(shape.motion).toBeUndefined()
+      expect(syncLivingRigState).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -15,7 +15,10 @@ import type { ExtendedObservationBackend } from './backend.ts'
 import { CDP_BROWSER_TOOL_NAMES } from './browser-lane.ts'
 import { assertLiveRootAgent, normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
-import type { ObservationController, RawActionInput, ScreenshotDetail } from './tools.ts'
+import { asFiniteNumber, asNonEmptyString, clampInt, pickDefined } from './internal-utils.ts'
+import { isReadOnlyL1Operation, peekObservationToolDeferral } from './tools-schemas.ts'
+import { assertNoUnknownObsKeys, normalizeActToolArgs, sanitizeZoomInstruction } from './tools-schemas-parse.ts'
+import type { ObservationController, RawActionInput } from './tools.ts'
 import { ObservationError, toAbortedObservationError } from './types.ts'
 import type {
   BrowserLaneProvider,
@@ -131,14 +134,6 @@ interface WorkingDirectoryServiceLike {
   ensure(agent: Agent, signal?: AbortSignal): Promise<string>
 }
 
-interface OptionalObservationToolDeferralLike {
-  registerAgentTool(
-    agent: Agent,
-    definition: ReturnType<typeof defineTool>,
-    options?: { readonly category?: string; readonly keywords?: readonly string[] },
-  ): () => void
-}
-
 /** Options configuring {@link createPtcGuiBindings}. */
 export interface PtcGuiBindingsOptions {
   /** Live root Agent owning the session. */
@@ -213,40 +208,21 @@ function getOptionalService(ctx: object, name: string): unknown {
   return Reflect.apply(getter, ctx, [name])
 }
 
-/**
- * Safely peek `ctx.get('ptcRuntime')` via structural duck-typing without importing `@deepseek-ai/dsh-ptc-runtime`.
- * @param ctx - Cordis context to inspect.
- * @returns Mounted PTC runtime if structurally valid, else `undefined`.
- */
-function peekPtcRuntime(ctx: Context): PtcGuiRuntimeLike | undefined {
-  const candidate = getOptionalService(ctx, 'ptcRuntime')
+function peekMethodContainer(ctx: Context, name: string, ...methods: readonly string[]): object | undefined {
+  const candidate = getOptionalService(ctx, name)
   if (typeof candidate !== 'object' || candidate === null) return undefined
-  const resolveFn: unknown = Reflect.get(candidate, 'resolve')
-  const runFn: unknown = Reflect.get(candidate, 'run')
-  if (typeof resolveFn !== 'function' || typeof runFn !== 'function') return undefined
-  return candidate as PtcGuiRuntimeLike
+  return methods.every(method => typeof Reflect.get(candidate, method) === 'function') ? candidate : undefined
 }
 
-function peekSandboxPolicyService(ctx: Context): SandboxPolicyServiceLike | undefined {
-  const candidate = getOptionalService(ctx, 'sandboxPolicy')
-  if (typeof candidate !== 'object' || candidate === null) return undefined
-  if (typeof Reflect.get(candidate, 'resolve') !== 'function') return undefined
-  return candidate as SandboxPolicyServiceLike
-}
-
-function peekWorkingDirectoryService(ctx: Context): WorkingDirectoryServiceLike | undefined {
-  const candidate = getOptionalService(ctx, 'workingDirectory')
-  if (typeof candidate !== 'object' || candidate === null) return undefined
-  if (typeof Reflect.get(candidate, 'ensure') !== 'function') return undefined
-  return candidate as WorkingDirectoryServiceLike
-}
-
-function peekToolDeferral(ctx: Context): OptionalObservationToolDeferralLike | undefined {
-  const candidate = getOptionalService(ctx, 'avenloToolDeferral')
-  if (typeof candidate !== 'object' || candidate === null) return undefined
-  if (typeof Reflect.get(candidate, 'registerAgentTool') !== 'function') return undefined
-  return candidate as OptionalObservationToolDeferralLike
-}
+const peekPtcRuntime = (ctx: Context): PtcGuiRuntimeLike | undefined => (
+  peekMethodContainer(ctx, 'ptcRuntime', 'resolve', 'run') as PtcGuiRuntimeLike | undefined
+)
+const peekSandboxPolicyService = (ctx: Context) => (
+  peekMethodContainer(ctx, 'sandboxPolicy', 'resolve') as SandboxPolicyServiceLike | undefined
+)
+const peekWorkingDirectoryService = (ctx: Context) => (
+  peekMethodContainer(ctx, 'workingDirectory', 'ensure') as WorkingDirectoryServiceLike | undefined
+)
 
 function truncateUtf8Bytes(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
   const originalBytes = Buffer.byteLength(text, 'utf8')
@@ -298,21 +274,11 @@ function asRecordArgs(rawArgs: unknown, methodName: string): Record<string, unkn
   return rawArgs
 }
 
-function asOptionalString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
-}
-
-function asOptionalBoolean(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined
-}
-
-function asOptionalNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
 function isExtendedBackend(backend: ObservationBackend | undefined): backend is ExtendedObservationBackend {
   return backend !== undefined && ('verifyState' in backend || 'zoomRegion' in backend || 'browserTool' in backend)
 }
+
+const asOptionalBool = (value: unknown): boolean | undefined => typeof value === 'boolean' ? value : undefined
 
 /**
  * Create the guarded `gui` PTC binding namespace (`observeWindows`, `observeScreen`, `zoom`, `act`,
@@ -325,7 +291,7 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
   const { agent, controller, consent, signal } = options
   const sessionId = agent.session.id
   const initialControlGeneration = consent.controlGeneration(sessionId)
-  const maxCalls = Math.max(1, Math.trunc(options.maxCalls ?? MAX_PTC_GUI_CALLS))
+  const maxCalls = clampInt(options.maxCalls ?? MAX_PTC_GUI_CALLS, 1, Number.MAX_SAFE_INTEGER)
   let callCount = 0
 
   const assertSyncGuards = (tier: 'observe' | 'control', methodName: string): AbortSignal => {
@@ -359,7 +325,15 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
     return combined
   }
 
-  const nextCallBudget = (methodName: string): void => {
+  const runGuarded = async (
+    resolveTier: (args: Record<string, unknown>) => { readonly tier: 'observe' | 'control'; readonly methodName: string },
+    methodLabel: string,
+    rawArgs: unknown,
+    task: (args: Record<string, unknown>, guardSignal: AbortSignal) => Promise<unknown>,
+  ): Promise<PtcGuiJsonValue> => {
+    const args = asRecordArgs(rawArgs, methodLabel)
+    const { tier, methodName } = resolveTier(args)
+    const guardSignal = assertSyncGuards(tier, methodName)
     if (callCount >= maxCalls) {
       throw new ObservationError(
         'INVALID_ACTION',
@@ -367,293 +341,221 @@ export function createPtcGuiBindings(options: PtcGuiBindingsOptions): PtcGuiBind
       )
     }
     callCount += 1
+    const result = await task(args, guardSignal)
+    assertSyncGuards(tier, methodName)
+    return toJsonSafeValue(result)
   }
 
-  const observeWindows = async (rawArgs: unknown = {}): Promise<PtcGuiJsonValue> => {
-    asRecordArgs(rawArgs, 'observeWindows')
-    const guardSignal = assertSyncGuards('observe', 'observeWindows')
-    nextCallBudget('observeWindows')
-    const snapshot = await controller.observeWindows(agent, guardSignal)
-    assertSyncGuards('observe', 'observeWindows')
-    return toJsonSafeValue(snapshot)
-  }
-
-  const observeScreen = async (rawArgs: unknown = {}): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'observeScreen')
-    const guardSignal = assertSyncGuards('observe', 'observeScreen')
-    nextCallBudget('observeScreen')
-    const target = asOptionalString(args.target)
-    const includeScreenshot = asOptionalBoolean(args.include_screenshot ?? args.includeScreenshot)
-    const includeUiTree = asOptionalBoolean(args.include_ui_tree ?? args.includeUiTree)
-    const rawDetail = asOptionalString(args.detail)
-    const detail: ScreenshotDetail | undefined = rawDetail === 'high' || rawDetail === 'standard' ? rawDetail : undefined
-    const uiQuery = asOptionalString(args.ui_query ?? args.uiQuery)
-    const annotateSom = asOptionalBoolean(args.annotate_som ?? args.annotateSom)
-    const res = await controller.observeScreenWithAttachment(
-      agent,
-      target,
-      includeScreenshot,
-      guardSignal,
-      includeUiTree,
-      detail,
-      uiQuery,
-      annotateSom,
-      { persistScreenshot: false },
+  const observeWindows = (rawArgs: unknown = {}) =>
+    runGuarded(() => ({ tier: 'observe', methodName: 'observeWindows' }), 'observeWindows', rawArgs, (_args, s) =>
+      controller.observeWindows(agent, s),
     )
-    assertSyncGuards('observe', 'observeScreen')
-    return toJsonSafeValue({
-      snapshot: res.snapshot,
-      ...(res.uiTree === undefined ? {} : { uiTree: res.uiTree }),
-      ...(res.captureGeometry === undefined ? {} : { captureGeometry: res.captureGeometry }),
-      ...(res.somAnnotated === true ? { somAnnotated: true } : {}),
-      ...(res.ocrLines === undefined ? {} : { ocrLines: res.ocrLines }),
-      ...(res.capabilityNotice === undefined ? {} : { capabilityNotice: res.capabilityNotice }),
-      ...(res.untrustedUiWarning === undefined ? {} : { untrustedUiWarning: res.untrustedUiWarning }),
-      hasScreenshot: res.screenshotRef !== undefined,
-    })
-  }
 
-  const zoom = async (rawArgs: unknown): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'zoom')
-    const guardSignal = assertSyncGuards('observe', 'zoom')
-    nextCallBudget('zoom')
-    const x1 = asOptionalNumber(args.x1)
-    const y1 = asOptionalNumber(args.y1)
-    const x2 = asOptionalNumber(args.x2)
-    const y2 = asOptionalNumber(args.y2)
-    if (x1 === undefined || y1 === undefined || x2 === undefined || y2 === undefined) {
-      throw new ObservationError('INVALID_ACTION', 'observation: gui.zoom 需要数值参数 x1, y1, x2, y2')
-    }
-    const target = asOptionalString(args.target)
-    const fromZoom = asOptionalBoolean(args.from_zoom ?? args.fromZoom)
-    const instruction = asOptionalString(args.instruction)
-
-    const zoomOut = await controller.zoomScreen(
-      agent,
-      {
-        ...(target === undefined ? {} : { target }),
-        x1,
-        y1,
-        x2,
-        y2,
-        ...(fromZoom === undefined ? {} : { fromZoom }),
-        ...(instruction === undefined ? {} : { description: instruction }),
-        persistScreenshot: false,
-      },
-      guardSignal,
-    )
-    assertSyncGuards('observe', 'zoom')
-
-    return toJsonSafeValue({
-      zoomId: zoomOut.zoomId,
-      target: zoomOut.target,
-      pid: zoomOut.pid,
-      windowId: zoomOut.windowId,
-      ...(zoomOut.captureGeometry === undefined ? {} : { captureGeometry: zoomOut.captureGeometry }),
-      ...(zoomOut.ocrLines === undefined ? {} : { ocrLines: zoomOut.ocrLines }),
-      ...(zoomOut.grounded === undefined ? {} : { grounded: zoomOut.grounded }),
-      fromZoom: true,
-      untrustedUiWarning: zoomOut.untrustedUiWarning,
-    })
-  }
-
-  const act = async (rawArgs: unknown): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'act')
-    const guardSignal = assertSyncGuards('control', 'act')
-    nextCallBudget('act')
-    const actionName = asOptionalString(args.action)
-    if (actionName === undefined) {
-      throw new ObservationError('INVALID_ACTION', 'observation: gui.act 必须提供非空 action 字段')
-    }
-    const rawInput: RawActionInput = {
-      ...(args as Omit<RawActionInput, 'action'>),
-      action: actionName,
-    }
-    const receipt = await controller.performControlAction(agent, rawInput, guardSignal)
-    assertSyncGuards('control', 'act')
-    return toJsonSafeValue(receipt)
-  }
-
-  const verifyState = async (rawArgs: unknown): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'verifyState')
-    const guardSignal = assertSyncGuards('observe', 'verifyState')
-    nextCallBudget('verifyState')
-
-    const rawTarget = asOptionalString(args.target)
-    const expectList = Array.isArray(args.expect)
-      ? args.expect.filter((item): item is Readonly<Record<string, unknown>> => isPlainObject(item))
-      : []
-    if (expectList.length === 0) {
-      throw new ObservationError('INVALID_ACTION', 'observation: gui.verifyState 必须提供非空 expect 条件数组')
-    }
-    const normalizedTarget = normalizeObservationTarget(rawTarget)
-    await consent.authorize(agent, 'observe', normalizedTarget.label, guardSignal, {
-      riskInput: { driverOp: 'observe' },
-    })
-    assertSyncGuards('observe', 'verifyState')
-
-    const backend = options.resolveBackend?.()
-    if (!isExtendedBackend(backend) || backend.verifyState === undefined) {
-      throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不支持 verifyState')
-    }
-
-    let pid = asOptionalNumber(args.pid)
-    let windowId = asOptionalString(args.windowId ?? args.window_id)
-    if (pid === undefined || windowId === undefined) {
-      const windows = await backend.listWindows(guardSignal)
-      assertSyncGuards('observe', 'verifyState')
-      const matched = rawTarget !== undefined
-        ? filterTargetWindows(windows, rawTarget)[0]
-        : (windows.find(w => w.isForeground === true) ?? windows[0])
-      if (matched === undefined || matched.windowId === undefined) {
-        return toJsonSafeValue({ ok: false, status: 2, stable: false, reason: 'target_window_not_found' })
+  const observeScreen = (rawArgs: unknown = {}) =>
+    runGuarded(() => ({ tier: 'observe', methodName: 'observeScreen' }), 'observeScreen', rawArgs, async (args, s) => {
+      const rawDetail = asNonEmptyString(args.detail)
+      const res = await controller.observeScreenWithAttachment(
+        agent,
+        asNonEmptyString(args.target),
+        asOptionalBool(args.include_screenshot ?? args.includeScreenshot),
+        s,
+        asOptionalBool(args.include_ui_tree ?? args.includeUiTree),
+        rawDetail === 'high' || rawDetail === 'standard' ? rawDetail : undefined,
+        asNonEmptyString(args.ui_query ?? args.uiQuery),
+        asOptionalBool(args.annotate_som ?? args.annotateSom),
+        { persistScreenshot: false },
+      )
+      return {
+        snapshot: res.snapshot,
+        ...pickDefined({
+          uiTree: res.uiTree,
+          captureGeometry: res.captureGeometry,
+          somAnnotated: res.somAnnotated === true ? true : undefined,
+          ocrLines: res.ocrLines,
+          capabilityNotice: res.capabilityNotice,
+          untrustedUiWarning: res.untrustedUiWarning,
+        }),
+        hasScreenshot: res.screenshotRef !== undefined,
       }
-      pid = matched.id
-      windowId = matched.windowId
-    }
-
-    const timeoutMs = asOptionalNumber(args.timeoutMs ?? args.timeout_ms)
-    const stableSamples = asOptionalNumber(args.stableSamples ?? args.stable_samples)
-    const includeScreenshot = asOptionalBoolean(args.includeScreenshot ?? args.include_screenshot)
-    const res = await backend.verifyState(
-      {
-        pid: Math.trunc(pid),
-        windowId,
-        expect: expectList,
-        ...(timeoutMs === undefined ? {} : { timeoutMs: Math.trunc(timeoutMs) }),
-        ...(stableSamples === undefined ? {} : { stableSamples: Math.trunc(stableSamples) }),
-        ...(includeScreenshot === undefined ? {} : { includeScreenshot }),
-      },
-      guardSignal,
-    )
-    assertSyncGuards('observe', 'verifyState')
-    return toJsonSafeValue(res)
-  }
-
-  const ocr = async (rawArgs: unknown = {}): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'ocr')
-    const guardSignal = assertSyncGuards('observe', 'ocr')
-    nextCallBudget('ocr')
-
-    const ocrProvider = options.ocrProvider ?? controller.getExtensions()?.getOcrProvider()
-    if (ocrProvider === undefined) {
-      return toJsonSafeValue({ ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'ocr_provider_unavailable' })
-    }
-    const rawTarget = asOptionalString(args.target)
-    const normalizedTarget = normalizeObservationTarget(rawTarget)
-    await consent.authorize(agent, 'observe', normalizedTarget.label, guardSignal, {
-      riskInput: { driverOp: 'observe' },
     })
-    assertSyncGuards('observe', 'ocr')
 
-    const backend = options.resolveBackend?.()
-    if (backend === undefined) {
-      throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不可用，无法采集 RAM 图像执行 OCR')
-    }
-    const inspection = await backend.inspectScreen(
-      { target: normalizedTarget.label, includeScreenshot: true, includeUiTree: false },
-      guardSignal,
-    )
-    assertSyncGuards('observe', 'ocr')
-    if (inspection.screenshotPng === undefined || inspection.screenshotPng.byteLength === 0) {
-      return toJsonSafeValue({ ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'empty_screenshot' })
-    }
-    const ocrOut = await ocrProvider.recognizePng(inspection.screenshotPng, guardSignal)
-    assertSyncGuards('observe', 'ocr')
-    return toJsonSafeValue(ocrOut)
-  }
-
-  const browser = async (rawArgs: unknown): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'browser')
-    const rawToolName = asOptionalString(args.toolName ?? args.tool_name)
-    if (rawToolName === undefined || !CDP_BROWSER_TOOL_NAMES.has(rawToolName as BrowserLaneRequest['toolName'])) {
-      throw new ObservationError(
-        'INVALID_ACTION',
-        `observation: gui.browser 不支持或缺少 toolName "${rawToolName ?? ''}"`,
+  const zoom = (rawArgs: unknown) =>
+    runGuarded(() => ({ tier: 'observe', methodName: 'zoom' }), 'zoom', rawArgs, async (args, s) => {
+      const x1 = asFiniteNumber(args.x1)
+      const y1 = asFiniteNumber(args.y1)
+      const x2 = asFiniteNumber(args.x2)
+      const y2 = asFiniteNumber(args.y2)
+      if (x1 === undefined || y1 === undefined || x2 === undefined || y2 === undefined) {
+        throw new ObservationError('INVALID_ACTION', 'observation: gui.zoom 需要数值参数 x1, y1, x2, y2')
+      }
+      const zoomOut = await controller.zoomScreen(
+        agent,
+        {
+          x1,
+          y1,
+          x2,
+          y2,
+          ...pickDefined({
+            target: asNonEmptyString(args.target),
+            fromZoom: asOptionalBool(args.from_zoom ?? args.fromZoom),
+            description: sanitizeZoomInstruction([args.instruction, args.description, args.query]),
+          }),
+          persistScreenshot: false,
+        },
+        s,
       )
-    }
-    const toolName = rawToolName as BrowserLaneRequest['toolName']
-    const tier: 'observe' | 'control' = toolName === 'get_browser_state' ? 'observe' : 'control'
-    const guardSignal = assertSyncGuards(tier, `browser.${toolName}`)
-    nextCallBudget(`browser.${toolName}`)
+      return {
+        zoomId: zoomOut.zoomId,
+        target: zoomOut.target,
+        pid: zoomOut.pid,
+        windowId: zoomOut.windowId,
+        ...pickDefined({ captureGeometry: zoomOut.captureGeometry, ocrLines: zoomOut.ocrLines, grounded: zoomOut.grounded }),
+        fromZoom: true,
+        untrustedUiWarning: zoomOut.untrustedUiWarning,
+      }
+    })
 
-    const browserLane = options.browserLane ?? controller.getExtensions()?.getBrowserLane()
-    if (browserLane === undefined) {
-      throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前未挂载 CDP browserLane 驱动')
-    }
+  const act = (rawArgs: unknown) =>
+    runGuarded(() => ({ tier: 'control', methodName: 'act' }), 'act', rawArgs, (args, s) => {
+      const actionName = asNonEmptyString(args.action)
+      if (actionName === undefined) {
+        throw new ObservationError('INVALID_ACTION', 'observation: gui.act 必须提供非空 action 字段')
+      }
+      const normalized = normalizeActToolArgs({ ...(args as Omit<RawActionInput, 'action'>), action: actionName })
+      return controller.performControlAction(agent, normalized, s)
+    })
 
-    const nestedArgs = isPlainObject(args.args)
-      ? args.args
-      : Object.fromEntries(
-        Object.entries(args).filter(
-          ([k]) => k !== 'toolName' && k !== 'tool_name' && k !== 'profileAttachConfirmed' && k !== 'profile_attach_confirmed',
-        ),
+  const verifyState = (rawArgs: unknown) =>
+    runGuarded(() => ({ tier: 'observe', methodName: 'verifyState' }), 'verifyState', rawArgs, async (args, s) => {
+      const rawTarget = asNonEmptyString(args.target)
+      const expectList = Array.isArray(args.expect)
+        ? args.expect.filter((item): item is Readonly<Record<string, unknown>> => isPlainObject(item))
+        : []
+      if (expectList.length === 0) {
+        throw new ObservationError('INVALID_ACTION', 'observation: gui.verifyState 必须提供非空 expect 条件数组')
+      }
+      await consent.authorize(agent, 'observe', normalizeObservationTarget(rawTarget).label, s, { riskInput: { driverOp: 'observe' } })
+      assertSyncGuards('observe', 'verifyState')
+
+      const backend = options.resolveBackend?.()
+      if (!isExtendedBackend(backend) || backend.verifyState === undefined) {
+        throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不支持 verifyState')
+      }
+      let pid = asFiniteNumber(args.pid)
+      let windowId = asNonEmptyString(args.windowId ?? args.window_id)
+      if (pid === undefined || windowId === undefined) {
+        const windows = await backend.listWindows(s)
+        assertSyncGuards('observe', 'verifyState')
+        const matched = rawTarget !== undefined
+          ? filterTargetWindows(windows, rawTarget)[0]
+          : (windows.find(w => w.isForeground === true) ?? windows[0])
+        if (matched?.windowId === undefined) return { ok: false, status: 2, stable: false, reason: 'target_window_not_found' }
+        pid = matched.id
+        windowId = matched.windowId
+      }
+      const timeoutMs = asFiniteNumber(args.timeoutMs ?? args.timeout_ms)
+      const stableSamples = asFiniteNumber(args.stableSamples ?? args.stable_samples)
+      return backend.verifyState(
+        {
+          pid: Math.trunc(pid),
+          windowId,
+          expect: expectList,
+          ...pickDefined({
+            timeoutMs: timeoutMs === undefined ? undefined : Math.trunc(timeoutMs),
+            stableSamples: stableSamples === undefined ? undefined : Math.trunc(stableSamples),
+            includeScreenshot: asOptionalBool(args.includeScreenshot ?? args.include_screenshot),
+          }),
+        },
+        s,
       )
-    const result = await browserLane.execute(
-      {
-        toolName,
-        args: nestedArgs,
-        sessionId,
+    })
+
+  const ocr = (rawArgs: unknown = {}) =>
+    runGuarded(() => ({ tier: 'observe', methodName: 'ocr' }), 'ocr', rawArgs, async (args, s) => {
+      const ocrProvider = options.ocrProvider ?? controller.getExtensions()?.getOcrProvider()
+      if (ocrProvider === undefined) return { ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'ocr_provider_unavailable' }
+      const normalizedTarget = normalizeObservationTarget(asNonEmptyString(args.target))
+      await consent.authorize(agent, 'observe', normalizedTarget.label, s, { riskInput: { driverOp: 'observe' } })
+      assertSyncGuards('observe', 'ocr')
+
+      const backend = options.resolveBackend?.()
+      if (backend === undefined) {
+        throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前后端不可用，无法采集 RAM 图像执行 OCR')
+      }
+      const inspection = await backend.inspectScreen({ target: normalizedTarget.label, includeScreenshot: true, includeUiTree: false }, s)
+      assertSyncGuards('observe', 'ocr')
+      if (inspection.screenshotPng === undefined || inspection.screenshotPng.byteLength === 0) {
+        return { ok: false, elapsedMs: 0, fullText: '', lines: [], reason: 'empty_screenshot' }
+      }
+      return ocrProvider.recognizePng(inspection.screenshotPng, s)
+    })
+
+  const browser = (rawArgs: unknown) =>
+    runGuarded(
+      (args) => {
+        const rawToolName = asNonEmptyString(args.toolName ?? args.tool_name)
+        if (rawToolName === undefined || !CDP_BROWSER_TOOL_NAMES.has(rawToolName as BrowserLaneRequest['toolName'])) {
+          throw new ObservationError('INVALID_ACTION', `observation: gui.browser 不支持或缺少 toolName "${rawToolName ?? ''}"`)
+        }
+        return { tier: rawToolName === 'get_browser_state' ? 'observe' : 'control', methodName: `browser.${rawToolName}` }
       },
-      guardSignal,
+      'browser',
+      rawArgs,
+      (args, s) => {
+        const toolName = asNonEmptyString(args.toolName ?? args.tool_name) as BrowserLaneRequest['toolName']
+        const browserLane = options.browserLane ?? controller.getExtensions()?.getBrowserLane()
+        if (browserLane === undefined) {
+          throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前未挂载 CDP browserLane 驱动')
+        }
+        const nestedArgs = isPlainObject(args.args)
+          ? args.args
+          : Object.fromEntries(
+            Object.entries(args).filter(
+              ([k]) => k !== 'toolName' && k !== 'tool_name' && k !== 'profileAttachConfirmed' && k !== 'profile_attach_confirmed',
+            ),
+          )
+        return browserLane.execute({ toolName, args: nestedArgs, sessionId }, s)
+      },
     )
-    assertSyncGuards(tier, `browser.${toolName}`)
-    return toJsonSafeValue(result)
-  }
 
-  const l1 = async (rawArgs: unknown): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'l1')
-    const connectorRaw = asOptionalString(args.connector)
-    const operation = asOptionalString(args.operation)
-    if (
-      (connectorRaw !== 'wincom' && connectorRaw !== 'win11_mcp')
-      || operation === undefined
-    ) {
-      throw new ObservationError(
-        'INVALID_ACTION',
-        'observation: gui.l1 必须提供 connector ("wincom" | "win11_mcp") 与 operation 字段',
-      )
-    }
-    const isReadOnly = new Set([
-      'read_range',
-      'list_sheets',
-      'get_workbook_info',
-      'read_document_text',
-      'get_document_info',
-    ]).has(operation) || (connectorRaw === 'win11_mcp' && /^(?:read|get|list)_/iu.test(operation))
-    const guardSignal = assertSyncGuards(isReadOnly ? 'observe' : 'control', 'l1')
-    nextCallBudget('l1')
-    const rawTarget = asOptionalString(args.target)
-    const rawParams = isPlainObject(args.params) ? args.params : {}
-    const action: L1ConnectorAction = {
-      connector: connectorRaw,
-      operation,
-      ...(rawTarget === undefined ? {} : { target: rawTarget }),
-      params: rawParams,
-    }
-    const outcome = await controller.executeL1Connector(agent, action, guardSignal)
-    assertSyncGuards(isReadOnly ? 'observe' : 'control', 'l1')
-    return toJsonSafeValue(outcome)
-  }
+  const l1 = (rawArgs: unknown) =>
+    runGuarded(
+      (args) => {
+        const connectorRaw = asNonEmptyString(args.connector)
+        const operation = asNonEmptyString(args.operation)
+        if ((connectorRaw !== 'wincom' && connectorRaw !== 'win11_mcp') || operation === undefined) {
+          throw new ObservationError('INVALID_ACTION', 'observation: gui.l1 必须提供 connector ("wincom" | "win11_mcp") 与 operation 字段')
+        }
+        return { tier: isReadOnlyL1Operation(connectorRaw, operation) ? 'observe' : 'control', methodName: 'l1' }
+      },
+      'l1',
+      rawArgs,
+      (args, s) => {
+        const connector = asNonEmptyString(args.connector) as L1ConnectorAction['connector']
+        const operation = asNonEmptyString(args.operation) ?? ''
+        const action: L1ConnectorAction = {
+          connector,
+          operation,
+          ...pickDefined({ target: asNonEmptyString(args.target) }),
+          params: isPlainObject(args.params) ? args.params : {},
+        }
+        return controller.executeL1Connector(agent, action, s)
+      },
+    )
 
-  const replaySkill = async (rawArgs: unknown): Promise<PtcGuiJsonValue> => {
-    const args = asRecordArgs(rawArgs, 'replaySkill')
-    const guardSignal = assertSyncGuards('control', 'replaySkill')
-    nextCallBudget('replaySkill')
-    const skillId = asOptionalString(args.skillId ?? args.skill_id)
-    if (skillId === undefined) {
-      throw new ObservationError('INVALID_ACTION', 'observation: gui.replaySkill 必须提供 skillId 字段')
-    }
-    const rawParams = isPlainObject(args.params) ? args.params : {}
-    const stringParams: Record<string, string> = {}
-    for (const [k, v] of Object.entries(rawParams)) {
-      if (typeof v === 'string') stringParams[k] = v
-      else if (typeof v === 'number' || typeof v === 'boolean') stringParams[k] = String(v)
-    }
-    const result = await controller.replayDesktopSkill(agent, { skillId, params: stringParams }, guardSignal)
-    assertSyncGuards('control', 'replaySkill')
-    return toJsonSafeValue(result)
-  }
+  const replaySkill = (rawArgs: unknown) =>
+    runGuarded(() => ({ tier: 'control', methodName: 'replaySkill' }), 'replaySkill', rawArgs, (args, s) => {
+      const skillId = asNonEmptyString(args.skillId ?? args.skill_id)
+      if (skillId === undefined) {
+        throw new ObservationError('INVALID_ACTION', 'observation: gui.replaySkill 必须提供 skillId 字段')
+      }
+      const rawParams = isPlainObject(args.params) ? args.params : {}
+      const stringParams: Record<string, string> = {}
+      for (const [k, v] of Object.entries(rawParams)) {
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') stringParams[k] = String(v)
+      }
+      return controller.replayDesktopSkill(agent, { skillId, params: stringParams }, s)
+    })
 
   const functions: Record<string, PtcGuiBindingFunction> = Object.create(null) as Record<string, PtcGuiBindingFunction>
   const entries: ReadonlyArray<readonly [string, PtcGuiBindingFunction]> = [
@@ -824,6 +726,7 @@ export function registerPtcGuiTool(
       if (callSignal.aborted) {
         throw toAbortedObservationError(callSignal.reason)
       }
+      assertNoUnknownObsKeys({ ...args }, ['code', 'purpose'], ['code', 'purpose'], 'avenlo_observe_ptc')
       if (args.code.trim().length === 0) {
         throw new ObservationError('INVALID_ACTION', 'avenlo_observe_ptc: code 不能为空')
       }
@@ -924,7 +827,7 @@ export function registerPtcGuiTool(
     },
   })
 
-  const deferral = peekToolDeferral(agent.ctx)
+  const deferral = peekObservationToolDeferral(agent.ctx)
   const disposeTool = deferral !== undefined
     ? deferral.registerAgentTool(agent, definition, {
       category: 'observation',

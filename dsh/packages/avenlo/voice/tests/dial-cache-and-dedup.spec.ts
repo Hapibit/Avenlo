@@ -7,11 +7,12 @@ import { Context } from '@deepseek-ai/cordis'
 import { invalidateAliyunTtsVoiceCache } from '../src/aliyun/voices.js'
 import { LIVE_CALLS_PATH, LIVE_SETTINGS_PATH, LIVE_VOICES_PATH } from '../src/ids.js'
 import * as liveVoicePlugin from '../src/index.ts'
-import { ALIYUN_CREDENTIAL_KEY, writeProviderConfig } from '../src/settings.js'
+import { ALIYUN_CREDENTIAL_KEY, readStoredProviderConfig, writeProviderConfig } from '../src/settings.js'
 import { createHttpExchange, createTestAgent, provideOwnerAdmission } from './test-doubles.ts'
 
 interface FakeWsSocket extends EventEmitter {
   readonly url: string
+  sessionUpdate?: unknown
   readyState: number
   closed: boolean
 }
@@ -26,6 +27,7 @@ vi.mock('ws', async () => {
     static readonly CLOSED = 3
 
     readonly url: string
+    sessionUpdate?: unknown
     readyState = MockWebSocket.OPEN
     closed = false
 
@@ -53,6 +55,7 @@ vi.mock('ws', async () => {
           }
         })
       } else if (parsed.type === 'session.update') {
+        this.sessionUpdate = parsed
         queueMicrotask(() => {
           if (!this.closed) {
             this.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated', session: { id: 'omni-1' } })), false)
@@ -211,6 +214,33 @@ describe('single-dial config/credential dedup, instruction skip, and TTS OK stat
     })
     await voicesHandler(createVoice.req as never, createVoice.res as never)
     expect(createVoice.res.statusCode).toBe(200)
+
+    // Skydive uses native audio and tool calls, even when regular voice defaults to independent ASR.
+    const dial = async (fields: Record<string, unknown>) => {
+      const tx = createHttpExchange({ method: 'POST', body: JSON.stringify({ sessionId: 'dial-dedup-session', ...fields }) })
+      await callsHandler(tx.req as never, tx.res as never)
+      return tx
+    }
+    const unscoped = await dial({ shareScreen: true })
+    expect(unscoped.res.statusCode).toBe(400)
+    const malformed = await dial({ skydive: true, shareScreen: 'false' })
+    expect(malformed.res.statusCode).toBe(400)
+    const config = await readStoredProviderConfig()
+    await writeProviderConfig({ ...config, provider: 'openai-compatible' })
+    const blocked = await dial({ skydive: true })
+    expect(JSON.parse(blocked.bodyText())).toMatchObject({ code: 'SKYDIVE_REALTIME_REQUIRED' })
+    await writeProviderConfig({ ...config, workspaceId: 'ws-omni-dedup', transportMode: 'asr-tts' })
+    const sky = await dial({ skydive: true, voice: 'Tina' })
+    expect(sky.res.statusCode).toBe(200)
+    expect(JSON.parse(sky.bodyText())).toMatchObject({ skydive: true, shareScreen: false })
+    expect(sockets.at(-1)?.sessionUpdate).toMatchObject({
+      session: { modalities: ['text', 'audio'], tools: [{ function: { name: 'voice_delegate_task' } }, { function: { name: 'voice_end_call' } }] },
+    })
+    expect((await readStoredProviderConfig()).transportMode).toBe('asr-tts')
+    const normal = await dial({})
+    expect(normal.res.statusCode).toBe(200)
+    expect(JSON.parse(normal.bodyText())).not.toHaveProperty('skydive')
+    expect(sockets.at(-1)?.sessionUpdate).toBeUndefined()
 
     const omniSwitch = createHttpExchange({
       method: 'PUT',

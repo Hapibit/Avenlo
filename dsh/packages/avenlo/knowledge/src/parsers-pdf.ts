@@ -6,6 +6,7 @@
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
 import type { KnowledgeOcrPage, KnowledgeOutlineEntry, KnowledgePdfOcr } from './types.ts'
 
 const require = createRequire(import.meta.url)
@@ -287,6 +288,31 @@ export function detectVisualDensePdfPage(
   return false
 }
 
+function createPdfAbortRace(signal?: AbortSignal): {
+  readonly wait: <T>(value: Promise<T>) => Promise<T>
+  readonly detach: () => void
+} {
+  const cancelled = signal === undefined ? undefined : Promise.withResolvers<never>()
+  cancelled?.promise.catch((error: unknown) => {
+    if (signal?.aborted !== true) reportKnowledgeUnexpectedFallback('pdf-abort-sentinel', error)
+  })
+  const onAbort = (): void => { cancelled?.reject(signal?.reason) }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  return {
+    wait: <T>(value: Promise<T>): Promise<T> => cancelled === undefined ? value : Promise.race([value, cancelled.promise]),
+    detach: (): void => { signal?.removeEventListener('abort', onAbort) },
+  }
+}
+
+async function destroyPdfTaskBestEffort(loadingTask: pdfjs.PDFDocumentLoadingTask, signal?: AbortSignal): Promise<void> {
+  try {
+    await loadingTask.destroy()
+  } catch (error: unknown) {
+    // Ignore secondary pdfjs worker teardown errors so primary extraction/abort errors surface cleanly.
+    if (signal?.aborted !== true) reportKnowledgeUnexpectedFallback('pdf-task-destroy', error)
+  }
+}
+
 /**
  * Extract the native PDF bookmark outline tree mapped to 1-based page numbers without decoding page bodies.
  * Bounded to 6 levels deep and 500 entries; silently returns `[]` when no outline exists or bookmark parsing fails.
@@ -300,11 +326,7 @@ export async function extractPdfOutline(
 ): Promise<readonly KnowledgeOutlineEntry[]> {
   signal?.throwIfAborted()
   const loadingTask = pdfjs.getDocument(createPdfInitParams(bytes))
-  const cancelled = signal === undefined ? undefined : Promise.withResolvers<never>()
-  cancelled?.promise.catch(() => {})
-  const onAbort = (): void => { cancelled?.reject(signal?.reason) }
-  signal?.addEventListener('abort', onAbort, { once: true })
-  const wait = <T>(value: Promise<T>): Promise<T> => cancelled === undefined ? value : Promise.race([value, cancelled.promise])
+  const { wait, detach } = createPdfAbortRace(signal)
   try {
     const doc = await wait(loadingTask.promise)
     return await extractPdfOutlineFromDoc(doc, wait, signal)
@@ -315,12 +337,8 @@ export async function extractPdfOutline(
     }
     return []
   } finally {
-    signal?.removeEventListener('abort', onAbort)
-    try {
-      await loadingTask.destroy()
-    } catch {
-      // Ignore secondary pdfjs worker teardown errors so primary extraction/abort errors surface cleanly.
-    }
+    detach()
+    await destroyPdfTaskBestEffort(loadingTask, signal)
   }
 }
 
@@ -348,8 +366,9 @@ async function readSinglePdfPageText(doc: pdfjs.PDFDocumentProxy, pageNumber: nu
   } finally {
     try {
       page.cleanup()
-    } catch {
+    } catch (cleanupError: unknown) {
       // Ignore secondary pdfjs page cleanup failures.
+      reportKnowledgeUnexpectedFallback('pdf-page-cleanup', cleanupError)
     }
   }
 }
@@ -406,11 +425,7 @@ export async function extractPdfPages(
   const { signal, targetPage } = options
   signal?.throwIfAborted()
   const loadingTask = pdfjs.getDocument(createPdfInitParams(bytes))
-  const cancelled = signal === undefined ? undefined : Promise.withResolvers<never>()
-  cancelled?.promise.catch(() => {})
-  const onAbort = (): void => { cancelled?.reject(signal?.reason) }
-  signal?.addEventListener('abort', onAbort, { once: true })
-  const wait = <T>(value: Promise<T>): Promise<T> => cancelled === undefined ? value : Promise.race([value, cancelled.promise])
+  const { wait, detach } = createPdfAbortRace(signal)
   try {
     const doc = await wait(loadingTask.promise)
     if (targetPage !== undefined) {
@@ -469,12 +484,8 @@ export async function extractPdfPages(
     }
     throw error
   } finally {
-    signal?.removeEventListener('abort', onAbort)
-    try {
-      await loadingTask.destroy()
-    } catch {
-      // Ignore secondary pdfjs worker teardown errors so primary extraction/abort errors surface cleanly.
-    }
+    detach()
+    await destroyPdfTaskBestEffort(loadingTask, signal)
   }
 }
 
@@ -578,6 +589,34 @@ export async function recognizeBlankPdfPages(
     : { ocrPages }
 }
 
+async function hasOtherNonEmptyPdfPage(
+  doc: pdfjs.PDFDocumentProxy,
+  targetPage: number,
+  wait: <T>(value: Promise<T>) => Promise<T>,
+  signal?: AbortSignal,
+  knownBlankPages?: readonly number[],
+): Promise<boolean> {
+  const knownBlank = knownBlankPages !== undefined && knownBlankPages.length > 0
+    ? new Set(knownBlankPages)
+    : undefined
+  for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
+    if (pageNumber === targetPage || knownBlank?.has(pageNumber) === true) continue
+    signal?.throwIfAborted()
+    let text: string
+    try {
+      text = await wait(readSinglePdfPageText(doc, pageNumber))
+    } catch (pageError: unknown) {
+      signal?.throwIfAborted()
+      if (pageError instanceof Error && pageError.name === 'PasswordException') {
+        throw pageError
+      }
+      continue
+    }
+    if (text.trim().length > 0) return true
+  }
+  return false
+}
+
 /**
  * Read a single cited page from PDF bytes, falling back to verified cached OCR pages when the native text layer is blank.
  * @param relativePath - Workspace-relative PDF path used in diagnostics.
@@ -585,6 +624,7 @@ export async function recognizeBlankPdfPages(
  * @param requestedPage - Optional 1-based target page (defaults to `1`).
  * @param signal - Optional cancellation signal.
  * @param ocrPages - Saved OCR pages already verified for this source revision.
+ * @param knownBlankPages - Optional known 1-based blank pages from manifest metadata to skip during fallback checks.
  * @returns Resolved page slice payload (`format: 'pdf'`).
  */
 export async function readPdfSlice(
@@ -593,38 +633,48 @@ export async function readPdfSlice(
   requestedPage?: number,
   signal?: AbortSignal,
   ocrPages?: readonly KnowledgeOcrPage[],
+  knownBlankPages?: readonly number[],
 ): Promise<{ readonly format: 'pdf'; readonly page?: number; readonly content: string; readonly ocr?: true }> {
+  signal?.throwIfAborted()
   const targetPage = requestedPage ?? 1
-  const fast = await extractPdfPages(bytes, { targetPage, ...(signal === undefined ? {} : { signal }) })
-  if (fast.numPages === 0) {
-    return { format: 'pdf', content: '' }
-  }
-  if (targetPage < 1 || targetPage > fast.numPages) {
-    throw new Error(`knowledge: PDF 页码超出范围（请求第 ${targetPage} 页，共 ${fast.numPages} 页）：${relativePath}`)
-  }
-  const pageContent = fast.pages[0] ?? ''
-  if (pageContent.trim().length === 0) {
-    if (fast.numPages > MAX_PDF_INDEX_PAGES) {
-      throw new Error(`knowledge: 此页没有可提取的正文，请对第 ${targetPage} 页进行 OCR：${relativePath}`)
+  const loadingTask = pdfjs.getDocument(createPdfInitParams(bytes))
+  const { wait, detach } = createPdfAbortRace(signal)
+  try {
+    const doc = await wait(loadingTask.promise)
+    if (doc.numPages === 0) {
+      return { format: 'pdf', content: '' }
     }
-    if (ocrPages !== undefined && ocrPages.length <= fast.numPages) {
-      const matches = ocrPages.filter(({ page }) => page === targetPage)
-      const cached = matches.length === 1 ? normalizeOcrPage(matches[0]) : undefined
-      if (cached !== undefined && Buffer.byteLength(cached.text, 'utf8') <= MAX_PDF_TEXT_BYTES) {
-        return { format: 'pdf', page: targetPage, content: cached.text, ocr: true }
+    if (targetPage < 1 || targetPage > doc.numPages) {
+      throw new Error(`knowledge: PDF 页码超出范围（请求第 ${targetPage} 页，共 ${doc.numPages} 页）：${relativePath}`)
+    }
+    const pageContent = await wait(readSinglePdfPageText(doc, targetPage))
+    if (pageContent.trim().length === 0) {
+      if (doc.numPages > MAX_PDF_INDEX_PAGES) {
+        throw new Error(`knowledge: 此页没有可提取的正文，请对第 ${targetPage} 页进行 OCR：${relativePath}`)
+      }
+      if (ocrPages !== undefined && ocrPages.length <= doc.numPages) {
+        const matches = ocrPages.filter(({ page }) => page === targetPage)
+        const cached = matches.length === 1 ? normalizeOcrPage(matches[0]) : undefined
+        if (cached !== undefined && Buffer.byteLength(cached.text, 'utf8') <= MAX_PDF_TEXT_BYTES) {
+          return { format: 'pdf', page: targetPage, content: cached.text, ocr: true }
+        }
+      }
+      if (doc.numPages === 1 || !(await hasOtherNonEmptyPdfPage(doc, targetPage, wait, signal, knownBlankPages))) {
+        throw new Error(`knowledge: ${PDF_OCR_REQUIRED_DIAGNOSTIC}（${relativePath}）`)
       }
     }
-    if (fast.numPages === 1) {
-      throw new Error(`knowledge: ${PDF_OCR_REQUIRED_DIAGNOSTIC}（${relativePath}）`)
+    return {
+      format: 'pdf',
+      page: targetPage,
+      content: pageContent,
     }
-    const full = await extractPdfPages(bytes, signal === undefined ? {} : { signal })
-    if (full.pages.every(p => p.trim().length === 0)) {
-      throw new Error(`knowledge: ${PDF_OCR_REQUIRED_DIAGNOSTIC}（${relativePath}）`)
+  } catch (error: unknown) {
+    if (error instanceof Error && error.name === 'PasswordException') {
+      throw new Error('PDF 已加密或需要密码，请解锁后重新读取或同步。', { cause: error })
     }
-  }
-  return {
-    format: 'pdf',
-    page: targetPage,
-    content: pageContent,
+    throw error
+  } finally {
+    detach()
+    await destroyPdfTaskBestEffort(loadingTask, signal)
   }
 }

@@ -194,14 +194,14 @@ describe('consolidateCues safety, tool cues, parse guard, adjacent denial, per-s
     const appendUser = (text: string, source: Parameters<typeof createUserMessage>[0]['source'] = { kind: 'user' }) =>
       agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source }), { surfaceOp: 'append' }).seq
 
-    const s1 = appendUser('今天临时借用会议室电脑调试')
-    const s2 = appendUser('我有糖尿病需要注意饮食')
+    const s1 = appendUser('我目前今天临时借用会议室电脑调试')
+    const s2 = appendUser('我平时注意饮食，我有糖尿病')
     const s3 = appendUser('约定明天继续一起排查红黑树')
     const s4 = appendUser('我喜欢香菜（代理注入）', { kind: 'user', principal: 'subagent' } as never)
     const s5 = appendUser('[avenlo-companion:heartbeat] 我喜欢喝可乐')
 
-    await store.recordUserCue(rootSessionId, s1, '今天临时借用会议室电脑调试')
-    await store.recordUserCue(rootSessionId, s2, '我有糖尿病需要注意饮食')
+    await store.recordUserCue(rootSessionId, s1, '我目前今天临时借用会议室电脑调试')
+    await store.recordUserCue(rootSessionId, s2, '我平时注意饮食，我有糖尿病')
     await store.recordUserCue(rootSessionId, s3, '约定明天继续一起排查红黑树')
     await store.idle()
 
@@ -669,6 +669,7 @@ describe('BM25 synonyms, Bailian recency & RRF normalization, authority double-n
       undefined,
       () => ({
         mode: 'bailian',
+        region: 'beijing',
         hasAnyAuthorizedScope: true,
         isScopeAuthorized: scope => scope.kind === 'workspace',
         fingerprint: 'bailian-v4',
@@ -710,6 +711,7 @@ describe('BM25 synonyms, Bailian recency & RRF normalization, authority double-n
       undefined,
       () => ({
         mode: 'bailian',
+        region: 'beijing',
         hasAnyAuthorizedScope: true,
         isScopeAuthorized: () => true,
         fingerprint: 'bailian-v4',

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   convertPhysicalRectToDip,
   createPetWindow,
+  createWin32ForegroundProbe,
   loadWin32Koffi,
   setExternalDragButtonProbeForTest,
   setForegroundWindowProbeForTest,
@@ -940,4 +941,221 @@ it('converts Win32 physical rects via screenToDipPoint on mixed-DPI displays and
   expect(converted).toEqual({ x: 100, y: 50, width: 200, height: 200 })
   expect(win.destroyed).toBe(false)
   pet.dispose()
+})
+
+it('pins the 1720x1280 viewport centered on 1536x824 (1080p@125%) with zero native window moves across the entire workArea', () => {
+  const scaled125 = { x: 0, y: 0, width: 1536, height: 824 }
+  electron.displays.mockReturnValue([{ workArea: scaled125 }])
+  electron.primary.mockReturnValue({ workArea: scaled125 })
+  electron.matching.mockReturnValue({ workArea: scaled125 })
+  const pet = createPetWindow({ ...options(), bounds: { x: 100, y: 100, width: 320, height: 320 } })
+  const win = windows[0]!
+  const setPositionSpy = vi.fn((x: number, y: number) => { win.bounds = { ...win.bounds, x, y } })
+  ;(win as FakeWindow & { setPosition?: (x: number, y: number) => void }).setPosition = setPositionSpy
+  try {
+    expect(pet.getLayout().viewport).toEqual({ x: -92, y: -228, width: 1720, height: 1280 })
+    win.setBounds.mockClear()
+    setPositionSpy.mockClear()
+    for (const [x, y] of [[0, 0], [600, 300], [1216, 504], [40, 480], [1180, 20]] as const) {
+      pet.setBounds({ x, y, width: 320, height: 320 })
+      expect(pet.getLayout().bounds).toEqual({ x, y, width: 320, height: 320 })
+    }
+    expect(win.setBounds).not.toHaveBeenCalled()
+    expect(setPositionSpy).not.toHaveBeenCalled()
+  } finally {
+    pet.dispose()
+  }
+})
+
+it('uses viewport hysteresis across 1920x1080 and slides only when approaching the viewport edge or a second display', () => {
+  const primary = { x: 0, y: 0, width: 1920, height: 1080 }
+  const secondary = { x: 1920, y: 0, width: 1920, height: 1080 }
+  electron.displays.mockReturnValue([{ workArea: primary }, { workArea: secondary }])
+  electron.primary.mockReturnValue({ workArea: primary })
+  electron.matching.mockImplementation(rect => (rect.x + rect.width / 2 >= 1920 ? { workArea: secondary } : { workArea: primary }))
+  const pet = createPetWindow({ ...options(), bounds: { x: 100, y: 200, width: 320, height: 320 } })
+  const win = windows[0]!
+  const setPositionSpy = vi.fn((x: number, y: number) => { win.bounds = { ...win.bounds, x, y } })
+  ;(win as FakeWindow & { setPosition?: (x: number, y: number) => void }).setPosition = setPositionSpy
+  try {
+    expect(pet.getLayout().viewport).toEqual({ x: 0, y: -100, width: 1720, height: 1280 })
+    win.setBounds.mockClear()
+    setPositionSpy.mockClear()
+    // Mid-screen drags remain comfortably inside [0..1720] x [-100..1180] with 0 native OS moves
+    for (const [x, y] of [[300, 120], [800, 420], [1200, 680], [1340, 740]] as const) {
+      pet.setBounds({ x, y, width: 320, height: 320 })
+    }
+    expect(win.setBounds).not.toHaveBeenCalled()
+    expect(setPositionSpy).not.toHaveBeenCalled()
+    // Crossing past the hysteresis pad near viewport right edge slides onto secondary space cleanly
+    pet.setBounds({ x: 2100, y: 400, width: 320, height: 320 })
+    expect(setPositionSpy).toHaveBeenCalledTimes(1)
+    expect(win.setBounds).not.toHaveBeenCalled()
+    expect(pet.getLayout().viewport.x).toBeGreaterThanOrEqual(1920)
+    expect(pet.getLayout().viewport.x + pet.getLayout().viewport.width).toBeGreaterThanOrEqual(2420)
+  } finally {
+    pet.dispose()
+  }
+})
+
+it('fast-paths syncInput while dragging without polling cursor or Win32 external drag probes', async () => {
+  vi.useFakeTimers()
+  const externalProbe = vi.fn(() => false)
+  setExternalDragButtonProbeForTest(externalProbe)
+  const pet = createPetWindow(options())
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  electron.cursor.mockClear()
+  externalProbe.mockClear()
+  pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+  expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  vi.advanceTimersByTime(300)
+  expect(electron.cursor).not.toHaveBeenCalled()
+  expect(externalProbe).not.toHaveBeenCalled()
+  pet.setInputState({ interactive: false, dragging: false, menuOpen: false })
+  expect(electron.cursor).toHaveBeenCalled()
+  pet.dispose()
+})
+
+it('verifies and retries mixed-DPI setBounds resize even while dragging across monitors with sizePercent', () => {
+  const small = { x: -600, y: 0, width: 600, height: 900 }
+  electron.displays.mockReturnValue([{ workArea: primaryArea }, { workArea: small }])
+  electron.matching.mockImplementation(rect => ({ workArea: rect.x < 0 ? small : primaryArea }))
+  const pet = createPetWindow({ ...options(), sizePercent: 20, bounds: { x: 100, y: 100, width: 1000, height: 1000 } })
+  const win = windows[0]!
+  try {
+    pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+    let resizeCalls = 0
+    win.setBounds.mockImplementation((next: Area) => {
+      resizeCalls += 1
+      // Simulate Windows mixed-DPI lag where the first setBounds applies stale dimensions
+      win.bounds = resizeCalls === 1 ? { ...next, width: next.width + 200 } : next
+    })
+    win.setBounds.mockClear()
+    expect(pet.setBounds({ x: -550, y: 50, width: 1000, height: 1000 })).toBe(true)
+    expect(win.setBounds).toHaveBeenCalledTimes(2)
+    expect(pet.getLayout().bounds).toEqual({ x: -550, y: 50, width: 320, height: 320 })
+    expect(win.bounds.width).toBe(320 + 1400)
+    expect(win.bounds.height).toBe(320 + 960)
+  } finally {
+    pet.dispose()
+  }
+})
+
+it('reuses FFI scratch buffers while reflecting dynamic tab title updates on the same HWND', () => {
+  const rectBuffers = new Set<Int32Array>()
+  const textBuffers = new Set<Uint16Array>()
+  let activeHwnd: { addr: bigint; title: string; rect: [number, number, number, number] } = {
+    addr: 0x100n, title: 'Editor', rect: [10, 20, 410, 320],
+  }
+  const getWindowTextW = vi.fn((_hwnd: unknown, buf: Uint16Array) => {
+    textBuffers.add(buf)
+    for (let i = 0; i < activeHwnd.title.length; i++) buf[i] = activeHwnd.title.charCodeAt(i)
+    return activeHwnd.title.length
+  })
+  const getWindowRect = vi.fn((_hwnd: unknown, buf: Int32Array) => {
+    rectBuffers.add(buf)
+    buf[0] = activeHwnd.rect[0]
+    buf[1] = activeHwnd.rect[1]
+    buf[2] = activeHwnd.rect[2]
+    buf[3] = activeHwnd.rect[3]
+    return true
+  })
+  const probe = createWin32ForegroundProbe(
+    {
+      getForegroundWindow: () => activeHwnd,
+      getWindowRect,
+      isZoomed: () => false,
+      getWindowTextW,
+      addressOf: handle => (handle as { addr: bigint }).addr,
+    },
+    physical => ({
+      x: physical.left,
+      y: physical.top,
+      width: physical.right - physical.left,
+      height: physical.bottom - physical.top,
+    }),
+    () => 0x999n,
+  )
+  const fakeWin = new FakeWindow()
+  const dummyWin: unknown = fakeWin
+
+  expect(probe(dummyWin as Electron.BrowserWindow)).toEqual({ rect: { x: 10, y: 20, width: 400, height: 300 }, isZoomed: false, title: 'Editor' })
+  activeHwnd = { addr: 0x100n, title: 'Editor - Tab 2', rect: [10, 20, 410, 320] }
+  expect(probe(dummyWin as Electron.BrowserWindow)).toEqual({ rect: { x: 10, y: 20, width: 400, height: 300 }, isZoomed: false, title: 'Editor - Tab 2' })
+  expect(getWindowTextW).toHaveBeenCalledTimes(2)
+  expect(getWindowRect).toHaveBeenCalledTimes(2)
+  expect(rectBuffers.size).toBe(1)
+  expect(textBuffers.size).toBe(1)
+
+  activeHwnd = { addr: 0x200n, title: '', rect: [0, 0, 100, 100] }
+  expect(probe(dummyWin as Electron.BrowserWindow)?.title).toBe('')
+  activeHwnd = { addr: 0x200n, title: 'Browser', rect: [0, 0, 100, 100] }
+  expect(probe(dummyWin as Electron.BrowserWindow)?.title).toBe('Browser')
+  expect(getWindowTextW).toHaveBeenCalledTimes(4)
+  expect(rectBuffers.size).toBe(1)
+  expect(textBuffers.size).toBe(1)
+})
+
+it('tolerates Windows 125%/150% fractional DPI viewport rounding with zero per-frame setBounds/getContentBounds/getAllDisplays churn', () => {
+  // Real Windows 2560x1440@125% primary (2048x1152 DIP) + 462x462 pet -> requested viewport 1862x1422,
+  // where Win32 initial creation clamps height to 1154 and setBounds rounds to 1863x1424 outer / 1863x1423 content.
+  const primary125 = { x: 0, y: 0, width: 2048, height: 1152 }
+  electron.displays.mockReturnValue([{ workArea: primary125 }])
+  electron.primary.mockReturnValue({ workArea: primary125 })
+  electron.matching.mockReturnValue({ workArea: primary125 })
+  const pet = createPetWindow({ ...options(), bounds: { x: 1400, y: 500, width: 462, height: 462 } })
+  const win = windows[0]!
+  // Simulate Win32 CreateWindowEx clamping initial height to monitor height + 1.25x rounding
+  win.bounds = { x: 186, y: -135, width: 1864, height: 1154 }
+  let contentBoundsReads = 0
+  let contentSize = { width: 1864, height: 1154 }
+  win.getContentBounds = () => {
+    contentBoundsReads += 1
+    return { x: win.bounds.x, y: win.bounds.y, width: contentSize.width, height: contentSize.height }
+  }
+  const setPositionSpy = vi.fn((x: number, y: number) => {
+    // Windows 1.25x rounding: outer width stays +1 DIP (1863), content stays 1863x1423
+    win.bounds = { x, y, width: 1863, height: 1424 }
+  })
+  ;(win as FakeWindow & { setPosition?: (x: number, y: number) => void }).setPosition = setPositionSpy
+  win.setBounds.mockImplementation((next: Area) => {
+    win.bounds = { x: next.x, y: next.y, width: next.width + 1, height: next.height + 2 }
+    contentSize = { width: next.width + 1, height: next.height + 1 }
+  })
+  try {
+    pet.setInputState({ interactive: true, dragging: true, menuOpen: false })
+    win.setBounds.mockClear()
+    setPositionSpy.mockClear()
+    electron.displays.mockClear()
+    contentBoundsReads = 0
+
+    // Frame 1 repairs initial Win32 height clamp (1154 -> 1423) with ONE setBounds (no false retry for +1/+2 DIP rounding)
+    pet.setBounds({ x: 1380, y: 490, width: 462, height: 462 })
+    expect(win.setBounds).toHaveBeenCalledTimes(1)
+    expect(setPositionSpy).not.toHaveBeenCalled()
+    expect(pet.getLayout().viewport).toEqual({ x: 186, y: -135, width: 1863, height: 1423 })
+
+    // Frames 2..101 inside [235..1535] x [0..680]: ZERO native moves, ZERO resizes, ZERO getContentBounds, ZERO getAllDisplays!
+    win.setBounds.mockClear()
+    setPositionSpy.mockClear()
+    electron.displays.mockClear()
+    contentBoundsReads = 0
+    for (let i = 0; i < 100; i++) {
+      pet.setBounds({ x: 1380 - i * 10, y: 490 - (i % 40), width: 462, height: 462 })
+      pet.getLayout()
+    }
+    expect(win.setBounds).not.toHaveBeenCalled()
+    expect(setPositionSpy).not.toHaveBeenCalled()
+    expect(contentBoundsReads).toBe(0)
+    expect(electron.displays).not.toHaveBeenCalled()
+
+    // Dragging past left viewport hysteresis pad (x = 40 < 186 + 48): ONE setPosition, ZERO setBounds resize!
+    pet.setBounds({ x: 40, y: 450, width: 462, height: 462 })
+    expect(setPositionSpy).toHaveBeenCalledTimes(1)
+    expect(win.setBounds).not.toHaveBeenCalled()
+  } finally {
+    pet.dispose()
+  }
 })

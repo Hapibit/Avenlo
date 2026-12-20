@@ -9,7 +9,7 @@ import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, vi } from 'vitest'
-import * as plugin from '../src/codfish.ts'
+import * as plugin from '../src/raglite.ts'
 import { Config, configuredKnowledgeServices } from '../src/host.ts'
 import * as raglitePlugin from '../src/raglite.ts'
 import { createNodeRagliteEngine, RagliteWorkspaceStore } from '../src/raglite/store.ts'
@@ -247,7 +247,7 @@ describe('the Host OCR opt-in', () => {
     'imports a two-page image-only PDF and follows each OCR citation through the actual Host tools',
     async () => {
       if (!runtimeDirectory || !modelDirectory || !scanPath) throw new Error('Isolated OCR fixture is incomplete')
-      const root = await mkdtemp(join(tmpdir(), 'avenlo-codfish-host-'))
+      const root = await mkdtemp(join(tmpdir(), 'avenlo-raglite-host-'))
       const workspace = join(root, 'workspace')
       const ctx = new Context()
       vi.stubEnv('DSH_HOME', join(root, 'home'))
@@ -261,7 +261,7 @@ describe('the Host OCR opt-in', () => {
         ctx.llm.registerAdapter(['offline'], new OfflineLlm())
         const loop = await mountAgentLoopTestHarness(ctx)
         await ctx.plugin(plugin, { localPdfOcr: { runtimeDirectory, modelDirectory } })
-        const agent = await loop.create(SessionId('codfish-ocr'), { provider: 'offline', model: 'offline' }, { cwd: workspace })
+        const agent = await loop.create(SessionId('raglite-ocr'), { provider: 'offline', model: 'offline' }, { cwd: workspace })
 
         const execute = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
           const result = await ctx.tools.execute({

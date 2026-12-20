@@ -1,15 +1,26 @@
 /** Shared stylesheet identifier and injection helper for the in-page Web pet carrier. */
 
 /** DOM element id of the injected Web pet carrier stylesheet. */
-export const WEB_PET_CARRIER_STYLE_ID = 'avenlo-web-pet-styles'
+const WEB_PET_CARRIER_STYLE_ID = 'avenlo-web-pet-styles'
 
 /** DOM element id of the hidden SVG alpha-floor cleanup filter for VP9 transparent videos. */
-export const WEB_PET_CARRIER_FILTER_ID = 'avenlo-web-pet-alpha-filter'
+const WEB_PET_CARRIER_FILTER_ID = 'avenlo-web-pet-alpha-filter'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
+const PET_OVERLAY_INTERACTIVE_PARTS = ['hitbox', 'bubble', 'dock', 'feed-tray', 'call', 'chat', 'action-picker'] as const
+
+const PET_OVERLAY_PANEL_SELECTOR =
+  '[data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]'
+
+const PET_HIDDEN_ANCESTORS = ['[data-sidebar-overlay]', PET_OVERLAY_PANEL_SELECTOR] as const
+
+const PET_HIDDEN_PARTS_SELECTOR = PET_HIDDEN_ANCESTORS.flatMap(ancestor =>
+  PET_OVERLAY_INTERACTIVE_PARTS.map(part => `    body:has(${ancestor}) .avenlo-web-pet-${part}`),
+).join(',\n')
+
 /** Injected CSS rules for the floating Web pet stage, bubble, dock, call bar, and chat input. */
-export const WEB_PET_CARRIER_CSS = `
+const WEB_PET_CARRIER_CSS = `
     .avenlo-web-pet-root {
       box-sizing: border-box;
       position: fixed;
@@ -156,18 +167,15 @@ export const WEB_PET_CARRIER_CSS = `
       transition: opacity 120ms ease-out, background-color 120ms ease-out, color 120ms ease-out;
     }
     .avenlo-web-pet-bubble-close:hover,
-    .avenlo-web-pet-bubble-close:focus-visible {
+    .avenlo-web-pet-bubble-close:focus-visible,
+    body[data-ds-dark-theme] .avenlo-web-pet-bubble-close:hover,
+    body[data-ds-dark-theme] .avenlo-web-pet-bubble-close:focus-visible {
       opacity: 1;
       background: var(--dsw-alias-interactive-bg-hover);
       color: var(--dsw-alias-label-primary);
     }
     body[data-ds-dark-theme] .avenlo-web-pet-bubble-close {
       color: var(--dsw-alias-label-secondary);
-    }
-    body[data-ds-dark-theme] .avenlo-web-pet-bubble-close:hover,
-    body[data-ds-dark-theme] .avenlo-web-pet-bubble-close:focus-visible {
-      background: var(--dsw-alias-interactive-bg-hover);
-      color: var(--dsw-alias-label-primary);
     }
     .avenlo-web-pet-bubble-close:focus-visible {
       outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -291,8 +299,8 @@ export const WEB_PET_CARRIER_CSS = `
       place-items: center;
       pointer-events: none;
       translate: var(--pet-gaze-x, 0px) 0;
-      rotate: var(--pet-gaze-rot, 0deg);
-      transition: translate 140ms ease-out, rotate 140ms ease-out;
+      rotate: 0deg;
+      transition: translate 140ms ease-out;
     }
     .avenlo-web-pet-stage[data-drop-active="true"] {
       outline: 2px dashed var(--dsw-alias-brand-primary);
@@ -592,10 +600,6 @@ export const WEB_PET_CARRIER_CSS = `
     .avenlo-web-pet-root[data-landscape-stage="true"] .avenlo-web-pet-hitbox {
       inset: 4% 16% 4%;
     }
-    .avenlo-web-pet-hitbox:focus-visible {
-      outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-      outline-offset: 2px;
-    }
     .avenlo-web-pet-hitbox:active {
       cursor: grabbing;
     }
@@ -603,25 +607,12 @@ export const WEB_PET_CARRIER_CSS = `
       opacity: 0.18;
       pointer-events: none !important;
     }
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-root {
+    body:has(${PET_OVERLAY_PANEL_SELECTOR}) .avenlo-web-pet-root {
       opacity: 0;
       visibility: hidden;
       pointer-events: none !important;
     }
-    body:has([data-sidebar-overlay]) .avenlo-web-pet-hitbox,
-    body:has([data-sidebar-overlay]) .avenlo-web-pet-bubble,
-    body:has([data-sidebar-overlay]) .avenlo-web-pet-dock,
-    body:has([data-sidebar-overlay]) .avenlo-web-pet-feed-tray,
-    body:has([data-sidebar-overlay]) .avenlo-web-pet-call,
-    body:has([data-sidebar-overlay]) .avenlo-web-pet-chat,
-    body:has([data-sidebar-overlay]) .avenlo-web-pet-action-picker,
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-hitbox,
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-bubble,
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-dock,
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-feed-tray,
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-call,
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-chat,
-    body:has([data-avenlo-life-hero], [data-avenlo-companion-page], [data-shortcut-modal="settings"], [data-session-aggregate-host="popover"]) .avenlo-web-pet-action-picker {
+${PET_HIDDEN_PARTS_SELECTOR} {
       pointer-events: none !important;
     }
     .avenlo-web-pet-hold {
@@ -750,10 +741,6 @@ export const WEB_PET_CARRIER_CSS = `
     .avenlo-web-pet-feed-item:active {
       transform: scale(0.95);
     }
-    .avenlo-web-pet-feed-item:focus-visible {
-      outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-      outline-offset: 2px;
-    }
     @media (hover: hover) and (pointer: fine) {
       .avenlo-web-pet-feed-item:hover {
         background: var(--dsw-alias-interactive-bg-hover-accent);
@@ -834,14 +821,17 @@ export const WEB_PET_CARRIER_CSS = `
     .avenlo-web-pet-btn-muted {
       color: var(--dsw-alias-label-secondary);
     }
+    .avenlo-web-pet-btn.avenlo-web-pet-bubble-confirm,
+    .avenlo-web-pet-btn.avenlo-web-pet-bubble-speech-btn {
+      border: 0.5px solid var(--dsw-alias-border-l2);
+      background: var(--dsw-alias-bg-layer-2);
+      font-weight: 500;
+    }
     .avenlo-web-pet-btn.avenlo-web-pet-bubble-confirm {
       min-height: 26px;
       padding: 2px 10px;
-      border: 0.5px solid var(--dsw-alias-border-l2);
-      background: var(--dsw-alias-bg-layer-2);
       color: var(--dsw-alias-label-primary);
       font-size: 12px;
-      font-weight: 500;
       line-height: 18px;
     }
     .avenlo-web-pet-btn.avenlo-web-pet-bubble-speech-btn {
@@ -849,11 +839,8 @@ export const WEB_PET_CARRIER_CSS = `
       min-height: 22px;
       padding: 1px 9px;
       margin-left: auto;
-      border: 0.5px solid var(--dsw-alias-border-l2);
-      background: var(--dsw-alias-bg-layer-2);
       color: var(--dsw-alias-label-secondary);
       font-size: 11px;
-      font-weight: 500;
       line-height: 16px;
     }
     .avenlo-web-pet-btn-active,
@@ -883,11 +870,15 @@ export const WEB_PET_CARRIER_CSS = `
         transform: translateY(0);
         pointer-events: auto;
       }
-      .avenlo-web-pet-btn:hover:not(:disabled) {
+      .avenlo-web-pet-btn:hover:not(:disabled),
+      body[data-ds-dark-theme] .avenlo-web-pet-btn:hover:not(:disabled) {
         background: var(--dsw-alias-interactive-bg-hover-accent);
         color: var(--dsw-alias-brand-primary);
       }
-      .avenlo-web-pet-btn.avenlo-web-pet-bubble-confirm:hover:not(:disabled) {
+      .avenlo-web-pet-btn.avenlo-web-pet-bubble-confirm:hover:not(:disabled),
+      .avenlo-web-pet-btn.avenlo-web-pet-bubble-speech-btn:hover:not(:disabled),
+      body[data-ds-dark-theme] .avenlo-web-pet-btn.avenlo-web-pet-bubble-confirm:hover:not(:disabled),
+      body[data-ds-dark-theme] .avenlo-web-pet-btn.avenlo-web-pet-bubble-speech-btn:hover:not(:disabled) {
         border-color: var(--dsw-alias-border-l3);
         background: var(--dsw-alias-interactive-bg-hover);
         color: var(--dsw-alias-label-primary);
@@ -897,23 +888,8 @@ export const WEB_PET_CARRIER_CSS = `
         background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent);
         color: var(--dsw-alias-brand-primary);
       }
-      .avenlo-web-pet-btn.avenlo-web-pet-bubble-speech-btn:hover:not(:disabled) {
-        border-color: var(--dsw-alias-border-l3);
-        background: var(--dsw-alias-interactive-bg-hover);
-        color: var(--dsw-alias-label-primary);
-      }
       .avenlo-web-pet-btn-muted:hover:not(:disabled),
       body[data-ds-dark-theme] .avenlo-web-pet-btn-muted:hover:not(:disabled) {
-        background: var(--dsw-alias-interactive-bg-hover);
-        color: var(--dsw-alias-label-primary);
-      }
-      body[data-ds-dark-theme] .avenlo-web-pet-btn:hover:not(:disabled) {
-        background: var(--dsw-alias-interactive-bg-hover-accent);
-        color: var(--dsw-alias-brand-primary);
-      }
-      body[data-ds-dark-theme] .avenlo-web-pet-btn.avenlo-web-pet-bubble-confirm:hover:not(:disabled),
-      body[data-ds-dark-theme] .avenlo-web-pet-btn.avenlo-web-pet-bubble-speech-btn:hover:not(:disabled) {
-        border-color: var(--dsw-alias-border-l3);
         background: var(--dsw-alias-interactive-bg-hover);
         color: var(--dsw-alias-label-primary);
       }
@@ -932,6 +908,8 @@ export const WEB_PET_CARRIER_CSS = `
     .avenlo-web-pet-btn:active:not(:disabled) {
       transform: scale(0.96);
     }
+    .avenlo-web-pet-hitbox:focus-visible,
+    .avenlo-web-pet-feed-item:focus-visible,
     .avenlo-web-pet-btn:focus-visible,
     .avenlo-web-pet-chat:focus-within {
       outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -1253,64 +1231,50 @@ export const WEB_PET_CARRIER_CSS = `
     }
   `
 
+function createSvgEl<K extends keyof SVGElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string>,
+  children: readonly SVGElement[] = [],
+): SVGElementTagNameMap[K] {
+  const el = document.createElementNS(SVG_NS, tag)
+  for (const [key, value] of Object.entries(attrs)) {
+    el.setAttribute(key, value)
+  }
+  for (const child of children) {
+    el.appendChild(child)
+  }
+  return el
+}
+
 function ensureAlphaFilter(): void {
   if (typeof document === 'undefined' || document.getElementById(WEB_PET_CARRIER_FILTER_ID)) {
     return
   }
-  const svg = document.createElementNS(SVG_NS, 'svg')
-  svg.id = WEB_PET_CARRIER_FILTER_ID
-  svg.setAttribute('aria-hidden', 'true')
-  svg.setAttribute('width', '0')
-  svg.setAttribute('height', '0')
-  svg.setAttribute('style', 'position:fixed;width:0;height:0;overflow:hidden;pointer-events:none;visibility:hidden')
-  const defs = document.createElementNS(SVG_NS, 'defs')
-  const lightFilter = document.createElementNS(SVG_NS, 'filter')
-  lightFilter.id = 'avenlo-web-pet-alpha-clean'
-  lightFilter.setAttribute('color-interpolation-filters', 'sRGB')
-  const lightTransfer = document.createElementNS(SVG_NS, 'feComponentTransfer')
-  const lightFuncA = document.createElementNS(SVG_NS, 'feFuncA')
-  lightFuncA.setAttribute('type', 'linear')
-  lightFuncA.setAttribute('slope', '1.03')
-  lightFuncA.setAttribute('intercept', '-0.02')
-  lightTransfer.appendChild(lightFuncA)
-  lightFilter.appendChild(lightTransfer)
-  defs.appendChild(lightFilter)
-
-  const darkFilter = document.createElementNS(SVG_NS, 'filter')
-  darkFilter.id = 'avenlo-web-pet-alpha-clean-dark'
-  darkFilter.setAttribute('color-interpolation-filters', 'sRGB')
-
-  const erode = document.createElementNS(SVG_NS, 'feMorphology')
-  erode.setAttribute('in', 'SourceAlpha')
-  erode.setAttribute('operator', 'erode')
-  erode.setAttribute('radius', '1.2')
-  erode.setAttribute('result', 'erodedAlpha')
-
-  const blur = document.createElementNS(SVG_NS, 'feGaussianBlur')
-  blur.setAttribute('in', 'erodedAlpha')
-  blur.setAttribute('stdDeviation', '0.55')
-  blur.setAttribute('result', 'softAlpha')
-
-  const darkTransfer = document.createElementNS(SVG_NS, 'feComponentTransfer')
-  darkTransfer.setAttribute('in', 'softAlpha')
-  darkTransfer.setAttribute('result', 'tightAlpha')
-  const darkFuncA = document.createElementNS(SVG_NS, 'feFuncA')
-  darkFuncA.setAttribute('type', 'linear')
-  darkFuncA.setAttribute('slope', '2.2')
-  darkFuncA.setAttribute('intercept', '-0.65')
-  darkTransfer.appendChild(darkFuncA)
-
-  const composite = document.createElementNS(SVG_NS, 'feComposite')
-  composite.setAttribute('in', 'SourceGraphic')
-  composite.setAttribute('in2', 'tightAlpha')
-  composite.setAttribute('operator', 'in')
-
-  darkFilter.appendChild(erode)
-  darkFilter.appendChild(blur)
-  darkFilter.appendChild(darkTransfer)
-  darkFilter.appendChild(composite)
-  defs.appendChild(darkFilter)
-  svg.appendChild(defs)
+  const hiddenSvgStyle = 'position:fixed;width:0;height:0;overflow:hidden;pointer-events:none;visibility:hidden'
+  const lightFilter = createSvgEl(
+    'filter',
+    { id: 'avenlo-web-pet-alpha-clean', 'color-interpolation-filters': 'sRGB' },
+    [createSvgEl('feComponentTransfer', {}, [createSvgEl('feFuncA', { type: 'linear', slope: '1.03', intercept: '-0.02' })])],
+  )
+  const darkFilter = createSvgEl(
+    'filter',
+    { id: 'avenlo-web-pet-alpha-clean-dark', 'color-interpolation-filters': 'sRGB' },
+    [
+      createSvgEl('feMorphology', { in: 'SourceAlpha', operator: 'erode', radius: '1.2', result: 'erodedAlpha' }),
+      createSvgEl('feGaussianBlur', { in: 'erodedAlpha', stdDeviation: '0.55', result: 'softAlpha' }),
+      createSvgEl(
+        'feComponentTransfer',
+        { in: 'softAlpha', result: 'tightAlpha' },
+        [createSvgEl('feFuncA', { type: 'linear', slope: '2.2', intercept: '-0.65' })],
+      ),
+      createSvgEl('feComposite', { in: 'SourceGraphic', in2: 'tightAlpha', operator: 'in' }),
+    ],
+  )
+  const svg = createSvgEl(
+    'svg',
+    { id: WEB_PET_CARRIER_FILTER_ID, 'aria-hidden': 'true', width: '0', height: '0', style: hiddenSvgStyle },
+    [createSvgEl('defs', {}, [lightFilter, darkFilter])],
+  )
   document.body.appendChild(svg)
 }
 

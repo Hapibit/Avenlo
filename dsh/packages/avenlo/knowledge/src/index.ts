@@ -4,11 +4,13 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge
  */
 
-export { apply, Config, name } from './codfish.ts'
+export { apply, Config, name } from './raglite.ts'
 
 export type {
   BailianRerankModel,
   BailianRerankSettings,
+  CitationPreviewRequest,
+  CitationPreviewResult,
   KnowledgeChunk,
   KnowledgeFileDiagnostic,
   KnowledgeFileDetail,
@@ -50,10 +52,10 @@ export type {
 export {
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_INDEXED_FILES,
-  IGNORED_DIRECTORY_NAMES,
-} from './store.ts'
-export { WorkspaceKnowledgeManager, WorkspaceKnowledgeStore } from './codfish/backend.ts'
-export type { KnowledgeSearchOptions, KnowledgeSyncOptions } from './store.ts'
+} from './access.ts'
+export type { KnowledgeSearchOptions, KnowledgeSyncOptions } from './access.ts'
+export { createRagliteLibraryManager } from './raglite/multi-access.ts'
+export { createNodeRagliteEngine, RagliteWorkspaceStore } from './raglite/store.ts'
 export {
   MAX_DOCUMENT_OUTLINE_ENTRIES,
   MAX_OFFICE_UNCOMPRESSED_BYTES,
@@ -61,13 +63,15 @@ export {
   MAX_PDF_OUTLINE_ENTRIES,
   PDF_OCR_REQUIRED_DIAGNOSTIC,
   buildPdfPageSectionMap,
+  detectKnowledgeFormat,
   detectVisualDensePdfPage,
   extractDocumentOutline,
   extractPdfOutline,
   extractPdfPages,
+  parseDocumentBytes,
+  readDocumentSlice,
   yieldToEventLoop,
 } from './parsers.ts'
-export { detectKnowledgeFormat, parseDocumentBytes, readDocumentSlice } from './codfish/import.ts'
 export type {
   DetectVisualDensePdfPageOptions,
   DocumentSliceOutput,
@@ -79,6 +83,27 @@ export type {
 } from './parsers.ts'
 export { verifyCitationSpans } from './raglite/citations.ts'
 export type { CitationSpanCheckResult } from './raglite/citations.ts'
+export { locateCitationQuoteSpan, readCitationPreview } from './raglite/citation-grounding.ts'
+export type { CitationPreviewDeps, CitationQuoteSpanMatch, CitationQuoteSpanOptions } from './raglite/citation-grounding.ts'
+export {
+  LibraryFolderWatcher,
+  createLinkedFolderLibraryHandlers,
+  linkedFolderTag,
+  linkedLogicalPrefix,
+  purgeLinkedFolderDocuments,
+  readLinkedFolderState,
+  resolveLinkedDiskFile,
+  syncLinkedFolder,
+  validateLinkedFolderPath,
+} from './raglite/folder-watcher.ts'
+export type {
+  LibraryFolderWatcherOptions,
+  LinkedFolderControllerDeps,
+  LinkedFolderEntryState,
+  LinkedFolderStoreTarget,
+  LinkedFolderSyncResult,
+  ValidateLinkedFolderOptions,
+} from './raglite/folder-watcher.ts'
 export {
   prepareKnowledgeChunk,
   rankKnowledgeChunks,

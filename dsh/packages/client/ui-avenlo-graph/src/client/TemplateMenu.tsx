@@ -1,10 +1,11 @@
 /** Picker that starts a canvas from one of the layered or diagram templates. */
-import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
-import { useEffect, useRef } from 'react'
+import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useRef } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { moveMenuFocus } from './graph-tab-helpers.ts'
+import { clampOverlayMenu, moveMenuFocus } from './graph-tab-helpers.ts'
 import { DIAGRAM_TEMPLATES, LAYERED_DIAGRAM_TEMPLATES, type DiagramTemplateId } from './templates.ts'
+import { useOverlayMenuDismiss } from './useOverlayMenuDismiss.ts'
 import css from './TemplateMenu.module.css'
 
 export interface TemplateMenuLabels {
@@ -39,16 +40,7 @@ export interface TemplateMenuProps {
 
 const MENU_WIDTH = 220
 const MENU_HEIGHT = 560
-const VIEWPORT_MARGIN = 8
 const LAYERED_SET: ReadonlySet<DiagramTemplateId> = new Set(LAYERED_DIAGRAM_TEMPLATES)
-
-function clamp(x: number, y: number): { left: number; top: number } {
-  if (typeof window === 'undefined') return { left: x, top: y }
-  return {
-    left: Math.max(VIEWPORT_MARGIN, Math.min(x, window.innerWidth - MENU_WIDTH - VIEWPORT_MARGIN)),
-    top: Math.max(VIEWPORT_MARGIN, Math.min(y, window.innerHeight - MENU_HEIGHT - VIEWPORT_MARGIN)),
-  }
-}
 
 function TemplateIcon({ id }: { id: DiagramTemplateId }): React.JSX.Element {
   switch (id) {
@@ -94,42 +86,15 @@ function TemplateIcon({ id }: { id: DiagramTemplateId }): React.JSX.Element {
 /** Anchored template picker; the host swaps in the chosen starter canvas. */
 export function TemplateMenu({ x, y, labels, onPick, onClose }: TemplateMenuProps): React.JSX.Element {
   const menuRef = useRef<HTMLDivElement>(null)
-  const previousFocusRef = useRef<HTMLElement | null>(null)
-  const { left, top } = clamp(x, y)
+  const { left, top } = clampOverlayMenu(x, y, MENU_WIDTH, MENU_HEIGHT)
   const classicTemplates = DIAGRAM_TEMPLATES.filter(id => !LAYERED_SET.has(id))
 
-  useEffect(() => {
-    const onPointerDown = (event: MouseEvent): void => {
-      if (menuRef.current?.contains(event.target as Node) !== true) onClose()
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onClose()
-      const prev = previousFocusRef.current
-      if (prev !== null && prev.isConnected) prev.focus({ preventScroll: true })
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [onClose])
-
-  useEffect(() => {
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    menuRef.current?.focus({ preventScroll: true })
-    return () => {
-      const prev = previousFocusRef.current
-      const active = document.activeElement
-      const shouldRestore = active === null || active === document.body || menuRef.current?.contains(active) === true
-      if (prev !== null && prev.isConnected && shouldRestore) {
-        prev.focus({ preventScroll: true })
-      }
-    }
-  }, [])
+  useOverlayMenuDismiss({
+    open: true,
+    menuRef,
+    onClose,
+    restorePreviousFocus: true,
+  })
 
   return createPortal((
     <MenuSurface

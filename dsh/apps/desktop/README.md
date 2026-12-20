@@ -62,6 +62,10 @@ Command registration is optional after installing Desktop. Use **Manage dsh Comm
 
 ## Closing the window and quitting
 
+Start Skydive from the sidebar or with `Ctrl/Cmd+Shift+Space`. It uses a separate live Bailian call. Only previously approved windows can be shared. The blue cloud responds to the voice level. Its microphone button mutes or resumes audio and reconnects an offline call. Stop revokes task access and mutes the call. Select × to hang up or double-press Esc in the focused bar for emergency revocation.
+
+On Windows, Skydive shares the system mouse. With target highlighting enabled, the pointer briefly moves from the cloud to the position read back after a verified foreground mouse action. A ripple marks a click. This does not establish that the target app accepted it. If the bar reports background execution or unavailable input takeover, use Stop.
+
 Closing the main window (macOS close button and ⌘W; Windows ×, Alt+F4, and the taskbar Close window command) hides it directly to the background. The page and the Host keep running, tasks continue, and the next show presents the same document with its session, drafts, and scroll position; a fullscreen macOS window leaves fullscreen before hiding. The window returns through the Dock icon, a second launch, or `dsh://open` on macOS, and through the tray on Windows. Minimize is unchanged.
 
 Windows keeps a tray icon for the whole run. Its tooltip is the product name (`Avenlo`), a single click shows and focuses the window, and the context menu offers **Open Avenlo** and **Quit Avenlo** in the shell locale. Closing the window hides directly to the tray without a confirmation modal and sends no system notification; an open shell update dialog is focused instead. The tray bitmaps are `resources/tray-windows.ico`, rendered from `resources/icon-windows.svg` at 16, 20, 24, 32, 40, 48, and 64 pixels by `pnpm run render:tray-icon`, and packaged as `resources/tray.ico`. macOS ships no menu bar icon.

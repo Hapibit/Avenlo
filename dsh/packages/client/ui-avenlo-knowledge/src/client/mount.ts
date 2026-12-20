@@ -1,4 +1,5 @@
 /** Mount the workspace knowledge controls in the Session header and system settings. */
+import type { ComponentProps } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-avenlo-knowledge/remote'
@@ -9,7 +10,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
-import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import { getOptionalMethod, pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import { KnowledgeEntry } from './KnowledgeEntry.tsx'
 import { KnowledgeSettings } from './KnowledgeSettingsPage.tsx'
 import { en, NS, zh } from './locales.ts'
@@ -82,10 +84,7 @@ function registerKnowledgeUi(innerCtx: Context): void {
     const trimmed = prompt.trim()
     if (trimmed.length === 0) return
     try {
-      const readService = (name: string): unknown => {
-        const getter: unknown = Reflect.get(innerCtx, 'get')
-        return typeof getter === 'function' ? Reflect.apply(getter, innerCtx, [name]) : undefined
-      }
+      const readService = (name: string): unknown => getOptionalMethod(innerCtx, 'get')?.call(innerCtx, name)
       const sessions = readService('sessions') as {
         using?: <T>(
           id: string,
@@ -112,7 +111,11 @@ function registerKnowledgeUi(innerCtx: Context): void {
         const inputFor = conversation.input.for?.bind(conversation.input)
         await sessions.using(sessionId, { source: 'avenloKnowledge' }, (reference) => {
           initDraft(reference.binding, { prompt: trimmed, whenDraftExists: 'append' })
-          try { inputFor?.(reference.binding.ctx)?.focus?.() } catch { /* Composer may not be mounted yet. */ }
+          try {
+            inputFor?.(reference.binding.ctx)?.focus?.()
+          } catch (error) {
+            innerCtx.logger.debug('knowledge citation composer focus failed: %s', error)
+          }
           return Promise.resolve()
         })
         return
@@ -130,90 +133,77 @@ function registerKnowledgeUi(innerCtx: Context): void {
         sessionInput.setDraft(nextDraft)
         sessionInput.focus?.()
       }
-    } catch {
-      // Composer prefill degrades silently when the session or conversation service is unavailable.
+    } catch (error) {
+      innerCtx.logger.debug('knowledge citation composer prefill degraded: %s', error)
     }
   }
   const remoteApi: Partial<typeof innerCtx.remote.avenloKnowledge> = innerCtx.remote.avenloKnowledge
-  const {
-    listLibraries,
-    createLibrary,
-    renameLibrary,
-    deleteLibrary,
-    workspaceLibraries,
-    setWorkspaceLibraries,
-    libraryStatus,
-    libraryFiles,
-    syncLibrary,
-    searchLibrary,
-    removeLibraryOriginal,
-  } = remoteApi
-  const libraries: KnowledgeLibraryActions | undefined = typeof listLibraries === 'function'
-    && typeof createLibrary === 'function'
-    && typeof renameLibrary === 'function'
-    && typeof deleteLibrary === 'function'
-    && typeof workspaceLibraries === 'function'
-    && typeof setWorkspaceLibraries === 'function'
-    && typeof libraryStatus === 'function'
-    && typeof libraryFiles === 'function'
-    && typeof syncLibrary === 'function'
-    && typeof searchLibrary === 'function'
-    && typeof removeLibraryOriginal === 'function'
-    ? {
-      listLibraries: signal => unwrapKnowledgeRemote(listLibraries(signal)),
-      createLibrary: (name, signal) => unwrapKnowledgeRemote(createLibrary(name, signal)),
-      renameLibrary: (libraryId, name, signal) => unwrapKnowledgeRemote(renameLibrary(libraryId, name, signal)),
-      deleteLibrary: (libraryId, signal) => unwrapKnowledgeRemote(deleteLibrary(libraryId, signal)),
-      workspaceLibraries: (workspaceId, signal) => unwrapKnowledgeRemote(workspaceLibraries(workspaceId, signal)),
-      setWorkspaceLibraries: (workspaceId, attachedLibraryIds, defaultLibraryId, signal) =>
-        unwrapKnowledgeRemote(setWorkspaceLibraries(workspaceId, attachedLibraryIds, defaultLibraryId, signal)),
-      libraryStatus: (libraryId, signal) => unwrapKnowledgeRemote(libraryStatus(libraryId, signal)),
-      libraryFiles: (libraryId, offset, limit, signal) => unwrapKnowledgeRemote(libraryFiles(libraryId, offset, limit, signal)),
-      syncLibrary: (libraryId, workspaceId, signal) => unwrapKnowledgeRemote(syncLibrary(libraryId, workspaceId, signal)),
-      searchLibrary: (libraryId, query, signal, filter, workspaceId) =>
-        unwrapKnowledgeRemote(searchLibrary(libraryId, query, filter, workspaceId, signal)),
-      removeLibraryOriginal: (libraryId, path, expectedSha256, expectedRevisionId, signal) =>
-        unwrapKnowledgeRemote(removeLibraryOriginal(libraryId, path, expectedSha256, expectedRevisionId, signal)),
-    }
-    : undefined
+  const wrapRemote = <Args extends unknown[], R>(
+    fn: ((...args: Args) => Promise<RemoteResult<R>>) | undefined,
+  ): ((...args: Args) => Promise<R>) | undefined =>
+    typeof fn === 'function' ? (...args) => unwrapKnowledgeRemote(fn(...args)) : undefined
+
+  const libraries = buildLibrariesActions(remoteApi, wrapRemote)
   const profile = innerCtx.configForms.get<KnowledgeProfileConfig>('avenlo-knowledge')
   const embedding = createEmbeddingSettings(profile)
   const rerank = createRerankSettings(profile)
   const ocr = createOcrSettings(profile)
   const localPdfOcrStatus: NonNullable<KnowledgeSettingsInjected['localPdfOcrStatus']> = (signal) => {
-    const readStatus = remoteApi.localPdfOcrStatus
-    if (typeof readStatus !== 'function') {
-      return Promise.resolve({ source: 'none', bundledAvailable: false })
-    }
-    return unwrapKnowledgeRemote(readStatus(signal))
+    const readStatus = wrapRemote(remoteApi.localPdfOcrStatus)
+    return readStatus === undefined
+      ? Promise.resolve({ source: 'none', bundledAvailable: false })
+      : readStatus(signal)
   }
+  const readCitationPreview = wrapRemote(remoteApi.readCitationPreview)
+  const syncSession = wrapRemote(remoteApi.sync)
+  const syncWorkspaceRemote = wrapRemote(remoteApi.syncWorkspace)
+  const resyncControllers = new Set<AbortController>()
+  innerCtx.effect(() => () => {
+    for (const controller of resyncControllers) controller.abort()
+    resyncControllers.clear()
+  }, 'avenlo-knowledge: abort active citation resyncs')
+  const resyncTurnCitation: ComponentProps<typeof KnowledgeTurnCitations>['onResync'] =
+    libraries !== undefined || syncWorkspaceRemote !== undefined || syncSession !== undefined
+      ? async (citation, citationSessionId) => {
+        const controller = new AbortController()
+        resyncControllers.add(controller)
+        try {
+          if (citation.libraryId !== undefined && libraries !== undefined) {
+            await libraries.syncLibrary(
+              citation.libraryId,
+              citation.workspaceId !== '' ? citation.workspaceId : undefined,
+              controller.signal,
+            )
+            return
+          }
+          if (citation.workspaceId !== '' && syncWorkspaceRemote !== undefined) {
+            await syncWorkspaceRemote(citation.workspaceId, undefined, controller.signal)
+            return
+          }
+          if (citationSessionId !== undefined && syncSession !== undefined) {
+            await syncSession(citationSessionId, controller.signal)
+          }
+        } finally {
+          resyncControllers.delete(controller)
+        }
+      }
+      : undefined
   const openSettings = (): void => {
     try {
-      const readEntries: unknown = Reflect.get(innerCtx.slots, 'entries')
-      if (typeof readEntries !== 'function') return
-      const entries: unknown = Reflect.apply(readEntries, innerCtx.slots, ['sidebar.settings'])
+      const entries = getOptionalMethod(innerCtx.slots, 'entries')?.call(innerCtx.slots, 'sidebar.settings')
       if (!Array.isArray(entries) || entries.length === 0) return
       const first: unknown = entries[0]
-      if (first === null || typeof first !== 'object') return
-      const store: unknown = Reflect.get(first, 'store')
-      if (store === null || typeof store !== 'object') return
-      const createStore: unknown = Reflect.get(store, 'create')
-      if (typeof createStore !== 'function') return
-      const instance: unknown = Reflect.apply(createStore, store, [])
-      if (instance === null || typeof instance !== 'object') return
-      const actions: unknown = Reflect.get(instance, 'actions')
-      if (actions === null || typeof actions !== 'object') return
-      const openSection: unknown = Reflect.get(actions, 'openSection')
-      if (typeof openSection === 'function') {
-        Reflect.apply(openSection, actions, ['avenlo-knowledge'])
+      const store: unknown = typeof first === 'object' && first !== null ? Reflect.get(first, 'store') : undefined
+      const instance = getOptionalMethod(store, 'create')?.call(store)
+      const actions: unknown = typeof instance === 'object' && instance !== null ? Reflect.get(instance, 'actions') : undefined
+      const openSection = getOptionalMethod(actions, 'openSection')
+      if (openSection !== undefined) {
+        openSection.call(actions, 'avenlo-knowledge')
         return
       }
-      const openModal: unknown = Reflect.get(actions, 'open')
-      if (typeof openModal === 'function') {
-        Reflect.apply(openModal, actions, [])
-      }
-    } catch {
-      // Settings shell may be absent in isolated test harnesses.
+      getOptionalMethod(actions, 'open')?.call(actions)
+    } catch (error) {
+      innerCtx.logger.debug('knowledge settings shell open skipped: %s', error)
     }
   }
   const provideActions = (): KnowledgeEntryInjected => ({
@@ -230,13 +220,16 @@ function registerKnowledgeUi(innerCtx: Context): void {
     embeddingSettings: embedding.store,
     ocrSettings: ocr.store,
     localPdfOcrStatus,
-    ...(libraries === undefined ? {} : {
-      libraries: {
-        workspaceLibraries: libraries.workspaceLibraries,
-        setWorkspaceLibraries: libraries.setWorkspaceLibraries,
-        listLibraries: libraries.listLibraries,
-        createLibrary: libraries.createLibrary,
-      },
+    ...pickDefined({
+      readCitationPreview,
+      libraries: libraries === undefined
+        ? undefined
+        : {
+          workspaceLibraries: libraries.workspaceLibraries,
+          setWorkspaceLibraries: libraries.setWorkspaceLibraries,
+          listLibraries: libraries.listLibraries,
+          createLibrary: libraries.createLibrary,
+        },
     }),
     workspaceActions: {
       status: workspaceStatus,
@@ -266,7 +259,12 @@ function registerKnowledgeUi(innerCtx: Context): void {
     name: 'conversation.chat.turnTail',
     id: 'avenlo-knowledge-citations',
     locale: NS,
-    inject: () => ({ renderOriginal, prefillDraft, hooks: { activeSession: settingsSession } }),
+    inject: () => ({
+      renderOriginal,
+      prefillDraft,
+      ...pickDefined({ readCitationPreview, onResync: resyncTurnCitation }),
+      hooks: { activeSession: settingsSession },
+    }),
   }, KnowledgeTurnCitations))
   const ragflow: NonNullable<KnowledgeSettingsInjected['ragflow']> = {
     profile,
@@ -285,31 +283,18 @@ function registerKnowledgeUi(innerCtx: Context): void {
     label: () => t('settingsTitle'),
     inject: () => ({
       ragflow,
-      ...(libraries === undefined ? {} : { libraries }),
+      ...pickDefined({ libraries }),
       workspaceStatus,
       watchWorkspaceStatus,
       syncWorkspace,
       searchWorkspaceIndex,
       uploadWorkspaceFile,
       renderOriginal,
-      discoverLocalEmbeddings: (signal) => {
-        const discover = remoteApi.discoverLocalEmbeddings
-        if (typeof discover !== 'function') {
-          return Promise.resolve([])
-        }
-        return unwrapKnowledgeRemote(discover(signal))
-      },
-      testEmbeddingConnection: (request, signal) => {
-        const probe = remoteApi.testEmbeddingConnection
-        if (typeof probe !== 'function') {
-          return Promise.resolve({
-            ok: false,
-            latencyMs: 0,
-            error: t('embeddingProbeUnsupported'),
-          })
-        }
-        return unwrapKnowledgeRemote(probe(request, signal))
-      },
+      ...pickDefined({ readCitationPreview }),
+      discoverLocalEmbeddings: signal => wrapRemote(remoteApi.discoverLocalEmbeddings)?.(signal) ?? Promise.resolve([]),
+      testEmbeddingConnection: (request, signal) =>
+        wrapRemote(remoteApi.testEmbeddingConnection)?.(request, signal)
+          ?? Promise.resolve({ ok: false, latencyMs: 0, error: t('embeddingProbeUnsupported') }),
       localPdfOcrStatus,
       inspectLocalPdfOcr: (runtimeDirectory, modelDirectory, signal) =>
         unwrapKnowledgeRemote(innerCtx.remote.avenloKnowledge.inspectLocalPdfOcr(runtimeDirectory, modelDirectory, signal)),
@@ -331,4 +316,56 @@ function registerKnowledgeUi(innerCtx: Context): void {
       },
     }) satisfies KnowledgeSettingsInjected,
   }, KnowledgeSettings))
+}
+
+function buildLibrariesActions(
+  remoteApi: Partial<Context['remote']['avenloKnowledge']>,
+  wrapRemote: <Args extends unknown[], R>(
+    fn: ((...args: Args) => Promise<RemoteResult<R>>) | undefined,
+  ) => ((...args: Args) => Promise<R>) | undefined,
+): KnowledgeLibraryActions | undefined {
+  const listLibraries = wrapRemote(remoteApi.listLibraries)
+  const createLibrary = wrapRemote(remoteApi.createLibrary)
+  const renameLibrary = wrapRemote(remoteApi.renameLibrary)
+  const deleteLibrary = wrapRemote(remoteApi.deleteLibrary)
+  const workspaceLibraries = wrapRemote(remoteApi.workspaceLibraries)
+  const setWorkspaceLibraries = wrapRemote(remoteApi.setWorkspaceLibraries)
+  const libraryStatus = wrapRemote(remoteApi.libraryStatus)
+  const libraryFiles = wrapRemote(remoteApi.libraryFiles)
+  const syncLibrary = wrapRemote(remoteApi.syncLibrary)
+  const removeLibraryOriginal = wrapRemote(remoteApi.removeLibraryOriginal)
+  const searchLibraryFn = remoteApi.searchLibrary
+  const listLinkedFolders = wrapRemote(remoteApi.listLinkedFolders)
+  const linkLibraryFolder = wrapRemote(remoteApi.linkLibraryFolder)
+  const unlinkLibraryFolder = wrapRemote(remoteApi.unlinkLibraryFolder)
+  if (
+    listLibraries === undefined
+    || createLibrary === undefined
+    || renameLibrary === undefined
+    || deleteLibrary === undefined
+    || workspaceLibraries === undefined
+    || setWorkspaceLibraries === undefined
+    || libraryStatus === undefined
+    || libraryFiles === undefined
+    || syncLibrary === undefined
+    || removeLibraryOriginal === undefined
+    || typeof searchLibraryFn !== 'function'
+  ) {
+    return undefined
+  }
+  return {
+    listLibraries,
+    createLibrary,
+    renameLibrary,
+    deleteLibrary,
+    workspaceLibraries,
+    setWorkspaceLibraries,
+    libraryStatus,
+    libraryFiles,
+    syncLibrary,
+    removeLibraryOriginal,
+    ...pickDefined({ listLinkedFolders, linkLibraryFolder, unlinkLibraryFolder }),
+    searchLibrary: (libraryId, query, signal, filter, workspaceId) =>
+      unwrapKnowledgeRemote(searchLibraryFn(libraryId, query, filter, workspaceId, signal)),
+  }
 }

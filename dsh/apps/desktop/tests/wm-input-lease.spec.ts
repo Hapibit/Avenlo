@@ -19,6 +19,7 @@ import {
   type SpotlightWindowLike,
 } from '../src/ghost-spotlight.ts'
 import {
+  DEFAULT_MOUSE_DEADZONE_WINDOW_MS,
   HWND_MESSAGE,
   MODIFIER_VIRTUAL_KEYS,
   MOUSE_BUTTON_UP_FLAGS,
@@ -32,6 +33,7 @@ import {
   buildRawInputDeviceBuffer,
   createWmInputLease,
   parseRawInputBuffer,
+  stepMouseDeadzone,
   type WmInputInterruptEvent,
 } from '../src/wm-input-lease.ts'
 import { PET_IPC, type PetCoDriveHudEvent, type PetR2ConfirmPayload } from '../src/pet-ipc.ts'
@@ -193,11 +195,12 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       releasedModifiers: true,
     })
 
-    // Re-arm lease and verify VK_ESCAPE emergency stop
+    // Re-arm lease and verify VK_ESCAPE keeps custom hook alive for 600ms double_escape escalation
     expect(lease.startLease('sess-co-2')).toBe(true)
     expect(hookActive).toBe(true)
     registeredCallback!(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0))
-    expect(hookActive).toBe(false)
+    expect(hookActive).toBe(true)
+    expect(lease.isActive()).toBe(false)
     expect(releaseSpy).toHaveBeenCalledTimes(2)
     expect(interrupts).toHaveLength(2)
     expect(interrupts[1]!.elapsedMs).toBeGreaterThanOrEqual(0)
@@ -209,12 +212,23 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       releasedModifiers: true,
     })
 
+    // Second Esc within 600ms fires double_escape and tears down the custom hook
+    registeredCallback!(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0))
+    expect(hookActive).toBe(false)
+    expect(releaseSpy).toHaveBeenCalledTimes(3)
+    expect(interrupts).toHaveLength(3)
+    expect(interrupts[2]).toMatchObject({
+      sessionId: 'sess-co-2',
+      reason: 'double_escape',
+      releasedModifiers: true,
+    })
+
     // Clean stopLease when no interrupt occurred
     expect(lease.startLease('sess-co-3')).toBe(true)
     expect(hookActive).toBe(true)
     lease.stopLease()
     expect(hookActive).toBe(false)
-    expect(interrupts).toHaveLength(2)
+    expect(interrupts).toHaveLength(3)
 
     lease.dispose()
   })
@@ -533,7 +547,7 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
                 targetLabel: 'WeChat',
                 bounds: { x: 400, y: 300, w: 80, h: 32 },
                 ocrOrUiaSnippet: '发送',
-                pngBase64: Buffer.from('fake-png-bytes').toString('base64'),
+                pngBase64: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]), Buffer.from('IHDRfake-png-bytes')]).toString('base64'),
                 expiresAt: Date.now() + 60_000,
               },
             },
@@ -551,9 +565,10 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     bridgeRef.connect('http://127.0.0.1:4123/?token=abc', 'dsh=cookie')
     const sock = fakeSockets[0]!
     sock.emit('open')
-    expect(sock.sent).toHaveLength(2)
+    expect(sock.sent).toHaveLength(3)
     expect(JSON.parse(sock.sent[0]!)).toMatchObject({ endpoint: 'avenloObservation/watchCoDrive' })
     expect(JSON.parse(sock.sent[1]!)).toMatchObject({ endpoint: '$events' })
+    expect(JSON.parse(sock.sent[2]!)).toMatchObject({ endpoint: 'avenloObservation/watchSettings' })
 
     // 1. CoDrive spotlight frame activates lease + shows spotlight + updates Pet HUD
     sock.emit('message', JSON.stringify({
@@ -571,7 +586,7 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     expect(spotlight.isVisible()).toBe(true)
     expect(publishedCoDrive.at(-1)).toMatchObject({ active: true, sessionId: 'sess-1', phase: 'spotlight' })
 
-    // 2. Physical mouse input interrupts in <10ms, pauses Spotlight, shows "已暂停操作，鼠标交还给你",
+    // 2. Physical input immediately shows a pending state until the Host acknowledges the takeover,
     // and dispatches interruptCoDrive over the open WS mux socket (zero HTTP round-trip).
     triggerRawInput(makeRawMouseBuffer(0x200n))
     await flushMicrotasks()
@@ -582,7 +597,7 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       sessionId: 'sess-1',
       phase: 'paused',
       reason: 'wm_input',
-      hudText: CODRIVE_PAUSED_HUD_TEXT,
+      hudText: '正在接管，等待停止确认…',
     })
     const wsInterruptFrame = sock.sent
       .map(raw => JSON.parse(raw) as Record<string, unknown>)
@@ -604,7 +619,9 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       streamId: String(wsInterruptFrame!.streamId),
       error: { code: 'INTERNAL_ERROR', message: 'mux unavailable', details: {} },
     }))
-    await flushMicrotasks()
+    await vi.waitFor(() => {
+      expect(publishedCoDrive.at(-1)).toMatchObject({ hudText: CODRIVE_PAUSED_HUD_TEXT })
+    })
     const fallbackInterruptCalls = fetchCalls.filter(call => call.url.endsWith('/api/avenloObservation/interruptCoDrive'))
     expect(fallbackInterruptCalls).toHaveLength(1)
     expect((fallbackInterruptCalls[0]!.body.payload as { args: unknown }).args).toEqual({
@@ -635,13 +652,14 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
         },
       },
     }))
+    const expectedPngBase64 = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]), Buffer.from('IHDRfake-png-bytes')]).toString('base64')
     await vi.waitFor(() => {
       expect(presentedR2.at(-1)).toMatchObject({
         token: 'tok-r2-1',
         eventId: 'ev-r2-1',
         sessionId: 'sess-1',
         actionSummary: '点击「发送」',
-        previewDataUrl: `data:image/png;base64,${Buffer.from('fake-png-bytes').toString('base64')}`,
+        previewDataUrl: `data:image/png;base64,${expectedPngBase64}`,
       })
     })
     expect(publishedCoDrive.at(-1)).toMatchObject({ active: true, phase: 'escalate_prompt' })
@@ -1118,5 +1136,357 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('keeps Win32 WndProc Esc / double-Esc armed across pauseLease() and 1st Esc, disarming cleanly on stopLease()', async () => {
+    let fakeNow = 1000
+    let wndProc: ((hwnd: unknown, msg: number, wParam: bigint, lParam: bigint) => bigint) | undefined
+    let rawMode: 'esc' | 'mouse' = 'esc'
+    let unregCalls = 0
+    const interrupts: WmInputInterruptEvent[] = []
+    const flushMicrotasks = async (): Promise<void> => {
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+
+    const fakeKoffi = {
+      load: () => ({
+        func: (sig: string) => {
+          if (sig.includes('GetModuleHandleW')) return () => 0x1000n
+          if (sig.includes('RegisterClassExW')) return () => 1
+          if (sig.includes('CreateWindowExW')) return () => 0x5555n
+          if (sig.includes('DefWindowProcW')) return () => 0n
+          if (sig.includes('RegisterRawInputDevices')) {
+            return (buf: Uint8Array) => {
+              const flags = Buffer.from(buf).readUInt32LE(4)
+              if ((flags & 0x00000001) !== 0) unregCalls += 1 // RIDEV_REMOVE
+              return true
+            }
+          }
+          if (sig.includes('GetRawInputData')) {
+            return (_h: bigint, _cmd: number, pData: Uint8Array | null, pcbSize: Uint32Array) => {
+              const pkt = rawMode === 'esc' ? makeRawKeyboardBuffer(0x22n, VK_ESCAPE, 0) : makeRawMouseBuffer(0x22n)
+              if (pData === null) {
+                pcbSize[0] = pkt.byteLength
+                return 0
+              }
+              pData.set(pkt, 0)
+              pcbSize[0] = pkt.byteLength
+              return pkt.byteLength
+            }
+          }
+          if (sig.includes('SendInput')) return (count: number) => count
+          return () => 0
+        },
+      }),
+      address: (v: unknown) => (typeof v === 'bigint' ? v : 0x8000n),
+      proto: () => ({}),
+      pointer: () => ({}),
+      register: (cb: (hwnd: unknown, msg: number, wParam: bigint, lParam: bigint) => bigint) => {
+        wndProc = cb
+        return { id: 'cb-double-esc' }
+      },
+      unregister: () => {},
+    }
+
+    const lease = createWmInputLease({
+      platform: 'win32',
+      arch: 'x64',
+      doubleEscWindowMs: 600,
+      now: () => fakeNow,
+      loadKoffi: () => fakeKoffi,
+      onInterrupt: (ev) => { interrupts.push(ev) },
+    })
+
+    // 1. After 1st Esc during active lease, WM_INPUT stays armed so 2nd Esc < 600ms triggers double_escape + RIDEV_REMOVE.
+    expect(lease.startLease('win32-s1')).toBe(true)
+    rawMode = 'esc'
+    wndProc!(0x5555n, 0x00ff, 0n, 1n)
+    await flushMicrotasks()
+    expect(interrupts).toHaveLength(1)
+    expect(interrupts[0]?.reason).toBe('esc')
+    expect(lease.isActive()).toBe(false)
+    expect(unregCalls).toBe(0)
+
+    fakeNow = 1250
+    wndProc!(0x5555n, 0x00ff, 0n, 2n)
+    await flushMicrotasks()
+    expect(interrupts).toHaveLength(2)
+    expect(interrupts[1]?.reason).toBe('double_escape')
+    expect(unregCalls).toBe(1)
+
+    // 2. Across pauseLease() (between Skydive actions): mouse input is ignored, but Double-Esc < 600ms fires double_escape!
+    expect(lease.startLease('win32-s2')).toBe(true)
+    lease.pauseLease?.()
+    expect(lease.isActive()).toBe(false)
+    rawMode = 'mouse'
+    wndProc!(0x5555n, 0x00ff, 0n, 3n)
+    await flushMicrotasks()
+    expect(interrupts).toHaveLength(2)
+
+    rawMode = 'esc'
+    fakeNow = 2000
+    wndProc!(0x5555n, 0x00ff, 0n, 4n)
+    await flushMicrotasks()
+    expect(interrupts).toHaveLength(2) // 1st Esc while paused primes detector without spurious interrupt
+    fakeNow = 2300
+    wndProc!(0x5555n, 0x00ff, 0n, 5n)
+    await flushMicrotasks()
+    expect(interrupts).toHaveLength(3)
+    expect(interrupts[2]).toMatchObject({ sessionId: 'win32-s2', reason: 'double_escape' })
+    expect(unregCalls).toBe(2)
+
+    // 3. Explicit stopLease() disarms Esc watch completely.
+    expect(lease.startLease('win32-s3')).toBe(true)
+    lease.stopLease()
+    expect(unregCalls).toBe(3)
+    fakeNow = 3000
+    wndProc!(0x5555n, 0x00ff, 0n, 6n)
+    fakeNow = 3200
+    wndProc!(0x5555n, 0x00ff, 0n, 7n)
+    await flushMicrotasks()
+    expect(interrupts).toHaveLength(3)
+
+    lease.dispose()
+  })
+
+  it('keeps Skydive paused takeover in Esc-only mode so mouse movement before first control action does not kill takeover', async () => {
+    const fakeSockets: FakeMuxSocket[] = []
+    const fetchCalls: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = []
+    const interrupts: WmInputInterruptEvent[] = []
+    let hookArmed = false
+
+    const spotlight = createGhostSpotlight({
+      platform: 'linux',
+      createWindow: opts => new FakeSpotlightWindow(opts),
+      screenApi: { screenToDipPoint: pt => pt },
+    })
+
+    const bridgeHolder: { current?: ReturnType<typeof createObservationCoDriveBridge> } = {}
+    const wmInputLease = createWmInputLease({
+      onInterrupt: (event) => {
+        interrupts.push(event)
+        bridgeHolder.current?.handleWmInputInterrupt(event)
+      },
+      releaseInputHook: () => true,
+      registerHook: () => {
+        hookArmed = true
+        return () => {
+          hookArmed = false
+        }
+      },
+      doubleEscWindowMs: 600,
+    })
+
+    const bridge = createObservationCoDriveBridge({
+      spotlight,
+      wmInputLease,
+      pet: {
+        isVisible: () => true,
+        publishCoDrive: () => true,
+        presentR2Confirm: () => true,
+      },
+      createSocket: () => {
+        const s = new FakeMuxSocket()
+        fakeSockets.push(s)
+        return s
+      },
+      fetchFn: async (input, init) => {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}'
+        const body = JSON.parse(rawBody) as Record<string, unknown>
+        fetchCalls.push({ url: input, body })
+        if (input.endsWith('/api/avenloObservation/confirmCoDriveLease')) {
+          return new Response(JSON.stringify({
+            type: 'server-response',
+            rpcId: body.rpcId,
+            result: { ok: true, value: { armed: true } },
+          }))
+        }
+        return new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: body.rpcId,
+          result: { ok: true, value: { interrupted: true, elapsedMs: 1, releasedModifiers: true } },
+        }))
+      },
+    })
+    bridgeHolder.current = bridge
+
+    bridge.connect('http://127.0.0.1:4123/?token=abc', 'dsh=cookie')
+    const sock = fakeSockets[0]!
+    sock.emit('open')
+
+    // 1. Initial Skydive paused frame arms Esc-only watch & confirms lease with Host without arming mouse preemption.
+    sock.emit('message', JSON.stringify({
+      type: 'item',
+      streamId: 'codrive',
+      value: { active: false, sessionId: 'avenlo-skydive-p04', phase: 'paused', takeoverId: 'tk-p04' },
+    }))
+    expect(hookArmed).toBe(true)
+    expect(wmInputLease.isActive()).toBe(false)
+    await vi.waitFor(() => {
+      expect(fetchCalls.some(c => c.url.endsWith('/api/avenloObservation/confirmCoDriveLease'))).toBe(true)
+    })
+
+    // Physical mouse movement while model is thinking (paused) must NOT kill takeover before first action.
+    expect(wmInputLease.handleRawInputBufferForTest(makeRawMouseBuffer(0x201n), 1000)).toBe(false)
+    expect(interrupts).toHaveLength(0)
+    expect(
+      sock.sent.filter(raw => (JSON.parse(raw) as Record<string, unknown>).endpoint === 'avenloObservation/coDriveInterruptStream'),
+    ).toHaveLength(0)
+
+    // 2. Entering active spotlight phase upgrades to full WM_INPUT lease, and returning to paused drops back to Esc-only.
+    sock.emit('message', JSON.stringify({
+      type: 'item',
+      streamId: 'codrive',
+      value: {
+        active: true,
+        sessionId: 'avenlo-skydive-p04',
+        phase: 'spotlight',
+        takeoverId: 'tk-p04',
+        point: { x: 400, y: 300 },
+      },
+    }))
+    expect(wmInputLease.isActive()).toBe(true)
+
+    sock.emit('message', JSON.stringify({
+      type: 'item',
+      streamId: 'codrive',
+      value: { active: false, sessionId: 'avenlo-skydive-p04', phase: 'paused', takeoverId: 'tk-p04' },
+    }))
+    expect(wmInputLease.isActive()).toBe(false)
+    expect(wmInputLease.handleRawInputBufferForTest(makeRawMouseBuffer(0x202n), 1100)).toBe(false)
+    expect(interrupts).toHaveLength(0)
+
+    // 3. Re-entering spotlight enables physical mouse preemption cleanly with the active takeoverId.
+    sock.emit('message', JSON.stringify({
+      type: 'item',
+      streamId: 'codrive',
+      value: {
+        active: true,
+        sessionId: 'avenlo-skydive-p04',
+        phase: 'spotlight',
+        takeoverId: 'tk-p04',
+        point: { x: 420, y: 310 },
+      },
+    }))
+    expect(wmInputLease.isActive()).toBe(true)
+    expect(wmInputLease.handleRawInputBufferForTest(makeRawMouseBuffer(0x203n), 1200)).toBe(true)
+    expect(interrupts).toHaveLength(1)
+    expect(interrupts[0]).toMatchObject({ sessionId: 'avenlo-skydive-p04', reason: 'wm_input' })
+    const interruptFrames = sock.sent
+      .map(raw => JSON.parse(raw) as Record<string, unknown>)
+      .filter(msg => msg.endpoint === 'avenloObservation/coDriveInterruptStream')
+    expect(interruptFrames).toHaveLength(1)
+    expect(interruptFrames[0]).toMatchObject({
+      payload: { args: { input: { sessionId: 'avenlo-skydive-p04', reason: 'wm_input', takeoverId: 'tk-p04' } } },
+    })
+
+    // 4. Double-Esc still interrupts during paused takeover.
+    sock.emit('message', JSON.stringify({
+      type: 'item',
+      streamId: 'codrive',
+      value: { active: false, sessionId: 'avenlo-skydive-p04b', phase: 'paused', takeoverId: 'tk-p04b' },
+    }))
+    expect(wmInputLease.isActive()).toBe(false)
+    expect(wmInputLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 2000)).toBe(false)
+    expect(wmInputLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 2250)).toBe(true)
+    expect(interrupts.at(-1)).toMatchObject({ sessionId: 'avenlo-skydive-p04b', reason: 'double_escape' })
+
+    bridge.dispose()
+  })
+
+  it('W-1: decays isolated sensor micro-jitter outside 140ms window while tripping immediately on deliberate human burst motion or button clicks', () => {
+    const makeMouseDelta = (dx: number, dy: number, buttonFlags = 0): Buffer => {
+      const buf = makeRawMouseBuffer(0x707n, 8)
+      buf.writeUInt16LE(buttonFlags, 24 + 4)
+      buf.writeInt32LE(dx, 24 + 12)
+      buf.writeInt32LE(dy, 24 + 16)
+      return buf
+    }
+    const interrupts: WmInputInterruptEvent[] = []
+    const lease = createWmInputLease({
+      mouseDeadzonePx: 16,
+      mouseDeadzoneWindowMs: DEFAULT_MOUSE_DEADZONE_WINDOW_MS,
+      releaseInputHook: () => true,
+      registerHook: () => () => {},
+      onInterrupt: (ev) => { interrupts.push(ev) },
+    })
+    expect(lease.startLease('sess-deadzone')).toBe(true)
+
+    // Ten isolated 3px desk vibrations spaced 250ms apart (> 140ms decay window) never accumulate to 16px.
+    for (let i = 0; i < 10; i += 1) {
+      expect(lease.handleRawInputBufferForTest(makeMouseDelta(2, 1), 1000 + i * 250)).toBe(false)
+    }
+    expect(interrupts).toHaveLength(0)
+    expect(lease.isActive()).toBe(true)
+
+    // pauseLease -> startLease also clears any partial in-window motion.
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(10, 0), 5000)).toBe(false)
+    lease.pauseLease?.()
+    expect(lease.startLease('sess-deadzone')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(10, 0), 5020)).toBe(false)
+    expect(interrupts).toHaveLength(0)
+
+    // Deliberate human burst (10px + 8px = 18px >= 16px within 20ms) trips immediately!
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(8, 0), 5040)).toBe(true)
+    expect(interrupts).toHaveLength(1)
+    expect(interrupts[0]).toMatchObject({ sessionId: 'sess-deadzone', reason: 'wm_input' })
+
+    // Hardware mouse button click (dx=0, dy=0, buttonFlags=0x0001) bypasses deadzone and trips immediately!
+    expect(lease.startLease('sess-btn')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(0, 0, 0x0001), 6000)).toBe(true)
+    expect(interrupts).toHaveLength(2)
+
+    expect(stepMouseDeadzone(null, 5, 5, 100, 16, 140)).toEqual({
+      tripped: false,
+      next: { accumulatedPx: 10, updatedAtMs: 100 },
+    })
+
+    // Adversarial L4 Fix (S1-F3): NaN delta or NaN timestamp MUST fail-safe immediately (`tripped: true, next: null`)
+    // rather than poisoning `accumulatedPx` with NaN and swallowing subsequent deliberate human takeover!
+    const afterValid = stepMouseDeadzone(null, 4, 3, 1000, 16, 140)
+    expect(afterValid.tripped).toBe(false)
+    expect(stepMouseDeadzone(afterValid.next, Number.NaN, 0, 1020, 16, 140)).toEqual({
+      tripped: true,
+      next: null,
+    })
+    expect(stepMouseDeadzone(afterValid.next, 2, 2, Number.NaN, 16, 140)).toEqual({
+      tripped: true,
+      next: null,
+    })
+    lease.dispose()
+  })
+
+  it('C-5: resets double-Escape timer when starting a different session after single Escape interrupted the prior session', () => {
+    const killReasons: Array<{ readonly sessionId: string; readonly reason: string }> = []
+    let fakeNow = 1000
+    const lease = createWmInputLease({
+      platform: 'win32',
+      doubleEscWindowMs: 600,
+      now: () => fakeNow,
+      releaseInputHook: () => true,
+      registerHook: () => () => {},
+      onInterrupt: () => {},
+      onKillSwitch: (reason, event) => {
+        killReasons.push({ sessionId: event.sessionId, reason })
+      },
+    })
+
+    // Cross-session: Esc in sess-A -> startLease('sess-B') within 600ms -> single Esc in sess-B must be 'escape'
+    expect(lease.startLease('sess-A')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), fakeNow)).toBe(true)
+    expect(killReasons.at(-1)).toEqual({ sessionId: 'sess-A', reason: 'escape' })
+
+    fakeNow = 1200
+    expect(lease.startLease('sess-B')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), fakeNow)).toBe(true)
+    expect(killReasons.at(-1)).toEqual({ sessionId: 'sess-B', reason: 'escape' })
+
+    // Same-session: follow-up Esc within 600ms in sess-B still escalates to 'double_escape'
+    fakeNow = 1400
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), fakeNow)).toBe(true)
+    expect(killReasons.at(-1)).toEqual({ sessionId: 'sess-B', reason: 'double_escape' })
+
+    lease.dispose()
   })
 })

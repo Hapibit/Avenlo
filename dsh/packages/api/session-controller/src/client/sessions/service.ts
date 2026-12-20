@@ -4,7 +4,7 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import { SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
+import { isControllerSessionId, SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
 import type { SessionProjectionMap } from '@deepseek-ai/dsh-session-projection/types'
 import {
   createSnapshotStore, notifySubscribers, type ObservableSnapshot, type SnapshotStore,
@@ -289,6 +289,9 @@ export class ClientSessions implements ISessions {
     signal?.throwIfAborted()
     if (this.closed) throw new Error('Session Controller is disposed')
     const id = this.manager.resolveTarget(target)
+    if (isControllerSessionId(id) && source !== 'controllerOperation') {
+      throw new Error('Controller sessions are unavailable for conversation navigation')
+    }
     const reference = this.retainScope(id, source)
     try {
       reference.attachOpening(this.manager.get(id).open(), signal)
@@ -438,6 +441,7 @@ export class ClientSessions implements ISessions {
     cwd?: string
     sessionId?: SessionId
     agentPreset?: string
+    inheritModelFrom?: SessionId
   } = {}): Promise<SessionId> {
     const result = await this.manager.create(opts)
     if (!result.ok) throw new SessionCreateError(result.error, opts.sessionId)
@@ -649,7 +653,7 @@ export class ClientSessions implements ISessions {
     }
     for (const [parentId, projection] of Object.entries(projectionsBySession)) {
       for (const child of projection.values.subagentCatalog ?? []) {
-        if (child.mode === 'external') continue
+        if (child.mode === 'external' || isControllerSessionId(child.id)) continue
         const childId = child.id
         const summary = byId[childId]
         const projectionValues = summary?.projectionValues ?? this.manager.projectionValues(childId)
@@ -674,7 +678,7 @@ export class ClientSessions implements ISessions {
       }
     }
     for (const [id, record] of this.scopes) {
-      if (byId[id] !== undefined) continue
+      if (byId[id] !== undefined || isControllerSessionId(id)) continue
       const address = this.manager.subagentAddress(id)
       if (address === undefined) continue
       const previous = previousById[id]

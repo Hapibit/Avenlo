@@ -72,8 +72,11 @@ function parseWorkspaceIds(text: string): readonly string[] {
     if (Array.isArray(ids) && ids.every((id: unknown): id is string => typeof id === 'string' && id.trim() !== '')) {
       return ids
     }
-  } catch {
-    // An unset field has no saved workspace authorizations.
+  } catch (error) {
+    // An unset or malformed JSON field falls back to empty authorizations; log unexpected non-SyntaxError faults.
+    if (!(error instanceof SyntaxError)) {
+      console.warn('[ui-avenlo-knowledge] failed to parse saved rerank workspaceIds:', error)
+    }
   }
   return []
 }

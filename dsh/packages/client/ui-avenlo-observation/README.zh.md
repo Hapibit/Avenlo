@@ -9,7 +9,13 @@ kind: "package-reference"
 
 ## 概述
 
-`@deepseek-ai/dsh-client-ui-avenlo-observation` 在 `conversation.session.header.utilities` 挂载 `ObservationCapsule` 与 `PracticeCapsule`，并在 `settings.section`（`id: 'avenlo-observation'`，order `48`）注册 `ObservationSettingsPage`。当前会话存在活跃 `observe` 或 `control` 授权时，`ObservationCapsule` 展示分级警示并支持一键收回；`ObservationSettingsPage` 管理全局二级控制、L0 环境感知与全局一键撤权；`PracticeCapsule` 管理根会话的自主实践分工边界。
+Skydive 为每次开启分配独立的控屏会话，继承可用的当前模型选择和工作目录。普通对话、已有授权和草稿不会复制。控屏记录不出现在普通会话列表和搜索中，仍遵循 DSH 会话和附件留存规则。需要授权时应用单独显示确认弹窗。退出会撤销该任务的权限并等待语音和任务停止，双击 Esc 保留紧急撤权。
+
+浮条显示「语音控屏」和当前状态。深蓝色圆角指针停靠在蓝云中心，青色色带从内部缓慢流过。亮度和云边起伏随通话音量变化。静音或启用系统的减少动态效果选项时，蓝云保持静止。网页版可拖动蓝云，双击回到顶部。只有桌面版能在其他应用上方标记已核实的 Windows 鼠标落点。
+
+网页和桌面浮条显示当前控屏会话的语音转写与助手正文。首段立即显示，后续片段按 40 毫秒合并更新，最终正文直接替换预览。生成过程中识别到允许的工具名称时显示准备提示，收到工具请求后提示正在等待结果。两者均不表示已输入键鼠，待确认时优先显示审批状态。浮条不回放历史，也不展示推理内容、工具参数或原始回执。
+
+`@deepseek-ai/dsh-client-ui-avenlo-observation` 在 `conversation.session.header.utilities` 挂载 `ObservationCapsule` 与 `PracticeCapsule`，并在 `settings.section`（`id: 'avenlo-observation'`，order `48`）注册 `ObservationSettingsPage`。`ObservationCapsule` 仅托管当前会话的高危操作（R2）实时确认弹窗，不在会话头部工具栏渲染状态胶囊；`ObservationSettingsPage` 管理全局二级控制、L0 环境感知与全局一键撤权；`PracticeCapsule` 管理根会话的自主实践分工边界。
 
 ## 目录
 
@@ -25,12 +31,16 @@ kind: "package-reference"
 <a id="live-stream-and-instant-revocation"></a>
 ## 实时状态流与一键撤权
 
-插件经 `mountObservationUi`（`src/client/mount.ts`）挂载 `@deepseek-ai/dsh-avenlo-observation/remote` 并通过 `ctx.inject(['remote.avenloObservation'])` 访问 `remote.avenloObservation`。`ObservationCapsule` 订阅 `watch(sessionId)` 实时流，区分只读观察（`正在观察：<目标>`）与高危输入控制（`已开启控制授权：<目标>`）两级视觉警示；无活跃授权时自动隐藏。点击「停止」按钮立即调用 `revoke(sessionId)`，清空会话级授权、中断未决确认弹窗并清除该会话的 `avenlo-observation` `pluginState` 状态域。
+插件经 `mountObservationUi`（`src/client/mount.ts`）挂载 `@deepseek-ai/dsh-avenlo-observation/remote` 并通过 `ctx.inject(['remote.avenloObservation'])` 访问 `remote.avenloObservation`。`ObservationCapsule` 订阅当前会话的高危操作实时确认流（`watchR2Prompt` / `getR2Preview`），仅在触发 R2 确认时以弹窗门户展示目标截图与确认操作，不在对话头部渲染红/黄色状态胶囊。桌面观察与控制授权的查看和撤权由控屏悬浮条与 `ObservationSettingsPage` 统一承担。
 
 <a id="observation-settings-page"></a>
 ## 观察与环境感知设置页
 
 `ObservationSettingsPage`（`src/client/ObservationSettingsPage.tsx`）挂载于 `settings.section`（`OBSERVATION_SETTINGS_SECTION_ID = 'avenlo-observation'`，order `48`），消费 `getSettings`、`watchSettings`、`setControlEnabled`、`setAmbientEnabled` 与 `revokeAllGlobal`（并在 `connection/reset` 时自动刷新）。拥有者可热开关全局二级键鼠控制（`avenlo_observe_act`）、开关 L0 零 Token 前台节奏感知并查看当前脱敏场景标签（`coding`、`terminal`、`browser`、`video`、`docs`、`chat`、`meeting`、`game`、`idle`、`blind`、`dnd`、`other`）、查看活跃观察/控制会话计数，以及一键全局撤销全部会话授权。
+
+Skydive 只接收实时通话指令。字幕只供阅读，浮条没有文字输入、发送、排队或录音提交入口。未配置百炼实时通话时会显示重连提示。普通聊天中的文字输入和听写保持独立。
+
+从侧栏或通过 `Ctrl/Cmd+Shift+Space` 开启通话，并允许共享已授权的窗口。麦克风按钮切换静音，离线时可重新连接。方形停止按钮撤销当前任务权限并静音，保留通话。点麦克风后可继续。点 × 挂断并退出，双击 `Esc` 触发急停。切换聊天时停止原控屏会话。未确认的退出仍可重试。
 
 <a id="practice-boundary-capsule"></a>
 ## 自主实践边界胶囊
@@ -46,7 +56,7 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-本前端包自身不新增任何工具 schema 或系统提示词段落；当用户点击「停止」撤权后，`revoke` 会立即清空所属会话的 `avenlo-observation` 状态域，使下一步模型请求的 `<current_plugin_state>` 不再携带桌面观察快照。
+本前端包自身不新增任何工具 schema 或系统提示词段落；当用户通过控屏浮条或 `ObservationSettingsPage` 收回权限后，`revoke` / `revokeAllGlobal` 会立即清空所属会话的 `avenlo-observation` 状态域，使下一步模型请求的 `<current_plugin_state>` 不再携带桌面观察快照。
 
 #### Token 影响
 
@@ -60,8 +70,8 @@ kind: "package-reference"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **仅在会话头部展示**——安全提示胶囊展示在当前会话头部工具栏内，不包含主窗口最小化后的操作系统级全局悬浮指示条。
-- **会话级一键整体撤权**——点击「停止」会一次性清空本会话的全部观察与控制目标授权，不提供按单个窗口逐项保留或局部降级的细粒度面板。
+- **会话级 R2 弹窗宿主**——`ObservationCapsule` 仅在 `conversation.session.header.utilities` 作为无可见 DOM 的 R2 高危确认弹窗门户宿主，不在对话头部展示状态胶囊。
+- **粗粒度一键撤权**——收回权限会一次性清空本会话（或在 `ObservationSettingsPage` 全局清空所有会话）的全部观察与控制目标授权，不提供按单个窗口逐项保留或局部降级的细粒度面板。
 
 <a id="dev-note"></a>
 ### 开发备注

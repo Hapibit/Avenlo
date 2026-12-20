@@ -1,18 +1,18 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { codfishBackend } from '../src/codfish/backend.ts'
 import {
   activeKnowledgeWorkerCount,
   disposeAllKnowledgeWorkers,
   disposeKnowledgeWorker,
   runSqliteWorkerTask,
-} from '../src/codfish/index.ts'
+} from '../src/shared/sqlite-worker.ts'
 import { createLocalEmbeddingProvider } from '../src/local-embedding.ts'
 import { RagflowWorkspaceStore } from '../src/ragflow/store.ts'
-import { WorkspaceKnowledgeStore } from '../src/store.ts'
-import { computeWorkspaceHash } from '../src/workspace.ts'
+import { verifyCitationSpans } from '../src/raglite/citation-span-check.ts'
+import { resolveLinkedDiskFile, validateLinkedFolderPath } from '../src/raglite/folder-validation.ts'
+import { assertKnowledgeUploadName, publishKnowledgeOriginal } from '../src/upload.ts'
 
 const cleanupDirs: string[] = []
 
@@ -62,37 +62,6 @@ describe('knowledge backend hardening regressions', () => {
     expect(activeKnowledgeWorkerCount()).toBe(1)
   })
 
-  it('keeps selective sync maxIndexedFiles budget accurate after directory deletions', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'avenlo-kb-budget-'))
-    const dshHome = join(root, 'home')
-    const workspace = join(root, 'ws')
-    cleanupDirs.push(root)
-    vi.stubEnv('DSH_HOME', dshHome)
-
-    await mkdir(join(workspace, 'dirA'), { recursive: true })
-    await writeFile(join(workspace, 'dirA', 'old.md'), 'old document content', 'utf8')
-    await writeFile(join(workspace, 'keep.md'), 'kept document content', 'utf8')
-
-    const store = new WorkspaceKnowledgeStore(
-      workspace,
-      computeWorkspaceHash(workspace),
-      codfishBackend,
-      { maxIndexedFiles: 2 },
-    )
-    const initial = await store.sync()
-    expect(initial.indexedFileCount).toBe(2)
-
-    await rm(join(workspace, 'dirA', 'old.md'))
-    await writeFile(join(workspace, 'new.md'), 'freshly added document', 'utf8')
-
-    // Selective sync first purges deleted dirA/old.md (freeing 1 slot), then indexes new.md.
-    const selective = await store.sync({ paths: ['dirA', 'new.md'] })
-    expect(selective.removed).toEqual(['dirA/old.md'])
-    expect(selective.added).toEqual(['new.md'])
-    expect(selective.indexedFileCount).toBe(2)
-    await store.close()
-  })
-
   it('cancels unread HTTP response body when local embedding endpoint returns non-OK status', async () => {
     const cancel = vi.fn(async () => undefined)
     vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ cancel }), { status: 503 })))
@@ -123,5 +92,103 @@ describe('knowledge backend hardening regressions', () => {
       snapshots.push(snapshot)
     }
     expect(snapshots).toEqual([])
+  })
+
+  it('blocks nested symlink escape in publishKnowledgeOriginal, cleans staging temp file, and tracks atomic creation', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'avenlo-kb-nested-symlink-'))
+    cleanupDirs.push(base)
+    const workspace = join(base, 'workspace')
+    const outside = join(base, 'outside')
+    const kbDir = join(workspace, '.avenlo', 'knowledge')
+    await mkdir(join(kbDir, 'a'), { recursive: true })
+    await mkdir(outside, { recursive: true })
+    await symlink(outside, join(kbDir, 'a', 'b'))
+
+    const makeStream = (text: string) => new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text))
+        controller.close()
+      },
+    })
+
+    await expect(publishKnowledgeOriginal(workspace, 1024 * 1024, {
+      name: 'secret.md',
+      linkedRelativePath: 'a/b/secret.md',
+      body: makeStream('confidential'),
+      signal: new AbortController().signal,
+      validateWorkspace: async () => {},
+      reportIncomplete: () => {},
+    })).rejects.toMatchObject({ code: 'knowledge/workspace-unavailable' })
+
+    await expect(readFile(join(outside, 'secret.md'), 'utf8')).rejects.toThrow()
+    const entries = await readdir(kbDir)
+    expect(entries.filter(item => item.startsWith('.upload-'))).toEqual([])
+
+    const first = await publishKnowledgeOriginal(workspace, 1024 * 1024, {
+      name: 'guide.md',
+      linkedRelativePath: 'docs/specs/guide.md',
+      body: makeStream('same-payload'),
+      signal: new AbortController().signal,
+      validateWorkspace: async () => {},
+      reportIncomplete: () => {},
+    })
+    expect(first.created).toBe(true)
+
+    const duplicate = await publishKnowledgeOriginal(workspace, 1024 * 1024, {
+      name: 'guide.md',
+      linkedRelativePath: 'docs/specs/guide.md',
+      body: makeStream('same-payload'),
+      signal: new AbortController().signal,
+      validateWorkspace: async () => {},
+      reportIncomplete: () => {},
+    })
+    expect(duplicate.created).toBe(false)
+  })
+
+  it('preserves UTF-16 entity alignment after supplementary emojis and strips CJK punctuation from Han context bigrams', () => {
+    const evidence = ['2026-05-01 Alpha 营收为 42 万元。\n2026-05-01 Beta 营收为 99 万元。']
+    expect(verifyCitationSpans('📌🚀✅ 2026-05-01 Alpha 营收为 99 万元。', evidence).verified).toBe(false)
+    expect(verifyCitationSpans('📌🚀✅ 2026-05-01 Alpha 营收为 42 万元。', evidence).verified).toBe(true)
+
+    const emojiEvidence = ['📌🚀✅ 2026-05-01 Alpha revenue is 42.\n📌🚀✅ 2026-05-01 Beta revenue is 99.']
+    expect(verifyCitationSpans('2026-05-01 Alpha revenue is 42.', emojiEvidence).verified).toBe(true)
+
+    const bracketEvidence = ['【净利】为 42 万元。\n「毛利」为 99 万元。']
+    expect(verifyCitationSpans('「净利」为 42 万元。', bracketEvidence).verified).toBe(true)
+    expect(verifyCitationSpans('「净利」为 99 万元。', bracketEvidence).verified).toBe(false)
+
+    const extBHanEvidence = ['【𠮷】延迟 42ms。\n【乙】延迟 99ms。']
+    expect(verifyCitationSpans('𠮷：42ms。', extBHanEvidence).verified).toBe(true)
+    expect(verifyCitationSpans('𠮷：99ms。', extBHanEvidence).verified).toBe(false)
+  })
+
+  it('rejects Windows volume/GLOBALROOT device paths, NT \\??\\UNC paths, and NTFS ADS streams before disk probes', async () => {
+    await expect(validateLinkedFolderPath('\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\??\\UNC\\evil\\share')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('//??/UNC/evil/share')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('/??/UNC/evil/share')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\??\\C:\\Windows')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\??')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\\\.\\PhysicalDrive0')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('\\??\\UNC\\attacker.example\\share')).rejects.toThrow(/UNC|设备路径/u)
+    await expect(validateLinkedFolderPath('C:\\Users\\Alice\\Docs:hidden')).rejects.toThrow(/UNC|设备路径/u)
+  })
+
+  it('returns undefined for prototype-chain keys in resolveLinkedDiskFile', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-kb-proto-key-'))
+    cleanupDirs.push(dir)
+    await writeFile(join(dir, 'linked-folders-state.json'), JSON.stringify({ version: 1, entries: {} }), 'utf8')
+    for (const key of ['toString', 'constructor', 'valueOf', 'hasOwnProperty']) {
+      await expect(resolveLinkedDiskFile(dir, [dir], key)).resolves.toBeUndefined()
+    }
+  })
+
+  it('rejects extended Windows reserved device names in assertKnowledgeUploadName', () => {
+    for (const name of ['CONIN$', 'CONIN$.txt', 'CONOUT$', 'CONOUT$.log', 'COM0', 'LPT0.md', 'COM¹.txt', 'LPT².txt', 'COM³.txt', 'CON .txt', 'NUL   .md']) {
+      expect(() => { assertKnowledgeUploadName(name) }, name).toThrow()
+    }
+    expect(() => { assertKnowledgeUploadName('console.log') }).not.toThrow()
   })
 })

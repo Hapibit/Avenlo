@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_IDLE_TRIM_DELAY_MS,
   DesktopMemoryHygieneController,
+  type DesktopHibernateReason,
   type DesktopMemoryHygieneHooks,
 } from '../src/memory-hygiene.ts'
 
@@ -279,5 +280,35 @@ describe('DesktopMemoryHygieneController', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled)
     }
+  })
+
+  it('skips background throttling, host hibernation, and cache trimming while Skydive background work is active', () => {
+    const windowState = createFakeWindowState()
+    const hibernateReasons: DesktopHibernateReason[] = []
+    let skydiveActive = true
+    const controller = new DesktopMemoryHygieneController({
+      ...windowState.hooks,
+      isBackgroundWorkActive: () => skydiveActive,
+      hibernateHost: (reason) => { hibernateReasons.push(reason) },
+    }, { idleTrimDelayMs: 1_000 })
+
+    // Minimizing main window while Skydive is active keeps WebRTC/DSP unthrottled and Host workers warm.
+    windowState.minimized = true
+    controller.onHiddenOrMinimized()
+    expect(windowState.setBackgroundThrottling).toHaveBeenLastCalledWith(false)
+    expect(hibernateReasons).toEqual([])
+    expect(controller.hasPendingTrim).toBe(false)
+    vi.advanceTimersByTime(10_000)
+    expect(windowState.clearCodeCaches).not.toHaveBeenCalled()
+    expect(hibernateReasons).toEqual([])
+
+    // Once Skydive exits while main window is still minimized, normal background hygiene resumes automatically.
+    skydiveActive = false
+    controller.onBackgroundWorkStateChanged(false)
+    expect(windowState.setBackgroundThrottling).toHaveBeenLastCalledWith(true)
+    expect(hibernateReasons).toEqual(['hidden-or-minimized'])
+    vi.advanceTimersByTime(1_000)
+    expect(windowState.clearCodeCaches).toHaveBeenCalledTimes(1)
+    expect(hibernateReasons).toEqual(['hidden-or-minimized', 'idle'])
   })
 })

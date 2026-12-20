@@ -490,6 +490,7 @@ describe('createBrowserPetCarrier', () => {
     await carrier.notice({ petId: 'avenlo-pet', generation: 1, call: 'connecting', text: '正在接通语音…', ownerToken })
     expect(callPanel.dataset.open).toBe('true')
     expect(callState.textContent).toBe('正在接通语音…')
+    expect(root.querySelector('.avenlo-web-pet-bubble')?.textContent).not.toContain('正在接通语音…')
 
     await carrier.notice({ petId: 'avenlo-pet', generation: 1, call: 'speaking', text: '桌宠正在说话…', muted: false, ownerToken })
     expect(video.src).toBe('blob:call-2')
@@ -507,6 +508,7 @@ describe('createBrowserPetCarrier', () => {
     await carrier.notice({ petId: 'avenlo-pet', generation: 1, call: 'connected', text: '通话已静音', muted: true, ownerToken })
     expect(muteBtn.getAttribute('aria-pressed')).toBe('true')
     expect(muteBtn.textContent).toBe('取消静音')
+    expect(root.querySelector('.avenlo-web-pet-bubble')?.textContent).not.toContain('通话已静音')
     expect(video.src).toBe('blob:call-1')
 
     hangupBtn.click()

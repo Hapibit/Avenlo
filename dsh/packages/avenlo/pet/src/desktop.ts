@@ -115,6 +115,7 @@ export interface PetCompanionState {
   readonly vibePreset?: PetVibePreset
   readonly fullscreenSuppressed?: boolean
   readonly silent?: boolean
+  readonly voiceCallActive?: boolean
 }
 
 /** 聊天/语音回复落定后的瞬态情绪同步载荷。 */
@@ -142,6 +143,7 @@ export type PetDesktopCommand = (
     vibePreset?: PetVibePreset
     fullscreenSuppressed?: boolean
     silent?: boolean
+    voiceCallActive?: boolean
   }
   | { kind: 'chat-affect'; generation: number; mood: PetChatAffectMood; intensity: number }
   | {

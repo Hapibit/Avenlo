@@ -71,6 +71,7 @@ export interface PetSlotState {
   motionRafId: number | undefined
   flightVelocity: { vx: number; vy: number } | null
   squashAnimation: Animation | undefined
+  tiltAnimation: Animation | undefined
   squashTimer: ReturnType<typeof setTimeout> | undefined
   lastPressAt: number
   lastDizzyBounceAt: number
@@ -235,7 +236,11 @@ export function readSavedDraggedPosition(petId: string): { x: number; y: number 
 export function saveDraggedPosition(petId: string, x: number, y: number): void {
   try {
     window.localStorage.setItem(posStorageKey(petId), JSON.stringify({ x: Math.round(x), y: Math.round(y) }))
-  } catch { /* Ignore quota or storage restriction failures. */ }
+  } catch (error) {
+    if (!(error instanceof DOMException)) {
+      console.debug('[ui-avenlo-pet] saveDraggedPosition storage fallback:', error)
+    }
+  }
 }
 
 /**
@@ -245,7 +250,11 @@ export function saveDraggedPosition(petId: string, x: number, y: number): void {
 export function clearSavedDraggedPosition(petId: string): void {
   try {
     window.localStorage.removeItem(posStorageKey(petId))
-  } catch { /* Ignore storage restriction failures. */ }
+  } catch (error) {
+    if (!(error instanceof DOMException)) {
+      console.debug('[ui-avenlo-pet] clearSavedDraggedPosition storage fallback:', error)
+    }
+  }
 }
 
 /**
@@ -533,7 +542,9 @@ export function clearHoldFrame(slot: PetSlotState): void {
   try {
     const ctx = slot.holdCanvas.getContext('2d')
     ctx?.clearRect(0, 0, slot.holdCanvas.width, slot.holdCanvas.height)
-  } catch { /* jsdom or canvas unavailable */ }
+  } catch (error) {
+    console.debug('[ui-avenlo-pet] clearHoldFrame canvas unavailable:', error)
+  }
 }
 
 /**
@@ -552,7 +563,11 @@ export function captureHoldFrame(slot: PetSlotState): void {
     ctx.drawImage(video, 0, 0, holdCanvas.width, holdCanvas.height)
     holdCanvas.style.transform = video.style.transform
     holdCanvas.dataset.holding = 'true'
-  } catch { /* ignore cross-origin or synthetic DOM canvas failures */ }
+  } catch (error) {
+    if (!(error instanceof DOMException)) {
+      console.debug('[ui-avenlo-pet] captureHoldFrame canvas fallback:', error)
+    }
+  }
 }
 
 /**

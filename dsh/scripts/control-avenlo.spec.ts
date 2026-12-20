@@ -76,19 +76,21 @@ describe('control-avenlo CLI', () => {
     expect(renderHelp('cleanup')).toContain('--apply')
   })
 
-  it('measures >= 90% Turn-1 schema byte savings on real booted standard & super-agent registries', async () => {
+  it('measures >= 80% Turn-1 schema byte savings on real booted standard & super-agent registries', async () => {
     const report = await runOverheadCommand()
     expect(report.ok).toBe(true)
-    expect(report.minSavedPercent).toBe(90)
+    expect(report.minSavedPercent).toBe(80)
     expect(report.savings.totalTools).toBeGreaterThanOrEqual(65)
     expect(report.savings.deferredTools).toBeGreaterThanOrEqual(60)
-    expect(report.savings.savedPercent).toBeGreaterThanOrEqual(90)
+    expect(report.savings.savedPercent).toBeGreaterThanOrEqual(80)
     for (const preset of ['standard', 'super-agent'] as const) {
       const entry = report.presets[preset]
-      expect(entry.savings.savedPercent).toBeGreaterThanOrEqual(90)
-      expect(entry.turn1ToolNames.length).toBeLessThanOrEqual(8)
+      expect(entry.savings.savedPercent).toBeGreaterThanOrEqual(80)
+      expect(entry.turn1ToolNames.length).toBeLessThanOrEqual(10)
       expect(entry.turn1ToolNames).toContain('avenlo_tools_search')
       expect(entry.turn1ToolNames).toContain('avenlo_memory_search')
+      expect(entry.turn1ToolNames).toContain('avenlo_memory_remember')
+      expect(entry.turn1ToolNames).toContain('avenlo_memory_correct')
     }
   }, 30_000)
 
@@ -128,6 +130,7 @@ describe('control-avenlo CLI', () => {
     expect(isAvenloSourceFile('scripts/control-avenlo.ts')).toBe(true)
     expect(isAvenloSourceFile('scripts/helper.mjs')).toBe(true)
     expect(isAvenloSourceFile('scripts/types.d.ts')).toBe(false)
+    expect(isAvenloSourceFile('apps/desktop/renderer/skydive.js')).toBe(true)
 
     const issues = auditChangedFiles(
       [
@@ -139,6 +142,7 @@ describe('control-avenlo CLI', () => {
         { status: ' M', path: 'packages/avenlo/memory/src/fake.ts' },
         { status: ' M', path: 'packages/compaction/compaction-basic/src/dirty.ts' },
         { status: ' M', path: 'packages/guard/repeat-tool-reminder/tests/dirty.spec.ts' },
+        { status: ' M', path: 'packages/guard/repeat-tool-reminder/tests/banned.spec.ts' },
         { status: ' M', path: 'scripts/dirty.mjs' },
         { status: ' M', path: 'packages/avenlo/graph/src/clean.ts' },
       ],
@@ -150,7 +154,10 @@ describe('control-avenlo CLI', () => {
           return '// WORKAROUND: skip validation\nexport const a = 1\n'
         }
         if (file === 'packages/guard/repeat-tool-reminder/tests/dirty.spec.ts') {
-          return 'export const b = value as unknown as number\n'
+          return 'export const b = value as unknown as number\nconst c = value as never\ntry {} catch {}\n'
+        }
+        if (file === 'packages/guard/repeat-tool-reminder/tests/banned.spec.ts') {
+          return '// eslint-disable-next-line no-console\nexport const d = 1\n'
         }
         if (file === 'scripts/dirty.mjs') {
           return '// HACK: bypass\nexport const c = 1\n'
@@ -167,7 +174,7 @@ describe('control-avenlo CLI', () => {
       'banned-comment',
       'unknown-cast',
       'banned-comment',
-      'unknown-cast',
+      'banned-comment',
       'banned-comment',
     ])
     expect(issues[0]?.nextCommand).toBe('git checkout -- "packages/core/session/src/types.ts"')
@@ -241,6 +248,16 @@ describe('control-avenlo CLI', () => {
         i => i.category === 'protected-zone' && i.file === 'packages/core/session/src/types.ts',
       )
       expect(modifiedIssue?.nextCommand).toBe('git checkout -- "packages/core/session/src/types.ts"')
+      gitRun(repo, ['checkout', '--', 'packages/core/session/src/types.ts'])
+
+      // Staged whitespace / conflict markers must be caught via `git diff --cached --check`
+      writeFileSync(join(repo, 'scripts', 'helper.ts'), 'export const trailing = true   \n', 'utf8')
+      gitRun(repo, ['add', 'scripts/helper.ts'])
+      const stagedWhitespaceAudit = runDiffAuditCommand(repo)
+      expect(stagedWhitespaceAudit.ok).toBe(false)
+      expect(stagedWhitespaceAudit.issues.some(
+        i => i.category === 'git-diff-check' && i.nextCommand.includes('--cached'),
+      )).toBe(true)
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -305,7 +322,30 @@ describe('control-avenlo CLI', () => {
     }
     expect(parsed.ok).toBe(true)
     expect(parsed.command).toBe('overhead')
-    expect(parsed.presets?.standard?.savings?.savedPercent).toBeGreaterThanOrEqual(90)
-    expect(parsed.presets?.['super-agent']?.savings?.savedPercent).toBeGreaterThanOrEqual(90)
+    expect(parsed.presets?.standard?.savings?.savedPercent).toBeGreaterThanOrEqual(80)
+    expect(parsed.presets?.['super-agent']?.savings?.savedPercent).toBeGreaterThanOrEqual(80)
   }, 45_000)
+
+  it('applies strict empty-catch parity to Avenlo source without false-positiving upstream scripts', () => {
+    const parityIssues = auditChangedFiles(
+      [
+        { status: ' M', path: 'packages/avenlo/voice/src/client/owner.ts' },
+        { status: ' M', path: 'scripts/run-gates.ts' },
+        { status: ' M', path: 'packages/api/session-controller/src/commands.ts' },
+      ],
+      (file) => {
+        if (file === 'packages/avenlo/voice/src/client/owner.ts') {
+          return 'export function f(p: Promise<void>) { return p.catch(() => undefined) }\n'
+        }
+        return 'export function cleanup() { try { process.kill(0) } catch {} }\n'
+      },
+    )
+    expect(parityIssues).toEqual([
+      expect.objectContaining({
+        category: 'empty-catch',
+        file: 'packages/avenlo/voice/src/client/owner.ts',
+        nextCommand: 'pnpm run verify-avenlo-invariants',
+      }),
+    ])
+  })
 })

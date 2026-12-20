@@ -1,4 +1,4 @@
-/* Dashed region box whose title bar counter-scales against zoom so region names stay readable on the map. */
+/* Region frame box whose title bar counter-scales against zoom. */
 .frame {
   position: relative;
   display: flex;
@@ -20,80 +20,47 @@
   box-shadow: var(--tdag-shadow);
 }
 
-.hiddenBadge {
+.hiddenBadge,
+.subgraphBadge {
   flex-shrink: 0;
-  padding: 2px 7px;
   border-radius: 999px;
   corner-shape: round;
-  background: color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 15%, transparent);
-  color: var(--tdag-ink-muted);
   font-size: 12px;
-  font-variant-numeric: tabular-nums;
   font-weight: 600;
   line-height: 1.35;
   white-space: nowrap;
 }
 
+.hiddenBadge {
+  padding: 2px 7px;
+  background: color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 15%, transparent);
+  color: var(--tdag-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .subgraphBadge {
-  flex-shrink: 0;
   padding: 2px 8px;
   border: 1px solid color-mix(in srgb, var(--tdag-accent) 42%, transparent);
-  border-radius: 999px;
-  corner-shape: round;
   background: color-mix(in srgb, var(--tdag-accent) 14%, var(--tdag-card));
   color: color-mix(in srgb, var(--tdag-accent) 50%, var(--tdag-ink));
   font: inherit;
   font-size: 12px;
   font-weight: 600;
   line-height: 1.35;
-  white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
 }
 
-.subgraphBadge:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 1px;
-}
+.subgraphBadge:active { transform: scale(0.97); }
+.selected { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--tdag-accent) 45%, transparent); }
 
-.subgraphBadge:active {
-  transform: scale(0.97);
-}
-
-.selected {
-  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--tdag-accent) 45%, transparent);
-}
-
-/* Fixed wayfinding palette: each class sets the frame edge/fill color and dot fill. */
-.frameGray {
-  --frame-color: var(--tdag-ink-muted);
-  --frame-dot: color-mix(in srgb, var(--tdag-ink) 34%, transparent);
-}
-
-.frameViolet {
-  --frame-color: var(--avenlo-hue-violet);
-  --frame-dot: var(--frame-color);
-}
-
-.frameAmber {
-  --frame-color: var(--avenlo-hue-amber);
-  --frame-dot: var(--frame-color);
-}
-
-.frameGreen {
-  --frame-color: var(--avenlo-hue-jade);
-  --frame-dot: var(--frame-color);
-}
-
-.frameSky {
-  --frame-color: var(--avenlo-hue-sky);
-  --frame-dot: var(--frame-color);
-}
-
-.frameRose {
-  --frame-color: var(--avenlo-hue-blush);
-  --frame-dot: var(--frame-color);
-}
+/* Wayfinding palette */
+.frameGray { --frame-color: var(--tdag-ink-muted); --frame-dot: color-mix(in srgb, var(--tdag-ink) 34%, transparent); }
+.frameViolet { --frame-color: var(--avenlo-hue-violet); --frame-dot: var(--frame-color); }
+.frameAmber { --frame-color: var(--avenlo-hue-amber); --frame-dot: var(--frame-color); }
+.frameGreen { --frame-color: var(--avenlo-hue-jade); --frame-dot: var(--frame-color); }
+.frameSky { --frame-color: var(--avenlo-hue-sky); --frame-dot: var(--frame-color); }
+.frameRose { --frame-color: var(--avenlo-hue-blush); --frame-dot: var(--frame-color); }
 
 .titleBar {
   display: flex;
@@ -103,10 +70,6 @@
   padding: 8px 14px 7px;
   border-bottom: 0.5px solid color-mix(in srgb, var(--frame-color, var(--tdag-ink)) 14%, transparent);
   cursor: grab;
-}
-
-.titleBar:active {
-  cursor: grabbing;
 }
 
 .titleInput {
@@ -127,9 +90,7 @@
   outline-offset: 2px;
 }
 
-.titleInput::placeholder {
-  color: var(--tdag-ink-faint);
-}
+.titleInput::placeholder { color: var(--tdag-ink-faint); }
 
 .titleLabel {
   flex: 1;
@@ -143,16 +104,8 @@
   user-select: none;
 }
 
-.titleLabelPlain {
-  letter-spacing: normal;
-  text-transform: none;
-}
-
-.placeholder {
-  color: var(--tdag-ink-faint);
-  letter-spacing: normal;
-  text-transform: none;
-}
+.titleLabelPlain { letter-spacing: normal; text-transform: none; }
+.placeholder { color: var(--tdag-ink-faint); letter-spacing: normal; text-transform: none; }
 
 .iconButton {
   display: flex;
@@ -170,26 +123,17 @@
   transition: color 0.15s ease, background-color 0.15s ease;
 }
 
+.subgraphBadge:focus-visible,
 .iconButton:focus-visible,
 .dot:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
 
-.carryOn {
-  color: var(--tdag-ink-muted);
-}
-
-.carryOff {
-  color: var(--tdag-ink-faint);
-}
-
-.palette {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 4px;
-}
+.carryOn { color: var(--tdag-ink-muted); }
+.carryOff,
+.deleteButton { color: var(--tdag-ink-faint); }
+.palette { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
 
 .dot {
   width: 14px;
@@ -203,100 +147,37 @@
   transition: transform 0.15s ease;
 }
 
-.dotActive {
-  box-shadow: 0 0 0 1px var(--tdag-card), 0 0 0 2.5px color-mix(in srgb, var(--tdag-ink) 45%, transparent);
-}
-
-.deleteButton {
-  color: var(--tdag-ink-faint);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .iconButton:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-
-  .carryOn:hover {
-    color: var(--tdag-ink);
-  }
-
-  .carryOff:hover {
-    color: var(--tdag-ink-muted);
-  }
-
-  .dot:hover {
-    transform: scale(1.2);
-  }
-
-  .deleteButton:hover {
-    background: var(--dsw-alias-interactive-bg-hover-danger);
-    color: var(--dsw-alias-state-error-primary);
-  }
-
-  .subgraphBadge:hover {
-    background: color-mix(in srgb, var(--tdag-accent) 22%, var(--tdag-card));
-    border-color: var(--tdag-accent);
-  }
-}
-
-.body {
-  flex: 1;
-}
+.dotActive { box-shadow: 0 0 0 1px var(--tdag-card), 0 0 0 2.5px color-mix(in srgb, var(--tdag-ink) 45%, transparent); }
+.body { flex: 1; }
 
 .edgeBottom,
 .edgeLeft,
-.edgeRight {
-  position: absolute;
-  cursor: grab;
-}
+.edgeRight { position: absolute; cursor: grab; }
 
+.titleBar:active,
 .edgeBottom:active,
 .edgeLeft:active,
-.edgeRight:active {
-  cursor: grabbing;
-}
+.edgeRight:active { cursor: grabbing; }
 
-.edgeBottom {
-  right: 0;
-  bottom: 0;
-  left: 0;
-  height: 10px;
-}
+.edgeBottom { right: 0; bottom: 0; left: 0; height: 10px; }
+.edgeLeft { top: 0; bottom: 0; left: 0; width: 10px; }
+.edgeRight { top: 0; right: 0; bottom: 0; width: 10px; }
+.resizeLine { border-color: color-mix(in srgb, var(--tdag-accent) 45%, transparent) !important; }
+.resizeHandle { width: 10px !important; height: 10px !important; border-radius: 2px !important; background: var(--tdag-accent) !important; }
 
-.edgeLeft {
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 10px;
-}
-
-.edgeRight {
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 10px;
-}
-
-.resizeLine {
-  border-color: color-mix(in srgb, var(--tdag-accent) 45%, transparent) !important;
-}
-
-.resizeHandle {
-  width: 10px !important;
-  height: 10px !important;
-  border-radius: 2px !important;
-  background: var(--tdag-accent) !important;
+@media (hover: hover) and (pointer: fine) {
+  .iconButton:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  .carryOn:hover { color: var(--tdag-ink); }
+  .carryOff:hover { color: var(--tdag-ink-muted); }
+  .dot:hover { transform: scale(1.2); }
+  .deleteButton:hover { background: var(--dsw-alias-interactive-bg-hover-danger); color: var(--dsw-alias-state-error-primary); }
+  .subgraphBadge:hover { background: color-mix(in srgb, var(--tdag-accent) 22%, var(--tdag-card)); border-color: var(--tdag-accent); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .frame,
   .iconButton,
   .dot,
-  .subgraphBadge {
-    transition: none;
-  }
-
-  .dot:hover {
-    transform: none;
-  }
+  .subgraphBadge { transition: none; }
+  .dot:hover { transform: none; }
 }

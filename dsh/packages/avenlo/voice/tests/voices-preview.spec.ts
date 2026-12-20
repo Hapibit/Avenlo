@@ -410,6 +410,43 @@ describe('POST /plugins/avenlo-voice/voices/preview and C2/D1 route guarantees',
     }
   })
 
+  it.each([
+    { configured: false, errorCode: 'API_KEY_REQUIRED' },
+    { configured: true, errorCode: 'WORKSPACE_ID_REQUIRED' },
+  ])('checks local Omni readiness independently of ASR/TTS and reports $errorCode', async ({ configured, errorCode }) => {
+    const { ctx, routes } = await setupRoutes(undefined, configured ? 'synthetic-preflight' : undefined)
+    const read = async (query = '?skydive=1') => {
+      const exchange = createHttpExchange({ method: 'GET' })
+      exchange.req.url = LIVE_STATUS_PATH + query
+      await routes.get(LIVE_STATUS_PATH)!(exchange.req, exchange.res)
+      expect(exchange.writeHead.mock.calls[0]?.[0]).toBe(200)
+      return JSON.parse(exchange.bodyText()) as Record<string, unknown>
+    }
+    try {
+      await writeProviderConfig({ transportMode: 'asr-tts', model: 'qwen3.8-omni-flash-realtime' })
+      expect((await read('')).ready).toBe(configured)
+      const status = await read()
+      expect(status).toMatchObject({
+        skydive: true, ready: false, webrtc: false, voices: [], defaultVoice: 'Tina',
+        provider: { kind: 'aliyun', ready: false, errorCode },
+      })
+      const provider = status.provider as Record<string, unknown>
+      expect(typeof provider.error).toBe('string')
+      expect(Object.keys(provider).sort()).toEqual(['error', 'errorCode', 'kind', 'ready'])
+      if (configured) {
+        await writeProviderConfig({ transportMode: 'asr-tts', workspaceId: 'ws-private-fixture' })
+        expect(await read()).toEqual({
+          skydive: true, ready: true, webrtc: true, voices: [], defaultVoice: 'Tina', provider: { kind: 'aliyun', ready: true },
+        })
+      }
+      await writeProviderConfig({ provider: 'openai-compatible' })
+      expect(await read()).toMatchObject({ ready: false, provider: { errorCode: 'SKYDIVE_REALTIME_REQUIRED' } })
+      expect(transport.omniCalls + transport.ttsCalls).toBe(0)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('reports explicit mute only, not zero proactivity, on the live status route', async () => {
     const { ctx, routes } = await setupRoutes('sk-status-silent')
     let muted = false

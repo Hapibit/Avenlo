@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, stat } from 'node:fs/promises'
+import { mkdir, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { z } from 'zod'
+import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import { errnoCode, readOptionalUtf8, stripAsciiControls } from './shared.ts'
 import { normalizeTodoDueAt, normalizeTodoText, parseTodoRecord, sortTodos, type TodoRecord } from './todo-types.ts'
 
 /** Editable fields accepted when updating a persisted to-do. */
@@ -58,33 +61,47 @@ export class TodoStore {
       })
       .slice(0, Math.max(0, limit))
       .map((item) => {
-        let clean = ''
-        for (const ch of item.text) {
-          const code = ch.codePointAt(0) ?? 0
-          clean += code <= 0x1f || code === 0x7f ? ' ' : ch
-        }
-        clean = clean.trim()
+        const clean = stripAsciiControls(item.text).trim()
         const points = Array.from(clean)
         return { id: item.id, text: points.length > 48 ? `${points.slice(0, 48).join('')}…` : clean, dueAt: item.dueAt }
       })
       .filter(item => item.text.length > 0)
   }
 
+  private static readonly FILE_SCHEMA = z.object({ version: z.literal(1), todos: z.array(z.unknown()) }).strict()
+  private static readonly ROW_SCHEMA = z.object({
+    id: z.string(),
+    text: z.string(),
+    dueAt: z.number().nullable(),
+    done: z.boolean(),
+    createdAt: z.number(),
+    updatedAt: z.number(),
+    completedAt: z.number().nullable(),
+    lastRemindedAt: z.number().nullable(),
+  }).strict()
+
   private async read(): Promise<TodoRecord[]> {
-    let data: string
-    try { data = await readFile(this.file, 'utf8') } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
-      throw error
-    }
+    const data = await readOptionalUtf8(this.file)
+    if (data === undefined) return []
     const root: unknown = JSON.parse(data)
     if (!root || typeof root !== 'object' || Array.isArray(root)) throw new Error('Invalid todo file')
-    const obj = root as Record<string, unknown>
-    if (Object.keys(obj).some(key => key !== 'version' && key !== 'todos') || obj.version !== 1 || !Array.isArray(obj.todos)) throw new Error('Invalid todo file version or list')
+    const file = TodoStore.FILE_SCHEMA.safeParse(root)
+    if (!file.success) throw new Error('Invalid todo file version or list')
     const seen = new Set<string>()
-    return obj.todos.map((entry: unknown) => {
+    return file.data.todos.map((entry: unknown) => {
       const todo = parseTodoRecord(entry)
-      const raw = entry as Record<string, unknown>
-      if (!todo || Object.keys(raw).some(key => !['id', 'text', 'dueAt', 'done', 'createdAt', 'updatedAt', 'completedAt', 'lastRemindedAt'].includes(key)) || raw.text !== todo.text || raw.dueAt !== todo.dueAt || raw.completedAt !== todo.completedAt || raw.lastRemindedAt !== todo.lastRemindedAt || seen.has(todo.id) || typeof raw.done !== 'boolean' || typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt) || typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt) || (raw.completedAt !== null && (typeof raw.completedAt !== 'number' || !Number.isFinite(raw.completedAt))) || (raw.lastRemindedAt !== null && (typeof raw.lastRemindedAt !== 'number' || !Number.isFinite(raw.lastRemindedAt))) || !Object.hasOwn(raw, 'dueAt')) throw new Error('Invalid todo record')
+      const parsed = TodoStore.ROW_SCHEMA.safeParse(entry)
+      if (
+        !todo
+        || !parsed.success
+        || parsed.data.text !== todo.text
+        || parsed.data.dueAt !== todo.dueAt
+        || parsed.data.completedAt !== todo.completedAt
+        || parsed.data.lastRemindedAt !== todo.lastRemindedAt
+        || seen.has(todo.id)
+      ) {
+        throw new Error('Invalid todo record')
+      }
       seen.add(todo.id)
       return todo
     })
@@ -100,7 +117,7 @@ export class TodoStore {
         ctimeNs: info.ctimeNs,
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      if (errnoCode(error) === 'ENOENT') return undefined
       throw error
     }
   }
@@ -118,7 +135,11 @@ export class TodoStore {
         this.cached = sortTodos(list).map(item => ({ ...item }))
         this.cachedStamp = await this.readStamp()
         for (const listener of [...this.listeners]) {
-          try { listener() } catch {}
+          try {
+            listener()
+          } catch (error: unknown) {
+            reportPetUnexpectedFallback('todo-store-listener', error)
+          }
         }
       } else {
         this.cachedStamp = await this.readStamp()

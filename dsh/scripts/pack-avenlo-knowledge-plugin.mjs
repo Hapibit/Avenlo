@@ -29,7 +29,7 @@ const readManifest = async directory => JSON.parse(await readFile(join(directory
 const host = await readManifest(payload)
 assert(host.name === packageName && /^\d+\.\d+\.\d+[\w.-]*$/.test(host.version), 'Expected the built Avenlo knowledge package')
 assert(host.version === (await readManifest(knowledgeDirectory)).version, 'The Host archive version differs from the workspace')
-for (const entry of ['lib/raglite.js', 'lib/codfish.js', 'lib/ragflow.js', 'lib/index-worker.js']) {
+for (const entry of ['lib/raglite.js', 'lib/ragflow.js', 'lib/index-worker.js']) {
   assert((await stat(join(payload, entry))).isFile(), `The host tarball needs built ${entry}`)
 }
 

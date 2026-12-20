@@ -2,13 +2,20 @@
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { ReactFlowProvider } from '@xyflow/react'
-import { useSyncExternalStore } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import type * as React from 'react'
 import { GraphCanvas } from './GraphTab.tsx'
+import {
+  hasPendingMemoryGraphs,
+  hasStandaloneMemoryGraph,
+  markStandaloneMemoryGraphActive,
+  subscribePendingMemoryGraphs,
+} from './memory-graph-queue.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
 import css from './GraphTab.module.css'
 
 const noMountedSession = { getSnapshot: () => undefined, subscribe: () => () => {} }
+const STANDALONE_MEMORY_GRAPH_SESSION_ID = '__avenlo_memory_graph__'
 
 interface GraphPanelInjected {
   selection?: GraphSelectionRemote | undefined
@@ -30,15 +37,35 @@ export function GraphPanel({
     }
     return newest?.id
   })
-  if (sessionId === undefined) return <div className={css.panelWaiting}>{t('panelNeedsSession')}</div>
+  const [standaloneMemory, setStandaloneMemory] = useState(
+    () => hasPendingMemoryGraphs() || hasStandaloneMemoryGraph(),
+  )
+  useEffect(() => {
+    if (sessionId !== undefined) return
+    if (standaloneMemory) {
+      markStandaloneMemoryGraphActive()
+    }
+    const sync = (): void => {
+      if (hasPendingMemoryGraphs() || hasStandaloneMemoryGraph()) {
+        markStandaloneMemoryGraphActive()
+        setStandaloneMemory(true)
+      }
+    }
+    sync()
+    return subscribePendingMemoryGraphs(sync)
+  }, [sessionId, standaloneMemory])
+  const effectiveSessionId = sessionId ?? (standaloneMemory ? STANDALONE_MEMORY_GRAPH_SESSION_ID : undefined)
+  if (effectiveSessionId === undefined) {
+    return <div className={css.panelWaiting}>{t('panelNeedsSession')}</div>
+  }
   return (
-    <ReactFlowProvider key={sessionId}>
+    <ReactFlowProvider key={effectiveSessionId}>
       <GraphCanvas
         t={t}
-        sessionId={sessionId}
+        sessionId={effectiveSessionId}
         useSessions={useSessions}
         useWorkspaces={useWorkspaces}
-        selection={selection}
+        selection={sessionId === undefined ? undefined : selection}
         managedWrites={managedWrites}
       />
     </ReactFlowProvider>

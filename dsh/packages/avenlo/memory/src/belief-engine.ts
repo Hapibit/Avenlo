@@ -11,6 +11,7 @@
  */
 
 import { refuseSecrets } from './evolution.ts'
+import { pickDefined } from './internal-helpers.ts'
 import type { MemoryBeliefState, MemoryKind, MemoryTrustTier } from './types.ts'
 
 /** Neutral Beta prior alpha parameter (`Beta(2, 2)` -> neutral mean `0.50`). */
@@ -110,22 +111,17 @@ export function createInitialBeliefState(params: {
     confidence: computeBeliefConfidence(supportingEvidence, refutingEvidence),
     supportingEvidence,
     refutingEvidence,
-    ...(cleanConditions.length > 0 ? { conditions: cleanConditions } : {}),
-    ...(params.nowIso !== undefined ? { updatedAt: params.nowIso } : {}),
+    ...pickDefined({
+      conditions: cleanConditions.length > 0 ? cleanConditions : undefined,
+      updatedAt: params.nowIso,
+    }),
   }
 }
 
 /** Transition kind for updating an evolving belief state. */
 export type BeliefUpdateOutcome = 'support' | 'refute' | 'condition_split'
 
-/**
- * Purely evolve a {@link MemoryBeliefState} given a verified supporting turn, a refutation,
- * or a counterexample condition split (refining applicability instead of blindly overwriting).
- * @param prev - prior belief state (defaults to neutral `0.50` prior if omitted).
- * @param outcome - Bayesian update direction (`support`, `refute`, or `condition_split`).
- * @param options - optional evidence weight, counterexample condition text, and ISO timestamp.
- * @returns immutable next {@link MemoryBeliefState}.
- */
+/** Purely evolve a {@link MemoryBeliefState} given a verified supporting turn, refutation, or condition split. */
 export function updateBeliefState(
   prev: MemoryBeliefState | undefined,
   outcome: BeliefUpdateOutcome,
@@ -160,10 +156,10 @@ export function updateBeliefState(
     confidence: computeBeliefConfidence(nextSupport, nextRefute),
     supportingEvidence: Math.round(nextSupport * 100) / 100,
     refutingEvidence: Math.round(nextRefute * 100) / 100,
-    ...(conditions.length > 0 ? { conditions } : {}),
-    ...(options.nowIso !== undefined
-      ? { updatedAt: options.nowIso }
-      : prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
+    ...pickDefined({
+      conditions: conditions.length > 0 ? conditions : undefined,
+      updatedAt: options.nowIso ?? prev?.updatedAt,
+    }),
   }
 }
 

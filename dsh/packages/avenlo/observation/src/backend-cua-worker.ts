@@ -1,6 +1,6 @@
 /**
  * Host-side persistent `@trycua/cua-driver` worker supervisor (`ELECTRON_RUN_AS_NODE=1` / Node child process).
- * Communicates via framed NDJSON over stdin/stdout (strictly RAM-only), supports `< 10 ms` per-call
+ * Communicates via framed NDJSON over stdin/stdout (strictly RAM-only), supports per-call
  * `AbortSignal` cancellation without killing the worker, and respawns cleanly on fatal worker crashes.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -8,25 +8,38 @@ import { existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import {
-  createCuaWorkerDispatcher,
   type CuaWorkerDispatcher,
   type CuaWorkerOp,
   type CuaWorkerRequest,
+  type CuaWorkerRoiCaptureResult,
   type SerializedCuaWindow,
   type SerializedCuaWindowState,
-} from './cua-worker-entry.ts'
+  type SerializedDesktopState,
+} from './cua-worker-protocol.ts'
+import { createCuaWorkerDispatcher } from './cua-worker-entry.ts'
 import { ObservationError, toAbortedObservationError, type ObservationErrorCode } from './types.ts'
 import type { CuaDriverModule } from './types.ts'
-import { DEFAULT_PERSISTENT_IDLE_MS, isPlainObject } from './ui-tree-utils.ts'
+import type { FastMouseBatchResult, FastMouseStep, MouseSpeedProfile } from './types-fast-control.ts'
+import { errorMessage, pickDefined, runWithAbortSignal } from './internal-utils.ts'
+import { DEFAULT_PERSISTENT_IDLE_MS, isPlainObject, reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 
 export type {
   CuaWorkerOp,
   CuaWorkerRequest,
   CuaWorkerResponse,
+  CuaWorkerRoiCaptureResult,
   SerializedCuaElement,
   SerializedCuaWindow,
   SerializedCuaWindowState,
-} from './cua-worker-entry.ts'
+  SerializedDesktopState,
+} from './cua-worker-protocol.ts'
+
+/** Distinguish a verified OS release from a missing acknowledgement or a never-started driver. */
+export interface ModifierReleaseReceipt {
+  readonly released: boolean
+  readonly releasedAt: number
+  readonly status?: 'not_needed' | 'confirmed' | 'unconfirmed'
+}
 
 /** Result returned by the worker `health` operation. */
 export interface CuaWorkerHealth {
@@ -158,7 +171,8 @@ export function resolveCuaWorkerLaunchSpec(options: {
       env,
       scriptPath: tsPath,
     }
-  } catch {
+  } catch (error) {
+    reportObservationUnexpectedFallback('tsx/esm resolve fallback to built worker', error, 'module')
     const fallbackJsPath = fileURLToPath(new URL('../lib/types/cua-worker-entry.js', selfUrl))
     if (existsSync(fallbackJsPath)) {
       return {
@@ -192,6 +206,7 @@ interface ActiveChildWorker {
   readonly rejectReady: (err: unknown) => void
   readonly detachParentExit: () => void
   ready: boolean
+  readyWaiters: number
   exited: boolean
 }
 
@@ -204,6 +219,8 @@ export class CuaWorkerClient {
   private activeWorker: ActiveChildWorker | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private seq = 0
+  private inputRevision = 0
+  private releasedRevision = 0
   private disposed = false
 
   /**
@@ -225,8 +242,33 @@ export class CuaWorkerClient {
     return this.activeWorker.process.pid
   }
 
+  /** Start the worker subprocess and asynchronously preload the native driver to eliminate Turn-1 cold starts. */
+  warm(): void {
+    if (this.disposed || this.inProcessDispatcher || this.idleTimeoutMs <= 0) return
+    const alreadyRunning = this.activeWorker !== undefined && !this.activeWorker.exited
+    this.ensureSubprocess()
+    this.scheduleIdleTimer()
+    if (!alreadyRunning) {
+      void this.health(true).catch(() => undefined)
+    }
+  }
+
+  private isWorkerReady(worker: ActiveChildWorker): boolean {
+    return worker.ready
+  }
+
+  private assertDispatchable(worker: ActiveChildWorker, signal?: AbortSignal): void {
+    if (signal?.aborted) {
+      this.scheduleIdleTimer()
+      throw toAbortedObservationError(signal.reason)
+    }
+    if (this.disposed || worker.exited || this.activeWorker !== worker) {
+      throw new ObservationError('BACKEND_FAILED', 'observation: 执行器已切换，拒绝向旧进程派发操作')
+    }
+  }
+
   /**
-   * Invoke a worker operation with `< 10 ms` per-call `AbortSignal` isolation.
+   * Invoke a worker operation with per-call `AbortSignal` isolation.
    * Aborting a single call sends `cancel` and rejects the caller immediately WITHOUT killing the worker.
    * @param op - Worker operation name.
    * @param params - JSON-serializable operation payload.
@@ -246,16 +288,39 @@ export class CuaWorkerClient {
     }
 
     const reqId = `cua-${String(++this.seq)}`
+    const sendsInput = op === 'act' || op === 'batch_act' || op === 'fast_mouse_batch'
     if (this.inProcessDispatcher !== undefined) {
+      if (sendsInput) this.inputRevision++
       return (await this.inProcessDispatcher.dispatch({ id: reqId, op, params }, signal)) as T
     }
 
     const worker = this.ensureSubprocess()
     this.clearIdleTimer()
-    if (this.options.spawnProcess === undefined && !worker.ready) {
-      await worker.readyPromise
+    if (!worker.ready) {
+      worker.readyWaiters += 1
+      try {
+        if (signal) await runWithAbortSignal(signal, () => worker.readyPromise)
+        else await worker.readyPromise
+      } catch (error) {
+        worker.readyWaiters = Math.max(0, worker.readyWaiters - 1)
+        if (worker === this.activeWorker) {
+          if (!this.isWorkerReady(worker) && signal?.aborted && worker.readyWaiters === 0 && worker.pending.size === 0) {
+            this.activeWorker = undefined
+            this.clearIdleTimer()
+            this.failWorkerPending(worker, toAbortedObservationError(signal.reason))
+            this.forceKillIfAlive(worker.process)
+          } else {
+            this.scheduleIdleTimer()
+          }
+        }
+        throw error
+      }
+      worker.readyWaiters = Math.max(0, worker.readyWaiters - 1)
     }
 
+    // The worker may have been replaced, or consent revoked, while waiting for ready.
+    const requestLine = `${JSON.stringify({ id: reqId, op, params } satisfies CuaWorkerRequest)}\n`
+    this.assertDispatchable(worker, signal)
     return new Promise<T>((resolve, reject) => {
       let settled = false
 
@@ -294,7 +359,6 @@ export class CuaWorkerClient {
         cleanup,
       })
 
-      const requestLine = `${JSON.stringify({ id: reqId, op, params } satisfies CuaWorkerRequest)}\n`
       const stdin = worker.process.stdin
       if (stdin === null || stdin.destroyed || !stdin.writable) {
         worker.pending.delete(reqId)
@@ -305,12 +369,13 @@ export class CuaWorkerClient {
         return
       }
       try {
+        if (sendsInput) this.inputRevision++
         stdin.write(requestLine, 'utf8')
       } catch (err: unknown) {
         worker.pending.delete(reqId)
         cleanup()
         settled = true
-        const msg = err instanceof Error ? err.message : String(err)
+        const msg = errorMessage(err)
         this.teardownBrokenWorker(worker, msg)
         reject(new ObservationError('BACKEND_FAILED', `observation: 写入 CuaDriver 子进程失败：${msg}`, { cause: err }))
       }
@@ -351,6 +416,56 @@ export class CuaWorkerClient {
     signal?: AbortSignal,
   ): Promise<Readonly<Record<string, unknown>>> {
     return this.call('batch_act', params, signal)
+  }
+
+  /**
+   * Execute a contiguous foreground pointer macro via Win32 `SendInput` inside the worker.
+   * @param input - Fast mouse steps, speed profile, corner fail-safe, dry-run flag, and optional PID.
+   * @param signal - Optional cancellation signal.
+   * @returns Detailed {@link FastMouseBatchResult}.
+   */
+  fastMouseBatch(
+    input: {
+      readonly steps: readonly FastMouseStep[]
+      readonly speedProfile?: MouseSpeedProfile
+      readonly cornerFailSafe?: boolean
+      readonly dryRun?: boolean
+      readonly pid?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<FastMouseBatchResult> {
+    return this.call('fast_mouse_batch', input, signal)
+  }
+
+  /**
+   * Capture a local `128x128` grayscale ROI around `(x, y)` inside the worker without full-screen scaling.
+   * @param input - Center coordinates and optional ROI half-extent (`radius`, default `64`).
+   * @param signal - Optional cancellation signal.
+   * @returns Base64-encoded grayscale ROI capture result or `{ available: false, fallbackUsed: true }`.
+   */
+  sampleRoiGrayscale(
+    input: { readonly x: number; readonly y: number; readonly radius?: number },
+    signal?: AbortSignal,
+  ): Promise<CuaWorkerRoiCaptureResult> {
+    return this.call('roi_diff_capture', input, signal)
+  }
+
+  /**
+   * Capture full-desktop screenshot state (`'primary'` or `'all'` multi-monitor virtual desktop) via the worker.
+   * @param input - Desktop scope and maximum output dimension.
+   * @param signal - Optional cancellation signal.
+   * @returns Serialized full-desktop PNG and physical desktop coordinate bounds.
+   */
+  getDesktopState(
+    input: {
+      readonly scope?: 'primary' | 'all'
+      readonly monitorIndex?: number
+      readonly maxDimension?: number
+      readonly focusWindowId?: string
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<SerializedDesktopState> {
+    return this.call('get_desktop_state', input, signal)
   }
 
   /**
@@ -441,55 +556,57 @@ export class CuaWorkerClient {
   }
 
   /**
-   * Immediately cancel active calls and release held modifiers (`< 10 ms` CoDrive interrupt).
+   * Cancel active calls and report whether the OS confirmed modifier release.
    * @param signal - Optional cancellation signal.
    * @returns Modifier release acknowledgement and timestamp.
    */
-  releaseModifiers(signal?: AbortSignal): Promise<{ readonly released: boolean; readonly releasedAt: number }> {
+  async releaseModifiers(signal?: AbortSignal): Promise<ModifierReleaseReceipt> {
     if (this.inProcessDispatcher === undefined && (this.activeWorker === undefined || this.activeWorker.exited)) {
-      return Promise.resolve({ released: true, releasedAt: Date.now() })
+      return { released: false, status: this.inputRevision === this.releasedRevision ? 'not_needed' : 'unconfirmed', releasedAt: Date.now() }
     }
-    return this.call('release_modifiers', {}, signal)
+    const input = this.inputRevision
+    const result = await this.call<ModifierReleaseReceipt & { osReleased?: boolean }>('release_modifiers', {}, signal)
+    const released = result.osReleased === true && result.released && input === this.inputRevision
+    if (released) this.releasedRevision = input
+    return { released, status: released ? 'confirmed' : 'unconfirmed', releasedAt: result.releasedAt }
+  }
+
+  private releaseWorker(error: ObservationError, onlyIfIdle: boolean, label: string): void {
+    this.clearIdleTimer()
+    if (this.inProcessDispatcher !== undefined) {
+      void this.inProcessDispatcher.dispose().catch((err: unknown) => {
+        reportObservationUnexpectedFallback(`inProcessDispatcher dispose on ${label}`, err, 'policy')
+      })
+      return
+    }
+    const worker = this.activeWorker
+    if (worker === undefined || (onlyIfIdle && (worker.pending.size > 0 || worker.readyWaiters > 0))) return
+    this.activeWorker = undefined
+    this.terminateWorkerProcess(worker, error)
   }
 
   /**
    * Release any idle worker subprocess to reclaim RAM during hibernation without marking the client permanently disposed.
    */
   hibernate(): void {
-    this.clearIdleTimer()
-    if (this.inProcessDispatcher !== undefined) {
-      void this.inProcessDispatcher.dispose().catch(() => undefined)
-      return
-    }
-    const worker = this.activeWorker
-    if (worker === undefined || worker.pending.size > 0) return
-    this.activeWorker = undefined
-    this.terminateWorkerProcess(worker, new ObservationError('BACKEND_FAILED', 'observation worker hibernated'))
+    this.releaseWorker(new ObservationError('BACKEND_FAILED', 'observation worker hibernated'), true, 'hibernate')
   }
 
   /** Terminate the persistent worker cleanly and prevent any orphaned child process. */
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    this.clearIdleTimer()
-    if (this.inProcessDispatcher !== undefined) {
-      void this.inProcessDispatcher.dispose().catch(() => undefined)
-      return
-    }
-    const worker = this.activeWorker
-    this.activeWorker = undefined
-    if (worker === undefined) return
-    this.terminateWorkerProcess(worker, toAbortedObservationError(new Error('observation worker disposed')))
+    this.releaseWorker(toAbortedObservationError(new Error('observation worker disposed')), false, 'teardown')
   }
 
   private ensureSubprocess(): ActiveChildWorker {
     if (this.activeWorker !== undefined && !this.activeWorker.exited) {
       return this.activeWorker
     }
-    const spec = resolveCuaWorkerLaunchSpec({
-      ...(this.options.execPath === undefined ? {} : { execPath: this.options.execPath }),
-      ...(this.options.workerScriptPath === undefined ? {} : { workerScriptPath: this.options.workerScriptPath }),
-    })
+    const spec = resolveCuaWorkerLaunchSpec(pickDefined({
+      execPath: this.options.execPath,
+      workerScriptPath: this.options.workerScriptPath,
+    }))
     const child = this.options.spawnProcess !== undefined
       ? this.options.spawnProcess(spec.command, spec.args, {
         env: spec.env,
@@ -508,7 +625,9 @@ export class CuaWorkerClient {
       resolveReady = res
       rejectReady = rej
     })
-    readyPromise.catch(() => undefined)
+    readyPromise.catch((error: unknown) => {
+      reportObservationUnexpectedFallback('cua worker readyPromise rejected early', error, 'policy')
+    })
 
     const syncKillOnParentExit = (): void => {
       this.forceKillIfAlive(child)
@@ -526,6 +645,7 @@ export class CuaWorkerClient {
         process.off('exit', syncKillOnParentExit)
       },
       ready: this.options.spawnProcess !== undefined,
+      readyWaiters: 0,
       exited: false,
     }
     this.activeWorker = worker
@@ -612,19 +732,15 @@ export class CuaWorkerClient {
     }
     try {
       stdin.write(`${JSON.stringify(cancelReq)}\n`, 'utf8')
-    } catch {
+    } catch (error) {
       // Best-effort cancellation packet; caller already rejected synchronously.
+      reportObservationUnexpectedFallback('cua worker cancel stdin write', error, 'child-stream')
     }
   }
 
-  private teardownBrokenWorker(worker: ActiveChildWorker, message: string): void {
+  private failWorkerPending(worker: ActiveChildWorker, error: ObservationError): void {
     worker.exited = true
     worker.detachParentExit()
-    if (this.activeWorker === worker) {
-      this.activeWorker = undefined
-    }
-    this.clearIdleTimer()
-    const error = new ObservationError('BACKEND_FAILED', `observation: ${message}`)
     if (!worker.ready) {
       worker.rejectReady(error)
     }
@@ -633,20 +749,19 @@ export class CuaWorkerClient {
     for (const entry of entries) {
       entry.reject(error)
     }
+  }
+
+  private teardownBrokenWorker(worker: ActiveChildWorker, message: string): void {
+    if (this.activeWorker === worker) {
+      this.activeWorker = undefined
+    }
+    this.clearIdleTimer()
+    this.failWorkerPending(worker, new ObservationError('BACKEND_FAILED', `observation: ${message}`))
     this.forceKillIfAlive(worker.process)
   }
 
   private terminateWorkerProcess(worker: ActiveChildWorker, pendingError: ObservationError): void {
-    worker.exited = true
-    worker.detachParentExit()
-    if (!worker.ready) {
-      worker.rejectReady(pendingError)
-    }
-    const entries = [...worker.pending.values()]
-    worker.pending.clear()
-    for (const entry of entries) {
-      entry.reject(pendingError)
-    }
+    this.failWorkerPending(worker, pendingError)
     try {
       const stdin = worker.process.stdin
       if (stdin !== null && !stdin.destroyed && stdin.writable) {
@@ -658,8 +773,9 @@ export class CuaWorkerClient {
         stdin.write(`${JSON.stringify(endReq)}\n`, 'utf8')
         stdin.end()
       }
-    } catch {
+    } catch (error) {
       // Ignore write errors during shutdown.
+      reportObservationUnexpectedFallback('cua worker shutdown stdin write', error, 'child-stream')
     }
     const killTimer = setTimeout(() => {
       this.forceKillIfAlive(worker.process)
@@ -672,8 +788,9 @@ export class CuaWorkerClient {
       if (child.exitCode === null && child.signalCode === null && !child.killed) {
         child.kill('SIGKILL')
       }
-    } catch {
+    } catch (error) {
       // Process already terminated.
+      reportObservationUnexpectedFallback('cua worker SIGKILL cleanup', error, 'process')
     }
   }
 
@@ -686,11 +803,11 @@ export class CuaWorkerClient {
 
   private scheduleIdleTimer(): void {
     if (this.disposed || this.idleTimeoutMs <= 0 || this.activeWorker === undefined) return
-    if (this.activeWorker.pending.size > 0) return
+    if (this.activeWorker.pending.size > 0 || this.activeWorker.readyWaiters > 0) return
     this.clearIdleTimer()
     this.idleTimer = setTimeout(() => {
       const current = this.activeWorker
-      if (current === undefined || current.pending.size > 0) return
+      if (current === undefined || current.pending.size > 0 || current.readyWaiters > 0) return
       this.activeWorker = undefined
       this.terminateWorkerProcess(current, new ObservationError('BACKEND_FAILED', 'observation worker idle recycled'))
     }, this.idleTimeoutMs)

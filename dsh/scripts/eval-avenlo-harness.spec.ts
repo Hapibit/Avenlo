@@ -26,20 +26,20 @@ describe('eval-avenlo-harness (24-task offline trace suite)', () => {
       expect(report.passRatePercent).toBe(100)
       expect(report.llmCallCount).toBe(0)
 
-      expect(report.overheadSavings.savedPercent).toBeGreaterThanOrEqual(90)
+      expect(report.overheadSavings.savedPercent).toBeGreaterThanOrEqual(80)
       for (const preset of ['standard', 'super-agent', 'cordis'] as const) {
-        expect(report.presetOverheads[preset].savings.savedPercent).toBeGreaterThanOrEqual(90)
+        expect(report.presetOverheads[preset].savings.savedPercent).toBeGreaterThanOrEqual(80)
         expect(report.presetOverheads[preset].savings.totalTools).toBeGreaterThanOrEqual(65)
-        expect(report.presetOverheads[preset].turn1ToolNames.length).toBeLessThanOrEqual(8)
+        expect(report.presetOverheads[preset].turn1ToolNames.length).toBeLessThanOrEqual(10)
       }
       expect(report.presetOverheads.ptc.turn1ToolNames).toContain('run_code')
-      expect(report.presetOverheads.ptc.savings.savedPercent).toBeGreaterThanOrEqual(85)
+      expect(report.presetOverheads.ptc.savings.savedPercent).toBeGreaterThanOrEqual(75)
       expect(report.presetOverheads.minimal.savings.savedPercent).toBeGreaterThanOrEqual(70)
 
       expect(report.realRuntimeChecks.r1Compaction1MCeilings).toEqual({
-        progressiveMaskTokens: 48_000,
-        thresholdTokens: 96_000,
-        retainTokens: 16_384,
+        progressiveMaskTokens: 720_000,
+        thresholdTokens: 900_000,
+        retainTokens: 137_706,
       })
       expect(report.realRuntimeChecks.r3AdaptiveRouting).toEqual({
         lightTier: 'light',

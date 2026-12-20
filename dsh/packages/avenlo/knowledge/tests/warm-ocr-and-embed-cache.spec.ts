@@ -1,14 +1,13 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import * as codfishPlugin from '../src/codfish.ts'
-import { WorkspaceKnowledgeStore } from '../src/codfish/backend.ts'
+import * as raglitePlugin from '../src/raglite.ts'
 import {
   DEFAULT_QUERY_EMBEDDING_CACHE_MAX_ENTRIES,
   DEFAULT_QUERY_EMBEDDING_CACHE_TTL_MS,
@@ -24,7 +23,6 @@ import {
   type LocalPdfOcrWorkerRequest,
 } from '../src/local-pdf-ocr.ts'
 import { createNodeRagliteEngine } from '../src/raglite/store.ts'
-import { computeWorkspaceHash } from '../src/workspace.ts'
 
 interface FakeOcrWorker extends LocalPdfOcrWorkerProcess {
   readonly id: number
@@ -476,11 +474,11 @@ describe('PersistentLocalPdfOcrHost', () => {
     }
   })
 
-  it('wires disposeLocalPdfOcrHost into codfish plugin teardown cleanly', async () => {
+  it('wires disposeLocalPdfOcrHost into raglite plugin teardown cleanly', async () => {
     const ctx = new Context()
     try {
       await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
-      await ctx.plugin(codfishPlugin, {}).await()
+      await ctx.plugin(raglitePlugin, {}).await()
     } finally {
       await ctx.fiber.dispose()
     }
@@ -648,12 +646,10 @@ describe('QueryEmbeddingCache and knowledge store query caching', () => {
     expect(recovered?.[0]).toBeCloseTo(0.8, 5)
   })
 
-  it('caches and coalesces query embeddings in RAGLite engine and WorkspaceKnowledgeStore, clearing on model switch or close', async () => {
+  it('caches and coalesces query embeddings in RAGLite engine, clearing on model switch or close', async () => {
     const temp = await realpath(await mkdtemp(join(tmpdir(), 'avenlo-qcache-stores-')))
     const ragliteDir = join(temp, 'raglite')
-    const workspaceDir = join(temp, 'workspace')
     await mkdir(ragliteDir, { recursive: true })
-    await mkdir(workspaceDir, { recursive: true })
     vi.stubEnv('DSH_HOME', join(temp, 'home'))
 
     let activeModel = 'embed-v1'
@@ -674,18 +670,6 @@ describe('QueryEmbeddingCache and knowledge store query caching', () => {
       },
     })
     const engine = createNodeRagliteEngine(ragliteDir, ragliteProvider)
-    const wsQueries: string[] = []
-    const wsProvider: KnowledgeEmbeddingProvider = {
-      modelKey: 'ws-embed-v1',
-      async embed(texts) {
-        if (texts.length === 1 && texts[0] === 'alpha query') {
-          wsQueries.push(texts[0])
-        }
-        return texts.map(() => [1, 0])
-      },
-    }
-    const wsHash = computeWorkspaceHash(workspaceDir)
-    const wsStore = new WorkspaceKnowledgeStore(workspaceDir, wsHash, {}, wsProvider)
 
     try {
       // 1. RAGLite engine: repeat + concurrent coalescing + model switch invalidation.
@@ -719,15 +703,8 @@ describe('QueryEmbeddingCache and knowledge store query caching', () => {
       await engine.searchWithMode?.('alpha lookup', [rev], 3)
       expect(ragliteQueries).toEqual(['alpha lookup', 'alpha lookup'])
 
-      // 2. WorkspaceKnowledgeStore: repeat hits query embedding cache with 0 duplicate calls.
-      await writeFile(join(workspaceDir, 'doc.md'), 'alpha handbook details', 'utf8')
-      await wsStore.sync()
-      await wsStore.search('alpha query', { autoSync: false })
-      await wsStore.search('alpha query', { autoSync: false })
-      expect(wsQueries).toEqual(['alpha query'])
     } finally {
       await engine.close?.()
-      await wsStore.close()
       vi.unstubAllEnvs()
       await rm(temp, { recursive: true, force: true })
     }

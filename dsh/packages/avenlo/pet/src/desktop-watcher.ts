@@ -9,8 +9,13 @@ import { homedir } from 'node:os'
 import { basename, isAbsolute, join, normalize } from 'node:path'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import { promisify } from 'node:util'
+import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
 import { classifySniffedFile, isRestrictedOrganizerPath, sniffLocalFile } from './file-organizer.ts'
+import { addBoundedSet, pickDefined } from './shared.ts'
 import type { PetFileSniffResult } from './types.ts'
+
+const PROCESS_TEARDOWN_CODES = new Set(['ESRCH', 'EPERM', 'EPIPE', 'ERR_STREAM_DESTROYED'])
+const WATCH_DIR_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'])
 
 const execFileAsync = promisify(execFile)
 
@@ -255,6 +260,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       [Console]::Out.WriteLine($entry)
     }
   } catch {
+    $null = $_
   }
   [Console]::Out.WriteLine("__DSH_END__")
   [Console]::Out.Flush()
@@ -374,8 +380,8 @@ export class Win32DesktopIconProbe {
           } else if (!childAssigned) {
             try {
               if (!spawned.killed) spawned.kill()
-            } catch {
-              /* ignore */
+            } catch (error: unknown) {
+              reportPetUnexpectedFallback('desktop-watcher-spawn-kill', error, PROCESS_TEARDOWN_CODES)
             }
           }
         }
@@ -581,13 +587,13 @@ export class Win32DesktopIconProbe {
     if (child !== undefined) {
       try {
         if (child.stdin !== null && !child.stdin.destroyed) child.stdin.end('__EXIT__\n')
-      } catch {
-        /* ignore */
+      } catch (error: unknown) {
+        reportPetUnexpectedFallback('desktop-watcher-stdin-end', error, PROCESS_TEARDOWN_CODES)
       }
       try {
         if (!child.killed) child.kill()
-      } catch {
-        /* ignore */
+      } catch (error: unknown) {
+        reportPetUnexpectedFallback('desktop-watcher-kill', error, PROCESS_TEARDOWN_CODES)
       }
     }
   }
@@ -714,11 +720,14 @@ export class DesktopFileWatcher {
       this.watcher.on('error', () => {
         /* Ignore transient watcher errors; reconcile timer keeps scanning safely. */
       })
-    } catch {
-      /* Watch dir missing or inaccessible; reconcile handles recovery cleanly. */
+    } catch (error: unknown) {
+      // Watch dir missing or inaccessible; reconcile handles recovery cleanly.
+      reportPetUnexpectedFallback('desktop-watcher-start', error, WATCH_DIR_CODES)
     }
     this.reconcileTimer = setInterval(() => {
-      void this.reconcileDirectory().catch(() => {})
+      void this.reconcileDirectory().catch((error: unknown) => {
+        reportPetUnexpectedFallback('desktop-watcher-reconcile', error, WATCH_DIR_CODES)
+      })
     }, this.reconcileMs)
     this.reconcileTimer.unref()
   }
@@ -728,8 +737,9 @@ export class DesktopFileWatcher {
     try {
       const names = await readdir(this.watchDir)
       for (const name of names) this.baselineNames.add(name)
-    } catch {
-      /* Empty baseline when watch directory is not present yet. */
+    } catch (error: unknown) {
+      // Empty baseline when watch directory is not present yet.
+      reportPetUnexpectedFallback('desktop-watcher-baseline', error, WATCH_DIR_CODES)
     }
   }
 
@@ -757,10 +767,17 @@ export class DesktopFileWatcher {
     if (existing !== undefined) clearTimeout(existing)
     const timer = setTimeout(() => {
       this.pendingTimers.delete(name)
-      void this.evaluateCandidate(name).catch(() => {})
+      void this.evaluateCandidate(name).catch((error: unknown) => {
+        reportPetUnexpectedFallback('desktop-watcher-evaluate', error, WATCH_DIR_CODES)
+      })
     }, this.settleMs)
     timer.unref()
     this.pendingTimers.set(name, timer)
+  }
+
+  private ignoreCandidate(name: string, recordBaseline = false): void {
+    if (recordBaseline && name) this.baselineNames.add(name)
+    this.settleRetries.delete(name)
   }
 
   private async evaluateCandidate(name: string): Promise<void> {
@@ -769,14 +786,12 @@ export class DesktopFileWatcher {
     this.inFlightCandidates.add(name)
     try {
       if (!name || name.startsWith('.') || name.startsWith('~$')) {
-        if (name) this.baselineNames.add(name)
-        this.settleRetries.delete(name)
+        this.ignoreCandidate(name, true)
         return
       }
       const fullPath = join(this.watchDir, name)
       if (isRestrictedOrganizerPath(fullPath)) {
-        this.baselineNames.add(name)
-        this.settleRetries.delete(name)
+        this.ignoreCandidate(name, true)
         return
       }
 
@@ -784,18 +799,16 @@ export class DesktopFileWatcher {
       try {
         info = await lstat(fullPath)
       } catch {
-        this.settleRetries.delete(name)
+        this.ignoreCandidate(name)
         return
       }
       if (!info.isFile() || info.isSymbolicLink() || info.size > 100 * 1024 * 1024) {
-        this.baselineNames.add(name)
-        this.settleRetries.delete(name)
+        this.ignoreCandidate(name, true)
         return
       }
       const signature = `${fullPath}|${String(info.ino)}|${String(info.size)}|${String(Math.trunc(info.mtimeMs))}`
       if (this.seenSignatures.has(signature)) {
-        this.baselineNames.add(name)
-        this.settleRetries.delete(name)
+        this.ignoreCandidate(name, true)
         return
       }
 
@@ -803,13 +816,13 @@ export class DesktopFileWatcher {
       try {
         sniff = await sniffLocalFile(fullPath, info.size)
       } catch {
-        this.settleRetries.delete(name)
+        this.ignoreCandidate(name)
         return
       }
       if (!this.isActive(epoch)) return
       const settledStat = await lstat(fullPath).catch(() => undefined)
       if (settledStat === undefined || !settledStat.isFile() || settledStat.isSymbolicLink()) {
-        this.settleRetries.delete(name)
+        this.ignoreCandidate(name)
         return
       }
       if (settledStat.size !== info.size || Math.abs(settledStat.mtimeMs - info.mtimeMs) >= 1) {
@@ -818,18 +831,12 @@ export class DesktopFileWatcher {
           this.settleRetries.set(name, attempt)
           this.scheduleCandidate(name)
         } else {
-          this.settleRetries.delete(name)
+          this.ignoreCandidate(name)
         }
         return
       }
-      this.settleRetries.delete(name)
-      this.seenSignatures.add(signature)
-      while (this.seenSignatures.size > MAX_DISCOVERY_CACHE) {
-        const oldest = this.seenSignatures.values().next()
-        if (oldest.done) break
-        this.seenSignatures.delete(oldest.value)
-      }
-      this.baselineNames.add(name)
+      this.ignoreCandidate(name, true)
+      addBoundedSet(this.seenSignatures, signature, MAX_DISCOVERY_CACHE)
 
       const classified = classifySniffedFile(sniff)
       const iconDip = await this.enqueueLocateIcon(name, epoch, this.abortController.signal)
@@ -841,8 +848,7 @@ export class DesktopFileWatcher {
         sniff,
         category: classified.category,
         reason: classified.reason,
-        ...(classified.quip === undefined ? {} : { quip: classified.quip }),
-        ...(iconDip === undefined ? {} : { iconDip }),
+        ...pickDefined({ quip: classified.quip, iconDip }),
       }))
     } finally {
       this.inFlightCandidates.delete(name)

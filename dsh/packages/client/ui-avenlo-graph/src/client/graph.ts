@@ -492,8 +492,9 @@ function extraFields(row: Record<string, unknown>, known: ReadonlySet<string>): 
   let found = false
   for (const [key, value] of Object.entries(row)) {
     if (known.has(key)) continue
-    extra[key] = value
-    found = true
+    if (key === 'extra' && isJsonObject(value)) {
+      for (const [k, v] of Object.entries(value)) if (!known.has(k)) { extra[k] = v; found = true }
+    } else { extra[key] = value; found = true }
   }
   return found ? extra : undefined
 }
@@ -551,9 +552,7 @@ function parseNode(node: unknown, index: number): GraphNodeRecord {
   const color = node.color
   if (color !== undefined && !isFrameColor(color)) throw new Error(`${where} color is not supported: ${JSON.stringify(color)}.`)
   const certainty = node.certainty
-  if (certainty !== undefined && !isNodeCertainty(certainty)) {
-    throw new Error(`${where} certainty is not supported: ${JSON.stringify(certainty)}.`)
-  }
+  if (certainty !== undefined && !isNodeCertainty(certainty)) throw new Error(`${where} certainty is not supported: ${JSON.stringify(certainty)}.`)
   const description = optionalString(node, 'description', where)
   const attributes = optionalStringArray(node, 'attributes', where)
   const methods = optionalStringArray(node, 'methods', where)

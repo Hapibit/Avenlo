@@ -1,0 +1,361 @@
+/** Write gate coordinating evolution intent semantics (`change` vs `correct`) and OCC concurrency (`expectedRev` + `policyEpoch`). */
+import type { EvolutionIntentKind } from './decision-decoder.ts'
+import type { MemoryDocument } from './durable.ts'
+import { pickDefined } from './internal-helpers.ts'
+import { readCommitHead } from './ops-log.ts'
+import type { MemoryId, MemoryRecord, MemoryView, MemoryWriteResult } from './types.ts'
+
+/** 异步巩固或延迟写入前捕获的乐观并发快照（支持全库 `expectedRev` 或目标记录级 `targetRecordRevs` 校验）。 */
+export interface WriteGateSnapshot {
+  readonly expectedRev: number
+  readonly policyEpoch: number
+  readonly capturedAt: string
+  /** 细粒度目标级 OCC 快照：映射目标记忆 ID 到捕获时的 `serialNo`（未落盘序号记为 `0`，不存在记为 `-1`）。 */
+  readonly targetRecordRevs?: Readonly<Record<string, number>>
+  /** 为 `true` 时，跳过无关全局 `expectedRev` 漂移拦截，仅校验 `policyEpoch` 与 `targetRecordRevs` 目标集。 */
+  readonly targetOnlyRevCheck?: boolean
+}
+
+/** 写门控检测到代次或修订漂移时的拒绝原因。 */
+export type WriteGateStaleReason = 'policy-epoch-mismatch' | 'rev-drift'
+
+/** 写门控在提交前拦截并发冲突或策略过期时的结构化结果。 */
+export interface WriteGateStaleOutcome {
+  readonly state: 'stale'
+  readonly reason: WriteGateStaleReason
+  readonly expectedRev: number
+  readonly actualRev: number
+  readonly expectedPolicyEpoch: number
+  readonly actualPolicyEpoch: number
+}
+
+/** 受乐观写门控保护后的写入联合返回类型。 */
+export type WriteGateCommitResult = MemoryWriteResult | WriteGateStaleOutcome
+
+/** 写门控检测到 `policyEpoch` 或 `expectedRev` 失效时抛出的结构化错误。 */
+export class WriteGateStaleError extends Error {
+  /** 结构化状态标识，固定为 `'stale'`。 */
+  readonly state = 'stale' as const
+  /** 写门控拒绝原因：策略代次失配或修订号漂移。 */
+  readonly reason: WriteGateStaleReason
+  /** 调用前捕获的预期修订号。 */
+  readonly expectedRev: number
+  /** 锁内观测到的实际最新修订号。 */
+  readonly actualRev: number
+  /** 调用前捕获的预期策略代次。 */
+  readonly expectedPolicyEpoch: number
+  /** 锁内观测到的实际最新策略代次。 */
+  readonly actualPolicyEpoch: number
+  /** 结构化的只读过期详情，供调用方按 `state: 'stale'` 判定与退避。 */
+  readonly outcome: WriteGateStaleOutcome
+
+  constructor(outcome: WriteGateStaleOutcome) {
+    super(`memory: write gate stale (${outcome.reason})`)
+    this.name = 'WriteGateStaleError'
+    this.reason = outcome.reason
+    this.expectedRev = outcome.expectedRev
+    this.actualRev = outcome.actualRev
+    this.expectedPolicyEpoch = outcome.expectedPolicyEpoch
+    this.actualPolicyEpoch = outcome.actualPolicyEpoch
+    this.outcome = outcome
+  }
+}
+
+/**
+ * 捕获异步模型巩固调用前的提交序号与策略代次基线。
+ * @param expectedRev - 当前主存储最新单调提交序号（`commitSeq`）。
+ * @param policyEpoch - 当前主存储与会话策略的组合代次（`policyEpoch`）。
+ * @returns 不可变乐观并发门控快照。
+ */
+export function captureWriteGateSnapshot(expectedRev: number, policyEpoch: number): WriteGateSnapshot {
+  return {
+    expectedRev,
+    policyEpoch,
+    capturedAt: new Date().toISOString(),
+  }
+}
+
+/**
+ * 从可读提交序号与策略代次的存储对象直接捕获乐观并发门控快照。
+ * @param store - 暴露 `getCommitSeq()` 与 `policyEpoch` 的存储实例。
+ * @returns 不可变乐观并发门控快照。
+ */
+export function captureStoreWriteGateSnapshot(store: {
+  getCommitSeq(): number
+  readonly policyEpoch: number
+}): WriteGateSnapshot {
+  return captureWriteGateSnapshot(store.getCommitSeq(), store.policyEpoch)
+}
+
+/**
+ * 同一巩固批内前一条候选成功落盘后，推进门控中的预期 `expectedRev`，同时锁定原始 `policyEpoch`。
+ * @param snapshot - 原批门控快照。
+ * @param nextRev - 本批前一条写入提交后的最新提交序号。
+ * @returns 更新预期修订号后的批内门控快照。
+ */
+export function advanceWriteGateSnapshotRev(snapshot: WriteGateSnapshot, nextRev: number): WriteGateSnapshot {
+  return {
+    expectedRev: nextRev,
+    policyEpoch: snapshot.policyEpoch,
+    capturedAt: snapshot.capturedAt,
+    ...pickDefined({
+      targetRecordRevs: snapshot.targetRecordRevs,
+      targetOnlyRevCheck: snapshot.targetOnlyRevCheck,
+    }),
+  }
+}
+
+/**
+ * 基于批初始门控快照与活跃记录列表，构建仅锁定目标记录 `serialNo`（并保留 `policyEpoch` 全量拦截）的细粒度写门控快照。
+ * @param baseGate - 异步巩固启动前捕获的基线门控快照。
+ * @param activeRecords - 批启动时观测到的活跃记录快照列表。
+ * @param targetIds - 当前候选显式引用或拟演化的目标记录 ID 列表。
+ * @returns 启用 `targetOnlyRevCheck` 的细粒度乐观并发门控快照。
+ */
+export function buildTargetScopedWriteGate(
+  baseGate: WriteGateSnapshot,
+  activeRecords: readonly Pick<MemoryRecord, 'id' | 'serialNo'>[],
+  targetIds: readonly MemoryId[],
+): WriteGateSnapshot {
+  const revById = new Map<string, number>()
+  for (const row of activeRecords) {
+    revById.set(row.id, row.serialNo ?? 0)
+  }
+  const targetRecordRevs: Record<string, number> = {}
+  for (const id of targetIds) {
+    targetRecordRevs[id] = revById.get(id) ?? -1
+  }
+  return {
+    expectedRev: baseGate.expectedRev,
+    policyEpoch: baseGate.policyEpoch,
+    capturedAt: baseGate.capturedAt,
+    targetOnlyRevCheck: true,
+    targetRecordRevs,
+  }
+}
+
+/**
+ * 从写入可选项中提取或合成 `WriteGateSnapshot`；普通未携带门控字段的同步写入返回 `undefined`。
+ * @param options - 可选包含 `writeGate` 或成对 `expectedRev`/`policyEpoch` 的写入选项。
+ * @returns 解析出的门控快照；未启用门控保护时返回 `undefined`。
+ */
+export function resolveWriteGateFromOptions(options?: {
+  readonly writeGate?: WriteGateSnapshot | undefined
+  readonly expectedRev?: number | undefined
+  readonly policyEpoch?: number | undefined
+}): WriteGateSnapshot | undefined {
+  if (options === undefined) return undefined
+  if (options.writeGate !== undefined) return options.writeGate
+  if (options.expectedRev !== undefined && options.policyEpoch !== undefined) {
+    return captureWriteGateSnapshot(options.expectedRev, options.policyEpoch)
+  }
+  return undefined
+}
+
+function hasDriftedTargetRecord(
+  targetRecordRevs: Readonly<Record<string, number>>,
+  records: readonly Pick<MemoryRecord, 'id' | 'status' | 'serialNo'>[],
+): boolean {
+  const entries = Object.entries(targetRecordRevs)
+  if (entries.length === 0) return false
+  const byId = new Map<string, Pick<MemoryRecord, 'id' | 'status' | 'serialNo'>>()
+  for (const row of records) byId.set(row.id, row)
+  for (const [targetId, expectedSerial] of entries) {
+    const row = byId.get(targetId)
+    if (row === undefined || row.status !== 'active' || (row.serialNo ?? 0) !== expectedSerial) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 在持锁原子提交前校验当前 `policyEpoch` 及修订基线是否仍与门控快照一致。
+ * 当启用 `targetOnlyRevCheck` 且提供 `records` 时，仅核验 `targetRecordRevs` 涉及的目标是否漂移。
+ * @param snapshot - 异步任务启动前捕获的门控快照。
+ * @param current - 锁内观测到的最新修订号、策略代次与可选权威记录列表。
+ * @returns 校验通过返回 `{ ok: true }`，发生代次或目标修订漂移时返回结构化 `stale` 拒绝对象。
+ */
+export function validateWriteGateSnapshot(
+  snapshot: WriteGateSnapshot,
+  current: {
+    readonly actualRev: number
+    readonly actualPolicyEpoch: number
+    readonly records?: readonly Pick<MemoryRecord, 'id' | 'status' | 'serialNo'>[]
+  },
+): { readonly ok: true } | { readonly ok: false; readonly stale: WriteGateStaleOutcome } {
+  if (current.actualPolicyEpoch !== snapshot.policyEpoch) {
+    return {
+      ok: false,
+      stale: {
+        state: 'stale',
+        reason: 'policy-epoch-mismatch',
+        expectedRev: snapshot.expectedRev,
+        actualRev: current.actualRev,
+        expectedPolicyEpoch: snapshot.policyEpoch,
+        actualPolicyEpoch: current.actualPolicyEpoch,
+      },
+    }
+  }
+  if (snapshot.targetOnlyRevCheck === true) {
+    if (
+      current.records !== undefined
+      && hasDriftedTargetRecord(snapshot.targetRecordRevs ?? {}, current.records)
+    ) {
+      return {
+        ok: false,
+        stale: {
+          state: 'stale',
+          reason: 'rev-drift',
+          expectedRev: snapshot.expectedRev,
+          actualRev: current.actualRev,
+          expectedPolicyEpoch: snapshot.policyEpoch,
+          actualPolicyEpoch: current.actualPolicyEpoch,
+        },
+      }
+    }
+    return { ok: true }
+  }
+  if (current.actualRev !== snapshot.expectedRev) {
+    return {
+      ok: false,
+      stale: {
+        state: 'stale',
+        reason: 'rev-drift',
+        expectedRev: snapshot.expectedRev,
+        actualRev: current.actualRev,
+        expectedPolicyEpoch: snapshot.policyEpoch,
+        actualPolicyEpoch: current.actualPolicyEpoch,
+      },
+    }
+  }
+  return { ok: true }
+}
+
+/**
+ * 在 `mutate` 持文件锁内部、执行文档变更前原子核验 `policyEpoch` 与修订基线（全库或目标级），过期则直接抛出 `WriteGateStaleError`。
+ * @param snapshot - 写入前捕获的乐观门控快照。
+ * @param directory - 存储目录（用于读取跨进程磁盘 `commit-head.json` 水位线）。
+ * @param memoryCommitSeq - 进程内内存最新提交序列号。
+ * @param document - 持锁重新读取后的最新权威记忆文档。
+ * @param actualPolicyEpoch - 锁内最新持久与会话组合策略代次。
+ */
+export async function checkWriteGate(
+  snapshot: WriteGateSnapshot,
+  directory: string,
+  memoryCommitSeq: number,
+  document: Pick<MemoryDocument, 'records'>,
+  actualPolicyEpoch: number,
+): Promise<void> {
+  const diskHead = await readCommitHead(directory)
+  let maxRecordRev = 0
+  for (const row of document.records) {
+    if (row.serialNo !== undefined && row.serialNo > maxRecordRev) maxRecordRev = row.serialNo
+  }
+  const actualRev = Math.max(memoryCommitSeq, diskHead?.commitSeq ?? 0, maxRecordRev)
+  const check = validateWriteGateSnapshot(snapshot, {
+    actualRev,
+    actualPolicyEpoch,
+    records: document.records,
+  })
+  if (!check.ok) throw new WriteGateStaleError(check.stale)
+}
+
+/**
+ * 使用显式写门控安全执行带并发保护的写入：遇到 `WriteGateStaleError` 时返回结构化 `stale` 结果而不抛错。
+ * @param executeRemember - 执行底层 `store.remember` 写入的回调函数。
+ * @param snapshot - 写入前捕获的乐观并发快照。
+ * @returns 写入结果或结构化 `{ state: 'stale', ... }` 拒绝对象。
+ */
+export async function commitWithWriteGate(
+  executeRemember: (writeGate: WriteGateSnapshot) => Promise<MemoryWriteResult>,
+  snapshot: WriteGateSnapshot,
+): Promise<WriteGateCommitResult> {
+  try {
+    return await executeRemember(snapshot)
+  } catch (error: unknown) {
+    if (error instanceof WriteGateStaleError) return error.outcome
+    throw error
+  }
+}
+
+/**
+ * 校验当前存储快照是否仍与批门控快照一致，防止在途整合在释放 LLM 后继续污染变更后状态。
+ * @param store - 暴露 `getCommitSeq()` 与 `policyEpoch` 的存储实例。
+ * @param snapshot - 异步任务启动前捕获的门控快照。
+ * @returns 一致返回 `{ ok: true }`，否则返回结构化 `stale` 对象。
+ */
+export function verifyStoreWriteGateBeforeAsyncCommit(
+  store: { getCommitSeq(): number; readonly policyEpoch: number },
+  snapshot: WriteGateSnapshot,
+): { readonly ok: true } | { readonly ok: false; readonly stale: WriteGateStaleOutcome } {
+  return validateWriteGateSnapshot(snapshot, {
+    actualRev: store.getCommitSeq(),
+    actualPolicyEpoch: store.policyEpoch,
+  })
+}
+
+/**
+ * 异步 LLM 返回后，若 `commitSeq` 已由并发提交推进，则合入并发新增活跃记录并推进批门控水位；
+ * 同时保留 LLM 提示词见过的旧记录版本，防止被并发替换/删除的旧目标因不可见而被重新写入复活，确保命中目标级 OCC `stale-write-gate`。
+ */
+export function refreshBatchSnapshotAfterAsyncStep(params: {
+  readonly store: { getCommitSeq(): number; listApproved(view: MemoryView): MemoryRecord[] }
+  readonly view: MemoryView
+  readonly batchGate: WriteGateSnapshot
+  readonly preStepSnapshot: readonly MemoryRecord[]
+}): {
+  readonly activeSnapshot: MemoryRecord[]
+  readonly batchGate: WriteGateSnapshot
+} {
+  const latestSeq = params.store.getCommitSeq()
+  if (latestSeq === params.batchGate.expectedRev) {
+    return { activeSnapshot: [...params.preStepSnapshot], batchGate: params.batchGate }
+  }
+  const currentActive = params.store.listApproved(params.view)
+  const preById = new Set<MemoryId>(params.preStepSnapshot.map(r => r.id))
+  return {
+    activeSnapshot: [...params.preStepSnapshot, ...currentActive.filter(r => !preById.has(r.id))],
+    batchGate: advanceWriteGateSnapshotRev(params.batchGate, latestSeq),
+  }
+}
+
+/**
+ * 解析一条带替换或合并目标提案的有效演化意图；未显式指定时默认按 `change` 状态变迁处理。
+ * @param input - 提案或草稿的演化意图与关联目标。
+ * @returns `'change'` 或 `'correct'`。
+ */
+export function resolveEffectiveEvolutionIntent(input: {
+  readonly evolutionIntent?: EvolutionIntentKind | undefined
+  readonly replaces?: MemoryId | undefined
+  readonly merge?: readonly MemoryId[] | undefined
+}): EvolutionIntentKind {
+  return input.evolutionIntent ?? 'change'
+}
+
+/**
+ * 判断一次提交是否属于纠错（`correct`）：用于将错误旧记录标为 `invalidated` 并清理错误情景时间线。
+ * @param input - 提案或已提交记录的演化意图。
+ * @returns 当显式为 `'correct'` 时返回 `true`。
+ */
+export function isCorrectionEvolution(input: {
+  readonly evolutionIntent?: EvolutionIntentKind | undefined
+}): boolean {
+  return input.evolutionIntent === 'correct'
+}
+
+/**
+ * 收窄任意对象是否为 `WriteGateStaleOutcome`。
+ * @param value - 待判断的值。
+ * @returns 若具有 `state === 'stale'` 与合法 `reason` 则返回 `true`。
+ */
+export function isWriteGateStaleOutcome(value: unknown): value is WriteGateStaleOutcome {
+  if (typeof value !== 'object' || value === null) return false
+  const rec = value
+  return 'state' in rec
+    && rec.state === 'stale'
+    && 'reason' in rec
+    && (rec.reason === 'policy-epoch-mismatch' || rec.reason === 'rev-drift')
+}
+
+export type { MemoryRecord, MemoryView }

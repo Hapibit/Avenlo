@@ -215,6 +215,12 @@ function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
  * @param options - Optional voice, rate, timeout, retry count, and deterministic test hooks.
  * @returns Incremental stream of even-length 24 kHz mono PCM16LE audio chunks.
  */
+function readBoundedInt(value: number | undefined, fallback: number, min: number, max?: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < min) return fallback
+  const truncated = Math.trunc(value)
+  return max === undefined ? truncated : Math.min(max, truncated)
+}
+
 export async function* synthesizeEdgeWhaleSpeechStream(
   text: string,
   signal: AbortSignal,
@@ -227,14 +233,8 @@ export async function* synthesizeEdgeWhaleSpeechStream(
     throw new Error('Invalid reminder text')
   }
   const speakText = cleanSpokenBroadcastText(scrubReminderSecrets(text))
-  const rawTimeout = options.timeoutMs ?? DEFAULT_EDGE_TTS_TIMEOUT_MS
-  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
-    ? Math.trunc(rawTimeout)
-    : DEFAULT_EDGE_TTS_TIMEOUT_MS
-  const rawMaxAttempts = options.maxAttempts ?? DEFAULT_EDGE_TTS_MAX_ATTEMPTS
-  const maxAttempts = Number.isFinite(rawMaxAttempts) && rawMaxAttempts >= 1
-    ? Math.min(3, Math.trunc(rawMaxAttempts))
-    : DEFAULT_EDGE_TTS_MAX_ATTEMPTS
+  const timeoutMs = readBoundedInt(options.timeoutMs, DEFAULT_EDGE_TTS_TIMEOUT_MS, 1)
+  const maxAttempts = readBoundedInt(options.maxAttempts, DEFAULT_EDGE_TTS_MAX_ATTEMPTS, 1, 3)
 
   const deadline = Date.now() + timeoutMs
   const timeoutController = new AbortController()
@@ -314,8 +314,11 @@ export async function* synthesizeEdgeWhaleSpeechStream(
       } finally {
         try {
           decoder?.free()
-        } catch {
+        } catch (error) {
           // Best-effort WASM heap release.
+          if (error instanceof TypeError || error instanceof ReferenceError) {
+            console.warn('[avenlo-voice] Edge Whale WASM decoder.free failed:', error)
+          }
         }
       }
     }

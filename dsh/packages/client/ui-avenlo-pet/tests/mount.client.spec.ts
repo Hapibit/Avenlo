@@ -225,10 +225,33 @@ async function multiFixture() {
     subscribe: (listener: () => void) => { sessionListeners.add(listener); return () => { sessionListeners.delete(listener) } },
   }
   ctx.provide('sessions', { create, list: sessionList } as never)
+  const voiceListeners = new Set<(state: { phase: string }) => void>()
+  let voiceState: { phase: string } = { phase: 'idle' }
+  const setVoiceState = (next: { phase: string }) => {
+    voiceState = next
+    for (const listener of voiceListeners) listener(voiceState)
+  }
   const voiceSession = {
-    snapshot: { phase: 'idle' },
-    subscribe: vi.fn((listener: (state: { phase: string }) => void) => { listener({ phase: 'idle' }); return () => {} }),
-    start: vi.fn(async () => {}), stop: vi.fn(async () => {}), interrupt: vi.fn(), toggleMute: vi.fn(),
+    callOwner: 'chat' as 'chat' | 'skydive' | 'pet' | undefined,
+    petCallId: undefined as string | undefined,
+    get snapshot() { return voiceState },
+    subscribe: vi.fn((listener: (state: { phase: string }) => void) => {
+      voiceListeners.add(listener)
+      listener(voiceState)
+      return () => { voiceListeners.delete(listener) }
+    }),
+    start: vi.fn(async (intent?: { pet?: true; petId?: string }) => {
+      voiceSession.callOwner = intent?.pet ? 'pet' : 'chat'
+      voiceSession.petCallId = intent?.pet ? intent.petId : undefined
+      setVoiceState({ phase: 'listening' })
+    }),
+    stop: vi.fn(async () => {
+      voiceSession.callOwner = 'chat'
+      voiceSession.petCallId = undefined
+      setVoiceState({ phase: 'idle' })
+    }),
+    interrupt: vi.fn(),
+    toggleMute: vi.fn(),
   }
   let fenceState: 'clear' | 'pending' | 'unknown' = 'clear'
   const stopFence = {

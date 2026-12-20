@@ -1,7 +1,7 @@
 /** JSON-compatible data and callbacks owned by the memory entry. */
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SettingsFormActions } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { MemoryId, MemoryOverview, MemoryCategory, MemoryScope, MemoryRecord, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryLedgerReport, MemoryHealthReport, MemoryDreamHygieneResult } from '@deepseek-ai/dsh-avenlo-memory/types'
+import type { ConflictArbitrationAction, MemoryId, MemoryOverview, MemoryCategory, MemoryScope, MemoryRecord, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryLedgerReport, MemoryHealthReport, MemoryDreamHygieneResult, ResolveConflictResult } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { PersonaRecord, PersonaUpdate, GrowthId, GrowthUpdate, CompanionSnapshot, CompanionStyle, PersonaBaseline, GrowthEvolutionResult, GrowthEvolutionScope, CompanionPetAction } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MemoryPreference, MemoryPreferenceUpdate } from '@deepseek-ai/dsh-avenlo-memory/types'
@@ -252,12 +252,16 @@ export interface CompanionEditDrafts {
 }
 /** Only committed Host outcomes drive feedback; the resource remains the displayed truth. */
 export type EntryActionResult = { cancelled?: boolean; state?: 'active' | 'draft'; feedbackKey?: import('./locales.ts').MemoryKey }
+/** Semantic intent for editing an existing memory record (`change` keeps history, `correct` fixes a mistake). */
+export type MemoryCorrectionEvolutionIntent = 'change' | 'correct'
+
 /** 本会话入口持有的未提交更正；基线用于检测当前记录变化，不写入Host。 */
 export interface MemoryEditDraft {
   text: string
   expiry: string
   baseText: string
   baseExpiry: string
+  evolutionIntent?: MemoryCorrectionEvolutionIntent | undefined
 }
 /** Read-only structured escalation item surfaced from Host `AttentionGate`. */
 export interface CompanionAttentionEscalation {
@@ -291,6 +295,29 @@ export interface MemoryLocalCardScanReport {
   readonly deletedRatio: number
 }
 
+/** Browser-safe representation of a Chrono-Engram prospective trigger item. */
+export interface ProspectiveTriggerItem {
+  readonly id: string
+  readonly triggerType: 'topic_mention' | 'workspace_enter' | 'app_context' | 'time_window' | 'before_action'
+  readonly condition: string
+  readonly actionPrompt: string
+  readonly cadence: 'once' | 'recurring' | 'until_resolved'
+  readonly status: 'armed' | 'fired' | 'resolved' | 'snoozed'
+  readonly workspaceId?: string | undefined
+  readonly snoozeUntil?: string | undefined
+  readonly fireCount: number
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Payload for registering a new prospective reminder trigger from UI. */
+export interface CreateProspectiveTriggerPayload {
+  readonly triggerType: 'topic_mention' | 'workspace_enter' | 'app_context' | 'time_window' | 'before_action'
+  readonly condition: string
+  readonly actionPrompt: string
+  readonly cadence?: 'once' | 'recurring' | 'until_resolved'
+}
+
 /** The selected Session supplies question routing; writes stay in the Host. */
 export interface MemoryEntryInjected {
   subscribeChanges?: MemoryChangeSubscription
@@ -303,6 +330,13 @@ export interface MemoryEntryInjected {
   review: (ids: MemoryId[], signal: AbortSignal) => Promise<EntryActionResult>
   remember: (text: string, category: MemoryCategory, scope: MemoryScope['kind'] | undefined, expiresAt: string | undefined, signal: AbortSignal) => Promise<EntryActionResult>
   correct: (id: MemoryId, text: string, expiresAt: string | undefined, signal: AbortSignal) => Promise<EntryActionResult>
+  correctWithIntent?: (
+    id: MemoryId,
+    text: string,
+    expiresAt: string | undefined,
+    evolutionIntent: MemoryCorrectionEvolutionIntent,
+    signal: AbortSignal,
+  ) => Promise<EntryActionResult>
   forget: (ids: MemoryId[], signal: AbortSignal) => Promise<EntryActionResult>
   changeScope: (id: MemoryId, kind: MemoryScope['kind'], signal: AbortSignal, record?: MemoryRecord) => Promise<EntryActionResult>
   undo: (id: string, signal: AbortSignal) => Promise<EntryActionResult>
@@ -328,6 +362,28 @@ export interface MemoryEntryInjected {
   setCautious: (enabled: boolean, signal: AbortSignal) => Promise<EntryActionResult>
   removeRecent?: (id: string, signal: AbortSignal) => Promise<EntryActionResult>
   unshareRecent?: (id: string, signal: AbortSignal) => Promise<EntryActionResult>
+  listProspectiveTriggers?: (signal: AbortSignal, workspaceId?: string) => Promise<readonly ProspectiveTriggerItem[]>
+  addProspectiveTrigger?: (
+    input: CreateProspectiveTriggerPayload,
+    signal: AbortSignal,
+    workspaceId?: string,
+  ) => Promise<ProspectiveTriggerItem>
+  resolveProspectiveTrigger?: (id: string, signal: AbortSignal, workspaceId?: string) => Promise<ProspectiveTriggerItem | undefined>
+  snoozeProspectiveTrigger?: (
+    id: string,
+    snoozeUntil: string,
+    signal: AbortSignal,
+    workspaceId?: string,
+  ) => Promise<ProspectiveTriggerItem | undefined>
+  removeProspectiveTrigger?: (id: string, signal: AbortSignal, workspaceId?: string) => Promise<boolean>
+  dismissRippleAlert?: (alertId: string, signal: AbortSignal, targetRecordId?: MemoryId) => Promise<boolean>
+  resolveConflictPair?: (
+    olderId: MemoryId,
+    newerId: MemoryId,
+    action: ConflictArbitrationAction,
+    signal: AbortSignal,
+  ) => Promise<ResolveConflictResult>
+  loadGraphRecords?: (signal: AbortSignal, maxRecords?: number) => Promise<readonly MemoryRecord[]>
 }
 /** 个人待办由桌宠 Host 统一保存。 */
 export interface PersonalTodo { id: string; text: string; dueAt: number | null; done: boolean; updatedAt: number }
@@ -380,6 +436,14 @@ export interface MemoryOwnerInjected {
   cancelMemory: (planId: string, signal: AbortSignal) => Promise<void>
   removeRecent?: (id: string, signal: AbortSignal) => Promise<void>
   unshareRecent?: (id: string, signal: AbortSignal) => Promise<void>
+  listProspectiveTriggers?: MemoryEntryInjected['listProspectiveTriggers']
+  addProspectiveTrigger?: MemoryEntryInjected['addProspectiveTrigger']
+  resolveProspectiveTrigger?: MemoryEntryInjected['resolveProspectiveTrigger']
+  snoozeProspectiveTrigger?: MemoryEntryInjected['snoozeProspectiveTrigger']
+  removeProspectiveTrigger?: MemoryEntryInjected['removeProspectiveTrigger']
+  dismissRippleAlert?: MemoryEntryInjected['dismissRippleAlert']
+  resolveConflictPair?: MemoryEntryInjected['resolveConflictPair']
+  loadGraphRecords?: MemoryEntryInjected['loadGraphRecords']
 }
 /** Injected form store and actions for the system settings `'avenlo-memory'` section. */
 export interface MemorySettingsInjected {

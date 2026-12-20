@@ -210,8 +210,10 @@ function parseWorkspaceIds(text: string): readonly string[] {
     if (Array.isArray(parsed) && parsed.every((id): id is string => typeof id === 'string' && id.trim() !== '')) {
       return [...new Set(parsed.map(id => id.trim()))]
     }
-  } catch {
-    // Unset or invalid JSON falls back to zero workspace authorizations.
+  } catch (error: unknown) {
+    if (!(error instanceof SyntaxError)) {
+      console.warn('[avenlo-memory] unexpected workspaceIds parse error:', error instanceof Error ? error.name : typeof error)
+    }
   }
   return []
 }

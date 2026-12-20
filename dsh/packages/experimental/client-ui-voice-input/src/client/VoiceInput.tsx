@@ -64,6 +64,7 @@ export function VoiceInput({ sessionId, inputActions, locked, onActiveChange,
   const usable = readiness.connected && (provider?.preparation.phase === 'ready' || provider?.preparation.phase === 'standby'
     || provider?.preparation.phase === 'waking')
   const [phase, setPhase] = useState<Phase>('idle'), [message, setMessage] = useState(''), [pending, setPending] = useState('')
+  const [livePartial, setLivePartial] = useState('')
   const [setupOpen, setSetupOpen] = useState(false)
   useEffect(() => { if (usable) setSetupOpen(false) }, [usable])
   const current = useRef<ActiveRecording>(), generation = useRef(0)
@@ -75,10 +76,10 @@ export function VoiceInput({ sessionId, inputActions, locked, onActiveChange,
     const active = current.current
     current.current = undefined
     if (active) { clearTimeout(active.timer); active.abort.abort(); void disposeRecording(active.capture) }
-    setPending(''); setMessage(''); setPhase('idle'); setSetupOpen(false)
+    setLivePartial(''); setPending(''); setMessage(''); setPhase('idle'); setSetupOpen(false)
   }
   useEffect(() => {
-    setPending(''); setMessage(''); setPhase('idle'); setSetupOpen(false)
+    setLivePartial(''); setPending(''); setMessage(''); setPhase('idle'); setSetupOpen(false)
     const blur = (): void => { if (current.current?.phase === 'recording') cancel() }
     const visibility = (): void => {
       if (document.hidden && current.current && current.current.phase !== 'transcribing') cancel()
@@ -106,6 +107,17 @@ export function VoiceInput({ sessionId, inputActions, locked, onActiveChange,
     const run = generation.current
     clearTimeout(active.timer); setPhase('transcribing')
     try {
+      if (typeof active.capture.isStreaming === 'function' && active.capture.isStreaming()) {
+        const streamed = await active.capture.stopStreaming()
+        if (run !== generation.current) return
+        if (streamed.mode === 'streamed') {
+          setLivePartial('')
+          if (streamed.text === '') { feedback(t('empty')); return }
+          if (!inputActions.insertText(streamed.text, active.span)) { setPending(streamed.text); feedback(t('conflict')); return }
+          setPhase('idle')
+          return
+        }
+      }
       const audio = await active.capture.stop(active.maxDurationSeconds)
       if (run !== generation.current) return
       if (audio.byteLength > active.maxAudioBytes) { feedback(t('tooLarge')); return }
@@ -114,10 +126,10 @@ export function VoiceInput({ sessionId, inputActions, locked, onActiveChange,
       if (!result.ok) { feedback(t('failed', { message: result.error.message })); return }
       if (result.value.text === '') { feedback(t('empty')); return }
       if (!inputActions.insertText(result.value.text, active.span)) { setPending(result.value.text); feedback(t('conflict')); return }
-      setPhase('idle')
+      setLivePartial(''); setPhase('idle')
     } catch (failure) {
       await disposeRecording(active.capture)
-      if (run === generation.current) feedback(failureText(failure, t))
+      if (run === generation.current) { setLivePartial(''); feedback(failureText(failure, t)) }
     } finally { if (run === generation.current) current.current = undefined }
   }
   const start = async (): Promise<void> => {
@@ -127,13 +139,21 @@ export function VoiceInput({ sessionId, inputActions, locked, onActiveChange,
       span: inputActions.captureInsertion(), selection: catalog.selection,
       maxDurationSeconds: catalog.maxDurationSeconds, maxAudioBytes: catalog.maxAudioBytes, phase: 'requesting' }
     current.current = active
-    setMessage(''); setPending(''); setPhase('requesting')
+    setLivePartial(''); setMessage(''); setPending(''); setPhase('requesting')
     try {
       await active.capture.start((failure) => {
         if (run !== generation.current || current.current !== active || active.phase === 'transcribing') return
         current.current = undefined
         clearTimeout(active.timer); active.abort.abort()
+        setLivePartial('')
         feedback(failureText(failure, t))
+      }, {
+        enabled: true,
+        onPartial: (text) => {
+          if (run === generation.current && current.current === active && active.phase === 'recording') {
+            setLivePartial(text)
+          }
+        },
       })
       if (run !== generation.current || current.current !== active) return
       active.phase = 'recording'
@@ -158,7 +178,14 @@ export function VoiceInput({ sessionId, inputActions, locked, onActiveChange,
   return <div className={css.captureRow} data-voice-activity={phase}>
     <Button type="button" className={css.roundButton} size="sm" aria-label={t(pending ? 'discard' : 'cancel')}
       onClick={cancel}><IconCloseOutlineRegular size={14} /></Button>
-    {phase === 'recording' ? <Waveform recording={current.current?.capture} label={t('recording')} />
+    {phase === 'recording' ? (
+      <div className={css.recordingBody}>
+        <Waveform recording={current.current?.capture} label={t('recording')} />
+        {livePartial.length > 0 && (
+          <span className={css.liveTranscript} role="status" aria-live="polite" title={livePartial}>{livePartial}</span>
+        )}
+      </div>
+    )
       : <span className={css.activityMessage} role="status" title={pending || message}>
         {(phase === 'requesting' || phase === 'transcribing') && <StateDot state="ongoing" />}
         {phase === 'feedback' ? message : t(phase === 'requesting' ? 'requesting'

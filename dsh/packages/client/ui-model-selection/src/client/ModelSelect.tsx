@@ -131,9 +131,6 @@ export function ModelSelect(
       selection: {
         provider: group.id,
         model: model.id,
-        ...model.reasoning?.defaultEffort === undefined
-          ? {}
-          : { reasoningEffort: model.reasoning.defaultEffort },
       } satisfies ModelSelection,
     }))), [groups])
   const showSearch = choices.length > 4

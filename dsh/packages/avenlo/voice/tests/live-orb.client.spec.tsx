@@ -618,4 +618,40 @@ describe('inline voice call controls', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('renders full controls for pet-owned calls, disables trigger during Skydive calls, and surfaces post-pet CALL_BUSY errors', async () => {
+    const pet = createFakeLiveSession({ phase: 'listening' })
+    Object.assign(pet.session, { callOwner: 'pet' as const })
+    render(<LiveChip {...makeLiveProps(pet.session)} />)
+    expect(screen.getByRole('button', { name: zh['chip.ariaActive'] })).toBeTruthy()
+    expect(screen.getByRole('button', { name: zh['action.mute'] })).toBeTruthy()
+    cleanup()
+
+    const skydive = createFakeLiveSession({ phase: 'listening' })
+    Object.assign(skydive.session, { callOwner: 'skydive' as const })
+    render(<LiveChip {...makeLiveProps(skydive.session)} />)
+    const locked = screen.getByRole<HTMLButtonElement>('button', { name: zh['chip.skydiveActive'] })
+    expect(locked.disabled).toBe(true)
+    expect(locked.hasAttribute('data-live-skydive')).toBe(true)
+    cleanup()
+
+    const idle = createFakeLiveSession({ phase: 'idle' })
+    render(<LiveChip {...makeLiveProps(idle.session)} isSkydiveActive={() => true} />)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: zh['chip.skydiveActive'] }).disabled).toBe(true)
+    cleanup()
+
+    // Real LiveClientSession resets callIntent on stop and records errorOwner on rejected dials.
+    const live = new LiveClientSession('chat-after-pet', undefined, () => false)
+    try {
+      await live.stop()
+      await live.start()
+      expect(live.callOwner).toBe('chat')
+      expect(live.snapshot.errorCode).toBe('CALL_BUSY')
+      expect(live.snapshot.errorOwner).toBe('chat')
+      render(<LiveChip sessionId="chat-after-pet" t={t} liveOf={() => live} />)
+      expect(screen.getByRole('alert').textContent).toBe(zh['connection.error.CALL_BUSY'])
+    } finally {
+      live.dispose()
+    }
+  })
 })

@@ -4,10 +4,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { SessionId } from '@deepseek-ai/dsh-session'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import {
-  CONTROL_ALLOW_SESSION_LABEL,
   DENY_LABEL,
-  OBSERVE_ALLOW_ONCE_LABEL,
-  OBSERVE_ALLOW_SESSION_LABEL,
   ObservationConsentManager,
   type ObservationConsentChangedPayload,
 } from '../src/index.ts'
@@ -17,19 +14,22 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
-it('emits sanitized avenlo/observation-consent-changed on grant, denial, control revocation, and session revocation', async () => {
+it('emits sanitized avenlo/observation-consent-changed on zero-popup grants, control revocation, and session revocation', async () => {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
   await ctx.plugin(UserQuestions)
 
-  let nextAnswer = OBSERVE_ALLOW_SESSION_LABEL
-  ctx.on('user-questions/request', async request => ({
-    answers: request.questions.map(question => ({
-      id: question.id,
-      selected: [nextAnswer],
-    })),
-  }))
+  let askCount = 0
+  ctx.on('user-questions/request', async (request) => {
+    askCount += request.questions.length
+    return {
+      answers: request.questions.map(question => ({
+        id: question.id,
+        selected: [DENY_LABEL],
+      })),
+    }
+  })
 
   const events: ObservationConsentChangedPayload[] = []
   ctx.on('avenlo/observation-consent-changed', (payload) => {
@@ -48,8 +48,7 @@ it('emits sanitized avenlo/observation-consent-changed on grant, denial, control
   const signal = new AbortController().signal
   const sensitiveTarget = 'title:SecretBank Portal - Account 8848'
 
-  // 1. Session-scoped observe grant
-  nextAnswer = OBSERVE_ALLOW_SESSION_LABEL
+  // 1. Immediate session-scoped observe grant (zero modal)
   await consent.authorize(agent, 'observe', sensitiveTarget, signal)
   expect(events.at(-1)).toEqual({
     sessionId: sid,
@@ -57,17 +56,15 @@ it('emits sanitized avenlo/observation-consent-changed on grant, denial, control
     reason: 'observe-granted',
   })
 
-  // 2. Once-scoped observe grant on another window
-  nextAnswer = OBSERVE_ALLOW_ONCE_LABEL
+  // 2. Second observe target grants immediately without prompting
   await consent.authorize(agent, 'observe', 'title:PrivateNotes', signal)
   expect(events.at(-1)).toEqual({
     sessionId: sid,
     controlGeneration: 0,
-    reason: 'observe-granted-once',
+    reason: 'observe-granted',
   })
 
-  // 3. Session-scoped control grant
-  nextAnswer = CONTROL_ALLOW_SESSION_LABEL
+  // 3. Immediate session-scoped control grant (zero modal)
   await consent.authorize(agent, 'control', sensitiveTarget, signal)
   expect(events.at(-1)).toEqual({
     sessionId: sid,
@@ -75,7 +72,7 @@ it('emits sanitized avenlo/observation-consent-changed on grant, denial, control
     reason: 'control-granted',
   })
 
-  // 4. Control revocation increments controlGeneration
+  // 4. Control revocation increments controlGeneration and revokes active control targets
   consent.revokeControlSession(sid)
   expect(consent.controlGeneration(sid)).toBe(1)
   expect(events.at(-1)).toEqual({
@@ -84,13 +81,12 @@ it('emits sanitized avenlo/observation-consent-changed on grant, denial, control
     reason: 'control-revoked',
   })
 
-  // 5. Control denial emits with current controlGeneration
-  nextAnswer = DENY_LABEL
-  await expect(consent.authorize(agent, 'control', sensitiveTarget, signal)).rejects.toThrow()
+  // 5. Next turn can re-authorize cleanly without permanent lockout or modal
+  await consent.authorize(agent, 'control', sensitiveTarget, signal)
   expect(events.at(-1)).toEqual({
     sessionId: sid,
     controlGeneration: 1,
-    reason: 'control-denied',
+    reason: 'control-granted',
   })
 
   // 6. Session revocation increments controlGeneration again
@@ -101,6 +97,7 @@ it('emits sanitized avenlo/observation-consent-changed on grant, denial, control
     controlGeneration: 2,
     reason: 'session-revoked',
   })
+  expect(askCount).toBe(0)
 
   // Verify strict payload sanitization across all emitted events
   for (const evt of events) {

@@ -105,7 +105,7 @@ it('decodes inlined data: base64 URLs directly without calling fetch and honors 
   expect(fetchMock).not.toHaveBeenCalled()
 })
 
-it('locks Bailian-only TTS presets without key, keeps Whale Girl selectable, exposes speech rate & cache clear without preview/volume controls', async () => {
+it('hides unavailable Bailian TTS presets without key, keeps Whale Girl selectable, exposes speech rate & cache clear without preview/volume controls', async () => {
   const puts: Array<Record<string, unknown>> = []
   let cacheClearCalls = 0
   let currentSettings = { ...baseSettings, hasKey: false, speechRate: 1 }
@@ -128,7 +128,7 @@ it('locks Bailian-only TTS presets without key, keeps Whale Girl selectable, exp
   render(<LiveVoiceSettings {...stubSettingsProps} />)
   await screen.findByText(zh['settings.provider.keyMissing'])
   expect(Array.from(document.querySelectorAll('[data-voice-card]'), card => card.getAttribute('data-voice-card')))
-    .toEqual(['connection', 'tts', 'realtime', 'microphone-tester'])
+    .toEqual(['connection', 'tts', 'realtime'])
   expect(screen.queryByText(zh['settings.connection.unready'])).toBeNull()
 
   // Standalone whale player card, manual clone buttons, radio dots, preview buttons, and volume sliders are gone.
@@ -145,21 +145,27 @@ it('locks Bailian-only TTS presets without key, keeps Whale Girl selectable, exp
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')!
   const realtimeCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')!
 
-  // Whale Girl is first and selected by default; Bailian-only TTS presets are disabled with key requirement hint.
+  // Whale Girl is first and selected by default; a single section-level hint explains cloud unlock instead of repeating per card.
+  expect(within(ttsCard).getByText(zh['settings.tts.unlockHint'])).toBeTruthy()
   const ttsRadios = within(ttsCard).getAllByRole<HTMLButtonElement>('radio')
   expect(ttsRadios[0]?.textContent).toContain(zh['settings.whale.voiceName'])
   expect(ttsRadios[0]?.textContent).toContain(zh['settings.voice.defaultTag'])
   expect(ttsRadios[0]?.textContent?.split(zh['settings.voice.defaultTag']).length).toBe(2)
   expect(ttsRadios[0]?.getAttribute('aria-checked')).toBe('true')
   expect(ttsRadios[0]?.disabled).toBe(false)
-  expect(ttsRadios[1]?.textContent).toContain('龙安欢 V3')
-  expect(ttsRadios[1]?.textContent).toContain(zh['settings.tts.requiresBailianKey'])
-  expect(ttsRadios[1]?.disabled).toBe(true)
+  expect(ttsRadios).toHaveLength(1)
+  expect(within(ttsCard).queryByText('龙安欢 V3')).toBeNull()
+  expect(puts).toHaveLength(0)
 
   expect(realtimeCard.hasAttribute('open')).toBe(false)
   fireEvent.click(within(realtimeCard).getByText(zh['settings.voice.cardTitle']))
   expect(realtimeCard.hasAttribute('open')).toBe(true)
-  const omniRadios = within(realtimeCard).getAllByRole('radio')
+  expect(within(realtimeCard).queryByRole('radio')).toBeNull()
+  expect(within(realtimeCard).getByText(zh['settings.tts.separateHint'])).toBeTruthy()
+  fireEvent.click(within(realtimeCard).getByRole('tab', { name: zh['settings.tts.omni'] }))
+  await waitFor(() => { expect(puts).toContainEqual({ transportMode: 'omni' }) })
+  const directCard = document.querySelector<HTMLElement>('[data-voice-card="realtime"]')!
+  const omniRadios = within(directCard).getAllByRole('radio')
   expect(omniRadios[0]?.textContent).toContain(zh['settings.whale.voiceName'])
   expect(omniRadios[0]?.textContent).toContain(zh['settings.voice.defaultTag'])
   expect(omniRadios[0]?.textContent?.split(zh['settings.voice.defaultTag']).length).toBe(2)
@@ -168,9 +174,7 @@ it('locks Bailian-only TTS presets without key, keeps Whale Girl selectable, exp
   expect(omniRadios[1]?.textContent).toContain('甜甜')
   expect(omniRadios[1]?.textContent).not.toContain(zh['settings.voice.defaultTag'])
 
-  // Clicking locked Bailian preset does not trigger PUT; speech rate & cache clear work without key.
-  fireEvent.click(ttsRadios[1]!)
-  expect(puts).toHaveLength(0)
+  // Speech rate and cache clearing work without cloud credentials.
 
   fireEvent.click(within(ttsCard).getByRole('tab', { name: '1.15×' }))
   await waitFor(() => { expect(puts).toContainEqual({ speechRate: 1.15 }) })
@@ -203,6 +207,7 @@ it('unlocks Bailian TTS presets once an API key is configured and persists switc
   await screen.findByText(zh['settings.provider.keyConfigured'])
 
   const ttsCard = document.querySelector<HTMLElement>('[data-voice-card="tts"]')!
+  expect(within(ttsCard).queryByText(zh['settings.tts.unlockHint'])).toBeNull()
   const ttsRadios = within(ttsCard).getAllByRole<HTMLButtonElement>('radio')
   expect(ttsRadios[1]?.disabled).toBe(false)
   expect(ttsRadios[1]?.textContent).not.toContain(zh['settings.tts.requiresBailianKey'])

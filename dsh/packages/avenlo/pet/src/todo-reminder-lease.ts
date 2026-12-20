@@ -1,8 +1,11 @@
 /** 同机 Host 共享的待办提醒租约；与待办正文分开保存。 */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { z } from 'zod'
+import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import { readOptionalUtf8 } from './shared.ts'
 import type { TodoRecord } from './todo-types.ts'
 
 /** Identity and modification timestamps required to claim a due to-do. */
@@ -16,22 +19,32 @@ export interface ReminderLeaseTodos {
   markReminded(id: string, updatedAt: number, last: number | null, at: number, signal?: AbortSignal, expiresAt?: number): Promise<boolean>
 }
 const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
-function validVersion(value: ReminderVersion): boolean {
-  return /^[A-Za-z0-9_-]{1,64}$/.test(value.id) && isFiniteNumber(value.updatedAt)
-    && (value.lastRemindedAt === null || isFiniteNumber(value.lastRemindedAt))
-}
+const ReminderVersionSchema = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  updatedAt: z.number(),
+  lastRemindedAt: z.number().nullable(),
+})
+const ReminderLeaseSchema = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  updatedAt: z.number(),
+  lastRemindedAt: z.number().nullable(),
+  token: z.string().regex(/^[a-f0-9-]{36}$/),
+  expiresAt: z.number(),
+}).strict()
+const LeaseFileSchema = z.object({
+  version: z.literal(1),
+  lastNow: z.number(),
+  leases: z.array(ReminderLeaseSchema).refine(items => new Set(items.map(i => i.id)).size === items.length),
+}).strict()
+const validVersion = (value: ReminderVersion): boolean => ReminderVersionSchema.safeParse(value).success
+const validLease = (raw: unknown): raw is ReminderLease => ReminderLeaseSchema.safeParse(raw).success
+
 function sameVersion(a: ReminderVersion, b: ReminderVersion): boolean {
   return a.id === b.id && a.updatedAt === b.updatedAt && a.lastRemindedAt === b.lastRemindedAt
 }
 
 function sameLease(a: ReminderLease, b: ReminderLease): boolean {
   return a.token === b.token && sameVersion(a, b) && a.expiresAt === b.expiresAt
-}
-function validLease(raw: unknown): raw is ReminderLease {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
-  const value = raw as ReminderLease
-  return Object.keys(value).sort().join(',') === 'expiresAt,id,lastRemindedAt,token,updatedAt'
-    && validVersion(value) && typeof value.token === 'string' && /^[a-f0-9-]{36}$/.test(value.token) && isFiniteNumber(value.expiresAt)
 }
 
 /** 租约可跨进程争抢；锁只适用于同一台机器和同一 PID 命名空间。 */
@@ -41,15 +54,13 @@ export class TodoReminderLeases {
     signal?.throwIfAborted()
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
     return withFileLock(this.path, async () => {
-      let raw: string | undefined
-      try { raw = await readFile(this.path, 'utf8') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      const raw = await readOptionalUtf8(this.path)
       const value: unknown = raw === undefined ? { version: 1, lastNow: 0, leases: [] } : JSON.parse(raw)
-      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid reminder lease file')
-      const file = value as LeaseFile
-      const version: unknown = Reflect.get(value, 'version')
-      if (Object.keys(file).sort().join(',') !== 'lastNow,leases,version' || version !== 1 || !isFiniteNumber(file.lastNow) || !Array.isArray(file.leases) || !file.leases.every(validLease) || new Set(file.leases.map(item => item.id)).size !== file.leases.length) throw new Error('Invalid reminder lease file')
+      const parsed = LeaseFileSchema.safeParse(value)
+      if (!parsed.success) throw new Error('Invalid reminder lease file')
+      const file: LeaseFile = parsed.data
       const now = this.now()
-      if (!isFiniteNumber(now) || now < file.lastNow) throw new Error('Reminder lease clock moved backwards')
+      if (typeof now !== 'number' || !Number.isFinite(now) || now < file.lastNow) throw new Error('Reminder lease clock moved backwards')
       file.lastNow = now
       const result = await fn(file, now)
       signal?.throwIfAborted()
@@ -134,9 +145,17 @@ export class TodoReminderLeases {
       } finally { file.leases.splice(index, 1) }
     }, signal)
     return work.catch(async (error: unknown) => {
-      try { await this.release(lease) } catch { /* 保留原始失败；过期后可重新抢占。 */ }
+      await this.releaseBestEffort(lease)
       throw error
     })
+  }
+  private async releaseBestEffort(lease: ReminderLease): Promise<void> {
+    try {
+      await this.release(lease)
+    } catch (releaseError: unknown) {
+      // 保留原始失败；过期后可重新抢占。
+      reportPetUnexpectedFallback('todo-lease-release', releaseError)
+    }
   }
   /**
    * 锁内核验租约和待办，等待真实显示回执后 CAS；显示回调必须响应 signal。
@@ -174,7 +193,7 @@ export class TodoReminderLeases {
       } finally { clearTimeout(handle); file.leases.splice(index, 1) }
     }, signal)
     return work.catch(async (error: unknown) => {
-      try { await this.release(lease) } catch { /* 保留原始失败；过期后可重新抢占。 */ }
+      await this.releaseBestEffort(lease)
       throw error
     })
   }

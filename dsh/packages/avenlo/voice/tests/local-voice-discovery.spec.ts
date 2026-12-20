@@ -5,7 +5,12 @@ import {
   DEFAULT_LOCAL_VOICE_DISCOVERY_TIMEOUT_MS,
   DEFAULT_LOCAL_VOICE_TARGETS,
   discoverLocalVoiceEndpoints,
+  LOCAL_VOICE_ONNX_PRESETS,
+  MAX_LOCAL_VOICE_DISCOVERY_TIMEOUT_MS,
+  MIN_LOCAL_VOICE_DISCOVERY_TIMEOUT_MS,
+  parseLocalDiscoveryQuery,
   parseLoopbackVoiceBaseUrl,
+  runLocalVoiceDiscovery,
   type LocalVoiceDiscoveryFetch,
   type LocalVoiceDiscoveryResponse,
 } from '../src/local-voice-discovery.js'
@@ -360,9 +365,88 @@ describe('local speech server loopback auto-discovery', () => {
         baseUrl: 'http://127.0.0.1:8000/v1',
         recommendedAsrModel: 'Systran/faster-whisper-large-v3',
         recommendedTtsModel: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+        capabilityTags: ['fast-local-asr', 'natural-local-tts'],
       })
+
+      // 3. Route validates & bounds timeoutMs, toggles LOCAL_VOICE_ONNX_PRESETS when includeOnnx is set,
+      // handles client abort without HTTP 500, and returns 500 on unexpected internal errors.
+      expect(parseLocalDiscoveryQuery(undefined)).toEqual({ ok: true, includeOnnx: false })
+      expect(parseLocalDiscoveryQuery('/plugins/avenlo-voice/local-discovery?timeoutMs=&includeOnnx=')).toEqual({ ok: true, includeOnnx: false })
+      expect(parseLocalDiscoveryQuery('/plugins/avenlo-voice/local-discovery?timeoutMs=25&includeOnnx=false')).toEqual({
+        ok: true,
+        timeoutMs: MIN_LOCAL_VOICE_DISCOVERY_TIMEOUT_MS,
+        includeOnnx: false,
+      })
+      expect(parseLocalDiscoveryQuery('/plugins/avenlo-voice/local-discovery?timeoutMs=999999&includeOnnx=0')).toEqual({
+        ok: true,
+        timeoutMs: MAX_LOCAL_VOICE_DISCOVERY_TIMEOUT_MS,
+        includeOnnx: false,
+      })
+      expect(parseLocalDiscoveryQuery('/plugins/avenlo-voice/local-discovery?timeoutMs=90071992547409920').ok).toBe(false)
+
+      const invalidTimeout = createHttpExchange({ method: 'GET' })
+      invalidTimeout.req.url = `${LIVE_LOCAL_DISCOVERY_PATH}?timeoutMs=nope`
+      await handler?.(invalidTimeout.req, invalidTimeout.res)
+      expect(invalidTimeout.writeHead).toHaveBeenCalledWith(400, expect.anything())
+
+      const invalidOnnx = createHttpExchange({ method: 'GET' })
+      invalidOnnx.req.url = `${LIVE_LOCAL_DISCOVERY_PATH}?includeOnnx=maybe`
+      await handler?.(invalidOnnx.req, invalidOnnx.res)
+      expect(invalidOnnx.writeHead).toHaveBeenCalledWith(400, expect.anything())
+
+      const onnxExchange = createHttpExchange({ method: 'GET' })
+      onnxExchange.req.url = `${LIVE_LOCAL_DISCOVERY_PATH}?timeoutMs=900&includeOnnx=1`
+      await handler?.(onnxExchange.req, onnxExchange.res)
+      expect(onnxExchange.writeHead).toHaveBeenCalledWith(200, expect.anything())
+      expect(discoverLocalVoice).toHaveBeenLastCalledWith(expect.objectContaining({
+        timeoutMs: 900,
+        includeCapabilityTags: true,
+        targets: LOCAL_VOICE_ONNX_PRESETS,
+      }))
+
+      // Default runLocalVoiceDiscovery targets REAL discoverLocalVoiceEndpoints when omitted (aborted early by caller signal).
+      const preAborted = new AbortController()
+      preAborted.abort(new Error('pre-aborted'))
+      await expect(runLocalVoiceDiscovery({ ok: true, includeOnnx: true }, preAborted.signal)).rejects.toThrow('pre-aborted')
     } finally {
       await mounted.fiber.dispose()
+    }
+
+    // 4. Aborted client disconnects do not write HTTP 500; unexpected failures still return 500.
+    const abortingMounted = await mountRouteRegistry(createTestRegistry(), (pluginCtx, registry) => {
+      registerLiveVoiceRoutes(pluginCtx, registry, {
+        discoverLocalVoice: async opts => new Promise((_resolve, reject) => {
+          const toAbortErr = (reason: unknown): Error => (reason instanceof Error ? reason : new Error('aborted'))
+          if (opts?.signal?.aborted) { reject(toAbortErr(opts.signal.reason)); return }
+          opts?.signal?.addEventListener('abort', () => { reject(toAbortErr(opts.signal?.reason)) }, { once: true })
+        }),
+      })
+    })
+    try {
+      const handler = abortingMounted.routes.get(LIVE_LOCAL_DISCOVERY_PATH)
+      const abortExchange = createHttpExchange({ method: 'GET' })
+      abortExchange.req.url = LIVE_LOCAL_DISCOVERY_PATH
+      const pending = handler?.(abortExchange.req, abortExchange.res)
+      abortExchange.req.emit('aborted')
+      await pending
+      expect(abortExchange.writeHead).not.toHaveBeenCalled()
+    } finally {
+      await abortingMounted.fiber.dispose()
+    }
+
+    const failingMounted = await mountRouteRegistry(createTestRegistry(), (pluginCtx, registry) => {
+      registerLiveVoiceRoutes(pluginCtx, registry, {
+        discoverLocalVoice: async () => { throw new Error('unexpected discovery crash') },
+      })
+    })
+    try {
+      const handler = failingMounted.routes.get(LIVE_LOCAL_DISCOVERY_PATH)
+      const failExchange = createHttpExchange({ method: 'GET' })
+      failExchange.req.url = LIVE_LOCAL_DISCOVERY_PATH
+      await handler?.(failExchange.req, failExchange.res)
+      expect(failExchange.writeHead).toHaveBeenCalledWith(500, expect.anything())
+    } finally {
+      await failingMounted.fiber.dispose()
     }
   })
 })

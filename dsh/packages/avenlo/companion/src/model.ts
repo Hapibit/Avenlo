@@ -8,6 +8,7 @@
  */
 import type { CompanionStyle, GrowthTrait, MoodChange, MoodDimension, MoodState, UserAddressEntry, UserAddressScene, VitalsDimension, VitalsEvent, VitalsSnapshot, VitalsState } from './types.ts'
 import { detachDanglingParents } from './persona-tree.ts'
+import { isRecord, pickDefined } from './shared.ts'
 
 /** 用户自定义称呼池最大条数。 */
 export const MAX_USER_ADDRESSES = 8
@@ -110,7 +111,7 @@ export function styleOf(input: Partial<CompanionStyle>): CompanionStyle {
     length: input.length ?? 'normal', sass, playfulness, proactivity, cute: int02(input.cute, 0), action: int02(input.action, 0),
     swearLevel: input.swearLevel ?? 'off', swearWords: [...input.swearWords ?? []],
     filler: input.filler ?? false, selfMock: input.selfMock ?? false, custom: input.custom?.trim() ?? '',
-    ...(userAddresses === undefined ? {} : { userAddresses }),
+    ...pickDefined({ userAddresses }),
   }
 }
 /** 在既有风格基线上合并局部更新，保持 playfulness 与 sass 双向一致且独立于 proactivity。
@@ -165,36 +166,10 @@ export function visibleGrowth(items: readonly GrowthTrait[], cap: number, now: n
 export function createMood(now: number): MoodState {
   return { label: '平静', current: { energy: 0.5, warmth: 0.3, calm: 0.5 }, updatedAt: now, reason: '当前模拟状态，非用户情绪推断', lastSource: null }
 }
-/** 按六小时半衰期向基线回落，最多结算24小时；只读不推进事件时间。
- * @param mood - 原始事件后的模拟心情，读取回落不改其事件时间。
- * @param now - 本次取样的毫秒时间，不写回只读状态。
- * @returns 已回落的副本，updatedAt与lastSource保持原事件值。
- */
-export function decayMood(mood: MoodState, now: number): MoodState {
-  const baseline = createMood(0).current
-  const dt = Math.min(Math.max(0, now - mood.updatedAt), 86_400_000)
-  const factor = 2 ** (-dt / 21_600_000)
-  const current = { ...mood.current }
-  for (const key of ['energy', 'warmth', 'calm'] as const) current[key] = clamp01(baseline[key] + (current[key] - baseline[key]) * factor)
-  const settled = dt >= 86_400_000
-    || (Object.keys(current) as (keyof typeof current)[]).every(key => Math.abs(current[key] - baseline[key]) < 0.02)
-  return {
-    ...mood,
-    current,
-    lastSource: mood.lastSource === null ? null : { ...mood.lastSource },
-    ...(settled && dt > 0 ? { label: '平静', reason: '模拟状态随时间回落，非用户情绪推断' } : {}),
-  }
-}
-
-/** 仅计算衰减后的模拟心情标签与三维数值（零结构克隆，供只读投影与 `moodLabel()` 使用）。
- * @param mood - 持久心情事件值。
- * @param now - 取样毫秒时间。
- * @returns 已结算的心情标签与三维数值副本。
- */
-export function settledMoodSummary(
+function settleMoodCore(
   mood: MoodState,
   now: number,
-): { readonly label: string; readonly current: Record<MoodDimension, number> } {
+): { readonly label: string; readonly current: Record<MoodDimension, number>; readonly settled: boolean; readonly dt: number } {
   const baseline = createMood(0).current
   const dt = Math.min(Math.max(0, now - mood.updatedAt), 86_400_000)
   const factor = 2 ** (-dt / 21_600_000)
@@ -208,7 +183,40 @@ export function settledMoodSummary(
   return {
     label: settled && dt > 0 ? '平静' : mood.label,
     current,
+    settled,
+    dt,
   }
+}
+
+/** 按六小时半衰期向基线回落，最多结算24小时；只读不推进事件时间。
+ * @param mood - 原始事件后的模拟心情，读取回落不改其事件时间。
+ * @param now - 本次取样的毫秒时间，不写回只读状态。
+ * @returns 已回落的副本，updatedAt与lastSource保持原事件值。
+ */
+export function decayMood(mood: MoodState, now: number): MoodState {
+  const { current, settled, dt } = settleMoodCore(mood, now)
+  return {
+    ...mood,
+    current,
+    lastSource: mood.lastSource === null ? null : { ...mood.lastSource },
+    ...pickDefined({
+      label: settled && dt > 0 ? '平静' : undefined,
+      reason: settled && dt > 0 ? '模拟状态随时间回落，非用户情绪推断' : undefined,
+    }),
+  }
+}
+
+/** 仅计算衰减后的模拟心情标签与三维数值（零结构克隆，供只读投影与 `moodLabel()` 使用）。
+ * @param mood - 持久心情事件值。
+ * @param now - 取样毫秒时间。
+ * @returns 已结算的心情标签与三维数值副本。
+ */
+export function settledMoodSummary(
+  mood: MoodState,
+  now: number,
+): { readonly label: string; readonly current: Record<MoodDimension, number> } {
+  const { label, current } = settleMoodCore(mood, now)
+  return { label, current }
 }
 /** 显式逻辑工具指令更新数值；不检测用户文本，不保存情绪历史。
  * @param mood - 原始事件后的模拟心情，读取回落不改其事件时间。
@@ -475,7 +483,7 @@ export function applyVitalsEvent(state: VitalsState, event: VitalsEvent, delta?:
   }
   if (!Object.hasOwn(events, event)) throw new Error('companion: invalid vitals event')
   const suppliedDelta: unknown = delta
-  if (suppliedDelta !== undefined && (suppliedDelta === null || typeof suppliedDelta !== 'object' || Array.isArray(suppliedDelta))) {
+  if (suppliedDelta !== undefined && !isRecord(suppliedDelta)) {
     throw new Error('companion: invalid vitals delta')
   }
   for (const [key, value] of Object.entries(delta ?? {})) {

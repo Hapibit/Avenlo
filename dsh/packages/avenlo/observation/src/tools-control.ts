@@ -2,52 +2,91 @@
  * Tier-2 control action resolution, coordinate mapping, batch/atomic dispatch,
  * and bounded local self-healing orchestration for `@deepseek-ai/dsh-avenlo-observation`.
  */
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { mapImageCoordsToScreen, waitWithAbortSignal } from './backend.ts'
+import { waitWithAbortSignal } from './backend.ts'
 import { assertLiveRootAgent, classifyObservationRisk, normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
-import { parseScreenScope } from './screen-target.ts'
-import type { ObservationStateRegistry } from './state.ts'
-import { isExtendedBackend, runWithAbortSignal, type ObservationCaptureStore } from './tools-capture.ts'
-import { extractBatchStepRaw, parseObservationAction, parseOptionalDeliveryMode, type RawActionInput } from './tools-schemas.ts'
 import {
+  buildRedirectControlReceipt,
+  REDIRECT_DIAGNOSTIC_HINT,
+  runWithSoftRedirectGuard,
+  type InFlightControlHandle,
+  type InFlightControlRedirector,
+} from './in-flight-redirect.ts'
+import { errorMessage, pickDefined } from './internal-utils.ts'
+import { openHttpsUrlInDefaultBrowser } from './open-url-launcher.ts'
+import {
+  BATCH_STEP_VISUAL_CHANGE_THRESHOLD,
+  compareBatchStepVisualProbes,
+  DEFAULT_FUSED_SETTLE_MS,
+  DEFAULT_SKYDIVE_INTER_KEY_MS,
+  resolveBatchInterKeyMs,
+  resolveSkydiveWindowHandle,
+  shouldEnableBatchStopOnNoChange,
+  type FusedScreenshotMode,
+} from './skydive-fast-act.ts'
+import type { SkydiveCapabilityService } from './skydive-capability.ts'
+import type { ActionEnvelopeSource, FastInputDispatcher } from './skydive-fast-input.ts'
+import { tryExecuteSkydiveFastToolAction } from './skydive-three-plane.ts'
+import { parseScreenScope } from './screen-target.ts'
+import { isSkydiveTurn } from './skydive-policy.ts'
+import {
+  assertMidBatchFocusedNotPassword,
+  runPreActionSecurityChecks,
+  stepMayChangeFocus,
+} from './skydive-security.ts'
+import type { ObservationStateRegistry } from './state.ts'
+import { inferRawTargetLabel, resolveBatchOrSingleRaw } from './control-resolve.ts'
+import { isExtendedBackend, runWithAbortSignal, type ObservationCaptureStore } from './tools-capture.ts'
+import {
+  buildCompletedStepReceipt,
+  buildEscalationHint,
+  buildStepDispatchOpts,
+  executeDryRunBatchAction,
+  executeDryRunSingleAction,
+  extractEscalation,
+  resolveEffectiveFastControl,
+  resolveStepForDispatch,
+  runControlGuarded,
+  shouldEmitPointerRipple,
+  type FastControlDispatchSettings,
+} from './tools-fast-control.ts'
+import { parseObservationAction, parseOptionalDeliveryMode, type RawActionInput } from './tools-schemas.ts'
+import {
+  DIRTY_RECT_HASH_TIMEOUT_MS,
   isRecoverableFocusError,
   isRecoverableStaleElementError,
   isWindowNotForeground,
-  matchFreshUiElementNode,
   resolvePostActionDiagnosticHint,
   resolvePostActionDiff,
   sampleActionBaseline,
+  type ActionVerificationBaseline,
   type ObservationGuardStore,
   type ResolvedRawStep,
 } from './tools-verify.ts'
-import {
-  ObservationError,
-  READ_ONLY_ACTION_ERROR_MESSAGE,
-  toAbortedObservationError,
-} from './types.ts'
+import { assertControlAuthUnchanged, tryBringTargetToFront, tryResolveFreshUiaDispatch } from './tools-control-heal.ts'
+import { ObservationError, READ_ONLY_ACTION_ERROR_MESSAGE, toAbortedObservationError } from './types.ts'
 import type {
   BatchFailedStep,
   BatchStepReceipt,
   CoDriveEvent,
-  CoordinateSpace,
+  ExtendedActionDispatchOptions,
+  FastMousePoint,
   ObservationActionScalar,
   ObservationAtomicAction,
   ObservationBackend,
   ObservationControlReceipt,
   ObservationRiskTier,
   PostActionDiff,
-  ScreenInspectionResult,
+  ResolvedFastControlSettings,
   StableWindowHandle,
 } from './types.ts'
-import { assertSignalNotAborted, isPlainObject, sanitizeUiTreeSnapshot } from './ui-tree-utils.ts'
+import { assertSignalNotAborted, reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 
-interface ActionCoordinates {
-  readonly inputCoords?: { readonly x: number; readonly y: number }
-  readonly toInputCoords?: { readonly x: number; readonly y: number }
-}
+export { inferRawTargetLabel }
 
 /** Runtime dependencies supplied by {@link ObservationController} for control action execution. */
 export interface ControlExecutionRuntime {
@@ -65,1169 +104,689 @@ export interface ControlExecutionRuntime {
   readonly guardStore: ObservationGuardStore
   /** CoDrive state publisher callback. */
   readonly publishCoDrive: (event: CoDriveEvent) => void
+  /** Host-only acknowledgement, before post-action verification. No model-visible success is inferred. */
+  readonly onInputDelivered?: () => void
+  /** Verify a streamed command still belongs to the observed scene after authorization. */
+  readonly beforeInput?: () => void
+  /** Optional resolver returning current persisted fast-control & kill-switch preferences. */
+  readonly resolveFastControl?: () => ResolvedFastControlSettings
+  /** Optional per-session soft mid-task redirector halting in-flight actions without revoking control consent. */
+  readonly redirector?: InFlightControlRedirector
+  readonly isHeld?: (sessionId: SessionId) => boolean
+  readonly waitCoDriveReady?: (sessionId: SessionId, signal: AbortSignal) => Promise<void>
+  readonly fastInput?: FastInputDispatcher
+  readonly capabilities?: SkydiveCapabilityService
+  readonly actionSource?: ActionEnvelopeSource
+  readonly callId?: string
+  readonly fusedScreenshotMode?: Exclude<FusedScreenshotMode, 'none'>
+  readonly awaitVerification?: boolean
+  readonly onFastHandled?: (screenshotRef?: ImageAttachmentRef) => void
 }
 
-function extractInputCoordinates(action: ObservationAtomicAction): ActionCoordinates {
-  if (
-    action.kind === 'click'
-    || action.kind === 'double_click'
-    || action.kind === 'triple_click'
-    || action.kind === 'hover'
-  ) {
-    return { inputCoords: { x: action.x, y: action.y } }
-  }
-  if (action.kind === 'drag') {
-    return {
-      inputCoords: { x: action.x, y: action.y },
-      toInputCoords: { x: action.toX, y: action.toY },
-    }
-  }
-  if (action.kind === 'scroll' && action.x !== undefined && action.y !== undefined) {
-    return { inputCoords: { x: action.x, y: action.y } }
-  }
-  return {}
+interface ControlDispatchContext {
+  readonly skydive: boolean
+  /** Local monotonic timestamp of the last acknowledged input in this action only. */
+  deliveredAt?: number
+  readonly isHeld: ControlExecutionRuntime['isHeld']
+  readonly sessionId: SessionId
+  readonly backend: ObservationBackend
+  readonly targetLabel: string
+  readonly targetKey: string
+  readonly postResolved: ReturnType<typeof resolveBatchOrSingleRaw>
+  readonly topDeliveryMode: 'background' | 'foreground'
+  readonly multiMonitorConsented: boolean
+  readonly isScreenScope: boolean
+  readonly riskTier: ObservationRiskTier
+  readonly cachedHandle: StableWindowHandle | undefined
+  readonly fastControl: FastControlDispatchSettings
+  readonly expectedGeneration: number
+  readonly expectedControlGen: number
+  readonly combinedSignal: AbortSignal
+  readonly callerSignal: AbortSignal
+  readonly inFlight: InFlightControlHandle | undefined
+  readonly interKeyMs?: number
+  readonly stopOnNoChange?: boolean
 }
 
-function resolveEffectiveCoordinateSpace(action: ObservationAtomicAction): CoordinateSpace {
-  if (
-    (
-      action.kind === 'click'
-      || action.kind === 'double_click'
-      || action.kind === 'triple_click'
-      || action.kind === 'hover'
-      || action.kind === 'drag'
-      || action.kind === 'scroll'
-    )
-    && action.coordinateSpace !== undefined
-  ) {
-    return action.coordinateSpace
-  }
-  return 'screen'
+const FOREGROUND_RETRY_RE = /foreground|focus|not\s*active|occluded|unfocused|前台|聚焦|焦点/iu
+
+type ControlLifetime = Pick<ControlDispatchContext,
+  'sessionId' | 'inFlight' | 'expectedGeneration' | 'expectedControlGen' | 'callerSignal'>
+
+function isSoftRedirectAbort(runtime: ControlExecutionRuntime, ctx: ControlLifetime): boolean {
+  return (
+    ctx.inFlight?.signal.aborted === true
+    && !runtime.consent.getControlSignal(ctx.sessionId).aborted
+    && !runtime.consent.getSessionSignal(ctx.sessionId).aborted
+    && !ctx.callerSignal.aborted
+    && runtime.states.generation(ctx.sessionId) === ctx.expectedGeneration
+    && runtime.consent.controlGeneration(ctx.sessionId) === ctx.expectedControlGen
+  )
 }
 
-function replaceActionCoordinates(
-  action: ObservationAtomicAction,
-  screenX: number,
-  screenY: number,
-  explicitScreenTag: boolean,
-  toScreenX?: number,
-  toScreenY?: number,
-): ObservationAtomicAction {
-  switch (action.kind) {
-    case 'click':
-    case 'double_click':
-    case 'triple_click':
-      return {
-        kind: action.kind,
-        target: action.target,
-        x: screenX,
-        y: screenY,
-        ...(action.button === undefined ? {} : { button: action.button }),
-        ...(explicitScreenTag ? { coordinateSpace: 'screen' } : {}),
-      }
-    case 'hover':
-      return {
-        kind: 'hover',
-        target: action.target,
-        x: screenX,
-        y: screenY,
-        ...(explicitScreenTag ? { coordinateSpace: 'screen' } : {}),
-      }
-    case 'drag':
-      return {
-        kind: 'drag',
-        target: action.target,
-        x: screenX,
-        y: screenY,
-        toX: toScreenX ?? action.toX,
-        toY: toScreenY ?? action.toY,
-        button: action.button,
-        ...(explicitScreenTag ? { coordinateSpace: 'screen' } : {}),
-      }
-    case 'scroll':
-      return {
-        kind: 'scroll',
-        target: action.target,
-        x: screenX,
-        y: screenY,
-        ...(action.deltaX === undefined ? {} : { deltaX: action.deltaX }),
-        ...(action.deltaY === undefined ? {} : { deltaY: action.deltaY }),
-        ...(explicitScreenTag ? { coordinateSpace: 'screen' } : {}),
-      }
-    case 'type_text':
-    case 'press_key':
-    case 'hotkey':
-    case 'invoke_element':
-    case 'set_value':
-    case 'wait':
-      return action
-  }
+function assertControlNotHeld(sessionId: SessionId, isHeld: ControlExecutionRuntime['isHeld']): void {
+  if (isHeld?.(sessionId)) throw new ObservationError('CONTROL_DENIED', '用户已接管，取消当前操作。')
 }
 
-function resolveSingleStepWithElementIndex(
+function assertCtxControlAuth(
   runtime: ControlExecutionRuntime,
-  sessionId: SessionId,
-  raw: RawActionInput,
-  expectedTargetLabel?: string,
-): ResolvedRawStep {
-  const { captureStore, guardStore } = runtime
-  const explicitElementToken = raw.element_token ?? raw.elementToken
-  const explicitSnapshotId = raw.snapshot_id ?? raw.snapshotId
-  const explicitFromZoom = raw.from_zoom ?? raw.fromZoom
-  const explicitZoomId = (raw.zoom_id ?? raw.zoomId)?.trim()
-  const explicitDeliveryMode = parseOptionalDeliveryMode(raw.delivery_mode ?? raw.deliveryMode)
-  const rawElId = raw.element_id ?? raw.elementId
-  if (rawElId === undefined) {
-    const effTarget = expectedTargetLabel ?? ((raw.target ?? '').trim() || 'screen')
-    guardStore.assertCachedPasswordGuard({
-      captureStore,
-      sessionId,
-      raw,
-      targetKey: normalizeObservationTarget(effTarget).key,
-      targetLabel: effTarget,
-    })
-    return {
-      raw,
-      ...(explicitElementToken === undefined ? {} : { elementToken: explicitElementToken }),
-      ...(explicitSnapshotId === undefined ? {} : { snapshotId: explicitSnapshotId }),
-      ...(explicitFromZoom === true ? { fromZoom: true } : {}),
-      ...(explicitZoomId !== undefined && explicitZoomId.length > 0 ? { zoomId: explicitZoomId } : {}),
-      ...(explicitDeliveryMode === undefined ? {} : { deliveryMode: explicitDeliveryMode }),
-    }
-  }
-  if (typeof rawElId !== 'string' || rawElId.trim().length === 0) {
-    throw new ObservationError('INVALID_ACTION', 'observation: element_id 必须是非空字符串（如 "e1"）')
-  }
-  const elementId = rawElId.trim()
-  const cached = captureStore.getUiTree(sessionId)
-  if (cached === undefined) {
-    throw new ObservationError(
-      'INVALID_ACTION',
-      `observation: 当前会话没有可用的 uiTree 元素缓存（element_id="${elementId}" 已过期、已清空或未采集），请先调用 avenlo_observe_screen(include_ui_tree=true)`,
-    )
-  }
-  const explicitTarget = raw.target?.trim()
-  const checkTarget = explicitTarget !== undefined && explicitTarget.length > 0
-    ? explicitTarget
-    : expectedTargetLabel
-  if (checkTarget !== undefined && normalizeObservationTarget(checkTarget).key !== cached.targetKey) {
-    throw new ObservationError(
-      'INVALID_ACTION',
-      `observation: element_id "${elementId}" 属于窗口「${cached.targetLabel}」，与当前目标「${checkTarget}」不一致，请先对目标重新调用 avenlo_observe_screen(include_ui_tree=true)`,
-    )
-  }
-  const node = cached.elementsById.get(elementId)
-  if (node === undefined) {
-    throw new ObservationError(
-      'INVALID_ACTION',
-      `observation: 未找到或已过期的 element_id "${elementId}"，请先调用 avenlo_observe_screen(include_ui_tree=true) 刷新元素索引`,
-    )
-  }
-  const rawCoordSpace = raw.coordinate_space ?? raw.coordinateSpace
-  if (rawCoordSpace === 'image') {
-    throw new ObservationError(
-      'INVALID_ACTION',
-      'observation: 使用 element_id 时直接解析为物理屏幕坐标，不能同时指定 coordinate_space="image"',
-    )
-  }
-  const effectiveTarget = explicitTarget !== undefined && explicitTarget.length > 0
-    ? explicitTarget
-    : cached.targetLabel
-  const effectiveTargetKey = normalizeObservationTarget(effectiveTarget).key
-  guardStore.assertCachedPasswordGuard({
-    captureStore,
-    sessionId,
-    raw,
-    targetKey: effectiveTargetKey,
-    resolvedElementNode: node,
-    targetLabel: effectiveTarget,
-  })
-  const elementToken = explicitElementToken ?? node.elementToken
-  const snapshotId = explicitSnapshotId ?? node.snapshotId ?? cached.snapshotId
-
-  switch (raw.action) {
-    case 'click':
-    case 'double_click':
-    case 'triple_click':
-    case 'hover':
-    case 'mouse_move':
-    case 'scroll':
-    case 'drag':
-      return {
-        resolvedElementId: node.id,
-        ...(elementToken === undefined ? {} : { elementToken }),
-        ...(snapshotId === undefined ? {} : { snapshotId }),
-        ...(explicitFromZoom === true ? { fromZoom: true } : {}),
-        ...(explicitZoomId !== undefined && explicitZoomId.length > 0 ? { zoomId: explicitZoomId } : {}),
-        ...(explicitDeliveryMode === undefined ? {} : { deliveryMode: explicitDeliveryMode }),
-        elementNode: node,
-        raw: {
-          ...raw,
-          target: effectiveTarget,
-          x: node.center?.x ?? (node.bounds.x + Math.floor(node.bounds.w / 2)),
-          y: node.center?.y ?? (node.bounds.y + Math.floor(node.bounds.h / 2)),
-          coordinate_space: 'screen',
-        },
-      }
-    case 'set_value':
-    case 'invoke_element': {
-      const resolvedAutoId = raw.automationId ?? raw.automation_id ?? node.automationId
-      const resolvedName = raw.name ?? (node.name.length > 0 ? node.name : undefined)
-      const resolvedControlType = raw.controlType ?? raw.control_type ?? (node.role.length > 0 ? node.role : undefined)
-      const mergedRaw: RawActionInput = {
-        ...raw,
-        target: effectiveTarget,
-        ...(resolvedAutoId === undefined ? {} : { automationId: resolvedAutoId }),
-        ...(resolvedName === undefined ? {} : { name: resolvedName }),
-        ...(resolvedControlType === undefined ? {} : { controlType: resolvedControlType }),
-      }
-      guardStore.assertCachedPasswordGuard({
-        captureStore,
-        sessionId,
-        raw: mergedRaw,
-        targetKey: effectiveTargetKey,
-        resolvedElementNode: node,
-        targetLabel: effectiveTarget,
-      })
-      return {
-        resolvedElementId: node.id,
-        ...(elementToken === undefined ? {} : { elementToken }),
-        ...(snapshotId === undefined ? {} : { snapshotId }),
-        ...(explicitFromZoom === true ? { fromZoom: true } : {}),
-        ...(explicitZoomId !== undefined && explicitZoomId.length > 0 ? { zoomId: explicitZoomId } : {}),
-        ...(explicitDeliveryMode === undefined ? {} : { deliveryMode: explicitDeliveryMode }),
-        elementNode: node,
-        raw: mergedRaw,
-      }
-    }
-    default:
-      throw new ObservationError(
-        'INVALID_ACTION',
-        `observation: 动作 "${raw.action}" 不支持 element_id 定位，请改用 click / double_click / triple_click / hover / invoke_element / set_value`,
-      )
-  }
+  ctx: ControlDispatchContext,
+  message: string,
+  cause?: unknown,
+): void {
+  assertSignalNotAborted(ctx.combinedSignal)
+  assertControlNotHeld(ctx.sessionId, ctx.isHeld)
+  assertControlAuthUnchanged(runtime, ctx.sessionId, ctx.expectedGeneration, ctx.expectedControlGen, message, cause)
 }
 
-function inferRawTargetLabel(captureStore: ObservationCaptureStore, sessionId: SessionId, raw: RawActionInput): string {
-  const explicit = raw.target?.trim()
-  if (explicit !== undefined && explicit.length > 0) {
-    return explicit
-  }
-  const cached = captureStore.getUiTree(sessionId)
-  if (cached === undefined) {
-    return 'screen'
-  }
-  if ((raw.element_id ?? raw.elementId) !== undefined) {
-    return cached.targetLabel
-  }
-  if (raw.action === 'batch' && Array.isArray(raw.steps)) {
-    for (const step of raw.steps) {
-      if (isPlainObject(step) && (step.element_id !== undefined || step.elementId !== undefined)) {
-        return cached.targetLabel
-      }
-    }
-  }
-  return 'screen'
-}
-
-function resolveBatchOrSingleRaw(
-  runtime: ControlExecutionRuntime,
-  sessionId: SessionId,
-  raw: RawActionInput,
-  targetLabel: string,
-): {
-  readonly resolvedRaw: RawActionInput
-  readonly resolvedElementId?: string
-  readonly stepElementIds: readonly (string | undefined)[]
-  readonly stepMeta: readonly ResolvedRawStep[]
-} {
-  if (raw.action !== 'batch') {
-    const hasExplicitTargetOrElement = Boolean(raw.target?.trim()) || (raw.element_id ?? raw.elementId) !== undefined
-    const resolved = resolveSingleStepWithElementIndex(
-      runtime,
-      sessionId,
-      raw,
-      hasExplicitTargetOrElement ? targetLabel : undefined,
-    )
-    return {
-      resolvedRaw: resolved.raw,
-      ...(resolved.resolvedElementId === undefined ? {} : { resolvedElementId: resolved.resolvedElementId }),
-      stepElementIds: [resolved.resolvedElementId],
-      stepMeta: [resolved],
-    }
-  }
-  const rawSteps: readonly unknown[] | undefined = Array.isArray(raw.steps) ? raw.steps : undefined
-  if (rawSteps === undefined || rawSteps.length < 1 || rawSteps.length > 6) {
-    throw new ObservationError(
-      'INVALID_ACTION',
-      'observation: batch 动作必须提供 1 到 6 个原子步骤的 steps 数组',
-    )
-  }
-  const resolvedSteps: RawActionInput[] = []
-  const stepElementIds: Array<string | undefined> = []
-  const stepMeta: ResolvedRawStep[] = []
-  for (let idx = 0; idx < rawSteps.length; idx += 1) {
-    const stepRaw = extractBatchStepRaw(rawSteps[idx], idx)
-    if (stepRaw.action === 'batch') {
-      throw new ObservationError('INVALID_ACTION', 'observation: batch 动作禁止嵌套 batch')
-    }
-    const resolvedStep = resolveSingleStepWithElementIndex(runtime, sessionId, stepRaw, targetLabel)
-    resolvedSteps.push(resolvedStep.raw)
-    stepElementIds.push(resolvedStep.resolvedElementId)
-    stepMeta.push(resolvedStep)
-  }
-  return {
-    resolvedRaw: {
-      ...raw,
-      target: targetLabel,
-      steps: resolvedSteps,
-    },
-    stepElementIds,
-    stepMeta,
-  }
-}
-
-function resolveStepForDispatch(
-  captureStore: ObservationCaptureStore,
-  sessionId: SessionId,
-  targetLabel: string,
-  step: ObservationAtomicAction,
-  fromZoom = false,
-  zoomId?: string,
-): {
-  readonly dispatched: ObservationAtomicAction
-  readonly coordinateSpace: CoordinateSpace
-  readonly remappedFromZoom: boolean
-  readonly inputCoords?: { readonly x: number; readonly y: number }
-  readonly screenCoords?: { readonly x: number; readonly y: number }
-  readonly toInputCoords?: { readonly x: number; readonly y: number }
-  readonly toScreenCoords?: { readonly x: number; readonly y: number }
-} {
-  const coordinateSpace = resolveEffectiveCoordinateSpace(step)
-  const { inputCoords, toInputCoords } = extractInputCoordinates(step)
-  if (inputCoords === undefined) {
-    return { dispatched: step, coordinateSpace, remappedFromZoom: false }
-  }
-  const normalizedZoomId = zoomId?.trim()
-  const hasZoom = fromZoom || (normalizedZoomId !== undefined && normalizedZoomId.length > 0)
-  if (coordinateSpace === 'image' || hasZoom) {
-    const targetKey = normalizeObservationTarget(targetLabel).key
-    const zoomGeomById = normalizedZoomId !== undefined && normalizedZoomId.length > 0
-      ? captureStore.getZoomGeometryById(sessionId, normalizedZoomId)
-      : undefined
-    const geometry = hasZoom
-      ? (zoomGeomById ?? captureStore.getZoomGeometry(sessionId, targetKey) ?? captureStore.getGeometry(sessionId, targetKey))
-      : captureStore.getGeometry(sessionId, targetKey)
-    if (geometry === undefined) {
-      if (coordinateSpace === 'image') {
-        throw new ObservationError(
-          'INVALID_ACTION',
-          'observation: 使用 image 坐标系前必须先对同一目标采集有效截图（当前目标缺少截图几何缓存）',
-        )
-      }
-    } else {
-      const screenCoords = mapImageCoordsToScreen(inputCoords.x, inputCoords.y, geometry)
-      const toScreenCoords = toInputCoords === undefined
-        ? undefined
-        : mapImageCoordsToScreen(toInputCoords.x, toInputCoords.y, geometry)
-      const dispatched = replaceActionCoordinates(
-        step,
-        screenCoords.x,
-        screenCoords.y,
-        true,
-        toScreenCoords?.x,
-        toScreenCoords?.y,
-      )
-      return {
-        dispatched,
-        coordinateSpace: coordinateSpace === 'image' ? 'image' : 'screen',
-        remappedFromZoom: hasZoom,
-        inputCoords,
-        screenCoords,
-        ...(toInputCoords === undefined ? {} : { toInputCoords }),
-        ...(toScreenCoords === undefined ? {} : { toScreenCoords }),
-      }
-    }
-  }
-  const screenCoords = { x: Math.round(inputCoords.x), y: Math.round(inputCoords.y) }
-  const toScreenCoords = toInputCoords === undefined
-    ? undefined
-    : { x: Math.round(toInputCoords.x), y: Math.round(toInputCoords.y) }
-  return {
-    dispatched: step,
-    coordinateSpace,
-    remappedFromZoom: false,
-    inputCoords,
-    screenCoords,
-    ...(toInputCoords === undefined ? {} : { toInputCoords }),
-    ...(toScreenCoords === undefined ? {} : { toScreenCoords }),
-  }
-}
+const PHYSICAL_SKYDIVE_ACTIONS: ReadonlySet<string> = new Set([
+  'click',
+  'double_click',
+  'triple_click',
+  'hover',
+  'drag',
+  'scroll',
+  'type_text',
+  'press_key',
+  'hotkey',
+])
 
 async function dispatchAtomicStep(
-  backend: ObservationBackend,
+  runtime: ControlExecutionRuntime,
+  ctx: ControlDispatchContext,
   dispatched: ObservationAtomicAction,
-  signal: AbortSignal,
-  meta?: {
-    readonly deliveryMode?: 'background' | 'foreground'
-    readonly elementToken?: string
-    readonly snapshotId?: string
-    readonly fromZoom?: boolean
-    readonly multiMonitorConsented?: boolean
-    readonly targetWindowHandle?: StableWindowHandle
-  },
+  meta?: ExtendedActionDispatchOptions,
 ): Promise<Readonly<Record<string, ObservationActionScalar>>> {
+  const { backend, combinedSignal: signal, sessionId } = ctx
   const invokeBackend = (): Promise<Readonly<Record<string, ObservationActionScalar>>> => {
+    assertSignalNotAborted(signal)
+    assertControlNotHeld(ctx.sessionId, ctx.isHeld)
+    if (dispatched.kind !== 'wait') runtime.beforeInput?.()
     if (backend.performAction === undefined) {
       throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
     }
-    if (isExtendedBackend(backend) && backend.performExtendedAction !== undefined) {
-      return backend.performExtendedAction(dispatched, meta ?? {}, signal)
+    if (ctx.skydive && process.platform === 'win32' && dispatched.kind !== 'wait') {
+      const execute = isExtendedBackend(backend) ? backend.performExtendedAction : undefined
+      if (!execute || !('verifiedPointer' in execute) || execute.verifiedPointer !== true) {
+        throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', '当前驱动不支持可验证的实体鼠标输入。')
+      }
+      if (!PHYSICAL_SKYDIVE_ACTIONS.has(dispatched.kind) || (!ctx.cachedHandle && !ctx.isScreenScope)) {
+        throw new ObservationError('INVALID_TARGET', '请先观察目标窗口或使用 target="screen"，再指定可见控件或坐标。')
+      }
+      const options = { ...meta, skydivePointer: true }
+      return execute(dispatched, options, signal)
     }
-    return backend.performAction(dispatched, signal)
+    return isExtendedBackend(backend) && backend.performExtendedAction !== undefined
+      ? backend.performExtendedAction(dispatched, meta ?? {}, signal)
+      : backend.performAction(dispatched, signal, meta)
   }
 
+  if (dispatched.kind === 'open_url') {
+    if (ctx.skydive) throw new ObservationError('CONTROL_DENIED', '控屏仅允许前台图形交互。')
+    return runWithAbortSignal(signal, () => openHttpsUrlInDefaultBrowser(dispatched.url))
+  }
   if (dispatched.kind === 'wait') {
     const startedAt = Date.now()
     const receipt = await runWithAbortSignal(signal, invokeBackend)
     const remaining = dispatched.durationMs - (Date.now() - startedAt)
-    if (remaining > 0) {
-      await waitWithAbortSignal(remaining, signal)
-    }
-    return {
-      ...receipt,
-      performed: receipt.performed ?? 'wait',
+    if (remaining > 0) await waitWithAbortSignal(remaining, signal)
+    return { ...receipt, performed: receipt.performed ?? 'wait' }
+  }
+  const delivered = await runWithAbortSignal(signal, invokeBackend)
+  if (!ctx.skydive) return delivered
+
+  // Strip the desktop-only readback before either a single or batch result reaches the model.
+  const { observedCursorX: x, observedCursorY: y, ...receipt } = delivered
+  if (receipt.escalated === true) return receipt
+  // An interruption during visual verification must not resurrect stale screenshot OCR.
+  if (ctx.deliveredAt === undefined) {
+    runtime.captureStore.invalidateSessionScreenshotOcr(sessionId)
+  }
+  ctx.deliveredAt = performance.now()
+  runtime.onInputDelivered?.()
+  if (process.platform === 'win32' && receipt.fastMouse === true && receipt.deliveryMode === 'foreground'
+    && typeof x === 'number' && typeof y === 'number' && Number.isSafeInteger(x) && Number.isSafeInteger(y)
+    && !signal.aborted && !ctx.isHeld?.(sessionId)) {
+    try {
+      runtime.publishCoDrive({
+        active: true, sessionId, phase: 'spotlight', mode: 'live', point: { x, y }, pointerConfirmed: true,
+        ripple: dispatched.kind === 'click' || dispatched.kind === 'double_click' || dispatched.kind === 'triple_click',
+      })
+    } catch (error) {
+      reportObservationUnexpectedFallback('Skydive cursor display', error, 'policy')
     }
   }
-  return runWithAbortSignal(signal, invokeBackend)
+  return receipt
 }
 
-function resolveWindowHandleForTarget(
-  runtime: ControlExecutionRuntime,
-  sessionId: SessionId,
-  targetLabel: string,
-  preferredHandle?: StableWindowHandle,
-): { readonly pid: number; readonly windowId: string } | undefined {
-  if (preferredHandle !== undefined && preferredHandle.pid > 0 && preferredHandle.windowId.length > 0) {
-    return { pid: preferredHandle.pid, windowId: preferredHandle.windowId }
-  }
-  const meta = runtime.guardStore.resolveWindowMetaForTarget({
-    captureStore: runtime.captureStore,
-    states: runtime.states,
-    sessionId,
-    targetLabel,
-    cached: runtime.captureStore.getUiTree(sessionId),
-  })
-  if (meta.pid !== undefined && meta.pid > 0 && meta.windowId !== undefined && meta.windowId.length > 0) {
-    return { pid: meta.pid, windowId: meta.windowId }
-  }
-  return undefined
+function visualProbeOptions(ctx: ControlDispatchContext) {
+  return ctx.skydive ? {
+    skipUiaProbe: true,
+    ...pickDefined({ targetWindowHandle: ctx.isScreenScope ? undefined : ctx.cachedHandle }),
+  } : {}
 }
 
-async function tryResolveFreshUiaDispatch(
+/** Retry only the observation, never the input. Share the fused screenshot's settle interval. */
+async function verifyDeliveredAction(
   runtime: ControlExecutionRuntime,
-  options: {
-    readonly sessionId: SessionId
-    readonly backend: ObservationBackend
-    readonly targetLabel: string
-    readonly action: ObservationAtomicAction
-    readonly currentMeta: ResolvedRawStep | undefined
-    readonly resolvedElementId: string | undefined
-    readonly expectedGeneration: number
-    readonly expectedControlGen: number
-    readonly signal: AbortSignal
-    readonly currentHandle: StableWindowHandle | undefined
-    readonly requireChangedNode: boolean
-  },
-): Promise<{
-  readonly action: ObservationAtomicAction
-  readonly meta: ResolvedRawStep
-  readonly screenCoords?: { readonly x: number; readonly y: number }
-  readonly handle?: StableWindowHandle
-} | undefined> {
-  const { sessionId, backend, targetLabel, action, currentMeta, resolvedElementId, signal, currentHandle } = options
-  let inspection: ScreenInspectionResult
-  try {
-    inspection = await runWithAbortSignal(signal, () =>
-      backend.inspectScreen(
-        {
-          target: targetLabel,
-          includeScreenshot: false,
-          includeUiTree: true,
-        },
-        signal,
-      ),
-    )
-  } catch {
-    assertSignalNotAborted(signal)
-    return undefined
-  }
-  assertSignalNotAborted(signal)
-  if (
-    runtime.states.generation(sessionId) !== options.expectedGeneration
-    || runtime.consent.controlGeneration(sessionId) !== options.expectedControlGen
-  ) {
-    throw new ObservationError('CONTROL_DENIED', 'observation: 控制授权在本地自愈期间被撤销，已拦截重放操作')
-  }
-  const freshTree = inspection.uiTree !== undefined
-    ? sanitizeUiTreeSnapshot(inspection.uiTree)
-    : undefined
-  if (freshTree === undefined || freshTree.elements.length === 0) {
-    return undefined
-  }
-  if (
-    currentHandle !== undefined
-    && freshTree.windowId !== undefined
-    && (freshTree.windowId !== currentHandle.windowId || freshTree.pid !== currentHandle.pid)
-  ) {
-    return undefined
-  }
-
-  const targetAutomationId = currentMeta?.elementNode?.automationId ?? ('automationId' in action ? action.automationId : undefined)
-  const targetName = currentMeta?.elementNode?.name ?? ('name' in action ? action.name : undefined)
-  const targetRole = currentMeta?.elementNode?.role ?? ('controlType' in action ? action.controlType : undefined)
-  const matchedNode = matchFreshUiElementNode(freshTree.elements, {
-    ...(resolvedElementId === undefined ? {} : { elementId: resolvedElementId }),
-    ...(targetAutomationId === undefined ? {} : { automationId: targetAutomationId }),
-    ...(targetName === undefined ? {} : { name: targetName }),
-    ...(targetRole === undefined ? {} : { role: targetRole }),
-  })
-  if (matchedNode === undefined) {
-    return undefined
-  }
-
-  if (matchedNode.isPassword === true) {
-    throw new ObservationError(
-      'CONTROL_DENIED',
-      `observation: 重解析 UIA 控件为密码输入框（isPassword=true），禁止执行 ${action.kind} 操作`,
-    )
-  }
-  const reRisk = classifyObservationRisk({
-    tier: 'control',
-    rawTarget: targetLabel,
-    actionKind: action.kind,
-    ...(matchedNode.name.length > 0 ? { elementName: matchedNode.name } : {}),
-    ...(matchedNode.automationId === undefined ? {} : { automationId: matchedNode.automationId }),
-    ...(freshTree.windowTitle.length > 0 ? { windowTitle: freshTree.windowTitle } : {}),
-    ...(freshTree.processName.length > 0 ? { processName: freshTree.processName } : {}),
-  })
-  if (reRisk.rule.tier === 'R2') {
-    throw new ObservationError(
-      'CONTROL_DENIED',
-      `observation: 重解析 UIA 控件「${matchedNode.name || matchedNode.id}」命中 R2 高风险操作边界，已中止自动重试并要求显式确认`,
-    )
-  }
-
-  const prevNode = currentMeta?.elementNode
-  const freshToken = matchedNode.elementToken
-  const freshSnapshotId = matchedNode.snapshotId ?? freshTree.snapshotId
-  const freshCenter = matchedNode.center ?? {
-    x: matchedNode.bounds.x + Math.floor(matchedNode.bounds.w / 2),
-    y: matchedNode.bounds.y + Math.floor(matchedNode.bounds.h / 2),
-  }
-  if (options.requireChangedNode) {
-    const tokenSame = freshToken === currentMeta?.elementToken
-    const snapSame = freshSnapshotId === currentMeta?.snapshotId
-    const coordsSame = prevNode !== undefined
-      && (prevNode.center?.x ?? (prevNode.bounds.x + Math.floor(prevNode.bounds.w / 2))) === freshCenter.x
-      && (prevNode.center?.y ?? (prevNode.bounds.y + Math.floor(prevNode.bounds.h / 2))) === freshCenter.y
-    if (tokenSame && snapSame && coordsSame) {
-      return undefined
-    }
-  }
-
-  const targetNorm = normalizeObservationTarget(targetLabel)
-  const storedEntry = runtime.captureStore.setSessionUiTree(
-    sessionId,
-    targetNorm.key,
-    targetLabel,
-    freshTree,
-    inspection.activeWindow,
-  )
-  if (storedEntry !== undefined) {
-    runtime.guardStore.recordSessionPasswordGuards(sessionId, storedEntry)
-  }
-  const updatedHandle = runtime.captureStore.getUiTree(sessionId)?.windowHandle ?? currentHandle
-
-  const nextMeta: ResolvedRawStep = {
-    ...(currentMeta ?? { raw: { action: action.kind, target: targetLabel } }),
-    resolvedElementId: matchedNode.id,
-    ...(freshToken === undefined ? {} : { elementToken: freshToken }),
-    ...(freshSnapshotId === undefined ? {} : { snapshotId: freshSnapshotId }),
-    elementNode: matchedNode,
-  }
-
-  let nextAction: ObservationAtomicAction = action
-  let nextScreenCoords: { readonly x: number; readonly y: number } | undefined
-  switch (action.kind) {
-    case 'click':
-    case 'double_click':
-    case 'triple_click':
-    case 'hover':
-      nextAction = { ...action, x: freshCenter.x, y: freshCenter.y, coordinateSpace: 'screen' }
-      nextScreenCoords = freshCenter
-      break
-    case 'invoke_element':
-    case 'set_value':
-      nextAction = {
-        ...action,
-        ...(matchedNode.automationId === undefined ? {} : { automationId: matchedNode.automationId }),
-        ...(matchedNode.name.length > 0 ? { name: matchedNode.name } : {}),
-        ...(matchedNode.role.length > 0 ? { controlType: matchedNode.role } : {}),
-      }
-      break
-    default:
-      break
-  }
-
-  return {
-    action: nextAction,
-    meta: nextMeta,
-    ...(nextScreenCoords === undefined ? {} : { screenCoords: nextScreenCoords }),
-    ...(updatedHandle === undefined ? {} : { handle: updatedHandle }),
-  }
+  ctx: ControlDispatchContext,
+  baseline: ActionVerificationBaseline,
+  finalSample?: ActionVerificationBaseline,
+): Promise<PostActionDiff> {
+  const { backend, targetLabel, combinedSignal, deliveredAt } = ctx
+  const options = { ...visualProbeOptions(ctx), ...pickDefined({ finalSample }) }
+  const first = await resolvePostActionDiff(backend, targetLabel, baseline, combinedSignal, options)
+  if (deliveredAt === undefined || first.changed || finalSample || (!baseline.roi && !baseline.luma)) return first
+  const remaining = DEFAULT_FUSED_SETTLE_MS - (performance.now() - deliveredAt)
+  if (remaining <= 0) return first
+  await waitWithAbortSignal(Math.ceil(remaining), combinedSignal)
+  assertCtxControlAuth(runtime, ctx, 'observation: 操作后复核已取消，未再次采样')
+  const budget = Math.floor(DIRTY_RECT_HASH_TIMEOUT_MS - (performance.now() - deliveredAt))
+  if (budget <= 0) return first
+  const probeSignal = AbortSignal.any([combinedSignal, AbortSignal.timeout(budget)])
+  return resolvePostActionDiff(backend, targetLabel, baseline, probeSignal, options)
 }
 
 async function executeBatchControlAction(
   runtime: ControlExecutionRuntime,
-  options: {
-    readonly sessionId: SessionId
-    readonly backend: ObservationBackend
-    readonly targetLabel: string
-    readonly steps: readonly ObservationAtomicAction[]
-    readonly postResolved: ReturnType<typeof resolveBatchOrSingleRaw>
-    readonly preResolvedFirstBounds: { readonly x: number; readonly y: number; readonly w: number; readonly h: number } | undefined
-    readonly preFromZoom: boolean
-    readonly preZoomId: string | undefined
-    readonly topDeliveryMode: 'background' | 'foreground'
-    readonly multiMonitorConsented: boolean
-    readonly isScreenScope: boolean
-    readonly riskTier: ObservationRiskTier
-    readonly cachedHandle: StableWindowHandle | undefined
-    readonly expectedGeneration: number
-    readonly expectedControlGen: number
-    readonly combinedSignal: AbortSignal
-  },
+  ctx: ControlDispatchContext,
+  steps: readonly ObservationAtomicAction[],
+  preResolvedFirstBounds: { readonly x: number; readonly y: number; readonly w: number; readonly h: number } | undefined,
 ): Promise<ObservationControlReceipt> {
   const {
-    sessionId,
-    backend,
-    targetLabel,
-    steps,
-    postResolved,
-    preResolvedFirstBounds,
-    preFromZoom,
-    preZoomId,
-    topDeliveryMode,
-    multiMonitorConsented,
-    isScreenScope,
-    riskTier,
-    cachedHandle,
-    expectedGeneration,
-    expectedControlGen,
-    combinedSignal,
-  } = options
+    sessionId, backend, targetLabel, postResolved, topDeliveryMode,
+    multiMonitorConsented, isScreenScope, riskTier, cachedHandle, fastControl, combinedSignal,
+  } = ctx
 
   const preparedSteps = steps.map((step, idx) => {
     const meta = postResolved.stepMeta[idx]
-    const stepZoom = meta?.fromZoom === true || preFromZoom
-    const stepZoomId = meta?.zoomId ?? preZoomId
-    return {
-      step,
-      elementId: postResolved.stepElementIds[idx],
-      meta,
-      resolved: resolveStepForDispatch(runtime.captureStore, sessionId, targetLabel, step, stepZoom, stepZoomId),
-    }
+    const resolved = resolveStepForDispatch(runtime.captureStore, sessionId, targetLabel, step, meta?.fromZoom, meta?.zoomId)
+    return { step, elementId: postResolved.stepElementIds[idx], meta, resolved }
+  })
+  const completedSteps: BatchStepReceipt[] = []
+  const buildBatchRedirectReceipt = () => buildRedirectControlReceipt({
+    reason: ctx.inFlight?.getReason() ?? 'user_steer',
+    coordinateSpace: 'screen',
+    deliveryMode: topDeliveryMode,
+    riskTier,
+    mouseSpeed: fastControl.mouseSpeed,
+    cornerFailSafe: fastControl.cornerFailSafe,
+    batch: { totalSteps: steps.length, completedSteps },
   })
 
-  const releaseLease = runtime.consent.beginActiveLease(sessionId, 'control', targetLabel)
-  runtime.publishCoDrive({
-    active: true,
-    sessionId,
-    phase: topDeliveryMode === 'foreground' ? 'spotlight' : 'background',
-    ...(preResolvedFirstBounds === undefined ? {} : { targetRect: preResolvedFirstBounds }),
-    label: targetLabel,
-  })
-  try {
-    assertSignalNotAborted(combinedSignal)
-    if (
-      runtime.states.generation(sessionId) !== expectedGeneration
-      || runtime.consent.controlGeneration(sessionId) !== expectedControlGen
-    ) {
-      throw new ObservationError(
-        'CONTROL_DENIED',
-        'observation: 控制授权在执行前已被撤销，已拦截批量键鼠操作',
-      )
-    }
-    const baseline = await sampleActionBaseline(backend, targetLabel, combinedSignal)
-    assertSignalNotAborted(combinedSignal)
-
-    const completedSteps: BatchStepReceipt[] = []
-    let failedStep: BatchFailedStep | undefined
-    let batchEscalation: { readonly target: string; readonly reason: string } | undefined
-    const canUseSingleHopBatch =
-      isExtendedBackend(backend)
-      && backend.performBatchAction !== undefined
-      && preparedSteps.every(
-        item => (item.meta?.deliveryMode ?? topDeliveryMode) === topDeliveryMode,
-      )
-
-    if (canUseSingleHopBatch && backend.performBatchAction !== undefined) {
-      const stepDispatchOptions = preparedSteps.map((item) => {
-        const forwardStepFromZoom = !item.resolved.remappedFromZoom && (item.meta?.fromZoom === true || preFromZoom)
-        return {
-          ...(item.meta?.elementToken === undefined ? {} : { elementToken: item.meta.elementToken }),
-          ...(item.meta?.snapshotId === undefined ? {} : { snapshotId: item.meta.snapshotId }),
-          ...(forwardStepFromZoom ? { fromZoom: true } : {}),
-        }
-      })
-      const hasStepMeta = stepDispatchOptions.some(
-        opt => opt.elementToken !== undefined || opt.snapshotId !== undefined || opt.fromZoom === true,
-      )
-      const batchDispatchOpts = {
-        deliveryMode: topDeliveryMode,
-        ...(multiMonitorConsented ? { multiMonitorConsented: true } : {}),
-        ...(cachedHandle === undefined ? {} : { targetWindowHandle: cachedHandle }),
-        ...(hasStepMeta ? { stepDispatchOptions } : {}),
-      }
-      let batchRes = await backend.performBatchAction(
-        preparedSteps.map(p => p.resolved.dispatched),
-        batchDispatchOpts,
-        combinedSignal,
-      )
-      if (
-        !batchRes.batchSucceeded
-        && batchRes.completedCount === 0
-        && topDeliveryMode === 'foreground'
-        && riskTier !== 'R2'
-        && !isScreenScope
-        && backend.bringToFront !== undefined
-        && batchRes.failedStep !== undefined
-        && /foreground|focus|not\s*active|occluded|unfocused|前台|聚焦|焦点/iu.test(batchRes.failedStep.error)
-      ) {
-        const winHandle = resolveWindowHandleForTarget(runtime, sessionId, targetLabel, cachedHandle)
-        if (winHandle !== undefined) {
-          const brought = await backend.bringToFront(winHandle, combinedSignal)
-          if (brought) {
-            assertSignalNotAborted(combinedSignal)
-            batchRes = await backend.performBatchAction(
-              preparedSteps.map(p => p.resolved.dispatched),
-              batchDispatchOpts,
-              combinedSignal,
-            )
-          }
-        }
-      }
-      for (let i = 0; i < batchRes.completedSteps.length; i += 1) {
-        const rawStepReceipt = batchRes.completedSteps[i]
-        const item = preparedSteps[i]
-        if (item === undefined) break
-        const rawPerf = rawStepReceipt?.performed
-        const performed = typeof rawPerf === 'string' || typeof rawPerf === 'number' || typeof rawPerf === 'boolean'
-          ? rawPerf
-          : item.step.kind
-        completedSteps.push({
-          stepIndex: i,
-          action: item.step.kind,
-          performed,
-          coordinateSpace: item.resolved.coordinateSpace,
-          ...(item.resolved.inputCoords === undefined ? {} : { inputCoords: item.resolved.inputCoords }),
-          ...(item.resolved.screenCoords === undefined ? {} : { screenCoords: item.resolved.screenCoords }),
-          ...(item.elementId === undefined ? {} : { resolvedElementId: item.elementId }),
+  return runWithSoftRedirectGuard(
+    { isSoftRedirect: () => isSoftRedirectAbort(runtime, ctx), buildReceipt: buildBatchRedirectReceipt },
+    async () => {
+      if (fastControl.dryRun) {
+        return executeDryRunBatchAction({
+          sessionId,
+          targetLabel,
+          preparedSteps,
+          ...pickDefined({ preResolvedFirstBounds }),
+          deliveryMode: topDeliveryMode,
+          riskTier,
+          fastControl,
+          signal: combinedSignal,
+          beginLease: () => runtime.consent.beginActiveLease(sessionId, 'control', targetLabel),
+          publishCoDrive: runtime.publishCoDrive,
+          assertAuth: (msg) => { assertCtxControlAuth(runtime, ctx, msg) },
         })
       }
-      if (!batchRes.batchSucceeded && batchRes.failedStep !== undefined) {
-        failedStep = batchRes.failedStep
-        if (
-          batchRes.failedStep.code === 'CONTROL_DENIED'
-          && /升级为前台输入|ActionEscalation|route_unavailable/iu.test(batchRes.failedStep.error)
-        ) {
-          const reasonMatch = /\(([^)]+)\)\s*$/u.exec(batchRes.failedStep.error)
-          batchEscalation = {
-            target: 'foreground',
-            reason: reasonMatch?.[1]?.trim() || 'route_unavailable',
-          }
-        }
-      }
-    } else {
-      for (let idx = 0; idx < preparedSteps.length; idx += 1) {
-        assertSignalNotAborted(combinedSignal)
-        if (
-          runtime.states.generation(sessionId) !== expectedGeneration
-          || runtime.consent.controlGeneration(sessionId) !== expectedControlGen
-        ) {
-          throw new ObservationError(
-            'CONTROL_DENIED',
-            `observation: 控制授权已在批量执行第 ${String(idx + 1)} 步前被撤销，已停止后续步骤`,
-          )
-        }
-        const item = preparedSteps[idx]
-        if (item === undefined) continue
-        try {
-          const stepDeliveryMode = item.meta?.deliveryMode ?? topDeliveryMode
-          const forwardStepFromZoom = !item.resolved.remappedFromZoom && (item.meta?.fromZoom === true || preFromZoom)
-          const stepBackendReceipt = await dispatchAtomicStep(
-            backend,
-            item.resolved.dispatched,
-            combinedSignal,
-            {
-              deliveryMode: stepDeliveryMode,
-              ...(item.meta?.elementToken === undefined ? {} : { elementToken: item.meta.elementToken }),
-              ...(item.meta?.snapshotId === undefined ? {} : { snapshotId: item.meta.snapshotId }),
-              ...(forwardStepFromZoom ? { fromZoom: true } : {}),
-              ...(multiMonitorConsented ? { multiMonitorConsented: true } : {}),
-              ...(cachedHandle === undefined ? {} : { targetWindowHandle: cachedHandle }),
-            },
-          )
-          if (stepBackendReceipt.escalated === true) {
-            const escalationTarget = typeof stepBackendReceipt.escalationTarget === 'string'
-              ? stepBackendReceipt.escalationTarget
-              : 'foreground'
-            const escalationReason = typeof stepBackendReceipt.escalationReason === 'string'
-              ? stepBackendReceipt.escalationReason
-              : 'delivery_failed'
-            batchEscalation = { target: escalationTarget, reason: escalationReason }
-            failedStep = {
-              stepIndex: idx,
-              action: item.step.kind,
-              code: 'CONTROL_DENIED',
-              error: `observation: 后台控制未送达，需要升级为前台输入 (${escalationReason})`,
-            }
-            break
-          }
-          completedSteps.push({
-            stepIndex: idx,
-            action: item.step.kind,
-            performed: stepBackendReceipt.performed ?? item.step.kind,
-            coordinateSpace: item.resolved.coordinateSpace,
-            ...(item.resolved.inputCoords === undefined ? {} : { inputCoords: item.resolved.inputCoords }),
-            ...(item.resolved.screenCoords === undefined ? {} : { screenCoords: item.resolved.screenCoords }),
-            ...(item.elementId === undefined ? {} : { resolvedElementId: item.elementId }),
-          })
-        } catch (error: unknown) {
-          if (combinedSignal.aborted) {
-            throw toAbortedObservationError(combinedSignal.reason)
-          }
-          if (
-            runtime.states.generation(sessionId) !== expectedGeneration
-            || runtime.consent.controlGeneration(sessionId) !== expectedControlGen
-          ) {
-            throw new ObservationError(
-              'CONTROL_DENIED',
-              'observation: 控制授权已在批量执行期间被撤销，已中止后续步骤',
-              { cause: error },
-            )
-          }
-          const obsErr = error instanceof ObservationError
-            ? error
-            : new ObservationError('BACKEND_FAILED', error instanceof Error ? error.message : String(error), { cause: error })
-          failedStep = {
-            stepIndex: idx,
-            action: item.step.kind,
-            code: obsErr.code,
-            error: obsErr.message,
-          }
+
+      const batchPhase: 'spotlight' | 'background' = topDeliveryMode === 'foreground' ? 'spotlight' : 'background'
+      const firstPointerStep = batchPhase === 'spotlight'
+        ? preparedSteps.find(item => shouldEmitPointerRipple(item.step, item.resolved.screenCoords !== undefined))
+        : undefined
+      const firstCoordsStep = batchPhase === 'spotlight'
+        ? preparedSteps.find(item => item.resolved.screenCoords !== undefined)
+        : undefined
+      const firstSpotlightPoint = firstPointerStep?.resolved.screenCoords ?? firstCoordsStep?.resolved.screenCoords
+      let batchRoiPoint: FastMousePoint | undefined
+      for (let idx = preparedSteps.length - 1; idx >= 0; idx -= 1) {
+        const pt = preparedSteps[idx]?.resolved.screenCoords
+        if (pt !== undefined) {
+          batchRoiPoint = pt
           break
         }
       }
-    }
 
-    const postActionDiff = await resolvePostActionDiff(backend, targetLabel, baseline, combinedSignal)
-    const allWait = steps.every(step => step.kind === 'wait')
-    const diagnosticHint = batchEscalation !== undefined
-      ? `后台投递未生效并已返回结构化 ActionEscalation（target=${batchEscalation.target}, reason=${batchEscalation.reason}），未擅自抢占前台焦点；如需前台键鼠执行请显式传入 delivery_mode="foreground"。`
-      : (allWait
-        ? undefined
-        : resolvePostActionDiagnosticHint({
-          actionKind: 'batch',
+      return runControlGuarded(
+        {
+          sessionId,
           targetLabel,
-          coordinateSpace: 'screen',
-          hasCoordinates: false,
-          usedElementId: false,
-          postActionDiff,
-          ...(failedStep === undefined ? {} : { failedStep }),
-        }))
-    return {
-      performed: 'batch',
-      coordinateSpace: 'screen',
-      deliveryMode: topDeliveryMode,
-      riskTier,
-      batchSucceeded: failedStep === undefined,
-      totalSteps: steps.length,
-      completedCount: completedSteps.length,
-      completedSteps,
-      ...(failedStep === undefined ? {} : { failedStep }),
-      ...(batchEscalation === undefined ? {} : { escalated: true, escalation: batchEscalation }),
-      postActionDiff,
-      ...(diagnosticHint === undefined ? {} : { diagnosticHint }),
-    }
-  } finally {
-    runtime.publishCoDrive({ active: false, sessionId, phase: 'paused' })
-    releaseLease()
-  }
+          phase: batchPhase,
+          ...pickDefined({ targetRect: preResolvedFirstBounds, point: firstSpotlightPoint }),
+          ...(batchPhase === 'spotlight' ? { mode: 'live' as const, ripple: !ctx.skydive && firstPointerStep !== undefined } : {}),
+          revokeMessage: 'observation: 控制授权在执行前已被撤销，已拦截批量键鼠操作',
+          beginLease: () => runtime.consent.beginActiveLease(sessionId, 'control', targetLabel),
+          publishCoDrive: runtime.publishCoDrive,
+          assertAuth: (msg) => { assertCtxControlAuth(runtime, ctx, msg) },
+        },
+        async () => {
+          const baseline = await sampleActionBaseline(
+            backend,
+            targetLabel,
+            combinedSignal,
+            {
+              ...(batchRoiPoint === undefined ? {} : { roiPoint: batchRoiPoint }),
+              ...visualProbeOptions(ctx),
+            },
+          )
+          assertSignalNotAborted(combinedSignal)
+
+          let failedStep: BatchFailedStep | undefined
+          let finalSample: typeof baseline | undefined
+          let stopReason: 'no_visual_change' | 'verification_unavailable' | 'backend_incomplete' | undefined
+          let batchEscalation: { readonly target: string; readonly reason: string } | undefined
+          const enableEarlyStop = shouldEnableBatchStopOnNoChange(ctx.stopOnNoChange, ctx.skydive, steps)
+          const canUseSingleHopBatch =
+            !ctx.skydive && !enableEarlyStop && isExtendedBackend(backend)
+            && backend.performBatchAction !== undefined
+            && preparedSteps.every(item => (item.meta?.deliveryMode ?? topDeliveryMode) === topDeliveryMode)
+
+          if (canUseSingleHopBatch && backend.performBatchAction !== undefined) {
+            const performBatch = backend.performBatchAction
+            const stepDispatchOptions = preparedSteps.map(item => pickDefined({
+              elementToken: item.meta?.elementToken,
+              snapshotId: item.meta?.snapshotId,
+              fromZoom: item.resolved.remappedFromZoom ? undefined : item.meta?.fromZoom,
+            }))
+            const batchDispatchOpts: ExtendedActionDispatchOptions = {
+              deliveryMode: topDeliveryMode,
+              ...pickDefined({
+                multiMonitorConsented: multiMonitorConsented ? true : undefined,
+                targetWindowHandle: cachedHandle,
+                stepDispatchOptions: stepDispatchOptions.some(opt => Object.keys(opt).length > 0) ? stepDispatchOptions : undefined,
+                mouseSpeed: fastControl.mouseSpeed,
+                cornerFailSafe: fastControl.cornerFailSafe,
+              }),
+            }
+            const dispatchedSteps = preparedSteps.map(p => p.resolved.dispatched)
+            let batchRes = await runWithAbortSignal(combinedSignal, () => performBatch(dispatchedSteps, batchDispatchOpts, combinedSignal))
+            if (
+              !batchRes.batchSucceeded
+              && batchRes.completedCount === 0
+              && topDeliveryMode === 'foreground'
+              && riskTier !== 'R2'
+              && !isScreenScope
+              && batchRes.failedStep !== undefined
+              && FOREGROUND_RETRY_RE.test(batchRes.failedStep.error)
+              && await tryBringTargetToFront(runtime, sessionId, targetLabel, backend, cachedHandle, combinedSignal)
+            ) {
+              assertSignalNotAborted(combinedSignal)
+              batchRes = await runWithAbortSignal(combinedSignal, () => performBatch(dispatchedSteps, batchDispatchOpts, combinedSignal))
+            }
+            for (let i = 0; i < batchRes.completedSteps.length; i += 1) {
+              const item = preparedSteps[i]
+              if (item === undefined) break
+              const rawPerf = batchRes.completedSteps[i]?.performed
+              const performed = typeof rawPerf === 'string' || typeof rawPerf === 'number' || typeof rawPerf === 'boolean'
+                ? rawPerf
+                : item.step.kind
+              completedSteps.push(buildCompletedStepReceipt(i, item.step.kind, performed, item.resolved, item.elementId))
+            }
+            if (isSoftRedirectAbort(runtime, ctx)) return buildBatchRedirectReceipt()
+            assertSignalNotAborted(combinedSignal)
+            if (!batchRes.batchSucceeded || batchRes.completedCount !== steps.length || completedSteps.length !== steps.length) {
+              stopReason = 'backend_incomplete'
+            }
+            if (batchRes.failedStep !== undefined) {
+              failedStep = batchRes.failedStep
+              if (failedStep.code === 'CONTROL_DENIED' && /升级为前台输入|ActionEscalation|route_unavailable/iu.test(failedStep.error)) {
+                batchEscalation = {
+                  target: 'foreground',
+                  reason: /\(([^)]+)\)\s*$/u.exec(failedStep.error)?.[1]?.trim() || 'route_unavailable',
+                }
+              }
+            }
+          } else {
+            const interKeyMs = resolveBatchInterKeyMs(ctx.interKeyMs, enableEarlyStop ? DEFAULT_SKYDIVE_INTER_KEY_MS : 0)
+            const roiCenter = preResolvedFirstBounds !== undefined
+              ? {
+                x: Math.round(preResolvedFirstBounds.x + preResolvedFirstBounds.w / 2),
+                y: Math.round(preResolvedFirstBounds.y + preResolvedFirstBounds.h / 2),
+              }
+              : batchRoiPoint
+            // Reuse the verification baseline unless the first element needs a distinct ROI.
+            const probeOptions = { ...visualProbeOptions(ctx), ...pickDefined({ roiPoint: roiCenter }), skipUiaProbe: true }
+            const distinctRoi = roiCenter?.x !== batchRoiPoint?.x || roiCenter?.y !== batchRoiPoint?.y
+            let prevProbe = enableEarlyStop && distinctRoi
+              ? await sampleActionBaseline(backend, targetLabel, combinedSignal, probeOptions)
+              : baseline
+            let focusMayHaveChanged = false
+            for (let idx = 0; idx < preparedSteps.length; idx += 1) {
+              assertCtxControlAuth(runtime, ctx, `observation: 控制授权已在批量执行第 ${String(idx + 1)} 步前被撤销，已停止后续步骤`)
+              const item = preparedSteps[idx]
+              if (item === undefined) continue
+              try {
+                if (focusMayHaveChanged) {
+                  await assertMidBatchFocusedNotPassword(backend, targetLabel, item.step, combinedSignal, runtime.ctx.logger)
+                }
+                const stepDeliveryMode = item.meta?.deliveryMode ?? topDeliveryMode
+                const forwardStepFromZoom = !item.resolved.remappedFromZoom && item.meta?.fromZoom === true
+                const receipt = await dispatchAtomicStep(
+                  runtime,
+                  ctx,
+                  item.resolved.dispatched,
+                  buildStepDispatchOpts(
+                    stepDeliveryMode,
+                    item.meta,
+                    forwardStepFromZoom,
+                    multiMonitorConsented,
+                    cachedHandle,
+                    fastControl,
+                  ),
+                )
+                const stepEscalation = extractEscalation(receipt)
+                if (stepEscalation !== undefined) {
+                  batchEscalation = stepEscalation
+                  failedStep = {
+                    stepIndex: idx,
+                    action: item.step.kind,
+                    code: 'CONTROL_DENIED',
+                    error: `observation: 后台控制未送达，需要升级为前台输入 (${stepEscalation.reason})`,
+                  }
+                  break
+                }
+                completedSteps.push(
+                  buildCompletedStepReceipt(idx, item.step.kind, receipt.performed ?? item.step.kind, item.resolved, item.elementId),
+                )
+                if (stepMayChangeFocus(item.step)) focusMayHaveChanged = true
+                if (idx < preparedSteps.length - 1 && (interKeyMs > 0 || enableEarlyStop)) {
+                  if (ctx.skydive && enableEarlyStop && !prevProbe.roi && !prevProbe.luma) {
+                    stopReason = 'verification_unavailable'
+                    break
+                  }
+                  const elapsed = ctx.deliveredAt === undefined || item.step.kind === 'wait' ? 0 : performance.now() - ctx.deliveredAt
+                  if (elapsed < interKeyMs) await waitWithAbortSignal(Math.ceil(interKeyMs - elapsed), combinedSignal)
+                  if (enableEarlyStop) {
+                    assertCtxControlAuth(runtime, ctx, 'observation: 批量操作复核已取消，已停止后续步骤')
+                    const nextProbe = await sampleActionBaseline(backend, targetLabel, combinedSignal, probeOptions)
+                    assertSignalNotAborted(combinedSignal)
+                    const mad = compareBatchStepVisualProbes(prevProbe, nextProbe)
+                    if (mad === undefined || mad < BATCH_STEP_VISUAL_CHANGE_THRESHOLD) {
+                      stopReason = mad === undefined ? 'verification_unavailable' : 'no_visual_change'
+                      if (ctx.skydive && !distinctRoi && mad !== undefined) finalSample = nextProbe
+                      break
+                    }
+                    prevProbe = nextProbe
+                  }
+                }
+              } catch (error: unknown) {
+                if (combinedSignal.aborted) throw toAbortedObservationError(combinedSignal.reason)
+                assertControlAuthUnchanged(
+                  runtime,
+                  sessionId,
+                  ctx.expectedGeneration,
+                  ctx.expectedControlGen,
+                  'observation: 控制授权已在批量执行期间被撤销，已中止后续步骤',
+                  error,
+                )
+                const obsErr = error instanceof ObservationError ? error : new ObservationError('BACKEND_FAILED', errorMessage(error), { cause: error })
+                failedStep = { stepIndex: idx, action: item.step.kind, code: obsErr.code, error: obsErr.message }
+                break
+              }
+            }
+          }
+
+          const postActionDiff: PostActionDiff = ctx.skydive && stopReason === 'verification_unavailable'
+            ? { changed: false, verificationSource: 'none' }
+            : await verifyDeliveredAction(runtime, ctx, baseline, finalSample)
+          const batchSucceeded = failedStep === undefined && stopReason === undefined && completedSteps.length === steps.length
+          const diagnosticHint = batchEscalation !== undefined
+            ? buildEscalationHint(batchEscalation.target, batchEscalation.reason)
+            : (steps.every(step => step.kind === 'wait')
+              ? undefined
+              : resolvePostActionDiagnosticHint({
+                actionKind: 'batch',
+                skydive: ctx.skydive,
+                targetLabel,
+                coordinateSpace: 'screen',
+                hasCoordinates: false,
+                usedElementId: false,
+                postActionDiff,
+                ...pickDefined({ failedStep }),
+              }))
+          return {
+            performed: 'batch',
+            coordinateSpace: 'screen',
+            deliveryMode: topDeliveryMode,
+            riskTier,
+            mouseSpeed: fastControl.mouseSpeed,
+            cornerFailSafe: fastControl.cornerFailSafe,
+            batchSucceeded,
+            ...(!batchSucceeded ? { partial: completedSteps.length > 0, stopReason: failedStep ? 'step_failed' : stopReason ?? 'backend_incomplete' } : {}),
+            totalSteps: steps.length,
+            completedCount: completedSteps.length,
+            completedSteps,
+            postActionDiff,
+            ...pickDefined({
+              failedStep,
+              escalated: batchEscalation !== undefined ? true : undefined,
+              escalation: batchEscalation,
+              diagnosticHint: stopReason === 'no_visual_change' || stopReason === 'verification_unavailable'
+                ? `${stopReason === 'no_visual_change' ? '未检测到画面变化' : '无法核验画面变化'}，已停止剩余步骤。先检查当前画面，勿重复执行已发送的操作。`
+                : diagnosticHint,
+            }),
+          }
+        },
+      )
+    },
+  )
 }
 
 async function executeSingleControlAction(
   runtime: ControlExecutionRuntime,
-  options: {
-    readonly sessionId: SessionId
-    readonly backend: ObservationBackend
-    readonly targetLabel: string
-    readonly validated: ObservationAtomicAction
-    readonly postResolved: ReturnType<typeof resolveBatchOrSingleRaw>
-    readonly preFromZoom: boolean
-    readonly preZoomId: string | undefined
-    readonly topDeliveryMode: 'background' | 'foreground'
-    readonly multiMonitorConsented: boolean
-    readonly isScreenScope: boolean
-    readonly riskTier: ObservationRiskTier
-    readonly cachedHandle: StableWindowHandle | undefined
-    readonly expectedGeneration: number
-    readonly expectedControlGen: number
-    readonly combinedSignal: AbortSignal
-  },
+  ctx: ControlDispatchContext,
+  validated: ObservationAtomicAction,
 ): Promise<ObservationControlReceipt> {
   const {
-    sessionId,
-    backend,
-    targetLabel,
-    validated,
-    postResolved,
-    preFromZoom,
-    preZoomId,
-    topDeliveryMode,
-    multiMonitorConsented,
-    isScreenScope,
-    riskTier,
-    cachedHandle,
-    expectedGeneration,
-    expectedControlGen,
-    combinedSignal,
-  } = options
+    sessionId, backend, targetLabel, postResolved, topDeliveryMode,
+    multiMonitorConsented, isScreenScope, riskTier, cachedHandle, fastControl, expectedGeneration, expectedControlGen, combinedSignal,
+  } = ctx
 
   const singleMeta = postResolved.stepMeta[0]
-  const singleFromZoom = singleMeta?.fromZoom === true || preFromZoom
-  const singleZoomId = singleMeta?.zoomId ?? preZoomId
+  const singleFromZoom = singleMeta?.fromZoom === true
   const singleDeliveryMode = singleMeta?.deliveryMode ?? topDeliveryMode
-  const stepResolved = resolveStepForDispatch(runtime.captureStore, sessionId, targetLabel, validated, singleFromZoom, singleZoomId)
+  const stepResolved = resolveStepForDispatch(
+    runtime.captureStore, sessionId, targetLabel, validated, singleFromZoom, singleMeta?.zoomId,
+  )
   const forwardSingleFromZoom = !stepResolved.remappedFromZoom && singleFromZoom
-  const releaseLease = runtime.consent.beginActiveLease(sessionId, 'control', targetLabel)
-  runtime.publishCoDrive({
-    active: true,
-    sessionId,
-    phase: singleDeliveryMode === 'foreground' ? 'spotlight' : 'background',
-    ...(singleMeta?.elementNode?.bounds === undefined ? {} : { targetRect: singleMeta.elementNode.bounds }),
-    label: targetLabel,
+  const buildSingleRedirectReceipt = () => buildRedirectControlReceipt({
+    reason: ctx.inFlight?.getReason() ?? 'user_steer',
+    coordinateSpace: stepResolved.coordinateSpace,
+    deliveryMode: singleDeliveryMode,
+    riskTier,
+    mouseSpeed: fastControl.mouseSpeed,
+    cornerFailSafe: fastControl.cornerFailSafe,
   })
-  try {
-    assertSignalNotAborted(combinedSignal)
-    if (
-      runtime.states.generation(sessionId) !== expectedGeneration
-      || runtime.consent.controlGeneration(sessionId) !== expectedControlGen
-    ) {
-      throw new ObservationError(
-        'CONTROL_DENIED',
-        'observation: 控制授权在执行前已被撤销，已拦截键鼠操作',
-      )
-    }
-    let currentAction = stepResolved.dispatched
-    let currentMeta = singleMeta
-    let currentScreenCoords = stepResolved.screenCoords
-    const currentToScreenCoords = stepResolved.toScreenCoords
-    let currentHandle = cachedHandle
-    let selfHealed: 'bring_to_front' | 'uia_re_resolve' | undefined
-    const canSelfHeal = validated.kind !== 'wait' && riskTier !== 'R2' && !isScreenScope
-    const isUiaTargetedStep =
-      postResolved.resolvedElementId !== undefined
-      || singleMeta?.elementToken !== undefined
-      || singleMeta?.snapshotId !== undefined
-      || validated.kind === 'invoke_element'
-      || validated.kind === 'set_value'
 
-    const executeSingleAttempt = async (
-      attemptAction: ObservationAtomicAction,
-      attemptMeta: ResolvedRawStep | undefined,
-      attemptHandle: StableWindowHandle | undefined,
-      useZoomForward: boolean,
-    ): Promise<{
-      readonly receipt: Readonly<Record<string, ObservationActionScalar>>
-      readonly diff: PostActionDiff
-    }> => {
-      assertSignalNotAborted(combinedSignal)
-      if (
-        runtime.states.generation(sessionId) !== expectedGeneration
-        || runtime.consent.controlGeneration(sessionId) !== expectedControlGen
-      ) {
-        throw new ObservationError(
-          'CONTROL_DENIED',
-          'observation: 控制授权在执行前已被撤销，已拦截键鼠操作',
-        )
-      }
-      const baseline = await sampleActionBaseline(backend, targetLabel, combinedSignal)
-      assertSignalNotAborted(combinedSignal)
-      const receipt = await dispatchAtomicStep(
-        backend,
-        attemptAction,
-        combinedSignal,
-        {
+  return runWithSoftRedirectGuard(
+    { isSoftRedirect: () => isSoftRedirectAbort(runtime, ctx), buildReceipt: buildSingleRedirectReceipt },
+    async () => {
+      if (fastControl.dryRun) {
+        return executeDryRunSingleAction({
+          sessionId,
+          targetLabel,
+          validated,
+          stepResolved,
           deliveryMode: singleDeliveryMode,
-          ...(attemptMeta?.elementToken === undefined ? {} : { elementToken: attemptMeta.elementToken }),
-          ...(attemptMeta?.snapshotId === undefined ? {} : { snapshotId: attemptMeta.snapshotId }),
-          ...(useZoomForward ? { fromZoom: true } : {}),
-          ...(multiMonitorConsented ? { multiMonitorConsented: true } : {}),
-          ...(attemptHandle === undefined ? {} : { targetWindowHandle: attemptHandle }),
+          riskTier,
+          fastControl,
+          ...pickDefined({
+            resolvedElementId: postResolved.resolvedElementId,
+            elementNode: singleMeta?.elementNode,
+          }),
+          signal: combinedSignal,
+          beginLease: () => runtime.consent.beginActiveLease(sessionId, 'control', targetLabel),
+          publishCoDrive: runtime.publishCoDrive,
+          assertAuth: (msg) => { assertCtxControlAuth(runtime, ctx, msg) },
+        })
+      }
+
+      const singlePhase: 'spotlight' | 'background' = singleDeliveryMode === 'foreground' ? 'spotlight' : 'background'
+      const singleSpotlightPoint = singlePhase === 'spotlight' ? stepResolved.screenCoords : undefined
+
+      return runControlGuarded(
+        {
+          sessionId,
+          targetLabel,
+          phase: singlePhase,
+          ...pickDefined({ targetRect: singleMeta?.elementNode?.bounds, point: singleSpotlightPoint }),
+          ...(singlePhase === 'spotlight'
+            ? { mode: 'live' as const, ripple: !ctx.skydive && shouldEmitPointerRipple(validated, singleSpotlightPoint !== undefined) }
+            : {}),
+          revokeMessage: 'observation: 控制授权在执行前已被撤销，已拦截键鼠操作',
+          beginLease: () => runtime.consent.beginActiveLease(sessionId, 'control', targetLabel),
+          publishCoDrive: runtime.publishCoDrive,
+          assertAuth: (msg) => { assertCtxControlAuth(runtime, ctx, msg) },
+        },
+        async () => {
+          let currentAction = stepResolved.dispatched
+          let currentMeta = singleMeta
+          let currentScreenCoords = stepResolved.screenCoords
+          let currentHandle = cachedHandle
+          let selfHealed: 'bring_to_front' | 'uia_re_resolve' | undefined
+          const canSelfHeal = !ctx.skydive && validated.kind !== 'wait' && riskTier !== 'R2' && !isScreenScope
+          const isUiaTargetedStep =
+            postResolved.resolvedElementId !== undefined
+            || singleMeta?.elementToken !== undefined
+            || singleMeta?.snapshotId !== undefined
+            || validated.kind === 'invoke_element'
+            || validated.kind === 'set_value'
+
+          const executeSingleAttempt = async (
+            attemptAction: ObservationAtomicAction,
+            attemptMeta: ResolvedRawStep | undefined,
+            attemptHandle: StableWindowHandle | undefined,
+            useZoomForward: boolean,
+            attemptScreenCoords: FastMousePoint | undefined,
+          ) => {
+            assertCtxControlAuth(runtime, ctx, 'observation: 控制授权在执行前已被撤销，已拦截键鼠操作')
+            const baseline = await sampleActionBaseline(
+              backend,
+              targetLabel,
+              combinedSignal,
+              {
+                ...(attemptScreenCoords === undefined ? {} : { roiPoint: attemptScreenCoords }),
+                ...visualProbeOptions(ctx),
+              },
+            )
+            assertSignalNotAborted(combinedSignal)
+            const receipt = await dispatchAtomicStep(
+              runtime,
+              ctx,
+              attemptAction,
+              buildStepDispatchOpts(
+                singleDeliveryMode,
+                attemptMeta,
+                useZoomForward,
+                multiMonitorConsented,
+                attemptHandle,
+                fastControl,
+              ),
+            )
+            return {
+              receipt,
+              diff: await verifyDeliveredAction(runtime, ctx, baseline),
+            }
+          }
+
+          const retryWithUiaRefresh = async (requireChangedNode: boolean) => {
+            const refreshed = await tryResolveFreshUiaDispatch(runtime, {
+              sessionId, backend, targetLabel, action: currentAction, currentMeta,
+              resolvedElementId: postResolved.resolvedElementId, expectedGeneration, expectedControlGen,
+              signal: combinedSignal, currentHandle, requireChangedNode,
+            })
+            if (refreshed === undefined) return undefined
+            currentAction = refreshed.action
+            currentMeta = refreshed.meta
+            if (refreshed.screenCoords !== undefined) currentScreenCoords = refreshed.screenCoords
+            if (refreshed.handle !== undefined) currentHandle = refreshed.handle
+            selfHealed = 'uia_re_resolve'
+            return executeSingleAttempt(currentAction, currentMeta, currentHandle, false, currentScreenCoords)
+          }
+
+          let backendReceipt: Readonly<Record<string, ObservationActionScalar>>
+          let postActionDiff: PostActionDiff
+          const retryBringToFront = () => {
+            selfHealed = 'bring_to_front'
+            return executeSingleAttempt(currentAction, currentMeta, currentHandle, forwardSingleFromZoom, currentScreenCoords)
+          }
+          try {
+            ;({ receipt: backendReceipt, diff: postActionDiff } = await executeSingleAttempt(
+              currentAction, currentMeta, currentHandle, forwardSingleFromZoom, currentScreenCoords,
+            ))
+          } catch (firstErr: unknown) {
+            if (combinedSignal.aborted) throw toAbortedObservationError(combinedSignal.reason)
+            if (!canSelfHeal) throw firstErr
+            if (
+              singleDeliveryMode === 'foreground'
+              && isRecoverableFocusError(firstErr)
+              && await tryBringTargetToFront(runtime, sessionId, targetLabel, backend, currentHandle, combinedSignal)
+            ) {
+              ;({ receipt: backendReceipt, diff: postActionDiff } = await retryBringToFront())
+            } else if (isUiaTargetedStep && isRecoverableStaleElementError(firstErr)) {
+              const retryOutcome = await retryWithUiaRefresh(false)
+              if (retryOutcome === undefined) throw firstErr
+              ;({ receipt: backendReceipt, diff: postActionDiff } = retryOutcome)
+            } else {
+              throw firstErr
+            }
+          }
+
+          if (canSelfHeal && selfHealed === undefined && backendReceipt.escalated !== true && !postActionDiff.changed && postActionDiff.verificationSource !== 'none') {
+            if (
+              singleDeliveryMode === 'foreground'
+              && isWindowNotForeground(targetLabel, postActionDiff.activeWindowAfter)
+              && await tryBringTargetToFront(runtime, sessionId, targetLabel, backend, currentHandle, combinedSignal)
+            ) {
+              ;({ receipt: backendReceipt, diff: postActionDiff } = await retryBringToFront())
+            } else if (isUiaTargetedStep && !isWindowNotForeground(targetLabel, postActionDiff.activeWindowAfter)) {
+              const retryOutcome = await retryWithUiaRefresh(true)
+              if (retryOutcome !== undefined) {
+                backendReceipt = retryOutcome.receipt
+                postActionDiff = retryOutcome.diff
+              }
+            }
+          }
+
+          const escalation = extractEscalation(backendReceipt)
+          const diagnosticHint = escalation !== undefined
+            ? buildEscalationHint(escalation.target, escalation.reason)
+            : resolvePostActionDiagnosticHint({
+              actionKind: validated.kind,
+              skydive: ctx.skydive,
+              targetLabel,
+              coordinateSpace: stepResolved.coordinateSpace,
+              hasCoordinates: stepResolved.inputCoords !== undefined,
+              usedElementId: postResolved.resolvedElementId !== undefined,
+              postActionDiff,
+            })
+          return {
+            ...backendReceipt,
+            performed: backendReceipt.performed ?? validated.kind,
+            coordinateSpace: stepResolved.coordinateSpace,
+            deliveryMode: singleDeliveryMode,
+            riskTier,
+            mouseSpeed: fastControl.mouseSpeed,
+            cornerFailSafe: fastControl.cornerFailSafe,
+            ...pickDefined({
+              selfHealed,
+              escalation,
+              inputCoords: stepResolved.inputCoords,
+              screenCoords: currentScreenCoords,
+              toInputCoords: stepResolved.toInputCoords,
+              toScreenCoords: stepResolved.toScreenCoords,
+              resolvedElementId: postResolved.resolvedElementId,
+              diagnosticHint,
+            }),
+            postActionDiff,
+          }
         },
       )
-      const diff = await resolvePostActionDiff(backend, targetLabel, baseline, combinedSignal)
-      return { receipt, diff }
-    }
-
-    let backendReceipt: Readonly<Record<string, ObservationActionScalar>>
-    let postActionDiff: PostActionDiff
-    try {
-      const firstOutcome = await executeSingleAttempt(currentAction, currentMeta, currentHandle, forwardSingleFromZoom)
-      backendReceipt = firstOutcome.receipt
-      postActionDiff = firstOutcome.diff
-    } catch (firstErr: unknown) {
-      if (combinedSignal.aborted) {
-        throw toAbortedObservationError(combinedSignal.reason)
-      }
-      if (!canSelfHeal) {
-        throw firstErr
-      }
-      if (
-        singleDeliveryMode === 'foreground'
-        && isExtendedBackend(backend)
-        && backend.bringToFront !== undefined
-        && isRecoverableFocusError(firstErr)
-      ) {
-        const winHandle = resolveWindowHandleForTarget(runtime, sessionId, targetLabel, currentHandle)
-        if (winHandle !== undefined && await backend.bringToFront(winHandle, combinedSignal)) {
-          selfHealed = 'bring_to_front'
-          const retryOutcome = await executeSingleAttempt(currentAction, currentMeta, currentHandle, forwardSingleFromZoom)
-          backendReceipt = retryOutcome.receipt
-          postActionDiff = retryOutcome.diff
-        } else {
-          throw firstErr
-        }
-      } else if (isUiaTargetedStep && isRecoverableStaleElementError(firstErr)) {
-        const refreshed = await tryResolveFreshUiaDispatch(runtime, {
-          sessionId,
-          backend,
-          targetLabel,
-          action: currentAction,
-          currentMeta,
-          resolvedElementId: postResolved.resolvedElementId,
-          expectedGeneration,
-          expectedControlGen,
-          signal: combinedSignal,
-          currentHandle,
-          requireChangedNode: false,
-        })
-        if (refreshed !== undefined) {
-          currentAction = refreshed.action
-          currentMeta = refreshed.meta
-          if (refreshed.screenCoords !== undefined) currentScreenCoords = refreshed.screenCoords
-          if (refreshed.handle !== undefined) currentHandle = refreshed.handle
-          selfHealed = 'uia_re_resolve'
-          const retryOutcome = await executeSingleAttempt(currentAction, currentMeta, currentHandle, false)
-          backendReceipt = retryOutcome.receipt
-          postActionDiff = retryOutcome.diff
-        } else {
-          throw firstErr
-        }
-      } else {
-        throw firstErr
-      }
-    }
-
-    if (
-      canSelfHeal
-      && selfHealed === undefined
-      && backendReceipt.escalated !== true
-      && !postActionDiff.changed
-      && postActionDiff.verificationSource !== 'none'
-    ) {
-      if (
-        singleDeliveryMode === 'foreground'
-        && isWindowNotForeground(targetLabel, postActionDiff.activeWindowAfter)
-        && isExtendedBackend(backend)
-        && backend.bringToFront !== undefined
-      ) {
-        const winHandle = resolveWindowHandleForTarget(runtime, sessionId, targetLabel, currentHandle)
-        if (winHandle !== undefined && await backend.bringToFront(winHandle, combinedSignal)) {
-          selfHealed = 'bring_to_front'
-          const retryOutcome = await executeSingleAttempt(currentAction, currentMeta, currentHandle, forwardSingleFromZoom)
-          backendReceipt = retryOutcome.receipt
-          postActionDiff = retryOutcome.diff
-        }
-      } else if (
-        isUiaTargetedStep
-        && !isWindowNotForeground(targetLabel, postActionDiff.activeWindowAfter)
-      ) {
-        const refreshed = await tryResolveFreshUiaDispatch(runtime, {
-          sessionId,
-          backend,
-          targetLabel,
-          action: currentAction,
-          currentMeta,
-          resolvedElementId: postResolved.resolvedElementId,
-          expectedGeneration,
-          expectedControlGen,
-          signal: combinedSignal,
-          currentHandle,
-          requireChangedNode: true,
-        })
-        if (refreshed !== undefined) {
-          currentAction = refreshed.action
-          currentMeta = refreshed.meta
-          if (refreshed.screenCoords !== undefined) currentScreenCoords = refreshed.screenCoords
-          if (refreshed.handle !== undefined) currentHandle = refreshed.handle
-          selfHealed = 'uia_re_resolve'
-          const retryOutcome = await executeSingleAttempt(currentAction, currentMeta, currentHandle, false)
-          backendReceipt = retryOutcome.receipt
-          postActionDiff = retryOutcome.diff
-        }
-      }
-    }
-
-    const escalated = backendReceipt.escalated === true
-    const escalation = escalated
-      ? {
-        target: typeof backendReceipt.escalationTarget === 'string' ? backendReceipt.escalationTarget : 'foreground',
-        reason: typeof backendReceipt.escalationReason === 'string' ? backendReceipt.escalationReason : 'delivery_failed',
-      }
-      : undefined
-    const diagnosticHint = escalated
-      ? `后台投递未生效并已返回结构化 ActionEscalation（target=${escalation?.target ?? 'foreground'}, reason=${escalation?.reason ?? 'delivery_failed'}），未擅自抢占前台焦点；如需前台键鼠执行请显式传入 delivery_mode="foreground"。`
-      : resolvePostActionDiagnosticHint({
-        actionKind: validated.kind,
-        targetLabel,
-        coordinateSpace: stepResolved.coordinateSpace,
-        hasCoordinates: stepResolved.inputCoords !== undefined,
-        usedElementId: postResolved.resolvedElementId !== undefined,
-        postActionDiff,
-      })
-    return {
-      ...backendReceipt,
-      performed: backendReceipt.performed ?? validated.kind,
-      coordinateSpace: stepResolved.coordinateSpace,
-      deliveryMode: singleDeliveryMode,
-      riskTier,
-      ...(selfHealed === undefined ? {} : { selfHealed }),
-      ...(escalation === undefined ? {} : { escalation }),
-      ...(stepResolved.inputCoords === undefined ? {} : { inputCoords: stepResolved.inputCoords }),
-      ...(currentScreenCoords === undefined ? {} : { screenCoords: currentScreenCoords }),
-      ...(stepResolved.toInputCoords === undefined ? {} : { toInputCoords: stepResolved.toInputCoords }),
-      ...(currentToScreenCoords === undefined ? {} : { toScreenCoords: currentToScreenCoords }),
-      ...(postResolved.resolvedElementId === undefined ? {} : { resolvedElementId: postResolved.resolvedElementId }),
-      postActionDiff,
-      ...(diagnosticHint === undefined ? {} : { diagnosticHint }),
-    }
-  } finally {
-    runtime.publishCoDrive({ active: false, sessionId, phase: 'paused' })
-    releaseLease()
-  }
+    },
+  )
 }
 
 /**
@@ -1239,6 +798,177 @@ async function executeSingleControlAction(
  * @param signal - Caller cancellation signal.
  * @returns Backend execution receipt with coordinate mapping and post-action verification details.
  */
+async function executeTransactionalControlActionFlow(input: {
+  readonly runtime: ControlExecutionRuntime
+  readonly agent: Agent
+  readonly raw: RawActionInput
+  readonly signal: AbortSignal
+  readonly skydive: boolean
+  readonly sessionId: SessionId
+  readonly inferredTarget: string
+  readonly preResolved: ReturnType<typeof resolveBatchOrSingleRaw>
+  readonly preliminary: ReturnType<typeof parseObservationAction>
+  readonly prelimSteps: readonly ObservationAtomicAction[]
+  readonly preliminaryTarget: string
+  readonly initialControl: FastControlDispatchSettings
+  readonly isHeld: ControlExecutionRuntime['isHeld']
+}): Promise<ObservationControlReceipt> {
+  const {
+    runtime, agent, raw, signal, skydive, sessionId, inferredTarget,
+    preResolved, preliminary, prelimSteps, preliminaryTarget, initialControl, isHeld,
+  } = input
+  const expectedGeneration = runtime.states.generation(sessionId)
+  const expectedControlGen = runtime.consent.controlGeneration(sessionId)
+  const inFlight = runtime.redirector?.begin(sessionId)
+  const lifetime = { sessionId, expectedGeneration, expectedControlGen, inFlight, callerSignal: signal }
+  try {
+    // Register before the first await so takeover cancels readiness, security scans and consent too.
+    const combinedSignal = AbortSignal.any([
+      runtime.consent.getSessionSignal(sessionId),
+      runtime.consent.getControlSignal(sessionId),
+      signal,
+      ...(inFlight ? [inFlight.signal] : []),
+    ])
+    assertSignalNotAborted(combinedSignal)
+    const waitCoDrive = (skydive && !initialControl.dryRun && runtime.waitCoDriveReady && prelimSteps.some(step => step.kind !== 'wait'))
+      ? runtime.waitCoDriveReady(sessionId, combinedSignal)
+      : undefined
+    const preSecurityPromise = runPreActionSecurityChecks({
+      backend: runtime.resolveBackend(),
+      captureStore: runtime.captureStore,
+      guardStore: runtime.guardStore,
+      states: runtime.states,
+      sessionId,
+      targetLabel: preliminaryTarget,
+      preliminary,
+      skydive,
+      signal: combinedSignal,
+      logger: runtime.ctx.logger,
+    })
+    const [, preSecurity] = await Promise.all([waitCoDrive, preSecurityPromise])
+    assertSignalNotAborted(combinedSignal)
+    assertControlNotHeld(sessionId, isHeld)
+    const guardCheckedPre = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, preSecurity.focusedProbe)
+
+    const riskContext = runtime.guardStore.buildControlRiskContext({
+      captureStore: runtime.captureStore,
+      states: runtime.states,
+      sessionId,
+      raw,
+      stepMeta: guardCheckedPre.stepMeta,
+      fallbackTargetLabel: preliminaryTarget,
+    })
+    const classifiedRisk = classifyObservationRisk({
+      tier: 'control',
+      rawTarget: preliminary.target ?? preliminaryTarget,
+      ...riskContext.riskInput,
+    })
+
+    const target = await runtime.consent.authorize(agent, 'control', preliminary.target, combinedSignal, riskContext)
+    assertSignalNotAborted(combinedSignal)
+    assertControlNotHeld(sessionId, isHeld)
+    assertControlAuthUnchanged(
+      runtime,
+      sessionId,
+      expectedGeneration,
+      expectedControlGen,
+      'observation: 控制授权在确认期间已被撤销或轮次已中止，已拒绝执行键鼠操作',
+    )
+    assertLiveRootAgent(runtime.ctx, agent)
+
+    const postResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, target.label, preSecurity.focusedProbe)
+    const validated = parseObservationAction(postResolved.resolvedRaw, target.label)
+    const isScreenScope = parseScreenScope(target.label) !== undefined
+    const multiMonitorConsented = isScreenScope && parseScreenScope(target.label)?.kind !== 'primary'
+    const topDeliveryMode = skydive ? 'foreground' : parseOptionalDeliveryMode(raw.delivery_mode ?? raw.deliveryMode)
+      ?? (isScreenScope || process.platform === 'win32' ? 'foreground' : 'background')
+    const cachedTree = runtime.captureStore.getUiTree(sessionId)
+    const targetKey = normalizeObservationTarget(target.label).key
+    const baseHandle = cachedTree?.targetKey === targetKey ? cachedTree.windowHandle : undefined
+    const cachedHandle = isScreenScope
+      ? undefined
+      : skydive
+        ? resolveSkydiveWindowHandle({
+          targetKey,
+          targetLabel: target.label,
+          ...pickDefined({
+            cachedHandle: baseHandle,
+            geometry: runtime.captureStore.getGeometry(sessionId, targetKey),
+            snapshot: runtime.states.current(sessionId) ?? undefined,
+          }),
+          lastWindows: runtime.captureStore.getLastWindows(sessionId),
+        })
+        : baseHandle
+    const fastControl = resolveEffectiveFastControl(runtime.resolveFastControl, raw)
+    if (skydive && initialControl.dryRun && !fastControl.dryRun) {
+      throw new ObservationError('CONTROL_DENIED', '预演设置已更改，请重新确认后再操作。')
+    }
+
+    const backend = runtime.resolveBackend()
+    if (backend.performAction === undefined) {
+      throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
+    }
+
+    const dispatchCtx: ControlDispatchContext = {
+      skydive,
+      ...lifetime,
+      isHeld,
+      backend,
+      targetLabel: target.label,
+      targetKey,
+      postResolved,
+      topDeliveryMode,
+      multiMonitorConsented,
+      isScreenScope,
+      riskTier: classifiedRisk.rule.tier,
+      cachedHandle,
+      fastControl,
+      combinedSignal,
+      ...pickDefined({
+        interKeyMs: raw.inter_key_ms ?? raw.interKeyMs,
+        stopOnNoChange: raw.stop_on_no_change ?? raw.stopOnNoChange,
+      }),
+    }
+
+    const receipt = await (validated.kind === 'batch'
+      ? executeBatchControlAction(runtime, dispatchCtx, validated.steps, preResolved.stepMeta[0]?.elementNode?.bounds)
+      : executeSingleControlAction(runtime, dispatchCtx, validated))
+    const isUrlLaunch = validated.kind === 'open_url'
+    if (dispatchCtx.deliveredAt !== undefined) {
+      if (isUrlLaunch) runtime.capabilities?.invalidate(sessionId)
+      else if (!receipt.redirected && receipt.escalated !== true) runtime.capabilities?.prepare(sessionId, { targetLabel: target.label })
+      return receipt.redirected
+        ? { ...receipt, diagnosticHint: '用户已打断操作。已有键鼠输入送达，效果尚未核实。先查看最新界面，勿重复发送旧操作。' }
+        : receipt
+    }
+    const performedInput = !fastControl.dryRun
+      && receipt.escalated !== true
+      && (validated.kind === 'batch'
+        ? (receipt.completedSteps?.some(step => step.action !== 'wait') ?? false)
+        : validated.kind !== 'wait' && receipt.redirected !== true)
+    if (performedInput) {
+      runtime.captureStore.invalidateSessionScreenshotOcr(sessionId)
+      if (isUrlLaunch) {
+        runtime.capabilities?.invalidate(sessionId)
+      } else {
+        runtime.capabilities?.prepare(sessionId, { targetLabel: target.label })
+      }
+    }
+    return receipt
+  } catch (error: unknown) {
+    if (!isSoftRedirectAbort(runtime, lifetime)) throw error
+    return {
+      performed: 'interrupted_for_redirect',
+      redirected: true,
+      redirectReason: inFlight?.getReason() ?? 'user_steer',
+      coordinateSpace: 'screen',
+      diagnosticHint: REDIRECT_DIAGNOSTIC_HINT,
+    }
+  } finally {
+    inFlight?.done()
+  }
+}
+
 export async function executeControlActionFlow(
   runtime: ControlExecutionRuntime,
   agent: Agent,
@@ -1246,116 +976,78 @@ export async function executeControlActionFlow(
   signal: AbortSignal,
 ): Promise<ObservationControlReceipt> {
   assertLiveRootAgent(runtime.ctx, agent)
+  const skydive = isSkydiveTurn(agent)
   if (runtime.resolveBackend().performAction === undefined) {
     throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
   }
   const sessionId = agent.session.id
   const inferredTarget = inferRawTargetLabel(runtime.captureStore, sessionId, raw)
-  // Validate parameters, element_id cache, and cached image geometry BEFORE prompting userQuestions.
-  const preResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget)
+  const preResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, undefined, true)
   const preliminary = parseObservationAction(preResolved.resolvedRaw, inferredTarget)
+  const prelimSteps = preliminary.kind === 'batch' ? preliminary.steps : [preliminary]
+  if (skydive && (preResolved.stepMeta.some(meta => meta.deliveryMode === 'background')
+    || prelimSteps.some(step => !PHYSICAL_SKYDIVE_ACTIONS.has(step.kind) && step.kind !== 'wait'))) {
+    throw new ObservationError('CONTROL_DENIED', '控屏仅允许前台图形交互。')
+  }
   const preliminaryTarget = preliminary.target ?? inferredTarget
-  const preFromZoom = raw.from_zoom === true || raw.fromZoom === true
-  const preZoomId = (raw.zoom_id ?? raw.zoomId)?.trim()
-  if (preliminary.kind === 'batch') {
-    for (const [idx, step] of preliminary.steps.entries()) {
-      const stepZoom = preResolved.stepMeta[idx]?.fromZoom === true || preFromZoom
-      const stepZoomId = preResolved.stepMeta[idx]?.zoomId ?? preZoomId
-      resolveStepForDispatch(runtime.captureStore, sessionId, preliminaryTarget, step, stepZoom, stepZoomId)
+  for (const [idx, step] of prelimSteps.entries()) {
+    const meta = preResolved.stepMeta[idx]
+    resolveStepForDispatch(runtime.captureStore, sessionId, preliminaryTarget, step, meta?.fromZoom, meta?.zoomId)
+  }
+  const initialControl = resolveEffectiveFastControl(runtime.resolveFastControl, raw)
+  const isHeld = skydive ? runtime.isHeld : undefined
+  assertSignalNotAborted(signal)
+  assertControlNotHeld(sessionId, isHeld)
+
+  let fastFallbackReason: string | undefined
+  if (skydive && runtime.fastInput !== undefined && runtime.capabilities !== undefined
+    && !initialControl.dryRun && preliminary.kind !== 'batch' && preliminary.kind !== 'wait') {
+    if (runtime.capabilities.get(sessionId) === undefined && runtime.consent.isSkydiveAutoAuthorized(agent)) {
+      if (parseScreenScope(preliminaryTarget) !== undefined && !runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
+        runtime.consent.grantSkydiveControlScreen(sessionId)
+      }
+      runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
     }
-  } else {
-    const singleZoomId = preResolved.stepMeta[0]?.zoomId ?? preZoomId
-    resolveStepForDispatch(runtime.captureStore, sessionId, preliminaryTarget, preliminary, preFromZoom, singleZoomId)
+    const fastAttempt = await tryExecuteSkydiveFastToolAction({
+      sessionId,
+      fastInput: runtime.fastInput,
+      capabilities: runtime.capabilities,
+      captureStore: runtime.captureStore,
+      guardStore: runtime.guardStore,
+      states: runtime.states,
+      raw,
+      preliminary,
+      preliminaryTarget,
+      stepMeta: preResolved.stepMeta,
+      fastControl: initialControl,
+      ...pickDefined({
+        actionSource: runtime.actionSource,
+        callId: runtime.callId,
+        fusedScreenshotMode: runtime.fusedScreenshotMode,
+        awaitVerification: runtime.awaitVerification,
+        beforeInput: runtime.beforeInput,
+      }),
+    })
+    if (fastAttempt.kind === 'handled') {
+      runtime.onFastHandled?.(fastAttempt.screenshotRef)
+      return fastAttempt.receipt
+    }
+    fastFallbackReason = fastAttempt.reason
   }
 
-  const combinedSignal = AbortSignal.any([
-    runtime.consent.getSessionSignal(sessionId),
-    runtime.consent.getControlSignal(sessionId),
-    signal,
-  ])
-  assertSignalNotAborted(combinedSignal)
-  const expectedGeneration = runtime.states.generation(sessionId)
-  const expectedControlGen = runtime.consent.controlGeneration(sessionId)
-
-  const riskContext = runtime.guardStore.buildControlRiskContext({
-    captureStore: runtime.captureStore,
-    states: runtime.states,
-    sessionId,
-    raw,
-    stepMeta: preResolved.stepMeta,
-    fallbackTargetLabel: preliminaryTarget,
+  const runTransactional = () => executeTransactionalControlActionFlow({
+    runtime, agent, raw, signal, skydive, sessionId, inferredTarget,
+    preResolved, preliminary, prelimSteps, preliminaryTarget, initialControl, isHeld,
   })
-  const classifiedRisk = classifyObservationRisk({
-    tier: 'control',
-    rawTarget: preliminary.target ?? preliminaryTarget,
-    ...riskContext.riskInput,
-  })
-
-  const target = await runtime.consent.authorize(agent, 'control', preliminary.target, combinedSignal, riskContext)
-  assertSignalNotAborted(combinedSignal)
-  if (
-    runtime.states.generation(sessionId) !== expectedGeneration
-    || runtime.consent.controlGeneration(sessionId) !== expectedControlGen
-  ) {
-    throw new ObservationError(
-      'CONTROL_DENIED',
-      'observation: 控制授权在确认期间已被撤销或轮次已中止，已拒绝执行键鼠操作',
+  if (runtime.fastInput !== undefined) {
+    return runtime.fastInput.dispatchTransactional(
+      {
+        sessionId,
+        source: runtime.actionSource ?? 'model-tool',
+        ...(fastFallbackReason === undefined ? {} : { reason: fastFallbackReason }),
+      },
+      runTransactional,
     )
   }
-  assertLiveRootAgent(runtime.ctx, agent)
-
-  const postResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, target.label)
-  const validated = parseObservationAction(postResolved.resolvedRaw, target.label)
-  const isScreenScope = parseScreenScope(target.label) !== undefined
-  const multiMonitorConsented = isScreenScope && parseScreenScope(target.label)?.kind !== 'primary'
-  const topDeliveryMode = parseOptionalDeliveryMode(raw.delivery_mode ?? raw.deliveryMode)
-    ?? (isScreenScope ? 'foreground' : 'background')
-  const cachedTree = runtime.captureStore.getUiTree(sessionId)
-  const cachedHandle = cachedTree?.targetKey === normalizeObservationTarget(target.label).key
-    ? cachedTree.windowHandle
-    : undefined
-
-  const backend = runtime.resolveBackend()
-  if (backend.performAction === undefined) {
-    throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', READ_ONLY_ACTION_ERROR_MESSAGE)
-  }
-
-  if (validated.kind === 'batch') {
-    return executeBatchControlAction(runtime, {
-      sessionId,
-      backend,
-      targetLabel: target.label,
-      steps: validated.steps,
-      postResolved,
-      preResolvedFirstBounds: preResolved.stepMeta[0]?.elementNode?.bounds,
-      preFromZoom,
-      preZoomId,
-      topDeliveryMode,
-      multiMonitorConsented,
-      isScreenScope,
-      riskTier: classifiedRisk.rule.tier,
-      cachedHandle,
-      expectedGeneration,
-      expectedControlGen,
-      combinedSignal,
-    })
-  }
-
-  return executeSingleControlAction(runtime, {
-    sessionId,
-    backend,
-    targetLabel: target.label,
-    validated,
-    postResolved,
-    preFromZoom,
-    preZoomId,
-    topDeliveryMode,
-    multiMonitorConsented,
-    isScreenScope,
-    riskTier: classifiedRisk.rule.tier,
-    cachedHandle,
-    expectedGeneration,
-    expectedControlGen,
-    combinedSignal,
-  })
+  return runTransactional()
 }

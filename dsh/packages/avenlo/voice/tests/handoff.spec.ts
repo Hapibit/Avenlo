@@ -4,6 +4,7 @@ import {
   parseRealtimeDelegation,
   renderRealtimeDelegation,
   renderWorkerHandoff,
+  SKYDIVE_WORKER_HANDOFF_PREFACE,
   WORKER_HANDOFF_PREFACE,
   type RealtimeDelegation,
 } from '../src/handoff.ts'
@@ -83,6 +84,14 @@ describe('renderWorkerHandoff', () => {
     const envelope = renderRealtimeDelegation(brief)
     expect(rendered).toBe(`${WORKER_HANDOFF_PREFACE}\n\n${envelope}`)
     expect(renderWorkerHandoff({ input: '  ', transcriptDelta: [] })).toBeUndefined()
+  })
+
+  it('uses concise Skydive preface without <spoken> or KB citation instructions when skydive=true', () => {
+    const rendered = renderWorkerHandoff(brief, { skydive: true })
+    const envelope = renderRealtimeDelegation(brief)
+    expect(rendered).toBe(`${SKYDIVE_WORKER_HANDOFF_PREFACE}\n\n${envelope}`)
+    expect(SKYDIVE_WORKER_HANDOFF_PREFACE).not.toContain('<spoken>')
+    expect(SKYDIVE_WORKER_HANDOFF_PREFACE).not.toContain('.avenlo/knowledge/')
   })
 })
 

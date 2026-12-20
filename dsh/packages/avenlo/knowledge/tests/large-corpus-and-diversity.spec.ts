@@ -17,6 +17,12 @@ import {
   type RagliteEncodedSegment,
   type RagliteRevisionRef,
 } from '../src/raglite/sqlite-index.ts'
+import {
+  collectCorpusLexicalHits,
+  evaluateCorpusAndExpression,
+  parseAndFtsExpr,
+  type CorpusLexicalChunk,
+} from '../src/raglite/corpus-and-expr.ts'
 import type { KnowledgeChunk } from '../src/types.ts'
 
 const VECTOR_MODEL = 'synthetic-256d-v1'
@@ -552,5 +558,165 @@ describe('RAGLite large-corpus vector engine and diversity ranking', () => {
     expect(result.retrievalMode).toBe('lexical')
     expect(result.hits.length).toBe(6)
     expect(result.hits.some(hit => hit.path === tier2Path && hit.snippet.includes('alpha fallback procedure'))).toBe(true)
+  })
+
+  it('evaluates andFtsExpr AST accurately and applies Tier-2 cutoff/per-doc guard in <=4096-chunk corpusIndex', () => {
+    expect(parseAndFtsExpr('')).toBeUndefined()
+    expect(parseAndFtsExpr('AND t_alpha')).toBeUndefined()
+    expect(parseAndFtsExpr('(t_alpha AND')).toBeUndefined()
+
+    interface MockChunk {
+      readonly id: string
+      readonly active: boolean
+      readonly tokens: ReadonlySet<string>
+    }
+    const c1: MockChunk = { id: 'c1', active: true, tokens: new Set(['t_alpha', 't_gamma']) }
+    const c2: MockChunk = { id: 'c2', active: false, tokens: new Set(['t_beta', 't_gamma']) }
+    const c3: MockChunk = { id: 'c3', active: true, tokens: new Set(['t_beta']) }
+    const postings = new Map<string, readonly MockChunk[]>([
+      ['t_alpha', [c1]],
+      ['t_beta', [c2, c3]],
+      ['t_gamma', [c1, c2]],
+    ])
+    const evaluated = evaluateCorpusAndExpression(
+      '(t_alpha OR t_beta) AND t_gamma',
+      postings,
+      chunk => chunk.active,
+      (chunk, tok) => chunk.tokens.has(tok),
+    )
+    expect(evaluated.matches.map(chunk => chunk.id)).toEqual(['c1'])
+    expect(evaluated.terms.toSorted()).toEqual(['t_alpha', 't_beta', 't_gamma'])
+
+    // Direct collectCorpusLexicalHits verification: evaluates andFtsExpr FIRST, populates exact andHitCount,
+    // seeds AND hits before Tier-1 noise, and stops before scanning Tier-2 when andHitCount >= 16.
+    const seededChunks: CorpusLexicalChunk[] = Array.from({ length: 16 }, (_, index) => ({
+      rid: 1000 + index,
+      row: { docId: `doc-and-${index}` },
+      pathStats: { dl: 0, tf: new Map() },
+      sectionStats: { dl: 0, tf: new Map() },
+      bodyStats: { dl: 2, tf: new Map([['t_alpha', 1], ['t_beta', 1]]) },
+    }))
+    const tier2NoiseChunk: CorpusLexicalChunk = {
+      rid: 2000,
+      row: { docId: 'doc-tier2-noise' },
+      pathStats: { dl: 0, tf: new Map() },
+      sectionStats: { dl: 0, tf: new Map() },
+      bodyStats: { dl: 2, tf: new Map([['t_subword', 1]]) },
+    }
+    const noiseSingleTermChunks: CorpusLexicalChunk[] = Array.from({ length: 260 }, (_, index) => ({
+      rid: 100 + index,
+      row: { docId: `doc-noise-${index}` },
+      pathStats: { dl: 0, tf: new Map() },
+      sectionStats: { dl: 0, tf: new Map() },
+      bodyStats: { dl: 1, tf: new Map([['t_alpha', 1]]) },
+    }))
+    const corpusPostings = new Map<string, readonly CorpusLexicalChunk[]>([
+      ['t_alpha', [...noiseSingleTermChunks, ...seededChunks]],
+      ['t_beta', seededChunks],
+      ['t_subword', [tier2NoiseChunk]],
+    ])
+    const byRid = new Map<number, CorpusLexicalChunk>(
+      [...noiseSingleTermChunks, ...seededChunks, tier2NoiseChunk].map(chunk => [chunk.rid, chunk]),
+    )
+    const recordedOrder: number[] = []
+    const ftsHits: Array<{ readonly rid: number; readonly ftsBm25: number }> = []
+    let capturedAndHitCount = -1
+    const collected = collectCorpusLexicalHits({
+      corpusIndex: { totalChunks: byRid.size, avgTotalDl: 2, postings: corpusPostings },
+      chunkByRid: byRid,
+      allDocsActive: true,
+      activeDocIds: new Set(),
+      andFtsExpr: 't_alpha AND t_beta',
+      tier1Keys: ['t_alpha', 't_beta'],
+      tier2Keys: ['t_subword'],
+      tier1Limit: 256,
+      recordFtsHit: (rid, ftsBm25) => {
+        if (!recordedOrder.includes(rid)) {
+          recordedOrder.push(rid)
+          ftsHits.push({ rid, ftsBm25 })
+        }
+      },
+      setAndHitCount: (count) => { capturedAndHitCount = count },
+      shouldScanTier2: () => capturedAndHitCount < 16,
+      ftsHits,
+    })
+    expect(capturedAndHitCount).toBe(16)
+    expect(recordedOrder.slice(0, 16)).toEqual(seededChunks.map(chunk => chunk.rid))
+    expect(recordedOrder).not.toContain(tier2NoiseChunk.rid)
+    expect(collected).toHaveLength(256)
+    for (const chunk of seededChunks) {
+      expect(collected.slice(0, 16).some(hit => hit.rid === chunk.rid)).toBe(true)
+    }
+
+    // 1) Multi-doc >=16 AND hits within <=4096 corpusIndex trigger Tier-2 cutoff just like SQL FTS5.
+    const multiDocTargetRevs: RagliteRevisionRef[] = []
+    for (let index = 0; index < 16; index += 1) {
+      const docPath = `.avenlo/knowledge/and-cutoff-${index}.md`
+      const rev: RagliteRevisionRef = { path: docPath, sha256: sha256(`and-cutoff-${index}`) }
+      multiDocTargetRevs.push(rev)
+      executeRagliteReplace({
+        dbPath,
+        source: {
+          ...rev,
+          format: 'text',
+          chunks: [{
+            section: `Spec ${index}`,
+            startLine: 1,
+            endLine: 2,
+            text: `Authoritative alpha_beta gamma clause number ${index}.`,
+          }],
+        },
+      })
+    }
+    const tier2OnlyPath = '.avenlo/knowledge/inmem-tier2-only.md'
+    const tier2OnlyRev: RagliteRevisionRef = { path: tier2OnlyPath, sha256: sha256('inmem-tier2-only') }
+    executeRagliteReplace({
+      dbPath,
+      source: {
+        ...tier2OnlyRev,
+        format: 'text',
+        chunks: [{
+          section: 'Fallback Only',
+          startLine: 1,
+          endLine: 2,
+          text: 'General alpha fallback notice for degraded transport recovery.',
+        }],
+      },
+    })
+
+    const cutoffResult = executeRagliteSearch({
+      dbPath,
+      query: 'alpha_beta gamma',
+      active: [...multiDocTargetRevs, tier2OnlyRev],
+      limit: 6,
+    })
+    expect(cutoffResult.retrievalMode).toBe('lexical')
+    expect(cutoffResult.hits.length).toBe(6)
+    expect(cutoffResult.hits.every(hit => hit.path !== tier2OnlyPath)).toBe(true)
+
+    // 2) Single-doc >16 AND spam within <=4096 corpusIndex still scans Tier-2 via per-doc cap.
+    const singleSpamPath = '.avenlo/knowledge/inmem-single-spam.md'
+    const singleSpamRev: RagliteRevisionRef = { path: singleSpamPath, sha256: sha256('inmem-single-spam') }
+    executeRagliteReplace({
+      dbPath,
+      source: {
+        ...singleSpamRev,
+        format: 'text',
+        chunks: Array.from({ length: 24 }, (_, index) => ({
+          section: `Spam ${index + 1}`,
+          startLine: index + 1,
+          endLine: index + 1,
+          text: `Repeated alpha_beta gamma compliance item ${index + 1}.`,
+        })),
+      },
+    })
+    const singleSpamResult = executeRagliteSearch({
+      dbPath,
+      query: 'alpha_beta gamma',
+      active: [singleSpamRev, tier2OnlyRev],
+      limit: 6,
+    })
+    expect(singleSpamResult.retrievalMode).toBe('lexical')
+    expect(singleSpamResult.hits.some(hit => hit.path === tier2OnlyPath)).toBe(true)
   })
 })

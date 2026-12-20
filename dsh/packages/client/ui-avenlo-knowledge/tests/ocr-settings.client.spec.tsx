@@ -349,8 +349,13 @@ describe('<KnowledgeOcrSettings />', () => {
       expect(container.textContent).toContain(zh.ocrBundledHint)
       expect(container.textContent).toContain(zh.ocrAdvancedOverrideToggle)
 
-      const disclosure = container.querySelector('details')
-      assert(disclosure)
+      const section = container.querySelector('details')
+      const summary = section?.querySelector('summary')
+      const disclosure = section?.querySelector('details')
+      assert(section && summary && disclosure)
+      expect(section.open).toBe(false)
+      await act(async () => { summary.click() })
+      expect(section.open).toBe(true)
       expect(disclosure.open).toBe(false)
       const runtimeInputBefore = disclosure.querySelector<HTMLInputElement>('#knowledge-ocr-runtime-directory')
       assert(runtimeInputBefore)
@@ -367,7 +372,7 @@ describe('<KnowledgeOcrSettings />', () => {
         runtimeInputBefore.dispatchEvent(new Event('input', { bubbles: true }))
       })
       expect(container.querySelector('#knowledge-ocr-runtime-directory')).toBe(runtimeInputBefore)
-      expect(container.querySelector('details')?.open).toBe(true)
+      expect(disclosure.open).toBe(true)
 
       // Backspacing to empty keeps the disclosure open while user is still editing.
       await act(async () => {
@@ -375,7 +380,7 @@ describe('<KnowledgeOcrSettings />', () => {
         runtimeInputBefore.dispatchEvent(new Event('input', { bubbles: true }))
       })
       expect(container.querySelector('#knowledge-ocr-runtime-directory')).toBe(runtimeInputBefore)
-      expect(container.querySelector('details')?.open).toBe(true)
+      expect(disclosure.open).toBe(true)
 
       const inspectButton = [...container.querySelectorAll('button')].find(btn => btn.textContent === zh.ocrDiagnoseButton)
       assert(inspectButton)

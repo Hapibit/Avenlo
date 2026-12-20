@@ -7,6 +7,7 @@ import { inferChatAffectFromText } from './schedule.ts'
 import { buildClientStartupGreeting, randomUUID } from './uuid.ts'
 import { watchPetWithRetry } from './watch-retry.ts'
 import {
+  reportOptionalBridgeFailure,
   sanitizeNoticeText,
   type BridgeProjection,
   type BridgeWhisperAttempt,
@@ -453,6 +454,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
 
   const seenSilentNotices = new Map<string, number>()
   let activeSilentNoticeGeneration: number | undefined
+  const isAutoWhisperBlocked = (): boolean => isSilent?.() === true || !isVoiceCallIdle() || hasActiveEphemeralVoice?.() === true
 
   const receiveWhisper = (result: PetWhisperView | null): void => {
     if (result === null) {
@@ -528,7 +530,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
       || result.petId !== petId || result.sessionId !== attempt.sessionId || result.requestId !== attempt.requestId
       || result.generation !== attempt.generation || result.generation !== item.generation
       || (currentSession !== undefined && currentSession() !== attempt.sessionId)
-      || (attempt.automatic && (isSilent?.() === true || frame.profile.automaticWhisper?.enabled !== true))
+      || (attempt.automatic && (isAutoWhisperBlocked() || frame.profile.automaticWhisper?.enabled !== true))
       || !Number.isSafeInteger(result.expiresAt) || result.expiresAt <= Date.now()) return
     const text = sanitizeNoticeText(result.text)
     if (text === '') return
@@ -576,8 +578,8 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
           whisperAvailable = true
           receiveWhisper(result)
         }
-      } catch {
-        // The pet can open a new watch on its next explicit whisper request.
+      } catch (error) {
+        reportOptionalBridgeFailure('whisper watch closed; resetting whisperAvailable', error, lifetimeSignal)
         whisperAvailable = false
       } finally {
         whisperWatching = false
@@ -599,7 +601,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
       || whisperIds.size >= 128 || item === undefined
       || !isCurrentProjection(item) || !item.activated || frame === undefined || !frame.enabled || !frame.renderer.ready
       || frame.pendingAppearance !== null || item.generation !== event.generation || enqueueWhisper === undefined
-      || (automatic && (isSilent?.() === true || automaticWhisper === undefined || currentSession === undefined
+      || (automatic && (isAutoWhisperBlocked() || automaticWhisper === undefined || currentSession === undefined
         || frame.profile.automaticWhisper?.enabled !== true))) {
       if (!automatic) whisperFailure(event.generation, event.requestId)
       return
@@ -652,9 +654,8 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
   let automaticTimer: ReturnType<typeof setTimeout> | undefined
   let automaticSettingsKey = ''
   const scheduleAutomatic = (frame: PetView): void => {
-    const settings = frame.profile.automaticWhisper
-    const silent = isSilent?.() === true
-    const enabled = !silent && settings?.enabled === true && remote.requestAutomaticWhisper !== undefined && ownerToken !== undefined
+    const settings = frame.profile.automaticWhisper, blocked = isAutoWhisperBlocked()
+    const enabled = !blocked && settings?.enabled === true && remote.requestAutomaticWhisper !== undefined && ownerToken !== undefined
     const key = enabled ? `${settings.minMinutes}:${settings.maxMinutes}` : ''
     if (key === automaticSettingsKey && automaticTimer !== undefined) return
     if (automaticTimer !== undefined) clearTimeout(automaticTimer)
@@ -669,7 +670,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
     automaticTimer = setTimeout(() => {
       automaticTimer = undefined
       const currentFrame = getView()
-      if (!cancelled() && isSilent?.() !== true && currentFrame?.profile.automaticWhisper?.enabled && currentSession?.() !== undefined) {
+      if (!cancelled() && !isAutoWhisperBlocked() && currentFrame?.profile.automaticWhisper?.enabled && currentSession?.() !== undefined) {
         requestWhisper({ type: 'whisper-request', generation: currentFrame.renderer.generation, requestId: randomUUID() }, true)
       }
       const nextFrame = getView()
@@ -702,13 +703,18 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
     const historyKey = 'avenlo.startup-greetings'
     let history: [string, string][] = []
     try {
-      const raw = globalThis.localStorage.getItem(historyKey)
+      const storage = Reflect.get(globalThis, 'localStorage') as Storage | undefined
+      const raw = storage !== undefined && typeof storage.getItem === 'function' ? storage.getItem(historyKey) : null
       const parsed: unknown = raw !== null && raw.length <= 16_384 ? JSON.parse(raw) : {}
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         history = Object.entries(parsed).filter((entry): entry is [string, string] => entry[0].length <= 128 && typeof entry[1] === 'string' && entry[1].length <= 256).slice(-32)
         previous = history.find(([id]) => id === greetKey)?.[1]
       }
-    } catch { /* Disabled or invalid local history falls back to local variation. */ }
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && !(error instanceof DOMException)) {
+        reportOptionalBridgeFailure('startup greeting history read degraded', error)
+      }
+    }
     const lines = frame.profile.startupGreeting?.lines
     const text = (lines?.length || offeredText === previous || offeredText === undefined
       ? buildClientStartupGreeting({
@@ -717,10 +723,17 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
       })
       : offeredText).trim()
     try {
-      const otherPets = history.filter(([id]) => id !== greetKey).slice(-31)
-      const nextHistory = Object.fromEntries([...otherPets, [greetKey, text.slice(0, 256)]])
-      globalThis.localStorage.setItem(historyKey, JSON.stringify(nextHistory))
-    } catch { /* Best-effort rotation does not mutate profile revisions. */ }
+      const storage = Reflect.get(globalThis, 'localStorage') as Storage | undefined
+      if (storage !== undefined && typeof storage.setItem === 'function') {
+        const otherPets = history.filter(([id]) => id !== greetKey).slice(-31)
+        const nextHistory = Object.fromEntries([...otherPets, [greetKey, text.slice(0, 256)]])
+        storage.setItem(historyKey, JSON.stringify(nextHistory))
+      }
+    } catch (error) {
+      if (!(error instanceof DOMException)) {
+        reportOptionalBridgeFailure('startup greeting history write degraded', error)
+      }
+    }
     const cleanText = sanitizeNoticeText(text)
     if (cleanText.length === 0) { onStartupStatus?.('skipped'); return }
     onStartupStatus?.('selected')
@@ -855,8 +868,8 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
           seenChatReplies.set(reply.requestId, reply.expiresAt)
           presentChatReplyBubble(item.generation, reply.requestId, text, reply.sessionId)
         }
-      } catch {
-        // Closed on bridge disposal or transient disconnect after retry budget.
+      } catch (error) {
+        reportOptionalBridgeFailure('chat reply watch closed', error, lifetimeSignal)
       }
     })()
   }

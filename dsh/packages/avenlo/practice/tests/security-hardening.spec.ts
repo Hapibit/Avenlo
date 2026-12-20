@@ -13,6 +13,9 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as practice from '../src/index.ts'
+import { detectTestWeakening, isPureTestCommand } from '../src/matcher.ts'
+import { resolveWorkspaceFileStatus } from '../src/tools-patch.ts'
+import { validateProtectedFileEdit } from '../src/slots.ts'
 
 class MockLlmAdapter extends LlmAdapter {
   override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -385,5 +388,239 @@ describe('practice security hardening regressions', () => {
       parentSession: SessionId('missing-parent'),
     })
     expect(ctx.sandboxPolicy.requiresReadOnlyProcess(danglingSub)).toBe(true)
+  })
+
+  it('ignores comment and string-literal braces in Go outer function length checks', () => {
+    const padding = Array.from({ length: 28 }, (_, idx) => `\t// step ${idx + 1}`).join('\n')
+    const spoofedGo = [
+      'package main',
+      'func Solve(x int) int {',
+      '\t// } fake closer inside comment',
+      padding,
+      '\t// TODO(human): implement',
+      '\treturn 0',
+      '}',
+    ].join('\n')
+    const blocked = validateProtectedFileEdit(undefined, spoofedGo, {
+      allowScaffold: true,
+      filePath: 'solve.go',
+    })
+    expect(blocked.valid).toBe(false)
+    expect(blocked.reason).toBe('go-outer-function-too-long')
+
+    const validShortGo = [
+      'package main',
+      'func FormatOpen() string {',
+      '\tconst open = "{"',
+      '\t// TODO(human): complete',
+      '\treturn open',
+      '}',
+      padding,
+    ].join('\n')
+    const allowed = validateProtectedFileEdit(undefined, validShortGo, {
+      allowScaffold: true,
+      filePath: 'format.go',
+    })
+    expect(allowed.valid).toBe(true)
+  })
+
+  it('flags commented-out assertions in detectTestWeakening while preserving Rust #[ignore] and blocking ctest scripts', () => {
+    const prevTs = 'test("sq", () => {\n  expect(sq(4)).toBe(16)\n})\n'
+    const commentedTs = 'test("sq", () => {\n  // expect(sq(4)).toBe(16)\n})\n'
+    expect(detectTestWeakening(prevTs, commentedTs)).toMatchObject({
+      weakened: true,
+      reason: 'removed-assertions',
+    })
+
+    const prevPy = 'def test_ok():\n    assert add(1, 2) == 3\n'
+    const commentedPy = 'def test_ok():\n    # assert add(1, 2) == 3\n    pass\n'
+    expect(detectTestWeakening(prevPy, commentedPy)).toMatchObject({
+      weakened: true,
+      reason: 'removed-assertions',
+    })
+
+    const prevRust = '#[test]\nfn ok() {\n  assert_eq!(1 + 1, 2);\n}\n'
+    const ignoredRust = '#[test]\n#[ignore]\nfn ok() {\n  assert_eq!(1 + 1, 2);\n}\n'
+    expect(detectTestWeakening(prevRust, ignoredRust)).toMatchObject({
+      weakened: true,
+      reason: 'added-test-skip',
+    })
+
+    const rawBacktickGo = [
+      'package main',
+      'func Raw() string {',
+      '\tconst a = `trailing backslash\\`',
+      '\tconst b = `literal ${not_template`',
+      '\t// AVENLO:HUMAN-START h1',
+      '\treturn a + b',
+      '\t// AVENLO:HUMAN-END h1',
+      '}',
+    ].join('\n')
+    expect(validateProtectedFileEdit(undefined, rawBacktickGo, {
+      allowScaffold: true,
+      filePath: 'raw.go',
+    }).valid).toBe(true)
+
+    const regexBefore = 'test("u", () => {\n  const r = /https?:\\/\\//\n  expect(r.test("https://a")).toBe(true)\n})\n'
+    const regexSkipBypass = 'test("u", () => {\n  const r = /https?:\\/\\//; test.skip("b", () => {})\n  expect(r.test("https://a")).toBe(true)\n})\n'
+    expect(detectTestWeakening(regexBefore, regexSkipBypass)).toMatchObject({
+      weakened: true,
+      reason: 'added-test-skip',
+    })
+
+    expect(isPureTestCommand('pytest -s tests/test_math.py')).toBe(true)
+    expect(isPureTestCommand('ctest --output-on-failure')).toBe(true)
+    expect(isPureTestCommand('ctest -R my_unit_test')).toBe(true)
+    expect(isPureTestCommand('ctest -C Release -R my_unit_test --output-on-failure')).toBe(true)
+    expect(isPureTestCommand('ctest -S pwn.cmake')).toBe(false)
+    expect(isPureTestCommand('ctest -s/tmp/pwn.cmake')).toBe(false)
+    expect(isPureTestCommand('ctest -d/tmp/pwn')).toBe(false)
+    expect(isPureTestCommand('ctest -SP pwn.cmake')).toBe(false)
+    expect(isPureTestCommand('ctest --script=pwn.cmake')).toBe(false)
+    expect(isPureTestCommand('ctest --build-and-test . ./out')).toBe(false)
+    expect(isPureTestCommand('ctest --output-junit out.xml')).toBe(false)
+    expect(isPureTestCommand('ctest --test-dir ../outside')).toBe(false)
+  })
+
+  it('blocks env expansion, dangerous runner override flags, path traversal, file:// ADS, and \\\\??\\ NT prefixes', () => {
+    const blockedCommands = [
+      'vitest run $HOME/a.spec.ts',
+      'vitest run $env:TEMP/a.spec.ts',
+      'vitest run %TEMP%\\a.spec.ts',
+      'vitest run --root /tmp/evil',
+      'vitest run --environment ./evil.js',
+      'vitest run --coverage.provider custom',
+      'vitest run --coverage.customProviderModule ./evil.js',
+      'vitest run --output-file /tmp/out.json',
+      'vitest run --workspace ../evil.ts',
+      'vitest run ../outside/a.spec.ts',
+      'vitest run /abs/path/a.spec.ts',
+      'jest --rootDir /tmp/evil',
+      'jest --testEnvironment ./evil.js',
+      'jest --testSequencer ./evil.js',
+      'jest --dependencyExtractor ./evil.js',
+      'pytest --rootdir /tmp/evil',
+      'pytest --confcutdir /tmp/evil',
+      'pytest --basetemp /tmp/evil',
+      'pytest --junitxml /tmp/out.xml',
+      'go test -vettool=/tmp/evil ./...',
+      'go test -modfile=evil.mod ./...',
+      'cargo test --manifest-path ../evil/Cargo.toml',
+      'cargo test --target-dir /tmp/out',
+      'npm test --script-shell /bin/sh',
+      'npm test --node-options=--require=/tmp/evil.js',
+      'npm test --prefix ../evil',
+      'pnpm test --dir ../evil',
+      'npm test --userconfig /tmp/.npmrc',
+      'yarn test --cwd ../evil',
+      'mvn test -f ../evil/pom.xml',
+      'mvn test -s ../evil/settings.xml',
+      'gradle test -I evil.gradle',
+      './gradlew test --init-script evil.gradle',
+      'dotnet test -s evil.runsettings',
+      'dotnet test --settings evil.runsettings',
+    ]
+    for (const cmd of blockedCommands) {
+      expect(isPureTestCommand(cmd), cmd).toBe(false)
+    }
+
+    expect(practice.inspectWindowsPathPrefix('\\\\??\\C:\\secret\\a.ts').isUnsafeDevice).toBe(true)
+    expect(practice.inspectWindowsPathPrefix('\\??\\C:\\secret\\a.ts').isUnsafeDevice).toBe(true)
+    expect(practice.inspectWindowsPathPrefix('file:///C:/secret/a.ts::$DATA').hasNtfsAds).toBe(true)
+    expect(practice.inspectWindowsPathPrefix('file:///C:/secret/a.ts%3a%3a$DATA').hasNtfsAds).toBe(true)
+    expect(practice.inspectWindowsPathPrefix('file://remote/share/a.ts').isUnc).toBe(true)
+  })
+
+  it('closes AB-5 runner flag bypasses, allows valid pytest node IDs, and blocks reserved device names with trailing whitespace (G-1)', () => {
+    const ab5Blocked = [
+      // vitest
+      'vitest run --execArgv=--require=evil.js',
+      'vitest run --execArgv evil.js',
+      'vitest run --exec-argv=--require=evil.js',
+      'vitest run --exec-argv evil.js',
+      // pytest
+      'pytest --log-file=/tmp/out.log tests/test_a.py',
+      'pytest --log-file /tmp/out.log tests/test_a.py',
+      'pytest --junit-xml=/tmp/out.xml tests/test_a.py',
+      'pytest --junit-xml /tmp/out.xml tests/test_a.py',
+      'pytest --result-log=/tmp/out.log tests/test_a.py',
+      'pytest --result-log /tmp/out.log tests/test_a.py',
+      'pytest --plugin evil tests/test_a.py',
+      'pytest --plugin=evil tests/test_a.py',
+      'pytest --cov-report=html tests/test_a.py',
+      'pytest --cov-report html tests/test_a.py',
+      'pytest -o addopts=x tests/test_a.py',
+      'pytest -c evil.ini tests/test_a.py',
+      'pytest -p evil tests/test_a.py',
+      // jest
+      'jest --coverageDirectory=/tmp/cov',
+      'jest --coverageDirectory /tmp/cov',
+      'jest --outputFile /tmp/out.json',
+      'jest --reporters=evil',
+      'jest --setupFiles=evil.js',
+      'jest --setupFilesAfterEnv=evil.js',
+      'jest --globalSetup=evil.js',
+      'jest --globalTeardown=evil.js',
+      'jest --config=evil.js',
+      'jest --resolver=evil.js',
+      'jest --runner=evil.js',
+      'jest --testRunner=evil.js',
+      'jest --transform=evil.js',
+      // gradle / gradlew
+      'gradle test -b evil.gradle',
+      'gradle test -b=evil.gradle',
+      'gradle test -bevil.gradle',
+      './gradlew test --build-file evil.gradle',
+      'gradle test -c evil.settings',
+      'gradle test --settings-file evil.settings',
+      './gradlew test -I evil.gradle',
+      'gradle test --project-dir ../other',
+      // mvn
+      'mvn test -DargLine=-javaagent:evil.jar',
+      'mvn test -DargLine evil',
+      'mvn test -f evil.xml',
+      'mvn test --file evil.xml',
+      'mvn test -s evil.xml',
+      'mvn test --settings evil.xml',
+      'mvn test -gs evil.xml',
+      'mvn test --global-settings evil.xml',
+      // dotnet
+      'dotnet test -l:trx',
+      'dotnet test -l trx',
+      'dotnet test --logger:trx',
+      'dotnet test --logger trx',
+      'dotnet test --diag out.txt',
+      'dotnet test -d:out.txt',
+      'dotnet test -d out.txt',
+      'dotnet test -r:./out',
+      'dotnet test -r ./out',
+      'dotnet test --results-directory ./out',
+      'dotnet test --collect XPlat',
+      'dotnet test --collect=XPlat',
+      'dotnet test -p:PreBuildEvent=evil',
+      'dotnet test /p:PreBuildEvent=evil',
+      // ADS and non-pytest :: remain strictly blocked
+      'file.txt:stream',
+      'pytest file.txt:stream',
+      'pytest tests/test_a.py:ads',
+      'pytest tests/test_a.py::foo:ads',
+      'pytest tests/test_a.py::$DATA',
+      'pytest tests/test_a.py:::TestFoo',
+      'pytest ::TestFoo',
+      'pytest ../outside/test_a.py::test_bar',
+      'vitest run tests/a.spec.ts::foo',
+    ]
+    for (const cmd of ab5Blocked) {
+      expect(isPureTestCommand(cmd), cmd).toBe(false)
+    }
+
+    expect(isPureTestCommand('pytest tests/test_a.py::TestFoo::test_bar')).toBe(true)
+    expect(isPureTestCommand('pytest -q tests/test_a.py::test_case[param-1]')).toBe(true)
+    expect(isPureTestCommand('python -m pytest tests/test_a.py::TestFoo::test_bar')).toBe(true)
+    expect(isPureTestCommand('uv run pytest tests/test_a.py::TestFoo::test_bar')).toBe(true)
+
+    for (const reserved of ['CON\t.txt', 'NUL .txt', 'COM1\t', 'LPT2\u00a0.md', 'PRN\v.log']) {
+      expect(resolveWorkspaceFileStatus(process.cwd(), undefined, reserved), reserved).toBeUndefined()
+    }
   })
 })

@@ -192,6 +192,15 @@ export interface CompanionRecentPetMoment {
 export type CompanionLearningReactionKind = 'explored' | 'aha' | 'confused'
 /** 搭子在讲解与问题拆解时优先采用的用户教学风格偏好。 */
 export type CompanionTeachingStyle = 'balanced' | 'analogy-first' | 'hands-on-lab' | 'concise-direct'
+/** 语音通话挂断沉淀的口头约定输入。 */
+export interface CompanionVoiceCommitmentInput {
+  readonly sessionId: string
+  readonly text: string
+  readonly callId?: string
+  readonly at?: number
+  readonly source?: string
+}
+
 /** 搭子主页展示的近期共学亮点印记（持久化保存于 persona.json，独立于基础人设与事实记忆库）。 */
 export interface CompanionLearningHighlight {
   readonly topic: string

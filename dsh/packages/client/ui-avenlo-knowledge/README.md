@@ -29,7 +29,7 @@ The Session header uses the generated `remote.avenloKnowledge` contribution. It 
 <a id="workspace-settings"></a>
 ## Workspace settings
 
-Select a library to search directly below the index status. Uploads remain visible. Expand the file list to update or remove a file, or open the engine settings to configure embeddings, OCR, reranking or RAGFlow.
+Choose a library to upload files or link a folder. Manage libraries contains create, rename and delete actions. Expand workspace access to choose libraries and the default upload destination. Expand Test index search to try a query, or File details to update or remove a file. In Retrieval & parsing, selecting Local model reveals its fields. Reranking and scanned PDF recognition expand separately.
 
 In Settings → Knowledge Base (`KnowledgeSettingsPage`), the default RAGLite backend organizes controls into dedicated modules:
 

@@ -89,7 +89,13 @@ function Surface3DCanvas({
         aria-label={spec.expr}
         onPointerDown={(ev) => {
           ev.stopPropagation()
-          try { ev.currentTarget.setPointerCapture(ev.pointerId) } catch { /* jsdom */ }
+          try {
+            ev.currentTarget.setPointerCapture(ev.pointerId)
+          } catch (error: unknown) {
+            if (!(error instanceof TypeError || (typeof DOMException !== 'undefined' && error instanceof DOMException))) {
+              console.debug('[avenlo-graph] pointer capture failed:', error instanceof Error ? error.name : typeof error)
+            }
+          }
           dragRef.current = { x: ev.clientX, y: ev.clientY, yaw: yawDeg, pitch: pitchDeg }
         }}
         onPointerMove={(ev) => {

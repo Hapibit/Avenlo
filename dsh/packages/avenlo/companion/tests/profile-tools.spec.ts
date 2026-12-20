@@ -10,6 +10,7 @@ import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import * as companion from '../src/index.ts'
@@ -53,6 +54,19 @@ class Adapter extends LlmAdapter {
 }
 
 const cleanup: (() => Promise<void>)[] = []
+function ownerUi(ctx: Context) {
+  const signal = new AbortController().signal
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'current', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'profile-tools-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal, dispose: async () => {} },
+    signal,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  return ctx.extend({ invocation }).avenloCompanionUi
+}
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
   vi.unstubAllEnvs()
@@ -143,7 +157,7 @@ it('keeps growth enablement in the human Remote and requires an exact user sourc
   h.adapter.nextArguments = { action: 'add', text: '更耐心地解释', source_seq: 999999 }
   await h.send()
   expect((await h.reopen()).growth).toEqual(before.growth)
-  const ui = h.ctx.get('avenloCompanionUi')!
+  const ui = ownerUi(h.ctx)
   await ui.setGrowthEnabled(h.first, false, new AbortController().signal)
   expect((await h.reopen()).growthEnabled).toBe(false)
   await ui.setGrowthEnabled(h.first, true, new AbortController().signal)
@@ -158,7 +172,7 @@ it('denies child mood and posture writes while leaving global mood and root post
   const child = await h.ctx.agents.create({ sessionId: SessionId('readonly-child'), parentAgent: h.first, agentOptions: { provider: 'mock', model: 'mock' } })
   expect((await invoke('avenlo_companion_mood', { label: '坏值', reason: '不允许' }, child.agent)).isError).toBe(true)
   expect((await invoke('avenlo_companion_posture', { label: '坏值' }, child.agent)).isError).toBe(true)
-  const current = h.ctx.get('avenloCompanionUi')!.current(h.first, new AbortController().signal).current
+  const current = ownerUi(h.ctx).current(h.first, new AbortController().signal).current
   expect(current.mood.label).toBe('轻松'); expect(current.posture?.label).toBe('严肃')
   await child.dispose()
 })

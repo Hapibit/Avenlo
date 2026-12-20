@@ -1,8 +1,10 @@
 /** Plain authenticated owner callbacks; generated Remote imports stay at the browser entry. */
 import type {
+  FileOrganizePreviewPlan,
   PetAsset,
   PetCustomAppearance,
   PetImportFile,
+  PetOrganizeBatchResult,
   PetOrganizedEntry,
   PetOrganizePreviewItem,
   PetOrganizeUserRules,
@@ -112,6 +114,28 @@ export interface PetPageInjected extends PetPageActions {
     },
     signal: AbortSignal,
   ): Promise<readonly PetOrganizePreviewItem[]>
+  /** Structured R1 exact-undo dry-run preview plan without mutating disk. */
+  previewOrganizePlan?(
+    this: void,
+    request: {
+      readonly petId?: string | undefined
+      readonly paths: readonly string[]
+      readonly warehouseDir?: string | undefined
+      readonly rules?: PetOrganizeUserRules | undefined
+    },
+    signal: AbortSignal,
+  ): Promise<FileOrganizePreviewPlan>
+  /** Organize files into semantic warehouse folders tracked in the reversible SQLite ledger. */
+  organizeFiles?(
+    this: void,
+    request: {
+      readonly petId?: string | undefined
+      readonly paths: readonly string[]
+      readonly warehouseDir?: string | undefined
+      readonly rules?: PetOrganizeUserRules | undefined
+    },
+    signal: AbortSignal,
+  ): Promise<PetOrganizeBatchResult>
   /** Read-only query of organized file ledger entries newest-first with optional filters. */
   listOrganizedEntries?(
     this: void,

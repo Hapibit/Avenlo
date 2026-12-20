@@ -12,6 +12,14 @@ import { parseBodyActionOutcome } from './body-action-outcome.ts'
 import { BodyActionFeedback, type BodyActionFeedbackState } from './BodyActionFeedback.tsx'
 import {
   COMPANION_TEACHING_STYLE_CHANGED_EVENT,
+  CompanionSegmentedFieldset,
+  TEACHING_STYLE_DESC_KEYS,
+  TEACHING_STYLE_OPTIONS,
+  VIBE_DESC_KEYS,
+  VIBE_OPTIONS,
+  dispatchTeachingStyleChanged,
+  resolveSessionPrefillResult,
+  useTeachingStyleSync,
   type CompanionProactiveBudget,
   type CompanionVibePreset,
 } from './CompanionCapsule.tsx'
@@ -44,41 +52,6 @@ export { COMPANION_TEACHING_STYLE_CHANGED_EVENT }
 function extractAnchorFileName(rawPath: string): string {
   const parts = rawPath.trim().split(/[/\\]+/u).filter(part => part.length > 0)
   return parts.at(-1) ?? rawPath.trim()
-}
-
-function isCompanionTeachingStyle(value: unknown): value is CompanionTeachingStyle {
-  return value === 'balanced'
-    || value === 'analogy-first'
-    || value === 'hands-on-lab'
-    || value === 'concise-direct'
-}
-
-const VIBE_ITEMS: readonly { readonly preset: CompanionVibePreset; readonly key: MemoryKey }[] = [
-  { preset: 'focus-silent', key: 'capsuleVibeFocusSilent' },
-  { preset: 'quiet-companion', key: 'capsuleVibeQuietCompanion' },
-  { preset: 'normal-buddy', key: 'capsuleVibeNormalBuddy' },
-  { preset: 'chatty-clingy', key: 'capsuleVibeChattyClingy' },
-]
-
-const VIBE_DESC_KEYS: Readonly<Record<CompanionVibePreset, MemoryKey>> = {
-  'focus-silent': 'capsuleVibeDescFocusSilent',
-  'quiet-companion': 'capsuleVibeDescQuietCompanion',
-  'normal-buddy': 'capsuleVibeDescNormalBuddy',
-  'chatty-clingy': 'capsuleVibeDescChattyClingy',
-}
-
-const TEACHING_STYLE_ITEMS: readonly { readonly style: CompanionTeachingStyle; readonly key: MemoryKey }[] = [
-  { style: 'balanced', key: 'heroTeachingStyleBalanced' },
-  { style: 'analogy-first', key: 'heroTeachingStyleAnalogy' },
-  { style: 'hands-on-lab', key: 'heroTeachingStyleHandsOn' },
-  { style: 'concise-direct', key: 'heroTeachingStyleConcise' },
-]
-
-const TEACHING_STYLE_DESC_KEYS: Readonly<Record<CompanionTeachingStyle, MemoryKey>> = {
-  balanced: 'heroTeachingStyleDescBalanced',
-  'analogy-first': 'heroTeachingStyleDescAnalogy',
-  'hands-on-lab': 'heroTeachingStyleDescHandsOn',
-  'concise-direct': 'heroTeachingStyleDescConcise',
 }
 
 const LEARNING_KIND_KEYS: Readonly<Record<CompanionLearningHighlight['kind'], MemoryKey>> = {
@@ -310,8 +283,6 @@ export function CompanionLifeHero({
   const mutationSeqRef = useRef(0)
   const budgetHydratedRef = useRef(false)
   const lastHotkeyRef = useRef(DEFAULT_VOICE_HOTKEY)
-  const vibeRefs = useRef<(HTMLButtonElement | null)[]>([])
-  const teachingRefs = useRef<(HTMLButtonElement | null)[]>([])
 
   useEffect(() => {
     mountedRef.current = true
@@ -353,25 +324,10 @@ export function CompanionLifeHero({
     if (externalCueStatus !== undefined) setCueState(externalCueStatus)
   }, [externalCueStatus])
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const onStyleChanged = (event: Event): void => {
-      const detail = (event as CustomEvent<unknown>).detail
-      const next = detail !== null && typeof detail === 'object' && 'style' in detail
-        ? Reflect.get(detail, 'style')
-        : undefined
-      if (!isCompanionTeachingStyle(next)) return
-      setTeachingStyle(next)
-      setSnapshot(prev => (prev === null ? null : {
-        ...prev,
-        teachingStyle: next,
-      }))
-    }
-    window.addEventListener(COMPANION_TEACHING_STYLE_CHANGED_EVENT, onStyleChanged)
-    return () => {
-      window.removeEventListener(COMPANION_TEACHING_STYLE_CHANGED_EVENT, onStyleChanged)
-    }
-  }, [])
+  useTeachingStyleSync((next) => {
+    setTeachingStyle(next)
+    setSnapshot(prev => (prev === null ? null : { ...prev, teachingStyle: next }))
+  })
 
   useEffect(() => {
     if (subscribeChanges === undefined) return
@@ -397,90 +353,51 @@ export function CompanionLifeHero({
     const fetchController = new AbortController()
     const sig = fetchController.signal
     const seqAtStart = mutationSeqRef.current
+    const readHero = actions?.getLifeHeroSnapshot
+    const readBudget = actions?.getProactiveBudget
+    const readCue = actions?.getCueStatus
+    const readDigest = actions?.getPetDigest
+    const readBriefing = actions?.getDailyBriefing
 
-    if (actions?.getLifeHeroSnapshot !== undefined) {
-      const readHero = actions.getLifeHeroSnapshot
-      void readHero(sig, activeSessionId)
-        .then((nextHero) => {
-          if (sig.aborted || !mountedRef.current || mutationSeqRef.current !== seqAtStart) return
-          setSnapshot(nextHero)
-          setAutoScheduleOn(nextHero.autoScheduleEnabled)
-          if (nextHero.teachingStyle !== undefined) {
-            setTeachingStyle(nextHero.teachingStyle)
-          }
-          if (!budgetHydratedRef.current && actions.getProactiveBudget === undefined) {
-            setBudget(prev => ({
-              ...prev,
-              vibePreset: nextHero.vibePreset,
-            }))
-          }
-        })
-        .catch((err: unknown) => {
-          // Optional hero snapshot degrades gracefully to persona/current props in partial or mock setups.
-          void err
-        })
-    }
-
-    if (actions?.getProactiveBudget !== undefined) {
-      const readBudget = actions.getProactiveBudget
-      void readBudget(sig, activeSessionId)
-        .then((patch) => {
-          if (sig.aborted || !mountedRef.current || mutationSeqRef.current !== seqAtStart) return
-          budgetHydratedRef.current = true
-          if (typeof patch.voiceHotkey === 'string' && patch.voiceHotkey.trim().length > 0) {
-            lastHotkeyRef.current = patch.voiceHotkey.trim()
-          }
-          const externalSilent = Boolean(current?.silent ?? persona?.silent)
-          setBudget(prev => ({
-            ...prev,
-            ...patch,
-            ...(externalSilent && patch.vibePreset === undefined ? { vibePreset: 'focus-silent' as const } : {}),
-          }))
-        })
-        .catch((err: unknown) => {
-          // Optional proactive budget degrades cleanly when pet services are offline.
-          void err
-        })
-    }
-
-    if (actions?.getCueStatus !== undefined) {
-      const readCue = actions.getCueStatus
-      void readCue(activeSessionId, sig)
-        .then((status) => {
-          if (!sig.aborted && mountedRef.current) setCueState(status)
-        })
-        .catch((err: unknown) => {
-          // Optional cue counter is skipped when unsupported by mock hosts.
-          void err
-        })
-    }
-
-    if (actions?.getPetDigest !== undefined) {
-      const readDigest = actions.getPetDigest
-      void readDigest(sig, activeSessionId)
-        .then((items) => {
-          if (!sig.aborted && mountedRef.current) setRemoteDigest(items)
-        })
-        .catch((err: unknown) => {
-          // Falls back to local non-sensitive memory overview items on error.
-          void err
-        })
-    }
-
-    if (actions?.getDailyBriefing !== undefined) {
-      const readBriefing = actions.getDailyBriefing
-      void readBriefing(sig, activeSessionId)
-        .then((items) => {
-          if (!sig.aborted && mountedRef.current) {
-            setRemoteBriefing(items)
-            setCompletedBriefingIds(prev => prev.filter(id => items.some(entry => entry.id === id)))
-          }
-        })
-        .catch((err: unknown) => {
-          // Optional daily briefing degrades gracefully when pet/companion remotes are absent.
-          void err
-        })
-    }
+    void Promise.allSettled([
+      readHero ? readHero(sig, activeSessionId) : Promise.resolve(undefined),
+      readBudget ? readBudget(sig, activeSessionId) : Promise.resolve(undefined),
+      readCue ? readCue(activeSessionId, sig) : Promise.resolve(undefined),
+      readDigest ? readDigest(sig, activeSessionId) : Promise.resolve(undefined),
+      readBriefing ? readBriefing(sig, activeSessionId) : Promise.resolve(undefined),
+    ]).then(([heroRes, budgetRes, cueRes, digestRes, briefingRes]) => {
+      if (sig.aborted || !mountedRef.current) return
+      const mutationClean = mutationSeqRef.current === seqAtStart
+      if (mutationClean && heroRes.status === 'fulfilled' && heroRes.value !== undefined) {
+        const nextHero = heroRes.value
+        setSnapshot(nextHero)
+        setAutoScheduleOn(nextHero.autoScheduleEnabled)
+        if (nextHero.teachingStyle !== undefined) setTeachingStyle(nextHero.teachingStyle)
+        if (!budgetHydratedRef.current && readBudget === undefined) {
+          setBudget(prev => ({ ...prev, vibePreset: nextHero.vibePreset }))
+        }
+      }
+      if (mutationClean && budgetRes.status === 'fulfilled' && budgetRes.value !== undefined) {
+        const patch = budgetRes.value
+        budgetHydratedRef.current = true
+        if (typeof patch.voiceHotkey === 'string' && patch.voiceHotkey.trim().length > 0) {
+          lastHotkeyRef.current = patch.voiceHotkey.trim()
+        }
+        const externalSilent = Boolean(current?.silent ?? persona?.silent)
+        setBudget(prev => ({
+          ...prev,
+          ...patch,
+          ...(externalSilent && patch.vibePreset === undefined ? { vibePreset: 'focus-silent' as const } : {}),
+        }))
+      }
+      if (cueRes.status === 'fulfilled' && cueRes.value !== undefined) setCueState(cueRes.value)
+      if (digestRes.status === 'fulfilled' && digestRes.value !== undefined) setRemoteDigest(digestRes.value)
+      if (briefingRes.status === 'fulfilled' && briefingRes.value !== undefined) {
+        const items = briefingRes.value
+        setRemoteBriefing(items)
+        setCompletedBriefingIds(prev => prev.filter(id => items.some(entry => entry.id === id)))
+      }
+    })
 
     return () => {
       fetchController.abort()
@@ -500,6 +417,7 @@ export function CompanionLifeHero({
     const isOpAborted = (): boolean => opController.signal.aborted
     try {
       await work(opController.signal)
+      mutationSeqRef.current += 1
     } catch (err) {
       if (isMounted() && !isOpAborted()) {
         setErrorNotice(formatFriendlyMemoryError(err, t('digestActionFailed')))
@@ -524,6 +442,7 @@ export function CompanionLifeHero({
         await actions.setSilent(preset === 'focus-silent', signal)
       }
       if (!mountedRef.current || signal.aborted) return
+      mutationSeqRef.current += 1
       budgetHydratedRef.current = true
       setBudget(prev => ({
         ...prev,
@@ -545,16 +464,29 @@ export function CompanionLifeHero({
         await actions.setTeachingStyle(nextStyle, signal)
       }
       if (!mountedRef.current || signal.aborted) return
+      mutationSeqRef.current += 1
       setTeachingStyle(nextStyle)
       setSnapshot(prev => (prev === null ? null : {
         ...prev,
         teachingStyle: nextStyle,
       }))
-      if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-        window.dispatchEvent(new CustomEvent(COMPANION_TEACHING_STYLE_CHANGED_EVENT, {
-          detail: { style: nextStyle },
-        }))
-      }
+      dispatchTeachingStyleChanged(nextStyle)
+      onDataMutated?.()
+    })
+  }
+
+  const updateProactiveBudgetField = (
+    patch: Parameters<NonNullable<CompanionHumanActions['setProactiveBudget']>>[0],
+    applyLocal: (nextPatch: Partial<CompanionProactiveBudget> | void) => Partial<CompanionProactiveBudget>,
+  ): void => {
+    void runHeroOp(async (signal) => {
+      const nextPatch = actions?.setProactiveBudget !== undefined
+        ? await actions.setProactiveBudget(patch, signal)
+        : undefined
+      if (!mountedRef.current || signal.aborted) return
+      mutationSeqRef.current += 1
+      budgetHydratedRef.current = true
+      setBudget(prev => ({ ...prev, ...(nextPatch ?? {}), ...applyLocal(nextPatch) }))
       onDataMutated?.()
     })
   }
@@ -562,37 +494,19 @@ export function CompanionLifeHero({
   const toggleProactive = (): void => {
     if (effectiveSilent) return
     const nextEnabled = !budget.enabled
-    void runHeroOp(async (signal) => {
-      const nextPatch = actions?.setProactiveBudget !== undefined
-        ? await actions.setProactiveBudget({ enabled: nextEnabled, vibePreset: budget.vibePreset }, signal)
-        : undefined
-      if (!mountedRef.current || signal.aborted) return
-      budgetHydratedRef.current = true
-      setBudget(prev => ({
-        ...prev,
-        ...(nextPatch ?? {}),
-        enabled: nextPatch?.enabled ?? nextEnabled,
-      }))
-      onDataMutated?.()
-    })
+    updateProactiveBudgetField(
+      { enabled: nextEnabled, vibePreset: budget.vibePreset },
+      nextPatch => ({ enabled: nextPatch?.enabled ?? nextEnabled }),
+    )
   }
 
   const toggleVoiceEnabled = (): void => {
     if (effectiveSilent) return
     const nextVoice = !(budget.voiceEnabled ?? true)
-    void runHeroOp(async (signal) => {
-      const nextPatch = actions?.setProactiveBudget !== undefined
-        ? await actions.setProactiveBudget({ voiceEnabled: nextVoice }, signal)
-        : undefined
-      if (!mountedRef.current || signal.aborted) return
-      budgetHydratedRef.current = true
-      setBudget(prev => ({
-        ...prev,
-        ...(nextPatch ?? {}),
-        voiceEnabled: nextPatch?.voiceEnabled ?? nextVoice,
-      }))
-      onDataMutated?.()
-    })
+    updateProactiveBudgetField(
+      { voiceEnabled: nextVoice },
+      nextPatch => ({ voiceEnabled: nextPatch?.voiceEnabled ?? nextVoice }),
+    )
   }
 
   const resolvedHotkey = budget.voiceHotkey === undefined ? DEFAULT_VOICE_HOTKEY : budget.voiceHotkey
@@ -601,19 +515,10 @@ export function CompanionLifeHero({
 
   const toggleVoiceHotkey = (): void => {
     const nextHotkey = hotkeyEnabled ? '' : lastHotkeyRef.current
-    void runHeroOp(async (signal) => {
-      const nextPatch = actions?.setProactiveBudget !== undefined
-        ? await actions.setProactiveBudget({ voiceHotkey: nextHotkey }, signal)
-        : undefined
-      if (!mountedRef.current || signal.aborted) return
-      budgetHydratedRef.current = true
-      setBudget(prev => ({
-        ...prev,
-        ...(nextPatch ?? {}),
-        voiceHotkey: nextPatch?.voiceHotkey ?? nextHotkey,
-      }))
-      onDataMutated?.()
-    })
+    updateProactiveBudgetField(
+      { voiceHotkey: nextHotkey },
+      nextPatch => ({ voiceHotkey: nextPatch?.voiceHotkey ?? nextHotkey }),
+    )
   }
 
   const toggleAutoDream = (): void => {
@@ -647,8 +552,10 @@ export function CompanionLifeHero({
             const refreshedCue = await actions.getCueStatus(activeSessionId, signal)
             if (!isActive()) return
             setCueState(refreshedCue)
-          } catch {
-            // 跳过整理时保留当前真实线索计数，不被刷新失败清零。
+          } catch (error: unknown) {
+            if (!signal.aborted) {
+              console.debug('[avenlo-memory] cue refresh after skip failed:', error instanceof Error ? error.message : String(error))
+            }
           }
         }
         const reasonText = formatConsolidationSkippedReason(t, result.skippedReason ?? '')
@@ -906,21 +813,17 @@ export function CompanionLifeHero({
   const triggerLearningResume = (item: CompanionLearningHighlight): void => {
     const targetSessionId = resolveLearningTargetSession(item)
     if (targetSessionId === undefined || actions?.prefillSessionDraft === undefined) return
-    const draft = buildLearningResumeDraft(item)
-    const result = actions.prefillSessionDraft(targetSessionId, draft)
     const applyNotice = (applied: boolean): void => {
       if (!mountedRef.current) return
       setLearningResumeNotice(applied
         ? t('heroLearningResumedHint', { topic: item.topic })
         : t('heroLearningResumeUnavailable'))
     }
-    if (typeof result === 'boolean') {
-      applyNotice(result)
-      return
-    }
-    void Promise.resolve(result)
-      .then(applyNotice)
-      .catch(() => { applyNotice(false) })
+    resolveSessionPrefillResult(
+      actions.prefillSessionDraft(targetSessionId, buildLearningResumeDraft(item)),
+      applyNotice,
+      () => { applyNotice(false) },
+    )
   }
 
   return (
@@ -1304,34 +1207,16 @@ export function CompanionLifeHero({
                 <span className={css.settingName}>{t('heroVibeLabel')}</span>
                 <small className={css.vibeHint} data-avenlo-vibe-desc="">{t(VIBE_DESC_KEYS[displayVibePreset])}</small>
               </div>
-              <fieldset
-                className={css.vibeGroup}
-                aria-label={t('capsuleVibeGroup')}
-              >
-                {VIBE_ITEMS.map((option, index) => {
-                  const selected = displayVibePreset === option.preset
-                  return (
-                    <button
-                      key={option.preset}
-                      ref={(node) => { vibeRefs.current[index] = node }}
-                      type="button"
-                      className={css.vibeOption}
-                      aria-pressed={selected}
-                      disabled={busy}
-                      onClick={() => { selectVibe(option.preset) }}
-                      onKeyDown={(event) => {
-                        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                        event.preventDefault()
-                        const step = event.key === 'ArrowRight' ? 1 : -1
-                        const nextIdx = (index + step + VIBE_ITEMS.length) % VIBE_ITEMS.length
-                        vibeRefs.current[nextIdx]?.focus()
-                      }}
-                    >
-                      {t(option.key)}
-                    </button>
-                  )
-                })}
-              </fieldset>
+              <CompanionSegmentedFieldset
+                t={t}
+                ariaLabel={t('capsuleVibeGroup')}
+                value={displayVibePreset}
+                options={VIBE_OPTIONS}
+                disabled={busy}
+                fieldsetClassName={css.vibeGroup}
+                optionClassName={css.vibeOption}
+                onSelect={selectVibe}
+              />
             </div>
 
             <div className={css.settingRow}>
@@ -1339,66 +1224,36 @@ export function CompanionLifeHero({
                 <span className={css.settingName}>{t('heroTeachingStyleLabel')}</span>
                 <small className={css.vibeHint} data-avenlo-teaching-desc="">{t(TEACHING_STYLE_DESC_KEYS[teachingStyle])}</small>
               </div>
-              <fieldset
-                className={css.vibeGroup}
-                aria-label={t('heroTeachingStyleGroup')}
-                data-avenlo-teaching-style-group=""
-              >
-                {TEACHING_STYLE_ITEMS.map((option, index) => {
-                  const selected = teachingStyle === option.style
-                  return (
-                    <button
-                      key={option.style}
-                      ref={(node) => { teachingRefs.current[index] = node }}
-                      type="button"
-                      className={css.vibeOption}
-                      aria-pressed={selected}
-                      disabled={busy}
-                      onClick={() => { selectTeachingStyle(option.style) }}
-                      onKeyDown={(event) => {
-                        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                        event.preventDefault()
-                        const step = event.key === 'ArrowRight' ? 1 : -1
-                        const nextIdx = (index + step + TEACHING_STYLE_ITEMS.length) % TEACHING_STYLE_ITEMS.length
-                        teachingRefs.current[nextIdx]?.focus()
-                      }}
-                    >
-                      {t(option.key)}
-                    </button>
-                  )
-                })}
-              </fieldset>
-            </div>
-
-            <div className={css.settingRowToggle}>
-              <div className={css.settingCopy}>
-                <span className={css.settingName}>
-                  {t('capsuleProactiveToggle')}
-                </span>
-                <small className={css.settingSub}>{t('capsuleProactiveHint')}</small>
-              </div>
-              <Switch
-                label={t('capsuleProactiveToggle')}
-                checked={proactiveChecked}
-                disabled={busy || effectiveSilent}
-                onChange={toggleProactive}
+              <CompanionSegmentedFieldset
+                t={t}
+                ariaLabel={t('heroTeachingStyleGroup')}
+                value={teachingStyle}
+                options={TEACHING_STYLE_OPTIONS}
+                disabled={busy}
+                fieldsetClassName={css.vibeGroup}
+                optionClassName={css.vibeOption}
+                dataAttr={{ 'data-avenlo-teaching-style-group': '' }}
+                onSelect={selectTeachingStyle}
               />
             </div>
 
-            <div className={css.settingRowToggle}>
-              <div className={css.settingCopy}>
-                <span className={css.settingName}>
-                  {t('capsuleVoiceToggle')}
-                </span>
-                <small className={css.settingSub}>{t('capsuleVoiceHint')}</small>
+            {([
+              { labelKey: 'capsuleProactiveToggle', hintKey: 'capsuleProactiveHint', checked: proactiveChecked, onChange: toggleProactive },
+              { labelKey: 'capsuleVoiceToggle', hintKey: 'capsuleVoiceHint', checked: voiceChecked, onChange: toggleVoiceEnabled },
+            ] as const).map(item => (
+              <div key={item.labelKey} className={css.settingRowToggle}>
+                <div className={css.settingCopy}>
+                  <span className={css.settingName}>{t(item.labelKey)}</span>
+                  <small className={css.settingSub}>{t(item.hintKey)}</small>
+                </div>
+                <Switch
+                  label={t(item.labelKey)}
+                  checked={item.checked}
+                  disabled={busy || effectiveSilent}
+                  onChange={item.onChange}
+                />
               </div>
-              <Switch
-                label={t('capsuleVoiceToggle')}
-                checked={voiceChecked}
-                disabled={busy || effectiveSilent}
-                onChange={toggleVoiceEnabled}
-              />
-            </div>
+            ))}
 
             <div className={css.settingRowToggle}>
               <div className={css.settingCopy}>

@@ -12,7 +12,7 @@ import {
 } from './store.ts'
 
 const FILE_ID_PATTERN = /^sha256:([a-f0-9]{64})$/
-const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 
 function isWindowsDeviceName(name: string): boolean {
   const dot = name.indexOf('.')
@@ -49,9 +49,10 @@ export function fileLeafName(value: string | undefined): string {
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/[<>:"|?*]/g, '_')
     .trim()
-    .replace(/[. ]+$/u, '')
-  if (isWindowsDeviceName(clean)) clean = `_${clean}`
   clean = utf8Prefix(clean, 255).replace(/[. ]+$/u, '')
+  if (isWindowsDeviceName(clean)) {
+    clean = utf8Prefix(`_${clean}`, 255).replace(/[. ]+$/u, '')
+  }
   return clean === '' || clean === '.' || clean === '..' ? 'file' : clean
 }
 

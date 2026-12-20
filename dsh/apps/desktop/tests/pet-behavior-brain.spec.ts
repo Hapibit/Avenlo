@@ -21,7 +21,7 @@ describe('pet-behavior-brain 4-layer Live2D-ready procedural behavioral engine',
       scaleY: 1,
     })
     expect(thinking.posture).toBe('thinking')
-    expect(thinking.headAngleZ).toBeLessThan(0)
+    expect(thinking.headAngleZ).toBe(0)
     expect(thinking.headAngleX).toBeCloseTo(7.5, 3)
 
     brain.setContext({ listening: true })
@@ -170,6 +170,6 @@ describe('pet-behavior-brain 4-layer Live2D-ready procedural behavioral engine',
     expect(sulk.posture).toBe('sulking')
     expect(sulk.valence).toBeLessThan(-0.3)
     expect(sulk.arousal).toBeGreaterThan(0.7)
-    expect(sulk.headAngleZ).toBeLessThan(0)
+    expect(sulk.headAngleZ).toBe(0)
   })
 })

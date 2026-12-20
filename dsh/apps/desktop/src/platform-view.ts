@@ -145,8 +145,8 @@ export class DesktopPlatformView {
     view.webContents.setWindowOpenHandler(({ url }) => {
       const destination = new URL(url)
       if (destination.protocol === 'https:' && !destination.username && !destination.password) {
-        void shell.openExternal(url).catch(() => {
-          // An OS browser-launch failure leaves the embedded page available for retry.
+        void shell.openExternal(url).catch((error: unknown) => {
+          console.debug('[avenlo-desktop] external link launch failed:', error instanceof Error ? error.message : error)
         })
       }
       return { action: 'deny' }

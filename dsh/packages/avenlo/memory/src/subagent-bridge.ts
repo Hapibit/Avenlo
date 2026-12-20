@@ -11,6 +11,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { refuseDeniedWrite } from './authority.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
+import { pickDefined } from './internal-helpers.ts'
+import { normalizeMemoryProposeArgs } from './tools-arg-aliases.ts'
 import type { MemoryStore } from './store.ts'
 import { MEMORY_DOMAINS, MEMORY_KINDS, type MemoryId, type MemoryView } from './types.ts'
 import { memoryView } from './workspace.ts'
@@ -227,7 +229,7 @@ export function renderSubagentWorkspaceSnapshot(
   maxBytes = 2048,
 ): { readonly text: string; readonly projectedIds: readonly MemoryId[]; readonly baseCommitSeq: number } {
   const baseCommitSeq = store.getCommitSeq()
-  if (rootView.workspaceId === undefined || maxBytes <= 0) {
+  if (rootView.lens === 'incognito' || rootView.workspaceId === undefined || maxBytes <= 0) {
     return { text: '', projectedIds: [], baseCommitSeq }
   }
   const now = Date.now()
@@ -308,7 +310,7 @@ export function registerSubagentMemoryProposeTool(
     timeoutMs: 10_000,
     description: '子代理专用只追加记忆提案箱（严禁直改长期真源）：将本子任务发现的工作区踩坑、工程约定或排障线索投递给主会话 Lead-Gate 统一去重与冲突仲裁。',
     parameters: {
-      text: { type: 'string', required: true, description: '精炼、可验证的工程发现或踩坑描述（最多 2048 字节，禁止密钥/凭据）。' },
+      text: { type: 'string', required: true, description: '精炼、可验证的工程发现或踩坑描述（最多 4096 字节，禁止密钥/凭据）。' },
       category: { type: 'string', enum: ['user_fact', 'ai_background', 'shared_experience'], description: '默认 user_fact。' },
       domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '默认 project。' },
       kind: { type: 'string', enum: [...MEMORY_KINDS], description: '建议 pitfall / decision / convention / reference。' },
@@ -316,23 +318,30 @@ export function registerSubagentMemoryProposeTool(
       evidence_refs: { type: 'array', items: { type: 'string' }, description: '可选代码文件路径或命令证据指针（最多 8 项）。' },
     },
     output: proposeOutput,
-    execute(args, exec) {
+    execute(rawArgs, exec) {
       if (exec.agent !== agent) throw new Error('memory: 调用方不是登记时的子代理实例。')
       if (agent.ctx.tools.isReadOnly(exec)) throw new Error('memory: 只读规划模式禁止写入子代理记忆提案箱。')
       lifetime.throwIfAborted()
       exec.signal.throwIfAborted()
+      const args = normalizeMemoryProposeArgs(rawArgs)
       refuseDeniedWrite(args.text)
       refuseSecrets(args.text)
       const trimmedText = args.text.trim()
       if (trimmedText.length === 0 || Buffer.byteLength(trimmedText, 'utf8') > 4096) {
         throw new Error('memory: 子代理提案正文不能为空且不得超过 4096 字节。')
       }
+      const rootView = memoryView(agent.ctx, rootSessionId)
+      const proposalScope = rootView.workspaceId
+        ? { kind: 'workspace' as const, workspaceId: rootView.workspaceId }
+        : { kind: 'session' as const, sessionId: rootSessionId }
+      if (store.isTombstonedText(trimmedText, proposalScope)) {
+        throw new Error('memory: 子代理提案命中遗忘墓碑，禁止重建。')
+      }
       const trimmedTopic = args.topic === undefined ? undefined : args.topic.replaceAll(/[\x00-\x1f\x7f]/gu, '').trim()
       if (trimmedTopic !== undefined && trimmedTopic.length > 0 && Buffer.byteLength(trimmedTopic, 'utf8') > 128) {
         throw new Error('memory: 子代理提案 topic 不得超过 128 字节。')
       }
       const evidenceRefs = sanitizeEvidenceRefs(args.evidence_refs, 8)
-      const rootView = memoryView(agent.ctx, rootSessionId)
       const tainted = isSubagentExternallyTainted(agent, taintedSessions, agent.ctx.get('agents'), trustedRelayMsgIds)
       const proposalId = `sp_${randomUUID().slice(0, 12)}`
       const trustTier = tainted ? 'T3_UNTRUSTED' as const : 'T2_CONSOLIDATED' as const
@@ -341,7 +350,7 @@ export function registerSubagentMemoryProposeTool(
         proposalId,
         rootSessionId,
         subagentSessionId: agent.session.id,
-        ...(rootView.workspaceId === undefined ? {} : { workspaceId: rootView.workspaceId }),
+        ...pickDefined({ workspaceId: rootView.workspaceId }),
         baseCommitSeq,
         trustTier,
         tainted,
@@ -350,8 +359,10 @@ export function registerSubagentMemoryProposeTool(
           category: args.category ?? 'user_fact',
           domain: args.domain ?? 'project',
           kind: args.kind ?? 'pitfall',
-          ...(trimmedTopic !== undefined && trimmedTopic.length > 0 ? { topic: trimmedTopic } : {}),
-          ...(evidenceRefs.length > 0 ? { evidenceRefs } : {}),
+          ...pickDefined({
+            topic: trimmedTopic !== undefined && trimmedTopic.length > 0 ? trimmedTopic : undefined,
+            evidenceRefs: evidenceRefs.length > 0 ? evidenceRefs : undefined,
+          }),
         }),
         createdAt: new Date().toISOString(),
       })

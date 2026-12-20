@@ -7,6 +7,7 @@ import type * as React from 'react'
 import { isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MaterialKind } from './graph.ts'
 import { MathInlineText } from './MathInlineText.tsx'
+import { reportOptionalGraphError } from './session-store-helpers.ts'
 import css from './GraphReader.module.css'
 
 /** One stored material, as the owner passes it to the reader. */
@@ -222,8 +223,8 @@ export function GraphReader({
         copiedTimer.current = undefined
         setCopiedFor(undefined)
       }, 1500)
-    }).catch(() => {
-      // Clipboard access can be denied; leave the button label unchanged.
+    }).catch((error: unknown) => {
+      reportOptionalGraphError('readerClipboardCopy', error)
     })
   }
 

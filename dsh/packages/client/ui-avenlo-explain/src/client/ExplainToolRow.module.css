@@ -9,10 +9,7 @@
   line-height: 18px;
 }
 
-.stateText {
-  flex-shrink: 0;
-  color: var(--dsw-alias-label-tertiary);
-}
+.stateText { flex-shrink: 0; color: var(--dsw-alias-label-tertiary); }
 
 .widgetTitle {
   overflow: hidden;

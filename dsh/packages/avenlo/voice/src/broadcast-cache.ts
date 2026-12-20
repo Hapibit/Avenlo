@@ -1,9 +1,9 @@
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
-import { link, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { createHash, createHmac } from 'node:crypto'
+import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { ensureHmacCacheKey, isMissingFileError, unlinkIfPresent, writeBoundedCacheFile } from './host-utils.js'
 import { dshHomeDir } from './settings.js'
 
-const CACHE_KEY_BYTES = 32
 const MAX_PCM_BYTES = 2_400_000
 const MAX_MEMORY_ENTRIES = 24
 const MAX_MEMORY_BYTES = 8 * 1024 * 1024
@@ -23,54 +23,6 @@ export interface BroadcastCacheInput {
   readonly speechRate?: number
 }
 
-function isMissingFile(error: unknown): boolean {
-  return error instanceof Error && 'code' in error && error.code === 'ENOENT'
-}
-
-async function unlinkIfPresent(path: string): Promise<void> {
-  try {
-    await unlink(path)
-  } catch (error) {
-    if (!isMissingFile(error)) throw error
-  }
-}
-
-async function readCacheKey(file: string): Promise<Buffer> {
-  const handle = await open(file, 'r')
-  try {
-    const key = Buffer.alloc(CACHE_KEY_BYTES + 1)
-    const { bytesRead } = await handle.read(key)
-    if (bytesRead !== CACHE_KEY_BYTES) throw new Error('Invalid broadcast cache key length')
-    return key.subarray(0, bytesRead)
-  } finally {
-    await handle.close()
-  }
-}
-
-async function ensureBroadcastCacheKey(dir: string): Promise<Buffer> {
-  const file = join(dir, '.cache-key-v1')
-  try {
-    return await readCacheKey(file)
-  } catch (error) {
-    if (!isMissingFile(error)) throw error
-  }
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  const temp = `${file}.${randomUUID()}.tmp`
-  try {
-    await writeFile(temp, randomBytes(CACHE_KEY_BYTES), { flag: 'wx', mode: 0o600 })
-    try {
-      await link(temp, file)
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-    }
-    return await readCacheKey(file)
-  } finally {
-    await unlinkIfPresent(temp).catch(() => {
-      console.warn('[avenlo-voice] unable to remove temporary broadcast cache key')
-    })
-  }
-}
-
 function isValidCachedPcm(pcm: Buffer): boolean {
   return pcm.length > 0 && pcm.length <= MAX_PCM_BYTES && pcm.length % 2 === 0
 }
@@ -86,66 +38,26 @@ function rateKeySegment(speechRate: number | undefined): string {
   return String(Math.round(speechRate * 100))
 }
 
+function cacheInputPayload(version: string, input: BroadcastCacheInput): string {
+  return JSON.stringify([
+    version,
+    input.baseUrl,
+    input.region,
+    input.workspaceId ?? '',
+    input.voice,
+    rateKeySegment(input.speechRate),
+    input.speakText,
+  ])
+}
+
 async function scopedBroadcastDiskFile(input: BroadcastCacheInput): Promise<string> {
   const dir = join(dshHomeDir(), 'avenlo-voice', 'broadcast-cache')
-  const key = await ensureBroadcastCacheKey(dir)
+  const key = await ensureHmacCacheKey(dir, 'broadcast cache')
   const digest = createHmac('sha256', key)
-    .update(JSON.stringify([
-      'broadcast-v1',
-      input.baseUrl,
-      input.region,
-      input.workspaceId ?? '',
-      input.voice,
-      rateKeySegment(input.speechRate),
-      input.speakText,
-    ]))
+    .update(cacheInputPayload('broadcast-v1', input))
     .update(input.apiKey)
     .digest('hex')
   return join(dir, `${digest}.pcm`)
-}
-
-async function enforceDiskQuota(dir: string, incomingBytes: number, incomingPath: string): Promise<void> {
-  const names = await readdir(dir)
-  const entries: Array<{ path: string; size: number; mtimeMs: number }> = []
-  let totalBytes = incomingBytes
-  for (const name of names) {
-    if (!name.endsWith('.pcm')) continue
-    const candidate = join(dir, name)
-    if (candidate === incomingPath) continue
-    try {
-      const info = await stat(candidate)
-      if (!info.isFile()) continue
-      entries.push({ path: candidate, size: info.size, mtimeMs: info.mtimeMs })
-      totalBytes += info.size
-    } catch (error) {
-      if (!isMissingFile(error)) throw error
-    }
-  }
-  if (entries.length + 1 <= MAX_DISK_FILES && totalBytes <= MAX_DISK_BYTES) return
-  entries.sort((left, right) => left.mtimeMs - right.mtimeMs)
-  let remainingCount = entries.length + 1
-  for (const entry of entries) {
-    if (remainingCount <= MAX_DISK_FILES && totalBytes <= MAX_DISK_BYTES) break
-    await unlinkIfPresent(entry.path)
-    remainingCount -= 1
-    totalBytes -= entry.size
-  }
-}
-
-async function writeDiskAtomically(file: string, pcm: Buffer): Promise<void> {
-  const dir = dirname(file)
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  await enforceDiskQuota(dir, pcm.length, file)
-  const temp = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
-  try {
-    await writeFile(temp, pcm, { mode: 0o600 })
-    await rename(temp, file)
-  } catch (error) {
-    await unlinkIfPresent(temp).catch(() => {
-      console.warn('[avenlo-voice] unable to remove temporary broadcast cache file')
-    })
-    throw error
-  }
 }
 
 /**
@@ -158,15 +70,7 @@ export function createBroadcastAudioCache() {
   let memoryBytes = 0
 
   const memoryKey = (input: BroadcastCacheInput): string => createHash('sha256')
-    .update(JSON.stringify([
-      'broadcast-mem-v1',
-      input.baseUrl,
-      input.region,
-      input.workspaceId ?? '',
-      input.voice,
-      rateKeySegment(input.speechRate),
-      input.speakText,
-    ]))
+    .update(cacheInputPayload('broadcast-mem-v1', input))
     .update(input.apiKey)
     .digest('hex')
 
@@ -207,7 +111,7 @@ export function createBroadcastAudioCache() {
         putMemory(key, disk)
         return disk
       } catch (error) {
-        if (signal.aborted || isMissingFile(error)) return undefined
+        if (signal.aborted || isMissingFileError(error)) return undefined
         console.warn('[avenlo-voice] broadcast cache read unavailable')
         return undefined
       }
@@ -219,7 +123,14 @@ export function createBroadcastAudioCache() {
       if (!isEligibleForDiskCache(input.speakText)) return
       try {
         const file = await scopedBroadcastDiskFile(input)
-        await writeDiskAtomically(file, pcm)
+        await writeBoundedCacheFile({
+          file,
+          data: pcm,
+          extension: '.pcm',
+          maxFiles: MAX_DISK_FILES,
+          maxBytes: MAX_DISK_BYTES,
+          scopeLabel: 'broadcast cache',
+        })
       } catch {
         console.warn('[avenlo-voice] broadcast cache write unavailable')
       }
@@ -236,7 +147,7 @@ async function clearDirectoryFiles(dir: string, extension: string): Promise<numb
   try {
     names = await readdir(dir)
   } catch (error) {
-    if (isMissingFile(error)) return 0
+    if (isMissingFileError(error)) return 0
     throw error
   }
   let removed = 0

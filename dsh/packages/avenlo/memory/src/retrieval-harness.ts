@@ -6,6 +6,7 @@
  */
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-tools'
+import { isPlainRecord, pickDefined, touchLruMap, touchLruSet } from './internal-helpers.ts'
 import type { MemoryDomain, MemoryId } from './types.ts'
 
 /** Maximum negative decay reachable via passive `hit_unadopted` feedback alone. */
@@ -142,9 +143,7 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
     }
     if (doc.version !== 1) return defaultMemoHarnessState()
     const parseKnobs = (raw: unknown): MemoHarnessKnobs => {
-      const obj: Record<string, unknown> = typeof raw === 'object' && raw !== null && !Array.isArray(raw)
-        ? raw as Record<string, unknown>
-        : {}
+      const obj = isPlainRecord(raw) ? raw : {}
       const readNum = (key: string, fallback: number): number => {
         const value = obj[key]
         return typeof value === 'number' && Number.isFinite(value) ? value : fallback
@@ -157,9 +156,7 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
       }
     }
     const parseStats = (raw: unknown): MemoHarnessStats => {
-      const obj: Record<string, unknown> = typeof raw === 'object' && raw !== null && !Array.isArray(raw)
-        ? raw as Record<string, unknown>
-        : {}
+      const obj = isPlainRecord(raw) ? raw : {}
       const readInt = (key: string): number => {
         const value = obj[key]
         return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
@@ -172,38 +169,28 @@ export function parseMemoHarnessState(rawJson: string | undefined): MemoHarnessS
         misses: readInt('misses'),
         noise: readInt('noise'),
         corrections: readInt('corrections'),
-        ...(unadopted > 0 ? { unadopted } : {}),
-        ...(causalVerifiedPasses > 0 ? { causalVerifiedPasses } : {}),
-        ...(causalRegressions > 0 ? { causalRegressions } : {}),
+        ...pickDefined({
+          unadopted: unadopted > 0 ? unadopted : undefined,
+          causalVerifiedPasses: causalVerifiedPasses > 0 ? causalVerifiedPasses : undefined,
+          causalRegressions: causalRegressions > 0 ? causalRegressions : undefined,
+        }),
       }
     }
-    const VALID_DOMAINS: readonly MemoryDomain[] = ['project', 'study', 'daily']
-    let domainKnobs: Partial<Record<MemoryDomain, MemoHarnessKnobs>> | undefined
-    if (typeof doc.domainKnobs === 'object' && doc.domainKnobs !== null && !Array.isArray(doc.domainKnobs)) {
-      const map = doc.domainKnobs as Record<string, unknown>
-      for (const d of VALID_DOMAINS) {
-        if (map[d] !== undefined) {
-          domainKnobs ??= {}
-          domainKnobs[d] = parseKnobs(map[d])
-        }
+    const parseDomainMap = <T>(rawMap: unknown, parser: (v: unknown) => T): Partial<Record<MemoryDomain, T>> | undefined => {
+      if (!isPlainRecord(rawMap)) return undefined
+      const out: Partial<Record<MemoryDomain, T>> = {}
+      for (const d of ['project', 'study', 'daily'] as const) {
+        if (rawMap[d] !== undefined) out[d] = parser(rawMap[d])
       }
+      return Object.keys(out).length > 0 ? out : undefined
     }
-    let domainStats: Partial<Record<MemoryDomain, MemoHarnessStats>> | undefined
-    if (typeof doc.domainStats === 'object' && doc.domainStats !== null && !Array.isArray(doc.domainStats)) {
-      const map = doc.domainStats as Record<string, unknown>
-      for (const d of VALID_DOMAINS) {
-        if (map[d] !== undefined) {
-          domainStats ??= {}
-          domainStats[d] = parseStats(map[d])
-        }
-      }
-    }
+    const domainKnobs = parseDomainMap(doc.domainKnobs, parseKnobs)
+    const domainStats = parseDomainMap(doc.domainStats, parseStats)
     return {
       version: 1,
       knobs: parseKnobs(doc.knobs),
       stats: parseStats(doc.stats),
-      ...(domainKnobs === undefined ? {} : { domainKnobs }),
-      ...(domainStats === undefined ? {} : { domainStats }),
+      ...pickDefined({ domainKnobs, domainStats }),
       updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : '',
     }
   } catch {
@@ -295,9 +282,11 @@ function calibratePair(
       misses,
       noise,
       corrections,
-      ...(unadopted > 0 ? { unadopted } : {}),
-      ...(causalVerifiedPasses > 0 ? { causalVerifiedPasses } : {}),
-      ...(causalRegressions > 0 ? { causalRegressions } : {}),
+      ...pickDefined({
+        unadopted: unadopted > 0 ? unadopted : undefined,
+        causalVerifiedPasses: causalVerifiedPasses > 0 ? causalVerifiedPasses : undefined,
+        causalRegressions: causalRegressions > 0 ? causalRegressions : undefined,
+      }),
     },
   }
 }
@@ -329,8 +318,7 @@ export function applyRetrievalFeedback(
     version: 1,
     knobs: globalNext.knobs,
     stats: globalNext.stats,
-    ...(nextDomainKnobs === undefined ? {} : { domainKnobs: nextDomainKnobs }),
-    ...(nextDomainStats === undefined ? {} : { domainStats: nextDomainStats }),
+    ...pickDefined({ domainKnobs: nextDomainKnobs, domainStats: nextDomainStats }),
     updatedAt: nowIso,
   }
 }
@@ -737,26 +725,6 @@ function serializeToolArgs(raw: unknown): string {
   }
 }
 
-function touchLruSet(set: Set<string>, key: string, maxEntries: number): void {
-  if (set.has(key)) set.delete(key)
-  set.add(key)
-  while (set.size > maxEntries) {
-    const oldest = set.values().next()
-    if (oldest.done) break
-    set.delete(oldest.value)
-  }
-}
-
-function touchLruMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
-  if (map.has(key)) map.delete(key)
-  map.set(key, value)
-  while (map.size > maxEntries) {
-    const oldest = map.keys().next()
-    if (oldest.done) break
-    map.delete(oldest.value)
-  }
-}
-
 /**
  * Bounded per-session/per-turn causal outcome accumulator and idempotency guard
  * consuming official `SessionEvent` variants (`turn/start`, `tool/call`, `tool/result`,
@@ -790,11 +758,7 @@ export class CausalOutcomeTracker {
     return state
   }
 
-  /**
-   * Record one tool invocation start for `(sessionId, turn)`, ignoring memory self-tools.
-   * Reconciles any out-of-order `tool/result` buffered for the same `callId`.
-   * @param params - Session ID, turn number, call ID, tool name, and raw arguments.
-   */
+  /** Record one tool invocation start for `(sessionId, turn)`, ignoring memory self-tools. */
   recordToolCall(params: {
     readonly sessionId: string
     readonly turn: number
@@ -807,43 +771,20 @@ export class CausalOutcomeTracker {
     touchLruMap(this.callIdToTurn, `${sessionId}:${callId}`, turn, MAX_CALL_TO_TURN_ENTRIES)
     const key = this.turnKey(sessionId, turn)
     if (this.evaluatedTurnKeys.has(key)) return
-    if (isMemorySelfTool(name)) {
-      this.activeTurns.get(key)?.pendingResultsByCallId.delete(callId)
-      return
-    }
+    if (isMemorySelfTool(name)) { this.activeTurns.get(key)?.pendingResultsByCallId.delete(callId); return }
     const state = this.getOrCreateTurnState(sessionId, turn)
     const pendingResult = state.pendingResultsByCallId.get(callId)
-    if (pendingResult !== undefined) {
-      state.pendingResultsByCallId.delete(callId)
-    }
+    if (pendingResult !== undefined) state.pendingResultsByCallId.delete(callId)
     const existing = state.callsById.get(callId)
-    if (existing === undefined) {
-      state.callOrder.push(callId)
-      state.callsById.set(callId, {
-        callId,
-        name,
-        arguments: args,
-        isVerification: isVerificationToolCall(name, args),
-        settled: pendingResult !== undefined,
-        isError: pendingResult?.isError ?? false,
-      })
-    } else {
-      state.callsById.set(callId, {
-        ...existing,
-        name,
-        arguments: args,
-        isVerification: isVerificationToolCall(name, args),
-        settled: existing.settled || pendingResult !== undefined,
-        isError: existing.isError || (pendingResult?.isError ?? false),
-      })
-    }
+    if (existing === undefined) state.callOrder.push(callId)
+    state.callsById.set(callId, {
+      callId, name, arguments: args, isVerification: isVerificationToolCall(name, args),
+      settled: (existing?.settled ?? false) || pendingResult !== undefined,
+      isError: (existing?.isError ?? false) || (pendingResult?.isError ?? false),
+    })
   }
 
-  /**
-   * Settle one tool invocation inside `(sessionId, turn)`, buffering the outcome if
-   * `tool/result` arrived before the matching `tool/call`.
-   * @param params - Session ID, turn number, matching call ID, and error flag.
-   */
+  /** Settle one tool invocation inside `(sessionId, turn)`, buffering early `tool/result` arrivals. */
   recordToolResult(params: {
     readonly sessionId: string
     readonly turn: number
@@ -857,156 +798,77 @@ export class CausalOutcomeTracker {
     const existing = state.callsById.get(callId)
     if (existing === undefined) {
       const priorPending = state.pendingResultsByCallId.get(callId)
-      touchLruMap(
-        state.pendingResultsByCallId,
-        callId,
-        { isError: (priorPending?.isError ?? false) || isError },
-        MAX_PENDING_RESULTS_PER_TURN,
-      )
+      const pending = { isError: (priorPending?.isError ?? false) || isError }
+      touchLruMap(state.pendingResultsByCallId, callId, pending, MAX_PENDING_RESULTS_PER_TURN)
       return
     }
-    state.callsById.set(callId, {
-      ...existing,
-      settled: true,
-      isError: existing.isError || isError,
-    })
+    state.callsById.set(callId, { ...existing, settled: true, isError: existing.isError || isError })
   }
 
-  /**
-   * Observe one official `SessionEvent` (`turn/start`, `tool/call`, `tool/result`,
-   * `tool/ptc-dispatch-start`, `tool/ptc-dispatch`) to accumulate per-turn tool execution facts.
-   * @param sessionId - Session identifier owning `event`.
-   * @param event - Official immutable `SessionEvent`.
-   */
+  /** Observe one official `SessionEvent` (`turn/start`, `tool/call`, `tool/result`, PTC dispatches). */
   observeSessionEvent(sessionId: string, event: SessionEvent): void {
     if (event.type === 'turn/start') {
       const turn = event.data.turn
       touchLruMap(this.activeTurnBySession, sessionId, turn, MAX_SESSION_STREAK_ENTRIES)
       const key = this.turnKey(sessionId, turn)
       if (!this.evaluatedTurnKeys.has(key)) {
-        const existingState = this.activeTurns.get(key)
-        if (existingState !== undefined) {
-          existingState.pendingResultsByCallId.clear()
-        } else {
-          this.getOrCreateTurnState(sessionId, turn)
-        }
+        const existing = this.activeTurns.get(key)
+        if (existing !== undefined) existing.pendingResultsByCallId.clear()
+        else this.getOrCreateTurnState(sessionId, turn)
       }
       return
     }
     if (event.type === 'tool/call') {
       this.recordToolCall({
-        sessionId,
-        turn: event.data.turn,
-        callId: event.data.callId,
-        name: event.data.name,
-        arguments: event.data.arguments,
+        sessionId, turn: event.data.turn, callId: event.data.callId, name: event.data.name, arguments: event.data.arguments,
       })
       return
     }
     if (event.type === 'tool/result') {
       this.recordToolResult({
-        sessionId,
-        turn: event.data.turn,
-        callId: event.data.message.toolCallId,
+        sessionId, turn: event.data.turn, callId: event.data.message.toolCallId,
         isError: event.data.message.isError === true || event.data.error !== undefined,
       })
       return
     }
-    if (event.type === 'tool/ptc-dispatch-start') {
-      const turn = this.callIdToTurn.get(`${sessionId}:${event.data.parentCallId}`)
-        ?? this.callIdToTurn.get(`${sessionId}:${event.data.rootCallId}`)
+    if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
+      const d = event.data
+      const turn = (event.type === 'tool/ptc-dispatch' ? this.callIdToTurn.get(`${sessionId}:${d.subCallId}`) : undefined)
+        ?? this.callIdToTurn.get(`${sessionId}:${d.parentCallId}`)
+        ?? this.callIdToTurn.get(`${sessionId}:${d.rootCallId}`)
         ?? this.activeTurnBySession.get(sessionId)
       if (turn === undefined) return
       const key = this.turnKey(sessionId, turn)
       if (this.evaluatedTurnKeys.has(key)) return
       const state = this.getOrCreateTurnState(sessionId, turn)
-      state.ptcParentCallIds.add(event.data.parentCallId)
-      state.ptcParentCallIds.add(event.data.rootCallId)
-      this.recordToolCall({
-        sessionId,
-        turn,
-        callId: event.data.subCallId,
-        name: event.data.name,
-        arguments: serializeToolArgs(event.data.arguments),
-      })
-      return
-    }
-    if (event.type === 'tool/ptc-dispatch') {
-      const turn = this.callIdToTurn.get(`${sessionId}:${event.data.subCallId}`)
-        ?? this.callIdToTurn.get(`${sessionId}:${event.data.parentCallId}`)
-        ?? this.callIdToTurn.get(`${sessionId}:${event.data.rootCallId}`)
-        ?? this.activeTurnBySession.get(sessionId)
-      if (turn === undefined) return
-      const key = this.turnKey(sessionId, turn)
-      if (this.evaluatedTurnKeys.has(key)) return
-      const state = this.getOrCreateTurnState(sessionId, turn)
-      state.ptcParentCallIds.add(event.data.parentCallId)
-      state.ptcParentCallIds.add(event.data.rootCallId)
-      if (!isMemorySelfTool(event.data.name)) {
-        if (!state.callsById.has(event.data.subCallId)) {
-          this.recordToolCall({
-            sessionId,
-            turn,
-            callId: event.data.subCallId,
-            name: event.data.name,
-            arguments: serializeToolArgs(event.data.arguments),
-          })
-        }
-        this.recordToolResult({
-          sessionId,
-          turn,
-          callId: event.data.subCallId,
-          isError: event.data.isError || event.data.error !== undefined,
-        })
+      state.ptcParentCallIds.add(d.parentCallId); state.ptcParentCallIds.add(d.rootCallId)
+      if (event.type === 'tool/ptc-dispatch-start' || (!isMemorySelfTool(d.name) && !state.callsById.has(d.subCallId))) {
+        this.recordToolCall({ sessionId, turn, callId: d.subCallId, name: d.name, arguments: serializeToolArgs(d.arguments) })
+      }
+      if (event.type === 'tool/ptc-dispatch' && !isMemorySelfTool(d.name)) {
+        this.recordToolResult({ sessionId, turn, callId: d.subCallId, isError: event.data.isError || event.data.error !== undefined })
       }
     }
   }
 
-  /**
-   * Read the accumulated non-memory tool records for `(sessionId, turn)`.
-   * Excludes parent `run_code` wrapper calls when nested PTC sub-dispatches were observed.
-   * @param sessionId - Session identifier.
-   * @param turn - Turn number.
-   * @returns Ordered list of {@link CausalToolRecord} items for the turn.
-   */
+  /** Read accumulated non-memory tool records for `(sessionId, turn)`, excluding wrapped `run_code` parents. */
   getToolCalls(sessionId: string, turn: number): readonly CausalToolRecord[] {
     const state = this.activeTurns.get(this.turnKey(sessionId, turn))
     if (state === undefined) return []
     const out: CausalToolRecord[] = []
     for (const callId of state.callOrder) {
       const record = state.callsById.get(callId)
-      if (record === undefined) continue
-      if (record.name === 'run_code' && state.ptcParentCallIds.has(record.callId)) continue
-      out.push(record)
+      if (record !== undefined && !(record.name === 'run_code' && state.ptcParentCallIds.has(record.callId))) out.push(record)
     }
     return out
   }
 
-  /**
-   * Return the current consecutive failed-verification streak for `sessionId`.
-   * @param sessionId - Session identifier.
-   * @returns Non-negative integer streak count.
-   */
-  getFailedVerificationStreak(sessionId: string): number {
-    return this.streakBySession.get(sessionId) ?? 0
-  }
+  /** Return the current consecutive failed-verification streak for `sessionId`. */
+  getFailedVerificationStreak(sessionId: string): number { return this.streakBySession.get(sessionId) ?? 0 }
+  /** Check whether `(sessionId, turn)` has already been finalized for causal attribution. */
+  hasEvaluatedTurn(sessionId: string, turn: number): boolean { return this.evaluatedTurnKeys.has(this.turnKey(sessionId, turn)) }
 
-  /**
-   * Check whether `(sessionId, turn)` has already been finalized for causal attribution.
-   * @param sessionId - Session identifier.
-   * @param turn - Turn number.
-   * @returns `true` if already evaluated.
-   */
-  hasEvaluatedTurn(sessionId: string, turn: number): boolean {
-    return this.evaluatedTurnKeys.has(this.turnKey(sessionId, turn))
-  }
-
-  /**
-   * Idempotently finalize causal attribution for `(sessionId, turn)` at `turn/end`.
-   * Repeated calls for the same `(sessionId, turn)` return `'noop'` without mutating streak.
-   * @param params - Turn completion metadata, memory IDs, and pinned set.
-   * @returns Deterministic {@link TurnCausalDecision}.
-   */
+  /** Idempotently finalize causal attribution for `(sessionId, turn)` at `turn/end`. */
   evaluateTurn(params: {
     readonly sessionId: string
     readonly turn: number
@@ -1021,56 +883,31 @@ export class CausalOutcomeTracker {
     if (this.evaluatedTurnKeys.has(key)) {
       touchLruSet(this.evaluatedTurnKeys, key, MAX_CAUSAL_EVALUATED_TURNS)
       this.activeTurns.delete(key)
-      return {
-        kind: 'noop',
-        nextFailedVerificationStreak: currentStreak,
-      }
+      return { kind: 'noop', nextFailedVerificationStreak: currentStreak }
     }
     touchLruSet(this.evaluatedTurnKeys, key, MAX_CAUSAL_EVALUATED_TURNS)
     const toolCalls = this.getToolCalls(params.sessionId, params.turn)
     this.activeTurns.delete(key)
-    const decision = evaluateTurnCausalOutcome({
-      ...params,
-      toolCalls,
-      failedVerificationStreakBefore: currentStreak,
-    })
-    touchLruMap(
-      this.streakBySession,
-      params.sessionId,
-      decision.nextFailedVerificationStreak,
-      MAX_SESSION_STREAK_ENTRIES,
-    )
+    const decision = evaluateTurnCausalOutcome({ ...params, toolCalls, failedVerificationStreakBefore: currentStreak })
+    touchLruMap(this.streakBySession, params.sessionId, decision.nextFailedVerificationStreak, MAX_SESSION_STREAK_ENTRIES)
     return decision
   }
 
-  /**
-   * Release all tracked turn, streak, and call-id state for a disposed session.
-   * @param sessionId - Disposed session identifier.
-   */
+  /** Release all tracked turn, streak, and call-id state for a disposed session. */
   clearSession(sessionId: string): void {
     const matchesSession = (compositeKey: string): boolean => {
       const sep = compositeKey.lastIndexOf(':')
       return sep > 0 && compositeKey.slice(0, sep) === sessionId
     }
-    this.activeTurnBySession.delete(sessionId)
-    this.streakBySession.delete(sessionId)
-    for (const key of [...this.activeTurns.keys()]) {
-      if (matchesSession(key)) this.activeTurns.delete(key)
-    }
-    for (const key of [...this.evaluatedTurnKeys]) {
-      if (matchesSession(key)) this.evaluatedTurnKeys.delete(key)
-    }
-    for (const key of [...this.callIdToTurn.keys()]) {
-      if (matchesSession(key)) this.callIdToTurn.delete(key)
+    this.activeTurnBySession.delete(sessionId); this.streakBySession.delete(sessionId)
+    for (const c of [this.activeTurns, this.evaluatedTurnKeys, this.callIdToTurn]) {
+      for (const key of [...c.keys()]) if (matchesSession(key)) c.delete(key)
     }
   }
 
   /** Reset all tracked causal state across all sessions. */
   clear(): void {
-    this.evaluatedTurnKeys.clear()
-    this.activeTurns.clear()
-    this.activeTurnBySession.clear()
-    this.streakBySession.clear()
-    this.callIdToTurn.clear()
+    this.evaluatedTurnKeys.clear(); this.activeTurns.clear()
+    this.activeTurnBySession.clear(); this.streakBySession.clear(); this.callIdToTurn.clear()
   }
 }

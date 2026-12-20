@@ -90,6 +90,7 @@ export interface ISessions {
     cwd?: string
     sessionId?: SessionId
     agentPreset?: string
+    inheritModelFrom?: SessionId
   }): Promise<SessionId>
   /**
    * Resolve an already discovered direct-parent address without opening it.

@@ -4,11 +4,12 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
 import { en, zh, type SupportKey } from './locales.ts'
-import { SupportMenu } from './SupportMenu.tsx'
+import { SupportMenu, type SupportMenuInjected } from './SupportMenu.tsx'
 
 export type { SupportKey } from './locales.ts'
-export type { SupportMenuProps } from './SupportMenu.tsx'
+export type { SupportMenuInjected, SupportMenuProps } from './SupportMenu.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap { 'avenlo.support': SupportKey }
@@ -26,5 +27,13 @@ export function apply(ctx: Context): void {
   ctx.slots.inject('settings.launcher', () => ctx.slots.register({
     name: 'settings.launcher',
     locale: 'avenlo.support',
+    inject: (): SupportMenuInjected => ({
+      hooks: {
+        activeLocale: {
+          getSnapshot: () => ctx.locale.getSnapshot().active,
+          subscribe: listener => ctx.locale.subscribe(listener),
+        } satisfies HostObservable<string | undefined>,
+      },
+    }),
   }, SupportMenu))
 }

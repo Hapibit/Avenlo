@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
-import { LIVE_ACTION_HEADER, LIVE_MICROPHONE_SETTINGS_ROUTE } from '../ids.js'
+import { linkAbortSignal, openMicrophonePrivacySettings, stopMediaStream } from './audio-utils.js'
 import { zh, type LiveVoiceKey } from './locales.js'
 import { captureMicrophone } from './microphone.js'
 import css from './LivePanel.module.css'
@@ -20,7 +20,7 @@ export async function testMicrophone(
       throw new Error(noLiveTrackMessage)
     }
   } finally {
-    stream.getTracks().forEach((track) => { track.stop() })
+    stopMediaStream(stream)
   }
 }
 
@@ -82,13 +82,9 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
                 setOpeningSettings(true)
                 void (async () => {
                   try {
-                    const response = await fetch(LIVE_MICROPHONE_SETTINGS_ROUTE, {
-                      method: 'POST',
-                      headers: { [LIVE_ACTION_HEADER]: 'microphone-settings' },
-                      signal,
-                    })
+                    const opened = await openMicrophonePrivacySettings(signal)
                     if (signal?.aborted) return
-                    if (!response.ok) throw new Error(props.t('recovery.openSettingsFailed'))
+                    if (!opened) throw new Error(props.t('recovery.openSettingsFailed'))
                     setNotice(props.t('recovery.settingsOpened'))
                   } catch (error) {
                     if (signal?.aborted || isAbortError(error)) return
@@ -114,8 +110,7 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
             if (unmountSignal?.aborted) return
             pending.current?.abort()
             const abort = new AbortController()
-            const onUnmount = (): void => { abort.abort() }
-            unmountSignal?.addEventListener('abort', onUnmount, { once: true })
+            const detachUnmount = linkAbortSignal(unmountSignal, () => { abort.abort() })
             pending.current = abort
             checkingRef.current = true
             setBusy(true)
@@ -128,7 +123,7 @@ export function MicrophoneRecovery(props: { hostIssue?: string; t: (key: LiveVoi
                 if (abort.signal.aborted || unmountSignal?.aborted || isAbortError(error)) return
                 setNotice(error instanceof Error ? error.message : String(error))
               } finally {
-                unmountSignal?.removeEventListener('abort', onUnmount)
+                detachUnmount()
                 if (pending.current === abort) {
                   pending.current = null
                   checkingRef.current = false

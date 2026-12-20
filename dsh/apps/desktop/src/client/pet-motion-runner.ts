@@ -2,11 +2,20 @@
  * Physics flight, screen-bound drag/slingshot, ambient walk movement, landing
  * squash animation, and home reset runner extracted from `pet-document.ts`.
  */
-import type { PetMovement, PetProfile } from '@deepseek-ai/dsh-avenlo-pet/types'
+import type { PetActionMeta, PetFrequency, PetMovement, PetPhysics, PetProfile } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { PetDesktopDisplay } from '@deepseek-ai/dsh-avenlo-pet/desktop'
-import type { PetFrequency, PetPhysics } from '@deepseek-ai/dsh-avenlo-pet/types'
 import { chooseDrag } from '@deepseek-ai/dsh-client-ui-avenlo-pet/src/client/schedule.ts'
 import type { PetAffectReaction } from './pet-affect.ts'
+import {
+  clamp,
+  pickDefined,
+  pickWorkArea,
+  prefersReducedMotion,
+  requireItem,
+  round4,
+  runPetClientBestEffort,
+  setShapeFacing,
+} from './pet-document-types.ts'
 import {
   DRAG_THRESHOLD,
   JUST_DRAGGED_MS,
@@ -25,9 +34,9 @@ import {
   slingshotPower,
   slingshotVelocity,
   squashScale,
+  throwSpace,
   throwStepRegion,
   throwSubsteps,
-  throwSpace,
   toPhysicsParams,
   trimTrail,
   type DragSample,
@@ -35,12 +44,6 @@ import {
   type ThrowHit,
   type ThrowSpace,
 } from './pet-motion/index.ts'
-import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
-
-function requireLayoutItem<T>(item: T | undefined): T {
-  if (item === undefined) throw new Error('pet: missing internal layout item')
-  return item
-}
 
 export interface BodyBox {
   width: number
@@ -74,6 +77,11 @@ export type Motion =
     width: number
     height: number
     pendingTransientCommit?: boolean
+    bodyMetrics?: BodyBox
+    lockArea?: Rect | undefined
+    lockDisplays?: readonly PetDesktopDisplay[]
+    tiltOriginSet?: boolean
+    lastTiltTransform?: string
   }
   | {
     kind: 'flight'
@@ -168,7 +176,6 @@ export interface PetMotionHost<TShape extends PetMotionShape = PetMotionShape> {
   readonly getCurrent: () => TShape | undefined
   readonly getDisplays: () => readonly PetDesktopDisplay[]
   readonly getNormalScreen: () => { x: number; y: number }
-  /** Optional current rendered window screen origin (e.g. during transient edge-peek offsets); falls back to `getNormalScreen()`. */
   readonly getCurrentScreen?: () => { x: number; y: number }
   readonly getNormalWindow: () => { width: number; height: number }
   readonly getViewport?: () => { x: number; y: number }
@@ -182,11 +189,7 @@ export interface PetMotionHost<TShape extends PetMotionShape = PetMotionShape> {
   readonly isInteractiveBubbleLock: () => boolean
   readonly setStatus: (text: string, ttl?: number) => void
   readonly onWallImpact: (speed: number) => PetAffectReaction
-  readonly applyAffectReaction: (
-    shape: TShape,
-    reaction: PetAffectReaction,
-    options?: { readonly skipClip?: boolean },
-  ) => void
+  readonly applyAffectReaction: (shape: TShape, reaction: PetAffectReaction, options?: { readonly skipClip?: boolean }) => void
   readonly playReactionClip?: (shape: TShape, reaction: PetAffectReaction) => boolean
   readonly onWallImpactEmote?: () => void
   readonly onBounceSound?: (edge: 'floor' | 'ceiling' | 'left' | 'right', speed: number) => void
@@ -202,15 +205,27 @@ export interface PetMotionHost<TShape extends PetMotionShape = PetMotionShape> {
     bounds: { x: number; y: number; width: number; height: number },
     transient?: boolean,
   ) => void
+  readonly positionAnchor?: (x: number, y: number) => void
   readonly syncInput: () => void
   readonly onDragActivated?: () => void
   readonly onCloseMenu?: () => void
 }
 
+const SQUASH_ORIGINS: Readonly<Record<'floor' | 'ceiling' | 'left' | 'right', string>> = {
+  floor: '50% 100%',
+  ceiling: '50% 0%',
+  left: '0% 50%',
+  right: '100% 50%',
+}
+
+const getMediaDurationMs = (video: HTMLVideoElement | null): number | undefined => (
+  video !== null && Number.isFinite(video.duration) && video.duration > 0 ? video.duration * 1000 : undefined
+)
+
 export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMotionHost<TShape>) {
   const {
-    view, container, body, getCurrent, getDisplays, getNormalScreen, getCurrentScreen, getNormalWindow, getViewport, setNormalScreen,
-    workAreas, syncLivingRigState, stopAmbient, cancelHostCommands, playLocal, resumeWork,
+    view, container, body, getCurrent, getDisplays, getNormalScreen, getCurrentScreen, getNormalWindow, getViewport,
+    setNormalScreen, workAreas, syncLivingRigState, stopAmbient, cancelHostCommands, playLocal, resumeWork,
     onWallImpact, applyAffectReaction, onWallImpactEmote, onBounceSound, setSlingshotLine, moveNative, syncInput,
     onDragActivated,
   } = host
@@ -219,6 +234,8 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
   let walkReturnTimer: ReturnType<typeof setTimeout> | undefined
   let walkCancelCallback: (() => void) | undefined
   let lastDizzyBounceAt = Number.NEGATIVE_INFINITY
+  let lastPublishedMotionKey: string | undefined
+  const videoListCache = new WeakMap<object, readonly HTMLVideoElement[]>()
 
   const clearWalkReturn = (notifyCancel = false): void => {
     if (walkReturnTimer !== undefined) {
@@ -234,40 +251,38 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
   }
 
   const clearTimers = (): void => {
-    if (squashTimer !== undefined) {
-      clearTimeout(squashTimer)
-      squashTimer = undefined
-    }
+    if (squashTimer !== undefined) { clearTimeout(squashTimer); squashTimer = undefined }
     clearWalkReturn(false)
+    lastPublishedMotionKey = undefined
   }
 
   const publishMotion = (): void => {
     const motion = getCurrent()?.motion
-    container.dataset.petMotion = motion?.kind ?? 'idle'
-    syncLivingRigState()
-    if (motion === undefined) { Reflect.set(view, '__avenloPetMotion', { kind: 'idle', at: performance.now() }); return }
+    const motionKey = motion === undefined
+      ? 'idle'
+      : motion.kind === 'drag'
+        ? `drag:${String(motion.dragging)}`
+        : motion.kind
+    if (motionKey !== lastPublishedMotionKey) {
+      lastPublishedMotionKey = motionKey
+      container.dataset.petMotion = motion?.kind ?? 'idle'
+      syncLivingRigState()
+    }
+    const at = performance.now()
+    if (motion === undefined) { Reflect.set(view, '__avenloPetMotion', { kind: 'idle', at }); return }
     if (motion.kind === 'flight') {
-      Reflect.set(view, '__avenloPetMotion', {
-        kind: 'flight', x: motion.x, y: motion.y, vx: motion.vx, vy: motion.vy, at: performance.now(),
-      })
+      Reflect.set(view, '__avenloPetMotion', { kind: 'flight', x: motion.x, y: motion.y, vx: motion.vx, vy: motion.vy, at })
     } else if (motion.kind === 'drag') {
       Reflect.set(view, '__avenloPetMotion', {
-        kind: 'drag', dragging: motion.dragging, x: motion.x, y: motion.y, vx: motion.vx, vy: motion.vy, at: performance.now(),
+        kind: 'drag', dragging: motion.dragging, x: motion.x, y: motion.y, vx: motion.vx, vy: motion.vy, at,
       })
     } else if (motion.kind === 'walk-to') {
-      Reflect.set(view, '__avenloPetMotion', {
-        kind: 'walk-to',
-        x: motion.fromX,
-        y: motion.fromY,
-        toX: motion.toX,
-        toY: motion.toY,
-        returning: motion.returning,
-        ...(motion.taskId === undefined ? {} : { taskId: motion.taskId }),
-        ...(motion.priority === undefined ? {} : { priority: motion.priority }),
-        at: performance.now(),
-      })
+      Reflect.set(view, '__avenloPetMotion', pickDefined({
+        kind: 'walk-to', x: motion.fromX, y: motion.fromY, toX: motion.toX, toY: motion.toY,
+        returning: motion.returning, taskId: motion.taskId, priority: motion.priority, at,
+      }))
     } else {
-      Reflect.set(view, '__avenloPetMotion', { kind: 'move', x: motion.fromX, toX: motion.toX, at: performance.now() })
+      Reflect.set(view, '__avenloPetMotion', { kind: 'move', x: motion.fromX, toX: motion.toX, at })
     }
   }
 
@@ -279,21 +294,22 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
   const clearDragTilt = (shape: TShape, animateSettle = false): void => {
     const layer = shape.squashLayer
     const prevTransform = layer.style.transform
-    layer.style.transform = ''
-    layer.style.transformOrigin = ''
-    if (
-      animateSettle
-      && prevTransform !== ''
-      && typeof layer.animate === 'function'
-      && !(typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches)
-    ) {
+    layer.style.transform = ''; layer.style.transformOrigin = ''
+    if (animateSettle && prevTransform !== '' && typeof layer.animate === 'function' && !prefersReducedMotion(view)) {
       shape.squashAnimation?.cancel()
-      try {
+      runPetClientBestEffort('drag-tilt-settle-waapi', () => {
         shape.squashAnimation = layer.animate(
           [{ transform: prevTransform }, { transform: 'rotateZ(0deg)' }],
           { duration: 140, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
         )
-      } catch { /* 旧版渲染器不支持 WAAPI 时直接归零。 */ }
+      })
+    }
+  }
+
+  const clearClipAmbient = (shape: TShape, clipCommandId: string | undefined): void => {
+    if (clipCommandId !== undefined && clipCommandId === shape.ambient) {
+      stopAmbient(shape)
+      if (shape === getCurrent()) delete container.dataset.petAction
     }
   }
 
@@ -302,16 +318,8 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     cancelMotionFrame(shape)
     clearWalkReturn(true)
     shape.motion = undefined
-    if (motion?.kind === 'drag') {
-      clearDragTilt(shape, true)
-      setSlingshotLine?.(null)
-    }
-    if ((motion?.kind === 'drag' || motion?.kind === 'flight' || motion?.kind === 'walk-to')
-      && motion.clipCommandId !== undefined
-      && motion.clipCommandId === shape.ambient) {
-      stopAmbient(shape)
-      if (shape === getCurrent()) delete container.dataset.petAction
-    }
+    if (motion?.kind === 'drag') { clearDragTilt(shape, true); setSlingshotLine?.(null) }
+    if (motion && motion.kind !== 'move') clearClipAmbient(shape, motion.clipCommandId)
     if (motion?.kind === 'walk-to') {
       const cb = walkCancelCallback
       walkCancelCallback = undefined
@@ -327,25 +335,24 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
 
   const moveWindow = (shape: TShape, x: number, y: number, _width: number, _height: number, transient = false): void => {
     const normalWindow = getNormalWindow()
-    if (!transient) setNormalScreen(Math.round(x), Math.round(y))
+    const rx = Math.round(x), ry = Math.round(y)
+    if (!transient) setNormalScreen(rx, ry)
+    host.positionAnchor?.(rx, ry)
     moveNative(
       shape.appearance.generation,
-      { x: Math.round(x), y: Math.round(y), width: Math.round(normalWindow.width), height: Math.round(normalWindow.height) },
+      { x: rx, y: ry, width: Math.round(normalWindow.width), height: Math.round(normalWindow.height) },
       transient,
     )
   }
 
   const bodyBox = (shape: TShape): BodyBox => {
-    const normalWindow = getNormalWindow()
-    const width = Math.max(1, normalWindow.width)
-    const height = Math.max(1, normalWindow.height)
+    const { width: wRaw, height: hRaw } = getNormalWindow()
+    const width = Math.max(1, wRaw), height = Math.max(1, hRaw)
     const video = shape.element.querySelector<HTMLVideoElement>('video.is-front')
       ?? shape.element.querySelector<HTMLVideoElement>('video')
-    const intrinsicWidth = video?.videoWidth ?? 0
-    const intrinsicHeight = video?.videoHeight ?? 0
-    const aspect = intrinsicWidth > 0 && intrinsicHeight > 0 ? intrinsicWidth / intrinsicHeight : 16 / 9
-    let bodyWidth = width
-    let bodyHeight = width / aspect
+    const vw = video?.videoWidth ?? 0, vh = video?.videoHeight ?? 0
+    const aspect = vw > 0 && vh > 0 ? vw / vh : 16 / 9
+    let bodyWidth = width, bodyHeight = width / aspect
     if (bodyHeight > height) { bodyHeight = height; bodyWidth = height * aspect }
     return { width: bodyWidth, height: bodyHeight, offsetX: (width - bodyWidth) / 2, offsetY: (height - bodyHeight) / 2 }
   }
@@ -364,32 +371,24 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     depth: number = SQ_SQUASH,
     edge: 'floor' | 'ceiling' | 'left' | 'right' = 'floor',
   ): void => {
-    if (typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    if (prefersReducedMotion(view)) return
     shape.squashAnimation?.cancel()
     const layer = shape.squashLayer
     layer.style.transform = ''
-    const visualEdge = shape.facing === 'right'
-      ? (edge === 'left' ? 'right' : edge === 'right' ? 'left' : edge)
-      : edge
-    const originMap: Readonly<Record<'floor' | 'ceiling' | 'left' | 'right', string>> = {
-      floor: '50% 100%',
-      ceiling: '50% 0%',
-      left: '0% 50%',
-      right: '100% 50%',
-    }
-    layer.style.transformOrigin = originMap[visualEdge]
+    const visualEdge = shape.facing === 'right' ? (edge === 'left' ? 'right' : edge === 'right' ? 'left' : edge) : edge
+    layer.style.transformOrigin = SQUASH_ORIGINS[visualEdge]
     if (typeof layer.animate !== 'function') return
     const horizontal = edge === 'left' || edge === 'right'
     const frames = Array.from({ length: 21 }, (_, index) => {
       const primary = squashScale(index / 20, depth)
       const secondary = 1 / Math.sqrt(Math.max(0.25, primary))
-      const sx = Math.round((horizontal ? primary : secondary) * 10_000) / 10_000
-      const sy = Math.round((horizontal ? secondary : primary) * 10_000) / 10_000
+      const sx = round4(horizontal ? primary : secondary)
+      const sy = round4(horizontal ? secondary : primary)
       return { transform: `scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`, offset: index / 20 }
     })
-    try {
+    runPetClientBestEffort('landing-squash-waapi', () => {
       shape.squashAnimation = layer.animate(frames, { duration: SQ_DURATION_MS, easing: 'linear' })
-    } catch { /* 旧版渲染器不支持 WAAPI 时保持无挤压。 */ }
+    })
     container.dataset.petSquash = String(depth)
     if (squashTimer !== undefined) clearTimeout(squashTimer)
     squashTimer = setTimeout(() => {
@@ -401,9 +400,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
 
   const resumeAfterMotion = (shape: TShape, deferredReaction?: PetAffectReaction): void => {
     if (shape.sleep !== 'awake') return
-    if (deferredReaction !== undefined && host.playReactionClip?.(shape, deferredReaction) === true) {
-      return
-    }
+    if (deferredReaction !== undefined && host.playReactionClip?.(shape, deferredReaction) === true) return
     resumeWork(shape)
   }
 
@@ -418,28 +415,24 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     const box = bodyBox(shape)
     const space = motionSpace(box)
     if (space.areas.length === 0) return false
-    const normalScreen = getNormalScreen()
-    const normalWindow = getNormalWindow()
-    const windowX = origin?.x ?? normalScreen.x
-    const windowY = origin?.y ?? normalScreen.y
-    const x = windowX + box.offsetX
-    const y = windowY + box.offsetY
+    const normalScreen = getNormalScreen(), normalWindow = getNormalWindow()
+    const x = (origin?.x ?? normalScreen.x) + box.offsetX
+    const y = (origin?.y ?? normalScreen.y) + box.offsetY
     cancelMotionFrame(shape)
     let clipCommandId = preservedClipCommandId !== undefined && preservedClipCommandId === shape.ambient
-      ? preservedClipCommandId
-      : undefined
+      ? preservedClipCommandId : undefined
     if (clipCommandId === undefined && shape.sleep === 'awake') {
       const dragAction = chooseDrag(shape.appearance.catalog.actions)
-      if (dragAction !== undefined && playLocal(shape, dragAction, true)) {
-        clipCommandId = shape.ambient
-      }
+      if (dragAction !== undefined && playLocal(shape, dragAction, true)) clipCommandId = shape.ambient
     }
     const now = performance.now()
     const lockScreen = shape.behavior.switches.lockScreen ? screenOfBox(space, x, y) : -1
     const motion: Motion = {
-      kind: 'flight', clipCommandId, x, y, vx, vy, last: now, previousGrounded: false, lockScreen, body: box,
-      width: normalWindow.width, height: normalWindow.height, started: now, shakeUntil: 0,
+      kind: 'flight', clipCommandId, x, y, vx, vy, last: now, previousGrounded: false, lockScreen,
+      body: box, width: normalWindow.width, height: normalWindow.height, started: now, shakeUntil: 0,
     }
+    let cachedDisplays = getDisplays()
+    let cachedSpace = space
     let deferredWallReaction: PetAffectReaction | undefined
     shape.motion = motion
     publishMotion()
@@ -447,18 +440,19 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     const step = (frameTime: number): void => {
       if (shape.disposed || shape !== getCurrent() || shape.motion !== motion) return
       shape.motionFrame = undefined
-      const rawDt = (frameTime - motion.last) / 1000
-      const dt = Math.min(Math.max(rawDt, 0), MAX_STEP_DT)
+      const dt = Math.min(Math.max((frameTime - motion.last) / 1000, 0), MAX_STEP_DT)
       motion.last = frameTime
-      const currentSpace = motionSpace(motion.body)
+      const latestDisplays = getDisplays()
+      if (latestDisplays.length === 0 || latestDisplays !== cachedDisplays) {
+        cachedDisplays = latestDisplays
+        cachedSpace = motionSpace(motion.body)
+      }
+      const currentSpace = cachedSpace
       const physics = toPhysicsParams(shape.behavior.physics)
       const fallingVy = motion.vy
       const substeps = throwSubsteps(motion.vx, motion.vy, dt)
       const stepDt = dt / substeps
-      let anyBounced = false
-      let strongestHit: ThrowHit | null = null
-      let floorImpactSpeed = 0
-      let prevVy = motion.vy
+      let anyBounced = false, strongestHit: ThrowHit | null = null, floorImpactSpeed = 0, prevVy = motion.vy
       let result = throwStepRegion(motion, stepDt, currentSpace, physics, motion.lockScreen)
       for (let index = 0; index < substeps; index++) {
         if (index > 0) {
@@ -469,18 +463,12 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
         if (!result.bounced) continue
         anyBounced = true
         const stepHit = result.hit
-        if (stepHit !== null && (strongestHit === null || stepHit.speed > strongestHit.speed)) {
-          strongestHit = stepHit
-        }
+        if (stepHit !== null && (strongestHit === null || stepHit.speed > strongestHit.speed)) strongestHit = stepHit
         if (result.contacts.includes('floor')) {
-          const hitFloorSpeed = stepHit?.edge === 'floor' ? stepHit.speed : 0
-          floorImpactSpeed = Math.max(floorImpactSpeed, Math.abs(prevVy), hitFloorSpeed)
+          floorImpactSpeed = Math.max(floorImpactSpeed, Math.abs(prevVy), stepHit?.edge === 'floor' ? stepHit.speed : 0)
         }
       }
-      motion.x = result.x
-      motion.y = result.y
-      motion.vx = result.vx
-      motion.vy = result.vy
+      motion.x = result.x; motion.y = result.y; motion.vx = result.vx; motion.vy = result.vy
       if (anyBounced && shape.behavior.physics.collisionShake && strongestHit !== null && strongestHit.speed >= 500) {
         motion.shakeUntil = frameTime + 80
       }
@@ -490,8 +478,7 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       publishMotion()
       const screenBounds = currentSpace.bounds[result.screen] ?? currentSpace.bounds[0]
       const grounded = screenBounds !== undefined && result.y >= screenBounds.maxY - 1
-      const hitFloorThisFrame = floorImpactSpeed > 0 || (anyBounced && grounded)
-      if (hitFloorThisFrame && !motion.previousGrounded) {
+      if ((floorImpactSpeed > 0 || (anyBounced && grounded)) && !motion.previousGrounded) {
         const impact = floorImpactSpeed > 0 ? floorImpactSpeed : fallingVy
         startSquash(shape, landingSquash(impact), 'floor')
         onBounceSound?.('floor', impact)
@@ -501,22 +488,16 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
         onBounceSound?.(strongestHit.edge, strongestHit.speed)
       }
       motion.previousGrounded = grounded
-      if (anyBounced && strongestHit !== null && strongestHit.speed >= 650) {
-        const nowBounce = Date.now()
-        if (nowBounce - lastDizzyBounceAt >= 3500) {
-          lastDizzyBounceAt = nowBounce
-          const wallReaction = onWallImpact(strongestHit.speed)
-          applyAffectReaction(shape, wallReaction, { skipClip: true })
-          if (wallReaction.preferredActions.length > 0) {
-            deferredWallReaction = wallReaction
-          }
-          onWallImpactEmote?.()
-        }
+      if (anyBounced && strongestHit !== null && strongestHit.speed >= 650 && Date.now() - lastDizzyBounceAt >= 3500) {
+        lastDizzyBounceAt = Date.now()
+        const wallReaction = onWallImpact(strongestHit.speed)
+        applyAffectReaction(shape, wallReaction, { skipClip: true })
+        if (wallReaction.preferredActions.length > 0) deferredWallReaction = wallReaction
+        onWallImpactEmote?.()
       }
       if (anyBounced && strongestHit !== null && strongestHit.edge !== 'floor') {
-        console.log(
-          `[avenlo-pet] bounce ${strongestHit.edge} speed=${Math.round(strongestHit.speed)} vx=${Math.round(motion.vx)} vy=${Math.round(motion.vy)}`,
-        )
+        console.log(`[avenlo-pet] bounce ${strongestHit.edge} speed=${Math.round(strongestHit.speed)} `
+          + `vx=${Math.round(motion.vx)} vy=${Math.round(motion.vy)}`)
       }
       if (result.atRest || frameTime - motion.started > 15000) {
         stopMotion(shape)
@@ -531,22 +512,16 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     return true
   }
 
-  const videoListCache = new WeakMap<object, readonly HTMLVideoElement[]>()
   const resolveActiveVideo = (shape: TShape): HTMLVideoElement | null => {
     let videos = videoListCache.get(shape)
     if (videos === undefined || videos.length === 0 || videos.some(el => !el.isConnected)) {
       videos = Array.from(shape.element.querySelectorAll<HTMLVideoElement>('video'))
       videoListCache.set(shape, videos)
     }
-    let fallbackFront: HTMLVideoElement | null = null
-    let fallbackAnySrc: HTMLVideoElement | null = null
-    let first: HTMLVideoElement | null = null
-    for (let i = 0; i < videos.length; i += 1) {
-      const element = videos[i]
-      if (element === undefined) continue
-      if (first === null) first = element
-      const hasSrc = element.currentSrc !== ''
-      const isFront = element.classList.contains('is-front')
+    let fallbackFront: HTMLVideoElement | null = null, fallbackAnySrc: HTMLVideoElement | null = null, first: HTMLVideoElement | null = null
+    for (const element of videos) {
+      first ??= element
+      const hasSrc = element.currentSrc !== '', isFront = element.classList.contains('is-front')
       if (!isFront && hasSrc) return element
       if (fallbackAnySrc === null && hasSrc) fallbackAnySrc = element
       if (fallbackFront === null && isFront) fallbackFront = element
@@ -556,28 +531,21 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
 
   const startMove = (shape: TShape, movement: PetMovement): void => {
     if (shape.disposed || shape !== getCurrent() || shape.sleep !== 'awake' || shape.motion !== undefined) return
-    const box = bodyBox(shape)
-    const normalScreen = getNormalScreen()
-    const normalWindow = getNormalWindow()
+    const box = bodyBox(shape), normalScreen = getNormalScreen(), normalWindow = getNormalWindow()
     const scale = box.width / PET_REF_WIDTH
     const centerX = normalScreen.x + box.offsetX + box.width / 2
     const centerY = normalScreen.y + box.offsetY + box.height / 2
     const allAreas = workAreas()
-    const index = indexAtPoint(allAreas, centerX, centerY)
-    const areas = shape.behavior.switches.lockScreen
-      ? [requireLayoutItem(allAreas[index >= 0 ? index : nearestIndex(allAreas, centerX, centerY)])]
-      : allAreas
+    const areas = shape.behavior.switches.lockScreen ? [requireItem(pickWorkArea(allAreas, centerX, centerY))] : allAreas
     const plan = planTravel({
       centerX, centerY, areas, bodyWidth: box.width, margin: movement.margin,
-      dir: shape.facing === 'right' ? 1 : -1,
-      minDist: movement.minDist * scale, maxDist: movement.maxDist * scale, random: Math.random,
+      dir: shape.facing === 'right' ? 1 : -1, minDist: movement.minDist * scale, maxDist: movement.maxDist * scale, random: Math.random,
     })
     if (plan === null) { resumeWork(shape); return }
     const nominal = Math.max(0.1, movement.leadSec + 1.5 + movement.tailSec)
     const wallStartedAt = Date.now()
     const motion: Motion = {
-      kind: 'move', fromX: normalScreen.x, fromY: normalScreen.y,
-      toX: plan.targetCenterX - box.width / 2 - box.offsetX,
+      kind: 'move', fromX: normalScreen.x, fromY: normalScreen.y, toX: plan.targetCenterX - box.width / 2 - box.offsetX,
       started: performance.now(), lead: movement.leadSec * 1000, tail: movement.tailSec * 1000,
       nominal: nominal * 1000, width: normalWindow.width, height: normalWindow.height,
     }
@@ -587,28 +555,17 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     const step = (frameTime: number): void => {
       if (shape.disposed || shape !== getCurrent() || shape.motion !== motion) return
       shape.motionFrame = undefined
-      const video = resolveActiveVideo(shape)
-      const mediaDuration = video !== null && Number.isFinite(video.duration) && video.duration > 0
-        ? video.duration * 1000 : undefined
-      const duration = mediaDuration ?? motion.nominal
-      const frameElapsed = Math.max(0, frameTime - motion.started)
-      const wallElapsed = Math.max(frameElapsed, Date.now() - wallStartedAt)
-      const canUseMediaTime = mediaDuration !== undefined
-        && video !== null
+      const video = resolveActiveVideo(shape), mediaDuration = getMediaDurationMs(video), duration = mediaDuration ?? motion.nominal
+      const wallElapsed = Math.max(Math.max(0, frameTime - motion.started), Date.now() - wallStartedAt)
+      const useMedia = mediaDuration !== undefined && video !== null
         && (video.ended || (!video.paused && Number.isFinite(video.currentTime) && video.currentTime > 0))
-      const elapsed = canUseMediaTime
-        ? (video.ended ? mediaDuration : video.currentTime * 1000)
-        : wallElapsed
-      const maxWallMs = Math.max(duration + 1_500, motion.nominal * 2, 10_000)
-      const timedOut = wallElapsed >= maxWallMs
+      const elapsed = useMedia ? (video.ended ? mediaDuration : video.currentTime * 1000) : wallElapsed
+      const timedOut = wallElapsed >= Math.max(duration + 1_500, motion.nominal * 2, 10_000)
       const travel = Math.max(1, duration - motion.lead - motion.tail)
-      let progress = 1
-      if (!timedOut) {
-        if (elapsed < motion.lead) progress = 0
-        else if (elapsed < motion.lead + travel) progress = (elapsed - motion.lead) / travel
-      }
-      const x = motion.fromX + (motion.toX - motion.fromX) * progress
-      moveWindow(shape, x, motion.fromY, motion.width, motion.height, true)
+      const progress = timedOut ? 1
+        : elapsed < motion.lead ? 0
+          : elapsed < motion.lead + travel ? (elapsed - motion.lead) / travel : 1
+      moveWindow(shape, motion.fromX + (motion.toX - motion.fromX) * progress, motion.fromY, motion.width, motion.height, true)
       publishMotion()
       if (timedOut || progress >= 1 || elapsed > duration + 50) {
         stopMotion(shape)
@@ -629,180 +586,91 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
       stopMotion(shape)
     }
     clearWalkReturn(true)
+    const box = bodyBox(shape), normalScreen = getNormalScreen(), normalWindow = getNormalWindow()
+    const area = pickWorkArea(workAreas(), target.x, target.y)
+    const rawToX = target.x - box.width / 2 - box.offsetX, rawToY = target.y - box.height / 2 - box.offsetY
+    const clampedToX = area ? clamp(rawToX, area.x - box.offsetX, area.x + area.width - box.width - box.offsetX) : rawToX
+    const clampedToY = area ? clamp(rawToY, area.y - box.offsetY, area.y + area.height - box.height - box.offsetY) : rawToY
+    const originX = normalScreen.x, originY = normalScreen.y
 
-    const box = bodyBox(shape)
-    const normalScreen = getNormalScreen()
-    const normalWindow = getNormalWindow()
-    const areas = workAreas()
-    const targetIdx = indexAtPoint(areas, target.x, target.y)
-    const area = areas[targetIdx >= 0 ? targetIdx : nearestIndex(areas, target.x, target.y)]
-    const rawToX = target.x - box.width / 2 - box.offsetX
-    const rawToY = target.y - box.height / 2 - box.offsetY
-    const clampedToX = area === undefined
-      ? rawToX
-      : Math.max(area.x - box.offsetX, Math.min(rawToX, area.x + area.width - box.width - box.offsetX))
-    const clampedToY = area === undefined
-      ? rawToY
-      : Math.max(area.y - box.offsetY, Math.min(rawToY, area.y + area.height - box.height - box.offsetY))
-    const originX = normalScreen.x
-    const originY = normalScreen.y
-
-    const updateFacingForDelta = (dx: number): void => {
-      if (Math.abs(dx) <= 4) return
-      const desired: 'left' | 'right' = dx > 0 ? 'right' : 'left'
-      if (shape.facing !== desired) {
-        shape.facing = desired
-        shape.element.style.transform = desired === 'right' ? 'scaleX(-1)' : ''
-      }
-    }
-
-    const runSegment = (
-      fromX: number,
-      fromY: number,
-      toX: number,
-      toY: number,
-      returning: boolean,
-    ): void => {
+    const runSegment = (fromX: number, fromY: number, toX: number, toY: number, returning: boolean): void => {
       if (shape.disposed || shape !== getCurrent() || shape.sleep !== 'awake') return
-      updateFacingForDelta(toX - fromX)
+      if (Math.abs(toX - fromX) > 4) setShapeFacing(shape, toX - fromX > 0 ? 'right' : 'left')
       const clipCommandId = target.onStartClip?.(returning)
       const dist = Math.hypot(toX - fromX, toY - fromY)
-      const leadMs = Math.max(0, (target.leadSec ?? 0) * 1000)
-      const tailMs = Math.max(0, (target.tailSec ?? 0) * 1000)
-      const travelBodyMs = dist < 1 ? 0 : Math.max(450, Math.min(4500, Math.round((dist / 240) * 1000)))
+      const leadMs = Math.max(0, (target.leadSec ?? 0) * 1000), tailMs = Math.max(0, (target.tailSec ?? 0) * 1000)
+      const travelBodyMs = dist < 1 ? 0 : clamp(Math.round((dist / 240) * 1000), 450, 4500)
       const durationMs = Math.max(1, leadMs + travelBodyMs + tailMs)
-      const startedAt = performance.now()
       const wallStartedAt = Date.now()
-      let lastWallAt = wallStartedAt
-      let lastVideoSec: number | undefined
-      let gaitClockMs = 0
-      let maxProgress = 0
-
+      let lastWallAt = wallStartedAt, lastVideoSec: number | undefined, gaitClockMs = 0, maxProgress = 0
       walkCancelCallback = target.onCancel
-      const motion: Motion = {
-        kind: 'walk-to',
-        fromX,
-        fromY,
-        toX,
-        toY,
-        originX,
-        originY,
-        started: startedAt,
-        durationMs,
-        width: normalWindow.width,
-        height: normalWindow.height,
-        returning,
-        ...(target.taskId === undefined ? {} : { taskId: target.taskId }),
-        ...(target.priority === undefined ? {} : { priority: target.priority }),
-        ...(clipCommandId === undefined ? {} : { clipCommandId }),
-      }
+      const motion: Motion = pickDefined({
+        kind: 'walk-to' as const, fromX, fromY, toX, toY, originX, originY, started: performance.now(),
+        durationMs, width: normalWindow.width, height: normalWindow.height, returning,
+        taskId: target.taskId, priority: target.priority, clipCommandId,
+      })
       shape.motion = motion
       publishMotion()
 
       const finishSegment = (): void => {
         walkCancelCallback = undefined
-        const runningClipId = motion.clipCommandId
         cancelMotionFrame(shape)
         shape.motion = undefined
-        if (runningClipId !== undefined && runningClipId === shape.ambient) {
-          stopAmbient(shape)
-          if (shape === getCurrent()) delete container.dataset.petAction
-        }
+        clearClipAmbient(shape, motion.clipCommandId)
         publishMotion()
         moveWindow(shape, toX, toY, motion.width, motion.height, false)
         if (!returning) {
           target.onArrive?.()
-          if (
-            target.returnAfterMs !== undefined
-            && target.returnAfterMs > 0
-            && !shape.disposed
-            && shape === getCurrent()
-          ) {
+          if (target.returnAfterMs !== undefined && target.returnAfterMs > 0 && !shape.disposed && shape === getCurrent()) {
             walkCancelCallback = target.onCancel
             walkReturnTimer = setTimeout(() => {
               walkReturnTimer = undefined
               if (shape.disposed || shape !== getCurrent() || shape.sleep !== 'awake' || shape.motion !== undefined) {
-                const cb = walkCancelCallback
-                walkCancelCallback = undefined
-                cb?.()
-                return
+                const cb = walkCancelCallback; walkCancelCallback = undefined; cb?.(); return
               }
               runSegment(toX, toY, originX, originY, true)
             }, target.returnAfterMs)
-          } else {
-            resumeAfterMotion(shape)
-          }
+          } else { resumeAfterMotion(shape) }
         } else {
           target.onReturn?.()
           resumeAfterMotion(shape)
         }
       }
-
-      if (dist < 1) {
-        finishSegment()
-        return
-      }
-
+      if (dist < 1) { finishSegment(); return }
       const step = (frameTime: number): void => {
         if (shape.disposed || shape !== getCurrent() || shape.motion !== motion) return
         shape.motionFrame = undefined
-        const nowWall = Date.now()
-        const wallDt = Math.max(0, Math.min(100, nowWall - lastWallAt))
+        const nowWall = Date.now(), wallDt = clamp(nowWall - lastWallAt, 0, 100)
         lastWallAt = nowWall
         const wallElapsed = Math.max(frameTime - motion.started, nowWall - wallStartedAt)
-        const video = resolveActiveVideo(shape)
-        const mediaDuration = video !== null && Number.isFinite(video.duration) && video.duration > 0
-          ? video.duration * 1000
-          : undefined
-        const playingVideo = video !== null
-          && mediaDuration !== undefined
-          && !video.paused
-          && Number.isFinite(video.currentTime)
-          && video.currentTime > 0
-          ? { element: video, durationMs: mediaDuration }
-          : undefined
-        if (playingVideo !== undefined) {
-          const curSec = playingVideo.element.currentTime
-          if (lastVideoSec !== undefined) {
-            const deltaMs = curSec >= lastVideoSec
-              ? (curSec - lastVideoSec) * 1000
-              : Math.max(0, playingVideo.durationMs - lastVideoSec * 1000 + curSec * 1000)
-            gaitClockMs += Math.min(250, deltaMs > 0 ? deltaMs : wallDt)
-          } else {
-            gaitClockMs += wallDt
-          }
+        const video = resolveActiveVideo(shape), mediaDuration = getMediaDurationMs(video)
+        const playing = video !== null && mediaDuration !== undefined && !video.paused
+          && Number.isFinite(video.currentTime) && video.currentTime > 0
+        if (playing) {
+          const curSec = video.currentTime
+          const deltaMs = lastVideoSec === undefined ? wallDt
+            : curSec >= lastVideoSec ? (curSec - lastVideoSec) * 1000
+              : Math.max(0, mediaDuration - lastVideoSec * 1000 + curSec * 1000)
+          gaitClockMs += Math.min(250, deltaMs > 0 ? deltaMs : wallDt)
           lastVideoSec = curSec
-        } else {
-          lastVideoSec = undefined
-          gaitClockMs += wallDt
-        }
+        } else { lastVideoSec = undefined; gaitClockMs += wallDt }
         const cycleMs = mediaDuration ?? 900
-        const gaitPhase = playingVideo !== undefined
-          ? ((playingVideo.element.currentTime * 1000) % cycleMs) / cycleMs
-          : (gaitClockMs % cycleMs) / cycleMs
-        const maxWallMs = Math.max(durationMs + 1_500, 10_000)
-        const timedOut = wallElapsed >= maxWallMs
+        const gaitPhase = ((playing ? video.currentTime * 1000 : gaitClockMs) % cycleMs) / cycleMs
+        const timedOut = wallElapsed >= Math.max(durationMs + 1_500, 10_000)
         let progress = 1
         if (!timedOut) {
           const effectiveElapsed = Math.max(gaitClockMs, wallElapsed)
-          if (effectiveElapsed < leadMs) {
-            progress = 0
-          } else if (effectiveElapsed < leadMs + travelBodyMs && travelBodyMs > 0) {
+          if (effectiveElapsed < leadMs) progress = 0
+          else if (effectiveElapsed < leadMs + travelBodyMs && travelBodyMs > 0) {
             const raw = (effectiveElapsed - leadMs) / travelBodyMs
             const smooth = raw * raw * (3 - 2 * raw)
-            const gaitWave = 0.035 * Math.sin(gaitPhase * Math.PI * 2) * Math.sin(raw * Math.PI)
-            progress = Math.max(maxProgress, Math.min(1, smooth + gaitWave))
+            progress = clamp(smooth + 0.035 * Math.sin(gaitPhase * Math.PI * 2) * Math.sin(raw * Math.PI), maxProgress, 1)
           }
         }
         maxProgress = Math.max(maxProgress, progress)
-        const nextX = fromX + (toX - fromX) * progress
-        const nextY = fromY + (toY - fromY) * progress
-        moveWindow(shape, nextX, nextY, motion.width, motion.height, true)
+        moveWindow(shape, fromX + (toX - fromX) * progress, fromY + (toY - fromY) * progress, motion.width, motion.height, true)
         publishMotion()
-        if (timedOut || progress >= 1) {
-          finishSegment()
-          return
-        }
+        if (timedOut || progress >= 1) { finishSegment(); return }
         shape.motionFrame = view.requestAnimationFrame(step)
       }
       shape.motionFrame = view.requestAnimationFrame(step)
@@ -813,25 +681,18 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
   }
 
   const returnHome = (shape: TShape): void => {
-    const home = shape.behavior.home
-    const normalScreen = getNormalScreen()
-    const normalWindow = getNormalWindow()
-    let x = normalScreen.x
-    let y = normalScreen.y
+    const home = shape.behavior.home, normalScreen = getNormalScreen(), normalWindow = getNormalWindow()
+    let x = normalScreen.x, y = normalScreen.y
     if (home !== undefined) {
-      const areas = workAreas()
-      const panels = displayPanels()
-      const centerX = normalScreen.x + normalWindow.width / 2
-      const centerY = normalScreen.y + normalWindow.height / 2
-      const hit = indexAtPoint(panels, centerX, centerY)
-      const area = areas[hit >= 0 ? hit : nearestIndex(panels, centerX, centerY)]
+      const areas = workAreas(), panels = displayPanels()
+      const cx = normalScreen.x + normalWindow.width / 2, cy = normalScreen.y + normalWindow.height / 2
+      const hit = indexAtPoint(panels, cx, cy)
+      const area = areas[hit >= 0 ? hit : nearestIndex(panels, cx, cy)]
       if (area !== undefined) {
         const maxX = Math.max(area.x, area.x + area.width - normalWindow.width)
         const maxY = Math.max(area.y, area.y + area.height - normalWindow.height)
-        x = home.anchor.endsWith('right') ? maxX - home.offsetX : area.x + home.offsetX
-        y = home.anchor.startsWith('bottom') ? maxY - home.offsetY : area.y + home.offsetY
-        x = Math.max(area.x, Math.min(maxX, x))
-        y = Math.max(area.y, Math.min(maxY, y))
+        x = clamp(home.anchor.endsWith('right') ? maxX - home.offsetX : area.x + home.offsetX, area.x, maxX)
+        y = clamp(home.anchor.startsWith('bottom') ? maxY - home.offsetY : area.y + home.offsetY, area.y, maxY)
       }
     }
     stopMotion(shape)
@@ -851,59 +712,48 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
     motion.last = Math.max(frameTime, motion.last)
     let { x, y, targetX, targetY } = motion
     if (shape.behavior.switches.lockScreen) {
-      const areas = workAreas()
-      const startX = motion.startWindowX + motion.width / 2
-      const startY = motion.startWindowY + motion.height / 2
-      const index = indexAtPoint(areas, startX, startY)
-      const area = areas[index >= 0 ? index : nearestIndex(areas, startX, startY)]
+      const latestDisplays = getDisplays()
+      if (motion.lockDisplays !== latestDisplays || latestDisplays.length === 0) {
+        motion.lockDisplays = latestDisplays
+        motion.lockArea = pickWorkArea(workAreas(), motion.startWindowX + motion.width / 2, motion.startWindowY + motion.height / 2)
+      }
+      const area = motion.lockArea
       if (area !== undefined) {
-        const right = area.x + area.width - motion.width
-        const bottom = area.y + area.height - motion.height
-        x = Math.max(area.x, Math.min(x, right))
-        y = Math.max(area.y, Math.min(y, bottom))
-        targetX = Math.max(area.x, Math.min(targetX, right))
-        targetY = Math.max(area.y, Math.min(targetY, bottom))
+        const right = area.x + area.width - motion.width, bottom = area.y + area.height - motion.height
+        x = clamp(x, area.x, right); y = clamp(y, area.y, bottom)
+        targetX = clamp(targetX, area.x, right); targetY = clamp(targetY, area.y, bottom)
       }
     }
     const follow = immediate ? 1 : -Math.expm1(-(24 + 48 * shape.behavior.physics.force) * dt)
-    x += (targetX - x) * follow
-    y += (targetY - y) * follow
+    x += (targetX - x) * follow; y += (targetY - y) * follow
     const settled = Math.round(x) === Math.round(targetX) && Math.round(y) === Math.round(targetY)
     if (settled) { x = targetX; y = targetY }
     const moved = Math.round(x) !== Math.round(motion.x) || Math.round(y) !== Math.round(motion.y)
-    motion.vx = dt > 0 ? (x - motion.x) / dt : 0
-    motion.vy = dt > 0 ? (y - motion.y) / dt : 0
-    motion.x = x
-    motion.y = y
+    motion.vx = dt > 0 ? (x - motion.x) / dt : 0; motion.vy = dt > 0 ? (y - motion.y) / dt : 0
+    motion.x = x; motion.y = y
     if (moved) {
-      motion.pendingTransientCommit = !settled
-      moveWindow(shape, x, y, motion.width, motion.height, !settled)
+      motion.pendingTransientCommit = true
+      if (!immediate) moveWindow(shape, x, y, motion.width, motion.height, true)
+      else host.positionAnchor?.(Math.round(x), Math.round(y))
     }
-    if (motion.dragging) {
-      const targetTiltDeg = Math.max(-14, Math.min(14, motion.vx / 140))
-      const tiltAlpha = immediate ? 1 : 1 - Math.exp(-dt / 0.055)
-      motion.tiltDeg += (targetTiltDeg - motion.tiltDeg) * tiltAlpha
+    if (motion.dragging && !immediate) {
+      const targetTiltDeg = clamp(motion.vx / 140, -14, 14)
+      motion.tiltDeg += (targetTiltDeg - motion.tiltDeg) * (1 - Math.exp(-dt / 0.055))
       const visualTiltDeg = motion.tiltDeg * (shape.facing === 'right' ? -1 : 1)
-      shape.squashLayer.style.transformOrigin = '50% 20%'
-      shape.squashLayer.style.transform = Math.abs(visualTiltDeg) > 0.05 ? `rotateZ(${visualTiltDeg.toFixed(2)}deg)` : ''
+      if (motion.tiltOriginSet !== true) { motion.tiltOriginSet = true; shape.squashLayer.style.transformOrigin = '50% 20%' }
+      const nextTilt = Math.abs(visualTiltDeg) > 0.05 ? `rotateZ(${visualTiltDeg.toFixed(2)}deg)` : ''
+      if (nextTilt !== motion.lastTiltTransform) { motion.lastTiltTransform = nextTilt; shape.squashLayer.style.transform = nextTilt }
       if (motion.sling && setSlingshotLine !== undefined) {
-        const box = bodyBox(shape)
-        const vp = getViewport?.() ?? { x: 0, y: 0 }
-        const curCenterX = motion.x + box.offsetX + box.width / 2
-        const curCenterY = motion.y + box.offsetY + box.height / 2
-        const pullDist = Math.hypot(curCenterX - motion.anchorX, curCenterY - motion.anchorY)
+        const box = motion.bodyMetrics ?? bodyBox(shape), vp = getViewport?.() ?? { x: 0, y: 0 }
+        const cx = motion.x + box.offsetX + box.width / 2, cy = motion.y + box.offsetY + box.height / 2
         setSlingshotLine({
-          anchorX: motion.anchorX - vp.x,
-          anchorY: motion.anchorY - vp.y,
-          currentX: curCenterX - vp.x,
-          currentY: curCenterY - vp.y,
-          power: slingshotPower(pullDist, box.width),
+          anchorX: motion.anchorX - vp.x, anchorY: motion.anchorY - vp.y, currentX: cx - vp.x, currentY: cy - vp.y,
+          power: slingshotPower(Math.hypot(cx - motion.anchorX, cy - motion.anchorY), box.width),
         })
       }
     }
     publishMotion()
-    const tiltSettled = !motion.dragging || Math.abs(motion.tiltDeg) < 0.08
-    if (!settled || !tiltSettled) {
+    if (!immediate && (!settled || (motion.dragging && Math.abs(motion.tiltDeg) >= 0.08))) {
       shape.motionFrame = view.requestAnimationFrame((time) => { dragStep(shape, motion, time) })
     }
   }
@@ -911,127 +761,84 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
   const finishDrag = (shape: TShape, cancelled: boolean, clearDragPointer: () => void): void => {
     const motion = dragMotion()
     if (motion === undefined) return
-    const wasDragging = motion.dragging
-    const preservedClipCommandId = motion.clipCommandId
-    const now = performance.now()
-    if (wasDragging && !cancelled && shape.motionFrame !== undefined) {
-      cancelMotionFrame(shape)
-      dragStep(shape, motion, now, true)
+    const wasDragging = motion.dragging, preservedClipCommandId = motion.clipCommandId, now = performance.now()
+    if (wasDragging && !cancelled && shape.motionFrame !== undefined) { cancelMotionFrame(shape); dragStep(shape, motion, now, true) }
+    const releasePointerCapture = (): void => {
+      if (motion.pointerId !== undefined && typeof body.hasPointerCapture === 'function' && body.hasPointerCapture(motion.pointerId)) {
+        runPetClientBestEffort('motion-release-pointer-capture', () => { body.releasePointerCapture(motion.pointerId as number) })
+      }
     }
-    const commitDragPlacementIfNeeded = (): void => {
-      if (motion.pendingTransientCommit === true) {
-        motion.pendingTransientCommit = false
+    const commitRestingPosition = (forceIfMoved: boolean): void => {
+      const normalScreen = getNormalScreen()
+      const displaced = forceIfMoved
+        && (Math.round(motion.x) !== Math.round(normalScreen.x) || Math.round(motion.y) !== Math.round(normalScreen.y))
+      if (motion.pendingTransientCommit !== true && !displaced) return
+      motion.pendingTransientCommit = false
+      if (!shape.disposed && shape === getCurrent()) {
         moveWindow(shape, motion.x, motion.y, motion.width, motion.height, false)
       }
     }
-    if (!wasDragging) {
-      commitDragPlacementIfNeeded()
-      stopMotion(shape)
-      if (motion.pointerId !== undefined && typeof body.hasPointerCapture === 'function' && body.hasPointerCapture(motion.pointerId)) {
-        try { body.releasePointerCapture(motion.pointerId) } catch { /* 已由系统释放。 */ }
-      }
-      clearDragPointer()
-      syncInput()
-      return
+    const finalize = (shouldResume: boolean): void => {
+      commitRestingPosition(false)
+      stopMotion(shape); releasePointerCapture(); clearDragPointer(); syncInput()
+      if (shouldResume) resumeAfterMotion(shape)
     }
+    if (!wasDragging) { finalize(false); return }
     shape.justDraggedUntil = now + JUST_DRAGGED_MS
-    if (cancelled) {
-      commitDragPlacementIfNeeded()
-      stopMotion(shape)
-      if (motion.pointerId !== undefined && typeof body.hasPointerCapture === 'function' && body.hasPointerCapture(motion.pointerId)) {
-        try { body.releasePointerCapture(motion.pointerId) } catch { /* 已由系统释放。 */ }
-      }
-      clearDragPointer()
-      syncInput()
-      resumeAfterMotion(shape)
-      return
-    }
+    if (cancelled) { finalize(true); return }
     let velocity: { vx: number; vy: number } | null
     const physics = toPhysicsParams(shape.behavior.physics)
     if (motion.sling) {
       const box = bodyBox(shape)
-      const centerX = motion.x + box.offsetX + box.width / 2
-      const centerY = motion.y + box.offsetY + box.height / 2
-      const pullX = centerX - motion.anchorX
-      const pullY = centerY - motion.anchorY
-      const distance = Math.hypot(pullX, pullY)
-      const power = slingshotPower(distance, box.width)
+      const pullX = motion.x + box.offsetX + box.width / 2 - motion.anchorX
+      const pullY = motion.y + box.offsetY + box.height / 2 - motion.anchorY
+      const dist = Math.hypot(pullX, pullY), power = slingshotPower(dist, box.width)
       velocity = slingshotVelocity(pullAngle(pullX, pullY), power, physics.throwPower)
-      console.log(
-        `[avenlo-pet] sling dist=${Math.round(distance)} power=${power.toFixed(2)} vx=${Math.round(velocity.vx)} vy=${Math.round(velocity.vy)}`,
-      )
+      console.log(`[avenlo-pet] sling dist=${Math.round(dist)} power=${power.toFixed(2)} `
+        + `vx=${Math.round(velocity.vx)} vy=${Math.round(velocity.vy)}`)
     } else {
       velocity = estimateReleaseVelocity(motion.trail, now, physics)
       if (velocity !== null) {
-        console.log(
-          `[avenlo-pet] release vx=${Math.round(velocity.vx)} vy=${Math.round(velocity.vy)} |v|=${Math.round(Math.hypot(velocity.vx, velocity.vy))}`,
-        )
+        console.log(`[avenlo-pet] release vx=${Math.round(velocity.vx)} vy=${Math.round(velocity.vy)} `
+          + `|v|=${Math.round(Math.hypot(velocity.vx, velocity.vy))}`)
       } else console.log('[avenlo-pet] release place')
     }
-    const canLaunch = velocity !== null && Math.hypot(velocity.vx, velocity.vy) >= 1
-    if (canLaunch && velocity !== null) {
-      cancelMotionFrame(shape)
-      shape.motion = undefined
-      clearDragTilt(shape, true)
-      setSlingshotLine?.(null)
-      if (motion.pointerId !== undefined && typeof body.hasPointerCapture === 'function' && body.hasPointerCapture(motion.pointerId)) {
-        try { body.releasePointerCapture(motion.pointerId) } catch { /* 已由系统释放。 */ }
-      }
-      clearDragPointer()
+    if (velocity !== null && Math.hypot(velocity.vx, velocity.vy) >= 1) {
+      cancelMotionFrame(shape); shape.motion = undefined; clearDragTilt(shape, true); setSlingshotLine?.(null)
+      releasePointerCapture(); clearDragPointer()
       if (startFlight(shape, velocity.vx, velocity.vy, { x: motion.x, y: motion.y }, preservedClipCommandId)) {
-        syncInput()
-        return
+        syncInput(); return
       }
-      if (preservedClipCommandId !== undefined && preservedClipCommandId === shape.ambient) {
-        stopAmbient(shape)
-        if (shape === getCurrent()) delete container.dataset.petAction
-      }
-      publishMotion()
-      syncInput()
-      resumeAfterMotion(shape)
+      commitRestingPosition(true)
+      clearClipAmbient(shape, preservedClipCommandId)
+      publishMotion(); syncInput(); resumeAfterMotion(shape)
       return
     }
-    commitDragPlacementIfNeeded()
-    stopMotion(shape)
-    if (motion.pointerId !== undefined && typeof body.hasPointerCapture === 'function' && body.hasPointerCapture(motion.pointerId)) {
-      try { body.releasePointerCapture(motion.pointerId) } catch { /* 已由系统释放。 */ }
-    }
-    clearDragPointer()
-    syncInput()
-    resumeAfterMotion(shape)
+    finalize(true)
   }
 
   const beginDragPress = (shape: TShape, event: MouseEvent, onPointerCaptured: (id: number) => void): void => {
     if (shape.motion !== undefined) stopMotion(shape)
-    const now = performance.now()
-    const sling = now - shape.lastPressAt < SLINGSHOT_DOUBLE_MS
+    const now = performance.now(), sling = now - shape.lastPressAt < SLINGSHOT_DOUBLE_MS
     shape.lastPressAt = sling ? 0 : now
-    const metrics = bodyBox(shape)
-    const currentScreen = getCurrentScreen?.() ?? getNormalScreen()
-    const normalWindow = getNormalWindow()
+    const metrics = bodyBox(shape), currentScreen = getCurrentScreen?.() ?? getNormalScreen(), normalWindow = getNormalWindow()
     const pointerId = 'pointerId' in event && typeof event.pointerId === 'number' ? event.pointerId : undefined
-    const motion: Motion = {
+    shape.motion = {
       kind: 'drag', dragging: false, clipCommandId: undefined, startScreenX: event.screenX, startScreenY: event.screenY,
       startWindowX: currentScreen.x, startWindowY: currentScreen.y, x: currentScreen.x, y: currentScreen.y,
       targetX: currentScreen.x, targetY: currentScreen.y, vx: 0, vy: 0, tiltDeg: 0, last: now, trail: [],
       sling, anchorX: currentScreen.x + metrics.offsetX + metrics.width / 2,
-      anchorY: currentScreen.y + metrics.offsetY + metrics.height / 2,
-      pointerId, width: normalWindow.width, height: normalWindow.height,
+      anchorY: currentScreen.y + metrics.offsetY + metrics.height / 2, pointerId, width: normalWindow.width, height: normalWindow.height,
+      bodyMetrics: metrics,
     }
-    shape.motion = motion
     publishMotion()
     if (pointerId !== undefined && typeof body.setPointerCapture === 'function') {
-      try {
-        body.setPointerCapture(pointerId)
-        onPointerCaptured(pointerId)
-      } catch { /* 合成事件没有活动指针；拖动仍由 view 的 pointermove 提供。 */ }
+      runPetClientBestEffort('motion-set-pointer-capture', () => { body.setPointerCapture(pointerId); onPointerCaptured(pointerId) })
     }
   }
 
   const stepDragPointerMove = (shape: TShape, motion: Extract<Motion, { kind: 'drag' }>, event: MouseEvent): void => {
-    const now = performance.now()
-    const dx = event.screenX - motion.startScreenX
-    const dy = event.screenY - motion.startScreenY
+    const now = performance.now(), dx = event.screenX - motion.startScreenX, dy = event.screenY - motion.startScreenY
     if (!motion.dragging) {
       if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return
       motion.dragging = true
@@ -1045,35 +852,20 @@ export function createPetMotionRunner<TShape extends PetMotionShape>(host: PetMo
         const dragAction = chooseDrag(shape.appearance.catalog.actions)
         if (dragAction && playLocal(shape, dragAction, true)) motion.clipCommandId = shape.ambient
       }
-      publishMotion()
-      motion.last = now
-      syncInput()
+      publishMotion(); motion.last = now; syncInput()
     }
     motion.trail.push({ t: now, x: event.screenX, y: event.screenY })
     motion.trail = trimTrail(motion.trail, now)
-    motion.targetX = motion.startWindowX + dx
-    motion.targetY = motion.startWindowY + dy
-    if (shape.motionFrame === undefined) shape.motionFrame = view.requestAnimationFrame((time) => { dragStep(shape, motion, time) })
+    motion.targetX = motion.startWindowX + dx; motion.targetY = motion.startWindowY + dy
+    if (shape.motionFrame === undefined) {
+      if (now - motion.last > 32) motion.last = now - 16.67
+      shape.motionFrame = view.requestAnimationFrame((time) => { dragStep(shape, motion, time) })
+    }
   }
 
   return {
-    clearTimers,
-    publishMotion,
-    cancelMotionFrame,
-    stopMotion,
-    stopMoveOnly,
-    moveWindow,
-    bodyBox,
-    displayPanels,
-    motionSpace,
-    startSquash,
-    startFlight,
-    startMove,
-    startWalkTo,
-    returnHome,
-    dragMotion,
-    finishDrag,
-    beginDragPress,
-    stepDragPointerMove,
+    clearTimers, publishMotion, cancelMotionFrame, stopMotion, stopMoveOnly, moveWindow, bodyBox,
+    displayPanels, motionSpace, startSquash, startFlight, startMove, startWalkTo, returnHome,
+    dragMotion, finishDrag, beginDragPress, stepDragPointerMove,
   }
 }

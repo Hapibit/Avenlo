@@ -4,11 +4,16 @@
  * （Copyright (c) 2026 PC2005-cloud，MIT；原许可保留于 dsh-plugins/dsh-pet/dsh-pet/LICENSE）。
  * 不加载 helper 入口，不改变应用的 GPU、DPI、身份或退出策略。
  */
-import { createRequire } from 'node:module'
 import { isAbsolute } from 'node:path'
 import { BrowserWindow, screen, type Rectangle } from 'electron'
 import type { PetDesktopDisplay, PetDesktopHome, PetDesktopLayout, PetDesktopMessage, PetRendererInputState } from '@deepseek-ai/dsh-avenlo-pet/desktop'
-import { PET_IPC } from './pet-ipc.ts'
+import { excludeWindowFromCapture } from './capture-exclusion.ts'
+import { PET_IPC, reportDesktopMainFallback, runDesktopTeardown } from './pet-ipc.ts'
+import { createWin32ForegroundProbe, type ForegroundWindowInfo } from './pet-window-win32.ts'
+import { loadWin32Koffi } from './win32-koffi.ts'
+
+export { createWin32ForegroundProbe, type ForegroundWindowInfo, type Win32ForegroundApi } from './pet-window-win32.ts'
+export { loadWin32Koffi } from './win32-koffi.ts'
 
 /** 仅由桌面装配根传入的本地入口及 DIP 几何。 */
 export interface PetWindowOptions {
@@ -70,79 +75,28 @@ const BODY_TOP = 0.08
 const BODY_BOTTOM = 0.9
 const VIEWPORT_HORIZONTAL_MARGIN = 700
 const VIEWPORT_VERTICAL_MARGIN = 480
+/** Windows fractional DPI (125%/150%/175%) rounds physical px back to DIP with ±1–3px variance. */
+const VIEWPORT_DPI_TOLERANCE = 3
 const EXTERNAL_DRAG_MAGNET_MARGIN = 20
 const EXTERNAL_DRAG_LEASE_MS = 1000
 const POINTER_INTERVAL_MS = 60
 const OVERLAY_OUTSIDE_MS = 120
 const TOPMOST_REASSERT_MS = 5000
-
+const WINDOW_SUPERVISOR_POLL_MS = 250
 const VK_LBUTTON = 0x01
+
 let cachedWin32ButtonProbe: (() => boolean) | null | undefined
 let customExternalDragProbe: (() => boolean) | undefined
-
-export interface ForegroundWindowInfo {
-  readonly isSelf?: boolean
-  readonly rect: Rectangle
-  readonly isZoomed: boolean
-  readonly title: string
-}
 
 let cachedWin32ForegroundProbe: ((selfWindow: BrowserWindow) => ForegroundWindowInfo | null) | null | undefined
 let customForegroundWindowProbe: (() => ForegroundWindowInfo | null) | undefined
 
-interface Win32KoffiLibrary {
-  func(sig: string): (...args: never[]) => unknown
-}
-
-interface Win32KoffiModule {
-  load(lib: string): Win32KoffiLibrary
-  address?(value: unknown): bigint
-}
-
-function isWin32KoffiModule(value: unknown): value is Win32KoffiModule {
-  return typeof value === 'object' && value !== null && typeof Reflect.get(value, 'load') === 'function'
-}
-
-/**
- * 解析 Windows 物理鼠标按键探测所需的 `koffi` 模块。
- * 开发态优先从当前模块路径解析；打包后的主进程位于 `app.asar/lib/main.js`，
- * 其 `app.asar/node_modules` 仅打包 `dependencies`，故回退到内置运行时 `../dsh/package.json`。
- * @param moduleUrl 当前模块 URL，默认 `import.meta.url`。
- * @param requireFactory `createRequire` 工厂，默认 Node `createRequire`。
- * @returns 已加载的 `koffi` 模块。
- */
-export function loadWin32Koffi(
-  moduleUrl: string = import.meta.url,
-  requireFactory: (from: string | URL) => (id: string) => unknown = createRequire,
-): Win32KoffiModule {
-  try {
-    const localMod = requireFactory(moduleUrl)('koffi')
-    if (!isWin32KoffiModule(localMod)) throw new TypeError('invalid koffi module')
-    return localMod
-  } catch (localError: unknown) {
-    const bundledDshManifest = new URL('../dsh/package.json', moduleUrl)
-    try {
-      const bundledMod = requireFactory(bundledDshManifest)('koffi')
-      if (!isWin32KoffiModule(bundledMod)) throw new TypeError('invalid koffi module')
-      return bundledMod
-    } catch {
-      throw localError
-    }
-  }
-}
-
-/**
- * 注入或清除外拖鼠标按键探测钩子（仅供确定性单测验证磁吸穿透恢复，生产默认走 Win32 GetAsyncKeyState）。
- * @param probe 自定义左键按下探测函数；传 `undefined` 恢复默认。
- */
+/** 注入或清除外拖鼠标按键探测钩子（仅供确定性单测验证磁吸穿透恢复，生产默认走 Win32 GetAsyncKeyState）。 */
 export function setExternalDragButtonProbeForTest(probe?: () => boolean): void {
   customExternalDragProbe = probe
 }
 
-/**
- * 注入或清除 Win32 前景窗口探测钩子（仅供确定性单测验证 window-supervisor 柔和让位）。
- * @param probe 自定义前景窗口探测函数；传 `undefined` 恢复默认。
- */
+/** 注入或清除 Win32 前景窗口探测钩子（仅供确定性单测验证 window-supervisor 柔和让位）。 */
 export function setForegroundWindowProbeForTest(probe?: () => ForegroundWindowInfo | null): void {
   customForegroundWindowProbe = probe
 }
@@ -160,50 +114,27 @@ function readSelfWindowHandle(window: BrowserWindow): bigint | undefined {
   return undefined
 }
 
-/**
- * Minimal Electron `screen` DPI conversion surface used to map Win32 physical pixel rects into DIPs.
- */
+/** Minimal Electron `screen` DPI conversion surface used to map Win32 physical pixel rects into DIPs. */
 export interface PhysicalToDipScreenApi {
   readonly screenToDipPoint?: (point: { x: number; y: number }) => { x: number; y: number }
   readonly screenToDipRect?: (window: BrowserWindow | null, rect: Rectangle) => Rectangle
 }
 
-function isFinitePoint(value: unknown): value is { x: number; y: number } {
-  return value !== null
-    && typeof value === 'object'
-    && 'x' in value
-    && 'y' in value
-    && typeof value.x === 'number'
-    && typeof value.y === 'number'
-    && Number.isFinite(value.x)
-    && Number.isFinite(value.y)
+function hasFiniteNumbers(value: unknown, keys: readonly string[]): boolean {
+  if (value === null || typeof value !== 'object') return false
+  return keys.every((key) => {
+    const field: unknown = Reflect.get(value, key)
+    return typeof field === 'number' && Number.isFinite(field)
+  })
 }
 
-function isFiniteRect(value: unknown): value is Rectangle {
-  return value !== null
-    && typeof value === 'object'
-    && 'x' in value
-    && 'y' in value
-    && 'width' in value
-    && 'height' in value
-    && typeof value.x === 'number'
-    && typeof value.y === 'number'
-    && typeof value.width === 'number'
-    && typeof value.height === 'number'
-    && Number.isFinite(value.x)
-    && Number.isFinite(value.y)
-    && Number.isFinite(value.width)
-    && Number.isFinite(value.height)
-}
+const isFinitePoint = (value: unknown): value is { x: number; y: number } => hasFiniteNumbers(value, ['x', 'y'])
+const isFiniteRect = (value: unknown): value is Rectangle => hasFiniteNumbers(value, ['x', 'y', 'width', 'height'])
 
 /**
  * Convert a Win32 physical-pixel bounding box `(left, top, right, bottom)` into Electron DIP coordinates.
  * Prefers per-corner `screenToDipPoint` so mixed-DPI multi-monitor foreground windows use the scale factor
  * of the monitor they actually occupy instead of the primary monitor, falling back to `screenToDipRect(win, rect)`.
- * @param physical - Physical pixel edges from `GetWindowRect`.
- * @param screenApi - Electron `screen` (or test double) providing DPI helpers.
- * @param win - Owning pet `BrowserWindow` used if only `screenToDipRect` is available.
- * @returns Converted DIP rectangle, or the physical fallback rectangle if DPI APIs are unavailable.
  */
 export function convertPhysicalRectToDip(
   physical: { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number },
@@ -228,7 +159,9 @@ export function convertPhysicalRectToDip(
           height: Math.max(0, bottomRight.y - topLeft.y),
         }
       }
-    } catch { /* Fall through to screenToDipRect when point conversion is unavailable. */ }
+    } catch (error: unknown) {
+      reportDesktopMainFallback('pet-window-dip-point', error, true)
+    }
   }
   if (typeof screenApi.screenToDipRect === 'function') {
     try {
@@ -236,7 +169,9 @@ export function convertPhysicalRectToDip(
       if (isFiniteRect(converted)) {
         return { x: converted.x, y: converted.y, width: converted.width, height: converted.height }
       }
-    } catch { /* Keep physical rect fallback when DPI conversion is unavailable. */ }
+    } catch (error: unknown) {
+      reportDesktopMainFallback('pet-window-dip-rect', error, true)
+    }
   }
   return rect
 }
@@ -248,44 +183,21 @@ function readForegroundWindowInfo(selfWindow: BrowserWindow): ForegroundWindowIn
     try {
       const koffi = loadWin32Koffi()
       const user32 = koffi.load('user32.dll')
-      const getForegroundWindow = user32.func('void * __stdcall GetForegroundWindow()')
-      const getWindowRect = user32.func('bool __stdcall GetWindowRect(void *hWnd, _Out_ int32_t *lpRect)') as (
-        hwnd: unknown,
-        rect: Int32Array,
-      ) => boolean
-      const isZoomed = user32.func('bool __stdcall IsZoomed(void *hWnd)') as (hwnd: unknown) => boolean
-      const getWindowTextW = user32.func(
-        'int __stdcall GetWindowTextW(void *hWnd, _Out_ uint16_t *lpString, int nMaxCount)',
-      ) as (hwnd: unknown, buf: Uint16Array, maxCount: number) => number
-      const addressFn = typeof koffi.address === 'function' ? koffi.address.bind(koffi) : undefined
-      cachedWin32ForegroundProbe = (win: BrowserWindow): ForegroundWindowInfo | null => {
-        const hwnd = getForegroundWindow()
-        if (hwnd === null || hwnd === undefined) return null
-        if (addressFn !== undefined) {
-          const selfHandle = readSelfWindowHandle(win)
-          if (selfHandle !== undefined && selfHandle !== 0n && addressFn(hwnd) === selfHandle) {
-            return { isSelf: true, rect: { x: 0, y: 0, width: 0, height: 0 }, isZoomed: false, title: '' }
-          }
-        }
-        const rectBuf = new Int32Array(4)
-        if (!getWindowRect(hwnd, rectBuf)) return null
-        const left = rectBuf[0] ?? 0
-        const top = rectBuf[1] ?? 0
-        const right = rectBuf[2] ?? 0
-        const bottom = rectBuf[3] ?? 0
-        const rect = convertPhysicalRectToDip({ left, top, right, bottom }, screen, win)
-        const textBuf = new Uint16Array(256)
-        const textLen = Math.max(0, Math.min(255, getWindowTextW(hwnd, textBuf, 256)))
-        let title = ''
-        for (let i = 0; i < textLen; i++) {
-          title += String.fromCharCode(textBuf[i] ?? 0)
-        }
-        return {
-          rect,
-          isZoomed: isZoomed(hwnd),
-          title,
-        }
-      }
+      cachedWin32ForegroundProbe = createWin32ForegroundProbe(
+        {
+          getForegroundWindow: user32.func('void * __stdcall GetForegroundWindow()'),
+          getWindowRect: user32.func('bool __stdcall GetWindowRect(void *hWnd, _Out_ int32_t *lpRect)') as (
+            hwnd: unknown, rect: Int32Array,
+          ) => boolean,
+          isZoomed: user32.func('bool __stdcall IsZoomed(void *hWnd)') as (hwnd: unknown) => boolean,
+          getWindowTextW: user32.func(
+            'int __stdcall GetWindowTextW(void *hWnd, _Out_ uint16_t *lpString, int nMaxCount)',
+          ) as (hwnd: unknown, buf: Uint16Array, maxCount: number) => number,
+          ...(typeof koffi.address === 'function' ? { addressOf: koffi.address.bind(koffi) } : {}),
+        },
+        (physical, win) => convertPhysicalRectToDip(physical, screen, win),
+        readSelfWindowHandle,
+      )
     } catch {
       cachedWin32ForegroundProbe = null
     }
@@ -299,8 +211,7 @@ function readForegroundWindowInfo(selfWindow: BrowserWindow): ForegroundWindowIn
 }
 
 function doesForegroundWindowOverlap(info: ForegroundWindowInfo | null, petBounds: Rectangle): boolean {
-  if (info === null || info.isSelf === true) return false
-  if (info.rect.width <= 0 || info.rect.height <= 0) return false
+  if (info === null || info.isSelf === true || info.rect.width <= 0 || info.rect.height <= 0) return false
   const trimmedTitle = info.title.trim()
   if (trimmedTitle === '' || trimmedTitle === 'Program Manager') return false
   return info.rect.x < petBounds.x + petBounds.width
@@ -311,24 +222,20 @@ function doesForegroundWindowOverlap(info: ForegroundWindowInfo | null, petBound
 
 function isExternalDragButtonDown(): boolean {
   if (customExternalDragProbe !== undefined) return customExternalDragProbe()
-  // 单测环境默认不读取宿主机真实物理鼠标按键，确保透明边距测试确定性。
   if (process.env.VITEST !== undefined || process.platform !== 'win32') return false
   if (cachedWin32ButtonProbe === undefined) {
     try {
-      const koffi = loadWin32Koffi()
-      const user32 = koffi.load('user32.dll')
+      const user32 = loadWin32Koffi().load('user32.dll')
       const getAsyncKeyState = user32.func('short __stdcall GetAsyncKeyState(int vKey)') as (vKey: number) => number
       cachedWin32ButtonProbe = () => (getAsyncKeyState(VK_LBUTTON) & 0x8000) !== 0
-    } catch (_probeErr) {
-      // 非 Windows 或 koffi 不可用时保持关闭，不影响普通点击。
+    } catch {
       cachedWin32ButtonProbe = null
     }
   }
   if (cachedWin32ButtonProbe === null) return false
   try {
     return cachedWin32ButtonProbe()
-  } catch (_callErr) {
-    // FFI 瞬时调用失败时回退未按下。
+  } catch {
     return false
   }
 }
@@ -344,33 +251,28 @@ let sharedPointerTimer: ReturnType<typeof setInterval> | undefined
 let sharedTimerSetInterval: typeof setInterval | undefined
 let sharedTimerClearInterval: typeof clearInterval | undefined
 
+function stopSharedTimer(clearFn: typeof clearInterval | undefined): void {
+  if (sharedPointerTimer === undefined) return
+  const timer = sharedPointerTimer
+  sharedPointerTimer = undefined
+  sharedTimerSetInterval = undefined
+  sharedTimerClearInterval = undefined
+  if (clearFn !== undefined) {
+    runDesktopTeardown('pet-window-stale-timer-clear', () => { clearFn(timer) })
+  }
+}
+
 function reconcileSharedPointerTimer(): void {
   const currentSetInterval = globalThis.setInterval
   const currentClearInterval = globalThis.clearInterval
   if (sharedPointerTimer !== undefined && sharedTimerSetInterval !== currentSetInterval) {
-    const staleTimer = sharedPointerTimer
-    const staleClear = sharedTimerClearInterval
-    sharedPointerTimer = undefined
-    sharedTimerSetInterval = undefined
-    sharedTimerClearInterval = undefined
-    if (staleClear !== undefined) {
-      try { staleClear(staleTimer) } catch (_clearErr) { /* Timer belonged to a reset fake-timer clock. */ }
-    }
+    stopSharedTimer(sharedTimerClearInterval)
   }
   for (const entry of [...activePointerWindows]) {
-    if (entry.ownerSetInterval !== currentSetInterval || !entry.isEligible()) {
-      activePointerWindows.delete(entry)
-    }
+    if (entry.ownerSetInterval !== currentSetInterval || !entry.isEligible()) activePointerWindows.delete(entry)
   }
   if (activePointerWindows.size === 0) {
-    if (sharedPointerTimer !== undefined) {
-      const running = sharedPointerTimer
-      const clearFn = sharedTimerClearInterval ?? currentClearInterval
-      sharedPointerTimer = undefined
-      sharedTimerSetInterval = undefined
-      sharedTimerClearInterval = undefined
-      clearFn(running)
-    }
+    stopSharedTimer(sharedTimerClearInterval ?? currentClearInterval)
     return
   }
   if (sharedPointerTimer !== undefined) return
@@ -383,15 +285,10 @@ function reconcileSharedPointerTimer(): void {
         continue
       }
       entry.tick()
-      if (!entry.isEligible()) {
-        activePointerWindows.delete(entry)
-      }
+      if (!entry.isEligible()) activePointerWindows.delete(entry)
     }
-    if (activePointerWindows.size === 0) {
-      reconcileSharedPointerTimer()
-    }
+    if (activePointerWindows.size === 0) reconcileSharedPointerTimer()
   }, POINTER_INTERVAL_MS)
-  // 不让兜底定时器单独维持事件循环；测试替身没有 unref 时保持可用。
   ;(timer as { unref?: () => void }).unref?.()
   sharedPointerTimer = timer
 }
@@ -404,19 +301,16 @@ function assertBounds(bounds: Rectangle): void {
   }
 }
 
-function rectsIntersect(a: Rectangle, b: Rectangle): boolean {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
-}
+const rectsIntersect = (a: Rectangle, b: Rectangle): boolean =>
+  a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 
 function resolveTargetWorkArea(rect: Rectangle, probeSize?: { width: number; height: number }): Rectangle {
-  const probe = probeSize === undefined
-    ? rect
-    : { x: rect.x, y: rect.y, width: probeSize.width, height: probeSize.height }
+  const probe = probeSize === undefined ? rect : { x: rect.x, y: rect.y, width: probeSize.width, height: probeSize.height }
   const matched = screen.getDisplayMatching(probe)
-  const displays = typeof screen.getAllDisplays === 'function' ? screen.getAllDisplays() : []
-  if (displays.length > 1) {
-    const matchedBox = (matched as { bounds?: Rectangle }).bounds ?? matched.workArea
-    if (!rectsIntersect(probe, matchedBox)) {
+  const matchedBox = (matched as { bounds?: Rectangle }).bounds ?? matched.workArea
+  if (!rectsIntersect(probe, matchedBox)) {
+    const displays = typeof screen.getAllDisplays === 'function' ? screen.getAllDisplays() : []
+    if (displays.length > 1) {
       const cx = probe.x + probe.width / 2
       const cy = probe.y + probe.height / 2
       let nearest = displays[0]
@@ -432,12 +326,9 @@ function resolveTargetWorkArea(rect: Rectangle, probeSize?: { width: number; hei
         }
       }
       if (nearest !== undefined) {
-        const nearestBox = (nearest as { bounds?: Rectangle }).bounds ?? nearest.workArea
+        const box = (nearest as { bounds?: Rectangle }).bounds ?? nearest.workArea
         return screen.getDisplayMatching({
-          x: Math.round(nearestBox.x + nearestBox.width / 2),
-          y: Math.round(nearestBox.y + nearestBox.height / 2),
-          width: 1,
-          height: 1,
+          x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2), width: 1, height: 1,
         }).workArea
       }
     }
@@ -455,14 +346,18 @@ function effectiveBounds(bounds: Rectangle, sizePercent: number | undefined, tar
   }
   const percentWidth = area.width * sizePercent / 100 / (240 / 640)
   const scale = Math.min(1, area.width / bounds.width, percentWidth / bounds.width)
-  return { ...bounds, width: Math.max(1, Math.round(bounds.width * scale)),
-    height: Math.max(1, Math.min(area.height, Math.round(bounds.height * scale))) }
+  return {
+    ...bounds,
+    width: Math.max(1, Math.round(bounds.width * scale)),
+    height: Math.max(1, Math.min(area.height, Math.round(bounds.height * scale))),
+  }
 }
 
 function constrainBounds(requested: Rectangle, sizePercent: number | undefined, home?: PetDesktopHome, targetArea?: Rectangle): Rectangle {
   const area = targetArea ?? resolveTargetWorkArea(requested)
   const bounds = effectiveBounds(requested, sizePercent, area)
-  const width = Math.min(bounds.width, area.width), height = Math.min(bounds.height, area.height)
+  const width = Math.min(bounds.width, area.width)
+  const height = Math.min(bounds.height, area.height)
   let { x, y } = bounds
   if (home !== undefined) {
     const right = home.anchor === 'top-right' || home.anchor === 'bottom-right'
@@ -486,6 +381,10 @@ function viewportFor(bounds: Rectangle, targetArea?: Rectangle): Rectangle {
   const width = bounds.width + VIEWPORT_HORIZONTAL_MARGIN * 2
   const height = bounds.height + VIEWPORT_VERTICAL_MARGIN * 2
   const position = (start: number, size: number, windowSize: number, areaStart: number, areaSize: number, margin: number): number => {
+    if (windowSize >= areaSize) {
+      const centered = Math.round(areaStart + (areaSize - windowSize) / 2)
+      return Math.max(start + size - windowSize, Math.min(centered, start))
+    }
     const opposite = areaStart + areaSize - windowSize
     const fitted = Math.max(Math.min(areaStart, opposite), Math.min(start - margin, Math.max(areaStart, opposite)))
     return Math.max(start + size - windowSize, Math.min(fitted, start))
@@ -500,10 +399,7 @@ function viewportFor(bounds: Rectangle, targetArea?: Rectangle): Rectangle {
   return viewport
 }
 
-/**
- * 渲染端物理需要的逐屏几何。
- * 窗口本体是透明的，角色视频盒比窗口小；配件让渲染端按 workArea 反弹、按 bounds 判断屏缝。
- */
+/** 渲染端物理需要的逐屏几何，供渲染端按 workArea 反弹、按 bounds 判断屏缝。 */
 export function petDisplayLayout(): PetDesktopDisplay[] {
   return screen.getAllDisplays().map(display => ({
     bounds: { ...display.bounds },
@@ -513,8 +409,6 @@ export function petDisplayLayout(): PetDesktopDisplay[] {
 
 /**
  * 创建一个受限桌宠窗口；装配根负责 sender 校验和接线。
- * @param options 受信的静态桌宠文档、绝对 preload 路径及初始几何。
- * @returns 只操作本次创建窗口的生命周期句柄。
  * @throws 文档不是固定本地入口、preload 不是绝对路径或几何无效时，在创建窗口前抛错。
  */
 export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
@@ -530,8 +424,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     ? resolveTargetWorkArea(options.bounds)
     : screen.getDisplayMatching(options.displayHint).workArea
   let bounds = constrainBounds(options.bounds, sizePercent, options.home, initialArea)
+  const initialViewport = viewportFor(bounds, initialArea)
+  let lastViewportTarget = { width: initialViewport.width, height: initialViewport.height }
   const window = new BrowserWindow({
-    ...viewportFor(bounds, initialArea),
+    ...initialViewport,
     transparent: true,
     backgroundColor: '#00000000',
     frame: false,
@@ -552,42 +448,39 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       spellcheck: false,
     },
   })
+  // Exclude the transparent pet overlay from OS screen captures & WebRTC video so it never occludes user apps.
+  excludeWindowFromCapture(window, { enabled: true })
   let disposed = false
   let wantsVisible = true
   let fullscreenSuppressed = false
   let windowSupervisorEnabled = options.windowSupervisor === true
   let windowSupervisorYielded = false
-  const visibilityRequested = (): boolean => wantsVisible
   let loaded = false
   let inputState: PetWindowInputState = { interactive: false, dragging: false, menuOpen: false }
-  // 最近一次写入原生窗口的“忽略鼠标”值；必须与 setIgnoreMouseEvents 的实参同极性，
-  // 否则 applyInput(true) 会被错误地当成重复状态而跳过，窗口再也无法接收点击。
   let mouseIgnored: boolean | undefined
   let focusable = false
   const alive = (): boolean => !disposed && !window.isDestroyed()
-  const WINDOW_SUPERVISOR_POLL_MS = 250
   let lastTopmostAssertMs = 0
   let lastSupervisorPollMs = 0
+
   const reassertTopmost = (): void => {
     if (!alive() || fullscreenSuppressed || windowSupervisorYielded) return
-    // Windows 复用原件的 screen-saver 层级；macOS 保留普通悬浮层，给更高层窗口让位。
     window.setAlwaysOnTop(true, process.platform === 'darwin' ? 'floating' : 'screen-saver')
     lastTopmostAssertMs = Date.now()
   }
+
+  const restoreSupervisorTopmost = (): void => {
+    if (!windowSupervisorYielded) return
+    windowSupervisorYielded = false
+    if (!fullscreenSuppressed && window.isVisible()) reassertTopmost()
+  }
+
   const syncWindowSupervisor = (force = false): boolean => {
     if (!alive()) return false
-    const canEvaluate = windowSupervisorEnabled
-      && wantsVisible
-      && !fullscreenSuppressed
-      && window.isVisible()
-      && !inputState.dragging
-      && !inputState.menuOpen
-      && inputState.panelOpen !== true
+    const canEvaluate = windowSupervisorEnabled && wantsVisible && !fullscreenSuppressed
+      && window.isVisible() && !inputState.dragging && !inputState.menuOpen && inputState.panelOpen !== true
     if (!canEvaluate) {
-      if (windowSupervisorYielded) {
-        windowSupervisorYielded = false
-        if (!fullscreenSuppressed && window.isVisible()) reassertTopmost()
-      }
+      restoreSupervisorTopmost()
       return false
     }
     const now = Date.now()
@@ -595,29 +488,27 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       return windowSupervisorYielded
     }
     lastSupervisorPollMs = now
-    const fgInfo = readForegroundWindowInfo(window)
-    const shouldYield = doesForegroundWindowOverlap(fgInfo, bounds)
-    if (shouldYield) {
+    if (doesForegroundWindowOverlap(readForegroundWindowInfo(window), bounds)) {
       if (!windowSupervisorYielded) {
         windowSupervisorYielded = true
         if (typeof window.setAlwaysOnTop === 'function') window.setAlwaysOnTop(false)
       }
       return true
     }
-    if (windowSupervisorYielded) {
-      windowSupervisorYielded = false
-      if (!fullscreenSuppressed && window.isVisible()) reassertTopmost()
-    }
+    restoreSupervisorTopmost()
     return false
   }
   reassertTopmost()
+
   const applyInput = (interactive: boolean): void => {
     if (!alive() || mouseIgnored === !interactive) return
     mouseIgnored = !interactive
     window.setIgnoreMouseEvents(!interactive, { forward: true })
   }
-  const contains = (rectangle: Rectangle, x: number, y: number): boolean => x >= rectangle.x && x < rectangle.x + rectangle.width
-    && y >= rectangle.y && y < rectangle.y + rectangle.height
+
+  const contains = (rectangle: Rectangle, x: number, y: number): boolean =>
+    x >= rectangle.x && x < rectangle.x + rectangle.width && y >= rectangle.y && y < rectangle.y + rectangle.height
+
   let overlayOutsideSince: number | undefined
   let overlayCancelled = false
   let externalDragStartedAt: number | undefined
@@ -625,10 +516,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   let lastCursorScreen: { x: number; y: number } | undefined
   let lastEmittedGaze: { nx: number; ny: number } | undefined
   const round4 = (value: number): number => Math.round(value * 10_000) / 10_000
+
   const emitCursorGazeIfMoved = (cursor: { x: number; y: number }): void => {
     const onGaze = options.onCursorGaze
-    if (onGaze === undefined) return
-    if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return
+    if (onGaze === undefined || !Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return
     const minimized = typeof window.isMinimized === 'function' && window.isMinimized()
     if (!wantsVisible || !window.isVisible() || inputState.dragging || minimized || fullscreenSuppressed) {
       lastCursorScreen = { x: cursor.x, y: cursor.y }
@@ -641,10 +532,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     }
     if (Math.hypot(cursor.x - lastCursorScreen.x, cursor.y - lastCursorScreen.y) < 3) return
     lastCursorScreen = { x: cursor.x, y: cursor.y }
-    const petCx = bounds.x + bounds.width / 2
-    const petCy = bounds.y + bounds.height / 2
-    const dx = cursor.x - petCx
-    const dy = cursor.y - petCy
+    const dx = cursor.x - (bounds.x + bounds.width / 2)
+    const dy = cursor.y - (bounds.y + bounds.height / 2)
     const dist = Math.hypot(dx, dy)
     const refSpan = Math.max(180, Math.max(bounds.width, bounds.height) * 1.4)
     let nx = 0
@@ -656,21 +545,19 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       nx = round4(Math.max(-1, Math.min(1, dx * scale)))
       ny = round4(Math.max(-1, Math.min(1, dy * scale)))
     }
-    if (
-      lastEmittedGaze !== undefined
-      && Math.abs(nx - lastEmittedGaze.nx) < 0.005
-      && Math.abs(ny - lastEmittedGaze.ny) < 0.005
-    ) {
-      return
-    }
+    if (lastEmittedGaze !== undefined && Math.abs(nx - lastEmittedGaze.nx) < 0.005 && Math.abs(ny - lastEmittedGaze.ny) < 0.005) return
     lastEmittedGaze = { nx, ny }
     onGaze({ nx, ny })
   }
+
   const cancelOverlay = (): void => {
     if (overlayCancelled || !inputState.menuOpen || !alive()) return
     overlayCancelled = true
-    try { window.webContents.send(PET_IPC.message, { type: 'overlay-cancel' } satisfies PetDesktopMessage) } catch { /* 窗口正在关闭。 */ }
+    runDesktopTeardown('pet-window-overlay-cancel', () => {
+      window.webContents.send(PET_IPC.message, { type: 'overlay-cancel' } satisfies PetDesktopMessage)
+    })
   }
+
   let cachedViewport: Rectangle | undefined
   let inputSyncRevision = 0
   let lastSyncedInputRevision = -1
@@ -681,49 +568,43 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     cachedViewport = undefined
     inputSyncRevision += 1
   }
-  const readCachedViewport = (): Rectangle => {
-    if (cachedViewport === undefined) {
-      cachedViewport = window.getContentBounds()
-    }
-    return cachedViewport
-  }
-  // 真实光标兜底既用于移动后恢复身体命中，也用于外拖磁吸接收 drop 与浮层外的透明区域穿透。
+  const readCachedViewport = (): Rectangle => (cachedViewport ??= window.getContentBounds())
+
   const syncInput = (): void => {
     if (!alive()) return
-    const cursor = screen.getCursorScreenPoint()
-    if (
-      cursor.x === lastPolledCursorX
-      && cursor.y === lastPolledCursorY
-      && lastSyncedInputRevision === inputSyncRevision
-      && !inputState.menuOpen
-      && externalDragStartedAt === undefined
-      && !lastPolledInMagnetZone
-    ) {
+    if (inputState.dragging) {
+      lastPolledCursorX = Number.NaN; lastPolledCursorY = Number.NaN
+      externalDragStartedAt = undefined; externalDragTimedOut = false
+      overlayOutsideSince = undefined; lastCursorScreen = undefined; lastEmittedGaze = undefined
+      applyInput(true)
       return
     }
+    const cursor = screen.getCursorScreenPoint()
+    if (
+      cursor.x === lastPolledCursorX && cursor.y === lastPolledCursorY
+      && lastSyncedInputRevision === inputSyncRevision && !inputState.menuOpen
+      && externalDragStartedAt === undefined && !lastPolledInMagnetZone
+    ) return
     const viewport = readCachedViewport()
     const localX = cursor.x - viewport.x
     const localY = cursor.y - viewport.y
     const hasRegions = inputState.body !== undefined || inputState.rects !== undefined
-    const bodyHit = inputState.body === undefined
-      ? cursor.x >= bounds.x + bounds.width * BODY_LEFT && cursor.x < bounds.x + bounds.width * BODY_RIGHT
-        && cursor.y >= bounds.y + bounds.height * BODY_TOP && cursor.y < bounds.y + bounds.height * BODY_BOTTOM
-      : contains(inputState.body, localX, localY)
+    const bodyLeft = inputState.body !== undefined ? inputState.body.x : bounds.x + bounds.width * BODY_LEFT
+    const bodyRight = inputState.body !== undefined ? inputState.body.x + inputState.body.width : bounds.x + bounds.width * BODY_RIGHT
+    const bodyTop = inputState.body !== undefined ? inputState.body.y : bounds.y + bounds.height * BODY_TOP
+    const bodyBottom = inputState.body !== undefined ? inputState.body.y + inputState.body.height : bounds.y + bounds.height * BODY_BOTTOM
+    const probeX = inputState.body !== undefined ? localX : cursor.x
+    const probeY = inputState.body !== undefined ? localY : cursor.y
+    const bodyHit = probeX >= bodyLeft && probeX < bodyRight && probeY >= bodyTop && probeY < bodyBottom
     const regionHit = bodyHit || (inputState.rects?.some(rectangle => contains(rectangle, localX, localY)) ?? false)
-    const baseAccepts = inputState.dragging || (hasRegions ? regionHit : inputState.interactive || inputState.menuOpen || bodyHit)
+    const baseAccepts = hasRegions ? regionHit : inputState.interactive || inputState.menuOpen || bodyHit
 
-    // 外拖磁吸圈：当物理左键按住外部文件进入角色主体 +20px 范围时临时解除穿透以接收 dragenter/drop，移出/松手/超时立即恢复穿透。
     let externalDragAccepts = false
-    const inMagnetZone = inputState.body !== undefined
-      ? localX >= inputState.body.x - EXTERNAL_DRAG_MAGNET_MARGIN
-        && localX < inputState.body.x + inputState.body.width + EXTERNAL_DRAG_MAGNET_MARGIN
-        && localY >= inputState.body.y - EXTERNAL_DRAG_MAGNET_MARGIN
-        && localY < inputState.body.y + inputState.body.height + EXTERNAL_DRAG_MAGNET_MARGIN
-      : cursor.x >= bounds.x + bounds.width * BODY_LEFT - EXTERNAL_DRAG_MAGNET_MARGIN
-        && cursor.x < bounds.x + bounds.width * BODY_RIGHT + EXTERNAL_DRAG_MAGNET_MARGIN
-        && cursor.y >= bounds.y + bounds.height * BODY_TOP - EXTERNAL_DRAG_MAGNET_MARGIN
-        && cursor.y < bounds.y + bounds.height * BODY_BOTTOM + EXTERNAL_DRAG_MAGNET_MARGIN
-    const buttonDown = inMagnetZone && !inputState.dragging && isExternalDragButtonDown()
+    const inMagnetZone = probeX >= bodyLeft - EXTERNAL_DRAG_MAGNET_MARGIN
+      && probeX < bodyRight + EXTERNAL_DRAG_MAGNET_MARGIN
+      && probeY >= bodyTop - EXTERNAL_DRAG_MAGNET_MARGIN
+      && probeY < bodyBottom + EXTERNAL_DRAG_MAGNET_MARGIN
+    const buttonDown = inMagnetZone && isExternalDragButtonDown()
     lastPolledCursorX = cursor.x
     lastPolledCursorY = cursor.y
     lastSyncedInputRevision = inputSyncRevision
@@ -734,22 +615,17 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     } else if (!baseAccepts && !externalDragTimedOut) {
       const now = Date.now()
       externalDragStartedAt ??= now
-      if (now - externalDragStartedAt < EXTERNAL_DRAG_LEASE_MS) {
-        externalDragAccepts = true
-      } else {
-        externalDragTimedOut = true
-      }
+      if (now - externalDragStartedAt < EXTERNAL_DRAG_LEASE_MS) externalDragAccepts = true
+      else externalDragTimedOut = true
     }
 
-    const acceptsInput = baseAccepts || externalDragAccepts
-    applyInput(acceptsInput)
+    applyInput(baseAccepts || externalDragAccepts)
     emitCursorGazeIfMoved(cursor)
 
-    if (!inputState.menuOpen || inputState.dragging || !window.isVisible()) {
+    if (!inputState.menuOpen || !window.isVisible()) {
       overlayOutsideSince = undefined
       return
     }
-    // 连接间隙只保活浮层，不计入鼠标命中。旧调用未提供任何区域时仍以整个窗口为范围。
     const overlayHit = inputState.overlayRects?.some(rectangle => contains(rectangle, localX, localY)) ?? false
     const inside = hasRegions || inputState.overlayRects !== undefined
       ? regionHit || overlayHit : contains(viewport, cursor.x, cursor.y)
@@ -757,22 +633,16 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     else if (overlayOutsideSince === undefined) overlayOutsideSince = Date.now()
     else if (Date.now() - overlayOutsideSince >= OVERLAY_OUTSIDE_MS) cancelOverlay()
   }
+
   const pointerEntry: ScheduledPointerWindow = {
     ownerSetInterval: globalThis.setInterval,
     isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && window.isVisible(),
     tick: () => {
       syncInput()
       const yielded = syncWindowSupervisor()
-      // 置顶标志仍为 true 也不能证明窗口位于置顶带；沿用原件的低频重申策略。
       const elapsed = Date.now() - lastTopmostAssertMs
-      if (
-        alive()
-        && visibilityRequested()
-        && !fullscreenSuppressed
-        && !yielded
-        && window.isVisible()
-        && (elapsed < 0 || elapsed >= TOPMOST_REASSERT_MS)
-      ) {
+      if (alive() && wantsVisible && !fullscreenSuppressed && !yielded && window.isVisible()
+        && (elapsed < 0 || elapsed >= TOPMOST_REASSERT_MS)) {
         reassertTopmost()
       }
     },
@@ -782,13 +652,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     else activePointerWindows.delete(pointerEntry)
     reconcileSharedPointerTimer()
   }
+  const visibilityRequested = (): boolean => wantsVisible
   const showIfReady = (): void => {
     if (alive() && loaded && wantsVisible && !window.isVisible()) {
       window.showInactive()
       syncPointerSchedule()
-      // 显示后再按光标位置校正一次，隐藏期间不运行兜底。
       syncInput()
-      // 部分窗口管理器在显示或输入模式更新后重排层级；此处重申不抢焦点。
       if (alive() && visibilityRequested() && window.isVisible()) reassertTopmost()
     }
   }
@@ -796,10 +665,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const onBlur = (): void => { cancelOverlay() }
   const preventNavigation = (event: { preventDefault(): void }): void => { event.preventDefault() }
   const petContents = window.webContents
-  const onShow = (): void => {
-    invalidateViewport()
-    syncPointerSchedule()
-  }
+  const onShow = (): void => { invalidateViewport(); syncPointerSchedule() }
+
   const cleanup = (): void => {
     if (disposed) return
     disposed = true
@@ -807,7 +674,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     activePointerWindows.delete(pointerEntry)
     reconcileSharedPointerTimer()
     if (!window.isDestroyed()) {
-      try {
+      runDesktopTeardown('pet-window-unbind', () => {
         window.removeListener('ready-to-show', onReady)
         window.removeListener('show', onShow)
         window.removeListener('hide', syncPointerSchedule)
@@ -815,16 +682,17 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         window.removeListener('resize', invalidateViewport)
         window.removeListener('blur', onBlur)
         window.removeListener('closed', cleanup)
-      } catch { /* Window already destroyed. */ }
+      })
     }
     if (!window.isDestroyed() && (typeof petContents.isDestroyed !== 'function' || !petContents.isDestroyed())) {
-      try {
+      runDesktopTeardown('pet-window-contents-unbind', () => {
         petContents.removeListener('will-navigate', preventNavigation)
         petContents.removeListener('will-frame-navigate', preventNavigation)
         petContents.removeListener('will-redirect', preventNavigation)
-      } catch { /* WebContents already destroyed. */ }
+      })
     }
   }
+
   window.once('ready-to-show', onReady)
   window.on('show', onShow)
   window.on('hide', syncPointerSchedule)
@@ -839,7 +707,6 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   window.setIgnoreMouseEvents(true, { forward: true })
   mouseIgnored = true
   const ready = window.loadURL(options.documentUrl).then(() => {
-    // loadURL 完成也能显示，不依赖定时器或特定平台的 ready-to-show 时序。
     loaded = true
     showIfReady()
   }).catch((error: unknown) => {
@@ -847,92 +714,92 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (!window.isDestroyed()) window.destroy()
     throw error
   })
-  const applyBounds = (effective: Rectangle, targetArea?: Rectangle): boolean => {
+
+  const applyBounds = (effective: Rectangle, targetArea?: Rectangle, allowHysteresis = true): boolean => {
     if (!alive()) return false
-    const viewport = viewportFor(effective, targetArea)
-    window.setBounds(viewport)
-    // Windows 跨 DPI 移动时单次 setBounds 可能沿用旧显示器缩放比，若读回不一致则同帧重申一次。
-    if (typeof window.getBounds === 'function') {
-      const applied = window.getBounds()
-      if (
-        applied.x !== viewport.x
-        || applied.y !== viewport.y
-        || applied.width !== viewport.width
-        || applied.height !== viewport.height
-      ) {
-        window.setBounds(viewport)
+    assertBounds(effective)
+    const currentViewport = readCachedViewport()
+    const expectedWidth = effective.width + VIEWPORT_HORIZONTAL_MARGIN * 2
+    const expectedHeight = effective.height + VIEWPORT_VERTICAL_MARGIN * 2
+    const sizeTolerance = expectedWidth === lastViewportTarget.width && expectedHeight === lastViewportTarget.height
+      ? VIEWPORT_DPI_TOLERANCE : 0
+    const sameSize = Math.abs(currentViewport.width - expectedWidth) <= sizeTolerance
+      && Math.abs(currentViewport.height - expectedHeight) <= sizeTolerance
+    const padX = Math.min(48, Math.max(0, Math.floor((currentViewport.width - effective.width) / 4)))
+    const padY = Math.min(48, Math.max(0, Math.floor((currentViewport.height - effective.height) / 4)))
+    const keepViewport = allowHysteresis && sameSize
+      && effective.x >= currentViewport.x + padX && effective.x + effective.width <= currentViewport.x + currentViewport.width - padX
+      && effective.y >= currentViewport.y + padY && effective.y + effective.height <= currentViewport.y + currentViewport.height - padY
+    if (!keepViewport) {
+      const viewport = viewportFor(effective, targetArea)
+      const posTolerance = allowHysteresis && sameSize ? VIEWPORT_DPI_TOLERANCE : 0
+      const samePos = Math.abs(currentViewport.x - viewport.x) <= posTolerance
+        && Math.abs(currentViewport.y - viewport.y) <= posTolerance
+      if (!samePos || !sameSize) {
+        if (sameSize && typeof window.setPosition === 'function') window.setPosition(viewport.x, viewport.y)
+        else window.setBounds(viewport)
+        if (typeof window.getBounds === 'function') {
+          const applied = window.getBounds()
+          if (Math.abs(applied.x - viewport.x) > VIEWPORT_DPI_TOLERANCE
+            || Math.abs(applied.y - viewport.y) > VIEWPORT_DPI_TOLERANCE
+            || Math.abs(applied.width - viewport.width) > VIEWPORT_DPI_TOLERANCE
+            || Math.abs(applied.height - viewport.height) > VIEWPORT_DPI_TOLERANCE) window.setBounds(viewport)
+        }
+        lastViewportTarget = { width: viewport.width, height: viewport.height }
+        invalidateViewport()
       }
     }
+    const boundsChanged = bounds.x !== effective.x || bounds.y !== effective.y
+      || bounds.width !== effective.width || bounds.height !== effective.height
     bounds = effective
-    invalidateViewport()
-    syncPointerSchedule()
+    if (boundsChanged && !inputState.dragging) inputSyncRevision += 1
     syncInput()
     return true
   }
-  const setBounds = (nextBounds: Rectangle): boolean => {
+
+  const runWindowAction = (fn: () => void): boolean => {
     if (!alive()) return false
-    // 用当前实际画面尺寸匹配目标屏，避免很大的配置宽度横跨副屏而误选主屏。
-    const area = resolveTargetWorkArea(nextBounds, { width: bounds.width, height: bounds.height })
-    return applyBounds(effectiveBounds(nextBounds, sizePercent, area), area)
+    fn()
+    syncPointerSchedule()
+    return true
   }
+
   return {
     window,
     ready,
-    show() {
-      if (!alive()) return false
-      wantsVisible = true
-      showIfReady()
-      syncPointerSchedule()
-      return true
-    },
-    hide() {
-      if (!alive()) return false
-      wantsVisible = false
-      window.hide()
-      syncPointerSchedule()
-      return true
-    },
-    close() {
-      if (!alive()) return false
-      window.close()
-      syncPointerSchedule()
-      return true
-    },
-    destroy() {
-      if (!alive()) return false
-      window.destroy()
-      syncPointerSchedule()
-      return true
-    },
-    dispose() {
+    show: () => runWindowAction(() => { wantsVisible = true; showIfReady() }),
+    hide: () => runWindowAction(() => { wantsVisible = false; window.hide() }),
+    close: () => runWindowAction(() => { window.close() }),
+    destroy: () => runWindowAction(() => { window.destroy() }),
+    dispose: () => {
       if (disposed) return
       cleanup()
       if (!window.isDestroyed()) window.destroy()
     },
-    setBounds,
-    configureBounds(nextBounds, nextSizePercent, home) {
+    setBounds: (nextBounds) => {
+      if (!alive()) return false
+      const area = resolveTargetWorkArea(nextBounds, { width: bounds.width, height: bounds.height })
+      return applyBounds(effectiveBounds(nextBounds, sizePercent, area), area)
+    },
+    configureBounds: (nextBounds, nextSizePercent, home) => {
       if (!alive()) return false
       const nextPercent = nextSizePercent ?? sizePercent
       const area = resolveTargetWorkArea(nextBounds, { width: bounds.width, height: bounds.height })
       const next = constrainBounds(nextBounds, nextPercent, home, area)
       sizePercent = nextPercent
-      const applied = applyBounds(next, area)
+      const applied = applyBounds(next, area, false)
       if (applied && window.isVisible()) reassertTopmost()
       return applied
     },
-    getLayout() {
-      return { bounds: { ...bounds }, viewport: { ...window.getContentBounds() } }
-    },
-    setLockScreen(locked) {
+    getLayout: () => ({ bounds: { ...bounds }, viewport: { ...readCachedViewport() } }),
+    setLockScreen: (locked) => {
       if (!alive() || typeof locked !== 'boolean') return false
-      // 锁定语义由渲染端飞行边界执行（release 时锁定所在屏）；
-      // 这里不重夹窗口，避免把透明余量算成越界而打断飞行。
       syncPointerSchedule()
       syncInput()
       if (window.isVisible()) reassertTopmost()
       return true
     },
-    setFullscreenSuppressed(suppressed) {
+    setFullscreenSuppressed: (suppressed) => {
       if (!alive() || typeof suppressed !== 'boolean') return false
       if (fullscreenSuppressed === suppressed) return true
       fullscreenSuppressed = suppressed
@@ -948,20 +815,14 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       }
       return true
     },
-    setWindowSupervisor(enabled) {
+    setWindowSupervisor: (enabled) => {
       if (!alive() || typeof enabled !== 'boolean') return false
       windowSupervisorEnabled = enabled
-      if (!enabled) {
-        if (windowSupervisorYielded) {
-          windowSupervisorYielded = false
-          if (!fullscreenSuppressed && window.isVisible()) reassertTopmost()
-        }
-      } else {
-        syncWindowSupervisor(true)
-      }
+      if (!enabled) restoreSupervisorTopmost()
+      else syncWindowSupervisor(true)
       return true
     },
-    setInputState(state) {
+    setInputState: (state) => {
       if (!alive()) return false
       if (![state.interactive, state.dragging, state.menuOpen].every(value => typeof value === 'boolean')
         || (state.panelOpen !== undefined && typeof state.panelOpen !== 'boolean')) {
@@ -977,10 +838,8 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         focusable = needsFocus
         if (typeof window.setFocusable === 'function') window.setFocusable(needsFocus)
       }
-      // 菜单和编辑面板都可获得焦点，只有菜单服从原生失焦和移出取消。
       if ((openedEditor || (state.menuOpen && !wasOverlay)) && typeof window.focus === 'function') window.focus()
       syncPointerSchedule()
-      // 拖拽释放等场景会报告全假，但光标仍在身体上；按光标位置重新判定而不是直接穿透。
       syncInput()
       return true
     },

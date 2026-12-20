@@ -1,14 +1,6 @@
 /** Native projection of the pet owner, scoped to one Client plugin lifetime. */
-import type {
-  PetDesktopApi,
-  PetDesktopAsset,
-  PetDesktopEvent,
-} from '@deepseek-ai/dsh-avenlo-pet/desktop'
-import type {
-  PetAsset,
-  PetCompanionState,
-  PetView,
-} from '@deepseek-ai/dsh-avenlo-pet/types'
+import type { PetDesktopApi, PetDesktopAsset, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import type { PetAsset, PetCompanionState, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { selectFeedingActionsForTreat, selectPreferredFeedingActions } from './schedule.ts'
 import { zh } from './locales.ts'
@@ -20,7 +12,10 @@ import { createPetBridgeSpeechController, prefillComposerFromExplainDraft } from
 import { createPetBridgeTactileController } from './desktop-bridge-tactile.ts'
 import { createPetBridgeVoiceController } from './desktop-bridge-voice.ts'
 import {
+  buildCompanionStateCommand,
   formatPetLocaleCopy,
+  mapWithConcurrency,
+  reportOptionalBridgeFailure,
   sanitizeNoticeText,
   type BridgeInteractionScope,
   type BridgeProjection,
@@ -55,7 +50,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   const {
     petId, ownerToken, remote, desktop: carrier, t, failureText, actionFailedText, sessionFailedText, queryBalance,
     startChat, newSession, openSession, prefillComposer, focusSessionOnQuickChat = false,
-    voice, voiceCoordinator, speech, recordSpeech, isSilent,
+    voice, voiceCoordinator, speech, recordSpeech, recordSpeechStream, isSilent,
     startupExpressionState, moodLabel, watchActivity, startupGreetedPets, onStartupStatus, onError, onAlive,
     currentSession, watchSession,
   } = options
@@ -129,6 +124,8 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   let lastUserInteractionAt = Date.now()
   let hasActiveVoiceCall = (): boolean => false
   let isEphemeralVoiceActive = (): boolean => false
+  let syncedVoiceCallActive = false
+  let notifyVoiceActivityToRenderer = (): void => {}
 
   const isVoiceCallIdle = (): boolean => {
     if (hasActiveVoiceCall()) return false
@@ -178,7 +175,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
 
   const voiceCtrl = createPetBridgeVoiceController({
     petId, desktop, remote, t, sessionFailedText, lifetimeSignal: lifetime.signal,
-    voice, recordSpeech, currentSession, newSession, cancelled,
+    voice, recordSpeech, recordSpeechStream, currentSession, newSession, cancelled,
     getCurrentGeneration: () => view?.renderer.generation,
     stopSpeech: (reason) => { speechCtrl.stopSpeech(reason) },
     markChatReplySeen: (requestId, expiresAt) => { speechCtrl.markChatReplySeen(requestId, expiresAt) },
@@ -191,7 +188,11 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   hasActiveVoiceCall = () => voiceCtrl.hasActiveCall()
   isEphemeralVoiceActive = () => voiceCtrl.hasActiveEphemeralVoice()
 
-  const stopWatchingActivity = watchActivity?.(() => { speechCtrl.handleActivityChanged() })
+  const stopWatchingActivity = watchActivity?.(() => {
+    speechCtrl.handleActivityChanged()
+    notifyVoiceActivityToRenderer()
+    if (petId === undefined && projection?.activated === true && view?.enabled === true && visible !== false) voiceCtrl.syncExternalCall()
+  })
 
   const cancelVoiceAndWhisper = (generation?: number): void => {
     voiceCtrl.cancelEphemeralVoiceTurn(
@@ -331,7 +332,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     }
     clearTimeout(old?.startupTimer)
     old?.controller.abort(); projection = undefined
-    commandKey = ''; workKey = ''; behaviorKey = ''; edgePeekKey = ''; windowSupervisorKey = ''; companionStateKey = ''
+    commandKey = ''; workKey = ''; behaviorKey = ''; edgePeekKey = ''; windowSupervisorKey = ''; companionStateKey = ''; syncedVoiceCallActive = false
     sleeping = undefined; visible = undefined; softSleeping = false; manualBubbleSleep = false
     placementCtrl.reset()
   }
@@ -420,30 +421,26 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   }
   const syncCompanionState = (): void => {
     const item = projection
-    if (item === undefined || !current(item) || !item.activated || companionState === undefined) return
-    const petName = companionState.petName?.trim() || view?.profile.name.trim() || undefined
-    const payloadState: PetCompanionState = petName === undefined
-      ? companionState
-      : { ...companionState, petName }
+    if (item === undefined || !current(item) || !item.activated) return
+    const voiceCallActive = !isVoiceCallIdle()
+    if (companionState === undefined && !voiceCallActive && !syncedVoiceCallActive) return
+    const baseState: PetCompanionState = companionState ?? {}
+    const petName = baseState.petName?.trim() || view?.profile.name.trim() || undefined
+    const payloadState: PetCompanionState = {
+      ...baseState,
+      ...(petName === undefined ? {} : { petName }),
+      ...(voiceCallActive || syncedVoiceCallActive ? { voiceCallActive } : {}),
+    }
     const key = JSON.stringify(payloadState)
     if (key === companionStateKey) return
-    companionStateKey = key
-    void desktop.command({
-      kind: 'companion-state',
-      generation: item.generation,
-      ...(payloadState.petName === undefined ? {} : { petName: payloadState.petName }),
-      ...(payloadState.mood === undefined ? {} : { mood: { ...payloadState.mood } }),
-      ...(payloadState.vitals === undefined ? {} : { vitals: { ...payloadState.vitals } }),
-      ...(payloadState.resting === undefined ? {} : { resting: payloadState.resting }),
-      ...(payloadState.activity === undefined ? {} : { activity: payloadState.activity }),
-      ...(payloadState.moodLabel === undefined ? {} : { moodLabel: payloadState.moodLabel }),
-      ...(payloadState.anger === undefined ? {} : { anger: payloadState.anger }),
-      ...(payloadState.primarySide === undefined ? {} : { primarySide: payloadState.primarySide }),
-      ...(payloadState.vibePreset === undefined ? {} : { vibePreset: payloadState.vibePreset }),
-      ...(payloadState.fullscreenSuppressed === undefined ? {} : { fullscreenSuppressed: payloadState.fullscreenSuppressed }),
-      ...(payloadState.silent === undefined ? {} : { silent: payloadState.silent }),
-    }).catch((error: unknown) => { if (current(item)) fail(error) })
+    const prevSyncedVoiceCallActive = syncedVoiceCallActive
+    companionStateKey = key; syncedVoiceCallActive = voiceCallActive
+    void desktop.command(buildCompanionStateCommand(item.generation, payloadState)).catch((error: unknown) => {
+      if (companionStateKey === key) { companionStateKey = ''; syncedVoiceCallActive = prevSyncedVoiceCallActive || voiceCallActive }
+      if (current(item)) fail(error)
+    })
   }
+  notifyVoiceActivityToRenderer = () => { syncCompanionState() }
   const syncCommand = (): void => {
     const item = projection, command = view?.command, appearance = view?.appearance
     if (item === undefined || !current(item) || !item.activated || !view?.renderer.ready
@@ -526,7 +523,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     if ((!frame.enabled && frame.pendingAppearance === null && !discardedCommit) || appearance === null) {
       const previousGeneration = projection?.generation
       const hadProjection = previousGeneration !== undefined
-      if (hadProjection && voiceParticipant !== undefined) void voiceParticipant.leave().catch(onError)
+      if (hadProjection) void (voiceParticipant?.leave() ?? voiceCtrl.disposeCall()).catch(onError)
       cancelProjection()
       if (hadProjection) void desktop.hide(undefined, previousGeneration).catch(fail)
       return
@@ -588,13 +585,10 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
           if (!current(item)) return
           await desktop.preview({ ...header, assets: [idleAsset], catalog: { actions: [idle], scheduler: catalog.scheduler } })
         }
-        const assets: PetDesktopAsset[] = []
-        for (let offset = 0; offset < appearance.actions.length; offset += 4) {
-          if (!current(item)) return
-          const batch = await Promise.all(appearance.actions.slice(offset, offset + 4).map(action =>
-            idleAsset?.name === action.name ? Promise.resolve(idleAsset) : loadAsset(action)))
-          assets.push(...batch)
-        }
+        const assets = await mapWithConcurrency(appearance.actions, 4, (action) => {
+          if (!current(item)) throw new Error('Stale pet appearance preparation')
+          return idleAsset?.name === action.name ? Promise.resolve(idleAsset) : loadAsset(action)
+        })
         if (!current(item)) return
         item.packet = { ...header, assets, catalog: { actions: catalog.actions, scheduler: catalog.scheduler } }
         presentIfReady(item)
@@ -749,7 +743,10 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       await markReady(item, item.committed)
       if (!current(item)) return
       if (item.readySession === item.committed.boundSessionId) {
-        if (item.committed.enabled) voiceParticipant?.present?.(event.generation)
+        if (item.committed.enabled) {
+          voiceParticipant?.present?.(event.generation)
+          if (petId === undefined && visible !== false) voiceCtrl.syncExternalCall()
+        }
         voiceParticipant?.resume(event.generation)
       }
       if (!item.committed.enabled) await desktop.hide(undefined, item.generation)
@@ -759,6 +756,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       edgePeekKey = ''
       windowSupervisorKey = ''
       companionStateKey = ''
+      syncedVoiceCallActive = false
       syncWork()
       syncBehavior()
       syncDesktopInteraction()
@@ -768,7 +766,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     }
     if (event.type === 'closed') {
       sleeping = true; visible = false; speechCtrl.cancelWhisper()
-      if (voiceParticipant !== undefined) void voiceParticipant.leave(event.generation).catch(onError)
+      void (voiceParticipant?.leave(event.generation) ?? voiceCtrl.disposeCall()).catch(onError)
       cancelProjection()
       await remote.rendererDetached(event.generation, lifetime.signal)
       return
@@ -789,6 +787,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     if (event.type === 'hide-request') {
       visible = false
       cancelVoiceAndWhisper(event.generation)
+      void (voiceParticipant?.leave(event.generation) ?? voiceCtrl.disposeCall()).catch(onError)
       await remote.configure({ enabled: false }, frame.revision, lifetime.signal)
       return
     }
@@ -866,8 +865,8 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         if (noticeId !== undefined && noticeId.startsWith('proactive-') && remote.recordNoticeFeedback !== undefined) {
           try {
             await remote.recordNoticeFeedback({ outcome: 'dismissed', noticeId }, lifetime.signal)
-          } catch {
-            // Best-effort calibration feedback; never disrupt bubble dismissal UX.
+          } catch (error) {
+            reportOptionalBridgeFailure('notice dismissed calibration feedback skipped', error, lifetime.signal)
           }
         }
         return
@@ -918,7 +917,11 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
           || event.actionId === 'promote-session'
           || (focusSessionOnQuickChat && (event.actionId === 'quick-chat' || event.actionId === 'ask-file'))
         if (targetSession !== undefined && shouldFocusMain) {
-          try { openSession?.(targetSession) } catch { /* 导航失败不影响桌宠状态。 */ }
+          try {
+            openSession?.(targetSession)
+          } catch (error) {
+            reportOptionalBridgeFailure('openSession navigation degraded on notice action', error)
+          }
         }
         if (event.actionId !== 'promote-session') {
           const prefillText = speechCtrl.consumeExplainDraft(event.noticeId, event.draft)
@@ -936,7 +939,10 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
                   }
                   prefillComposerFromExplainDraft(targetSession, prefillText)
                 })
-                .catch(() => { prefillComposerFromExplainDraft(targetSession, prefillText) })
+                .catch((error: unknown) => {
+                  reportOptionalBridgeFailure('prefillComposer degraded to explain draft', error, lifetime.signal)
+                  prefillComposerFromExplainDraft(targetSession, prefillText)
+                })
             } else {
               prefillComposerFromExplainDraft(targetSession, prefillText)
             }
@@ -1007,7 +1013,9 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
             try {
               const listed = await remote.listOrganizeCategories(lifetime.signal)
               if (listed.length > 0) categories = listed
-            } catch { /* fall back to default quick categories */ }
+            } catch (error) {
+              reportOptionalBridgeFailure('listOrganizeCategories degraded to defaults', error, lifetime.signal)
+            }
           }
           if (cancelled()) return
           const quickChoices = categories.slice(0, 3)

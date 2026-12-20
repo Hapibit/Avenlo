@@ -106,7 +106,9 @@ export function GraphSearch({
         onChange={(event) => { onQuery(event.target.value) }}
         onKeyDown={onKeyDown}
       />
-      <span className={hits === 0 ? `${css.count} ${css.countEmpty}` : css.count}>{count}</span>
+      {query.trim() !== '' && (
+        <span role="status" className={hits === 0 ? `${css.count} ${css.countEmpty}` : css.count}>{count}</span>
+      )}
       <button type="button" className={css.button} title={labels.previous} aria-label={labels.previous} disabled={hits === 0} onClick={onPrevious}>
         <ChevronUpIcon />
       </button>

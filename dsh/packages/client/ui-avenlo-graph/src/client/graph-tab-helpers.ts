@@ -4,7 +4,7 @@ import { defaultNodeBox, layoutCompoundGraph } from '@deepseek-ai/dsh-avenlo-gra
 import type { GraphSummaryItem, GraphType } from '@deepseek-ai/dsh-avenlo-graph/types'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { GraphFlowHighlight } from './canvas-actions.ts'
+import { EMPTY_GRAPH_FLOW_HIGHLIGHT, type GraphFlowHighlight } from './canvas-actions.ts'
 import { alignNodes, distributeNodes } from './arrange.ts'
 import {
   fromGraph, isFrameNode, isMaterialNode, isSafeRelativeSourcePath, nextGraphId,
@@ -14,6 +14,7 @@ import type { GraphExportDocument } from './graph-export.ts'
 import type { GraphKey } from './locales.ts'
 import type { SendTargetGroup } from './SendMenu.tsx'
 import type { GraphStatusNotice, PickedFileHandle } from './session-store.ts'
+import { reportStorageFallback } from './session-store-helpers.ts'
 
 /** Window extension for File System Access API pickers when running in Chromium/Electron. */
 export interface PickerWindow extends Window {
@@ -291,6 +292,11 @@ export function shapeLabelKey(shape: NodeShape): GraphKey {
   }
 }
 
+/** Substitute `{key}` placeholders in a single pass (prevents cross-placeholder & `$&` injection). */
+export function interpolateTemplate(template: string, params: Readonly<Record<string, string>>): string {
+  return template.replace(/\{([^{}]+)\}/gu, (token, key: string) => Object.hasOwn(params, key) ? (params[key] ?? token) : token)
+}
+
 /**
  * Interpolate a {@link GraphStatusNotice} into a localized status string.
  * @param t - Locale lookup function.
@@ -299,13 +305,8 @@ export function shapeLabelKey(shape: NodeShape): GraphKey {
  */
 export function formatStatus(t: (key: GraphKey) => string, notice: GraphStatusNotice | undefined): string | undefined {
   if (notice === undefined) return undefined
-  let text = t(notice.key)
-  if (notice.params !== undefined) {
-    for (const [param, value] of Object.entries(notice.params)) {
-      text = text.replace(`{${param}}`, value)
-    }
-  }
-  return text
+  const template = t(notice.key)
+  return notice.params === undefined ? template : interpolateTemplate(template, notice.params)
 }
 
 /**
@@ -326,21 +327,14 @@ export function formatAskSelectionDraft(
   const selectedEdges = edges.filter(edge => edge.selected)
   const hint = t('askExplainHint')
   if (selectedNodes.length === 0 && selectedEdges.length === 0) {
-    const base = t('promptAskSelection').replace('{name}', graphTitle).replace('{selection}', t('selectionNone'))
-    return `${hint}\n${base}`
+    return `${hint}\n${interpolateTemplate(t('promptAskSelection'), { name: graphTitle, selection: t('selectionNone') })}`
   }
   const cjk = /[\u4e00-\u9fff]/u.test(t('title'))
   const itemJoiner = cjk ? '、' : ', '
   const formatItem = (itemName: string, id: string): string => (cjk ? `「${itemName}」(${id})` : `“${itemName}” (${id})`)
-  const nodeItems = selectedNodes.map((node) => {
-    const rawName = node.data.label.trim() || node.type
-    return formatItem(rawName, node.id)
-  })
+  const nodeItems = selectedNodes.map(node => formatItem(node.data.label.trim() || node.type, node.id))
   if (selectedNodes.length > 0 && selectedEdges.length === 0) {
-    const base = t('promptAskSelectionNodes')
-      .replace('{name}', graphTitle)
-      .replace('{nodes}', nodeItems.join(itemJoiner))
-    return `${hint}\n${base}`
+    return `${hint}\n${interpolateTemplate(t('promptAskSelectionNodes'), { name: graphTitle, nodes: nodeItems.join(itemJoiner) })}`
   }
   const edgeItems = selectedEdges.map((edge) => {
     const rawEdge = typeof edge.label === 'string' ? edge.label.trim() : ''
@@ -349,9 +343,10 @@ export function formatAskSelectionDraft(
   const sections: string[] = []
   if (nodeItems.length > 0) sections.push(`${t('selectionNodes')}${nodeItems.join(itemJoiner)}`)
   if (edgeItems.length > 0) sections.push(`${t('selectionEdges')}${edgeItems.join(itemJoiner)}`)
-  const base = t('promptAskSelection')
-    .replace('{name}', graphTitle)
-    .replace('{selection}', sections.join(cjk ? '；' : '; '))
+  const base = interpolateTemplate(t('promptAskSelection'), {
+    name: graphTitle,
+    selection: sections.join(cjk ? '；' : '; '),
+  })
   return `${hint}\n${base}`
 }
 
@@ -428,11 +423,7 @@ export function buildPracticeDraft(
     ? scope.protectedGlobs.join(', ')
     : t('practiceDefaultScope')
   const hintPart = scope.prompts.length > 0 ? `\n${scope.prompts.join('\n')}` : ''
-  return t('practicePromptDraft')
-    .replace('{name}', graphTitle)
-    .replace('{nodes}', nodePart)
-    .replace('{targets}', targetsPart)
-    .replace('{hint}', hintPart)
+  return interpolateTemplate(t('practicePromptDraft'), { name: graphTitle, nodes: nodePart, targets: targetsPart, hint: hintPart })
 }
 
 /**
@@ -460,11 +451,7 @@ export function buildExpandSubgraphDraft(params: {
   const { t, graphTitle, filePath, node } = params
   const nodeLabel = node.data.label.trim() || node.id
   const template = filePath !== undefined ? t('promptExpandSubgraph') : t('promptExpandSubgraphUnbound')
-  return template
-    .replace('{graphName}', graphTitle)
-    .replace('{filePath}', filePath ?? '')
-    .replace('{nodeLabel}', nodeLabel)
-    .replace('{nodeId}', node.id)
+  return interpolateTemplate(template, { graphName: graphTitle, filePath: filePath ?? '', nodeLabel, nodeId: node.id })
 }
 
 /**
@@ -501,7 +488,7 @@ export function buildInteractiveExplainDraft(params: {
     : t('selectionNone')
   const filePart = filePath !== undefined ? ` (${filePath}) ` : ''
   const neighborsPart = neighbors.length > 0
-    ? t('explainNeighborsPrefix').replace('{neighbors}', neighbors.join(joiner))
+    ? interpolateTemplate(t('explainNeighborsPrefix'), { neighbors: neighbors.join(joiner) })
     : ''
   const mathHints = targetNodes
     .map((node) => {
@@ -514,11 +501,12 @@ export function buildInteractiveExplainDraft(params: {
       ? `（当前数学公式/模型：${mathHints.join('；')}，可结合 window.avenloMath.render2D/render3D 构建推演）`
       : ` (math formulas: ${mathHints.join('; ')}; use window.avenloMath.render2D/render3D)`)
     : ''
-  return `${t('promptInteractiveExplain')
-    .replace('{graphName}', graphTitle)
-    .replace('{filePart}', filePart)
-    .replace('{nodePart}', nodePart)
-    .replace('{neighborsPart}', neighborsPart)}${mathSuffix}`
+  return `${interpolateTemplate(t('promptInteractiveExplain'), {
+    graphName: graphTitle,
+    filePart,
+    nodePart,
+    neighborsPart,
+  })}${mathSuffix}`
 }
 
 /**
@@ -576,8 +564,8 @@ export function readInspectorPreference(narrow: boolean): boolean {
     const stored = localStorage.getItem(key)
     if (stored === '1') return true
     if (stored === '0') return false
-  } catch {
-    // Storage unavailable; fall back to layout default.
+  } catch (error: unknown) {
+    reportStorageFallback('readInspectorPreference', error)
   }
   return narrow
 }
@@ -591,8 +579,8 @@ export function writeInspectorPreference(narrow: boolean, collapsed: boolean): v
   const key = narrow ? INSPECTOR_PREF_NARROW_KEY : INSPECTOR_PREF_WIDE_KEY
   try {
     localStorage.setItem(key, collapsed ? '1' : '0')
-  } catch {
-    // Storage unavailable; keep session-local state only.
+  } catch (error: unknown) {
+    reportStorageFallback('writeInspectorPreference', error)
   }
 }
 
@@ -778,52 +766,38 @@ export function computeFlowHighlight(
   hoveredNodeId: string | null,
   query: string,
 ): GraphFlowHighlight {
-  if (query.trim() !== '') return { active: false, connectedNodes: new Set(), connectedEdges: new Set() }
-  const selectedIds = projectedNodes.filter(node => node.selected && !isFrameNode(node)).map(node => node.id)
-  const anchors = hoveredNodeId !== null
-    ? [hoveredNodeId]
-    : selectedIds.length >= 1 && selectedIds.length <= 2
-      ? selectedIds
-      : []
-  if (anchors.length === 0 || projectedEdges.length === 0) {
-    return { active: false, connectedNodes: new Set(), connectedEdges: new Set() }
+  if (query.trim() !== '' || projectedEdges.length === 0) return EMPTY_GRAPH_FLOW_HIGHLIGHT
+  const anchors: string[] = hoveredNodeId !== null ? [hoveredNodeId] : []
+  if (hoveredNodeId === null) {
+    for (const node of projectedNodes) {
+      if (!node.selected || isFrameNode(node)) continue
+      anchors.push(node.id)
+      if (anchors.length > 2) return EMPTY_GRAPH_FLOW_HIGHLIGHT
+    }
+    if (anchors.length === 0) return EMPTY_GRAPH_FLOW_HIGHLIGHT
   }
   const connectedNodes = new Set<string>(anchors)
   const connectedEdges = new Set<string>()
-  let frontierUp = new Set<string>(anchors)
-  for (let hop = 0; hop < 2 && frontierUp.size > 0; hop += 1) {
-    const nextUp = new Set<string>()
-    for (const edge of projectedEdges) {
-      if (edge.hidden) continue
-      if (frontierUp.has(edge.target)) {
-        connectedEdges.add(edge.id)
-        if (!connectedNodes.has(edge.source)) {
-          connectedNodes.add(edge.source)
-          nextUp.add(edge.source)
+  for (const direction of ['up', 'down'] as const) {
+    let frontier = new Set<string>(anchors)
+    for (let hop = 0; hop < 2 && frontier.size > 0; hop += 1) {
+      const nextFrontier = new Set<string>()
+      for (const edge of projectedEdges) {
+        if (edge.hidden) continue
+        const fromId = direction === 'up' ? edge.target : edge.source
+        const toId = direction === 'up' ? edge.source : edge.target
+        if (frontier.has(fromId)) {
+          connectedEdges.add(edge.id)
+          if (!connectedNodes.has(toId)) {
+            connectedNodes.add(toId)
+            nextFrontier.add(toId)
+          }
         }
       }
+      frontier = nextFrontier
     }
-    frontierUp = nextUp
   }
-  let frontierDown = new Set<string>(anchors)
-  for (let hop = 0; hop < 2 && frontierDown.size > 0; hop += 1) {
-    const nextDown = new Set<string>()
-    for (const edge of projectedEdges) {
-      if (edge.hidden) continue
-      if (frontierDown.has(edge.source)) {
-        connectedEdges.add(edge.id)
-        if (!connectedNodes.has(edge.target)) {
-          connectedNodes.add(edge.target)
-          nextDown.add(edge.target)
-        }
-      }
-    }
-    frontierDown = nextDown
-  }
-  if (connectedEdges.size === 0) {
-    return { active: false, connectedNodes: new Set(), connectedEdges: new Set() }
-  }
-  return { active: true, connectedNodes, connectedEdges }
+  return connectedEdges.size === 0 ? EMPTY_GRAPH_FLOW_HIGHLIGHT : { active: true, connectedNodes, connectedEdges }
 }
 
 /**
@@ -844,28 +818,19 @@ export function computeViewNodes(
   flowHighlight: GraphFlowHighlight,
 ): AnyGraphNode[] {
   const hasSearch = query.trim() !== ''
+  if (!hasSearch && !flowHighlight.active && !projectedNodes.some(node => node.parentId !== undefined)) {
+    return projectedNodes as AnyGraphNode[]
+  }
   return projectedNodes.map((node) => {
     // Store and host tools treat node.position as absolute canvas coordinates; strip React Flow's
     // relative-offset parentId here so nested layer children stay aligned with their frame.
-    const base = node.parentId === undefined ? node : (() => {
-      const { parentId: _rfParentId, ...rest } = node
-      return rest as AnyGraphNode
-    })()
+    const base = node.parentId === undefined ? node : (() => { const { parentId: _rf, ...rest } = node; return rest as AnyGraphNode })()
     if (hasSearch) {
-      return {
-        ...base,
-        className: hitIds.has(node.id)
-          ? (node.id === activeHitId ? 'avenlo-graph-hit' : 'avenlo-graph-match')
-          : 'avenlo-graph-dim',
-      }
+      const hitCls = hitIds.has(node.id) ? (node.id === activeHitId ? 'avenlo-graph-hit' : 'avenlo-graph-match') : 'avenlo-graph-dim'
+      return { ...base, className: hitCls }
     }
     if (flowHighlight.active && !isFrameNode(base)) {
-      return {
-        ...base,
-        className: flowHighlight.connectedNodes.has(node.id)
-          ? 'avenlo-graph-flow-lit'
-          : 'avenlo-graph-flow-dim',
-      }
+      return { ...base, className: flowHighlight.connectedNodes.has(node.id) ? 'avenlo-graph-flow-lit' : 'avenlo-graph-flow-dim' }
     }
     return base
   })

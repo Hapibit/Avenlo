@@ -462,7 +462,7 @@ export const zh = {
   'aggregate.sourcesKindSearch': '网页搜索',
   'aggregate.sourcesKindFetch': '网页抓取',
   'aggregate.sourcesKindKnowledge': '知识库引用',
-  'aggregate.sourcesKnowledgeCitationWithPage': '{name} · p.{page}',
+  'aggregate.sourcesKnowledgeCitationWithPage': '{name} · 第 {page} 页',
   'aggregate.sourcesManageKnowledge': '管理工作区知识库',
   'aggregate.sourcesManageKnowledgeCount': '工作区知识库 ({count})',
   'aggregate.knowledgeTitle': '知识库',

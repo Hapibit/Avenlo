@@ -17,6 +17,8 @@ import type {
 } from '@deepseek-ai/dsh-attachment'
 import { dshCachePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { NormalizationPolicy } from './normalization.ts'
+import { requireSharp } from './sharp.ts'
+import { encodeFirstWithinLimit, encodingLadder, isExhaustedEncoding } from './encoding.ts'
 import { CompressionLimiter, compressionFailure } from './compression-limiter.ts'
 import { commitPreparedImageFile, normalizedImagePath, prepareImageFile, readImageFile, validateImageFile } from './store.ts'
 import {
@@ -145,6 +147,38 @@ class SharedRequest<T> {
 
 /** Persistent content-addressed local attachment store. */
 export class LocalAttachmentStore extends AttachmentStore {
+  /** Encode an ephemeral screen image in RAM. Do not commit attachments or write the variant cache. */
+  async encodePreviewJpeg(data: Uint8Array, maxBytes: number): Promise<Uint8Array | undefined> {
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0 || data.byteLength === 0) return undefined
+    return this.compression.run(async () => {
+      const sharp = requireSharp()
+      const raster = sharp(data, { failOn: 'error', limitInputPixels: this.imageLimits.maxImagePixels })
+      const meta = await raster.metadata()
+      const swapped = meta.orientation !== undefined && meta.orientation >= 5 && meta.orientation <= 8
+      const srcWidth = swapped ? meta.height : meta.width
+      const srcHeight = swapped ? meta.width : meta.height
+      const oriented = raster.rotate()
+      const base = meta.hasAlpha ? oriented.flatten({ background: { r: 255, g: 255, b: 255 } }) : oriented
+      const maxSide = Math.max(srcWidth, srcHeight)
+      const preferDirectFit = (maxSide > 1920 && maxBytes <= 190 * 1024)
+        || maxBytes < 128 * 1024
+        || (maxSide > 1280 && maxBytes <= 190 * 1024 && data.byteLength > maxBytes * 3)
+      const dims = preferDirectFit ? [896, 854] : [1280, 854]
+      let triedUnscaled = false
+      for (const dim of dims) {
+        const fits = srcWidth <= dim && srcHeight <= dim
+        if (fits && triedUnscaled) continue
+        if (fits) triedUnscaled = true
+        const scaled = fits
+          ? base.clone()
+          : base.clone().resize({ width: dim, height: dim, fit: 'inside', withoutEnlargement: true })
+        const encoded = await encodeFirstWithinLimit(encodingLadder(scaled, false), maxBytes)
+        if (!isExhaustedEncoding(encoded)) return encoded.data
+      }
+      return undefined
+    })
+  }
+
   static Config: z<Config> = z.object({
     dshHome: z.string(),
     maxImageBytes: z.number().step(1).min(1).default(DEFAULT_MAX_IMAGE_BYTES),

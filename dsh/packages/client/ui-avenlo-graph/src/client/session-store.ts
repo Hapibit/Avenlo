@@ -5,6 +5,7 @@ import type {
   GraphSelectionState,
   GraphWorkspaceFilePayload,
 } from '@deepseek-ai/dsh-avenlo-graph/types'
+import { pickDefined } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import {
   fromGraph, parseGraph, toEdges, toNodes,
@@ -27,10 +28,13 @@ import {
   MAX_PERSISTED_HISTORY,
   metaFromGraph,
   migrateWorkspaceRenameStorage,
+  NO_EXTERNAL_GRAPH,
   NO_WORKSPACE_FILE,
   peekStoredWorkspaceGraphMeta,
   persistGraphDraft,
   readStoredWorkspaceViewport,
+  reportOptionalGraphError,
+  reportStorageFallback,
   sameHistorySnapshot,
   sameSelectedIds,
   sameSelectionGraph,
@@ -262,8 +266,8 @@ export class GraphSessionStore {
         this.state = this.hydrate(fallbackFileName)
         this.acceptedWrites.clear()
       }
-    } catch {
-      // Storage may be unavailable in restricted contexts.
+    } catch (error: unknown) {
+      reportStorageFallback('rehydrateIfCleared', error)
     }
   }
 
@@ -363,8 +367,8 @@ export class GraphSessionStore {
         this.persistDraft(this.state, this.fileStorageKey(workspaceId, workspaceFilePath))
       }
       this.hasFlushedToStorage = true
-    } catch {
-      // Storage may be disabled or full; in-memory editing continues unaffected.
+    } catch (error: unknown) {
+      reportStorageFallback('flush', error)
     }
   }
 
@@ -450,23 +454,25 @@ export class GraphSessionStore {
     this.emit(true)
   }
 
-  /** Undo the latest change and push the replaced state onto `future`. */
-  undo(): void {
+  private stepHistory(direction: 'undo' | 'redo'): void {
     const current = this.snapshot()
-    const nextHistory = [...this.state.history]
-    let previous = nextHistory.pop()
-    while (previous !== undefined && sameHistorySnapshot(previous, current)) {
-      previous = nextHistory.pop()
+    const sourceStack = [...(direction === 'undo' ? this.state.history : this.state.future)]
+    let target = sourceStack.pop()
+    while (target !== undefined && sameHistorySnapshot(target, current)) {
+      target = sourceStack.pop()
     }
-    if (previous === undefined) {
-      if (nextHistory.length !== this.state.history.length) {
-        this.state = { ...this.state, history: nextHistory }
+    if (target === undefined) {
+      const existingLength = direction === 'undo' ? this.state.history.length : this.state.future.length
+      if (sourceStack.length !== existingLength) {
+        this.state = direction === 'undo'
+          ? { ...this.state, history: sourceStack }
+          : { ...this.state, future: sourceStack }
         this.emit(true)
       }
       return
     }
-    const binding = this.historyBinding(previous)
-    const restoredFile = fromGraph(previous.nodes, previous.edges, binding.fileName, previous.meta)
+    const binding = this.historyBinding(target)
+    const restoredFile = fromGraph(target.nodes, target.edges, binding.fileName, target.meta)
     const cleanStarter = binding.baseGraph !== undefined
       && binding.workspaceFilePath === undefined
       && binding.fileHandle === undefined
@@ -479,55 +485,44 @@ export class GraphSessionStore {
     this.state = {
       ...this.state,
       ...binding,
-      nodes: previous.nodes,
-      edges: previous.edges,
-      graphType: previous.meta.graphType,
-      documentMeta: previous.meta,
-      history: nextHistory,
-      future: [...this.state.future, current],
+      nodes: target.nodes,
+      edges: target.edges,
+      graphType: target.meta.graphType,
+      documentMeta: target.meta,
+      history: direction === 'undo' ? sourceStack : [...this.state.history, current],
+      future: direction === 'undo' ? [...this.state.future, current] : sourceStack,
       dirty: !cleanAgainstBase,
     }
     this.emit(true)
   }
 
+  /** Undo the latest change and push the replaced state onto `future`. */
+  undo(): void {
+    this.stepHistory('undo')
+  }
+
   /** Redo the most recently undone change. */
   redo(): void {
-    const current = this.snapshot()
-    const nextFuture = [...this.state.future]
-    let next = nextFuture.pop()
-    while (next !== undefined && sameHistorySnapshot(next, current)) {
-      next = nextFuture.pop()
+    this.stepHistory('redo')
+  }
+
+  private applyCollectionUpdate<T extends AnyGraphNode | GraphEdge>(
+    key: 'nodes' | 'edges',
+    prevItems: T[],
+    updater: T[] | ((current: T[]) => T[]),
+    options?: { markDirty?: boolean; persist?: boolean },
+  ): void {
+    const nextItems = typeof updater === 'function' ? updater(prevItems) : updater
+    const nextDirty = options?.markDirty === true ? true : this.state.dirty
+    if (nextItems === prevItems && nextDirty === this.state.dirty) return
+    if (options?.markDirty === true) this.editRevision += 1
+    this.state = key === 'nodes'
+      ? { ...this.state, nodes: nextItems as AnyGraphNode[], dirty: nextDirty }
+      : { ...this.state, edges: nextItems as GraphEdge[], dirty: nextDirty }
+    if (!sameSelectedIds(prevItems, nextItems)) {
+      this.unconfirmedSelection = this.selectionState()
     }
-    if (next === undefined) {
-      if (nextFuture.length !== this.state.future.length) {
-        this.state = { ...this.state, future: nextFuture }
-        this.emit(true)
-      }
-      return
-    }
-    const binding = this.historyBinding(next)
-    const restoredFile = fromGraph(next.nodes, next.edges, binding.fileName, next.meta)
-    const cleanStarter = binding.baseGraph !== undefined
-      && binding.workspaceFilePath === undefined
-      && binding.fileHandle === undefined
-      && isUntouchedStarterGraph(restoredFile, binding.fileName)
-      && isUntouchedStarterGraph(binding.baseGraph, binding.fileName)
-    const cleanAgainstBase = cleanStarter || (binding.baseGraph !== undefined
-      && (binding.syncedText !== '' || binding.workspaceFilePath !== undefined)
-      && stableGraphEqual(restoredFile, binding.baseGraph))
-    this.editRevision += 1
-    this.state = {
-      ...this.state,
-      ...binding,
-      nodes: next.nodes,
-      edges: next.edges,
-      graphType: next.meta.graphType,
-      documentMeta: next.meta,
-      history: [...this.state.history, current],
-      future: nextFuture,
-      dirty: !cleanAgainstBase,
-    }
-    this.emit(true)
+    this.emit(options?.persist ?? true)
   }
 
   /**
@@ -539,20 +534,7 @@ export class GraphSessionStore {
     updater: AnyGraphNode[] | ((current: AnyGraphNode[]) => AnyGraphNode[]),
     options?: { markDirty?: boolean; persist?: boolean },
   ): void {
-    const prevNodes = this.state.nodes
-    const nextNodes = typeof updater === 'function' ? updater(prevNodes) : updater
-    const nextDirty = options?.markDirty === true ? true : this.state.dirty
-    if (nextNodes === prevNodes && nextDirty === this.state.dirty) return
-    if (options?.markDirty === true) this.editRevision += 1
-    this.state = {
-      ...this.state,
-      nodes: nextNodes,
-      dirty: nextDirty,
-    }
-    if (!sameSelectedIds(prevNodes, nextNodes)) {
-      this.unconfirmedSelection = this.selectionState()
-    }
-    this.emit(options?.persist ?? true)
+    this.applyCollectionUpdate('nodes', this.state.nodes, updater, options)
   }
 
   /**
@@ -564,20 +546,7 @@ export class GraphSessionStore {
     updater: GraphEdge[] | ((current: GraphEdge[]) => GraphEdge[]),
     options?: { markDirty?: boolean; persist?: boolean },
   ): void {
-    const prevEdges = this.state.edges
-    const nextEdges = typeof updater === 'function' ? updater(prevEdges) : updater
-    const nextDirty = options?.markDirty === true ? true : this.state.dirty
-    if (nextEdges === prevEdges && nextDirty === this.state.dirty) return
-    if (options?.markDirty === true) this.editRevision += 1
-    this.state = {
-      ...this.state,
-      edges: nextEdges,
-      dirty: nextDirty,
-    }
-    if (!sameSelectedIds(prevEdges, nextEdges)) {
-      this.unconfirmedSelection = this.selectionState()
-    }
-    this.emit(options?.persist ?? true)
+    this.applyCollectionUpdate('edges', this.state.edges, updater, options)
   }
 
   /** Mark the current graph document as having unsaved edits. */
@@ -646,14 +615,7 @@ export class GraphSessionStore {
       syncedText: '',
       syncGeneration: this.state.syncGeneration + 1,
       ...NO_WORKSPACE_FILE,
-      externalText: undefined,
-      externalFileName: undefined,
-      externalWorkspaceFilePath: undefined,
-      externalWorkspaceId: undefined,
-      externalSha256: undefined,
-      externalFileHandle: undefined,
-      conflictDetails: [],
-      conflictPreview: undefined,
+      ...NO_EXTERNAL_GRAPH,
       status,
     }
     this.emit(true)
@@ -721,14 +683,7 @@ export class GraphSessionStore {
       workspaceFilePath: nextWorkspaceFilePath,
       workspaceId: nextWorkspaceId,
       lastWriteSha256: nextSha256,
-      externalText: undefined,
-      externalFileName: undefined,
-      externalWorkspaceFilePath: undefined,
-      externalWorkspaceId: undefined,
-      externalSha256: undefined,
-      externalFileHandle: undefined,
-      conflictDetails: [],
-      conflictPreview: undefined,
+      ...NO_EXTERNAL_GRAPH,
       status: { key: 'opened' },
     }
     this.emit(true)
@@ -767,14 +722,7 @@ export class GraphSessionStore {
       syncedText: text,
       syncGeneration: this.state.syncGeneration + 1,
       dirty: hasConcurrentEdits,
-      externalText: undefined,
-      externalFileName: undefined,
-      externalWorkspaceFilePath: undefined,
-      externalWorkspaceId: undefined,
-      externalSha256: undefined,
-      externalFileHandle: undefined,
-      conflictDetails: [],
-      conflictPreview: undefined,
+      ...NO_EXTERNAL_GRAPH,
       status: hasConcurrentEdits ? this.state.status : { key: 'saved' },
     }
     this.emit(true)
@@ -867,14 +815,7 @@ export class GraphSessionStore {
       syncedText: '',
       syncGeneration: this.state.syncGeneration + 1,
       ...NO_WORKSPACE_FILE,
-      externalText: undefined,
-      externalFileName: undefined,
-      externalWorkspaceFilePath: undefined,
-      externalWorkspaceId: undefined,
-      externalSha256: undefined,
-      externalFileHandle: undefined,
-      conflictDetails: [],
-      conflictPreview: undefined,
+      ...NO_EXTERNAL_GRAPH,
       status: { key: 'newGraphCreated' },
     }
     this.emit(true)
@@ -936,14 +877,7 @@ export class GraphSessionStore {
       ...(unchangedDuringSave
         ? {
           dirty: false,
-          externalText: undefined,
-          externalFileName: undefined,
-          externalWorkspaceFilePath: undefined,
-          externalWorkspaceId: undefined,
-          externalSha256: undefined,
-          externalFileHandle: undefined,
-          conflictDetails: [],
-          conflictPreview: undefined,
+          ...NO_EXTERNAL_GRAPH,
           status: { key: 'saved' as const },
         }
         : { dirty: true }),
@@ -985,14 +919,7 @@ export class GraphSessionStore {
         fileName: this.state.externalFileHandle.name,
         ...NO_WORKSPACE_FILE,
       }),
-      externalText: undefined,
-      externalFileName: undefined,
-      externalWorkspaceFilePath: undefined,
-      externalWorkspaceId: undefined,
-      externalSha256: undefined,
-      externalFileHandle: undefined,
-      conflictDetails: [],
-      conflictPreview: undefined,
+      ...NO_EXTERNAL_GRAPH,
       dirty: true,
       status: undefined,
     }
@@ -1031,11 +958,13 @@ export class GraphSessionStore {
     if (externalText === undefined || conflictPreview === undefined) return
     this.receiveExternalGraph(externalText, {
       acceptNonConflicting: true,
-      ...(externalFileName === undefined ? {} : { fileName: externalFileName }),
-      ...(externalWorkspaceFilePath === undefined ? {} : { workspaceFilePath: externalWorkspaceFilePath }),
-      ...(externalWorkspaceId === undefined ? {} : { workspaceId: externalWorkspaceId }),
-      ...(externalSha256 === undefined ? {} : { sha256: externalSha256 }),
-      ...(externalFileHandle === undefined ? {} : { fileHandle: externalFileHandle }),
+      ...pickDefined({
+        fileName: externalFileName,
+        workspaceFilePath: externalWorkspaceFilePath,
+        workspaceId: externalWorkspaceId,
+        sha256: externalSha256,
+        fileHandle: externalFileHandle,
+      }),
     })
   }
 
@@ -1090,8 +1019,8 @@ export class GraphSessionStore {
             if (this.state.externalText !== undefined ? text !== this.state.externalText : text !== this.state.syncedText) {
               this.receiveExternalGraph(text, { fileName: handle.name })
             }
-          } catch {
-            // Revoked or moved file handles simply stop reporting.
+          } catch (error: unknown) {
+            reportOptionalGraphError('fileHandlePoll', error)
           }
         })()
       }, 2000)
@@ -1172,8 +1101,8 @@ export class GraphSessionStore {
               firstFrameAt ??= performance.now()
               if (event !== null) await this.applyHostWrite(remote, event, signal)
             }
-          } catch {
-            // Cold Sessions and replaced transport generations can end the stream before its first frame.
+          } catch (error: unknown) {
+            reportOptionalGraphError('watchWrites', error, signal)
           } finally { attempt.abort() }
           if (cancelled()) return
           if (firstFrameAt !== undefined && performance.now() - firstFrameAt >= 5000) retries = 0
@@ -1217,8 +1146,8 @@ export class GraphSessionStore {
               else this.selectionKey = undefined
               this.publishSelection()
             }
-          } catch {
-            // A bounded reconnect also retries publication after a dropped update.
+          } catch (error: unknown) {
+            reportOptionalGraphError('watchSelection', error, signal)
           } finally { attempt.abort() }
           if (cancelled()) return
           this.selectionReady = true

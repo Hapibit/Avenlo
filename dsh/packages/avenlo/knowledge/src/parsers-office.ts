@@ -7,6 +7,7 @@ import { posix } from 'node:path'
 import { XMLParser } from 'fast-xml-parser'
 import { strFromU8, Unzip, UnzipInflate, UnzipPassThrough } from 'fflate'
 import type { FlateError, Unzipped } from 'fflate'
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
 import { YIELD_ROW_BATCH, yieldToEventLoop, type NumberedLine } from './parsers-tabular.ts'
 
 /** Maximum cumulative uncompressed XML byte budget allowed when inflating an Office (`.docx`/`.pptx`/`.xlsx`) archive. */
@@ -321,8 +322,11 @@ function unzipOfficeXmlArchive(
     for (const terminate of terminators) {
       try {
         terminate()
-      } catch {
+      } catch (error: unknown) {
         // Ignore stream termination errors while tearing down an aborted/failed archive.
+        if (signal?.aborted !== true) {
+          reportKnowledgeUnexpectedFallback('ooxml-stream-terminate', error)
+        }
       }
     }
   }

@@ -1,5 +1,6 @@
 /** Host adapter for the registered workspace's explicitly enabled Bailian embedding model. */
 import { credentialKey, credentialRef, type CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
 import { isKnowledgeVector, type KnowledgeEmbeddingProvider } from './local-embedding.ts'
 import { BAILIAN_EMBEDDING_MODELS, BAILIAN_EMBEDDING_REGIONS, type BailianEmbeddingSettings } from './types.ts'
 
@@ -32,15 +33,21 @@ export async function readBailianEmbeddingKey(
       const record = await credentials?.readRecord(id)
       const key = record?.kind === 'api-key' ? record.key?.trim() : undefined
       if (key) return key
-    } catch (_error) {
+    } catch (error: unknown) {
       // The alternate credential source can still supply the key.
+      if (error instanceof TypeError || error instanceof ReferenceError) {
+        reportKnowledgeUnexpectedFallback('bailian-credential-record', error, undefined, true)
+      }
     }
   }
   try {
     const key = (await credentials?.resolve(BAILIAN_MODEL_KEY))?.value.trim()
     if (key) return key
-  } catch (_error) {
+  } catch (error: unknown) {
     // The explicit Host environment remains usable.
+    if (error instanceof TypeError || error instanceof ReferenceError) {
+      reportKnowledgeUnexpectedFallback('bailian-credential-resolve', error, undefined, true)
+    }
   }
   return env.DASHSCOPE_API_KEY?.trim() || undefined
 }

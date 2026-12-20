@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { disposeKnowledgeWorker, runSqliteWorkerTask, WorkerTaskAbortedError } from '../src/codfish/index.ts'
+import { WorkerTaskAbortedError } from '../src/shared/abort.ts'
+import { disposeKnowledgeWorker, runSqliteWorkerTask } from '../src/shared/sqlite-worker.ts'
 import {
   closeRagliteDatabases,
   executeRagliteRemove,
@@ -667,5 +668,75 @@ describe('RAGLite workspace originals and revisions', () => {
       closeRagliteDatabases()
       await rm(base, { recursive: true, force: true })
     }
+  })
+
+  it('sync() repairs pending sources with bounded concurrency while keeping deterministic manifest ordering', async () => {
+    const dir = join(temp, 'sync-concurrency')
+    let shouldFailReplace = true
+    let inFlight = 0
+    let maxInFlight = 0
+    const completionOrder: string[] = []
+    const indexedRevisions = new Map<string, Parameters<RagliteEngine['replace']>[0]>()
+
+    const timedEngine: RagliteEngine = {
+      replace: vi.fn<RagliteEngine['replace']>(async (revision) => {
+        if (shouldFailReplace) {
+          throw new Error('simulated initial failure')
+        }
+        const match = /(\d+)\.txt$/.exec(revision.path)
+        const fileNum = match === null ? 1 : Number(match[1])
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        try {
+          // Reverse-stagger delays so higher-numbered files resolve first under concurrency.
+          await new Promise(resolve => setTimeout(resolve, (9 - fileNum) * 10))
+          indexedRevisions.set(revision.path, revision)
+          completionOrder.push(revision.path)
+        } finally {
+          inFlight -= 1
+        }
+      }),
+      search: engine.search,
+    }
+
+    const kb = store('ws-sync-concurrency', dir, timedEngine)
+    // Import doc-08 cleanly first so sync() sees a mix of unchanged + pending files.
+    shouldFailReplace = false
+    const steadyBytes = new Uint8Array(Buffer.from('Steady indexed knowledge file 08', 'utf8'))
+    await kb.importOriginal(upload(steadyBytes, undefined, 'doc-08.txt'))
+
+    // Fail initial replace for doc-01..doc-07 so all 7 remain pendingIndex in manifest.
+    shouldFailReplace = true
+    for (let idx = 1; idx <= 7; idx += 1) {
+      const name = `doc-0${idx}.txt`
+      const body = new Uint8Array(Buffer.from(`Concurrent knowledge body ${idx}`, 'utf8'))
+      await kb.importOriginal(upload(body, undefined, name))
+    }
+
+    shouldFailReplace = false
+    maxInFlight = 0
+    completionOrder.length = 0
+    const firstSync = await kb.sync()
+    expect(maxInFlight).toBeGreaterThan(1)
+    expect(maxInFlight).toBeLessThanOrEqual(4)
+    expect(firstSync.added).toEqual([
+      '.avenlo/knowledge/doc-01.txt',
+      '.avenlo/knowledge/doc-02.txt',
+      '.avenlo/knowledge/doc-03.txt',
+      '.avenlo/knowledge/doc-04.txt',
+      '.avenlo/knowledge/doc-05.txt',
+      '.avenlo/knowledge/doc-06.txt',
+      '.avenlo/knowledge/doc-07.txt',
+    ])
+    expect(firstSync.updated).toEqual([])
+    expect(firstSync.removed).toEqual([])
+    expect(firstSync.unchangedCount).toBe(1)
+    expect(completionOrder.length).toBe(7)
+
+    const secondSync = await kb.sync()
+    expect(secondSync.added).toEqual([])
+    expect(secondSync.updated).toEqual([])
+    expect(secondSync.removed).toEqual([])
+    expect(secondSync.unchangedCount).toBe(8)
   })
 })

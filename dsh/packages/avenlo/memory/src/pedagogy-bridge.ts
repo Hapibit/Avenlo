@@ -5,10 +5,13 @@
  * mutate active memories without explicit user approval.
  */
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { z } from 'zod'
 import { refuseDeniedWrite } from './authority.ts'
 import { isPetEphemeralSession } from './cues.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
 import { advanceFsrsState, createInitialFsrsState } from './fsrs.ts'
+import { isPlainRecord, pickDefined, sameMemoryScope, truncateUtf8Bytes } from './internal-helpers.ts'
+import { scopeKeyOf } from './ops-log.ts'
 import { effectiveRecordDomain } from './store-evolution.ts'
 import type { MemoryDraft, MemoryId, MemoryProposal, MemoryRecord, MemoryScope, MemoryView } from './types.ts'
 
@@ -91,26 +94,8 @@ export type PlannedPedagogyTransferOutcome =
     readonly draft: PlannedPedagogyTransferDraft
   }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function sanitizeSingleLine(value: string): string {
   return value.replaceAll(/[\x00-\x1f\x7f]/gu, ' ').replaceAll(/\s+/gu, ' ').trim()
-}
-
-function truncateUtf8Bytes(value: string, maxBytes: number): string {
-  if (maxBytes <= 0) return ''
-  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value
-  let bytes = 0
-  let out = ''
-  for (const cp of value) {
-    const nextBytes = Buffer.byteLength(cp, 'utf8')
-    if (bytes + nextBytes > maxBytes) break
-    out += cp
-    bytes += nextBytes
-  }
-  return out
 }
 
 function isSafeText(value: string): boolean {
@@ -158,25 +143,6 @@ function formatPathLabel(paths: readonly string[]): string {
   return basenames.length > 3 ? `${shown} 等 ${String(basenames.length)} 个文件` : shown
 }
 
-function sameScope(left: MemoryScope | undefined, right: MemoryScope): boolean {
-  const normalizedLeft: MemoryScope = left ?? { kind: 'global' }
-  if (normalizedLeft.kind !== right.kind) return false
-  if (normalizedLeft.kind === 'global') return true
-  if (normalizedLeft.kind === 'workspace' && right.kind === 'workspace') {
-    return normalizedLeft.workspaceId === right.workspaceId
-  }
-  if (normalizedLeft.kind === 'session' && right.kind === 'session') {
-    return normalizedLeft.sessionId === right.sessionId
-  }
-  return false
-}
-
-function scopeKeyOf(scope: MemoryScope): string {
-  if (scope.kind === 'workspace') return `workspace:${scope.workspaceId}`
-  if (scope.kind === 'session') return `session:${scope.sessionId}`
-  return 'global'
-}
-
 function outcomeBucketOfRecord(record: Pick<MemoryRecord, 'kind' | 'mastery'>): 'failed' | 'passed' {
   if (record.mastery === 'mastered' || record.mastery === 'resolved' || record.mastery === 'reviewing') {
     return 'passed'
@@ -212,6 +178,26 @@ export function computePedagogySuppressionKey(
   return `${scopeKeyOf(scope)}|${topic}|${outcomeBucket}`
 }
 
+const NON_NEG_INT = z.number().int().nonnegative().refine(Number.isSafeInteger)
+const PEDAGOGY_TRANSFER_SCHEMA = z.object({
+  sessionId: z.string().trim().min(1).max(MAX_SESSION_ID_CHARS)
+    .refine(id => !isPetEphemeralSession(id) && !/[\x00-\x08\x0e-\x1f\x7f\s]/u.test(id)),
+  passed: z.boolean(),
+  outcome: z.enum(['clean_pass', 'assisted_pass', 'partial_pass', 'failed']),
+  failureReason: z.unknown().optional().refine(v => v !== 'tampered'),
+  allHumanSlotsCompleted: z.boolean(),
+  consecutiveFailures: NON_NEG_INT,
+  remainingHumanSlotCount: NON_NEG_INT,
+  suggestedFsrsRating: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  shouldScheduleTransferCheck: z.boolean(),
+  verifiedAt: z.string().trim().min(1).refine(v => Number.isFinite(Date.parse(v))),
+  hintsUsed: z.unknown().optional(),
+  topicSummary: z.unknown().optional(),
+  command: z.unknown().optional(),
+  protectedPaths: z.array(z.unknown()).max(MAX_INCOMING_LIST_ITEMS).optional(),
+  slotSummaries: z.array(z.unknown()).max(MAX_INCOMING_LIST_ITEMS).optional(),
+}).loose()
+
 /**
  * Validate an untrusted `'avenlo/pedagogy-transfer-check'` payload fail-closed.
  * Enforces full pass/fail invariants and scans all untrusted strings for secrets or denied-write
@@ -220,117 +206,40 @@ export function computePedagogySuppressionKey(
  * @returns Normalized payload when valid; otherwise `undefined`.
  */
 export function parsePedagogyTransferCheckPayload(raw: unknown): ParsedPedagogyTransferCheck | undefined {
-  if (!isPlainObject(raw)) return undefined
-
-  const rawSessionId = typeof raw['sessionId'] === 'string' ? raw['sessionId'].trim() : ''
-  if (rawSessionId.length === 0 || rawSessionId.length > MAX_SESSION_ID_CHARS || isPetEphemeralSession(rawSessionId)) {
-    return undefined
-  }
-  if (/[\x00-\x08\x0e-\x1f\x7f\s]/u.test(rawSessionId)) return undefined
-
-  const passed = raw['passed']
-  if (typeof passed !== 'boolean') return undefined
-
-  const outcome = raw['outcome']
-  if (outcome === 'tampered' || raw['failureReason'] === 'tampered') return undefined
-
-  const allHumanSlotsCompleted = raw['allHumanSlotsCompleted']
-  if (typeof allHumanSlotsCompleted !== 'boolean') return undefined
-
-  const consecutiveFailures = parseNonNegativeInt(raw['consecutiveFailures'])
-  const remainingHumanSlotCount = parseNonNegativeInt(raw['remainingHumanSlotCount'])
-  if (consecutiveFailures < 0 || remainingHumanSlotCount < 0) return undefined
-
-  const rawRating = raw['suggestedFsrsRating']
-  if (rawRating !== 1 && rawRating !== 2 && rawRating !== 3 && rawRating !== 4) {
-    return undefined
-  }
-
-  if (passed) {
-    if (outcome === 'partial_pass') {
-      if (
-        typeof raw['shouldScheduleTransferCheck'] !== 'boolean'
-        || allHumanSlotsCompleted
-        || consecutiveFailures !== 0
-        || remainingHumanSlotCount === 0
-        || raw['failureReason'] !== undefined
-        || rawRating !== 2
-      ) {
-        return undefined
-      }
-    } else if (outcome === 'clean_pass' || outcome === 'assisted_pass') {
-      if (
-        raw['shouldScheduleTransferCheck'] !== true
-        || !allHumanSlotsCompleted
-        || consecutiveFailures !== 0
-        || remainingHumanSlotCount !== 0
-        || raw['failureReason'] !== undefined
-        || rawRating === 1
-      ) {
-        return undefined
-      }
+  const parsed = PEDAGOGY_TRANSFER_SCHEMA.safeParse(raw)
+  if (!parsed.success) return undefined
+  const data = parsed.data
+  if (data.passed) {
+    if (data.outcome === 'partial_pass') {
+      if (data.allHumanSlotsCompleted || data.consecutiveFailures !== 0 || data.remainingHumanSlotCount === 0
+        || data.failureReason !== undefined || data.suggestedFsrsRating !== 2) return undefined
+    } else if (data.outcome === 'clean_pass' || data.outcome === 'assisted_pass') {
+      if (!data.shouldScheduleTransferCheck || !data.allHumanSlotsCompleted || data.consecutiveFailures !== 0
+        || data.remainingHumanSlotCount !== 0 || data.failureReason !== undefined || data.suggestedFsrsRating === 1) return undefined
     } else {
       return undefined
     }
-  } else {
-    if (
-      raw['shouldScheduleTransferCheck'] !== true
-      || outcome !== 'failed'
-      || consecutiveFailures < 2
-      || rawRating !== 1
-    ) {
-      return undefined
-    }
-  }
-
-  const rawVerifiedAt = raw['verifiedAt']
-  if (typeof rawVerifiedAt !== 'string' || rawVerifiedAt.trim().length === 0) return undefined
-  const parsedMs = Date.parse(rawVerifiedAt)
-  if (!Number.isFinite(parsedMs)) return undefined
-  const verifiedAt = new Date(parsedMs).toISOString()
-
-  const rawTopicSummary = raw['topicSummary']
-  if (typeof rawTopicSummary === 'string' && rawTopicSummary.trim().length > 0 && !isSafeText(rawTopicSummary)) {
+  } else if (!data.shouldScheduleTransferCheck || data.outcome !== 'failed' || data.consecutiveFailures < 2 || data.suggestedFsrsRating !== 1) {
     return undefined
   }
-  const rawCommand = raw['command']
-  if (typeof rawCommand === 'string' && rawCommand.trim().length > 0 && !isSafeText(rawCommand)) {
-    return undefined
-  }
-
-  const rawPaths: unknown[] = Array.isArray(raw['protectedPaths']) ? raw['protectedPaths'] : []
-  const rawSlotSummaries: unknown[] = Array.isArray(raw['slotSummaries']) ? raw['slotSummaries'] : []
-  if (rawPaths.length > MAX_INCOMING_LIST_ITEMS || rawSlotSummaries.length > MAX_INCOMING_LIST_ITEMS) {
-    return undefined
-  }
-
+  const hasUnsafeText = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0 && !isSafeText(v)
+  if (hasUnsafeText(data.topicSummary) || hasUnsafeText(data.command)) return undefined
   const pathCandidates: unknown[] = []
-  for (const item of rawPaths) {
-    if (typeof item === 'string' && item.trim().length > 0 && !isSafeText(item)) {
-      return undefined
-    }
+  for (const item of data.protectedPaths ?? []) {
+    if (hasUnsafeText(item)) return undefined
     pathCandidates.push(item)
   }
-
-  for (const slot of rawSlotSummaries) {
-    if (!isPlainObject(slot)) continue
+  for (const slot of data.slotSummaries ?? []) {
+    if (!isPlainRecord(slot)) continue
     const filePath = slot['filePath']
-    if (typeof filePath === 'string' && filePath.trim().length > 0) {
-      if (!isSafeText(filePath)) return undefined
-      pathCandidates.push(filePath)
-    }
-    for (const slotListKey of ['remainingHumanSlotIds', 'aiSlotIds'] as const) {
-      const slotIds = slot[slotListKey]
+    if (hasUnsafeText(filePath)) return undefined
+    if (typeof filePath === 'string' && filePath.trim().length > 0) pathCandidates.push(filePath)
+    for (const key of ['remainingHumanSlotIds', 'aiSlotIds'] as const) {
+      const slotIds = slot[key]
       if (!Array.isArray(slotIds)) continue
-      if (slotIds.length > MAX_INCOMING_LIST_ITEMS) return undefined
-      for (const slotId of slotIds) {
-        if (typeof slotId === 'string' && slotId.trim().length > 0 && !isSafeText(slotId)) {
-          return undefined
-        }
-      }
+      if (slotIds.length > MAX_INCOMING_LIST_ITEMS || slotIds.some(hasUnsafeText)) return undefined
     }
   }
-
   const seenPaths = new Set<string>()
   const protectedPaths: string[] = []
   for (const candidate of pathCandidates) {
@@ -340,17 +249,16 @@ export function parsePedagogyTransferCheckPayload(raw: unknown): ParsedPedagogyT
     protectedPaths.push(clean)
     if (protectedPaths.length >= MAX_PROTECTED_PATHS) break
   }
-
   return {
-    sessionId: SessionId(rawSessionId),
-    verifiedAt,
-    passed,
-    outcome,
-    suggestedFsrsRating: rawRating,
-    hintsUsed: Math.max(0, parseNonNegativeInt(raw['hintsUsed'], 0)),
-    consecutiveFailures,
+    sessionId: SessionId(data.sessionId),
+    verifiedAt: new Date(Date.parse(data.verifiedAt)).toISOString(),
+    passed: data.passed,
+    outcome: data.outcome,
+    suggestedFsrsRating: data.suggestedFsrsRating,
+    hintsUsed: Math.max(0, parseNonNegativeInt(data.hintsUsed, 0)),
+    consecutiveFailures: data.consecutiveFailures,
     protectedPaths,
-    remainingHumanSlotCount,
+    remainingHumanSlotCount: data.remainingHumanSlotCount,
   }
 }
 
@@ -429,7 +337,7 @@ function findMatchingPedagogyStudyRecord(params: {
 
   for (const row of existingActiveRecords) {
     if (row.status !== 'active' || effectiveRecordDomain(row) !== 'study') continue
-    const inTargetScope = sameScope(row.scope, scope)
+    const inTargetScope = sameMemoryScope(row.scope, scope)
     const rowTopicLower = (row.topic ?? '').trim().toLowerCase()
     const hasTag = row.tags?.includes(PEDAGOGY_TRANSFER_TAG) === true
     const sameTopic = rowTopicLower.length > 0 && rowTopicLower === topicLower
@@ -492,7 +400,7 @@ export function planPedagogyTransferOutcome(params: {
     if (existingDrafts.some(draft => draft.replaces === matchedRecord.id)) return undefined
     const isExactTaggedPractice = matchedRecord.tags?.includes(PEDAGOGY_TRANSFER_TAG) === true
       && (matchedRecord.topic ?? '').trim().toLowerCase() === topicLower
-      && sameScope(matchedRecord.scope, scope)
+      && sameMemoryScope(matchedRecord.scope, scope)
     const outcomeBucket: 'failed' | 'passed' = payload.passed ? 'passed' : 'failed'
     if (isExactTaggedPractice && outcomeBucketOfRecord(matchedRecord) !== outcomeBucket) {
       const planned = buildPedagogyTransferProposal({ payload, view, existingDrafts, existingActiveRecords })
@@ -543,7 +451,7 @@ export function buildPedagogyTransferProposal(params: {
   const existingPendingForTopic = existingDrafts.some(
     draft => draft.draftReason === 'tool-derived'
       && draft.tags?.includes(PEDAGOGY_TRANSFER_TAG) === true
-      && sameScope(draft.scope, scope)
+      && sameMemoryScope(draft.scope ?? { kind: 'global' }, scope)
       && (draft.topic ?? '').toLowerCase() === topicLower,
   )
   if (existingPendingForTopic) return undefined
@@ -551,7 +459,7 @@ export function buildPedagogyTransferProposal(params: {
   const existingPracticeRecord = existingActiveRecords.find(
     row => row.status === 'active'
       && row.domain === 'study'
-      && sameScope(row.scope, scope)
+      && sameMemoryScope(row.scope, scope)
       && row.tags?.includes(PEDAGOGY_TRANSFER_TAG) === true
       && (row.topic ?? '').toLowerCase() === topicLower,
   )
@@ -581,10 +489,10 @@ export function buildPedagogyTransferProposal(params: {
   if (text.length === 0 || !isSafeText(text)) return undefined
 
   const normText = normalized(text)
-  if (existingDrafts.some(draft => sameScope(draft.scope, scope) && normalized(draft.text) === normText)) {
+  if (existingDrafts.some(draft => sameMemoryScope(draft.scope ?? { kind: 'global' }, scope) && normalized(draft.text) === normText)) {
     return undefined
   }
-  if (existingActiveRecords.some(row => row.status === 'active' && sameScope(row.scope, scope) && normalized(row.text) === normText)) {
+  if (existingActiveRecords.some(row => row.status === 'active' && sameMemoryScope(row.scope, scope) && normalized(row.text) === normText)) {
     return undefined
   }
 
@@ -605,13 +513,12 @@ export function buildPedagogyTransferProposal(params: {
     kind: payload.passed ? 'weak_concept' : 'mistake',
     topic,
     mastery: payload.passed ? 'reviewing' : 'weak',
-    ...(payload.protectedPaths.length > 0 ? { globs: [...payload.protectedPaths] } : {}),
+    ...pickDefined({ globs: payload.protectedPaths.length > 0 ? [...payload.protectedPaths] : undefined, replaces }),
     facets,
     tags: [PEDAGOGY_TRANSFER_TAG, payload.outcome],
     contextCondition: 'study',
     trustTier: 'T2_CONSOLIDATED',
     fsrs,
-    ...(replaces === undefined ? {} : { replaces }),
     source: {
       sessionId: payload.sessionId,
       seqs: [],

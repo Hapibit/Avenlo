@@ -1,0 +1,149 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createUserMessage, LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import * as observation from '../src/index.ts'
+import { isSkydiveTurn } from '../src/skydive-policy.ts'
+import { bindVoiceHandoff } from './skydive-voice-fixture.ts'
+
+class Recorder extends LlmAdapter {
+  readonly calls: GenerateOptions[] = []
+  beforeReply?: (call: number) => Promise<void>
+  override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.calls.push(options)
+    await this.beforeReply?.(this.calls.length)
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+function systemText(call: GenerateOptions): string {
+  return JSON.stringify(call.messages.filter(message => message.role === 'system').at(-1)?.content ?? [])
+}
+
+function input(skydive: boolean, kind: 'user' | 'avenlo-voice' = 'user', voice = false) {
+  const source = kind === 'avenlo-voice' ? { kind, skydive }
+    : voice ? { kind, form: 'voice-final' as const, callToken: 'test', transcriptId: 'test', skydive }
+      : { kind, rpcId: 'test', skydive }
+  return createUserMessage({ source, content: [{ type: 'text', text: 'Skydive: click the window' }] })
+}
+
+async function fixture(enableControl = true) {
+  const home = await mkdtemp(join(tmpdir(), 'avenlo-skydive-test-'))
+  vi.stubEnv('DSH_HOME', home)
+  const ctx = new Context()
+  onTestFinished(async () => {
+    await ctx.fiber.dispose()
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  })
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+  await ctx.plugin(PluginState)
+  const performAction = vi.fn(async () => ({ performed: 'click' }))
+  ctx.provide('avenloObservationBackend', {
+    listWindows: async () => [],
+    inspectScreen: async () => ({ target: 'demo', windows: [] }),
+    performAction,
+  })
+  const recorder = new Recorder()
+  ctx.llm.registerAdapter(['mock'], recorder)
+  const attempted = vi.fn(async () => ({}))
+  for (const name of ['shell', 'mcp__demo__launch', 'spawn_agent', 'avenlo_readonly_ptc']) {
+    ctx.tools.register(defineTool({
+      name, description: 'Fixture tool', parameters: {},
+      output: { schema: { type: 'object', additionalProperties: false }, render: () => [{ type: 'text', text: 'fixture' }] },
+      execute: attempted,
+    }))
+  }
+  bindVoiceHandoff(ctx)
+  await ctx.plugin(observation, { enableControl })
+  const loop = await mountAgentLoopTestHarness(ctx)
+  const agent = await loop.create(SessionId('skydive-test'), { provider: 'mock', model: 'mock' })
+  let calls = 0
+  const execute = (name: string, args: Record<string, unknown> = {}) => ctx.tools.execute({
+    name, callId: ToolCallId(`call-${++calls}`), arguments: args, agent, signal: new AbortController().signal,
+  })
+  return { ctx, recorder, agent, attempted, execute, performAction }
+}
+
+it.each(['rpc', 'final', 'handoff'])('limits the very first %s step and restores normal tools in the next ordinary turn', async (kind) => {
+  const { agent, recorder, attempted, execute, performAction } = await fixture()
+  const results: boolean[] = []
+  recorder.beforeReply = async (call) => {
+    if (call !== 1) return
+    for (const tool of ['shell', 'mcp__demo__launch', 'spawn_agent', 'avenlo_readonly_ptc']) {
+      results.push((await execute(tool)).isError)
+    }
+    for (const args of [
+      { action: 'set_value' }, { action: 'invoke_element' }, { action: 'click', delivery_mode: 'background' },
+      { action: 'batch', steps: [{ action: 'click' }, { action: 'invoke_element' }] },
+      { action: 'batch', steps: [{ action: 'click', deliveryMode: 'background' }] },
+      { action: 'hotkey', keys: ['Win', 'R'] }, { action: 'click', target: 'cmd.exe' },
+      { action: 'open_url', url: 'https://example.com' },
+      { action: 'batch', steps: [{ action: 'open_url', url: 'https://example.com' }] },
+    ]) results.push((await execute('avenlo_observe_act', args)).isError)
+  }
+  agent.followup(input(true, kind === 'handoff' ? 'avenlo-voice' : 'user', kind === 'final'))
+  await agent.whenIdle()
+  expect(recorder.calls).toHaveLength(1)
+  expect(systemText(recorder.calls[0]!)).toContain(kind === 'handoff' ? 'Skydive 桌面专用模式' : '无法代为操作')
+  const tools = recorder.calls[0]!.tools ?? []
+  expect(tools.some(t => t.name === 'avenlo_observe_act')).toBe(kind === 'handoff')
+  expect(tools.every(t => ['avenlo_observe_windows', 'avenlo_observe_screen', 'avenlo_observe_clear', 'avenlo_observe_zoom', 'avenlo_observe_act'].includes(t.name))).toBe(true)
+  expect(JSON.stringify(tools)).not.toMatch(/set_value|invoke_element|background|open_url/u)
+  expect(results).toEqual(Array(13).fill(true))
+  expect(attempted).not.toHaveBeenCalled()
+  expect(performAction).not.toHaveBeenCalled()
+  expect(isSkydiveTurn(agent)).toBe(false)
+  agent.followup(input(false))
+  await agent.whenIdle()
+  expect(recorder.calls[1]!.tools?.some(t => t.name === 'shell')).toBe(true)
+  expect(systemText(recorder.calls[1]!)).not.toContain('Skydive 桌面专用模式')
+})
+
+it('applies steering immediately, remains restricted after ordinary steering and never treats the same text as a marker', async () => {
+  const { recorder, agent, execute, attempted } = await fixture()
+  const outcomes: boolean[] = []
+  recorder.beforeReply = async (call) => {
+    if (call === 1) agent.steer(input(true))
+    if (call === 2) agent.steer(input(false))
+    outcomes.push((await execute('shell')).isError)
+  }
+  agent.followup(input(false))
+  await agent.whenIdle()
+  expect(recorder.calls.map(c => c.tools?.some(t => t.name === 'shell'))).toEqual([true, false, false])
+  expect(outcomes).toEqual([true, true, true])
+  expect(attempted).not.toHaveBeenCalled()
+})
+
+it('does not change the current turn for a queued request and explains when control is off', async () => {
+  const { agent, recorder } = await fixture(false)
+  const active: boolean[] = []
+  recorder.beforeReply = async (call) => {
+    if (call === 1) agent.followup(input(true))
+    active.push(isSkydiveTurn(agent))
+  }
+  agent.followup(input(false))
+  await agent.whenIdle()
+  expect(active).toEqual([false, true])
+  expect(systemText(recorder.calls[1]!)).toContain('无法代为操作')
+  expect(recorder.calls[1]?.tools?.some(t => t.name === 'avenlo_observe_act')).toBe(false)
+})
+
+it('keeps the operational constraint under a complete preset with optional context disabled', async () => {
+  const { ctx, agent, recorder } = await fixture()
+  ctx.systemPrompt.section({ name: 'complete-test', order: 1, complete: true, text: 'test preset' })
+  agent.followup(input(true))
+  await agent.whenIdle()
+  const call = recorder.calls[0]!
+  expect(systemText(call)).toContain('test preset')
+  expect(JSON.stringify(call.messages)).toContain('仅本轮 Skydive')
+  expect(call.tools?.some(tool => tool.name === 'shell')).toBe(false)
+})

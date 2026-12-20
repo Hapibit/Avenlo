@@ -4,6 +4,7 @@
  */
 import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
+import { touchLruMap } from './internal-helpers.ts'
 import type { MemoryDomain, MemoryKind, MemoryRecord } from './types.ts'
 
 const MAX_ANCHORED_PATHS = 16
@@ -40,77 +41,34 @@ const TEXT_EXTRACT_KINDS = new Set<MemoryKind>(['pitfall', 'convention', 'decisi
 
 /** 工作区相对路径规范化与越界拦截结果。 */
 export type SafeRelativePathResult =
-  | {
-    /** 校验通过标志。 */
-    readonly ok: true
-    /** 规范化后的 POSIX 工作区相对路径。 */
-    readonly path: string
-  }
-  | {
-    /** 校验拒绝标志。 */
-    readonly ok: false
-    /** 拒绝原因分类。 */
-    readonly reason: 'empty' | 'traversal' | 'outside-workspace' | 'invalid-chars' | 'glob-pattern'
-  }
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly reason: 'empty' | 'traversal' | 'outside-workspace' | 'invalid-chars' | 'glob-pattern' }
 
 /** 待校验的工作区路径元数据集合。 */
 export interface WorkspaceMetadataPathsInput {
-  /** 可选锚定文件相对路径列表。 */
   readonly anchoredPaths?: readonly string[] | undefined
-  /** 可选路径 glob 模式列表。 */
   readonly globs?: readonly string[] | undefined
-  /** 可选外部资料或文件指针。 */
   readonly artifactRef?: string | undefined
 }
 
 /** 从记忆文本与结构化元数据提取工作区锚定路径的输入参数。 */
-export interface ExtractAnchoredWorkspacePathsInput {
-  /** 记忆正文。 */
+export interface ExtractAnchoredWorkspacePathsInput extends WorkspaceMetadataPathsInput {
   readonly text: string
-  /** 调用方显式提供的锚定路径列表。 */
-  readonly anchoredPaths?: readonly string[] | undefined
-  /** 调用方显式提供的路径 glob 模式列表。 */
-  readonly globs?: readonly string[] | undefined
-  /** 调用方显式提供的资料或文件指针。 */
-  readonly artifactRef?: string | undefined
-  /** 已解析的有效业务域。 */
   readonly domain?: MemoryDomain | undefined
-  /** 已解析的有效结构化子类型。 */
   readonly kind?: MemoryKind | undefined
-  /** 可选当前工作区根目录绝对路径。 */
   readonly workspaceRoot?: string | undefined
 }
 
 /** 单条记忆代码锚定活性检查状态。 */
 export type CodeLivenessStatus =
-  | {
-    /** 当前视图未绑定工作区根目录，静默跳过检测。 */
-    readonly state: 'no-workspace-root'
-  }
-  | {
-    /** 记录为全局范围或不包含任何具体锚定文件路径。 */
-    readonly state: 'unanchored'
-  }
-  | {
-    /** 至少存在一个锚定文件路径在工作区内真实存活。 */
-    readonly state: 'live'
-    /** 仍存活的工作区相对路径列表。 */
-    readonly livePaths: readonly string[]
-    /** 已失效或缺失的工作区相对路径列表。 */
-    readonly missingPaths: readonly string[]
-  }
-  | {
-    /** 全部具体锚定文件路径均已从磁盘缺失或越界，判定代码漂移。 */
-    readonly state: 'drifted'
-    /** 已失效或缺失的工作区相对路径列表。 */
-    readonly missingPaths: readonly string[]
-  }
+  | { readonly state: 'no-workspace-root' }
+  | { readonly state: 'unanchored' }
+  | { readonly state: 'live'; readonly livePaths: readonly string[]; readonly missingPaths: readonly string[] }
+  | { readonly state: 'drifted'; readonly missingPaths: readonly string[] }
 
 /** {@link MemoryCodeLivenessChecker} 构造配置项。 */
 export interface MemoryCodeLivenessCheckerOptions {
-  /** 有界 LRU 缓存最大条目数（默认 1024）。 */
   readonly maxEntries?: number | undefined
-  /** 缓存有效时长（毫秒，默认 500）。 */
   readonly ttlMs?: number | undefined
 }
 
@@ -568,68 +526,38 @@ export class MemoryCodeLivenessChecker {
   private lastPerRootMap: Map<string, LivenessCacheEntry> | undefined
 
   private resolveRootCached(workspaceRoot: string): string {
-    if (workspaceRoot === this.lastRawRoot && this.lastResolvedRoot !== undefined) {
-      return this.lastResolvedRoot
-    }
+    if (workspaceRoot === this.lastRawRoot && this.lastResolvedRoot !== undefined) return this.lastResolvedRoot
     const cached = this.resolvedRootCache.get(workspaceRoot)
-    if (cached !== undefined) {
-      if (this.resolvedRootCache.size >= this.lruPromoteThreshold) {
-        this.resolvedRootCache.delete(workspaceRoot)
-        this.resolvedRootCache.set(workspaceRoot, cached)
-      }
-      this.lastRawRoot = workspaceRoot
-      this.lastResolvedRoot = cached
-      return cached
+    const resolved = cached ?? resolve(workspaceRoot)
+    if (cached === undefined || this.resolvedRootCache.size >= this.lruPromoteThreshold) {
+      touchLruMap(this.resolvedRootCache, workspaceRoot, resolved, this.maxEntries)
     }
-    const resolved = resolve(workspaceRoot)
-    if (this.resolvedRootCache.size >= this.maxEntries) {
-      const oldest = this.resolvedRootCache.keys().next().value
-      if (oldest !== undefined) this.resolvedRootCache.delete(oldest)
-    }
-    this.resolvedRootCache.set(workspaceRoot, resolved)
     this.lastRawRoot = workspaceRoot
     this.lastResolvedRoot = resolved
     return resolved
   }
 
   private getPerRootMap(resolvedRoot: string): Map<string, LivenessCacheEntry> | undefined {
-    if (resolvedRoot === this.lastPerRootKey && this.lastPerRootMap !== undefined) {
-      return this.lastPerRootMap
-    }
+    if (resolvedRoot === this.lastPerRootKey && this.lastPerRootMap !== undefined) return this.lastPerRootMap
     const map = this.perRootCache.get(resolvedRoot)
-    if (map !== undefined) {
-      this.lastPerRootKey = resolvedRoot
-      this.lastPerRootMap = map
-    }
+    if (map !== undefined) { this.lastPerRootKey = resolvedRoot; this.lastPerRootMap = map }
     return map
   }
 
   private getRealRootCached(resolvedRoot: string): string | undefined {
     const fromMap = this.realRootCache.get(resolvedRoot)
     if (fromMap !== undefined) {
-      if (this.realRootCache.size >= this.lruPromoteThreshold) {
-        this.setRealRootCached(resolvedRoot, fromMap)
-      }
+      if (this.realRootCache.size >= this.lruPromoteThreshold) touchLruMap(this.realRootCache, resolvedRoot, fromMap, this.maxEntries)
       return fromMap ?? undefined
     }
     try {
       const real = realpathSync(resolvedRoot)
-      this.setRealRootCached(resolvedRoot, real)
+      touchLruMap(this.realRootCache, resolvedRoot, real, this.maxEntries)
       return real
     } catch {
-      this.setRealRootCached(resolvedRoot, null)
+      touchLruMap(this.realRootCache, resolvedRoot, null, this.maxEntries)
       return undefined
     }
-  }
-
-  private setRealRootCached(resolvedRoot: string, value: string | null): void {
-    if (this.realRootCache.has(resolvedRoot)) {
-      this.realRootCache.delete(resolvedRoot)
-    } else if (this.realRootCache.size >= this.maxEntries) {
-      const oldest = this.realRootCache.keys().next().value
-      if (oldest !== undefined) this.realRootCache.delete(oldest)
-    }
-    this.realRootCache.set(resolvedRoot, value)
   }
 
   /**
@@ -770,36 +698,22 @@ export class MemoryCodeLivenessChecker {
     const cached = rootMap?.get(relPath)
     if (cached !== undefined && !cached.isSymlink && nowMs - cached.checkedAtMs < this.ttlMs) {
       const currentParentMtime = dirMtimeMemo !== undefined
-        ? readDirMtimeMs(cached.parentDir, dirMtimeMemo)
-        : readDirMtimeMsUncached(cached.parentDir)
-      if (currentParentMtime === cached.parentMtimeMs) {
-        if (!cached.settledOutsideCoalesce && cached.parentMtimeMs >= 0) {
-          if (Math.abs(Date.now() - cached.parentMtimeMs) < NTFS_MTIME_COALESCE_WINDOW_MS) {
-            const currentLstat = lstatSync(cached.resolvedTarget, { throwIfNoEntry: false })
-            const quickExists = currentLstat !== undefined
-            if (quickExists === cached.exists && currentLstat?.isSymbolicLink() !== true) {
-              if (this.cache.size >= this.lruPromoteThreshold) {
-                this.touchLru(`${resolvedRoot}\0${relPath}`, cached)
-              }
-              return cached.exists
-            }
-            this.invalidateDirectory(cached.parentDir)
-          } else {
-            cached.settledOutsideCoalesce = true
-            if (this.cache.size >= this.lruPromoteThreshold) {
-              this.touchLru(`${resolvedRoot}\0${relPath}`, cached)
-            }
-            return cached.exists
-          }
-        } else {
-          if (this.cache.size >= this.lruPromoteThreshold) {
-            this.touchLru(`${resolvedRoot}\0${relPath}`, cached)
-          }
-          return cached.exists
-        }
-      } else {
-        this.invalidateDirectory(cached.parentDir)
+        ? readDirMtimeMs(cached.parentDir, dirMtimeMemo) : readDirMtimeMsUncached(cached.parentDir)
+      let cacheValid = currentParentMtime === cached.parentMtimeMs
+      if (cacheValid && !cached.settledOutsideCoalesce && cached.parentMtimeMs >= 0) {
+        if (Math.abs(Date.now() - cached.parentMtimeMs) < NTFS_MTIME_COALESCE_WINDOW_MS) {
+          const currentLstat = lstatSync(cached.resolvedTarget, { throwIfNoEntry: false })
+          cacheValid = (currentLstat !== undefined) === cached.exists && currentLstat?.isSymbolicLink() !== true
+        } else cached.settledOutsideCoalesce = true
       }
+      if (cacheValid) {
+        if (this.cache.size >= this.lruPromoteThreshold) {
+          this.cache.delete(`${resolvedRoot}\0${relPath}`)
+          this.cache.set(`${resolvedRoot}\0${relPath}`, cached)
+        }
+        return cached.exists
+      }
+      this.invalidateDirectory(cached.parentDir)
     }
 
     const cacheKey = `${resolvedRoot}\0${relPath}`
@@ -825,11 +739,6 @@ export class MemoryCodeLivenessChecker {
         && Math.abs(Date.now() - parentMtimeMs) >= NTFS_MTIME_COALESCE_WINDOW_MS,
     })
     return exists
-  }
-
-  private touchLru(key: string, entry: LivenessCacheEntry): void {
-    this.cache.delete(key)
-    this.cache.set(key, entry)
   }
 
   private deleteKey(key: string): void {

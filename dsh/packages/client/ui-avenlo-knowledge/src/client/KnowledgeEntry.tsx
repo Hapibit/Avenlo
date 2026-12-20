@@ -5,7 +5,13 @@ import { createPortal } from 'react-dom'
 import type { WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { KnowledgeLocalPdfOcrStatus, KnowledgeStatus, WorkspaceLibraryBinding } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { isImeComposing, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  isImeComposing,
+  pickDefined,
+  useAbortableResource,
+  useAnchoredPosition,
+  useDismissOnOutsidePointer,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { EmbeddingSettingsState } from './embedding-settings.ts'
 import css from './KnowledgeEntry.module.css'
@@ -50,8 +56,8 @@ function useOptionalObservable<T>(source: HostObservable<T> | undefined, fallbac
 }
 
 export function KnowledgeEntry({
-  sessionId, useSession, useSessions, useWorkspaces, workspaceActions, subscribeReset, renderOriginal, prefillDraft,
-  uploadWorkspaceFile, libraries, openSettings, embeddingSettings, ocrSettings, localPdfOcrStatus, t, ...sessionActions
+  sessionId, useSession, useSessions, useWorkspaces, workspaceActions, subscribeReset, renderOriginal, readCitationPreview,
+  prefillDraft, uploadWorkspaceFile, libraries, openSettings, embeddingSettings, ocrSettings, localPdfOcrStatus, t, ...sessionActions
 }: KnowledgeEntryProps): React.JSX.Element {
   const workspace = useWorkspaces((snapshot) => {
     let matched: WorkspaceView | undefined
@@ -72,20 +78,18 @@ export function KnowledgeEntry({
   const useWorkspace = workspaceActions !== undefined && isRoot && workspace !== undefined && workspace.path === cwd
   const workspacePath = workspace !== undefined && (cwd === undefined || workspace.path === cwd) ? workspace.path : null
   const entryKey = `${sessionId}\0${workspacePath ?? ''}\0${useWorkspace ? workspace.workspaceId : ''}`
+  const optionalEntryProps = pickDefined({
+    subscribeReset, renderOriginal, readCitationPreview, prefillDraft, openSettings,
+    embeddingSettings, ocrSettings, localPdfOcrStatus,
+    uploadWorkspaceFile: isRoot ? uploadWorkspaceFile : undefined,
+    libraries: isRoot ? libraries : undefined,
+    citationWorkspaceId: workspace?.workspaceId,
+  })
   return (
     <WorkspaceKnowledgeEntry
       key={entryKey}
       {...(useWorkspace ? workspaceActions : sessionActions)}
-      {...(subscribeReset === undefined ? {} : { subscribeReset })}
-      {...(renderOriginal === undefined ? {} : { renderOriginal })}
-      {...(prefillDraft === undefined ? {} : { prefillDraft })}
-      {...(isRoot && uploadWorkspaceFile !== undefined ? { uploadWorkspaceFile } : {})}
-      {...(isRoot && libraries !== undefined ? { libraries } : {})}
-      {...(openSettings === undefined ? {} : { openSettings })}
-      {...(embeddingSettings === undefined ? {} : { embeddingSettings })}
-      {...(ocrSettings === undefined ? {} : { ocrSettings })}
-      {...(localPdfOcrStatus === undefined ? {} : { localPdfOcrStatus })}
-      {...(workspace === undefined ? {} : { citationWorkspaceId: workspace.workspaceId })}
+      {...optionalEntryProps}
       sessionId={sessionId}
       t={t}
       targetId={useWorkspace ? workspace.workspaceId : sessionId}
@@ -111,7 +115,7 @@ function formatSyncTime(iso: string): string {
 
 function WorkspaceKnowledgeEntry({
   targetId, sessionId, citationWorkspaceId, workspacePath, blank, t, status, watchStatus,
-  subscribeReset, searchIndex, sync, renderOriginal, prefillDraft, uploadWorkspaceFile, libraries,
+  subscribeReset, searchIndex, sync, renderOriginal, readCitationPreview, prefillDraft, uploadWorkspaceFile, libraries,
   openSettings, embeddingSettings, ocrSettings, localPdfOcrStatus,
 }: WorkspaceEntryProps): React.JSX.Element | null {
   const [open, setOpen] = useState(false)
@@ -130,15 +134,13 @@ function WorkspaceKnowledgeEntry({
   const [quickUploading, setQuickUploading] = useState(false)
   const [quickUploadMessage, setQuickUploadMessage] = useState<string | null>(null)
   const [quickUploadFailed, setQuickUploadFailed] = useState(false)
-  const [binding, setBinding] = useState<WorkspaceLibraryBinding | null>(null)
   const [bindingBusy, setBindingBusy] = useState(false)
-  const [bindingError, setBindingError] = useState<string | null>(null)
+  const [bindingMutationError, setBindingMutationError] = useState<string | null>(null)
   const [quickCreateOpen, setQuickCreateOpen] = useState(false)
   const [quickCreateName, setQuickCreateName] = useState('')
   const [quickCreateBusy, setQuickCreateBusy] = useState(false)
   const [quickCreateError, setQuickCreateError] = useState<string | null>(null)
   const [quickCreateNotice, setQuickCreateNotice] = useState<string | null>(null)
-  const [ocrRuntimeStatus, setOcrRuntimeStatus] = useState<KnowledgeLocalPdfOcrStatus | null>(null)
   const [externalSearchQuery, setExternalSearchQuery] = useState<{ readonly query: string; readonly seq: number } | null>(null)
   const syncRequest = useRef<AbortController | undefined>(undefined)
   const quickUploadRequest = useRef<AbortController | undefined>(undefined)
@@ -224,33 +226,43 @@ function WorkspaceKnowledgeEntry({
     ? (kbStatus?.defaultLibraryId ?? kbStatus?.libraries?.[0]?.id)
     : undefined
 
-  useEffect(() => {
-    if (!open || !hasWorkspaceScope || remote !== undefined || libraries === undefined || citationWorkspaceId === undefined) return
-    const controller = new AbortController()
-    setBindingError(null)
-    void (async () => {
-      try {
-        const next = await libraries.workspaceLibraries(citationWorkspaceId, controller.signal)
-        if (!controller.signal.aborted) setBinding(next)
-      } catch (error) {
-        if (!controller.signal.aborted) setBindingError(formatKnowledgeError(error, t))
-      }
-    })()
-    return () => { controller.abort() }
-  }, [attachedLibrarySignature, citationWorkspaceId, hasWorkspaceScope, libraries, open, remote, statusRevision, t])
+  const bindingResource = useAbortableResource<WorkspaceLibraryBinding | null>(
+    signal => (
+      libraries === undefined || citationWorkspaceId === undefined
+        ? Promise.resolve(null)
+        : libraries.workspaceLibraries(citationWorkspaceId, signal)
+    ),
+    [attachedLibrarySignature, citationWorkspaceId, libraries, statusRevision],
+    {
+      enabled: open && hasWorkspaceScope && remote === undefined && libraries !== undefined && citationWorkspaceId !== undefined,
+      initialData: null,
+    },
+  )
+  const binding = bindingResource.data
+  const setBinding = bindingResource.setData
+  const clearBindingResourceError = bindingResource.clearError
+  const bindingError = bindingMutationError
+    ?? (bindingResource.error === null ? null : formatKnowledgeError(bindingResource.error, t))
+  const dismissBindingError = (): void => {
+    setBindingMutationError(null)
+    clearBindingResourceError()
+  }
 
   useEffect(() => {
-    if (!open || remote !== undefined || localPdfOcrStatus === undefined) return
-    const controller = new AbortController()
-    void localPdfOcrStatus(controller.signal)
-      .then((next) => {
-        if (!controller.signal.aborted) setOcrRuntimeStatus(next)
-      })
-      .catch(() => {
-        // OCR readiness probe degrades gracefully to configured form state.
-      })
-    return () => { controller.abort() }
-  }, [localPdfOcrStatus, open, remote, statusRevision])
+    setBindingMutationError(null)
+  }, [attachedLibrarySignature, citationWorkspaceId, open, remote, statusRevision])
+
+  const { data: ocrRuntimeStatus } = useAbortableResource<KnowledgeLocalPdfOcrStatus | null>(
+    signal => (localPdfOcrStatus === undefined ? Promise.resolve(null) : localPdfOcrStatus(signal)),
+    [localPdfOcrStatus, statusRevision],
+    {
+      enabled: open && remote === undefined && localPdfOcrStatus !== undefined,
+      initialData: null,
+      onError: (error) => {
+        console.debug('[ui-avenlo-knowledge] OCR readiness probe unavailable:', error)
+      },
+    },
+  )
 
   useEffect(() => {
     if (!open) return
@@ -384,7 +396,7 @@ function WorkspaceKnowledgeEntry({
     const controller = new AbortController()
     bindingRequest.current = controller
     setBindingBusy(true)
-    setBindingError(null)
+    dismissBindingError()
     try {
       const updated = await libraries.setWorkspaceLibraries(citationWorkspaceId, nextAttached, nextDefault, controller.signal)
       if (!controller.signal.aborted) {
@@ -392,7 +404,7 @@ function WorkspaceKnowledgeEntry({
         retryStatus()
       }
     } catch (error) {
-      if (!controller.signal.aborted) setBindingError(formatKnowledgeError(error, t))
+      if (!controller.signal.aborted) setBindingMutationError(formatKnowledgeError(error, t))
     } finally {
       if (bindingRequest.current === controller) {
         bindingRequest.current = undefined
@@ -772,8 +784,12 @@ function WorkspaceKnowledgeEntry({
                   setOpen(false)
                 },
               })}
-              {...(renderOriginal === undefined || (citationWorkspaceId === undefined && kbStatus.raglite !== true) ? {} : {
-                renderOriginal,
+              {...pickDefined({
+                readCitationPreview,
+                onResyncCitation: canOperate ? handleSync : undefined,
+                renderOriginal: renderOriginal !== undefined && (citationWorkspaceId !== undefined || kbStatus.raglite === true)
+                  ? renderOriginal
+                  : undefined,
               })}
               citationWorkspaceId={citationWorkspaceId ?? ''}
               sessionId={sessionId}
@@ -810,7 +826,7 @@ function WorkspaceKnowledgeEntry({
               {bindingError !== null && (
                 <div className={css.errorBanner}>
                   <span className={css.error} role="alert">{bindingError}</span>
-                  <button type="button" className={css.syncBtn} onClick={() => { setBindingError(null) }}>
+                  <button type="button" className={css.syncBtn} onClick={dismissBindingError}>
                     {t('dismissError')}
                   </button>
                 </div>
@@ -887,12 +903,7 @@ function WorkspaceKnowledgeEntry({
         onClick={handleToggle}
       >
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path
-            d="M3 2.5h7.5L13 5v8.5H3V2.5Z"
-            stroke="currentColor"
-            strokeWidth="1.3"
-            strokeLinejoin="round"
-          />
+          <path d="M3 2.5h7.5L13 5v8.5H3V2.5Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
           <path d="M5.5 7h5M5.5 9.8h5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
         </svg>
         <span className={css.capsuleText}>{capsuleLabel}</span>

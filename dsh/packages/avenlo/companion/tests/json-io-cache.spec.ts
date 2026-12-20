@@ -43,6 +43,14 @@ async function makeTempDir(): Promise<string> {
   return dir
 }
 
+async function waitPastWindowsRacyTick(): Promise<void> {
+  if (process.platform !== 'win32') return
+  const start = process.hrtime.bigint()
+  while (process.hrtime.bigint() - start <= 26_000_000n) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
 beforeEach(() => {
   clearCompanionIoCache()
   atomicWriteCalls.count = 0
@@ -91,6 +99,7 @@ describe('companion json-io-cache', () => {
     expect(await writeUtf8IfChanged(filePath, payloadV2, { mode: 0o600, dirMode: 0o700 })).toBe(true)
     expect(atomicWriteCalls.count).toBe(2)
     expect(await readFile(filePath, 'utf8')).toBe(payloadV2)
+    await waitPastWindowsRacyTick()
     expect(await readTextStatCached(filePath)).toBe(payloadV2)
     expect(getCompanionIoCacheStats()).toMatchObject({
       size: 1,
@@ -107,7 +116,8 @@ describe('companion json-io-cache', () => {
     const initial = '{"value":1}\n'
     await writeUtf8IfChanged(filePath, initial, { mode: 0o600, dirMode: 0o700 })
 
-    // Repeated reads hit cache without re-reading disk.
+    // Repeated reads hit cache after the Windows racy-stat window closes.
+    await waitPastWindowsRacyTick()
     expect(await readTextStatCached(filePath)).toBe(initial)
     expect(await readTextStatCached(filePath)).toBe(initial)
     expect(getCompanionIoCacheStats()).toMatchObject({ readHits: 2, readMisses: 0 })
@@ -163,6 +173,7 @@ describe('companion json-io-cache', () => {
     // Most recent file stays hot in cache, while oldest file was evicted and must miss.
     const newestPath = join(dir, `entry-${totalFiles - 1}.json`)
     const oldestPath = join(dir, 'entry-0.json')
+    await waitPastWindowsRacyTick()
     expect(await readTextStatCached(newestPath)).toBe(`{"index":${totalFiles - 1}}\n`)
     expect(getCompanionIoCacheStats().readHits).toBe(1)
     expect(getCompanionIoCacheStats().readMisses).toBe(0)
@@ -194,7 +205,8 @@ describe('companion json-io-cache', () => {
     expect(atomicWriteCalls.count).toBe(3)
     expect(getCompanionIoCacheStats().writesElided).toBe(3)
 
-    // Subsequent reads hit the stat-validated cache.
+    // Subsequent reads hit the stat-validated cache once past the Windows racy-stat window.
+    await waitPastWindowsRacyTick()
     expect((await readPersonaDocument(personaPath))?.persona).toEqual(persona)
     expect(await readMood(moodPath)).toEqual(mood)
     expect(await readVitals(vitalsPath)).toEqual(vitals)

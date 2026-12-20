@@ -26,9 +26,9 @@ env:
 
 jobs:
   verify:
-    name: Verify invariants & core tests
+    name: Verify invariants, static gates & Avenlo tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -53,29 +53,46 @@ jobs:
 
       - name: Verify repository static invariants
         run: |
+          pnpm run constraints
+          pnpm run verify-cordis-config
           pnpm run verify-no-unknown-casts
           pnpm run verify-client-route-resolution
           pnpm run verify-no-top-level-await
           pnpm run verify-client-domain-graph
           pnpm run verify-no-bare-dispatcher
 
-      # loader-composition.spec.ts boots the full dsh host (requires build:native-system + build:lib:host).
-      - name: Run core Avenlo unit tests
+      - name: Typecheck & lint
+        run: |
+          pnpm run typecheck
+          pnpm run lint
+
+      - name: Run control-avenlo quick doctor
         shell: bash
         run: |
+          tmp_home="$(mktemp -d)"
+          trap 'rm -rf "$tmp_home"' EXIT
+          DSH_HOME="$tmp_home" pnpm run control-avenlo -- doctor --quick
+
+      - name: Run full Avenlo, Desktop & Gate tests
+        shell: bash
+        run: |
+          tmp_home="$(mktemp -d)"
+          trap 'rm -rf "$tmp_home"' EXIT
           mapfile -t test_files < <(
             find \
-              packages/avenlo/memory/tests \
-              packages/avenlo/knowledge/tests \
-              packages/avenlo/practice/tests \
-              packages/avenlo/graph/tests \
-              packages/avenlo/voice/tests \
-              packages/avenlo/observation/tests \
+              packages/avenlo \
+              packages/client/ui-avenlo-* \
+              apps/desktop/tests \
               -type f \( -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.test.ts' \) \
               ! -name 'loader-composition.spec.ts' \
               | sort
           )
-          pnpm exec vitest run \
-            apps/desktop/tests/bundled-ocr-mode.spec.ts \
-            packages/avenlo/pet/tests/file-organizer-rules.spec.ts \
+          DSH_HOME="$tmp_home" pnpm exec vitest run \
+            scripts/verify-avenlo-invariants.spec.ts \
+            scripts/control-avenlo.spec.ts \
+            scripts/run-gates.spec.ts \
+            scripts/install-lefthook.spec.ts \
+            scripts/eval-avenlo-harness.spec.ts \
+            scripts/eval-memory-sota.spec.ts \
+            scripts/eval-compaction-probes.spec.ts \
             "${test_files[@]}"

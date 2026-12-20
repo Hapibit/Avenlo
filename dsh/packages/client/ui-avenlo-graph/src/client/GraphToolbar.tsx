@@ -36,6 +36,7 @@ import {
 import type { GraphKey } from './locales.ts'
 import type { GraphMergeConflict } from './merge.ts'
 import type { GraphSelectionRemote } from './selection-remote.ts'
+import { useOverlayMenuDismiss } from './useOverlayMenuDismiss.ts'
 import css from './GraphTab.module.css'
 
 /** Props for {@link GraphToolbar}. */
@@ -474,101 +475,30 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
   const exportMenuRef = useRef<HTMLDivElement>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (layoutMenu === undefined || onCloseLayoutMenu === undefined) return
-    layoutMenuRef.current?.focus({ preventScroll: true })
-    const onPointerDown = (event: MouseEvent): void => {
-      const target = event.target as Node | null
-      const insideMenu = target !== null && layoutMenuRef.current?.contains(target) === true
-      const insideTrigger = target !== null && layoutButtonRef?.current?.contains(target) === true
-      if (insideMenu || insideTrigger) return
-      onCloseLayoutMenu()
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onCloseLayoutMenu()
-      layoutButtonRef?.current?.focus({ preventScroll: true })
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [layoutButtonRef, layoutMenu, onCloseLayoutMenu])
-
-  useEffect(() => {
-    if (exportMenu === undefined) return
-    exportMenuRef.current?.focus({ preventScroll: true })
-    const onPointerDown = (event: MouseEvent): void => {
-      const target = event.target as Node | null
-      const insideMenu = target !== null && exportMenuRef.current?.contains(target) === true
-      const insideButton = target !== null && exportButtonRef.current?.contains(target) === true
-      if (insideMenu || insideButton) return
-      onCloseExportMenu()
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onCloseExportMenu()
-      exportButtonRef.current?.focus({ preventScroll: true })
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [exportButtonRef, exportMenu, onCloseExportMenu])
-
-  useEffect(() => {
-    if (moreMenu === undefined) return
-    moreMenuRef.current?.focus({ preventScroll: true })
-    const onPointerDown = (event: MouseEvent): void => {
-      const target = event.target as Node | null
-      if (target !== null && (moreMenuRef.current?.contains(target) === true || moreButtonRef.current?.contains(target) === true)) return
-      onCloseMoreMenu()
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onCloseMoreMenu()
-      moreButtonRef.current?.focus({ preventScroll: true })
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [moreButtonRef, moreMenu, onCloseMoreMenu])
-
-  useEffect(() => {
-    if (graphMenu === undefined) return
-    graphMenuRef.current?.focus({ preventScroll: true })
-    const onPointerDown = (event: MouseEvent): void => {
-      const target = event.target as Node | null
-      if (target !== null && (graphMenuRef.current?.contains(target) === true || graphButtonRef.current?.contains(target) === true)) return
-      onCloseGraphMenu()
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onCloseGraphMenu()
-      graphButtonRef.current?.focus({ preventScroll: true })
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [graphButtonRef, graphMenu, onCloseGraphMenu])
+  useOverlayMenuDismiss({
+    open: layoutMenu !== undefined && onCloseLayoutMenu !== undefined,
+    menuRef: layoutMenuRef,
+    triggerRef: layoutButtonRef,
+    onClose: onCloseLayoutMenu,
+  })
+  useOverlayMenuDismiss({
+    open: exportMenu !== undefined,
+    menuRef: exportMenuRef,
+    triggerRef: exportButtonRef,
+    onClose: onCloseExportMenu,
+  })
+  useOverlayMenuDismiss({
+    open: moreMenu !== undefined,
+    menuRef: moreMenuRef,
+    triggerRef: moreButtonRef,
+    onClose: onCloseMoreMenu,
+  })
+  useOverlayMenuDismiss({
+    open: graphMenu !== undefined,
+    menuRef: graphMenuRef,
+    triggerRef: graphButtonRef,
+    onClose: onCloseGraphMenu,
+  })
 
   const workspacePathId = `${fieldIdPrefix}-workspace-path`
   const renameFormId = `${fieldIdPrefix}-rename-form`
@@ -796,42 +726,25 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
           tabIndex={-1}
           onKeyDown={(event) => { moveMenuFocus(layoutMenuRef.current, event) }}
         >
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            data-layout-direction="auto"
-            data-active={layoutDirection === 'auto' ? 'true' : undefined}
-            onClick={runLayoutAction('auto')}
-          >
-            <span className={css.moreItemIcon}><LayoutIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('layoutAutoOption')}</span>
-            {layoutDirection === 'auto' && <span className={css.moreItemCheck} aria-hidden="true"><CheckIcon size={13} /></span>}
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            data-layout-direction="TB"
-            data-active={layoutDirection === 'TB' ? 'true' : undefined}
-            onClick={runLayoutAction('TB')}
-          >
-            <span className={css.moreItemIcon}><LayoutVerticalIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('layoutTbOption')}</span>
-            {layoutDirection === 'TB' && <span className={css.moreItemCheck} aria-hidden="true"><CheckIcon size={13} /></span>}
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            data-layout-direction="LR"
-            data-active={layoutDirection === 'LR' ? 'true' : undefined}
-            onClick={runLayoutAction('LR')}
-          >
-            <span className={css.moreItemIcon}><LayoutHorizontalIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('layoutLrOption')}</span>
-            {layoutDirection === 'LR' && <span className={css.moreItemCheck} aria-hidden="true"><CheckIcon size={13} /></span>}
-          </button>
+          {([
+            { id: 'auto', labelKey: 'layoutAutoOption', icon: <LayoutIcon size={14} /> },
+            { id: 'TB', labelKey: 'layoutTbOption', icon: <LayoutVerticalIcon size={14} /> },
+            { id: 'LR', labelKey: 'layoutLrOption', icon: <LayoutHorizontalIcon size={14} /> },
+          ] as const).map(option => (
+            <button
+              key={option.id}
+              type="button"
+              role="menuitem"
+              className={css.moreItem}
+              data-layout-direction={option.id}
+              data-active={layoutDirection === option.id ? 'true' : undefined}
+              onClick={runLayoutAction(option.id)}
+            >
+              <span className={css.moreItemIcon}>{option.icon}</span>
+              <span className={css.moreItemLabel}>{t(option.labelKey)}</span>
+              {layoutDirection === option.id && <span className={css.moreItemCheck} aria-hidden="true"><CheckIcon size={13} /></span>}
+            </button>
+          ))}
         </MenuSurface>
       ), document.body)}
       {exportPosition !== undefined && createPortal((
@@ -845,47 +758,31 @@ export function GraphToolbarOverlays(props: GraphToolbarOverlaysProps): React.JS
           tabIndex={-1}
           onKeyDown={(event) => { moveMenuFocus(exportMenuRef.current, event) }}
         >
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            disabled={!canExport}
-            onClick={runExportAction({ kind: 'copy', format: 'markdown' })}
-          >
-            <span className={css.moreItemIcon}><CopyIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('exportCopyMarkdown')}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            disabled={!canExport}
-            onClick={runExportAction({ kind: 'download', format: 'markdown' })}
-          >
-            <span className={css.moreItemIcon}><DownloadIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('exportDownloadMarkdown')}</span>
-          </button>
-          <div className={css.moreSeparator} aria-hidden="true" />
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            disabled={!canExport}
-            onClick={runExportAction({ kind: 'copy', format: 'mermaid' })}
-          >
-            <span className={css.moreItemIcon}><CopyIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('exportCopyMermaid')}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={css.moreItem}
-            disabled={!canExport}
-            onClick={runExportAction({ kind: 'download', format: 'svg' })}
-          >
-            <span className={css.moreItemIcon}><DownloadIcon size={14} /></span>
-            <span className={css.moreItemLabel}>{t('exportDownloadSvg')}</span>
-          </button>
+          {([
+            { action: { kind: 'copy', format: 'markdown' }, labelKey: 'exportCopyMarkdown', icon: <CopyIcon size={14} /> },
+            { action: { kind: 'download', format: 'markdown' }, labelKey: 'exportDownloadMarkdown', icon: <DownloadIcon size={14} />, sepAfter: true },
+            { action: { kind: 'copy', format: 'mermaid' }, labelKey: 'exportCopyMermaid', icon: <CopyIcon size={14} /> },
+            { action: { kind: 'download', format: 'svg' }, labelKey: 'exportDownloadSvg', icon: <DownloadIcon size={14} /> },
+          ] as readonly {
+            readonly action: GraphExportAction
+            readonly labelKey: GraphKey
+            readonly icon: React.ReactNode
+            readonly sepAfter?: boolean
+          }[]).map(entry => (
+            <div key={`${entry.action.kind}:${entry.action.format}`}>
+              <button
+                type="button"
+                role="menuitem"
+                className={css.moreItem}
+                disabled={!canExport}
+                onClick={runExportAction(entry.action)}
+              >
+                <span className={css.moreItemIcon}>{entry.icon}</span>
+                <span className={css.moreItemLabel}>{t(entry.labelKey)}</span>
+              </button>
+              {entry.sepAfter === true && <div className={css.moreSeparator} aria-hidden="true" />}
+            </div>
+          ))}
         </MenuSurface>
       ), document.body)}
       {morePosition !== undefined && createPortal((

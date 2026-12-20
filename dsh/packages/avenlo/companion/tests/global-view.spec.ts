@@ -6,6 +6,7 @@ import { Context, FiberState } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import * as companion from '../src/index.ts'
 import { CompanionStore } from '../src/store.ts'
 
@@ -39,7 +40,17 @@ async function fixture(seed = false) {
   await ctx.plugin(PluginState)
   const provider = await ctx.plugin(companion)
   expect(provider.state).toBe(FiberState.ACTIVE)
-  const remote = ctx.get('avenloCompanionUi')!
+  const peerSignal = new AbortController().signal
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'globalCurrent', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'global-view-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal: peerSignal, dispose: async () => {} },
+    signal: peerSignal,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  const remote = ctx.extend({ invocation }).avenloCompanionUi
   expect(remote).toBeDefined()
   const files = () => Promise.all(['persona.json', 'mood.json', 'vitals.json'].map(name => readFile(join(directory, name), 'utf8')))
   return { ctx, provider, remote, files }

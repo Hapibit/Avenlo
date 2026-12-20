@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { PracticeUiStatus, SlotInspectionSummary } from '@deepseek-ai/dsh-avenlo-practice/types'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { isImeComposing, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { isImeComposing, useAbortableResource, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { NS } from './locales.ts'
@@ -134,30 +134,21 @@ export function PracticeCapsule({
   const [open, setOpen] = useState(false)
   const [status, setStatus] = useState<VisibleStatus | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
-  const [pending, setPending] = useState<string | null>(null)
+  const [pendingOp, setPendingOp] = useState<'release' | 'allow' | 'enable' | 'revokeLease' | null>(null)
   const [protectedPaths, setProtectedPaths] = useState('')
   const [directoryFromPicker, setDirectoryFromPicker] = useState(false)
   const [picking, setPicking] = useState(false)
   const [allowPaths, setAllowPaths] = useState('')
   const [previewPath, setPreviewPath] = useState('')
   const [inlineAllowPath, setInlineAllowPath] = useState('')
-  const [allowing, setAllowing] = useState(false)
   const [allowFailure, setAllowFailure] = useState<string | null>(null)
-  const [enabling, setEnabling] = useState(false)
   const [enableFailure, setEnableFailure] = useState<string | null>(null)
   const [confirmingRelease, setConfirmingRelease] = useState(false)
-  const [revokingLease, setRevokingLease] = useState(false)
   const [leaseFailure, setLeaseFailure] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
-  const [slotItems, setSlotItems] = useState<readonly SlotInspectionSummary[]>([])
-  const [slotsLoading, setSlotsLoading] = useState(false)
-  const [slotsFailed, setSlotsFailed] = useState(false)
-  const [slotsRefreshNonce, setSlotsRefreshNonce] = useState(0)
   const releaseConfirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const releasing = useRef<AbortController | null>(null)
-  const allowingOperation = useRef<AbortController | null>(null)
-  const enablingOperation = useRef<AbortController | null>(null)
-  const revokingLeaseOperation = useRef<AbortController | null>(null)
+  const activeOpRef = useRef<AbortController | null>(null)
+  const resetSlotsDataRef = useRef<(() => void) | null>(null)
   const binding = useRef<SessionBinding | null>(null)
   const directoryFlow = useDirectoryFlow(value => value)
 
@@ -225,22 +216,17 @@ export function PracticeCapsule({
     const active: SessionBinding = { controller, refresh }
     binding.current = active
     setFailure(null)
-    setPending(null)
+    setPendingOp(null)
     setAllowFailure(null)
     setInlineAllowPath('')
-    setAllowing(false)
     setEnableFailure(null)
     setProtectedPaths('')
     setDirectoryFromPicker(false)
     setPicking(false)
     setAllowPaths('')
     setPreviewPath('')
-    setEnabling(false)
-    setRevokingLease(false)
     setLeaseFailure(null)
-    setSlotItems([])
-    setSlotsLoading(false)
-    setSlotsFailed(false)
+    resetSlotsDataRef.current?.()
     clearReleaseConfirm()
     const offReset = subscribeReset(() => { refresh(true) })
     refresh(true)
@@ -251,14 +237,8 @@ export function PracticeCapsule({
         retryTimer = undefined
       }
       clearReleaseConfirm()
-      releasing.current?.abort()
-      releasing.current = null
-      allowingOperation.current?.abort()
-      allowingOperation.current = null
-      enablingOperation.current?.abort()
-      enablingOperation.current = null
-      revokingLeaseOperation.current?.abort()
-      revokingLeaseOperation.current = null
+      activeOpRef.current?.abort()
+      activeOpRef.current = null
       offReset()
       if (binding.current === active) binding.current = null
     }
@@ -320,50 +300,49 @@ export function PracticeCapsule({
   const activeGlobsKey = activeStatusForSlots === null ? '' : activeStatusForSlots.protectedGlobs.join('\n')
   const activeUpdatedAtKey = activeStatusForSlots?.updatedAt ?? ''
 
-  useEffect(() => {
-    if (!open || activeStatusForSlots === null || !hasSlotScanner) return
-    const controller = new AbortController()
-    const signal = controller.signal
-    setSlotsLoading(true)
-    setSlotsFailed(false)
-    void (async () => {
-      try {
-        let collected: SlotInspectionSummary[]
-        if (listProtectedSlots !== undefined) {
-          collected = await listProtectedSlots(sessionId, signal)
-        } else if (inspectSlots !== undefined) {
-          const concreteFiles = activeStatusForSlots.protectedGlobs
-            .filter(isConcreteRelativeFileRule)
-            .slice(0, 20)
-          const settled = await Promise.allSettled(
-            concreteFiles.map(filePath => inspectSlots(sessionId, filePath, signal)),
-          )
-          collected = []
-          for (const item of settled) {
-            if (item.status === 'fulfilled' && (item.value.humanSlotIds.length > 0 || item.value.malformed.length > 0)) {
-              collected.push(item.value)
-            }
+  const slotsResource = useAbortableResource<readonly SlotInspectionSummary[]>(
+    async (signal) => {
+      if (activeStatusForSlots === null) return []
+      let collected: SlotInspectionSummary[]
+      if (listProtectedSlots !== undefined) {
+        collected = await listProtectedSlots(sessionId, signal)
+      } else if (inspectSlots !== undefined) {
+        const concreteFiles = activeStatusForSlots.protectedGlobs
+          .filter(isConcreteRelativeFileRule)
+          .slice(0, 20)
+        const settled = await Promise.allSettled(
+          concreteFiles.map(filePath => inspectSlots(sessionId, filePath, signal)),
+        )
+        collected = []
+        for (const item of settled) {
+          if (item.status === 'fulfilled' && (item.value.humanSlotIds.length > 0 || item.value.malformed.length > 0)) {
+            collected.push(item.value)
           }
-          collected.sort((a, b) => a.filePath.localeCompare(b.filePath))
-        } else {
-          collected = []
         }
-        if (signal.aborted) return
-        setSlotItems(collected.filter(item => item.humanSlotIds.length > 0 || item.malformed.length > 0))
-      } catch {
-        if (!signal.aborted) {
-          setSlotsFailed(true)
-        }
-      } finally {
-        if (!signal.aborted) {
-          setSlotsLoading(false)
-        }
+        collected.sort((a, b) => a.filePath.localeCompare(b.filePath))
+      } else {
+        collected = []
       }
-    })()
-    return () => {
-      controller.abort()
-    }
-  }, [open, sessionId, hasSlotScanner, listProtectedSlots, inspectSlots, activeGlobsKey, activeUpdatedAtKey, slotsRefreshNonce])
+      return collected.filter(item => item.humanSlotIds.length > 0 || item.malformed.length > 0)
+    },
+    [sessionId, hasSlotScanner, listProtectedSlots, inspectSlots, activeGlobsKey, activeUpdatedAtKey],
+    {
+      enabled: open && activeStatusForSlots !== null && hasSlotScanner,
+      initialData: [],
+    },
+  )
+  const {
+    data: slotItems,
+    loading: slotsLoading,
+    refresh: refreshSlots,
+    setData: setSlotItems,
+    clearError: clearSlotsError,
+  } = slotsResource
+  const slotsFailed = slotsResource.error !== null
+  resetSlotsDataRef.current = () => {
+    setSlotItems([])
+    clearSlotsError()
+  }
 
   useEffect(() => {
     if (!open || picking) return
@@ -387,125 +366,104 @@ export function PracticeCapsule({
   const turnLeaseActive = isActive && activeLeaseExpiresAt !== null && leaseRemainingMs > 0
   const leaseRemainingText = turnLeaseActive ? formatLeaseRemaining(leaseRemainingMs) : ''
   const totalPendingHumanSlots = slotItems.reduce((sum, item) => sum + item.humanSlotIds.length, 0)
-  const requesting = pending === sessionId
-  const busy = requesting || allowing || enabling || revokingLease
-  const hasInflightMutation = (): boolean =>
-    releasing.current !== null
-    || allowingOperation.current !== null
-    || enablingOperation.current !== null
-    || revokingLeaseOperation.current !== null
-  const handleRevokeTurnLease = async (): Promise<void> => {
+  const requesting = pendingOp === 'release'
+  const allowing = pendingOp === 'allow'
+  const enabling = pendingOp === 'enable'
+  const revokingLease = pendingOp === 'revokeLease'
+  const busy = pendingOp !== null
+  const runPracticeMutation = async (
+    kind: 'release' | 'allow' | 'enable' | 'revokeLease',
+    clearError: () => void,
+    run: (signal: AbortSignal) => Promise<PracticeUiStatus>,
+    onSuccess: (nextState: PracticeUiStatus) => void,
+    onError: (error: unknown, current: SessionBinding) => void,
+  ): Promise<void> => {
     const current = binding.current
-    if (revokeTurnLease === undefined || current === null || hasInflightMutation() || !status.connected) return
+    if (current === null || activeOpRef.current !== null || !status.connected) return
     const operation = new AbortController()
-    revokingLeaseOperation.current = operation
+    activeOpRef.current = operation
     const signal = AbortSignal.any([operation.signal, current.controller.signal])
-    setRevokingLease(true)
-    setLeaseFailure(null)
+    setPendingOp(kind)
+    clearError()
     try {
-      const nextState = await revokeTurnLease(sessionId, signal)
+      const nextState = await run(signal)
       if (signal.aborted) return
       setStatus({ sessionId, state: nextState, connected: true })
-      current.refresh(false)
-    } catch {
-      if (!signal.aborted) {
-        setLeaseFailure(t('practiceTurnLeaseRevokeFailed'))
-        current.refresh(false)
-      }
-    } finally {
-      if (revokingLeaseOperation.current === operation) revokingLeaseOperation.current = null
-      if (!signal.aborted) setRevokingLease(false)
-    }
-  }
-  const requestRelease = async (): Promise<void> => {
-    const current = binding.current
-    if (current === null || hasInflightMutation() || expected === null || !status.connected) return
-    const operation = new AbortController()
-    releasing.current = operation
-    const signal = AbortSignal.any([operation.signal, current.controller.signal])
-    setPending(sessionId)
-    setFailure(null)
-    try {
-      const releaseFn = clearDirect ?? clear
-      const state = await releaseFn(sessionId, expected, signal)
-      if (signal.aborted) return
-      setStatus({ sessionId, state, connected: true })
-      current.refresh(false)
-    } catch {
-      if (!signal.aborted) {
-        setFailure(sessionId)
-        current.refresh(false)
-      }
-    } finally {
-      if (releasing.current === operation) releasing.current = null
-      if (!signal.aborted) setPending(null)
-    }
-  }
-  const grantInlineAllow = async (): Promise<void> => {
-    const current = binding.current
-    const pathOrGlob = inlineAllowPath.trim()
-    if (
-      grantAllowPath === undefined
-      || current === null
-      || hasInflightMutation()
-      || expected === null
-      || !status.connected
-      || pathOrGlob.length === 0
-    ) return
-    const operation = new AbortController()
-    allowingOperation.current = operation
-    const signal = AbortSignal.any([operation.signal, current.controller.signal])
-    setAllowing(true)
-    setAllowFailure(null)
-    try {
-      const state = await grantAllowPath(sessionId, pathOrGlob, expected, signal)
-      if (signal.aborted) return
-      setStatus({ sessionId, state, connected: true })
-      setInlineAllowPath('')
+      onSuccess(nextState)
       current.refresh(false)
     } catch (error) {
-      if (!signal.aborted) {
+      if (!signal.aborted) onError(error, current)
+    } finally {
+      if (activeOpRef.current === operation) activeOpRef.current = null
+      if (!signal.aborted) setPendingOp(null)
+    }
+  }
+  const handleRevokeTurnLease = (): Promise<void> => {
+    if (revokeTurnLease === undefined) return Promise.resolve()
+    return runPracticeMutation(
+      'revokeLease',
+      () => { setLeaseFailure(null) },
+      signal => revokeTurnLease(sessionId, signal),
+      () => {},
+      (_error, current) => {
+        setLeaseFailure(t('practiceTurnLeaseRevokeFailed'))
+        current.refresh(false)
+      },
+    )
+  }
+  const requestRelease = (): Promise<void> => {
+    if (expected === null) return Promise.resolve()
+    const releaseFn = clearDirect ?? clear
+    return runPracticeMutation(
+      'release',
+      () => { setFailure(null) },
+      signal => releaseFn(sessionId, expected, signal),
+      () => {},
+      (_error, current) => {
+        setFailure(sessionId)
+        current.refresh(false)
+      },
+    )
+  }
+  const grantInlineAllow = (): Promise<void> => {
+    const pathOrGlob = inlineAllowPath.trim()
+    if (grantAllowPath === undefined || expected === null || pathOrGlob.length === 0) return Promise.resolve()
+    return runPracticeMutation(
+      'allow',
+      () => { setAllowFailure(null) },
+      signal => grantAllowPath(sessionId, pathOrGlob, expected, signal),
+      () => { setInlineAllowPath('') },
+      (error, current) => {
         setAllowFailure(error instanceof Error && error.message.trim().length > 0
           ? error.message
           : t('practiceAllowPathFailed'))
         current.refresh(false)
-      }
-    } finally {
-      if (allowingOperation.current === operation) allowingOperation.current = null
-      if (!signal.aborted) setAllowing(false)
-    }
+      },
+    )
   }
-  const startProtectionWith = async (protectedGlobs: string[], allowGlobsList: string[] = []): Promise<void> => {
+  const startProtectionWith = (protectedGlobs: string[], allowGlobsList: string[] = []): Promise<void> => {
     const current = binding.current
-    if (current === null || hasInflightMutation() || !status.connected) return
+    if (current === null || activeOpRef.current !== null || !status.connected) return Promise.resolve()
     if (protectedGlobs.length === 0) {
       setEnableFailure(t('practiceEnableNeedsPaths'))
-      return
+      return Promise.resolve()
     }
-    const operation = new AbortController()
-    enablingOperation.current = operation
-    const signal = AbortSignal.any([operation.signal, current.controller.signal])
-    setEnabling(true)
-    setEnableFailure(null)
-    try {
-      const state = await protect(sessionId, protectedGlobs, allowGlobsList, signal)
-      if (signal.aborted) return
-      setStatus({ sessionId, state, connected: true })
-      setProtectedPaths('')
-      setDirectoryFromPicker(false)
-      setAllowPaths('')
-      closeCapsule()
-      current.refresh(false)
-    } catch (error) {
-      if (!signal.aborted) {
+    return runPracticeMutation(
+      'enable',
+      () => { setEnableFailure(null) },
+      signal => protect(sessionId, protectedGlobs, allowGlobsList, signal),
+      () => {
+        setProtectedPaths('')
+        setDirectoryFromPicker(false)
+        setAllowPaths('')
+        closeCapsule()
+      },
+      (error) => {
         setEnableFailure(error instanceof Error && error.message.trim().length > 0
           ? error.message
           : t('practiceEnableFailed'))
-      }
-    } finally {
-      if (enablingOperation.current === operation) enablingOperation.current = null
-      if (!signal.aborted) setEnabling(false)
-    }
+      },
+    )
   }
   const startProtection = async (): Promise<void> => {
     const protectedGlobs = directoryFromPicker ? [protectedPaths] : parseGlobs(protectedPaths)
@@ -675,7 +633,7 @@ export function PracticeCapsule({
                   className={css.slotsRefreshBtn}
                   data-avenlo-practice-slots-refresh=""
                   disabled={slotsLoading || !status.connected}
-                  onClick={() => { setSlotsRefreshNonce(value => value + 1) }}
+                  onClick={() => { refreshSlots() }}
                 >
                   {t('practicePendingSlotsRefresh')}
                 </button>

@@ -21,17 +21,10 @@ import type {
 import type { CompanionGenerationBridge } from './generation.ts'
 import type { AttentionEscalation } from './attention-gate.ts'
 import { emitCompanionUpdated } from './events.ts'
+import { findIdleRootAgent, isAbortSignalLike, pickDefined, resolveDualSessionSignalArgs } from './shared.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { avenloCompanionUi: CompanionUiRemote }
-}
-
-function isSignalAborted(signal: AbortSignal): boolean {
-  return signal.aborted
-}
-
-function isAbortSignalLike(value: unknown): value is AbortSignal {
-  return typeof value === 'object' && value !== null && 'aborted' in value && typeof value.aborted === 'boolean'
 }
 
 /** 用户读取搭子并管理成长总开关；不读取别的插件状态。 */
@@ -90,12 +83,7 @@ export class CompanionUiRemote extends TypertRemoteService {
    */
   @Remote
   persona(signal: AbortSignal): PersonaRecord {
-    const principalKind: string | undefined = this.ctx.invocation?.peer.principal.kind
-    if (principalKind !== undefined && principalKind !== 'owner') {
-      throw new Error('companion: 仅拥有者的用户界面调用可修改全局设定。')
-    }
-    this.lifetime.throwIfAborted()
-    signal.throwIfAborted()
+    this.globalControl(signal)
     return this.store.persona()
   }
 
@@ -105,12 +93,7 @@ export class CompanionUiRemote extends TypertRemoteService {
    */
   @Remote
   globalCurrent(signal: AbortSignal): { persona: PersonaRecord; current: CompanionSnapshot } {
-    const principalKind: string | undefined = this.ctx.invocation?.peer.principal.kind
-    if (principalKind !== undefined && principalKind !== 'owner') {
-      throw new Error('companion: 仅拥有者的用户界面调用可修改全局设定。')
-    }
-    this.lifetime.throwIfAborted()
-    signal.throwIfAborted()
+    this.globalControl(signal)
     return { persona: this.store.persona(), current: this.store.snapshot() }
   }
 
@@ -156,22 +139,11 @@ export class CompanionUiRemote extends TypertRemoteService {
     sessionId?: string,
     signal?: AbortSignal,
   ): Promise<CompanionLifeHeroSnapshot> {
-    const rawFirst: unknown = sessionId
-    const rawSecond: unknown = signal
-    const resolvedSignal = isAbortSignalLike(rawSecond)
-      ? rawSecond
-      : isAbortSignalLike(rawFirst)
-        ? rawFirst
-        : (this.ctx.invocation?.signal ?? new AbortController().signal)
-    const resolvedSessionId = typeof rawFirst === 'string' && rawFirst.trim().length > 0
-      ? rawFirst.trim()
-      : typeof rawSecond === 'string' && rawSecond.trim().length > 0
-        ? rawSecond.trim()
-        : undefined
-    this.globalControl(resolvedSignal)
+    const resolved = resolveDualSessionSignalArgs(sessionId, signal, this.ctx.invocation?.signal)
+    this.globalControl(resolved.signal)
     const now = Date.now()
     const sharedMemoryCount = this.readSharedMemoryCount?.(now)
-    return Promise.resolve(this.store.lifeHeroSnapshot(resolvedSessionId, now, sharedMemoryCount))
+    return Promise.resolve(this.store.lifeHeroSnapshot(resolved.sessionId, now, sharedMemoryCount))
   }
 
   /**
@@ -203,8 +175,9 @@ export class CompanionUiRemote extends TypertRemoteService {
       const raceSignal = AbortSignal.any([combined, stepAbort.signal])
       let timer: ReturnType<typeof setTimeout> | undefined
       const changeWait = this.waitForChange(version, raceSignal)
-      changeWait.catch((_ignored: unknown) => {
-        // Handled via Promise.race when combined aborts; suppress rejection when timer wins and stepAbort cleans up.
+      changeWait.catch((error: unknown) => {
+        // Handled via Promise.race when combined aborts; log only at debug when timer wins and stepAbort cleans up.
+        console.debug('[avenlo-companion] watch stream step aborted:', error instanceof Error ? error.name : error)
       })
       try {
         await Promise.race([
@@ -216,7 +189,7 @@ export class CompanionUiRemote extends TypertRemoteService {
         ])
       } finally {
         if (timer !== undefined) clearTimeout(timer)
-        if (!isSignalAborted(combined)) stepAbort.abort()
+        stepAbort.abort()
       }
     }
   }
@@ -475,10 +448,15 @@ export class CompanionUiRemote extends TypertRemoteService {
   @Remote
   async setSilent(silent: boolean, signal: AbortSignal): Promise<{ silent: boolean }> {
     const combined = this.globalControl(signal)
+    const prevPreset = this.store.currentVibePreset()
+    const prevProactivity = this.store.proactivity()
     await this.store.setSilent(silent, combined)
     this.publish()
     const committed = this.store.silent()
     this.ctx.emit('avenlo/silent-changed', committed)
+    if (!committed && (prevPreset === 'focus-silent' || (prevProactivity === 0 && this.store.proactivity() !== 0))) {
+      emitCompanionUpdated(this.ctx, 'vibe')
+    }
     return { silent: committed }
   }
 
@@ -559,11 +537,7 @@ export class CompanionUiRemote extends TypertRemoteService {
   }
 
   private control(agent: Agent, signal: AbortSignal): AbortSignal {
-    const principalKind: string | undefined = this.ctx.invocation?.peer.principal.kind
-    if (principalKind !== undefined && principalKind !== 'owner') {
-      throw new Error('companion: 仅拥有者的用户界面调用可修改全局设定。')
-    }
-    const combined = AbortSignal.any([this.lifetime, signal]); combined.throwIfAborted()
+    const combined = this.globalControl(signal)
     const agents = this.ctx.get('agents')
     if (agents?.get(agent.id) !== agent || !agents.roots().includes(agent)) throw new Error('companion: 请选择当前主会话。')
     return combined
@@ -605,11 +579,8 @@ export class CompanionUiRemote extends TypertRemoteService {
   ): Promise<{ ok: true; kind: CompanionGenerationKind; date: string }> {
     const combined = this.globalControl(signal)
     if (this.generation === undefined) throw new Error('companion: 角色生成不可用。')
-    const agents = this.ctx.get('agents')
-    const preferredAgent = agents?.roots().find(candidate => agents.get(candidate.id) === candidate && candidate.status === 'idle')
-    await this.generation.generateSilently(kind, date, combined, {
-      ...(preferredAgent === undefined ? {} : { preferredAgent }),
-    })
+    const preferredAgent = findIdleRootAgent(this.ctx)
+    await this.generation.generateSilently(kind, date, combined, pickDefined({ preferredAgent }))
     this.publish()
     return { ok: true, kind, date }
   }
@@ -720,14 +691,13 @@ export class CompanionUiRemote extends TypertRemoteService {
     if (!trimmedSession) return Promise.resolve({ recorded: false })
     try {
       this.assertLiveRootSession(trimmedSession)
-    } catch {
+    } catch (error: unknown) {
+      if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) throw error
+      this.ctx.logger.debug('companion: recordLearningSignal skipped inactive root session %s: %s', trimmedSession, error)
       return Promise.resolve({ recorded: false })
     }
     const stored = this.store.recordLearningSignal(SessionId(trimmedSession), {
-      kind,
-      topic,
-      ...(title === undefined ? {} : { title }),
-      ...(detail === undefined ? {} : { detail }),
+      kind, topic, ...pickDefined({ title, detail }),
     })
     if (stored !== undefined) {
       this.publish()
@@ -763,25 +733,14 @@ export class CompanionUiRemote extends TypertRemoteService {
     sessionId?: string,
     signal?: AbortSignal,
   ): Promise<readonly Omit<AttentionEscalation, 'metadata'>[]> {
-    const rawFirst: unknown = sessionId
-    const rawSecond: unknown = signal
-    const resolvedSignal = isAbortSignalLike(rawSecond)
-      ? rawSecond
-      : isAbortSignalLike(rawFirst)
-        ? rawFirst
-        : (this.ctx.invocation?.signal ?? new AbortController().signal)
-    const resolvedSessionId = typeof rawFirst === 'string' && rawFirst.trim().length > 0
-      ? rawFirst.trim()
-      : typeof rawSecond === 'string' && rawSecond.trim().length > 0
-        ? rawSecond.trim()
-        : undefined
-    this.globalControl(resolvedSignal)
+    const resolved = resolveDualSessionSignalArgs(sessionId, signal, this.ctx.invocation?.signal)
+    this.globalControl(resolved.signal)
     const gate = this.ctx.get('avenloAttentionGate')
     if (gate === undefined || typeof gate.listEscalations !== 'function') {
       return Promise.resolve([])
     }
     return Promise.resolve(
-      gate.listEscalations(resolvedSessionId).map(({ metadata: _metadata, ...rest }) => rest),
+      gate.listEscalations(resolved.sessionId).map(({ metadata: _metadata, ...rest }) => rest),
     )
   }
 

@@ -205,3 +205,18 @@ it('clears lastPresentations tracking after activate succeeds so the next switch
     expect.objectContaining({ requestId: 'req-1' }),
   )
 })
+
+it('syncs updated viewport from transient move responses to subscribe listeners while resolving void', async () => {
+  vi.stubGlobal('location', new URL('dsh-app://pet/index.html'))
+  const viewport = { x: 1920, y: -100, width: 1720, height: 1280 }
+  electron.ipcRenderer.invoke.mockResolvedValueOnce({ viewport }).mockResolvedValueOnce(undefined)
+  await import('../src/preload-pet.ts')
+  const api = electron.contextBridge.exposeInMainWorld.mock.calls[0]?.[1]
+  if (!api || !('move' in api)) throw new Error('missing pet renderer API')
+  const received: unknown[] = []
+  const dispose = api.subscribe((message) => { received.push(message) })
+  await expect(api.move(3, { x: 2100, y: 200, width: 320, height: 320 }, { transient: true })).resolves.toBeUndefined()
+  await expect(api.move(3, { x: 2120, y: 200, width: 320, height: 320 }, { transient: true })).resolves.toBeUndefined()
+  expect(received).toEqual([{ type: 'viewport', generation: 3, viewport }])
+  dispose()
+})

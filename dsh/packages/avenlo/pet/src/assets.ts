@@ -8,8 +8,9 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveAppearance } from './appearance.ts'
 import type { ValidatedAppearance } from './appearance.ts'
-import type { PetAsset, PetImportFile, PetLimits } from './types.ts'
+import { errnoCode, lruSet } from './shared.ts'
 import { object, text } from './state.ts'
+import type { PetAsset, PetImportFile, PetLimits } from './types.ts'
 
 interface PackageData { manifest: unknown; files: { path: string; digest: string; bytes: number }[] }
 const MAX_ASSET_RECORD_BYTES = 1024
@@ -79,7 +80,7 @@ export class PetAssets {
   private async entries(path: string): Promise<string[] | undefined> {
     try { await this.checkedDirectory(path); return await readdir(path) }
     catch (error) {
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return undefined
+      if (errnoCode(error) === 'ENOENT') return undefined
       throw error
     }
   }
@@ -105,7 +106,7 @@ export class PetAssets {
       held = false
       try { unlinkSync(marker) }
       catch (error) {
-        if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT')) {
+        if (errnoCode(error) !== 'ENOENT') {
           process.emitWarning('pet: candidate marker release failed')
         }
       }
@@ -129,10 +130,31 @@ export class PetAssets {
       if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff || pid === process.pid) return true
       try { process.kill(pid, 0); return true }
       catch (error) {
-        if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'ESRCH')) return true
+        if (errnoCode(error) !== 'ESRCH') return true
       }
     }
     return false
+  }
+
+  private sumFileBytes(files: readonly unknown[]): number {
+    let bytes = 0
+    for (const item of files) {
+      const value = object(item).bytes
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('pet: corrupt asset size')
+      bytes += value
+    }
+    return bytes
+  }
+
+  private async installedTotalBytes(): Promise<number> {
+    let used = 0
+    for (const entry of await readdir(this.root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^[0-9a-f]{64}$/u.test(entry.name)) throw new Error('pet: unexpected asset directory')
+      const metadata = object(JSON.parse(await readFile(join(this.root, entry.name, '.package.json'), 'utf8')))
+      if (!Array.isArray(metadata.files)) throw new Error('pet: corrupt asset package')
+      used += this.sumFileBytes(metadata.files)
+    }
+    return used
   }
 
   /**
@@ -158,13 +180,7 @@ export class PetAssets {
       const id = text(manifest.id), version = text(manifest.version)
       if (directory !== this.directory(id, version) || !Array.isArray(record.files)) throw new Error('pet: corrupt asset identity')
       if (id === 'dsh-pet-original' && version === 'c253868-1') continue
-      let bytes = 0
-      for (const file of record.files) {
-        const value = object(file).bytes
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('pet: corrupt asset size')
-        bytes += value
-      }
-      result.push({ id, version, bytes })
+      result.push({ id, version, bytes: this.sumFileBytes(record.files) })
     }
     return result
   }
@@ -297,11 +313,7 @@ export class PetAssets {
     }
     const result = { data: { manifest: raw.manifest, files }, appearance }
     if (fileStamps.length === files.length) {
-      if (this.packageCache.size >= 16) {
-        const oldest = this.packageCache.keys().next().value
-        if (oldest !== undefined) this.packageCache.delete(oldest)
-      }
-      this.packageCache.set(cacheKey, { mtimeMs: info.mtimeMs, size: info.size, fileStamps, ...result })
+      lruSet(this.packageCache, cacheKey, { mtimeMs: info.mtimeMs, size: info.size, fileStamps, ...result }, 16)
     }
     return result
   }
@@ -329,6 +341,39 @@ export class PetAssets {
     for (const action of appearance.actions) text(action.name)
     return appearance
   }
+  private async installStagedPackage(
+    id: string,
+    version: string,
+    totalBytes: number,
+    signal: AbortSignal,
+    hooks: {
+      handleExisting(target: string): Promise<ValidatedAppearance | undefined>
+      populate(staging: string): Promise<PackageData>
+    },
+  ): Promise<ValidatedAppearance> {
+    if (totalBytes > this.limits.maxTotalAssetBytes) throw new Error('pet: asset total byte limit')
+    await mkdir(this.root, { recursive: true, mode: 0o700 })
+    await this.recoverStaging(signal)
+    const target = this.directory(id, version)
+    const reused = await hooks.handleExisting(target)
+    if (reused !== undefined) return reused
+    const used = await this.installedTotalBytes()
+    if (used + totalBytes > this.limits.maxTotalAssetBytes) throw new Error('pet: installed asset total byte limit')
+    const staging = join(this.root, `.import-${randomUUID()}`)
+    await mkdir(staging, { mode: 0o700 })
+    try {
+      const pkg = await hooks.populate(staging)
+      await writeFile(join(staging, '.package.json'), JSON.stringify(pkg), { flag: 'wx', mode: 0o600 })
+      signal.throwIfAborted()
+      await rename(staging, target)
+    } finally {
+      // staging由本次调用创建，绝对路径固定在受控root内；不清理任何已有包。
+      if (dirname(staging) !== this.root || !staging.includes('.import-')) throw new Error('pet: invalid staging cleanup')
+      await rm(staging, { recursive: true, force: true })
+    }
+    return this.load(id, version)
+  }
+
   /**
    * 安装不可变素材包；由PetStore文件锁串行控制总预算。
    * @param manifestJson 形象声明JSON。 @param files 相对路径和base64内容。 @param signal 提交素材目录前取消。
@@ -350,39 +395,31 @@ export class PetAssets {
       return { path, bytes, digest: digest(bytes) }
     })
     const total = decoded.reduce((sum, file) => sum + file.bytes.length, 0)
-    if (total > this.limits.maxTotalAssetBytes) throw new Error('pet: asset total byte limit')
-    await mkdir(this.root, { recursive: true, mode: 0o700 })
-    await this.recoverStaging(signal)
-    const target = this.directory(id, version)
-    let existing: { data: PackageData; appearance: ValidatedAppearance } | undefined
-    try { existing = await this.package(id, version) } catch (error) { if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT')) throw error }
-    if (existing) {
-      if (JSON.stringify(existing.data.manifest) !== JSON.stringify(manifest) || existing.data.files.length !== decoded.length || decoded.some(file => !existing.data.files.some(row => row.path === file.path && row.digest === file.digest))) throw new Error('pet: immutable appearance version already exists')
-      return existing.appearance
-    }
-    let used = 0
-    for (const entry of await readdir(this.root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !/^[0-9a-f]{64}$/u.test(entry.name)) throw new Error('pet: unexpected asset directory')
-      const metadata = object(JSON.parse(await readFile(join(this.root, entry.name, '.package.json'), 'utf8')))
-      if (!Array.isArray(metadata.files)) throw new Error('pet: corrupt asset package')
-      for (const item of metadata.files) { const row = object(item); if (typeof row.bytes !== 'number' || !Number.isSafeInteger(row.bytes) || row.bytes < 1) throw new Error('pet: corrupt asset size'); used += row.bytes }
-    }
-    if (used + total > this.limits.maxTotalAssetBytes) throw new Error('pet: installed asset total byte limit')
-    const staging = join(this.root, `.import-${randomUUID()}`)
-    await mkdir(staging, { mode: 0o700 })
-    try {
-      for (const file of decoded) { signal.throwIfAborted(); const path = join(staging, file.path); await mkdir(dirname(path), { recursive: true, mode: 0o700 }); await writeFile(path, file.bytes, { flag: 'wx', mode: 0o600 }) }
-      const candidate = this.validate(manifest, staging)
-      if (candidate.actions.some(action => !names.has(action.file)) || candidate.actions.length !== decoded.length) throw new Error('pet: missing or extra appearance asset')
-      await writeFile(join(staging, '.package.json'), JSON.stringify({ manifest, files: decoded.map(file => ({ path: file.path, digest: file.digest, bytes: file.bytes.length })) }), { flag: 'wx', mode: 0o600 })
-      signal.throwIfAborted()
-      await rename(staging, target)
-    } finally {
-      // staging由本次调用创建，绝对路径固定在受控root内；不清理任何已有包。
-      if (dirname(staging) !== this.root || !staging.includes('.import-')) throw new Error('pet: invalid staging cleanup')
-      await rm(staging, { recursive: true, force: true })
-    }
-    return this.load(id, version)
+    return this.installStagedPackage(id, version, total, signal, {
+      handleExisting: async () => {
+        let existing: { data: PackageData; appearance: ValidatedAppearance } | undefined
+        try { existing = await this.package(id, version) } catch (error) { if (errnoCode(error) !== 'ENOENT') throw error }
+        if (!existing) return undefined
+        const unchanged = JSON.stringify(existing.data.manifest) === JSON.stringify(manifest)
+          && existing.data.files.length === decoded.length
+          && decoded.every(file => existing.data.files.some(row => row.path === file.path && row.digest === file.digest))
+        if (!unchanged) throw new Error('pet: immutable appearance version already exists')
+        return existing.appearance
+      },
+      populate: async (staging) => {
+        for (const file of decoded) {
+          signal.throwIfAborted()
+          const path = join(staging, file.path)
+          await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+          await writeFile(path, file.bytes, { flag: 'wx', mode: 0o600 })
+        }
+        const candidate = this.validate(manifest, staging)
+        if (candidate.actions.some(action => !names.has(action.file)) || candidate.actions.length !== decoded.length) {
+          throw new Error('pet: missing or extra appearance asset')
+        }
+        return { manifest, files: decoded.map(file => ({ path: file.path, digest: file.digest, bytes: file.bytes.length })) }
+      },
+    })
   }
   /** Read the fixed distributable declaration; client input never controls the source path. */
   private async builtin(): Promise<{ root: string; data: PackageData }> {
@@ -416,59 +453,48 @@ export class PetAssets {
     signal.throwIfAborted()
     const { root, data } = await this.builtin(), raw = object(data.manifest), id = text(raw.id), version = text(raw.version)
     const total = data.files.reduce((sum, file) => sum + file.bytes, 0)
-    if (total > this.limits.maxTotalAssetBytes) throw new Error('pet: asset total byte limit')
-    await mkdir(this.root, { recursive: true, mode: 0o700 })
-    await this.recoverStaging(signal)
-    const target = this.directory(id, version)
-    let existing: { data: PackageData; appearance: ValidatedAppearance } | undefined
-    try { existing = await this.package(id, version) } catch (error) {
-      const isOutdatedBuiltin = error instanceof Error && error.message === 'pet: builtin package manifest mismatch'
-      if (isOutdatedBuiltin) {
+    return this.installStagedPackage(id, version, total, signal, {
+      handleExisting: async (target) => {
+        let existing: { data: PackageData; appearance: ValidatedAppearance } | undefined
+        try { existing = await this.package(id, version) } catch (error) {
+          if (error instanceof Error && error.message === 'pet: builtin package manifest mismatch') {
+            await rm(target, { recursive: true, force: true })
+          } else if (errnoCode(error) !== 'ENOENT') {
+            throw error
+          }
+        }
+        if (!existing) return undefined
+        if (JSON.stringify(existing.data) === JSON.stringify(data)) return existing.appearance
         await rm(target, { recursive: true, force: true })
-      } else if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT')) {
-        throw error
-      }
-    }
-    if (existing) {
-      if (JSON.stringify(existing.data) === JSON.stringify(data)) return existing.appearance
-      await rm(target, { recursive: true, force: true })
-    }
-    let used = 0
-    for (const entry of await readdir(this.root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !/^[0-9a-f]{64}$/u.test(entry.name)) throw new Error('pet: unexpected asset directory')
-      const metadata = object(JSON.parse(await readFile(join(this.root, entry.name, '.package.json'), 'utf8')))
-      if (!Array.isArray(metadata.files)) throw new Error('pet: corrupt asset package')
-      for (const item of metadata.files) { const row = object(item); if (typeof row.bytes !== 'number' || !Number.isSafeInteger(row.bytes) || row.bytes < 1) throw new Error('pet: corrupt asset size'); used += row.bytes }
-    }
-    if (used + total > this.limits.maxTotalAssetBytes) throw new Error('pet: installed asset total byte limit')
-    const staging = join(this.root, `.import-${randomUUID()}`)
-    await mkdir(staging, { mode: 0o700 })
-    try {
-      for (const file of data.files) {
-        signal.throwIfAborted()
-        const source = join(root, file.path), info = await lstat(source)
-        if (!info.isFile() || info.isSymbolicLink() || info.size !== file.bytes || relative(realpathSync(root), realpathSync(source)).startsWith(`..${sep}`)) throw new Error('pet: invalid builtin source')
-        const destination = join(staging, file.path)
-        await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
-        const hash = createHash('sha256')
-        let size = 0
-        const verifier = new Transform({ transform(chunk: Buffer, _encoding, callback) {
-          size += chunk.length
-          if (size > file.bytes) { callback(new Error('pet: builtin asset byte limit')); return }
-          hash.update(chunk); callback(null, chunk)
-        } })
-        await pipeline(createReadStream(source), verifier, createWriteStream(destination, { flags: 'wx', mode: 0o600 }), { signal })
-        if (size !== file.bytes || hash.digest('hex') !== file.digest) throw new Error('pet: builtin asset digest mismatch')
-      }
-      const candidate = this.validate(data.manifest, staging)
-      if (candidate.actions.length !== data.files.length || candidate.actions.some(action => !data.files.some(file => file.path === action.file))) throw new Error('pet: builtin manifest mismatch')
-      await writeFile(join(staging, '.package.json'), JSON.stringify(data), { flag: 'wx', mode: 0o600 })
-      signal.throwIfAborted(); await rename(staging, target)
-    } finally {
-      if (dirname(staging) !== this.root || !staging.includes('.import-')) throw new Error('pet: invalid staging cleanup')
-      await rm(staging, { recursive: true, force: true })
-    }
-    return this.load(id, version)
+        return undefined
+      },
+      populate: async (staging) => {
+        for (const file of data.files) {
+          signal.throwIfAborted()
+          const source = join(root, file.path), info = await lstat(source)
+          if (!info.isFile() || info.isSymbolicLink() || info.size !== file.bytes || relative(realpathSync(root), realpathSync(source)).startsWith(`..${sep}`)) {
+            throw new Error('pet: invalid builtin source')
+          }
+          const destination = join(staging, file.path)
+          await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
+          const hash = createHash('sha256')
+          let size = 0
+          const verifier = new Transform({ transform(chunk: Buffer, _encoding, callback) {
+            size += chunk.length
+            if (size > file.bytes) { callback(new Error('pet: builtin asset byte limit')); return }
+            hash.update(chunk); callback(null, chunk)
+          } })
+          await pipeline(createReadStream(source), verifier, createWriteStream(destination, { flags: 'wx', mode: 0o600 }), { signal })
+          if (size !== file.bytes || hash.digest('hex') !== file.digest) throw new Error('pet: builtin asset digest mismatch')
+        }
+        const candidate = this.validate(data.manifest, staging)
+        const unmatched = candidate.actions.some(action => !data.files.some(file => file.path === action.file))
+        if (candidate.actions.length !== data.files.length || unmatched) {
+          throw new Error('pet: builtin manifest mismatch')
+        }
+        return data
+      },
+    })
   }
   /**
    * Read one bounded action asset from the installed appearance package.

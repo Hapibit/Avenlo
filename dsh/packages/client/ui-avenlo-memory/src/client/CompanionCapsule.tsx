@@ -1,8 +1,6 @@
 /** Unified session-header companion life-status capsule and quick-control deck. */
 import type React from 'react'
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from 'react'
-import { createPortal } from 'react-dom'
-import { isImeComposing, useAnchoredPosition, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -21,7 +19,58 @@ import css from './CompanionCapsule.module.css'
 /** Browser event synchronized bidirectionally across hero, capsule deck, and explanation cards when teaching style changes. */
 export const COMPANION_TEACHING_STYLE_CHANGED_EVENT = 'avenlo-companion:teaching-style-changed'
 
-function isCompanionTeachingStyle(value: unknown): value is CompanionTeachingStyle {
+/** Broadcast a teaching-style change across synced companion surfaces. */
+export function dispatchTeachingStyleChanged(style: CompanionTeachingStyle): void {
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(COMPANION_TEACHING_STYLE_CHANGED_EVENT, { detail: { style } }))
+  }
+}
+
+/** Subscribe to cross-surface teaching-style change events. */
+export function useTeachingStyleSync(onStyle: (style: CompanionTeachingStyle) => void): void {
+  const onStyleRef = useRef(onStyle)
+  onStyleRef.current = onStyle
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onStyleChanged = (event: Event): void => {
+      const detail = (event as CustomEvent<unknown>).detail
+      const next = detail !== null && typeof detail === 'object' && 'style' in detail
+        ? Reflect.get(detail, 'style')
+        : undefined
+      if (isCompanionTeachingStyle(next)) onStyleRef.current(next)
+    }
+    window.addEventListener(COMPANION_TEACHING_STYLE_CHANGED_EVENT, onStyleChanged)
+    return () => { window.removeEventListener(COMPANION_TEACHING_STYLE_CHANGED_EVENT, onStyleChanged) }
+  }, [])
+}
+
+/** Resolve either synchronous boolean or Promise-returning draft prefill results safely. */
+export function resolveSessionPrefillResult(
+  result: boolean | Promise<boolean>,
+  onSettled: (applied: boolean) => void,
+  onError?: (error: unknown) => void,
+): void {
+  if (typeof result === 'boolean') {
+    onSettled(result)
+    return
+  }
+  void Promise.resolve(result).then(onSettled, (error: unknown) => {
+    onError?.(error)
+  })
+}
+
+function isCapsuleAbort(error: unknown): boolean {
+  return (error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException))
+    && error.name === 'AbortError'
+}
+
+function logCapsuleDegraded(context: string, error: unknown, signal?: AbortSignal): void {
+  if (signal?.aborted || isCapsuleAbort(error)) return
+  console.debug(`[avenlo-memory] ${context}:`, error instanceof Error ? error.message : String(error))
+}
+
+/** Narrow unknown runtime payload values to supported {@link CompanionTeachingStyle} presets. */
+export function isCompanionTeachingStyle(value: unknown): value is CompanionTeachingStyle {
   return value === 'balanced'
     || value === 'analogy-first'
     || value === 'hands-on-lab'
@@ -136,24 +185,24 @@ export interface CompanionCapsuleTriggerProps {
 const subscribeNoop = (): (() => void) => () => {}
 const DEFAULT_EXPRESSION = { silent: false, moodLabel: '' } as const
 
-const VIBE_OPTIONS: readonly { readonly preset: CompanionVibePreset; readonly key: MemoryKey }[] = [
-  { preset: 'focus-silent', key: 'capsuleVibeFocusSilent' },
-  { preset: 'quiet-companion', key: 'capsuleVibeQuietCompanion' },
-  { preset: 'normal-buddy', key: 'capsuleVibeNormalBuddy' },
-  { preset: 'chatty-clingy', key: 'capsuleVibeChattyClingy' },
+export const VIBE_OPTIONS: readonly { readonly value: CompanionVibePreset; readonly key: MemoryKey }[] = [
+  { value: 'focus-silent', key: 'capsuleVibeFocusSilent' },
+  { value: 'quiet-companion', key: 'capsuleVibeQuietCompanion' },
+  { value: 'normal-buddy', key: 'capsuleVibeNormalBuddy' },
+  { value: 'chatty-clingy', key: 'capsuleVibeChattyClingy' },
 ]
 
-const VIBE_DESC_KEYS: Readonly<Record<CompanionVibePreset, MemoryKey>> = {
+export const VIBE_DESC_KEYS: Readonly<Record<CompanionVibePreset, MemoryKey>> = {
   'focus-silent': 'capsuleVibeDescFocusSilent',
   'quiet-companion': 'capsuleVibeDescQuietCompanion',
   'normal-buddy': 'capsuleVibeDescNormalBuddy',
   'chatty-clingy': 'capsuleVibeDescChattyClingy',
 }
 
-const MEMORY_LENS_OPTIONS: readonly { readonly lens: SessionMemoryLens; readonly key: MemoryKey }[] = [
-  { lens: 'full', key: 'capsuleMemoryLensFull' },
-  { lens: 'workspace', key: 'capsuleMemoryLensWorkspace' },
-  { lens: 'incognito', key: 'capsuleMemoryLensIncognito' },
+const MEMORY_LENS_OPTIONS: readonly { readonly value: SessionMemoryLens; readonly key: MemoryKey }[] = [
+  { value: 'full', key: 'capsuleMemoryLensFull' },
+  { value: 'workspace', key: 'capsuleMemoryLensWorkspace' },
+  { value: 'incognito', key: 'capsuleMemoryLensIncognito' },
 ]
 
 const MEMORY_LENS_DESC_KEYS: Readonly<Record<SessionMemoryLens, MemoryKey>> = {
@@ -162,12 +211,80 @@ const MEMORY_LENS_DESC_KEYS: Readonly<Record<SessionMemoryLens, MemoryKey>> = {
   incognito: 'capsuleMemoryLensDescIncognito',
 }
 
-const TEACHING_STYLE_OPTIONS: readonly { readonly style: CompanionTeachingStyle; readonly key: MemoryKey }[] = [
-  { style: 'balanced', key: 'heroTeachingStyleBalanced' },
-  { style: 'analogy-first', key: 'heroTeachingStyleAnalogy' },
-  { style: 'hands-on-lab', key: 'heroTeachingStyleHandsOn' },
-  { style: 'concise-direct', key: 'heroTeachingStyleConcise' },
+export const TEACHING_STYLE_OPTIONS: readonly { readonly value: CompanionTeachingStyle; readonly key: MemoryKey }[] = [
+  { value: 'balanced', key: 'heroTeachingStyleBalanced' },
+  { value: 'analogy-first', key: 'heroTeachingStyleAnalogy' },
+  { value: 'hands-on-lab', key: 'heroTeachingStyleHandsOn' },
+  { value: 'concise-direct', key: 'heroTeachingStyleConcise' },
 ]
+
+export const TEACHING_STYLE_DESC_KEYS: Readonly<Record<CompanionTeachingStyle, MemoryKey>> = {
+  balanced: 'heroTeachingStyleDescBalanced',
+  'analogy-first': 'heroTeachingStyleDescAnalogy',
+  'hands-on-lab': 'heroTeachingStyleDescHandsOn',
+  'concise-direct': 'heroTeachingStyleDescConcise',
+}
+
+/** Shared keyboard-arrow segmented button fieldset used across capsule and companion hero surfaces. */
+export function CompanionSegmentedFieldset<Value extends string>({
+  t,
+  ariaLabel,
+  value,
+  options,
+  disabled,
+  fieldsetClassName,
+  optionClassName,
+  slidingPillClassName,
+  dataAttr,
+  onSelect,
+}: {
+  readonly t: TranslateNS<typeof NS>
+  readonly ariaLabel: string
+  readonly value: Value
+  readonly options: readonly { readonly value: Value; readonly key: MemoryKey }[]
+  readonly disabled: boolean
+  readonly fieldsetClassName: string | undefined
+  readonly optionClassName: string | undefined
+  readonly slidingPillClassName?: string | undefined
+  readonly dataAttr?: Record<string, string> | undefined
+  readonly onSelect: (next: Value) => void
+}): React.JSX.Element {
+  const buttonRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const activeIndex = Math.max(0, options.findIndex(option => option.value === value))
+  const hasSlidingPill = slidingPillClassName !== undefined
+  return (
+    <fieldset
+      className={fieldsetClassName}
+      aria-label={ariaLabel}
+      {...(hasSlidingPill ? {
+        'data-has-sliding-pill': 'true',
+        style: { '--seg-index': activeIndex, '--seg-count': options.length } as CSSProperties,
+      } : {})}
+      {...dataAttr}
+    >
+      {hasSlidingPill && <span className={slidingPillClassName} aria-hidden="true" />}
+      {options.map((option, index) => (
+        <button
+          key={option.value}
+          ref={(node) => { buttonRefs.current[index] = node }}
+          type="button"
+          className={optionClassName}
+          aria-pressed={value === option.value}
+          disabled={disabled}
+          onClick={() => { onSelect(option.value) }}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+            event.preventDefault()
+            const delta = event.key === 'ArrowRight' ? 1 : -1
+            buttonRefs.current[(index + delta + options.length) % options.length]?.focus()
+          }}
+        >
+          {t(option.key)}
+        </button>
+      ))}
+    </fieldset>
+  )
+}
 
 const STUDY_INTENT_CHIPS: readonly { readonly id: 'lab' | 'graph' | 'practice'; readonly labelKey: MemoryKey; readonly draftKey: MemoryKey }[] = [
   { id: 'lab', labelKey: 'capsuleIntentLab', draftKey: 'capsuleIntentLabDraft' },
@@ -219,7 +336,6 @@ export function SessionMemoryLensBar({
   const [localError, setLocalError] = useState<string | null>(null)
   const mountedRef = useRef(true)
   const unmountControllerRef = useRef<AbortController | null>(null)
-  const lensRefs = useRef<(HTMLButtonElement | null)[]>([])
 
   useEffect(() => {
     mountedRef.current = true
@@ -269,42 +385,20 @@ export function SessionMemoryLensBar({
     })
   }
 
-  const activeLensIndex = Math.max(0, MEMORY_LENS_OPTIONS.findIndex(option => option.lens === activeLens))
-
   return (
     <div className={css.lensSection} data-avenlo-capsule-memory-lens="">
       <span className={css.studyTitle}>{t('capsuleMemoryLensTitle')}</span>
-      <fieldset
-        className={css.lensRow}
-        aria-label={t('capsuleMemoryLensTitle')}
-        data-has-sliding-pill="true"
-        style={{ '--seg-index': activeLensIndex, '--seg-count': MEMORY_LENS_OPTIONS.length } as CSSProperties}
-      >
-        <span className={css.slidingPill} aria-hidden="true" />
-        {MEMORY_LENS_OPTIONS.map((option, index) => {
-          const active = activeLens === option.lens
-          return (
-            <button
-              key={option.lens}
-              ref={(node) => { lensRefs.current[index] = node }}
-              type="button"
-              className={css.vibePill}
-              aria-pressed={active}
-              disabled={busy}
-              onClick={() => { selectSessionLens(option.lens) }}
-              onKeyDown={(event) => {
-                if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                event.preventDefault()
-                const delta = event.key === 'ArrowRight' ? 1 : -1
-                const nextIndex = (index + delta + MEMORY_LENS_OPTIONS.length) % MEMORY_LENS_OPTIONS.length
-                lensRefs.current[nextIndex]?.focus()
-              }}
-            >
-              {t(option.key)}
-            </button>
-          )
-        })}
-      </fieldset>
+      <CompanionSegmentedFieldset
+        t={t}
+        ariaLabel={t('capsuleMemoryLensTitle')}
+        value={activeLens}
+        options={MEMORY_LENS_OPTIONS}
+        disabled={busy}
+        fieldsetClassName={css.lensRow}
+        optionClassName={css.vibePill}
+        slidingPillClassName={css.slidingPill}
+        onSelect={selectSessionLens}
+      />
       <p className={css.vibeDesc}>{t(MEMORY_LENS_DESC_KEYS[activeLens])}</p>
       {onError === undefined && localError !== null && (
         <p className={css.errorText} role="alert">{localError}</p>
@@ -443,8 +537,6 @@ export function CompanionCapsuleDeck({
   const pendingTeachingOpRef = useRef(false)
   const mutationSeqRef = useRef(0)
   const teachingSeqRef = useRef(0)
-  const vibeRefs = useRef<(HTMLButtonElement | null)[]>([])
-  const teachingRefs = useRef<(HTMLButtonElement | null)[]>([])
 
   useEffect(() => {
     mountedRef.current = true
@@ -457,22 +549,10 @@ export function CompanionCapsuleDeck({
     }
   }, [])
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const onStyleChanged = (event: Event): void => {
-      const detail = (event as CustomEvent<unknown>).detail
-      const next = detail !== null && typeof detail === 'object' && 'style' in detail
-        ? Reflect.get(detail, 'style')
-        : undefined
-      if (!isCompanionTeachingStyle(next)) return
-      teachingSeqRef.current += 1
-      setTeachingStyle(next)
-    }
-    window.addEventListener(COMPANION_TEACHING_STYLE_CHANGED_EVENT, onStyleChanged)
-    return () => {
-      window.removeEventListener(COMPANION_TEACHING_STYLE_CHANGED_EVENT, onStyleChanged)
-    }
-  }, [])
+  useTeachingStyleSync((next) => {
+    teachingSeqRef.current += 1
+    setTeachingStyle(next)
+  })
 
   useEffect(() => {
     const fetchController = new AbortController()
@@ -503,8 +583,8 @@ export function CompanionCapsuleDeck({
             setTeachingStyle(snapshot.teachingStyle)
           }
         })
-        .catch(() => {
-          // Optional status hydration degrades gracefully when companion/pet/observation remotes are absent.
+        .catch((error: unknown) => {
+          logCapsuleDegraded('capsule status hydration failed', error, fetchController.signal)
         })
     }
     if (runtime?.listDueStudyReviews !== undefined) {
@@ -514,8 +594,8 @@ export function CompanionCapsuleDeck({
           setDueStudyReviews(items)
           setDueStudyCount(items.length)
         })
-        .catch(() => {
-          // Optional study review queue degrades silently when unsupported.
+        .catch((error: unknown) => {
+          logCapsuleDegraded('due study review load failed', error, fetchController.signal)
         })
     }
     return () => {
@@ -566,38 +646,35 @@ export function CompanionCapsuleDeck({
     })
   }
 
-  const toggleProactive = (): void => {
+  const updateProactiveSetting = (
+    patch: Partial<CompanionProactiveBudget> & { readonly vibePreset?: CompanionVibePreset },
+    applyLocal: (nextPatch: Partial<CompanionProactiveBudget> | void) => Partial<CompanionProactiveBudget>,
+  ): void => {
     if (silent === true || budget.vibePreset === 'focus-silent') return
-    const nextEnabled = !budget.enabled
     void runDeckOperation(async (signal) => {
       const nextPatch = runtime?.setProactiveSettings !== undefined
-        ? await runtime.setProactiveSettings({ enabled: nextEnabled, vibePreset: budget.vibePreset }, signal)
+        ? await runtime.setProactiveSettings(patch, signal)
         : undefined
       if (!mountedRef.current || signal.aborted) return
-      setBudget(prev => ({
-        ...prev,
-        ...(nextPatch ?? {}),
-        enabled: nextPatch?.enabled ?? nextEnabled,
-      }))
+      setBudget(prev => ({ ...prev, ...(nextPatch ?? {}), ...applyLocal(nextPatch) }))
       onDataMutated?.()
     })
   }
 
+  const toggleProactive = (): void => {
+    const nextEnabled = !budget.enabled
+    updateProactiveSetting(
+      { enabled: nextEnabled, vibePreset: budget.vibePreset },
+      nextPatch => ({ enabled: nextPatch?.enabled ?? nextEnabled }),
+    )
+  }
+
   const toggleVoiceEnabled = (): void => {
-    if (silent === true || budget.vibePreset === 'focus-silent') return
     const nextVoice = !(budget.voiceEnabled ?? true)
-    void runDeckOperation(async (signal) => {
-      const nextPatch = runtime?.setProactiveSettings !== undefined
-        ? await runtime.setProactiveSettings({ voiceEnabled: nextVoice }, signal)
-        : undefined
-      if (!mountedRef.current || signal.aborted) return
-      setBudget(prev => ({
-        ...prev,
-        ...(nextPatch ?? {}),
-        voiceEnabled: nextPatch?.voiceEnabled ?? nextVoice,
-      }))
-      onDataMutated?.()
-    })
+    updateProactiveSetting(
+      { voiceEnabled: nextVoice },
+      nextPatch => ({ voiceEnabled: nextPatch?.voiceEnabled ?? nextVoice }),
+    )
   }
 
   const handleConsolidateNow = (): void => {
@@ -631,8 +708,8 @@ export function CompanionCapsuleDeck({
           if (isActive() && refreshed.cueStatus !== undefined) {
             setCueInfo(refreshed.cueStatus)
           }
-        } catch {
-          // 跳过整理且可选状态刷新失败时保留原 cueInfo，避免误清零待整理线索数。
+        } catch (error: unknown) {
+          logCapsuleDegraded('post-skip cue refresh failed', error, signal)
         }
       }
       onDataMutated?.()
@@ -662,14 +739,10 @@ export function CompanionCapsuleDeck({
         }
         if (!mountedRef.current || signal.aborted) return
         setTeachingStyle(nextStyle)
-        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-          window.dispatchEvent(new CustomEvent(COMPANION_TEACHING_STYLE_CHANGED_EVENT, {
-            detail: { style: nextStyle },
-          }))
-        }
+        dispatchTeachingStyleChanged(nextStyle)
         onDataMutated?.()
-      } catch {
-        // 教学风格快切失败时静默降级，不中断胶囊面板交互。
+      } catch (error: unknown) {
+        logCapsuleDegraded('teaching style update failed', error, signal)
       } finally {
         pendingTeachingOpRef.current = false
         if (mountedRef.current) {
@@ -683,19 +756,13 @@ export function CompanionCapsuleDeck({
 
   const triggerStudyIntent = (draftKey: MemoryKey): void => {
     if (sessionId === undefined || runtime?.prefillSessionDraft === undefined) return
-    const result = runtime.prefillSessionDraft(sessionId, t(draftKey))
-    const finish = (applied: boolean): void => {
-      if (applied && mountedRef.current) {
-        onClosePopover?.()
-      }
-    }
-    if (typeof result === 'boolean') {
-      finish(result)
-      return
-    }
-    void Promise.resolve(result)
-      .then(finish)
-      .catch(() => {})
+    resolveSessionPrefillResult(
+      runtime.prefillSessionDraft(sessionId, t(draftKey)),
+      (applied) => {
+        if (applied && mountedRef.current) onClosePopover?.()
+      },
+      (error) => { logCapsuleDegraded('study intent prefill failed', error) },
+    )
   }
 
   const knownPendingIds = new Set(pendingDrafts.map(item => item.id))
@@ -718,9 +785,6 @@ export function CompanionCapsuleDeck({
     ? t('capsuleMoodSilent')
     : (moodValue ?? '').trim() || t('capsuleMoodFallback')
 
-  const activeVibeIndex = Math.max(0, VIBE_OPTIONS.findIndex(option => option.preset === displayVibePreset))
-  const activeTeachingIndex = Math.max(0, TEACHING_STYLE_OPTIONS.findIndex(option => option.style === teachingStyle))
-
   return (
     <section className={css.deck} aria-label={t('capsuleTitle')} data-avenlo-companion-deck="">
       <div className={css.deckHeader}>
@@ -740,79 +804,44 @@ export function CompanionCapsuleDeck({
         </button>
       </div>
 
-      <fieldset
-        className={css.vibeRow}
-        aria-label={t('capsuleVibeGroup')}
-        data-has-sliding-pill="true"
-        style={{ '--seg-index': activeVibeIndex, '--seg-count': VIBE_OPTIONS.length } as CSSProperties}
-      >
-        <span className={css.slidingPill} aria-hidden="true" />
-        {VIBE_OPTIONS.map((option, index) => {
-          const active = displayVibePreset === option.preset
-          return (
-            <button
-              key={option.preset}
-              ref={(node) => { vibeRefs.current[index] = node }}
-              type="button"
-              className={css.vibePill}
-              aria-pressed={active}
-              disabled={deckBusy}
-              onClick={() => { selectVibe(option.preset) }}
-              onKeyDown={(event) => {
-                if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                event.preventDefault()
-                const delta = event.key === 'ArrowRight' ? 1 : -1
-                const nextIndex = (index + delta + VIBE_OPTIONS.length) % VIBE_OPTIONS.length
-                vibeRefs.current[nextIndex]?.focus()
-              }}
-            >
-              {t(option.key)}
-            </button>
-          )
-        })}
-      </fieldset>
+      <CompanionSegmentedFieldset
+        t={t}
+        ariaLabel={t('capsuleVibeGroup')}
+        value={displayVibePreset}
+        options={VIBE_OPTIONS}
+        disabled={deckBusy}
+        fieldsetClassName={css.vibeRow}
+        optionClassName={css.vibePill}
+        slidingPillClassName={css.slidingPill}
+        onSelect={selectVibe}
+      />
       <p className={css.vibeDesc} data-avenlo-vibe-desc="">{t(VIBE_DESC_KEYS[displayVibePreset])}</p>
 
       <div className={css.toggleStack}>
-        <div className={css.toggleRow}>
-          <div className={css.toggleCopy}>
-            <span id={`${controlId}-proactive-label`} className={css.toggleTitle}>
-              {t('capsuleProactiveToggle')}
-            </span>
-            <small className={css.toggleHint}>{t('capsuleProactiveHint')}</small>
+        {([
+          { idSuffix: 'proactive', labelKey: 'capsuleProactiveToggle', hintKey: 'capsuleProactiveHint', checked: proactiveChecked, onToggle: toggleProactive },
+          { idSuffix: 'voice', labelKey: 'capsuleVoiceToggle', hintKey: 'capsuleVoiceHint', checked: voiceChecked, onToggle: toggleVoiceEnabled },
+        ] as const).map(item => (
+          <div key={item.idSuffix} className={css.toggleRow}>
+            <div className={css.toggleCopy}>
+              <span id={`${controlId}-${item.idSuffix}-label`} className={css.toggleTitle}>
+                {t(item.labelKey)}
+              </span>
+              <small className={css.toggleHint}>{t(item.hintKey)}</small>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              className={css.switchBtn}
+              aria-checked={item.checked}
+              aria-labelledby={`${controlId}-${item.idSuffix}-label`}
+              disabled={deckBusy || effectiveSilent}
+              onClick={item.onToggle}
+            >
+              <span className={css.switchThumb} aria-hidden="true" />
+            </button>
           </div>
-          <button
-            type="button"
-            role="switch"
-            className={css.switchBtn}
-            aria-checked={proactiveChecked}
-            aria-labelledby={`${controlId}-proactive-label`}
-            disabled={deckBusy || effectiveSilent}
-            onClick={toggleProactive}
-          >
-            <span className={css.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className={css.toggleRow}>
-          <div className={css.toggleCopy}>
-            <span id={`${controlId}-voice-label`} className={css.toggleTitle}>
-              {t('capsuleVoiceToggle')}
-            </span>
-            <small className={css.toggleHint}>{t('capsuleVoiceHint')}</small>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            className={css.switchBtn}
-            aria-checked={voiceChecked}
-            aria-labelledby={`${controlId}-voice-label`}
-            disabled={deckBusy || effectiveSilent}
-            onClick={toggleVoiceEnabled}
-          >
-            <span className={css.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
+        ))}
       </div>
 
       {sessionId !== undefined && runtime?.setSessionLens !== undefined && (
@@ -830,38 +859,18 @@ export function CompanionCapsuleDeck({
           <span className={css.studyTitle}>{t('capsuleStudyDisclosureTitle')}</span>
         </summary>
         <div className={css.studyDisclosureBody}>
-          <fieldset
-            className={css.vibeRow}
-            aria-label={t('heroTeachingStyleGroup')}
-            data-avenlo-capsule-teaching-style=""
-            data-has-sliding-pill="true"
-            style={{ '--seg-index': activeTeachingIndex, '--seg-count': TEACHING_STYLE_OPTIONS.length } as CSSProperties}
-          >
-            <span className={css.slidingPill} aria-hidden="true" />
-            {TEACHING_STYLE_OPTIONS.map((option, index) => {
-              const active = teachingStyle === option.style
-              return (
-                <button
-                  key={option.style}
-                  ref={(node) => { teachingRefs.current[index] = node }}
-                  type="button"
-                  className={css.vibePill}
-                  aria-pressed={active}
-                  disabled={teachingStyleBusy}
-                  onClick={() => { selectTeachingStyle(option.style) }}
-                  onKeyDown={(event) => {
-                    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-                    event.preventDefault()
-                    const delta = event.key === 'ArrowRight' ? 1 : -1
-                    const nextIndex = (index + delta + TEACHING_STYLE_OPTIONS.length) % TEACHING_STYLE_OPTIONS.length
-                    teachingRefs.current[nextIndex]?.focus()
-                  }}
-                >
-                  {t(option.key)}
-                </button>
-              )
-            })}
-          </fieldset>
+          <CompanionSegmentedFieldset
+            t={t}
+            ariaLabel={t('heroTeachingStyleGroup')}
+            value={teachingStyle}
+            options={TEACHING_STYLE_OPTIONS}
+            disabled={teachingStyleBusy}
+            fieldsetClassName={css.vibeRow}
+            optionClassName={css.vibePill}
+            slidingPillClassName={css.slidingPill}
+            dataAttr={{ 'data-avenlo-capsule-teaching-style': '' }}
+            onSelect={selectTeachingStyle}
+          />
           <fieldset className={css.intentChipRow} aria-label={t('capsuleIntentGroupAria')} data-avenlo-capsule-study-intents="">
             {STUDY_INTENT_CHIPS.map(chip => (
               <button
@@ -992,106 +1001,5 @@ export function CompanionCapsuleDeck({
         />
       )}
     </section>
-  )
-}
-
-/** Props for standalone {@link CompanionCapsule} usage. */
-export interface CompanionCapsuleProps {
-  readonly t: TranslateNS<typeof NS>
-  readonly sessionId?: SessionId | undefined
-  readonly companionName?: string | undefined
-  readonly moodValue?: string | undefined
-  readonly silent?: boolean | undefined
-  readonly initialTeachingStyle?: CompanionTeachingStyle | undefined
-  readonly pendingDrafts?: readonly MemoryDigestDraftItem[] | undefined
-  readonly cueCount?: number | undefined
-  readonly runtime?: CompanionCapsuleRuntime | undefined
-  readonly onDataMutated?: (() => void) | undefined
-}
-
-/**
- * Standalone session-header companion life-status capsule combining {@link CompanionCapsuleTrigger}
- * and a portal-anchored {@link CompanionCapsuleDeck} popover.
- * @param props - Localized dictionary, companion state, pending drafts, and Remote runtime actions.
- * @returns Header capsule trigger and portal popover.
- */
-export function CompanionCapsule({
-  t,
-  sessionId,
-  companionName,
-  moodValue,
-  silent,
-  initialTeachingStyle,
-  pendingDrafts = [],
-  cueCount = 0,
-  runtime,
-  onDataMutated,
-}: CompanionCapsuleProps): React.JSX.Element {
-  const [open, setOpen] = useState(false)
-  const [modalOpen, setModalOpen] = useState(false)
-  const rootRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  const panelRef = useRef<HTMLDivElement>(null)
-  const position = useAnchoredPosition({ open, anchorRef: triggerRef, panelRef, side: 'bottom', gap: 6, margin: 16 })
-  useDismissOnOutsidePointer(rootRef, open && !modalOpen, setOpen, panelRef)
-
-  useEffect(() => {
-    if (!open) return
-    panelRef.current?.focus()
-    const node = panelRef.current
-    if (node === null) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopPropagation()
-      setOpen(false)
-      triggerRef.current?.focus()
-    }
-    node.addEventListener('keydown', onKeyDown)
-    return () => { node.removeEventListener('keydown', onKeyDown) }
-  }, [open])
-
-  const hiddenStyle: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
-  const badgeCount = pendingDrafts.length + cueCount
-
-  return (
-    <div ref={rootRef} className={css.root}>
-      <CompanionCapsuleTrigger
-        t={t}
-        triggerRef={triggerRef}
-        open={open}
-        companionName={companionName}
-        silent={silent}
-        moodValue={moodValue}
-        badgeCount={badgeCount}
-        runtime={runtime}
-        onToggle={() => { setOpen(prev => !prev) }}
-      />
-      {open && createPortal(
-        <div
-          ref={panelRef}
-          className={css.popover}
-          role="dialog"
-          aria-label={t('capsuleTitle')}
-          tabIndex={-1}
-          style={position ?? hiddenStyle}
-        >
-          <CompanionCapsuleDeck
-            t={t}
-            sessionId={sessionId}
-            companionName={companionName}
-            moodValue={moodValue}
-            silent={silent}
-            initialTeachingStyle={initialTeachingStyle}
-            pendingDrafts={pendingDrafts}
-            runtime={runtime}
-            onDataMutated={onDataMutated}
-            onClosePopover={() => { setOpen(false); triggerRef.current?.focus() }}
-            onModalOpenChange={setModalOpen}
-          />
-        </div>,
-        document.body,
-      )}
-    </div>
   )
 }

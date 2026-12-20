@@ -13,3 +13,23 @@ it('resolves candidate workspace and region without writing config or reading us
   expect(config.voiceId).toBe('old')
   expect(config.apiKey).toBe('')
 })
+
+it('does not inherit Beijing env DASHSCOPE_WORKSPACE_ID when stored region is Singapore', async () => {
+  const { resolveAliyunConfigFor } = await import('../src/settings.js')
+  const ctx = { get: () => undefined } as never
+  const beijingEnv = { DASHSCOPE_API_KEY: 'sk-test', DASHSCOPE_REGION: 'beijing', DASHSCOPE_WORKSPACE_ID: 'ws-beijing' }
+  const sgConfig = await resolveAliyunConfigFor(ctx, beijingEnv, { region: 'singapore' })
+  expect(sgConfig.region).toBe('singapore')
+  expect(sgConfig.workspaceId).toBeUndefined()
+  expect(sgConfig.baseUrl).toBe('https://dashscope-intl.aliyuncs.com')
+
+  const implicitEnv = { DASHSCOPE_API_KEY: 'sk-test', DASHSCOPE_WORKSPACE_ID: 'ws-beijing' }
+  const sgFromImplicit = await resolveAliyunConfigFor(ctx, implicitEnv, { region: 'singapore' })
+  expect(sgFromImplicit.workspaceId).toBeUndefined()
+  expect(sgFromImplicit.baseUrl).toBe('https://dashscope-intl.aliyuncs.com')
+
+  const defaultConfig = await resolveAliyunConfigFor(ctx, beijingEnv, {})
+  expect(defaultConfig.region).toBe('beijing')
+  expect(defaultConfig.workspaceId).toBe('ws-beijing')
+  expect(defaultConfig.baseUrl).toBe('https://ws-beijing.cn-beijing.maas.aliyuncs.com')
+})

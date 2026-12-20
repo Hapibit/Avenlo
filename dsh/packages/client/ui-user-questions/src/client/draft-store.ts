@@ -40,10 +40,10 @@ type QuestionDraftActions = {
  * leaving the Session or restarting the Client does not erase an unfinished answer.
  * @returns a persisted store handle whose instance is owned by the Slot registry.
  */
-export function createQuestionDraftStore(): EngineStoreHandle<QuestionDraftState, QuestionDraftActions> {
+export function createQuestionDraftStore(persist = true): EngineStoreHandle<QuestionDraftState, QuestionDraftActions> {
   return defineStore({
     init: (): QuestionDraftState => ({ progressByRequest: {} }),
-    persist: 'dsh.user-questions.drafts.v1',
+    ...(persist ? { persist: 'dsh.user-questions.drafts.v1' } : {}),
     actions: {
       replace: (draft, requestKey, progress) => {
         draft.progressByRequest[requestKey] = progress

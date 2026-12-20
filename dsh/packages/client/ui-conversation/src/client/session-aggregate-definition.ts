@@ -117,7 +117,6 @@ interface SessionAggregateState {
   readonly writtenCount: number
   readonly webSearchCount: number
   readonly webFetchCount: number
-  readonly knowledgeCitationCount: number
   readonly snapshot: SessionAggregateSnapshot
 }
 
@@ -131,7 +130,6 @@ const MEMORY_WRITE_TOOLS = new Set([
   'avenlo_memory_remember',
   'avenlo_memory_correct',
   'avenlo_recent_note',
-  'avenlo_memory_experience',
   'avenlo_memory_draft',
 ])
 const RECALLED_MEMORY_BLOCK_RE = /<recalled_memory>([\s\S]*?)<\/recalled_memory>/giu
@@ -185,6 +183,19 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+function parseLeadingJsonObject(text: string): Record<string, unknown> | null {
+  const direct = parseJsonObject(text)
+  if (direct !== null) return direct
+  if (!text.startsWith('{')) return null
+  const lastBrace = text.lastIndexOf('}')
+  return lastBrace > 0 ? parseJsonObject(text.slice(0, lastBrace + 1)) : null
+}
+
+function parseToolArguments(raw: unknown): Record<string, unknown> | null {
+  if (isRecord(raw)) return raw
+  return typeof raw === 'string' ? parseJsonObject(raw) : null
+}
+
 function extractEditorPath(args: Readonly<Record<string, unknown>>): string | null {
   const targetPath = nonEmptyString(args.path)
   if (targetPath === null) return null
@@ -200,11 +211,14 @@ function extractEditorPath(args: Readonly<Record<string, unknown>>): string | nu
   }
 }
 
-function classifyToolCall(name: string, argsRaw: string): TrackedCallKind | null {
+function classifyToolCall(name: string, argsRaw: unknown): TrackedCallKind | null {
   if (MEMORY_RECALL_TOOLS.has(name)) return { kind: 'memory-recall' }
   if (MEMORY_WRITE_TOOLS.has(name)) return { kind: 'memory-write' }
   if (name === 'avenlo_memory_review') return { kind: 'memory-review' }
-  const args = parseJsonObject(argsRaw)
+  const args = parseToolArguments(argsRaw)
+  if (name === 'avenlo_memory_experience') {
+    return args?.action === 'remember' ? { kind: 'memory-write' } : null
+  }
   if (name === 'write') {
     const path = args === null ? null : nonEmptyString(args.file_path) ?? nonEmptyString(args.path)
     return path === null ? null : { kind: 'output', paths: [path] }
@@ -276,7 +290,7 @@ function extractTextFromContent(content: unknown): string {
   return parts.join('\n')
 }
 
-function countRecalledItemsInText(text: string, isRecallSource: boolean): number {
+function countRecalledItemsInText(text: string): number {
   let count = 0
   let matchedBlock = false
   for (const match of text.matchAll(RECALLED_MEMORY_BLOCK_RE)) {
@@ -298,8 +312,9 @@ function countRecalledItemsInText(text: string, isRecallSource: boolean): number
       count += lines.length
     }
   }
-  if (!matchedBlock && isRecallSource) {
-    const lines = text
+  if (!matchedBlock) {
+    const withoutXmlBlocks = text.replace(/<([\w:-]+)(?:\s[^>]*)?>[\s\S]*?<\/\1>/giu, '')
+    const lines = withoutXmlBlocks
       .split(/\r?\n/u)
       .map(line => line.trim())
       .filter(line => line.length > 0 && !/^<\/?[\w:-]+>$/u.test(line))
@@ -346,26 +361,16 @@ function isNonCommittedMemoryWrite(content: unknown, meta: unknown): boolean {
   if (isRecord(meta) && checkObject(meta)) return true
   const text = extractTextFromContent(content).trim()
   if (text.length === 0) return false
-  try {
-    const parsed: unknown = JSON.parse(text)
-    if (isRecord(parsed) && checkObject(parsed)) return true
-  } catch {
-    // Plain text response; treat as committed unless structured payload marks otherwise.
-  }
-  return false
+  const parsed = parseLeadingJsonObject(text)
+  return parsed !== null && checkObject(parsed)
 }
 
 function countApprovedReviewItems(content: unknown, meta: unknown): number {
   if (isRecord(meta) && Array.isArray(meta.approve)) return meta.approve.length
   const text = extractTextFromContent(content).trim()
   if (text.length === 0) return 0
-  try {
-    const parsed: unknown = JSON.parse(text)
-    if (isRecord(parsed) && Array.isArray(parsed.approve)) return parsed.approve.length
-  } catch {
-    // Ignore non-JSON review payloads.
-  }
-  return 0
+  const parsed = parseLeadingJsonObject(text)
+  return parsed !== null && Array.isArray(parsed.approve) ? parsed.approve.length : 0
 }
 
 function formatKnowledgeCitationTitle(path: string, page?: number): string {
@@ -376,6 +381,14 @@ function formatKnowledgeCitationTitle(path: string, page?: number): string {
     /\{(name|page)\}/g,
     (_, token: string) => params[token] ?? '',
   )
+}
+
+function isStaleKnowledgeRead(content: unknown, meta: unknown): boolean {
+  if (isRecord(meta) && meta.stale === true) return true
+  const text = extractTextFromContent(content).trim()
+  if (text.length === 0) return false
+  const parsed = parseLeadingJsonObject(text)
+  return parsed !== null && parsed.stale === true
 }
 
 function collectKnowledgeCitations(
@@ -393,9 +406,16 @@ function collectKnowledgeCitations(
     seen.add(dedupe)
     out.push({ path, page })
   }
-  if (isRecord(meta) && Array.isArray(meta.avenloKnowledgeCitations)) {
-    for (const item of meta.avenloKnowledgeCitations) {
-      if (isRecord(item)) push(item.path, item.page)
+  if (isRecord(meta)) {
+    if (Array.isArray(meta.avenloKnowledgeCitations)) {
+      for (const item of meta.avenloKnowledgeCitations) {
+        if (isRecord(item)) push(item.path, item.page)
+      }
+    }
+    if (Array.isArray(meta.avenloKnowledgePreviewCitations)) {
+      for (const item of meta.avenloKnowledgePreviewCitations) {
+        if (isRecord(item)) push(item.path, item.page)
+      }
     }
   }
   if (out.length === 0) {
@@ -419,6 +439,10 @@ function collectKnowledgeCitations(
 function buildSnapshot(state: Omit<SessionAggregateState, 'snapshot'>): SessionAggregateSnapshot {
   const outputs = [...state.outputsByPath.values()].sort((left, right) => right.seq - left.seq)
   const items = [...state.sourcesByKey.values()].sort((left, right) => right.seq - left.seq)
+  const knowledgeCitationCount = items.reduce(
+    (count, item) => count + (item.kind === 'knowledge' ? 1 : 0),
+    0,
+  )
   return {
     outputs,
     memory: {
@@ -428,7 +452,7 @@ function buildSnapshot(state: Omit<SessionAggregateState, 'snapshot'>): SessionA
     sources: {
       webSearchCount: state.webSearchCount,
       webFetchCount: state.webFetchCount,
-      knowledgeCitationCount: state.knowledgeCitationCount,
+      knowledgeCitationCount,
       items,
     },
   }
@@ -443,10 +467,135 @@ function emptyState(): SessionAggregateState {
     writtenCount: 0,
     webSearchCount: 0,
     webFetchCount: 0,
-    knowledgeCitationCount: 0,
     snapshot: EMPTY_SESSION_AGGREGATE_SNAPSHOT,
   }
 }
+
+function applyTrackedOutcome(
+  previous: SessionAggregateState,
+  tracked: TrackedCallKind,
+  seq: number,
+  content: unknown,
+  meta: unknown,
+): SessionAggregateState {
+  switch (tracked.kind) {
+    case 'output': {
+      const metaPath = isRecord(meta) ? nonEmptyString(meta.path) : null
+      const resolvedPaths = metaPath !== null && tracked.paths.length === 1 ? [metaPath] : tracked.paths
+      const outputsByPath = new Map(previous.outputsByPath)
+      let changed = false
+      for (const rawPath of resolvedPaths) {
+        const key = normalizePathKey(rawPath)
+        const name = basenameOfPath(rawPath)
+        if (key.length === 0 || name.length === 0) continue
+        outputsByPath.set(key, { path: rawPath, name, seq, kind: 'file' })
+        changed = true
+      }
+      if (!changed) return previous
+      const next = { ...previous, outputsByPath }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+    case 'memory-recall': {
+      const added = countMemoryRecallToolResult(content, meta)
+      if (added <= 0) return previous
+      const next = { ...previous, recalledCount: previous.recalledCount + added }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+    case 'memory-write': {
+      if (isNonCommittedMemoryWrite(content, meta)) return previous
+      const next = { ...previous, writtenCount: previous.writtenCount + 1 }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+    case 'memory-review': {
+      const approved = countApprovedReviewItems(content, meta)
+      if (approved <= 0) return previous
+      const next = { ...previous, writtenCount: previous.writtenCount + approved }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+    case 'web-search': {
+      const sourcesByKey = new Map(previous.sourcesByKey)
+      let addedSources = 0
+      if (isRecord(meta) && Array.isArray(meta.sources)) {
+        for (const candidate of meta.sources) {
+          if (!isRecord(candidate)) continue
+          const url = safeHttpUrl(candidate.url)
+          if (url === undefined) continue
+          const title = nonEmptyString(candidate.title) ?? displayTitleForUrl(url)
+          sourcesByKey.set(`url:${url}`, { key: `url:${url}`, title, url, kind: 'search', seq })
+          addedSources += 1
+        }
+      }
+      if (addedSources === 0) {
+        for (const query of tracked.queries) {
+          const key = `query:${query}`
+          sourcesByKey.set(key, { key, title: query, kind: 'search', seq })
+        }
+      }
+      const next = {
+        ...previous,
+        sourcesByKey,
+        webSearchCount: previous.webSearchCount + 1,
+      }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+    case 'web-fetch': {
+      const url = (isRecord(meta) ? safeHttpUrl(meta.url) : undefined) ?? tracked.url
+      const sourcesByKey = new Map(previous.sourcesByKey)
+      if (url !== undefined) {
+        sourcesByKey.set(`url:${url}`, {
+          key: `url:${url}`,
+          title: displayTitleForUrl(url),
+          url,
+          kind: 'fetch',
+          seq,
+        })
+      }
+      const next = {
+        ...previous,
+        sourcesByKey,
+        webFetchCount: previous.webFetchCount + 1,
+      }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+    case 'kb-search': {
+      const citations = collectKnowledgeCitations(content, meta)
+      if (citations.length === 0) return previous
+      const sourcesByKey = new Map(previous.sourcesByKey)
+      for (const citation of citations) {
+        const key = `kb:${normalizePathKey(citation.path)}#${citation.page ?? 0}`
+        sourcesByKey.set(key, {
+          key,
+          title: formatKnowledgeCitationTitle(citation.path, citation.page),
+          kind: 'knowledge',
+          seq,
+        })
+      }
+      const next = {
+        ...previous,
+        sourcesByKey,
+      }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+    case 'kb-read': {
+      if (tracked.path === undefined || isStaleKnowledgeRead(content, meta)) return previous
+      const sourcesByKey = new Map(previous.sourcesByKey)
+      const key = `kb:${normalizePathKey(tracked.path)}#${tracked.page ?? 0}`
+      sourcesByKey.set(key, {
+        key,
+        title: formatKnowledgeCitationTitle(tracked.path, tracked.page),
+        kind: 'knowledge',
+        seq,
+      })
+      const next = {
+        ...previous,
+        sourcesByKey,
+      }
+      return { ...next, snapshot: buildSnapshot(next) }
+    }
+  }
+}
+
+const MAX_PENDING_CALLS = 512
 
 function applyEvent(previous: SessionAggregateState, event: SessionEventLike): SessionAggregateState {
   const type: string = event.type
@@ -456,135 +605,32 @@ function applyEvent(previous: SessionAggregateState, event: SessionEventLike): S
     if (classified === null) return previous
     const pendingCalls = new Map(previous.pendingCalls)
     pendingCalls.set(String(event.data.callId), classified)
+    while (pendingCalls.size > MAX_PENDING_CALLS) {
+      const oldestKey = pendingCalls.keys().next().value
+      if (oldestKey === undefined) break
+      pendingCalls.delete(oldestKey)
+    }
     return { ...previous, pendingCalls }
   }
 
   if (type === 'tool/result' && event.type === 'tool/result') {
-    if (!isAppendSurfaceEvent(event) || event.data.message.isError === true) return previous
+    if (!isAppendSurfaceEvent(event)) return previous
     const callId = String(event.data.message.source.callId)
     const tracked = previous.pendingCalls.get(callId)
     if (tracked === undefined) return previous
+    const pendingCalls = new Map(previous.pendingCalls)
+    pendingCalls.delete(callId)
+    const pruned = { ...previous, pendingCalls }
+    if (event.data.message.isError === true) return pruned
+    return applyTrackedOutcome(pruned, tracked, event.seq, event.data.message.content, event.data.meta)
+  }
 
-    switch (tracked.kind) {
-      case 'output': {
-        const meta = event.data.meta
-        const metaPath = isRecord(meta) ? nonEmptyString(meta.path) : null
-        const resolvedPaths = metaPath !== null && tracked.paths.length === 1 ? [metaPath] : tracked.paths
-        const outputsByPath = new Map(previous.outputsByPath)
-        let changed = false
-        for (const rawPath of resolvedPaths) {
-          const key = normalizePathKey(rawPath)
-          const name = basenameOfPath(rawPath)
-          if (key.length === 0 || name.length === 0) continue
-          outputsByPath.set(key, { path: rawPath, name, seq: event.seq, kind: 'file' })
-          changed = true
-        }
-        if (!changed) return previous
-        const next = { ...previous, outputsByPath }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-      case 'memory-recall': {
-        const added = countMemoryRecallToolResult(event.data.message.content, event.data.meta)
-        if (added <= 0) return previous
-        const next = { ...previous, recalledCount: previous.recalledCount + added }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-      case 'memory-write': {
-        if (isNonCommittedMemoryWrite(event.data.message.content, event.data.meta)) return previous
-        const next = { ...previous, writtenCount: previous.writtenCount + 1 }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-      case 'memory-review': {
-        const approved = countApprovedReviewItems(event.data.message.content, event.data.meta)
-        if (approved <= 0) return previous
-        const next = { ...previous, writtenCount: previous.writtenCount + approved }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-      case 'web-search': {
-        const sourcesByKey = new Map(previous.sourcesByKey)
-        const meta = event.data.meta
-        let addedSources = 0
-        if (isRecord(meta) && Array.isArray(meta.sources)) {
-          for (const candidate of meta.sources) {
-            if (!isRecord(candidate)) continue
-            const url = safeHttpUrl(candidate.url)
-            if (url === undefined) continue
-            const title = nonEmptyString(candidate.title) ?? displayTitleForUrl(url)
-            sourcesByKey.set(`url:${url}`, { key: `url:${url}`, title, url, kind: 'search', seq: event.seq })
-            addedSources += 1
-          }
-        }
-        if (addedSources === 0) {
-          for (const query of tracked.queries) {
-            const key = `query:${query}`
-            sourcesByKey.set(key, { key, title: query, kind: 'search', seq: event.seq })
-          }
-        }
-        const next = {
-          ...previous,
-          sourcesByKey,
-          webSearchCount: previous.webSearchCount + 1,
-        }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-      case 'web-fetch': {
-        const meta = event.data.meta
-        const url = (isRecord(meta) ? safeHttpUrl(meta.url) : undefined) ?? tracked.url
-        const sourcesByKey = new Map(previous.sourcesByKey)
-        if (url !== undefined) {
-          sourcesByKey.set(`url:${url}`, {
-            key: `url:${url}`,
-            title: displayTitleForUrl(url),
-            url,
-            kind: 'fetch',
-            seq: event.seq,
-          })
-        }
-        const next = {
-          ...previous,
-          sourcesByKey,
-          webFetchCount: previous.webFetchCount + 1,
-        }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-      case 'kb-search': {
-        const citations = collectKnowledgeCitations(event.data.message.content, event.data.meta)
-        if (citations.length === 0) return previous
-        const sourcesByKey = new Map(previous.sourcesByKey)
-        for (const citation of citations) {
-          const key = `kb:${normalizePathKey(citation.path)}#${citation.page ?? 0}`
-          sourcesByKey.set(key, {
-            key,
-            title: formatKnowledgeCitationTitle(citation.path, citation.page),
-            kind: 'knowledge',
-            seq: event.seq,
-          })
-        }
-        const next = {
-          ...previous,
-          sourcesByKey,
-          knowledgeCitationCount: previous.knowledgeCitationCount + citations.length,
-        }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-      case 'kb-read': {
-        if (tracked.path === undefined) return previous
-        const sourcesByKey = new Map(previous.sourcesByKey)
-        const key = `kb:${normalizePathKey(tracked.path)}#${tracked.page ?? 0}`
-        sourcesByKey.set(key, {
-          key,
-          title: formatKnowledgeCitationTitle(tracked.path, tracked.page),
-          kind: 'knowledge',
-          seq: event.seq,
-        })
-        const next = {
-          ...previous,
-          sourcesByKey,
-          knowledgeCitationCount: previous.knowledgeCitationCount + 1,
-        }
-        return { ...next, snapshot: buildSnapshot(next) }
-      }
-    }
+  if (type === 'tool/ptc-dispatch') {
+    const data = (event as { readonly data?: unknown }).data
+    if (!isRecord(data) || data.isError === true || typeof data.name !== 'string') return previous
+    const tracked = classifyToolCall(data.name, data.arguments)
+    if (tracked === null) return previous
+    return applyTrackedOutcome(previous, tracked, event.seq, data.content, data.meta)
   }
 
   if (type === 'deliverables/presented') {
@@ -611,9 +657,9 @@ function applyEvent(previous: SessionAggregateState, event: SessionEventLike): S
     if (!isAppendSurfaceEvent(event)) return previous
     const source = event.data.source as { readonly kind?: unknown; readonly form?: unknown } | undefined
     const isRecallSource = source !== undefined && source.kind === 'avenlo-memory' && source.form === 'recall'
+    if (!isRecallSource) return previous
     const text = extractTextFromContent(event.data.content)
-    if (!isRecallSource && !text.includes('<recalled_memory>')) return previous
-    const added = countRecalledItemsInText(text, isRecallSource)
+    const added = countRecalledItemsInText(text)
     if (added <= 0) return previous
     const next = { ...previous, recalledCount: previous.recalledCount + added }
     return { ...next, snapshot: buildSnapshot(next) }
@@ -623,9 +669,9 @@ function applyEvent(previous: SessionAggregateState, event: SessionEventLike): S
     const message = event.data.message
     const source = message.source as { readonly kind?: unknown; readonly form?: unknown } | undefined
     const isRecallSource = source !== undefined && source.kind === 'avenlo-memory' && source.form === 'recall'
+    if (!isRecallSource) return previous
     const text = extractTextFromContent(message.content)
-    if (!isRecallSource && !text.includes('<recalled_memory>')) return previous
-    const added = countRecalledItemsInText(text, isRecallSource)
+    const added = countRecalledItemsInText(text)
     if (added <= 0) return previous
     const next = { ...previous, recalledCount: previous.recalledCount + added }
     return { ...next, snapshot: buildSnapshot(next) }
@@ -644,26 +690,27 @@ function matchSessionEvent(event: SessionEventLike): { readonly id: string; read
   if (type === 'tool/result' && event.type === 'tool/result') {
     return isAppendSurfaceEvent(event) ? { id: 'session', role: 'start' } : null
   }
+  if (type === 'tool/ptc-dispatch') {
+    const data = (event as { readonly data?: unknown }).data
+    return isRecord(data) && data.isError !== true && typeof data.name === 'string'
+      && classifyToolCall(data.name, data.arguments) !== null
+      ? { id: 'session', role: 'start' }
+      : null
+  }
   if (type === 'deliverables/presented') {
     return { id: 'session', role: 'start' }
   }
   if (type === 'user/message' && event.type === 'user/message') {
     if (!isAppendSurfaceEvent(event)) return null
     const source = event.data.source as { readonly kind?: unknown; readonly form?: unknown } | undefined
-    if (source !== undefined && source.kind === 'avenlo-memory' && source.form === 'recall') {
-      return { id: 'session', role: 'start' }
-    }
-    return extractTextFromContent(event.data.content).includes('<recalled_memory>')
+    return source !== undefined && source.kind === 'avenlo-memory' && source.form === 'recall'
       ? { id: 'session', role: 'start' }
       : null
   }
   if (type === 'developer/message' && event.type === 'developer/message') {
     const message = event.data.message
     const source = message.source as { readonly kind?: unknown; readonly form?: unknown } | undefined
-    if (source !== undefined && source.kind === 'avenlo-memory' && source.form === 'recall') {
-      return { id: 'session', role: 'start' }
-    }
-    return extractTextFromContent(message.content).includes('<recalled_memory>')
+    return source !== undefined && source.kind === 'avenlo-memory' && source.form === 'recall'
       ? { id: 'session', role: 'start' }
       : null
   }
@@ -680,6 +727,7 @@ export const sessionAggregateDefinition: ConversationNodeDefinitionInput<Session
   match: {
     'tool/call': matchSessionEvent,
     'tool/result': matchSessionEvent,
+    'tool/ptc-dispatch': matchSessionEvent,
     'deliverables/presented': matchSessionEvent,
     'user/message': matchSessionEvent,
     'developer/message': matchSessionEvent,

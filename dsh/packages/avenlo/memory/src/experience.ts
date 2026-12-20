@@ -5,6 +5,7 @@ import { refuseDeniedWrite } from './authority.ts'
 import { distillContrastiveStrategy } from './ace-curator.ts'
 import { createInitialBeliefState } from './belief-engine.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
+import { pickDefined, sameMemoryScope, truncateUtf8Bytes } from './internal-helpers.ts'
 import { isOwnerSource } from './sources.ts'
 import type { MemoryDraft, MemoryProposal, MemoryRecord, MemoryScope, MemoryView, ProceduralSkillSpec } from './types.ts'
 
@@ -108,7 +109,7 @@ export function experienceCandidates(
         toolName: dispatchStart.data.name,
         text: `我在该会话调用了工具 ${dispatchStart.data.name}；该工具报告执行成功。这只记录工具执行，不证明业务整体完成或用户掌握。`,
         seqs: [dispatchStart.seq, dispatch.seq, end.seq],
-        ...(input === undefined ? {} : { sharedSeq: input.seq }),
+        ...pickDefined({ sharedSeq: input?.seq }),
       })
     }
     const calls = turnEvents.filter(event => event.type === 'tool/call' && event.data.turn === end.data.turn)
@@ -134,7 +135,7 @@ export function experienceCandidates(
         toolName: call.data.name,
         text: `我在该会话调用了工具 ${call.data.name}；该工具报告执行成功。这只记录工具执行，不证明业务整体完成或用户掌握。`,
         seqs: [call.seq, output.seq, end.seq],
-        ...(input === undefined ? {} : { sharedSeq: input.seq }),
+        ...pickDefined({ sharedSeq: input?.seq }),
       })
     }
     if (failedToolsInTurn.length > 0 && turnCandidates.length > 0) {
@@ -275,9 +276,11 @@ export function distillProceduralSkill(
 
   return {
     goal,
-    ...(applicability === undefined ? {} : { applicability }),
     steps: steps.slice(0, 8),
-    ...(pitfallCues.length === 0 ? {} : { pitfallCues: pitfallCues.slice(0, 6) }),
+    ...pickDefined({
+      applicability,
+      pitfallCues: pitfallCues.length === 0 ? undefined : pitfallCues.slice(0, 6),
+    }),
     outcome,
   }
 }
@@ -295,29 +298,6 @@ export interface PlannedAutonomousRecoveryDraft {
   readonly draftReason: 'tool-derived'
 }
 
-function sameRecoveryScope(a: MemoryScope | undefined, b: MemoryScope): boolean {
-  const left = a ?? { kind: 'global' as const }
-  if (left.kind !== b.kind) return false
-  if (left.kind === 'global') return true
-  if (left.kind === 'workspace' && b.kind === 'workspace') return left.workspaceId === b.workspaceId
-  if (left.kind === 'session' && b.kind === 'session') return left.sessionId === b.sessionId
-  return false
-}
-
-function truncateUtf8Bytes(value: string, maxBytes: number): string {
-  if (maxBytes <= 0) return ''
-  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value
-  let bytes = 0
-  let out = ''
-  for (const cp of value) {
-    const nextBytes = Buffer.byteLength(cp, 'utf8')
-    if (bytes + nextBytes > maxBytes) break
-    out += cp
-    bytes += nextBytes
-  }
-  return out
-}
-
 function isSafeRecoveryText(value: string): boolean {
   try {
     refuseSecrets(value)
@@ -328,14 +308,7 @@ function isSafeRecoveryText(value: string): boolean {
   }
 }
 
-/**
- * 确定性规划一条可审阅的失败恢复 `pitfall` 草稿提案：
- * - 仅接收含 `recoveredFromTools` 且可蒸馏为 `failure_recovery` 技能卡的核验候选；
- * - 校验凭据、拒绝保存指令、UTF-8 长度及同范围草稿/活跃记录去重；
- * - 绝不直接写入活跃记忆，始终以 `T2_CONSOLIDATED` + `draftReason: 'tool-derived'` 暂存。
- * @param params - 工具恢复候选、当前视图以及已有草稿和活跃记录列表。
- * @returns 通过校验与去重后的草稿提案；无需暂存或被拦截时返回 `undefined`。
- */
+/** 确定性规划一条可审阅的失败恢复 `pitfall` 草稿提案（始终以 `T2_CONSOLIDATED` + `tool-derived` 暂存）。 */
 export function buildAutonomousRecoveryProposal(params: {
   readonly candidate: ExperienceCandidate
   readonly view: MemoryView
@@ -372,7 +345,7 @@ export function buildAutonomousRecoveryProposal(params: {
   const contrastive = distillContrastiveStrategy({
     failedTools,
     succeededTool: toolName,
-    ...(candidateDetail === undefined ? {} : { failedReason: candidateDetail }),
+    ...pickDefined({ failedReason: candidateDetail }),
     winningApproach: candidate.text,
     scopeHint,
     verificationPassed: false,
@@ -390,7 +363,7 @@ export function buildAutonomousRecoveryProposal(params: {
   const normText = normalized(text)
   const normGoal = normalized(proceduralSkill.goal)
   const overlaps = (item: Pick<MemoryDraft, 'scope' | 'text' | 'kind' | 'proceduralSkill'>): boolean =>
-    sameRecoveryScope(item.scope, scope)
+    sameMemoryScope(item.scope ?? { kind: 'global' }, scope)
     && (
       normalized(item.text) === normText
       || (item.kind === 'pitfall'

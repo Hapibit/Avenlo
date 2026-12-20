@@ -172,6 +172,7 @@ const maxOverflowRetriesSchema = z.number().step(1).min(0)
 const progressiveMaskRatioSchema = z.union([z.number(), z.const(false)])
 const preCompactRatioSchema = z.union([z.number(), z.const(false)])
 const maxThresholdTokensSchema = z.number().step(1).min(1)
+const maxReservedCompletionTokensSchema = z.number().step(1).min(0)
 const maxProgressiveMaskTokensSchema = z.number().step(1).min(1)
 const maxRetainTokensSchema = z.number().step(1).min(1)
 
@@ -190,6 +191,7 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   progressiveMaskRatio: progressiveMaskRatioSchema,
   preCompactRatio: preCompactRatioSchema,
   maxThresholdTokens: maxThresholdTokensSchema,
+  maxReservedCompletionTokens: maxReservedCompletionTokensSchema,
   maxProgressiveMaskTokens: maxProgressiveMaskTokensSchema,
   maxRetainTokens: maxRetainTokensSchema,
 })
@@ -242,6 +244,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     progressiveMaskRatio: progressiveMaskRatioSchema,
     preCompactRatio: preCompactRatioSchema,
     maxThresholdTokens: maxThresholdTokensSchema,
+    maxReservedCompletionTokens: maxReservedCompletionTokensSchema,
     maxProgressiveMaskTokens: maxProgressiveMaskTokensSchema,
     maxRetainTokens: maxRetainTokensSchema,
     modelPolicies: z.array(modelPolicy),
@@ -543,8 +546,8 @@ export class BasicCompactionEngine extends CompactionEngine {
         && measurement.totalTokens >= spec.progressiveMaskTokens
       ) {
         const minReclaimableChars = Math.min(
-          24576,
-          Math.max(1024, Math.floor(spec.progressiveMaskTokens * 0.12 * 4)),
+          65_536,
+          Math.max(1_024, Math.floor(spec.progressiveMaskTokens * 0.16 * 4)),
         )
         const inPreCompactBand = spec.preCompactTokens > 0
           && (this.preCompactionCache.has(agent.session) || measurement.totalTokens >= spec.preCompactTokens)
@@ -1018,7 +1021,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) return
     const shadowedSeqs = nodes.slice(startIdx, endIdx + 1)
 
-    const key = buildPreCompactionKey(agent.session, range.start, range.end, shadowedSeqs, targetKey)
+    const key = buildPreCompactionKey(agent.session, range.start, range.end, shadowedSeqs, targetKey, 'deep')
     if (this.preCompactionCache.hasMatching(agent.session, key)) return
 
     let spanTokens = 0
@@ -1026,7 +1029,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       const node = measurement.nodes[idx]
       if (node !== undefined) {
         if (idx === 0) {
-          // oxlint-disable-next-line typescript/no-deprecated
+          // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
           const headEvent = agent.session.eventAt(node.seq)
           if (headEvent?.type === 'system/message') continue
         }
@@ -1066,6 +1069,7 @@ export class BasicCompactionEngine extends CompactionEngine {
           selection.end,
           selection.shadowedSeqs,
           resolveTargetKey(owner),
+          foldMode ?? 'deep',
         )
         return this.preCompactionCache.consume(session, key, abort)
       },

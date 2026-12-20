@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { createAliyunPeer, liveAudioSocketUrl } from '../src/client/aliyun.js'
+import { Pcm16CaptureResampler } from '../src/client/audio-utils.js'
 import { MicrophoneAccessError } from '../src/client/microphone-error.js'
 
 const micMock = vi.hoisted(() => ({
@@ -255,6 +256,44 @@ test('marks unavailable outputLatency and missing analyser honestly when runtime
 })
 
 test('resamples a 40 ms 8 kHz microphone chunk to one 640-sample frame across callback boundaries', async () => {
+  const pureFrames: ArrayBuffer[] = []
+  const pureResampler = new Pcm16CaptureResampler(8000, (frame) => { pureFrames.push(frame) }, { denoise: false })
+  pureResampler.push(new Float32Array(127).fill(0.5))
+  expect(pureFrames).toHaveLength(0)
+  pureResampler.push(new Float32Array(193).fill(0.5))
+  expect(pureFrames).toHaveLength(1)
+  expect(pureFrames[0]?.byteLength).toBe(1280)
+  expect(new Int16Array(pureFrames[0] ?? new ArrayBuffer(0)).every(sample => sample === 16384)).toBe(true)
+
+  // Default denoiser attenuates DC / 60 Hz mains hum while passing 440 Hz / 1000 Hz speech-band sine waves.
+  const dcFrames: ArrayBuffer[] = []
+  const denoisedResampler = new Pcm16CaptureResampler(16000, (frame) => { dcFrames.push(frame) })
+  for (let i = 0; i < 6; i += 1) {
+    const hum = new Float32Array(640)
+    for (let s = 0; s < hum.length; s += 1) {
+      hum[s] = 0.5 + 0.15 * Math.sin((2 * Math.PI * 60 * (i * 640 + s)) / 16000)
+    }
+    denoisedResampler.push(hum)
+  }
+  const lastDcFrame = new Int16Array(dcFrames.at(-1) ?? new ArrayBuffer(0))
+  const dcPeak = lastDcFrame.reduce((max, sample) => Math.max(max, Math.abs(sample)), 0)
+  expect(dcPeak).toBeLessThan(1200)
+
+  const toneFrames: ArrayBuffer[] = []
+  const toneResampler = new Pcm16CaptureResampler(16000, (frame) => { toneFrames.push(frame) })
+  for (let i = 0; i < 12; i += 1) {
+    const speechSine = new Float32Array(640)
+    for (let s = 0; s < speechSine.length; s += 1) {
+      const idx = i * 640 + s
+      speechSine[s] = 0.25 * Math.sin((2 * Math.PI * 440 * idx) / 16000)
+        + 0.2 * Math.sin((2 * Math.PI * 1000 * idx) / 16000)
+    }
+    toneResampler.push(speechSine)
+  }
+  const lastToneFrame = new Int16Array(toneFrames.at(-1) ?? new ArrayBuffer(0))
+  const toneRms = Math.sqrt(lastToneFrame.reduce((sum, sample) => sum + sample * sample, 0) / Math.max(1, lastToneFrame.length))
+  expect(toneRms).toBeGreaterThan(2500)
+
   FakeAudioContext.inputRate = 8000
   const { peer, socket, audio } = await setup()
   try {
@@ -267,7 +306,9 @@ test('resamples a 40 ms 8 kHz microphone chunk to one 640-sample frame across ca
     expect(socket.send).toHaveBeenCalledOnce()
     const [pcm] = socket.send.mock.lastCall ?? []
     expect(pcm instanceof ArrayBuffer ? pcm.byteLength : 0).toBe(1280)
-    expect(new Int16Array(pcm instanceof ArrayBuffer ? pcm : new ArrayBuffer(0)).every(sample => sample === 16384)).toBe(true)
+    const livePeak = new Int16Array(pcm instanceof ArrayBuffer ? pcm : new ArrayBuffer(0))
+      .reduce((max, sample) => Math.max(max, Math.abs(sample)), 0)
+    expect(livePeak).toBeLessThan(1200)
   } finally {
     peer.close()
   }

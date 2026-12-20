@@ -46,6 +46,12 @@ export const WORKER_HANDOFF_PREFACE =
   + 'then keep full Markdown details, tables, code, and PDF presentationMeta citations outside </spoken>. '
   + '口播知识库结论时只报“核心结论+简短文档基名+物理页码或工作表名”，禁念 `.avenlo/knowledge/` 前缀、扩展名、`sha256`、`revisionId` 与行列号。'
 
+/** Skydive 桌面控屏模式的精简语音交接说明（不含 `<spoken>` 或知识库引用格式）。 */
+export const SKYDIVE_WORKER_HANDOFF_PREFACE =
+  'Live Skydive desktop handoff. Treat <input> as the user\'s current spoken command and use <transcript_delta> only as '
+  + 'recent context to resolve references. Preserve the user\'s intent and authorization strictly. '
+  + 'Reply in concise plain spoken sentences without XML tags or Markdown.'
+
 /**
  * 过滤纯寒暄或试麦短句，保留实质委托原文。
  * @param source - 实时识别或工具委托文本输入。
@@ -64,7 +70,7 @@ export function briefLiveDelegation(source: {
 const GREETING_TOKEN =
   '(?:hi|hey|hello|yo|thanks|thank\\s+you|bye|goodbye|'
   + '哈喽|你好|您好|嗨|喂{1,3}|在吗|在不在|'
-  + '听得到吗|听得见吗|能听到吗|能听见吗|能听清吗|'
+  + '听得到吗|听得见吗|能听到吗|能听见吗|能听清吗|可以听到吗|可以听见吗|可以听清吗|听见了吗|听到了吗|'
   + '早上好|早安|中午好|下午好|晚上好|晚安|拜拜|再见|'
   + '嗯{1,3}|哦{1,3}|谢谢|多谢|感谢|哈{2,6})'
 
@@ -98,10 +104,14 @@ export function renderRealtimeDelegation(delegation: RealtimeDelegation): string
  * @param delegation - 委托原文与最近对话上下文。
  * @returns 完整交接消息正文；输入为空时返回 `undefined`。
  */
-export function renderWorkerHandoff(delegation: RealtimeDelegation): string | undefined {
+export function renderWorkerHandoff(
+  delegation: RealtimeDelegation,
+  options: { readonly skydive?: boolean } = {},
+): string | undefined {
   const envelope = renderRealtimeDelegation(delegation)
   if (envelope === undefined) return undefined
-  return `${WORKER_HANDOFF_PREFACE}\n\n${envelope}`
+  const preface = options.skydive === true ? SKYDIVE_WORKER_HANDOFF_PREFACE : WORKER_HANDOFF_PREFACE
+  return `${preface}\n\n${envelope}`
 }
 
 /**

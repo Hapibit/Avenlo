@@ -1,11 +1,70 @@
 /** Update or remove the observed version of an imported workspace file. */
-import { useEffect, useRef, useState, type JSX } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
+import type { KnowledgeFileDetail, KnowledgeFilePage } from '@deepseek-ai/dsh-avenlo-knowledge/types'
+import { Button, StateDot, Tag, fileSizeText, type StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from './KnowledgeSettingsPage.module.css'
-import type { KnowledgeUiKey } from './locales.ts'
+import { KNOWLEDGE_REVISION_ID } from './knowledge-citation.ts'
+import { formatKnowledgeError, type KnowledgeUiKey } from './locales.ts'
 import type { KnowledgeSettingsProps } from './KnowledgeSettingsPage.tsx'
 import type { KnowledgeLibraryActions, KnowledgeSettingsInjected } from './remote.ts'
 import type { UploadWorkspaceFile } from './workspace-upload.ts'
+
+const FILE_LIST_PAGE_SIZE = 25
+const CONFLICT_SCAN_PAGE_SIZE = 100
+const CONFLICT_SCAN_MAX_PAGES = 20
+
+const FILE_STATUS_LABEL: Record<KnowledgeFileDetail['status'], KnowledgeUiKey> = {
+  indexed: 'fileIndexed',
+  error: 'fileError',
+  unsupported: 'fileUnsupported',
+  oversize: 'fileOversize',
+  ocr_required: 'fileOcrRequired',
+  pending: 'filePending',
+  processing: 'fileProcessing',
+  cancelled: 'fileCancelled',
+}
+
+const FILE_STATUS_DOT: Record<KnowledgeFileDetail['status'], StateDotState> = {
+  indexed: 'done',
+  error: 'error',
+  unsupported: 'error',
+  oversize: 'error',
+  ocr_required: 'warning',
+  pending: 'ongoing',
+  processing: 'ongoing',
+  cancelled: 'warning',
+}
+
+function resolveExistingRevision(
+  items: readonly KnowledgeFileDetail[],
+  fileName: string,
+): { readonly sha256: string; readonly revisionId: string } | undefined {
+  const matched = items.find(item => (item.path.split('/').at(-1) ?? item.path) === fileName || item.path === fileName)
+  if (matched?.sha256 === undefined || !/^[a-f0-9]{64}$/u.test(matched.sha256)) return undefined
+  if (matched.revisionId === undefined || !KNOWLEDGE_REVISION_ID.test(matched.revisionId)) return undefined
+  return { sha256: matched.sha256, revisionId: matched.revisionId }
+}
+
+/** Locate the existing file SHA-256 and revision across paginated file listings before uploading replacements. */
+export async function findExistingRevisionAcrossPages(
+  loadedItems: readonly KnowledgeFileDetail[],
+  loadFiles: (offset: number, limit: number, signal: AbortSignal) => Promise<KnowledgeFilePage>,
+  fileName: string,
+  signal: AbortSignal,
+): Promise<{ readonly sha256: string; readonly revisionId: string } | undefined> {
+  const fromCurrentPage = resolveExistingRevision(loadedItems, fileName)
+  if (fromCurrentPage !== undefined) return fromCurrentPage
+  let offset = 0
+  for (let pageIndex = 0; pageIndex < CONFLICT_SCAN_MAX_PAGES; pageIndex += 1) {
+    signal.throwIfAborted()
+    const page = await loadFiles(offset, CONFLICT_SCAN_PAGE_SIZE, signal)
+    const found = resolveExistingRevision(page.items, fileName)
+    if (found !== undefined) return found
+    offset += page.items.length
+    if (page.items.length === 0 || offset >= page.total) break
+  }
+  return undefined
+}
 
 type Revision = { readonly sha256: string; readonly revisionId: string }
 type FileOperation = ({ readonly kind: 'update'; readonly file: File } | { readonly kind: 'remove' }) & Revision
@@ -162,4 +221,180 @@ export function KnowledgeFileActions({
         }}>{t(feedback.retry.kind === 'update' ? 'fileUpdateRetry' : 'fileRemoveRetry')}</Button>}
     </div>}
   </div>
+}
+
+/** Paginated file list disclosure extracted from {@link KnowledgeSettingsPage} to keep section files focused. */
+export function FileDetails({
+  workspaceId, libraryId, loadFiles, revision, embeddingAuthorized, onItemsLoaded, actions, t,
+}: {
+  readonly workspaceId: Parameters<UploadWorkspaceFile>[0]
+  readonly libraryId?: string
+  readonly loadFiles: (offset: number, limit: number, signal: AbortSignal) => Promise<KnowledgeFilePage>
+  readonly revision: string
+  readonly embeddingAuthorized: boolean
+  readonly onItemsLoaded?: (items: readonly KnowledgeFileDetail[]) => void
+  readonly actions: {
+    readonly uploadWorkspaceFile: UploadWorkspaceFile
+    readonly removeWorkspaceOriginal?: KnowledgeSettingsInjected['removeWorkspaceOriginal']
+    readonly removeLibraryOriginal?: KnowledgeLibraryActions['removeLibraryOriginal']
+    readonly onSettled: () => void
+  } | undefined
+  readonly t: KnowledgeSettingsProps['t']
+}): JSX.Element | null {
+  const [offset, setOffset] = useState(0)
+  const [loaded, setLoaded] = useState<KnowledgeFilePage | null>(null)
+  const [failed, setFailed] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [refresh, setRefresh] = useState(0)
+  const onItemsLoadedRef = useRef(onItemsLoaded)
+  onItemsLoadedRef.current = onItemsLoaded
+  const page = loaded?.offset === offset ? loaded : null
+
+  useEffect(() => {
+    const request = new AbortController()
+    setLoading(true)
+    void (async () => {
+      try {
+        const result = await loadFiles(offset, FILE_LIST_PAGE_SIZE, request.signal)
+        if (!request.signal.aborted) {
+          setFailed(null)
+          if (result.items.length === 0 && offset > 0 && result.total > 0) {
+            const prevOffset = Math.max(0, Math.floor((result.total - 1) / FILE_LIST_PAGE_SIZE) * FILE_LIST_PAGE_SIZE)
+            if (prevOffset !== offset) {
+              setLoaded(null)
+              setOffset(prevOffset)
+              return
+            }
+          }
+          setLoaded(result)
+          onItemsLoadedRef.current?.(result.items)
+        }
+      } catch (error) {
+        if (!request.signal.aborted) setFailed(formatKnowledgeError(error, t))
+      } finally {
+        if (!request.signal.aborted) setLoading(false)
+      }
+    })()
+    return () => { request.abort() }
+  }, [loadFiles, offset, refresh, revision, t])
+
+  const moveTo = (nextOffset: number): void => {
+    setFailed(null)
+    setLoaded(null)
+    setOffset(nextOffset)
+  }
+  const missingVectorCount = !embeddingAuthorized || page === null
+    ? 0
+    : page.items.filter(item => item.status === 'indexed' && item.embeddingModelKey === undefined).length
+
+  if (page?.total === 0 && !page.undocumentedOversizedCount && failed === null && !loading) return null
+
+  return (
+    <details className={css.disclosure} aria-label={t('fileDetails')}>
+      <summary>
+        {t('fileDetails')}
+        {page !== null && page.total > 0 && <span className={css.fileCount}>{page.total}</span>}
+        {failed !== null && <StateDot state="error" size={8} />}
+        {missingVectorCount > 0 && <StateDot state="warning" size={8} />}
+      </summary>
+      {failed !== null ? (
+        <div className={css.feedback}>
+          <p role="alert" className={css.error}>{failed}</p>
+          <div className={css.actions}>
+            <Button variant="outline" size="sm" onClick={() => {
+              setFailed(null)
+              setRefresh(value => value + 1)
+            }}>{t('retryStatus')}</Button>
+            {page !== null && (
+              <Button variant="ghost" size="sm" onClick={() => { setFailed(null) }}>{t('dismissError')}</Button>
+            )}
+          </div>
+        </div>
+      ) : page === null && (
+        loading ? (
+          <p role="status" className={css.hint}>{t('loadingFiles')}</p>
+        ) : (
+          <div className={css.actions}>
+            <Button variant="outline" size="sm" onClick={() => { setRefresh(value => value + 1) }}>{t('retryStatus')}</Button>
+          </div>
+        )
+      )}
+      {page !== null && (
+        <>
+          {page.undocumentedOversizedCount > 0 && (
+            <p className={css.hint}>{t('legacyOversizeNotice', { count: page.undocumentedOversizedCount })}</p>
+          )}
+          {missingVectorCount > 0 && (
+            <p role="status" className={css.warningCallout}>{t('embeddingBackfillHint', { count: missingVectorCount })}</p>
+          )}
+          {page.total === 0 ? <p className={css.emptyWell}>{t('noFileDetails')}</p> : (
+            <>
+              <ul className={css.fileList}>
+                {page.items.map(file => <FileDetail key={`${file.libraryId ?? ''}:${file.ragflowDocumentId ?? file.path}`} file={file} t={t}>
+                  {actions !== undefined && file.sha256 !== undefined && /^[a-f0-9]{64}$/u.test(file.sha256)
+                    && file.revisionId !== undefined && KNOWLEDGE_REVISION_ID.test(file.revisionId) &&
+                    <KnowledgeFileActions workspaceId={workspaceId}
+                      {...(libraryId === undefined ? {} : { libraryId })}
+                      path={file.path} sha256={file.sha256}
+                      revisionId={file.revisionId} t={t} {...actions} />}
+                </FileDetail>)}
+              </ul>
+              {page.total > FILE_LIST_PAGE_SIZE && (
+                <div className={css.pagination}>
+                  <Button variant="outline" size="sm" disabled={offset === 0} onClick={() => { moveTo(offset - FILE_LIST_PAGE_SIZE) }}>
+                    {t('previousPage')}
+                  </Button>
+                  <span role="status" className={css.hint}>{t('fileRange', {
+                    start: offset + 1, end: Math.min(offset + FILE_LIST_PAGE_SIZE, page.total), total: page.total,
+                  })}</span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={offset + FILE_LIST_PAGE_SIZE >= page.total}
+                    onClick={() => { moveTo(offset + FILE_LIST_PAGE_SIZE) }}
+                  >
+                    {t('nextPage')}
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </details>
+  )
+}
+
+function FileDetail({ file, t, children }: {
+  readonly file: KnowledgeFileDetail
+  readonly t: KnowledgeSettingsProps['t']
+  readonly children?: ReactNode
+}): JSX.Element {
+  return (
+    <li>
+      <code>{file.path}</code>
+      <div className={css.fileStatusRow}>
+        <StateDot state={FILE_STATUS_DOT[file.status]} size={8} />
+        <p className={css.hint}>{[t(FILE_STATUS_LABEL[file.status]), fileSizeText(file.size),
+          ...(file.status === 'indexed' ? [t('fileChunks', { count: file.chunkCount })] : [])].join(' · ')}</p>
+      </div>
+      {(file.status === 'indexed' || file.libraryName !== undefined) && (
+        <div className={css.actions}>
+          {file.libraryName !== undefined && (
+            <Tag tone="neutral" className={css.statusTag}>{t('libraryBadge', { name: file.libraryName })}</Tag>
+          )}
+          {file.status === 'indexed' && (
+            <Tag tone={file.embeddingModelKey !== undefined ? 'success' : 'neutral'} className={css.statusTag}>
+              {t(file.embeddingModelKey !== undefined ? 'fileVectorized' : 'fileLexicalOnly')}
+            </Tag>
+          )}
+        </div>
+      )}
+      {file.diagnostic !== undefined && <p className={css.hint}>{file.diagnostic}</p>}
+      {file.blankPages !== undefined && file.blankPages.length > 0
+        ? <p className={css.hint}>{t('blankPages', { pages: file.blankPages.join(', ') })}</p>
+        : file.status === 'ocr_required' && <p className={css.hint}>{t('blankPagesUnrecorded')}</p>}
+      {children}
+    </li>
+  )
 }

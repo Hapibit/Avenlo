@@ -5,10 +5,11 @@
  * stronger accent; deletion is dispatched to the host, which owns state and
  * undo.
  */
-import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type * as React from 'react'
 import {
-  BaseEdge, EdgeLabelRenderer, Position, useStore, type Edge, type EdgeProps, type InternalNode,
+  BaseEdge, EdgeLabelRenderer, Position, useStore, useStoreApi,
+  type Edge, type EdgeProps, type InternalNode,
 } from '@xyflow/react'
 import {
   buildGraphEdgeRoutingHints,
@@ -24,7 +25,9 @@ import {
   type GraphNodeHintBox,
   type GraphNodeSpatialIndex,
 } from './edge-path.ts'
-import { GraphCanvasActions, GraphFlowHighlightContext } from './canvas-actions.ts'
+import { GraphCanvasActions } from './canvas-actions.ts'
+import { EdgeDraggingContext, useEdgeFlowHighlightState } from './flow-highlight-store.ts'
+import { COLLAPSED_FRAME_HEIGHT } from './frames.ts'
 import type { GraphEdge } from './graph.ts'
 import { zh } from './locales.ts'
 import { useZoomTier } from './useZoomTier.ts'
@@ -39,17 +42,58 @@ interface CachedNodeGeometry {
   readonly width: number
   readonly height: number
   readonly isFrame: boolean
+  readonly hidden: boolean
 }
 
 interface CachedEdgeRouting {
-  nodeLookup: ReadonlyMap<string, InternalNode>
+  geometryVersion: number
   readonly nodeGeometry: Map<string, CachedNodeGeometry>
   readonly routingMode: EdgeRoutingMode
   readonly nodeIndex: GraphNodeSpatialIndex
   readonly hints: ReadonlyMap<string, GraphEdgeRoutingHint>
 }
 
+interface StoreGeometryEntry {
+  version: number
+  nodeGeometry: Map<string, CachedNodeGeometry>
+}
+
 const edgeHintsCache = new WeakMap<readonly Edge[], CachedEdgeRouting>()
+const storeGeometryCache = new WeakMap<ReadonlyMap<string, InternalNode>, StoreGeometryEntry>()
+const stateVersionMemo = new WeakMap<object, number>()
+
+function isCollapsedFrameInternal(node: InternalNode): boolean {
+  if (node.type !== 'frame') return false
+  const data: unknown = node.data
+  return typeof data === 'object' && data !== null && Reflect.get(data, 'collapsed') === true
+}
+
+function resolveNodeDimensions(
+  node: InternalNode,
+  fallbackWidth: number,
+  fallbackHeight: number,
+): { readonly width: number; readonly height: number } {
+  const width = node.measured.width ?? node.width ?? fallbackWidth
+  const height = isCollapsedFrameInternal(node)
+    ? COLLAPSED_FRAME_HEIGHT
+    : (node.measured.height ?? node.height ?? fallbackHeight)
+  return { width, height }
+}
+
+function snapshotNodeGeometry(nodeLookup: ReadonlyMap<string, InternalNode>): Map<string, CachedNodeGeometry> {
+  const map = new Map<string, CachedNodeGeometry>()
+  for (const node of nodeLookup.values()) {
+    const pos = node.internals.positionAbsolute
+    const isFrame = node.type === 'frame'
+    const { width, height } = resolveNodeDimensions(
+      node,
+      isFrame ? DEFAULT_NODE_WIDTH : 220,
+      isFrame ? DEFAULT_NODE_HEIGHT : 96,
+    )
+    map.set(node.id, { x: pos.x, y: pos.y, width, height, isFrame, hidden: node.hidden === true })
+  }
+  return map
+}
 
 function matchesNodeGeometry(
   nodeLookup: ReadonlyMap<string, InternalNode>,
@@ -61,14 +105,19 @@ function matchesNodeGeometry(
     if (prev === undefined) return false
     const pos = node.internals.positionAbsolute
     const isFrame = node.type === 'frame'
-    const w = node.measured.width ?? node.width ?? (isFrame ? DEFAULT_NODE_WIDTH : 220)
-    const h = node.measured.height ?? node.height ?? (isFrame ? DEFAULT_NODE_HEIGHT : 96)
+    const hidden = node.hidden === true
+    const { width: w, height: h } = resolveNodeDimensions(
+      node,
+      isFrame ? DEFAULT_NODE_WIDTH : 220,
+      isFrame ? DEFAULT_NODE_HEIGHT : 96,
+    )
     if (
       Math.round(pos.x) !== Math.round(prev.x)
       || Math.round(pos.y) !== Math.round(prev.y)
       || Math.round(w) !== Math.round(prev.width)
       || Math.round(h) !== Math.round(prev.height)
       || isFrame !== prev.isFrame
+      || hidden !== prev.hidden
     ) {
       return false
     }
@@ -76,16 +125,42 @@ function matchesNodeGeometry(
   return true
 }
 
+function getStoreNodeGeometryVersion(state: {
+  readonly nodeLookup: ReadonlyMap<string, InternalNode>
+}): number {
+  const memoized = stateVersionMemo.get(state)
+  if (memoized !== undefined) return memoized
+
+  const existing = storeGeometryCache.get(state.nodeLookup)
+  if (existing !== undefined) {
+    if (!matchesNodeGeometry(state.nodeLookup, existing.nodeGeometry)) {
+      existing.version += 1
+      existing.nodeGeometry = snapshotNodeGeometry(state.nodeLookup)
+    }
+    stateVersionMemo.set(state, existing.version)
+    return existing.version
+  }
+
+  const initial: StoreGeometryEntry = {
+    version: 1,
+    nodeGeometry: snapshotNodeGeometry(state.nodeLookup),
+  }
+  storeGeometryCache.set(state.nodeLookup, initial)
+  stateVersionMemo.set(state, initial.version)
+  return initial.version
+}
+
 function getCachedEdgeRouting(
   edges: readonly Edge[],
+  geometryVersion: number,
   nodeLookup: ReadonlyMap<string, InternalNode>,
   routingMode: EdgeRoutingMode,
 ): CachedEdgeRouting {
   const cached = edgeHintsCache.get(edges)
   if (cached !== undefined && cached.routingMode === routingMode) {
-    if (cached.nodeLookup === nodeLookup) return cached
+    if (cached.geometryVersion === geometryVersion) return cached
     if (matchesNodeGeometry(nodeLookup, cached.nodeGeometry)) {
-      cached.nodeLookup = nodeLookup
+      cached.geometryVersion = geometryVersion
       return cached
     }
   }
@@ -94,8 +169,11 @@ function getCachedEdgeRouting(
   for (const node of nodeLookup.values()) {
     const pos = node.internals.positionAbsolute
     const isFrame = node.type === 'frame'
-    const width = node.measured.width ?? node.width ?? (isFrame ? DEFAULT_NODE_WIDTH : 220)
-    const height = node.measured.height ?? node.height ?? (isFrame ? DEFAULT_NODE_HEIGHT : 96)
+    const { width, height } = resolveNodeDimensions(
+      node,
+      isFrame ? DEFAULT_NODE_WIDTH : 220,
+      isFrame ? DEFAULT_NODE_HEIGHT : 96,
+    )
     const box: GraphNodeHintBox = {
       id: node.id,
       x: pos.x,
@@ -105,7 +183,7 @@ function getCachedEdgeRouting(
       isFrame,
     }
     nodes.set(node.id, box)
-    nodeGeometry.set(node.id, { x: pos.x, y: pos.y, width, height, isFrame })
+    nodeGeometry.set(node.id, { x: pos.x, y: pos.y, width, height, isFrame, hidden: node.hidden === true })
   }
   const nodeIndex = createGraphNodeSpatialIndex(nodes)
   const hintEdges = edges.map(edge => ({
@@ -122,7 +200,7 @@ function getCachedEdgeRouting(
     hidden: edge.hidden === true,
   }))
   const hints = buildGraphEdgeRoutingHints({ edges: hintEdges, nodes, routingMode }, nodeIndex)
-  const entry: CachedEdgeRouting = { nodeLookup, nodeGeometry, routingMode, nodeIndex, hints }
+  const entry: CachedEdgeRouting = { geometryVersion, nodeGeometry, routingMode, nodeIndex, hints }
   edgeHintsCache.set(edges, entry)
   return entry
 }
@@ -150,8 +228,11 @@ export const GraphEdgeView = memo(function GraphEdgeView({
   sourceHandleId, targetHandleId, label, selected, data,
 }: EdgeProps<GraphEdge>): React.JSX.Element {
   const actions = useContext(GraphCanvasActions)
-  const flowHighlight = useContext(GraphFlowHighlightContext)
+  const flowHighlightState = useEdgeFlowHighlightState(id)
+  const isDragging = useContext(EdgeDraggingContext)
+  const storeApi = useStoreApi()
   const routingMode = useContext(EdgeRoutingContext)
+  const lastRoutingRef = useRef<CachedEdgeRouting | undefined>(undefined)
   const [editingLabel, setEditingLabel] = useState(false)
   const [draftLabel, setDraftLabel] = useState('')
   const labelInputRef = useRef<HTMLInputElement | null>(null)
@@ -182,11 +263,39 @@ export const GraphEdgeView = memo(function GraphEdgeView({
       actions?.renameEdge(id, next)
     }
   }
-  const nodeLookup = useStore(state => state.nodeLookup)
   const edges = useStore(state => state.edges)
+  const layoutVersion = useStore(
+    useCallback((state) => {
+      if (isDragging) {
+        const src = state.nodeLookup.get(source)
+        const tgt = state.nodeLookup.get(target)
+        const sx = src === undefined ? 0 : Math.round(src.internals.positionAbsolute.x)
+        const sy = src === undefined ? 0 : Math.round(src.internals.positionAbsolute.y)
+        const tx = tgt === undefined ? 0 : Math.round(tgt.internals.positionAbsolute.x)
+        const ty = tgt === undefined ? 0 : Math.round(tgt.internals.positionAbsolute.y)
+        return `drag:${sx},${sy},${tx},${ty}`
+      }
+      return getStoreNodeGeometryVersion(state)
+    }, [isDragging, source, target]),
+  )
   const [path, labelX, labelY] = useMemo(() => {
-    const routing = getCachedEdgeRouting(edges, nodeLookup, routingMode)
-    const hint = routing.hints.get(id)
+    const storeState = storeApi.getState()
+    const nodeLookup = storeState.nodeLookup
+    let routing: CachedEdgeRouting | undefined
+    if (isDragging) {
+      const cached = edgeHintsCache.get(edges)
+      if (cached !== undefined && cached.routingMode === routingMode) {
+        routing = cached
+        lastRoutingRef.current = cached
+      } else if (lastRoutingRef.current?.routingMode === routingMode) {
+        routing = lastRoutingRef.current
+      }
+    } else {
+      const geometryVersion = typeof layoutVersion === 'number' ? layoutVersion : getStoreNodeGeometryVersion(storeState)
+      routing = getCachedEdgeRouting(edges, geometryVersion, nodeLookup, routingMode)
+      lastRoutingRef.current = routing
+    }
+    const hint = routing?.hints.get(id)
     const parallelOffset = hint?.parallelOffset ?? 0
     const sourceNode = nodeLookup.get(source)
     const targetNode = nodeLookup.get(target)
@@ -194,19 +303,21 @@ export const GraphEdgeView = memo(function GraphEdgeView({
     const targetWidth = targetNode?.measured.width
     const endpointBoxes: EdgeRouteBox[] = []
     if (sourceNode !== undefined) {
+      const srcSize = resolveNodeDimensions(sourceNode, DEFAULT_NODE_WIDTH, DEFAULT_NODE_HEIGHT)
       endpointBoxes.push({
         x: sourceNode.internals.positionAbsolute.x,
         y: sourceNode.internals.positionAbsolute.y,
-        width: sourceNode.measured.width ?? DEFAULT_NODE_WIDTH,
-        height: sourceNode.measured.height ?? DEFAULT_NODE_HEIGHT,
+        width: srcSize.width,
+        height: srcSize.height,
       })
     }
     if (targetNode !== undefined && targetNode !== sourceNode) {
+      const tgtSize = resolveNodeDimensions(targetNode, DEFAULT_NODE_WIDTH, DEFAULT_NODE_HEIGHT)
       endpointBoxes.push({
         x: targetNode.internals.positionAbsolute.x,
         y: targetNode.internals.positionAbsolute.y,
-        width: targetNode.measured.width ?? DEFAULT_NODE_WIDTH,
-        height: targetNode.measured.height ?? DEFAULT_NODE_HEIGHT,
+        width: tgtSize.width,
+        height: tgtSize.height,
       })
     }
     let effSourceX = sourceX
@@ -221,10 +332,8 @@ export const GraphEdgeView = memo(function GraphEdgeView({
       && sourceNode !== undefined
       && targetNode !== undefined
     ) {
-      const srcW = sourceNode.measured.width ?? sourceNode.width ?? 240
-      const srcH = sourceNode.measured.height ?? sourceNode.height ?? 120
-      const tgtW = targetNode.measured.width ?? targetNode.width ?? 240
-      const tgtH = targetNode.measured.height ?? targetNode.height ?? 120
+      const { width: srcW, height: srcH } = resolveNodeDimensions(sourceNode, 240, 120)
+      const { width: tgtW, height: tgtH } = resolveNodeDimensions(targetNode, 240, 120)
       const srcPos = sourceNode.internals.positionAbsolute
       const tgtPos = targetNode.internals.positionAbsolute
       const srcCx = srcPos.x + srcW / 2
@@ -262,16 +371,18 @@ export const GraphEdgeView = memo(function GraphEdgeView({
     ) {
       return hint.routedPath
     }
-    const obstacles = routing.nodeIndex.queryObstacles(
-      effSourceX,
-      effSourceY,
-      effTargetX,
-      effTargetY,
-      source,
-      target,
-      routingMode,
-      parallelOffset,
-    )
+    const obstacles = routing !== undefined
+      ? routing.nodeIndex.queryObstacles(
+        effSourceX,
+        effSourceY,
+        effTargetX,
+        effTargetY,
+        source,
+        target,
+        routingMode,
+        parallelOffset,
+      )
+      : []
     const params = {
       sourceX: effSourceX,
       sourceY: effSourceY,
@@ -290,9 +401,9 @@ export const GraphEdgeView = memo(function GraphEdgeView({
     }
     return routingMode === 'smooth' ? routeEdge(params) : computeOrthogonalEdgePath(params)
   }, [
-    edges, id, nodeLookup, source, target, sourceHandleId, targetHandleId,
+    edges, id, isDragging, layoutVersion, source, sourceHandleId, target, targetHandleId,
     sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition,
-    routingMode,
+    routingMode, storeApi,
   ])
   const hasLabel = label !== undefined && label !== null && label !== ''
   const showLabelPill = hasLabel && zoomTier === 'work'
@@ -362,9 +473,11 @@ export const GraphEdgeView = memo(function GraphEdgeView({
   // Diamonds attach to the source (whole) end; every other kind to the target.
   const sourceMarker = kind === 'aggregation' || kind === 'composition' ? `url(#${markerId})` : undefined
   const targetMarker = sourceMarker === undefined ? `url(#${markerId})` : undefined
-  const flowClass = flowHighlight.active
-    ? (flowHighlight.connectedEdges.has(id) ? ` ${css.edgeFlow}` : ` ${css.edgeFlowDim}`)
-    : ''
+  const flowClass = flowHighlightState === 'lit'
+    ? ` ${css.edgeFlow}`
+    : flowHighlightState === 'dim'
+      ? ` ${css.edgeFlowDim}`
+      : ''
   const edgeClassName = `${selected ? css.edgeSelected : css.edge}${kind === 'dependency' ? ` ${css.edgeDashed}` : ''}${flowClass}`
   return (
     <>

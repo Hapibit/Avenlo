@@ -113,4 +113,56 @@ describe('pet-affect transient emotion state machine', () => {
     const happyDuringSlap = freshAffect.onChatAffect('happy', 0.9)
     expect(happyDuringSlap.state.phase).toBe('tail-slap')
   })
+
+  it('recovers from tail-slap, low-basePatience sulking, and polled groggy without deadlocking', () => {
+    // 1. tail-slap transitions to sulking after max stay even if external timer never calls enterSulkingAfterTailSlap
+    let slapNow = 10_000
+    const slapAffect = createPetAffect({ now: () => slapNow })
+    expect(slapAffect.onChatAffect('angry', 0.95).state.phase).toBe('tail-slap')
+    slapNow += 14_999
+    expect(slapAffect.snapshot().phase).toBe('tail-slap')
+    slapNow += 1
+    expect(slapAffect.snapshot().phase).toBe('sulking')
+
+    // 2. sulking exits when basePatience is 0.63 (anger: 0.6) instead of stalling below 0.66
+    let sulkNow = 10_000
+    const sulkAffect = createPetAffect({ now: () => sulkNow })
+    sulkAffect.syncCompanion({ anger: 0.6 })
+    sulkAffect.onChatAffect('angry', 0.95)
+    expect(sulkAffect.enterSulkingAfterTailSlap().phase).toBe('sulking')
+    for (let i = 0; i < 60 && sulkAffect.snapshot().phase === 'sulking'; i += 1) {
+      sulkNow += 15_000
+    }
+    expect(sulkAffect.snapshot().phase).toBe('normal')
+
+    // 3. groggy exits after 12s even under 1s periodic polling
+    let groggyNow = 10_000
+    const groggyAffect = createPetAffect({ now: () => groggyNow })
+    expect(groggyAffect.onSoftSleepWakePoke().state.phase).toBe('groggy')
+    for (let s = 1; s <= 11; s += 1) {
+      groggyNow += 1_000
+      expect(groggyAffect.snapshot().phase).toBe('groggy')
+    }
+    groggyNow += 1_000
+    expect(groggyAffect.snapshot().phase).toBe('normal')
+
+    // 4. warn/protest with low basePatience (< 0.68) exits cleanly instead of deadlocking forever
+    let lowWarnNow = 10_000
+    const lowWarnAffect = createPetAffect({ now: () => lowWarnNow })
+    lowWarnAffect.syncCompanion({ anger: 1, vitals: { hunger: 1, thirst: 1, sleepiness: 0.2 } })
+    for (let i = 0; i < 4; i += 1) lowWarnAffect.onPoke()
+    expect(lowWarnAffect.snapshot().phase).toBe('warn')
+    lowWarnNow += 95_000
+    expect(lowWarnAffect.snapshot().phase).toBe('normal')
+
+    // 5. sulking with extreme low basePatience does NOT insta-exit in 1ms, and still recovers by MAX_SULKING_MS
+    let zeroSulkNow = 10_000
+    const zeroSulkAffect = createPetAffect({ now: () => zeroSulkNow })
+    zeroSulkAffect.syncCompanion({ anger: 1, vitals: { hunger: 1, thirst: 1, sleepiness: 1 } })
+    expect(zeroSulkAffect.enterSulkingAfterTailSlap().phase).toBe('sulking')
+    zeroSulkNow += 1
+    expect(zeroSulkAffect.snapshot().phase).toBe('sulking')
+    zeroSulkNow += 15 * 60_000
+    expect(zeroSulkAffect.snapshot().phase).toBe('normal')
+  })
 })

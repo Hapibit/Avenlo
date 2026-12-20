@@ -71,3 +71,29 @@ export type DesktopPetHudMessage =
     readonly generation: number
     readonly payload: PetR2ConfirmPayload | null
   }
+  | {
+    readonly type: 'viewport'
+    readonly generation: number
+    readonly viewport: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  }
+
+/**
+ * Report unexpected desktop main-process fallback errors while letting benign window/socket/Win32
+ * teardown races stay silent unless a runtime programming fault occurs.
+ */
+export function reportDesktopMainFallback(scope: string, error: unknown, benign = false): void {
+  if (benign && !(error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError)) return
+  console.warn(`desktop: unexpected ${scope} fallback`, error instanceof Error ? error.name : typeof error)
+}
+
+/**
+ * Run a benign Electron window, WebContents, or Win32 handle teardown callback while ensuring
+ * unexpected TypeError/ReferenceError bugs are still logged.
+ */
+export function runDesktopTeardown(scope: string, action: () => void): void {
+  try {
+    action()
+  } catch (error: unknown) {
+    reportDesktopMainFallback(scope, error, true)
+  }
+}

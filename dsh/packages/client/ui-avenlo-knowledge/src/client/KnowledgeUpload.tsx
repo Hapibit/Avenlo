@@ -4,7 +4,7 @@ import type { JSX } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { KnowledgeUploadErrorCode } from '@deepseek-ai/dsh-avenlo-knowledge/types'
 import css from './KnowledgeSettingsPage.module.css'
-import type { KnowledgeUiKey } from './locales.ts'
+import { formatKnowledgeError, type KnowledgeUiKey } from './locales.ts'
 import type { KnowledgeSettingsProps } from './KnowledgeSettingsPage.tsx'
 import type { UploadWorkspaceFile, WorkspaceUploadResult } from './workspace-upload.ts'
 
@@ -34,12 +34,17 @@ interface Outcome {
   readonly path: string
   readonly messageKey: KnowledgeUiKey
   readonly bailianEmbeddingFailed?: true
+  readonly overwriteLookupError?: string
   readonly retryFile?: File
   readonly overwrite?: {
     readonly file: File
     readonly sha256: string
     readonly revisionId: string
   }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError'
 }
 
 function attachRetryIfFailed(base: Omit<Outcome, 'retryFile'>, file: File): Outcome {
@@ -138,10 +143,21 @@ export function KnowledgeUpload({
           ? await uploadWorkspaceFile(workspaceId, file, signal, onProgress)
           : await uploadWorkspaceFile(workspaceId, file, signal, onProgress, expected)
         : await uploadWorkspaceFile(workspaceId, file, signal, onProgress, expected, libraryId)
-      const existingRevision = expected === undefined && result.kind === 'rejected' && result.code === 'knowledge/name-conflict'
-        ? await Promise.resolve(resolveExistingFile?.(file.name, signal)).catch(() => undefined)
-        : undefined
-      return describeOutcome(result, file, existingRevision)
+      let existingRevision: { readonly sha256: string; readonly revisionId: string } | undefined
+      let overwriteLookupError: string | undefined
+      if (expected === undefined && result.kind === 'rejected' && result.code === 'knowledge/name-conflict' && resolveExistingFile !== undefined) {
+        try {
+          existingRevision = await Promise.resolve(resolveExistingFile(file.name, signal))
+        } catch (lookupError: unknown) {
+          if (signal.aborted || isAbortError(lookupError)) {
+            return { path: file.name, messageKey: 'uploadStopped' }
+          }
+          console.warn('[ui-avenlo-knowledge] failed to resolve existing file revision:', lookupError)
+          overwriteLookupError = formatKnowledgeError(lookupError, t)
+        }
+      }
+      const outcome = describeOutcome(result, file, existingRevision)
+      return overwriteLookupError === undefined ? outcome : { ...outcome, overwriteLookupError }
     } catch {
       // The carrier may lose the reply after the Host saved the original; retain File for explicit user retry.
       return { path: file.name, messageKey: 'uploadUnconfirmed', retryFile: file }
@@ -202,7 +218,7 @@ export function KnowledgeUpload({
   }
 
   return (
-    <section className={css.uploadSection} aria-label={t('uploadTitle')}>
+    <section className={css.card} aria-label={t('uploadTitle')}>
       <div className={css.cardHeader}>
         <h3>{t('uploadTitle')}</h3>
         <input
@@ -273,11 +289,12 @@ export function KnowledgeUpload({
       {stopped && <p role="status" className={css.hint}>{t('uploadStopped')}</p>}
       {outcomes.length > 0 && (
         <ul className={css.fileList} aria-label={t('uploadResults')} aria-live="polite">
-          {outcomes.map(({ path, messageKey, bailianEmbeddingFailed, retryFile, overwrite }, index) => (
+          {outcomes.map(({ path, messageKey, bailianEmbeddingFailed, overwriteLookupError, retryFile, overwrite }, index) => (
             <li key={`${index}:${path}`}>
               <code>{path}</code>
               <p className={css.hint}>{t(messageKey)}</p>
               {bailianEmbeddingFailed === true && <p className={css.error}>{t('embeddingBailianFailed')}</p>}
+              {overwriteLookupError !== undefined && <p role="alert" className={css.error}>{overwriteLookupError}</p>}
               {(retryFile !== undefined || overwrite !== undefined) && (
                 <div className={css.itemActions}>
                   {overwrite !== undefined && (

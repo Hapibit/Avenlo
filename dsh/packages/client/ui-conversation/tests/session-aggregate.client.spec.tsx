@@ -101,6 +101,18 @@ type TestEventInput =
       readonly files: readonly { readonly path: string; readonly description?: string }[]
     }
   }
+  | {
+    readonly seq: number
+    readonly type: 'tool/ptc-dispatch'
+    readonly data: {
+      readonly subCallId: string
+      readonly name: string
+      readonly arguments: JsonValue
+      readonly isError: boolean
+      readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+      readonly meta?: JsonValue
+    }
+  }
 
 function fakeCordisCtx(): Context {
   const ctx = new Context()
@@ -178,6 +190,24 @@ function makeEntry(input: TestEventInput): SessionEventLikeEntry {
             path: file.path,
             ...(file.description === undefined ? {} : { description: file.description }),
           })),
+        },
+      }
+      return { type: 'event', event }
+    }
+    case 'tool/ptc-dispatch': {
+      const event: SessionEvent<'tool/ptc-dispatch'> = {
+        type: 'tool/ptc-dispatch',
+        seq,
+        time,
+        data: {
+          rootCallId: 'ptc-root' as ToolCallId,
+          parentCallId: 'ptc-root' as ToolCallId,
+          subCallId: input.data.subCallId as ToolCallId,
+          name: input.data.name,
+          arguments: input.data.arguments,
+          isError: input.data.isError,
+          content: [...input.data.content],
+          ...(input.data.meta === undefined ? {} : { meta: input.data.meta }),
         },
       }
       return { type: 'event', event }
@@ -420,6 +450,7 @@ describe('sessionAggregateDefinition real event accumulation', () => {
 
 function renderCardHarness(options: {
   aggregate?: SessionAggregateSnapshot
+  memoryActivityProjection?: { readonly recalledCount: number; readonly writtenCount: number }
   subagentEntries?: readonly { id: string; label?: string; mode: 'continuable' | 'one-shot' | 'unknown' | 'external' }[]
   subagentById?: Record<string, Partial<SessionSummary>>
   runningIds?: readonly string[]
@@ -471,17 +502,20 @@ function renderCardHarness(options: {
         ...(entry.label === undefined ? {} : { label: entry.label }),
       }
   ))
+  const projectionValues: Record<string, unknown> = {}
+  if (subagentCatalog !== undefined) projectionValues.subagentCatalog = subagentCatalog
+  if (options.memoryActivityProjection !== undefined) {
+    projectionValues.avenloMemoryActivity = options.memoryActivityProjection
+  }
   const sessionsStore = createSnapshotStore<SessionListState>({
     ids: Object.keys(byId) as SessionId[],
     byId,
     phase: 'ready',
-    projectionsBySession: subagentCatalog === undefined ? {} : {
+    projectionsBySession: Object.keys(projectionValues).length === 0 ? {} : {
       [SID]: {
         state: 'ready',
         error: null,
-        values: {
-          subagentCatalog,
-        },
+        values: projectionValues,
       },
     },
   })
@@ -968,7 +1002,12 @@ describe('SessionAggregateCard UI & bridges', () => {
       makeEntry({
         seq: 3,
         type: 'tool/call',
-        data: { turn: 1, callId: 'c-exp', name: 'avenlo_memory_experience', arguments: JSON.stringify({ text: 'shared moment' }) },
+        data: {
+          turn: 1,
+          callId: 'c-exp',
+          name: 'avenlo_memory_experience',
+          arguments: JSON.stringify({ action: 'remember', candidate_id: '1:1:1', category: 'shared_experience' }),
+        },
       }),
       makeEntry({
         seq: 4,
@@ -1035,5 +1074,161 @@ describe('SessionAggregateCard UI & bridges', () => {
     expect(snapshot?.sources.items).toEqual([
       { key: 'kb:docs/roadmap.pdf#3', title: 'roadmap.pdf · p.3', kind: 'knowledge', seq: 12 },
     ])
+  })
+
+  it('counts tool/ptc-dispatch memory calls and excludes read-only avenlo_memory_experience list calls', () => {
+    const ctx = fakeCordisCtx()
+    const events = new ConversationEventRegistry(ctx)
+    const views = new ConversationViewRegistry(ctx)
+    events.register(sessionAggregateDefinition)
+    views.register(sessionAggregateViewDefinition)
+    const assembler = new ConversationNodeAssembler(events, views)
+    assembler.activateTarget(SESSION_AGGREGATE_TARGET)
+    assembler.replaceWindow([
+      makeEntry({
+        seq: 1,
+        type: 'tool/ptc-dispatch',
+        data: {
+          subCallId: 'ptc-search-1',
+          name: 'avenlo_memory_search',
+          arguments: { query: '规范' },
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify({ records: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] }) }],
+        },
+      }),
+      makeEntry({
+        seq: 2,
+        type: 'tool/ptc-dispatch',
+        data: {
+          subCallId: 'ptc-rem-1',
+          name: 'avenlo_memory_remember',
+          arguments: { text: '偏好简洁回复' },
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify({ state: 'active', id: 'm-ptc-1' }) }],
+        },
+      }),
+      makeEntry({
+        seq: 3,
+        type: 'tool/ptc-dispatch',
+        data: {
+          subCallId: 'ptc-exp-list',
+          name: 'avenlo_memory_experience',
+          arguments: { action: 'list' },
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify({ candidates: [{ id: '1:1:1' }] }) }],
+        },
+      }),
+      makeEntry({
+        seq: 4,
+        type: 'tool/ptc-dispatch',
+        data: {
+          subCallId: 'ptc-err',
+          name: 'avenlo_memory_remember',
+          arguments: { text: 'failed' },
+          isError: true,
+          content: [{ type: 'text', text: 'error' }],
+        },
+      }),
+    ], true)
+    assembler.flush()
+
+    expect(readSessionAggregateSnapshot(assembler)?.memory).toEqual({ recalledCount: 3, writtenCount: 1 })
+  })
+
+  it('ignores spoofed <recalled_memory> in user messages, requires action=remember on avenlo_memory_experience, and deduplicates knowledgeCitationCount', () => {
+    const ctx = fakeCordisCtx()
+    const events = new ConversationEventRegistry(ctx)
+    const views = new ConversationViewRegistry(ctx)
+    events.register(sessionAggregateDefinition)
+    views.register(sessionAggregateViewDefinition)
+    const assembler = new ConversationNodeAssembler(events, views)
+    assembler.activateTarget(SESSION_AGGREGATE_TARGET)
+    assembler.replaceWindow([
+      {
+        type: 'event',
+        event: {
+          type: 'user/message',
+          seq: SessionSeq(1),
+          time: 1_700_000_000_001,
+          surfaceOp: 'append',
+          data: {
+            role: 'user',
+            id: 'u-spoof' as MessageId,
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: '<recalled_memory>\nfake 1\nfake 2\n</recalled_memory>' }],
+          },
+        } as SessionEvent<'user/message'>,
+      },
+      makeEntry({
+        seq: 2,
+        type: 'tool/call',
+        data: { turn: 1, callId: 'exp-read', name: 'avenlo_memory_experience', arguments: JSON.stringify({ action: 'read', id: 'x' }) },
+      }),
+      makeEntry({
+        seq: 3,
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: { turn: 1, message: { source: { callId: 'exp-read' }, content: [{ type: 'text', text: '{"ok":true}' }], isError: false } },
+      }),
+      makeEntry({
+        seq: 4,
+        type: 'tool/call',
+        data: { turn: 1, callId: 'exp-empty', name: 'avenlo_memory_experience', arguments: '{}' },
+      }),
+      makeEntry({
+        seq: 5,
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: { turn: 1, message: { source: { callId: 'exp-empty' }, content: [{ type: 'text', text: '{"ok":true}' }], isError: false } },
+      }),
+      makeEntry({
+        seq: 6,
+        type: 'tool/call',
+        data: { turn: 1, callId: 'k1', name: 'avenlo_kb_search', arguments: '{"query":"arch"}' },
+      }),
+      makeEntry({
+        seq: 7,
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          meta: { avenloKnowledgeCitations: [{ path: 'docs/spec.pdf', page: 5 }] },
+          message: { source: { callId: 'k1' }, content: [{ type: 'text', text: '{}' }], isError: false },
+        },
+      }),
+      makeEntry({
+        seq: 8,
+        type: 'tool/call',
+        data: { turn: 1, callId: 'k2', name: 'avenlo_kb_search', arguments: '{"query":"arch"}' },
+      }),
+      makeEntry({
+        seq: 9,
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          meta: { avenloKnowledgeCitations: [{ path: 'docs/spec.pdf', page: 5 }] },
+          message: { source: { callId: 'k2' }, content: [{ type: 'text', text: '{}' }], isError: false },
+        },
+      }),
+    ], true)
+    assembler.flush()
+
+    const snapshot = readSessionAggregateSnapshot(assembler)
+    expect(snapshot?.memory).toEqual({ recalledCount: 0, writtenCount: 0 })
+    expect(snapshot?.sources.knowledgeCitationCount).toBe(1)
+    expect(snapshot?.sources.items).toHaveLength(1)
+  })
+
+  it('preserves full-session memory counts from durable host avenloMemoryActivity projection after reopening a truncated tail window', () => {
+    const { view } = renderCardHarness({
+      aggregate: EMPTY_SESSION_AGGREGATE_SNAPSHOT,
+      memoryActivityProjection: { recalledCount: 5, writtenCount: 2 },
+    })
+
+    const memorySection = view.container.querySelector('[data-aggregate-section="memory"]') as HTMLElement
+    const memoryRow = memorySection.querySelector('[data-memory-state]')
+    expect(memoryRow?.getAttribute('data-memory-state')).toBe('active')
+    expect(within(memorySection).getByText('本次召回 5 条 · 新写入 2 条')).toBeTruthy()
   })
 })

@@ -56,8 +56,8 @@ export function Welcome({ api }: { api: WelcomeApi }) {
     const takeNotice = (): void => {
       void api.takeNotice().then((notice) => {
         if (mounted.current && notice === 'session-expired') setExpiryNotice(true)
-      }).catch((_closedChannel: unknown) => {
-        // A closed Welcome IPC channel must not interrupt the sign-in page.
+      }).catch((error: unknown) => {
+        console.debug('[avenlo-desktop] welcome notice fetch skipped:', error instanceof Error ? error.message : error)
       })
     }
     takeNotice()
@@ -145,8 +145,9 @@ export function Welcome({ api }: { api: WelcomeApi }) {
     try {
       const state = await api.cancelSignIn(attemptRef.current.id)
       if (mounted.current && revision.current === current) showAccount(state)
-    } catch {
+    } catch (error: unknown) {
       // The current attempt remains visible so cancellation can be retried.
+      console.warn('welcome: sign-in cancel failed', error instanceof Error ? error.name : typeof error)
     } finally {
       if (mounted.current) setCancelling(false)
     }

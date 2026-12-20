@@ -56,8 +56,11 @@ export function closeWebSocket(socket: WebSocket): Promise<void> {
       try {
         const maybeTerminate = (socket as Partial<Pick<WebSocket, 'terminate'>>).terminate
         maybeTerminate?.call(socket)
-      } catch {
+      } catch (error) {
         // Best-effort forced teardown for half-open WebSocket handles.
+        if (error instanceof TypeError || error instanceof ReferenceError) {
+          console.warn('[avenlo-voice] half-open WebSocket terminate failed:', error)
+        }
       }
       resolve()
     }, CLOSE_TIMEOUT_MS)

@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { disposeAllKnowledgeWorkers } from '@deepseek-ai/dsh-avenlo-knowledge/src/codfish/index.ts'
+import { disposeAllKnowledgeWorkers } from '@deepseek-ai/dsh-avenlo-knowledge/src/shared/sqlite-worker.ts'
 import { readDocumentSlice } from '@deepseek-ai/dsh-avenlo-knowledge/src/parsers.ts'
 import { verifyRagliteSearch } from '@deepseek-ai/dsh-avenlo-knowledge/src/raglite/citations.ts'
 import {
@@ -40,7 +40,7 @@ import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'avenlo-voice': { kind: 'avenlo-voice' }
+    'avenlo-voice': { kind: 'avenlo-voice'; skydive?: true }
   }
 }
 

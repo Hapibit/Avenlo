@@ -19,6 +19,17 @@ import {
 export { defaultGlobalGraphDirectory, GRAPH_PATCH_TOOL, GRAPH_READ_MATERIAL_TOOL, GRAPH_WRITE_TOOL }
 export { applyGraphPatch, MAX_GRAPH_PATCH_OPS, type GraphPatchOp, type GraphPatchResult } from './patch.ts'
 export type { GraphRenamePayload, GraphSummaryItem } from './selection-types.ts'
+export {
+  projectMemoriesToGraph,
+  type AvenloGraphDocument,
+  type AvenloGraphEdgeRecord,
+  type AvenloGraphNodeRecord,
+  type MemoryGraphNodeMeta,
+  type MemoryProjectionEntryDto,
+  type MemoryProjectionRelationDto,
+  type MemoryTrustTier,
+  type ProjectMemoriesToGraphOptions,
+} from './memory-projection.ts'
 
 export const name = 'avenlo-graph'
 export const inject = ['pluginState']

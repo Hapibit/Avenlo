@@ -1,7 +1,4 @@
-/* UML relationship menu. MenuSurface owns the menu material, backdrop filter,
- * and compact radius; this sheet owns the fixed corner anchor, elevation, and
- * rows (the same metrics as the shared menu items). */
-
+/* UML relationship menu. MenuSurface owns the menu material, backdrop filter, and compact radius. */
 .menu {
   position: fixed;
   z-index: 1100;
@@ -17,26 +14,18 @@
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 20px;
-  /* Programmatic focus makes Escape work from the surface itself; the ring
-   * would otherwise outline the whole card before any row is focused. */
   outline: none;
 }
 
-.heading {
-  padding: 6px 12px 4px;
+.heading,
+.itemLabel {
   overflow: hidden;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.separator {
-  height: 0.5px;
-  margin: 3px 2px;
-  background: var(--dsw-alias-border-l2);
-}
+.heading { padding: 6px 12px 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.separator { height: 0.5px; margin: 3px 2px; background: var(--dsw-alias-border-l2); }
 
 .item {
   display: flex;
@@ -55,18 +44,7 @@
   cursor: pointer;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .item:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-}
-
-/* Arrow/Tab focus keeps the hover fill instead of the browser ring, matching
- * the shared menu cell. */
-.item:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover);
-  outline: none;
-}
+.item:focus-visible { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
 
 .itemIcon {
   display: inline-flex;
@@ -78,32 +56,11 @@
   color: var(--dsw-alias-menu-icon);
 }
 
-.itemIcon svg {
-  width: 14px;
-  height: 14px;
-}
+.itemIcon svg { width: 14px; height: 14px; }
+.accent { color: var(--tdag-accent, var(--dsw-alias-state-business-primary)); }
+.itemLabel { flex: 1; min-width: 0; }
+.check { flex: none; color: var(--dsw-alias-label-primary); }
 
-/* The menu portals to body, so the graph-local --tdag-accent is absent here;
- * the DSW state token (with the same fallback as the edge view) keeps the
- * composition diamond's outline and fill accent-colored in both themes. */
-.accent {
-  color: var(--tdag-accent, var(--dsw-alias-state-business-primary));
-}
-
-.itemLabel {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.check {
-  flex: none;
-  color: var(--dsw-alias-label-primary);
-}
-
-/* Free-text relation label; commits on every keystroke, like the node inspector. */
 .labelInput {
   width: 100%;
   box-sizing: border-box;
@@ -121,4 +78,8 @@
   border-color: var(--dsw-alias-state-business-primary);
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -1px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }

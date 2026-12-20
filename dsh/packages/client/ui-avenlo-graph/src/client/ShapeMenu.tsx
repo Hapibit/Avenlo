@@ -4,12 +4,13 @@
  * it, and dismissed on Escape or an outside press. Picking a row closes the
  * menu first, then reports the chosen shape; the owner creates the node.
  */
-import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
-import { useEffect, useRef, type ReactNode } from 'react'
+import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useRef, type ReactNode } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { moveMenuFocus } from './graph-tab-helpers.ts'
+import { clampOverlayMenu, moveMenuFocus } from './graph-tab-helpers.ts'
 import { NODE_SHAPES, type NodeShape } from './graph.ts'
+import { useOverlayMenuDismiss } from './useOverlayMenuDismiss.ts'
 import css from './ShapeMenu.module.css'
 
 /** Copy for the shape picker, supplied by the localized owner. */
@@ -44,16 +45,6 @@ export interface ShapeMenuProps {
 
 const MENU_WIDTH = 200
 const MENU_HEIGHT = 560
-const VIEWPORT_MARGIN = 8
-
-/** Pull the pointer anchor inward so the menu never crosses the viewport edges. */
-function clampMenuPosition(x: number, y: number): { left: number; top: number } {
-  if (typeof window === 'undefined') return { left: x, top: y }
-  return {
-    left: Math.max(VIEWPORT_MARGIN, Math.min(x, window.innerWidth - MENU_WIDTH - VIEWPORT_MARGIN)),
-    top: Math.max(VIEWPORT_MARGIN, Math.min(y, window.innerHeight - MENU_HEIGHT - VIEWPORT_MARGIN)),
-  }
-}
 
 /** One 24-unit glyph per shape, drawn with the shared 1.75 stroke weight. */
 const GLYPHS: Readonly<Record<NodeShape, ReactNode>> = {
@@ -144,41 +135,14 @@ function ShapeGlyph({ shape }: { shape: NodeShape }): React.JSX.Element {
  */
 export function ShapeMenu({ x, y, labels, onPick, onClose }: ShapeMenuProps): React.JSX.Element {
   const menuRef = useRef<HTMLDivElement>(null)
-  const previousFocusRef = useRef<HTMLElement | null>(null)
-  const { left, top } = clampMenuPosition(x, y)
+  const { left, top } = clampOverlayMenu(x, y, MENU_WIDTH, MENU_HEIGHT)
 
-  useEffect(() => {
-    const onPointerDown = (event: MouseEvent): void => {
-      if (menuRef.current?.contains(event.target as Node) !== true) onClose()
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onClose()
-      const prev = previousFocusRef.current
-      if (prev !== null && prev.isConnected) prev.focus({ preventScroll: true })
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [onClose])
-
-  useEffect(() => {
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    menuRef.current?.focus({ preventScroll: true })
-    return () => {
-      const prev = previousFocusRef.current
-      const active = document.activeElement
-      const shouldRestore = active === null || active === document.body || menuRef.current?.contains(active) === true
-      if (prev !== null && prev.isConnected && shouldRestore) {
-        prev.focus({ preventScroll: true })
-      }
-    }
-  }, [])
+  useOverlayMenuDismiss({
+    open: true,
+    menuRef,
+    onClose,
+    restorePreviousFocus: true,
+  })
 
   const pick = (shape: NodeShape) => (): void => {
     onClose()

@@ -17,6 +17,7 @@ import { defineContentToolFixture, type ToolExecutionResult } from '@deepseek-ai
 import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import UserQuestions, { type AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as practice from '../src/index.ts'
+import { resolveWorkspaceFileStatus } from '../src/tools-patch.ts'
 import type { PracticeVerifiedEvent } from '../src/types.ts'
 
 const cleanups: Array<() => Promise<void> | void> = []
@@ -367,4 +368,33 @@ describe('practice verification events, slot listing, and turn lease revocation'
     expect(addRes.isError).toBe(true)
     expect(() => readFileSync(join(h.workspaceDir, 'src', 'core', 'sneaky.ts'), 'utf8')).toThrow()
   }, 15_000)
+
+  it('guards non-finite turn-lease TTLs and rejects Windows reserved DOS device segments', async () => {
+    const h = await createVerificationHarness()
+    const states = new practice.PracticeStateRegistry(h.ctx, 4096)
+    cleanups.push(() => states.dispose())
+    const store = new practice.PracticeBoundaryStore(h.dshHome)
+    const ctrl = new practice.PracticeBoundaryController(h.ctx, states, store)
+    cleanups.push(() => { ctrl.dispose() })
+
+    await ctrl.protect(h.agent, { protectedGlobs: ['src/**'] }, new AbortController().signal, 'owner-ui')
+    const lease = await ctrl.grantTurnLease(h.agent, Number.NaN)
+    expect(lease?.active).toBe(true)
+    expect(Number.isFinite(lease?.expiresAt)).toBe(true)
+
+    const infLease = await ctrl.grantTurnLease(h.agent, Number.POSITIVE_INFINITY)
+    expect(infLease?.active).toBe(true)
+    expect(Number.isFinite(infLease?.expiresAt)).toBe(true)
+
+    for (const reserved of [
+      'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$', 'COM0', 'COM1', 'LPT0', 'LPT9',
+      'COM\u00b9', 'COM\u00b2', 'COM\u00b3', 'LPT\u00b9', 'LPT\u00b2', 'LPT\u00b3',
+      'NUL.ts', 'sub/nul.log', 'com1 .ts', 'com\u00b9.ts', 'sub/lpt\u00b3.log', 'COM\u00b2 .txt',
+    ]) {
+      expect(resolveWorkspaceFileStatus(h.workspaceDir, undefined, reserved), reserved).toBeUndefined()
+    }
+    for (const valid of ['config.ts', 'null.ts', 'com10.ts', 'ok.ts']) {
+      expect(resolveWorkspaceFileStatus(h.workspaceDir, undefined, valid), valid).toBeDefined()
+    }
+  })
 })

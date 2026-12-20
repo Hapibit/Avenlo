@@ -1249,3 +1249,55 @@ it('includes pending avenlo-pet ephemeral queues during nightly dream consolidat
   expect(dreamCalls.map(item => item.sessionId)).toContain('avenlo-pet:dafeiyu')
   expect(scheduler.dreamConsolidatedDay('avenlo-pet:dafeiyu')).toBe('2026-11-25')
 })
+
+it('aborts hung silent LLM calls via timeout without wedging inFlightCheck or hanging dispose()', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+  }
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  await store.applyLife(
+    { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
+    { human: true },
+    signal(),
+  )
+
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal, { silentTimeoutMs: 30 })
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, {
+    silentTimeoutMs: 30,
+    disposeTimeoutMs: 50,
+  })
+  cleanups.push(async () => {
+    await scheduler.dispose()
+    bridge.dispose()
+  })
+
+  // 1) Hung ephemeral + hung fallback stream inside runSilentBackgroundCheck must time out and clear inFlightCheck
+  const hungCheckNow = new Date(2026, 10, 26, 23, 15, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(hungCheckNow)
+  const ephSpy = vi.spyOn(h.rootA, 'tryGenerateEphemeral').mockImplementation(() => new Promise(() => {}))
+  await scheduler.runSilentBackgroundCheck(hungCheckNow)
+  expect(store.lifeOverview('2026-11-26').diary).toEqual([])
+
+  // Subsequent check after cooldown is NOT wedged by stale inFlightCheck and succeeds once model recovers
+  ephSpy.mockResolvedValueOnce({
+    kind: 'text',
+    text: JSON.stringify({ text: '超时恢复后的正常日记。', moodLabel: '平实' }),
+  })
+  await scheduler.runSilentBackgroundCheck(hungCheckNow + 6 * 60_000)
+  expect(store.lifeOverview('2026-11-26').diary).toHaveLength(1)
+
+  // 2) Calling dispose() while a silent check is hung must settle promptly without hanging
+  const nextNight = new Date(2026, 10, 27, 23, 15, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(nextNight)
+  ephSpy.mockImplementation(() => new Promise(() => {}))
+  const inFlight = scheduler.runSilentBackgroundCheck(nextNight)
+  await expect(scheduler.dispose()).resolves.toBeUndefined()
+  await inFlight
+})

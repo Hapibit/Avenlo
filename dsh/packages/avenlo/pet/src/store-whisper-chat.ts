@@ -11,6 +11,7 @@ import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-sessio
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { parsePetId } from './collection.ts'
 import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
+import { addBoundedSet, lruSet, pickDefined } from './shared.ts'
 import { text } from './state.ts'
 import {
   BLOCKED_CHAT_REPLY_TEXT,
@@ -251,7 +252,7 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
       message: structuredClone(message),
       expiresAt,
       generation: runtime.generation,
-      ...(imageName === undefined ? {} : { imageName }),
+      ...pickDefined({ imageName }),
     }
     runtime.whisper = request
     this.scheduleWhisperExpiry(runtime, request)
@@ -346,7 +347,7 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
       generation: request.generation,
       text: line,
       expiresAt: request.expiresAt,
-      ...(request.imageName === undefined ? {} : { imageName: request.imageName }),
+      ...pickDefined({ imageName: request.imageName }),
     }
     runtime.lastWhisperBySession.set(request.session, line)
     this.rememberWhisper(line, request.session)
@@ -425,13 +426,15 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
           text: payload.text,
           expiresAt,
           silentNotice: true,
-          ...(payload.noticeId === undefined ? {} : { noticeId: payload.noticeId }),
-          ...(payload.actions === undefined ? {} : { actions: payload.actions }),
-          ...(payload.priority === undefined ? {} : { priority: payload.priority }),
-          ...(payload.actionHint === undefined ? {} : { actionHint: payload.actionHint }),
-          ...(payload.imageName === undefined ? {} : { imageName: payload.imageName }),
-          ...(payload.capsule === undefined ? {} : { capsule: payload.capsule }),
-          ...(payload.walkTarget === undefined ? {} : { walkTarget: payload.walkTarget }),
+          ...pickDefined({
+            noticeId: payload.noticeId,
+            actions: payload.actions,
+            priority: payload.priority,
+            actionHint: payload.actionHint,
+            imageName: payload.imageName,
+            capsule: payload.capsule,
+            walkTarget: payload.walkTarget,
+          }),
         } satisfies PetWhisperView,
         expiresAt,
       }
@@ -451,7 +454,7 @@ export class PetWhisperCoordinator<TRuntime extends WhisperRuntimeSlot> {
             sessionId: targetSession,
             text: payload.text,
             at: now,
-            ...(payload.noticeId === undefined ? {} : { noticeId: payload.noticeId }),
+            ...pickDefined({ noticeId: payload.noticeId }),
           })
         } catch {
           process.emitWarning('pet: silent notice observer callback failed')
@@ -660,12 +663,7 @@ export class PetChatStateTracker {
     if (!this.host.isActive()) return
     const trimmed = requestId.trim()
     if (!trimmed || hasAsciiControl(trimmed)) return
-    this.trackedChatInputs.set(trimmed, { sessionId, createdAt: Date.now() })
-    while (this.trackedChatInputs.size > 128) {
-      const oldest = this.trackedChatInputs.keys().next()
-      if (oldest.done) break
-      this.trackedChatInputs.delete(oldest.value)
-    }
+    lruSet(this.trackedChatInputs, trimmed, { sessionId, createdAt: Date.now() }, 128)
   }
 
   /**
@@ -683,27 +681,25 @@ export class PetChatStateTracker {
     const normalizedText = textValue.trim()
     if (!sid || !mid || !rid || !normalizedText) return
     const now = Date.now()
-    let perSession = this.verifiedPetMessages.get(sid)
-    if (perSession !== undefined) {
-      for (const [id, entry] of perSession) {
-        if (now - entry.at > VERIFIED_PET_MESSAGE_TTL_MS) perSession.delete(id)
-      }
-      this.verifiedPetMessages.delete(sid)
-    } else {
-      perSession = new Map()
+    const perSession = this.verifiedPetMessages.get(sid)
+      ?? new Map<string, { readonly requestId: string; readonly text: string; readonly at: number }>()
+    for (const [id, entry] of perSession) {
+      if (now - entry.at > VERIFIED_PET_MESSAGE_TTL_MS) perSession.delete(id)
     }
-    perSession.set(mid, { requestId: rid, text: normalizedText, at: now })
-    while (perSession.size > 128) {
-      const oldest = perSession.keys().next()
-      if (oldest.done) break
-      perSession.delete(oldest.value)
+    lruSet(perSession, mid, { requestId: rid, text: normalizedText, at: now }, 128)
+    lruSet(this.verifiedPetMessages, sid, perSession, 64)
+  }
+
+  private readValidVerifiedEntry(sessionId: string, messageId: string) {
+    if (!this.host.isActive()) return undefined
+    const perSession = this.verifiedPetMessages.get(sessionId)
+    const entry = perSession?.get(messageId)
+    if (entry === undefined) return undefined
+    if (Date.now() - entry.at > VERIFIED_PET_MESSAGE_TTL_MS) {
+      perSession?.delete(messageId)
+      return undefined
     }
-    this.verifiedPetMessages.set(sid, perSession)
-    while (this.verifiedPetMessages.size > 64) {
-      const oldest = this.verifiedPetMessages.keys().next()
-      if (oldest.done) break
-      this.verifiedPetMessages.delete(oldest.value)
-    }
+    return entry
   }
 
   /**
@@ -713,16 +709,7 @@ export class PetChatStateTracker {
    * @returns Verified message text within TTL, or `undefined`.
    */
   verifiedPetTextForMessage(sessionId: string, messageId: string): string | undefined {
-    if (!this.host.isActive()) return undefined
-    const perSession = this.verifiedPetMessages.get(sessionId)
-    if (perSession === undefined) return undefined
-    const entry = perSession.get(messageId)
-    if (entry === undefined) return undefined
-    if (Date.now() - entry.at > VERIFIED_PET_MESSAGE_TTL_MS) {
-      perSession.delete(messageId)
-      return undefined
-    }
-    return entry.text
+    return this.readValidVerifiedEntry(sessionId, messageId)?.text
   }
 
   /**
@@ -733,17 +720,8 @@ export class PetChatStateTracker {
    * @returns `true` if a matching unexpired verified pet message record exists.
    */
   isVerifiedPetMessage(sessionId: string, messageId: string, requestId?: string): boolean {
-    if (!this.host.isActive()) return false
-    const perSession = this.verifiedPetMessages.get(sessionId)
-    if (perSession === undefined) return false
-    const entry = perSession.get(messageId)
-    if (entry === undefined) return false
-    if (Date.now() - entry.at > VERIFIED_PET_MESSAGE_TTL_MS) {
-      perSession.delete(messageId)
-      return false
-    }
-    if (requestId !== undefined && entry.requestId !== requestId) return false
-    return true
+    const entry = this.readValidVerifiedEntry(sessionId, messageId)
+    return entry !== undefined && (requestId === undefined || entry.requestId === requestId)
   }
 
   /**
@@ -752,6 +730,13 @@ export class PetChatStateTracker {
    */
   clearVerifiedPetSession(sessionId: string): void {
     this.verifiedPetMessages.delete(sessionId)
+  }
+
+  private notifyChatReply(reply: PetChatReplyView): void {
+    for (const listener of [...this.chatReplyObservers]) {
+      try { listener(reply) }
+      catch { process.emitWarning('pet: chat reply observer callback failed') }
+    }
   }
 
   /**
@@ -765,23 +750,14 @@ export class PetChatStateTracker {
     if (!requestId || hasAsciiControl(requestId) || this.emittedChatReplies.has(requestId)) return false
     const concise = extractPetChatReplyText(input.text)
     if (concise === undefined) return false
-    this.emittedChatReplies.add(requestId)
-    while (this.emittedChatReplies.size > 128) {
-      const oldest = this.emittedChatReplies.values().next()
-      if (oldest.done) break
-      this.emittedChatReplies.delete(oldest.value)
-    }
-    const reply: PetChatReplyView = {
+    addBoundedSet(this.emittedChatReplies, requestId, 128)
+    this.notifyChatReply({
       requestId,
       sessionId: input.sessionId ?? '',
       turn: input.turn ?? 0,
       text: concise,
       expiresAt: Date.now() + 15_000,
-    }
-    for (const listener of [...this.chatReplyObservers]) {
-      try { listener(reply) }
-      catch { process.emitWarning('pet: chat reply observer callback failed') }
-    }
+    })
     return true
   }
 
@@ -858,12 +834,7 @@ export class PetChatStateTracker {
     let state = this.chatSessions.get(sessionId)
     if (state === undefined) {
       state = { pendingRequestIds: [] }
-      this.chatSessions.set(sessionId, state)
-      while (this.chatSessions.size > 64) {
-        const oldest = this.chatSessions.keys().next()
-        if (oldest.done) break
-        this.chatSessions.delete(oldest.value)
-      }
+      lruSet(this.chatSessions, sessionId, state, 64)
     }
     if (typeof event.seq === 'number') {
       if (state.lastSeq !== undefined && event.seq <= state.lastSeq) return
@@ -909,52 +880,28 @@ export class PetChatStateTracker {
         const now = Date.now()
         for (const requestId of requestIds) {
           if (this.emittedChatReplies.has(requestId)) continue
-          this.emittedChatReplies.add(requestId)
+          addBoundedSet(this.emittedChatReplies, requestId, 128)
           this.trackedChatInputs.delete(requestId)
-          while (this.emittedChatReplies.size > 128) {
-            const oldest = this.emittedChatReplies.values().next()
-            if (oldest.done) break
-            this.emittedChatReplies.delete(oldest.value)
-          }
-          const reply: PetChatReplyView = {
-            requestId,
-            sessionId,
-            turn,
-            text: concise,
-            expiresAt: now + 15_000,
-          }
-          for (const listener of [...this.chatReplyObservers]) {
-            try { listener(reply) }
-            catch { process.emitWarning('pet: chat reply observer callback failed') }
-          }
+          this.notifyChatReply({ requestId, sessionId, turn, text: concise, expiresAt: now + 15_000 })
         }
       }
-      const drainTrackedForSession = (): string[] => {
+      const emitBlockedIfNeeded = (): void => {
+        if (event.data.reason.kind !== 'blocked') return
         const ids: string[] = []
         for (const [reqId, tracked] of this.trackedChatInputs) {
           if (String(tracked.sessionId) === sessionId) ids.push(reqId)
         }
-        return ids
+        if (ids.length > 0) emitReplyIds(ids, event.data.turn, BLOCKED_CHAT_REPLY_TEXT)
       }
       if (active === undefined || active.turn !== event.data.turn) {
         if (event.data.reason.kind !== 'completed') state.pendingRequestIds.length = 0
-        if (event.data.reason.kind === 'blocked') {
-          const blockedIds = drainTrackedForSession()
-          if (blockedIds.length > 0) {
-            emitReplyIds(blockedIds, event.data.turn, BLOCKED_CHAT_REPLY_TEXT)
-          }
-        }
+        emitBlockedIfNeeded()
         return
       }
       state.activeTurn = undefined
       if (active.requestIds.length === 0) {
-        if (event.data.reason.kind === 'blocked') {
-          state.pendingRequestIds.length = 0
-          const blockedIds = drainTrackedForSession()
-          if (blockedIds.length > 0) {
-            emitReplyIds(blockedIds, event.data.turn, BLOCKED_CHAT_REPLY_TEXT)
-          }
-        }
+        if (event.data.reason.kind === 'blocked') state.pendingRequestIds.length = 0
+        emitBlockedIfNeeded()
         return
       }
       const concise = resolveChatTurnEndReplyText(event.data.reason.kind, active.assistantText)

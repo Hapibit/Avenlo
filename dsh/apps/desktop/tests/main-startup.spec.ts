@@ -10,6 +10,7 @@ import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
 import { MANDATORY_IPC } from '../src/mandatory-update-ipc.ts'
 import { DesktopHostFatalError, DesktopHostUncleanExitError } from '../src/host-process.ts'
 import { en, zh } from '../src/locale.ts'
+import { PET_IPC } from '../src/pet-ipc.ts'
 import { DesktopUpdatePreparationError } from '../src/update-error.ts'
 import { writeCrashReport } from '../src/crash-report.ts'
 
@@ -62,6 +63,8 @@ const harness = await vi.hoisted(async () => {
   })
   const loginShell = vi.fn((base: NodeJS.ProcessEnv, _config: unknown, _options: { signal?: AbortSignal }) => readLoginShell(base))
   const readLocalePreference = vi.fn(async (): Promise<string | null> => null)
+  const shortcutRegister = vi.fn((_combo: string, _callback: () => void) => true)
+  const shortcutUnregister = vi.fn((_combo: string) => {})
   const updateCheck = vi.fn(async (_manual?: boolean): Promise<DesktopUpdateState> => updateState)
   const updateDownload = vi.fn(async (_version: string): Promise<DesktopUpdateState> => updateState)
   const updateInstall = vi.fn(async (_version: string): Promise<DesktopUpdateState> => updateState)
@@ -189,13 +192,13 @@ const harness = await vi.hoisted(async () => {
     readonly destroy = vi.fn()
     constructor(readonly image: unknown) { super(); trays.push(this) }
   }
-  const backgroundNotice = { close: vi.fn((hide: () => void) => { hide() }), dispose: vi.fn(), markerPath: undefined as string | undefined }
   const shellDialog = { isOpen: false, focus: vi.fn() }
   return {
     failWindow(error: Error) { windowFailure = error },
     windows, hosts, handlers, app, FakeWindow, FakeHost, powerMonitor, nativeTheme, analytics,
-    trays, FakeTray, backgroundNotice, shellDialog,
+    trays, FakeTray, shellDialog,
     menu, popup, socketHeaders: vi.fn(), loginShell, readLoginShell, readLocalePreference, updateCheck, updateDownload, updateInstall,
+    shortcutRegister, shortcutUnregister,
     platformDispose,
     platformCloseAndWait,
 
@@ -242,7 +245,6 @@ const harness = await vi.hoisted(async () => {
       accountListener = undefined
       windows.length = 0; hosts.length = 0; handlers.clear(); app.removeAllListeners()
       trays.length = 0
-      backgroundNotice.markerPath = undefined
       shellDialog.isOpen = false
       powerMonitor.removeAllListeners()
       app.isPackaged = true
@@ -253,6 +255,8 @@ const harness = await vi.hoisted(async () => {
       publishUpdate = undefined
       updateState = { phase: 'idle' }
       readLocalePreference.mockReset().mockImplementation(async () => null)
+      shortcutRegister.mockReset().mockImplementation(() => true)
+      shortcutUnregister.mockReset()
       updateCheck.mockReset().mockImplementation(async () => updateState)
       loginShell.mockReset().mockImplementation(base => readLoginShell(base))
       updateDownload.mockReset().mockImplementation(async () => updateState)
@@ -281,6 +285,7 @@ vi.mock('electron', () => ({
   app: harness.app,
   BrowserWindow: harness.FakeWindow,
   dialog: harness.dialog,
+  globalShortcut: { register: harness.shortcutRegister, unregister: harness.shortcutUnregister },
   shell: { openExternal: harness.openExternal },
   nativeTheme: harness.nativeTheme,
   net: { fetch: vi.fn() },
@@ -294,7 +299,10 @@ vi.mock('electron', () => ({
   },
   Menu: { setApplicationMenu: harness.menu.setApplicationMenu, buildFromTemplate: harness.menu },
   session: { defaultSession: {
-    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: harness.socketHeaders },
+    setPermissionCheckHandler: vi.fn(),
+    setPermissionRequestHandler: vi.fn(),
+    setDisplayMediaRequestHandler: vi.fn(),
+    webRequest: { onBeforeSendHeaders: harness.socketHeaders },
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: harness.protocolHandle },
   powerMonitor: harness.powerMonitor,
@@ -309,11 +317,6 @@ vi.mock('electron', () => ({
   Tray: harness.FakeTray,
   nativeImage: { createFromPath: (path: string) => ({ path }) },
 }))
-vi.mock('../src/background-notice.ts', () => ({ DesktopBackgroundNotice: class {
-  constructor(options: { markerPath: string }) { harness.backgroundNotice.markerPath = options.markerPath }
-  readonly close = harness.backgroundNotice.close
-  readonly dispose = harness.backgroundNotice.dispose
-} }))
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>()
   return { ...original, readFile: vi.fn((path: Parameters<typeof original.readFile>[0], encoding?: 'utf8') => {
@@ -1076,17 +1079,32 @@ describe('desktop main startup', () => {
       harness.hosts[0]!.ready.resolve()
       await Promise.resolve(invoke(DESKTOP_IPC.boot))
       const handler = harness.socketHeaders.mock.calls[0]![1] as (
-        details: { url: string; webContentsId: number; requestHeaders: Record<string, string> },
+        details: { url: string; webContentsId: number; frame?: unknown; requestHeaders: Record<string, string> },
         callback: (result: unknown) => void,
       ) => void
       const callback = vi.fn()
       const socketProtocol = protocol === 'https:' ? 'wss:' : 'ws:'
       const target = `${socketProtocol}//${host}:3080`
-      const details = { url: `${target}/api/remote.mux`, webContentsId: 42, requestHeaders: { Origin: 'dsh-app://app' } }
+      const details = {
+        url: `${target}/api/remote.mux`,
+        webContentsId: 42,
+        frame: harness.windows[0]!.webContents.mainFrame,
+        requestHeaders: { Origin: 'dsh-app://app' },
+      }
       handler(details, callback)
       expect(callback).toHaveBeenLastCalledWith({ requestHeaders: {
         origin: `${protocol}//${host}:3080`, cookie: 'test-cookie', 'sec-fetch-site': 'same-origin',
       } })
+      for (const pathname of ['/plugins/avenlo-voice/audio', '/plugins/avenlo-voice/asr-stream']) {
+        handler({ ...details, url: `${target}${pathname}` }, callback)
+        expect(callback).toHaveBeenLastCalledWith({ requestHeaders: {
+          origin: `${protocol}//${host}:3080`, cookie: 'test-cookie', 'sec-fetch-site': 'same-origin',
+        } })
+      }
+      handler({ ...details, frame: undefined }, callback)
+      expect(callback).toHaveBeenLastCalledWith({})
+      handler({ ...details, frame: { url: 'dsh-app://app/sandbox.html' } }, callback)
+      expect(callback).toHaveBeenLastCalledWith({})
       handler({ ...details, requestHeaders: { Origin: 'https://other.example' } }, callback)
       expect(callback).toHaveBeenLastCalledWith({ cancel: true })
       handler({ ...details, webContentsId: 43 }, callback)
@@ -1150,9 +1168,13 @@ describe('desktop main startup', () => {
     await import('../src/main.ts')
     await harness.preparing.promise
     const handler = harness.handlers.get(DESKTOP_IPC.boot)!
+    const window = harness.windows[0]!
     await expect(handler({ senderFrame: { url: 'https://other.example/' } })).rejects.toThrow('unowned renderer')
+    await expect(handler({ senderFrame: { url: '' } })).rejects.toThrow('invalid sender frame URL')
+    await expect(handler({ sender: window.webContents, senderFrame: { url: 'dsh-app://app/' } })).rejects.toThrow('unowned renderer')
     let settled = false
-    const boot = Promise.resolve(handler({ senderFrame: { url: 'dsh-app://app/' } })).then((value) => { settled = true; return value })
+    const bootEvent = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
+    const boot = Promise.resolve(handler(bootEvent)).then((value) => { settled = true; return value })
     await Promise.resolve()
     expect(settled).toBe(false)
     expect(harness.windows[0]!.urls).toEqual(['dsh-app://app/'])
@@ -1200,14 +1222,27 @@ describe('desktop main startup', () => {
     expect(harness.openExternal).toHaveBeenCalledWith(source)
     harness.openExternal.mockClear()
     const external = { preventDefault: vi.fn() }
-    window.webContents.emit('will-navigate', external, 'https://example.com/document')
+    window.webContents.emit('will-navigate', external, 'https://user:pass@example.com/document')
     expect(external.preventDefault).toHaveBeenCalledOnce()
     expect(harness.openExternal).toHaveBeenCalledWith('https://example.com/document')
+    harness.openExternal.mockClear()
+    const getUrlSpy = vi.spyOn(window.webContents, 'getURL').mockReturnValueOnce('')
+    const emptyCurrent = { preventDefault: vi.fn() }
+    window.webContents.emit('will-navigate', emptyCurrent, 'https://example.com/from-empty')
+    expect(emptyCurrent.preventDefault).toHaveBeenCalledOnce()
+    expect(harness.openExternal).toHaveBeenCalledWith('https://example.com/from-empty')
+    getUrlSpy.mockRestore()
     harness.openExternal.mockClear()
     const internal = { preventDefault: vi.fn() }
     window.webContents.emit('will-navigate', internal, 'dsh-app://app/session/task-1')
     expect(internal.preventDefault).not.toHaveBeenCalled()
     expect(harness.openExternal).not.toHaveBeenCalled()
+    for (const blockedUrl of ['dsh-app://shell/update-dialog.html', 'dsh-app://pet/index.html', 'dsh-app://app:9999/session']) {
+      const blocked = { preventDefault: vi.fn() }
+      window.webContents.emit('will-navigate', blocked, blockedUrl)
+      expect(blocked.preventDefault).toHaveBeenCalledOnce()
+      expect(harness.openExternal).not.toHaveBeenCalled()
+    }
 
     const evilFrame = { isMainFrame: false, url: 'https://attacker.invalid/?leak=secret', preventDefault: vi.fn() }
     window.webContents.emit('will-frame-navigate', evilFrame)
@@ -1306,14 +1341,12 @@ describe('desktop main startup', () => {
     const window = harness.windows[0]!
     expect(harness.trays).toHaveLength(1)
     expect(harness.trays[0]!.image).toEqual({ path: join('desktop-test-resources', 'tray.ico') })
-    expect(harness.backgroundNotice.markerPath).toBeUndefined()
     window.show.mockClear()
     window.close()
     expect(window.isDestroyed()).toBe(false)
     expect(window.hide).toHaveBeenCalledOnce()
     expect(host.stop).not.toHaveBeenCalled()
     expect(harness.app.quit).not.toHaveBeenCalled()
-    expect(harness.backgroundNotice.close).not.toHaveBeenCalled()
     harness.trays[0]!.emit('click')
     expect(window.show).toHaveBeenCalledOnce()
     expect(window.focus).toHaveBeenCalled()
@@ -1336,7 +1369,6 @@ describe('desktop main startup', () => {
     harness.shellDialog.isOpen = true
     window.close()
     expect(harness.shellDialog.focus).toHaveBeenCalledOnce()
-    expect(harness.backgroundNotice.close).not.toHaveBeenCalled()
     expect(window.hide).not.toHaveBeenCalled()
   })
 
@@ -1349,7 +1381,6 @@ describe('desktop main startup', () => {
     window.close()
     expect(window.setFullScreen).toHaveBeenCalledWith(false)
     expect(window.hide).toHaveBeenCalledOnce()
-    expect(harness.backgroundNotice.close).not.toHaveBeenCalled()
     window.show.mockClear()
     harness.app.emit('activate', {}, false)
     expect(window.show).toHaveBeenCalledOnce()
@@ -2390,6 +2421,25 @@ describe('desktop main startup', () => {
     expect(window.urls).toEqual(['dsh-app://app/'])
     expect(harness.windows).toHaveLength(1)
   })
+
+  it('keeps the global voice hotkey registered when quit confirmation is cancelled, and unregisters on confirmed quit', async () => {
+    const host = await readyWorkspace()
+    invoke(PET_IPC.setVoiceHotkey, 'app', 'CommandOrControl+Shift+V')
+    expect(harness.shortcutRegister).toHaveBeenCalledWith('CommandOrControl+Shift+V', expect.any(Function))
+    host.inspectQuit.mockResolvedValue({ activeTasks: true, scheduledTasks: false })
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+    harness.app.quit()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.shortcutUnregister).not.toHaveBeenCalled()
+
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+    harness.app.quit()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.shortcutUnregister).toHaveBeenCalledWith('CommandOrControl+Shift+V')
+    await host.stopping.promise
+    host.exited.resolve()
+    await harness.quitCompleted.promise
+  })
 })
 
 // Avenlo: API-key-only Desktop ignores DeepSeek account status pushes.
@@ -2444,4 +2494,35 @@ it('disables native product events for a disabled Desktop launch', async () => {
   await harness.navigated.promise
   expect(harness.analytics).not.toHaveBeenCalled()
   harness.analyticsEnabled = true
+})
+
+it('P2-Desktop-2: strips credentials & handles malformed/rejecting openExternal, enforces mainFrame on nativeThemeSet, and avoids caching ERR_ABORTED navigation', async () => {
+  await import('../src/main.ts')
+  await harness.preparing.promise
+  harness.prepared.resolve()
+  await harness.hostStarted.promise
+  harness.hosts[0]!.ready.resolve()
+  await harness.navigated.promise
+
+  const window = harness.windows[0]!
+  const openWindow = window.webContents.setWindowOpenHandler.mock.calls[0]![0] as
+    (details: { url: string }) => { action: string }
+
+  // 1. Malformed URL must NOT throw inside setWindowOpenHandler
+  expect(() => openWindow({ url: 'not a valid url' })).not.toThrow()
+  expect(harness.openExternal).not.toHaveBeenCalled()
+
+  // 2. Embedded URL credentials must be stripped before calling shell.openExternal, and rejections caught safely
+  harness.openExternal.mockRejectedValueOnce(new Error('no browser'))
+  expect(openWindow({ url: 'https://user:secret@example.com/path?x=1' })).toEqual({ action: 'deny' })
+  expect(harness.openExternal).toHaveBeenCalledWith('https://example.com/path?x=1')
+
+  // 3. nativeThemeSet must reject non-mainFrame senders
+  const themeListener = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.nativeThemeSet)?.[1]
+  expect(themeListener).toBeDefined()
+  harness.nativeTheme.themeSource = 'system'
+  themeListener!({ sender: window.webContents, senderFrame: { url: 'about:srcdoc' } }, 'dark')
+  expect(harness.nativeTheme.themeSource).toBe('system')
+  themeListener!({ sender: window.webContents, senderFrame: window.webContents.mainFrame }, 'dark')
+  expect(harness.nativeTheme.themeSource).toBe('dark')
 })

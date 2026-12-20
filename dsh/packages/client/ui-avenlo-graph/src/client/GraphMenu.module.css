@@ -1,7 +1,4 @@
-/* Node context menu. MenuSurface owns the translucent menu material, the
- * backdrop filter, and the compact radius; this sheet owns the fixed corner
- * anchor, elevation, and rows (the same metrics as the shared menu items). */
-
+/* Node context menu. MenuSurface owns the translucent menu material, backdrop filter, and compact radius. */
 .menu {
   position: fixed;
   z-index: 1100;
@@ -17,8 +14,6 @@
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 20px;
-  /* Programmatic focus makes Escape work from the surface itself; the ring
-   * would otherwise outline the whole card before any row is focused. */
   outline: none;
 }
 
@@ -32,11 +27,7 @@
   white-space: nowrap;
 }
 
-.separator {
-  height: 0.5px;
-  margin: 3px 2px;
-  background: var(--dsw-alias-border-l2);
-}
+.separator { height: 0.5px; margin: 3px 2px; background: var(--dsw-alias-border-l2); }
 
 .item {
   display: flex;
@@ -56,12 +47,7 @@
   cursor: pointer;
 }
 
-/* Arrow/Tab focus keeps the hover fill instead of the browser ring, matching
- * the shared menu cell. */
-.item:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover);
-  outline: none;
-}
+.item:focus-visible { background: var(--dsw-alias-interactive-bg-hover); outline: none; }
 
 .itemIcon {
   display: inline-flex;
@@ -73,30 +59,12 @@
   color: var(--dsw-alias-menu-icon);
 }
 
-.itemIcon svg {
-  width: 14px;
-  height: 14px;
-}
-
-.danger {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.danger .itemIcon {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.danger:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover-danger);
-  outline: none;
-}
+.itemIcon svg { width: 14px; height: 14px; }
+.danger,
+.danger .itemIcon { color: var(--dsw-alias-state-error-primary); }
+.danger:focus-visible { background: var(--dsw-alias-interactive-bg-hover-danger); outline: none; }
 
 @media (hover: hover) and (pointer: fine) {
-  .item:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-
-  .danger:hover {
-    background: var(--dsw-alias-interactive-bg-hover-danger);
-  }
+  .item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  .danger:hover { background: var(--dsw-alias-interactive-bg-hover-danger); }
 }

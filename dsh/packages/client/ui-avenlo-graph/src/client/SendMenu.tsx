@@ -1,9 +1,10 @@
 /** Pick the target Session and what the graph prompt asks the model to do. */
-import { isImeComposing, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import { createPortal } from 'react-dom'
-import { moveMenuFocus } from './graph-tab-helpers.ts'
+import { clampOverlayMenu, moveMenuFocus } from './graph-tab-helpers.ts'
+import { useOverlayMenuDismiss } from './useOverlayMenuDismiss.ts'
 import css from './SendMenu.module.css'
 
 export type SendIntent = 'ask' | 'edit'
@@ -44,7 +45,6 @@ export interface SendMenuProps {
 
 const MENU_WIDTH = 260
 const MENU_HEIGHT = 360
-const VIEWPORT_MARGIN = 8
 const RELATIVE_TIME = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'narrow' })
 
 /** Coarse recency label; identical titles stay distinguishable in the list. */
@@ -56,14 +56,6 @@ function relativeTime(updatedAt: number): string {
   return RELATIVE_TIME.format(-Math.round(hours / 24), 'day')
 }
 
-function clamp(x: number, y: number): { left: number; top: number } {
-  if (typeof window === 'undefined') return { left: x, top: y }
-  return {
-    left: Math.max(VIEWPORT_MARGIN, Math.min(x, window.innerWidth - MENU_WIDTH - VIEWPORT_MARGIN)),
-    top: Math.max(VIEWPORT_MARGIN, Math.min(y, window.innerHeight - MENU_HEIGHT - VIEWPORT_MARGIN)),
-  }
-}
-
 /** Anchored menu: choose a target Session, then the intent sent to it. */
 export function SendMenu({
   x, y, labels, groups, targetId, onTargetChange, onPick, onClose,
@@ -71,50 +63,24 @@ export function SendMenu({
   const menuRef = useRef<HTMLDivElement>(null)
   const targetButtonRef = useRef<HTMLButtonElement>(null)
   const listboxRef = useRef<HTMLDivElement>(null)
-  const previousFocusRef = useRef<HTMLElement | null>(null)
   const [targetsOpen, setTargetsOpen] = useState(false)
   const targetsOpenRef = useRef(targetsOpen)
   targetsOpenRef.current = targetsOpen
-  const { left, top } = clamp(x, y)
+  const { left, top } = clampOverlayMenu(x, y, MENU_WIDTH, MENU_HEIGHT)
   const current = groups.flatMap(group => group.sessions).find(target => target.sessionId === targetId)
 
-  useEffect(() => {
-    const onPointerDown = (event: MouseEvent): void => {
-      if (menuRef.current?.contains(event.target as Node) !== true) onClose()
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      if (targetsOpenRef.current) {
-        setTargetsOpen(false)
-        targetButtonRef.current?.focus({ preventScroll: true })
-        return
-      }
-      onClose()
-      const prev = previousFocusRef.current
-      if (prev !== null && prev.isConnected) prev.focus({ preventScroll: true })
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [onClose])
-
-  useEffect(() => {
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    menuRef.current?.focus({ preventScroll: true })
-    return () => {
-      const prev = previousFocusRef.current
-      const active = document.activeElement
-      const shouldRestore = active === null || active === document.body || menuRef.current?.contains(active) === true
-      if (prev !== null && prev.isConnected && shouldRestore) {
-        prev.focus({ preventScroll: true })
-      }
-    }
-  }, [])
+  useOverlayMenuDismiss({
+    open: true,
+    menuRef,
+    onClose,
+    restorePreviousFocus: true,
+    onBeforeEscape: () => {
+      if (!targetsOpenRef.current) return false
+      setTargetsOpen(false)
+      targetButtonRef.current?.focus({ preventScroll: true })
+      return true
+    },
+  })
 
   useEffect(() => {
     if (!targetsOpen) return

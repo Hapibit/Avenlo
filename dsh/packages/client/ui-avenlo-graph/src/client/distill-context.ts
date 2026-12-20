@@ -3,6 +3,7 @@
 /** Sanitized explain-lab distillation payload awaiting merge in the right-side graph workbench. */
 export interface PendingDistillContext {
   readonly sessionId: string
+  readonly distillId?: string
   readonly title: string
   readonly state?: string
   readonly receivedAt: number
@@ -47,8 +48,14 @@ export function recordPendingDistillContext(detail: unknown): PendingDistillCont
   const title = cleanSingleLine(record.title, MAX_TITLE_CHARS)
   if (sessionId.length === 0 || title.length === 0) return undefined
   const state = cleanSingleLine(record.state, MAX_STATE_CHARS)
+  const distillId = cleanSingleLine(record.distillId, 128)
   const existing = pendingBySession.get(sessionId)
-  if (existing !== undefined && existing.title === title && (existing.state ?? '') === state) {
+  if (
+    existing !== undefined
+    && existing.title === title
+    && (existing.state ?? '') === state
+    && (existing.distillId ?? '') === distillId
+  ) {
     // Refresh recency in Map insertion order without emitting a redundant UI update.
     pendingBySession.delete(sessionId)
     pendingBySession.set(sessionId, existing)
@@ -56,6 +63,7 @@ export function recordPendingDistillContext(detail: unknown): PendingDistillCont
   }
   const entry: PendingDistillContext = {
     sessionId,
+    ...(distillId.length > 0 ? { distillId } : {}),
     title,
     ...(state.length > 0 ? { state } : {}),
     receivedAt: Date.now(),
@@ -79,8 +87,14 @@ export function recordPendingDistillContext(detail: unknown): PendingDistillCont
  */
 export function clearPendingDistillContextFromEvent(detail: unknown): void {
   if (detail === null || typeof detail !== 'object' || Array.isArray(detail)) return
-  const sessionId = cleanSingleLine((detail as Record<string, unknown>).sessionId, 128)
+  const record = detail as Record<string, unknown>
+  const sessionId = cleanSingleLine(record.sessionId, 128)
   if (sessionId.length === 0) return
+  const distillId = cleanSingleLine(record.distillId, 128)
+  if (distillId.length > 0) {
+    const existing = pendingBySession.get(sessionId)
+    if (existing === undefined || existing.distillId !== distillId) return
+  }
   clearPendingDistillContext(sessionId)
 }
 

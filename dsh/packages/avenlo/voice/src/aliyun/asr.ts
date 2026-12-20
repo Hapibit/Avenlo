@@ -83,6 +83,16 @@ export function isAliyunSocketCloseTimeoutError(error: unknown): boolean {
     || (error instanceof Error && error.message === ALIYUN_SOCKET_CLOSE_TIMEOUT_MESSAGE)
 }
 
+function terminateSocketBestEffort(socket: VoiceSocket, scope: string): void {
+  try {
+    socket.terminate?.()
+  } catch (error) {
+    if (error instanceof TypeError || error instanceof ReferenceError) {
+      console.warn(`[avenlo-voice] ${scope}:`, error)
+    }
+  }
+}
+
 /** 跟踪一次关闭，只有收到 close 才视为关闭完成；超时强杀半开连接。 */
 export function trackClose(socket: VoiceSocket): () => Promise<void> {
   let closed = false
@@ -118,11 +128,7 @@ export function trackClose(socket: VoiceSocket): () => Promise<void> {
       timer = setTimeout(() => {
         timer = undefined
         ensureErrorAbsorber()
-        try {
-          socket.terminate?.()
-        } catch {
-          // Best-effort forced teardown for half-open inference sockets.
-        }
+        terminateSocketBestEffort(socket, 'half-open inference socket terminate failed')
         rejectClose(new AliyunSocketCloseTimeoutError())
       }, 2_500)
       try {
@@ -138,11 +144,7 @@ export function trackClose(socket: VoiceSocket): () => Promise<void> {
         }
       } catch {
         ensureErrorAbsorber()
-        try {
-          socket.terminate?.()
-        } catch {
-          // Best-effort forced teardown after close() throws.
-        }
+        terminateSocketBestEffort(socket, 'inference socket fallback terminate failed')
         clearTimeout(timer)
         timer = undefined
         rejectClose(new Error('Aliyun socket close failed'))
@@ -155,8 +157,10 @@ export function trackClose(socket: VoiceSocket): () => Promise<void> {
 /** 非预期 ASR 连接中断的默认有界指数退避毫秒序列。 */
 export const ASR_RECONNECT_DELAYS_MS = [250, 1_000, 3_000] as const
 
-export interface AsrOptions extends SocketOptions {
+/** 阿里云流式 ASR 任务事件回调与连接选项。 */
+export interface AliyunAsrEvents extends SocketOptions {
   onFinal: (text: string, segmentId: string) => void
+  onPartial?: (text: string, segmentId: string) => void
   onSpeechStart?: (segmentId: string) => void
   onSpeechProgress?: (segmentId: string) => void
   /** 首次就绪后非预期中断时的自动重连退避毫秒序列（未设置时保持单次连接语义）。 */
@@ -164,6 +168,8 @@ export interface AsrOptions extends SocketOptions {
   /** 单次自动重连成功恢复 `task-started` 时的回调（attempt 从 1 开始）。 */
   onReconnected?: (attempt: number) => void
 }
+
+export type AsrOptions = AliyunAsrEvents
 
 /**
  * 建立流式识别任务。输入为 16 kHz 单声道 PCM16；须等 onReady 后发送。
@@ -186,13 +192,24 @@ export function createAliyunAsr(options: AsrOptions) {
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   const retiringCloses = new Set<Promise<void>>()
 
+  const clearTimers = (): void => {
+    clearTimeout(startupTimer)
+    clearTimeout(reconnectTimer)
+    startupTimer = undefined
+    reconnectTimer = undefined
+  }
+
   const retireCurrentSocket = (): void => {
     const closeFn = closeCurrent
     closeCurrent = undefined
     currentSocket = undefined
     currentReady = false
     if (closeFn !== undefined) {
-      const pending = closeFn().catch(() => undefined)
+      const pending = closeFn().catch((error: unknown) => {
+        if (error instanceof TypeError || error instanceof ReferenceError) {
+          console.warn('[avenlo-voice] retiring ASR socket cleanup failed:', error)
+        }
+      })
       retiringCloses.add(pending)
       void pending.finally(() => { retiringCloses.delete(pending) })
     }
@@ -202,10 +219,7 @@ export function createAliyunAsr(options: AsrOptions) {
     if (closed || closing) return
     closing = true
     closed = true
-    clearTimeout(startupTimer)
-    clearTimeout(reconnectTimer)
-    startupTimer = undefined
-    reconnectTimer = undefined
+    clearTimers()
     retireCurrentSocket()
     options.onError(error)
   }
@@ -259,7 +273,12 @@ export function createAliyunAsr(options: AsrOptions) {
           task: 'asr',
           function: 'recognition',
           model: 'qwen-audio-3.1-asr-flash-streaming',
-          parameters: { format: 'pcm', sample_rate: 16000 },
+          parameters: {
+            format: 'pcm',
+            sample_rate: 16000,
+            semantic_punctuation_enabled: true,
+            max_sentence_silence: 700,
+          },
           input: {},
         }))
       } catch (error) {
@@ -301,6 +320,7 @@ export function createAliyunAsr(options: AsrOptions) {
           if (partial.length > 0 && partial !== started.get(sentenceId)) {
             started.set(sentenceId, partial)
             options.onSpeechProgress?.(segmentId)
+            options.onPartial?.(partial, segmentId)
           }
           if (s.sentence_end === true && typeof s.text === 'string') {
             started.delete(sentenceId)
@@ -317,8 +337,7 @@ export function createAliyunAsr(options: AsrOptions) {
           if (finishing || delays.length === 0) {
             closing = true
             closed = true
-            clearTimeout(startupTimer)
-            clearTimeout(reconnectTimer)
+            clearTimers()
             retireCurrentSocket()
             options.onFinished?.()
           } else {
@@ -363,10 +382,7 @@ export function createAliyunAsr(options: AsrOptions) {
       closing = true
       closed = true
       currentReady = false
-      clearTimeout(startupTimer)
-      clearTimeout(reconnectTimer)
-      startupTimer = undefined
-      reconnectTimer = undefined
+      clearTimers()
       const activeClose = closeCurrent
       closeCurrent = undefined
       currentSocket = undefined

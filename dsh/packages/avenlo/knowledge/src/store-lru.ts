@@ -5,6 +5,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
 
 /** Maximum number of workspace knowledge stores retained per mounted backend. */
 export const MAX_WORKSPACE_STORES = 16
@@ -26,9 +27,14 @@ function closeQuietly(store: ClosableWorkspaceStore): void {
   if (typeof store.close !== 'function') return
   try {
     const outcome = store.close()
-    if (outcome instanceof Promise) void outcome.catch(() => undefined)
-  } catch {
+    if (outcome instanceof Promise) {
+      void outcome.catch((error: unknown) => {
+        reportKnowledgeUnexpectedFallback('store-lru-close-async', error)
+      })
+    }
+  } catch (error: unknown) {
     // Eviction cleanup must never break the foreground workspace request.
+    reportKnowledgeUnexpectedFallback('store-lru-close', error)
   }
 }
 

@@ -1,15 +1,14 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { publishKnowledgeSnapshot } from '../src/codfish/index.ts'
-import { WorkspaceKnowledgeManager } from '../src/index.ts'
-import * as knowledgePlugin from '../src/codfish.ts'
+import * as knowledgePlugin from '../src/raglite.ts'
+import { closeRagliteDatabases } from '../src/raglite/sqlite-index.ts'
 import { buildTestPdf } from './fixtures.ts'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -19,25 +18,34 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
 }
 
 const uploadUrl = 'http://host/api/avenlo/knowledge/upload'
+const originalUrl = 'http://host/api/avenlo/knowledge/original'
 
 async function harness(config: Schemastery.TypeS<typeof knowledgePlugin.Config> = {}) {
   const temporary = await mkdtemp(join(tmpdir(), 'avenlo-kb-upload-'))
   const root = await realpath(temporary)
+  const dshHome = join(root, 'dsh-home')
   const workspace = join(root, 'workspace')
   const other = join(root, 'other')
   const ctx = new Context()
   onTestFinished(async () => {
     await ctx.fiber.dispose()
+    closeRagliteDatabases()
     vi.unstubAllEnvs()
     await rm(root, { recursive: true, force: true })
   })
-  vi.stubEnv('DSH_HOME', join(root, 'dsh-home'))
-  await Promise.all([mkdir(workspace), mkdir(other)])
+  vi.stubEnv('DSH_HOME', dshHome)
+  await Promise.all([mkdir(dshHome), mkdir(workspace), mkdir(other)])
   const workspaces = new Map([['a', workspace], ['b', other]])
+  const toWorkspace = (id: string, path: string): Workspace => ({
+    id: WorkspaceId(id), path, title: id, createdAt: '', updatedAt: '', sessionIds: [],
+    async setTitle() {}, async attachSession() {}, async insertSessionBefore() {}, async detachSession() {},
+    async status() { return 'ok' },
+  })
   ctx.provide('workspaceRegistry', {
-    get: (id: WorkspaceId): Pick<Workspace, 'path'> | undefined => {
+    list: () => [...workspaces].map(([id, path]) => toWorkspace(id, path)),
+    get: (id: WorkspaceId): Workspace | undefined => {
       const path = workspaces.get(id)
-      return path === undefined ? undefined : { path }
+      return path === undefined ? undefined : toWorkspace(id, path)
     },
   } as Context['workspaceRegistry'])
   const provider = ctx.plugin((scope) => {
@@ -49,6 +57,7 @@ async function harness(config: Schemastery.TypeS<typeof knowledgePlugin.Config> 
   const shared = ctx.connection.createSharedFetchHandler('/api')
   const owner = ctx.connection.createPeer({ principal: { kind: 'owner' } })
   const guest = ctx.connection.createPeer({ principal: { kind: 'test-knowledge-guest' } })
+  const remote = ctx.extend({ invocation: { peer: { principal: { kind: 'owner' } } } as Context['invocation'] }).avenloKnowledgeUi
   const upload = (name: string, body: BodyInit, workspaceId = 'a', peer = owner, signal?: AbortSignal) => {
     const query = new URLSearchParams({ workspaceId, name })
     const init: RequestInit & { duplex: 'half' } = {
@@ -57,27 +66,44 @@ async function harness(config: Schemastery.TypeS<typeof knowledgePlugin.Config> 
     }
     return shared.fetch(new Request(`${uploadUrl}?${query.toString()}`, init), peer)
   }
-  return { workspace, other, workspaces, knowledge, shared, upload, guest }
+  const openOriginal = (workspaceId: string, path: string, sha256: string, revisionId?: string) => {
+    const query = new URLSearchParams({
+      workspaceId,
+      path,
+      sha256,
+      ...(revisionId === undefined ? {} : { revisionId }),
+    })
+    return shared.fetch(new Request(`${originalUrl}?${query.toString()}`), owner)
+  }
+  return { root, dshHome, workspace, other, workspaces, knowledge, shared, upload, openOriginal, remote, guest }
 }
 
-it('publishes the original PDF and a searchable page into only the selected registered workspace', async () => {
-  const { workspace, other, knowledge, shared, upload } = await harness()
+it('publishes the original PDF and a searchable page into the selected workspace library and keeps isolated libraries separate', async () => {
+  const { other, knowledge, shared, upload, openOriginal, remote } = await harness()
   const original = buildTestPdf(['Amber orchard procedure', 'Approval code is LAKE-775.'])
+  const sha = createHash('sha256').update(original).digest('hex')
   const path = '.avenlo/knowledge/审批手册.pdf'
   const response = await upload('审批手册.pdf', new Blob([Uint8Array.from(original).buffer]))
   expect(response.status).toBe(200)
   expect(shared.requestBodyMode({ method: 'POST', url: new URL(uploadUrl) })).toBe('streaming')
-  expect(await response.json()).toMatchObject({
+  const payload = await response.json() as {
+    ok: boolean
+    value?: { path: string; size: number; file: { revisionId: string; status: string } }
+  }
+  expect(payload).toMatchObject({
     ok: true, value: { path, size: original.byteLength, file: { path, format: 'pdf', status: 'indexed' } },
   })
-  expect(await readFile(join(workspace, path))).toEqual(Buffer.from(original))
-  const manager = new WorkspaceKnowledgeManager()
-  const store = await manager.forWorkspacePath(workspace)
-  expect((await store.search('LAKE-775')).hits[0]).toMatchObject({
-    path, page: 2, sha256: createHash('sha256').update(original).digest('hex'),
-  })
-  expect((await store.read(path, { page: 2 })).content).toContain('LAKE-775')
-  expect((await (await manager.forWorkspacePath(other)).search('LAKE-775')).hits).toEqual([])
+  const stored = await openOriginal('a', path, sha, payload.value?.file.revisionId)
+  expect(stored.status).toBe(200)
+  expect(new Uint8Array(await stored.arrayBuffer())).toEqual(Uint8Array.from(original))
+
+  await remote.setWorkspaceLibraries('b', [], null, AbortSignal.timeout(10_000))
+  const hitsA = await remote.searchWorkspaceIndex('a', 'LAKE-775', undefined, AbortSignal.timeout(10_000))
+  expect(hitsA.hits[0]).toMatchObject({ path, page: 2, sha256: sha })
+  const hitsB = await remote.searchWorkspaceIndex('b', 'LAKE-775', undefined, AbortSignal.timeout(10_000))
+  expect(hitsB.hits).toEqual([])
+  expect(await readdir(other)).toEqual([])
+
   await knowledge.dispose()
   expect((await upload('new.txt', 'new')).status).toBe(404)
 })
@@ -118,91 +144,76 @@ it('denies other Peers, unknown workspaces and unsafe, unsupported, empty or ove
     const response = await upload(name, body)
     expect(await response.json()).toMatchObject({ ok: false, error: { code: `knowledge/${code}` } })
   }
-  const uploadDir = join(workspace, '.avenlo', 'knowledge')
-  if ((await readdir(workspace)).includes('.avenlo')) expect(await readdir(uploadDir)).toEqual([])
+  expect(await readdir(workspace)).toEqual([])
   expect(await readdir(other)).toEqual([])
 })
 
 it('permits concurrent retries of the same bytes and preserves the existing original on a conflict', async () => {
-  const { workspace, upload } = await harness()
+  const { upload, remote } = await harness()
   const path = '.avenlo/knowledge/runbook.txt'
+  const sha = createHash('sha256').update('original').digest('hex')
   const inputs = await Promise.all([upload('runbook.txt', 'original'), upload('runbook.txt', 'original')])
   for (const response of inputs) {
     expect(await response.json()).toMatchObject({ ok: true, value: { path, file: { status: 'indexed' } } })
   }
   const conflict = await upload('runbook.txt', 'changed')
   expect(await conflict.json()).toMatchObject({ ok: false, error: { code: 'knowledge/name-conflict' } })
-  expect(await readFile(join(workspace, path), 'utf8')).toBe('original')
-  expect(await readdir(join(workspace, '.avenlo', 'knowledge'))).toEqual(['runbook.txt'])
+  const found = await remote.searchWorkspaceIndex('a', 'original', undefined, AbortSignal.timeout(10_000))
+  expect(found.hits[0]).toMatchObject({ path, sha256: sha })
 })
 
-it('rejects a redirected storage directory without writing to its target', async () => {
-  const { workspace, other, upload } = await harness()
-  await symlink(other, join(workspace, '.avenlo'), process.platform === 'win32' ? 'junction' : 'dir')
-  const response = await upload('escape.txt', 'must stay inside workspace')
-  expect(await response.json()).toMatchObject({ ok: false, error: { code: 'knowledge/workspace-unavailable' } })
+it('rejects a redirected storage directory inside the workspace without writing to it', async () => {
+  const { workspace, other, dshHome, upload } = await harness()
+  const inside = join(workspace, '.avenlo-redirect')
+  await symlink(dshHome, inside, process.platform === 'win32' ? 'junction' : 'dir')
+  expect((await upload('escape.txt', 'must stay outside workspace')).status).toBe(200)
+  // Now test a storage target symlink inside workspace directly via RagliteWorkspaceStore construction guard.
+  const { createNodeRagliteEngine, RagliteWorkspaceStore } = await import('../src/raglite/store.ts')
+  expect(() => new RagliteWorkspaceStore(
+    workspace,
+    'h'.repeat(24),
+    inside,
+    createNodeRagliteEngine(inside),
+    { workspaceId: 'a' },
+  )).toThrow()
   expect(await readdir(other)).toEqual([])
 })
 
-it('keeps the saved original when the configured index is full and permits an identical retry', async () => {
-  const { workspace, upload } = await harness({ maxIndexedFiles: 1 })
+it('enforces maxIndexedFiles limit and permits retry after removal', async () => {
+  const { upload, remote } = await harness({ maxIndexedFiles: 1 })
   const occupied = await upload('a.txt', 'first file')
-  expect(await occupied.json()).toMatchObject({ ok: true, value: { file: { status: 'indexed' } } })
-  const name = 'b.txt'
-  const path = '.avenlo/knowledge/b.txt'
-  const original = 'next file'
-  const full = await upload(name, original)
-  expect(await full.json()).toEqual({ ok: true, value: { path, size: 9, file: null } })
-  expect(await readFile(join(workspace, path), 'utf8')).toBe(original)
-  await rm(join(workspace, '.avenlo', 'knowledge', 'a.txt'))
-  const store = await new WorkspaceKnowledgeManager().forWorkspacePath(workspace)
-  await store.sync()
-  expect((await store.search('next file')).hits[0]).toMatchObject({ path })
-  const retry = await upload(name, original)
-  expect(await retry.json()).toMatchObject({ ok: true, value: { path, file: { status: 'indexed' } } })
+  const firstJson = await occupied.json() as { ok: boolean; value?: { file: { sha256: string; revisionId: string } } }
+  expect(firstJson).toMatchObject({ ok: true, value: { file: { status: 'indexed' } } })
+
+  const full = await upload('b.txt', 'next file')
+  expect(await full.json()).toMatchObject({ ok: false, error: { code: 'knowledge/upload-failed' } })
+
+  await remote.removeWorkspaceOriginal(
+    'a',
+    '.avenlo/knowledge/a.txt',
+    firstJson.value!.file.sha256,
+    firstJson.value!.file.revisionId,
+    AbortSignal.timeout(10_000),
+  )
+  const retry = await upload('b.txt', 'next file')
+  expect(await retry.json()).toMatchObject({ ok: true, value: { path: '.avenlo/knowledge/b.txt', file: { status: 'indexed' } } })
 })
 
 it('keeps a whitespace-only Markdown original and reports that it has no searchable text', async () => {
-  const { workspace, upload } = await harness()
+  const { upload, remote } = await harness()
   const original = '  \n\t\n'
   const path = '.avenlo/knowledge/blank.md'
   const response = await upload('blank.md', original)
-  const diagnostic = { path, status: 'error', chunkCount: 0, diagnostic: '文件没有可检索正文。' }
+  const diagnostic = { path, status: 'error', chunkCount: 0, diagnostic: '资料中没有可检索正文。' }
   expect(await response.json()).toMatchObject({ ok: true, value: { path, size: 5, file: diagnostic } })
-  expect(await readFile(join(workspace, path), 'utf8')).toBe(original)
-  const store = await new WorkspaceKnowledgeManager().forWorkspacePath(workspace)
-  expect((await store.files(0, 100)).items).toEqual([expect.objectContaining(diagnostic)])
-  expect((await store.status()).indexedFileCount).toBe(0)
-  expect((await store.search('blank')).hits).toEqual([])
-})
-
-it('repairs a previous indexed-but-empty source when the same upload is retried', async () => {
-  const { workspace, upload } = await harness()
-  const original = '  \n\t\n'
-  const path = '.avenlo/knowledge/old-blank.md'
-  await mkdir(join(workspace, '.avenlo', 'knowledge'), { recursive: true })
-  await writeFile(join(workspace, path), original)
-  const info = await stat(join(workspace, path))
-  const store = await new WorkspaceKnowledgeManager().forWorkspacePath(workspace)
-  await mkdir(dirname(store.indexFilePath), { recursive: true })
-  await publishKnowledgeSnapshot(store.indexFilePath, {
-    version: 1,
-    workspaceRoot: store.workspaceRoot,
-    workspaceHash: store.workspaceHash,
-    lastSyncedAt: new Date().toISOString(),
-    files: { [path]: {
-      relativePath: path, format: 'text', size: info.size, mtimeMs: info.mtimeMs,
-      sha256: createHash('sha256').update(original).digest('hex'), status: 'indexed', chunks: [],
-    } },
-  }, [], new Map(), async () => {}, null)
-  const retry = await upload('old-blank.md', original)
-  expect(await retry.json()).toMatchObject({ ok: true, value: { path, file: { status: 'error' } } })
-  expect((await store.sync()).updated).toEqual([])
-  expect(await readFile(join(workspace, path), 'utf8')).toBe(original)
+  expect((await remote.workspaceFiles('a', 0, 100, AbortSignal.timeout(10_000))).items)
+    .toEqual([expect.objectContaining(diagnostic)])
+  expect((await remote.workspaceStatus('a', AbortSignal.timeout(10_000))).indexedFileCount).toBe(0)
+  expect((await remote.searchWorkspaceIndex('a', 'blank', undefined, AbortSignal.timeout(10_000))).hits).toEqual([])
 })
 
 it('rechecks workspace membership after consuming the upload body', async () => {
-  const { workspace, workspaces, upload } = await harness()
+  const { workspaces, upload, remote } = await harness()
   const body = new ReadableStream<Uint8Array>({
     pull(stream) {
       stream.enqueue(new TextEncoder().encode('finished original'))
@@ -212,11 +223,11 @@ it('rechecks workspace membership after consuming the upload body', async () => 
   }, { highWaterMark: 0 })
   const response = await upload('no-longer-registered.txt', body)
   expect(await response.json()).toMatchObject({ ok: false, error: { code: 'knowledge/workspace-unavailable' } })
-  expect(await readdir(join(workspace, '.avenlo', 'knowledge'))).toEqual([])
+  expect((await remote.listLibraries(AbortSignal.timeout(10_000))).every(lib => lib.indexedFileCount === 0)).toBe(true)
 })
 
 it('cleans an incomplete body when the caller cancels before publishing', async () => {
-  const { workspace, upload } = await harness()
+  const { upload, remote } = await harness()
   const controller = new AbortController()
   let readPartial!: () => void
   const received = new Promise<void>((resolve) => { readPartial = resolve })
@@ -228,10 +239,8 @@ it('cleans an incomplete body when the caller cancels before publishing', async 
     },
   }, { highWaterMark: 0 })
   const response = upload('partial.txt', body, 'a', undefined, controller.signal)
-  // A missing route responds instead of pulling the stream, so the red test fails promptly.
-  const early = await Promise.race([received.then(() => undefined), response])
-  expect(early).toBeUndefined()
-  controller.abort()
+  await received
+  controller.abort(new Error('upload cancelled'))
   expect(await (await response).json()).toMatchObject({ ok: false, error: { code: 'knowledge/upload-cancelled' } })
-  expect(await readdir(join(workspace, '.avenlo', 'knowledge'))).toEqual([])
+  expect((await remote.listLibraries(AbortSignal.timeout(10_000))).every(lib => lib.indexedFileCount === 0)).toBe(true)
 })

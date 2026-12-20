@@ -1,6 +1,6 @@
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type { WorkspaceKnowledgeAccessManager } from './access.ts'
+import { DEFAULT_MAX_FILE_BYTES, type WorkspaceKnowledgeAccessManager } from './access.ts'
 import { registerWorkspaceKnowledge } from './mount.ts'
 import { normalizeRagflowEndpoint, RagflowApi } from './ragflow/api.ts'
 import {
@@ -8,8 +8,6 @@ import {
 } from './ragflow/connection.ts'
 import { RagflowWorkspaceStore, RagflowWorkspaceUnavailable } from './ragflow/store.ts'
 import { BoundedWorkspaceStores, isWorkspaceStillRegistered, MAX_WORKSPACE_STORES } from './store-lru.ts'
-
-const DEFAULT_MAX_FILE_BYTES = 100 * 1024 * 1024
 
 const ragflowConfig = z.object({
   endpoint: z.string(),

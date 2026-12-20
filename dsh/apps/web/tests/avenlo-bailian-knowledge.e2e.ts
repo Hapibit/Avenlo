@@ -1,4 +1,4 @@
-/** Avenlo's shipped Alibaba chat route and opt-in Codfish knowledge/voice compatibility acceptance. */
+/** Avenlo's shipped Alibaba chat route and knowledge/voice acceptance. */
 import { createHash, randomInt } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -157,16 +157,22 @@ function verifyRetrieval(events: readonly SessionEvent[], filename: string, cont
 
 async function verifyUploadedEmbedding(home: string, filename: string, content: string): Promise<void> {
   const dir = join(home, 'avenlo', 'knowledge')
-  const indexes = (await readdir(dir, { recursive: true })).filter(path => path.endsWith('codfish-v1.2.6.sqlite'))
+  const indexes = (await readdir(dir, { recursive: true })).filter(path => path.endsWith('raglite-sqlite-v1.sqlite'))
   expect(indexes).toHaveLength(1)
   const db = new DatabaseSync(join(dir, indexes[0]!), { readOnly: true })
   try {
-    expect(db.prepare('SELECT embedding_model FROM codfish_index_state').get()?.embedding_model)
-      .toBe(JSON.stringify(['bailian', 'beijing', 'text-embedding-v4', 1024]))
-    const actual = db.prepare('SELECT length(model_vector) AS bytes FROM codfish_chunks WHERE source_path=? AND source_sha=?')
-      .all('.avenlo/knowledge/' + filename, createHash('sha256').update(content).digest('hex'))
+    const actual = db.prepare(`
+      SELECT e.model_key, length(e.vector) AS bytes
+      FROM raglite_embeddings e
+      JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
+      JOIN raglite_documents d ON d.doc_id = c.doc_id
+      WHERE d.path = ? AND d.sha256 = ?
+    `).all('.avenlo/knowledge/' + filename, createHash('sha256').update(content).digest('hex'))
     expect(actual.length).toBeGreaterThan(0)
-    expect(actual.every(row => row.bytes === 1024 * Float32Array.BYTES_PER_ELEMENT)).toBe(true)
+    expect(actual.every(row =>
+      row.model_key === JSON.stringify(['bailian', 'beijing', 'text-embedding-v4', 1024])
+      && row.bytes === 1024 * Float32Array.BYTES_PER_ELEMENT,
+    )).toBe(true)
   } finally {
     db.close()
   }
@@ -177,7 +183,7 @@ const voiceOnly = process.env.AVENLO_BAILIAN_LIVE_FOCUS === 'voice'
 
 it.runIf(live)(voiceOnly
   ? 'uses explicit Codfish to verify a real Bailian spoken answer and citation'
-  : 'uses explicit Codfish to answer distinct text and spoken questions with real Bailian services in one chat', async () => {
+  : 'uses shipped RAGLite to answer distinct text and spoken questions with real Bailian services in one chat', async () => {
   const wavPath = process.env.AVENLO_BAILIAN_QUESTION_WAV
   const evidenceDir = process.env.AVENLO_BAILIAN_EVIDENCE_DIR
   if (!wavPath || !evidenceDir) throw new Error('Provide a synthetic duty-manual question WAV and an evidence directory')
@@ -190,7 +196,7 @@ it.runIf(live)(voiceOnly
   const savedRoute = voiceMode === 'omni' && process.env.AVENLO_BAILIAN_USE_SAVED_OMNI_ROUTE === '1'
     ? await readStoredProviderConfig() : undefined
   const scaffold = await launchWebScaffold({
-    harnessHome: home, firstUse: true, knowledgeBackend: 'codfish',
+    harnessHome: home, firstUse: true, knowledgeBackend: 'raglite',
     ...(credentialFile === undefined ? {} : { readOnlyBailianCredentialFile: credentialFile }),
   })
   onTestFinished(() => scaffold.close())

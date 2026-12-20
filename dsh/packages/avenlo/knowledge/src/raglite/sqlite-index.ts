@@ -1,6 +1,5 @@
 /**
  * Cross-platform `node:sqlite` + BM25F FTS5 + dense vector + RRF index for RAGLite workspace revisions.
- * Eliminates external CPython/DuckDB subprocesses while preserving revision-scoped retrieval, v1->v2 migration, and adjacent support.
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/raglite/sqlite-index
  */
 
@@ -8,8 +7,6 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, statSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import { throwIfWorkerAborted, WorkerTaskAbortedError } from '../codfish/search.ts'
-import { normalizeVector } from '../codfish/tokenize.ts'
 import {
   buildBilingualQueryConcepts,
   detectExactQueryIntent,
@@ -19,7 +16,39 @@ import {
   isStructuralTocChunk,
   isTocQuery,
 } from '../bm25.ts'
+import { reportKnowledgeUnexpectedFallback } from '../events.ts'
+import { throwIfCancelledView, throwIfWorkerAborted, WorkerTaskAbortedError } from '../shared/abort.ts'
+import { pickDefined } from '../shared/utils.ts'
+import {
+  createFloat32Scratch,
+  decodeBlobIntoFloat32,
+  dotProduct4Way,
+  encodeFloat32Vector,
+  type Float32Scratch,
+  normalizeVector,
+  scoreFloat32Blob,
+  TopKMinHeap,
+} from '../shared/vector.ts'
 import type { KnowledgeChunk, KnowledgeFileFormat, KnowledgeSearchHit } from '../types.ts'
+import { collectCorpusLexicalHits } from './corpus-and-expr.ts'
+import {
+  estimateSq8MatrixBytes,
+  getRagliteSq8VectorCacheStats,
+  getValidSq8VectorCacheEntry,
+  hasSq8VectorCacheForDb,
+  invalidateSq8VectorCache,
+  MAX_SQ8_VECTOR_CACHE_BYTES,
+  quantizeFloat32IntoSq8,
+  recordSq8CoarseSelection,
+  removeDocFromSq8Cache,
+  scoreSq8VectorBlock,
+  setSq8VectorCacheEntry,
+  type Sq8DocVectorBlock,
+  type Sq8VectorMatrixCacheEntry,
+  upsertDocInSq8Cache,
+} from './sq8-vector-cache.ts'
+
+export { dotProduct4Way, getRagliteSq8VectorCacheStats, TopKMinHeap }
 
 const RAGLITE_APP_ID = 0x4156524c
 /** Current monotonic SQLite user_version for the 3-column BM25F RAGLite schema. */
@@ -32,6 +61,7 @@ export class RagliteSchemaError extends Error {
     this.name = 'RagliteSchemaError'
   }
 }
+
 const MAX_VECTOR_CACHE_ENTRIES = 8
 const MAX_VECTOR_CACHE_BYTES = 32 * 1024 * 1024
 const MAX_CHUNK_CACHE_BYTES = 16 * 1024 * 1024
@@ -43,9 +73,11 @@ const VECTOR_CANCEL_CHECK_INTERVAL = 512
 const MAX_FTS_QUERY_TOKENS = 128
 const MAX_RERANK_CANDIDATE_CHARS = 1_800
 const MAX_DOC_ID_CACHE_ENTRIES = 16_384
+const QUERY_PLAN_CACHE_MAX = 64
 const MMR_NEAR_DUP_JACCARD_THRESHOLD = 0.80
 const MMR_REDUNDANCY_PENALTY = 0.45
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1
+const MAX_SUPPORTING_ITEMS = 2
+const MAX_SUPPORTING_CONTEXT_CHARS = 1_200
 
 const BM25F_K1 = 1.2
 const BM25F_WEIGHT_PATH = 3.0
@@ -61,7 +93,16 @@ const RAW_TOKEN_PATTERN =
 const COMPOUND_QUERY = /例外|但书|分别|同时|以及|还需|还要|并且|一并|两种情况|\b(?:exception|exceptions|unless|both|and also)\b/iu
 const FORWARD_REFERENCE = /下(?:一)?页|下一段|下段|\bnext (?:page|paragraph)\b/iu
 const BACKWARD_REFERENCE = /上(?:一)?页|上一段|上段|\bprevious (?:page|paragraph)\b/iu
-const VALID_FORMATS = new Set<KnowledgeFileFormat>(['pdf', 'docx', 'pptx', 'xlsx', 'csv', 'tsv', 'text'])
+const FULLWIDTH_OR_COMPAT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
+const FORMAT_BY_NAME: ReadonlyMap<string, KnowledgeFileFormat> = new Map([
+  ['pdf', 'pdf'],
+  ['docx', 'docx'],
+  ['pptx', 'pptx'],
+  ['xlsx', 'xlsx'],
+  ['csv', 'csv'],
+  ['tsv', 'tsv'],
+  ['text', 'text'],
+])
 
 /** High-frequency Chinese function characters excluded from single-character `u<hex>` fallback tokens. */
 const STOP_HAN_CHARS: ReadonlySet<string> = new Set(
@@ -189,6 +230,25 @@ export interface RagliteWorkerSearchResult {
   readonly retrievalMode: 'lexical' | 'hybrid' | 'vector'
 }
 
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const existing = map.get(key)
+  if (existing !== undefined && map.size > 1) {
+    map.delete(key)
+    map.set(key, existing)
+  }
+  return existing
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) map.delete(key)
+  while (map.size >= maxEntries) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+  map.set(key, value)
+}
+
 const docIdCache = new Map<string, string>()
 
 function sha256Text(value: string): string {
@@ -200,36 +260,34 @@ function resolveDocId(path: string, sha256: string): string {
   const cached = docIdCache.get(key)
   if (cached !== undefined) return cached
   const docId = sha256Text(key)
-  if (docIdCache.size >= MAX_DOC_ID_CACHE_ENTRIES) {
-    const oldestKey = docIdCache.keys().next().value
-    if (oldestKey !== undefined) {
-      docIdCache.delete(oldestKey)
-    }
-  }
-  docIdCache.set(key, docId)
+  lruSet(docIdCache, key, docId, MAX_DOC_ID_CACHE_ENTRIES)
   return docId
 }
 
-function throwIfCancelledView(cancelView?: Int32Array): void {
-  if (cancelView !== undefined && Atomics.load(cancelView, 0) !== 0) {
-    throw new WorkerTaskAbortedError()
-  }
-}
-
-function isFormat(value: unknown): value is KnowledgeFileFormat {
-  return typeof value === 'string' && VALID_FORMATS.has(value as KnowledgeFileFormat)
+function parseFormat(value: unknown): KnowledgeFileFormat | undefined {
+  return typeof value === 'string' ? FORMAT_BY_NAME.get(value) : undefined
 }
 
 function hexEncodeTerm(prefix: 't' | 's' | 'u', raw: string): string {
   return `${prefix}${Buffer.from(raw, 'utf8').toString('hex')}`
 }
 
+function fastLowerNfkcRaw(text: string): string {
+  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC') : text
+}
+
+function fastLowerNfkc(text: string): string {
+  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC').toLowerCase() : text.toLowerCase()
+}
+
+function splitDelimitedParts(compound: string): string[] {
+  if (!compound.includes('.') && !compound.includes('-') && !compound.includes('/')) return []
+  return compound.split(/[.\-/]/u).filter(part => part.length >= 2 && part !== compound)
+}
+
 function splitCompoundSubparts(rawWord: string): string[] {
-  const underscoreSegments = rawWord
-    .split('_')
-    .map(seg => seg.toLowerCase())
-    .filter(seg => seg.length > 0)
-  const camelAndDigitExpanded = rawWord
+  const underscoreSegs = rawWord.split('_').map(s => s.toLowerCase()).filter(s => s.length > 0)
+  const expanded = rawWord
     .replace(/_/g, ' ')
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
@@ -237,17 +295,39 @@ function splitCompoundSubparts(rawWord: string): string[] {
     .replace(/([0-9]+)([A-Za-z])/g, '$1 $2')
     .toLowerCase()
     .split(/\s+/)
-    .filter(part => part.length > 0)
+    .filter(p => p.length > 0)
   const lowerWhole = rawWord.toLowerCase()
   const out: string[] = []
   const seen = new Set<string>()
-  for (const part of [...underscoreSegments, ...camelAndDigitExpanded]) {
+  for (const part of [...underscoreSegs, ...expanded]) {
     if (part !== lowerWhole && !seen.has(part)) {
       seen.add(part)
       out.push(part)
     }
   }
   return out
+}
+
+function forEachHanNgram(
+  raw: string,
+  onSingle: (ch: string, isStop: boolean) => void,
+  onBigram: (bigram: string, bothStop: boolean) => void,
+  onMultiChar?: (ch: string, isStop: boolean) => void,
+): void {
+  const chars = Array.from(raw)
+  if (chars.length === 1) {
+    const ch = chars[0]
+    if (ch !== undefined) onSingle(ch, STOP_HAN_CHARS.has(ch))
+    return
+  }
+  for (let i = 0; i + 1 < chars.length; i += 1) {
+    const first = chars[i] ?? ''
+    const second = chars[i + 1] ?? ''
+    onBigram(`${first}${second}`, STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second))
+  }
+  if (onMultiChar !== undefined) {
+    for (const ch of chars) onMultiChar(ch, STOP_HAN_CHARS.has(ch))
+  }
 }
 
 /**
@@ -261,10 +341,7 @@ export function stripPathBasenameStem(filePath: string): string {
   const slashIdx = normalized.lastIndexOf('/')
   const base = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized
   const dotIdx = base.lastIndexOf('.')
-  if (dotIdx > 0) {
-    return base.slice(0, dotIdx)
-  }
-  return base
+  return dotIdx > 0 ? base.slice(0, dotIdx) : base
 }
 
 /**
@@ -275,78 +352,42 @@ export function stripPathBasenameStem(filePath: string): string {
 export function encodeRagliteIndexTokens(value: string): string {
   const normalized = value.normalize('NFKC')
   if (normalized.trim().length === 0) return ''
-  const matches = normalized.match(RAW_TOKEN_PATTERN) ?? []
-  const primaryTokens: string[] = []
+  const primary: string[] = []
   const pureStopBigrams: string[] = []
 
   for (const compound of extractCompoundIdentifiers(normalized)) {
-    primaryTokens.push(hexEncodeTerm('t', compound))
-    if (compound.includes('.') || compound.includes('-') || compound.includes('/')) {
-      for (const part of compound.split(/[.\-/]/u)) {
-        if (part.length >= 2 && part !== compound) {
-          primaryTokens.push(hexEncodeTerm('s', part))
-        }
-      }
-      const lastDot = compound.lastIndexOf('.')
-      const lastDash = compound.lastIndexOf('-')
-      const cut = Math.max(lastDot, lastDash)
-      if (cut > 1) {
-        const prefix = compound.slice(0, cut)
-        if (prefix.length >= 3 && prefix !== compound) {
-          primaryTokens.push(hexEncodeTerm('s', prefix))
-        }
-      }
+    primary.push(hexEncodeTerm('t', compound))
+    for (const part of splitDelimitedParts(compound)) primary.push(hexEncodeTerm('s', part))
+    const cut = Math.max(compound.lastIndexOf('.'), compound.lastIndexOf('-'))
+    if (cut > 1) {
+      const prefix = compound.slice(0, cut)
+      if (prefix.length >= 3 && prefix !== compound) primary.push(hexEncodeTerm('s', prefix))
     }
   }
 
-  for (const raw of matches) {
+  for (const raw of normalized.match(RAW_TOKEN_PATTERN) ?? []) {
     const lower = raw.toLowerCase()
     if (lower === 'c++' || lower === 'c#') {
-      primaryTokens.push(hexEncodeTerm('t', lower))
-      continue
-    }
-    if (lower === '.net') {
-      primaryTokens.push(hexEncodeTerm('t', '.net'))
-      primaryTokens.push(hexEncodeTerm('s', 'net'))
-      continue
-    }
-    if (HAN_RUN.test(raw)) {
-      const chars = Array.from(raw)
-      if (chars.length === 1) {
-        const ch = chars[0]
-        if (ch !== undefined) {
-          primaryTokens.push(hexEncodeTerm('t', ch))
-          if (!STOP_HAN_CHARS.has(ch)) {
-            primaryTokens.push(hexEncodeTerm('u', ch))
-          }
-        }
-      } else {
-        for (let i = 0; i + 1 < chars.length; i++) {
-          const first = chars[i] ?? ''
-          const second = chars[i + 1] ?? ''
-          const bigram = `${first}${second}`
-          if (STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second)) {
-            pureStopBigrams.push(hexEncodeTerm('t', bigram))
-          } else {
-            primaryTokens.push(hexEncodeTerm('t', bigram))
-          }
-        }
-        for (const ch of chars) {
-          if (!STOP_HAN_CHARS.has(ch)) {
-            primaryTokens.push(hexEncodeTerm('u', ch))
-          }
-        }
-      }
-      continue
-    }
-    primaryTokens.push(hexEncodeTerm('t', lower))
-    for (const subpart of splitCompoundSubparts(raw)) {
-      primaryTokens.push(hexEncodeTerm('s', subpart))
+      primary.push(hexEncodeTerm('t', lower))
+    } else if (lower === '.net') {
+      primary.push(hexEncodeTerm('t', '.net'), hexEncodeTerm('s', 'net'))
+    } else if (HAN_RUN.test(raw)) {
+      forEachHanNgram(
+        raw,
+        (ch, isStop) => {
+          primary.push(hexEncodeTerm('t', ch))
+          if (!isStop) primary.push(hexEncodeTerm('u', ch))
+        },
+        (bg, bothStop) => (bothStop ? pureStopBigrams : primary).push(hexEncodeTerm('t', bg)),
+        (ch, isStop) => { if (!isStop) primary.push(hexEncodeTerm('u', ch)) },
+      )
+    } else {
+      primary.push(hexEncodeTerm('t', lower))
+      for (const subpart of splitCompoundSubparts(raw)) primary.push(hexEncodeTerm('s', subpart))
     }
   }
 
-  const finalTokens = primaryTokens.length > 0 ? primaryTokens : pureStopBigrams
-  return finalTokens.join(' ')
+  return (primary.length > 0 ? primary : pureStopBigrams).join(' ')
 }
 
 function encodePathTokens(filePath: string): string {
@@ -354,10 +395,8 @@ function encodePathTokens(filePath: string): string {
 }
 
 function encodeSectionTokens(section: string | null | undefined, tableHeader: string | null | undefined): string {
-  const combined = [section, tableHeader]
-    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    .join('\n')
-  return encodeRagliteIndexTokens(combined)
+  const combined = [section, tableHeader].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+  return encodeRagliteIndexTokens(combined.join('\n'))
 }
 
 interface RagliteQueryPlan {
@@ -383,12 +422,9 @@ function encodeConceptFtsAtoms(variant: string): readonly string[] {
     if (!compoundTokens.includes(tok)) compoundTokens.push(tok)
   }
   if (compoundTokens.length === 1 && compoundTokens[0] !== undefined) {
-    const sTok = hexEncodeTerm('s', normalized.toLowerCase())
-    return [compoundTokens[0], sTok]
+    return [compoundTokens[0], hexEncodeTerm('s', normalized.toLowerCase())]
   }
-  if (compoundTokens.length > 1) {
-    return [`(${compoundTokens.slice(0, 6).join(' AND ')})`]
-  }
+  if (compoundTokens.length > 1) return [`(${compoundTokens.slice(0, 6).join(' AND ')})`]
 
   const parts: string[] = []
   let singleAsciiSubword: string | undefined
@@ -397,20 +433,11 @@ function encodeConceptFtsAtoms(variant: string): readonly string[] {
     if (lower === 'c++' || lower === 'c#' || lower === '.net') {
       parts.push(hexEncodeTerm('t', lower))
     } else if (HAN_RUN.test(raw)) {
-      const chars = Array.from(raw)
-      if (chars.length === 1) {
-        const ch = chars[0]
-        if (ch !== undefined && !STOP_HAN_CHARS.has(ch)) {
-          parts.push(hexEncodeTerm('t', ch))
-        }
-      } else {
-        for (let i = 0; i + 1 < chars.length; i += 1) {
-          const first = chars[i] ?? ''
-          const second = chars[i + 1] ?? ''
-          if (STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second)) continue
-          parts.push(hexEncodeTerm('t', `${first}${second}`))
-        }
-      }
+      forEachHanNgram(
+        raw,
+        (ch, isStop) => { if (!isStop) parts.push(hexEncodeTerm('t', ch)) },
+        (bg, bothStop) => { if (!bothStop && parts.length < 6) parts.push(hexEncodeTerm('t', bg)) },
+      )
     } else if (lower.length >= 2) {
       parts.push(hexEncodeTerm('t', lower))
       singleAsciiSubword = parts.length === 1 ? hexEncodeTerm('s', lower) : undefined
@@ -434,8 +461,17 @@ function formatConceptGroup(variants: readonly string[]): string | undefined {
     if (atoms.length >= 8) break
   }
   if (atoms.length === 0) return undefined
-  if (atoms.length === 1) return atoms[0]
-  return `(${atoms.join(' OR ')})`
+  return atoms.length === 1 ? atoms[0] : `(${atoms.join(' OR ')})`
+}
+
+function pushUniqueGroups(items: Iterable<string | readonly string[]>, max: number): string[] {
+  const groups: string[] = []
+  for (const item of items) {
+    const grp = formatConceptGroup(typeof item === 'string' ? [item] : item)
+    if (grp !== undefined && !groups.includes(grp)) groups.push(grp)
+    if (groups.length >= max) break
+  }
+  return groups
 }
 
 function buildAndFtsExpression(
@@ -444,43 +480,20 @@ function buildAndFtsExpression(
   orderedTerms: ReadonlySet<string>,
 ): string | undefined {
   const compoundSet = new Set(exactCompounds.map(item => item.toLowerCase()))
-  const prioritizedConcepts = [...conceptList].sort((a, b) => {
-    const aCompound = a.some(v => compoundSet.has(v.toLowerCase())) ? 1 : 0
-    const bCompound = b.some(v => compoundSet.has(v.toLowerCase())) ? 1 : 0
-    if (aCompound !== bCompound) return bCompound - aCompound
-    return a.length - b.length
+  const prioritized = [...conceptList].sort((a, b) => {
+    const diff = (b.some(v => compoundSet.has(v.toLowerCase())) ? 1 : 0)
+      - (a.some(v => compoundSet.has(v.toLowerCase())) ? 1 : 0)
+    return diff !== 0 ? diff : a.length - b.length
   })
-
   if (exactCompounds.length >= 2 && conceptList.length > 5) {
-    const compoundGroups: string[] = []
-    for (const cid of exactCompounds.slice(0, 4)) {
-      const grp = formatConceptGroup([cid])
-      if (grp !== undefined && !compoundGroups.includes(grp)) compoundGroups.push(grp)
-    }
+    const compoundGroups = pushUniqueGroups(exactCompounds.slice(0, 4), 4)
     if (compoundGroups.length >= 2) return compoundGroups.join(' AND ')
   }
-
-  const groupExprs: string[] = []
-  for (const variants of prioritizedConcepts.slice(0, 5)) {
-    const grp = formatConceptGroup(variants)
-    if (grp !== undefined && !groupExprs.includes(grp)) {
-      groupExprs.push(grp)
-    }
-  }
-  if (groupExprs.length < 2 && orderedTerms.size >= 2) {
-    groupExprs.length = 0
-    for (const term of orderedTerms) {
-      const grp = formatConceptGroup([term])
-      if (grp !== undefined && !groupExprs.includes(grp)) {
-        groupExprs.push(grp)
-      }
-      if (groupExprs.length >= 5) break
-    }
-  }
+  let groupExprs = pushUniqueGroups(prioritized.slice(0, 5), 5)
+  if (groupExprs.length < 2 && orderedTerms.size >= 2) groupExprs = pushUniqueGroups(orderedTerms, 5)
   return groupExprs.length >= 2 ? groupExprs.join(' AND ') : undefined
 }
 
-const QUERY_PLAN_CACHE_MAX = 64
 const queryPlanCache = new Map<string, RagliteQueryPlan>()
 
 /**
@@ -491,14 +504,10 @@ const queryPlanCache = new Map<string, RagliteQueryPlan>()
  * @returns Tiered FTS5 token weights, exact/concept metadata, and plain-text highlight substrings.
  */
 export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
-  const cached = queryPlanCache.get(query)
-  if (cached !== undefined) {
-    queryPlanCache.delete(query)
-    queryPlanCache.set(query, cached)
-    return cached
-  }
+  const cached = lruGet(queryPlanCache, query)
+  if (cached !== undefined) return cached
+
   const normalized = fastLowerNfkcRaw(query)
-  const matches = normalized.match(RAW_TOKEN_PATTERN) ?? []
   const tier1Weights = new Map<string, number>()
   const tier1Priorities = new Map<string, number>()
   const hanBigramKeys = new Set<string>()
@@ -510,14 +519,12 @@ export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
   const singleCharHighlightSet = new Set<string>()
   const orderedTermSet = new Set<string>()
 
-  const upsertWeight = (target: Map<string, number>, token: string, weight: number): void => {
-    const prev = target.get(token) ?? 0
-    if (weight > prev) target.set(token, weight)
+  const upsertMax = (target: Map<string, number>, key: string, value: number): void => {
+    if (value > (target.get(key) ?? 0)) target.set(key, value)
   }
   const upsertTier1 = (token: string, weight: number, priority: number): void => {
-    upsertWeight(tier1Weights, token, weight)
-    const prevPri = tier1Priorities.get(token) ?? 0
-    if (priority > prevPri) tier1Priorities.set(token, priority)
+    upsertMax(tier1Weights, token, weight)
+    upsertMax(tier1Priorities, token, priority)
   }
 
   for (const compound of extractCompoundIdentifiers(normalized)) {
@@ -525,133 +532,99 @@ export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
     upsertTier1(hexEncodeTerm('t', compound), 1.0, 4)
     primaryHighlightSet.add(compound)
     orderedTermSet.add(compound)
-    if (compound.includes('.') || compound.includes('-') || compound.includes('/')) {
-      for (const part of compound.split(/[.\-/]/u)) {
-        if (part.length >= 2 && part !== compound) {
-          upsertWeight(tier2Weights, hexEncodeTerm('s', part), 0.75)
-          upsertWeight(tier2Weights, hexEncodeTerm('t', part), 0.75)
-          subwordHighlightSet.add(part)
-        }
-      }
+    for (const part of splitDelimitedParts(compound)) {
+      upsertMax(tier2Weights, hexEncodeTerm('s', part), 0.75)
+      upsertMax(tier2Weights, hexEncodeTerm('t', part), 0.75)
+      subwordHighlightSet.add(part)
     }
   }
 
-  for (const raw of matches) {
+  for (const raw of normalized.match(RAW_TOKEN_PATTERN) ?? []) {
     const lower = raw.toLowerCase()
     if (lower === 'c++' || lower === 'c#') {
       upsertTier1(hexEncodeTerm('t', lower), 1.0, 4)
       primaryHighlightSet.add(lower)
       orderedTermSet.add(lower)
-      continue
-    }
-    if (lower === '.net') {
+    } else if (lower === '.net') {
       upsertTier1(hexEncodeTerm('t', '.net'), 1.0, 4)
-      upsertWeight(tier2Weights, hexEncodeTerm('t', 'net'), 0.85)
-      upsertWeight(tier2Weights, hexEncodeTerm('s', 'net'), 0.85)
+      upsertMax(tier2Weights, hexEncodeTerm('t', 'net'), 0.85)
+      upsertMax(tier2Weights, hexEncodeTerm('s', 'net'), 0.85)
       primaryHighlightSet.add('.net')
       subwordHighlightSet.add('net')
       orderedTermSet.add('.net')
-      continue
-    }
-    if (HAN_RUN.test(raw)) {
-      const chars = Array.from(raw)
-      if (chars.length === 1) {
-        const ch = chars[0]
-        if (ch !== undefined) {
-          if (STOP_HAN_CHARS.has(ch)) {
-            upsertWeight(fallbackStopWeights, hexEncodeTerm('t', ch), 0.25)
-          } else {
+    } else if (HAN_RUN.test(raw)) {
+      let segment: string[] = []
+      forEachHanNgram(
+        raw,
+        (ch, isStop) => {
+          if (isStop) upsertMax(fallbackStopWeights, hexEncodeTerm('t', ch), 0.25)
+          else {
             upsertTier1(hexEncodeTerm('t', ch), 1.0, 2)
-            upsertWeight(tier2Weights, hexEncodeTerm('u', ch), 0.35)
+            upsertMax(tier2Weights, hexEncodeTerm('u', ch), 0.35)
             singleCharHighlightSet.add(ch)
           }
-        }
-      } else {
-        for (let i = 0; i + 1 < chars.length; i++) {
-          const first = chars[i] ?? ''
-          const second = chars[i + 1] ?? ''
-          const bigram = `${first}${second}`
-          if (STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second)) {
-            upsertWeight(fallbackStopWeights, hexEncodeTerm('t', bigram), 0.25)
-          } else {
-            const bigramKey = hexEncodeTerm('t', bigram)
-            upsertTier1(bigramKey, 1.0, 2)
-            hanBigramKeys.add(bigramKey)
-            primaryHighlightSet.add(bigram)
+        },
+        (bg, bothStop) => {
+          const key = hexEncodeTerm('t', bg)
+          if (bothStop) upsertMax(fallbackStopWeights, key, 0.25)
+          else {
+            upsertTier1(key, 1.0, 2)
+            hanBigramKeys.add(key)
+            primaryHighlightSet.add(bg)
           }
-        }
-        let segment: string[] = []
-        for (const ch of chars) {
-          if (STOP_HAN_CHARS.has(ch)) {
+        },
+        (ch, isStop) => {
+          if (isStop) {
             if (segment.length >= 2) orderedTermSet.add(segment.join(''))
             segment = []
           } else {
             segment.push(ch)
-            upsertWeight(tier2Weights, hexEncodeTerm('u', ch), 0.25)
+            upsertMax(tier2Weights, hexEncodeTerm('u', ch), 0.25)
             singleCharHighlightSet.add(ch)
           }
-        }
-        if (segment.length >= 2) orderedTermSet.add(segment.join(''))
+        },
+      )
+      if (segment.length >= 2) orderedTermSet.add(segment.join(''))
+    } else {
+      const hasCamelOrSnake = raw.includes('_') || /[a-z][A-Z]/u.test(raw) || /[A-Z]{2,}[a-z]/u.test(raw)
+      const isCompoundAsciiId = hasCamelOrSnake || /[A-Za-z]\d|\d[A-Za-z]/u.test(raw)
+      upsertTier1(hexEncodeTerm('t', lower), 1.0, isCompoundAsciiId ? 4 : (lower.length >= 2 ? 3 : 2))
+      upsertMax(tier2Weights, hexEncodeTerm('s', lower), 0.85)
+      primaryHighlightSet.add(lower)
+      if (lower.length >= 2) orderedTermSet.add(lower)
+      if (hasCamelOrSnake) exactCompoundSet.add(lower)
+      for (const subpart of splitCompoundSubparts(raw)) {
+        upsertMax(tier2Weights, hexEncodeTerm('t', subpart), 0.85)
+        upsertMax(tier2Weights, hexEncodeTerm('s', subpart), 0.85)
+        if (subpart.length >= 2) subwordHighlightSet.add(subpart)
       }
-      continue
-    }
-    const isCompoundAsciiId =
-      raw.includes('_')
-      || /[a-z][A-Z]/u.test(raw)
-      || /[A-Z]{2,}[a-z]/u.test(raw)
-      || /[A-Za-z]\d|\d[A-Za-z]/u.test(raw)
-    const asciiPriority = isCompoundAsciiId ? 4 : (lower.length >= 2 ? 3 : 2)
-    upsertTier1(hexEncodeTerm('t', lower), 1.0, asciiPriority)
-    upsertWeight(tier2Weights, hexEncodeTerm('s', lower), 0.85)
-    primaryHighlightSet.add(lower)
-    if (lower.length >= 2) orderedTermSet.add(lower)
-    if (raw.includes('_') || /[a-z][A-Z]/u.test(raw) || /[A-Z]{2,}[a-z]/u.test(raw)) {
-      exactCompoundSet.add(lower)
-    }
-    for (const subpart of splitCompoundSubparts(raw)) {
-      upsertWeight(tier2Weights, hexEncodeTerm('t', subpart), 0.85)
-      upsertWeight(tier2Weights, hexEncodeTerm('s', subpart), 0.85)
-      if (subpart.length >= 2) subwordHighlightSet.add(subpart)
     }
   }
 
-  const synonymPhrases = expandBilingualEngineeringSynonyms(normalized)
   const synonymHighlightSet = new Set<string>()
-  for (const phrase of synonymPhrases) {
-    const pLower = phrase.toLowerCase()
-    synonymHighlightSet.add(pLower)
+  for (const phrase of expandBilingualEngineeringSynonyms(normalized)) {
+    synonymHighlightSet.add(phrase.toLowerCase())
     for (const raw of phrase.match(RAW_TOKEN_PATTERN) ?? []) {
       const lower = raw.toLowerCase()
       if (HAN_RUN.test(raw)) {
-        const chars = Array.from(raw)
-        for (let i = 0; i + 1 < chars.length; i += 1) {
-          const first = chars[i] ?? ''
-          const second = chars[i + 1] ?? ''
-          if (STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second)) continue
-          const bigram = `${first}${second}`
-          const bigramKey = hexEncodeTerm('t', bigram)
-          if (!tier1Weights.has(bigramKey)) {
-            upsertTier1(bigramKey, 0.55, 1)
-          }
-        }
+        forEachHanNgram(raw, () => {}, (bg, bothStop) => {
+          if (bothStop) return
+          const key = hexEncodeTerm('t', bg)
+          if (!tier1Weights.has(key)) upsertTier1(key, 0.55, 1)
+        })
       } else if (lower.length >= 2) {
-        const lowerKey = hexEncodeTerm('t', lower)
-        if (!tier1Weights.has(lowerKey)) {
-          upsertTier1(lowerKey, 0.55, 1)
-        }
+        const key = hexEncodeTerm('t', lower)
+        if (!tier1Weights.has(key)) upsertTier1(key, 0.55, 1)
       }
     }
   }
 
   const conceptList = buildBilingualQueryConcepts(normalized)
-
   if (hanBigramKeys.size > 12) {
-    const dampedWeight = Math.max(0.1, Math.min(1.0, 12 / hanBigramKeys.size))
+    const damped = Math.max(0.1, Math.min(1.0, 12 / hanBigramKeys.size))
     for (const key of hanBigramKeys) {
       const current = tier1Weights.get(key)
-      if (current !== undefined && current > dampedWeight) {
-        tier1Weights.set(key, dampedWeight)
-      }
+      if (current !== undefined && current > damped) tier1Weights.set(key, damped)
     }
   }
 
@@ -665,20 +638,13 @@ export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
 
   const combinedWeights = new Map<string, number>()
   const addBounded = (source: ReadonlyMap<string, number>, priorities?: ReadonlyMap<string, number>): void => {
-    const sorted = [...source.entries()].sort((a, b) => {
-      if (priorities !== undefined) {
-        const priDiff = (priorities.get(b[0]) ?? 0) - (priorities.get(a[0]) ?? 0)
-        if (priDiff !== 0) return priDiff
-      }
-      return b[1] - a[1]
-    })
+    const sorted = [...source.entries()].sort((a, b) =>
+      ((priorities?.get(b[0]) ?? 0) - (priorities?.get(a[0]) ?? 0)) || (b[1] - a[1]))
     for (const [k, v] of sorted) {
       if (combinedWeights.size >= MAX_FTS_QUERY_TOKENS) break
-      const prev = combinedWeights.get(k) ?? 0
-      if (v > prev) combinedWeights.set(k, v)
+      upsertMax(combinedWeights, k, v)
     }
   }
-
   if (boundedTier1Weights.size > 0 || tier2Weights.size > 0) {
     addBounded(boundedTier1Weights, tier1Priorities)
     addBounded(tier2Weights)
@@ -686,408 +652,98 @@ export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
     addBounded(fallbackStopWeights)
   }
 
-  const orderedHighlights = [
-    ...exactCompoundSet,
-    ...[...primaryHighlightSet].filter(item => !exactCompoundSet.has(item)),
-    ...[...subwordHighlightSet].filter(item => !primaryHighlightSet.has(item) && !exactCompoundSet.has(item)),
-    ...[...synonymHighlightSet].filter(item => !primaryHighlightSet.has(item)),
-    ...singleCharHighlightSet,
-  ]
-
   const andFtsExpr = buildAndFtsExpression(conceptList, [...exactCompoundSet], orderedTermSet)
-
   const plan: RagliteQueryPlan = {
     weights: combinedWeights,
     tier1Weights: boundedTier1Weights,
     tier2Weights,
-    ...(andFtsExpr === undefined ? {} : { andFtsExpr }),
+    ...pickDefined({ andFtsExpr }),
     exactCompounds: [...exactCompoundSet],
     queryConcepts: conceptList,
     orderedTerms: [...orderedTermSet],
     isExactIntent: detectExactQueryIntent(normalized),
     isTocIntent: isTocQuery(normalized),
     normalizedQuery: normalized.trim().toLowerCase(),
-    highlightTerms: orderedHighlights,
+    highlightTerms: [
+      ...exactCompoundSet,
+      ...[...primaryHighlightSet].filter(item => !exactCompoundSet.has(item)),
+      ...[...subwordHighlightSet].filter(item => !primaryHighlightSet.has(item) && !exactCompoundSet.has(item)),
+      ...[...synonymHighlightSet].filter(item => !primaryHighlightSet.has(item)),
+      ...singleCharHighlightSet,
+    ],
   }
-  if (queryPlanCache.size >= QUERY_PLAN_CACHE_MAX) {
-    const oldest = queryPlanCache.keys().next().value
-    if (oldest !== undefined) queryPlanCache.delete(oldest)
-  }
-  queryPlanCache.set(query, plan)
+  lruSet(queryPlanCache, query, plan, QUERY_PLAN_CACHE_MAX)
   return plan
 }
 
-function encodeFloat32Vector(
-  values: readonly number[],
-): { readonly vector: Float32Array; readonly bytes: Uint8Array; readonly dimensions: number } | null {
-  if (values.length === 0 || values.length > 4096) return null
-  const array = Float32Array.from(values)
-  if (!normalizeVector(array)) return null
-  if (IS_LITTLE_ENDIAN) {
-    return {
-      vector: array,
-      bytes: Buffer.from(array.buffer, array.byteOffset, array.byteLength),
-      dimensions: array.length,
-    }
-  }
-  const buffer = Buffer.allocUnsafe(Float32Array.BYTES_PER_ELEMENT * array.length)
-  for (const [index, item] of array.entries()) {
-    buffer.writeFloatLE(item, index * Float32Array.BYTES_PER_ELEMENT)
-  }
-  return { vector: array, bytes: buffer, dimensions: array.length }
-}
-
-function decodeBlobIntoFloat32(
-  blob: Uint8Array,
-  target: Float32Array,
-  targetOffset: number,
-  dimensions: number,
-  scratchBytes: Uint8Array,
-  scratchFloats: Float32Array,
-): void {
-  if (IS_LITTLE_ENDIAN) {
-    if ((blob.byteOffset & 3) === 0) {
-      const aligned = new Float32Array(blob.buffer, blob.byteOffset, dimensions)
-      target.set(aligned, targetOffset)
-      return
-    }
-    scratchBytes.set(blob)
-    target.set(scratchFloats, targetOffset)
-    return
-  }
-  const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength)
-  for (let index = 0; index < dimensions; index += 1) {
-    target[targetOffset + index] = view.getFloat32(index * Float32Array.BYTES_PER_ELEMENT, true)
-  }
-}
-
-/**
- * Compute a 4-way unrolled dot product over L2-normalized `Float32Array` vectors.
- * @param vectors - Contiguous matrix buffer containing document segment vectors.
- * @param offset - Starting float index of the candidate vector inside `vectors`.
- * @param query - Normalized query vector buffer.
- * @param dimensions - Embedding vector dimensionality.
- * @returns Dot product similarity, or `0` when bounds are invalid.
- */
-export function dotProduct4Way(
-  vectors: Float32Array,
-  offset: number,
-  query: Float32Array,
-  dimensions: number,
-): number {
-  if (dimensions <= 0 || offset < 0 || offset + dimensions > vectors.length || dimensions > query.length) {
-    return 0
-  }
-  let s0 = 0
-  let s1 = 0
-  let s2 = 0
-  let s3 = 0
-  const unrolledEnd = dimensions & ~3
-  let d = 0
-  for (; d < unrolledEnd; d += 4) {
-    const base = offset + d
-    s0 += (vectors[base] ?? 0) * (query[d] ?? 0)
-    s1 += (vectors[base + 1] ?? 0) * (query[d + 1] ?? 0)
-    s2 += (vectors[base + 2] ?? 0) * (query[d + 2] ?? 0)
-    s3 += (vectors[base + 3] ?? 0) * (query[d + 3] ?? 0)
-  }
-  let tail = 0
-  for (; d < dimensions; d += 1) {
-    tail += (vectors[offset + d] ?? 0) * (query[d] ?? 0)
-  }
-  return (s0 + s1) + (s2 + s3) + tail
-}
-
-interface ScoredChunkItem {
-  chunkId: string
-  score: number
-}
-
-function isWorseScoredChunk(a: ScoredChunkItem, b: ScoredChunkItem): boolean {
-  return a.score < b.score || (a.score === b.score && a.chunkId.localeCompare(b.chunkId) > 0)
-}
-
-/**
- * Fixed-capacity min-heap tracking the highest-scoring distinct `chunkId`s in O(K) memory,
- * deduplicating multi-segment chunks by maximum score and preserving `b.score - a.score || a.chunkId.localeCompare(b.chunkId)` tie order.
- */
-export class TopKMinHeap {
-  private readonly heap: ScoredChunkItem[] = []
-  private readonly indexById = new Map<string, number>()
-
-  constructor(readonly capacity: number) {}
-
-  /** Current number of distinct chunks retained in the heap. */
-  get size(): number {
-    return this.heap.length
-  }
-
-  /** Minimum positive score currently required to enter a full heap (`0` before capacity is reached). */
-  get minThreshold(): number {
-    return this.heap.length >= this.capacity ? (this.heap[0]?.score ?? 0) : 0
-  }
-
-  /**
-   * Insert or upgrade a candidate chunk score while enforcing fixed heap capacity and deterministic tie-breaking.
-   * @param chunkId - Stable chunk identifier.
-   * @param score - Positive finite similarity score.
-   */
-  push(chunkId: string, score: number): void {
-    if (score <= 0 || !Number.isFinite(score) || this.capacity <= 0) return
-
-    const root = this.heap[0]
-    if (this.heap.length >= this.capacity && root !== undefined) {
-      if (score < root.score) return
-      if (score === root.score) {
-        if (this.indexById.has(chunkId) || chunkId.localeCompare(root.chunkId) >= 0) return
-        this.indexById.delete(root.chunkId)
-        root.chunkId = chunkId
-        root.score = score
-        this.indexById.set(chunkId, 0)
-        this.siftDown(0)
-        return
-      }
-    }
-
-    const existingIndex = this.indexById.get(chunkId)
-    if (existingIndex !== undefined) {
-      const existing = this.heap[existingIndex]
-      if (existing !== undefined && score > existing.score) {
-        existing.score = score
-        this.siftDown(existingIndex)
-      }
-      return
-    }
-
-    if (this.heap.length < this.capacity) {
-      const idx = this.heap.length
-      this.heap.push({ chunkId, score })
-      this.indexById.set(chunkId, idx)
-      this.siftUp(idx)
-      return
-    }
-
-    if (root !== undefined) {
-      this.indexById.delete(root.chunkId)
-      root.chunkId = chunkId
-      root.score = score
-      this.indexById.set(chunkId, 0)
-      this.siftDown(0)
-    }
-  }
-
-  /**
-   * Merge all retained items from this heap into `target`, preserving max-score deduplication.
-   * @param target - Destination heap receiving this heap's entries.
-   */
-  drainInto(target: TopKMinHeap): void {
-    for (const item of this.heap) {
-      target.push(item.chunkId, item.score)
-    }
-  }
-
-  /**
-   * Materialize retained entries sorted by descending `score` with lexicographical `chunkId` tie-breaking.
-   * @returns Sorted descending array of `{ chunkId, score }` pairs.
-   */
-  toSortedDescending(): Array<{ readonly chunkId: string; readonly score: number }> {
-    return this.heap
-      .map(item => ({ chunkId: item.chunkId, score: item.score }))
-      .sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
-  }
-
-  private siftUp(index: number): void {
-    let idx = index
-    while (idx > 0) {
-      const parentIdx = (idx - 1) >> 1
-      const current = this.heap[idx]
-      const parent = this.heap[parentIdx]
-      if (current === undefined || parent === undefined || !isWorseScoredChunk(current, parent)) break
-      this.swap(idx, parentIdx)
-      idx = parentIdx
-    }
-  }
-
-  private siftDown(index: number): void {
-    let idx = index
-    const len = this.heap.length
-    while (true) {
-      const leftIdx = idx * 2 + 1
-      if (leftIdx >= len) break
-      const rightIdx = leftIdx + 1
-      let worstIdx = leftIdx
-      const left = this.heap[leftIdx]
-      const right = rightIdx < len ? this.heap[rightIdx] : undefined
-      if (left !== undefined && right !== undefined && isWorseScoredChunk(right, left)) {
-        worstIdx = rightIdx
-      }
-      const current = this.heap[idx]
-      const worst = this.heap[worstIdx]
-      if (current === undefined || worst === undefined || !isWorseScoredChunk(worst, current)) break
-      this.swap(idx, worstIdx)
-      idx = worstIdx
-    }
-  }
-
-  private swap(i: number, j: number): void {
-    const a = this.heap[i]
-    const b = this.heap[j]
-    if (a === undefined || b === undefined) return
-    this.heap[i] = b
-    this.heap[j] = a
-    this.indexById.set(b.chunkId, i)
-    this.indexById.set(a.chunkId, j)
-  }
-}
+const LOCATED_COLS =
+  'c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format, c.section, c.table_header, c.body, c.page, c.start_line, c.end_line'
+const CACHE_COLS = `c.rowid AS rid, ${LOCATED_COLS}, c.path_tokens, c.section_tokens, c.search_tokens`
+const CHUNK_DOC_JOIN = 'FROM raglite_chunks c JOIN raglite_documents d ON d.doc_id = c.doc_id'
 
 const SQL_SELECT_DOC_CHUNK_HASH = 'SELECT chunk_hash FROM raglite_documents WHERE doc_id = ?'
 const SQL_DELETE_EMBEDDINGS_BY_DOC =
   'DELETE FROM raglite_embeddings WHERE chunk_id IN (SELECT chunk_id FROM raglite_chunks WHERE doc_id = ?)'
 const SQL_DELETE_CHUNKS_BY_DOC = 'DELETE FROM raglite_chunks WHERE doc_id = ?'
 const SQL_UPDATE_DOC = 'UPDATE raglite_documents SET format = ?, chunk_hash = ? WHERE doc_id = ?'
-const SQL_INSERT_DOC =
-  'INSERT INTO raglite_documents (doc_id, path, sha256, format, chunk_hash) VALUES (?, ?, ?, ?, ?)'
-const SQL_INSERT_CHUNK = `
-  INSERT INTO raglite_chunks (
-    chunk_id, doc_id, chunk_index, section, table_header, body, page, start_line, end_line,
-    path_tokens, section_tokens, search_tokens
-  )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`
-const SQL_INSERT_EMBEDDING = `
-  INSERT INTO raglite_embeddings (chunk_id, segment_index, model_key, dimensions, vector)
-  VALUES (?, ?, ?, ?, ?)
-`
+const SQL_INSERT_DOC = 'INSERT INTO raglite_documents (doc_id, path, sha256, format, chunk_hash) VALUES (?, ?, ?, ?, ?)'
+const SQL_INSERT_CHUNK =
+  'INSERT INTO raglite_chunks (chunk_id, doc_id, chunk_index, section, table_header, body, page, start_line, end_line, '
+  + 'path_tokens, section_tokens, search_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+const SQL_INSERT_EMBEDDING =
+  'INSERT INTO raglite_embeddings (chunk_id, segment_index, model_key, dimensions, vector) VALUES (?, ?, ?, ?, ?)'
 const SQL_SELECT_DOC_ID_BY_REV = 'SELECT doc_id FROM raglite_documents WHERE path = ? AND sha256 = ?'
 const SQL_DELETE_DOC = 'DELETE FROM raglite_documents WHERE doc_id = ?'
-const SQL_SELECT_NEIGHBOR_CHUNK = `
-  SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
-  FROM raglite_chunks c
-  JOIN raglite_documents d ON d.doc_id = c.doc_id
-  WHERE c.doc_id = ? AND c.chunk_index = ?
-`
-const SQL_SELECT_PARENT_SECTION_CHUNK = `
-  SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
-  FROM raglite_chunks c
-  JOIN raglite_documents d ON d.doc_id = c.doc_id
-  WHERE c.doc_id = ? AND c.section = ? AND c.chunk_index < ?
-  ORDER BY c.chunk_index ASC
-  LIMIT 1
-`
-const SQL_SELECT_VECTOR_CHUNK_COUNT = `
-  SELECT COUNT(DISTINCT e.chunk_id) AS chunk_count
-  FROM raglite_embeddings e
-  JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
-  WHERE c.doc_id = ? AND e.model_key = ?
-`
-const SQL_SELECT_SHA_DONOR_DOCS = `
-  SELECT doc_id, chunk_hash, format, path
-  FROM raglite_documents
-  WHERE sha256 = ?
-`
-const SQL_SELECT_DONOR_EMBEDDINGS = `
-  SELECT c.chunk_index, e.segment_index, e.dimensions, e.vector
-  FROM raglite_embeddings e
-  JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
-  WHERE c.doc_id = ? AND e.model_key = ?
-  ORDER BY c.chunk_index ASC, e.segment_index ASC
-`
-const SQL_SELECT_DOC_CHUNKS = `
-  SELECT section, table_header, body, page, start_line, end_line
-  FROM raglite_chunks
-  WHERE doc_id = ?
-  ORDER BY chunk_index ASC
-`
-const SQL_SELECT_CHUNKS_BY_PAGE = `
-  SELECT body, page
-  FROM raglite_chunks
-  WHERE doc_id = ? AND page = ?
-  ORDER BY chunk_index ASC
-`
-const SQL_SELECT_CHUNKS_OVERLAPPING_RANGE = `
-  SELECT d.format, c.section, c.table_header, c.body, c.start_line, c.end_line
-  FROM raglite_chunks c
-  JOIN raglite_documents d ON d.doc_id = c.doc_id
-  WHERE c.doc_id = ? AND (? IS NULL OR c.section = ?)
-    AND c.start_line IS NOT NULL AND c.end_line IS NOT NULL
-    AND c.start_line <= ? AND c.end_line >= ?
-  ORDER BY c.chunk_index ASC
-`
-const SQL_SELECT_ALL_EMBEDDINGS = `
-  SELECT e.chunk_id, c.doc_id, e.vector
-  FROM raglite_embeddings e
-  JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
-  WHERE e.model_key = ? AND e.dimensions = ?
-`
-const SQL_GROUP_CHUNK_COUNTS =
-  'SELECT doc_id, COUNT(*) AS total FROM raglite_chunks GROUP BY doc_id'
-const SQL_FTS_SEARCH = `
-  SELECT c.rowid AS rid, c.chunk_id, c.doc_id, bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) AS fts_bm25
-  FROM raglite_chunks_fts
-  JOIN raglite_chunks c ON c.rowid = raglite_chunks_fts.rowid
-  WHERE raglite_chunks_fts MATCH ? AND c.doc_id IN (SELECT value FROM json_each(?))
-  ORDER BY fts_bm25 ASC, c.chunk_id ASC
-  LIMIT ?
-`
-const SQL_FTS_SEARCH_ALL_DOCS = `
-  SELECT c.rowid AS rid, c.chunk_id, c.doc_id, bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) AS fts_bm25
-  FROM raglite_chunks_fts
-  JOIN raglite_chunks c ON c.rowid = raglite_chunks_fts.rowid
-  WHERE raglite_chunks_fts MATCH ?
-  ORDER BY fts_bm25 ASC, c.chunk_id ASC
-  LIMIT ?
-`
-const SQL_SELECT_ALL_CACHE_CHUNKS = `
-  SELECT c.rowid AS rid, c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line,
-    c.path_tokens, c.section_tokens, c.search_tokens
-  FROM raglite_chunks c
-  JOIN raglite_documents d ON d.doc_id = c.doc_id
-  ORDER BY c.doc_id ASC, c.chunk_index ASC
-`
-const SQL_SELECT_CACHE_CHUNKS_BY_ROWIDS = `
-  SELECT c.rowid AS rid, c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line,
-    c.path_tokens, c.section_tokens, c.search_tokens
-  FROM raglite_chunks c
-  JOIN raglite_documents d ON d.doc_id = c.doc_id
-  WHERE c.rowid IN (SELECT value FROM json_each(?))
-`
-const SQL_SELECT_CACHE_CHUNKS_BY_IDS = `
-  SELECT c.rowid AS rid, c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line,
-    c.path_tokens, c.section_tokens, c.search_tokens
-  FROM raglite_chunks c
-  JOIN raglite_documents d ON d.doc_id = c.doc_id
-  WHERE c.chunk_id IN (SELECT value FROM json_each(?))
-`
-const SQL_SELECT_CHUNK_TOC_FIELDS = `
-  SELECT c.chunk_id, c.doc_id, c.section, c.body
-  FROM raglite_chunks c
-  WHERE c.chunk_id IN (SELECT value FROM json_each(?))
-`
-const SQL_COUNT_EMBEDDINGS =
-  'SELECT COUNT(*) AS count FROM raglite_embeddings WHERE model_key = ? AND dimensions = ?'
-const SQL_SCAN_ACTIVE_EMBEDDINGS = `
-  SELECT e.chunk_id, e.vector
-  FROM raglite_embeddings e
-  JOIN raglite_chunks c ON c.chunk_id = e.chunk_id
-  WHERE e.model_key = ? AND e.dimensions = ? AND c.doc_id IN (SELECT value FROM json_each(?))
-`
-const SQL_SCAN_ALL_EMBEDDINGS = `
-  SELECT e.chunk_id, e.vector
-  FROM raglite_embeddings e
-  WHERE e.model_key = ? AND e.dimensions = ?
-`
-const SQL_SELECT_CHUNKS_BY_IDS = `
-  SELECT c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format,
-    c.section, c.table_header, c.body, c.page, c.start_line, c.end_line
-  FROM raglite_chunks c
-  JOIN raglite_documents d ON d.doc_id = c.doc_id
-  WHERE c.chunk_id IN (SELECT value FROM json_each(?))
-`
+const SQL_SELECT_NEIGHBOR_CHUNK = `SELECT ${LOCATED_COLS} ${CHUNK_DOC_JOIN} WHERE c.doc_id = ? AND c.chunk_index = ?`
+const SQL_SELECT_PARENT_SECTION_CHUNK =
+  `SELECT ${LOCATED_COLS} ${CHUNK_DOC_JOIN} WHERE c.doc_id = ? AND c.section = ? AND c.chunk_index < ? ORDER BY c.chunk_index ASC LIMIT 1`
+const SQL_SELECT_VECTOR_CHUNK_COUNT =
+  'SELECT COUNT(DISTINCT e.chunk_id) AS chunk_count FROM raglite_embeddings e '
+  + 'JOIN raglite_chunks c ON c.chunk_id = e.chunk_id WHERE c.doc_id = ? AND e.model_key = ?'
+const SQL_SELECT_SHA_DONOR_DOCS = 'SELECT doc_id, chunk_hash, format, path FROM raglite_documents WHERE sha256 = ?'
+const SQL_SELECT_DONOR_EMBEDDINGS =
+  'SELECT c.chunk_index, e.segment_index, e.dimensions, e.vector FROM raglite_embeddings e '
+  + 'JOIN raglite_chunks c ON c.chunk_id = e.chunk_id WHERE c.doc_id = ? AND e.model_key = ? ORDER BY c.chunk_index ASC, e.segment_index ASC'
+const SQL_SELECT_DOC_CHUNKS =
+  'SELECT section, table_header, body, page, start_line, end_line FROM raglite_chunks WHERE doc_id = ? ORDER BY chunk_index ASC'
+const SQL_SELECT_CHUNKS_BY_PAGE = 'SELECT body, page FROM raglite_chunks WHERE doc_id = ? AND page = ? ORDER BY chunk_index ASC'
+const SQL_SELECT_CHUNKS_OVERLAPPING_RANGE =
+  `SELECT d.format, c.section, c.table_header, c.body, c.start_line, c.end_line ${CHUNK_DOC_JOIN} `
+  + 'WHERE c.doc_id = ? AND (? IS NULL OR c.section = ?) AND c.start_line IS NOT NULL AND c.end_line IS NOT NULL '
+  + 'AND c.start_line <= ? AND c.end_line >= ? ORDER BY c.chunk_index ASC'
+const SQL_SELECT_ALL_EMBEDDINGS =
+  'SELECT e.chunk_id, c.doc_id, e.vector FROM raglite_embeddings e JOIN raglite_chunks c ON c.chunk_id = e.chunk_id '
+  + 'WHERE e.model_key = ? AND e.dimensions = ?'
+const SQL_SELECT_ALL_EMBEDDINGS_FOR_SQ8 =
+  'SELECT c.rowid AS chunk_rowid, e.chunk_id, c.doc_id, e.vector FROM raglite_embeddings e '
+  + 'JOIN raglite_chunks c ON c.chunk_id = e.chunk_id WHERE e.model_key = ? AND e.dimensions = ?'
+const SQL_SELECT_CHUNK_ROWIDS_BY_DOC = 'SELECT chunk_id, rowid AS chunk_rowid FROM raglite_chunks WHERE doc_id = ?'
+const SQL_SELECT_EXACT_EMBEDDINGS_BY_ROWIDS =
+  'SELECT c.chunk_id, e.vector FROM json_each(?) ids '
+  + 'JOIN raglite_chunks c ON c.rowid = CAST(ids.value AS INTEGER) '
+  + 'JOIN raglite_embeddings e ON e.chunk_id = c.chunk_id '
+  + 'WHERE +e.model_key = ? AND +e.dimensions = ?'
+const SQL_GROUP_CHUNK_COUNTS = 'SELECT doc_id, COUNT(*) AS total FROM raglite_chunks GROUP BY doc_id'
+const SQL_FTS_SEARCH =
+  'SELECT c.rowid AS rid, c.chunk_id, c.doc_id, bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) AS fts_bm25 FROM raglite_chunks_fts '
+  + 'JOIN raglite_chunks c ON c.rowid = raglite_chunks_fts.rowid '
+  + 'WHERE raglite_chunks_fts MATCH ? AND c.doc_id IN (SELECT value FROM json_each(?)) ORDER BY fts_bm25 ASC, c.chunk_id ASC LIMIT ?'
+const SQL_FTS_SEARCH_ALL_DOCS =
+  'SELECT c.rowid AS rid, c.chunk_id, c.doc_id, bm25(raglite_chunks_fts, 3.0, 2.0, 1.0) AS fts_bm25 FROM raglite_chunks_fts '
+  + 'JOIN raglite_chunks c ON c.rowid = raglite_chunks_fts.rowid WHERE raglite_chunks_fts MATCH ? ORDER BY fts_bm25 ASC, c.chunk_id ASC LIMIT ?'
+const SQL_SELECT_ALL_CACHE_CHUNKS = `SELECT ${CACHE_COLS} ${CHUNK_DOC_JOIN} ORDER BY c.doc_id ASC, c.chunk_index ASC`
+const SQL_SELECT_CACHE_CHUNKS_BY_ROWIDS =
+  `SELECT ${CACHE_COLS} ${CHUNK_DOC_JOIN} WHERE c.rowid IN (SELECT value FROM json_each(?))`
+const SQL_SELECT_CACHE_CHUNKS_BY_IDS =
+  `SELECT ${CACHE_COLS} ${CHUNK_DOC_JOIN} WHERE c.chunk_id IN (SELECT value FROM json_each(?))`
+const SQL_SELECT_CHUNK_TOC_FIELDS =
+  'SELECT c.chunk_id, c.doc_id, c.section, c.body FROM raglite_chunks c WHERE c.chunk_id IN (SELECT value FROM json_each(?))'
+const SQL_COUNT_EMBEDDINGS = 'SELECT COUNT(*) AS count FROM raglite_embeddings WHERE model_key = ? AND dimensions = ?'
+const SQL_SCAN_ACTIVE_EMBEDDINGS =
+  'SELECT e.chunk_id, e.vector FROM raglite_embeddings e JOIN raglite_chunks c ON c.chunk_id = e.chunk_id '
+  + 'WHERE e.model_key = ? AND e.dimensions = ? AND c.doc_id IN (SELECT value FROM json_each(?))'
+const SQL_SCAN_ALL_EMBEDDINGS = 'SELECT e.chunk_id, e.vector FROM raglite_embeddings e WHERE e.model_key = ? AND e.dimensions = ?'
+const SQL_SELECT_CHUNKS_BY_IDS = `SELECT ${LOCATED_COLS} ${CHUNK_DOC_JOIN} WHERE c.chunk_id IN (SELECT value FROM json_each(?))`
 
 interface DbSnapshotMeta {
   readonly dataVersion: number
@@ -1195,46 +851,22 @@ let vectorCacheTotalBytes = 0
 
 function prepareCached(db: DatabaseSync, sql: string): StatementSync {
   const cache = databaseStatementCaches.get(db)
-  if (cache === undefined) {
-    return db.prepare(sql)
-  }
-  const existing = cache.get(sql)
-  if (existing !== undefined) {
-    if (cache.size > 1) {
-      cache.delete(sql)
-      cache.set(sql, existing)
-    }
-    return existing
-  }
+  if (cache === undefined) return db.prepare(sql)
+  const existing = lruGet(cache, sql)
+  if (existing !== undefined) return existing
   const stmt = db.prepare(sql)
-  if (cache.size >= MAX_PREPARED_STATEMENTS_PER_DB) {
-    const oldestKey = cache.keys().next().value
-    if (oldestKey !== undefined) {
-      cache.delete(oldestKey)
-    }
-  }
-  cache.set(sql, stmt)
+  lruSet(cache, sql, stmt, MAX_PREPARED_STATEMENTS_PER_DB)
   return stmt
 }
 
 function touchVectorCacheCounters(resolvedPath: string): VectorCacheCounters {
-  const existing = vectorCacheCounters.get(resolvedPath)
-  if (existing !== undefined) {
-    vectorCacheCounters.delete(resolvedPath)
-    vectorCacheCounters.set(resolvedPath, existing)
-    return existing
-  }
+  const existing = lruGet(vectorCacheCounters, resolvedPath)
+  if (existing !== undefined) return existing
   if (vectorCacheCounters.size >= MAX_TRACKED_COUNTER_PATHS) {
     for (const candidatePath of vectorCacheCounters.keys()) {
       if (!openDatabases.has(candidatePath)) {
         vectorCacheCounters.delete(candidatePath)
         break
-      }
-    }
-    if (vectorCacheCounters.size >= MAX_TRACKED_COUNTER_PATHS) {
-      const oldestPath = vectorCacheCounters.keys().next().value
-      if (oldestPath !== undefined) {
-        vectorCacheCounters.delete(oldestPath)
       }
     }
   }
@@ -1245,7 +877,7 @@ function touchVectorCacheCounters(resolvedPath: string): VectorCacheCounters {
     incrementalRemovals: 0,
     fullInvalidations: 0,
   }
-  vectorCacheCounters.set(resolvedPath, created)
+  lruSet(vectorCacheCounters, resolvedPath, created, MAX_TRACKED_COUNTER_PATHS)
   return created
 }
 
@@ -1253,30 +885,30 @@ function vectorCacheKey(dbPath: string, modelKey: string, dimensions: number): s
   return `${resolve(dbPath)}\0${modelKey}\0${dimensions}`
 }
 
-function getVectorCacheEntry(key: string): DenseVectorMatrixCacheEntry | undefined {
-  const existing = vectorMatrixCache.get(key)
-  if (existing === undefined) return undefined
-  if (vectorMatrixCache.size > 1) {
-    vectorMatrixCache.delete(key)
-    vectorMatrixCache.set(key, existing)
+function evictVectorEntry(key: string, entry: DenseVectorMatrixCacheEntry): void {
+  vectorMatrixCache.delete(key)
+  vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - entry.bytes)
+}
+
+function trimVectorCacheToBudget(protectedKey?: string): void {
+  for (const [oldestKey, oldestEntry] of [...vectorMatrixCache.entries()]) {
+    const withinEntries = protectedKey !== undefined || vectorMatrixCache.size + 1 <= MAX_VECTOR_CACHE_ENTRIES
+    if (withinEntries && vectorCacheTotalBytes <= MAX_VECTOR_CACHE_BYTES) break
+    if (oldestKey === protectedKey) continue
+    evictVectorEntry(oldestKey, oldestEntry)
   }
-  return existing
 }
 
 function setVectorCacheEntry(key: string, entry: DenseVectorMatrixCacheEntry): void {
   if (entry.count <= 0 || entry.bytes <= 0 || entry.bytes > MAX_VECTOR_CACHE_BYTES) return
   const previous = vectorMatrixCache.get(key)
-  if (previous !== undefined) {
-    vectorMatrixCache.delete(key)
-    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - previous.bytes)
-  }
-  for (const [oldestKey, oldestEntry] of vectorMatrixCache.entries()) {
+  if (previous !== undefined) evictVectorEntry(key, previous)
+  for (const [oldestKey, oldestEntry] of [...vectorMatrixCache.entries()]) {
     if (vectorMatrixCache.size + 1 <= MAX_VECTOR_CACHE_ENTRIES
       && vectorCacheTotalBytes + entry.bytes <= MAX_VECTOR_CACHE_BYTES) {
       break
     }
-    vectorMatrixCache.delete(oldestKey)
-    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - oldestEntry.bytes)
+    evictVectorEntry(oldestKey, oldestEntry)
   }
   vectorMatrixCache.set(key, entry)
   vectorCacheTotalBytes += entry.bytes
@@ -1287,29 +919,22 @@ function setVectorCacheEntry(key: string, entry: DenseVectorMatrixCacheEntry): v
  * @param dbPath - Optional database path restricting invalidation; omitted clears every cached database.
  */
 export function invalidateRagliteVectorCache(dbPath?: string): void {
+  invalidateSq8VectorCache(dbPath)
   if (dbPath === undefined) {
-    const affectedPaths = new Set<string>()
-    for (const entry of vectorMatrixCache.values()) {
-      affectedPaths.add(entry.dbPath)
-    }
+    const affected = new Set([...vectorMatrixCache.values()].map(entry => entry.dbPath))
     vectorMatrixCache.clear()
     vectorCacheTotalBytes = 0
-    for (const affected of affectedPaths) {
-      touchVectorCacheCounters(affected).fullInvalidations += 1
-    }
+    for (const path of affected) touchVectorCacheCounters(path).fullInvalidations += 1
     return
   }
   const resolvedPath = resolve(dbPath)
   let cleared = 0
   for (const [key, entry] of [...vectorMatrixCache.entries()]) {
     if (entry.dbPath !== resolvedPath) continue
-    vectorMatrixCache.delete(key)
-    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - entry.bytes)
+    evictVectorEntry(key, entry)
     cleared += 1
   }
-  if (cleared > 0) {
-    touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
-  }
+  if (cleared > 0) touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
 }
 
 function readSqliteDataVersion(db: DatabaseSync): number {
@@ -1319,6 +944,13 @@ function readSqliteDataVersion(db: DatabaseSync): number {
 
 function getDbMutationSeq(resolvedPath: string): number {
   return openDatabases.get(resolvedPath)?.mutationSeq ?? 0
+}
+
+function resetDbCaches(resolvedPath: string, resetChunks: boolean): void {
+  const handle = openDatabases.get(resolvedPath)
+  if (handle === undefined) return
+  handle.snapshotMeta = undefined
+  if (resetChunks) handle.chunkCache = undefined
 }
 
 function bumpDbMutationSeq(resolvedPath: string): number {
@@ -1342,23 +974,17 @@ function removeDocFromVectorCache(
       invalidateRagliteVectorCache(resolvedPath)
       return
     }
-    if (nextMutationSeq !== undefined) {
-      entry.mutationSeq = nextMutationSeq
-    }
+    if (nextMutationSeq !== undefined) entry.mutationSeq = nextMutationSeq
     const block = entry.docs.get(docId)
     if (block === undefined) continue
     entry.docs.delete(docId)
     entry.count = Math.max(0, entry.count - block.count)
     entry.bytes = Math.max(0, entry.bytes - block.bytes)
     vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - block.bytes)
-    if (entry.count <= 0 || entry.docs.size === 0) {
-      vectorMatrixCache.delete(key)
-    }
+    if (entry.count <= 0 || entry.docs.size === 0) vectorMatrixCache.delete(key)
     removedAny = true
   }
-  if (removedAny) {
-    touchVectorCacheCounters(resolvedPath).incrementalRemovals += 1
-  }
+  if (removedAny) touchVectorCacheCounters(resolvedPath).incrementalRemovals += 1
 }
 
 interface CommittedEncodedSegment {
@@ -1376,39 +1002,19 @@ function upsertDocInVectorCache(
   currentDataVersion?: number,
   nextMutationSeq?: number,
 ): void {
-  if (segments.length === 0) return
-  const resolvedPath = resolve(dbPath)
-  const dbEntries: Array<[string, DenseVectorMatrixCacheEntry]> = []
-  for (const pair of vectorMatrixCache.entries()) {
-    if (pair[1].dbPath === resolvedPath) {
-      dbEntries.push(pair)
-    }
-  }
-  if (dbEntries.length === 0) return
-
   const firstSegment = segments[0]
   if (firstSegment === undefined) return
+  const resolvedPath = resolve(dbPath)
+  const dbEntries = [...vectorMatrixCache.entries()].filter(([, entry]) => entry.dbPath === resolvedPath)
+  if (dbEntries.length === 0) return
+
   const uniformDimensions = firstSegment.dimensions
-  for (const segment of segments) {
-    if (!segment.validChunkIndex || segment.dimensions !== uniformDimensions) {
-      invalidateRagliteVectorCache(resolvedPath)
-      return
-    }
-  }
-
-  for (const [, entry] of dbEntries) {
-    if (
-      entry.modelKey !== modelKey
-      || entry.dimensions !== uniformDimensions
-      || (currentDataVersion !== undefined && entry.dataVersion !== currentDataVersion)
-    ) {
-      invalidateRagliteVectorCache(resolvedPath)
-      return
-    }
-  }
-
+  const validSegments = segments.every(seg => seg.validChunkIndex && seg.dimensions === uniformDimensions)
+  const matchingEntries = validSegments && dbEntries.every(([, entry]) =>
+    entry.modelKey === modelKey && entry.dimensions === uniformDimensions
+    && (currentDataVersion === undefined || entry.dataVersion === currentDataVersion))
   const targetKey = vectorCacheKey(resolvedPath, modelKey, uniformDimensions)
-  const targetEntry = vectorMatrixCache.get(targetKey)
+  const targetEntry = matchingEntries ? vectorMatrixCache.get(targetKey) : undefined
   if (targetEntry === undefined) {
     invalidateRagliteVectorCache(resolvedPath)
     return
@@ -1416,52 +1022,31 @@ function upsertDocInVectorCache(
 
   const chunkIds: string[] = []
   const vectors = new Float32Array(segments.length * uniformDimensions)
-  for (let i = 0; i < segments.length; i++) {
-    const segment = segments[i]
-    if (segment === undefined) continue
-    chunkIds.push(segment.chunkId)
-    vectors.set(segment.vector, i * uniformDimensions)
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]
+    if (seg === undefined) continue
+    chunkIds.push(seg.chunkId)
+    vectors.set(seg.vector, i * uniformDimensions)
   }
-  const newBlock: DocVectorBlock = {
-    chunkIds,
-    vectors,
-    count: chunkIds.length,
-    bytes: vectors.byteLength,
-  }
-
+  const newBlock: DocVectorBlock = { chunkIds, vectors, count: chunkIds.length, bytes: vectors.byteLength }
   const previousBlock = targetEntry.docs.get(docId)
   const prevBytes = previousBlock?.bytes ?? 0
-  const prevCount = previousBlock?.count ?? 0
   const nextEntryBytes = targetEntry.bytes - prevBytes + newBlock.bytes
-  const nextEntryCount = targetEntry.count - prevCount + newBlock.count
-
   if (nextEntryBytes > MAX_VECTOR_CACHE_BYTES) {
-    vectorMatrixCache.delete(targetKey)
-    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - targetEntry.bytes)
+    evictVectorEntry(targetKey, targetEntry)
     touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
     return
   }
 
   targetEntry.docs.set(docId, newBlock)
-  targetEntry.count = nextEntryCount
+  targetEntry.count = targetEntry.count - (previousBlock?.count ?? 0) + newBlock.count
   targetEntry.bytes = nextEntryBytes
-  if (currentDataVersion !== undefined) {
-    targetEntry.dataVersion = currentDataVersion
-  }
-  if (nextMutationSeq !== undefined) {
-    targetEntry.mutationSeq = nextMutationSeq
-  }
+  if (currentDataVersion !== undefined) targetEntry.dataVersion = currentDataVersion
+  if (nextMutationSeq !== undefined) targetEntry.mutationSeq = nextMutationSeq
   vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - prevBytes + newBlock.bytes)
-
   vectorMatrixCache.delete(targetKey)
   vectorMatrixCache.set(targetKey, targetEntry)
-
-  for (const [oldestKey, oldestEntry] of [...vectorMatrixCache.entries()]) {
-    if (vectorCacheTotalBytes <= MAX_VECTOR_CACHE_BYTES || oldestKey === targetKey) break
-    vectorMatrixCache.delete(oldestKey)
-    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - oldestEntry.bytes)
-  }
-
+  trimVectorCacheToBudget(targetKey)
   touchVectorCacheCounters(resolvedPath).incrementalUpdates += 1
 }
 
@@ -1471,9 +1056,7 @@ function upsertDocInVectorCache(
  * @returns Cached entry count and total retained `Float32Array` byte usage.
  */
 export function ragliteVectorCacheStats(dbPath?: string): { readonly entries: number; readonly totalBytes: number } {
-  if (dbPath === undefined) {
-    return { entries: vectorMatrixCache.size, totalBytes: vectorCacheTotalBytes }
-  }
+  if (dbPath === undefined) return { entries: vectorMatrixCache.size, totalBytes: vectorCacheTotalBytes }
   const resolvedPath = resolve(dbPath)
   let entries = 0
   let totalBytes = 0
@@ -1491,123 +1074,57 @@ export function ragliteVectorCacheStats(dbPath?: string): { readonly entries: nu
  * @returns Current cache occupancy and cumulative load/hit/patch/invalidation counters.
  */
 export function getRagliteVectorCacheStats(dbPath?: string): RagliteVectorCacheTelemetry {
-  if (dbPath === undefined) {
-    let docCount = 0
-    let vectorCount = 0
-    for (const entry of vectorMatrixCache.values()) {
-      docCount += entry.docs.size
-      vectorCount += entry.count
-    }
-    let fullLoads = 0
-    let cacheHits = 0
-    let incrementalUpdates = 0
-    let incrementalRemovals = 0
-    let fullInvalidations = 0
-    for (const counters of vectorCacheCounters.values()) {
-      fullLoads += counters.fullLoads
-      cacheHits += counters.cacheHits
-      incrementalUpdates += counters.incrementalUpdates
-      incrementalRemovals += counters.incrementalRemovals
-      fullInvalidations += counters.fullInvalidations
-    }
-    let preparedStatements = 0
-    for (const handle of openDatabases.values()) {
-      preparedStatements += handle.statements.size
-    }
-    return {
-      entries: vectorMatrixCache.size,
-      docCount,
-      vectorCount,
-      totalBytes: vectorCacheTotalBytes,
-      fullLoads,
-      cacheHits,
-      incrementalUpdates,
-      incrementalRemovals,
-      fullInvalidations,
-      preparedStatements,
-    }
-  }
-  const resolvedPath = resolve(dbPath)
+  const targetPath = dbPath === undefined ? undefined : resolve(dbPath)
   let entries = 0
   let docCount = 0
   let vectorCount = 0
   let totalBytes = 0
   for (const entry of vectorMatrixCache.values()) {
-    if (entry.dbPath !== resolvedPath) continue
+    if (targetPath !== undefined && entry.dbPath !== targetPath) continue
     entries += 1
     docCount += entry.docs.size
     vectorCount += entry.count
     totalBytes += entry.bytes
   }
-  const counters = vectorCacheCounters.get(resolvedPath)
-  const preparedStatements = openDatabases.get(resolvedPath)?.statements.size ?? 0
+  let fullLoads = 0
+  let cacheHits = 0
+  let incrementalUpdates = 0
+  let incrementalRemovals = 0
+  let fullInvalidations = 0
+  for (const [path, counters] of vectorCacheCounters) {
+    if (targetPath !== undefined && path !== targetPath) continue
+    fullLoads += counters.fullLoads
+    cacheHits += counters.cacheHits
+    incrementalUpdates += counters.incrementalUpdates
+    incrementalRemovals += counters.incrementalRemovals
+    fullInvalidations += counters.fullInvalidations
+  }
+  let preparedStatements = 0
+  for (const [path, handle] of openDatabases) {
+    if (targetPath === undefined || path === targetPath) preparedStatements += handle.statements.size
+  }
   return {
-    entries,
-    docCount,
-    vectorCount,
-    totalBytes,
-    fullLoads: counters?.fullLoads ?? 0,
-    cacheHits: counters?.cacheHits ?? 0,
-    incrementalUpdates: counters?.incrementalUpdates ?? 0,
-    incrementalRemovals: counters?.incrementalRemovals ?? 0,
-    fullInvalidations: counters?.fullInvalidations ?? 0,
-    preparedStatements,
+    entries, docCount, vectorCount, totalBytes,
+    fullLoads, cacheHits, incrementalUpdates, incrementalRemovals, fullInvalidations, preparedStatements,
   }
 }
 
 function closeDbQuietly(db: DatabaseSync): void {
   try {
     db.close()
-  } catch {}
+  } catch (error: unknown) {
+    if (error instanceof Error && /not open|closed/iu.test(error.message)) return
+    reportKnowledgeUnexpectedFallback('raglite-sqlite-close', error)
+  }
 }
 
 function rollbackQuietly(db: DatabaseSync): void {
   try {
     db.exec('ROLLBACK')
-  } catch {}
-}
-
-function openRagliteDb(dbPath: string): DatabaseSync {
-  const key = resolve(dbPath)
-  const existing = openDatabases.get(key)
-  if (existing !== undefined) {
-    const currentStats = statSync(key, { bigint: true, throwIfNoEntry: false })
-    const replaced = currentStats === undefined
-      || (currentStats.ino !== 0n && existing.fileIno !== 0n
-        && (currentStats.dev !== existing.fileDev || currentStats.ino !== existing.fileIno))
-    if (!replaced) {
-      if (openDatabases.size > 1) {
-        openDatabases.delete(key)
-        openDatabases.set(key, existing)
-      }
-      return existing.db
-    }
-    discardRagliteDb(key)
+  } catch (error: unknown) {
+    if (error instanceof Error && /no transaction/iu.test(error.message)) return
+    reportKnowledgeUnexpectedFallback('raglite-sqlite-rollback', error)
   }
-  mkdirSync(dirname(key), { recursive: true, mode: 0o700 })
-  const db = new DatabaseSync(key)
-  try {
-    ensureRagliteSchema(db)
-  } catch (error) {
-    closeDbQuietly(db)
-    throw error
-  }
-  for (const [oldestKey, oldestHandle] of [...openDatabases.entries()]) {
-    if (openDatabases.size < MAX_OPEN_RAGLITE_DBS) break
-    openDatabases.delete(oldestKey)
-    disposeOpenRagliteHandle(oldestHandle)
-  }
-  const statements = new Map<string, StatementSync>()
-  const stats = statSync(key, { bigint: true, throwIfNoEntry: false })
-  openDatabases.set(key, {
-    db,
-    statements,
-    mutationSeq: 0,
-    fileDev: stats?.dev ?? 0n,
-    fileIno: stats?.ino ?? 0n,
-  })
-  databaseStatementCaches.set(db, statements)
-  return db
 }
 
 function disposeOpenRagliteHandle(handle: OpenRagliteDatabase): void {
@@ -1625,6 +1142,38 @@ function discardRagliteDb(dbPath: string): void {
   if (handle === undefined) return
   openDatabases.delete(key)
   disposeOpenRagliteHandle(handle)
+}
+
+function openRagliteDb(dbPath: string): DatabaseSync {
+  const key = resolve(dbPath)
+  const existing = openDatabases.get(key)
+  if (existing !== undefined) {
+    const stats = statSync(key, { bigint: true, throwIfNoEntry: false })
+    const replaced = stats === undefined
+      || (stats.ino !== 0n && existing.fileIno !== 0n && (stats.dev !== existing.fileDev || stats.ino !== existing.fileIno))
+    if (!replaced) {
+      lruGet(openDatabases, key)
+      return existing.db
+    }
+    discardRagliteDb(key)
+  }
+  mkdirSync(dirname(key), { recursive: true, mode: 0o700 })
+  const db = new DatabaseSync(key)
+  try {
+    ensureRagliteSchema(db)
+  } catch (error) {
+    closeDbQuietly(db)
+    throw error
+  }
+  for (const [oldestKey] of [...openDatabases.entries()]) {
+    if (openDatabases.size < MAX_OPEN_RAGLITE_DBS) break
+    discardRagliteDb(oldestKey)
+  }
+  const statements = new Map<string, StatementSync>()
+  const stats = statSync(key, { bigint: true, throwIfNoEntry: false })
+  openDatabases.set(key, { db, statements, mutationSeq: 0, fileDev: stats?.dev ?? 0n, fileIno: stats?.ino ?? 0n })
+  databaseStatementCaches.set(db, statements)
+  return db
 }
 
 /**
@@ -1649,22 +1198,15 @@ function withRagliteDb<T>(dbPath: string, run: (db: DatabaseSync) => T): T {
   try {
     return run(db)
   } catch (error) {
-    if (!(error instanceof WorkerTaskAbortedError)) {
-      discardRagliteDb(dbPath)
-    }
+    if (!(error instanceof WorkerTaskAbortedError)) discardRagliteDb(dbPath)
     throw error
   }
 }
 
 const CREATE_FTS_V2_SQL = `
   CREATE VIRTUAL TABLE IF NOT EXISTS raglite_chunks_fts USING fts5(
-    path_tokens,
-    section_tokens,
-    search_tokens,
-    content='raglite_chunks',
-    content_rowid='rowid',
-    tokenize='unicode61',
-    detail='column'
+    path_tokens, section_tokens, search_tokens,
+    content='raglite_chunks', content_rowid='rowid', tokenize='unicode61', detail='column'
   );
   CREATE TRIGGER IF NOT EXISTS raglite_chunks_ai AFTER INSERT ON raglite_chunks BEGIN
     INSERT INTO raglite_chunks_fts(rowid, path_tokens, section_tokens, search_tokens)
@@ -1685,20 +1227,12 @@ function migrateRagliteSchemaV1ToV2(db: DatabaseSync): void {
       DROP TRIGGER IF EXISTS raglite_chunks_au;
       DROP TABLE IF EXISTS raglite_chunks_fts;
     `)
-    const columnRows = db.prepare('PRAGMA table_info(raglite_chunks)').all()
     const existingColumns = new Set(
-      columnRows.flatMap(col => (typeof col.name === 'string' ? [col.name] : [])),
+      db.prepare('PRAGMA table_info(raglite_chunks)').all().flatMap(col => (typeof col.name === 'string' ? [col.name] : [])),
     )
-    if (!existingColumns.has('path_tokens')) {
-      db.exec("ALTER TABLE raglite_chunks ADD COLUMN path_tokens TEXT NOT NULL DEFAULT '';")
-    }
-    if (!existingColumns.has('section_tokens')) {
-      db.exec("ALTER TABLE raglite_chunks ADD COLUMN section_tokens TEXT NOT NULL DEFAULT '';")
-    }
-    if (!existingColumns.has('table_header')) {
-      db.exec('ALTER TABLE raglite_chunks ADD COLUMN table_header TEXT;')
-    }
-
+    if (!existingColumns.has('path_tokens')) db.exec("ALTER TABLE raglite_chunks ADD COLUMN path_tokens TEXT NOT NULL DEFAULT '';")
+    if (!existingColumns.has('section_tokens')) db.exec("ALTER TABLE raglite_chunks ADD COLUMN section_tokens TEXT NOT NULL DEFAULT '';")
+    if (!existingColumns.has('table_header')) db.exec('ALTER TABLE raglite_chunks ADD COLUMN table_header TEXT;')
     db.exec(CREATE_FTS_V2_SQL)
     db.exec(`PRAGMA application_id = ${RAGLITE_APP_ID}; PRAGMA user_version = 2;`)
     db.exec('COMMIT')
@@ -1711,16 +1245,8 @@ function migrateRagliteSchemaV1ToV2(db: DatabaseSync): void {
 function migrateRagliteSchemaV2ToV3(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE')
   try {
-    const storedRows = db.prepare(`
-      SELECT c.rowid, d.path, c.section, c.table_header, c.body
-      FROM raglite_chunks c
-      JOIN raglite_documents d ON d.doc_id = c.doc_id
-    `).all()
-    const backfillStmt = db.prepare(`
-      UPDATE raglite_chunks
-      SET path_tokens = ?, section_tokens = ?, search_tokens = ?
-      WHERE rowid = ?
-    `)
+    const storedRows = db.prepare(`SELECT c.rowid, d.path, c.section, c.table_header, c.body ${CHUNK_DOC_JOIN}`).all()
+    const backfillStmt = db.prepare('UPDATE raglite_chunks SET path_tokens = ?, section_tokens = ?, search_tokens = ? WHERE rowid = ?')
     const pathTokenCache = new Map<string, string>()
     for (const row of storedRows) {
       if (typeof row.rowid !== 'number' || typeof row.path !== 'string' || typeof row.body !== 'string') continue
@@ -1731,11 +1257,8 @@ function migrateRagliteSchemaV2ToV3(db: DatabaseSync): void {
       }
       const section = typeof row.section === 'string' ? row.section : null
       const tableHeader = typeof row.table_header === 'string' ? row.table_header : null
-      const sectionTokens = encodeSectionTokens(section, tableHeader)
-      const bodyTokens = encodeRagliteIndexTokens(row.body)
-      backfillStmt.run(pathTokens, sectionTokens, bodyTokens, row.rowid)
+      backfillStmt.run(pathTokens, encodeSectionTokens(section, tableHeader), encodeRagliteIndexTokens(row.body), row.rowid)
     }
-
     db.exec("INSERT INTO raglite_chunks_fts(raglite_chunks_fts) VALUES('rebuild');")
     db.exec(`PRAGMA application_id = ${RAGLITE_APP_ID}; PRAGMA user_version = ${RAGLITE_SCHEMA_VERSION};`)
     db.exec('COMMIT')
@@ -1755,29 +1278,21 @@ function ensureRagliteSchema(db: DatabaseSync): void {
     throw new RagliteSchemaError('knowledge: SQLite 数据库头部版本信息非法，拒绝打开或修改。')
   }
   if (appId !== 0 && appId !== RAGLITE_APP_ID) {
-    throw new RagliteSchemaError(
-      `knowledge: 拒绝打开非 RAGLite 异源 SQLite 数据库（application_id=0x${(appId >>> 0).toString(16)}）。`,
-    )
+    throw new RagliteSchemaError(`knowledge: 拒绝打开非 RAGLite 异源 SQLite 数据库（application_id=0x${(appId >>> 0).toString(16)}）。`)
   }
   if (appId === 0) {
     if (version !== 0) {
-      throw new RagliteSchemaError(
-        `knowledge: 拒绝打开带未知 user_version=${String(version)} 的非 RAGLite SQLite 数据库。`,
-      )
+      throw new RagliteSchemaError(`knowledge: 拒绝打开带未知 user_version=${String(version)} 的非 RAGLite SQLite 数据库。`)
     }
-    const existingEntry = db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get()
-    if (existingEntry !== undefined) {
+    if (db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get() !== undefined) {
       throw new RagliteSchemaError('knowledge: 拒绝向非空异源 SQLite 数据库混入 RAGLite 表结构。')
     }
   } else if (version > RAGLITE_SCHEMA_VERSION) {
     throw new RagliteSchemaError(
       `knowledge: RAGLite 数据库版本 v${String(version)} 高于当前运行时支持的 v${String(RAGLITE_SCHEMA_VERSION)}，拒绝打开或降级。`,
     )
-  } else if (version === 0) {
-    const existingEntry = db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get()
-    if (existingEntry !== undefined) {
-      throw new RagliteSchemaError('knowledge: RAGLite 数据库缺失有效 schema user_version，拒绝覆盖既有对象。')
-    }
+  } else if (version === 0 && db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get() !== undefined) {
+    throw new RagliteSchemaError('knowledge: RAGLite 数据库缺失有效 schema user_version，拒绝覆盖既有对象。')
   }
 
   db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;')
@@ -1795,37 +1310,20 @@ function ensureRagliteSchema(db: DatabaseSync): void {
   }
   db.exec(`
     CREATE TABLE IF NOT EXISTS raglite_documents (
-      doc_id TEXT PRIMARY KEY,
-      path TEXT NOT NULL,
-      sha256 TEXT NOT NULL,
-      format TEXT NOT NULL,
-      chunk_hash TEXT NOT NULL,
-      UNIQUE (path, sha256)
+      doc_id TEXT PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL, format TEXT NOT NULL,
+      chunk_hash TEXT NOT NULL, UNIQUE (path, sha256)
     ) STRICT;
     CREATE TABLE IF NOT EXISTS raglite_chunks (
-      rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-      chunk_id TEXT NOT NULL UNIQUE,
-      doc_id TEXT NOT NULL,
-      chunk_index INTEGER NOT NULL,
-      section TEXT,
-      table_header TEXT,
-      body TEXT NOT NULL,
-      page INTEGER,
-      start_line INTEGER,
-      end_line INTEGER,
-      path_tokens TEXT NOT NULL DEFAULT '',
-      section_tokens TEXT NOT NULL DEFAULT '',
-      search_tokens TEXT NOT NULL
+      rowid INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id TEXT NOT NULL UNIQUE, doc_id TEXT NOT NULL,
+      chunk_index INTEGER NOT NULL, section TEXT, table_header TEXT, body TEXT NOT NULL,
+      page INTEGER, start_line INTEGER, end_line INTEGER,
+      path_tokens TEXT NOT NULL DEFAULT '', section_tokens TEXT NOT NULL DEFAULT '', search_tokens TEXT NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS raglite_chunks_doc_idx ON raglite_chunks(doc_id, chunk_index);
     ${CREATE_FTS_V2_SQL}
     CREATE TABLE IF NOT EXISTS raglite_embeddings (
-      chunk_id TEXT NOT NULL,
-      segment_index INTEGER NOT NULL,
-      model_key TEXT NOT NULL,
-      dimensions INTEGER NOT NULL,
-      vector BLOB NOT NULL,
-      PRIMARY KEY (chunk_id, segment_index)
+      chunk_id TEXT NOT NULL, segment_index INTEGER NOT NULL, model_key TEXT NOT NULL,
+      dimensions INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY (chunk_id, segment_index)
     ) WITHOUT ROWID, STRICT;
     CREATE INDEX IF NOT EXISTS raglite_embeddings_model_idx ON raglite_embeddings(model_key, dimensions);
     PRAGMA application_id = ${RAGLITE_APP_ID};
@@ -1863,7 +1361,7 @@ export function segmentRagliteText(text: string): string[] {
   const dqIndices: number[] = []
   let dqHead = 0
 
-  for (let i = firstValid; i <= lastValid; i++) {
+  for (let i = firstValid; i <= lastValid; i += 1) {
     const j = i - minLen
     const dpJ = j >= firstValid ? (dp[j] ?? Number.NEGATIVE_INFINITY) : Number.NEGATIVE_INFINITY
     if (Number.isFinite(dpJ)) {
@@ -1874,31 +1372,27 @@ export function segmentRagliteText(text: string): string[] {
       dqScores.push(dpJ)
       dqIndices.push(j)
     }
-    while (dqIndices.length > dqHead && (dqIndices[dqHead] ?? 0) < i - maxLen) {
-      dqHead += 1
-    }
+    while (dqIndices.length > dqHead && (dqIndices[dqHead] ?? 0) < i - maxLen) dqHead += 1
     const scoreI = scores[i] ?? -threshold
     if (i + 1 <= maxLen) dp[i] = scoreI
     const bestWindow = dqScores[dqHead]
     const bestIndex = dqIndices[dqHead]
-    const currentBest = dp[i] ?? Number.NEGATIVE_INFINITY
-    if (dqScores.length > dqHead && bestWindow !== undefined && bestIndex !== undefined && bestWindow + scoreI > currentBest) {
+    if (dqScores.length > dqHead && bestWindow !== undefined && bestIndex !== undefined
+      && bestWindow + scoreI > (dp[i] ?? Number.NEGATIVE_INFINITY)) {
       dp[i] = bestWindow + scoreI
       back[i] = bestIndex
     }
   }
 
-  const answerMin = Math.max(firstValid, n - maxLen - 1)
   let bestScore = Number.NEGATIVE_INFINITY
   let bestLast = -1
-  for (let i = answerMin; i <= lastValid; i++) {
+  for (let i = Math.max(firstValid, n - maxLen - 1); i <= lastValid; i += 1) {
     const candidate = dp[i] ?? Number.NEGATIVE_INFINITY
     if (candidate > bestScore) {
       bestScore = candidate
       bestLast = i
     }
   }
-
   if (bestLast === -1) {
     const fallback: string[] = []
     for (let offset = 0; offset < n; offset += maxLen) {
@@ -1909,13 +1403,11 @@ export function segmentRagliteText(text: string): string[] {
   }
 
   const boundaries: number[] = []
-  for (let pos = bestLast; pos >= 0; pos = back[pos] ?? -1) {
-    boundaries.push(pos + 1)
-  }
+  for (let pos = bestLast; pos >= 0; pos = back[pos] ?? -1) boundaries.push(pos + 1)
   boundaries.reverse()
   const cuts = [0, ...boundaries, n]
   const segments: string[] = []
-  for (let idx = 0; idx + 1 < cuts.length; idx++) {
+  for (let idx = 0; idx + 1 < cuts.length; idx += 1) {
     const slice = chars.slice(cuts[idx] ?? 0, cuts[idx + 1] ?? n).join('')
     if (slice.trim().length > 0) segments.push(slice)
   }
@@ -1928,15 +1420,9 @@ export function segmentRagliteText(text: string): string[] {
  * @returns Hex-encoded SHA-256 digest stable across parser and SQLite round-trips.
  */
 export function computeRagliteChunkHash(chunks: readonly KnowledgeChunk[]): string {
-  const canonical = chunks.map(c => [
-    c.text,
-    c.section ?? null,
-    c.tableHeader ?? null,
-    c.page ?? null,
-    c.startLine ?? null,
-    c.endLine ?? null,
-  ])
-  return sha256Text(JSON.stringify(canonical))
+  return sha256Text(JSON.stringify(chunks.map(c => [
+    c.text, c.section ?? null, c.tableHeader ?? null, c.page ?? null, c.startLine ?? null, c.endLine ?? null,
+  ])))
 }
 
 /**
@@ -1968,11 +1454,8 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
         const pathTokens = encodePathTokens(source.path)
         const insertChunk = prepareCached(db, SQL_INSERT_CHUNK)
         for (const [index, chunk] of source.chunks.entries()) {
-          const chunkId = sha256Text(`${docId}-${index}`)
-          const sectionTokens = encodeSectionTokens(chunk.section, chunk.tableHeader)
-          const bodyTokens = encodeRagliteIndexTokens(chunk.text)
           insertChunk.run(
-            chunkId,
+            sha256Text(`${docId}-${index}`),
             docId,
             index,
             chunk.section ?? null,
@@ -1982,8 +1465,8 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
             chunk.startLine ?? null,
             chunk.endLine ?? null,
             pathTokens,
-            sectionTokens,
-            bodyTokens,
+            encodeSectionTokens(chunk.section, chunk.tableHeader),
+            encodeRagliteIndexTokens(chunk.text),
           )
         }
       }
@@ -2007,33 +1490,23 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
           })
         }
       } else if (vectorModel !== undefined && reuseShaVectors === true && chunkCount > 0) {
-        const donorRows = prepareCached(db, SQL_SELECT_SHA_DONOR_DOCS).all(source.sha256)
-        const donor = donorRows.find(row =>
-          typeof row.doc_id === 'string' && row.doc_id !== docId && row.chunk_hash === chunkHash,
-        )
+        const donor = prepareCached(db, SQL_SELECT_SHA_DONOR_DOCS).all(source.sha256)
+          .find(row => typeof row.doc_id === 'string' && row.doc_id !== docId && row.chunk_hash === chunkHash)
         if (donor !== undefined && typeof donor.doc_id === 'string') {
           const donorVecs = prepareCached(db, SQL_SELECT_DONOR_EMBEDDINGS).all(donor.doc_id, vectorModel)
-          const donorChunkCount = new Set(donorVecs.map(v => v.chunk_index)).size
-          if (donorVecs.length > 0 && donorChunkCount === chunkCount) {
+          if (donorVecs.length > 0 && new Set(donorVecs.map(v => v.chunk_index)).size === chunkCount) {
             prepareCached(db, SQL_DELETE_EMBEDDINGS_BY_DOC).run(docId)
             embeddingsCleared = true
             const insertVec = prepareCached(db, SQL_INSERT_EMBEDDING)
-            const scratch = new Map<number, { bytes: Uint8Array; floats: Float32Array }>()
+            const scratch = new Map<number, Float32Scratch>()
             for (const row of donorVecs) {
-              if (
-                typeof row.chunk_index !== 'number'
-                || typeof row.segment_index !== 'number'
-                || typeof row.dimensions !== 'number'
-                || !(row.vector instanceof Uint8Array)
-              ) {
-                continue
-              }
+              if (typeof row.chunk_index !== 'number' || typeof row.segment_index !== 'number'
+                || typeof row.dimensions !== 'number' || !(row.vector instanceof Uint8Array)) continue
               const chunkId = sha256Text(`${docId}-${row.chunk_index}`)
               insertVec.run(chunkId, row.segment_index, vectorModel, row.dimensions, row.vector)
               let pair = scratch.get(row.dimensions)
               if (pair === undefined) {
-                const buf = new Uint8Array(row.dimensions * Float32Array.BYTES_PER_ELEMENT)
-                pair = { bytes: buf, floats: new Float32Array(buf.buffer) }
+                pair = createFloat32Scratch(row.dimensions)
                 scratch.set(row.dimensions, pair)
               }
               const decoded = new Float32Array(row.dimensions)
@@ -2050,21 +1523,32 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
       }
 
       db.exec('COMMIT')
-      const resolvedHandle = openDatabases.get(resolvedPath)
-      if (resolvedHandle !== undefined) {
-        resolvedHandle.snapshotMeta = undefined
-        if (chunksReplaced) {
-          resolvedHandle.chunkCache = undefined
-        }
-      }
+      resetDbCaches(resolvedPath, chunksReplaced)
       const committedVectors = encodedSegments.length > 0
       const currentDataVersion = readSqliteDataVersion(db)
       if (chunksReplaced || committedVectors || embeddingsCleared) {
         const nextSeq = bumpDbMutationSeq(resolvedPath)
         if (vectorModel !== undefined && committedVectors) {
           upsertDocInVectorCache(dbPath, docId, vectorModel, encodedSegments, currentDataVersion, nextSeq)
+          if (hasSq8VectorCacheForDb(resolvedPath)) {
+            const rowIdByChunkId = new Map<string, number>()
+            for (const row of prepareCached(db, SQL_SELECT_CHUNK_ROWIDS_BY_DOC).all(docId)) {
+              if (typeof row.chunk_id === 'string' && typeof row.chunk_rowid === 'number') {
+                rowIdByChunkId.set(row.chunk_id, row.chunk_rowid)
+              }
+            }
+            upsertDocInSq8Cache(
+              dbPath,
+              docId,
+              vectorModel,
+              encodedSegments.map(seg => ({ ...seg, chunkRowId: rowIdByChunkId.get(seg.chunkId) ?? 0 })),
+              currentDataVersion,
+              nextSeq,
+            )
+          }
         } else if (embeddingsCleared) {
           removeDocFromVectorCache(dbPath, docId, currentDataVersion, nextSeq)
+          removeDocFromSq8Cache(dbPath, docId, currentDataVersion, nextSeq)
         }
       }
       return { committedVectors }
@@ -2095,14 +1579,11 @@ export function executeRagliteRemove(request: RagliteRemoveWorkerRequest): null 
       }
       db.exec('COMMIT')
       if (removedDocId !== undefined) {
-        const resolvedHandle = openDatabases.get(resolvedPath)
-        if (resolvedHandle !== undefined) {
-          resolvedHandle.snapshotMeta = undefined
-          resolvedHandle.chunkCache = undefined
-        }
-        const currentDataVersion = readSqliteDataVersion(db)
+        resetDbCaches(resolvedPath, true)
+        const nextDataVersion = readSqliteDataVersion(db)
         const nextSeq = bumpDbMutationSeq(resolvedPath)
-        removeDocFromVectorCache(dbPath, removedDocId, currentDataVersion, nextSeq)
+        removeDocFromVectorCache(dbPath, removedDocId, nextDataVersion, nextSeq)
+        removeDocFromSq8Cache(dbPath, removedDocId, nextDataVersion, nextSeq)
       }
       return null
     } catch (error) {
@@ -2110,6 +1591,12 @@ export function executeRagliteRemove(request: RagliteRemoveWorkerRequest): null 
       throw error
     }
   })
+}
+
+function hasDocVectors(db: DatabaseSync, docId: string, modelKey: string, expectedSegments: number | undefined): boolean {
+  const row = prepareCached(db, SQL_SELECT_VECTOR_CHUNK_COUNT).get(docId, modelKey)
+  const count = typeof row?.chunk_count === 'number' ? row.chunk_count : 0
+  return expectedSegments !== undefined ? count === expectedSegments : count > 0
 }
 
 /**
@@ -2124,23 +1611,14 @@ export function executeRagliteCheckRevision(request: RagliteCheckRevisionWorkerR
     try {
       const docId = resolveDocId(path, sha256)
       const existing = prepareCached(db, SQL_SELECT_DOC_CHUNK_HASH).get(docId)
-      const hasChunks = existing !== undefined
-        && typeof existing.chunk_hash === 'string'
+      const hasChunks = existing !== undefined && typeof existing.chunk_hash === 'string'
         && (chunkHash === undefined || existing.chunk_hash === chunkHash)
-      let hasVectors = false
-      if (hasChunks && vectorModel !== undefined) {
-        const countRow = prepareCached(db, SQL_SELECT_VECTOR_CHUNK_COUNT).get(docId, vectorModel)
-        const vecChunkCount = typeof countRow?.chunk_count === 'number' ? countRow.chunk_count : 0
-        hasVectors = expectedSegments !== undefined ? vecChunkCount === expectedSegments : vecChunkCount > 0
-      }
+      const hasVectors = hasChunks && vectorModel !== undefined && hasDocVectors(db, docId, vectorModel, expectedSegments)
       let hasReusableShaVectors = false
       if (!hasVectors && vectorModel !== undefined && allowShaVectorReuse === true && chunkHash !== undefined) {
-        const donorRows = prepareCached(db, SQL_SELECT_SHA_DONOR_DOCS).all(sha256)
-        for (const donor of donorRows) {
-          if (typeof donor.doc_id !== 'string' || donor.doc_id === docId || donor.chunk_hash !== chunkHash) continue
-          const countRow = prepareCached(db, SQL_SELECT_VECTOR_CHUNK_COUNT).get(donor.doc_id, vectorModel)
-          const vecChunkCount = typeof countRow?.chunk_count === 'number' ? countRow.chunk_count : 0
-          if (expectedSegments !== undefined ? vecChunkCount === expectedSegments : vecChunkCount > 0) {
+        for (const donor of prepareCached(db, SQL_SELECT_SHA_DONOR_DOCS).all(sha256)) {
+          if (typeof donor.doc_id === 'string' && donor.doc_id !== docId && donor.chunk_hash === chunkHash
+            && hasDocVectors(db, donor.doc_id, vectorModel, expectedSegments)) {
             hasReusableShaVectors = true
             break
           }
@@ -2151,10 +1629,6 @@ export function executeRagliteCheckRevision(request: RagliteCheckRevisionWorkerR
       rollbackQuietly(db)
     }
   })
-}
-
-function isMarkdownFilename(filePath: string): boolean {
-  return /\.(?:md|markdown|mdx)$/iu.test(filePath)
 }
 
 /**
@@ -2172,14 +1646,11 @@ export function executeRagliteReadChunks(request: RagliteReadChunksWorkerRequest
       if (prepareCached(db, SQL_SELECT_DOC_CHUNK_HASH).get(exactDocId) !== undefined) {
         targetDocId = exactDocId
       } else {
-        const donors = prepareCached(db, SQL_SELECT_SHA_DONOR_DOCS).all(sha256)
-        for (const donor of donors) {
-          if (typeof donor.doc_id !== 'string' || typeof donor.path !== 'string') continue
-          if (format !== undefined && donor.format !== format) continue
-          if (format === 'text' && markdownPath !== undefined && isMarkdownFilename(donor.path) !== markdownPath) continue
-          targetDocId = donor.doc_id
-          break
-        }
+        const donor = prepareCached(db, SQL_SELECT_SHA_DONOR_DOCS).all(sha256).find(row =>
+          typeof row.doc_id === 'string' && typeof row.path === 'string'
+          && (format === undefined || row.format === format)
+          && (format !== 'text' || markdownPath === undefined || /\.(?:md|markdown|mdx)$/iu.test(row.path) === markdownPath))
+        if (donor !== undefined && typeof donor.doc_id === 'string') targetDocId = donor.doc_id
       }
       if (targetDocId === undefined) return null
       const rows = prepareCached(db, SQL_SELECT_DOC_CHUNKS).all(targetDocId)
@@ -2189,11 +1660,13 @@ export function executeRagliteReadChunks(request: RagliteReadChunksWorkerRequest
         if (typeof row.body !== 'string') return null
         chunks.push({
           text: row.body,
-          ...(typeof row.section === 'string' ? { section: row.section } : {}),
-          ...(typeof row.table_header === 'string' ? { tableHeader: row.table_header } : {}),
-          ...(typeof row.page === 'number' ? { page: row.page } : {}),
-          ...(typeof row.start_line === 'number' ? { startLine: row.start_line } : {}),
-          ...(typeof row.end_line === 'number' ? { endLine: row.end_line } : {}),
+          ...pickDefined({
+            section: typeof row.section === 'string' ? row.section : undefined,
+            tableHeader: typeof row.table_header === 'string' ? row.table_header : undefined,
+            page: typeof row.page === 'number' ? row.page : undefined,
+            startLine: typeof row.start_line === 'number' ? row.start_line : undefined,
+            endLine: typeof row.end_line === 'number' ? row.end_line : undefined,
+          }),
         })
       }
       return chunks
@@ -2224,27 +1697,16 @@ export function executeRagliteReadSlice(request: RagliteReadSliceWorkerRequest):
       }
       if (startLine !== undefined && endLine !== undefined && page === undefined) {
         const targetSheet = sheet ?? null
-        const rows = prepareCached(db, SQL_SELECT_CHUNKS_OVERLAPPING_RANGE).all(
-          docId,
-          targetSheet,
-          targetSheet,
-          endLine,
-          startLine,
-        )
+        const rows = prepareCached(db, SQL_SELECT_CHUNKS_OVERLAPPING_RANGE).all(docId, targetSheet, targetSheet, endLine, startLine)
         const only = rows.length === 1 ? rows[0] : undefined
-        if (
-          only !== undefined
-          && typeof only.body === 'string'
-          && only.format !== 'text'
-          && only.start_line === startLine
-          && only.end_line === endLine
-        ) {
+        if (only !== undefined && typeof only.body === 'string' && only.format !== 'text'
+          && only.start_line === startLine && only.end_line === endLine) {
           return {
             hit: true,
-            ...(typeof only.section === 'string' && sheet !== undefined ? { sheet: only.section } : {}),
             startLine,
             endLine,
             content: only.body,
+            ...pickDefined({ sheet: typeof only.section === 'string' && sheet !== undefined ? only.section : undefined }),
           }
         }
       }
@@ -2275,23 +1737,16 @@ function buildExcerpt(body: string, highlightTerms: readonly string[], precomput
   if (body.length <= maxChars) return body
   const normalized = precomputedBodyLower ?? fastLowerNfkc(body)
   let earliest = -1
-  for (const term of highlightTerms) {
-    if (Array.from(term).length < 3) continue
-    const pos = normalized.indexOf(term)
-    if (pos >= 0) {
-      earliest = pos
-      break
-    }
-  }
-  if (earliest === -1) {
+  for (const minLen of [3, 2]) {
     for (const term of highlightTerms) {
-      if (Array.from(term).length < 2) continue
+      if (Array.from(term).length < minLen) continue
       const pos = normalized.indexOf(term)
       if (pos >= 0) {
         earliest = pos
         break
       }
     }
+    if (earliest !== -1) break
   }
   if (earliest === -1) {
     for (const term of highlightTerms) {
@@ -2313,26 +1768,26 @@ function toSearchHit(
   highlightTerms: readonly string[],
   precomputedBodyLower?: string,
 ): KnowledgeSearchHit {
-  const roundedScore = score > 0 ? Math.max(0.0001, Math.round(score * 10_000) / 10_000) : 0
   return {
     path: row.path,
     sha256: row.sha256,
     format: row.format,
-    score: roundedScore,
+    score: score > 0 ? Math.max(0.0001, Math.round(score * 10_000) / 10_000) : 0,
     snippet: buildExcerpt(row.body, highlightTerms, precomputedBodyLower),
-    ...(row.section === null ? {} : { section: row.section }),
-    ...(row.tableHeader === null ? {} : { tableHeader: row.tableHeader }),
-    ...(row.page === null ? {} : { page: row.page }),
-    ...(row.startLine === null ? {} : { startLine: row.startLine }),
-    ...(row.endLine === null ? {} : { endLine: row.endLine }),
+    ...pickDefined({
+      section: row.section ?? undefined,
+      tableHeader: row.tableHeader ?? undefined,
+      page: row.page ?? undefined,
+      startLine: row.startLine ?? undefined,
+      endLine: row.endLine ?? undefined,
+    }),
   }
 }
 
 function buildRerankPassage(row: LocatedRow): string {
-  const parts = [row.section, row.tableHeader, row.body].filter(
-    (part): part is string => typeof part === 'string' && part.trim().length > 0,
-  )
-  const joined = parts.join('\n')
+  const joined = [row.section, row.tableHeader, row.body]
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+    .join('\n')
   if (joined.length <= MAX_RERANK_CANDIDATE_CHARS) return joined
   let end = MAX_RERANK_CANDIDATE_CHARS
   if (/[\uDC00-\uDFFF]/u.test(joined.charAt(end))) end -= 1
@@ -2355,9 +1810,7 @@ function reciprocalRankFusion(
   const scores = new Map<string, number>()
   for (const [laneIndex, ranking] of rankings.entries()) {
     const weight = weights[laneIndex] ?? 1
-    for (const [rank, chunkId] of ranking.entries()) {
-      scores.set(chunkId, (scores.get(chunkId) ?? 0) + weight / (k + rank))
-    }
+    for (const [rank, chunkId] of ranking.entries()) scores.set(chunkId, (scores.get(chunkId) ?? 0) + weight / (k + rank))
   }
   return [...scores.entries()]
     .map(([chunkId, score]) => ({ chunkId, score }))
@@ -2365,9 +1818,9 @@ function reciprocalRankFusion(
 }
 
 function parseLocatedRow(raw: Record<string, unknown>): LocatedRow | undefined {
+  const format = parseFormat(raw.format)
   if (typeof raw.chunk_id !== 'string' || typeof raw.doc_id !== 'string' || typeof raw.chunk_index !== 'number'
-    || typeof raw.path !== 'string' || typeof raw.sha256 !== 'string' || !isFormat(raw.format)
-    || typeof raw.body !== 'string') {
+    || typeof raw.path !== 'string' || typeof raw.sha256 !== 'string' || format === undefined || typeof raw.body !== 'string') {
     return undefined
   }
   return {
@@ -2376,7 +1829,7 @@ function parseLocatedRow(raw: Record<string, unknown>): LocatedRow | undefined {
     chunkIndex: raw.chunk_index,
     path: raw.path,
     sha256: raw.sha256,
-    format: raw.format,
+    format,
     section: typeof raw.section === 'string' ? raw.section : null,
     tableHeader: typeof raw.table_header === 'string' ? raw.table_header : null,
     body: raw.body,
@@ -2385,9 +1838,6 @@ function parseLocatedRow(raw: Record<string, unknown>): LocatedRow | undefined {
     endLine: typeof raw.end_line === 'number' ? raw.end_line : null,
   }
 }
-
-const MAX_SUPPORTING_ITEMS = 2
-const MAX_SUPPORTING_CONTEXT_CHARS = 1_200
 
 function collectSupportingNeighbors(
   db: DatabaseSync,
@@ -2411,12 +1861,9 @@ function collectSupportingNeighbors(
   const tryAcceptNeighbor = (candidate: LocatedRow): boolean => {
     if (supportingHits.length >= MAX_SUPPORTING_ITEMS || seen.has(candidate.chunkId)) return false
     const cached = chunkCache?.byId.get(candidate.chunkId)
-    const candidateIsToc = cached?.isToc ?? isStructuralTocChunk(candidate.section, candidate.body)
-    if (!tocRequested && candidateIsToc) return false
+    if (!tocRequested && (cached?.isToc ?? isStructuralTocChunk(candidate.section, candidate.body))) return false
     const hit = { ...toSearchHit(candidate, 0, highlightTerms, cached?.bodyLower), score: 0 }
-    if (supportingHits.length > 0 && usedContextChars + hit.snippet.length > MAX_SUPPORTING_CONTEXT_CHARS) {
-      return false
-    }
+    if (supportingHits.length > 0 && usedContextChars + hit.snippet.length > MAX_SUPPORTING_CONTEXT_CHARS) return false
     seen.add(candidate.chunkId)
     supportingHits.push(hit)
     usedContextChars += hit.snippet.length
@@ -2430,13 +1877,12 @@ function collectSupportingNeighbors(
     if (compound || BACKWARD_REFERENCE.test(anchor.body)) offsets.push(-1)
     for (const offset of offsets) {
       const targetIndex = anchor.chunkIndex + offset
-      let neighbor: LocatedRow | undefined
-      if (docChunks !== undefined) {
-        neighbor = docChunks.find(c => c.row.chunkIndex === targetIndex)?.row
-      } else if (neighborStmt !== undefined) {
-        const rawNeighbor = neighborStmt.get(anchor.docId, targetIndex)
-        if (rawNeighbor !== undefined) neighbor = parseLocatedRow(rawNeighbor)
-      }
+      const neighbor = docChunks !== undefined
+        ? docChunks.find(c => c.row.chunkIndex === targetIndex)?.row
+        : (() => {
+          const raw = neighborStmt?.get(anchor.docId, targetIndex)
+          return raw === undefined ? undefined : parseLocatedRow(raw)
+        })()
       if (neighbor === undefined || seen.has(neighbor.chunkId)) continue
       const [before, after] = offset > 0 ? [anchor, neighbor] : [neighbor, anchor]
       if (!physicallyAdjacent(before, after)) continue
@@ -2449,22 +1895,13 @@ function collectSupportingNeighbors(
         const sepIdx = currentSection.lastIndexOf(' > ')
         if (sepIdx <= 0) break
         const parentSection = currentSection.slice(0, sepIdx)
-        let parentRow: LocatedRow | undefined
-        if (docChunks !== undefined) {
-          for (let i = 0; i < docChunks.length; i += 1) {
-            const candidate = docChunks[i]?.row
-            if (candidate !== undefined && candidate.chunkIndex < anchor.chunkIndex && candidate.section === parentSection) {
-              parentRow = candidate
-              break
-            }
-          }
-        } else if (parentStmt !== undefined) {
-          const rawParent = parentStmt.get(anchor.docId, parentSection, anchor.chunkIndex)
-          if (rawParent !== undefined) parentRow = parseLocatedRow(rawParent)
-        }
-        if (parentRow !== undefined) {
-          tryAcceptNeighbor(parentRow)
-        }
+        const parentRow = docChunks !== undefined
+          ? docChunks.find(c => c.row.chunkIndex < anchor.chunkIndex && c.row.section === parentSection)?.row
+          : (() => {
+            const raw = parentStmt?.get(anchor.docId, parentSection, anchor.chunkIndex)
+            return raw === undefined ? undefined : parseLocatedRow(raw)
+          })()
+        if (parentRow !== undefined) tryAcceptNeighbor(parentRow)
         currentSection = parentSection
       }
     }
@@ -2485,28 +1922,21 @@ function loadOrReadDenseVectorMatrix(
 ): DenseVectorMatrixCacheEntry {
   const resolvedPath = resolve(dbPath)
   const key = vectorCacheKey(resolvedPath, modelKey, dimensions)
-  const cached = getVectorCacheEntry(key)
+  const cached = lruGet(vectorMatrixCache, key)
   if (cached !== undefined) {
-    if (
-      cached.dataVersion === currentDataVersion
-      && cached.mutationSeq === currentMutationSeq
-      && cached.count === totalCount
-    ) {
+    if (cached.dataVersion === currentDataVersion && cached.mutationSeq === currentMutationSeq && cached.count === totalCount) {
       touchVectorCacheCounters(resolvedPath).cacheHits += 1
       return cached
     }
-    vectorMatrixCache.delete(key)
-    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - cached.bytes)
+    evictVectorEntry(key, cached)
     touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
   }
+
   const pendingByDoc = new Map<string, { readonly chunkIds: string[]; readonly blobs: Uint8Array[] }>()
   const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
   let loaded = 0
-  const rows = prepareCached(db, SQL_SELECT_ALL_EMBEDDINGS).iterate(modelKey, dimensions)
-  for (const row of rows) {
-    if (loaded > 0 && loaded % VECTOR_CANCEL_CHECK_INTERVAL === 0) {
-      throwIfWorkerAborted(cancelBuffer)
-    }
+  for (const row of prepareCached(db, SQL_SELECT_ALL_EMBEDDINGS).iterate(modelKey, dimensions)) {
+    if (loaded > 0 && loaded % VECTOR_CANCEL_CHECK_INTERVAL === 0) throwIfWorkerAborted(cancelBuffer)
     if (typeof row.chunk_id !== 'string' || typeof row.doc_id !== 'string' || !(row.vector instanceof Uint8Array)) continue
     if (row.vector.byteLength !== expectedBlobBytes || loaded >= totalCount) continue
     let group = pendingByDoc.get(row.doc_id)
@@ -2522,32 +1952,98 @@ function loadOrReadDenseVectorMatrix(
   const docs = new Map<string, DocVectorBlock>()
   let totalBytes = 0
   let decoded = 0
-  const scratchBytes = new Uint8Array(expectedBlobBytes)
-  const scratchFloats = new Float32Array(scratchBytes.buffer)
-  for (const [docId, group] of pendingByDoc.entries()) {
+  const scratch = createFloat32Scratch(dimensions)
+  for (const [docId, group] of pendingByDoc) {
     const docCount = group.blobs.length
     const vectors = new Float32Array(docCount * dimensions)
-    for (let i = 0; i < docCount; i++) {
-      if (decoded > 0 && decoded % VECTOR_CANCEL_CHECK_INTERVAL === 0) {
-        throwIfWorkerAborted(cancelBuffer)
-      }
+    for (let i = 0; i < docCount; i += 1) {
+      if (decoded > 0 && decoded % VECTOR_CANCEL_CHECK_INTERVAL === 0) throwIfWorkerAborted(cancelBuffer)
       const blob = group.blobs[i]
-      if (blob === undefined) continue
-      decodeBlobIntoFloat32(blob, vectors, i * dimensions, dimensions, scratchBytes, scratchFloats)
-      decoded += 1
+      if (blob !== undefined) {
+        decodeBlobIntoFloat32(blob, vectors, i * dimensions, dimensions, scratch.bytes, scratch.floats)
+        decoded += 1
+      }
     }
-    const block: DocVectorBlock = {
-      chunkIds: group.chunkIds,
-      vectors,
-      count: docCount,
-      bytes: vectors.byteLength,
-    }
+    const block: DocVectorBlock = { chunkIds: group.chunkIds, vectors, count: docCount, bytes: vectors.byteLength }
     docs.set(docId, block)
     totalBytes += block.bytes
   }
 
   touchVectorCacheCounters(resolvedPath).fullLoads += 1
   const entry: DenseVectorMatrixCacheEntry = {
+    dbPath: resolvedPath, modelKey, dimensions, docs, count: loaded, bytes: totalBytes,
+    dataVersion: currentDataVersion, mutationSeq: currentMutationSeq,
+  }
+  if (loaded > 0) setVectorCacheEntry(key, entry)
+  return entry
+}
+
+function loadOrReadSq8VectorMatrix(
+  db: DatabaseSync,
+  dbPath: string,
+  modelKey: string,
+  dimensions: number,
+  totalCount: number,
+  currentDataVersion: number,
+  currentMutationSeq: number,
+  cancelBuffer?: SharedArrayBuffer,
+): Sq8VectorMatrixCacheEntry {
+  const existing = getValidSq8VectorCacheEntry(
+    dbPath, modelKey, dimensions, totalCount, currentDataVersion, currentMutationSeq,
+  )
+  if (existing !== undefined) return existing
+
+  const resolvedPath = resolve(dbPath)
+  const pendingByDoc = new Map<string, { readonly chunkIds: string[]; readonly rowIds: number[]; readonly blobs: Uint8Array[] }>()
+  const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
+  let loaded = 0
+  for (const row of prepareCached(db, SQL_SELECT_ALL_EMBEDDINGS_FOR_SQ8).iterate(modelKey, dimensions)) {
+    if (loaded > 0 && loaded % VECTOR_CANCEL_CHECK_INTERVAL === 0) throwIfWorkerAborted(cancelBuffer)
+    if (typeof row.chunk_id !== 'string' || typeof row.doc_id !== 'string'
+      || typeof row.chunk_rowid !== 'number' || !(row.vector instanceof Uint8Array)) continue
+    if (row.vector.byteLength !== expectedBlobBytes || loaded >= totalCount) continue
+    let group = pendingByDoc.get(row.doc_id)
+    if (group === undefined) {
+      group = { chunkIds: [], rowIds: [], blobs: [] }
+      pendingByDoc.set(row.doc_id, group)
+    }
+    group.chunkIds.push(row.chunk_id)
+    group.rowIds.push(row.chunk_rowid)
+    group.blobs.push(row.vector)
+    loaded += 1
+  }
+
+  const docs = new Map<string, Sq8DocVectorBlock>()
+  let totalBytes = 0
+  let decoded = 0
+  const scratch = createFloat32Scratch(dimensions)
+  for (const [docId, group] of pendingByDoc) {
+    const docCount = group.blobs.length
+    const chunkRowIds = Float64Array.from(group.rowIds)
+    const vectors = new Int8Array(docCount * dimensions)
+    const scales = new Float32Array(docCount)
+    for (let i = 0; i < docCount; i += 1) {
+      if (decoded > 0 && decoded % VECTOR_CANCEL_CHECK_INTERVAL === 0) throwIfWorkerAborted(cancelBuffer)
+      const blob = group.blobs[i]
+      if (blob !== undefined) {
+        decodeBlobIntoFloat32(blob, scratch.floats, 0, dimensions, scratch.bytes, scratch.floats)
+        scales[i] = quantizeFloat32IntoSq8(scratch.floats, 0, vectors, i * dimensions, dimensions)
+        decoded += 1
+      }
+    }
+    const block: Sq8DocVectorBlock = {
+      chunkIds: group.chunkIds,
+      chunkRowIds,
+      vectors,
+      scales,
+      count: docCount,
+      bytes: vectors.byteLength + scales.byteLength + chunkRowIds.byteLength,
+    }
+    docs.set(docId, block)
+    totalBytes += block.bytes
+  }
+
+  const entry: Sq8VectorMatrixCacheEntry = {
     dbPath: resolvedPath,
     modelKey,
     dimensions,
@@ -2557,9 +2053,7 @@ function loadOrReadDenseVectorMatrix(
     dataVersion: currentDataVersion,
     mutationSeq: currentMutationSeq,
   }
-  if (loaded > 0) {
-    setVectorCacheEntry(key, entry)
-  }
+  if (loaded > 0) setSq8VectorCacheEntry(entry)
   return entry
 }
 
@@ -2573,40 +2067,19 @@ function scoreDenseVectorBlock(
 ): number {
   let scanned = scannedStart
   const { chunkIds, vectors, count } = block
-  if (dimensions <= 0 || queryArray.length < dimensions || vectors.length < count * dimensions) {
-    return scanned
-  }
-  const unrolledEnd = dimensions & ~3
+  if (dimensions <= 0 || queryArray.length < dimensions || vectors.length < count * dimensions) return scanned
   let threshold = heap.minThreshold
   for (let i = 0, offset = 0; i < count; i += 1, offset += dimensions) {
     if (cancelView !== undefined && scanned > 0 && (scanned & (VECTOR_CANCEL_CHECK_INTERVAL - 1)) === 0) {
       throwIfCancelledView(cancelView)
     }
     scanned += 1
-    let s0 = 0
-    let s1 = 0
-    let s2 = 0
-    let s3 = 0
-    let d = 0
-    for (; d < unrolledEnd; d += 4) {
-      const base = offset + d
-      s0 += (vectors[base] ?? 0) * (queryArray[d] ?? 0)
-      s1 += (vectors[base + 1] ?? 0) * (queryArray[d + 1] ?? 0)
-      s2 += (vectors[base + 2] ?? 0) * (queryArray[d + 2] ?? 0)
-      s3 += (vectors[base + 3] ?? 0) * (queryArray[d + 3] ?? 0)
-    }
-    let tail = 0
-    for (; d < dimensions; d += 1) {
-      tail += (vectors[offset + d] ?? 0) * (queryArray[d] ?? 0)
-    }
-    const sim = (s0 + s1) + (s2 + s3) + tail
-    if (sim > threshold || (sim === threshold && threshold > 0)) {
-      if (Number.isFinite(sim)) {
-        const chunkId = chunkIds[i]
-        if (chunkId !== undefined) {
-          heap.push(chunkId, sim)
-          threshold = heap.minThreshold
-        }
+    const sim = dotProduct4Way(vectors, offset, queryArray, dimensions)
+    if ((sim > threshold || (sim === threshold && threshold > 0)) && Number.isFinite(sim)) {
+      const chunkId = chunkIds[i]
+      if (chunkId !== undefined) {
+        heap.push(chunkId, sim)
+        threshold = heap.minThreshold
       }
     }
   }
@@ -2641,81 +2114,49 @@ function buildFieldTokenStats(encoded: string): FieldTokenStats {
 }
 
 interface ChunkBuildMemo {
-  readonly pathStats: Map<string, { readonly stemLower: string; readonly stats: FieldTokenStats }>
-  readonly sectionStats: Map<string, { readonly sectionLower: string; readonly stats: FieldTokenStats }>
+  readonly pathStats: Map<string, { readonly textLower: string; readonly stats: FieldTokenStats }>
+  readonly sectionStats: Map<string, { readonly textLower: string; readonly stats: FieldTokenStats }>
 }
 
-function buildCachedRagliteChunk(
-  raw: Record<string, unknown>,
-  memo?: ChunkBuildMemo,
-): CachedRagliteChunk | undefined {
+function resolveCachedFieldStats(
+  memoMap: Map<string, { readonly textLower: string; readonly stats: FieldTokenStats }> | undefined,
+  key: string,
+  rawText: string,
+  encodedTokens: string,
+): { readonly textLower: string; readonly stats: FieldTokenStats } {
+  const cached = memoMap?.get(key)
+  if (cached !== undefined) return cached
+  const computed = { textLower: rawText === '' ? '' : fastLowerNfkc(rawText), stats: buildFieldTokenStats(encodedTokens) }
+  memoMap?.set(key, computed)
+  return computed
+}
+
+function buildCachedRagliteChunk(raw: Record<string, unknown>, memo?: ChunkBuildMemo): CachedRagliteChunk | undefined {
   if (typeof raw.rid !== 'number') return undefined
   const row = parseLocatedRow(raw)
-  if (row === undefined) return undefined
-  if (
-    typeof raw.path_tokens !== 'string'
-    || typeof raw.section_tokens !== 'string'
-    || typeof raw.search_tokens !== 'string'
-  ) {
+  if (row === undefined || typeof raw.path_tokens !== 'string'
+    || typeof raw.section_tokens !== 'string' || typeof raw.search_tokens !== 'string') {
     return undefined
   }
-  let pathStemLower: string
-  let pathStats: FieldTokenStats
-  if (memo !== undefined) {
-    const pathKey = `${row.path}\0${raw.path_tokens}`
-    let cachedPath = memo.pathStats.get(pathKey)
-    if (cachedPath === undefined) {
-      cachedPath = {
-        stemLower: fastLowerNfkc(stripPathBasenameStem(row.path)),
-        stats: buildFieldTokenStats(raw.path_tokens),
-      }
-      memo.pathStats.set(pathKey, cachedPath)
-    }
-    pathStemLower = cachedPath.stemLower
-    pathStats = cachedPath.stats
-  } else {
-    pathStemLower = fastLowerNfkc(stripPathBasenameStem(row.path))
-    pathStats = buildFieldTokenStats(raw.path_tokens)
-  }
-
-  let sectionLower: string
-  let sectionStats: FieldTokenStats
-  if (memo !== undefined) {
-    const sectionKey = `${row.section ?? ''}\0${raw.section_tokens}`
-    let cachedSection = memo.sectionStats.get(sectionKey)
-    if (cachedSection === undefined) {
-      cachedSection = {
-        sectionLower: row.section === null ? '' : fastLowerNfkc(row.section),
-        stats: buildFieldTokenStats(raw.section_tokens),
-      }
-      memo.sectionStats.set(sectionKey, cachedSection)
-    }
-    sectionLower = cachedSection.sectionLower
-    sectionStats = cachedSection.stats
-  } else {
-    sectionLower = row.section === null ? '' : fastLowerNfkc(row.section)
-    sectionStats = buildFieldTokenStats(raw.section_tokens)
-  }
-
-  const bodyLower = fastLowerNfkc(row.body)
-  const isToc = isStructuralTocChunk(row.section, row.body)
-  const bodyStats = buildFieldTokenStats(raw.search_tokens)
-  const estimatedBytes = Math.max(
-    512,
-    (row.body.length + raw.search_tokens.length + row.path.length) * 4 + bodyStats.tf.size * 48,
+  const pathMeta = resolveCachedFieldStats(
+    memo?.pathStats, `${row.path}\0${raw.path_tokens}`, stripPathBasenameStem(row.path), raw.path_tokens,
   )
+  const sectionMeta = resolveCachedFieldStats(
+    memo?.sectionStats, `${row.section ?? ''}\0${raw.section_tokens}`, row.section ?? '', raw.section_tokens,
+  )
+  const bodyStats = buildFieldTokenStats(raw.search_tokens)
   return {
     rid: raw.rid,
     row,
-    pathStemLower,
-    sectionLower,
-    bodyLower,
-    isToc,
-    pathStats,
-    sectionStats,
+    pathStemLower: pathMeta.textLower,
+    sectionLower: sectionMeta.textLower,
+    bodyLower: fastLowerNfkc(row.body),
+    isToc: isStructuralTocChunk(row.section, row.body),
+    pathStats: pathMeta.stats,
+    sectionStats: sectionMeta.stats,
     bodyStats,
     diversityMeta: { docId: row.docId, body: row.body },
-    estimatedBytes,
+    estimatedBytes: Math.max(512, (row.body.length + raw.search_tokens.length + row.path.length) * 4 + bodyStats.tf.size * 48),
   }
 }
 
@@ -2730,10 +2171,9 @@ function storeChunkInCache(cache: RagliteChunkCache, chunk: CachedRagliteChunk):
   while (cache.bytes + chunk.estimatedBytes > MAX_CHUNK_CACHE_BYTES && cache.byRid.size > 0) {
     const oldest = cache.byRid.entries().next().value
     if (oldest === undefined) break
-    const [oldRid, oldChunk] = oldest
-    cache.byRid.delete(oldRid)
-    cache.byId.delete(oldChunk.row.chunkId)
-    cache.bytes = Math.max(0, cache.bytes - oldChunk.estimatedBytes)
+    cache.byRid.delete(oldest[0])
+    cache.byId.delete(oldest[1].row.chunkId)
+    cache.bytes = Math.max(0, cache.bytes - oldest[1].estimatedBytes)
   }
   cache.byRid.set(chunk.rid, chunk)
   cache.byId.set(chunk.row.chunkId, chunk)
@@ -2746,23 +2186,9 @@ function getOrCreateChunkCache(
   mutationSeq: number,
 ): RagliteChunkCache {
   const existing = handle?.chunkCache
-  if (
-    existing !== undefined
-    && existing.dataVersion === dataVersion
-    && existing.mutationSeq === mutationSeq
-  ) {
-    return existing
-  }
-  const fresh: RagliteChunkCache = {
-    dataVersion,
-    mutationSeq,
-    byRid: new Map(),
-    byId: new Map(),
-    bytes: 0,
-  }
-  if (handle !== undefined) {
-    handle.chunkCache = fresh
-  }
+  if (existing !== undefined && existing.dataVersion === dataVersion && existing.mutationSeq === mutationSeq) return existing
+  const fresh: RagliteChunkCache = { dataVersion, mutationSeq, byRid: new Map(), byId: new Map(), bytes: 0 }
+  if (handle !== undefined) handle.chunkCache = fresh
   return fresh
 }
 
@@ -2772,9 +2198,7 @@ function ensureCorpusIndex(
   chunkCache: RagliteChunkCache,
   totalDbChunks: number,
 ): RagliteCorpusIndex | undefined {
-  if (handle === undefined || totalDbChunks === 0 || totalDbChunks > MAX_LEXICAL_CORPUS_CHUNKS) {
-    return undefined
-  }
+  if (handle === undefined || totalDbChunks === 0 || totalDbChunks > MAX_LEXICAL_CORPUS_CHUNKS) return undefined
   if (chunkCache.corpusIndex !== undefined) return chunkCache.corpusIndex
   if (chunkCache.corpusOversized === true) return undefined
 
@@ -2807,7 +2231,7 @@ function ensureCorpusIndex(
     const pTf = chunk.pathStats.tf
     const sTf = chunk.sectionStats.tf
     const bTf = chunk.bodyStats.tf
-    for (const tok of pTf.keys()) {
+    const indexPosting = (tok: string): void => {
       let list = postings.get(tok)
       if (list === undefined) {
         list = []
@@ -2815,32 +2239,12 @@ function ensureCorpusIndex(
       }
       list.push(chunk)
     }
-    for (const tok of sTf.keys()) {
-      if (pTf.has(tok)) continue
-      let list = postings.get(tok)
-      if (list === undefined) {
-        list = []
-        postings.set(tok, list)
-      }
-      list.push(chunk)
-    }
-    for (const tok of bTf.keys()) {
-      if (pTf.has(tok) || sTf.has(tok)) continue
-      let list = postings.get(tok)
-      if (list === undefined) {
-        list = []
-        postings.set(tok, list)
-      }
-      list.push(chunk)
-    }
+    for (const tok of pTf.keys()) indexPosting(tok)
+    for (const tok of sTf.keys()) if (!pTf.has(tok)) indexPosting(tok)
+    for (const tok of bTf.keys()) if (!pTf.has(tok) && !sTf.has(tok)) indexPosting(tok)
   }
 
-  const corpus: RagliteCorpusIndex = {
-    totalChunks: count,
-    avgTotalDl: Math.max(1, totalDl / Math.max(1, count)),
-    postings,
-    byDocChunks,
-  }
+  const corpus: RagliteCorpusIndex = { totalChunks: count, avgTotalDl: Math.max(1, totalDl / Math.max(1, count)), postings, byDocChunks }
   chunkCache.corpusIndex = corpus
   return corpus
 }
@@ -2849,16 +2253,6 @@ function indexTokenFactor(token: string): number {
   if (token.startsWith('u')) return 0.35
   if (token.startsWith('s')) return 0.85
   return 1.0
-}
-
-const FULLWIDTH_OR_COMPAT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
-
-function fastLowerNfkcRaw(text: string): string {
-  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC') : text
-}
-
-function fastLowerNfkc(text: string): string {
-  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC').toLowerCase() : text.toLowerCase()
 }
 
 function hasBoundaryTokenMatch(lowerText: string, needle: string): boolean {
@@ -2877,9 +2271,7 @@ function hasBoundaryTokenMatch(lowerText: string, needle: string): boolean {
     } else {
       const beforeDotCont = before === '.' && pos >= 2 && isAsciiAlphaNum(lowerText.charAt(pos - 2))
       const afterDotCont = after === '.' && afterIdx + 1 < lowerText.length && isAsciiAlphaNum(lowerText.charAt(afterIdx + 1))
-      if (!isAsciiId(before) && !isAsciiId(after) && !beforeDotCont && !afterDotCont) {
-        return true
-      }
+      if (!isAsciiId(before) && !isAsciiId(after) && !beforeDotCont && !afterDotCont) return true
     }
     pos = lowerText.indexOf(needle, pos + 1)
   }
@@ -2895,25 +2287,13 @@ export interface RagliteChunkDiversityMeta {
 function tokenizeForMmrJaccard(text: string, alreadyNormalizedLower = false): ReadonlySet<string> {
   const normalized = alreadyNormalizedLower ? text : fastLowerNfkc(text)
   const tokens = new Set<string>()
-  const matches = normalized.match(RAW_TOKEN_PATTERN)
-  if (matches === null) return tokens
-  for (const raw of matches) {
+  for (const raw of normalized.match(RAW_TOKEN_PATTERN) ?? []) {
     if (HAN_RUN.test(raw)) {
-      const chars = Array.from(raw)
-      if (chars.length === 1) {
-        const ch = chars[0]
-        if (ch !== undefined && !STOP_HAN_CHARS.has(ch)) {
-          tokens.add(ch)
-        }
-      } else {
-        for (let i = 0; i + 1 < chars.length; i += 1) {
-          const first = chars[i] ?? ''
-          const second = chars[i + 1] ?? ''
-          if (!STOP_HAN_CHARS.has(first) || !STOP_HAN_CHARS.has(second)) {
-            tokens.add(`${first}${second}`)
-          }
-        }
-      }
+      forEachHanNgram(
+        raw,
+        (ch, isStop) => { if (!isStop) tokens.add(ch) },
+        (bg, bothStop) => { if (!bothStop) tokens.add(bg) },
+      )
     } else if (raw.length > 0) {
       tokens.add(raw)
     }
@@ -2925,11 +2305,8 @@ function tokenJaccardSimilarity(left: ReadonlySet<string>, right: ReadonlySet<st
   if (left.size === 0 || right.size === 0) return 0
   const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left]
   let intersection = 0
-  for (const token of smaller) {
-    if (larger.has(token)) intersection += 1
-  }
-  if (intersection === 0) return 0
-  return intersection / (left.size + right.size - intersection)
+  for (const token of smaller) if (larger.has(token)) intersection += 1
+  return intersection === 0 ? 0 : intersection / (left.size + right.size - intersection)
 }
 
 function selectOversampledLane(
@@ -2939,14 +2316,11 @@ function selectOversampledLane(
   activeDocCount: number,
   metaByChunkId: ReadonlyMap<string, RagliteChunkDiversityMeta>,
 ): Array<{ readonly chunkId: string; readonly score: number }> {
-  if (activeDocCount <= 1 || sorted.length <= oversample) {
-    return sorted.slice(0, oversample)
-  }
+  if (activeDocCount <= 1 || sorted.length <= oversample) return sorted.slice(0, oversample)
   const lanePerDocCap = Math.max(limit, Math.ceil(oversample * 0.5))
   const selected: Array<{ readonly chunkId: string; readonly score: number }> = []
   const deferred: Array<{ readonly chunkId: string; readonly score: number }> = []
   const docCounts = new Map<string, number>()
-
   for (const item of sorted) {
     const docId = metaByChunkId.get(item.chunkId)?.docId ?? item.chunkId
     const count = docCounts.get(docId) ?? 0
@@ -2958,13 +2332,11 @@ function selectOversampledLane(
       deferred.push(item)
     }
   }
-
   for (const item of deferred) {
     if (selected.length >= oversample) break
     selected.push(item)
   }
-  selected.sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
-  return selected
+  return selected.sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
 }
 
 function computeMultiDocPerDocCap(limit: number): number {
@@ -2989,10 +2361,7 @@ export function selectDiverseRagliteHits(
   metaByChunkId: ReadonlyMap<string, RagliteChunkDiversityMeta>,
   resolveMmrTokens?: (chunkId: string) => ReadonlySet<string> | undefined,
 ): Array<{ readonly chunkId: string; readonly score: number }> {
-  if (ranked.length <= 1 || limit <= 1) {
-    return ranked.slice(0, limit)
-  }
-
+  if (ranked.length <= 1 || limit <= 1) return ranked.slice(0, limit)
   const targetCount = Math.min(limit, ranked.length)
   const docIds = new Array<string>(ranked.length)
   const distinctDocs = new Set<string>()
@@ -3003,16 +2372,11 @@ export function selectDiverseRagliteHits(
     const docId = item !== undefined ? (metaByChunkId.get(item.chunkId)?.docId ?? item.chunkId) : ''
     docIds[i] = docId
     distinctDocs.add(docId)
-    if (item === undefined || item.score < 0 || item.score > prevScore) {
-      isNonNegativeDescending = false
-    } else {
-      prevScore = item.score
-    }
+    if (item === undefined || item.score < 0 || item.score > prevScore) isNonNegativeDescending = false
+    else prevScore = item.score
   }
 
-  const enforcePerDocCap = activeDocCount > 1 && distinctDocs.size > 1
-  const perDocCap = enforcePerDocCap ? computeMultiDocPerDocCap(limit) : limit
-
+  const perDocCap = activeDocCount > 1 && distinctDocs.size > 1 ? computeMultiDocPerDocCap(limit) : limit
   const selected: Array<{ readonly chunkId: string; readonly score: number }> = []
   const chosenFlags = new Uint8Array(ranked.length)
   const maxSameDocSim = new Float64Array(ranked.length)
@@ -3025,13 +2389,8 @@ export function selectDiverseRagliteHits(
     let cached = tokenCache[idx]
     if (cached === undefined) {
       const chunkId = ranked[idx]?.chunkId
-      const resolved = chunkId !== undefined ? resolveMmrTokens?.(chunkId) : undefined
-      if (resolved !== undefined) {
-        cached = resolved
-      } else {
-        const body = chunkId !== undefined ? (metaByChunkId.get(chunkId)?.body ?? '') : ''
-        cached = tokenizeForMmrJaccard(body)
-      }
+      cached = (chunkId !== undefined ? resolveMmrTokens?.(chunkId) : undefined)
+        ?? tokenizeForMmrJaccard(chunkId !== undefined ? (metaByChunkId.get(chunkId)?.body ?? '') : '')
       tokenCache[idx] = cached
     }
     return cached
@@ -3041,17 +2400,13 @@ export function selectDiverseRagliteHits(
     let bestIdx = -1
     let bestEffective = Number.NEGATIVE_INFINITY
     let bestChunkId = ''
-
     for (let i = 0; i < ranked.length; i += 1) {
       if (chosenFlags[i] !== 0) continue
       const candidate = ranked[i]
       if (candidate === undefined) continue
-      if (isNonNegativeDescending && bestIdx !== -1 && candidate.score < bestEffective) {
-        break
-      }
+      if (isNonNegativeDescending && bestIdx !== -1 && candidate.score < bestEffective) break
       const docId = docIds[i] ?? candidate.chunkId
       if (respectCap && (docCounts.get(docId) ?? 0) >= perDocCap) continue
-
       const chosenSameDoc = selectedByDoc.get(docId)
       if (chosenSameDoc !== undefined) {
         let checked = computedSimCount[i] ?? 0
@@ -3063,26 +2418,17 @@ export function selectDiverseRagliteHits(
               const prevIdx = chosenSameDoc[checked]
               if (prevIdx === undefined) continue
               const prevTokens = getTokens(prevIdx)
-              if (prevTokens.size === 0) continue
-              const sim = tokenJaccardSimilarity(prevTokens, candTokens)
-              if (sim > maxSim) maxSim = sim
+              if (prevTokens.size > 0) maxSim = Math.max(maxSim, tokenJaccardSimilarity(prevTokens, candTokens))
             }
           }
           maxSameDocSim[i] = maxSim
           computedSimCount[i] = chosenSameDoc.length
         }
       }
-
       const sim = maxSameDocSim[i] ?? 0
-      const effective = sim >= MMR_NEAR_DUP_JACCARD_THRESHOLD
-        ? candidate.score * (1 - MMR_REDUNDANCY_PENALTY * sim)
-        : candidate.score
-
-      if (
-        bestIdx === -1
-        || effective > bestEffective
-        || (effective === bestEffective && candidate.chunkId.localeCompare(bestChunkId) < 0)
-      ) {
+      const effective = sim >= MMR_NEAR_DUP_JACCARD_THRESHOLD ? candidate.score * (1 - MMR_REDUNDANCY_PENALTY * sim) : candidate.score
+      if (bestIdx === -1 || effective > bestEffective
+        || (effective === bestEffective && candidate.chunkId.localeCompare(bestChunkId) < 0)) {
         bestIdx = i
         bestEffective = effective
         bestChunkId = candidate.chunkId
@@ -3091,34 +2437,464 @@ export function selectDiverseRagliteHits(
     return bestIdx
   }
 
-  const commitCandidate = (chosenIdx: number): void => {
-    const chosen = ranked[chosenIdx]
-    if (chosen === undefined) return
-    chosenFlags[chosenIdx] = 1
-    selected.push(chosen)
-    const chosenDocId = docIds[chosenIdx] ?? chosen.chunkId
-    docCounts.set(chosenDocId, (docCounts.get(chosenDocId) ?? 0) + 1)
-    let indices = selectedByDoc.get(chosenDocId)
-    if (indices === undefined) {
-      indices = []
-      selectedByDoc.set(chosenDocId, indices)
+  for (const respectCap of [true, false]) {
+    while (selected.length < targetCount) {
+      const nextIdx = pickBestCandidate(respectCap)
+      if (nextIdx === -1) break
+      const chosen = ranked[nextIdx]
+      if (chosen === undefined) break
+      chosenFlags[nextIdx] = 1
+      selected.push(chosen)
+      const chosenDocId = docIds[nextIdx] ?? chosen.chunkId
+      docCounts.set(chosenDocId, (docCounts.get(chosenDocId) ?? 0) + 1)
+      let indices = selectedByDoc.get(chosenDocId)
+      if (indices === undefined) {
+        indices = []
+        selectedByDoc.set(chosenDocId, indices)
+      }
+      indices.push(nextIdx)
     }
-    indices.push(chosenIdx)
   }
-
-  while (selected.length < targetCount) {
-    const nextIdx = pickBestCandidate(true)
-    if (nextIdx === -1) break
-    commitCandidate(nextIdx)
-  }
-
-  while (selected.length < targetCount) {
-    const nextIdx = pickBestCandidate(false)
-    if (nextIdx === -1) break
-    commitCandidate(nextIdx)
-  }
-
   return selected
+}
+
+function loadSnapshotMeta(db: DatabaseSync, handle: OpenRagliteDatabase | undefined, currentDataVersion: number): DbSnapshotMeta {
+  const existing = handle?.snapshotMeta
+  if (existing !== undefined && existing.dataVersion === currentDataVersion) return existing
+  const docChunkCounts = new Map<string, number>()
+  for (const row of prepareCached(db, SQL_GROUP_CHUNK_COUNTS).all()) {
+    if (typeof row.doc_id === 'string' && typeof row.total === 'number' && row.total > 0) docChunkCounts.set(row.doc_id, row.total)
+  }
+  const fresh: DbSnapshotMeta = { dataVersion: currentDataVersion, docChunkCounts, embeddingCounts: new Map() }
+  if (handle !== undefined) handle.snapshotMeta = fresh
+  return fresh
+}
+
+function runLexicalLane(
+  db: DatabaseSync,
+  corpusIndex: RagliteCorpusIndex | undefined,
+  chunkCache: RagliteChunkCache,
+  activeDocIds: ReadonlySet<string>,
+  allDocsActive: boolean,
+  docIdJson: string,
+  queryPlan: RagliteQueryPlan,
+  activeTotal: number,
+  limit: number,
+  oversample: number,
+  queryChunksByRid: Map<number, CachedRagliteChunk>,
+  queryChunksById: Map<string, CachedRagliteChunk>,
+  diversityMetaByChunkId: Map<string, RagliteChunkDiversityMeta>,
+): {
+  readonly lexicalRanked: Array<{ readonly chunkId: string; readonly score: number }>
+  readonly exactRanked: Array<{ readonly chunkId: string; readonly score: number }>
+} {
+  const empty = { lexicalRanked: [], exactRanked: [] }
+  if (queryPlan.weights.size === 0) return empty
+
+  const tier1Keys = queryPlan.tier1Weights.size > 0 ? [...queryPlan.tier1Weights.keys()] : [...queryPlan.weights.keys()]
+  const tier1Limit = Math.max(256, oversample * 4)
+  const perDocCap = activeDocIds.size > 1 ? computeMultiDocPerDocCap(limit) : Number.POSITIVE_INFINITY
+  const docHitCounts = new Map<string, number>()
+  let effectiveHits = 0
+  let andHitCount = 0
+  let ftsHits: Array<{ readonly rid: number; readonly ftsBm25: number }> = []
+  const seenRids = new Set<number>()
+
+  const recordFtsHit = (rid: number, ftsBm25: number, docId: string | undefined): void => {
+    if (seenRids.has(rid)) return
+    seenRids.add(rid)
+    ftsHits.push({ rid, ftsBm25 })
+    if (docId === undefined || perDocCap === Number.POSITIVE_INFINITY) {
+      effectiveHits += 1
+      return
+    }
+    const prev = docHitCounts.get(docId) ?? 0
+    if (prev < perDocCap) {
+      docHitCounts.set(docId, prev + 1)
+      effectiveHits += 1
+    }
+  }
+
+  const shouldScanTier2 = (): boolean =>
+    queryPlan.tier1Weights.size > 0 && queryPlan.tier2Weights.size > 0
+    && effectiveHits < (andHitCount > 0 ? Math.max(limit * 2, 16) : oversample)
+
+  if (corpusIndex !== undefined) {
+    const tier2Only = queryPlan.tier2Weights.size > 0
+      ? [...queryPlan.weights.keys()].filter(k => !queryPlan.tier1Weights.has(k))
+      : []
+    ftsHits = collectCorpusLexicalHits({
+      corpusIndex,
+      chunkByRid: chunkCache.byRid,
+      allDocsActive,
+      activeDocIds,
+      andFtsExpr: queryPlan.andFtsExpr,
+      tier1Keys,
+      tier2Keys: tier2Only,
+      tier1Limit,
+      recordFtsHit,
+      setAndHitCount: (count) => { andHitCount = count },
+      shouldScanTier2,
+      ftsHits,
+    })
+  } else {
+    const ftsStmt = prepareCached(db, allDocsActive ? SQL_FTS_SEARCH_ALL_DOCS : SQL_FTS_SEARCH)
+    const runFts = (expr: string, rowLimit: number): Record<string, unknown>[] =>
+      allDocsActive ? ftsStmt.all(expr, rowLimit) : ftsStmt.all(expr, docIdJson, rowLimit)
+    const appendRows = (rows: readonly Record<string, unknown>[]): void => {
+      for (const row of rows) {
+        if (typeof row.rid === 'number') {
+          recordFtsHit(row.rid, typeof row.fts_bm25 === 'number' ? row.fts_bm25 : 0, typeof row.doc_id === 'string' ? row.doc_id : undefined)
+        }
+      }
+    }
+    if (queryPlan.andFtsExpr !== undefined) {
+      const andRows = runFts(queryPlan.andFtsExpr, Math.max(128, oversample * 2))
+      andHitCount = andRows.length
+      appendRows(andRows)
+    }
+    const tier1Rows = runFts(tier1Keys.join(' OR '), tier1Limit)
+    appendRows(tier1Rows)
+    if (shouldScanTier2()) {
+      const tier2ExprKeys = tier1Rows.length < tier1Limit
+        ? [...queryPlan.weights.keys()].filter(k => !queryPlan.tier1Weights.has(k))
+        : [...queryPlan.weights.keys()]
+      if (tier2ExprKeys.length > 0) appendRows(runFts(tier2ExprKeys.join(' OR '), Math.max(oversample * 2, 96)))
+    }
+    if (ftsHits.length > 0) {
+      const missingRids: number[] = []
+      for (const hit of ftsHits) {
+        const existing = chunkCache.byRid.get(hit.rid)
+        if (existing !== undefined) {
+          queryChunksByRid.set(hit.rid, existing)
+          queryChunksById.set(existing.row.chunkId, existing)
+        } else {
+          missingRids.push(hit.rid)
+        }
+      }
+      if (missingRids.length > 0) {
+        const memo: ChunkBuildMemo = { pathStats: new Map(), sectionStats: new Map() }
+        for (const raw of prepareCached(db, SQL_SELECT_CACHE_CHUNKS_BY_ROWIDS).all(JSON.stringify(missingRids))) {
+          const cached = buildCachedRagliteChunk(raw, memo)
+          if (cached !== undefined) {
+            queryChunksByRid.set(cached.rid, cached)
+            queryChunksById.set(cached.row.chunkId, cached)
+            storeChunkInCache(chunkCache, cached)
+          }
+        }
+      }
+    }
+  }
+
+  const qTokens: string[] = []
+  const qWeightFactors: number[] = []
+  for (const [token, qWeight] of queryPlan.weights) {
+    if (qWeight <= 0) continue
+    qTokens.push(token)
+    qWeightFactors.push(Math.min(indexTokenFactor(token), qWeight))
+  }
+  const qLen = qTokens.length
+  const qDfs = new Int32Array(qLen)
+  const candidates: Array<{
+    readonly chunk: CachedRagliteChunk
+    readonly ftsBm25: number
+    readonly matchQi: readonly number[]
+    readonly matchPTf: readonly number[]
+    readonly matchSTf: readonly number[]
+    readonly matchBTf: readonly number[]
+  }> = []
+  let totalPathDl = 0
+  let totalSectionDl = 0
+  let totalBodyDl = 0
+
+  for (const hit of ftsHits) {
+    const chunk = queryChunksByRid.get(hit.rid) ?? chunkCache.byRid.get(hit.rid)
+    if (chunk === undefined) continue
+    diversityMetaByChunkId.set(chunk.row.chunkId, chunk.diversityMeta)
+    const matchQi: number[] = []
+    const matchPTf: number[] = []
+    const matchSTf: number[] = []
+    const matchBTf: number[] = []
+    for (let qi = 0; qi < qLen; qi += 1) {
+      const tok = qTokens[qi]
+      if (tok === undefined) continue
+      const pTf = chunk.pathStats.tf.get(tok) ?? 0
+      const sTf = chunk.sectionStats.tf.get(tok) ?? 0
+      const bTf = chunk.bodyStats.tf.get(tok) ?? 0
+      if (pTf > 0 || sTf > 0 || bTf > 0) {
+        qDfs[qi] = (qDfs[qi] ?? 0) + 1
+        matchQi.push(qi)
+        matchPTf.push(pTf)
+        matchSTf.push(sTf)
+        matchBTf.push(bTf)
+      }
+    }
+    if (matchQi.length === 0) continue
+    totalPathDl += chunk.pathStats.dl
+    totalSectionDl += chunk.sectionStats.dl
+    totalBodyDl += chunk.bodyStats.dl
+    candidates.push({ chunk, ftsBm25: Number.isFinite(hit.ftsBm25) ? Math.max(0, -hit.ftsBm25) : 0, matchQi, matchPTf, matchSTf, matchBTf })
+  }
+  if (candidates.length === 0) return empty
+
+  const avgPathDl = Math.max(1, totalPathDl / candidates.length)
+  const avgSectionDl = Math.max(1, totalSectionDl / candidates.length)
+  const avgBodyDl = Math.max(1, totalBodyDl / candidates.length)
+  const qIdfWeights = new Float64Array(qLen)
+  for (let qi = 0; qi < qLen; qi += 1) {
+    const df = Math.min(activeTotal, qDfs[qi] ?? 1)
+    qIdfWeights[qi] = (qWeightFactors[qi] ?? 0) * Math.log(1 + Math.max(0.05, (activeTotal - df + 0.5) / (df + 0.5)))
+  }
+  const exactCompoundTokens = queryPlan.exactCompounds.map(cid => ({ cid, tToken: hexEncodeTerm('t', cid) }))
+  const scored: Array<{ readonly chunkId: string; readonly score: number }> = []
+  const exactScored: Array<{ readonly chunkId: string; readonly score: number }> = []
+
+  for (const candidate of candidates) {
+    const { chunk } = candidate
+    const pathLenNorm = 1 - BM25F_B_PATH + BM25F_B_PATH * (Math.max(1, chunk.pathStats.dl) / avgPathDl)
+    const secLenNorm = 1 - BM25F_B_SECTION + BM25F_B_SECTION * (Math.max(1, chunk.sectionStats.dl) / avgSectionDl)
+    const bodyLenNorm = 1 - BM25F_B_BODY + BM25F_B_BODY * (Math.max(1, chunk.bodyStats.dl) / avgBodyDl)
+    let score = 0
+    for (let m = 0; m < candidate.matchQi.length; m += 1) {
+      const qi = candidate.matchQi[m]
+      const pTf = candidate.matchPTf[m]
+      const sTf = candidate.matchSTf[m]
+      const bTf = candidate.matchBTf[m]
+      if (qi === undefined || pTf === undefined || sTf === undefined || bTf === undefined) continue
+      const pseudoTf = (pTf > 0 ? BM25F_WEIGHT_PATH * (pTf / pathLenNorm) : 0)
+        + (sTf > 0 ? BM25F_WEIGHT_SECTION * (sTf / secLenNorm) : 0)
+        + (bTf > 0 ? BM25F_WEIGHT_BODY * (bTf / bodyLenNorm) : 0)
+      if (pseudoTf > 0) score += (qIdfWeights[qi] ?? 0) * ((pseudoTf * (BM25F_K1 + 1)) / (pseudoTf + BM25F_K1))
+    }
+    if (candidate.ftsBm25 > 0) score += 0.25 * Math.min(20, candidate.ftsBm25)
+
+    let exactScore = 0
+    if (queryPlan.queryConcepts.length > 1) {
+      let matchedConcepts = 0
+      for (const variants of queryPlan.queryConcepts) {
+        if (variants.some(v => chunk.pathStemLower.includes(v) || chunk.sectionLower.includes(v) || chunk.bodyLower.includes(v))) {
+          matchedConcepts += 1
+        }
+      }
+      score *= 0.4 + 0.6 * (matchedConcepts / queryPlan.queryConcepts.length)
+      if (matchedConcepts === queryPlan.queryConcepts.length) exactScore += 2.2
+    }
+    if (queryPlan.normalizedQuery.length >= 2) {
+      const phraseBonus = chunk.pathStemLower.includes(queryPlan.normalizedQuery) ? 4.5
+        : chunk.sectionLower.includes(queryPlan.normalizedQuery) ? 3.0
+          : chunk.bodyLower.includes(queryPlan.normalizedQuery) ? 1.8 : 0
+      score += phraseBonus
+      exactScore += phraseBonus
+    }
+    if (exactCompoundTokens.length > 0) {
+      let matchedCompounds = 0
+      let fieldScore = 0
+      for (const { cid, tToken } of exactCompoundTokens) {
+        if (chunk.pathStats.tf.has(tToken) || hasBoundaryTokenMatch(chunk.pathStemLower, cid)) {
+          matchedCompounds += 1
+          fieldScore += 4.5
+        } else if (chunk.sectionStats.tf.has(tToken) || hasBoundaryTokenMatch(chunk.sectionLower, cid)) {
+          matchedCompounds += 1
+          fieldScore += 3.2
+        } else if (chunk.bodyStats.tf.has(tToken) || hasBoundaryTokenMatch(chunk.bodyLower, cid)) {
+          matchedCompounds += 1
+          fieldScore += 2.2
+        }
+      }
+      if (matchedCompounds > 0) {
+        const n = exactCompoundTokens.length
+        const boost = (fieldScore / n) * (matchedCompounds / n) + (matchedCompounds === n ? 2.5 : 0)
+        score += boost
+        exactScore += boost
+      } else {
+        score *= 0.25
+      }
+    }
+    if (queryPlan.orderedTerms.length >= 2) {
+      if (hasOrderedProximity(chunk.sectionLower, queryPlan.orderedTerms)) score += 1.6
+      else if (hasOrderedProximity(chunk.bodyLower, queryPlan.orderedTerms)) score += 1.1
+    }
+    if (chunk.isToc) {
+      if (queryPlan.isTocIntent) {
+        score *= 1.8
+        exactScore *= 1.5
+      } else {
+        score *= 0.15
+        exactScore = 0
+      }
+    }
+    if (score > 0) scored.push({ chunkId: chunk.row.chunkId, score })
+    if (exactScore > 0) exactScored.push({ chunkId: chunk.row.chunkId, score: exactScore })
+  }
+
+  const byScoreDesc = (a: { readonly chunkId: string; readonly score: number }, b: { readonly chunkId: string; readonly score: number }) =>
+    b.score - a.score || a.chunkId.localeCompare(b.chunkId)
+  return {
+    lexicalRanked: selectOversampledLane(scored.sort(byScoreDesc), oversample, limit, activeDocIds.size, diversityMetaByChunkId),
+    exactRanked: selectOversampledLane(exactScored.sort(byScoreDesc), oversample, limit, activeDocIds.size, diversityMetaByChunkId),
+  }
+}
+
+function runDenseVectorLane(
+  db: DatabaseSync,
+  dbPath: string,
+  embedding: NonNullable<RagliteSearchWorkerRequest['embedding']>,
+  snapshotMeta: DbSnapshotMeta,
+  currentDataVersion: number,
+  currentMutationSeq: number,
+  allDocsActive: boolean,
+  activeDocIds: ReadonlySet<string>,
+  docIdJson: string,
+  oversample: number,
+  limit: number,
+  queryPlan: RagliteQueryPlan,
+  queryChunksById: Map<string, CachedRagliteChunk>,
+  chunkCache: RagliteChunkCache,
+  diversityMetaByChunkId: Map<string, RagliteChunkDiversityMeta>,
+  cancelBuffer?: SharedArrayBuffer,
+  cancelView?: Int32Array,
+): Array<{ readonly chunkId: string; readonly score: number }> {
+  const queryArray = Float32Array.from(embedding.vector)
+  const dimensions = queryArray.length
+  if (dimensions === 0 || dimensions > 4096 || !normalizeVector(queryArray)) return []
+
+  const embCacheKey = `${embedding.modelKey}\0${dimensions}`
+  let totalVectors = snapshotMeta.embeddingCounts.get(embCacheKey)
+  if (totalVectors === undefined) {
+    const row = prepareCached(db, SQL_COUNT_EMBEDDINGS).get(embedding.modelKey, dimensions)
+    totalVectors = typeof row?.count === 'number' ? row.count : 0
+    snapshotMeta.embeddingCounts.set(embCacheKey, totalVectors)
+  }
+  throwIfCancelledView(cancelView)
+  if (totalVectors <= 0) return []
+
+  const denseHeap = new TopKMinHeap(Math.max(oversample * 2, 80))
+  if (totalVectors * dimensions * Float32Array.BYTES_PER_ELEMENT <= MAX_VECTOR_CACHE_BYTES) {
+    const entry = loadOrReadDenseVectorMatrix(
+      db, dbPath, embedding.modelKey, dimensions, totalVectors, currentDataVersion, currentMutationSeq, cancelBuffer,
+    )
+    let scanned = 0
+    if (!allDocsActive && activeDocIds.size <= entry.docs.size) {
+      for (const docId of activeDocIds) {
+        const block = entry.docs.get(docId)
+        if (block !== undefined) scanned = scoreDenseVectorBlock(block, dimensions, queryArray, denseHeap, scanned, cancelView)
+      }
+    } else {
+      for (const [docId, block] of entry.docs) {
+        if (allDocsActive || activeDocIds.has(docId)) {
+          scanned = scoreDenseVectorBlock(block, dimensions, queryArray, denseHeap, scanned, cancelView)
+        }
+      }
+    }
+  } else if (estimateSq8MatrixBytes(totalVectors, dimensions) <= MAX_SQ8_VECTOR_CACHE_BYTES) {
+    const sq8Entry = loadOrReadSq8VectorMatrix(
+      db, dbPath, embedding.modelKey, dimensions, totalVectors, currentDataVersion, currentMutationSeq, cancelBuffer,
+    )
+    const coarseLimit = Math.max(limit * 4, 64)
+    const coarseHeap = new TopKMinHeap(coarseLimit)
+    const rowIdByChunkId = new Map<string, number>()
+    let scanned = 0
+    if (!allDocsActive && activeDocIds.size <= sq8Entry.docs.size) {
+      for (const docId of activeDocIds) {
+        const block = sq8Entry.docs.get(docId)
+        if (block !== undefined) {
+          scanned = scoreSq8VectorBlock(block, dimensions, queryArray, coarseHeap, rowIdByChunkId, scanned, cancelView)
+        }
+      }
+    } else {
+      for (const [docId, block] of sq8Entry.docs) {
+        if (allDocsActive || activeDocIds.has(docId)) {
+          scanned = scoreSq8VectorBlock(block, dimensions, queryArray, coarseHeap, rowIdByChunkId, scanned, cancelView)
+        }
+      }
+    }
+    const coarseRowIds: number[] = []
+    for (const candidate of coarseHeap.toSortedDescending()) {
+      const rowId = rowIdByChunkId.get(candidate.chunkId)
+      if (rowId !== undefined) coarseRowIds.push(rowId)
+    }
+    recordSq8CoarseSelection(dbPath, coarseRowIds.length)
+    if (coarseRowIds.length > 0) {
+      const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
+      const scratch = createFloat32Scratch(dimensions)
+      for (const row of prepareCached(db, SQL_SELECT_EXACT_EMBEDDINGS_BY_ROWIDS).all(
+        JSON.stringify(coarseRowIds), embedding.modelKey, dimensions,
+      )) {
+        if (typeof row.chunk_id !== 'string' || !(row.vector instanceof Uint8Array) || row.vector.byteLength !== expectedBlobBytes) continue
+        const sim = scoreFloat32Blob(row.vector, queryArray, dimensions, scratch)
+        if (sim > 0 && Number.isFinite(sim)) denseHeap.push(row.chunk_id, sim)
+      }
+    }
+  } else {
+    const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
+    const scratch = createFloat32Scratch(dimensions)
+    const vecRows = allDocsActive
+      ? prepareCached(db, SQL_SCAN_ALL_EMBEDDINGS).iterate(embedding.modelKey, dimensions)
+      : prepareCached(db, SQL_SCAN_ACTIVE_EMBEDDINGS).iterate(embedding.modelKey, dimensions, docIdJson)
+    let scanned = 0
+    for (const row of vecRows) {
+      if (scanned > 0 && (scanned & (VECTOR_CANCEL_CHECK_INTERVAL - 1)) === 0) throwIfCancelledView(cancelView)
+      scanned += 1
+      if (typeof row.chunk_id !== 'string' || !(row.vector instanceof Uint8Array) || row.vector.byteLength !== expectedBlobBytes) continue
+      const sim = scoreFloat32Blob(row.vector, queryArray, dimensions, scratch)
+      if (sim > 0 && Number.isFinite(sim)) denseHeap.push(row.chunk_id, sim)
+    }
+  }
+
+  const preDense = denseHeap.toSortedDescending()
+  if (preDense.length > 0) {
+    const tocIds = new Set<string>()
+    const missingTocIds: string[] = []
+    for (const item of preDense) {
+      const cached = queryChunksById.get(item.chunkId) ?? chunkCache.byId.get(item.chunkId)
+      if (cached !== undefined) {
+        if (!diversityMetaByChunkId.has(item.chunkId)) diversityMetaByChunkId.set(item.chunkId, cached.diversityMeta)
+        if (cached.isToc) tocIds.add(item.chunkId)
+      } else {
+        missingTocIds.push(item.chunkId)
+      }
+    }
+    if (missingTocIds.length > 0) {
+      for (const row of prepareCached(db, SQL_SELECT_CHUNK_TOC_FIELDS).all(JSON.stringify(missingTocIds))) {
+        if (typeof row.chunk_id !== 'string' || typeof row.doc_id !== 'string' || typeof row.body !== 'string') continue
+        if (!diversityMetaByChunkId.has(row.chunk_id)) diversityMetaByChunkId.set(row.chunk_id, { docId: row.doc_id, body: row.body })
+        if (isStructuralTocChunk(typeof row.section === 'string' ? row.section : null, row.body)) tocIds.add(row.chunk_id)
+      }
+    }
+    if (tocIds.size > 0) {
+      const tocFactor = queryPlan.isTocIntent ? 1.5 : 0.25
+      for (let i = 0; i < preDense.length; i += 1) {
+        const item = preDense[i]
+        if (item !== undefined && tocIds.has(item.chunkId)) preDense[i] = { chunkId: item.chunkId, score: item.score * tocFactor }
+      }
+      preDense.sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
+    }
+  }
+  return selectOversampledLane(preDense, oversample, limit, activeDocIds.size, diversityMetaByChunkId)
+}
+
+function fuseSearchLanes(
+  denseRanked: readonly { readonly chunkId: string; readonly score: number }[],
+  lexicalRanked: readonly { readonly chunkId: string; readonly score: number }[],
+  exactRanked: readonly { readonly chunkId: string; readonly score: number }[],
+  isExactIntent: boolean,
+  includeCandidates: boolean | undefined,
+): Array<{ readonly chunkId: string; readonly score: number }> {
+  if (denseRanked.length === 0) {
+    return includeCandidates === true ? reciprocalRankFusion([lexicalRanked.map(i => i.chunkId)], [1.0]) : [...lexicalRanked]
+  }
+  const denseIds = denseRanked.map(i => i.chunkId)
+  const lexicalIds = lexicalRanked.map(i => i.chunkId)
+  const exactIds = exactRanked.map(i => i.chunkId)
+  const denseTop = denseRanked[0]?.score ?? 0
+  const denseTail = denseRanked[Math.min(denseRanked.length - 1, 9)]?.score ?? denseTop
+  const lowDenseContrast = denseRanked.length >= 5 && (denseTop - denseTail) < 0.05
+  if (isExactIntent && exactIds.length > 0) return reciprocalRankFusion([denseIds, lexicalIds, exactIds], [0.25, 0.40, 0.35])
+  if (isExactIntent) return reciprocalRankFusion([denseIds, lexicalIds], [0.35, 0.65])
+  if (exactIds.length > 0) {
+    return reciprocalRankFusion([denseIds, lexicalIds, exactIds], lowDenseContrast ? [0.28, 0.40, 0.32] : [0.50, 0.28, 0.22])
+  }
+  return reciprocalRankFusion([denseIds, lexicalIds], [0.68, 0.32])
 }
 
 /**
@@ -3130,9 +2906,7 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
   const { dbPath, query, active, limit, includeCandidates, embedding, cancelBuffer } = request
   const cancelView = cancelBuffer === undefined ? undefined : new Int32Array(cancelBuffer)
   throwIfCancelledView(cancelView)
-  if (query.trim().length === 0 || active.length === 0 || limit < 1) {
-    return { hits: [], retrievalMode: 'lexical' }
-  }
+  if (query.trim().length === 0 || active.length === 0 || limit < 1) return { hits: [], retrievalMode: 'lexical' }
   const resolvedPath = resolve(dbPath)
   return withRagliteDb(dbPath, (db) => {
     db.exec('BEGIN')
@@ -3143,24 +2917,7 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
       const currentDataVersion = readSqliteDataVersion(db)
       const currentMutationSeq = getDbMutationSeq(resolvedPath)
       const chunkCache = getOrCreateChunkCache(handle, currentDataVersion, currentMutationSeq)
-      let snapshotMeta = handle?.snapshotMeta
-      if (snapshotMeta === undefined || snapshotMeta.dataVersion !== currentDataVersion) {
-        const groupRows = prepareCached(db, SQL_GROUP_CHUNK_COUNTS).all()
-        const docChunkCounts = new Map<string, number>()
-        for (const row of groupRows) {
-          if (typeof row.doc_id === 'string' && typeof row.total === 'number' && row.total > 0) {
-            docChunkCounts.set(row.doc_id, row.total)
-          }
-        }
-        snapshotMeta = {
-          dataVersion: currentDataVersion,
-          docChunkCounts,
-          embeddingCounts: new Map<string, number>(),
-        }
-        if (handle !== undefined) {
-          handle.snapshotMeta = snapshotMeta
-        }
-      }
+      const snapshotMeta = loadSnapshotMeta(db, handle, currentDataVersion)
 
       let totalDbChunks = 0
       let activeTotal = 0
@@ -3172,557 +2929,57 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
           matchedDocs += 1
         }
       }
-      if (activeTotal <= 0) {
-        return { hits: [], retrievalMode: 'lexical' }
-      }
+      if (activeTotal <= 0) return { hits: [], retrievalMode: 'lexical' }
       const allDocsActive = matchedDocs === snapshotMeta.docChunkCounts.size
       const docIdJson = allDocsActive ? '' : JSON.stringify([...activeDocIds])
 
       throwIfCancelledView(cancelView)
       const oversample = Math.max(limit * 2, 40)
       const queryPlan = buildRagliteQueryPlan(query)
-      const lexicalRanked: Array<{ readonly chunkId: string; readonly score: number }> = []
-      const exactRanked: Array<{ readonly chunkId: string; readonly score: number }> = []
       const diversityMetaByChunkId = new Map<string, RagliteChunkDiversityMeta>()
       const queryChunksByRid = new Map<number, CachedRagliteChunk>()
       const queryChunksById = new Map<string, CachedRagliteChunk>()
-
       const corpusIndex = ensureCorpusIndex(db, handle, chunkCache, totalDbChunks)
 
-      if (queryPlan.weights.size > 0) {
-        const tier1Keys = queryPlan.tier1Weights.size > 0 ? [...queryPlan.tier1Weights.keys()] : [...queryPlan.weights.keys()]
-        const tier1Limit = Math.max(256, oversample * 4)
-        const perDocCandidateCap = activeDocIds.size > 1 ? computeMultiDocPerDocCap(limit) : Number.POSITIVE_INFINITY
-        const docHitCounts = new Map<string, number>()
-        let effectiveHits = 0
-        let andHitCount = 0
-        let ftsHits: Array<{ readonly rid: number; readonly ftsBm25: number }> = []
-        const seenRids = new Set<number>()
-        const recordFtsHit = (rid: number, ftsBm25: number, docId: string | undefined): void => {
-          if (seenRids.has(rid)) return
-          seenRids.add(rid)
-          ftsHits.push({ rid, ftsBm25 })
-          if (docId === undefined || perDocCandidateCap === Number.POSITIVE_INFINITY) {
-            effectiveHits += 1
-            return
-          }
-          const prevCount = docHitCounts.get(docId) ?? 0
-          if (prevCount < perDocCandidateCap) {
-            docHitCounts.set(docId, prevCount + 1)
-            effectiveHits += 1
-          }
-        }
-        const shouldScanTier2 = (): boolean => {
-          if (queryPlan.tier1Weights.size === 0 || queryPlan.tier2Weights.size === 0) return false
-          const threshold = andHitCount > 0 ? Math.max(limit * 2, 16) : oversample
-          return effectiveHits < threshold
-        }
-
-        if (corpusIndex !== undefined) {
-          const scoreTerms = new Set<string>()
-          const collectPostingHits = (tokens: readonly string[]): void => {
-            for (const tok of tokens) {
-              scoreTerms.add(tok)
-              const list = corpusIndex.postings.get(tok)
-              if (list === undefined) continue
-              for (const chunk of list) {
-                if (!allDocsActive && !activeDocIds.has(chunk.row.docId)) continue
-                recordFtsHit(chunk.rid, 0, chunk.row.docId)
-              }
-            }
-          }
-          collectPostingHits(tier1Keys)
-          if (shouldScanTier2()) {
-            const tier2OnlyKeys = [...queryPlan.weights.keys()].filter(k => !queryPlan.tier1Weights.has(k))
-            if (tier2OnlyKeys.length > 0) {
-              collectPostingHits(tier2OnlyKeys)
-            }
-          }
-          if (ftsHits.length > 0) {
-            const corpusN = corpusIndex.totalChunks
-            const avgD = corpusIndex.avgTotalDl
-            const termIdfs: Array<{ readonly tok: string; readonly idf: number }> = []
-            for (const tok of scoreTerms) {
-              const dfVal = corpusIndex.postings.get(tok)?.length ?? 0
-              if (dfVal === 0) continue
-              const idf = Math.max(1e-6, Math.log((corpusN - dfVal + 0.5) / (dfVal + 0.5)))
-              termIdfs.push({ tok, idf })
-            }
-            for (let i = 0; i < ftsHits.length; i += 1) {
-              const hit = ftsHits[i]
-              if (hit === undefined) continue
-              const chunk = chunkCache.byRid.get(hit.rid)
-              if (chunk === undefined) continue
-              const docD = Math.max(1, chunk.pathStats.dl + chunk.sectionStats.dl + chunk.bodyStats.dl)
-              const dlNorm = 1 - 0.75 + 0.75 * (docD / avgD)
-              let bm25Score = 0
-              for (const { tok, idf } of termIdfs) {
-                const f = 3.0 * (chunk.pathStats.tf.get(tok) ?? 0)
-                  + 2.0 * (chunk.sectionStats.tf.get(tok) ?? 0)
-                  + (chunk.bodyStats.tf.get(tok) ?? 0)
-                if (f > 0) {
-                  bm25Score += idf * ((f * 2.2) / (f + 1.2 * dlNorm))
-                }
-              }
-              ftsHits[i] = { rid: hit.rid, ftsBm25: -bm25Score }
-            }
-            if (ftsHits.length > tier1Limit) {
-              ftsHits.sort((a, b) => a.ftsBm25 - b.ftsBm25 || a.rid - b.rid)
-              ftsHits = ftsHits.slice(0, tier1Limit)
-            }
-          }
-        } else {
-          const ftsStmt = prepareCached(db, allDocsActive ? SQL_FTS_SEARCH_ALL_DOCS : SQL_FTS_SEARCH)
-          const runFts = (expr: string, rowLimit: number): Record<string, unknown>[] =>
-            allDocsActive ? ftsStmt.all(expr, rowLimit) : ftsStmt.all(expr, docIdJson, rowLimit)
-          const appendFtsRows = (rows: readonly Record<string, unknown>[]): void => {
-            for (const row of rows) {
-              if (typeof row.rid === 'number') {
-                recordFtsHit(
-                  row.rid,
-                  typeof row.fts_bm25 === 'number' ? row.fts_bm25 : 0,
-                  typeof row.doc_id === 'string' ? row.doc_id : undefined,
-                )
-              }
-            }
-          }
-          if (queryPlan.andFtsExpr !== undefined) {
-            const andLimit = Math.max(128, oversample * 2)
-            const andRows = runFts(queryPlan.andFtsExpr, andLimit)
-            andHitCount = andRows.length
-            appendFtsRows(andRows)
-          }
-          const tier1Rows = runFts(tier1Keys.join(' OR '), tier1Limit)
-          appendFtsRows(tier1Rows)
-          if (shouldScanTier2()) {
-            const tier2ExprKeys = tier1Rows.length < tier1Limit
-              ? [...queryPlan.weights.keys()].filter(k => !queryPlan.tier1Weights.has(k))
-              : [...queryPlan.weights.keys()]
-            if (tier2ExprKeys.length > 0) {
-              const tier2Limit = Math.max(oversample * 2, 96)
-              appendFtsRows(runFts(tier2ExprKeys.join(' OR '), tier2Limit))
-            }
-          }
-
-          if (ftsHits.length > 0) {
-            const missingRids: number[] = []
-            for (const hit of ftsHits) {
-              const existing = chunkCache.byRid.get(hit.rid)
-              if (existing !== undefined) {
-                queryChunksByRid.set(hit.rid, existing)
-                queryChunksById.set(existing.row.chunkId, existing)
-              } else {
-                missingRids.push(hit.rid)
-              }
-            }
-            if (missingRids.length > 0) {
-              const payloadRows = prepareCached(db, SQL_SELECT_CACHE_CHUNKS_BY_ROWIDS).all(JSON.stringify(missingRids))
-              const batchMemo: ChunkBuildMemo = {
-                pathStats: new Map(),
-                sectionStats: new Map(),
-              }
-              for (const raw of payloadRows) {
-                const cached = buildCachedRagliteChunk(raw, batchMemo)
-                if (cached !== undefined) {
-                  queryChunksByRid.set(cached.rid, cached)
-                  queryChunksById.set(cached.row.chunkId, cached)
-                  storeChunkInCache(chunkCache, cached)
-                }
-              }
-            }
-          }
-        }
-
-        interface Bm25fCandidate {
-          readonly chunk: CachedRagliteChunk
-          readonly ftsBm25: number
-          readonly matchQi: readonly number[]
-          readonly matchPTf: readonly number[]
-          readonly matchSTf: readonly number[]
-          readonly matchBTf: readonly number[]
-        }
-
-        const qTokens: string[] = []
-        const qWeightFactors: number[] = []
-        for (const [token, qWeight] of queryPlan.weights) {
-          if (qWeight <= 0) continue
-          qTokens.push(token)
-          qWeightFactors.push(Math.min(indexTokenFactor(token), qWeight))
-        }
-        const qLen = qTokens.length
-        const qDfs = new Int32Array(qLen)
-        const candidates: Bm25fCandidate[] = []
-        let totalPathDl = 0
-        let totalSectionDl = 0
-        let totalBodyDl = 0
-
-        for (const hit of ftsHits) {
-          const chunk = queryChunksByRid.get(hit.rid) ?? chunkCache.byRid.get(hit.rid)
-          if (chunk === undefined) continue
-          diversityMetaByChunkId.set(chunk.row.chunkId, chunk.diversityMeta)
-          const matchQi: number[] = []
-          const matchPTf: number[] = []
-          const matchSTf: number[] = []
-          const matchBTf: number[] = []
-          const pTfMap = chunk.pathStats.tf
-          const sTfMap = chunk.sectionStats.tf
-          const bTfMap = chunk.bodyStats.tf
-          for (let qi = 0; qi < qLen; qi += 1) {
-            const tok = qTokens[qi]
-            if (tok === undefined) continue
-            const pTf = pTfMap.get(tok) ?? 0
-            const sTf = sTfMap.get(tok) ?? 0
-            const bTf = bTfMap.get(tok) ?? 0
-            if (pTf > 0 || sTf > 0 || bTf > 0) {
-              qDfs[qi] = (qDfs[qi] ?? 0) + 1
-              matchQi.push(qi)
-              matchPTf.push(pTf)
-              matchSTf.push(sTf)
-              matchBTf.push(bTf)
-            }
-          }
-          if (matchQi.length === 0) continue
-          totalPathDl += chunk.pathStats.dl
-          totalSectionDl += chunk.sectionStats.dl
-          totalBodyDl += chunk.bodyStats.dl
-          candidates.push({
-            chunk,
-            ftsBm25: Number.isFinite(hit.ftsBm25) ? Math.max(0, -hit.ftsBm25) : 0,
-            matchQi,
-            matchPTf,
-            matchSTf,
-            matchBTf,
-          })
-        }
-
-        if (candidates.length > 0) {
-          const avgPathDl = Math.max(1, totalPathDl / candidates.length)
-          const avgSectionDl = Math.max(1, totalSectionDl / candidates.length)
-          const avgBodyDl = Math.max(1, totalBodyDl / candidates.length)
-          const qIdfWeights = new Float64Array(qLen)
-          for (let qi = 0; qi < qLen; qi += 1) {
-            const docFreq = Math.min(activeTotal, qDfs[qi] ?? 1)
-            const idf = Math.log(1 + Math.max(0.05, (activeTotal - docFreq + 0.5) / (docFreq + 0.5)))
-            qIdfWeights[qi] = (qWeightFactors[qi] ?? 0) * idf
-          }
-          const exactCompoundTokens = queryPlan.exactCompounds.map(cid => ({
-            cid,
-            tToken: hexEncodeTerm('t', cid),
-          }))
-          const scored: Array<{ readonly chunkId: string; readonly score: number }> = []
-          const exactScored: Array<{ readonly chunkId: string; readonly score: number }> = []
-
-          for (const candidate of candidates) {
-            const chunk = candidate.chunk
-            const pathLenNorm = 1 - BM25F_B_PATH + BM25F_B_PATH * (Math.max(1, chunk.pathStats.dl) / avgPathDl)
-            const secLenNorm = 1 - BM25F_B_SECTION + BM25F_B_SECTION * (Math.max(1, chunk.sectionStats.dl) / avgSectionDl)
-            const bodyLenNorm = 1 - BM25F_B_BODY + BM25F_B_BODY * (Math.max(1, chunk.bodyStats.dl) / avgBodyDl)
-            let score = 0
-            const matchCount = candidate.matchQi.length
-            for (let m = 0; m < matchCount; m += 1) {
-              const qi = candidate.matchQi[m]
-              const pathTf = candidate.matchPTf[m]
-              const sectionTf = candidate.matchSTf[m]
-              const bodyTf = candidate.matchBTf[m]
-              if (qi === undefined || pathTf === undefined || sectionTf === undefined || bodyTf === undefined) continue
-              const normPath = pathTf > 0 ? BM25F_WEIGHT_PATH * (pathTf / pathLenNorm) : 0
-              const normSection = sectionTf > 0 ? BM25F_WEIGHT_SECTION * (sectionTf / secLenNorm) : 0
-              const normBody = bodyTf > 0 ? BM25F_WEIGHT_BODY * (bodyTf / bodyLenNorm) : 0
-              const pseudoTf = normPath + normSection + normBody
-              if (pseudoTf <= 0) continue
-              score += (qIdfWeights[qi] ?? 0) * ((pseudoTf * (BM25F_K1 + 1)) / (pseudoTf + BM25F_K1))
-            }
-
-            if (candidate.ftsBm25 > 0) {
-              score += 0.25 * Math.min(20, candidate.ftsBm25)
-            }
-
-            let exactScore = 0
-            if (queryPlan.queryConcepts.length > 1) {
-              let matchedConcepts = 0
-              for (const conceptVariants of queryPlan.queryConcepts) {
-                const hitConcept = conceptVariants.some(variant =>
-                  chunk.pathStemLower.includes(variant)
-                  || chunk.sectionLower.includes(variant)
-                  || chunk.bodyLower.includes(variant),
-                )
-                if (hitConcept) matchedConcepts += 1
-              }
-              const coverage = matchedConcepts / queryPlan.queryConcepts.length
-              score *= 0.4 + 0.6 * coverage
-              if (matchedConcepts === queryPlan.queryConcepts.length) {
-                exactScore += 2.2
-              }
-            }
-            if (queryPlan.normalizedQuery.length >= 2) {
-              if (chunk.pathStemLower.includes(queryPlan.normalizedQuery)) {
-                score += 4.5
-                exactScore += 4.5
-              } else if (chunk.sectionLower.includes(queryPlan.normalizedQuery)) {
-                score += 3.0
-                exactScore += 3.0
-              } else if (chunk.bodyLower.includes(queryPlan.normalizedQuery)) {
-                score += 1.8
-                exactScore += 1.8
-              }
-            }
-
-            if (exactCompoundTokens.length > 0) {
-              let matchedCompounds = 0
-              let compoundFieldScore = 0
-              for (const { cid, tToken } of exactCompoundTokens) {
-                if (chunk.pathStats.tf.has(tToken) || hasBoundaryTokenMatch(chunk.pathStemLower, cid)) {
-                  matchedCompounds += 1
-                  compoundFieldScore += 4.5
-                } else if (chunk.sectionStats.tf.has(tToken) || hasBoundaryTokenMatch(chunk.sectionLower, cid)) {
-                  matchedCompounds += 1
-                  compoundFieldScore += 3.2
-                } else if (chunk.bodyStats.tf.has(tToken) || hasBoundaryTokenMatch(chunk.bodyLower, cid)) {
-                  matchedCompounds += 1
-                  compoundFieldScore += 2.2
-                }
-              }
-              if (matchedCompounds > 0) {
-                const totalCompounds = exactCompoundTokens.length
-                const allBonus = matchedCompounds === totalCompounds ? 2.5 : 0
-                const ratio = matchedCompounds / totalCompounds
-                const boost = (compoundFieldScore / totalCompounds) * ratio + allBonus
-                score += boost
-                exactScore += boost
-              } else {
-                score *= 0.25
-              }
-            }
-
-            if (queryPlan.orderedTerms.length >= 2) {
-              if (hasOrderedProximity(chunk.sectionLower, queryPlan.orderedTerms)) {
-                score += 1.6
-              } else if (hasOrderedProximity(chunk.bodyLower, queryPlan.orderedTerms)) {
-                score += 1.1
-              }
-            }
-
-            if (chunk.isToc) {
-              if (queryPlan.isTocIntent) {
-                score *= 1.8
-                exactScore *= 1.5
-              } else {
-                score *= 0.15
-                exactScore = 0
-              }
-            }
-
-            if (score > 0) scored.push({ chunkId: chunk.row.chunkId, score })
-            if (exactScore > 0) exactScored.push({ chunkId: chunk.row.chunkId, score: exactScore })
-          }
-
-          scored.sort((a, bSort) => bSort.score - a.score || a.chunkId.localeCompare(bSort.chunkId))
-          lexicalRanked.push(...selectOversampledLane(scored, oversample, limit, activeDocIds.size, diversityMetaByChunkId))
-          exactScored.sort((a, bSort) => bSort.score - a.score || a.chunkId.localeCompare(bSort.chunkId))
-          exactRanked.push(...selectOversampledLane(exactScored, oversample, limit, activeDocIds.size, diversityMetaByChunkId))
-        }
-      }
-
+      const { lexicalRanked, exactRanked } = runLexicalLane(
+        db, corpusIndex, chunkCache, activeDocIds, allDocsActive, docIdJson, queryPlan,
+        activeTotal, limit, oversample, queryChunksByRid, queryChunksById, diversityMetaByChunkId,
+      )
       throwIfCancelledView(cancelView)
-      const denseRanked: Array<{ readonly chunkId: string; readonly score: number }> = []
-      if (embedding !== undefined) {
-        const queryArray = Float32Array.from(embedding.vector)
-        const dimensions = queryArray.length
-        if (dimensions > 0 && dimensions <= 4096 && normalizeVector(queryArray)) {
-          const embCacheKey = `${embedding.modelKey}\0${dimensions}`
-          let totalVectors = snapshotMeta.embeddingCounts.get(embCacheKey)
-          if (totalVectors === undefined) {
-            const countRow = prepareCached(db, SQL_COUNT_EMBEDDINGS).get(embedding.modelKey, dimensions)
-            totalVectors = typeof countRow?.count === 'number' ? countRow.count : 0
-            snapshotMeta.embeddingCounts.set(embCacheKey, totalVectors)
-          }
-          throwIfCancelledView(cancelView)
-          if (totalVectors > 0) {
-            const heapCapacity = Math.max(oversample * 2, 80)
-            const denseHeap = new TopKMinHeap(heapCapacity)
-            if (totalVectors * dimensions * Float32Array.BYTES_PER_ELEMENT <= MAX_VECTOR_CACHE_BYTES) {
-              const entry = loadOrReadDenseVectorMatrix(
-                db,
-                dbPath,
-                embedding.modelKey,
-                dimensions,
-                totalVectors,
-                currentDataVersion,
-                currentMutationSeq,
-                cancelBuffer,
-              )
-              let scanned = 0
-              if (allDocsActive) {
-                for (const block of entry.docs.values()) {
-                  scanned = scoreDenseVectorBlock(
-                    block,
-                    dimensions,
-                    queryArray,
-                    denseHeap,
-                    scanned,
-                    cancelView,
-                  )
-                }
-              } else if (activeDocIds.size <= entry.docs.size) {
-                for (const docId of activeDocIds) {
-                  const block = entry.docs.get(docId)
-                  if (block === undefined) continue
-                  scanned = scoreDenseVectorBlock(
-                    block,
-                    dimensions,
-                    queryArray,
-                    denseHeap,
-                    scanned,
-                    cancelView,
-                  )
-                }
-              } else {
-                for (const [docId, block] of entry.docs.entries()) {
-                  if (!activeDocIds.has(docId)) continue
-                  scanned = scoreDenseVectorBlock(
-                    block,
-                    dimensions,
-                    queryArray,
-                    denseHeap,
-                    scanned,
-                    cancelView,
-                  )
-                }
-              }
-            } else {
-              const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
-              const scratchBytes = new Uint8Array(expectedBlobBytes)
-              const scratchFloats = new Float32Array(scratchBytes.buffer)
-              const vecRows = allDocsActive
-                ? prepareCached(db, SQL_SCAN_ALL_EMBEDDINGS).iterate(embedding.modelKey, dimensions)
-                : prepareCached(db, SQL_SCAN_ACTIVE_EMBEDDINGS).iterate(embedding.modelKey, dimensions, docIdJson)
-              let scanned = 0
-              for (const row of vecRows) {
-                if (scanned > 0 && (scanned & (VECTOR_CANCEL_CHECK_INTERVAL - 1)) === 0) {
-                  throwIfCancelledView(cancelView)
-                }
-                scanned += 1
-                if (typeof row.chunk_id !== 'string' || !(row.vector instanceof Uint8Array)) continue
-                if (row.vector.byteLength !== expectedBlobBytes) continue
-                let sim: number
-                if (IS_LITTLE_ENDIAN && (row.vector.byteOffset & 3) === 0) {
-                  const aligned = new Float32Array(row.vector.buffer, row.vector.byteOffset, dimensions)
-                  sim = dotProduct4Way(aligned, 0, queryArray, dimensions)
-                } else {
-                  decodeBlobIntoFloat32(row.vector, scratchFloats, 0, dimensions, scratchBytes, scratchFloats)
-                  sim = dotProduct4Way(scratchFloats, 0, queryArray, dimensions)
-                }
-                if (sim > 0 && Number.isFinite(sim)) {
-                  denseHeap.push(row.chunk_id, sim)
-                }
-              }
-            }
-            const preDense = denseHeap.toSortedDescending()
-            if (preDense.length > 0) {
-              const tocIds = new Set<string>()
-              const missingTocIds: string[] = []
-              for (const item of preDense) {
-                const cached = queryChunksById.get(item.chunkId) ?? chunkCache.byId.get(item.chunkId)
-                if (cached !== undefined) {
-                  if (!diversityMetaByChunkId.has(item.chunkId)) {
-                    diversityMetaByChunkId.set(item.chunkId, cached.diversityMeta)
-                  }
-                  if (cached.isToc) tocIds.add(item.chunkId)
-                } else {
-                  missingTocIds.push(item.chunkId)
-                }
-              }
-              if (missingTocIds.length > 0) {
-                const tocRows = prepareCached(db, SQL_SELECT_CHUNK_TOC_FIELDS).all(JSON.stringify(missingTocIds))
-                for (const row of tocRows) {
-                  if (typeof row.chunk_id === 'string' && typeof row.doc_id === 'string' && typeof row.body === 'string') {
-                    if (!diversityMetaByChunkId.has(row.chunk_id)) {
-                      diversityMetaByChunkId.set(row.chunk_id, { docId: row.doc_id, body: row.body })
-                    }
-                    const sec = typeof row.section === 'string' ? row.section : null
-                    if (isStructuralTocChunk(sec, row.body)) {
-                      tocIds.add(row.chunk_id)
-                    }
-                  }
-                }
-              }
-              if (tocIds.size > 0) {
-                const tocFactor = queryPlan.isTocIntent ? 1.5 : 0.25
-                for (let i = 0; i < preDense.length; i += 1) {
-                  const item = preDense[i]
-                  if (item !== undefined && tocIds.has(item.chunkId)) {
-                    preDense[i] = { chunkId: item.chunkId, score: item.score * tocFactor }
-                  }
-                }
-                preDense.sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
-              }
-            }
-            denseRanked.push(...selectOversampledLane(preDense, oversample, limit, activeDocIds.size, diversityMetaByChunkId))
-          }
-        }
-      }
+      const denseRanked = embedding === undefined ? [] : runDenseVectorLane(
+        db, dbPath, embedding, snapshotMeta, currentDataVersion, currentMutationSeq, allDocsActive,
+        activeDocIds, docIdJson, oversample, limit, queryPlan, queryChunksById, chunkCache,
+        diversityMetaByChunkId, cancelBuffer, cancelView,
+      )
 
-      const fuseRanked = () => {
-        if (denseRanked.length === 0) {
-          return includeCandidates === true
-            ? reciprocalRankFusion([lexicalRanked.map(item => item.chunkId)], [1.0])
-            : lexicalRanked
-        }
-        const denseIds = denseRanked.map(item => item.chunkId)
-        const lexicalIds = lexicalRanked.map(item => item.chunkId)
-        const exactIds = exactRanked.map(item => item.chunkId)
-        const denseTop = denseRanked[0]?.score ?? 0
-        const denseTail = denseRanked[Math.min(denseRanked.length - 1, 9)]?.score ?? denseTop
-        const lowDenseContrast = denseRanked.length >= 5 && (denseTop - denseTail) < 0.05
-        if (queryPlan.isExactIntent && exactIds.length > 0) {
-          return reciprocalRankFusion([denseIds, lexicalIds, exactIds], [0.25, 0.40, 0.35])
-        }
-        if (queryPlan.isExactIntent) {
-          return reciprocalRankFusion([denseIds, lexicalIds], [0.35, 0.65])
-        }
-        if (exactIds.length > 0) {
-          const weights = lowDenseContrast ? [0.28, 0.40, 0.32] : [0.50, 0.28, 0.22]
-          return reciprocalRankFusion([denseIds, lexicalIds, exactIds], weights)
-        }
-        return reciprocalRankFusion([denseIds, lexicalIds], [0.68, 0.32])
-      }
-
-      const fusedCandidates = fuseRanked()
-      const resolveCachedMmrTokens = (chunkId: string): ReadonlySet<string> | undefined => {
-        const cached = queryChunksById.get(chunkId) ?? chunkCache.byId.get(chunkId)
-        if (cached === undefined) return undefined
-        if (cached.mmrTokens === undefined) {
-          cached.mmrTokens = tokenizeForMmrJaccard(cached.bodyLower, true)
-        }
-        return cached.mmrTokens
-      }
+      const fusedCandidates = fuseSearchLanes(denseRanked, lexicalRanked, exactRanked, queryPlan.isExactIntent, includeCandidates)
       const ranked = selectDiverseRagliteHits(
         fusedCandidates,
         limit,
         activeDocIds.size,
         diversityMetaByChunkId,
-        resolveCachedMmrTokens,
+        (chunkId) => {
+          const cached = queryChunksById.get(chunkId) ?? chunkCache.byId.get(chunkId)
+          if (cached === undefined) return undefined
+          cached.mmrTokens ??= tokenizeForMmrJaccard(cached.bodyLower, true)
+          return cached.mmrTokens
+        },
       )
 
       const retrievalMode: RagliteWorkerSearchResult['retrievalMode'] = denseRanked.length > 0
         ? (lexicalRanked.length > 0 ? 'hybrid' : 'vector')
         : 'lexical'
-
       if (ranked.length === 0) return { hits: [], retrievalMode }
 
       const locatedById = new Map<string, LocatedRow>()
       const missingChunkIds: string[] = []
       for (const item of ranked) {
         const cached = queryChunksById.get(item.chunkId) ?? chunkCache.byId.get(item.chunkId)
-        if (cached !== undefined) {
-          locatedById.set(item.chunkId, cached.row)
-        } else {
-          missingChunkIds.push(item.chunkId)
-        }
+        if (cached !== undefined) locatedById.set(item.chunkId, cached.row)
+        else missingChunkIds.push(item.chunkId)
       }
       if (missingChunkIds.length > 0) {
-        const detailRows = prepareCached(db, SQL_SELECT_CACHE_CHUNKS_BY_IDS).all(JSON.stringify(missingChunkIds))
-        for (const raw of detailRows) {
+        for (const raw of prepareCached(db, SQL_SELECT_CACHE_CHUNKS_BY_IDS).all(JSON.stringify(missingChunkIds))) {
           const cached = buildCachedRagliteChunk(raw)
           if (cached !== undefined) {
             queryChunksByRid.set(cached.rid, cached)
@@ -3745,30 +3002,18 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
         const bodyLower = (queryChunksById.get(chunkId) ?? chunkCache.byId.get(chunkId))?.bodyLower
         hits.push(toSearchHit(row, score, queryPlan.highlightTerms, bodyLower))
         if (anchorRows.length < 2) anchorRows.push(row)
-        if (includeCandidates === true) {
-          candidates.push({
-            chunkId,
-            rrfScore: score,
-            rerankText: buildRerankPassage(row),
-          })
-        }
+        if (includeCandidates === true) candidates.push({ chunkId, rrfScore: score, rerankText: buildRerankPassage(row) })
       }
-
       const supportingHits = collectSupportingNeighbors(
-        db,
-        anchorRows,
-        new Set(ranked.map(item => item.chunkId)),
-        query,
-        queryPlan.highlightTerms,
-        queryPlan.isTocIntent,
-        chunkCache,
+        db, anchorRows, new Set(ranked.map(item => item.chunkId)), query, queryPlan.highlightTerms, queryPlan.isTocIntent, chunkCache,
       )
-
       return {
         hits,
         retrievalMode,
-        ...(supportingHits.length === 0 ? {} : { supportingHits }),
-        ...(includeCandidates === true ? { candidates } : {}),
+        ...pickDefined({
+          supportingHits: supportingHits.length > 0 ? supportingHits : undefined,
+          candidates: includeCandidates === true ? candidates : undefined,
+        }),
       }
     } finally {
       rollbackQuietly(db)
@@ -3789,10 +3034,8 @@ export function executeRagliteNeighbors(request: RagliteNeighborsWorkerRequest):
     db.exec('BEGIN')
     try {
       const topIds = anchorChunkIds.slice(0, 2)
-      const detailRows = prepareCached(db, SQL_SELECT_CHUNKS_BY_IDS).all(JSON.stringify(topIds))
-
       const locatedById = new Map<string, LocatedRow>()
-      for (const raw of detailRows) {
+      for (const raw of prepareCached(db, SQL_SELECT_CHUNKS_BY_IDS).all(JSON.stringify(topIds))) {
         const parsed = parseLocatedRow(raw)
         if (parsed !== undefined) locatedById.set(parsed.chunkId, parsed)
       }
@@ -3801,13 +3044,7 @@ export function executeRagliteNeighbors(request: RagliteNeighborsWorkerRequest):
         return row === undefined ? [] : [row]
       })
       const queryPlan = buildRagliteQueryPlan(query)
-      return collectSupportingNeighbors(
-        db,
-        orderedAnchors,
-        new Set([...topIds, ...excludeChunkIds]),
-        query,
-        queryPlan.highlightTerms,
-      )
+      return collectSupportingNeighbors(db, orderedAnchors, new Set([...topIds, ...excludeChunkIds]), query, queryPlan.highlightTerms)
     } finally {
       rollbackQuietly(db)
     }

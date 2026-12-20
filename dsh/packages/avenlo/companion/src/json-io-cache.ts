@@ -100,6 +100,11 @@ function touchCacheEntry(key: string, entry: CompanionIoCacheEntry): void {
   ioCache.set(key, entry)
 }
 
+function withinWindowsRacyTick(recordedHrNs: bigint): boolean {
+  return process.platform === 'win32'
+    && process.hrtime.bigint() - recordedHrNs <= WINDOWS_RACY_STAT_WINDOW_NS
+}
+
 function needsPermissionNarrowing(fileMode: bigint, requestedMode: number): boolean {
   if (process.platform === 'win32') return false
   return (requestedMode & 0o077) === 0 && (Number(fileMode) & 0o077) !== 0
@@ -126,7 +131,7 @@ export async function readTextStatCached(filePath: string): Promise<string | und
   }
 
   const cached = ioCache.get(key)
-  if (cached !== undefined && statMatches(cached.stat, beforeStat)) {
+  if (cached !== undefined && statMatches(cached.stat, beforeStat) && !withinWindowsRacyTick(cached.recordedHrNs)) {
     touchCacheEntry(key, cached)
     readHits += 1
     return cached.text
@@ -200,9 +205,7 @@ export async function writeUtf8IfChanged(
     const cached = ioCache.get(key)
     if (cached !== undefined && statMatches(cached.stat, existingFingerprint)) {
       if (cached.bytes.equals(nextBytes)) {
-        const withinWindowsRacyTick = process.platform === 'win32'
-          && process.hrtime.bigint() - cached.recordedHrNs <= WINDOWS_RACY_STAT_WINDOW_NS
-        if (!withinWindowsRacyTick) {
+        if (!withinWindowsRacyTick(cached.recordedHrNs)) {
           touchCacheEntry(key, cached)
           writesElided += 1
           return false

@@ -1,7 +1,7 @@
 /**
  * 桌宠 2.5D 活体微表现阻尼引擎（PetLivingRig）。
  * 纯浏览器 DOM + requestAnimationFrame 实现：
- * 1. 60fps 阻尼视线与微倾追随（perspective(680px) rotateY <= 6deg, rotateX in [-4deg, 4deg]）；
+ * 1. 60fps 纯 2D 阻尼视线视差（DOM `.pet-rig` 严格保持 0deg 直立，无 `perspective`/`rotateX`/`rotateY`/`rotateZ`；角度上限仅提供给 Live2D `poseFrame`）；
  * 2. 待机静息低频有机呼吸律动（睡眠 / 赌气 / 拖拽 / hidden / panicHidden / prefersReducedMotion 立即归零暂停）；
  * 3. 真实语音 RMS [0..1] 口型与缩放微脉冲（停止说话后 <50ms 内平滑收敛至精确零，零残留抖动）。
  * 仅作用于独立包裹层（.pet-rig）与 CSS 变量，绝不覆盖外层锚点位移、内层朝向镜像或落地挤压动画。
@@ -9,6 +9,7 @@
 
 import type { PetAvatarDriver, PetRigPoseFrame } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { createPetBehaviorBrain, type PetBehaviorContext } from './pet-behavior-brain.ts'
+import { pickDefined, prefersReducedMotion, round4 } from './pet-document-types.ts'
 
 /** 2.5D 活体引擎抑制与状态标志补丁。 */
 export interface PetLivingRigStatePatch {
@@ -51,7 +52,7 @@ export interface PetLivingRigHandle {
   setCursorTarget(nx: number, ny: number): void
   /** 触发一次短促自然的回神/迎眸微扬（约 380ms 阻尼回落，暂停或减弱动画态下自动忽略）。 */
   pulsePresence(strength?: number): void
-  /** 切换语音倾听微前倾姿态；暂停态下自动归零。 */
+  /** 切换语音倾听聚焦态（DOM 保持直立，仅同步行为大脑与 Live2D 姿态）；暂停态下自动归零。 */
   setListening(active: boolean): void
   /** 更新真实语音输出 RMS 音量 `[0, 1]` 与发声激活态；停说后 `<50ms` 内精确归零。 */
   setSpeechLevel(level: number, active: boolean): void
@@ -81,17 +82,25 @@ const PARALLAX_X_PX = 2.8
 const PARALLAX_Y_PX = 1.8
 const VOICE_LIFT_PX = 3.4
 const PRESENCE_PULSE_MS = 380
-const IDLE_GLANCE_MAX_YAW_DEG = 1.35
-const IDLE_GLANCE_MAX_PITCH_DEG = 0.65
+const IDLE_FRAME_MIN_INTERVAL_MS = 50
 
-function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return 0
-  return Math.max(min, Math.min(max, value))
+const IDLE_RIG_SNAPSHOT: PetLivingRigSnapshot = {
+  paused: true,
+  rotateXDeg: 0,
+  rotateYDeg: 0,
+  translateXPx: 0,
+  translateYPx: 0,
+  scaleX: 1,
+  scaleY: 1,
+  voicePulse: 0,
+  breathingOffsetPx: 0,
+  transform: 'none',
 }
 
-function isReducedMotionPreferred(view: Window): boolean {
-  return typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches
-}
+const clampZeroFallback = (value: number, min: number, max: number): number =>
+  Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : 0
+
+const roundN = (value: number, digits: number): number => Math.round(value * digits) / digits
 
 /**
  * 在专属 `.pet-rig` 包裹元素上挂载 2.5D 活体视线微追随与声波呼吸引擎。
@@ -114,12 +123,10 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
   let dragging = false
   let hidden = false
   let panicHidden = false
-
   let targetNx = 0
   let targetNy = 0
   let currentNx = 0
   let currentNy = 0
-
   let speechActive = false
   let listening = false
   let targetSpeechLevel = 0
@@ -128,65 +135,54 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
   let speechStopFromLevel = 0
   let presencePulseStartedAt: number | undefined
   let presencePulseStrength = 0
-  let idleAutonomyBlend = 0
 
   const originAt = clock()
   let lastStepAt = originAt
   let lastBrainStepAt = originAt
   let rafId: number | undefined
   let speechSettleTimer: ReturnType<typeof setTimeout> | undefined
+  let isZeroed = false
   const brain = createPetBehaviorBrain({ breathingHz })
   let activeDriver: PetAvatarDriver | null = null
   let latestPoseFrame: PetRigPoseFrame = brain.snapshot()
-
-  let currentSnapshot: PetLivingRigSnapshot = {
-    paused: true,
-    rotateXDeg: 0,
-    rotateYDeg: 0,
-    translateXPx: 0,
-    translateYPx: 0,
-    scaleX: 1,
-    scaleY: 1,
-    voicePulse: 0,
-    breathingOffsetPx: 0,
-    transform: 'none',
-  }
+  let currentSnapshot: PetLivingRigSnapshot = IDLE_RIG_SNAPSHOT
 
   const isPaused = (): boolean =>
-    disposed
-    || sleeping
-    || sulking
-    || dragging
-    || hidden
-    || panicHidden
-    || doc.hidden
-    || isReducedMotionPreferred(view)
+    disposed || sleeping || sulking || dragging || hidden || panicHidden || doc.hidden || prefersReducedMotion(view)
 
-  const cancelFrame = (): void => {
-    if (rafId !== undefined) {
-      view.cancelAnimationFrame(rafId)
-      rafId = undefined
-    }
+  const clearSettleTimer = (): void => {
     if (speechSettleTimer !== undefined) {
       clearTimeout(speechSettleTimer)
       speechSettleTimer = undefined
     }
   }
 
+  const clearSpeechStopState = (): void => {
+    speechEnvelope = 0
+    speechStopAt = undefined
+    speechStopFromLevel = 0
+  }
+
+  const cancelFrame = (): void => {
+    if (rafId !== undefined) {
+      view.cancelAnimationFrame(rafId)
+      rafId = undefined
+    }
+    clearSettleTimer()
+  }
+
   const resetToZero = (): void => {
     cancelFrame()
+    if (isZeroed) return
     currentNx = 0
     currentNy = 0
     targetNx = 0
     targetNy = 0
     speechActive = false
     targetSpeechLevel = 0
-    speechEnvelope = 0
-    speechStopAt = undefined
-    speechStopFromLevel = 0
+    clearSpeechStopState()
     presencePulseStartedAt = undefined
     presencePulseStrength = 0
-    idleAutonomyBlend = 0
     lastBrainStepAt = clock()
     brain.setContext({ speaking: false })
     brain.reset()
@@ -206,21 +202,9 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
     element.style.setProperty('--pet-rig-transform', 'none')
     element.style.setProperty('--pet-voice-pulse', '0')
     element.style.transform = ''
-    delete element.dataset.rigSpeaking
-    delete element.dataset.rigListening
-    delete element.dataset.rigPosture
-    currentSnapshot = {
-      paused: true,
-      rotateXDeg: 0,
-      rotateYDeg: 0,
-      translateXPx: 0,
-      translateYPx: 0,
-      scaleX: 1,
-      scaleY: 1,
-      voicePulse: 0,
-      breathingOffsetPx: 0,
-      transform: 'none',
-    }
+    for (const attr of ['data-rig-speaking', 'data-rig-listening', 'data-rig-posture']) element.removeAttribute(attr)
+    currentSnapshot = IDLE_RIG_SNAPSHOT
+    isZeroed = true
   }
 
   const advanceAt = (now: number): void => {
@@ -228,29 +212,16 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
       resetToZero()
       return
     }
+    isZeroed = false
     const rawDt = now - lastStepAt
     const dtMs = rawDt > 0 ? Math.min(64, rawDt) : 16.67
     lastStepAt = Math.max(lastStepAt, now)
 
-    // 1. 阻尼插值计算视线偏移，叠加静止待机时的轻量自主微张望与迎眸微扬
     const gazeAlpha = 1 - Math.exp(-dtMs / gazeTauMs)
     currentNx += (targetNx - currentNx) * gazeAlpha
     currentNy += (targetNy - currentNy) * gazeAlpha
     if (Math.abs(targetNx - currentNx) < 0.0008) currentNx = targetNx
     if (Math.abs(targetNy - currentNy) < 0.0008) currentNy = targetNy
-
-    const elapsedSec = Math.max(0, (now - originAt) / 1000)
-    const neutralCursor = targetNx === 0 && targetNy === 0
-    const idleAutonomyTarget = breathingHz > 0 && neutralCursor && !listening && !speechActive ? 1 : 0
-    const idleBlendAlpha = 1 - Math.exp(-dtMs / 180)
-    idleAutonomyBlend += (idleAutonomyTarget - idleAutonomyBlend) * idleBlendAlpha
-    if (Math.abs(idleAutonomyTarget - idleAutonomyBlend) < 0.002) idleAutonomyBlend = idleAutonomyTarget
-    const idleYawDeg = idleAutonomyBlend > 0
-      ? (Math.sin(elapsedSec * 0.42) * 0.65 + Math.sin(elapsedSec * 0.19 + 1.4) * 0.35) * IDLE_GLANCE_MAX_YAW_DEG * idleAutonomyBlend
-      : 0
-    const idlePitchDeg = idleAutonomyBlend > 0
-      ? Math.sin(elapsedSec * 0.31 + 0.7) * IDLE_GLANCE_MAX_PITCH_DEG * idleAutonomyBlend
-      : 0
 
     let presenceLift = 0
     if (presencePulseStartedAt !== undefined) {
@@ -264,52 +235,32 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
       }
     }
 
-    const listenBiasX = listening ? -1.8 : 0
-    const presenceBiasX = -1.1 * presenceLift
-    const rotateYDeg = clamp(currentNx * MAX_RIG_ROTATE_Y_DEG + idleYawDeg, -MAX_RIG_ROTATE_Y_DEG, MAX_RIG_ROTATE_Y_DEG)
-    const rotateXDeg = clamp(
-      -currentNy * MAX_RIG_ROTATE_X_DEG + listenBiasX + idlePitchDeg + presenceBiasX,
-      -MAX_RIG_ROTATE_X_DEG,
-      MAX_RIG_ROTATE_X_DEG,
-    )
+    const gazeYawDeg = clampZeroFallback(currentNx * MAX_RIG_ROTATE_Y_DEG, -MAX_RIG_ROTATE_Y_DEG, MAX_RIG_ROTATE_Y_DEG)
+    const gazePitchDeg = clampZeroFallback(-currentNy * MAX_RIG_ROTATE_X_DEG, -MAX_RIG_ROTATE_X_DEG, MAX_RIG_ROTATE_X_DEG)
 
-    // 2. 真实语音 RMS 包络与 <50ms 快速收敛
     if (speechActive && targetSpeechLevel > 0.002) {
       const tau = targetSpeechLevel >= speechEnvelope ? SPEECH_ATTACK_TAU_MS : SPEECH_SILENCE_TAU_MS
-      const envAlpha = 1 - Math.exp(-dtMs / tau)
-      speechEnvelope = clamp(speechEnvelope + (targetSpeechLevel - speechEnvelope) * envAlpha, 0, 1)
+      speechEnvelope = clampZeroFallback(speechEnvelope + (targetSpeechLevel - speechEnvelope) * (1 - Math.exp(-dtMs / tau)), 0, 1)
     } else if (speechStopAt !== undefined) {
       const elapsedStop = Math.max(0, now - speechStopAt)
       if (elapsedStop >= SPEECH_STOP_SETTLE_MS || speechStopFromLevel <= 0.002) {
-        speechEnvelope = 0
-        speechStopAt = undefined
-        speechStopFromLevel = 0
-        if (speechSettleTimer !== undefined) {
-          clearTimeout(speechSettleTimer)
-          speechSettleTimer = undefined
-        }
+        clearSpeechStopState()
+        clearSettleTimer()
       } else {
         const remainRatio = 1 - elapsedStop / SPEECH_STOP_SETTLE_MS
-        speechEnvelope = clamp(speechStopFromLevel * remainRatio * remainRatio, 0, 1)
-        if (speechEnvelope < 0.003) {
-          speechEnvelope = 0
-          speechStopAt = undefined
-          speechStopFromLevel = 0
-        }
+        speechEnvelope = clampZeroFallback(speechStopFromLevel * remainRatio * remainRatio, 0, 1)
+        if (speechEnvelope < 0.003) clearSpeechStopState()
       }
     } else if (speechEnvelope > 0) {
-      const envAlpha = 1 - Math.exp(-dtMs / SPEECH_SILENCE_TAU_MS)
-      speechEnvelope = speechEnvelope * (1 - envAlpha)
+      speechEnvelope *= Math.exp(-dtMs / SPEECH_SILENCE_TAU_MS)
       if (speechEnvelope < 0.008) speechEnvelope = 0
     }
 
-    // 音节微律动：仅在包络 > 0 时调制，包络归零后 100% 静息无抖动
-    const syllablePhase = (now - originAt) * 0.038
-    const syllableMod = speechEnvelope > 0 ? 0.76 + 0.24 * Math.sin(syllablePhase) : 0
-    const voicePulse = speechEnvelope > 0 ? clamp(speechEnvelope * syllableMod, 0, 1) : 0
+    const voicePulse = speechEnvelope > 0
+      ? clampZeroFallback(speechEnvelope * (0.76 + 0.24 * Math.sin((now - originAt) * 0.038)), 0, 1)
+      : 0
 
-    // 3. 先步进 4 层行为大脑获取呼吸波形、情绪唤醒度与姿态偏转，再合成 2.5D 壳层变换
-    const totalBrainDtMs = clamp(now - lastBrainStepAt, 0, 1000)
+    const totalBrainDtMs = clampZeroFallback(now - lastBrainStepAt, 0, 1000)
     lastBrainStepAt = Math.max(lastBrainStepAt, now)
     let remainingBrainDt = totalBrainDtMs
     let brainNow = now - totalBrainDtMs
@@ -323,8 +274,8 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
         nowMs: brainNow,
         paused: false,
         voicePulse,
-        headYawDeg: rotateYDeg,
-        headPitchDeg: rotateXDeg,
+        headYawDeg: gazeYawDeg,
+        headPitchDeg: gazePitchDeg,
         translateXPx: 0,
         translateYPx: 0,
         scaleX: 1,
@@ -335,24 +286,12 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
     const breathAmp = breathingHz > 0 ? 0.9 + brainFrame.arousal * 0.35 : 0
     const breathValue = breathingHz > 0 ? brainFrame.breath : 0
     const breathingOffsetPx = breathingHz > 0 ? -breathValue * 1.65 * breathAmp : 0
-    const breathScaleX = 1 - breathValue * 0.004 * breathAmp - 0.008 * presenceLift
-    const breathScaleY = 1 + breathValue * 0.008 * breathAmp + 0.018 * presenceLift
-
-    const voiceScaleX = 1 - 0.018 * voicePulse
-    const voiceScaleY = 1 + 0.048 * voicePulse
-    const scaleX = breathScaleX * voiceScaleX
-    const scaleY = breathScaleY * voiceScaleY
-
-    const tiltZDeg = clamp(brainFrame.headAngleZ * 0.45, -4.5, 4.5)
-    const swayXPx = breathingHz > 0 ? brainFrame.bodyAngleX * 0.45 : 0
-    const translateXPx = currentNx * PARALLAX_X_PX + swayXPx
+    const scaleX = (1 - breathValue * 0.004 * breathAmp - 0.008 * presenceLift) * (1 - 0.018 * voicePulse)
+    const scaleY = (1 + breathValue * 0.008 * breathAmp + 0.018 * presenceLift) * (1 + 0.048 * voicePulse)
+    const translateXPx = currentNx * PARALLAX_X_PX + (breathingHz > 0 ? brainFrame.bodyAngleX * 0.45 : 0)
     const translateYPx = currentNy * PARALLAX_Y_PX + breathingOffsetPx - VOICE_LIFT_PX * voicePulse - 2.6 * presenceLift
 
     const transform = [
-      'perspective(680px)',
-      `rotateY(${rotateYDeg.toFixed(3)}deg)`,
-      `rotateX(${rotateXDeg.toFixed(3)}deg)`,
-      `rotateZ(${tiltZDeg.toFixed(3)}deg)`,
       `translate3d(${translateXPx.toFixed(2)}px, ${translateYPx.toFixed(2)}px, 0px)`,
       `scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`,
     ].join(' ')
@@ -361,43 +300,37 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
     element.style.setProperty('--pet-voice-pulse', voicePulse.toFixed(4))
     element.style.transform = transform
     if (voicePulse > 0) element.dataset.rigSpeaking = 'true'
-    else delete element.dataset.rigSpeaking
+    else element.removeAttribute('data-rig-speaking')
     if (listening) element.dataset.rigListening = 'true'
-    else delete element.dataset.rigListening
+    else element.removeAttribute('data-rig-listening')
 
     latestPoseFrame = {
       ...brainFrame,
-      translateXPx: Math.round(translateXPx * 10_000) / 10_000,
-      translateYPx: Math.round(translateYPx * 10_000) / 10_000,
-      scaleX: Math.round(scaleX * 10_000) / 10_000,
-      scaleY: Math.round(scaleY * 10_000) / 10_000,
+      translateXPx: round4(translateXPx),
+      translateYPx: round4(translateYPx),
+      scaleX: round4(scaleX),
+      scaleY: round4(scaleY),
     }
     element.dataset.rigPosture = latestPoseFrame.posture
     activeDriver?.applyPose(latestPoseFrame)
 
     currentSnapshot = {
       paused: false,
-      rotateXDeg: Math.round(rotateXDeg * 1000) / 1000,
-      rotateYDeg: Math.round(rotateYDeg * 1000) / 1000,
-      translateXPx: Math.round(translateXPx * 100) / 100,
-      translateYPx: Math.round(translateYPx * 100) / 100,
-      scaleX: Math.round(scaleX * 10_000) / 10_000,
-      scaleY: Math.round(scaleY * 10_000) / 10_000,
-      voicePulse: Math.round(voicePulse * 10_000) / 10_000,
-      breathingOffsetPx: Math.round(breathingOffsetPx * 1000) / 1000,
+      rotateXDeg: 0,
+      rotateYDeg: 0,
+      translateXPx: roundN(translateXPx, 100),
+      translateYPx: roundN(translateYPx, 100),
+      scaleX: round4(scaleX),
+      scaleY: round4(scaleY),
+      voicePulse: round4(voicePulse),
+      breathingOffsetPx: roundN(breathingOffsetPx, 1000),
       transform,
     }
   }
 
   const isHighRateActive = (): boolean =>
-    speechActive
-    || speechEnvelope > 0
-    || speechStopAt !== undefined
-    || presencePulseStartedAt !== undefined
-    || Math.abs(targetNx - currentNx) > 0.002
-    || Math.abs(targetNy - currentNy) > 0.002
-
-  const IDLE_FRAME_MIN_INTERVAL_MS = 50
+    speechActive || speechEnvelope > 0 || speechStopAt !== undefined || presencePulseStartedAt !== undefined
+    || Math.abs(targetNx - currentNx) > 0.002 || Math.abs(targetNy - currentNy) > 0.002
 
   const step = (_frameTime: number): void => {
     rafId = undefined
@@ -406,12 +339,8 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
       return
     }
     const now = clock()
-    if (isHighRateActive() || now - lastStepAt >= IDLE_FRAME_MIN_INTERVAL_MS || now < lastStepAt) {
-      advanceAt(now)
-    }
-    if (!isPaused()) {
-      rafId = view.requestAnimationFrame(step)
-    }
+    if (isHighRateActive() || now - lastStepAt >= IDLE_FRAME_MIN_INTERVAL_MS || now < lastStepAt) advanceAt(now)
+    if (!isPaused()) rafId = view.requestAnimationFrame(step)
   }
 
   const ensureLoop = (): void => {
@@ -440,16 +369,18 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
 
     setCursorTarget(nx, ny) {
       if (isPaused()) return
-      targetNx = clamp(nx, -1, 1)
-      targetNy = clamp(ny, -1, 1)
+      isZeroed = false
+      targetNx = clampZeroFallback(nx, -1, 1)
+      targetNy = clampZeroFallback(ny, -1, 1)
       brain.setCursorTarget(targetNx, targetNy)
       ensureLoop()
     },
 
     pulsePresence(strength = 1) {
       if (isPaused() || breathingHz <= 0) return
+      isZeroed = false
       presencePulseStartedAt = clock()
-      presencePulseStrength = clamp(strength, 0.2, 1.2)
+      presencePulseStrength = clampZeroFallback(strength, 0.2, 1.2)
       ensureLoop()
     },
 
@@ -471,8 +402,9 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
         resetToZero()
         return
       }
+      isZeroed = false
       const now = clock()
-      const clamped = active ? clamp(level, 0, 1) : 0
+      const clamped = active ? clampZeroFallback(level, 0, 1) : 0
       if (!active || clamped <= 0.002) {
         brain.setContext({ speaking: false })
         if (speechActive || speechEnvelope > 0.002) {
@@ -487,17 +419,12 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
             }, SPEECH_STOP_SETTLE_MS + 2)
           }
         } else {
-          speechEnvelope = 0
-          speechStopAt = undefined
-          speechStopFromLevel = 0
+          clearSpeechStopState()
         }
         speechActive = false
         targetSpeechLevel = 0
       } else {
-        if (speechSettleTimer !== undefined) {
-          clearTimeout(speechSettleTimer)
-          speechSettleTimer = undefined
-        }
+        clearSettleTimer()
         speechActive = true
         targetSpeechLevel = clamped
         speechStopAt = undefined
@@ -508,20 +435,16 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
     },
 
     setState(patch) {
+      const prevSleeping = sleeping, prevSulking = sulking
       if (patch.sleeping !== undefined) sleeping = patch.sleeping
       if (patch.sulking !== undefined) sulking = patch.sulking
       if (patch.dragging !== undefined) dragging = patch.dragging
       if (patch.hidden !== undefined) hidden = patch.hidden
       if (patch.panicHidden !== undefined) panicHidden = patch.panicHidden
-      brain.setContext({
-        ...(patch.sleeping !== undefined ? { sleeping: patch.sleeping } : {}),
-        ...(patch.sulking !== undefined ? { sulking: patch.sulking } : {}),
-      })
-      if (isPaused()) {
-        resetToZero()
-      } else {
-        ensureLoop()
-      }
+      if (sleeping !== prevSleeping || sulking !== prevSulking) isZeroed = false
+      brain.setContext(pickDefined({ sleeping: patch.sleeping, sulking: patch.sulking }))
+      if (isPaused()) resetToZero()
+      else ensureLoop()
     },
 
     setBehaviorContext(patch) {
@@ -529,22 +452,16 @@ export function createPetLivingRig(element: HTMLElement, options: PetLivingRigOp
       if (!isPaused()) ensureLoop()
     },
 
-    poseFrame() {
-      return latestPoseFrame
-    },
+    poseFrame: () => latestPoseFrame,
 
     attachDriver(driver) {
       if (activeDriver === driver) return
       activeDriver?.dispose?.()
       activeDriver = driver
-      if (driver !== null) {
-        driver.applyPose(latestPoseFrame)
-      }
+      if (driver !== null) driver.applyPose(latestPoseFrame)
     },
 
-    snapshot() {
-      return currentSnapshot
-    },
+    snapshot: () => currentSnapshot,
 
     dispose() {
       if (disposed) return

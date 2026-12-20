@@ -275,10 +275,10 @@ export function inferMemoryMetadata(input: {
   return {
     domain,
     kind,
-    ...(topic !== undefined && topic.length > 0 ? { topic } : {}),
     mastery: explicitMastery,
     facets: [...facetSet],
-    ...(contextCondition === undefined ? {} : { contextCondition }),
+    ...(topic !== undefined && topic.length > 0 ? { topic } : {}),
+    ...(contextCondition !== undefined ? { contextCondition } : {}),
   }
 }
 

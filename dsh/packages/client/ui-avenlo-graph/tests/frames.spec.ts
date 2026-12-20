@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import type { GraphEdge, GraphFrameNode, GraphNode } from '../src/client/graph.ts'
-import { COLLAPSED_FRAME_HEIGHT, frameContains, frameMembers, frameRect, nodeCenter, projectCollapsedFrames } from '../src/client/frames.ts'
+import {
+  applyCollapsedFrameEdges,
+  applyCollapsedFrameNodes,
+  COLLAPSED_FRAME_HEIGHT,
+  computeCollapsedFrameStructure,
+  frameContains,
+  frameMembers,
+  frameRect,
+  hasSameCollapsedGeometry,
+  hasSameCollapsedMembershipTopology,
+  nodeCenter,
+  projectCollapsedFrames,
+  sameCollapsedFrameStructure,
+} from '../src/client/frames.ts'
 
 const card = (
   id: string,
@@ -152,5 +165,53 @@ describe('frameMembers', () => {
     expect(restored.hiddenNodeIds.size).toBe(0)
     expect(restored.nodes.find(n => n.id === 'inside')?.hidden).toBeUndefined()
     expect(restored.edges.find(e => e.id === 'e-in-out')?.hidden).toBeUndefined()
+  })
+
+  it('overrides stale measured.height (320px) to COLLAPSED_FRAME_HEIGHT (44px) for collapsed frames', () => {
+    const staleCollapsedFrame: GraphFrameNode = {
+      ...box('f-stale', 0, 0, 500, 320, { width: 500, height: 320 }),
+      data: { label: 'Collapsed Layer', color: 'violet', carry: true, collapsed: true },
+    }
+    const projected = projectCollapsedFrames([staleCollapsedFrame], [])
+    const projectedFrame = projected.nodes.find(node => node.id === 'f-stale')
+    expect(projectedFrame?.height).toBe(COLLAPSED_FRAME_HEIGHT)
+    expect(projectedFrame?.measured).toEqual({ width: 500, height: COLLAPSED_FRAME_HEIGHT })
+  })
+
+  it('memoizes collapsed structure equality, drag topology checks, and edge array identity', () => {
+    const collapsedFrame: GraphFrameNode = {
+      ...box('f1', 0, 0, 400, 260, { width: 400, height: COLLAPSED_FRAME_HEIGHT }),
+      data: { label: 'Layer', color: 'violet', carry: true, collapsed: true },
+    }
+    const inside = card('inside', 40, 60, { width: 120, height: 80 })
+    const outside = card('outside', 600, 60, { width: 120, height: 80 })
+    const baseNodes = [collapsedFrame, inside, outside]
+    const baseEdges: GraphEdge[] = [
+      { id: 'e-in', source: 'inside', target: 'outside' },
+      { id: 'e-out', source: 'outside', target: 'outside' },
+    ]
+
+    const s1 = computeCollapsedFrameStructure(baseNodes)
+    const movedOutsideNodes = [collapsedFrame, inside, { ...outside, position: { x: 640, y: 120 } }]
+    const s2 = computeCollapsedFrameStructure(movedOutsideNodes)
+    expect(sameCollapsedFrameStructure(s1, s2)).toBe(true)
+    expect(hasSameCollapsedMembershipTopology(baseNodes, movedOutsideNodes)).toBe(true)
+    expect(hasSameCollapsedGeometry(baseNodes, movedOutsideNodes)).toBe(false)
+
+    // Selection/style-only updates do not invalidate geometry checks.
+    const selectedOutsideNodes = [collapsedFrame, inside, { ...outside, selected: true }]
+    expect(hasSameCollapsedGeometry(baseNodes, selectedOutsideNodes)).toBe(true)
+
+    // No hidden nodes -> applyCollapsedFrameEdges preserves original array identity.
+    const sameEdges = applyCollapsedFrameEdges(baseEdges, new Set())
+    expect(sameEdges).toBe(baseEdges)
+
+    // Non-empty hiddenNodeIds caches projected wrapper nodes via cache WeakMap across drags.
+    const cache = new WeakMap()
+    const projectedOnce = applyCollapsedFrameNodes(movedOutsideNodes, s1, cache)
+    const draggedAgainNodes = [collapsedFrame, inside, { ...outside, position: { x: 680, y: 140 } }]
+    const projectedTwice = applyCollapsedFrameNodes(draggedAgainNodes, s1, cache)
+    expect(projectedTwice[0]).toBe(projectedOnce[0])
+    expect(projectedTwice[1]).toBe(projectedOnce[1])
   })
 })

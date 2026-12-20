@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   AGENT_FINAL_MESSAGE_TEMPLATE,
   LIVE_INSTRUCTIONS_TEMPLATE,
+  SKYDIVE_LIVE_INSTRUCTIONS,
   renderAgentFinalMessage,
   renderLiveInstructions,
 } from '../src/prompts.ts'
@@ -59,5 +60,24 @@ describe('AGENT_FINAL_MESSAGE_TEMPLATE', () => {
     expect(LIVE_INSTRUCTIONS_TEMPLATE).toContain('User reality and experience ALWAYS take precedence over <companion> simulated life.')
     expect(LIVE_INSTRUCTIONS_TEMPLATE).toContain('NEVER speak or write parenthetical stage directions')
     expect(AGENT_FINAL_MESSAGE_TEMPLATE).toContain('zero filler openings or closing prompts')
+  })
+
+  it('appends SKYDIVE_LIVE_INSTRUCTIONS only when skydive is enabled', () => {
+    const standard = renderLiveInstructions('<companion>Name: 小鱼</companion>')
+    expect(standard).not.toContain('<skydive-desktop-control>')
+    expect(standard).not.toContain(SKYDIVE_LIVE_INSTRUCTIONS)
+
+    const skydive = renderLiveInstructions('<companion>Name: 小鱼</companion>', { skydive: true })
+    expect(skydive).toContain('<skydive-desktop-control>')
+    expect(skydive).toContain(SKYDIVE_LIVE_INSTRUCTIONS)
+    expect(skydive).toContain('voice_delegate_task')
+    expect(skydive).toContain('Windows desktop')
+    expect(skydive).toContain('Report denied access')
+    expect(skydive).toContain('Screen sharing with this voice model is off')
+    expect(skydive).not.toContain("you CAN view the user's screen")
+    const shared = renderLiveInstructions('', { skydive: true, shareScreen: true })
+    expect(shared).toContain('Only use a recent frame actually received')
+    expect(shared).not.toContain('Screen sharing with this voice model is off')
+    expect(skydive).toMatch(/NEVER fabricate screen state/u)
   })
 })

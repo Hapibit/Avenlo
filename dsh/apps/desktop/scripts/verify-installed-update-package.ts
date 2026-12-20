@@ -24,7 +24,7 @@ export function validateInstalledUpdateArchivePaths(listing: string): number {
     if (seen.has(path.toLowerCase())) throw new Error('installed update: archive contains duplicate Windows paths')
     seen.add(path.toLowerCase())
     if (/[\x00-\x1f:*?"<>|]/u.test(path) || path.split('/').some(part => part === '' || part === '.' || part === '..'
-      || /[. ]$/u.test(part) || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu.test(part))) {
+      || /[. ]$/u.test(part) || /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])\s*(?:\.|$)/iu.test(part))) {
       throw new Error('installed update: archive contains an unsafe path')
     }
   }

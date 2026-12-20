@@ -4,14 +4,23 @@
  */
 import { randomUUID } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
-import { basename, extname, isAbsolute, normalize, sep } from 'node:path'
+import { basename, extname, isAbsolute, normalize } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { asRecord as record, readOptionalService, stripAsciiControls, trimBounded } from './ephemeral-chat.ts'
+import {
+  asRecord as record,
+  debugPetOptionalError,
+  readOptionalService,
+  stripAsciiControls,
+  trimBounded,
+} from './ephemeral-chat.ts'
+import { classifyRestrictedPath } from './file-organizer.ts'
+import { isUncOrDevicePath } from './file-organizer-security.ts'
 import type { ProactiveEngine } from './proactive-engine.ts'
+import { isSensitiveCredentialPath } from './shared.ts'
 import type { PetStore } from './store.ts'
 
 const MAX_RICH_PATHS = 12
@@ -19,16 +28,6 @@ const MAX_RICH_INLINE_IMAGES = 6
 const MAX_RICH_FILE_BYTES = 25 * 1024 * 1024
 const MAX_RICH_INLINE_IMAGE_BYTES = 12 * 1024 * 1024
 const MAX_RICH_TEXT_EXCERPT_BYTES = 16 * 1024
-
-const SENSITIVE_FILE_BASENAME_RE = new RegExp(
-  [
-    '^(?:\\.env(?:\\..+)?|\\.npmrc|\\.netrc|\\.git-credentials',
-    'id_(?:rsa|dsa|ecdsa|ed25519)(?:\\.pub)?|credentials\\.json|secrets?\\.json|cookies\\.sqlite)$',
-  ].join('|'),
-  'iu',
-)
-const SENSITIVE_FILE_EXTS = new Set(['.pem', '.key', '.pfx', '.p12', '.kdbx', '.jks', '.keystore'])
-const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube'])
 
 const IMAGE_MIME_BY_EXT: Readonly<Record<string, 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'>> = {
   '.png': 'image/png',
@@ -64,15 +63,85 @@ function isAllowedImageMime(mime: string): mime is 'image/png' | 'image/jpeg' | 
 }
 
 function isSensitiveLocalPath(resolvedPath: string): boolean {
+  if (isUncOrDevicePath(resolvedPath)) return true
   const normalized = normalize(resolvedPath)
-  const base = basename(normalized)
-  if (SENSITIVE_FILE_BASENAME_RE.test(base)) return true
-  const ext = extname(base).toLowerCase()
-  if (SENSITIVE_FILE_EXTS.has(ext)) return true
-  const parts = normalized.split(sep).map(part => part.toLowerCase())
-  if (parts.some(part => SENSITIVE_DIR_SEGMENTS.has(part))) return true
+  if (isSensitiveCredentialPath(normalized) || classifyRestrictedPath(normalized) === 'restricted') return true
+  const afterDrive = /^[a-zA-Z]:/u.test(normalized) ? normalized.slice(2) : normalized
+  if (afterDrive.includes(':')) return true
   if (process.platform === 'win32' && normalized.toLowerCase().includes('\\windows\\system32\\config\\')) return true
   return false
+}
+
+function utf8ExpectedLeadLength(leadByte: number): number {
+  if (leadByte >= 0xc2 && leadByte <= 0xdf) return 2
+  if (leadByte >= 0xe0 && leadByte <= 0xef) return 3
+  if (leadByte >= 0xf0 && leadByte <= 0xf4) return 4
+  return 1
+}
+
+function isInvalidUtf8LeadByte(byte: number): boolean {
+  return byte === 0xc0 || byte === 0xc1 || byte >= 0xf5
+}
+
+function isValidUtf8SecondByte(lead: number, second: number): boolean {
+  if (lead === 0xe0) return second >= 0xa0
+  if (lead === 0xed) return second <= 0x9f
+  if (lead === 0xf0) return second >= 0x90
+  if (lead === 0xf4) return second <= 0x8f
+  return true
+}
+
+/**
+ * Truncate a UTF-8 byte buffer to at most `maxBytes` without splitting a trailing multi-byte character
+ * or leaving trailing orphan continuation / invalid UTF-8 lead bytes.
+ */
+export function sliceCleanUtf8Prefix(buf: Uint8Array, maxBytes: number): Uint8Array {
+  if (maxBytes <= 0) return buf.subarray(0, 0)
+  let end = Math.min(buf.byteLength, maxBytes)
+  while (end > 0) {
+    const last = buf[end - 1] ?? 0
+    if (isInvalidUtf8LeadByte(last)) {
+      end -= 1
+      continue
+    }
+    if ((last & 0xc0) === 0x80) {
+      let contCount = 0
+      while (contCount < end && ((buf[end - 1 - contCount] ?? 0) & 0xc0) === 0x80) {
+        contCount += 1
+      }
+      const leadIdx = end - 1 - contCount
+      if (leadIdx < 0) {
+        end = 0
+        break
+      }
+      const lead = buf[leadIdx] ?? 0
+      const expectedLen = utf8ExpectedLeadLength(lead)
+      const actualLen = contCount + 1
+      if (expectedLen === 1) {
+        end = leadIdx + (isInvalidUtf8LeadByte(lead) ? 0 : 1)
+        continue
+      }
+      if (actualLen < expectedLen) {
+        end = leadIdx
+        continue
+      }
+      if (actualLen > expectedLen) {
+        end = leadIdx + expectedLen
+        continue
+      }
+      if (!isValidUtf8SecondByte(lead, buf[leadIdx + 1] ?? 0)) {
+        end = leadIdx
+        continue
+      }
+      break
+    }
+    if (utf8ExpectedLeadLength(last) > 1) {
+      end -= 1
+      continue
+    }
+    break
+  }
+  return buf.subarray(0, end)
 }
 
 /** Request payload for dropping local files, inline images, or text onto the desktop pet. */
@@ -143,12 +212,16 @@ export async function executePetRichInput(
     readonly size: number
   }> = []
   for (const rawPath of rawPaths) {
-    if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0') || !isAbsolute(rawPath.trim())) {
+    const trimmedPath = typeof rawPath === 'string' ? rawPath.trim() : ''
+    if (!trimmedPath || trimmedPath.includes('\0') || isUncOrDevicePath(trimmedPath) || !isAbsolute(trimmedPath)) {
       return { ok: false, mode, error: 'pet: 仅允许本地可读绝对路径文件' }
+    }
+    if (isSensitiveLocalPath(trimmedPath)) {
+      return { ok: false, mode, error: `pet: 安全策略拦截敏感凭据或密钥文件 (${basename(trimmedPath)})` }
     }
     let canonicalPath: string
     try {
-      canonicalPath = await realpath(rawPath.trim())
+      canonicalPath = await realpath(trimmedPath)
       const fileStat = await stat(canonicalPath)
       if (!fileStat.isFile()) {
         return { ok: false, mode, error: `pet: 不支持文件夹或特殊设备路径 (${basename(canonicalPath)})` }
@@ -232,8 +305,9 @@ export async function executePetRichInput(
         const ref = await attachments.saveImage({ data: bytes, mediaType: mime, name: safeName })
         imageBlocks.push({ type: 'image', attachment: ref })
         continue
-      } catch {
+      } catch (error: unknown) {
         // Degrade gracefully to metadata tag if attachment store rejects or is unconfigured
+        debugPetOptionalError(deps.ctx, 'rich-input-inline-image', error)
       }
     }
     textSections.push(`[附带图片: ${safeName} (${mime}, ${bytes.byteLength} bytes)]`)
@@ -249,8 +323,9 @@ export async function executePetRichInput(
           imageBlocks.push({ type: 'image', attachment: ref })
           textSections.push(`@${file.canonicalPath}`)
           continue
-        } catch {
+        } catch (error: unknown) {
           // Fall through to @path reference
+          debugPetOptionalError(deps.ctx, 'rich-input-file-image', error)
         }
       }
       textSections.push(`@${file.canonicalPath} [图片 ${imageMime}, ${bytes.byteLength} bytes]`)
@@ -261,15 +336,18 @@ export async function executePetRichInput(
     if (TEXT_FILE_EXTS.has(file.ext) && remainingExcerptBytes > 256) {
       try {
         const rawBuf = await readFile(file.canonicalPath, { signal })
-        const sliceLen = Math.min(rawBuf.byteLength, remainingExcerptBytes)
-        const snippet = stripAsciiControls(rawBuf.subarray(0, sliceLen).toString('utf8')).trim()
+        const cleanSlice = sliceCleanUtf8Prefix(rawBuf, remainingExcerptBytes)
+        const snippet = stripAsciiControls(
+          Buffer.from(cleanSlice.buffer, cleanSlice.byteOffset, cleanSlice.byteLength).toString('utf8'),
+        ).trim()
         if (snippet.length > 0) {
-          const truncated = rawBuf.byteLength > sliceLen ? '\n…[已截断]' : ''
+          const truncated = rawBuf.byteLength > cleanSlice.byteLength ? '\n…[已截断]' : ''
           textSections.push(`<file path="${file.name}">\n${snippet}${truncated}\n</file>`)
-          remainingExcerptBytes = Math.max(0, remainingExcerptBytes - sliceLen)
+          remainingExcerptBytes = Math.max(0, remainingExcerptBytes - cleanSlice.byteLength)
         }
-      } catch {
+      } catch (error: unknown) {
         // Keep @path reference even if UTF-8 decode fails
+        debugPetOptionalError(deps.ctx, 'rich-input-text-excerpt', error)
       }
     }
   }

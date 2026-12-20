@@ -1565,7 +1565,12 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
   const ordered = orderOptionalBundles(official)
   const pinned = new Set(official.filter(pinnedToMainList).map(pkg => pkg.name))
   const extensions = ordered.filter(pkg => pinned.has(pkg.name))
-  const more = ordered
+  const [experimentalSearch, setExperimentalSearch] = useState('')
+  const search = experimentalSearch.trim().toLowerCase()
+  const more = search === '' ? ordered : ordered.filter((pkg) => {
+    const { title, description } = packageText(pkg, resolveText)
+    return [title, description, pkg.name].some(value => value?.toLowerCase().includes(search))
+  })
   const loaded = state.status === 'ready' || state.status === 'error'
   const refreshing = state.refreshStatus === 'refreshing'
   const openPkg = view.kind === 'package' || view.kind === 'row' ? listed.find(pkg => pkg.name === view.name) : undefined
@@ -1610,14 +1615,14 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
     <ItemCard key={`item:${item.id}`} item={item} t={t} renderSlot={renderSlot} onOpen={() => { setView({ kind: 'item', id: item.id }) }} />
   ))
   const renderGroup = (id: 'basic' | 'extensions' | 'bundles', heading: string, cards: readonly ReactNode[]): ReactNode => {
-    const offersMore = id === 'extensions' && more.length > 0
+    const offersMore = id === 'extensions' && ordered.length > extensions.length
     if (cards.length === 0 && !offersMore) return null
     return (
       <section className={css.group} data-plugin-scope="global" data-plugin-group={id}>
         <div className={css.groupHead}>
           <h3 className={css.groupTitle}>{heading}</h3>
           {offersMore ? (
-            <Button size="sm" className={css.groupMore} onClick={() => { setView({ kind: 'more' }) }}>
+            <Button size="sm" className={css.groupMore} onClick={() => { setExperimentalSearch(''); setView({ kind: 'more' }) }}>
               {t('moreAction')}<IconChevronRightOutlineRegular size={14} aria-hidden="true" />
             </Button>
           ) : null}
@@ -1768,13 +1773,17 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
             <div className={css.installedPanel} {...installedPanel}>
               {showsMoreList ? (
                 <section className={css.group} data-plugin-scope="global" data-plugin-group="more">
-                  <ul className={css.cards}>{more.map(packageCard)}</ul>
+                  <Input type="search" aria-label={t('experimentalSearch')} placeholder={t('experimentalSearch')}
+                    value={experimentalSearch} onChange={(event) => { setExperimentalSearch(event.target.value) }} />
+                  {more.length > 0
+                    ? <ul className={css.cards}>{more.map(packageCard)}</ul>
+                    : <p role="status" className={css.status}>{t('experimentalEmpty')}</p>}
                 </section>
               ) : (
                 <>
+                  {renderGroup('bundles', t('bundlesTitle'), mine.map(packageCard))}
                   {renderGroup('basic', t('basicTitle'), basicCards)}
                   {renderGroup('extensions', t('extensionsTitle'), extensions.map(packageCard))}
-                  {renderGroup('bundles', t('bundlesTitle'), mine.map(packageCard))}
                 </>
               )}
               {/* A failed package read trails the groups it left incomplete: right under the groups on a

@@ -13,6 +13,7 @@ import {
   SettingsValueField,
   StateDot,
   Tag,
+  useAbortableResource,
   type SettingsFormActions,
   type TagTone,
 } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -20,6 +21,7 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './KnowledgeSettingsPage.module.css'
 import type { KnowledgeUiKey, NS } from './locales.ts'
 import type { OcrSettingsState } from './ocr-settings.ts'
+import { useDisabledSaveButtonHint } from './save-button-hint.ts'
 
 const CHECK_STATUS_LABEL: Record<KnowledgeOcrCheckItem['status'], KnowledgeUiKey> = {
   ok: 'ocrCheckOk',
@@ -94,51 +96,40 @@ export function KnowledgeOcrSettings({
   const [diagnosing, setDiagnosing] = useState(false)
   const [report, setReport] = useState<KnowledgeOcrInspectionResult | null>(null)
   const [diagnoseError, setDiagnoseError] = useState<string | null>(null)
-  const [ocrStatus, setOcrStatus] = useState<KnowledgeLocalPdfOcrStatus | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const sectionRef = useRef<HTMLElement | null>(null)
+  const sectionRef = useRef<HTMLDetailsElement | null>(null)
   const activeInspect = useRef<AbortController | undefined>(undefined)
 
-  useEffect(() => {
-    const section = sectionRef.current
-    if (section === null) return
-    const saveText = t('ocrSave')
-    const savingText = t('ocrSaving')
-    const saveButton = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
-      button => button.textContent === saveText || button.textContent === savingText,
-    )
-    if (saveButton === undefined) return
-    const hint = !state.writable
-      ? t('ocrReadOnly')
-      : state.saving
-        ? savingText
-        : state.invalid
-          ? t('settingsSaveInvalidHint')
-          : !state.dirty
-            ? t('settingsSaveCleanHint')
-            : undefined
-    if (hint !== undefined && saveButton.disabled) saveButton.title = hint
-    else saveButton.removeAttribute('title')
-  }, [state.available, state.dirty, state.invalid, state.saving, state.writable, t])
+  useDisabledSaveButtonHint({
+    sectionRef,
+    saveText: t('ocrSave'),
+    savingText: t('ocrSaving'),
+    readOnlyHint: t('ocrReadOnly'),
+    invalidHint: t('settingsSaveInvalidHint'),
+    cleanHint: t('settingsSaveCleanHint'),
+    writable: state.writable,
+    saving: state.saving,
+    invalid: state.invalid,
+    dirty: state.dirty,
+    available: state.available,
+  })
 
   useEffect(() => () => {
     activeInspect.current?.abort()
     activeInspect.current = undefined
   }, [])
 
-  useEffect(() => {
-    if (fetchOcrStatus === undefined) return
-    const controller = new AbortController()
-    void (async () => {
-      try {
-        const next = await fetchOcrStatus(controller.signal)
-        if (!controller.signal.aborted) setOcrStatus(next)
-      } catch {
-        // Optional status probe failure falls back safely to form state.
-      }
-    })()
-    return () => { controller.abort() }
-  }, [fetchOcrStatus, state.configured])
+  const { data: ocrStatus } = useAbortableResource<KnowledgeLocalPdfOcrStatus | null>(
+    signal => (fetchOcrStatus === undefined ? Promise.resolve(null) : fetchOcrStatus(signal)),
+    [fetchOcrStatus, state.configured],
+    {
+      enabled: fetchOcrStatus !== undefined,
+      initialData: null,
+      onError: (error) => {
+        console.debug('[ui-avenlo-knowledge] OCR status probe failed:', error)
+      },
+    },
+  )
 
   const resetDiagnostics = (): void => {
     activeInspect.current?.abort()
@@ -292,20 +283,21 @@ export function KnowledgeOcrSettings({
   )
 
   return (
-    <section ref={sectionRef} className={css.card} aria-label={t('ocrSettingsTitle')}>
-      <div className={css.cardHeader}>
-        <h3>{t('ocrSettingsTitle')}</h3>
+    <details ref={sectionRef} className={css.optionDisclosure} aria-label={t('ocrSettingsTitle')}>
+      <summary>
+        <span className={css.optionTitle}>{t('ocrSettingsTitle')}</span>
         {state.available && (
-          <div role="status">
+          <span role="status">
             <Tag tone={badgeTone} className={css.statusTag}>
               <span className={css.statusInner}>
                 <StateDot state={dotState} size={8} />
                 <span>{t(badgeLabelKey)}</span>
               </span>
             </Tag>
-          </div>
+          </span>
         )}
-      </div>
+        {state.failed && <span className={css.error}>{t('ocrSaveFailed')}</span>}
+      </summary>
       <SettingsForm
         labels={{
           unavailable: t('ocrUnavailable'),
@@ -362,6 +354,6 @@ export function KnowledgeOcrSettings({
           )}
         </div>
       </SettingsForm>
-    </section>
+    </details>
   )
 }

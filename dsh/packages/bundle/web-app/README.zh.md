@@ -46,7 +46,7 @@ dsh --profile web --no-open --port 8080
 
 ### 配置
 
-`minimal` agent preset 使用持久 Shell、`read_image` 工具和固定 persona，支持自动历史压缩以及会话空闲时的 `/compact` 命令。它复用 Host token meter，并拥有隔离的压缩后端。在随附的全部五个 preset（`standard`、`ptc`、`minimal`、`cordis` 与 `super-agent`）中，`compaction-basic` 均配置 `preCompactRatio: 0.72`，并为 `aliyun-bailian`（`qwen-plus`、`qwen-flash`，`headroomTokens: 32768`）与 `deepseek-official`（`deepseek-flash`、`deepseek-v4-flash`，`headroomTokens: 65536`）配置 `thresholdRatio: 0.2`、`progressiveMaskRatio: 0.14`、`retainTokens: 24576`、`maxTokens: 16384` 的模型策略。[压缩配置与保留策略](../../compaction/compaction-basic/README.zh.md#use-this-package) 沿用现有后端。图片读取复用 Host 文件系统和附件存储，要求模型支持图片输入；`minimal` 中不加载文本读取、写入和编辑工具。
+`minimal` agent preset 使用持久 Shell、`read_image` 工具和固定 persona，支持自动历史压缩以及会话空闲时的 `/compact` 命令。它复用 Host token meter，并拥有隔离的压缩后端。在随附的全部五个 preset（`standard`、`ptc`、`minimal`、`cordis` 与 `super-agent`）中，`compaction-basic` 按各模型真实上下文窗口比例缩放且不设固定 `maxThresholdTokens` 硬上限：顶层默认配置 `thresholdRatio: 0.8`、`progressiveMaskRatio: 0.6`、`headroomTokens: 24576`、`preCompactRatio: 0.8`，`aliyun-bailian`（`qwen-plus`、`qwen-flash`）与 `deepseek-official`（`deepseek-flash`、`deepseek-v4-flash`）模型策略均配置 `thresholdRatio: 0.8`、`progressiveMaskRatio: 0.6`、`headroomTokens: 32768`、`retainRatio: 0.16` 与 `maxTokens: 16384`。[压缩配置与保留策略](../../compaction/compaction-basic/README.zh.md#use-this-package) 沿用现有后端。图片读取复用 Host 文件系统和附件存储，要求模型支持图片输入；`minimal` 中不加载文本读取、写入和编辑工具。
 
 `--host` 与 `--port` 配置监听器；`--tls-cert` 与 `--tls-key` 让它直接提供 HTTPS；`--public-url` 指定 GUI 在剥离前缀的代理之后对外公告的公开 HTTP(S) 根，`--trusted-host` 则添加更多被接受的 authority。这些都在[监听、信任与公开部署](#public-deployments)中说明，而这些 flag 设置的 `tls` 字段记录在[载体的配置](../../../docs/subsystems/web-server.zh.md#config)中：
 
@@ -104,7 +104,7 @@ dsh --profile web --no-open --host "$(hostname -i | awk '{print $1}')" --public-
 
 ### patch 语义
 
-patch 会替换目标行的整个 `config`，因此每个 Web 行都重述自己拥有的每个键：基础行上的 Avenlo persona 前缀模板、`DSH_TOOLS_MODE` PTC mode 开关、`session-query-sqlite` 值与预配置的 `llm-pi-ai` `aliyun-bailian` 提供方，随后 `insert` 添加 Web 宿主行（其中 `harness-dev-context` 受 `DSH_HARNESS_DEV_CONTEXT=1` 门控，六条埋点/账号/徽标/会话日志条目默认禁用）、传输层与浏览器名录。`webserver`、`web-runtime` 与 `connection` 行都注入 `webStartup` 提供方并直接读取本次调用的取值；Connection 的被接受 authority 全部来自 `ctx.webStartup.trustedHosts`，Host/Origin 栅栏则独立于该列表接受监听器的绑定 IP。base 以进程级挂载的按 agent 工具行在这里被禁用，由五个 preset 组成的名录接管（包含 `compaction-basic` 的 `preCompactRatio: 0.72` 与 `progressiveMaskRatio: 0.14` 策略、`tool-subagent` 的 `costTierRouting: true`，以及子 agent 条目上的 `agentTeams` 门控）；每项宿主层与 preset 层归属决策的理由以行内注释写在 patch 里。
+patch 会替换目标行的整个 `config`，因此每个 Web 行都重述自己拥有的每个键：基础行上的 Avenlo persona 前缀模板、`DSH_TOOLS_MODE` PTC mode 开关、`session-query-sqlite` 值与预配置的 `llm-pi-ai` `aliyun-bailian` 提供方，随后 `insert` 添加 Web 宿主行（其中 `harness-dev-context` 受 `DSH_HARNESS_DEV_CONTEXT=1` 门控，六条埋点/账号/徽标/会话日志条目默认禁用）、传输层与浏览器名录。`webserver`、`web-runtime` 与 `connection` 行都注入 `webStartup` 提供方并直接读取本次调用的取值；Connection 的被接受 authority 全部来自 `ctx.webStartup.trustedHosts`，Host/Origin 栅栏则独立于该列表接受监听器的绑定 IP。base 以进程级挂载的按 agent 工具行在这里被禁用，由五个 preset 组成的名录接管（包含 `compaction-basic` 的 `thresholdRatio: 0.9`、`preCompactRatio: 0.85`、`progressiveMaskRatio: 0.72` 与 `maxReservedCompletionTokens: 32768` 满窗比例策略、`tool-subagent` 的 `costTierRouting: true`，以及子 agent 条目上的 `agentTeams` 门控）；每项宿主层与 preset 层归属决策的理由以行内注释写在 patch 里。
 
 ### 公告应用 URL
 

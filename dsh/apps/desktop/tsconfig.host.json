@@ -9,6 +9,7 @@
   ],
   "references": [
     { "path": "../../packages/avenlo/pet" },
+    { "path": "../../packages/client/ui-primitives" },
     {
       "path": "../../packages/boot/app-boot"
     },

@@ -4,6 +4,7 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/embedding-probe
  */
 
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
 import type {
   EmbeddingProbeRequest,
   EmbeddingProbeResult,
@@ -171,8 +172,11 @@ function extractErrorDetailFromBody(rawBody: string): string {
       if (typeof parsed.error === 'string') return parsed.error
       if (typeof parsed.message === 'string') return parsed.message
     }
-  } catch {
+  } catch (error: unknown) {
     // Non-JSON error bodies fall through to safe plain-text extraction.
+    if (!(error instanceof SyntaxError)) {
+      reportKnowledgeUnexpectedFallback('embedding-probe-error-json', error, undefined, true)
+    }
   }
   if (/^\s*<(?:!doctype|html)\b/iu.test(trimmed)) return ''
   return trimmed.slice(0, 300)
@@ -284,8 +288,9 @@ export async function testEmbeddingConnection(
       if (typeof response.text === 'function') {
         try {
           detail = extractErrorDetailFromBody(await response.text())
-        } catch {
+        } catch (error: unknown) {
           // Body read failure still reports HTTP status cleanly.
+          reportKnowledgeUnexpectedFallback('embedding-probe-error-body', error, undefined, true)
         }
       } else {
         void response.body?.cancel().catch(() => undefined)

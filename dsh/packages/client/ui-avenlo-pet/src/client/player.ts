@@ -114,27 +114,48 @@ interface VideoRun {
   reject?: ((error: Error) => void) | undefined
 }
 
-function validateAppearance(input: PetPlayerAppearance): PetPlayerAppearance {
-  if (!input.id
-    || !input.version
-    || !Number.isSafeInteger(input.appearanceRevision)
-    || input.appearanceRevision < 1) throw new Error('invalid appearance identity')
+function isBoundaryRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Validate untrusted renderer/bridge appearance payloads at boundary without suppressing type checks. */
+export function validatePetPlayerAppearance(rawInput: unknown): PetPlayerAppearance {
+  if (!isBoundaryRecord(rawInput)
+    || typeof rawInput.id !== 'string' || rawInput.id.length === 0
+    || typeof rawInput.version !== 'string' || rawInput.version.length === 0
+    || typeof rawInput.appearanceRevision !== 'number'
+    || !Number.isSafeInteger(rawInput.appearanceRevision)
+    || rawInput.appearanceRevision < 1
+    || !Array.isArray(rawInput.actions)) {
+    throw new Error('invalid appearance identity')
+  }
   const names = new Set<string>()
   let idleCount = 0
-  const actions = input.actions.map((action) => {
-    if (!action.name || names.has(action.name)) throw new Error('invalid or duplicate appearance action')
-    names.add(action.name)
-    if (action.role === 'idle') idleCount++
-    // oxlint-disable-next-line typescript/no-unnecessary-condition -- Blob declarations can arrive from the renderer boundary.
-    else if (action.role !== 'action' && action.role !== 'speaking') throw new Error('invalid appearance role')
-    if (!(action.blob instanceof Blob)
-      || action.blob.size === 0
-      || !['video/webm',
-        'video/quicktime'].includes(action.blob.type)) throw new Error('unsupported appearance media')
-    return { ...action }
+  const actions: PetPlayerAppearance['actions'] = rawInput.actions.map((rawAction: unknown) => {
+    if (!isBoundaryRecord(rawAction) || typeof rawAction.name !== 'string' || rawAction.name.length === 0 || names.has(rawAction.name)) {
+      throw new Error('invalid or duplicate appearance action')
+    }
+    names.add(rawAction.name)
+    const role = rawAction.role
+    if (role !== 'idle' && role !== 'action' && role !== 'speaking') {
+      throw new Error('invalid appearance role')
+    }
+    if (role === 'idle') idleCount += 1
+    const blob: unknown = rawAction.blob
+    if (!(blob instanceof Blob)
+      || blob.size === 0
+      || !['video/webm', 'video/quicktime'].includes(blob.type)) {
+      throw new Error('unsupported appearance media')
+    }
+    return { name: rawAction.name, role, blob }
   })
   if (idleCount !== 1) throw new Error('appearance requires exactly one idle')
-  return { ...input, actions }
+  return {
+    id: rawInput.id,
+    version: rawInput.version,
+    appearanceRevision: rawInput.appearanceRevision,
+    actions,
+  }
 }
 
 /**
@@ -335,7 +356,7 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
   return {
     async setAppearance(input) {
       if (disposed) throw new Error('disposed')
-      const selected = validateAppearance(input)
+      const selected = validatePetPlayerAppearance(input)
       const idle = selected.actions.find(action => action.role === 'idle')
       if (!idle) throw new Error('appearance idle missing')
       if (pending) {

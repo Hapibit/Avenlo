@@ -3,12 +3,25 @@
  * extraction controller extracted from `pet-document.ts`.
  */
 import type { PetDroppedInlineImage } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import {
+  el,
+  pickDefined,
+  prefersReducedMotion,
+  reportPetClientFallback,
+  runPetClientBestEffort,
+} from './pet-document-types.ts'
 
 const DROP_VIDEO_EXT_RE = /\.(?:mp4|webm|mov|mkv)$/iu
 const DROP_MEDIA_GIFT_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif|mp4|webm|mov|mkv)$/iu
 const MAX_INLINE_IMAGE_BUDGET_BYTES = 580 * 1024
 const MAX_INLINE_IMAGES = 6
 const VIDEO_EXTRACT_TIMEOUT_MS = 3000
+const IMAGE_MIME_MAP: Readonly<Record<string, PetDroppedInlineImage['mime']>> = {
+  'image/png': 'image/png',
+  'image/webp': 'image/webp',
+  'image/jpeg': 'image/jpeg',
+  'image/jpg': 'image/jpeg',
+}
 
 export function isVideoDropFile(file: File): boolean {
   return file.type.toLowerCase().startsWith('video/') || DROP_VIDEO_EXT_RE.test(file.name)
@@ -22,23 +35,16 @@ export function isGiftMediaFile(file: File): boolean {
 export function stripControlChars(raw: string, preserveNewlinesAndTabs: boolean): string {
   let out = ''
   for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw.charAt(i)
     const code = raw.charCodeAt(i)
     const isWhitespaceControl = code === 9 || code === 10 || code === 13
     const isControl = (code >= 0 && code <= 31) || code === 127
-    if (isControl && !(preserveNewlinesAndTabs && isWhitespaceControl)) {
-      out += ' '
-    } else {
-      out += ch
-    }
+    out += isControl && !(preserveNewlinesAndTabs && isWhitespaceControl) ? ' ' : raw.charAt(i)
   }
   return out
 }
 
-function sanitizeInlineName(raw: string, fallback: string): string {
-  const cleaned = stripControlChars(raw, false).trim().slice(0, 200)
-  return cleaned.length > 0 ? cleaned : fallback
-}
+const sanitizeInlineName = (raw: string, fallback: string): string =>
+  stripControlChars(raw, false).trim().slice(0, 200) || fallback
 
 function base64DecodedByteLength(base64: string): number {
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
@@ -58,7 +64,7 @@ function encodeCanvasJpegWithinBudget(
       if (base64.length === 0) continue
       const bytes = base64DecodedByteLength(base64)
       if (bytes > 0 && bytes <= maxBytes) return { base64, bytes }
-    } catch (_encodeErr) {
+    } catch {
       // Canvas 在无后端测试环境不可导出时优雅跳过。
       return undefined
     }
@@ -66,10 +72,42 @@ function encodeCanvasJpegWithinBudget(
   return undefined
 }
 
+function awaitVideoStep(
+  video: HTMLVideoElement,
+  eventName: 'loadedmetadata' | 'seeked',
+  signal: AbortSignal,
+  rejectOnError: boolean,
+  trigger?: () => void,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      video.removeEventListener(eventName, onOk)
+      video.removeEventListener('error', onErr)
+      signal.removeEventListener('abort', onAbort)
+    }
+    const onOk = (): void => { cleanup(); resolve() }
+    const onErr = (): void => {
+      cleanup()
+      if (rejectOnError) reject(new Error('video metadata failed'))
+      else resolve()
+    }
+    const onAbort = (): void => { cleanup(); resolve() }
+    if (signal.aborted) { resolve(); return }
+    video.addEventListener(eventName, onOk, { once: true })
+    video.addEventListener('error', onErr, { once: true })
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      trigger?.()
+    } catch {
+      cleanup()
+      resolve()
+    }
+  })
+}
+
 async function extractVideoKeyframesLocally(
   file: File,
   doc: Document,
-  _view: Window,
   remainingBudgetBytes: number,
 ): Promise<{ frames: PetDroppedInlineImage[]; usedBytes: number }> {
   if (
@@ -82,7 +120,7 @@ async function extractVideoKeyframesLocally(
   let objectUrl = ''
   try {
     objectUrl = globalThis.URL.createObjectURL(file)
-  } catch (_urlErr) {
+  } catch {
     // 非法 Blob 对象无法创建本地 URL 时直接返回空帧。
     return { frames: [], usedBytes: 0 }
   }
@@ -100,18 +138,16 @@ async function extractVideoKeyframesLocally(
     let ctx2d: CanvasRenderingContext2D | null = null
     try {
       ctx2d = canvas.getContext('2d')
-    } catch (_ctxErr) {
+    } catch {
       // 测试替身无 2D 上下文时跳过抽帧。
       ctx2d = null
     }
-    if (ctx2d === null) {
-      return { frames: [], usedBytes: 0 }
-    }
+    if (ctx2d === null) return { frames: [], usedBytes: 0 }
 
     const frames: PetDroppedInlineImage[] = []
     let usedBytes = 0
     const extractAbort = new AbortController()
-    const isExtractAborted = (sig: AbortSignal): boolean => sig.aborted
+    const isAborted = (): boolean => extractAbort.signal.aborted
     const timeoutPromise = new Promise<void>((resolve) => {
       timeoutId = setTimeout(() => {
         extractAbort.abort()
@@ -121,22 +157,10 @@ async function extractVideoKeyframesLocally(
 
     const activeVideo = video
     const extraction = (async (): Promise<void> => {
-      await new Promise<void>((resolve, reject) => {
-        const onLoaded = (): void => { cleanup(); resolve() }
-        const onError = (): void => { cleanup(); reject(new Error('video metadata failed')) }
-        const onAbort = (): void => { cleanup(); resolve() }
-        const cleanup = (): void => {
-          activeVideo.removeEventListener('loadedmetadata', onLoaded)
-          activeVideo.removeEventListener('error', onError)
-          extractAbort.signal.removeEventListener('abort', onAbort)
-        }
-        if (isExtractAborted(extractAbort.signal)) { resolve(); return }
-        activeVideo.addEventListener('loadedmetadata', onLoaded, { once: true })
-        activeVideo.addEventListener('error', onError, { once: true })
-        extractAbort.signal.addEventListener('abort', onAbort, { once: true })
+      await awaitVideoStep(activeVideo, 'loadedmetadata', extractAbort.signal, true, () => {
         activeVideo.src = objectUrl
       })
-      if (isExtractAborted(extractAbort.signal)) return
+      if (isAborted()) return
       const rawW = activeVideo.videoWidth || 640
       const rawH = activeVideo.videoHeight || 360
       const scale = Math.min(1, 1280 / Math.max(1, rawW), 720 / Math.max(1, rawH))
@@ -152,31 +176,17 @@ async function extractVideoKeyframesLocally(
       const baseLabel = sanitizeInlineName(file.name.replace(/\.[^.]+$/u, ''), 'video')
 
       for (let idx = 0; idx < samplePoints.length; idx++) {
-        if (isExtractAborted(extractAbort.signal)) break
+        if (isAborted()) break
         const budgetLeft = remainingBudgetBytes - usedBytes
         if (budgetLeft < 18 * 1024) break
         const targetTime = samplePoints[idx] ?? 0
-        await new Promise<void>((resolve) => {
-          const done = (): void => {
-            activeVideo.removeEventListener('seeked', done)
-            activeVideo.removeEventListener('error', done)
-            extractAbort.signal.removeEventListener('abort', done)
-            resolve()
-          }
-          if (isExtractAborted(extractAbort.signal)) { resolve(); return }
-          activeVideo.addEventListener('seeked', done, { once: true })
-          activeVideo.addEventListener('error', done, { once: true })
-          extractAbort.signal.addEventListener('abort', done, { once: true })
-          try {
-            activeVideo.currentTime = targetTime
-          } catch (_seekErr) {
-            done()
-          }
+        await awaitVideoStep(activeVideo, 'seeked', extractAbort.signal, false, () => {
+          activeVideo.currentTime = targetTime
         })
-        if (isExtractAborted(extractAbort.signal)) break
+        if (isAborted()) break
         try {
           ctx2d.drawImage(activeVideo, 0, 0, targetW, targetH)
-        } catch (_drawErr) {
+        } catch {
           break
         }
         const perFrameCap = Math.min(budgetLeft, Math.floor(remainingBudgetBytes / Math.max(1, samplePoints.length - idx)))
@@ -190,20 +200,25 @@ async function extractVideoKeyframesLocally(
           })
         }
       }
-    })().catch(() => {})
+    })().catch((error: unknown) => {
+      reportPetClientFallback('video-frame-extract', error)
+    })
 
     await Promise.race([extraction, timeoutPromise])
     return { frames, usedBytes }
   } finally {
     if (timeoutId !== undefined) clearTimeout(timeoutId)
     if (video !== undefined) {
-      try {
-        video.pause()
-        video.removeAttribute('src')
-        video.load()
-      } catch (_cleanErr) { /* Ignore media element teardown error in headless DOM. */ }
+      const targetVideo = video
+      runPetClientBestEffort('video-element-teardown', () => {
+        targetVideo.pause()
+        targetVideo.removeAttribute('src')
+        targetVideo.load()
+      })
     }
-    try { globalThis.URL.revokeObjectURL(objectUrl) } catch (_revErr) { /* Ignore revoke error. */ }
+    runPetClientBestEffort('object-url-revoke', () => {
+      globalThis.URL.revokeObjectURL(objectUrl)
+    })
   }
 }
 
@@ -211,14 +226,7 @@ async function readDroppedFileAsBase64Image(
   file: File,
   remainingBudgetBytes: number,
 ): Promise<{ image: PetDroppedInlineImage; bytes: number } | undefined> {
-  const rawMime = file.type.toLowerCase()
-  const mime: PetDroppedInlineImage['mime'] | undefined = rawMime === 'image/png'
-    ? 'image/png'
-    : rawMime === 'image/webp'
-      ? 'image/webp'
-      : rawMime === 'image/jpeg' || rawMime === 'image/jpg'
-        ? 'image/jpeg'
-        : undefined
+  const mime = IMAGE_MIME_MAP[file.type.toLowerCase()]
   if (mime === undefined || file.size <= 0 || file.size > remainingBudgetBytes) return undefined
   try {
     const buffer = await file.arrayBuffer()
@@ -226,16 +234,11 @@ async function readDroppedFileAsBase64Image(
     const bytes = new Uint8Array(buffer)
     let binary = ''
     for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i] ?? 0)
-    const base64 = btoa(binary)
     return {
-      image: {
-        name: sanitizeInlineName(file.name, 'dropped-image.jpg'),
-        mime,
-        dataBase64: base64,
-      },
+      image: { name: sanitizeInlineName(file.name, 'dropped-image.jpg'), mime, dataBase64: btoa(binary) },
       bytes: buffer.byteLength,
     }
-  } catch (_readErr) {
+  } catch {
     // 读取内存图片失败时跳过。
     return undefined
   }
@@ -254,7 +257,7 @@ export interface PetExtractedFilesPayload {
 export async function extractPetFilesPayload(
   files: readonly File[],
   document: Document,
-  view: Window & typeof globalThis,
+  _view: Window & typeof globalThis,
   getPathForFile?: (file: File) => string,
   mode: PetDropMode = 'ask',
 ): Promise<PetExtractedFilesPayload> {
@@ -268,21 +271,19 @@ export async function extractPetFilesPayload(
   for (const file of files.slice(0, 8)) {
     let resolvedPath = ''
     if (getPathForFile !== undefined) {
-      try { resolvedPath = getPathForFile(file).trim() } catch (_pathErr) { resolvedPath = '' }
+      try { resolvedPath = getPathForFile(file).trim() } catch { resolvedPath = '' }
     }
     if (mode === 'organize') {
       if (resolvedPath.length > 0 && !seenPaths.has(resolvedPath) && paths.length < 8) {
         seenPaths.add(resolvedPath)
         paths.push(resolvedPath)
-        continue
       }
       if (resolvedPath.length > 0) continue
     }
     const isVideo = isVideoDropFile(file)
     let extractedVideoFrames = 0
     if (mode !== 'organize' && isVideo && inlineImages.length < MAX_INLINE_IMAGES && usedInlineBytes < MAX_INLINE_IMAGE_BUDGET_BYTES) {
-      const budgetLeft = MAX_INLINE_IMAGE_BUDGET_BYTES - usedInlineBytes
-      const extracted = await extractVideoKeyframesLocally(file, document, view, budgetLeft)
+      const extracted = await extractVideoKeyframesLocally(file, document, MAX_INLINE_IMAGE_BUDGET_BYTES - usedInlineBytes)
       for (const frame of extracted.frames) {
         if (inlineImages.length >= MAX_INLINE_IMAGES) break
         inlineImages.push(frame)
@@ -312,16 +313,17 @@ export async function extractPetFilesPayload(
               inlineTextChars += sepLen + chunk.length
             }
           }
-        } catch (_txtErr) { /* Ignore unreadable binary blob without path. */ }
+        } catch (txtErr: unknown) {
+          reportPetClientFallback('dropped-blob-text', txtErr)
+        }
       }
     }
   }
 
-  const inlineText = inlineTextParts.length > 0 ? inlineTextParts.join('\n\n') : undefined
   return {
     paths,
     inlineImages,
-    ...(inlineText !== undefined ? { inlineText } : {}),
+    ...pickDefined({ inlineText: inlineTextParts.length > 0 ? inlineTextParts.join('\n\n') : undefined }),
   }
 }
 
@@ -388,27 +390,25 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
   }
 
   const triggerPaperFlyIn = (event: DragEvent): void => {
-    if (isDisposed()) return
-    if (typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    if (isDisposed() || prefersReducedMotion(view)) return
     clearPaperFly()
-    const bodyEl = container.querySelector<HTMLElement>('[data-pet-body]')
-    const containerRect = container.getBoundingClientRect()
-    const bodyRect = bodyEl?.getBoundingClientRect()
-    const targetX = bodyRect !== undefined && bodyRect.width > 0
-      ? bodyRect.left + bodyRect.width / 2
-      : containerRect.left + containerRect.width / 2
-    const targetY = bodyRect !== undefined && bodyRect.height > 0
-      ? bodyRect.top + bodyRect.height / 2
-      : containerRect.top + containerRect.height / 2
-    const startX = event.clientX !== 0 || event.clientY !== 0 ? event.clientX : targetX
-    const startY = event.clientX !== 0 || event.clientY !== 0 ? event.clientY : Math.max(8, targetY - 64)
-    const paper = document.createElement('div')
-    paper.className = 'pet-drop-paper-fly'
-    paper.dataset.petPaperFly = ''
-    paper.setAttribute('aria-hidden', 'true')
+    const bodyRect = container.querySelector<HTMLElement>('[data-pet-body]')?.getBoundingClientRect()
+    const refRect = bodyRect !== undefined && bodyRect.width > 0 && bodyRect.height > 0
+      ? bodyRect
+      : container.getBoundingClientRect()
+    const targetX = refRect.left + refRect.width / 2
+    const targetY = refRect.top + refRect.height / 2
+    const hasCoords = event.clientX !== 0 || event.clientY !== 0
+    const startX = hasCoords ? event.clientX : targetX
+    const startY = hasCoords ? event.clientY : Math.max(8, targetY - 64)
+    const paper = el(document, 'div', {
+      className: 'pet-drop-paper-fly',
+      text: '📄',
+      attrs: { 'aria-hidden': 'true' },
+      dataset: { petPaperFly: '' },
+    })
     paper.style.left = `${String(Math.round(startX))}px`
     paper.style.top = `${String(Math.round(startY))}px`
-    paper.textContent = '📄'
     container.append(paper)
     activePaperEl = paper
     const dx = Math.round(targetX - startX)
@@ -426,10 +426,12 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
         if (finished instanceof Promise) {
           void finished.then(() => {
             if (activePaperEl === paper) clearPaperFly()
-          }).catch(() => {})
+          }).catch((error: unknown) => {
+            reportPetClientFallback('paper-fly-waapi-finish', error)
+          })
         }
-      } catch {
-        // Fallback cleanup timer handles removal if WAAPI throws in synthetic DOM.
+      } catch (error: unknown) {
+        reportPetClientFallback('paper-fly-waapi-start', error)
       }
     }
     paperFlyTimer = setTimeout(() => {
@@ -456,11 +458,8 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
     syncSelectedPills()
   }
 
-  const hasDraggedFiles = (dt: DataTransfer | null | undefined): boolean => {
-    if (!dt) return false
-    const types = Array.from(dt.types)
-    return types.includes('Files') || dt.files.length > 0
-  }
+  const hasDraggedFiles = (dt: DataTransfer | null | undefined): boolean =>
+    Boolean(dt && (Array.from(dt.types).includes('Files') || dt.files.length > 0))
 
   const refreshDropWatchdog = (): void => {
     if (dropWatchdogTimer !== undefined) clearTimeout(dropWatchdogTimer)
@@ -475,27 +474,19 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
 
   const updateDropModeFromTarget = (event: DragEvent): void => {
     const targetEl = event.target instanceof view.Element ? event.target : null
-    const pill = targetEl?.closest<HTMLElement>('[data-pet-drop-mode]')
-    const pillMode = pill?.dataset.petDropMode
+    const pillMode = targetEl?.closest<HTMLElement>('[data-pet-drop-mode]')?.dataset.petDropMode
     let nextMode: PetDropMode = dropMode
     if (pillMode === 'organize' || pillMode === 'kb' || pillMode === 'ask') {
       nextMode = pillMode
     } else {
       const hitRect = (rect: DOMRect | undefined): boolean => (
-        rect !== undefined
-        && rect.width > 0
-        && event.clientX >= rect.left
-        && event.clientX <= rect.right
-        && event.clientY >= rect.top
-        && event.clientY <= rect.bottom
+        rect !== undefined && rect.width > 0
+        && event.clientX >= rect.left && event.clientX <= rect.right
+        && event.clientY >= rect.top && event.clientY <= rect.bottom
       )
-      if (hitRect(dropOrganizePill?.getBoundingClientRect())) {
-        nextMode = 'organize'
-      } else if (hitRect(dropKbPill.getBoundingClientRect())) {
-        nextMode = 'kb'
-      } else {
-        nextMode = 'ask'
-      }
+      nextMode = hitRect(dropOrganizePill?.getBoundingClientRect())
+        ? 'organize'
+        : hitRect(dropKbPill.getBoundingClientRect()) ? 'kb' : 'ask'
     }
     if (nextMode !== dropMode) {
       dropMode = nextMode
@@ -504,20 +495,24 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
   }
 
   const bind = (on: (target: EventTarget, name: string, listener: EventListener, capture?: boolean) => void): void => {
-    on(container, 'dragenter', (rawEvent) => {
-      const event = rawEvent as DragEvent
-      if (!valid() || !hasDraggedFiles(event.dataTransfer)) return
+    const beginDrag = (event: DragEvent): boolean => {
+      if (!valid() || !hasDraggedFiles(event.dataTransfer)) return false
       event.preventDefault()
       externalFileDragging = true
       dropOverlay.hidden = false
       refreshDropWatchdog()
       updateDropModeFromTarget(event)
+      return true
+    }
+
+    on(container, 'dragenter', (rawEvent) => {
+      const event = rawEvent as DragEvent
+      if (!beginDrag(event)) return
       if (!dropPreviewPlayed) {
         dropPreviewPlayed = true
         const items = Array.from(event.dataTransfer?.items ?? [])
         const isMedia = items.some(item => item.kind === 'file' && (item.type.startsWith('image/') || item.type.startsWith('video/')))
-        const petName = getPetName?.().trim() || '大肥鱼'
-        dropBadge.textContent = isMedia ? '哇！松手拆开图片/视频礼物' : `松手喂给${petName}阅读`
+        dropBadge.textContent = isMedia ? '哇！松手拆开图片/视频礼物' : `松手喂给${getPetName?.().trim() || '大肥鱼'}阅读`
         onDragEnterPreview(isMedia)
       }
       syncInput()
@@ -525,23 +520,15 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
 
     on(container, 'dragover', (rawEvent) => {
       const event = rawEvent as DragEvent
-      if (!valid() || !hasDraggedFiles(event.dataTransfer)) return
-      event.preventDefault()
+      if (!beginDrag(event)) return
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
-      if (!externalFileDragging) {
-        externalFileDragging = true
-        dropOverlay.hidden = false
-      }
-      refreshDropWatchdog()
-      updateDropModeFromTarget(event)
       syncInput()
     })
 
     on(container, 'dragleave', (rawEvent) => {
       const event = rawEvent as DragEvent
       if (!valid() || !externalFileDragging) return
-      const related = event.relatedTarget
-      if (related instanceof view.Node && container.contains(related)) return
+      if (event.relatedTarget instanceof view.Node && container.contains(event.relatedTarget)) return
       clearDropOverlay()
       syncInput()
       onDragAbandoned()
@@ -571,8 +558,10 @@ export function createPetDropFilesController(host: PetDropFilesHost): PetDropFil
         onDropPayload({
           generation: dropGeneration,
           paths: extracted.paths,
-          ...(extracted.inlineImages.length > 0 ? { inlineImages: extracted.inlineImages } : {}),
-          ...(extracted.inlineText !== undefined ? { inlineText: extracted.inlineText } : {}),
+          ...pickDefined({
+            inlineImages: extracted.inlineImages.length > 0 ? extracted.inlineImages : undefined,
+            inlineText: extracted.inlineText,
+          }),
           mode: selectedMode,
         })
       })()

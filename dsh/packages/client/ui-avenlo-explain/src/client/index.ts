@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { callOptionalMethod, getOptionalMethod, isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   applyPromptToSessionDraft,
   buildExplainFixPrompt,
@@ -49,30 +50,28 @@ import type {
   ExplainExportOutcome,
 } from './export-standalone.ts'
 import {
-  ExplainStateSnapshotStore,
-  explainStateSnapshotStore,
-  MAX_EXPLAIN_STATE_SNAPSHOTS,
-} from './explain-card-runtime.ts'
-import type { ExplainFrameBridgeHandle } from './explain-card-runtime.ts'
-import { ExplainToolRow } from './ExplainToolRow.tsx'
-import type { ExplainToolRowProps } from './ExplainToolRow.tsx'
-import {
   EXPLAIN_DISTILL_GRAPH_CLEAR_EVENT,
   EXPLAIN_DISTILL_GRAPH_EVENT,
   EXPLAIN_TEACHING_STYLE_CHANGED_EVENT,
   EXPLAIN_VIEWPORT_ROOT_MARGIN,
   explainFrameMessageRouter,
-  ExplainWidgetCard,
+  ExplainStateSnapshotStore,
+  explainStateSnapshotStore,
   HostThemeStore,
-} from './ExplainWidgetCard.tsx'
+  MAX_EXPLAIN_STATE_SNAPSHOTS,
+} from './explain-card-runtime.ts'
 import type {
   ExplainCardInjected,
   ExplainChatNodeCardProps,
+  ExplainFrameBridgeHandle,
   ExplainReactionEvent,
   ExplainTeachingStyle,
   ExplainToolViewCardProps,
   ExplainWidgetCardProps,
-} from './ExplainWidgetCard.tsx'
+} from './explain-card-runtime.ts'
+import { ExplainToolRow } from './ExplainToolRow.tsx'
+import type { ExplainToolRowProps } from './ExplainToolRow.tsx'
+import { ExplainWidgetCard } from './ExplainWidgetCard.tsx'
 import {
   ExplainFrameLruPool,
   explainFramePool,
@@ -280,29 +279,12 @@ export function dispatchExplainReaction(ctx: Context, event: ExplainReactionEven
   }
 }
 
-function optionalCompanionRemote(ctx: Context): Record<string, unknown> | undefined {
+function optionalCompanionRemote(ctx: Context): unknown {
   try {
-    const getter: unknown = Reflect.get(ctx, 'get')
-    const candidate: unknown = typeof getter === 'function'
-      ? Reflect.apply(getter, ctx, ['remote.avenloCompanion'])
-      : undefined
-    return candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)
-      ? candidate as Record<string, unknown>
-      : undefined
+    return getOptionalMethod(ctx, 'get')?.call(ctx, 'remote.avenloCompanion')
   } catch {
     return undefined
   }
-}
-
-function unwrapCompanionReply(raw: unknown): unknown {
-  if (raw !== null && typeof raw === 'object' && 'ok' in raw && typeof Reflect.get(raw, 'ok') === 'boolean') {
-    if (Reflect.get(raw, 'ok') === false) {
-      const err: unknown = Reflect.get(raw, 'error')
-      throw err instanceof Error ? err : new Error(typeof err === 'string' && err.length > 0 ? err : 'Remote request failed')
-    }
-    return Reflect.get(raw, 'value')
-  }
-  return raw
 }
 
 function parseTeachingStyleValue(value: unknown): ExplainTeachingStyle | undefined {
@@ -319,15 +301,8 @@ async function readCompanionTeachingStyle(
   sessionId: SessionId,
   signal?: AbortSignal,
 ): Promise<ExplainTeachingStyle | undefined> {
-  const remote = optionalCompanionRemote(ctx)
-  if (remote === undefined) return undefined
-  const readHero = Reflect.get(remote, 'getLifeHeroSnapshot')
-  if (typeof readHero !== 'function') return undefined
-  const raw = unwrapCompanionReply(
-    await Promise.resolve((readHero as (id: SessionId, sig?: AbortSignal) => unknown).call(remote, sessionId, signal)),
-  )
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  return parseTeachingStyleValue(Reflect.get(raw, 'teachingStyle'))
+  const raw = await callOptionalMethod(optionalCompanionRemote(ctx), 'getLifeHeroSnapshot', sessionId, signal)
+  return isPlainRecord(raw) ? parseTeachingStyleValue(raw.teachingStyle) : undefined
 }
 
 async function writeCompanionTeachingStyle(
@@ -335,13 +310,7 @@ async function writeCompanionTeachingStyle(
   style: ExplainTeachingStyle,
   signal?: AbortSignal,
 ): Promise<void> {
-  const remote = optionalCompanionRemote(ctx)
-  if (remote === undefined) return
-  const setFn = Reflect.get(remote, 'setTeachingStyle')
-  if (typeof setFn !== 'function') return
-  unwrapCompanionReply(
-    await Promise.resolve((setFn as (next: ExplainTeachingStyle, sig?: AbortSignal) => unknown).call(remote, style, signal)),
-  )
+  await callOptionalMethod(optionalCompanionRemote(ctx), 'setTeachingStyle', style, signal)
 }
 
 /**

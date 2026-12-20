@@ -2,6 +2,54 @@
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import type { CausalRippleAlert } from './causal-belief-ripple.ts'
+import type { MemorySceneSummary } from './emergent-scenes.ts'
+export type { CausalRippleAlert, MemorySceneSummary }
+
+/** 记忆生命周期双层层级：短期工作池 vs 长期语义资产。 */
+export const MEMORY_TIERS = ['short_term', 'long_term'] as const
+/** 记忆生命周期双层层级标识。 */
+export type MemoryTier = typeof MEMORY_TIERS[number]
+/** 记忆可复用资产分类。 */
+export const MEMORY_REUSABLE_KINDS = ['preference', 'constraint', 'procedure', 'identity', 'ephemeral'] as const
+/** 记忆可复用资产类别标识。 */
+export type MemoryReusableKind = typeof MEMORY_REUSABLE_KINDS[number]
+/** 多因子价值评估输出的写入门控决策。 */
+export type MemoryValueDecision = 'commit_long_term' | 'stage_short_term' | 'reinforce_existing' | 'discard_noise'
+/** 四大安全双时态演化原语。 */
+export type MemoryEvolutionPrimitive = 'correct' | 'evolve' | 'refine_rescope' | 'forget'
+/** 四级结构化冲突仲裁决策。 */
+export type ConflictResolutionDecision =
+  | 'auto_supersede_evolve'
+  | 'authority_override'
+  | 'scoped_coexist'
+  | 'flag_ambiguous_conflict'
+/** 前端冲突仲裁人工操作动作。 */
+export type ConflictArbitrationAction = 'keep_newer' | 'keep_older' | 'coexist_evolved'
+/** 价值评估 4 维因子分值（0–100）。 */
+export interface MemoryValueFactors {
+  readonly surprise: number
+  readonly reusability: number
+  readonly impact: number
+  readonly trust: number
+}
+/** 多因子记忆价值评估输出。 */
+export interface MemoryValueAssessment {
+  readonly score: number
+  readonly tier: MemoryTier
+  readonly reusableKind: MemoryReusableKind
+  readonly decision: MemoryValueDecision
+  readonly matchedRecordId?: MemoryId
+  readonly factors: MemoryValueFactors
+  readonly reason: string
+}
+/** 冲突仲裁回执结构。 */
+export interface ResolveConflictResult {
+  readonly action: ConflictArbitrationAction
+  readonly keptIds: readonly MemoryId[]
+  readonly retiredIds: readonly MemoryId[]
+  readonly evolutionKind?: 'evolve' | 'supersede' | 'coexist'
+}
 
 /** 草稿与批准后条目的稳定身份；批准不更换身份。 */
 export type MemoryId = Branded<'AvenloMemoryId'>
@@ -166,6 +214,26 @@ export interface MemoryProposal {
   proceduralSkill?: ProceduralSkillSpec
   /** 可选 Hindsight 风格 0-LLM 演化信念置信度与反例条件状态。 */
   beliefState?: MemoryBeliefState
+  /** 可选 A-MEM / EverMemOS 自然涌现主题场景（MemScenes）标签。 */
+  scene?: string
+  /** 可选现实事件开始时间（ISO UTC，双时态事件轴起点）。 */
+  occurredFrom?: string
+  /** 可选现实事件结束时间（ISO UTC，双时态事件轴终点）。 */
+  occurredTo?: string
+  /** 可选生命周期层级（短期工作池 vs 长期资产）。 */
+  tier?: MemoryTier
+  /** 可选可复用资产分类（偏好/红线/步骤/身份/临时）。 */
+  reusableKind?: MemoryReusableKind
+  /** 可选跨轮次复用命中次数。 */
+  reuseCount?: number
+  /** 可选多因子价值评分（0–100）。 */
+  valueScore?: number
+  /** 可选情景巩固或短期晋升保留的原记忆 ID 溯源列表。 */
+  sourceIds?: readonly MemoryId[]
+  /** 可选真歧义冲突组标识。 */
+  conflictGroupId?: string
+  /** 可选显式演化意图：`change` 为状态变迁，`correct` 为纠错失效。 */
+  evolutionIntent?: 'change' | 'correct'
 }
 /** 尚未批准的候选项。 */
 export interface MemoryDraft extends MemoryProposal {
@@ -197,6 +265,8 @@ export interface MemoryRecord extends MemoryDraft {
   validTo?: string
   /** 产生本记录版本的不可变事务身份（支持版本级因果闭包回滚）。 */
   txId?: string
+  /** 系统认知被新事实取代或撤销时间（ISO UTC，双时态事务轴终点）。 */
+  supersededAt?: string
 }
 /** 同次事实提交的演化审计；before 用于新建更正链，不原地复活旧行。 */
 export interface MemoryEvolution {
@@ -474,6 +544,12 @@ export interface MemoryOverview {
   evolutions: MemoryEvolutionView[]
   recent: RecentNote[]
   cautious: boolean
+  /** A-MEM / EverMemOS 自然涌现主题场景摘要。 */
+  emergentScenes?: readonly MemorySceneSummary[]
+  /** 因果信念波纹引擎识别出的近期取代下游告警。 */
+  rippleAlerts?: readonly CausalRippleAlert[]
+  /** 最近一次预召回元认知门控状态快照（供 UI 与审计透视）。 */
+  epistemicStatus?: 'GROUNDED_HIGH' | 'CONFLICTING_EVIDENCE' | 'FORGOTTEN_TOMBSTONE' | 'LOW_EVIDENCE_ABSTAIN'
 }
 
 /** 只读账本完整性报告；issues 为空才视为通过，损坏文件也以报告返回。 */
@@ -506,6 +582,10 @@ export interface MemoryOwnerQuery {
   filePath?: string
   /** 历史页状态过滤；只作用于 history，不影响现役列表。 */
   historyStatus?: MemoryRecord['status'] | 'all'
+  /** 按自然涌现主题场景 id 或展示名称过滤。 */
+  scene?: string
+  /** 按生命周期层级过滤（short_term / long_term）。 */
+  tier?: MemoryTier | 'all'
 }
 /** 原件pinned/importance字段的独立元数据；不复制事实正文或改变其范围。 */
 export interface MemoryPreference { factId: MemoryId; pinned: boolean; importance: number; updatedAt: string }
@@ -698,6 +778,8 @@ export interface MemoryHealthReport {
   readonly codeDrifted?: readonly MemoryCodeDriftedItem[]
   /** 第三层结构化主题目录汇总。 */
   readonly topicBuckets: readonly MemoryTopicBucketSummary[]
+  /** 可选：因果信念波纹引擎识别出的下游矛盾/待复核摘要。 */
+  readonly rippleAlerts?: readonly CausalRippleAlert[]
 }
 
 /** Auto-Dream 2.0 睡眠期或手动安全维护执行结果（仅暂存可审阅草稿，绝不静默删除或覆写记忆）。 */
@@ -710,6 +792,8 @@ export interface MemoryDreamHygieneResult {
   readonly skippedExisting: number
   /** 可选：睡眠期巡检发现的低可靠性程序性经验/习惯 ID（多次被纠正或拒绝，仅只读提示，不静默删除）。 */
   readonly flakyProceduralIds?: readonly MemoryId[]
+  /** 可选：纳入 Auto-Dream 清理队列并标为待复核的非置顶非 `T0_OWNER` 零命中过期短期记忆 ID。 */
+  readonly expiredShortTermIds?: readonly MemoryId[]
 }
 
 /** 单次记忆巩固提交与转草稿的回执结果。 */
@@ -810,3 +894,4 @@ export interface MemoryConsolidateService {
 }
 
 export { defaultScopeKind, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation } from './confirmation-policy.ts'
+export type { CreateProspectiveTriggerInput, ProspectiveCadence, ProspectiveMatchContext, ProspectiveStatus, ProspectiveTrigger, ProspectiveTriggerType } from './prospective-memory.ts'

@@ -66,6 +66,8 @@ interface InternalPoolEntry extends ExplainFramePoolEntry {
  */
 export class ExplainFrameLruPool {
   private readonly entries = new Map<string, InternalPoolEntry>()
+  private readonly mountedBySession = new Map<string, number>()
+  private mountedGlobalCount = 0
   private seq = 0
 
   /**
@@ -76,6 +78,16 @@ export class ExplainFrameLruPool {
     private readonly maxPerSession: number = MAX_ACTIVE_FRAMES_PER_SESSION,
     private readonly maxGlobal: number = MAX_ACTIVE_FRAMES_GLOBAL,
   ) {}
+
+  private adjustMountedCount(sessionId: string, delta: 1 | -1): void {
+    this.mountedGlobalCount = Math.max(0, this.mountedGlobalCount + delta)
+    const nextSessionCount = (this.mountedBySession.get(sessionId) ?? 0) + delta
+    if (nextSessionCount <= 0) {
+      this.mountedBySession.delete(sessionId)
+    } else {
+      this.mountedBySession.set(sessionId, nextSessionCount)
+    }
+  }
 
   /**
    * Activate or refresh a widget frame in the pool and evict cold offscreen unpinned entries if caps are exceeded.
@@ -97,7 +109,11 @@ export class ExplainFrameLruPool {
         onEvict: options.onEvict,
         touchOrder: this.seq,
       })
+      this.adjustMountedCount(options.sessionId, 1)
     } else {
+      if (!existing.mounted) {
+        this.adjustMountedCount(existing.sessionId, 1)
+      }
       existing.inViewport = options.inViewport
       existing.pinned = options.pinned
       existing.lastActiveAt = now
@@ -144,7 +160,11 @@ export class ExplainFrameLruPool {
    * @param key - Unique card frame key to release.
    */
   release(key: string): void {
-    this.entries.delete(key)
+    const existing = this.entries.get(key)
+    if (existing !== undefined) {
+      if (existing.mounted) this.adjustMountedCount(existing.sessionId, -1)
+      this.entries.delete(key)
+    }
   }
 
   /**
@@ -152,6 +172,8 @@ export class ExplainFrameLruPool {
    */
   clear(): void {
     this.entries.clear()
+    this.mountedBySession.clear()
+    this.mountedGlobalCount = 0
     this.seq = 0
   }
 
@@ -179,26 +201,25 @@ export class ExplainFrameLruPool {
    * @returns Number of entries with `mounted === true`.
    */
   activeCount(sessionId?: string): number {
-    let count = 0
-    for (const entry of this.entries.values()) {
-      if (entry.mounted && (sessionId === undefined || entry.sessionId === sessionId)) {
-        count += 1
-      }
+    if (sessionId !== undefined) {
+      return this.mountedBySession.get(sessionId) ?? 0
     }
-    return count
+    return this.mountedGlobalCount
   }
 
   private evictOverflow(sessionId: string, protectedKey?: string): void {
-    while (this.activeCount(sessionId) > this.maxPerSession) {
+    while ((this.mountedBySession.get(sessionId) ?? 0) > this.maxPerSession) {
       const victim = this.pickOldestEvictable(entry => entry.sessionId === sessionId, protectedKey)
       if (victim === undefined) break
       victim.mounted = false
+      this.adjustMountedCount(victim.sessionId, -1)
       victim.onEvict()
     }
-    while (this.activeCount() > this.maxGlobal) {
+    while (this.mountedGlobalCount > this.maxGlobal) {
       const victim = this.pickOldestEvictable(() => true, protectedKey)
       if (victim === undefined) break
       victim.mounted = false
+      this.adjustMountedCount(victim.sessionId, -1)
       victim.onEvict()
     }
   }

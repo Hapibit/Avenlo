@@ -4,7 +4,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { ApiSessionAgentController } from '../src/agent.ts'
 import { SessionCommandController } from '../src/commands.ts'
 import type SessionController from '../src/index.ts'
@@ -60,6 +60,35 @@ function userMessages(agent: Agent): SessionEvent[] {
   return agent.session.snapshotEvents().filter(event => event.type === 'user/message'
     && event.data.source.kind === 'user')
 }
+
+it.each(['queue', 'steer'] as const)('rejects Skydive %s RPC requests before admission for both chat and control roots', async (mode) => {
+  const { ctx, controller, agent, adapter } = await harness()
+  const admit = vi.spyOn(ctx.attachments, 'admitPromptContent')
+  onTestFinished(() => { admit.mockRestore() })
+  const controlId = SessionId('avenlo-skydive-47f68baa-8cf5-4ed5-9ca1-68c581f8a83d')
+  const command = {
+    requestId: REQUEST, mode, content: [{ type: 'text', text: 'desktop command' }],
+  } as const
+  const signal = new AbortController().signal
+  for (const destination of [
+    { sessionId: SESSION, skydive: true },
+    { sessionId: controlId, skydive: true },
+    { sessionId: controlId },
+  ] as const) {
+    await expect(controller.prompt({ ...command, ...destination }, signal)).rejects.toMatchObject({ code: 'gateway/bad-request' })
+  }
+  expect(admit).not.toHaveBeenCalled()
+  expect(agent.inbox.nextTurn).toHaveLength(0)
+  expect(agent.inbox.nextStep).toHaveLength(0)
+  expect(userMessages(agent)).toHaveLength(0)
+  expect(adapter.requests).toHaveLength(0)
+
+  // Normal chat and dictation still use the ordinary Session prompt route.
+  await expect(prompt(controller, OTHER)).resolves.toEqual({ accepted: true })
+  await agent.whenIdle()
+  expect(adapter.requests).toHaveLength(1)
+  expect(userMessages(agent)[0]?.data).toMatchObject({ source: { kind: 'user', rpcId: OTHER } })
+})
 
 it('does not execute a second prompt with the same request id while the first is claimed', async () => {
   const { ctx, agent, controller, adapter } = await harness()

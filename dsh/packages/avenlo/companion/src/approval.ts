@@ -4,6 +4,7 @@ import type { AskUserQuestionRequest, AskUserQuestionAnswer } from '@deepseek-ai
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { CompanionStore } from './store.ts'
 import type { CompanionStyle, PersonaRecord, PersonaUpdate } from './types.ts'
+import { errnoCode, pickDefined } from './shared.ts'
 
 /** 基础设定确认结果；只有 applied 为 true 才发布新状态。 */
 export interface PersonaDecision { applied: boolean; persona: PersonaRecord }
@@ -60,12 +61,11 @@ export class CompanionHost {
           detail: `这些修改全局生效，其他会话也会使用同一设定。\n\n${changes.join('\n\n')}`,
           options: [{ label: '应用' }, { label: '取消' }],
         }],
-        ...context.agent === undefined ? {} : { agent: context.agent },
-        ...context.signal === undefined ? {} : { signal: context.signal },
+        ...pickDefined({ agent: context.agent, signal: context.signal }),
       })
     } catch (error) {
       context.signal?.throwIfAborted()
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ASK_CANCELLED') return { applied: false, persona: this.store.persona() }
+      if (errnoCode(error) === 'ASK_CANCELLED') return { applied: false, persona: this.store.persona() }
       throw error
     }
     context.signal?.throwIfAborted()

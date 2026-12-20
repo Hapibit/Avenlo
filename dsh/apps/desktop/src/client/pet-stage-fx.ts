@@ -7,6 +7,8 @@
  * 3. 遇到静默 / 紧急隐藏 / 全屏抑制或 prefers-reduced-motion 秒级清零。
  */
 
+import { clamp, el, prefersReducedMotion } from './pet-document-types.ts'
+
 /** 触发一次甩尾破屏演出的几何锚点参数（窗口局部 CSS 像素坐标）。 */
 export interface TailSlapFxOrigin {
   readonly anchorCenterX: number
@@ -77,6 +79,11 @@ export interface PetStageFxHandle {
   dispose(): void
 }
 
+interface Point2D {
+  readonly x: number
+  readonly y: number
+}
+
 interface GlassShard {
   x: number
   y: number
@@ -84,9 +91,8 @@ interface GlassShard {
   vy: number
   angle: number
   vAngle: number
-  size: number
   opacity: number
-  verts: readonly { readonly x: number; readonly y: number }[]
+  verts: readonly Point2D[]
 }
 
 interface ScreenShatterState {
@@ -96,9 +102,7 @@ interface ScreenShatterState {
   readonly impactAt: number
   readonly holdMs: number
   readonly fadeOutMs: number
-  readonly rays: readonly (readonly { readonly x: number; readonly y: number }[])[]
-  readonly forks: readonly (readonly { readonly x: number; readonly y: number }[])[]
-  readonly rings: readonly (readonly { readonly x: number; readonly y: number }[])[]
+  readonly rays: readonly (readonly Point2D[])[]
   readonly shards: GlassShard[]
   sootheFadeStartAt?: number
   sootheFadeMs?: number
@@ -124,6 +128,29 @@ const GAZE_FADE_MS = 900
 const TREAT_ARC_TTL_MS = 380
 const ANCHOR_SHAKE_MS = 260
 const VEIN_BADGE_MS = 920
+const MAX_STAGE_CANVAS_PIXELS = 1920 * 1080
+const TREAT_COLORS = {
+  drink: 'rgba(56, 189, 248, 1)',
+  token: 'rgba(250, 204, 21, 1)',
+  meal: 'rgba(251, 146, 60, 1)',
+} as const
+const EMOTE_GLYPHS: Readonly<Record<'zzz' | 'note' | 'sparkle', string>> = {
+  zzz: 'Zzz',
+  note: '♪',
+  sparkle: '✦',
+}
+const SWEAT_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">'
+  + '<path d="M8 1.8C8 1.8 3.6 7 3.6 10.2a4.4 4.4 0 1 0 8.8 0C12.4 7 8 1.8 8 1.8Z" '
+  + 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>'
+const VEIN_PATHS = [
+  'M14 4 C14 11, 11 14, 4 14',
+  'M18 4 C18 11, 21 14, 28 14',
+  'M4 18 C11 18, 14 21, 14 28',
+  'M28 18 C21 18, 18 21, 18 28',
+]
+
+const finiteClamp = (value: number, min: number, max: number): number =>
+  Number.isFinite(value) ? clamp(value, min, max) : min
 
 function createDeterministicRng(seed: number): () => number {
   let state = (seed >>> 0) || 1
@@ -150,30 +177,25 @@ function buildScreenShatterState(
     (i / nRays) * Math.PI * 2 + (rng() - 0.5) * 0.28
   )).sort((a, b) => a - b)
 
-  const rays: { x: number; y: number }[][] = []
-  const forks: { x: number; y: number }[][] = []
-  const rings: { x: number; y: number }[][] = []
-
-  for (const baseAng of rayAngles) {
+  const rays = rayAngles.map((baseAng): Point2D[] => {
     const innerR = 14 + rng() * 10
     const midR = maxRadius * (0.48 + rng() * 0.16)
     const endR = maxRadius * (0.76 + rng() * 0.24)
     const midAng = baseAng + (rng() - 0.5) * 0.14
     const endAng = midAng + (rng() - 0.5) * 0.12
-    rays.push([
+    return [
       { x: cx + innerR * Math.cos(baseAng), y: cy + innerR * Math.sin(baseAng) },
       { x: cx + midR * Math.cos(midAng), y: cy + midR * Math.sin(midAng) },
       { x: cx + endR * Math.cos(endAng), y: cy + endR * Math.sin(endAng) },
-    ])
-  }
+    ]
+  })
 
   const shards: GlassShard[] = Array.from({ length: 10 }, (_, idx) => {
     const ang = (idx / 10) * Math.PI * 2 + (rng() - 0.5) * 0.35
     const speed = 90 + rng() * 160
     const size = 4 + rng() * 6
-    const nVerts = 4
-    const verts = Array.from({ length: nVerts }, (__, vIdx) => {
-      const va = (vIdx / nVerts) * Math.PI * 2
+    const verts = Array.from({ length: 4 }, (__, vIdx) => {
+      const va = (vIdx / 4) * Math.PI * 2
       const vr = vIdx % 2 === 0 ? size : size * 0.42
       return { x: Math.cos(va) * vr, y: Math.sin(va) * vr }
     })
@@ -184,22 +206,12 @@ function buildScreenShatterState(
       vy: Math.sin(ang) * speed - (24 + rng() * 48),
       angle: rng() * Math.PI * 2,
       vAngle: (rng() - 0.5) * 5.0,
-      size,
       opacity: 0.48 + rng() * 0.24,
       verts,
     }
   })
 
-  return { cx, cy, maxRadius, impactAt, holdMs, fadeOutMs, rays, forks, rings, shards }
-}
-
-function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min
-  return Math.max(min, Math.min(max, value))
-}
-
-function prefersReducedMotion(view: Window): boolean {
-  return typeof view.matchMedia === 'function' && view.matchMedia('(prefers-reduced-motion: reduce)').matches
+  return { cx, cy, maxRadius, impactAt, holdMs, fadeOutMs, rays, shards }
 }
 
 function createVeinSvg(doc: Document): SVGSVGElement {
@@ -207,19 +219,13 @@ function createVeinSvg(doc: Document): SVGSVGElement {
   const svg = doc.createElementNS(ns, 'svg')
   svg.setAttribute('viewBox', '0 0 32 32')
   svg.setAttribute('aria-hidden', 'true')
-  const paths = [
-    'M14 4 C14 11, 11 14, 4 14',
-    'M18 4 C18 11, 21 14, 28 14',
-    'M4 18 C11 18, 14 21, 14 28',
-    'M28 18 C21 18, 18 21, 18 28',
-  ]
-  for (const d of paths) {
+  for (const d of VEIN_PATHS) {
     const p = doc.createElementNS(ns, 'path')
-    p.setAttribute('d', d)
-    p.setAttribute('fill', 'none')
-    p.setAttribute('stroke', 'currentColor')
-    p.setAttribute('stroke-width', '3.2')
-    p.setAttribute('stroke-linecap', 'round')
+    for (const [k, v] of [
+      ['d', d], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '3.2'], ['stroke-linecap', 'round'],
+    ] as const) {
+      p.setAttribute(k, v)
+    }
     svg.append(p)
   }
   return svg
@@ -236,16 +242,15 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
   const view = doc.defaultView
   if (!view) throw new Error('pet-stage-fx: missing window view')
 
-  const stage = doc.createElement('div')
-  stage.className = 'pet-fx-stage'
-  stage.dataset.petFxStage = ''
-  stage.style.pointerEvents = 'none'
-  stage.setAttribute('aria-hidden', 'true')
-
-  const canvas = doc.createElement('canvas')
-  canvas.className = 'pet-fx-canvas'
+  const canvas = el(doc, 'canvas', { className: 'pet-fx-canvas' })
   canvas.style.pointerEvents = 'none'
-  stage.append(canvas)
+  const stage = el(doc, 'div', {
+    className: 'pet-fx-stage',
+    attrs: { 'aria-hidden': 'true' },
+    dataset: { petFxStage: '' },
+    children: [canvas],
+  })
+  stage.style.pointerEvents = 'none'
   container.append(stage)
 
   let disposed = false
@@ -253,47 +258,46 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
   let silent = false
   let fullscreenSuppressed = false
   let rafId: number | undefined
-  let shakeTimer: ReturnType<typeof setTimeout> | undefined
-  let impactTimer: ReturnType<typeof setTimeout> | undefined
-  let gazeTimer: ReturnType<typeof setTimeout> | undefined
+  const timers: Record<'shake' | 'impact' | 'gaze', ReturnType<typeof setTimeout> | undefined> = {
+    shake: undefined,
+    impact: undefined,
+    gaze: undefined,
+  }
   const badgeTimers = new Set<ReturnType<typeof setTimeout>>()
 
   let shatterState: ScreenShatterState | undefined
   let pendingImpact = false
-
   let slingshotState: SlingshotLineInput | undefined
   let treatArcs: TreatArcFx[] = []
   let canvasDirty = false
 
+  const clearTimer = (key: 'shake' | 'impact' | 'gaze'): void => {
+    const t = timers[key]
+    if (t !== undefined) {
+      clearTimeout(t)
+      timers[key] = undefined
+    }
+  }
+
   const isSuppressed = (): boolean =>
-    disposed
-    || panicHidden
-    || silent
-    || fullscreenSuppressed
-    || doc.hidden
-    || Boolean(container.hidden)
-    || prefersReducedMotion(view)
+    disposed || panicHidden || silent || fullscreenSuppressed
+    || doc.hidden || Boolean(container.hidden) || prefersReducedMotion(view)
 
   const get2dContext = (): CanvasRenderingContext2D | null => {
-    if (typeof view.navigator.userAgent === 'string' && /jsdom/iu.test(view.navigator.userAgent)) {
-      return null
-    }
+    if (typeof view.navigator.userAgent === 'string' && /jsdom/iu.test(view.navigator.userAgent)) return null
     try {
       return canvas.getContext('2d')
-    } catch (_ctxErr) {
+    } catch {
       // 无 canvas 2D 实现时安全降级为纯 DOM 状态标记，不阻断逻辑与单测。
       return null
     }
   }
 
-  const MAX_STAGE_CANVAS_PIXELS = 1920 * 1080
-
   const syncCanvasSize = (ctx: CanvasRenderingContext2D): { width: number; height: number } => {
     const width = Math.max(1, view.innerWidth || 640)
     const height = Math.max(1, view.innerHeight || 480)
     const rawDpr = Math.min(2, Math.max(1, view.devicePixelRatio || 1))
-    const maxScaleForBudget = Math.sqrt(MAX_STAGE_CANVAS_PIXELS / (width * height))
-    const dpr = Math.max(0.5, Math.min(rawDpr, maxScaleForBudget))
+    const dpr = Math.max(0.5, Math.min(rawDpr, Math.sqrt(MAX_STAGE_CANVAS_PIXELS / (width * height))))
     const targetW = Math.max(1, Math.round(width * dpr))
     const targetH = Math.max(1, Math.round(height * dpr))
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -305,12 +309,16 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
   }
 
   const clearCanvas = (): void => {
-    if (!canvasDirty) return
+    if (!canvasDirty && canvas.width === 0 && canvas.height === 0) return
     canvasDirty = false
     const ctx = get2dContext()
-    if (ctx !== null) {
+    if (ctx !== null && canvas.width > 0 && canvas.height > 0) {
       ctx.setTransform(1, 0, 0, 1, 0, 0)
       ctx.clearRect(0, 0, canvas.width, canvas.height)
+    }
+    if (shatterState === undefined && slingshotState === undefined && treatArcs.length === 0) {
+      canvas.width = 0
+      canvas.height = 0
     }
   }
 
@@ -319,18 +327,9 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
       view.cancelAnimationFrame(rafId)
       rafId = undefined
     }
-    if (shakeTimer !== undefined) {
-      clearTimeout(shakeTimer)
-      shakeTimer = undefined
-    }
-    if (impactTimer !== undefined) {
-      clearTimeout(impactTimer)
-      impactTimer = undefined
-    }
-    if (gazeTimer !== undefined) {
-      clearTimeout(gazeTimer)
-      gazeTimer = undefined
-    }
+    clearTimer('shake')
+    clearTimer('impact')
+    clearTimer('gaze')
     for (const timer of badgeTimers) clearTimeout(timer)
     badgeTimers.clear()
     shatterState = undefined
@@ -338,63 +337,48 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     slingshotState = undefined
     treatArcs = []
     anchor.classList.remove('is-tail-shaking')
-    delete stage.dataset.fxActive
-    delete stage.dataset.fxGaze
-    delete stage.dataset.fxVoice
-    delete stage.dataset.fxSlingshot
-    delete stage.dataset.fxTreat
-    for (const badge of stage.querySelectorAll('[data-pet-fx-vein]')) badge.remove()
-    for (const emote of stage.querySelectorAll('[data-pet-fx-emote]')) emote.remove()
-    for (const treatNode of stage.querySelectorAll('[data-pet-fx-treat]')) treatNode.remove()
+    for (const attr of ['data-fx-active', 'data-fx-gaze', 'data-fx-voice', 'data-fx-slingshot', 'data-fx-treat']) {
+      stage.removeAttribute(attr)
+    }
+    for (const node of stage.querySelectorAll('[data-pet-fx-vein], [data-pet-fx-emote], [data-pet-fx-treat]')) node.remove()
     clearCanvas()
   }
 
-  const EMOTE_GLYPHS: Readonly<Record<'zzz' | 'note' | 'sparkle', string>> = {
-    zzz: 'Zzz',
-    note: '♪',
-    sparkle: '✦',
+  const guardSuppressed = (): boolean => {
+    if (!isSuppressed()) return false
+    clearNow()
+    return true
   }
 
-  const spawnMoodEmote = (kind: 'zzz' | 'note' | 'sparkle' | 'sweat', x: number, y: number): void => {
+  const spawnTimedDom = (
+    className: string,
+    dataset: Readonly<Record<string, string>>,
+    x: number,
+    y: number,
+    ttlMs: number,
+    fill: (node: HTMLDivElement) => void,
+    ariaHidden = false,
+  ): void => {
     if (isSuppressed()) return
-    const node = doc.createElement('div')
-    node.className = 'pet-fx-emote'
-    node.dataset.petFxEmote = kind
-    node.setAttribute('aria-hidden', 'true')
+    const node = el(doc, 'div', {
+      className,
+      dataset,
+      ...(ariaHidden ? { attrs: { 'aria-hidden': 'true' } } : {}),
+    })
     node.style.left = `${String(Math.round(x))}px`
     node.style.top = `${String(Math.round(y))}px`
-    if (kind === 'sweat') {
-      node.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.8C8 1.8 3.6 7 3.6 10.2a4.4 4.4 0 1 0 8.8 0C12.4 7 8 1.8 8 1.8Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>'
-    } else {
-      node.textContent = EMOTE_GLYPHS[kind]
-    }
+    fill(node)
     stage.append(node)
     const timer = setTimeout(() => {
       badgeTimers.delete(timer)
       node.remove()
-    }, 1100)
-    badgeTimers.add(timer)
-  }
-
-  const spawnVeinDom = (x: number, y: number): void => {
-    if (isSuppressed()) return
-    const badge = doc.createElement('div')
-    badge.className = 'pet-fx-vein'
-    badge.dataset.petFxVein = ''
-    badge.style.left = `${String(Math.round(x))}px`
-    badge.style.top = `${String(Math.round(y))}px`
-    badge.append(createVeinSvg(doc))
-    stage.append(badge)
-    const timer = setTimeout(() => {
-      badgeTimers.delete(timer)
-      badge.remove()
-    }, VEIN_BADGE_MS)
+    }, ttlMs)
     badgeTimers.add(timer)
   }
 
   const drawPolylineClipped = (
     ctx: CanvasRenderingContext2D,
-    pts: readonly { readonly x: number; readonly y: number }[],
+    pts: readonly Point2D[],
     cx: number,
     cy: number,
     clipRadius: number,
@@ -412,10 +396,8 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
         ctx.lineTo(p1.x, p1.y)
       } else {
         const d0 = Math.hypot(p0.x - cx, p0.y - cy)
-        const t = d1 === d0 ? 0 : clamp((clipRadius - d0) / (d1 - d0), 0, 1)
-        if (t > 0) {
-          ctx.lineTo(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t)
-        }
+        const t = d1 === d0 ? 0 : finiteClamp((clipRadius - d0) / (d1 - d0), 0, 1)
+        if (t > 0) ctx.lineTo(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t)
         break
       }
     }
@@ -434,14 +416,10 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
       if (fadeT >= 1) return 0
       webAlpha = 1 - fadeT * fadeT
     }
-    return clamp(webAlpha, 0, 1)
+    return finiteClamp(webAlpha, 0, 1)
   }
 
-  const drawScreenShatter = (
-    ctx: CanvasRenderingContext2D | null,
-    now: number,
-    dtSec: number,
-  ): boolean => {
+  const drawScreenShatter = (ctx: CanvasRenderingContext2D | null, now: number, dtSec: number): boolean => {
     const state = shatterState
     if (state === undefined) return pendingImpact
     const webAlpha = isShatterAlive(state, now)
@@ -451,11 +429,9 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     }
 
     const elapsed = Math.max(0, now - state.impactAt)
-    const spreadRatio = clamp(elapsed / SHATTER_SPREAD_MS, 0.18, 1)
-    const clipRadius = state.maxRadius * spreadRatio
-
-    for (const shard of state.shards) {
-      if (elapsed < SHARD_TTL_MS) {
+    const clipRadius = state.maxRadius * finiteClamp(elapsed / SHATTER_SPREAD_MS, 0.18, 1)
+    if (elapsed < SHARD_TTL_MS) {
+      for (const shard of state.shards) {
         shard.vx *= Math.exp(-1.5 * dtSec)
         shard.vy += 540 * dtSec
         shard.x += shard.vx * dtSec
@@ -463,10 +439,8 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
         shard.angle += shard.vAngle * dtSec
       }
     }
-
     if (ctx === null) return true
 
-    // 1. 冲击波折射光环 + 中心白蓝碎裂星芒 (0..240ms)
     if (elapsed <= 240) {
       const flashT = elapsed / 240
       const flashAlpha = (1 - flashT) * 0.72 * webAlpha
@@ -489,26 +463,18 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
       ctx.restore()
     }
 
-    // 2. 轻量局部动漫冲击线（无全屏蛛网折线）
-    const renderCrackPass = (
-      strokeStyle: string,
-      primaryWidth: number,
-      offsetX: number,
-      offsetY: number,
-    ): void => {
+    const renderCrackPass = (strokeStyle: string, width: number, ox: number, oy: number): void => {
       ctx.save()
-      ctx.translate(offsetX, offsetY)
+      ctx.translate(ox, oy)
       ctx.lineCap = 'round'
       ctx.strokeStyle = strokeStyle
-      ctx.lineWidth = primaryWidth
+      ctx.lineWidth = width
       for (const ray of state.rays) drawPolylineClipped(ctx, ray, state.cx, state.cy, clipRadius)
       ctx.restore()
     }
-
     renderCrackPass(`rgba(125, 211, 252, ${(0.45 * webAlpha).toFixed(3)})`, 2.0, -0.5, -0.5)
     renderCrackPass(`rgba(248, 250, 252, ${(0.65 * webAlpha).toFixed(3)})`, 1.1, 0, 0)
 
-    // 3. 28 片立体倒角碎玻璃渣重力飞溅
     if (elapsed < SHARD_TTL_MS) {
       const shardT = elapsed / SHARD_TTL_MS
       const shardFade = shardT < 0.7 ? 1 : 1 - (shardT - 0.7) / 0.3
@@ -552,7 +518,7 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     stage.dataset.fxSlingshot = 'true'
     if (ctx === null) return true
 
-    const clampedPower = clamp(slingshotState.power, 0, 2.5)
+    const clampedPower = finiteClamp(slingshotState.power, 0, 2.5)
     const alpha = Math.min(MAX_STAGE_FX_OPACITY, 0.16 + clampedPower * 0.1)
     ctx.save()
     ctx.globalAlpha = alpha
@@ -565,20 +531,15 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     ctx.lineTo(slingshotState.currentX, slingshotState.currentY)
     ctx.stroke()
     ctx.setLineDash([])
-
-    // 锚点圆环
     ctx.beginPath()
     ctx.arc(slingshotState.anchorX, slingshotState.anchorY, 5.5, 0, Math.PI * 2)
     ctx.stroke()
 
-    // 弹射反方向轻微瞄准指示线
     const hintLen = Math.min(84, dist * 0.45)
-    const ux = dx / dist
-    const uy = dy / dist
     ctx.globalAlpha = Math.min(MAX_STAGE_FX_OPACITY, alpha * 0.72)
     ctx.beginPath()
     ctx.moveTo(slingshotState.anchorX, slingshotState.anchorY)
-    ctx.lineTo(slingshotState.anchorX + ux * hintLen, slingshotState.anchorY + uy * hintLen)
+    ctx.lineTo(slingshotState.anchorX + (dx / dist) * hintLen, slingshotState.anchorY + (dy / dist) * hintLen)
     ctx.stroke()
     ctx.restore()
     return true
@@ -594,7 +555,7 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     if (ctx === null) return true
 
     for (const arc of treatArcs) {
-      const progress = clamp((now - arc.bornAt) / arc.ttlMs, 0, 1)
+      const progress = finiteClamp((now - arc.bornAt) / arc.ttlMs, 0, 1)
       const inv = 1 - progress
       const midX = (arc.fromX + arc.toX) / 2
       const peakY = Math.min(arc.fromY, arc.toY) - Math.max(42, Math.abs(arc.fromX - arc.toX) * 0.35 + 32)
@@ -605,12 +566,7 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
 
       ctx.save()
       ctx.globalAlpha = alpha
-      const color = arc.treat === 'drink'
-        ? 'rgba(56, 189, 248, 1)'
-        : arc.treat === 'token'
-          ? 'rgba(250, 204, 21, 1)'
-          : 'rgba(251, 146, 60, 1)'
-      ctx.fillStyle = color
+      ctx.fillStyle = TREAT_COLORS[arc.treat]
       ctx.beginPath()
       ctx.arc(x, y, 7.5 * (1 - progress * 0.28), 0, Math.PI * 2)
       ctx.fill()
@@ -622,10 +578,7 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
   let lastFrameAt = 0
   const step = (_frameTime: number): void => {
     rafId = undefined
-    if (isSuppressed()) {
-      clearNow()
-      return
-    }
+    if (guardSuppressed()) return
     const now = view.performance.now()
     const ctx = get2dContext()
     const dtSec = lastFrameAt > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000)) : 1 / 60
@@ -643,12 +596,9 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     const hasSlingshot = drawSlingshotLine(ctx)
     const hasTreats = drawTreatArcs(ctx, now)
 
-    if (!hasShatter) {
-      delete stage.dataset.fxActive
-    }
+    if (!hasShatter) delete stage.dataset.fxActive
     if (!hasShatter && !hasSlingshot && !hasTreats) {
-      if (ctx !== null) ctx.clearRect(0, 0, width, height)
-      canvasDirty = false
+      clearCanvas()
       return
     }
     rafId = view.requestAnimationFrame(step)
@@ -667,25 +617,21 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
   const mediaQuery = typeof view.matchMedia === 'function' ? view.matchMedia('(prefers-reduced-motion: reduce)') : null
   mediaQuery?.addEventListener('change', onReducedMotionChange)
 
+  const spawnVeinDom = (x: number, y: number): void => {
+    spawnTimedDom('pet-fx-vein', { petFxVein: '' }, x, y, VEIN_BADGE_MS, (node) => {
+      node.append(createVeinSvg(doc))
+    })
+  }
+
   const fireShatterImpact = (origin: TailSlapFxOrigin): void => {
-    if (isSuppressed()) {
-      clearNow()
-      return
-    }
+    if (guardSuppressed()) return
     const now = view.performance.now()
     const vw = Math.max(640, view.innerWidth || container.clientWidth || 1280)
     const vh = Math.max(360, view.innerHeight || container.clientHeight || 720)
-    const holdMs = origin.holdMs ?? SHATTER_DEFAULT_HOLD_MS
-    const fadeOutMs = origin.fadeOutMs ?? SHATTER_DEFAULT_FADE_MS
-
     shatterState = buildScreenShatterState(
-      origin.anchorCenterX,
-      origin.anchorCenterY,
-      vw,
-      vh,
-      now,
-      holdMs,
-      fadeOutMs,
+      origin.anchorCenterX, origin.anchorCenterY, vw, vh, now,
+      origin.holdMs ?? SHATTER_DEFAULT_HOLD_MS,
+      origin.fadeOutMs ?? SHATTER_DEFAULT_FADE_MS,
     )
     pendingImpact = false
     stage.dataset.fxActive = 'tail-slap'
@@ -697,9 +643,9 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     anchor.classList.remove('is-tail-shaking')
     void anchor.offsetWidth
     anchor.classList.add('is-tail-shaking')
-    if (shakeTimer !== undefined) clearTimeout(shakeTimer)
-    shakeTimer = setTimeout(() => {
-      shakeTimer = undefined
+    clearTimer('shake')
+    timers.shake = setTimeout(() => {
+      timers.shake = undefined
       anchor.classList.remove('is-tail-shaking')
     }, ANCHOR_SHAKE_MS)
 
@@ -711,14 +657,8 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
     element: stage,
 
     triggerTailSlap(origin) {
-      if (isSuppressed()) {
-        clearNow()
-        return
-      }
-      if (impactTimer !== undefined) {
-        clearTimeout(impactTimer)
-        impactTimer = undefined
-      }
+      if (guardSuppressed()) return
+      clearTimer('impact')
       const delayMs = Math.max(0, origin.impactDelayMs ?? 0)
       stage.dataset.fxActive = 'tail-slap'
       if (delayMs === 0) {
@@ -726,18 +666,15 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
         return
       }
       pendingImpact = true
-      impactTimer = setTimeout(() => {
-        impactTimer = undefined
+      timers.impact = setTimeout(() => {
+        timers.impact = undefined
         fireShatterImpact(origin)
       }, delayMs)
     },
 
     sootheTailSlap(fadeMs = SHATTER_SOOTHE_FADE_MS) {
-      if (impactTimer !== undefined) {
-        clearTimeout(impactTimer)
-        impactTimer = undefined
-        pendingImpact = false
-      }
+      clearTimer('impact')
+      pendingImpact = false
       if (shatterState === undefined) {
         delete stage.dataset.fxActive
         return
@@ -749,55 +686,37 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
       ensureStep()
     },
 
-    pulseVeinBadge(x, y) {
-      spawnVeinDom(x, y)
-    },
+    pulseVeinBadge: spawnVeinDom,
 
     pulseMoodEmote(kind, x, y) {
-      spawnMoodEmote(kind, x, y)
+      spawnTimedDom('pet-fx-emote', { petFxEmote: kind }, x, y, 1100, (node) => {
+        if (kind === 'sweat') node.innerHTML = SWEAT_SVG
+        else node.textContent = EMOTE_GLYPHS[kind]
+      }, true)
     },
 
     setGazeHighlight(input) {
-      if (isSuppressed()) {
-        clearNow()
-        return
-      }
-      if (gazeTimer !== undefined) {
-        clearTimeout(gazeTimer)
-        gazeTimer = undefined
-      }
-      if (input === null) {
-        delete stage.dataset.fxGaze
-        return
-      }
-      const nx = clamp(input.nx, -1, 1)
-      const ny = clamp(input.ny, -1, 1)
-      if (Math.hypot(nx, ny) < 0.03) {
+      if (guardSuppressed()) return
+      clearTimer('gaze')
+      if (input === null || Math.hypot(finiteClamp(input.nx, -1, 1), finiteClamp(input.ny, -1, 1)) < 0.03) {
         delete stage.dataset.fxGaze
         return
       }
       stage.dataset.fxGaze = 'true'
-      gazeTimer = setTimeout(() => {
-        gazeTimer = undefined
+      timers.gaze = setTimeout(() => {
+        timers.gaze = undefined
         if (!disposed) delete stage.dataset.fxGaze
       }, GAZE_FADE_MS)
     },
 
     setVoicePulse(level, active) {
-      if (isSuppressed()) {
-        clearNow()
-        return
-      }
-      const clamped = active ? clamp(level, 0, 1) : 0
-      if (active && clamped > 0.015) stage.dataset.fxVoice = 'true'
+      if (guardSuppressed()) return
+      if (active && finiteClamp(level, 0, 1) > 0.015) stage.dataset.fxVoice = 'true'
       else delete stage.dataset.fxVoice
     },
 
     setSlingshotLine(input) {
-      if (isSuppressed()) {
-        clearNow()
-        return
-      }
+      if (guardSuppressed()) return
       if (input === null) {
         slingshotState = undefined
         delete stage.dataset.fxSlingshot
@@ -812,8 +731,7 @@ export function mountPetStageFx(container: HTMLElement, anchor: HTMLElement): Pe
 
     triggerTreatFlyIn(treat, fromX, fromY, toX, toY) {
       if (isSuppressed()) return
-      const now = view.performance.now()
-      treatArcs.push({ treat, fromX, fromY, toX, toY, bornAt: now, ttlMs: TREAT_ARC_TTL_MS })
+      treatArcs.push({ treat, fromX, fromY, toX, toY, bornAt: view.performance.now(), ttlMs: TREAT_ARC_TTL_MS })
       if (treatArcs.length > 6) treatArcs.shift()
       stage.dataset.fxTreat = treat
       ensureStep()

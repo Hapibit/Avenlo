@@ -1,7 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import {
+  buildAmbientContextFingerprint,
+  buildLiveAmbientContext,
+  detectPulseBoundaryTransition,
+  dispatchReplannedAmbientQueue,
+  drainOwnedAmbientCandidates,
+  enqueueDeferredAmbient,
+  isDeepFlowPulse,
+  parseQueuedBubbleMetadata,
+} from './ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from './desktop.ts'
 import type { AmbientAttentionGate } from './inner-state-notices.ts'
+import { buildQuickChatBubbleActions, isRecord, localDayKey, lruSet, pickDefined } from './shared.ts'
 import { PET_OWNER_SESSION } from './store.ts'
 
 const BUCKET_MS = 5 * 60_000
@@ -25,6 +36,7 @@ export interface FlowDesktopPulseInput {
   readonly enabled: boolean
   readonly paused: boolean
   readonly category: string
+  readonly processTag?: string
   readonly idleMs: number
   readonly continuousCategoryMs: number
 }
@@ -83,26 +95,19 @@ export interface FlowBreakTrackerOptions {
   noticeTtlMs?: number
 }
 
-function localDayKey(epochMs: number): string {
-  const date = new Date(epochMs)
-  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
-}
-
-function asObject(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
-}
-
 function isTrackedActivityEvent(event: unknown): { kind: 'user' | 'turn-start' | 'tool-call' | 'turn-end'; completed: boolean } | undefined {
-  const record = asObject(event)
+  const record = isRecord(event) ? event : undefined
   const type = record?.type
   if (type === 'turn/start') return { kind: 'turn-start', completed: false }
   if (type === 'tool/call') return { kind: 'tool-call', completed: false }
   if (type === 'user/message') {
-    const sourceKind = asObject(asObject(record?.data)?.source)?.kind
+    const data = isRecord(record?.data) ? record.data : undefined
+    const sourceKind = isRecord(data?.source) ? data.source.kind : undefined
     return sourceKind === 'user' ? { kind: 'user', completed: false } : undefined
   }
   if (type === 'turn/end') {
-    const reasonKind = asObject(asObject(record?.data)?.reason)?.kind
+    const data = isRecord(record?.data) ? record.data : undefined
+    const reasonKind = isRecord(data?.reason) ? data.reason.kind : undefined
     return { kind: 'turn-end', completed: reasonKind === 'completed' }
   }
   return undefined
@@ -139,6 +144,8 @@ export class FlowBreakTracker {
   private currentDayKey: string | undefined
   private noticeCursor = 0
   private pendingTimer: ReturnType<typeof setTimeout> | undefined
+  private lastPulse: FlowDesktopPulseInput | undefined
+  private readonly recentlyReplannedKeys = new Map<string, number>()
   private disposed = false
 
   constructor(options: FlowBreakTrackerOptions) {
@@ -206,7 +213,9 @@ export class FlowBreakTracker {
     this.cancelTimer()
     this.pendingTimer = setTimeout(() => {
       this.pendingTimer = undefined
-      this.tryEmit(sessionId)
+      if (!this.tryEmit(sessionId)) {
+        this.replanQueued(sessionId, true)
+      }
     }, this.idleDelayMs)
     this.pendingTimer.unref()
   }
@@ -219,16 +228,115 @@ export class FlowBreakTracker {
    */
   observeDesktopPulse(pulse: FlowDesktopPulseInput, fallbackSessionId?: SessionId | null): boolean {
     if (this.disposed || !pulse.enabled || pulse.paused) return false
+    const previousPulse = this.lastPulse
+    this.lastPulse = pulse
+    const targetSession = fallbackSessionId ?? PET_OWNER_SESSION
+    const boundaryArrived = detectPulseBoundaryTransition(previousPulse, pulse)
     const isFocusedWork = pulse.category === 'coding' || pulse.category === 'terminal' || pulse.category === 'docs'
-    if (!isFocusedWork || pulse.continuousCategoryMs < this.minExternalFocusMs) return false
-    // Wait for a natural micro-pause (3s - 180s idle) so we never interrupt active typing!
-    if (pulse.idleMs < 3_000 || pulse.idleMs > 180_000) return false
-    return this.tryEmit(fallbackSessionId ?? PET_OWNER_SESSION)
+    if (isFocusedWork && pulse.continuousCategoryMs >= this.minExternalFocusMs) {
+      if (pulse.idleMs < 3_000 || !this.allRootsIdle()) {
+        this.enqueueDeferredBreak(targetSession, pulse, this.now())
+        return false
+      }
+      if (pulse.idleMs <= 180_000) {
+        if (this.tryEmit(targetSession)) return true
+      }
+    }
+    if (boundaryArrived) {
+      return this.replanQueued(targetSession, true)
+    }
+    return false
   }
 
   private resolveAttentionGate(): AmbientAttentionGate | undefined {
     if (this.attentionGate === undefined) return undefined
     return typeof this.attentionGate === 'function' ? this.attentionGate() : this.attentionGate
+  }
+
+  private enqueueDeferredBreak(
+    sessionId: SessionId,
+    pulse: FlowDesktopPulseInput | undefined,
+    nowMs: number,
+  ): void {
+    const gate = this.resolveAttentionGate()
+    if (gate?.enqueueAmbient === undefined) return
+    this.refreshDay(nowMs)
+    if (this.disposed || this.dailyNotices >= this.maxDailyNotices || nowMs - this.lastNoticeAt < this.cooldownMs) return
+    if (this.isSilent() || this.isPanicSilent() || this.hasActiveCall()) return
+    const level = this.proactivity()
+    if (level !== undefined && level < DEFAULT_MIN_PROACTIVITY) return
+    const text = BREAK_NOTICES[this.noticeCursor % BREAK_NOTICES.length] ?? BREAK_NOTICES[0]
+    const actions = buildQuickChatBubbleActions('刚忙完这一小段，陪我歇两分钟聊两句～')
+    const inFlow = !this.allRootsIdle() || isDeepFlowPulse(pulse)
+    const contextFingerprint = buildAmbientContextFingerprint(pulse, sessionId)
+    enqueueDeferredAmbient(gate, {
+      category: 'flow-break',
+      dedupeKey: `flow-break:${sessionId}`,
+      sessionId,
+      text,
+      ttlMs: Math.min(this.cooldownMs, 30 * 60_000),
+      createdAt: nowMs,
+      requireWorkflowBoundary: true,
+      presentationMode: inFlow ? 'peripheral-glow' : 'bubble',
+      ...pickDefined({ contextFingerprint }),
+      payload: { source: 'flow-break', actions, actionHint: 'comfort', ttlMs: this.noticeTtlMs },
+    })
+  }
+
+  private replanQueued(sessionId: SessionId, atWorkflowBoundary: boolean): boolean {
+    if (this.disposed || this.isSilent() || this.isPanicSilent() || this.hasActiveCall() || !this.allRootsIdle()) return false
+    const nowMs = this.now()
+    this.refreshDay(nowMs)
+    if (this.dailyNotices >= this.maxDailyNotices || nowMs - this.lastNoticeAt < this.cooldownMs) return false
+    const level = this.proactivity()
+    if (level !== undefined && level < DEFAULT_MIN_PROACTIVITY) return false
+    const gate = this.resolveAttentionGate()
+    if (gate?.replanAmbient === undefined) return false
+    const outcome = dispatchReplannedAmbientQueue({
+      gate,
+      liveContext: buildLiveAmbientContext({
+        pulse: this.lastPulse,
+        sessionId,
+        allRootsIdle: this.allRootsIdle(),
+        atWorkflowBoundary,
+        nowMs,
+      }),
+      nowMs,
+      recentlyDispatchedKeys: this.recentlyReplannedKeys,
+      acceptCandidate: item => parseQueuedBubbleMetadata(item).source === 'flow-break',
+      shouldDropBlocked: () => this.disposed || this.isSilent() || this.isPanicSilent() || this.hasActiveCall(),
+      canEmitCandidate: (candidate, emitOpts) => gate.canEmitAmbient(candidate.category, nowMs, {
+        silent: this.isSilent(),
+        panicSilent: this.isPanicSilent(),
+        hasActiveCall: this.hasActiveCall(),
+        ...pickDefined({ proactivity: level }),
+        minProactivity: DEFAULT_MIN_PROACTIVITY,
+        categoryCooldownMs: this.cooldownMs,
+        ...emitOpts,
+      }),
+      emitCandidate: (candidate, resolvedMode, isGlow) => {
+        const meta = parseQueuedBubbleMetadata(candidate)
+        const targetSid = (candidate.sessionId ?? sessionId) as SessionId
+        const actions = meta.actions ?? buildQuickChatBubbleActions('刚忙完这一小段，陪我歇两分钟聊两句～')
+        if (!this.pushNotice(targetSid, candidate.text, meta.ttlMs ?? this.noticeTtlMs, {
+          noticeId: `flow-break-${randomUUID()}`,
+          actions,
+          priority: resolvedMode === 'peripheral-glow' || isGlow ? 'normal' : 'interactive',
+          actionHint: meta.actionHint ?? 'comfort',
+        })) {
+          return false
+        }
+        this.noticeCursor++
+        this.dailyNotices++
+        this.lastNoticeAt = nowMs
+        gate.recordAmbientEmitted('flow-break', nowMs)
+        this.budget?.recordEmit(nowMs)
+        this.buckets.clear()
+        this.completedTurns = 0
+        return true
+      },
+    })
+    return outcome.delivered > 0
   }
 
   private tryEmit(sessionId: SessionId): boolean {
@@ -237,20 +345,24 @@ export class FlowBreakTracker {
     this.refreshDay(nowMs)
     if (this.dailyNotices >= this.maxDailyNotices) return false
     if (nowMs - this.lastNoticeAt < this.cooldownMs) return false
-    if (!this.allRootsIdle()) return false
     if (this.isSilent() || this.isPanicSilent() || this.hasActiveCall()) return false
     const level = this.proactivity()
     if (level !== undefined && level < DEFAULT_MIN_PROACTIVITY) return false
+    if (!this.allRootsIdle()) {
+      this.enqueueDeferredBreak(sessionId, this.lastPulse, nowMs)
+      return false
+    }
     const gate = this.resolveAttentionGate()
     if (gate !== undefined) {
       if (!gate.canEmitAmbient('flow-break', nowMs, {
         silent: this.isSilent(),
         panicSilent: this.isPanicSilent(),
         hasActiveCall: this.hasActiveCall(),
-        ...(level === undefined ? {} : { proactivity: level }),
+        ...pickDefined({ proactivity: level }),
         minProactivity: DEFAULT_MIN_PROACTIVITY,
         categoryCooldownMs: this.cooldownMs,
       })) {
+        this.enqueueDeferredBreak(sessionId, this.lastPulse, nowMs)
         return false
       }
     } else if (this.budget !== undefined && !this.budget.canEmit(nowMs)) {
@@ -258,11 +370,7 @@ export class FlowBreakTracker {
     }
 
     const text = BREAK_NOTICES[this.noticeCursor % BREAK_NOTICES.length] ?? BREAK_NOTICES[0]
-    const actions: readonly PetBubbleAction[] = [
-      { id: 'voice-reply', label: '语音回复', primary: true, draft: '刚忙完这一小段，陪我歇两分钟聊两句～' },
-      { id: 'quick-chat', label: '打字回', draft: '刚忙完这一小段，陪我歇两分钟聊两句～' },
-      { id: 'start-call', label: '连续通话' },
-    ]
+    const actions = buildQuickChatBubbleActions('刚忙完这一小段，陪我歇两分钟聊两句～')
     if (!this.pushNotice(sessionId, text, this.noticeTtlMs, {
       noticeId: `flow-break-${randomUUID()}`,
       actions,
@@ -274,6 +382,7 @@ export class FlowBreakTracker {
     this.noticeCursor++
     this.dailyNotices++
     this.lastNoticeAt = nowMs
+    lruSet(this.recentlyReplannedKeys, `flow-break:${sessionId}`, nowMs, 32)
     gate?.recordAmbientEmitted('flow-break', nowMs)
     this.budget?.recordEmit(nowMs)
     this.buckets.clear()
@@ -284,6 +393,8 @@ export class FlowBreakTracker {
   /** Immediately cancel any armed idle settle timer (e.g. on panic-silent or silence toggle). */
   abortPending(): void {
     this.cancelTimer()
+    this.recentlyReplannedKeys.clear()
+    drainOwnedAmbientCandidates(this.resolveAttentionGate(), 'flow-break', this.now())
   }
 
   /** Cancel any pending idle settle timer cleanly when shutting down. */

@@ -294,6 +294,18 @@ describe('W4 observation architectural upgrades', () => {
     })
     expect(zoom2.isError).toBe(false)
     expect(zoomRequests[1]).toMatchObject({ x1: 250, y1: 125, x2: 350, y2: 175 })
+    const zoomId = (JSON.parse((zoom2.value as { result: string }).result) as { zoomId: string }).zoomId
+    for (const [target, id] of [['App', 'unknown-zoom'], ['OtherApp', zoomId]] as const) {
+      const refused = await ctx.tools.execute({
+        name: 'avenlo_observe_act',
+        callId: ToolCallId(`z-refuse-${target}`),
+        arguments: { target, action: 'click', x: 50, y: 25, zoom_id: id, coordinate_space: 'image' },
+        agent,
+        signal: sig,
+      })
+      expect(refused.isError).toBe(true)
+      expect(refused.error?.message).toContain('zoom_id')
+    }
     const act = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('z-click'),
@@ -305,7 +317,7 @@ describe('W4 observation architectural upgrades', () => {
     expect(receipt.screenCoords).toEqual({ x: 550, y: 275 })
   })
 
-  it('eliminates duplicate Watch OS captures via BGRA cache and skips duplicate-frame SHA-256 on changed screenshots', async () => {
+  it('reuses Watch OS captures and distinguishes byte-identical frames from same-size edits', async () => {
     // 1. Cached watch thumb sampler captures OS buffer only once when MAD triggers includeFrame: true within TTL
     let captureCalls = 0
     let nowMs = 1_000
@@ -373,7 +385,7 @@ describe('W4 observation architectural upgrades', () => {
     expect(await monitor.sampleWatchOnce()).toBe(true)
     expect(watchSpy).toHaveBeenCalledTimes(1)
 
-    // 3. observeScreenWithAttachment cheap pre-signature deduplicates identical frames & uploads same-length mutated frames
+    // 3. observeScreenWithAttachment compares the original bytes before reusing an attachment.
     const pngA = makeTestPng(120, 80, 100)
     const pngB = makeTestPng(120, 80, 180)
     let activePng = pngA

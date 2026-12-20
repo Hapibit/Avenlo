@@ -50,7 +50,11 @@ function stopAudioElement(audio: HTMLAudioElement): void {
     if (typeof audio.pause === 'function') audio.pause()
     if (typeof audio.removeAttribute === 'function') audio.removeAttribute('src')
     if (typeof audio.load === 'function') audio.load()
-  } catch { /* 合成 DOM 或无媒体后端环境下静默忽略清理异常。 */ }
+  } catch (error) {
+    if (!(error instanceof DOMException)) {
+      console.debug('[ui-avenlo-pet] voice pack audio cleanup fallback:', error)
+    }
+  }
 }
 
 /**
@@ -75,7 +79,11 @@ export function createWebPetVoicePackPlayer(options: WebPetVoicePackOptions): We
     try {
       if (typeof current.pause === 'function') current.pause()
       current.currentTime = 0
-    } catch { /* 合成 DOM 环境下忽略只读 currentTime。 */ }
+    } catch (error) {
+      if (!(error instanceof DOMException)) {
+        console.debug('[ui-avenlo-pet] voice pack stop currentTime fallback:', error)
+      }
+    }
   }
 
   const play = (kind: WebPetVoiceClipKind, playOptions?: WebPetVoicePlayOptions): boolean => {
@@ -84,19 +92,36 @@ export function createWebPetVoicePackPlayer(options: WebPetVoicePackOptions): We
     if (playOptions?.force !== true && currentMs - lastClickAt < CLICK_SFX_THROTTLE_MS) {
       return false
     }
-    lastClickAt = currentMs
+    let created: HTMLAudioElement | undefined
     try {
       const AudioCtor = globalThis.Audio
       if (typeof AudioCtor !== 'function') return false
-      clickAudio ??= new AudioCtor(CLICK_DUCK_SFX_URL)
-      clickAudio.volume = volume
+      let audio = clickAudio
+      if (audio === undefined) {
+        created = new AudioCtor(CLICK_DUCK_SFX_URL)
+        audio = created
+      }
+      audio.volume = volume
       try {
-        clickAudio.currentTime = 0
-      } catch { /* 部分 mock Audio 只读 currentTime。 */ }
-      void Promise.resolve(clickAudio.play()).catch(() => {})
+        audio.currentTime = 0
+      } catch (error) {
+        if (!(error instanceof DOMException)) {
+          console.debug('[ui-avenlo-pet] voice pack click rewind fallback:', error)
+        }
+      }
+      const playResult = audio.play()
+      clickAudio = audio
+      lastClickAt = currentMs
+      void Promise.resolve(playResult).catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === 'NotAllowedError')) {
+          console.debug('[ui-avenlo-pet] voice pack click playback skipped:', error)
+        }
+      })
       return true
     } catch {
+      const toStop = created ?? clickAudio
       clickAudio = undefined
+      if (toStop !== undefined) stopAudioElement(toStop)
       return false
     }
   }

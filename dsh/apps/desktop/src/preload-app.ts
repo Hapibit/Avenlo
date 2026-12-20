@@ -10,11 +10,20 @@ import { syncWindowsAppearance } from './preload-windows.ts'
 import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
 import { createDesktopBrowserBridge } from './preload-browser.ts'
 import { createDesktopPetApi } from './preload-pet-control.ts'
+import { SKYDIVE_IPC, type SkydiveAction } from './skydive-protocol.ts'
 
 function createProductApi(): DshDesktopProductApi {
   return {
     protocolVersion: 1,
     pet: createDesktopPetApi(),
+    skydive: {
+      sync: state => ipcRenderer.invoke(SKYDIVE_IPC.sync, state) as Promise<{ available: boolean; shortcut: boolean }>,
+      subscribe(listener) {
+        const receive = (_event: Electron.IpcRendererEvent, action: SkydiveAction): void => { listener(action) }
+        ipcRenderer.on(SKYDIVE_IPC.action, receive)
+        return () => { ipcRenderer.off(SKYDIVE_IPC.action, receive) }
+      },
+    },
     browser: createDesktopBrowserBridge(),
     deviceInfo: () => ipcRenderer.invoke(DESKTOP_IPC.deviceInfo) as Promise<string>,
     keyboard: {
@@ -60,7 +69,7 @@ function createProductApi(): DshDesktopProductApi {
   }
 }
 
-if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+if (location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame) {
   contextBridge.exposeInMainWorld('dshOnboarding', {
     hasApiKey: () => ipcRenderer.invoke(DESKTOP_IPC.onboardingApiKey) as Promise<boolean>,
     setActive: (active: boolean) => { ipcRenderer.send(DESKTOP_IPC.onboardingActive, active) },
@@ -101,7 +110,7 @@ syncNativeTheme()
 // Main-process IPC also verifies the owning window and top frame.
 contextBridge.exposeInMainWorld('dshDesktop', location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
 
-if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+if (location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame) {
   contextBridge.exposeInMainWorld('__DSH_LOCALE__', {
     read: () => ipcRenderer.invoke(DESKTOP_IPC.localeBootstrap),
     onChange: (locale: string) => { ipcRenderer.send(DESKTOP_IPC.localeChanged, locale) },

@@ -60,6 +60,7 @@ export function createTestAgent(id = 'fixture-session', initialEvents: SessionEv
   })
   const followup = vi.fn<(message: UserMessage) => void>()
   const steer = vi.fn<(message: UserMessage) => void>()
+  let status: Agent['status'] = 'idle'
   const agent: Agent = {
     id: SessionId(id),
     tryGenerateEphemeral: async () => ({ kind: 'unavailable' }),
@@ -75,7 +76,9 @@ export function createTestAgent(id = 'fixture-session', initialEvents: SessionEv
       remove: () => false,
       splice: () => [],
     },
-    status: 'idle',
+    get status() {
+      return status
+    },
     ctx,
     cancel() {},
     whenIdle: async () => {},
@@ -92,6 +95,9 @@ export function createTestAgent(id = 'fixture-session', initialEvents: SessionEv
     events,
     followup,
     steer,
+    setStatus: (next: Agent['status']) => {
+      status = next
+    },
   }
 }
 

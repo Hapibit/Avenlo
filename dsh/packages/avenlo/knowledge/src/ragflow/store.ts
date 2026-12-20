@@ -1,16 +1,14 @@
 import { createHash } from 'node:crypto'
-import { lstat, unlink } from 'node:fs/promises'
+import { unlink } from 'node:fs/promises'
 import { extname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import type { WorkspaceKnowledgeAccess } from '../access.ts'
-import type { KnowledgeSearchOptions, KnowledgeSyncOptions } from '../store.ts'
+import type { KnowledgeSearchOptions, KnowledgeSyncOptions, WorkspaceKnowledgeAccess } from '../access.ts'
 import type {
   KnowledgeFileDetail, KnowledgeFileFormat, KnowledgeFilePage, KnowledgeSearchResponse, KnowledgeStatus,
   KnowledgeSyncSummary, KnowledgeUploadReceipt, RagflowKnowledgeReadResult, RagflowKnowledgeStatus, RagflowSource,
 } from '../types.ts'
 import {
   assertKnowledgeUploadName,
-  KNOWLEDGE_ORIGINAL_DIRECTORY,
   KnowledgeUploadError,
   publishKnowledgeOriginal,
 } from '../upload.ts'
@@ -299,14 +297,12 @@ export class RagflowWorkspaceStore implements WorkspaceKnowledgeAccess {
           stream.enqueue(chunk)
         },
       }), { signal }) ?? null
-      const localTarget = join(this.workspaceRoot, KNOWLEDGE_ORIGINAL_DIRECTORY, name)
-      const existedBefore = await lstat(localTarget).then(() => true, () => false)
-      const { path, size, sha256 } = await publishKnowledgeOriginal(this.workspaceRoot, this.maxFileBytes, { ...upload, body })
+      const { path, size, sha256, created } = await publishKnowledgeOriginal(this.workspaceRoot, this.maxFileBytes, { ...upload, body })
         .finally(() => {
           if (body !== null && !body.locked) void body.cancel().catch(() => undefined)
         })
       const rollbackCreatedOriginal = async (): Promise<void> => {
-        if (existedBefore) return
+        if (!created) return
         await unlink(join(this.workspaceRoot, path)).catch((unlinkError: unknown) => {
           if ((unlinkError as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return
           upload.reportIncomplete(unlinkError)

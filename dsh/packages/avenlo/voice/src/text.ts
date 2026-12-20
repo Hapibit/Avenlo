@@ -41,12 +41,8 @@ export function lastAssistantTextForTurn(events: readonly SessionEvent[], turn: 
 }
 
 const TRAILING_CLOSERS = /^[”’"'）)】\]}]+/u
-const SOURCE_SECTION_HEADER = new RegExp(
-  '^\\s*(?:#{1,6}\\s*)?(?:\\*\\*|__)?(?:'
-  + '来源|参考(?:来源|资料|链接)|资料来源|引用来源|相关链接|延伸阅读|Sources?|References?|Links?'
-  + ')(?:\\*\\*|__)?\\s*(?:[：:].*)?$',
-  'iu',
-)
+const SOURCE_KEYWORD_ALT = '来源|参考(?:来源|资料|链接)|资料来源|引用来源|相关链接|延伸阅读|Sources?|References?|Links?'
+const SOURCE_SECTION_HEADER = new RegExp(`^\\s*(?:#{1,6}\\s*)?(?:\\*\\*|__)?(?:${SOURCE_KEYWORD_ALT})(?:\\*\\*|__)?\\s*(?:[：:].*)?$`, 'iu')
 const NON_PROSE_LINE = /^(?:[ \t]*#{1,6}\s|[ \t]*>|[ \t]*(?:[-*+]\s|\d+[.)]\s)| {4}|\t)|\|/u
 const SPOKEN_LABEL = /^(?:#{1,6}\s+)?(口述答案|口头回答|口头结论|语音摘要|答案|结论)\s*(?:[：:]\s*(.*))?$/u
 const CODE_BLOCK = /```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/gu
@@ -189,12 +185,7 @@ function matchLeadingSpokenOpenTag(raw: string): { readonly bodyStart: number } 
   return { bodyStart: trimOffset + tagMatch.index + tagMatch[0].length }
 }
 
-const STREAMING_SOURCE_COLON_HEADER = new RegExp(
-  '^\\s*(?:#{1,6}\\s*)?(?:\\*\\*|__)?(?:'
-  + '来源|参考(?:来源|资料|链接)|资料来源|引用来源|相关链接|延伸阅读|Sources?|References?|Links?'
-  + ')(?:\\*\\*|__)?\\s*[：:]',
-  'iu',
-)
+const STREAMING_SOURCE_COLON_HEADER = new RegExp(`^\\s*(?:#{1,6}\\s*)?(?:\\*\\*|__)?(?:${SOURCE_KEYWORD_ALT})(?:\\*\\*|__)?\\s*[：:]`, 'iu')
 
 function findImplicitSpokenTagClose(body: string, complete: boolean): number | undefined {
   const blankLinePattern = /\r?\n[ \t]*\r?\n/gu
@@ -222,21 +213,19 @@ function findImplicitSpokenTagClose(body: string, complete: boolean): number | u
  * @param raw - Completed assistant message text.
  * @returns Selected spoken text and source kind, or `undefined` when unlabelled and multi-paragraph.
  */
+function summarizeSpokenTagBody(rawBody: string): { text: string; source: 'label' } | undefined {
+  const condensed = extractSpokenSummary(stripSpokenMarkdown(rawBody), { maxChars: 220, maxSentences: 3 })
+  return condensed && /[\p{L}\p{N}]/u.test(condensed) ? { text: condensed, source: 'label' } : undefined
+}
+
 export function selectSessionSpokenAnswer(raw: string): { text: string; source: 'label' | 'short' } | undefined {
   const tagged = SPOKEN_TAG_BLOCK.exec(raw)
-  if (tagged !== null) {
-    const stripped = stripSpokenMarkdown(tagged[1])
-    const condensed = extractSpokenSummary(stripped, { maxChars: 220, maxSentences: 3 })
-    return condensed && /[\p{L}\p{N}]/u.test(condensed) ? { text: condensed, source: 'label' } : undefined
-  }
+  if (tagged !== null) return summarizeSpokenTagBody(tagged[1])
   const openTag = matchLeadingSpokenOpenTag(raw)
   if (openTag !== undefined) {
     const unclosedBody = raw.slice(openTag.bodyStart)
     const implicitEnd = findImplicitSpokenTagClose(unclosedBody, true)
-    const boundedBody = implicitEnd === undefined ? unclosedBody : unclosedBody.slice(0, implicitEnd)
-    const stripped = stripSpokenMarkdown(boundedBody)
-    const condensed = extractSpokenSummary(stripped, { maxChars: 220, maxSentences: 3 })
-    return condensed && /[\p{L}\p{N}]/u.test(condensed) ? { text: condensed, source: 'label' } : undefined
+    return summarizeSpokenTagBody(implicitEnd === undefined ? unclosedBody : unclosedBody.slice(0, implicitEnd))
   }
   const paragraphs = raw.replace(CODE_BLOCK, '\n\n').split(/\r?\n[ \t]*\r?\n/u).map(value => value.trimEnd()).filter(Boolean)
   const distinctSpeech = new Set<string>()
@@ -363,10 +352,7 @@ export function extractSpokenSummary(
   const maxSentences = Math.max(1, options.maxSentences ?? 3)
   const tagged = SPOKEN_TAG_BLOCK.exec(raw)
   const sourceText = tagged === null ? raw : stripSpokenMarkdown(tagged[1])
-  const withoutCode = sourceText
-    .replace(/```[\s\S]*?(?:```|$)/gu, '\n')
-    .replace(/~~~[\s\S]*?(?:~~~|$)/gu, '\n')
-    .replace(SPOKEN_TAG_TOKEN, ' ')
+  const withoutCode = sourceText.replace(CODE_BLOCK, '\n').replace(SPOKEN_TAG_TOKEN, ' ')
   let summary = ''
   let count = 0
   for (const paragraph of spokenParagraphs(withoutCode)) {
@@ -533,12 +519,14 @@ export class SentenceChunker {
         }
         break
       }
-      let cutEnd = match.index + match.char.length
-      const closerMatch = TRAILING_CLOSERS.exec(this.buffer.slice(cutEnd))
-      if (closerMatch) cutEnd += closerMatch[0].length
+      const closerEnd = (index: number, tokenLen: number): number => {
+        const end = index + tokenLen
+        const closerMatch = TRAILING_CLOSERS.exec(this.buffer.slice(end))
+        return closerMatch ? end + closerMatch[0].length : end
+      }
+      const cutEnd = closerEnd(match.index, match.char.length)
       const candidate = this.buffer.slice(0, cutEnd)
-      const isNewline = match.char === '\n'
-      const threshold = isNewline ? Math.min(2, this.minChars) : this.minChars
+      const threshold = match.char === '\n' ? Math.min(2, this.minChars) : this.minChars
       if (countMeaningfulChars(candidate) < threshold) {
         // Look ahead for a later boundary once combined text reaches the minimum size.
         let searchFrom = cutEnd
@@ -547,9 +535,7 @@ export class SentenceChunker {
         while (searchFrom < this.buffer.length) {
           const nextMatch = findSentenceTerminator(this.buffer, searchFrom)
           if (!nextMatch) break
-          let end = nextMatch.index + nextMatch.char.length
-          const nextCloser = TRAILING_CLOSERS.exec(this.buffer.slice(end))
-          if (nextCloser) end += nextCloser[0].length
+          const end = closerEnd(nextMatch.index, nextMatch.char.length)
           mergedSentenceEnd = nextMatch.sentenceEnd
           if (countMeaningfulChars(this.buffer.slice(0, end)) >= this.minChars) {
             mergedEnd = end
@@ -648,42 +634,13 @@ const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/gu
 const LINE_BREAK_RE = /\r?\n/u
 const BARE_URL_START_STICKY_RE = /(?:https?:\/\/|www\.)/iuy
 const NON_PROSE_PREFIX_STICKY_RE = /(?:[ \t]*#{1,6}\s|[ \t]*>|[ \t]*(?:[-*+]\s|\d+[.)]\s)| {4}|\t)/uy
-const STREAMING_SOURCE_COLON_STICKY_RE = new RegExp(
-  '[ \\t]*(?:#{1,6}\\s*)?(?:\\*\\*|__)?(?:'
-  + '来源|参考(?:来源|资料|链接)|资料来源|引用来源|相关链接|延伸阅读|Sources?|References?|Links?'
-  + ')(?:\\*\\*|__)?\\s*[：:]',
-  'iuy',
-)
+const STREAMING_SOURCE_COLON_STICKY_RE = new RegExp(`[ \\t]*(?:#{1,6}\\s*)?(?:\\*\\*|__)?(?:${SOURCE_KEYWORD_ALT})(?:\\*\\*|__)?\\s*[：:]`, 'iuy')
+const CLOSING_QUOTE_BRACKET_CODES: ReadonlySet<number> = new Set([0x201d, 0x2019, 0x22, 0x27, 0x29, 0xff09, 0x5d, 0x3011])
+const BARE_URL_STOP_CODES: ReadonlySet<number> = new Set([0x3002, 0xff01, 0xff1f, 0xff1b, 0xff0c, 0x3001, 0xff09, 0x29, 0x3011, 0x5d, 0x3e])
 
-function isAsciiWhitespaceCode(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
-    || code === 0x0b || code === 0x0c || code === 0x00a0 || code === 0x3000
-}
-
-function isClosingQuoteOrBracketCode(code: number): boolean {
-  return code === 0x201d // ”
-    || code === 0x2019 // ’
-    || code === 0x22 // "
-    || code === 0x27 // '
-    || code === 0x29 // )
-    || code === 0xff09 // ）
-    || code === 0x5d // ]
-    || code === 0x3011 // 】
-}
-
-function isBareUrlStopCode(code: number): boolean {
-  return isAsciiWhitespaceCode(code)
-    || code === 0x3002 // 。
-    || code === 0xff01 // ！
-    || code === 0xff1f // ？
-    || code === 0xff1b // ；
-    || code === 0xff0c // ，
-    || code === 0x3001 // 、
-    || code === 0xff09 // ）
-    || code === 0x29 // )
-    || code === 0x3011 // 】
-    || code === 0x5d // ]
-    || code === 0x3e // >
+function matchStickyLinePrefix(re: RegExp, body: string, lineStart: number): number {
+  re.lastIndex = lineStart
+  return re.test(body) ? re.lastIndex : -1
 }
 
 function safeStreamingCut(body: string, from: number, mode: 'tag' | 'prefix'): number {
@@ -772,7 +729,7 @@ function safeStreamingCut(body: string, from: number, mode: 'tag' | 'prefix'): n
       }
     }
     if (inBareUrl) {
-      if (isBareUrlStopCode(c0) || /\s/u.test(body.charAt(i))) inBareUrl = false
+      if (BARE_URL_STOP_CODES.has(c0) || /\s/u.test(body.charAt(i))) inBareUrl = false
       else continue
     }
     if (c0 === 0x5b && linkParenDepth === 0) {
@@ -794,41 +751,33 @@ function safeStreamingCut(body: string, from: number, mode: 'tag' | 'prefix'): n
     }
     if (inBracket) continue
     const hasNext = i + 1 < limit
+    const nextChar = hasNext ? body.charAt(i + 1) : ''
     const nextCode = hasNext ? body.charCodeAt(i + 1) : -1
     const isCjkStop = c0 === 0x3002 || c0 === 0xff01 || c0 === 0xff1f || c0 === 0xff1b
     let isSafeSoftClause = false
-    const isAsciiCommaSpace = c0 === 0x2c && hasNext && (isAsciiWhitespaceCode(nextCode) || /\s/u.test(body.charAt(i + 1)))
-    if (c0 === 0xff0c || c0 === 0xff1a || c0 === 0x3001 || isAsciiCommaSpace) {
+    if (c0 === 0xff0c || c0 === 0xff1a || c0 === 0x3001 || (c0 === 0x2c && hasNext && /\s/u.test(nextChar))) {
       if (!(linePipeIdx !== -1 && linePipeIdx <= i)) {
         if (!linePrefixChecked) {
           linePrefixChecked = true
-          NON_PROSE_PREFIX_STICKY_RE.lastIndex = lineStart
-          if (NON_PROSE_PREFIX_STICKY_RE.test(body)) {
-            lineNonProseEnd = NON_PROSE_PREFIX_STICKY_RE.lastIndex
-          }
+          lineNonProseEnd = matchStickyLinePrefix(NON_PROSE_PREFIX_STICKY_RE, body, lineStart)
         }
-        const isNonProse = lineNonProseEnd !== -1 && lineNonProseEnd <= i + 1
-        if (!isNonProse) {
+        if (lineNonProseEnd === -1 || lineNonProseEnd > i + 1) {
           if (!lineSourceChecked) {
             lineSourceChecked = true
-            STREAMING_SOURCE_COLON_STICKY_RE.lastIndex = lineStart
-            if (STREAMING_SOURCE_COLON_STICKY_RE.test(body)) {
-              lineSourceEnd = STREAMING_SOURCE_COLON_STICKY_RE.lastIndex
-            }
+            lineSourceEnd = matchStickyLinePrefix(STREAMING_SOURCE_COLON_STICKY_RE, body, lineStart)
           }
-          const isSourceHeader = lineSourceEnd !== -1 && lineSourceEnd <= i + 1
-          isSafeSoftClause = !isSourceHeader
+          isSafeSoftClause = lineSourceEnd === -1 || lineSourceEnd > i + 1
         }
       }
     }
     const isDotSeparator = c0 === 0x2e
       && hasNext
-      && (isAsciiWhitespaceCode(nextCode) || isClosingQuoteOrBracketCode(nextCode) || /\s/u.test(body.charAt(i + 1)))
+      && (CLOSING_QUOTE_BRACKET_CODES.has(nextCode) || /\s/u.test(nextChar))
       && !isProtectedAbbreviationDot(body, i)
     const isAsciiStop = ((c0 === 0x21 || c0 === 0x3f) && nextCode !== 0x21 && nextCode !== 0x3f) || isDotSeparator
     if (isCjkStop || isSafeSoftClause || isAsciiStop) {
       let end = i + 1
-      while (end < limit && isClosingQuoteOrBracketCode(body.charCodeAt(end))) end += 1
+      while (end < limit && CLOSING_QUOTE_BRACKET_CODES.has(body.charCodeAt(end))) end += 1
       lastSafe = end
       i = end - 1
     }

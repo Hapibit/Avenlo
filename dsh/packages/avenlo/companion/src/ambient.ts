@@ -1,6 +1,20 @@
 /** 搭子零 Token 快层实时日常推演（只读纯计算，不推进状态或写盘）。 */
 import { builtinDayPlan, type DayPlan, type DiaryEntry, type HomeSchedule, type PromiseItem } from './life.ts'
 import type { BodyOverview } from './body-state.ts'
+import { forecastDaySchedule, type Day8ScheduleForecast, type ForecastBodyInput } from './schedule-forecast.ts'
+import {
+  classifyCompanionMoodTone,
+  dayEndMs,
+  fnv1aHash,
+  formatMinutesClock,
+  isCompanionLifeVisible,
+  isCompanionPromiseVisible,
+  isNapActivityText,
+  isNightSleepActivityText,
+  isSafeRoleText,
+  localDay,
+  parseClockMinutes,
+} from './shared.ts'
 import type { CompanionAmbientNow, CompanionAmbientPromiseItem, CompanionAmbientTimelineItem } from './types.ts'
 
 /** `computeAmbientNow` 所需的最小生活切片输入（兼容完整 `LifeOverview` 与零全量克隆切片）。 */
@@ -51,9 +65,43 @@ function quantizeBodySignals(body: AmbientBodyInput): QuantizedBodyCue {
 }
 
 function classifyDiaryTone(moodLabel: string): AmbientLifeCue['diaryTone'] {
-  if (/累|困|倦|低落|难受|烦|焦虑|疲/u.test(moodLabel)) return 'need_soft'
-  if (/开心|轻快|满足|期待|愉快|兴奋|明朗/u.test(moodLabel)) return 'upbeat'
-  return ''
+  const tone = classifyCompanionMoodTone(moodLabel)
+  return tone === 'fatigue' ? 'need_soft' : tone === 'positive' ? 'upbeat' : ''
+}
+
+function buildForecastBodyFromAmbient(body: AmbientBodyInput): ForecastBodyInput {
+  const energy = body.derived.find(metric => metric.key === 'energy')?.value
+  const valence = body.derived.find(metric => metric.key === 'valence')?.value
+  const irritability = body.derived.find(metric => metric.key === 'irritability')?.value
+  return {
+    enabled: true,
+    phase: body.phase,
+    symptoms: body.symptoms,
+    energy,
+    valence,
+    irritability,
+  }
+}
+
+function subtractOccupiedSpans(
+  span: readonly [number, number],
+  occupied: readonly { readonly startMin: number; readonly endMin: number }[],
+): [number, number][] {
+  let pieces: [number, number][] = [[span[0], span[1]]]
+  for (const item of occupied) {
+    const next: [number, number][] = []
+    for (const [s, e] of pieces) {
+      if (item.endMin <= s || item.startMin >= e) {
+        next.push([s, e])
+      } else {
+        if (item.startMin > s) next.push([s, item.startMin])
+        if (item.endMin < e) next.push([item.endMin, e])
+      }
+    }
+    pieces = next
+    if (pieces.length === 0) break
+  }
+  return pieces.filter(([s, e]) => e - s > 0)
 }
 
 function extractAmbientLifeCue(
@@ -72,7 +120,7 @@ function extractAmbientLifeCue(
   let latestDiaryDate = ''
   let latestCreatedAt = -1
   for (const entry of overview.diary ?? []) {
-    if (!isLifeVisible(entry.source, entry.visibility, sessionId)) continue
+    if (!isCompanionLifeVisible(entry.source, entry.visibility, sessionId)) continue
     if (entry.date > day) continue
     if (entry.date > latestDiaryDate || (entry.date === latestDiaryDate && entry.createdAt > latestCreatedAt)) {
       latestDiaryDate = entry.date
@@ -91,13 +139,22 @@ function pickSceneLocation(
   day: string,
   index: number,
   bodyCue: QuantizedBodyCue,
+  cooledLocations?: ReadonlySet<string>,
 ): string {
-  const hash = (dayHash(day) + index) >>> 0
-  const pick = (choices: readonly [string, ...string[]]): string => choices[hash % choices.length] ?? choices[0]
-  if (isSleepText(blockText)) {
+  const hash = (fnv1aHash(day) + index) >>> 0
+  const pick = (choices: readonly [string, ...string[]]): string => {
+    const preferred = choices[hash % choices.length] ?? choices[0]
+    if (cooledLocations === undefined || cooledLocations.size === 0 || !cooledLocations.has(preferred)) {
+      return preferred
+    }
+    const fresh = choices.filter(loc => !cooledLocations.has(loc))
+    if (fresh.length === 0) return preferred
+    return fresh[hash % fresh.length] ?? preferred
+  }
+  if (isNightSleepActivityText(blockText)) {
     return pick(['卧室床边', '虚拟小屋'])
   }
-  if (isNapText(blockText)) {
+  if (isNapActivityText(blockText)) {
     return pick(['客厅沙发角', '卧室床边', '阳台绿植角'])
   }
   if (/散步|出门|走走|逛/u.test(blockText)) {
@@ -147,7 +204,7 @@ function pickFallbackMoment(
     { activity: '在客厅听会儿轻音乐', location: '客厅沙发角' },
     { activity: '在厨房泡杯热茶歇口气', location: '厨房操作台' },
   ]
-  const index = ((dayHash(day) + hour) >>> 0) % pool.length
+  const index = ((fnv1aHash(day) + hour) >>> 0) % pool.length
   return pool[index] ?? pool[0]
 }
 
@@ -175,61 +232,16 @@ const routineFlavorVariants: Readonly<Record<string, readonly string[]>> = {
   晚间休闲: ['挑一部短片或听整张唱片，惬意放空。', '边听歌边随手涂写几笔，享受晚间清净。', '不设目标地歇歇神，让夜晚轻柔收尾。'],
 }
 
-function pad2(value: number): string {
-  return String(value).padStart(2, '0')
-}
-
-function localDay(now: number): string {
-  const date = new Date(now)
-  return `${String(date.getFullYear()).padStart(4, '0')}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
-}
-
-function dayEndMs(now: number): number {
-  const date = new Date(now)
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 23, 59, 59, 999).getTime()
-}
-
-function dayHash(day: string): number {
-  let hash = 2166136261
-  for (let i = 0; i < day.length; i++) {
-    hash ^= day.charCodeAt(i)
-    hash = Math.imul(hash, 16777619)
-  }
-  return hash >>> 0
-}
-
-function parseClockMinutes(clock: string, isEnd = false): number | null {
-  const match = /^(\d{1,2}):(\d{2})$/u.exec(clock.trim())
-  if (!match) return null
-  const hour = Number(match[1])
-  const minute = Number(match[2])
-  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute > 59 || hour > 24 || (hour === 24 && (!isEnd || minute !== 0))) {
-    return null
-  }
-  return hour * 60 + minute
-}
-
 function hourToClock(hour: number): string {
-  const total = Math.max(0, Math.min(24 * 60, Math.round(hour * 60)))
-  const hh = Math.floor(total / 60)
-  const mm = total % 60
-  return `${pad2(hh)}:${pad2(mm)}`
-}
-
-function isSleepText(text: string): boolean {
-  return /睡觉|睡眠|入睡|熬夜|睡觉中|睡着|就寝/u.test(text)
-}
-
-function isNapText(text: string): boolean {
-  return /小憩|午睡|午休/u.test(text)
+  return formatMinutesClock(hour * 60)
 }
 
 function classifyResting(title: string, kind: CompanionAmbientTimelineItem['kind'], spanMinutes: number, minuteOfDay: number, body: AmbientBodyInput): 'awake' | 'nap' | 'sleep' {
   if (body.physical.sleeping) {
     return body.physical.sleepMode === 'nap' ? 'nap' : 'sleep'
   }
-  if (isNapText(title)) return 'nap'
-  if (isSleepText(title)) return 'sleep'
+  if (isNapActivityText(title)) return 'nap'
+  if (isNightSleepActivityText(title)) return 'sleep'
   if (kind === 'rest') {
     if (spanMinutes <= 180 && minuteOfDay >= 11 * 60 && minuteOfDay <= 16 * 60) return 'nap'
     return 'sleep'
@@ -237,19 +249,13 @@ function classifyResting(title: string, kind: CompanionAmbientTimelineItem['kind
   return 'awake'
 }
 
-function isLifeVisible(source: string | undefined, visibility: 'companion-role' | undefined, sessionId?: string): boolean {
-  if (sessionId === undefined) return true
-  return source === sessionId || source === 'owner-ui' || source === 'builtin-default' || source === 'companion-role' || visibility === 'companion-role'
-}
-
 function pickPlanForDay(overview: AmbientLifeInput, day: string, sessionId?: string): DayPlan | null {
-  if (overview.today !== null && overview.today.date === day && overview.today.items.length > 0
-    && isLifeVisible(overview.today.source, overview.today.visibility, sessionId)) return overview.today
-  if (overview.tomorrow !== undefined && overview.tomorrow !== null && overview.tomorrow.date === day && overview.tomorrow.items.length > 0
-    && isLifeVisible(overview.tomorrow.source, overview.tomorrow.visibility, sessionId)) return overview.tomorrow
-  const historical = overview.history?.find(item => item.date === day && item.items.length > 0
-    && isLifeVisible(item.source, item.visibility, sessionId))
-  return historical ?? null
+  for (const plan of [overview.today, overview.tomorrow ?? null, ...(overview.history ?? [])]) {
+    if (plan !== null && plan.date === day && plan.items.length > 0 && isCompanionLifeVisible(plan.source, plan.visibility, sessionId)) {
+      return plan
+    }
+  }
+  return null
 }
 
 const genericDailyFlavors: readonly string[] = [
@@ -269,10 +275,10 @@ function varyTitle(
 ): string {
   const trimmed = title.trim()
   if (trimmed.length === 0) return trimmed
-  const hash = (dayHash(day) + index) >>> 0
-  if (!isSleepText(trimmed)) {
+  const hash = (fnv1aHash(day) + index) >>> 0
+  if (!isNightSleepActivityText(trimmed)) {
     if (bodyCue.sleepy || bodyCue.lowEnergy) {
-      const gentleChoices = isNapText(trimmed)
+      const gentleChoices = isNapActivityText(trimmed)
         ? ['安心多歇一会儿', '盖好薄毯闭眼养神']
         : /散步|出门/u.test(trimmed)
           ? ['放缓步子就近透口气', '只在阳台吹风活动下']
@@ -300,7 +306,7 @@ function varyTitle(
     const flavor = genericDailyFlavors[hash % genericDailyFlavors.length]
     base = flavor === undefined ? trimmed : `${trimmed} · ${flavor}`
   }
-  if (!isSleepText(trimmed) && !isNapText(trimmed)) {
+  if (!isNightSleepActivityText(trimmed) && !isNapActivityText(trimmed)) {
     if (lifeCue.hasDuePromises && index % 3 === 1) {
       return `${base} · 记着今日小约定`
     }
@@ -321,9 +327,13 @@ function synthesizeRoutineTimeline(
   bodyCue: QuantizedBodyCue,
   lifeCue: AmbientLifeCue,
   sessionId?: string,
+  forecast?: Day8ScheduleForecast,
 ): CompanionAmbientTimelineItem[] {
   const { schedule } = overview
-  const useSchedule = isLifeVisible(schedule.source, schedule.visibility, sessionId)
+  const useSchedule = isCompanionLifeVisible(schedule.source, schedule.visibility, sessionId)
+  const cooledLocations = forecast !== undefined && forecast.cooledLocations.length > 0
+    ? new Set(forecast.cooledLocations)
+    : undefined
   const entries: { startMin: number; endMin: number; title: string; location: string; kind: CompanionAmbientTimelineItem['kind'] }[] = []
 
   if (useSchedule) {
@@ -332,37 +342,46 @@ function synthesizeRoutineTimeline(
       const endMin = Math.round(block.end * 60)
       if (endMin <= startMin || startMin < 0 || endMin > 1440) continue
       const title = varyTitle(block.text, day, idx, bodyCue, lifeCue)
-      const kind: CompanionAmbientTimelineItem['kind'] = isSleepText(block.text) || isNapText(block.text) ? 'rest' : 'routine'
-      const location = pickSceneLocation(block.text, day, idx, bodyCue)
+      const kind: CompanionAmbientTimelineItem['kind'] = isNightSleepActivityText(block.text) || isNapActivityText(block.text) ? 'rest' : 'routine'
+      const location = pickSceneLocation(block.text, day, idx, bodyCue, cooledLocations)
       entries.push({ startMin, endMin, title, location, kind })
     }
 
-    // 根据作息睡眠起止补全夜间休息时段，确保 24h 时间轴连续。
-    const wakeMin = Math.round(schedule.wakeHour * 60)
-    const sleepMin = Math.round(schedule.sleepHour * 60)
+    // 根据作息睡眠起止按差集裁剪并补全夜间休息时段，支持跨午夜作息（如 01:00–09:00）零空白。
+    const wakeMin = Math.round((forecast?.sampleDays ? forecast.predictedWakeHour : schedule.wakeHour) * 60)
+    const rawSleepHour = forecast?.sampleDays ? forecast.predictedSleepHour : schedule.sleepHour
+    const sleepMin = Math.round((rawSleepHour === 24 ? 0 : rawSleepHour) * 60)
     const sleepSpans: readonly [number, number][] = sleepMin === wakeMin
       ? []
       : sleepMin < wakeMin
         ? [[sleepMin, wakeMin]]
         : [[sleepMin, 1440], [0, wakeMin]]
 
-    for (const [s, e] of sleepSpans) {
-      if (e - s <= 0) continue
-      const overlapped = entries.some(item => item.startMin < e && item.endMin > s)
-      if (!overlapped) {
+    const occupied = [...entries]
+    for (const span of sleepSpans) {
+      if (span[1] - span[0] <= 0) continue
+      for (const [s, e] of subtractOccupiedSpans(span, occupied)) {
         entries.push({ startMin: s, endMin: e, title: '睡眠休息', location: '卧室床边', kind: 'rest' })
+      }
+    }
+    if (sleepMin > 0 && sleepMin < wakeMin) {
+      const covered = [...entries]
+      for (const nightSpan of [[0, sleepMin], [23 * 60, 1440]] as const) {
+        for (const [s, e] of subtractOccupiedSpans(nightSpan, covered)) {
+          entries.push({ startMin: s, endMin: e, title: '晚间自由时光', location: '客厅窗边', kind: 'routine' })
+        }
       }
     }
   }
 
   if (entries.length === 0) {
-    const fallback = builtinDayPlan(day, now)
+    const fallback = builtinDayPlan(day, now, forecast === undefined ? undefined : { forecast })
     return fallback.items.map((item, idx) => ({
       title: varyTitle(item.activity, day, idx, bodyCue, lifeCue),
-      location: item.location || pickSceneLocation(item.activity, day, idx, bodyCue),
+      location: item.location || pickSceneLocation(item.activity, day, idx, bodyCue, cooledLocations),
       start: item.start,
       end: item.end,
-      kind: isSleepText(item.activity) || isNapText(item.activity) ? 'rest' : 'routine',
+      kind: isNightSleepActivityText(item.activity) || isNapActivityText(item.activity) ? 'rest' : 'routine',
       active: false,
     }))
   }
@@ -384,8 +403,7 @@ function buildDuePromises(overview: AmbientLifeInput, day: string, endOfDayMs: n
   }
   return (overview.promises ?? [])
     .filter(item => item.status === 'pending' && (item.dueAt === 0 || item.dueAt <= endOfDayMs)
-      && (sessionId === undefined || item.source === 'owner-ui' || item.source === sessionId
-        || item.conversation === sessionId || item.conversation === ''))
+      && isCompanionPromiseVisible(item, sessionId))
     .sort((a, b) => (a.dueAt === 0 ? Number.MAX_SAFE_INTEGER : a.dueAt)
       - (b.dueAt === 0 ? Number.MAX_SAFE_INTEGER : b.dueAt) || a.createdAt - b.createdAt)
     .slice(0, 2)
@@ -425,16 +443,40 @@ export function computeAmbientNow(
   const duePromises = buildDuePromises(overview, day, dayEndMs(safeNow), sessionId)
   const lifeCue = extractAmbientLifeCue(overview, day, duePromises, sessionId)
 
+  const visibleHistory = plan === null && overview.history !== undefined && overview.history.length > 0
+    ? overview.history.filter(item =>
+      item.date < day
+      && isCompanionLifeVisible(item.source, item.visibility, sessionId)
+      && isSafeRoleText([item.title, item.mood, ...item.items.flatMap(slot => [slot.activity, slot.location, slot.detail])]))
+    : []
+  const safeFallbackDiaries = overview.diary?.filter(entry =>
+    entry.date < day
+    && isCompanionLifeVisible(entry.source, entry.visibility, sessionId)
+    && isSafeRoleText([entry.text, entry.moodLabel]))
+  const safeFallbackPromises = overview.promises?.filter(item =>
+    isCompanionPromiseVisible(item, sessionId)
+    && isSafeRoleText([item.text]))
+  const fallbackForecast = visibleHistory.length > 0
+    ? forecastDaySchedule({
+      targetDate: day,
+      schedule: overview.schedule,
+      recentPlans: visibleHistory,
+      recentDiaries: safeFallbackDiaries,
+      promises: safeFallbackPromises,
+      body: buildForecastBodyFromAmbient(body),
+    })
+    : undefined
+
   const rawTimeline: CompanionAmbientTimelineItem[] = plan !== null
     ? plan.items.map((item, idx) => ({
       title: item.activity.slice(0, 60),
       location: item.location || pickSceneLocation(item.activity, day, idx, bodyCue),
       start: item.start,
       end: item.end,
-      kind: isSleepText(item.activity) || isNapText(item.activity) ? 'rest' : 'plan',
+      kind: isNightSleepActivityText(item.activity) || isNapActivityText(item.activity) ? 'rest' : 'plan',
       active: false,
     }))
-    : synthesizeRoutineTimeline(overview, day, safeNow, bodyCue, lifeCue, sessionId)
+    : synthesizeRoutineTimeline(overview, day, safeNow, bodyCue, lifeCue, sessionId, fallbackForecast)
 
   let currentIndex = -1
   let currentSpan = 60
@@ -455,7 +497,7 @@ export function computeAmbientNow(
   const fallbackMoment = pickFallbackMoment(day, date.getHours(), bodyCue)
   const activity = current?.title ?? (body.physical.sleeping ? '睡眠休息' : fallbackMoment.activity)
   const location = current?.location || (body.physical.sleeping ? '卧室床边' : (fallbackMoment.location || defaultFallbackScene))
-  const start = current?.start ?? `${pad2(date.getHours())}:00`
+  const start = current?.start ?? hourToClock(date.getHours())
   const end = current?.end ?? hourToClock(date.getHours() + 1)
   const resting = current !== undefined
     ? classifyResting(current.title, current.kind, currentSpan, minuteOfDay, body)

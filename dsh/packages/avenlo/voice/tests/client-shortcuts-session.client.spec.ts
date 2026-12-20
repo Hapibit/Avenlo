@@ -265,18 +265,23 @@ describe('voice client shortcuts and session resolution', () => {
     })
 
     const dialA = a.start()
-    const dialB = b.start()
-    expect(phaseHistory).toEqual([[true, false], [true, true]])
+    expect(phaseHistory).toEqual([[true, false]])
+    await controls.hangUp('call-b')
+    expect(stopA).not.toHaveBeenCalled()
+    expect(stopB).not.toHaveBeenCalled()
     await controls.hangUp('call-a')
     expect(stopA).toHaveBeenCalledOnce()
     expect(stopB).not.toHaveBeenCalled()
     expect(toggleA).not.toHaveBeenCalled()
-    expect(phaseHistory.at(-1)).toEqual([false, true])
+    expect(phaseHistory.at(-1)).toEqual([false, false])
     await controls.hangUp('call-a')
     expect(stopA).toHaveBeenCalledOnce()
 
+    const dialB = b.start()
+    expect(phaseHistory.at(-1)).toEqual([false, true])
     unsubscribe()
     await controls.hangUp('call-b')
+    expect(stopB).toHaveBeenCalledOnce()
     expect(phaseHistory).toHaveLength(3)
     releaseStatus()
     await Promise.all([dialA, dialB])
@@ -342,5 +347,42 @@ describe('voice client shortcuts and session resolution', () => {
 
     await ctx.fiber.dispose()
     expect(disposedCount).toBe(1)
+  })
+
+  it('treats pet-owned calls as active in composerVoiceControls, Escape, and cross-session Ctrl+Shift+L while isolating skydive calls', async () => {
+    mounted = mountClient({
+      'pet-s': { id: 'pet-s', retainedBy: {} },
+      'idle-main': { id: 'idle-main', retainedBy: { mainView: 1 } },
+    })
+    const controls = mounted.ctx.get('composerVoiceControls')
+    expect(controls).toBeDefined()
+    if (controls === undefined) throw new Error('Composer voice controls missing')
+
+    const petSession = mounted.control.sessionOf('pet-s')
+    Object.defineProperty(petSession, 'callOwner', { value: 'pet', configurable: true })
+    const petState = { ...petSession.snapshot, phase: 'listening' as const }
+    vi.spyOn(petSession, 'snapshot', 'get').mockReturnValue(petState)
+    const petStop = vi.spyOn(petSession, 'stop').mockResolvedValue()
+    const petToggle = vi.spyOn(petSession, 'toggle').mockResolvedValue()
+    const idleMainToggle = vi.spyOn(mounted.control.sessionOf('idle-main'), 'toggle').mockResolvedValue()
+    expect(controls.isActive('pet-s')).toBe(true)
+    await controls.hangUp('pet-s')
+    expect(petStop).toHaveBeenCalledOnce()
+
+    // Pressing Ctrl+Shift+L while viewing idle-main toggles the active shared pet call instead of starting a second call.
+    const hotkey = new KeyboardEvent('keydown', { key: 'L', ctrlKey: true, shiftKey: true, cancelable: true })
+    window.dispatchEvent(hotkey)
+    expect(hotkey.defaultPrevented).toBe(true)
+    expect(petToggle).toHaveBeenCalledOnce()
+    expect(idleMainToggle).not.toHaveBeenCalled()
+
+    const skySession = mounted.control.sessionOf('sky-s')
+    Object.defineProperty(skySession, 'callOwner', { value: 'skydive', configurable: true })
+    const skyState = { ...skySession.snapshot, phase: 'listening' as const }
+    vi.spyOn(skySession, 'snapshot', 'get').mockReturnValue(skyState)
+    const skyStop = vi.spyOn(skySession, 'stop').mockResolvedValue()
+    expect(controls.isActive('sky-s')).toBe(false)
+    await controls.hangUp('sky-s')
+    expect(skyStop).not.toHaveBeenCalled()
   })
 })

@@ -418,6 +418,13 @@ it('verifies refactored Plugin Center (Installed/Built-in/MCP), Companion, Memor
   await page.waitForTimeout(450)
   expect(await measureOverflow(page)).toBeLessThanOrEqual(0)
   if (shotDir) await page.screenshot({ path: join(shotDir, 'plugin-7-settings-memory-dark.png') })
+  const obsSettingsBtn = dlg.getByRole('button', { name: '电脑控制', exact: true })
+  if (await obsSettingsBtn.isVisible().catch(() => false)) {
+    await obsSettingsBtn.click()
+    await page.waitForTimeout(450)
+    expect(await measureOverflow(page)).toBeLessThanOrEqual(0)
+    if (shotDir) await page.screenshot({ path: join(shotDir, 'plugin-9-settings-observation-dark.png') })
+  }
   await dlg.getByRole('button', { name: '关闭设置', exact: true }).click()
   await dlg.waitFor({ state: 'hidden', timeout: 5_000 })
 

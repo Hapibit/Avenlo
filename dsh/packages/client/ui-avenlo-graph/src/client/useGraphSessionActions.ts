@@ -1,4 +1,5 @@
 /** Session prompt/draft actions, explain-distill sync, learning signals, and offline/image export handlers for `GraphTab`. */
+import { unwrapDynamicReply } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
 import type * as React from 'react'
 import {
@@ -30,8 +31,14 @@ import {
   collectPracticeScope,
   formatAskSelectionDraft,
   friendlyGraphTitle,
+  interpolateTemplate,
 } from './graph-tab-helpers.ts'
 import type { GraphKey } from './locales.ts'
+import {
+  consumePendingMemoryGraphs,
+  ensureMemoryGraphQueueInstalled,
+  subscribePendingMemoryGraphs,
+} from './memory-graph-queue.ts'
 import { describeSelection } from './selection.ts'
 import { selectionResult, type GraphSelectionRemote } from './selection-remote.ts'
 import { buildSelectionState } from './selection-state.ts'
@@ -139,8 +146,8 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
           timestamp: now,
         },
       }))
-    } catch {
-      // Learning signal broadcast degrades silently when listeners or CustomEvent are unavailable.
+    } catch (error: unknown) {
+      console.debug('[avenlo-graph] learning signal broadcast failed:', error instanceof Error ? error.message : String(error))
     }
   }, [fileName, sessionId])
 
@@ -160,10 +167,14 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
   )
 
   const dismissPendingDistill = useCallback((targetSessionId: string): void => {
+    const current = getPendingDistillContext(targetSessionId)
     clearPendingDistillContext(targetSessionId)
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
       window.dispatchEvent(new CustomEvent(DISTILL_GRAPH_CLEAR_EVENT, {
-        detail: { sessionId: targetSessionId },
+        detail: {
+          sessionId: targetSessionId,
+          ...(current?.distillId !== undefined ? { distillId: current.distillId } : {}),
+        },
       }))
     }
   }, [])
@@ -180,13 +191,23 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
         clearPendingDistillContextFromEvent((event as CustomEvent<unknown>).detail)
       }
     }
+    ensureMemoryGraphQueueInstalled()
+    const drainPendingMemoryGraphs = (): void => {
+      const pending = consumePendingMemoryGraphs()
+      for (const payload of pending) {
+        store.replaceWithGraph(payload.graph, payload.title, { key: 'memoryGraphLoaded' })
+      }
+    }
+    drainPendingMemoryGraphs()
+    const unsubscribeMemoryQueue = subscribePendingMemoryGraphs(drainPendingMemoryGraphs)
     window.addEventListener(DISTILL_GRAPH_EVENT, onDistillGraph)
     window.addEventListener(DISTILL_GRAPH_CLEAR_EVENT, onDistillGraphClear)
     return () => {
+      unsubscribeMemoryQueue()
       window.removeEventListener(DISTILL_GRAPH_EVENT, onDistillGraph)
       window.removeEventListener(DISTILL_GRAPH_CLEAR_EVENT, onDistillGraphClear)
     }
-  }, [])
+  }, [store])
 
   const snapshotSelectionState = useCallback((current = store.getState()) => buildSelectionState({
     name: friendlyGraphTitle(
@@ -242,8 +263,11 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
         boundEdit ? undefined : t('sendWholeGraph'),
       ].filter((part): part is string => part !== undefined).join(' ')
       const template = intent === 'ask' ? t('promptSendAsk') : boundEdit ? t('promptSendBoundEdit') : t('promptSendEdit')
-      const header = template.replace('{sync}', syncInfo).replace('{selection}', selectionInfo)
-        .replace('{path}', JSON.stringify(current.workspaceFilePath ?? ''))
+      const header = interpolateTemplate(template, {
+        sync: syncInfo,
+        selection: selectionInfo,
+        path: JSON.stringify(current.workspaceFilePath ?? ''),
+      })
       try {
         // Only update kernel selection state when sending to the graph's owning Session;
         // cross-Session sends embed selection details in the prompt without polluting target chips.
@@ -487,14 +511,7 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
           const targetGlobs = scope.protectedGlobs.length > 0 ? scope.protectedGlobs : ['**']
           const protectReply = await selection.protectPractice(sessionId, targetGlobs, scope.allowGlobs, signal)
           if (isAborted(signal)) return
-          if (
-            typeof protectReply === 'object'
-            && protectReply !== null
-            && 'ok' in protectReply
-            && (protectReply as { readonly ok?: unknown }).ok === false
-          ) {
-            throw new Error('Practice protection rejected')
-          }
+          unwrapDynamicReply(protectReply)
         }
         const mode = await draftInSession(sessionId, draft)
         store.setStatus({ key: mode === 'drafted' ? 'practiceDrafted' : 'sentToSession' })
@@ -557,10 +574,11 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
     })
     const state = snapshotSelectionState(current)
     const flags = `${current.dirty ? `${t('sendGraphDirty')} ` : ''}${state.selection.truncated ? `${t('sendSelectionTruncated')} ` : ''}`
-    const header = t('promptCopyAi')
-      .replace('{flags}', flags)
-      .replace('{whole}', t('sendWholeGraph'))
-      .replace('{selection}', selectionText)
+    const header = interpolateTemplate(t('promptCopyAi'), {
+      flags,
+      whole: t('sendWholeGraph'),
+      selection: selectionText,
+    })
     const prompt = `${header}\n\n${JSON.stringify(graph, null, 2)}`
     try {
       await navigator.clipboard.writeText(prompt)
@@ -640,11 +658,12 @@ export function useGraphSessionActions(params: UseGraphSessionActionsParams): Gr
         : source.kind === 'url'
           ? 'sourceKindUrl'
           : 'sourceKindSession'
-    const draft = t('promptInspectSource')
-      .replaceAll('{nodeLabel}', nodeLabel)
-      .replaceAll('{kindLabel}', t(kindKey))
-      .replaceAll('{sourceLabel}', source.label)
-      .replaceAll('{location}', location)
+    const draft = interpolateTemplate(t('promptInspectSource'), {
+      nodeLabel,
+      kindLabel: t(kindKey),
+      sourceLabel: source.label,
+      location,
+    })
     try {
       await draftInSession(sessionId, draft)
       store.setStatus({ key: 'sourceDrafted' })

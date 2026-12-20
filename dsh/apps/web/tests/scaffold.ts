@@ -303,8 +303,8 @@ export interface WebScaffold {
 
 /** Options for {@link launchWebScaffold}. */
 export interface LaunchOptions {
-  /** Exercise an explicit compatibility backend or the uninstalled state. Defaults to the shipped knowledge bundle. */
-  knowledgeBackend?: 'codfish' | 'raglite' | 'disabled'
+  /** Exercise the shipped knowledge bundle or the uninstalled state. Defaults to the shipped knowledge bundle. */
+  knowledgeBackend?: 'raglite' | 'disabled'
   /** Existing credentials for an opt-in Bailian acceptance run. Node must deny writes to this file and directory. */
   readOnlyBailianCredentialFile?: string
   /** Override the developer-tools preference; omitted uses the shipped default. */
@@ -589,10 +589,7 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
   const knowledgePatches = loadOverlayPatches('web e2e scaffold', join(REPO_ROOT, 'packages/avenlo/knowledge/cordis.patch.yml'))
   const alternativeKnowledge: PatchOptions[] = options.knowledgeBackend === 'raglite'
     ? loadOverlayPatches('web e2e scaffold', join(REPO_ROOT, 'packages/avenlo/knowledge/cordis.raglite.patch.yml'))
-    : options.knowledgeBackend === 'codfish' ? [{
-      insert: knowledgePatches.flatMap(patch => patch.insert ?? []).map(row => row.id === 'avenlo-knowledge'
-        ? { ...row, name: knowledgePackage + '/codfish' } : row),
-    }] : []
+    : []
   const extraOverlayPatches = options.extraOverlayPath === undefined
     ? []
     : (typeof options.extraOverlayPath === 'string' ? [options.extraOverlayPath] : options.extraOverlayPath)

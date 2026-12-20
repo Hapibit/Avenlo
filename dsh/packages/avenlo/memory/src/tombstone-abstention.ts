@@ -1,0 +1,642 @@
+/**
+ * 级联遗忘墓碑（Cascading Forget Tombstones）与 MemR³ 四态元认知认知门控（4-State Epistemic Gate）。
+ * 磁盘仅保存标准化 SHA-256 内容哈希与词元双元组（token-bigram）摘要，绝不留存明文秘钥；
+ * 在召回与自动抽取阶段防复活，并在存在冲突/已遗忘/缺失个人事实时显式拒答或澄清。
+ */
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { canonicalFact } from './evolution.ts'
+import { extractDeterministicSlotKey } from './fsrs.ts'
+import { isPlainRecord, lockOptions, pickDefined, writeTextAtomic } from './internal-helpers.ts'
+import type { MemoryCategory, MemoryContradictionPair, MemoryRecord, MemoryScope } from './types.ts'
+
+/** 单条不可逆防复活墓碑摘要（零明文）。 */
+export interface MemoryTombstoneEntry {
+  readonly id: string
+  readonly contentHash: string
+  readonly shingleDigests: readonly string[]
+  readonly forgottenAt: string
+  readonly scopeKey: string
+  readonly memoryIds?: readonly string[]
+  readonly category?: MemoryCategory
+  readonly reason?: string
+}
+
+/** 四态元认知认知门控分类。 */
+export type EpistemicRecallStatus =
+  | 'GROUNDED_HIGH'
+  | 'CONFLICTING_EVIDENCE'
+  | 'FORGOTTEN_TOMBSTONE'
+  | 'LOW_EVIDENCE_ABSTAIN'
+
+/** 四态元认知门控详细评估结果。 */
+export interface EpistemicRecallEvaluation {
+  readonly status: EpistemicRecallStatus
+  readonly shouldAskPersonalFact: boolean
+  readonly matchedTombstone?: MemoryTombstoneEntry
+  readonly conflictingHits?: readonly [MemoryRecord, MemoryRecord]
+  readonly guidance?: string
+}
+
+const TOMBSTONE_FILENAME = 'tombstones.json'
+const MAX_TOMBSTONES = 2000
+
+const SHINGLE_STOPWORDS = new Set([
+  '我的', '你的', '他的', '她的', '我们', '自己', '什么', '多少', '哪个', '哪些', '哪里',
+  '在哪', '是否', '有没有', '是不是', '怎么', '怎样', '为何', '为什么', '之前', '以前',
+  '曾经', '现在', '目前', '请问', '告诉', '记得', '遗忘', '忘记', '删除', '记住', '记录',
+  'the', 'is', 'are', 'was', 'were', 'am', 'my', 'your', 'our', 'what', 'which', 'who',
+  'where', 'when', 'how', 'did', 'do', 'does', 'have', 'has', 'had', 'tell', 'remember', 'forget',
+])
+
+const PERSONAL_FACT_QUERY_RE = new RegExp([
+  String.raw`(?:(?:我|咱|本人).{0,24}(?:吗|呢|什么|多少|哪(?:里|儿|个|些|家)?|谁|几|是否|有没有|是不是|还是))`,
+  String.raw`|(?:你还?记得我.{1,24}|我(?:的)?.{1,12}(?:是什么|是多少|叫什么|在哪|几个|哪家|哪个))`,
+  String.raw`|\b(?:what\s+is\s+my|where\s+do\s+i|do\s+i\s+(?:have|live|use|prefer|like)|did\s+i\s+(?:tell|say)|remember\s+my)\b`,
+].join(''), 'iu')
+
+const NEGATION_CUES_RE = /(?:不(?:喜欢|用|要|喝|吃|住|再|去)|讨厌|忌口|过敏|禁用|避免|never|hate|avoid|no\s+longer|allergic|don't)/iu
+
+const MAX_SHINGLE_DIGEST_CACHE = 4096
+const shingleDigestCache = new Map<string, string>()
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function shingleDigestHex(key: string): string {
+  const cached = shingleDigestCache.get(key)
+  if (cached !== undefined) return cached
+  const digest = sha256Hex(key).slice(0, 16)
+  if (shingleDigestCache.size >= MAX_SHINGLE_DIGEST_CACHE) {
+    const oldest = shingleDigestCache.keys().next().value
+    if (oldest !== undefined) shingleDigestCache.delete(oldest)
+  }
+  shingleDigestCache.set(key, digest)
+  return digest
+}
+
+function normalizeForHash(text: string): string {
+  return canonicalFact(text)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s，。！？、；："'`~()[\]{}<>《》【】,.!?;:]+/gu, ' ')
+    .trim()
+}
+
+function extractShingleDigests(text: string): string[] {
+  const cleaned = text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/(?:^|[\s，。！？、；：])(?:用户(?!名|端|组|量|数)(?:的)?|咱(?:的)?|我(?!们)(?:的)?)/gu, ' ')
+    .replace(/(?:请问|告诉我|你还记得|我之前|什么是|是多少|是什么|在哪儿|在哪里|吗|呢|吧|啊)/gu, ' ')
+  const digests = new Set<string>()
+
+  const latinWords = (cleaned.match(/[a-z0-9._@-]{2,}/gu) ?? []).filter(w => !SHINGLE_STOPWORDS.has(w))
+  for (let i = 0; i < latinWords.length; i += 1) {
+    const word = latinWords[i]
+    if (word === undefined) continue
+    digests.add(shingleDigestHex(`tok:${word}`))
+    const nextWord = latinWords[i + 1]
+    if (nextWord !== undefined) digests.add(shingleDigestHex(`bi:${word}_${nextWord}`))
+  }
+
+  for (const hanSpan of cleaned.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    if (hanSpan.length <= 2) {
+      if (!SHINGLE_STOPWORDS.has(hanSpan)) digests.add(shingleDigestHex(`han:${hanSpan}`))
+      continue
+    }
+    for (let i = 0; i <= hanSpan.length - 2; i += 1) {
+      const bg = hanSpan.slice(i, i + 2)
+      if (!SHINGLE_STOPWORDS.has(bg)) digests.add(shingleDigestHex(`han:${bg}`))
+    }
+  }
+  return [...digests].slice(0, 48)
+}
+
+/** 序列化记忆作用域键。 */
+export function formatTombstoneScopeKey(scope?: MemoryScope): string {
+  if (scope === undefined || scope.kind === 'global') return 'global'
+  return scope.kind === 'workspace' ? `workspace:${scope.workspaceId}` : `session:${scope.sessionId}`
+}
+
+function createScopeMatcher(
+  targetScope?: MemoryScope,
+  extraSessionId?: string,
+  extraWorkspaceId?: string,
+): (tombstoneScopeKey: string) => boolean {
+  if (targetScope === undefined) return () => true
+  const targetKey = formatTombstoneScopeKey(targetScope)
+  if (targetKey === 'global') return () => true
+  const extraSessionKey = extraSessionId === undefined ? undefined : `session:${extraSessionId}`
+  const extraWorkspaceKey = extraWorkspaceId === undefined ? undefined : `workspace:${extraWorkspaceId}`
+  return (tombstoneScopeKey: string): boolean => tombstoneScopeKey === 'global'
+    || tombstoneScopeKey === targetKey
+    || (extraSessionKey !== undefined && tombstoneScopeKey === extraSessionKey)
+    || (extraWorkspaceKey !== undefined && tombstoneScopeKey === extraWorkspaceKey)
+}
+
+interface TombstoneInvertedIndex {
+  readonly byContentHash: Map<string, number[]>
+  readonly byShingle: Map<string, number[]>
+}
+
+const tombstoneIndexCache = new WeakMap<readonly MemoryTombstoneEntry[], TombstoneInvertedIndex>()
+
+function getTombstoneIndex(entries: readonly MemoryTombstoneEntry[]): TombstoneInvertedIndex {
+  const cached = tombstoneIndexCache.get(entries)
+  if (cached !== undefined) return cached
+  const byContentHash = new Map<string, number[]>()
+  const byShingle = new Map<string, number[]>()
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]
+    if (entry === undefined) continue
+    const hashBucket = byContentHash.get(entry.contentHash)
+    if (hashBucket === undefined) byContentHash.set(entry.contentHash, [i])
+    else hashBucket.push(i)
+    for (const digest of entry.shingleDigests) {
+      const shingleBucket = byShingle.get(digest)
+      if (shingleBucket === undefined) byShingle.set(digest, [i])
+      else shingleBucket.push(i)
+    }
+  }
+  const built: TombstoneInvertedIndex = { byContentHash, byShingle }
+  tombstoneIndexCache.set(entries, built)
+  return built
+}
+
+/** 检测输入是否为询问个人已记住事实的提问（非个人提问不会触发盲目拒答）。 */
+export function detectPersonalFactQuery(query: string): boolean {
+  const trimmed = query.trim()
+  if (trimmed.length < 3) return false
+  return PERSONAL_FACT_QUERY_RE.test(trimmed)
+}
+
+/** 校验候选记忆文本是否命中任意有效墓碑（利用倒排索引实现 <1ms 检索，禁止自动抽取或做梦整理复活已遗忘内容）。 */
+export function isTombstonedMemoryText(
+  text: string,
+  tombstones: readonly MemoryTombstoneEntry[],
+  scope?: MemoryScope,
+  options: { readonly sessionId?: string; readonly workspaceId?: string } = {},
+): boolean {
+  if (tombstones.length === 0) return false
+  const norm = normalizeForHash(text)
+  if (norm.length === 0) return false
+  const matchesScope = createScopeMatcher(scope, options.sessionId, options.workspaceId)
+  const contentHash = sha256Hex(norm)
+  const index = getTombstoneIndex(tombstones)
+
+  const hashMatches = index.byContentHash.get(contentHash)
+  if (hashMatches !== undefined) {
+    for (const idx of hashMatches) {
+      const entry = tombstones[idx]
+      if (entry !== undefined && matchesScope(entry.scopeKey)) {
+        return true
+      }
+    }
+  }
+  const candShingles = new Set(extractShingleDigests(text))
+  if (candShingles.size === 0) return false
+
+  const sharedCounts = new Map<number, number>()
+  for (const digest of candShingles) {
+    const bucket = index.byShingle.get(digest)
+    if (bucket === undefined) continue
+    for (const idx of bucket) {
+      const entry = tombstones[idx]
+      if (entry === undefined || !matchesScope(entry.scopeKey)) continue
+      sharedCounts.set(idx, (sharedCounts.get(idx) ?? 0) + 1)
+    }
+  }
+  for (const [idx, shared] of sharedCounts.entries()) {
+    const entry = tombstones[idx]
+    if (entry === undefined) continue
+    const minSize = Math.min(candShingles.size, entry.shingleDigests.length)
+    const unionSize = candShingles.size + entry.shingleDigests.length - shared
+    const ratio = minSize === 0 ? 0 : shared / minSize
+    const jaccard = unionSize === 0 ? 0 : shared / unionSize
+    if ((shared >= 2 && ratio >= 0.5 && jaccard >= 0.45) || (shared === 1 && minSize === 1 && candShingles.size === 1)) {
+      return true
+    }
+  }
+  return false
+}
+
+interface TombstoneMatchResult {
+  readonly entry: MemoryTombstoneEntry
+  readonly matchStrength: number
+  readonly exactHash: boolean
+}
+
+function findBestTombstoneMatch(
+  query: string,
+  tombstones: readonly MemoryTombstoneEntry[],
+  scope?: MemoryScope,
+  options: { readonly sessionId?: string; readonly workspaceId?: string } = {},
+): TombstoneMatchResult | undefined {
+  if (tombstones.length === 0) return undefined
+  const norm = normalizeForHash(query)
+  if (norm.length === 0) return undefined
+  const matchesScope = createScopeMatcher(scope, options.sessionId, options.workspaceId)
+  const queryHash = sha256Hex(norm)
+  const index = getTombstoneIndex(tombstones)
+
+  const exactMatches = index.byContentHash.get(queryHash)
+  if (exactMatches !== undefined) {
+    for (const idx of exactMatches) {
+      const entry = tombstones[idx]
+      if (entry !== undefined && matchesScope(entry.scopeKey)) {
+        return { entry, matchStrength: 1, exactHash: true }
+      }
+    }
+  }
+  const queryShingles = new Set(extractShingleDigests(query))
+  if (queryShingles.size === 0) return undefined
+
+  const sharedCounts = new Map<number, number>()
+  for (const digest of queryShingles) {
+    const bucket = index.byShingle.get(digest)
+    if (bucket === undefined) continue
+    for (const idx of bucket) {
+      const entry = tombstones[idx]
+      if (entry === undefined || !matchesScope(entry.scopeKey)) continue
+      sharedCounts.set(idx, (sharedCounts.get(idx) ?? 0) + 1)
+    }
+  }
+
+  let best: TombstoneMatchResult | undefined
+  let bestScore = 0
+  for (const [idx, shared] of sharedCounts.entries()) {
+    const entry = tombstones[idx]
+    if (entry === undefined || entry.shingleDigests.length === 0) continue
+    const queryCoverage = shared / queryShingles.size
+    const entryCoverage = shared / entry.shingleDigests.length
+    const isMatch = (shared >= 2 && queryCoverage >= 0.5)
+      || (shared === 1 && queryShingles.size <= 2 && entryCoverage >= 0.34)
+    if (isMatch && queryCoverage + entryCoverage > bestScore) {
+      bestScore = queryCoverage + entryCoverage
+      best = {
+        entry,
+        matchStrength: Math.max(queryCoverage, entryCoverage),
+        exactHash: false,
+      }
+    }
+  }
+  return best
+}
+
+/** 按查询提问匹配可能涉及已遗忘事实的墓碑条目（利用倒排索引在 <1ms 内完成）。 */
+export function matchTombstoneForQuery(
+  query: string,
+  tombstones: readonly MemoryTombstoneEntry[],
+  scope?: MemoryScope,
+  options: { readonly sessionId?: string; readonly workspaceId?: string } = {},
+): MemoryTombstoneEntry | undefined {
+  return findBestTombstoneMatch(query, tombstones, scope, options)?.entry
+}
+
+function findInlineHitConflict(hits: readonly MemoryRecord[]): readonly [MemoryRecord, MemoryRecord] | undefined {
+  if (hits.length < 2) return undefined
+  const active = hits.filter(h => h.status === 'active')
+  if (active.length < 2) return undefined
+  const precomputed = active.map(record => ({
+    record,
+    shingles: new Set(extractShingleDigests(record.text)),
+    neg: NEGATION_CUES_RE.test(record.text),
+    slot: record.slotKey ?? extractDeterministicSlotKey(record.text, record.domain ?? 'daily', record.kind),
+    norm: normalizeForHash(record.text),
+  }))
+
+  for (let i = 0; i < precomputed.length; i += 1) {
+    const first = precomputed[i]
+    if (first === undefined) continue
+    for (let j = i + 1; j < precomputed.length; j += 1) {
+      const second = precomputed[j]
+      if (second === undefined) continue
+      if (first.record.scope.kind !== second.record.scope.kind) continue
+      const sameTopic = first.record.topic !== undefined && second.record.topic !== undefined
+        && first.record.topic === second.record.topic
+      let shared = 0
+      for (const s of second.shingles) {
+        if (first.shingles.has(s)) shared += 1
+      }
+      if ((shared >= 2 || (sameTopic && shared >= 1)) && first.neg !== second.neg) {
+        return [first.record, second.record]
+      }
+      if (first.slot !== undefined && first.slot === second.slot && first.norm !== second.norm) {
+        return [first.record, second.record]
+      }
+    }
+  }
+  return undefined
+}
+
+function findHitConflict(
+  hits: readonly MemoryRecord[],
+  contradictions?: readonly MemoryContradictionPair[],
+): readonly [MemoryRecord, MemoryRecord] | undefined {
+  if (contradictions && contradictions.length > 0 && hits.length >= 2) {
+    const byId = new Map(hits.map(h => [h.id, h] as const))
+    for (const pair of contradictions) {
+      const first = byId.get(pair.olderId)
+      const second = byId.get(pair.newerId)
+      if (first !== undefined && second !== undefined) return [first, second]
+    }
+  }
+  return findInlineHitConflict(hits)
+}
+
+function hasPostForgetGroundedHit(query: string, hits: readonly MemoryRecord[], tombstone: MemoryTombstoneEntry): boolean {
+  const queryShingles = new Set(extractShingleDigests(query))
+  return hits.some((hit) => {
+    if (hit.status !== 'active') return false
+    if (hit.createdAt <= tombstone.forgottenAt) return false
+    if (queryShingles.size === 0) return false
+    const hitShingles = extractShingleDigests(hit.text)
+    return hitShingles.some(s => queryShingles.has(s))
+  })
+}
+
+function isContradictionList(
+  value: unknown,
+): value is readonly MemoryContradictionPair[] {
+  return Array.isArray(value)
+}
+
+/**
+ * Memory 4.0 四态元认知认知门控：
+ * 1) GROUNDED_HIGH  2) CONFLICTING_EVIDENCE  3) FORGOTTEN_TOMBSTONE  4) LOW_EVIDENCE_ABSTAIN
+ */
+export function evaluateEpistemicRecallState(
+  query: string,
+  hits: readonly MemoryRecord[],
+  tombstones: readonly MemoryTombstoneEntry[],
+  contradictionsOrOptions?:
+    | readonly MemoryContradictionPair[]
+    | {
+      readonly contradictions?: readonly MemoryContradictionPair[]
+      readonly scope?: MemoryScope
+      readonly sessionId?: string
+      readonly workspaceId?: string
+      readonly topHitScore?: number
+      readonly minHitScore?: number
+    },
+): EpistemicRecallEvaluation {
+  const options = isContradictionList(contradictionsOrOptions)
+    ? { contradictions: contradictionsOrOptions }
+    : (contradictionsOrOptions ?? {})
+  const shouldAskPersonalFact = detectPersonalFactQuery(query)
+
+  const conflictPair = findHitConflict(hits, options.contradictions)
+  if (conflictPair !== undefined) {
+    const [a, b] = conflictPair
+    const aTime = a.occurredFrom ?? a.createdAt
+    const bTime = b.occurredFrom ?? b.createdAt
+    return {
+      status: 'CONFLICTING_EVIDENCE',
+      shouldAskPersonalFact,
+      conflictingHits: conflictPair,
+      guidance: `检索到两条可能冲突的记忆：1)「${a.text}」(时间:${aTime})；2)「${b.text}」(时间:${bTime})。请自然列出两条时间与内容差异并向用户确认哪条为现状，禁止静默猜测。`,
+    }
+  }
+
+  const scopeCtx = {
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+    ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
+  }
+  const tombMatch = findBestTombstoneMatch(query, tombstones, options.scope, scopeCtx)
+  if (tombMatch !== undefined && !hasPostForgetGroundedHit(query, hits, tombMatch.entry)) {
+    // 非个人事实普通技术提问关闭低重叠误拦，仅在个人事实追问或零命中高置信精确命中时触发墓碑拦截
+    if (shouldAskPersonalFact || (hits.length === 0 && (tombMatch.exactHash || tombMatch.matchStrength >= 0.85))) {
+      return {
+        status: 'FORGOTTEN_TOMBSTONE',
+        shouldAskPersonalFact,
+        matchedTombstone: tombMatch.entry,
+        guidance: `该主题命中已遗忘墓碑（${tombMatch.entry.forgottenAt}）。请尊重用户遗忘决定并说明不再保留该记录，严禁编造或复活原信息。`,
+      }
+    }
+  }
+
+  const scoreWeak = options.minHitScore !== undefined && options.topHitScore !== undefined && options.topHitScore < options.minHitScore
+  if ((hits.length === 0 || scoreWeak) && shouldAskPersonalFact) {
+    return {
+      status: 'LOW_EVIDENCE_ABSTAIN',
+      shouldAskPersonalFact,
+      guidance: '当前问题询问个人事实但记忆库缺少有效命中，请直接诚实说明目前没有记录或记不清，切勿幻觉补充。',
+    }
+  }
+
+  return { status: 'GROUNDED_HIGH', shouldAskPersonalFact }
+}
+
+/** 将四态认知门控结果格式化为提示词块。 */
+export function formatEpistemicGateContext(evaluation: EpistemicRecallEvaluation): string {
+  if (evaluation.status === 'GROUNDED_HIGH') return ''
+  if (evaluation.status === 'CONFLICTING_EVIDENCE') {
+    return `<memory_conflict_clarify>\n${evaluation.guidance ?? '存在冲突记忆，请展示时间戳并向用户确认。'}\n</memory_conflict_clarify>`
+  }
+  if (evaluation.status === 'FORGOTTEN_TOMBSTONE') {
+    return `<memory_forgotten_tombstone>\n${evaluation.guidance ?? '相关内容已被用户遗忘，严禁编造或复活。'}\n</memory_forgotten_tombstone>`
+  }
+  return `<memory_evidence_gap>\n${evaluation.guidance ?? '缺少对应个人记忆证据，请诚实拒答。'}\n</memory_evidence_gap>`
+}
+
+interface TombstoneDocument {
+  readonly version: 1
+  readonly entries: MemoryTombstoneEntry[]
+}
+
+/** 原子持久化的级联遗忘墓碑存储（Plan/空目录零落盘，零明文存储）。 */
+export class MemoryTombstoneStore {
+  readonly filePath: string
+  private cache: readonly MemoryTombstoneEntry[] | undefined
+  private diskMtimeMs = -1
+  private diskSize = -1
+
+  constructor(dirOrFilePath: string) {
+    this.filePath = dirOrFilePath.endsWith('.json') ? resolve(dirOrFilePath) : resolve(join(dirOrFilePath, TOMBSTONE_FILENAME))
+  }
+
+  list(): readonly MemoryTombstoneEntry[] {
+    const st = statSync(this.filePath, { throwIfNoEntry: false })
+    if (st === undefined) {
+      if (this.cache !== undefined && this.diskMtimeMs === -1) return this.cache
+      const empty = Object.freeze([] as MemoryTombstoneEntry[])
+      this.cache = empty
+      this.diskMtimeMs = -1
+      this.diskSize = -1
+      getTombstoneIndex(empty)
+      return this.cache
+    }
+    if (this.cache !== undefined && this.diskMtimeMs === st.mtimeMs && this.diskSize === st.size) {
+      return this.cache
+    }
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'))
+      if (!isPlainRecord(parsed)) {
+        this.cache = []
+        this.diskMtimeMs = st.mtimeMs
+        this.diskSize = st.size
+        return this.cache
+      }
+      const entriesRaw: unknown = parsed.entries
+      if (!Array.isArray(entriesRaw)) {
+        this.cache = []
+        this.diskMtimeMs = st.mtimeMs
+        this.diskSize = st.size
+        return this.cache
+      }
+      const entries: MemoryTombstoneEntry[] = []
+      for (const item of entriesRaw) {
+        if (!isPlainRecord(item)) continue
+        const id: unknown = item.id
+        const contentHash: unknown = item.contentHash
+        const shingleDigests: unknown = item.shingleDigests
+        const forgottenAt: unknown = item.forgottenAt
+        const scopeKey: unknown = item.scopeKey
+        if (
+          typeof id === 'string' && typeof contentHash === 'string'
+          && Array.isArray(shingleDigests) && typeof forgottenAt === 'string' && typeof scopeKey === 'string'
+        ) {
+          const category: unknown = item.category
+          const reason: unknown = item.reason
+          const rawMemoryIds: unknown = item.memoryIds
+          const memoryIds = Array.isArray(rawMemoryIds)
+            ? rawMemoryIds.filter((memId): memId is string => typeof memId === 'string' && memId.length > 0)
+            : undefined
+          const validCategory = category === 'user_fact' || category === 'ai_background' || category === 'shared_experience'
+            ? category : undefined
+          entries.push({
+            id,
+            contentHash,
+            shingleDigests: shingleDigests.filter((d): d is string => typeof d === 'string'),
+            forgottenAt,
+            scopeKey,
+            ...pickDefined({
+              memoryIds: memoryIds !== undefined && memoryIds.length > 0 ? memoryIds : undefined,
+              category: validCategory,
+              reason: typeof reason === 'string' ? reason : undefined,
+            }),
+          })
+        }
+      }
+      this.cache = entries
+      this.diskMtimeMs = st.mtimeMs
+      this.diskSize = st.size
+      getTombstoneIndex(entries)
+      return entries
+    } catch (error: unknown) {
+      void error
+      this.cache = []
+      this.diskMtimeMs = st.mtimeMs
+      this.diskSize = st.size
+      return this.cache
+    }
+  }
+
+  /** 为被遗忘/删除的一组记忆记录生成零明文哈希与双元组摘要墓碑（带文件锁与原子写）。 */
+  async recordForget(
+    records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
+    reason?: string,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<MemoryTombstoneEntry[]> {
+    if (records.length === 0) return []
+    await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
+    return withFileLock(this.filePath, async () => {
+      this.invalidateCache()
+      const existing = [...this.list()]
+      const created: MemoryTombstoneEntry[] = []
+
+      for (const rec of records) {
+        const norm = normalizeForHash(rec.text)
+        if (norm.length === 0) continue
+        const contentHash = sha256Hex(norm)
+        const scopeKey = formatTombstoneScopeKey(rec.scope)
+        const existingIndex = existing.findIndex(e => e.contentHash === contentHash && e.scopeKey === scopeKey)
+        const priorIds = existingIndex >= 0 ? (existing[existingIndex]?.memoryIds ?? []) : []
+        const mergedMemoryIds = [...new Set([...priorIds, rec.id].filter(Boolean))].slice(-32)
+        const entry: MemoryTombstoneEntry = {
+          id: `tomb_${randomUUID().replaceAll('-', '').slice(0, 14)}`,
+          contentHash,
+          shingleDigests: extractShingleDigests(rec.text),
+          forgottenAt: nowIso,
+          scopeKey,
+          ...pickDefined({
+            memoryIds: mergedMemoryIds.length > 0 ? mergedMemoryIds : undefined,
+            category: rec.category,
+            reason,
+          }),
+        }
+        if (existingIndex >= 0) existing.splice(existingIndex, 1)
+        existing.push(entry)
+        created.push(entry)
+      }
+
+      if (created.length === 0) return []
+      const trimmed = existing.length > MAX_TOMBSTONES ? existing.slice(-MAX_TOMBSTONES) : existing
+      const doc: TombstoneDocument = { version: 1, entries: trimmed }
+      await writeTextAtomic(this.filePath, `${JSON.stringify(doc, null, 2)}\n`)
+      const writtenStat = statSync(this.filePath, { throwIfNoEntry: false })
+      this.cache = trimmed
+      this.diskMtimeMs = writtenStat?.mtimeMs ?? -1
+      this.diskSize = writtenStat?.size ?? -1
+      getTombstoneIndex(trimmed)
+      return created
+    }, lockOptions())
+  }
+
+  /**
+   * 过滤出尚未写入墓碑表（或尚未关联其 `id`）的已遗忘记录，用于启动/重载幂等对账且已一致时零写盘。
+   * @param records - 主账本中已标记为删除/级联遗忘的记录列表。
+   * @returns 需补录墓碑的缺失记录子集。
+   */
+  findMissingForgottenRecords<T extends Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>>(
+    records: readonly T[],
+  ): T[] {
+    if (records.length === 0) return []
+    const existing = this.list()
+    const byHashAndScope = new Map<string, MemoryTombstoneEntry[]>()
+    for (const entry of existing) {
+      const key = `${entry.contentHash}\0${entry.scopeKey}`
+      const list = byHashAndScope.get(key)
+      if (list === undefined) byHashAndScope.set(key, [entry])
+      else list.push(entry)
+    }
+    const missing: T[] = []
+    for (const rec of records) {
+      const norm = normalizeForHash(rec.text)
+      if (norm.length === 0) continue
+      const key = `${sha256Hex(norm)}\0${formatTombstoneScopeKey(rec.scope)}`
+      const matched = byHashAndScope.get(key)
+      const covered = matched !== undefined && matched.some(entry =>
+        entry.memoryIds === undefined || entry.memoryIds.includes(rec.id))
+      if (!covered) missing.push(rec)
+    }
+    return missing
+  }
+
+  isTombstoned(
+    text: string,
+    scope?: MemoryScope,
+    options: { readonly sessionId?: string; readonly workspaceId?: string } = {},
+  ): boolean {
+    return isTombstonedMemoryText(text, this.list(), scope, options)
+  }
+
+  matchQuery(
+    query: string,
+    scope?: MemoryScope,
+    options: { readonly sessionId?: string; readonly workspaceId?: string } = {},
+  ): MemoryTombstoneEntry | undefined {
+    return matchTombstoneForQuery(query, this.list(), scope, options)
+  }
+
+  invalidateCache(): void {
+    this.cache = undefined
+    this.diskMtimeMs = -1
+    this.diskSize = -1
+  }
+}

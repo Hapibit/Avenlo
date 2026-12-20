@@ -4,6 +4,11 @@ export interface OwnerSourceLike {
   readonly [key: string]: unknown
 }
 
+/** DSH uses the user role for internal control continuations. They carry no new user evidence. */
+export function isSkydiveContinuation(source: { readonly kind: string }): boolean {
+  return source.kind === 'user' && 'skydiveContinuation' in source && source.skydiveContinuation === true
+}
+
 /** 校验最终语音转写的完整字段集合。
  * @param source - 会话用户消息携带的来源字段。
  * @returns 是否匹配含通话令牌与转写标识的最终语音来源。

@@ -293,6 +293,7 @@ export interface KnowledgeLibrarySummary {
   readonly totalChunks: number
   readonly lastSyncedAt: string | null
   readonly attachedWorkspaceIds: readonly string[]
+  readonly linkedFolders?: readonly string[]
 }
 
 /** Multi-library attachment and default upload target for a registered workspace. */
@@ -664,3 +665,29 @@ export interface EmbeddingProbeFailure {
 
 /** Discriminated outcome of testing an embedding endpoint connection. */
 export type EmbeddingProbeResult = EmbeddingProbeSuccess | EmbeddingProbeFailure
+
+/** Request payload for quote-and-retrieve citation verification and excerpt highlighting. */
+export interface CitationPreviewRequest {
+  readonly libraryId?: string
+  readonly workspaceId?: string
+  readonly path: string
+  readonly quote?: string
+  readonly page?: number
+  readonly startLine?: number
+  readonly endLine?: number
+  readonly expectedSha256?: string
+}
+
+/** Grounded citation excerpt with exact highlight offsets and live SHA-256 staleness check. */
+export interface CitationPreviewResult {
+  readonly found: boolean
+  readonly path: string
+  readonly page?: number
+  readonly startLine?: number
+  readonly endLine?: number
+  readonly excerpt: string
+  readonly highlightStart: number
+  readonly highlightEnd: number
+  readonly stale: boolean
+  readonly currentSha256?: string
+}

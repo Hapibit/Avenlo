@@ -1,11 +1,13 @@
 import type * as React from 'react'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { isLiveFailureKind } from '../kinds.js'
 import { FluidVoiceOrb } from './FluidVoiceOrb.js'
-import { isLiveVoiceKey } from './locales.js'
+import { localizeConnectionError } from './LiveSettingsConnectionSection.js'
+import { isLiveVoiceKey, type LiveVoiceKey } from './locales.js'
 import { MicrophoneRecovery } from './MicrophoneRecovery.js'
+import { isConversationCallOwner } from './owner.js'
 import type { LiveClientSession, LiveClientState } from './session.js'
 import css from './LivePanel.module.css'
 
@@ -21,25 +23,39 @@ export type LiveChipSession = Pick<
   | 'stop'
   | 'retryStop'
   | 'dismissError'
->
+> & Partial<Pick<LiveClientSession, 'callOwner'>>
 
 export interface LiveChipBaseProps extends PropsLocale<'liveVoice'> {
   sessionId: string
   liveOf: (sessionId: string) => LiveChipSession
+  subscribeActivity?: (listener: () => void) => () => void
+  isSkydiveActive?: () => boolean
 }
 
-export type LiveChipProps = PropsRuntime<'conversation.input.right'> & LiveChipBaseProps
+const noopSubscribe = (): (() => void) => () => {}
+const falseSnapshot = (): boolean => false
 
 /**
  * Renders call actions and status for the Session owning the Composer.
  * @param props - Owning Session, its voice provider, and localized labels.
  * @returns The Composer's inline voice controls.
  */
-export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX.Element {
+export function LiveChip({
+  sessionId,
+  liveOf,
+  subscribeActivity,
+  isSkydiveActive,
+  t,
+}: LiveChipBaseProps): React.JSX.Element {
   const live = liveOf(sessionId)
   const subscribe = useCallback((listener: () => void) => live.subscribe(listener), [live])
   const getSnapshot = useCallback(() => live.snapshot, [live])
   const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const globalSkydiveActive = useSyncExternalStore(
+    subscribeActivity ?? noopSubscribe,
+    isSkydiveActive ?? falseSnapshot,
+    isSkydiveActive ?? falseSnapshot,
+  )
   useEffect(() => { void live.refreshStatus() }, [live])
 
   const [retryingStop, setRetryingStop] = useState(false)
@@ -50,8 +66,11 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
   const startingSessionRef = useRef<LiveChipSession | null>(null)
 
   const active = state.phase !== 'idle'
+  const isSkydiveSessionCall = active && !isConversationCallOwner(live.callOwner)
+  const skydiveLocked = isSkydiveSessionCall || (!active && globalSkydiveActive)
+  const errorVisible = state.errorOwner === undefined || isConversationCallOwner(state.errorOwner)
   const label = t(active ? 'chip.ariaActive' : 'chip.aria')
-  const baseError = state.error || state.phase === 'error' ? errorLine(state, t) : undefined
+  const baseError = !isSkydiveSessionCall && errorVisible && (state.error || state.phase === 'error') ? errorLine(state, t) : undefined
   const error = retryStopError ?? baseError
 
   useEffect(() => {
@@ -121,6 +140,26 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
   const muteLabel = t(state.muted ? 'action.unmute' : 'action.mute')
   const playbackBlocked = active && state.mediaWarning === 'media.playbackBlocked'
 
+  if (skydiveLocked) {
+    const skydiveLabel = t('chip.skydiveActive')
+    return (
+      <div className={css.root} data-live-voice-chip="">
+        <Tooltip label={skydiveLabel} side="top" portal>
+          <button
+            type="button"
+            className={css.trigger}
+            disabled
+            data-live-skydive=""
+            aria-label={skydiveLabel}
+            title={skydiveLabel}
+          >
+            <IdleGlyph />
+          </button>
+        </Tooltip>
+        <span className={css.announcedStatus} role="status">{skydiveLabel}</span>
+      </div>
+    )
+  }
   return (
     <div className={css.root} data-live-voice-chip="">
       <Tooltip label={tooltip} side="top" portal>
@@ -137,7 +176,6 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
           onClick={() => { void (active ? live.stop() : startCall(live)) }}
         >
           {active ? <CallOrb phase={state.phase} energy={state.phase === 'speaking' ? state.outputLevel : state.inputLevel} /> : <IdleGlyph />}
-          {active && <span className={css.triggerLabel}>{t('chip.end')}</span>}
         </button>
       </Tooltip>
 
@@ -221,18 +259,9 @@ function CallOrb({ phase, energy: rawEnergy }: { phase: LiveClientState['phase']
 
 function IdleGlyph(): React.JSX.Element {
   return (
-    <svg
-      className={css.icon}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="9" y="3" width="6" height="11" rx="3" />
-      <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" />
+    <svg className={css.icon} viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="12" fill="currentColor" />
+      <path d="M6.9 10.5v3M10.3 7.5v9M13.7 9v6M17.1 11v2" fill="none" stroke="white" strokeWidth="1.4" strokeLinecap="round" />
     </svg>
   )
 }
@@ -250,16 +279,19 @@ function MicrophoneGlyph({ muted }: { muted: boolean }): React.JSX.Element {
   )
 }
 
+const ERROR_MESSAGE_PATTERNS: readonly (readonly [RegExp, LiveVoiceKey])[] = [
+  [/api key|credential|auth|workspace/i, 'error.friendly.auth'],
+  [/network|fetch|econn|timeout|disconnect|socket/i, 'error.friendly.network'],
+  [/microphone|audio|media/i, 'error.friendly.media'],
+]
+
 function errorLine(state: LiveClientState, t: LiveChipBaseProps['t']): string {
   const message = state.error ?? ''
   const provider = state.provider ?? state.status?.provider?.kind
-  if (provider === 'openai-compatible') {
-    if (state.errorCode === 'INVALID_BASE_URL') return t('settings.openai.errorInvalidBaseUrl')
-    if (state.errorCode === 'API_KEY_REQUIRED') return t('settings.openai.errorApiKeyRequired')
-    if (state.errorCode === 'API_KEY_INVALID') return t('settings.openai.errorApiKeyInvalid')
+  if (state.errorCode !== undefined) {
+    const codeMessage = localizeConnectionError(t, state.errorCode, provider)
+    if (codeMessage !== undefined) return codeMessage
   }
-  const connectionError = `connection.error.${state.errorCode ?? ''}`
-  if (isLiveVoiceKey(connectionError)) return t(connectionError)
   if (provider === 'openai-compatible' && state.errorKind === 'quota') {
     return t('settings.openai.errorQuota')
   }
@@ -267,9 +299,11 @@ function errorLine(state: LiveClientState, t: LiveChipBaseProps['t']): string {
     const key = `error.friendly.${state.errorKind}`
     if (isLiveVoiceKey(key)) return t(key)
   }
-  if (/api key|credential|auth|workspace/i.test(message)) return t('error.friendly.auth')
-  if (/quota|limit/i.test(message)) return t(provider === 'openai-compatible' ? 'settings.openai.errorQuota' : 'error.friendly.quota')
-  if (/network|fetch|econn|timeout|disconnect|socket/i.test(message)) return t('error.friendly.network')
-  if (/microphone|audio|media/i.test(message)) return t('error.friendly.media')
+  if (/quota|limit/i.test(message)) {
+    return t(provider === 'openai-compatible' ? 'settings.openai.errorQuota' : 'error.friendly.quota')
+  }
+  for (const [pattern, key] of ERROR_MESSAGE_PATTERNS) {
+    if (pattern.test(message)) return t(key)
+  }
   return t('error.friendly.unknown')
 }

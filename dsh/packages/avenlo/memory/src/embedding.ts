@@ -4,11 +4,14 @@
  * 去掉静默截断、远端错误正文回显；不读取配置、密钥或自动发起请求。
  */
 import { credentialKey, credentialRef, type CredentialProvider } from '@deepseek-ai/dsh-credentials'
+import { isPlainRecord, pickDefined } from './internal-helpers.ts'
+import { reportMemoryUnexpectedFallback } from './ops-log.ts'
 import {
   MEMORY_BAILIAN_MODELS,
   MEMORY_BAILIAN_REGIONS,
   MEMORY_EMBEDDING_MODES,
   type MemoryBailianEmbeddingSettings,
+  type MemoryBailianRegion,
   type MemoryEmbeddingConfig,
   type MemoryEmbeddingMode,
   type MemoryLocalEmbeddingSettings,
@@ -39,8 +42,37 @@ const LLM_BAILIAN_CREDENTIAL_KEY = credentialKey('llm-pi-ai', 'aliyun-bailian')
 const VOICE_CREDENTIAL_KEY = credentialKey('avenlo-voice', 'aliyun')
 const LEGACY_VOICE_CREDENTIAL_KEY = credentialKey('dsh-livevoice', 'aliyun')
 
-function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+function validateDimensions(dimensions: number | undefined): void {
+  if (dimensions !== undefined && (!Number.isInteger(dimensions) || dimensions < 1 || dimensions > 8192)) {
+    throw new Error('memory: invalid embedding dimensions')
+  }
+}
+
+function parseAuthorizedWorkspaces(rawList: unknown, errMessage: string): string[] {
+  if (!Array.isArray(rawList)) throw new Error(errMessage)
+  const out: string[] = []
+  for (const item of rawList as readonly unknown[]) {
+    if (typeof item !== 'string' || item.trim() === '') throw new Error(errMessage)
+    const trimmed = item.trim()
+    if (!out.includes(trimmed)) out.push(trimmed)
+  }
+  return out
+}
+
+function parseScopeAuthorizations(
+  raw: { readonly authorizeGlobal?: unknown; readonly authorizeSession?: unknown; readonly workspaceIds?: unknown } | undefined,
+  prefix: string,
+): { readonly authorizeGlobal: boolean; readonly authorizeSession: boolean; readonly workspaceIds: string[] } {
+  const authorizeGlobal = raw?.authorizeGlobal ?? false
+  const authorizeSession = raw?.authorizeSession ?? false
+  if (typeof authorizeGlobal !== 'boolean' || typeof authorizeSession !== 'boolean') {
+    throw new Error(`memory: ${prefix}作用域授权开关必须为布尔值。`)
+  }
+  return {
+    authorizeGlobal,
+    authorizeSession,
+    workspaceIds: parseAuthorizedWorkspaces(raw?.workspaceIds ?? [], `memory: ${prefix}已授权工作区列表格式无效。`),
+  }
 }
 
 /**
@@ -126,16 +158,12 @@ export function resolveLocalMemoryEmbedding(config: Partial<MemoryLocalEmbedding
   ) {
     throw new Error('memory: 本机词向量地址必须是无凭据、无查询参数的环回 HTTP(S) 地址（127.0.0.1 / localhost / [::1]）。')
   }
-  if (config.dimensions !== undefined) {
-    if (!Number.isInteger(config.dimensions) || config.dimensions < 1 || config.dimensions > 8192) {
-      throw new Error('memory: invalid embedding dimensions')
-    }
-  }
+  validateDimensions(config.dimensions)
   const normalizedEndpoint = resolveEmbeddingsEndpoint(endpointRaw)
   return {
     endpoint: normalizedEndpoint,
     model,
-    ...(config.dimensions === undefined ? {} : { dimensions: config.dimensions }),
+    ...pickDefined({ dimensions: config.dimensions }),
   }
 }
 
@@ -149,35 +177,16 @@ export function resolveBailianMemoryEmbedding(
 ): MemoryBailianEmbeddingSettings {
   const region = raw?.region ?? 'beijing'
   const model = raw?.model ?? 'text-embedding-v4'
-  const authorizeGlobal = raw?.authorizeGlobal ?? false
-  const authorizeSession = raw?.authorizeSession ?? false
-  const workspaceIdsRaw = raw?.workspaceIds ?? []
   if (!(MEMORY_BAILIAN_REGIONS as readonly string[]).includes(region)) {
     throw new Error('memory: 百炼词向量地域不受支持。')
   }
   if (!(MEMORY_BAILIAN_MODELS as readonly string[]).includes(model)) {
     throw new Error('memory: 百炼词向量模型不受支持。')
   }
-  if (typeof authorizeGlobal !== 'boolean' || typeof authorizeSession !== 'boolean') {
-    throw new Error('memory: 百炼作用域授权开关必须为布尔值。')
-  }
-  if (!Array.isArray(workspaceIdsRaw)) {
-    throw new Error('memory: 百炼已授权工作区列表格式无效。')
-  }
-  const workspaceIds: string[] = []
-  for (const item of workspaceIdsRaw as readonly unknown[]) {
-    if (typeof item !== 'string' || item.trim() === '') {
-      throw new Error('memory: 百炼已授权工作区列表格式无效。')
-    }
-    const trimmed = item.trim()
-    if (!workspaceIds.includes(trimmed)) workspaceIds.push(trimmed)
-  }
   return {
     region,
     model,
-    authorizeGlobal,
-    authorizeSession,
-    workspaceIds,
+    ...parseScopeAuthorizations(raw, '百炼'),
   }
 }
 
@@ -199,43 +208,18 @@ export function resolveRemoteMemoryEmbedding(
   if (!normalizedEndpoint) {
     throw new Error('memory: 远端词向量地址格式无效。')
   }
-  if (raw?.dimensions !== undefined) {
-    if (!Number.isInteger(raw.dimensions) || raw.dimensions < 1 || raw.dimensions > 8192) {
-      throw new Error('memory: invalid embedding dimensions')
-    }
-  }
+  validateDimensions(raw?.dimensions)
   const apiKeyEnv = typeof raw?.apiKeyEnv === 'string' && raw.apiKeyEnv.trim().length > 0
     ? raw.apiKeyEnv.trim()
     : undefined
   const apiKey = typeof raw?.apiKey === 'string' && raw.apiKey.trim().length > 0
     ? raw.apiKey.trim()
     : undefined
-  const authorizeGlobal = raw?.authorizeGlobal ?? false
-  const authorizeSession = raw?.authorizeSession ?? false
-  const workspaceIdsRaw = raw?.workspaceIds ?? []
-  if (typeof authorizeGlobal !== 'boolean' || typeof authorizeSession !== 'boolean') {
-    throw new Error('memory: 远端词向量作用域授权开关必须为布尔值。')
-  }
-  if (!Array.isArray(workspaceIdsRaw)) {
-    throw new Error('memory: 远端词向量已授权工作区列表格式无效。')
-  }
-  const workspaceIds: string[] = []
-  for (const item of workspaceIdsRaw as readonly unknown[]) {
-    if (typeof item !== 'string' || item.trim() === '') {
-      throw new Error('memory: 远端词向量已授权工作区列表格式无效。')
-    }
-    const trimmed = item.trim()
-    if (!workspaceIds.includes(trimmed)) workspaceIds.push(trimmed)
-  }
   return {
     endpoint: normalizedEndpoint,
     model,
-    ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
-    ...(apiKey === undefined ? {} : { apiKey }),
-    ...(raw?.dimensions === undefined ? {} : { dimensions: raw.dimensions }),
-    authorizeGlobal,
-    authorizeSession,
-    workspaceIds,
+    ...pickDefined({ apiKeyEnv, apiKey, dimensions: raw?.dimensions }),
+    ...parseScopeAuthorizations(raw, '远端词向量'),
   }
 }
 
@@ -261,8 +245,9 @@ export async function readRemoteEmbeddingKey(
     const resolved = await credentials?.resolve(credentialRef(refName))
     const val = resolved?.value.trim()
     if (val) return val
-  } catch {
+  } catch (error) {
     // 回退读取启动环境或进程环境变量
+    reportMemoryUnexpectedFallback('readRemoteEmbeddingKey credential lookup fallback', error, 'credential')
   }
   const launchVal = readLaunchEnv?.(refName)?.trim()
   if (launchVal) return launchVal
@@ -288,8 +273,9 @@ export async function readMemoryBailianKey(
     const resolved = await credentials?.resolve(BAILIAN_CREDENTIAL_REF)
     const key = resolved?.value.trim()
     if (key) return key
-  } catch {
+  } catch (error) {
     // 继续尝试语音通话/对话模型共享凭据与环境变量回退。
+    reportMemoryUnexpectedFallback('readMemoryBailianKey credential ref fallback', error, 'credential')
   }
   for (const id of [VOICE_CREDENTIAL_KEY, LEGACY_VOICE_CREDENTIAL_KEY, LLM_BAILIAN_CREDENTIAL_KEY]) {
     try {
@@ -307,8 +293,9 @@ export async function readMemoryBailianKey(
           }
         }
       }
-    } catch {
+    } catch (error) {
       // 继续尝试后续备选凭据来源。
+      reportMemoryUnexpectedFallback(`readMemoryBailianKey record fallback (${id})`, error, 'credential')
     }
   }
   const launchKey = readLaunchEnv?.('DASHSCOPE_API_KEY')?.trim()
@@ -327,6 +314,7 @@ export type ResolvedMemoryEmbedding =
   }
   | {
     readonly mode: 'bailian'
+    readonly region: MemoryBailianRegion
     readonly fingerprint: string
     readonly hasAnyAuthorizedScope: boolean
     readonly isScopeAuthorized: (scope: MemoryScope) => boolean
@@ -438,8 +426,10 @@ export function createMemoryEmbeddingResolver(
     return {
       baseUrl,
       model,
-      ...(apiKey ? { apiKey } : {}),
-      ...(legacy.dimensions === undefined ? {} : { dimensions: legacy.dimensions }),
+      ...pickDefined({
+        apiKey: apiKey && apiKey.length > 0 ? apiKey : undefined,
+        dimensions: legacy.dimensions,
+      }),
     }
   }
 
@@ -452,6 +442,20 @@ export function createMemoryEmbeddingResolver(
     return settings.workspaceIds.includes(scope.workspaceId) && deps.isWorkspaceRegistered(scope.workspaceId)
   }
 
+  const isAuthorizedFor = (
+    settings: Pick<MemoryBailianEmbeddingSettings, 'authorizeGlobal' | 'authorizeSession' | 'workspaceIds'>,
+    scopes: readonly MemoryScope[],
+    purpose: 'candidates' | 'query',
+    offset: number,
+    batchLimit: number,
+  ): boolean => {
+    const relevant = purpose === 'candidates' ? scopes.slice(offset, offset + batchLimit) : scopes
+    if (relevant.length === 0) return false
+    return purpose === 'candidates'
+      ? relevant.every(scope => checkEmbeddingScope(settings, scope))
+      : relevant.some(scope => checkEmbeddingScope(settings, scope))
+  }
+
   return (): ResolvedMemoryEmbedding => {
     const rawMode = unwrapVolatile(options.embeddingMode)
     if (rawMode === 'lexical') {
@@ -461,31 +465,21 @@ export function createMemoryEmbeddingResolver(
       const rawLocal = unwrapVolatile(options.localEmbedding)
       if (rawLocal === undefined) return { mode: 'lexical' }
       const local = resolveLocalMemoryEmbedding(rawLocal)
-      const fingerprint = `local|${local.endpoint}|${local.model}|${local.dimensions ?? 'default'}`
       return {
         mode: 'local',
-        fingerprint,
+        fingerprint: `local|${local.endpoint}|${local.model}|${local.dimensions ?? 'default'}`,
         embedBatch: async (texts, signal) => {
           signal.throwIfAborted()
-          const liveMode = unwrapVolatile(options.embeddingMode)
           const liveRawLocal = unwrapVolatile(options.localEmbedding)
-          if (liveMode !== 'local' || liveRawLocal === undefined) {
+          if (unwrapVolatile(options.embeddingMode) !== 'local' || liveRawLocal === undefined) {
             throw new Error('embedding-mode-changed')
           }
           const liveLocal = resolveLocalMemoryEmbedding(liveRawLocal)
-          if (
-            liveLocal.endpoint !== local.endpoint
-            || liveLocal.model !== local.model
-            || liveLocal.dimensions !== local.dimensions
-          ) {
+          if (liveLocal.endpoint !== local.endpoint || liveLocal.model !== local.model || liveLocal.dimensions !== local.dimensions) {
             throw new Error('embedding-config-changed')
           }
           const res = await embedTextsDetailed(
-            {
-              baseUrl: local.endpoint,
-              model: local.model,
-              ...(local.dimensions === undefined ? {} : { dimensions: local.dimensions }),
-            },
+            { baseUrl: local.endpoint, model: local.model, ...pickDefined({ dimensions: local.dimensions }) },
             texts,
             signal,
           )
@@ -494,123 +488,95 @@ export function createMemoryEmbeddingResolver(
         },
       }
     }
-    if (rawMode === 'bailian') {
-      const bailian = resolveBailianMemoryEmbedding(unwrapVolatile(options.bailianEmbedding))
-      const baseUrl = bailian.region === 'singapore' ? BAILIAN_SINGAPORE_EMBEDDINGS_URL : BAILIAN_BEIJING_EMBEDDINGS_URL
-      const hasAnyAuthorizedScope = bailian.authorizeGlobal
-        || bailian.authorizeSession
-        || bailian.workspaceIds.some(wsId => deps.isWorkspaceRegistered(wsId))
-      const fingerprint = `bailian|${bailian.region}|${bailian.model}`
-      const subBatchLimit = bailian.model === 'text-embedding-v4' ? BAILIAN_V4_BATCH_LIMIT : EMBEDDING_BATCH_LIMIT
-      return {
-        mode: 'bailian',
+    if (rawMode === 'bailian' || rawMode === 'remote') {
+      const resolved = rawMode === 'bailian'
+        ? { kind: 'bailian' as const, cfg: resolveBailianMemoryEmbedding(unwrapVolatile(options.bailianEmbedding)) }
+        : (() => {
+          const rawRemote = unwrapVolatile(options.remoteEmbedding)
+          return rawRemote === undefined ? undefined : { kind: 'remote' as const, cfg: resolveRemoteMemoryEmbedding(rawRemote) }
+        })()
+      if (resolved === undefined) return { mode: 'lexical' }
+      const scopeSettings = resolved.cfg
+      const hasAnyAuthorizedScope = scopeSettings.authorizeGlobal
+        || scopeSettings.authorizeSession
+        || scopeSettings.workspaceIds.some(wsId => deps.isWorkspaceRegistered(wsId))
+      const fingerprint = resolved.kind === 'bailian'
+        ? `bailian|${resolved.cfg.region}|${resolved.cfg.model}`
+        : `remote|${resolved.cfg.endpoint}|${resolved.cfg.model}|${resolved.cfg.dimensions ?? 'default'}`
+      const batchLimit = resolved.kind === 'bailian' && resolved.cfg.model === 'text-embedding-v4'
+        ? BAILIAN_V4_BATCH_LIMIT
+        : EMBEDDING_BATCH_LIMIT
+      const common = {
         fingerprint,
         hasAnyAuthorizedScope,
-        isScopeAuthorized: scope => checkEmbeddingScope(bailian, scope),
-        embedBatch: async (texts, scopes, purpose, signal) => {
+        isScopeAuthorized: (scope: MemoryScope) => checkEmbeddingScope(scopeSettings, scope),
+        embedBatch: async (
+          texts: readonly string[],
+          scopes: readonly MemoryScope[],
+          purpose: 'candidates' | 'query',
+          signal: AbortSignal,
+        ): Promise<number[][]> => {
           signal.throwIfAborted()
           if (texts.length === 0) return []
           const allVectors: number[][] = []
-          for (let offset = 0; offset < texts.length; offset += subBatchLimit) {
-            signal.throwIfAborted()
-            const apiKey = await deps.readBailianKey()
+          for (let offset = 0; offset < texts.length; offset += batchLimit) {
             signal.throwIfAborted()
             const liveMode = unwrapVolatile(options.embeddingMode)
-            const liveBailian = resolveBailianMemoryEmbedding(unwrapVolatile(options.bailianEmbedding))
-            if (
-              liveMode !== 'bailian'
-              || liveBailian.region !== bailian.region
-              || liveBailian.model !== bailian.model
-            ) {
-              throw new Error('bailian-config-changed')
-            }
-            const relevantScopes = purpose === 'candidates'
-              ? scopes.slice(offset, offset + subBatchLimit)
-              : scopes
-            const authorizedNow = purpose === 'candidates'
-              ? relevantScopes.length > 0 && relevantScopes.every(scope => checkEmbeddingScope(liveBailian, scope))
-              : relevantScopes.length > 0 && relevantScopes.some(scope => checkEmbeddingScope(liveBailian, scope))
-            if (!authorizedNow) {
-              throw new Error('bailian-scope-revoked')
-            }
-            if (!apiKey) {
-              throw new Error('missing-bailian-key')
-            }
-            const slice = texts.slice(offset, offset + subBatchLimit)
-            const res = await embedTextsDetailed(
-              { baseUrl, model: bailian.model, apiKey },
-              slice,
-              signal,
-            )
-            if (res.vectors === null) throw new Error(res.reason ?? 'embedding-failed')
-            allVectors.push(...res.vectors)
-          }
-          return allVectors
-        },
-      }
-    }
-    if (rawMode === 'remote') {
-      const rawRemote = unwrapVolatile(options.remoteEmbedding)
-      if (rawRemote === undefined) return { mode: 'lexical' }
-      const remote = resolveRemoteMemoryEmbedding(rawRemote)
-      const hasAnyAuthorizedScope = remote.authorizeGlobal
-        || remote.authorizeSession
-        || remote.workspaceIds.some(wsId => deps.isWorkspaceRegistered(wsId))
-      const fingerprint = `remote|${remote.endpoint}|${remote.model}|${remote.dimensions ?? 'default'}`
-      return {
-        mode: 'remote',
-        fingerprint,
-        hasAnyAuthorizedScope,
-        isScopeAuthorized: scope => checkEmbeddingScope(remote, scope),
-        embedBatch: async (texts, scopes, purpose, signal) => {
-          signal.throwIfAborted()
-          if (texts.length === 0) return []
-          const allVectors: number[][] = []
-          for (let offset = 0; offset < texts.length; offset += EMBEDDING_BATCH_LIMIT) {
-            signal.throwIfAborted()
-            const liveMode = unwrapVolatile(options.embeddingMode)
-            const liveRawRemote = unwrapVolatile(options.remoteEmbedding)
-            if (liveMode !== 'remote' || liveRawRemote === undefined) {
-              throw new Error('remote-config-changed')
-            }
-            const liveRemote = resolveRemoteMemoryEmbedding(liveRawRemote)
-            if (
-              liveRemote.endpoint !== remote.endpoint
-              || liveRemote.model !== remote.model
-              || liveRemote.dimensions !== remote.dimensions
-            ) {
-              throw new Error('remote-config-changed')
-            }
-            const relevantScopes = purpose === 'candidates'
-              ? scopes.slice(offset, offset + EMBEDDING_BATCH_LIMIT)
-              : scopes
-            const authorizedNow = purpose === 'candidates'
-              ? relevantScopes.length > 0 && relevantScopes.every(scope => checkEmbeddingScope(liveRemote, scope))
-              : relevantScopes.length > 0 && relevantScopes.some(scope => checkEmbeddingScope(liveRemote, scope))
-            if (!authorizedNow) {
-              throw new Error('remote-scope-revoked')
-            }
-            const apiKey = deps.readRemoteKey !== undefined
-              ? await deps.readRemoteKey(liveRemote)
-              : liveRemote.apiKey
-            signal.throwIfAborted()
-            const slice = texts.slice(offset, offset + EMBEDDING_BATCH_LIMIT)
-            const res = await embedTextsDetailed(
-              {
+            let liveScopeSettings: Pick<MemoryBailianEmbeddingSettings, 'authorizeGlobal' | 'authorizeSession' | 'workspaceIds'>
+            let cfg: EmbeddingConfig
+            if (resolved.kind === 'bailian') {
+              const apiKey = await deps.readBailianKey()
+              signal.throwIfAborted()
+              const liveBailian = resolveBailianMemoryEmbedding(unwrapVolatile(options.bailianEmbedding))
+              if (liveMode !== 'bailian' || liveBailian.region !== resolved.cfg.region || liveBailian.model !== resolved.cfg.model) {
+                throw new Error('bailian-config-changed')
+              }
+              liveScopeSettings = liveBailian
+              if (!isAuthorizedFor(liveScopeSettings, scopes, purpose, offset, batchLimit)) {
+                throw new Error('bailian-scope-revoked')
+              }
+              if (!apiKey) throw new Error('missing-bailian-key')
+              cfg = {
+                baseUrl: resolved.cfg.region === 'singapore' ? BAILIAN_SINGAPORE_EMBEDDINGS_URL : BAILIAN_BEIJING_EMBEDDINGS_URL,
+                model: resolved.cfg.model,
+                apiKey,
+              }
+            } else {
+              const liveRawRemote = unwrapVolatile(options.remoteEmbedding)
+              if (liveMode !== 'remote' || liveRawRemote === undefined) throw new Error('remote-config-changed')
+              const liveRemote = resolveRemoteMemoryEmbedding(liveRawRemote)
+              if (
+                liveRemote.endpoint !== resolved.cfg.endpoint
+                || liveRemote.model !== resolved.cfg.model
+                || liveRemote.dimensions !== resolved.cfg.dimensions
+              ) {
+                throw new Error('remote-config-changed')
+              }
+              liveScopeSettings = liveRemote
+              if (!isAuthorizedFor(liveScopeSettings, scopes, purpose, offset, batchLimit)) {
+                throw new Error('remote-scope-revoked')
+              }
+              const apiKey = deps.readRemoteKey !== undefined ? await deps.readRemoteKey(liveRemote) : liveRemote.apiKey
+              signal.throwIfAborted()
+              cfg = {
                 baseUrl: liveRemote.endpoint,
                 model: liveRemote.model,
-                ...(apiKey ? { apiKey } : {}),
-                ...(liveRemote.dimensions === undefined ? {} : { dimensions: liveRemote.dimensions }),
-              },
-              slice,
-              signal,
-            )
+                ...pickDefined({
+                  apiKey: apiKey && apiKey.length > 0 ? apiKey : undefined,
+                  dimensions: liveRemote.dimensions,
+                }),
+              }
+            }
+            const res = await embedTextsDetailed(cfg, texts.slice(offset, offset + batchLimit), signal)
             if (res.vectors === null) throw new Error(res.reason ?? 'embedding-failed')
             allVectors.push(...res.vectors)
           }
           return allVectors
         },
       }
+      return resolved.kind === 'bailian'
+        ? { mode: 'bailian', region: resolved.cfg.region, ...common }
+        : { mode: 'remote', ...common }
     }
 
     const legacy = resolveLegacy()
@@ -637,16 +603,26 @@ export function createMemoryEmbeddingResolver(
  * @param signal - 调用方取消；取消向上传播，不变成关键词降级。
  * @returns 有限数向量或不含正文/凭据的失败类别；未配置时不请求。
  */
-export async function embedTextDetailed(config: EmbeddingConfig, text: string, signal?: AbortSignal): Promise<EmbeddingResult> {
+function isFiniteVector(value: unknown): value is readonly number[] {
+  return Array.isArray(value)
+    && value.length > 0
+    && value.every((entry): entry is number => typeof entry === 'number' && Number.isFinite(entry))
+}
+
+async function requestEmbeddingsRaw(
+  config: EmbeddingConfig,
+  input: string | readonly string[],
+  expectedCount: number,
+  tag: string,
+  signal?: AbortSignal,
+): Promise<{ readonly vectors: number[][] | null; readonly reason: string | null }> {
   signal?.throwIfAborted()
   const url = resolveEmbeddingsEndpoint(config.baseUrl)
-  if (!url) return { vector: null, reason: 'config-incomplete:baseUrl' }
-  if (!config.model.trim()) return { vector: null, reason: 'config-incomplete:model' }
+  if (!url) return { vectors: null, reason: 'config-incomplete:baseUrl' }
+  if (!config.model.trim()) return { vectors: null, reason: 'config-incomplete:model' }
   if (config.dimensions !== undefined && (!Number.isInteger(config.dimensions) || config.dimensions < 1 || config.dimensions > 8192)) {
-    return { vector: null, reason: 'config-invalid:dimensions' }
+    return { vectors: null, reason: 'config-invalid:dimensions' }
   }
-  if (!text.trim()) return { vector: null, reason: 'empty-text' }
-  if (text.length > 8000) return { vector: null, reason: 'input-too-long' }
   const timeout = AbortSignal.timeout(15_000)
   let response: Response
   try {
@@ -659,43 +635,90 @@ export async function embedTextDetailed(config: EmbeddingConfig, text: string, s
       },
       body: JSON.stringify({
         model: config.model,
-        input: text,
-        ...(config.dimensions === undefined ? {} : { dimensions: config.dimensions }),
+        input: typeof input === 'string' ? input : [...input],
+        ...pickDefined({ dimensions: config.dimensions }),
       }),
       signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
     })
   } catch {
     signal?.throwIfAborted()
-    return { vector: null, reason: timeout.aborted ? 'request-failed:timeout' : 'request-failed:network' }
+    return { vectors: null, reason: timeout.aborted ? 'request-failed:timeout' : 'request-failed:network' }
+  }
+  const cancelBody = (phase: string) => {
+    void response.body?.cancel().catch((error: unknown) => {
+      reportMemoryUnexpectedFallback(`${tag} ${phase} body cancel`, error, 'stream-cancel')
+    })
   }
   if (signal?.aborted) {
-    void response.body?.cancel().catch(() => undefined)
+    cancelBody('abort')
     signal.throwIfAborted()
   }
   if (!response.ok) {
-    void response.body?.cancel().catch(() => undefined)
-    return { vector: null, reason: `http-${String(response.status)}` }
+    cancelBody('error response')
+    return { vectors: null, reason: `http-${String(response.status)}` }
   }
   let body: unknown
-  try { body = await response.json() } catch {
+  try {
+    body = await response.json()
+  } catch {
     signal?.throwIfAborted()
-    return { vector: null, reason: timeout.aborted ? 'request-failed:timeout' : 'response-not-json' }
+    return { vectors: null, reason: timeout.aborted ? 'request-failed:timeout' : 'response-not-json' }
   }
   signal?.throwIfAborted()
-  const data = isPlainRecord(body) ? body.data : undefined
-  const first: unknown = Array.isArray(data) ? data[0] : undefined
-  const vector = isPlainRecord(first) ? first.embedding : undefined
-  if (!isFiniteVector(vector)) return { vector: null, reason: 'response-no-vector' }
-  if (config.dimensions !== undefined && vector.length !== config.dimensions) {
-    return { vector: null, reason: 'dimension-mismatch' }
+  const data = isPlainRecord(body) ? body['data'] : undefined
+  if (!Array.isArray(data) || (expectedCount > 1 && data.length !== expectedCount)) {
+    return { vectors: null, reason: 'response-no-vector' }
   }
-  return { vector: [...vector], reason: null }
+  const orderedEmbeddings: unknown[] = Array.from({ length: expectedCount })
+  if (expectedCount === 1) {
+    const first: unknown = data[0]
+    orderedEmbeddings[0] = isPlainRecord(first) ? first['embedding'] : undefined
+  } else {
+    const rawItems: readonly unknown[] = data
+    const hasAnyIndex = rawItems.some(item => isPlainRecord(item) && item['index'] !== undefined)
+    const seenIndices = new Set<number>()
+    for (const [fallbackIdx, item] of rawItems.entries()) {
+      if (!isPlainRecord(item) || !('embedding' in item)) return { vectors: null, reason: 'response-no-vector' }
+      if (hasAnyIndex) {
+        const idx = item['index']
+        if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= expectedCount || seenIndices.has(idx)) {
+          return { vectors: null, reason: 'response-no-vector' }
+        }
+        seenIndices.add(idx)
+        orderedEmbeddings[idx] = item['embedding']
+      } else {
+        orderedEmbeddings[fallbackIdx] = item['embedding']
+      }
+    }
+  }
+  const vectors: number[][] = []
+  let batchDimension: number | undefined
+  for (const candidate of orderedEmbeddings) {
+    if (!isFiniteVector(candidate)) return { vectors: null, reason: 'response-no-vector' }
+    if (config.dimensions !== undefined && candidate.length !== config.dimensions) {
+      return { vectors: null, reason: 'dimension-mismatch' }
+    }
+    if (batchDimension === undefined) batchDimension = candidate.length
+    else if (candidate.length !== batchDimension) return { vectors: null, reason: 'dimension-mismatch' }
+    vectors.push([...candidate])
+  }
+  return { vectors, reason: null }
 }
 
-function isFiniteVector(value: unknown): value is readonly number[] {
-  return Array.isArray(value)
-    && value.length > 0
-    && value.every((entry): entry is number => typeof entry === 'number' && Number.isFinite(entry))
+/**
+ * 复用Mneme的OpenAI兼容嵌入适配；仅在明确调用时发出一次请求。
+ * @param config - 指定的地址/模型及可选认证；不得来自模型工具参数。
+ * @param text - 本次获准发送的正文，最多8000字符，超限拒绝而不截断。
+ * @param signal - 调用方取消；取消向上传播，不变成关键词降级。
+ * @returns 有限数向量或不含正文/凭据的失败类别；未配置时不请求。
+ */
+export async function embedTextDetailed(config: EmbeddingConfig, text: string, signal?: AbortSignal): Promise<EmbeddingResult> {
+  signal?.throwIfAborted()
+  if (!text.trim()) return { vector: null, reason: 'empty-text' }
+  if (text.length > 8000) return { vector: null, reason: 'input-too-long' }
+  const res = await requestEmbeddingsRaw(config, text, 1, 'embedText', signal)
+  const first = res.vectors?.[0]
+  return first !== undefined ? { vector: first, reason: null } : { vector: null, reason: res.reason }
 }
 
 /**
@@ -711,96 +734,11 @@ export async function embedTextsDetailed(
   signal?: AbortSignal,
 ): Promise<BatchEmbeddingResult> {
   signal?.throwIfAborted()
-  const url = resolveEmbeddingsEndpoint(config.baseUrl)
-  if (!url) return { vectors: null, reason: 'config-incomplete:baseUrl' }
-  if (!config.model.trim()) return { vectors: null, reason: 'config-incomplete:model' }
-  if (config.dimensions !== undefined && (!Number.isInteger(config.dimensions) || config.dimensions < 1 || config.dimensions > 8192)) {
-    return { vectors: null, reason: 'config-invalid:dimensions' }
-  }
   if (texts.length === 0) return { vectors: [], reason: null }
   if (texts.length > EMBEDDING_BATCH_LIMIT) return { vectors: null, reason: 'batch-too-large' }
   for (const text of texts) {
     if (!text.trim()) return { vectors: null, reason: 'empty-text' }
     if (text.length > 8000) return { vectors: null, reason: 'input-too-long' }
   }
-  const timeout = AbortSignal.timeout(15_000)
-  let response: Response
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      },
-      body: JSON.stringify({
-        model: config.model,
-        input: [...texts],
-        ...(config.dimensions === undefined ? {} : { dimensions: config.dimensions }),
-      }),
-      signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
-    })
-  } catch {
-    signal?.throwIfAborted()
-    return { vectors: null, reason: timeout.aborted ? 'request-failed:timeout' : 'request-failed:network' }
-  }
-  if (signal?.aborted) {
-    void response.body?.cancel().catch(() => undefined)
-    signal.throwIfAborted()
-  }
-  if (!response.ok) {
-    void response.body?.cancel().catch(() => undefined)
-    return { vectors: null, reason: `http-${String(response.status)}` }
-  }
-  let body: unknown
-  try { body = await response.json() } catch {
-    signal?.throwIfAborted()
-    return { vectors: null, reason: timeout.aborted ? 'request-failed:timeout' : 'response-not-json' }
-  }
-  signal?.throwIfAborted()
-  const data = isPlainRecord(body) ? body.data : undefined
-  if (!Array.isArray(data) || data.length !== texts.length) {
-    return { vectors: null, reason: 'response-no-vector' }
-  }
-  const rawItems: readonly unknown[] = data
-  const hasAnyIndex = rawItems.some(item => isPlainRecord(item) && item.index !== undefined)
-  const orderedEmbeddings: unknown[] = Array.from({ length: texts.length })
-  if (hasAnyIndex) {
-    const seenIndices = new Set<number>()
-    for (const item of rawItems) {
-      if (!isPlainRecord(item) || !('embedding' in item) || !('index' in item)) {
-        return { vectors: null, reason: 'response-no-vector' }
-      }
-      const idx = item.index
-      if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= texts.length || seenIndices.has(idx)) {
-        return { vectors: null, reason: 'response-no-vector' }
-      }
-      seenIndices.add(idx)
-      orderedEmbeddings[idx] = item.embedding
-    }
-  } else {
-    for (const [idx, item] of rawItems.entries()) {
-      if (!isPlainRecord(item) || !('embedding' in item)) {
-        return { vectors: null, reason: 'response-no-vector' }
-      }
-      orderedEmbeddings[idx] = item.embedding
-    }
-  }
-  const vectors: number[][] = []
-  let batchDimension: number | undefined
-  for (const candidate of orderedEmbeddings) {
-    if (!isFiniteVector(candidate)) {
-      return { vectors: null, reason: 'response-no-vector' }
-    }
-    if (config.dimensions !== undefined && candidate.length !== config.dimensions) {
-      return { vectors: null, reason: 'dimension-mismatch' }
-    }
-    if (batchDimension === undefined) {
-      batchDimension = candidate.length
-    } else if (candidate.length !== batchDimension) {
-      return { vectors: null, reason: 'dimension-mismatch' }
-    }
-    vectors.push([...candidate])
-  }
-  return { vectors, reason: null }
+  return requestEmbeddingsRaw(config, texts, texts.length, 'embedTexts', signal)
 }

@@ -76,6 +76,34 @@ function assertMinTargetLength(value: string, fieldLabel: string): void {
   }
 }
 
+const BILINGUAL_SYNONYM_GROUPS: readonly (readonly string[])[] = [
+  ['微信', 'wechat', 'weixin', 'wechatappex'],
+  ['企业微信', 'wxwork', 'wecom'],
+  ['钉钉', 'dingtalk'],
+  ['飞书', 'feishu', 'lark'],
+  ['记事本', 'notepad'],
+  ['资源管理器', '文件资源管理器', 'explorer'],
+  ['设置', '系统设置', 'systemsettings'],
+]
+
+const BILINGUAL_CATEGORY_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  浏览器: ['浏览器', 'chrome', 'msedge', 'firefox'],
+}
+
+/**
+ * Expand a normalized lowercase window/process query with common Chinese/English Windows app aliases
+ * (e.g., `微信` <-> `wechat`/`weixin`/`wechatappex`, `浏览器` -> `chrome`/`msedge`/`firefox`).
+ */
+export function expandBilingualTargetAliases(raw: string): readonly string[] {
+  const key = normalizeProcessKey(raw)
+  const category = BILINGUAL_CATEGORY_ALIASES[key]
+  if (category !== undefined) return category
+  for (const group of BILINGUAL_SYNONYM_GROUPS) {
+    if (group.includes(key)) return group
+  }
+  return [key]
+}
+
 /**
  * Parse and validate a non-screen window target selector (`pid:<id>`, `process:<name>`, `title:<exact>`, or fallback query).
  * Rejects wildcard characters (`*`, `?`) and overly broad selectors shorter than 2 characters.

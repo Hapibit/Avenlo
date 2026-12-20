@@ -212,8 +212,9 @@ describe('Track E1: runtime-db persistent handle pool & prepared statement cache
     expect(runtimeDb.needsRebuild()).toBe(true)
     expect(runtimeDb.getMetaValue('phase')).toBeUndefined()
 
-    runtimeDb.syncRecords([makeActiveRecord('rec-2', '删库重建后的全新记录', sid)], 2)
-    expect(runtimeDb.needsRebuild()).toBe(false)
+    expect(runtimeDb.syncRecords([makeActiveRecord('rec-2', '删库重建后的全新记录', sid)], 2)).toBe(true)
+    expect(runtimeDb.needsRebuild(2)).toBe(false)
+    expect(runtimeDb.needsRebuild(3)).toBe(true)
     expect(runtimeDb.getMetaCommitSeq()).toBe(2)
     expect(runtimeDb.setMetaValue('phase', 'recreated')).toBe(true)
     expect(runtimeDb.getMetaValue('phase')).toBe('recreated')

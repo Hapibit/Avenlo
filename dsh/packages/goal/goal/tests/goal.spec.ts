@@ -21,8 +21,8 @@ declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
     'ordinary-user-message': { kind: 'ordinary-user-message' } & ContextFormed
-    'user-voice': { kind: 'user'; form: 'voice-final'; callToken: string; transcriptId: string }
-    'avenlo-voice': { kind: 'avenlo-voice' }
+    'user-voice': { kind: 'user'; form: 'voice-final'; skydive?: true; callToken: string; transcriptId: string }
+    'avenlo-voice': { kind: 'avenlo-voice'; skydive?: true }
     'spoof-rpc': { kind: 'user'; rpcId: string }
     'spoof-principal': { kind: 'user'; principal: Principal }
   }

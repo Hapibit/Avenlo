@@ -4,16 +4,12 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import z from '@deepseek-ai/schemastery'
 import { createBailianEmbeddingProvider, readBailianEmbeddingKey } from './bailian-embedding.ts'
-import { disposeAllKnowledgeWorkers } from './codfish/index.ts'
 import { createLocalEmbeddingProvider, resolveLocalEmbeddingConfig } from './local-embedding.ts'
 import type { KnowledgeEmbeddingProvider, LocalEmbeddingConfig } from './local-embedding.ts'
 import { resolveEffectiveLocalPdfOcr } from './local-pdf-ocr.ts'
-import { registerWorkspaceKnowledge } from './mount.ts'
 import { createBailianRerankProvider, createLocalRerankProvider, resolveLocalRerankConfig } from './rerank.ts'
 import type { KnowledgeRerankProvider } from './rerank.ts'
-import { DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_INDEXED_FILES, WorkspaceKnowledgeManager } from './store.ts'
-import type { WorkspaceKnowledgeBackend } from './store.ts'
-import { isWorkspaceStillRegistered } from './store-lru.ts'
+import { DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_INDEXED_FILES } from './access.ts'
 import {
   BAILIAN_EMBEDDING_MODELS,
   BAILIAN_EMBEDDING_REGIONS,
@@ -299,34 +295,4 @@ export function configuredKnowledgeServices(
     return { source: effective.source, bundledAvailable: effective.bundledAvailable }
   }
   return { embedding, rerank, pdfOcr, localPdfOcrStatus }
-}
-
-/**
- * Mount a local compatibility backend using registered workspace permissions.
- * @param ctx - Host plugin context.
- * @param config - Validated workspace knowledge settings.
- * @param backend - Storage and parser backend implementation.
- * @param createPdfOcr - Factory creating the local PDF OCR provider when configured.
- */
-export async function mountWorkspaceKnowledge(
-  ctx: Context,
-  config: Config,
-  backend: WorkspaceKnowledgeBackend,
-  createPdfOcr: (paths: { runtimeDirectory: string; modelDirectory: string }) => KnowledgePdfOcr,
-): Promise<void> {
-  const lifetime = new AbortController()
-  const { embedding, pdfOcr, localPdfOcrStatus } = configuredKnowledgeServices(ctx, config, createPdfOcr)
-  const manager = new WorkspaceKnowledgeManager(
-    backend,
-    config,
-    embedding,
-    pdfOcr,
-    (workspaceId, workspaceRoot) => isWorkspaceStillRegistered(ctx, workspaceId, workspaceRoot),
-  )
-  ctx.effect(() => async () => {
-    lifetime.abort(new Error('avenlo-knowledge disposed'))
-    await manager.close()
-    await disposeAllKnowledgeWorkers()
-  })
-  await registerWorkspaceKnowledge(ctx, manager, lifetime.signal, undefined, localPdfOcrStatus)
 }

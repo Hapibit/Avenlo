@@ -285,7 +285,14 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       const files = [...container.querySelectorAll('summary')].find(el => el.textContent?.includes(zh.fileDetails))
       const engines = [...container.querySelectorAll('summary')].find(el => el.textContent === zh.engineSectionHeading)
       assert(search && files && engines)
-      expect(search.closest('details')).toBeNull()
+      const upload = container.querySelector('input[type="file"]')
+      const diagnostics = search.closest('details')
+      const diagnosticsSummary = diagnostics?.querySelector('summary')
+      assert(upload && diagnostics && diagnosticsSummary)
+      expect(upload.compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(diagnostics.open).toBe(false)
+      await act(async () => { diagnosticsSummary.click() })
+      expect(diagnostics.open).toBe(true)
       expect(search.compareDocumentPosition(files) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       expect(files.closest('details')?.open).toBe(false)
       expect(engines.closest('details')?.open).toBe(false)
@@ -307,6 +314,12 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
       // Toggle second library checkbox ON.
       const checkboxes = [...container.querySelectorAll<HTMLInputElement>('section[aria-label="' + zh.libraryAttachedTitle + '"] input[type="checkbox"]')]
       expect(checkboxes.length).toBeGreaterThanOrEqual(2)
+      const scope = checkboxes[0]?.closest('details')
+      const scopeSummary = scope?.querySelector('summary')
+      assert(scope && scopeSummary)
+      expect(scope.open).toBe(false)
+      await act(async () => { scopeSummary.click() })
+      expect(scope.open).toBe(true)
       const secondBox = checkboxes[1]
       assert(secondBox)
       await act(async () => { secondBox.click() })
@@ -314,6 +327,14 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
 
       // Create new library -> rename -> delete (each mutation triggers exactly 1 shelf listLibraries reload).
       const listLibrariesMock = libraries.listLibraries
+      const manage = [...container.querySelectorAll('button')].find(button => button.textContent === zh.librariesShelfTitle)
+      const controls = container.querySelector<HTMLElement>('#knowledge-library-management')
+      assert(manage && controls)
+      expect(manage.getAttribute('aria-expanded')).toBe('false')
+      expect(controls.hidden).toBe(true)
+      await act(async () => { manage.click() })
+      expect(manage.getAttribute('aria-expanded')).toBe('true')
+      expect(controls.hidden).toBe(false)
       const callsBeforeMutations = vi.mocked(listLibrariesMock).mock.calls.length
       const newInput = container.querySelector<HTMLInputElement>(`input[placeholder="${zh.libraryNewPlaceholder}"]`)
       assert(newInput)
@@ -680,6 +701,76 @@ describe('Knowledge UI library mounting & Package A UX enhancements', () => {
     expect(uploadWorkspaceFile).toHaveBeenCalledTimes(2)
     expect(uploadWorkspaceFile.mock.calls[1]?.[4]).toEqual({ sha256, revisionId })
     expect(uploadWorkspaceFile.mock.calls[1]?.[5]).toBe(libId)
+  })
+
+  it('logs and surfaces non-abort errors from resolveExistingFile without swallowing overwrite lookup failures', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const uploadWorkspaceFile = vi.fn().mockResolvedValueOnce({ kind: 'rejected', code: 'knowledge/name-conflict' })
+    const resolveExistingFile = vi.fn().mockRejectedValueOnce(new Error('network down'))
+
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root?.render(
+          <KnowledgeUpload
+            workspaceId={brandString<WorkspaceId>('ws-alpha')}
+            uploadWorkspaceFile={uploadWorkspaceFile}
+            resolveExistingFile={resolveExistingFile}
+            onSettled={vi.fn()}
+            t={formatZh}
+          />,
+        )
+      })
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')
+      assert(fileInput)
+      const file = new File(['pdf-bytes'], 'conflict.pdf', { type: 'application/pdf' })
+      await act(async () => {
+        Object.defineProperty(fileInput, 'files', { value: [file], configurable: true })
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await vi.waitFor(() => {
+        expect(container.querySelector('[role="alert"]')?.textContent).toContain('network down')
+      })
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+      expect(container.textContent).toContain(zh.uploadNameConflict)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('treats AbortError from resolveExistingFile quietly as stopped', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const uploadWorkspaceFile = vi.fn().mockResolvedValueOnce({ kind: 'rejected', code: 'knowledge/name-conflict' })
+    const resolveExistingFile = vi.fn().mockRejectedValueOnce(new DOMException('aborted', 'AbortError'))
+
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root?.render(
+          <KnowledgeUpload
+            workspaceId={brandString<WorkspaceId>('ws-alpha')}
+            uploadWorkspaceFile={uploadWorkspaceFile}
+            resolveExistingFile={resolveExistingFile}
+            onSettled={vi.fn()}
+            t={formatZh}
+          />,
+        )
+      })
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')
+      assert(fileInput)
+      const file = new File(['pdf-bytes'], 'conflict-abort.pdf', { type: 'application/pdf' })
+      await act(async () => {
+        Object.defineProperty(fileInput, 'files', { value: [file], configurable: true })
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(zh.uploadStopped)
+      })
+      expect(warnSpy).not.toHaveBeenCalled()
+      expect(container.querySelector('[role="alert"]')).toBeNull()
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 
   it('supports global mode in KnowledgeEntry, global KnowledgeTurnCitations, mixed upload feedback, and FileDetails page step-back', async () => {

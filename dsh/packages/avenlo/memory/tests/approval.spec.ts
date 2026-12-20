@@ -97,20 +97,21 @@ it('does not disclose or forget a private target when Host forget omits view', a
 })
 
 it('shows all explicit merge and derivation references before permitting a sensitive write', async () => {
-  const { store, first, second } = await fixture(), view = { sessionId: first.source.sessionId }
-  await store.completeReview(store.createReview([first.id, second.id]), { approve: [first.id, second.id], reject: [] })
+  const { store, first } = await fixture(), view = { sessionId: first.source.sessionId }
+  const mergedA = (await store.remember({ category: 'shared_experience', text: '曾讨论体检项目', source: first.source, scope: { kind: 'global' } }, view)).record!
+  const mergedB = (await store.remember({ category: 'shared_experience', text: '约定复查时间', source: first.source, scope: { kind: 'global' } }, view)).record!
   const dependency = (await store.remember({ category: 'shared_experience', text: '独立派生来源', source: first.source, scope: { kind: 'global' } }, view)).record!
   const before = store.listApproved(view)
   let questions = 0
   const host = new MemoryHost(store, async (request) => {
     questions++
     const detail = JSON.stringify(request.questions)
-    for (const row of [first, second, dependency]) { expect(detail).toContain(row.id); expect(detail).toContain(row.text) }
+    for (const row of [mergedA, mergedB, dependency]) { expect(detail).toContain(row.id); expect(detail).toContain(row.text) }
     expect(store.listApproved(view)).toEqual(before)
     return { answers: request.questions.map(question => ({ id: question.id, selected: ['保存记忆'] })) }
   })
   const result = await host.write({ category: 'shared_experience', text: '合并后的医疗说明', source: { ...first.source, detail: '我的病史：合成医疗信息' },
-    scope: { kind: 'global' }, merge: [first.id, second.id], derivedFrom: [dependency.id] }, view, { view }, true)
+    scope: { kind: 'global' }, merge: [mergedA.id, mergedB.id], derivedFrom: [dependency.id] }, view, { view }, true)
   expect(questions).toBe(1); expect(result).toHaveProperty('state', 'active')
   expect(store.listApproved(view).map(row => row.text).sort()).toEqual(['独立派生来源', '合并后的医疗说明'].sort())
 })

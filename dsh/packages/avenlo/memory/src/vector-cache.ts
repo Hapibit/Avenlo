@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
+import { errorMessage } from './internal-helpers.ts'
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS vector_meta (
@@ -56,44 +57,99 @@ export class VectorCache implements VectorCacheLike {
   private db: DatabaseSync | undefined
   private closed = false
   private readonly readOnly: boolean
+  private lastCacheError: { readonly op: string; readonly message: string } | undefined
 
   constructor(private readonly path: string, options?: { readonly readOnly?: boolean }) {
     this.readOnly = options?.readOnly === true
   }
 
-  private ensureDb(createIfMissing: boolean): DatabaseSync | undefined {
-    if (this.closed) return undefined
-    if (this.db !== undefined) return this.db
-    if (this.readOnly && createIfMissing) return undefined
-    if (!createIfMissing && !existsSync(this.path)) return undefined
-    if (this.readOnly) {
-      const opened = new DatabaseSync(this.path, { readOnly: true })
-      try {
-        opened.exec('PRAGMA busy_timeout = 5000;')
-        this.db = opened
-        return opened
-      } catch (error) {
-        try { opened.close() } catch { /* Ignore cleanup failure on damaged SQLite file. */ }
-        throw error
+  /** Most recent non-expected SQLite cache fault captured for diagnostics. */
+  get lastError(): { readonly op: string; readonly message: string } | undefined {
+    return this.lastCacheError
+  }
+
+  private noteCacheFault(op: string, error: unknown): void {
+    this.lastCacheError = { op, message: errorMessage(error) }
+  }
+
+  private closeOpenedSafely(db: DatabaseSync): void {
+    try {
+      db.close()
+    } catch (closeError) {
+      if (!(closeError instanceof Error && /not open|closed/iu.test(closeError.message))) {
+        this.noteCacheFault('close', closeError)
       }
     }
-    const opened = new DatabaseSync(this.path)
+  }
+
+  private ensureDb(createIfMissing: boolean): DatabaseSync | undefined {
+    if (this.closed || (this.readOnly && createIfMissing)) return undefined
+    if (this.db !== undefined) return this.db
+    if (!createIfMissing && !existsSync(this.path)) return undefined
+    const opened = this.readOnly ? new DatabaseSync(this.path, { readOnly: true }) : new DatabaseSync(this.path)
     try {
-      opened.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;')
-      opened.exec(SCHEMA)
+      opened.exec(this.readOnly ? 'PRAGMA busy_timeout = 5000;' : 'PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;')
+      if (!this.readOnly) opened.exec(SCHEMA)
       this.db = opened
       return opened
     } catch (error) {
-      try { opened.close() } catch { /* Ignore cleanup failure on damaged SQLite file. */ }
+      this.closeOpenedSafely(opened)
       throw error
+    }
+  }
+
+  private runWriteTx(op: string, createIfMissing: boolean, fn: (db: DatabaseSync) => void): boolean {
+    if (this.closed || this.readOnly) return false
+    let db: DatabaseSync | undefined
+    let inTx = false
+    try {
+      db = this.ensureDb(createIfMissing)
+      if (db === undefined) return false
+      db.exec('BEGIN IMMEDIATE')
+      inTx = true
+      fn(db)
+      db.exec('COMMIT')
+      inTx = false
+      return true
+    } catch (err) {
+      this.noteCacheFault(op, err)
+      if (inTx && db !== undefined) this.rollbackQuietly(db)
+      return false
     }
   }
 
   private rollbackQuietly(db: DatabaseSync): void {
     try {
       db.exec('ROLLBACK')
-    } catch {
-      /* Transaction may already have rolled back automatically. */
+    } catch (rollbackError) {
+      if (!(rollbackError instanceof Error && /no transaction/iu.test(rollbackError.message))) {
+        this.noteCacheFault('rollback', rollbackError)
+      }
+    }
+  }
+
+  private loadFromTable(
+    db: DatabaseSync,
+    table: 'embedding_v2' | 'embedding',
+    model: string,
+    ids: readonly string[],
+    expectedRevById: ReadonlyMap<string, string>,
+    dimension: number,
+    result: Map<string, number[]>,
+  ): void {
+    const rows = db.prepare(
+      `SELECT id, revision_hash, vector FROM ${table} WHERE embedding_model = ? AND id IN (${ids.map(() => '?').join(', ')})`,
+    ).all(model, ...ids) as { id: string; revision_hash: string; vector: string }[]
+    for (const row of rows) {
+      if (expectedRevById.get(row.id) !== row.revision_hash) continue
+      try {
+        const vector = decodeVector(row.vector, dimension)
+        if (vector !== undefined) result.set(row.id, vector)
+      } catch (decodeError) {
+        if (!(decodeError instanceof SyntaxError)) {
+          this.noteCacheFault(table === 'embedding_v2' ? 'decodeVector' : 'decodeLegacyVector', decodeError)
+        }
+      }
     }
   }
 
@@ -114,38 +170,17 @@ export class VectorCache implements VectorCacheLike {
       const dimension = metaRow?.dimension
       if (typeof dimension !== 'number') return result
       const expectedRevById = new Map(keys.map(k => [k.id, hash(k.revision)]))
-      const chunkSize = 200
-      for (let offset = 0; offset < keys.length; offset += chunkSize) {
-        const chunk = keys.slice(offset, offset + chunkSize)
-        const placeholders = chunk.map(() => '?').join(', ')
-        const ids = chunk.map(k => k.id)
-        const rows = db.prepare(
-          `SELECT id, revision_hash, vector FROM embedding_v2 WHERE embedding_model = ? AND id IN (${placeholders})`,
-        ).all(model, ...ids) as { id: string; revision_hash: string; vector: string }[]
-        for (const row of rows) {
-          if (expectedRevById.get(row.id) !== row.revision_hash) continue
-          try {
-            const vector = decodeVector(row.vector, dimension)
-            if (vector !== undefined) result.set(row.id, vector)
-          } catch { /* A damaged vector is a cache miss. */ }
-        }
-        // 兼容旧单主键表读取尚未迁移的既有条目
+      for (let offset = 0; offset < keys.length; offset += 200) {
+        const ids = keys.slice(offset, offset + 200).map(k => k.id)
+        this.loadFromTable(db, 'embedding_v2', model, ids, expectedRevById, dimension, result)
         const missingIds = ids.filter(id => !result.has(id))
         if (missingIds.length > 0) {
-          const legacyPlaceholders = missingIds.map(() => '?').join(', ')
-          const legacyRows = db.prepare(
-            `SELECT id, revision_hash, vector FROM embedding WHERE embedding_model = ? AND id IN (${legacyPlaceholders})`,
-          ).all(model, ...missingIds) as { id: string; revision_hash: string; vector: string }[]
-          for (const row of legacyRows) {
-            if (expectedRevById.get(row.id) !== row.revision_hash) continue
-            try {
-              const vector = decodeVector(row.vector, dimension)
-              if (vector !== undefined) result.set(row.id, vector)
-            } catch { /* A damaged vector is a cache miss. */ }
-          }
+          this.loadFromTable(db, 'embedding', model, missingIds, expectedRevById, dimension, result)
         }
       }
-    } catch { /* Derived cache access does not alter fact availability. */ }
+    } catch (loadError) {
+      this.noteCacheFault('load', loadError)
+    }
     return result
   }
 
@@ -159,20 +194,13 @@ export class VectorCache implements VectorCacheLike {
     entries: readonly { id: string; revision: string; vector: readonly number[] }[],
     fingerprint: string,
   ): boolean {
-    if (this.closed || this.readOnly) return false
-    if (entries.length === 0) return true
+    if (entries.length === 0) return !(this.closed || this.readOnly)
     const first = entries[0]
     if (first === undefined || first.vector.length === 0) return false
     const dimension = first.vector.length
     if (entries.some(entry => entry.vector.length !== dimension)) return false
-    let db: DatabaseSync | undefined
-    let inTransaction = false
-    try {
-      db = this.ensureDb(true)
-      if (db === undefined) return false
-      const model = hash(fingerprint)
-      db.exec('BEGIN IMMEDIATE')
-      inTransaction = true
+    const model = hash(fingerprint)
+    return this.runWriteTx('saveEmbeddings', true, (db) => {
       db.prepare(`
         INSERT INTO vector_meta(model_hash, dimension) VALUES (?, ?)
         ON CONFLICT(model_hash) DO UPDATE SET dimension = excluded.dimension
@@ -185,13 +213,7 @@ export class VectorCache implements VectorCacheLike {
       for (const entry of entries) {
         upsert.run(entry.id, hash(entry.revision), model, JSON.stringify(Array.from(entry.vector)))
       }
-      db.exec('COMMIT')
-      inTransaction = false
-      return true
-    } catch {
-      if (inTransaction && db !== undefined) this.rollbackQuietly(db)
-      return false
-    }
+    })
   }
 
   /**
@@ -217,7 +239,9 @@ export class VectorCache implements VectorCacheLike {
       if (db === undefined) return
       db.prepare('DELETE FROM embedding_v2 WHERE id = ?').run(id)
       db.prepare('DELETE FROM embedding WHERE id = ?').run(id)
-    } catch { /* Subsequent lookups still require a current fact revision. */ }
+    } catch (deleteError) {
+      this.noteCacheFault('deleteEmbedding', deleteError)
+    }
   }
 
   /**
@@ -225,23 +249,12 @@ export class VectorCache implements VectorCacheLike {
    * @param fingerprint - Identity of the affected embedding space.
    */
   resetModel(fingerprint: string): void {
-    if (this.closed || this.readOnly) return
-    let db: DatabaseSync | undefined
-    let inTransaction = false
-    try {
-      db = this.ensureDb(false)
-      if (db === undefined) return
-      const model = hash(fingerprint)
-      db.exec('BEGIN IMMEDIATE')
-      inTransaction = true
+    const model = hash(fingerprint)
+    this.runWriteTx('resetModel', false, (db) => {
       db.prepare('DELETE FROM vector_meta WHERE model_hash = ?').run(model)
       db.prepare('DELETE FROM embedding_v2 WHERE embedding_model = ?').run(model)
       db.prepare('DELETE FROM embedding WHERE embedding_model = ?').run(model)
-      db.exec('COMMIT')
-      inTransaction = false
-    } catch {
-      if (inTransaction && db !== undefined) this.rollbackQuietly(db)
-    }
+    })
   }
 
   /**
@@ -252,11 +265,7 @@ export class VectorCache implements VectorCacheLike {
     const db = this.db
     this.db = undefined
     if (db !== undefined) {
-      try {
-        db.close()
-      } catch {
-        /* Ignore SQLite close errors during shutdown. */
-      }
+      this.closeOpenedSafely(db)
     }
   }
 }

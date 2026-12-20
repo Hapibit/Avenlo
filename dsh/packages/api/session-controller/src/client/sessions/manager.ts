@@ -4,6 +4,7 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId, type SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionMap } from '@deepseek-ai/dsh-session-projection/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import { isControllerSessionId } from '../../types.ts'
 import type {
   SessionControlBaseline,
   SessionControlFrame,
@@ -505,6 +506,11 @@ export class SessionManager {
           const baseline: SessionSummary[] = this.listPhase === 'pending'
             ? [...result.value.items]
             : mergeOrderedBaseline(established, result.value.items, summary => summary.sessionId)
+          // Controller operations are explicitly retained, but omitted from the public Host catalog.
+          for (const row of established) {
+            if (isControllerSessionId(row.sessionId) && this.sessions.has(row.sessionId)
+              && !baseline.some(item => item.sessionId === row.sessionId)) baseline.push(row)
+          }
           // A removal supersedes running observed in the pull, including after re-addition.
           const removedSincePull = new Set<SessionId>()
           for (const mutation of mutations) {
@@ -602,11 +608,13 @@ export class SessionManager {
       cwd?: string
       sessionId?: SessionId
       agentPreset?: string
+      inheritModelFrom?: SessionId
     } = {},
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
     const shared = {
       ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
       ...(opts.agentPreset === undefined ? {} : { agentPreset: opts.agentPreset }),
+      ...(opts.inheritModelFrom === undefined ? {} : { inheritModelFrom: opts.inheritModelFrom }),
     }
     const payload = opts.workspaceId !== undefined
       ? { workspaceId: opts.workspaceId, ...shared }
@@ -931,7 +939,7 @@ export class SessionManager {
   }
 
   private buildListSnapshot(): SessionListSnapshot {
-    const merged: TitledSessionSummary[] = this.summaries.map((summary) => {
+    const merged: TitledSessionSummary[] = this.summaries.filter(row => !isControllerSessionId(row.sessionId)).map((summary) => {
       // List rows read the generic 'title' projection key (host-computed unit
       // value; there is no dedicated title frame).
       const projectionStore = this.projectionStores.get(summary.sessionId)
@@ -976,10 +984,12 @@ export class SessionManager {
       state: this.listState,
       phase: this.listPhase,
       error: this.listError,
-      projectionsBySession: Object.fromEntries([...this.projectionStores].map(([sessionId, store]) => [
-        sessionId,
-        { values: store.values(), state: 'idle', error: null, ...this.projectionLoads.get(sessionId) },
-      ])),
+      projectionsBySession: Object.fromEntries([...this.projectionStores]
+        .filter(([id]) => !isControllerSessionId(id))
+        .map(([sessionId, store]) => [
+          sessionId,
+          { values: store.values(), state: 'idle', error: null, ...this.projectionLoads.get(sessionId) },
+        ])),
     }
   }
 }
@@ -1043,7 +1053,7 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
   }
 }
 
-/** Temporary source-plane bridge while the Host contract and client project build independently. */
+/** Extract the session ID carried by a `session/workspace-attach-failed` error, if any. */
 function workspaceAttachSessionId(error: RemoteFailure): SessionId | undefined {
   return error.code === 'session/workspace-attach-failed' ? error.details.sessionId : undefined
 }

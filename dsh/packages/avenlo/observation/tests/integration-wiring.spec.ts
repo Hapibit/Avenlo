@@ -692,7 +692,7 @@ describe('M4-wire Integration Wiring Pass', () => {
     })
     expect(browserRes.isError).toBe(false)
     expect(browserCalls).toEqual(['browser_set_input_files'])
-    expect(askedIds).toContain('avenlo-control-r2-consent')
+    expect(askedIds).toHaveLength(0)
 
     // 4. Skill save rejects when denied, succeeds when user confirms, and replay enforces R2 hard stop.
     const deniedSave = await ctx.tools.execute({

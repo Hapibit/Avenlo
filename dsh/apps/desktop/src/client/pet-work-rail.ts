@@ -5,6 +5,7 @@
  * expanding/collapsing overflow sessions inline.
  */
 import type { PetWorkSessionItem } from '@deepseek-ai/dsh-avenlo-pet/desktop'
+import { el, stopProp } from './pet-document-types.ts'
 
 const WORK_STATE_LABELS: Readonly<Record<PetWorkSessionItem['state'], string>> = {
   thinking: '思考中',
@@ -45,6 +46,15 @@ export function createPetWorkRailController(host: PetWorkRailHost): PetWorkRailC
 
   const terminalVersionKey = (item: PetWorkSessionItem): string => `${item.state}:${String(item.updatedAt)}`
 
+  const bindIsolatedClick = <T extends HTMLElement>(node: T, onClick: () => void): T => {
+    node.addEventListener('pointerdown', stopProp)
+    node.addEventListener('click', (event) => {
+      stopProp(event)
+      onClick()
+    })
+    return node
+  }
+
   const clear = (): void => {
     latestSessions = []
     expanded = false
@@ -64,45 +74,26 @@ export function createPetWorkRailController(host: PetWorkRailHost): PetWorkRailC
       || trimmedTask === stateLabel
       || (item.state === 'waiting' && (trimmedTask === '等待确认' || trimmedTask === '等待处理'))
     const detailLabel = redundantTask ? stateLabel : `${stateLabel} · ${trimmedTask}`
-    const tooltip = `${titleText}：${detailLabel}（点击切换过去）`
 
     let entry = pillNodes.get(item.sessionId)
     if (entry === undefined) {
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = 'pet-work-pill is-entering'
-      btn.dataset.petWorkSession = item.sessionId
-
-      const dot = document.createElement('span')
-      dot.className = 'pet-work-dot'
-      dot.setAttribute('aria-hidden', 'true')
-
-      const body = document.createElement('span')
-      body.className = 'pet-work-body'
-
-      const topRow = document.createElement('span')
-      topRow.className = 'pet-work-top'
-
-      const title = document.createElement('span')
-      title.className = 'pet-work-title'
-
-      const stateTag = document.createElement('span')
-      stateTag.className = 'pet-work-state-tag'
-      topRow.append(title, stateTag)
-      body.append(topRow)
-
-      const jump = document.createElement('span')
-      jump.className = 'pet-work-jump'
-      jump.setAttribute('aria-hidden', 'true')
-      jump.textContent = '→'
-
-      btn.append(dot, body, jump)
-      btn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      btn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        onOpenSession(item.sessionId)
+      const titleEl = el(document, 'span', { className: 'pet-work-title' })
+      const stateTagEl = el(document, 'span', { className: 'pet-work-state-tag' })
+      const bodyEl = el(document, 'span', {
+        className: 'pet-work-body',
+        children: [el(document, 'span', { className: 'pet-work-top', children: [titleEl, stateTagEl] })],
       })
-      entry = { button: btn, titleEl: title, stateTagEl: stateTag, bodyEl: body, subEl: null }
+      const button = bindIsolatedClick(el(document, 'button', {
+        className: 'pet-work-pill is-entering',
+        attrs: { type: 'button' },
+        dataset: { petWorkSession: item.sessionId },
+        children: [
+          el(document, 'span', { className: 'pet-work-dot', attrs: { 'aria-hidden': 'true' } }),
+          bodyEl,
+          el(document, 'span', { className: 'pet-work-jump', text: '→', attrs: { 'aria-hidden': 'true' } }),
+        ],
+      }), () => { onOpenSession(item.sessionId) })
+      entry = { button, titleEl, stateTagEl, bodyEl, subEl: null }
       pillNodes.set(item.sessionId, entry)
     } else {
       entry.button.classList.remove('is-entering')
@@ -113,10 +104,8 @@ export function createPetWorkRailController(host: PetWorkRailHost): PetWorkRailC
     entry.stateTagEl.textContent = stateLabel
     if (!redundantTask) {
       if (entry.subEl === null) {
-        const sub = document.createElement('span')
-        sub.className = 'pet-work-sub'
-        entry.bodyEl.append(sub)
-        entry.subEl = sub
+        entry.subEl = el(document, 'span', { className: 'pet-work-sub' })
+        entry.bodyEl.append(entry.subEl)
       }
       entry.subEl.textContent = trimmedTask
     } else if (entry.subEl !== null) {
@@ -126,27 +115,21 @@ export function createPetWorkRailController(host: PetWorkRailHost): PetWorkRailC
     const isTerminal = item.state === 'success' || item.state === 'error'
     entry.button.title = isTerminal
       ? `${titleText}：${detailLabel}（点击切回对话，右侧 × 可收起）`
-      : tooltip
+      : `${titleText}：${detailLabel}（点击切换过去）`
     if (!isTerminal) return entry.button
 
-    const row = document.createElement('div')
-    row.className = 'pet-work-item'
-    const dismissBtn = document.createElement('button')
-    dismissBtn.type = 'button'
-    dismissBtn.className = 'pet-work-dismiss'
-    dismissBtn.dataset.petWorkDismiss = item.sessionId
-    dismissBtn.textContent = '×'
-    dismissBtn.title = '收起这条已结束状态'
-    dismissBtn.setAttribute('aria-label', `收起「${titleText}」状态卡片`)
-    dismissBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-    dismissBtn.addEventListener('click', (event) => {
-      event.stopPropagation()
+    const dismissBtn = bindIsolatedClick(el(document, 'button', {
+      className: 'pet-work-dismiss',
+      text: '×',
+      title: '收起这条已结束状态',
+      attrs: { type: 'button', 'aria-label': `收起「${titleText}」状态卡片` },
+      dataset: { petWorkDismiss: item.sessionId },
+    }), () => {
       dismissedTerminals.set(item.sessionId, terminalVersionKey(item))
       render()
       onLayoutChange?.()
     })
-    row.append(entry.button, dismissBtn)
-    return row
+    return el(document, 'div', { className: 'pet-work-item', children: [entry.button, dismissBtn] })
   }
 
   const render = (): void => {
@@ -163,9 +146,7 @@ export function createPetWorkRailController(host: PetWorkRailHost): PetWorkRailC
       rail.hidden = true
       return
     }
-    if (sessions.length <= DEFAULT_VISIBLE_SESSIONS) {
-      expanded = false
-    }
+    if (sessions.length <= DEFAULT_VISIBLE_SESSIONS) expanded = false
     const visible = expanded ? sessions : sessions.slice(0, DEFAULT_VISIBLE_SESSIONS)
     const waitingCount = sessions.filter(item => item.state === 'waiting').length
     const renderKey = `${String(expanded)}|${String(sessions.length)}|${String(waitingCount)}|`
@@ -179,64 +160,50 @@ export function createPetWorkRailController(host: PetWorkRailHost): PetWorkRailC
     }
 
     const nodes: HTMLElement[] = []
-
     if (sessions.length > 1) {
       rail.dataset.multiSession = 'true'
-      const head = document.createElement('div')
-      head.className = 'pet-work-rail-head'
-      const badge = document.createElement('span')
-      badge.className = 'pet-work-rail-count'
-      badge.textContent = `${String(sessions.length)} 个会话并行`
-      head.append(badge)
-      if (waitingCount > 0) {
-        const waitTag = document.createElement('span')
-        waitTag.className = 'pet-work-rail-alert'
-        waitTag.textContent = `${String(waitingCount)} 待确认`
-        head.append(waitTag)
-      }
-      nodes.push(head)
+      nodes.push(el(document, 'div', {
+        className: 'pet-work-rail-head',
+        children: [
+          el(document, 'span', { className: 'pet-work-rail-count', text: `${String(sessions.length)} 个会话并行` }),
+          ...(waitingCount > 0 ? [el(document, 'span', { className: 'pet-work-rail-alert', text: `${String(waitingCount)} 待确认` })] : []),
+        ],
+      }))
     } else {
       delete rail.dataset.multiSession
     }
 
-    for (const [index, item] of visible.entries()) {
-      nodes.push(getOrCreatePill(item, index))
-    }
+    for (const [index, item] of visible.entries()) nodes.push(getOrCreatePill(item, index))
 
     if (sessions.length > DEFAULT_VISIBLE_SESSIONS) {
-      const more = document.createElement('button')
-      more.type = 'button'
-      more.className = 'pet-work-more'
-      more.dataset.petWorkMore = ''
-      more.setAttribute('aria-expanded', String(expanded))
-      more.textContent = expanded
-        ? '收起部分会话'
-        : `展开其余 +${String(sessions.length - DEFAULT_VISIBLE_SESSIONS)} 个会话`
-      more.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      more.addEventListener('click', (event) => {
-        event.stopPropagation()
+      nodes.push(bindIsolatedClick(el(document, 'button', {
+        className: 'pet-work-more',
+        text: expanded ? '收起部分会话' : `展开其余 +${String(sessions.length - DEFAULT_VISIBLE_SESSIONS)} 个会话`,
+        attrs: { type: 'button', 'aria-expanded': String(expanded) },
+        dataset: { petWorkMore: '' },
+      }), () => {
         expanded = !expanded
         render()
         onLayoutChange?.()
-      })
-      nodes.push(more)
+      }))
     }
 
     rail.replaceChildren(...nodes)
     rail.hidden = false
   }
 
-  const update = (sessions: readonly PetWorkSessionItem[]): void => {
-    for (const item of sessions) {
-      const dismissedKey = dismissedTerminals.get(item.sessionId)
-      if (dismissedKey === undefined) continue
-      if ((item.state !== 'success' && item.state !== 'error') || dismissedKey !== terminalVersionKey(item)) {
-        dismissedTerminals.delete(item.sessionId)
+  return {
+    update: (sessions) => {
+      for (const item of sessions) {
+        const dismissedKey = dismissedTerminals.get(item.sessionId)
+        if (dismissedKey === undefined) continue
+        if ((item.state !== 'success' && item.state !== 'error') || dismissedKey !== terminalVersionKey(item)) {
+          dismissedTerminals.delete(item.sessionId)
+        }
       }
-    }
-    latestSessions = sessions
-    render()
+      latestSessions = sessions
+      render()
+    },
+    clear,
   }
-
-  return { update, clear }
 }

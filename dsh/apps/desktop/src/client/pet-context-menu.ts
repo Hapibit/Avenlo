@@ -5,7 +5,7 @@
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { Rect } from './pet-motion/index.ts'
-import { indexAtPoint, nearestIndex } from './pet-motion/index.ts'
+import { el, pickWorkArea } from './pet-document-types.ts'
 import { PET_MEMES } from './memes.ts'
 
 export type MenuNode =
@@ -74,6 +74,16 @@ export interface PetContextMenuController {
   ) => void
 }
 
+const MEME_NAMES = [
+  '吃白饭的大肥鱼', '大的要来啦', '大的药来了', '要不直接骂他', '死掉了', '深度睡眠', '大烧货',
+  '先养着吧', '吃饱饱摸肚子', '誓死践行开源精神', '电死你', '可爱', 'token给妈妈保管', '假如给我三天多模态',
+  '厉害了我的鲸', '哦鲸鲸', '压力一只大肥鱼', '黎曼猜想没证明喵', '除了调情没啥用', '我不更新你们用什么',
+  '哪来的电脑病毒', '鱼片有资源吗', '大师这个区是什么意思', '就骚了怎么滴吧', '完蛋了把黄油删了', '就一碗', 'Ciallo',
+] as const
+
+const EVENT_LABELS: Record<string, string> = { balance: '余额档位', whisper: '碎碎念', workStatus: '工作状态' }
+const INTERNAL_POOLS = [['待机', 'idle'], ['转向', 'turn'], ['拖拽', 'drag'], ['点击回应', 'click'], ['移动', 'move']] as const
+
 export function createPetContextMenuController(host: PetContextMenuHost): PetContextMenuController {
   const {
     document, view, container, body, menu, actions, stopButton, hideButton,
@@ -95,10 +105,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     if (!menu.open || isDisposed()) return
     const { normalScreen, normalWindow, viewport } = getGeometry()
     const areas = workAreas()
-    const centerX = normalScreen.x + normalWindow.width / 2
-    const centerY = normalScreen.y + normalWindow.height / 2
-    const index = indexAtPoint(areas, centerX, centerY)
-    const area = requireMenuItem(areas[index >= 0 ? index : nearestIndex(areas, centerX, centerY)])
+    const area = requireMenuItem(pickWorkArea(areas, normalScreen.x + normalWindow.width / 2, normalScreen.y + normalWindow.height / 2))
     const minX = Math.max(0, area.x - viewport.x) + MENU_GAP
     const minY = Math.max(0, area.y - viewport.y) + MENU_GAP
     const maxX = Math.min(viewport.width, area.x + area.width - viewport.x) - MENU_GAP
@@ -113,7 +120,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     const placed: { left: number; right: number; top: number; bottom: number }[] = []
     const allColumns = Array.from(actions.querySelectorAll<HTMLElement>('.pet-menu-column'))
     for (const column of allColumns) column.hidden = false
-    const groupWidth = allColumns.reduce((sum, column) => sum + (column.offsetWidth || 212), 0)
+    const groupWidth = allColumns.reduce((sum, col) => sum + (col.offsetWidth || 212), 0)
       + Math.max(0, allColumns.length - 1) * MENU_GAP
     const rootWidth = allColumns[0]?.offsetWidth || 212
     const rightSpace = maxX - hit.right - 6
@@ -133,22 +140,20 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
       let left: number
       let top: number
       if (level === 0) {
-        left = hit.right + 6
-        if (rootOnLeft) left = hit.left - width - 6
         top = clampY(Math.max(hit.top, Math.min(menuPointerY ?? hit.top, hit.top + hit.height * 0.6)))
-        left = clampX(left)
+        left = clampX(rootOnLeft ? hit.left - width - 6 : hit.right + 6)
       } else {
         const parent = requireMenuItem(placed[level - 1])
         top = clampY(parent.top)
         const right = parent.right + MENU_GAP
         const leftSide = parent.left - width - MENU_GAP
-        const candidates = preferLeft ? [leftSide, right] : [right, leftSide]
-        candidates.push(
+        const candidates = [
+          ...(preferLeft ? [leftSide, right] : [right, leftSide]),
           Math.min(...placed.map(rect => rect.left)) - width - MENU_GAP,
           Math.max(...placed.map(rect => rect.right)) + MENU_GAP,
           hit.left - width - 6,
           hit.right + 6,
-        )
+        ]
         const free = (x: number): boolean => ![
           ...placed,
           { left: hit.left, right: hit.right, top: hit.top, bottom: hit.top + hit.height },
@@ -179,35 +184,28 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     const focused = document.activeElement instanceof view.HTMLButtonElement ? document.activeElement : undefined
     const levels = [menuNodes, ...menuStack.map(node => node.children)]
     const columns = levels.map((level, index) => {
-      const column = document.createElement('div')
-      column.className = 'pet-menu-column'
+      const children: HTMLElement[] = []
       if (index > 0) {
-        const parent = requireMenuItem(menuStack[index - 1])
-        const back = document.createElement('button')
-        back.type = 'button'
-        back.className = 'pet-menu-back'
-        back.dataset.petMenuBack = ''
-        const label = document.createElement('span')
-        label.className = 'pet-menu-label'
-        label.textContent = '返回'
-        const hint = document.createElement('span')
-        hint.className = 'pet-shortcut'
-        hint.textContent = parent.label
-        back.append(label, hint)
-        column.append(back)
+        const back = el(document, 'button', {
+          className: 'pet-menu-back',
+          attrs: { type: 'button' },
+          dataset: { petMenuBack: '' },
+          children: [
+            el(document, 'span', { className: 'pet-menu-label', text: '返回' }),
+            el(document, 'span', { className: 'pet-shortcut', text: requireMenuItem(menuStack[index - 1]).label }),
+          ],
+        })
+        children.push(back)
       }
       for (const node of level) {
         if (node.kind === 'divider') {
-          const hr = document.createElement('div')
-          hr.className = 'pet-menu-divider'
-          hr.setAttribute('role', 'separator')
-          column.append(hr)
-          continue
+          children.push(el(document, 'div', { className: 'pet-menu-divider', attrs: { role: 'separator' } }))
+        } else {
+          if (node.kind === 'branch') node.element.setAttribute('aria-expanded', String(menuStack[index] === node))
+          children.push(node.element)
         }
-        if (node.kind === 'branch') node.element.setAttribute('aria-expanded', String(menuStack[index] === node))
-        column.append(node.element)
       }
-      return column
+      return el(document, 'div', { className: 'pet-menu-column', children })
     })
     actions.replaceChildren(...columns)
     for (const [index, column] of columns.entries()) column.scrollTop = scrollPositions[index] ?? 0
@@ -222,8 +220,6 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     renderMenuLevel()
   }
 
-  const clearStackOnly = resetMenu
-
   const closeMenu = (): void => {
     menu.open = false
     menuStack = []
@@ -234,56 +230,40 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     onMenuClosedResume()
   }
 
-  const actionButton = (action: PetActionMeta): HTMLButtonElement => {
-    const element = document.createElement('button')
-    element.type = 'button'
-    const text = document.createElement('span')
-    text.className = 'pet-menu-label'
-    text.textContent = action.name
-    element.append(text)
-    element.dataset.action = action.name
-    return element
+  const makeButton = (
+    label: string,
+    dataset: Record<string, string>,
+    opts?: { disabled?: boolean; shortcut?: string; title?: string; attrs?: Record<string, string> },
+  ): HTMLButtonElement => {
+    const children: HTMLElement[] = [el(document, 'span', { className: 'pet-menu-label', text: label })]
+    if (opts?.shortcut !== undefined) children.push(el(document, 'span', { className: 'pet-shortcut', text: opts.shortcut }))
+    const button = el(document, 'button', {
+      attrs: { type: 'button', ...opts?.attrs },
+      dataset,
+      children,
+      ...(opts?.title !== undefined ? { title: opts.title } : {}),
+    })
+    button.disabled = opts?.disabled ?? false
+    return button
   }
 
+  const leaf = (element: HTMLButtonElement): MenuNode => ({ kind: 'leaf', element })
+  const divider = (): MenuNode => ({ kind: 'divider' })
+  const actionButton = (action: PetActionMeta): MenuNode => leaf(makeButton(action.name, { action: action.name }))
   const menuItem = (
     label: string,
     attribute: string,
     disabled = false,
     shortcut?: string,
     disabledReason?: string,
-  ): HTMLButtonElement => {
-    const element = document.createElement('button')
-    element.type = 'button'
-    const text = document.createElement('span')
-    text.className = 'pet-menu-label'
-    text.textContent = label
-    element.append(text)
-    if (shortcut !== undefined) {
-      const key = document.createElement('span')
-      key.className = 'pet-shortcut'
-      key.textContent = shortcut
-      element.append(key)
-    }
-    element.dataset[attribute] = ''
-    element.disabled = disabled
-    if (disabled && disabledReason !== undefined && disabledReason.length > 0) {
-      element.title = disabledReason
-    }
-    return element
-  }
-
-  const leaf = (element: HTMLButtonElement): MenuNode => ({ kind: 'leaf', element })
-  const divider = (): MenuNode => ({ kind: 'divider' })
+  ): MenuNode => leaf(makeButton(label, { [attribute]: '' }, {
+    disabled,
+    ...(shortcut !== undefined ? { shortcut } : {}),
+    ...(disabled && disabledReason ? { title: disabledReason } : {}),
+  }))
 
   const submenu = (label: string, children: MenuNode[]): MenuNode => {
-    const element = document.createElement('button')
-    element.type = 'button'
-    element.dataset.petSubmenu = label
-    const text = document.createElement('span')
-    text.className = 'pet-menu-label'
-    text.textContent = label
-    element.setAttribute('aria-haspopup', 'true')
-    element.append(text)
+    const element = makeButton(label, { petSubmenu: label }, { attrs: { 'aria-haspopup': 'true' } })
     const node: MenuBranchNode = { kind: 'branch', label, children, element }
     branchOf.set(element, node)
     return node
@@ -291,32 +271,24 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
 
   const actionSubmenus = (catalog: readonly PetActionMeta[]): MenuNode[] => {
     const primary: MenuNode[] = []
-    const categories = new Set(catalog.filter(action => action.pool === 'category').map(action => action.category))
-    for (const category of categories) {
-      if (category === undefined) continue
-      const rows = catalog.filter(action => action.pool === 'category' && action.category === category)
-      if (rows.length > 0) primary.push(submenu(category, rows.map(action => leaf(actionButton(action)))))
+    const pushCategoryPool = (pool: PetActionMeta['pool'], labels?: Record<string, string>): void => {
+      const cats = new Set(catalog.filter(a => a.pool === pool).map(a => a.category))
+      for (const cat of cats) {
+        if (cat === undefined) continue
+        const rows = catalog.filter(a => a.pool === pool && a.category === cat)
+        if (rows.length > 0) primary.push(submenu(labels?.[cat] ?? cat, rows.map(actionButton)))
+      }
     }
+    pushCategoryPool('category')
     const baifanRows = catalog.filter(action => action.pool === 'baifan')
-    if (baifanRows.length > 0) primary.push(submenu('吃白饭', baifanRows.map(action => leaf(actionButton(action)))))
-    const eventLabels: Record<string, string> = { balance: '余额档位', whisper: '碎碎念', workStatus: '工作状态' }
-    const events = new Set(catalog.filter(action => action.pool === 'event').map(action => action.category))
-    for (const category of events) {
-      if (category === undefined) continue
-      const rows = catalog.filter(action => action.pool === 'event' && action.category === category)
-      if (rows.length > 0) primary.push(submenu(eventLabels[category] ?? category, rows.map(action => leaf(actionButton(action)))))
-    }
+    if (baifanRows.length > 0) primary.push(submenu('吃白饭', baifanRows.map(actionButton)))
+    pushCategoryPool('event', EVENT_LABELS)
     const internal: MenuNode[] = []
-    for (const [label, pool] of [
-      ['待机', 'idle'], ['转向', 'turn'], ['拖拽', 'drag'], ['点击回应', 'click'], ['移动', 'move'],
-    ] as const) {
+    for (const [label, pool] of INTERNAL_POOLS) {
       const rows = catalog.filter(action => action.pool === pool)
-      if (rows.length > 0) internal.push(submenu(label, rows.map(action => leaf(actionButton(action)))))
+      if (rows.length > 0) internal.push(submenu(label, rows.map(actionButton)))
     }
-    if (primary.length > 0 && internal.length > 0) {
-      return [...primary, divider(), ...internal]
-    }
-    return [...primary, ...internal]
+    return primary.length > 0 && internal.length > 0 ? [...primary, divider(), ...internal] : [...primary, ...internal]
   }
 
   const renderActions = (): void => {
@@ -324,58 +296,44 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     const shape = getShapeState()
     if (shape === undefined) { menuNodes = []; closeMenu(); return }
     const catalog = shape.actions
-    const memeNames = [
-      '吃白饭的大肥鱼', '大的要来啦', '大的药来了', '要不直接骂他', '死掉了', '深度睡眠', '大烧货',
-      '先养着吧', '吃饱饱摸肚子', '誓死践行开源精神', '电死你', '可爱', 'token给妈妈保管', '假如给我三天多模态',
-      '厉害了我的鲸', '哦鲸鲸', '压力一只大肥鱼', '黎曼猜想没证明喵', '除了调情没啥用', '我不更新你们用什么',
-      '哪来的电脑病毒', '鱼片有资源吗', '大师这个区是什么意思', '就骚了怎么滴吧', '完蛋了把黄油删了', '就一碗', 'Ciallo',
-    ]
     const whisperAllowed = canWhisper() && !shape.sleeping && !container.hidden && !document.hidden
-    const whisperDisabledReason = shape.sleeping
-      ? '睡觉中暂不可碎碎念'
-      : !canWhisper()
-        ? '当前暂不可碎碎念'
-        : undefined
+    const whisperDisabledReason = shape.sleeping ? '睡觉中暂不可碎碎念' : !canWhisper() ? '当前暂不可碎碎念' : undefined
     const memeLeaf = (imageName: string): MenuNode[] => {
       const meme = PET_MEMES.find(item => item.name === imageName)
       if (meme === undefined) return []
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.className = 'pet-menu-pic'
-      button.dataset.petMeme = meme.name
-      button.disabled = !whisperAllowed
-      if (!whisperAllowed && whisperDisabledReason !== undefined) button.title = whisperDisabledReason
-      const image = document.createElement('img')
-      image.className = 'pet-menu-thumb'
-      image.src = meme.url
-      image.alt = ''
+      const image = el(document, 'img', {
+        className: 'pet-menu-thumb',
+        attrs: { src: meme.url, alt: '', loading: 'lazy', decoding: 'async' },
+      })
       image.draggable = false
-      image.loading = 'lazy'
-      image.decoding = 'async'
-      const name = document.createElement('span')
-      name.className = 'pet-menu-label'
-      name.textContent = meme.name
-      button.append(image, name)
+      const button = el(document, 'button', {
+        className: 'pet-menu-pic',
+        attrs: { type: 'button' },
+        dataset: { petMeme: meme.name },
+        children: [image, el(document, 'span', { className: 'pet-menu-label', text: meme.name })],
+        ...(!whisperAllowed && whisperDisabledReason !== undefined ? { title: whisperDisabledReason } : {}),
+      })
+      button.disabled = !whisperAllowed
       return [leaf(button)]
     }
     menuNodes = [
-      leaf(menuItem('对话', 'petChatItem', false, 'L 键')),
-      leaf(menuItem(isCallRequested() ? '结束通话' : '语音通话', 'petCallItem')),
-      leaf(menuItem('待办事项', 'petTodo', false, 'D 键')),
-      leaf(menuItem('碎碎念', 'petWhisper', !whisperAllowed, undefined, whisperDisabledReason)),
+      menuItem('对话', 'petChatItem', false, 'L 键'),
+      menuItem(isCallRequested() ? '结束通话' : '语音通话', 'petCallItem'),
+      menuItem('待办事项', 'petTodo', false, 'D 键'),
+      menuItem('碎碎念', 'petWhisper', !whisperAllowed, undefined, whisperDisabledReason),
       divider(),
       ...(catalog.some(action => action.pool === 'sleep')
-        ? [leaf(menuItem(shape.sleeping ? '起来' : '睡觉', 'petSleep', false, 'Z 键'))]
+        ? [menuItem(shape.sleeping ? '起来' : '睡觉', 'petSleep', false, 'Z 键')]
         : []),
       submenu('动作', actionSubmenus(catalog)),
       submenu('配图', [
-        submenu('纳入对话的配图', memeNames.slice(0, 20).flatMap(memeLeaf)),
-        submenu('其他', memeNames.slice(20).flatMap(memeLeaf)),
+        submenu('纳入对话的配图', MEME_NAMES.slice(0, 20).flatMap(memeLeaf)),
+        submenu('其他', MEME_NAMES.slice(20).flatMap(memeLeaf)),
       ]),
       divider(),
-      leaf(menuItem('查看余额', 'petBalance')),
-      leaf(menuItem('一键静默 / 暂停打扰', 'petPanic')),
-      leaf(menuItem('回到初始位置', 'petReset')),
+      menuItem('查看余额', 'petBalance'),
+      menuItem('一键静默 / 暂停打扰', 'petPanic'),
+      menuItem('回到初始位置', 'petReset'),
       leaf(stopButton),
       leaf(hideButton),
     ]
@@ -418,9 +376,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
       }
     }
     on(actions, 'mouseover', hoverMenu)
-    on(actions, 'mousemove', (event) => {
-      if (compactHoverOrigin) hoverMenu(event)
-    })
+    on(actions, 'mousemove', (event) => { if (compactHoverOrigin) hoverMenu(event) })
     on(actions, 'click', (event) => {
       if (!(event instanceof view.MouseEvent) || event.detail === 0 || !compactHoverOrigin) return
       if (event.clientX === compactHoverOrigin.x && event.clientY === compactHoverOrigin.y) {
@@ -431,6 +387,15 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
       }
       compactHoverOrigin = undefined
     }, true)
+    const directCommands: ReadonlyArray<readonly [string, () => void]> = [
+      ['[data-pet-sleep]', onToggleSleep],
+      ['[data-pet-panic]', () => { closeMenu(); onPanicToggle(boundGeneration) }],
+      ['[data-pet-balance]', () => { closeMenu(); onBalanceRequest(boundGeneration) }],
+      ['[data-pet-todo]', onShowTodo],
+      ['[data-pet-reset]', onResetHome],
+      ['[data-pet-chat-item]', onShowChat],
+      ['[data-pet-call-item]', onToggleCall],
+    ]
     on(actions, 'click', (event) => {
       const shape = getShapeState()
       if (!valid() || !(event.target instanceof view.HTMLElement) || shape?.generation !== boundGeneration) return
@@ -440,11 +405,8 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
         onUserGesture?.()
         report({ type: 'action-request', generation: boundGeneration, name })
         closeMenu()
+        return
       }
-    })
-    on(actions, 'click', (event) => {
-      const shape = getShapeState()
-      if (!valid() || !(event.target instanceof view.HTMLElement) || shape?.generation !== boundGeneration) return
       const clickedButton = event.target.closest<HTMLButtonElement>('button')
       if (clickedButton !== null && !clickedButton.disabled) onUserGesture?.()
       const column = event.target.closest<HTMLElement>('.pet-menu-column')
@@ -474,7 +436,6 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
         }
         return
       }
-      if (event.target.closest('[data-pet-sleep]')) { onToggleSleep(); return }
       const meme = event.target.closest<HTMLButtonElement>('[data-pet-meme]')?.dataset.petMeme
       if (event.target.closest('[data-pet-whisper]') || meme !== undefined) {
         if (!canWhisper() || shape.sleeping || container.hidden || document.hidden
@@ -483,21 +444,8 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
         closeMenu()
         return
       }
-      if (event.target.closest('[data-pet-panic]')) {
-        closeMenu()
-        onPanicToggle(boundGeneration)
-        return
-      }
-      if (event.target.closest('[data-pet-balance]')) {
-        closeMenu()
-        onBalanceRequest(boundGeneration)
-        return
-      }
-      if (event.target.closest('[data-pet-todo]')) { onShowTodo(); return }
-      if (event.target.closest('[data-pet-reset]')) { onResetHome(); return }
-      if (event.target.closest('[data-pet-chat-item]')) { onShowChat(); return }
-      if (event.target.closest('[data-pet-call-item]')) {
-        onToggleCall()
+      for (const [selector, handler] of directCommands) {
+        if (event.target.closest(selector)) { handler(); return }
       }
     })
   }
@@ -508,7 +456,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     renderActions,
     resetMenu,
     closeMenu,
-    clearStackOnly,
+    clearStackOnly: resetMenu,
     openAt,
     getKeepAliveRects: () => menuKeepAlive,
     bind,

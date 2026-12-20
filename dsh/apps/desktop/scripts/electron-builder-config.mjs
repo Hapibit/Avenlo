@@ -150,6 +150,8 @@ export function createElectronBuilderConfig(
       'lib/preload-app.cjs',
       'lib/preload-mandatory.cjs',
       'lib/preload-pet.cjs',
+      'lib/preload-skydive.cjs',
+      'lib/preload-spotlight.cjs',
       'lib/preload-platform-account.cjs',
       'lib/preload-update-dialog.cjs',
       'lib/preload-welcome.cjs',

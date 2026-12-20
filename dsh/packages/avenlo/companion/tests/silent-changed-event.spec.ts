@@ -12,6 +12,7 @@ import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import * as companion from '../src/index.ts'
+import { CompanionStore } from '../src/store.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 
@@ -336,5 +337,67 @@ describe('avenlo/silent-changed event contract', () => {
     const okRes = await owner.recordLearningSignal(agent.session.id, 'aha', '图论遍历', '图算法实验台', 'BFS 队列推进', sig)
     expect(okRes).toEqual({ recorded: true })
     expect(updatedKinds.slice(countBeforeLearning)).toEqual(['learning'])
+  })
+
+  it('clears focus-silent vibe override when setSilent(false) runs, restoring proactivity and expressionStatus().silent === false', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-unmute-vibe-'))
+    cleanups.push(async () => {
+      if (!resolve(root).startsWith(`${resolve(tmpdir())}${sep}avenlo-companion-unmute-vibe-`)) {
+        throw new Error('unexpected cleanup path')
+      }
+      await rm(root, { recursive: true, force: true })
+    })
+    vi.stubEnv('DSH_HOME', root)
+
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(companion)
+
+    const silentEvents: boolean[] = []
+    const updatedKinds: string[] = []
+    ctx.on('avenlo/silent-changed', (silent) => { silentEvents.push(silent) })
+    ctx.on('avenlo/companion-updated', (detail) => { updatedKinds.push(detail.kind) })
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const rootAgent = await loop.create(SessionId('unmute-vibe-root'), { provider: 'mock', model: 'mock' })
+    const owner = ownerClient(ctx, 'owner')
+    const sig = new AbortController().signal
+
+    await owner.setVibePreset('focus-silent', sig)
+    expect(ctx.avenloCompanion.silent()).toBe(true)
+    expect(ctx.avenloCompanion.proactivity()).toBe(0)
+    expect(ctx.avenloCompanion.snapshotFor(rootAgent.session.id).proactivity).toBe(0)
+
+    const eventsBeforeUnmute = updatedKinds.length
+    await expect(owner.setSilent(false, sig)).resolves.toEqual({ silent: false })
+    expect(ctx.avenloCompanion.silent()).toBe(false)
+    expect(ctx.avenloCompanion.proactivity()).toBe(50)
+    expect(ctx.avenloCompanion.snapshotFor(rootAgent.session.id).proactivity).toBe(50)
+    expect(ctx.avenloCompanion.snapshotFor(rootAgent.session.id).posture?.label).toBe('自然')
+    expect((await owner.getLifeHeroSnapshot(rootAgent.session.id, sig)).vibePreset).toBe('normal-buddy')
+    expect(silentEvents).toEqual([true, false])
+    expect(updatedKinds.slice(eventsBeforeUnmute)).toContain('vibe')
+
+    // Direct store verification for expressionStatus().silent and preserving non-silent vibe presets
+    const store = await CompanionStore.open(join(root, 'direct-persona.json'))
+    const sid = SessionId('direct-store-session')
+    await store.attachSession(sid)
+    await store.setVibePreset('focus-silent', sig)
+    expect(store.expressionStatus().silent).toBe(true)
+    await store.setSilent(false, sig)
+    expect(store.silent()).toBe(false)
+    expect(store.proactivity()).toBe(50)
+    expect(store.currentVibePreset()).toBeUndefined()
+    expect(store.expressionStatus().silent).toBe(false)
+    expect(store.postureFor(sid)).toEqual({ label: '自然' })
+
+    await store.setVibePreset('quiet-companion', sig)
+    await store.setSilent(true, sig)
+    await store.setSilent(false, sig)
+    expect(store.currentVibePreset()).toBe('quiet-companion')
+    expect(store.proactivity()).toBe(25)
+    expect(store.expressionStatus().silent).toBe(false)
   })
 })

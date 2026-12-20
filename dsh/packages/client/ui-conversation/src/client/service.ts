@@ -32,6 +32,8 @@ import type {
 } from './contract/input.ts'
 import type { InputSubmitMode } from './contract/composer-submission.ts'
 
+type PromptAdmission = [signal?: AbortSignal, requestId?: Parameters<SessionFace['prompt']>[3], skydive?: true]
+
 /**
  * The outward conversation face (`ctx.conversation`): the scope-addressed
  * verbs and the input registry other plugins may reach — and exactly what a
@@ -46,11 +48,14 @@ export interface IConversation {
    */
   readonly blocks: ComposerBlocks
   /**
-   * Send a prompt into the caller scope's session (queued turn).
+   * Send a prompt into the caller scope's session.
    * @param text - prompt text, sent verbatim as one text block.
+   * @param mode - Queue a new turn by default, or steer the current one.
+   * @param signal - Optional cancellation for prompt admission.
+   * @param requestId - Optional caller-owned identity for tracking this prompt.
    * @returns completion; business failures reject (and land in promptError).
    */
-  send(text: string): Promise<void>
+  send(text: string, mode?: InputSubmitMode, ...admission: PromptAdmission): Promise<void>
   /**
    * Apply one edit, remove, or Steer operation to a pending queue occurrence.
    * @param itemId - agent-owned inbox occurrence identity.
@@ -205,10 +210,16 @@ export class ConversationController extends Service implements IConversation {
    * session snapshot's promptError (object-layer state); the rejection here
    * exists for caller choreography (the composer restores the draft on it).
    * @param text - prompt text, sent verbatim as one text block.
+   * @param mode - Delivery requested by the caller. Defaults to a queued turn.
+   * @param admission - Cancellation, request identity and optional desktop-only tool policy.
    */
-  async send(text: string): Promise<void> {
+  async send(
+    text: string,
+    mode: InputSubmitMode = 'queue',
+    ...admission: PromptAdmission
+  ): Promise<void> {
     const session = this.scopedSession('send')
-    const result = await session.prompt([{ type: 'text', text }], 'queue')
+    const result = await session.prompt([{ type: 'text', text }], mode, ...admission)
     if (!result.ok) throw new Error(`conversation.send failed: ${result.error.code}: ${result.error.message}`)
   }
 

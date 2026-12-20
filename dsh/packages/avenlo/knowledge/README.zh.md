@@ -1,5 +1,5 @@
 ---
-description: "Avenlo 工作区知识库插件，默认提供原生 node:sqlite FTS5/词向量与不可变原件引文，可选 Codfish 与纯远端 RAGFlow。"
+description: "Avenlo 工作区知识库插件，默认提供原生 node:sqlite FTS5/词向量与不可变原件引文，可选纯远端 RAGFlow。"
 kind: "package-bundle"
 ---
 
@@ -11,7 +11,7 @@ kind: "package-bundle"
 
 知识库组合包一并启停工作区索引与设置界面。默认 Web 和桌面 profile 选用跨平台原生 `./raglite`（[cordis.patch.yml](cordis.patch.yml)），在常驻 Worker 池上运行 `node:sqlite` FTS5 与向量 RRF 融合检索；每个已登记工作区保留不可变原件、已核实的物理页 PDF 链接、版本替换与吊销以及相邻支持分片，不依赖外部 CPython 或 DuckDB 二进制。
 
-可选 `./codfish` 使用词频表与可选词向量扫描全工作区目录，纯远端 `./ragflow` 直接连接外部 RAGFlow 服务。移除原件后，该文件的全部页面链接随即失效。[来源与许可证](THIRD_PARTY_NOTICES.md)
+纯远端 `./ragflow` 直接连接外部 RAGFlow 服务。移除原件后，该文件的全部页面链接随即失效。[来源与许可证](THIRD_PARTY_NOTICES.md)
 
 ## 目录
 
@@ -27,7 +27,7 @@ kind: "package-bundle"
 <a id="workspace-scoping-caching-and-self-healing"></a>
 ## 工作区作用域、缓存与自愈
 
-默认 `./raglite` 模式下，每个已登记工作区在 Host 私有目录通过常驻 Worker 池（`node:sqlite`）维护 `raglite-sqlite-v1.sqlite`（FTS5 + Float32 词向量）与不可变原件槽位，按 16 上限 LRU 淘汰并释放过期存储；每个 Worker 同时维护有界 LRU 稠密向量矩阵缓存（`8` 项 / `32 MiB`，随修订替换、移除或数据库关闭立即失效），并支持基于 `SharedArrayBuffer` 的协作式读取消。多资料库挂载（`src/access.ts` 与 `src/raglite/multi-access.ts` 中的 `KnowledgeLibraryAccessManager`，经 `avenloKnowledge` Remote 暴露 `listLibraries`、`createLibrary`、`renameLibrary`、`deleteLibrary`、`workspaceLibraries` 与 `setWorkspaceLibraries`）支持拥有者创建独立命名 RAGLite 资料库并挂载到任意工作区（含默认写入库 `defaultLibraryId`）、在无工作区的 `forGlobal()` 视图跨库检索，并通过带分数下限的多库 RRF（`fuseMultiLibraryHits`）融合结果。可选 `./codfish` 入口针对全工作区目录扫描采用 `size + mtimeMs + ctimeMs`（避开 `>2s` 近期写入竞态窗口）增量快路径，并将快照读取、缺失词向量扫描、检索与写入统一留在同一常驻 Worker 池中执行（同样支持 `SharedArrayBuffer` 读取消）。
+默认 `./raglite` 模式下，每个已登记工作区在 Host 私有目录通过常驻 Worker 池（`node:sqlite`）维护 `raglite-sqlite-v1.sqlite`（FTS5 + Float32 词向量）与不可变原件槽位，按 16 上限 LRU 淘汰并释放过期存储；每个 Worker 同时维护有界 LRU 稠密向量矩阵缓存（`8` 项 / `32 MiB`，随修订替换、移除或数据库关闭立即失效），并支持基于 `SharedArrayBuffer` 的协作式读取消。多资料库挂载（`src/access.ts` 与 `src/raglite/multi-access.ts` 中的 `KnowledgeLibraryAccessManager`，经 `avenloKnowledge` Remote 暴露 `listLibraries`、`createLibrary`、`renameLibrary`、`deleteLibrary`、`workspaceLibraries` 与 `setWorkspaceLibraries`）支持拥有者创建独立命名 RAGLite 资料库并挂载到任意工作区（含默认写入库 `defaultLibraryId`）、在无工作区的 `forGlobal()` 视图跨库检索，并通过带分数下限的多库 RRF（`fuseMultiLibraryHits`）融合结果。
 
 可选交叉编码器精排（`src/rerank.ts`，动态 `Config` 字段 `rerankMode`：`'off' | 'local' | 'bailian'`、`localRerank` 与 `bailianRerank`）支持通过本机环回精排接口（`resolveLocalRerankConfig` / `createLocalRerankProvider`）或工作区显式授权的北京／新加坡阿里云百炼精排接口（`createBailianRerankProvider`）对有界 RRF 候选重排，单段截断至 `2,000` 字符并受 `RERANK_TIMEOUT_MS`（`3,500 ms`）硬超时约束，超时或上游故障时无感降级回 RRF（标记 `rerankDegraded: true`）。设置页连通性自检由 `testEmbeddingConnection`（`src/embedding-probe.ts`，同时在包入口与 `avenloKnowledge` Remote 暴露）执行防 SSRF 与凭据脱敏探测（`redirect: 'error'`、`credentials: 'omit'`、超时 `<= 8,000 ms`、所有错误路径经 `redactEmbeddingProbeSecrets` 清洗），返回向量维度 `dimensions` 与耗时 `latencyMs`。
 
@@ -41,7 +41,7 @@ kind: "package-bundle"
 <a id="source-reuse"></a>
 ## 来源复用
 
-默认 `./raglite` 入口基于原生 `node:sqlite` FTS5 + 词向量 RRF + 常驻 Worker 池（`lib/index-worker.js`，零外部 CPython/DuckDB 子进程）。`./codfish` 基于 CodfishYao 1.2.6（`node:sqlite` 词频表/哈希向量与可选模型向量）；`./ragflow` 为纯远端 RAGFlow 接口适配；许可见[第三方声明](THIRD_PARTY_NOTICES.md)。
+默认 `./raglite` 入口基于原生 `node:sqlite` FTS5 + 词向量 RRF + 常驻 Worker 池（`lib/index-worker.js`，零外部 CPython/DuckDB 子进程），`./ragflow` 为纯远端 RAGFlow 接口适配；许可见[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 -----
 
@@ -52,11 +52,11 @@ kind: "package-bundle"
 
 #### 模型看到什么
 
-根会话首轮常驻获得 `avenlo_kb_search`、`avenlo_kb_read` 与 `avenlo_kb_outline`，并获得 `avenlo_kb_status` 与 `avenlo_kb_sync`（挂载可选 `ctx.avenloToolDeferral` 时延迟注册）。在默认 `./raglite` 后端下，`avenlo_kb_outline` 在深读前返回文档目录与章节结构，`avenlo_kb_search` 与 `avenlo_kb_read` 返回绑定 `.avenlo/knowledge/` 逻辑路径、原件 SHA-256、UUIDv4 `revisionId`、物理 PDF 页码或工作表／行号坐标的已核实正文分片、复合规则跨分片时的相邻 `supportingHits`，以及确定性引文片段核验（查询含数值/条款时的 `queryTokenGrounding` 与向 `avenlo_kb_read` 传入 `verify_claim` 时的 `citationVerification`）；`avenloKnowledgeCitations` 元数据仅驱动前端物理页预览而不进入提示词正文。可选 `./codfish` 按工作区相对路径、原件 SHA-256 与页码、工作表或行号核验全目录文件，纯远端 `./ragflow` 则返回绑定数据集的 `documentId`、`chunkId` 及服务端报告的 PDF 页码。
+根会话通过可选 `ctx.avenloToolDeferral` 以 `{ eager: true }` 注册 `avenlo_kb_search`、`avenlo_kb_read` 与 `avenlo_kb_outline`，并以延迟模式注册 `avenlo_kb_status` 与 `avenlo_kb_sync`（在默认 `strictEagerAllowlist: true` 下经 `avenlo_tools_search` 或自然语言预热按需激活，配置 `eagerTools` 或 `strictEagerAllowlist: false` 时首轮常驻）。在默认 `./raglite` 后端下，`avenlo_kb_outline` 在深读前返回文档目录与章节结构，`avenlo_kb_search` 与 `avenlo_kb_read` 返回绑定 `.avenlo/knowledge/` 逻辑路径、原件 SHA-256、UUIDv4 `revisionId`、物理 PDF 页码或工作表／行号坐标的已核实正文分片、复合规则跨分片时的相邻 `supportingHits`，以及确定性引文片段核验（查询含数值/条款时的 `queryTokenGrounding` 与向 `avenlo_kb_read` 传入 `verify_claim` 时的 `citationVerification`）；`avenloKnowledgeCitations` 元数据仅驱动前端物理页预览而不进入提示词正文。纯远端 `./ragflow` 返回绑定数据集的 `documentId`、`chunkId` 及服务端报告的 PDF 页码。
 
 #### Token 影响
 
-检索与回读结果受 `32 KiB` 工具输出上限约束（`avenlo_kb_read` 按 `4,000` 字符分页并通过 `nextOffsetChars` 续读），未命中的工作区资料不占用模型上下文 token；问答与语音沿用对话选定的模型。在默认 `./raglite` 与可选 `./codfish` 下，词向量可经本机环回的 Ollama 或 OpenAI 兼容接口（`127.0.0.1`、`localhost`、`[::1]`）在本地生成、经显式授权工作区的北京或新加坡阿里云百炼（`text-embedding-v4` / `qwen3.7-text-embedding`）批量生成，或直接以纯词法模式运行（`./raglite` 使用 `node:sqlite` FTS5，`./codfish` 使用词频表，零词向量调用）；仅在纯远端 `./ragflow` 下，词向量任务在外部 RAGFlow 服务端执行。
+检索与回读结果受 `32 KiB` 工具输出上限约束（`avenlo_kb_read` 按 `4,000` 字符分页并通过 `nextOffsetChars` 续读），未命中的工作区资料不占用模型上下文 token；问答与语音沿用对话选定的模型。在默认 `./raglite` 下，词向量可经本机环回的 Ollama 或 OpenAI 兼容接口（`127.0.0.1`、`localhost`、`[::1]`）在本地生成、经显式授权工作区的北京或新加坡阿里云百炼（`text-embedding-v4` / `qwen3.7-text-embedding`）批量生成，或直接以纯词法模式运行（`node:sqlite` FTS5，零词向量调用）；仅在纯远端 `./ragflow` 下，词向量任务在外部 RAGFlow 服务端执行。
 
 #### KV Cache 影响
 
@@ -66,7 +66,7 @@ kind: "package-bundle"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- 「设置 → 知识库」支持为 `./raglite` 与 `./codfish` 在线覆写本地扫描 PDF OCR 运行时目录与 PP-OCRv5 模型目录（`localPdfOcr` 动态配置）；Windows（`win-x64`）桌面安装包已在 `resources/runtime/ocr`（`AVENLO_BUNDLED_OCR_DIR`）内置经过校验的 CPU OCR 运行时（`mupdf`、`ppu-paddle-ocr`、`onnxruntime`、`ppu-ocv`、`@napi-rs/canvas`、`@techstark/opencv-js`）与 PP-OCRv5 模型并默认开箱即用；未携带内置资源且未配置有效自定义路径的独立运行环境下，纯图片扫描页保持 `ocr_required` 诊断状态。
+- 「设置 → 知识库」支持为 `./raglite` 在线覆写本地扫描 PDF OCR 运行时目录与 PP-OCRv5 模型目录（`localPdfOcr` 动态配置）；Windows（`win-x64`）桌面安装包已在 `resources/runtime/ocr`（`AVENLO_BUNDLED_OCR_DIR`）内置经过校验的 CPU OCR 运行时（`mupdf`、`ppu-paddle-ocr`、`onnxruntime`、`ppu-ocv`、`@napi-rs/canvas`、`@techstark/opencv-js`）与 PP-OCRv5 模型并默认开箱即用；未携带内置资源且未配置有效自定义路径的独立运行环境下，纯图片扫描页保持 `ocr_required` 诊断状态。
 - 默认 `./raglite` 的稠密向量检索对当前工作区活跃分片执行精确 Float32 余弦扫描（未引入近似 ANN 索引）；每个 Worker 最多缓存 `8` 项 / `32 MiB` 连续向量矩阵，单个工作区向量表超出 `32 MiB` 时自动回退为 SQLite 流式遍历。
 - 显式选用纯远端 `./ragflow` 后端时，需先在外部 RAGFlow 服务内配置百炼模型提供方再创建 `text-embedding-v4@Tongyi-Qianwen` 数据集（RAGFlow 访问密钥与百炼凭据分属不同服务）；远端引用定位到已发布文档与分片（不含本地原件 SHA-256 与修订槽位），真实服务与协议仿真验证见[容量验收说明](../../../scripts/verify-avenlo-ragflow-capacity.md)。
 

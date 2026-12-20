@@ -59,6 +59,8 @@ class ApiSessionStartedSinceObserved extends Error {}
 
 /** Placement and Agent preset for one Session created for a new conversation. */
 export interface ApiSessionCreateRequest {
+  /** Require a new root with the supplied name. Never reuse an existing root or mint a public fallback. */
+  readonly fresh?: boolean
   /** Blank Session to reuse, or the identity of a new Session when none is stored under it. */
   readonly sessionId?: SessionId
   /** Directory the Session owns. */
@@ -278,6 +280,12 @@ export class ApiSessionAgentController {
   async createSession(request: ApiSessionCreateRequest): Promise<ApiSessionCreated> {
     const named = request.sessionId
     if (named === undefined) return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset)))
+    if (request.fresh) {
+      return this.inOrder(named, async () => {
+        const composition = await this.composeAgent(request.agentPreset)
+        return this.created(await this.createAgent(named, request.cwd, composition))
+      })
+    }
     return this.inOrder(named, async () => this.created(await this.claim(named, request)))
   }
 
@@ -336,8 +344,15 @@ export class ApiSessionAgentController {
    * @param agent - live Agent that owns the selection.
    * @param selection - validated selection to record and apply.
    */
-  selectForNextRequest(agent: Agent, selection: AgentModelSelection): void {
-    agent.session.append('model/selection', selection)
+  selectForNextRequest(
+    agent: Agent,
+    selection: AgentModelSelection,
+    options?: { readonly effortSource?: 'default' | 'explicit' },
+  ): void {
+    const payload = options?.effortSource === 'default'
+      ? { ...selection, effortSource: 'default' as const }
+      : selection
+    agent.session.append('model/selection', payload)
     this.selectionFor(agent).current = selection
   }
 

@@ -192,3 +192,55 @@ it('quotes Windows explorer /select paths verbatim for spaces and commas without
   const macCmd = buildOpenInExplorerCommand('/Users/alice/my file.pdf', 'darwin')
   expect(macCmd).toEqual({ cmd: 'open', args: ['-R', '/Users/alice/my file.pdf'] })
 })
+
+it('[P2-2] prevents subsequent and queued concurrent calls from reopening SQLite after close()', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'avenlo-org-close-'))
+  const sourceDir = join(dir, 'desktop')
+  const warehouseDir = join(dir, 'warehouse')
+  const neverOpenedDbPath = join(dir, 'never-opened', 'organizer.sqlite')
+  const activeDbPath = join(dir, 'active', 'organizer.sqlite')
+  await mkdir(sourceDir, { recursive: true })
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 }))
+
+  // 1. Closing before any DB open must permanently block subsequent calls without creating SQLite on disk.
+  const closedOrganizer = new PetFileOrganizer({
+    dbPath: neverOpenedDbPath,
+    defaultWarehouseDir: warehouseDir,
+    openInExplorer: () => {},
+  })
+  closedOrganizer.close()
+  closedOrganizer.close() // idempotent
+
+  const blockedFile = join(sourceDir, '已关闭测试.txt')
+  await writeFile(blockedFile, 'do not organize after close', 'utf8')
+  await expect(closedOrganizer.organizeFiles([blockedFile])).rejects.toThrow(/closed/iu)
+  await expect(closedOrganizer.previewOrganizeFiles([blockedFile])).rejects.toThrow(/closed/iu)
+  await expect(closedOrganizer.refileEntry('org-missing', '文档')).rejects.toThrow(/closed/iu)
+  await expect(closedOrganizer.undoEntry('org-missing')).rejects.toThrow(/closed/iu)
+  await expect(closedOrganizer.openEntryInExplorer('org-missing')).rejects.toThrow(/closed/iu)
+  expect(() => closedOrganizer.listRecentEntries()).toThrow(/closed/iu)
+  expect(() => closedOrganizer.listEntries()).toThrow(/closed/iu)
+  expect(existsSync(neverOpenedDbPath)).toBe(false)
+  expect(existsSync(blockedFile)).toBe(true)
+
+  // 2. Queued concurrent withLock call behind an in-flight call must reject and never reopen SQLite after close().
+  const racingOrganizer = new PetFileOrganizer({
+    dbPath: activeDbPath,
+    defaultWarehouseDir: warehouseDir,
+    openInExplorer: () => {},
+  })
+  const fileA = join(sourceDir, '竞态-A.txt')
+  const fileB = join(sourceDir, '竞态-B.txt')
+  await writeFile(fileA, 'race content A', 'utf8')
+  await writeFile(fileB, 'race content B', 'utf8')
+
+  const firstTask = racingOrganizer.organizeFiles([fileA])
+  const queuedTask = racingOrganizer.organizeFiles([fileB])
+  racingOrganizer.close()
+
+  await Promise.allSettled([firstTask])
+  await expect(queuedTask).rejects.toThrow(/closed/iu)
+  expect(existsSync(fileB)).toBe(true)
+  expect(() => racingOrganizer.listRecentEntries()).toThrow(/closed/iu)
+  expect(() => racingOrganizer.listEntries()).toThrow(/closed/iu)
+})

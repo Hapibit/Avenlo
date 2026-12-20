@@ -10,12 +10,11 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId, type Workspace } from '@deepseek-ai/dsh-workspace'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { CodfishIndexIdentityError } from '../src/codfish/index.ts'
 import { configuredKnowledgeServices } from '../src/host.ts'
 import { createLocalPdfOcr } from '../src/local-pdf-ocr.ts'
 import * as plugin from '../src/raglite.ts'
 import { createRagliteLibraryManager, fuseMultiLibraryHits } from '../src/raglite/multi-access.ts'
-import { closeRagliteDatabases } from '../src/raglite/sqlite-index.ts'
+import { closeRagliteDatabases, RagliteSchemaError } from '../src/raglite/sqlite-index.ts'
 import { createNodeRagliteEngine, RagliteWorkspaceStore } from '../src/raglite/store.ts'
 import { BoundedWorkspaceStores } from '../src/store-lru.ts'
 import { buildTestPdf } from './fixtures.ts'
@@ -626,8 +625,8 @@ describe('RAGLite global access, registry deletion sentinel, Bailian isolation, 
       }],
       totalHits: 1,
     })
-    search2Spy.mockRejectedValueOnce(new CodfishIndexIdentityError())
-    await expect(access.search('alpha')).rejects.toThrow(CodfishIndexIdentityError)
+    search2Spy.mockRejectedValueOnce(new RagliteSchemaError('corrupt test schema'))
+    await expect(access.search('alpha')).rejects.toThrow(RagliteSchemaError)
 
     // Delete lib2 and verify deletedLibraries tombstone prevents resurrection from stale record.
     await mgr.libraries.deleteLibrary(lib2.id)

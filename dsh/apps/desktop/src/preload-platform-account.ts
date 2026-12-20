@@ -23,8 +23,12 @@ if (process.isMainFrame && location.origin === allowedOrigin) {
       token = value.token
       locale = value.locale
     }
-  } catch {
+  } catch (error: unknown) {
     // Initialization failure retains embedded mode so Platform cannot use browser credentials.
+    if (error instanceof ReferenceError) throw error
+    if (typeof console !== 'undefined') {
+      console.warn('Platform bootstrap initialization failed', error instanceof Error ? error.name : typeof error)
+    }
   }
   contextBridge.exposeInMainWorld('dsh', {
     protocolVersion: 1,

@@ -464,6 +464,41 @@ describe('Phase 2A: Diagnostic 4-tier scaffolding loop, transfer-check events, a
       const statusRes = await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, { action: 'status' })
       expect(statusRes.isError).toBe(false)
       expect(statusRes.value).toMatchObject({ mode: 'free', sessionId: h.sessionId })
+
+      // Accepts snake_case protected_globs / allow_globs aliases instead of silently dropping to [].
+      const protectRes = await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
+        action: 'protect',
+        protected_globs: ['src/core/**'],
+        allow_globs: ['src/core/types.ts'],
+      })
+      expect(protectRes.isError).toBe(false)
+      expect(protectRes.value).toMatchObject({
+        mode: 'protected-core',
+        protectedGlobs: ['src/core/**'],
+        allowGlobs: ['src/core/types.ts'],
+      })
+
+      // B3: Non-array allow_globs, non-string array entries, and dual-key conflicts MUST fail without wiping allowGlobs.
+      const badAllowString = await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
+        action: 'protect',
+        protected_globs: ['src/core/**'],
+        allow_globs: 'src/core/types.ts',
+      })
+      expect(badAllowString.isError).toBe(true)
+      const badAllowElement = await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
+        action: 'protect',
+        protected_globs: ['src/core/**'],
+        allow_globs: [123],
+      })
+      expect(badAllowElement.isError).toBe(true)
+      const dualConflict = await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
+        action: 'protect',
+        protectedGlobs: ['src/core/**'],
+        protected_globs: ['src/other/**'],
+      })
+      expect(dualConflict.isError).toBe(true)
+      const afterBad = await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, { action: 'status' })
+      expect(afterBad.value).toMatchObject({ allowGlobs: ['src/core/types.ts'] })
     })
   })
 })

@@ -1014,7 +1014,8 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
     const finalTranscript = ui.find(
       event => event.type === 'transcript' && event.transcript?.role === 'assistant' && event.transcript.final,
     )
-    expect(finalTranscript?.type === 'transcript' ? finalTranscript.transcript?.text : '').toBe(text)
+    const expectedDisplayText = text.replace(/^<spoken>([\s\S]*?)<\/spoken>\s*/u, '$1\n\n').trim()
+    expect(finalTranscript?.type === 'transcript' ? finalTranscript.transcript?.text : '').toBe(expectedDisplayText)
     expect(agent.session.deriveMessages().flatMap(message => message.role === 'assistant'
       ? message.content.flatMap(block => block.type === 'text' ? [block.text] : []) : [])).toContain(text)
     // 3. When sessionOwned has no speech_stopped event, asr_final log explicitly marks missing=speech_stopped + wallclock ts.

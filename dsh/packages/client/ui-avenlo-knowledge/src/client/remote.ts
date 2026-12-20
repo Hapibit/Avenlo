@@ -2,6 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-avenlo-knowledge/remote'
 import type {
+  CitationPreviewRequest,
+  CitationPreviewResult,
   EmbeddingProbeRequest,
   EmbeddingProbeResult,
   KnowledgeFilePage,
@@ -69,7 +71,13 @@ export interface KnowledgeLibraryActions {
     expectedRevisionId: string,
     signal: AbortSignal,
   ) => Promise<void>
+  readonly listLinkedFolders?: (libraryId: string, signal: AbortSignal) => Promise<readonly string[]>
+  readonly linkLibraryFolder?: (libraryId: string, folderPath: string, signal: AbortSignal) => Promise<readonly string[]>
+  readonly unlinkLibraryFolder?: (libraryId: string, folderPath: string, signal: AbortSignal) => Promise<readonly string[]>
 }
+
+/** Remote reader verifying a citation excerpt and live source SHA-256 hash. */
+export type ReadCitationPreview = (request: CitationPreviewRequest, signal: AbortSignal) => Promise<CitationPreviewResult>
 
 /** Actions injected into {@link KnowledgeEntry} after `remote.avenloKnowledge` is mounted. */
 export interface KnowledgeEntryInjected {
@@ -92,6 +100,8 @@ export interface KnowledgeEntryInjected {
   readonly sync: (sessionId: string, signal?: AbortSignal) => Promise<KnowledgeSyncSummary>
   /** Render a verified PDF citation page from its authenticated original. */
   readonly renderOriginal?: RenderKnowledgeOriginal
+  /** Verify a citation quote against its source original and detect stale indexed SHA-256. */
+  readonly readCitationPreview?: ReadCitationPreview
   /** Pre-fill a lightweight follow-up draft into a Session's composer without submitting it. */
   readonly prefillDraft?: PrefillKnowledgeDraft
   /** Direct file upload into the active workspace's default attached library. */
@@ -139,6 +149,7 @@ export type KnowledgeSettingsInjected = {
   ) => Promise<KnowledgeOcrInspectionResult>
   readonly localPdfOcrStatus?: (signal: AbortSignal) => Promise<KnowledgeLocalPdfOcrStatus>
   readonly renderOriginal?: RenderKnowledgeOriginal
+  readonly readCitationPreview?: ReadCitationPreview
   readonly subscribeReset?: KnowledgeEntryInjected['subscribeReset']
   readonly embedding: SettingsFormActions
   readonly rerank?: SettingsFormActions

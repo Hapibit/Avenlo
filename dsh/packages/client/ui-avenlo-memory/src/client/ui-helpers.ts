@@ -1,4 +1,32 @@
 /** User-friendly error formatting and browser file upload/download helpers for memory & companion UI. */
+import type { MemoryDraft } from '@deepseek-ai/dsh-avenlo-memory/types'
+import { defaultScopeKind, needsSensitiveConfirmation } from '@deepseek-ai/dsh-avenlo-memory/confirmation-policy'
+import type { MemoryKey } from './locales.ts'
+
+/** Map a pending memory draft to its user-facing reason locale key. */
+export function pendingDraftReasonKey(draft: MemoryDraft): MemoryKey {
+  if (draft.draftReason === 'dream-hygiene') return 'pendingReasonDreamHygiene'
+  if (draft.draftReason === 'concurrent-conflict') return 'pendingReasonConcurrentConflict'
+  if (draft.draftReason === 'oscillation-frozen') return 'pendingReasonOscillationFrozen'
+  if (draft.draftReason === 'tool-derived') return 'pendingReasonToolDerived'
+  if (draft.source.kind === 'subagent-proposal') return 'pendingReasonSubagent'
+  if (draft.replaces !== undefined || (draft.merge !== undefined && draft.merge.length > 0)) {
+    return 'pendingReasonConflict'
+  }
+  if (
+    draft.source.kind !== 'owner-ui'
+    && (draft.source.sessionId.startsWith('avenlo-pet:') || draft.source.detail.includes('avenlo-pet'))
+  ) {
+    return 'pendingReasonPet'
+  }
+  if (needsSensitiveConfirmation(draft.text, draft.source.detail)) {
+    return 'pendingReasonSensitive'
+  }
+  if (draft.scope?.kind === 'global' && defaultScopeKind(draft.text, draft.expiresAt) !== 'global') {
+    return 'pendingReasonScopeUpgrade'
+  }
+  return 'pendingReasonReview'
+}
 
 /**
  * Map raw transport/abort exceptions to localized user-facing copy while preserving domain messages.
@@ -15,6 +43,39 @@ export function formatFriendlyMemoryError(error: unknown, fallback: string): str
     || /\b(?:econnrefused|econnreset|etimedout|timed?\s*out|abort(?:ed|error))\b/iu.test(raw)
   ) {
     return fallback
+  }
+  return raw
+}
+
+/**
+ * Map raw companion store validation errors into concise Chinese guidance while keeping other messages verbatim.
+ * @param raw - Raw error message returned by the companion Host save operation.
+ * @returns User-readable error description.
+ */
+export function formatCompanionSaveError(raw: string): string {
+  if (/companion:\s*name exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '搭子名称不能为空，且不能超过 128 字节（约 42 个中文字）。'
+  }
+  if (/companion:\s*persona description exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '基础设定超出 2048 字节上限（约 680 个中文字），请精简后重试。'
+  }
+  if (/companion:\s*custom style exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '自定义口吻超出 1200 字节上限（约 400 个中文字），请精简后重试。'
+  }
+  if (/companion:\s*too many style words/iu.test(raw)) {
+    return '词表最多支持 12 个词语，请精简后重试。'
+  }
+  if (/companion:\s*style word exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '词表单个词语不能超过 64 字节（约 21 个中文字），请精简后重试。'
+  }
+  if (/companion:\s*too many user addresses/iu.test(raw)) {
+    return '自定义称呼最多支持 8 个。'
+  }
+  if (/companion:\s*user address exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '单个称呼不能超过 32 字节（约 10 个中文字）。'
+  }
+  if (/companion:\s*(?:persona record byte limit exceeded|complete domain exceeds \d+ bytes)/iu.test(raw)) {
+    return '当前人设与成长记录总大小超出存储上限，请精简基础设定、自定义口吻或部分成长记录后重试。'
   }
   return raw
 }

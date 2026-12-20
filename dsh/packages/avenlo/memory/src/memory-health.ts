@@ -5,6 +5,7 @@
 import { prepareBM25Tokens } from './bm25.ts'
 import { canonicalFact, refuseSecrets } from './evolution.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
+import { pickDefined, sameMemoryScope, trustRankOf } from './internal-helpers.ts'
 import { computeEbbinghausScore, effectiveRecordDomain, isInvariantRecord } from './store-evolution.ts'
 import type {
   MemoryAttentionItem,
@@ -16,12 +17,10 @@ import type {
   MemoryHealthReport,
   MemoryId,
   MemoryPreference,
-  MemoryProposal,
   MemoryRecord,
   MemoryRotCandidate,
   MemoryScope,
   MemoryTopicBucketSummary,
-  MemoryTrustTier,
 } from './types.ts'
 
 const DAY_MS = 86_400_000
@@ -41,13 +40,6 @@ const POLARITY_INDEX_MIN_PRODUCT = 64
 const ROT_LOW_RETENTION_THRESHOLD = 0.28
 const ROT_LOW_RETENTION_MIN_IDLE_DAYS = 45
 const ROT_STALE_SESSION_MIN_IDLE_DAYS = 30
-
-const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
-  T0_OWNER: 3,
-  T1_CONFIRMED: 2,
-  T2_CONSOLIDATED: 1,
-  T3_UNTRUSTED: 0,
-}
 
 const XML_TAG_RE = /<\/?[A-Za-z][\w:-]*(?:\s[^<>]*?)?\/?>/gu
 const CLAUSE_SPLIT_RE = /[。；;！!？?\n，]+|,\s+/u
@@ -138,15 +130,6 @@ export interface InspectMemoryHealthParams {
   readonly maxCodeDrifted?: number | undefined
 }
 
-function trustRankOf(record: Pick<MemoryProposal, 'trustTier' | 'source'>): number {
-  if (record.trustTier !== undefined) return TRUST_RANK[record.trustTier]
-  if (record.source.kind === 'owner-ui') return TRUST_RANK.T0_OWNER
-  if (record.source.kind === 'subagent-proposal') {
-    return record.source.taintedByExternal ? TRUST_RANK.T3_UNTRUSTED : TRUST_RANK.T2_CONSOLIDATED
-  }
-  return TRUST_RANK.T1_CONFIRMED
-}
-
 function parseTimeMs(iso: string): number {
   const ms = Date.parse(iso)
   return Number.isFinite(ms) ? ms : 0
@@ -203,22 +186,8 @@ function computeJaccard(first: ReadonlySet<string>, second: ReadonlySet<string>)
   return union === 0 ? 0 : overlap / union
 }
 
-function sameExactScope(a: MemoryScope, b: MemoryScope): boolean {
-  if (a.kind !== b.kind) return false
-  if (a.kind === 'global') return true
-  if (a.kind === 'workspace' && b.kind === 'workspace') return a.workspaceId === b.workspaceId
-  if (a.kind === 'session' && b.kind === 'session') return a.sessionId === b.sessionId
-  return false
-}
-
-function scopeBucketKey(scope: MemoryScope): string {
-  if (scope.kind === 'global') return 'global'
-  if (scope.kind === 'workspace') return `workspace:${scope.workspaceId}`
-  return `session:${scope.sessionId}`
-}
-
 function hasOverlappingScope(a: MemoryScope, b: MemoryScope): boolean {
-  return sameExactScope(a, b)
+  return sameMemoryScope(a, b)
 }
 
 function isClosedMastery(record: Pick<MemoryRecord, 'mastery'>): boolean {
@@ -243,54 +212,41 @@ function positiveTextForSlotValue(text: string): string {
   return kept.join(' ')
 }
 
+const SLOT_VALUE_EXTRACTORS: Readonly<Record<string, { readonly re: RegExp; readonly normalize?: (raw: string) => string }>> = {
+  'project:pkg-manager': { re: /\b(pnpm|npm|yarn|bun)\b/giu },
+  'project:build-tool': { re: /\b(vite|webpack|tsdown|esbuild|turbopack|rspack|rollup)\b/giu },
+  'project:database': { re: /\b(postgres(?:ql)?|mysql|sqlite|mongodb|duckdb)\b/giu, normalize: v => (v === 'postgres' ? 'postgresql' : v) },
+  'project:orm': { re: /\b(drizzle|prisma|typeorm|sequelize|sqlalchemy|mybatis)\b/giu },
+  'project:framework:frontend': { re: /\b(next\.?js|nuxt|remix|sveltekit|astro|react|vue|angular)\b/giu, normalize: v => v.replaceAll('.', '') },
+  'project:framework:backend': { re: /\b(express|fastify|hono|nestjs|koa|spring\s*boot|fastapi|flask|django|gin)\b/giu, normalize: v => v.replaceAll(/\s+/gu, '') },
+  'project:test-runner:e2e': { re: /\b(playwright|cypress)\b/giu },
+  'project:test-runner:unit': { re: /\b(vitest|jest|pytest|junit)\b/giu },
+  'project:auth-impl': {
+    re: /\b(jwt|oauth2?|oidc|session|cookie|passkey|sso|saml|basic\s*auth|bearer|keycloak|auth0|clerk)\b/giu,
+    normalize: v => v.replaceAll(/\s+/gu, ''),
+  },
+}
+
+function addBucketItem<K, V>(map: Map<K, V[]>, key: K, item: V): void {
+  const list = map.get(key)
+  if (list === undefined) map.set(key, [item])
+  else list.push(item)
+}
+
 function extractKnownSlotValues(slotKey: string, text: string): ReadonlySet<string> | undefined {
   const positive = positiveTextForSlotValue(text)
   if (positive.length === 0) return undefined
+  const spec = SLOT_VALUE_EXTRACTORS[slotKey]
+    ?? (slotKey.startsWith('project:port:')
+      ? { re: /(?:端口|port|:)\s*(\d{2,5})\b/giu }
+      : slotKey.startsWith('project:runtime:')
+        ? { re: /(?:>=?|==|v)?(\d+(?:\.\d+)*)\b/gu }
+        : undefined)
+  if (spec === undefined) return undefined
   const values = new Set<string>()
-  const collectMatches = (re: RegExp, normalize?: (raw: string) => string): void => {
-    for (const match of positive.matchAll(re)) {
-      const raw = match[1] ?? match[0]
-      const cleaned = raw.trim().toLowerCase()
-      if (cleaned.length > 0) values.add(normalize ? normalize(cleaned) : cleaned)
-    }
-  }
-
-  if (slotKey === 'project:pkg-manager') {
-    collectMatches(/\b(pnpm|npm|yarn|bun)\b/giu)
-  } else if (slotKey.startsWith('project:port:')) {
-    collectMatches(/(?:端口|port|:)\s*(\d{2,5})\b/giu)
-  } else if (slotKey === 'project:build-tool') {
-    collectMatches(/\b(vite|webpack|tsdown|esbuild|turbopack|rspack|rollup)\b/giu)
-  } else if (slotKey === 'project:database') {
-    collectMatches(
-      /\b(postgres(?:ql)?|mysql|sqlite|mongodb|duckdb)\b/giu,
-      val => (val === 'postgres' ? 'postgresql' : val),
-    )
-  } else if (slotKey === 'project:orm') {
-    collectMatches(/\b(drizzle|prisma|typeorm|sequelize|sqlalchemy|mybatis)\b/giu)
-  } else if (slotKey === 'project:framework:frontend') {
-    collectMatches(
-      /\b(next\.?js|nuxt|remix|sveltekit|astro|react|vue|angular)\b/giu,
-      val => val.replaceAll('.', ''),
-    )
-  } else if (slotKey === 'project:framework:backend') {
-    collectMatches(
-      /\b(express|fastify|hono|nestjs|koa|spring\s*boot|fastapi|flask|django|gin)\b/giu,
-      val => val.replaceAll(/\s+/gu, ''),
-    )
-  } else if (slotKey === 'project:test-runner:e2e') {
-    collectMatches(/\b(playwright|cypress)\b/giu)
-  } else if (slotKey === 'project:test-runner:unit') {
-    collectMatches(/\b(vitest|jest|pytest|junit)\b/giu)
-  } else if (slotKey === 'project:auth-impl') {
-    collectMatches(
-      /\b(jwt|oauth2?|oidc|session|cookie|passkey|sso|saml|basic\s*auth|bearer|keycloak|auth0|clerk)\b/giu,
-      val => val.replaceAll(/\s+/gu, ''),
-    )
-  } else if (slotKey.startsWith('project:runtime:')) {
-    collectMatches(/(?:>=?|==|v)?(\d+(?:\.\d+)*)\b/gu)
-  } else {
-    return undefined
+  for (const match of positive.matchAll(spec.re)) {
+    const cleaned = (match[1] ?? match[0]).trim().toLowerCase()
+    if (cleaned.length > 0) values.add(spec.normalize ? spec.normalize(cleaned) : cleaned)
   }
   return values.size > 0 ? values : undefined
 }
@@ -503,15 +459,7 @@ function clauseTokenCoverage(clauseTokens: ReadonlySet<string>, coveredTokens: R
   return shared / clauseTokens.size
 }
 
-/**
- * 基于一组重复候选记录确定性生成安全、非编造的合并草稿正文。
- * 优先选定规范主条目（置顶 > 信任等级 > 较新创建时间 > 更长正文），仅在次要条目包含未被覆盖的新增分句
- * （词项覆盖率 `< 0.85`）时追加；剥离 XML 标签、严格限定 `<= 4096` UTF-8 字节并执行 `refuseSecrets` 校验。
- *
- * @param records - 参与合并的候选记忆记录列表。
- * @param preferences - 可选置顶偏好列表，用于优先保留已置顶主条目。
- * @returns 可直接用于人工审阅合并草稿的安全正文；输入为空时返回空字符串。
- */
+/** 基于一组重复候选记录确定性生成安全、非编造的合并草稿正文（剥离 XML、<=4096 字节、`refuseSecrets`）。 */
 export function buildSafeMergeProposalText(
   records: readonly MemoryRecord[],
   preferences: readonly MemoryPreference[] = [],
@@ -875,13 +823,7 @@ function detectBucketPolarityConflicts(
   }
 }
 
-/**
- * 执行零 LLM 确定性记忆健康度与抗腐化审计，返回重复聚类、潜在冲突、待复核项、衰减建议及综合健康分。
- * 全程只读无副作用，绝不静默删除或改写任何用户记忆。
- *
- * @param params - 记忆记录快照、偏好表及可选范围/截断上限配置。
- * @returns 结构化的 `MemoryHealthReport` 审计报告。
- */
+/** 执行零 LLM 确定性记忆健康度与抗腐化审计，全程只读无副作用。 */
 export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHealthReport {
   const safeNowMs = params.nowMs !== undefined && Number.isFinite(params.nowMs) ? params.nowMs : Date.now()
   const maxDuplicates = clampCap(params.maxDuplicates, DEFAULT_MAX_DUPLICATES)
@@ -928,10 +870,7 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
     const tokens = bm25TokenSet(record.text)
     const entities = new Set(extractEntityKeys({
       text: record.text,
-      ...(record.topic === undefined ? {} : { topic: record.topic }),
-      ...(record.globs === undefined ? {} : { globs: record.globs }),
-      ...(record.tags === undefined ? {} : { tags: record.tags }),
-      ...(slotKey === undefined ? {} : { slotKey }),
+      ...pickDefined({ topic: record.topic, globs: record.globs, tags: record.tags, slotKey }),
     }))
     const knownSlotValues = slotKey === undefined ? undefined : extractKnownSlotValues(slotKey, record.text)
     const polarityClauses = extractPolarityClauses(record)
@@ -954,36 +893,22 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
   for (let idx = 0; idx < workingPrepared.length; idx += 1) {
     const item = workingPrepared[idx]
     if (item === undefined) continue
-    const groupKey = `${scopeBucketKey(item.record.scope)}\0${item.record.category}`
-    const bucket = scopeCategoryGroups.get(groupKey)
-    if (bucket === undefined) scopeCategoryGroups.set(groupKey, [idx])
-    else bucket.push(idx)
+    const scope = item.record.scope
+    const scopeKey = scope.kind === 'global' ? 'global' : scope.kind === 'workspace' ? `workspace:${scope.workspaceId}` : `session:${scope.sessionId}`
+    addBucketItem(scopeCategoryGroups, `${scopeKey}\0${item.record.category}`, idx)
   }
-
-  for (const indices of scopeCategoryGroups.values()) {
-    collectBucketDuplicateEdges(indices, workingPrepared, uf, duplicateEdges)
-  }
+  for (const indices of scopeCategoryGroups.values()) collectBucketDuplicateEdges(indices, workingPrepared, uf, duplicateEdges)
 
   const componentMembers = new Map<number, number[]>()
-  for (let idx = 0; idx < workingPrepared.length; idx += 1) {
-    const root = uf.find(idx)
-    const members = componentMembers.get(root)
-    if (members === undefined) componentMembers.set(root, [idx])
-    else members.push(idx)
-  }
+  for (let idx = 0; idx < workingPrepared.length; idx += 1) addBucketItem(componentMembers, uf.find(idx), idx)
 
   const componentBestEdge = new Map<number, { readonly similarity: number; readonly reason: MemoryDuplicateCluster['reason'] }>()
-  const reasonPriority: Readonly<Record<MemoryDuplicateCluster['reason'], number>> = {
-    exact: 3,
-    'near-duplicate': 2,
-    slot: 1,
-  }
+  const reasonPriority: Readonly<Record<MemoryDuplicateCluster['reason'], number>> = { exact: 3, 'near-duplicate': 2, slot: 1 }
   for (const edge of duplicateEdges) {
     const root = uf.find(edge.i)
     const prev = componentBestEdge.get(root)
     if (
-      prev === undefined
-      || edge.similarity > prev.similarity
+      prev === undefined || edge.similarity > prev.similarity
       || (edge.similarity === prev.similarity && reasonPriority[edge.reason] > reasonPriority[prev.reason])
     ) {
       componentBestEdge.set(root, { similarity: edge.similarity, reason: edge.reason })
@@ -994,77 +919,45 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
   const allDuplicates: MemoryDuplicateCluster[] = []
   for (const [root, memberIndices] of componentMembers) {
     if (memberIndices.length < 2) continue
-    const records = memberIndices
-      .map(idx => workingPrepared[idx]?.record)
-      .filter((row): row is MemoryRecord => row !== undefined)
+    const records = memberIndices.map(idx => workingPrepared[idx]?.record).filter((row): row is MemoryRecord => row !== undefined)
     records.sort((a, b) => compareCanonicalRecords(a, b, pinnedFacts, false))
     const canonical = records[0]
     if (canonical === undefined) continue
-
     let suggestedMergedText: string
-    try {
-      suggestedMergedText = buildSafeMergeProposalText(records, params.preferences)
-    } catch {
-      continue
-    }
+    try { suggestedMergedText = buildSafeMergeProposalText(records, params.preferences) } catch { continue }
     const best = componentBestEdge.get(root) ?? { similarity: NEAR_DUPLICATE_JACCARD, reason: 'near-duplicate' as const }
     const key = `dup:${canonical.id}`
     for (const row of records) duplicateClusterOfId.set(row.id, key)
-
     allDuplicates.push({
-      key,
-      canonicalId: canonical.id,
-      memberIds: records.map(row => row.id),
+      key, canonicalId: canonical.id, memberIds: records.map(row => row.id),
       previews: records.map(row => ({ id: row.id, text: formatPreviewText(row.text) })),
-      similarity: Math.round(best.similarity * 1000) / 1000,
-      reason: best.reason,
-      suggestedMergedText,
+      similarity: Math.round(best.similarity * 1000) / 1000, reason: best.reason, suggestedMergedText,
     })
   }
-
-  allDuplicates.sort(
-    (a, b) => b.memberIds.length - a.memberIds.length
-      || b.similarity - a.similarity
-      || a.key.localeCompare(b.key),
-  )
+  allDuplicates.sort((a, b) => b.memberIds.length - a.memberIds.length || b.similarity - a.similarity || a.key.localeCompare(b.key))
 
   // 2. 潜在冲突检测（排除同重复聚类对；仅检查同范围或 global↔workspace 交叠范围）
   const allContradictions: MemoryContradictionPair[] = []
   const seenConflictPairs = new Set<string>()
-
   const isSameDuplicateCluster = (a: MemoryId, b: MemoryId): boolean => {
     const clusterA = duplicateClusterOfId.get(a)
     return clusterA !== undefined && clusterA === duplicateClusterOfId.get(b)
   }
-
-  const recordContradiction = (
-    a: MemoryRecord,
-    b: MemoryRecord,
-    reason: MemoryContradictionPair['reason'],
-    signal: string,
-  ): void => {
+  const recordContradiction = (a: MemoryRecord, b: MemoryRecord, reason: MemoryContradictionPair['reason'], signal: string): void => {
     const [older, newer] = orderOlderNewer(a, b)
     const key = `conflict:${older.id}:${newer.id}`
     if (seenConflictPairs.has(key)) return
     seenConflictPairs.add(key)
     allContradictions.push({
-      key,
-      olderId: older.id,
-      newerId: newer.id,
-      olderText: formatPreviewText(older.text),
-      newerText: formatPreviewText(newer.text),
-      reason,
-      signal,
+      key, olderId: older.id, newerId: newer.id,
+      olderText: formatPreviewText(older.text), newerText: formatPreviewText(newer.text), reason, signal,
     })
   }
 
   // 2a. 同槽冲突（slot-conflict）
   const slotGroups = new Map<string, PreparedRecord[]>()
   for (const item of workingPrepared) {
-    if (item.slotKey === undefined || item.slotKey.length === 0) continue
-    const list = slotGroups.get(item.slotKey)
-    if (list === undefined) slotGroups.set(item.slotKey, [item])
-    else list.push(item)
+    if (item.slotKey !== undefined && item.slotKey.length > 0) addBucketItem(slotGroups, item.slotKey, item)
   }
 
   for (const [slotKey, group] of slotGroups) {
@@ -1239,13 +1132,13 @@ export function inspectMemoryHealth(params: InspectMemoryHealthParams): MemoryHe
       contradictionCount,
       attentionCount,
       rotCandidateCount,
-      ...(codeDriftedCount > 0 ? { codeDriftedCount } : {}),
+      ...pickDefined({ codeDriftedCount: codeDriftedCount > 0 ? codeDriftedCount : undefined }),
     },
     duplicates: allDuplicates.slice(0, maxDuplicates),
     contradictions: allContradictions.slice(0, maxContradictions),
     needsAttention: allAttention.slice(0, maxAttention),
     rotCandidates: allRot.slice(0, maxRot),
-    ...(codeDriftedCount > 0 ? { codeDrifted: allCodeDrifted.slice(0, maxCodeDrifted) } : {}),
+    ...pickDefined({ codeDrifted: codeDriftedCount > 0 ? allCodeDrifted.slice(0, maxCodeDrifted) : undefined }),
     topicBuckets: boundedTopicBuckets,
   }
 }

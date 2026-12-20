@@ -1,13 +1,17 @@
 /** 海马体 0-Token 环形线索缓冲（cues.json）；仅做本地启发式摘录与安全过滤，绝不调用模型或触碰 persona.json。 */
+import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { z } from 'zod'
 import { extractAssertionSnippet, refuseDeniedWrite } from './authority.ts'
 import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
 import { readDocument } from './durable.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
+import { isPlainRecord, lockOptions, pickDefined, writeJsonAtomic } from './internal-helpers.ts'
+import { reportMemoryUnexpectedFallback } from './ops-log.ts'
 import type { MemoryCue, MemoryCueKind, MemoryCueStatus } from './types.ts'
 
 /** 环形缓冲最大保留条数硬顶。 */
@@ -17,6 +21,8 @@ export const CUE_PROMPT_THRESHOLD = 4
 
 /** 桌宠自由聊等无主虚拟会话的隔离前缀。 */
 const PET_EPHEMERAL_SESSION_PREFIX = 'avenlo-pet:'
+/** 语音通话挂断后沉淀的无主虚拟会话前缀（携带真实来源根会话 ID 以保留工作区隔离）。 */
+export const VOICE_EPHEMERAL_SESSION_PREFIX = 'avenlo-pet:voice:'
 
 /**
  * 判断会话标识是否属于桌宠自由聊等无主虚拟会话（`avenlo-pet:<petId>`）。
@@ -27,11 +33,16 @@ export function isPetEphemeralSession(sessionId: string): boolean {
   return sessionId.startsWith(PET_EPHEMERAL_SESSION_PREFIX) && sessionId.length > PET_EPHEMERAL_SESSION_PREFIX.length
 }
 
-const FILE_LOCK_WAIT_MS = 15_000
-const lockOptions = (signal?: AbortSignal) => ({
-  ...(signal === undefined ? {} : { signal }),
-  waitMs: FILE_LOCK_WAIT_MS,
-})
+/**
+ * 提取语音通话隔离线索桶（`avenlo-pet:voice:<originSessionId>`）对应的原始根会话标识。
+ * @param sessionId - 线索桶会话标识。
+ * @returns 匹配语音来源会话时返回原始 `SessionId`，否则返回 `undefined`。
+ */
+export function voiceOriginSessionId(sessionId: string): SessionId | undefined {
+  if (!sessionId.startsWith(VOICE_EPHEMERAL_SESSION_PREFIX)) return undefined
+  const origin = sessionId.slice(VOICE_EPHEMERAL_SESSION_PREFIX.length).trim()
+  return origin.length > 0 ? SessionId(origin) : undefined
+}
 
 interface CuesDocument {
   format: 1
@@ -43,49 +54,30 @@ interface CuesDocument {
   suppressedSeqs?: Record<string, number[]>
 }
 
-const emptyCuesDocument = (): CuesDocument => ({
-  format: 1,
-  cues: [],
+const emptyCuesDocument = (): CuesDocument => ({ format: 1, cues: [] })
+
+const SAFE_NONNEG_INT = z.number().int().nonnegative().refine(Number.isSafeInteger)
+const DAY_STAMP_STR = z.string().regex(/^\d{4}-\d{2}-\d{2}$/u)
+const CUE_ENTRY_SCHEMA = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  seq: SAFE_NONNEG_INT,
+  snippet: z.string().min(1).refine(v => Buffer.byteLength(v, 'utf8') <= 1024),
+  kind: z.enum(['preference', 'experience', 'affect', 'blocker', 'promise']),
+  salience: z.number().min(0).max(1),
+  at: z.string().refine(v => Number.isFinite(Date.parse(v))),
+  consolidated: z.boolean(),
+}).strict()
+
+const CUES_DOCUMENT_SCHEMA = z.object({
+  format: z.literal(1),
+  cues: z.array(CUE_ENTRY_SCHEMA),
+  dismissedAtSeq: z.record(z.string(), SAFE_NONNEG_INT).optional(),
+  compactionFlagged: z.array(z.string()).optional(),
+  lastDreamDay: DAY_STAMP_STR.optional(),
+  lastDreamBySession: z.record(z.string(), DAY_STAMP_STR).optional(),
+  suppressedSeqs: z.record(z.string(), z.array(SAFE_NONNEG_INT)).optional(),
 })
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function isCueKind(value: unknown): value is MemoryCueKind {
-  return value === 'preference'
-    || value === 'experience'
-    || value === 'affect'
-    || value === 'blocker'
-    || value === 'promise'
-}
-
-function parseCue(value: unknown): MemoryCue {
-  if (!isPlainObject(value)) throw new Error('memory: invalid cue entry')
-  const { id, sessionId, seq, snippet, kind, salience, at, consolidated } = value
-  if (typeof id !== 'string' || id.length === 0) throw new Error('memory: invalid cue id')
-  if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('memory: invalid cue sessionId')
-  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) throw new Error('memory: invalid cue seq')
-  if (typeof snippet !== 'string' || snippet.length === 0 || Buffer.byteLength(snippet, 'utf8') > 1024) {
-    throw new Error('memory: invalid cue snippet')
-  }
-  if (!isCueKind(kind)) throw new Error('memory: invalid cue kind')
-  if (typeof salience !== 'number' || !Number.isFinite(salience) || salience < 0 || salience > 1) {
-    throw new Error('memory: invalid cue salience')
-  }
-  if (typeof at !== 'string' || !Number.isFinite(Date.parse(at))) throw new Error('memory: invalid cue timestamp')
-  if (typeof consolidated !== 'boolean') throw new Error('memory: invalid cue consolidated flag')
-  return {
-    id,
-    sessionId: SessionId(sessionId),
-    seq,
-    snippet,
-    kind,
-    salience,
-    at,
-    consolidated,
-  }
-}
 
 /**
  * 校验 cues.json 持久边界。
@@ -93,70 +85,26 @@ function parseCue(value: unknown): MemoryCue {
  * @returns 已验证的环形线索文档。
  */
 export function parseCuesDocument(value: unknown): CuesDocument {
-  if (!isPlainObject(value) || value['format'] !== 1 || !Array.isArray(value['cues'])) {
-    throw new Error('memory: invalid cues document')
-  }
-  const cues = value['cues'].map(parseCue)
-  const rawDismissed = value['dismissedAtSeq']
-  let dismissedAtSeq: Record<string, number> | undefined
-  if (rawDismissed !== undefined) {
-    if (!isPlainObject(rawDismissed)) throw new Error('memory: invalid cues dismissedAtSeq')
-    const validated: Record<string, number> = {}
-    for (const [key, seq] of Object.entries(rawDismissed)) {
-      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
-        throw new Error('memory: invalid cues dismissed seq')
-      }
-      validated[key] = seq
-    }
-    dismissedAtSeq = validated
-  }
-  const rawFlagged = value['compactionFlagged']
-  let compactionFlagged: string[] | undefined
-  if (rawFlagged !== undefined) {
-    if (!Array.isArray(rawFlagged) || !rawFlagged.every((item): item is string => typeof item === 'string')) {
-      throw new Error('memory: invalid cues compactionFlagged')
-    }
-    compactionFlagged = [...new Set(rawFlagged)]
-  }
-  const rawDreamDay = value['lastDreamDay']
-  if (rawDreamDay !== undefined && (typeof rawDreamDay !== 'string' || !/^\d{4}-\d{2}-\d{2}$/u.test(rawDreamDay))) {
-    throw new Error('memory: invalid cues lastDreamDay')
-  }
-  const rawDreamBySession = value['lastDreamBySession']
-  let lastDreamBySession: Record<string, string> | undefined
-  if (rawDreamBySession !== undefined) {
-    if (!isPlainObject(rawDreamBySession)) throw new Error('memory: invalid cues lastDreamBySession')
-    const validated: Record<string, string> = {}
-    for (const [sessionKey, day] of Object.entries(rawDreamBySession)) {
-      if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/u.test(day)) {
-        throw new Error('memory: invalid cues lastDreamBySession entry')
-      }
-      validated[sessionKey] = day
-    }
-    lastDreamBySession = validated
-  }
-  const rawSuppressedSeqs = value['suppressedSeqs']
-  let suppressedSeqs: Record<string, number[]> | undefined
-  if (rawSuppressedSeqs !== undefined) {
-    if (!isPlainObject(rawSuppressedSeqs)) throw new Error('memory: invalid cues suppressedSeqs')
-    const validated: Record<string, number[]> = {}
-    for (const [sessionKey, seqList] of Object.entries(rawSuppressedSeqs)) {
-      if (!Array.isArray(seqList) || !seqList.every((seq): seq is number => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0)) {
-        throw new Error('memory: invalid cues suppressedSeqs entry')
-      }
-      const unique = [...new Set(seqList)].slice(-MAX_CUE_BUFFER_ITEMS)
-      if (unique.length > 0) validated[sessionKey] = unique
-    }
-    if (Object.keys(validated).length > 0) suppressedSeqs = validated
-  }
+  const parsed = CUES_DOCUMENT_SCHEMA.safeParse(value)
+  if (!parsed.success) throw new Error('memory: invalid cues document')
+  const data = parsed.data
+  const suppressedSeqs = data.suppressedSeqs === undefined
+    ? undefined
+    : Object.fromEntries(
+      Object.entries(data.suppressedSeqs)
+        .map(([k, list]) => [k, [...new Set(list)].slice(-MAX_CUE_BUFFER_ITEMS)] as const)
+        .filter(([, list]) => list.length > 0),
+    )
   return {
     format: 1,
-    cues: trimCueRing(cues),
-    ...(dismissedAtSeq === undefined ? {} : { dismissedAtSeq }),
-    ...(compactionFlagged === undefined ? {} : { compactionFlagged }),
-    ...(rawDreamDay === undefined ? {} : { lastDreamDay: rawDreamDay }),
-    ...(lastDreamBySession === undefined ? {} : { lastDreamBySession }),
-    ...(suppressedSeqs === undefined ? {} : { suppressedSeqs }),
+    cues: trimCueRing(data.cues.map(cue => ({ ...cue, sessionId: SessionId(cue.sessionId) }))),
+    ...pickDefined({
+      dismissedAtSeq: data.dismissedAtSeq,
+      compactionFlagged: data.compactionFlagged === undefined ? undefined : [...new Set(data.compactionFlagged)],
+      lastDreamDay: data.lastDreamDay,
+      lastDreamBySession: data.lastDreamBySession,
+      suppressedSeqs: suppressedSeqs !== undefined && Object.keys(suppressedSeqs).length > 0 ? suppressedSeqs : undefined,
+    }),
   }
 }
 
@@ -244,7 +192,7 @@ export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salienc
     refuseDeniedWrite(rawText)
   } catch (blocked) {
     // 含密钥或明确“别记/取消记忆”的输入不进入线索缓冲。
-    void blocked
+    reportMemoryUnexpectedFallback('classifyUserCue input rejected', blocked, 'policy')
     return undefined
   }
   const snippet = extractAssertionSnippet(rawText)
@@ -253,7 +201,7 @@ export function classifyUserCue(rawText: string): { kind: MemoryCueKind; salienc
     refuseSecrets(snippet)
   } catch (secretInSnippet) {
     // 二次校验短片段，确保绝不落盘任何敏感凭据。
-    void secretInSnippet
+    reportMemoryUnexpectedFallback('classifyUserCue snippet rejected', secretInSnippet, 'policy')
     return undefined
   }
 
@@ -289,11 +237,12 @@ function extractGraphWriteTitle(parsed: Record<string, unknown>): string | undef
   if (typeof rawJson === 'string') {
     try {
       const candidate: unknown = JSON.parse(rawJson)
-      if (isPlainObject(candidate)) graphDoc = candidate
-    } catch {
+      if (isPlainRecord(candidate)) graphDoc = candidate
+    } catch (error) {
       // 忽略损坏或不完整的图 JSON，回退至 path 语义文件名。
+      reportMemoryUnexpectedFallback('extractGraphWriteTitle JSON fallback', error, 'json')
     }
-  } else if (isPlainObject(rawJson)) {
+  } else if (isPlainRecord(rawJson)) {
     graphDoc = rawJson
   }
   const graphName = graphDoc?.['name']
@@ -309,7 +258,7 @@ function extractGraphPatchTitle(parsed: Record<string, unknown>): string | undef
     const ops: readonly unknown[] = rawOps
     for (let i = ops.length - 1; i >= 0; i -= 1) {
       const opItem = ops[i]
-      if (isPlainObject(opItem) && opItem['op'] === 'set_meta') {
+      if (isPlainRecord(opItem) && opItem['op'] === 'set_meta') {
         const metaName = opItem['name']
         if (typeof metaName === 'string' && metaName.trim().length > 0) {
           return metaName
@@ -352,13 +301,13 @@ export function classifyToolCollaborationCue(
   if (typeof rawArgs === 'string') {
     try {
       const candidate: unknown = JSON.parse(rawArgs)
-      if (isPlainObject(candidate)) parsed = candidate
+      if (isPlainRecord(candidate)) parsed = candidate
     } catch (invalidJson) {
       // 忽略流中未完整或非对象的工具参数。
-      void invalidJson
+      reportMemoryUnexpectedFallback('classifyToolCollaborationCue args parse skipped', invalidJson, 'json')
       return undefined
     }
-  } else if (isPlainObject(rawArgs)) {
+  } else if (isPlainRecord(rawArgs)) {
     parsed = rawArgs
   }
   if (parsed === undefined) return undefined
@@ -386,7 +335,7 @@ export function classifyToolCollaborationCue(
     refuseSecrets(label)
   } catch (secretLabel) {
     // 含凭据字样的标题直接丢弃。
-    void secretLabel
+    reportMemoryUnexpectedFallback('classifyToolCollaborationCue label rejected', secretLabel, 'policy')
     return undefined
   }
   return { kind: 'experience', salience: 0.74, snippet: label }
@@ -404,6 +353,16 @@ interface QueuedCueMutation {
 /**
  * 管理 `$DSH_HOME/avenlo/memory/cues.json` 的有界进程内与跨进程文件锁缓冲（支持高频事件单飞合并落盘）。
  */
+function readCueDiskStamp(filePath: string): string {
+  try {
+    const st = statSync(filePath)
+    return `${String(st.mtimeMs)}:${String(st.ctimeMs)}:${String(st.size)}`
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return 'missing'
+    return ''
+  }
+}
+
 export class CueBuffer {
   private flushTask: Promise<void> = Promise.resolve()
   private flushing = false
@@ -412,6 +371,7 @@ export class CueBuffer {
   private readonly lifetime = new AbortController()
   private onBatchSignalAborted: (() => void) | undefined = undefined
   private committedDoc: CuesDocument
+  private lastDiskStamp: string
 
   private constructor(
     directory: string,
@@ -420,6 +380,28 @@ export class CueBuffer {
   ) {
     this.filePath = join(directory, 'cues.json')
     this.committedDoc = structuredClone(doc)
+    this.lastDiskStamp = readCueDiskStamp(this.filePath)
+  }
+
+  /** 跨进程只读新鲜度探测：当本实例无挂起写且 `cues.json` 文件指纹变动时同步重载磁盘快照。 */
+  private syncIfStaleOnDiskSync(): void {
+    if (this.flushing || this.queue.length > 0 || this.lifetime.signal.aborted) return
+    const stamp = readCueDiskStamp(this.filePath)
+    if (stamp === '' || stamp === this.lastDiskStamp) return
+    if (stamp === 'missing') {
+      this.committedDoc = emptyCuesDocument()
+      this.lastDiskStamp = stamp
+      this.rebuildPreview()
+      return
+    }
+    try {
+      const parsed = parseCuesDocument(JSON.parse(readFileSync(this.filePath, 'utf8')))
+      this.committedDoc = parsed
+      this.lastDiskStamp = stamp
+      this.rebuildPreview()
+    } catch (error) {
+      reportMemoryUnexpectedFallback('cue syncIfStaleOnDiskSync read failed', error, 'fs-or-json')
+    }
   }
 
   private rebuildPreview(): void {
@@ -428,8 +410,9 @@ export class CueBuffer {
       if (item.signal?.aborted === true) continue
       try {
         item.run(preview)
-      } catch {
+      } catch (error) {
         // Ignore failing mutations when rebuilding the optimistic in-memory view.
+        reportMemoryUnexpectedFallback('cue rebuildPreview skipped failed mutation', error, 'policy')
       }
     }
     preview.cues = trimCueRing(preview.cues)
@@ -464,7 +447,7 @@ export class CueBuffer {
       let cleanupAbort = (): void => {}
       const item: QueuedCueMutation = {
         run: document => change(document),
-        ...(signal === undefined ? {} : { signal }),
+        ...pickDefined({ signal }),
         settled: false,
         inLock: false,
         resolve: (value) => {
@@ -538,6 +521,7 @@ export class CueBuffer {
       this.onBatchSignalAborted = abortIfAllCancelled
       const waitSignal = AbortSignal.any([this.lifetime.signal, batchIdleAbort.signal])
       const outcomes: { item: QueuedCueMutation; value?: unknown; error?: unknown }[] = []
+      const commitState = { changed: false }
       try {
         await withFileLock(this.filePath, async () => {
           lockCallbackEntered = true
@@ -549,6 +533,7 @@ export class CueBuffer {
           }
           const current = await readDocument(this.filePath, parseCuesDocument, emptyCuesDocument)
           const before = structuredClone(current)
+          let working = current
           for (const item of batch) {
             if (item.signal?.aborted === true) {
               const reason: unknown = item.signal.reason
@@ -558,30 +543,37 @@ export class CueBuffer {
               })
               continue
             }
+            const draft = structuredClone(working)
             try {
-              const val = item.run(current)
-              outcomes.push({ item, value: structuredClone(val) })
+              const val = item.run(draft)
+              const clonedVal = structuredClone(val)
+              working = draft
+              outcomes.push({ item, value: clonedVal })
             } catch (runError) {
               outcomes.push({ item, error: runError })
             }
           }
-          current.cues = trimCueRing(current.cues)
-          if (isDeepStrictEqual(before, current)) {
-            this.committedDoc = structuredClone(current)
+          working.cues = trimCueRing(working.cues)
+          if (isDeepStrictEqual(before, working)) {
+            this.committedDoc = structuredClone(working)
+            this.lastDiskStamp = readCueDiskStamp(this.filePath)
             this.rebuildPreview()
             return
           }
-          await writeFileAtomic(this.filePath, `${JSON.stringify(current, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
-          this.committedDoc = structuredClone(current)
+          await writeJsonAtomic(this.filePath, working)
+          this.committedDoc = structuredClone(working)
+          this.lastDiskStamp = readCueDiskStamp(this.filePath)
           this.rebuildPreview()
-          this.onChanged?.()
+          commitState.changed = true
         }, lockOptions(waitSignal))
       } catch (ioError) {
         try {
           const diskDoc = await readDocument(this.filePath, parseCuesDocument, emptyCuesDocument)
           this.committedDoc = structuredClone(diskDoc)
-        } catch {
+          this.lastDiskStamp = readCueDiskStamp(this.filePath)
+        } catch (recoveryError) {
           // 磁盘恢复读取失败时退回最近一次已提交状态，确保撤回未落盘预演。
+          reportMemoryUnexpectedFallback('cue flush disk recovery read failed', recoveryError, 'fs-or-json')
         }
         this.rebuildPreview()
         for (const item of batch) {
@@ -599,6 +591,13 @@ export class CueBuffer {
           this.onBatchSignalAborted = undefined
         }
       }
+      if (commitState.changed) {
+        try {
+          this.onChanged?.()
+        } catch (listenerError) {
+          reportMemoryUnexpectedFallback('cue onChanged listener failed after commit', listenerError)
+        }
+      }
       for (const entry of outcomes) {
         if ('error' in entry && entry.error !== undefined) {
           entry.item.reject(entry.error)
@@ -613,85 +612,57 @@ export class CueBuffer {
     if (!Number.isSafeInteger(seq) || seq < 0) return
     const nextMap: Record<string, number[]> = { ...(document.suppressedSeqs ?? {}) }
     const existing = nextMap[sessionId] ?? []
-    if (!existing.includes(seq)) {
-      nextMap[sessionId] = [...existing, seq].slice(-MAX_CUE_BUFFER_ITEMS)
-    }
-    const keys = Object.keys(nextMap)
-    if (keys.length > MAX_CUE_BUFFER_ITEMS) {
-      const keptKeys = new Set(keys.slice(keys.length - MAX_CUE_BUFFER_ITEMS))
-      const trimmedMap: Record<string, number[]> = {}
-      for (const [key, value] of Object.entries(nextMap)) {
-        if (keptKeys.has(key)) trimmedMap[key] = value
-      }
-      document.suppressedSeqs = trimmedMap
-      return
-    }
-    document.suppressedSeqs = nextMap
+    if (!existing.includes(seq)) nextMap[sessionId] = [...existing, seq].slice(-MAX_CUE_BUFFER_ITEMS)
+    const entries = Object.entries(nextMap)
+    document.suppressedSeqs = entries.length > MAX_CUE_BUFFER_ITEMS
+      ? Object.fromEntries(entries.slice(-MAX_CUE_BUFFER_ITEMS)) : nextMap
   }
 
   private retractLatestUnconsolidated(document: CuesDocument, sessionId: SessionId): void {
-    let targetIndex = -1
-    let maxSeq = -1
+    let targetIndex = -1, maxSeq = -1
     for (let i = 0; i < document.cues.length; i += 1) {
       const cue = document.cues[i]
       if (cue !== undefined && cue.sessionId === sessionId && !cue.consolidated && cue.seq >= maxSeq) {
-        maxSeq = cue.seq
-        targetIndex = i
+        maxSeq = cue.seq; targetIndex = i
       }
     }
     if (targetIndex >= 0) {
-      const removed = document.cues[targetIndex]
-      document.cues.splice(targetIndex, 1)
-      if (removed !== undefined) {
-        this.recordSuppressedSeq(document, sessionId, removed.seq)
-      }
+      const [removed] = document.cues.splice(targetIndex, 1)
+      if (removed !== undefined) this.recordSuppressedSeq(document, sessionId, removed.seq)
     }
   }
 
-  /**
-   * 处理根会话真人或已核实 ASR 消息：若为“不要记/取消记忆”则仅撤除本会话最后一条未巩固线索，否则按 0-Token 规则入环。
-   * @param sessionId - 根会话标识。
-   * @param seq - 消息事件序号。
-   * @param text - 真实用户文本。
-   * @param signal - 可选取消信号。
-   * @returns 新增的线索副本，未命中或被拒止时返回 undefined。
-   */
-  async recordUserMessage(
-    sessionId: SessionId,
-    seq: number,
-    text: string,
-    signal?: AbortSignal,
-  ): Promise<MemoryCue | undefined> {
-    try {
-      refuseDeniedWrite(text)
-    } catch (denied) {
-      // 用户明确要求不要记或取消本次记录时，仅撤除同会话最后一条未巩固线索，保留较早线索。
-      void denied
-      const hasRecent = this.doc.cues.some(cue => cue.sessionId === sessionId && !cue.consolidated)
-      if (hasRecent) {
-        await this.mutate((document) => {
-          this.retractLatestUnconsolidated(document, sessionId)
-        }, signal)
-      }
+  private isDeniedWrite(text: string, tag: string): boolean {
+    try { refuseDeniedWrite(text); return false } catch (denied) {
+      reportMemoryUnexpectedFallback(tag, denied, 'policy')
+      return true
+    }
+  }
+
+  private retractPendingIfAny(sessionId: SessionId, signal?: AbortSignal): Promise<void> {
+    if (!this.doc.cues.some(cue => cue.sessionId === sessionId && !cue.consolidated)) return Promise.resolve()
+    return this.mutate((document) => { this.retractLatestUnconsolidated(document, sessionId) }, signal)
+  }
+
+  private stripCompactionFlag(document: CuesDocument, sessionId: string): void {
+    if (document.compactionFlagged === undefined) return
+    const remaining = document.compactionFlagged.filter(id => id !== sessionId)
+    if (remaining.length > 0) document.compactionFlagged = remaining
+    else delete document.compactionFlagged
+  }
+
+  /** 处理根会话真人或已核实 ASR 消息：若为“不要记/取消记忆”则撤回最后一条未巩固线索，否则按 0-Token 规则入环。 */
+  async recordUserMessage(sessionId: SessionId, seq: number, text: string, signal?: AbortSignal): Promise<MemoryCue | undefined> {
+    if (this.isDeniedWrite(text, 'recordUserMessage denied-write retraction')) {
+      await this.retractPendingIfAny(sessionId, signal)
       return undefined
     }
     const classified = classifyUserCue(text)
     if (classified === undefined) return undefined
-    return this.appendCue({
-      sessionId,
-      seq,
-      snippet: classified.snippet,
-      kind: classified.kind,
-      salience: classified.salience,
-    }, signal)
+    return this.appendCue({ sessionId, seq, ...classified }, signal)
   }
 
-  /**
-   * 0-Token 记录桌宠自由聊等无主会话消息的情境线索至 cues.json（无论是否传入 sessionId，一律隔离归入 `avenlo-pet:<petId>`，绝不占用真实根会话 `seq` 空间）。
-   * @param payload - 桌宠标识、用户输入文本及可选会话上下文。
-   * @param signal - 可选取消信号。
-   * @returns 新增线索副本；输入无效、含敏感密钥、触发拒写或未命中分类时返回 undefined。
-   */
+  /** 0-Token 记录桌宠自由聊等无主会话消息的情境线索至 cues.json（隔离归入 `avenlo-pet:<petId>`）。 */
   async recordEphemeralCue(
     payload: {
       readonly petId: string
@@ -705,82 +676,39 @@ export class CueBuffer {
     const cleanPetId = typeof payload.petId === 'string' ? payload.petId.trim() : ''
     const cleanUserText = typeof payload.userText === 'string' ? payload.userText.trim() : ''
     if (cleanPetId.length === 0 || cleanUserText.length === 0) return undefined
-    const sessionId = SessionId(`avenlo-pet:${cleanPetId}`)
-    try {
-      refuseDeniedWrite(cleanUserText)
-    } catch (denied) {
-      void denied
-      const hasRecent = this.doc.cues.some(cue => cue.sessionId === sessionId && !cue.consolidated)
-      if (hasRecent) {
-        await this.mutate((document) => {
-          this.retractLatestUnconsolidated(document, sessionId)
-        }, signal)
-      }
+    const cleanOriginSession = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
+    const sessionId = cleanPetId === 'voice' && cleanOriginSession.length > 0
+      ? SessionId(`${VOICE_EPHEMERAL_SESSION_PREFIX}${cleanOriginSession}`)
+      : SessionId(`avenlo-pet:${cleanPetId}`)
+    if (this.isDeniedWrite(cleanUserText, 'recordEphemeralCue denied-write retraction')) {
+      await this.retractPendingIfAny(sessionId, signal)
       return undefined
     }
     const classified = classifyUserCue(cleanUserText)
     if (classified === undefined) return undefined
     const cueId = randomUUID()
-    const atIso = payload.at !== undefined && Number.isFinite(payload.at)
-      ? new Date(payload.at).toISOString()
-      : new Date().toISOString()
+    const atIso = payload.at !== undefined && Number.isFinite(payload.at) ? new Date(payload.at).toISOString() : new Date().toISOString()
     return this.mutate((document) => {
       const normSnippet = normalized(classified.snippet)
-      const duplicate = document.cues.find(
-        item => item.sessionId === sessionId
-          && !item.consolidated
-          && normalized(item.snippet) === normSnippet,
-      )
-      if (duplicate !== undefined) return undefined
-      const maxCueSeq = document.cues.reduce(
-        (max, item) => item.sessionId === sessionId ? Math.max(max, item.seq) : max,
-        -1,
-      )
-      const maxSuppressedSeq = (document.suppressedSeqs?.[sessionId] ?? []).reduce(
-        (max, seq) => Math.max(max, seq),
-        -1,
-      )
-      const maxSeq = Math.max(maxCueSeq, maxSuppressedSeq)
+      if (document.cues.some(item => item.sessionId === sessionId && !item.consolidated && normalized(item.snippet) === normSnippet)) {
+        return undefined
+      }
+      const maxCueSeq = document.cues.reduce((max, item) => (item.sessionId === sessionId ? Math.max(max, item.seq) : max), -1)
+      const maxSuppressedSeq = (document.suppressedSeqs?.[sessionId] ?? []).reduce((max, seq) => Math.max(max, seq), -1)
       const cue: MemoryCue = {
-        id: cueId,
-        sessionId,
-        seq: maxSeq + 1,
-        snippet: classified.snippet,
-        kind: classified.kind,
-        salience: classified.salience,
-        at: atIso,
-        consolidated: false,
+        id: cueId, sessionId, seq: Math.max(maxCueSeq, maxSuppressedSeq) + 1, ...classified, at: atIso, consolidated: false,
       }
       document.cues.push(cue)
       return cue
     }, signal)
   }
 
-  /**
-   * 记录根会话协作工具事件线索。
-   * @param sessionId - 根会话标识。
-   * @param seq - 事件序号。
-   * @param toolName - 工具名称。
-   * @param rawArgs - 工具参数。
-   * @param signal - 可选取消信号。
-   * @returns 新增线索或 undefined。
-   */
+  /** 记录根会话协作工具事件线索。 */
   async recordToolCollaboration(
-    sessionId: SessionId,
-    seq: number,
-    toolName: string,
-    rawArgs: unknown,
-    signal?: AbortSignal,
+    sessionId: SessionId, seq: number, toolName: string, rawArgs: unknown, signal?: AbortSignal,
   ): Promise<MemoryCue | undefined> {
     const classified = classifyToolCollaborationCue(toolName, rawArgs)
-    if (classified === undefined) return undefined
-    return this.appendCue({
-      sessionId,
-      seq,
-      snippet: classified.snippet,
-      kind: classified.kind,
-      salience: classified.salience,
-    }, signal)
+    return classified === undefined ? undefined : this.appendCue({ sessionId, seq, ...classified }, signal)
   }
 
   private appendCue(
@@ -812,231 +740,132 @@ export class CueBuffer {
     }, signal)
   }
 
-  /**
-   * 在长对话触发 compaction/summary 时检查被折叠序号是否覆盖未巩固线索，满足条件时标记轻提示。
-   * @param sessionId - 根会话标识。
-   * @param shadowedSeqs - 被压缩折叠的事件序号列表。
-   * @param signal - 可选取消信号。
-   */
-  async noteCompactionSummary(
-    sessionId: SessionId,
-    shadowedSeqs: readonly number[],
-    signal?: AbortSignal,
-  ): Promise<void> {
+  /** 在长对话触发 compaction/summary 时检查被折叠序号是否覆盖未巩固线索，满足条件时标记轻提示。 */
+  async noteCompactionSummary(sessionId: SessionId, shadowedSeqs: readonly number[], signal?: AbortSignal): Promise<void> {
+    this.syncIfStaleOnDiskSync()
     const shadowed = new Set(shadowedSeqs)
-    const hasRelevant = this.doc.cues.some(
-      cue => cue.sessionId === sessionId && !cue.consolidated && shadowed.has(cue.seq),
-    )
-    const unconsolidatedCount = this.doc.cues.filter(cue => cue.sessionId === sessionId && !cue.consolidated).length
+    const hasRelevant = this.doc.cues.some(c => c.sessionId === sessionId && !c.consolidated && shadowed.has(c.seq))
+    const unconsolidatedCount = this.doc.cues.filter(c => c.sessionId === sessionId && !c.consolidated).length
     if (!hasRelevant && unconsolidatedCount < CUE_PROMPT_THRESHOLD) return
     await this.mutate((document) => {
-      const flagged = new Set(document.compactionFlagged ?? [])
-      flagged.add(sessionId)
-      document.compactionFlagged = [...flagged]
+      document.compactionFlagged = [...new Set([...(document.compactionFlagged ?? []), sessionId])]
     }, signal)
   }
 
-  /**
-   * 列出当前未巩固的线索副本。
-   * @param sessionId - 可选会话过滤；省略时返回全部会话未巩固线索。
-   * @returns 按事件时间升序排列的未巩固线索列表。
-   */
+  /** 列出当前未巩固的线索副本。 */
   listUnconsolidated(sessionId?: SessionId): MemoryCue[] {
-    return structuredClone(
-      this.doc.cues.filter(cue => !cue.consolidated && (sessionId === undefined || cue.sessionId === sessionId)),
-    )
+    this.syncIfStaleOnDiskSync()
+    return structuredClone(this.doc.cues.filter(c => !c.consolidated && (sessionId === undefined || c.sessionId === sessionId)))
   }
-
-  /**
-   * 读取全部线索副本（含已巩固状态）。
-   * @returns 当前环形缓冲完整列表副本。
-   */
+  /** 读取全部线索副本（含已巩固状态）。 */
   allCues(): MemoryCue[] {
+    this.syncIfStaleOnDiskSync()
     return structuredClone(this.doc.cues)
   }
 
-  /**
-   * 计算指定会话或全局的未巩固线索计数、是否应展示整理提示及最近一次睡前做梦日期。
-   * @param sessionId - 可选目标会话标识。
-   * @returns 胶囊展示状态。
-   */
+  /** 计算指定会话或全局的未巩固线索计数、是否应展示整理提示及最近一次睡前做梦日期。 */
   getStatus(sessionId?: string): MemoryCueStatus {
+    this.syncIfStaleOnDiskSync()
     const cleanSession = typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId.trim() : undefined
     const unconsolidated = this.doc.cues.filter(
-      cue => !cue.consolidated
-        && (cleanSession !== undefined ? cue.sessionId === cleanSession : !isPetEphemeralSession(cue.sessionId)),
+      c => !c.consolidated && (cleanSession !== undefined ? c.sessionId === cleanSession : !isPetEphemeralSession(c.sessionId)),
     )
     const count = unconsolidated.length
     let hasUndismissedCue = false
     if (cleanSession !== undefined) {
       const maxSeq = unconsolidated.reduce((acc, item) => Math.max(acc, item.seq), -1)
-      const dismissedSeq = this.doc.dismissedAtSeq?.[cleanSession] ?? -1
-      hasUndismissedCue = maxSeq > dismissedSeq
+      hasUndismissedCue = maxSeq > (this.doc.dismissedAtSeq?.[cleanSession] ?? -1)
     } else {
       const sessionMaxSeqs = new Map<string, number>()
       for (const cue of unconsolidated) {
-        const prev = sessionMaxSeqs.get(cue.sessionId) ?? -1
-        if (cue.seq > prev) sessionMaxSeqs.set(cue.sessionId, cue.seq)
+        if (cue.seq > (sessionMaxSeqs.get(cue.sessionId) ?? -1)) sessionMaxSeqs.set(cue.sessionId, cue.seq)
       }
       const fallbackGlobalDismissed = this.doc.dismissedAtSeq?.['*'] ?? -1
       for (const [sid, seq] of sessionMaxSeqs) {
-        const dismissedSeq = this.doc.dismissedAtSeq?.[sid] ?? fallbackGlobalDismissed
-        if (seq > dismissedSeq) {
-          hasUndismissedCue = true
-          break
-        }
+        if (seq > (this.doc.dismissedAtSeq?.[sid] ?? fallbackGlobalDismissed)) { hasUndismissedCue = true; break }
       }
     }
     const compactionFlagged = cleanSession !== undefined
-      ? (this.doc.compactionFlagged?.includes(cleanSession) ?? false)
-      : (this.doc.compactionFlagged?.length ?? 0) > 0
-    const shouldPrompt = count > 0
-      && hasUndismissedCue
-      && (count >= CUE_PROMPT_THRESHOLD || compactionFlagged)
-    const lastDreamDay = cleanSession !== undefined
-      ? this.doc.lastDreamBySession?.[cleanSession]
-      : this.doc.lastDreamDay
+      ? (this.doc.compactionFlagged?.includes(cleanSession) ?? false) : (this.doc.compactionFlagged?.length ?? 0) > 0
+    const lastDreamDay = cleanSession !== undefined ? this.doc.lastDreamBySession?.[cleanSession] : this.doc.lastDreamDay
     return {
       count,
-      shouldPrompt,
-      ...(lastDreamDay === undefined ? {} : { lastDreamDay }),
+      shouldPrompt: count > 0 && hasUndismissedCue && (count >= CUE_PROMPT_THRESHOLD || compactionFlagged),
+      ...pickDefined({ lastDreamDay }),
     }
   }
 
-  /**
-   * 用户关闭本次记忆整理轻提示；仅抑制至当前最大线索序号，后续产生新线索仍可重新提示。
-   * @param sessionId - 可选目标会话标识。
-   * @param signal - 可选取消信号。
-   */
+  /** 用户关闭本次记忆整理轻提示；仅抑制至当前最大线索序号，后续产生新线索仍可重新提示。 */
   async dismissPrompt(sessionId?: string, signal?: AbortSignal): Promise<void> {
     const cleanSession = typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId.trim() : undefined
     await this.mutate((document) => {
       if (cleanSession !== undefined) {
         const maxSeq = document.cues
-          .filter(cue => !cue.consolidated && cue.sessionId === cleanSession)
+          .filter(c => !c.consolidated && c.sessionId === cleanSession)
           .reduce((acc, item) => Math.max(acc, item.seq), 0)
-        document.dismissedAtSeq = {
-          ...(document.dismissedAtSeq ?? {}),
-          [cleanSession]: maxSeq,
-        }
-        if (document.compactionFlagged !== undefined) {
-          const remaining = document.compactionFlagged.filter(id => id !== cleanSession)
-          if (remaining.length > 0) document.compactionFlagged = remaining
-          else delete document.compactionFlagged
-        }
+        document.dismissedAtSeq = { ...(document.dismissedAtSeq ?? {}), [cleanSession]: maxSeq }
+        this.stripCompactionFlag(document, cleanSession)
         return
       }
       const sessionMaxSeqs = new Map<string, number>()
       for (const cue of document.cues) {
-        if (cue.consolidated || isPetEphemeralSession(cue.sessionId)) continue
-        const prev = sessionMaxSeqs.get(cue.sessionId) ?? 0
-        if (cue.seq > prev) sessionMaxSeqs.set(cue.sessionId, cue.seq)
+        if (!cue.consolidated && !isPetEphemeralSession(cue.sessionId) && cue.seq > (sessionMaxSeqs.get(cue.sessionId) ?? 0)) {
+          sessionMaxSeqs.set(cue.sessionId, cue.seq)
+        }
       }
       const nextDismissed: Record<string, number> = { ...(document.dismissedAtSeq ?? {}) }
       delete nextDismissed['*']
-      for (const [sid, maxSeq] of sessionMaxSeqs) {
-        nextDismissed[sid] = Math.max(nextDismissed[sid] ?? -1, maxSeq)
-      }
+      for (const [sid, maxSeq] of sessionMaxSeqs) nextDismissed[sid] = Math.max(nextDismissed[sid] ?? -1, maxSeq)
       document.dismissedAtSeq = nextDismissed
       delete document.compactionFlagged
     }, signal)
   }
 
-  /**
-   * 将已完成巩固提取的线索标记为已巩固，并可选记录睡前做梦日期。
-   * @param cueIds - 本次已处理的线索 ID 集合。
-   * @param options - 可选会话清理与做梦日期记录。
-   * @param signal - 可选取消信号。
-   */
+  /** 将已完成巩固提取的线索标记为已巩固，并可选记录睡前做梦日期。 */
   async markConsolidated(
-    cueIds: readonly string[],
-    options?: { sessionId?: string; dreamDay?: string },
-    signal?: AbortSignal,
+    cueIds: readonly string[], options?: { sessionId?: string; dreamDay?: string }, signal?: AbortSignal,
   ): Promise<void> {
     const idSet = new Set(cueIds)
     await this.mutate((document) => {
-      for (const cue of document.cues) {
-        if (idSet.has(cue.id)) {
-          ;(cue as { consolidated: boolean }).consolidated = true
-        }
-      }
+      for (const cue of document.cues) if (idSet.has(cue.id)) (cue as { consolidated: boolean }).consolidated = true
       if (options?.dreamDay !== undefined && /^\d{4}-\d{2}-\d{2}$/u.test(options.dreamDay)) {
         document.lastDreamDay = options.dreamDay
         const cleanSession = typeof options.sessionId === 'string' && options.sessionId.trim().length > 0
-          ? options.sessionId.trim()
-          : undefined
+          ? options.sessionId.trim() : undefined
         if (cleanSession !== undefined) {
-          document.lastDreamBySession = {
-            ...(document.lastDreamBySession ?? {}),
-            [cleanSession]: options.dreamDay,
-          }
+          document.lastDreamBySession = { ...(document.lastDreamBySession ?? {}), [cleanSession]: options.dreamDay }
         }
       }
-      if (options?.sessionId !== undefined && document.compactionFlagged !== undefined) {
-        const remaining = document.compactionFlagged.filter(id => id !== options.sessionId)
-        if (remaining.length > 0) document.compactionFlagged = remaining
-        else delete document.compactionFlagged
-      }
+      if (options?.sessionId !== undefined) this.stripCompactionFlag(document, options.sessionId)
     }, signal)
   }
 
-  /**
-   * 检查指定会话与序号是否已被用户撤回或遗忘抑制，防止后续后台巩固复活。
-   * @param sessionId - 目标会话标识。
-   * @param seq - 消息事件序号。
-   * @returns 已抑制时返回 true。
-   */
+  /** 检查指定会话与序号是否已被用户撤回或遗忘抑制，防止后续后台巩固复活。 */
   isSeqSuppressed(sessionId: string, seq: number): boolean {
+    this.syncIfStaleOnDiskSync()
     return this.doc.suppressedSeqs?.[sessionId]?.includes(seq) === true
   }
 
-  /**
-   * 列出当前存在未巩固线索的桌宠隔离虚拟会话标识（`avenlo-pet:<petId>`）。
-   * @returns 去重后的桌宠虚拟会话标识列表。
-   */
+  /** 列出当前存在未巩固线索的桌宠隔离虚拟会话标识（`avenlo-pet:<petId>`）。 */
   listPendingPetSessionIds(): string[] {
-    const ids = new Set<string>()
-    for (const cue of this.doc.cues) {
-      if (!cue.consolidated && isPetEphemeralSession(cue.sessionId)) {
-        ids.add(cue.sessionId)
-      }
-    }
-    return [...ids]
+    this.syncIfStaleOnDiskSync()
+    return [...new Set(this.doc.cues.filter(c => !c.consolidated && isPetEphemeralSession(c.sessionId)).map(c => c.sessionId))]
   }
 
-  /**
-   * 在记忆被忘记或撤回时同步剔除同源或同文本的未巩固/已巩固线索，并登记防复活序号抑制，杜绝桌宠摘要或巩固残留。
-   * @param shouldRemove - 判定单条线索是否需要清理的谓词。
-   * @param signal - 可选取消信号。
-   */
+  /** 在记忆被忘记或撤回时同步剔除同源或同文本的未巩固/已巩固线索，并登记防复活序号抑制。 */
   async purgeMatching(shouldRemove: (cue: MemoryCue) => boolean, signal?: AbortSignal): Promise<void> {
     await this.mutate((document) => {
       const kept: MemoryCue[] = []
       for (const cue of document.cues) {
-        if (shouldRemove(cue)) {
-          this.recordSuppressedSeq(document, cue.sessionId, cue.seq)
-        } else {
-          kept.push(cue)
-        }
+        if (shouldRemove(cue)) this.recordSuppressedSeq(document, cue.sessionId, cue.seq)
+        else kept.push(cue)
       }
       document.cues = kept
     }, signal)
   }
 
-  /**
-   * 等待挂起的线索落盘任务完成。
-   * @returns 在队列清空时解析的 Promise。
-   */
-  async idle(): Promise<void> {
-    while (this.flushing || this.queue.length > 0) {
-      await this.flushTask
-    }
-  }
-
-  /**
-   * 终止挂起队列并触发缓冲级生命周期取消信号。
-   */
-  close(): void {
-    this.lifetime.abort(new Error('memory: cue buffer closed'))
-  }
+  /** 等待挂起的线索落盘任务完成。 */
+  async idle(): Promise<void> { while (this.flushing || this.queue.length > 0) await this.flushTask }
+  /** 终止挂起队列并触发缓冲级生命周期取消信号。 */
+  close(): void { this.lifetime.abort(new Error('memory: cue buffer closed')) }
 }

@@ -1,0 +1,408 @@
+// @vitest-environment jsdom
+import { act, type ComponentProps } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
+import observationRemote from '@deepseek-ai/dsh-avenlo-observation/remote'
+import type { ObservationSettingsView } from '@deepseek-ai/dsh-avenlo-observation/types'
+import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
+import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type { RemoteResult, RemoteStreamHandle, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  SkydiveLauncher,
+  zh,
+  type ObservationUiKey,
+  type SkydiveVoiceBridge,
+  type SkydiveVoicePhase,
+} from '../src/client/index.ts'
+import * as observationUi from '../src/client/index.ts'
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined
+}
+
+type LauncherTranslate = ComponentProps<typeof SkydiveLauncher>['t']
+const tZh: LauncherTranslate = (key: string) => (key in zh ? zh[key as ObservationUiKey] : key)
+
+function makeSettings(
+  enableControl: boolean,
+  counts?: { readonly activeObserveSessions?: number; readonly activeControlSessions?: number },
+): ObservationSettingsView {
+  return {
+    enableControl,
+    ambientEnabled: false,
+    ambientCategory: 'idle',
+    ambientPaused: true,
+    activeObserveSessions: counts?.activeObserveSessions ?? 0,
+    activeControlSessions: counts?.activeControlSessions ?? 0,
+  }
+}
+
+function createPushStream<T>(initial?: T): {
+  readonly stream: RemoteStreamHandle<T, never>
+  readonly push: (next: T) => void
+} {
+  let waiter: ((value: T | undefined) => void) | null = null
+  const queue: T[] = initial === undefined ? [] : [initial]
+  let ended = false
+  return {
+    stream: {
+      send(): void {},
+      end(): void {
+        ended = true
+        waiter?.(undefined)
+        waiter = null
+      },
+      dispose(): void {
+        ended = true
+        waiter?.(undefined)
+        waiter = null
+      },
+      async *[Symbol.asyncIterator](): AsyncIterator<T> {
+        while (true) {
+          if (queue.length > 0) {
+            yield queue.shift() as T
+            continue
+          }
+          if (ended) return
+          const next = await new Promise<T | undefined>((resolve) => {
+            waiter = resolve
+          })
+          if (next === undefined) return
+          yield next
+        }
+      },
+    },
+    push(next: T): void {
+      if (ended) return
+      if (waiter !== null) {
+        const resolve = waiter
+        waiter = null
+        resolve(next)
+      } else {
+        queue.push(next)
+      }
+    },
+  }
+}
+
+describe('SkydiveLauncher & SkydiveFloatingBar', () => {
+  let container: HTMLDivElement
+  let root: Root | undefined
+
+  beforeEach(() => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    container = document.createElement('div')
+    document.body.appendChild(container)
+  })
+
+  afterEach(async () => {
+    if (root !== undefined) {
+      await act(async () => { root?.unmount() })
+      root = undefined
+    }
+    container.remove()
+    vi.restoreAllMocks()
+  })
+
+  type Props = ComponentProps<typeof SkydiveLauncher>
+  const bar = () => document.body.querySelector<HTMLElement>('[data-avenlo-skydive-bar]')
+  const button = (name: 'launcher' | 'primary' | 'stop' | 'exit') => {
+    const element = document.querySelector<HTMLButtonElement>('[data-avenlo-skydive-' + name + ']')
+    if (!element) throw new Error('Missing Skydive ' + name)
+    return element
+  }
+  const click = async (name: Parameters<typeof button>[0]) => {
+    await act(async () => { button(name).click() })
+  }
+  const target = (id: string, running = false) => ({ id, running })
+
+  async function mountCall(overrides: Partial<Props> = {}) {
+    let phase: SkydiveVoicePhase = 'idle'
+    const listeners = new Set<Parameters<SkydiveVoiceBridge['subscribe']>[0]>()
+    const update = (next: SkydiveVoicePhase) => {
+      phase = next
+      for (const listener of listeners) listener(next)
+    }
+    const voice = {
+      getPhase: () => phase,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      connect: vi.fn((_id?: string) => { update('listening') }),
+      toggleMute: vi.fn((_id: string) => { update(phase === 'muted' ? 'listening' : 'muted') }),
+      mute: vi.fn((_id: string) => { update('muted') }),
+      stop: vi.fn(async (_id?: string) => { update('idle') }),
+    } satisfies SkydiveVoiceBridge
+    const stopTask = vi.fn(async (_id: string) => {})
+    const revoke = vi.fn(async () => makeSettings(false))
+    const release = vi.fn()
+    let select!: (target: { id: string; running: boolean }) => void
+    const stream = createPushStream<ObservationSettingsView>()
+    await act(async () => {
+      root = createRoot(container)
+      root.render(<SkydiveLauncher
+        t={tZh}
+        getSettings={async () => makeSettings(true)}
+        watchSettings={() => stream.stream}
+        watchTarget={(listener) => { select = listener; listener(target('a')); return () => {} }}
+        prepareControl={async () => {}}
+        releaseControl={release}
+        setControlEnabled={async enabled => makeSettings(enabled)}
+        revokeAllGlobal={revoke}
+        stopTask={stopTask}
+        voice={voice}
+        {...overrides}
+      />)
+    })
+    await vi.waitFor(() => { expect(button('launcher').disabled).toBe(false) })
+    return { voice, listeners, update, select, stream, stopTask, revoke, release }
+  }
+
+  it('opens one live call, keeps captions read-only, mutes on task stop and hangs up only on exit', async () => {
+    let caption!: (text: string) => void
+    const f = await mountCall({
+      watchPreview: (_, notify) => { caption = notify; return () => {} },
+    })
+    await act(async () => { f.stream.push(makeSettings(true)) })
+    expect(f.voice.connect).not.toHaveBeenCalled()
+    expect(bar()).toBeNull()
+
+    await click('launcher')
+    expect(f.voice.connect).toHaveBeenCalledExactlyOnceWith('a')
+    expect(button('launcher').getAttribute('aria-pressed')).toBe('true')
+    expect(bar()?.dataset.voicePhase).toBe('listening')
+    expect(bar()?.querySelector('input, textarea, [contenteditable], [data-avenlo-skydive-delivery]')).toBeNull()
+    expect(bar()?.querySelector('[data-avenlo-skydive-stop]')).toBeNull()
+    await act(async () => { caption('正在观察浏览器') })
+    expect(bar()?.querySelector('[data-avenlo-skydive-caption]')?.textContent).toBe('正在观察浏览器')
+    await act(async () => {
+      bar()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      f.stream.push(makeSettings(true, { activeControlSessions: 1 }))
+    })
+    expect(f.voice.connect).toHaveBeenCalledOnce()
+    expect(f.stopTask).not.toHaveBeenCalled()
+
+    await click('primary')
+    expect(button('primary').getAttribute('aria-pressed')).toBe('true')
+    expect(bar()?.querySelector('[data-avenlo-skydive-caption]')).toBeNull()
+    await click('primary')
+    expect(button('primary').getAttribute('aria-pressed')).toBe('false')
+    expect(f.voice.toggleMute.mock.calls).toEqual([['a'], ['a']])
+    expect(f.voice.stop).not.toHaveBeenCalled()
+
+    await act(async () => { f.select(target('a', true)) })
+    await click('stop')
+    expect(f.voice.mute).toHaveBeenCalledExactlyOnceWith('a')
+    expect(f.stopTask).toHaveBeenCalledExactlyOnceWith('a', expect.any(AbortSignal))
+    expect(f.voice.stop).not.toHaveBeenCalled()
+    expect(f.release).not.toHaveBeenCalled()
+    expect(bar()?.dataset.voicePhase).toBe('muted')
+    expect(f.voice.connect).toHaveBeenCalledOnce()
+    await click('exit')
+    expect(f.voice.stop).toHaveBeenCalledExactlyOnceWith('a')
+    expect(f.release).toHaveBeenCalledExactlyOnceWith('a')
+    expect(f.revoke).not.toHaveBeenCalled()
+    expect(bar()).toBeNull()
+    expect(f.listeners.size).toBe(0)
+  })
+
+  it('requires an explicit retry after a failed call and does not fall back to typing', async () => {
+    const f = await mountCall()
+    await click('launcher')
+    await act(async () => { f.update('error'); f.stream.push(makeSettings(true)) })
+    expect(f.voice.connect).toHaveBeenCalledOnce()
+    expect(bar()?.querySelector('input, textarea, [contenteditable]')).toBeNull()
+    expect(button('primary').getAttribute('aria-label')).toBe(zh.skydiveRetryCall)
+    await click('primary')
+    expect(f.voice.connect.mock.calls).toEqual([['a'], ['a']])
+    expect(f.voice.toggleMute).not.toHaveBeenCalled()
+    expect(bar()?.dataset.voicePhase).toBe('listening')
+  })
+
+  it('keeps a failed hangup and cancellation pinned to the old controller after switching views', async () => {
+    const f = await mountCall()
+    await click('launcher')
+    f.voice.stop.mockRejectedValueOnce(new Error('stop not confirmed'))
+    await click('exit')
+    expect(bar()?.querySelector('[role="alert"]')?.textContent).toContain(zh.skydiveExitFailed)
+    expect(button('primary').disabled).toBe(true)
+    expect(button('exit').disabled).toBe(false)
+    expect(f.release).not.toHaveBeenCalled()
+    await act(async () => { f.select(target('b', true)) })
+    await click('exit')
+    expect(f.stopTask.mock.calls.map(([id]) => id)).toEqual(['a', 'a'])
+    expect(f.voice.stop.mock.calls).toEqual([['a'], ['a']])
+    expect(f.release).toHaveBeenCalledExactlyOnceWith('a')
+    expect(f.revoke).not.toHaveBeenCalled()
+    expect(bar()).toBeNull()
+  })
+
+  it('opens by shortcut, exits on double Escape, and stops if control is disabled externally', async () => {
+    const f = await mountCall()
+    const key = async (value: string, code = value) => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', {
+          key: value, code, ctrlKey: code === 'Space', shiftKey: code === 'Space', bubbles: true,
+        }))
+      })
+    }
+    await key(' ', 'Space')
+    expect(f.voice.connect).toHaveBeenCalledExactlyOnceWith('a')
+    await key('Escape')
+    expect(f.voice.stop).not.toHaveBeenCalled()
+    await key('Escape')
+    expect(f.revoke).toHaveBeenCalledOnce()
+    expect(f.voice.stop).toHaveBeenCalledOnce()
+    expect(bar()).toBeNull()
+    await click('launcher')
+    await act(async () => { f.stream.push(makeSettings(false)) })
+    expect(f.voice.stop).toHaveBeenCalledTimes(2)
+    expect(bar()).toBeNull()
+  })
+
+  it('cancels stale pending launches and keeps active Skydive sessions alive across sidebar chat switches until explicit exit', async () => {
+    const opening = Promise.withResolvers<undefined>()
+    const prepareControl = vi.fn(async (_id: string, _signal: AbortSignal) => {}).mockImplementationOnce(() => opening.promise)
+    const f = await mountCall({ prepareControl })
+    await click('launcher')
+    await act(async () => { f.select(target('b')); f.select(target('a')); opening.resolve(undefined) })
+    expect(prepareControl.mock.calls[0]?.[1].aborted).toBe(true)
+    expect(f.voice.connect).not.toHaveBeenCalled()
+    expect(bar()).toBeNull()
+    await click('launcher')
+    expect(f.voice.connect).toHaveBeenCalledExactlyOnceWith('a')
+    // Switching main-view chat in sidebar MUST NOT tear down the active Skydive session
+    await act(async () => { f.select(target('b', true)) })
+    expect(f.voice.stop).not.toHaveBeenCalled()
+    expect(bar()).not.toBeNull()
+    expect(button('primary').disabled).toBe(false)
+    // Explicit exit stops the session (holding ownership if stopTask fails once until confirmed)
+    f.stopTask.mockRejectedValueOnce(new Error('not confirmed'))
+    await click('exit')
+    expect(f.voice.stop).toHaveBeenCalledExactlyOnceWith('a')
+    expect(button('primary').disabled).toBe(true)
+    await click('exit')
+    expect(f.stopTask.mock.calls.map(([id]) => id)).toEqual(['a', 'a'])
+    expect(f.revoke).not.toHaveBeenCalled()
+    expect(f.voice.connect).toHaveBeenCalledOnce()
+    expect(bar()).toBeNull()
+    await click('launcher')
+    expect(f.voice.connect).toHaveBeenLastCalledWith('b')
+  })
+
+  it('ignores an open response from a disconnected host and permits another attempt', async () => {
+    let reset!: () => void
+    const opening = Promise.withResolvers<undefined>()
+    const prepareControl = vi.fn(async () => {}).mockImplementationOnce(() => opening.promise)
+    const f = await mountCall({ prepareControl, subscribeReset: (listener) => { reset = listener; return () => {} } })
+    await click('launcher')
+    await act(async () => { reset() })
+    await act(async () => { opening.resolve(undefined) })
+    expect(bar()).toBeNull()
+    expect(f.voice.connect).not.toHaveBeenCalled()
+    await click('launcher')
+    expect(prepareControl).toHaveBeenCalledTimes(2)
+    expect(f.voice.connect).toHaveBeenCalledExactlyOnceWith('a')
+    expect(bar()).not.toBeNull()
+  })
+
+  it('routes satellite controls only to the current call and never duplicates the web bar', async () => {
+    type Bridge = NonNullable<Props['desktop']>
+    let actOnDesktop!: Parameters<Bridge['subscribe']>[0]
+    const sync = vi.fn(async (_state: Parameters<Bridge['sync']>[0]) => ({ available: true, shortcut: true }))
+    const f = await mountCall({ desktop: { sync, subscribe: (listener) => { actOnDesktop = listener; return () => {} } } })
+    await act(async () => { actOnDesktop({ type: 'toggle' }) })
+    expect(f.voice.connect).toHaveBeenCalledExactlyOnceWith('a')
+    expect(bar()).toBeNull()
+    expect(sync.mock.calls.at(-1)?.[0]).toMatchObject({ enabled: true, sessionId: 'a', voicePhase: 'listening' })
+    await act(async () => {
+      actOnDesktop({ type: 'voice', sessionId: 'stale' })
+      actOnDesktop({ type: 'stop', sessionId: 'stale' })
+    })
+    expect(f.voice.toggleMute).not.toHaveBeenCalled()
+    expect(f.stopTask).not.toHaveBeenCalled()
+    await act(async () => { actOnDesktop({ type: 'voice', sessionId: 'a' }) })
+    await act(async () => { actOnDesktop({ type: 'stop', sessionId: 'a' }) })
+    expect(f.voice.toggleMute).toHaveBeenCalledExactlyOnceWith('a')
+    expect(f.voice.mute).toHaveBeenCalledExactlyOnceWith('a')
+    expect(f.voice.stop).not.toHaveBeenCalled()
+    await act(async () => { actOnDesktop({ type: 'exit' }) })
+    expect(f.voice.stop).toHaveBeenCalledExactlyOnceWith('a')
+    expect(f.voice.connect).toHaveBeenCalledOnce()
+  })
+
+  it('registers SkydiveLauncher in sidebar.footer.action (order 10) with zero duplicate composer toggle', async () => {
+    const ctx = new Context()
+    const ok = <T,>(value: T): Promise<RemoteResult<T>> => Promise.resolve({ ok: true, value })
+
+    class AvenloObservationNamespace extends Service {
+      readonly status = () => ok({ active: false, observeTargets: [], controlTargets: [], lastTarget: null, updatedAt: null })
+      readonly watch = () => createPushStream().stream
+      readonly revoke = () => ok({ active: false, observeTargets: [], controlTargets: [], lastTarget: null, updatedAt: null })
+      readonly getSettings = () => ok(makeSettings(false))
+      readonly watchSettings = () => createPushStream(makeSettings(false)).stream
+      readonly setControlEnabled = (enabled: boolean) => ok(makeSettings(enabled))
+      readonly setAmbientEnabled = () => ok({ active: false, observeTargets: [], controlTargets: [], lastTarget: null, updatedAt: null })
+      readonly revokeAllGlobal = () => ok(makeSettings(false))
+      constructor(owner: Context) {
+        super(owner, 'remote.avenloObservation')
+      }
+    }
+
+    class AvenloPracticeNamespace extends Service {
+      readonly watchStatus = async function* () { yield { active: false, protectedGlobs: [], updatedAt: null } }
+      readonly clear = async () => ({ ok: true, value: { active: false, protectedGlobs: [], updatedAt: null } })
+      constructor(owner: Context) {
+        super(owner, 'remote.avenloPractice')
+      }
+    }
+
+    class RemoteService extends Service {
+      constructor() { super(ctx, 'remote') }
+      async $mount(contribution: TypertRemoteContribution) {
+        const isObservation = contribution.package === observationRemote.package
+        const subFiber = ctx.plugin({
+          name: isObservation ? 'remote.avenloObservation' : 'remote.avenloPractice',
+          apply(subCtx) {
+            if (isObservation) new AvenloObservationNamespace(subCtx)
+            else new AvenloPracticeNamespace(subCtx)
+          },
+        })
+        await subFiber
+        return async () => { await subFiber.dispose() }
+      }
+    }
+
+    new RemoteService()
+    ctx.provide('locale', new LocaleRuntime(ctx))
+    await ctx.plugin(SlotRegistry)
+    const slots = ctx.get('slots') as SlotRegistry
+    slots.register({
+      name: 'root',
+      children: {
+        'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+        'conversation.input.right': { kind: 'list', scope: 'session' },
+        'sidebar.footer.action': { kind: 'list', scope: 'root' },
+        'shell.overlay': { kind: 'list', scope: 'root' },
+        'settings.section': { kind: 'list', scope: 'root' },
+      },
+    } as never, () => null)
+
+    const fiber = ctx.plugin(observationUi)
+    try {
+      await fiber
+      await vi.waitFor(() => {
+        const footerEntries = slots.entries('sidebar.footer.action')
+        const entry = footerEntries.find(item => item.options.id === 'avenlo-skydive-launcher')
+        expect(entry?.component).toBe(SkydiveLauncher)
+        expect(entry?.options.order).toBe(10)
+        expect(slots.entries('conversation.input.right').find(item => item.options.id === 'avenlo-computer-control')).toBeUndefined()
+      })
+    } finally {
+      await fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+})

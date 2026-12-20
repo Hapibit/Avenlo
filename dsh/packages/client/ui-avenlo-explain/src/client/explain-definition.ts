@@ -105,7 +105,7 @@ function applyChunkMatch(previous: ExplainNodeState | undefined, match: Conversa
       },
     }
   }
-  if (previous.call.phase !== 'preparing') return previous
+  if (previous.call.phase !== 'preparing' || chunk.argumentsDelta.length === 0) return previous
   return {
     call: {
       phase: 'preparing',
@@ -161,15 +161,82 @@ function fallbackResultState(
 }
 
 const MAX_PREPARING_EXPLAIN_CALLS = 256
-const preparingExplainCallIds = new Set<string>()
 
-function trackPreparingExplainCallId(callId: string): void {
-  if (preparingExplainCallIds.has(callId)) return
-  if (preparingExplainCallIds.size >= MAX_PREPARING_EXPLAIN_CALLS) {
-    const oldest = preparingExplainCallIds.values().next().value
-    if (oldest !== undefined) preparingExplainCallIds.delete(oldest)
+interface PreparingExplainEntry {
+  readonly callId: string
+  readonly turn: number
+  readonly step: number
+  readonly sessionKey: string | undefined
+}
+
+const preparingExplainCalls = new Map<string, PreparingExplainEntry>()
+const closedByBlockEndCounts = new Map<string, number>()
+const settledByCallCounts = new Map<string, number>()
+
+function readOptionalEventSessionKey(event: object): string | undefined {
+  const raw: unknown = Reflect.get(event, 'sessionId')
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined
+}
+
+function buildPreparingStreamKey(
+  sessionKey: string | undefined,
+  attemptId: unknown,
+  turn: number,
+  step: number,
+  callId: string,
+): string {
+  return `${sessionKey ?? ''}\0${String(attemptId)}\0${String(turn)}\0${String(step)}\0${callId}`
+}
+
+function buildTurnStepCallKey(turn: number, step: number, callId: string): string {
+  return `${String(turn)}\0${String(step)}\0${callId}`
+}
+
+function incrementBoundedCounter(map: Map<string, number>, key: string): void {
+  const nextCount = (map.get(key) ?? 0) + 1
+  if (!map.has(key) && map.size >= MAX_PREPARING_EXPLAIN_CALLS) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
   }
-  preparingExplainCallIds.add(callId)
+  map.set(key, nextCount)
+}
+
+function consumeBoundedCounter(map: Map<string, number>, key: string): boolean {
+  const current = map.get(key) ?? 0
+  if (current <= 0) return false
+  if (current === 1) map.delete(key)
+  else map.set(key, current - 1)
+  return true
+}
+
+function trackPreparingExplainCall(streamKey: string, entry: PreparingExplainEntry): void {
+  if (preparingExplainCalls.has(streamKey)) {
+    preparingExplainCalls.delete(streamKey)
+  } else if (preparingExplainCalls.size >= MAX_PREPARING_EXPLAIN_CALLS) {
+    const oldest = preparingExplainCalls.keys().next().value
+    if (oldest !== undefined) preparingExplainCalls.delete(oldest)
+  }
+  preparingExplainCalls.set(streamKey, entry)
+}
+
+function deleteOneMatchingPreparingCall(
+  sessionKey: string | undefined,
+  turn: number,
+  step: number,
+  callId: string,
+): boolean {
+  for (const [key, entry] of preparingExplainCalls) {
+    if (
+      entry.callId === callId
+      && entry.turn === turn
+      && entry.step === step
+      && (sessionKey === undefined || entry.sessionKey === undefined || entry.sessionKey === sessionKey)
+    ) {
+      preparingExplainCalls.delete(key)
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -181,40 +248,59 @@ export const explainWidgetDefinition: ConversationNodeDefinition<ExplainNodeStat
   target: 'chat',
   match(event) {
     if (event.type === 'assistant/live-chunk') {
-      const chunk = event.data.chunk
+      const sessionKey = readOptionalEventSessionKey(event)
+      const { attemptId, turn, step, chunk } = event.data
       if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
         const callId = String(chunk.block.id)
-        preparingExplainCallIds.delete(callId)
+        const streamKey = buildPreparingStreamKey(sessionKey, attemptId, turn, step, callId)
+        const deleted = preparingExplainCalls.delete(streamKey)
+        if (deleted && chunk.block.name === EXPLAIN_WIDGET_TOOL_NAME) {
+          incrementBoundedCounter(closedByBlockEndCounts, buildTurnStepCallKey(turn, step, callId))
+        }
         return chunk.block.name === EXPLAIN_WIDGET_TOOL_NAME
           ? { id: callId, role: 'start' }
           : null
       }
       if (chunk.type === 'tool-call-delta') {
         const callId = String(chunk.id)
+        const streamKey = buildPreparingStreamKey(sessionKey, attemptId, turn, step, callId)
         if (chunk.name !== undefined && chunk.name !== '') {
           if (chunk.name === EXPLAIN_WIDGET_TOOL_NAME) {
-            trackPreparingExplainCallId(callId)
+            trackPreparingExplainCall(streamKey, { callId, turn, step, sessionKey })
             return { id: callId, role: 'start' }
           }
-          preparingExplainCallIds.delete(callId)
+          preparingExplainCalls.delete(streamKey)
           return null
         }
-        return preparingExplainCallIds.has(callId)
+        return preparingExplainCalls.has(streamKey)
           ? { id: callId, role: 'update' }
           : null
       }
       return null
     }
     if (event.type === 'tool/call') {
+      if (event.data.name !== EXPLAIN_WIDGET_TOOL_NAME) return null
+      const sessionKey = readOptionalEventSessionKey(event)
       const callId = String(event.data.callId)
-      preparingExplainCallIds.delete(callId)
-      return event.data.name === EXPLAIN_WIDGET_TOOL_NAME
-        ? { id: callId, role: 'start' }
-        : null
+      const turnStepKey = buildTurnStepCallKey(event.data.turn, event.data.step, callId)
+      const closedEarlier = consumeBoundedCounter(closedByBlockEndCounts, turnStepKey)
+      const removedActive = !closedEarlier
+        && deleteOneMatchingPreparingCall(sessionKey, event.data.turn, event.data.step, callId)
+      if (closedEarlier || removedActive) {
+        incrementBoundedCounter(settledByCallCounts, turnStepKey)
+      }
+      return { id: callId, role: 'start' }
     }
     if (event.type === 'tool/result' && isAppendSurfaceEvent(event)) {
+      const sessionKey = readOptionalEventSessionKey(event)
       const callId = String(event.data.message.source.callId)
-      preparingExplainCallIds.delete(callId)
+      const turnStepKey = buildTurnStepCallKey(event.data.turn, event.data.step, callId)
+      const settledByCall = consumeBoundedCounter(settledByCallCounts, turnStepKey)
+      if (!settledByCall && parseExplainWidgetMeta(event.data.meta) !== null) {
+        if (!consumeBoundedCounter(closedByBlockEndCounts, turnStepKey)) {
+          deleteOneMatchingPreparingCall(sessionKey, event.data.turn, event.data.step, callId)
+        }
+      }
       return { id: callId, role: 'update' }
     }
     return null

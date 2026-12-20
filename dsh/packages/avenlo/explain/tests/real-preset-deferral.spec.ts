@@ -85,6 +85,7 @@ class MockAdapter extends LlmAdapter {
 async function bootRealPresetRuntime(
   cleanups: (() => Promise<void> | void)[],
   deferralConfig: AvenloToolDeferralConfig,
+  options: { readonly enableObservationControl?: boolean } = {},
 ) {
   const repoRoot = resolve(fileURLToPath(new URL('../../../..', import.meta.url)))
   const tempHome = mkdtempSync(join(tmpdir(), 'dsh-explain-preset-'))
@@ -156,7 +157,22 @@ async function bootRealPresetRuntime(
   await ctx.plugin(AvenloGraph)
   await ctx.plugin(AvenloCompanion)
   await ctx.plugin(AvenloPet, { autoProvisionBuiltin: true })
-  await ctx.plugin(AvenloObservation, { enableControl: false })
+  if (options.enableObservationControl === true) {
+    ctx.provide('avenloObservationBackend', {
+      supportsZoom: true,
+      listWindows: async () => [],
+      inspectScreen: async () => ({ target: 'screen', windows: [] }),
+      zoomRegion: async () => ({
+        target: 'screen',
+        cropRect: { x: 0, y: 0, width: 100, height: 100 },
+        imageWidth: 100,
+        imageHeight: 100,
+        screenshotPng: Buffer.alloc(0),
+      }),
+      performAction: async () => ({ performed: 'click' }),
+    } as never)
+  }
+  await ctx.plugin(AvenloObservation, { enableControl: options.enableObservationControl === true })
   await ctx.plugin(explainPlugin)
   await ctx.plugin(AvenloPractice)
 
@@ -183,7 +199,7 @@ describe('real booted standard & super-agent preset deferral integration', () =>
     for (const fn of cleanups.splice(0).reverse()) await fn()
   })
 
-  it('achieves >= 90% Turn-1 schema reduction on real standard & super-agent agents and supports 1-hop activation', async () => {
+  it('achieves >= 80% Turn-1 schema reduction on real standard & super-agent agents and supports 1-hop activation', async () => {
     const fullRuntime = await bootRealPresetRuntime(cleanups, { enabled: false })
     const deferredRuntime = await bootRealPresetRuntime(cleanups, { enabled: true })
 
@@ -216,17 +232,17 @@ describe('real booted standard & super-agent preset deferral integration', () =>
         console.log(`  EAGER ${s.name.padEnd(28)} ${String(jsonBytes(s)).padStart(5)} B`)
       }
 
-      // Full mounted toolset: 69 tools (~69.9 KB); Turn-1 keeps core file coding,
-      // memory search, discovery search, and own-scoped subagent (<= 8 tools, >= 90% reduction).
+      // Full mounted toolset: 76+ tools (~81 KB); Turn-1 keeps core file coding,
+      // core memory (search/remember/correct), discovery search, and own-scoped subagent (<= 10 tools, >= 80% reduction).
       expect(fullSchemas.length).toBeGreaterThanOrEqual(69)
       expect(staticReport.deferredTools).toBeGreaterThanOrEqual(62)
-      expect(turn1Schemas.length).toBeLessThanOrEqual(8)
-      expect(savedPercent).toBeGreaterThanOrEqual(90)
+      expect(turn1Schemas.length).toBeLessThanOrEqual(10)
+      expect(savedPercent).toBeGreaterThanOrEqual(80)
 
-      // Essential file coding, Turn-1 memory recall, and discovery search stay eager.
+      // Essential file coding, Turn-1 memory recall/write/correct, and discovery search stay eager.
       for (const eagerName of [
         'read', 'write', 'edit', 'glob', 'grep',
-        AVENLO_TOOLS_SEARCH_NAME, 'avenlo_memory_search',
+        AVENLO_TOOLS_SEARCH_NAME, 'avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct',
       ]) {
         expect(turn1Names).toContain(eagerName)
       }
@@ -240,7 +256,7 @@ describe('real booted standard & super-agent preset deferral integration', () =>
         'workflow', 'subagent_fork', 'send_message', 'interrupt_agent', 'list_agents',
         'present', 'web_fetch', 'web_search', 'job_output', 'job_list', 'job_kill',
         'skill', 'working_directory',
-        'avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_memory_index',
+        'avenlo_memory_draft', 'avenlo_memory_forget', 'avenlo_memory_index',
         'avenlo_kb_search', 'avenlo_kb_read', 'avenlo_kb_outline',
         'avenlo_graph_patch', 'avenlo_explain_widget', 'avenlo_readonly_ptc', 'avenlo_companion_mood', 'avenlo_pet_action',
       ]) {
@@ -255,7 +271,7 @@ describe('real booted standard & super-agent preset deferral integration', () =>
       for (const [query, category, expectedName] of [
         ['提问 用户确认', 'general', 'ask_user_question'],
         ['待办 清单', 'general', 'todo_write'],
-        ['记住 偏好', 'memory', 'avenlo_memory_remember'],
+        ['忘记 删除记忆', 'memory', 'avenlo_memory_forget'],
         ['定时提醒', 'schedule', 'schedule_create'],
         ['画图', 'graph', 'avenlo_graph_patch'],
         ['滑块 实验台', 'explain', 'avenlo_explain_widget'],
@@ -498,5 +514,119 @@ describe('real booted standard & super-agent preset deferral integration', () =>
     const stdHeaders = stdHandle.agent.session.snapshotEvents().filter(e => e.type === 'request/header')
     expect(stdHeaders.every(h => h.data.startsSeries !== true)).toBe(true)
     await stdHandle.dispose()
+  }, 30_000)
+
+  it('keeps Turn 1 -> Turn 4 KV-cache prefix monotonic (never demotes Turn-1 prewarmed tools) on qwen-plus (undefined) and deepseek-flash (addition-only)', async () => {
+    const runtime = await bootRealPresetRuntime(cleanups, { enabled: true, prewarmTtlTurns: 2 })
+
+    for (const [provider, model, adapter] of [
+      ['aliyun-bailian', 'qwen-plus', runtime.bailianAdapter],
+      ['deepseek-official', 'deepseek-flash', runtime.deepseekAdapter],
+    ] as const) {
+      const startIndex = adapter.requests.length
+      const handle = await runtime.ctx.agents.create({
+        sessionId: SessionId(`kv-turn4-${model}`),
+        agentOptions: { provider, model },
+        meta: { cwd: runtime.repoRoot },
+        setup: async (agentCtx) => { await runtime.ctx.agentPresets.mount(agentCtx, 'standard') },
+      })
+      const agent = handle.agent
+
+      for (const prompt of ['帮我画个流程图理清一下模块关系', '继续分析一下细节', '再整理一下模块边界', '给出最终结论']) {
+        agent.followup(createUserMessage({
+          content: [{ type: 'text', text: prompt }],
+          source: { kind: 'user' },
+        }))
+        await agent.whenIdle()
+      }
+
+      const requests = adapter.requests.slice(startIndex)
+      expect(requests).toHaveLength(4)
+      const turn1Tools = requests[0]?.tools?.map(t => t.name) ?? []
+      expect(turn1Tools).toContain('avenlo_graph_write')
+      for (const req of requests.slice(1)) {
+        expect(req.system).toBe(requests[0]?.system)
+        expect(req.tools?.map(t => t.name)).toEqual(turn1Tools)
+      }
+      const headers = agent.session.snapshotEvents().filter(e => e.type === 'request/header')
+      expect(headers).toHaveLength(1)
+      expect(headers[0]?.data.startsSeries).toBeUndefined()
+      await handle.dispose()
+    }
+  }, 30_000)
+
+  it('preserves all 5 Skydive tools across multi-turn Skydive -> turn/end -> Skydive -> ordinary -> Skydive with deferral mounted', async () => {
+    const runtime = await bootRealPresetRuntime(cleanups, { enabled: true }, { enableObservationControl: true })
+    let activeMessageId: string | undefined
+    runtime.ctx.provide('avenloVoicePresence', {
+      currentSkydiveInstruction: (_sessionId: string, messageId: string) => (
+        messageId === activeMessageId ? '打开我的谷歌浏览器' : undefined
+      ),
+    } as never)
+
+    const startIndex = runtime.deepseekAdapter.requests.length
+    const handle = await runtime.ctx.agents.create({
+      sessionId: SessionId('skydive-multi-turn-deferral'),
+      agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      meta: { cwd: runtime.repoRoot },
+      setup: async (agentCtx) => { await runtime.ctx.agentPresets.mount(agentCtx, 'standard') },
+    })
+    const agent = handle.agent
+    const expectedSkydiveTools = [
+      'avenlo_observe_act',
+      'avenlo_observe_clear',
+      'avenlo_observe_screen',
+      'avenlo_observe_windows',
+      'avenlo_observe_zoom',
+    ]
+
+    const sendSkydiveTurn = async (text: string) => {
+      const msg = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'avenlo-voice', skydive: true } as never,
+      })
+      activeMessageId = String(msg.id)
+      agent.followup(msg)
+      await agent.whenIdle()
+    }
+
+    // Turn 1: Skydive voice turn
+    await sendSkydiveTurn('来。')
+    // Turn 2: Second Skydive voice turn (previously lost act/screen/zoom/clear on Turn 1 turn/end reentrant append!)
+    await sendSkydiveTurn('打开我的谷歌浏览器')
+    // Turn 3: Ordinary non-Skydive turn
+    activeMessageId = undefined
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: '刚才聊到哪了' }],
+      source: { kind: 'user' },
+    }))
+    await agent.whenIdle()
+    // Turn 4: Return to Skydive voice turn
+    await sendSkydiveTurn('点一下地址栏')
+
+    const requests = runtime.deepseekAdapter.requests.slice(startIndex)
+    expect(requests).toHaveLength(4)
+
+    for (const idx of [0, 1, 3] as const) {
+      const toolNames = (requests[idx]?.tools?.map(t => t.name) ?? []).sort()
+      expect(toolNames, `Skydive turn #${String(idx + 1)} tools`).toEqual(expectedSkydiveTools)
+      const sysText = JSON.stringify(requests[idx]?.messages.filter(m => m.role === 'system').at(-1)?.content ?? [])
+      expect(sysText, `Skydive turn #${String(idx + 1)} prompt`).toContain('Skydive 桌面专用模式')
+      expect(sysText, `Skydive turn #${String(idx + 1)} prompt`).not.toContain('当前前台控制不可用')
+    }
+
+    // Ordinary Turn 3 must restore normal eager tools and keep all observation tools in the deferred catalog.
+    const turn3Tools = requests[2]?.tools?.map(t => t.name) ?? []
+    expect(turn3Tools).toContain('read')
+    expect(turn3Tools).toContain(AVENLO_TOOLS_SEARCH_NAME)
+    expect(turn3Tools).not.toContain('avenlo_observe_act')
+
+    const deferral = runtime.ctx.get('avenloToolDeferral') as AvenloToolDeferralService
+    const deferredNamesAfter = deferral.listDeferredTools(agent).map(t => t.name)
+    for (const obsTool of expectedSkydiveTools) {
+      expect(deferredNamesAfter).toContain(obsTool)
+    }
+
+    await handle.dispose()
   }, 30_000)
 })

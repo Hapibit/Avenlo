@@ -1,14 +1,21 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { writeFileSync } from 'node:fs'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as companion from '../src/index.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
+import { clearCompanionIoCache, readTextStatCached } from '../src/json-io-cache.ts'
 import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
+import { restoreBaselineRecord, saveBaselineRecord } from '../src/store-persistence.ts'
+import { withCompanionFileLock } from '../src/storage-locks.ts'
 import { CompanionStore } from '../src/store.ts'
 
 class DiaryStubAdapter extends LlmAdapter {
@@ -139,5 +146,160 @@ describe('companion backend hardening regressions', () => {
     await expect(store.setPosture(sid, { label: '认真简洁', constraints: ['直接给结论'] })).resolves.toBeUndefined()
     expect(store.snapshot(sid).posture).toEqual({ label: '认真简洁', constraints: ['直接给结论'] })
     store.dispose()
+  })
+
+  it('rolls back mood.json, vitals.json, and in-memory state when recordPetInteraction fails during body counter write', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-pet-rollback-'))
+    cleanupDirs.push(dir)
+    const personaPath = join(dir, 'persona.json')
+    const store = await CompanionStore.open(personaPath)
+    const sid = SessionId('pet-rollback-session')
+    await store.attachSession(sid)
+    await store.updateBody({ enabled: true }, new AbortController().signal)
+
+    const moodBefore = await readFile(join(dir, 'mood.json'), 'utf8')
+    const vitalsBefore = await readFile(join(dir, 'vitals.json'), 'utf8')
+    const bodyBefore = await readFile(join(dir, 'body.json'), 'utf8')
+    const snapBefore = store.snapshot(sid)
+    const moodRevBefore: unknown = Reflect.get(store, 'moodRevision')
+
+    const bodyInternal = Reflect.get(store, 'body') as {
+      recordInteractionCount: (...args: unknown[]) => Promise<void>
+    }
+    const origRecord = bodyInternal.recordInteractionCount.bind(bodyInternal)
+    bodyInternal.recordInteractionCount = async () => {
+      throw new Error('injected body counter failure')
+    }
+
+    await expect(store.recordPetInteraction(sid, 'petting', () => true, new AbortController().signal)).rejects.toThrow('injected body counter failure')
+    expect(await readFile(join(dir, 'mood.json'), 'utf8')).toBe(moodBefore)
+    expect(store.snapshot(sid).mood).toEqual(snapBefore.mood)
+    expect(Reflect.get(store, 'moodRevision')).toBe(moodRevBefore)
+
+    await expect(store.recordPetInteraction(sid, 'feed', () => true, new AbortController().signal)).rejects.toThrow('injected body counter failure')
+    expect(await readFile(join(dir, 'vitals.json'), 'utf8')).toBe(vitalsBefore)
+    expect(await readFile(join(dir, 'body.json'), 'utf8')).toBe(bodyBefore)
+    expect(Reflect.get(store, 'moodRevision')).toBe(moodRevBefore)
+
+    bodyInternal.recordInteractionCount = origRecord
+    store.dispose()
+  })
+
+  it('preserves vibeProactivityOverride when updatePersona fails validation and clears it only after commit', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-proactivity-override-'))
+    cleanupDirs.push(dir)
+    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    try {
+      await store.setVibePreset('focus-silent', undefined, { preserveSilent: true })
+      expect(store.proactivity()).toBe(0)
+
+      await expect(store.updatePersona({ name: '', style: { proactivity: 42 } })).rejects.toThrow()
+      expect(store.proactivity()).toBe(0)
+
+      await expect(store.updatePersona({ style: { proactivity: 42 } })).resolves.toBeUndefined()
+      expect(store.proactivity()).toBe(42)
+    } finally {
+      store.dispose()
+    }
+  })
+
+  it('avoids stale reads from readTextStatCached during rapid same-length in-place overwrites', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-racy-read-'))
+    cleanupDirs.push(dir)
+    const filePath = join(dir, 'racy.json')
+    clearCompanionIoCache()
+    let staleReads = 0
+    try {
+      for (let index = 0; index < 200; index += 1) {
+        const expected = `{"seq":"${String(index).padStart(4, '0')}"}\n`
+        writeFileSync(filePath, expected, 'utf8')
+        const observed = await readTextStatCached(filePath)
+        if (observed !== expected) staleReads += 1
+      }
+      expect(staleReads).toBe(0)
+    } finally {
+      clearCompanionIoCache()
+    }
+  })
+
+  it('fails closed on persona, globalCurrent, current, and setGrowthEnabled when invocation principal is missing', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-remote-fail-closed-'))
+    cleanupDirs.push(dir)
+    vi.stubEnv('DSH_HOME', dir)
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(companion)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('remote-auth-root'), { provider: 'mock', model: 'mock' })
+    const rawUi = ctx.get('avenloCompanionUi')
+    expect(rawUi).toBeDefined()
+    if (rawUi === undefined) return
+    const sig = new AbortController().signal
+    try {
+      expect(() => rawUi.persona(sig)).toThrow(/仅拥有者|owner/)
+      expect(() => rawUi.globalCurrent(sig)).toThrow(/仅拥有者|owner/)
+      expect(() => rawUi.current(agent, sig)).toThrow(/仅拥有者|owner/)
+      await expect(rawUi.setGrowthEnabled(agent, false, sig)).rejects.toThrow(/仅拥有者|owner/)
+
+      const invocation: RemoteInvocation = {
+        request: { namespace: 'avenloCompanion', method: 'globalCurrent', args: {} },
+        service: 'avenloCompanionUi',
+        peer: { id: 'hardening-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal: sig, dispose: async () => {} },
+        signal: sig,
+        uplink: <In>(): AsyncIterable<In> => ({
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        }),
+      }
+      const ownerUi = ctx.extend({ invocation }).avenloCompanionUi
+      expect(ownerUi.persona(sig).name).toBeTruthy()
+      expect(ownerUi.globalCurrent(sig).persona.name).toBeTruthy()
+      expect(ownerUi.current(agent, sig).persona.name).toBeTruthy()
+      await expect(ownerUi.setGrowthEnabled(agent, false, sig)).resolves.toEqual({ enabled: false })
+    } finally {
+      await ctx.fiber.dispose()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('acquires persona.json lock before persona-baseline.json lock in both saveBaselineRecord and restoreBaselineRecord', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-baseline-lock-order-'))
+    cleanupDirs.push(dir)
+    const personaPath = join(dir, 'persona.json')
+    const baselinePath = join(dir, 'persona-baseline.json')
+    const store = await CompanionStore.open(personaPath)
+    try {
+      await saveBaselineRecord(personaPath)
+
+      await withCompanionFileLock(personaPath, async () => {
+        const ac1 = new AbortController()
+        setTimeout(() => { ac1.abort(new Error('save-blocked-on-persona-lock')) }, 30)
+        await expect(saveBaselineRecord(personaPath, ac1.signal)).rejects.toMatchObject({ name: 'AbortError' })
+
+        const ac2 = new AbortController()
+        setTimeout(() => { ac2.abort(new Error('restore-blocked-on-persona-lock')) }, 30)
+        await expect(restoreBaselineRecord(personaPath, () => {}, ac2.signal)).rejects.toMatchObject({ name: 'AbortError' })
+
+        const entries = await readdir(dir)
+        expect(entries.some(entry => entry.includes('persona-baseline.json') && entry.includes('lock'))).toBe(false)
+      })
+
+      for (const run of [
+        (signal: AbortSignal) => saveBaselineRecord(personaPath, signal),
+        (signal: AbortSignal) => restoreBaselineRecord(personaPath, () => {}, signal),
+      ]) {
+        await withCompanionFileLock(baselinePath, async () => {
+          const ac = new AbortController()
+          const task = run(ac.signal).catch((error: unknown) => error)
+          await new Promise(resolve => setTimeout(resolve, 40))
+          const entriesDuring = await readdir(dir)
+          ac.abort(new Error('release-baseline-wait'))
+          await task
+          expect(entriesDuring.some(entry => entry.includes('persona.json') && entry.includes('lock'))).toBe(true)
+        })
+      }
+    } finally {
+      store.dispose()
+    }
   })
 })

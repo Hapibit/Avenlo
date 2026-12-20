@@ -76,8 +76,15 @@ function planProjectionToJson(plan: LivePlanProjectionShape): JsonValue {
   return normalizePlanProjection(plan)
 }
 
-function readPlanModeSeam(ctx: Context): PlanModeServiceSeam | undefined {
+function readPlanModeSeam(ctx: Context, agent?: Agent): PlanModeServiceSeam | undefined {
   const getter = ctx as { get(name: string): unknown }
+  if (agent !== undefined) {
+    const presets = getter.get('agentPresets') as { serviceFor?: (a: Agent, name: string) => unknown } | undefined
+    if (typeof presets?.serviceFor === 'function') {
+      const scoped = presets.serviceFor(agent, 'planMode')
+      return typeof scoped === 'object' && scoped !== null ? scoped : undefined
+    }
+  }
   const candidate = getter.get('planMode')
   if (typeof candidate !== 'object' || candidate === null) return undefined
   return candidate
@@ -101,7 +108,7 @@ export function enrichLiveProjectionSnapshot(
   const rawPlan = (snapshot.values as Readonly<Record<string, unknown>>).plan
   if (!isPlanProjectionShape(rawPlan)) return snapshot
   const agent = ctx.get('agents')?.get(session.id)
-  const planMode = readPlanModeSeam(ctx)
+  const planMode = readPlanModeSeam(ctx, agent)
   if (agent === undefined || agent.session !== session || typeof planMode?.effectiveProjection !== 'function') {
     return snapshot
   }
@@ -136,8 +143,7 @@ export class SessionControlController {
   private readonly streams = new Set<ControlQueue>()
   private readonly lastPlanFrames = new Map<SessionId, PlanFrameWatermark>()
   private readonly lastSubagentCounts = new Map<SessionId, number>()
-  private boundPlanMode: PlanModeServiceSeam | undefined
-  private disposePlanSubscription: (() => void) | undefined
+  private readonly planSubscriptions = new Map<PlanModeServiceSeam, () => void>()
   private readonly queueOptions: { readonly coalesceThreshold: number; readonly highWaterMark: number }
 
   /**
@@ -154,7 +160,7 @@ export class SessionControlController {
       const keyName: string = key
       if (keyName === 'plan' && isPlanProjectionShape(value)) {
         const agent = this.ctx.get('agents')?.get(session.id)
-        const planMode = readPlanModeSeam(this.ctx)
+        const planMode = readPlanModeSeam(this.ctx, agent)
         const effective = agent !== undefined && agent.session === session && typeof planMode?.effectiveProjection === 'function'
           ? planMode.effectiveProjection(agent, value)
           : value
@@ -221,9 +227,8 @@ export class SessionControlController {
       }
     })
     ctx.effect(() => () => {
-      this.disposePlanSubscription?.()
-      this.disposePlanSubscription = undefined
-      this.boundPlanMode = undefined
+      for (const dispose of this.planSubscriptions.values()) dispose()
+      this.planSubscriptions.clear()
       for (const stream of this.streams) stream.end()
       this.streams.clear()
     }, 'session-controller.control')
@@ -249,15 +254,25 @@ export class SessionControlController {
   }
 
   private ensurePlanSubscription(): void {
-    const current = readPlanModeSeam(this.ctx)
-    if (current === this.boundPlanMode) return
-    this.disposePlanSubscription?.()
-    this.disposePlanSubscription = undefined
-    this.boundPlanMode = current
-    if (typeof current?.subscribe === 'function') {
-      this.disposePlanSubscription = current.subscribe(() => {
+    const activeSeams = new Set<PlanModeServiceSeam>()
+    const rootSeam = readPlanModeSeam(this.ctx)
+    if (rootSeam !== undefined) activeSeams.add(rootSeam)
+    const agents = this.ctx.get('agents')?.list() ?? []
+    for (const agent of agents) {
+      const scoped = readPlanModeSeam(this.ctx, agent)
+      if (scoped !== undefined) activeSeams.add(scoped)
+    }
+    for (const [seam, dispose] of [...this.planSubscriptions.entries()]) {
+      if (!activeSeams.has(seam)) {
+        dispose()
+        this.planSubscriptions.delete(seam)
+      }
+    }
+    for (const seam of activeSeams) {
+      if (this.planSubscriptions.has(seam) || typeof seam.subscribe !== 'function') continue
+      this.planSubscriptions.set(seam, seam.subscribe(() => {
         this.refreshDerivedPlanProjections()
-      })
+      }))
     }
   }
 
@@ -358,8 +373,6 @@ export class SessionControlController {
 
   private refreshDerivedPlanProjections(targets?: readonly Session[]): void {
     if (this.streams.size === 0) return
-    const planMode = readPlanModeSeam(this.ctx)
-    if (typeof planMode?.effectiveProjection !== 'function') return
     const sessions = targets ?? this.defaultPlanRefreshTargets()
     for (const session of sessions) {
       const baseSnapshot = this.ctx.sessionProjections.cachedSnapshot(session)

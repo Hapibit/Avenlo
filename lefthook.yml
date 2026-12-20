@@ -1,0 +1,28 @@
+# Outer Avenlo repository Git hooks (lefthook).
+# Installed automatically by `dsh/scripts/install-lefthook.mjs` on `pnpm install` inside `dsh/`.
+
+pre-commit:
+  jobs:
+    - name: whitespace & conflict markers (staged)
+      run: git diff --cached --check
+
+    - name: avenlo AST invariants (code)
+      root: dsh/
+      run: node_modules/.bin/tsx scripts/verify-avenlo-invariants.ts --code-only
+
+    - name: avenlo diff-audit (protected zones & staged safety)
+      root: dsh/
+      run: node_modules/.bin/tsx scripts/control-avenlo.ts diff-audit
+
+    - name: lint (staged dsh sources)
+      root: dsh/
+      glob: '*.{ts,tsx,mts,cts,mjs}'
+      exclude:
+        - 'vendor/*/src/**'
+      run: node_modules/.bin/tsx scripts/run-oxlint.ts --config .oxlintrc.staged.json --no-error-on-unmatched-pattern {staged_files}
+
+pre-push:
+  jobs:
+    - name: typecheck
+      root: dsh/
+      run: pnpm run typecheck

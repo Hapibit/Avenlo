@@ -62,13 +62,24 @@ function fixture() {
   const callListeners = new Set<(state: { phase: string; outputLevel?: number; error?: string; muted?: boolean }) => void>()
   let callState: { phase: string; outputLevel?: number; error?: string; muted?: boolean } = { phase: 'idle' }
   const callSession = {
+    callOwner: 'chat' as 'chat' | 'skydive' | 'pet' | undefined,
+    petCallId: undefined as string | undefined,
     get snapshot() { return callState },
     subscribe: vi.fn((listener: (state: typeof callState) => void) => {
       callListeners.add(listener); listener(callState)
       return () => { callListeners.delete(listener) }
     }),
-    start: vi.fn(async () => { setCallState({ phase: 'connecting' }); setCallState({ phase: 'listening' }) }),
-    stop: vi.fn(async () => { setCallState({ phase: 'idle' }) }),
+    start: vi.fn(async (intent?: { pet?: true; petId?: string }) => {
+      callSession.callOwner = intent?.pet ? 'pet' : 'chat'
+      callSession.petCallId = intent?.pet ? intent.petId : undefined
+      setCallState({ phase: 'connecting' })
+      setCallState({ phase: 'listening' })
+    }),
+    stop: vi.fn(async () => {
+      callSession.callOwner = 'chat'
+      callSession.petCallId = undefined
+      setCallState({ phase: 'idle' })
+    }),
     interrupt: vi.fn(),
     toggleMute: vi.fn(),
   }
@@ -888,7 +899,7 @@ it('multi-bridge uses its own target for failed preparation, discard and error n
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]) }
 })
 
-it('shared-pet-voice joins simultaneous pets to one Session and one voice start', async () => {
+it('reserves a pending pet call for its origin before the Session is created', async () => {
   const f = multiFixture(), session = deferred<never>(), coordinator = f.sharedVoice()
   f.alpha.newSession.mockImplementation(async () => await session.promise)
   const a = f.start(f.alpha, 'alpha', coordinator), b = f.start(f.beta, 'beta', coordinator)
@@ -902,32 +913,38 @@ it('shared-pet-voice joins simultaneous pets to one Session and one voice start'
     expect(f.alpha.voice.sessionOf).toHaveBeenCalledTimes(1)
     expect(f.alpha.voice.sessionOf).toHaveBeenCalledWith('call-session')
     expect(f.alpha.callSession.start).toHaveBeenCalledTimes(1)
+    expect(f.alpha.callSession.start).toHaveBeenCalledWith({ pet: true, petId: 'alpha' })
     expect(f.alpha.openSession).not.toHaveBeenCalled()
-    for (const petId of ['alpha', 'beta']) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId, generation: 2, call: 'connected', sessionId: 'call-session' }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', call: 'connected', sessionId: 'call-session' }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', call: 'failed', text: '其他入口正在通话，请先在那里挂断。' }))
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', call: 'connected' }))
     f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.5 }); await flush()
-    for (const petId of ['alpha', 'beta']) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId, generation: 2, call: 'speaking', sessionId: 'call-session' }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', call: 'speaking', sessionId: 'call-session' }))
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', call: 'speaking' }))
   } finally {
     session.resolve('call-session' as never)
     await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose()
   }
 })
 
-it('shared-pet-voice keeps the call when one pet exits and lets the remaining pet hang up', async () => {
+it('rejects attempts by a second pet to interrupt or end a live call, and releases it when its owner exits', async () => {
   const f = multiFixture(), coordinator = f.sharedVoice()
   const a = f.start(f.alpha, 'alpha', coordinator), b = f.start(f.beta, 'beta', coordinator)
   try {
     await flush()
-    f.emit({ type: 'call-request', petId: 'alpha', generation: 2, requestId: 'call-a' })
+    f.emit({ type: 'call-request', petId: 'alpha', generation: 2, requestId: 'call-a' }); await flush()
     f.emit({ type: 'call-request', petId: 'beta', generation: 2, requestId: 'call-b' }); await flush()
-    await a.dispose(); await a.done
-    expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
+    f.emit({ type: 'call-control', petId: 'beta', generation: 2, action: 'interrupt' }); await flush()
     f.emit({ type: 'call-control', petId: 'beta', generation: 2, action: 'hangup' }); await flush()
+    expect(f.alpha.callSession.interrupt).not.toHaveBeenCalled()
+    expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
+    await a.dispose(); await a.done
     expect(f.alpha.callSession.stop).toHaveBeenCalledTimes(1)
-    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', generation: 2, call: 'ended' }))
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', generation: 2, call: 'ended' }))
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
 
-it('shared-pet-voice notifies every participant and stops once on an explicit hangup', async () => {
+it('notifies only the calling pet and stops once on an explicit hangup', async () => {
   const f = multiFixture(), coordinator = f.sharedVoice()
   const a = f.start(f.alpha, 'alpha', coordinator), b = f.start(f.beta, 'beta', coordinator)
   try {
@@ -936,7 +953,8 @@ it('shared-pet-voice notifies every participant and stops once on an explicit ha
     f.emit({ type: 'call-request', petId: 'beta', generation: 2, requestId: 'call-b' }); await flush()
     f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'hangup' }); await flush()
     expect(f.alpha.callSession.stop).toHaveBeenCalledTimes(1)
-    for (const petId of ['alpha', 'beta']) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId, generation: 2, call: 'ended' }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', generation: 2, call: 'ended' }))
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', call: 'ended' }))
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
 
@@ -955,7 +973,7 @@ it('shared-pet-voice ignores a Session created after the last participant closes
   } finally { session.resolve('call-session' as never); await a.dispose(); await a.done; await coordinator?.dispose() }
 })
 
-it('shared-pet-voice reports one Session creation failure to both participants', async () => {
+it('reports a Session creation failure to the initiating pet only', async () => {
   const f = multiFixture(), session = deferred<never>(), coordinator = f.sharedVoice()
   f.alpha.newSession.mockImplementation(async () => await session.promise)
   const a = f.start(f.alpha, 'alpha', coordinator), b = f.start(f.beta, 'beta', coordinator)
@@ -967,11 +985,12 @@ it('shared-pet-voice reports one Session creation failure to both participants',
     session.reject(new Error('offline')); await flush()
     expect(creations).toBe(1)
     expect(f.alpha.voice.sessionOf).not.toHaveBeenCalled()
-    for (const petId of ['alpha', 'beta']) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId, generation: 2, call: 'failed', text: '无法打开新会话' }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', call: 'failed', text: '无法打开新会话' }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', call: 'failed', text: '其他入口正在通话，请先在那里挂断。' }))
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
 
-it('shared-pet-voice ends every participant when an external stop interrupts connection', async () => {
+it('an external stop ends only the initiating pet call and permits another call', async () => {
   const f = multiFixture(), coordinator = f.sharedVoice()
   f.alpha.callSession.start.mockImplementation(async () => { f.alpha.setCallState({ phase: 'connecting' }) })
   const a = f.start(f.alpha, 'alpha', coordinator), b = f.start(f.beta, 'beta', coordinator)
@@ -980,13 +999,14 @@ it('shared-pet-voice ends every participant when an external stop interrupts con
     f.emit({ type: 'call-request', petId: 'alpha', generation: 2, requestId: 'call-a' })
     f.emit({ type: 'call-request', petId: 'beta', generation: 2, requestId: 'call-b' }); await flush()
     f.alpha.setCallState({ phase: 'idle' }); await flush()
-    for (const petId of ['alpha', 'beta']) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId, generation: 2, call: 'ended' }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', generation: 2, call: 'ended' }))
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', call: 'ended' }))
     f.emit({ type: 'call-request', petId: 'alpha', generation: 2, requestId: 'call-next' }); await flush()
     expect(f.alpha.newSession).toHaveBeenCalledTimes(2)
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
 
-it('shared-pet-voice coalesces repeated level updates within one speaking phase', async () => {
+it('shared-pet-voice coalesces repeated level updates, keeps speaking:true across breath gaps, and emits speaking:false on drain', async () => {
   const f = multiFixture(), coordinator = f.sharedVoice()
   const a = f.start(f.alpha, 'alpha', coordinator), b = f.start(f.beta, 'beta', coordinator)
   try {
@@ -996,19 +1016,23 @@ it('shared-pet-voice coalesces repeated level updates within one speaking phase'
     vi.mocked(f.desktop.notice).mockClear()
     f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.5 })
     f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.8 })
-    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.9 }); await flush()
+    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.9 })
+    // Mid-sentence breath gap (<= 0.01): level drops to 0 while speaking stays true.
+    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.004 }); await flush()
     const speaking = vi.mocked(f.desktop.notice).mock.calls.filter(([message]) => message.call === 'speaking')
-    expect(speaking.map(([message]) => message.petId).sort()).toEqual(['alpha', 'beta'])
-    for (const petId of ['alpha', 'beta']) {
-      expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId, kind: 'speaking', level: 0.8 }))
-      expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId, kind: 'speaking', level: 0.9 }))
-    }
+    expect(speaking.map(([message]) => message.petId)).toEqual(['alpha'])
+    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: true, level: 0.8 }))
+    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: true, level: 0.9 }))
+    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: true, level: 0 }))
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: false }))
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', kind: 'speaking', speaking: true }))
+    // Exiting speaking right after a 0-level breath gap must still emit speaking: false, level: 0.
     f.alpha.setCallState({ phase: 'listening', outputLevel: 0 }); await flush()
-    expect(f.desktop.command).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'speaking', speaking: false, level: 0 }))
+    expect(f.desktop.command).toHaveBeenLastCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: false, level: 0 }))
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
 
-it('shared-pet-voice projects actual mute state to both pets', async () => {
+it('only the initiating pet can mute, unmute or receive the mute state', async () => {
   const f = multiFixture(), coordinator = f.sharedVoice()
   let muted = false
   f.alpha.callSession.toggleMute.mockImplementation(() => {
@@ -1021,9 +1045,13 @@ it('shared-pet-voice projects actual mute state to both pets', async () => {
     f.emit({ type: 'call-request', petId: 'alpha', generation: 2, requestId: 'call-a' })
     f.emit({ type: 'call-request', petId: 'beta', generation: 2, requestId: 'call-b' }); await flush()
     f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'mute' }); await flush()
-    for (const petId of ['alpha', 'beta']) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId, generation: 2, call: 'connected', muted: true }))
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', call: 'connected', muted: true }))
     f.emit({ type: 'call-control', petId: 'beta', generation: 2, action: 'mute' }); await flush()
-    for (const petId of ['alpha', 'beta']) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId, generation: 2, call: 'connected', muted: false }))
+    expect(f.alpha.callSession.toggleMute).toHaveBeenCalledTimes(1)
+    expect(muted).toBe(true)
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', call: 'connected' }))
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'mute' }); await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', call: 'connected', muted: false }))
     expect(f.alpha.callSession.toggleMute).toHaveBeenCalledTimes(2)
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
@@ -1042,7 +1070,8 @@ it('shared-pet-voice bounds disposal when stop never settles and fences later ca
     await vi.advanceTimersByTimeAsync(3500); await flush()
     expect(settled).toBe(true)
     expect(f.desktop.hide).toHaveBeenCalledWith('alpha')
-    f.emit({ type: 'call-request', petId: 'beta', generation: 2, requestId: 'call-b' }); await flush()
+    f.emit({ type: 'call-request', petId: 'beta', generation: 2, requestId: 'call-b' })
+    await vi.advanceTimersByTimeAsync(3000); await flush()
     expect(f.alpha.newSession).toHaveBeenCalledTimes(1)
     expect(vi.mocked(f.desktop.notice).mock.calls.some(([notice]) =>
       notice.petId === 'beta' && notice.call === 'failed' && /停止.*未确认/u.test(notice.text))).toBe(true)
@@ -1149,7 +1178,7 @@ it.each([false, true])('shared-pet-voice preserves the Session across generation
     vi.mocked(f.desktop.notice).mockClear()
     f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.5, muted: false }); await flush()
     expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', generation: 2, call: 'speaking' }))
-    if (withBeta) expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', generation: 2, call: 'speaking' }))
+    if (withBeta) expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', generation: 2, call: 'speaking' }))
     f.emit({ type: 'ready', petId: 'alpha', generation: 3 }); await flush()
     f.emit({ type: 'prepared', petId: 'alpha', generation: 3, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
     f.emit({ type: 'activated', petId: 'alpha', generation: 3, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
@@ -1504,7 +1533,7 @@ it('waits for an in-flight ownerFence stop instead of emitting false stop-unconf
   }
 })
 
-it('syncs main-window initiated calls to activated pets without stopping the call when a pet closes', async () => {
+it('mirrors and bidirectionally controls a chat call from a pet without tearing it down on pet dispose', async () => {
   const f = multiFixture()
   f.alpha.first.appearance = f.alpha.first.pendingAppearance
   f.alpha.first.pendingAppearance = null
@@ -1532,28 +1561,126 @@ it('syncs main-window initiated calls to activated pets without stopping the cal
     vi.mocked(f.desktop.notice).mockClear()
     vi.mocked(f.desktop.command).mockClear()
 
-    // Simulate a live voice call started from the main window (`LiveChip`).
+    Object.assign(f.alpha.callSession, { callOwner: 'chat' })
     currentActiveId = 'main-session-1'
     f.alpha.setCallState({ phase: 'listening', muted: false })
     for (const listener of activityListeners) listener()
     await flush()
     expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
-      petId: 'alpha', generation: 2, call: 'connected', sessionId: 'main-session-1',
+      petId: 'alpha', generation: 2, call: 'connected',
     }))
 
-    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.7, muted: false }); await flush()
-    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({
-      petId: 'alpha', generation: 2, kind: 'speaking', speaking: true, level: 0.7,
-    }))
+    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0, muted: false }); await flush()
     expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
-      petId: 'alpha', generation: 2, call: 'speaking', sessionId: 'main-session-1',
+      petId: 'alpha', generation: 2, call: 'speaking',
     }))
 
-    // Controls from pet affect the shared session.
+    f.alpha.setCallState({ phase: 'listening', outputLevel: 0, muted: false }); await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'interrupt' }); await flush()
+    expect(f.alpha.callSession.interrupt).toHaveBeenCalledOnce()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'alpha', generation: 2, call: 'connected',
+    }))
+
     f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'mute' }); await flush()
     expect(f.alpha.callSession.toggleMute).toHaveBeenCalledOnce()
 
-    // Closing the pet detaches observer without tearing down the user's main-window call.
+    // Closing the pet detaches the mirror without tearing down a chat-originated call.
+    await a.dispose(); await a.done
+    expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
+  } finally {
+    await a.dispose().catch(() => {}); await a.done; await coordinator?.dispose()
+  }
+})
+
+it('allows hanging up a mirrored chat call explicitly from the pet coordinator', async () => {
+  const f = multiFixture()
+  f.alpha.first.appearance = f.alpha.first.pendingAppearance
+  f.alpha.first.pendingAppearance = null
+  f.alpha.first.renderer.ready = true
+  const activityListeners = new Set<() => void>()
+  let currentActiveId: string | undefined
+  Object.assign(f.alpha.voice, {
+    activeSessionId: () => currentActiveId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const coordinator = f.sharedVoice(() => f.alpha.voice, (listener) => {
+    activityListeners.add(listener)
+    return () => { activityListeners.delete(listener) }
+  })
+  const a = f.start(f.alpha, 'alpha', coordinator)
+  try {
+    await flush()
+    f.alpha.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', petId: 'alpha', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+    Object.assign(f.alpha.callSession, { callOwner: 'chat' })
+    currentActiveId = 'main-session-1'
+    f.alpha.setCallState({ phase: 'listening', muted: false })
+    for (const listener of activityListeners) listener()
+    await flush()
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'hangup' }); await flush()
+    expect(f.alpha.callSession.stop).toHaveBeenCalledOnce()
+  } finally {
+    await a.dispose().catch(() => {}); await a.done; await coordinator?.dispose()
+  }
+})
+
+it('does not mirror or control a skydive call from a pet', async () => {
+  const f = multiFixture()
+  f.alpha.first.appearance = f.alpha.first.pendingAppearance
+  f.alpha.first.pendingAppearance = null
+  f.alpha.first.renderer.ready = true
+  const activityListeners = new Set<() => void>()
+  let currentActiveId: string | undefined
+  Object.assign(f.alpha.voice, {
+    activeSessionId: () => currentActiveId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const coordinator = f.sharedVoice(() => f.alpha.voice, (listener) => {
+    activityListeners.add(listener)
+    return () => { activityListeners.delete(listener) }
+  })
+  const a = f.start(f.alpha, 'alpha', coordinator)
+  try {
+    await flush()
+    f.alpha.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', petId: 'alpha', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    vi.mocked(f.desktop.command).mockClear()
+
+    Object.assign(f.alpha.callSession, { callOwner: 'skydive' })
+    currentActiveId = 'main-session-1'
+    f.alpha.setCallState({ phase: 'listening', muted: false })
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ call: 'connected' }))
+
+    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.7, muted: false }); await flush()
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'alpha', generation: 2, kind: 'speaking', speaking: true, level: 0.7,
+    }))
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ call: 'speaking' }))
+
+    f.emit({ type: 'call-request', petId: 'alpha', generation: 2, requestId: 'while-busy' }); await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ call: 'failed', text: '其他入口正在通话，请先在那里挂断。' }))
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'mute' }); await flush()
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'hangup' }); await flush()
+    expect(f.alpha.callSession.start).not.toHaveBeenCalled()
+    expect(f.alpha.callSession.toggleMute).not.toHaveBeenCalled()
+    expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
+
+    // Closing the pet cannot tear down the call owned by Skydive.
     await a.dispose(); await a.done
     expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
   } finally {
@@ -1733,6 +1860,7 @@ it('routes pet chat directly to primary Session with watchChatReplies TTS, start
       signal.removeEventListener('abort', wake)
     }
   }
+  Object.assign(f.callSession, { callOwner: 'pet' })
   const setPushToTalk = vi.fn(async (active: boolean) => {
     f.setCallState({ phase: active ? 'listening' : 'muted' })
   })
@@ -1808,10 +1936,10 @@ it('routes pet chat directly to primary Session with watchChatReplies TTS, start
     const activeSpeechSignal = speech.mock.calls[0]?.[1]
     f.emit({ type: 'global-voice-toggle', generation: 2 }); await flush()
     expect(activeSpeechSignal?.aborted).toBe(true)
-    expect(setPushToTalk).toHaveBeenNthCalledWith(1, true, 'call-session')
+    expect(setPushToTalk).toHaveBeenNthCalledWith(1, true, 'call-session', { pet: true })
 
     f.emit({ type: 'global-voice-toggle', generation: 2 }); await flush()
-    expect(setPushToTalk).toHaveBeenNthCalledWith(2, false, 'call-session')
+    expect(setPushToTalk).toHaveBeenNthCalledWith(2, false, 'call-session', { pet: true })
 
     // start-call bubble action initiates voice call silently without opening main chat window
     f.emit({ type: 'bubble-action', generation: 2, actionId: 'start-call' }); await flush()
@@ -1851,7 +1979,7 @@ it('reuses currentSession for start-call without newSession and reports failure 
 
     // Rejected PTT reports failure notice and does not emit fake listening bubble
     f.emit({ type: 'bubble-action', generation: 2, actionId: 'voice-reply' }); await flush()
-    expect(setPushToTalk).toHaveBeenCalledWith(true, 'existing-session')
+    expect(setPushToTalk).toHaveBeenCalledWith(true, 'existing-session', { pet: true })
     expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
       generation: 2,
       text: '请先选择一个对话。',
@@ -2123,11 +2251,11 @@ it('separates ptt-voice hold notice from toggle notice, guards startup races, co
     // Next toggle activates listening; later external idle reset flips pttToggleActive back to false
     shouldStayIdle = false
     f2.emit({ type: 'global-voice-toggle', generation: 2 }); await flush()
-    expect(setPushToTalk).toHaveBeenLastCalledWith(true, 'call-session')
+    expect(setPushToTalk).toHaveBeenLastCalledWith(true, 'call-session', { pet: true })
     f2.setCallState({ phase: 'idle' })
     await flush()
     f2.emit({ type: 'global-voice-toggle', generation: 2 }); await flush()
-    expect(setPushToTalk).toHaveBeenLastCalledWith(true, 'call-session')
+    expect(setPushToTalk).toHaveBeenLastCalledWith(true, 'call-session', { pet: true })
   } finally {
     await bridge2.dispose()
     await bridge2.done
@@ -2606,6 +2734,292 @@ it('forwards dismiss bubble-action on proactive-* notices to remote.recordNotice
     await flush()
     expect(recordNoticeFeedback).toHaveBeenCalledTimes(2)
     expect(f.onError).not.toHaveBeenCalled()
+  } finally {
+    await bridge.dispose()
+    await bridge.done
+  }
+})
+
+it('transitions stop fence to timed-out after 3s so a subsequent join retries stop and recovers', async () => {
+  vi.useFakeTimers()
+  try {
+    const f = fixture()
+    const onRecovered = vi.fn()
+    let stopCalls = 0
+    let retryCalls = 0
+    const stopFence = {
+      state: 'clear' as const,
+      stop: async () => {
+        stopCalls += 1
+        await new Promise<void>(() => {})
+      },
+      retry: async () => {
+        retryCalls += 1
+        f.setCallState({ phase: 'idle' })
+      },
+    }
+    Object.assign(f.voice, { activeSessionId: () => 'call-session', stopFence })
+    const coordinator = bridgeModule.createPetVoiceCoordinator({
+      desktop: f.desktop,
+      newSession: f.newSession,
+      currentSession: () => SessionId('call-session'),
+      voice: () => f.voice,
+      sessionFailedText: 'session failed',
+      onError: f.onError,
+      onRecovered,
+    })
+    const p = coordinator.participant('alpha')
+    await p.join(1)
+    await flush()
+    const hangup = p.control(1, 'hangup')
+    await vi.advanceTimersByTimeAsync(3000)
+    await hangup
+    expect(stopCalls).toBe(1)
+    expect(retryCalls).toBe(0)
+
+    vi.mocked(f.desktop.notice).mockClear()
+    await p.join(1)
+    expect(retryCalls).toBe(1)
+    expect(onRecovered).toHaveBeenCalledOnce()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'alpha',
+      call: 'failed',
+      text: '上次通话已停止，请重新发起。',
+    }))
+
+    vi.mocked(f.desktop.notice).mockClear()
+    await p.join(2)
+    expect(retryCalls).toBe(1)
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'alpha',
+      call: 'connected',
+    }))
+    const disposing = coordinator.dispose()
+    await vi.advanceTimersByTimeAsync(3000)
+    await disposing
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('disposes legacy single-pet calls on close/hide/disable while keeping mirrored chat calls alive', async () => {
+  const f = fixture()
+  const activityListeners = new Set<() => void>()
+  let activeId: string | undefined
+  Object.assign(f.voice, {
+    activeSessionId: () => activeId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const bridge = startPetDesktopBridge({
+    remote: f.remote,
+    desktop: f.desktop,
+    failureText: '失败',
+    actionFailedText: '失败',
+    sessionFailedText: '失败',
+    queryBalance: async () => null,
+    startChat: f.startChat,
+    newSession: f.newSession,
+    openSession: f.openSession,
+    voice: () => f.voice,
+    watchActivity: (listener) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+    onError: f.onError,
+  })
+  try {
+    await flush()
+    f.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 2, requestId: 'candidate', appearanceRevision: 1 }); await flush()
+
+    // Pet-originated call stops on hide-request.
+    Object.assign(f.callSession, { callOwner: 'pet', petCallId: undefined })
+    f.emit({ type: 'call-request', generation: 2, requestId: 'legacy-pet-1' }); await flush()
+    expect(f.callSession.start).toHaveBeenCalledOnce()
+    f.emit({ type: 'hide-request', generation: 2 }); await flush()
+    expect(f.callSession.stop).toHaveBeenCalledOnce()
+
+    // Pet-originated call stops on closed.
+    vi.mocked(f.callSession.stop).mockClear()
+    f.setCallState({ phase: 'idle' })
+    f.emit({ type: 'call-request', generation: 2, requestId: 'legacy-pet-2' }); await flush()
+    f.emit({ type: 'closed', generation: 2 }); await flush()
+    expect(f.callSession.stop).toHaveBeenCalledOnce()
+
+    // Mirrored chat call stays alive on hide-request/closed.
+    vi.mocked(f.callSession.stop).mockClear()
+    Object.assign(f.callSession, { callOwner: 'chat' })
+    activeId = 'chat-session-1'
+    f.setCallState({ phase: 'listening', muted: false })
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ generation: 2, call: 'connected' }))
+    f.emit({ type: 'closed', generation: 2 }); await flush()
+    expect(f.callSession.stop).not.toHaveBeenCalled()
+  } finally {
+    await bridge.dispose()
+    await bridge.done
+  }
+})
+
+it('suppresses automatic whispers while a voice call is active', async () => {
+  vi.useFakeTimers()
+  try {
+    const f = fixture()
+    f.first.appearance = f.first.pendingAppearance
+    f.first.pendingAppearance = null
+    f.first.renderer.ready = true
+    f.first.profile.automaticWhisper = { enabled: true, minMinutes: 2, maxMinutes: 3 }
+    const requestAutomaticWhisper = vi.fn(async (_sid: string, requestId: string) => ({ queued: true as const, requestId }))
+    Object.assign(f.remote, { requestAutomaticWhisper })
+    const activityListeners = new Set<() => void>()
+    Object.assign(f.voice, {
+      activity: { idle: false, muted: false, stopState: 'clear' },
+      subscribeActivity: (listener: () => void) => {
+        activityListeners.add(listener)
+        return () => { activityListeners.delete(listener) }
+      },
+    })
+    const bridge = startPetDesktopBridge({
+      petId: 'alpha',
+      ownerToken: 'owner',
+      remote: f.remote,
+      desktop: f.desktop,
+      failureText: '失败',
+      actionFailedText: '失败',
+      sessionFailedText: '失败',
+      queryBalance: async () => null,
+      startChat: f.startChat,
+      newSession: f.newSession,
+      currentSession: () => SessionId('call-session'),
+      voice: () => f.voice,
+      watchActivity: (listener) => {
+        activityListeners.add(listener)
+        return () => { activityListeners.delete(listener) }
+      },
+      onError: f.onError,
+    })
+    try {
+      await flush()
+      f.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+      f.emit({ type: 'ready', petId: 'alpha', ownerToken: 'owner', generation: 2 }); await flush()
+      f.emit({ type: 'prepared', petId: 'alpha', ownerToken: 'owner', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true })
+      await flush()
+      f.emit({ type: 'activated', petId: 'alpha', ownerToken: 'owner', generation: 2, requestId: 'resume:1', appearanceRevision: 1 })
+      await flush()
+
+      await vi.advanceTimersByTimeAsync(200_000)
+      expect(requestAutomaticWhisper).not.toHaveBeenCalled()
+    } finally {
+      await bridge.dispose()
+      await bridge.done
+    }
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('retires coordinator on silent idle start and clears stale external observer on leave', async () => {
+  const f = multiFixture()
+  const activityListeners = new Set<() => void>()
+  let activeId: string | undefined
+  Object.assign(f.alpha.voice, {
+    activeSessionId: () => activeId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const coordinator = f.sharedVoice(() => f.alpha.voice, (listener) => {
+    activityListeners.add(listener)
+    return () => { activityListeners.delete(listener) }
+  })
+  try {
+    if (coordinator === undefined) throw new Error('expected coordinator')
+    f.alpha.callSession.start.mockResolvedValueOnce(undefined)
+    const pa = coordinator.participant('alpha')
+    const pb = coordinator.participant('beta')
+    await pa.join(1)
+    await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    await pb.join(1)
+    await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'beta', call: 'connecting',
+    }))
+    await pb.leave(1)
+
+    // External chat call: present(1) -> join(2) -> leave(2) must not resurrect stale generation 1.
+    Object.assign(f.alpha.callSession, { callOwner: 'chat' })
+    activeId = 'chat-s1'
+    f.alpha.setCallState({ phase: 'listening', muted: false })
+    pa.present?.(1)
+    await pa.join(2)
+    await pa.leave(2)
+    vi.mocked(f.desktop.notice).mockClear()
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', generation: 1 }))
+  } finally {
+    await coordinator?.dispose()
+  }
+})
+
+it('does not re-attach legacy single-pet mirror while hidden/closed or emit duplicate error notices', async () => {
+  const f = fixture()
+  const activityListeners = new Set<() => void>()
+  let activeId: string | undefined
+  Object.assign(f.voice, {
+    activeSessionId: () => activeId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const bridge = startPetDesktopBridge({
+    remote: f.remote,
+    desktop: f.desktop,
+    failureText: '失败',
+    actionFailedText: '失败',
+    sessionFailedText: '失败',
+    queryBalance: async () => null,
+    startChat: f.startChat,
+    newSession: f.newSession,
+    openSession: f.openSession,
+    voice: () => f.voice,
+    watchActivity: (listener) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+    onError: f.onError,
+  })
+  try {
+    await flush()
+    f.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 2, requestId: 'candidate', appearanceRevision: 1 }); await flush()
+
+    Object.assign(f.callSession, { callOwner: 'chat' })
+    activeId = 'chat-err'
+    f.setCallState({ phase: 'error', error: 'boom' })
+    vi.mocked(f.desktop.notice).mockClear()
+    for (const listener of activityListeners) listener()
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(vi.mocked(f.desktop.notice).mock.calls.filter(([n]) => n.call === 'failed')).toHaveLength(0)
+
+    f.setCallState({ phase: 'listening', muted: false })
+    f.emit({ type: 'hide-request', generation: 2 }); await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(vi.mocked(f.desktop.notice).mock.calls.filter(([n]) => n.call === 'connected')).toHaveLength(0)
   } finally {
     await bridge.dispose()
     await bridge.done

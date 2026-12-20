@@ -2,6 +2,7 @@
  * Mini 6-turn desktop chat log overlay helper extracted from `pet-document.ts`.
  * Supports file-attachment badges, inline thinking indicator, and one-click local history clear.
  */
+import { el, pickDefined, stopProp } from './pet-document-types.ts'
 
 const MINI_CHAT_STORAGE_KEY = 'avenlo.pet.mini-chat.v1'
 const PREVIEW_CHAR_LIMIT = 96
@@ -26,35 +27,26 @@ export interface PetChatOverlayController {
   readonly reset: () => void
 }
 
-function isUnknownArray(value: unknown): value is readonly unknown[] {
-  return Array.isArray(value)
-}
-
 function loadStoredTurns(doc: Document, maxRows: number): PetChatLogEntry[] {
   try {
     const raw = doc.defaultView?.sessionStorage.getItem(MINI_CHAT_STORAGE_KEY)
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
-    if (!isUnknownArray(parsed)) return []
+    if (!Array.isArray(parsed)) return []
     const valid: PetChatLogEntry[] = []
     for (const item of parsed) {
-      if (typeof item !== 'object' || item === null || isUnknownArray(item)) continue
-      let role: unknown
-      let text: unknown
-      let rawAtt: unknown
-      for (const [key, value] of Object.entries(item)) {
-        if (key === 'role') role = value
-        else if (key === 'text') text = value
-        else if (key === 'attachments') rawAtt = value
-      }
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+      const role: unknown = Reflect.get(item, 'role')
+      const text: unknown = Reflect.get(item, 'text')
+      const rawAtt: unknown = Reflect.get(item, 'attachments')
       if ((role !== 'user' && role !== 'pet') || typeof text !== 'string') continue
-      const attachments = isUnknownArray(rawAtt)
+      const attachments = Array.isArray(rawAtt)
         ? rawAtt.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0).slice(0, 4)
         : undefined
       valid.push({
         role,
         text,
-        ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
+        ...pickDefined({ attachments: attachments !== undefined && attachments.length > 0 ? attachments : undefined }),
       })
     }
     return valid.slice(-maxRows)
@@ -67,13 +59,13 @@ function persistTurns(doc: Document, turns: readonly PetChatLogEntry[]): void {
   try {
     const storage = doc.defaultView?.sessionStorage
     if (!storage) return
-    if (turns.length === 0) {
-      storage.removeItem(MINI_CHAT_STORAGE_KEY)
-    } else {
-      storage.setItem(MINI_CHAT_STORAGE_KEY, JSON.stringify(turns))
-    }
-  } catch {
+    if (turns.length === 0) storage.removeItem(MINI_CHAT_STORAGE_KEY)
+    else storage.setItem(MINI_CHAT_STORAGE_KEY, JSON.stringify(turns))
+  } catch (error: unknown) {
     // Ignore storage quota or sandbox restrictions.
+    if (!(error instanceof DOMException || error instanceof TypeError)) {
+      console.warn('pet-chat-overlay: storage persist failed', error instanceof Error ? error.name : typeof error)
+    }
   }
 }
 
@@ -92,156 +84,122 @@ export function createPetChatOverlayController(
   let pendingReply = false
   let confirmingClear = false
 
+  const actButton = (
+    className: string,
+    dataset: Record<string, string>,
+    text: string,
+    onClick: () => void,
+    opts?: { title?: string; attrs?: Record<string, string> },
+  ): HTMLButtonElement => {
+    const button = el(document, 'button', {
+      className,
+      text,
+      dataset,
+      attrs: { type: 'button', ...opts?.attrs },
+      ...(opts?.title !== undefined ? { title: opts.title } : {}),
+    })
+    button.addEventListener('pointerdown', stopProp)
+    button.addEventListener('click', (event) => {
+      stopProp(event)
+      onClick()
+    })
+    return button
+  }
+
   const renderChatLog = (options?: RenderChatLogOptions): void => {
     const scrollToBottom = options?.scrollToBottom ?? true
     const focusKey = options?.focusKey
     const prevScrollTop = chatLog.scrollTop
-    const visible = !composer.hidden && (recentTurns.length > 0 || pendingReply)
-    if (!visible) {
+    if (composer.hidden || (recentTurns.length === 0 && !pendingReply)) {
       confirmingClear = false
       chatLog.replaceChildren()
       chatLog.hidden = true
       return
     }
-    const header = document.createElement('div')
-    header.className = 'pet-chat-log-head'
-    const headTitle = document.createElement('span')
-    headTitle.className = 'pet-chat-log-title'
-    headTitle.textContent = '对话'
-    const actionsWrap = document.createElement('div')
-    actionsWrap.className = 'pet-chat-log-actions'
+    const actionButtons: HTMLElement[] = []
     if (recentTurns.length > 0 && onPromoteToMain !== undefined && !confirmingClear) {
-      const promoteBtn = document.createElement('button')
-      promoteBtn.type = 'button'
-      promoteBtn.className = 'pet-chat-log-promote'
-      promoteBtn.dataset.petChatPromote = ''
-      promoteBtn.textContent = '展开主窗'
-      promoteBtn.title = '在主窗口展开同一段对话与工作台'
-      promoteBtn.setAttribute('aria-label', '在主窗口展开同一段对话与工作台')
-      promoteBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      promoteBtn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        onPromoteToMain()
-      })
-      actionsWrap.append(promoteBtn)
+      actionButtons.push(actButton('pet-chat-log-promote', { petChatPromote: '' }, '展开主窗', onPromoteToMain, {
+        title: '在主窗口展开同一段对话与工作台',
+        attrs: { 'aria-label': '在主窗口展开同一段对话与工作台' },
+      }))
     }
     if (confirmingClear) {
-      const confirmBtn = document.createElement('button')
-      confirmBtn.type = 'button'
-      confirmBtn.className = 'pet-chat-log-clear'
-      confirmBtn.dataset.petChatClearConfirm = ''
-      confirmBtn.textContent = '确认清空'
-      confirmBtn.setAttribute('aria-label', '确认清空桌边对话记录')
-      confirmBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      confirmBtn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        confirmingClear = false
-        recentTurns.length = 0
-        pendingReply = false
-        persistTurns(document, recentTurns)
-        renderChatLog()
-        onLayoutChange?.()
-      })
-      const cancelBtn = document.createElement('button')
-      cancelBtn.type = 'button'
-      cancelBtn.className = 'pet-chat-log-clear'
-      cancelBtn.dataset.petChatClearCancel = ''
-      cancelBtn.textContent = '取消'
-      cancelBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      cancelBtn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        confirmingClear = false
-        renderChatLog({ scrollToBottom: false })
-      })
-      actionsWrap.append(confirmBtn, cancelBtn)
+      actionButtons.push(
+        actButton('pet-chat-log-clear', { petChatClearConfirm: '' }, '确认清空', () => {
+          confirmingClear = false
+          recentTurns.length = 0
+          pendingReply = false
+          persistTurns(document, recentTurns)
+          renderChatLog()
+          onLayoutChange?.()
+        }, { attrs: { 'aria-label': '确认清空桌边对话记录' } }),
+        actButton('pet-chat-log-clear', { petChatClearCancel: '' }, '取消', () => {
+          confirmingClear = false
+          renderChatLog({ scrollToBottom: false })
+        }),
+      )
     } else {
-      const clearBtn = document.createElement('button')
-      clearBtn.type = 'button'
-      clearBtn.className = 'pet-chat-log-clear'
-      clearBtn.dataset.petChatClear = ''
-      clearBtn.textContent = '清空'
-      clearBtn.setAttribute('aria-label', '清空桌边对话记录')
-      clearBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-      clearBtn.addEventListener('click', (event) => {
-        event.stopPropagation()
+      actionButtons.push(actButton('pet-chat-log-clear', { petChatClear: '' }, '清空', () => {
         confirmingClear = true
         renderChatLog({ scrollToBottom: false })
-      })
-      actionsWrap.append(clearBtn)
+      }, { attrs: { 'aria-label': '清空桌边对话记录' } }))
     }
-    header.append(headTitle, actionsWrap)
+    const header = el(document, 'div', {
+      className: 'pet-chat-log-head',
+      children: [
+        el(document, 'span', { className: 'pet-chat-log-title', text: '对话' }),
+        el(document, 'div', { className: 'pet-chat-log-actions', children: actionButtons }),
+      ],
+    })
 
-    const body = document.createElement('div')
-    body.className = 'pet-chat-log-body'
+    const bodyChildren: HTMLElement[] = []
     let focusTarget: HTMLButtonElement | undefined
     for (const [index, entry] of recentTurns.entries()) {
-      const row = document.createElement('div')
-      row.className = `pet-chat-log-row is-${entry.role}`
-      const roleSpan = document.createElement('span')
-      roleSpan.className = 'pet-chat-role'
-      roleSpan.textContent = entry.role === 'user' ? '我：' : `${resolvePetName()}：`
-      row.append(roleSpan)
+      const rowChildren: HTMLElement[] = [
+        el(document, 'span', { className: 'pet-chat-role', text: entry.role === 'user' ? '我：' : `${resolvePetName()}：` }),
+      ]
       if (entry.text.length > 0) {
         const chars = Array.from(entry.text)
         const truncatable = chars.length > PREVIEW_CHAR_LIMIT
         const expanded = truncatable && expandedTurns.has(entry)
-        const msgSpan = document.createElement('span')
-        msgSpan.className = 'pet-chat-bubble-msg'
-        msgSpan.textContent = truncatable && !expanded
-          ? `${chars.slice(0, PREVIEW_CHAR_LIMIT).join('')}…`
-          : entry.text
-        row.append(msgSpan)
+        rowChildren.push(el(document, 'span', {
+          className: 'pet-chat-bubble-msg',
+          text: truncatable && !expanded ? `${chars.slice(0, PREVIEW_CHAR_LIMIT).join('')}…` : entry.text,
+        }))
         if (truncatable) {
           const expandFocusKey = `expand-${String(index)}`
-          const toggleBtn = document.createElement('button')
-          toggleBtn.type = 'button'
-          toggleBtn.className = 'pet-chat-expand'
-          toggleBtn.dataset.petChatExpand = ''
-          toggleBtn.textContent = expanded ? '收起' : '展开'
-          toggleBtn.setAttribute('aria-expanded', String(expanded))
-          toggleBtn.addEventListener('pointerdown', (event) => { event.stopPropagation() })
-          toggleBtn.addEventListener('click', (event) => {
-            event.stopPropagation()
+          const toggleBtn = actButton('pet-chat-expand', { petChatExpand: '' }, expanded ? '收起' : '展开', () => {
             if (expanded) expandedTurns.delete(entry)
             else expandedTurns.add(entry)
             renderChatLog({ scrollToBottom: false, focusKey: expandFocusKey })
             onLayoutChange?.()
-          })
-          if (focusKey === expandFocusKey) {
-            focusTarget = toggleBtn
-          }
-          row.append(toggleBtn)
+          }, { attrs: { 'aria-expanded': String(expanded) } })
+          if (focusKey === expandFocusKey) focusTarget = toggleBtn
+          rowChildren.push(toggleBtn)
         }
       }
       if (entry.attachments !== undefined && entry.attachments.length > 0) {
-        const fileList = document.createElement('div')
-        fileList.className = 'pet-chat-attachments'
-        for (const name of entry.attachments.slice(0, 4)) {
-          const pill = document.createElement('span')
-          pill.className = 'pet-chat-file-pill'
-          pill.textContent = name
-          fileList.append(pill)
-        }
-        row.append(fileList)
+        rowChildren.push(el(document, 'div', {
+          className: 'pet-chat-attachments',
+          children: entry.attachments.slice(0, 4).map(name => el(document, 'span', { className: 'pet-chat-file-pill', text: name })),
+        }))
       }
-      body.append(row)
+      bodyChildren.push(el(document, 'div', { className: `pet-chat-log-row is-${entry.role}`, children: rowChildren }))
     }
     if (pendingReply) {
-      const row = document.createElement('div')
-      row.className = 'pet-chat-log-row is-pet is-thinking'
-      row.dataset.petChatPending = 'true'
-      const roleSpan = document.createElement('span')
-      roleSpan.className = 'pet-chat-role'
-      roleSpan.textContent = `${resolvePetName()}：`
-      const dots = document.createElement('span')
-      dots.className = 'pet-chat-bubble-msg pet-chat-thinking-dots'
-      dots.setAttribute('aria-label', '正在思考回复')
-      dots.append(document.createElement('i'), document.createElement('i'), document.createElement('i'))
-      row.append(roleSpan, dots)
-      body.append(row)
+      const dots = el(document, 'span', {
+        className: 'pet-chat-bubble-msg pet-chat-thinking-dots',
+        attrs: { 'aria-label': '正在思考回复' },
+        children: [document.createElement('i'), document.createElement('i'), document.createElement('i')],
+      })
+      bodyChildren.push(el(document, 'div', {
+        className: 'pet-chat-log-row is-pet is-thinking',
+        dataset: { petChatPending: 'true' },
+        children: [el(document, 'span', { className: 'pet-chat-role', text: `${resolvePetName()}：` }), dots],
+      }))
     }
 
-    chatLog.replaceChildren(header, body)
+    chatLog.replaceChildren(header, el(document, 'div', { className: 'pet-chat-log-body', children: bodyChildren }))
     chatLog.hidden = false
     chatLog.scrollTop = scrollToBottom ? chatLog.scrollHeight : prevScrollTop
     focusTarget?.focus({ preventScroll: true })
@@ -249,44 +207,22 @@ export function createPetChatOverlayController(
 
   const pushChatTurn = (role: 'user' | 'pet', rawText: string, attachments?: readonly string[]): void => {
     const clean = rawText.replace(/\s+/gu, ' ').trim()
-    const cleanFiles = (attachments ?? [])
-      .map(name => name.replace(/\s+/gu, ' ').trim())
-      .filter(name => name.length > 0)
-      .slice(0, 4)
+    const cleanFiles = (attachments ?? []).map(n => n.replace(/\s+/gu, ' ').trim()).filter(Boolean).slice(0, 4)
     if (!clean && cleanFiles.length === 0) return
     const chars = Array.from(clean)
     const bounded = chars.length > MAX_STORED_TURN_CHARS ? `${chars.slice(0, MAX_STORED_TURN_CHARS).join('')}…` : clean
     const prev = recentTurns[recentTurns.length - 1]
-    const sameFiles = (prev?.attachments?.join('|') ?? '') === cleanFiles.join('|')
-    if (prev !== undefined && prev.role === role && prev.text === bounded && sameFiles) return
+    if (prev !== undefined && prev.role === role && prev.text === bounded && (prev.attachments?.join('|') ?? '') === cleanFiles.join('|')) {
+      return
+    }
     confirmingClear = false
     if (role === 'pet') pendingReply = false
     recentTurns.push({
       role,
       text: bounded,
-      ...(cleanFiles.length > 0 ? { attachments: cleanFiles } : {}),
+      ...pickDefined({ attachments: cleanFiles.length > 0 ? cleanFiles : undefined }),
     })
     while (recentTurns.length > maxRows) recentTurns.shift()
-    persistTurns(document, recentTurns)
-    renderChatLog()
-  }
-
-  const setPending = (pending: boolean): void => {
-    if (pendingReply === pending) return
-    pendingReply = pending
-    renderChatLog()
-  }
-
-  const toggleComposer = (): boolean => {
-    composer.hidden = !composer.hidden
-    renderChatLog()
-    return !composer.hidden
-  }
-
-  const reset = (): void => {
-    confirmingClear = false
-    recentTurns.length = 0
-    pendingReply = false
     persistTurns(document, recentTurns)
     renderChatLog()
   }
@@ -294,8 +230,22 @@ export function createPetChatOverlayController(
   return {
     renderChatLog,
     pushChatTurn,
-    setPending,
-    toggleComposer,
-    reset,
+    setPending: (pending) => {
+      if (pendingReply === pending) return
+      pendingReply = pending
+      renderChatLog()
+    },
+    toggleComposer: () => {
+      composer.hidden = !composer.hidden
+      renderChatLog()
+      return !composer.hidden
+    },
+    reset: () => {
+      confirmingClear = false
+      recentTurns.length = 0
+      pendingReply = false
+      persistTurns(document, recentTurns)
+      renderChatLog()
+    },
   }
 }

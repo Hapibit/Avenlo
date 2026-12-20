@@ -10,18 +10,20 @@ import type {
 import {
   Button,
   SegmentedControl,
+  SelectMenu,
   SettingsForm,
   SettingsValueField,
   StateDot,
   Tag,
   type SegmentedControlOption,
+  type SelectMenuOption,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './KnowledgeSettingsPage.module.css'
 import { bailianEmbeddingModels } from './embedding-settings.ts'
-import { KnowledgeSelectMenu, type KnowledgeSelectOption } from './KnowledgeSelectMenu.tsx'
 import { formatKnowledgeError, type KnowledgeUiKey, type NS } from './locales.ts'
 import type { KnowledgeSettingsInjected } from './remote.ts'
+import { useDisabledSaveButtonHint } from './save-button-hint.ts'
 
 /** Props for the knowledge embedding provider settings card. */
 export type KnowledgeEmbeddingSettingsProps =
@@ -119,27 +121,19 @@ export function KnowledgeEmbeddingSettings({
   const activeScan = useRef<AbortController | undefined>(undefined)
   const activeProbe = useRef<AbortController | undefined>(undefined)
 
-  useEffect(() => {
-    const section = sectionRef.current
-    if (section === null) return
-    const saveText = t('embeddingSave')
-    const savingText = t('embeddingSaving')
-    const saveButton = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
-      button => button.textContent === saveText || button.textContent === savingText,
-    )
-    if (saveButton === undefined) return
-    const hint = !state.writable
-      ? t('embeddingReadOnly')
-      : state.saving
-        ? savingText
-        : state.invalid
-          ? t('settingsSaveInvalidHint')
-          : !state.dirty
-            ? t('settingsSaveCleanHint')
-            : undefined
-    if (hint !== undefined && saveButton.disabled) saveButton.title = hint
-    else saveButton.removeAttribute('title')
-  }, [state.available, state.dirty, state.invalid, state.saving, state.writable, t])
+  useDisabledSaveButtonHint({
+    sectionRef,
+    saveText: t('embeddingSave'),
+    savingText: t('embeddingSaving'),
+    readOnlyHint: t('embeddingReadOnly'),
+    invalidHint: t('settingsSaveInvalidHint'),
+    cleanHint: t('settingsSaveCleanHint'),
+    writable: state.writable,
+    saving: state.saving,
+    invalid: state.invalid,
+    dirty: state.dirty,
+    available: state.available,
+  })
 
   useEffect(() => () => {
     activeScan.current?.abort()
@@ -233,12 +227,12 @@ export function KnowledgeEmbeddingSettings({
     { value: 'bailian', label: t('embeddingBailianChoice') },
   ]
 
-  const regionOptions: readonly KnowledgeSelectOption[] = [
+  const regionOptions: readonly SelectMenuOption[] = [
     { value: 'beijing', label: t('embeddingRegionBeijing') },
     { value: 'singapore', label: t('embeddingRegionSingapore') },
   ]
 
-  const modelOptions: readonly KnowledgeSelectOption[] = bailianEmbeddingModels.map(model => ({
+  const modelOptions: readonly SelectMenuOption[] = bailianEmbeddingModels.map(model => ({
     value: model,
     label: model,
   }))
@@ -291,7 +285,7 @@ export function KnowledgeEmbeddingSettings({
             {modeValue === 'bailian' && (
               <>
                 <div className={css.fieldGrid}>
-                  <KnowledgeSelectMenu
+                  <SelectMenu
                     id="knowledge-bailian-region"
                     label={t('embeddingBailianRegion')}
                     value={state.region}
@@ -299,7 +293,7 @@ export function KnowledgeEmbeddingSettings({
                     options={regionOptions}
                     onChange={(next) => { embedding.edit('region', next) }}
                   />
-                  <KnowledgeSelectMenu
+                  <SelectMenu
                     id="knowledge-bailian-model"
                     label={t('embeddingBailianModel')}
                     value={state.bailianModel}

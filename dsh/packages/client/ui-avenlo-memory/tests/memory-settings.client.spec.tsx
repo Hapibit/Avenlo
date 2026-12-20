@@ -210,6 +210,8 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
 
     // Switch to local API provider: non-loopback rejected, loopback accepted
     selectApiProvider(zh.memoryModeLocalChoice)
+    expect(screen.getByText(zh.memoryPendingChanges).closest('[role="status"]')).not.toBeNull()
+    expect(screen.queryByText(zh.memoryAuthorizationGroup)).toBeNull()
     const endpointInput = screen.getByLabelText(zh.memoryLocalEndpoint)
     const modelInput = screen.getByLabelText(zh.memoryLocalModel)
     const dimsInput = screen.getByLabelText(zh.memoryLocalDimensions)
@@ -236,7 +238,8 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     selectApiProvider(zh.memoryModeBailianChoice)
     const privacyText = screen.getByText(zh.memoryBailianPrivacyNotice).textContent ?? ''
     expect(privacyText).toContain('查询词')
-    expect(privacyText).toContain('不会联网外发')
+    expect(privacyText).toContain('未勾选范围不用于该服务')
+    expect(privacyText).toContain('对话模型辅助由上方单独控制')
 
     fireEvent.click(screen.getByRole('checkbox', { name: zh.memoryAuthorizeGlobal }))
     fireEvent.click(screen.getByRole('checkbox', { name: /允许工作区「Avenlo Core」/u }))
@@ -340,7 +343,7 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
 
     renderSettingsWithWorkspaces(binding, workspaces)
     expect(screen.queryByText('决定回忆如何匹配对话；默认仅本地计算，不消耗外部接口。')).toBeNull()
-    expect(screen.queryByRole('heading', { name: '检索方式', level: 3 })).toBeNull()
+    expect(screen.getAllByRole('heading', { name: zh.memoryEmbeddingModeLabel, level: 3 })).toHaveLength(1)
     expect(screen.queryByText('所有对话共用的个人偏好与长期事实')).toBeNull()
     expect(screen.queryByText('仅在单个对话内保留的私密内容')).toBeNull()
     expect(screen.queryByText(/自动复用「模型」/)).toBeNull()
@@ -408,7 +411,7 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     expect(screen.getAllByRole('status')[0]?.textContent).toContain(zh.memoryStatusBailianActive)
   })
 
-  it('displays live local memory storage path, key files, and privacy relationship explanations', async () => {
+  it('keeps local search concise and explains model-assisted matching separately from cloud scopes', async () => {
     const { form } = createFakeConfigForm()
     const binding = createMemoryEmbeddingSettings(form)
     disposers.push(() => { binding.dispose() })
@@ -418,22 +421,25 @@ describe('MemorySettingsPage, mount settings.section, and MemoryEntry recall sta
     })
 
     expect(screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent)).toEqual([
-      zh.memoryRetrievalGroup, zh.memoryAuthorizationGroup, zh.memoryStorageGroup,
+      zh.memoryEmbeddingModeLabel, zh.memoryRecallStrategyLabel, zh.memoryStorageGroup,
     ])
-    expect(screen.getByText(zh.memoryOfflineScope)).toBeTruthy()
+    expect(screen.queryByText(zh.memoryAuthorizationGroup)).toBeNull()
+    expect(screen.getByText(zh.memoryRecallModelFirstDesc).textContent).toContain('云端模型')
+    expect(screen.queryByText(/完全离线/)).toBeNull()
     expect(screen.queryByRole('checkbox')).toBeNull()
     expect(screen.getByTitle('C:\\Users\\demo\\.dsh\\avenlo\\memory')).toBeTruthy()
     const save = screen.getByRole('button', { name: zh.memorySettingsSave })
-    expect(screen.getByText(zh.memoryRelationsHeading).compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.getByText(zh.memoryStorageFilesHeading).compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.getByText(zh.memoryStorageCatCoreTitle)).toBeTruthy()
     expect(screen.getByText(zh.memoryStorageCatCacheTitle)).toBeTruthy()
     expect(screen.getByText(zh.memoryStorageCatCompanionTitle)).toBeTruthy()
     expect(screen.queryByText('memory-ops.jsonl')).toBeNull()
-    const relations = screen.getByText(zh.memoryRelationsHeading)
-    expect(relations.closest('details')?.open).toBe(false)
-    fireEvent.click(relations)
-    expect(relations.closest('details')?.open).toBe(true)
-    expect(screen.getByText(zh.memoryRelationsPrivacyTitle)).toBeTruthy()
-    expect(screen.getByText(zh.memoryRelationsPrivacyBody)).toBeTruthy()
+    const backup = screen.getByText(zh.memoryStorageFilesHeading)
+    expect(backup.closest('details')?.open).toBe(false)
+    fireEvent.click(backup)
+    expect(backup.closest('details')?.open).toBe(true)
+    fireEvent.click(screen.getByRole('tab', { name: zh.memoryRecallLexicalOnly }))
+    expect(screen.getByText(zh.memoryRecallLexicalOnlyDesc)).toBeTruthy()
+    expect(screen.queryByText(zh.memoryRecallModelFirstDesc)).toBeNull()
   })
 })

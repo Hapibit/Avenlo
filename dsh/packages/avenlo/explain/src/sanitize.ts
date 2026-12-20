@@ -4,6 +4,29 @@
  */
 
 import {
+  decodeHtmlEntities,
+  extractRawStyleAndScriptFromHead,
+  findHtml5HeadEnd,
+  findHtml5RawTagEnd,
+  findHtml5ScriptEnd,
+  findHtml5StyleEnd,
+  findHtmlCommentEnd,
+  findTagClose,
+  isAsciiAlphaCode,
+  isHtmlAsciiWhitespaceCode,
+  isHtmlRcdataOrRawtextTag,
+  isInForeignContent,
+  parseTagAttributesSlice,
+  popForeignStack,
+  pushForeignOpenTag,
+  scanCssResourceCandidates,
+  stripCssCommentsOutsideStrings,
+  stripNamespacePrefix,
+  trySkipHtml5CommentOrBogus,
+  walkHtml5Tag,
+} from './html5-scanner.ts'
+import type { ForeignStackFrame } from './html5-scanner.ts'
+import {
   DEFAULT_MAX_WIDGET_BYTES,
   EXPLAIN_META_KIND,
   MAX_PREFERRED_HEIGHT,
@@ -14,24 +37,15 @@ import type { ExplainWidgetInput, ExplainWidgetMeta } from './types.ts'
 const MAX_TITLE_CHARS = 160
 const MAX_SUMMARY_CHARS = 280
 
-const HTML5_TAG_ATTRS = '(?:[^>=]|=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s"\'>][^\\s>]*|(?=>|$)))*'
-const DOCTYPE_TAG_RE = new RegExp(`<!doctype\\b${HTML5_TAG_ATTRS}>`, 'giu')
-const BASE_TAG_RE = new RegExp(`<\\s*base\\b${HTML5_TAG_ATTRS}>`, 'giu')
-const META_TAG_RE = new RegExp(`<\\s*meta\\b(${HTML5_TAG_ATTRS})>`, 'giu')
-const HEAD_BLOCK_RE = new RegExp(
-  `<\\s*head\\b${HTML5_TAG_ATTRS}>([\\s\\S]*?)<\\s*/\\s*head(?:[\\s/][^>]*)?>`,
-  'giu',
-)
-const HEAD_RAW_TAG_RE = new RegExp(
-  `<\\s*(style|script)\\b${HTML5_TAG_ATTRS}>[\\s\\S]*?<\\s*/\\s*\\1(?:[\\s/][^>]*)?>`,
-  'giu',
-)
-const HTML_TAG_RE = new RegExp(`<\\s*/?\\s*html\\b${HTML5_TAG_ATTRS}>`, 'giu')
-const BODY_TAG_RE = new RegExp(`<\\s*/?\\s*body\\b${HTML5_TAG_ATTRS}>`, 'giu')
-const EXTERNAL_RESOURCE_TAG_RE = new RegExp(
-  `<\\s*(script|link|img|audio|video|source|image|use|feImage|a|area|form|track)\\b(${HTML5_TAG_ATTRS})(?:>|$)`,
-  'giu',
-)
+const DOC_WRAPPER_HINT_RE = /<(?:!doctype(?=[\t\n\f\r >]|$)|\/?(?:html|body|head|base|meta)(?=[\t\n\f\r />]|$))/iu
+const NESTED_FRAME_OR_OBJECT_RE = /<\s*(?:iframe|frame|frameset|object|embed|applet)\b/iu
+const NESTED_FRAME_ERROR = 'explain: 讲解微件禁止包含嵌套 iframe、object 或 embed 标签。'
+const CSS_RESOURCE_HINT_RE = /url|@import|image-set|\bsrc\s*\(/iu
+const HTTP_EQUIV_HINT_RE = /http-equiv/iu
+const TAG_OPEN_START_STICKY_RE = /<([a-zA-Z][^\t\n\f\r />]*)/uy
+const TAG_CLOSE_PREFIX_STICKY_RE = /<\/([a-zA-Z][^\t\n\f\r />]*)/uy
+const WRAPPER_TAG_PREFIX_STICKY_RE = /<(\/?)([a-zA-Z][^\t\n\f\r />]*)/uy
+const DOCTYPE_PREFIX_STICKY_RE = /<!doctype(?=[\t\n\f\r >]|$)/iuy
 const EVENT_HANDLER_ATTR_RE = /^[oO][nN][a-zA-Z]+$/u
 const URL_BEARING_ATTRS = new Set([
   'src',
@@ -42,6 +56,7 @@ const URL_BEARING_ATTRS = new Set([
   'poster',
   'data',
   'srcset',
+  'background',
 ])
 const CSS_URL_BEARING_ATTRS = new Set([
   'style',
@@ -61,7 +76,8 @@ const CSS_URL_BEARING_ATTRS = new Set([
   'content',
 ])
 const SAFE_DATA_IMAGE_RASTER_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|tiff)(?:[;,]|$)/iu
-const SAFE_DATA_MEDIA_RE = /^data:(?:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|tiff)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+)(?:[;,]|$)/iu
+const SAFE_DATA_MEDIA_RE =
+  /^data:(?:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|tiff)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+)(?:[;,]|$)/iu
 const SAFE_FRAGMENT_ID_RE = /^#[a-zA-Z_][\w:.-]*$/u
 const SAFE_MARKER_ID_RE = /^[a-zA-Z_][\w:.-]{0,63}$/u
 const SVG_LOCAL_REF_ONLY_TAGS = new Set([
@@ -133,111 +149,66 @@ const SVG_SECURITY_MARKER_ERROR =
   'explain: SVG marker 标签存在非法嵌套、未闭合、未知资源属性或受限子元素，已被沙箱拦截。'
 const DANGEROUS_HREF_PROTOCOL_ERROR =
   'explain: href/xlink:href 禁止使用外部网络 URL、脚本协议、file/blob 或非安全 data: 载荷；请仅使用 #锚点 或安全内联资源。'
-const TAG_OPEN_START_STICKY_RE = /<([a-zA-Z][\w:-]*)(?=[\s/>]|$)/uy
-const TAG_CLOSE_STICKY_RE = new RegExp(`<\\/\\s*([a-zA-Z][\\w:-]*)(?:[\\s/]${HTML5_TAG_ATTRS})?>`, 'uy')
-const HTML_COMMENT_STICKY_RE = /<!--[\s\S]*?-->/uy
-const RAW_END_SCRIPT_RE = /<\s*\/\s*script(?:[\s/][^>]*)?>/giu
-const RAW_END_STYLE_RE = /<\s*\/\s*style(?:[\s/][^>]*)?>/giu
-const NESTED_FRAME_OR_OBJECT_RE = /<\s*(?:iframe|frame|frameset|object|embed|applet)\b/iu
-const NESTED_FRAME_ERROR = 'explain: 讲解微件禁止包含嵌套 iframe、object 或 embed 标签。'
-const ATTR_PAIR_RE = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/gu
-
-const NAMED_ENTITIES: Readonly<Record<string, string>> = {
-  amp: '&',
-  apos: "'",
-  colon: ':',
-  gt: '>',
-  lt: '<',
-  nbsp: ' ',
-  newline: '\n',
-  quot: '"',
-  tab: '\t',
-}
-
-function decodeHtmlEntities(raw: string): string {
-  return raw.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));?/giu, (whole, hex?: string, dec?: string, named?: string) => {
-    if (hex !== undefined) {
-      const code = Number.parseInt(hex, 16)
-      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
-    }
-    if (dec !== undefined) {
-      const code = Number.parseInt(dec, 10)
-      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
-    }
-    if (named !== undefined) {
-      const resolved = NAMED_ENTITIES[named.toLowerCase()]
-      if (resolved !== undefined) return resolved
-    }
-    return whole
-  })
-}
-
-function parseTagAttributes(attrSource: string): { readonly name: string; readonly value: string }[] {
-  const attrs: { readonly name: string; readonly value: string }[] = []
-  ATTR_PAIR_RE.lastIndex = 0
-  let match: RegExpExecArray | null = ATTR_PAIR_RE.exec(attrSource)
-  while (match !== null) {
-    const rawName = match[1]
-    if (rawName !== undefined) {
-      const value = match[2] ?? match[3] ?? match[4] ?? ''
-      attrs.push({ name: rawName.toLowerCase(), value })
-    }
-    match = ATTR_PAIR_RE.exec(attrSource)
-  }
-  return attrs
-}
+const NESTED_FRAME_TAGS = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 'applet'])
 
 function normalizedUrlCandidate(rawValue: string): string {
   const decoded = decodeHtmlEntities(rawValue)
-  let compact = ''
+  let needsStrip = false
   for (let i = 0; i < decoded.length; i += 1) {
-    const code = decoded.charCodeAt(i)
-    if (code > 0x20) compact += decoded.charAt(i)
+    if (decoded.charCodeAt(i) <= 0x20) {
+      needsStrip = true
+      break
+    }
   }
-  return compact
+  if (!needsStrip) return decoded
+  const parts: string[] = []
+  let sliceStart = 0
+  for (let i = 0; i < decoded.length; i += 1) {
+    if (decoded.charCodeAt(i) <= 0x20) {
+      if (i > sliceStart) parts.push(decoded.slice(sliceStart, i))
+      sliceStart = i + 1
+    }
+  }
+  if (sliceStart < decoded.length) parts.push(decoded.slice(sliceStart))
+  return parts.join('')
 }
 
-function isExternalUrl(rawValue: string): boolean {
-  return /^(?:https?:|\/\/)/iu.test(normalizedUrlCandidate(rawValue))
+function isExternalCompactUrl(compact: string): boolean {
+  return /^(?:https?:|\/\/)/iu.test(compact)
 }
 
-const OFFLINE_RESOURCE_ERROR = 'explain: 讲解微件运行在严格离线沙箱中，禁止引用外部 http(s) 脚本、样式或媒体资源；请使用内联 SVG/Canvas/CSS/JS 或 data: URI。'
+const OFFLINE_RESOURCE_ERROR =
+  'explain: 讲解微件运行在严格离线沙箱中，禁止引用外部 http(s) 脚本、样式或媒体资源；请使用内联 SVG/Canvas/CSS/JS 或 data: URI。'
 const DANGEROUS_URI_ERROR =
   'explain: 讲解微件禁止使用 javascript:、vbscript: 或危险 data: 协议链接（如 text/html、image/svg+xml、application/xhtml+xml）。'
 
-function decodeCssEscapes(raw: string): string {
-  return raw
-    .replace(/\\(?:\r\n|[\r\n\f])/gu, '')
-    .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|\\([^\r\n\f])/gu, (_whole, hex?: string, escaped?: string) => {
-      if (hex !== undefined) {
-        const code = Number.parseInt(hex, 16)
-        if (code === 0 || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) {
-          return '\uFFFD'
-        }
-        return String.fromCodePoint(code)
-      }
-      return escaped ?? ''
-    })
+function assertSafeCssResourceCandidate(source: string): void {
+  const compact = normalizedUrlCandidate(source)
+  if (compact.length === 0) return
+  if (isExternalCompactUrl(compact)) throw new Error(OFFLINE_RESOURCE_ERROR)
+  if (isDangerousCompactUriScheme(compact)) throw new Error(DANGEROUS_URI_ERROR)
 }
 
-function stripNamespacePrefix(rawTagName: string): string {
-  const lower = rawTagName.toLowerCase()
-  const colonIdx = lower.lastIndexOf(':')
-  return colonIdx >= 0 ? lower.slice(colonIdx + 1) : lower
-}
-
-function rejectExternalCssResources(text: string): void {
-  const withoutComments = decodeHtmlEntities(text).replace(/\u0000/gu, '').replace(/\/\*[\s\S]*?\*\//gu, '')
-  const css = decodeCssEscapes(withoutComments)
-  for (const match of css.matchAll(/(?:\burl\s*\(\s*|@import(?:\s+|(?=["'])))(?:"([^"]*)"|'([^']*)'|([^\s)'";]+))/giu)) {
-    const source = match[1] ?? match[2] ?? match[3] ?? ''
-    if (isExternalUrl(source)) throw new Error(OFFLINE_RESOURCE_ERROR)
-    if (isDangerousUriScheme(source)) throw new Error(DANGEROUS_URI_ERROR)
+function auditCssVariant(css: string): void {
+  scanCssResourceCandidates(css, assertSafeCssResourceCandidate)
+  if (css.includes('/*')) {
+    scanCssResourceCandidates(stripCssCommentsOutsideStrings(css), assertSafeCssResourceCandidate)
   }
 }
 
-function isDangerousUriScheme(rawValue: string): boolean {
-  const compact = normalizedUrlCandidate(rawValue)
+function rejectExternalCssResources(text: string): void {
+  if (!text.includes('&') && !text.includes('\\') && !text.includes('/*') && !CSS_RESOURCE_HINT_RE.test(text)) {
+    return
+  }
+  const rawClean = text.replace(/\u0000/gu, '\uFFFD')
+  auditCssVariant(rawClean)
+  if (text.includes('&')) {
+    const entityClean = decodeHtmlEntities(text).replace(/\u0000/gu, '\uFFFD')
+    if (entityClean !== rawClean) auditCssVariant(entityClean)
+  }
+}
+
+function isDangerousCompactUriScheme(compact: string): boolean {
   if (/^(?:javascript|vbscript):/iu.test(compact)) return true
   if (/^data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)(?:[;,]|$)/iu.test(compact)) return true
   if (/^(?:file|filesystem|blob|ftp|ws|wss|ms-appx|chrome-extension|about|data):/iu.test(compact)) {
@@ -249,8 +220,7 @@ function isDangerousUriScheme(rawValue: string): boolean {
   return false
 }
 
-function isAllowedHrefValue(tagName: string, rawValue: string): boolean {
-  const compact = normalizedUrlCandidate(rawValue)
+function isAllowedCompactHrefValue(tagName: string, compact: string): boolean {
   if (compact.length === 0) return false
   if (compact.startsWith('#')) {
     return SAFE_FRAGMENT_ID_RE.test(compact)
@@ -280,22 +250,30 @@ function extractSrcsetUrls(rawValue: string): string[] {
 }
 
 function assertSafeUrlAttrValue(attrName: string, rawValue: string, tagName = ''): void {
-  const candidates = attrName === 'srcset' ? extractSrcsetUrls(rawValue) : [rawValue]
-  for (const candidate of candidates) {
-    if (isExternalUrl(candidate)) {
-      throw new Error(OFFLINE_RESOURCE_ERROR)
+  if (attrName === 'srcset') {
+    for (const candidate of extractSrcsetUrls(rawValue)) {
+      const compact = normalizedUrlCandidate(candidate)
+      if (isExternalCompactUrl(compact)) throw new Error(OFFLINE_RESOURCE_ERROR)
+      if (isDangerousCompactUriScheme(compact)) throw new Error(DANGEROUS_URI_ERROR)
     }
-    if (isDangerousUriScheme(candidate)) {
-      throw new Error(DANGEROUS_URI_ERROR)
-    }
-    if ((attrName === 'href' || attrName === 'xlink:href') && !isAllowedHrefValue(tagName, candidate)) {
+    return
+  }
+  const compact = normalizedUrlCandidate(rawValue)
+  if (isExternalCompactUrl(compact)) {
+    throw new Error(OFFLINE_RESOURCE_ERROR)
+  }
+  if (isDangerousCompactUriScheme(compact)) {
+    throw new Error(DANGEROUS_URI_ERROR)
+  }
+  if (attrName === 'href' || attrName === 'xlink:href') {
+    if (!isAllowedCompactHrefValue(tagName, compact)) {
       throw new Error(DANGEROUS_HREF_PROTOCOL_ERROR)
     }
   }
 }
 
-function validateSvgMarkerOpenTag(attrSource: string): void {
-  for (const attr of parseTagAttributes(attrSource)) {
+function validateSvgMarkerOpenTag(html: string, attrStart: number, attrEnd: number): void {
+  for (const attr of parseTagAttributesSlice(html, attrStart, attrEnd)) {
     const name = attr.name
     if (EVENT_HANDLER_ATTR_RE.test(name)) continue
     if (URL_BEARING_ATTRS.has(name)) {
@@ -311,172 +289,128 @@ function validateSvgMarkerOpenTag(attrSource: string): void {
   }
 }
 
-function hasExternalResourceUrl(html: string): boolean {
-  EXTERNAL_RESOURCE_TAG_RE.lastIndex = 0
-  let match: RegExpExecArray | null = EXTERNAL_RESOURCE_TAG_RE.exec(html)
-  while (match !== null) {
-    const attrSource = match[2] ?? ''
-    for (const attr of parseTagAttributes(attrSource)) {
-      if (attr.name === 'srcset') {
-        if (extractSrcsetUrls(attr.value).some(candidate => isExternalUrl(candidate))) return true
-      } else if (URL_BEARING_ATTRS.has(attr.name)) {
-        if (isExternalUrl(attr.value)) return true
-      }
-    }
-    match = EXTERNAL_RESOURCE_TAG_RE.exec(html)
-  }
-  return false
-}
-
-function isWhitespaceOnly(text: string, fromIndex: number): boolean {
-  for (let i = fromIndex; i < text.length; i += 1) {
-    if (!/\s/u.test(text.charAt(i))) return false
+function isEventHandlerAttrSlice(html: string, start: number, end: number): boolean {
+  if (end - start < 3) return false
+  const c0 = html.charCodeAt(start)
+  const c1 = html.charCodeAt(start + 1)
+  if ((c0 !== 111 && c0 !== 79) || (c1 !== 110 && c1 !== 78)) return false
+  for (let i = start + 2; i < end; i += 1) {
+    if (!isAsciiAlphaCode(html.charCodeAt(i))) return false
   }
   return true
 }
 
-function endsWithTrailingSlash(text: string): boolean {
-  for (let i = text.length - 1; i >= 0; i -= 1) {
-    const ch = text.charAt(i)
-    if (/\s/u.test(ch)) continue
-    return ch === '/'
-  }
-  return false
+function isDangerousMalformedAttrNameSlice(html: string, start: number): boolean {
+  const first = html.charCodeAt(start)
+  return first === 61 || first === 34 || first === 39 || first === 60
 }
 
-function stripDangerousTagAttributes(tagName: string, attrSource: string, hasClosingGt = true): string {
-  const n = attrSource.length
-  let i = 0
-  let out = `<${tagName}`
-  while (i < n) {
-    const wsStart = i
-    while (i < n && /[\s/]/u.test(attrSource.charAt(i))) {
-      if (attrSource.charAt(i) === '/' && isWhitespaceOnly(attrSource, i + 1)) {
-        out += attrSource.slice(wsStart)
-        return hasClosingGt ? `${out}>` : out
-      }
-      i += 1
-    }
-    if (i >= n) break
-    const nameStart = i
-    while (i < n && !/[\s"'/<>=]/u.test(attrSource.charAt(i))) i += 1
-    if (i === nameStart) {
-      i += 1
-      continue
-    }
-    const rawName = attrSource.slice(nameStart, i)
-    const lowerName = rawName.toLowerCase()
-    let j = i
-    while (j < n && /\s/u.test(attrSource.charAt(j))) j += 1
-    let attrEnd = i
-    let attrValue = ''
-    if (j < n && attrSource.charAt(j) === '=') {
-      j += 1
-      while (j < n && /\s/u.test(attrSource.charAt(j))) j += 1
-      const quote = attrSource.charAt(j)
-      if (quote === '"' || quote === "'") {
-        const close = attrSource.indexOf(quote, j + 1)
-        const valEnd = close === -1 ? n : close
-        attrValue = attrSource.slice(j + 1, valEnd)
-        attrEnd = close === -1 ? n : close + 1
-      } else {
-        let valEnd = j
-        while (valEnd < n && !/[\s>]/u.test(attrSource.charAt(valEnd))) valEnd += 1
-        attrValue = attrSource.slice(j, valEnd)
-        attrEnd = valEnd
-      }
-    }
-    i = attrEnd
+function stripDangerousTagAttributesIfChanged(
+  html: string,
+  tagLt: number,
+  tagName: string,
+  attrStart: number,
+  attrEnd: number,
+  hasClosingGt: boolean,
+): string | undefined {
+  const removed: Array<{ readonly sepStart: number; readonly rawEnd: number }> = []
 
-    if (EVENT_HANDLER_ATTR_RE.test(rawName)) {
-      continue
+  walkHtml5Tag(html, attrStart, attrEnd, (sepStart, nameStart, nameEnd, valStart, valEnd, rawEnd) => {
+    if (
+      isEventHandlerAttrSlice(html, nameStart, nameEnd)
+      || isDangerousMalformedAttrNameSlice(html, nameStart)
+    ) {
+      removed.push({ sepStart, rawEnd })
+      return
     }
-    if (CSS_URL_BEARING_ATTRS.has(lowerName)) rejectExternalCssResources(attrValue)
+
+    const lowerName = html.slice(nameStart, nameEnd).toLowerCase()
+    if (CSS_URL_BEARING_ATTRS.has(lowerName)) {
+      rejectExternalCssResources(valEnd > valStart ? html.slice(valStart, valEnd) : '')
+    }
     if (URL_BEARING_ATTRS.has(lowerName)) {
-      assertSafeUrlAttrValue(lowerName, attrValue, tagName)
+      assertSafeUrlAttrValue(lowerName, valEnd > valStart ? html.slice(valStart, valEnd) : '', tagName)
     }
-    out += attrSource.slice(wsStart, attrEnd)
-  }
-  return hasClosingGt ? `${out}>` : out
-}
+  })
 
-function findTagClose(html: string, fromIndex: number): number {
-  const n = html.length
-  let i = fromIndex
-  while (i < n) {
-    const ch = html.charAt(i)
-    if (ch === '>') return i
-    if (ch === '=') {
-      i += 1
-      while (i < n && /\s/u.test(html.charAt(i))) i += 1
-      if (i >= n) return -1
-      const valFirst = html.charAt(i)
-      if (valFirst === '>') return i
-      if (valFirst === '"' || valFirst === "'") {
-        const close = html.indexOf(valFirst, i + 1)
-        if (close === -1) return -1
-        i = close + 1
-      } else {
-        while (i < n && !/[\s>]/u.test(html.charAt(i))) i += 1
-      }
-      continue
+  if (removed.length === 0) return undefined
+  let keptStart = tagLt
+  let out = ''
+  for (const { sepStart, rawEnd } of removed) {
+    out += html.slice(keptStart, sepStart)
+    const needsSeparator = rawEnd < attrEnd
+      && !isHtmlAsciiWhitespaceCode(html.charCodeAt(rawEnd))
+      && html.charCodeAt(rawEnd) !== 47
+    if (needsSeparator && out.length > 0 && !isHtmlAsciiWhitespaceCode(out.charCodeAt(out.length - 1))) {
+      out += ' '
     }
-    i += 1
+    keptStart = rawEnd
   }
-  return -1
+  out += html.slice(keptStart, attrEnd)
+  return hasClosingGt ? `${out}>` : out
 }
 
 function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
   let cursor = 0
-  const chunks: string[] = []
+  let unchangedStart = 0
+  let chunks: string[] | null = null
   let insideMarker = false
+  const foreignStack: ForeignStackFrame[] = []
   const n = html.length
   while (cursor < n) {
     const lt = html.indexOf('<', cursor)
-    if (lt === -1) {
-      chunks.push(cursor === 0 ? html : html.slice(cursor))
-      break
-    }
-    if (lt > cursor) {
-      chunks.push(html.slice(cursor, lt))
-    }
+    if (lt === -1) break
 
-    HTML_COMMENT_STICKY_RE.lastIndex = lt
-    const commentMatch = HTML_COMMENT_STICKY_RE.exec(html)
-    if (commentMatch !== null) {
-      chunks.push(commentMatch[0])
-      cursor = HTML_COMMENT_STICKY_RE.lastIndex
+    if (html.startsWith('<!--', lt)) {
+      const commentEnd = findHtmlCommentEnd(html, lt)
+      if (commentEnd === -1) {
+        chunks ??= []
+        if (lt > unchangedStart) chunks.push(html.slice(unchangedStart, lt))
+        unchangedStart = n
+        break
+      }
+      cursor = commentEnd
       continue
     }
 
-    TAG_CLOSE_STICKY_RE.lastIndex = lt
-    const closeTagMatch = TAG_CLOSE_STICKY_RE.exec(html)
-    if (closeTagMatch !== null) {
-      const closeTagName = closeTagMatch[1]
-      if (closeTagName !== undefined) {
-        const closeBase = stripNamespacePrefix(closeTagName)
-        if (closeBase === 'marker') {
+    const skippedComment = trySkipHtml5CommentOrBogus(html, lt, isInForeignContent(foreignStack) ? 1 : 0)
+    if (skippedComment !== -1) {
+      cursor = skippedComment
+      continue
+    }
+
+    TAG_CLOSE_PREFIX_STICKY_RE.lastIndex = lt
+    const closePrefixMatch = TAG_CLOSE_PREFIX_STICKY_RE.exec(html)
+    if (closePrefixMatch !== null) {
+      const gt = findTagClose(html, TAG_CLOSE_PREFIX_STICKY_RE.lastIndex)
+      if (gt !== -1) {
+        const closeTagName = closePrefixMatch[1]
+        const baseCloseTag = closeTagName === undefined ? '' : stripNamespacePrefix(closeTagName)
+        if (baseCloseTag === 'marker') {
           if (!insideMarker) {
             throw new Error(SVG_SECURITY_MARKER_ERROR)
           }
           insideMarker = false
+        } else {
+          popForeignStack(foreignStack, baseCloseTag)
         }
+        cursor = gt + 1
+        continue
       }
-      chunks.push(closeTagMatch[0])
-      cursor = TAG_CLOSE_STICKY_RE.lastIndex
-      continue
     }
 
     TAG_OPEN_START_STICKY_RE.lastIndex = lt
     const openMatch = TAG_OPEN_START_STICKY_RE.exec(html)
     if (openMatch === null) {
-      chunks.push('<')
       cursor = lt + 1
       continue
     }
 
     const tagName = openMatch[1] ?? ''
     const baseTag = stripNamespacePrefix(tagName)
+    if (NESTED_FRAME_TAGS.has(baseTag)) {
+      throw new Error(NESTED_FRAME_ERROR)
+    }
     if (baseTag === 'foreignobject') {
       throw new Error(SVG_SECURITY_FOREIGN_OBJECT_ERROR)
     }
@@ -485,18 +419,16 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
     }
 
     const attrStart = TAG_OPEN_START_STICKY_RE.lastIndex
-    const gt = findTagClose(html, attrStart)
+    const { gt, selfClosing: isSelfClosing } = walkHtml5Tag(html, attrStart, n)
     const hasClosingGt = gt !== -1
     const attrEnd = hasClosingGt ? gt : n
     const tagEnd = hasClosingGt ? gt + 1 : n
-    const attrSource = attrStart === attrEnd ? '' : html.slice(attrStart, attrEnd)
-    const isSelfClosing = hasClosingGt && attrSource.length > 0 && endsWithTrailingSlash(attrSource)
 
     if (baseTag === 'marker') {
       if (insideMarker || !hasClosingGt) {
         throw new Error(SVG_SECURITY_MARKER_ERROR)
       }
-      validateSvgMarkerOpenTag(attrSource)
+      validateSvgMarkerOpenTag(html, attrStart, attrEnd)
       if (!isSelfClosing) {
         insideMarker = true
       }
@@ -504,28 +436,47 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
       throw new Error(SVG_SECURITY_MARKER_ERROR)
     }
 
-    const cleanedOpen = attrSource.length === 0
-      ? (hasClosingGt ? `<${tagName}>` : `<${tagName}`)
-      : stripDangerousTagAttributes(tagName, attrSource, hasClosingGt)
-    chunks.push(cleanedOpen)
+    if (attrEnd > attrStart) {
+      const cleanedOpen = stripDangerousTagAttributesIfChanged(html, lt, tagName, attrStart, attrEnd, hasClosingGt)
+      if (cleanedOpen !== undefined) {
+        chunks ??= []
+        if (lt > unchangedStart) chunks.push(html.slice(unchangedStart, lt))
+        chunks.push(cleanedOpen)
+        unchangedStart = tagEnd
+      }
+    }
+
+    const wasInForeign = isInForeignContent(foreignStack)
+    pushForeignOpenTag(foreignStack, html, baseTag, attrStart, attrEnd, hasClosingGt, isSelfClosing)
+    const nowInForeign = isInForeignContent(foreignStack)
 
     const lowerTag = tagName.toLowerCase()
-    if (hasClosingGt && (lowerTag === 'script' || lowerTag === 'style')) {
-      const endRe = lowerTag === 'script' ? RAW_END_SCRIPT_RE : RAW_END_STYLE_RE
-      endRe.lastIndex = tagEnd
-      const closeMatch = endRe.exec(html)
-      if (closeMatch !== null) {
-        const body = html.slice(tagEnd, closeMatch.index)
-        if (lowerTag === 'style') rejectExternalCssResources(body)
-        chunks.push(body, closeMatch[0])
-        cursor = closeMatch.index + closeMatch[0].length
-      } else {
-        const body = html.slice(tagEnd)
-        if (lowerTag === 'style') rejectExternalCssResources(body)
-        chunks.push(body)
-        cursor = n
-      }
+    if (hasClosingGt && !wasInForeign && isHtmlRcdataOrRawtextTag(lowerTag)) {
+      const closeSpan = findHtml5RawTagEnd(html, tagEnd, lowerTag)
+      cursor = closeSpan !== null ? closeSpan.end : n
       continue
+    }
+    if (hasClosingGt && (lowerTag === 'script' || lowerTag === 'style' || (wasInForeign && baseTag === 'script'))) {
+      if (wasInForeign && isSelfClosing) {
+        cursor = tagEnd
+        continue
+      }
+      if (lowerTag === 'style') {
+        const closeSpan = findHtml5StyleEnd(html, tagEnd)
+        rejectExternalCssResources(closeSpan !== null ? html.slice(tagEnd, closeSpan.start) : html.slice(tagEnd))
+        if (!nowInForeign) {
+          cursor = closeSpan !== null ? closeSpan.end : n
+          continue
+        }
+      } else if (!wasInForeign) {
+        const closeSpan = findHtml5ScriptEnd(html, tagEnd)
+        cursor = closeSpan !== null ? closeSpan.end : n
+        continue
+      } else {
+        const closeSpan = findHtml5RawTagEnd(html, tagEnd, lowerTag)
+        cursor = closeSpan !== null ? closeSpan.end : n
+        continue
+      }
     }
 
     cursor = tagEnd
@@ -533,36 +484,160 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
   if (insideMarker) {
     throw new Error(SVG_SECURITY_MARKER_ERROR)
   }
+  if (chunks === null) return html
+  if (unchangedStart < n) chunks.push(html.slice(unchangedStart))
   return chunks.join('')
 }
 
-function extractInlineFragment(rawHtml: string): string {
-  let cleaned = rawHtml
-    .replace(/\u0000/gu, '')
-    .replace(DOCTYPE_TAG_RE, '')
-    .replace(BASE_TAG_RE, '')
-    .replace(META_TAG_RE, (whole, attrSource: string) => {
-      const httpEquiv = parseTagAttributes(attrSource).find(attr => attr.name === 'http-equiv')?.value.trim().toLowerCase()
-      return httpEquiv === 'content-security-policy' || httpEquiv === 'refresh' ? '' : whole
-    })
-
+function stripDocumentWrappersLinear(source: string): {
+  readonly preservedHeadTags: string[]
+  readonly bodyHtml: string
+} {
   const preservedHeadTags: string[] = []
-  cleaned = cleaned.replace(HEAD_BLOCK_RE, (_whole, headInner: string) => {
-    const matches = headInner.match(HEAD_RAW_TAG_RE)
-    if (matches !== null) {
-      preservedHeadTags.push(...matches)
+  const chunks: string[] = []
+  const n = source.length
+  let cursor = 0
+  const foreignStack: ForeignStackFrame[] = []
+
+  while (cursor < n) {
+    const lt = source.indexOf('<', cursor)
+    if (lt === -1) {
+      chunks.push(cursor === 0 ? source : source.slice(cursor))
+      break
     }
-    return ''
-  })
+    if (lt > cursor) {
+      chunks.push(source.slice(cursor, lt))
+    }
 
-  cleaned = cleaned
-    .replace(HTML_TAG_RE, '')
-    .replace(BODY_TAG_RE, '')
-    .trim()
+    if (source.charCodeAt(lt + 1) === 33) {
+      DOCTYPE_PREFIX_STICKY_RE.lastIndex = lt
+      if (DOCTYPE_PREFIX_STICKY_RE.exec(source) !== null) {
+        const gt = source.indexOf('>', DOCTYPE_PREFIX_STICKY_RE.lastIndex)
+        if (gt !== -1) {
+          cursor = gt + 1
+          continue
+        }
+      }
+      if (source.startsWith('<!--', lt)) {
+        const commentEnd = findHtmlCommentEnd(source, lt)
+        if (commentEnd === -1) {
+          break
+        }
+        chunks.push(source.slice(lt, commentEnd))
+        cursor = commentEnd
+        continue
+      }
+    }
 
-  const combined = preservedHeadTags.length > 0
-    ? `${preservedHeadTags.join('\n')}\n${cleaned}`.trim()
-    : cleaned
+    const skippedComment = trySkipHtml5CommentOrBogus(source, lt, isInForeignContent(foreignStack) ? 1 : 0)
+    if (skippedComment !== -1) {
+      chunks.push(source.slice(lt, skippedComment))
+      cursor = skippedComment
+      continue
+    }
+
+    WRAPPER_TAG_PREFIX_STICKY_RE.lastIndex = lt
+    const tagMatch = WRAPPER_TAG_PREFIX_STICKY_RE.exec(source)
+    if (tagMatch === null) {
+      chunks.push('<')
+      cursor = lt + 1
+      continue
+    }
+
+    const isClose = tagMatch[1] === '/'
+    const lowerTag = (tagMatch[2] ?? '').toLowerCase()
+    const baseTag = stripNamespacePrefix(lowerTag)
+    const afterName = WRAPPER_TAG_PREFIX_STICKY_RE.lastIndex
+    const { gt, selfClosing } = walkHtml5Tag(source, afterName, n)
+
+    const wasInForeign = isInForeignContent(foreignStack)
+    if (gt !== -1) {
+      if (isClose) {
+        popForeignStack(foreignStack, baseTag)
+      } else {
+        pushForeignOpenTag(foreignStack, source, baseTag, afterName, gt, true, selfClosing)
+      }
+    }
+
+    if (!isClose && gt !== -1 && !wasInForeign && isHtmlRcdataOrRawtextTag(lowerTag)) {
+      const closeSpan = findHtml5RawTagEnd(source, gt + 1, lowerTag)
+      const endIdx = closeSpan === null ? n : closeSpan.end
+      chunks.push(source.slice(lt, endIdx))
+      cursor = endIdx
+      continue
+    }
+
+    if (!isClose && gt !== -1 && wasInForeign && !selfClosing && baseTag === 'script') {
+      const closeSpan = findHtml5RawTagEnd(source, gt + 1, lowerTag)
+      const endIdx = closeSpan === null ? n : closeSpan.end
+      chunks.push(source.slice(lt, endIdx))
+      cursor = endIdx
+      continue
+    }
+
+    if (!isClose && !wasInForeign && (lowerTag === 'script' || lowerTag === 'style') && gt !== -1) {
+      const closeSpan = lowerTag === 'script'
+        ? findHtml5ScriptEnd(source, gt + 1)
+        : findHtml5StyleEnd(source, gt + 1)
+      const endIdx = closeSpan === null ? n : closeSpan.end
+      chunks.push(source.slice(lt, endIdx))
+      cursor = endIdx
+      continue
+    }
+
+    if (gt !== -1 && (lowerTag === 'html' || lowerTag === 'body' || (!isClose && lowerTag === 'base'))) {
+      cursor = gt + 1
+      continue
+    }
+
+    if (!isClose && lowerTag === 'meta' && gt !== -1) {
+      const attrSlice = source.slice(afterName, gt)
+      if (HTTP_EQUIV_HINT_RE.test(attrSlice)) {
+        const rawHttpEquiv = parseTagAttributesSlice(source, afterName, gt).find(attr => attr.name === 'http-equiv')?.value
+        const httpEquiv = rawHttpEquiv === undefined ? undefined : decodeHtmlEntities(rawHttpEquiv).trim().toLowerCase()
+        if (httpEquiv === 'content-security-policy' || httpEquiv === 'refresh') {
+          cursor = gt + 1
+          continue
+        }
+      }
+      chunks.push(source.slice(lt, gt + 1))
+      cursor = gt + 1
+      continue
+    }
+
+    if (!isClose && lowerTag === 'head' && gt !== -1) {
+      const closeSpan = findHtml5HeadEnd(source, gt + 1)
+      if (closeSpan !== null) {
+        const headInner = source.slice(gt + 1, closeSpan.start)
+        extractRawStyleAndScriptFromHead(headInner, preservedHeadTags)
+        cursor = closeSpan.end
+        continue
+      }
+    }
+
+    if (gt !== -1) {
+      chunks.push(source.slice(lt, gt + 1))
+      cursor = gt + 1
+    } else {
+      chunks.push('<')
+      cursor = lt + 1
+    }
+  }
+
+  return { preservedHeadTags, bodyHtml: chunks.join('').trim() }
+}
+
+function extractInlineFragment(rawHtml: string): string {
+  const cleanZero = rawHtml.includes('\u0000') ? rawHtml.replace(/\u0000/gu, '') : rawHtml
+  let combined: string
+  if (!DOC_WRAPPER_HINT_RE.test(cleanZero)) {
+    combined = cleanZero.trim()
+  } else {
+    const { preservedHeadTags, bodyHtml } = stripDocumentWrappersLinear(cleanZero)
+    combined = preservedHeadTags.length > 0
+      ? `${preservedHeadTags.join('\n')}\n${bodyHtml}`.trim()
+      : bodyHtml
+  }
   if (NESTED_FRAME_OR_OBJECT_RE.test(combined)) {
     throw new Error(NESTED_FRAME_ERROR)
   }
@@ -581,6 +656,9 @@ export function prepareExplainWidgetMeta(
   input: ExplainWidgetInput,
   maxWidgetBytes: number = DEFAULT_MAX_WIDGET_BYTES,
 ): ExplainWidgetMeta {
+  if (!Number.isFinite(maxWidgetBytes) || maxWidgetBytes <= 0) {
+    throw new Error('explain: maxWidgetBytes 必须是正的有限数值。')
+  }
   const safeMaxBytes = Math.max(4_096, Math.trunc(maxWidgetBytes))
   const normalizedTitle = input.title.replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE_CHARS)
   if (normalizedTitle.length === 0) {
@@ -589,19 +667,14 @@ export function prepareExplainWidgetMeta(
 
   const rawByteLength = Buffer.byteLength(input.html, 'utf8')
   if (rawByteLength > safeMaxBytes) {
-    throw new Error(`explain: 微件 HTML 体积（${String(rawByteLength)} 字节）超出上限（${String(safeMaxBytes)} 字节 / 128 KiB）。`)
+    throw new Error(
+      `explain: 微件 HTML 体积（${String(rawByteLength)} 字节）超出上限（${String(safeMaxBytes)} 字节 / 128 KiB）。`,
+    )
   }
 
   const html = extractInlineFragment(input.html)
   if (html.length === 0) {
     throw new Error('explain: html 不能为空，请提供自包含的内联 HTML/SVG/CSS/JS 讲解片段。')
-  }
-
-  if (hasExternalResourceUrl(html)) {
-    throw new Error(OFFLINE_RESOURCE_ERROR)
-  }
-  if (NESTED_FRAME_OR_OBJECT_RE.test(html)) {
-    throw new Error(NESTED_FRAME_ERROR)
   }
 
   const sizeBytes = Buffer.byteLength(html, 'utf8')

@@ -19,9 +19,7 @@
   box-shadow: var(--avenlo-card-shadow);
 }
 
-.identityHeader {
-  padding-block: 18px 14px;
-}
+.identityHeader { padding-block: 18px 14px; }
 
 .identityPrimary,
 .settingCopy,
@@ -29,9 +27,14 @@
 .mindCompactCopy,
 .briefingText,
 .mindBody,
-.learningHighlightItem {
-  min-width: 0;
-}
+.learningHighlightItem,
+.heroBodyActions,
+.heroQuickTasks,
+.growthBody,
+.growthDetails,
+.mindSection,
+.rhythmStrip,
+.arcBox { min-width: 0; }
 
 .nameRow,
 .heroActionBar,
@@ -104,34 +107,15 @@
 }
 
 .statusLine[data-state="silent"]::before,
-.briefingBullet {
-  background: var(--dsw-alias-label-tertiary);
-}
+.briefingBullet { background: var(--dsw-alias-label-tertiary); }
 
-.heroActionBar {
-  margin-top: 12px;
-  gap: 8px 16px;
-  justify-content: space-between;
-  align-items: flex-start;
-}
-
-.heroBodyActions,
-.heroQuickTasks {
-  min-width: 0;
-}
+.heroActionBar { margin-top: 12px; gap: 8px 16px; justify-content: space-between; align-items: flex-start; }
 
 .heroActionButtons,
-.vibeGroup {
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
+.vibeGroup { min-width: 0; margin: 0; padding: 0; border: 0; }
 
 .heroActionButtons,
-.heroQuickTasks {
-  gap: 6px;
-}
+.heroQuickTasks { gap: 6px; }
 
 .lifeHero :is(.heroActionBtn, .heroQuickActionBtn, .heroInlineLinkBtn, .consolidateBtn,
   .briefingCheckBtn, .briefingJumpBtn, .studyReviewActionBtn, .mindPromiseBtn,
@@ -157,37 +141,14 @@
   color: var(--dsw-alias-label-primary);
 }
 
-.lifeHero :is(.heroActionBtn, .heroQuickActionBtn) {
-  min-height: 32px;
-  padding-inline: 12px;
-  font-weight: 500;
-}
-
-.lifeHero .heroActionBtn[data-primary="true"]:enabled {
-  background: var(--dsw-alias-button-primary-fill);
-  color: var(--dsw-alias-label-primary-foreground);
-}
-
-.lifeHero .heroActionBtn[data-primary="true"]:enabled:hover {
-  background: var(--dsw-alias-button-primary-hover);
-}
-
-.lifeHero .heroQuickActionBtn {
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.heroBtnIcon {
-  flex: none;
-  width: 16px;
-  height: 16px;
-}
+.lifeHero :is(.heroActionBtn, .heroQuickActionBtn) { min-height: 32px; padding-inline: 12px; font-weight: 500; }
+.lifeHero .heroActionBtn[data-primary="true"]:enabled { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); }
+.lifeHero .heroActionBtn[data-primary="true"]:enabled:hover { background: var(--dsw-alias-button-primary-hover); }
+.lifeHero .heroQuickActionBtn { background: transparent; color: var(--dsw-alias-label-secondary); }
+.heroBtnIcon { flex: none; width: 16px; height: 16px; }
 
 .heroActionFeedback,
-.consolidateNote {
-  flex-basis: 100%;
-  color: var(--dsw-alias-label-secondary);
-}
+.consolidateNote { flex-basis: 100%; color: var(--dsw-alias-label-secondary); }
 
 .briefingCluster,
 .studyReviewStrip,
@@ -196,45 +157,28 @@
 .learningHighlightSection,
 .briefingRow + .briefingRow,
 .mindItem + .mindItem,
-.rhythmSlot + .rhythmSlot {
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-}
+.rhythmSlot + .rhythmSlot { border-top: 0.5px solid var(--dsw-alias-border-l1); }
 
 .briefingHeader,
 .studyReviewStrip,
 .rhythmHeader,
 .mindHeader,
 .mindCompactRow,
-.errorNotice {
-  min-height: 44px;
-  justify-content: space-between;
-}
+.errorNotice { min-height: 44px; justify-content: space-between; }
 
-.studyReviewStrip:only-child {
-  border: 0;
-}
+.studyReviewStrip:only-child { border: 0; }
 
 .briefingHeading,
 .studyReviewTitle,
 .rhythmHeading,
 .mindTitle,
-.settingName {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.5;
-  font-weight: 500;
-  text-wrap: balance;
-}
+.settingName { margin: 0; font-size: 14px; line-height: 1.5; font-weight: 500; text-wrap: balance; }
 
 .briefingList,
 .mindList,
 .learningHighlightList,
 .rhythmList,
-.milestoneStrip {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
+.milestoneStrip { list-style: none; padding: 0; margin: 0; }
 
 .briefingRow,
 .mindItem,
@@ -250,253 +194,83 @@
 
 .briefingText,
 .mindBody,
-.settingCopy {
-  flex: 1;
-}
+.settingCopy { flex: 1; }
 
-.lifeHero .briefingCheckBtn {
-  width: 36px;
-  margin-inline: -9px;
-}
-
-.briefingCheckRing {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  corner-shape: round;
-  border: 0.5px solid var(--dsw-alias-label-tertiary);
-}
-
-.briefingBullet {
-  margin-inline: 6px;
-}
-
-.briefingRow[data-cue="due-soon"] .briefingCheckRing {
-  border-color: var(--avenlo-hue-amber);
-}
-
-.briefingRow[data-cue="overdue"] .briefingCheckRing {
-  border-color: var(--avenlo-hue-coral);
-}
-
-.briefingCuePill[data-urgent="true"] {
-  color: color-mix(in srgb, var(--avenlo-hue-amber) 60%, var(--dsw-alias-label-primary));
-}
-
-.briefingRow[data-cue="overdue"] .briefingCuePill {
-  color: color-mix(in srgb, var(--avenlo-hue-coral) 60%, var(--dsw-alias-label-primary));
-}
+.lifeHero .briefingCheckBtn { width: 36px; margin-inline: -9px; }
+.briefingCheckRing { width: 16px; height: 16px; border-radius: 50%; corner-shape: round; border: 0.5px solid var(--dsw-alias-label-tertiary); }
+.briefingBullet { margin-inline: 6px; }
+.briefingRow[data-cue="due-soon"] .briefingCheckRing { border-color: var(--avenlo-hue-amber); }
+.briefingRow[data-cue="overdue"] .briefingCheckRing { border-color: var(--avenlo-hue-coral); }
+.briefingCuePill[data-urgent="true"] { color: color-mix(in srgb, var(--avenlo-hue-amber) 60%, var(--dsw-alias-label-primary)); }
+.briefingRow[data-cue="overdue"] .briefingCuePill { color: color-mix(in srgb, var(--avenlo-hue-coral) 60%, var(--dsw-alias-label-primary)); }
 
 .studyReviewStrip,
 .mindCompactRow,
 .settingRow,
 .settingRowToggle,
-.learningHighlightSection {
-  padding-block: 10px;
-}
+.learningHighlightSection { padding-block: 10px; }
 
 .studyReviewCopy,
 .settingCopy,
-.mindCompactCopy {
-  display: grid;
-  gap: 3px;
-}
+.mindCompactCopy { display: grid; gap: 3px; }
 
-.lifeHero .growthSummary {
-  width: 100%;
-  min-height: 38px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-primary);
-}
+.lifeHero .growthSummary { width: 100%; min-height: 38px; font-weight: 500; color: var(--dsw-alias-label-primary); }
 
 @container (min-width: 640px) {
-  .details {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    padding-block: 3px;
-  }
-
+  .details { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-block: 3px; }
   .details > .growthDetails,
   .details > [data-open],
-  .growthDetails > [data-open] {
-    display: contents;
-  }
-
-  .details .growthSummary {
-    grid-row: 1;
-    width: auto;
-    margin: 0;
-    padding-inline: 12px;
-  }
-
-  .details .growthSummary[aria-expanded="true"] {
-    background: var(--dsw-alias-bg-layer-2);
-  }
-
-  .details .growthSummary + [aria-hidden] {
-    grid-column: 1 / -1;
-    min-width: 0;
-  }
+  .growthDetails > [data-open] { display: contents; }
+  .details .growthSummary { grid-row: 1; width: auto; margin: 0; padding-inline: 12px; }
+  .details .growthSummary[aria-expanded="true"] { background: var(--dsw-alias-bg-layer-2); }
+  .details .growthSummary + [aria-hidden] { grid-column: 1 / -1; min-width: 0; }
 }
 
-.growthBody,
-.growthDetails,
-.mindSection,
-.rhythmStrip,
-.arcBox {
-  min-width: 0;
-}
-
-.vitalsCompact {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 24px;
-  padding-block: 8px;
-}
-
-.vitalRow {
-  display: grid;
-  align-items: center;
-  grid-template-columns: minmax(4.5em, auto) minmax(0, 1fr) auto;
-  gap: 8px;
-}
+.vitalsCompact { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 24px; padding-block: 8px; }
+.vitalRow { display: grid; align-items: center; grid-template-columns: minmax(4.5em, auto) minmax(0, 1fr) auto; gap: 8px; }
 
 .vitalLabel,
 .vitalPct,
-.mindEmpty {
-  color: var(--dsw-alias-label-secondary);
-}
+.mindEmpty { color: var(--dsw-alias-label-secondary); }
 
 .vitalTrack,
-.arcTrack {
-  display: block;
-  position: relative;
-  height: 4px;
-  background: var(--avenlo-meter-track);
-  overflow: hidden;
-}
+.arcTrack { display: block; position: relative; height: 4px; background: var(--avenlo-meter-track); overflow: hidden; }
 
 .srMeter,
-.srProgress {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  clip-path: inset(50%);
-}
+.srProgress { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
 
 .vitalFill,
-.arcFill {
-  display: block;
-  height: 100%;
-  transform-origin: left;
-}
+.arcFill { display: block; height: 100%; transform-origin: left; }
 
-.arcFill {
-  background: var(--avenlo-hue-blush);
-}
-
-.vitalFill {
-  background: var(--vital-fill);
-}
-
-.vitalRow[data-vital="satiety"] {
-  --vital-fill: var(--avenlo-hue-sage);
-}
-
-.vitalRow[data-vital="hydration"] {
-  --vital-fill: var(--avenlo-hue-sky);
-}
-
-.vitalRow[data-vital="energy"] {
-  --vital-fill: var(--avenlo-hue-mint);
-}
-
-.vitalRow[data-tone="amber"] {
-  --vital-fill: var(--avenlo-hue-amber);
-}
-
-.vitalRow[data-tone="rose"] {
-  --vital-fill: var(--dsw-alias-state-error-primary);
-}
-
-.vitalRow[data-tone="rose"] .vitalPct {
-  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 75%, var(--dsw-alias-label-primary));
-}
-
-.arcBox {
-  display: grid;
-  gap: 6px;
-  padding-block: 12px;
-}
+.arcFill { background: var(--avenlo-hue-blush); }
+.vitalFill { background: var(--vital-fill); }
+.vitalRow[data-vital="satiety"] { --vital-fill: var(--avenlo-hue-sage); }
+.vitalRow[data-vital="hydration"] { --vital-fill: var(--avenlo-hue-sky); }
+.vitalRow[data-vital="energy"] { --vital-fill: var(--avenlo-hue-mint); }
+.vitalRow[data-tone="amber"] { --vital-fill: var(--avenlo-hue-amber); }
+.vitalRow[data-tone="rose"] { --vital-fill: var(--dsw-alias-state-error-primary); }
+.vitalRow[data-tone="rose"] .vitalPct { color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 75%, var(--dsw-alias-label-primary)); }
+.arcBox { display: grid; gap: 6px; padding-block: 12px; }
 
 .milestoneStrip,
-.mindList {
-  padding-bottom: 10px;
-}
+.mindList { padding-bottom: 10px; }
 
 .milestoneChip[data-achieved="true"],
-.rhythmSlot[data-active="true"] {
-  color: var(--dsw-alias-label-primary);
-  font-weight: 500;
-}
+.rhythmSlot[data-active="true"] { color: var(--dsw-alias-label-primary); font-weight: 500; }
 
 .rhythmNowTag,
-.mindPromiseDone {
-  margin-left: auto;
-  color: var(--dsw-alias-label-secondary);
-}
+.mindPromiseDone { margin-left: auto; color: var(--dsw-alias-label-secondary); }
 
-.milestoneChip[data-achieved="true"] > [aria-hidden] {
-  color: color-mix(in srgb, var(--avenlo-hue-jade) 60%, var(--dsw-alias-label-primary));
-}
-
-.rhythmSlot[data-active="true"] .rhythmNowTag {
-  color: color-mix(in srgb, var(--avenlo-hue-mint) 60%, var(--dsw-alias-label-primary));
-}
-
-.lifeHero .learningHighlightBtn {
-  justify-content: flex-start;
-  text-align: left;
-  min-height: 44px;
-}
-
-.learningHighlightBtn[data-kind="aha"] {
-  --learning-hue: var(--avenlo-hue-jade);
-}
-
-.learningHighlightBtn[data-kind="confused"] {
-  --learning-hue: var(--avenlo-hue-amber);
-}
-
-.learningHighlightBtn[data-kind="explored"] {
-  --learning-hue: var(--avenlo-hue-iris);
-}
-
-.learningHighlightKind {
-  color: color-mix(in srgb, var(--learning-hue) 60%, var(--dsw-alias-label-primary));
-  flex: none;
-}
-
-.settingRow {
-  display: grid;
-  align-items: center;
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 55%);
-  gap: 8px;
-}
-
-.vibeGroup {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  background: var(--dsw-alias-settings-well-fill);
-  border-radius: var(--dsw-radius-md);
-  padding: 3px;
-}
-
-.lifeHero .vibeOption {
-  padding-inline: 4px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-}
+.milestoneChip[data-achieved="true"] > [aria-hidden] { color: color-mix(in srgb, var(--avenlo-hue-jade) 60%, var(--dsw-alias-label-primary)); }
+.rhythmSlot[data-active="true"] .rhythmNowTag { color: color-mix(in srgb, var(--avenlo-hue-mint) 60%, var(--dsw-alias-label-primary)); }
+.lifeHero .learningHighlightBtn { justify-content: flex-start; text-align: left; min-height: 44px; }
+.learningHighlightBtn[data-kind="aha"] { --learning-hue: var(--avenlo-hue-jade); }
+.learningHighlightBtn[data-kind="confused"] { --learning-hue: var(--avenlo-hue-amber); }
+.learningHighlightBtn[data-kind="explored"] { --learning-hue: var(--avenlo-hue-iris); }
+.learningHighlightKind { color: color-mix(in srgb, var(--learning-hue) 60%, var(--dsw-alias-label-primary)); flex: none; }
+.settingRow { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(320px, 55%); gap: 8px; }
+.vibeGroup { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); background: var(--dsw-alias-settings-well-fill); border-radius: var(--dsw-radius-md); padding: 3px; }
+.lifeHero .vibeOption { padding-inline: 4px; background: transparent; color: var(--dsw-alias-label-secondary); }
 
 .lifeHero .vibeOption[aria-pressed="true"],
 .lifeHero .heroActionBtn[data-active="true"] {
@@ -506,14 +280,8 @@
   box-shadow: var(--dsw-elevation-stroke);
 }
 
-.errorNotice {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.lifeHero button:disabled {
-  cursor: default;
-  color: var(--dsw-alias-label-tertiary);
-}
+.errorNotice { color: var(--dsw-alias-state-error-primary); }
+.lifeHero button:disabled { cursor: default; color: var(--dsw-alias-label-tertiary); }
 
 .lifeHero button:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -521,66 +289,24 @@
 }
 
 @media (hover: hover) {
-  .lifeHero button:where(:not(:disabled, [role="switch"])):hover {
-    background-color: var(--dsw-alias-interactive-bg-hover);
-  }
-
-  .lifeHero .briefingCheckBtn:hover .briefingCheckRing {
-    border-color: var(--dsw-alias-link);
-  }
+  .lifeHero button:where(:not(:disabled, [role="switch"])):hover { background-color: var(--dsw-alias-interactive-bg-hover); }
+  .lifeHero .briefingCheckBtn:hover .briefingCheckRing { border-color: var(--dsw-alias-link); }
 }
 
 @container (max-width: 640px) {
   .settingRow,
-  .vitalsCompact {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
+  .vitalsCompact { grid-template-columns: minmax(0, 1fr); }
   .today,
-  .details {
-    padding-inline: 14px;
-  }
-
-  .briefingRow {
-    display: grid;
-    grid-template-columns: 18px minmax(0, 1fr) auto;
-    gap: 2px 8px;
-  }
-
-  .briefingText {
-    grid-column: 2;
-    grid-row: 1;
-  }
-
-  .briefingSourceTag {
-    grid-column: 2;
-    grid-row: 2;
-  }
-
-  .briefingCuePill {
-    justify-self: end;
-    grid-column: 3;
-    grid-row: 1;
-  }
-
-  .lifeHero .briefingJumpBtn {
-    grid-column: 3;
-    grid-row: 2;
-    justify-self: end;
-  }
+  .details { padding-inline: 14px; }
+  .briefingRow { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 2px 8px; }
+  .briefingText { grid-column: 2; grid-row: 1; }
+  .briefingSourceTag { grid-column: 2; grid-row: 2; }
+  .briefingCuePill { justify-self: end; grid-column: 3; grid-row: 1; }
+  .lifeHero .briefingJumpBtn { grid-column: 3; grid-row: 2; justify-self: end; }
 }
 
 @container (max-width: 440px) {
-  .lifeHero :is(.heroActionBtn, .heroQuickActionBtn, .vibeOption, .briefingCheckBtn) {
-    min-height: 44px;
-  }
-
-  .vibeGroup {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .hotkeyAction {
-    flex-direction: column-reverse;
-    align-items: flex-end;
-  }
+  .lifeHero :is(.heroActionBtn, .heroQuickActionBtn, .vibeOption, .briefingCheckBtn) { min-height: 44px; }
+  .vibeGroup { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hotkeyAction { flex-direction: column-reverse; align-items: flex-end; }
 }

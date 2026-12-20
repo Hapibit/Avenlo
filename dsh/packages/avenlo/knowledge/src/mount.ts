@@ -2,7 +2,7 @@ import { lstat } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
-import { emitKnowledgeRevisionChanged } from './events.ts'
+import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './events.ts'
 import { KnowledgeUiRemote, type RagflowSettingsAccess } from './remote.ts'
 import { registerKnowledgeTools, resolveRootAgent } from './tools.ts'
 import type { KnowledgeFileDetail, KnowledgeLocalPdfOcrStatus } from './types.ts'
@@ -180,8 +180,11 @@ export async function registerWorkspaceKnowledge(
                     entry.dirty = true
                   }
                 }
-              } catch {
+              } catch (watchError: unknown) {
                 // 监听结束或瞬时异常不影响主装配，由后续写入或重挂载恢复
+                if (!watchSignal.aborted) {
+                  debugKnowledgeOptionalError(ctx, 'manifest-watch-status', watchError)
+                }
               }
             })()
           }

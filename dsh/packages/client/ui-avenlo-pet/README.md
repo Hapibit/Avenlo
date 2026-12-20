@@ -9,6 +9,8 @@ English | [中文](README.zh.md)
 
 ## Summary
 
+Each pet shows controls only for calls it started. Calls from other pets, chat and Skydive leave its toolbar hidden. The bottom toolbar shows connection, mute, and speaking status. End notices and errors appear in a bubble. Push-to-talk stays bound to the originating pet and session.
+
 Manage desktop pet profiles, appearances, growth stage mappings, proactive companion presets, file organizer rules/history ledger, and window preferences in Settings, and project active pets through the native desktop bridge or the in-page browser carrier. The Host `avenloPet` owner holds pet instances, appearances, growth mappings, and window preferences, while this package keeps form drafts, reminder scheduling, click-sound feedback, and transient connection state.
 
 ## Table of Contents
@@ -26,6 +28,8 @@ Manage desktop pet profiles, appearances, growth stage mappings, proactive compa
 ## Use this package
 
 Open **Pet** in Settings. In Desktop, enable a pet and select or import an appearance; the page supports additional pet instances. A browser can manage preferences and render the in-page carrier, while native window rendering and desktop integration require the native carrier.
+
+The preview shows the current appearance and growth stage. Edit the name, size, corner, interaction and voice preferences on the main page. Expand the relevant row for margins, greetings, file organization, growth, imports, animation and exact window coordinates. Desktop-only settings carry a label in the browser. Profile edits keep Save settings and Discard in view while scrolling.
 
 Startup greetings have Off, Display only and Display and read aloud modes, independent of chatter broadcasting. The page accepts up to 20 custom lines of 240 UTF-8 bytes each and uses the current broadcast voice for previews. Without custom lines, greetings vary locally by time of day. The Client keeps the last selected line for at most 32 pets in local browser storage without changing settings revisions. All pets share one startup synthesis attempt per Client lifetime. Display-only greetings and previews leave that attempt available. A greeting uses the same line for display and speech and requires a visible, awake window. The Client waits up to 30 seconds for the Companion status and falls back when the service is absent or exhausts retries. Confirmed silence persists until a fresh snapshot clears it. Synthesis and playback start have separate time limits, including a three-second audio resume limit. Speech already playing can finish naturally. Silence, calls, interaction, hiding, sleeping, window closure, appearance changes and expiration cancel the greeting as applicable. The settings page reports display and playback outcomes without the greeting text or provider errors.
 

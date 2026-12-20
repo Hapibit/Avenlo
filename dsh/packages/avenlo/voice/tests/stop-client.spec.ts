@@ -20,6 +20,8 @@ it('resolves HTTP actions beneath the mounted Web application and at the Electro
     await stopLiveCall('fixture-token')
     await stopLiveCallConfirmed('fixture-token')
     await cancelLiveSpeech('fixture-token')
+    const ordinary = fetch.mock.calls[2]?.[1]?.body
+    expect(typeof ordinary === 'string' && JSON.parse(ordinary)).toEqual({ sessionId: 'session-id', voice: 'Tina' })
     const endpoints = ['status', 'voices/preview', 'calls', 'stop', 'stop', 'cancel']
     for (const base of ['https://app.example/', 'https://app.example/shell/dsh/', 'dsh-app://app/']) {
       const resolved = fetch.mock.calls.map(([url]) => {
@@ -28,6 +30,13 @@ it('resolves HTTP actions beneath the mounted Web application and at the Electro
       })
       expect(resolved).toEqual(endpoints.map(endpoint => `${base}plugins/avenlo-voice/${endpoint}`))
     }
+    await fetchLiveStatus(undefined, true)
+    expect(fetch.mock.lastCall?.[0]).toBe('plugins/avenlo-voice/status?skydive=1')
+    await fetchLiveStatus(undefined, false, true)
+    expect(fetch.mock.lastCall?.[0]).toBe('plugins/avenlo-voice/status?dial=1')
+    await startLiveCall({ sessionId: 'session-id', voice: 'Tina', skydive: true })
+    const skydiveBody = fetch.mock.lastCall?.[1]?.body
+    expect(typeof skydiveBody === 'string' && JSON.parse(skydiveBody)).toMatchObject({ skydive: true, shareScreen: false })
   } finally {
     fetch.mockRestore()
     vi.unstubAllGlobals()

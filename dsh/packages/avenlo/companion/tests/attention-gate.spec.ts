@@ -418,4 +418,75 @@ describe('AttentionGate', () => {
     expect(gate.listEscalations('sess-bound-0')).toEqual([])
     expect(gate.listEscalations('sess-bound-299')).toHaveLength(1)
   })
+
+  it('preserves explicit id/expiresAt across enqueueAmbient and isolates replanAmbient with optional channel filter', () => {
+    let clock = Date.UTC(2026, 3, 12, 12, 0, 0)
+    const gate = new AttentionGate({
+      now: () => clock,
+      isSilent: () => false,
+      hasActiveCall: () => false,
+      readProactivity: () => 85,
+    })
+
+    const petCandidate = gate.enqueueAmbient({
+      id: 'pet-cand-1',
+      category: 'pet:diary',
+      dedupeKey: 'pet-diary-1',
+      text: 'pet diary ready',
+      createdAt: clock,
+      expiresAt: clock + 120_000,
+      ttlMs: 120_000,
+      contextFingerprint: 'coding:vscode',
+      requireWorkflowBoundary: true,
+    })
+    const compCandidate = gate.enqueueAmbient({
+      id: 'comp-cand-1',
+      category: 'companion:checkin',
+      dedupeKey: 'comp-checkin-1',
+      text: 'companion checkin ready',
+      createdAt: clock,
+      expiresAt: clock + 120_000,
+      ttlMs: 120_000,
+      contextFingerprint: 'coding:vscode',
+      requireWorkflowBoundary: true,
+    })
+
+    expect(petCandidate?.id).toBe('pet-cand-1')
+    expect(petCandidate?.expiresAt).toBe(clock + 120_000)
+    expect(compCandidate?.id).toBe('comp-cand-1')
+    expect(compCandidate?.expiresAt).toBe(clock + 120_000)
+
+    // Advance past half TTL and replan ONLY `pet:*` under a shifted context fingerprint:
+    // `pet-cand-1` is withdrawn, while `comp-cand-1` remains untouched in `ambientPool`.
+    clock += 70_000
+    const plan = gate.replanAmbient(
+      {
+        fingerprint: 'video:chrome',
+        inDeepFlow: false,
+        atWorkflowBoundary: true,
+        nowMs: clock,
+      },
+      candidate => candidate.category.startsWith('pet:'),
+    )
+    expect(plan.withdrawn.map(item => item.id)).toEqual(['pet-cand-1'])
+    expect(plan.deliver).toEqual([])
+    expect(plan.held).toEqual([])
+
+    const remaining = gate.drainAmbient(clock)
+    expect(remaining.map(item => item.id)).toEqual(['comp-cand-1'])
+    expect(remaining[0]?.expiresAt).toBe(Date.UTC(2026, 3, 12, 12, 2, 0))
+
+    // Re-enqueuing `comp-cand-1` with its original createdAt/expiresAt MUST keep exact `expiresAt`.
+    const requeued = gate.enqueueAmbient({
+      id: remaining[0]!.id,
+      category: remaining[0]!.category,
+      dedupeKey: remaining[0]!.dedupeKey,
+      text: remaining[0]!.text,
+      createdAt: remaining[0]!.createdAt,
+      expiresAt: remaining[0]!.expiresAt,
+      ttlMs: Math.max(1, remaining[0]!.expiresAt - remaining[0]!.createdAt),
+    })
+    expect(requeued?.id).toBe('comp-cand-1')
+    expect(requeued?.expiresAt).toBe(Date.UTC(2026, 3, 12, 12, 2, 0))
+  })
 })

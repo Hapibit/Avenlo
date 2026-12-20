@@ -1,5 +1,7 @@
 /** Selectively adapted from the pinned dsh-pet MIT balance providers; credentials remain Host-only. */
 import type { PetBalanceResult } from './balance.ts'
+import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import { hasAsciiControl, isRecord, pickDefined } from './shared.ts'
 
 /** Credential references used by the provider balance query. */
 export const BALANCE_CREDENTIAL_REFS: Readonly<Record<string, string>> = Object.freeze({
@@ -11,8 +13,8 @@ export class InvalidBalanceResponse extends Error {}
 const MAX_RESPONSE_BYTES = 256 * 1024
 const MAX_WALLETS = 64
 function object(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new InvalidBalanceResponse('invalid response')
-  return value as Record<string, unknown>
+  if (!isRecord(value)) throw new InvalidBalanceResponse('invalid response')
+  return value
 }
 function number(value: unknown): number {
   if ((typeof value !== 'number' && typeof value !== 'string') || value === '') throw new InvalidBalanceResponse('invalid number')
@@ -27,14 +29,19 @@ function money(value: unknown): string {
   return value
 }
 function string(value: unknown, maxBytes = 128): string {
-  if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value, 'utf8') > maxBytes
-    || /[\u0000-\u001f\u007f]/u.test(value)) throw new InvalidBalanceResponse('invalid string')
+  if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value, 'utf8') > maxBytes || hasAsciiControl(value)) {
+    throw new InvalidBalanceResponse('invalid string')
+  }
   return value
 }
 async function json(response: Response, signal: AbortSignal): Promise<unknown> {
   const size = Number(response.headers.get('content-length'))
   if (Number.isFinite(size) && size > MAX_RESPONSE_BYTES) {
-    try { await response.body?.cancel() } catch { /* Already closed. */ }
+    try {
+      await response.body?.cancel()
+    } catch (error: unknown) {
+      if (!(error instanceof TypeError)) reportPetUnexpectedFallback('balance-body-cancel', error)
+    }
     throw new InvalidBalanceResponse('balance response too large')
   }
   const reader = response.body?.getReader()
@@ -55,7 +62,11 @@ async function json(response: Response, signal: AbortSignal): Promise<unknown> {
       if (chunk.done) break
       bytes += chunk.value.byteLength
       if (bytes > MAX_RESPONSE_BYTES) {
-        try { await reader.cancel() } catch { /* Already closed. */ }
+        try {
+          await reader.cancel()
+        } catch (error: unknown) {
+          if (!(error instanceof TypeError)) reportPetUnexpectedFallback('balance-reader-cancel', error)
+        }
         throw new InvalidBalanceResponse('balance response too large')
       }
       parts.push(decoder.decode(chunk.value, { stream: true }))
@@ -118,7 +129,7 @@ function window(value: unknown): Window {
     const time = new Date(row.resetAt < 1_000_000_000_000 ? row.resetAt * 1000 : row.resetAt)
     if (Number.isFinite(time.getTime())) resetsAt = time.toISOString()
   }
-  return { percent: used / cap * 100, capUsd: cap, ...(resetsAt === undefined ? {} : { resetsAt }) }
+  return { percent: used / cap * 100, capUsd: cap, ...pickDefined({ resetsAt }) }
 }
 /**
  * Read one allowlisted provider with its already-resolved credential.
@@ -167,7 +178,7 @@ export async function readProviderBalance(
   const remaining = fields.reduce<number>((sum, value) => sum + (value === undefined || value === null ? 0 : number(value)), 0)
   const spent = number(summary.totalCost), pool = spent + remaining
   if (!Number.isFinite(pool)) throw new InvalidBalanceResponse('invalid credit pool')
-  const monthly: Window = { percent: pool > 0 ? spent / pool * 100 : 0, ...(pool > 0 ? { capUsd: pool } : {}) }
+  const monthly: Window = { percent: pool > 0 ? spent / pool * 100 : 0, ...pickDefined({ capUsd: pool > 0 ? pool : undefined }) }
   if (subscription !== undefined) {
     try {
       const data = object(subscription).data
@@ -175,7 +186,9 @@ export async function readProviderBalance(
         const periodEnd = object(data).currentPeriodEnd
         if (typeof periodEnd === 'string' && periodEnd.length > 0) monthly.resetsAt = string(periodEnd)
       }
-    } catch { /* Optional subscription metadata does not determine the credit balance. */ }
+    } catch (error: unknown) {
+      if (!(error instanceof InvalidBalanceResponse)) reportPetUnexpectedFallback('balance-subscription', error)
+    }
   }
   const windows: { rolling?: Window; weekly?: Window; monthly: Window } = { monthly }
   const rawLimits = root.windowLimits ?? credits.windowLimits
@@ -183,12 +196,20 @@ export async function readProviderBalance(
     try {
       const limits = object(rawLimits)
       if (limits.limited === true) {
-        try { if (limits.fiveHour !== undefined) windows.rolling = window(limits.fiveHour) }
-        catch { /* Missing or invalid optional rolling data is omitted. */ }
-        try { if (limits.weekly !== undefined) windows.weekly = window(limits.weekly) }
-        catch { /* Missing or invalid optional weekly data is omitted. */ }
+        for (const [srcKey, dstKey, cue] of [
+          ['fiveHour', 'rolling', 'balance-rolling-window'],
+          ['weekly', 'weekly', 'balance-weekly-window'],
+        ] as const) {
+          try {
+            if (limits[srcKey] !== undefined) windows[dstKey] = window(limits[srcKey])
+          } catch (error: unknown) {
+            if (!(error instanceof InvalidBalanceResponse)) reportPetUnexpectedFallback(cue, error)
+          }
+        }
       }
-    } catch { /* Unknown optional limits shape is omitted. */ }
+    } catch (error: unknown) {
+      if (!(error instanceof InvalidBalanceResponse)) reportPetUnexpectedFallback('balance-limits', error)
+    }
   }
   const usageFields = [summary.totalTokens, summary.totalTokensIn, summary.totalTokensOut, summary.totalCount, summary.totalCost]
   let usage: { totalTokens: number; inputTokens: number; outputTokens: number; requests: number; spentUsd: number } | undefined
@@ -198,5 +219,5 @@ export async function readProviderBalance(
         outputTokens: number(summary.totalTokensOut), requests: number(summary.totalCount), spentUsd: spent }
     }
   } catch { usage = undefined }
-  return { ok: true, provider, windows, ...(usage === undefined ? {} : { usage }) }
+  return { ok: true, provider, windows, ...pickDefined({ usage }) }
 }

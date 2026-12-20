@@ -1,5 +1,4 @@
 /* Canvas search card: elevated DSH surface sitting cleanly below the single-row toolbar. */
-
 .card {
   position: absolute;
   top: var(--avenlo-inspector-top, 52px);
@@ -21,10 +20,7 @@
   transform: translateX(-50%);
 }
 
-.icon {
-  flex: none;
-  color: var(--dsw-alias-label-tertiary);
-}
+.icon { flex: none; color: var(--dsw-alias-label-tertiary); }
 
 .input {
   flex: 1 1 auto;
@@ -44,9 +40,7 @@
   border-radius: var(--dsw-radius-xs);
 }
 
-.input::placeholder {
-  color: var(--dsw-alias-label-tertiary);
-}
+.input::placeholder { color: var(--dsw-alias-label-tertiary); }
 
 .count {
   flex: none;
@@ -56,9 +50,7 @@
   white-space: nowrap;
 }
 
-.countEmpty {
-  color: var(--dsw-alias-state-error-primary);
-}
+.countEmpty { color: var(--dsw-alias-state-error-primary); }
 
 .button {
   display: inline-flex;
@@ -76,9 +68,7 @@
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.button:active {
-  background: var(--dsw-alias-interactive-bg-active);
-}
+.button:active { background: var(--dsw-alias-interactive-bg-active); }
 
 .button:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -86,14 +76,9 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .button:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
-  }
+  .button:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .button {
-    transition: none;
-  }
+  .button { transition: none; }
 }

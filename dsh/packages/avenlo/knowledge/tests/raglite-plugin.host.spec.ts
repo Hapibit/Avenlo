@@ -94,8 +94,15 @@ it(
     await expect(upload('a', first, oldRevision)).resolves.toMatchObject({ ok: false, error: { code: 'knowledge/version-conflict' } })
     const found = await search()
     expect(found.meta).toMatchObject({ avenloKnowledgeCitations: [citation] })
-    expect(JSON.stringify(found.content)).toContain('620')
-    expect(JSON.stringify(found.content)).not.toContain('460')
+    const hitText = found.content
+      .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
+      .flatMap((block) => {
+        const parsed = JSON.parse(block.text) as { hits?: Array<{ snippet?: string; content?: string }> }
+        return (parsed.hits ?? []).map(hit => `${hit.snippet ?? ''} ${hit.content ?? ''}`)
+      })
+      .join('\n')
+    expect(hitText).toContain('620')
+    expect(hitText).not.toContain('460')
     const read = await tool(a, 'avenlo_kb_read', { path, expected_sha256: newSha, page: 2 })
     expect(read.meta).toMatchObject({ avenloKnowledgeCitations: [citation] })
     await expect(remote.searchWorkspaceIndex('a', 'Lodging allowance', undefined, AbortSignal.timeout(20000)))

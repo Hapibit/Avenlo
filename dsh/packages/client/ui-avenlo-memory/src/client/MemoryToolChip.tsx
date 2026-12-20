@@ -87,8 +87,10 @@ function parseWritePayload(block: ToolBlockLike): { state?: string; id?: string;
         ...(id !== undefined ? { id } : {}),
         ...(typeof duplicate === 'boolean' ? { duplicate } : {}),
       }
-    } catch {
-      // Ignore plain-text responses gracefully.
+    } catch (error: unknown) {
+      if (!(error instanceof SyntaxError)) {
+        console.warn('[avenlo-memory] unexpected write payload parse error:', error instanceof Error ? error.name : typeof error)
+      }
     }
   }
   return {}
@@ -113,8 +115,10 @@ function parseRecalledItems(block: ToolBlockLike): readonly RecalledItemSummary[
         items.push({ id, text })
       }
       return items
-    } catch {
-      // Ignore non-JSON tool outputs cleanly.
+    } catch (error: unknown) {
+      if (!(error instanceof SyntaxError)) {
+        console.warn('[avenlo-memory] unexpected recall payload parse error:', error instanceof Error ? error.name : typeof error)
+      }
     }
   }
   return []

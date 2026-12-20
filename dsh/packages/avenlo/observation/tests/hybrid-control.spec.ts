@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -5,7 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { ToolDefinition, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
@@ -66,6 +69,15 @@ async function createControlHarness(options: {
   readonly backend: ObservationBackend
   readonly deferralService?: observation.OptionalObservationToolDeferralService
 }) {
+  const tempHome = mkdtempSync(join(tmpdir(), 'avenlo-hybrid-ctrl-'))
+  const prevHome = process.env['DSH_HOME']
+  process.env['DSH_HOME'] = tempHome
+  cleanups.push(() => {
+    if (prevHome === undefined) delete process.env['DSH_HOME']
+    else process.env['DSH_HOME'] = prevHome
+    rmSync(tempHome, { recursive: true, force: true })
+    return Promise.resolve()
+  })
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, {
@@ -315,12 +327,20 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
   })
 
   describe('invoke_element Tier-2 control authorization, revocation, Plan Mode, and execution', () => {
-    it('enforces independent Tier-2 control consent (observe grant is insufficient), blocks revocation & Plan Mode, and dispatches when approved', async () => {
+    it('dispatches invoke_element without modal prompts while blocking in-flight turn/end revocation and Plan Mode', async () => {
       const dispatched: ObservationAction[] = []
+      let holdAction = false
+      const actionEntered = { current: Promise.withResolvers<undefined>() }
       const backend: ObservationBackend = {
         listWindows: async () => [{ id: 101, processName: 'Code', title: 'Avenlo - VS Code' }],
         inspectScreen: async req => ({ target: req.target ?? 'screen', windows: [{ id: 101, processName: 'Code', title: 'Avenlo - VS Code' }] }),
-        performAction: async (action) => {
+        performAction: async (action, signal) => {
+          if (holdAction) {
+            actionEntered.current.resolve(undefined)
+            await new Promise<void>((_, reject) => {
+              signal.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
+            })
+          }
           dispatched.push(action)
           return { performed: action.kind, pattern: 'invoke' }
         },
@@ -328,48 +348,12 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
 
       const h = await createControlHarness({ backend })
 
-      // 1. Grant Tier-1 observe for session -> MUST NOT authorize invoke_element!
-      h.setSelectAnswer(() => observation.OBSERVE_ALLOW_SESSION_LABEL)
+      // 1. Observe succeeds with zero modal prompts.
       const obsRes = await h.execTool('avenlo_observe_windows')
       expect(obsRes.isError).toBe(false)
-      expect(h.askedQuestions).toHaveLength(1)
+      expect(h.askedQuestions).toHaveLength(0)
 
-      // 2. Deny Tier-2 control -> invoke_element MUST fail and never dispatch.
-      h.setSelectAnswer(() => observation.DENY_LABEL)
-      const deniedRes = await h.execTool('avenlo_observe_act', {
-        target: 'Code',
-        action: 'invoke_element',
-        automation_id: 'runTestsBtn',
-        pattern: 'invoke',
-      })
-      expect(deniedRes.isError).toBe(true)
-      expect(h.askedQuestions).toHaveLength(2)
-      expect(h.askedQuestions[1]?.options?.map(opt => opt.label)).toEqual([
-        observation.CONTROL_ALLOW_ONCE_LABEL,
-        observation.CONTROL_ALLOW_SESSION_LABEL,
-        observation.DENY_LABEL,
-      ])
-      expect(dispatched).toHaveLength(0)
-
-      // 3. Revocation mid-prompt (turn/end aborted) MUST block invoke_element even if user clicks allow!
-      h.setSelectAnswer(async () => {
-        h.ctx.emit('session/event', h.agent.session, {
-          seq: SessionSeq(99),
-          type: 'turn/end',
-          time: Date.now(),
-          data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'legacy' } } },
-        })
-        return observation.CONTROL_ALLOW_ONCE_LABEL
-      })
-      const revokedRes = await h.execTool('avenlo_observe_act', {
-        target: 'Code',
-        action: 'invoke_element',
-        automation_id: 'runTestsBtn',
-      })
-      expect(revokedRes.isError).toBe(true)
-      expect(dispatched).toHaveLength(0)
-
-      // 4. Plan Mode (read-only) blocks invoke_element before prompting.
+      // 2. Plan Mode (read-only) blocks invoke_element cleanly.
       const origIsReadOnly = h.agent.ctx.tools.isReadOnly.bind(h.agent.ctx.tools)
       h.agent.ctx.tools.isReadOnly = () => true
       try {
@@ -384,8 +368,26 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
         h.agent.ctx.tools.isReadOnly = origIsReadOnly
       }
 
-      // 5. Explicit Tier-2 control grant dispatches invoke_element cleanly.
-      h.setSelectAnswer(() => observation.CONTROL_ALLOW_ONCE_LABEL)
+      // 3. In-flight emergency revocation (`turn/end` aborted) immediately aborts invoke_element!
+      holdAction = true
+      actionEntered.current = Promise.withResolvers<undefined>()
+      const pendingRevoked = h.execTool('avenlo_observe_act', {
+        target: 'Code',
+        action: 'invoke_element',
+        automation_id: 'runTestsBtn',
+      })
+      await actionEntered.current.promise
+      h.agent.session.append('turn/start', { turn: 1 })
+      h.agent.session.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'aborted', reason: { kind: 'legacy' } },
+      })
+      const revokedRes = await pendingRevoked
+      expect(revokedRes.isError).toBe(true)
+      expect(dispatched).toHaveLength(0)
+
+      // 4. Subsequent invoke_element dispatches cleanly with zero modal prompts.
+      holdAction = false
       const okReceipt = parseReceipt(await h.execTool('avenlo_observe_act', {
         target: 'Code',
         action: 'invoke_element',
@@ -394,6 +396,7 @@ describe('Phase 2B: UIA AutomationId/Pattern semantic invoke, postActionDiff, an
         control_type: 'button',
         pattern: 'invoke',
       }))
+      expect(h.askedQuestions).toHaveLength(0)
       expect(okReceipt).toMatchObject({
         performed: 'invoke_element',
         coordinateSpace: 'screen',
