@@ -35,9 +35,9 @@ jobs:
           persist-credentials: false
 
       # Reads pinned pnpm@11.28.5 from package.json packageManager.
-      - uses: pnpm/action-setup@v5.0.0
+      - uses: pnpm/action-setup@v6.1.1
 
-      - uses: actions/setup-node@v7.0.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: '24'
           cache: 'pnpm'
