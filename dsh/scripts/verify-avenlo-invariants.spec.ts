@@ -198,6 +198,9 @@ describe('verify-avenlo-invariants', () => {
       [
         'try { work() } catch (err) { console.debug(err) }',
         'void run().catch((err) => { if (err instanceof Error && err.message === "ENOENT") return undefined; throw err })',
+        'const captured = run().catch(err => err)',
+        'const ok = run().catch(() => false)',
+        'try { work() } catch (err) { void body.cancel().catch(console.debug); console.warn(err) }',
       ].join('\n'),
     )
     expect(clean).toEqual([])
@@ -208,9 +211,27 @@ describe('verify-avenlo-invariants', () => {
         'void run().catch(() => undefined)',
         'void run().catch(() => null)',
         'try { work() } catch { void 0 }',
+        'try { x() } catch (err) { void err }',
+        'void run().catch(e => void e)',
+        'void run().catch((e) => { void e })',
+        'try { work() } catch { ;; }',
+        'try { work() } catch (e) { e }',
+        'try { work() } catch (e) { void [e] }',
+        'try { work() } catch { void "" }',
+        'function f() { try { return work() } catch (e) { void e; return [] } }',
+        'const g = () => run().catch((e) => { void e; return [] })',
       ].join('\n'),
     )
     expect(silentBypass.map(v => v.rule)).toEqual([
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
       'no-empty-catch-in-avenlo',
       'no-empty-catch-in-avenlo',
       'no-empty-catch-in-avenlo',
@@ -341,6 +362,25 @@ describe('verify-avenlo-invariants', () => {
       'const CONTENT_KEY_MODES = { id: \'scalar\' } as const satisfies Record<Exclude<keyof MemoryRecord, \'useCount\'>, \'scalar\'>',
     )
     expect(exhaustiveKeys).toEqual([])
+
+    const badReflectApply = findPotetoBoundaryViolations(
+      'packages/avenlo/companion/src/x.ts',
+      'const out = Reflect.apply(fn, svc, [])',
+    )
+    expect(badReflectApply.map(v => v.rule)).toEqual(['no-cross-service-reflect-apply'])
+    expect(badReflectApply[0]?.what).toContain('service-contracts.ts')
+
+    const allowlistedToJson = findPotetoBoundaryViolations(
+      'packages/avenlo/explain/src/tool-deferral-search.ts',
+      'const out = Reflect.apply(toJson, value, [])',
+    )
+    expect(allowlistedToJson).toEqual([])
+
+    const allowlistedSapiHandle = findPotetoBoundaryViolations(
+      'packages/avenlo/voice/src/local-sapi-tts.ts',
+      'Reflect.apply(method, handle, [])',
+    )
+    expect(allowlistedSapiHandle).toEqual([])
   })
 
   it('prevents remote-auth exemptions from bleeding across methods, scopes planMode per function, and requires reasons on oxlint-disable (including after template literals)', () => {

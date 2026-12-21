@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -15,7 +15,10 @@ import * as memory from '../src/index.ts'
 import { createBM25Index } from '../src/bm25.ts'
 import { defaultScope, defaultScopeKind } from '../src/evolution.ts'
 import { MemoryStore } from '../src/store.ts'
+import { closeCoreDb, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
+import { readCoreMemoryWatermarks } from '../src/core-memory-dao.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
+import { readCoreMemoryDoc, seedCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 const writeTracker = vi.hoisted(() => ({
   writes: [] as string[],
@@ -144,7 +147,7 @@ it('mounts registerExperienceTools in production apply() for live root Agents an
   await child.dispose()
 })
 
-it('writes memoryFile before recentFile during forget and re-reads disk snapshots under lock', async () => {
+it('atomically commits forget across memories and recent notes in avenlo-core.sqlite and blocks stale cross-instance references', async () => {
   const dir = await tempDir()
   const storeA = await MemoryStore.open(dir)
   const storeB = await MemoryStore.open(dir)
@@ -153,11 +156,11 @@ it('writes memoryFile before recentFile during forget and re-reads disk snapshot
   const saved = (await storeA.remember({ category: 'user_fact', text: '用户喜欢铁观音', source, scope: { kind: 'global' } }, view)).record!
   await storeA.appendRecent({ text: '刚聊到喜欢铁观音', source, sharing: 'shared', memoryIds: [saved.id] })
 
-  writeTracker.writes = []
   await storeA.forget(saved.id)
-  expect(writeTracker.writes.map(p => p.endsWith('memories.json') ? 'memories' : 'recent')).toEqual(['memories', 'recent'])
+  await expect(stat(join(dir, 'memories.json'))).rejects.toMatchObject({ code: 'ENOENT' })
+  await expect(stat(join(dir, 'recent.json'))).rejects.toMatchObject({ code: 'ENOENT' })
 
-  // If another instance tries to append a recent note referencing the deleted memory, mutateRecent re-reads memories.json and rejects.
+  // If another instance tries to append a recent note referencing the deleted memory, mutateRecent reads latest SQLite state and rejects.
   await expect(storeB.appendRecent({
     text: '陈旧实例试图引用已删记忆',
     source: { ...source, seqs: [2] },
@@ -165,15 +168,16 @@ it('writes memoryFile before recentFile during forget and re-reads disk snapshot
     memoryIds: [saved.id],
   })).rejects.toThrow(/invalid|不可见|已删|unapproved/iu)
 
-  // Even if recent.json fails to write after memories.json commits, authoritative deletion holds on disk.
+  // Atomic forget clears both primary record and linked recent note in one SQLite transaction.
   const second = (await storeA.remember({ category: 'user_fact', text: '用户喜欢普洱', source: { ...source, seqs: [3] }, scope: { kind: 'global' } }, view)).record!
   await storeA.appendRecent({ text: '刚聊到普洱', source: { ...source, seqs: [3] }, sharing: 'shared', memoryIds: [second.id] })
-  writeTracker.failRecentWrite = true
-  await expect(storeA.forget(second.id)).rejects.toThrow('simulated recent write failure')
-  writeTracker.failRecentWrite = false
+  await storeA.forget(second.id)
+  storeA.close()
+  storeB.close()
   const reopened = await MemoryStore.open(dir)
   expect(reopened.get(second.id)).toBeUndefined()
   expect(reopened.recentNotes(view)).toEqual([])
+  reopened.close()
 })
 
 it('performs lock-free hybrid RRF recall when embedding is configured, falls back transparently, and invalidates vectors on mutations', async () => {
@@ -372,7 +376,7 @@ it('allows an approved global override for temporal text and keeps unbound proje
   agent.followup(createUserMessage({ content: [{ type: 'text', text: '记住我最近在系统学习 Rust' }], source: { kind: 'user', rpcId: 'u-relax' } }))
   await agent.whenIdle()
   expect(confirmations).toBe(1)
-  const reopened = await MemoryStore.open(join(dir, 'avenlo', 'memory'))
+  const reopened = await MemoryStore.open(join(dir, 'avenlo'))
   expect(reopened.listApproved({ sessionId: SessionId('another-session') }).map(r => r.text)).toContain('我最近在系统学习 Rust')
 })
 
@@ -462,17 +466,15 @@ it('uses hybrid-partial on cold start with 40 active memories under maxNewEmbedd
 
 it('allows read-only avenlo_memory_search in plan mode with zero disk writes and blocks memory mutations', async () => {
   const root = await tempDir()
-  const memoryDir = join(root, 'avenlo', 'memory')
-  await mkdir(memoryDir, { recursive: true })
-  const memoryFile = join(memoryDir, 'memories.json')
-  const backupFile = join(memoryDir, 'memories.format1.backup.json')
+  const avenloDir = join(root, 'avenlo')
+  const coreDbPath = resolveCoreDbPath(avenloDir)
   const initialAt = '2026-10-01T00:00:00.000Z'
   const expiredId = memoryId('expired-study-fact')
   const activeId1 = memoryId('active-study-fact-1')
   const activeId2 = memoryId('active-study-fact-2')
   const source = { sessionId: SessionId('seed-session'), seqs: [1], detail: '原话', nature: 'reported' as const }
-  const initialRaw = JSON.stringify({
-    format: 1,
+  seedCoreMemoryDoc(avenloDir, {
+    format: 2,
     drafts: [],
     records: [
       {
@@ -519,8 +521,10 @@ it('allows read-only avenlo_memory_search in plan mode with zero disk writes and
     approvals: [],
     evolutions: [],
     cautious: false,
-  }) + '\n'
-  await writeFile(memoryFile, initialRaw)
+  })
+  const probeDb = openCoreDb(coreDbPath)
+  const initialDocRev = readCoreMemoryWatermarks(probeDb).docRev
+  probeDb.close()
 
   vi.stubEnv('DSH_HOME', root)
   const ctx = new Context()
@@ -578,8 +582,8 @@ it('allows read-only avenlo_memory_search in plan mode with zero disk writes and
   expect(limitedPayload.records).toHaveLength(1)
 
   expect(writeTracker.writes).toEqual([])
-  expect(await readFile(memoryFile, 'utf8')).toBe(initialRaw)
-  await expect(stat(backupFile)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(readCoreMemoryWatermarks(openCoreDb(coreDbPath)).docRev).toBe(initialDocRev)
+  await expect(stat(join(avenloDir, 'memory', 'memories.json'))).rejects.toMatchObject({ code: 'ENOENT' })
 
   for (const [name, args] of [
     ['avenlo_memory_remember', { category: 'user_fact', text: '我在书房看书', detail: '原话', nature: 'reported' }],
@@ -614,11 +618,11 @@ it('allows read-only avenlo_memory_search in plan mode with zero disk writes and
     records: { id: string; useCount: number }[]
   }
   expect(updatedPayload.records.map(r => r.useCount)).toEqual([1, 1])
-  expect(writeTracker.writes).toContain(memoryFile)
-  const disk = JSON.parse(await readFile(memoryFile, 'utf8')) as { format: number; records: { id: string; status: string }[] }
+  expect(readCoreMemoryWatermarks(openCoreDb(coreDbPath)).docRev).toBeGreaterThan(initialDocRev)
+  const disk = readCoreMemoryDoc(avenloDir).memories
   expect(disk.format).toBe(2)
   expect(disk.records.find(r => r.id === expiredId)?.status).toBe('expired')
-  expect(await readFile(backupFile, 'utf8')).toBe(initialRaw)
+  closeCoreDb(coreDbPath)
 })
 
 it('reverts corrections via undoIn without deleting old fact roots, soft-deletes pure additions, short-circuits pruneRecent, and emits avenlo/memory-changed', async () => {
@@ -652,7 +656,7 @@ it('reverts corrections via undoIn without deleting old fact roots, soft-deletes
   if ('cancelled' in pureRes || pureRes.record === undefined) throw new Error('expected active pure record')
   const pureRecord = pureRes.record
 
-  const memDir = join(root, 'avenlo', 'memory')
+  const memDir = join(root, 'avenlo')
   const directStore = await MemoryStore.open(memDir)
   cleanup.push(async () => { directStore.close() })
   const derivedRes = await directStore.remember({

@@ -71,12 +71,37 @@ function detectEmptyPdf(bytes: Buffer, totalSize: number): boolean {
 }
 
 /**
+ * Build a metadata-only file sniff summary strictly from filename, extension, and byte size
+ * without calling `open()` or `read()` (guarantees zero cloud-placeholder hydration).
+ */
+export function sniffFilenameOnly(filePath: string, totalSize = 0): PetFileSniffResult {
+  const name = basename(filePath)
+  const ext = extname(name).toLowerCase()
+  return {
+    name,
+    ext,
+    size: totalSize,
+    isEmpty: totalSize === 0,
+    isImageNoText: IMAGE_EXTS.has(ext),
+  }
+}
+
+/**
  * Inspect bounded leading bytes of a local file without loading entire large files or spawning Python.
  * @param filePath - Absolute path to the regular local file.
  * @param sizeHint - Optional pre-read byte size to avoid an extra `stat()` call.
+ * @param options - Optional flags (`metadataOnly: true` classifies strictly by filename/extension with zero `open()`/`read()`).
  * @returns Bounded sniff result including filename, extension, emptiness, and optional text excerpt.
  */
-export async function sniffLocalFile(filePath: string, sizeHint?: number): Promise<PetFileSniffResult> {
+export async function sniffLocalFile(
+  filePath: string,
+  sizeHint?: number,
+  options?: { readonly metadataOnly?: boolean },
+): Promise<PetFileSniffResult> {
+  if (options?.metadataOnly === true) {
+    const totalSize = sizeHint ?? (await stat(filePath)).size
+    return sniffFilenameOnly(filePath, totalSize)
+  }
   const name = basename(filePath)
   const ext = extname(name).toLowerCase()
   const fileStat = sizeHint === undefined ? await stat(filePath) : { size: sizeHint }

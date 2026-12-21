@@ -19,7 +19,7 @@ import type {
   LifeHistoryTarget,
 } from './types.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
-import type { AttentionEscalation } from './attention-gate.ts'
+import type { AttentionEscalation } from './attention-arbiter.ts'
 import { emitCompanionUpdated } from './events.ts'
 import { findIdleRootAgent, isAbortSignalLike, pickDefined, resolveDualSessionSignalArgs } from './shared.ts'
 
@@ -176,8 +176,9 @@ export class CompanionUiRemote extends TypertRemoteService {
       let timer: ReturnType<typeof setTimeout> | undefined
       const changeWait = this.waitForChange(version, raceSignal)
       changeWait.catch((error: unknown) => {
-        // Handled via Promise.race when combined aborts; log only at debug when timer wins and stepAbort cleans up.
-        console.debug('[avenlo-companion] watch stream step aborted:', error instanceof Error ? error.name : error)
+        if (!raceSignal.aborted) {
+          this.ctx.logger.debug('[avenlo-companion] watch stream step error: %s', error instanceof Error ? error.name : String(error))
+        }
       })
       try {
         await Promise.race([
@@ -192,6 +193,7 @@ export class CompanionUiRemote extends TypertRemoteService {
         stepAbort.abort()
       }
     }
+    combined.throwIfAborted()
   }
 
   /** Follow committed changes to visible companion settings and status.
@@ -339,6 +341,7 @@ export class CompanionUiRemote extends TypertRemoteService {
       { human: true },
       combined,
     )
+    if (enabled) this.scheduler?.clearBootGrace()
     await this.scheduler?.sync(combined)
     this.publish()
     return normalizeAutoScheduleSettings(

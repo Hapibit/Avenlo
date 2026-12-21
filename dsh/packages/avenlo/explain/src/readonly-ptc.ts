@@ -23,6 +23,9 @@ export const MAX_READONLY_PTC_OUTPUT_BYTES = 16 * 1024
 /** Default maximum number of nested tool calls permitted in a single script run. */
 export const MAX_READONLY_PTC_TOOL_CALLS = 40
 
+/** Maximum concurrent in-flight nested sub-tool calls allowed within one script run. */
+export const MAX_READONLY_PTC_CONCURRENCY = 4
+
 /** Cooperative timeout budget in milliseconds for one read-only PTC execution. */
 export const READONLY_PTC_TIMEOUT_MS = 60_000
 
@@ -159,10 +162,16 @@ export interface Utf8TruncationResult {
   readonly originalBytes: number
 }
 
+interface OptionalServiceReader {
+  get(name: string): unknown
+}
+
+function isOptionalServiceReader(value: unknown): value is OptionalServiceReader {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+
 function getOptionalService(ctx: object, name: string): unknown {
-  const getter: unknown = Reflect.get(ctx, 'get')
-  if (typeof getter !== 'function') return undefined
-  return Reflect.apply(getter, ctx, [name])
+  return isOptionalServiceReader(ctx) ? ctx.get(name) : undefined
 }
 
 /**
@@ -297,6 +306,7 @@ export function collectReadonlyTools(
   const seenNames = new Set<string>()
   for (const schema of tools.schemas(agent)) {
     if (READONLY_PTC_EXCLUDED_TOOLS.has(schema.name)) continue
+    if (schema.name.startsWith('mcp__')) continue
     const definition = tools.get(schema.name, agent)
     if (definition === undefined) continue
     if (definition.planAccess !== 'read') continue
@@ -420,7 +430,7 @@ export function registerReadonlyPtcTool(
       + `输出按 UTF-8 截断在 ${String(Math.floor(maxOutputBytes / 1024))} KiB 内。`
       + '要求宿主提供完整只读进程沙箱（Linux bwrap / macOS Seatbelt）；若当前运行环境（如 Windows 部分 ACL 沙箱）提示不可用，请直接并行调用对应的只读工具，勿重复重试。',
     planAccess: 'read',
-    isConcurrencySafe: () => true,
+    isConcurrencySafe: () => false,
     timeoutMs,
     parameters: {
       code: {
@@ -512,6 +522,32 @@ export function registerReadonlyPtcTool(
       const runOver = (): boolean => runController.signal.aborted
 
       let toolCalls = 0
+      let activeSubCalls = 0
+      const waitQueue: Array<() => void> = []
+      const wakeAllWaiters = (): void => {
+        while (waitQueue.length > 0) {
+          waitQueue.shift()?.()
+        }
+      }
+      runController.signal.addEventListener('abort', wakeAllWaiters, { once: true })
+      const acquireSubCallSlot = async (): Promise<boolean> => {
+        while (!runOver()) {
+          if (activeSubCalls < MAX_READONLY_PTC_CONCURRENCY) {
+            activeSubCalls += 1
+            return true
+          }
+          await new Promise<void>((resolve) => {
+            waitQueue.push(resolve)
+          })
+        }
+        return false
+      }
+      const releaseSubCallSlot = (): void => {
+        activeSubCalls = Math.max(0, activeSubCalls - 1)
+        if (!runOver() && activeSubCalls < MAX_READONLY_PTC_CONCURRENCY) {
+          waitQueue.shift()?.()
+        }
+      }
       const functions: Record<string, ReadonlyPtcBindingFunction> = Object.create(null) as Record<string, ReadonlyPtcBindingFunction>
 
       for (const entry of readonlyTools) {
@@ -521,28 +557,39 @@ export function registerReadonlyPtcTool(
           if (runOver()) {
             throw new Error(`avenlo_readonly_ptc 已结束，已取消对 ${toolName} 的调用。`)
           }
-          if (toolCalls >= maxToolCalls) {
-            throw new Error(`avenlo_readonly_ptc: 单次脚本工具调用次数超过上限（${String(maxToolCalls)} 次）。`)
-          }
-          toolCalls += 1
-          const callIndex = toolCalls
           const normalizedArgs = normalizeBindingArgs(rawArgs)
-          const subCallId = `${String(exec.callId)}:ro-ptc:${String(callIndex)}` as typeof exec.callId
-          const subInput: ToolExecutionInput = {
-            callId: subCallId,
-            rootCallId: exec.rootCallId,
-            name: toolName,
-            schema: toolSchema,
-            arguments: normalizedArgs,
-            ...(exec.agent === undefined ? {} : { agent: exec.agent }),
-            parent: exec.token,
-            signal: runController.signal,
+          if (!await acquireSubCallSlot()) {
+            throw new Error(`avenlo_readonly_ptc 已结束，已取消对 ${toolName} 的调用。`)
           }
-          const subResult = entry.deferred === true
-            && exec.agent !== undefined
-            && typeof deferralLookup?.invokeReadonlyDeferredTool === 'function'
-            ? await deferralLookup.invokeReadonlyDeferredTool(exec.agent, toolName, () => tools.execute(subInput))
-            : await tools.execute(subInput)
+          let subResult: Awaited<ReturnType<ToolRuntime['execute']>>
+          try {
+            if (runOver()) {
+              throw new Error(`avenlo_readonly_ptc 已结束，已取消对 ${toolName} 的调用。`)
+            }
+            if (toolCalls >= maxToolCalls) {
+              throw new Error(`avenlo_readonly_ptc: 单次脚本工具调用次数超过上限（${String(maxToolCalls)} 次）。`)
+            }
+            toolCalls += 1
+            const callIndex = toolCalls
+            const subCallId = `${String(exec.callId)}:ro-ptc:${String(callIndex)}` as typeof exec.callId
+            const subInput: ToolExecutionInput = {
+              callId: subCallId,
+              rootCallId: exec.rootCallId,
+              name: toolName,
+              schema: toolSchema,
+              arguments: normalizedArgs,
+              ...(exec.agent === undefined ? {} : { agent: exec.agent }),
+              parent: exec.token,
+              signal: runController.signal,
+            }
+            subResult = entry.deferred === true
+              && exec.agent !== undefined
+              && typeof deferralLookup?.invokeReadonlyDeferredTool === 'function'
+              ? await deferralLookup.invokeReadonlyDeferredTool(exec.agent, toolName, () => tools.execute(subInput))
+              : await tools.execute(subInput)
+          } finally {
+            releaseSubCallSlot()
+          }
           for (const deferred of subResult.additionalContexts ?? []) {
             exec.deferContext(deferred)
           }

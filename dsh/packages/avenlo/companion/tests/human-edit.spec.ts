@@ -1,5 +1,5 @@
 import { ok } from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -7,13 +7,16 @@ import { Context, FiberState } from '@deepseek-ai/cordis'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
 import { CompanionStore } from '../src/store.ts'
 import type { PersonaRecord } from '../src/types.ts'
+import { readKvSnapshot } from './fixtures/sqlite-test-helpers.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
 })
@@ -24,13 +27,15 @@ const base = (persona: PersonaRecord) => ({ name: persona.name, description: per
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-human-edit-'))
   cleanup.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-human-edit-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', root)
-  const directory = join(root, 'avenlo', 'companion'), path = join(directory, 'persona.json')
-  const seed = await CompanionStore.open(path)
+  const dbPath = join(root, 'avenlo', 'avenlo-core.sqlite')
+  const seed = await CompanionStore.open(dbPath)
   await seed.addGrowth({ text: '表达更简洁', source: '隔离测试的模拟特征' })
+  seed.dispose()
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await ctx.plugin(SystemPrompt, { includeRuntimeContext: false })
@@ -41,8 +46,13 @@ async function fixture() {
   expect(rawRemote).toBeDefined()
   const remote = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
   const initial = remote.persona(signal())
-  const files = () => Promise.all(['persona.json', 'mood.json', 'vitals.json'].map(name => readFile(join(directory, name), 'utf8')))
-  const reopen = async () => (await CompanionStore.open(path)).persona()
+  const files = () => Promise.resolve(readKvSnapshot(dbPath, ['persona_base', 'mood', 'vitals']))
+  const reopen = async () => {
+    const s = await CompanionStore.open(dbPath)
+    const p = s.persona()
+    s.dispose()
+    return p
+  }
   return { ctx, provider, remote, rawRemote, initial, id: initial.growth[0]!.id, files, reopen }
 }
 

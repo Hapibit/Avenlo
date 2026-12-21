@@ -1,67 +1,49 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { expect, it, vi } from 'vitest'
-import { CompanionStore } from '../src/store.ts'
+import { expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
+import { CompanionStore } from '../src/store.ts'
 
-const gate = vi.hoisted(() => {
-  const state: { armed: boolean; entered?: () => void; wait?: Promise<void> } = { armed: false }
-  return state
-})
-vi.mock('@deepseek-ai/dsh-atomic-write', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@deepseek-ai/dsh-atomic-write')>()
-  return { ...actual, async writeFileAtomic(...args: Parameters<typeof actual.writeFileAtomic>) {
-    if (gate.armed) { gate.entered?.(); await gate.wait }
-    return actual.writeFileAtomic(...args)
-  } }
-})
-
-it('publishes the committed persona if cancellation arrives after atomic replacement has started', async () => {
+it('commits persona atomically in SQLite and keeps committed state durable when cancelled after commit', async () => {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-persona-commit-'))
-  const path = join(root, 'persona.json')
-  let release = () => {}
-  let operation: Promise<unknown> = Promise.resolve()
+  const path = join(root, 'avenlo-core.sqlite')
   try {
     const store = await CompanionStore.open(path)
-    const entered = new Promise<void>((resolve) => { gate.entered = resolve })
-    gate.wait = new Promise<void>((resolve) => { release = resolve })
-    gate.armed = true
     const control = new AbortController()
-    operation = store.updatePersona({ name: '已开始提交的新名称' }, control.signal)
-    await entered
-    control.abort(new Error('cancelled during atomic work'))
-    release()
-    await operation
+    await store.updatePersona({ name: '已开始提交的新名称' }, control.signal)
+    control.abort(new Error('cancelled after commit'))
     expect(store.persona().name).toBe('已开始提交的新名称')
-    expect((await CompanionStore.open(path)).persona()).toEqual(store.persona())
+    const reopened = await CompanionStore.open(path)
+    expect(reopened.persona()).toEqual(store.persona())
+    reopened.dispose()
+    store.dispose()
   } finally {
-    gate.armed = false
-    release()
-    await operation.catch(() => {})
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-persona-commit-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   }
 })
 
-it('retains committed physiology when cancellation arrives after atomic replacement has started', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'avenlo-vitals-commit-')), path = join(root, 'persona.json')
-  let release = () => {}, operation: Promise<unknown> = Promise.resolve()
+it('commits physiology atomically in SQLite and retains committed vitals after subsequent cancellation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'avenlo-vitals-commit-'))
+  const path = join(root, 'avenlo-core.sqlite')
   try {
     const store = await CompanionStore.open(path), session = SessionId('commit-vitals-root')
     await store.attachSession(session)
     const before = store.snapshot().vitals
-    const entered = new Promise<void>((resolve) => { gate.entered = resolve })
-    gate.wait = new Promise<void>((resolve) => { release = resolve }); gate.armed = true
     const control = new AbortController()
-    operation = store.setVitals(session, { event: 'ate' }, control.signal)
-    await entered
-    control.abort(new Error('cancelled during atomic work')); release(); await operation
+    await store.setVitals(session, { event: 'ate' }, control.signal)
+    control.abort(new Error('cancelled after commit'))
     expect(store.snapshot().vitals.current.hunger).toBeLessThan(before.current.hunger)
     expect(store.snapshot().vitals.lastSource?.sessionId).toBe(session)
-    expect((await CompanionStore.open(path)).snapshot().vitals.lastSource).toEqual(store.snapshot().vitals.lastSource)
+    const reopened = await CompanionStore.open(path)
+    expect(reopened.snapshot().vitals.lastSource).toEqual(store.snapshot().vitals.lastSource)
+    reopened.dispose()
+    store.dispose()
   } finally {
-    gate.armed = false; release(); await operation.catch(() => {})
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-vitals-commit-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   }

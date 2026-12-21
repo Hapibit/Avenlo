@@ -547,9 +547,8 @@ function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void
       if (released) return
       try {
         handle.write({ ...value })
-      } catch (error) {
-        // Host or pluginState provider may unload concurrently with active call events.
-        void error
+      } catch (error: unknown) {
+        console.debug('[avenlo-voice] pluginState handle.write skipped:', briefErrorMessage(error))
       }
     },
     async clearAndDispose() {
@@ -557,9 +556,8 @@ function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void
       released = true
       try {
         handle.clear()
-      } catch (error) {
-        // Parent fiber disposal may have already invalidated the handle.
-        void error
+      } catch (error: unknown) {
+        console.debug('[avenlo-voice] pluginState handle.clear skipped:', briefErrorMessage(error))
       }
       await onDispose()
     },

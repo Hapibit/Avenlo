@@ -14,6 +14,7 @@ import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import * as teaching from '@deepseek-ai/dsh-system-prompt/teaching-policy'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import * as companion from '../src/index.ts'
 import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
@@ -43,6 +44,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) {
     await cleanup().catch(() => {})
   }
+  closeAllCompanionCoreDbs()
   for (const dir of dirs.splice(0)) {
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + 'avenlo-companion-hardening-')) {
       throw new Error('unexpected cleanup path')
@@ -110,7 +112,7 @@ describe('companion reliability & performance hardening', () => {
 
   it('serves ambientNow, relationshipSummary, lifeHeroSnapshot, currentAnger, and expressionSnapshotInputs without full-history or cycleCalendar cloning', async () => {
     const root = await tempHome()
-    const store = await CompanionStore.open(join(root, 'persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     cleanups.push(async () => {
       store.dispose()
       await store.idle()
@@ -156,7 +158,7 @@ describe('companion reliability & performance hardening', () => {
   it('coarsens renderContext capturedAt to a local hour anchor so intra-hour calls preserve KV prefix stability', async () => {
     const root = await tempHome()
     vi.stubEnv('DSH_HOME', root)
-    const store = await CompanionStore.open(join(root, 'persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     const ctx = new Context()
     cleanups.push(async () => {
       bridge.dispose()
@@ -233,7 +235,7 @@ describe('companion reliability & performance hardening', () => {
         currentSelection: () => ({ provider: 'mock', model: 'mock' }),
       }])
     }
-    const store = await CompanionStore.open(join(root, 'avenlo', 'companion', 'persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo', 'avenlo-core.sqlite'))
     const lifetime = new AbortController()
     const bridge = new CompanionGenerationBridge(ctx, store, lifetime.signal)
     const scheduler = new CompanionLifeScheduler(ctx, store, bridge, lifetime.signal)

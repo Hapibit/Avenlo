@@ -309,7 +309,7 @@ describe('avenlo_readonly_ptc', () => {
     expect(toolDef).toBeDefined()
     expect(toolDef?.planAccess).toBe('read')
     expect(toolDef?.timeoutMs).toBe(60_000)
-    expect(toolDef?.isConcurrencySafe?.({ code: 'return 1' })).toBe(true)
+    expect(toolDef?.isConcurrencySafe?.({ code: 'return 1' })).toBe(false)
 
     const result = await host.ctx.tools.execute({
       name: explainPlugin.READONLY_PTC_TOOL_NAME,

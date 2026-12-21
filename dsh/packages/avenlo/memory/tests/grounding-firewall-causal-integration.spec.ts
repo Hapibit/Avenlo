@@ -373,7 +373,7 @@ describe('Memory grounding, slot firewall, causal attribution, and compartment i
     const { ctx, loop, home } = await createMemoryHost('avenlo-r2-host-', {
       beforeMemoryPlugin: async (hostCtx, hostHome) => {
         registerWorkspace(hostCtx, [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }])
-        const seedStore = await MemoryStore.open(join(hostHome, 'avenlo', 'memory'))
+        const seedStore = await MemoryStore.open(join(hostHome, 'avenlo'))
         try {
           seedStore.registerWorkspaceRoot(wsId, wsRoot)
           await seedStore.remember({
@@ -436,7 +436,7 @@ describe('Memory grounding, slot firewall, causal attribution, and compartment i
     }
 
     // Also verify passive <recalled_memory> suppresses C++ directly on standalone store
-    const directStore = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const directStore = await MemoryStore.open(join(home, 'avenlo'))
     cleanups.push(async () => { directStore.close() })
     directStore.registerWorkspaceRoot(wsId, wsRoot)
     const passiveRecall = directStore.renderRelevantContext(
@@ -470,7 +470,7 @@ describe('Memory grounding, slot firewall, causal attribution, and compartment i
         } as never)
 
         // Seed pinned + owner-ui records BEFORE plugin opens store so live store loads them from disk
-        const seedStore = await MemoryStore.open(join(hostHome, 'avenlo', 'memory'))
+        const seedStore = await MemoryStore.open(join(hostHome, 'avenlo'))
         try {
           const pinRes = await seedStore.remember({
             category: 'user_fact',
@@ -654,7 +654,7 @@ describe('Memory grounding, slot firewall, causal attribution, and compartment i
 
     // Dispose plugin fiber to flush cleanly, then inspect persisted SQLite scores via MemoryStore.open
     await ctx.fiber.dispose()
-    const verifiedStore = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const verifiedStore = await MemoryStore.open(join(home, 'avenlo'))
     cleanups.push(async () => { verifiedStore.close() })
 
     const expectedFinalScore = CAUSAL_VERIFIED_PASS_DELTA + 7 * CAUSAL_REGRESSION_DELTA
@@ -678,7 +678,7 @@ describe('Memory grounding, slot firewall, causal attribution, and compartment i
     const { ctx, loop, home } = await createMemoryHost('avenlo-r4-host-', {
       beforeMemoryPlugin: async (hostCtx, hostHome) => {
         registerWorkspace(hostCtx, [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }])
-        const seedStore = await MemoryStore.open(join(hostHome, 'avenlo', 'memory'))
+        const seedStore = await MemoryStore.open(join(hostHome, 'avenlo'))
         try {
           seedStore.registerWorkspaceRoot(wsId, wsRoot)
           await seedStore.remember({
@@ -730,7 +730,7 @@ describe('Memory grounding, slot firewall, causal attribution, and compartment i
     expect(Buffer.byteLength(turn2Core, 'utf8')).toBe(Buffer.byteLength(turn1Core, 'utf8'))
 
     // Passive <recalled_memory> routing across compartments & explicit search exemption
-    const store = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const store = await MemoryStore.open(join(home, 'avenlo'))
     cleanups.push(async () => { store.close() })
     store.registerWorkspaceRoot(wsId, wsRoot)
 

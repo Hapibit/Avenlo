@@ -1,5 +1,5 @@
 import { existsSync, utimesSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -14,7 +14,10 @@ import {
   MAX_OPEN_RUNTIME_DB_HANDLES,
   MemoryRuntimeDb,
 } from '../src/runtime-db.ts'
+import { openCoreDb } from '../src/core-db.ts'
+import { upsertPreferenceInTx } from '../src/core-memory-dao.ts'
 import { MemoryStore } from '../src/store.ts'
+import { readCoreMemoryDoc, seedCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import type { MemoryRecord, MemoryView } from '../src/types.ts'
 
 const tempDirs: string[] = []
@@ -373,16 +376,12 @@ describe('Track E1: selective BM25 cache preservation vs content/visibility inva
     store.close()
   })
 
-  it('preserves BM25 cache during legacy format-1 recordMatchedUsage upgrade when only usage changes', async () => {
+  it('preserves BM25 cache during recordMatchedUsage when only usage changes', async () => {
     const dir = await makeTempDir()
     const sid = SessionId('legacy-bm25-s1')
     const view: MemoryView = { sessionId: sid }
     const rec = makeActiveRecord('legacy-bm25-1', '偏好使用黑咖啡搭配手冲滤杯', sid)
-    await writeFile(
-      join(dir, 'memories.json'),
-      `${JSON.stringify({ format: 1, drafts: [], records: [rec], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
-      'utf8',
-    )
+    seedCoreMemoryDoc(dir, { format: 2, drafts: [], records: [rec], approvals: [], evolutions: [], cautious: false })
 
     const store = await MemoryStore.open(dir)
     expect(store.search('黑咖啡 手冲滤杯', undefined, 5, view).map(r => r.id)).toEqual([rec.id])
@@ -391,7 +390,7 @@ describe('Track E1: selective BM25 cache preservation vs content/visibility inva
 
     const updated = await store.recordMatchedUsage([rec.id], view)
     expect(updated[0]?.useCount).toBe(1)
-    expect(JSON.parse(await readFile(join(dir, 'memories.json'), 'utf8'))).toHaveProperty('format', 2)
+    expect(readCoreMemoryDoc(dir).memories).toHaveProperty('format', 2)
 
     // BM25 cache MUST still be intact with zero rebuilds!
     expect(store.bm25CacheKeys()).toEqual([`${sid}||*`])
@@ -421,11 +420,7 @@ describe('Track E1: selective BM25 cache preservation vs content/visibility inva
       ...makeActiveRecord('bt-b', 'alpha_bitemporal 阶段方案乙', sid),
       validFrom: isoBoundary,
     }
-    await writeFile(
-      join(btDir, 'memories.json'),
-      `${JSON.stringify({ format: 2, drafts: [], records: [recA, recB], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
-      'utf8',
-    )
+    seedCoreMemoryDoc(btDir, { format: 2, drafts: [], records: [recA, recB], approvals: [], evolutions: [], cautious: false })
 
     vi.useFakeTimers()
     try {
@@ -449,11 +444,7 @@ describe('Track E1: selective BM25 cache preservation vs content/visibility inva
     const expTime = new Date(Date.now() + 30).toISOString()
     const expRec = { ...makeActiveRecord('settle-exp', '过期临时条目', sid), expiresAt: expTime }
     const keepRec = makeActiveRecord('settle-keep', '星云观测台甲', sid)
-    await writeFile(
-      join(settleDir, 'memories.json'),
-      `${JSON.stringify({ format: 2, drafts: [], records: [expRec, keepRec], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
-      'utf8',
-    )
+    seedCoreMemoryDoc(settleDir, { format: 2, drafts: [], records: [expRec, keepRec], approvals: [], evolutions: [], cautious: false })
     const storeA = await MemoryStore.open(settleDir)
     const storeB = await MemoryStore.open(settleDir)
     try {
@@ -478,36 +469,25 @@ describe('Track E1: selective BM25 cache preservation vs content/visibility inva
       storeB.close()
     }
 
-    // 3. commitLegacyUsageWrite zero-write early return (settled.size === 0 && matched.length === 0)
-    // MUST invalidate bm25Cache when disk preferences OR records changed.
+    // 3. External SQLite mutations sync cleanly and invalidate bm25Cache when preferences OR records changed.
     const legacyDir = await makeTempDir()
     const legacyOld = makeActiveRecord('leg-old', '量子纠缠态甲', sid)
     const legacyTie = makeActiveRecord('leg-tie', '量子纠缠态甲', sid)
     const legacyNew = makeActiveRecord('leg-new', '深海火山口乙', sid)
-    await writeFile(
-      join(legacyDir, 'memories.json'),
-      `${JSON.stringify({ format: 1, drafts: [], records: [legacyOld, legacyTie], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
-      'utf8',
-    )
+    seedCoreMemoryDoc(legacyDir, { format: 2, drafts: [], records: [legacyOld, legacyTie], approvals: [], evolutions: [], cautious: false })
     const legStore = await MemoryStore.open(legacyDir)
     try {
       expect(legStore.search('量子纠缠态甲', undefined, 5, view).map(r => r.id)).toEqual([legacyOld.id, legacyTie.id])
-      // 3a. Only preferences file changes on disk (memories.json unchanged): early return MUST bump prefsGeneration/clear bm25Cache.
-      await writeFile(
-        join(legacyDir, 'memory-preferences.json'),
-        `${JSON.stringify({ version: 1, items: [{ factId: legacyTie.factId, pinned: true, importance: 90, updatedAt: new Date().toISOString() }] }, null, 2)}\n`,
-        'utf8',
-      )
-      expect(await legStore.recordMatchedUsage([memoryId('nonexistent-legacy-id')], view)).toEqual([])
+      // 3a. Only preferences change in avenlo-core.sqlite: sync MUST bump prefsGeneration/clear bm25Cache.
+      openCoreDb(legacyDir).withImmediateTx((_db, prepare) => {
+        upsertPreferenceInTx(prepare, { factId: legacyTie.factId, pinned: true, importance: 90, updatedAt: new Date().toISOString() })
+      })
+      expect(await legStore.syncIfStaleOnDisk()).toBe(true)
       expect(legStore.search('量子纠缠态甲', undefined, 5, view).map(r => r.id)).toEqual([legacyTie.id, legacyOld.id])
 
-      // 3b. External writer replaces format-1 records on disk (activeCount stays 2 -> 1).
-      await writeFile(
-        join(legacyDir, 'memories.json'),
-        `${JSON.stringify({ format: 1, drafts: [], records: [legacyNew], approvals: [], evolutions: [], cautious: false }, null, 2)}\n`,
-        'utf8',
-      )
-      expect(await legStore.recordMatchedUsage([memoryId('nonexistent-legacy-id')], view)).toEqual([])
+      // 3b. External writer replaces records in avenlo-core.sqlite.
+      seedCoreMemoryDoc(legacyDir, { format: 2, drafts: [], records: [legacyNew], approvals: [], evolutions: [], cautious: false })
+      expect(await legStore.syncIfStaleOnDisk()).toBe(true)
       expect(legStore.search('量子纠缠态甲', undefined, 5, view)).toEqual([])
       expect(legStore.search('深海火山口乙', undefined, 5, view).map(r => r.id)).toEqual([legacyNew.id])
     } finally {

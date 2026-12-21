@@ -1908,12 +1908,19 @@ describe('AvenloToolDeferralService', () => {
       expect(detectPlainLanguageToolPrewarm(nonGui)).toEqual([])
     }
 
-    // 4. Turn TTL backoff automatically re-defers unused non-pinned prewarmed tools after prewarmTtlTurns
-    // on non-PTC 'in-history' routes, refreshes TTL on execution, and NEVER demotes search-activated or /plan-pinned tools.
+    // 4. Turn TTL backoff automatically re-defers unused non-pinned registered prewarmed tools after prewarmTtlTurns
+    // when BOTH toolUpdate === 'in-history' AND systemPromptUpdate === 'in-history', pins prewarmed tools once executed,
+    // and keeps inherited tools monotonic once activated.
     expect(DEFAULT_PREWARM_TTL_TURNS).toBe(2)
     class InHistoryMockAdapter extends MockAdapter {
       override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-        return Promise.resolve({ provider, id: model, name: model, toolUpdate: 'in-history' })
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          toolUpdate: 'in-history',
+          systemPromptUpdate: 'in-history',
+        })
       }
     }
     const ctx = new Context()
@@ -1922,16 +1929,12 @@ describe('AvenloToolDeferralService', () => {
     for (const name of [
       'read',
       'edit',
-      'avenlo_graph_read',
-      'avenlo_graph_write',
-      'avenlo_graph_patch',
-      'avenlo_memory_remember',
-      'avenlo_memory_correct',
       'exit_plan_mode',
+      'web_search',
     ]) {
       ctx.tools.register(defineTool({
         name,
-        description: `TTL test tool ${name}`,
+        description: `TTL inherited tool ${name}`,
         parameters: {},
         output: simpleOutput,
         execute: () => Promise.resolve({ ok: true }),
@@ -1942,25 +1945,41 @@ describe('AvenloToolDeferralService', () => {
 
     try {
       const agent = await loop.create(SessionId('prewarm-ttl-root'), { provider: 'mock', model: 'mock' })
-      // Search-activate avenlo_memory_remember (pinned permanently).
+      const deferral = ctx.get('avenloToolDeferral')
+      if (deferral === undefined) throw new Error('expected avenloToolDeferral')
+      for (const name of [
+        'avenlo_graph_read',
+        'avenlo_graph_write',
+        'avenlo_graph_patch',
+        'avenlo_memory_forget',
+      ]) {
+        deferral.registerAgentTool(agent, defineTool({
+          name,
+          description: `TTL registered tool ${name}`,
+          parameters: {},
+          output: simpleOutput,
+          execute: () => Promise.resolve({ ok: true }),
+        }))
+      }
+      // Search-activate avenlo_memory_forget (pinned permanently).
       await ctx.tools.execute({
         callId: ToolCallId('ttl-search'),
         name: AVENLO_TOOLS_SEARCH_NAME,
-        arguments: { query: 'avenlo_memory_remember' },
+        arguments: { query: 'avenlo_memory_forget' },
         agent,
         signal: new AbortController().signal,
       })
 
-      // Turn 1: pre-warm graph tools via plain language.
+      // Turn 1: pre-warm registered graph tools + inherited web_search via plain language.
       agent.session.append('user/message', createUserMessage({
-        content: [{ type: 'text', text: '帮我画个架构图' }],
+        content: [{ type: 'text', text: '帮我联网查一下并画个架构图' }],
         source: { kind: 'user' },
       }), { surfaceOp: 'append' })
       expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_graph_write')
       expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_graph_read')
+      expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('web_search')
 
-      // Execute avenlo_graph_read on Turn 1; still kept on Turn 2, then Turn 2 uses avenlo_graph_read again (refreshing its TTL),
-      // while unused avenlo_graph_write expires cleanly after 2 idle turns (Turn 3) and search-pinned avenlo_memory_remember stays active!
+      // Turn 2: execute avenlo_graph_read -> permanently pins it so it will NEVER sawtooth-unload later!
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: '继续分析代码' }],
         source: { kind: 'user' },
@@ -1975,8 +1994,8 @@ describe('AvenloToolDeferralService', () => {
         signal: new AbortController().signal,
       })
 
-      // Turn 3: 2 unused turns since Turn 1 for avenlo_graph_write -> demoted; avenlo_graph_read refreshed on Turn 2 -> kept;
-      // search-pinned avenlo_memory_remember -> kept!
+      // Turn 3: 2 unused turns since Turn 1 for unused registered tools (avenlo_graph_write, avenlo_graph_patch) -> demoted;
+      // executed avenlo_graph_read, inherited web_search, and search-pinned avenlo_memory_forget all remain active!
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: '再改一版文档结构' }],
         source: { kind: 'user' },
@@ -1985,16 +2004,18 @@ describe('AvenloToolDeferralService', () => {
       expect(namesTurn3).not.toContain('avenlo_graph_write')
       expect(namesTurn3).not.toContain('avenlo_graph_patch')
       expect(namesTurn3).toContain('avenlo_graph_read')
-      expect(namesTurn3).toContain('avenlo_memory_remember')
+      expect(namesTurn3).toContain('web_search')
+      expect(namesTurn3).toContain('avenlo_memory_forget')
 
-      // Turn 4: 2 idle turns since Turn 2 use of avenlo_graph_read -> now demotes too!
+      // Turn 4: executed avenlo_graph_read and inherited web_search stay permanently pinned (no sawtooth unload)!
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: '写个单测验证' }],
         source: { kind: 'user' },
       }), { surfaceOp: 'append' })
       const namesTurn4 = ctx.tools.schemas(agent).map(s => s.name)
-      expect(namesTurn4).not.toContain('avenlo_graph_read')
-      expect(namesTurn4).toContain('avenlo_memory_remember')
+      expect(namesTurn4).toContain('avenlo_graph_read')
+      expect(namesTurn4).toContain('web_search')
+      expect(namesTurn4).toContain('avenlo_memory_forget')
     } finally {
       await ctx.fiber.dispose()
     }
@@ -2077,6 +2098,7 @@ describe('AvenloToolDeferralService', () => {
           id: model,
           name: model,
           ...(toolUpdate === undefined ? {} : { toolUpdate }),
+          ...(model === 'in-history' ? { systemPromptUpdate: 'in-history' as const } : {}),
         })
       }
 

@@ -1,7 +1,8 @@
-/** 搭子模拟生活的全静默后台自主调度器；不向任何会话投递定时提醒，并在触发时执行免打扰/静默/通话全量守卫。 */
-import type { Context, Fiber } from '@deepseek-ai/cordis'
+/** 搭子模拟生活的全静默事件驱动自主调度器；纳入 `AttentionArbiter` 合并唤醒，绝无盲轮询空转。 */
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { AttentionArbiterService } from './attention-arbiter.ts'
 import { CompanionGenerationFailure } from './generation.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
 import type { LifeSchedulerSnapshot } from './life-store.ts'
@@ -13,29 +14,31 @@ import {
   GENERATION_KIND_BY_SLOT,
   inspectSilentModelAvailability,
   isDesktopDndActive,
-  isManagedRecord,
   isSilentModelAvailable,
   isSlotEnabled,
   isVoiceCallActive,
   nextBackoffEntry,
   nextLocalDay,
   readSilentModelKey,
-  resolveScheduleService,
   toIsoWeekday,
-  type ManagedScheduleRecord,
-  type ScheduleServiceAccess,
   type SilentConfigIssue,
 } from './life-scheduler-probes.ts'
+import {
+  extractReasoningModelCapabilities,
+  readDefaultModelSelectionService,
+  readLlmService,
+  readMemoryConsolidateService,
+} from './service-contracts.ts'
 import type { CompanionStore } from './store.ts'
 import type { CompanionGenerationKind } from './types.ts'
 import {
   awaitWithTimeout,
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
-  getOptionalService,
   isRecord,
   localDay,
   pickDefined,
   raceAbortSignal,
+  readMemorySessionLens,
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 
@@ -74,6 +77,13 @@ export interface CompanionScheduleTriggerResult {
   readonly reason?: CompanionScheduleSkipReason
 }
 
+const TRANSIENT_CHECK_COOLDOWN_MS = 60_000
+
+function nextLocalMidnight(nowMs: number): number {
+  const d = new Date(nowMs)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime()
+}
+
 /** 睡前记忆巩固属于临时阻塞或可重试失败的跳过原因；仅 `'already-dreamed-today'` 等终态不重置当日门闩。 */
 const RETRYABLE_DREAM_SKIP_REASONS = new Set<string>([
   'missing-session-id',
@@ -102,7 +112,6 @@ export class CompanionLifeScheduler {
   private pendingSyncBatch: PromiseWithResolvers<void> | undefined
   private suppressedConfigError: { readonly day: string; readonly modelKey: string; readonly signature: string } | undefined
   private readonly warnedConfigSignatures = new Set<string>()
-  private readonly tracked = new Map<string, { sessionId: SessionId; id: string; title: string }>()
   private readonly lastSessionActivityAt = new Map<SessionId, number>()
   private readonly pendingDreamSessions = new Set<string>()
   private readonly silentTriggeredSlots = new Set<string>()
@@ -120,33 +129,32 @@ export class CompanionLifeScheduler {
     { readonly day: string; readonly attempts: number; readonly nextRetryAt: number }
   >()
   private lastPrunedDay = ''
-  private injectedSubfiber: Fiber | undefined
+  private bootGraceUntil = Date.now() + 5 * 60_000
+  private checkCooldownUntil = 0
+  private readonly explicitArbiter: AttentionArbiterService | undefined
+  private unregisterWakeup: (() => void) | undefined
   private disposed = false
   private readonly disposeController = new AbortController()
   private readonly silentTimeoutMs: number
   private readonly disposeTimeoutMs: number
   private readonly dreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private silentTimer: ReturnType<typeof setInterval> | undefined
   private readonly onAbort = (): void => {
     void this.dispose()
   }
 
-  /**
-   * @param ctx - 插件所属 Cordis 上下文。
-   * @param store - 唯一搭子与生活存储实例。
-   * @param generation - 角色生成单次授权桥。
-   * @param lifetime - 插件卸载取消信号。
-   * @param onPublish - 可选的后台静默生成提交后状态发布回调，用于立即刷新订阅与 pluginState。
-   * @param options - 可选后台静默检查与销毁等待超时配置。
-   */
   constructor(
     private readonly ctx: Context,
     private readonly store: CompanionStore,
     private readonly generation: CompanionGenerationBridge,
     private readonly lifetime: AbortSignal,
     private readonly onPublish?: () => void,
-    options: { readonly silentTimeoutMs?: number; readonly disposeTimeoutMs?: number } = {},
+    options: {
+      readonly silentTimeoutMs?: number
+      readonly disposeTimeoutMs?: number
+      readonly arbiter?: AttentionArbiterService
+    } = {},
   ) {
+    this.explicitArbiter = options.arbiter
     this.silentTimeoutMs = resolvePositiveTimeoutMs(options.silentTimeoutMs, DEFAULT_SILENT_GENERATION_TIMEOUT_MS)
     this.disposeTimeoutMs = resolvePositiveTimeoutMs(
       options.disposeTimeoutMs,
@@ -206,10 +214,10 @@ export class CompanionLifeScheduler {
             } else {
               this.pendingDreamSessions.add(activeSessionId)
             }
-            const memoryConsolidate = getOptionalService(this.ctx, 'avenloMemoryConsolidate')
-            if (isRecord(memoryConsolidate) && typeof memoryConsolidate['listPendingPetSessionIds'] === 'function') {
+            const memoryConsolidate = readMemoryConsolidateService(this.ctx)
+            if (memoryConsolidate !== undefined && typeof memoryConsolidate.listPendingPetSessionIds === 'function') {
               try {
-                const rawPetIds: unknown = Reflect.apply(memoryConsolidate['listPendingPetSessionIds'], memoryConsolidate, [])
+                const rawPetIds: unknown = memoryConsolidate.listPendingPetSessionIds()
                 if (Array.isArray(rawPetIds)) {
                   const hasIdleRoot = this.liveRoots().some(candidate => this.isRootIdle(candidate))
                   for (const petSid of rawPetIds) {
@@ -219,7 +227,6 @@ export class CompanionLifeScheduler {
                   }
                 }
               } catch (error) {
-                // 忽略可选桌宠队列枚举异常，不阻断主会话睡前巩固。
                 this.ctx.logger.debug('companion: listPendingPetSessionIds on commit skipped: %s', error)
               }
             }
@@ -227,20 +234,113 @@ export class CompanionLifeScheduler {
         }
       }),
     )
-    this.injectedSubfiber = ctx.inject(['schedule'], (subCtx: Context) => {
-      void this.sync().catch(this.ignoreSyncError('schedule-inject'))
-      subCtx.effect(() => () => {
-        this.tracked.clear()
-      })
-    })
-    const pollSilent = setInterval(() => {
-      void this.runSilentBackgroundCheck().catch((error: unknown) => {
-        this.ctx.logger.warn('companion: silent background check failed: %s', error)
-      })
-    }, 5 * 60_000)
-    pollSilent.unref()
-    this.silentTimer = pollSilent
+    const arbiter = this.resolveArbiter()
+    if (arbiter !== undefined) {
+      this.unregisterWakeup = arbiter.registerWakeupTask(
+        'companion-life',
+        nowMs => this.computeNextWakeupAt(nowMs),
+        nowMs => this.runSilentBackgroundCheck(nowMs),
+      )
+    }
     lifetime.addEventListener('abort', this.onAbort, { once: true })
+  }
+
+  private resolveArbiter(): AttentionArbiterService | undefined {
+    return this.explicitArbiter ?? this.ctx.get('avenloAttentionArbiter')
+  }
+
+  /**
+   * 计算搭子模拟生活后台调度下一次需要唤醒的精确时间戳（毫秒）；
+   * 当自动调度关闭、处于静默或今日全槽位已配置抑制时返回 `null`（零定时器空转）。
+   */
+  computeNextWakeupAt(nowMs = Date.now()): number | null {
+    if (this.isInactive()) return null
+    const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now()
+    const today = localDay(safeNow)
+    const tomorrow = nextLocalDay(safeNow)
+    const overview = this.store.lifeSchedulerSnapshot(today, tomorrow)
+    const settings = overview.settings
+    const { autoScheduleEnabled } = normalizeAutoScheduleSettings(settings)
+    if (!autoScheduleEnabled || this.store.silent() || this.store.currentVibePreset() === 'focus-silent') return null
+
+    const d = new Date(safeNow)
+    const startOfToday = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime()
+    const startOfTomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime()
+    const atLocalHour = (baseDayStart: number, hour: number): number => (
+      baseDayStart + Math.max(0, Math.min(23, Math.trunc(hour))) * 3_600_000
+    )
+    const clampWithCooldown = (slot: CompanionScheduleSlot, targetAt: number): number => {
+      const cd = this.slotFailureCooldowns.get(slot)
+      return cd !== undefined && cd.day === today && cd.nextRetryAt > targetAt ? cd.nextRetryAt : targetAt
+    }
+
+    const candidates: number[] = []
+    if (settings.scheduleEnabled) {
+      const rawEvolve = Number.isFinite(settings.scheduleEvolveHours) ? settings.scheduleEvolveHours : 24
+      const evolveHours = Math.min(168, Math.max(4, Math.trunc(rawEvolve)))
+      const rawWake = Number.isFinite(overview.schedule.wakeHour) ? overview.schedule.wakeHour : 9
+      const wakeHour = Math.min(23, Math.max(0, Math.trunc(rawWake)))
+      const lastScheduleAt = overview.schedule.source === builtinLifeSource
+        ? 0
+        : Math.max(overview.schedule.evolvedAt, overview.schedule.updatedAt)
+      if (evolveHours < 24) {
+        const dueAt = lastScheduleAt === 0 ? safeNow : Math.max(safeNow, lastScheduleAt + evolveHours * 3_600_000)
+        candidates.push(clampWithCooldown('schedule', dueAt))
+      } else if (evolveHours === 24) {
+        const dueAt = lastScheduleAt !== 0 && localDay(lastScheduleAt) === today
+          ? atLocalHour(startOfTomorrow, wakeHour)
+          : Math.max(safeNow, atLocalHour(startOfToday, wakeHour))
+        candidates.push(clampWithCooldown('schedule', dueAt))
+      } else {
+        const nextInterval = lastScheduleAt === 0 ? safeNow : lastScheduleAt + evolveHours * 3_600_000
+        candidates.push(clampWithCooldown('schedule', Math.max(safeNow, nextInterval, atLocalHour(startOfToday, wakeHour))))
+      }
+    }
+    if (settings.dayplanEnabled) {
+      const dayplanDate = settings.dayplanHour >= 12 ? tomorrow : today
+      const existingPlan = settings.dayplanHour >= 12 ? overview.tomorrow : overview.today
+      const needsDayplan = existingPlan === null || existingPlan.date !== dayplanDate || existingPlan.source === builtinLifeSource
+      const dueAt = needsDayplan
+        ? Math.max(safeNow, atLocalHour(startOfToday, settings.dayplanHour))
+        : atLocalHour(startOfTomorrow, settings.dayplanHour)
+      candidates.push(clampWithCooldown('dayplan', dueAt))
+    }
+    if (settings.diaryEnabled) {
+      const dueAt = !overview.hasDiaryForDate(today)
+        ? Math.max(safeNow, atLocalHour(startOfToday, settings.diaryHour))
+        : atLocalHour(startOfTomorrow, settings.diaryHour)
+      candidates.push(clampWithCooldown('diary', dueAt))
+    }
+    if (settings.reviewEnabled) {
+      const weeklyKey = periodKey('weekly', today)
+      const isoWeekday = toIsoWeekday(d.getDay())
+      const targetIsoWeekday = toIsoWeekday(settings.reviewWeeklyDay)
+      if (!overview.hasReview('weekly', weeklyKey)) {
+        const dayDelta = Math.max(0, targetIsoWeekday - isoWeekday)
+        const baseDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayDelta, 0, 0, 0, 0).getTime()
+        candidates.push(clampWithCooldown('review-weekly', Math.max(safeNow, atLocalHour(baseDay, settings.diaryHour))))
+      }
+      const monthlyKey = periodKey('monthly', today)
+      if (!overview.hasReview('monthly', monthlyKey)) {
+        const dayDelta = Math.max(0, settings.reviewMonthlyDay - d.getDate())
+        const baseDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayDelta, 0, 0, 0, 0).getTime()
+        candidates.push(clampWithCooldown('review-monthly', Math.max(safeNow, atLocalHour(baseDay, settings.diaryHour))))
+      }
+    }
+    if (candidates.length === 0) return null
+    const earliest = Math.min(...candidates)
+    return Math.max(earliest, this.checkCooldownUntil, this.bootGraceUntil)
+  }
+
+  /** 拥有者显式开启自动调度后解除冷启动静默保护期，允许立即可调度。 */
+  clearBootGrace(): void {
+    this.bootGraceUntil = 0
+  }
+
+  private deferCheckUntil(targetAt: number): void {
+    if (Number.isFinite(targetAt) && targetAt > this.checkCooldownUntil) {
+      this.checkCooldownUntil = targetAt
+    }
   }
 
   private readonly ignoreSyncError = (source: string) => (error: unknown): void => {
@@ -285,7 +385,7 @@ export class CompanionLifeScheduler {
   }
 
   private selectAutoRoot(options?: { readonly requireIdle?: boolean; readonly expectedAgent?: Agent }): Agent | undefined {
-    const roots = this.liveRoots()
+    const roots = this.liveRoots().filter(root => readMemorySessionLens(this.ctx, root.session.id) !== 'incognito')
     if (roots.length === 0) return undefined
     if (options?.expectedAgent !== undefined) {
       return roots.includes(options.expectedAgent) ? options.expectedAgent : undefined
@@ -314,53 +414,8 @@ export class CompanionLifeScheduler {
     return next
   }
 
-  private async collectManagedRecords(
-    schedule: ScheduleServiceAccess,
-    candidateSessionId: string | null,
-  ): Promise<{ sessionId: SessionId; record: ManagedScheduleRecord }[]> {
-    const collected = new Map<string, { sessionId: SessionId; record: ManagedScheduleRecord }>()
-    if (typeof schedule.catalog === 'function') {
-      const entries = await schedule.catalog()
-      for (const entry of entries) {
-        if (isManagedRecord(entry) && typeof entry.sessionId === 'string' && entry.sessionId.length > 0) {
-          collected.set(`${entry.sessionId}:${entry.id}`, {
-            sessionId: entry.sessionId as SessionId,
-            record: entry,
-          })
-        }
-      }
-      return [...collected.values()]
-    }
-    const sessions = new Set<SessionId>()
-    for (const item of this.tracked.values()) sessions.add(item.sessionId)
-    if (candidateSessionId !== null) sessions.add(candidateSessionId as SessionId)
-    for (const root of this.ctx.get('agents')?.roots() ?? []) sessions.add(root.session.id)
-    for (const sessionId of sessions) {
-      const list = await schedule.list({ sessionId })
-      for (const record of list) {
-        if (isManagedRecord(record)) {
-          collected.set(`${sessionId}:${record.id}`, { sessionId, record })
-        }
-      }
-    }
-    return [...collected.values()]
-  }
-
-  private async removeAllManaged(schedule: ScheduleServiceAccess, candidateSessionId: string | null): Promise<void> {
-    const existing = await this.collectManagedRecords(schedule, candidateSessionId)
-    for (const { sessionId, record } of existing) {
-      try {
-        await schedule.delete({ sessionId, id: record.id })
-      } catch (error) {
-        // Ignore transient deletion errors when the target service or row already closed.
-        this.ctx.logger.debug('companion: managed schedule delete skipped: %s', error)
-      }
-    }
-    this.tracked.clear()
-  }
-
   /**
-   * 清理可选 `ScheduleService` 中历史残留的 `avenlo-companion:` 定时任务，绝不再创建任何可见定时任务；
+   * 设置或会话状态变化后重算 `AttentionArbiter` 的事件驱动下次唤醒时刻；
    * 高频并发触发通过单飞 + dirty 重跑合并排队。
    * @param signal - 可选取消信号。
    */
@@ -419,7 +474,7 @@ export class CompanionLifeScheduler {
   private resolvePreferredAgent(autoScheduleSessionId: string | null): Agent | undefined {
     if (autoScheduleSessionId !== null) {
       const bound = this.findLiveRoot(autoScheduleSessionId)
-      if (bound !== undefined) return bound
+      if (bound !== undefined && readMemorySessionLens(this.ctx, bound.session.id) !== 'incognito') return bound
     }
     return this.selectAutoRoot({ requireIdle: true }) ?? this.selectAutoRoot({ requireIdle: false })
   }
@@ -431,18 +486,13 @@ export class CompanionLifeScheduler {
     return this.resolvePreferredAgent(autoScheduleSessionId)?.session.id ?? ''
   }
 
-  private async performSyncPass(): Promise<void> {
-    if (this.isInactive()) {
-      return
-    }
+  private performSyncPass(): Promise<void> {
+    if (this.isInactive()) return Promise.resolve()
     this.suppressedConfigError = undefined
+    this.checkCooldownUntil = 0
     this.slotFailureCooldowns.clear()
-    const schedule = resolveScheduleService(this.ctx)
-    if (schedule === undefined) {
-      this.tracked.clear()
-      return
-    }
-    await this.removeAllManaged(schedule, null)
+    this.resolveArbiter()?.rescheduleWakeups()
+    return Promise.resolve()
   }
 
   private notifyPublished(): void {
@@ -639,6 +689,8 @@ export class CompanionLifeScheduler {
     this.pruneDailyState(today, now)
     const targetSessionId = this.resolveDreamSessionId(sessionId)
     const retryState = targetSessionId.length > 0 ? this.dreamRetryBySession.get(targetSessionId) : undefined
+    const arbiter = this.resolveArbiter()
+    const focusLevel = arbiter?.getFocusLevel(now)
     if (
       targetSessionId.length === 0
       || this.lastDreamDayBySession.get(targetSessionId) === today
@@ -646,24 +698,26 @@ export class CompanionLifeScheduler {
       || this.isInactive()
       || this.store.silent()
       || this.store.currentVibePreset() === 'focus-silent'
+      || focusLevel === 'L0_CODING_FLOW'
+      || focusLevel === 'DND_OR_CALL'
       || isDesktopDndActive(this.ctx)
       || isVoiceCallActive(this.ctx)
       || isVoiceCallActive(this.ctx, targetSessionId)
     ) {
       return
     }
-    const memoryConsolidate = getOptionalService(this.ctx, 'avenloMemoryConsolidate')
-    if (!isRecord(memoryConsolidate) || typeof memoryConsolidate['consolidateDream'] !== 'function') {
+    const memoryConsolidate = readMemoryConsolidateService(this.ctx)
+    if (memoryConsolidate === undefined) {
       return
     }
-    if (typeof memoryConsolidate['hasUnconsolidatedCues'] === 'function') {
+    if (typeof memoryConsolidate.hasUnconsolidatedCues === 'function') {
       try {
-        const hasCues: unknown = Reflect.apply(memoryConsolidate['hasUnconsolidatedCues'], memoryConsolidate, [targetSessionId])
+        const hasCues: unknown = memoryConsolidate.hasUnconsolidatedCues(targetSessionId)
         if (hasCues === false) {
           let needsHygiene = false
-          if (typeof memoryConsolidate['needsHygieneConsolidation'] === 'function') {
+          if (typeof memoryConsolidate.needsHygieneConsolidation === 'function') {
             try {
-              needsHygiene = Reflect.apply(memoryConsolidate['needsHygieneConsolidation'], memoryConsolidate, [targetSessionId]) === true
+              needsHygiene = memoryConsolidate.needsHygieneConsolidation(targetSessionId) === true
             } catch (hygieneProbeError) {
               this.ctx.logger.debug('companion: needsHygieneConsolidation probe skipped: %s', hygieneProbeError)
             }
@@ -671,9 +725,43 @@ export class CompanionLifeScheduler {
           if (!needsHygiene) return
         }
       } catch (probeError) {
-        // 可选预检接口签名不兼容时交由 consolidateDream 自身守卫处理。
         this.ctx.logger.debug('companion: dream precheck probe skipped: %s', probeError)
       }
+    }
+    if (arbiter !== undefined) {
+      const dreamAgent = this.findLiveRoot(targetSessionId) ?? this.resolvePreferredAgent(null)
+      const defaultModel = readDefaultModelSelectionService(dreamAgent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
+      const selection = defaultModel?.currentSelection()
+      const provider = dreamAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
+      const modelId = dreamAgent?.options.model?.trim() || selection?.model?.trim() || ''
+      let hasReasoningCapability = false
+      let reasoningEfforts: readonly string[] = []
+      if (provider && modelId) {
+        const llmSvc = readLlmService(dreamAgent?.ctx) ?? readLlmService(this.ctx)
+        if (typeof llmSvc?.resolveModelInfo === 'function') {
+          try {
+            const { signal: probeSignal } = this.createSilentSignal()
+            const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, probeSignal))
+            if (typeof info !== 'object' || info === null) return
+            const caps = extractReasoningModelCapabilities(info)
+            hasReasoningCapability = caps.hasReasoningCapability
+            reasoningEfforts = caps.reasoningEfforts
+          } catch (infoError: unknown) {
+            this.ctx.logger.debug('companion: dream resolveModelInfo fail-closed: %s', infoError)
+            return
+          }
+        }
+      }
+      const permit = arbiter.acquireBackgroundLlmPermit({
+        kind: 'memory-dream',
+        allowReasoningModels: false,
+        modelId,
+        hasReasoningCapability,
+        reasoningEfforts,
+        lens: readMemorySessionLens(this.ctx, targetSessionId),
+        nowMs: now,
+      })
+      if (!permit.allowed) return
     }
     this.lastDreamDayBySession.set(targetSessionId, today)
     const recordDreamRetry = (): void => {
@@ -686,9 +774,7 @@ export class CompanionLifeScheduler {
     try {
       const { signal: dreamSignal, timeoutSignal: dreamTimeout } = this.createSilentSignal()
       const outcome: unknown = await raceAbortSignal(
-        Promise.resolve(
-          Reflect.apply(memoryConsolidate['consolidateDream'], memoryConsolidate, [targetSessionId, today, dreamSignal]),
-        ),
+        Promise.resolve(memoryConsolidate.consolidateDream(targetSessionId, today, dreamSignal)),
         dreamTimeout,
         'companion: dream memory consolidation timed out',
       )
@@ -738,17 +824,23 @@ export class CompanionLifeScheduler {
     const overview = this.store.lifeSchedulerSnapshot(today, tomorrow)
     const settings = overview.settings
     const { autoScheduleEnabled, autoScheduleSessionId } = normalizeAutoScheduleSettings(settings)
-    if (
-      !autoScheduleEnabled || this.store.silent() || this.store.currentVibePreset() === 'focus-silent'
-      || isDesktopDndActive(this.ctx)
-    ) {
+    const focusLevel = this.resolveArbiter()?.getFocusLevel(safeNow)
+    if (!autoScheduleEnabled || this.store.silent() || this.store.currentVibePreset() === 'focus-silent') {
+      return
+    }
+    if (isDesktopDndActive(this.ctx) || focusLevel === 'L0_CODING_FLOW' || focusLevel === 'DND_OR_CALL') {
+      this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
       return
     }
     const preferredAgent = this.resolvePreferredAgent(autoScheduleSessionId)
-    if (this.isAnyVoiceActive(autoScheduleSessionId, preferredAgent)) return
+    if (this.isAnyVoiceActive(autoScheduleSessionId, preferredAgent)) {
+      this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
+      return
+    }
     const initialModelKey = readSilentModelKey(this.ctx, preferredAgent)
     if (this.suppressedConfigError !== undefined) {
       if (this.suppressedConfigError.day === today && this.suppressedConfigError.modelKey === initialModelKey) {
+        this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
         return
       }
       this.suppressedConfigError = undefined
@@ -768,6 +860,7 @@ export class CompanionLifeScheduler {
           signature: modelCheck.issue.signature,
         }
       }
+      this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
       return
     }
 
@@ -811,12 +904,19 @@ export class CompanionLifeScheduler {
       const latestAuto = normalizeAutoScheduleSettings(latestSettings)
       if (
         this.isInactive() || !latestAuto.autoScheduleEnabled || !isSlotEnabled(slot, latestSettings)
-        || this.store.silent() || isDesktopDndActive(this.ctx) || !isStillDue(latestOverview, latestSettings)
+        || this.store.silent() || !isStillDue(latestOverview, latestSettings)
       ) {
         return 'proceed'
       }
+      if (isDesktopDndActive(this.ctx)) {
+        this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
+        return 'proceed'
+      }
       const latestAgent = this.resolvePreferredAgent(latestAuto.autoScheduleSessionId)
-      if (this.isAnyVoiceActive(latestAuto.autoScheduleSessionId, latestAgent)) return 'proceed'
+      if (this.isAnyVoiceActive(latestAuto.autoScheduleSessionId, latestAgent)) {
+        this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
+        return 'proceed'
+      }
       const latestModelKey = readSilentModelKey(this.ctx, latestAgent)
       if (
         this.suppressedConfigError !== undefined
@@ -857,9 +957,11 @@ export class CompanionLifeScheduler {
             modelKey: latestModelKey,
             signature: issue.signature,
           }
+          this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
           return 'abort-config'
         }
         if (error instanceof CompanionGenerationFailure && error.code === 'DAILY_BUDGET_EXCEEDED') {
+          this.deferCheckUntil(nextLocalMidnight(safeNow))
           return 'abort-budget'
         }
         if (!this.isInactive()) {
@@ -942,18 +1044,27 @@ export class CompanionLifeScheduler {
     for (const candidate of slotCandidates) {
       if (!candidate.enabled || !candidate.isDue(overview, settings)) continue
       const outcome = await maybeSilent(candidate.slot, candidate.marker, candidate.kind, candidate.targetDate, candidate.isDue)
-      if (outcome === 'abort-config') return
-      if (outcome === 'abort-budget') break
+      if (outcome === 'abort-config') {
+        this.deferCheckUntil(safeNow + TRANSIENT_CHECK_COOLDOWN_MS)
+        return
+      }
+      if (outcome === 'abort-budget') {
+        this.deferCheckUntil(nextLocalMidnight(safeNow))
+        break
+      }
     }
 
     // 解耦日记与睡前巩固重试：若当日已过 diaryHour 且尚未巩固过（即使日记已存在），独立检查并触发或排队做梦巩固。
     const postSettings = this.store.lifeSettings()
     const postAuto = normalizeAutoScheduleSettings(postSettings)
+    const postFocus = this.resolveArbiter()?.getFocusLevel(safeNow)
     if (
       !this.isInactive()
       && postAuto.autoScheduleEnabled
       && !this.store.silent()
       && this.store.currentVibePreset() !== 'focus-silent'
+      && postFocus !== 'L0_CODING_FLOW'
+      && postFocus !== 'DND_OR_CALL'
       && !isDesktopDndActive(this.ctx)
       && !isVoiceCallActive(this.ctx, postAuto.autoScheduleSessionId ?? undefined)
       && !isVoiceCallActive(this.ctx)
@@ -974,17 +1085,16 @@ export class CompanionLifeScheduler {
       if (candidateIds.length === 0) {
         addCandidate(this.resolveDreamSessionId(postAuto.autoScheduleSessionId ?? ''))
       }
-      const memoryConsolidate = getOptionalService(this.ctx, 'avenloMemoryConsolidate')
-      if (isRecord(memoryConsolidate) && typeof memoryConsolidate['listPendingPetSessionIds'] === 'function') {
+      const memoryConsolidate = readMemoryConsolidateService(this.ctx)
+      if (memoryConsolidate !== undefined && typeof memoryConsolidate.listPendingPetSessionIds === 'function') {
         try {
-          const rawPetIds: unknown = Reflect.apply(memoryConsolidate['listPendingPetSessionIds'], memoryConsolidate, [])
+          const rawPetIds: unknown = memoryConsolidate.listPendingPetSessionIds()
           if (Array.isArray(rawPetIds)) {
             for (const petSid of rawPetIds) {
               if (typeof petSid === 'string') addCandidate(petSid)
             }
           }
         } catch (error) {
-          // 忽略可选桌宠队列枚举异常，不阻断主会话睡前巩固。
           this.ctx.logger.debug('companion: listPendingPetSessionIds in check skipped: %s', error)
         }
       }
@@ -1017,11 +1127,12 @@ export class CompanionLifeScheduler {
     this.disposed = true
     this.disposeController.abort(new Error('companion: life scheduler disposed'))
     this.suppressedConfigError = undefined
+    this.checkCooldownUntil = 0
     this.warnedConfigSignatures.clear()
     this.slotFailureCooldowns.clear()
-    if (this.silentTimer !== undefined) {
-      clearInterval(this.silentTimer)
-      this.silentTimer = undefined
+    if (this.unregisterWakeup !== undefined) {
+      this.unregisterWakeup()
+      this.unregisterWakeup = undefined
     }
     for (const timer of this.dreamTimers.values()) {
       clearTimeout(timer)
@@ -1044,30 +1155,6 @@ export class CompanionLifeScheduler {
         this.inFlightCheck = false
         this.inFlightCheckPromise = undefined
       }
-      const subfiber = this.injectedSubfiber
-      this.injectedSubfiber = undefined
-      if (subfiber !== undefined) {
-        try {
-          await subfiber.dispose()
-        } catch (error) {
-          // Ignore subfiber disposal errors during teardown.
-          this.ctx.logger.debug('companion: schedule subfiber dispose failed: %s', error)
-        }
-      }
-      await this.serialize(async () => {
-        const schedule = resolveScheduleService(this.ctx)
-        if (schedule === undefined) {
-          this.tracked.clear()
-          return
-        }
-        const sessionId = normalizeAutoScheduleSettings(this.store.lifeSettings()).autoScheduleSessionId
-        try {
-          await this.removeAllManaged(schedule, sessionId)
-        } catch (error) {
-          this.ctx.logger.debug('companion: managed schedule cleanup failed on dispose: %s', error)
-          this.tracked.clear()
-        }
-      })
     })()
     return this.disposeTask
   }

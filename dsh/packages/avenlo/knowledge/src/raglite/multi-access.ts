@@ -11,6 +11,7 @@ import type {
 } from '../access.ts'
 import { disposeKnowledgeWorker } from '../shared/sqlite-worker.ts'
 import { debugKnowledgeOptionalError, reportKnowledgeUnexpectedFallback } from '../events.ts'
+import { EMPTY_ISOLATED_KNOWLEDGE_STORE, type SessionMemoryLens } from '../memory-lens.ts'
 import type { DocumentSliceRequest } from '../parsers.ts'
 import type { BoundedWorkspaceStores } from '../store-lru.ts'
 import type {
@@ -72,6 +73,7 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
     private readonly subscribeStoreChanges?: (listener: () => void) => () => void,
     private readonly knownTitles?: () => ReadonlyMap<string, string> | undefined,
     private readonly syncLinkedFolders?: (libraryId: string, signal?: AbortSignal) => Promise<void>,
+    private readonly allowGlobalAutoAttach = true,
   ) {}
 
   private runWithConsent<T>(fn: () => Promise<T>): Promise<T> {
@@ -84,6 +86,17 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
   private async resolveAttached(signal?: AbortSignal) {
     const titles = this.knownTitles?.()
     if (this.workspaceId === undefined) {
+      if (!this.allowGlobalAutoAttach) {
+        return {
+          attached: [],
+          defaultLibrary: null,
+          binding: {
+            mode: 'custom' as const,
+            attachedLibraryIds: [],
+            defaultLibraryId: null,
+          },
+        }
+      }
       const attached = await this.registry.listGlobalRecords(signal, titles)
       return {
         attached,
@@ -95,7 +108,14 @@ class RagliteWorkspaceCompositeAccess implements WorkspaceKnowledgeAccess {
         },
       }
     }
-    return this.registry.ensureWorkspaceBinding(this.workspaceId, this.workspaceRoot, this.workspaceTitle, signal, titles)
+    return this.registry.ensureWorkspaceBinding(
+      this.workspaceId,
+      this.workspaceRoot,
+      this.workspaceTitle,
+      signal,
+      titles,
+      { allowGlobalAutoAttach: this.allowGlobalAutoAttach },
+    )
   }
 
   private assertAttached(attached: readonly RagliteLibraryRecord[], libraryId: string): RagliteLibraryRecord {
@@ -621,7 +641,13 @@ export function createRagliteLibraryManager(
 ): {
   readonly registry: RagliteLibraryRegistry
   readonly libraries: KnowledgeLibraryAccessManager
-  readonly forWorkspace: (root: string, hash: string, workspaceId?: string, workspaceTitle?: string) => WorkspaceKnowledgeAccess
+  readonly forWorkspace: (
+    root: string,
+    hash: string,
+    workspaceId?: string,
+    workspaceTitle?: string,
+    options?: { readonly lens?: SessionMemoryLens },
+  ) => WorkspaceKnowledgeAccess
   readonly forGlobal: () => WorkspaceKnowledgeAccess
   readonly evictWorkspaceView: (workspaceId: string) => void
   readonly clearWorkspaceViews: () => void
@@ -750,11 +776,16 @@ export function createRagliteLibraryManager(
         name: record.name,
       }
     },
-    async isLibraryAttached(workspaceId, workspaceRoot, workspaceTitle, libraryId, signal) {
-      if (!KNOWLEDGE_LIBRARY_ID.test(libraryId)) return false
+    async isLibraryAttached(workspaceId, workspaceRoot, workspaceTitle, libraryId, signal, options) {
+      if (options?.lens === 'incognito' || !KNOWLEDGE_LIBRARY_ID.test(libraryId)) return false
+      const allowGlobalAutoAttach = options?.lens === 'workspace'
+        ? false
+        : (options?.allowGlobalAutoAttach !== false)
       const titles = knownTitles()
       const resolvedTitle = workspaceTitle ?? titles?.get(workspaceId)
-      const { attached } = await registry.ensureWorkspaceBinding(workspaceId, workspaceRoot, resolvedTitle, signal, titles)
+      const { attached } = await registry.ensureWorkspaceBinding(
+        workspaceId, workspaceRoot, resolvedTitle, signal, titles, { allowGlobalAutoAttach },
+      )
       return attached.some(item => item.id === libraryId)
     },
     listLinkedFolders: folderHandlers.listLinkedFolders,
@@ -769,15 +800,23 @@ export function createRagliteLibraryManager(
   return {
     registry,
     libraries,
-    forWorkspace(root: string, hash: string, workspaceId?: string, workspaceTitle?: string): WorkspaceKnowledgeAccess {
+    forWorkspace(
+      root: string,
+      hash: string,
+      workspaceId?: string,
+      workspaceTitle?: string,
+      options?: { readonly lens?: SessionMemoryLens },
+    ): WorkspaceKnowledgeAccess {
+      if (options?.lens === 'incognito') return EMPTY_ISOLATED_KNOWLEDGE_STORE
       if (!workspaceId) throw new Error('knowledge: 请先将会话加入已登记的工作区。')
-      const key = `${workspaceId}\0${root}`
+      const allowGlobalAutoAttach = options?.lens === undefined || options.lens === 'full'
+      const key = `${workspaceId}\0${root}\0${allowGlobalAutoAttach ? 'full' : 'isolated'}`
       const cached = workspaceViews.get(key)
       if (cached !== undefined) return cached
       const resolvedTitle = workspaceTitle ?? ctx.get('workspaceRegistry')?.get(WorkspaceId(workspaceId))?.title
       const created = new RagliteWorkspaceCompositeAccess(
         root, hash, workspaceId, resolvedTitle, registry, resolveLibraryStore, subscribeStoreChanges, knownTitles,
-        folderHandlers.syncLibraryFolders,
+        folderHandlers.syncLibraryFolders, allowGlobalAutoAttach,
       )
       workspaceViews.set(key, created)
       return created

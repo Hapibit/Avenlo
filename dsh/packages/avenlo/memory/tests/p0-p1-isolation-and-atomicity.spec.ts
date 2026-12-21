@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -13,7 +13,10 @@ import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import * as memoryPlugin from '../src/index.ts'
 import { closeEpisodicTimelineDb, closeRuntimeDb } from '../src/index.ts'
 import { closeStoreBudgetLedger } from '../src/budget-ledger.ts'
+import { openCoreDb } from '../src/core-db.ts'
+import { bumpMemoryDocRevInTx, upsertMemoryRecordInTx } from '../src/core-memory-dao.ts'
 import { MemoryStore } from '../src/store.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import { renderStableWithFrozenCoreText } from '../src/store-context.ts'
 import { detectScopedHitContradictions } from '../src/store-health.ts'
 import type { MemoryView } from '../src/types.ts'
@@ -63,11 +66,11 @@ async function makeTempDir(prefix = 'avenlo-p0p1-'): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   cleanups.push(async () => {
     closeStoreBudgetLedger(dir)
-    closeStoreBudgetLedger(join(dir, 'avenlo', 'memory'))
+    closeStoreBudgetLedger(join(dir, 'avenlo'))
     closeRuntimeDb(dir)
-    closeRuntimeDb(join(dir, 'avenlo', 'memory'))
+    closeRuntimeDb(join(dir, 'avenlo'))
     closeEpisodicTimelineDb(dir)
-    closeEpisodicTimelineDb(join(dir, 'avenlo', 'memory'))
+    closeEpisodicTimelineDb(join(dir, 'avenlo'))
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + prefix)) throw new Error('unexpected cleanup path')
     await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
   })
@@ -115,7 +118,7 @@ describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradi
     expect(frozenCore).toContain('双空格缩进')
 
     // Direct store-level and pure-helper frozen-core renderers MUST also refuse incognito
-    const directStore = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const directStore = await MemoryStore.open(join(home, 'avenlo'))
     cleanups.push(() => { directStore.close() })
     const incognitoDirect = directStore.renderStableWithFrozenCore(
       rootSessionId,
@@ -331,15 +334,15 @@ describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradi
     expect(store1.isTombstonedText(crashVictimRec.text, crashVictimRec.scope)).toBe(false)
     store1.close()
 
-    // Simulate crash right after memories.json committed status='deleted' BEFORE episodic purge or tombstone write
-    const memoriesPath = join(dir, 'memories.json')
-    const rawDoc = JSON.parse(readFileSync(memoriesPath, 'utf8')) as {
-      records: Array<{ id: string; status: string }>
-    }
-    const targetRow = rawDoc.records.find(r => r.id === crashVictimRec.id)
-    expect(targetRow).toBeDefined()
-    targetRow!.status = 'deleted'
-    writeFileSync(memoriesPath, `${JSON.stringify(rawDoc, null, 2)}\n`, 'utf8')
+    // Simulate crash right after memories table committed status='deleted' BEFORE episodic purge or tombstone write
+    const existingVictim = readCoreMemoryDoc(dir).memories.records.find(r => r.id === crashVictimRec.id)
+    expect(existingVictim).toBeDefined()
+    const crashDb = openCoreDb(dir)
+    crashDb.withImmediateTx((_db, prepare) => {
+      upsertMemoryRecordInTx(prepare, { ...existingVictim!, status: 'deleted' })
+      bumpMemoryDocRevInTx(prepare)
+    })
+    crashDb.close()
 
     // Reopen -> startup reconciliation must purge the orphaned episodic event AND record the missing tombstone
     const store2 = await MemoryStore.open(dir)
@@ -355,19 +358,21 @@ describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradi
     expect(store2.v3.episodic.queryEpisodes({ query: '编译器后端' })).toHaveLength(1)
     expect(store2.get(survivorRec.id, view)?.id).toBe(survivorRec.id)
 
-    // Idempotent second reload must NOT rewrite tombstones.json when already reconciled
-    const tombstonesPath = join(dir, 'tombstones.json')
-    expect(existsSync(tombstonesPath)).toBe(true)
-    const beforeStat = statSync(tombstonesPath)
+    // Idempotent second reload must NOT bump tombstones_rev when already reconciled
+    expect(existsSync(join(dir, 'tombstones.json'))).toBe(false)
     const beforeTombCount = store2.v3.tombstones.list().length
+    const revBefore = openCoreDb(dir).withRead((_db, prepare) => (
+      prepare("SELECT value FROM memory_meta WHERE key = 'tombstones_rev'").get() as { value?: string } | undefined
+    )?.value, '')
     store2.close()
 
     const store3 = await MemoryStore.open(dir)
     cleanups.push(() => { store3.close() })
-    const afterStat = statSync(tombstonesPath)
+    const revAfter = openCoreDb(dir).withRead((_db, prepare) => (
+      prepare("SELECT value FROM memory_meta WHERE key = 'tombstones_rev'").get() as { value?: string } | undefined
+    )?.value, '')
     expect(store3.v3.tombstones.list()).toHaveLength(beforeTombCount)
-    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs)
-    expect(afterStat.size).toBe(beforeStat.size)
+    expect(revAfter).toBe(revBefore)
   })
 
   it('[P1-5] checks contradictions over only gateHits without running full-store inspectHealth(view) on pre-step', async () => {
@@ -385,7 +390,7 @@ describe('memory P0/P1 isolation, forget atomicity, and scoped pre-step contradi
     const agent = await loop.create(rootSessionId, { provider: 'mock', model: 'mock' })
 
     // Seed two conflicting active memories directly into the store (coexisting polarity conflict) plus unrelated noise
-    const memDir = join(home, 'avenlo', 'memory')
+    const memDir = join(home, 'avenlo')
     const seedStore = await MemoryStore.open(memDir)
     cleanups.push(() => { seedStore.close() })
     const view: MemoryView = { sessionId: rootSessionId }

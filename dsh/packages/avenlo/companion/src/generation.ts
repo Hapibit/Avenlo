@@ -20,6 +20,11 @@ import {
 } from './generation-silent-helpers.ts'
 import { forecastDaySchedule, type Day8ScheduleForecast, type UserRhythm7dSummary } from './schedule-forecast.ts'
 import { evaluateDayPlanQuality, formatForecastPromptBlock } from './schedule-quality.ts'
+import {
+  extractReasoningModelCapabilities,
+  readDefaultModelSelectionService,
+  readLlmService,
+} from './service-contracts.ts'
 import type { CompanionStore } from './store.ts'
 import type { CompanionGenerationKind, GrowthEvolutionReceipt, GrowthEvolutionResult, GrowthEvolutionScope, GrowthId, GrowthRootOutcome } from './types.ts'
 import {
@@ -32,6 +37,7 @@ import {
   localDay,
   pickDefined,
   raceAbortSignal,
+  readMemorySessionLens,
   resolvePositiveTimeoutMs,
 } from './shared.ts'
 
@@ -583,6 +589,66 @@ export class CompanionGenerationBridge {
     })
   }
 
+  private async acquireScheduledBackgroundPermit(
+    kind: CompanionGenerationKind,
+    agent: Agent | undefined,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const arbiter = this.ctx.get('avenloAttentionArbiter')
+    if (arbiter === undefined) {
+      const budgetDay = localDay(Date.now())
+      if (this.dailySilentCalls.day !== budgetDay) this.dailySilentCalls = { day: budgetDay, count: 0 }
+      if (this.dailySilentCalls.count >= MAX_DAILY_SCHEDULED_SILENT_CALLS) {
+        throw new CompanionGenerationFailure('companion: 今日定时后台静默生成次数已达安全上限。', 'DAILY_BUDGET_EXCEEDED')
+      }
+      this.dailySilentCalls.count += 1
+      return 0
+    }
+    const defaultModel = readDefaultModelSelectionService(agent?.ctx) ?? readDefaultModelSelectionService(this.ctx)
+    const selection = defaultModel?.currentSelection()
+    const provider = agent?.options.provider?.trim() || selection?.provider?.trim() || ''
+    const modelId = agent?.options.model?.trim() || selection?.model?.trim() || ''
+    const llmSvc = readLlmService(agent?.ctx) ?? readLlmService(this.ctx)
+    if (!provider || !modelId || llmSvc === undefined || typeof llmSvc.resolveModelInfo !== 'function') {
+      throw new CompanionGenerationFailure('companion: 无法校验后台静默模型推理能力，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+    }
+    let hasReasoningCapability = false
+    let reasoningEfforts: readonly string[] = []
+    try {
+      const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, signal))
+      if (typeof info !== 'object' || info === null) {
+        throw new CompanionGenerationFailure('companion: 后台静默模型元数据缺失，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+      }
+      const caps = extractReasoningModelCapabilities(info)
+      hasReasoningCapability = caps.hasReasoningCapability
+      reasoningEfforts = caps.reasoningEfforts
+    } catch (infoError: unknown) {
+      if (signal.aborted || infoError instanceof CompanionGenerationFailure) throw infoError
+      throw new CompanionGenerationFailure('companion: 后台静默模型元数据解析失败，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+    }
+    const estimatedTokens = EPHEMERAL_MAX_TOKENS_BY_KIND[kind]
+    const lens = agent !== undefined ? readMemorySessionLens(this.ctx, agent.session.id) : 'full'
+    const permit = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      allowReasoningModels: false,
+      modelId,
+      hasReasoningCapability,
+      reasoningEfforts,
+      lens,
+      estimatedTokens,
+    })
+    if (!permit.allowed) {
+      const code = permit.reason === 'daily_call_budget_exceeded' || permit.reason === 'daily_token_budget_exceeded'
+        ? 'DAILY_BUDGET_EXCEEDED'
+        : 'BACKGROUND_PERMIT_DENIED'
+      throw new CompanionGenerationFailure(
+        `companion: 后台静默生成未获 AttentionArbiter 许可（${permit.reason ?? 'denied'}）。`,
+        code,
+      )
+    }
+    return estimatedTokens
+  }
+
   /**
    * 后台静默生成角色日常安排、日记、复盘或作息并直接原子落盘：
    * 绝不创建新会话，绝不向任何聊天窗口投递指令消息。
@@ -606,14 +672,9 @@ export class CompanionGenerationBridge {
     const startedIdle = agent !== undefined
       ? (this.isLiveRoot(agent) && agent.status === 'idle')
       : (this.ctx.get('agents')?.roots().every(root => root.status === 'idle') ?? true)
-    if (options.scheduled === true) {
-      const budgetDay = localDay(Date.now())
-      if (this.dailySilentCalls.day !== budgetDay) this.dailySilentCalls = { day: budgetDay, count: 0 }
-      if (this.dailySilentCalls.count >= MAX_DAILY_SCHEDULED_SILENT_CALLS) {
-        throw new CompanionGenerationFailure('companion: 今日定时后台静默生成次数已达安全上限。', 'DAILY_BUDGET_EXCEEDED')
-      }
-      this.dailySilentCalls.count += 1
-    }
+    let scheduledArbiterTokens = options.scheduled === true
+      ? await this.acquireScheduledBackgroundPermit(kind, agent, signal)
+      : 0
     const timeoutMs = resolvePositiveTimeoutMs(options.timeoutMs, this.silentTimeoutMs)
     const startedAt = Date.now()
     const timeoutSignal = AbortSignal.timeout(timeoutMs)
@@ -766,6 +827,13 @@ export class CompanionGenerationBridge {
           const retryHardSignal = AbortSignal.any([this.lifetime, silentCtrl.signal, AbortSignal.timeout(retryTimeoutMs)])
           const retryCombined = AbortSignal.any([signal, retryHardSignal])
           try {
+            if (options.scheduled === true) {
+              if (scheduledArbiterTokens > 0) {
+                this.ctx.get('avenloAttentionArbiter')?.recordBackgroundLlmUsage(scheduledArbiterTokens)
+                scheduledArbiterTokens = 0
+              }
+              scheduledArbiterTokens = await this.acquireScheduledBackgroundPermit(kind, agent, retryCombined)
+            }
             const retryPrompt = `${prompt}\n\n${firstAssessment.retryFeedback}`
             const retryParsed = await this.requestStructuredJson(kind, retryPrompt, agent, retryHardSignal, retryCombined)
             const retryCommand = buildSilentLifeCommand(kind, date, retryParsed, expected, {
@@ -789,6 +857,9 @@ export class CompanionGenerationBridge {
         { human: false, autonomous: true, approvedOverwrite: true, expected },
         userCancelSignal,
       )
+      if (options.scheduled === true && scheduledArbiterTokens > 0) {
+        this.ctx.get('avenloAttentionArbiter')?.recordBackgroundLlmUsage(scheduledArbiterTokens)
+      }
       if (options.scheduled === true && (kind === 'diary' || kind === 'dayplan' || kind === 'tomorrow')) {
         const broadcastKind: 'diary' | 'dayplan' = kind === 'diary' ? 'diary' : 'dayplan'
         for (const listener of [...this.scheduledCommitListeners]) {
@@ -844,8 +915,8 @@ export class CompanionGenerationBridge {
     agent: Agent | undefined,
     combined: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    const llm = getOptionalService(this.ctx, 'llm')
-    const defaultModel = getOptionalService(this.ctx, 'agentDefaultModel') as DefaultModelSelectionLike | undefined
+    const llm = agent?.ctx.get('llm') ?? getOptionalService(this.ctx, 'llm')
+    const defaultModel = (agent?.ctx.get('agentDefaultModel') ?? getOptionalService(this.ctx, 'agentDefaultModel')) as DefaultModelSelectionLike | undefined
     const selection = typeof defaultModel?.currentSelection === 'function' ? defaultModel.currentSelection() : undefined
     const provider = agent?.options.provider?.trim() || selection?.provider?.trim() || ''
     const model = agent?.options.model?.trim() || selection?.model?.trim() || ''
@@ -903,7 +974,8 @@ export class CompanionGenerationBridge {
     this.trials.set(agent, request)
     try {
       const { persona, growth } = this.store.snapshot(agent.session.id)
-      const preview = { ...persona, growth: growth.map(entry => entry.text) }
+      const isIncognito = readMemorySessionLens(this.ctx, agent.session.id) === 'incognito'
+      const preview = { ...persona, growth: isIncognito ? [] : growth.map(entry => entry.text) }
       const result = await agent.tryGenerateEphemeral({
         prompt: `请根据以下已保存的人设和口吻试说一句，只输出给用户看的试说正文。\n\n${JSON.stringify(preview)}`,
         preferLowReasoning: true,
@@ -933,6 +1005,9 @@ export class CompanionGenerationBridge {
 
   private submitGrowth(agent: Agent, scope: GrowthEvolutionScope, budget: PendingGrowth['budget'], signal: AbortSignal, completion?: PromiseWithResolvers<GrowthTurnResult>): string {
     this.checkLive(agent, signal)
+    if (readMemorySessionLens(this.ctx, agent.session.id) === 'incognito') {
+      throw new Error('companion: 当前会话处于无痕模式，暂停跨会话成长演化。')
+    }
     const plan: unknown = resolvePlanModeForAgent(this.ctx, agent)
     if (hasPlanRestriction(plan) && plan.isRestricted(agent) === true) throw new Error('companion: 当前会话处于计划模式，请退出后再发起成长。')
     if (!this.store.persona().growthEnabled) throw new Error('companion: growth is disabled by the user')
@@ -974,7 +1049,9 @@ export class CompanionGenerationBridge {
     const budget = { remaining: 3 }
     if (scope === 'current') return this.waitForGrowth(agent, scope, budget, waitSignal)
 
-    const peers = (this.ctx.get('agents')?.roots() ?? []).filter(root => root !== agent && this.isLiveRoot(root))
+    const peers = (this.ctx.get('agents')?.roots() ?? []).filter(
+      root => root !== agent && this.isLiveRoot(root) && readMemorySessionLens(this.ctx, root.session.id) !== 'incognito',
+    )
     const candidates = [agent, ...peers.slice(0, PENDING_LIMIT - 1)]
     const skippedRoots = peers.length - (candidates.length - 1)
     const roots: GrowthRootOutcome[] = []
@@ -1030,7 +1107,13 @@ export class CompanionGenerationBridge {
    * @returns 有界的任务资料；没有当前任务或已取消时返回空字符串。
    */
   renderContext(agent: Agent, signal: AbortSignal): string {
-    if (this.disposed || this.lifetime.aborted || signal.aborted || !this.isLiveRoot(agent)) return ''
+    if (
+      this.disposed
+      || this.lifetime.aborted
+      || signal.aborted
+      || !this.isLiveRoot(agent)
+      || readMemorySessionLens(this.ctx, agent.session.id) === 'incognito'
+    ) return ''
     const now = Date.now()
     this.prune(now)
     const active: [string, PendingGeneration][] = []

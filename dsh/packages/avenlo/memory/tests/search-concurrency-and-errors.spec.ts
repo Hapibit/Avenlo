@@ -63,7 +63,7 @@ async function createFixture() {
     agent,
     signal: new AbortController().signal,
   })
-  const reopen = () => MemoryStore.open(join(root, 'avenlo', 'memory'))
+  const reopen = () => MemoryStore.open(join(root, 'avenlo'))
   return { ctx, agent, sendUser, callTool, reopen }
 }
 

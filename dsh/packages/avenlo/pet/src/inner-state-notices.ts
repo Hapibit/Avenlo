@@ -21,6 +21,7 @@ import {
 } from './ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from './desktop.ts'
 import type { CompanionVoiceTier } from './proactive-prompts.ts'
+import { EventDrivenWakeupController } from './proactive-replan-bridge.ts'
 import { buildQuickChatBubbleActions, localDayKey, lruSet, pickDefined } from './shared.ts'
 
 const DEFAULT_GLOBAL_MIN_GAP_MS = 20 * 60_000
@@ -307,7 +308,7 @@ export class InnerStateNoticeScheduler {
   private lastSleepinessAt = Number.NEGATIVE_INFINITY
   private pendingDiary: { sessionId: SessionId; createdAt: number } | undefined
   private readonly recentlyReplannedKeys = new Map<string, number>()
-  private pollTimer: ReturnType<typeof setInterval> | undefined
+  private readonly wakeup: EventDrivenWakeupController
   private settleTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(options: InnerStateNoticeSchedulerOptions) {
@@ -329,13 +330,35 @@ export class InnerStateNoticeScheduler {
     this.pushNotice = options.pushNotice
     this.clearNotices = options.clearNotices
 
-    const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
-    if (pollIntervalMs > 0) {
-      this.pollTimer = setInterval(() => {
-        this.evaluateNow()
-      }, pollIntervalMs)
-      this.pollTimer.unref()
+    const wakeupIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+    this.wakeup = new EventDrivenWakeupController(
+      `pet-inner-state-${randomUUID().slice(0, 8)}`,
+      wakeupIntervalMs,
+      this.now,
+      () => this.resolveAttentionGate(),
+      nowMs => this.computeNextWakeupAt(nowMs, wakeupIntervalMs),
+      () => { this.evaluateNow() },
+    )
+    this.wakeup.sync()
+  }
+
+  private computeNextWakeupAt(nowMs: number, intervalMs: number): number | null {
+    if (this.disposed || intervalMs <= 0 || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) {
+      return null
     }
+    const level = this.proactivity()
+    if (level !== undefined && level < DEFAULT_MIN_PROACTIVITY) return null
+    return nowMs + intervalMs
+  }
+
+  /** 注册或刷新事件驱动合并唤醒任务（优先托管给 `AttentionArbiter`）。 */
+  attachWakeupSchedule(): void {
+    this.wakeup.sync()
+  }
+
+  private isFocusBlocked(gate: AmbientAttentionGate | undefined, nowMs: number): boolean {
+    const level = gate?.getFocusLevel?.(nowMs)
+    return level === 'L0_CODING_FLOW' || level === 'DND_OR_CALL'
   }
 
   private cancelSettleTimer(): void {
@@ -407,6 +430,7 @@ export class InnerStateNoticeScheduler {
       if (level !== undefined && level >= DEFAULT_MIN_PROACTIVITY && !this.hasActiveCall()) {
         this.enqueueDeferredCategory('diary', sessionId, INNER_STATE_NOTICE_LINES.diary[this.voiceTier()],
           this.diaryActions(sessionId), 'celebrate', DIARY_QUEUE_TTL_MS, nowMs)
+        this.wakeup.requestEarlier(nowMs + this.settleDelayMs)
       }
     }
     return emitted
@@ -431,6 +455,7 @@ export class InnerStateNoticeScheduler {
     this.recentlyReplannedKeys.clear()
     drainOwnedAmbientCandidates(this.resolveAttentionGate(), 'inner-state', this.now())
     this.cancelSettleTimer()
+    this.wakeup.clearStandalone()
     this.clearNotices()
   }
 
@@ -441,6 +466,7 @@ export class InnerStateNoticeScheduler {
   onPanicSilent(silent: boolean): void {
     this.panicSilent = silent
     if (silent) this.resetOnSilence()
+    else this.wakeup.sync()
   }
 
   /**
@@ -450,6 +476,7 @@ export class InnerStateNoticeScheduler {
   onSilentChanged(silent: boolean): void {
     if (!silent) {
       this.panicSilent = false
+      this.wakeup.sync()
       return
     }
     this.resetOnSilence()
@@ -494,7 +521,7 @@ export class InnerStateNoticeScheduler {
     const level = this.proactivity()
     if (level === undefined || level < DEFAULT_MIN_PROACTIVITY || !this.allRootsIdle()) return false
     const gate = this.resolveAttentionGate()
-    if (gate?.replanAmbient === undefined) return false
+    if (gate?.replanAmbient === undefined || this.isFocusBlocked(gate, nowMs)) return false
     const pulse = this.readDesktopPulse()
     const outcome = dispatchReplannedAmbientQueue({
       gate,
@@ -570,6 +597,7 @@ export class InnerStateNoticeScheduler {
       this.pendingDiary = undefined
     }
     if (this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) return false
+    if (this.isFocusBlocked(this.resolveAttentionGate(), nowMs)) return false
     const level = this.proactivity()
     if (level === undefined || level < DEFAULT_MIN_PROACTIVITY) return false
     const tier = this.voiceTier()
@@ -626,15 +654,12 @@ export class InnerStateNoticeScheduler {
     return false
   }
 
-  /** Stop periodic timers and discard queued notices cleanly on shutdown. */
+  /** Stop scheduled wakeup tasks and discard queued notices cleanly on shutdown. */
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
     this.pendingDiary = undefined
     this.cancelSettleTimer()
-    if (this.pollTimer !== undefined) {
-      clearInterval(this.pollTimer)
-      this.pollTimer = undefined
-    }
+    this.wakeup.dispose()
   }
 }

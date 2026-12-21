@@ -72,8 +72,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   notifyHolder.fn = libraryBackend.notifyStoreChanges
 
   const manager: WorkspaceKnowledgeAccessManager = {
-    forCanonicalWorkspace(root, hash, workspaceId, workspaceTitle) {
-      return libraryBackend.forWorkspace(root, hash, workspaceId, workspaceTitle)
+    forCanonicalWorkspace(root, hash, workspaceId, workspaceTitle, options) {
+      return libraryBackend.forWorkspace(root, hash, workspaceId, workspaceTitle, options)
     },
     forGlobal() {
       return libraryBackend.forGlobal()

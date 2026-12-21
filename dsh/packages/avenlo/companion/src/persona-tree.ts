@@ -492,29 +492,36 @@ export function reconcileGrowthWithMemoryChange(
     }
     if (newlyInvalidated.length === 0) continue
 
-    const mergedInvalidated = [...new Set([...(item.invalidatedEvidenceIds ?? []), ...newlyInvalidated])]
+    const prevInvalidatedSet = new Set(item.invalidatedEvidenceIds ?? [])
+    const hasNewInvalidation = newlyInvalidated.some(refId => !prevInvalidatedSet.has(refId))
+    const mergedInvalidated = [...new Set([...prevInvalidatedSet, ...newlyInvalidated])]
     const invalidatedSet = new Set(mergedInvalidated)
     const survivingCount = refs.filter(refId => !invalidatedSet.has(refId)).length
-    item.invalidatedEvidenceIds = mergedInvalidated
 
     if (isRevocation && survivingCount === 0 && !item.pinned) {
-      item.evidenceStatus = 'demoted'
-      item.weight = Math.min(item.weight, 0.5)
-      item.updatedAt = now
-      demotedIds.add(item.id)
-      changedIds.add(item.id)
-    } else {
-      if (item.evidenceStatus !== 'demoted') {
-        item.evidenceStatus = 'needs_review'
+      const nextWeight = Math.min(item.weight, 0.5)
+      if (hasNewInvalidation || item.evidenceStatus !== 'demoted' || item.weight !== nextWeight) {
+        item.invalidatedEvidenceIds = mergedInvalidated
+        item.evidenceStatus = 'demoted'
+        item.weight = nextWeight
+        item.updatedAt = now
+        demotedIds.add(item.id)
+        changedIds.add(item.id)
       }
-      const factor = isRevocation ? 0.7 : 0.8
-      // Preserve visibility floor (>= 1) for non-demoted needs_review nodes so partial revocations
-      // and corrections lower ranking without silently hiding default-weight (1) items.
-      const minWeight = item.evidenceStatus === 'demoted' ? 0 : (item.weight >= 1 ? 1 : 0)
-      item.weight = Math.max(minWeight, Math.round(item.weight * factor * 100) / 100)
-      item.updatedAt = now
-      flaggedIds.add(item.id)
-      changedIds.add(item.id)
+    } else {
+      const nextStatus = item.evidenceStatus === 'demoted' ? 'demoted' : 'needs_review'
+      if (hasNewInvalidation || item.evidenceStatus !== nextStatus) {
+        item.invalidatedEvidenceIds = mergedInvalidated
+        item.evidenceStatus = nextStatus
+        const factor = isRevocation ? 0.7 : 0.8
+        // Preserve visibility floor (>= 1) for non-demoted needs_review nodes so partial revocations
+        // and corrections lower ranking without silently hiding default-weight (1) items.
+        const minWeight = item.evidenceStatus === 'demoted' ? 0 : (item.weight >= 1 ? 1 : 0)
+        item.weight = Math.max(minWeight, Math.round(item.weight * factor * 100) / 100)
+        item.updatedAt = now
+        flaggedIds.add(item.id)
+        changedIds.add(item.id)
+      }
     }
     if (item.parentId !== undefined) {
       propagateParents.push(item.parentId)

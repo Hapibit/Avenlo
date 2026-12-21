@@ -1,14 +1,17 @@
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { HomeBodyStore } from '../src/body-store.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const directories: string[] = []
 afterEach(async () => {
   vi.restoreAllMocks()
+  closeAllCompanionCoreDbs()
   for (const directory of directories.splice(0)) {
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-life-controls-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
@@ -16,8 +19,8 @@ afterEach(async () => {
 })
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-life-controls-')); directories.push(directory)
-  const path = join(directory, 'persona.json')
-  return Object.assign(await CompanionStore.open(path), { directory })
+  const dbPath = join(directory, 'avenlo-core.sqlite')
+  return Object.assign(await CompanionStore.open(dbPath), { directory, dbPath })
 }
 
 it('rechecks the diary switch when a queued model write actually executes', async () => {
@@ -139,12 +142,12 @@ it('couples actBody to physiology.json without extra persisted keys, guards inti
   const calm2 = await store.actBody('calm', day, signal, session)
   expect(calm2.moodLabelAfter).toBe('平静')
 
-  // 6. Verify physiology.json & body.json have no extra anti-spam fields
-  const physiologyRaw = JSON.parse(await readFile(join(store.directory, 'physiology.json'), 'utf8')) as Record<string, unknown>
+  // 6. Verify physiology & body kv have no extra anti-spam fields
+  const physiologyRaw = JSON.parse(readKvSnapshot(store.dbPath, ['physiology'])[0]!) as Record<string, unknown>
   expect(Object.keys(physiologyRaw)).not.toContain('streak')
   expect(Object.keys(physiologyRaw)).not.toContain('lastBodyAction')
   expect(Object.keys(physiologyRaw)).not.toContain('fatigue')
-  const reopened = await CompanionStore.open(join(store.directory, 'persona.json'))
+  const reopened = await CompanionStore.open(store.dbPath)
   expect(reopened.bodyOverview(month, day, now).config.sootheCount).toBe(3)
 })
 
@@ -169,7 +172,7 @@ it('rejects new owner credentials at the same Store boundary while keeping role 
   expect(store.lifeOverview('2026-11-13').diary[0]!.text).toBe('我今天生病了')
 })
 
-it('pre-validates mood preconditions before writing physiology.json and rolls back body state when mood commit fails', async () => {
+it('pre-validates mood preconditions before writing physiology kv and rolls back body state when mood commit fails', async () => {
   const now = new Date(2026, 10, 13, 10).getTime()
   vi.spyOn(Date, 'now').mockReturnValue(now)
   const store = await fixture(), signal = new AbortController().signal
@@ -177,31 +180,27 @@ it('pre-validates mood preconditions before writing physiology.json and rolls ba
   const session = SessionId('rollback-root')
   await store.attachSession(session)
 
-  const physiologyPath = join(store.directory, 'physiology.json')
-  const moodPath = join(store.directory, 'mood.json')
-  const savedMoodRaw = await readFile(moodPath, 'utf8')
+  const [savedMoodRaw, initialBodyRaw] = readKvSnapshot(store.dbPath, ['mood', 'body'])
 
-  // 1. Missing mood.json fails pre-validation before physiology.json or body.json is created/modified
-  const initialBodyRaw = await readFile(join(store.directory, 'body.json'), 'utf8')
-  await unlink(moodPath)
-  await expect(store.actBody('annoy', day, signal, session)).rejects.toThrow(/mood file disappeared/u)
-  await expect(readFile(physiologyPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
-  expect(await readFile(join(store.directory, 'body.json'), 'utf8')).toBe(initialBodyRaw)
+  // 1. Missing mood kv fails pre-validation before physiology or body kv is created/modified
+  store.coreDb().withImmediateTx((_db, prepare) => {
+    prepare("DELETE FROM companion_kv WHERE key = 'mood'").run()
+  })
+  await expect(store.actBody('annoy', day, signal, session)).rejects.toThrow(/mood record disappeared/u)
+  expect(readKvSnapshot(store.dbPath, ['physiology', 'body'])).toEqual([undefined, initialBodyRaw])
 
-  // 2. Restore mood.json, perform one valid action, then fail commitMood via read-only/corrupt mood on write: body rolls back cleanly
-  await writeFile(moodPath, savedMoodRaw, 'utf8')
+  // 2. Restore mood kv, perform one valid action, then disable mood: body remains untouched
+  writeRawKv(store.dbPath, 'mood', savedMoodRaw!)
   await store.actBody('annoy', day, signal, session)
   const beforeRollbackAnger = store.currentAnger(now)
   const beforeRollbackIntimacy = store.bodyOverview(month, day, now).config.intimacy
-  const beforePhysiologyRaw = await readFile(physiologyPath, 'utf8')
-  const beforeBodyRaw = await readFile(join(store.directory, 'body.json'), 'utf8')
+  const [beforePhysiologyRaw, beforeBodyRaw] = readKvSnapshot(store.dbPath, ['physiology', 'body'])
 
   await store.applyLife({ kind: 'settings', settings: { moodEnabled: false } }, { human: true }, signal)
   await expect(store.actBody('comfort', day, signal, session)).rejects.toThrow(/disabled/u)
   expect(store.currentAnger(now)).toBeCloseTo(beforeRollbackAnger, 6)
   expect(store.bodyOverview(month, day, now).config.intimacy).toBe(beforeRollbackIntimacy)
-  expect(await readFile(physiologyPath, 'utf8')).toBe(beforePhysiologyRaw)
-  expect(await readFile(join(store.directory, 'body.json'), 'utf8')).toBe(beforeBodyRaw)
+  expect(readKvSnapshot(store.dbPath, ['physiology', 'body'])).toEqual([beforePhysiologyRaw, beforeBodyRaw])
 })
 
 it('transitions lingering negative mood labels out on comfort/calm when anger is decayed and resyncs disk state on rollback failure', async () => {
@@ -230,25 +229,20 @@ it('transitions lingering negative mood labels out on comfort/calm when anger is
     expect(calmed.moodLabelAfter).toBe('平静')
   }
 
-  // If rollback restore fails when commitMood fails after body.act writes physiology.json, body store resyncs from disk and emits a warning
+  // When commitMood fails after body.act writes physiology, CompanionStore atomically restores SQLite kv and resyncs body store
   await store.actBody('annoy', day, signal, session)
   now += 65_000
+  const angerBeforeFailure = store.currentAnger(now)
   const actSpy = vi.spyOn(HomeBodyStore.prototype, 'act').mockImplementationOnce(async function (this: HomeBodyStore, ...args) {
     actSpy.mockRestore()
     await this.act(...args)
-    await unlink(join(store.directory, 'mood.json'))
+    store.coreDb().withImmediateTx((_db, prepare) => {
+      prepare("DELETE FROM companion_kv WHERE key = 'mood'").run()
+    })
   })
-  vi.spyOn(HomeBodyStore.prototype, 'restoreRollbackState').mockRejectedValueOnce(new Error('rollback write failed'))
-  const resyncSpy = vi.spyOn(HomeBodyStore.prototype, 'resyncFromDisk')
-  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const resyncSpy = vi.spyOn(HomeBodyStore.prototype, 'resyncFromDb')
 
-  await expect(store.actBody('comfort', day, signal, session)).rejects.toThrow(/mood file disappeared/u)
+  await expect(store.actBody('comfort', day, signal, session)).rejects.toThrow(/mood record disappeared/u)
   expect(resyncSpy).toHaveBeenCalledTimes(1)
-  expect(warnSpy).toHaveBeenCalledWith(
-    expect.stringContaining('resynced from disk'),
-    expect.any(Error),
-  )
-  // In-memory physiology reflects the written physiology.json on disk instead of stale rollback memory
-  const physiologyOnDisk = JSON.parse(await readFile(join(store.directory, 'physiology.json'), 'utf8')) as { anger: number }
-  expect(store.currentAnger(now)).toBeCloseTo(physiologyOnDisk.anger, 6)
+  expect(store.currentAnger(now)).toBeCloseTo(angerBeforeFailure, 6)
 })

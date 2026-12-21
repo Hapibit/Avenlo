@@ -686,3 +686,56 @@ export function findMatchingGlob(
   }
   return undefined
 }
+
+/**
+ * Determine whether at least one glob pattern in `globs` can match a descendant path inside `relDirPosix`.
+ * Over-approximates safely (`true`) for >64-branch brace groups or inline `**` tokens so directory pruning
+ * never drops a directory that `findMatchingGlob` or `evaluatePathProtection` could protect.
+ * @param relDirPosix - Workspace-relative forward-slash directory prefix (e.g. `'target'` or `'src/target'`).
+ * @param globs - Candidate workspace-relative glob patterns.
+ * @returns `true` when at least one pattern could match a file inside `relDirPosix`.
+ */
+export function canGlobListMatchInsideDir(
+  relDirPosix: string,
+  globs: readonly string[],
+): boolean {
+  if (globs.length === 0) return false
+  const cleanDir = cleanRelativeMatchPath(relDirPosix)
+  if (cleanDir.length === 0) return true
+  const caseInsensitive = process.platform === 'win32'
+  const dirSegs = cleanDir.split('/')
+  const casedDirSegs = caseInsensitive ? cleanDir.toLowerCase().split('/') : dirSegs
+
+  for (const rawGlob of globs) {
+    let normalized: string
+    try {
+      normalized = collapseRedundantGlobStars(normalizeGlobPattern(rawGlob))
+    } catch (error: unknown) {
+      if (error instanceof PracticeError) return true
+      throw error
+    }
+    const branches = expandFiniteBraces(normalized)
+    if (branches === null) return true
+    for (const branch of branches) {
+      if (hasInlineDoubleStar(branch)) return true
+      const patSegs = branch.split('/')
+      const firstGlobstar = patSegs.indexOf('**')
+      if (firstGlobstar === -1 && patSegs.length <= dirSegs.length) continue
+      const limit = firstGlobstar === -1 ? dirSegs.length : Math.min(firstGlobstar, dirSegs.length)
+      let prefixMatches = true
+      for (let i = 0; i < limit; i += 1) {
+        const patSeg = patSegs[i]
+        const rawDirSeg = dirSegs[i]
+        const casedDirSeg = casedDirSegs[i]
+        if (patSeg === undefined || rawDirSeg === undefined || casedDirSeg === undefined) break
+        const compiled = compileSingleSegment(patSeg, caseInsensitive)
+        if (!matchSingleSegment(compiled, rawDirSeg, casedDirSeg)) {
+          prefixMatches = false
+          break
+        }
+      }
+      if (prefixMatches) return true
+    }
+  }
+  return false
+}

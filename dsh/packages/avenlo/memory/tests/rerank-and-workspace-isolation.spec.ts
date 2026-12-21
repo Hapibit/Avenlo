@@ -179,8 +179,8 @@ describe('pitfall metadata, running-turn rerank, context protection, and workspa
     const nodePath = await import('node:path')
     const { MemoryStore } = await import('../src/store.ts')
     const dir = await mkdtemp(nodePath.join(tmpdir(), 'avenlo-mem-recent-iso-'))
+    const store = await MemoryStore.open(dir)
     try {
-      const store = await MemoryStore.open(dir)
       const alphaNote = await store.appendRecent({
         text: 'Alpha 仓库近期共享进度',
         source: { kind: 'session', sessionId: SessionId('sess-a1'), seqs: [1], nature: 'reported', detail: 'chat' },
@@ -195,6 +195,7 @@ describe('pitfall metadata, running-turn rerank, context protection, and workspa
       await expect(store.unshareRecentNote(alphaNote.id, undefined, viewBeta)).rejects.toThrow(/不可见/u)
       expect(await store.removeRecentNote(alphaNote.id, undefined, viewAlphaPeer)).toBe(true)
     } finally {
+      store.close()
       await rm(dir, { recursive: true, force: true })
     }
   })

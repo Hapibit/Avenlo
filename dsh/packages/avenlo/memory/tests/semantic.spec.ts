@@ -350,10 +350,12 @@ it('batches candidate embeddings in chunks of 16 via embedTextsDetailed and pers
   const nodePath = await import('node:path')
   const { vi } = await import('vitest')
   const { SemanticIndex } = await import('../src/semantic.ts')
-  const { VectorCache } = await import('../src/vector-cache.ts')
+  const { closeCoreDb } = await import('../src/core-db.ts')
+  const { createRuntimeVectorCache, MemoryRuntimeDb } = await import('../src/runtime-db.ts')
 
   const dir = await mkdtemp(nodePath.join(tmpdir(), 'avenlo-semantic-batch-'))
-  const cache = new VectorCache(nodePath.join(dir, 'vectors.sqlite'))
+  const db = new MemoryRuntimeDb(dir)
+  const cache = createRuntimeVectorCache(db)
   const index = new SemanticIndex(cache)
   const batchSizes: number[] = []
 
@@ -412,7 +414,9 @@ it('batches candidate embeddings in chunks of 16 via embedTextsDetailed and pers
 
     // Cold reopen from the resident WAL SQLite file loads all 35 vectors without re-embedding candidates.
     index.close()
-    const reopenedCache = new VectorCache(nodePath.join(dir, 'vectors.sqlite'))
+    db.close()
+    const reopenedDb = new MemoryRuntimeDb(dir)
+    const reopenedCache = createRuntimeVectorCache(reopenedDb)
     const reopenedIndex = new SemanticIndex(reopenedCache)
     batchSizes.length = 0
     const third = await reopenedIndex.recall(candidates, 'target-query', {
@@ -426,9 +430,12 @@ it('batches candidate embeddings in chunks of 16 via embedTextsDetailed and pers
     expect(third.mode).toBe('hybrid')
     expect(batchSizes).toEqual([1])
     reopenedIndex.close()
+    reopenedDb.close()
     expect(reopenedCache.saveEmbeddings([{ id: 'after-close', revision: 'r1', vector: [1, 0] }], 'fp-batch')).toBe(false)
   } finally {
     index.close()
+    db.close()
+    closeCoreDb(dir)
     vi.unstubAllGlobals()
     await rm(dir, { recursive: true, force: true })
   }

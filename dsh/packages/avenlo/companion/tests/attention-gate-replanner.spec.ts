@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AttentionGate } from '../src/attention-gate.ts'
+import { AttentionGate } from '../src/attention-arbiter.ts'
 import {
   evaluateBoundaryDelivery,
   replanAmbientQueue,

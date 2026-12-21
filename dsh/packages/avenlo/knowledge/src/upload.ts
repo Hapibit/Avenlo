@@ -64,7 +64,7 @@ function sameInode(first: BigIntStats, second: BigIntStats): boolean {
 export function assertKnowledgeUploadName(name: string): void {
   const device = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
   if (name.length === 0 || name !== name.trim() || name.startsWith('.') || name.endsWith('.')
-    || Buffer.byteLength(name, 'utf8') > 255 || /[<>:"/\\|?*\p{Cc}]/u.test(name) || device.test(name)) {
+    || Buffer.byteLength(name, 'utf8') > 255 || /[<>:"/\\|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || device.test(name)) {
     throw new KnowledgeUploadError('knowledge/invalid-name', '请选择名称有效的单个文件。')
   }
 }

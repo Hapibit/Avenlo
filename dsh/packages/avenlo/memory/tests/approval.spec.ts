@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
@@ -9,6 +9,7 @@ import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryHost } from '../src/approval.ts'
 import type { MemoryProposal, MemoryDraft, MemorySessionSource } from '../src/types.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -58,7 +59,7 @@ it.each(['replaces', 'merge', 'derivedFrom'] as const)('rejects a private %s ref
   const refs = reference === 'merge' ? { merge: [privateRecord.id, publicRecord.id] } : { [reference]: reference === 'replaces' ? privateRecord.id : [privateRecord.id] }
   const draft = await store.propose({ category: 'user_fact', text: '公开新值', source, scope: { kind: 'global' }, ...refs }, undefined, view)
   const before = { history: store.history(view), drafts: store.drafts(), approvals: store.approvals() }
-  const disk = await readFile(join(directory, 'memories.json'), 'utf8')
+  const disk = readCoreMemoryDoc(directory).memories
   const requests: AskUserQuestionRequest[] = []
   const host = new MemoryHost(store, async (request) => { requests.push(request); return { answers: request.questions.map(question => ({ id: question.id, selected: ['批准'] })) } })
   let creationError: unknown
@@ -68,7 +69,7 @@ it.each(['replaces', 'merge', 'derivedFrom'] as const)('rejects a private %s ref
   expect(requests).toEqual([])
   expect(JSON.stringify(requests)).not.toContain(privateRecord.text)
   expect({ history: store.history(view), drafts: store.drafts(), approvals: store.approvals() }).toEqual(before)
-  expect(await readFile(join(directory, 'memories.json'), 'utf8')).toBe(disk)
+  expect(readCoreMemoryDoc(directory).memories).toEqual(disk)
   const reopened = await MemoryStore.open(directory)
   expect({ history: reopened.history(view), drafts: reopened.drafts(), approvals: reopened.approvals() }).toEqual(before)
   // get(id) remains a trusted internal read; the public review applies its own view.

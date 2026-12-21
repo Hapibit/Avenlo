@@ -42,7 +42,6 @@ describe('avenlo-companion lazy boot & Turn-1 companionship protection', () => {
     const syncSpy = vi.spyOn(CompanionLifeScheduler.prototype, 'sync').mockImplementation(async () => {
       await syncGate
     })
-    const legacySpy = vi.spyOn(CompanionStore.prototype, 'initializeLegacyDefaults')
 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
@@ -55,7 +54,7 @@ describe('avenlo-companion lazy boot & Turn-1 companionship protection', () => {
     await ctx.plugin(companion)
     expect(ctx.get('avenloCompanion')).toBeDefined()
     expect(ctx.get('avenloAttentionGate')).toBeDefined()
-    expect(legacySpy).not.toHaveBeenCalled()
+    expect(ctx.get('avenloAttentionArbiter')).toBeDefined()
 
     const agent = await loop.create(SessionId('companion-turn1'), { provider: 'mock', model: 'mock' })
     const assembled = await ctx.systemPrompt.assemble(assembleContextFor(agent, new AbortController().signal))

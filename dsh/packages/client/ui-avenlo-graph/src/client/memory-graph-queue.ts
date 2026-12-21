@@ -3,7 +3,7 @@
  * Ensures memory topology projections survive sidebar cold starts with zero first-hop event loss
  * and supports both `{ graph, title }` and cross-package `{ records, title }` CustomEvent payloads.
  */
-import { layoutCompoundGraph, defaultNodeBox } from '@deepseek-ai/dsh-avenlo-graph/compound-layout'
+import { projectMemoriesToGraph } from '@deepseek-ai/dsh-avenlo-graph/memory-projection'
 import type {
   AvenloGraphDocument,
   MemoryProjectionEntryDto,
@@ -12,7 +12,6 @@ import type {
 } from '@deepseek-ai/dsh-avenlo-graph/types'
 import { isEdgeKind, parseGraph, type GraphFile } from './graph.ts'
 import { zh } from './locales.ts'
-import { applyMemoryGraphLayout, prepareMemoryGraphProjection } from './memory-projection-client.ts'
 import type { GraphSessionStore } from './session-store.ts'
 import { reportOptionalGraphError } from './session-store-helpers.ts'
 
@@ -23,6 +22,15 @@ export const MEMORY_GRAPH_PROJECT_EVENT = 'avenlo:project-memory-graph'
 export const MAX_PENDING_MEMORY_GRAPHS = 10
 
 const MAX_MEMORY_TAGS = 16
+
+const STALE_MEMORY_STATUSES: ReadonlySet<string> = new Set([
+  'stale_suspect',
+  'needs_reverify',
+  'expired',
+  'superseded',
+  'invalidated',
+  'deleted',
+])
 
 /** Event payload emitted on {@link MEMORY_GRAPH_PROJECT_EVENT} and stored in the pending projection queue. */
 export interface MemoryGraphProjectEventDetail {
@@ -36,32 +44,41 @@ const isNonArrayRecord = (value: unknown): value is Record<string, unknown> => (
 
 const cleanString = (value: unknown): string | undefined => {
   if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : undefined
+  const collapsed = value.replaceAll(/\s+/gu, ' ').trim()
+  return collapsed.length > 0 ? collapsed : undefined
 }
 
-const mapTrustTierToProjectionTier = (raw: string | undefined): string | undefined => {
-  if (raw === undefined) return undefined
-  switch (raw) {
-    case 'T0_OWNER':
-    case 'T1_CONFIRMED':
-      return 'verified'
-    case 'T2_CONSOLIDATED':
-      return 'inferred'
-    case 'T3_UNTRUSTED':
-      return 'unverified'
-    default:
-      return raw
-  }
+const normalizePositiveEpochMs = (numeric: number): number | undefined => {
+  if (!Number.isFinite(numeric) || numeric <= 0 || numeric > Number.MAX_SAFE_INTEGER) return undefined
+  if (numeric >= 1e9 && numeric < 1e10) return numeric * 1000
+  if (numeric >= 1e11 && numeric <= 9_999_999_999_999_999) return numeric
+  return undefined
 }
 
 const parseTimestampMs = (raw: unknown): number | undefined => {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    const parsed = Date.parse(raw)
-    if (Number.isFinite(parsed)) return parsed
+  if (typeof raw === 'number') {
+    return normalizePositiveEpochMs(raw)
   }
-  return undefined
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  if (/^[+-]?\d+$/u.test(trimmed)) {
+    if (trimmed.startsWith('-')) return undefined
+    return normalizePositiveEpochMs(Number(trimmed))
+  }
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+}
+
+const hasSupersededMarker = (rawValue: unknown): boolean => {
+  if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim()
+    return trimmed.length > 0 && trimmed !== '0'
+  }
+  if (typeof rawValue === 'number') return Number.isFinite(rawValue) && rawValue > 0
+  if (typeof rawValue === 'bigint') return rawValue > 0n
+  if (rawValue instanceof Date) return Number.isFinite(rawValue.getTime()) && rawValue.getTime() > 0
+  return false
 }
 
 const normalizeTags = (rawTags: unknown): readonly string[] | undefined => {
@@ -80,7 +97,7 @@ const normalizeRelations = (raw: Record<string, unknown>): readonly MemoryProjec
   const out: MemoryProjectionRelationDto[] = []
   const seen = new Set<string>()
   const pushRel = (targetId: string, kind?: MemoryProjectionRelationDto['kind'], label?: string): void => {
-    const dedup = `${targetId}\u0000${label ?? ''}`
+    const dedup = `${targetId}\u0000${kind ?? ''}\u0000${label ?? ''}`
     if (seen.has(dedup)) return
     seen.add(dedup)
     out.push({
@@ -118,10 +135,33 @@ const normalizeRelations = (raw: Record<string, unknown>): readonly MemoryProjec
 }
 
 /**
+ * Evaluate whether a raw `MemoryRecord` or DTO record is genuinely stale.
+ * `mastery === 'mastered' | 'resolved'` indicates learner/task completion, never staleness.
+ * @param raw - Raw memory record or projection DTO object.
+ * @param nowMs - Reference epoch timestamp in milliseconds (defaults to `Date.now()`).
+ * @returns `true` only when explicit `stale`, lifecycle `status`, or `validTo`/`expiresAt` indicates staleness.
+ */
+export function isMemoryRecordStale(raw: Record<string, unknown>, nowMs: number = Date.now()): boolean {
+  if (typeof raw.stale === 'boolean') return raw.stale
+  const status = cleanString(raw.status)?.toLowerCase()
+  if (status !== undefined && STALE_MEMORY_STATUSES.has(status)) return true
+  if (cleanString(raw.trustTier)?.toLowerCase() === 'stale') return true
+  if (hasSupersededMarker(raw.supersededAt)) return true
+  const validToMs = parseTimestampMs(raw.validTo)
+  if (validToMs !== undefined && validToMs <= nowMs) return true
+  const expiresAtMs = parseTimestampMs(raw.expiresAt)
+  if (expiresAtMs !== undefined && expiresAtMs <= nowMs) return true
+  return false
+}
+
+/**
  * Normalize either pre-shaped {@link MemoryProjectionEntryDto} items or raw `MemoryRecord`
  * payloads dispatched across packages into validated {@link MemoryProjectionEntryDto} entries.
+ * @param rawRecords - Arbitrary array payload from `avenlo:project-memory-graph`.
+ * @param nowMs - Optional reference epoch timestamp in milliseconds for `validTo`/`expiresAt` checks.
+ * @returns Validated projection entry DTOs.
  */
-export function normalizeMemoryRecordsToDtos(rawRecords: unknown): MemoryProjectionEntryDto[] {
+export function normalizeMemoryRecordsToDtos(rawRecords: unknown, nowMs: number = Date.now()): MemoryProjectionEntryDto[] {
   if (!Array.isArray(rawRecords)) return []
   const entries: MemoryProjectionEntryDto[] = []
   for (const raw of rawRecords) {
@@ -132,12 +172,8 @@ export function normalizeMemoryRecordsToDtos(rawRecords: unknown): MemoryProject
     const scene = cleanString(raw.scene)
     const topic = cleanString(raw.topic) ?? cleanString(raw.kind)
     const tags = normalizeTags(raw.tags)
-    const trustTier = mapTrustTierToProjectionTier(cleanString(raw.trustTier))
-    const mastery = cleanString(raw.mastery)
-    const expiresAtMs = parseTimestampMs(raw.expiresAt)
-    const stale = typeof raw.stale === 'boolean'
-      ? raw.stale
-      : (mastery === 'mastered' || mastery === 'resolved' || (expiresAtMs !== undefined && expiresAtMs < Date.now()))
+    const trustTier = cleanString(raw.trustTier)
+    const stale = isMemoryRecordStale(raw, nowMs)
     const beliefState = isNonArrayRecord(raw.beliefState) ? raw.beliefState : undefined
     const updatedAt = parseTimestampMs(raw.updatedAt)
       ?? parseTimestampMs(beliefState?.updatedAt)
@@ -211,41 +247,13 @@ export function buildMemoryGraphDocument(
   entries: readonly MemoryProjectionEntryDto[],
   options: ProjectMemoriesToGraphOptions = {},
 ): GraphFile {
-  const prepared = prepareMemoryGraphProjection(entries, options)
-  if (prepared.nodes.length === 0) {
-    return toClientGraphFile(applyMemoryGraphLayout(prepared, []))
-  }
-  const laidOut = layoutCompoundGraph(
-    {
-      nodes: prepared.nodes.map((node) => {
-        const box = defaultNodeBox({
-          ...(node.width === undefined ? {} : { width: node.width }),
-          ...(node.height === undefined ? {} : { height: node.height }),
-          ...(node.kind === undefined ? {} : { kind: node.kind }),
-          ...(node.shape === undefined ? {} : { shape: node.shape }),
-          ...(node.collapsed === undefined ? {} : { collapsed: node.collapsed }),
-        })
-        return {
-          id: node.id,
-          x: node.x,
-          y: node.y,
-          width: box.width,
-          height: box.height,
-          ...(node.kind === undefined ? {} : { kind: node.kind }),
-          ...(node.shape === undefined ? {} : { shape: node.shape }),
-          ...(node.parentId === undefined ? {} : { parentId: node.parentId }),
-          ...(node.collapsed === undefined ? {} : { collapsed: node.collapsed }),
-        }
-      }),
-      edges: prepared.edges.map(edge => ({ id: edge.id, source: edge.source, target: edge.target })),
-    },
-    {
-      direction: prepared.direction,
-      graphType: prepared.graphType,
-      ignoreGeometricContainment: true,
-    },
-  )
-  return toClientGraphFile(applyMemoryGraphLayout(prepared, laidOut))
+  const projected = projectMemoriesToGraph(entries, {
+    ...options,
+    name: options.name ?? zh.memoryGraphTitle,
+    defaultSceneLabel: options.defaultSceneLabel ?? zh.memoryGraphDefaultScene,
+    untitledNodeLabel: options.untitledNodeLabel ?? zh.memoryGraphUntitledNode,
+  })
+  return toClientGraphFile(projected)
 }
 
 function isAvenloGraphDoc(value: AvenloGraphDocument | GraphFile): value is AvenloGraphDocument {

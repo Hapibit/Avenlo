@@ -12,11 +12,13 @@ import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
 import * as companion from '../src/index.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -381,7 +383,7 @@ describe('avenlo/silent-changed event contract', () => {
     expect(updatedKinds.slice(eventsBeforeUnmute)).toContain('vibe')
 
     // Direct store verification for expressionStatus().silent and preserving non-silent vibe presets
-    const store = await CompanionStore.open(join(root, 'direct-persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     const sid = SessionId('direct-store-session')
     await store.attachSession(sid)
     await store.setVibePreset('focus-silent', sig)

@@ -40,14 +40,13 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import * as AvenloMemory from '../packages/avenlo/memory/src/index.ts'
+import { closeCoreDb, openCoreDb } from '../packages/avenlo/memory/src/core-db.ts'
+import { bumpMemoryDocRevInTx, upsertMemoryRecordInTx } from '../packages/avenlo/memory/src/core-memory-dao.ts'
 import { memoryId } from '../packages/avenlo/memory/src/durable.ts'
 import { experienceCandidates } from '../packages/avenlo/memory/src/experience.ts'
 import { MemoryStore } from '../packages/avenlo/memory/src/store.ts'
 import {
-  AUTO_RECALL_CIRCUIT_BREAK_SCORE,
-  CAUSAL_REGRESSION_DELTA,
-  CAUSAL_VERIFIED_PASS_DELTA,
-  CORE_MEMORY_CIRCUIT_BREAK_SCORE,
+  AUTO_RECALL_CIRCUIT_BREAK_SCORE, CAUSAL_REGRESSION_DELTA, CAUSAL_VERIFIED_PASS_DELTA, CORE_MEMORY_CIRCUIT_BREAK_SCORE,
 } from '../packages/avenlo/memory/src/store-usage.ts'
 import type { MemoryId, MemoryRecord, MemoryView } from '../packages/avenlo/memory/src/types.ts'
 
@@ -407,17 +406,19 @@ function buildSeedRecord(params: {
   }
 }
 
-async function seedMemoryDocument(dir: string, records: readonly MemoryRecord[]): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  const document = {
-    format: 2,
-    drafts: [],
-    records,
-    approvals: [],
-    evolutions: [],
-    cautious: false,
-  }
-  await writeFile(join(dir, 'memories.json'), `${JSON.stringify(document, null, 2)}\n`, 'utf8')
+function seedMemoryDocument(dirOrDbPath: string, records: readonly MemoryRecord[]): void {
+  const coreDb = openCoreDb(dirOrDbPath)
+  try {
+    coreDb.withImmediateTx((_db, prepare) => {
+      let maxSerial = 0
+      for (const rec of records) {
+        upsertMemoryRecordInTx(prepare, rec)
+        if (rec.serialNo !== undefined && rec.serialNo > maxSerial) maxSerial = rec.serialNo
+      }
+      if (maxSerial > 0) prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('commit_seq', ?)").run(String(maxSerial))
+      bumpMemoryDocRevInTx(prepare)
+    })
+  } finally { closeCoreDb(coreDb.dbPath) }
 }
 
 async function runScenario1(thresholds: MemorySotaThresholds): Promise<ScenarioExecution<Scenario1Metrics>> {
@@ -657,7 +658,7 @@ async function runScenario2(thresholds: MemorySotaThresholds): Promise<ScenarioE
       })
     }
 
-    await seedMemoryDocument(storeDir, seedRecords)
+    seedMemoryDocument(storeDir, seedRecords)
     const store = await MemoryStore.open(storeDir)
     try {
       const pollutedIds = pollutedTargets.map(item => item.id)
@@ -873,7 +874,7 @@ async function runScenario3(thresholds: MemorySotaThresholds): Promise<ScenarioE
 
         // 3. Direct MemoryStore inspection for passive <recalled_memory>, store persistence, and inspectHealth()
         const view: MemoryView = { sessionId: freshAgent.session.id, workspaceId: wsId }
-        const store = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+        const store = await MemoryStore.open(join(home, 'avenlo', 'avenlo-core.sqlite'))
         try {
           store.registerWorkspaceRoot(wsId, wsRoot)
           const passiveDriftedRecall = store.renderRelevantContext(
@@ -1165,8 +1166,8 @@ async function runScenario5(thresholds: MemorySotaThresholds): Promise<ScenarioE
     return withIsolatedCordisMemoryHost(
       {
         workspaces: [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }],
-        beforePlugin: async (_ctx, home) => {
-          await seedMemoryDocument(join(home, 'avenlo', 'memory'), seededRecords)
+        beforePlugin: (_ctx, home) => {
+          seedMemoryDocument(join(home, 'avenlo', 'avenlo-core.sqlite'), seededRecords)
         },
       },
       async ({ ctx, home, adapter, loop }) => {
@@ -1253,7 +1254,7 @@ async function runScenario5(thresholds: MemorySotaThresholds): Promise<ScenarioE
           && Buffer.byteLength(turn3Core, 'utf8') === Buffer.byteLength(turn1Core, 'utf8')
 
         // Measure honest multi-turn local recall latency on the 1,015-record store after 2 warmup passes
-        const store = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+        const store = await MemoryStore.open(join(home, 'avenlo', 'avenlo-core.sqlite'))
         try {
           store.registerWorkspaceRoot(wsId, wsRoot)
           const benchQueries = [
@@ -1347,7 +1348,7 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
       {
         workspaces: [{ id: wsId, path: wsRoot, sessionIds: [rootSessionId] }],
         beforePlugin: async (_ctx, home) => {
-          const seedStore = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+          const seedStore = await MemoryStore.open(join(home, 'avenlo', 'avenlo-core.sqlite'))
           try {
             const view: MemoryView = { sessionId: rootSessionId, workspaceId: wsId }
             const pinRes = await seedStore.remember({
@@ -1435,7 +1436,7 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
         await ctx.fiber.dispose()
 
         const seedView: MemoryView = { sessionId: rootSessionId, workspaceId: wsId }
-        const stageStore = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+        const stageStore = await MemoryStore.open(join(home, 'avenlo', 'avenlo-core.sqlite'))
         let recoveryId!: MemoryId
         let recoveryDraftStaged = false
         let recoveryDraftApproved = false
@@ -1540,7 +1541,7 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
 
             // Inspect persisted score after Turn 1 + replay
             await liveCtx.fiber.dispose()
-            const midStore = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+            const midStore = await MemoryStore.open(join(home, 'avenlo', 'avenlo-core.sqlite'))
             try {
               verifiedPassScoreAfterTurn = midStore.utilityScoreOf(recoveryId)
               idempotentReplayVerified = Math.abs(verifiedPassScoreAfterTurn - CAUSAL_VERIFIED_PASS_DELTA) < 1e-6
@@ -1629,7 +1630,7 @@ async function runScenario6(thresholds: MemorySotaThresholds): Promise<ScenarioE
           }
         })
 
-        const finalStore = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+        const finalStore = await MemoryStore.open(join(home, 'avenlo', 'avenlo-core.sqlite'))
         try {
           regressionScoreAfterTurns = finalStore.utilityScoreOf(recoveryId)
           const pinnedFinalScore = finalStore.utilityScoreOf(pinnedId)

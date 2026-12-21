@@ -201,18 +201,29 @@ export function findStaleMandateDomains(toolName: string, mandate: TaskMandate, 
   return checked.filter(domain => current[domain] > mandate.revisionSnapshot[domain])
 }
 
+interface ContextServiceReader {
+  get(name: string): unknown
+}
+
+function isContextServiceReader(value: unknown): value is ContextServiceReader {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+
+function isOptionalAttentionGateService(value: unknown): value is OptionalAttentionGateService {
+  return typeof value === 'object' && value !== null && 'raiseEscalation' in value && typeof value.raiseEscalation === 'function'
+}
+
 function notifyAttentionGateEscalation(ctx: Context, record: AttentionGateEscalationRecord): void {
   const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
   const logError = (scope: string, error: unknown): void => {
     logger?.debug?.('practice: optional attention-gate escalation %s (%s)', scope, error instanceof Error ? error.name : typeof error)
   }
   try {
-    const getter: unknown = Reflect.get(ctx, 'get')
-    const gate: unknown = typeof getter === 'function' ? Reflect.apply(getter, ctx, ['avenloAttentionGate']) : undefined
-    if (typeof gate !== 'object' || gate === null) return
-    const service = gate as OptionalAttentionGateService
-    if (typeof service.raiseEscalation !== 'function') return
-    const result = service.raiseEscalation(record)
+    const rawCtx: unknown = ctx
+    if (!isContextServiceReader(rawCtx)) return
+    const gate: unknown = rawCtx.get('avenloAttentionArbiter') ?? rawCtx.get('avenloAttentionGate')
+    if (!isOptionalAttentionGateService(gate)) return
+    const result = gate.raiseEscalation?.(record)
     if (result instanceof Promise) void result.catch((error: unknown) => { logError('rejected', error) })
   } catch (error: unknown) {
     // Optional attention-gate escalation must never break monotonic guard denial.

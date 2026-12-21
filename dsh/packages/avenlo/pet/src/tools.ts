@@ -4,12 +4,9 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { defineTool, ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { LEGACY_PET_ID, parsePetId } from './collection.ts'
+import { readToolDeferralService } from './service-contracts.ts'
 import type { PetStore } from './store.ts'
 import type { PetCommandId, PetId } from './types.ts'
-
-interface OptionalPetServiceReader {
-  get(name: string, strict?: boolean): unknown
-}
 
 const output = { schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } }, render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: value.result }] } as const
 /**
@@ -138,15 +135,13 @@ export function registerPetTools(owner: Context, agent: Agent, store: PetStore, 
       expectedRevision: 'expected_revision',
     }, 'avenlo_pet_grow'),
   ]
-  const reader: OptionalPetServiceReader = owner
-  const deferral = reader.get('avenloToolDeferral')
-  const registerFn: unknown = typeof deferral === 'object' && deferral !== null ? Reflect.get(deferral, 'registerAgentTool') : undefined
+  const deferral = readToolDeferralService(owner)
   const deferralOpts = { category: 'pet', keywords: ['桌宠', '宠物', '形象', '动作', '成长', 'pet', 'avatar', 'action', 'grow'] }
   for (const definition of definitions) {
-    if (typeof registerFn === 'function') {
+    if (deferral !== undefined) {
       owner.effect(() => {
-        const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, deferralOpts])
-        return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
+        const disposer: unknown = deferral.registerAgentTool(agent, definition, deferralOpts)
+        return typeof disposer === 'function' ? () => { (disposer as () => void)() } : () => {}
       })
     } else {
       owner.tools.register(definition)

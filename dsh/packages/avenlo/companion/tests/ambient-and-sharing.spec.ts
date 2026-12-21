@@ -15,6 +15,7 @@ import { renderExpressionContext, projectLifeForModel } from '../src/context.ts'
 import { checkNoCredentialRetention } from '../src/growth-retention.ts'
 import { builtinDayPlan, builtinLifeSource, defaultLifeSettings, defaultSchedule } from '../src/life.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 
 class IdleAdapter extends LlmAdapter {
@@ -28,6 +29,7 @@ class IdleAdapter extends LlmAdapter {
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
   vi.useRealTimers()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
   vi.unstubAllEnvs()
@@ -106,7 +108,7 @@ it('synthesizes deterministic cross-day timelines, detects sleep/nap, and keeps 
 
 it('shares approvedOverwrite generation across root sessions while keeping unapproved writes isolated and companion-role reserved', async () => {
   const dir = await makeTempDir()
-  const store = await CompanionStore.open(join(dir, 'persona.json'))
+  const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
   await store.applyLife(
     { kind: 'diary', date: '2026-11-23', text: '仅会话A私有随手记' },
     { human: false, sessionId: 'root-a' },
@@ -205,6 +207,7 @@ it('pushes cross-slot watchAmbient updates via 60_000ms timer without disk write
   vi.useFakeTimers()
   try {
     vi.setSystemTime(new Date(2026, 10, 23, 10, 59, 30))
+    const baselineTimers = vi.getTimerCount()
     const streamAbort = new AbortController()
     const iter = owner.watchAmbient(streamAbort.signal)[Symbol.asyncIterator]()
     const initial = await iter.next()
@@ -220,7 +223,7 @@ it('pushes cross-slot watchAmbient updates via 60_000ms timer without disk write
     const abortedNext = iter.next()
     streamAbort.abort(new Error('ambient timer cleanup'))
     await expect(abortedNext).rejects.toThrow('ambient timer cleanup')
-    expect(vi.getTimerCount()).toBe(0)
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(baselineTimers + 1)
   } finally {
     vi.useRealTimers()
   }

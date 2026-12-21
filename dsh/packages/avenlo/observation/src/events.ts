@@ -16,6 +16,17 @@ export interface ObservationConsentChangedPayload {
  * @param ctx - 当前插件或调用上下文。
  * @param payload - 仅含脱敏 `sessionId`、`controlGeneration` 与 `reason` 的只读载荷。
  */
+interface OptionalDebugLoggerHost {
+  readonly logger?: { readonly debug?: (format: string, detail: string) => void }
+}
+
+function logObservationDebug(ctx: Context, format: string, detail: string): void {
+  const raw: unknown = ctx
+  if (typeof raw !== 'object' || raw === null) return
+  const host = raw as OptionalDebugLoggerHost
+  host.logger?.debug?.(format, detail)
+}
+
 export function emitObservationConsentChanged(
   ctx: Context,
   payload: ObservationConsentChangedPayload,
@@ -28,7 +39,11 @@ export function emitObservationConsentChanged(
         reason: payload.reason,
       })
     }
-  } catch (emitError) {
-    void emitError
+  } catch (emitError: unknown) {
+    logObservationDebug(
+      ctx,
+      '[avenlo-observation] consent-changed emit skipped: %s',
+      emitError instanceof Error ? emitError.message : String(emitError),
+    )
   }
 }

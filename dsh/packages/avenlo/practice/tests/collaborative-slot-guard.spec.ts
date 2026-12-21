@@ -1198,7 +1198,8 @@ describe('collaborative practice slot guard and handoff leases', () => {
     const originalLarge = Buffer.alloc(1_200_000, 0x41)
     writeFileSync(bigPath, originalLarge)
 
-    // 1. Large (>1 MiB) protected file tamper detection detects corruption via streaming SHA-256 without overwriting user disk bytes.
+    // 1. Large (>1 MiB) protected file tamper detection detects corruption via streaming SHA-256
+    // and atomically restores original bytes from the temp spill backup.
     await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
       action: 'protect',
       protectedGlobs: ['**'],
@@ -1206,7 +1207,7 @@ describe('collaborative practice slot guard and handoff leases', () => {
     const largeTamper = await h.executeTool('bash', { command: 'vitest run tests/algo.spec.ts' })
     expect(largeTamper.isError).toBe(true)
     expect(textContent(largeTamper)).toContain('篡改')
-    expect(readFileSync(bigPath)[0]).toBe(0x42)
+    expect(readFileSync(bigPath)[0]).toBe(0x41)
 
     // 2. Under protectedGlobs: ['**'], avenlo_graph_write & avenlo_graph_patch on .graph.json pass, while .ts writes stay blocked.
     const graphWriteOk = await h.executeTool('avenlo_graph_write', {

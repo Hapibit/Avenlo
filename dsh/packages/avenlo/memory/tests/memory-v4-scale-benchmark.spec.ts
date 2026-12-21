@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -33,9 +33,10 @@ import {
   selectExpiredShortTermIds,
 } from '../src/index.ts'
 import { MemoryStore } from '../src/store.ts'
-import { buildEpisodicFtsDocument, escapeSqlLikePattern } from '../src/episodic-db.ts'
+import { buildEpisodicFtsDocument, escapeSqlLikePattern } from '../src/episodic-timeline.ts'
 import { memoryId } from '../src/durable.ts'
 import type { MemoryRecord } from '../src/types.ts'
+import { seedCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 
@@ -191,11 +192,7 @@ describe('Avenlo Chrono-Engram Memory 4.0 Scale Benchmark & Governance Suite', (
     })
     records10k.push(recGather, recAllergy, recOldCity, recNewCity, recCityHabit, recIsolated)
 
-    await writeFile(
-      join(dir, 'memories.json'),
-      JSON.stringify({ format: 2, drafts: [], records: records10k, approvals: [], evolutions: [], cautious: false }),
-      'utf8',
-    )
+    seedCoreMemoryDoc(dir, { format: 2, drafts: [], records: records10k, approvals: [], evolutions: [], cautious: false })
     const store10k = await MemoryStore.open(dir)
     expect(store10k.listApproved(view).length).toBeGreaterThanOrEqual(8000)
 

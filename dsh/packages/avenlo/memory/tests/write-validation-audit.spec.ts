@@ -13,6 +13,7 @@ import {
   matchesWrite,
   passesSemanticSafetyGate,
 } from '../src/authority.ts'
+import { closeAllCoreDbs } from '../src/core-db.ts'
 import { detectProspectiveIntent, ProspectiveMemoryStore } from '../src/prospective-memory.ts'
 import { MemoryStore } from '../src/store.ts'
 import { executeLocalCardEdits } from '../src/store-lifecycle.ts'
@@ -27,6 +28,7 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
   afterEach(async () => {
     vi.unstubAllEnvs()
     for (const fn of cleanups.splice(0).reverse()) await fn()
+    closeAllCoreDbs()
     for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
   })
 

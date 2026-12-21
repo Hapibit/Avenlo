@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,11 +8,12 @@ import { TestSessionQueryEngine } from '../../../session-query/session-query/tes
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { closeAllPetCoreDbs } from '../../pet/src/core-db-client.ts'
 import { TodoStore } from '../../pet/src/todo-store.ts'
 import { classifyStepComplexity } from '../src/adaptive-routing.ts'
 import { renderTaskContexts } from '../src/context.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
-import { defaultLifeSettings } from '../src/life.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import { registerCompanionTools } from '../src/tools.ts'
 
@@ -20,7 +21,11 @@ const cleanups: Array<() => Promise<void>> = []
 const TEST_DATE = '2026-11-13'
 
 afterEach(async () => {
+  closeAllPetCoreDbs()
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
+  closeAllPetCoreDbs()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
 })
 
@@ -36,13 +41,15 @@ async function createCompanionHarness() {
   vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 10, 13, 10).getTime())
   const root = await mkdtemp(join(tmpdir(), 'avenlo-tool-ergo-'))
   cleanups.push(async () => {
+    closeAllPetCoreDbs()
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-tool-ergo-')) {
       throw new Error('unexpected cleanup path')
     }
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
-  await writeFile(join(root, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
-  const store = await CompanionStore.open(join(root, 'persona.json'))
+  const dbPath = join(root, 'avenlo-core.sqlite')
+  const store = await CompanionStore.open(dbPath)
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
@@ -50,7 +57,8 @@ async function createCompanionHarness() {
   const loop = await mountAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('companion-tool-ergo'), { provider: 'mock', model: 'mock' })
   await store.attachSession(agent.session.id)
-  const todos = new TodoStore(join(root, 'todos.json'))
+  const todos = new TodoStore(dbPath)
+  cleanups.push(async () => { todos.dispose(); store.dispose() })
   ctx.reflect.provide('avenloPetTodos', todos)
   const lifetime = new AbortController()
   const bridge = new CompanionGenerationBridge(ctx, store, lifetime.signal)

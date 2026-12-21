@@ -19,6 +19,196 @@ import { pickDefined } from './shared.ts'
 import type { PetNoticeActionHint } from './types.ts'
 import type { ProactiveFeedbackOutcome } from './inner-state-notices.ts'
 
+/**
+ * 统一事件驱动唤醒控制器：优先向宿主 `AttentionArbiter.registerWakeupTask` 注册合并唤醒任务，
+ * 通过显式状态字段 `nextWakeupDueAt` 保证到期时 `due <= nowMs` 真实触发，并在触发前后推进下一次时刻防止 `0ms` 空转；
+ * 独立单测缺少仲裁器时复用同一状态机挂单次 `setTimeout().unref()`，彻底消除盲 `setInterval` 空转。
+ */
+export class EventDrivenWakeupController {
+  private wakeupUnregister: (() => void) | undefined
+  private standaloneTimer: ReturnType<typeof setTimeout> | undefined
+  private nextWakeupDueAt: number | null = null
+  private pendingEarlierAt: number | null = null
+  private inDue = false
+  private disposed = false
+
+  constructor(
+    private readonly taskId: string,
+    private readonly intervalMs: number,
+    private readonly now: () => number,
+    private readonly resolveGate: () => AmbientAttentionGate | undefined,
+    private readonly computeTargetDueAt: (nowMs: number) => number | null,
+    private readonly onDue: (nowMs: number) => void | Promise<void>,
+  ) {}
+
+  private clearStandaloneTimerOnly(): void {
+    if (this.standaloneTimer === undefined) return
+    clearTimeout(this.standaloneTimer)
+    this.standaloneTimer = undefined
+  }
+
+  private resolveDueAt(nowMs: number): number | null {
+    if (this.disposed || this.intervalMs <= 0) {
+      this.nextWakeupDueAt = null
+      return null
+    }
+    const target = this.computeTargetDueAt(nowMs)
+    if (target === null || !Number.isFinite(target)) {
+      this.nextWakeupDueAt = null
+      return null
+    }
+    if (this.nextWakeupDueAt === null) {
+      this.nextWakeupDueAt = target
+    }
+    return this.nextWakeupDueAt
+  }
+
+  private isDisposed(): boolean {
+    return this.disposed
+  }
+
+  private takePendingEarlier(): number | null {
+    const requested = this.pendingEarlierAt
+    this.pendingEarlierAt = null
+    return requested
+  }
+
+  private async handleDue(firedAt: number): Promise<void> {
+    if (this.disposed || this.intervalMs <= 0) return
+    const baseNow = Number.isFinite(firedAt) ? firedAt : this.now()
+    this.inDue = true
+    this.pendingEarlierAt = null
+    this.nextWakeupDueAt = baseNow + this.intervalMs
+    try {
+      await this.onDue(baseNow)
+    } finally {
+      this.inDue = false
+      const requestedEarlier = this.takePendingEarlier()
+      if (this.isDisposed() || this.intervalMs <= 0) {
+        this.nextWakeupDueAt = null
+      } else {
+        const afterMs = Math.max(baseNow, this.now())
+        const target = this.computeTargetDueAt(afterMs)
+        if (target === null || !Number.isFinite(target)) {
+          this.nextWakeupDueAt = null
+        } else {
+          const nextAt = Math.max(afterMs + this.intervalMs, target)
+          this.nextWakeupDueAt = requestedEarlier !== null && requestedEarlier > afterMs
+            ? Math.min(nextAt, requestedEarlier)
+            : nextAt
+        }
+      }
+    }
+  }
+
+  /** 读取当前已排定的下一次唤醒时刻（仅供诊断与单测观测）。 */
+  nextDueAt(): number | null {
+    return this.nextWakeupDueAt
+  }
+
+  /** 请求不晚于 `targetAt` 的提前唤醒（例如回合结束或待结算事件），自动取较早值。 */
+  requestEarlier(targetAt: number): void {
+    if (this.disposed || this.intervalMs <= 0 || !Number.isFinite(targetAt)) return
+    if (this.inDue) {
+      this.pendingEarlierAt = this.pendingEarlierAt === null ? targetAt : Math.min(this.pendingEarlierAt, targetAt)
+      return
+    }
+    this.nextWakeupDueAt = this.nextWakeupDueAt === null ? targetAt : Math.min(this.nextWakeupDueAt, targetAt)
+    this.sync()
+  }
+
+  clearStandalone(): void {
+    this.clearStandaloneTimerOnly()
+    this.nextWakeupDueAt = null
+    this.pendingEarlierAt = null
+    this.resolveGate()?.rescheduleWakeups?.(this.now())
+  }
+
+  private armStandalone(nowMs = this.now()): void {
+    this.clearStandaloneTimerOnly()
+    if (this.disposed || this.intervalMs <= 0) return
+    const dueAt = this.resolveDueAt(nowMs)
+    if (dueAt === null) return
+    const delayMs = Math.max(1, Math.min(2_147_483_647, Math.ceil(dueAt - nowMs)))
+    const timer = setTimeout(() => {
+      if (this.standaloneTimer === timer) this.standaloneTimer = undefined
+      if (this.disposed) return
+      const firedAt = this.now()
+      const currentDue = this.resolveDueAt(firedAt)
+      if (currentDue === null) return
+      if (currentDue > firedAt) {
+        this.armStandalone(firedAt)
+        return
+      }
+      void this.handleDue(firedAt).finally(() => {
+        if (!this.disposed && this.wakeupUnregister === undefined) this.armStandalone()
+      })
+    }, delayMs)
+    timer.unref()
+    this.standaloneTimer = timer
+  }
+
+  /** 注册或刷新仲裁器合并唤醒（或独立单次定时器）。 */
+  sync(): void {
+    if (this.disposed || this.intervalMs <= 0) return
+    const nowMs = this.now()
+    if (!this.inDue) {
+      const target = this.computeTargetDueAt(nowMs)
+      if (target === null || !Number.isFinite(target)) {
+        this.nextWakeupDueAt = null
+      } else {
+        this.nextWakeupDueAt = this.nextWakeupDueAt === null ? target : Math.min(this.nextWakeupDueAt, target)
+      }
+    }
+    const gate = this.resolveGate()
+    if (gate?.registerWakeupTask !== undefined) {
+      this.clearStandaloneTimerOnly()
+      if (this.wakeupUnregister === undefined) {
+        this.wakeupUnregister = gate.registerWakeupTask(
+          this.taskId,
+          t => this.resolveDueAt(t),
+          t => this.handleDue(t),
+        )
+      } else {
+        gate.rescheduleWakeups?.(nowMs)
+      }
+      return
+    }
+    this.armStandalone(nowMs)
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.nextWakeupDueAt = null
+    this.pendingEarlierAt = null
+    this.clearStandaloneTimerOnly()
+    this.wakeupUnregister?.()
+    this.wakeupUnregister = undefined
+  }
+}
+
+/** 计算主动开聊引擎下次有意义的事件驱动唤醒时刻（`null` 表示无需唤醒）。 */
+export function computeProactiveWakeupAt(params: {
+  readonly nowMs: number
+  readonly intervalMs: number
+  readonly inactive: boolean
+  readonly enabled: boolean
+  readonly lastUserInteractionAt: number
+  readonly lastCheckinAt: number
+  readonly neglectedThresholdMs: number
+  readonly checkinGapMs: number
+  readonly pendingNoticeExpiryAt?: number
+  readonly immediateCheckPending?: boolean
+}): number | null {
+  if (params.inactive || params.intervalMs <= 0) return null
+  const candidates: number[] = [params.lastUserInteractionAt + params.neglectedThresholdMs]
+  if (params.pendingNoticeExpiryAt !== undefined) candidates.push(params.pendingNoticeExpiryAt)
+  if (params.enabled) candidates.push(Math.max(params.lastCheckinAt + params.checkinGapMs, params.lastUserInteractionAt + 90_000))
+  if (params.immediateCheckPending === true) candidates.push(params.nowMs + params.intervalMs)
+  return Math.max(params.nowMs + params.intervalMs, Math.min(...candidates))
+}
+
 export interface StoredLocalCalibration {
   cooldownMultiplier: number
   consecutiveNegative: number

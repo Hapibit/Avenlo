@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,10 +10,12 @@ import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
 import { bucketTutoringMinutes, renderTutoringAffectContext } from '../src/context.ts'
 import { CompanionStore, LEARNING_HIGHLIGHTS_DEBOUNCE_MS, RECENT_PET_MOMENT_TTL_MS } from '../src/store.ts'
+import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 class ScriptedDiaryAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
@@ -65,6 +67,7 @@ function systemPromptText(request: GenerateOptions): string {
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -73,6 +76,7 @@ afterEach(async () => {
 async function makeTempDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'avenlo-living-companion-'))
   cleanups.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + 'avenlo-living-companion-')) {
       throw new Error('unexpected temp dir')
     }
@@ -86,7 +90,7 @@ describe('avenlo-companion living companion extensions', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-11-24T12:00:00Z'))
     const dir = await makeTempDir()
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const signal = new AbortController().signal
     const sessionId = SessionId('petting-root')
     await store.attachSession(sessionId)
@@ -230,7 +234,6 @@ describe('avenlo-companion living companion extensions', () => {
       }),
     }
     const owner = ctx.extend({ invocation }).avenloCompanionUi
-    await owner.configureAutoSchedule(true, rootId, sig)
 
     adapter.replyText = (request) => {
       const promptText = request.messages.flatMap(m => m.content).map(p => (p.type === 'text' ? p.text : '')).join('\n')
@@ -253,7 +256,7 @@ describe('avenlo-companion living companion extensions', () => {
     }
 
     const eventsBeforeTick = rootAgent.session.snapshotEvents().length
-    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    await owner.configureAutoSchedule(true, rootId, sig)
     await vi.waitFor(() => {
       expect(generatedEvents).toContainEqual({ sessionId: rootId, kind: 'dayplan' })
       expect(generatedEvents).toContainEqual({ sessionId: rootId, kind: 'diary' })
@@ -261,18 +264,18 @@ describe('avenlo-companion living companion extensions', () => {
     expect(rootAgent.session.snapshotEvents().length).toBe(eventsBeforeTick)
   })
 
-  it('tracks transient 10m recentPetMoment across tail-slap/sulking/drink/soothe without ever mutating persona.json', async () => {
+  it('tracks transient 10m recentPetMoment across tail-slap/sulking/drink/soothe without ever mutating persona_base kv', async () => {
     vi.useFakeTimers()
     const startAt = new Date('2026-11-25T12:00:00Z').getTime()
     vi.setSystemTime(startAt)
     const dir = await makeTempDir()
-    const personaPath = join(dir, 'persona.json')
-    const store = await CompanionStore.open(personaPath)
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const store = await CompanionStore.open(dbPath)
     const sig = new AbortController().signal
     const sessionId = SessionId('moment-root')
     await store.attachSession(sessionId)
 
-    const initialPersonaRaw = await readFile(personaPath, 'utf8')
+    const initialPersonaRaw = readKvSnapshot(dbPath, ['persona_base'])[0]
     expect(store.getRecentPetMoment()).toBeUndefined()
 
     const tailSlapped = await store.recordPetInteraction(sessionId, 'tail-slap', () => true, sig)
@@ -302,12 +305,12 @@ describe('avenlo-companion living companion extensions', () => {
       summary: '刚刚喝了冰西瓜消火，心情好多了',
     })
 
-    // Still active at 9m 59s, automatically expires at 10m 00s without writing persona.json
+    // Still active at 9m 59s, automatically expires at 10m 00s without writing persona_base kv
     vi.advanceTimersByTime(10 * 60_000 - 1_000)
     expect(store.getRecentPetMoment()?.kind).toBe('drink')
     vi.advanceTimersByTime(1_000)
     expect(store.getRecentPetMoment()).toBeUndefined()
-    expect(await readFile(personaPath, 'utf8')).toBe(initialPersonaRaw)
+    expect(readKvSnapshot(dbPath, ['persona_base'])[0]).toBe(initialPersonaRaw)
   })
 
   it('keeps default expression context empty and injects sanitized L0 desktopPulse, recentPetMoment, and getLifeHeroSnapshot without duplicating memoryDigest', async () => {
@@ -677,7 +680,7 @@ describe('avenlo-companion living companion extensions', () => {
     vi.useFakeTimers()
     vi.setSystemTime(startNow)
     const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-continuity-'))
-    cleanups.push(async () => rm(root, { recursive: true, force: true }))
+    cleanups.push(async () => { closeAllCompanionCoreDbs(); await rm(root, { recursive: true, force: true }) })
     vi.stubEnv('DSH_HOME', root)
 
     const ctx = new Context()
@@ -726,20 +729,20 @@ describe('avenlo-companion living companion extensions', () => {
 
     await ctx.avenloCompanion.setVibePreset('normal-buddy', sig, { preserveSilent: true })
     expect(ctx.avenloCompanion.silent()).toBe(true)
-    const persisted = JSON.parse(await readFile(join(root, 'avenlo', 'companion', 'persona.json'), 'utf8')) as {
+    const persisted = JSON.parse(readKvSnapshot(join(root, 'avenlo', 'avenlo-core.sqlite'), ['persona_base'])[0]!) as {
       persona?: { silent?: boolean }
     }
     expect(persisted.persona?.silent).toBe(true)
   })
 
-  it('persists learningHighlights up to 16 entries across store reopen and sanitizes legacy or dirty files', async () => {
+  it('persists learningHighlights up to 16 entries across store reopen and sanitizes dirty kv rows', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-companion-highlights-persist-'))
-    cleanups.push(() => rm(dir, { recursive: true, force: true }))
-    const personaPath = join(dir, 'persona.json')
+    cleanups.push(async () => { closeAllCompanionCoreDbs(); await rm(dir, { recursive: true, force: true }) })
+    const dbPath = join(dir, 'avenlo-core.sqlite')
     const sig = new AbortController().signal
     const baseNow = Date.UTC(2026, 10, 29, 8, 0, 0)
 
-    const store = await CompanionStore.open(personaPath)
+    const store = await CompanionStore.open(dbPath)
     const rootId = SessionId('root-learn-persist')
     await store.attachSession(rootId)
 
@@ -762,24 +765,24 @@ describe('avenlo-companion living companion extensions', () => {
     await store.setSilent(true, sig)
     await store.setSilent(false, sig)
 
-    const reopened = await CompanionStore.open(personaPath)
+    const reopened = await CompanionStore.open(dbPath)
     const hero = reopened.lifeHeroSnapshot(undefined, baseNow + 200_000)
     expect(hero.recentLearningHighlights).toHaveLength(16)
     expect(hero.recentLearningHighlights?.[0]?.topic).toBe('知识点-18')
     expect(hero.recentLearningHighlights?.[15]?.topic).toBe('知识点-03')
     expect(hero.recentLearningHighlights?.some(item => item.topic === '知识点-01')).toBe(false)
 
-    // Legacy persona.json without learningHighlights opens cleanly with empty highlights
-    const rawDoc = JSON.parse(await readFile(personaPath, 'utf8')) as Record<string, unknown>
-    delete rawDoc.learningHighlights
-    await writeFile(personaPath, `${JSON.stringify(rawDoc, null, 2)}\n`, 'utf8')
-    const legacyReopened = await CompanionStore.open(personaPath)
+    // Missing learning_highlights kv opens cleanly with empty highlights
+    store.coreDb().withImmediateTx((_db, prepare) => {
+      prepare("DELETE FROM companion_kv WHERE key = 'learning_highlights'").run()
+    })
+    const legacyReopened = await CompanionStore.open(dbPath)
     expect(legacyReopened.lifeHeroSnapshot(undefined, baseNow).recentLearningHighlights).toBeUndefined()
 
-    // Dirty/credential-bearing/overlong entries in persisted file are safely sanitized on open
-    const dirtyDoc = {
-      ...rawDoc,
-      learningHighlights: [
+    // Dirty/credential-bearing/overlong entries in persisted kv are safely sanitized on open
+    writeRawKv(dbPath, 'learning_highlights', JSON.stringify({
+      format: 1,
+      items: [
         { topic: 'Authorization: Bearer sk-secret123456', kind: 'aha', at: baseNow },
         { topic: '有效主题\n\t示例', title: 'Authorization: Bearer sk-secret123456', kind: 'aha', at: baseNow + 1_000 },
         { topic: '超长'.repeat(25), title: '标题'.repeat(30), kind: 'explored', at: baseNow + 2_000 },
@@ -788,9 +791,8 @@ describe('avenlo-companion living companion extensions', () => {
         null,
         'not-an-object',
       ],
-    }
-    await writeFile(personaPath, `${JSON.stringify(dirtyDoc, null, 2)}\n`, 'utf8')
-    const sanitizedReopened = await CompanionStore.open(personaPath)
+    }))
+    const sanitizedReopened = await CompanionStore.open(dbPath)
     const sanitized = sanitizedReopened.lifeHeroSnapshot(undefined, baseNow + 5_000).recentLearningHighlights ?? []
     expect(sanitized).toHaveLength(2)
     expect(sanitized[0]).toEqual({
@@ -804,12 +806,12 @@ describe('avenlo-companion living companion extensions', () => {
 
   it('protects unresolved confused highlights from explored downgrade until resolved by aha', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-companion-confused-guard-'))
-    cleanups.push(() => rm(dir, { recursive: true, force: true }))
-    const personaPath = join(dir, 'persona.json')
+    cleanups.push(async () => { closeAllCompanionCoreDbs(); await rm(dir, { recursive: true, force: true }) })
+    const dbPath = join(dir, 'avenlo-core.sqlite')
     const baseNow = Date.UTC(2026, 10, 29, 9, 0, 0)
     const rootId = SessionId('root-confused-guard')
 
-    const store = await CompanionStore.open(personaPath)
+    const store = await CompanionStore.open(dbPath)
     cleanups.push(() => {
       store.dispose()
       return Promise.resolve()
@@ -840,20 +842,20 @@ describe('avenlo-companion living companion extensions', () => {
     ])
 
     await store.flushLearningHighlights()
-    const persisted = JSON.parse(await readFile(personaPath, 'utf8')) as {
-      learningHighlights?: { topic: string; kind: string }[]
+    const persisted = JSON.parse(readKvSnapshot(dbPath, ['learning_highlights'])[0]!) as {
+      items?: { topic: string; kind: string }[]
     }
-    expect(persisted.learningHighlights?.[0]).toMatchObject({ topic: '双指针收口', kind: 'aha' })
+    expect(persisted.items?.[0]).toMatchObject({ topic: '双指针收口', kind: 'aha' })
   })
 
   it('debounces rapid learningHighlights writes, flushes immediately on demand, and cleans timers on dispose', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-companion-highlights-debounce-'))
-    cleanups.push(() => rm(dir, { recursive: true, force: true }))
-    const personaPath = join(dir, 'persona.json')
+    cleanups.push(async () => { closeAllCompanionCoreDbs(); await rm(dir, { recursive: true, force: true }) })
+    const dbPath = join(dir, 'avenlo-core.sqlite')
     const baseNow = Date.UTC(2026, 10, 29, 10, 0, 0)
     const rootId = SessionId('root-debounce')
 
-    const store = await CompanionStore.open(personaPath)
+    const store = await CompanionStore.open(dbPath)
     await store.attachSession(rootId)
 
     // Burst of 3 signals should be debounced and not written immediately before the debounce window
@@ -861,15 +863,15 @@ describe('avenlo-companion living companion extensions', () => {
     store.recordLearningSignal(rootId, { kind: 'confused', topic: '哈希冲突' }, baseNow + 1_000)
     store.recordLearningSignal(rootId, { kind: 'aha', topic: '拉链法' }, baseNow + 2_000)
 
-    const beforeFlush = JSON.parse(await readFile(personaPath, 'utf8')) as { learningHighlights?: unknown[] }
-    expect(beforeFlush.learningHighlights).toBeUndefined()
+    const beforeFlush = JSON.parse(readKvSnapshot(dbPath, ['learning_highlights'])[0] ?? '{"items":[]}') as { items?: unknown[] }
+    expect(beforeFlush.items).toEqual([])
 
     // Explicit flush cancels timer and commits all latest highlights immediately
     await store.flushLearningHighlights()
-    const afterFlush = JSON.parse(await readFile(personaPath, 'utf8')) as {
-      learningHighlights?: { topic: string; kind: string }[]
+    const afterFlush = JSON.parse(readKvSnapshot(dbPath, ['learning_highlights'])[0]!) as {
+      items?: { topic: string; kind: string }[]
     }
-    expect(afterFlush.learningHighlights?.map(item => `${item.topic}:${item.kind}`)).toEqual([
+    expect(afterFlush.items?.map(item => `${item.topic}:${item.kind}`)).toEqual([
       '拉链法:aha',
       '哈希冲突:confused',
     ])
@@ -878,15 +880,15 @@ describe('avenlo-companion living companion extensions', () => {
     store.recordLearningSignal(rootId, { kind: 'explored', topic: '销毁后不应落盘' }, baseNow + 5_000)
     store.dispose()
     await new Promise(resolveDelay => setTimeout(resolveDelay, LEARNING_HIGHLIGHTS_DEBOUNCE_MS + 80))
-    const afterDispose = JSON.parse(await readFile(personaPath, 'utf8')) as {
-      learningHighlights?: { topic: string }[]
+    const afterDispose = JSON.parse(readKvSnapshot(dbPath, ['learning_highlights'])[0]!) as {
+      items?: { topic: string }[]
     }
-    expect(afterDispose.learningHighlights?.some(item => item.topic === '销毁后不应落盘')).toBe(false)
+    expect(afterDispose.items?.some(item => item.topic === '销毁后不应落盘')).toBe(false)
   })
 
   it('exposes learningHighlights on avenloCompanion service and broadcasts learning updates without blocking on disk flush', async () => {
     const home = await mkdtemp(join(tmpdir(), 'avenlo-companion-service-highlights-'))
-    cleanups.push(() => rm(home, { recursive: true, force: true }))
+    cleanups.push(async () => { closeAllCompanionCoreDbs(); await rm(home, { recursive: true, force: true }) })
     vi.stubEnv('DSH_HOME', home)
 
     const ctx = new Context()
@@ -959,12 +961,12 @@ describe('avenlo-companion living companion extensions', () => {
 
   it('persists and restores optional context anchors on learningHighlights and sanitizes dirty anchor fields', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-companion-highlights-anchors-'))
-    cleanups.push(() => rm(dir, { recursive: true, force: true }))
-    const personaPath = join(dir, 'persona.json')
+    cleanups.push(async () => { closeAllCompanionCoreDbs(); await rm(dir, { recursive: true, force: true }) })
+    const dbPath = join(dir, 'avenlo-core.sqlite')
     const baseNow = Date.UTC(2026, 10, 29, 12, 0, 0)
     const rootId = SessionId('root-anchor-session')
 
-    const store = await CompanionStore.open(personaPath)
+    const store = await CompanionStore.open(dbPath)
     cleanups.push(() => {
       store.dispose()
       return Promise.resolve()
@@ -991,7 +993,7 @@ describe('avenlo-companion living companion extensions', () => {
     )
     await store.flushLearningHighlights()
 
-    const reopened = await CompanionStore.open(personaPath)
+    const reopened = await CompanionStore.open(dbPath)
     cleanups.push(() => {
       reopened.dispose()
       return Promise.resolve()
@@ -1009,13 +1011,13 @@ describe('avenlo-companion living companion extensions', () => {
       },
     ])
 
-    // Dirty/credential-bearing/invalid anchor fields on disk are safely dropped without discarding valid highlight
-    const rawDoc = JSON.parse(await readFile(personaPath, 'utf8')) as Record<string, unknown>
-    await writeFile(
-      personaPath,
-      `${JSON.stringify({
-        ...rawDoc,
-        learningHighlights: [
+    // Dirty/credential-bearing/invalid anchor fields in kv are safely dropped without discarding valid highlight
+    writeRawKv(
+      dbPath,
+      'learning_highlights',
+      JSON.stringify({
+        format: 1,
+        items: [
           {
             topic: '锚点清洗验证',
             kind: 'explored',
@@ -1033,10 +1035,9 @@ describe('avenlo-companion living companion extensions', () => {
             sourceDoc: { path: 'Authorization: Bearer sk-secret123456', page: 3 },
           },
         ],
-      }, null, 2)}\n`,
-      'utf8',
+      }),
     )
-    const sanitizedStore = await CompanionStore.open(personaPath)
+    const sanitizedStore = await CompanionStore.open(dbPath)
     cleanups.push(() => {
       sanitizedStore.dispose()
       return Promise.resolve()
@@ -1095,7 +1096,7 @@ describe('avenlo-companion living companion extensions', () => {
 
   it('increments lifeRevision on recordPetInteraction and restores bodyRollback if recordInteractionCount fails', async () => {
     const dir = await makeTempDir()
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const sig = new AbortController().signal
     const sessionId = SessionId('pet-rollback-root')
     await store.attachSession(sessionId)
@@ -1106,10 +1107,10 @@ describe('avenlo-companion living companion extensions', () => {
     expect(revAfterSuccess.life).toBe(revBefore.life + 1)
     expect(revAfterSuccess.mood).toBeGreaterThan(revBefore.mood)
 
-    const restoreSpy = vi.spyOn(HomeBodyStore.prototype, 'restoreRollbackState')
+    const resyncSpy = vi.spyOn(HomeBodyStore.prototype, 'resyncFromDb')
     vi.spyOn(HomeBodyStore.prototype, 'recordInteractionCount').mockRejectedValueOnce(new Error('disk error'))
     await expect(store.recordPetInteraction(sessionId, 'tail-slap', () => true, sig)).rejects.toThrow('disk error')
-    expect(restoreSpy).toHaveBeenCalledTimes(1)
+    expect(resyncSpy).toHaveBeenCalledTimes(1)
     expect(store.contextRevisions(sessionId).life).toBe(revAfterSuccess.life)
   })
 })

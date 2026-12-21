@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { AttentionGate } from '../../companion/src/attention-gate.ts'
+import { AttentionGate } from '../../companion/src/attention-arbiter.ts'
 import {
   buildLiveAmbientContext,
   dispatchReplannedAmbientQueue,

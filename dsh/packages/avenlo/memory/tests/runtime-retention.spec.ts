@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -14,7 +14,7 @@ import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import * as teaching from '@deepseek-ai/dsh-system-prompt/teaching-policy'
 import * as memory from '../src/index.ts'
-import { parseRecent } from '../src/durable.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 const runtimeText = (request: GenerateOptions) => {
   const message = request.messages.findLast(item => item.role === 'user' && item.source?.kind === 'runtime-context')
@@ -163,7 +163,7 @@ it('reprojects shadowed required recent context and releases prepared same-sessi
     expect(head?.type).toBe('system/message')
     expect(JSON.stringify(head)).toContain(teaching.TEACHING_POLICY_TEXT.split('\n')[1]!)
     await h.ctx.fiber.dispose()
-    const disk = parseRecent(JSON.parse(await readFile(join(h.root, 'avenlo', 'memory', 'recent.json'), 'utf8')))
+    const disk = readCoreMemoryDoc(join(h.root, 'avenlo')).recent
     const note = disk.notes.find(item => item.text === 'reader-note-prepared-before-shadow')
     expect(note?.shadowedSeqs.length).toBeGreaterThan(0)
   } finally { await h.cleanup() }

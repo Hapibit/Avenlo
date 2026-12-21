@@ -148,41 +148,164 @@ export function findUnknownCastViolations(file: string, source: string): AvenloI
   return findUnknownCastViolationsFromAst(norm, sf)
 }
 
-function isTrivialNoopExpression(expr: ts.Expression): boolean {
-  const inner = unwrapParens(expr)
-  if (inner.kind === ts.SyntaxKind.NullKeyword) return true
-  if (ts.isIdentifier(inner) && inner.text === 'undefined') return true
-  if (ts.isVoidExpression(inner)) {
-    const arg = unwrapParens(inner.expression)
-    return ts.isNumericLiteral(arg) || (ts.isIdentifier(arg) && arg.text === 'undefined')
+function isAssignmentOperatorKind(kind: ts.SyntaxKind): boolean {
+  return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
+}
+
+function unwrapTypeWrappers(expr: ts.Expression): ts.Expression {
+  let cur = unwrapParens(expr)
+  while (
+    ts.isAsExpression(cur)
+    || ts.isTypeAssertionExpression(cur)
+    || ts.isSatisfiesExpression(cur)
+    || ts.isNonNullExpression(cur)
+  ) {
+    cur = unwrapParens(cur.expression)
+  }
+  return cur
+}
+
+function isSideEffectFreeExpression(expr: ts.Expression): boolean {
+  const inner = unwrapTypeWrappers(expr)
+  if (
+    ts.isLiteralExpression(inner)
+    || inner.kind === ts.SyntaxKind.NullKeyword
+    || inner.kind === ts.SyntaxKind.TrueKeyword
+    || inner.kind === ts.SyntaxKind.FalseKeyword
+    || inner.kind === ts.SyntaxKind.ThisKeyword
+    || ts.isIdentifier(inner)
+  ) {
+    return true
+  }
+  if (ts.isVoidExpression(inner)) return isSideEffectFreeExpression(inner.expression)
+  if (ts.isPrefixUnaryExpression(inner)) {
+    return inner.operator !== ts.SyntaxKind.PlusPlusToken
+      && inner.operator !== ts.SyntaxKind.MinusMinusToken
+      && isSideEffectFreeExpression(inner.operand)
+  }
+  if (ts.isArrayLiteralExpression(inner)) {
+    return inner.elements.every(el =>
+      ts.isOmittedExpression(el) || (!ts.isSpreadElement(el) && isSideEffectFreeExpression(el)),
+    )
+  }
+  if (ts.isObjectLiteralExpression(inner)) {
+    return inner.properties.every(prop =>
+      ts.isShorthandPropertyAssignment(prop)
+      || (ts.isPropertyAssignment(prop)
+        && !ts.isComputedPropertyName(prop.name)
+        && isSideEffectFreeExpression(prop.initializer)),
+    )
+  }
+  if (ts.isTemplateExpression(inner)) {
+    return inner.templateSpans.every(span => isSideEffectFreeExpression(span.expression))
+  }
+  if (ts.isPropertyAccessExpression(inner)) return isSideEffectFreeExpression(inner.expression)
+  if (ts.isElementAccessExpression(inner)) {
+    return isSideEffectFreeExpression(inner.expression) && isSideEffectFreeExpression(inner.argumentExpression)
+  }
+  if (ts.isBinaryExpression(inner)) {
+    return !isAssignmentOperatorKind(inner.operatorToken.kind)
+      && isSideEffectFreeExpression(inner.left)
+      && isSideEffectFreeExpression(inner.right)
+  }
+  if (ts.isConditionalExpression(inner)) {
+    return isSideEffectFreeExpression(inner.condition)
+      && isSideEffectFreeExpression(inner.whenTrue)
+      && isSideEffectFreeExpression(inner.whenFalse)
   }
   return false
 }
 
-function isSilentCatchBlock(block: ts.Block): boolean {
-  if (block.statements.length === 0) return true
-  if (block.statements.length === 1) {
-    const stmt = block.statements[0]
-    if (stmt === undefined) return true
-    if (ts.isEmptyStatement(stmt)) return true
-    if (ts.isExpressionStatement(stmt) && isTrivialNoopExpression(stmt.expression)) return true
+function isPureVoidNoopExpression(expr: ts.Expression): boolean {
+  const inner = unwrapTypeWrappers(expr)
+  return ts.isVoidExpression(inner) && isSideEffectFreeExpression(inner.expression)
+}
+
+function isLegacyVoidZeroOrUndefined(expr: ts.Expression): boolean {
+  const inner = unwrapTypeWrappers(expr)
+  if (!ts.isVoidExpression(inner)) return false
+  const arg = unwrapTypeWrappers(inner.expression)
+  return ts.isNumericLiteral(arg) || (ts.isIdentifier(arg) && arg.text === 'undefined')
+}
+
+function classifyTrivialReturnExpression(
+  expr: ts.Expression,
+  catchParamName?: string,
+): 'empty-block' | 'silent-return' | undefined {
+  const inner = unwrapTypeWrappers(expr)
+  if (inner.kind === ts.SyntaxKind.NullKeyword) return 'silent-return'
+  if (ts.isIdentifier(inner) && inner.text === 'undefined') return 'silent-return'
+  if (isPureVoidNoopExpression(inner)) {
+    const arg = ts.isVoidExpression(inner) ? unwrapTypeWrappers(inner.expression) : undefined
+    if (catchParamName !== undefined && arg !== undefined && ts.isIdentifier(arg) && arg.text === catchParamName) {
+      return 'empty-block'
+    }
+    return isLegacyVoidZeroOrUndefined(inner) ? 'silent-return' : 'empty-block'
+  }
+  return undefined
+}
+
+function isTrivialNoopStatementExpression(expr: ts.Expression, catchParamName?: string): boolean {
+  const inner = unwrapTypeWrappers(expr)
+  if (isPureVoidNoopExpression(inner)) return true
+  if (catchParamName !== undefined && ts.isIdentifier(inner) && inner.text === catchParamName) return true
+  return isSideEffectFreeExpression(inner)
+}
+
+function isSilentCatchStatement(stmt: ts.Statement, catchParamName?: string): boolean {
+  if (ts.isEmptyStatement(stmt)) return true
+  if (ts.isBlock(stmt)) return isSilentCatchBlock(stmt, catchParamName)
+  if (ts.isExpressionStatement(stmt)) {
+    return isTrivialNoopStatementExpression(stmt.expression, catchParamName)
   }
   return false
+}
+
+function isSilentCatchBlock(block: ts.Block, catchParamName?: string): boolean {
+  return block.statements.every(stmt => isSilentCatchStatement(stmt, catchParamName))
+}
+
+function collectStandalonePureVoidNoopLines(sf: ts.SourceFile, block: ts.Block): number[] {
+  const lines: number[] = []
+  const walkStmt = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isCatchClause(node)) return
+    if (
+      ts.isCallExpression(node)
+      && ts.isPropertyAccessExpression(node.expression)
+      && node.expression.name.text === 'catch'
+    ) {
+      return
+    }
+    if (ts.isExpressionStatement(node) && isPureVoidNoopExpression(node.expression)) {
+      lines.push(lineOf(sf, node))
+      return
+    }
+    ts.forEachChild(node, walkStmt)
+  }
+  for (const stmt of block.statements) walkStmt(stmt)
+  return lines
+}
+
+function extractFirstCatchParamName(handler: ts.ArrowFunction | ts.FunctionExpression): string | undefined {
+  const firstParamName = handler.parameters[0]?.name
+  return firstParamName !== undefined && ts.isIdentifier(firstParamName) ? firstParamName.text : undefined
 }
 
 function isSilentPromiseCatchHandler(handler: ts.Expression | undefined): 'empty-block' | 'silent-return' | undefined {
   if (handler === undefined || (!ts.isArrowFunction(handler) && !ts.isFunctionExpression(handler))) return undefined
+  const catchParamName = extractFirstCatchParamName(handler)
   if (ts.isBlock(handler.body)) {
-    if (isSilentCatchBlock(handler.body)) return 'empty-block'
+    if (isSilentCatchBlock(handler.body, catchParamName)) return 'empty-block'
     if (handler.body.statements.length === 1) {
       const stmt = handler.body.statements[0]
       if (stmt !== undefined && ts.isReturnStatement(stmt)) {
-        if (stmt.expression === undefined || isTrivialNoopExpression(stmt.expression)) return 'silent-return'
+        if (stmt.expression === undefined) return 'silent-return'
+        return classifyTrivialReturnExpression(stmt.expression, catchParamName)
       }
     }
     return undefined
   }
-  return isTrivialNoopExpression(handler.body) ? 'silent-return' : undefined
+  return classifyTrivialReturnExpression(handler.body, catchParamName)
 }
 
 /** Options controlling whether legacy `.catch(() => undefined)` counts are ratcheted per file. */
@@ -204,13 +327,26 @@ export function findEmptyCatchViolationsFromAst(
   const silentPromiseViolations: AvenloInvariantViolation[] = []
 
   const visit = (node: ts.Node): void => {
-    if (ts.isCatchClause(node) && isSilentCatchBlock(node.block)) {
-      violations.push({
-        file: norm,
-        line: lineOf(sf, node),
-        rule: 'no-empty-catch-in-avenlo',
-        what: 'Avenlo source must not swallow errors in an empty or no-op catch block; log or narrow error codes explicitly',
-      })
+    if (ts.isCatchClause(node)) {
+      const declName = node.variableDeclaration?.name
+      const catchParamName = declName !== undefined && ts.isIdentifier(declName) ? declName.text : undefined
+      if (isSilentCatchBlock(node.block, catchParamName)) {
+        violations.push({
+          file: norm,
+          line: lineOf(sf, node),
+          rule: 'no-empty-catch-in-avenlo',
+          what: 'Avenlo source must not swallow errors in an empty or no-op catch block; log or narrow error codes explicitly',
+        })
+      } else {
+        for (const noopLine of collectStandalonePureVoidNoopLines(sf, node.block)) {
+          violations.push({
+            file: norm,
+            line: noopLine,
+            rule: 'no-empty-catch-in-avenlo',
+            what: 'Avenlo source must not place pure `void <expr>` no-op suppression statements inside catch blocks; log or narrow error codes explicitly',
+          })
+        }
+      }
     } else if (
       ts.isCallExpression(node)
       && ts.isPropertyAccessExpression(node.expression)
@@ -232,6 +368,19 @@ export function findEmptyCatchViolationsFromAst(
           rule: 'no-empty-catch-in-avenlo',
           what: 'Avenlo source must not swallow rejections with .catch(() => undefined | null | void 0); narrow expected error codes or log explicitly',
         })
+      } else if (
+        handler !== undefined
+        && (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler))
+        && ts.isBlock(handler.body)
+      ) {
+        for (const noopLine of collectStandalonePureVoidNoopLines(sf, handler.body)) {
+          violations.push({
+            file: norm,
+            line: noopLine,
+            rule: 'no-empty-catch-in-avenlo',
+            what: 'Avenlo source must not place pure `void <expr>` no-op suppression statements inside .catch() blocks; log or narrow error codes explicitly',
+          })
+        }
       }
     }
     ts.forEachChild(node, visit)

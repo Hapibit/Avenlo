@@ -4,18 +4,12 @@
  * extracted from {@link PetStore}. Strictly acyclic: never imports `store.ts`.
  */
 import { randomUUID } from 'node:crypto'
-import { watch, type FSWatcher } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { basename, dirname } from 'node:path'
-import { setTimeout as wait } from 'node:timers/promises'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ValidatedAppearance } from './appearance.ts'
 import type { PetAssets } from './assets.ts'
 import {
-  backupFormat1,
   initialCollection,
   LEGACY_PET_ID,
   parseCollection,
@@ -23,8 +17,9 @@ import {
   type PetCollectionRead,
   type PetCollectionState,
 } from './collection.ts'
+import type { PetCoreDb } from './core-db-client.ts'
 import { PlaybackStore } from './playback.ts'
-import { pickDefined } from './shared.ts'
+import { isRecord, pickDefined } from './shared.ts'
 import {
   applyMoodLabel as sanitizeMoodLabel,
   buildStartupGreeting,
@@ -194,18 +189,46 @@ async function loadCollectionAppearances(
   return result
 }
 
+/** Read raw `payload_json` from `pet_state` (`singleton = 1`), or `undefined` when uninitialized. */
+export function readPetStatePayload(coreDb: PetCoreDb): string | undefined {
+  return coreDb.withRead((_db, prepare) => {
+    const row = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get()
+    return isRecord(row) && typeof row['payload_json'] === 'string' ? row['payload_json'] : undefined
+  }, undefined)
+}
+
+/** Write validated collection JSON into `pet_state` (`singleton = 1`) inside a `BEGIN IMMEDIATE` tx. */
+export function writePetStatePayload(
+  coreDb: PetCoreDb,
+  revision: number,
+  payloadJson: string,
+  expectedPrevious?: string,
+): void {
+  coreDb.withImmediateTx((_db, prepare) => {
+    if (expectedPrevious !== undefined) {
+      const current = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get()
+      const currentPayload = isRecord(current) && typeof current['payload_json'] === 'string' ? current['payload_json'] : undefined
+      if (currentPayload !== expectedPrevious) {
+        throw new Error('pet: collection revision conflict')
+      }
+    }
+    prepare(
+      `INSERT INTO pet_state (singleton, revision, payload_json, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(singleton) DO UPDATE SET
+         revision = excluded.revision,
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+    ).run(revision, payloadJson, Date.now())
+  })
+}
+
 /**
- * Load, migrate (format-1 -> format-2), or auto-provision the durable pet collection on disk
- * while holding the state file lock.
- * @param path - Absolute path to the persisted collection JSON file.
- * @param autoProvisionBuiltin - Whether to install and select the built-in appearance on fresh setups.
- * @param limits - Resolved bounded collection and snapshot limits.
- * @param assets - Appearance asset store used to load or install assets.
- * @param signal - Cancellation signal for disk and asset I/O.
- * @returns Loaded collection state, appearance map, serialized bytes, and disk commit callback.
+ * Load or auto-provision the durable pet collection inside `avenlo-core.sqlite` (`pet_state`).
+ * Zero legacy JSON or format-1 migration fallback.
  */
-export async function loadOrInitializeCollectionOnDisk(
-  path: string,
+export async function loadOrInitializeCollectionInCoreDb(
+  coreDb: PetCoreDb,
   autoProvisionBuiltin: boolean,
   limits: PetLimits,
   assets: PetAssets,
@@ -213,14 +236,11 @@ export async function loadOrInitializeCollectionOnDisk(
 ): Promise<{
   readonly collection: PetCollectionState
   readonly appearances: Map<PetId, ValidatedAppearance | null>
-  readonly bytes: Buffer
-  readonly commitDisk: () => Promise<void>
+  readonly payloadJson: string
+  readonly commitDb: () => void
 }> {
-  let raw: Buffer
-  try {
-    raw = await readFile(path)
-  } catch (error) {
-    if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT')) throw error
+  const raw = readPetStatePayload(coreDb)
+  if (raw === undefined) {
     const initial = initialCollection()
     let defaultAppearance: ValidatedAppearance | null = null
     if (autoProvisionBuiltin) {
@@ -230,22 +250,24 @@ export async function loadOrInitializeCollectionOnDisk(
         initial.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, defaultAppearance)
       }
     }
-    const bytes = Buffer.from(JSON.stringify(initial.state) + '\n')
+    const payloadJson = JSON.stringify(initial.state)
     return {
       collection: initial.state,
       appearances: new Map([[LEGACY_PET_ID, defaultAppearance]]),
-      bytes,
-      commitDisk: async () => {
-        await writeFileAtomic(path, bytes, { mode: 0o600, dirMode: 0o700 })
+      payloadJson,
+      commitDb: () => {
+        coreDb.withImmediateTx((_db, prepare) => {
+          const existing = prepare('SELECT payload_json FROM pet_state WHERE singleton = 1').get()
+          if (existing !== undefined) return
+          prepare(
+            'INSERT INTO pet_state (singleton, revision, payload_json, updated_at) VALUES (1, ?, ?, ?)',
+          ).run(initial.state.revision, payloadJson, Date.now())
+        })
       },
     }
   }
-  const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw))
-  const input = object(decoded)
-  const migrated = input.format === 1
-  const collection = migrated
-    ? parseCollection({ format: 2, revision: 0, pets: { [LEGACY_PET_ID]: input } }, limits)
-    : parseCollection(decoded, limits)
+  const decoded: unknown = JSON.parse(raw)
+  const collection = parseCollection(decoded, limits)
   const petKeys = Object.keys(collection.state.pets)
   const seedPet = collection.state.pets[LEGACY_PET_ID]
   const untouchedDefault = autoProvisionBuiltin
@@ -257,14 +279,13 @@ export async function loadOrInitializeCollectionOnDisk(
   if (untouchedDefault && seedPet.appearance === null && !seedPet.enabled) {
     const builtin = await assets.installBuiltin(signal)
     collection.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, builtin)
-    const provisionedBytes = Buffer.from(JSON.stringify(collection.state) + '\n')
+    const provisionedPayload = JSON.stringify(collection.state)
     return {
       collection: collection.state,
       appearances: new Map([[LEGACY_PET_ID, builtin]]),
-      bytes: provisionedBytes,
-      commitDisk: async () => {
-        if (migrated) await backupFormat1(path, raw)
-        await writeFileAtomic(path, provisionedBytes, { mode: 0o600, dirMode: 0o700 })
+      payloadJson: provisionedPayload,
+      commitDb: () => {
+        writePetStatePayload(coreDb, collection.state.revision, provisionedPayload, raw)
       },
     }
   }
@@ -277,15 +298,13 @@ export async function loadOrInitializeCollectionOnDisk(
     collection.state.pets[LEGACY_PET_ID] = withStage
     rawPets[LEGACY_PET_ID] = { ...object(rawPets[LEGACY_PET_ID]), growth: withStage.growth }
   }
-  const changed = migrated || addStage
-  const bytes = changed ? Buffer.from(JSON.stringify({ ...collection.state, pets: rawPets }) + '\n') : raw
+  const payloadJson = addStage ? JSON.stringify({ ...collection.state, pets: rawPets }) : raw
   return {
     collection: collection.state,
     appearances,
-    bytes,
-    commitDisk: async () => {
-      if (migrated) await backupFormat1(path, raw)
-      if (changed) await writeFileAtomic(path, bytes, { mode: 0o600, dirMode: 0o700 })
+    payloadJson,
+    commitDb: () => {
+      if (addStage) writePetStatePayload(coreDb, collection.state.revision, payloadJson, raw)
     },
   }
 }
@@ -840,101 +859,6 @@ export class PetWorkTracker {
       this.workExpiryTimer = undefined
     }
     this.workHasTodoTask.clear()
-  }
-}
-
-const WATCHER_RETRY_MS = [100, 250, 500] as const
-const WATCHER_POLL_MS = 5000
-const STATE_READ_RETRY_MS = [25, 50, 100] as const
-const TRANSIENT_READ_ERRORS = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE', 'ENOENT', 'EPERM'])
-
-/**
- * Check whether a filesystem error code represents a transient retryable read error.
- * @param error - Caught error value from file I/O.
- * @returns `true` if the error code is a transient lock/open race code.
- */
-export function isTransientReadError(error: unknown): boolean {
-  return error instanceof Error && 'code' in error && typeof error.code === 'string' && TRANSIENT_READ_ERRORS.has(error.code)
-}
-
-/**
- * Read raw pet state bytes with short bounded backoff for transient Windows/POSIX lock races.
- * @param path - Absolute path to the persisted collection JSON file.
- * @param signal - Cancellation signal aborting pending retries.
- * @returns Raw file contents buffer.
- */
-export async function readStateBytesWithRetry(path: string, signal: AbortSignal): Promise<Buffer> {
-  let retries = 0
-  while (true) {
-    signal.throwIfAborted()
-    try { return await readFile(path, { signal }) }
-    catch (error) {
-      const delay = STATE_READ_RETRY_MS[retries++]
-      if (delay === undefined || !isTransientReadError(error)) throw error
-      await wait(delay, undefined, { signal })
-    }
-  }
-}
-
-/** Manages the non-persistent directory `FSWatcher` with bounded retry/polling recovery. */
-export class PetFileWatcher {
-  private watcher: FSWatcher | undefined
-  private watcherTimer: ReturnType<typeof setTimeout> | undefined
-  private watcherRetries = 0
-
-  constructor(
-    private readonly path: string,
-    private readonly isActive: () => boolean,
-    private readonly onChange: () => void,
-  ) {}
-
-  /** Start watching the durable pet state file directory. */
-  start(): void {
-    if (!this.isActive()) return
-    const expected = basename(this.path)
-    const openedAt = performance.now()
-    try {
-      const watcher = watch(dirname(this.path), { persistent: false }, (_event, filename) => {
-        if (this.watcher !== watcher) return
-        if (filename !== null) {
-          const actual = process.platform === 'win32' ? filename.toLowerCase() : filename
-          const target = process.platform === 'win32' ? expected.toLowerCase() : expected
-          if (actual !== target && !(actual.startsWith(`${target}.`) && actual.endsWith('.tmp'))) return
-        }
-        this.onChange()
-      })
-      this.watcher = watcher
-      watcher.on('error', () => {
-        if (this.watcher !== watcher) return
-        this.stop()
-        if (performance.now() - openedAt >= WATCHER_POLL_MS) this.watcherRetries = 0
-        this.scheduleRecovery()
-      })
-    } catch {
-      this.scheduleRecovery()
-    }
-  }
-
-  private scheduleRecovery(): void {
-    if (!this.isActive()) return
-    const delay = WATCHER_RETRY_MS[this.watcherRetries]
-    if (delay !== undefined) this.watcherRetries++
-    this.watcherTimer = setTimeout(() => {
-      this.watcherTimer = undefined
-      this.onChange()
-      if (delay !== undefined) this.start()
-      else this.scheduleRecovery()
-    }, delay ?? WATCHER_POLL_MS)
-    this.watcherTimer.unref()
-  }
-
-  /** Close the active `FSWatcher` and clear any scheduled recovery timer. */
-  stop(): void {
-    const watcher = this.watcher
-    this.watcher = undefined
-    watcher?.close()
-    clearTimeout(this.watcherTimer)
-    this.watcherTimer = undefined
   }
 }
 

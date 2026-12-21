@@ -5,7 +5,7 @@
  */
 import { EMBEDDING_BATCH_LIMIT, embedTextsDetailed, type EmbeddingConfig } from './embedding.ts'
 import { isAbortError, pickDefined, touchLruMap } from './internal-helpers.ts'
-import type { VectorCacheLike } from './vector-cache.ts'
+import type { VectorCacheLike } from './runtime-db.ts'
 
 /** 已由调用方筛选范围和有效性的记忆快照；revision 必须随正文变更。 */
 export interface SemanticCandidate { id: string; revision: string; text: string }

@@ -26,6 +26,7 @@ import type { DiaryEntry, LifeOverview, PromiseItem } from '../src/life.ts'
 import { createMood, styleOf } from '../src/model.ts'
 import { selectActiveSubjectiveInsights } from '../src/persona-tree.ts'
 import { computeRelationshipSummary } from '../src/relationship.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import { defaultPersona } from '../src/store-persistence.ts'
 import type { GrowthId, GrowthTrait } from '../src/types.ts'
@@ -33,6 +34,7 @@ import type { GrowthId, GrowthTrait } from '../src/types.ts'
 const cleanups: (() => Promise<void>)[] = []
 
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
@@ -101,7 +103,7 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
     const now = new Date(2026, 10, 23, 10, 30, 0).getTime()
     vi.spyOn(Date, 'now').mockReturnValue(now)
     const dir = await makeTempDir()
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const body = store.bodyOverview('2026-11', '2026-11-23', now)
 
     expect(renderExpressionContext({
@@ -301,7 +303,7 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
     await ctx.plugin(PluginState)
 
     // Populate body intimacy = 130 (~14.6 pts) so +10 sharedMemories (+8 pts) crosses 20 -> '渐生默契'
-    const preStore = await CompanionStore.open(join(dir, 'avenlo', 'companion', 'persona.json'))
+    const preStore = await CompanionStore.open(join(dir, 'avenlo', 'avenlo-core.sqlite'))
     await preStore.updateBody({ intimacy: 130 }, new AbortController().signal)
     preStore.dispose()
 
@@ -372,7 +374,7 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
 
     // Verify CompanionStore.activeSubjectiveInsights delegates identically
     const dir = await makeTempDir('avenlo-insight-dedup-')
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     await store.addGrowth({
       text: '喜欢先用大白话直觉讲清原理，再补公式推导',
       source: 's1',

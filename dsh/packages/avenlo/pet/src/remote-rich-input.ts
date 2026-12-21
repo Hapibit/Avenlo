@@ -20,6 +20,7 @@ import {
 import { classifyRestrictedPath } from './file-organizer.ts'
 import { isUncOrDevicePath } from './file-organizer-security.ts'
 import type { ProactiveEngine } from './proactive-engine.ts'
+import { readKnowledgeUiService } from './service-contracts.ts'
 import { isSensitiveCredentialPath } from './shared.ts'
 import type { PetStore } from './store.ts'
 
@@ -249,15 +250,15 @@ export async function executePetRichInput(
     if (validatedFiles.length === 0) {
       return { ok: false, mode, error: 'pet: 存入知识库请拖入本地文件（暂不支持仅内联截图直接入库）' }
     }
-    const kbService = record(readOptionalService(deps.ctx, 'avenloKnowledgeUi'))
-    const importLocal = kbService?.importLocalFileForSession
-    if (kbService === undefined || typeof importLocal !== 'function') {
+    const kbService = readKnowledgeUiService(deps.ctx)
+    if (kbService === undefined) {
       return { ok: false, mode, error: 'pet: 当前知识库服务尚未就绪，无法存入文件' }
     }
+    let sessionRefusalMessage: string | undefined
     for (const file of validatedFiles) {
       try {
         const outcome = record(await Promise.resolve(
-          importLocal.call(kbService, String(sessionId), file.canonicalPath, file.name, signal),
+          kbService.importLocalFileForSession(String(sessionId), file.canonicalPath, file.name, signal),
         ))
         if (outcome?.ok === true) {
           const val = record(outcome.value)
@@ -268,17 +269,34 @@ export async function executePetRichInput(
           kbImported.push({ name: file.name, path: savedPath })
         } else {
           const errObj = record(outcome?.error)
+          const errCode = typeof errObj?.code === 'string' ? errObj.code : undefined
           const reason = typeof errObj?.message === 'string' && errObj.message.length > 0
             ? errObj.message
             : '入库失败'
+          if (errCode === 'knowledge/workspace-unavailable') {
+            if (kbImported.length === 0) sessionRefusalMessage = reason
+            else kbFailed.push({ name: file.name, reason })
+            break
+          }
           kbFailed.push({ name: file.name, reason })
         }
       } catch (error) {
         if (signal.aborted) throw error
-        kbFailed.push({ name: file.name, reason: error instanceof Error ? error.message : '入库失败' })
+        const errRec = record(error)
+        const errCode = typeof errRec?.code === 'string' ? errRec.code : undefined
+        const reason = error instanceof Error && error.message.length > 0 ? error.message : '入库失败'
+        if (errCode === 'knowledge/workspace-unavailable') {
+          if (kbImported.length === 0) sessionRefusalMessage = reason
+          else kbFailed.push({ name: file.name, reason })
+          break
+        }
+        kbFailed.push({ name: file.name, reason })
       }
     }
     if (kbImported.length === 0) {
+      if (sessionRefusalMessage !== undefined && kbFailed.length === 0) {
+        return { ok: false, mode, error: `pet: ${sessionRefusalMessage}` }
+      }
       const detail = kbFailed.map(entry => `${entry.name}（${entry.reason}）`).join('；')
       return { ok: false, mode, error: `pet: 文件未能存入知识库：${detail}` }
     }

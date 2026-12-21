@@ -558,7 +558,7 @@ describe('Dual memory events and verified Omni ASR / pet owner confirmation cont
     updatedEvents.length = 0
     changedEvents.length = 0
     const directStore = await MemoryStore.open(
-      join(root, 'avenlo', 'memory'),
+      join(root, 'avenlo'),
       {},
       undefined,
       (d) => { changedEvents.push(d.kind) },
@@ -668,7 +668,7 @@ describe('Dual memory events and verified Omni ASR / pet owner confirmation cont
     expect(questionCount).toBe(1)
     expect(JSON.stringify(cancelledResult)).toMatch(/cancelled[^a-z]+true/u)
 
-    const reopened = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+    const reopened = await MemoryStore.open(join(root, 'avenlo'))
     cleanup.push(() => { reopened.close() })
     expect(reopened.listApproved({ sessionId: agent.session.id }).map(r => r.text)).toEqual(['我喜欢茉莉花茶'])
   })
@@ -732,7 +732,7 @@ describe('Dual memory events and verified Omni ASR / pet owner confirmation cont
     expect(verifiedResult?.isError).not.toBe(true)
     expect(questionCount).toBe(0)
 
-    const reopened = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+    const reopened = await MemoryStore.open(join(root, 'avenlo'))
     cleanup.push(() => { reopened.close() })
     expect(reopened.listApproved({ sessionId: agent.session.id }).map(r => r.text)).toContain('我喜欢乌龙茶')
   })

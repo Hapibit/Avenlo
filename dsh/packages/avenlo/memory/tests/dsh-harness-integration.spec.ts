@@ -293,7 +293,7 @@ describe('DSH Harness integration fixes (zero core-diff)', () => {
     })
     await new Promise(resolve => setTimeout(resolve, 60))
 
-    const store = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const store = await MemoryStore.open(join(home, 'avenlo'))
     cleanups.push(async () => { store.close() })
     const cues = store.listUnconsolidatedCues(root.session.id)
     expect(cues).toHaveLength(1)

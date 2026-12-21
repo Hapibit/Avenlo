@@ -198,6 +198,8 @@ export interface CompanionVoiceCommitmentInput {
   readonly text: string
   readonly callId?: string
   readonly at?: number
+  readonly utteranceStartedAt?: number
+  readonly callStartedAt?: number
   readonly source?: string
 }
 
@@ -399,7 +401,7 @@ export type {
   AttentionEscalation,
   AttentionEscalationChangedEvent,
   EscalationSeverity,
-} from './attention-gate.ts'
+} from './attention-arbiter.ts'
 /** 只作用于本包完整结果的部署上限。 */
 export type CompanionLimits = {
   /**

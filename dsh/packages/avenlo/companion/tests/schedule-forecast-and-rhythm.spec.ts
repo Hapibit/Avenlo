@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,7 @@ import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { computeAmbientNow } from '../src/ambient.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
+import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { builtinDayPlan, builtinLifeSource, defaultLifeSettings, defaultSchedule, type DayPlan, type DiaryEntry, type LifeOverview } from '../src/life.ts'
 import { classifyActivityDomain, extractPlanWakeSleepHours, forecastDaySchedule } from '../src/schedule-forecast.ts'
@@ -28,6 +29,7 @@ const signal = () => new AbortController().signal
 
 afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
 })
@@ -35,12 +37,28 @@ afterEach(async () => {
 async function makeTempDir(prefix = 'avenlo-forecast-'): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), prefix))
   cleanups.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + prefix)) {
       throw new Error('unexpected cleanup path')
     }
     await rm(root, { recursive: true, force: true })
   })
   return root
+}
+
+function readRhythmRows(dir: string): { day: string; weekday: number; hours_json: string }[] {
+  const db = openCompanionCoreDb(join(dir, 'avenlo-core.sqlite'))
+  try {
+    return db.withRead((_db, prepare) => (
+      prepare('SELECT day, weekday, hours_json FROM companion_rhythm_days ORDER BY day ASC').all() as {
+        day: string
+        weekday: number
+        hours_json: string
+      }[]
+    ), [])
+  } finally {
+    db.close()
+  }
 }
 
 function makePlan(
@@ -200,7 +218,7 @@ describe('dayplan quality gate with max-1 feedback-guided retry', () => {
   it('rejects a repetitive clone on attempt 1, sends diagnostic retry feedback once, and commits the higher-scoring attempt 2', async () => {
     const root = await makeTempDir('avenlo-retry-gate-')
     vi.stubEnv('DSH_HOME', root)
-    const store = await CompanionStore.open(join(root, 'persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -400,13 +418,15 @@ describe('privacy-first 7-day L0 UserRhythmStore', () => {
     }
 
     await store.flush()
-    const rawJson = await readFile(join(dir, 'user-rhythm-7d.json'), 'utf8')
-    // Privacy invariant: zero app/process/title leakage, zero raw category names like 'video' or 'coding'
-    expect(rawJson).not.toContain('SECRET_APP_NAME')
-    expect(rawJson).not.toContain('vscode')
-    expect(rawJson).not.toContain('coding')
-    expect(rawJson).not.toContain('video')
-    expect(rawJson).not.toContain('2026-11-01')
+    const rows = readRhythmRows(dir)
+    const rawSerialized = JSON.stringify(rows)
+    // Privacy invariant: zero app/process/title leakage, zero raw category names like 'video' or 'coding', zero json files
+    expect(rawSerialized).not.toContain('SECRET_APP_NAME')
+    expect(rawSerialized).not.toContain('vscode')
+    expect(rawSerialized).not.toContain('coding')
+    expect(rawSerialized).not.toContain('video')
+    expect(rawSerialized).not.toContain('2026-11-01')
+    expect((await readdir(dir)).filter(name => name.endsWith('.json'))).toEqual([])
 
     const reopened = await UserRhythmStore.open(dir, { now: fixedNow })
     const summary = reopened.summarizeForTarget('2026-11-12')
@@ -451,9 +471,18 @@ describe('privacy-first 7-day L0 UserRhythmStore', () => {
     await store.dispose()
   })
 
-  it('tracks 00:00–04:00 night-owl activity, throttles burst duplicates, and recovers cleanly from corrupt disk JSON', async () => {
+  it('tracks 00:00–04:00 night-owl activity, throttles burst duplicates, and recovers cleanly from corrupt SQLite hours_json', async () => {
     const dir = await makeTempDir('avenlo-rhythm-nightowl-')
-    await writeFile(join(dir, 'user-rhythm-7d.json'), '{not-valid-json', 'utf8')
+    const db = openCompanionCoreDb(join(dir, 'avenlo-core.sqlite'))
+    try {
+      db.withImmediateTx((_db, prepare) => {
+        prepare('INSERT INTO companion_rhythm_days (day, weekday, hours_json, updated_at) VALUES (?, ?, ?, ?)').run(
+          '2026-11-11', 3, '{not-valid-json', Date.now(),
+        )
+      })
+    } finally {
+      db.close()
+    }
     const errors: unknown[] = []
     const fixedNow = () => new Date(2026, 10, 12, 9, 0).getTime()
     const store = await UserRhythmStore.open(dir, { now: fixedNow, onError: (err) => { errors.push(err) } })
@@ -541,7 +570,7 @@ describe('audit regression hardening (midnight sleep, credential/session guard, 
   it('penalizes degenerate 1–2 segment plans and falls back to valid Attempt 1 when retry fails', async () => {
     const root = await makeTempDir('avenlo-retry-fallback-')
     vi.stubEnv('DSH_HOME', root)
-    const store = await CompanionStore.open(join(root, 'persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -660,7 +689,7 @@ describe('audit regression hardening (midnight sleep, credential/session guard, 
 
     // Zero-sleep plan must fail quality gate when sampleDays >= 2.
     const dir = await makeTempDir('avenlo-p1-audit-')
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     for (const day of ['2026-11-11', '2026-11-12']) {
       await store.applyLife({
         kind: 'dayplan',
@@ -770,7 +799,7 @@ describe('audit regression hardening (midnight sleep, credential/session guard, 
     ctx.emit('avenlo/panic-silent', true)
     pulseListener?.({ enabled: true, paused: false, category: 'coding', sampledAt: baseTs })
     await rhythm.flush()
-    expect(await readFile(join(dir, 'user-rhythm-7d.json'), 'utf8').catch(() => '')).toBe('')
+    expect(readRhythmRows(dir)).toEqual([])
 
     silent = false
     ctx.emit('avenlo/silent-changed', false)
@@ -780,10 +809,9 @@ describe('audit regression hardening (midnight sleep, credential/session guard, 
     expect(rhythm.recordPulseSample({ enabled: true, paused: false, category: 'coding', sampledAt: 9e15 })).toBe(false)
     expect(rhythm.recordPulseSample({ enabled: true, paused: false, category: 'coding', sampledAt: baseTs - 10 * 86_400_000 })).toBe(false)
     await rhythm.flush()
-    const persistedRhythm = JSON.parse(await readFile(join(dir, 'user-rhythm-7d.json'), 'utf8')) as {
-      days: Record<string, { hours: Record<string, { focus?: number }> }>
-    }
-    expect(persistedRhythm.days['2026-11-12']?.hours['10']?.focus).toBe(1)
+    const persistedRow = readRhythmRows(dir).find(row => row.day === '2026-11-12')
+    const persistedHours = JSON.parse(persistedRow?.hours_json ?? '{}') as Record<string, { focus?: number }>
+    expect(persistedHours['10']?.focus).toBe(1)
 
     // P2: ambientNow for session-a hides foreign-session today plan and still falls back to visible 7-day history.
     await store.applyLife({

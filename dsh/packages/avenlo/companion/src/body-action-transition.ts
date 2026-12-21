@@ -1,9 +1,11 @@
 /** 模拟身体互动动作的动力学过渡、防刷冷却、氛围预设、指标差值计算与桌宠瞬态互动映射。 */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { BodyAction, BodyMetric, BodyOverview, HomeBodyState } from './body-state.ts'
+import type { BodyAction, BodyCueSummary, BodyMetric, BodyOverview, HomeBodyState } from './body-state.ts'
+import { classifyMoodLevel, summarizeBodyCue } from './kv-cache-shield.ts'
 import type {
   BodyActionOutcome,
   CompanionExtendedPetAction,
+  CompanionRecentPetMoment,
   CompanionVibePreset,
   MoodChange,
   MoodState,
@@ -152,6 +154,27 @@ export const PET_INTERACTION_SPECS: Readonly<Record<CompanionExtendedPetAction, 
     event: 'slept',
     summary: '刚刚伴着轻抚蜷起来准备小憩，呼吸平稳放松',
   },
+}
+
+/** 计算桌宠互动前后的离散表达状态键，仅当离散心情/体感阈值或余韵身份发生跃迁时才推进修订号。 */
+export function computeDiscretePetExpressiveState(params: {
+  readonly moodEnabled: boolean
+  readonly settledMood: { readonly label: string; readonly current: MoodState['current'] }
+  readonly settledVitals: { readonly label: string; readonly hints: readonly string[] }
+  readonly bodyCue: BodyCueSummary | undefined
+  readonly recentPetMoment: CompanionRecentPetMoment | undefined
+  readonly relStageId: string
+}): { readonly moodKey: string; readonly relStageId: string } {
+  const { moodEnabled, settledMood, settledVitals, bodyCue, recentPetMoment, relStageId } = params
+  const moodLabel = moodEnabled ? settledMood.label.trim() : ''
+  const moodLevel = classifyMoodLevel({ label: settledMood.label, current: { ...settledMood.current } }, moodEnabled)
+  const vitalsKey = `${settledVitals.label}|${settledVitals.hints.join(';')}`
+  const bodyCueKey = bodyCue === undefined ? 'disabled' : (summarizeBodyCue(bodyCue)?.key ?? 'none')
+  const momentKey = recentPetMoment === undefined ? 'none' : `${recentPetMoment.kind}|${recentPetMoment.summary.trim()}`
+  return {
+    moodKey: `${moodLabel}\0${moodLevel}\0${vitalsKey}\0${bodyCueKey}\0${momentKey}`,
+    relStageId,
+  }
 }
 
 /** 单次身体互动防刷冷却与亲密度节流的输入状态。 */

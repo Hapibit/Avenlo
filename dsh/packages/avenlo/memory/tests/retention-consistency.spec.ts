@@ -1,12 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
-import { parseRecent } from '../src/durable.ts'
 import type { MemoryCategory, MemoryId } from '../src/types.ts'
+import { readCoreMemoryDoc, seedCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 const directories: string[] = []
 const source = { sessionId: SessionId('original-user'), seqs: [1], detail: '原消息中的偏好', nature: 'reported' as const }
@@ -80,12 +80,11 @@ it('finishes physical recent cleanup inside forget, including derived links and 
   const refs = [fact.id, derived.id]
   await store.appendRecent({ text: '偏好及讨论要点', source, sharing: 'session', memoryIds: refs })
   await store.appendRecent({ text: '部署检查已完成', source: eventSource, sharing: 'session' })
-  const recentFile = join(directory, 'recent.json')
-  const prior = parseRecent(JSON.parse(await readFile(recentFile, 'utf8')))
-  prior.notes.push({ id: 'legacy-unlinked', at: new Date().toISOString(), text: '用户偏好绿茶', source, sharing: 'shared', shadowedSeqs: [] })
-  await writeFile(recentFile, JSON.stringify(prior), 'utf8')
+  const priorState = readCoreMemoryDoc(directory)
+  priorState.recent.notes.push({ id: 'legacy-unlinked', at: new Date().toISOString(), text: '用户偏好绿茶', source, sharing: 'shared', shadowedSeqs: [] })
+  seedCoreMemoryDoc(directory, priorState.memories, { recent: priorState.recent })
   await store.forget(fact.id)
-  const disk = parseRecent(JSON.parse(await readFile(recentFile, 'utf8')))
+  const disk = readCoreMemoryDoc(directory).recent
   expect(disk.notes).toHaveLength(1)
   expect(disk.notes[0]?.text).toBe('部署检查已完成')
   const reopened = await MemoryStore.open(directory)
@@ -111,7 +110,7 @@ it('cleans old replacement roots without reviving the superseded value after for
   const next = await store.propose({ category: 'user_fact', text: '现在偏好绿茶', source, replaces: old.id })
   await store.completeReview(store.createReview(next.id), { approve: [next.id], reject: [] })
   await store.forget(next.id)
-  const disk = parseRecent(JSON.parse(await readFile(join(directory, 'recent.json'), 'utf8')))
+  const disk = readCoreMemoryDoc(directory).recent
   expect(disk.notes).toEqual([])
   const reopened = await MemoryStore.open(directory)
   expect(reopened.search('偏好')).toEqual([])
@@ -130,7 +129,7 @@ it('forgets every merged source record after another correction and reopening', 
   const reopened = await MemoryStore.open(directory)
   expect(reopened.listApproved(view)).toEqual([])
   expect(reopened.renderRecent(SessionId('other'), new Set())).toBe('')
-  expect(JSON.parse(await readFile(join(directory, 'recent.json'), 'utf8'))).toHaveProperty('notes', [])
+  expect(readCoreMemoryDoc(directory).recent).toHaveProperty('notes', [])
 })
 
 it('accepts the current merge as a reference to each source without coupling restored branches on forget', async () => {

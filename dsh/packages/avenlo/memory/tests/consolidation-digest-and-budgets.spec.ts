@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -38,7 +38,7 @@ async function tempDir(prefix = 'avenlo-wave2-'): Promise<string> {
       throw new Error('unexpected cleanup path')
     }
     closeRuntimeDb(dir)
-    closeRuntimeDb(join(dir, 'avenlo', 'memory'))
+    closeRuntimeDb(join(dir, 'avenlo'))
     await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
   })
   return dir
@@ -182,7 +182,7 @@ describe('consolidateCues safety, tool cues, parse guard, adjacent denial, per-s
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(rootSessionId, { provider: 'mock', model: 'mock' })
     const agentB = await loop.create(rootSessionB, { provider: 'mock', model: 'mock' })
-    const store = await MemoryStore.open(join(root, 'avenlo', 'memory'), {}, sid => ({ sessionId: sid, workspaceId: wsId }))
+    const store = await MemoryStore.open(join(root, 'avenlo'), {}, sid => ({ sessionId: sid, workspaceId: wsId }))
     cleanups.push(() => { store.close() })
     return { root, ctx, agent, agentB, store, wsId, rootSessionId, rootSessionB }
   }
@@ -792,7 +792,10 @@ describe('BM25 synonyms, Bailian recency & RRF normalization, authority double-n
     expect(parsedLegacy.lastDreamDay).toBe('2026-11-20')
 
     const legacyDir = await tempDir('avenlo-legacy-cues-')
-    await writeFile(join(legacyDir, 'cues.json'), JSON.stringify({ format: 1, cues: [], lastDreamDay: '2026-11-20' }), 'utf8')
+    const seededBuf = await CueBuffer.open(legacyDir)
+    await seededBuf.markConsolidated([], { dreamDay: '2026-11-20' })
+    await seededBuf.idle()
+    seededBuf.close()
     const reopenedBuf = await CueBuffer.open(legacyDir)
     cleanups.push(() => { reopenedBuf.close() })
     expect(reopenedBuf.getStatus().lastDreamDay).toBe('2026-11-20')
@@ -1309,7 +1312,7 @@ describe('ephemeral cue status isolation, revertWrite cascade, and semantic draf
     }))
     await agent.whenIdle()
     const cueSeq = agent.session.snapshotEvents().findLast(event => event.type === 'user/message')?.seq ?? 1
-    const store = await MemoryStore.open(join(dir, 'avenlo', 'memory'))
+    const store = await MemoryStore.open(join(dir, 'avenlo'))
     await store.recordUserCue(agent.session.id, cueSeq, '我讨厌在刺眼环境下长时间看屏幕。')
     adapterReply.text = JSON.stringify([{
       category: 'user_fact',

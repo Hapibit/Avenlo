@@ -113,6 +113,26 @@ interface OptionalObservationServiceReader {
   get(name: string, strict?: boolean): unknown
 }
 
+interface RawObservationToolDeferralService {
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options?: {
+      readonly category?: string
+      readonly keywords?: readonly string[]
+      readonly eager?: boolean
+    },
+  ): unknown
+}
+
+function isRawObservationToolDeferralService(value: unknown): value is RawObservationToolDeferralService {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
+function isDisposerFn(value: unknown): value is () => void {
+  return typeof value === 'function'
+}
+
 /**
  * Inspect whether `ctx` exposes the optional `avenloToolDeferral` service.
  * @param ctx - Host plugin or agent Cordis context.
@@ -121,15 +141,11 @@ interface OptionalObservationServiceReader {
 export function peekObservationToolDeferral(ctx: Context): OptionalObservationToolDeferralService | undefined {
   const reader: OptionalObservationServiceReader = ctx
   const raw = reader.get('avenloToolDeferral')
-  if (typeof raw !== 'object' || raw === null) return undefined
-  const registerFn: unknown = Reflect.get(raw, 'registerAgentTool')
-  if (typeof registerFn !== 'function') return undefined
+  if (!isRawObservationToolDeferralService(raw)) return undefined
   return {
     registerAgentTool: (agent, definition, options) => {
-      const disposer: unknown = Reflect.apply(registerFn, raw, [agent, definition, options])
-      return typeof disposer === 'function'
-        ? () => { Reflect.apply(disposer, undefined, []) }
-        : () => {}
+      const disposer = raw.registerAgentTool(agent, definition, options)
+      return isDisposerFn(disposer) ? () => { disposer() } : () => {}
     },
   }
 }

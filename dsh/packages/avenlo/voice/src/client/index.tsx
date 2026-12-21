@@ -1,5 +1,4 @@
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import { getOptionalMethod } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ComposerVoiceControls } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -57,11 +56,96 @@ function isFiberDisposed(ctx: ClientContext): boolean {
   return typeof fiber === 'object' && fiber !== null && Reflect.get(fiber, 'uid') === null
 }
 
+interface LoggerPort {
+  debug(format: string, ...args: unknown[]): void
+}
+
+interface ClientEffectPort {
+  effect(callback: () => void | (() => void), label?: string): void
+}
+
+interface ClientServiceGetterPort {
+  get(key: string): unknown
+}
+
+interface ClientServiceProviderPort {
+  provide(key: string, value: unknown): void
+}
+
+interface ClientDynamicInjectPort {
+  inject(deps: readonly string[], callback: (scope: ClientContext) => void): void
+}
+
+interface ClientSlotServicePort {
+  inject(name: string, factory: () => () => void): void
+  register(spec: Record<string, unknown>, component: unknown): unknown
+}
+
+interface LocaleRegisterPort {
+  register(namespace: string, dict: Record<string, unknown>): unknown
+}
+
+interface LocaleBindPort {
+  bind(namespace: string): unknown
+}
+
+interface CommandUiServicePort {
+  decorate(spec: {
+    readonly name: string
+    readonly available: (session: { readonly sessionId: string }) => boolean
+    readonly ui: {
+      readonly kind: 'action'
+      readonly run: (session: { readonly sessionId: string }) => void
+    }
+  }): unknown
+}
+
+function isLoggerPort(value: unknown): value is LoggerPort {
+  return typeof value === 'object' && value !== null && 'debug' in value && typeof value.debug === 'function'
+}
+
+function isClientEffectPort(value: unknown): value is ClientEffectPort {
+  return typeof value === 'object' && value !== null && 'effect' in value && typeof value.effect === 'function'
+}
+
+function isClientServiceGetterPort(value: unknown): value is ClientServiceGetterPort {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+
+function isClientServiceProviderPort(value: unknown): value is ClientServiceProviderPort {
+  return typeof value === 'object' && value !== null && 'provide' in value && typeof value.provide === 'function'
+}
+
+function isClientDynamicInjectPort(value: unknown): value is ClientDynamicInjectPort {
+  return typeof value === 'object' && value !== null && 'inject' in value && typeof value.inject === 'function'
+}
+
+function isClientSlotServicePort(value: unknown): value is ClientSlotServicePort {
+  return typeof value === 'object' && value !== null
+    && 'inject' in value && typeof value.inject === 'function'
+    && 'register' in value && typeof value.register === 'function'
+}
+
+function isLocaleRegisterPort(value: unknown): value is LocaleRegisterPort {
+  return typeof value === 'object' && value !== null && 'register' in value && typeof value.register === 'function'
+}
+
+function isLocaleBindPort(value: unknown): value is LocaleBindPort {
+  return typeof value === 'object' && value !== null && 'bind' in value && typeof value.bind === 'function'
+}
+
+function isCommandUiServicePort(value: unknown): value is CommandUiServicePort {
+  return typeof value === 'object' && value !== null && 'decorate' in value && typeof value.decorate === 'function'
+}
+
+function isStringTranslator(value: unknown): value is (key: string) => unknown {
+  return typeof value === 'function'
+}
+
 function logClientVoiceLifecycle(ctx: ClientContext | undefined, scope: string, error: unknown): void {
   const logger: unknown = ctx === undefined ? undefined : Reflect.get(ctx, 'logger')
-  const debug = getOptionalMethod(logger, 'debug')
-  if (debug !== undefined) {
-    Reflect.apply(debug, logger, ['[avenlo-voice] %s: %s', scope, error])
+  if (isLoggerPort(logger)) {
+    logger.debug('[avenlo-voice] %s: %s', scope, error)
     return
   }
   console.debug(`[avenlo-voice] ${scope}:`, error)
@@ -86,10 +170,10 @@ function safeEffect(
   factory: () => void | (() => void),
   label: string,
 ): void {
-  const effect = getOptionalMethod(ctx, 'effect')
-  if (effect === undefined) return
+  const target: unknown = ctx
+  if (!isClientEffectPort(target)) return
   try {
-    Reflect.apply(effect, ctx, [() => runDisposerSafely(ctx, `effect callback failed (${label})`, factory), label])
+    target.effect(() => runDisposerSafely(ctx, `effect callback failed (${label})`, factory), label)
   } catch (error) {
     // Isolate effect attachment failures during degraded host teardown/boot.
     logClientVoiceLifecycle(ctx, `effect attachment skipped (${label})`, error)
@@ -97,12 +181,11 @@ function safeEffect(
 }
 
 function safeProvide(ctx: ClientContext, key: 'avenloVoice' | 'composerVoiceControls', value: unknown): void {
-  const provide = getOptionalMethod(ctx, 'provide')
-  if (provide === undefined) return
+  const target: unknown = ctx
+  if (!isClientServiceProviderPort(target)) return
   try {
-    const get = getOptionalMethod(ctx, 'get')
-    if (get !== undefined && Reflect.apply(get, ctx, [key]) !== undefined) return
-    Reflect.apply(provide, ctx, [key, value])
+    if (isClientServiceGetterPort(target) && target.get(key) !== undefined) return
+    target.provide(key, value)
   } catch (error) {
     // Ignore duplicate or raced service registration during fast reload.
     logClientVoiceLifecycle(ctx, `service provide skipped (${key})`, error)
@@ -110,19 +193,17 @@ function safeProvide(ctx: ClientContext, key: 'avenloVoice' | 'composerVoiceCont
 }
 
 function safeSlotInject(
-  slots: object,
-  injectSlot: (...args: readonly unknown[]) => unknown,
-  registerSlot: (...args: readonly unknown[]) => unknown,
+  slots: ClientSlotServicePort,
   spec: Record<string, unknown>,
   component: unknown,
   ctx?: ClientContext,
 ): void {
   const slotName = typeof spec.name === 'string' ? spec.name : ''
   try {
-    Reflect.apply(injectSlot, slots, [
+    slots.inject(
       slotName,
-      () => runDisposerSafely(ctx, `slot cell register failed (${slotName})`, () => Reflect.apply(registerSlot, slots, [spec, component])),
-    ])
+      () => runDisposerSafely(ctx, `slot cell register failed (${slotName})`, () => slots.register(spec, component)),
+    )
   } catch (error) {
     // Isolate missing or duplicate slot registrations so client boot never enters FAILED.
     logClientVoiceLifecycle(ctx, `slot inject skipped (${slotName})`, error)
@@ -189,21 +270,19 @@ export function apply(ctx: ClientContext): void {
   }, 'avenlo-voice: activity cleanup')
 
   const locale: unknown = Reflect.get(ctx, 'locale')
-  const registerLocale = getOptionalMethod(locale, 'register')
-  if (registerLocale !== undefined) {
+  if (isLocaleRegisterPort(locale)) {
     safeEffect(
       ctx,
-      () => runDisposerSafely(ctx, 'locale register failed', () => Reflect.apply(registerLocale, locale, [NS, { zh, en }])),
+      () => runDisposerSafely(ctx, 'locale register failed', () => locale.register(NS, { zh, en })),
       'avenlo-voice: dictionaries',
     )
   }
 
   const translateLabel = (key: LiveVoiceKey): string => {
     try {
-      const bindLocale = getOptionalMethod(locale, 'bind')
-      if (bindLocale !== undefined) {
-        const bound = Reflect.apply(bindLocale, locale, [NS])
-        if (typeof bound === 'function') return String(Reflect.apply(bound, locale, [key]))
+      if (isLocaleBindPort(locale)) {
+        const bound = locale.bind(NS)
+        if (isStringTranslator(bound)) return String(bound(key))
       }
     } catch (error) {
       // Fall back to the static translation key when locale binding is unavailable.
@@ -283,9 +362,7 @@ export function apply(ctx: ClientContext): void {
   }, 'avenlo-voice: keys')
 
   const slots: unknown = Reflect.get(ctx, 'slots')
-  const injectSlot = getOptionalMethod(slots, 'inject')
-  const registerSlot = getOptionalMethod(slots, 'register')
-  if (typeof slots === 'object' && slots !== null && injectSlot !== undefined && registerSlot !== undefined) {
+  if (isClientSlotServicePort(slots)) {
     const slotEntries: readonly (readonly [Record<string, unknown>, unknown])[] = [
       [{
         name: 'settings.section',
@@ -310,34 +387,33 @@ export function apply(ctx: ClientContext): void {
       [{ name: 'conversation.chat.commandview', key: LIVE_HEAR_COMMAND, locale: NS }, LiveHear],
     ]
     for (const [spec, component] of slotEntries) {
-      safeSlotInject(slots, injectSlot, registerSlot, spec, component, ctx)
+      safeSlotInject(slots, spec, component, ctx)
     }
   }
 
   // Bare `/live` (menu pick, bare Enter, or Cmd/Ctrl+K palette) directly toggles the active voice call;
   // argued `/live 帮助` / `/live help` still routes to the Host help handler.
-  const injectDynamic = getOptionalMethod(ctx, 'inject')
-  if (injectDynamic !== undefined) {
+  const injectTarget: unknown = ctx
+  if (isClientDynamicInjectPort(injectTarget)) {
     try {
-      Reflect.apply(injectDynamic, ctx, [['commandUi'], (scope: ClientContext) => {
+      injectTarget.inject(['commandUi'], (scope: ClientContext) => {
         if (disposed || isFiberDisposed(scope)) return
-        const getService = getOptionalMethod(scope, 'get')
-        const commandUi = getService === undefined ? undefined : Reflect.apply(getService, scope, ['commandUi'])
-        const decorate = getOptionalMethod(commandUi, 'decorate')
-        if (decorate === undefined) return
+        const scopeReader: unknown = scope
+        const commandUi = isClientServiceGetterPort(scopeReader) ? scopeReader.get('commandUi') : undefined
+        if (!isCommandUiServicePort(commandUi)) return
         safeEffect(scope, () => runDisposerSafely(
           scope,
           'commandUi live decorate failed',
-          () => Reflect.apply(decorate, commandUi, [{
+          () => commandUi.decorate({
             name: 'live',
             available: (session: { readonly sessionId: string }) => session.sessionId.length > 0,
             ui: {
               kind: 'action',
               run: (session: { readonly sessionId: string }) => { void sessionOf(session.sessionId).toggle() },
             },
-          }]),
+          }),
         ), 'avenlo-voice: /live decoration')
-      }])
+      })
     } catch (error) {
       // Ignore optional commandUi injection failures if host runtime is shutting down.
       logClientVoiceLifecycle(ctx, 'commandUi injection skipped', error)

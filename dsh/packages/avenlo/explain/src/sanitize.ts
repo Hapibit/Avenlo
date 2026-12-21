@@ -4,7 +4,10 @@
  */
 
 import {
+  assertHtml5ScopeClosedAtEof,
+  collectHtml5ForeignStyleContent,
   decodeHtmlEntities,
+  decodeHtmlEntitiesSpec,
   extractRawStyleAndScriptFromHead,
   findHtml5HeadEnd,
   findHtml5RawTagEnd,
@@ -16,16 +19,17 @@ import {
   isHtmlAsciiWhitespaceCode,
   isHtmlRcdataOrRawtextTag,
   isInForeignContent,
+  onHtml5CloseTagScope,
+  onHtml5OpenTagScope,
   parseTagAttributesSlice,
   popForeignStack,
-  pushForeignOpenTag,
   scanCssResourceCandidates,
   stripCssCommentsOutsideStrings,
   stripNamespacePrefix,
   trySkipHtml5CommentOrBogus,
   walkHtml5Tag,
 } from './html5-scanner.ts'
-import type { ForeignStackFrame } from './html5-scanner.ts'
+import type { Html5ScopeState } from './html5-scanner.ts'
 import {
   DEFAULT_MAX_WIDGET_BYTES,
   EXPLAIN_META_KIND,
@@ -56,8 +60,18 @@ const URL_BEARING_ATTRS = new Set([
   'poster',
   'data',
   'srcset',
+  'imagesrcset',
+  'ping',
+  'attributionsrc',
+  'archive',
+  'codebase',
+  'manifest',
+  'longdesc',
+  'dynsrc',
+  'lowsrc',
   'background',
 ])
+const SPACE_SEPARATED_URL_ATTRS = new Set(['ping', 'attributionsrc', 'archive'])
 const CSS_URL_BEARING_ATTRS = new Set([
   'style',
   'fill',
@@ -150,6 +164,12 @@ const SVG_SECURITY_MARKER_ERROR =
 const DANGEROUS_HREF_PROTOCOL_ERROR =
   'explain: href/xlink:href 禁止使用外部网络 URL、脚本协议、file/blob 或非安全 data: 载荷；请仅使用 #锚点 或安全内联资源。'
 const NESTED_FRAME_TAGS = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 'applet'])
+const LEGACY_MXSS_RAWTEXT_TAGS = new Set(['xmp', 'noembed', 'noframes', 'plaintext'])
+const LEGACY_MXSS_RAWTEXT_ERROR =
+  'explain: 讲解微件禁止使用已废弃的 <xmp>、<noembed>、<noframes> 或 <plaintext> 原始文本标签。'
+const FOREIGN_SCRIPT_BODY_TAG_RE = /<(?:\/?[a-z]|!\[cdata\[)/iu
+const FOREIGN_SCRIPT_CHILD_ERROR =
+  'explain: 离线沙箱禁止在 SVG/MathML <script> 内嵌套 HTML/SVG 标签或 CDATA 块。'
 
 function normalizedUrlCandidate(rawValue: string): string {
   const decoded = decodeHtmlEntities(rawValue)
@@ -200,11 +220,22 @@ function rejectExternalCssResources(text: string): void {
   if (!text.includes('&') && !text.includes('\\') && !text.includes('/*') && !CSS_RESOURCE_HINT_RE.test(text)) {
     return
   }
-  const rawClean = text.replace(/\u0000/gu, '\uFFFD')
+  const cleanNulls = (value: string): string => value.replace(/\u0000/gu, '\uFFFD')
+  const rawClean = cleanNulls(text)
   auditCssVariant(rawClean)
   if (text.includes('&')) {
-    const entityClean = decodeHtmlEntities(text).replace(/\u0000/gu, '\uFFFD')
-    if (entityClean !== rawClean) auditCssVariant(entityClean)
+    const seen = new Set<string>([rawClean])
+    for (const decoded of [
+      decodeHtmlEntitiesSpec(text, 'attribute'),
+      decodeHtmlEntitiesSpec(text, 'data'),
+      decodeHtmlEntities(text),
+    ]) {
+      const variant = cleanNulls(decoded)
+      if (!seen.has(variant)) {
+        seen.add(variant)
+        auditCssVariant(variant)
+      }
+    }
   }
 }
 
@@ -250,11 +281,23 @@ function extractSrcsetUrls(rawValue: string): string[] {
 }
 
 function assertSafeUrlAttrValue(attrName: string, rawValue: string, tagName = ''): void {
-  if (attrName === 'srcset') {
+  if (attrName === 'srcset' || attrName === 'imagesrcset') {
     for (const candidate of extractSrcsetUrls(rawValue)) {
       const compact = normalizedUrlCandidate(candidate)
       if (isExternalCompactUrl(compact)) throw new Error(OFFLINE_RESOURCE_ERROR)
       if (isDangerousCompactUriScheme(compact)) throw new Error(DANGEROUS_URI_ERROR)
+    }
+    return
+  }
+  if (SPACE_SEPARATED_URL_ATTRS.has(attrName)) {
+    const tokens = [
+      ...rawValue.split(/[\s,]+/u),
+      ...decodeHtmlEntities(rawValue).split(/[\s,]+/u),
+    ].filter(part => part.length > 0)
+    for (const token of tokens) {
+      const compactToken = normalizedUrlCandidate(token)
+      if (isExternalCompactUrl(compactToken)) throw new Error(OFFLINE_RESOURCE_ERROR)
+      if (isDangerousCompactUriScheme(compactToken)) throw new Error(DANGEROUS_URI_ERROR)
     }
     return
   }
@@ -355,7 +398,8 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
   let unchangedStart = 0
   let chunks: string[] | null = null
   let insideMarker = false
-  const foreignStack: ForeignStackFrame[] = []
+  const scopeState: Html5ScopeState = { foreignStack: [], inSelect: false }
+  const { foreignStack } = scopeState
   const n = html.length
   while (cursor < n) {
     const lt = html.indexOf('<', cursor)
@@ -385,14 +429,15 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
       const gt = findTagClose(html, TAG_CLOSE_PREFIX_STICKY_RE.lastIndex)
       if (gt !== -1) {
         const closeTagName = closePrefixMatch[1]
-        const baseCloseTag = closeTagName === undefined ? '' : stripNamespacePrefix(closeTagName)
+        const lowerCloseTag = closeTagName === undefined ? '' : closeTagName.toLowerCase()
+        const baseCloseTag = stripNamespacePrefix(lowerCloseTag)
         if (baseCloseTag === 'marker') {
           if (!insideMarker) {
             throw new Error(SVG_SECURITY_MARKER_ERROR)
           }
           insideMarker = false
         } else {
-          popForeignStack(foreignStack, baseCloseTag)
+          onHtml5CloseTagScope(scopeState, lowerCloseTag, baseCloseTag)
         }
         cursor = gt + 1
         continue
@@ -408,8 +453,14 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
 
     const tagName = openMatch[1] ?? ''
     const baseTag = stripNamespacePrefix(tagName)
+    if (baseTag === 'link') {
+      throw new Error(OFFLINE_RESOURCE_ERROR)
+    }
     if (NESTED_FRAME_TAGS.has(baseTag)) {
       throw new Error(NESTED_FRAME_ERROR)
+    }
+    if (LEGACY_MXSS_RAWTEXT_TAGS.has(baseTag)) {
+      throw new Error(LEGACY_MXSS_RAWTEXT_ERROR)
     }
     if (baseTag === 'foreignobject') {
       throw new Error(SVG_SECURITY_FOREIGN_OBJECT_ERROR)
@@ -446,13 +497,21 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
       }
     }
 
-    const wasInForeign = isInForeignContent(foreignStack)
-    pushForeignOpenTag(foreignStack, html, baseTag, attrStart, attrEnd, hasClosingGt, isSelfClosing)
-    const nowInForeign = isInForeignContent(foreignStack)
-
     const lowerTag = tagName.toLowerCase()
+    const { wasInForeign, nowInForeign } = onHtml5OpenTagScope(
+      scopeState,
+      html,
+      lowerTag,
+      baseTag,
+      attrStart,
+      attrEnd,
+      hasClosingGt,
+      isSelfClosing,
+    )
+
     if (hasClosingGt && !wasInForeign && isHtmlRcdataOrRawtextTag(lowerTag)) {
       const closeSpan = findHtml5RawTagEnd(html, tagEnd, lowerTag)
+      if (closeSpan !== null) popForeignStack(foreignStack, lowerTag)
       cursor = closeSpan !== null ? closeSpan.end : n
       continue
     }
@@ -462,18 +521,33 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
         continue
       }
       if (lowerTag === 'style') {
-        const closeSpan = findHtml5StyleEnd(html, tagEnd)
-        rejectExternalCssResources(closeSpan !== null ? html.slice(tagEnd, closeSpan.start) : html.slice(tagEnd))
-        if (!nowInForeign) {
-          cursor = closeSpan !== null ? closeSpan.end : n
-          continue
+        if (wasInForeign) {
+          const topNs = foreignStack[foreignStack.length - 1]?.ns ?? 'svg'
+          const foreignStyle = collectHtml5ForeignStyleContent(html, tagEnd, topNs)
+          rejectExternalCssResources(foreignStyle.textContent)
+          if (foreignStyle.rawSlice !== foreignStyle.textContent) {
+            rejectExternalCssResources(foreignStyle.rawSlice)
+          }
+        } else {
+          const closeSpan = findHtml5StyleEnd(html, tagEnd)
+          rejectExternalCssResources(closeSpan !== null ? html.slice(tagEnd, closeSpan.start) : html.slice(tagEnd))
+          if (!nowInForeign) {
+            if (closeSpan !== null) popForeignStack(foreignStack, lowerTag)
+            cursor = closeSpan !== null ? closeSpan.end : n
+            continue
+          }
         }
       } else if (!wasInForeign) {
         const closeSpan = findHtml5ScriptEnd(html, tagEnd)
+        if (closeSpan !== null) popForeignStack(foreignStack, lowerTag)
         cursor = closeSpan !== null ? closeSpan.end : n
         continue
       } else {
         const closeSpan = findHtml5RawTagEnd(html, tagEnd, lowerTag)
+        const closeStart = closeSpan !== null ? closeSpan.start : n
+        if (FOREIGN_SCRIPT_BODY_TAG_RE.test(html.slice(tagEnd, closeStart))) {
+          throw new Error(FOREIGN_SCRIPT_CHILD_ERROR)
+        }
         cursor = closeSpan !== null ? closeSpan.end : n
         continue
       }
@@ -484,6 +558,7 @@ function stripUnsafeAttributesOutsideRawBlocks(html: string): string {
   if (insideMarker) {
     throw new Error(SVG_SECURITY_MARKER_ERROR)
   }
+  assertHtml5ScopeClosedAtEof(scopeState)
   if (chunks === null) return html
   if (unchangedStart < n) chunks.push(html.slice(unchangedStart))
   return chunks.join('')
@@ -497,7 +572,8 @@ function stripDocumentWrappersLinear(source: string): {
   const chunks: string[] = []
   const n = source.length
   let cursor = 0
-  const foreignStack: ForeignStackFrame[] = []
+  const scopeState: Html5ScopeState = { foreignStack: [], inSelect: false }
+  const { foreignStack } = scopeState
 
   while (cursor < n) {
     const lt = source.indexOf('<', cursor)
@@ -550,17 +626,20 @@ function stripDocumentWrappersLinear(source: string): {
     const afterName = WRAPPER_TAG_PREFIX_STICKY_RE.lastIndex
     const { gt, selfClosing } = walkHtml5Tag(source, afterName, n)
 
-    const wasInForeign = isInForeignContent(foreignStack)
+    let wasInForeign = isInForeignContent(foreignStack)
     if (gt !== -1) {
       if (isClose) {
-        popForeignStack(foreignStack, baseTag)
+        onHtml5CloseTagScope(scopeState, lowerTag, baseTag)
       } else {
-        pushForeignOpenTag(foreignStack, source, baseTag, afterName, gt, true, selfClosing)
+        wasInForeign = onHtml5OpenTagScope(scopeState, source, lowerTag, baseTag, afterName, gt, true, selfClosing).wasInForeign
       }
+    } else if (!isClose && !wasInForeign) {
+      onHtml5OpenTagScope(scopeState, source, lowerTag, baseTag, afterName, n, false, selfClosing)
     }
 
     if (!isClose && gt !== -1 && !wasInForeign && isHtmlRcdataOrRawtextTag(lowerTag)) {
       const closeSpan = findHtml5RawTagEnd(source, gt + 1, lowerTag)
+      if (closeSpan !== null) popForeignStack(foreignStack, lowerTag)
       const endIdx = closeSpan === null ? n : closeSpan.end
       chunks.push(source.slice(lt, endIdx))
       cursor = endIdx
@@ -569,6 +648,10 @@ function stripDocumentWrappersLinear(source: string): {
 
     if (!isClose && gt !== -1 && wasInForeign && !selfClosing && baseTag === 'script') {
       const closeSpan = findHtml5RawTagEnd(source, gt + 1, lowerTag)
+      const closeStart = closeSpan === null ? n : closeSpan.start
+      if (FOREIGN_SCRIPT_BODY_TAG_RE.test(source.slice(gt + 1, closeStart))) {
+        throw new Error(FOREIGN_SCRIPT_CHILD_ERROR)
+      }
       const endIdx = closeSpan === null ? n : closeSpan.end
       chunks.push(source.slice(lt, endIdx))
       cursor = endIdx
@@ -579,6 +662,7 @@ function stripDocumentWrappersLinear(source: string): {
       const closeSpan = lowerTag === 'script'
         ? findHtml5ScriptEnd(source, gt + 1)
         : findHtml5StyleEnd(source, gt + 1)
+      if (closeSpan !== null) popForeignStack(foreignStack, lowerTag)
       const endIdx = closeSpan === null ? n : closeSpan.end
       chunks.push(source.slice(lt, endIdx))
       cursor = endIdx
@@ -624,6 +708,7 @@ function stripDocumentWrappersLinear(source: string): {
     }
   }
 
+  assertHtml5ScopeClosedAtEof(scopeState)
   return { preservedHeadTags, bodyHtml: chunks.join('').trim() }
 }
 

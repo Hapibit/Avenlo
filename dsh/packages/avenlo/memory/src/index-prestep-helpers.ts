@@ -3,10 +3,38 @@
 import { basename } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { needsSensitiveConfirmation } from './evolution.ts'
 import { isAbortError, touchLruMap } from './internal-helpers.ts'
 import type { MemoryStore } from './store.ts'
-import type { MemoryId, MemoryView, SessionMemoryLens } from './types.ts'
+import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
+import type { MemoryId, MemoryPetDigestOptions, MemoryView, SessionMemoryLens } from './types.ts'
+import { memoryView } from './workspace.ts'
+
+const TRIVIAL_PRE_RECALL_QUERIES = new Set([
+  '继续', '继续吧', '好的', '好', '嗯', '嗯嗯', '行', '是的', '对', '收到', '谢谢', '可以',
+  'ok', 'okay', 'yes', 'yep', 'sure', 'continue', 'go on', 'thanks', 'thx', 'nice', 'cool',
+])
+
+/** 判断用户输入是否为无需触发跨轮检索与前瞻富化的极短应答/连接词。 */
+export function isTrivialPreRecallQuery(text: string): boolean {
+  const normalized = text.trim().replaceAll(/[。，,！!？?.…~～\s]+$/gu, '').toLowerCase()
+  return normalized.length < 2 || TRIVIAL_PRE_RECALL_QUERIES.has(normalized)
+}
+
+/** 统一判定 `agent/pre-step` 是否应执行历史记忆预召回与 V3 富化检索（无痕模式、空文本或极短应答一律短路）。 */
+export function shouldRunPreStepRecall(lens: SessionMemoryLens, text: string): boolean {
+  return lens !== 'incognito' && text.length > 0 && !isTrivialPreRecallQuery(text)
+}
+
+/** 将 `getPetDigest` 可选参数归一化为稳定缓存键 `(maxItems:windowDays)`，与 `buildPetDigestSnapshot` 边界严格一致。 */
+export function normalizePetDigestCacheKey(options?: MemoryPetDigestOptions): string {
+  const rawMax = options?.maxItems
+  const maxItems = rawMax !== undefined && Number.isFinite(rawMax) ? Math.min(12, Math.max(1, Math.trunc(rawMax))) : 3
+  const rawWindow = options?.windowDays
+  const windowDays = rawWindow !== undefined && Number.isFinite(rawWindow) ? Math.min(30, Math.max(1, Math.trunc(rawWindow))) : 7
+  return `${String(maxItems)}:${String(windowDays)}`
+}
 
 interface OptionalPlanModeService { isRestricted?(agent: Agent): boolean }
 interface OptionalAgentPresetsLookup { serviceFor?(agent: Agent, name: 'planMode'): OptionalPlanModeService | undefined }
@@ -472,5 +500,59 @@ export function applyCommittedRootDelta(proj: RootCoreProjection, pendingDelta: 
     proj.deliveredCoreIds.add(added.id)
     if (added.truncated) proj.truncatedCoreIds.add(added.id)
     else proj.truncatedCoreIds.delete(added.id)
+  }
+}
+
+/** 为语音通话与指定存活根会话拼装有界（<=1200 字 / <=3600 字节）的脱敏记忆摘要与近期笔记。 */
+export function renderVoiceAndRecentForSession(
+  ctx: Context, store: MemoryStore, sessionId: string, visible: ReadonlySet<number>,
+): string {
+  const agents = ctx.get('agents')
+  const agent = agents?.list().find(candidate => candidate.session.id === sessionId)
+  if (agent === undefined || !isLiveNonSubagentRoot(agents, agent)) return ''
+  try {
+    const view = store.applySessionPolicyToView(memoryView(ctx, agent.session.id))
+    const maxTotalChars = 1200, maxTotalBytes = 3600
+    const summary = store.renderVoiceSummary(view, 10, 900)
+    const sepChars = summary.length > 0 ? 1 : 0
+    const remainingChars = maxTotalChars - summary.length - sepChars
+    if (remainingChars <= 0) return summary.slice(0, maxTotalChars)
+    const summaryBytes = Buffer.byteLength(summary, 'utf8')
+    const remainingBytes = Math.max(0, Math.min(maxTotalBytes - summaryBytes - sepChars, remainingChars * 3))
+    const renderOpts = { excludeDomains: ['project', 'study'] as const }
+    let recent = remainingBytes > 0 ? store.renderRecent(agent.session.id, visible, view, remainingBytes, renderOpts) : ''
+    if (recent.length > remainingChars) {
+      const scaled = Math.min(remainingBytes - 1, Math.floor((Buffer.byteLength(recent, 'utf8') * remainingChars) / recent.length))
+      recent = scaled > 0 ? store.renderRecent(agent.session.id, visible, view, scaled, renderOpts) : ''
+      if (recent.length > remainingChars) recent = store.renderRecent(agent.session.id, visible, view, remainingChars, renderOpts)
+    }
+    return [summary, recent].filter(Boolean).join('\n')
+  } catch (error) {
+    ctx.logger.debug('avenlo-memory: renderForSession degraded (%s): %s', sessionId, error)
+    return ''
+  }
+}
+
+/** 为继承父会话历史事件的 fork 子代理初始化已投射记忆集合与隐私染污标记。 */
+export function seedForkSubagentPrivacy(
+  ctx: Context, store: MemoryStore, rootSessionId: SessionId, rootCoreProjections: Map<SessionId, RootCoreProjection>,
+  inheritedEventCount: number, seededProjectedIds: Set<MemoryId>,
+): boolean {
+  if (inheritedEventCount <= 0) return false
+  try {
+    const rootApproved = store.listApproved(memoryView(ctx, rootSessionId))
+    const rootProj = rootCoreProjections.get(rootSessionId)
+    const relevantRows = rootProj?.baselineCommitted === true && !rootProj.hasUntrackedHistoryRecall
+      ? rootApproved.filter(row => rootProj.deliveredCoreIds.has(row.id) || rootProj.deliveredRecalledIds.has(row.id))
+      : rootApproved
+    let inheritedPrivacy = false
+    for (const row of relevantRows) {
+      seededProjectedIds.add(row.id)
+      if ((row.domain ?? 'daily') === 'daily' || needsSensitiveConfirmation(row.text, row.source.detail)) inheritedPrivacy = true
+    }
+    return inheritedPrivacy
+  } catch (error) {
+    ctx.logger.debug('avenlo-memory: fork subagent privacy view unavailable (%s): %s', rootSessionId, error)
+    return true
   }
 }

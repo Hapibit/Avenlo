@@ -253,6 +253,11 @@ export class FlowBreakTracker {
     return typeof this.attentionGate === 'function' ? this.attentionGate() : this.attentionGate
   }
 
+  private isFocusBlocked(gate: AmbientAttentionGate | undefined, nowMs: number): boolean {
+    const level = gate?.getFocusLevel?.(nowMs)
+    return level === 'L0_CODING_FLOW' || level === 'DND_OR_CALL'
+  }
+
   private enqueueDeferredBreak(
     sessionId: SessionId,
     pulse: FlowDesktopPulseInput | undefined,
@@ -291,7 +296,7 @@ export class FlowBreakTracker {
     const level = this.proactivity()
     if (level !== undefined && level < DEFAULT_MIN_PROACTIVITY) return false
     const gate = this.resolveAttentionGate()
-    if (gate?.replanAmbient === undefined) return false
+    if (gate?.replanAmbient === undefined || this.isFocusBlocked(gate, nowMs)) return false
     const outcome = dispatchReplannedAmbientQueue({
       gate,
       liveContext: buildLiveAmbientContext({
@@ -353,6 +358,7 @@ export class FlowBreakTracker {
       return false
     }
     const gate = this.resolveAttentionGate()
+    if (this.isFocusBlocked(gate, nowMs)) return false
     if (gate !== undefined) {
       if (!gate.canEmitAmbient('flow-break', nowMs, {
         silent: this.isSilent(),

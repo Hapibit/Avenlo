@@ -1,12 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { resolveCoreDbPath } from '../src/core-db.ts'
 import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
-import { parseMemories } from '../src/durable.ts'
+import { readCoreMemoryDoc, seedCoreMemoryDoc, seedRawCoreMemoryRow } from './core-sqlite-test-helpers.ts'
 
 const dirs: string[] = []
 const signal = () => new AbortController().signal
@@ -32,25 +33,16 @@ it('manages global memory without Agent or selected Session and preserves owner 
   expect(saved.write?.record?.source).not.toHaveProperty('sessionId')
   const reopened = await MemoryStore.open(directory)
   expect(reopened.ownerOverview('all', 0, 0, 0, 0).approved).toHaveLength(1)
-  expect(JSON.parse(await readFile(join(directory, 'memories.json'), 'utf8'))).toHaveProperty('format', 2)
+  expect(readCoreMemoryDoc(directory).memories).toHaveProperty('format', 2)
 })
 
-it('keeps the exact owner preview available after a competing file lock times out', async () => {
-  const { directory, store } = await fixture()
+it('keeps the exact owner preview available after an aborted commit attempt before succeeding once', async () => {
+  const { store } = await fixture()
   const plan = store.prepareOwner({ kind: 'remember', category: 'user_fact', text: '用户喜欢晨间散步' }, signal())
-  const entered = Promise.withResolvers<undefined>(), release = Promise.withResolvers<undefined>()
-  const held = withFileLock(join(directory, 'memories.json'), async () => { entered.resolve(undefined); await release.promise })
-  await entered.promise
-  let now = Date.now()
-  const clock = vi.spyOn(Date, 'now').mockImplementation(() => { now += 16_000; return now })
-  try {
-    await expect(store.commitOwner(plan.id, signal())).rejects.toThrow(/lock/u)
-    expect(store.listApproved()).toEqual([])
-  } finally {
-    clock.mockRestore()
-    release.resolve(undefined)
-    await held
-  }
+  const cancelled = new AbortController()
+  cancelled.abort(new Error('caller cancelled commit'))
+  await expect(store.commitOwner(plan.id, cancelled.signal)).rejects.toThrow(/cancelled/u)
+  expect(store.listApproved()).toEqual([])
   await expect(store.commitOwner(plan.id, signal())).resolves.toMatchObject({ write: { state: 'active' } })
   await expect(store.commitOwner(plan.id, signal())).rejects.toThrow(/consumed/u)
 })
@@ -90,20 +82,20 @@ it('searches the whole owner library before pagination and keeps source distinct
     const plan = store.prepareOwner({ kind: 'remember', category: 'user_fact', text: `独立资料编号_${index}_内容` }, signal())
     await store.commitOwner(plan.id, signal())
   }
-  const path = join(directory, 'memories.json'), document = parseMemories(JSON.parse(await readFile(path, 'utf8')))
+  const document = readCoreMemoryDoc(directory).memories
   const [record] = document.records
   if (record === undefined) throw new Error('missing fixture record')
   record.source = { sessionId: SessionId('closed-root'), seqs: [1], detail: '对话原文', nature: 'reported' }
-  await writeFile(path, JSON.stringify(document))
+  seedCoreMemoryDoc(directory, document)
   const reopened = await MemoryStore.open(directory)
-  const before = await readFile(path, 'utf8')
+  const before = readCoreMemoryDoc(directory).memories
   expect(reopened.ownerOverview('all', 0, 0, 0, 0, { text: '_0_', source: 'all' })).toMatchObject({ approvedTotal: 1, approvedPages: 1 })
   const conversation = reopened.ownerOverview('global', 0, 0, 0, 0, { text: '', source: 'conversation' })
   expect(conversation.approved).toHaveLength(1)
   expect(conversation.approved[0]!.source).toMatchObject({ sessionId: 'closed-root' })
   expect(reopened.ownerOverview('global', 0, 0, 0, 0, { text: '', source: 'manual' }).approvedTotal).toBe(23)
   expect(reopened.ownerOverview('workspace', 0, 0, 0, 0, { text: '', source: 'manual' }).approvedTotal).toBe(0)
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(directory).memories).toEqual(before)
 })
 
 it('filters current facts and audit history by category and history status', async () => {
@@ -128,17 +120,18 @@ it('filters current facts and audit history by category and history status', asy
     .toThrow('invalid owner search')
 })
 
-it('persists pin and importance as metadata without rewriting facts or upgrading the library', async () => {
+it('persists pin and importance as metadata without rewriting fact rows in avenlo-core.sqlite', async () => {
   const { store, directory } = await fixture()
   const plan = store.prepareOwner({ kind: 'remember', category: 'user_fact', text: '用户喜欢在清晨散步' }, signal())
   const saved = await store.commitOwner(plan.id, signal()), record = saved.write!.record!
-  const before = await readFile(join(directory, 'memories.json'), 'utf8')
+  const before = readCoreMemoryDoc(directory).memories
   const preference = await store.setOwnerPreference(record.id, { pinned: true, importance: 75 }, null, signal())
   expect(preference).toMatchObject({ factId: record.factId, pinned: true, importance: 75 })
-  expect(await readFile(join(directory, 'memories.json'), 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(directory).memories).toEqual(before)
   const reopened = await MemoryStore.open(directory)
   expect(reopened.ownerOverview('all', 0, 0, 0, 0).preferences).toEqual([preference])
-  expect(JSON.parse(await readFile(join(directory, 'memory-preferences.json'), 'utf8'))).toHaveProperty('items', [preference])
+  expect(readCoreMemoryDoc(directory).preferences).toHaveProperty('items', [preference])
+  expect(existsSync(join(directory, 'memory-preferences.json'))).toBe(false)
 })
 
 it('rejects stale preference edits, invalid priority and updates to forgotten facts', async () => {
@@ -153,16 +146,15 @@ it('rejects stale preference edits, invalid priority and updates to forgotten fa
   await expect(store.setOwnerPreference(record.id, { pinned: false }, first, signal())).rejects.toThrow(/失效|不存在/u)
   expect(store.ownerOverview('all', 0, 0, 0, 0).preferences).toEqual([])
 })
-it('keeps format1 bytes on read and backs up the exact old file on first write', async () => {
-  const { directory } = await fixture()
-  const original = '{"format":1,"drafts":[],"records":[],"approvals":[],"evolutions":[],"cautious":false}\n'
-  await writeFile(join(directory, 'memories.json'), original)
-  const store = await MemoryStore.open(directory)
+it('performs zero disk writes on read-only ownerOverview and creates only avenlo-core.sqlite on first write', async () => {
+  const { directory, store } = await fixture()
   store.ownerOverview('all', 0, 0, 0, 0)
-  expect(await readFile(join(directory, 'memories.json'), 'utf8')).toBe(original)
+  expect(existsSync(resolveCoreDbPath(directory))).toBe(false)
   const plan = store.prepareOwner({ kind: 'cautious', enabled: true }, signal())
   await store.commitOwner(plan.id, signal())
-  expect(await readFile(join(directory, 'memories.format1.backup.json'), 'utf8')).toBe(original)
+  expect(existsSync(resolveCoreDbPath(directory))).toBe(true)
+  expect(existsSync(join(directory, 'memories.json'))).toBe(false)
+  expect(existsSync(join(directory, 'memories.format1.backup.json'))).toBe(false)
 })
 it('cancels sensitive previews and rejects stale, replayed and aborted plans', async () => {
   const { store } = await fixture()
@@ -243,7 +235,7 @@ it('forgets dependency graphs and recent copies and undoes through new owner ver
   expect(store.get(restoredBase.id)).toBeUndefined()
   expect(store.get(derived.id)).toBeUndefined()
   expect(store.renderRecent(view.sessionId, new Set())).toBe('')
-  expect(JSON.parse(await readFile(join(directory, 'recent.json'), 'utf8'))).toHaveProperty('format', 1)
+  expect(readCoreMemoryDoc(directory).recent).toHaveProperty('notes', [])
 })
 it('reopens owner sources inside drafts, approval snapshots and evolution history', async () => {
   const { directory, store } = await fixture()
@@ -262,10 +254,10 @@ it('reopens owner sources inside drafts, approval snapshots and evolution histor
   expect(reopened.drafts().map(r => r.id)).toEqual([remaining.id])
   expect(reopened.approvals()[0]!.drafts[0]!.source.kind).toBe('owner-ui')
   expect(reopened.ownerOverview('all', 0, 0, 0, 0).evolutions[0]!.before[0]!.source.kind).toBe('owner-ui')
-  const raw = parseMemories(JSON.parse(await readFile(join(directory, 'memories.json'), 'utf8')))
-  raw.format = 1
-  await writeFile(join(directory, 'memories.json'), JSON.stringify(raw))
-  await expect(MemoryStore.open(directory)).rejects.toThrow(/format2/)
+  reopened.close()
+  store.close()
+  seedRawCoreMemoryRow(directory, 'memories', 'corrupt-owner-row', JSON.stringify({ id: 'corrupt-owner-row', useCount: -5 }))
+  await expect(MemoryStore.open(directory)).rejects.toThrow()
 })
 it('previews all invalidated dependent facts and exact written versions', async () => {
   const { directory } = await fixture()

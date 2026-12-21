@@ -126,7 +126,7 @@ async function createFixture(options: { readonly workspaceId?: string } = {}) {
   }
 
   const openStore = async () => {
-    const store = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+    const store = await MemoryStore.open(join(root, 'avenlo'))
     cleanups.push(async () => { store.close() })
     return store
   }

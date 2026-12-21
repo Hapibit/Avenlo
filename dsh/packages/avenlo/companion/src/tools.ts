@@ -11,9 +11,10 @@ import { registerLifestyleTools } from './lifestyle-tools.ts'
 import { registerPersonalTodoTool } from './personal-todo-tool.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
 import { emitCompanionUpdated } from './events.ts'
+import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
 import { renderCompanionGetOutput } from './tool-render.ts'
-import { pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent } from './shared.ts'
+import { getOptionalService, pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent } from './shared.ts'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-user-questions'
 
@@ -245,7 +246,7 @@ export function registerCompanionTools(
   owner: Context,
   agent: Agent,
   store: CompanionStore,
-  publish: () => void,
+  publish: (changed?: boolean, options?: { readonly forcePluginState?: boolean }) => void,
   lifetime: AbortSignal,
   generation?: CompanionGenerationBridge,
   onUpdated: (kind: string) => void = (kind) => { emitCompanionUpdated(owner, kind) },
@@ -272,7 +273,24 @@ export function registerCompanionTools(
         return new Promise((resolve) => {
           control(exec.agent, exec.signal)
           assertNoUnknownCompanionKeys({ ...rawArgs }, new Set(), [], 'get')
-          resolve({ result: JSON.stringify({ persona: store.persona(), current: store.snapshot(agent.session.id) }) })
+          const sessionLens = readMemorySessionLens(owner, agent.session.id)
+          const isIsolated = isPersonalHistoryIsolatedLens(sessionLens)
+          const isIncognito = sessionLens === 'incognito'
+          const rawPersona = store.persona()
+          const rawCurrent = store.snapshot(agent.session.id)
+          const sanitizeStyle = (style: typeof rawPersona.style) => {
+            if (!isIncognito) return style
+            const nextStyle = { ...style, custom: '' }
+            delete nextStyle.userAddresses
+            return nextStyle
+          }
+          const persona = isIsolated
+            ? { ...rawPersona, style: sanitizeStyle(rawPersona.style), growth: [] }
+            : rawPersona
+          const current = isIsolated
+            ? { ...rawCurrent, persona: { ...rawCurrent.persona, style: sanitizeStyle(rawCurrent.persona.style) }, growth: [] }
+            : rawCurrent
+          resolve({ result: JSON.stringify({ persona, current }) })
         })
       },
     }),
@@ -419,6 +437,17 @@ export function registerCompanionTools(
           evidence_status: evidenceStatus,
           source_seq: sourceSeq,
         }
+        if (readMemorySessionLens(owner, agent.session.id) === 'incognito') {
+          return {
+            result: JSON.stringify({
+              blocked: true,
+              reason: 'incognito',
+              message: 'companion: 当前会话处于无痕模式，暂停读取或修改跨会话全局模拟成长。',
+              growthEnabled: store.persona().growthEnabled,
+              growth: [],
+            }),
+          }
+        }
         const evidence = await inspectCompanionSession(agent, signal,
           events => origin(agent, events, signal, args.action, args.source_seq, exec.rootCallId, generation))
         const source = evidence.source
@@ -497,7 +526,7 @@ export function registerCompanionTools(
           ...pickDefined({ label: args.label }), reason: args.reason,
           deltas: pickDefined({ energy, warmth, calm }),
         }, signal)
-        publish()
+        publish(true, { forcePluginState: true })
         onUpdated('mood')
         return { result: JSON.stringify(store.snapshot(agent.session.id).mood) }
       },
@@ -517,7 +546,7 @@ export function registerCompanionTools(
         const signal = control(exec.agent, exec.signal)
         assertNoUnknownCompanionKeys({ ...args }, new Set(['event', 'delta']), ['event', 'delta'], 'vitals')
         await store.setVitals(agent.session.id, { event: args.event, ...pickDefined({ delta: args.delta }) }, signal)
-        publish()
+        publish(true, { forcePluginState: true })
         return { result: JSON.stringify(store.snapshot(agent.session.id).vitals) }
       },
     }),
@@ -542,10 +571,10 @@ export function registerCompanionTools(
     let todoMounted = false
     const mountTodo = () => {
       if (todoMounted || owner.fiber.uid === null || lifetime.aborted) return
-      const service: unknown = Reflect.apply(owner.get.bind(owner), undefined, ['avenloPetTodos'])
+      const service: unknown = getOptionalService(owner, 'avenloPetTodos')
       if (service === undefined) return
       todoMounted = true
-      owner.effect(() => registerPersonalTodoTool(owner, agent, lifetime))
+      owner.effect(() => registerPersonalTodoTool(owner, agent, lifetime, store.coreDb()))
     }
     mountTodo()
     owner.on('internal/service', (name) => {

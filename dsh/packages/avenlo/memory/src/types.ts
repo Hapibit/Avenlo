@@ -423,12 +423,13 @@ export interface MemoryCardEditDiff {
   readonly blockedReason?: string
 }
 
-/** 本地卡片扫描摘要（含 >50% 批量误删熔断标志）。 */
+/** 本地卡片扫描摘要（Markdown 卡片为单向只读导出视图，不反向覆盖数据库）。 */
 export interface MemoryCardScanReport {
   readonly scannedFiles: number
   readonly diffs: readonly MemoryCardEditDiff[]
   readonly bulkDeleteTripped: boolean
   readonly deletedRatio: number
+  readonly readOnlyExport?: boolean
 }
 
 /** 本地 `files/*.md` 双向同步回执。 */

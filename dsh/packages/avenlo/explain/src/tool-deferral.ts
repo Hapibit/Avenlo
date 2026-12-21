@@ -37,20 +37,26 @@ import {
   mergeSearchKeywords,
 } from './tool-deferral-catalog.ts'
 import {
+  ModelUpdateCapabilityCache,
+  applyAgentDenyRestriction,
   buildSearchToolResultJson,
   classifyModeEvent,
   extractPlainUserText,
   formatDiscoveryCircuitBreakerMessage,
   isGoalModeActiveForAgent,
   isPlanModeActiveForAgent,
+  isToolModePinnedForAgent,
   parseAgentRouteKey,
   planDiscoveryCircuitBreakerRecovery,
   prewarmMessageKey,
-  readSessionProjectionState,
-  resolveAgentRouteKey,
-  resolveModelToolUpdateMode,
+  recordBoundedPrewarmKey,
 } from './tool-deferral-recovery.ts'
-import type { AgentRouteKey, ToolUpdateMode } from './tool-deferral-recovery.ts'
+import type {
+  PendingPrewarmMessage,
+  ResolvedModelUpdateCapabilities,
+  SystemPromptUpdateMode,
+  ToolUpdateMode,
+} from './tool-deferral-recovery.ts'
 import {
   clearToolSearchIndexCache,
   extractTextFromBlocks,
@@ -80,7 +86,15 @@ export {
   searchDeferredTools,
   tokenizeToolSearchText,
 }
-export type { DeferredToolSearchHit, IndexedDeferredTool, ToolCallReliabilitySnapshot, ToolDeferralSavingsReport, ToolUpdateMode }
+export type {
+  DeferredToolSearchHit,
+  IndexedDeferredTool,
+  ResolvedModelUpdateCapabilities,
+  SystemPromptUpdateMode,
+  ToolCallReliabilitySnapshot,
+  ToolDeferralSavingsReport,
+  ToolUpdateMode,
+}
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
@@ -164,11 +178,14 @@ interface AgentDeferralState {
   readonly deniedInheritedNames: Set<string>
   readonly searchActivatedNames: Set<string>
   readonly tempReadonlyExposureCounts: WeakMap<StoredDeferredEntry, number>
+  readonly pendingPrewarmMessages: PendingPrewarmMessage[]
+  readonly prewarmedMessageKeys: Set<string>
   userTurnCount: number
+  claimStepEpoch: number
   discoveryMissStreak: number
   disposeDeny?: (() => void) | undefined
   searchToolDisposer?: (() => void) | undefined
-  lastPrewarmedMessageKey?: string | undefined
+  lastPrewarmBatchKey?: string | undefined
   lastEmittedDeferredTools?: number | undefined
   pendingDeferralReport: boolean
   reportFlushScheduled: boolean
@@ -193,9 +210,6 @@ function clampFiniteInt(raw: number | undefined, fallback: number, min: number, 
   const candidate = raw !== undefined && Number.isFinite(raw) ? Math.trunc(raw) : fallback
   return Math.max(min, Math.min(max, candidate))
 }
-
-interface OptionalServiceLookup { get(name: string): unknown }
-interface LlmModelInfoLookup { resolveModelInfo?(provider: string, model: string): Promise<unknown> }
 
 const SEARCH_OUTPUT = {
   schema: {
@@ -225,9 +239,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
   private readonly reliabilityTracker = new ToolCallReliabilityTracker()
   private readonly autoActivatedTokens = new WeakSet<object>()
   private readonly reconcilingAgents = new WeakSet<Agent>()
-  private readonly pendingSelectedRoutes = new WeakMap<Session, AgentRouteKey>()
-  private readonly modelToolUpdateCache = new Map<string, ToolUpdateMode>()
-  private readonly pendingModelToolUpdateResolutions = new Map<string, Promise<void>>()
+  private readonly modelCapabilities = new ModelUpdateCapabilityCache()
   private reconciling = false
   private reconcilePending = false
   private selfTriggeredToolsChangeDepth = 0
@@ -255,7 +267,8 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
         if (execState !== undefined && !(result.isError && result.error.info?.code === 'UNKNOWN_TOOL')) {
           const usedEntry = execState.entries.get(exec.name)
           if (usedEntry?.activated && usedEntry.prewarmedAtTurn !== undefined) {
-            usedEntry.prewarmedAtTurn = execState.userTurnCount
+            execState.searchActivatedNames.add(exec.name)
+            usedEntry.prewarmedAtTurn = undefined
           }
         }
         if (execState !== undefined && !result.isError && downstream.kind !== 'block' && exec.name !== AVENLO_TOOLS_SEARCH_NAME) {
@@ -290,44 +303,51 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       this.reconcileAllRootAgents()
     })
     ctx.on('llm/adapters-updated', () => {
-      this.modelToolUpdateCache.clear()
+      this.modelCapabilities.onAdaptersUpdated()
       for (const agent of this.ctx.agents.roots()) void this.prefetchModelToolUpdate(agent)
     })
     ctx.on('system-prompt/pre-assemble', async (context) => {
       if (context.readonly === true || context.agent === undefined) return
       await this.prefetchModelToolUpdate(context.agent)
+      this.flushPendingPrewarmMessages(context.agent)
+      const state = this.agentStates.get(context.agent)
+      if (state !== undefined) state.claimStepEpoch += 1
       this.syncModeRequiredTools(context.agent)
     }, { global: true })
-    ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
       if (this.disposed || !this.enabled || !this.isRootAgent(agent) || message.source.kind !== 'user') return
+      const state = this.agentStates.get(agent)
+      if (state === undefined) return
+      const batchKey = typeof turn === 'number' && Number.isFinite(turn)
+        ? `claim-turn:${String(turn)}`
+        : `claim-epoch:${String(state.claimStepEpoch)}`
       const text = extractPlainUserText(message.content)
-      this.handlePlainLanguagePrewarm(agent, prewarmMessageKey(message.id, text), text)
+      this.enqueueOrRunPlainLanguagePrewarm(agent, prewarmMessageKey(message.id, text), text, batchKey)
     }, { global: true })
     ctx.on('session/event', (session, event) => {
       if (this.disposed || !this.enabled || event.type === 'avenlo/tool-deferral') return
       const agent = this.findRootAgentBySession(session)
       if (agent === undefined) return
       if (event.type === 'request/header') {
-        const pending = this.pendingSelectedRoutes.get(session)
         const cfg = event.data.header.config
-        if (pending !== undefined && pending.provider === cfg.provider && pending.model === cfg.model) {
-          this.pendingSelectedRoutes.delete(session)
-        }
+        this.modelCapabilities.clearConfirmedSelection(session, cfg.provider, cfg.model)
+        const headerState = this.agentStates.get(agent)
+        if (headerState !== undefined) headerState.claimStepEpoch += 1
         void this.prefetchModelToolUpdate(agent)
       } else if ((event.type as string) === 'model/selection') {
         const selected = parseAgentRouteKey((event as { readonly data?: unknown }).data)
         if (selected !== undefined) {
-          this.pendingSelectedRoutes.set(session, selected)
+          this.modelCapabilities.recordPendingSelection(session, selected)
           void this.prefetchModelToolUpdate(agent)
         }
       }
       if (event.type === 'user/message' && event.data.source.kind === 'user') {
         const text = extractPlainUserText(event.data.content)
-        this.handlePlainLanguagePrewarm(agent, prewarmMessageKey(event.data.id, text), text)
+        this.enqueueOrRunPlainLanguagePrewarm(agent, prewarmMessageKey(event.data.id, text), text)
       }
       const action = classifyModeEvent(event)
-      if (action === 'promote-plan') this.promoteDeferredTools(agent, PLAN_MODE_REQUIRED_TOOLS)
-      else if (action === 'promote-goal') this.promoteDeferredTools(agent, GOAL_MODE_REQUIRED_TOOLS)
+      if (action === 'promote-plan') this.promoteDeferredTools(agent, PLAN_MODE_REQUIRED_TOOLS, { pin: false })
+      else if (action === 'promote-goal') this.promoteDeferredTools(agent, GOAL_MODE_REQUIRED_TOOLS, { pin: false })
       else if (action === 'sync') this.syncModeRequiredTools(agent)
       const state = this.agentStates.get(agent)
       if (state?.pendingDeferralReport && agent.session.seq > 0) {
@@ -345,8 +365,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       for (const agent of [...this.agentStates.keys()]) this.cleanupAgent(agent)
       this.agentStates.clear()
       this.reliabilityTracker.clear()
-      this.modelToolUpdateCache.clear()
-      this.pendingModelToolUpdateResolutions.clear()
+      this.modelCapabilities.onAdaptersUpdated()
     })
   }
 
@@ -709,89 +728,83 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
 
   private syncModeRequiredTools(agent: Agent): void {
     if (this.disposed || !this.enabled || !this.isRootAgent(agent)) return
-    if (isPlanModeActiveForAgent(this.ctx, agent)) this.promoteDeferredTools(agent, PLAN_MODE_REQUIRED_TOOLS)
-    if (isGoalModeActiveForAgent(this.ctx, agent)) this.promoteDeferredTools(agent, GOAL_MODE_REQUIRED_TOOLS)
+    if (isPlanModeActiveForAgent(this.ctx, agent)) this.promoteDeferredTools(agent, PLAN_MODE_REQUIRED_TOOLS, { pin: false })
+    if (isGoalModeActiveForAgent(this.ctx, agent)) this.promoteDeferredTools(agent, GOAL_MODE_REQUIRED_TOOLS, { pin: false })
     if (isSkydiveTurnActiveOnContext(this.ctx, agent.session.id)) {
-      this.promoteDeferredTools(agent, SKYDIVE_MODE_REQUIRED_TOOLS)
+      this.promoteDeferredTools(agent, SKYDIVE_MODE_REQUIRED_TOOLS, { pin: false })
     }
   }
   private isPtcMode(agent: Agent): boolean { return agent.ctx.tools.get(RUN_CODE_NAME, agent) !== undefined }
 
-  private resolveAgentRoute(agent: Agent): AgentRouteKey | undefined {
-    return resolveAgentRouteKey(
-      agent,
-      this.pendingSelectedRoutes.get(agent.session),
-      readSessionProjectionState(this.ctx, agent.session, 'modelSelection'),
-    )
-  }
-
   private resolveToolUpdateMode(agent: Agent): ToolUpdateMode {
-    const route = this.resolveAgentRoute(agent)
-    if (route === undefined) return 'none'
-    return this.modelToolUpdateCache.get(`${route.provider}\0${route.model}`) ?? 'none'
+    return this.modelCapabilities.getCapabilities(this.ctx, agent).toolUpdate
   }
 
-  private async prefetchModelToolUpdate(agent: Agent): Promise<void> {
-    const route = this.resolveAgentRoute(agent)
-    if (route === undefined) return
-    const key = `${route.provider}\0${route.model}`
-    if (this.modelToolUpdateCache.has(key)) return
-    const inflight = this.pendingModelToolUpdateResolutions.get(key)
-    if (inflight !== undefined) {
-      await inflight
+  private prefetchModelToolUpdate(agent: Agent): Promise<void> {
+    return this.modelCapabilities.prefetch(this.ctx, agent, () => this.disposed)
+  }
+
+  private enqueueOrRunPlainLanguagePrewarm(agent: Agent, msgKey: string, text: string, batchKey?: string): void {
+    const state = this.agentStates.get(agent)
+    if (state === undefined || state.prewarmedMessageKeys.has(msgKey)) return
+    if (state.pendingPrewarmMessages.some(item => item.msgKey === msgKey)) return
+    if (this.modelCapabilities.isWarmForAgent(this.ctx, agent)) {
+      this.flushPendingPrewarmMessages(agent)
+      this.handlePlainLanguagePrewarm(agent, msgKey, text, batchKey)
       return
     }
-    const llm = (this.ctx as OptionalServiceLookup).get('llm')
-    if (!isPlainRecord(llm)) return
-    const modelInfoLookup: LlmModelInfoLookup = llm
-    if (typeof modelInfoLookup.resolveModelInfo !== 'function') return
-    const task = (async () => {
-      try {
-        const info = await modelInfoLookup.resolveModelInfo?.(route.provider, route.model)
-        if (this.disposed) return
-        this.modelToolUpdateCache.set(key, resolveModelToolUpdateMode(info))
-      } catch (error: unknown) {
-        const logger = Reflect.get(this.ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
-        logger?.debug?.('explain: model toolUpdate probe failed (%s)', error instanceof Error ? error.name : typeof error)
-      } finally {
-        this.pendingModelToolUpdateResolutions.delete(key)
+    const pendingBatch = state.pendingPrewarmMessages[0]?.batchKey
+    const samePendingBatch = batchKey !== undefined && pendingBatch === batchKey
+    if (!samePendingBatch) {
+      for (const dropped of state.pendingPrewarmMessages) {
+        recordBoundedPrewarmKey(state.prewarmedMessageKeys, dropped.msgKey)
       }
-    })()
-    this.pendingModelToolUpdateResolutions.set(key, task)
-    await task
+      state.pendingPrewarmMessages.length = 0
+    }
+    state.pendingPrewarmMessages.push({ msgKey, text, batchKey })
+    void this.prefetchModelToolUpdate(agent)
   }
 
-  private isToolModePinned(agent: Agent, name: string): boolean {
-    return (PLAN_MODE_REQUIRED_TOOLS.includes(name) && isPlanModeActiveForAgent(this.ctx, agent))
-      || (GOAL_MODE_REQUIRED_TOOLS.includes(name) && isGoalModeActiveForAgent(this.ctx, agent))
-      || (SKYDIVE_MODE_REQUIRED_TOOLS.includes(name) && isSkydiveTurnActiveOnContext(this.ctx, agent.session.id))
-  }
-
-  private handlePlainLanguagePrewarm(agent: Agent, msgKey: string, text: string): void {
+  private flushPendingPrewarmMessages(agent: Agent): void {
+    if (this.disposed || !this.enabled || !this.isRootAgent(agent)) return
     const state = this.agentStates.get(agent)
-    if (state === undefined || state.lastPrewarmedMessageKey === msgKey) return
-    state.lastPrewarmedMessageKey = msgKey
-    state.userTurnCount += 1
+    if (state === undefined || state.pendingPrewarmMessages.length === 0) return
+    const queued = state.pendingPrewarmMessages.splice(0)
+    for (const item of queued) {
+      this.handlePlainLanguagePrewarm(agent, item.msgKey, item.text, item.batchKey)
+    }
+  }
+
+  private handlePlainLanguagePrewarm(agent: Agent, msgKey: string, text: string, batchKey?: string): void {
+    const state = this.agentStates.get(agent)
+    if (state === undefined || !recordBoundedPrewarmKey(state.prewarmedMessageKeys, msgKey)) return
+    const isSameClaimBatch = batchKey !== undefined && state.lastPrewarmBatchKey === batchKey
+    state.lastPrewarmBatchKey = batchKey
+    if (!isSameClaimBatch) {
+      state.userTurnCount += 1
+    }
     const currentTurn = state.userTurnCount
 
     const sessionRecord: unknown = agent.session
     const isTurn2Plus = isPlainRecord(sessionRecord) && typeof sessionRecord['requestHeader'] === 'function'
       && agent.session.requestHeader() !== undefined
     const ptcMode = this.isPtcMode(agent)
-    const toolUpdateMode = this.resolveToolUpdateMode(agent)
-    const allowPrewarmThisTurn = !(isTurn2Plus && (ptcMode || toolUpdateMode === 'none'))
+    const capabilities = this.modelCapabilities.getCapabilities(this.ctx, agent)
+    const allowPrewarmThisTurn = !(isTurn2Plus && (ptcMode || capabilities.toolUpdate === 'none'))
     const prewarmTools = allowPrewarmThisTurn ? detectPlainLanguageToolPrewarm(text) : []
     const matchedSet = new Set(prewarmTools)
-    const allowDemoteThisTurn = !ptcMode && toolUpdateMode === 'in-history'
+    const allowDemoteThisTurn = !ptcMode
+      && capabilities.toolUpdate === 'in-history'
+      && capabilities.systemPromptUpdate === 'in-history'
 
     const expiredNames: string[] = []
     for (const [name, entry] of state.entries) {
       if (!entry.activated || entry.prewarmedAtTurn === undefined) continue
-      if (state.searchActivatedNames.has(name) || this.isToolModePinned(agent, name)) {
+      if (entry.source === 'inherited' || state.searchActivatedNames.has(name)) {
         entry.prewarmedAtTurn = undefined
         continue
       }
-      if (matchedSet.has(name)) {
+      if (isToolModePinnedForAgent(this.ctx, agent, name) || matchedSet.has(name)) {
         entry.prewarmedAtTurn = currentTurn
         continue
       }
@@ -807,31 +820,37 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
   }
 
   private demotePrewarmedTools(agent: Agent, names: readonly string[]): void {
-    if (this.isPtcMode(agent) || this.resolveToolUpdateMode(agent) !== 'in-history') return
+    const capabilities = this.modelCapabilities.getCapabilities(this.ctx, agent)
+    if (
+      this.isPtcMode(agent)
+      || capabilities.toolUpdate !== 'in-history'
+      || capabilities.systemPromptUpdate !== 'in-history'
+    ) {
+      return
+    }
     const state = this.agentStates.get(agent)
     if (state === undefined) return
-    let inheritedMaskChanged = false
     let demotedCount = 0
 
     this.mutateAgentTools(agent, () => {
       for (const name of names) {
         const entry = state.entries.get(name)
-        if (entry === undefined || !entry.activated || state.searchActivatedNames.has(name) || this.isToolModePinned(agent, name)) {
+        if (
+          entry === undefined
+          || !entry.activated
+          || entry.source === 'inherited'
+          || state.searchActivatedNames.has(name)
+          || isToolModePinnedForAgent(this.ctx, agent, name)
+        ) {
           continue
         }
-        if (entry.source === 'registered') {
-          entry.activeDisposer?.()
-          entry.activeDisposer = undefined
-        } else {
-          state.deniedInheritedNames.add(name)
-          inheritedMaskChanged = true
-        }
+        entry.activeDisposer?.()
+        entry.activeDisposer = undefined
         entry.activated = false
         entry.prewarmedAtTurn = undefined
         demotedCount += 1
       }
       if (demotedCount > 0) invalidateDeferralCatalogCache(state)
-      if (inheritedMaskChanged) this.syncDenyRestriction(agent, state)
     })
 
     if (demotedCount > 0) this.scheduleDeferralReport(agent, state)
@@ -883,7 +902,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
   ): { readonly newlyActivated: string[]; readonly alreadyActive: string[] } {
     const state = this.agentStates.get(agent)
     if (state === undefined) return { newlyActivated: [], alreadyActive: [] }
-    const pin = options.pin !== false
+    const requestPin = options.pin !== false
     const newlyActivated: string[] = []
     const alreadyActive: string[] = []
     let inheritedMaskChanged = false
@@ -892,6 +911,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
       for (const name of names) {
         const entry = state.entries.get(name)
         if (entry === undefined) continue
+        const pin = requestPin || entry.source === 'inherited'
         if (pin) {
           state.searchActivatedNames.add(name)
           entry.prewarmedAtTurn = undefined
@@ -1077,7 +1097,7 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
         return
       }
 
-      const applied = this.runSelfToolMutation(() => this.applyDenyRestriction(agent, targetDeny))
+      const applied = this.runSelfToolMutation(() => applyAgentDenyRestriction(agent, targetDeny))
       for (const ignored of applied.nonRestrictable) state.nonRestrictableNames.add(ignored)
       state.disposeDeny = applied.disposer
       state.deniedInheritedNames.clear()
@@ -1107,44 +1127,6 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     })
   }
 
-  private applyDenyRestriction(
-    agent: Agent,
-    names: readonly string[],
-  ): { readonly disposer?: () => void; readonly denied: readonly string[]; readonly nonRestrictable: readonly string[] } {
-    try {
-      return { disposer: agent.ctx.tools.restrict({ deny: names }), denied: names, nonRestrictable: [] }
-    } catch {
-      const partitioned = this.partitionRestrictable(agent, names)
-      const disposer = partitioned.restrictable.length > 0
-        ? agent.ctx.tools.restrict({ deny: partitioned.restrictable })
-        : undefined
-      return {
-        ...(disposer === undefined ? {} : { disposer }),
-        denied: partitioned.restrictable,
-        nonRestrictable: partitioned.nonRestrictable,
-      }
-    }
-  }
-
-  private partitionRestrictable(agent: Agent, names: readonly string[]): {
-    readonly restrictable: string[]
-    readonly nonRestrictable: string[]
-  } {
-    try {
-      agent.ctx.tools.restrict({ deny: names })()
-      return { restrictable: [...names], nonRestrictable: [] }
-    } catch {
-      if (names.length === 1) return { restrictable: [], nonRestrictable: [...names] }
-      const mid = Math.floor(names.length / 2)
-      const left = this.partitionRestrictable(agent, names.slice(0, mid))
-      const right = this.partitionRestrictable(agent, names.slice(mid))
-      return {
-        restrictable: [...left.restrictable, ...right.restrictable],
-        nonRestrictable: [...left.nonRestrictable, ...right.nonRestrictable],
-      }
-    }
-  }
-
   private ensureAgentState(agent: Agent): AgentDeferralState {
     let state = this.agentStates.get(agent)
     if (state === undefined) {
@@ -1155,7 +1137,10 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
         deniedInheritedNames: new Set(),
         searchActivatedNames: new Set(),
         tempReadonlyExposureCounts: new WeakMap(),
+        pendingPrewarmMessages: [],
+        prewarmedMessageKeys: new Set(),
         userTurnCount: 0,
+        claimStepEpoch: 0,
         discoveryMissStreak: 0,
         pendingDeferralReport: false,
         reportFlushScheduled: false,
@@ -1232,7 +1217,9 @@ export default class AvenloToolDeferralService extends Service implements Avenlo
     const state = this.agentStates.get(agent)
     if (state === undefined) return
     this.agentStates.delete(agent)
-    this.pendingSelectedRoutes.delete(agent.session)
+    this.modelCapabilities.cleanupSession(agent.session)
+    state.pendingPrewarmMessages.length = 0
+    state.prewarmedMessageKeys.clear()
     state.pendingDeferralReport = false
     this.runSelfToolMutation(() => {
       try {

@@ -532,25 +532,21 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
   })
 
   it('sanitizes foreign-content <style> bodies, decodes <meta http-equiv> entities, and ignores commented <head> raw tags', () => {
-    // 1. Foreign content (<svg>/<math>, respecting nested depth and self-closing />) must not treat <style> as rawtext.
-    const svgStyleImg = explainPlugin.prepareExplainWidgetMeta({
+    // 1. Foreign content (<svg>/<math>, respecting nested depth and self-closing />) fails closed on child open tags.
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
       title: 'SVG Style Img Onerror',
       html: '<svg><style><img onerror="alert(1)" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></style></svg>',
-    })
-    expect(svgStyleImg.html).not.toMatch(/\bonerror\b/iu)
-    expect(svgStyleImg.html).toContain('<img ')
+    })).toThrow('离线沙箱')
 
-    const mathStyleImg = explainPlugin.prepareExplainWidgetMeta({
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
       title: 'Math Style Img Onerror',
       html: '<math><style><img onerror="alert(2)"></style></math>',
-    })
-    expect(mathStyleImg.html).not.toMatch(/\bonerror\b/iu)
+    })).toThrow('离线沙箱')
 
-    const nestedSelfClosingSvg = explainPlugin.prepareExplainWidgetMeta({
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
       title: 'Nested Self-Closing SVG Style',
       html: '<svg><svg/><style><img onerror="alert(3)"></style></svg>',
-    })
-    expect(nestedSelfClosingSvg.html).not.toMatch(/\bonerror\b/iu)
+    })).toThrow('离线沙箱')
 
     const afterSelfClosingSvg = explainPlugin.prepareExplainWidgetMeta({
       title: 'HTML Style After Self-Closing SVG',

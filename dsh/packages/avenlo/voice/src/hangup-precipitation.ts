@@ -101,12 +101,19 @@ function logPrecipitationFallback(ctx: Context | undefined, scope: string, error
   }
 }
 
+interface OptionalServiceReader {
+  get(key: string): unknown
+}
+
+function isOptionalServiceReader(value: unknown): value is OptionalServiceReader {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+
 function safeReadService(ctx: Context | undefined, key: string): Record<string, unknown> | undefined {
-  if (ctx === undefined) return undefined
+  const candidate: unknown = ctx
+  if (!isOptionalServiceReader(candidate)) return undefined
   try {
-    const getter: unknown = Reflect.get(ctx, 'get')
-    if (typeof getter !== 'function') return undefined
-    return asPlainRecord(Reflect.apply(getter, ctx, [key]))
+    return asPlainRecord(candidate.get(key))
   } catch (error) {
     logPrecipitationFallback(ctx, `hangup precipitation service lookup failed (${key})`, error)
     return undefined

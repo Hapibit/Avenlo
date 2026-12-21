@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,9 +10,11 @@ import {
   readBodyInteractionCounts,
 } from '../src/body-state.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { defaultLifeSettings, defaultSchedule } from '../src/life.ts'
 import type { DiaryEntry, LifeOverview, PromiseItem } from '../src/life.ts'
 import { computeRelationshipSummary } from '../src/relationship.ts'
+import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const canonical = { hunger: 0.35, thirst: 0.25, sleepiness: 0.20 }
 const roots: string[] = []
@@ -26,6 +28,7 @@ async function makeTempDir(): Promise<string> {
 
 afterEach(async () => {
   vi.restoreAllMocks()
+  closeAllCompanionCoreDbs()
   for (const root of roots.splice(0)) {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-relationship-')) {
       throw new Error('unexpected cleanup path')
@@ -240,12 +243,13 @@ describe('0-Token relationship growth evolution and milestones', () => {
     expect(byId.get('soulmate-bond')?.achieved).toBe(false)
   })
 
-  it('preserves 100% backward compatibility with legacy body.json and accumulates sootheCount + bounded intimacy on comfort', async () => {
+  it('preserves optional counter compatibility in body kv and accumulates sootheCount + bounded intimacy on comfort', async () => {
     const now = new Date(2026, 10, 13, 10, 0, 0).getTime()
     vi.spyOn(Date, 'now').mockReturnValue(now)
     const root = await makeTempDir()
+    const dbPath = join(root, 'avenlo-core.sqlite')
 
-    // 1. Legacy body.json without optional counters loads cleanly with exact legacy config keys
+    // 1. Seeded body kv without optional counters loads cleanly with exact config keys
     const legacyJson = {
       enabled: true,
       cycleStart: '2026-11-02',
@@ -258,9 +262,9 @@ describe('0-Token relationship growth evolution and milestones', () => {
       alwaysPrompt: '旧版常驻提示',
       legacyExtraKey: 'keep-me',
     }
-    await writeFile(join(root, 'body.json'), JSON.stringify(legacyJson))
+    writeRawKv(dbPath, 'body', JSON.stringify(legacyJson))
 
-    const store = await HomeBodyStore.open(root)
+    const store = await HomeBodyStore.open(dbPath)
     const initialView = store.overview('2026-11', '2026-11-13', canonical, undefined, now)
     expect(initialView.config).toEqual({
       enabled: true,
@@ -293,9 +297,10 @@ describe('0-Token relationship growth evolution and milestones', () => {
     expect(afterSecondComfort.config.sootheCount).toBe(2)
     expect(afterSecondComfort.config.intimacy).toBe(400)
 
-    // 3. Updating optional counters and reopening preserves both legacyExtraKey and counters
+    // 3. Updating optional counters and reopening preserves both legacyExtraKey and counters in SQLite
     await store.update({ petCount: 4, treatCount: 3, tailSlapCount: 1 }, signal())
-    const persistedRaw = JSON.parse(await readFile(join(root, 'body.json'), 'utf8')) as Record<string, unknown>
+    const [bodyRaw, physRaw] = readKvSnapshot(dbPath, ['body', 'physiology'])
+    const persistedRaw = JSON.parse(bodyRaw!) as Record<string, unknown>
     expect(persistedRaw).toMatchObject({
       legacyExtraKey: 'keep-me',
       intimacy: 400,
@@ -305,9 +310,10 @@ describe('0-Token relationship growth evolution and milestones', () => {
       tailSlapCount: 1,
       firstMetAt: now,
     })
-    expect((await readdir(root)).sort()).toEqual(['body.json', 'physiology.json'])
+    expect(physRaw).toBeDefined()
+    expect((await readdir(root)).filter(name => name.endsWith('.json'))).toEqual([])
 
-    const reopened = await HomeBodyStore.open(root)
+    const reopened = await HomeBodyStore.open(dbPath)
     expect(reopened.overview('2026-11', '2026-11-13', canonical, undefined, now)).toEqual(
       store.overview('2026-11', '2026-11-13', canonical, undefined, now),
     )

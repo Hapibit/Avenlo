@@ -11,6 +11,7 @@
     "./remote": { "types": "./lib/typert.remote-client.d.ts", "default": "./lib/typert.remote-client.js" },
     "./types": { "types": "./lib/types/selection-types.d.ts", "default": "./lib/types/selection-types.js" },
     "./compound-layout": { "types": "./lib/types/compound-layout.d.ts", "default": "./lib/types/compound-layout.js" },
+    "./memory-projection": { "types": "./lib/types/memory-projection.d.ts", "default": "./lib/types/memory-projection.js" },
     "./package.json": "./package.json",
     "./src/*": "./src/*"
   },

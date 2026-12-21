@@ -14,7 +14,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
-import { isPlainRecord, lruSet, pickDefined } from './shared.ts'
+import { debugPracticeFallback, isPlainRecord, lruSet, pickDefined } from './shared.ts'
 import { PRACTICE_GUIDANCE_NOTE, PRACTICE_MAX_BYTES, PRACTICE_STATE_DOMAIN, PracticeError } from './types.ts'
 import type { PracticeBoundaryState, PracticePluginStateSnapshot, PracticeScaffoldingProjection } from './types.ts'
 
@@ -184,7 +184,7 @@ export class PracticeStateRegistry {
     if (entry === undefined) return
     try { entry.handle.clear() } catch (error: unknown) {
       // Host teardown can unload the underlying domain handle concurrently.
-      void error
+      debugPracticeFallback(this.ctx, 'practice: domain handle clear after unload (%s)', error)
     }
   }
 
@@ -196,7 +196,7 @@ export class PracticeStateRegistry {
       this.entries.delete(sessionId)
       try { entry.handle.clear() } catch (error: unknown) {
         // Host teardown can unload the underlying domain handle concurrently.
-        void error
+        debugPracticeFallback(this.ctx, 'practice: domain handle detach clear after unload (%s)', error)
       }
       await entry.fiber.dispose()
       while (entry.fiber.inertia !== undefined) await entry.fiber.inertia

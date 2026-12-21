@@ -3,7 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { GenerationExpected } from './generation.ts'
 import { normalizeDayPlanItems, normalizeScheduleBlocks } from './life.ts'
 import type { DayPlanItem, LifeCommand } from './life.ts'
-import { getOptionalService, isRecord, parseClockMinutes, pickDefined } from './shared.ts'
+import { readMemoryDigestService } from './service-contracts.ts'
+import { isRecord, parseClockMinutes, pickDefined } from './shared.ts'
 import type { CompanionGenerationKind } from './types.ts'
 
 /** 按生活产物类型分级配置 `tryGenerateEphemeral` 的输出 Token 上限（<= 2048）。 */
@@ -35,13 +36,11 @@ const DIGEST_HORIZON_BY_KIND: Readonly<Record<CompanionGenerationKind, { readonl
  * @returns 已裁剪的有界记忆摘要列表。
  */
 export function readOptionalMemoryDigest(ctx: Context, now: number, kind: CompanionGenerationKind): readonly string[] {
-  const service = getOptionalService(ctx, 'avenloMemoryDigest')
-  if (typeof service !== 'object' || service === null || !('getPetDigest' in service)) return []
-  const fn: unknown = service.getPetDigest
-  if (typeof fn !== 'function') return []
+  const service = readMemoryDigestService(ctx)
+  if (service === undefined) return []
   const horizon = DIGEST_HORIZON_BY_KIND[kind]
   try {
-    const raw: unknown = Reflect.apply(fn, service, [now, horizon])
+    const raw: unknown = service.getPetDigest(now, horizon)
     if (!Array.isArray(raw)) return []
     const items: string[] = []
     const rawList: readonly unknown[] = raw

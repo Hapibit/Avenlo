@@ -9,6 +9,7 @@ import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
+import { EMPTY_ISOLATED_KNOWLEDGE_STORE, resolveEffectiveMemoryLens } from './memory-lens.ts'
 import { detectVisualDensePdfPage, extractDocumentOutline } from './parsers.ts'
 import {
   documentPreviewCitation,
@@ -47,6 +48,22 @@ interface OptionalKnowledgeServiceReader {
   get(name: string, strict?: boolean): unknown
 }
 
+interface ToolDeferralRegistrar {
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options: { readonly category: string; readonly keywords?: readonly string[]; readonly eager?: boolean },
+  ): unknown
+}
+
+function isToolDeferralRegistrar(value: unknown): value is ToolDeferralRegistrar {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
+function isDisposerFn(value: unknown): value is () => void {
+  return typeof value === 'function'
+}
+
 function registerKnowledgeToolWithDeferral(
   agent: Agent,
   definition: ToolDefinition,
@@ -54,12 +71,9 @@ function registerKnowledgeToolWithDeferral(
 ): () => void {
   const reader: OptionalKnowledgeServiceReader = agent.ctx
   const deferral = reader.get('avenloToolDeferral')
-  if (typeof deferral === 'object' && deferral !== null) {
-    const registerFn: unknown = Reflect.get(deferral, 'registerAgentTool')
-    if (typeof registerFn === 'function') {
-      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, options])
-      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
-    }
+  if (isToolDeferralRegistrar(deferral)) {
+    const disposer = deferral.registerAgentTool(agent, definition, options)
+    return isDisposerFn(disposer) ? () => { disposer() } : () => {}
   }
   return agent.ctx.tools.register(definition)
 }
@@ -453,31 +467,54 @@ export function registerKnowledgeTools(
     }
     const combined = AbortSignal.any([lifetime, signal])
     combined.throwIfAborted()
+    const lens = resolveEffectiveMemoryLens(agent.ctx, targetAgent.session.id, agent.session.id)
+    if (lens === 'incognito') {
+      const validate = () => {
+        combined.throwIfAborted()
+        const currentLens = resolveEffectiveMemoryLens(agent.ctx, targetAgent.session.id, agent.session.id)
+        if (agents.get(agent.id) !== agent || agents.get(targetAgent.id) !== targetAgent
+          || !agents.roots().includes(targetAgent) || currentLens !== lens) {
+          throw new Error('knowledge: 当前会话的工作区目录或隐私模式已变化，请重试。')
+        }
+        return Promise.resolve()
+      }
+      return { store: EMPTY_ISOLATED_KNOWLEDGE_STORE, signal: combined, validate }
+    }
     if (raglite && manager.forGlobal !== undefined) {
       const workspace = await resolveOptionalAgentWorkspaceRoot(targetAgent)
       if (workspace !== null && workspace.workspaceId !== undefined) {
         const root = await lstat(workspace.workspaceRoot, { bigint: true })
         if (!root.isDirectory()) throw new Error('knowledge: 工作区目录已不可用。')
-        const store = manager.forCanonicalWorkspace(workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId)
+        const store = manager.forCanonicalWorkspace(
+          workspace.workspaceRoot,
+          workspace.workspaceHash,
+          workspace.workspaceId,
+          undefined,
+          { lens },
+        )
         const validate = async () => {
           combined.throwIfAborted()
           const current = await resolveOptionalAgentWorkspaceRoot(targetAgent)
           const directory = await lstat(workspace.workspaceRoot, { bigint: true })
+          const currentLens = resolveEffectiveMemoryLens(agent.ctx, targetAgent.session.id, agent.session.id)
           if (agents.get(agent.id) !== agent || agents.get(targetAgent.id) !== targetAgent || !agents.roots().includes(targetAgent)
+            || currentLens !== lens
             || current?.workspaceRoot !== workspace.workspaceRoot || current.workspaceId !== workspace.workspaceId
             || directory.dev !== root.dev || directory.ino !== root.ino) {
-            throw new Error('knowledge: 当前会话的工作区目录已变化，请重试。')
+            throw new Error('knowledge: 当前会话的工作区目录或隐私模式已变化，请重试。')
           }
         }
         return { store, workspaceRoot: workspace.workspaceRoot, workspaceId: workspace.workspaceId, signal: combined, validate }
       }
-      const store = manager.forGlobal()
+      const store = lens === 'full' ? manager.forGlobal() : EMPTY_ISOLATED_KNOWLEDGE_STORE
       const validate = async () => {
         combined.throwIfAborted()
         const current = await resolveOptionalAgentWorkspaceRoot(targetAgent)
+        const currentLens = resolveEffectiveMemoryLens(agent.ctx, targetAgent.session.id, agent.session.id)
         if (agents.get(agent.id) !== agent || agents.get(targetAgent.id) !== targetAgent || !agents.roots().includes(targetAgent)
+          || currentLens !== lens
           || current?.workspaceId !== undefined) {
-          throw new Error('knowledge: 当前会话的工作区目录已变化，请重试。')
+          throw new Error('knowledge: 当前会话的工作区目录或隐私模式已变化，请重试。')
         }
       }
       return { store, signal: combined, validate }
@@ -485,15 +522,17 @@ export function registerKnowledgeTools(
     const { workspaceRoot, workspaceHash, workspaceId } = await resolveAgentWorkspaceRoot(targetAgent)
     const root = await lstat(workspaceRoot, { bigint: true })
     if (!root.isDirectory()) throw new Error('knowledge: 工作区目录已不可用。')
-    const store = manager.forCanonicalWorkspace(workspaceRoot, workspaceHash, workspaceId)
+    const store = manager.forCanonicalWorkspace(workspaceRoot, workspaceHash, workspaceId, undefined, { lens })
     const validate = async () => {
       combined.throwIfAborted()
       const current = await resolveAgentWorkspaceRoot(targetAgent)
       const directory = await lstat(workspaceRoot, { bigint: true })
+      const currentLens = resolveEffectiveMemoryLens(agent.ctx, targetAgent.session.id, agent.session.id)
       if (agents.get(agent.id) !== agent || agents.get(targetAgent.id) !== targetAgent || !agents.roots().includes(targetAgent)
+        || currentLens !== lens
         || current.workspaceRoot !== workspaceRoot || current.workspaceId !== workspaceId
         || directory.dev !== root.dev || directory.ino !== root.ino) {
-        throw new Error('knowledge: 当前会话的工作区目录已变化，请重试。')
+        throw new Error('knowledge: 当前会话的工作区目录或隐私模式已变化，请重试。')
       }
     }
     return { store, workspaceRoot, ...(workspaceId === undefined ? {} : { workspaceId }), signal: combined, validate }

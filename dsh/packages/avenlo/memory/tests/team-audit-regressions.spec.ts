@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -6,6 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { closeAllCoreDbs, openCoreDb } from '../src/core-db.ts'
 import { CueBuffer, isPetEphemeralSession, voiceOriginSessionId } from '../src/cues.ts'
 import { ProspectiveMemoryStore } from '../src/prospective-memory.ts'
 import {
@@ -21,6 +22,7 @@ describe('team audit regressions: voice cue scope, revertWrite tombstone, prospe
   const dirs: string[] = []
 
   afterEach(async () => {
+    closeAllCoreDbs()
     for (const dir of dirs.splice(0)) {
       await rm(dir, { recursive: true, force: true })
     }
@@ -87,10 +89,16 @@ describe('team audit regressions: voice cue scope, revertWrite tombstone, prospe
     })
     expect(storeA.list().map(item => item.id)).toContain(added.id)
 
-    // External raw disk modification with different size/mtime also reloads cleanly.
-    const rawDoc = { version: 1, triggers: [] }
-    await writeFile(storeA.filePath, JSON.stringify(rawDoc), 'utf8')
+    // External SQLite deletion with prospective_rev bump also invalidates cache and reloads cleanly.
+    const extDb = openCoreDb(dir)
+    extDb.withImmediateTx((_db, prepare) => {
+      prepare("DELETE FROM commitments WHERE kind = 'prospective'").run()
+      prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('prospective_rev', '999')").run()
+    })
     expect(storeA.list()).toEqual([])
+    storeA.close()
+    storeB.close()
+    extDb.close()
   })
 
   it('Session reopen persistence: folds <recalled_memory>, tool/call+tool/result, and tool/ptc-dispatch with stable view refs', async () => {

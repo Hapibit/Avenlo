@@ -1,80 +1,52 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { closeAllCoreDbs, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
+import { loadCoreMemoryState } from '../src/core-memory-dao.ts'
+import { corruptCoreDbFile } from './core-sqlite-test-helpers.ts'
 
-const { readFileMock } = vi.hoisted(() => ({
-  readFileMock: vi.fn<(path: string, encoding: BufferEncoding) => Promise<string>>(),
-}))
+const dirs: string[] = []
 
-vi.mock('node:fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs/promises')>()
-  return {
-    ...actual,
-    readFile: readFileMock,
+afterEach(async () => {
+  closeAllCoreDbs()
+  for (const dir of dirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true })
   }
 })
 
-import { parseMemories, readDocument, type MemoryDocument } from '../src/durable.ts'
+describe('core-db durable read fail-closed and zero-disk-write contracts', () => {
+  it('returns empty state without creating avenlo-core.sqlite on missing file and fails closed on corrupt bytes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-core-durable-'))
+    dirs.push(dir)
+    const coreDb = openCoreDb(dir)
 
-function makeEmptyDoc(): MemoryDocument {
-  return { format: 2, drafts: [], records: [], approvals: [], evolutions: [], cautious: false }
-}
+    // Missing database file returns empty state with ZERO disk writes
+    const emptyState = loadCoreMemoryState(coreDb)
+    expect(emptyState.memories.records).toEqual([])
+    expect(emptyState.recent.notes).toEqual([])
+    expect(emptyState.preferences.items).toEqual([])
+    expect(existsSync(resolveCoreDbPath(dir))).toBe(false)
 
-function fsError(code: string, message = `mock ${code}`): Error & { code: string } {
-  return Object.assign(new Error(message), { code })
-}
-
-afterEach(() => {
-  readFileMock.mockReset()
-  vi.restoreAllMocks()
-})
-
-describe('readDocument Windows transient lock retry', () => {
-  it('retries EBUSY/EPERM/EACCES/UNKNOWN up to 3 times with 10/25/50ms backoff and parses once lock clears', async () => {
-    const expected = makeEmptyDoc()
-    const validPayload = JSON.stringify(expected)
-
-    // Case 1: EBUSY -> UNKNOWN -> EPERM -> success on 4th attempt
-    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout')
-    readFileMock
-      .mockRejectedValueOnce(fsError('EBUSY'))
-      .mockRejectedValueOnce(fsError('UNKNOWN'))
-      .mockRejectedValueOnce(fsError('EPERM'))
-      .mockResolvedValueOnce(validPayload)
-
-    const loaded = await readDocument('C:/fake/memories.json', parseMemories, makeEmptyDoc)
-    expect(loaded).toEqual(expected)
-    expect(readFileMock).toHaveBeenCalledTimes(4)
-    expect(timeoutSpy.mock.calls.map(call => call[1])).toEqual([10, 25, 50])
-
-    // Case 2: EACCES transient error also recovers cleanly
-    readFileMock.mockReset()
-    readFileMock
-      .mockRejectedValueOnce(fsError('EACCES'))
-      .mockResolvedValueOnce(validPayload)
-    await expect(readDocument('C:/fake/memories.json', parseMemories, makeEmptyDoc)).resolves.toEqual(expected)
-    expect(readFileMock).toHaveBeenCalledTimes(2)
+    // Corrupt database bytes throw immediately (Fail-Closed) without silently wiping
+    await corruptCoreDbFile(dir, '{broken non-sqlite payload')
+    expect(() => loadCoreMemoryState(coreDb)).toThrow()
+    coreDb.close()
   })
 
-  it('rethrows transient lock errors after exhausting 3 retries, and never retries ENOENT or SyntaxError', async () => {
-    // 4 consecutive EBUSY -> fails on 4th attempt (1 initial + 3 retries)
-    readFileMock
-      .mockRejectedValueOnce(fsError('EBUSY'))
-      .mockRejectedValueOnce(fsError('EBUSY'))
-      .mockRejectedValueOnce(fsError('EBUSY'))
-      .mockRejectedValueOnce(fsError('EBUSY', 'still locked'))
-
-    await expect(readDocument('C:/fake/memories.json', parseMemories, makeEmptyDoc)).rejects.toThrow('still locked')
-    expect(readFileMock).toHaveBeenCalledTimes(4)
-
-    // ENOENT returns empty() immediately on first attempt
-    readFileMock.mockReset()
-    readFileMock.mockRejectedValueOnce(fsError('ENOENT'))
-    await expect(readDocument('C:/fake/memories.json', parseMemories, makeEmptyDoc)).resolves.toEqual(makeEmptyDoc())
-    expect(readFileMock).toHaveBeenCalledTimes(1)
-
-    // Corrupt JSON fails immediately without retrying
-    readFileMock.mockReset()
-    readFileMock.mockResolvedValueOnce('{broken json')
-    await expect(readDocument('C:/fake/memories.json', parseMemories, makeEmptyDoc)).rejects.toThrow(SyntaxError)
-    expect(readFileMock).toHaveBeenCalledTimes(1)
+  it('configures WAL mode with busy_timeout >= 5000 for resilient concurrent readers', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-core-wal-'))
+    dirs.push(dir)
+    const coreDb = openCoreDb(dir)
+    const pragmas = coreDb.withImmediateTx((_db, prepare) => ({
+      journalMode: (prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined)?.journal_mode,
+      busyTimeout: (prepare('PRAGMA busy_timeout').get() as { timeout?: number } | undefined)?.timeout,
+      foreignKeys: (prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined)?.foreign_keys,
+    }))
+    expect(pragmas.journalMode?.toLowerCase()).toBe('wal')
+    expect(pragmas.busyTimeout).toBeGreaterThanOrEqual(5000)
+    expect(pragmas.foreignKeys).toBe(1)
+    coreDb.close()
   })
 })

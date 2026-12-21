@@ -2,7 +2,7 @@
  * Architectural & Poteto Layer-2 boundary AST rules:
  * - Alias-aware `sessionController.prompt()`, `pluginState.register()`, and `systemPrompt.context()`
  * - Dominance-aware `no-raw-ctx-plan-mode` (rejecting sibling/early raw `ctx.get('planMode')`)
- * - `no-timed-webrtc-unmute`, `memory-content-keys-exhaustive`
+ * - `no-timed-webrtc-unmute`, `memory-content-keys-exhaustive`, `no-cross-service-reflect-apply`
  * - Companion persona CAS & subagent boundaries
  * - Unbound `Reflect.get(...)(...)`, raw `Reflect.get(args, ...)`, and `defineTool` contracts
  *
@@ -639,11 +639,38 @@ function isPlanModeGetDominatedByServiceFor(call: ts.CallExpression): boolean {
   return false
 }
 
+const AVENLO_SRC_FILE_RE = /^packages\/avenlo\/[^/]+\/src\/.+\.tsx?$/u
+const TEST_FILE_RE = /(?:\.spec|\.test)\.tsx?$/u
+
+/** Explicit allowlist for legitimate non-service dynamic JS `Reflect.apply` dispatch. */
+const REFLECT_APPLY_ALLOWLIST = new Set<string>([
+  'packages/avenlo/explain/src/tool-deferral-search.ts', // toJSON on untrusted objects
+  'packages/avenlo/voice/src/local-sapi-tts.ts', // Node handle ref/unref
+])
+
+function isReflectApplyCall(node: ts.CallExpression): boolean {
+  const callee = unwrapParens(node.expression)
+  if (
+    ts.isPropertyAccessExpression(callee)
+    && ts.isIdentifier(callee.expression)
+    && callee.expression.text === 'Reflect'
+    && callee.name.text === 'apply'
+  ) {
+    return true
+  }
+  return ts.isElementAccessExpression(callee)
+    && ts.isIdentifier(callee.expression)
+    && callee.expression.text === 'Reflect'
+    && ts.isStringLiteralLike(callee.argumentExpression)
+    && callee.argumentExpression.text === 'apply'
+}
+
 /**
  * Enforce Poteto Layer-2 guiding invariants encoded from real historical regressions:
  * 1. `no-raw-ctx-plan-mode`: every `*.get('planMode')` must be dominated by `serviceFor(..., 'planMode')`.
  * 2. `no-timed-webrtc-unmute`: WebRTC `<audio>` must never unmute inside a fixed `setTimeout`.
  * 3. `memory-content-keys-exhaustive`: `store-usage.ts` must cover `keyof MemoryRecord` via `satisfies`.
+ * 4. `no-cross-service-reflect-apply`: ban `Reflect.apply(...)` in `packages/avenlo/<pkg>/src/` outside the explicit allowlist.
  */
 export function findPotetoBoundaryViolationsFromAst(
   norm: string,
@@ -735,6 +762,27 @@ export function findPotetoBoundaryViolationsFromAst(
         what: 'packages/avenlo/memory/src/store-usage.ts must define CONTENT_KEY_MODES with a `satisfies` constraint over `keyof MemoryRecord` so new MemoryRecord fields never silently bypass revision diffs',
       })
     }
+  }
+
+  // 4. Cross-service Reflect.apply ban (Phase A lesson)
+  if (
+    AVENLO_SRC_FILE_RE.test(norm)
+    && !TEST_FILE_RE.test(norm)
+    && !norm.includes('/__tests__/')
+    && !REFLECT_APPLY_ALLOWLIST.has(norm)
+  ) {
+    const scanReflectApply = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && isReflectApplyCall(node)) {
+        violations.push({
+          file: norm,
+          line: lineOf(sf, node),
+          rule: 'no-cross-service-reflect-apply',
+          what: 'Do not use Reflect.apply(...) in Avenlo source; use typed structural service guards (service-contracts.ts / `value is ServicePort` + `ctx.get(...)`) instead',
+        })
+      }
+      ts.forEachChild(node, scanReflectApply)
+    }
+    scanReflectApply(sf)
   }
 
   return violations

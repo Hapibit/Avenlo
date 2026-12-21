@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -14,7 +14,9 @@ import type { AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import * as companion from '../src/index.ts'
 import { renderExpressionContext } from '../src/context.ts'
 import { mergeStyle, playfulnessFromSass, sassFromPlayfulness, styleOf } from '../src/model.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
+import { readKvSnapshot, seedPersonaKv } from './fixtures/sqlite-test-helpers.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -77,20 +79,18 @@ it('maps legacy sass levels to 15/50/85 playfulness and derives compatible sass 
   expect(legacyPatch.proactivity).toBe(90)
 })
 
-it('migrates legacy persona archives without playfulness/proactivity/silent on read and persists new fields', async () => {
+it('migrates persona_base without playfulness/proactivity/silent on read and persists new fields', async () => {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-sliders-'))
   cleanup.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-companion-sliders-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   })
-  const path = join(root, 'persona.json')
-  await writeFile(path, JSON.stringify({
-    format: 1,
-    persona: {
-      name: '定制小鱼', description: '旧存档没有滑条字段', growthEnabled: true, growth: [],
-      style: { length: 'short', sass: 2, cute: 1, action: 0, swearLevel: 'off', swearWords: [], filler: true, selfMock: false, custom: '' },
-    },
-  }))
+  const path = join(root, 'avenlo-core.sqlite')
+  seedPersonaKv(path, {
+    name: '定制小鱼', description: '旧存档没有滑条字段', growthEnabled: true,
+    style: { length: 'short', sass: 2, cute: 1, action: 0, swearLevel: 'off', swearWords: [], filler: true, selfMock: false, custom: '' },
+  })
   const store = await CompanionStore.open(path)
   expect(store.persona()).toMatchObject({
     name: '定制小鱼',
@@ -109,9 +109,12 @@ it('migrates legacy persona archives without playfulness/proactivity/silent on r
   expect(reopened.silent()).toBe(true)
   expect(reopened.proactivity()).toBe(80)
   expect(reopened.persona().style).toMatchObject({ playfulness: 10, sass: 0, proactivity: 80 })
-  const raw = JSON.parse(await readFile(path, 'utf8')) as { persona: { silent: boolean; style: { proactivity: number } } }
+  const [rawBase] = readKvSnapshot(path, ['persona_base'])
+  const raw = JSON.parse(rawBase!) as { persona: { silent: boolean; style: { proactivity: number } } }
   expect(raw.persona.silent).toBe(true)
   expect(raw.persona.style).toMatchObject({ playfulness: 10, sass: 0, proactivity: 80 })
+  reopened.dispose()
+  store.dispose()
 })
 
 it('exposes silent and proactivity through UI Remote, pluginState, context projection and avenloCompanion service without toxic labels', async () => {

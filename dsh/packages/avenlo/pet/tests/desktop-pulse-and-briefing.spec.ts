@@ -8,6 +8,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { apply as applyPetPlugin, deriveDesktopPulseWorkPosture } from '../src/index.ts'
+import { closeAllPetCoreDbs } from '../src/core-db-client.ts'
 import { PetUiRemote } from '../src/remote.ts'
 import { PetStore } from '../src/store.ts'
 import { TodoStore } from '../src/todo-store.ts'
@@ -30,6 +31,7 @@ const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
+  closeAllPetCoreDbs()
 })
 
 async function createTempDir(): Promise<string> {
@@ -51,7 +53,9 @@ describe('avenlo-pet daily briefing and L0 desktop pulse co-working posture', ()
     const now = Date.now()
     const nowDate = new Date(now)
     const today = `${String(nowDate.getFullYear()).padStart(4, '0')}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`
-    const todos = new TodoStore(join(dir, 'todos.json'))
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const todos = new TodoStore(dbPath)
+    cleanups.push(async () => { todos.dispose() })
     const sig = new AbortController().signal
     const openTodo = await todos.create({ text: '提交周报并同步进度', dueAt: now + 30 * 60_000 }, sig)
     const doneTodo = await todos.create({ text: '已完成的旧待办', dueAt: now - 10_000 }, sig)
@@ -72,7 +76,7 @@ describe('avenlo-pet daily briefing and L0 desktop pulse co-working posture', ()
       ],
     } as never)
 
-    const store = await PetStore.open(join(dir, 'pet.json'))
+    const store = await PetStore.open(dbPath)
     cleanups.push(() => store.close())
     const lifetime = new AbortController()
     cleanups.push(async () => { lifetime.abort() })
@@ -108,7 +112,9 @@ describe('avenlo-pet daily briefing and L0 desktop pulse co-working posture', ()
 
     const now = Date.now()
     const sig = new AbortController().signal
-    const todos = new TodoStore(join(dir, 'todos-life.json'))
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const todos = new TodoStore(dbPath)
+    cleanups.push(async () => { todos.dispose() })
 
     ctx.provide('avenloCompanion' as never, {
       lifeOverview: () => ({
@@ -124,7 +130,7 @@ describe('avenlo-pet daily briefing and L0 desktop pulse co-working posture', ()
       }),
     } as never)
 
-    const store = await PetStore.open(join(dir, 'pet-life.json'))
+    const store = await PetStore.open(dbPath)
     cleanups.push(() => store.close())
     const lifetime = new AbortController()
     cleanups.push(async () => { lifetime.abort() })

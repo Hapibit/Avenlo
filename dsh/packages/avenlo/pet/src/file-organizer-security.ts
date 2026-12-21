@@ -5,10 +5,12 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, lstat, mkdir, open, realpath, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, extname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path'
+import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
 import { errnoCode, hasAsciiControl } from './shared.ts'
 
 const SAFE_MOVE_FALLBACK_CODES = new Set(['EXDEV', 'ENOTSUP', 'EPERM', 'EACCES', 'EMLINK', 'ENOSYS'])
+const DATASYNC_FALLBACK_CODES = new Set(['EINVAL', 'ENOSYS', 'ENOTSUP', 'EPERM', 'EACCES'])
 const UNLINK_ENOENT_CODES = new Set(['ENOENT'])
 const COPY_CHUNK_BYTES = 262_144
 
@@ -191,6 +193,41 @@ export async function assertSafeCategoryDestDir(
 }
 
 /**
+ * Verify a candidate file's parent directory canonical `realpath` without opening a handle to the file itself
+ * (prevents hydrating `FILE_ATTRIBUTE_RECALL_ON_OPEN` Windows cloud placeholders while still blocking
+ * directory-level symlinks and Windows junctions pointing into restricted directories).
+ */
+export async function resolveSafeParentBackedSourcePath(
+  candidate: string,
+  classifyRestricted: (filePath: string) => 'restricted' | 'transient' | undefined,
+): Promise<
+  | { readonly ok: true; readonly canonicalPath: string }
+  | { readonly ok: false; readonly reason: 'restricted' | 'transient' | 'missing'; readonly detail: string }
+> {
+  let realParent: string
+  try {
+    realParent = await realpath(dirname(candidate))
+  } catch (error) {
+    if (errnoCode(error) === 'ENOENT') {
+      return { ok: false, reason: 'missing', detail: '文件不存在或无法读取' }
+    }
+    return { ok: false, reason: 'restricted', detail: '无法解析目标文件所在目录真实路径，已安全跳过' }
+  }
+  const reconstructed = normalize(join(realParent, basename(candidate)))
+  if (isUncOrDevicePath(realParent) || isUncOrDevicePath(reconstructed)) {
+    return { ok: false, reason: 'restricted', detail: '安全策略拦截 UNC 或设备路径' }
+  }
+  const kind = classifyRestricted(reconstructed)
+  if (kind === 'restricted') {
+    return { ok: false, reason: 'restricted', detail: '安全策略拦截敏感凭据、密钥或系统文件' }
+  }
+  if (kind === 'transient') {
+    return { ok: false, reason: 'transient', detail: '下载中或临时锁文件，跳过整理' }
+  }
+  return { ok: true, canonicalPath: reconstructed }
+}
+
+/**
  * Resolve canonical `realpath` for a candidate regular source file and re-check UNC/device
  * and restricted/transient credential rules against the resolved path (blocks directory Symlinks/Junctions).
  */
@@ -254,6 +291,7 @@ function candidateDestName(stem: string, ext: string, preferredName: string, idx
 async function copyIntoExclusiveHandle(
   srcPath: string,
   destHandle: Awaited<ReturnType<typeof open>>,
+  setHandleTimes?: (handle: Awaited<ReturnType<typeof open>>, atime: Date, mtime: Date) => Promise<void>,
 ): Promise<void> {
   const srcHandle = await open(srcPath, 'r')
   try {
@@ -273,6 +311,20 @@ async function copyIntoExclusiveHandle(
     const destInfo = await destHandle.stat()
     if (srcInfo.size !== destInfo.size) {
       throw new Error('organizer: cross-volume copy size mismatch')
+    }
+    try {
+      await destHandle.datasync()
+    } catch (syncError: unknown) {
+      reportPetUnexpectedFallback('organizer-cross-volume-datasync', syncError, DATASYNC_FALLBACK_CODES)
+    }
+    try {
+      if (setHandleTimes !== undefined) {
+        await setHandleTimes(destHandle, srcInfo.atime, srcInfo.mtime)
+      } else {
+        await destHandle.utimes(srcInfo.atime, srcInfo.mtime)
+      }
+    } catch (utimesError: unknown) {
+      reportPetUnexpectedFallback('organizer-cross-volume-utimes', utimesError)
     }
   } finally {
     await srcHandle.close().catch((error: unknown) => {
@@ -298,6 +350,7 @@ async function unlinkBestEffort(filePath: string): Promise<void> {
  */
 export interface AtomicSafeMoveFsOps {
   readonly link?: typeof link
+  readonly setHandleTimes?: (handle: Awaited<ReturnType<typeof open>>, atime: Date, mtime: Date) => Promise<void>
 }
 
 /**
@@ -356,7 +409,7 @@ export async function atomicSafeMoveFile(
 
     try {
       tempHandle = await open(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR)
-      await copyIntoExclusiveHandle(srcPath, tempHandle)
+      await copyIntoExclusiveHandle(srcPath, tempHandle, ops?.setHandleTimes)
       await tempHandle.close()
       tempClosed = true
 

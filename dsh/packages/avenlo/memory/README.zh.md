@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-一个 Host 通过 dshHomePath 拥有 $DSH_HOME/avenlo/memory 下的 memories.json 与 recent.json。记忆默认直接生效；可选谨慎模式先留草稿。三类归属保持 user_fact、ai_background、shared_experience。知识库和搭子状态分别由原拥有者管理。
+一个 Host 通过 `dshHomePath` 拥有唯一的权威 `node:sqlite` WAL 数据库 `$DSH_HOME/avenlo/avenlo-core.sqlite`（经 `ctx.avenloCoreDb` 共享给同级 Avenlo 插件），取代历史 `memories.json`、`recent.json`、`cues.json` 以及副库 `episodic.sqlite` / `memory-budget.sqlite` / `memory-vectors.sqlite`。记忆默认直接生效；可选谨慎模式先留草稿。三类归属保持 `user_fact`、`ai_background`、`shared_experience`。知识库仍由原拥有者管理，搭子与桌宠的领域表共存于同一核心 SQLite 数据库中。
 
 ## 目录
 
@@ -29,9 +29,9 @@ kind: "package-reference"
 
 用户写入先由Host保存精确快照，只提交一次性ID；敏感、范围、草稿等确认在管理页展示该预览，客户端owner/confirmed/source字段不能授权。锁内提交拒绝库内容变化、官方成员关系变化、到期、取消和重放；备份I/O后、首次业务原子写入前再验准入。无变化读取和未命中召回不写回、不升级旧库。
 
-新代码读取记忆format1与2；旧库首次真实写入前，以memories.format1.backup.json保留原始字节，再写format2，兼容旧Session与新owner-ui来源及嵌套草稿/审计。仅打开或读取不改旧文件，备份冲突报错而非覆盖。旧reader拒读新版本，不支持降级。recent.json与官方Session格式版本不变，知识库不参与此迁移。
+所有长期事实、草稿、审批、演化审计、近期要点、偏好、海马体线索、墓碑、操作日志、派生运行时/向量索引、情景 FTS 事件及记忆预算账本均存放在 `avenlo-core.sqlite` 的规范化表中（启用 `PRAGMA journal_mode = WAL`、`foreign_keys = ON`、`busy_timeout = 5000`）。SQLite 级联触发器（`trg_memories_cascade_persona_evidence_update` 与 `trg_memories_cascade_persona_evidence_delete`）在记忆删除或失效时自动物理清理 `persona_insight_evidence` 及孤儿 `persona_insights` 行（孤儿率 `0%`）。`files/cards/**/*.md` 下的 Markdown 卡片降级为单向只读导出，绝不反向覆盖 SQLite 真源，导出失败不影响已提交的 SQLite 事务。统一的 `todo` / `promise` / `prospective` 承诺记录存放在共享的 `commitments` 与 `commitment_tombstones` 表中，通过因果水位线不变量阻止迟到写入复活已完结条目。
 
-remember/correct 对文字等价事实去重，取代明确目标或有限识别的同类事实，合并明确互补目标。取代使派生事实失效；忘记新值不会复活旧行。事实与演化审计在同一文件提交。撤销创建新版本并重映射受影响派生链；并发更改或已经忘记的结果拒绝陈旧撤销。
+remember/correct 对文字等价事实去重，取代明确目标或有限识别的同类事实，合并明确互补目标。取代使派生事实失效；忘记新值不会复活旧行。事实与演化审计在同一 SQLite 事务中原子提交。撤销创建新版本并重映射受影响派生链；并发更改或已经忘记的结果拒绝陈旧撤销。
 
 有限匹配支持「我/用户」「喜欢/偏好」的完整等价、同对象偏好正反更正、称呼与明确当前住所；同一时间和行动的完整计划可列出全部任务来补充合并。不同时间、行动或范围不自动归并，不推断未表达的任务。默认写入与谨慎批准复用同一提交；每次提交都检查实际失效闭包之外的同槽现状，包括显式指定目标的写入，同批互斥草稿整批失败，不悄悄覆盖新现状。冲突按能否共同可见判断：global与任意较窄范围冲突，当前view内session/workspace也共同检查；不同会话的私有条目不互伤。自动选更正目标仍限同一scope。撤销复用这套冲突检查，无冲突仍通过新版本恢复。来源确认、手动编辑或范围变更均不能绕过谨慎模式。
 
@@ -39,7 +39,7 @@ remember/correct 对文字等价事实去重，取代明确目标或有限识别
 
 范围分类无需工作区身份。显式将项目内容提升为 global 时需要确认。到期读取按当前时间和当前版本的定向历史依赖判定，全部到期项仍按各自范围结算。合并来源保留外部依赖。撤销后恢复的独立分支不继承仅由被撤销版本引入的依赖。
 
-旧 format1 文件缺少范围/用量时按 global、无到期、零次数、lastUsedAt=createdAt 读取；缺少演化/谨慎字段时按空审计、谨慎关闭读取。非法字段上抛，不用空库覆盖。密钥、密码、口令、证件及银行卡等在草稿、长期或近期写入前拒绝；其他敏感内容先确认。
+缺少可选范围/用量字段时按 global、无到期、零次数、lastUsedAt=createdAt 读取；缺少演化/谨慎字段时按空审计、谨慎关闭读取。非法字段上抛，不清空库数据。密钥、密码、口令、证件及银行卡等在草稿、长期或近期写入前拒绝；其他敏感内容先确认。
 
 模型工具在分句匹配前检查已核验源全文与候选；Host在确认前、Store各写入口在提交前再次检查。明确标签检查覆盖括号说明、无冒号凭据值、标签后的保留动词、PIN/护照及分组卡号，普通技术话题仍可保存。源全文通过非持久的 verifiedSourceText 调用参数传递，不是模型参数或文件字段；直接用户输入未提取时以正文自身为源。不提供确认后保存凭据的路径。
 
@@ -49,7 +49,7 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 
 用户侧 avenloMemory Remote 通过[记忆簿](../../client/ui-avenlo-memory/README.zh.md)操作同一 Store：手动记下、更正、忘记、改范围、撤销演化、读取脱敏摘要与谨慎开关，并在对话内提供一键撤销芯片作为人类兜底；已核验的桌宠输入统一进入主 `Session`（通过 `avenloPetPresence` 核验 `avenlo-pet` 来源），历史隔离线索键 `avenlo-pet:<petId>` 仍独立存放且绝不占用主会话序号空间。可选草稿处理每条一道单选；跳过或仅文字保留草稿。
 
-记住、更正、草稿和近期工具在守住密钥/证件、拒写手势、问句/假言、陌生注入词、未知技术实体/姓名编造与同主题极性反转等硬安全红线的前提下，允许云端模型进行合理的自然语义归纳、跨语种总结与自然更正；同时保留精确子句、否定词与 C++ 等技术标识的快速通道。「请记住，」「记住：」可用；「取消这次」「取消吧」等整行手势及后续输入会阻止保存；「刚才那条」只定位本 Session 自有输入形成的唯一最近事实，不能指向其他会话更新的全局条目。海马体 0-Token 环形线索缓冲（`cues.json`）在手动整理、压缩提示或睡前做梦时复用当前会话模型单飞提取，并保持未通过校验或失败线索不被误标记。
+记住、更正、草稿和近期工具在守住密钥/证件、拒写手势、问句/假言、陌生注入词、未知技术实体/姓名编造与同主题极性反转等硬安全红线的前提下，允许云端模型进行合理的自然语义归纳、跨语种总结与自然更正；同时保留精确子句、否定词与 C++ 等技术标识的快速通道。「请记住，」「记住：」可用；「取消这次」「取消吧」等整行手势及后续输入会阻止保存；「刚才那条」只定位本 Session 自有输入形成的唯一最近事实，不能指向其他会话更新的全局条目。海马体 0-Token 环形线索缓冲（`memory_cues` 表）在手动整理、压缩提示或睡前做梦时复用当前会话模型单飞提取，并保持未通过校验或失败线索不被误标记。
 
 只读演化投影附undone标记，在私有过滤与分页前按完整审计计算。标记不暴露隐藏的撤销记录，只表示已发生撤销，不保证其他撤销前提成立；持久format1审计不保存该字段。
 
@@ -58,9 +58,9 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 - **本地健康审计（`memory-health.ts`）**：`inspectMemoryHealth` 执行零 LLM 的确定性本地审计，输出 0–100 综合健康分与评级（`healthy`、`attention`、`rot_risk`）、重复聚类、同槽与双语正反极性冲突、待复核条目、抗腐化候选（低保持率与陈旧会话条目，豁免置顶/不变量/已掌握条目）、第三层主题目录，以及基于检索效用历史标记的低可靠性程序性条目 `flakyProcedures`。
 - **Auto-Dream 2.0 安全维护（`dream-hygiene.ts`）**：`runDreamHygieneStaging` 消费健康审计的重复聚类，在通过同作用域/同类别与凭据安全校验后，100% 幂等地暂存可人工审阅的合并草稿（默认上限 3 条，钳制在 1–5），绝不静默删除或覆写用户记忆，并汇总诊断性的 `flakyProceduralIds`。
 - **第三层主题索引（`avenlo_memory_index`）**：基于 `memory-index-dir.ts` 的只读并发安全工具（`planAccess: 'read'`），按 `domain`/`topic` 返回结构化主题桶、条数、关键词提示及高层健康计数，便于根 Agent 在调用 `avenlo_memory_search` 前先了解记忆覆盖面。
-- **FSRS-6 学习复习与练习桥接（`fsrs.ts`、`pedagogy-bridge.ts`、`avenlo_memory_study_review`）**：以 21 参数 FSRS-6 DSR 幂律遗忘模型追踪学习域（`domain: 'study'`、`kind: 'mistake' | 'weak_concept'`）条目，并提供确定性槽位/实体抽取与跨工作区可迁移性判定（`classifyTransferability`：`portable` / `workspace_bound`）。`avenlo_memory_study_review` 仅允许基于用户最新一轮真实作答（`source_seq`）提交 `1`（Again）至 `4`（Easy）评分，且至少经历 2 次跨间隔（`>= 20 h`）复测并达到 `stabilityDays >= 21` 才晋升 `mastered`。解耦的全局 Cordis 监听（`pedagogy-bridge.ts`）订阅只读 `'avenlo/pedagogy-transfer-check'` 事件，Fail-Closed 校验并拒绝篡改、含密钥、非根/虚拟会话及只读计划模式，仅幂等暂存可人工审阅的学习草稿（`draftReason: 'tool-derived'`），绝不未经确认静默改写 `memories.json` 活跃记录。
+- **FSRS-6 学习复习与练习桥接（`fsrs.ts`、`pedagogy-bridge.ts`、`avenlo_memory_study_review`）**：以 21 参数 FSRS-6 DSR 幂律遗忘模型追踪学习域（`domain: 'study'`、`kind: 'mistake' | 'weak_concept'`）条目，并提供确定性槽位/实体抽取与跨工作区可迁移性判定（`classifyTransferability`：`portable` / `workspace_bound`）。`avenlo_memory_study_review` 仅允许基于用户最新一轮真实作答（`source_seq`）提交 `1`（Again）至 `4`（Easy）评分，且至少经历 2 次跨间隔（`>= 20 h`）复测并达到 `stabilityDays >= 21` 才晋升 `mastered`。解耦的全局 Cordis 监听（`pedagogy-bridge.ts`）订阅只读 `'avenlo/pedagogy-transfer-check'` 事件，Fail-Closed 校验并拒绝篡改、含密钥、非根/虚拟会话及只读计划模式，仅幂等暂存可人工审阅的学习草稿（`draftReason: 'tool-derived'`），绝不未经确认静默改写 `memories` 表活跃记录。
 - **双时态 PPR、二跳冲突闭包、程序性技能蒸馏与 MemRL Q 值重排（`validity.ts`、`experience.ts`、`store-recall.ts`、`runtime-db.ts`）**：`runBipartitePPR` 按 `validFrom`/`validTo` 有效时间窗裁剪过期边（`isRecordValidAtTime`），事实替代时沿二跳因果依赖传播将下游受影响记录标记为 `stale_suspect` 且不改写用户置顶条目。`distillProceduralSkill` 提炼结构化成功/失败程序性规则（含触发条件、步骤护栏与反模式），`rerankProceduralCandidatesWithQValue` 基于历史检索效用执行 MemRL 二阶段 Q 值重排。四项核心记忆工具（`avenlo_memory_search`、`avenlo_memory_remember`、`avenlo_memory_correct`、`avenlo_memory_index`）以 `{ eager: true }` 注册、其余辅助工具通过可选 `ctx.avenloToolDeferral` 延迟注册（默认 `strictEagerAllowlist: true` 下首轮常驻 `avenlo_memory_search`，其余工具经 `avenlo_tools_search` 或自然语言预热按需激活，除非配置 `eagerTools` 或 `strictEagerAllowlist: false`）。
-- **子代理治理桥接（`subagent-bridge.ts`）**：采用对称根会话守卫 `isLiveNonSubagentRoot` 与双沿血缘上溯 `resolveRootSessionId`。委托子代理无法直改 `memories.json`、无法调用根会话长期记忆工具且不弹出审批卡；独立 `spawn`/队友子代理（`inheritedEventCount === 0`）在 `agent/pre-step` 获得最小权限只读 `<workspace_memory_readonly>` 快照（上限 2048 字节，仅含当前工作区非敏感约定/决策/踩坑/参考及非学习反馈，按 `projectedIds` 支持精准 `<memory_invalidation>`）与只追加提案箱工具 `avenlo_memory_propose`（拒绝凭据与拒写指令，接触外部非受信工具或中继时 Fail-Closed 标记 `taintedByExternal` 为 `T3_UNTRUSTED` 而非 `T2_CONSOLIDATED`，待同根兄弟子代理空闲后由根会话 Lead-Gate 结算仲裁）。
+- **子代理治理桥接（`subagent-bridge.ts`）**：采用对称根会话守卫 `isLiveNonSubagentRoot` 与双沿血缘上溯 `resolveRootSessionId`。委托子代理无法直改 `memories` 表、无法调用根会话长期记忆工具且不弹出审批卡；独立 `spawn`/队友子代理（`inheritedEventCount === 0`）在 `agent/pre-step` 获得最小权限只读 `<workspace_memory_readonly>` 快照（上限 2048 字节，仅含当前工作区非敏感约定/决策/踩坑/参考及非学习反馈，按 `projectedIds` 支持精准 `<memory_invalidation>`）与只追加提案箱工具 `avenlo_memory_propose`（拒绝凭据与拒写指令，接触外部非受信工具或中继时 Fail-Closed 标记 `taintedByExternal` 为 `T3_UNTRUSTED` 而非 `T2_CONSOLIDATED`，待同根兄弟子代理空闲后由根会话 Lead-Gate 结算仲裁）。
 
 <a id="recent-events"></a>
 ## 近期要点
@@ -83,7 +83,7 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 
 #### 模型看到什么
 
-根逻辑模型在官方 runtime-context 用户消息（`avenlo-memory:recent`）中看到 `<recent_memory>`。在 `agent/pre-step` 阶段，存活根 Agent 还会按需获得增量 `<memory_invalidation>` 与 `<memory_update>` 差量通知（保护前缀缓存而不改写前文 `<core_memory>`）、当轮预召回 `<recalled_memory>`，以及检测到复习意图时的 `<study_review_due>`（插在 `skill-invocation` 消息之前）。长期事实按范围和到期过滤后经 `avenlo_memory_index` 与有界 `avenlo_memory_search` 进入。委托子代理不能直接修改 `memories.json` 或调用根会话长期记忆工具；通过 `subagent-bridge.ts`，独立子代理在 `agent/pre-step` 接收最小权限只读 `<workspace_memory_readonly>` 快照（撤权时仅下发定向 `<memory_invalidation>`）并获得只追加提案工具 `avenlo_memory_propose` 交由主会话 Lead-Gate 结算，官方 fork 则沿用复制的父会话历史且不重复注入快照。
+根逻辑模型在官方 runtime-context 用户消息（`avenlo-memory:recent`）中看到 `<recent_memory>`。在 `agent/pre-step` 阶段，存活根 Agent 还会按需获得增量 `<memory_invalidation>` 与 `<memory_update>` 差量通知（保护前缀缓存而不改写前文 `<core_memory>`）、当轮预召回 `<recalled_memory>`，以及检测到复习意图时的 `<study_review_due>`（插在 `skill-invocation` 消息之前）。长期事实按范围和到期过滤后经 `avenlo_memory_index` 与有界 `avenlo_memory_search` 进入。委托子代理不能直接修改 `memories` 表或调用根会话长期记忆工具；通过 `subagent-bridge.ts`，独立子代理在 `agent/pre-step` 接收最小权限只读 `<workspace_memory_readonly>` 快照（撤权时仅下发定向 `<memory_invalidation>`）并获得只追加提案工具 `avenlo_memory_propose` 交由主会话 Lead-Gate 结算，官方 fork 则沿用复制的父会话历史且不重复注入快照。
 
 #### Token 影响
 
@@ -98,7 +98,7 @@ Host 用 source_seq 绑定当前 Session 自有原生用户输入；仅一条合
 <a id="known-limitations-and-deferred-work"></a>
 
 - 有限规则无法理解任意改写；含糊或不支持的指令拒绝或询问。Host 与问答提供方是可信代码，不防恶意插件。
-- 锁与原子替换保护单文件。forget 先写长期失效（memories.json），再写近期清理（recent.json）；两文件之间失败会报告，不宣称跨文件事务成功，且重读时 bounded 会过滤失效引用。工具不保证 fsync 断电持久性或跨进程热更新。
+- SQLite WAL 配合 `BEGIN IMMEDIATE` 事务串行化并发写入，并在 `avenlo-core.sqlite` 内原子提交长期失效、近期清理、墓碑记录与人格洞察级联触发器。单向只读 Markdown 卡片导出在核心事务外执行，导出失败会被隔离，不影响已提交的数据库状态。不保证跨进程热更新。
 - 取消在原子提交前有效；提交后保留真实事实和审计，即使官方工具响应随后变为取消。停止不等于回滚。
 - 逻辑忘记排除未来检索和近期投影，不清除审计历史、原 Session 或已发送的远端上下文。
 - 真实模型、浏览器/设备交互和安装包另行验收。

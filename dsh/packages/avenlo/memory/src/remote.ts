@@ -54,6 +54,10 @@ declare module '@deepseek-ai/cordis' {
 
 export { BACKGROUND_REVIEW_TIMEOUT_MS, MAX_BACKGROUND_REVIEW_CHARS }
 
+function isCompanionSilentService(value: unknown): value is { silent(): boolean } {
+  return isPlainRecord(value) && typeof value['silent'] === 'function'
+}
+
 /** 巩固 prompt 最大字符上限，确保低于 tryGenerateEphemeral 的 8000 字符门限。 */
 const MAX_CONSOLIDATE_PROMPT_CHARS = 7_600
 
@@ -311,11 +315,7 @@ export async function consolidateCues(options: {
   }
   if (trigger === 'dream') {
     const companionSvc: unknown = ctx.get('avenloCompanion')
-    if (
-      isPlainRecord(companionSvc)
-      && typeof companionSvc['silent'] === 'function'
-      && Reflect.apply(companionSvc['silent'], companionSvc, []) === true
-    ) {
+    if (isCompanionSilentService(companionSvc) && companionSvc.silent()) {
       return { committed: [], drafts: [], skippedReason: 'silent' }
     }
     if (ctx.get('avenloVoicePresence')?.hasActiveCall() === true) {

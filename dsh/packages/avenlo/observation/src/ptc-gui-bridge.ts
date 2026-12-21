@@ -202,10 +202,16 @@ interface PtcGuiToolOutput {
   readonly sandbox?: PtcGuiRunSandbox
 }
 
+interface OptionalServiceReader {
+  get(name: string): unknown
+}
+
+function isOptionalServiceReader(value: unknown): value is OptionalServiceReader {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+
 function getOptionalService(ctx: object, name: string): unknown {
-  const getter: unknown = Reflect.get(ctx, 'get')
-  if (typeof getter !== 'function') return undefined
-  return Reflect.apply(getter, ctx, [name])
+  return isOptionalServiceReader(ctx) ? ctx.get(name) : undefined
 }
 
 function peekMethodContainer(ctx: Context, name: string, ...methods: readonly string[]): object | undefined {

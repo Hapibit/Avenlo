@@ -47,6 +47,14 @@ export const SKYDIVE_MODE_REQUIRED_TOOLS: readonly string[] = [
   'avenlo_voice_hangup',
 ]
 
+interface SkydiveTurnRegistryPort {
+  has(sessionId: unknown): unknown
+}
+
+function isSkydiveTurnRegistryPort(value: unknown): value is SkydiveTurnRegistryPort {
+  return typeof value === 'object' && value !== null && 'has' in value && typeof value.has === 'function'
+}
+
 /**
  * Check whether `agent`'s session currently has an active Skydive desktop turn registered on `ctx`.
  * @param ctx - Cordis context exposing optional `avenloSkydiveTurns` registry.
@@ -55,9 +63,7 @@ export const SKYDIVE_MODE_REQUIRED_TOOLS: readonly string[] = [
  */
 export function isSkydiveTurnActiveOnContext(ctx: { get(name: string): unknown }, sessionId: unknown): boolean {
   const turns = ctx.get('avenloSkydiveTurns')
-  if (typeof turns !== 'object' || turns === null) return false
-  const hasFn: unknown = Reflect.get(turns, 'has')
-  return typeof hasFn === 'function' && Reflect.apply(hasFn, turns, [sessionId]) === true
+  return isSkydiveTurnRegistryPort(turns) && turns.has(sessionId) === true
 }
 
 interface PlainLanguagePrewarmRule {

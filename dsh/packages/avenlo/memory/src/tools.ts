@@ -95,6 +95,22 @@ interface OptionalMemoryDeferralReader {
   get(name: string, strict?: boolean): unknown
 }
 
+interface MemoryToolDeferralRegistrar {
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options: { readonly category: string; readonly keywords?: readonly string[]; readonly eager?: boolean },
+  ): unknown
+}
+
+function isMemoryToolDeferralRegistrar(value: unknown): value is MemoryToolDeferralRegistrar {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
+function isVoidDisposer(value: unknown): value is () => void {
+  return typeof value === 'function'
+}
+
 /** 记忆根会话核心立即可见工具集合（当 `avenloToolDeferral` 存在时以 `eager: true` 注册）。 */
 const CORE_EAGER_MEMORY_TOOLS: ReadonlySet<string> = new Set([
   'avenlo_memory_search',
@@ -130,12 +146,9 @@ export function registerMemoryToolWithDeferral(
 ): () => void {
   const reader: OptionalMemoryDeferralReader = agent.ctx
   const deferral = reader.get('avenloToolDeferral')
-  if (typeof deferral === 'object' && deferral !== null) {
-    const registerFn: unknown = Reflect.get(deferral, 'registerAgentTool')
-    if (typeof registerFn === 'function') {
-      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, options])
-      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
-    }
+  if (isMemoryToolDeferralRegistrar(deferral)) {
+    const disposer = deferral.registerAgentTool(agent, definition, options)
+    return isVoidDisposer(disposer) ? () => { disposer() } : () => {}
   }
   return agent.ctx.tools.register(definition)
 }

@@ -335,9 +335,9 @@ export function matchesMultiTurnWrite(sourceTexts: readonly string[], proposed: 
       refuseSecrets(sourceText)
       refuseDeniedWrite(sourceText)
     }
-  } catch (deniedOrSecret) {
-    // 任一源消息触发密钥阻断或“别记/取消记忆”指令即一票否决。
-    void deniedOrSecret
+  } catch (deniedOrSecret: unknown) {
+    // 任一源消息触发密钥阻断或“别记/取消记忆”指令即一票否决；非策略异常继续上抛。
+    if (!(deniedOrSecret instanceof Error) || !deniedOrSecret.message.startsWith('memory:')) throw deniedOrSecret
     return false
   }
 
@@ -437,9 +437,9 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
       refuseSecrets(sourceText)
       refuseDeniedWrite(sourceText)
     }
-  } catch (deniedOrSecret) {
-    // 任一源文本触发凭据拒止或“别记/取消记忆”指令即一票否决。
-    void deniedOrSecret
+  } catch (deniedOrSecret: unknown) {
+    // 任一源文本触发凭据拒止或“别记/取消记忆”指令即一票否决；非策略异常继续上抛。
+    if (!(deniedOrSecret instanceof Error) || !deniedOrSecret.message.startsWith('memory:')) throw deniedOrSecret
     return false
   }
 

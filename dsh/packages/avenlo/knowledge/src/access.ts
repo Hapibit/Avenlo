@@ -1,3 +1,4 @@
+import type { SessionMemoryLens } from './memory-lens.ts'
 import type { DocumentSliceRequest } from './parsers.ts'
 import type {
   KnowledgeFileFormat, KnowledgeFilePage, KnowledgeLibrarySummary, KnowledgeOutlineResult, KnowledgeReadResult,
@@ -94,6 +95,14 @@ export interface WorkspaceKnowledgeAccess {
   close?(): Promise<void> | void
 }
 
+export type { SessionMemoryLens as KnowledgeMemoryLens }
+
+/** Optional privacy-lens scoping when checking whether a library is attached to a workspace. */
+export interface IsLibraryAttachedOptions {
+  readonly lens?: SessionMemoryLens | undefined
+  readonly allowGlobalAutoAttach?: boolean | undefined
+}
+
 /** Optional standalone named library manager exposed by backends supporting multi-library mounting. */
 export interface KnowledgeLibraryAccessManager {
   listLibraries(signal?: AbortSignal): Promise<readonly KnowledgeLibrarySummary[]>
@@ -112,7 +121,8 @@ export interface KnowledgeLibraryAccessManager {
     signal?: AbortSignal,
   ): Promise<{ readonly store: WorkspaceKnowledgeAccess; readonly name: string }>
   isLibraryAttached(
-    workspaceId: string, workspaceRoot: string, workspaceTitle: string | undefined, libraryId: string, signal?: AbortSignal,
+    workspaceId: string, workspaceRoot: string, workspaceTitle: string | undefined, libraryId: string,
+    signal?: AbortSignal, options?: IsLibraryAttachedOptions,
   ): Promise<boolean>
   listLinkedFolders?(libraryId: string, signal?: AbortSignal): Promise<readonly string[]>
   linkLibraryFolder?(libraryId: string, folderPath: string, signal?: AbortSignal): Promise<readonly string[]>
@@ -126,7 +136,13 @@ export interface KnowledgeLibraryAccessManager {
 
 /** Provide access using the workspace identity captured for the current request. */
 export interface WorkspaceKnowledgeAccessManager {
-  forCanonicalWorkspace(root: string, hash: string, workspaceId?: string, workspaceTitle?: string): WorkspaceKnowledgeAccess
+  forCanonicalWorkspace(
+    root: string,
+    hash: string,
+    workspaceId?: string,
+    workspaceTitle?: string,
+    options?: { readonly lens?: SessionMemoryLens },
+  ): WorkspaceKnowledgeAccess
   /** Provide a workspace-free view over all existing global RAGLite libraries. */
   forGlobal?(): WorkspaceKnowledgeAccess
   readonly libraries?: KnowledgeLibraryAccessManager

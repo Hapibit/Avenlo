@@ -9,6 +9,7 @@ import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { CompanionGenerationBridge } from '../src/generation.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import type { LifeCommand } from '../src/life.ts'
 import type { CompanionGenerationKind } from '../src/types.ts'
@@ -19,6 +20,7 @@ const item = { start: '00:00', end: '24:00', activity: '读书', location: '家'
 const plan = (date: string): LifeCommand => ({ kind: 'dayplan', date, title: '计划', mood: '', items: [item] })
 
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -45,7 +47,7 @@ async function fixture() {
     await rm(root, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', root)
-  const store = await CompanionStore.open(join(root, 'persona.json'))
+  const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })

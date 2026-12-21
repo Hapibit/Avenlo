@@ -151,7 +151,7 @@ describe('client bundle dynamic imports', () => {
     let builds: TsdownBundle[] = []
     try {
       builds = await build({
-        ...config, cwd: root, config: false, tsconfig: false,
+        ...config, cwd: root, config: false, tsconfig: false, minify: false,
         write: false, clean: false, exports: false, report: false, logLevel: 'silent',
       })
       const chunks = builds.flatMap(bundle => bundle.chunks).filter(chunk => chunk.type === 'chunk')
@@ -237,8 +237,11 @@ describe('client bundle purity gate', () => {
   it('inlines only the browser-safe Avenlo contracts and rejects the general Host exports', () => {
     expect(resolveId('@deepseek-ai/dsh-avenlo-pet/todo-constraints')).toBeNull()
     expect(resolveId('@deepseek-ai/dsh-avenlo-memory/confirmation-policy')).toBeNull()
+    expect(resolveId('@deepseek-ai/dsh-avenlo-graph/compound-layout')).toBeNull()
+    expect(resolveId('@deepseek-ai/dsh-avenlo-graph/memory-projection')).toBeNull()
     expect(() => resolveId('@deepseek-ai/dsh-avenlo-pet/types')).toThrow(/purity/u)
     expect(() => resolveId('@deepseek-ai/dsh-avenlo-memory')).toThrow(/purity/u)
+    expect(() => resolveId('@deepseek-ai/dsh-avenlo-graph')).toThrow(/purity/u)
     expect(() => resolveId('@deepseek-ai/dsh-avenlo-memory/confirmation-policy/internal')).toThrow(/purity/u)
   })
 

@@ -1,7 +1,5 @@
 /** Shared low-level helpers for `@deepseek-ai/dsh-avenlo-pet`. */
-import { mkdir, readFile } from 'node:fs/promises'
-import { basename, dirname, extname, sep } from 'node:path'
-import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { basename, extname } from 'node:path'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PetBubbleAction } from './desktop.ts'
 
@@ -91,38 +89,6 @@ export function addBoundedSet<T>(set: Set<T>, value: T, limit: number): void {
   }
 }
 
-/** Acquire `<filePath>.lock` and atomically write serialized JSON to `filePath`. */
-export async function lockedWriteJsonAtomic(
-  filePath: string,
-  value: unknown,
-  options: {
-    readonly mode?: number
-    readonly dirMode?: number
-    readonly waitMs?: number
-    readonly signal?: AbortSignal
-  } = {},
-): Promise<void> {
-  const dirMode = options.dirMode ?? 0o700
-  const mode = options.mode ?? 0o600
-  const serialized = `${JSON.stringify(value, null, 2)}\n`
-  await mkdir(dirname(filePath), { recursive: true, mode: dirMode })
-  await withFileLock(
-    filePath,
-    () => writeFileAtomic(filePath, serialized, { mode, dirMode }),
-    pickDefined({ waitMs: options.waitMs, signal: options.signal }),
-  )
-}
-
-/** Read a UTF-8 file, returning `undefined` cleanly when absent (`ENOENT`). */
-export async function readOptionalUtf8(filePath: string): Promise<string | undefined> {
-  try {
-    return await readFile(filePath, 'utf8')
-  } catch (error: unknown) {
-    if (errnoCode(error) === 'ENOENT') return undefined
-    throw error
-  }
-}
-
 const SENSITIVE_FILE_BASENAME_RE = new RegExp(
   [
     '^(?:\\.env(?:\\..+)?|\\.npmrc|\\.netrc|\\.git-credentials',
@@ -131,14 +97,14 @@ const SENSITIVE_FILE_BASENAME_RE = new RegExp(
   'iu',
 )
 const SENSITIVE_FILE_EXTS = new Set(['.pem', '.key', '.pfx', '.p12', '.kdbx', '.jks', '.keystore'])
-const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube'])
+const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube', '.dsh', '.git'])
 
 /** Return `true` if a normalized local file path targets credentials, keys, or secret config dirs. */
 export function isSensitiveCredentialPath(normalizedPath: string): boolean {
   const base = basename(normalizedPath)
   if (SENSITIVE_FILE_BASENAME_RE.test(base)) return true
   if (SENSITIVE_FILE_EXTS.has(extname(base).toLowerCase())) return true
-  return normalizedPath.split(sep).some(part => SENSITIVE_DIR_SEGMENTS.has(part.toLowerCase()))
+  return normalizedPath.split(/[\\/]+/u).some(part => SENSITIVE_DIR_SEGMENTS.has(part.toLowerCase()))
 }
 
 /** Build the standard quick-reply chip row (`语音回复`, `打字回`, plus third call/care chip). */

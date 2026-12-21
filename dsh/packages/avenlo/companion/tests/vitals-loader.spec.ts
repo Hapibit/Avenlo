@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
@@ -6,6 +6,7 @@ import { runLoaderSmoke } from '@deepseek-ai/dsh-loader-smoke'
 import type { FixtureTurnResult } from '@deepseek-ai/dsh-loader-smoke'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { VitalsState } from '../src/types.ts'
+import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const repository = fileURLToPath(new URL('../../../../', import.meta.url))
 const configPath = fileURLToPath(new URL('./fixtures/vitals.patch.yml', import.meta.url))
@@ -21,17 +22,18 @@ async function runVitals(failAfterOutput = false): Promise<string> {
     env: { DSH_TELEMETRY_DISABLED: '1', DSH_LOADER_SMOKE_REQUIRED_ENTRY_ID: 'avenlo-vitals-test-adapter',
       AVENLO_VITALS_TEST_FAIL_AFTER_OUTPUT: failAfterOutput ? '1' : '0' },
     prepare: async (cwd) => {
-      const directory = join(cwd, '.dsh', 'avenlo', 'companion')
-      await mkdir(directory, { recursive: true })
-      await writeFile(join(directory, 'vitals.json'), JSON.stringify({ format: 1, vitals: {
+      const avenloDir = join(cwd, '.dsh', 'avenlo')
+      await mkdir(avenloDir, { recursive: true })
+      writeRawKv(join(avenloDir, 'avenlo-core.sqlite'), 'vitals', JSON.stringify({ format: 1, vitals: {
         current: { hunger: 0.35, thirst: 0.25, sleepiness: 0.20 }, updatedAt: new Date(2026, 10, 12, 10).getTime(), lastSource: null,
       } }))
     },
     inspect: async (cwd) => {
-      const directory = join(cwd, '.dsh', 'avenlo', 'companion')
-      const body = JSON.parse(await readFile(join(directory, 'vitals.json'), 'utf8')) as BodyFile
-      const mood: unknown = JSON.parse(await readFile(join(directory, 'mood.json'), 'utf8'))
-      const persona: unknown = JSON.parse(await readFile(join(directory, 'persona.json'), 'utf8'))
+      const dbPath = join(cwd, '.dsh', 'avenlo', 'avenlo-core.sqlite')
+      const [vitalsRaw, moodRaw, personaRaw] = readKvSnapshot(dbPath, ['vitals', 'mood', 'persona_base'])
+      const body = JSON.parse(vitalsRaw!) as BodyFile
+      const mood: unknown = JSON.parse(moodRaw!)
+      const persona: unknown = JSON.parse(personaRaw!)
       persisted = { body, mood, persona }
     },
   })

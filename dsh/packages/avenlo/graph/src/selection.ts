@@ -267,7 +267,10 @@ export class GraphSelectionRegistry {
   private readonly writeDroppedCounts = new Map<string, number>()
 
   /** @param pluginState - 官方状态平面；域所有权跟随打开它的 Host fiber。 */
-  constructor(private readonly pluginState: PluginStateApi) {}
+  constructor(
+    private readonly pluginState: PluginStateApi,
+    private readonly onDetachError?: (error: unknown) => void,
+  ) {}
 
   /**
    * 为一个 live 根会话打开会话域；重复调用保持幂等。
@@ -304,7 +307,7 @@ export class GraphSelectionRegistry {
     }
     try { handle.clear() } catch (error: unknown) {
       // Host fiber unloading may have already closed the underlying domain.
-      void error
+      this.onDetachError?.(error)
     } finally {
       this.handles.delete(sessionId)
       this.selectionChannel.bump(sessionId)

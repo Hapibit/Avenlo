@@ -1,11 +1,11 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore, writeRecent } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
-import { parseMemories } from '../src/durable.ts'
+import { corruptCoreDbFile, readCoreMemoryDoc, seedRawCoreMemoryRow } from './core-sqlite-test-helpers.ts'
 
 const directories: string[] = []
 async function open() {
@@ -141,7 +141,7 @@ it('persists replacement and derived invalidation so deleting the replacement ne
   await reopened.forget(corrected.id)
   const again = await MemoryStore.open(directory)
   expect(again.search('上海 南京')).toEqual([])
-  const disk = parseMemories(JSON.parse(await readFile(join(directory, 'memories.json'), 'utf8')))
+  const disk = readCoreMemoryDoc(directory).memories
   expect(disk.records.find(item => item.id === old.id)?.supersededBy).toBe(corrected.id)
 })
 
@@ -173,28 +173,40 @@ it('evicts whole old notes under item and complete UTF-8 context budgets and rej
 it('serializes concurrent writes and fails closed on malformed durable data', async () => {
   const { store, directory } = await open()
   await Promise.all(Array.from({ length: 12 }, (_, index) => store.propose({ category: 'user_fact', text: `事实 ${index}`, source })))
-  expect((await MemoryStore.open(directory)).drafts()).toHaveLength(12)
-  await writeFile(join(directory, 'memories.json'), '{broken', 'utf8')
+  const check = await MemoryStore.open(directory)
+  expect(check.drafts()).toHaveLength(12)
+  check.close()
+  store.close()
+  await corruptCoreDbFile(directory, '{broken')
   await expect(MemoryStore.open(directory)).rejects.toThrow()
 })
 
-it('creates its own nested data directory before acquiring a file writer lock', async () => {
+it('creates its own nested data directory before initializing avenlo-core.sqlite', async () => {
   const { directory } = await open()
   const path = join(directory, 'avenlo', 'memory')
   const store = await MemoryStore.open(path)
-  await store.propose({ category: 'user_fact', text: '首次启动也能保存草稿', source })
-  expect((await MemoryStore.open(path)).drafts()).toHaveLength(1)
+  try {
+    await store.propose({ category: 'user_fact', text: '首次启动也能保存草稿', source })
+    const reopened = await MemoryStore.open(path)
+    try {
+      expect(reopened.drafts()).toHaveLength(1)
+    } finally {
+      reopened.close()
+    }
+  } finally {
+    store.close()
+  }
 })
 
-it('rejects an oversized durable draft instead of importing a file that bypasses write limits', async () => {
+it('rejects an oversized durable draft instead of importing a row that bypasses write limits', async () => {
   const { directory, store } = await open()
   await store.propose({ category: 'user_fact', text: '有效候选', source })
-  const path = join(directory, 'memories.json')
-  const data = parseMemories(JSON.parse(await readFile(path, 'utf8')))
+  const data = readCoreMemoryDoc(directory).memories
   const [draft] = data.drafts
   if (draft === undefined) throw new Error('missing fixture draft')
   draft.text = '汉'.repeat(2000)
-  await writeFile(path, JSON.stringify(data), 'utf8')
+  store.close()
+  seedRawCoreMemoryRow(directory, 'memory_drafts', draft.id, JSON.stringify(draft))
   await expect(MemoryStore.open(directory)).rejects.toThrow(/byte|字节|上限/)
 })
 

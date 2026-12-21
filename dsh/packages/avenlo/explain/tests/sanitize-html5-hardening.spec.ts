@@ -87,13 +87,20 @@ describe('explain HTML5 tokenizer & raw-block desync hardening', () => {
   })
 
   it('handles RCDATA/RAWTEXT blocks, foreign <script> comments, and SVG/MathML integration-point CDATA breakouts', () => {
-    // P0-1: RCDATA/RAWTEXT blocks (<textarea>, <title>, <xmp>, <noscript>, <noembed>, <noframes>)
-    for (const tag of ['textarea', 'title', 'xmp', 'noscript', 'noembed', 'noframes']) {
+    // P0-1: Allowed body RCDATA/RAWTEXT blocks (<textarea>, <title>, <noscript>) scan directly to matching end tag,
+    // while legacy mXSS rawtext tags (<xmp>, <noembed>, <noframes>, <plaintext>) fail closed in body fragments.
+    for (const tag of ['textarea', 'title', 'noscript']) {
       const stripped = prepareExplainWidgetMeta({
         title: `RCDATA ${tag}`,
         html: `<${tag}><!--</${tag}><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">--></${tag}>`,
       })
       expect(stripped.html).not.toMatch(/onerror=/iu)
+    }
+    for (const legacyTag of ['xmp', 'noembed', 'noframes', 'plaintext']) {
+      expect(() => prepareExplainWidgetMeta({
+        title: `Legacy RAWTEXT ${legacyTag}`,
+        html: `<${legacyTag}>raw</${legacyTag}>`,
+      }), legacyTag).toThrow()
     }
 
     // P0-1: Foreign <svg><script> / <math><script> must scan to </script> without entering HTML comment state.
@@ -111,7 +118,8 @@ describe('explain HTML5 tokenizer & raw-block desync hardening', () => {
       '<svg><title><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></title></svg>',
       '<math><mtext><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></mtext></math>',
       '<math><mi><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></mi></math>',
-      '<math><annotation-xml><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></annotation-xml></math>',
+      '<math><annotation-xml encoding="text/html"><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></annotation-xml></math>',
+      '<math><annotation-xml encoding="application/xhtml+xml"><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></annotation-xml></math>',
       '<svg><p><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]></p></svg>',
       '<svg><math></svg><![CDATA[><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" onerror="alert(1)">]]>',
     ]

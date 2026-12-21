@@ -255,8 +255,13 @@ export class ObservationStateRegistry {
       try {
         immediate.handle.clear()
       } catch (error: unknown) {
-        // Host fiber unload can dispose the underlying handle before Agent teardown runs.
-        void error
+        const raw: unknown = this.ctx
+        if (typeof raw === 'object' && raw !== null) {
+          (raw as { readonly logger?: { readonly debug?: (fmt: string, detail: string) => void } }).logger?.debug?.(
+            '[avenlo-observation] immediate handle.clear skipped during detach: %s',
+            error instanceof Error ? error.message : String(error),
+          )
+        }
       }
     }
     this.onChanged?.(sessionId)
@@ -267,8 +272,13 @@ export class ObservationStateRegistry {
       try {
         entry.handle.clear()
       } catch (error: unknown) {
-        // Host fiber unload can dispose the underlying handle before Agent teardown runs.
-        void error
+        const raw: unknown = this.ctx
+        if (typeof raw === 'object' && raw !== null) {
+          (raw as { readonly logger?: { readonly debug?: (fmt: string, detail: string) => void } }).logger?.debug?.(
+            '[avenlo-observation] serialized handle.clear skipped during detach: %s',
+            error instanceof Error ? error.message : String(error),
+          )
+        }
       }
       await entry.fiber.dispose()
       while (entry.fiber.inertia !== undefined) await entry.fiber.inertia
@@ -289,8 +299,13 @@ export class ObservationStateRegistry {
       try {
         entry.handle.clear()
       } catch (error: unknown) {
-        // Host fiber unload can dispose the underlying handle concurrently.
-        void error
+        const raw: unknown = this.ctx
+        if (typeof raw === 'object' && raw !== null) {
+          (raw as { readonly logger?: { readonly debug?: (fmt: string, detail: string) => void } }).logger?.debug?.(
+            '[avenlo-observation] handle.clear skipped during clear: %s',
+            error instanceof Error ? error.message : String(error),
+          )
+        }
       }
     }
     this.onChanged?.(sessionId)

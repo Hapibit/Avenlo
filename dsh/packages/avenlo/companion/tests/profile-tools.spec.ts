@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -16,7 +16,9 @@ import type { AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import * as companion from '../src/index.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { checkGrowthRetention } from '../src/growth-retention.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
+import { seedPersonaKv } from './fixtures/sqlite-test-helpers.ts'
 import type { CompanionSnapshot, PersonaRecord } from '../src/types.ts'
 import { registerCompanionTools } from '../src/tools.ts'
 
@@ -68,23 +70,25 @@ function ownerUi(ctx: Context) {
   return ctx.extend({ invocation }).avenloCompanionUi
 }
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.unstubAllEnvs()
 })
 async function fixture(maxSnapshotBytes = 16_384, install = true, withQuestions = true) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-profile-'))
   cleanup.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-companion-profile-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', root)
-  const path = join(root, 'avenlo', 'companion', 'persona.json')
+  const path = join(root, 'avenlo', 'avenlo-core.sqlite')
   if (maxSnapshotBytes < 16_384) {
-    await mkdir(join(root, 'avenlo', 'companion'), { recursive: true })
-    await writeFile(path, JSON.stringify({ format: 1, persona: {
-      name: '搭子', description: '', growthEnabled: true, growth: [],
+    seedPersonaKv(path, {
+      name: '搭子', description: '', growthEnabled: true,
       style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
-    } }))
+    })
   }
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())

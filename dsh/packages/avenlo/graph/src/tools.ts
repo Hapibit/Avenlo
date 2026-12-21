@@ -81,6 +81,22 @@ function graphWorkingDirectory(agent: Agent): string | undefined {
 
 const getOptionalService = (ctx: { get(name: string, strict?: boolean): unknown }, name: string): unknown => ctx.get(name)
 
+interface GraphToolDeferralRegistrar {
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options: { readonly category: string; readonly keywords: readonly string[] },
+  ): unknown
+}
+
+function isGraphToolDeferralRegistrar(value: unknown): value is GraphToolDeferralRegistrar {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
+function isDisposerFn(value: unknown): value is () => void {
+  return typeof value === 'function'
+}
+
 function withGraphKeyAliases(tool: ToolDefinition, aliases: Readonly<Record<string, string>>, label: string): ToolDefinition {
   return { ...tool, execute(rawArgs, exec) {
     if (!isRecord(rawArgs)) return tool.execute(rawArgs, exec)
@@ -1084,13 +1100,13 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       },
     }), { nodeId: 'node_id' }, GRAPH_READ_MATERIAL_TOOL),
   ]
-  const deferral = getOptionalService(agent.ctx, 'avenloToolDeferral')
-  const registerFn: unknown = typeof deferral === 'object' && deferral !== null ? Reflect.get(deferral, 'registerAgentTool') : undefined
+  const rawDeferral = getOptionalService(agent.ctx, 'avenloToolDeferral')
+  const deferral = isGraphToolDeferralRegistrar(rawDeferral) ? rawDeferral : undefined
   const deferralOpts = { category: 'graph', keywords: ['画图', '图工作台', '架构图', '流程图', '知识图谱', '节点', '补丁', 'graph', 'diagram', 'canvas', 'patch'] }
   const disposers = definitions.map((definition) => {
-    if (typeof registerFn === 'function') {
-      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, deferralOpts])
-      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
+    if (deferral !== undefined) {
+      const disposer = deferral.registerAgentTool(agent, definition, deferralOpts)
+      return isDisposerFn(disposer) ? () => { disposer() } : () => {}
     }
     return agent.ctx.tools.register(definition)
   })

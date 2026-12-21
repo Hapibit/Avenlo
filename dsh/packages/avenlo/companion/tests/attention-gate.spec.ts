@@ -8,7 +8,7 @@ import PluginState from '@deepseek-ai/dsh-plugin-state'
 import {
   AttentionGate,
   type AttentionEscalationChangedEvent,
-} from '../src/attention-gate.ts'
+} from '../src/attention-arbiter.ts'
 import { CompanionStore } from '../src/store.ts'
 import { CompanionUiRemote } from '../src/remote.ts'
 import * as companion from '../src/index.ts'
@@ -297,7 +297,7 @@ describe('AttentionGate', () => {
     const bareCtx = new Context()
     cleanups.push(() => bareCtx.fiber.dispose())
     const bareLifetime = new AbortController()
-    const bareStore = await CompanionStore.open(join(root, 'bare-persona.json'))
+    const bareStore = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     cleanups.push(async () => { bareLifetime.abort(); bareStore.dispose() })
     const bareOwnerCtx = bareCtx.extend({ invocation: { peer: { principal: { kind: 'owner' } } } as never })
     const bareRemote = new CompanionUiRemote(bareOwnerCtx, bareStore, bareLifetime.signal)

@@ -233,12 +233,30 @@ export function validateWriteGateSnapshot(
 }
 
 /**
- * 在 `mutate` 持文件锁内部、执行文档变更前原子核验 `policyEpoch` 与修订基线（全库或目标级），过期则直接抛出 `WriteGateStaleError`。
- * @param snapshot - 写入前捕获的乐观门控快照。
- * @param directory - 存储目录（用于读取跨进程磁盘 `commit-head.json` 水位线）。
- * @param memoryCommitSeq - 进程内内存最新提交序列号。
- * @param document - 持锁重新读取后的最新权威记忆文档。
- * @param actualPolicyEpoch - 锁内最新持久与会话组合策略代次。
+ * 在已有 `BEGIN IMMEDIATE` 事务内同步核验 `policyEpoch` 与修订基线，过期则直接抛出 `WriteGateStaleError`。
+ */
+export function checkWriteGateSync(
+  snapshot: WriteGateSnapshot,
+  diskCommitSeq: number,
+  memoryCommitSeq: number,
+  document: Pick<MemoryDocument, 'records'>,
+  actualPolicyEpoch: number,
+): void {
+  let maxRecordRev = 0
+  for (const row of document.records) {
+    if (row.serialNo !== undefined && row.serialNo > maxRecordRev) maxRecordRev = row.serialNo
+  }
+  const actualRev = Math.max(memoryCommitSeq, diskCommitSeq, maxRecordRev)
+  const check = validateWriteGateSnapshot(snapshot, {
+    actualRev,
+    actualPolicyEpoch,
+    records: document.records,
+  })
+  if (!check.ok) throw new WriteGateStaleError(check.stale)
+}
+
+/**
+ * 在持锁原子提交前核验 `policyEpoch` 与修订基线（全库或目标级），过期则直接抛出 `WriteGateStaleError`。
  */
 export async function checkWriteGate(
   snapshot: WriteGateSnapshot,
@@ -248,17 +266,7 @@ export async function checkWriteGate(
   actualPolicyEpoch: number,
 ): Promise<void> {
   const diskHead = await readCommitHead(directory)
-  let maxRecordRev = 0
-  for (const row of document.records) {
-    if (row.serialNo !== undefined && row.serialNo > maxRecordRev) maxRecordRev = row.serialNo
-  }
-  const actualRev = Math.max(memoryCommitSeq, diskHead?.commitSeq ?? 0, maxRecordRev)
-  const check = validateWriteGateSnapshot(snapshot, {
-    actualRev,
-    actualPolicyEpoch,
-    records: document.records,
-  })
-  if (!check.ok) throw new WriteGateStaleError(check.stale)
+  checkWriteGateSync(snapshot, diskHead?.commitSeq ?? 0, memoryCommitSeq, document, actualPolicyEpoch)
 }
 
 /**

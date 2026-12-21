@@ -25,6 +25,7 @@ import { evaluateTurnCausalOutcome } from '../src/retrieval-harness.ts'
 import { closeAllRuntimeDbs, closeRuntimeDb, getRuntimeDbPoolStats, MemoryRuntimeDb } from '../src/runtime-db.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
 import { MemoryStore } from '../src/store.ts'
+import { seedCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import { MemoryUsageTracker } from '../src/store-usage.ts'
 import type { MemoryRecord, MemoryView } from '../src/types.ts'
 
@@ -87,7 +88,7 @@ describe('Memory Retrieval, Slot Firewall & Belief Persistence Acceptance Suite'
     const rootSessionId = SessionId('sess-cargo-only')
     const view: MemoryView = { sessionId: rootSessionId, workspaceId: wsId }
 
-    const memoryDir = join(home, 'avenlo', 'memory')
+    const memoryDir = join(home, 'avenlo')
     const seedStore = await MemoryStore.open(memoryDir)
     try {
       seedStore.registerWorkspaceRoot(wsId, wsRoot)
@@ -331,7 +332,7 @@ describe('Memory Retrieval, Slot Firewall & Belief Persistence Acceptance Suite'
     const wsId = WorkspaceId('ws-err-no-helpful')
     const rootSessionId = SessionId('sess-err-no-helpful')
 
-    const memoryDir = join(home, 'avenlo', 'memory')
+    const memoryDir = join(home, 'avenlo')
     const seedStore = await MemoryStore.open(memoryDir)
     let seededId!: ReturnType<typeof seedStore.listApproved>[number]['id']
     try {
@@ -447,15 +448,14 @@ describe('Memory Retrieval, Slot Firewall & Belief Persistence Acceptance Suite'
         serialNo: i + 1,
       })
     }
-    await mkdir(dir, { recursive: true, mode: 0o700 })
-    await writeFile(join(dir, 'memories.json'), `${JSON.stringify({
+    seedCoreMemoryDoc(dir, {
       format: 2,
       drafts: [],
       records: seedRecords,
       approvals: [],
       evolutions: [],
       cautious: false,
-    } satisfies MemoryDocument, null, 2)}\n`, 'utf8')
+    })
 
     const store = await MemoryStore.open(dir)
     store.registerWorkspaceRoot(wsId, wsRoot)

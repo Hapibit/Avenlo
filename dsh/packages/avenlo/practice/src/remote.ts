@@ -6,48 +6,15 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { evaluatePathProtection, findMatchingGlob } from './matcher.ts'
-import { errnoCode, pickDefined, SKIP_SCAN_DIRS } from './shared.ts'
+import { errnoCode, pickDefined } from './shared.ts'
 import { inspectFileSlots } from './slots.ts'
+import { isTopLevelBuildOutputDir, shouldSkipPracticeScanDir } from './snapshot.ts'
 import { resolveOwningRootAgent, resolvePracticeWorkspaceRoot, type PracticeBoundaryController } from './tools.ts'
 import type { PracticeBoundaryState, PracticeUiStatus, SlotInspectionSummary } from './types.ts'
 
 const MAX_SLOT_SCAN_FILES = 200
 const MAX_SLOT_SCAN_RESULTS = 50
 const MAX_SLOT_SCAN_FILE_BYTES = 262_144
-
-interface ProtectedDirPrefixRule {
-  readonly dirPrefix: string
-  readonly allowsNestedBelowPrefix: boolean
-}
-
-function buildProtectedDirPrefixRules(protectedGlobs: readonly string[]): readonly ProtectedDirPrefixRule[] {
-  const caseInsensitive = process.platform === 'win32'
-  const rules: ProtectedDirPrefixRule[] = []
-  for (const rawGlob of protectedGlobs) {
-    const clean = rawGlob.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '').replace(/^\/+/u, '')
-    if (clean.length === 0) continue
-    const segments = clean.split('/').filter(Boolean)
-    const firstWildcard = segments.findIndex(seg => /[*?{}]/u.test(seg))
-    const literalSegments = firstWildcard === -1 ? segments.slice(0, -1) : segments.slice(0, firstWildcard)
-    const dirPrefixRaw = literalSegments.join('/')
-    const remainder = firstWildcard === -1 ? '' : segments.slice(firstWildcard).join('/')
-    rules.push({
-      dirPrefix: caseInsensitive ? dirPrefixRaw.toLowerCase() : dirPrefixRaw,
-      allowsNestedBelowPrefix: remainder.includes('**') || remainder.includes('/') || remainder.includes('{'),
-    })
-  }
-  return rules
-}
-
-function shouldDescendProtectedDir(relDirPosix: string, rules: readonly ProtectedDirPrefixRule[]): boolean {
-  if (rules.length === 0) return false
-  const candidate = process.platform === 'win32' ? relDirPosix.toLowerCase() : relDirPosix
-  return rules.some((rule) => {
-    if (rule.dirPrefix.length === 0) return rule.allowsNestedBelowPrefix
-    if (rule.dirPrefix === candidate || rule.dirPrefix.startsWith(`${candidate}/`)) return true
-    return rule.allowsNestedBelowPrefix && candidate.startsWith(`${rule.dirPrefix}/`)
-  })
-}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -240,7 +207,7 @@ export class PracticeUiRemote extends TypertRemoteService {
       if (isAbsolute(canonicalRel) || canonicalRel === '..' || canonicalRel.startsWith('../')) {
         throw new Error('practice: 目标文件超出当前工作区范围。')
       }
-      return toSlotSummary(canonicalRel, inspectFileSlots(await readFile(canonicalFile, 'utf8')))
+      return toSlotSummary(canonicalRel, inspectFileSlots(await readFile(canonicalFile, 'utf8'), { filePath: canonicalRel }))
     } catch (error: unknown) {
       if (errnoCode(error) === 'ENOENT') return { filePath: rel, hasMarkers: false, humanSlotIds: [], aiSlotIds: [], malformed: [] }
       throw error
@@ -265,7 +232,6 @@ export class PracticeUiRemote extends TypertRemoteService {
     const canonicalRoot = await realpath(workspaceRoot).catch(() => undefined)
     if (canonicalRoot === undefined) return []
 
-    const dirRules = buildProtectedDirPrefixRules(state.protectedGlobs)
     const isRelProtected = (relPosix: string): boolean => {
       const clean = relPosix.replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '').replace(/^\/+/u, '')
       if (clean.length === 0) return false
@@ -277,15 +243,16 @@ export class PracticeUiRemote extends TypertRemoteService {
     }
 
     const summaries: SlotInspectionSummary[] = []
-    const stack: Array<{ readonly absDir: string; readonly relDir: string }> = [{ absDir: canonicalRoot, relDir: '' }]
+    const queue: Array<{ readonly absDir: string; readonly relDir: string }> = [{ absDir: canonicalRoot, relDir: '' }]
     let scannedFiles = 0
-    while (stack.length > 0 && scannedFiles < MAX_SLOT_SCAN_FILES && summaries.length < MAX_SLOT_SCAN_RESULTS) {
+    while (queue.length > 0 && scannedFiles < MAX_SLOT_SCAN_FILES && summaries.length < MAX_SLOT_SCAN_RESULTS) {
       combined.throwIfAborted()
-      const current = stack.pop()
+      const current = queue.shift()
       if (current === undefined) break
       const entries = await readdir(current.absDir, { withFileTypes: true }).catch(() => undefined)
       if (entries === undefined) continue
       entries.sort((a, b) => a.name.localeCompare(b.name))
+      const deferredBuildDirs: Array<{ readonly absDir: string; readonly relDir: string }> = []
       for (const entry of entries) {
         if (scannedFiles >= MAX_SLOT_SCAN_FILES || summaries.length >= MAX_SLOT_SCAN_RESULTS) break
         combined.throwIfAborted()
@@ -302,8 +269,12 @@ export class PracticeUiRemote extends TypertRemoteService {
           isFile = stats.isFile()
         }
         if (isDir) {
-          if (!SKIP_SCAN_DIRS.has(entry.name) && shouldDescendProtectedDir(relPosix, dirRules)) {
-            stack.push({ absDir: fullPath, relDir: relPosix })
+          if (!shouldSkipPracticeScanDir(entry.name, relPosix, state.protectedGlobs)) {
+            if (isTopLevelBuildOutputDir(entry.name, relPosix)) {
+              deferredBuildDirs.push({ absDir: fullPath, relDir: relPosix })
+            } else {
+              queue.push({ absDir: fullPath, relDir: relPosix })
+            }
           }
           continue
         }
@@ -313,11 +284,12 @@ export class PracticeUiRemote extends TypertRemoteService {
         scannedFiles += 1
         const bytes = await readFile(fullPath).catch(() => undefined)
         if (bytes === undefined || bytes.includes(0)) continue
-        const inspection = inspectFileSlots(bytes.toString('utf8'))
+        const inspection = inspectFileSlots(bytes.toString('utf8'), { filePath: relPosix })
         if (inspection.humanSlots.length > 0 || inspection.malformed.length > 0) {
           summaries.push(toSlotSummary(relPosix, inspection))
         }
       }
+      queue.push(...deferredBuildDirs)
     }
     return summaries.sort((a, b) => a.filePath.localeCompare(b.filePath))
   }

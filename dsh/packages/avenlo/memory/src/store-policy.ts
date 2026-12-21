@@ -5,7 +5,7 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { assertSafeWorkspaceMetadataPaths, MemoryCodeLivenessChecker } from './code-grounding.ts'
 import { parseProceduralSkillSpec, type MemoryDocument, type RecentDocument } from './durable.ts'
 import { needsSensitiveConfirmation, refuseSecrets } from './evolution.ts'
-import { evictMapHead, FILE_LOCK_WAIT_MS, lockOptions, pickDefined } from './internal-helpers.ts'
+import { evictMapHead, pickDefined } from './internal-helpers.ts'
 import type { MemoryCardEditDiff, WorkspaceAnchorIdentity } from './memory-cards.ts'
 import {
   extractSlotsFromTextReadonly,
@@ -35,9 +35,6 @@ import type { WriteGateSnapshot } from './write-gate.ts'
 export const RECENT_HARD_BYTES = 4096
 /** 近期投影完整结果的产品条数硬顶。 */
 export const RECENT_HARD_ITEMS = 8
-
-/** 跨进程文件锁等待上限（毫秒），避免并发操作命中默认 2 秒超时。 */
-export { FILE_LOCK_WAIT_MS, lockOptions }
 
 const MAX_SESSION_POLICIES = 512
 const MAX_MUTED_RECORDS_PER_SESSION = 128
@@ -629,14 +626,22 @@ export class WorkspaceLivenessCoordinator {
 export class RevisionObserverHub {
   private revision = 0
   private readonly observers = new Set<() => void>()
+  private readonly listeners = new Set<() => void>()
   get currentRevision(): number { return this.revision }
 
+  /** 订阅每次修订版本号递增通知，返回幂等取消订阅句柄。 */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
   /**
-   * 递增修订版本号并唤醒所有挂起的变更观察者。
+   * 递增修订版本号并唤醒所有挂起的变更观察者与同步订阅者。
    */
   notify(): void {
     this.revision += 1
-    for (const observer of this.observers) observer()
+    for (const observer of [...this.observers]) observer()
+    for (const listener of [...this.listeners]) listener()
   }
 
   /**

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { parseGraphJson } from '../src/graph-file.ts'
-import { projectMemoriesToGraph, type MemoryProjectionEntryDto } from '../src/index.ts'
+import { projectMemoriesToGraph, resolveMemoryTrustCertainty, type MemoryProjectionEntryDto } from '../src/index.ts'
 
 function boxesOverlap(
   a: { readonly x: number; readonly y: number; readonly width?: number | undefined; readonly height?: number | undefined },
@@ -88,9 +88,45 @@ describe('projectMemoriesToGraph', () => {
     expect(cards).toHaveLength(3)
     for (let i = 0; i < cards.length; i += 1) {
       for (let j = i + 1; j < cards.length; j += 1) {
-        expect(boxesOverlap(cards[i]!, cards[j]!)).toBe(false)
+        const cardA = cards[i]
+        const cardB = cards[j]
+        if (cardA !== undefined && cardB !== undefined) {
+          expect(boxesOverlap(cardA, cardB)).toBe(false)
+        }
       }
     }
+  })
+
+  it('natively maps CaMeL trust tiers (T0_OWNER, T1_CONFIRMED, T2_*, T3_UNTRUSTED) to NodeCertainty without collapsing', () => {
+    expect(resolveMemoryTrustCertainty('T0_OWNER', false)).toBe('verified')
+    expect(resolveMemoryTrustCertainty('T1_CONFIRMED', false)).toBe('verified')
+    expect(resolveMemoryTrustCertainty('t0_owner', false)).toBe('verified')
+    expect(resolveMemoryTrustCertainty('T2_CONSOLIDATED', false)).toBe('inferred')
+    expect(resolveMemoryTrustCertainty('T2_INFERRED', false)).toBe('inferred')
+    expect(resolveMemoryTrustCertainty('T2_UNVERIFIED', false)).toBe('uncertain')
+    expect(resolveMemoryTrustCertainty('T3_UNTRUSTED', false)).toBe('uncertain')
+    expect(resolveMemoryTrustCertainty('t3_untrusted', false)).toBe('uncertain')
+    expect(resolveMemoryTrustCertainty('untrusted', false)).toBe('uncertain')
+    expect(resolveMemoryTrustCertainty('UNTRUSTED', false)).toBe('uncertain')
+    expect(resolveMemoryTrustCertainty('T0_OWNER', true)).toBe('uncertain')
+
+    const projected = projectMemoriesToGraph([
+      { id: 'c-owner', text: 'Owner preference fact', trustTier: 'T0_OWNER' },
+      { id: 'c-confirmed', text: 'Confirmed project rule', trustTier: 'T1_CONFIRMED' },
+      { id: 'c-inferred', text: 'Consolidated background insight', trustTier: 'T2_INFERRED' },
+      { id: 'c-t2-unverified', text: 'Unverified consolidation candidate', trustTier: 'T2_UNVERIFIED' },
+      { id: 'c-untrusted', text: 'External web snippet', trustTier: 'T3_UNTRUSTED' },
+      { id: 'c-bare-untrusted', text: 'Bare untrusted snippet', trustTier: 'untrusted' },
+      { id: 'c-stale-owner', text: 'Superseded owner setting', trustTier: 'T0_OWNER', stale: true },
+    ])
+    const certaintyById = new Map(projected.nodes.map(node => [node.id, node.certainty]))
+    expect(certaintyById.get('c-owner')).toBe('verified')
+    expect(certaintyById.get('c-confirmed')).toBe('verified')
+    expect(certaintyById.get('c-inferred')).toBe('inferred')
+    expect(certaintyById.get('c-t2-unverified')).toBe('uncertain')
+    expect(certaintyById.get('c-untrusted')).toBe('uncertain')
+    expect(certaintyById.get('c-bare-untrusted')).toBe('uncertain')
+    expect(certaintyById.get('c-stale-owner')).toBe('uncertain')
   })
 
   it('produces deterministic layout coordinates and avoids ID collisions with synthetic frame IDs', () => {

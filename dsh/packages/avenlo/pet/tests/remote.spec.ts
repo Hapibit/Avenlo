@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { RemoteInvocation, PeerId } from '@deepseek-ai/dsh-typert-protocol'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -13,7 +13,9 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload, writePetStatePayload } from '../src/store-runtime-views.ts'
 import { PetFileOrganizer } from '../src/file-organizer.ts'
 import { PetUiRemote } from '../src/remote.ts'
 import { executePetRichInput } from '../src/remote-rich-input.ts'
@@ -28,15 +30,17 @@ function provideSessionResolver(ctx: Context, resolveAgent: SessionController['r
   const capability: Pick<SessionController, 'resolveAgent'> = { resolveAgent }
   ctx.reflect.provide('sessionController', capability)
 }
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); closeAllPetCoreDbs() })
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-pet-remote-'))
-  cleanups.push(async () => { if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-pet-remote-')) throw new Error('unexpected cleanup'); await rm(root, { recursive: true, force: true }) })
+  cleanups.push(async () => { closeAllPetCoreDbs(); if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-pet-remote-')) throw new Error('unexpected cleanup'); await rm(root, { recursive: true, force: true }) })
   const ctx = new Context(); cleanups.push(() => ctx.fiber.dispose())
-  const life = new AbortController(), store = await PetStore.open(join(root, 'pet.json'))
-  cleanups.push(async () => { life.abort(new Error('disposed')); await store.close() })
-  const todos = new TodoStore(join(root, 'todos.json'))
-  const bare = new PetUiRemote(ctx, store, life.signal, todos, new TodoReminderLeases(join(root, 'leases.json'), todos))
+  const dbPath = join(root, 'avenlo-core.sqlite')
+  const life = new AbortController(), store = await PetStore.open(dbPath)
+  const todos = new TodoStore(dbPath)
+  const leases = new TodoReminderLeases(dbPath, todos)
+  cleanups.push(async () => { life.abort(new Error('disposed')); todos.dispose(); leases.close(); await store.close() })
+  const bare = new PetUiRemote(ctx, store, life.signal, todos, leases)
   const signal = new AbortController().signal
   const invocation = (owner: boolean): RemoteInvocation => ({
     request: { namespace: 'avenloPet', method: 'watch', args: {} }, service: 'avenloPetUi',
@@ -378,9 +382,17 @@ it('keeps automatic chatter distinct per live Session across switches and skip m
 
   const allowNextTick = () => {
     const now = Date.now()
-    writeFileSync(join(root, 'pet.json.automatic-whisper-lease'), JSON.stringify({
+    const db = openPetCoreDb(join(root, 'avenlo-core.sqlite'))
+    const payload = JSON.stringify({
       token: 'expired-test-lease', observedAt: now - 2, expiresAt: now - 1, nextEligibleAt: now - 1,
-    }))
+    })
+    db.withImmediateTx((tx) => {
+      tx.prepare(
+        `INSERT INTO pet_leases (lease_key, token, expires_at, payload_json)
+         VALUES ('automatic-whisper', 'expired-test-lease', ?, ?)
+         ON CONFLICT(lease_key) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at, payload_json = excluded.payload_json`,
+      ).run(now - 1, payload)
+    })
   }
   const expectCommit = async (index: number, published: boolean) => {
     await vi.waitFor(() => { expect(commit).toHaveBeenCalledTimes(index + 1) })
@@ -560,12 +572,15 @@ it('deduplicates a logged request through the real asynchronous reader when no i
 })
 
 function updateExternalPet(path: string, name: string): void {
-  const state = JSON.parse(readFileSync(path, 'utf8')) as { pets: Record<string, PetState> }
+  const db = openPetCoreDb(path)
+  const raw = readPetStatePayload(db)
+  if (raw === undefined) throw new Error('Missing pet_state row in persistence fixture')
+  const state = JSON.parse(raw) as { revision: number; pets: Record<string, PetState> }
   const pet = state.pets['avenlo-pet']
   if (pet === undefined) throw new Error('Missing default pet in persistence fixture')
   pet.profile.name = name
   pet.revision++
-  writeFileSync(path, JSON.stringify(state) + '\n')
+  writePetStatePayload(db, state.revision, JSON.stringify(state))
 }
 
 it('keeps the collection watch alive while an external commit is awaiting refresh', async () => {
@@ -577,7 +592,7 @@ it('keeps the collection watch alive while an external commit is awaiting refres
   await stream.next()
   const next = stream.next()
   store.rendererDetached(store.view().renderer.generation)
-  updateExternalPet(join(root, 'pet.json'), '外部更新')
+  updateExternalPet(join(root, 'avenlo-core.sqlite'), '外部更新')
   const result = await next
   expect(result.done).toBe(false)
   if (!result.done) expect(result.value.pets[0]?.name).toBe('外部更新')
@@ -589,13 +604,13 @@ it('propagates cancellation and invalid external collection data during fresh re
   const control = new AbortController()
   control.abort(new Error('test cancellation'))
   await expect(store.readCollectionView(control.signal)).rejects.toThrow('test cancellation')
-  writeFileSync(join(root, 'pet.json'), '{invalid')
+  writePetStatePayload(openPetCoreDb(join(root, 'avenlo-core.sqlite')), 1, '{invalid')
   await expect(store.readCollectionView(new AbortController().signal)).rejects.toThrow()
 })
 
 it('reconciles external changes before opening a pet watch and detaching its renderer', async () => {
   const { root, owner } = await fixture(), control = new AbortController()
-  const path = join(root, 'pet.json')
+  const path = join(root, 'avenlo-core.sqlite')
   updateExternalPet(path, '外部一')
   const stream = owner.watchPet('avenlo-pet', control.signal)[Symbol.asyncIterator]()
   expect((await stream.next()).value).toMatchObject({ profile: { name: '外部一' } })
@@ -610,14 +625,14 @@ it('reconciles a changed pet before a waiting watch emits its next view', async 
   await stream.next()
   const next = stream.next()
   store.rendererDetached(store.view().renderer.generation)
-  updateExternalPet(join(root, 'pet.json'), '新帧')
+  updateExternalPet(join(root, 'avenlo-core.sqlite'), '新帧')
   expect((await next).value).toMatchObject({ profile: { name: '新帧' } })
   control.abort()
 })
 
 it('reconciles the pet before reading the whisper without a separate collection check', async () => {
   const { root, store, owner } = await fixture(), control = new AbortController()
-  updateExternalPet(join(root, 'pet.json'), '碎碎念更新')
+  updateExternalPet(join(root, 'avenlo-core.sqlite'), '碎碎念更新')
   const collectionRead = vi.spyOn(store, 'readCollectionView')
   const stream = owner.watchWhisper('avenlo-pet', control.signal)[Symbol.asyncIterator]()
   expect((await stream.next()).value).toBeNull()
@@ -925,7 +940,7 @@ it('does not mutate local interaction state or proactive activity when companion
   const guardCtx = new Context()
   cleanups.push(() => guardCtx.fiber.dispose())
   const life = new AbortController()
-  const todos = new TodoStore(join(root, 'guard-todos.json'))
+  const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
   const proactiveActivitySpy = vi.fn()
   const mockProactive = {
     recordUserActivity: proactiveActivitySpy,
@@ -1018,7 +1033,7 @@ it('aborts sendEphemeralChat after generation without saving history, memory cue
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   const life = new AbortController()
-  const todos = new TodoStore(join(root, 'ephemeral-abort-todos.json'))
+  const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
   const recordCueSpy = vi.fn()
   const cueController = new AbortController()
   let resolveLlmText!: (value: { kind: 'text'; text: string }) => void
@@ -1166,7 +1181,7 @@ it('disables system context in sendEphemeralChat and avoids regex hijacking with
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   const life = new AbortController()
-  const todos = new TodoStore(join(root, 'ephemeral-follow-up-todos.json'))
+  const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
   const realAgent = await create(SessionId('ephemeral-follow-up-session'))
   const generateSpy = vi.spyOn(realAgent, 'tryGenerateEphemeral').mockResolvedValue({
     kind: 'text',
@@ -1218,7 +1233,7 @@ it('deduplicates concurrent in-flight sendEphemeralChat calls sharing requestId 
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   const life = new AbortController()
-  const todos = new TodoStore(join(root, 'concurrent-dedup-todos.json'))
+  const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
   const realAgent = await create(SessionId('concurrent-dedup-session'))
 
   Reflect.apply(ctx.reflect.provide.bind(ctx.reflect), undefined, ['agents', {
@@ -1302,7 +1317,7 @@ it('reads ambientNow cleanly in stateless sendEphemeralChat and emits terminal c
   cleanups.push(() => ctx.fiber.dispose())
   const life = new AbortController()
   const signal = life.signal
-  const todos = new TodoStore(join(root, 'notice-continuity-todos.json'))
+  const todos = new TodoStore(join(root, 'avenlo-core.sqlite'))
   const realAgent = await create(SessionId('notice-cont-root'))
   const capturedPrompts: string[] = []
   vi.spyOn(realAgent, 'tryGenerateEphemeral').mockImplementation(async (req) => {
@@ -1521,7 +1536,7 @@ it('preserves max-tokens replies, drains blocked turns, skips synthetic cues, an
   const bareCtx = new Context()
   cleanups.push(() => bareCtx.fiber.dispose())
   const bareLife = new AbortController()
-  const bareTodos = new TodoStore(join(root, 'bare-todos.json'))
+  const bareTodos = new TodoStore(join(root, 'avenlo-core.sqlite'))
   new PetUiRemote(bareCtx, store, bareLife.signal, bareTodos)
   Reflect.apply(bareCtx.reflect.provide.bind(bareCtx.reflect), undefined, ['agentDefaultModel', {
     currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
@@ -1561,10 +1576,10 @@ it('persists sanitized organizeRules across reload and enforces owner guard + ze
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true })
   })
-  const petPath = join(root, 'pet.json')
+  const petPath = join(root, 'avenlo-core.sqlite')
   const sourceDir = join(root, 'desktop')
   const warehouseDir = join(root, 'uncreated-warehouse')
-  const dbPath = join(root, 'uncreated-db', 'organizer.sqlite')
+  const dbPath = join(root, 'uncreated-db', 'avenlo-core.sqlite')
   await mkdir(sourceDir, { recursive: true })
 
   const psdFile = join(sourceDir, 'hero.psd')
@@ -1586,7 +1601,7 @@ it('persists sanitized organizeRules across reload and enforces owner guard + ze
     life.abort(new Error('disposed'))
     await store.close()
   })
-  const todos = new TodoStore(join(root, 'todos.json'))
+  const todos = new TodoStore(petPath)
   const bare = new PetUiRemote(ctx, store, life.signal, todos, undefined, undefined, organizer)
   const signal = new AbortController().signal
   const makeInvocation = (isOwner: boolean): RemoteInvocation => ({
@@ -1743,11 +1758,11 @@ it('enforces owner auth, zero-mutation empty reads, status/category filtering, a
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true })
   })
-  const petPath = join(root, 'pet.json')
+  const petPath = join(root, 'avenlo-core.sqlite')
   const sourceDir = join(root, 'desktop')
   const warehouseDir = join(root, 'warehouse')
   const dbDir = join(root, 'uncreated-ledger-dir')
-  const dbPath = join(dbDir, 'organizer.sqlite')
+  const dbPath = join(dbDir, 'avenlo-core.sqlite')
   await mkdir(sourceDir, { recursive: true })
 
   const ctx = new Context()
@@ -1760,7 +1775,7 @@ it('enforces owner auth, zero-mutation empty reads, status/category filtering, a
     life.abort(new Error('disposed'))
     await store.close()
   })
-  const todos = new TodoStore(join(root, 'todos.json'))
+  const todos = new TodoStore(petPath)
   const bare = new PetUiRemote(ctx, store, life.signal, todos, undefined, undefined, organizer)
   const signal = new AbortController().signal
   const makeInvocation = (isOwner: boolean): RemoteInvocation => ({

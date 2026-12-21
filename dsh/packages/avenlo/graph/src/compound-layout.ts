@@ -927,19 +927,8 @@ export function layoutCompoundGraph(
   return graph.nodes.map((node) => {
     const abs = absolutePositions.get(node.id) ?? { x: Math.round(node.x), y: Math.round(node.y) }
     const frameSize = node.kind === 'frame' ? frameBoxes.get(node.id) : undefined
-    if (frameSize !== undefined) {
-      return {
-        id: node.id,
-        x: abs.x,
-        y: abs.y,
-        width: frameSize.width,
-        height: frameSize.height,
-      }
-    }
-    return {
-      id: node.id,
-      x: abs.x,
-      y: abs.y,
-    }
+    return frameSize !== undefined
+      ? { id: node.id, x: abs.x, y: abs.y, width: frameSize.width, height: frameSize.height }
+      : { id: node.id, x: abs.x, y: abs.y }
   })
 }

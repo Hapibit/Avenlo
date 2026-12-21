@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,7 +8,8 @@ import { createUserMessage, LlmAdapter, ToolCallId, type StreamChunk } from '@de
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
-import { AttentionGate } from '../src/attention-gate.ts'
+import { AttentionGate } from '../src/attention-arbiter.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { renderExpressionContext } from '../src/context.ts'
 import * as companion from '../src/index.ts'
 import { CompanionStore } from '../src/store.ts'
@@ -23,6 +24,7 @@ const cleanups: (() => Promise<void>)[] = []
 
 afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
@@ -30,6 +32,7 @@ afterEach(async () => {
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   cleanups.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + prefix)) throw new Error('unexpected cleanup path')
     await rm(dir, { recursive: true, force: true })
   })
@@ -39,8 +42,8 @@ async function makeTempDir(prefix: string): Promise<string> {
 describe('DualMem subjective insight stream & PersonaTree 3-layer growth tree', () => {
   it('persists 3-layer evidence -> pattern -> trait hierarchy, rejects cycles, cleans dangling parents, and supports query drill-down', async () => {
     const dir = await makeTempDir('avenlo-personatree-')
-    const personaPath = join(dir, 'persona.json')
-    const store = await CompanionStore.open(personaPath)
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const store = await CompanionStore.open(dbPath)
 
     const trait = await store.addGrowth({
       text: '聊深水区问题时更看重先给直觉再补推导',
@@ -87,8 +90,8 @@ describe('DualMem subjective insight stream & PersonaTree 3-layer growth tree', 
     expect(expr).toContain('subjectiveInsights')
     expect(expr).toContain('先给直觉再补推导')
 
-    // Reopen from disk verifies full PersonaTree & DualMem persistence
-    const reopened = await CompanionStore.open(personaPath)
+    // Reopen from sqlite verifies full PersonaTree & DualMem persistence
+    const reopened = await CompanionStore.open(dbPath)
     const reopenedTrait = reopened.personaTree().roots.find(r => r.trait.id === trait.id)
     expect(reopenedTrait?.children[0]?.children[0]?.trait.evidenceMemoryIds).toEqual(['mem-ev-1', 'mem-ev-2'])
 
@@ -101,8 +104,8 @@ describe('DualMem subjective insight stream & PersonaTree 3-layer growth tree', 
   it('reconciles DualMem/PersonaTree on avenlo/memory-changed: demotes unpinned forgotten evidence and propagates needs_review upward on correction', async () => {
     const home = await makeTempDir('avenlo-dualmem-event-')
     vi.stubEnv('DSH_HOME', home)
-    const personaPath = join(home, 'avenlo', 'companion', 'persona.json')
-    const seedStore = await CompanionStore.open(personaPath)
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    const seedStore = await CompanionStore.open(dbPath)
     const parentTrait = await seedStore.addGrowth({
       text: '偏好夜间静音少打扰',
       source: 'test-session-2',
@@ -170,8 +173,8 @@ describe('DualMem subjective insight stream & PersonaTree 3-layer growth tree', 
     ctx.emit('avenlo/memory-changed', { kind: 'forget', affectedIds: ['mem-forget-me'] } as never)
     await new Promise(resolve => setTimeout(resolve, 120))
 
-    // Verify plugin persisted the demotion back to persona.json and hid it from visible snapshot!
-    const reloaded = await CompanionStore.open(personaPath)
+    // Verify plugin persisted the demotion back to sqlite and hid it from visible snapshot!
+    const reloaded = await CompanionStore.open(dbPath)
     expect(reloaded.persona().growth.find(g => g.id === childInsight.id)?.evidenceStatus).toBe('demoted')
     expect(reloaded.personaTree().demotedCount).toBe(1)
     expect(reloaded.snapshot().growth.some(g => g.id === childInsight.id)).toBe(false)
@@ -180,8 +183,8 @@ describe('DualMem subjective insight stream & PersonaTree 3-layer growth tree', 
 
   it('keeps default-weight needs_review nodes visible after correct/partial forget, serializes concurrent reconcile, skips no-op writes, and reserves drill-down slots', async () => {
     const dir = await makeTempDir('avenlo-personatree-regress-')
-    const personaPath = join(dir, 'persona.json')
-    const store = await CompanionStore.open(personaPath)
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const store = await CompanionStore.open(dbPath)
 
     // Default weight=1 unpinned item with 2 linked memories
     const partial = await store.addGrowth({
@@ -205,13 +208,17 @@ describe('DualMem subjective insight stream & PersonaTree 3-layer growth tree', 
     expect(store.persona().growth.find(g => g.id === partial.id)?.evidenceStatus).toBe('needs_review')
     expect(store.snapshot().growth.some(g => g.id === partial.id)).toBe(true)
 
-    // 3. Unrelated memory change performs ZERO disk writes to persona.json
-    const statBefore = await stat(personaPath)
+    // 3. Unrelated memory change performs ZERO SQLite writes to persona_base or persona_insights
+    const readMaxUpdated = () => store.coreDb().withRead((_db, prepare) => {
+      const kv = prepare("SELECT updated_at FROM companion_kv WHERE key = 'persona_base'").get() as { updated_at?: number } | undefined
+      const ins = prepare('SELECT MAX(updated_at) AS max_u FROM persona_insights').get() as { max_u?: number } | undefined
+      return `${kv?.updated_at ?? 0}:${ins?.max_u ?? 0}`
+    }, '')
+    const stampBefore = readMaxUpdated()
     await new Promise(resolve => setTimeout(resolve, 25))
     const noopOutcome = await store.reconcileMemoryChange({ kind: 'forget', affectedIds: ['mem-unrelated'] })
     expect(noopOutcome.changedIds).toHaveLength(0)
-    const statAfter = await stat(personaPath)
-    expect(statAfter.mtimeMs).toBe(statBefore.mtimeMs)
+    expect(readMaxUpdated()).toBe(stampBefore)
 
     // 4. Concurrent addGrowth + reconcileMemoryChange MUST serialize without dropping reconciliation
     const addPromise = store.addGrowth({

@@ -6,15 +6,16 @@
  * @module @deepseek-ai/dsh-avenlo-practice/matcher
  */
 
-import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, type BigIntStats, type Dirent } from 'node:fs'
 import { dirname, join, posix as posixPath, relative, resolve } from 'node:path'
 import {
+  canGlobListMatchInsideDir,
   compileGlob,
   findMatchingGlob,
   normalizeGlobList,
   normalizeGlobPattern,
 } from './glob-engine.ts'
-import { errnoCode, isPlainRecord, pickDefined, toPosixSlashes } from './shared.ts'
+import { errnoCode, HARD_SKIP_SCAN_DIRS, isErrno, isPlainRecord, lruSet, pickDefined, toPosixSlashes } from './shared.ts'
 import type { PracticeBoundaryState } from './types.ts'
 
 import {
@@ -473,8 +474,8 @@ function walkSegmentsFromState(
       rawLinkTarget = normalizeReadlinkTarget(readlinkSync(nextPath))
     } catch (error: unknown) {
       // Unreadable symlink target fails closed as a symlink resolution error.
-      void error
-      return loopResult()
+      if (errnoCode(error) !== undefined || error instanceof Error) return loopResult()
+      throw error
     }
 
     const nextVisited = new Set(visited)
@@ -1035,6 +1036,262 @@ function evaluatePathProtectionUncached(
     }
   }
   return { protected: false }
+}
+
+/** Matched protected core file discovered when a write targets a hardlink alias (`nlink > 1n`). */
+export interface ProtectedHardlinkAliasMatch {
+  /** Workspace-relative POSIX path of the protected file sharing the target inode. */
+  readonly protectedRelPath: string
+  /** Glob pattern protecting `protectedRelPath`. */
+  readonly matchedGlob: string
+}
+
+interface ProtectedInodeEntry {
+  readonly relPosix: string
+  readonly absPath: string
+  readonly matchedGlob: string
+}
+
+interface CachedProtectedInodeIndex {
+  readonly boundaryKey: string
+  readonly epoch: number
+  readonly builtAtMs: number
+  readonly inodeMap: Map<string, ProtectedInodeEntry>
+}
+
+const MAX_PROTECTED_INODE_CACHE_WORKSPACES = 32
+const MAX_PROTECTED_INODE_SCAN_FILES = 10_000
+let protectedInodeEpoch = 0
+const protectedInodeCache = new Map<string, CachedProtectedInodeIndex>()
+
+function formatBigIntInodeKey(st: BigIntStats): string {
+  return `${String(st.dev)}:${String(st.ino)}`
+}
+
+/**
+ * Invalidate lazily cached `protectedInodeSet` indices after boundary mutations or snapshot/restore passes.
+ * @param _workspaceRoot - Optional workspace root hint (clears all cached workspace indices across path aliases).
+ */
+export function invalidateProtectedInodeCache(_workspaceRoot?: string): void {
+  protectedInodeEpoch += 1
+  protectedInodeCache.clear()
+}
+
+function buildProtectedInodeMap(
+  canonicalRoot: string,
+  protectedGlobs: readonly string[],
+  allowGlobs: readonly string[],
+): Map<string, ProtectedInodeEntry> {
+  const inodeMap = new Map<string, ProtectedInodeEntry>()
+  let rootStat: BigIntStats
+  try {
+    rootStat = lstatSync(canonicalRoot, { bigint: true })
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-root', error)
+    return inodeMap
+  }
+  const queue: Array<{
+    readonly abs: string
+    readonly relPrefix: string
+    readonly ancestors: ReadonlySet<string>
+  }> = [{ abs: canonicalRoot, relPrefix: '', ancestors: new Set([formatBigIntInodeKey(rootStat)]) }]
+  const visitedSymlinkDirs = new Set<string>()
+  let scannedFiles = 0
+
+  return withPracticeFsProbeCache(() => {
+    for (let qIdx = 0; qIdx < queue.length; qIdx += 1) {
+      const current = queue[qIdx]
+      if (current === undefined) continue
+      let entries: Dirent[]
+      try {
+        entries = readdirSync(current.abs, { withFileTypes: true })
+      } catch (error: unknown) {
+        if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-readdir', error)
+        continue
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        if (HARD_SKIP_SCAN_DIRS.has(entry.name.toLowerCase())) continue
+        const fullPath = join(current.abs, entry.name)
+        const relPosix = current.relPrefix === '' ? entry.name : `${current.relPrefix}/${entry.name}`
+        let isSymlink = entry.isSymbolicLink()
+        let isDir = entry.isDirectory()
+        let isFile = entry.isFile()
+        let entryBigStat: BigIntStats | undefined
+        if (!isSymlink && !isDir && !isFile) {
+          try {
+            entryBigStat = lstatSync(fullPath, { bigint: true })
+          } catch (error: unknown) {
+            if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-lstat', error)
+            continue
+          }
+          isSymlink = entryBigStat.isSymbolicLink()
+          isDir = entryBigStat.isDirectory()
+          isFile = entryBigStat.isFile()
+        }
+        if (isSymlink) {
+          if (findMatchingGlob(relPosix, allowGlobs) !== undefined) continue
+          let realTarget: string
+          let targetStat: BigIntStats
+          try {
+            realTarget = canonicalRealpathSync(fullPath)
+            if (pathWithinRealRoot(canonicalRoot, realTarget) === undefined) continue
+            targetStat = lstatSync(realTarget, { bigint: true })
+          } catch (error: unknown) {
+            if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-symlink', error)
+            continue
+          }
+          if (targetStat.isDirectory()) {
+            if (!canGlobListMatchInsideDir(relPosix, protectedGlobs)) continue
+            const targetKey = formatBigIntInodeKey(targetStat)
+            if (current.ancestors.has(targetKey) || visitedSymlinkDirs.has(targetKey)) continue
+            visitedSymlinkDirs.add(targetKey)
+            const nextAncestors = new Set(current.ancestors)
+            nextAncestors.add(targetKey)
+            queue.push({ abs: realTarget, relPrefix: relPosix, ancestors: nextAncestors })
+          } else if (targetStat.isFile()) {
+            const matched = findMatchingGlob(relPosix, protectedGlobs)
+            if (matched === undefined && !/[*?]/u.test(relPosix)) continue
+            const verdict = evaluatePathProtectionUncached(relPosix, canonicalRoot, protectedGlobs, allowGlobs)
+            if (!verdict.protected) continue
+            const fileKey = formatBigIntInodeKey(targetStat)
+            if (!inodeMap.has(fileKey)) {
+              inodeMap.set(fileKey, {
+                relPosix,
+                absPath: realTarget,
+                matchedGlob: verdict.matchedGlob ?? matched ?? '<protected>',
+              })
+            }
+            scannedFiles += 1
+            if (scannedFiles >= MAX_PROTECTED_INODE_SCAN_FILES) return inodeMap
+          }
+          continue
+        }
+        if (isDir) {
+          if (!canGlobListMatchInsideDir(relPosix, protectedGlobs)) continue
+          let dirStat = entryBigStat
+          if (dirStat === undefined) {
+            try {
+              dirStat = lstatSync(fullPath, { bigint: true })
+            } catch (error: unknown) {
+              if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-dir', error)
+              continue
+            }
+          }
+          const dirKey = formatBigIntInodeKey(dirStat)
+          if (current.ancestors.has(dirKey)) continue
+          const nextAncestors = new Set(current.ancestors)
+          nextAncestors.add(dirKey)
+          queue.push({ abs: fullPath, relPrefix: relPosix, ancestors: nextAncestors })
+          continue
+        }
+        if (!isFile || findMatchingGlob(relPosix, allowGlobs) !== undefined) continue
+        const matched = findMatchingGlob(relPosix, protectedGlobs)
+        if (matched === undefined && !/[*?]/u.test(relPosix)) continue
+        const verdict = evaluatePathProtectionUncached(relPosix, canonicalRoot, protectedGlobs, allowGlobs)
+        if (!verdict.protected) continue
+        let fileStat = entryBigStat
+        if (fileStat === undefined) {
+          try {
+            fileStat = lstatSync(fullPath, { bigint: true })
+          } catch (error: unknown) {
+            if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-file', error)
+            continue
+          }
+        }
+        if (fileStat.isSymbolicLink() || !fileStat.isFile()) continue
+        const fileKey = formatBigIntInodeKey(fileStat)
+        if (!inodeMap.has(fileKey)) {
+          inodeMap.set(fileKey, {
+            relPosix,
+            absPath: fullPath,
+            matchedGlob: verdict.matchedGlob ?? matched ?? '<protected>',
+          })
+        }
+        scannedFiles += 1
+        if (scannedFiles >= MAX_PROTECTED_INODE_SCAN_FILES) return inodeMap
+      }
+    }
+    return inodeMap
+  })
+}
+
+function verifyLiveInodeMatch(entry: ProtectedInodeEntry, expected: BigIntStats): boolean {
+  try {
+    const st = lstatSync(entry.absPath, { bigint: true })
+    return !st.isSymbolicLink() && st.isFile() && st.dev === expected.dev && st.ino === expected.ino
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT') && !isErrno(error, 'ENOTDIR')) {
+      reportPracticeUnexpectedFallback('inode-verify-lstat', error)
+    }
+    return false
+  }
+}
+
+/**
+ * Check in O(1) whether an existing non-protected write target (`nlink > 1n`) is a hardlink alias
+ * sharing its 64-bit `(dev, ino)` with a protected file inside `workspaceRoot`.
+ * Normal files (`nlink === 1n` or non-existent) return immediately after one `lstatSync` with zero scan overhead.
+ * @param targetAbsPath - Containment-verified absolute target file path.
+ * @param workspaceRoot - Workspace root of the owning root Session.
+ * @param protectedGlobs - Active protected glob patterns.
+ * @param allowGlobs - Active allowed glob patterns.
+ * @returns Matched protected file path and glob when `targetAbsPath` aliases a protected inode, else `undefined`.
+ */
+export function findProtectedHardlinkAlias(
+  targetAbsPath: string,
+  workspaceRoot: string,
+  protectedGlobs: readonly string[],
+  allowGlobs: readonly string[],
+): ProtectedHardlinkAliasMatch | undefined {
+  if (protectedGlobs.length === 0) return undefined
+  let targetStat: BigIntStats
+  try {
+    targetStat = lstatSync(targetAbsPath, { bigint: true })
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT') && !isErrno(error, 'ENOTDIR')) {
+      reportPracticeUnexpectedFallback('hardlink-target-lstat', error)
+    }
+    return undefined
+  }
+  if (targetStat.isSymbolicLink() || !targetStat.isFile() || targetStat.nlink <= 1n) {
+    return undefined
+  }
+  let canonicalRoot: string
+  try {
+    canonicalRoot = canonicalRealpathSync(resolve(workspaceRoot))
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('hardlink-root-realpath', error)
+    return undefined
+  }
+  const cacheKey = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot
+  const boundaryKey = `${protectedGlobs.join('\0')}\x01${allowGlobs.join('\0')}`
+  const inodeKey = formatBigIntInodeKey(targetStat)
+
+  const existing = protectedInodeCache.get(cacheKey)
+  if (existing !== undefined && existing.boundaryKey === boundaryKey && existing.epoch === protectedInodeEpoch) {
+    const cachedHit = existing.inodeMap.get(inodeKey)
+    if (cachedHit !== undefined && verifyLiveInodeMatch(cachedHit, targetStat)) {
+      return { protectedRelPath: cachedHit.relPosix, matchedGlob: cachedHit.matchedGlob }
+    }
+    if (cachedHit === undefined && Number(targetStat.ctimeMs) < existing.builtAtMs - 1000) {
+      return undefined
+    }
+  }
+
+  const builtAtMs = Date.now()
+  const freshMap = buildProtectedInodeMap(canonicalRoot, protectedGlobs, allowGlobs)
+  lruSet(protectedInodeCache, MAX_PROTECTED_INODE_CACHE_WORKSPACES, cacheKey, {
+    boundaryKey,
+    epoch: protectedInodeEpoch,
+    builtAtMs,
+    inodeMap: freshMap,
+  })
+  const freshHit = freshMap.get(inodeKey)
+  if (freshHit !== undefined && verifyLiveInodeMatch(freshHit, targetStat)) {
+    return { protectedRelPath: freshHit.relPosix, matchedGlob: freshHit.matchedGlob }
+  }
+  return undefined
 }
 
 /**

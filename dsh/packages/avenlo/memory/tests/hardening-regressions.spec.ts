@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -8,11 +8,11 @@ import { isRelatedReplacementTarget, matchesReplacement } from '../src/authority
 import { analyzeCausalBeliefRipple } from '../src/causal-belief-ripple.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
 import { embedTextDetailed, embedTextsDetailed } from '../src/embedding.ts'
+import { closeAllCoreDbs, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
 import {
   closeAllEpisodicTimelineDbs,
   getEpisodicDbPoolStats,
-  withEpisodicDb,
-} from '../src/episodic-db.ts'
+} from '../src/episodic-timeline.ts'
 import { sanitizePathSegment } from '../src/memory-cards.ts'
 import { consolidateCues } from '../src/remote.ts'
 import { applyEvolution, validateReferences } from '../src/store-evolution.ts'
@@ -122,33 +122,30 @@ describe('memory backend hardening regressions', () => {
     await ctx.fiber.dispose()
   })
 
-  it('disposes corrupt handles in readonly mode and quarantines + rebuilds once in write-create mode', async () => {
+  it('disposes corrupt handles in readonly mode and fails closed without overwriting corrupt avenlo-core.sqlite bytes', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-mem-episodic-corrupt-'))
     cleanupDirs.push(dir)
     closeAllEpisodicTimelineDbs()
-    const corruptDbPath = join(dir, 'episodic.sqlite')
+    const corruptDbPath = resolveCoreDbPath(dir)
     await writeFile(corruptDbPath, 'not-a-valid-sqlite-header-payload-bytes', 'utf8')
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const coreDb = openCoreDb(corruptDbPath)
 
-    const roOutcome = withEpisodicDb(corruptDbPath, 'readonly', 'fallback-value', (_h, prepare) => {
+    const roOutcome = coreDb.withRead((_db, prepare) => {
       prepare('SELECT COUNT(*) AS cnt FROM episodic_events').get()
       return 'unexpected-ok'
-    })
+    }, 'fallback-value')
     expect(roOutcome).toBe('fallback-value')
     expect(getEpisodicDbPoolStats().openHandles).toBe(0)
 
-    const rwOutcome = withEpisodicDb(corruptDbPath, 'write-create', 'fallback-value', (_h, prepare) => {
-      const row = prepare('SELECT COUNT(*) AS cnt FROM episodic_events').get() as { cnt?: number } | undefined
-      return row?.cnt === 0 ? 'healed-empty-db' : 'unexpected-count'
-    })
-    expect(rwOutcome).toBe('healed-empty-db')
-    const files = await readdir(dir)
-    const quarantine = files.find(name => name.startsWith('episodic.sqlite.corrupt-'))
-    expect(quarantine).toBeDefined()
-    expect(await readFile(join(dir, quarantine!), 'utf8')).toBe('not-a-valid-sqlite-header-payload-bytes')
-    expect(warnSpy).toHaveBeenCalled()
-    warnSpy.mockRestore()
-    closeAllEpisodicTimelineDbs()
+    expect(() => {
+      coreDb.withImmediateTx((_db, prepare) => {
+        prepare('SELECT COUNT(*) AS cnt FROM episodic_events').get()
+      })
+    }).toThrow()
+    expect(getEpisodicDbPoolStats().openHandles).toBe(0)
+    expect(await readFile(corruptDbPath, 'utf8')).toBe('not-a-valid-sqlite-header-payload-bytes')
+    coreDb.close()
+    closeAllCoreDbs()
   })
 
   it('rejects cross-category replaces and merge targets across validateReferences, applyEvolution, and applyRememberInDocument', () => {

@@ -2,22 +2,27 @@
  * Opt-in top-level desktop directory watcher and readonly Windows desktop icon
  * coordinate resolver (`IShellWindows` -> `IFolderView::GetItemPosition`).
  */
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { watch, type FSWatcher } from 'node:fs'
 import { lstat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join, normalize } from 'node:path'
+import { basename, join } from 'node:path'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
-import { promisify } from 'node:util'
-import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
-import { classifySniffedFile, isRestrictedOrganizerPath, sniffLocalFile } from './file-organizer.ts'
+import { isAbortFailure, reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import { classifySniffedFile, isRestrictedOrganizerPath, sniffFilenameOnly, sniffLocalFile } from './file-organizer.ts'
 import { addBoundedSet, pickDefined } from './shared.ts'
 import type { PetFileSniffResult } from './types.ts'
+import {
+  WindowsDesktopEnvironment,
+  parseWindowsUserShellDesktopOutput,
+  resolveDefaultDesktopDir,
+  type CloudPlaceholderDetector,
+} from './windows-known-folders.ts'
+
+export { parseWindowsUserShellDesktopOutput }
 
 const PROCESS_TEARDOWN_CODES = new Set(['ESRCH', 'EPERM', 'EPIPE', 'ERR_STREAM_DESTROYED'])
 const WATCH_DIR_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'])
-
-const execFileAsync = promisify(execFile)
 
 const DESKTOP_WATCH_SETTLE_MS = 450
 const DESKTOP_RECONCILE_MS = 5_000
@@ -25,53 +30,8 @@ const ICON_LOCATE_TIMEOUT_MS = 4_000
 const ICON_WORKER_STARTUP_TIMEOUT_MS = 8_000
 const ICON_WORKER_IDLE_MS = 15_000
 const ICON_SNAPSHOT_TTL_MS = 350
-const DESKTOP_DIR_QUERY_TIMEOUT_MS = 1_500
 const MAX_DISCOVERY_CACHE = 256
 const MAX_WRITE_SETTLE_RETRIES = 5
-
-/**
- * Parse `reg.exe query` output for Windows `User Shell Folders\Desktop` and expand `%ENV%` placeholders.
- * @param stdout - Raw stdout captured from `reg.exe query`.
- * @param env - Optional environment map used to expand `%VAR%` tokens.
- * @returns Normalized absolute Desktop directory path, or `undefined` when unparseable.
- */
-export function parseWindowsUserShellDesktopOutput(
-  stdout: string,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): string | undefined {
-  const match = /^\s*Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/imu.exec(stdout)
-  const raw = match?.[1]?.trim()
-  if (!raw) return undefined
-  const envLookup = new Map<string, string>()
-  for (const [key, val] of Object.entries(env)) {
-    if (typeof val === 'string' && val.length > 0) envLookup.set(key.toLowerCase(), val)
-  }
-  const expanded = raw.replaceAll(/%([^%]+)%/gu, (token, name: string) => envLookup.get(name.toLowerCase()) ?? token).trim()
-  if (!expanded || expanded.includes('%')) return undefined
-  if (!/^[a-zA-Z]:[\\/]/u.test(expanded) && !expanded.startsWith('\\\\') && !isAbsolute(expanded)) return undefined
-  return normalize(expanded)
-}
-
-/**
- * Resolve the user's real Desktop directory, honoring Windows OneDrive / KnownFolder redirection
- * via `User Shell Folders\Desktop` before falling back to `join(homedir(), 'Desktop')`.
- * @param signal - Optional cancellation signal for the registry lookup subprocess.
- * @returns Resolved absolute Desktop directory path.
- */
-async function resolveDefaultDesktopDir(signal?: AbortSignal): Promise<string> {
-  const fallback = join(homedir(), 'Desktop')
-  if (process.platform !== 'win32') return fallback
-  try {
-    const { stdout } = await execFileAsync(
-      'reg.exe',
-      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', '/v', 'Desktop'],
-      { timeout: DESKTOP_DIR_QUERY_TIMEOUT_MS, signal, windowsHide: true },
-    )
-    return parseWindowsUserShellDesktopOutput(stdout) ?? fallback
-  } catch {
-    return fallback
-  }
-}
 
 /** Discovery notification payload emitted when a newly settled regular desktop file is detected. */
 export interface DesktopDiscoveryPayload {
@@ -634,6 +594,8 @@ export interface DesktopFileWatcherOptions {
   readonly settleMs?: number
   readonly reconcileMs?: number
   readonly locateIconDip?: (fileName: string, signal: AbortSignal) => Promise<{ readonly x: number; readonly y: number } | undefined>
+  readonly isCloudPlaceholder?: CloudPlaceholderDetector
+  readonly env?: WindowsDesktopEnvironment
   readonly onFileDiscovered: (payload: DesktopDiscoveryPayload) => void | Promise<void>
 }
 
@@ -647,6 +609,8 @@ export class DesktopFileWatcher {
   private readonly settleMs: number
   private readonly reconcileMs: number
   private readonly locateIcon: NonNullable<DesktopFileWatcherOptions['locateIconDip']>
+  private readonly desktopEnv: WindowsDesktopEnvironment
+  private readonly checkCloudPlaceholder: CloudPlaceholderDetector
   private enabled = false
   private disposed = false
   private watchEpoch = 0
@@ -666,6 +630,9 @@ export class DesktopFileWatcher {
     this.settleMs = options.settleMs ?? DESKTOP_WATCH_SETTLE_MS
     this.reconcileMs = options.reconcileMs ?? DESKTOP_RECONCILE_MS
     this.locateIcon = options.locateIconDip ?? locateDesktopIconDip
+    this.desktopEnv = options.env ?? new WindowsDesktopEnvironment()
+    this.checkCloudPlaceholder = options.isCloudPlaceholder
+      ?? ((fp, hint, sig) => this.desktopEnv.isCloudPlaceholder(fp, hint, sig))
     activeWatcherCount += 1
   }
 
@@ -703,7 +670,7 @@ export class DesktopFileWatcher {
     const controller = new AbortController()
     this.abortController = controller
     if (!this.watchDirResolved) {
-      const resolvedDir = await resolveDefaultDesktopDir(controller.signal)
+      const resolvedDir = await resolveDefaultDesktopDir(controller.signal, this.desktopEnv)
       if (!this.isActive(epoch) || controller.signal.aborted) return
       this.watchDir = resolvedDir
       this.watchDirResolved = true
@@ -812,12 +779,30 @@ export class DesktopFileWatcher {
         return
       }
 
-      let sniff: PetFileSniffResult
+      let cloudPlaceholder = false
       try {
-        sniff = await sniffLocalFile(fullPath, info.size)
-      } catch {
-        this.ignoreCandidate(name)
-        return
+        cloudPlaceholder = await this.checkCloudPlaceholder(
+          fullPath,
+          { size: info.size, mtimeMs: info.mtimeMs },
+          this.abortController.signal,
+        )
+      } catch (detectorErr: unknown) {
+        if (!this.isActive(epoch) || isAbortFailure(detectorErr, this.abortController.signal)) return
+        reportPetUnexpectedFallback('desktop-watcher-cloud-placeholder', detectorErr)
+        if (this.desktopEnv.platform === 'win32') cloudPlaceholder = true
+      }
+      if (!this.isActive(epoch) || this.abortController.signal.aborted) return
+
+      let sniff: PetFileSniffResult
+      if (cloudPlaceholder) {
+        sniff = sniffFilenameOnly(fullPath, info.size)
+      } else {
+        try {
+          sniff = await sniffLocalFile(fullPath, info.size)
+        } catch {
+          this.ignoreCandidate(name)
+          return
+        }
       }
       if (!this.isActive(epoch)) return
       const settledStat = await lstat(fullPath).catch(() => undefined)
@@ -839,6 +824,10 @@ export class DesktopFileWatcher {
       addBoundedSet(this.seenSignatures, signature, MAX_DISCOVERY_CACHE)
 
       const classified = classifySniffedFile(sniff)
+      const reason = cloudPlaceholder
+        ? `${classified.reason}（云端仅在线占位文件，仅按文件名识别，未触发下载）`
+        : classified.reason
+      const quip = cloudPlaceholder && info.size > 0 ? undefined : classified.quip
       const iconDip = await this.enqueueLocateIcon(name, epoch, this.abortController.signal)
       if (!this.isActive(epoch)) return
 
@@ -847,8 +836,8 @@ export class DesktopFileWatcher {
         name,
         sniff,
         category: classified.category,
-        reason: classified.reason,
-        ...pickDefined({ quip: classified.quip, iconDip }),
+        reason,
+        ...pickDefined({ quip, iconDip }),
       }))
     } finally {
       this.inFlightCandidates.delete(name)

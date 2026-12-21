@@ -191,7 +191,7 @@ it('injects <recalled_memory> from recent user message during a live AgentLoop t
   vi.stubEnv('DSH_HOME', root)
 
   // Seed 6 memories so the allergy fact is strictly outside top-5 <core_memory>.
-  const seed = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+  const seed = await MemoryStore.open(join(root, 'avenlo'))
   const seedSession = SessionId('seed-turn')
   for (let i = 1; i <= 5; i += 1) {
     const res = await seed.remember({
@@ -258,7 +258,7 @@ it('keeps runtime-context prefix stable across multi-turn topic shifts without p
   vi.stubEnv('DSH_HOME', root)
 
   // Seed 5 core facts + 2 distinct long-tail facts strictly outside Top-5 <core_memory>.
-  const seed = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+  const seed = await MemoryStore.open(join(root, 'avenlo'))
   const seedSession = SessionId('seed-kv')
   for (let i = 1; i <= 5; i += 1) {
     const res = await seed.remember({
@@ -367,7 +367,7 @@ it('keeps runtime-context prefix stable across multi-turn topic shifts without p
   expect(recallEventSeqs.size).toBe(2)
 
   await ctx.fiber.dispose()
-  const inspectStore = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+  const inspectStore = await MemoryStore.open(join(root, 'avenlo'))
   try {
     const cues = inspectStore.listUnconsolidatedCues(sessionId)
     expect(cues.some(cue => recallEventSeqs.has(cue.seq))).toBe(false)
@@ -392,7 +392,7 @@ it('pre-recalls verified avenlo-voice ASR queries via append-only recall without
   vi.stubEnv('DSH_HOME', root)
 
   // Seed 5 core facts + 1 long-tail fact strictly outside Top-5 <core_memory>.
-  const seed = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+  const seed = await MemoryStore.open(join(root, 'avenlo'))
   const seedSession = SessionId('seed-voice-recall')
   for (let i = 1; i <= 5; i += 1) {
     const res = await seed.remember({
@@ -477,10 +477,10 @@ it('pre-recalls verified avenlo-voice ASR queries via append-only recall without
 
 it('triggers pre-step <recalled_memory> for unified avenlo-pet messages and keeps stable cache identical across new surface seqs', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'avenlo-memory-pet-recall-'))
-  cleanups.push(async () => rm(dir, { recursive: true, force: true }))
+  cleanups.push(async () => { closeRuntimeDb(join(dir, 'avenlo')); await rm(dir, { recursive: true, force: true }) })
   vi.stubEnv('DSH_HOME', dir)
 
-  const seedStore = await MemoryStore.open(join(dir, 'avenlo', 'memory'), { maxRecentBytes: 4096, maxRecentItems: 8 })
+  const seedStore = await MemoryStore.open(join(dir, 'avenlo'), { maxRecentBytes: 4096, maxRecentItems: 8 })
   const seedSession = SessionId('pet-seed-s')
   for (let i = 1; i <= 5; i += 1) {
     const res = await seedStore.remember({
@@ -547,7 +547,7 @@ it('deduplicates <recalled_memory> across consecutive turns via session.surface.
   cleanups.push(async () => rm(dir, { recursive: true, force: true }))
   vi.stubEnv('DSH_HOME', dir)
 
-  const seedStore = await MemoryStore.open(join(dir, 'avenlo', 'memory'), { maxRecentBytes: 4096, maxRecentItems: 8 })
+  const seedStore = await MemoryStore.open(join(dir, 'avenlo'), { maxRecentBytes: 4096, maxRecentItems: 8 })
   const seedSession = SessionId('dedup-seed-s')
   for (let i = 1; i <= 5; i += 1) {
     const res = await seedStore.remember({

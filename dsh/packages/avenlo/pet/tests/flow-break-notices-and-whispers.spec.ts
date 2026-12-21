@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +13,7 @@ import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import * as companion from '../../companion/src/index.ts'
 import * as pet from '../src/index.ts'
+import { closeAllPetCoreDbs } from '../src/core-db-client.ts'
 import { FlowBreakTracker } from '../src/flow-break.ts'
 import { PetUiRemote } from '../src/remote.ts'
 import { buildStartupGreeting } from '../src/state.ts'
@@ -61,6 +63,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllPetCoreDbs()
 })
 
 async function createTempDir(): Promise<string> {
@@ -76,7 +79,8 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
   it('notifies TodoStore subscribers only when persisted state commits', async () => {
     const dir = await createTempDir()
     let clock = 1_000
-    const store = new TodoStore(join(dir, 'todos.json'), () => ++clock)
+    const store = new TodoStore(join(dir, 'avenlo-core.sqlite'), () => ++clock)
+    cleanup.push(async () => { store.dispose() })
     const calls = vi.fn()
     const off = store.subscribe(calls)
     const created = await store.create({ text: '整理错题本', dueAt: 50_000 })
@@ -99,7 +103,7 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     const sessionId = SessionId('wave1a-dedup-root')
     const agent = await loop.create(sessionId, { provider: 'mock', model: 'mock' })
 
-    const store = await PetStore.open(join(dir, 'pet.json'))
+    const store = await PetStore.open(join(dir, 'avenlo-core.sqlite'))
     cleanup.push(() => store.close())
     const signal = new AbortController().signal
     const manifest = JSON.stringify({ id: 'fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })
@@ -146,7 +150,7 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     const loop = await mountAgentLoopTestHarness(ctx)
     const sessionId = SessionId('wave1a-notice-root')
     const agent = await loop.create(sessionId, { provider: 'mock', model: 'mock' })
-    const store = await PetStore.open(join(dir, 'pet.json'))
+    const store = await PetStore.open(join(dir, 'avenlo-core.sqlite'))
     cleanup.push(() => store.close())
     const signal = new AbortController().signal
     const manifest = JSON.stringify({ id: 'fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })
@@ -197,9 +201,11 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     const sid = SessionId('wave1a-remote-fallback')
     const agent = await loop.create(sid, { provider: 'fallback-only', model: 'fallback-model' })
 
-    const todos = new TodoStore(join(dir, 'todos.json'))
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const todos = new TodoStore(dbPath)
+    cleanup.push(async () => { todos.dispose() })
     await todos.create({ text: '提交周报', dueAt: Date.now() + 3_600_000 })
-    const store = await PetStore.open(join(dir, 'pet.json'))
+    const store = await PetStore.open(join(dir, 'avenlo-core.sqlite'))
     cleanup.push(() => store.close())
     const signal = new AbortController().signal
     const manifest = JSON.stringify({ id: 'fish', version: '1', actions: [{ name: 'idle', file: 'idle.webm', role: 'idle' }] })
@@ -239,7 +245,7 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     const loop2 = await mountAgentLoopTestHarness(ctx2)
     const agent2b = await loop2.create(sid2, { provider: 'ephemeral-supported', model: 'eph-model' })
     vi.spyOn(agent2b, 'tryGenerateEphemeral').mockResolvedValue({ kind: 'unavailable' })
-    const store2 = await PetStore.open(join(dir2, 'pet.json'))
+    const store2 = await PetStore.open(join(dir2, 'avenlo-core.sqlite'))
     cleanup.push(() => store2.close())
     const p2 = await store2.importAppearance(manifest, [{ path: 'idle.webm', dataBase64: 'YQ==' }], 0, signal)
     await store2.confirmAppearance(p2.pendingAppearance!.requestId, true, '', signal)
@@ -352,7 +358,7 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
     tracker.dispose()
   })
 
-  it('preserves persisted silent: true in persona.json across pet startup vibePreset sync', async () => {
+  it('preserves persisted silent: true in avenlo-core.sqlite across pet startup vibePreset sync', async () => {
     const dir = await createTempDir()
     vi.stubEnv('DSH_HOME', dir)
     const sig = new AbortController().signal
@@ -410,10 +416,8 @@ describe('avenlo-pet todo notifications, whisper dedup, flow-break notices, and 
       expect(hero.vibePreset).toBe('normal-buddy')
     })
     expect(ctx2.avenloCompanion.silent()).toBe(true)
-    const persisted = JSON.parse(await readFile(join(dir, 'avenlo', 'companion', 'persona.json'), 'utf8')) as {
-      persona?: { silent?: boolean }
-    }
-    expect(persisted.persona?.silent).toBe(true)
+    expect(existsSync(join(dir, 'avenlo', 'avenlo-core.sqlite'))).toBe(true)
+    expect(existsSync(join(dir, 'avenlo', 'companion', 'persona.json'))).toBe(false)
   })
 
   it('publishes Tier B silent notice with actionHint without preempting via conflicting Host playFor commands', async () => {
