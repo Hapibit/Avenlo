@@ -67,8 +67,113 @@ export function isSkydiveTurnActiveOnContext(ctx: { get(name: string): unknown }
 }
 
 interface PlainLanguagePrewarmRule {
-  readonly pattern: RegExp
+  readonly pattern?: RegExp
+  readonly match?: (userText: string) => boolean
   readonly tools: readonly string[]
+}
+
+const NON_PUBLIC_PREWARM_HOSTS: ReadonlySet<string> = new Set([
+  'localhost',
+  '0.0.0.0',
+  '[::1]',
+  '::1',
+  'www.w3.org',
+  'w3.org',
+  'schemas.xmlsoap.org',
+  'schemas.openxmlformats.org',
+  'schemas.microsoft.com',
+  'example.com',
+  'www.example.com',
+  'example.org',
+  'www.example.org',
+  'example.net',
+  'www.example.net',
+])
+
+function isPrivateOrLoopbackIpv4(hostname: string): boolean {
+  const parts = hostname.split('.')
+  if (parts.length !== 4) return false
+  const octets = parts.map(part => (/^\d{1,3}$/u.test(part) ? Number(part) : -1))
+  if (octets.some(n => n < 0 || n > 255)) return false
+  const [a, b] = octets as [number, number, number, number]
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
+}
+
+function stripTrailingSentencePunctuation(rawUrl: string): string {
+  let end = rawUrl.length
+  while (end > 0) {
+    const ch = rawUrl[end - 1]
+    if (ch === undefined) break
+    if (ch === ']') {
+      const openBrackets = (rawUrl.slice(0, end).match(/\[/gu) ?? []).length
+      const closeBrackets = (rawUrl.slice(0, end).match(/\]/gu) ?? []).length
+      if (closeBrackets <= openBrackets) break
+    }
+    if (!/[.,;!?。，；！？）》)\]]/u.test(ch)) break
+    end -= 1
+  }
+  return rawUrl.slice(0, end)
+}
+
+const EXPLICIT_WEB_INTENT_RE = new RegExp([
+  '联网|上网查|搜一下最新|查一下最新|查最新|网页内容',
+  'search\\s+the\\s+web|latest\\s+(?:news|release|version|docs)|fetch\\s+(?:this\\s+)?url',
+].join('|'), 'iu')
+
+const CODING_UI_CONTEXT_RE = new RegExp([
+  '\\b(?:react|vue|svelte|angular|css|dom|html|markdown|tsx|jsx|component|modal|dropdown|handler|hook|props|state|bug|fix|render|tests?|spec)\\b',
+  '\\.[jt]sx?\\b|\\.vue\\b|\\.css\\b|\\.md\\b',
+  '组件|前端|渲染|堆栈|代码|样式|回调|事件冒泡',
+].join('|'), 'iu')
+
+const EXPLICIT_DESKTOP_GUI_RE = new RegExp([
+  '看下?屏幕|看屏|截屏|截图|录屏',
+  '屏幕(?:上|里|现在|显示|内容|有什么|画面)',
+  '(?:查看|看看|列出|当前).{0,12}桌面',
+  '桌面.{0,16}(?:有哪些|有什么|列表|窗口|弹窗|打开|关闭|切换|最大化|最小化|截图|截屏)',
+  '帮我(?:点一下|点击|操作)',
+  '\\bscreenshot\\b',
+  '(?:check|see|read|capture|look\\s+at)\\s+(?:the\\s+|my\\s+)?screen\\b',
+  '\\bwindows?\\s+on\\s+(?:the\\s+)?desktop\\b',
+].join('|'), 'iu')
+
+const AMBIGUOUS_GUI_VERB_RE = new RegExp([
+  '(?:查看|看看|列出|当前).{0,8}窗口',
+  '窗口.{0,8}(?:有哪些|有什么|列表|打开|关闭|切换|最大化|最小化|截图|截屏)',
+  '点一下.{0,12}(?:按钮|确定|确认|保存|关闭|取消|打开|链接|菜单|坐标|图标|窗口|右上角|左下角)',
+  '(?:帮我|请)?点击.{0,16}(?:一下|按钮|关闭|确定|确认|保存|取消|图标|链接|菜单|窗口|右上角|左下角)',
+  '帮我(?:操作|打开)|打开.{0,16}(?:软件|应用)',
+  '\\bclick\\s+(?:the\\s+|on\\s+)?[a-z0-9_-]+',
+  '\\b(?:list|show|find|focus|activate|close)\\s+(?:the\\s+|all\\s+)?(?:open\\s+)?windows?\\b',
+].join('|'), 'iu')
+
+const EXPLICIT_OFFICE_SUITE_RE = new RegExp([
+  '\\bExcel\\b', '\\bWPS\\b', 'Microsoft\\s+Word',
+  'Word\\s*(?:文档|文件|排版|导出|打开|编辑|document|doc)',
+  '(?:在|用|打开|编辑|修改).{0,6}Word\\b',
+  '工作簿', '\\bworkbook\\b',
+].join('|'), 'iu')
+
+const AMBIGUOUS_TABLE_PDF_RE = /表格|单元格|导出\s*PDF|\bspreadsheet\b/iu
+
+function hasPublicHttpUrl(userText: string): boolean {
+  const candidates = userText.match(/https?:\/\/[^\s"'<>]+/giu)
+  if (candidates === null) return false
+  for (const raw of candidates) {
+    const cleaned = stripTrailingSentencePunctuation(raw)
+    try {
+      const parsed = new URL(cleaned)
+      const host = parsed.hostname.toLowerCase()
+      if (host.length === 0 || NON_PUBLIC_PREWARM_HOSTS.has(host) || isPrivateOrLoopbackIpv4(host)) {
+        continue
+      }
+      return true
+    } catch (urlErr: unknown) {
+      if (!(urlErr instanceof TypeError)) throw urlErr
+      continue
+    }
+  }
+  return false
 }
 
 const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
@@ -89,10 +194,7 @@ const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
     tools: ['avenlo_kb_outline', 'avenlo_kb_search', 'avenlo_kb_read'],
   },
   {
-    pattern: new RegExp([
-      '联网|上网查|搜一下最新|查一下最新|查最新|网页内容|https?://',
-      'search\\s+the\\s+web|latest\\s+(?:news|release|version|docs)|fetch\\s+(?:this\\s+)?url',
-    ].join('|'), 'iu'),
+    match: text => EXPLICIT_WEB_INTENT_RE.test(text) || hasPublicHttpUrl(text),
     tools: ['web_search', 'web_fetch'],
   },
   {
@@ -117,32 +219,16 @@ const PLAIN_LANGUAGE_PREWARM_RULES: readonly PlainLanguagePrewarmRule[] = [
     tools: ['schedule_create', 'schedule_list'],
   },
   {
-    pattern: new RegExp([
-      '看下?屏幕|看屏|截屏|截图|录屏',
-      '屏幕(?:上|里|现在|显示|内容|有什么|画面)',
-      '(?:查看|看看|列出|当前).{0,8}(?:桌面|窗口)',
-      '(?:桌面|窗口).{0,8}(?:有哪些|有什么|列表|打开|关闭|切换|最大化|最小化|截图|截屏)',
-      '点一下.{0,12}(?:按钮|确定|确认|保存|关闭|取消|打开|链接|菜单|坐标|图标)?',
-      '(?:帮我|请)?点击.{0,16}(?:一下|按钮|关闭|确定|确认|保存|取消|图标|链接|菜单|窗口|右上角|左下角)',
-      '帮我(?:操作|打开)|打开.{0,16}(?:软件|应用)',
-      '\\bscreenshot\\b',
-      '(?:check|see|read|capture|look\\s+at)\\s+(?:the\\s+|my\\s+)?screen\\b',
-      '\\bclick\\s+(?:the\\s+|on\\s+)?[a-z0-9_-]+',
-      '\\b(?:list|show|find|focus|activate|close)\\s+(?:the\\s+|all\\s+)?(?:open\\s+)?windows?\\b',
-      '\\bwindows?\\s+on\\s+(?:the\\s+)?desktop\\b',
-    ].join('|'), 'iu'),
+    match: text => EXPLICIT_DESKTOP_GUI_RE.test(text)
+      || (!CODING_UI_CONTEXT_RE.test(text) && AMBIGUOUS_GUI_VERB_RE.test(text)),
     tools: [
       'avenlo_observe_windows', 'avenlo_observe_screen', 'avenlo_observe_act',
       'avenlo_observe_replay_skill', 'avenlo_observe_ptc', 'avenlo_observe_list_skills',
     ],
   },
   {
-    pattern: new RegExp([
-      '\\bExcel\\b', '\\bWPS\\b', 'Microsoft\\s+Word',
-      'Word\\s*(?:文档|文件|排版|导出|打开|编辑|document|doc)',
-      '\\b(?:在|用|打开|编辑|修改).{0,6}Word\\b',
-      '表格|单元格|工作簿|导出\\s*PDF', '\\b(?:spreadsheet|workbook)\\b',
-    ].join('|'), 'iu'),
+    match: text => EXPLICIT_OFFICE_SUITE_RE.test(text)
+      || (!CODING_UI_CONTEXT_RE.test(text) && AMBIGUOUS_TABLE_PDF_RE.test(text)),
     tools: ['avenlo_observe_l1', 'avenlo_observe_windows'],
   },
   {
@@ -179,7 +265,8 @@ export function detectPlainLanguageToolPrewarm(userText: string): readonly strin
   if (trimmed.length === 0) return []
   const matched = new Set<string>()
   for (const rule of PLAIN_LANGUAGE_PREWARM_RULES) {
-    if (rule.pattern.test(trimmed)) {
+    const hit = rule.match !== undefined ? rule.match(trimmed) : (rule.pattern?.test(trimmed) ?? false)
+    if (hit) {
       for (const tool of rule.tools) matched.add(tool)
     }
   }

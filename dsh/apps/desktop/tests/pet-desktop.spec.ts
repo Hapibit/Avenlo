@@ -2314,3 +2314,32 @@ it('pushes full layout sync on cross-monitor transient rendererMove when sizePer
     matchSpy.mockRestore()
   }
 })
+
+it('suppresses PET_IPC.focusMainWindow and locks live pet windows passive while setSkydivePassive(true) is active', async () => {
+  const broker = install()
+  const show = vi.fn()
+  const focus = vi.fn()
+  primary.show = show
+  primary.focus = focus
+  try {
+    await invoke(PET_IPC.open, primary, { generation: 1, bounds: { x: 100, y: 100, width: 320, height: 320 } })
+    const win = windows[0]!
+    win.resolveLoad()
+    await flush()
+
+    broker.setSkydivePassive(true)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+    await invoke(PET_IPC.focusMainWindow, primary)
+    expect(show).not.toHaveBeenCalled()
+    expect(focus).not.toHaveBeenCalled()
+
+    broker.setSkydivePassive(false)
+    await invoke(PET_IPC.focusMainWindow, primary)
+    expect(show).toHaveBeenCalledTimes(1)
+    expect(focus).toHaveBeenCalledTimes(1)
+  } finally {
+    delete primary.show
+    delete primary.focus
+  }
+})

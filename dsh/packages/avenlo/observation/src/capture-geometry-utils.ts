@@ -220,8 +220,8 @@ export function sameCaptureGeometry(
 
 /**
  * Rescale OCR bounding boxes produced on `baseGeometry` (raw captured PNG pixel space)
- * into `displayedGeometry` (downscaled JPEG/attachment pixel space) so security guards,
- * Skydive anchors, and direct-reflex coordinate mappers share one canonical coordinate space.
+ * into `displayedGeometry` (downscaled JPEG/attachment pixel space) so security guards and coordinate mappers
+ * share one canonical coordinate space.
  */
 export function rescaleOcrLinesToGeometry(
   lines: readonly OcrTextLine[] | undefined,

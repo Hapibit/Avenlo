@@ -4,8 +4,6 @@ const ALIYUN_REALTIME_PATH = '/api-ws/v1/realtime'
 const ALIYUN_WEBRTC_REALTIME_PATH = '/api/v1/webrtc/realtime'
 export const ALIYUN_DEFAULT_MODEL = 'qwen3.8-omni-flash-realtime'
 export const ALIYUN_TOOL_NAME = 'voice_delegate_task'
-/** Realtime WebRTC Skydive tool allowing the live H.264 video+audio model to emit direct single-step actions. */
-export const ALIYUN_SKYDIVE_FAST_ACTION_TOOL = 'skydive_fast_action'
 /** Realtime voice tool allowing the live model to end the active voice call when requested by the user. */
 export const ALIYUN_VOICE_END_CALL_TOOL = 'voice_end_call'
 
@@ -42,8 +40,6 @@ export interface AliyunSessionUpdateOptions {
   webrtc?: boolean
   /** True when a continuous H.264 desktop video track is attached to the WebRTC session. */
   webrtcVideo?: boolean
-  /** Keep `skydive_fast_action` registered across mid-call `session.update` refreshes when video is active. */
-  enableFastActions?: boolean
 }
 
 const ALIYUN_SHARED_HOST_RE = /^dashscope(?:-intl)?\.aliyuncs\.com$/iu
@@ -215,44 +211,6 @@ function aliyunToolDefinition(skydive = false): Record<string, unknown> {
   }
 }
 
-/** Direct visual action tool exposed to WebRTC H.264 Skydive sessions so the live omni model drives single- and multi-step GUI tasks. */
-function skydiveFastActionToolDefinition(): Record<string, unknown> {
-  return {
-    type: 'function',
-    function: {
-      name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
-      description: 'Execute one immediate visible desktop step directly from the live video stream (click, double_click, right_click, drag, scroll, annotate, press_key, hotkey, type_text, or wait). Use [0..1000] normalized coordinates for pointer/drag/annotation actions. For multi-step visible screen tasks, emit the next step, wait for the host observation result, inspect the updated live video frame, and continue step by step until the goal is visibly achieved. Use `wait` to observe slow-loading transitions instead of repeating clicks. Use `annotate` ONLY when the user asks where/how to click. Only verified user speech authorizes execution.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['click', 'double_click', 'right_click', 'drag', 'scroll', 'annotate', 'press_key', 'hotkey', 'type_text', 'wait'],
-            description: 'Single desktop action primitive to perform.',
-          },
-          x: { type: 'number', description: 'Normalized horizontal coordinate in [0..1000] on the shared screen.' },
-          y: { type: 'number', description: 'Normalized vertical coordinate in [0..1000] on the shared screen.' },
-          to_x: { type: 'number', description: 'Normalized drag end X coordinate in [0..1000] for drag action.' },
-          to_y: { type: 'number', description: 'Normalized drag end Y coordinate in [0..1000] for drag action.' },
-          wait_ms: { type: 'integer', description: 'Observation pause duration in milliseconds (100..2000) for wait action.' },
-          delta_y: { type: 'integer', description: 'Scroll ticks for scroll action (negative = down, positive = up).' },
-          key: { type: 'string', description: 'Single key name for press_key (e.g. Enter, Tab, Escape, Space, Backspace).' },
-          keys: { type: 'array', items: { type: 'string' }, description: 'Key chord of 1-5 keys for hotkey (e.g. ["Ctrl","s"]).' },
-          text: { type: 'string', description: 'Short literal text (<=200 chars) for type_text into the focused control.' },
-          target_name: { type: 'string', description: 'Visible text label of the element if readable (never guess passwords).' },
-          annotation_shape: { type: 'string', enum: ['circle', 'arrow', 'box', 'step_pin'] },
-          annotation_note: { type: 'string', description: 'Short callout label for annotate mode.' },
-          annotation_step: { type: 'integer', description: 'Optional step badge number 1..9 for annotate mode.' },
-          annotation_accent: { type: 'string', enum: ['sky', 'amber', 'emerald', 'rose'] },
-          from_x: { type: 'number', description: 'Optional arrow start X in [0..1000] for arrow annotation.' },
-          from_y: { type: 'number', description: 'Optional arrow start Y in [0..1000] for arrow annotation.' },
-        },
-        required: ['action'],
-      },
-    },
-  }
-}
-
 /** Function tool allowing the realtime voice model to hang up when explicitly requested by the user. */
 function voiceEndCallToolDefinition(): Record<string, unknown> {
   return {
@@ -310,11 +268,7 @@ export function buildAliyunSessionUpdate(options: AliyunSessionUpdateOptions): R
     },
     ...(options.preview || options.transcriptionOnly
       ? {}
-      : {
-        tools: options.skydive && options.webrtc && (options.webrtcVideo || options.enableFastActions)
-          ? [skydiveFastActionToolDefinition(), aliyunToolDefinition(true), voiceEndCallToolDefinition()]
-          : [aliyunToolDefinition(options.skydive), voiceEndCallToolDefinition()],
-      }),
+      : { tools: [aliyunToolDefinition(options.skydive), voiceEndCallToolDefinition()] }),
   }
   if (options.voice && !options.transcriptionOnly) {
     // Qwen3.8 reads audio.output.voice; session.voice stays for older models.

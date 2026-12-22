@@ -71,13 +71,13 @@ describe('Desktop HUD capture exclusion and WM_INPUT mouse deadzone', () => {
     })
     try {
       expect(lease.startLease('skydive-deadzone')).toBe(true)
-      // Minor 4px + 5px = 9px jitter -> ignored
+      // Minor oscillating jitter: net vector (3-2, 1+3) = (1, 4), Euclidean ~4.12px < 16px -> ignored
       expect(lease.handleRawInputBufferForTest(buildMouseRawInputBuffer(100n, 3, 1), 1000)).toBe(false)
       expect(lease.handleRawInputBufferForTest(buildMouseRawInputBuffer(100n, -2, 3), 1010)).toBe(false)
       expect(interrupts).toEqual([])
 
-      // Deliberate +8px -> cumulative 17px >= 16px -> triggers immediate takeover
-      expect(lease.handleRawInputBufferForTest(buildMouseRawInputBuffer(100n, 8, 0), 1020)).toBe(true)
+      // Deliberate +15px move -> net vector (16, 4), Euclidean ~16.49px >= 16px -> triggers immediate takeover
+      expect(lease.handleRawInputBufferForTest(buildMouseRawInputBuffer(100n, 15, 0), 1020)).toBe(true)
       expect(interrupts).toEqual(['wm_input'])
 
       // Re-arm resets accumulator; physical click with 0px motion triggers immediately

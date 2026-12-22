@@ -35,6 +35,7 @@ import {
   COMPANION_PERSONA_STATIC_SECTION_NAME,
   COMPANION_PERSONA_STATIC_SECTION_ORDER,
   CompanionContextCache,
+  DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
   buildExpressionSemanticFingerprint,
   buildTutoringSemanticFingerprint,
   renderCompanionPersonaStaticSection,
@@ -546,7 +547,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     lifetime.signal.throwIfAborted()
     if (!changed && lastPublishedPayload !== undefined) {
       const rev = store.contextRevisions()
-      const nowBucket = Math.floor(Date.now() / 15_000)
+      const nowBucket = Math.floor(Date.now() / DEFAULT_AMBIENT_FREEZE_WINDOW_MS)
       const passiveKey = [
         rev.persona, rev.mood, rev.life,
         store.moodEnabled(), store.silent(), store.proactivity(),

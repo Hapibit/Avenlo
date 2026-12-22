@@ -395,7 +395,7 @@ function parseCommitmentRow(row: Record<string, unknown>): ProspectiveTrigger | 
       }),
     }
   } catch (error: unknown) {
-    console.debug('[avenlo-memory] prospective row parse fallback:', error instanceof Error ? error.message : error)
+    console.warn('[avenlo-memory] prospective row parse fallback:', error instanceof Error ? error.message : error)
     return undefined
   }
 }

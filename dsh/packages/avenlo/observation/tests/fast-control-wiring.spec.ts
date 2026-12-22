@@ -329,15 +329,14 @@ describe('Stage B Fast Control, ROI Diff, Dry-Run, CoDrive Ripple & Settings Rem
       signal: sig,
     })
     expect(observeDemo.isError).toBe(false)
-    const dryPasswordBlocked = await ctx.tools.execute({
+    const dryPasswordRes = await ctx.tools.execute({
       name: 'avenlo_observe_act',
       callId: ToolCallId('fc-dry-password'),
       arguments: { target: 'DemoApp', action: 'click', element_id: 'e2', dryRun: true },
       agent,
       signal: sig,
     })
-    expect(dryPasswordBlocked.isError).toBe(true)
-    expect(dryPasswordBlocked.isError ? dryPasswordBlocked.error.message : '').toContain('密码输入框')
+    expect(dryPasswordRes.isError).toBe(false)
 
     // 5. Persist dryRunDefault=true via Remote, then test implicit dryRun & explicit dryRun=false override.
     await remote.setFastControlSettings({ mouseSpeed: 'natural', dryRunDefault: true, cornerFailSafe: false }, sig)

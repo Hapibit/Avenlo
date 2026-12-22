@@ -55,6 +55,7 @@ export interface RawInputClassification {
   readonly dwType: number
   readonly hDevice: bigint
   readonly isEscapeKey: boolean
+  readonly extraInfo?: bigint
   readonly mouseDeltaX?: number
   readonly mouseDeltaY?: number
   readonly mouseButtonFlags?: number
@@ -72,15 +73,23 @@ export interface WmInputLeaseFailSafeConfig {
   readonly getCursorPos?: () => { readonly x: number; readonly y: number } | null
 }
 
-/** Default sliding decay window (ms) clearing isolated mouse sensor micro-jitter when `mouseDeadzonePx > 0`. */
+/** Default fixed-window epoch (ms) capping mouse sensor micro-jitter integration when `mouseDeadzonePx > 0`. */
 export const DEFAULT_MOUSE_DEADZONE_WINDOW_MS = 140
 
 export interface MouseDeadzoneState {
+  readonly sumDx: number
+  readonly sumDy: number
+  /** Net Euclidean displacement `Math.hypot(sumDx, sumDy)` within the active epoch. */
   readonly accumulatedPx: number
+  readonly windowStartMs: number
   readonly updatedAtMs: number
 }
 
-/** Pure sliding-window deadzone reducer: decays stale micro-jitter and trips only when burst motion reaches `deadzonePx`. */
+/**
+ * Pure fixed-window Euclidean deadzone reducer: integrates signed `(deltaX, deltaY)` vectors
+ * over a capped `windowMs` epoch (`140ms`) so 1000Hz–8000Hz `±1px` micro-jitter cancels out,
+ * and trips immediately when net Euclidean displacement `Math.hypot(sumDx, sumDy) >= deadzonePx`.
+ */
 export function stepMouseDeadzone(
   prev: MouseDeadzoneState | null,
   deltaX: number,
@@ -100,12 +109,19 @@ export function stepMouseDeadzone(
   ) {
     return { tripped: true, next: null }
   }
-  const base = prev !== null && nowMs >= prev.updatedAtMs && nowMs - prev.updatedAtMs <= windowMs
-    ? prev.accumulatedPx
-    : 0
-  const accumulatedPx = base + Math.abs(deltaX) + Math.abs(deltaY)
+  const withinEpoch = prev !== null
+    && nowMs >= prev.updatedAtMs
+    && nowMs >= prev.windowStartMs
+    && nowMs - prev.windowStartMs <= windowMs
+  const sumDx = (withinEpoch ? prev.sumDx : 0) + deltaX
+  const sumDy = (withinEpoch ? prev.sumDy : 0) + deltaY
+  const windowStartMs = withinEpoch ? prev.windowStartMs : nowMs
+  const accumulatedPx = Math.hypot(sumDx, sumDy)
   if (accumulatedPx >= deadzonePx) return { tripped: true, next: null }
-  return { tripped: false, next: { accumulatedPx, updatedAtMs: nowMs } }
+  return {
+    tripped: false,
+    next: { sumDx, sumDy, accumulatedPx, windowStartMs, updatedAtMs: nowMs },
+  }
 }
 
 function isScreenBoundsArray(

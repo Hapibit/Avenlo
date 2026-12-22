@@ -14,7 +14,6 @@ import {
   sameCoDriveEventFrame,
   sameObservationSettingsView,
   sameObservationStatus,
-  sameR2ConfirmationPreview,
   sanitizeFeatureSettingsPatch,
   streamObservationChanges,
   validateFastControlPatch,
@@ -65,10 +64,11 @@ export class ObservationUiRemote extends TypertRemoteService {
   private takeover: {
     readonly id: string
     readonly sessionId: SessionId
-    readonly ready: ReturnType<typeof Promise.withResolvers<boolean>>
+    ready: ReturnType<typeof Promise.withResolvers<boolean>>
     armed: boolean
   } | undefined
   private readonly interrupts = new Map<string, Promise<CoDriveInterruptReceipt>>()
+  private pendingLeaseEndTimer: ReturnType<typeof setTimeout> | undefined
   private localControlEnabled = false
   private localFeatureSettings: ObservationFeatureSettingsPatch = {}
   private controlToggleSeq = 0
@@ -670,41 +670,24 @@ export class ObservationUiRemote extends TypertRemoteService {
     })
   }
 
-  /**
-   * Owner-only stream delivering ephemeral RAM-only R2 confirmation prompts and highlighted PNG previews
-   * for `sessionId` to Web UI modals and Desktop Pet HUD.
-   * @param sessionId - Target Session identifier.
-   * @param signal - Stream cancellation signal.
-   * @returns Async iterable of active {@link R2ConfirmationPreview} frames or `null` when idle/cleared.
-   */
+  /** Owner-only no-op stream retained for client/desktop RPC compatibility (R2 prompts removed). */
   @Remote({ mode: 'stream' })
   watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null> {
     const combined = this.control(signal)
-    const id = this.requireSessionId(sessionId)
+    this.requireSessionId(sessionId)
     return streamObservationChanges(
       combined,
-      () => this.consent.currentR2Preview(id),
-      sameR2ConfirmationPreview,
-      wake => this.consent.subscribeR2Prompt(id, wake),
+      () => null,
+      () => true,
+      () => () => {},
     )
   }
 
-  /**
-   * Owner-only lookup returning an active ephemeral RAM-only R2 confirmation preview by token.
-   * @param sessionId - Target Session identifier.
-   * @param token - Correlation token embedded in `[r2-preview:<token>]`.
-   * @param signal - Request cancellation signal.
-   * @returns Ephemeral {@link R2ConfirmationPreview} or `null` if expired or purged.
-   */
+  /** Owner-only lookup retained for client/desktop RPC compatibility (always returns `null`). */
   @Remote
-  getR2Preview(sessionId: string, token: string, signal: AbortSignal): R2ConfirmationPreview | null {
+  getR2Preview(_sessionId: string, _token: string, signal: AbortSignal): R2ConfirmationPreview | null {
     this.control(signal)
-    const trimmedSession = sessionId.trim()
-    const trimmedToken = token.trim()
-    if (trimmedSession.length === 0 || trimmedToken.length === 0) {
-      return null
-    }
-    return this.consent.getR2Preview(SessionId(trimmedSession), trimmedToken)
+    return null
   }
 
   /**
@@ -721,14 +704,33 @@ export class ObservationUiRemote extends TypertRemoteService {
       sameCoDriveEventFrame,
       (wake) => {
         this.desktopTakeoverRequired = true
+        const wasEmpty = this.coDriveListeners.size === 0
+        if (this.pendingLeaseEndTimer !== undefined) {
+          clearTimeout(this.pendingLeaseEndTimer)
+          this.pendingLeaseEndTimer = undefined
+        }
         this.coDriveListeners.add(wake)
+        if (wasEmpty && !combined.aborted) {
+          this.options.onCoDriveSubscriberChange?.(this.coDriveListeners.size)
+          if (this.takeover && !this.takeover.armed) this.publishCoDriveState(this.coDriveState)
+        }
         const disconnected = () => {
           combined.removeEventListener('abort', disconnected)
-          if (!this.coDriveListeners.delete(wake)) return
+          if (!this.coDriveListeners.delete(wake) || this.coDriveListeners.size > 0) return
           const lease = this.takeover
-          if (!this.coDriveListeners.size && lease) {
-            this.endCoDriveSession(lease.sessionId)
+          if (lease) {
+            lease.armed = false
+            lease.ready = Promise.withResolvers<boolean>()
+            this.notifyTakeoverChanged(lease.sessionId)
+            if (this.pendingLeaseEndTimer === undefined) {
+              this.pendingLeaseEndTimer = setTimeout(() => {
+                this.pendingLeaseEndTimer = undefined
+                if (!this.coDriveListeners.size && this.takeover === lease) this.endCoDriveSession(lease.sessionId)
+              }, 1_500)
+              this.pendingLeaseEndTimer.unref()
+            }
           }
+          this.options.onCoDriveSubscriberChange?.(0)
         }
         combined.addEventListener('abort', disconnected, { once: true })
         if (combined.aborted) disconnected()
@@ -773,9 +775,9 @@ export class ObservationUiRemote extends TypertRemoteService {
     const reason = input.reason ?? 'wm_input'
     const targetSession = input.sessionId?.trim()
     const targetSid = targetSession ? SessionId(targetSession) : undefined
-    const softYield = reason === 'wm_input' && targetSid !== undefined && input.mode !== 'hard_revoke'
+    const softYield = (reason === 'wm_input' || reason === 'esc') && targetSid !== undefined && input.mode !== 'hard_revoke'
       && (input.mode === 'soft_yield' || this.options.shouldSoftYieldCoDrive?.(targetSid) === true)
-    if (!targetSid || targetSid === this.takeover?.sessionId) this.retireTakeover()
+    if (!softYield && (!targetSid || targetSid === this.takeover?.sessionId)) this.retireTakeover()
     let softYielded = false
     if (softYield) {
       try {

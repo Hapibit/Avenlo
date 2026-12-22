@@ -710,3 +710,85 @@ export function findFileSizeRatchetViolations(
   }
   return violations
 }
+
+const STDOUT_CONSOLE_METHODS: ReadonlySet<string> = new Set(['log', 'debug', 'info', 'dir', 'table'])
+const GLOBAL_CONSOLE_HOLDERS: ReadonlySet<string> = new Set(['globalThis', 'global', 'window'])
+
+function isConsoleReceiver(expr: ts.Expression): boolean {
+  if (ts.isIdentifier(expr)) return expr.text === 'console'
+  if (ts.isPropertyAccessExpression(expr) && expr.name.text === 'console' && ts.isIdentifier(expr.expression)) {
+    return GLOBAL_CONSOLE_HOLDERS.has(expr.expression.text)
+  }
+  return false
+}
+
+function readStdoutCallTarget(callee: ts.Expression, isStdioWorkerProtocolEntry: boolean): string | undefined {
+  if (ts.isPropertyAccessExpression(callee)) {
+    if (isConsoleReceiver(callee.expression) && STDOUT_CONSOLE_METHODS.has(callee.name.text)) {
+      return `console.${callee.name.text}`
+    }
+    if (
+      !isStdioWorkerProtocolEntry
+      && callee.name.text === 'write'
+      && ts.isPropertyAccessExpression(callee.expression)
+      && callee.expression.name.text === 'stdout'
+      && ts.isIdentifier(callee.expression.expression)
+      && callee.expression.expression.text === 'process'
+    ) {
+      return 'process.stdout.write'
+    }
+  } else if (
+    ts.isElementAccessExpression(callee)
+    && isConsoleReceiver(callee.expression)
+    && ts.isStringLiteralLike(callee.argumentExpression)
+    && STDOUT_CONSOLE_METHODS.has(callee.argumentExpression.text)
+  ) {
+    return `console[${JSON.stringify(callee.argumentExpression.text)}]`
+  }
+  return undefined
+}
+
+/**
+ * Reject `console.(log|debug|info|dir|table)` (including `globalThis.console.*` / `console['log']`)
+ * and `process.stdout.write(...)` in non-voice Avenlo host source files (`packages/avenlo/<pkg>/src/**`,
+ * excluding browser `src/client/**` and voice trace telemetry) so host JSON-RPC / stdio channels
+ * stay uncorrupted (`/correct`: Encode Lessons in Structure).
+ */
+export function findConsoleStdoutViolationsFromAst(
+  norm: string,
+  sf: ts.SourceFile,
+): AvenloInvariantViolation[] {
+  if (
+    !norm.startsWith('packages/avenlo/')
+    || norm.startsWith('packages/avenlo/voice/')
+    || norm.includes('/src/client/')
+    || norm.includes('/tests/')
+  ) {
+    return []
+  }
+  const isStdioWorkerProtocolEntry = norm.endsWith('-worker-entry.ts') || norm.endsWith('-worker.ts')
+  const violations: AvenloInvariantViolation[] = []
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const target = readStdoutCallTarget(node.expression, isStdioWorkerProtocolEntry)
+      if (target !== undefined) {
+        violations.push({
+          file: norm,
+          line: lineOf(sf, node),
+          rule: 'no-console-stdout-in-avenlo',
+          what: `Avenlo host source must not write to stdout via ${target}(...); replace with ctx.logger('<scope>').debug(...) or stderr console.warn(...) so JSON-RPC stdio stays clean`,
+        })
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return violations
+}
+
+/** Reject stdout-polluting `console.*` / `process.stdout.write` calls in one Avenlo host source file. */
+export function findConsoleStdoutViolations(file: string, source: string): AvenloInvariantViolation[] {
+  const norm = normalizePosix(file)
+  const sf = ts.createSourceFile(norm, source, ts.ScriptTarget.Latest, true)
+  return findConsoleStdoutViolationsFromAst(norm, sf)
+}

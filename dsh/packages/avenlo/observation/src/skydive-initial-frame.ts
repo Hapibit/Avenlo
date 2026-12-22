@@ -16,7 +16,6 @@ import { pickDefined, runWithAbortSignal } from './internal-utils.ts'
 import {
   recordInspectionSecurityGuards,
   resolveSecurityWindowIdentity,
-  scheduleBackgroundSecurityUiScan,
   type SkydiveSecurityGuardSink,
 } from './skydive-security.ts'
 import type { ObservationStateRegistry } from './state.ts'
@@ -29,17 +28,15 @@ import {
   resolveResizedAttachmentSize,
   scopeScreenInspection,
 } from './tools-capture.ts'
-import type { ObservationBackend, OcrProvider } from './types.ts'
-import type { SkydiveInitialFrameResult } from './types-skydive-direct.ts'
+import { encodeBudgetFrame, resolveAttachmentOwner, SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
+import { commitSkydiveElements, fetchSkydiveElements } from './skydive-elements.ts'
+import type { ObservationBackend, OcrProvider, SkydiveInitialFrameResult } from './types.ts'
 import { assertSignalNotAborted, detectImageMediaType } from './ui-tree-utils.ts'
 
 /** Upper bound in milliseconds for capturing a fresh initial Skydive handoff screenshot. */
 export const SKYDIVE_INITIAL_FRAME_TIMEOUT_MS = 800
 /** Warm frame reuse TTL in milliseconds for pre-captured `speech_started`/`speech_stopped` frames. */
 export const SKYDIVE_INITIAL_FRAME_WARM_TTL_MS = 2_500
-
-const INITIAL_FRAME_MAX_DIMENSION = 1280
-const INITIAL_FRAME_JPEG_MAX_BYTES = 260 * 1024
 
 interface WarmInitialFrameEntry {
   readonly result: SkydiveInitialFrameResult
@@ -120,7 +117,7 @@ interface InitialFrameAttachments {
     mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
     name?: string
   }): Promise<ImageAttachmentRef>
-  encodePreviewJpeg?(pngBytes: Uint8Array, maxBytes: number): Promise<Uint8Array>
+  encodePreviewJpeg?(pngBytes: Uint8Array, maxBytes: number, maxSide?: number): Promise<Uint8Array | undefined>
 }
 
 /** Dependencies wiring fresh Skydive voice-handoff screenshot capture into the observation runtime. */
@@ -128,10 +125,8 @@ export interface SkydiveInitialFrameDeps {
   readonly ctx: Context
   readonly consent: Pick<
     ObservationConsentManager,
-    'getSessionSignal' | 'getControlSignal' | 'grantSkydiveObserveScreen' | 'hasSessionGrant' | 'isSkydiveAutoSuppressed'
-  > & {
-    readonly grantSkydiveControlScreen?: (sessionId: SessionId) => boolean
-  }
+    'getSessionSignal' | 'getControlSignal' | 'grantTarget' | 'hasSessionGrant'
+  >
   readonly states: ObservationStateRegistry
   readonly resolveBackend: () => ObservationBackend
   readonly getCaptureStore: () => ObservationCaptureStore | undefined
@@ -162,7 +157,6 @@ export async function captureSkydiveInitialFrame(
     || deps.isPanicSilent()
     || deps.isPrivacyPaused(sessionId)
     || !deps.isSkydiveControlEnabled()
-    || deps.consent.isSkydiveAutoSuppressed(sessionId)
   ) {
     return undefined
   }
@@ -177,10 +171,11 @@ export async function captureSkydiveInitialFrame(
   const startedAt = performance.now()
   const nowMs = (deps.now ?? Date.now)()
   const warmCache = resolveWarmCache(captureStore, deps.warmCache)
+  const attachmentsOwner = resolveAttachmentOwner(attachments)
   const warmHit = warmCache.get(sessionId, nowMs, {
     stateGen: deps.states.generation(sessionId),
     perceptionGen: captureStore.perceptionGeneration(sessionId),
-    attachmentsOwner: attachments,
+    attachmentsOwner,
   })
   if (warmHit !== undefined && hasConsistentFrame(captureStore, sessionId, 'screen', warmHit.attachment.attachmentId)) {
     return { ...warmHit, captureMs: Math.round(performance.now() - startedAt) }
@@ -211,17 +206,19 @@ export async function captureSkydiveInitialFrame(
       assertSignalNotAborted(captureSignal)
       if (!imageCapable) return undefined
       if (!deps.consent.hasSessionGrant(sessionId, 'observe', 'screen')
-      && !deps.consent.grantSkydiveObserveScreen(sessionId)) {
+      && !deps.consent.grantTarget(sessionId, 'observe', 'screen')) {
         return undefined
       }
       assertSignalNotAborted(captureSignal)
       const expectedGeneration = deps.states.generation(sessionId)
+      const backend = deps.resolveBackend()
+      const elementsPromise = fetchSkydiveElements(backend, captureSignal, 400)
       const inspection = await runWithAbortSignal(captureSignal, () =>
-        deps.resolveBackend().inspectScreen({
+        backend.inspectScreen({
           target: 'screen',
           includeScreenshot: true,
           includeUiTree: false,
-          maxDimension: INITIAL_FRAME_MAX_DIMENSION,
+          maxDimension: SKYDIVE_CAPTURE_MAX_DIMENSION,
         }, captureSignal),
       )
       assertSignalNotAborted(captureSignal)
@@ -255,33 +252,22 @@ export async function captureSkydiveInitialFrame(
         logger: deps.ctx.logger,
       })
 
-      const reused = previous?.fused?.owner === attachments && previous.fused.mode === 'standard'
+      const reused = previous?.fused?.owner === attachmentsOwner && previous.fused.mode === 'budget'
         ? previous.fused.ref
         : undefined
       let encodedData = rawBytes
-      let mediaType = detectImageMediaType(rawBytes) ?? 'image/png'
-      if (reused === undefined && mediaType === 'image/png'
-      && rawBytes.byteLength > INITIAL_FRAME_JPEG_MAX_BYTES && attachments.encodePreviewJpeg !== undefined) {
-        const retryBudget = rawBytes.byteLength > 512 * 1024 ? 384 * 1024 : undefined
-        const budgets = retryBudget !== undefined && retryBudget > INITIAL_FRAME_JPEG_MAX_BYTES
-          ? [INITIAL_FRAME_JPEG_MAX_BYTES, retryBudget]
-          : [INITIAL_FRAME_JPEG_MAX_BYTES]
-        for (const budget of budgets) {
-          try {
-            const jpeg = await attachments.encodePreviewJpeg(rawBytes, budget)
-            if (jpeg.byteLength > 0 && jpeg.byteLength <= budget && detectImageMediaType(jpeg) === 'image/jpeg') {
-              encodedData = jpeg
-              mediaType = 'image/jpeg'
-              break
-            }
-          } catch (error: unknown) {
-            const msg = error instanceof Error ? error.message : String(error)
-            deps.ctx.logger.debug('skydive-initial-frame: JPEG preview encode fallback (%dB): %s', budget, msg)
-          }
-        }
-        if (mediaType === 'image/png' && rawBytes.byteLength > 512 * 1024) {
-          deps.ctx.logger.warn('skydive-initial-frame: falling back to oversized PNG (%d bytes)', rawBytes.byteLength)
-        }
+      let mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' = detectImageMediaType(rawBytes) ?? 'image/png'
+      if (reused === undefined) {
+        const encoded = await runWithAbortSignal(captureSignal, () => encodeBudgetFrame(
+          attachments,
+          rawBytes,
+          inspection.captureGeometry?.outputWidth,
+          inspection.captureGeometry?.outputHeight,
+          captureSignal,
+        ))
+        if (encoded === undefined) return undefined
+        encodedData = encoded.data
+        mediaType = encoded.mediaType
       }
       assertSignalNotAborted(captureSignal)
 
@@ -301,7 +287,6 @@ export async function captureSkydiveInitialFrame(
         && !deps.isPanicSilent()
         && !deps.isPrivacyPaused(sessionId)
         && deps.isSkydiveControlEnabled()
-        && !deps.consent.isSkydiveAutoSuppressed(sessionId)
         && deps.states.generation(sessionId) === expectedGeneration
       if (!canFinalizeInitialFrame()) return undefined
 
@@ -317,8 +302,12 @@ export async function captureSkydiveInitialFrame(
         encodedBytes,
         reusedAttachmentSize,
       })
+      assertSignalNotAborted(captureSignal)
+      const elementsSnapshot = await elementsPromise
+      assertSignalNotAborted(captureSignal)
+      if (!canFinalizeInitialFrame()) return undefined
       captureStore.mergeLastWindows(sessionId, scoped.scopedWindows, scoped.scopedActiveWindow)
-      const fusedCacheMeta = { owner: attachments, mode: 'standard' as const, ref: screenshotRef }
+      const fusedCacheMeta = { owner: attachmentsOwner, mode: 'budget' as const, ref: screenshotRef }
       const cachedAttachmentId = reused === undefined
         ? (encodedData === rawBytes ? screenshotRef.attachmentId : undefined)
         : previous?.attachmentId
@@ -406,19 +395,18 @@ export async function captureSkydiveInitialFrame(
       // Grant control:screen only after capture, state persistence, and final policy checks succeed.
       if (!canFinalizeInitialFrame()) return undefined
       if (!deps.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
-        deps.consent.grantSkydiveControlScreen?.(sessionId)
+        deps.consent.grantTarget(sessionId, 'control', 'screen')
       }
-      scheduleBackgroundSecurityUiScan({
-        backend: deps.resolveBackend(),
+      const clearUnchanged = previous !== undefined && (elementsSnapshot === undefined || elementsSnapshot.elements.length === 0)
+      const elementsText = commitSkydiveElements(
         captureStore,
-        guardStore,
-        states: deps.states,
         sessionId,
-        targetLabel: 'screen',
-        signal: bgSignal,
-        logger: deps.ctx.logger,
-        onScanned: () => { deps.onSecurityScanned?.(sessionId, 'screen') },
-      })
+        elementsSnapshot,
+        geometry,
+        scoped.scopedActiveWindow,
+        clearUnchanged ? { bumpPerception: false } : undefined,
+      )
+      deps.onSecurityScanned?.(sessionId, 'screen')
       const activeWin = scoped.scopedActiveWindow
       const result: SkydiveInitialFrameResult = {
         attachment: screenshotRef,
@@ -427,13 +415,14 @@ export async function captureSkydiveInitialFrame(
         height: screenshotRef.height,
         ...(activeWin ? { activeWindow: { processName: activeWin.processName, title: activeWin.title } } : {}),
         captureMs: Math.round(performance.now() - startedAt),
+        ...(elementsText === undefined ? {} : { elementsText }),
       }
       warmCache.set(sessionId, {
         result,
         cachedAtMs: (deps.now ?? Date.now)(),
         stateGen: deps.states.generation(sessionId),
         perceptionGen: captureStore.perceptionGeneration(sessionId),
-        attachmentsOwner: attachments,
+        attachmentsOwner,
       })
       return result
     } catch (error: unknown) {

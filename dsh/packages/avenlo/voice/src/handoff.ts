@@ -49,8 +49,11 @@ export const WORKER_HANDOFF_PREFACE =
 /** Skydive 桌面控屏模式的精简语音交接说明（不含 `<spoken>` 或知识库引用格式）。 */
 export const SKYDIVE_WORKER_HANDOFF_PREFACE =
   'Live Skydive desktop handoff. Treat <input> as the user\'s current spoken command and use <transcript_delta> only as '
-  + 'recent context to resolve references. Preserve the user\'s intent and authorization strictly. '
-  + 'Reply in concise plain spoken sentences without XML tags or Markdown.'
+  + 'immediate context to resolve references, ASR homophones against visible UI labels, or split-sentence continuations. '
+  + 'Preserve the user\'s intent and authorization strictly: prefer the active foreground app unless asked to switch, and '
+  + 'never close tabs/windows or run destructive actions unless explicitly requested. '
+  + 'Reply by information value: output only "好了" after routine low-information steps, and 1 concise plain spoken '
+  + 'sentence when answering a question, finishing a distinct goal, or reporting a blocker/error (no XML tags or Markdown).'
 
 /**
  * 过滤纯寒暄或试麦短句，保留实质委托原文。

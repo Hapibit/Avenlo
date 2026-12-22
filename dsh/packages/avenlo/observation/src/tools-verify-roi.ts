@@ -21,6 +21,9 @@ import { compareRoiGrayscale, DEFAULT_ROI_RADIUS } from './win32-fast-roi-diff.t
 /** Normalized `64x36` luma MAD threshold marking a visible UI change after a control action. */
 export const POST_ACTION_MAD_CHANGE_THRESHOLD = 0.015
 
+/** Lower `64x36` full-screen luma MAD threshold for non-ROI keyboard actions (e.g. 2048 tile moves). */
+export const KEYBOARD_FULLSCREEN_MAD_THRESHOLD = 0.0025
+
 /** Bounded timeout (`<= 150ms`) for lightweight post-action dirty-rect/luma/ROI hash probes. */
 export const DIRTY_RECT_HASH_TIMEOUT_MS = 150
 
@@ -49,6 +52,8 @@ export interface PostActionDiffOptions {
   readonly skipUiaProbe?: boolean
   /** Already sampled after the last delivered key, before a no-change batch stop. */
   readonly finalSample?: ActionVerificationBaseline
+  /** Optional override for the `64x36` full-screen luma MAD threshold. */
+  readonly madThreshold?: number
 }
 
 function isValidRoiPoint(point: FastMousePoint | undefined): point is FastMousePoint {
@@ -165,6 +170,69 @@ async function sampleRoiSnapshot(
   return sampled
 }
 
+/** Extract and strip internal hover-subtracted `preClickRoi*` scalar fields emitted by the Win32 worker. */
+export function stripAndExtractPreClickRoi(
+  receipt: Readonly<Record<string, unknown>>,
+): {
+  readonly cleanReceipt: Readonly<Record<string, unknown>>
+  readonly preClickRoi?: RoiGrayscaleSample
+  readonly preClickRoiPoint?: FastMousePoint
+} {
+  const {
+    preClickRoiLumaBase64,
+    preClickRoiLeft,
+    preClickRoiTop,
+    preClickRoiWidth,
+    preClickRoiHeight,
+    preClickRoiCaptureMs,
+    preClickRoiX,
+    preClickRoiY,
+    ...rest
+  } = receipt
+  if (
+    typeof preClickRoiLumaBase64 !== 'string'
+    || preClickRoiLumaBase64.length === 0
+    || typeof preClickRoiLeft !== 'number' || !Number.isFinite(preClickRoiLeft)
+    || typeof preClickRoiTop !== 'number' || !Number.isFinite(preClickRoiTop)
+    || typeof preClickRoiWidth !== 'number' || !Number.isFinite(preClickRoiWidth) || preClickRoiWidth <= 0
+    || typeof preClickRoiHeight !== 'number' || !Number.isFinite(preClickRoiHeight) || preClickRoiHeight <= 0
+  ) {
+    return { cleanReceipt: rest }
+  }
+  const luma = new Uint8Array(Buffer.from(preClickRoiLumaBase64, 'base64'))
+  const width = Math.trunc(preClickRoiWidth)
+  const height = Math.trunc(preClickRoiHeight)
+  if (luma.byteLength !== width * height) {
+    return { cleanReceipt: rest }
+  }
+  const preClickRoi: RoiGrayscaleSample = {
+    roiBounds: { left: Math.trunc(preClickRoiLeft), top: Math.trunc(preClickRoiTop), width, height },
+    luma,
+    captureMs: typeof preClickRoiCaptureMs === 'number' && Number.isFinite(preClickRoiCaptureMs) ? preClickRoiCaptureMs : 0,
+    fallbackUsed: false,
+  }
+  const preClickRoiPoint: FastMousePoint | undefined =
+    typeof preClickRoiX === 'number' && Number.isFinite(preClickRoiX)
+    && typeof preClickRoiY === 'number' && Number.isFinite(preClickRoiY)
+      ? { x: Math.round(preClickRoiX), y: Math.round(preClickRoiY) }
+      : { x: Math.trunc(preClickRoiLeft) + Math.floor(width / 2), y: Math.trunc(preClickRoiTop) + Math.floor(height / 2) }
+  return { cleanReceipt: rest, preClickRoi, preClickRoiPoint }
+}
+
+/** Merge a post-hover, pre-DOWN `RoiGrayscaleSample` into `baseline`, subtracting mouse hover highlight from post-click diff. */
+export function mergePreClickRoiBaseline(
+  baseline: ActionVerificationBaseline | undefined,
+  preClickRoi: RoiGrayscaleSample | undefined,
+  preClickRoiPoint: FastMousePoint | undefined,
+): ActionVerificationBaseline | undefined {
+  if (preClickRoi === undefined || preClickRoiPoint === undefined) return baseline
+  return {
+    ...(baseline ?? {}),
+    roi: preClickRoi,
+    roiPoint: preClickRoiPoint,
+  }
+}
+
 /** The same number of pixels at a different origin or display scale is not a valid comparison. */
 export function sameRoiBounds(before: RoiGrayscaleSample, after: RoiGrayscaleSample): boolean {
   const a = before.roiBounds
@@ -275,7 +343,10 @@ export async function resolvePostActionDiff(
       && afterLuma.byteLength > 0
     ) {
       visualDiffMad = Number(computeLumaMadScore(baseline.luma, afterLuma).toFixed(4))
-      madChanged = visualDiffMad >= POST_ACTION_MAD_CHANGE_THRESHOLD
+      const madThreshold = typeof options.madThreshold === 'number' && Number.isFinite(options.madThreshold) && options.madThreshold > 0
+        ? options.madThreshold
+        : POST_ACTION_MAD_CHANGE_THRESHOLD
+      madChanged = visualDiffMad >= madThreshold
     }
 
     const activeWindowAfter = afterUia?.activeWindow

@@ -16,6 +16,7 @@ export const RIDEV_REMOVE = 0x00000001
 export const RIDEV_INPUTSINK = 0x00000100
 export const HWND_MESSAGE = -3n
 export const VK_ESCAPE = 0x1b
+const AVENLO_INPUT_MARKER = 0x4156_4e4cn
 import {
   createDesktopKillSwitchState,
   DEFAULT_MOUSE_DEADZONE_WINDOW_MS,
@@ -34,7 +35,6 @@ export * from './wm-kill-switch.ts'
 const DEFAULT_CORNER_POLL_INTERVAL_MS = 50
 
 const RI_KEY_BREAK = 0x0001
-const INPUT_MOUSE = 0
 const INPUT_KEYBOARD = 1
 const KEYEVENTF_EXTENDEDKEY = 0x0001
 const KEYEVENTF_KEYUP = 0x0002
@@ -42,15 +42,15 @@ const RAWINPUT_FAST_PATH_BYTES = 128
 const RAWINPUT_MAX_BYTES = 4096
 const RAWINPUT_BUFFER_INSUFFICIENT = 0xffffffff
 
-/** All Win32 modifier virtual keys explicitly released on hardware takeover or panic interrupt. */
+/** All Win32 modifier virtual keys inspected for held state on panic/interrupt release. */
 export const MODIFIER_VIRTUAL_KEYS = [
   0x11, 0xa2, 0xa3, 0x10, 0xa0, 0xa1, 0x12, 0xa4, 0xa5, 0x5b, 0x5c,
 ] as const
 
-const EXTENDED_MODIFIER_KEYS = new Set<number>([0xa3, 0xa5, 0x5b, 0x5c])
+/** Safe subset released only when `GetAsyncKeyState` is unavailable (never blind-fires Win/Alt). */
+const SAFE_FALLBACK_MODIFIER_VKS = [0x11, 0xa2, 0xa3, 0x10, 0xa0, 0xa1] as const
 
-/** All Win32 mouse-button-up flags explicitly dispatched on hardware takeover or panic interrupt. */
-export const MOUSE_BUTTON_UP_FLAGS = [0x0004, 0x0010, 0x0040] as const
+const EXTENDED_MODIFIER_KEYS = new Set<number>([0xa3, 0xa5, 0x5b, 0x5c])
 
 export interface WmInputLeaseOptions {
   readonly onInterrupt: (event: WmInputInterruptEvent) => void
@@ -59,6 +59,7 @@ export interface WmInputLeaseOptions {
   readonly platform?: NodeJS.Platform
   readonly arch?: string
   readonly releaseInputHook?: () => boolean
+  readonly getAsyncKeyState?: (vk: number) => number
   readonly registerHook?: (onRawInput: (buf: Uint8Array) => void) => () => void
   readonly cornerFailSafe?: boolean
   readonly cornerMarginPx?: number
@@ -127,6 +128,7 @@ interface Win32RawInputApi {
     hRawInput: bigint, uiCommand: number, pData: Uint8Array | null, pcbSize: Uint32Array, cbSizeHeader: number,
   ) => number
   readonly sendInput: (cInputs: number, pInputs: Uint8Array, cbSize: number) => number
+  readonly getAsyncKeyState?: (vk: number) => number
   readonly getCursorPos?: (lpPoint: Int32Array) => boolean
   readonly wndProcPtrType: unknown
 }
@@ -153,40 +155,50 @@ export function parseRawInputBuffer(
   const dwType = view.getUint32(0, true)
   const hDevice = pointerSize === 8 ? view.getBigUint64(8, true) : BigInt(view.getUint32(8, true))
   let isEscapeKey = false
+  let extraInfo: bigint | undefined
   if (dwType === RIM_TYPEKEYBOARD && buf.byteLength >= hdrSize + 8) {
     const flags = view.getUint16(hdrSize + 2, true)
     const vKey = view.getUint16(hdrSize + 6, true)
     isEscapeKey = vKey === VK_ESCAPE && (flags & RI_KEY_BREAK) === 0
+    if (buf.byteLength >= hdrSize + 16) {
+      const rawExtra = view.getUint32(hdrSize + 12, true)
+      if (rawExtra !== 0) extraInfo = BigInt(rawExtra)
+    }
   }
   if (dwType === RIM_TYPEMOUSE && buf.byteLength >= hdrSize + 20) {
     const mouseButtonFlags = view.getUint16(hdrSize + 4, true)
     const mouseDeltaX = view.getInt32(hdrSize + 12, true)
     const mouseDeltaY = view.getInt32(hdrSize + 16, true)
-    return { dwType, hDevice, isEscapeKey, mouseDeltaX, mouseDeltaY, mouseButtonFlags }
+    if (buf.byteLength >= hdrSize + 24) {
+      const rawExtra = view.getUint32(hdrSize + 20, true)
+      if (rawExtra !== 0) extraInfo = BigInt(rawExtra)
+    }
+    return {
+      dwType, hDevice, isEscapeKey, mouseDeltaX, mouseDeltaY, mouseButtonFlags,
+      ...(extraInfo === undefined ? {} : { extraInfo }),
+    }
   }
-  return { dwType, hDevice, isEscapeKey }
+  return { dwType, hDevice, isEscapeKey, ...(extraInfo === undefined ? {} : { extraInfo }) }
 }
 
 /**
- * Build a batched Win32 `INPUT[]` buffer issuing `KEYEVENTF_KEYUP` for all modifier keys
- * and `MOUSEEVENTF_*UP` for all primary mouse buttons.
+ * Build a batched Win32 `INPUT[]` buffer issuing `KEYEVENTF_KEYUP` strictly for the specified
+ * held modifier virtual keys (never emits phantom mouse-button-up events).
  */
-export function buildModifierReleaseInputs(pointerSize: 4 | 8 = resolvePointerSize(process.arch)): Buffer {
+export function buildModifierReleaseInputs(
+  pointerSize: 4 | 8 = resolvePointerSize(process.arch),
+  virtualKeys: readonly number[] = MODIFIER_VIRTUAL_KEYS,
+): Buffer {
   const inputSize = pointerSize === 8 ? 40 : 28
   const unionOffset = pointerSize === 8 ? 8 : 4
-  const buf = Buffer.alloc((MODIFIER_VIRTUAL_KEYS.length + MOUSE_BUTTON_UP_FLAGS.length) * inputSize)
-  let index = 0
-  for (const vk of MODIFIER_VIRTUAL_KEYS) {
-    const base = index++ * inputSize
+  const buf = Buffer.alloc(virtualKeys.length * inputSize)
+  for (let index = 0; index < virtualKeys.length; index += 1) {
+    const vk = virtualKeys[index]
+    if (vk === undefined) continue
+    const base = index * inputSize
     buf.writeUInt32LE(INPUT_KEYBOARD, base)
     buf.writeUInt16LE(vk, base + unionOffset)
     buf.writeUInt32LE(KEYEVENTF_KEYUP | (EXTENDED_MODIFIER_KEYS.has(vk) ? KEYEVENTF_EXTENDEDKEY : 0), base + unionOffset + 4)
-  }
-  const mouseFlagsOffset = unionOffset + 12
-  for (const mouseFlag of MOUSE_BUTTON_UP_FLAGS) {
-    const base = index++ * inputSize
-    buf.writeUInt32LE(INPUT_MOUSE, base)
-    buf.writeUInt32LE(mouseFlag, base + mouseFlagsOffset)
   }
   return buf
 }
@@ -252,6 +264,13 @@ function resolveWin32Api(
       reportDesktopMainFallback('wm-lease-getcursorpos-bind', error, true)
       getCursorPos = undefined
     }
+    let getAsyncKeyState: Win32RawInputApi['getAsyncKeyState']
+    try {
+      getAsyncKeyState = user32.func('int16 __stdcall GetAsyncKeyState(int32 vKey)') as Win32RawInputApi['getAsyncKeyState']
+    } catch (error: unknown) {
+      reportDesktopMainFallback('wm-lease-getasynckeystate-bind', error, true)
+      getAsyncKeyState = undefined
+    }
     const api: Win32RawInputApi = {
       koffi: rawKoffi,
       pointerSize,
@@ -272,6 +291,7 @@ function resolveWin32Api(
       sendInput: user32.func(
         'uint32 __stdcall SendInput(uint32 cInputs, const void *pInputs, int32 cbSize)',
       ) as Win32RawInputApi['sendInput'],
+      ...(getAsyncKeyState === undefined ? {} : { getAsyncKeyState }),
       ...(getCursorPos === undefined ? {} : { getCursorPos }),
       wndProcPtrType: rawKoffi.pointer(wndProcProto),
     }
@@ -314,6 +334,8 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
   let cornerPollTimer: ReturnType<typeof setInterval> | undefined
   let lastPolledCursorX = Number.NaN
   let lastPolledCursorY = Number.NaN
+  let lastHumanMouseAt = 0
+  let lastSyntheticMouseAt = 0
   let classSeq = 0
   let inWndProcDepth = 0
   let rawInputRegistered = false
@@ -337,9 +359,7 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
     ? Math.trunc(options.mouseDeadzoneWindowMs)
     : DEFAULT_MOUSE_DEADZONE_WINDOW_MS
   let mouseDeadzoneState: MouseDeadzoneState | null = null
-  const releaseInputPayload = buildModifierReleaseInputs(pointerSize)
   const releaseInputStructSize = pointerSize === 8 ? 40 : 28
-  const releaseInputCount = MODIFIER_VIRTUAL_KEYS.length + MOUSE_BUTTON_UP_FLAGS.length
 
   const resolveVirtualBounds = (): DesktopScreenBounds | readonly DesktopScreenBounds[] | undefined => {
     if (virtualBoundsSource === undefined) return undefined
@@ -364,7 +384,13 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
     const api = resolveWin32Api(loadKoffiFn, platform, arch, hasExplicitLoader)
     if (api === null) return true
     try {
-      return api.sendInput(releaseInputCount, releaseInputPayload, releaseInputStructSize) === releaseInputCount
+      const keyStateFn = options.getAsyncKeyState ?? api.getAsyncKeyState
+      const vksToRelease: readonly number[] = keyStateFn !== undefined
+        ? MODIFIER_VIRTUAL_KEYS.filter(vk => (keyStateFn(vk) & 0x8000) !== 0)
+        : SAFE_FALLBACK_MODIFIER_VKS
+      if (vksToRelease.length === 0) return true
+      const payload = buildModifierReleaseInputs(api.pointerSize, vksToRelease)
+      return api.sendInput(vksToRelease.length, payload, releaseInputStructSize) === vksToRelease.length
     } catch (error: unknown) {
       reportDesktopMainFallback('wm-lease-release-modifiers', error, true)
       return false
@@ -421,10 +447,12 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
       ? (sessionId.length > 0 ? sessionId : (escWatchSession ?? lastActiveSession))
       : null
     lastRecordedReason = killSwitchReason
+    lastHumanMouseAt = 0
+    lastSyntheticMouseAt = 0
     stopCornerPoll()
     if (dropCustomHook) teardownCustomHook()
     if (!preserveEscWatch) removeRawInputDevices()
-    const releasedModifiers = releaseModifiers()
+    const releasedModifiers = reason === 'wm_input' ? true : releaseModifiers()
     const event: WmInputInterruptEvent = {
       sessionId,
       reason,
@@ -444,6 +472,17 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
     if (customCursorReader === undefined && resolveWin32Api(loadKoffiFn, platform, arch, hasExplicitLoader)?.getCursorPos === undefined) {
       return
     }
+    const initial = readCursorPos()
+    if (initial !== null) {
+      const inCorner = bounds.some(b =>
+        initial.x >= b.x && initial.x < b.x + b.width && initial.y >= b.y && initial.y < b.y + b.height
+        && (initial.x <= b.x + 4 || initial.x >= b.x + b.width - 5)
+        && (initial.y <= b.y + 4 || initial.y >= b.y + b.height - 5))
+      if (rawInputRegistered || inCorner) {
+        lastPolledCursorX = initial.x
+        lastPolledCursorY = initial.y
+      }
+    }
     const timer = setInterval(() => {
       if (disposed || activeSession === null) {
         stopCornerPoll()
@@ -454,6 +493,10 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
       if (cursor.x === lastPolledCursorX && cursor.y === lastPolledCursorY) return
       lastPolledCursorX = cursor.x
       lastPolledCursorY = cursor.y
+      const nowMs = performance.now()
+      const recentHuman = lastHumanMouseAt > 0 && lastHumanMouseAt >= lastSyntheticMouseAt && nowMs - lastHumanMouseAt <= 300
+      const recentSynth = lastSyntheticMouseAt > lastHumanMouseAt && nowMs - lastSyntheticMouseAt <= 300
+      if (rawInputRegistered ? !recentHuman : recentSynth) return
       const currentBounds = resolveVirtualBounds()
       if (killSwitch.checkCursorPosition(cursor, currentBounds) === 'corner_slam') {
         commitInterrupt(activeSession, 'corner_slam', 'corner_slam', performance.now(), true)
@@ -469,6 +512,12 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
     leaseActive: boolean,
     checkCorner: boolean,
   ): { readonly wireReason: WmInputInterruptReason; readonly killSwitchReason: DesktopKillSwitchReason } | null => {
+    // Drop synthetic SendInput / Avenlo-stamped events before Esc or corner checks so AI never trips itself.
+    if (classified.hDevice === 0n || classified.extraInfo === AVENLO_INPUT_MARKER) {
+      if (classified.dwType === RIM_TYPEMOUSE) lastSyntheticMouseAt = nowMs
+      return null
+    }
+    if (classified.dwType === RIM_TYPEMOUSE) lastHumanMouseAt = nowMs
     if (classified.isEscapeKey) {
       const ksReason = killSwitch.recordEscape(nowMs, leaseActive)
       if (ksReason === null) return null
@@ -484,7 +533,6 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
         return { wireReason: 'corner_slam', killSwitchReason: 'corner_slam' }
       }
     }
-    if (classified.hDevice === 0n) return null
     if (
       mouseDeadzonePx > 0
       && classified.dwType === RIM_TYPEMOUSE
@@ -547,7 +595,7 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
         } | undefined
         try {
           const watchSession = activeSession ?? escWatchSession
-          if (!disposed && msg === WM_INPUT && watchSession !== null && scheduledInterruptEpoch !== leaseEpoch) {
+          if (!disposed && msg === WM_INPUT && watchSession !== null) {
             sizeBuf[0] = scratch.byteLength
             let bytesRead = api.getRawInputData(lParam, RID_INPUT, scratch, sizeBuf, hdrSize)
             if (bytesRead === RAWINPUT_BUFFER_INSUFFICIENT || (bytesRead === 0 && sizeBuf[0] > scratch.byteLength)) {
@@ -561,7 +609,7 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
             if (bytesRead > 0 && bytesRead !== RAWINPUT_BUFFER_INSUFFICIENT && bytesRead <= scratch.byteLength) {
               const startedAt = performance.now()
               const classified = parseRawInputBuffer(scratch.subarray(0, bytesRead), api.pointerSize)
-              if (classified !== null) {
+              if (classified !== null && (classified.isEscapeKey || scheduledInterruptEpoch !== leaseEpoch)) {
                 const nowMs = options.now?.() ?? startedAt
                 const leaseActive = activeSession !== null
                 const outcome = classifyPacket(classified, nowMs, leaseActive, true)
@@ -583,10 +631,16 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
           if (pending !== undefined) {
             const p = pending
             queueMicrotask(() => {
+              const upgradedFromEsc = p.killSwitchReason === 'double_escape'
+                && activeSession === null
+                && escWatchSession === p.sessionId
+                && p.epoch + 1 === leaseEpoch
               if (
                 !disposed
-                && p.epoch === leaseEpoch
-                && (p.leaseActive ? activeSession === p.sessionId : activeSession === null && escWatchSession === p.sessionId)
+                && (upgradedFromEsc || (
+                  p.epoch === leaseEpoch
+                  && (p.leaseActive ? activeSession === p.sessionId : activeSession === null && escWatchSession === p.sessionId)
+                ))
               ) {
                 commitInterrupt(p.sessionId, p.reason, p.killSwitchReason, p.startedAt, false)
               }
@@ -657,6 +711,8 @@ export function createWmInputLease(options: WmInputLeaseOptions): WmInputLeaseHa
       escWatchSession = normalized
       lastActiveSession = normalized
       mouseDeadzoneState = null
+      lastHumanMouseAt = 0
+      lastSyntheticMouseAt = 0
       startCornerPollIfEnabled()
       return true
     },

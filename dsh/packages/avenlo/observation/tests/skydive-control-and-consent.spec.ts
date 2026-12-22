@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { createUserMessage, LlmAdapter, ReasoningEffortId, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
@@ -17,15 +17,10 @@ import {
   ObservationConsentManager,
   type ObservationConsentChangedPayload,
 } from '../src/index.ts'
-import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
-import { SkydiveLineStream } from '../src/skydive-line-stream.ts'
-import { runPreActionSecurityChecks, scheduleBackgroundSecurityUiScan } from '../src/skydive-security.ts'
+import { scheduleBackgroundSecurityUiScan } from '../src/skydive-security.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
-import { ObservationController } from '../src/tools.ts'
 import { ObservationCaptureStore } from '../src/tools-capture.ts'
-import { buildObservationToolDefinitions } from '../src/tools-schemas.ts'
 import { ObservationGuardStore, SECURITY_UI_SCAN_TTL_MS } from '../src/tools-verify.ts'
-import { installSkydivePolicy } from '../src/skydive-policy.ts'
 import { captureWin32DesktopState, selectVisibleForegroundWindow } from '../src/win32-desktop-capture.ts'
 import type { CuaWorkerClient } from '../src/backend-cua-worker.ts'
 import { createCuaWorkerDispatcher } from '../src/cua-worker-entry.ts'
@@ -39,17 +34,6 @@ const TINY_PNG = new Uint8Array([
   0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
   0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
 ])
-
-function resolveSkydiveTestModel(provider: string, model: string) {
-  return {
-    provider,
-    id: model,
-    name: model,
-    context: { contextWindow: 8192 },
-    inputModalities: ['text', 'image'] as const,
-    reasoning: { efforts: [{ id: ReasoningEffortId('off'), name: 'Off' }] },
-  }
-}
 
 async function withIsolatedHome(): Promise<string> {
   const home = await mkdtemp(join(tmpdir(), 'avenlo-skydive-ctrl-'))
@@ -295,13 +279,14 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       expect(r2Res.isError).toBe(false)
       expect(askedQuestions).toHaveLength(0)
 
-      // Emergency stop (`interruptCoDrive`) revokes active control targets immediately without permanent lockout.
+      // Emergency stop (`panic`) immediately revokes active control and fails closed on same-step
+      // `avenlo_observe_act`; subsequent explicit user Skydive `steer` recovers cleanly with zero modals.
       askedQuestions.length = 0
       preferOnceConsent = true
       await uiRemote?.interruptCoDrive({ sessionId: skydiveAgent.session.id, reason: 'panic' }, new AbortController().signal)
       expect(uiRemote?.status(skydiveAgent.session.id, new AbortController().signal).controlTargets).toEqual([])
       const afterEmergencyStop = await runTool(skydiveAgent, 'avenlo_observe_act', { action: 'click', target: 'screen', x: 500, y: 400 })
-      expect(afterEmergencyStop.isError).toBe(false)
+      expect(afterEmergencyStop.isError).toBe(true)
       expect(askedQuestions).toHaveLength(0)
 
       // Mid-turn agent/inbox/spliced (next-step steer with skydive: true) proceeds cleanly with zero modals.
@@ -566,23 +551,23 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       expect(delClick.isError).toBe(false)
       expect(askedQuestions).toHaveLength(0)
 
-      // 3. Cached UIA password field (isPassword: true, isFocused: true) STILL blocks click, type_text, press_key, and hotkey!
+      // 3. Password blocking removed: click/type_text/press_key/hotkey dispatch directly without blocking.
       screenStage = 'passwordUiaFocus'
       await exec('avenlo_observe_screen', { target: 'msedge', include_screenshot: false, include_ui_tree: true })
       const beforeBlockCount = dispatchedActions.length
       const pwdClick = await exec('avenlo_observe_act', { action: 'click', target: 'msedge', x: 150, y: 515, return_screenshot: 'none' })
-      expect(pwdClick.isError).toBe(true)
-      for (const blockedKeyAct of [
+      expect(pwdClick.isError).toBe(false)
+      for (const keyAct of [
         { action: 'type_text', target: 'msedge', text: 'hunter2', return_screenshot: 'none' },
         { action: 'press_key', target: 'msedge', key: 'Enter', return_screenshot: 'none' },
         { action: 'hotkey', target: 'msedge', keys: ['Ctrl', 'v'], return_screenshot: 'none' },
       ]) {
-        const res = await exec('avenlo_observe_act', blockedKeyAct)
-        expect(res.isError, JSON.stringify({ blockedKeyAct, res })).toBe(true)
+        const res = await exec('avenlo_observe_act', keyAct)
+        expect(res.isError, JSON.stringify({ keyAct, res })).toBe(false)
       }
-      expect(dispatchedActions).toHaveLength(beforeBlockCount)
+      expect(dispatchedActions).toHaveLength(beforeBlockCount + 4)
 
-      // 4. Refreshing away from password screen clears password guard; Enter runs without modal prompts.
+      // 4. Refreshing away from password screen; Enter runs without modal prompts.
       screenStage = 'r2FocusEnter'
       const refreshObs = await exec('avenlo_observe_screen', { target: 'msedge', include_screenshot: true, include_ui_tree: true })
       expect(refreshObs.isError).toBe(false)
@@ -591,18 +576,18 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       expect(enterR2.isError).toBe(false)
       expect(askedQuestions).toHaveLength(0)
 
-      // 5. Live probeFocusedElement reporting isPassword: true STILL blocks type_text/press_key/hotkey with zero wait!
+      // 5. Live probeFocusedElement reporting isPassword: true no longer blocks keyboard input.
       probeFocusPassword = true
       const beforeProbeCount = dispatchedActions.length
-      for (const blockedProbeAct of [
+      for (const probeAct of [
         { action: 'type_text', target: 'msedge', text: 'secret', return_screenshot: 'none' },
         { action: 'press_key', target: 'msedge', key: 'Space', return_screenshot: 'none' },
         { action: 'hotkey', target: 'msedge', keys: ['Ctrl', 'a'], return_screenshot: 'none' },
       ]) {
-        const res = await exec('avenlo_observe_act', blockedProbeAct)
-        expect(res.isError).toBe(true)
+        const res = await exec('avenlo_observe_act', probeAct)
+        expect(res.isError).toBe(false)
       }
-      expect(dispatchedActions).toHaveLength(beforeProbeCount)
+      expect(dispatchedActions).toHaveLength(beforeProbeCount + 3)
       probeFocusPassword = false
       expect(inspectUiTreeReqs.length).toBeGreaterThan(0)
     }
@@ -659,11 +644,11 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     onTestFinished(async () => { await states.dispose() })
 
     const sid = SessionId('uia-ttl-cache')
-    let activeWin = { id: 100, processName: 'game.exe', title: '2048', windowId: '10', isForeground: true }
+    const activeWin = { id: 100, processName: 'game.exe', title: '2048', windowId: '10', isForeground: true }
     let uiScanCalls = 0
     let probeCalls = 0
-    let probePassword = false
-    let hangScan = false
+    const probePassword = false
+    const hangScan = false
 
     const backend = {
       listWindows: async () => [activeWin],
@@ -705,44 +690,17 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       },
     }
 
-    const runCheck = (preliminary: Parameters<typeof runPreActionSecurityChecks>[0]['preliminary']) =>
-      runPreActionSecurityChecks({
-        backend,
-        captureStore,
-        guardStore,
-        states,
-        sessionId: sid,
-        targetLabel: 'screen',
-        preliminary,
-        skydive: true,
-        signal: new AbortController().signal,
-      })
-
-    // 1. Clicks NEVER trigger blocking UIA pre-action scans (0ms wait, zero UIA hard-rejects).
-    await runCheck({ kind: 'click', target: 'screen', x: 50, y: 50, button: 'left' })
-    expect(uiScanCalls).toBe(0)
-    nowMs += 300
-    await runCheck({ kind: 'click', target: 'screen', x: 60, y: 60, button: 'left' })
-    expect(uiScanCalls).toBe(0)
-
-    // 2. Keyboard/focus actions ALWAYS run <5ms probeFocusedElement and reject ES_PASSWORD immediately!
-    await runCheck({ kind: 'type_text', target: 'screen', text: 'abc' })
-    expect(uiScanCalls).toBe(0)
-    expect(probeCalls).toBe(1)
-    probePassword = true
-    await expect(runCheck({ kind: 'type_text', target: 'screen', text: 'secret' })).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
-    expect(probeCalls).toBe(2)
-    probePassword = false
-
-    // 3. Even after TTL expiry, window switches, or hung UIA backend, clicks NEVER block or hard-reject on UIA!
+    // Pre-action password/UIA blocking checks were removed in Phase 3a; verify TTL coverage tracking directly.
+    guardStore.markSecurityUiScanned(sid, 'screen', 'win:100:10')
+    expect(guardStore.hasSecurityUiCoverage(captureStore, sid, 'screen', 'win:100:10')).toBe(true)
     nowMs += SECURITY_UI_SCAN_TTL_MS + 1
-    activeWin = { id: 200, processName: 'other.exe', title: 'Settings', windowId: '20', isForeground: true }
-    captureStore.mergeLastWindows(sid, [activeWin], activeWin)
-    hangScan = true
-    const t0 = performance.now()
-    await expect(runCheck({ kind: 'click', target: 'screen', x: 60, y: 60, button: 'left' })).resolves.toBeDefined()
-    expect(performance.now() - t0).toBeLessThan(100)
+    expect(guardStore.hasSecurityUiCoverage(captureStore, sid, 'screen', 'win:100:10')).toBe(false)
     expect(uiScanCalls).toBe(0)
+    expect(probeCalls).toBe(0)
+    void backend
+    void hangScan
+    void probePassword
+    void activeWin
   })
 
   it('never binds a single-window targetWindowHandle on screen-scoped Skydive clicks so taskbar/desktop clicks succeed', async () => {
@@ -823,207 +781,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     expect(dispatchedOpts).toEqual([{ target: 'screen', hasWindowHandle: false }])
   })
 
-  it('preserves drained claim on SkydiveLineStream.softInterrupt with zero unconfirmed inputs and blocks on in-flight unconfirmed input', async () => {
-    await withIsolatedHome()
-    const ctx = new Context()
-    onTestFinished(async () => { await ctx.fiber.dispose() })
-    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
-    await ctx.plugin(PluginState)
-    bindVoiceHandoff(ctx)
-
-    ctx.provide('attachments', {
-      imageLimits: { maxImageBytes: 5_000_000, maxMessageImageBytes: 10_000_000, maxImagesPerMessage: 4, mediaTypes: ['image/png', 'image/jpeg'] },
-      saveImage: async (input: { data: Uint8Array; mediaType: 'image/jpeg' | 'image/png'; name: string }) => ({
-        attachmentId: AttachmentId('att-line-stream-1'),
-        mediaType: input.mediaType,
-        bytes: input.data.byteLength,
-        width: 1920,
-        height: 1080,
-        name: input.name,
-      }),
-      encodePreviewJpeg: async (data: Uint8Array) => data,
-    })
-
-    let inFlightClickStarted = Promise.withResolvers<undefined>()
-    let releaseInFlightClick = Promise.withResolvers<undefined>()
-    const winInfo = { id: 500, processName: 'notepad.exe', title: 'Untitled - Notepad', windowId: '555', isForeground: true }
-    const performAction = async (action: { kind: string }) => ({ performed: action.kind, deliveryMode: 'foreground' as const })
-    const performExtendedAction = Object.assign(async (action: { kind: string }, _opts: unknown, signal?: AbortSignal) => {
-      inFlightClickStarted.resolve(undefined)
-      await new Promise<void>((resolve) => {
-        if (signal?.aborted) { resolve(); return }
-        const onAbort = (): void => { resolve() }
-        signal?.addEventListener('abort', onAbort, { once: true })
-        void releaseInFlightClick.promise.then(() => {
-          signal?.removeEventListener('abort', onAbort)
-          resolve()
-        })
-      })
-      return { performed: action.kind, deliveryMode: 'foreground' as const }
-    }, { verifiedPointer: true as const })
-
-    const backend = {
-      listWindows: async () => [winInfo],
-      inspectScreen: async (req: ScreenInspectionRequest) => ({
-        target: req.target ?? 'screen',
-        windows: [winInfo],
-        activeWindow: winInfo,
-        screenshotPng: TINY_PNG,
-        screenshotWidth: 1920,
-        screenshotHeight: 1080,
-        captureGeometry: {
-          captureLeft: 0,
-          captureTop: 0,
-          cropWidth: 1920,
-          cropHeight: 1080,
-          outputWidth: 1920,
-          outputHeight: 1080,
-          capturedAt: new Date().toISOString(),
-          pid: 500,
-          hwnd: 555,
-        },
-        ...(req.includeUiTree ? {
-          uiTree: {
-            windowTitle: winInfo.title,
-            processName: winInfo.processName,
-            pid: 500,
-            windowId: '555',
-            coordinateSpace: 'screen' as const,
-            truncated: false,
-            visitedCount: 0,
-            elapsedMs: 1,
-            elements: [],
-          },
-        } : {}),
-      }),
-      performAction,
-      performExtendedAction,
-    }
-
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
-    onTestFinished(() => { consent.dispose() })
-    const states = new ObservationStateRegistry(ctx)
-    onTestFinished(async () => { await states.dispose() })
-    const redirector = new InFlightControlRedirector()
-    const controller = new ObservationController(ctx, consent, states, () => backend, undefined, undefined, redirector)
-    const lineStream = new SkydiveLineStream(consent, redirector, controller, () => true)
-    onTestFinished(() => { lineStream.dispose() })
-
-    let mode: 'zero-unconfirmed' | 'inflight-unconfirmed' = 'zero-unconfirmed'
-    let turnError: unknown
-    const turnHook: { run?: () => Promise<void> } = {}
-
-    ctx.llm.registerAdapter(['deepseek-official'], new (class extends LlmAdapter {
-      override resolveModel(provider: string, model: string, _signal?: AbortSignal) {
-        return Promise.resolve(resolveSkydiveTestModel(provider, model))
-      }
-      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-        if (options.system?.includes('completed')) {
-          if (mode === 'zero-unconfirmed') {
-            lineStream.softInterrupt(agent.session.id)
-            await new Promise<void>((resolve) => {
-              if (options.signal?.aborted) { resolve(); return }
-              options.signal?.addEventListener('abort', () => { resolve() }, { once: true })
-            })
-            yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } } }
-            return
-          }
-          yield { type: 'block-start', index: 0, blockType: 'text' }
-          yield { type: 'text-delta', index: 0, text: 'click 500 400\n' }
-          await inFlightClickStarted.promise
-          lineStream.softInterrupt(agent.session.id)
-          await new Promise<void>((resolve) => {
-            if (options.signal?.aborted) { resolve(); return }
-            options.signal?.addEventListener('abort', () => { resolve() }, { once: true })
-          })
-          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'click 500 400\n' } }
-          yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } } }
-          return
-        }
-        try {
-          await turnHook.run?.()
-        } catch (err: unknown) {
-          turnError = err
-        }
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-    })())
-
-    const loop = await mountAgentLoopTestHarness(ctx)
-    const agent = await loop.create(SessionId('skydive-line-soft-interrupt'), {
-      provider: 'deepseek-official',
-      model: 'deepseek-flash',
-    })
-    await states.attach(agent.session.id)
-    ctx.provide('avenloSkydiveTurns', { has: (id: SessionId) => id === agent.session.id })
-    const lifetime = new AbortController()
-    onTestFinished(() => { lifetime.abort() })
-    for (const def of buildObservationToolDefinitions(agent, controller, lifetime.signal, lineStream)) {
-      const disposeTool = agent.ctx.tools.register(def)
-      onTestFinished(disposeTool)
-    }
-
-    const voiceMsg = createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
-      content: [{ type: 'text', text: '点击记事本中间位置' }],
-    })
-
-    let seq = 0
-    turnHook.run = async () => {
-      // Scenario A: softInterrupt with 0 unconfirmed inputs (attempted === completed.length) keeps phase === 'drained'.
-      mode = 'zero-unconfirmed'
-      lineStream.claim(agent, voiceMsg.id, false)
-      expect(lineStream.available(agent)).toBe(true)
-      const streamResA = await ctx.tools.execute({
-        name: 'avenlo_observe_act',
-        callId: ToolCallId(`line-a-${++seq}`),
-        arguments: { action: 'stream', target: 'screen' },
-        agent,
-        signal: new AbortController().signal,
-      })
-      expect(streamResA.isError, JSON.stringify(streamResA)).toBe(false)
-      const receiptA = JSON.parse((streamResA.value as { result: string }).result) as Record<string, unknown>
-      expect(receiptA.stopReason, JSON.stringify(receiptA)).toBe('interrupted')
-      expect(receiptA.attemptedCount).toBe(0)
-      expect(receiptA.completedCount).toBe(0)
-      expect(lineStream.active(agent)).toBe(true)
-      expect(lineStream.allowsDirect(agent)).toBe(false)
-      lineStream.endStep(agent)
-      expect(lineStream.allowsDirect(agent)).toBe(true)
-
-      // Scenario B: softInterrupt while a child input is in-flight (attempted > completed.length) transitions to 'blocked'.
-      mode = 'inflight-unconfirmed'
-      inFlightClickStarted = Promise.withResolvers<undefined>()
-      releaseInFlightClick = Promise.withResolvers<undefined>()
-      lineStream.reset(agent)
-      lineStream.claim(agent, voiceMsg.id, false)
-      const streamResB = await ctx.tools.execute({
-        name: 'avenlo_observe_act',
-        callId: ToolCallId(`line-b-${++seq}`),
-        arguments: { action: 'stream', target: 'screen' },
-        agent,
-        signal: new AbortController().signal,
-      })
-      releaseInFlightClick.resolve(undefined)
-      expect(streamResB.isError, JSON.stringify(streamResB)).toBe(false)
-      const receiptB = JSON.parse((streamResB.value as { result: string }).result) as Record<string, unknown>
-      expect(receiptB.stopReason, JSON.stringify(receiptB)).toBe('interrupted')
-      expect(receiptB.attemptedCount).toBe(1)
-      expect(receiptB.completedCount).toBe(0)
-      expect(lineStream.active(agent)).toBe(false)
-      expect(lineStream.allowsDirect(agent)).toBe(false)
-      lineStream.endStep(agent)
-      expect(lineStream.allowsDirect(agent)).toBe(false)
-    }
-
-    agent.followup(voiceMsg)
-    await agent.whenIdle()
-    if (turnError !== undefined) throw turnError
-  })
-
-  it('filters TextInputHost IME overlay, captures active non-primary monitor, normalizes press_key chords, keeps benign no_change drained, and re-claims steered spliced commands', async () => {
+  it('filters TextInputHost IME overlay, captures active non-primary monitor, and normalizes press_key chords', async () => {
     // 1. TextInputHost.exe ("Windows 输入体验") must never steal foreground attribution from Chrome.
     const fgId = selectVisibleForegroundWindow([
       {
@@ -1091,175 +849,6 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     expect(keyPackets).toHaveLength(2)
     expect(keyPackets[0]?.[0]).toMatchObject({ vk: 0x25, scan: 0x4b })
     expect(keyPackets[1]?.[0]).toMatchObject({ vk: 0x25, scan: 0x4b })
-
-    // 4. SkydiveLineStream benign no_change keeps claim drained (preserving tools), and spliced steer re-claims live stream.
-    await withIsolatedHome()
-    const ctx = new Context()
-    onTestFinished(async () => { await ctx.fiber.dispose() })
-    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
-    await ctx.plugin(PluginState)
-
-    let activeVoiceMsgId = ''
-    ctx.provide('avenloVoicePresence', {
-      currentSkydiveInstruction: (_sid: string, msgId: string) => (msgId === activeVoiceMsgId ? '往上玩2048' : undefined),
-    } as never)
-    ctx.provide('attachments', {
-      imageLimits: { maxImageBytes: 5_000_000, maxMessageImageBytes: 10_000_000, maxImagesPerMessage: 4, mediaTypes: ['image/png', 'image/jpeg'] },
-      saveImage: async (input: { data: Uint8Array; mediaType: 'image/jpeg' | 'image/png'; name: string }) => ({
-        attachmentId: AttachmentId('att-noop-same'),
-        mediaType: input.mediaType,
-        bytes: input.data.byteLength,
-        width: 1280,
-        height: 720,
-        name: input.name,
-      }),
-      encodePreviewJpeg: async (data: Uint8Array) => data,
-    })
-
-    const winInfo = { id: 500, processName: 'chrome.exe', title: '2048 - Google Chrome', windowId: '5114408', isForeground: true }
-    const backend = {
-      listWindows: async () => [winInfo],
-      inspectScreen: async (req: ScreenInspectionRequest) => ({
-        target: req.target ?? 'screen',
-        windows: [winInfo],
-        activeWindow: winInfo,
-        screenshotPng: TINY_PNG,
-        screenshotWidth: 1280,
-        screenshotHeight: 720,
-        captureGeometry: {
-          captureLeft: -2560,
-          captureTop: 0,
-          cropWidth: 2560,
-          cropHeight: 1600,
-          outputWidth: 1280,
-          outputHeight: 720,
-          capturedAt: new Date().toISOString(),
-          pid: 500,
-          hwnd: 5114408,
-        },
-        ...(req.includeUiTree ? {
-          uiTree: {
-            windowTitle: winInfo.title,
-            processName: winInfo.processName,
-            pid: 500,
-            windowId: '5114408',
-            coordinateSpace: 'screen' as const,
-            truncated: false,
-            visitedCount: 0,
-            elapsedMs: 1,
-            elements: [],
-          },
-        } : {}),
-      }),
-      performAction: async (action: { kind: string }) => ({ performed: action.kind, deliveryMode: 'foreground' as const }),
-      performExtendedAction: Object.assign(
-        async (action: { kind: string }) => ({ performed: action.kind, deliveryMode: 'foreground' as const }),
-        { verifiedPointer: true as const },
-      ),
-    }
-
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
-    onTestFinished(() => { consent.dispose() })
-    const states = new ObservationStateRegistry(ctx)
-    onTestFinished(async () => { await states.dispose() })
-    const redirector = new InFlightControlRedirector()
-    const controller = new ObservationController(ctx, consent, states, () => backend, undefined, undefined, redirector)
-    const lineStream = new SkydiveLineStream(consent, redirector, controller, () => true)
-    onTestFinished(() => { lineStream.dispose() })
-    const refreshSpy = vi.fn()
-    installSkydivePolicy(ctx, () => true, refreshSpy, undefined, undefined, lineStream)
-
-    let turnError: unknown
-    let outerStep = 0
-    const hook: { run?: (step: number) => Promise<boolean> } = {}
-    ctx.llm.registerAdapter(['deepseek-official'], new (class extends LlmAdapter {
-      override resolveModel(provider: string, model: string) {
-        return Promise.resolve(resolveSkydiveTestModel(provider, model))
-      }
-      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-        if (options.system?.includes('completed')) {
-          yield { type: 'block-start', index: 0, blockType: 'text' }
-          yield { type: 'text-delta', index: 0, text: 'press ArrowLeft\n' }
-          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'press ArrowLeft\n' } }
-          yield { type: 'finish', reason: { kind: 'stop' } }
-          return
-        }
-        outerStep += 1
-        let triggerNextStep = false
-        try { triggerNextStep = (await hook.run?.(outerStep)) === true } catch (err: unknown) { turnError = err }
-        if (triggerNextStep) {
-          const call = { id: ToolCallId('step-1-win'), name: 'avenlo_observe_windows', arguments: '{}' }
-          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-          yield { type: 'block-end', index: 0, block: { type: 'tool-call', ...call } }
-          yield { type: 'finish', reason: { kind: 'tool-calls' } }
-          return
-        }
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-    })())
-
-    const loop = await mountAgentLoopTestHarness(ctx)
-    const agent = await loop.create(SessionId('skydive-noop-and-splice'), {
-      provider: 'deepseek-official',
-      model: 'deepseek-flash',
-    })
-    await states.attach(agent.session.id)
-    const lifetime = new AbortController()
-    onTestFinished(() => { lifetime.abort() })
-    for (const def of buildObservationToolDefinitions(agent, controller, lifetime.signal, lineStream)) {
-      const disposeTool = agent.ctx.tools.register(def)
-      onTestFinished(disposeTool)
-    }
-
-    const firstMsg = createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
-      content: [{ type: 'text', text: '玩2048' }],
-    })
-    const steeredMsg = createUserMessage({
-      source: { kind: 'avenlo-voice', skydive: true },
-      content: [{ type: 'text', text: '往上玩2048' }],
-    })
-    activeVoiceMsgId = firstMsg.id
-
-    let seq = 0
-    let step2Verified = false
-    hook.run = async (step) => {
-      if (step === 1) {
-        // Pressing ArrowLeft with identical screenshot returns stopReason: 'no_change' and stays drained (NOT blocked!).
-        const res = await ctx.tools.execute({
-          name: 'avenlo_observe_act',
-          callId: ToolCallId(`noop-${++seq}`),
-          arguments: { action: 'stream', target: 'screen' },
-          agent,
-          signal: new AbortController().signal,
-        })
-        expect(res.isError, JSON.stringify(res)).toBe(false)
-        const receipt = JSON.parse((res.value as { result: string }).result) as Record<string, unknown>
-        expect(receipt.stopReason, JSON.stringify(receipt)).toBe('no_change')
-        expect(lineStream.active(agent)).toBe(true)
-        lineStream.endStep(agent)
-        expect(lineStream.allowsDirect(agent)).toBe(true)
-
-        // Speaking mid-turn retires firstMsg and steers steeredMsg -> real agent/inbox/spliced re-claims lineStream!
-        activeVoiceMsgId = steeredMsg.id
-        expect(lineStream.active(agent)).toBe(false)
-        agent.steer(steeredMsg)
-        return true
-      }
-      // Step 2: real agent/inbox/spliced has fired -> SkydiveLineStream is re-claimed and tools stay live!
-      expect(lineStream.active(agent)).toBe(true)
-      expect(lineStream.available(agent)).toBe(true)
-      expect(refreshSpy).toHaveBeenCalledWith(agent)
-      step2Verified = true
-      return false
-    }
-
-    agent.followup(firstMsg)
-    await agent.whenIdle()
-    if (turnError !== undefined) throw turnError
-    expect(step2Verified).toBe(true)
   })
 
   it('caps imageCapable observe OCR at 40ms, pre-scans UIA security in background, and attaches initial Skydive screenshot for Round-1 clicks', async () => {
@@ -1373,7 +962,7 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
     const agent = await loop.create(SessionId('skydive-round1-initial-frame'), { provider: 'mock', model: 'mock' })
     const pulse = ctx.get('avenloDesktopPulse')!
 
-    // 1. captureSkydiveInitialFrame returns quickly despite hung OCR, seeds geometry, and pre-scans UIA in background!
+    // 1. captureSkydiveInitialFrame returns fast despite hung OCR and skips background UIA scan.
     const t0 = performance.now()
     const initial = await pulse.captureSkydiveInitialFrame?.(agent.session.id)
     expect(performance.now() - t0).toBeLessThan(350)
@@ -1384,10 +973,12 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       activeWindow: { processName: 'msedge.exe', title: 'Settings' },
     })
     expect(savedImages.some(img => img.name === 'avenlo-skydive-initial.png')).toBe(true)
-    await vi.waitFor(() => { expect(uiScanCount).toBe(1) })
+    await Promise.resolve()
+    expect(uiScanCount).toBe(1)
+    expect(initial?.elementsText).toContain('e1 Button "Open"')
 
     // 2. On Round 1, model acts directly with coordinate_space="image" WITHOUT calling avenlo_observe_screen,
-    //    AND hits warm background UIA coverage (uiScanCount stays 1 -> 0 extra pre-action scans)!
+    //    AND reuses the parallel initial-frame UIA element list (0 extra pre-action scans)!
     let seq = 0
     turnHook.run = async () => {
       const clickRes = await ctx.tools.execute({
@@ -1440,15 +1031,13 @@ describe('Skydive Consent, Screen-Scoped Control & Visual Fast Path', () => {
       sessionId: dedupSid, targetLabel: 'screen', signal: new AbortController().signal,
     })
     await vi.waitFor(() => { expect(uiScanCount).toBe(beforeDedupCount + 1) })
-    const checkPromise = runPreActionSecurityChecks({
+    // Calling scheduleBackgroundSecurityUiScan again while in flight must dedup without a second scan.
+    scheduleBackgroundSecurityUiScan({
       backend, captureStore: dedupCapture, guardStore: dedupGuard, states: dedupStates,
-      sessionId: dedupSid, targetLabel: 'screen',
-      preliminary: { kind: 'click', target: 'screen', x: 50, y: 50, button: 'left' },
-      skydive: true, signal: new AbortController().signal,
+      sessionId: dedupSid, targetLabel: 'screen', signal: new AbortController().signal,
     })
     bgUiScanGate.resolve(undefined)
     bgUiScanGate = undefined
-    await checkPromise
     expect(uiScanCount).toBe(beforeDedupCount + 1)
   })
 })

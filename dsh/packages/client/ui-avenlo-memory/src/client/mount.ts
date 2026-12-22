@@ -1,3 +1,4 @@
+import { createQqRemoteBridge } from './qq/qq-remote-bridge.ts'
 /** Source-safe boundary between generated Remote contributions and the UI. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
@@ -32,26 +33,11 @@ import type {
 import type { MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import { NS, en, zh } from './locales.ts'
 import type {
-  CompanionAttentionEscalation,
-  CompanionDailyBriefingCue,
-  CompanionDailyBriefingItem,
-  CompanionDailyBriefingSource,
-  CompanionExtendedPetAction,
-  CompanionHumanActions,
-  CompanionLearningHighlight,
-  CompanionLifeHeroSnapshot,
-  CompanionPetDigestItem,
-  CompanionProactiveBudgetPatch,
-  CompanionRelationshipMilestone,
-  CompanionRelationshipStageId,
-  CompanionRelationshipSummary,
-  CompanionRootSessionOption,
-  CompanionTeachingStyle,
-  MemoryChangeSubscription,
-  MemoryDueStudyReviewItem,
-  MemoryEntryInjected,
-  MemoryOwnerInjected,
-  MemoryPendingSuggestionsSummary,
+  CompanionAttentionEscalation, CompanionDailyBriefingCue, CompanionDailyBriefingItem, CompanionDailyBriefingSource,
+  CompanionExtendedPetAction, CompanionHumanActions, CompanionLearningHighlight, CompanionLifeHeroSnapshot,
+  CompanionPetDigestItem, CompanionProactiveBudgetPatch, CompanionRelationshipMilestone, CompanionRelationshipStageId,
+  CompanionRelationshipSummary, CompanionRootSessionOption, CompanionTeachingStyle, MemoryChangeSubscription,
+  MemoryDueStudyReviewItem, MemoryEntryInjected, MemoryOwnerInjected, MemoryPendingSuggestionsSummary,
   MemorySettingsInjected, PersonalTodo, PersonalTodoActions,
 } from './types.ts'
 import { bindMemoryV4EntryActions } from './v4-actions.ts'
@@ -1938,7 +1924,9 @@ function humanCompanionActions(ctx: Context, liveExpression?: LiveExpressionTrac
     await callOptionalMethod(remote, 'generateLifeSilently', kind, date, signal)
     return true
   }
+  const qqRemote = createQqRemoteBridge(ctx, () => { callBestEffort(ctx.logger, 'qq.panicSilent', optionalCompanion(ctx), 'setSilent', undefined, true) })
   return {
+    ...(qqRemote === undefined ? {} : { qqRemote }),
     readDayPlan: async (date, signal) => unwrapDynamicReply(await companion().readDayPlan(date, signal)),
     applyLife: async (command, signal) => { unwrapDynamicReply(await companion().applyLife(command, signal)) },
     configureAutoSchedule: async (enabled, sessionId, signal) =>

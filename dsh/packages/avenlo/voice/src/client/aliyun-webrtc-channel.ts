@@ -5,6 +5,7 @@
  * @module @deepseek-ai/dsh-avenlo-voice/src/client/aliyun-webrtc-channel
  */
 import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { LiveVideoTelemetry } from './api.js'
 import { logAudioFallback } from './audio-utils.js'
 
 const MAX_BUFFERED_INBOUND_EVENTS = 64
@@ -28,6 +29,202 @@ export interface WebRtcDataChannelHandlers {
   readonly onFirstOpen: (label: string, origin: WebRtcChannelOrigin) => void
   readonly onMessage: (rawJson: string) => void
   readonly onAllClosed: (reason: string) => void
+}
+
+/** Normalized `[0..1]` active desktop content rect inside an encoded WebRTC frame. */
+export interface ClientWebRtcEncodedContentRect {
+  readonly left: number
+  readonly top: number
+  readonly width: number
+  readonly height: number
+}
+
+/** Client-side WebRTC stream viewport metadata queried from the Electron preload bridge. */
+export interface ClientWebRtcStreamViewport {
+  readonly displayId: string
+  readonly physicalBounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly logicalBounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly dpiScale: number
+  readonly captureEpoch: number
+  readonly encodedFrameSize?: { readonly width: number; readonly height: number }
+  readonly encodedContentRect?: ClientWebRtcEncodedContentRect
+}
+
+/** Compute aspect-preserving H.264 `MediaTrackConstraints` so 16:10 displays keep native ratio without 16:9 distortion. */
+export function computeAspectPreservingVideoConstraints(
+  nativeWidth: number,
+  nativeHeight: number,
+  options: { readonly idealWidth?: number; readonly maxWidth?: number; readonly maxHeight?: number; readonly maxFps?: number } = {},
+): MediaTrackConstraints | undefined {
+  if (!Number.isFinite(nativeWidth) || nativeWidth <= 0 || !Number.isFinite(nativeHeight) || nativeHeight <= 0) {
+    return undefined
+  }
+  const idealWidth = options.idealWidth ?? 1280
+  const maxWidth = options.maxWidth ?? 1920
+  const maxHeight = options.maxHeight ?? 1200
+  const aspect = nativeWidth / nativeHeight
+  let targetW = Math.min(nativeWidth, idealWidth)
+  let targetH = targetW / aspect
+  if (targetH > maxHeight) {
+    targetH = maxHeight
+    targetW = targetH * aspect
+  }
+  const evenW = Math.max(2, Math.min(maxWidth, Math.round(targetW / 2) * 2))
+  const evenH = Math.max(2, Math.min(maxHeight, Math.round(targetH / 2) * 2))
+  return {
+    width: { ideal: evenW, max: maxWidth },
+    height: { ideal: evenH, max: maxHeight },
+    aspectRatio: { ideal: Number(aspect.toFixed(6)) },
+    ...(options.maxFps === undefined ? {} : { frameRate: { ideal: options.maxFps, max: options.maxFps } }),
+  }
+}
+
+/** Enrich a bound desktop viewport with actual encoded frame dimensions and pillarbox/letterbox un-padding rect. */
+export function enrichViewportWithEncodedAspect(
+  viewport: ClientWebRtcStreamViewport | undefined,
+  encodedWidth: number | undefined,
+  encodedHeight: number | undefined,
+): ClientWebRtcStreamViewport | undefined {
+  if (
+    viewport === undefined
+    || encodedWidth === undefined || !Number.isFinite(encodedWidth) || encodedWidth <= 0
+    || encodedHeight === undefined || !Number.isFinite(encodedHeight) || encodedHeight <= 0
+  ) {
+    return viewport
+  }
+  const encW = Math.round(encodedWidth)
+  const encH = Math.round(encodedHeight)
+  const physAspect = viewport.physicalBounds.width / viewport.physicalBounds.height
+  const encAspect = encW / encH
+  let rect: ClientWebRtcEncodedContentRect = { left: 0, top: 0, width: 1, height: 1 }
+  if (Math.abs(physAspect - encAspect) / Math.max(physAspect, encAspect) > 0.01) {
+    if (encAspect > physAspect) {
+      const width = physAspect / encAspect
+      rect = { left: (1 - width) / 2, top: 0, width, height: 1 }
+    } else {
+      const height = encAspect / physAspect
+      rect = { left: 0, top: (1 - height) / 2, width: 1, height }
+    }
+  }
+  return {
+    ...viewport,
+    encodedFrameSize: { width: encW, height: encH },
+    encodedContentRect: rect,
+  }
+}
+
+/** Previous outbound video stats sample for delta FPS and bitrate calculation. */
+export interface OutboundVideoSample {
+  readonly bytesSent: number
+  readonly framesSent: number
+  readonly timestampMs: number
+}
+
+/**
+ * Extract real negotiated video codec, FPS, resolution, and bitrate telemetry from an `RTCStatsReport`.
+ */
+export function extractVideoTelemetryFromStats(
+  stats: Iterable<Record<string, unknown>>,
+  previous?: OutboundVideoSample,
+): { readonly telemetry: LiveVideoTelemetry; readonly sample: OutboundVideoSample } | undefined {
+  const codecs = new Map<string, string>()
+  let outbound: Record<string, unknown> | undefined
+  for (const report of stats) {
+    if (report.type === 'codec' && typeof report.id === 'string' && typeof report.mimeType === 'string') {
+      codecs.set(report.id, report.mimeType)
+    } else if (report.type === 'outbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+      outbound = report
+    }
+  }
+  if (outbound === undefined) return undefined
+  const bytesSent = typeof outbound.bytesSent === 'number' && Number.isFinite(outbound.bytesSent) ? outbound.bytesSent : 0
+  const framesSent = typeof outbound.framesSent === 'number' && Number.isFinite(outbound.framesSent) ? outbound.framesSent : 0
+  const timestampMs = typeof outbound.timestamp === 'number' && Number.isFinite(outbound.timestamp) ? outbound.timestamp : Date.now()
+  const dtMs = previous !== undefined && timestampMs > previous.timestampMs ? timestampMs - previous.timestampMs : 0
+  const reportedFps = typeof outbound.framesPerSecond === 'number' && Number.isFinite(outbound.framesPerSecond)
+    ? outbound.framesPerSecond
+    : undefined
+  const derivedFps = dtMs > 0 && framesSent >= (previous?.framesSent ?? 0)
+    ? ((framesSent - (previous?.framesSent ?? 0)) * 1000) / dtMs
+    : 0
+  const fps = Math.round((reportedFps ?? derivedFps) * 10) / 10
+  const bitrateKbps = dtMs > 0 && bytesSent >= (previous?.bytesSent ?? 0)
+    ? Math.round(((bytesSent - (previous?.bytesSent ?? 0)) * 8) / dtMs)
+    : 0
+  const rawMime = typeof outbound.codecId === 'string' ? codecs.get(outbound.codecId) : undefined
+  const codec = rawMime ? rawMime.replace(/^video\//iu, '').toUpperCase() : 'UNKNOWN'
+  const width = typeof outbound.frameWidth === 'number' && Number.isFinite(outbound.frameWidth) ? Math.round(outbound.frameWidth) : 0
+  const height = typeof outbound.frameHeight === 'number' && Number.isFinite(outbound.frameHeight) ? Math.round(outbound.frameHeight) : 0
+  return {
+    telemetry: {
+      transport: 'aliyun-webrtc',
+      codec,
+      fps,
+      width,
+      height,
+      bitrateKbps,
+      framesSent,
+      capturedAt: Date.now(),
+    },
+    sample: { bytesSent, framesSent, timestampMs },
+  }
+}
+
+type ClientViewportRect = {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+function readViewportRect(raw: unknown): ClientViewportRect | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  const { x, y, width, height } = raw
+  if (
+    typeof x !== 'number' || !Number.isFinite(x)
+    || typeof y !== 'number' || !Number.isFinite(y)
+    || typeof width !== 'number' || !Number.isFinite(width) || width <= 0
+    || typeof height !== 'number' || !Number.isFinite(height) || height <= 0
+  ) {
+    return undefined
+  }
+  return { x, y, width, height }
+}
+
+function parseClientWebRtcViewport(raw: unknown): ClientWebRtcStreamViewport | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  const displayId = typeof raw.displayId === 'string' && raw.displayId.trim().length > 0 ? raw.displayId.trim() : undefined
+  const physicalBounds = readViewportRect(raw.physicalBounds)
+  const logicalBounds = readViewportRect(raw.logicalBounds)
+  const dpiScale = typeof raw.dpiScale === 'number' && Number.isFinite(raw.dpiScale) && raw.dpiScale > 0 ? raw.dpiScale : undefined
+  const captureEpoch = typeof raw.captureEpoch === 'number' && Number.isFinite(raw.captureEpoch) && raw.captureEpoch >= 1
+    ? Math.trunc(raw.captureEpoch)
+    : undefined
+  if (
+    displayId === undefined
+    || physicalBounds === undefined
+    || logicalBounds === undefined
+    || dpiScale === undefined
+    || captureEpoch === undefined
+  ) {
+    return undefined
+  }
+  return { displayId, physicalBounds, logicalBounds, dpiScale, captureEpoch }
+}
+
+/** Query the bound WebRTC display viewport from the Electron preload bridge when running on Desktop. */
+export async function queryBoundDesktopViewport(): Promise<ClientWebRtcStreamViewport | undefined> {
+  const desktopBridge: unknown = Reflect.get(globalThis, 'dshDesktop')
+  if (!isPlainRecord(desktopBridge)) return undefined
+  const reader = (desktopBridge as { readonly displayMediaViewport?: () => Promise<unknown> }).displayMediaViewport
+  if (typeof reader !== 'function') return undefined
+  try {
+    const raw: unknown = await reader.call(desktopBridge)
+    return parseClientWebRtcViewport(raw)
+  } catch (error) {
+    logAudioFallback('WebRTC displayMediaViewport query skipped', error)
+    return undefined
+  }
 }
 
 /**

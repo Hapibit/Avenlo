@@ -14,7 +14,7 @@ export const DSP_CONSTANTS = {
   transientSlowTauSec: 0.035,
   transientMinEnvFloor: 1e-4,
   transientMinThresh: 0.012,
-  transientRatioThresh: 3.8,
+  transientRatioThresh: 4.8,
   transientMaxBurstSec: 0.012,
   transientClampRatio: 1.3,
   transientMinClamp: 0.005,
@@ -38,13 +38,14 @@ export const DSP_CONSTANTS = {
   speechPeakPreserveThresh: 0.45,
   speechBandLowHz: 300,
   speechBandHighHz: 3_400,
-  gateRmsThreshold: 0.0065,
-  gateSpeechRatioThreshold: 0.32,
-  gateTop3SnrMin: 2.8,
-  gateConfirmSec: 0.022,
+  gateRmsThreshold: 0.0055,
+  gateSpeechRatioThreshold: 0.28,
+  gateTop3SnrMin: 2.2,
+  gateConfirmSec: 0.016,
   gateHangoverSec: 0.32,
   gateAttackTauSec: 0.005,
   gateReleaseTauSec: 0.04,
+  gateFloor: 0.3,
   psdFloor: 1e-10,
 } as const
 
@@ -285,7 +286,7 @@ function createVoiceDspKernel(rawSampleRate) {
       inBuf[m + hopPos] = stage2; hopPos += 1
       if (hopPos >= m) { processStftHop(); targetGate = hangoverRemaining > 0 ? 1 : 0; gateCoeff = targetGate > gateGain ? attackAlpha : releaseAlpha }
       gateGain += (targetGate - gateGain) * gateCoeff
-      const rawOut = stftOut * (gateGain < 0.001 && targetGate === 0 ? 0 : gateGain)
+      const rawOut = stftOut * (${c.gateFloor} + (1 - ${c.gateFloor}) * gateGain)
       output[i] = rawOut > 1 ? 1 : rawOut < -1 ? -1 : rawOut >= -1 ? rawOut : 0
     }
   }

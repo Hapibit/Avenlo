@@ -391,6 +391,7 @@
       "@deepseek-ai/dsh-avenlo-pet/types": ["./packages/avenlo/pet/src/types.ts"],
       "@deepseek-ai/dsh-avenlo-pet/desktop": ["./packages/avenlo/pet/src/desktop.ts"],
       "@deepseek-ai/dsh-avenlo-pet/todo-constraints": ["./packages/avenlo/pet/src/todo-constraints.ts"],
+      "@deepseek-ai/dsh-avenlo-qq": ["./packages/avenlo/qq/src/index.ts"],
       "@deepseek-ai/dsh-client-ui-avenlo-pet": ["./packages/client/ui-avenlo-pet/src/index.ts"],
       "@deepseek-ai/dsh-client-ui-avenlo-pet/client": ["./packages/client/ui-avenlo-pet/src/client/index.ts"],
       "@deepseek-ai/dsh-client-ui-avenlo-pet/player": ["./packages/client/ui-avenlo-pet/src/client/player.ts"],

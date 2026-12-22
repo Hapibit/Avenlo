@@ -64,6 +64,8 @@ export function createGatedDefaultBackend(options: GatedDefaultBackendOptions): 
       ensureDefaultBackend().sampleWatchThumbnail?.(request, signal) ?? Promise.resolve(null),
     probeFocusedElement: (request, signal) =>
       ensureDefaultBackend().probeFocusedElement?.(request, signal) ?? Promise.resolve(null),
+    probePointElement: (request, signal) =>
+      ensureDefaultBackend().probePointElement?.(request, signal) ?? Promise.resolve(null),
     sampleRoiGrayscale: (x, y, radius, signal) =>
       ensureDefaultBackend().sampleRoiGrayscale?.(x, y, radius, signal) ?? Promise.resolve(null),
     verifyState: (input, signal) =>
@@ -138,6 +140,12 @@ export function maskBackendReadOnly(active: ObservationBackend): ObservationBack
       : {
         probeFocusedElement: (request, signal) =>
           active.probeFocusedElement?.(request, signal) ?? Promise.resolve(null),
+      }),
+    ...(active.probePointElement === undefined
+      ? {}
+      : {
+        probePointElement: (request, signal) =>
+          active.probePointElement?.(request, signal) ?? Promise.resolve(null),
       }),
     ...(active.sampleRoiGrayscale === undefined
       ? {}

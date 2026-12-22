@@ -81,6 +81,9 @@ describe('local attachment service', () => {
       const portraitJpeg = await service.encodePreviewJpeg(portraitPng, 240 * 1024)
       expect(portraitJpeg?.byteLength).toBeLessThanOrEqual(240 * 1024)
       expect(await sharp(portraitJpeg).metadata()).toMatchObject({ format: 'jpeg', width: 720, height: 1280 })
+      const qhdPng = await sharp({ create: { width: 2560, height: 1440, channels: 4, background: 'white' } }).png().toBuffer()
+      const qhdJpeg = await service.encodePreviewJpeg(qhdPng, 400 * 1024, 1708)
+      expect(await sharp(qhdJpeg).metadata()).toMatchObject({ format: 'jpeg', width: 1708, height: 961 })
       await expect(service.encodePreviewJpeg(png, 1)).resolves.toBeUndefined()
       expect(existsSync(service.root)).toBe(false)
     } finally {

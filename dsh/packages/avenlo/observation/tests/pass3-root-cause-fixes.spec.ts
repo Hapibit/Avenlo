@@ -102,15 +102,14 @@ describe('Pass 3 observation root-cause fixes', () => {
     while (cleanups.length > 0) await cleanups.pop()?.()
   })
 
-  it('keeps legacy R2 preview APIs returning null without dead backing maps', () => {
+  it('keeps ObservationConsentManager free of legacy R2 preview methods and backing maps', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     const consent = new ObservationConsentManager(ctx)
     cleanups.push(() => { consent.dispose() })
-    const sid = SessionId('sess-p3-consent')
 
-    expect(consent.getR2Preview(sid, 'any-token')).toBeNull()
-    expect(consent.currentR2Preview(sid)).toBeNull()
+    expect('getR2Preview' in consent).toBe(false)
+    expect('currentR2Preview' in consent).toBe(false)
     expect('r2Previews' in consent).toBe(false)
     expect('activeR2BySession' in consent).toBe(false)
     expect('r2SweepTimer' in consent).toBe(false)
@@ -240,7 +239,7 @@ describe('Pass 3 observation root-cause fixes', () => {
   it('keeps desktopTakeoverRequired latched fail-closed after the last watchCoDrive listener disconnects', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
     cleanups.push(() => { consent.dispose() })
     const states = new ObservationStateRegistry(ctx)
     cleanups.push(() => states.dispose())

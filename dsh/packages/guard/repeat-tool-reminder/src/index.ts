@@ -788,6 +788,7 @@ export function apply(ctx: Context, config: Config): void {
     // A direct `ctx.tools.execute()` caller has no model to remind and no id
     // to key on; only agent-loop calls participate.
     if (!exec.agent) return undefined
+    if (isSkydiveTurnActive(exec.agent)) return undefined
     if (!tracked(exec.name)) return undefined
 
     const canonical = canonicalize(exec.arguments)
@@ -961,7 +962,7 @@ export function apply(ctx: Context, config: Config): void {
     const reminder = observe(exec, result)
     const downstream = await next()
     let shellNotice: UserMessage | undefined
-    if (exec.agent !== undefined && tracked(exec.name)) {
+    if (exec.agent !== undefined && !isSkydiveTurnActive(exec.agent) && tracked(exec.name)) {
       const state = states.get(exec.agent)
       if (state !== undefined) {
         if (downstream.kind === 'block') {
@@ -1050,6 +1051,7 @@ export function apply(ctx: Context, config: Config): void {
     const decision = await next()
     if (
       (!contextPressureMeter && !tailTaskAnchor)
+      || isSkydiveTurnActive(agent)
       || decision.kind !== 'enter'
       || signal.aborted
       || (decision.messages.length === 0 && (step === 1 || messages.length > 0))

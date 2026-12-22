@@ -23,7 +23,6 @@ import { parseScreenScope } from './screen-target.ts'
 import {
   recordInspectionSecurityGuards,
   resolveSecurityWindowIdentity,
-  scheduleBackgroundSecurityUiScan,
   type SkydiveSecurityGuardSink,
 } from './skydive-security.ts'
 import type { ObservationStateRegistry } from './state.ts'
@@ -48,7 +47,9 @@ import type {
   OcrProvider,
   StableWindowHandle,
 } from './types.ts'
-import { assertSignalNotAborted, detectImageMediaType, waitWithAbortSignal } from './ui-tree-utils.ts'
+import { encodeBudgetFrame, resolveAttachmentOwner, SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
+import { commitSkydiveElements, fetchSkydiveElements } from './skydive-elements.ts'
+import { assertSignalNotAborted, waitWithAbortSignal } from './ui-tree-utils.ts'
 
 /** Screenshot return mode supported by fused `avenlo_observe_act` calls. */
 export type FusedScreenshotMode = 'none' | 'cruise' | 'standard'
@@ -140,7 +141,8 @@ function isWithinFusedOcrSecurityTtl(previous: CachedScreenshotEntry | undefined
 }
 
 interface AttachmentEncoderService {
-  encodePreviewJpeg?(bytes: Uint8Array, maxBytes: number): Promise<Uint8Array | undefined>
+  readonly imageLimits?: { readonly mediaTypes?: readonly string[] }
+  encodePreviewJpeg?(bytes: Uint8Array, maxBytes: number, maxSide?: number): Promise<Uint8Array | undefined>
   saveImage?(input: { readonly data: Uint8Array; readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; readonly name: string }): Promise<ImageAttachmentRef>
 }
 
@@ -173,27 +175,18 @@ export function resolveBatchInterKeyMs(rawMs: number | undefined, fallbackMs = 0
 
 /**
  * Determine whether a `batch` should perform fast step-level visual-change early stopping.
- * Enabled explicitly via `stop_on_no_change=true`, or automatically for Skydive multi-key batches
- * (`>= 2` pure `press_key` steps) unless explicitly disabled with `stop_on_no_change=false`.
+ * Enabled only when explicitly requested via `stop_on_no_change=true` and `steps.length >= 2`.
  * @param explicit - Explicit boolean flag from tool arguments.
  * @param skydive - Whether the current turn is a Skydive desktop turn.
  * @param steps - Validated atomic steps in the batch.
  * @returns `true` when step-level ROI/luma early stopping should guard the batch.
  */
-const NAVIGATION_EARLY_STOP_KEYS = new Set([
-  'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'up', 'down', 'left', 'right',
-  'pageup', 'pagedown', 'home', 'end', 'space', 'tab', 'enter', 'escape', 'backspace', 'delete',
-])
-
 export function shouldEnableBatchStopOnNoChange(
   explicit: boolean | undefined,
-  skydive: boolean,
+  _skydive: boolean,
   steps: readonly ObservationAtomicAction[],
 ): boolean {
-  return steps.length >= 2 && (
-    explicit ?? (skydive && steps.every(step => step.kind === 'press_key'
-      && NAVIGATION_EARLY_STOP_KEYS.has(step.key === ' ' ? 'space' : step.key.trim().toLowerCase())))
-  )
+  return steps.length >= 2 && explicit === true
 }
 
 /**
@@ -225,34 +218,7 @@ export interface FusedPostActionScreenshotOutcome {
   readonly fusedCaptureMs: number
   readonly fusedScreenshotMode: FusedScreenshotMode
   readonly omittedReason?: string
-}
-
-const STANDARD_JPEG_MAX_BYTES = 260 * 1024
-
-async function encodeFrame(ctx: Context, attachments: AttachmentEncoderService, raw: Uint8Array, mode: FusedScreenshotMode) {
-  const mediaType = detectImageMediaType(raw) ?? 'image/png'
-  const maxBytes = mode === 'cruise'
-    ? CRUISE_JPEG_MAX_BYTES
-    : (mode === 'standard' && raw.byteLength > STANDARD_JPEG_MAX_BYTES ? STANDARD_JPEG_MAX_BYTES : undefined)
-  if (maxBytes !== undefined && mediaType === 'image/png' && attachments.encodePreviewJpeg !== undefined) {
-    const retryBudget = raw.byteLength > 512 * 1024 ? 384 * 1024 : undefined
-    const budgets = retryBudget !== undefined && retryBudget > maxBytes ? [maxBytes, retryBudget] : [maxBytes]
-    for (const budget of budgets) {
-      try {
-        const data = await attachments.encodePreviewJpeg(raw, budget)
-        if (data && data.byteLength > 0 && data.byteLength <= budget && detectImageMediaType(data) === 'image/jpeg') {
-          return { data, mediaType: 'image/jpeg' as const }
-        }
-      } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : String(error)
-        ctx.logger.debug('skydive-fast-act: JPEG preview encode fallback (%dB): %s', budget, msg)
-      }
-    }
-    if (raw.byteLength > 512 * 1024) {
-      ctx.logger.warn('skydive-fast-act: falling back to oversized PNG (%d bytes)', raw.byteLength)
-    }
-  }
-  return { data: raw, mediaType }
+  readonly elementsText?: string
 }
 
 /**
@@ -288,6 +254,7 @@ export async function captureFusedPostActionScreenshot(options: {
   })
   const attachments = ctx.get('attachments') as AttachmentEncoderService | undefined
   if (attachments?.saveImage === undefined) return omitted('attachments_unavailable')
+  const attachmentsOwner = resolveAttachmentOwner(attachments)
   const fgProcessName = captureStore.getLastWindows(sessionId).find(w => w.isForeground === true)?.processName
   const settleMs = resolveAdaptiveFusedSettleMs({
     actionKind,
@@ -305,7 +272,11 @@ export async function captureFusedPostActionScreenshot(options: {
 
   const maxDimension = options.maxDimension !== undefined && Number.isFinite(options.maxDimension) && options.maxDimension > 0
     ? Math.trunc(options.maxDimension)
-    : (mode === 'cruise' ? CRUISE_SCREENSHOT_MAX_DIMENSION : 1568)
+    : SKYDIVE_CAPTURE_MAX_DIMENSION
+  const targetKey = normalizeObservationTarget(targetLabel).key
+  const elementsPromise = options.skydive === true && targetKey === 'screen'
+    ? fetchSkydiveElements(backend, signal, 350)
+    : undefined
   const inspection = await runWithAbortSignal(signal, () =>
     backend.inspectScreen(
       {
@@ -318,7 +289,6 @@ export async function captureFusedPostActionScreenshot(options: {
     ),
   )
   assertSignalNotAborted(signal)
-  const targetKey = normalizeObservationTarget(targetLabel).key
   if (normalizeObservationTarget(inspection.target).key !== targetKey) return omitted('target_mismatch')
   const scoped = scopeScreenInspection({
     targetLabel,
@@ -336,7 +306,7 @@ export async function captureFusedPostActionScreenshot(options: {
   // Reuse expensive derived data only after a fresh, authorized, byte-exact capture.
   const previous = captureStore.matchScreenshot(sessionId, targetKey, rawBytes)
   const postSha256 = previous?.sha256 ?? createHash('sha256').update(rawBytes).digest('hex')
-  const reused = previous?.fused?.owner === attachments && previous.fused.mode === mode ? previous.fused.ref : undefined
+  const reused = previous?.fused?.owner === attachmentsOwner && previous.fused.mode === 'budget' ? previous.fused.ref : undefined
   const ocrBudgetMs = options.securityOcrTimeoutMs !== undefined && Number.isFinite(options.securityOcrTimeoutMs)
     ? clampInt(options.securityOcrTimeoutMs, 1, 5_000)
     : FUSED_SECURITY_OCR_TIMEOUT_MS
@@ -368,7 +338,10 @@ export async function captureFusedPostActionScreenshot(options: {
     })
   // Prevent unhandledRejection if encodeFrame/saveImage aborts before ocrPromise is awaited.
   void ocrPromise?.then((res) => { void res.pendingOcrPromise?.catch(() => undefined) }, () => undefined)
-  const encoded = reused ? undefined : await encodeFrame(ctx, attachments, rawBytes, mode)
+  const encoded = reused
+    ? undefined
+    : await runWithAbortSignal(signal, () => encodeBudgetFrame(attachments, rawBytes, rawDimensions?.width, rawDimensions?.height, signal))
+  if (!reused && encoded === undefined) return omitted('encode_failed')
   assertSignalNotAborted(signal)
   let screenshotRef = reused
   if (encoded) {
@@ -414,8 +387,11 @@ export async function captureFusedPostActionScreenshot(options: {
     encodedBytes,
     reusedAttachmentSize,
   })
+  assertSignalNotAborted(signal)
+  const elementsSnapshot = elementsPromise === undefined ? undefined : await elementsPromise
+  assertSignalNotAborted(signal)
   captureStore.mergeLastWindows(sessionId, scoped.scopedWindows, scoped.scopedActiveWindow)
-  const fusedCacheMeta = { owner: attachments, mode, ref: screenshotRef }
+  const fusedCacheMeta = { owner: attachmentsOwner, mode: 'budget' as const, ref: screenshotRef }
   const cachedAttachmentId = encoded ? (encoded.data === rawBytes ? screenshotRef.attachmentId : undefined) : previous?.attachmentId
   const alignedLocalOcr = rescaleLocalOcrResult(fusedOcr?.localOcr, inspection.captureGeometry, geometry)
   const alignedSecurityOcrLines = alignedLocalOcr !== undefined
@@ -491,22 +467,22 @@ export async function captureFusedPostActionScreenshot(options: {
     },
   })
 
-  if (
-    options.skydive === true
-    && guardStore !== undefined
-    && guardStore.hasSecurityUiCoverage?.(captureStore, sessionId, targetKey, activeWindowId) !== true
-  ) {
-    scheduleBackgroundSecurityUiScan({
-      backend,
-      captureStore,
-      guardStore,
-      ...(options.states === undefined ? {} : { states: options.states }),
-      sessionId,
-      targetLabel,
-      signal,
-      logger: ctx.logger,
-      ...(options.onSecurityScanned === undefined ? {} : { onScanned: options.onSecurityScanned }),
-    })
+  let elementsText: string | undefined
+  if (options.skydive === true) {
+    if (targetKey === 'screen') {
+      const clearUnchanged = previous !== undefined && (elementsSnapshot === undefined || elementsSnapshot.elements.length === 0)
+      elementsText = commitSkydiveElements(
+        captureStore,
+        sessionId,
+        elementsSnapshot,
+        geometry,
+        scoped.scopedActiveWindow,
+        clearUnchanged ? { bumpPerception: false } : undefined,
+      )
+    } else {
+      captureStore.invalidateTreeOnScreenMismatch(sessionId, targetKey, scoped.scopedActiveWindow)
+    }
+    options.onSecurityScanned?.(sessionId, targetLabel)
   }
   return {
     screenshotRef,
@@ -515,6 +491,7 @@ export async function captureFusedPostActionScreenshot(options: {
     ...(geometry === undefined ? {} : { captureGeometry: geometry }),
     fusedCaptureMs: Math.round(performance.now() - startedAt),
     fusedScreenshotMode: mode,
+    ...(elementsText === undefined ? {} : { elementsText }),
   }
 }
 
@@ -535,6 +512,7 @@ export function attachFusedScreenshotMeta(
     fusedCaptureMs: fused.fusedCaptureMs,
     ...(fused.captureGeometry === undefined ? {} : { captureGeometry: fused.captureGeometry }),
     ...(fused.omittedReason === undefined ? {} : { fusedScreenshotOmittedReason: fused.omittedReason }),
+    ...(fused.elementsText === undefined ? {} : { elementsText: fused.elementsText }),
   }
 }
 

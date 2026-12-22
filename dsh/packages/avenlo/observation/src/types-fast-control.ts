@@ -165,14 +165,6 @@ export interface RoiDiffResult {
   readonly fallbackUsed: boolean
 }
 
-/** Configuration for connecting an external local Open-Skydive / Freefall / OpenSky bridge. */
-export interface SkydiveBridgeConfig {
-  readonly endpointUrl: string
-  readonly apiKey?: string
-  readonly timeoutMs?: number
-  readonly preferFastMouse?: boolean
-}
-
 /** Optional fast-control preferences persisted inside `settings.json`. */
 export interface FastControlSettingsFields {
   readonly mouseSpeed?: MouseSpeedProfile
@@ -246,6 +238,10 @@ export interface FastMouseExecutionOptions {
   readonly signal?: AbortSignal
   readonly killSwitch?: KillSwitchController
   readonly onStepComplete?: (stepIndex: number) => void
+  /** Invoked after cursor move & hover dwell, immediately before button DOWN, for hover-subtracted ROI baseline capture. */
+  readonly onBeforeClickDown?: (point: FastMousePoint) => void | Promise<void>
+  /** Invoked before a `drag` presses the mouse button down to enforce same-process start→end transitions. */
+  readonly assertDragTransition?: (start: FastMousePoint, end: FastMousePoint) => void
   readonly nowMs?: () => number
   readonly sleepMs?: (ms: number, signal?: AbortSignal) => Promise<void>
 }

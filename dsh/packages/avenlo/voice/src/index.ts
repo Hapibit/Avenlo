@@ -129,6 +129,12 @@ declare module '@deepseek-ai/cordis' {
       }
     }): void
     /**
+     * Structured desensitized Skydive trace event persisted by `avenlo-observation`.
+     * @mode emit
+     * @param payload - Lifecycle timing, route, focus, and verification metadata.
+     */
+    'avenlo/skydive-trace'(payload: import('./voice-trace-tracker.js').VoiceSkydiveTraceEvent): void
+    /**
      * 全局紧急静默姿态变更通知。
      * @mode emit
      * @param silent - 为 `true` 时立即切断活跃实时通话并中止在途提醒播报。

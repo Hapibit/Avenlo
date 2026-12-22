@@ -13,7 +13,6 @@ import {
   functionCallText,
   isBenignCancelError,
   isBusyResponseError,
-  parseSkydiveFastActionArgs,
   safeWireTag,
   stringField,
   summarizeSessionUpdatedConfig,
@@ -25,8 +24,6 @@ import {
   type UnknownRecord,
 } from './client-wire-helpers.js'
 import {
-  ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
-  ALIYUN_TOOL_NAME,
   ALIYUN_VOICE_END_CALL_TOOL,
   buildAliyunFunctionCallOutput,
   buildAliyunResponseCancel,
@@ -89,11 +86,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
   #asrPreview = ''
   readonly #pendingFunctionCalls = new Map<string, string[]>()
   readonly #callToolMeta = new Map<string, { readonly name: string; readonly responseId?: string; readonly speechSeq: number }>()
-  readonly #notifiedFastActionStarts = new Set<string>()
-  readonly #heldFastActionCalls = new Set<string>()
-  readonly #fastActionResponses = new Set<string>()
   readonly #acknowledgedCalls = new Set<string>()
-  #pendingContinuation: { readonly itemId: string; readonly taskId: string; readonly speechSeq: number } | undefined
   readonly #t0 = Date.now()
   #completedResponses = new Set<string>()
   #assistantTurns = new Set<string>()
@@ -218,7 +211,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
   }
 
   cancelSpeech(): Promise<void> {
-    this.#pendingContinuation = undefined
     const hasResponseToCancel = this.#responses.hasActiveResponseToCancel()
     const cancelledId = this.#responses.cancelInFlightResponses(true)
     if (this.#speechAsrCompleted && this.#speechItemId !== undefined) {
@@ -228,30 +220,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     }
     if (hasResponseToCancel) this.#enqueueOutbound(buildAliyunResponseCancel(cancelledId))
     return Promise.resolve()
-  }
-
-  respondToFunctionCall(callId: string, output: string): void {
-    if (this.#closed || !callId || this.#acknowledgedCalls.has(callId)) return
-    this.#heldFastActionCalls.delete(callId)
-    addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
-    this.#enqueueOutbound(buildAliyunFunctionCallOutput(callId, output))
-  }
-
-  requestToolContinuation(
-    callId: string,
-    output: string,
-    attribution: { readonly itemId: string; readonly taskId: string },
-  ): boolean {
-    if (this.#closed || !callId || this.#acknowledgedCalls.has(callId) || !this.#outbound.isOpen) return false
-    this.#heldFastActionCalls.delete(callId)
-    addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
-    this.#enqueueOutbound(buildAliyunFunctionCallOutput(callId, output))
-    if (this.#responses.isServerBusy()) {
-      this.#pendingContinuation = { ...attribution, speechSeq: this.#speechSeq }
-      return true
-    }
-    this.#dispatchCreateSlot(false, [buildAliyunResponseCreate()], attribution)
-    return true
   }
 
   close(): Promise<void> {
@@ -270,11 +238,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     this.#responses.close()
     this.#pendingFunctionCalls.clear()
     this.#callToolMeta.clear()
-    this.#notifiedFastActionStarts.clear()
-    this.#heldFastActionCalls.clear()
-    this.#fastActionResponses.clear()
     this.#acknowledgedCalls.clear()
-    this.#pendingContinuation = undefined
     this.#completedResponses.clear()
     this.#finishedResponses.clear()
     this.#resetSpeechAttribution()
@@ -286,7 +250,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
   }
 
   #resetSpeechAttribution(): void {
-    this.#pendingContinuation = undefined
     this.#asrPreview = ''
     this.#speechSeq += 1
     this.#speechItemId = undefined
@@ -312,7 +275,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
       webrtc: true,
       // Alibaba Cloud Model Studio requires video.input.representation_compact only on the initial setup.
       webrtcVideo: initial && this.#hasVideoTrack,
-      enableFastActions: this.#hasVideoTrack,
     })
   }
 
@@ -397,29 +359,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     return speechItemId
   }
 
-  #notifyFastActionStarted(
-    payload: UnknownRecord,
-    dedupId?: string,
-    fallbackResponseId?: string,
-    metaSpeechSeq?: number,
-  ): void {
-    const rawResponseId = stringField(payload, 'response_id') ?? fallbackResponseId
-    if (rawResponseId !== undefined && this.#finishedResponses.has(rawResponseId)) return
-    if (rawResponseId === undefined && metaSpeechSeq !== undefined && metaSpeechSeq !== this.#speechSeq) return
-    const effectivePayload = rawResponseId !== undefined && stringField(payload, 'response_id') === undefined
-      ? { ...payload, response_id: rawResponseId }
-      : payload
-    if (!this.input.skydive || this.#responses.isCancelledPayload(effectivePayload)) return
-    this.#responses.trackResponse(effectivePayload)
-    const responseId = rawResponseId ?? this.#responses.currentVisibleResponseId()
-    const speechItemId = this.#resolveSpeechItemIdForResponse(responseId)
-    if (!speechItemId) return
-    const key = dedupId ?? responseId ?? speechItemId
-    if (this.#notifiedFastActionStarts.has(key)) return
-    addBoundedSetEntry(this.#notifiedFastActionStarts, key, MAX_DEDUP_SET_SIZE)
-    this.events.onSkydiveFastActionStarted?.(speechItemId)
-  }
-
   #handleFunctionCall(payload: UnknownRecord): void {
     const callId = stringField(payload, 'call_id')
     if (callId === undefined || callId.length === 0) return
@@ -445,32 +384,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
       this.#enqueueOutbound(buildAliyunFunctionCallOutput(callId, '{"status":"hanging_up"}'))
       return
     }
-    if (this.input.skydive && toolName === ALIYUN_SKYDIVE_FAST_ACTION_TOOL) {
-      if (this.#acknowledgedCalls.has(callId) || this.#heldFastActionCalls.has(callId)) return
-      const speechItemId = this.#resolveSpeechItemIdForResponse(responseId)
-      if (!speechItemId) {
-        addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
-        this.#enqueueOutbound(buildAliyunFunctionCallOutput(callId, '{"status":"rejected","reason":"unattributed_utterance"}'))
-        return
-      }
-      const parsed = parseSkydiveFastActionArgs(payload.arguments)
-      if (parsed && this.events.onSkydiveFastAction) {
-        addBoundedSetEntry(this.#heldFastActionCalls, callId, MAX_DEDUP_SET_SIZE)
-        if (responseId) addBoundedSetEntry(this.#fastActionResponses, responseId, MAX_DEDUP_SET_SIZE)
-        this.events.onSkydiveFastAction(speechItemId, callId, parsed)
-        return
-      }
-    }
-    if (this.input.skydive && toolName === ALIYUN_TOOL_NAME && this.events.onSkydiveEscalationRequested) {
-      if (this.#acknowledgedCalls.has(callId) || this.#heldFastActionCalls.has(callId)) return
-      const speechItemId = this.#resolveSpeechItemIdForResponse(responseId)
-      if (speechItemId) {
-        addBoundedSetEntry(this.#heldFastActionCalls, callId, MAX_DEDUP_SET_SIZE)
-        if (responseId) addBoundedSetEntry(this.#fastActionResponses, responseId, MAX_DEDUP_SET_SIZE)
-        this.events.onSkydiveEscalationRequested(speechItemId, callId, functionCallText(payload.arguments))
-        return
-      }
-    }
     if (!this.input.skydive) {
       this.events.onEvent({
         type: 'delegation.created',
@@ -491,7 +404,7 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     if (responseId !== undefined) this.#pendingFunctionCalls.delete(responseId)
     if (cancelled) return
     for (const callId of ids) {
-      if (this.#acknowledgedCalls.has(callId) || this.#heldFastActionCalls.has(callId)) continue
+      if (this.#acknowledgedCalls.has(callId)) continue
       addBoundedSetEntry(this.#acknowledgedCalls, callId, MAX_DEDUP_SET_SIZE)
       const output = this.input.skydive ? '{"status":"proposal_only","action_dispatched":false}' : undefined
       this.#enqueueOutbound(buildAliyunFunctionCallOutput(callId, output))
@@ -504,7 +417,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     const status = response === undefined ? undefined : stringField(response, 'status')
     const { wasCancelled, shouldFlushPending } = this.#responses.handleResponseDone(responseId, status)
     this.#flushFunctionCalls(responseId, response, wasCancelled)
-    const hadFastAction = responseId !== undefined && this.#fastActionResponses.delete(responseId)
     const isClientResponse = responseId !== undefined && this.#clientResponseIds.delete(responseId)
     const boundSpeech = responseId !== undefined ? this.#responseSpeechItems.get(responseId) : undefined
     if (responseId !== undefined) {
@@ -517,11 +429,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     const attributedItemId = isClientResponse
       ? undefined
       : (boundSpeech !== undefined ? boundSpeech.itemId : (wasCancelled ? undefined : this.#speechItemId))
-    if (!wasCancelled) {
-      this.events.onProviderResponseEnded?.(hadFastAction, attributedItemId)
-    } else if (!isClientResponse && attributedItemId !== undefined) {
-      this.events.onProviderResponseEnded?.(hadFastAction, attributedItemId, true)
-    }
     const matchesCurrentSpeech = !isClientResponse
       && attributedItemId !== undefined
       && attributedItemId === this.#speechItemId
@@ -536,14 +443,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     const metrics = usageFromResponse(response)
     if (metrics.length > 0) {
       this.events.onEvent({ type: 'session.usage.updated', metrics })
-    }
-    if (wasCancelled) this.#pendingContinuation = undefined
-    else if (!this.#responses.isServerBusy() && this.#pendingContinuation !== undefined) {
-      const cont = this.#pendingContinuation
-      this.#pendingContinuation = undefined
-      if (cont.speechSeq === this.#speechSeq && !this.#closed) {
-        this.#dispatchCreateSlot(false, [buildAliyunResponseCreate()], { itemId: cont.itemId, taskId: cont.taskId })
-      }
     }
     if (shouldFlushPending) this.#flushPendingSpeakable()
     if (responseId === undefined) return
@@ -735,16 +634,13 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
         const meta = { name: toolName, speechSeq: this.#speechSeq, ...(responseId !== undefined ? { responseId } : {}) }
         if (callId) setBoundedMapEntry(this.#callToolMeta, callId, meta, MAX_TRACKED_MAP_SIZE)
         if (outputItemId) setBoundedMapEntry(this.#callToolMeta, outputItemId, meta, MAX_TRACKED_MAP_SIZE)
-        if (this.input.skydive && toolName === ALIYUN_SKYDIVE_FAST_ACTION_TOOL) {
-          this.#notifyFastActionStarted(payload, callId ?? outputItemId, responseId, this.#speechSeq)
-        }
         return
       }
       case 'response.output_item.done': {
         const item = asPlainRecord(payload.item)
         if (item === undefined || stringField(item, 'type') !== 'function_call' || item.arguments === undefined) return
         const callId = stringField(item, 'call_id')
-        if (!callId || this.#acknowledgedCalls.has(callId) || this.#heldFastActionCalls.has(callId)) return
+        if (!callId || this.#acknowledgedCalls.has(callId)) return
         for (const pending of this.#pendingFunctionCalls.values()) {
           if (pending.includes(callId)) return
         }
@@ -761,18 +657,6 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
           ...(toolName === undefined ? {} : { name: toolName }),
           ...(responseId === undefined ? {} : { response_id: responseId }),
         })
-        return
-      }
-      case 'response.function_call_arguments.delta': {
-        if (!this.input.skydive) return
-        const callId = stringField(payload, 'call_id')
-        const outputItemId = stringField(payload, 'item_id')
-        const meta = (callId !== undefined ? this.#callToolMeta.get(callId) : undefined)
-          ?? (outputItemId !== undefined ? this.#callToolMeta.get(outputItemId) : undefined)
-        const toolName = stringField(payload, 'name') ?? meta?.name
-        if (toolName === ALIYUN_SKYDIVE_FAST_ACTION_TOOL) {
-          this.#notifyFastActionStarted(payload, callId ?? outputItemId, meta?.responseId, meta?.speechSeq)
-        }
         return
       }
       case 'response.function_call_arguments.done':

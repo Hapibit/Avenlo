@@ -1711,13 +1711,35 @@ describe('AvenloToolDeferralService', () => {
       'avenlo_observe_list_skills',
     ])
 
+    const localApiUrl = ['http:', '', 'localhost:3000', 'api', 'orders'].join('/')
+    const ipv6LoopbackUrl = ['http:', '', '[::1]:5173'].join('/')
+    const lanUrl = ['http:', '', '192.168.1.10:3000'].join('/')
+    const svgNsUrl = ['http:', '', 'www.w3.org', '2000', 'svg'].join('/')
+    const publicRepoUrl = 'https://github.com/Hapibit/Avenlo'
     for (const nonDesktop of [
       '帮我修改 src/utils.ts 里的 clamp 函数',
       'explain how TypeScript mapped types work',
       '早安，今天心情不错',
+      `请求 ${localApiUrl} 失败，请排查`,
+      `访问 ${ipv6LoopbackUrl}, 还有 ${lanUrl} 连接超时`,
+      `SVG xmlns="${svgNsUrl}" 图标不显示`,
+      'React click button 弹窗窗口关闭失败',
+      'Fix click outside handler in Dropdown.tsx',
+      '修复前端 Markdown 表格渲染 bug',
+      '前端导出 PDF 按钮报错，帮忙看下代码',
+      '我这里差点一下就崩了',
     ]) {
-      expect(detectPlainLanguageToolPrewarm(nonDesktop)).toEqual([])
+      expect(detectPlainLanguageToolPrewarm(nonDesktop), nonDesktop).toEqual([])
     }
+    expect(detectPlainLanguageToolPrewarm('刚弹出来一个报错窗口，请点击关闭')).toEqual(expectedDesktop6)
+    expect(detectPlainLanguageToolPrewarm('在 Word 里排版一下')).toEqual([
+      'avenlo_observe_l1',
+      'avenlo_observe_windows',
+    ])
+    expect(detectPlainLanguageToolPrewarm(`Error at ${localApiUrl}; see ${publicRepoUrl}`)).toEqual([
+      'web_search',
+      'web_fetch',
+    ])
 
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })

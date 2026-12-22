@@ -68,6 +68,8 @@ import {
   findSkydiveReflexSafetyViolationsFromAst,
 } from './avenlo-gates/skydive-parity.ts'
 import {
+  findConsoleStdoutViolations,
+  findConsoleStdoutViolationsFromAst,
   findEmptyCatchViolations,
   findEmptyCatchViolationsFromAst,
   findEslintDisableViolations,
@@ -88,6 +90,7 @@ import {
   loadFileSizeRatchet,
 } from './avenlo-gates/type-and-catch.ts'
 import { collectStringConstants, type AvenloInvariantViolation, type FileSizeRatchetConfig } from './avenlo-gates/types.ts'
+import { findPresetPromptSyncViolations } from './sync-preset-prompts.ts'
 
 export {
   ALLOWED_PLUGIN_STATE_DOMAINS,
@@ -95,6 +98,8 @@ export {
   findBundlePrivacyLockViolationsFromYaml,
   findBundleWiringViolations,
   findCompanionBoundaryViolations,
+  findConsoleStdoutViolations,
+  findConsoleStdoutViolationsFromAst,
   findCoreBaselineViolations,
   findEmptyCatchViolations,
   findEmptyCatchViolationsFromAst,
@@ -106,6 +111,7 @@ export {
   findObservationFrameAtomicityViolations,
   findOuterMarkdownLinkViolations,
   findPluginStateViolations,
+  findPresetPromptSyncViolations,
   findPotetoBoundaryViolations,
   findPotetoBoundaryViolationsFromAst,
   findProtectedContextViolations,
@@ -212,6 +218,7 @@ export function scanRepository(
     violations.push(...findEslintDisableViolationsFromAst(file, sf, src))
     violations.push(...findUnjustifiedOxlintDisableViolationsFromAst(file, sf, src))
     violations.push(...findUnknownCastViolationsFromAst(file, sf))
+    violations.push(...findConsoleStdoutViolationsFromAst(file, sf))
     violations.push(...findEmptyCatchViolationsFromAst(file, sf, {
       maxLegacySilentPromiseCatches: silentCatchAllowance(sizeRatchet, file),
     }))
@@ -297,6 +304,7 @@ export function scanRepository(
 
   violations.push(...findCoreBaselineViolations(dshRoot))
   violations.push(...findBundleWiringViolations(dshRoot))
+  violations.push(...findPresetPromptSyncViolations(dshRoot))
   violations.push(...findSkydiveFastActionParityViolations(
     dshRoot,
     new Map(hostEntries.map(entry => [entry.file, entry.src])),

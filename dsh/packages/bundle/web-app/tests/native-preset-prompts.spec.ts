@@ -547,3 +547,35 @@ it('enforces P0>P1>P2>P3 priority hierarchy, Harness-vs-Memory boundary, and pos
   expect(minimalPrompt).toContain('P0 turn goal > P1 workspace truth > P2 context-matched feedback > P3 global preference')
   expect(minimalPrompt).toContain('store only durable feedback/decisions/pitfalls in memory (not generic CoT)')
 })
+
+it('enforces single-source /no-prose prompt parity and strict UTF-8 byte ceilings across all 6 Web bundle YAML files', () => {
+  const webSys = webAppSystemPromptConfig()
+  expect(Buffer.byteLength(webSys.personaPrefix, 'utf8')).toBeLessThanOrEqual(4_600)
+
+  const ceilings: Readonly<Record<Preset, number>> = {
+    standard: 4_800,
+    ptc: 4_600,
+    cordis: 4_800,
+    'super-agent': 5_200,
+    minimal: 1_500,
+  }
+
+  for (const preset of presets) {
+    const persona = plugins(preset).find(row => row.id === 'persona')
+    const config = persona?.config
+    const prefix = config !== undefined && !Array.isArray(config) && typeof config.prefix === 'string'
+      ? config.prefix
+      : ''
+    expect(Buffer.byteLength(prefix, 'utf8'), `${preset} persona byte ceiling`).toBeLessThanOrEqual(ceilings[preset])
+    if (preset !== 'minimal') {
+      const planning = plugins(preset).find(row => row.id === 'planning')
+      const planCfg = Array.isArray(planning?.config)
+        ? planning.config.find(row => row.id === 'plan-mode')?.config
+        : undefined
+      const section = planCfg !== undefined && !Array.isArray(planCfg) && typeof planCfg.section === 'string'
+        ? planCfg.section
+        : ''
+      expect(Buffer.byteLength(section, 'utf8'), `${preset} plan-mode byte ceiling`).toBeLessThanOrEqual(1_600)
+    }
+  }
+})

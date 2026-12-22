@@ -742,7 +742,7 @@ export class MemoryV3Companion {
         return nextRev
       })
     } catch (error: unknown) {
-      console.debug('[avenlo-memory] ripple dismissals persist failed:', error instanceof Error ? error.message : error)
+      console.warn('[avenlo-memory] ripple dismissals persist failed:', error instanceof Error ? error.message : error)
     }
   }
 

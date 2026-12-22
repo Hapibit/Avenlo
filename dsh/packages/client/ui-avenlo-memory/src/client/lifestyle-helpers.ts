@@ -40,7 +40,8 @@ export interface LifestylePanelsProps {
   actionSessionId?: string | undefined
   sessionOptions?: readonly CompanionRootSessionOption[] | undefined
   readDayPlan?: (date: string, signal: AbortSignal) => Promise<DayPlan | null>
-  tab: 'body' | 'life' | 'schedule'
+  tab: 'body' | 'life' | 'schedule' | 'qq'
+  qqRemote?: import('./qq/qq-contract.ts').QqCompanionUiRemote | undefined
   life: LifeOverview | undefined
   body: BodyOverview | undefined
   milestones?: readonly CompanionRelationshipMilestone[] | undefined

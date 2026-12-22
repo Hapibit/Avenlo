@@ -519,7 +519,7 @@ export class MemoryTombstoneStore {
           const item = parseTombstonePayload(JSON.parse(row.payload_json))
           if (item !== undefined) parsed.push(item)
         } catch (error: unknown) {
-          console.debug('[avenlo-memory] tombstone row parse fallback:', error instanceof Error ? error.message : error)
+          console.warn('[avenlo-memory] tombstone row parse fallback:', error instanceof Error ? error.message : error)
         }
       }
       return parsed
@@ -547,7 +547,7 @@ export class MemoryTombstoneStore {
         const parsed = parseTombstonePayload(JSON.parse(row.payload_json))
         if (parsed !== undefined) existing.push(parsed)
       } catch (error: unknown) {
-        console.debug('[avenlo-memory] tombstone tx parse fallback:', error instanceof Error ? error.message : error)
+        console.warn('[avenlo-memory] tombstone tx parse fallback:', error instanceof Error ? error.message : error)
       }
     }
     const created: MemoryTombstoneEntry[] = []

@@ -486,7 +486,7 @@ export class AttentionArbiter implements AttentionArbiterService {
         panicSilent: this.isEffectivelyPanicSilent(), count: this.totalEscalationCount(),
       })
     } catch (emitError: unknown) {
-      console.debug('[avenlo-companion] attention escalation listener failed:', emitError instanceof Error ? emitError.message : emitError)
+      console.warn('[avenlo-companion] attention escalation listener failed:', emitError instanceof Error ? emitError.message : emitError)
     }
   }
 

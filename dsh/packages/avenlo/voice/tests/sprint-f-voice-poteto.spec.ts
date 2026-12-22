@@ -6,11 +6,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { AliyunVoiceProvider } from '../src/aliyun/client.ts'
-import { LiveCallRegistry } from '../src/controller.ts'
-import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.ts'
-import { createTestAgent } from './test-doubles.ts'
 
-describe('Sprint F Wave F2 Host Voice Poteto Regressions (P2-Voice-1b + P2-Voice-3)', () => {
+describe('Sprint F Wave F2 Host Voice Poteto Regressions (P2-Voice-1b)', () => {
   const cleanups: Array<() => Promise<void> | void> = []
 
   afterEach(async () => {
@@ -72,99 +69,5 @@ describe('Sprint F Wave F2 Host Voice Poteto Regressions (P2-Voice-1b + P2-Voice
     await vi.waitFor(() => {
       expect(secondSocketAudio).toContain(chunk.toString('base64'))
     }, { timeout: 2_500 })
-  })
-
-  it('P2-Voice-3: noise Skydive final transcript clears pending Omni fast-action state instead of firing late fallback or accepting stale actions', async () => {
-    vi.useFakeTimers()
-    cleanups.push(() => { vi.useRealTimers() })
-    const built = createTestAgent('sprint-f-v3-noise')
-    let capturedEvents: VoiceProviderEvents | undefined
-    const respondToFunctionCall = vi.fn()
-    const send = vi.fn(async () => {})
-    const provider: VoiceProvider = {
-      kind: 'aliyun',
-      sessionOwned: false,
-      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
-      start: async (_input, events) => {
-        capturedEvents = events
-        return {
-          kind: 'aliyun',
-          callId: 'v3-noise-call',
-          transport: 'aliyun-webrtc',
-          sessionOwned: false,
-          connect: async () => {},
-          send,
-          sendAudio: async () => {},
-          respondToFunctionCall,
-          cancelSpeech: async () => {},
-          close: async () => {},
-        }
-      },
-    }
-    const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, turnSettleMs: 0, turnContinuationMs: 0 })
-    cleanups.push(() => registry.closeAll())
-    await registry.start({
-      sessionId: built.agent.session.id,
-      voice: 'Cherry',
-      skydive: true,
-      shareScreen: true,
-    })
-
-    // Speech starts, Omni proposes a fast action early, then final ASR resolves as noise -> MUST discard and never delegate.
-    capturedEvents?.onEvent({ type: 'user.speech.started', itemId: 'item-noise-1' })
-    capturedEvents?.onSkydiveFastAction?.('item-noise-1', 'fc-noise-1', { action: 'click', x: 400, y: 400 })
-    capturedEvents?.onFinalTranscript?.('item-noise-1', '嗯')
-
-    expect(respondToFunctionCall).toHaveBeenCalledWith('fc-noise-1', expect.stringContaining('discarded'))
-    await vi.advanceTimersByTimeAsync(200)
-    expect(built.followup).not.toHaveBeenCalled()
-  })
-
-  it('BlindReview P2-5: noise/empty final Skydive ASR clears already-queued Omni fast action and acknowledges its callId', async () => {
-    const built = createTestAgent('sprint-f-p2-5-pending-omni')
-    let capturedEvents: VoiceProviderEvents | undefined
-    const respondToFunctionCall = vi.fn()
-    const provider: VoiceProvider = {
-      kind: 'aliyun',
-      sessionOwned: false,
-      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
-      start: async (_input, events) => {
-        capturedEvents = events
-        return {
-          kind: 'aliyun',
-          callId: 'p2-5-call',
-          transport: 'aliyun-webrtc',
-          sessionOwned: false,
-          connect: async () => {},
-          send: async () => {},
-          sendAudio: async () => {},
-          respondToFunctionCall,
-          cancelSpeech: async () => {},
-          close: async () => {},
-        }
-      },
-    }
-    const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, turnSettleMs: 0, turnContinuationMs: 0 })
-    cleanups.push(() => registry.closeAll())
-    await registry.start({
-      sessionId: built.agent.session.id,
-      voice: 'Cherry',
-      skydive: true,
-      shareScreen: true,
-    })
-
-    // Omni fast action arrives BEFORE final ASR -> queued pending verified ASR
-    capturedEvents?.onEvent({ type: 'user.speech.started', itemId: 'item-early-noise' })
-    capturedEvents?.onSkydiveFastAction?.('item-early-noise', 'fc-early-noise', { action: 'click', x: 500, y: 500 })
-    expect(respondToFunctionCall).not.toHaveBeenCalled()
-
-    // Final ASR resolves as noise -> MUST clear queued fast action and acknowledge fc-early-noise!
-    capturedEvents?.onFinalTranscript?.('item-early-noise', '嗯')
-    expect(respondToFunctionCall).toHaveBeenCalledWith('fc-early-noise', expect.stringContaining('discarded'))
-    // Subsequent valid utterance must NOT receive the cleared action as stale
-    respondToFunctionCall.mockClear()
-    capturedEvents?.onEvent({ type: 'user.speech.started', itemId: 'item-after-noise' })
-    capturedEvents?.onFinalTranscript?.('item-after-noise', '你好')
-    expect(respondToFunctionCall).not.toHaveBeenCalled()
   })
 })

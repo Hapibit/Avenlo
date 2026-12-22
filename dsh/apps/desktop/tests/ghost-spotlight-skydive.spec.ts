@@ -10,6 +10,8 @@ import {
   SPOTLIGHT_PADDING_X,
   createGhostSpotlight,
   createObservationCoDriveBridge,
+  shouldPetBeSkydivePassive,
+  type CoDriveControlState,
   type CoDriveMuxSocket,
   type SpotlightWindowLike,
 } from '../src/ghost-spotlight.ts'
@@ -332,6 +334,15 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     const bridge = createObservationCoDriveBridge({
       spotlight,
       wmInputLease: lease,
+      fetchFn: async (_input, init) => {
+        const bodyText = typeof init?.body === 'string' ? init.body : '{}'
+        const req = JSON.parse(bodyText) as { rpcId?: string }
+        return new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: req.rpcId,
+          result: { ok: true, value: { armed: true } },
+        }), { status: 200 })
+      },
       onTakeoverChange: (status) => { takeover.push(status) },
       pet: {
         isVisible: () => true,
@@ -380,7 +391,23 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
       phase: 'spotlight',
       targetRect: { x: 616, y: 336, w: 48, h: 48 },
     })
-    expect(takeover.at(-1)).toBe('watching')
+    // Empty/missing takeoverId MUST NOT falsely advertise 'watching' takeover state.
+    expect(takeover.at(-1)).toBeUndefined()
+    // Once a real takeoverId is present on an armed lease, takeover reports 'watching'.
+    sock.emit('message', JSON.stringify({
+      type: 'item',
+      streamId: 'codrive',
+      value: {
+        active: true,
+        sessionId: 'sess-skydive-1',
+        takeoverId: 'tk-dry-run-1',
+        phase: 'spotlight',
+        point: { x: 640, y: 360 },
+        mode: 'dry_run',
+        ripple: true,
+      },
+    }))
+    await vi.waitFor(() => { expect(takeover.at(-1)).toBe('watching') })
     lease.dispose()
     for (const phase of ['spotlight', 'background']) {
       sock.emit('message', JSON.stringify({
@@ -482,32 +509,33 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
       cornerPollIntervalMs: 0,
     })
 
-    // 1. Physical mouse input records 'human_input' while keeping wire reason 'wm_input'.
+    // 1. Physical mouse input records 'human_input' with wire reason 'wm_input' and skips releaseModifiers.
     expect(lease.startLease('sess-1')).toBe(true)
     expect(lease.handleRawInputBufferForTest(makeRawMouseBuffer(0x101n), 100)).toBe(true)
     expect(interrupts.at(-1)?.reason).toBe('wm_input')
     expect(lease.lastInterruptReason()).toBe('human_input')
+    expect(releaseSpy).toHaveBeenCalledTimes(0)
 
-    // 2. Single Esc during active lease records 'escape', and follow-up Esc <600ms fires 'double_escape'.
+    // 2. Hardware single Esc during active lease records 'escape', and follow-up Esc <600ms fires 'double_escape'.
     expect(lease.startLease('sess-2')).toBe(true)
-    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 1000)).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), 1000)).toBe(true)
     expect(interrupts.at(-1)?.reason).toBe('esc')
     expect(lease.lastInterruptReason()).toBe('escape')
     expect(lease.isActive()).toBe(false)
 
-    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 1400)).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), 1400)).toBe(true)
     expect(interrupts.at(-1)?.reason).toBe('double_escape')
     expect(lease.lastInterruptReason()).toBe('double_escape')
-    expect(releaseSpy).toHaveBeenCalledTimes(3)
+    expect(releaseSpy).toHaveBeenCalledTimes(2)
 
     // 3. Corner Slam via synthetic SendInput mouse move into (2, 2) triggers 'corner_slam' & SendInput release.
     expect(lease.startLease('sess-3')).toBe(true)
     cursorPos = { x: 2, y: 2 }
-    expect(lease.handleRawInputBufferForTest(makeRawMouseBuffer(0n), 2000)).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeRawMouseBuffer(0x101n), 2000)).toBe(true)
     expect(interrupts.at(-1)?.reason).toBe('corner_slam')
     expect(lease.lastInterruptReason()).toBe('corner_slam')
     expect(interrupts.at(-1)?.elapsedMs).toBeLessThan(10)
-    expect(releaseSpy).toHaveBeenCalledTimes(4)
+    expect(releaseSpy).toHaveBeenCalledTimes(3)
 
     // 4. Direct cursor probe also triggers Corner Slam when active, and ignores non-corner coordinates.
     cursorPos = { x: 800, y: 600 }
@@ -732,9 +760,9 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     expect(lease.isActive()).toBe(false)
     expect(hookArmed).toBe(true)
 
-    // Double-Esc between actions while paused triggers double_escape & Host 'panic'.
-    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 1000)).toBe(false)
-    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 1300)).toBe(true)
+    // Hardware double-Esc between actions while paused triggers double_escape & Host 'panic'.
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), 1000)).toBe(false)
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), 1300)).toBe(true)
     expect(interrupts.at(-1)).toMatchObject({ sessionId: 'sess-pause-esc', reason: 'double_escape' })
     const sentPanic = sock.sent
       .map(raw => JSON.parse(raw) as Record<string, unknown>)
@@ -996,11 +1024,12 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
         point: { x: 200, y: 200 }, annotation: { shape: 'circle', note: 'hint', accent: 'sky' },
       },
     }))
-    // Reconnect drop must interrupt sess-owner-A (NOT sess-other-B)!
+    // Reconnect drop must stop local lease without fabricating an esc interrupt (kernel owns WS_LOST).
     sock1.emit('close')
     await Promise.resolve()
     await Promise.resolve()
-    expect(fetchInterrupts.at(-1)).toMatchObject({ sessionId: 'sess-owner-A', reason: 'esc' })
+    expect(stopLeaseSpy).toHaveBeenCalled()
+    expect(fetchInterrupts).toHaveLength(0)
 
     // Re-calling connect() while a lease is armed must stop wmInputLease AND emit onTakeoverChange('idle').
     vi.advanceTimersByTime(35_000)
@@ -1069,5 +1098,68 @@ describe('Ghost Spotlight Skydive protocol, pure-coordinate bullseye, dry-run & 
     lease.dispose()
     spotlight.dispose()
     bridge.dispose()
+  })
+
+  it('P1-5: shouldPetBeSkydivePassive pins click-through truth table and resets executing state on CoDrive disconnect', () => {
+    const matrix: ReadonlyArray<readonly [CoDriveControlState | undefined, boolean]> = [
+      [undefined, false],
+      ['off', false],
+      ['idle', false],
+      ['executing', true],
+      ['paused', false],
+      ['revoked', false],
+    ]
+    for (const [controlState, expected] of matrix) {
+      expect(
+        shouldPetBeSkydivePassive(controlState),
+        `controlState=${String(controlState)}`,
+      ).toBe(expected)
+    }
+
+    // Disconnect / stream end / WS close while 'executing' must release controlState so pet & bar never stick passive.
+    for (const trigger of ['close', 'stream_end', 'disconnect'] as const) {
+      const states: CoDriveControlState[] = []
+      const sockets: FakeMuxSocket[] = []
+      const spotlight = createGhostSpotlight({
+        platform: 'linux',
+        createWindow: opts => new FakeSpotlightWindow(opts),
+        screenApi: { screenToDipPoint: pt => pt },
+      })
+      const lease = createWmInputLease({
+        onInterrupt: () => {},
+        registerHook: () => () => {},
+      })
+      const bridge = createObservationCoDriveBridge({
+        spotlight,
+        wmInputLease: lease,
+        onControlStateChange: (s) => { states.push(s) },
+        pet: { isVisible: () => true, publishCoDrive: () => true, presentR2Confirm: () => true },
+        createSocket: () => {
+          const s = new FakeMuxSocket()
+          sockets.push(s)
+          return s
+        },
+      })
+      bridge.connect('http://127.0.0.1:41999', 'sid=dc')
+      const sock = sockets[0]!
+      sock.emit('open')
+      sock.emit('message', JSON.stringify({
+        type: 'item',
+        streamId: 'codrive',
+        value: { active: true, sessionId: 'sess-dc', phase: 'spotlight', controlState: 'executing', point: { x: 100, y: 100 } },
+      }))
+      expect(states.at(-1)).toBe('executing')
+      expect(shouldPetBeSkydivePassive(states.at(-1))).toBe(true)
+
+      if (trigger === 'close') sock.emit('close')
+      else if (trigger === 'stream_end') sock.emit('message', JSON.stringify({ type: 'end', streamId: 'codrive' }))
+      else bridge.disconnect()
+
+      expect(shouldPetBeSkydivePassive(states.at(-1)), trigger).toBe(false)
+      expect(states.at(-1), trigger).toBe(trigger === 'disconnect' ? 'idle' : 'paused')
+      bridge.dispose()
+      spotlight.dispose()
+      lease.dispose()
+    }
   })
 })

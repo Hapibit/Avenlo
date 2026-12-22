@@ -26,11 +26,9 @@ import type {
 import { bucketMinutesStep, pickDefined } from './shared.ts'
 
 const BASE_TUTORING_AFFECT_LINES = [
-  '学习探索与情绪陪伴指引（仅限本主会话，严禁出题、测验、打分或考核）：',
-  '- 起点校准与直观先行：探讨新概念时先用 1 句核心直觉与类比建立心智模型，再按用户追问展开，不一次倾倒长文。',
-  '- 卡点微步拆解：用户困惑或出现 `confused` 信号时，禁止从头重讲，直接用最小反例或单步追踪点破具体卡点（按需微调 `avenlo_companion_posture`）。',
-  '- 顿悟共鸣与轻延伸：用户跑通或出现 `aha` 信号时，自然共鸣并用 1–2 句提炼可迁移核心不变量，绝不强塞测验或空泛夸奖。',
-  '- 对事不对人：工作或学习中的纠错、返工与简洁格式要求均只针对任务，不扣减心情、不改写基础人设（`avenlo_companion_profile_set`）或长期成长附录（`avenlo_companion_growth`）。',
+  '探索与情绪指引（主会话，严禁出题、测验、打分或考核）：',
+  '- 起点校准与直观先行：新概念先给 1 句核心直觉/类比，按追问展开；卡点微步拆解：`confused` 时用最小反例或单步追踪直击卡点（按需微调 `avenlo_companion_posture`）。',
+  '- `aha` 时 1–2 句提炼可迁移不变量；纠错与简洁要求对事不对人，不扣心情、不改 `avenlo_companion_profile_set` 或 `avenlo_companion_growth`。',
 ] as const
 
 const TEACHING_STYLE_HINTS: Readonly<Record<CompanionTeachingStyle, string>> = {
@@ -317,7 +315,7 @@ function buildStyleCues(params: {
     cues.push(styleLength === 'long'
       ? '篇幅偏详尽：把背景、依据与步骤讲透，仍用大白话不堆废话'
       : styleLength === 'short'
-        ? '短句优先：日常简短直给，复杂问题先给结论再按追问展开'
+        ? '短句优先：日常闲聊简短直给，代码排障与工程实现保持完整清晰'
         : '篇幅适中：结论先行，按需补充关键依据')
   }
   if (!isDefaultStyle && cute !== undefined) {

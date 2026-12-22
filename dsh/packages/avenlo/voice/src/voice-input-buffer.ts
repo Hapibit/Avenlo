@@ -6,7 +6,7 @@ export const VOICE_CONTINUATION_MAX_MS = 6_000
 
 /** 静默期窗口内待合并提交的语音识别与委托输入。 */
 export interface PendingVoiceInput {
-  final?: { id: string; text: string; observedAt: number }
+  final?: { id: string; latestId?: string; text: string; observedAt: number }
   delegation?: { id: string; text: string; segmentId?: string }
 }
 

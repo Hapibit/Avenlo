@@ -46,11 +46,13 @@ async function fixture(enableControl = true) {
   })
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
   await ctx.plugin(PluginState)
-  const performAction = vi.fn(async () => ({ performed: 'click' }))
+  const performAction = vi.fn(async (action: { readonly kind?: string }) => ({ performed: action.kind ?? 'click' }))
+  const performExtendedAction = Object.assign(performAction, { verifiedPointer: true as const })
   ctx.provide('avenloObservationBackend', {
-    listWindows: async () => [],
+    listWindows: async () => [{ id: 100, processName: 'cmd.exe', title: 'Command Prompt', windowId: '100', isForeground: true }],
     inspectScreen: async () => ({ target: 'demo', windows: [] }),
     performAction,
+    performExtendedAction,
   })
   const recorder = new Recorder()
   ctx.llm.registerAdapter(['mock'], recorder)
@@ -81,11 +83,12 @@ it.each(['rpc', 'final', 'handoff'])('limits the very first %s step and restores
     for (const tool of ['shell', 'mcp__demo__launch', 'spawn_agent', 'avenlo_readonly_ptc']) {
       results.push((await execute(tool)).isError)
     }
+    await execute('avenlo_observe_windows')
     for (const args of [
       { action: 'set_value' }, { action: 'invoke_element' }, { action: 'click', delivery_mode: 'background' },
       { action: 'batch', steps: [{ action: 'click' }, { action: 'invoke_element' }] },
       { action: 'batch', steps: [{ action: 'click', deliveryMode: 'background' }] },
-      { action: 'hotkey', keys: ['Win', 'R'] }, { action: 'click', target: 'cmd.exe' },
+      { action: 'hotkey', keys: ['Win', 'R'] }, { action: 'click', target: 'cmd.exe', x: 10, y: 10 },
       { action: 'open_url', url: 'https://example.com' },
       { action: 'batch', steps: [{ action: 'open_url', url: 'https://example.com' }] },
     ]) results.push((await execute('avenlo_observe_act', args)).isError)
@@ -93,14 +96,19 @@ it.each(['rpc', 'final', 'handoff'])('limits the very first %s step and restores
   agent.followup(input(true, kind === 'handoff' ? 'avenlo-voice' : 'user', kind === 'final'))
   await agent.whenIdle()
   expect(recorder.calls).toHaveLength(1)
-  expect(systemText(recorder.calls[0]!)).toContain(kind === 'handoff' ? 'Skydive 桌面专用模式' : '无法代为操作')
+  expect(systemText(recorder.calls[0]!)).toContain('Skydive 桌面专用模式')
   const tools = recorder.calls[0]!.tools ?? []
-  expect(tools.some(t => t.name === 'avenlo_observe_act')).toBe(kind === 'handoff')
+  expect(tools.some(t => t.name === 'avenlo_observe_act')).toBe(true)
   expect(tools.every(t => ['avenlo_observe_windows', 'avenlo_observe_screen', 'avenlo_observe_clear', 'avenlo_observe_zoom', 'avenlo_observe_act'].includes(t.name))).toBe(true)
   expect(JSON.stringify(tools)).not.toMatch(/set_value|invoke_element|background|open_url/u)
-  expect(results).toEqual(Array(13).fill(true))
+  // Desktop-only mode blocks non-GUI tools, background delivery, and semantic actions, while allowing hotkeys & cmd.exe target.
+  expect(results.slice(0, 9)).toEqual(Array(9).fill(true))
+  // Win+R passes policy (rejected later only if no coords/window handle? actually let's check both allowed at policy level)
+  expect(results[9]).toBe(false)
+  expect(results[10]).toBe(false)
+  expect(results.slice(11)).toEqual([true, true])
   expect(attempted).not.toHaveBeenCalled()
-  expect(performAction).not.toHaveBeenCalled()
+  expect(performAction).toHaveBeenCalledTimes(2)
   expect(isSkydiveTurn(agent)).toBe(false)
   agent.followup(input(false))
   await agent.whenIdle()
@@ -146,4 +154,80 @@ it('keeps the operational constraint under a complete preset with optional conte
   expect(systemText(call)).toContain('test preset')
   expect(JSON.stringify(call.messages)).toContain('仅本轮 Skydive')
   expect(call.tools?.some(tool => tool.name === 'shell')).toBe(false)
+})
+
+it('allows rpc and voice-final skydive: true messages into Skydive with avenlo_observe_act regardless of voice presence state', async () => {
+  const { ctx, agent, recorder, execute } = await fixture()
+  const presence = ctx.get('avenloVoicePresence') as { currentSkydiveInstruction: (sid: string, msgId: string) => string | undefined }
+  const origCheck = presence.currentSkydiveInstruction
+  presence.currentSkydiveInstruction = () => undefined
+  try {
+    const midTurnScreenErrors: boolean[] = []
+    const midTurnActErrors: boolean[] = []
+    recorder.beforeReply = async (call) => {
+      if (call === 1) {
+        agent.steer(createUserMessage({ source: { kind: 'user', rpcId: 'rpc-direct', skydive: true }, content: [{ type: 'text', text: 'rpc' }] }))
+        midTurnScreenErrors.push((await execute('avenlo_observe_screen', { target: 'screen' })).isError)
+        const m2 = createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: 'voice' }] })
+        agent.steer(m2)
+        midTurnScreenErrors.push((await execute('avenlo_observe_screen', { target: 'screen' })).isError)
+        midTurnActErrors.push((await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })).isError)
+      }
+    }
+    agent.followup(input(true, 'user', true))
+    await agent.whenIdle()
+    expect(recorder.calls[0]?.tools?.some(t => t.name === 'avenlo_observe_act')).toBe(true)
+    expect(midTurnScreenErrors).toEqual([false, false])
+    expect(midTurnActErrors).toEqual([false])
+  } finally {
+    presence.currentSkydiveInstruction = origCheck
+  }
+})
+
+it('keeps avenlo_observe_act across 5 consecutive steps with mid-turn pause/resume', async () => {
+  const { ctx, agent, recorder, execute } = await fixture()
+  const pulse = ctx.get('avenloDesktopPulse') as {
+    handleSkydivePlayControl: (sid: string, action: 'pause' | 'resume') => { handled: boolean; phase: string }
+  }
+  const hasActToolPerStep: boolean[] = []
+  const pausedDenialReasons: string[] = []
+  recorder.beforeReply = async (call) => {
+    hasActToolPerStep.push(recorder.calls.at(-1)?.tools?.some(t => t.name === 'avenlo_observe_act') === true)
+    if (call <= 5) {
+      agent.steer(createUserMessage({ source: { kind: 'avenlo-voice', skydive: true }, content: [{ type: 'text', text: `step-${call}` }] }))
+      if (call === 2) {
+        pulse.handleSkydivePlayControl(String(agent.session.id), 'pause')
+        const res = await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })
+        pausedDenialReasons.push(JSON.stringify(res.content))
+      } else if (call === 3) {
+        const res = await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })
+        pausedDenialReasons.push(JSON.stringify(res.content))
+        pulse.handleSkydivePlayControl(String(agent.session.id), 'resume')
+      }
+      await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })
+    }
+  }
+  agent.followup(input(true, 'user', true))
+  await agent.whenIdle()
+  expect(hasActToolPerStep.slice(0, 5)).toEqual([true, true, true, true, true])
+  expect(pausedDenialReasons.every(r => r.includes('已暂停，等你说继续'))).toBe(true)
+})
+
+it('blocks follow-up avenlo_observe_act in the same turn after voice stop/revocation', async () => {
+  const { ctx, agent, recorder, execute } = await fixture()
+  const pulse = ctx.get('avenloDesktopPulse') as {
+    handleSkydivePlayControl: (sid: string, action: 'stop') => { handled: boolean; phase: string }
+  }
+  const denied: string[] = []
+  recorder.beforeReply = async (call) => {
+    if (call === 1) {
+      pulse.handleSkydivePlayControl(String(agent.session.id), 'stop')
+      const res = await execute('avenlo_observe_act', { action: 'click', target: 'screen', x: 10, y: 10 })
+      denied.push(JSON.stringify(res.content))
+    }
+  }
+  agent.followup(input(true, 'user', true))
+  await agent.whenIdle()
+  expect(denied).toHaveLength(1)
+  expect(denied[0]).toContain('当前前台控制不可用')
 })

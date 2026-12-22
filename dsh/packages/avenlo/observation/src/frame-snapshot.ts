@@ -237,7 +237,7 @@ export function getFreshStandardFrame(
   if (!geometry || (!isScreen && (!geometry.pid || !geometry.hwnd)) || !lastShot || lastShot.targetKey !== targetKey) {
     return undefined
   }
-  if (lastShot.fused?.mode !== 'standard') return undefined
+  if (lastShot.fused?.mode !== 'standard' && lastShot.fused?.mode !== 'budget') return undefined
   const image = lastShot.fused.ref
   if (image.width !== geometry.outputWidth || image.height !== geometry.outputHeight) return undefined
   if (lastShot.geometry !== undefined && !sameCaptureGeometry(lastShot.geometry, geometry)) return undefined

@@ -709,11 +709,9 @@ describe('W4 observation architectural upgrades', () => {
       agent,
       signal: sig,
     })
-    expect(r2UpgradeErr.isError).toBe(true)
-    if (r2UpgradeErr.isError) {
-      expect(r2UpgradeErr.error.message).toMatch(/R2|CONTROL_DENIED/)
-    }
-    expect(invokeAttempts).toBe(invokeBeforeUpgrade + 1)
+    expect(r2UpgradeErr.isError).toBe(false)
+    // Stale element triggered 1 initial attempt + 1 UIA re-resolve retry (no longer blocked by R2 upgrade).
+    expect(invokeAttempts).toBe(invokeBeforeUpgrade + 2)
 
     // 5. gatedDefaultBackend strictly exposes performBatchAction & bringToFront only when control is enabled
     const ctxReadonly = new Context()

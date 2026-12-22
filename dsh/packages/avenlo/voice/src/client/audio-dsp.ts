@@ -547,7 +547,7 @@ export class VoiceSoftwareDenoiser {
       }
 
       gateGain += (targetGate - gateGain) * gateCoeff
-      const effectiveGate = gateGain < 0.001 && targetGate === 0 ? 0 : gateGain
+      const effectiveGate = DSP_CONSTANTS.gateFloor + (1 - DSP_CONSTANTS.gateFloor) * gateGain
       const rawOut = stftOut * effectiveGate
       const finalSample = rawOut > 1 ? 1 : rawOut < -1 ? -1 : rawOut >= -1 ? rawOut : 0
       if (output !== undefined) output[i] = finalSample

@@ -188,15 +188,13 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     })
     await Promise.resolve()
 
-    // Drop the WS socket mid-takeover -> must releaseModifiers() locally AND finish in 'idle' (NOT 'unconfirmed'!)
+    // Drop the WS socket mid-takeover -> must releaseModifiers() and stopLease() locally WITHOUT fabricating an esc interrupt RPC.
     ws.emit('close')
-    await vi.waitFor(() => {
-      expect(rpcCalls.some(c => c.method === 'avenloObservation/interruptCoDrive')).toBe(true)
-    })
     await new Promise(resolve => setTimeout(resolve, 20))
 
     expect(lease.releaseModifiers).toHaveBeenCalledTimes(1)
-    expect(statuses[statuses.length - 1]).toBe('idle')
+    expect(lease.stopLease).toHaveBeenCalled()
+    expect(rpcCalls.some(c => c.method === 'avenloObservation/interruptCoDrive')).toBe(false)
   })
 
   it('P1-D3: background and Coach annotation frames never arm takeover lease or invoke confirmCoDriveLease', async () => {
@@ -412,6 +410,9 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-b', phase: 'spotlight', mode: 'live', takeoverId: 't-b', point: { x: 10, y: 10 } } })
     expect(confirmResolvers).toHaveLength(1)
     expect(statuses).toEqual(['watching'])
+    // EXEC_END frame (active: false, phase: paused, no reason) must emit 'idle' so skydive-window leaves click-through.
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: false, sessionId: 'sess-b', phase: 'paused', controlState: 'idle', takeoverId: 't-b' } })
+    expect(statuses).toEqual(['watching', 'idle'])
 
     // 4C: switching sessionId with identical takeoverId forces re-confirmation.
     statuses.length = 0

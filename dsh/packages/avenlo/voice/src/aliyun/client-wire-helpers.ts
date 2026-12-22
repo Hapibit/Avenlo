@@ -1,9 +1,8 @@
 import WebSocket from 'ws'
 import type { RawData } from 'ws'
 import { aliyunSocketFailure, LiveVoiceError } from '../failure.js'
-import { asPlainRecord, pickDefined } from '../host-utils.js'
+import { asPlainRecord } from '../host-utils.js'
 import { parseUsageMetrics, type LiveUsageMetric } from '../protocol.js'
-import type { SkydiveOmniFastAction } from '../skydive-reflex.js'
 
 /** 阿里云实时 WebSocket 帧的松散对象视图。 */
 export type UnknownRecord = Record<string, unknown>
@@ -123,103 +122,6 @@ export function isBusyResponseError(code: string | undefined, message: string): 
   return code === 'conversation_already_has_active_response'
     || code === 'response_already_in_progress'
     || /already has an active response|response_already_in_progress/i.test(message)
-}
-
-/** 从 `skydive_fast_action` 工具调用参数解析并校验 10 类桌面动作原语。 */
-export function parseSkydiveFastActionArgs(rawArguments: unknown): SkydiveOmniFastAction | undefined {
-  let record: UnknownRecord | undefined
-  if (typeof rawArguments === 'string') {
-    try { record = asPlainRecord(JSON.parse(rawArguments)) } catch { return undefined }
-  } else {
-    record = asPlainRecord(rawArguments)
-  }
-  if (!record) return undefined
-  const action = stringField(record, 'action')
-  const num = (key: string): number | undefined => {
-    const value = record[key]
-    return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-  }
-  const norm = (key: string): number | undefined => {
-    const value = num(key)
-    return value !== undefined && value >= 0 && value <= 1000 ? value : undefined
-  }
-  if (action === 'click' || action === 'double_click' || action === 'right_click') {
-    const x = norm('x')
-    const y = norm('y')
-    if (x === undefined || y === undefined) return undefined
-    return { action, x, y, ...pickDefined({ targetName: stringField(record, 'target_name') }) }
-  }
-  if (action === 'drag') {
-    const x = norm('x')
-    const y = norm('y')
-    const toX = norm('to_x')
-    const toY = norm('to_y')
-    if (x === undefined || y === undefined || toX === undefined || toY === undefined) return undefined
-    return { action, x, y, toX, toY }
-  }
-  if (action === 'wait') {
-    const rawWait = num('wait_ms')
-    if (rawWait === undefined) return { action }
-    const waitMs = Math.min(2_000, Math.max(100, Math.round(rawWait)))
-    return { action, waitMs }
-  }
-  if (action === 'scroll') {
-    const deltaY = num('delta_y')
-    if (deltaY === undefined || !Number.isInteger(deltaY) || deltaY === 0 || Math.abs(deltaY) > 12) return undefined
-    return { action, deltaY }
-  }
-  if (action === 'annotate') {
-    const x = norm('x')
-    const y = norm('y')
-    if (x === undefined || y === undefined) return undefined
-    const rawFromX = record.from_x
-    const rawFromY = record.from_y
-    const fromX = rawFromX === undefined ? undefined : norm('from_x')
-    const fromY = rawFromY === undefined ? undefined : norm('from_y')
-    if ((rawFromX !== undefined && fromX === undefined) || (rawFromY !== undefined && fromY === undefined)) return undefined
-    const shape = stringField(record, 'annotation_shape')
-    const annotationShape = shape === 'circle' || shape === 'arrow' || shape === 'box' || shape === 'step_pin' ? shape : undefined
-    const accent = stringField(record, 'annotation_accent')
-    const annotationAccent = accent === 'sky' || accent === 'amber' || accent === 'emerald' || accent === 'rose' ? accent : undefined
-    const annotationNote = stringField(record, 'annotation_note')
-    const annotationStep = num('annotation_step')
-    return {
-      action,
-      x,
-      y,
-      ...(annotationShape === undefined ? {} : { annotationShape }),
-      ...(annotationNote === undefined ? {} : { annotationNote }),
-      ...(annotationStep === undefined ? {} : { annotationStep }),
-      ...(annotationAccent === undefined ? {} : { annotationAccent }),
-      ...(fromX === undefined ? {} : { fromX }),
-      ...(fromY === undefined ? {} : { fromY }),
-    }
-  }
-  if (action === 'press_key') {
-    const rawKey = record.key
-    if (typeof rawKey !== 'string') return undefined
-    const key = rawKey === ' ' ? ' ' : rawKey.trim()
-    if (key.length === 0 || key.length > 32) return undefined
-    return { action, key }
-  }
-  if (action === 'hotkey') {
-    const rawKeys = record.keys
-    if (!Array.isArray(rawKeys) || rawKeys.length < 1 || rawKeys.length > 5) return undefined
-    const keys: string[] = []
-    for (const entry of rawKeys) {
-      if (typeof entry !== 'string') return undefined
-      const trimmed = entry === ' ' ? 'Space' : entry.trim()
-      if (trimmed.length === 0 || trimmed.length > 32) return undefined
-      keys.push(trimmed)
-    }
-    return { action, keys }
-  }
-  if (action === 'type_text') {
-    const text = record.text
-    if (typeof text !== 'string' || text.length === 0 || text.length > 200) return undefined
-    return { action, text }
-  }
-  return undefined
 }
 
 /** 从工具调用参数中提取用户请求文本。 */

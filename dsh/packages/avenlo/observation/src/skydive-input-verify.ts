@@ -13,6 +13,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { readEncodedImageDimensions, type EncodedImageDimensions } from './capture-geometry-utils.ts'
 import type { ObservationCaptureStore } from './capture-store.ts'
 import { normalizeObservationTarget } from './consent.ts'
+import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
 import { patchFrameSha256 } from './frame-snapshot.ts'
 import { pickDefined } from './internal-utils.ts'
 import {
@@ -25,6 +26,7 @@ import type { SkydiveSecurityGuardSink } from './skydive-security.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import {
   DIRTY_RECT_HASH_TIMEOUT_MS,
+  KEYBOARD_FULLSCREEN_MAD_THRESHOLD,
   resolvePostActionDiff,
   type ActionVerificationBaseline,
 } from './tools-verify-roi.ts'
@@ -56,6 +58,7 @@ export type SkydiveVerificationOutcome =
     readonly fusedCaptureMs?: number
     readonly fusedScreenshotMode?: FusedScreenshotMode
     readonly fusedScreenshotOmittedReason?: string
+    readonly elementsText?: string
   }
   | {
     readonly status: 'unknown'
@@ -68,6 +71,7 @@ export type SkydiveVerificationOutcome =
     readonly fusedCaptureMs?: number
     readonly fusedScreenshotMode?: FusedScreenshotMode
     readonly fusedScreenshotOmittedReason?: string
+    readonly elementsText?: string
   }
 
 /** Request payload scheduling asynchronous verification after `input_ack`. */
@@ -142,17 +146,6 @@ export class SkydiveInputVerificationService {
     return this.deps.now === undefined ? performance.now() : this.deps.now()
   }
 
-  /** Read the settled verification outcome for `requestId`, or `undefined` if still pending/absent. */
-  getResult(requestId: string): SkydiveVerificationOutcome | undefined {
-    return this.records.get(requestId)?.outcome
-  }
-
-  /** Await the asynchronous verification outcome for `requestId` (if tracked). */
-  waitFor(requestId: string): Promise<SkydiveVerificationOutcome | undefined> {
-    const rec = this.records.get(requestId)
-    return rec ? rec.promise : Promise.resolve(undefined)
-  }
-
   /**
    * Schedule asynchronous verification immediately after `input_ack` without delaying the caller.
    * Returns a handle carrying the exact same `requestId` and settlement promise.
@@ -217,8 +210,11 @@ export class SkydiveInputVerificationService {
     }
 
     const backend = this.deps.resolveBackend()
+    const isKeyboardFullscreenAction = baseline?.roi === undefined
+      && (actionKind === 'press_key' || actionKind === 'hotkey' || actionKind === 'type_text')
     const probeOptions = {
       ...(request.skipUiaProbe === true ? { skipUiaProbe: true } : {}),
+      ...(isKeyboardFullscreenAction ? { madThreshold: KEYBOARD_FULLSCREEN_MAD_THRESHOLD } : {}),
       ...pickDefined({ targetWindowHandle: request.targetWindowHandle }),
     }
 
@@ -237,7 +233,10 @@ export class SkydiveInputVerificationService {
       || baseline.activeWindow !== undefined
       || baseline.focusedElement !== undefined
     )
-    const canEarlyExitSettle = request.settleMs === undefined
+    const skydiveFused = request.skydive === true
+    const skydiveFusedSettleMs = request.settleMs ?? DEFAULT_FUSED_SETTLE_MS
+    const canEarlyExitSettle = !skydiveFused
+      && request.settleMs === undefined
       && effectiveSettleMs > DEFAULT_FUSED_SETTLE_MS
       && hasBaselineProbes
 
@@ -250,10 +249,12 @@ export class SkydiveInputVerificationService {
     }
     const getSharedSettle = (): Promise<void> => {
       if (sharedSettlePromise === undefined) {
-        const remaining = effectiveSettleMs - (this.now() - deliveredAt)
-        if (remaining <= 0 || (canEarlyExitSettle && earlySettleReleased)) {
+        const targetWaitMs = skydiveFused ? skydiveFusedSettleMs : effectiveSettleMs
+        const remaining = targetWaitMs - (this.now() - deliveredAt)
+        const allowEarlyGate = skydiveFused ? request.settleMs === undefined : canEarlyExitSettle
+        if (remaining <= 0 || (allowEarlyGate && earlySettleReleased)) {
           sharedSettlePromise = Promise.resolve()
-        } else if (canEarlyExitSettle) {
+        } else if (allowEarlyGate) {
           const earlyGate = new Promise<void>((resolve) => { releaseEarlySettle = resolve })
           sharedSettlePromise = Promise.race([
             waitWithAbortSignal(Math.ceil(remaining), signal),
@@ -270,7 +271,7 @@ export class SkydiveInputVerificationService {
     const probeDeadlineMs = Math.max(DIRTY_RECT_HASH_TIMEOUT_MS, effectiveSettleMs + DIRTY_RECT_HASH_TIMEOUT_MS)
     const runDiff = async (): Promise<{ readonly diff?: PostActionDiff; readonly timedOut: boolean }> => {
       if (baseline === undefined || !hasBaselineProbes) {
-        triggerEarlySettle()
+        if (!skydiveFused) triggerEarlySettle()
         return { timedOut: false }
       }
       let boundedSignal: AbortSignal | undefined
@@ -283,7 +284,9 @@ export class SkydiveInputVerificationService {
       try {
         const first = await resolvePostActionDiff(backend, targetLabel, baseline, signal, probeOptions)
         if (first.changed || isAborted()) {
-          if (first.changed && canEarlyExitSettle) {
+          if (first.changed && skydiveFused) {
+            triggerEarlySettle()
+          } else if (first.changed && canEarlyExitSettle) {
             const minPaintRemain = DEFAULT_FUSED_SETTLE_MS - (this.now() - deliveredAt)
             if (minPaintRemain > 0) await waitWithAbortSignal(Math.ceil(minPaintRemain), signal)
           }
@@ -320,7 +323,7 @@ export class SkydiveInputVerificationService {
         this.deps.ctx.logger.debug('skydive-input-verify: diff probe failed (%s)', sanitizeVerificationError(error))
         return { timedOut: false }
       } finally {
-        triggerEarlySettle()
+        if (!skydiveFused) triggerEarlySettle()
       }
     }
 
@@ -337,16 +340,18 @@ export class SkydiveInputVerificationService {
           captureStore,
           ...(guardStore === undefined ? {} : { guardStore }),
           ...(this.deps.states === undefined ? {} : { states: this.deps.states }),
-          ...(request.skydive === true ? { skydive: true } : {}),
+          ...(skydiveFused ? { skydive: true } : {}),
           ...(ocrProvider === undefined ? {} : { ocrProvider }),
           ...(this.deps.onSecurityScanned === undefined ? {} : { onSecurityScanned: this.deps.onSecurityScanned }),
           targetLabel,
           actionKind,
           mode: request.fusedScreenshotMode,
           ...(request.matchPriorDimension === true && priorRawDimensions !== undefined
-            ? { maxDimension: Math.max(priorRawDimensions.width, priorRawDimensions.height) }
+            ? { maxDimension: Math.max(SKYDIVE_CAPTURE_MAX_DIMENSION, priorRawDimensions.width, priorRawDimensions.height) }
             : {}),
-          ...(request.settleMs === undefined ? {} : { settleMs: request.settleMs }),
+          ...(skydiveFused
+            ? { settleMs: skydiveFusedSettleMs }
+            : (request.settleMs === undefined ? {} : { settleMs: request.settleMs })),
           settleWait: getSharedSettle(),
           signal,
         })
@@ -372,6 +377,7 @@ export class SkydiveInputVerificationService {
         fusedCaptureMs: fused.fusedCaptureMs,
         fusedScreenshotMode: fused.fusedScreenshotMode,
         fusedScreenshotOmittedReason: fused.omittedReason,
+        elementsText: fused.elementsText,
       })
 
     if (isAborted()) {
@@ -397,7 +403,14 @@ export class SkydiveInputVerificationService {
       const verificationSource = diff.roiDiff !== undefined
         ? 'roi' as const
         : (combineUiaWithSha ? 'mad-and-uia' as const : diff.verificationSource)
-      const changed = combineUiaWithSha ? (diff.changed || sha256Changed) : diff.changed
+      const fullscreenShaConfirmed = diff.roiDiff === undefined
+        && diff.verificationSource === 'mad'
+        && !diff.changed
+        && sha256Changed === true
+        && (diff.visualDiffMad ?? 0) >= 0.002
+      const changed = combineUiaWithSha
+        ? (diff.changed || sha256Changed)
+        : (diff.changed || fullscreenShaConfirmed)
       const outcome: SkydiveVerificationOutcome = {
         status: 'verified',
         requestId,

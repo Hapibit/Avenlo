@@ -6,7 +6,7 @@ import type {} from '@deepseek-ai/dsh-computer-use'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { sanitizeUiQuery } from './backend.ts'
 import { CDP_BROWSER_TOOL_NAMES } from './browser-lane.ts'
-import { alignedOcrLinesForGeometry, resolveOcrSourceGeometry } from './capture-geometry-utils.ts'
+import { resolveOcrSourceGeometry } from './capture-geometry-utils.ts'
 import { assertLiveRootAgent, classifyObservationRisk, normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
 import type { InFlightControlRedirector } from './in-flight-redirect.ts'
@@ -20,14 +20,15 @@ import {
   processZoomMedia, resolveScreenshotCaptureConfig, resolveZoomSourceCoords, runWithAbortSignal,
   scopeScreenInspection, type CachedUiTreeEntry,
 } from './tools-capture.ts'
+import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
 import { isSkydiveTurn, registerToolBatch } from './skydive-policy.ts'
-import { extractSkydiveAnchors, type SkydiveAnchorHint } from './skydive-anchors.ts'
 import { buildAnnotationCoDriveEvent } from './skydive-annotations.ts'
-import { recordInspectionSecurityGuards, resolveSecurityWindowIdentity, scheduleBackgroundSecurityUiScan } from './skydive-security.ts'
+import { recordInspectionSecurityGuards, resolveSecurityWindowIdentity } from './skydive-security.ts'
 import { attachFusedScreenshotMeta, captureFusedPostActionScreenshot, resolveFusedScreenshotMode, type FusedScreenshotMode } from './skydive-fast-act.ts'
 import type { ActionEnvelopeSource } from './skydive-fast-input.ts'
+import type { SkydiveControlGear } from './skydive-control-kernel.ts'
 import type { SkydiveThreePlaneRuntime } from './skydive-three-plane.ts'
-import { executeControlActionFlow, inferRawTargetLabel } from './tools-control.ts'
+import { executeControlActionFlow, inferRawTargetLabel, resolveSpeedGearSettleMs } from './tools-control.ts'
 import { ObservationExtensionHub } from './tools-extensions.ts'
 import {
   buildObservationToolDefinitions,
@@ -90,6 +91,24 @@ export type {
   ZoomScreenResult,
 }
 
+/** Optional task-gate hooks connecting `ObservationController` to the host Skydive control kernel. */
+export interface ObservationTaskGate {
+  readonly isHeld: (sessionId: SessionId) => boolean
+  readonly waitCoDriveReady: (sessionId: SessionId, signal: AbortSignal) => Promise<void>
+  readonly onExecBegin?: (sessionId: SessionId) => (() => void) | void
+  readonly onExecEnd?: (sessionId: SessionId) => void
+  readonly getSpeedGear?: (sessionId: SessionId) => SkydiveControlGear
+  readonly onForegroundSample?: (sessionId: SessionId, action: string, fgBefore: unknown, fgAfter: unknown) => void
+  readonly onVerifyTrace?: (event: {
+    readonly sessionId: SessionId
+    readonly callId?: string
+    readonly action: string
+    readonly verifyStatus: 'changed' | 'unchanged' | 'unknown'
+    readonly captureMs?: number
+  }) => void
+  readonly onFocusLost?: (sessionId: SessionId, action: string, detail?: string) => void
+}
+
 /** Coordinates consent checks, backend calls, `CaptureGeometry` caching, PNG attachment persistence, and `pluginState` updates. */
 export class ObservationController {
   private readonly captureStore = new ObservationCaptureStore()
@@ -117,10 +136,7 @@ export class ObservationController {
     private readonly extensions?: ObservationExtensionHub,
     private readonly resolveFastControl?: () => ResolvedFastControlSettings,
     redirector?: InFlightControlRedirector,
-    private readonly taskGate?: {
-      readonly isHeld: (sessionId: SessionId) => boolean
-      readonly waitCoDriveReady: (sessionId: SessionId, signal: AbortSignal) => Promise<void>
-    },
+    private readonly taskGate?: ObservationTaskGate,
   ) {
     this.redirector = redirector
   }
@@ -151,24 +167,6 @@ export class ObservationController {
   getSessionGeometry(sessionId: SessionId, rawTarget?: string): CaptureGeometry | undefined {
     const key = normalizeObservationTarget(rawTarget).key
     return this.captureStore.getGeometry(sessionId, key)
-  }
-
-  getSkydiveAnchors(sessionId: SessionId, rawTarget: string, geometry: CaptureGeometry): readonly SkydiveAnchorHint[] {
-    const targetKey = normalizeObservationTarget(rawTarget).key
-    const cachedUi = this.captureStore.getUiTree(sessionId)
-    const lastShot = this.captureStore.getLastScreenshot(sessionId)
-    const uiElements = cachedUi?.targetKey === targetKey ? cachedUi.elementsById.values() : undefined
-    const ocrLines = lastShot?.targetKey === targetKey
-      ? alignedOcrLinesForGeometry(lastShot.localOcr, lastShot.geometry, geometry)
-      : undefined
-    return extractSkydiveAnchors({
-      geometry,
-      ...(uiElements ? { uiElements } : {}),
-      ...(ocrLines ? { ocrLines } : {}),
-      ...(lastShot?.localOcr?.coordinateWidth !== undefined && lastShot.localOcr.coordinateHeight !== undefined
-        ? { ocrCoordinateSize: { width: lastShot.localOcr.coordinateWidth, height: lastShot.localOcr.coordinateHeight } }
-        : {}),
-    })
   }
 
   publishVisualAnnotation(agent: Agent, args: Readonly<Record<string, unknown>>): Record<string, unknown> {
@@ -221,34 +219,14 @@ export class ObservationController {
     this.captureStore.clearAllUiTree()
   }
 
-  /**
-   * Clear persistent password-field guard boxes for one root session (called on observe-clear / session teardown, never on control-clear).
-   * @param sessionId - Root session identity.
-   */
-  clearSessionPasswordGuards(sessionId: SessionId): void {
-    this.guardStore.clearSessionPasswordGuards(sessionId)
+  /** Clear cached security UI scan coverage for one root session. */
+  clearSessionSecurityScans(sessionId: SessionId): void {
+    this.guardStore.clearSessionSecurityScans(sessionId)
   }
 
-  /**
-   * Clear persistent password-field guard boxes across all root sessions.
-   */
-  clearAllPasswordGuards(): void {
-    this.guardStore.clearAllPasswordGuards()
-  }
-
-  /**
-   * Clear persistent R2 semantic guard boxes for one root session (called on observe-clear / session teardown, never on control-clear).
-   * @param sessionId - Root session identity.
-   */
-  clearSessionR2SemanticGuards(sessionId: SessionId): void {
-    this.guardStore.clearSessionR2SemanticGuards(sessionId)
-  }
-
-  /**
-   * Clear persistent R2 semantic guard boxes across all root sessions.
-   */
-  clearAllR2SemanticGuards(): void {
-    this.guardStore.clearAllR2SemanticGuards()
+  /** Clear cached security UI scan coverage across all root sessions. */
+  clearAllSecurityScans(): void {
+    this.guardStore.clearAllSecurityScans()
   }
 
   /**
@@ -388,10 +366,11 @@ export class ObservationController {
         ? false
         : await isModelImageCapable(this.ctx, agent, combinedSignal)
       assertSignalNotAborted(combinedSignal)
-      const skipSkydiveFullScreenOcr = isSkydiveTurn(agent) && imageCapable
+      const skydiveTurn = isSkydiveTurn(agent)
+      const skipSkydiveFullScreenOcr = skydiveTurn && imageCapable
       const ocrProvider = skipSkydiveFullScreenOcr ? undefined : this.extensions?.getOcrProvider()
       const grounderProvider = this.extensions?.getVisionGrounder()
-      const { requestScreenshot, maxDimension, shouldRequestSom } = resolveScreenshotCaptureConfig(
+      const { requestScreenshot, maxDimension: baseMaxDim, shouldRequestSom } = resolveScreenshotCaptureConfig(
         includeScreenshot,
         imageCapable,
         ocrProvider !== undefined,
@@ -399,6 +378,8 @@ export class ObservationController {
         detail,
         annotateSom,
       )
+      const useBudgetFrame = skydiveTurn && requestScreenshot !== false
+      const maxDimension = useBudgetFrame ? SKYDIVE_CAPTURE_MAX_DIMENSION : baseMaxDim
       const inspectionRequest: ScreenInspectionRequest = {
         target: target.label,
         ...pickDefined({
@@ -495,6 +476,7 @@ export class ObservationController {
         imageCapable,
         persistScreenshot,
         compressLargePng: detail !== 'high',
+        useBudgetFrame,
         somAnnotatedActive,
         inspection,
         signal: combinedSignal,
@@ -516,13 +498,7 @@ export class ObservationController {
           })
         },
       })
-      if (isSkydiveTurn(agent) && includeUiTree === false && imageCapable && !scoped.targetMismatch) {
-        scheduleBackgroundSecurityUiScan({
-          backend: this.resolveBackend(), captureStore: this.captureStore, guardStore: this.guardStore, states: this.states,
-          sessionId, targetLabel: target.label, signal: this.consent.getSessionSignal(sessionId), logger: this.ctx.logger,
-          onScanned: () => { this.threePlane?.capabilities.prepare(sessionId, { targetLabel: target.label }) },
-        })
-      } else if (isSkydiveTurn(agent) && scopedUiTree !== undefined && !scoped.targetMismatch) {
+      if (skydiveTurn && !scoped.targetMismatch && (scopedUiTree !== undefined || (includeUiTree === false && imageCapable))) {
         this.threePlane?.capabilities.prepare(sessionId, { targetLabel: target.label })
       }
 
@@ -694,8 +670,7 @@ export class ObservationController {
     assertLiveRootAgent(this.ctx, agent)
     this.clearSessionGeometry(agent.session.id)
     this.clearSessionUiTree(agent.session.id)
-    this.clearSessionPasswordGuards(agent.session.id)
-    this.clearSessionR2SemanticGuards(agent.session.id)
+    this.clearSessionSecurityScans(agent.session.id)
     this.clearSessionLastWindows(agent.session.id)
     this.threePlane?.clearSession(agent.session.id)
     this.consent.revokeSession(agent.session.id)
@@ -778,6 +753,7 @@ export class ObservationController {
     if (receipt.dryRun || receipt.redirected || receipt.escalated) return { receipt }
     const startedAt = deliveredAt ?? performance.now()
     let releaseLease: (() => void) | undefined
+    let verifyTraceCaptureMs: number | undefined
     try {
       const imageCapable = await (imageCapability ?? isModelImageCapable(this.ctx, agent, controlSignal))
       assertSignalNotAborted(controlSignal)
@@ -789,13 +765,19 @@ export class ObservationController {
       const observe = await this.authorizeObserveFlow(agent, targetLabel, controlSignal, 'observation: 观察授权已撤销，未采集操作后截图。')
       releaseLease = observe.releaseLease
       const fusedOcrProvider = this.extensions?.getOcrProvider()
+      const rawSettle: unknown = Reflect.get(raw, 'settleMs') ?? Reflect.get(raw, 'settle_ms')
+      const explicitSettleMs = typeof rawSettle === 'number' && Number.isFinite(rawSettle) ? rawSettle : undefined
+      const effectiveFusedSettleMs = explicitSettleMs
+        ?? (skydive ? resolveSpeedGearSettleMs(this.taskGate?.getSpeedGear?.(sessionId)) : undefined)
       const fused = await captureFusedPostActionScreenshot({
         ctx: this.ctx, startedAt, sessionId, backend: this.resolveBackend(), captureStore: this.captureStore,
         guardStore: this.guardStore, states: this.states, skydive, targetLabel: observe.target.label,
         actionKind: raw.action, mode, signal: observe.combinedSignal,
+        ...(effectiveFusedSettleMs === undefined ? {} : { settleMs: effectiveFusedSettleMs }),
         ...(fusedOcrProvider === undefined ? {} : { ocrProvider: fusedOcrProvider }),
         ...(skydive ? { onSecurityScanned: (sid, label) => { this.threePlane?.capabilities.prepare(sid, { targetLabel: label }) } } : {}),
       })
+      verifyTraceCaptureMs = fused.fusedCaptureMs
       assertSignalNotAborted(observe.combinedSignal)
       return {
         receipt: attachFusedScreenshotMeta(receipt, fused),
@@ -808,6 +790,17 @@ export class ObservationController {
       return { receipt: { ...receipt, fusedScreenshotOmittedReason: detail } }
     } finally {
       releaseLease?.()
+      if (skydive && raw.action !== 'wait') {
+        this.taskGate?.onVerifyTrace?.({
+          sessionId,
+          ...(callId === undefined ? {} : { callId }),
+          action: raw.action,
+          verifyStatus: receipt.postActionDiff === undefined || receipt.postActionDiff.verificationSource === 'none'
+            ? 'unknown'
+            : (receipt.postActionDiff.changed ? 'changed' : 'unchanged'),
+          ...(verifyTraceCaptureMs === undefined ? {} : { captureMs: verifyTraceCaptureMs }),
+        })
+      }
     }
   }
 
@@ -977,13 +970,11 @@ export class ObservationController {
     const params = input.params ?? {}
     if (store instanceof DesktopSkillStore) {
       const ocrProvider = this.extensions?.getOcrProvider()
-      const cachedPasswordNodes = this.guardStore.getSessionPasswordNodes(this.captureStore, sessionId)
       return await store.replaySkill(input.skillId, params, combinedSignal, {
         backend: this.resolveBackend(),
         ...(ocrProvider === undefined ? {} : { ocrProvider }),
         consent: this.consent,
         agent,
-        ...(cachedPasswordNodes.length > 0 ? { cachedPasswordNodes } : {}),
       })
     }
     return await store.replaySkill(input.skillId, params, combinedSignal)

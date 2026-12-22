@@ -35,7 +35,7 @@ it('separates desktop-control actions from the primary API and forwards no Elect
   vi.stubGlobal('location', new URL(SKYDIVE_URL))
   await import('../src/preload-skydive.ts')
   const satellite = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshSkydive')![1] as object
-  expect(Object.keys(satellite).sort()).toEqual(['input', 'ready', 'subscribe'])
+  expect(Object.keys(satellite).sort()).toEqual(['hover', 'input', 'ready', 'subscribe'])
   vi.resetModules()
   vi.stubGlobal('process', { ...process, isMainFrame: false })
   electron.contextBridge.exposeInMainWorld.mockClear()

@@ -5,9 +5,9 @@
 import type { BrowserWindow, Rectangle } from 'electron'
 import {
   convertPhysicalRectToDip,
-  loadWin32Koffi,
   type PhysicalToDipScreenApi,
 } from './pet-window.ts'
+import { loadWin32Koffi } from './win32-koffi.ts'
 import { reportDesktopMainFallback } from './pet-ipc.ts'
 import {
   SPOTLIGHT_MIN_HEIGHT,
@@ -107,7 +107,19 @@ function resolveWin32StyleApi(
   }
 }
 
-function readWindowHandleBigInt(window: SpotlightWindowLike): bigint | undefined {
+export interface Win32NativeHandleWindowLike {
+  getNativeWindowHandle?(): Buffer
+}
+
+export interface NonActivatingWin32OverlayStyleOptions {
+  readonly clickThrough?: boolean
+  readonly loadKoffi?: typeof loadWin32Koffi
+  readonly platform?: NodeJS.Platform
+  readonly arch?: string
+  readonly hasExplicitLoader?: boolean
+}
+
+function readWindowHandleBigInt(window: Win32NativeHandleWindowLike): bigint | undefined {
   if (typeof window.getNativeWindowHandle !== 'function') return undefined
   try {
     const buf = window.getNativeWindowHandle()
@@ -122,16 +134,18 @@ function readWindowHandleBigInt(window: SpotlightWindowLike): bigint | undefined
 }
 
 /**
- * Apply Win32 `WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` to a Spotlight HWND
- * via `loadWin32Koffi()`.
+ * Apply Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (and optionally `WS_EX_TRANSPARENT` when
+ * `clickThrough: true`) via `SetWindowLongPtrW(GWL_EXSTYLE)` + `SetWindowPos(SWP_FRAMECHANGED)`
+ * so desktop overlays never steal foreground focus or appear in the taskbar/Alt-Tab switcher.
  */
-export function applySpotlightWin32Styles(
-  window: SpotlightWindowLike,
-  loadKoffiFn: typeof loadWin32Koffi = loadWin32Koffi,
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-  hasExplicitLoader = false,
+export function applyNonActivatingWin32OverlayStyles(
+  window: Win32NativeHandleWindowLike,
+  options: NonActivatingWin32OverlayStyleOptions = {},
 ): boolean {
+  const loadKoffiFn = options.loadKoffi ?? loadWin32Koffi
+  const hasExplicitLoader = options.hasExplicitLoader ?? (options.loadKoffi !== undefined)
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
   const api = resolveWin32StyleApi(loadKoffiFn, platform, arch, hasExplicitLoader)
   if (api === null) return false
   const hwnd = readWindowHandleBigInt(window)
@@ -139,8 +153,12 @@ export function applySpotlightWin32Styles(
   try {
     const currentRaw = api.getWindowLongPtr(hwnd, GWL_EXSTYLE)
     const current = typeof currentRaw === 'bigint' ? currentRaw : BigInt(currentRaw)
-    const desired = current | BigInt(WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
-    api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(desired & 0xffffffffn) : desired)
+    const baseMask = BigInt(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    const transparentBit = BigInt(WS_EX_TRANSPARENT)
+    const desired = options.clickThrough === true
+      ? (current | baseMask | transparentBit)
+      : ((current | baseMask) & ~transparentBit)
+    api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(BigInt.asIntN(32, desired)) : desired)
     api.setWindowPos(
       hwnd,
       0n,
@@ -155,6 +173,26 @@ export function applySpotlightWin32Styles(
     reportDesktopMainFallback('spotlight-win32-exstyle', error, true)
     return false
   }
+}
+
+/**
+ * Apply Win32 `WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` to a Spotlight HWND
+ * via `loadWin32Koffi()`.
+ */
+export function applySpotlightWin32Styles(
+  window: SpotlightWindowLike,
+  loadKoffiFn: typeof loadWin32Koffi = loadWin32Koffi,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  hasExplicitLoader = false,
+): boolean {
+  return applyNonActivatingWin32OverlayStyles(window, {
+    clickThrough: true,
+    loadKoffi: loadKoffiFn,
+    platform,
+    arch,
+    hasExplicitLoader,
+  })
 }
 
 /**

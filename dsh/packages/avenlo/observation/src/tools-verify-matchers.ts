@@ -6,7 +6,6 @@
 
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { filterTargetWindows, mapImageCoordsToScreen, matchesStableExePath } from './backend.ts'
-import { classifyObservationRisk } from './consent.ts'
 import { pickDefined } from './internal-utils.ts'
 import { collapseTargetWhitespace, normalizeProcessKey, parseScreenScope, parseWindowTargetSelector } from './screen-target.ts'
 import type { CachedUiTreeEntry, ObservationCaptureStore } from './tools-capture.ts'
@@ -44,32 +43,6 @@ export function isPointInsideBounds(
   bounds: UiElementNode['bounds'],
 ): boolean {
   return x >= bounds.x && x <= bounds.x + bounds.w && y >= bounds.y && y <= bounds.y + bounds.h
-}
-
-/**
- * Check whether `el` carries an `R2` high-risk semantic label or `automationId` worth preserving across refreshes.
- * @param el - Candidate UI element node.
- * @returns `true` when `el` classifies as tier `R2`.
- */
-export function isR2SemanticElement(el: UiElementNode): boolean {
-  if (el.bounds.w <= 0 || el.bounds.h <= 0) return false
-  const name = el.name.trim()
-  const autoId = el.automationId?.trim() ?? ''
-  if (name.length === 0 && autoId.length === 0) return false
-  return classifyObservationRisk({
-    tier: 'control',
-    ...(name.length > 0 ? { elementName: name } : {}),
-    ...(autoId.length > 0 ? { automationId: autoId } : {}),
-  }).rule.tier === 'R2'
-}
-
-/**
- * Build a stable deduplication key for persisted `R2` semantic guard entries.
- * @param el - R2 semantic UI element node.
- * @returns Composite deduplication key covering role, name, automationId, and bounds.
- */
-export function r2ElementDedupKey(el: UiElementNode): string {
-  return `${el.role}\0${el.name}\0${el.automationId ?? ''}\0${String(el.bounds.x)},${String(el.bounds.y)},${String(el.bounds.w)},${String(el.bounds.h)}`
 }
 
 /**

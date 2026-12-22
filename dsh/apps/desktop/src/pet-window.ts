@@ -8,6 +8,7 @@ import { isAbsolute } from 'node:path'
 import { BrowserWindow, screen, type Rectangle } from 'electron'
 import type { PetDesktopDisplay, PetDesktopHome, PetDesktopLayout, PetDesktopMessage, PetRendererInputState } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { excludeWindowFromCapture } from './capture-exclusion.ts'
+import { applyNonActivatingWin32OverlayStyles } from './ghost-spotlight-win32.ts'
 import { PET_IPC, reportDesktopMainFallback, runDesktopTeardown } from './pet-ipc.ts'
 import { createWin32ForegroundProbe, type ForegroundWindowInfo } from './pet-window-win32.ts'
 import { loadWin32Koffi } from './win32-koffi.ts'
@@ -62,6 +63,8 @@ export interface PetWindowHandle {
   setFullscreenSuppressed(suppressed: boolean): boolean
   /** 启用或关闭前景窗口守护；启用时若前景应用遮挡/重叠则暂停周期性置顶重申并柔和让出。 */
   setWindowSupervisor?(enabled: boolean): boolean
+  /** Skydive 活跃期进入被动穿透模式：锁定穿透、暂停置顶重申与前景守护，并禁止抢占焦点。 */
+  setSkydivePassive(passive: boolean): boolean
 }
 
 /**
@@ -450,9 +453,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   })
   // Exclude the transparent pet overlay from OS screen captures & WebRTC video so it never occludes user apps.
   excludeWindowFromCapture(window, { enabled: true })
+  applyNonActivatingWin32OverlayStyles(window, { clickThrough: false })
   let disposed = false
   let wantsVisible = true
   let fullscreenSuppressed = false
+  let skydivePassive = false
   let windowSupervisorEnabled = options.windowSupervisor === true
   let windowSupervisorYielded = false
   let loaded = false
@@ -464,7 +469,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   let lastSupervisorPollMs = 0
 
   const reassertTopmost = (): void => {
-    if (!alive() || fullscreenSuppressed || windowSupervisorYielded) return
+    if (!alive() || fullscreenSuppressed || skydivePassive || windowSupervisorYielded) return
     window.setAlwaysOnTop(true, process.platform === 'darwin' ? 'floating' : 'screen-saver')
     lastTopmostAssertMs = Date.now()
   }
@@ -472,11 +477,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const restoreSupervisorTopmost = (): void => {
     if (!windowSupervisorYielded) return
     windowSupervisorYielded = false
-    if (!fullscreenSuppressed && window.isVisible()) reassertTopmost()
+    if (!fullscreenSuppressed && !skydivePassive && window.isVisible()) reassertTopmost()
   }
 
   const syncWindowSupervisor = (force = false): boolean => {
-    if (!alive()) return false
+    if (!alive() || skydivePassive) return windowSupervisorYielded
     const canEvaluate = windowSupervisorEnabled && wantsVisible && !fullscreenSuppressed
       && window.isVisible() && !inputState.dragging && !inputState.menuOpen && inputState.panelOpen !== true
     if (!canEvaluate) {
@@ -504,6 +509,9 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (!alive() || mouseIgnored === !interactive) return
     mouseIgnored = !interactive
     window.setIgnoreMouseEvents(!interactive, { forward: true })
+    if (interactive && !focusable) {
+      applyNonActivatingWin32OverlayStyles(window, { clickThrough: false })
+    }
   }
 
   const contains = (rectangle: Rectangle, x: number, y: number): boolean =>
@@ -572,6 +580,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
 
   const syncInput = (): void => {
     if (!alive()) return
+    if (skydivePassive) {
+      externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined
+      applyInput(false)
+      return
+    }
     if (inputState.dragging) {
       lastPolledCursorX = Number.NaN; lastPolledCursorY = Number.NaN
       externalDragStartedAt = undefined; externalDragTimedOut = false
@@ -636,12 +649,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
 
   const pointerEntry: ScheduledPointerWindow = {
     ownerSetInterval: globalThis.setInterval,
-    isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && window.isVisible(),
+    isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && !skydivePassive && window.isVisible(),
     tick: () => {
       syncInput()
       const yielded = syncWindowSupervisor()
       const elapsed = Date.now() - lastTopmostAssertMs
-      if (alive() && wantsVisible && !fullscreenSuppressed && !yielded && window.isVisible()
+      if (alive() && wantsVisible && !fullscreenSuppressed && !skydivePassive && !yielded && window.isVisible()
         && (elapsed < 0 || elapsed >= TOPMOST_REASSERT_MS)) {
         reassertTopmost()
       }
@@ -745,6 +758,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
             || Math.abs(applied.width - viewport.width) > VIEWPORT_DPI_TOLERANCE
             || Math.abs(applied.height - viewport.height) > VIEWPORT_DPI_TOLERANCE) window.setBounds(viewport)
         }
+        if (skydivePassive) applyNonActivatingWin32OverlayStyles(window, { clickThrough: true })
         lastViewportTarget = { width: viewport.width, height: viewport.height }
         invalidateViewport()
       }
@@ -822,6 +836,27 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       else syncWindowSupervisor(true)
       return true
     },
+    setSkydivePassive: (passive) => {
+      if (!alive() || typeof passive !== 'boolean') return false
+      if (skydivePassive === passive) return true
+      skydivePassive = passive
+      if (passive) {
+        if (focusable) {
+          focusable = false
+          if (typeof window.setFocusable === 'function') window.setFocusable(false)
+          applyNonActivatingWin32OverlayStyles(window, { clickThrough: true })
+        }
+        externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined
+        applyInput(false)
+        syncPointerSchedule()
+      } else {
+        inputSyncRevision += 1
+        syncPointerSchedule()
+        if (window.isVisible()) syncInput()
+        applyNonActivatingWin32OverlayStyles(window, { clickThrough: mouseIgnored === true })
+      }
+      return true
+    },
     setInputState: (state) => {
       if (!alive()) return false
       if (![state.interactive, state.dragging, state.menuOpen].every(value => typeof value === 'boolean')
@@ -833,12 +868,13 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       inputState = { ...state }
       inputSyncRevision += 1
       if (state.menuOpen !== wasOverlay) { overlayOutsideSince = undefined; overlayCancelled = false }
-      const needsFocus = state.menuOpen || state.panelOpen === true
+      const needsFocus = !skydivePassive && (state.menuOpen || state.panelOpen === true)
       if (needsFocus !== focusable) {
         focusable = needsFocus
         if (typeof window.setFocusable === 'function') window.setFocusable(needsFocus)
+        if (!needsFocus) applyNonActivatingWin32OverlayStyles(window, { clickThrough: skydivePassive || mouseIgnored === true })
       }
-      if ((openedEditor || (state.menuOpen && !wasOverlay)) && typeof window.focus === 'function') window.focus()
+      if (!skydivePassive && (openedEditor || (state.menuOpen && !wasOverlay)) && typeof window.focus === 'function') window.focus()
       syncPointerSchedule()
       syncInput()
       return true

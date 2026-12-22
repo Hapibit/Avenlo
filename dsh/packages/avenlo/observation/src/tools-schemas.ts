@@ -11,7 +11,6 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { InferValue, ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { assertLiveRootAgent } from './consent.ts'
-import type { SkydiveLineStream } from './skydive-line-stream.ts'
 import { pickDefined } from './internal-utils.ts'
 import {
   assertNoUnknownObsKeys,
@@ -349,7 +348,7 @@ export interface ObservationToolControllerContract {
     signal: AbortSignal,
     callId?: string,
     beforeInput?: () => void,
-    actionSource?: 'voice-reflex' | 'omni' | 'model-tool' | 'stream',
+    actionSource?: 'voice-reflex' | 'omni' | 'model-tool',
   ): Promise<{ readonly receipt: ObservationControlReceipt; readonly screenshotRef?: ImageAttachmentRef }>
   /** Publish a click-through visual coach annotation without OS input. */
   publishVisualAnnotation?(agent: Agent, args: Readonly<Record<string, unknown>>): Record<string, unknown>
@@ -497,7 +496,7 @@ const ATOMIC_ACT_SHARED_PARAMETERS = {
   },
   text: {
     type: 'string',
-    description: 'type_text 动作输入文本（Unicode SendInput）或 set_value 动作写入 UIA ValuePattern 的文本（严禁写入密码框与只读框）。',
+    description: 'type_text 动作输入文本（Unicode SendInput）或 set_value 动作写入 UIA ValuePattern 的文本。',
   },
   key: {
     type: 'string',
@@ -540,14 +539,12 @@ const ATOMIC_ACT_SHARED_PARAMETERS = {
  * @param rootAgent - Owning live root Agent scope.
  * @param controller - Host observation controller handling consent, caching, and dispatch.
  * @param lifetime - Host plugin lifetime abort signal.
- * @param lines - Only the active Skydive bundle may offer a line planner.
  * @returns Array of registered {@link ToolDefinition} objects.
  */
 export function buildObservationToolDefinitions(
   rootAgent: Agent,
   controller: ObservationToolControllerContract,
   lifetime: AbortSignal,
-  lines?: SkydiveLineStream,
 ): ToolDefinition[] {
   const verifyCaller = (caller: Agent | undefined, signal: AbortSignal): { caller: Agent; signal: AbortSignal } => {
     const verified = assertLiveRootAgent(rootAgent.ctx, caller, rootAgent)
@@ -599,7 +596,7 @@ export function buildObservationToolDefinitions(
         },
         include_screenshot: {
           type: 'boolean',
-          description: '当底层提供方支持截图且当前模型支持图像输入时，是否通过附件服务保存并附带 PNG 截图。',
+          description: '当底层提供方支持截图且当前模型支持图像输入时，是否通过附件服务保存并附带截图（Skydive 模式下自动缩放为符合视觉 token 预算的 JPEG）。',
         },
         include_ui_tree: {
           type: 'boolean',
@@ -608,7 +605,7 @@ export function buildObservationToolDefinitions(
         detail: {
           type: 'string',
           enum: ['standard', 'high'],
-          description: '截图分辨率档位：默认 "standard"（长边不超过 1568px）；需要辨认小字或精细细节时设为 "high"（最高 4096px）。',
+          description: '截图分辨率档位：默认 "standard"（长边不超过 1568px）；非 Skydive 场景需要辨认小字或精细细节时设为 "high"（最高 4096px）。Skydive 控屏模式下所有截图均自动缩放以符合视觉 token 预算；如需辨认小字请改用 avenlo_observe_zoom 截取 ≤1280×960 的局部区域。',
         },
         ui_query: {
           type: 'string',
@@ -639,7 +636,6 @@ export function buildObservationToolDefinitions(
           args.detail,
           resolveObsStringAlias(raw, 'ui_query', 'uiQuery'),
           resolveObsBoolAlias(raw, 'annotate_som', 'annotateSom'),
-          ...(exec.parent && lines?.allowsChild(exec) ? [{ requireReference: true }] as const : []),
         )
         const payload = {
           ...out.snapshot,
@@ -662,10 +658,10 @@ export function buildObservationToolDefinitions(
         defineTool({
           name: 'avenlo_observe_zoom',
           description:
-            '对已授权窗口截图中的矩形区域执行原生分辨率局部放大采样（zoom），返回裁剪 PNG 图像与缩放几何信息；'
+            '对已授权窗口截图中的矩形区域执行原生分辨率局部放大采样（zoom），返回裁剪图像（小区域保持无损 PNG，超出视觉 token 预算时自动缩放为 JPEG）与缩放几何信息；'
             + (controller.supportsControlActions()
-              ? '随后可在 avenlo_observe_act 或 avenlo_observe_ptc（gui.act(...)）中传入 from_zoom=true 精准回映射点击坐标。'
-              : '当前未开启电脑控制时仅用于只读放大观察（开启电脑控制后可在 avenlo_observe_act 或 avenlo_observe_ptc 中传入 from_zoom=true 回映射坐标）。'),
+              ? '随后可在 avenlo_observe_act 或非 Skydive 场景下的 avenlo_observe_ptc（gui.act(...)）中传入 from_zoom=true 精准回映射点击坐标。'
+              : '当前未开启电脑控制时仅用于只读放大观察（开启电脑控制后可在 avenlo_observe_act 或非 Skydive 场景下的 avenlo_observe_ptc 中传入 from_zoom=true 回映射坐标）。'),
           planAccess: 'read',
           parameters: {
             target: { type: 'string', description: '目标窗口标题、进程名或 pid:<id>。' },
@@ -735,12 +731,12 @@ export function buildObservationToolDefinitions(
             action: {
               type: 'string',
               required: true,
-              enum: [...SKILL_ATOMIC_ACTIONS, 'mouse_move', 'batch', 'annotate', ...(lines ? ['stream'] : [])],
+              enum: [...SKILL_ATOMIC_ACTIONS, 'mouse_move', 'batch', 'annotate'],
               description: '桌面控制动作类型（invoke_element / set_value 通过 UIA 直达控件，annotate 为只读屏幕高亮标注，batch 顺序执行 1–6 步原子动作）。',
             },
             dryRun: {
               type: 'boolean',
-              description: '可选。设为 true 时先在桌面标注靶心预演并校验权限边界，绝不落真点击或注入按键（未传时继承设置页默认 Dry-Run 开关）。',
+              description: '可选。设为 true 时先在桌面标注靶心预演，绝不落真点击或注入按键（未传时继承设置页默认 Dry-Run 开关）。',
             },
             mouseSpeed: {
               type: 'string',
@@ -750,7 +746,7 @@ export function buildObservationToolDefinitions(
             return_screenshot: {
               type: 'string',
               enum: ['none', 'cruise', 'standard'],
-              description: '可选。操作完成后是否同次直接附带轻量巡航截图（"cruise" 为 1280px 跳过 UIA 树，Skydive 模式默认开启以减半轮次）。',
+              description: '可选。操作完成后是否同次直接附带按视觉 token 预算自适应缩放的轻量截图（跳过 UIA 树，Skydive 模式默认开启以减半轮次）。',
             },
             inter_key_ms: {
               type: 'number',
@@ -806,20 +802,11 @@ export function buildObservationToolDefinitions(
               return toScreenObserveOutput(controller.publishVisualAnnotation(caller, args))
             }
             const { caller, signal } = verifyWritable(exec, exec.agent, exec.signal, 'observation: 计划模式（Plan Mode）下禁止执行键鼠控制操作')
-            if (args.action === 'stream') {
-              if (!lines || exec.parent) throw new ObservationError('CONTROL_DENIED', '仅实时控屏允许流式规划。')
-              assertNoUnknownObsKeys({ ...args }, ['action', 'target'], ['action', 'target'], 'avenlo_observe_act')
-              const out = await lines.run(caller, exec, args.target ?? 'screen', signal)
-              return toScreenObserveOutput(out.receipt, out.screenshotRef)
-            }
-            const check = lines && exec.parent ? () => { lines.checkFrame(exec) } : lines?.bindDirect(caller)
             const normalized = normalizeActToolArgs(args)
             if (controller.performControlActionWithScreenshot !== undefined) {
-              const source = lines && exec.parent ? 'stream' : 'model-tool'
-              const out = await controller.performControlActionWithScreenshot(caller, normalized, signal, exec.rootCallId, check, source)
+              const out = await controller.performControlActionWithScreenshot(caller, normalized, signal, exec.rootCallId, undefined, 'model-tool')
               return toScreenObserveOutput(out.receipt, out.screenshotRef)
             }
-            if (check) throw new ObservationError('CONTROL_DENIED', '当前控屏驱动不支持派发前校验。')
             const receipt = await controller.performControlAction(caller, normalized, signal)
             return toScreenObserveOutput(receipt)
           },

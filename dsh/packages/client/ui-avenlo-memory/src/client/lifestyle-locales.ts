@@ -84,6 +84,7 @@ export const lifeZh = {
   lifeJournalPromisesSection: '承诺',
   lifeJournalMilestonesSection: '已达成里程碑',
   lifeJournalDue: '到期',
+  lifeQqCompanion: 'QQ 分身',
 } as const
 
 /** 身体、生活与日程共享的本地化键。 */
@@ -177,4 +178,5 @@ export const lifeEn: Record<LifeKey, string> = {
   lifeJournalPromisesSection: 'Promises',
   lifeJournalMilestonesSection: 'Achieved Milestones',
   lifeJournalDue: 'Due',
+  lifeQqCompanion: 'QQ Companion',
 }

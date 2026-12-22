@@ -33,6 +33,10 @@ export interface ExtendedActionDispatchOptions {
   readonly cornerFailSafe?: boolean
   readonly dryRun?: boolean
   readonly fastPreparedTarget?: boolean
+  /** Capture a local `128x128` ROI baseline after cursor move + hover dwell, immediately before button DOWN. */
+  readonly capturePreClickRoi?: boolean
+  /** Full end-to-end Skydive trace correlation ID propagated from voice to worker. */
+  readonly traceId?: string
 }
 
 /** Zoom inspection request dispatched through the worker's `zoom` tool. */

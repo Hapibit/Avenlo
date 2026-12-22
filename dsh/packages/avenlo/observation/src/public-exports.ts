@@ -15,12 +15,15 @@ export {
   WATCH_THUMB_BYTES,
 } from './ambient-sense.ts'
 export type { AmbientSenseMonitorOptions } from './ambient-sense.ts'
+export * from './skydive-control-kernel.ts'
 export * from './skydive-capability.ts'
 export * from './skydive-fast-input.ts'
 export * from './skydive-input-verify.ts'
 export * from './skydive-three-plane.ts'
+export * from './skydive-trace.ts'
 
 export {
+  buildDeepUiProfileKey,
   ALLOWED_UIA_PATTERNS,
   assertSignalNotAborted,
   assertWindowScopedHotkeyAllowed,
@@ -266,8 +269,6 @@ export type {
   RawWatchThumbnailSample,
   ScreenInspectionRequest,
   ScreenInspectionResult,
-  SkydiveDirectStreamInput,
-  SkydiveDirectStreamResult,
   StableWindowHandle,
   UiAutomationPatternName,
   UiElementNode,
@@ -294,7 +295,6 @@ export type {
   RoiBounds,
   RoiDiffResult,
   RoiGrayscaleSample,
-  SkydiveBridgeConfig,
   VirtualScreenBounds,
 } from './types-fast-control.ts'
 
@@ -362,6 +362,38 @@ export {
 } from './win32-fast-roi-diff.ts'
 export type { RoiPixelMadMetrics, Win32RoiCaptureFfi } from './win32-fast-roi-diff.ts'
 
-export { createSkydiveHttpBackend, validateSkydiveEndpointUrl } from './skydive-bridge.ts'
-export type { SkydiveBridgeOptions } from './skydive-bridge.ts'
 export type { CuaWorkerBackendSpec } from './backend.ts'
+export type { SessionPerceptionSnapshot } from './capture-store.ts'
+export {
+  isBrowserForegroundProcess,
+  isChromiumBrowserProcess,
+  isDangerousBrowserUriInput,
+  UNTRUSTED_DESKTOP_DATA_CLOSE,
+  UNTRUSTED_DESKTOP_DATA_OPEN,
+  wrapUntrustedDesktopData,
+} from './skydive-structural-guards.ts'
+export {
+  isDefaultChromiumUserDataDir,
+  validateChrome136UserDataDir,
+} from './browser-lane.ts'
+export {
+  computeEncodedContentRect,
+  projectViewportNormPoint,
+  unpadViewportNormCoord,
+} from './skydive-viewport.ts'
+export {
+  createWin32SecureDesktopProbe,
+  isSecureDesktopUacError,
+  loadWin32SecureDesktopProbe,
+  SECURE_DESKTOP_UAC_TAG,
+  WIN32_DESKTOP_READOBJECTS,
+  WIN32_ERROR_ACCESS_DENIED,
+  type Win32SecureDesktopFfi,
+  type Win32SecureDesktopProbe,
+} from './win32-worker-guard.ts'
+export type {
+  PointSecurityProbeRequest,
+  PointSecurityProbeResult,
+  WebRtcEncodedContentRect,
+  WebRtcStreamViewport,
+} from './types.ts'

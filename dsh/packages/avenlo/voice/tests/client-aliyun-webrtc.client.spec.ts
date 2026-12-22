@@ -776,4 +776,148 @@ describe('LiveClientSession WebRTC H.264 dial and graceful WebSocket fallback', 
       peer.close()
     }
   })
+
+  it('P0-MM-1: defers replaceTrack while active turn is busy, unblocks on speech_stopped/response.done, and relays webrtc-viewport after keyframe barrier', async () => {
+    vi.useFakeTimers()
+    const micTrack = makeTrack('audio', 'Mic')
+    const videoTrack = makeTrack('video', 'Display 2')
+    const boundVp = {
+      displayId: '2002',
+      physicalBounds: { x: 1920, y: 0, width: 2560, height: 1440 },
+      logicalBounds: { x: 1920, y: 0, width: 2560, height: 1440 },
+      dpiScale: 1,
+      captureEpoch: 3,
+    }
+    let senderTrack: ReturnType<typeof makeTrack> | null = null
+    const replaceTrack = vi.fn(async (next: ReturnType<typeof makeTrack> | null) => { senderTrack = next })
+    let framesSent = 0
+    const dcListeners = new Map<string, Set<(event: { data: string }) => void>>()
+    const fakeDataChannel = {
+      label: 'oai-events',
+      readyState: 'open',
+      send: vi.fn(),
+      close: vi.fn(),
+      addEventListener: vi.fn((type: string, fn: (event: { data: string }) => void) => {
+        const set = dcListeners.get(type) ?? new Set()
+        set.add(fn)
+        dcListeners.set(type, set)
+      }),
+      removeEventListener: vi.fn(),
+    }
+    class DeferPeerConnection extends StubEventTarget {
+      iceGatheringState = 'complete'
+      connectionState = 'connected'
+      localDescription: RTCSessionDescriptionInit | null = null
+      addTransceiver = vi.fn((kind: string) => ({
+        setCodecPreferences: vi.fn(),
+        sender: {
+          get track() { return kind === 'video' ? senderTrack : micTrack },
+          getParameters: () => ({ encodings: [{}] }),
+          setParameters: vi.fn(async () => undefined),
+          replaceTrack: kind === 'video' ? replaceTrack : vi.fn(async () => undefined),
+        },
+      }))
+      createDataChannel = vi.fn(() => fakeDataChannel)
+      createOffer = vi.fn(async () => ({ type: 'offer' as const, sdp: OFFER_SDP }))
+      setLocalDescription = vi.fn(async (desc: RTCSessionDescriptionInit) => { this.localDescription = desc })
+      setRemoteDescription = vi.fn(async () => undefined)
+      getStats = vi.fn(async () => new Map([
+        ['c1', { id: 'c1', type: 'codec', mimeType: 'video/H264' }],
+        ['v1', { id: 'v1', type: 'outbound-rtp', kind: 'video', codecId: 'c1', bytesSent: framesSent * 4000, framesSent, frameWidth: 1280, frameHeight: 720, timestamp: Date.now() }],
+      ]))
+      close = vi.fn()
+    }
+    const wsSent: string[] = []
+    class CaptureWebSocket extends StubEventTarget {
+      static readonly OPEN = 1
+      readyState = 1
+      binaryType = 'arraybuffer'
+      readonly connectedUrl: string
+      constructor(url: string) {
+        super()
+        this.connectedUrl = url
+        queueMicrotask(() => {
+          for (const fn of this.listeners.get('open') ?? []) fn({})
+        })
+      }
+      send = vi.fn((data: string) => { wsSent.push(data) })
+      close(): void { this.readyState = 3 }
+    }
+    class StubAudioContext {
+      state: AudioContextState = 'running'
+      currentTime = 0
+      destination = {}
+      addEventListener = vi.fn()
+      removeEventListener = vi.fn()
+      resume = vi.fn(async () => undefined)
+      close = vi.fn(async () => undefined)
+    }
+
+    vi.stubGlobal('dshDesktop', { displayMediaViewport: vi.fn(async () => boundVp) })
+    vi.stubGlobal('RTCPeerConnection', DeferPeerConnection)
+    vi.stubGlobal('RTCRtpSender', {
+      getCapabilities: () => ({
+        codecs: [{ mimeType: 'video/H264', clockRate: 90_000, sdpFmtpLine: 'packetization-mode=1;profile-level-id=42e01f' }],
+      }),
+    })
+    vi.stubGlobal('WebSocket', CaptureWebSocket)
+    vi.stubGlobal('AudioContext', StubAudioContext)
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [micTrack], getAudioTracks: () => [micTrack] })),
+        getDisplayMedia: vi.fn(async () => ({ getTracks: () => [videoTrack], getVideoTracks: () => [videoTrack] })),
+      },
+    })
+
+    const offer = await prepareAliyunWebRtcOffer(new AbortController().signal)
+    const peer = await offer.complete({
+      context: new StubAudioContext() as never,
+      audioPath: 'plugins/avenlo-voice/audio',
+      callToken: 'tok-defer',
+      answerSdp: ANSWER_SDP,
+      skydive: true,
+      startMuted: false,
+    })
+    const emitDc = (payload: Record<string, unknown>) => {
+      for (const fn of dcListeners.get('message') ?? []) fn({ data: JSON.stringify(payload) })
+    }
+    try {
+      // Initial webrtc-viewport sent on open
+      expect(wsSent.some(m => m.includes('"type":"webrtc-viewport"') && m.includes('"displayId":"2002"'))).toBe(true)
+
+      // 1. session.updated mounts video track
+      emitDc({ type: 'session.updated' })
+      await Promise.resolve()
+      expect(replaceTrack).toHaveBeenCalledTimes(1)
+      expect(replaceTrack).toHaveBeenLastCalledWith(videoTrack)
+
+      // 2. Mid-flight response.created defers replaceTrack on setMuted(true) until response.done!
+      emitDc({ type: 'response.created' })
+      peer.setMuted(true)
+      expect(replaceTrack).toHaveBeenCalledTimes(1)
+      emitDc({ type: 'response.done' })
+      await Promise.resolve()
+      expect(replaceTrack).toHaveBeenCalledTimes(2)
+      expect(replaceTrack).toHaveBeenLastCalledWith(null)
+
+      // 3. Brief VAD noise (speech_started -> speech_stopped without response) unblocks deferred replaceTrack!
+      emitDc({ type: 'input_audio_buffer.speech_started' })
+      peer.setMuted(false)
+      expect(replaceTrack).toHaveBeenCalledTimes(2)
+      emitDc({ type: 'input_audio_buffer.speech_stopped' })
+      await Promise.resolve()
+      expect(replaceTrack).toHaveBeenCalledTimes(3)
+      expect(replaceTrack).toHaveBeenLastCalledWith(videoTrack)
+
+      // 4. Keyframe barrier: advancing framesSent emits refreshed webrtc-viewport
+      wsSent.length = 0
+      framesSent = 5
+      await vi.advanceTimersByTimeAsync(1_600)
+      expect(wsSent.some(m => m.includes('"type":"webrtc-viewport"') && m.includes('"captureEpoch":3'))).toBe(true)
+    } finally {
+      peer.close()
+      vi.useRealTimers()
+    }
+  })
 })

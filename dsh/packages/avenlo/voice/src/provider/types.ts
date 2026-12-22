@@ -1,9 +1,6 @@
 import type { RealtimeFrame } from '../realtime-frame.js'
 import type { VoiceProviderKind } from '../kinds.js'
 import type { LiveClientMessage, LiveServerEvent } from '../protocol.js'
-import type { SkydiveOmniFastAction } from '../skydive-reflex.js'
-
-export type { SkydiveOmniFastAction }
 
 /** 支持的实时语音底层服务提供方类型。 */
 export type { VoiceProviderKind }
@@ -50,16 +47,8 @@ export interface VoiceProviderEvents {
   onFinalTranscript?(id: string, text: string): void
   /** A failed recognition or disconnected input stream invalidated pending desktop commands. */
   onInputInvalidated?(itemId?: string): void
-  /** Single-brain realtime video+audio model started streaming a Skydive visual fast action. */
-  onSkydiveFastActionStarted?(itemId: string): void
-  /** Single-brain realtime video+audio model proposed a direct Skydive visual fast action. */
-  onSkydiveFastAction?(itemId: string, callId: string, action: SkydiveOmniFastAction): void
-  /** Realtime model explicitly requested escalating a Skydive task to the backend planner via `voice_delegate_task`. */
-  onSkydiveEscalationRequested?(itemId: string, callId: string, text: string): void
   /** Realtime voice model requested ending the active call after a brief spoken farewell. */
   onEndCallRequested?(callId: string, reason?: string): void
-  /** Provider finished a response turn (allows fast-action waiters to fall back immediately when unused). */
-  onProviderResponseEnded?(hadFastAction: boolean, itemId?: string, cancelled?: boolean): void
 }
 
 export interface VoiceProviderSession {
@@ -94,14 +83,6 @@ export interface VoiceProviderSession {
   handleWebRtcEvent?(payload: Record<string, unknown>): void
   /** Notify a WebRTC session that the client's `oai-events` DataChannel closed unexpectedly. */
   notifyWebRtcClosed?(reason: string): void
-  /** Send a deferred `function_call_output` receipt for a host-handled realtime tool call. */
-  respondToFunctionCall?(callId: string, output: string): void
-  /** Reply with `function_call_output` and request one host-attributed continuation response for an active Skydive task. */
-  requestToolContinuation?(
-    callId: string,
-    output: string,
-    attribution: { readonly itemId: string; readonly taskId: string },
-  ): boolean
   cancelSpeech(): Promise<void>
   close(): Promise<void>
 }

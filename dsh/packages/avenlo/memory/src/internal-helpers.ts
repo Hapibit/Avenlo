@@ -181,7 +181,7 @@ export async function writeTextAtomic(
     try {
       await rm(tmpPath, { force: true })
     } catch (cleanupErr) {
-      console.debug('[avenlo-memory] writeTextAtomic tmp cleanup skipped:', errorMessage(cleanupErr))
+      console.warn('[avenlo-memory] writeTextAtomic tmp cleanup skipped:', errorMessage(cleanupErr))
     }
     throw err
   }

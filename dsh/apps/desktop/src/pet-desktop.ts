@@ -104,6 +104,8 @@ export interface DesktopPetBroker {
   publishCoDrive(event: PetCoDriveHudEvent): boolean
   /** Render or dismiss an R2 high-risk confirmation card on live desktop pet windows. */
   presentR2Confirm(payload: PetR2ConfirmPayload | null): boolean
+  /** Lock live desktop pet windows into passive click-through/non-focusing mode while Skydive is active. */
+  setSkydivePassive(passive: boolean): void
 }
 
 interface ReadyWaiter { resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -265,6 +267,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
   const nativeReminderSeen = new Map<string, number>()
   let lastReportedVisible = false
   let pendingR2Confirm: PetR2ConfirmPayload | null = null
+  let skydivePassive = false
 
   const liveLeases = (): Lease[] => [...leases.values()].filter(
     lease => !lease.handle.window.isDestroyed() && !lease.owner.isDestroyed(),
@@ -883,6 +886,7 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
           },
         }))
         if (!visible) handle.hide()
+        if (skydivePassive) handle.setSkydivePassive(true)
         const petContents = handle.window.webContents
         const ownerContents = owner.webContents
         const onClosed = (): void => { close(lease) }
@@ -1099,9 +1103,8 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
 
     register(PET_IPC.focusMainWindow, (event) => {
       const primary = requirePrimary(event)
-      if (typeof primary.isMinimized === 'function' && primary.isMinimized() && typeof primary.restore === 'function') {
-        primary.restore()
-      }
+      if (skydivePassive) return
+      if (typeof primary.isMinimized === 'function' && primary.isMinimized() && typeof primary.restore === 'function') primary.restore()
       if (typeof primary.show === 'function') primary.show()
       if (typeof primary.focus === 'function') primary.focus()
     })
@@ -1356,14 +1359,9 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
     if (url.protocol !== 'dsh-app:' || url.hostname !== 'pet' || url.username !== '' || url.password !== '' || url.search !== '') return empty(400)
     const parts = url.pathname.split('/')
     if (parts.length !== 5 || parts[0] !== '' || parts[1] !== 'assets') return empty(404)
-    const rawPetId = parts[2] ?? ''
-    const rawGeneration = parts[3] ?? ''
-    const rawDigest = parts[4] ?? ''
+    const [rawPetId = '', rawGeneration = '', rawDigest = ''] = [parts[2], parts[3], parts[4]]
     let petId: string
-    try {
-      petId = decodeURIComponent(rawPetId)
-      text(petId, 'petId')
-    } catch { return empty(400) /* Reject invalid percent-encoding or petId format. */ }
+    try { petId = decodeURIComponent(rawPetId); text(petId, 'petId') } catch { return empty(400) /* Reject invalid percent-encoding or petId format. */ }
     if (!/^[1-9][0-9]{0,15}$/u.test(rawGeneration) || !SHA256_HEX.test(rawDigest)) return empty(400)
     const requestedGeneration = Number(rawGeneration)
     if (!Number.isSafeInteger(requestedGeneration)) return empty(400)
@@ -1422,17 +1420,17 @@ export function installDesktopPet(options: DesktopPetOptions): DesktopPetBroker 
       if (disposed) return false
       const sanitized = parseR2ConfirmPayload(payload)
       pendingR2Confirm = sanitized
-      return broadcastHud('pet-r2-confirm-send', (lease) => {
-        send(lease, { type: 'r2-confirm', generation: lease.generation, payload: sanitized })
-      })
+      return broadcastHud('pet-r2-confirm-send', (lease) => { send(lease, { type: 'r2-confirm', generation: lease.generation, payload: sanitized }) })
+    },
+    setSkydivePassive(passive: boolean): void {
+      if (disposed || skydivePassive === passive) return
+      skydivePassive = passive
+      for (const lease of liveLeases()) lease.handle.setSkydivePassive(passive)
     },
     dispose() {
       if (disposed) return
-      disposed = true
-      pendingR2Confirm = null
-      nativeReminder?.cancel()
-      nativeReminderSeen.clear()
-      cleanupCore()
+      disposed = true; pendingR2Confirm = null; skydivePassive = false
+      nativeReminder?.cancel(); nativeReminderSeen.clear(); cleanupCore()
       ownerToken = undefined; ownerEpoch = undefined; latestGenerations.clear()
     },
   }

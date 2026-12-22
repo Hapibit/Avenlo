@@ -1159,3 +1159,42 @@ it('tolerates Windows 125%/150% fractional DPI viewport rounding with zero per-f
     pet.dispose()
   }
 })
+
+it('locks click-through, pauses topmost/supervisor polling, and suppresses focus steals while Skydive passive mode is active', async () => {
+  vi.useFakeTimers()
+  const pet = createPetWindow({ ...options(), windowSupervisor: true })
+  const win = windows[0]!
+  win.resolveLoad()
+  await pet.ready
+  try {
+    // Move cursor over pet body so pet is interactive before Skydive starts.
+    electron.cursor.mockReturnValue({ x: 260, y: 260 })
+    vi.advanceTimersByTime(60)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+
+    // Enter Skydive passive mode: immediately locks click-through, pauses 60ms/250ms/5s timers, and blocks setFocusable/focus.
+    expect(pet.setSkydivePassive(true)).toBe(true)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+    win.setAlwaysOnTop.mockClear()
+    win.setFocusable.mockClear()
+    win.focus.mockClear()
+    win.setIgnoreMouseEvents.mockClear()
+
+    pet.setInputState({ interactive: true, dragging: false, menuOpen: true, panelOpen: true })
+    expect(win.setFocusable).not.toHaveBeenCalledWith(true)
+    expect(win.focus).not.toHaveBeenCalled()
+    expect(win.setIgnoreMouseEvents).not.toHaveBeenCalledWith(false, { forward: true })
+
+    vi.advanceTimersByTime(6_000)
+    expect(win.setAlwaysOnTop).not.toHaveBeenCalled()
+    expect(win.setIgnoreMouseEvents).not.toHaveBeenCalledWith(false, { forward: true })
+
+    // Exit Skydive passive mode: restores interactive hit-testing cleanly.
+    expect(pet.setSkydivePassive(false)).toBe(true)
+    expect(win.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false, { forward: true })
+  } finally {
+    pet.dispose()
+    vi.useRealTimers()
+  }
+})

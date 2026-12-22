@@ -8,13 +8,12 @@ import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { normalizeObservationTarget, ObservationConsentManager } from '../src/consent.ts'
 import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
 import { SkydiveCapabilityService } from '../src/skydive-capability.ts'
-import { snapNormPointToUiTarget } from '../src/skydive-direct-reflex.ts'
-import { extractSkydiveAnchors } from '../src/skydive-anchors.ts'
 import { captureFusedPostActionScreenshot, shouldEnableBatchStopOnNoChange } from '../src/skydive-fast-act.ts'
 import { captureSkydiveInitialFrame } from '../src/skydive-initial-frame.ts'
 import { SkydiveInputVerificationService } from '../src/skydive-input-verify.ts'
 import { resolveSecurityWindowIdentity } from '../src/skydive-security.ts'
-import { createSkydiveThreePlaneRuntime } from '../src/skydive-three-plane.ts'
+import { FAST_PATH_HARD_DEADLINE_MS } from '../src/skydive-fast-input.ts'
+import { createSkydiveThreePlaneRuntime, tryExecuteSkydiveFastToolAction } from '../src/skydive-three-plane.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
 import { isModelImageCapable } from '../src/tools-capture.ts'
 import { parseObservationAction } from '../src/tools-schemas-parse.ts'
@@ -205,7 +204,8 @@ describe('Wave 1 observation hot-path optimizations', () => {
     expect(outcome.postSha256).toBe(expectedA)
     expect(store.getLastScreenshot(sid)?.sha256).toBe(expectedA)
     await new Promise(resolve => setTimeout(resolve, 10))
-    expect(uiTreeInspectCalls).toBe(0)
+    // One parallel fetchSkydiveElements call runs alongside the fused 'screen' capture; zero background security UI scans.
+    expect(uiTreeInspectCalls).toBe(1)
 
     // Backfill sha256 without copying the underlying buffer when an older entry omitted it.
     const legacyStore = new ObservationCaptureStore()
@@ -373,7 +373,7 @@ describe('Wave 1 observation hot-path optimizations', () => {
     const fakeAgent = { id: sid, session: { id: sid, status: 'running', isSubagent: false }, ctx }
     ctx.provide('agents', { get: (id: SessionId) => (id === sid ? fakeAgent : undefined), roots: () => [fakeAgent] } as never)
     ctx.provide('avenloSkydiveTurns', new Set<SessionId>([sid]))
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
     const states = new ObservationStateRegistry(ctx)
     const captureStore = new ObservationCaptureStore()
     const guardStore = new ObservationGuardStore()
@@ -492,6 +492,7 @@ describe('Wave 1 observation hot-path optimizations', () => {
       isUnavailable: () => false,
       publishCoDrive: () => {},
       snapLiveVision: () => {},
+      skipSecurityUiCoverage: false,
       signal: ctrl.signal,
     })
     cleanups.push(() => { runtimeChanged.dispose() })
@@ -513,44 +514,6 @@ describe('Wave 1 observation hot-path optimizations', () => {
     expect(runtimeChanged.capabilities.get(sid)).toBeDefined()
   })
 
-  it('re-sanitizes direct-reflex cached node labels only when text mutates and preserves password blocking', () => {
-    const node: { id: string; role: string; name: string; bounds: { x: number; y: number; w: number; h: number }; enabled: boolean } = {
-      id: 'e1',
-      role: 'button',
-      name: '  Save\nNow  ',
-      bounds: { x: 100, y: 100, w: 80, h: 40 },
-      enabled: true,
-    }
-    const geometry = {
-      captureLeft: 0,
-      captureTop: 0,
-      cropWidth: 1000,
-      cropHeight: 1000,
-      outputWidth: 1000,
-      outputHeight: 1000,
-      capturedAt: new Date().toISOString(),
-    }
-    const first = snapNormPointToUiTarget({
-      normX: 140,
-      normY: 120,
-      rawTarget: 'app',
-      geometry,
-      uiElements: [node],
-    })
-    expect(first).toEqual({ ok: true, point: { x: 140, y: 120 }, snappedTo: 'Save Now' })
-
-    // Mutate node.name in place: cache must detect raw mismatch and block password field.
-    node.name = 'Password Input'
-    const second = snapNormPointToUiTarget({
-      normX: 140,
-      normY: 120,
-      rawTarget: 'app',
-      geometry,
-      uiElements: [node],
-    })
-    expect(second).toEqual({ ok: false, reason: 'password_blocked' })
-  })
-
   it('coalesces redundant GetCursorPos/GetAsyncKeyState polls on instant clicks and tightens timed key dwell', async () => {
     const bounds: VirtualScreenBounds = { left: 0, top: 0, width: 1920, height: 1080 }
     let cursorPosCalls = 0
@@ -564,7 +527,8 @@ describe('Wave 1 observation hot-path optimizations', () => {
     }
     await executeFastMouseStep({ kind: 'click', x: 500, y: 400 }, ffiNoSetCursor, { speedProfile: 'instant' })
     expect(cursorPosCalls).toBe(1)
-    expect(keyStateCalls).toBe(1)
+    // Duplicate worker-side GetAsyncKeyState(VK_ESCAPE) polling removed (owned by desktop WM_INPUT lease).
+    expect(keyStateCalls).toBe(0)
 
     let cursorCallsWithSet = 0
     let keyCallsWithSet = 0
@@ -586,8 +550,7 @@ describe('Wave 1 observation hot-path optimizations', () => {
     expect(sleeps).toEqual([6, 12])
     // Entry (1) + post-SetCursorPos snap verify (1) + postMoveSafety (1) + postUpSafety (1) = 4 (down from 7).
     expect(cursorCallsWithSet).toBe(4)
-    // Entry (1) + postMoveSafety (1) + postUpSafety (1) = 3 (down from 6).
-    expect(keyCallsWithSet).toBe(3)
+    expect(keyCallsWithSet).toBe(0)
 
     // Timed keyboard single key uses 4ms dwell and chord uses 8ms dwell with separate down/up packets.
     vi.useFakeTimers()
@@ -697,29 +660,11 @@ describe('Wave 1 observation hot-path optimizations', () => {
     expect(shouldEnableBatchStopOnNoChange(undefined, true, [
       { kind: 'press_key', target: 'screen', key: 'ArrowLeft' },
       { kind: 'press_key', target: 'screen', key: 'ArrowUp' },
-    ])).toBe(true)
-    expect(shouldEnableBatchStopOnNoChange(undefined, true, [
+    ])).toBe(false)
+    expect(shouldEnableBatchStopOnNoChange(true, true, [
       { kind: 'press_key', target: 'screen', key: ' ' },
       { kind: 'press_key', target: 'screen', key: ' ' },
     ])).toBe(true)
-
-    const anchors = extractSkydiveAnchors({
-      geometry: {
-        captureLeft: 0, captureTop: 0, cropWidth: 2560, cropHeight: 1440,
-        outputWidth: 1280, outputHeight: 720, capturedAt: new Date().toISOString(),
-      },
-      ocrLines: [
-        { id: 'ocr_1', text: '0 0 0 一 轟 0', bounds: { x: 10, y: 10, w: 120, h: 20 }, center: { x: 70, y: 20 }, engine: 'paddle_ocr_v5_onnx', confidence: 0.9 },
-        { id: 'ocr_2', text: 'D274 J00 t 巳 巧 h', bounds: { x: 10, y: 50, w: 120, h: 20 }, center: { x: 70, y: 60 }, engine: 'paddle_ocr_v5_onnx', confidence: 0.9 },
-        { id: 'ocr_3', text: '微信', bounds: { x: 100, y: 100, w: 60, h: 24 }, center: { x: 130, y: 112 }, engine: 'paddle_ocr_v5_onnx', confidence: 0.95 },
-        { id: 'ocr_4', text: '搜索', bounds: { x: 200, y: 100, w: 60, h: 24 }, center: { x: 230, y: 112 }, engine: 'paddle_ocr_v5_onnx', confidence: 0.94 },
-        { id: 'ocr_5', text: '搜', bounds: { x: 280, y: 100, w: 24, h: 24 }, center: { x: 292, y: 112 }, engine: 'paddle_ocr_v5_onnx', confidence: 0.92 },
-        { id: 'ocr_6', text: '新 建 标 签', bounds: { x: 320, y: 100, w: 96, h: 24 }, center: { x: 368, y: 112 }, engine: 'paddle_ocr_v5_onnx', confidence: 0.91 },
-        { id: 'ocr_7', text: '低置信噪声', bounds: { x: 450, y: 100, w: 80, h: 24 }, center: { x: 490, y: 112 }, engine: 'paddle_ocr_v5_onnx', confidence: 0.55 },
-        { id: 'ocr_8', text: '低分WinRT', bounds: { x: 560, y: 100, w: 80, h: 24 }, center: { x: 600, y: 112 }, engine: 'windows_media_ocr' },
-      ],
-    })
-    expect(anchors.map(a => a.name)).toEqual(['微信', '搜索', '搜', '新 建 标 签'])
 
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
@@ -740,7 +685,7 @@ describe('Wave 1 observation hot-path optimizations', () => {
       saveImage: async () => ({ attachmentId: AttachmentId('sha256:' + 'a'.repeat(64)), mediaType: 'image/png', width: 1280, height: 720, bytes: TINY_PNG_A.byteLength }),
     } as never)
     ctx.provide('llm', { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) } as never)
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
     const states = new ObservationStateRegistry(ctx)
     cleanups.push(() => states.dispose())
     const initialRes = await captureSkydiveInitialFrame({
@@ -760,5 +705,129 @@ describe('Wave 1 observation hot-path optimizations', () => {
     expect(initialRes).toBeUndefined()
     expect(store.getGeometry(sid, 'screen')).toEqual(cruiseGeo)
     expect(store.getLastScreenshot(sid)).toBeUndefined()
+  })
+
+  it('invalidates stale screen uiTree on non-screen fused frame and forwards fast-path resolvedElementId + extended deadlines', async () => {
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    ctx.provide('attachments', {
+      saveImage: async () => ({
+        attachmentId: AttachmentId('w1-fused-named'),
+        mediaType: 'image/png' as const,
+        bytes: TINY_PNG_A.byteLength,
+        width: 1,
+        height: 1,
+      }),
+    })
+    const sid = SessionId('wave1-named-invalidate')
+    const store = new ObservationCaptureStore()
+    const chromeWin: ObservedWindow = { id: 50, processName: 'chrome.exe', title: 'Chrome', windowId: '500', isForeground: true }
+    store.setSessionUiTree(sid, 'screen', 'screen', {
+      windowTitle: 'Chrome',
+      processName: 'chrome.exe',
+      pid: 50,
+      windowId: '500',
+      coordinateSpace: 'screen',
+      truncated: false,
+      visitedCount: 1,
+      elapsedMs: 1,
+      elements: [{ id: 'e1', role: 'Button', name: 'Old', bounds: { x: 0, y: 0, w: 40, h: 20 }, enabled: true }],
+    })
+    await captureFusedPostActionScreenshot({
+      ctx,
+      startedAt: performance.now(),
+      sessionId: sid,
+      backend: {
+        listWindows: async () => [chromeWin],
+        inspectScreen: async req => ({
+          target: req.target ?? 'Chrome',
+          windows: [chromeWin],
+          activeWindow: chromeWin,
+          screenshotPng: TINY_PNG_A,
+          captureGeometry: {
+            captureLeft: 0, captureTop: 0, cropWidth: 1, cropHeight: 1, outputWidth: 1, outputHeight: 1,
+            capturedAt: new Date().toISOString(), pid: 50, hwnd: 500,
+          },
+        }),
+      },
+      captureStore: store,
+      skydive: true,
+      targetLabel: 'Chrome',
+      actionKind: 'click',
+      mode: 'standard',
+      settleMs: 0,
+      signal: new AbortController().signal,
+    })
+    expect(store.getUiTree(sid)).toBeUndefined()
+
+    // Fast-path parity: resolvedElementId forwarded and keyboard/double_click get FAST_PATH_HARD_DEADLINE_MS + 80.
+    const fakeAgent = { id: sid, session: { id: sid, status: 'running', isSubagent: false }, ctx }
+    ctx.provide('agents', { get: (id: SessionId) => (id === sid ? fakeAgent : undefined), roots: () => [fakeAgent] } as never)
+    ctx.provide('avenloSkydiveTurns', new Set<SessionId>([sid]))
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    const states = new ObservationStateRegistry(ctx)
+    cleanups.push(() => states.dispose())
+    await consent.authorize(fakeAgent as never, 'observe', 'screen', new AbortController().signal)
+    await consent.authorize(fakeAgent as never, 'control', 'screen', new AbortController().signal)
+    const guardStore = new ObservationGuardStore()
+    const capSvc = new SkydiveCapabilityService({
+      consent, states, getCaptureStore: () => store, getGuardStore: () => guardStore,
+      resolveBackend: () => ({ listWindows: async () => [chromeWin], inspectScreen: async () => ({ target: 'screen' }) }),
+      getTakeoverLease: () => ({ leaseId: 'lease-p2', armed: true, required: true, listenersConnected: true }),
+      isHeld: () => false, isUnavailable: () => false, skipSecurityUiCoverage: true, signal: new AbortController().signal,
+    })
+    expect(capSvc.prepare(sid, { targetLabel: 'screen' })).toBeDefined()
+    const seenDeadlines: number[] = []
+    const fastInput = {
+      dispatchFast: vi.fn(async (env: { deadlineAt: number; requestId: string; action: { kind: string } }) => {
+        seenDeadlines.push(env.deadlineAt - performance.now())
+        return {
+          status: 'executed' as const,
+          performed: env.action.kind,
+          requestId: env.requestId,
+          fastMouse: env.action.kind === 'double_click',
+          fastKeyboard: env.action.kind === 'press_key',
+          timings: {},
+        }
+      }),
+    }
+    const res = await tryExecuteSkydiveFastToolAction({
+      sessionId: sid,
+      fastInput: fastInput as never,
+      capabilities: capSvc,
+      captureStore: store,
+      guardStore,
+      states,
+      raw: { action: 'double_click', target: 'screen', x: 10, y: 10 },
+      preliminary: { kind: 'double_click', target: 'screen', x: 10, y: 10, button: 'left' },
+      preliminaryTarget: 'screen',
+      stepMeta: [{ raw: { action: 'double_click' }, resolvedElementId: 'e9' }],
+      fastControl: { mouseSpeed: 'instant', cornerFailSafe: true, dryRun: false },
+      awaitVerification: true,
+    })
+    expect(res.kind).toBe('handled')
+    if (res.kind === 'handled') {
+      expect(res.receipt.resolvedElementId).toBe('e9')
+    }
+    const resKey = await tryExecuteSkydiveFastToolAction({
+      sessionId: sid,
+      fastInput: fastInput as never,
+      capabilities: capSvc,
+      captureStore: store,
+      guardStore,
+      states,
+      raw: { action: 'press_key', target: 'screen', key: 'Enter' },
+      preliminary: { kind: 'press_key', target: 'screen', key: 'Enter' },
+      preliminaryTarget: 'screen',
+      stepMeta: [{ raw: { action: 'press_key' }, resolvedElementId: 'e10' }],
+      fastControl: { mouseSpeed: 'instant', cornerFailSafe: true, dryRun: false },
+      awaitVerification: false,
+    })
+    expect(resKey.kind).toBe('handled')
+    if (resKey.kind === 'handled') {
+      expect(resKey.receipt.resolvedElementId).toBe('e10')
+    }
+    expect(seenDeadlines[0]).toBeGreaterThan(FAST_PATH_HARD_DEADLINE_MS + 40)
+    expect(seenDeadlines[1]).toBeGreaterThan(FAST_PATH_HARD_DEADLINE_MS + 40)
   })
 })

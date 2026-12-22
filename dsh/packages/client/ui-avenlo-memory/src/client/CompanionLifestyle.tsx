@@ -255,6 +255,7 @@ export function CompanionLifestyle({
       { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
       { value: 'life', label: t('lifeDiaryReview'), id: `${tabId}-life`, panelId: `${tabId}-life-panel` },
       { value: 'schedule', label: t('lifeRoutine'), id: `${tabId}-schedule`, panelId: `${tabId}-schedule-panel` },
+      { value: 'qq', label: t('lifeQqCompanion'), id: `${tabId}-qq`, panelId: `${tabId}-qq-panel` },
     ]} />
     <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
       <LifestylePanels
@@ -286,6 +287,7 @@ export function CompanionLifestyle({
         onBodyAction={(action, signal): Promise<CompanionBodyActionOutcome | void> => (
           companionActions?.actBody?.(action, day, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))
         )}
+        {...companionActions?.qqRemote === undefined ? {} : { qqRemote: companionActions.qqRemote }}
         onMonthChange={setMonth}
         onRefresh={() => { setRevision(value => value + 1) }}
       />

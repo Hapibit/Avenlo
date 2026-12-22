@@ -164,7 +164,7 @@ export interface CompanionRootSessionOption {
   readonly live?: boolean | undefined
 }
 /** Sub-tab identifier inside the companion lifestyle panel. */
-export type CompanionLifestyleTab = 'body' | 'life' | 'schedule'
+export type CompanionLifestyleTab = 'body' | 'life' | 'schedule' | 'qq'
 /** Tokenized tab navigation request forwarded from Hero quick actions into CompanionLifestyle. */
 export interface CompanionLifestyleTabRequest {
   readonly tab: CompanionLifestyleTab
@@ -224,6 +224,7 @@ export interface CompanionHumanActions {
   getDailyBriefing?: (signal: AbortSignal, sessionId?: string) => Promise<readonly CompanionDailyBriefingItem[]>
   ambientOverview?: (signal: AbortSignal) => Promise<CompanionAmbientNow>
   watchAmbient?: (signal: AbortSignal) => AsyncIterable<CompanionAmbientNow>
+  qqRemote?: import('./qq/qq-contract.ts').QqCompanionUiRemote | undefined
   savePersona: (update: PersonaUpdate, expected: Pick<PersonaRecord, 'name' | 'description' | 'style'>, signal: AbortSignal) => Promise<PersonaRecord>
   setGrowthEnabled: (enabled: boolean, signal: AbortSignal) => Promise<void>
   addGrowth: (text: string, signal: AbortSignal) => Promise<{ id: GrowthId; retained: boolean; evicted: GrowthId[] }>

@@ -16,8 +16,26 @@ import {
   stopMediaStream,
   type WebRtcMicDenoiserGraph,
 } from './audio-utils.js'
-import { answerSdpHasH264Video, preferH264InSdp, prioritizeH264Codecs, WebRtcDataChannelHub } from './aliyun-webrtc-channel.js'
-export { preferH264InSdp, prioritizeH264Codecs } from './aliyun-webrtc-channel.js'
+import {
+  answerSdpHasH264Video,
+  computeAspectPreservingVideoConstraints,
+  enrichViewportWithEncodedAspect,
+  extractVideoTelemetryFromStats,
+  preferH264InSdp,
+  prioritizeH264Codecs,
+  queryBoundDesktopViewport,
+  WebRtcDataChannelHub,
+  type OutboundVideoSample,
+} from './aliyun-webrtc-channel.js'
+export {
+  computeAspectPreservingVideoConstraints,
+  enrichViewportWithEncodedAspect,
+  extractVideoTelemetryFromStats,
+  preferH264InSdp,
+  prioritizeH264Codecs,
+  type ClientWebRtcEncodedContentRect,
+  type ClientWebRtcStreamViewport,
+} from './aliyun-webrtc-channel.js'
 import { raceWithAbort, throwIfAborted, waitForSocketOpen } from './capture-prepare.js'
 import { quantizeLevel, rmsFromAnalyser, smoothLevel } from './levels.js'
 import { captureMicrophone } from './microphone.js'
@@ -37,10 +55,10 @@ const VIDEO_TARGET_FPS = 30
 const VIDEO_MAX_FPS = 30
 const ZERO_FRAME_STALL_POLLS = 3
 
-/** Minimum screen video capture constraints prioritizing crisp UI text at smooth H.264 cadence. */
+/** Minimum screen video capture constraints prioritizing crisp UI text at smooth H.264 cadence (supports 16:10 up to 1920x1200). */
 export const SKYDIVE_VIDEO_CONSTRAINTS: MediaTrackConstraints = {
   width: { ideal: 1280, max: 1920 },
-  height: { ideal: 720, max: 1080 },
+  height: { ideal: 800, max: 1200 },
   frameRate: { ideal: VIDEO_TARGET_FPS, max: VIDEO_MAX_FPS },
 }
 
@@ -49,65 +67,6 @@ export function canUseAliyunWebRtc(): boolean {
   if (typeof globalThis.RTCPeerConnection !== 'function' || typeof navigator === 'undefined') return false
   const devices: unknown = Reflect.get(navigator, 'mediaDevices')
   return typeof devices === 'object' && devices !== null && typeof Reflect.get(devices, 'getDisplayMedia') === 'function'
-}
-
-interface OutboundVideoSample {
-  readonly bytesSent: number
-  readonly framesSent: number
-  readonly timestampMs: number
-}
-
-/**
- * Extract real negotiated video codec, FPS, resolution, and bitrate telemetry from an `RTCStatsReport`.
- * @param stats - Live WebRTC stats map returned by `RTCPeerConnection.getStats()`.
- * @param previous - Optional previous outbound video sample for delta bitrate/FPS calculation.
- * @returns Parsed {@link LiveVideoTelemetry} and sample state, or `undefined` if no outbound video report exists.
- */
-export function extractVideoTelemetryFromStats(
-  stats: Iterable<Record<string, unknown>>,
-  previous?: OutboundVideoSample,
-): { readonly telemetry: LiveVideoTelemetry; readonly sample: OutboundVideoSample } | undefined {
-  const codecs = new Map<string, string>()
-  let outbound: Record<string, unknown> | undefined
-  for (const report of stats) {
-    if (report.type === 'codec' && typeof report.id === 'string' && typeof report.mimeType === 'string') {
-      codecs.set(report.id, report.mimeType)
-    } else if (report.type === 'outbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
-      outbound = report
-    }
-  }
-  if (outbound === undefined) return undefined
-  const bytesSent = typeof outbound.bytesSent === 'number' && Number.isFinite(outbound.bytesSent) ? outbound.bytesSent : 0
-  const framesSent = typeof outbound.framesSent === 'number' && Number.isFinite(outbound.framesSent) ? outbound.framesSent : 0
-  const timestampMs = typeof outbound.timestamp === 'number' && Number.isFinite(outbound.timestamp) ? outbound.timestamp : Date.now()
-  const dtMs = previous !== undefined && timestampMs > previous.timestampMs ? timestampMs - previous.timestampMs : 0
-  const reportedFps = typeof outbound.framesPerSecond === 'number' && Number.isFinite(outbound.framesPerSecond)
-    ? outbound.framesPerSecond
-    : undefined
-  const derivedFps = dtMs > 0 && framesSent >= (previous?.framesSent ?? 0)
-    ? ((framesSent - (previous?.framesSent ?? 0)) * 1000) / dtMs
-    : 0
-  const fps = Math.round((reportedFps ?? derivedFps) * 10) / 10
-  const bitrateKbps = dtMs > 0 && bytesSent >= (previous?.bytesSent ?? 0)
-    ? Math.round(((bytesSent - (previous?.bytesSent ?? 0)) * 8) / dtMs)
-    : 0
-  const rawMime = typeof outbound.codecId === 'string' ? codecs.get(outbound.codecId) : undefined
-  const codec = rawMime ? rawMime.replace(/^video\//iu, '').toUpperCase() : 'UNKNOWN'
-  const width = typeof outbound.frameWidth === 'number' && Number.isFinite(outbound.frameWidth) ? Math.round(outbound.frameWidth) : 0
-  const height = typeof outbound.frameHeight === 'number' && Number.isFinite(outbound.frameHeight) ? Math.round(outbound.frameHeight) : 0
-  return {
-    telemetry: {
-      transport: 'aliyun-webrtc',
-      codec,
-      fps,
-      width,
-      height,
-      bitrateKbps,
-      framesSent,
-      capturedAt: Date.now(),
-    },
-    sample: { bytesSent, framesSent, timestampMs },
-  }
 }
 
 /** Active WebRTC media peer conforming to `LiveClientSession`'s peer contract. */
@@ -152,8 +111,9 @@ export interface PreparedAliyunWebRtcOffer {
 
 const WEBRTC_SEND_PREFIX = '{"type":"webrtc-send","payload":'
 const TRIGGER_TYPES = [
-  'session.updated', 'response.created', 'output_audio_buffer.started',
-  'input_audio_buffer.speech_started', 'response.function_call_arguments.done',
+  'session.updated', 'response.created', 'response.done', 'response.cancelled',
+  'output_audio_buffer.started', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped',
+  'response.function_call_arguments.done', 'error',
 ] as const
 
 function extractWebRtcSendPayloadRaw(raw: string): string | undefined {
@@ -258,6 +218,17 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
     }
   })()
 
+  let boundViewport: Awaited<ReturnType<typeof queryBoundDesktopViewport>>
+  try {
+    boundViewport = await queryBoundDesktopViewport()
+    throwIfAborted(signal)
+  } catch (error) {
+    dspGraph?.dispose()
+    stopMediaStream(micStream)
+    stopMediaStream(screenStream)
+    throw error
+  }
+
   const audioTracks = micStream.getAudioTracks()
   const videoTracks = screenStream.getVideoTracks()
   if (audioTracks.length === 0 || videoTracks.length === 0) {
@@ -277,6 +248,20 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
     }
   } catch (error) {
     logAudioFallback('videoTrack.contentHint assignment skipped', error)
+  }
+  if (typeof videoTrack.getSettings === 'function') {
+    const nativeW = boundViewport?.physicalBounds.width ?? videoTrack.getSettings().width
+    const nativeH = boundViewport?.physicalBounds.height ?? videoTrack.getSettings().height
+    const aspectConstraints = nativeW !== undefined && nativeH !== undefined
+      ? computeAspectPreservingVideoConstraints(nativeW, nativeH, { maxFps: VIDEO_MAX_FPS })
+      : undefined
+    if (aspectConstraints !== undefined && typeof videoTrack.applyConstraints === 'function') {
+      await videoTrack.applyConstraints(aspectConstraints).catch((error: unknown) => {
+        logAudioFallback('WebRTC videoTrack aspect-preserving applyConstraints skipped', error)
+      })
+    }
+    const postSettings = videoTrack.getSettings()
+    boundViewport = enrichViewportWithEncodedAspect(boundViewport, postSettings.width, postSettings.height)
   }
   const processedAudioTrack = dspGraph?.processedTrack ?? rawAudioTrack
   const outboundMicStream = dspGraph?.processedStream ?? micStream
@@ -408,6 +393,12 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
       let peerReturned = false
       let muted = options.startMuted ?? true
       let sessionReady = false
+      let speechActive = false
+      let responseActive = false
+      const isTurnBusy = (): boolean => speechActive || responseActive
+      let pendingVideoSync = false
+      let awaitingKeyframeBarrier = false
+      let keyframeBaselineFramesSent = 0
       let attachedVideo = false
       let desiredVideo: boolean | undefined
       let videoAttachSeq = 0
@@ -420,6 +411,12 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
         if (liveAttached !== undefined && desiredVideo === undefined) attachedVideo = liveAttached
         const activeTarget = desiredVideo ?? attachedVideo
         if (typeof videoTransceiver.sender.replaceTrack === 'function' && activeTarget !== shouldStream) {
+          // Never swap/detach the video sender mid-flight during an active model turn; defer until idle.
+          if (isTurnBusy()) {
+            pendingVideoSync = true
+            return
+          }
+          pendingVideoSync = false
           const seq = ++videoAttachSeq
           desiredVideo = shouldStream
           void videoTransceiver.sender.replaceTrack(shouldStream ? videoTrack : null).then(
@@ -431,12 +428,19 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
               }
               attachedVideo = observed ?? shouldStream
               desiredVideo = undefined
+              if (shouldStream && attachedVideo) {
+                awaitingKeyframeBarrier = true
+                keyframeBaselineFramesSent = previousVideoSample?.framesSent ?? 0
+              } else {
+                awaitingKeyframeBarrier = false
+              }
             },
             (error: unknown) => {
               const observed = readSenderAttached()
               if (observed !== undefined) attachedVideo = observed
               else if (!shouldStream) attachedVideo = true
               if (seq === videoAttachSeq) desiredVideo = undefined
+              awaitingKeyframeBarrier = false
               logAudioFallback('WebRTC video replaceTrack skipped', error)
             },
           )
@@ -672,6 +676,9 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
 
         if (options.skydive) {
           sendControl({ type: 'skydive-input', muted })
+          if (boundViewport !== undefined) {
+            sendControl({ type: 'webrtc-viewport', viewport: boundViewport })
+          }
         }
 
         const relayInbound = (rawJson: string): void => {
@@ -682,7 +689,24 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
             const eventType = typeof parsed.type === 'string' ? parsed.type : ''
             if (eventType === 'session.updated') {
               sessionReady = true
+              speechActive = false
+              responseActive = false
               syncVideoUplink()
+            }
+            if (eventType === 'input_audio_buffer.speech_started') {
+              speechActive = true
+            }
+            if (eventType === 'input_audio_buffer.speech_stopped') {
+              speechActive = false
+              if (!isTurnBusy() && pendingVideoSync) syncVideoUplink()
+            }
+            if (eventType === 'response.created' || eventType === 'response.function_call_arguments.done') {
+              responseActive = true
+            }
+            if (eventType === 'response.done' || eventType === 'response.cancelled' || eventType === 'error') {
+              speechActive = false
+              responseActive = false
+              if (pendingVideoSync) syncVideoUplink()
             }
             if (eventType === 'response.created' || eventType === 'output_audio_buffer.started') {
               unmutePlaybackIfAllowed()
@@ -747,6 +771,22 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
               const extracted = extractVideoTelemetryFromStats(items, previousVideoSample)
               if (extracted === undefined) return
               previousVideoSample = extracted.sample
+              if (options.skydive && boundViewport !== undefined && extracted.telemetry.width > 0 && extracted.telemetry.height > 0) {
+                const prevSize = boundViewport.encodedFrameSize
+                const sizeChanged = prevSize === undefined
+                  || prevSize.width !== extracted.telemetry.width
+                  || prevSize.height !== extracted.telemetry.height
+                if (sizeChanged) {
+                  boundViewport = enrichViewportWithEncodedAspect(boundViewport, extracted.telemetry.width, extracted.telemetry.height)
+                  if (boundViewport !== undefined) sendControl({ type: 'webrtc-viewport', viewport: boundViewport })
+                }
+              }
+              if (awaitingKeyframeBarrier && extracted.telemetry.framesSent > keyframeBaselineFramesSent) {
+                awaitingKeyframeBarrier = false
+                if (options.skydive && boundViewport !== undefined) {
+                  sendControl({ type: 'webrtc-viewport', viewport: boundViewport })
+                }
+              }
               if (muted || extracted.telemetry.framesSent > 0) {
                 zeroFramePolls = 0
                 if (extracted.telemetry.framesSent > 0) loggedVideoStall = false
@@ -799,6 +839,7 @@ export async function prepareAliyunWebRtcOffer(signal: AbortSignal): Promise<Pre
             if (closedByUs) return
             const changed = muted !== nextMuted
             muted = nextMuted
+            if (nextMuted) speechActive = false
             setMicTracksEnabled(!nextMuted)
             syncVideoUplink()
             if (nextMuted) {

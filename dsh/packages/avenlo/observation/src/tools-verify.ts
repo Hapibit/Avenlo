@@ -4,21 +4,14 @@
  */
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { sameCaptureGeometry } from './capture-geometry-utils.ts'
-import { filterTargetWindows, MAX_CUA_ELEMENTS } from './backend.ts'
-import { classifyObservationRisk, normalizeObservationTarget, PASSWORD_GUARDED_ACTIONS } from './consent.ts'
+import { filterTargetWindows } from './backend.ts'
+import { classifyObservationRisk, normalizeObservationTarget } from './consent.ts'
 import type { AuthorizeRiskContext } from './consent.ts'
 import { collapseTargetWhitespace, normalizeProcessKey, parseScreenScope, parseWindowTargetSelector } from './screen-target.ts'
-import {
-  isActivationKeyAction,
-  isFocusedPasswordProbe,
-  isFocusPasswordProtectedAction,
-  type PendingBackgroundUiScan,
-} from './skydive-security.ts'
+import type { PendingBackgroundUiScan } from './skydive-security.ts'
 import { pickDefined } from './internal-utils.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import {
-  buildCachedWindowIdentity,
-  type CachedFallbackWindowMeta,
   type CachedUiTreeEntry,
   type ObservationCaptureStore,
 } from './tools-capture.ts'
@@ -27,9 +20,7 @@ import {
   doesCachedEntryMatchTarget,
   extractWindowMetaFromCachedEntry,
   isPointInsideBounds,
-  isR2SemanticElement,
   nonEmptyGuardText,
-  r2ElementDedupKey,
   resolvePasswordGuardScreenPoints,
   type ResolvedTargetWindowMeta,
 } from './tools-verify-matchers.ts'
@@ -44,14 +35,11 @@ import {
 import { ObservationError } from './types.ts'
 import type {
   BatchFailedStep,
-  CaptureGeometry,
   CoordinateSpace,
-  FocusedElementProbe,
   ObservationAction,
   ObservationErrorCode,
   PostActionDiff,
   UiElementNode,
-  UiTreeSnapshot,
 } from './types.ts'
 
 export {
@@ -75,10 +63,7 @@ const TERMINAL_CONTROL_ERROR_CODES = new Set<ObservationErrorCode>([
   'ACTION_DRIVER_UNAVAILABLE',
 ])
 
-const MAX_GUARD_WINDOWS_PER_SESSION = 16
-const MAX_R2_ELEMENTS_PER_WINDOW = 64
-
-/** Short TTL in milliseconds caching per-window security UIA scan coverage across rapid clicks. */
+/** Short TTL in milliseconds caching per-window UIA scan coverage across rapid clicks. */
 export const SECURITY_UI_SCAN_TTL_MS = 4_000
 
 interface SecurityScanCoverageEntry {
@@ -146,8 +131,11 @@ export function resolvePostActionDiagnosticHint(params: {
 }): string | undefined {
   if (params.actionKind === 'wait' || params.postActionDiff.changed) return undefined
   if (params.skydive && !params.failedStep) {
-    const status = params.postActionDiff.verificationSource === 'none' ? '缺少可比较的画面' : '未检测到画面变化'
-    return `${status}，请先核对最新画面，勿重复执行已发送的操作。`
+    const isClick = params.actionKind === 'click' || params.actionKind === 'double_click' || params.actionKind === 'triple_click'
+    if (isClick && params.postActionDiff.roiDiff !== undefined) {
+      return '未检测到画面变化，请先核对最新画面，勿重复执行已发送的操作。'
+    }
+    return undefined
   }
   if (params.postActionDiff.verificationSource === 'none' && params.failedStep === undefined) return undefined
   if (isWindowNotForeground(params.targetLabel, params.postActionDiff.activeWindowAfter)) {
@@ -236,13 +224,8 @@ export function matchFreshUiElementNode(
   return undefined
 }
 
-/**
- * Persistent session guard store retaining password-field bounds and `R2` semantic elements
- * across `ui_query` misses, window switches, and control revocation.
- */
+/** Per-session UIA scan coverage cache used by Skydive capability tracking. */
 export class ObservationGuardStore {
-  private readonly passwordGuardsBySession = new Map<SessionId, readonly CachedUiTreeEntry[]>()
-  private readonly r2SemanticGuardsBySession = new Map<SessionId, readonly CachedUiTreeEntry[]>()
   private readonly securityScanCoveredBySession = new Map<SessionId, Map<string, SecurityScanCoverageEntry>>()
   private readonly securityScanEpochBySession = new Map<SessionId, number>()
   private readonly pendingBgUiScans = new Map<string, PendingBackgroundUiScan>()
@@ -254,7 +237,7 @@ export class ObservationGuardStore {
     this.securityScanEpochBySession.set(sessionId, (this.securityScanEpochBySession.get(sessionId) ?? 0) + 1)
   }
 
-  /** Monotonic invalidation epoch used to discard stale background UIA security scans after clicks or resets. */
+  /** Monotonic invalidation epoch used to discard stale background UIA scans after clicks or resets. */
   securityScanEpoch(sessionId: SessionId): number {
     return this.securityScanEpochBySession.get(sessionId) ?? 0
   }
@@ -283,47 +266,21 @@ export class ObservationGuardStore {
     const prefix = sessionId === undefined ? undefined : `${sessionId}\0`
     for (const [key, entry] of this.pendingBgUiScans.entries()) {
       if (prefix !== undefined && !key.startsWith(prefix)) continue
-      entry.controller.abort(new Error('background UIA security scan superseded'))
+      entry.controller.abort(new Error('background UIA scan superseded'))
       this.pendingBgUiScans.delete(key)
     }
   }
 
-  /**
-   * Clear persistent password-field guard boxes for one root session.
-   * @param sessionId - Root session identity.
-   */
-  clearSessionPasswordGuards(sessionId: SessionId): void {
-    this.passwordGuardsBySession.delete(sessionId)
+  /** Clear cached UIA scan coverage for one root session. */
+  clearSessionSecurityScans(sessionId: SessionId): void {
     this.securityScanCoveredBySession.delete(sessionId)
     this.bumpSecurityScanEpoch(sessionId)
     this.cancelPendingBgUiScans(sessionId)
     this.observedWithoutUiTreeBySession.delete(sessionId)
   }
 
-  /** Clear persistent password-field guard boxes across all sessions. */
-  clearAllPasswordGuards(): void {
-    this.passwordGuardsBySession.clear()
-    this.securityScanCoveredBySession.clear()
-    for (const sid of this.securityScanEpochBySession.keys()) this.bumpSecurityScanEpoch(sid)
-    this.cancelPendingBgUiScans()
-    this.observedWithoutUiTreeBySession.clear()
-  }
-
-  /**
-   * Clear persistent `R2` semantic guard boxes for one root session.
-   * @param sessionId - Root session identity.
-   */
-  clearSessionR2SemanticGuards(sessionId: SessionId): void {
-    this.r2SemanticGuardsBySession.delete(sessionId)
-    this.securityScanCoveredBySession.delete(sessionId)
-    this.bumpSecurityScanEpoch(sessionId)
-    this.cancelPendingBgUiScans(sessionId)
-    this.observedWithoutUiTreeBySession.delete(sessionId)
-  }
-
-  /** Clear persistent `R2` semantic guard boxes across all sessions. */
-  clearAllR2SemanticGuards(): void {
-    this.r2SemanticGuardsBySession.clear()
+  /** Clear cached UIA scan coverage across all sessions. */
+  clearAllSecurityScans(): void {
     this.securityScanCoveredBySession.clear()
     for (const sid of this.securityScanEpochBySession.keys()) this.bumpSecurityScanEpoch(sid)
     this.cancelPendingBgUiScans()
@@ -429,355 +386,6 @@ export class ObservationGuardStore {
   }
 
   /**
-   * Remove stale password-field guard boxes for a window when a full UIA security scan finds zero password inputs.
-   * @param sessionId - Root session identity.
-   * @param targetKey - Normalized target key.
-   * @param targetLabel - Target label.
-   * @param uiTreeMeta - Optional UIA metadata for window matching.
-   * @param fallbackWindow - Optional window list entry.
-   */
-  clearPasswordGuardsForWindow(
-    sessionId: SessionId,
-    targetKey: string,
-    targetLabel: string,
-    uiTreeMeta?: Pick<UiTreeSnapshot, 'pid' | 'processName' | 'windowTitle' | 'windowId' | 'snapshotId'>,
-    fallbackWindow?: CachedFallbackWindowMeta,
-  ): void {
-    const current = this.passwordGuardsBySession.get(sessionId)
-    if (current === undefined || current.length === 0) return
-    const { windowHandle } = buildCachedWindowIdentity(uiTreeMeta, fallbackWindow)
-    const next = current.filter((item) => {
-      if (windowHandle !== undefined && item.windowHandle !== undefined) {
-        return item.windowHandle.windowId !== windowHandle.windowId || item.windowHandle.pid !== windowHandle.pid
-      }
-      return item.targetKey !== targetKey && !doesCachedEntryMatchTarget(item, targetKey, targetLabel)
-    })
-    if (next.length === 0) {
-      this.passwordGuardsBySession.delete(sessionId)
-    } else if (next.length !== current.length) {
-      this.passwordGuardsBySession.set(sessionId, next)
-    }
-  }
-
-  /**
-   * Synchronously verify in memory that a fast-path action does not land on a cached password box
-   * or R2 high-risk semantic element (zero I/O, zero async wait).
-   */
-  checkFastActionGuards(
-    captureStore: ObservationCaptureStore,
-    sessionId: SessionId,
-    targetLabel: string,
-    action: import('./types.ts').ObservationAtomicAction,
-  ): 'ok' | 'password_blocked' | 'r2_requires_transactional' {
-    const targetKey = normalizeObservationTarget(targetLabel).key
-    const pointerPoints: Array<{ readonly x: number; readonly y: number }> = []
-    if ('x' in action && typeof action.x === 'number' && typeof action.y === 'number') {
-      pointerPoints.push({ x: action.x, y: action.y })
-    }
-    if ('toX' in action && typeof action.toX === 'number' && typeof action.toY === 'number') {
-      pointerPoints.push({ x: action.toX, y: action.toY })
-    }
-    if (pointerPoints.length > 0) {
-      const passwordNodes = this.getSessionPasswordNodes(captureStore, sessionId)
-      for (const pt of pointerPoints) {
-        for (const node of passwordNodes) {
-          if (isPointInsideBounds(pt.x, pt.y, node.bounds)) return 'password_blocked'
-        }
-      }
-      const r2Entries = this.r2SemanticGuardsBySession.get(sessionId) ?? []
-      for (const entry of r2Entries) {
-        if (!doesCachedEntryMatchTarget(entry, targetKey, targetLabel) && parseScreenScope(targetLabel) === undefined) continue
-        for (const el of entry.elementsById.values()) {
-          for (const pt of pointerPoints) {
-            if (isPointInsideBounds(pt.x, pt.y, el.bounds)) return 'r2_requires_transactional'
-          }
-        }
-      }
-    }
-    if (action.kind === 'type_text' || action.kind === 'press_key' || action.kind === 'hotkey') {
-      if (this.hasFocusedPasswordGuard(captureStore, sessionId)) return 'password_blocked'
-    }
-    return 'ok'
-  }
-
-  /** Return `true` when any cached UIA or persistent password guard marks an active focused password control. */
-  hasFocusedPasswordGuard(captureStore: ObservationCaptureStore, sessionId: SessionId): boolean {
-    for (const el of this.getSessionPasswordNodes(captureStore, sessionId)) {
-      if (el.isPassword === true && el.isFocused === true) return true
-    }
-    return false
-  }
-
-  /**
-   * Collect all known password-protected {@link UiElementNode} boxes for `sessionId`.
-   * @param captureStore - Session capture cache store.
-   * @param sessionId - Root session identity.
-   * @returns Deduplicated list of password-marked UI elements.
-   */
-  getSessionPasswordNodes(captureStore: ObservationCaptureStore, sessionId: SessionId): readonly UiElementNode[] {
-    const out: UiElementNode[] = []
-    const current = captureStore.getUiTree(sessionId)
-    if (current !== undefined) {
-      for (const el of current.elementsById.values()) {
-        if (el.isPassword === true) out.push(el)
-      }
-    }
-    const persisted = this.passwordGuardsBySession.get(sessionId) ?? []
-    for (const entry of persisted) {
-      for (const el of entry.elementsById.values()) {
-        if (el.isPassword === true) out.push(el)
-      }
-    }
-    return out
-  }
-
-  private appendBoundedGuardEntry(
-    map: Map<SessionId, readonly CachedUiTreeEntry[]>,
-    sessionId: SessionId,
-    guardEntry: CachedUiTreeEntry,
-    matchesReplacedWindow: (item: CachedUiTreeEntry) => boolean,
-  ): void {
-    const next = (map.get(sessionId) ?? []).filter(item => !matchesReplacedWindow(item))
-    next.push(guardEntry)
-    if (next.length > MAX_GUARD_WINDOWS_PER_SESSION) {
-      next.splice(0, next.length - MAX_GUARD_WINDOWS_PER_SESSION)
-    }
-    map.set(sessionId, next)
-  }
-
-  /**
-   * Persist any `isPassword === true` nodes from `entry` so password guards survive `uiTree` eviction.
-   * @param sessionId - Root session identity.
-   * @param entry - Newly captured {@link CachedUiTreeEntry}.
-   */
-  recordSessionPasswordGuards(sessionId: SessionId, entry: CachedUiTreeEntry, replaceForWindow = false): void {
-    const sameWindow = (item: CachedUiTreeEntry): boolean => {
-      if (entry.windowHandle && item.windowHandle) {
-        return item.windowHandle.windowId === entry.windowHandle.windowId && item.windowHandle.pid === entry.windowHandle.pid
-      }
-      return item.targetKey === entry.targetKey
-    }
-    // IDs such as e1 are local to one snapshot. A partial query may reuse an old ID for a different box.
-    const passwordElements = new Map<string, UiElementNode>()
-    const add = (el: UiElementNode) => {
-      if (!el.isPassword || passwordElements.size >= MAX_CUA_ELEMENTS) return
-      const key = r2ElementDedupKey(el)
-      if (!passwordElements.has(key)) passwordElements.set(key, el)
-    }
-    for (const el of entry.elementsById.values()) add(el)
-    const previous = this.passwordGuardsBySession.get(sessionId)
-    if (!passwordElements.size) {
-      if (replaceForWindow && previous) {
-        const retained = previous.filter(item => !sameWindow(item))
-        if (retained.length) this.passwordGuardsBySession.set(sessionId, retained)
-        else this.passwordGuardsBySession.delete(sessionId)
-      }
-      return
-    }
-    if (!replaceForWindow) {
-      for (const el of previous?.find(sameWindow)?.elementsById.values() ?? []) add(el)
-    }
-    this.appendBoundedGuardEntry(this.passwordGuardsBySession, sessionId, { ...entry, elementsById: passwordElements }, sameWindow)
-  }
-
-  /**
-   * Persist `R2` high-risk UIA and OCR nodes per window so coordinate clicks cannot bypass `R2` confirmation.
-   * @param options - Session identity, target metadata, candidate elements, and optional merge flag.
-   */
-  recordSessionR2SemanticGuards(options: {
-    readonly sessionId: SessionId
-    readonly targetKey: string
-    readonly targetLabel: string
-    readonly elements: readonly UiElementNode[]
-    readonly fallbackWindow?: CachedFallbackWindowMeta
-    readonly uiTreeMeta?: Pick<UiTreeSnapshot, 'pid' | 'processName' | 'windowTitle' | 'windowId' | 'snapshotId'>
-    readonly lastScreenshotGeometry?: CaptureGeometry
-    readonly mergeExisting?: boolean
-  }): void {
-    const {
-      sessionId,
-      targetKey,
-      targetLabel,
-      elements,
-      fallbackWindow,
-      uiTreeMeta,
-      lastScreenshotGeometry,
-      mergeExisting = false,
-    } = options
-    const r2Candidates = elements.filter(isR2SemanticElement)
-    if (r2Candidates.length === 0) return
-
-    const { windowHandle, windowIdentity } = buildCachedWindowIdentity(uiTreeMeta, fallbackWindow)
-
-    const matchesSameWindow = (item: CachedUiTreeEntry): boolean => {
-      if (windowHandle !== undefined && item.windowHandle !== undefined) {
-        return item.windowHandle.windowId === windowHandle.windowId && item.windowHandle.pid === windowHandle.pid
-      }
-      if (
-        windowIdentity !== undefined
-        && item.windowIdentity !== undefined
-        && windowIdentity.pid > 0
-        && item.windowIdentity.pid > 0
-      ) {
-        return item.windowIdentity.pid === windowIdentity.pid
-          && normalizeProcessKey(item.windowIdentity.processName) === normalizeProcessKey(windowIdentity.processName)
-      }
-      return item.targetKey === targetKey
-    }
-
-    const existing = this.r2SemanticGuardsBySession.get(sessionId) ?? []
-    const previousMatch = mergeExisting ? existing.find(matchesSameWindow) : undefined
-
-    const mergedElements = new Map<string, UiElementNode>()
-    const seenDedupKeys = new Set<string>()
-    let seq = 0
-    const addNode = (el: UiElementNode): void => {
-      if (mergedElements.size >= MAX_R2_ELEMENTS_PER_WINDOW) return
-      const dk = r2ElementDedupKey(el)
-      if (seenDedupKeys.has(dk)) return
-      seenDedupKeys.add(dk)
-      seq += 1
-      mergedElements.set(`r2_${String(seq)}`, el)
-    }
-
-    for (const el of r2Candidates) {
-      addNode(el)
-    }
-    if (previousMatch !== undefined) {
-      for (const prevEl of previousMatch.elementsById.values()) {
-        addNode(prevEl)
-      }
-    }
-
-    const guardEntry: CachedUiTreeEntry = {
-      targetKey,
-      targetLabel,
-      elementsById: mergedElements,
-      ...pickDefined({
-        windowHandle,
-        snapshotId: uiTreeMeta?.snapshotId,
-        windowIdentity,
-        lastScreenshotGeometry,
-      }),
-    }
-
-    this.appendBoundedGuardEntry(this.r2SemanticGuardsBySession, sessionId, guardEntry, matchesSameWindow)
-  }
-
-  /**
-   * Enforce cached password-field protection against pointer coordinates, element tokens, and UIA selectors.
-   * @param options - Capture store, session identity, raw step input, target key, and optional resolved element node.
-   */
-  assertCachedPasswordGuard(options: {
-    readonly captureStore: ObservationCaptureStore
-    readonly sessionId: SessionId
-    readonly raw: RawActionInput
-    readonly targetKey: string
-    readonly resolvedElementNode?: UiElementNode
-    readonly targetLabel?: string
-    readonly focusedProbe?: FocusedElementProbe | null | undefined
-  }): void {
-    const { captureStore, sessionId, raw, targetKey, resolvedElementNode, targetLabel, focusedProbe } = options
-    const actionKind = raw.action.trim()
-    if (!PASSWORD_GUARDED_ACTIONS.has(actionKind)) return
-
-    if (resolvedElementNode?.isPassword === true) {
-      throw new ObservationError(
-        'CONTROL_DENIED',
-        `observation: 目标控件为密码输入框（isPassword=true），禁止执行 ${actionKind} 操作`,
-      )
-    }
-
-    const focusProtected = isFocusPasswordProtectedAction(actionKind)
-    if (focusProtected && isFocusedPasswordProbe(focusedProbe)) {
-      throw new ObservationError(
-        'CONTROL_DENIED',
-        `observation: 当前焦点位于密码输入框（isPassword=true），禁止执行 ${actionKind} 操作`,
-      )
-    }
-
-    const candidates: CachedUiTreeEntry[] = []
-    const currentTree = captureStore.getUiTree(sessionId)
-    if (currentTree !== undefined) candidates.push(currentTree)
-    const persistedGuards = this.passwordGuardsBySession.get(sessionId)
-    if (persistedGuards !== undefined) candidates.push(...persistedGuards)
-    if (candidates.length === 0) return
-
-    const rawToken = (raw.element_token ?? raw.elementToken)?.trim()
-    if (rawToken !== undefined && rawToken.length > 0) {
-      for (const cached of candidates) {
-        for (const node of cached.elementsById.values()) {
-          if (node.isPassword !== true) continue
-          if (node.elementToken !== undefined && node.elementToken === rawToken) {
-            throw new ObservationError(
-              'CONTROL_DENIED',
-              `observation: 目标控件为密码输入框（isPassword=true），禁止通过 element_token 执行 ${actionKind} 操作`,
-            )
-          }
-        }
-      }
-    }
-
-    const isScreenTarget = targetKey === 'screen' || parseScreenScope(targetLabel ?? targetKey) !== undefined
-    const autoId = (raw.automationId ?? raw.automation_id)?.trim()
-    const name = raw.name?.trim()
-    const ctrlType = (raw.controlType ?? raw.control_type)?.trim().toLowerCase()
-    const hasSelector = (autoId !== undefined && autoId.length > 0) || (name !== undefined && name.length > 0)
-    const activeWindows = captureStore.getLastWindows(sessionId)
-    const activeFgWindow = activeWindows.find(w => w.isForeground === true)
-      ?? (isScreenTarget ? activeWindows[0] : undefined)
-
-    for (const cached of candidates) {
-      const targetMatches = doesCachedEntryMatchTarget(cached, targetKey, targetLabel)
-      const coordTargetMatches = targetMatches || isScreenTarget
-      if (coordTargetMatches) {
-        const candidatePoints = resolvePasswordGuardScreenPoints(captureStore, sessionId, raw, cached, targetKey)
-        if (candidatePoints.length > 0) {
-          for (const node of cached.elementsById.values()) {
-            if (node.isPassword !== true) continue
-            if (candidatePoints.some(pt => isPointInsideBounds(pt.x, pt.y, node.bounds))) {
-              throw new ObservationError(
-                'CONTROL_DENIED',
-                `observation: 目标坐标落入密码输入框（isPassword=true）区域，禁止执行 ${actionKind} 操作`,
-              )
-            }
-          }
-        }
-        const sameActiveWindow =
-          activeFgWindow?.windowId === undefined
-          || cached.windowHandle?.windowId === undefined
-          || activeFgWindow.windowId === cached.windowHandle.windowId
-        if (focusProtected && sameActiveWindow && actionKind !== 'set_value' && actionKind !== 'invoke_element') {
-          for (const node of cached.elementsById.values()) {
-            if (node.isPassword === true && node.isFocused === true) {
-              throw new ObservationError(
-                'CONTROL_DENIED',
-                `observation: 焦点控件为密码输入框（isPassword=true），禁止执行 ${actionKind} 操作`,
-              )
-            }
-          }
-        }
-      }
-
-      if (!targetMatches || (actionKind !== 'set_value' && actionKind !== 'invoke_element') || !hasSelector) {
-        continue
-      }
-      for (const node of cached.elementsById.values()) {
-        if (node.isPassword !== true) continue
-        const idOk = autoId === undefined || autoId.length === 0 || node.automationId === autoId
-        const nameOk = name === undefined || name.length === 0 || node.name.toLowerCase() === name.toLowerCase()
-        const typeOk = ctrlType === undefined || ctrlType.length === 0 || node.role.toLowerCase() === ctrlType
-        if (idOk && nameOk && typeOk) {
-          throw new ObservationError(
-            'CONTROL_DENIED',
-            `observation: 目标控件为密码输入框（isPassword=true），禁止通过 ${actionKind} 操作`,
-          )
-        }
-      }
-    }
-  }
-
-  /**
    * Resolve window identity metadata (`processName`, `windowTitle`, `windowId`, `pid`, `exePath`) for `targetLabel`.
    * @param options - Capture store, state registry, session ID, target label, and optional cached UI tree.
    * @returns Matched window identity metadata, or `{}` when unknown.
@@ -832,20 +440,10 @@ export class ObservationGuardStore {
     if (isScreenTarget && cached !== undefined) {
       return extractWindowMetaFromCachedEntry(cached)
     }
-
-    const guardEntries = [
-      ...(this.r2SemanticGuardsBySession.get(sessionId) ?? []),
-      ...(this.passwordGuardsBySession.get(sessionId) ?? []),
-    ]
-    const matchedGuard = guardEntries.find(entry => doesCachedEntryMatchTarget(entry, targetKey, targetLabel))
-    return matchedGuard === undefined ? {} : extractWindowMetaFromCachedEntry(matchedGuard)
+    return {}
   }
 
-  /**
-   * Find the tightest matching UI element or persisted `R2` guard node hit by `stepItem` coordinates.
-   * @param options - Capture store, session ID, cached UI tree, target label, and resolved step metadata.
-   * @returns Smallest hit {@link UiElementNode} (prioritizing `R2` semantic hits) or `undefined`.
-   */
+  /** Find the tightest matching UI element hit by `stepItem` coordinates. */
   findHitElementForStep(options: {
     readonly captureStore: ObservationCaptureStore
     readonly sessionId: SessionId
@@ -859,50 +457,21 @@ export class ObservationGuardStore {
     const targetKey = normalizeObservationTarget(targetLabel).key
     const isScreenTarget = targetKey === 'screen' || parseScreenScope(targetLabel) !== undefined
 
-    const candidateEntries: CachedUiTreeEntry[] = []
-    if (cached !== undefined && (isScreenTarget || doesCachedEntryMatchTarget(cached, targetKey, targetLabel))) {
-      candidateEntries.push(cached)
+    if (cached === undefined || (!isScreenTarget && !doesCachedEntryMatchTarget(cached, targetKey, targetLabel))) {
+      return undefined
     }
-    for (const guardEntry of this.r2SemanticGuardsBySession.get(sessionId) ?? []) {
-      if (isScreenTarget || doesCachedEntryMatchTarget(guardEntry, targetKey, targetLabel)) {
-        candidateEntries.push(guardEntry)
+    const candidatePoints = resolvePasswordGuardScreenPoints(captureStore, sessionId, stepItem.raw, cached, targetKey)
+    if (candidatePoints.length === 0) return undefined
+    const hits: UiElementNode[] = []
+    for (const node of cached.elementsById.values()) {
+      if (node.bounds.w <= 0 || node.bounds.h <= 0) continue
+      if (candidatePoints.some(pt => isPointInsideBounds(pt.x, pt.y, node.bounds))) {
+        hits.push(node)
       }
     }
-    if (candidateEntries.length === 0) return undefined
-
-    const r2Hits: UiElementNode[] = []
-    const normalHits: UiElementNode[] = []
-    const activationKey = isActivationKeyAction(stepItem.raw)
-    for (const entry of candidateEntries) {
-      const candidatePoints = resolvePasswordGuardScreenPoints(captureStore, sessionId, stepItem.raw, entry, targetKey)
-      if (candidatePoints.length === 0) {
-        if (activationKey) {
-          for (const node of entry.elementsById.values()) {
-            if (node.isFocused === true && isR2SemanticElement(node)) {
-              r2Hits.push(node)
-            }
-          }
-        }
-        continue
-      }
-      for (const node of entry.elementsById.values()) {
-        if (node.bounds.w <= 0 || node.bounds.h <= 0) continue
-        if (candidatePoints.some(pt => isPointInsideBounds(pt.x, pt.y, node.bounds))) {
-          if (isR2SemanticElement(node)) {
-            r2Hits.push(node)
-          } else {
-            normalHits.push(node)
-          }
-        }
-      }
-    }
-    if (r2Hits.length > 0) {
-      r2Hits.sort((a, b) => (a.bounds.w * a.bounds.h) - (b.bounds.w * b.bounds.h))
-      return r2Hits[0]
-    }
-    if (normalHits.length === 0) return undefined
-    normalHits.sort((a, b) => (a.bounds.w * a.bounds.h) - (b.bounds.w * b.bounds.h))
-    return normalHits[0]
+    if (hits.length === 0) return undefined
+    hits.sort((a, b) => (a.bounds.w * a.bounds.h) - (b.bounds.w * b.bounds.h))
+    return hits[0]
   }
 
   /**

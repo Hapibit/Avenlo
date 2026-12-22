@@ -14,6 +14,7 @@ export const SPOTLIGHT_MIN_HEIGHT = 48
 export const SPOTLIGHT_POINT_BOX_RADIUS = 24
 export const SPOTLIGHT_LABELED_MIN_WINDOW_WIDTH = 220
 export const SPOTLIGHT_IDLE_DISPOSE_DELAY_MS = 30_000
+export const SPOTLIGHT_DRY_RUN_PREVIEW_TTL_MS = 2_500
 export const CODRIVE_PAUSED_HUD_TEXT = '已暂停操作，鼠标交还给你'
 export const CODRIVE_DOUBLE_ESC_HUD_TEXT = '双击 Esc 触发全局急停，鼠标交还给你'
 export const CODRIVE_CORNER_SLAM_HUD_TEXT = '触发屏幕四角急停保护，鼠标交还给你'
@@ -103,13 +104,18 @@ export interface GhostSpotlightViewState {
   readonly annotation?: GhostSpotlightAnnotation
 }
 
+/** Authoritative Skydive control kernel state emitted by host observation. */
+export type CoDriveControlState = 'off' | 'idle' | 'executing' | 'paused' | 'revoked'
+
 /** Normalized CoDrive frame parsed from `ObservationUiRemote.watchCoDrive()`. */
 export interface NormalizedCoDriveFrame {
   readonly pointerConfirmed?: true
+  readonly requireConfirmedPointer?: true
   readonly takeoverId?: string
   readonly active: boolean
   readonly sessionId: string
   readonly phase: 'background' | 'spotlight' | 'paused'
+  readonly controlState?: CoDriveControlState
   readonly targetRect?: GhostSpotlightRect
   readonly point?: GhostSpotlightPoint
   readonly mode: GhostSpotlightMode
@@ -338,13 +344,23 @@ export function parseCoDriveFrame(raw: unknown): NormalizedCoDriveFrame | null {
   const confirmed = raw.pointerConfirmed === true && raw.mode === 'live' && active && phase === 'spotlight'
     && isValidSpotlightPoint(raw.point) && targetRect === undefined && sessionId.length > 0
     && typeof raw.takeoverId === 'string' && raw.takeoverId.length > 0
+  const requireConfirmedPointer = raw.requireConfirmedPointer === true
+  const controlState: CoDriveControlState | undefined = raw.controlState === 'off'
+    || raw.controlState === 'idle'
+    || raw.controlState === 'executing'
+    || raw.controlState === 'paused'
+    || raw.controlState === 'revoked'
+    ? raw.controlState
+    : undefined
 
   return {
     active,
     sessionId,
     ...(confirmed ? { pointerConfirmed: true as const } : {}),
+    ...(requireConfirmedPointer ? { requireConfirmedPointer: true as const } : {}),
     ...(typeof raw.takeoverId === 'string' && raw.takeoverId.length > 0 ? { takeoverId: raw.takeoverId } : {}),
     phase,
+    ...(controlState === undefined ? {} : { controlState }),
     ...(targetRect === undefined ? {} : { targetRect }),
     ...(point === undefined ? {} : { point }),
     mode,

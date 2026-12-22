@@ -459,42 +459,20 @@ describe('verify-avenlo-invariants', () => {
     expect(modifierExempt.violations[0]?.what).toContain('bar')
   })
 
-  it('enforces skydive_fast_action parity across protocol enum, voice union, and observation union', () => {
-    const protocol = `function skydiveFastActionToolDefinition() {
-      return { parameters: { properties: { action: { type: 'string', enum: ['click', 'press_key'] } } } }
-    }`
-    const voiceOk = 'export type SkydiveOmniFastAction = { readonly action: \'click\' } | { readonly action: \'press_key\' }'
-    const obsOk = 'export type SkydiveOmniFastActionRequest = { readonly action: \'click\' } | { readonly action: \'press_key\' }'
-    expect(findSkydiveFastActionParityViolationsFromSources({ protocol, voiceTypes: voiceOk, observationTypes: obsOk })).toEqual([])
+  it('enforces skydive_fast_action stays removed from voice protocol and prompts', () => {
+    expect(findSkydiveFastActionParityViolationsFromSources({
+      protocol: 'export const TOOLS = []',
+      prompts: 'export const PROMPT = "Use agent tools."',
+    })).toEqual([])
 
-    const obsDrift = 'export type SkydiveOmniFastActionRequest = { readonly action: \'click\' }'
-    const drift = findSkydiveFastActionParityViolationsFromSources({ protocol, voiceTypes: voiceOk, observationTypes: obsDrift })
-    expect(drift.map(v => v.rule)).toEqual(['skydive-fast-action-parity'])
-    expect(drift[0]?.what).toContain('observation=[click]')
-
-    // P1-5: Parameter drift, WebRTC parser drift, and prompt drift are all caught explicitly.
-    const protocolWithParam = `function skydiveFastActionToolDefinition() {
-      return { parameters: { properties: { action: { type: 'string', enum: ['click', 'press_key'] }, target_name: { type: 'string' } } } }
-    }`
-    const paramDrift = findSkydiveFastActionParityViolationsFromSources({
-      protocol: protocolWithParam,
-      voiceTypes: voiceOk,
-      observationTypes: obsOk,
+    const leaked = findSkydiveFastActionParityViolationsFromSources({
+      protocol: 'const name = "skydive_fast_action"',
+      prompts: 'line1\n// skydive_fast_action should not reappear',
     })
-    expect(paramDrift.some(v => v.what.includes('parameter drift'))).toBe(true)
-
-    const voiceWithParam = 'export type SkydiveOmniFastAction = { readonly action: \'click\'; readonly targetName?: string } | { readonly action: \'press_key\' }'
-    const obsWithParam = 'export type SkydiveOmniFastActionRequest = { readonly action: \'click\'; readonly targetName?: string } | { readonly action: \'press_key\' }'
-    const parserAndPromptDrift = findSkydiveFastActionParityViolationsFromSources({
-      protocol: protocolWithParam,
-      voiceTypes: voiceWithParam,
-      observationTypes: obsWithParam,
-      webrtc: 'class X { #parseSkydiveFastAction(r) { if (action === "click") return { action } } }',
-      prompts: 'export const SKYDIVE_FAST_ACTION_INSTRUCTIONS = "Use click only."',
-    })
-    expect(parserAndPromptDrift.some(v => v.what.includes('parser drift'))).toBe(true)
-    expect(parserAndPromptDrift.some(v => v.what.includes('parser missing protocol fields'))).toBe(true)
-    expect(parserAndPromptDrift.some(v => v.what.includes('prompt drift'))).toBe(true)
+    expect(leaked.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'skydive-fast-action-removed', line: 1 },
+      { rule: 'skydive-fast-action-removed', line: 2 },
+    ])
   })
 
   it('enforces atomic frame commits inside observation source', () => {

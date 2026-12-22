@@ -15,12 +15,7 @@ import { ObservationConsentManager } from '../src/consent.ts'
 import { attachFrameOcr, commitAtomicFrame, commitZoomPreviewFrame } from '../src/frame-snapshot.ts'
 import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
 import { createDualLayerOcrService } from '../src/ocr-pipeline.ts'
-import { extractSkydiveAnchors } from '../src/skydive-anchors.ts'
 import { SkydiveCapabilityService } from '../src/skydive-capability.ts'
-import {
-  dispatchDirectNamedTargetClick,
-  mirrorInspectedWindowToCaptureStore,
-} from '../src/skydive-direct-reflex.ts'
 import { captureFusedPostActionScreenshot } from '../src/skydive-fast-act.ts'
 import { FastInputDispatcher } from '../src/skydive-fast-input.ts'
 import { SkydiveInputVerificationService } from '../src/skydive-input-verify.ts'
@@ -118,70 +113,6 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
     expect(out).toMatchObject({ status: 'unknown', reason: 'verification_unavailable' })
   })
 
-  it('P0-3: LiveVision 1568px background tick preserves 896x504 active geometry on static bounds and clears stale geometry when window moves', () => {
-    const sid = SessionId('sess-obs-p03')
-    const store = new ObservationCaptureStore()
-    const geo896: CaptureGeometry = {
-      captureLeft: 100, captureTop: 50, cropWidth: 1600, cropHeight: 900,
-      outputWidth: 896, outputHeight: 504, pid: 500, hwnd: 1234, capturedAt: new Date().toISOString(),
-    }
-    const png896 = makePngWithDimensions(896, 504, 1)
-    commitAtomicFrame(store, sid, {
-      targetKey: 'screen',
-      geometry: geo896,
-      png: png896,
-      attachmentId: 'model-att-896',
-    })
-
-    // Background LiveVision tick at 1568x882 with SAME physical bounds MUST NOT overwrite 896x504 geometry or screenshot.
-    const geo1568Same: CaptureGeometry = {
-      captureLeft: 100, captureTop: 50, cropWidth: 1600, cropHeight: 900,
-      outputWidth: 1568, outputHeight: 882, pid: 500, hwnd: 1234, capturedAt: new Date().toISOString(),
-    }
-    mirrorInspectedWindowToCaptureStore(store, sid, {
-      target: 'screen',
-      captureGeometry: geo1568Same,
-      screenshotPng: makePngWithDimensions(1568, 882, 2),
-      windows: [],
-    }, { backgroundOnly: true })
-    expect(store.getGeometry(sid, 'screen')).toEqual(geo896)
-    expect(store.getLastScreenshot(sid)?.attachmentId).toBe('model-att-896')
-
-    // Background LiveVision tick when physical window MOVED while model holds an older frame MUST clear stale geometry.
-    const genBeforeMove = store.perceptionGeneration(sid)
-    const demoWin = { id: 500, windowId: '1234', title: 'Demo', processName: 'demo.exe', exePath: 'C:\\demo.exe', isForeground: true }
-    store.setSessionUiTree(sid, 'screen', 'screen', {
-      windowTitle: 'Demo', processName: 'demo.exe', pid: 500, windowId: '1234',
-      coordinateSpace: 'screen', truncated: false, visitedCount: 1, elapsedMs: 1,
-      elements: [{ id: 'e1', role: 'Button', name: '确认', bounds: { x: 100, y: 100, w: 80, h: 30 } }],
-    }, demoWin)
-    const geo1568Moved: CaptureGeometry = {
-      captureLeft: 400, captureTop: 200, cropWidth: 1600, cropHeight: 900,
-      outputWidth: 1568, outputHeight: 882, pid: 500, hwnd: 1234, capturedAt: new Date().toISOString(),
-    }
-    const tick1 = mirrorInspectedWindowToCaptureStore(store, sid, {
-      target: 'screen',
-      captureGeometry: geo1568Moved,
-      screenshotPng: makePngWithDimensions(1568, 882, 3),
-      windows: [],
-    }, { backgroundOnly: true })
-    expect(tick1.geometryInvalidated).toBe(true)
-    expect(store.getGeometry(sid, 'screen')).toBeUndefined()
-    expect(store.getUiTree(sid)).toBeUndefined()
-    expect(store.perceptionGeneration(sid)).toBeGreaterThan(genBeforeMove)
-
-    // Tick-2 (500ms later) MUST STILL refuse to overwrite the active 896px model frame with 1568px geometry/PNG.
-    const tick2 = mirrorInspectedWindowToCaptureStore(store, sid, {
-      target: 'screen',
-      captureGeometry: geo1568Moved,
-      screenshotPng: makePngWithDimensions(1568, 882, 4),
-      windows: [],
-    }, { backgroundOnly: true })
-    expect(tick2.geometryInvalidated).toBe(true)
-    expect(store.getGeometry(sid, 'screen')).toBeUndefined()
-    expect(store.getLastScreenshot(sid)?.attachmentId).toBe('model-att-896')
-  })
-
   it('P1-1: Skydive vision fused capture skips full-screen OCR, mismatched OCR dims are rejected, OCR worker recycles on timeout/abort with cooldown, and local-pdf-ocr.mjs supersedes stale PNG queue items', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
@@ -223,18 +154,13 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
     })
     expect(recognizePng).not.toHaveBeenCalled()
 
-    // Mismatched OCR coordinateWidth/Height MUST be rejected by alignedOcrLinesForGeometry and extractSkydiveAnchors.
+    // Mismatched OCR coordinateWidth/Height MUST be rejected by alignedOcrLinesForGeometry.
     const ocrLines = [{ id: 'o-mismatch', text: '设置', bounds: { x: 100, y: 100, w: 80, h: 30 }, center: { x: 140, y: 115 }, confidence: 0.99, engine: 'paddle_ocr_v5_onnx' as const }]
     expect(alignedOcrLinesForGeometry(
       { provider: ocrProvider, lines: ocrLines, fullText: '设置', coordinateWidth: 1568, coordinateHeight: 882 },
       geo896,
       geo896,
     )).toBeUndefined()
-    expect(extractSkydiveAnchors({
-      geometry: geo896,
-      ocrLines,
-      ocrCoordinateSize: { width: 1568, height: 882 },
-    })).toEqual([])
 
     // DualLayerOcrService recycles Paddle worker on abort & timeout and enters cooldown on timeout.
     const tempDir = mkdtempSync(join(tmpdir(), 'avenlo-ocr-rc-'))
@@ -366,11 +292,10 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
     await ctx.plugin(PluginState)
     const states = new ObservationStateRegistry(ctx)
     cleanups.push(() => states.dispose())
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
-    consent.grantSkydiveObserveScreen(sid)
-    consent.grantSkydiveControlScreen(sid)
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    consent.grantTarget(sid, 'observe', 'screen')
+    consent.grantTarget(sid, 'control', 'screen')
     const guardStore = new ObservationGuardStore()
-    const redirector = new InFlightControlRedirector()
     const performExtendedAction = Object.assign(
       vi.fn(async () => ({ performed: 'click', fastMouse: true, deliveryMode: 'foreground' as const, observedCursorX: 140, observedCursorY: 115 })),
       { verifiedPointer: true as const },
@@ -391,30 +316,6 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
       isUnavailable: () => false,
       signal: new AbortController().signal,
     })
-    let sceneChangedCount = 0
-    const verification = new SkydiveInputVerificationService({
-      ctx,
-      resolveBackend: () => backend,
-      getCaptureStore: () => store,
-      getGuardStore: () => guardStore,
-      onSceneChanged: (sessionId) => {
-        sceneChangedCount += 1
-        capabilities.invalidate(sessionId)
-      },
-    })
-    const fastInput = new FastInputDispatcher({
-      capabilities,
-      verification,
-      consent,
-      getCaptureStore: () => store,
-      getGuardStore: () => guardStore,
-      resolveBackend: () => backend,
-      redirector,
-      isHeld: () => false,
-      isUnavailable: () => false,
-      platform: 'win32',
-    })
-
     // Prepare screenshot (pngBefore), windows, security coverage, and UI tree with "确认" button.
     const demoWin = { id: 777, windowId: '888', title: 'Demo', processName: 'demo.exe', exePath: 'C:\\demo.exe', isForeground: true }
     store.setLastWindows(sid, [demoWin])
@@ -439,47 +340,20 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
     // Mismatched window capability MUST delegate with stale_target when screen target is requested.
     const notepadGeo: CaptureGeometry = { ...geo, pid: 999, hwnd: 999 }
     commitAtomicFrame(store, sid, { targetKey: 'notepad', geometry: notepadGeo, png: pngBefore })
+    const notepadTree = { ...demoTree, pid: 999, windowId: '999' }
+    const notepadWin = { ...demoWin, id: 999, windowId: '999', title: 'Notepad', processName: 'notepad.exe' }
+    store.setSessionUiTree(sid, 'window:notepad', 'Notepad', notepadTree, notepadWin)
     const notepadWinId = resolveSecurityWindowIdentity({
-      captureStore: store, sessionId: sid, targetKey: 'notepad', targetLabel: 'Notepad',
+      captureStore: store, sessionId: sid, targetKey: 'window:notepad', targetLabel: 'Notepad', observedWindow: notepadWin,
     })
     recordInspectionSecurityGuards({
-      guardStore, sessionId: sid, targetKey: 'notepad', targetLabel: 'Notepad',
-      activeWindowId: notepadWinId, sanitizedTree: { ...demoTree, pid: 999, windowId: '999' },
+      guardStore, sessionId: sid, targetKey: 'window:notepad', targetLabel: 'Notepad',
+      activeWindowId: notepadWinId, sanitizedTree: notepadTree, activeWindow: notepadWin,
       captureGeometry: notepadGeo, targetMismatch: false, hasUiQuery: false,
     })
-    const notepadCap = capabilities.prepare(sid, { targetLabel: 'Notepad', requireSecurityCoverage: false })
+    const notepadCap = capabilities.prepare(sid, { targetLabel: 'Notepad' })
     expect(notepadCap?.targetKey).toBe('window:notepad')
-    // Active screen click with Notepad capability must reject target mismatch instead of firing on wrong target.
-    commitAtomicFrame(store, sid, { targetKey: 'screen', geometry: geo, png: pngBefore })
-    store.setSessionUiTree(sid, 'screen', 'screen', demoTree, demoWin)
-    const mismatchOut = await dispatchDirectNamedTargetClick(
-      {
-        consent, captureStore: store, resolveBackend: () => backend, redirector,
-        isHeld: () => false, isUnavailable: () => false, snapLiveVision: () => {},
-        fastInput, capabilities, platform: 'win32',
-      },
-      sid,
-      { kind: 'click_target', targetLabel: '确认' },
-    )
-    expect(mismatchOut).toMatchObject({ handled: false, delegate: true, reason: 'stale_target' })
-    expect(performExtendedAction).not.toHaveBeenCalled()
-
-    // Now prepare matching screen capability -> direct click executes AND verification invalidates stale capability.
-    const matchedCap = capabilities.prepare(sid, { targetLabel: 'screen' })
-    expect(matchedCap?.targetKey).toBe('screen')
-
-    const clickOut = await dispatchDirectNamedTargetClick(
-      {
-        consent, captureStore: store, resolveBackend: () => backend, redirector,
-        isHeld: () => false, isUnavailable: () => false, snapLiveVision: () => {},
-        fastInput, capabilities, platform: 'win32',
-      },
-      sid,
-      { kind: 'click_target', targetLabel: '确认' },
-    )
-    expect(clickOut).toMatchObject({ handled: true, performed: 'click', snappedTo: '确认' })
-    await vi.waitFor(() => { expect(sceneChangedCount).toBe(1) })
-    expect(capabilities.get(sid)).toBeUndefined()
+    expect(capabilities.prepare(sid, { targetLabel: 'screen' })?.targetKey).toBe('screen')
   })
 
   it('Review regressions: UIA unchanged + changed same-res SHA-256 still detects scene change, Turn-1 1280px matches prior dim, R2 snake_case zoom_id validates geometry, and local-pdf-ocr.mjs enforces 16-job PDF cap', async () => {
@@ -493,6 +367,9 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
         width: input.width ?? 1280,
         height: input.height ?? 720,
       }),
+      encodePreviewJpeg: async () => new Uint8Array([
+        0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x02, 0xd0, 0x05, 0x00, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+      ]),
     } as never)
 
     // 1. UIA probe returns unchanged window/focus while same-resolution fused PNG changed -> 'mad-and-uia' + onSceneChanged.
@@ -532,15 +409,20 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
     expect(uiaShaOut).toMatchObject({ status: 'verified', changed: true, verificationSource: 'mad-and-uia' })
     expect(onSceneChangedCalls).toBe(1)
 
-    // 2. Turn-1 1280px initial frame -> tryExecuteSkydiveFastToolAction requests maxDimension=1280 and gets verified changed=true.
+    // 2. Turn-1 2048px initial frame -> tryExecuteSkydiveFastToolAction requests maxDimension=2048 and gets verified changed=true;
+    //    low-res 1280px prior frames never lock fast-path verification down to 1280px (P1-9).
     await ctx.plugin(PluginState)
     const states = new ObservationStateRegistry(ctx)
     cleanups.push(() => states.dispose())
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
-    consent.grantSkydiveObserveScreen(sid)
-    consent.grantSkydiveControlScreen(sid)
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    consent.grantTarget(sid, 'observe', 'screen')
+    consent.grantTarget(sid, 'control', 'screen')
     const guardStore = new ObservationGuardStore()
     const redirector = new InFlightControlRedirector()
+    const geo2048: CaptureGeometry = {
+      captureLeft: 0, captureTop: 0, cropWidth: 1920, cropHeight: 1080,
+      outputWidth: 2048, outputHeight: 1152, pid: 111, hwnd: 222, capturedAt: new Date().toISOString(),
+    }
     const geo1280: CaptureGeometry = {
       captureLeft: 0, captureTop: 0, cropWidth: 1920, cropHeight: 1080,
       outputWidth: 1280, outputHeight: 720, pid: 111, hwnd: 222, capturedAt: new Date().toISOString(),
@@ -555,17 +437,17 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
       inspectScreen: async (opts) => {
         inspectedMaxDims.push(opts?.maxDimension)
         const dim = opts?.maxDimension ?? 896
-        const h = dim === 1280 ? 720 : 504
+        const h = dim === 2048 ? 1152 : dim === 1280 ? 720 : 504
         return {
           target: 'screen',
           screenshotPng: makePngWithDimensions(dim, h, 9),
-          captureGeometry: { ...geo1280, outputWidth: dim, outputHeight: h },
+          captureGeometry: { ...geo2048, outputWidth: dim, outputHeight: h },
           windows: [],
         }
       },
       performExtendedAction,
     }
-    commitAtomicFrame(store, sid, { targetKey: 'screen', geometry: geo1280, png: makePngWithDimensions(1280, 720, 1) })
+    commitAtomicFrame(store, sid, { targetKey: 'screen', geometry: geo2048, png: makePngWithDimensions(2048, 1152, 1) })
     const demoWin = { id: 111, windowId: '222', title: 'Demo', processName: 'demo.exe', exePath: 'C:\\demo.exe', isForeground: true }
     store.setLastWindows(sid, [demoWin])
     const demoTree = {
@@ -577,7 +459,7 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
     const screenWinId = resolveSecurityWindowIdentity({ captureStore: store, sessionId: sid, targetKey: 'screen', targetLabel: 'screen', observedWindow: demoWin })
     recordInspectionSecurityGuards({
       guardStore, sessionId: sid, targetKey: 'screen', targetLabel: 'screen',
-      activeWindowId: screenWinId, sanitizedTree: demoTree, activeWindow: demoWin, captureGeometry: geo1280,
+      activeWindowId: screenWinId, sanitizedTree: demoTree, activeWindow: demoWin, captureGeometry: geo2048,
       targetMismatch: false, hasUiQuery: false,
     })
     const capabilities = new SkydiveCapabilityService({
@@ -608,10 +490,31 @@ describe('Root-cause Observation & OCR fixes (P0-2, P0-3, P1-1, P1-3)', () => {
       fusedScreenshotMode: 'cruise',
     })
     expect(fastToolOut.kind).toBe('handled')
-    expect(inspectedMaxDims).toContain(1280)
+    expect(inspectedMaxDims).toContain(2048)
     if (fastToolOut.kind === 'handled') {
       expect(fastToolOut.receipt.postActionDiff).toMatchObject({ changed: true, verificationSource: 'mad' })
     }
+
+    commitAtomicFrame(store, sid, { targetKey: 'screen', geometry: geo1280, png: makePngWithDimensions(1280, 720, 3) })
+    expect(capabilities.prepare(sid, { targetLabel: 'screen' })).toBeDefined()
+    inspectedMaxDims.length = 0
+    const fastToolOutAfter1280 = await tryExecuteSkydiveFastToolAction({
+      sessionId: sid,
+      fastInput,
+      capabilities,
+      captureStore: store,
+      guardStore,
+      states,
+      raw: { action: 'click', target: 'screen', x: 200, y: 200 },
+      preliminary: { kind: 'click', target: 'screen', x: 200, y: 200, button: 'left' },
+      preliminaryTarget: 'screen',
+      stepMeta: [{ raw: { action: 'click', target: 'screen', x: 200, y: 200 } }],
+      fastControl: { mouseSpeed: 'instant', cornerFailSafe: false, dryRun: false },
+      fusedScreenshotMode: 'cruise',
+    })
+    expect(fastToolOutAfter1280.kind).toBe('handled')
+    expect(inspectedMaxDims).toContain(2048)
+    expect(inspectedMaxDims).not.toContain(1280)
 
     // 3. R2 buildControlRiskContext honors snake_case from_zoom / zoom_id and validates zoom geometry against requested zoom_id.
     const mainPng = makePngWithDimensions(896, 504, 11)

@@ -24,6 +24,7 @@ class FakeWindow extends EventEmitter {
   getBounds() { return { x: 20, y: 10, width: 420, height: 96 } }
   setBounds = vi.fn()
   setAlwaysOnTop = vi.fn()
+  setIgnoreMouseEvents = vi.fn()
   setContentProtection = vi.fn()
   setVisibleOnAllWorkspaces = vi.fn()
   show = vi.fn(() => { this.visible = true })
@@ -117,8 +118,10 @@ it('registers once, keeps inactive windows unfocused, reuses the satellite and c
   owner.isMinimized.mockReturnValue(true)
   call(ipc.sync, owner, { ...state, questionPending: true })
   call(ipc.sync, owner, { ...state, questionPending: true, voiceLevel: 0.4 })
-  expect(owner.restore).toHaveBeenCalledOnce()
-  expect(owner.focus).toHaveBeenCalledOnce()
+  // Active Skydive session MUST NOT steal foreground focus by showing/focusing primary window on questionPending.
+  expect(owner.restore).not.toHaveBeenCalled()
+  expect(owner.show).not.toHaveBeenCalled()
+  expect(owner.focus).not.toHaveBeenCalled()
   expect(mocks.windows).toHaveLength(1)
   expect(mocks.register).toHaveBeenCalledOnce()
   owner.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
@@ -225,7 +228,9 @@ it('returns control to the web renderer if the preload never becomes ready', () 
   expect(owner.webContents.send).toHaveBeenLastCalledWith(ipc.action, { type: 'unavailable' })
 })
 
-it('clamps existing windows into a smaller work area with negative monitor coordinates', () => {
+it('places default bars at bottom-center above the taskbar and clamps existing windows into a smaller work area with negative monitor coordinates', () => {
+  expect(skydiveBounds({ x: 0, y: 0, width: 1920, height: 1040 }))
+    .toEqual({ x: 750, y: 912, width: 420, height: 116 })
   expect(skydiveBounds({ x: -400, y: -50, width: 398, height: 600 }, { x: 0, y: 900, width: 420, height: 96 }))
     .toEqual({ x: -400, y: 434, width: 398, height: 116 })
 })
@@ -254,4 +259,71 @@ it('uses screen-saver always-on-top level on Windows and Linux so pet windows ne
       vi.restoreAllMocks()
     }
   }
+})
+
+it('toggles click-through during active watching takeover, controlling state, or pointer session so AI clicks pass straight through the floating bar', () => {
+  call(ipc.sync, owner, state)
+  const bar = mocks.windows[0]!
+  call(ipc.ready, bar)
+  expect(bar.setIgnoreMouseEvents).not.toHaveBeenCalled()
+
+  // Active watching takeover makes the top-center bar click-through so Chrome/WeChat top controls are never intercepted.
+  desktop.takeover('watching')
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+  // Returning to idle without controlling/pointerSession restores interactive controls for Pause/Stop.
+  desktop.takeover('idle')
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+
+  // Active pointer session or controlling flag also forces click-through, and clearing both restores interactivity.
+  desktop.pointer('a')
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  desktop.takeover('watching')
+  desktop.pointer(undefined)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  desktop.takeover('idle')
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+
+  call(ipc.sync, owner, { ...state, controlling: true })
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  call(ipc.sync, owner, { ...state, controlling: false })
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+})
+
+it('P1-10: lifts click-through on hovered controls when pointerSession is absent and clears stale executing controlState across disable/re-enable', () => {
+  const hoverChannel = 'dsh:skydive:hover'
+  call(ipc.sync, owner, state)
+  const bar = mocks.windows[0]!
+  call(ipc.ready, bar)
+
+  // Reject forged sender on hover channel.
+  expect(() => call(hoverChannel, owner, true)).toThrow()
+
+  // Executing state enables click-through; hovering controls lifts it while pointerSession is undefined.
+  desktop.setControlState('executing')
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  expect(call(hoverChannel, bar, true)).toBe(true)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+  expect(call(hoverChannel, bar, false)).toBe(true)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+  // Watching takeover behaves the same, while an active pointerSession always keeps click-through enforced.
+  desktop.setControlState('idle')
+  desktop.takeover('watching')
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  expect(call(hoverChannel, bar, true)).toBe(true)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+  desktop.pointer('a')
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  desktop.pointer(undefined)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+  expect(call(hoverChannel, bar, false)).toBe(true)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+
+  // Disable -> re-enable clears stale executing controlState and hoveringControls so bar starts interactive.
+  desktop.setControlState('executing')
+  expect(call(hoverChannel, bar, true)).toBe(true)
+  call(ipc.sync, owner, { ...state, enabled: false })
+  call(ipc.sync, owner, { ...state, enabled: true })
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
 })

@@ -1,24 +1,21 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { EventEmitter } from 'node:events'
 import type { AddressInfo } from 'node:net'
-import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AliyunVoiceProvider } from '../src/aliyun/client.js'
 import {
-  ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
   aliyunWebRtcRealtimeUrl,
   buildAliyunSessionUpdate,
   supportsAliyunWebRtc,
 } from '../src/aliyun/protocol.js'
 import {
-  AliyunWebRtcSession,
   exchangeAliyunWebRtcSdp,
   sdpContainsVideoH264,
   validateOfferSdp,
 } from '../src/aliyun/webrtc.js'
 import { LiveCallRegistry } from '../src/controller.js'
 import type { LiveUiEvent } from '../src/events.js'
-import { classifySkydiveVoiceReflex, isSingleStepOmniFastActionCandidate } from '../src/skydive-reflex.js'
+import { classifySkydiveVoiceReflex } from '../src/skydive-reflex.js'
 import { VoiceTraceTracker } from '../src/voice-trace-tracker.js'
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -102,6 +99,7 @@ function createFakeAgent(sessionId: string): {
         return () => { set.delete(listener) }
       },
       get: () => undefined,
+      emit: vi.fn(),
     },
     inbox: { nextTurn: [], nextStep: [], remove: () => false },
     followup: (message: unknown) => { followups.push(message) },
@@ -152,7 +150,7 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
     expect(session.voice).toBe('Cherry')
     expect(session.turn_detection).toMatchObject({ type: 'semantic_vad_ec', threshold: 0.45, silence_duration_ms: 500 })
     const toolNames = (session.tools as Array<{ function?: { name?: string } }>).map(t => t.function?.name)
-    expect(toolNames).toEqual([ALIYUN_SKYDIVE_FAST_ACTION_TOOL, 'voice_delegate_task', 'voice_end_call'])
+    expect(toolNames).toEqual(['voice_delegate_task', 'voice_end_call'])
   })
 
   it('validates Offer SDP boundaries and detects video H.264 capability', () => {
@@ -275,341 +273,46 @@ describe('Aliyun WebRTC continuous H.264 protocol & SDP signaling', () => {
     })).rejects.toMatchObject({ kind: 'quota', status: 429 })
   })
 
-  it('classifies non-mutating scroll and page navigation reflexes while keeping mutating undo out of reflex', () => {
+  it('classifies only minimal Route A reflexes and sends named clicks to Route B agent', () => {
     expect(classifySkydiveVoiceReflex('下一页')).toEqual({ kind: 'key', key: 'PageDown', label: '下一页' })
-    expect(classifySkydiveVoiceReflex('往上翻页')).toEqual({ kind: 'key', key: 'PageUp', label: '上一页' })
-    expect(classifySkydiveVoiceReflex('回顶部')).toEqual({ kind: 'key', key: 'Home', label: '顶部' })
-    expect(classifySkydiveVoiceReflex('拉到底')).toEqual({ kind: 'key', key: 'End', label: '底部' })
-    expect(classifySkydiveVoiceReflex('取消弹窗')).toEqual({ kind: 'key', key: 'Escape', label: 'Esc' })
+    expect(classifySkydiveVoiceReflex('上一页')).toEqual({ kind: 'key', key: 'PageUp', label: '上一页' })
+    expect(classifySkydiveVoiceReflex('按esc')).toEqual({ kind: 'key', key: 'Escape', label: 'Esc' })
     expect(classifySkydiveVoiceReflex('往下滚')).toEqual({ kind: 'scroll', deltaY: -4, label: '向下滚动' })
     expect(classifySkydiveVoiceReflex('scroll up')).toEqual({ kind: 'scroll', deltaY: 4, label: '向上滚动' })
     expect(classifySkydiveVoiceReflex('撤销')).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('撤回')).toBeUndefined()
     expect(classifySkydiveVoiceReflex('undo')).toBeUndefined()
-    // Tier-1 named UIA/OCR click classification excludes spatial hints and multi-clause commands.
-    expect(classifySkydiveVoiceReflex('点击确定')).toEqual({ kind: 'click_target', targetLabel: '确定', label: '确定' })
-    expect(classifySkydiveVoiceReflex('双击报表')).toEqual({ kind: 'click_target', targetLabel: '报表', doubleClick: true, label: '报表' })
-    expect(classifySkydiveVoiceReflex('右键刷新')).toEqual({ kind: 'click_target', targetLabel: '刷新', button: 'right', label: '刷新' })
-    expect(classifySkydiveVoiceReflex('点击右上角设置按钮')).toBeUndefined()
+    expect(classifySkydiveVoiceReflex('点击确定')).toEqual({ kind: 'click', name: '确定', label: '确定' })
+    expect(classifySkydiveVoiceReflex('双击报表')).toBeUndefined()
+    expect(classifySkydiveVoiceReflex('右键刷新')).toBeUndefined()
     expect(classifySkydiveVoiceReflex('点击设置然后输入测试')).toBeUndefined()
   })
 
-  it('executes single-brain WebRTC skydive_fast_action directly without outer Agent LLM and enforces verified-ASR gating', async () => {
-    const server = createServer((_req: IncomingMessage, res: ServerResponse) => {
-      res.writeHead(200, { 'content-type': 'application/sdp' })
-      res.end(SAMPLE_ANSWER_SDP)
+  it('tracks local_reflex and avenlo_observe_act events in VoiceTraceTracker', () => {
+    const emitted: Array<{ stage: string; route?: string | undefined; reason?: string | undefined }> = []
+    const tracker = new VoiceTraceTracker({
+      callId: 'trace-fast',
+      t0: 1_000,
+      mode: () => 'omni',
+      emit: (ev) => { emitted.push({ stage: ev.stage, route: ev.route, reason: ev.reason }) },
     })
-    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
-    servers.push(() => new Promise<void>((resolve) => { server.close(() => { resolve() }) }))
-    const port = (server.address() as AddressInfo).port
-
-    const provider = new AliyunVoiceProvider(async () => ({
-      baseUrl: `http://127.0.0.1:${port}`,
-      apiKey: 'sk-test-fast-action',
-      model: 'qwen3.8-omni-flash-realtime',
-      workspaceId: 'ws-live-fast',
-    }), { allowLoopback: true })
-
-    const hostCtx = new Context()
-    const dispatchSkydiveOmniAction = vi.fn(async () => ({
-      handled: true,
-      delegate: false,
-      performed: 'click',
-      snappedTo: '设置',
-    }))
-    const dispatchSkydiveReflexTarget = vi.fn(async () => ({
-      handled: true,
-      delegate: false,
-      performed: 'click',
-      snappedTo: '确定',
-    }))
-    const captureSkydiveInitialFrame = vi.fn(async () => ({
-      target: 'screen' as const,
-      attachment: { attachmentId: 'deferred-att', mediaType: 'image/jpeg' as const, bytes: 16, width: 1280, height: 720, name: 'deferred.jpg' },
-      width: 1280,
-      height: 720,
-      captureMs: 5,
-    }))
-    const prewarmSkydivePerception = vi.fn()
-    hostCtx.provide('avenloDesktopPulse', {
-      current: () => ({ enabled: false, category: 'other', appName: 'msedge', focusDurationMs: 0, switchCount5m: 0, ideTerminalPingPong5m: 0, sampledAt: Date.now() }),
-      subscribe: () => () => {},
-      isEnabled: () => false,
-      setEnabled: () => ({ enabled: false, category: 'other', appName: 'msedge', focusDurationMs: 0, switchCount5m: 0, ideTerminalPingPong5m: 0, sampledAt: Date.now() }),
-      interruptForRedirect: vi.fn(() => false),
-      dispatchSkydiveOmniAction,
-      dispatchSkydiveReflexTarget,
-      captureSkydiveInitialFrame,
-      prewarmSkydivePerception,
-    } as never)
-
-    const { agent, followups } = createFakeAgent('sess-fast-1')
-    const registry = new LiveCallRegistry(
-      sid => (sid === 'sess-fast-1' ? agent : undefined),
-      { aliyun: provider, ctx: hostCtx },
-    )
-    const handle = await registry.start({
-      sessionId: 'sess-fast-1',
-      voice: 'Cherry',
-      skydive: true,
-      shareScreen: true,
-      transport: 'aliyun-webrtc',
-      offerSdp: SAMPLE_MULTI_CODEC_OFFER,
-    })
-    const bridgeSocket = new FakeControlSocket()
-    await handle.attachAudio?.(bridgeSocket as never)
-    bridgeSocket.emitClientJson({ type: 'webrtc-open' })
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'session.updated' } })
-
-    // 0. Unattributed fast action BEFORE any user speech_started MUST be rejected immediately.
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: {
-        type: 'response.function_call_arguments.done',
-        call_id: 'call-unattributed',
-        response_id: 'resp-0',
-        name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
-        arguments: JSON.stringify({ action: 'click', x: 500, y: 500 }),
-      },
-    })
-    expect(dispatchSkydiveOmniAction).not.toHaveBeenCalled()
-    const rejectedReply = bridgeSocket.sent.find((msg) => {
-      const payload = msg.payload as Record<string, unknown> | undefined
-      const item = payload?.item as Record<string, unknown> | undefined
-      return msg.type === 'webrtc-send' && item?.call_id === 'call-unattributed'
-    })
-    expect(JSON.parse(String(((rejectedReply?.payload as Record<string, unknown>).item as Record<string, unknown>).output)))
-      .toMatchObject({ status: 'rejected', reason: 'unattributed_utterance' })
-
-    // 1. Fast action arriving BEFORE verified ASR MUST wait until verified ASR arrives, and speech_started prewarms perception.
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'item-f1' } })
-    expect(prewarmSkydivePerception).toHaveBeenCalledWith('sess-fast-1')
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'item-f1' } })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: {
-        type: 'response.function_call_arguments.done',
-        call_id: 'call-fast-1',
-        response_id: 'resp-1',
-        name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
-        arguments: JSON.stringify({ action: 'click', x: 840, y: 100, target_name: '设置' }),
-      },
-    })
-    expect(dispatchSkydiveOmniAction).not.toHaveBeenCalled()
-
-    // Verified ASR arrives -> immediately dispatches single-brain action and skips outer Agent completely!
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-f1', transcript: '点一下右上角图标' },
-    })
-    await vi.waitFor(() => { expect(dispatchSkydiveOmniAction).toHaveBeenCalledTimes(1) })
-    expect(dispatchSkydiveOmniAction).toHaveBeenCalledWith(
-      'sess-fast-1',
-      { action: 'click', x: 840, y: 100, targetName: '设置' },
-      { awaitObservation: true },
-    )
-    expect(followups).toHaveLength(0)
-
-    // Verify Host replies with executed function_call_output over DataChannel.
-    let toolReply: Record<string, unknown> | undefined
-    await vi.waitFor(() => {
-      toolReply = bridgeSocket.sent.find((msg) => {
-        const payload = msg.payload as Record<string, unknown> | undefined
-        const item = payload?.item as Record<string, unknown> | undefined
-        return msg.type === 'webrtc-send' && item?.type === 'function_call_output' && item?.call_id === 'call-fast-1'
-      })
-      expect(toolReply).toBeDefined()
-    })
-    expect(JSON.parse(String(((toolReply?.payload as Record<string, unknown>).item as Record<string, unknown>).output)))
-      .toMatchObject({ status: 'executed', performed: 'click', snapped_to: '设置' })
-
-    // 2. Fast action arriving AFTER verified ASR (real Bailian order) executes within fast window without outer Agent!
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'item-f2' } })
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'item-f2' } })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-f2', transcript: '圈一下那个红色图标' },
-    })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: {
-        type: 'response.function_call_arguments.done',
-        call_id: 'call-fast-2',
-        response_id: 'resp-2',
-        name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
-        arguments: JSON.stringify({ action: 'annotate', x: 500, y: 300, annotation_shape: 'circle', annotation_note: '这里' }),
-      },
-    })
-    await vi.waitFor(() => { expect(dispatchSkydiveOmniAction).toHaveBeenCalledTimes(2) })
-    expect(followups).toHaveLength(0)
-    expect(captureSkydiveInitialFrame).not.toHaveBeenCalled()
-
-    // 3. On WebRTC Skydive, named click ("点击确定") routes through Omni instead of blind Tier-1 regex bypass.
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'item-f3' } })
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'item-f3' } })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-f3', transcript: '点击确定' },
-    })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: {
-        type: 'response.function_call_arguments.done',
-        call_id: 'call-fast-confirm',
-        response_id: 'resp-3',
-        name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
-        arguments: JSON.stringify({ action: 'click', x: 520, y: 580, target_name: '确定' }),
-      },
-    })
-    await vi.waitFor(() => { expect(dispatchSkydiveOmniAction).toHaveBeenCalledTimes(3) })
-    expect(dispatchSkydiveReflexTarget).not.toHaveBeenCalled()
-    expect(followups).toHaveLength(0)
-
-    // 4. Direct non-WebRTC helper keeps named click opt-in while WebRTC disables blind named click.
-    expect(classifySkydiveVoiceReflex('点击设置', { allowNamedClick: false })).toBeUndefined()
-    expect(classifySkydiveVoiceReflex('点击设置')).toEqual({ kind: 'click_target', targetLabel: '设置', label: '设置' })
-    expect(dispatchSkydiveOmniAction).toHaveBeenCalledTimes(3)
-    expect(followups).toHaveLength(0)
-
-    // 5. Greeting early return acknowledges and discards any pending fast action cleanly.
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'item-f5' } })
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'item-f5' } })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: {
-        type: 'response.function_call_arguments.done',
-        call_id: 'call-greeting',
-        response_id: 'resp-5',
-        name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL,
-        arguments: JSON.stringify({ action: 'click', x: 100, y: 100 }),
-      },
-    })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-f5', transcript: '你好' },
-    })
-    await vi.waitFor(() => {
-      const greetingReply = bridgeSocket.sent.find((msg) => {
-        const payload = msg.payload as Record<string, unknown> | undefined
-        const item = payload?.item as Record<string, unknown> | undefined
-        return msg.type === 'webrtc-send' && item?.call_id === 'call-greeting'
-      })
-      expect(greetingReply).toBeDefined()
-      expect(JSON.parse(String(((greetingReply?.payload as Record<string, unknown>).item as Record<string, unknown>).output)))
-        .toMatchObject({ status: 'greeting_ignored' })
-    })
-
-    // 5b. Fallback on WebRTC (response.done without fast action) skips 100ms wait and captures initial frame only on fallback.
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_started', item_id: 'item-fb' } })
-    bridgeSocket.emitClientJson({ type: 'webrtc-event', payload: { type: 'input_audio_buffer.speech_stopped', item_id: 'item-fb' } })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: { type: 'response.done', response: { id: 'resp-fb', status: 'completed', output: [] } },
-    })
-    bridgeSocket.emitClientJson({
-      type: 'webrtc-event',
-      payload: { type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-fb', transcript: '点一下左下角按钮' },
-    })
-    await vi.waitFor(() => { expect(followups).toHaveLength(1) })
-    expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(1)
-
-    // 6. Unexpected control WS close notifies provider instead of leaving the Host call orphaned.
-    const uiEvents: LiveUiEvent[] = []
-    handle.subscribe((ev) => { uiEvents.push(ev) })
-    bridgeSocket.close()
-    await vi.waitFor(() => { expect(uiEvents.some(ev => ev.type === 'error' || ev.type === 'closed')).toBe(true) })
-
-    await handle.close()
-    await hostCtx.fiber.dispose()
-  })
-
-  it('tracks skydive_fast_action and direct_stream requests/acks in VoiceTraceTracker alongside avenlo_observe_act', () => {
-    const logs: string[] = []
-    vi.spyOn(console, 'log').mockImplementation((msg: unknown) => { logs.push(String(msg)) })
-    const tracker = new VoiceTraceTracker({ callId: 'trace-fast', t0: 1_000, mode: () => 'omni' })
     const u1 = tracker.createUtterance(1_010)
-    tracker.recordActionRequest(u1.trace, 'skydive_fast_action', 1_050)
-    tracker.recordActionAck(u1.trace, 'skydive_fast_action', 1_090, 1_050)
+    tracker.emitRoute(u1.trace, 'local_reflex', 'key', 1_020)
+    tracker.recordActionRequest(u1.trace, 'local_reflex', 1_050)
+    tracker.recordActionAck(u1.trace, 'local_reflex', 1_090, 1_050)
     expect(u1.trace.firstActionRequestAt).toBe(1_050)
     expect(u1.trace.firstInputAckAt).toBe(1_090)
-    expect(logs.some(line => line.includes('stage=first_action_request') && line.includes('path=skydive_fast_action'))).toBe(true)
-    expect(logs.some(line => line.includes('stage=first_input_ack') && line.includes('path=skydive_fast_action') && line.includes('sinceActionRequestMs=40'))).toBe(true)
+    expect(emitted[0]).toEqual({ stage: 'route', route: 'local_reflex', reason: 'key' })
 
-    const u2 = tracker.createUtterance(2_000)
-    tracker.recordActionRequest(u2.trace, 'direct_stream', 2_020)
-    tracker.recordActionAck(u2.trace, 'direct_stream', 2_075, 2_020)
-    expect(u2.trace.firstActionRequestAt).toBe(2_020)
-    expect(u2.trace.firstInputAckAt).toBe(2_075)
-
-    const u3 = tracker.createUtterance(3_000)
-    u3.trace.claimedAt = 3_010
-    tracker.bySessionTurn.set(7, u3.trace)
+    const u2 = tracker.createUtterance(3_000)
+    u2.trace.claimedAt = 3_010
+    tracker.bySessionTurn.set(7, u2.trace)
     tracker.trackSkydiveStream({ type: 'start', turn: 7, step: 1, attemptId: LlmAttemptId('att-1'), revision: 1 })
     tracker.trackSkydiveEvent({
       type: 'tool/call',
       seq: SessionSeq(1),
       time: 3_030,
-      data: { turn: 7, step: 1, callId: 'c-fast', name: 'skydive_fast_action', arguments: '{}' },
+      data: { turn: 7, step: 1, callId: 'c-obs', name: 'avenlo_observe_act', arguments: '{}' },
     } as SessionEvent)
-    expect(u3.trace.firstActionRequestAt).toBe(3_030)
-  })
-
-  it('parses press_key, hotkey, and type_text skydive_fast_action strictly at the WebRTC boundary', () => {
-    const received: Array<{ itemId: string; callId: string; action: unknown }> = []
-    const ac = new AbortController()
-    const session = new AliyunWebRtcSession(
-      { apiKey: 'dummy-test', model: 'qwen3.8-omni-flash-realtime', baseUrl: 'https://example.invalid' },
-      'https://example.invalid/realtime',
-      SAMPLE_MULTI_CODEC_OFFER,
-      {
-        sessionId: 'rt-kbd',
-        realtimeSessionId: 'rt-kbd',
-        instructions: 'test',
-        voice: 'Cherry',
-        skydive: true,
-        signal: ac.signal,
-      },
-      {
-        onEvent: () => {},
-        onClose: () => {},
-        onSkydiveFastAction: (itemId, callId, action) => { received.push({ itemId, callId, action }) },
-      },
-    )
-    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_started', item_id: 'u-kbd-1' })
-    session.handleWebRtcEvent({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-kbd-1' })
-    session.handleWebRtcEvent({
-      type: 'response.function_call_arguments.done', call_id: 'c-key', response_id: 'r1',
-      name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL, arguments: JSON.stringify({ action: 'press_key', key: ' Enter ' }),
-    })
-    session.handleWebRtcEvent({
-      type: 'response.function_call_arguments.done', call_id: 'c-hk', response_id: 'r2',
-      name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL, arguments: JSON.stringify({ action: 'hotkey', keys: ['Ctrl', 's'] }),
-    })
-    session.handleWebRtcEvent({
-      type: 'response.function_call_arguments.done', call_id: 'c-txt', response_id: 'r3',
-      name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL, arguments: JSON.stringify({ action: 'type_text', text: '你好' }),
-    })
-    // Malformed payloads are rejected strictly at the wire boundary.
-    session.handleWebRtcEvent({
-      type: 'response.function_call_arguments.done', call_id: 'c-bad1', response_id: 'r4',
-      name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL, arguments: JSON.stringify({ action: 'hotkey', keys: [] }),
-    })
-    session.handleWebRtcEvent({
-      type: 'response.function_call_arguments.done', call_id: 'c-bad2', response_id: 'r5',
-      name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL, arguments: JSON.stringify({ action: 'click', x: 1500, y: 10 }),
-    })
-    session.handleWebRtcEvent({
-      type: 'response.function_call_arguments.done', call_id: 'c-bad3', response_id: 'r6',
-      name: ALIYUN_SKYDIVE_FAST_ACTION_TOOL, arguments: JSON.stringify({ action: 'type_text', text: 'a'.repeat(201) }),
-    })
-    expect(received).toEqual([
-      { itemId: 'u-kbd-1', callId: 'c-key', action: { action: 'press_key', key: 'Enter' } },
-      { itemId: 'u-kbd-1', callId: 'c-hk', action: { action: 'hotkey', keys: ['Ctrl', 's'] } },
-      { itemId: 'u-kbd-1', callId: 'c-txt', action: { action: 'type_text', text: '你好' } },
-    ])
-    expect(isSingleStepOmniFastActionCandidate('按 Ctrl+S 保存')).toBe(true)
-    expect(isSingleStepOmniFastActionCandidate('输入你好')).toBe(true)
-    expect(isSingleStepOmniFastActionCandidate('点击确定然后输入你好')).toBe(false)
-    expect(classifySkydiveVoiceReflex('点击确定然后输入你好')).toBeUndefined()
+    expect(u2.trace.firstActionRequestAt).toBe(3_030)
   })
 })

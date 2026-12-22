@@ -195,7 +195,7 @@ function logCompanionLensDebug(ctx: OptionalServiceLookup, message: string, erro
   try {
     logger.debug(message, error)
   } catch (logErr: unknown) {
-    console.debug(message, error, logErr)
+    console.warn(message, error, logErr)
   }
 }
 
@@ -361,7 +361,7 @@ export async function raceAbortSignal<T>(
   }
   if (signal.aborted) {
     void promise.catch((error: unknown) => {
-      console.debug('[avenlo-companion] aborted promise settled:', error instanceof Error ? error.name : error)
+      console.warn('[avenlo-companion] aborted promise settled:', error instanceof Error ? error.name : error)
     })
     throw toReasonError()
   }

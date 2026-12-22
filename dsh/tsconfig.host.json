@@ -580,6 +580,7 @@
     { "path": "./packages/avenlo/knowledge" },
     { "path": "./packages/avenlo/observation" },
     { "path": "./packages/avenlo/explain" },
-    { "path": "./packages/avenlo/practice" }
+    { "path": "./packages/avenlo/practice" },
+    { "path": "./packages/avenlo/qq" }
   ]
 }

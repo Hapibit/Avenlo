@@ -10,12 +10,10 @@ import type {
   ConsentTier,
   ObservationRiskRule,
   ObservationRiskTier,
-  R2ConfirmationPreview,
 } from './types.ts'
 import { emitObservationConsentChanged } from './events.ts'
 import { annotatePngWithHighlightBox, annotatePngWithHighlightBoxAsync } from './r2-highlight-png.ts'
 import { collapseTargetWhitespace, parseScreenScope, parseWindowTargetSelector } from './screen-target.ts'
-import { isSkydiveTurn } from './skydive-policy.ts'
 
 export { annotatePngWithHighlightBox, annotatePngWithHighlightBoxAsync }
 
@@ -86,22 +84,6 @@ export interface AuthorizeRiskContext {
   }
 }
 
-/**
- * Control action kinds that must never target password/secret input elements without prior inspection and blocking.
- * Shared across live action verification (`tools-verify.ts`) and deterministic skill replay (`skill-store.ts`).
- */
-export const PASSWORD_GUARDED_ACTIONS: ReadonlySet<string> = new Set([
-  'click',
-  'double_click',
-  'triple_click',
-  'right_click',
-  'invoke_element',
-  'set_value',
-  'type_text',
-  'press_key',
-  'hotkey',
-])
-
 const R2_SEND_PUBLISH_RE = /(?:发送|提交|发布|确认提交|确认发布|\bsend\b|\bsubmit\b|\bpublish\b)/iu
 const R2_PAYMENT_TRANSFER_RE = /(?:支付|确认付款|转账|付款|\bpay\b|\bcheckout\b|\btransfer\b)/iu
 const R2_DELETE_DESTRUCTIVE_RE = /(?:彻底删除|删除|清空|\bdelete\b|\berase\b|\bdestroy\b)/iu
@@ -135,7 +117,6 @@ const R2_SEMANTIC_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 const R2_RULE: ObservationRiskRule = {
   tier: 'R2',
   consentRequired: 'control',
-  requiresExplicitPrompt: true,
   reason: 'irreversible_or_privileged_boundary',
 }
 
@@ -235,14 +216,13 @@ export interface ConsentCallbacks {
   readonly onControlCleared?: (sessionId: SessionId) => void
   /** Invoked whenever active grants or in-flight leases change for a session. */
   readonly onStateChanged?: (sessionId: SessionId) => void
-  /** Enables zero-prompt authorization during trusted Skydive turns when desktop control is ON (no interactive R2 modal). */
-  readonly canSkydiveAutoAuthorize?: () => boolean
+  /** Feature-toggle gate checking whether desktop control is enabled (no permission prompts). */
+  readonly canControl?: () => boolean
 }
 
 /**
- * Enforces strict separation between Tier 1 (`observe`) and Tier 2 (`control`) consent per root `SessionId`
- * and target using zero-prompt human-watched auto-grant authorization (while desktop control is enabled).
- * Legacy R2 preview queries always return `null` because no interactive R2 preview modal is populated.
+ * Tracks Tier 1 (`observe`) and Tier 2 (`control`) grants and abort signals per root `SessionId`.
+ * All live root agent calls auto-grant immediately without prompting; revocations abort in-flight work only.
  */
 export class ObservationConsentManager {
   private readonly observeGrants = new Map<SessionId, Map<string, string>>()
@@ -254,64 +234,13 @@ export class ObservationConsentManager {
   private readonly controlAborts = new Map<SessionId, AbortController>()
   private readonly listeners = new Map<SessionId, Set<() => void>>()
   private readonly anyListeners = new Set<() => void>()
-  private readonly r2Listeners = new Map<SessionId, Set<() => void>>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly lifetime = new AbortController()
 
-  /**
-   * Create a consent manager bound to the Host context.
-   * @param ctx - Host plugin context used to resolve `agents`.
-   * @param callbacks - Optional revocation and state-change hooks.
-   */
   constructor(
     private readonly ctx: Context,
     private readonly callbacks: ConsentCallbacks = {},
   ) {}
-
-  /**
-   * Check whether the current turn is an active Skydive turn with desktop control enabled.
-   * @param agent - Live root Agent.
-   * @returns `true` when zero-popup Skydive auto-authorization applies.
-   */
-  isSkydiveAutoAuthorized(agent: Agent): boolean {
-    return isSkydiveTurn(agent) && this.callbacks.canSkydiveAutoAuthorize?.() !== false
-  }
-
-  /**
-   * Always returns `false`: emergency stops abort only currently in-flight operations without locking out subsequent turns.
-   * @param _sessionId - Root session identity.
-   */
-  isSkydiveAutoSuppressed(_sessionId: SessionId): boolean {
-    return false
-  }
-
-  /** No-op retained for interface compatibility (emergency stops never install a permanent suppression lockout). */
-  clearSkydiveAutoSuppression(_sessionId: SessionId): void {}
-
-  /** No-op retained for interface compatibility. */
-  clearAllSkydiveAutoSuppression(): void {}
-
-  /** Record Tier-1 `'screen'` observation grant for an active Skydive call. */
-  grantSkydiveObserveScreen(sessionId: SessionId): boolean {
-    if (this.callbacks.canSkydiveAutoAuthorize?.() === false) return false
-    const target = normalizeObservationTarget('screen')
-    if (this.observeGrants.get(sessionId)?.has(target.key) === true) return true
-    this.recordGrant(this.observeGrants, sessionId, target)
-    this.notify(sessionId)
-    this.emitConsentChanged(sessionId, 'observe-granted')
-    return true
-  }
-
-  /** Record Tier-2 `'screen'` control grant during active Skydive calls when control is ON. */
-  grantSkydiveControlScreen(sessionId: SessionId): boolean {
-    if (this.callbacks.canSkydiveAutoAuthorize?.() === false) return false
-    const target = normalizeObservationTarget('screen')
-    if (this.controlGrants.get(sessionId)?.has(target.key) === true) return true
-    this.recordGrant(this.controlGrants, sessionId, target)
-    this.notify(sessionId)
-    this.emitConsentChanged(sessionId, 'control-granted')
-    return true
-  }
 
   /**
    * Read the monotonic revocation counter for Tier 2 `control` grants on a root session.
@@ -366,48 +295,21 @@ export class ObservationConsentManager {
     return this.getOrCreateAbortSignal(this.controlAborts, sessionId)
   }
 
-  /**
-   * Retained for `@Remote` compatibility. Always returns `null` under the zero-prompt
-   * human-watched auto-grant policy (no interactive R2 preview is generated or stored).
-   * @param _sessionId - Owning root session identity.
-   * @param _token - Opaque preview lookup token.
-   * @returns Always `null`.
-   */
-  getR2Preview(_sessionId: SessionId, _token: string): R2ConfirmationPreview | null {
-    return null
+  /** Record a Tier-1 (`observe`) or Tier-2 (`control`) grant for a normalized target if absent. */
+  grantTarget(sessionId: SessionId, tier: ConsentTier, rawTarget?: string): boolean {
+    if (tier === 'control' && this.callbacks.canControl?.() === false) return false
+    const target = normalizeObservationTarget(rawTarget)
+    const grants = tier === 'observe' ? this.observeGrants : this.controlGrants
+    if (grants.get(sessionId)?.has(target.key) === true) return true
+    this.recordGrant(grants, sessionId, target)
+    this.notify(sessionId)
+    this.emitConsentChanged(sessionId, tier === 'observe' ? 'observe-granted' : 'control-granted')
+    return true
   }
 
   /**
-   * Retained for `@Remote` compatibility. Always returns `null` under the zero-prompt
-   * human-watched auto-grant policy (no interactive R2 preview is pending).
-   * @param _sessionId - Root session identity.
-   * @returns Always `null`.
-   */
-  currentR2Preview(_sessionId: SessionId): R2ConfirmationPreview | null {
-    return null
-  }
-
-  /**
-   * Subscribe to R2 confirmation prompt state changes for `sessionId`.
-   * @param sessionId - Root session identity.
-   * @param listener - Callback invoked when the active R2 prompt changes.
-   * @returns Unsubscribe callback.
-   */
-  subscribeR2Prompt(sessionId: SessionId, listener: () => void): () => void {
-    return this.subscribeSessionListeners(this.r2Listeners, sessionId, listener)
-  }
-
-  /**
-   * Authorize one `observe` or `control` operation for a live root Agent and target using the
-   * zero-prompt human-watched auto-grant policy (no interactive R2 confirmation modal or preview).
-   * Tier 2 (`control`) still enforces the desktop control master switch (`canSkydiveAutoAuthorize`)
-   * and aborts immediately when the session, control scope, or caller signal is revoked.
-   * @param agent - Calling Agent (must be a live root Agent).
-   * @param tier - Required consent tier (`'observe'` or `'control'`).
-   * @param rawTarget - Optional target window/application or `'screen'`.
-   * @param signal - Calling tool cancellation signal.
-   * @param _context - Unused legacy risk/preview context retained for caller signature compatibility.
-   * @returns Normalized target descriptor once the grant is recorded or already effective.
+   * Auto-grant one `observe` or `control` operation for a live root Agent and target with zero prompts.
+   * Respects the `canControl` feature toggle and aborts immediately when revoked.
    */
   async authorize(
     agent: Agent,
@@ -430,7 +332,7 @@ export class ObservationConsentManager {
       combined.throwIfAborted()
       assertLiveRootAgent(this.ctx, agent)
       const isObserve = tier === 'observe'
-      if (!isObserve && this.callbacks.canSkydiveAutoAuthorize !== undefined && !this.callbacks.canSkydiveAutoAuthorize()) {
+      if (!isObserve && this.callbacks.canControl !== undefined && !this.callbacks.canControl()) {
         throw new ObservationError(
           'CONTROL_DENIED',
           'observation: 当前尚未开启桌面控制开关，请在设置中开启桌面控制',
@@ -639,7 +541,6 @@ export class ObservationConsentManager {
     this.revokeSession(sessionId)
     this.controlGenerations.delete(sessionId)
     this.listeners.delete(sessionId)
-    this.r2Listeners.delete(sessionId)
   }
 
   /**
@@ -657,7 +558,6 @@ export class ObservationConsentManager {
     this.controlGenerations.clear()
     this.inFlightObserve.clear()
     this.inFlightControl.clear()
-    this.r2Listeners.clear()
     this.listeners.clear()
     this.anyListeners.clear()
     this.queues.clear()

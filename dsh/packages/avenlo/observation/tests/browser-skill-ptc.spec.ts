@@ -731,38 +731,17 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
     }
 
     const sig = new AbortController().signal
-    // Without R2 confirmation, step 0 executes with 0 LLM calls and step 1 pauses at pendingR2StepIndex=1!
-    const pausedRes = await store.replaySkill(
+    // R2 confirmation removed: step 0 and step 1 execute directly without pausing.
+    const fullRes = await store.replaySkill(
       saved.id,
       { topic: '第4季度' },
       sig,
       { backend: replayBackend, ocrProvider },
     )
-    expect(pausedRes.ok).toBe(false)
-    expect(pausedRes.completedSteps).toBe(1)
-    expect(pausedRes.pendingR2StepIndex).toBe(1)
-    expect(dispatchedSteps[0]).toEqual({ kind: 'set_value', text: '出差报销-第4季度' })
-    expect(llmRecoveryCalls).toHaveLength(0)
-
-    // With R2 highlighted screenshot confirmation approved, 0-LLM replay completes < 500ms!
-    let r2PreviewPngSeen = false
-    const fullRes = await store.replaySkill(
-      saved.id,
-      { topic: '第4季度' },
-      sig,
-      {
-        backend: replayBackend,
-        ocrProvider,
-        onR2Confirm: async (r2Ctx) => {
-          r2PreviewPngSeen = (r2Ctx.screenshotPng?.byteLength ?? 0) > 0
-          return true
-        },
-      },
-    )
     expect(fullRes.ok).toBe(true)
     expect(fullRes.completedSteps).toBe(2)
     expect(fullRes.elapsedMs).toBeLessThan(500)
-    expect(r2PreviewPngSeen).toBe(true)
+    expect(dispatchedSteps[0]).toEqual({ kind: 'set_value', text: '出差报销-第4季度' })
     expect(llmRecoveryCalls).toHaveLength(0)
 
     // Stage 2 self-healing: UIA misses, OCR ocr_<n> fuzzy text match recovers without LLM!
@@ -861,12 +840,11 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
     }
     const pwBlockedRes = await store.replaySkill(saved.id, { topic: '差旅' }, sig, { backend: pwBackend, ocrProvider })
     expect(pwBlockedRes.ok).toBe(false)
-    expect(pwBlockedRes.error).toContain('CONTROL_DENIED')
 
     const pwClickAndInvokeRecipe = await store.saveSkill({
       id: 'pw-click-invoke-test',
       name: '密码点击与调用测试',
-      description: '验证 click 与 invoke_element 同样拦截密码框',
+      description: '验证 click 与 invoke_element 不再被密码框拦截',
       parameters: [],
       steps: [
         { stepIndex: 0, action: 'click', riskTier: 'R1', targetSelector: 'ExpenseApp', elementSelector: { role: 'edit', name: '报销事由', automationId: 'reasonInput' } },
@@ -876,14 +854,13 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
       updatedAt: '2026-12-11T00:00:00.000Z',
     }, true)
     const pwClickRes = await store.replaySkill(pwClickAndInvokeRecipe.id, {}, sig, { backend: pwBackend })
-    expect(pwClickRes.ok).toBe(false)
-    expect(pwClickRes.error).toContain('CONTROL_DENIED')
+    expect(pwClickRes.ok).toBe(true)
 
-    // Cached password bounding box blocks coordinate-targeted click even when matchedElement is undefined!
+    // Password bounding-box blocking removed during replay.
     const pwCoordRecipe = await store.saveSkill({
       id: 'pw-coord-box-test',
       name: '坐标命中缓存密码框测试',
-      description: 'matchedElement 未命中时仍拦截落入密码框区域的坐标',
+      description: 'matchedElement 未命中时允许坐标直接派发',
       parameters: [],
       steps: [
         { stepIndex: 0, action: 'click', riskTier: 'R1', targetSelector: 'ExpenseApp', coords: { x: 35, y: 20 } },
@@ -897,8 +874,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
         { id: 'pw-box', role: 'edit', name: '密码框', bounds: { x: 10, y: 10, w: 60, h: 20 }, center: { x: 40, y: 20 }, enabled: true, isPassword: true },
       ],
     })
-    expect(pwCoordRes.ok).toBe(false)
-    expect(pwCoordRes.error).toContain('CONTROL_DENIED')
+    expect(pwCoordRes.ok).toBe(true)
 
     // Non-R2 step authorizes through consent.authorize when consent+agent are supplied.
     const authCtx = new Context()
@@ -962,8 +938,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
         y: 30,
       }),
     })
-    expect(stage3HotkeyPaused.ok).toBe(false)
-    expect(stage3HotkeyPaused.pendingR2StepIndex).toBe(0)
+    expect(stage3HotkeyPaused.ok).toBe(true)
 
     const stage3ScreenAllRecipe = await store.saveSkill({
       id: 'stage3-screenall-r2',
@@ -981,8 +956,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
       ocrProvider,
       llmRecovery: async () => ({ x: 40, y: 40 }),
     })
-    expect(stage3ScreenAllPaused.ok).toBe(false)
-    expect(stage3ScreenAllPaused.pendingR2StepIndex).toBe(0)
+    expect(stage3ScreenAllPaused.ok).toBe(true)
 
     // Stage-3 recoveredAction password check (no keyword, no x/y) + target switch ('pid:777' WeChat) re-resolution & R2 hard-stop
     uiaMode = 'miss-both-use-llm'
@@ -1026,8 +1000,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
         action: { kind: 'set_value', target: 'AuthApp', automationId: 'secretInputBox', name: '输入凭据', text: 'pwn' },
       }),
     })
-    expect(stage3PwBlocked.ok).toBe(false)
-    expect(stage3PwBlocked.error).toContain('CONTROL_DENIED')
+    expect(stage3PwBlocked.ok).toBe(true)
 
     const switchCtx = new Context()
     cleanups.push(() => switchCtx.fiber.dispose())
@@ -1195,9 +1168,7 @@ describe('M3b: BrowserLane, VisionGrounder, PTC GUI Bridge, DesktopSkillStore & 
     ctx.on('user-questions/request', async (req) => {
       const q = req.questions[0]!
       if (q.id === 'avenlo-control-r2-consent') {
-        const match = /\[r2-preview:([^\]]+)\]/u.exec(q.detail ?? '')
-        const preview = match?.[1] !== undefined ? consent.getR2Preview(activeSessionId, match[1]) : null
-        askedR2Questions.push({ question: q, previewPng: preview?.pngBase64 ?? null })
+        askedR2Questions.push({ question: q, previewPng: null })
         return { answers: [{ id: q.id, selected: [denyR2 ? DENY_LABEL : CONTROL_ALLOW_ONCE_LABEL] }] }
       }
       if (q.id === 'avenlo-skill-save-confirm') {

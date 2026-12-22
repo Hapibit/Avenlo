@@ -116,10 +116,32 @@ async function act(type) {
   render()
 }
 
+const interactiveButtons = [stop, voice, exit]
+let hoveringControls = false
+
+function setHoveringControls(next) {
+  if (hoveringControls === next || typeof bridge.hover !== 'function') return
+  hoveringControls = next
+  void bridge.hover(next)
+}
+
+function isPointOverControls(x, y) {
+  return interactiveButtons.some((btn) => {
+    if (!btn || btn.hidden || btn.disabled) return false
+    const rect = btn.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+  })
+}
+
 stop.onclick = () => { if (!stop.hidden && !stop.disabled) void act('stop') }
 voice.onclick = () => { void act('voice') }
 exit.onclick = () => { void act('exit') }
-window.addEventListener('blur', () => { lastEscape = 0 })
+window.addEventListener('mousemove', event => { setHoveringControls(isPointOverControls(event.clientX, event.clientY)) })
+document.documentElement.addEventListener('mouseleave', () => { setHoveringControls(false) })
+window.addEventListener('blur', () => {
+  lastEscape = 0
+  setHoveringControls(false)
+})
 window.addEventListener('keydown', event => {
   if (!state || event.isComposing || event.repeat || event.keyCode === 229) return
   if (event.key === 'Escape') {
@@ -135,12 +157,15 @@ window.addEventListener('keydown', event => {
 })
 const unsubscribe = bridge.subscribe(update)
 function clearHiddenCaption() {
-  if (!document.hidden || !state?.caption) return
+  if (!document.hidden) return
+  setHoveringControls(false)
+  if (!state?.caption) return
   state = { ...state, caption: '' }
   renderCaption()
 }
 document.addEventListener('visibilitychange', clearHiddenCaption)
 window.addEventListener('pagehide', () => {
+  setHoveringControls(false)
   document.removeEventListener('visibilitychange', clearHiddenCaption)
   unsubscribe()
 }, { once: true })

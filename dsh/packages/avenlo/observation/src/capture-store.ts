@@ -30,6 +30,7 @@ import type {
   StableWindowHandle,
   UiElementNode,
   UiTreeSnapshot,
+  WebRtcStreamViewport,
 } from './types.ts'
 
 const MAX_SCREENSHOT_CACHE_ENTRIES = 8
@@ -48,7 +49,7 @@ export interface CachedScreenshotEntry {
   readonly attachmentSize?: Pick<ImageAttachmentRef, 'width' | 'height'>
   readonly targetKey?: string
   readonly localOcr?: CachedLocalOcrSnapshot
-  readonly fused?: { readonly owner: object; readonly mode: 'cruise' | 'standard'; readonly ref: ImageAttachmentRef }
+  readonly fused?: { readonly owner: object; readonly mode: 'cruise' | 'standard' | 'budget'; readonly ref: ImageAttachmentRef }
   readonly somAnnotated?: boolean
   readonly attachmentId?: string
   readonly expiresAt: number
@@ -370,76 +371,140 @@ function currentGeometry(entry?: CachedGeometry): CaptureGeometry | undefined {
   return entry !== undefined && entry.expiresAt > Date.now() ? entry.geometry : undefined
 }
 
-/** Session-scoped cache holding capture geometries, zoom geometries, screenshots, UI trees, and window lists. */
+/** Consolidated read-only view of one session's cached perception state. */
+export interface SessionPerceptionSnapshot {
+  readonly sessionId: SessionId
+  readonly perceptionGeneration: number
+  readonly geometries: ReadonlyMap<string, CaptureGeometry>
+  readonly uiTree?: CachedUiTreeEntry
+  readonly windows: readonly ObservedWindow[]
+  readonly lastScreenshot?: CachedScreenshotEntry
+  readonly lastZoomScreenshot?: CachedScreenshotEntry
+  readonly webrtcViewport?: WebRtcStreamViewport
+}
+
+interface MutableSessionPerceptionSnapshot {
+  perceptionGeneration: number
+  readonly geometries: Map<string, CachedGeometry>
+  readonly zoomGeometries: Map<string, CachedZoomGeometry>
+  uiTree: CachedUiTreeEntry | undefined
+  windows: readonly ObservedWindow[]
+  webrtcViewport: WebRtcStreamViewport | undefined
+}
+
+/** Session-scoped cache holding capture geometries, zoom geometries, screenshots, UI trees, windows, and WebRTC viewport. */
 export class ObservationCaptureStore {
-  private readonly geometryBySession = new Map<SessionId, Map<string, CachedGeometry>>()
-  private readonly zoomGeometryBySession = new Map<SessionId, Map<string, CachedZoomGeometry>>()
+  private readonly snapshots = new Map<SessionId, MutableSessionPerceptionSnapshot>()
   private readonly lastScreenshotBySession = new ByteBoundedScreenshotCache()
   private readonly lastZoomScreenshotBySession = new ByteBoundedScreenshotCache()
-  private readonly uiTreeBySession = new Map<SessionId, CachedUiTreeEntry>()
-  private readonly lastWindowsBySession = new Map<SessionId, readonly ObservedWindow[]>()
-  private readonly perceptionGenBySession = new Map<SessionId, number>()
 
-  /** Monotonic per-session perception generation bumped on geometry/window/screenshot/UI-tree changes. */
-  perceptionGeneration(sessionId: SessionId): number { return this.perceptionGenBySession.get(sessionId) ?? 0 }
-
-  bumpPerceptionGeneration(sessionId: SessionId): number {
-    const next = (this.perceptionGenBySession.get(sessionId) ?? 0) + 1
-    this.perceptionGenBySession.set(sessionId, next)
-    return next
+  private ensureSnapshot(sessionId: SessionId): MutableSessionPerceptionSnapshot {
+    let snap = this.snapshots.get(sessionId)
+    if (snap === undefined) {
+      snap = {
+        perceptionGeneration: 0,
+        geometries: new Map<string, CachedGeometry>(),
+        zoomGeometries: new Map<string, CachedZoomGeometry>(),
+        uiTree: undefined,
+        windows: [],
+        webrtcViewport: undefined,
+      }
+      this.snapshots.set(sessionId, snap)
+    }
+    return snap
   }
 
-  /**
-   * Read the cached screenshot {@link CaptureGeometry} for a session and target key.
-   * @param sessionId - Root session identity.
-   * @param targetKey - Normalized target key.
-   * @returns Cached capture geometry or `undefined`.
-   */
+  /** Return a consolidated read-only {@link SessionPerceptionSnapshot} for `sessionId`. */
+  getPerceptionSnapshot(sessionId: SessionId): SessionPerceptionSnapshot | undefined {
+    const snap = this.snapshots.get(sessionId)
+    const lastScreenshot = this.lastScreenshotBySession.get(sessionId)
+    const lastZoomScreenshot = this.lastZoomScreenshotBySession.get(sessionId)
+    if (snap === undefined && lastScreenshot === undefined && lastZoomScreenshot === undefined) {
+      return undefined
+    }
+    const geometries = new Map<string, CaptureGeometry>()
+    if (snap !== undefined) {
+      for (const [k, entry] of snap.geometries.entries()) {
+        const valid = currentGeometry(entry)
+        if (valid !== undefined) geometries.set(k, valid)
+      }
+    }
+    return {
+      sessionId,
+      perceptionGeneration: snap?.perceptionGeneration ?? 0,
+      geometries,
+      windows: snap?.windows ?? [],
+      ...pickDefined({
+        uiTree: snap?.uiTree,
+        lastScreenshot,
+        lastZoomScreenshot,
+        webrtcViewport: snap?.webrtcViewport,
+      }),
+    }
+  }
+
+  /** Bind or clear the immutable {@link WebRtcStreamViewport} for `sessionId`. */
+  setWebRtcViewport(sessionId: SessionId, viewport: WebRtcStreamViewport | null): void {
+    if (viewport === null) {
+      const existing = this.snapshots.get(sessionId)
+      if (existing?.webrtcViewport !== undefined) {
+        existing.webrtcViewport = undefined
+        this.bumpPerceptionGeneration(sessionId)
+      }
+      return
+    }
+    const snap = this.ensureSnapshot(sessionId)
+    const prev = snap.webrtcViewport
+    const pb = viewport.physicalBounds
+    const changed = prev === undefined || prev.displayId !== viewport.displayId || prev.captureEpoch !== viewport.captureEpoch
+      || prev.dpiScale !== viewport.dpiScale || prev.physicalBounds.x !== pb.x || prev.physicalBounds.y !== pb.y
+      || prev.physicalBounds.width !== pb.width || prev.physicalBounds.height !== pb.height
+    snap.webrtcViewport = viewport
+    if (changed) this.bumpPerceptionGeneration(sessionId)
+  }
+
+  /** Read the bound immutable {@link WebRtcStreamViewport} for `sessionId`, if any. */
+  getWebRtcViewport(sessionId: SessionId): WebRtcStreamViewport | undefined { return this.snapshots.get(sessionId)?.webrtcViewport }
+
+  /** Monotonic per-session perception generation bumped on geometry/window/screenshot/UI-tree/viewport changes. */
+  perceptionGeneration(sessionId: SessionId): number { return this.snapshots.get(sessionId)?.perceptionGeneration ?? 0 }
+
+  bumpPerceptionGeneration(sessionId: SessionId): number {
+    const snap = this.ensureSnapshot(sessionId)
+    snap.perceptionGeneration += 1
+    return snap.perceptionGeneration
+  }
+
+  /** Read the cached screenshot {@link CaptureGeometry} for a session and target key. */
   getGeometry(sessionId: SessionId, targetKey: string): CaptureGeometry | undefined {
-    return currentGeometry(this.geometryBySession.get(sessionId)?.get(targetKey))
+    return currentGeometry(this.snapshots.get(sessionId)?.geometries.get(targetKey))
   }
 
   /** Store or update the cached screenshot {@link CaptureGeometry} for a session and target key. */
   setTargetGeometry(sessionId: SessionId, targetKey: string, geometry: CaptureGeometry): void {
-    const sessionMap = this.geometryBySession.get(sessionId) ?? new Map<string, CachedGeometry>()
-    const prev = currentGeometry(sessionMap.get(targetKey))
+    const snap = this.ensureSnapshot(sessionId)
+    const prev = currentGeometry(snap.geometries.get(targetKey))
     const unchanged = prev !== undefined && sameCaptureGeometry(prev, geometry)
     if (!unchanged) this.clearTargetZoom(sessionId, targetKey)
-    const entry: CachedGeometry = { geometry, expiresAt: Date.now() + SCREENSHOT_CACHE_TTL_MS }
-    setBoundedMapEntry(sessionMap, targetKey, entry, MAX_GEOMETRY_PER_SESSION)
-    this.geometryBySession.set(sessionId, sessionMap)
+    setBoundedMapEntry(snap.geometries, targetKey, { geometry, expiresAt: Date.now() + SCREENSHOT_CACHE_TTL_MS }, MAX_GEOMETRY_PER_SESSION)
     if (!unchanged) this.bumpPerceptionGeneration(sessionId)
   }
 
   /** Remove cached screenshot {@link CaptureGeometry} for one target key within a session. */
   deleteTargetGeometry(sessionId: SessionId, targetKey: string): void {
     this.clearTargetZoom(sessionId, targetKey)
-    const sessionMap = this.geometryBySession.get(sessionId)
-    if (sessionMap === undefined) return
-    sessionMap.delete(targetKey)
-    if (sessionMap.size === 0) this.geometryBySession.delete(sessionId)
+    this.snapshots.get(sessionId)?.geometries.delete(targetKey)
   }
 
-  /**
-   * Read only the current crop of this target. Never substitute another crop for an explicit ID.
-   * @param sessionId - Root session identity.
-   * @param targetKey - Normalized target key.
-   * @param zoomId - Optional handle from the matching zoom result.
-   * @returns Zoom capture geometry or `undefined`.
-   */
+  /** Read only the current crop of this target. Never substitute another crop for an explicit ID. */
   getZoomGeometry(sessionId: SessionId, targetKey: string, zoomId?: string): CaptureGeometry | undefined {
-    const entry = this.zoomGeometryBySession.get(sessionId)?.get(targetKey)
+    const entry = this.snapshots.get(sessionId)?.zoomGeometries.get(targetKey)
     return zoomId === undefined || entry?.zoomId === zoomId ? currentGeometry(entry) : undefined
   }
 
-  /**
-   * Guard hit-testing only. Input dispatch must additionally verify the target via getZoomGeometry.
-   * @param sessionId - Root session identity.
-   * @param zoomId - Zoom handle returned by `avenlo_observe_zoom`.
-   * @returns Zoom capture geometry or `undefined`.
-   */
+  /** Guard hit-testing only. Input dispatch must additionally verify the target via getZoomGeometry. */
   getZoomGeometryById(sessionId: SessionId, zoomId: string): CaptureGeometry | undefined {
-    const entries = this.zoomGeometryBySession.get(sessionId)
+    const entries = this.snapshots.get(sessionId)?.zoomGeometries
     if (entries === undefined) return undefined
     for (const entry of entries.values()) {
       if (entry.zoomId === zoomId) return currentGeometry(entry)
@@ -447,28 +512,20 @@ export class ObservationCaptureStore {
     return undefined
   }
 
-  /**
-   * Record zoom geometry under both `targetKey` and explicit `zoomId` for coordinate back-mapping.
-   * @param sessionId - Root session identity.
-   * @param targetKey - Normalized target key.
-   * @param zoomId - Unique zoom identifier.
-   * @param geometry - Zoom capture geometry.
-   */
+  /** Record zoom geometry under both `targetKey` and explicit `zoomId` for coordinate back-mapping. */
   setZoomGeometries(sessionId: SessionId, targetKey: string, zoomId: string, geometry: CaptureGeometry): void {
-    const zoomMap = this.zoomGeometryBySession.get(sessionId) ?? new Map<string, CachedZoomGeometry>()
-    setBoundedMapEntry(zoomMap, targetKey, { geometry, zoomId, expiresAt: Date.now() + SCREENSHOT_CACHE_TTL_MS }, MAX_GEOMETRY_PER_SESSION)
-    this.zoomGeometryBySession.set(sessionId, zoomMap)
+    const snap = this.ensureSnapshot(sessionId)
+    setBoundedMapEntry(
+      snap.zoomGeometries,
+      targetKey,
+      { geometry, zoomId, expiresAt: Date.now() + SCREENSHOT_CACHE_TTL_MS },
+      MAX_GEOMETRY_PER_SESSION,
+    )
   }
 
-  /**
-   * Invalidate a crop and its explicit ID together when the target frame changes.
-   * @param sessionId - Root session identity.
-   * @param targetKey - Normalized target key.
-   */
+  /** Invalidate a crop and its explicit ID together when the target frame changes. */
   clearTargetZoom(sessionId: SessionId, targetKey: string): void {
-    const zoomMap = this.zoomGeometryBySession.get(sessionId)
-    if (zoomMap?.delete(targetKey)) {
-      if (zoomMap.size === 0) this.zoomGeometryBySession.delete(sessionId)
+    if (this.snapshots.get(sessionId)?.zoomGeometries.delete(targetKey)) {
       this.lastZoomScreenshotBySession.delete(sessionId)
     }
   }
@@ -549,7 +606,11 @@ export class ObservationCaptureStore {
    */
   clearSessionGeometry(sessionId: SessionId, targetKey?: string): void {
     if (targetKey === undefined) {
-      this.geometryBySession.delete(sessionId); this.zoomGeometryBySession.delete(sessionId)
+      const snap = this.snapshots.get(sessionId)
+      if (snap !== undefined) {
+        snap.geometries.clear()
+        snap.zoomGeometries.clear()
+      }
       this.lastScreenshotBySession.delete(sessionId); this.lastZoomScreenshotBySession.delete(sessionId)
       this.bumpPerceptionGeneration(sessionId); return
     }
@@ -559,9 +620,12 @@ export class ObservationCaptureStore {
 
   /** Clear all cached capture geometries, zoom geometries, and screenshots across all sessions. */
   clearAllGeometry(): void {
-    this.geometryBySession.clear(); this.zoomGeometryBySession.clear()
+    for (const snap of this.snapshots.values()) {
+      snap.geometries.clear()
+      snap.zoomGeometries.clear()
+      snap.perceptionGeneration += 1
+    }
     this.lastScreenshotBySession.clear(); this.lastZoomScreenshotBySession.clear()
-    for (const sid of this.perceptionGenBySession.keys()) this.bumpPerceptionGeneration(sid)
   }
 
   /**
@@ -570,7 +634,7 @@ export class ObservationCaptureStore {
    * @returns Cached UI tree entry or `undefined`.
    */
   getUiTree(sessionId: SessionId): CachedUiTreeEntry | undefined {
-    return this.uiTreeBySession.get(sessionId)
+    return this.snapshots.get(sessionId)?.uiTree
   }
 
   /**
@@ -580,21 +644,29 @@ export class ObservationCaptureStore {
    * @returns Cached element descriptor or `undefined`.
    */
   getUiElement(sessionId: SessionId, elementId: string): UiElementNode | undefined {
-    return this.uiTreeBySession.get(sessionId)?.elementsById.get(elementId.trim())
+    return this.snapshots.get(sessionId)?.uiTree?.elementsById.get(elementId.trim())
   }
 
   /**
    * Delete cached UI tree index for `sessionId`.
    * @param sessionId - Root session identity.
    */
-  deleteUiTree(sessionId: SessionId): void {
-    if (this.uiTreeBySession.delete(sessionId)) this.bumpPerceptionGeneration(sessionId)
+  deleteUiTree(sessionId: SessionId, bumpPerception = true): void {
+    const snap = this.snapshots.get(sessionId)
+    if (snap !== undefined && snap.uiTree !== undefined) {
+      snap.uiTree = undefined
+      if (bumpPerception) this.bumpPerceptionGeneration(sessionId)
+    }
   }
 
   /** Clear cached UI tree indices across all sessions. */
   clearAllUiTree(): void {
-    for (const sid of this.uiTreeBySession.keys()) this.bumpPerceptionGeneration(sid)
-    this.uiTreeBySession.clear()
+    for (const snap of this.snapshots.values()) {
+      if (snap.uiTree !== undefined) {
+        snap.uiTree = undefined
+        snap.perceptionGeneration += 1
+      }
+    }
   }
 
   /**
@@ -617,11 +689,17 @@ export class ObservationCaptureStore {
       readonly uiQuery?: string
       readonly lastScreenshotGeometry?: CaptureGeometry
       readonly lastOcrText?: string
+      readonly bumpPerception?: boolean
     },
   ): CachedUiTreeEntry | undefined {
-    const prev = this.uiTreeBySession.get(sessionId)
+    const snap = this.ensureSnapshot(sessionId)
+    const prev = snap.uiTree
+    const shouldBump = extra?.bumpPerception ?? true
     if (uiTree.elements.length === 0) {
-      if (this.uiTreeBySession.delete(sessionId)) this.bumpPerceptionGeneration(sessionId)
+      if (snap.uiTree !== undefined) {
+        snap.uiTree = undefined
+        if (shouldBump) this.bumpPerceptionGeneration(sessionId)
+      }
       return undefined
     }
     const elementsById = new Map<string, UiElementNode>()
@@ -642,7 +720,7 @@ export class ObservationCaptureStore {
         lastOcrText: extra?.lastOcrText,
       }),
     }
-    this.uiTreeBySession.set(sessionId, entry)
+    snap.uiTree = entry
     const unchanged = prev !== undefined
       && prev.targetKey === targetKey
       && prev.windowHandle?.windowId === windowHandle?.windowId
@@ -652,7 +730,7 @@ export class ObservationCaptureStore {
         const prior = prev.elementsById.get(id)
         return prior !== undefined && sameUiElementState(prior, el)
       })
-    if (!unchanged) this.bumpPerceptionGeneration(sessionId)
+    if (!unchanged && shouldBump) this.bumpPerceptionGeneration(sessionId)
     return entry
   }
 
@@ -662,7 +740,7 @@ export class ObservationCaptureStore {
    * @returns Cached visible windows array.
    */
   getLastWindows(sessionId: SessionId): readonly ObservedWindow[] {
-    return this.lastWindowsBySession.get(sessionId) ?? []
+    return this.snapshots.get(sessionId)?.windows ?? []
   }
 
   /**
@@ -671,11 +749,12 @@ export class ObservationCaptureStore {
    * @param windows - Freshly enumerated visible windows.
    */
   setLastWindows(sessionId: SessionId, windows: readonly ObservedWindow[]): void {
+    const existing = this.snapshots.get(sessionId)
     if (windows.length === 0) {
-      this.lastWindowsBySession.delete(sessionId)
+      if (existing !== undefined) existing.windows = []
       return
     }
-    this.lastWindowsBySession.set(sessionId, windows.slice(0, MAX_CACHED_WINDOWS_PER_SESSION))
+    this.ensureSnapshot(sessionId).windows = windows.slice(0, MAX_CACHED_WINDOWS_PER_SESSION)
   }
 
   /**
@@ -694,8 +773,9 @@ export class ObservationCaptureStore {
     if (activeWindow !== undefined) incoming.push(activeWindow)
     if (incoming.length === 0) return
 
+    const snap = this.ensureSnapshot(sessionId)
     const hasNewForeground = incoming.some(w => w.isForeground === true)
-    const existing = this.lastWindowsBySession.get(sessionId) ?? []
+    const existing = snap.windows
     const next: ObservedWindow[] = existing.map(win =>
       hasNewForeground && win.isForeground === true ? { ...win, isForeground: false } : win,
     )
@@ -716,7 +796,7 @@ export class ObservationCaptureStore {
     const prevFg = existing.find(w => w.isForeground === true)
     const nextFg = next.find(w => w.isForeground === true)
     if (next.length > MAX_CACHED_WINDOWS_PER_SESSION) next.splice(0, next.length - MAX_CACHED_WINDOWS_PER_SESSION)
-    this.lastWindowsBySession.set(sessionId, next)
+    snap.windows = next
     if (
       prevFg?.id !== nextFg?.id
       || prevFg?.windowId !== nextFg?.windowId
@@ -732,12 +812,13 @@ export class ObservationCaptureStore {
    * @param sessionId - Root session identity.
    */
   clearSessionLastWindows(sessionId: SessionId): void {
-    this.lastWindowsBySession.delete(sessionId)
+    const snap = this.snapshots.get(sessionId)
+    if (snap !== undefined) snap.windows = []
   }
 
   /** Clear cached visible windows across all sessions. */
   clearAllLastWindows(): void {
-    this.lastWindowsBySession.clear()
+    for (const snap of this.snapshots.values()) snap.windows = []
   }
 
   /**
@@ -747,8 +828,9 @@ export class ObservationCaptureStore {
    * @param windows - Latest visible windows list.
    */
   invalidateTreeFromWindows(sessionId: SessionId, windows: readonly ObservedWindow[]): void {
-    const cachedTree = this.uiTreeBySession.get(sessionId)
-    if (cachedTree === undefined) return
+    const snap = this.snapshots.get(sessionId)
+    const cachedTree = snap?.uiTree
+    if (snap === undefined || cachedTree === undefined) return
     if (cachedTree.windowHandle !== undefined) {
       const expectedHandle = cachedTree.windowHandle
       const handleMatched = windows.find(
@@ -758,7 +840,8 @@ export class ObservationCaptureStore {
           && matchesStableExePath(win.exePath, expectedHandle.exePath, win.processName),
       )
       if (handleMatched === undefined) {
-        if (this.uiTreeBySession.delete(sessionId)) this.bumpPerceptionGeneration(sessionId)
+        snap.uiTree = undefined
+        this.bumpPerceptionGeneration(sessionId)
       }
       return
     }
@@ -768,7 +851,8 @@ export class ObservationCaptureStore {
         matchedWin === undefined
         || collapseTargetWhitespace(matchedWin.title) !== collapseTargetWhitespace(cachedTree.windowIdentity.title)
       ) {
-        if (this.uiTreeBySession.delete(sessionId)) this.bumpPerceptionGeneration(sessionId)
+        snap.uiTree = undefined
+        this.bumpPerceptionGeneration(sessionId)
       }
     }
   }
@@ -784,8 +868,9 @@ export class ObservationCaptureStore {
     targetKey: string,
     scopedActiveWindow: ObservedWindow | undefined,
   ): void {
-    const cached = this.uiTreeBySession.get(sessionId)
-    if (cached === undefined) return
+    const snap = this.snapshots.get(sessionId)
+    const cached = snap?.uiTree
+    if (snap === undefined || cached === undefined) return
     let windowChanged = cached.targetKey !== targetKey
     if (!windowChanged && scopedActiveWindow !== undefined) {
       if (cached.windowHandle !== undefined && scopedActiveWindow.windowId !== undefined) {
@@ -798,7 +883,8 @@ export class ObservationCaptureStore {
       }
     }
     if (windowChanged) {
-      if (this.uiTreeBySession.delete(sessionId)) this.bumpPerceptionGeneration(sessionId)
+      snap.uiTree = undefined
+      this.bumpPerceptionGeneration(sessionId)
     }
   }
 }

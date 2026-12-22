@@ -6,6 +6,7 @@
 import { promisify } from 'node:util'
 import { deflate } from 'node:zlib'
 import { ensureWin32PerMonitorDpiAwareness, loadWin32KoffiModule, type LoadWin32KoffiOptions } from './cua-driver-loader.ts'
+import { budgetFrameDims } from './frame-budget.ts'
 import { assemblePngBytes, clampInt } from './internal-utils.ts'
 import type { CuaWindowInfo, SerializedDesktopState } from './cua-worker-protocol.ts'
 import type { VirtualScreenBounds } from './types-fast-control.ts'
@@ -447,6 +448,7 @@ export function loadWin32DesktopCaptureFfi(options: LoadWin32KoffiOptions = {}):
 export async function captureWin32DesktopState(options: {
   readonly scope: 'primary' | 'all'
   readonly maxDimension: number
+  readonly fitBudget?: boolean
   readonly monitorIndex?: number
   readonly focusWindowId?: string
   readonly ffi?: Win32DesktopCaptureFfi | null
@@ -471,7 +473,8 @@ export async function captureWin32DesktopState(options: {
   if (srcBounds === undefined || srcBounds.width < 1 || srcBounds.height < 1) {
     return { available: false, images: [] }
   }
-  const scaled = computeScaledDesktopDimensions(srcBounds.width, srcBounds.height, options.maxDimension)
+  const rawScaled = computeScaledDesktopDimensions(srcBounds.width, srcBounds.height, options.maxDimension)
+  const scaled = options.fitBudget === true ? budgetFrameDims(rawScaled.width, rawScaled.height) : rawScaled
   const bgra = ffi.captureScaledBgra(srcBounds, scaled.width, scaled.height)
   if (bgra === null || bgra.byteLength < scaled.width * scaled.height * 4) {
     return { available: false, images: [] }

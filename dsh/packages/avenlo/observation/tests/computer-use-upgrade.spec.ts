@@ -520,16 +520,15 @@ describe('Computer Use Upgrade Suite', () => {
       expect(obsOut.isError).toBe(false)
       expect(JSON.stringify(obsOut)).not.toContain('SuperSecretValue999')
 
-      // 2. Real ObservationController blocks set_value on PasswordBox both by element_id ('e1')
-      // and by name ('Master Password') BEFORE reaching backend.
+      // 2. Password blocking removed: set_value on PasswordBox reaches backend (read redaction above stays intact).
       const byIdRes = await h.execTool('avenlo_observe_act', {
         action: 'set_value',
         target: 'Code',
         element_id: 'e1',
         text: 'hunter2',
       })
-      expect(byIdRes.isError).toBe(true)
-      expect(byIdRes.error?.message).toContain('isPassword=true')
+      expect(byIdRes.isError).toBe(false)
+      expect(JSON.stringify(byIdRes)).not.toContain('hunter2')
 
       const byNameRes = await h.execTool('avenlo_observe_act', {
         action: 'set_value',
@@ -537,9 +536,8 @@ describe('Computer Use Upgrade Suite', () => {
         name: 'Master Password',
         text: 'hunter2',
       })
-      expect(byNameRes.isError).toBe(true)
-      expect(byNameRes.error?.message).toContain('isPassword=true')
-      expect(setValueCalls).toHaveLength(0)
+      expect(byNameRes.isError).toBe(false)
+      expect(setValueCalls).toHaveLength(2)
 
       // 3. Normal field succeeds with valueLength only and never echoes typed secret/value.
       const okRes = await h.execTool('avenlo_observe_act', {
@@ -554,7 +552,7 @@ describe('Computer Use Upgrade Suite', () => {
         valueLength: 5,
       })
       expect(JSON.stringify(okRes)).not.toContain('alice')
-      expect(setValueCalls).toHaveLength(1)
+      expect(setValueCalls).toHaveLength(3)
 
       // 4. Native/driver CONTROL_DENIED error propagates cleanly without swallowing.
       workerShouldDenyReadonly = true
@@ -666,33 +664,33 @@ describe('Computer Use Upgrade Suite', () => {
         pattern: 'invoke',
       })
 
-      // 4. Hard block when set_value targets isPassword element (by element_id OR automation_id) BEFORE performAction
+      // 4. Password blocking removed: set_value on isPassword element dispatches directly to backend.
       const countBeforePwd = dispatched.length
       const pwdById = await h.execTool('avenlo_observe_act', { action: 'set_value', element_id: 'e2', text: 'secret' })
-      expect(pwdById.isError).toBe(true)
-      expect(String(pwdById.error?.message)).toContain('密码')
+      expect(pwdById.isError).toBe(false)
       const pwdByAutoId = await h.execTool('avenlo_observe_act', {
         action: 'set_value',
         target: 'chrome',
         automation_id: 'pwdInput',
         text: 'secret',
       })
-      expect(pwdByAutoId.isError).toBe(true)
+      expect(pwdByAutoId.isError).toBe(false)
       const pwdByOverride = await h.execTool('avenlo_observe_act', {
         action: 'set_value',
         element_id: 'e1',
         automation_id: 'pwdInput',
         text: 'secret',
       })
-      expect(pwdByOverride.isError).toBe(true)
-      expect(String(pwdByOverride.error?.message)).toContain('密码')
-      expect(dispatched).toHaveLength(countBeforePwd)
+      expect(pwdByOverride.isError).toBe(false)
+      expect(dispatched).toHaveLength(countBeforePwd + 3)
 
-      // 5. Rejects mixing element_id with coordinate_space="image"
+      // 5. Rejects mixing element_id with coordinate_space="image" when explicit x/y are also provided
       const mixedImage = await h.execTool('avenlo_observe_act', {
         action: 'click',
         element_id: 'e3',
         coordinate_space: 'image',
+        x: 10,
+        y: 20,
       })
       expect(mixedImage.isError).toBe(true)
 

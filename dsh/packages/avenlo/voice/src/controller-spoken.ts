@@ -3,7 +3,7 @@ import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isAliyunSocketCloseTimeoutError } from './aliyun/asr.js'
 import { renderAgentFinalMessage } from './prompts.js'
-import { isMilestoneOrQuestionSpeech } from './skydive-reflex.js'
+import { shouldSpeakSkydiveToolReply } from './skydive-reflex.js'
 import type { LiveContextChannel, LivePhase } from './protocol.js'
 import type { VoiceProviderSession } from './provider/types.js'
 import type { LiveTaskReceipt } from './receipts.js'
@@ -584,13 +584,13 @@ export class SpokenPlaybackCoordinator {
     }
     if (!canSpeak) return
     for (const result of input.results) {
-      const distilled = result.text ? spokenResultText(result.text, input.usedTools) : ''
+      const distilled = result.text ? spokenResultText(result.text, input.usedTools && input.suppressRoutineSpeech !== true) : ''
       if (!distilled) continue
       const text = input.reasonKind === 'completed'
         ? renderAgentFinalMessage(distilled)
         : `Partial worker response; turn ended ${input.reasonKind}, not successfully completed.\n\n${distilled}`
       const logicalKey = `${input.turn}:${normalizeForCompare(result.text)}`
-      const shouldSpeakNow = input.suppressRoutineSpeech !== true || isMilestoneOrQuestionSpeech(distilled)
+      const shouldSpeakNow = input.suppressRoutineSpeech !== true || shouldSpeakSkydiveToolReply(distilled)
       if (shouldSpeakNow && hasPlayback(result.liveId) && !input.spokenLogicalResults.has(logicalKey)) {
         addToBoundedSet(input.spokenLogicalResults, logicalKey, 256)
         this.markSummaryReady(input.trace); this.grantOmniPlayback(input.trace, input.turn)

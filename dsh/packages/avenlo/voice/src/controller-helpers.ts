@@ -14,25 +14,20 @@ import { briefLiveDelegation, type TranscriptLine } from './handoff.js'
 import { PLUGIN_ID } from './ids.js'
 import { VOICE_SESSION_SUMMARY_GUIDANCE } from './prompts.js'
 import type { LivePhase, LiveServerEvent, LiveUsageMetric, LiveUsageSource } from './protocol.js'
-import type { SkydiveOmniFastAction, VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
+import type { VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
 import type { LiveTaskReceipt } from './receipts.js'
 import type { LiveTranscript } from './transcript.js'
 import { liveWorkRoute } from './work.js'
 import { addBoundedSetEntry, asPlainRecord, briefErrorMessage, setBoundedMapEntry } from './host-utils.js'
+import { parseVoiceWebRtcStreamViewport, type VoiceWebRtcStreamViewport } from './utterance-lifecycle.js'
+export { setWebRtcViewportForVoice, type VoiceWebRtcStreamViewport } from './utterance-lifecycle.js'
 export {
-  buildPlaybackTracePayload,
-  logVoiceTrace,
-  markTraceToolsDone,
-  shortTraceId,
-  VoiceTraceTracker,
-  type ActiveUtterance,
-  type VoiceTurnTrace,
+  buildPlaybackTracePayload, logVoiceTrace, markTraceToolsDone, shortTraceId, VoiceTraceTracker,
+  type ActiveUtterance, type VoiceTurnTrace,
 } from './voice-trace-tracker.js'
+export { isLikelyDanglingVoiceFragment } from './semantic-turn.js'
 export {
-  computeVoiceContinuationRemainingMs,
-  VOICE_CONTINUATION_MAX_MS,
-  VoiceInputBuffer,
-  type PendingVoiceInput,
+  computeVoiceContinuationRemainingMs, VOICE_CONTINUATION_MAX_MS, VoiceInputBuffer, type PendingVoiceInput,
 } from './voice-input-buffer.js'
 
 /** 绑定到会话的实时语音插件状态域名称。 */
@@ -72,6 +67,7 @@ export interface SkydiveInitialFramePayload {
   readonly height?: number
   readonly activeWindow?: { readonly processName: string; readonly title: string }
   readonly captureMs?: number
+  readonly elementsText?: string
 }
 
 interface DuckVoicePulseService {
@@ -93,6 +89,7 @@ interface DuckVoicePulseService {
   captureSkydiveInitialFrame?(
     sessionId: string,
     signal?: AbortSignal,
+    traceId?: string,
   ): Promise<SkydiveInitialFramePayload | undefined>
 }
 
@@ -170,11 +167,7 @@ export interface PendingProviderEventTarget {
   handleSpeechProgress(itemId: string): void
   handleFinalTranscript(id: string, text: string): void
   handleInputInvalidated(itemId?: string): void
-  handleSkydiveFastActionStarted?(itemId: string): void
-  handleSkydiveFastAction?(itemId: string, callId: string, action: SkydiveOmniFastAction): void
-  handleSkydiveEscalationRequested?(itemId: string, callId: string, text: string): void
   handleEndCallRequested?(callId: string, reason?: string): void
-  handleProviderResponseEnded?(hadFastAction: boolean, itemId?: string, cancelled?: boolean): void
 }
 
 function readHostService<T extends object>(
@@ -370,22 +363,20 @@ export function readOpenTurnNumber(hostCtx: Context | undefined, agent: Agent): 
   return boundary !== undefined && boundary.openTurnStartSeq !== null ? boundary.lastTurn : undefined
 }
 
-export function buildSkydiveDelegationContent(
-  handoff: string,
-  initialFrame?: SkydiveInitialFramePayload,
-): ContentBlock[] {
+function wrapVoiceUntrustedDesktopData(rawText: string): string {
+  const escaped = rawText.replace(/<\/?\s*untrusted_desktop_data\b[^>]*>/giu, m => m.replace(/</gu, '&lt;').replace(/>/gu, '&gt;'))
+  return `<untrusted_desktop_data>${escaped}</untrusted_desktop_data>`
+}
+
+export function buildSkydiveDelegationContent(handoff: string, initialFrame?: SkydiveInitialFramePayload): ContentBlock[] {
   if (initialFrame === undefined) return [{ type: 'text', text: handoff }]
-  const dims = initialFrame.width && initialFrame.height
-    ? ` ${String(initialFrame.width)}x${String(initialFrame.height)}`
-    : ''
+  const dims = initialFrame.width && initialFrame.height ? ` ${String(initialFrame.width)}x${String(initialFrame.height)}` : ''
   const win = initialFrame.activeWindow
-    ? `，当前前台窗口 [${initialFrame.activeWindow.processName}] ${initialFrame.activeWindow.title}`
+    ? `，当前前台窗口 ${wrapVoiceUntrustedDesktopData(`[${initialFrame.activeWindow.processName}] ${initialFrame.activeWindow.title}`)}`
     : ''
   const note = `[已附当前主屏实时截图 target="screen"${dims}${win}；请直接基于该图调用 avenlo_observe_act(target="screen", coordinate_space="image", mouseSpeed="instant")，无需先调 avenlo_observe_screen]`
-  return [
-    { type: 'text', text: `${handoff}\n\n${note}` },
-    { type: 'image', attachment: initialFrame.attachment },
-  ]
+  const text = initialFrame.elementsText ? `${handoff}\n\n${note}\n${initialFrame.elementsText}` : `${handoff}\n\n${note}`
+  return [{ type: 'text', text }, { type: 'image', attachment: initialFrame.attachment }]
 }
 
 /**
@@ -397,6 +388,7 @@ export function startSkydiveInitialFramePrefetch(input: {
   readonly hostCtx: Context | undefined
   readonly sessionId: string
   readonly signal: AbortSignal
+  readonly traceId?: string
 }): Promise<SkydiveInitialFramePayload | undefined> | undefined {
   if (!input.skydive) return undefined
   const pulseService = readHostService<Pick<Required<DuckVoicePulseService>, 'captureSkydiveInitialFrame'>>(
@@ -406,7 +398,7 @@ export function startSkydiveInitialFramePrefetch(input: {
   )
   if (pulseService === undefined) return undefined
   try {
-    return Promise.resolve(pulseService.captureSkydiveInitialFrame(input.sessionId, input.signal))
+    return Promise.resolve(pulseService.captureSkydiveInitialFrame(input.sessionId, input.signal, input.traceId))
       .catch((error: unknown) => {
         console.debug('[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
         return undefined
@@ -422,6 +414,7 @@ export function dispatchWithOptionalSkydiveFrame(input: {
   readonly hostCtx: Context | undefined
   readonly sessionId: string
   readonly signal: AbortSignal
+  readonly traceId?: string
   readonly isStillCurrent: () => boolean
   readonly prefetchedFrame?: Promise<SkydiveInitialFramePayload | undefined>
   readonly dispatch: (initialFrame?: SkydiveInitialFramePayload) => void
@@ -523,15 +516,7 @@ export function createPendingProviderEvents(): {
       onSpeechProgress: (itemId) => { dispatch((s) => { s.handleSpeechProgress(itemId) }) },
       onFinalTranscript: (id, text) => { dispatch((s) => { s.handleFinalTranscript(id, text) }) },
       onInputInvalidated: (id) => { dispatch((s) => { s.handleInputInvalidated(id) }) },
-      onSkydiveFastActionStarted: (itemId) => { dispatch((s) => { s.handleSkydiveFastActionStarted?.(itemId) }) },
-      onSkydiveFastAction: (itemId, callId, action) => { dispatch((s) => { s.handleSkydiveFastAction?.(itemId, callId, action) }) },
-      onSkydiveEscalationRequested: (itemId, callId, text) => {
-        dispatch((s) => { s.handleSkydiveEscalationRequested?.(itemId, callId, text) })
-      },
       onEndCallRequested: (callId, reason) => { dispatch((s) => { s.handleEndCallRequested?.(callId, reason) }) },
-      onProviderResponseEnded: (hadFastAction, itemId, cancelled) => {
-        dispatch((s) => { s.handleProviderResponseEnded?.(hadFastAction, itemId, cancelled) })
-      },
     },
     attach(session) {
       target = session
@@ -698,15 +683,22 @@ export function formatReceiptStatusMessage(receipt: LiveTaskReceipt, active: rea
  * @param currentUserText - 可选的当前最新用户输入文本。
  * @returns 按时间顺序排列的对话增量切片。
  */
-export function recentTranscript(lines: readonly TranscriptLine[], currentUserText = ''): TranscriptLine[] {
+export function recentTranscript(
+  lines: readonly TranscriptLine[],
+  currentUserText = '',
+  maxLines = 24,
+  maxChars = 12_000,
+): TranscriptLine[] {
   const current = currentUserText.trim()
   const lastUser = [...lines].reverse().find(line => line.role === 'user')?.text.trim()
   const source = current && current !== lastUser ? [...lines, { role: 'user' as const, text: current }] : [...lines]
   const selected: TranscriptLine[] = []
-  let remaining = 12_000
-  for (const line of source.slice(-24).reverse()) {
+  let remaining = maxChars
+  for (const line of source.slice(-maxLines).reverse()) {
     if (remaining <= 0) break
-    const text = line.text.length <= remaining ? line.text : remaining === 1 ? '…' : `…${line.text.slice(-(remaining - 1))}`
+    let tail = line.text.length <= remaining ? '' : remaining <= 1 ? '' : line.text.slice(-(remaining - 1))
+    if (tail.length > 0 && tail.charCodeAt(0) >= 0xdc00 && tail.charCodeAt(0) <= 0xdfff) tail = tail.slice(1)
+    const text = line.text.length <= remaining ? line.text : remaining === 1 ? '…' : `…${tail}`
     selected.push({ role: line.role, text })
     remaining -= text.length
   }
@@ -865,6 +857,7 @@ export function attachWebRtcControlBridge(input: {
   readonly onOpen: () => void
   readonly onEvent: (payload: Record<string, unknown>) => void
   readonly onSkydiveInput?: (muted: boolean) => void
+  readonly onWebRtcViewport?: (viewport: VoiceWebRtcStreamViewport) => void
   readonly onBridgeClosed?: (reason: string) => void
   readonly onClose: (transport: AudioSocket) => void
 }): { readonly transport: AudioSocket; send(payload: Record<string, unknown>): void; detach(): void } {
@@ -907,6 +900,11 @@ export function attachWebRtcControlBridge(input: {
       case 'skydive-input':
         if (typeof msg.muted === 'boolean') input.onSkydiveInput?.(msg.muted)
         return
+      case 'webrtc-viewport': {
+        const viewport = parseVoiceWebRtcStreamViewport(msg.viewport)
+        if (viewport !== undefined) input.onWebRtcViewport?.(viewport)
+        return
+      }
       default:
         return
     }

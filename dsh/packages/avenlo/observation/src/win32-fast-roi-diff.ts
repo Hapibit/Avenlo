@@ -27,6 +27,10 @@ export const DEFAULT_ROI_PIXEL_DELTA_THRESHOLD = 12
 export const DEFAULT_ROI_MAD_THRESHOLD = 0.004
 /** Default changed-pixel fraction `[0..1]` marking a localized control transition (`12x12` in `128x128` = `0.0088`). */
 export const DEFAULT_ROI_CHANGED_RATIO_THRESHOLD = 0.003
+/** Maximum thin-axis span (px) treated as a blinking text caret / hairline artifact rather than a UI transition. */
+export const MAX_CARET_BLINK_EXTENT_PX = 3
+/** Maximum changed-pixel count eligible for thin-axis caret-blink suppression. */
+export const MAX_CARET_BLINK_PIXELS = 96
 
 const SRCCOPY = 0x00cc0020
 const SM_CXSCREEN = 0
@@ -155,8 +159,44 @@ export function computeRoiPixelMad(
   }
 }
 
+function isCaretBlinkArtifact(
+  beforeGray: Uint8Array,
+  afterGray: Uint8Array,
+  width: number,
+  height: number,
+  deltaFloor: number,
+  changedPixels: number,
+): boolean {
+  if (changedPixels <= 0 || changedPixels > MAX_CARET_BLINK_PIXELS) return false
+  if (width <= 0 || height <= 0 || width * height !== beforeGray.byteLength || beforeGray.byteLength !== afterGray.byteLength) {
+    return false
+  }
+  let minX = width
+  let maxX = -1
+  let minY = height
+  let maxY = -1
+  for (let i = 0; i < beforeGray.byteLength; i += 1) {
+    const left = beforeGray[i] ?? 0
+    const right = afterGray[i] ?? 0
+    const delta = left >= right ? left - right : right - left
+    if (delta < deltaFloor) continue
+    const x = i % width
+    const y = Math.floor(i / width)
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  }
+  if (maxX < minX || maxY < minY) return false
+  const bboxW = maxX - minX + 1
+  const bboxH = maxY - minY + 1
+  return (bboxW <= MAX_CARET_BLINK_EXTENT_PX && bboxH <= 32)
+    || (bboxH <= MAX_CARET_BLINK_EXTENT_PX && bboxW <= 16)
+}
+
 /**
  * Compare pre-action and post-action {@link RoiGrayscaleSample} buffers and emit a structured {@link RoiDiffResult}.
+ * Suppresses tiny `<= 3px` cursor/caret blink artifacts while preserving real localized control transitions.
  * @param before - Pre-action ROI grayscale sample.
  * @param after - Post-action ROI grayscale sample.
  * @param options - Optional MAD, pixel-delta, and changed-ratio thresholds.
@@ -171,15 +211,25 @@ export function compareRoiGrayscale(
     readonly changedRatioThreshold?: number
   } = {},
 ): RoiDiffResult {
+  const deltaThreshold = options.pixelDiffThreshold ?? DEFAULT_ROI_PIXEL_DELTA_THRESHOLD
   const metrics = computeRoiPixelMad(
     before.luma,
     after.luma,
-    options.pixelDiffThreshold ?? DEFAULT_ROI_PIXEL_DELTA_THRESHOLD,
+    deltaThreshold,
   )
   const madThreshold = options.madThreshold ?? DEFAULT_ROI_MAD_THRESHOLD
   const ratioThreshold = options.changedRatioThreshold ?? DEFAULT_ROI_CHANGED_RATIO_THRESHOLD
+  const rawChanged = metrics.mad >= madThreshold || metrics.changedRatio >= ratioThreshold
+  const caretBlink = rawChanged && isCaretBlinkArtifact(
+    before.luma,
+    after.luma,
+    after.roiBounds.width,
+    after.roiBounds.height,
+    deltaThreshold,
+    metrics.changedPixels,
+  )
   return {
-    changed: metrics.mad >= madThreshold || metrics.changedRatio >= ratioThreshold,
+    changed: rawChanged && !caretBlink,
     mad: metrics.mad,
     changedRatio: metrics.changedRatio,
     roiBounds: after.roiBounds,

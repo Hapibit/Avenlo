@@ -877,8 +877,6 @@ class AliyunVoiceSession implements VoiceProviderSession {
     const attributedItemId = isClientResponse
       ? undefined
       : (boundSpeech !== undefined ? boundSpeech.itemId : (wasCancelled ? undefined : this.#speechItemId))
-    if (!wasCancelled) this.events.onProviderResponseEnded?.(false, attributedItemId)
-    else if (!isClientResponse && attributedItemId !== undefined) this.events.onProviderResponseEnded?.(false, attributedItemId, true)
     if (!isClientResponse && attributedItemId !== undefined && attributedItemId === this.#speechItemId
       && (boundSpeech === undefined || boundSpeech.speechSeq === this.#speechSeq)) {
       this.#speechResponseEnded = true

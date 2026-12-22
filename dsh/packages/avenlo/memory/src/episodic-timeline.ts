@@ -210,7 +210,7 @@ function parseJsonStringArray(raw: unknown): string[] {
     const parsed: unknown = JSON.parse(raw)
     return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []
   } catch (error: unknown) {
-    console.debug('[avenlo-memory] episodic JSON array parse fallback:', error instanceof Error ? error.message : error)
+    console.warn('[avenlo-memory] episodic JSON array parse fallback:', error instanceof Error ? error.message : error)
     return []
   }
 }
@@ -323,7 +323,7 @@ export class EpisodicTimelineStore {
             `).all(...params, ftsMatch, limit) as Array<Record<string, unknown>>
             if (ftsRows.length > 0) return ftsRows.map(row => this.mapRow(row))
           } catch (ftsErr: unknown) {
-            console.debug('[avenlo-memory] episodic FTS query fallback to LIKE:', ftsErr instanceof Error ? ftsErr.message : ftsErr)
+            console.warn('[avenlo-memory] episodic FTS query fallback to LIKE:', ftsErr instanceof Error ? ftsErr.message : ftsErr)
           }
         }
         const likeClauses = [...clauses]

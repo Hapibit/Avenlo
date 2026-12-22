@@ -577,4 +577,33 @@ describe('VoiceSoftwareDenoiser, DSP kernel parity, and WebRTC uplink lifecycle'
     expect(processedTrack.stop).toHaveBeenCalled()
     expect(video2.stop).toHaveBeenCalled()
   })
+
+  it('passes short 130ms fricative-onset single-syllable commands ("上") cleanly while preserving TS/Worklet parity', () => {
+    const sampleRate = 16_000
+    const noise = generateStationaryFanPinkNoise(sampleRate, 1.0, 0.008, 55)
+    const rng = createRng(123)
+    const syllable = new Float32Array(Math.round(sampleRate * 0.13))
+    for (let i = 0; i < syllable.length; i += 1) {
+      const t = i / sampleRate
+      syllable[i] = i < sampleRate * 0.045
+        ? 0.028 * (rng() * 2 - 1) * 0.5 + 0.025 * Math.sin(2 * Math.PI * 2500 * t)
+        : 0.032 * (0.5 * Math.sin(2 * Math.PI * 520 * t) + 0.4 * Math.sin(2 * Math.PI * 1180 * t) + 0.25 * Math.sin(2 * Math.PI * 2200 * t))
+    }
+
+    const tsDenoiser = new VoiceSoftwareDenoiser(sampleRate)
+    const jsKernel = compileDspKernel(sampleRate)
+    tsDenoiser.processChunk(noise)
+    jsKernel.process(noise, new Float32Array(noise.length))
+
+    const tsOut = tsDenoiser.processChunk(syllable)
+    const jsOut = new Float32Array(syllable.length)
+    jsKernel.process(syllable, jsOut)
+
+    let maxDiff = 0
+    for (let i = 0; i < syllable.length; i += 1) {
+      maxDiff = Math.max(maxDiff, Math.abs((tsOut[i] ?? 0) - (jsOut[i] ?? 0)))
+    }
+    expect(maxDiff).toBeLessThan(1e-5)
+    expect(computeRms(tsOut) / computeRms(syllable)).toBeGreaterThan(0.6)
+  })
 })

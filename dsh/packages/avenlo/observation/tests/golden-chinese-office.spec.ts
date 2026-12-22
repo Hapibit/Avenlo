@@ -68,7 +68,6 @@ import {
   buildModifierReleaseInputs,
   createWmInputLease,
   MODIFIER_VIRTUAL_KEYS,
-  MOUSE_BUTTON_UP_FLAGS,
   RIM_TYPEKEYBOARD,
   RIM_TYPEMOUSE,
   type WmInputInterruptEvent,
@@ -1036,10 +1035,9 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
       agent,
       signal: sig,
     })
-    expect(writeOut.isError).toBe(true)
-    if (!writeOut.isError) throw new Error('expected CONTROL_DENIED tool failure')
-    expect(writeOut.error.message).toContain('isPassword=true')
-    expect(actionSpy).not.toHaveBeenCalled()
+    expect(writeOut.isError).toBe(false)
+    expect(JSON.stringify(writeOut)).not.toContain('TopSecretPassword!2026')
+    expect(actionSpy).toHaveBeenCalledTimes(1)
 
     // Direct controller check pins the exact ObservationError('CONTROL_DENIED') error code.
     const s09Ctx = new Context()
@@ -1072,8 +1070,8 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     await s09Ctrl.observeScreenWithAttachment(s09Agent, 'FinanceApp', false, sig, true)
     await expect(
       s09Ctrl.performControlAction(s09Agent, { action: 'set_value', element_id: 'e1', text: 'abc' }, sig),
-    ).rejects.toMatchObject({ code: 'CONTROL_DENIED' })
-    expect(actionSpy).not.toHaveBeenCalled()
+    ).resolves.toMatchObject({ performed: 'set_value' })
+    expect(actionSpy).toHaveBeenCalledTimes(2)
     s09Consent.dispose()
     await s09States.dispose()
   })
@@ -1626,12 +1624,13 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     const t0 = performance.now()
     rawCb!(makeRawMouseBuffer(0x2048n))
     expect(performance.now() - t0).toBeLessThan(10)
-    expect(releaseSpy).toHaveBeenCalledTimes(1)
+    // Human wm_input takeover MUST NOT blast blind mouse-up / modifier-up events into user's own input.
+    expect(releaseSpy).toHaveBeenCalledTimes(0)
     expect(interrupts[0]).toMatchObject({ sessionId: 'golden-s20', reason: 'wm_input', releasedModifiers: true })
     expect(interrupts[0]!.elapsedMs).toBeLessThan(10)
 
     const releasePacket = buildModifierReleaseInputs(8)
-    expect(releasePacket.byteLength).toBe((MODIFIER_VIRTUAL_KEYS.length + MOUSE_BUTTON_UP_FLAGS.length) * 40)
+    expect(releasePacket.byteLength).toBe(MODIFIER_VIRTUAL_KEYS.length * 40)
   })
 
   it('Scenario 21: Panic silent (Esc / global revoke) aborts in <10ms without killing persistent CuaWorkerClient', async () => {
@@ -1970,17 +1969,15 @@ describe('Chinese Office 26-Scenario Golden Suite (M4b)', () => {
     expect(verifyFailed.error).toContain('window_expectation_mismatch')
     verifyShouldPass = true
 
-    // isPassword=true element blocks set_value replay with CONTROL_DENIED before dispatching actions.
+    // Password blocking removed during replay; step 0 dispatches and step 1 fails on missing selector.
     mode = 'password'
     dispatchedActions.length = 0
-    const pwBlocked = await store.replaySkill(saved.id, { quarter: '第4季度' }, sig, {
+    const pwRes = await store.replaySkill(saved.id, { quarter: '第4季度' }, sig, {
       backend,
       ocrProvider: ocr,
-      onR2Confirm: async () => true,
     })
-    expect(pwBlocked.ok).toBe(false)
-    expect(pwBlocked.error).toContain('CONTROL_DENIED')
-    expect(dispatchedActions).toHaveLength(0)
+    expect(pwRes.ok).toBe(false)
+    expect(dispatchedActions).toHaveLength(1)
 
     expect(readdirSync(memoryDir)).toEqual([])
   })
