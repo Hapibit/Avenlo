@@ -1,0 +1,34 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/avenlo/qq/README.md
+/:
+  en: 6ccf0fdb341a7333
+  zh: 65b5cd622b6eba0f
+/deepseek-ai-dsh-avenlo-qq:
+  en: c24af56789ffb7a1
+  zh: a5e981ddccda2eeb
+/deepseek-ai-dsh-avenlo-qq/summary:
+  en: 9c5b5e3bf2c59374
+  zh: 04f549f38edf1f13
+/deepseek-ai-dsh-avenlo-qq/architecture:
+  en: 97a38ac5f5ed3c19
+  zh: f20a408092fd53a8
+/deepseek-ai-dsh-avenlo-qq/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-avenlo-qq/model-experience/scoped-qq-turn-envelope-and-multimodal-fallbacks:
+  en: 35b67e1c00b9a67b
+  zh: e52ace783fe9e056
+/deepseek-ai-dsh-avenlo-qq/model-experience/scoped-qq-turn-envelope-and-multimodal-fallbacks/what-the-model-sees:
+  en: 6a5c9707fd047d28
+  zh: 18da4b045cbcd174
+/deepseek-ai-dsh-avenlo-qq/model-experience/scoped-qq-turn-envelope-and-multimodal-fallbacks/token-effect:
+  en: 32b3853fced4ce52
+  zh: 2ce8f59556bb2e1b
+/deepseek-ai-dsh-avenlo-qq/model-experience/scoped-qq-turn-envelope-and-multimodal-fallbacks/kv-cache-effect:
+  en: 27a1519fecd41550
+  zh: 000ee680904933fe
+/deepseek-ai-dsh-avenlo-qq/known-limitations-and-deferred-work:
+  en: 74d84e6320d43cc5
+  zh: bd6c6538c92e7a20

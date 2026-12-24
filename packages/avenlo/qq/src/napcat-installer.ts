@@ -1,0 +1,782 @@
+/**
+ * Managed NapCat release resolution, mirror-rotated streaming download, per-hop SSRF/redirect
+ * validation, ZIP inspection, extraction, and loopback token configuration pipeline.
+ * Adapted from `xingzhu/dsh-dafeiyu-home/lib/napcat.mjs` & `lib/netguard.mjs` (MIT).
+ *
+ * @module packages/avenlo/qq/src/napcat-installer.ts
+ */
+
+import { randomBytes } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
+import { once } from 'node:events'
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { Readable } from 'node:stream'
+import { finished } from 'node:stream/promises'
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web'
+import {
+  fetchSafeWithRedirects,
+  parseContentRange,
+  readHopTextBounded,
+  resolveOutboundProxyUrl,
+  validateInstallOutboundUrl,
+} from './napcat-proxy.ts'
+import {
+  assertInside,
+  chmodBestEffort,
+  ensureNapcatTokens,
+  errorMessageOf,
+  escapePowerShell,
+  findReleaseAsset,
+  isInside,
+  isRecord,
+  isSafeReleaseSegment,
+  locateNapcatDir,
+  NAPCAT_ASSETS,
+  NAPCAT_DEFAULT_REPO,
+  NAPCAT_MIRROR_DEFAULTS,
+  NAPCAT_RELEASE_REPOS,
+  NapCatInstallError,
+  pickReleaseAsset,
+  readJsonSafe,
+  resolveDownloadUrl,
+  safeVersionDirName,
+  samePath,
+  validateMirrorBaseUrl,
+  validateZipEntryNames,
+  validateZipMagic,
+  writeJsonAtomic,
+  type NapCatReleaseAsset,
+} from './napcat-provisioner-helpers.ts'
+
+export { validateInstallOutboundUrl }
+
+/** Progress callback payload emitted during NapCat installation. */
+export interface NapCatInstallProgress {
+  readonly stage: string
+  readonly stageKey: string
+  readonly percent: number
+  readonly message: string
+}
+
+/** Normalized GitHub Release metadata for NapCatQQ. */
+export interface NormalizedNapCatRelease {
+  readonly repo: string
+  readonly tag: string
+  readonly version: string
+  readonly assets: readonly NapCatReleaseAsset[]
+}
+
+/** Command runner callback injected from `NapCatProvisioner`. */
+export type RunExecFn = (
+  command: string,
+  args: readonly string[],
+  timeoutMs: number,
+  maxBuffer?: number,
+) => Promise<{ readonly error: Error | null; readonly stdout: string; readonly stderr: string }>
+
+/** Options for `runNapcatInstallPipeline`. */
+export interface NapCatInstallPipelineInput {
+  readonly managedRoot: string
+  readonly manifestPath: string
+  readonly platform: string
+  readonly qqInstalled: boolean
+  readonly fetchImpl: typeof fetch
+  readonly usePinnedHttps?: boolean | undefined
+  readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined
+  readonly runExec: RunExecFn
+  readonly now: () => number
+  readonly report: (stageKey: string, percent: number, message: string) => void
+  readonly mirrorBase?: string | undefined
+  readonly asset?: string | undefined
+  readonly assetUrl?: string | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly release?: unknown
+  readonly releaseTimeoutMs?: number | undefined
+  readonly webuiPortStart?: number | undefined
+  readonly onebotPortStart?: number | undefined
+  readonly minZipBytes?: number | undefined
+  readonly stallMs?: number | undefined
+}
+
+const DEFAULT_RELEASE_ATTEMPT_TIMEOUT_MS = 12_000
+const MAX_RELEASE_BODY_BYTES = 512 * 1024
+
+function removeFileBestEffort(filePath: string): boolean {
+  try { rmSync(filePath, { force: true }); return true } catch { return false }
+}
+
+function removeDirBestEffort(dirPath: string): boolean {
+  try {
+    if (existsSync(dirPath)) rmSync(dirPath, { recursive: true, force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function parseJsonOrNull(text: string): unknown {
+  try { return JSON.parse(text) } catch { return null }
+}
+
+function defaultResolveHostIps(hostname: string): Promise<readonly string[]> {
+  return lookup(hostname, { all: true, order: 'verbatim' }).then(records => records.map(r => r.address))
+}
+
+function makeAttemptSignal(timeoutMs: number, parent?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(Math.max(50, timeoutMs))
+  return parent ? AbortSignal.any([parent, timeout]) : timeout
+}
+
+function normalizeMirrorKey(raw: string): string {
+  return raw.trim().replace(/\/+$/u, '')
+}
+
+function buildMirrorList(normalizedMirror: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const candidate of [...(normalizedMirror ? [normalizedMirror] : []), ...NAPCAT_MIRROR_DEFAULTS]) {
+    const key = normalizeMirrorKey(candidate)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(key)
+  }
+  return out
+}
+
+function inferRepoFromDownloadUrl(rawUrl: string | undefined): string {
+  if (!rawUrl) return ''
+  const match = /^https:\/\/github\.com\/([a-z0-9._-]+\/[a-z0-9._-]+)\/releases\/download\//iu.exec(rawUrl.trim())
+  return match?.[1] ?? ''
+}
+
+function normalizeRelease(value: unknown, fallbackRepo: string = NAPCAT_DEFAULT_REPO): NormalizedNapCatRelease {
+  const raw = isRecord(value) ? value : {}
+  const tag = typeof raw.tag_name === 'string' ? raw.tag_name : (typeof raw.tag === 'string' ? raw.tag : '')
+  if (!tag || !isSafeReleaseSegment(tag)) {
+    throw new NapCatInstallError('INVALID_DOWNLOAD_TARGET: release metadata missing valid tag', {
+      stage: 'resolve',
+      code: 'INVALID_DOWNLOAD_TARGET',
+    })
+  }
+  const rawAssets = Array.isArray(raw.assets) ? (raw.assets as readonly unknown[]) : []
+  const assets: NapCatReleaseAsset[] = []
+  let inferredRepo = typeof raw.repo === 'string' && raw.repo.trim() ? raw.repo.trim() : ''
+  for (const item of rawAssets) {
+    if (!isRecord(item) || typeof item.name !== 'string') continue
+    const dlUrl = typeof item.browser_download_url === 'string' ? item.browser_download_url : undefined
+    if (!inferredRepo) inferredRepo = inferRepoFromDownloadUrl(dlUrl)
+    assets.push({
+      name: item.name,
+      size: typeof item.size === 'number' ? item.size : undefined,
+      browser_download_url: dlUrl,
+      url: typeof item.url === 'string' ? item.url : undefined,
+    })
+  }
+  return { repo: inferredRepo || fallbackRepo, tag, version: tag.replace(/^v/iu, ''), assets }
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function decodeValidTag(rawTag: string): string | null {
+  if (rawTag.includes('%2e') || rawTag.includes('%2E') || rawTag.includes('..')) return null
+  let decoded: string
+  try { decoded = decodeURIComponent(rawTag) } catch { return null }
+  return isSafeReleaseSegment(decoded) ? decoded : null
+}
+
+function extractTagFromUrl(rawUrl: string, repo: string): string | null {
+  const match = new RegExp(`/${escapeRegExp(repo)}/releases/tag/([^/?#]+)`, 'iu').exec(rawUrl)
+  return match?.[1] ? decodeValidTag(match[1]) : null
+}
+
+function isRepoReleasesRootUrl(rawUrl: string, repo: string): boolean {
+  return new RegExp(`/${escapeRegExp(repo)}/releases/?(?:$|[?#])`, 'iu').test(rawUrl)
+}
+
+function extractTagFromHtml(html: string, repo: string): string | null {
+  const match = new RegExp(`/${escapeRegExp(repo)}/releases/tag/([^"'/?#<>\\s]+)`, 'iu').exec(html)
+  return match?.[1] ? decodeValidTag(match[1]) : null
+}
+
+function buildSyntheticRelease(repo: string, tag: string): NormalizedNapCatRelease {
+  const dlPrefix = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}`
+  return normalizeRelease({
+    repo,
+    tag_name: tag,
+    assets: Object.values(NAPCAT_ASSETS).map(name => ({
+      name,
+      size: 0,
+      browser_download_url: `${dlPrefix}/${encodeURIComponent(name)}`,
+    })),
+  }, repo)
+}
+
+interface ReleaseFetchContext {
+  readonly fetchImpl: typeof fetch
+  readonly usePinnedHttps: boolean
+  readonly resolveHostIps: (hostname: string) => Promise<readonly string[]>
+  readonly releaseTimeoutMs: number
+  readonly signal?: AbortSignal | undefined
+}
+
+interface RepoReleaseAttempt {
+  readonly release?: NormalizedNapCatRelease
+  readonly httpStatus?: number
+  readonly error?: unknown
+  readonly repoHasNoRelease?: boolean
+}
+
+async function fetchReleaseViaPage(
+  pageUrl: string,
+  repo: string,
+  wantedAsset: string,
+  ctx: ReleaseFetchContext,
+): Promise<RepoReleaseAttempt> {
+  const attemptSignal = makeAttemptSignal(ctx.releaseTimeoutMs, ctx.signal)
+  try {
+    const res = await fetchSafeWithRedirects({
+      url: pageUrl,
+      headers: { 'user-agent': 'avenlo-qq' },
+      signal: attemptSignal,
+      fetchImpl: ctx.fetchImpl,
+      usePinnedHttps: ctx.usePinnedHttps,
+      resolveHostIps: ctx.resolveHostIps,
+      stage: 'resolve',
+      onRedirectUrl: (nextUrl) => {
+        const tag = extractTagFromUrl(nextUrl, repo)
+        if (tag) return { kind: 'tag', tag }
+        return isRepoReleasesRootUrl(nextUrl, repo) ? { kind: 'no-release' } : null
+      },
+    })
+    if (res.earlyRedirect?.kind === 'no-release') return { httpStatus: 404, repoHasNoRelease: true }
+    if (res.earlyRedirect?.kind === 'tag') return { release: buildSyntheticRelease(repo, res.earlyRedirect.tag) }
+    if (res.status < 200 || res.status >= 300) { await res.drain(); return { httpStatus: res.status } }
+    const fromFinalUrl = extractTagFromUrl(res.finalUrl, repo)
+    if (fromFinalUrl) { await res.drain(); return { release: buildSyntheticRelease(repo, fromFinalUrl) } }
+    const body = await readHopTextBounded(res, MAX_RELEASE_BODY_BYTES, attemptSignal)
+    const trimmed = body.trim()
+    if (trimmed.startsWith('{')) {
+      const parsedJson = parseJsonOrNull(trimmed)
+      if (isRecord(parsedJson) && (typeof parsedJson.tag_name === 'string' || typeof parsedJson.tag === 'string')) {
+        const normalized = normalizeRelease(parsedJson, repo)
+        if (findReleaseAsset(normalized.assets, wantedAsset)) return { release: normalized }
+        return { httpStatus: 404, repoHasNoRelease: true, error: new Error(`release ${normalized.tag} lacks Windows asset`) }
+      }
+    }
+    const fromHtml = extractTagFromHtml(body, repo)
+    if (fromHtml) return { release: buildSyntheticRelease(repo, fromHtml) }
+    if (isRepoReleasesRootUrl(res.finalUrl, repo)) return { httpStatus: 404, repoHasNoRelease: true }
+    return { httpStatus: 404 }
+  } catch (err) {
+    if (ctx.signal?.aborted) throw new NapCatInstallError('用户取消了安装', { stage: 'resolve', code: 'INSTALL_CANCELLED', cause: err })
+    return { error: err }
+  }
+}
+
+async function fetchReleaseForRepo(
+  repo: string,
+  wantedAsset: string,
+  mirrors: readonly string[],
+  ctx: ReleaseFetchContext,
+): Promise<RepoReleaseAttempt> {
+  let lastStatus = 0
+  let lastError: unknown = null
+
+  const apiSignal = makeAttemptSignal(ctx.releaseTimeoutMs, ctx.signal)
+  try {
+    const res = await fetchSafeWithRedirects({
+      url: `https://api.github.com/repos/${repo}/releases/latest`,
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'avenlo-qq' },
+      signal: apiSignal,
+      fetchImpl: ctx.fetchImpl,
+      usePinnedHttps: ctx.usePinnedHttps,
+      resolveHostIps: ctx.resolveHostIps,
+      stage: 'resolve',
+    })
+    if (res.status >= 200 && res.status < 300) {
+      const body = await readHopTextBounded(res, MAX_RELEASE_BODY_BYTES, apiSignal)
+      const normalized = normalizeRelease(JSON.parse(body), repo)
+      if (findReleaseAsset(normalized.assets, wantedAsset)) return { release: normalized }
+      return { httpStatus: 404, error: new Error(`release ${normalized.tag} lacks Windows asset`) }
+    }
+    await res.drain()
+    if (res.status === 404) return { httpStatus: 404 }
+    lastStatus = res.status
+  } catch (err) {
+    if (ctx.signal?.aborted) {
+      throw new NapCatInstallError('用户取消了安装', { stage: 'resolve', code: 'INSTALL_CANCELLED', cause: err })
+    }
+    lastError = err
+  }
+
+  const directAttempt = await fetchReleaseViaPage(`https://github.com/${repo}/releases/latest`, repo, wantedAsset, ctx)
+  if (directAttempt.release || directAttempt.repoHasNoRelease) return directAttempt
+  if (directAttempt.httpStatus) lastStatus = directAttempt.httpStatus
+  if (directAttempt.error) lastError = directAttempt.error
+
+  for (const mirror of mirrors) {
+    if (!mirror) continue
+    if (ctx.signal?.aborted) throw new NapCatInstallError('用户取消了安装', { stage: 'resolve', code: 'INSTALL_CANCELLED' })
+    const parsedMirror = new URL(mirror)
+    if (parsedMirror.hostname.toLowerCase() === 'github.com') continue
+    const isEmbeddedGithub = parsedMirror.pathname.toLowerCase() === '/https://github.com'
+    const mirrorPageUrl = isEmbeddedGithub
+      ? `${mirror}/${repo}/releases/latest`
+      : `${mirror}/https://github.com/${repo}/releases/latest`
+    const attempt = await fetchReleaseViaPage(mirrorPageUrl, repo, wantedAsset, ctx)
+    if (attempt.release || attempt.repoHasNoRelease) return attempt
+    if (attempt.httpStatus) lastStatus = attempt.httpStatus
+    if (attempt.error) lastError = attempt.error
+  }
+  return { httpStatus: lastStatus, error: lastError }
+}
+
+async function fetchLatestRelease(
+  wantedAsset: string,
+  mirrors: readonly string[],
+  ctx: ReleaseFetchContext,
+  report?: (stageKey: string, percent: number, message: string) => void,
+): Promise<NormalizedNapCatRelease> {
+  let lastStatus = 0
+  let lastError: unknown = null
+  for (const [i, repo] of NAPCAT_RELEASE_REPOS.entries()) {
+    if (ctx.signal?.aborted) throw new NapCatInstallError('用户取消了安装', { stage: 'resolve', code: 'INSTALL_CANCELLED' })
+    if (i > 0) report?.('resolve', 7, `主仓库不可用，正在切换到备用镜像源 ${repo}…`)
+    const attempt = await fetchReleaseForRepo(repo, wantedAsset, mirrors, ctx)
+    if (attempt.release) return attempt.release
+    if (attempt.httpStatus) lastStatus = attempt.httpStatus
+    if (attempt.error) lastError = attempt.error
+  }
+  const detail = lastStatus > 0 ? `HTTP ${lastStatus}` : errorMessageOf(lastError)
+  throw new NapCatInstallError(`获取 NapCat 版本失败（${detail}），请检查网络或配置下载镜像`, {
+    stage: 'resolve',
+    code: 'RELEASE_UNAVAILABLE',
+    httpStatus: lastStatus,
+    cause: lastError ?? undefined,
+  })
+}
+
+const PROGRESS_BYTE_STEP = 262_144
+const PROGRESS_INTERVAL_MS = 1_000
+const MIN_RESUME_BYTES = 65_536
+const MAX_RESUME_ATTEMPTS = 2
+const DEFAULT_DOWNLOAD_STALL_MS = 45_000
+
+async function streamToFileWithStallGuard(
+  source: AsyncIterable<Buffer | Uint8Array>,
+  destFile: string,
+  total: number,
+  initialBytes: number,
+  append: boolean,
+  resetStall: () => void,
+  onProgress: (rx: number, total: number) => void,
+): Promise<void> {
+  const out = createWriteStream(destFile, { flags: append ? 'a' : 'w' })
+  let received = initialBytes
+  let lastReportBytes = initialBytes
+  let lastReportAt = Date.now()
+  try {
+    for await (const chunk of source) {
+      resetStall()
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      received += buf.length
+      if (!out.write(buf)) await once(out, 'drain')
+      const now = Date.now()
+      if (received - lastReportBytes >= PROGRESS_BYTE_STEP || now - lastReportAt >= PROGRESS_INTERVAL_MS) {
+        lastReportBytes = received
+        lastReportAt = now
+        onProgress(received, total)
+      }
+    }
+    out.end()
+    await finished(out)
+  } catch (err) {
+    // End gracefully so already-written bytes flush to disk for HTTP 206 Range resume on the next attempt.
+    await new Promise<void>((resolve) => {
+      out.once('close', () => { resolve() })
+      out.once('error', () => { resolve() })
+      out.end()
+    })
+    throw err
+  }
+  onProgress(received, total || received)
+}
+
+function existingPartSize(filePath: string): number {
+  try { return existsSync(filePath) ? statSync(filePath).size : 0 } catch { return 0 }
+}
+
+async function downloadOnce(
+  url: string,
+  destFile: string,
+  opts: {
+    readonly fetchImpl: typeof fetch
+    readonly usePinnedHttps: boolean
+    readonly proxyUrl?: string | null | undefined
+    readonly resolveHostIps: (hostname: string) => Promise<readonly string[]>
+    readonly expectedSize: number
+    readonly signal?: AbortSignal | undefined
+    readonly stallMs: number
+    readonly resumeFromBytes: number
+    readonly onProgress: (rx: number, total: number) => void
+  },
+): Promise<void> {
+  const controller = new AbortController()
+  const state: { stalled: boolean; timer: ReturnType<typeof setTimeout> | null } = { stalled: false, timer: null }
+  const resetStall = (): void => {
+    if (state.timer !== null) clearTimeout(state.timer)
+    state.timer = setTimeout(() => { state.stalled = true; controller.abort() }, opts.stallMs)
+  }
+  const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal
+  const headers: Record<string, string> = { accept: 'application/octet-stream', 'user-agent': 'avenlo-qq' }
+  if (opts.resumeFromBytes > 0) headers.range = `bytes=${opts.resumeFromBytes}-`
+  try {
+    const res = await fetchSafeWithRedirects({
+      url,
+      headers,
+      signal,
+      fetchImpl: opts.fetchImpl,
+      usePinnedHttps: opts.usePinnedHttps,
+      proxyUrl: opts.proxyUrl,
+      resolveHostIps: opts.resolveHostIps,
+      stage: 'download',
+      onBeforeHop: resetStall,
+      requireLocationOnRedirect: true,
+    })
+    if (res.status < 200 || res.status >= 300) {
+      await res.drain()
+      throw new NapCatInstallError(`HTTP ${res.status}`, {
+        stage: 'download',
+        code: 'DOWNLOAD_FAILED',
+        httpStatus: res.status,
+        url: res.finalUrl,
+      })
+    }
+    const parsedRange = res.status === 206 ? parseContentRange(res.contentRange) : null
+    const append = opts.resumeFromBytes > 0 && parsedRange !== null && parsedRange.start === opts.resumeFromBytes
+    const initialBytes = append ? opts.resumeFromBytes : 0
+    const total = (parsedRange && parsedRange.total > 0 ? parsedRange.total : 0)
+      || (append && res.contentLength > 0 ? initialBytes + res.contentLength : res.contentLength)
+      || opts.expectedSize
+    if (res.incoming) {
+      const onAbort = (): void => { res.incoming?.destroy(signal.reason instanceof Error ? signal.reason : new Error('Aborted')) }
+      signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        await streamToFileWithStallGuard(
+          res.incoming as AsyncIterable<Buffer>,
+          destFile,
+          total,
+          initialBytes,
+          append,
+          resetStall,
+          opts.onProgress,
+        )
+      } finally {
+        signal.removeEventListener('abort', onAbort)
+      }
+      return
+    }
+    if (!res.webRes) return
+    if (!res.webRes.body) {
+      const buf = Buffer.from(await res.webRes.arrayBuffer())
+      if (append) appendFileSync(destFile, buf)
+      else writeFileSync(destFile, buf)
+      opts.onProgress(initialBytes + buf.length, total || initialBytes + buf.length)
+      return
+    }
+    const webStream = Readable.fromWeb(res.webRes.body as NodeWebReadableStream) as AsyncIterable<Buffer | Uint8Array>
+    await streamToFileWithStallGuard(webStream, destFile, total, initialBytes, append, resetStall, opts.onProgress)
+  } catch (err) {
+    if (opts.signal?.aborted) {
+      throw new NapCatInstallError('用户取消了安装', { stage: 'download', code: 'INSTALL_CANCELLED', cause: err })
+    }
+    if (err instanceof NapCatInstallError) throw err
+    const msg = state.stalled
+      ? `下载卡住超过 ${Math.round(opts.stallMs / 1000)} 秒`
+      : `下载中断：${errorMessageOf(err)}`
+    throw new NapCatInstallError(msg, { stage: 'download', code: 'DOWNLOAD_FAILED', url, cause: err })
+  } finally {
+    if (state.timer !== null) clearTimeout(state.timer)
+  }
+}
+
+async function downloadToFile(
+  url: string,
+  destFile: string,
+  opts: {
+    readonly fetchImpl: typeof fetch
+    readonly usePinnedHttps: boolean
+    readonly proxyUrl?: string | null | undefined
+    readonly resolveHostIps: (hostname: string) => Promise<readonly string[]>
+    readonly expectedSize: number
+    readonly signal?: AbortSignal | undefined
+    readonly stallMs: number
+    readonly onProgress: (rx: number, total: number) => void
+    readonly onResume?: ((fromBytes: number, attempt: number) => void) | undefined
+  },
+): Promise<void> {
+  let resumeFromBytes = 0
+  for (let attempt = 0; attempt <= MAX_RESUME_ATTEMPTS; attempt += 1) {
+    try {
+      await downloadOnce(url, destFile, { ...opts, resumeFromBytes })
+      return
+    } catch (err) {
+      if (opts.signal?.aborted) throw err
+      if (err instanceof NapCatInstallError && (err.code === 'SSRF_BLOCKED' || err.httpStatus >= 400)) throw err
+      const saved = existingPartSize(destFile)
+      if (attempt < MAX_RESUME_ATTEMPTS && saved >= MIN_RESUME_BYTES) {
+        resumeFromBytes = saved
+        opts.onResume?.(saved, attempt + 1)
+        continue
+      }
+      throw err
+    }
+  }
+}
+
+const WINDOWS_DEVICE_PREFIX_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/][?]{2}[\\/]|\\[?][\\/])/u
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
+
+function assertSafeAssetName(rawName: string): string {
+  const name = rawName.trim()
+  if (
+    !name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')
+    || /[\x00-\x1f\x7f]/u.test(name) || /^[a-z]:/iu.test(name)
+    || WINDOWS_DEVICE_PREFIX_RE.test(name) || WINDOWS_RESERVED_DEVICE_RE.test(name)
+  ) {
+    throw new NapCatInstallError(`安装包文件名不安全，拒绝下载：${rawName}`, { stage: 'resolve', code: 'INVALID_ASSET_NAME' })
+  }
+  return name
+}
+
+/** Enumerate relative entry names inside a ZIP archive via `tar` or PowerShell `.NET ZipFile`. */
+export async function listZipEntries(runExec: RunExecFn, platform: string, zipPath: string): Promise<string[] | null> {
+  const tar = platform === 'win32' ? 'tar.exe' : 'tar'
+  const res = await runExec(tar, ['-tf', zipPath], 120_000, 64 * 1024 * 1024)
+  if (!res.error) return res.stdout.split(/\r?\n/u).map(s => s.trim()).filter(Boolean)
+  if (platform !== 'win32') return null
+  const cmd = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem;"
+    + ` $z=[System.IO.Compression.ZipFile]::OpenRead('${escapePowerShell(zipPath)}');`
+    + ' try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }'
+  const ps = await runExec(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
+    120_000,
+    64 * 1024 * 1024,
+  )
+  return ps.error ? null : ps.stdout.split(/\r?\n/u).map(s => s.trim()).filter(Boolean)
+}
+
+/** Extract a pre-validated ZIP archive into `destDir` via `tar` or PowerShell `Expand-Archive`. */
+export async function extractZip(runExec: RunExecFn, platform: string, zipPath: string, destDir: string): Promise<void> {
+  const tar = platform === 'win32' ? 'tar.exe' : 'tar'
+  const res = await runExec(tar, ['-xf', zipPath, '-C', destDir], 300_000)
+  if (!res.error) return
+  if (platform !== 'win32') throw new NapCatInstallError('tar 解压失败', { stage: 'extract', code: 'EXTRACT_FAILED', targetDir: destDir })
+  const cmd = `$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '${escapePowerShell(zipPath)}'`
+    + ` -DestinationPath '${escapePowerShell(destDir)}' -Force`
+  const ps = await runExec(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
+    300_000,
+  )
+  if (ps.error) {
+    throw new NapCatInstallError('解压失败：tar 与 PowerShell Expand-Archive 均失败', {
+      stage: 'extract',
+      code: 'EXTRACT_FAILED',
+      targetDir: destDir,
+    })
+  }
+}
+
+/**
+ * Execute the full NapCat download, validation, extraction, and loopback configuration pipeline.
+ * @param input - Pipeline paths, platform, injected runners, and optional mirror/release overrides.
+ */
+export async function runNapcatInstallPipeline(input: NapCatInstallPipelineInput): Promise<void> {
+  const normalizedMirror = input.mirrorBase?.trim() ? validateMirrorBaseUrl(input.mirrorBase) : ''
+  const resolveHostIps = input.resolveHostIps ?? defaultResolveHostIps
+  const usePinnedHttps = input.usePinnedHttps === true
+  const systemProxyUrl = usePinnedHttps
+    ? await resolveOutboundProxyUrl({ platform: input.platform, runExec: input.runExec })
+    : null
+  const releaseMirrors = buildMirrorList(normalizedMirror)
+
+  let release: NormalizedNapCatRelease | null = null
+  let assetName = ''
+  let expectedSize = 0
+  let version = ''
+  let directUrl = ''
+  if (input.assetUrl) {
+    const parsedAssetUrl = validateInstallOutboundUrl(input.assetUrl, 'resolve')
+    directUrl = parsedAssetUrl.toString()
+    assetName = basename(parsedAssetUrl.pathname) || 'NapCat.zip'
+    version = `manual-${input.now()}`
+  } else {
+    const wanted = input.asset ?? NAPCAT_ASSETS.node
+    input.report('resolve', 6, '正在获取 NapCat 最新版本…')
+    release = input.release
+      ? normalizeRelease(input.release)
+      : await fetchLatestRelease(
+        wanted,
+        releaseMirrors,
+        {
+          fetchImpl: input.fetchImpl,
+          usePinnedHttps,
+          resolveHostIps,
+          releaseTimeoutMs: input.releaseTimeoutMs ?? DEFAULT_RELEASE_ATTEMPT_TIMEOUT_MS,
+          signal: input.signal,
+        },
+        input.report,
+      )
+    const picked = pickReleaseAsset(release.assets, wanted)
+    assetName = picked.name
+    expectedSize = picked.size ?? 0
+    directUrl = picked.browser_download_url ?? picked.url ?? ''
+    if (directUrl) validateInstallOutboundUrl(directUrl, 'resolve')
+    version = release.version
+  }
+  assetName = assertSafeAssetName(assetName)
+
+  const prevManifest = readJsonSafe(input.manifestPath)
+  const prevVersionDir = typeof prevManifest?.versionDir === 'string' && prevManifest.versionDir.trim()
+    ? prevManifest.versionDir.trim()
+    : ''
+  const assetTag = /windows\.node/iu.test(assetName) ? 'node' : 'shell'
+  const versionPrefix = safeVersionDirName(version).slice(0, 48)
+  const versionDir = join(input.managedRoot, `${versionPrefix}-${assetTag}-${randomBytes(4).toString('hex')}`)
+  assertInside(input.managedRoot, versionDir)
+  mkdirSync(input.managedRoot, { recursive: true })
+  mkdirSync(versionDir, { recursive: true })
+
+  let committed = false
+  try {
+    const zipPath = join(versionDir, assetName)
+    assertInside(versionDir, zipPath)
+    const tmpPath = `${zipPath}.part`
+    const mirrors = input.assetUrl ? [''] : releaseMirrors
+    const candidates: Array<{ readonly url: string; readonly label: string; readonly proxyUrl: string | null }> = []
+    const seenKeys = new Set<string>()
+    const addCandidate = (url: string, label: string, proxyUrl: string | null): void => {
+      const key = `${proxyUrl ? 'proxy:' : 'direct:'}${url}`
+      if (!url || seenKeys.has(key)) return
+      seenKeys.add(key)
+      candidates.push({ url, label, proxyUrl })
+    }
+    if (systemProxyUrl && directUrl) {
+      addCandidate(directUrl, 'GitHub 直连（系统代理）', systemProxyUrl)
+    }
+    for (const mirror of mirrors) {
+      const url = mirror && release
+        ? resolveDownloadUrl({ mirrorBase: mirror, tag: release.tag, assetName, repo: release.repo })
+        : directUrl
+      const label = mirror ? mirror.replace(/^https?:\/\//iu, '').replace(/\/+$/u, '') : 'GitHub 直连'
+      addCandidate(url, label, null)
+    }
+
+    let lastDownloadErr: unknown = null
+    let downloaded = false
+
+    for (const candidate of candidates) {
+      if (input.signal?.aborted) throw new NapCatInstallError('用户取消了安装', { stage: 'download', code: 'INSTALL_CANCELLED' })
+      const { url, label, proxyUrl } = candidate
+      input.report('download', 10, `正在从 ${label} 下载 ${assetName}…`)
+      try {
+        await downloadToFile(url, tmpPath, {
+          fetchImpl: input.fetchImpl,
+          usePinnedHttps,
+          proxyUrl,
+          resolveHostIps,
+          expectedSize,
+          signal: input.signal,
+          stallMs: input.stallMs ?? DEFAULT_DOWNLOAD_STALL_MS,
+          onResume: (fromBytes, attempt) => {
+            input.report(
+              'download',
+              expectedSize > 0 ? 10 + (fromBytes / expectedSize) * 50 : 20,
+              `${label} 网络抖动，正从 ${(fromBytes / 1_048_576).toFixed(1)} MB 处断点续传（第 ${attempt} 次）…`,
+            )
+          },
+          onProgress: (rx, total) => {
+            const pct = total > 0 ? 10 + (rx / total) * 50 : 25
+            const text = total > 0
+              ? `已下载 ${(rx / 1_048_576).toFixed(1)} / ${(total / 1_048_576).toFixed(1)} MB`
+              : `已下载 ${(rx / 1_048_576).toFixed(1)} MB`
+            input.report('download', pct, text)
+          },
+        })
+        const minBytes = input.minZipBytes ?? 1024 * 1024
+        const size = statSync(tmpPath).size
+        if (size < minBytes) {
+          throw new NapCatInstallError(`下载文件体积过小（${size} 字节），疑似无效响应`, { stage: 'download', code: 'DOWNLOAD_FAILED', url })
+        }
+        validateZipMagic(tmpPath)
+        renameSync(tmpPath, zipPath)
+        downloaded = true
+        break
+      } catch (err) {
+        lastDownloadErr = err
+        removeFileBestEffort(tmpPath)
+        if (input.signal?.aborted) throw err
+        input.report('download', 10, `${label} 失败：${errorMessageOf(err).slice(0, 120)}`)
+      }
+    }
+    if (!downloaded) {
+      if (
+        lastDownloadErr instanceof NapCatInstallError
+        && (lastDownloadErr.code === 'SSRF_BLOCKED' || lastDownloadErr.code === 'REDIRECT_LIMIT_EXCEEDED')
+      ) {
+        throw lastDownloadErr
+      }
+      const detail = errorMessageOf(lastDownloadErr)
+      const msg = `所有下载源均失败（${detail}），请检查网络或代理，或在高级设置中填写可用加速镜像`
+      throw new NapCatInstallError(msg, { stage: 'download', code: 'DOWNLOAD_FAILED', cause: lastDownloadErr })
+    }
+    input.report('extract', 65, '正在校验并解压压缩包…')
+    const entries = await listZipEntries(input.runExec, input.platform, zipPath)
+    if (entries === null) {
+      removeFileBestEffort(zipPath)
+      throw new NapCatInstallError('无法枚举压缩包条目，拒绝解压未校验的压缩包', {
+        stage: 'extract', code: 'EXTRACT_FAILED', targetDir: versionDir,
+      })
+    }
+    try { validateZipEntryNames(entries) } catch (err) { removeFileBestEffort(zipPath); throw err }
+    await extractZip(input.runExec, input.platform, zipPath, versionDir)
+    const installDir = locateNapcatDir(versionDir)
+    if (!installDir) {
+      throw new NapCatInstallError('解压后未找到 NapCat 启动文件', { stage: 'extract', code: 'EXTRACT_FAILED', targetDir: versionDir })
+    }
+    removeFileBestEffort(zipPath)
+    input.report('configure', 90, '正在生成本机 127.0.0.1 WebUI / OneBot 配置…')
+    const tokens = await ensureNapcatTokens(installDir, { webuiPortStart: input.webuiPortStart, onebotPortStart: input.onebotPortStart })
+    const installedAt = input.now()
+    writeJsonAtomic(join(versionDir, '.dsh-napcat.json'), { version, dir: installDir, asset: assetName, installedAt })
+    writeJsonAtomic(input.manifestPath, {
+      version, tag: release?.tag ?? '', dir: installDir, versionDir, asset: assetName, installedAt,
+      webui: { host: tokens.webui.host, port: tokens.webui.port, token: tokens.webui.token },
+      onebot: { host: tokens.onebot.host, port: tokens.onebot.port, token: tokens.onebot.token },
+    })
+    chmodBestEffort(input.manifestPath, 0o600)
+    committed = true
+
+    const legacyVersionDir = join(input.managedRoot, safeVersionDirName(version))
+    const priorDirs: string[] = []
+    if (prevVersionDir && isInside(input.managedRoot, prevVersionDir) && !samePath(prevVersionDir, versionDir, input.platform)) {
+      priorDirs.push(prevVersionDir)
+    }
+    if (
+      isInside(input.managedRoot, legacyVersionDir)
+      && !samePath(legacyVersionDir, versionDir, input.platform)
+      && !priorDirs.some(d => samePath(d, legacyVersionDir, input.platform))
+    ) {
+      priorDirs.push(legacyVersionDir)
+    }
+    for (const oldDir of priorDirs) removeDirBestEffort(oldDir)
+  } catch (err) {
+    if (!committed) removeDirBestEffort(versionDir)
+    throw err
+  }
+}
