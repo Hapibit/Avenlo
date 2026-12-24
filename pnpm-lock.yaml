@@ -2343,6 +2343,28 @@ importers:
         specifier: workspace:*
         version: link:../../workspace/workspace
 
+  packages/avenlo/qq:
+    dependencies:
+      '@andresaya/edge-tts':
+        specifier: ^1.9.1
+        version: 1.9.1
+      '@deepseek-ai/schemastery':
+        specifier: link:../../../vendor/schemastery
+        version: link:../../../vendor/schemastery
+      mpg123-decoder:
+        specifier: ^1.0.3
+        version: 1.0.3
+      ws:
+        specifier: ^8.18.3
+        version: 8.21.3
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: workspace:~
+        version: link:../../../vendor/cordis
+      '@deepseek-ai/dsh-typert-protocol':
+        specifier: workspace:*
+        version: link:../../typert/protocol
+
   packages/avenlo/voice:
     dependencies:
       '@andresaya/edge-tts':
@@ -3313,6 +3335,9 @@ importers:
       '@deepseek-ai/dsh-avenlo-practice':
         specifier: workspace:*
         version: link:../../avenlo/practice
+      '@deepseek-ai/dsh-avenlo-qq':
+        specifier: workspace:*
+        version: link:../../avenlo/qq
       '@deepseek-ai/dsh-avenlo-voice':
         specifier: workspace:*
         version: link:../../avenlo/voice

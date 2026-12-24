@@ -225,6 +225,7 @@ export const SERVICE_WALK_EXEMPTIONS: Record<string, string> = {
   documentPreviews: 'client-side document renderer registry — docs/subsystems/sidebar-right.md owns the API',
   avenloCompanion: 'object-typed Host companion read-only bridge — packages/avenlo/companion/README.md owns the contract',
   avenloGraphUi: 'Host graph workspace Remote service (internal to plugin entry) — packages/avenlo/graph/README.md owns the contract',
+  avenloQqUi: 'Host QQ companion Remote service (internal to plugin entry) — packages/avenlo/qq/README.md owns the contract',
   avenloMemoryRead: 'Host fail-closed memory reader (internal to plugin entry) — packages/avenlo/memory/README.md owns the contract',
   avenloMemoryContext: 'Host voice memory projection (internal to plugin entry) — packages/avenlo/memory/README.md owns the contract',
   avenloPetPresence: 'object-typed Host verified pet input presence reader — packages/avenlo/pet/README.md owns the contract',

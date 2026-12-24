@@ -253,6 +253,7 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-system-prompt': ['lib/teaching-policy.js'],
   // Avenlo packages declare third-party asset and adaptation notices alongside built entries.
   '@deepseek-ai/dsh-avenlo-companion': ['THIRD_PARTY_NOTICES.md'],
+  '@deepseek-ai/dsh-avenlo-qq': ['THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-avenlo-explain': ['THIRD_PARTY_NOTICES.md'],
   '@deepseek-ai/dsh-avenlo-knowledge': [
     'cordis.raglite.patch.yml', 'lib/ragflow.js', 'lib/raglite.js', 'lib/index-worker.js', 'assets/local-pdf-ocr.mjs',

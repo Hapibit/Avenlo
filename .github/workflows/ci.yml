@@ -71,6 +71,7 @@ jobs:
               packages/avenlo/graph/tests \
               packages/avenlo/voice/tests \
               packages/avenlo/observation/tests \
+              packages/avenlo/qq/tests \
               -type f \( -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.test.ts' \) \
               ! -name 'loader-composition.spec.ts' \
               | sort

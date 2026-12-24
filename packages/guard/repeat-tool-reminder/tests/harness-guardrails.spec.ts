@@ -622,4 +622,39 @@ describe('shell-vs-dedicated-read nudge & selfCritiqueOnRecovery', () => {
       r.text.includes('Pre-completion verification: you modified src/target.ts in this turn without running a verification check')
     ))).toBe(true)
   })
+
+  it('suppresses pre-completion verification and post-error self-critique gates during active Skydive turns', async () => {
+    const ctx = await harness({ preCompletionVerify: true, selfCritiqueOnRecovery: true })
+    const sid = SessionId('skydive-no-critique')
+    ;(ctx.provide as (name: string, value: unknown) => void)('avenloSkydiveTurns', new Set([sid]))
+    ctx.llm.registerAdapter(['sky-err'], new MockAdapter([
+      toolCallResponse('s1', 'probe_a', { n: 1 }),
+      toolCallResponse('s2', 'probe_a', { n: 2 }),
+      toolCallResponse('s3', 'probe_b', { ok: true }),
+      textResponse('already done'),
+    ]))
+    const agent = await ctx.agentLoop.create(sid, { provider: 'sky-err', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'open app' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+    expect(reminders(agent)).toHaveLength(0)
+  })
+
+  it('skips repeat/oscillation observation during active Skydive turns (5 identical avenlo_observe_act calls)', async () => {
+    const ctx = await harness({ preCompletionVerify: true, selfCritiqueOnRecovery: true })
+    const sid = SessionId('skydive-no-repeat-obs')
+    ;(ctx.provide as (name: string, value: unknown) => void)('avenloSkydiveTurns', new Set([sid]))
+    const actArgs = { action: 'press_key', key: 'ArrowUp', target: 'screen' }
+    ctx.llm.registerAdapter(['sky-rep'], new MockAdapter([
+      toolCallResponse('a1', 'avenlo_observe_act', actArgs),
+      toolCallResponse('a2', 'avenlo_observe_act', actArgs),
+      toolCallResponse('a3', 'avenlo_observe_act', actArgs),
+      toolCallResponse('a4', 'avenlo_observe_act', actArgs),
+      toolCallResponse('a5', 'avenlo_observe_act', actArgs),
+      textResponse('done'),
+    ]))
+    const agent = await ctx.agentLoop.create(sid, { provider: 'sky-rep', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'move up' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+    expect(reminders(agent)).toHaveLength(0)
+  })
 })

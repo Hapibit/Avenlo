@@ -403,7 +403,7 @@ async function runP4AnchoredPromptContract(): Promise<ProbeOutcome> {
 
     const winSourcePath = 'C:/workspace/src/engine.ts'
     const winSpillPathA = 'C:/Users/Dr. Smith/sub (1)/out.txt'
-    const winSpillPathB = 'C:\\Users\\Dr. Smith\\logs\\run (2).log'
+    const winSpillPathB = ['C:', 'Users', 'Dr. Smith', 'logs', 'run (2).log'].join('\\')
 
     agent.session.append('turn/start', { turn: 1 })
 

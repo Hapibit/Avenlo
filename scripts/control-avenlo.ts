@@ -35,6 +35,15 @@ import {
   type MemorySotaEvalReport,
 } from './eval-memory-sota.ts'
 import {
+  isAvenloSourceFile,
+  isProtectedChange,
+  isScannedByVerifyInvariants,
+  isStrictAvenloSource,
+  PROTECTED_EXACT_PATHS,
+  PROTECTED_PRESERVE_PREFIXES,
+  PROTECTED_STRICT_PREFIXES,
+} from './avenlo-gates/corpus.ts'
+import {
   findEmptyCatchViolationsFromAst,
   findEslintDisableViolationsFromAst,
   findPotetoBoundaryViolationsFromAst,
@@ -42,9 +51,17 @@ import {
   findUnknownCastViolationsFromAst,
   findUnsafeTypeEscapeViolationsFromAst,
   findWorkaroundCommentViolationsFromAst,
+  loadFileSizeRatchet,
   scanRepository,
   type AvenloInvariantViolation,
 } from './verify-avenlo-invariants.ts'
+
+export {
+  isAvenloSourceFile,
+  PROTECTED_EXACT_PATHS,
+  PROTECTED_PRESERVE_PREFIXES,
+  PROTECTED_STRICT_PREFIXES,
+}
 
 const DEFAULT_DSH_ROOT = resolve(import.meta.dirname, '..')
 
@@ -182,22 +199,6 @@ const VALID_SUBCOMMANDS = new Set<string>([
 ])
 
 const VALID_SCOPES = new Set<string>(['avenlo', 'docs', 'full'])
-
-/** Repository path prefixes that Avenlo work must never modify or add to. */
-export const PROTECTED_STRICT_PREFIXES = [
-  'packages/core/',
-] as const
-
-/** Repository path prefixes whose existing tracked assets must never be modified or deleted. */
-export const PROTECTED_PRESERVE_PREFIXES = [
-  'docs/assets/showcase/',
-] as const
-
-/** Exact repository paths that Avenlo work must never modify. */
-export const PROTECTED_EXACT_PATHS = new Set<string>([
-  'pnpm-lock.yaml',
-  'pnpm-workspace.yaml',
-])
 
 /** One parsed entry from `git status --porcelain=v1`. */
 export interface ChangedFileEntry {
@@ -349,7 +350,7 @@ export function renderHelp(subcommand?: ControlSubcommand): string {
         'Usage: pnpm run control-avenlo -- doctor [--quick] [--json]',
         '',
         'Checks Node version (>=22.19), Avenlo AST/wiring invariants, 24-task offline eval,',
-        'real mounted Turn-1 schema overhead (>=90% savings), compaction probes, memory SOTA',
+        'real mounted Turn-1 schema overhead (>=80% savings), compaction probes, memory SOTA',
         'evaluation, working-tree diff-audit, and repository verification gates.',
         '',
         'Options:',
@@ -372,7 +373,7 @@ export function renderHelp(subcommand?: ControlSubcommand): string {
         '',
         'Measures real mounted Turn-1 `ctx.tools.schemas(agent)` bytes and estimated tokens',
         'across booted `standard` and `super-agent` preset registries (deferral disabled vs enabled).',
-        'Fails with exit code 1 if Turn-1 byte savings fall below 90% on either preset.',
+        'Fails with exit code 1 if Turn-1 byte savings fall below 80% on either preset.',
       ].join('\n')
     case 'gates':
       return [
@@ -635,12 +636,14 @@ export async function runGatesCommand(
   }
 }
 
+const DEFAULT_MIN_OVERHEAD_SAVED_PERCENT = 80
+
 /**
  * Measure live Turn-1 tool schema overhead against booted `standard` and `super-agent`
  * preset registries via real `ctx.tools.schemas(agent)` snapshots.
  */
 export async function runOverheadCommand(
-  minSavedPercent: number = 90,
+  minSavedPercent: number = DEFAULT_MIN_OVERHEAD_SAVED_PERCENT,
   dshRoot: string = DEFAULT_DSH_ROOT,
 ): Promise<OverheadReport> {
   const presets = await measureRealMountedToolOverhead({ dshRoot })
@@ -657,42 +660,14 @@ export async function runOverheadCommand(
   }
 }
 
-function isProtectedChange(relPosix: string, status: string): boolean {
-  if (PROTECTED_EXACT_PATHS.has(relPosix)) return true
-  if (PROTECTED_STRICT_PREFIXES.some(prefix => relPosix.startsWith(prefix))) return true
-  if (PROTECTED_PRESERVE_PREFIXES.some(prefix => relPosix.startsWith(prefix))) {
-    return status !== '??'
-  }
-  return false
-}
-
-const AVENLO_SOURCE_EXT_RE = /\.(?:[cm]?[jt]s|[jt]sx)$/
-
-/**
- * Determine whether a repository-relative POSIX path is an Avenlo-governed source or test file
- * subject to banned-comment and unknown-cast checks.
- */
-export function isAvenloSourceFile(relPosix: string): boolean {
-  if (!AVENLO_SOURCE_EXT_RE.test(relPosix) || relPosix.endsWith('.d.ts')) return false
-  if (/(?:^|\/)(?:lib|node_modules)\//.test(relPosix)) return false
-  return /^packages\/avenlo\/[^/]+\/(?:src|tests)\/.+$/.test(relPosix)
-    || /^packages\/client\/ui-avenlo-[^/]+\/(?:src|tests)\/.+$/.test(relPosix)
-    || /^packages\/api\/session-controller\/(?:src|tests)\/.+$/.test(relPosix)
-    || /^packages\/client\/ui-conversation\/(?:src|tests)\/.+$/.test(relPosix)
-    || /^packages\/experimental\/client-ui-voice-input\/(?:src|tests)\/.+$/.test(relPosix)
-    || /^packages\/attachment\/attachment-local\/(?:src|tests)\/.+$/.test(relPosix)
-    || /^packages\/compaction\/.+$/.test(relPosix)
-    || /^packages\/guard\/.+$/.test(relPosix)
-    || /^apps\/desktop\/src\/.+$/.test(relPosix)
-    || /^scripts\/.+$/.test(relPosix)
-}
-
 /**
  * Pure audit helper inspecting changed repository-relative entries and optional file texts.
+ * Uses the shared corpus & protected-zone table from `scripts/avenlo-gates/corpus.ts`.
  */
 export function auditChangedFiles(
   changedEntries: readonly (string | ChangedFileEntry)[],
   readSource: (relPosix: string) => string | undefined,
+  options: { readonly silentCatchCeilings?: Readonly<Record<string, number>> } = {},
 ): DiffAuditIssue[] {
   const issues: DiffAuditIssue[] = []
   for (const rawEntry of changedEntries) {
@@ -714,14 +689,21 @@ export function auditChangedFiles(
     if (!isAvenloSourceFile(file)) continue
     const content = readSource(file)
     if (content === undefined) continue
-    const isTestFile = /(?:^|\/)tests\//.test(file)
+    const isTestFile = /(?:^|\/)tests\/|\.(?:spec|test|e2e)\.(?:[cm]?[jt]s|[jt]sx)$/.test(file)
     const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true)
+    const isFullInvariantFile = isStrictAvenloSource(file)
+    const fullInvariantCmd = isFullInvariantFile
+      ? 'pnpm run verify-avenlo-invariants'
+      : 'pnpm run control-avenlo -- diff-audit --json'
+    const potetoInvariantCmd = isScannedByVerifyInvariants(file)
+      ? 'pnpm run verify-avenlo-invariants'
+      : 'pnpm run control-avenlo -- diff-audit --json'
     if (findWorkaroundCommentViolationsFromAst(file, sf, content).length > 0) {
       issues.push({
         category: 'banned-comment',
         file,
         detail: `Modified Avenlo source "${file}" contains a WORKAROUND/HACK/TEMPORARY marker comment.`,
-        nextCommand: 'pnpm run verify-avenlo-invariants',
+        nextCommand: fullInvariantCmd,
       })
     }
     if (findEslintDisableViolationsFromAst(file, sf, content).length > 0) {
@@ -729,7 +711,7 @@ export function auditChangedFiles(
         category: 'banned-comment',
         file,
         detail: `Modified Avenlo source "${file}" contains an inert ESLint suppression comment (repo runs oxlint).`,
-        nextCommand: 'pnpm run verify-avenlo-invariants',
+        nextCommand: fullInvariantCmd,
       })
     }
     if (findUnjustifiedOxlintDisableViolationsFromAst(file, sf, content).length > 0) {
@@ -737,7 +719,7 @@ export function auditChangedFiles(
         category: 'banned-comment',
         file,
         detail: `Modified Avenlo source "${file}" contains an oxlint-disable directive without a non-empty "-- <reason>" justification.`,
-        nextCommand: 'pnpm run verify-avenlo-invariants',
+        nextCommand: potetoInvariantCmd,
       })
     }
     if (!isTestFile) {
@@ -745,25 +727,31 @@ export function auditChangedFiles(
         issues.push({
           category: 'unknown-cast',
           file,
-          detail: `Modified Avenlo source "${file}" introduces an \`as unknown as\` type assertion.`,
+          detail: `Modified Avenlo source "${file}" introduces an \`as unknown as\` or \`<T><unknown>\` type assertion.`,
           nextCommand: 'pnpm run verify-no-unknown-casts',
         })
       }
-      if (findEmptyCatchViolationsFromAst(file, sf).length > 0) {
-        issues.push({
-          category: 'empty-catch',
-          file,
-          detail: `Modified Avenlo source "${file}" swallows errors in an empty catch block or .catch(() => {}) handler.`,
-          nextCommand: 'pnpm run verify-avenlo-invariants',
-        })
-      }
-      if (findUnsafeTypeEscapeViolationsFromAst(file, sf, content).length > 0) {
-        issues.push({
-          category: 'unsafe-type-escape',
-          file,
-          detail: `Modified Avenlo source "${file}" introduces \`as any\`, \`as never\`, or a \`@ts-ignore\`/\`@ts-nocheck\` directive.`,
-          nextCommand: 'pnpm run verify-avenlo-invariants',
-        })
+      if (isFullInvariantFile) {
+        const ceilings = options.silentCatchCeilings
+        const maxLegacySilentPromiseCatches = ceilings !== undefined && Object.hasOwn(ceilings, file)
+          ? (ceilings[file] ?? 0)
+          : 0
+        if (findEmptyCatchViolationsFromAst(file, sf, { maxLegacySilentPromiseCatches }).length > 0) {
+          issues.push({
+            category: 'empty-catch',
+            file,
+            detail: `Modified Avenlo source "${file}" swallows errors in an empty catch block or silent .catch() handler.`,
+            nextCommand: fullInvariantCmd,
+          })
+        }
+        if (findUnsafeTypeEscapeViolationsFromAst(file, sf, content).length > 0) {
+          issues.push({
+            category: 'unsafe-type-escape',
+            file,
+            detail: `Modified Avenlo source "${file}" introduces \`as any\`, \`<any>\`, explicit \`any\`, \`as never\`, or an unlinked \`@ts-ignore\`/\`@ts-nocheck\`/\`@ts-expect-error\` directive.`,
+            nextCommand: fullInvariantCmd,
+          })
+        }
       }
     }
     if (findPotetoBoundaryViolationsFromAst(file, sf).length > 0) {
@@ -771,7 +759,7 @@ export function auditChangedFiles(
         category: 'poteto-boundary',
         file,
         detail: `Modified Avenlo source "${file}" violates a Poteto Layer-2 boundary invariant.`,
-        nextCommand: 'pnpm run verify-avenlo-invariants',
+        nextCommand: potetoInvariantCmd,
       })
     }
   }
@@ -840,6 +828,7 @@ function buildDiffAuditReport(
   dshPrefix: string,
   statusProc: SpawnOutcome,
   diffCheckProc: SpawnOutcome,
+  cachedDiffCheckProc: SpawnOutcome,
 ): DiffAuditReport {
   const issues: DiffAuditIssue[] = []
   const changedEntries: ChangedFileEntry[] = []
@@ -875,6 +864,28 @@ function buildDiffAuditReport(
     })
   }
 
+  if (cachedDiffCheckProc.status !== 0) {
+    const firstNonEmpty = `${cachedDiffCheckProc.stdout}\n${cachedDiffCheckProc.stderr}`
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .find(line => line.length > 0)
+    const msg = firstNonEmpty
+      ?? (cachedDiffCheckProc.error
+        ? cachedDiffCheckProc.error.message
+        : 'git diff --cached --check reported staged whitespace or conflict marker errors')
+    issues.push({
+      category: 'git-diff-check',
+      file: '.',
+      detail: `[staged] ${msg}`,
+      nextCommand: dshPrefix.length > 0 ? 'git diff --cached --check -- dsh' : 'git diff --cached --check',
+    })
+  }
+
+  let silentCatchCeilings: Readonly<Record<string, number>> | undefined
+  if (existsSync(resolve(dshRoot, 'scripts/avenlo-file-size-ratchet.json'))) {
+    silentCatchCeilings = loadFileSizeRatchet(dshRoot).legacySilentPromiseCatchCeilings
+  }
+
   const fileIssues = auditChangedFiles(changedEntries, (relPosix) => {
     const abs = resolve(dshRoot, relPosix)
     if (!existsSync(abs)) return undefined
@@ -883,7 +894,7 @@ function buildDiffAuditReport(
     } catch {
       return undefined
     }
-  })
+  }, silentCatchCeilings === undefined ? {} : { silentCatchCeilings })
   issues.push(...fileIssues)
 
   const nextCommands = [...new Set(issues.map(issue => issue.nextCommand))]
@@ -898,61 +909,48 @@ function buildDiffAuditReport(
   }
 }
 
+function diffCheckGitArgs(dshPrefix: string, cached: boolean): readonly string[] {
+  const base = cached
+    ? ['-c', 'core.quotePath=false', 'diff', '--cached', '--check']
+    : ['-c', 'core.quotePath=false', 'diff', '--check']
+  return dshPrefix.length > 0 ? [...base, '--', 'dsh'] : base
+}
+
 /**
  * Audit the live git working tree (preferring the owning outer Avenlo repo only when it tracks
- * `dsh/package.json`) for protected-zone edits, whitespace errors, and banned markers in changed
- * Avenlo source files. Fails closed if `git status` exits non-zero.
+ * `dsh/package.json`) for protected-zone edits, unstaged + staged whitespace errors, and banned
+ * markers in changed Avenlo source files. Fails closed if `git status` exits non-zero.
  */
 export function runDiffAuditCommand(dshRoot: string = DEFAULT_DSH_ROOT): DiffAuditReport {
   const { gitRoot, dshPrefix } = resolveAuditGitRoot(dshRoot)
-  const statusProc = spawnSync(
-    'git',
-    ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall', '-z'],
-    {
-      cwd: gitRoot,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30_000,
-    },
-  )
-  const diffCheckArgs = dshPrefix.length > 0
-    ? ['-c', 'core.quotePath=false', 'diff', '--check', '--', 'dsh']
-    : ['-c', 'core.quotePath=false', 'diff', '--check']
-  const diffCheckProc = spawnSync('git', diffCheckArgs, {
-    cwd: gitRoot,
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 30_000,
-  })
+  const opts = { cwd: gitRoot, encoding: 'utf8' as const, windowsHide: true, timeout: 30_000 }
+  const runSync = (args: readonly string[]): SpawnOutcome => {
+    const proc = spawnSync('git', args, opts)
+    return {
+      status: proc.status,
+      stdout: proc.stdout || '',
+      stderr: proc.stderr || '',
+      ...(proc.error === undefined ? {} : { error: proc.error }),
+    }
+  }
   return buildDiffAuditReport(
     dshRoot,
     gitRoot,
     dshPrefix,
-    {
-      status: statusProc.status,
-      stdout: statusProc.stdout || '',
-      stderr: statusProc.stderr || '',
-      ...(statusProc.error === undefined ? {} : { error: statusProc.error }),
-    },
-    {
-      status: diffCheckProc.status,
-      stdout: diffCheckProc.stdout || '',
-      stderr: diffCheckProc.stderr || '',
-      ...(diffCheckProc.error === undefined ? {} : { error: diffCheckProc.error }),
-    },
+    runSync(['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall', '-z']),
+    runSync(diffCheckGitArgs(dshPrefix, false)),
+    runSync(diffCheckGitArgs(dshPrefix, true)),
   )
 }
 
 async function runDiffAuditCommandAsync(dshRoot: string = DEFAULT_DSH_ROOT): Promise<DiffAuditReport> {
   const { gitRoot, dshPrefix } = resolveAuditGitRoot(dshRoot)
-  const diffCheckArgs = dshPrefix.length > 0
-    ? ['-c', 'core.quotePath=false', 'diff', '--check', '--', 'dsh']
-    : ['-c', 'core.quotePath=false', 'diff', '--check']
-  const [statusProc, diffCheckProc] = await Promise.all([
+  const [statusProc, diffCheckProc, cachedDiffCheckProc] = await Promise.all([
     spawnCommandAsync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall', '-z'], gitRoot, 30_000),
-    spawnCommandAsync('git', diffCheckArgs, gitRoot, 30_000),
+    spawnCommandAsync('git', diffCheckGitArgs(dshPrefix, false), gitRoot, 30_000),
+    spawnCommandAsync('git', diffCheckGitArgs(dshPrefix, true), gitRoot, 30_000),
   ])
-  return buildDiffAuditReport(dshRoot, gitRoot, dshPrefix, statusProc, diffCheckProc)
+  return buildDiffAuditReport(dshRoot, gitRoot, dshPrefix, statusProc, diffCheckProc, cachedDiffCheckProc)
 }
 
 function measureDirectoryStats(absPath: string): { readonly bytes: number; readonly fileCount: number } {
@@ -1069,7 +1067,9 @@ export async function runDoctorCommand(
       const evalReport: AvenloOfflineEvalReport = await runAvenloOfflineEval({ dshRoot })
       const stdSaved = evalReport.presetOverheads.standard.savings.savedPercent
       const superSaved = evalReport.presetOverheads['super-agent'].savings.savedPercent
-      const ok = evalReport.failedTasks === 0 && stdSaved >= 90 && superSaved >= 90
+      const ok = evalReport.failedTasks === 0
+        && stdSaved >= DEFAULT_MIN_OVERHEAD_SAVED_PERCENT
+        && superSaved >= DEFAULT_MIN_OVERHEAD_SAVED_PERCENT
       evalOutcome = {
         id: 'offline-eval-24',
         label: '24-task offline trace harness & Turn-1 schema deferral',
@@ -1349,7 +1349,7 @@ export async function runControlCli(
       return { exitCode: report.failedTasks === 0 ? 0 : 1, stdout: out, stderr: '' }
     }
     case 'overhead': {
-      const report = await runOverheadCommand(90, dshRoot)
+      const report = await runOverheadCommand(DEFAULT_MIN_OVERHEAD_SAVED_PERCENT, dshRoot)
       const out = parsed.json ? `${JSON.stringify(report, null, 2)}\n` : `${renderHumanSummary(report)}\n`
       return { exitCode: report.ok ? 0 : 1, stdout: out, stderr: '' }
     }

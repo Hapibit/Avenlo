@@ -26,13 +26,33 @@ function digest(data: Uint8Array): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
+function sliceWellFormedUtf16(value: string, maxUnits: number): string {
+  let out = ''
+  for (let i = 0; i < value.length && out.length < maxUnits; i += 1) {
+    const c = value.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (out.length + 2 > maxUnits) break
+        out += value.slice(i, i + 2)
+        i += 1
+      }
+      continue
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) continue
+    out += value.charAt(i)
+  }
+  return out
+}
+
 function displayName(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
   // Strip both separator styles by hand: a POSIX host treats `\` as an
   // ordinary character, so path.basename would keep a Windows client's full
   // local path and leak it into the reference and the session log.
   const leaf = value.slice(Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\')) + 1)
-  const clean = leaf.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 255)
+  const stripped = leaf.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  const clean = sliceWellFormedUtf16(stripped, 255).trim()
   return clean === '' ? undefined : clean
 }
 

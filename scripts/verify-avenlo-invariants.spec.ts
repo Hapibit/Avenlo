@@ -1,19 +1,28 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  findBundlePrivacyLockViolationsFromYaml,
   findCompanionBoundaryViolations,
   findEmptyCatchViolations,
   findFileSizeRatchetViolations,
+  findIncompleteWindowsDeviceRegexViolations,
   findLocalLeakViolations,
+  findObservationFrameAtomicityViolations,
   findPluginStateViolations,
   findPotetoBoundaryViolations,
   findProtectedContextViolations,
   findReflectAndToolArgViolations,
   findRemoteAuthViolations,
+  findSkydiveFastActionParityViolationsFromSources,
+  findSkydiveReflexSafetyViolations,
   findToolContractViolations,
   findUnjustifiedOxlintDisableViolations,
   findUnknownCastViolations,
   findUnsafeTypeEscapeViolations,
   findWorkaroundCommentViolations,
+  loadFileSizeRatchet,
   REMOTE_AUTH_EXEMPT_MARKER,
   scanRepository,
 } from './verify-avenlo-invariants.ts'
@@ -188,10 +197,45 @@ describe('verify-avenlo-invariants', () => {
       'packages/avenlo/voice/src/clean.ts',
       [
         'try { work() } catch (err) { console.debug(err) }',
-        'void run().catch(() => undefined)',
+        'void run().catch((err) => { if (err instanceof Error && err.message === "ENOENT") return undefined; throw err })',
+        'const captured = run().catch(err => err)',
+        'const ok = run().catch(() => false)',
+        'try { work() } catch (err) { void body.cancel().catch(console.debug); console.warn(err) }',
       ].join('\n'),
     )
     expect(clean).toEqual([])
+
+    const silentBypass = findEmptyCatchViolations(
+      'packages/avenlo/voice/src/bypass.ts',
+      [
+        'void run().catch(() => undefined)',
+        'void run().catch(() => null)',
+        'try { work() } catch { void 0 }',
+        'try { x() } catch (err) { void err }',
+        'void run().catch(e => void e)',
+        'void run().catch((e) => { void e })',
+        'try { work() } catch { ;; }',
+        'try { work() } catch (e) { e }',
+        'try { work() } catch (e) { void [e] }',
+        'try { work() } catch { void "" }',
+        'function f() { try { return work() } catch (e) { void e; return [] } }',
+        'const g = () => run().catch((e) => { void e; return [] })',
+      ].join('\n'),
+    )
+    expect(silentBypass.map(v => v.rule)).toEqual([
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+      'no-empty-catch-in-avenlo',
+    ])
   })
 
   it('blocks `as any` casts and `@ts-ignore`/`@ts-nocheck` directives while ignoring string literals', () => {
@@ -318,6 +362,25 @@ describe('verify-avenlo-invariants', () => {
       'const CONTENT_KEY_MODES = { id: \'scalar\' } as const satisfies Record<Exclude<keyof MemoryRecord, \'useCount\'>, \'scalar\'>',
     )
     expect(exhaustiveKeys).toEqual([])
+
+    const badReflectApply = findPotetoBoundaryViolations(
+      'packages/avenlo/companion/src/x.ts',
+      'const out = Reflect.apply(fn, svc, [])',
+    )
+    expect(badReflectApply.map(v => v.rule)).toEqual(['no-cross-service-reflect-apply'])
+    expect(badReflectApply[0]?.what).toContain('service-contracts.ts')
+
+    const allowlistedToJson = findPotetoBoundaryViolations(
+      'packages/avenlo/explain/src/tool-deferral-search.ts',
+      'const out = Reflect.apply(toJson, value, [])',
+    )
+    expect(allowlistedToJson).toEqual([])
+
+    const allowlistedSapiHandle = findPotetoBoundaryViolations(
+      'packages/avenlo/voice/src/local-sapi-tts.ts',
+      'Reflect.apply(method, handle, [])',
+    )
+    expect(allowlistedSapiHandle).toEqual([])
   })
 
   it('prevents remote-auth exemptions from bleeding across methods, scopes planMode per function, and requires reasons on oxlint-disable (including after template literals)', () => {
@@ -394,6 +457,170 @@ describe('verify-avenlo-invariants', () => {
     )
     expect(modifierExempt.violations.map(v => v.rule)).toEqual(['remote-owner-auth'])
     expect(modifierExempt.violations[0]?.what).toContain('bar')
+  })
+
+  it('enforces skydive_fast_action stays removed from voice protocol and prompts', () => {
+    expect(findSkydiveFastActionParityViolationsFromSources({
+      protocol: 'export const TOOLS = []',
+      prompts: 'export const PROMPT = "Use agent tools."',
+    })).toEqual([])
+
+    const leaked = findSkydiveFastActionParityViolationsFromSources({
+      protocol: 'const name = "skydive_fast_action"',
+      prompts: 'line1\n// skydive_fast_action should not reappear',
+    })
+    expect(leaked.map(v => ({ rule: v.rule, line: v.line }))).toEqual([
+      { rule: 'skydive-fast-action-removed', line: 1 },
+      { rule: 'skydive-fast-action-removed', line: 2 },
+    ])
+  })
+
+  it('enforces atomic frame commits inside observation source', () => {
+    const bad = findObservationFrameAtomicityViolations(
+      'packages/avenlo/observation/src/skydive-initial-frame.ts',
+      'captureStore.setTargetGeometry(sid, "screen", geo)\ncaptureStore["setLastScreenshot"](sid, entry)',
+    )
+    expect(bad.map(v => v.rule)).toEqual(['observation-atomic-frame-commit', 'observation-atomic-frame-commit'])
+    expect(bad[0]?.what).toContain('frame-snapshot.ts')
+    expect(findObservationFrameAtomicityViolations(
+      'packages/avenlo/observation/src/frame-snapshot.ts',
+      'captureStore.setTargetGeometry(sid, "screen", geo)\ncaptureStore.setLastScreenshot(sid, entry)',
+    )).toEqual([])
+  })
+
+  it('blocks exemption contagion, read-only principal.kind fake guards, and ES private members on @Remote classes', () => {
+    const res = findRemoteAuthViolations(
+      'packages/avenlo/pet/src/remote.ts',
+      `class ExploitRemote {
+        readonly #impl = {}
+        /* ${REMOTE_AUTH_EXEMPT_MARKER} public health probe */
+        @Remote ping() { return 1 }
+        @Remote wipeAll() { this.ping(); return this.db.drop() }
+        @Remote leak() { void this.ctx.invocation?.peer.principal.kind; return this.secret }
+      }`,
+    )
+    expect(res.violations.map(v => v.rule)).toEqual([
+      'remote-no-es-private-member',
+      'remote-owner-auth',
+      'remote-owner-auth',
+    ])
+    expect(res.violations[0]?.what).toContain('#impl')
+    expect(res.violations[1]?.what).toContain('wipeAll')
+    expect(res.violations[2]?.what).toContain('leak')
+  })
+
+  it('blocks angle-bracket casts, explicit any, unlinked @ts-expect-error, service aliases, and sibling-branch planMode bypasses', () => {
+    const escapes = findUnsafeTypeEscapeViolations(
+      'packages/avenlo/memory/src/x.ts',
+      [
+        '// @ts-expect-error bypass',
+        '// @ts-expect-error tracked in #42',
+        'const a = <any>raw',
+        'const b: any = 1',
+      ].join('\n'),
+    )
+    expect(escapes.map(v => v.rule)).toEqual([
+      'no-as-any-in-avenlo',
+      'no-explicit-any-in-avenlo',
+      'no-ts-expect-error-in-avenlo',
+    ])
+
+    const angleUnknown = findUnknownCastViolations(
+      'packages/avenlo/memory/src/x.ts',
+      'const b = <string><unknown>raw',
+    )
+    expect(angleUnknown.map(v => v.rule)).toEqual(['no-unknown-casts-in-avenlo'])
+
+    const aliasPrompt = findPluginStateViolations(
+      'packages/avenlo/voice/src/a.ts',
+      [
+        'const sc = ctx.get("sessionController"); sc.prompt("spoof")',
+        'const { sessionController: sc2 } = ctx; sc2.prompt("spoof2")',
+        'ctx.get("sessionController")?.prompt("spoof3")',
+      ].join('\n'),
+    )
+    expect(aliasPrompt.map(v => v.rule)).toEqual([
+      'no-direct-session-prompt',
+      'no-direct-session-prompt',
+      'no-direct-session-prompt',
+    ])
+
+    const aliasPromptCtx = findProtectedContextViolations(
+      'packages/avenlo/observation/src/a.ts',
+      'const sp = ctx.get("systemPrompt"); sp.context({ name: "x", text: () => "hi" })',
+    )
+    expect(aliasPromptCtx.map(v => v.rule)).toEqual([
+      'protected-context-required',
+      'protected-context-interpolate',
+    ])
+
+    const siblingPlan = findPotetoBoundaryViolations(
+      'packages/avenlo/companion/src/a.ts',
+      'function f(ctx, a, flag) { if (flag) return ctx.get("planMode"); return ctx.agentPresets.serviceFor(a, "planMode") }',
+    )
+    expect(siblingPlan.map(v => v.rule)).toEqual(['no-raw-ctx-plan-mode'])
+
+    const sequentialPlan = findPotetoBoundaryViolations(
+      'packages/avenlo/companion/src/ok.ts',
+      'function ok(ctx, a) { const p = ctx.get("agentPresets"); if (p) { const s = p.serviceFor(a, "planMode"); if (s) return s } return ctx.get("planMode") }',
+    )
+    expect(sequentialPlan).toEqual([])
+  })
+
+  it('enforces trailing-newline normalization, dual byte/statement ceilings, fail-closed ratchet load, DeepSeek disabled locks, and reflex key safety', () => {
+    const ratchet = { maxNewFileLines: 3, maxNewFileBytes: 40, maxNewFileStatements: 4, legacyCeilings: {} }
+    expect(findFileSizeRatchetViolations('packages/avenlo/memory/src/ok.ts', 'const a = 1\nconst b = 2\nconst c = 3\n', ratchet)).toEqual([])
+    const packed = findFileSizeRatchetViolations('packages/avenlo/memory/src/packed.ts', 'a();b();c();d();e();', ratchet)
+    expect(packed.map(v => v.rule)).toEqual(['file-size-ratchet'])
+    expect(packed[0]?.what).toContain('AST statements')
+
+    const emptyTmp = mkdtempSync(join(tmpdir(), 'avenlo-ratchet-missing-'))
+    try {
+      expect(() => loadFileSizeRatchet(emptyTmp)).toThrow('fail-closed')
+    } finally {
+      rmSync(emptyTmp, { recursive: true, force: true })
+    }
+
+    const privacyBad = findBundlePrivacyLockViolationsFromYaml(
+      '- insert:\n  - id: session-log-deepseek\n    disabled: false\n  - id: deepseek-account\n    disabled: true\n  - id: session-telemetry-otel\n    disabled: true\n  - id: llm-deepseek-account\n    disabled: true\n',
+      '- insert:\n  - id: desktop-product-telemetry\n    disabled: true\n  - id: product-analytics\n    disabled: false\n  - id: ui-settings-account\n    disabled: true\n  - id: account-controller\n    disabled: true\n  - id: ui-deepseek-model-label-1017\n    disabled: true\n  - id: ui-settings-session-log\n    disabled: true\n',
+    )
+    expect(privacyBad.map(v => v.rule)).toEqual(['bundle-deepseek-disabled', 'bundle-deepseek-disabled'])
+
+    const badReflex = findSkydiveReflexSafetyViolations(
+      'packages/avenlo/voice/src/skydive-reflex.ts',
+      'const KEY_REFLEX_RULES = [[/enter/iu, "Enter", "回车"], [/del/iu, "Delete", "删除"], [/undo/iu, "Ctrl+Z", "撤回"]]',
+    )
+    expect(badReflex.map(v => v.rule)).toEqual([
+      'skydive-reflex-no-destructive-keys',
+      'skydive-reflex-no-destructive-keys',
+      'skydive-reflex-no-destructive-keys',
+    ])
+
+    const badWinDevice = findIncompleteWindowsDeviceRegexViolations(
+      'packages/avenlo/memory/src/memory-cards.ts',
+      [
+        'const BAD1 = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu',
+        'const BAD2 = new RegExp("^(?:con|prn|aux|nul|lpt[1-9]|com\\\\d)$", "i")',
+        'const BAD3 = /^(?:con|prn|aux|nul|conin\\$|conout\\$|com[0-9][¹²³]?|lpt[0-9][¹²³]?) *(?:\\.|$)/iu',
+      ].join('\n'),
+    )
+    expect(badWinDevice.map(v => v.rule)).toEqual([
+      'no-incomplete-windows-reserved-device-regex',
+      'no-incomplete-windows-reserved-device-regex',
+      'no-incomplete-windows-reserved-device-regex',
+    ])
+    expect(badWinDevice[0]?.what).toContain('CONIN$/CONOUT$')
+    expect(badWinDevice[0]?.what).toContain('COM0/LPT0')
+    expect(badWinDevice[0]?.what).toContain('¹²³')
+    expect(badWinDevice[2]?.what).toContain('¹²³')
+    expect(badWinDevice[2]?.what).toContain('trailing whitespace/extension')
+
+    const goodWinDevice = findIncompleteWindowsDeviceRegexViolations(
+      'packages/avenlo/memory/src/memory-cards.ts',
+      'const GOOD = /^(?:con|prn|aux|nul|conin\\$|conout\\$|com[0-9¹²³]|lpt[0-9¹²³])\\s*(?:\\.|$)/iu',
+    )
+    expect(goodWinDevice).toEqual([])
   })
 
   it('passes cleanly on the current repository (code invariants + outer doc links)', () => {

@@ -80,7 +80,7 @@ describe('Sprint D Host Poteto Regressions (P1-H1, P1-H2, P1-H3)', () => {
       session,
       status: 'idle',
       inbox: { nextTurn: [], nextStep: [] },
-    } as unknown as Agent, undefined)
+    } as never, undefined)
 
     const appendedSelections: Array<Record<string, unknown>> = []
     ctx.on('session/event', (s, ev) => {
@@ -122,7 +122,7 @@ describe('Sprint D Host Poteto Regressions (P1-H1, P1-H2, P1-H3)', () => {
           appended.push({ type, payload })
         },
       },
-    } as unknown as Agent
+    } as never
 
     installPendingReasoningRestore(fakeAgent, {
       provider: 'deepseek-official',
@@ -150,7 +150,7 @@ describe('Sprint D Host Poteto Regressions (P1-H1, P1-H2, P1-H3)', () => {
       ctx,
       session,
       status: 'idle',
-    } as unknown as Agent
+    } as never
     ctx.agents.enter(fakeAgent, undefined)
 
     // Root ctx has NO `planMode`; planMode is isolated inside a preset and exposed only via `agentPresets.serviceFor(agent, 'planMode')`.
@@ -176,7 +176,7 @@ describe('Sprint D Host Poteto Regressions (P1-H1, P1-H2, P1-H3)', () => {
     })
 
     expect(isolatedPlanMode.effectiveProjection).toHaveBeenCalledTimes(1)
-    expect((enriched.values as unknown as { plan?: Record<string, unknown> }).plan).toEqual({
+    expect(Reflect.get(enriched.values, 'plan')).toEqual({
       active: false,
       pending: false,
       effectiveActive: true,
@@ -211,7 +211,7 @@ describe('Sprint D Host Poteto Regressions (P1-H1, P1-H2, P1-H3)', () => {
       ctx,
       session,
       status: 'idle',
-    } as unknown as Agent
+    } as never
     ctx.agents.enter(fakeAgent, undefined)
 
     const hostPlanMode = {
@@ -232,7 +232,7 @@ describe('Sprint D Host Poteto Regressions (P1-H1, P1-H2, P1-H3)', () => {
     })
 
     expect(hostPlanMode.effectiveProjection).not.toHaveBeenCalled()
-    expect((enriched.values as unknown as { plan?: Record<string, unknown> }).plan).toEqual({
+    expect(Reflect.get(enriched.values, 'plan')).toEqual({
       active: false,
       pending: false,
     })

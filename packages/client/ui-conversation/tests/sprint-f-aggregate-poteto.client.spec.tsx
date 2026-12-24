@@ -49,7 +49,7 @@ function makeEntry(input: {
       ...(input.surfaceOp !== undefined ? { surfaceOp: input.surfaceOp } : {}),
       data: input.data,
     },
-  } as unknown as SessionEventLikeEntry
+  } as never
 }
 
 describe('Sprint F Wave F1 SessionAggregate Poteto Regressions (P2-UI-1)', () => {
@@ -156,7 +156,6 @@ describe('Sprint F Wave F1 SessionAggregate Poteto Regressions (P2-UI-1)', () =>
     const start = sessionAggregateDefinition.start
     const update = sessionAggregateDefinition.update
     if (start === undefined || update === undefined) throw new Error('expected start/update handlers')
-    type AggState = { readonly pendingCalls: ReadonlyMap<string, unknown> }
     const callOk = makeEntry({
       seq: 1, type: 'tool/call', data: { turn: 1, callId: 'c-ok', name: 'avenlo_kb_search', arguments: '{"query":"a"}' },
     }).event
@@ -177,10 +176,10 @@ describe('Sprint F Wave F1 SessionAggregate Poteto Regressions (P2-UI-1)', () =>
     }).event
     let state = start({} as never, { event: callOk } as never, {} as never)
     state = update({ state } as never, { event: callErr } as never)
-    expect((state as unknown as AggState).pendingCalls.size).toBe(2)
+    expect(state.pendingCalls.size).toBe(2)
 
     state = update({ state } as never, { event: resOk } as never)
     state = update({ state } as never, { event: resErr } as never)
-    expect((state as unknown as AggState).pendingCalls.size).toBe(0)
+    expect(state.pendingCalls.size).toBe(0)
   })
 })

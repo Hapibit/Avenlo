@@ -658,6 +658,40 @@ export interface PracticeLimits {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-practice -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-qq -->
+<a id="deepseek-aidsh-avenlo-qq"></a>
+
+## `@deepseek-ai/dsh-avenlo-qq`
+
+- `source`: [`packages/avenlo/qq/src/index.ts:44`](../packages/avenlo/qq/src/index.ts)
+
+```ts config-catalog
+/** Deployment configuration accepted by `@deepseek-ai/dsh-avenlo-qq`. */
+export interface AvenloQqPluginConfig {
+  /** OneBot v11 WebSocket endpoint URL (`ws://` or `wss://`). */
+  readonly onebotWsUrl?: string | undefined
+  /** Optional Bearer token authenticating the OneBot v11 WebSocket connection. */
+  readonly onebotToken?: string | undefined
+  /** Bot's own QQ user identifier used for self-echo suppression and `@bot` detection. */
+  readonly botQqId?: string | undefined
+  /** Verified owner QQ user identifier bound to the `owner_main` trust partition. */
+  readonly ownerQqId?: string | undefined
+  /** Active cloud TTS synthesis backend (`'edge-whale'` zero-key default). */
+  readonly ttsBackend?: 'edge-whale' | 'breeze' | 'bailian' | 'doubao-seed-2' | undefined
+  /** Cloud TTS API key (or `appId:accessToken` pair for Doubao Seed-TTS 2.0). */
+  readonly ttsApiKey?: string | undefined
+  /** Optional explicit Doubao Seed-TTS 2.0 AppID when `ttsApiKey` holds only the AccessToken. */
+  readonly doubaoAppId?: string | undefined
+  /** Default speaker or cloned voice identifier for outbound QQ voice bars. */
+  readonly defaultVoice?: string | undefined
+  /** Speech rate multiplier clamped to `[0.75, 1.50]`. */
+  readonly speechRate?: number | undefined
+  /** Whether `L2/L3` idle Bilibili and Douyin read-only surfing is enabled. */
+  readonly surfEnabled?: boolean | undefined
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-avenlo-qq -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-avenlo-voice -->
 <a id="deepseek-aidsh-avenlo-voice"></a>
 

@@ -441,6 +441,15 @@ function isPlainShellReadOrListCommand(args: unknown): boolean {
   return firstCmd !== undefined && PLAIN_READ_SHELL_COMMANDS.has(firstCmd)
 }
 
+function isSkydiveTurnActive(agent: Agent): boolean {
+  const getter: unknown = Reflect.get(agent.ctx, 'get')
+  if (typeof getter !== 'function') return false
+  const turns: unknown = Reflect.apply(getter, agent.ctx, ['avenloSkydiveTurns'])
+  if (typeof turns !== 'object' || turns === null) return false
+  const hasFn: unknown = Reflect.get(turns, 'has')
+  return typeof hasFn === 'function' && Reflect.apply(hasFn, turns, [agent.session.id]) === true
+}
+
 function readOptionalTokenMeter(ctx: Context): TokenMeterLike | undefined {
   const getter: unknown = Reflect.get(ctx, 'get')
   if (typeof getter !== 'function') return undefined
@@ -779,6 +788,7 @@ export function apply(ctx: Context, config: Config): void {
     // A direct `ctx.tools.execute()` caller has no model to remind and no id
     // to key on; only agent-loop calls participate.
     if (!exec.agent) return undefined
+    if (isSkydiveTurnActive(exec.agent)) return undefined
     if (!tracked(exec.name)) return undefined
 
     const canonical = canonicalize(exec.arguments)
@@ -952,7 +962,7 @@ export function apply(ctx: Context, config: Config): void {
     const reminder = observe(exec, result)
     const downstream = await next()
     let shellNotice: UserMessage | undefined
-    if (exec.agent !== undefined && tracked(exec.name)) {
+    if (exec.agent !== undefined && !isSkydiveTurnActive(exec.agent) && tracked(exec.name)) {
       const state = states.get(exec.agent)
       if (state !== undefined) {
         if (downstream.kind === 'block') {
@@ -1041,6 +1051,7 @@ export function apply(ctx: Context, config: Config): void {
     const decision = await next()
     if (
       (!contextPressureMeter && !tailTaskAnchor)
+      || isSkydiveTurnActive(agent)
       || decision.kind !== 'enter'
       || signal.aborted
       || (decision.messages.length === 0 && (step === 1 || messages.length > 0))
@@ -1124,7 +1135,7 @@ export function apply(ctx: Context, config: Config): void {
   // each fires AT MOST ONCE per turn, and self-critique is suppressed whenever pre-completion already steered.
   if (preCompletionVerify || selfCritiqueOnRecovery) {
     ctx.on('agent/turn-stopping', ({ agent, signal }) => {
-      if (signal.aborted) return
+      if (signal.aborted || isSkydiveTurnActive(agent)) return
       const state = states.get(agent)
       if (state === undefined) return
       if (

@@ -148,19 +148,31 @@ class SharedRequest<T> {
 /** Persistent content-addressed local attachment store. */
 export class LocalAttachmentStore extends AttachmentStore {
   /** Encode an ephemeral screen image in RAM. Do not commit attachments or write the variant cache. */
-  async encodePreviewJpeg(data: Uint8Array, maxBytes: number): Promise<Uint8Array | undefined> {
+  async encodePreviewJpeg(data: Uint8Array, maxBytes: number, maxSide?: number): Promise<Uint8Array | undefined> {
     if (!Number.isFinite(maxBytes) || maxBytes <= 0 || data.byteLength === 0) return undefined
     return this.compression.run(async () => {
       const sharp = requireSharp()
       const raster = sharp(data, { failOn: 'error', limitInputPixels: this.imageLimits.maxImagePixels })
       const meta = await raster.metadata()
-      const srcWidth = meta.width
-      const preferDirectFit = (srcWidth > 1920 && maxBytes <= 190 * 1024)
+      const swapped = meta.orientation !== undefined && meta.orientation >= 5 && meta.orientation <= 8
+      const srcWidth = swapped ? meta.height : meta.width
+      const srcHeight = swapped ? meta.width : meta.height
+      const oriented = raster.rotate()
+      const base = meta.hasAlpha ? oriented.flatten({ background: { r: 255, g: 255, b: 255 } }) : oriented
+      const srcMaxSide = Math.max(srcWidth, srcHeight)
+      const explicitSide = maxSide !== undefined && Number.isFinite(maxSide) && maxSide > 0 ? Math.trunc(maxSide) : undefined
+      const preferDirectFit = (srcMaxSide > 1920 && maxBytes <= 190 * 1024)
         || maxBytes < 128 * 1024
-        || (srcWidth > 1280 && maxBytes <= 190 * 1024 && data.byteLength > maxBytes * 3)
-      const widths = preferDirectFit ? [896, 854] : [1280, 854]
-      for (const width of widths) {
-        const scaled = raster.clone().resize({ width, height: Math.round(width * 9 / 16), fit: 'inside', withoutEnlargement: true })
+        || (srcMaxSide > 1280 && maxBytes <= 190 * 1024 && data.byteLength > maxBytes * 3)
+      const dims = explicitSide !== undefined ? [explicitSide] : (preferDirectFit ? [896, 854] : [1280, 854])
+      let triedUnscaled = false
+      for (const dim of dims) {
+        const fits = srcWidth <= dim && srcHeight <= dim
+        if (fits && triedUnscaled) continue
+        if (fits) triedUnscaled = true
+        const scaled = fits
+          ? base.clone()
+          : base.clone().resize({ width: dim, height: dim, fit: 'inside', withoutEnlargement: true })
         const encoded = await encodeFirstWithinLimit(encodingLadder(scaled, false), maxBytes)
         if (!isExhaustedEncoding(encoded)) return encoded.data
       }

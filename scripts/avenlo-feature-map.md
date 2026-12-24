@@ -4,9 +4,10 @@ Concise operational map for Agents verifying Avenlo changes (Poteto Layer-4 dete
 
 ## 1. Unified Control CLI & Repository Gates
 
-- **Quick doctor**: `node scripts/control-avenlo.ts doctor --quick` (env + AST invariants + offline eval + gates)
-- **AST & architectural invariants**: `node scripts/verify-avenlo-invariants.ts` (enforces `@Remote` auth, file-size ratchet, `no-raw-ctx-plan-mode`, `no-timed-webrtc-unmute`, `memory-content-keys-exhaustive`, no empty catch, no workaround comments)
-- **Full build (all 9 gates including `verify-translation-pairing`)**: `pnpm.cmd run build`
+- **Quick doctor**: `pnpm run control-avenlo -- doctor --quick` (env + AST invariants + offline eval + compaction/memory probes + diff-audit; always run via `tsx`, never bare `node`)
+- **AST & architectural invariants**: `pnpm run verify-avenlo-invariants` (enforces `@Remote` auth without exemption contagion, fail-closed dual-cap file-size ratchet, dominance-checked `no-raw-ctx-plan-mode`, `no-timed-webrtc-unmute`, `memory-content-keys-exhaustive`, `bundle-deepseek-disabled`, `freefall-license-present`, `skydive-reflex-no-destructive-keys`, no silent catch, no workaround comments)
+- **Build & typecheck**: `pnpm.cmd run build` (compiles host/client bundles and `tsc`; does **not** run doc or invariant gates)
+- **Doc & repository static gates (including `verify-translation-pairing` and `verify-avenlo-invariants`)**: `pnpm.cmd run doc-sync` and `pnpm.cmd run hygiene` (or `pnpm.cmd run check:all`)
 - **Lint**: `pnpm.cmd exec oxlint <paths>`
 - **Vitest isolation rule**: ALWAYS pass a disposable temp `DSH_HOME` cleaned in `finally`; never run Vitest against `~/.dsh`.
 

@@ -123,7 +123,9 @@ it.each(['standard', 'ptc', 'cordis', 'super-agent'] as const)('renders authoriz
   expect(prompt).toContain('skip filler and sycophancy')
   expect(prompt).toContain('avenlo_kb_search')
   expect(prompt).toContain('avenlo_kb_read')
-  expect(prompt).toContain('avenlo_tools_search')
+  expect(prompt).toContain('Workspace docs (when mounted:')
+  expect(prompt).toContain('directly available on Turn 1')
+  expect(prompt).not.toContain('avenlo_tools_search')
   if (preset === 'standard' || preset === 'cordis' || preset === 'super-agent') {
     expect(prompt).toContain('Batch independent read-only calls in parallel')
   }
@@ -150,10 +152,12 @@ it('keeps minimal complete, substantially shorter than standard, and free of Mer
   expect(prompt).toContain('After 2 consecutive failures on one hypothesis, stop tweaking')
   expect(prompt).toContain('prove completion with real output')
   expect(prompt).toContain('Read files before editing')
+  expect(prompt).toContain('Long docs (when mounted):')
   expect(prompt).toContain('avenlo_kb_outline')
   expect(prompt).toContain('avenlo_kb_read')
   expect(prompt).toContain('verify_claim')
-  expect(prompt).toContain('avenlo_tools_search')
+  expect(prompt).toContain('directly available on Turn 1')
+  expect(prompt).not.toContain('avenlo_tools_search')
   expect(prompt).toContain('`explain`')
   expect(prompt).toContain('`graph`')
   expect(prompt).toContain('never fall back to raw Mermaid/SVG')
@@ -181,8 +185,9 @@ it('keeps PTC tool presentation configuration and run_code SDK-only operation gu
   expect(prompt).toContain('Use `run_code` and generated `tools.*` SDK (`await tools.<name>(args)`) for all tool ops; never invoke SDK-declared tools directly outside `run_code`')
   expect(prompt).toContain('`Promise.all`')
   expect(prompt).not.toContain('asyncio.gather')
-  expect(prompt).toContain('await tools.avenlo_tools_search')
-  expect(prompt).not.toContain('call `avenlo_tools_search` first')
+  expect(prompt).toContain('directly available on Turn 1 via `tools.*`')
+  expect(prompt).toContain('tools.avenlo_explain_widget')
+  expect(prompt).not.toContain('avenlo_tools_search')
 })
 
 it('retains Cordis configuration and preset-authoring responsibilities', async () => {
@@ -203,7 +208,12 @@ it('differentiates standard companion/learning positioning from super-agent deep
 
   const { prompt: superPrompt } = await assemble('super-agent')
   expect(superPrompt).toContain('Super Agent mode for deep parallel engineering, complex architecture, and autonomous research')
-  expect(superPrompt).toContain('activate `avenlo_readonly_ptc` via `avenlo_tools_search`')
+  expect(superPrompt).toContain('`subagent` (`tier: "light" | "standard" | "heavy"`), `subagent_fork` (no `tier`), or `workflow` (no `tier`)')
+  expect(superPrompt).not.toContain('`subagent`, `subagent_fork`, or `workflow` runs (`tier:')
+  expect(superPrompt).toContain('`get_goal` / `create_goal` / `update_goal`')
+  expect(superPrompt).not.toContain('and `goal`,')
+  expect(superPrompt).toContain('call `avenlo_readonly_ptc` directly when mounted')
+  expect(superPrompt).not.toContain('avenlo_tools_search')
 })
 
 it('ships super-agent operating discipline, tiered guardrails, and retains full standard plugin composition', async () => {
@@ -278,8 +288,8 @@ it.each(['standard', 'ptc', 'cordis', 'super-agent'] as const)('includes plannin
   expect(section).toContain('Reuse established facts and confirmed decisions; inspect only what is still needed to ground the plan.')
   expect(section).toContain('Separate Goal from Process & Ground in Code')
   expect(section).toContain('Model Data, Invariants & Subtraction First')
-  expect(section).toContain('avenlo_readonly_ptc')
-  expect(section).toContain('avenlo_kb_outline')
+  expect(section).toContain('`avenlo_readonly_ptc` (when mounted; otherwise batch parallel read-only tools)')
+  expect(section).toContain('`avenlo_kb_outline` + `avenlo_kb_read` (when mounted)')
   expect(section).toContain('If the review channel is unavailable or aborted, stay in plan mode')
 })
 
@@ -374,7 +384,7 @@ it('resolves every preset compaction-basic config cleanly with proportional 1M-w
   }
 })
 
-it('ships Poteto engineering discipline and deferred routing in the web-app deployment personaPrefix fallback', () => {
+it('ships Poteto engineering discipline, eager Turn-1 guidance, and disables tool deferral in web-app cordis.patch.yml', () => {
   const webSys = webAppSystemPromptConfig()
   const prefix = webSys.personaPrefix
   expect(webSys.includeHarnessIdentity).toBe(false)
@@ -383,11 +393,19 @@ it('ships Poteto engineering discipline and deferred routing in the web-app depl
   expect(prefix).toContain('Subtract before adding')
   expect(prefix).toContain('After 2 consecutive failures on one hypothesis, stop tweaking')
   expect(prefix).toContain('Prove completion with real executed output')
-  expect(prefix).toContain('avenlo_tools_search')
+  expect(prefix).toContain('Workspace docs (when mounted:')
+  expect(prefix).toContain('directly available on Turn 1')
+  expect(prefix).not.toContain('avenlo_tools_search')
   expect(prefix).toContain('never fall back to raw Mermaid/SVG')
   expect(prefix).toContain('A conversational handoff does not establish that the runtime has paused.')
   expect(prefix).toContain('AI suggestions are not mandatory assignments.')
   expect(prefix).not.toMatch(/DeepSeek Harness|Claude Code/i)
+
+  const patches = loadOverlayPatches('web-app-deferral', fileURLToPath(new URL('../cordis.patch.yml', import.meta.url)))
+  const inserted = patches.flatMap(patch => patch.insert ?? [])
+  const deferralRow = inserted.find(row => row.id === 'avenlo-tool-deferral')
+  expect(deferralRow?.name).toBe('@deepseek-ai/dsh-avenlo-explain/tool-deferral')
+  expect(deferralRow?.config).toEqual({ enabled: false })
 })
 
 it('enables costTierRouting on spawn tool-subagent while keeping tool-subagent-fork unrouted for KV reuse', () => {
@@ -546,4 +564,36 @@ it('enforces P0>P1>P2>P3 priority hierarchy, Harness-vs-Memory boundary, and pos
   const { prompt: minimalPrompt } = await assemble('minimal')
   expect(minimalPrompt).toContain('P0 turn goal > P1 workspace truth > P2 context-matched feedback > P3 global preference')
   expect(minimalPrompt).toContain('store only durable feedback/decisions/pitfalls in memory (not generic CoT)')
+})
+
+it('enforces single-source /no-prose prompt parity and strict UTF-8 byte ceilings across all 6 Web bundle YAML files', () => {
+  const webSys = webAppSystemPromptConfig()
+  expect(Buffer.byteLength(webSys.personaPrefix, 'utf8')).toBeLessThanOrEqual(4_600)
+
+  const ceilings: Readonly<Record<Preset, number>> = {
+    standard: 4_800,
+    ptc: 4_600,
+    cordis: 4_800,
+    'super-agent': 5_200,
+    minimal: 1_500,
+  }
+
+  for (const preset of presets) {
+    const persona = plugins(preset).find(row => row.id === 'persona')
+    const config = persona?.config
+    const prefix = config !== undefined && !Array.isArray(config) && typeof config.prefix === 'string'
+      ? config.prefix
+      : ''
+    expect(Buffer.byteLength(prefix, 'utf8'), `${preset} persona byte ceiling`).toBeLessThanOrEqual(ceilings[preset])
+    if (preset !== 'minimal') {
+      const planning = plugins(preset).find(row => row.id === 'planning')
+      const planCfg = Array.isArray(planning?.config)
+        ? planning.config.find(row => row.id === 'plan-mode')?.config
+        : undefined
+      const section = planCfg !== undefined && !Array.isArray(planCfg) && typeof planCfg.section === 'string'
+        ? planCfg.section
+        : ''
+      expect(Buffer.byteLength(section, 'utf8'), `${preset} plan-mode byte ceiling`).toBeLessThanOrEqual(1_600)
+    }
+  }
 })

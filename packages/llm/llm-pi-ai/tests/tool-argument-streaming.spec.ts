@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import type { AssistantMessageEvent, Model } from '@earendil-works/pi-ai'
+import type { AssistantMessageEvent, Model, ToolCall } from '@earendil-works/pi-ai'
 import { stream as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages'
 import { stream as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions'
 import { stream as streamResponses } from '@earendil-works/pi-ai/api/openai-responses'
@@ -128,5 +128,118 @@ describe('streamed tool-call arguments (patched pi-ai)', () => {
     expect(partials).toHaveLength(fragments.length)
     expect(partials.every(partial => JSON.stringify(partial) === '{}')).toBe(true)
     expect(final).toEqual(args)
+  })
+})
+
+describe('toStreamChunks malformed and non-object tool argument fidelity', () => {
+  const zeroUsage = {
+    input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  }
+
+  function makeToolCallMessage(id: string, name: string, parsedArgs: ToolCall['arguments']) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id, name, arguments: parsedArgs }],
+      api: 'openai-completions' as const,
+      provider: 'test',
+      model: 'm',
+      usage: zeroUsage,
+      stopReason: 'toolUse' as const,
+      timestamp: 0,
+    }
+  }
+
+  async function runToolStream(options: {
+    id: string
+    name: string
+    deltas?: readonly string[]
+    parsedArgs: ToolCall['arguments']
+  }): Promise<string> {
+    const partial = makeToolCallMessage(options.id, options.name, {})
+    const finalMessage = makeToolCallMessage(options.id, options.name, options.parsedArgs)
+    async function* events(): AsyncGenerator<AssistantMessageEvent> {
+      yield { type: 'start', partial }
+      yield { type: 'toolcall_start', contentIndex: 0, partial }
+      for (const delta of options.deltas ?? []) {
+        yield { type: 'toolcall_delta', contentIndex: 0, delta, partial }
+      }
+      yield {
+        type: 'toolcall_end',
+        contentIndex: 0,
+        toolCall: { type: 'toolCall', id: options.id, name: options.name, arguments: options.parsedArgs },
+        partial: finalMessage,
+      }
+      yield { type: 'done', reason: 'toolUse', message: finalMessage }
+    }
+
+    const assembler = new BlockAssembler()
+    for await (const chunk of toStreamChunks(events())) {
+      assembler.push(chunk)
+    }
+    const block = assembler.blocks()[0]
+    if (block?.type !== 'tool-call') throw new Error('expected tool-call block')
+    return block.arguments
+  }
+
+  it('serializes valid streamed JSON objects via parsed arguments', async () => {
+    const raw = await runToolStream({
+      id: 'tc-valid',
+      name: 'avenlo_memory_search',
+      deltas: ['{"query":', '"coffee"}'],
+      parsedArgs: { query: 'coffee' },
+    })
+    expect(raw).toBe('{"query":"coffee"}')
+  })
+
+  it('keeps standard 0-arg tools as "{}" when no deltas or only empty/whitespace deltas arrive', async () => {
+    const noDelta = await runToolStream({
+      id: 'tc-no-delta',
+      name: 'avenlo_pet_stop',
+      parsedArgs: {},
+    })
+    expect(noDelta).toBe('{}')
+
+    const emptyDelta = await runToolStream({
+      id: 'tc-empty-delta',
+      name: 'avenlo_pet_stop',
+      deltas: ['', '   '],
+      parsedArgs: {},
+    })
+    expect(emptyDelta).toBe('{}')
+  })
+
+  it('preserves raw truncated, syntax-corrupted, and non-object JSON verbatim instead of coercing to "{}"', async () => {
+    const truncated = await runToolStream({
+      id: 'tc-trunc',
+      name: 'avenlo_memory_search',
+      deltas: ['{"query":', '"foo'],
+      parsedArgs: { query: 'foo' },
+    })
+    expect(truncated).toBe('{"query":"foo')
+
+    const malformed = await runToolStream({
+      id: 'tc-bad',
+      name: 'avenlo_pet_stop',
+      deltas: ['{bad'],
+      parsedArgs: {},
+    })
+    expect(malformed).toBe('{bad')
+
+    const arrayJson = await runToolStream({
+      id: 'tc-arr',
+      name: 'avenlo_memory_search',
+      deltas: ['[1,', '2]'],
+      parsedArgs: {},
+    })
+    expect(arrayJson).toBe('[1,2]')
+
+    const nullJson = await runToolStream({
+      id: 'tc-null',
+      name: 'avenlo_pet_stop',
+      deltas: ['null'],
+      parsedArgs: {},
+    })
+    expect(nullJson).toBe('null')
   })
 })

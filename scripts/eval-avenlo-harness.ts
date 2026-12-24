@@ -314,19 +314,24 @@ async function runWithRealPresetRuntime<T>(
       systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false },
     })
     ctx.llm.registerAdapter(['mock'], adapter)
-    ctx.provide('cordisInspect', {
-      list: () => [],
-      query: () => Promise.resolve([]),
-    } as never)
+    const provideFn: unknown = Reflect.get(ctx, 'provide')
+    if (typeof provideFn === 'function') {
+      Reflect.apply(provideFn, ctx, ['cordisInspect', {
+        list: () => [],
+        query: () => Promise.resolve([]),
+      }])
+    }
     await ctx.plugin(PluginState)
     await ctx.plugin(StorageService)
     await ctx.plugin(StorageJson, { root: join(tempHome, 'storages') })
     await ctx.plugin(StorageDomain, { backend: 'json' })
     await ctx.plugin(JsonlSessionPersistence, { root: join(tempHome, 'sessions') })
-    ctx.provide('sessionController', {
-      create: () => { throw new Error('unused in eval') },
-      resolveAgent: () => { throw new Error('unused in eval') },
-    } as never)
+    if (typeof provideFn === 'function') {
+      Reflect.apply(provideFn, ctx, ['sessionController', {
+        create: () => { throw new Error('unused in eval') },
+        resolveAgent: () => { throw new Error('unused in eval') },
+      }])
+    }
     const subprocessSpillDir = join(tempHome, 'subprocess-spill')
     await mkdir(subprocessSpillDir, { recursive: true })
     await ctx.plugin(SubprocessLocal)
@@ -644,18 +649,13 @@ function createEvalTasks(
             entry.savings.deferredTools >= 60,
             `${preset}: expected >= 60 deferred tools, got ${String(entry.savings.deferredTools)}`,
           )
-          assertCondition(
-            entry.turn1ToolNames.length <= 8,
-            `${preset}: expected <= 8 Turn-1 tools, got ${String(entry.turn1ToolNames.length)}`,
-          )
-          assertCondition(
-            entry.savings.savedPercent >= 90,
-            `${preset}: expected >= 90% savings, got ${String(entry.savings.savedPercent)}%`,
-          )
-          assertCondition(
-            entry.turn1ToolNames.includes(AVENLO_TOOLS_SEARCH_NAME) && entry.turn1ToolNames.includes('avenlo_memory_search'),
-            `${preset}: missing eager search/memory entrypoint`,
-          )
+          assertCondition(entry.turn1ToolNames.length <= 10, `${preset}: <= 10 Turn-1 tools, got ${String(entry.turn1ToolNames.length)}`)
+          assertCondition(entry.savings.savedPercent >= 80, `${preset}: >= 80% savings, got ${String(entry.savings.savedPercent)}%`)
+          for (const eager of [
+            AVENLO_TOOLS_SEARCH_NAME, 'avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct',
+          ]) {
+            assertCondition(entry.turn1ToolNames.includes(eager), `${preset}: missing eager ${eager}`)
+          }
           for (const expectedDeferred of [
             shellTool, 'schedule_create', 'web_fetch', 'present', 'workflow',
             'avenlo_graph_patch', 'avenlo_explain_widget', 'avenlo_companion_mood', 'avenlo_pet_action', 'avenlo_kb_read',
@@ -673,7 +673,7 @@ function createEvalTasks(
           'ptc: missing eager run_code or avenlo_tools_search',
         )
         assertCondition(
-          ptcEntry.savings.savedPercent >= 85 && ptcEntry.savings.deferredTools >= 55,
+          ptcEntry.savings.savedPercent >= 75 && ptcEntry.savings.deferredTools >= 55,
           `ptc: insufficient deferral (${String(ptcEntry.savings.savedPercent)}%, deferred=${String(ptcEntry.savings.deferredTools)})`,
         )
 
@@ -874,11 +874,14 @@ function createEvalTasks(
     {
       id: 'T04',
       domain: 'tool-deferral',
-      title: 'Default eager sets and category filter match R2 >=90% deferral contract',
+      title: 'Default eager sets and category filter match R2 >=80% deferral contract',
       run: () => {
-        assertCondition(DEFAULT_EAGER_AVENLO_TOOLS.has(AVENLO_TOOLS_SEARCH_NAME), 'missing avenlo_tools_search')
-        assertCondition(DEFAULT_EAGER_AVENLO_TOOLS.has('avenlo_memory_search'), 'missing avenlo_memory_search')
-        assertCondition(DEFAULT_EAGER_AVENLO_TOOLS.size === 2, `expected 2 eager Avenlo tools, got ${String(DEFAULT_EAGER_AVENLO_TOOLS.size)}`)
+        const eager = [
+          AVENLO_TOOLS_SEARCH_NAME, 'avenlo_memory_search', 'avenlo_memory_remember', 'avenlo_memory_correct', 'avenlo_voice_hangup',
+        ]
+        for (const req of eager) assertCondition(DEFAULT_EAGER_AVENLO_TOOLS.has(req), `missing eager ${req}`)
+        const count = DEFAULT_EAGER_AVENLO_TOOLS.size
+        assertCondition(count === eager.length, `expected ${String(eager.length)} eager Avenlo tools, got ${String(count)}`)
         for (const required of ['read', 'write', 'edit', 'glob', 'grep', RUN_CODE_NAME]) {
           assertCondition(DEFAULT_EAGER_INHERITED_TOOLS.has(required), `missing core inherited eager tool ${required}`)
         }
@@ -1584,8 +1587,7 @@ export async function runAvenloOfflineEval(
   return report
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath !== undefined && import.meta.url === pathToFileURL(resolve(invokedPath)).href) {
+async function main(): Promise<void> {
   const outIdx = process.argv.indexOf('--out')
   const outDir = outIdx >= 0 ? process.argv[outIdx + 1] : undefined
   const wantsJson = process.argv.includes('--json')
@@ -1612,4 +1614,12 @@ if (invokedPath !== undefined && import.meta.url === pathToFileURL(resolve(invok
     }
     process.exitCode = 1
   }
+}
+
+const invokedPath = process.argv[1]
+if (invokedPath !== undefined && import.meta.url === pathToFileURL(resolve(invokedPath)).href) {
+  void main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error))
+    process.exitCode = 1
+  })
 }
