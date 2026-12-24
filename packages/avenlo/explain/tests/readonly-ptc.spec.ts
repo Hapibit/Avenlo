@@ -309,7 +309,7 @@ describe('avenlo_readonly_ptc', () => {
     expect(toolDef).toBeDefined()
     expect(toolDef?.planAccess).toBe('read')
     expect(toolDef?.timeoutMs).toBe(60_000)
-    expect(toolDef?.isConcurrencySafe?.({ code: 'return 1' })).toBe(true)
+    expect(toolDef?.isConcurrencySafe?.({ code: 'return 1' })).toBe(false)
 
     const result = await host.ctx.tools.execute({
       name: explainPlugin.READONLY_PTC_TOOL_NAME,
@@ -786,5 +786,134 @@ describe('avenlo_readonly_ptc', () => {
     expect(payload.output).toContain('doc:quarterly-report')
     // Symmetric restoration: kb_deferred_lookup stays deferred after readonly PTC finishes!
     expect(rootAgent.ctx.tools.schemas(rootAgent).map(s => s.name)).not.toContain('kb_deferred_lookup')
+  })
+
+  it('refcounts concurrent invocations of the same deferred read-only tool without premature disposal', async () => {
+    const host = await createHost({
+      sandboxMode: 'read-only',
+      ptcHandler: async (spec) => {
+        const fn = spec.bindings[0]?.functions['kb_concurrent_ro']
+        if (!fn) throw new Error('expected kb_concurrent_ro')
+        const [a, b] = await Promise.all([fn({ id: 'first' }), fn({ id: 'second' })])
+        return { logs: [], value: { a, b } }
+      },
+    })
+
+    let invokeCalls = 0
+    await host.ctx.plugin(explainPlugin.AvenloToolDeferralService)
+    const deferral = host.ctx.get('avenloToolDeferral')!
+    const rootAgent = await host.createRoot('ro-ptc-deferred-concurrent')
+    const origInvoke = deferral.invokeReadonlyDeferredTool!.bind(deferral)
+    deferral.invokeReadonlyDeferredTool = (agent, toolName, runner) => {
+      invokeCalls += 1
+      return origInvoke(agent, toolName, runner)
+    }
+
+    let firstFinished!: () => void
+    const firstDone = new Promise<void>((resolve) => { firstFinished = resolve })
+    deferral.registerAgentTool(rootAgent, defineTool({
+      name: 'kb_concurrent_ro',
+      description: 'Concurrent deferred read-only tool',
+      planAccess: 'read',
+      isConcurrencySafe: () => true,
+      parameters: { id: { type: 'string', required: true } },
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, stillVisible: { type: 'boolean' } } },
+        render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+      },
+      execute: async (args) => {
+        if (args.id === 'first') {
+          await new Promise(resolve => setTimeout(resolve, 15))
+          firstFinished()
+        } else {
+          await firstDone
+          await new Promise(resolve => setTimeout(resolve, 15))
+        }
+        return { id: args.id, stillVisible: rootAgent.ctx.tools.get('kb_concurrent_ro', rootAgent) !== undefined }
+      },
+    }))
+
+    const searchRes = await host.ctx.tools.execute({
+      name: explainPlugin.AVENLO_TOOLS_SEARCH_NAME,
+      callId: ToolCallId('call-search-ro-ptc-conc'),
+      arguments: { query: 'avenlo_readonly_ptc', limit: 1 },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(searchRes.isError).toBe(false)
+
+    const res = await host.ctx.tools.execute({
+      name: explainPlugin.READONLY_PTC_TOOL_NAME,
+      callId: ToolCallId('call-ro-deferred-conc'),
+      arguments: { code: 'return await Promise.all([tools.kb_concurrent_ro({ id: "first" }), tools.kb_concurrent_ro({ id: "second" })])' },
+      agent: rootAgent,
+      signal: new AbortController().signal,
+    })
+    expect(res.isError).toBe(false)
+    expect(invokeCalls).toBe(2)
+    if (!res.isError) {
+      const payload = assertReadonlyPtcOutput(res.value)
+      expect(payload.output).toContain('"stillVisible": true')
+    }
+    expect(rootAgent.ctx.tools.schemas(rootAgent).map(s => s.name)).not.toContain('kb_concurrent_ro')
+  })
+
+  it('skips avenlo_readonly_ptc registration when mounted sandbox reports non-full enforcement via status() or confine()', async () => {
+    const scenarios = [
+      {
+        label: 'status-partial',
+        sandbox: { status: () => ({ enforcement: 'partial' }) },
+        expectedMounted: false,
+      },
+      {
+        label: 'status-none',
+        sandbox: { status: () => ({ enforcement: 'none' }) },
+        expectedMounted: false,
+      },
+      {
+        label: 'status-full',
+        sandbox: { status: () => ({ enforcement: 'full' }) },
+        expectedMounted: true,
+      },
+      {
+        label: 'confine-partial-windows',
+        sandbox: {
+          confine: async (argv: readonly string[]) => ({ argv: [...argv], enforcement: 'partial' }),
+        },
+        expectedMounted: false,
+      },
+      {
+        label: 'confine-full',
+        sandbox: {
+          confine: async (argv: readonly string[]) => ({ argv: [...argv], enforcement: 'full' }),
+        },
+        expectedMounted: true,
+      },
+    ] as const
+
+    for (const scenario of scenarios) {
+      const ctx = new Context()
+      cleanups.push(() => ctx.fiber.dispose())
+      await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+      ctx.llm.registerAdapter(['mock'], new MockAdapter())
+      const loop = await mountAgentLoopTestHarness(ctx)
+      ctx.provide('sandbox' as never, scenario.sandbox as never)
+      await ctx.plugin({
+        name: `fake-ptc-${scenario.label}`,
+        apply(pluginCtx: Context) {
+          new FakePtcRuntime(pluginCtx, async () => ({ logs: [], value: { ok: true } }), true)
+        },
+      })
+      await ctx.plugin(explainPlugin)
+
+      const rootAgent = await loop.create(
+        SessionId(`ro-ptc-sandbox-${scenario.label}`),
+        { provider: 'mock', model: 'mock' },
+        { cwd: workspaceDir },
+      )
+      expect(rootAgent.ctx.tools.get(explainPlugin.EXPLAIN_TOOL_NAME, rootAgent), scenario.label).toBeDefined()
+      const mounted = rootAgent.ctx.tools.get(explainPlugin.READONLY_PTC_TOOL_NAME, rootAgent) !== undefined
+      expect(mounted, scenario.label).toBe(scenario.expectedMounted)
+    }
   })
 })

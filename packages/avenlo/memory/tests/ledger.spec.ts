@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
@@ -10,6 +10,7 @@ import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryHost } from '../src/approval.ts'
 import { MemoryUiRemote } from '../src/remote.ts'
 import type { MemoryDraft } from '../src/types.ts'
+import { corruptCoreDbFile, readCoreMemoryDoc, seedRawCoreMemoryDocument, seedRawCoreMemoryRow } from './core-sqlite-test-helpers.ts'
 
 const disposers: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const dispose of disposers.splice(0).reverse()) await dispose() })
@@ -57,22 +58,31 @@ async function replace(store: MemoryStore, id: MemoryDraft['id'], text: string):
   await store.completeReview(store.createReview(draft.id), { approve: [draft.id], reject: [] })
 }
 
-async function editDocument(directory: string, change: (document: LedgerJson) => void): Promise<void> {
-  const path = join(directory, 'memories.json')
-  const document = JSON.parse(await readFile(path, 'utf8')) as LedgerJson
+function editDocument(directory: string, change: (document: LedgerJson) => void): void {
+  const existing = readCoreMemoryDoc(directory).memories
+  const document: LedgerJson = {
+    records: existing.records.map(row => ({ ...row })),
+    drafts: existing.drafts.map(row => ({ ...row })),
+    evolutions: existing.evolutions.map(row => ({ ...row })),
+  }
   change(document)
-  await writeFile(path, `${JSON.stringify(document, null, 2)}\n`, 'utf8')
+  seedRawCoreMemoryDocument(directory, {
+    cautious: existing.cautious,
+    records: document.records,
+    drafts: document.drafts,
+    approvals: existing.approvals.map(row => ({ ...row })),
+    evolutions: document.evolutions,
+  })
 }
 
-it('reports a healthy ledger and leaves the file untouched', async () => {
+it('reports a healthy ledger and leaves the database untouched', async () => {
   const { store, directory } = await fixture()
   const old = await approve(store, '用户住在上海')
   await store.propose({ category: 'user_fact', text: '尚未批准的事实', source })
   await replace(store, old.id, '用户现住南京')
-  const path = join(directory, 'memories.json')
-  const before = await readFile(path, 'utf8')
+  const before = readCoreMemoryDoc(directory).memories
   await expect(store.verifyLedger()).resolves.toEqual({ ok: true, records: 2, drafts: 1, evolutions: 1, issues: [] })
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(directory).memories).toEqual(before)
 })
 
 it('keeps a legitimate undo and forget ledger clean', async () => {
@@ -94,7 +104,8 @@ it('reports duplicate evolution identities', async () => {
   const { store, directory } = await fixture()
   const old = await approve(store, '用户住在上海')
   await replace(store, old.id, '用户现住南京')
-  await editDocument(directory, (document) => { document.evolutions.push({ ...document.evolutions[0]! }) })
+  const existing = readCoreMemoryDoc(directory).memories
+  seedRawCoreMemoryRow(directory, 'memory_evolutions', 'dup-evo-row', JSON.stringify(existing.evolutions[0]!))
   const report = await store.verifyLedger()
   expect(report.ok).toBe(false)
   expect(report.evolutions).toBe(2)
@@ -104,7 +115,8 @@ it('reports duplicate evolution identities', async () => {
 it('reports duplicate record identities through the parse failure report', async () => {
   const { store, directory } = await fixture()
   await approve(store, '用户住在上海')
-  await editDocument(directory, (document) => { document.records.push({ ...document.records[0]! }) })
+  const existing = readCoreMemoryDoc(directory).memories
+  seedRawCoreMemoryRow(directory, 'memories', 'dup-rec-row', JSON.stringify(existing.records[0]!))
   const report = await store.verifyLedger()
   expect(report).toMatchObject({ ok: false, records: 0, drafts: 0, evolutions: 0 })
   expect(report.issues).toHaveLength(1)
@@ -115,7 +127,7 @@ it('reports evolution references that no record can satisfy', async () => {
   const { store, directory } = await fixture()
   const old = await approve(store, '用户住在上海')
   await replace(store, old.id, '用户现住南京')
-  await editDocument(directory, (document) => {
+  editDocument(directory, (document) => {
     const evolution = document.evolutions[0] as { oldIds: string[]; newIds: string[]; guards: Record<string, unknown>[] }
     evolution.oldIds.push('missing-old')
     evolution.newIds.push('missing-new')
@@ -133,7 +145,7 @@ it('reports undoOf pointing at a missing evolution', async () => {
   const { store, directory } = await fixture()
   const old = await approve(store, '用户住在上海')
   await replace(store, old.id, '用户现住南京')
-  await editDocument(directory, (document) => { (document.evolutions[0] as { undoOf?: string }).undoOf = 'missing-evolution' })
+  editDocument(directory, (document) => { (document.evolutions[0] as { undoOf?: string }).undoOf = 'missing-evolution' })
   const report = await store.verifyLedger()
   expect(report.ok).toBe(false)
   expect(report.issues.some(issue => issue.includes('undoOf') && issue.includes('missing-evolution'))).toBe(true)
@@ -142,7 +154,7 @@ it('reports undoOf pointing at a missing evolution', async () => {
 it('reports active records that still carry invalidation markers', async () => {
   const { store, directory } = await fixture()
   await approve(store, '用户住在上海')
-  await editDocument(directory, (document) => {
+  editDocument(directory, (document) => {
     const record = document.records[0] as { supersededBy?: string; invalidatedBy?: string }
     record.supersededBy = 'ghost-version'
     record.invalidatedBy = 'ghost-version'
@@ -156,7 +168,8 @@ it('reports active records that still carry invalidation markers', async () => {
 
 it('returns a failure report for a corrupted file instead of throwing', async () => {
   const { store, directory } = await fixture()
-  await writeFile(join(directory, 'memories.json'), '{broken', 'utf8')
+  store.close()
+  await corruptCoreDbFile(directory, '{broken')
   const report = await store.verifyLedger()
   expect(report).toMatchObject({ ok: false, records: 0, drafts: 0, evolutions: 0 })
   expect(report.issues).toHaveLength(1)

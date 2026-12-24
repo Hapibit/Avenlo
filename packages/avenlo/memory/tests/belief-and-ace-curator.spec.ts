@@ -126,4 +126,15 @@ describe('ACE anti-collapse delta curator and MaTTS contrastive strategy distill
     expect(planned?.proposal.beliefState?.confidence).toBe(0.6)
     expect(planned?.proposal.beliefState?.supportingEvidence).toBe(1)
   })
+
+  it('truncates UTF-8 merged text in O(n) without splitting UTF-16 surrogate pairs', () => {
+    const boundaryEmoji = `${'a'.repeat(4094)}😀${'b'.repeat(20)}`
+    const clipped = curateAceDeltaMerge([], boundaryEmoji, 4096)
+    expect(Buffer.byteLength(clipped.mergedText, 'utf8')).toBeLessThanOrEqual(4096)
+    expect(clipped.mergedText.length).toBe(4094)
+
+    const exactEmoji = `${'a'.repeat(4092)}😀`
+    expect(curateAceDeltaMerge([], exactEmoji, 4096).mergedText).toBe(exactEmoji)
+    expect(Buffer.byteLength(curateAceDeltaMerge([], '中😀'.repeat(10000), 4096).mergedText, 'utf8')).toBeLessThanOrEqual(4096)
+  })
 })

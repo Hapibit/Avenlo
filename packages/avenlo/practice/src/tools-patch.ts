@@ -27,7 +27,7 @@ function isInsideLexicalRoot(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
-const WINDOWS_RESERVED_DEVICE_NAME_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(?:\.|$)/iu
+const WINDOWS_RESERVED_DEVICE_NAME_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])\s*(?:\.|$)/iu
 
 function hasWindowsReservedDeviceSegment(rawPath: string): boolean {
   return rawPath.split(/[\\/]+/u).some(seg => WINDOWS_RESERVED_DEVICE_NAME_RE.test(seg))

@@ -1,14 +1,17 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
+import { readKvSnapshot, seedPersonaKv, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const directories: string[] = []
 afterEach(async () => {
   vi.useRealTimers()
   vi.restoreAllMocks()
+  closeAllCompanionCoreDbs()
   for (const path of directories.splice(0)) {
     if (!resolve(path).startsWith(resolve(tmpdir()) + sep + 'avenlo-companion-')) throw new Error('unexpected cleanup path')
     await rm(path, { recursive: true, force: true })
@@ -17,13 +20,12 @@ afterEach(async () => {
 async function fixture(maxSnapshotBytes?: number) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-'))
   directories.push(root)
-  const path = join(root, 'avenlo', 'companion', 'persona.json')
+  const path = join(root, 'avenlo', 'avenlo-core.sqlite')
   if (maxSnapshotBytes !== undefined) {
-    await mkdir(join(root, 'avenlo', 'companion'), { recursive: true })
-    await writeFile(path, JSON.stringify({ format: 1, persona: {
-      name: 'Avenlo', description: '', growthEnabled: true, growth: [],
+    seedPersonaKv(path, {
+      name: 'Avenlo', description: '', growthEnabled: true,
       style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
-    } }))
+    })
   }
   return { path, store: await CompanionStore.open(path, maxSnapshotBytes === undefined ? {} : { maxSnapshotBytes }) }
 }
@@ -35,7 +37,8 @@ it('persists the one product persona while leaving mood and memories out of that
   expect(store.persona().style.swearLevel).toBe('off')
   const reopened = await CompanionStore.open(path)
   expect(reopened.persona()).toEqual(store.persona())
-  const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+  const [rawBase] = readKvSnapshot(path, ['persona_base'])
+  const disk: unknown = JSON.parse(rawBase!)
   expect(disk).not.toHaveProperty('mood')
   expect(disk).not.toHaveProperty('memories')
 })
@@ -93,9 +96,10 @@ it('rejects a snapshot over its complete UTF-8 domain budget without changing th
 
 it('fails closed when a durable style violates the supported levels', async () => {
   const { path } = await fixture()
-  const document = JSON.parse(await readFile(path, 'utf8')) as { persona: { style: { sass: number } } }
+  const [rawBase] = readKvSnapshot(path, ['persona_base'])
+  const document = JSON.parse(rawBase!) as { persona: { style: { sass: number } } }
   document.persona.style.sass = 99
-  await writeFile(path, JSON.stringify(document), 'utf8')
+  writeRawKv(path, 'persona_base', JSON.stringify(document))
   await expect(CompanionStore.open(path)).rejects.toThrow(/style|level|风格/)
 })
 

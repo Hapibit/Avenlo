@@ -17,19 +17,10 @@ import type { ToolDefinition, ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions'
 import type {} from './mandate.ts'
 import {
-  cachedLstatSync,
-  detectTestWeakening,
-  evaluatePathProtection,
-  extractCommandTextFromArgs,
-  extractMutatedFilePaths,
-  findMatchingGlob,
-  isBoundaryRelaxation,
-  isPureTestCommand,
-  isRawProcessTool,
-  isTestFilePath,
-  normalizeGlobList,
-  reportPracticeUnexpectedFallback,
-  withPracticeFsProbeCache,
+  cachedLstatSync, detectTestWeakening, evaluatePathProtection, extractCommandTextFromArgs,
+  extractMutatedFilePaths, findMatchingGlob, findProtectedHardlinkAlias, invalidateProtectedInodeCache,
+  isBoundaryRelaxation, isPureTestCommand, isRawProcessTool, isTestFilePath, normalizeGlobList,
+  reportPracticeUnexpectedFallback, withPracticeFsProbeCache,
 } from './matcher.ts'
 import {
   evaluateOwnerTurnHandoffEvent,
@@ -47,21 +38,10 @@ import {
   resolveWorkspaceFileStatus,
 } from './tools-patch.ts'
 import {
-  assertDirectLiveRootAgent,
-  fitPracticeSnapshot,
-  isDirectLiveRootAgent,
-  isPlainRecord,
-  MAX_NOTE_CODEPOINTS,
-  PracticeStateRegistry,
-  recordSubagentLineage,
-  resolveAgentWorkingDirectory,
-  resolveAncestorLineage,
-  resolveOwningRootAgent,
-  resolveOwningRootLineage,
-  resolveOwningRootSessionId,
-  resolvePracticeWorkspaceRoot,
-  truncateCodepoints,
-  type OwningRootLineage,
+  assertDirectLiveRootAgent, fitPracticeSnapshot, isDirectLiveRootAgent, isPlainRecord,
+  MAX_NOTE_CODEPOINTS, PracticeStateRegistry, recordSubagentLineage, resolveAgentWorkingDirectory,
+  resolveAncestorLineage, resolveOwningRootAgent, resolveOwningRootLineage,
+  resolveOwningRootSessionId, resolvePracticeWorkspaceRoot, truncateCodepoints, type OwningRootLineage,
 } from './tools-state.ts'
 import {
   CONFIRM_CLEAR_LABEL,
@@ -80,19 +60,9 @@ import type {
 } from './types.ts'
 
 export {
-  fitPracticeSnapshot,
-  PracticeStateRegistry,
-  recordSubagentLineage,
-  resolveAgentWorkingDirectory,
-  resolveOwningRootAgent,
-  resolveOwningRootLineage,
-  resolveOwningRootSessionId,
-  resolvePracticeWorkspaceRoot,
-  type OwningRootLineage,
-}
-export {
-  isRawTestWorkdirAllowed,
-  reconstructCandidateContent,
+  fitPracticeSnapshot, isRawTestWorkdirAllowed, PracticeStateRegistry, reconstructCandidateContent,
+  recordSubagentLineage, resolveAgentWorkingDirectory, resolveOwningRootAgent,
+  resolveOwningRootLineage, resolveOwningRootSessionId, resolvePracticeWorkspaceRoot, type OwningRootLineage,
 }
 
 const CONFIRMATIONS = {
@@ -263,6 +233,7 @@ export class PracticeBoundaryController {
   }
 
   private emitBoundaryChanged(sessionId: SessionId): void {
+    invalidateProtectedInodeCache()
     this.ctx.emit('avenlo/practice-boundary-changed', { sessionId: String(sessionId) })
   }
 
@@ -657,6 +628,7 @@ export class PracticeBoundaryController {
         }
       }
       this.boundaries.set(sessionId, state)
+      invalidateProtectedInodeCache()
       this.notifyBoundary(sessionId)
       return state
     })
@@ -870,6 +842,7 @@ export class PracticeBoundaryController {
     this.recentProtectedTargets.delete(sessionId)
     this.scaffoldingBySession.delete(sessionId)
     this.boundaries.delete(sessionId)
+    invalidateProtectedInodeCache()
     this.notifyBoundary(sessionId)
     await this.runSerially(sessionId, async () => {
       if ((this.sessionEpochs.get(sessionId) ?? 0) === nextEpoch && this.disposedSessions.has(sessionId)) {
@@ -884,6 +857,7 @@ export class PracticeBoundaryController {
    */
   dispose(): void {
     this.lifetime.abort(new PracticeError('CONFIRMATION_REQUIRED', 'avenlo-practice unloaded'))
+    invalidateProtectedInodeCache()
     this.boundaries.clear()
     this.turnLeases.clear()
     this.turnHandoffs.clear()
@@ -1176,6 +1150,21 @@ export function createPracticeToolGuard(
         const targetLabel = verdict.matchedPath ?? rawPath
         const resolved = resolveWorkspaceFileStatus(workspaceRoot, callerCwd, rawPath)
 
+        if (!verdict.protected && resolved !== undefined) {
+          const aliasHit = findProtectedHardlinkAlias(resolved.absPath, workspaceRoot, boundary.protectedGlobs, boundary.allowGlobs)
+          if (aliasHit !== undefined) {
+            const aliasMsg = en
+              ? `Practice boundary guard blocked "${exec.name}" on "${targetLabel}": hardlink alias shares inode with `
+                + `protected file "${aliasHit.protectedRelPath}" (matched "${aliasHit.matchedGlob}"). ${confirmPrompt.text}`
+              : `自主实践分工保护已拦截工具 "${exec.name}" 对「${targetLabel}」的操作：`
+                + `该路径与受保护核心文件「${aliasHit.protectedRelPath}」（规则 "${aliasHit.matchedGlob}"）共享同一硬链接 inode。`
+                + confirmPrompt.text
+            return block(exec.name, targetLabel, 'protected-file', aliasMsg, {
+              matchedGlob: '<hardlink-alias>', canRequestOneTimeAllow: false,
+            })
+          }
+        }
+
         if (verdict.protected) {
           if (boundary.note !== PRACTICE_CORRUPT_NOTE
             && (normalizedExecName === 'avenlo_graph_write' || normalizedExecName === 'avenlo_graph_patch')
@@ -1329,18 +1318,18 @@ interface OptionalDeferralServiceReader {
   get(name: string, strict?: boolean): unknown
 }
 
+function isPracticeToolDeferralService(value: unknown): value is OptionalPracticeToolDeferralService {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
 function peekPracticeToolDeferral(ctx: Context): OptionalPracticeToolDeferralService | undefined {
   const reader: OptionalDeferralServiceReader = ctx
   const raw = reader.get('avenloToolDeferral')
-  if (typeof raw !== 'object' || raw === null) return undefined
-  const registerFn: unknown = Reflect.get(raw, 'registerAgentTool')
-  if (typeof registerFn !== 'function') return undefined
+  if (!isPracticeToolDeferralService(raw)) return undefined
   return {
     registerAgentTool: (agent, definition, options) => {
-      const disposer: unknown = Reflect.apply(registerFn, raw, [agent, definition, options])
-      return typeof disposer === 'function'
-        ? () => { Reflect.apply(disposer, undefined, []) }
-        : () => {}
+      const disposer = raw.registerAgentTool(agent, definition, options)
+      return typeof disposer === 'function' ? () => { disposer() } : () => {}
     },
   }
 }

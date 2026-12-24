@@ -2,10 +2,12 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { HomeLifeStore } from '../src/life-store.ts'
 
 const dirs: string[] = []
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dir of dirs.splice(0)) {
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + 'avenlo-proactive-life-')) {
       throw new Error('unexpected cleanup path')

@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`@deepseek-ai/dsh-avenlo-graph` provides `.graph.json` read, full-write, incremental-patch, and node-material tools (`avenlo_graph_read`, `avenlo_graph_write`, `avenlo_graph_patch`, `avenlo_graph_read_material`), exports the zero-dependency `./compound-layout` DAG engine, and projects per-root-Session `avenlo-graph-selection` state plus canvas write notifications. Sessions without a workspace fall back to `$DSH_HOME/avenlo/graphs`. Writes check SHA-256 `expected_hash` inside a cross-process lock before atomic replacement; subagents share root notifications without separate selection domains, and `avenloGraph` exposes owner-only Remote I/O with no separate graph database.
+`@deepseek-ai/dsh-avenlo-graph` provides `.graph.json` read, full-write, incremental-patch, and node-material tools (`avenlo_graph_read`, `avenlo_graph_write`, `avenlo_graph_patch`, `avenlo_graph_read_material`), exports the zero-dependency `./compound-layout` DAG engine and `./memory-projection` topology projector, and projects per-root-Session `avenlo-graph-selection` state plus canvas write notifications. Sessions without a workspace fall back to `$DSH_HOME/avenlo/graphs`. Writes check SHA-256 `expected_hash` inside a cross-process lock before atomic replacement; subagents share root notifications without separate selection domains, and `avenloGraph` exposes owner-only Remote I/O with no separate graph database.
 
 ## Table of Contents
 
@@ -78,6 +78,7 @@ This section summarizes the runtime ownership and validation architecture; the c
 | [`src/tools.ts`](src/tools.ts) | `avenlo_graph_read`, `avenlo_graph_write`, `avenlo_graph_patch`, `avenlo_graph_read_material`, `defaultGlobalGraphDirectory`, canonical `realpath` boundary checks, and locked atomic writes |
 | [`src/patch.ts`](src/patch.ts) | Structured incremental patch engine (`MAX_GRAPH_PATCH_OPS = 100`) preserving unmodified nodes, coordinates, attachments, and extension fields |
 | [`src/compound-layout.ts`](src/compound-layout.ts) | Zero-dependency isomorphic compound DAG layout engine (`./compound-layout`) shared by Host tools and client workbenches |
+| [`src/memory-projection.ts`](src/memory-projection.ts) | Zero-dependency isomorphic memory-to-graph visual projection (`./memory-projection`) emitting compound scene/topic frames, CaMeL trust/freshness metadata, and deterministic layout |
 | [`src/graph-file.ts`](src/graph-file.ts) | Pure `parseGraphJson` schema validation (`format`, `version`, `graphType`, nodes, edges, `sources`, `certainty`) |
 | [`src/selection.ts`](src/selection.ts) | `GraphSelectionRegistry`, normalization, 12 KiB `pluginState` domain, and 32-entry write-event streams |
 | [`src/selection-types.ts`](src/selection-types.ts) | Shared pure JSON selection, graph-type, shape, edge-kind, and write-event type declarations |

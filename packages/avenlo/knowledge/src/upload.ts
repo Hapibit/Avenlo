@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
 import { link, lstat, mkdir, open, rm } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import type { KnowledgeUploadErrorCode, KnowledgeUploadResult } from './types.ts'
 
 /** Owner-only streaming endpoint on the Connection Fetch registry. */
@@ -62,9 +62,9 @@ function sameInode(first: BigIntStats, second: BigIntStats): boolean {
  * @param name - User-provided file name from the browser picker or HTTP query.
  */
 export function assertKnowledgeUploadName(name: string): void {
-  const device = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])\s*(?:\.|$)/iu
+  const device = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
   if (name.length === 0 || name !== name.trim() || name.startsWith('.') || name.endsWith('.')
-    || Buffer.byteLength(name, 'utf8') > 255 || /[<>:"/\\|?*\p{Cc}]/u.test(name) || device.test(name)) {
+    || Buffer.byteLength(name, 'utf8') > 255 || /[<>:"/\\|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || device.test(name)) {
     throw new KnowledgeUploadError('knowledge/invalid-name', '请选择名称有效的单个文件。')
   }
 }
@@ -153,6 +153,7 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
   readonly path: string
   readonly size: number
   readonly sha256: string
+  readonly created: boolean
 }> {
   const { name, linkedRelativePath, body, signal, validateWorkspace, reportIncomplete } = upload
   const normalizedLinked = linkedRelativePath?.replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '')
@@ -168,10 +169,17 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
   const avenloIdentity = await ensureDirectory(avenlo)
   await validateWorkspace()
   const directoryIdentity = await ensureDirectory(directory)
-  const checkStorageDirectories = async () => {
+  const checkStorageDirectories = async (
+    nested: ReadonlyArray<{ readonly path: string; readonly identity: BigIntStats }> = [],
+  ) => {
     if (!sameInode(avenloIdentity, await checkedDirectory(avenlo))
       || !sameInode(directoryIdentity, await checkedDirectory(directory))) {
       throw new KnowledgeUploadError('knowledge/workspace-unavailable', '工作区的知识库资料目录已变化，请重试。')
+    }
+    for (const entry of nested) {
+      if (!sameInode(entry.identity, await checkedDirectory(entry.path))) {
+        throw new KnowledgeUploadError('knowledge/workspace-unavailable', '工作区的知识库资料目录已变化，请重试。')
+      }
     }
   }
   await validateWorkspace()
@@ -210,20 +218,30 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
       throw new KnowledgeUploadError('knowledge/workspace-unavailable', '工作区的上传暂存文件已变化，请重试。')
     }
     signal.throwIfAborted()
+    const nestedDirectories: Array<{ readonly path: string; readonly identity: BigIntStats }> = []
     if (segments.length > 1) {
-      await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
+      let currentDir = directory
+      for (const seg of segments.slice(0, -1)) {
+        currentDir = join(currentDir, seg)
+        await validateWorkspace()
+        nestedDirectories.push({ path: currentDir, identity: await ensureDirectory(currentDir) })
+      }
+      await validateWorkspace()
+      await checkStorageDirectories(nestedDirectories)
     }
+    let created = false
     try {
       await link(staging, destination)
+      created = true
     } catch (error) {
       if (codeOf(error) !== 'EEXIST') throw error
       if (!await sameOriginal(destination, size, sha256, signal)) {
         throw new KnowledgeUploadError('knowledge/name-conflict', '工作区已有同名文件，请改名后重试。')
       }
       await validateWorkspace()
-      await checkStorageDirectories()
+      await checkStorageDirectories(nestedDirectories)
     }
-    return { path: `${KNOWLEDGE_ORIGINAL_DIRECTORY}/${relativeTarget}`, size, sha256 }
+    return { path: `${KNOWLEDGE_ORIGINAL_DIRECTORY}/${relativeTarget}`, size, sha256, created }
   } finally {
     try {
       await checkStorageDirectories()

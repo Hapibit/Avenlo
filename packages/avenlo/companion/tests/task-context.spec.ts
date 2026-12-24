@@ -10,6 +10,7 @@ import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { CompanionGenerationBridge } from '../src/generation.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import { SessionCommandController } from '../../../api/session-controller/src/commands.ts'
 import { ApiSessionAgentController } from '../../../api/session-controller/src/agent.ts'
@@ -43,6 +44,7 @@ const userText = (request: GenerateOptions): string => request.messages
   .flatMap(message => message.content.map(block => block.type === 'text' ? block.text : '')).join('\n')
 
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -77,7 +79,7 @@ async function fixture() {
     await rm(root, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', root)
-  const store = await CompanionStore.open(join(root, 'persona.json'))
+  const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })

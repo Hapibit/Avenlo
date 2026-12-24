@@ -57,6 +57,44 @@ function createAgentReliabilityState(): AgentReliabilityState {
   }
 }
 
+const INVALID_ARG_ERROR_CODES: ReadonlySet<string> = new Set([
+  'INVALID_ARGS',
+  'TOOL_ARGS_INVALID',
+  'JSON_SCHEMA_INVALID',
+])
+
+const CANONICAL_INVALID_ARG_PREFIX_RE = /^(?:Error:\s*)?invalid arguments:/iu
+
+function hasCanonicalInvalidArgsBlock(result: Readonly<ToolExecutionResult>): boolean {
+  if (!result.isError) return false
+  for (const block of result.content) {
+    if (block.type === 'text' && CANONICAL_INVALID_ARG_PREFIX_RE.test(block.text.trimStart())) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Determine whether a failed tool execution represents an argument/schema validation error,
+ * matching both structured Harness error codes and canonical `invalid arguments:` errors thrown
+ * by tools without a direct `HarnessError` dependency.
+ * @param result - Settled failed tool execution result.
+ * @param renderedText - Optional rendered error text when available in post-execute hooks.
+ * @returns `true` when schema-repair diagnostics and `invalid_args` telemetry should apply.
+ */
+export function isInvalidToolArgsFailure(
+  result: Readonly<ToolExecutionResult>,
+  renderedText?: string,
+): boolean {
+  if (!result.isError) return false
+  const code = result.error.info?.code
+  if (code !== undefined) return INVALID_ARG_ERROR_CODES.has(code)
+  if (CANONICAL_INVALID_ARG_PREFIX_RE.test(result.error.message.trimStart())) return true
+  if (renderedText !== undefined && CANONICAL_INVALID_ARG_PREFIX_RE.test(renderedText.trimStart())) return true
+  return hasCanonicalInvalidArgsBlock(result)
+}
+
 /**
  * Classify one settled failed tool outcome into a stable error-taxonomy bucket.
  * @param rawArgs - Raw arguments payload passed to the tool call.
@@ -73,7 +111,7 @@ export function classifyToolErrorKind(
   const code = result.isError ? (result.error.info?.code ?? '') : ''
   if (code === 'ABORTED' || code === 'ABORTED_BEFORE_DISPATCH') return 'aborted'
   if (code === 'UNKNOWN_TOOL') return 'unknown_tool'
-  if (code === 'INVALID_ARGS' || code === 'TOOL_ARGS_INVALID' || code === 'JSON_SCHEMA_INVALID') {
+  if (isInvalidToolArgsFailure(result)) {
     return typeof rawArgs === 'string' ? 'malformed_json' : 'invalid_args'
   }
   return 'domain_error'

@@ -21,6 +21,7 @@ import { memoryView } from './workspace.ts'
 export const EXTERNAL_TAINT_TOOL_RE = new RegExp([
   String.raw`(?:(?:^|[_./-])(?:web|fetch|browse|browser|http|https|curl|wget|search_web|read_url|open_url|read_resource|scrape|download|`,
   String.raw`playwright|puppeteer|selenium|gmail|slack|github|discord|telegram|notion|feishu|lark|webhook|`,
+  String.raw`avenlo_observe_(?:screen|zoom|windows|gui_script|act|ptc|l1|replay_skill)|`,
   String.raw`(?:send|read|list|fetch|search|draft|compose|reply|forward)_email|`,
   String.raw`email_(?:send|read|list|fetch|search|draft|compose|reply|forward))(?:$|[_./-])|^email$|`,
   String.raw`mcp_+[^\s]*(?:web|fetch|http|browser|playwright|puppeteer|selenium|github|gmail|slack|search|brave|tavily|`,
@@ -306,7 +307,7 @@ export function registerSubagentMemoryProposeTool(
 ): () => void {
   const tool = defineTool({
     name: 'avenlo_memory_propose',
-    isConcurrencySafe: () => true,
+    isConcurrencySafe: () => false,
     timeoutMs: 10_000,
     description: '子代理专用只追加记忆提案箱（严禁直改长期真源）：将本子任务发现的工作区踩坑、工程约定或排障线索投递给主会话 Lead-Gate 统一去重与冲突仲裁。',
     parameters: {

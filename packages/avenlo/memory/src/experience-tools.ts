@@ -49,7 +49,6 @@ export function registerExperienceTools(
     name: 'avenlo_memory_experience',
     planAccess: args => args.action === 'list' ? 'read' : undefined,
     isConcurrencySafe: args => args.action === 'list',
-    timeoutMs: 30_000,
     description: '列出本会话已完成回合中工具报告成功的经历候选；选择候选可记为自身经历或有真人同回合输入的共同经历。工具报告不证明业务整体成功或用户掌握。',
     parameters: {
       action: { type: 'string', required: true, enum: ['list', 'remember'] },

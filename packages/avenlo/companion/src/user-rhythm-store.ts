@@ -1,11 +1,11 @@
-/** 可选的近 7 天本地脱敏桌面活跃节律聚合器：仅存 4 维宏观计数，绝不存窗口标题、URL 或进程名。 */
-import { join } from 'node:path'
+/** 可选的近 7 天本地脱敏桌面活跃节律聚合器：持久化至 `avenlo-core.sqlite`（`companion_rhythm_days`），零隐私明文。 */
 import type { Context } from '@deepseek-ai/cordis'
-import { readTextStatCached } from './json-io-cache.ts'
-import { calendarDate } from './life.ts'
+import { CompanionCoreDb, openCompanionCoreDb } from './core-db-client.ts'
+import { calendarDate, nextCalendarDay } from './life.ts'
 import type { UserRhythm7dSummary } from './schedule-forecast.ts'
-import { formatDayUtc, isEnoent, isRecord, isTimestampMs, localDay, readServiceRecord, writeJsonAtomic } from './shared.ts'
-import { withCompanionFileLock } from './storage-locks.ts'
+import { readDesktopPulseService, type AvenloCoreDbPort } from './service-contracts.ts'
+import { formatDayUtc, isRecord, isTimestampMs, localDay } from './shared.ts'
+import type { CompanionUserRhythmSummary } from './types.ts'
 
 /** 极粗粒度脱敏节律桶：将所有 L0 类别在落盘前即折叠，无法反推具体软件或内容。 */
 export type CoarseRhythmBucket = 'focus' | 'light' | 'relax' | 'idle'
@@ -17,17 +17,11 @@ interface DayRhythmRecord {
   hours: Record<string, HourCounts>
 }
 
-interface UserRhythmDocument {
-  version: 1
-  days: Record<string, DayRhythmRecord>
-}
-
 const DAY_MS = 86_400_000
 const RETENTION_DAYS = 7
 const MIN_SAMPLE_INTERVAL_MS = 15_000
-const FLUSH_DEBOUNCE_MS = 120_000
+const BATCH_FLUSH_DELAY_MS = 5_000
 const MAX_COUNT_PER_HOUR_BUCKET = 240
-const RHYTHM_FILENAME = 'user-rhythm-7d.json'
 
 const CATEGORY_TO_BUCKET: Readonly<Record<string, CoarseRhythmBucket>> = {
   coding: 'focus',
@@ -41,41 +35,24 @@ const CATEGORY_TO_BUCKET: Readonly<Record<string, CoarseRhythmBucket>> = {
   idle: 'idle',
 }
 
-function emptyDoc(): UserRhythmDocument {
-  return { version: 1, days: {} }
-}
-
-function parseUserRhythmDocument(raw: unknown): UserRhythmDocument {
-  if (!isRecord(raw) || raw['version'] !== 1 || !isRecord(raw['days'])) return emptyDoc()
-  const days: Record<string, DayRhythmRecord> = {}
-  for (const [dayKey, value] of Object.entries(raw['days'])) {
-    if (!/^\d{4}-\d{2}-\d{2}$/u.test(dayKey) || !isRecord(value) || !isRecord(value['hours'])) continue
-    let weekday: number
-    try {
-      weekday = calendarDate(dayKey).getUTCDay()
-    } catch {
-      continue
-    }
-    const hours: Record<string, HourCounts> = {}
-    for (const [hourKey, bucketObj] of Object.entries(value['hours'])) {
-      const hour = Number(hourKey)
-      if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !isRecord(bucketObj)) continue
-      const parsed: HourCounts = {}
-      let hasAny = false
-      for (const bucket of ['focus', 'light', 'relax', 'idle'] as const) {
-        const count = bucketObj[bucket]
-        if (typeof count === 'number' && Number.isInteger(count) && count > 0) {
-          parsed[bucket] = Math.min(MAX_COUNT_PER_HOUR_BUCKET, count)
-          hasAny = true
-        }
+function parseHoursRecord(raw: unknown): Record<string, HourCounts> {
+  if (!isRecord(raw)) return {}
+  const hours: Record<string, HourCounts> = {}
+  for (const [hourKey, bucketObj] of Object.entries(raw)) {
+    const hour = Number(hourKey)
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !isRecord(bucketObj)) continue
+    const parsed: HourCounts = {}
+    let hasAny = false
+    for (const bucket of ['focus', 'light', 'relax', 'idle'] as const) {
+      const count = bucketObj[bucket]
+      if (typeof count === 'number' && Number.isInteger(count) && count > 0) {
+        parsed[bucket] = Math.min(MAX_COUNT_PER_HOUR_BUCKET, count)
+        hasAny = true
       }
-      if (hasAny) hours[String(hour)] = parsed
     }
-    if (Object.keys(hours).length > 0) {
-      days[dayKey] = { weekday, hours }
-    }
+    if (hasAny) hours[String(hour)] = parsed
   }
-  return { version: 1, days }
+  return hours
 }
 
 function formatHourSpan(hours: readonly number[]): string {
@@ -101,52 +78,71 @@ function formatHourSpan(hours: readonly number[]): string {
 }
 
 /**
- * 仅存本地脱敏 7 天小时节律计数的轻量存储。
+ * 仅存本地脱敏 7 天小时节律计数的轻量 SQLite 存储（`companion_rhythm_days`）。
  * 严格遵守：仅在 L0 伴视启用且未暂停/非盲区/非静默时记数，自动裁剪 7 天前数据，零隐私明文落盘。
  */
 export class UserRhythmStore {
-  private readonly filePath: string
+  private readonly db: CompanionCoreDb
+  private readonly ownsDb: boolean
   private readonly onError: ((error: unknown) => void) | undefined
-  private doc: UserRhythmDocument
-  private dirty = false
+  private readonly days = new Map<string, DayRhythmRecord>()
+  private readonly dirtyDays = new Set<string>()
+  private pruneCutoffPending: string | undefined
   private disposed = false
   private lastSampledAt = 0
   private latestWatermarkAt = 0
   private flushTimer: ReturnType<typeof setTimeout> | undefined
-  private writeQueue: Promise<void> = Promise.resolve()
 
-  private constructor(filePath: string, doc: UserRhythmDocument, onError?: (error: unknown) => void) {
-    this.filePath = filePath
-    this.doc = doc
+  private constructor(
+    db: CompanionCoreDb,
+    ownsDb: boolean,
+    initialDays: Map<string, DayRhythmRecord>,
+    onError?: (error: unknown) => void,
+  ) {
+    this.db = db
+    this.ownsDb = ownsDb
     this.onError = onError
+    for (const [k, v] of initialDays) this.days.set(k, v)
   }
 
   /**
-   * 打开或初始化本地 7 天脱敏节律文件；文件不存在或损坏时安全回退为空文档，不阻断启动。
-   * @param directory - 搭子私有存储目录。
+   * 打开或初始化本地 7 天脱敏节律表（`companion_rhythm_days`）；库缺失时零落盘返回空存储。
+   * @param targetPathOrDb - `avenlo-core.sqlite` 路径、目录或已打开的 {@link CompanionCoreDb}。
    * @param options - 可选自定义时钟与异步写入错误回调。
-   * @returns 可读写的 {@link UserRhythmStore} 实例。
    */
-  static async open(
-    directory: string,
+  static open(
+    targetPathOrDb: string | AvenloCoreDbPort | CompanionCoreDb,
     options: { readonly now?: () => number; readonly onError?: (error: unknown) => void } = {},
   ): Promise<UserRhythmStore> {
-    const filePath = join(directory, RHYTHM_FILENAME)
+    const ownsDb = !(targetPathOrDb instanceof CompanionCoreDb)
+    const db = openCompanionCoreDb(targetPathOrDb)
     const nowMs = options.now?.() ?? Date.now()
+    const loaded = new Map<string, DayRhythmRecord>()
     try {
-      const text = await readTextStatCached(filePath)
-      if (text === undefined) {
-        return new UserRhythmStore(filePath, emptyDoc(), options.onError)
+      const rows = db.withRead((_db, prepare) => (
+        prepare('SELECT day, weekday, hours_json FROM companion_rhythm_days').all() as {
+          day?: unknown
+          weekday?: unknown
+          hours_json?: unknown
+        }[]
+      ), [])
+      for (const row of rows) {
+        if (typeof row.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/u.test(row.day) || typeof row.hours_json !== 'string') continue
+        let weekday: number
+        try { weekday = calendarDate(row.day).getUTCDay() }
+        catch { continue }
+        let parsedJson: unknown
+        try { parsedJson = JSON.parse(row.hours_json) }
+        catch (parseErr: unknown) { options.onError?.(parseErr); continue }
+        const hours = parseHoursRecord(parsedJson)
+        if (Object.keys(hours).length > 0) loaded.set(row.day, { weekday, hours })
       }
-      const parsed: unknown = JSON.parse(text)
-      const store = new UserRhythmStore(filePath, parseUserRhythmDocument(parsed), options.onError)
+      const store = new UserRhythmStore(db, ownsDb, loaded, options.onError)
       store.pruneBefore(localDay(nowMs))
-      return store
+      return Promise.resolve(store)
     } catch (error: unknown) {
-      if (!isEnoent(error)) {
-        options.onError?.(error)
-      }
-      return new UserRhythmStore(filePath, emptyDoc(), options.onError)
+      options.onError?.(error)
+      return Promise.resolve(new UserRhythmStore(db, ownsDb, new Map(), options.onError))
     }
   }
 
@@ -154,39 +150,26 @@ export class UserRhythmStore {
     const anchorMs = calendarDate(anchorDay).getTime()
     const cutoff = formatDayUtc(anchorMs - RETENTION_DAYS * DAY_MS)
     let pruned = false
-    const retained: Record<string, DayRhythmRecord> = {}
-    for (const [dayKey, record] of Object.entries(this.doc.days)) {
+    for (const dayKey of [...this.days.keys()]) {
       if (dayKey < cutoff) {
+        this.days.delete(dayKey)
+        this.dirtyDays.delete(dayKey)
         pruned = true
-      } else {
-        retained[dayKey] = record
       }
     }
-    if (pruned) {
-      this.doc = { version: 1, days: retained }
-      this.dirty = true
-    }
-  }
-
-  private handleAsyncError(error: unknown): void {
-    this.onError?.(error)
+    if (pruned) this.pruneCutoffPending = cutoff
   }
 
   private scheduleFlush(): void {
     if (this.disposed || this.flushTimer !== undefined) return
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined
-      void this.flush().catch((error: unknown) => error)
-    }, FLUSH_DEBOUNCE_MS)
+      void this.flush().catch((error: unknown) => { this.onError?.(error) })
+    }, BATCH_FLUSH_DELAY_MS)
     this.flushTimer.unref()
   }
 
-  /**
-   * 尝试记录一次来自 L0 `avenloDesktopPulse` 的脱敏脉冲快照；非启用、暂停、隐私盲区或免打扰快照直接丢弃。
-   * @param snapshot - `avenloDesktopPulse` 推送的原始快照。
-   * @param nowMs - 可选当前时间戳（毫秒），默认取快照采样时间或系统时间。
-   * @returns 实际记入计数桶时返回 `true`，被过滤或节流时返回 `false`。
-   */
+  /** 尝试记录一次来自 L0 `avenloDesktopPulse` 的脱敏脉冲快照。 */
   recordPulseSample(snapshot: unknown, nowMs?: number): boolean {
     if (this.disposed || !isRecord(snapshot)) return false
     if (snapshot['enabled'] !== true || snapshot['paused'] === true) return false
@@ -204,19 +187,15 @@ export class UserRhythmStore {
     this.latestWatermarkAt = Math.max(this.latestWatermarkAt, safeNow)
 
     const day = localDay(safeNow)
-    const hour = new Date(safeNow).getHours()
-    const hourKey = String(hour)
-    const existingDay = this.doc.days[day] ?? {
-      weekday: calendarDate(day).getUTCDay(),
-      hours: {},
-    }
+    const hourKey = String(new Date(safeNow).getHours())
+    const existingDay = this.days.get(day) ?? { weekday: calendarDate(day).getUTCDay(), hours: {} }
     const existingHour = existingDay.hours[hourKey] ?? {}
     const current = existingHour[bucket] ?? 0
     if (current < MAX_COUNT_PER_HOUR_BUCKET) {
       existingHour[bucket] = current + 1
       existingDay.hours[hourKey] = existingHour
-      this.doc.days[day] = existingDay
-      this.dirty = true
+      this.days.set(day, existingDay)
+      this.dirtyDays.add(day)
       this.pruneBefore(localDay(this.latestWatermarkAt))
       this.scheduleFlush()
       return true
@@ -224,11 +203,7 @@ export class UserRhythmStore {
     return false
   }
 
-  /**
-   * 汇总目标日前 7 天（`[D-7, D-1]`）的宏观脱敏节律提示；样本不足 2 天或 6 个活跃小时桶时返回 `undefined`。
-   * @param targetDate - 待预测的目标公历日期 `YYYY-MM-DD`。
-   * @returns 宏观节律摘要与 1 句克制合拍提示，或样本不足时的 `undefined`。
-   */
+  /** 汇总目标日前 7 天（`[D-7, D-1]`）的宏观脱敏节律提示。 */
   summarizeForTarget(targetDate: string): UserRhythm7dSummary | undefined {
     const targetUtc = calendarDate(targetDate)
     const targetMs = targetUtc.getTime()
@@ -241,7 +216,7 @@ export class UserRhythmStore {
     let sampleDays = 0
     let totalBuckets = 0
 
-    for (const [dayKey, record] of Object.entries(this.doc.days)) {
+    for (const [dayKey, record] of this.days.entries()) {
       if (dayKey < fromDate || dayKey >= targetDate) continue
       const dayWeekend = record.weekday === 0 || record.weekday === 6
       const dayWeight = dayWeekend === targetWeekend ? 1.5 : 0.7
@@ -291,12 +266,8 @@ export class UserRhythmStore {
       .sort((a, b) => a - b)
 
     const parts: string[] = []
-    if (peakFocusHours.length > 0) {
-      parts.push(`多在 ${formatHourSpan(peakFocusHours)} 保持安静专注`)
-    }
-    if (peakRelaxHours.length > 0) {
-      parts.push(`在 ${formatHourSpan(peakRelaxHours)} 偏轻松节奏`)
-    }
+    if (peakFocusHours.length > 0) parts.push(`多在 ${formatHourSpan(peakFocusHours)} 保持安静专注`)
+    if (peakRelaxHours.length > 0) parts.push(`在 ${formatHourSpan(peakRelaxHours)} 偏轻松节奏`)
     if (parts.length === 0 && activeStartHour !== null && activeEndHour !== null) {
       parts.push(`日常活跃大致落在 ${String(activeStartHour).padStart(2, '0')}:00–${String(activeEndHour + 1).padStart(2, '0')}:00`)
     }
@@ -304,39 +275,123 @@ export class UserRhythmStore {
 
     const dayKind = targetWeekend ? '周末' : '工作日'
     const pacingHint = `近 ${sampleDays} 天${dayKind}${parts.join('，')}，搭子可自然顺着这份节拍在专注时段安静陪伴、松弛时段留出轻互动空档。`
+    return { sampleDays, totalBuckets, activeStartHour, activeEndHour, peakFocusHours, peakRelaxHours, pacingHint }
+  }
+
+  /**
+   * 面向拥有者界面汇总近 7 天（含今日 `[D-6, D]`）的脱敏桌面活跃节律摘要。
+   * 样本不足时诚实返回 `hasSummary: false` 及当前已记录天数，绝不虚构时段。
+   */
+  getSummaryForUi(nowMs = Date.now()): CompanionUserRhythmSummary {
+    const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now()
+    const today = localDay(safeNow)
+    this.pruneBefore(today)
+    const targetDate = today === '9999-12-31' ? today : nextCalendarDay(today)
+    const summary = this.summarizeForTarget(targetDate)
+    if (summary !== undefined) {
+      return {
+        hasSummary: true,
+        recordedDays: this.days.size,
+        sampleDays: summary.sampleDays,
+        totalBuckets: summary.totalBuckets,
+        activeStartHour: summary.activeStartHour,
+        activeEndHour: summary.activeEndHour,
+        peakFocusHours: [...summary.peakFocusHours],
+        peakRelaxHours: [...summary.peakRelaxHours],
+        pacingHint: summary.pacingHint,
+      }
+    }
+    let sampleDays = 0
+    let totalBuckets = 0
+    for (const record of this.days.values()) {
+      let activeHours = 0
+      for (const counts of Object.values(record.hours)) {
+        const active = (counts.focus ?? 0) + (counts.light ?? 0) + (counts.relax ?? 0)
+        if (active > 0) {
+          activeHours += 1
+          totalBuckets += 1
+        }
+      }
+      if (activeHours > 0) sampleDays += 1
+    }
     return {
+      hasSummary: false,
+      recordedDays: this.days.size,
       sampleDays,
       totalBuckets,
-      activeStartHour,
-      activeEndHour,
-      peakFocusHours,
-      peakRelaxHours,
-      pacingHint,
+      activeStartHour: null,
+      activeEndHour: null,
+      peakFocusHours: [],
+      peakRelaxHours: [],
+      pacingHint: null,
     }
   }
 
-  /** 将未落盘的脱敏节律计数原子写入磁盘。 */
-  async flush(): Promise<void> {
-    if (!this.dirty) return
-    const snapshot = structuredClone(this.doc)
-    this.dirty = false
-    const task = this.writeQueue.then(async () => {
-      try {
-        await withCompanionFileLock(this.filePath, async () => {
-          await writeJsonAtomic(this.filePath, snapshot)
-        })
-      } catch (error: unknown) {
-        this.dirty = true
-        throw error
+  /** 清空内存节律缓存、待刷队列及 SQLite `companion_rhythm_days` 全部脱敏历史记录。 */
+  clear(signal?: AbortSignal): Promise<number> {
+    try {
+      signal?.throwIfAborted()
+      if (this.flushTimer !== undefined) {
+        clearTimeout(this.flushTimer)
+        this.flushTimer = undefined
       }
-    })
-    this.writeQueue = task.catch((error: unknown) => {
-      this.handleAsyncError(error)
-    })
-    await task
+      const inMemoryCount = this.days.size
+      const deletedRows = this.db.withImmediateTx((_db, prepare) => {
+        signal?.throwIfAborted()
+        const countRow = prepare('SELECT COUNT(*) AS cnt FROM companion_rhythm_days').get() as { cnt?: unknown } | undefined
+        const dbCount = typeof countRow?.cnt === 'number' ? countRow.cnt : 0
+        prepare('DELETE FROM companion_rhythm_days').run()
+        return dbCount
+      })
+      this.days.clear()
+      this.dirtyDays.clear()
+      this.pruneCutoffPending = undefined
+      this.lastSampledAt = 0
+      this.latestWatermarkAt = 0
+      return Promise.resolve(Math.max(inMemoryCount, deletedRows))
+    } catch (error: unknown) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
 
-  /** 停止定时落盘并刷出最后一批计数。 */
+  /** 将变更的脱敏节律行增量原子写入 `companion_rhythm_days`。 */
+  flush(): Promise<void> {
+    if (this.dirtyDays.size === 0 && this.pruneCutoffPending === undefined) return Promise.resolve()
+    const daysToWrite = [...this.dirtyDays].flatMap((day) => {
+      const rec = this.days.get(day)
+      return rec === undefined ? [] : [{ day, weekday: rec.weekday, hoursJson: JSON.stringify(rec.hours) }]
+    })
+    const cutoff = this.pruneCutoffPending
+    this.dirtyDays.clear()
+    this.pruneCutoffPending = undefined
+    try {
+      const now = Date.now()
+      this.db.withImmediateTx((_db, prepare) => {
+        if (cutoff !== undefined) {
+          prepare('DELETE FROM companion_rhythm_days WHERE day < ?').run(cutoff)
+        }
+        const upsert = prepare(
+          `INSERT INTO companion_rhythm_days (day, weekday, hours_json, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(day) DO UPDATE SET
+             weekday = excluded.weekday,
+             hours_json = excluded.hours_json,
+             updated_at = excluded.updated_at`,
+        )
+        for (const item of daysToWrite) {
+          upsert.run(item.day, item.weekday, item.hoursJson, now)
+        }
+      })
+      return Promise.resolve()
+    } catch (error: unknown) {
+      for (const item of daysToWrite) this.dirtyDays.add(item.day)
+      if (cutoff !== undefined) this.pruneCutoffPending = cutoff
+      this.onError?.(error)
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  /** 停止定时落盘、刷出最后一批计数并释放自有数据库连接。 */
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
@@ -344,31 +399,25 @@ export class UserRhythmStore {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
     }
-    await this.writeQueue
-    if (this.dirty) {
-      try {
-        await this.flush()
-      } catch (error: unknown) {
-        this.handleAsyncError(error)
-      }
-      await this.writeQueue
+    try {
+      await this.flush()
+    } catch (error: unknown) {
+      this.onError?.(error)
+    } finally {
+      if (this.ownsDb) this.db.close()
     }
   }
 }
 
 /**
- * 将可选的 `avenloDesktopPulse` 服务绑定到 {@link UserRhythmStore}，遵守静默与紧急静音守卫且不阻塞启动。
- * @param ctx - 插件宿主上下文。
- * @param rhythmStore - 本地 7 天脱敏节律存储。
- * @param isSilent - 读取当前搭子是否处于静默免打扰状态。
- * @param lifetime - 插件卸载信号。
- * @returns 清理订阅的回调函数。
+ * 将可选的 `avenloDesktopPulse` 服务绑定到 {@link UserRhythmStore}（以及可选的 `onPulse` 回调，用于推送专注信号至 `AttentionArbiter`）。
  */
 export function attachDesktopRhythmTracker(
   ctx: Context,
   rhythmStore: UserRhythmStore,
   isSilent: () => boolean,
   lifetime: AbortSignal,
+  onPulse?: (snapshot: unknown) => void,
 ): () => void {
   let panicSilent = false
   let subscribedService: unknown
@@ -376,24 +425,23 @@ export function attachDesktopRhythmTracker(
 
   const detachPulse = (): void => {
     if (unsubscribePulse !== undefined) {
-      try {
-        unsubscribePulse()
-      } catch (error: unknown) {
-        ctx.logger.debug('companion: detach desktop rhythm listener skipped: %s', error)
-      }
+      try { unsubscribePulse() }
+      catch (error: unknown) { ctx.logger.debug('companion: detach desktop rhythm listener skipped: %s', error) }
       unsubscribePulse = undefined
     }
     subscribedService = undefined
   }
 
   const handleSample = (snapshot: unknown): void => {
-    if (lifetime.aborted || panicSilent || isSilent()) return
+    if (lifetime.aborted) return
+    onPulse?.(snapshot)
+    if (panicSilent || isSilent()) return
     rhythmStore.recordPulseSample(snapshot)
   }
 
   const syncPulseSubscription = (): void => {
     if (lifetime.aborted) return
-    const service = readServiceRecord(ctx, 'avenloDesktopPulse')
+    const service = readDesktopPulseService(ctx)
     if (service === undefined) {
       detachPulse()
       return
@@ -401,18 +449,16 @@ export function attachDesktopRhythmTracker(
     if (service === subscribedService) return
     detachPulse()
     subscribedService = service
-    if (typeof service['current'] === 'function') {
-      try {
-        handleSample(Reflect.apply(service['current'], service, []))
-      } catch (error: unknown) {
-        ctx.logger.debug('companion: initial desktop rhythm probe skipped: %s', error)
-      }
+    try {
+      handleSample(service.current())
+    } catch (error: unknown) {
+      ctx.logger.debug('companion: initial desktop rhythm probe skipped: %s', error)
     }
-    if (typeof service['subscribe'] === 'function') {
+    if (typeof service.subscribe === 'function') {
       try {
-        const unsub: unknown = Reflect.apply(service['subscribe'], service, [handleSample])
+        const unsub: unknown = service.subscribe(handleSample)
         if (typeof unsub === 'function') {
-          unsubscribePulse = () => { Reflect.apply(unsub, undefined, []) }
+          unsubscribePulse = () => { (unsub as () => void)() }
         }
       } catch (error: unknown) {
         ctx.logger.debug('companion: desktop rhythm subscribe skipped: %s', error)
@@ -421,12 +467,8 @@ export function attachDesktopRhythmTracker(
   }
 
   syncPulseSubscription()
-  const offPanic = ctx.on('avenlo/panic-silent', (silent) => {
-    panicSilent = silent
-  }, { global: true })
-  const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
-    if (!silent) panicSilent = false
-  }, { global: true })
+  const offPanic = ctx.on('avenlo/panic-silent', (silent) => { panicSilent = silent }, { global: true })
+  const offSilent = ctx.on('avenlo/silent-changed', (silent) => { if (!silent) panicSilent = false }, { global: true })
   const offRequest = ctx.on('agent/request', async (_payload, next) => {
     syncPulseSubscription()
     return next()

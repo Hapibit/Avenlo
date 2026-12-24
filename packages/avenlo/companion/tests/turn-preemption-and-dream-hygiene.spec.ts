@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
 import { computeRelationshipSummary } from '../src/relationship.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 
 function toAbortError(signal: AbortSignal | undefined): Error {
@@ -49,6 +50,7 @@ const cleanupDirs: string[] = []
 
 afterEach(async () => {
   vi.useRealTimers()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   for (const dir of cleanupDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true })
@@ -59,7 +61,7 @@ describe('companion turn preemption, auto-dream hygiene, and relationship summar
   it('preempts an in-flight idle-started scheduled silent generation immediately when user turn/start fires', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-b3-preempt-'))
     cleanupDirs.push(dir)
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const ctx = new Context()
     const lifetime = new AbortController()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -86,7 +88,7 @@ describe('companion turn preemption, auto-dream hygiene, and relationship summar
   it('triggers Auto-Dream consolidation when passive cues are empty but needsHygieneConsolidation returns true', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-b3-hygiene-'))
     cleanupDirs.push(dir)
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const ctx = new Context()
     const lifetime = new AbortController()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -130,7 +132,7 @@ describe('companion turn preemption, auto-dream hygiene, and relationship summar
   it('credits sharedMemoryCount in computeRelationshipSummary without altering zero-memory baseline', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-b3-rel-'))
     cleanupDirs.push(dir)
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const now = new Date(2026, 10, 21, 12, 0, 0).getTime()
     const body = store.bodyOverview('2026-11', '2026-11-21', now)
     const life = store.lifeOverview('2026-11-21')

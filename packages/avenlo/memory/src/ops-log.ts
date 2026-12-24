@@ -1,11 +1,11 @@
 /**
- * 追加型版本级双时态事务账本（memory-ops.jsonl）、权威跨进程水位线（commit-head.json）、
- * 审批影响闭包哈希（防 Approval Laundering）与版本级前向因果闭包外科回滚。
+ * 基于 `avenlo-core.sqlite`（`memory_ops` 与 `memory_meta`）的版本级双时态事务账本、
+ * 权威跨进程水位线、审批影响闭包哈希（防 Approval Laundering）与版本级前向因果闭包外科回滚。
  */
 import { createHash } from 'node:crypto'
-import { appendFile, mkdir, open, readdir, readFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { isAbortError, writeTextAtomic } from './internal-helpers.ts'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import { openCoreDb, type AvenloCoreDbService } from './core-db.ts'
+import { isAbortError } from './internal-helpers.ts'
 import type { MemoryId, MemoryProposal, MemoryRecord, MemoryScope, MemoryTrustTier } from './types.ts'
 
 const EXPECTED_FS_FALLBACK_CODES = new Set([
@@ -107,123 +107,131 @@ export function computeEffectClosureHash(
 }
 
 /**
- * 读取权威跨进程水位线；文件不存在时返回 commitSeq = 0。
- * @param directory - 记忆存储目录路径。
- * @returns 解析到的提交头信息；目录不可读时返回 `undefined`。
+ * 在已有 SQLite 事务内同步读取当前提交头水位线。
+ * @param prepare - 预编译 SQL 函数。
+ * @returns 已记录的提交头信息；尚无提交记录时返回 `undefined`。
  */
-export async function readCommitHead(directory: string): Promise<MemoryCommitHead | undefined> {
-  try {
-    const raw = await readFile(join(directory, 'commit-head.json'), 'utf8')
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null) return undefined
-    const obj = parsed as Record<string, unknown>
-    if (typeof obj.commitSeq !== 'number' || !Number.isSafeInteger(obj.commitSeq) || obj.commitSeq < 0) return undefined
-    return {
-      commitSeq: obj.commitSeq,
-      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
-      lastTxId: typeof obj.lastTxId === 'string' ? obj.lastTxId : '',
-      instanceId: typeof obj.instanceId === 'string' ? obj.instanceId : '',
-    }
-  } catch (error) {
-    reportMemoryUnexpectedFallback('readCommitHead fallback', error, 'fs-or-json')
-    return undefined
+export function readCommitHeadFromStmt(prepare: (sql: string) => StatementSync): MemoryCommitHead | undefined {
+  const rows = prepare(
+    "SELECT key, value FROM memory_meta WHERE key IN ('commit_seq', 'commit_updated_at', 'last_tx_id', 'instance_id')",
+  ).all() as { key?: string; value?: string }[]
+  if (rows.length === 0) return undefined
+  const map = new Map<string, string>()
+  for (const row of rows) {
+    if (typeof row.key === 'string' && typeof row.value === 'string') map.set(row.key, row.value)
   }
-}
-
-function opsShardFileName(isoTimestamp: string): string {
-  const ms = Date.parse(isoTimestamp.trim())
-  if (!Number.isFinite(ms)) return 'memory-ops.jsonl'
-  return `memory-ops-${new Date(ms).toISOString().slice(0, 7)}.jsonl`
-}
-
-async function needsLeadingNewline(filePath: string): Promise<boolean> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined
-  try {
-    handle = await open(filePath, 'r')
-    const st = await handle.stat()
-    if (st.size <= 0) return false
-    const tail = Buffer.allocUnsafe(1)
-    const { bytesRead } = await handle.read(tail, 0, 1, st.size - 1)
-    return bytesRead === 1 && tail[0] !== 0x0a
-  } catch (error) {
-    reportMemoryUnexpectedFallback('needsLeadingNewline stat/read fallback', error, 'fs')
-    return false
-  } finally {
-    await handle?.close().catch((closeErr: unknown) => {
-      reportMemoryUnexpectedFallback('needsLeadingNewline close fallback', closeErr, 'fs')
-    })
+  const rawSeq = map.get('commit_seq')
+  if (rawSeq === undefined) return undefined
+  const commitSeq = Number(rawSeq)
+  if (!Number.isSafeInteger(commitSeq) || commitSeq < 0) return undefined
+  return {
+    commitSeq,
+    updatedAt: map.get('commit_updated_at') ?? '',
+    lastTxId: map.get('last_tx_id') ?? '',
+    instanceId: map.get('instance_id') ?? '',
   }
 }
 
 /**
- * 原子推进跨进程水位线并按月分片追加不可变操作日志条目。
- * @param directory - 记忆存储目录路径。
+ * 同步读取指定核心数据库的权威提交头水位线（库缺失时零落盘返回 `undefined`）。
+ * @param coreDb - 核心 SQLite 服务实例。
+ * @returns 已解析的提交头信息或 `undefined`。
+ */
+export function readCommitHeadSync(coreDb: AvenloCoreDbService): MemoryCommitHead | undefined {
+  return coreDb.withRead((_db, prepare) => readCommitHeadFromStmt(prepare), undefined)
+}
+
+/**
+ * 读取权威跨进程水位线；数据库缺失或尚无提交时返回 `undefined`。
+ * @param dirOrDbPath - 记忆存储目录或 `avenlo-core.sqlite` 路径。
+ * @returns 解析到的提交头信息或 `undefined`。
+ */
+export function readCommitHead(dirOrDbPath: string): Promise<MemoryCommitHead | undefined> {
+  try {
+    return Promise.resolve(readCommitHeadSync(openCoreDb(dirOrDbPath)))
+  } catch (error) {
+    reportMemoryUnexpectedFallback('readCommitHead fallback', error, 'fs-or-json')
+    return Promise.resolve(undefined)
+  }
+}
+
+/**
+ * 在已有 `BEGIN IMMEDIATE` 事务中原子推进 `memory_meta.commit_seq` 并追加一条 `memory_ops` 不可变日志。
+ * @param _db - 当前事务所属数据库连接。
+ * @param prepare - 预编译语句函数。
  * @param entry - 待追加的不可变操作日志条目。
  * @param instanceId - 执行本次提交的实例标识。
  * @returns 推进后的最新提交水位线头信息。
  */
-export async function appendMemoryOpAndHead(
-  directory: string,
+export function appendMemoryOpInTx(
+  _db: DatabaseSync,
+  prepare: (sql: string) => StatementSync,
   entry: MemoryOpEntry,
   instanceId: string,
-): Promise<MemoryCommitHead> {
-  const prevHead = await readCommitHead(directory)
+): MemoryCommitHead {
+  const prevHead = readCommitHeadFromStmt(prepare)
   const monotonicSeq = Math.max(entry.commitSeq, (prevHead?.commitSeq ?? 0) + 1)
   const finalEntry: MemoryOpEntry = monotonicSeq === entry.commitSeq ? entry : { ...entry, commitSeq: monotonicSeq }
-  const opsPath = join(directory, opsShardFileName(finalEntry.at))
-  await mkdir(dirname(opsPath), { recursive: true, mode: 0o700 })
-  const prefix = await needsLeadingNewline(opsPath) ? '\n' : ''
-  await appendFile(opsPath, `${prefix}${JSON.stringify(finalEntry)}\n`, { encoding: 'utf8', mode: 0o600 })
-  const head: MemoryCommitHead = {
+  prepare('INSERT INTO memory_ops (tx_id, commit_seq, at, payload_json) VALUES (?, ?, ?, ?)')
+    .run(finalEntry.txId, finalEntry.commitSeq, finalEntry.at, JSON.stringify(finalEntry))
+  const setMeta = prepare('INSERT OR REPLACE INTO memory_meta (key, value) VALUES (?, ?)')
+  setMeta.run('commit_seq', String(finalEntry.commitSeq))
+  setMeta.run('commit_updated_at', finalEntry.at)
+  setMeta.run('last_tx_id', finalEntry.txId)
+  setMeta.run('instance_id', instanceId)
+  return {
     commitSeq: finalEntry.commitSeq,
     updatedAt: finalEntry.at,
     lastTxId: finalEntry.txId,
     instanceId,
   }
-  await writeTextAtomic(join(directory, 'commit-head.json'), `${JSON.stringify(head)}\n`)
-  return head
 }
 
 /**
- * 读取指定 commitSeq 之后的增量操作记录（兼容旧单文件与按月分片文件，供跨进程对账与回溯）。
- * @param directory - 记忆存储目录路径。
+ * 原子推进跨进程水位线并追加不可变操作日志条目至 `avenlo-core.sqlite`。
+ * @param dirOrDbPath - 记忆存储目录或 `avenlo-core.sqlite` 路径。
+ * @param entry - 待追加的不可变操作日志条目。
+ * @param instanceId - 执行本次提交的实例标识。
+ * @returns 推进后的最新提交水位线头信息。
+ */
+export function appendMemoryOpAndHead(
+  dirOrDbPath: string,
+  entry: MemoryOpEntry,
+  instanceId: string,
+): Promise<MemoryCommitHead> {
+  const coreDb = openCoreDb(dirOrDbPath)
+  return Promise.resolve(coreDb.withImmediateTx((db, prepare) => appendMemoryOpInTx(db, prepare, entry, instanceId)))
+}
+
+/**
+ * 读取指定 `commitSeq` 之后的增量操作记录（供跨进程对账与回溯）。
+ * @param dirOrDbPath - 记忆存储目录或 `avenlo-core.sqlite` 路径。
  * @param afterCommitSeq - 起始提交序号阈值（仅返回严格大于该序号的条目）。
  * @returns 按提交顺序排列的增量操作日志数组。
  */
-export async function readMemoryOpsSince(directory: string, afterCommitSeq: number): Promise<MemoryOpEntry[]> {
+export function readMemoryOpsSince(dirOrDbPath: string, afterCommitSeq: number): Promise<MemoryOpEntry[]> {
   try {
     const safeAfter = Number.isFinite(afterCommitSeq) ? afterCommitSeq : 0
-    const names = await readdir(directory)
-    const shardFiles = names
-      .filter(name => name === 'memory-ops.jsonl' || /^memory-ops-\d{4}-(?:0[1-9]|1[0-2])\.jsonl$/u.test(name))
-      .sort((a, b) => (a === 'memory-ops.jsonl' ? -1 : b === 'memory-ops.jsonl' ? 1 : a.localeCompare(b)))
-    const out: MemoryOpEntry[] = []
-    for (const fileName of shardFiles) {
-      let raw = ''
-      try {
-        raw = await readFile(join(directory, fileName), 'utf8')
-      } catch (error) {
-        reportMemoryUnexpectedFallback('readMemoryOpsSince shard read skipped', error, 'fs')
-        continue
-      }
-      for (const line of raw.split('\n')) {
-        const trimmed = line.trim()
-        if (!trimmed) continue
+    const coreDb = openCoreDb(dirOrDbPath)
+    return Promise.resolve(coreDb.withRead((_db, prepare) => {
+      const rows = prepare(
+        'SELECT payload_json FROM memory_ops WHERE commit_seq > ? ORDER BY commit_seq ASC, seq ASC',
+      ).all(safeAfter) as { payload_json?: string }[]
+      const out: MemoryOpEntry[] = []
+      for (const row of rows) {
+        if (typeof row.payload_json !== 'string') continue
         try {
-          const parsed = JSON.parse(trimmed) as MemoryOpEntry
-          if (Number.isSafeInteger(parsed.commitSeq) && parsed.commitSeq > safeAfter) {
-            out.push(parsed)
-          }
+          const parsed = JSON.parse(row.payload_json) as MemoryOpEntry
+          if (Number.isSafeInteger(parsed.commitSeq) && parsed.commitSeq > safeAfter) out.push(parsed)
         } catch (error) {
-          // 忽略尾部半行崩溃残留，保障前滚健壮性。
-          reportMemoryUnexpectedFallback('readMemoryOpsSince partial tail line skipped', error, 'json')
+          reportMemoryUnexpectedFallback('readMemoryOpsSince row json parse skipped', error, 'json')
         }
       }
-    }
-    return out.sort((a, b) => a.commitSeq - b.commitSeq)
+      return out
+    }, []))
   } catch (error) {
-    reportMemoryUnexpectedFallback('readMemoryOpsSince readdir fallback', error, 'fs')
-    return []
+    reportMemoryUnexpectedFallback('readMemoryOpsSince fallback', error, 'fs')
+    return Promise.resolve([])
   }
 }
 

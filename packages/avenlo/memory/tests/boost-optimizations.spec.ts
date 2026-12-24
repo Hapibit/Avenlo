@@ -1,10 +1,8 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
-import { DatabaseSync } from 'node:sqlite'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -16,8 +14,9 @@ import * as memory from '../src/index.ts'
 import { isKnowledgeBaseDuplicateText } from '../src/authority.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { MemoryId } from '../src/types.ts'
+import { closeCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
 import { createRuntimeVectorCache, MemoryRuntimeDb } from '../src/runtime-db.ts'
-import { VectorCache } from '../src/vector-cache.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import {
   applyRetrievalFeedback,
   DEFAULT_MEMO_HARNESS_KNOBS,
@@ -86,13 +85,12 @@ function extractCoreBlock(req: GenerateOptions): string | undefined {
 }
 
 describe('memory boost optimizations', () => {
-  it('consolidates vectors into memory-index.sqlite without creating memory-vectors.sqlite and supports strictly read-only legacy fallback', async () => {
+  it('consolidates vectors into avenlo-core.sqlite without creating memory-vectors.sqlite or memory-index.sqlite', async () => {
     const dir = await makeTempDir('avenlo-vec-unify-')
-    const legacyPath = join(dir, 'memory-vectors.sqlite')
     const vec1 = Array.from(new Float32Array([0.6, 0.8, 0]))
 
     const db1 = new MemoryRuntimeDb(dir)
-    const cache1 = createRuntimeVectorCache(db1, legacyPath)
+    const cache1 = createRuntimeVectorCache(db1)
     expect(cache1.saveEmbedding('card-1', 'rev-a', 'model-v1', vec1)).toBe(true)
     expect(cache1.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').get('card-1')).toEqual(vec1)
     // Revision / model mismatch returns empty
@@ -101,42 +99,22 @@ describe('memory boost optimizations', () => {
     cache1.close()
     db1.close()
 
-    // memory-index.sqlite MUST exist as a regular file and memory-vectors.sqlite MUST NOT be created
-    expect((await stat(join(dir, 'memory-index.sqlite'))).isFile()).toBe(true)
-    await expect(stat(legacyPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    // Single authoritative avenlo-core.sqlite MUST exist and legacy secondary SQLite files MUST NOT be created
+    expect((await stat(resolveCoreDbPath(dir))).isFile()).toBe(true)
+    await expect(stat(join(dir, 'memory-vectors.sqlite'))).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(join(dir, 'memory-index.sqlite'))).rejects.toMatchObject({ code: 'ENOENT' })
 
-    // Reopen memory-index.sqlite -> vector persists
+    // Reopen avenlo-core.sqlite -> vector persists
     const db2 = new MemoryRuntimeDb(dir)
-    const cache2 = createRuntimeVectorCache(db2, legacyPath)
+    const cache2 = createRuntimeVectorCache(db2)
     expect(cache2.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').get('card-1')).toEqual(vec1)
     cache2.resetModel('model-v1')
     expect(cache2.load([{ id: 'card-1', revision: 'rev-a' }], 'model-v1').size).toBe(0)
     cache2.close()
     db2.close()
-
-    // Seed a non-WAL (DELETE journal mode) legacy memory-vectors.sqlite and verify read-only load()
-    // creates ZERO -wal/-shm sidecars and leaves file mtime/size untouched (Plan-mode zero-disk-write)
-    const legacy = new VectorCache(legacyPath)
-    expect(legacy.saveEmbedding('legacy-card', 'rev-legacy', 'model-legacy', [1, 0, 0])).toBe(true)
-    legacy.close()
-    const switchToDelete = new DatabaseSync(legacyPath)
-    switchToDelete.exec('PRAGMA journal_mode = DELETE;')
-    switchToDelete.close()
-    const legacyStatBefore = await stat(legacyPath)
-
-    const db3 = new MemoryRuntimeDb(dir)
-    const cache3 = createRuntimeVectorCache(db3, legacyPath)
-    expect(cache3.load([{ id: 'legacy-card', revision: 'rev-legacy' }], 'model-legacy').get('legacy-card')).toEqual([1, 0, 0])
-    cache3.close()
-    db3.close()
-    const legacyStatAfter = await stat(legacyPath)
-    expect(legacyStatAfter.size).toBe(legacyStatBefore.size)
-    expect(legacyStatAfter.mtimeMs).toBe(legacyStatBefore.mtimeMs)
-    await expect(stat(`${legacyPath}-wal`)).rejects.toMatchObject({ code: 'ENOENT' })
-    await expect(stat(`${legacyPath}-shm`)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
-  it('removes memories.json write lock from format-2 recall, preserves Plan-mode zero-disk-write, and flushes dirty usage on teardown', async () => {
+  it('keeps recall free of full-ledger writes, preserves Plan-mode zero-disk-write, and flushes dirty usage into avenlo-core.sqlite on teardown', async () => {
     const dir = await makeTempDir('avenlo-recall-lockfree-')
     const store = await MemoryStore.open(dir)
     const sessionId = SessionId('sess-lockfree')
@@ -148,44 +126,35 @@ describe('memory boost optimizations', () => {
     }, { sessionId })
     expect(created.record).toBeDefined()
     const recordId = created.record!.id
-    const memoriesPath = join(dir, 'memories.json')
-    const rawBeforeRecall = await readFile(memoriesPath, 'utf8')
+    await expect(stat(join(dir, 'memories.json'))).rejects.toMatchObject({ code: 'ENOENT' })
 
     // Plan Mode (readOnly: true as 6th arg) MUST NOT increment useCount or dirty usage stats
     const planOutcome = await store.recallDetailed('早上喝美式咖啡', { sessionId }, undefined, 5, undefined, { readOnly: true })
     expect(planOutcome.records.map(r => r.id)).toContain(recordId)
     expect(store.get(recordId)?.useCount).toBe(0)
 
-    // Hold the ACTUAL memories.json file lock while running normal recallDetailed:
-    // if recall tried to acquire withFileLock(memories.json), this would deadlock!
-    const recallOutcome = await withFileLock(memoriesPath, async () => {
-      return store.recallDetailed('早上喝美式咖啡', { sessionId })
-    })
+    const recallOutcome = await store.recallDetailed('早上喝美式咖啡', { sessionId })
     expect(recallOutcome.records.map(r => r.id)).toContain(recordId)
     expect(recallOutcome.records[0]?.useCount).toBe(1)
     expect(store.get(recordId)?.useCount).toBe(1)
 
-    // memories.json on disk is STILL untouched (stats stored in memory-index.sqlite)
-    expect(await readFile(memoriesPath, 'utf8')).toBe(rawBeforeRecall)
+    // Primary memories table row useCount stays untouched until explicit flush (stats buffered in memory_cards)
+    expect(readCoreMemoryDoc(dir).memories.records.find(r => r.id === recordId)?.useCount).toBe(0)
 
-    // Reopening hydrates derived useCount from memory-index.sqlite immediately
+    // Reopening hydrates derived useCount from memory_cards in avenlo-core.sqlite immediately
     store.close()
     const reopened = await MemoryStore.open(dir)
     expect(reopened.get(recordId)?.useCount).toBe(1)
 
-    // Calling flushDirtyUsageStats when clean is a no-op (does not rewrite memories.json)
-    await reopened.flushDirtyUsageStats()
-    expect(await readFile(memoriesPath, 'utf8')).toBe(rawBeforeRecall)
+    // Calling flushDirtyUsageStats when clean is a no-op
+    expect(await reopened.flushDirtyUsageStats()).toBe(0)
 
-    // Trigger another recall (marks dirty), then flushDirtyUsageStats persists into memories.json
+    // Trigger another recall (marks dirty), then flushDirtyUsageStats persists into memories table
     await reopened.recallDetailed('早上喝美式咖啡', { sessionId })
     expect(reopened.get(recordId)?.useCount).toBe(2)
     await reopened.flushDirtyUsageStats()
-    const rawAfterFlush = JSON.parse(await readFile(memoriesPath, 'utf8')) as {
-      records: { id: string; useCount: number }[]
-    }
-    expect(rawAfterFlush.records.find(r => r.id === recordId)?.useCount).toBe(2)
     reopened.close()
+    expect(readCoreMemoryDoc(dir).memories.records.find(r => r.id === recordId)?.useCount).toBe(2)
   })
 
   it('freezes root-session <core_memory> prefix across pure mid-session additions, purges forgotten plaintext immediately, emits zero-plaintext <memory_invalidation>, and refreshes after compaction', async () => {
@@ -460,25 +429,17 @@ describe('memory boost optimizations', () => {
     // Re-flushing storeB should flush 0 (ghost dirty ID was pruned!)
     expect(await storeB.flushDirtyUsageStats()).toBe(0)
 
-    // 4. Concurrent lock-free recall while memories.json lock is held by flushDirtyUsageStats does NOT drop the new dirty increment!
+    // 4. Concurrent recall + flushDirtyUsageStats persists every increment cleanly in avenlo-core.sqlite
     await storeA.recallDetailed('性能压测', { sessionId: sid }) // count -> 3
     expect(storeA.get(id1)?.useCount).toBe(3)
-    const memoriesPath = join(dir, 'memories.json')
-    let flushPromise!: Promise<number>
-    await withFileLock(memoriesPath, async () => {
-      flushPromise = storeA.flushDirtyUsageStats()
-      // Give flush a tick to queue on the lock, then perform a concurrent lock-free recall!
-      await new Promise(resolve => setTimeout(resolve, 20))
-      await storeA.recallDetailed('性能压测', { sessionId: sid }) // count -> 4
-    })
+    const flushPromise = storeA.flushDirtyUsageStats()
+    await storeA.recallDetailed('性能压测', { sessionId: sid }) // count -> 4
     await flushPromise
     // Second flush MUST still persist count = 4 (proving dirty flag was NOT prematurely cleared!)
     await storeA.flushDirtyUsageStats()
-    const diskDoc = JSON.parse(await readFile(memoriesPath, 'utf8')) as { records: { id: string; useCount: number }[] }
-    expect(diskDoc.records.find(r => r.id === id1)?.useCount).toBe(4)
-
     storeA.close()
     storeB.close()
+    expect(readCoreMemoryDoc(dir).memories.records.find(r => r.id === id1)?.useCount).toBe(4)
   })
 
   it('preserves Turn 2 <memory_invalidation> and <memory_update> visibility in Turn 3+ requests without duplicating events, resolves chained B -> B2 -> B3, drops added-then-forgotten C, and catches out-of-scope moves via view', async () => {
@@ -663,55 +624,39 @@ describe('memory boost optimizations', () => {
     expect(newEventsTurn5).not.toContain('<memory_update>')
   })
 
-  it('closes legacy read-only SQLite handle per load so deleteEmbedding, resetModel, and Windows file deletion never hit SQLITE_BUSY or EBUSY', async () => {
+  it('releases pooled avenlo-core.sqlite handles cleanly on close so deleteEmbedding, resetModel, and Windows file deletion never hit SQLITE_BUSY or EBUSY', async () => {
     const dir = await makeTempDir('avenlo-legacy-handle-')
-    const legacyPath = join(dir, 'memory-vectors.sqlite')
-    const legacy = new VectorCache(legacyPath)
-    expect(legacy.saveEmbedding('legacy-a', 'rev-a', 'model-legacy', [1, 0, 0])).toBe(true)
-    expect(legacy.saveEmbedding('legacy-b', 'rev-b', 'model-legacy', [0, 1, 0])).toBe(true)
-    legacy.close()
-    const switchToDelete = new DatabaseSync(legacyPath)
-    switchToDelete.exec('PRAGMA journal_mode = DELETE;')
-    switchToDelete.close()
-    const statBefore = await stat(legacyPath)
-
+    const coreDbPath = resolveCoreDbPath(dir)
     const runtimeDb = new MemoryRuntimeDb(dir)
-    const cache = createRuntimeVectorCache(runtimeDb, legacyPath)
+    const cache = createRuntimeVectorCache(runtimeDb)
     try {
-      // Read-only fallback hits both vectors without mutating legacy DELETE-mode file or spawning sidecars
+      expect(cache.saveEmbedding('vec-a', 'rev-a', 'model-core', [1, 0, 0])).toBe(true)
+      expect(cache.saveEmbedding('vec-b', 'rev-b', 'model-core', [0, 1, 0])).toBe(true)
       const hits = cache.load(
-        [{ id: 'legacy-a', revision: 'rev-a' }, { id: 'legacy-b', revision: 'rev-b' }],
-        'model-legacy',
+        [{ id: 'vec-a', revision: 'rev-a' }, { id: 'vec-b', revision: 'rev-b' }],
+        'model-core',
       )
-      expect(hits.get('legacy-a')).toEqual([1, 0, 0])
-      expect(hits.get('legacy-b')).toEqual([0, 1, 0])
-      const statAfterRead = await stat(legacyPath)
-      expect(statAfterRead.size).toBe(statBefore.size)
-      expect(statAfterRead.mtimeMs).toBe(statBefore.mtimeMs)
-      await expect(stat(`${legacyPath}-wal`)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(hits.get('vec-a')).toEqual([1, 0, 0])
+      expect(hits.get('vec-b')).toEqual([0, 1, 0])
 
-      // Without closing cache first, deleteEmbedding MUST succeed (no SQLITE_BUSY from an open legacyReader)
-      cache.deleteEmbedding('legacy-a')
+      cache.deleteEmbedding('vec-a')
       const afterDelete = cache.load(
-        [{ id: 'legacy-a', revision: 'rev-a' }, { id: 'legacy-b', revision: 'rev-b' }],
-        'model-legacy',
+        [{ id: 'vec-a', revision: 'rev-a' }, { id: 'vec-b', revision: 'rev-b' }],
+        'model-core',
       )
-      expect(afterDelete.has('legacy-a')).toBe(false)
-      expect(afterDelete.get('legacy-b')).toEqual([0, 1, 0])
+      expect(afterDelete.has('vec-a')).toBe(false)
+      expect(afterDelete.get('vec-b')).toEqual([0, 1, 0])
 
-      // Without closing cache first, resetModel MUST succeed cleanly
-      cache.resetModel('model-legacy')
-      expect(cache.load([{ id: 'legacy-b', revision: 'rev-b' }], 'model-legacy').size).toBe(0)
-
-      // Deleting legacy file while cache is still open MUST NOT throw EBUSY on Windows
-      await rm(legacyPath, { force: true })
-      await rm(`${legacyPath}-wal`, { force: true })
-      await rm(`${legacyPath}-shm`, { force: true })
-      expect(cache.load([{ id: 'legacy-b', revision: 'rev-b' }], 'model-legacy').size).toBe(0)
+      cache.resetModel('model-core')
+      expect(cache.load([{ id: 'vec-b', revision: 'rev-b' }], 'model-core').size).toBe(0)
     } finally {
       cache.close()
       runtimeDb.close()
+      closeCoreDb(dir)
     }
+    await rm(coreDbPath, { force: true })
+    await rm(`${coreDbPath}-wal`, { force: true })
+    await rm(`${coreDbPath}-shm`, { force: true })
   })
 
   it('does not lose deltas when pre-step is rejected, aligns Turn-1 budget with <recent_memory>, drains >8 invalidations & >6 updates, keeps truncated long deltas recallable, and labels correct->undo accurately', async () => {
@@ -793,7 +738,7 @@ describe('memory boost optimizations', () => {
 
     // Verify listActiveCoreCandidates uses the exact same core budget as renderStableContextSnapshot
     // even when <recent_memory> consumes part of maxRecentBytes.
-    const storeDir = join(home, 'avenlo', 'memory')
+    const storeDir = join(home, 'avenlo')
     const directStore = await MemoryStore.open(storeDir)
     try {
       const snapDirect = directStore.renderStableContextSnapshot(agent.session.id, new Set(), { sessionId: agent.session.id }, 1200)

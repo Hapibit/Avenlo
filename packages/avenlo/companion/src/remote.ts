@@ -2,7 +2,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { SessionId } from '@deepseek-ai/dsh-session'
 import type { CompanionStore } from './store.ts'
 import type { PersonaRecord, PersonaUpdate, CompanionSnapshot, GrowthId, GrowthUpdate, PersonaBaseline, GrowthEvolutionResult, GrowthEvolutionScope } from './types.ts'
 import { checkGrowthRetention } from './growth-retention.ts'
@@ -17,9 +16,30 @@ import type {
   CompanionLifeHeroSnapshot,
   CompanionLifestyleView,
   LifeHistoryTarget,
+  PersonaTreeView,
 } from './types.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
-import type { AttentionEscalation } from './attention-gate.ts'
+import type { CrossSurfaceGrowthCoordinator } from './cross-surface-growth.ts'
+import type { AttentionEscalation } from './attention-arbiter.ts'
+import {
+  acknowledgeEscalationOp,
+  clearUserRhythmOp,
+  getUserRhythmSummaryOp,
+  listEscalationsOp,
+  recordLearningSignalOp,
+} from './remote-ops.ts'
+import {
+  addPersonalTodoOp,
+  listPersonalTodosOp,
+  removePersonalTodoOp,
+  togglePersonalTodoOp,
+  updatePersonalTodoOp,
+  type PersonalTodoCreateInput,
+  type PersonalTodoPatch,
+  type PersonalTodoRecord,
+} from './personal-todo-service.ts'
+import type { UserRhythmStore } from './user-rhythm-store.ts'
+import type { CompanionUserRhythmSummary } from './types.ts'
 import { emitCompanionUpdated } from './events.ts'
 import { findIdleRootAgent, isAbortSignalLike, pickDefined, resolveDualSessionSignalArgs } from './shared.ts'
 
@@ -66,6 +86,8 @@ export class CompanionUiRemote extends TypertRemoteService {
     private readonly generation?: CompanionGenerationBridge,
     private readonly scheduler?: CompanionLifeScheduler,
     private readonly readSharedMemoryCount?: (now?: number) => number,
+    private readonly rhythmStore?: UserRhythmStore,
+    private readonly crossSurfaceGrowth?: CrossSurfaceGrowthCoordinator,
   ) {
     super(ctx, 'avenloCompanionUi', { namespace: 'avenloCompanion' })
     const offEscalation = ctx.on('avenlo/attention-escalation-changed', () => {
@@ -83,12 +105,7 @@ export class CompanionUiRemote extends TypertRemoteService {
    */
   @Remote
   persona(signal: AbortSignal): PersonaRecord {
-    const principalKind: string | undefined = this.ctx.invocation?.peer.principal.kind
-    if (principalKind !== undefined && principalKind !== 'owner') {
-      throw new Error('companion: 仅拥有者的用户界面调用可修改全局设定。')
-    }
-    this.lifetime.throwIfAborted()
-    signal.throwIfAborted()
+    this.globalControl(signal)
     return this.store.persona()
   }
 
@@ -98,12 +115,7 @@ export class CompanionUiRemote extends TypertRemoteService {
    */
   @Remote
   globalCurrent(signal: AbortSignal): { persona: PersonaRecord; current: CompanionSnapshot } {
-    const principalKind: string | undefined = this.ctx.invocation?.peer.principal.kind
-    if (principalKind !== undefined && principalKind !== 'owner') {
-      throw new Error('companion: 仅拥有者的用户界面调用可修改全局设定。')
-    }
-    this.lifetime.throwIfAborted()
-    signal.throwIfAborted()
+    this.globalControl(signal)
     return { persona: this.store.persona(), current: this.store.snapshot() }
   }
 
@@ -153,7 +165,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     this.globalControl(resolved.signal)
     const now = Date.now()
     const sharedMemoryCount = this.readSharedMemoryCount?.(now)
-    return Promise.resolve(this.store.lifeHeroSnapshot(resolved.sessionId, now, sharedMemoryCount))
+    return Promise.resolve(this.store.lifeHeroSnapshot(resolved.sessionId, now, sharedMemoryCount, this.scheduler?.status(now)))
   }
 
   /**
@@ -186,8 +198,9 @@ export class CompanionUiRemote extends TypertRemoteService {
       let timer: ReturnType<typeof setTimeout> | undefined
       const changeWait = this.waitForChange(version, raceSignal)
       changeWait.catch((error: unknown) => {
-        // Handled via Promise.race when combined aborts; log only at debug when timer wins and stepAbort cleans up.
-        console.debug('[avenlo-companion] watch stream step aborted:', error instanceof Error ? error.name : error)
+        if (!raceSignal.aborted) {
+          this.ctx.logger.debug('[avenlo-companion] watch stream step error: %s', error instanceof Error ? error.name : String(error))
+        }
       })
       try {
         await Promise.race([
@@ -202,6 +215,7 @@ export class CompanionUiRemote extends TypertRemoteService {
         stepAbort.abort()
       }
     }
+    combined.throwIfAborted()
   }
 
   /** Follow committed changes to visible companion settings and status.
@@ -227,6 +241,10 @@ export class CompanionUiRemote extends TypertRemoteService {
     combined.throwIfAborted()
     if (this.ctx.invocation?.peer.principal.kind !== 'owner') throw new Error('companion: 仅拥有者的用户界面调用可修改全局设定。')
     return combined
+  }
+
+  private resolveOwnerSignal(signal?: AbortSignal): AbortSignal {
+    return this.globalControl(isAbortSignalLike(signal) ? signal : (this.ctx.invocation?.signal ?? new AbortController().signal))
   }
 
   /** 用户读取角色日记/复盘/承诺/日程；不唤醒模型或新增资料。
@@ -349,6 +367,7 @@ export class CompanionUiRemote extends TypertRemoteService {
       { human: true },
       combined,
     )
+    if (enabled) this.scheduler?.clearBootGrace()
     await this.scheduler?.sync(combined)
     this.publish()
     return normalizeAutoScheduleSettings(
@@ -401,9 +420,14 @@ export class CompanionUiRemote extends TypertRemoteService {
   @Remote
   async savePersona(update: PersonaUpdate, expected: Pick<PersonaRecord, 'name' | 'description' | 'style'>, signal: AbortSignal): Promise<{ persona: PersonaRecord }> {
     const combined = this.globalControl(signal)
+    const prevPreset = this.store.currentVibePreset()
+    const prevProactivity = this.store.proactivity()
     await this.store.updatePersona(update, combined, expected)
     this.publish()
     emitCompanionUpdated(this.ctx, 'persona')
+    if (prevPreset !== this.store.currentVibePreset() || prevProactivity !== this.store.proactivity()) {
+      emitCompanionUpdated(this.ctx, 'vibe')
+    }
     return { persona: this.store.persona() }
   }
 
@@ -464,6 +488,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     this.publish()
     const committed = this.store.silent()
     this.ctx.emit('avenlo/silent-changed', committed)
+    if (!committed) this.ctx.emit('avenlo/panic-silent', false)
     if (!committed && (prevPreset === 'focus-silent' || (prevProactivity === 0 && this.store.proactivity() !== 0))) {
       emitCompanionUpdated(this.ctx, 'vibe')
     }
@@ -547,11 +572,7 @@ export class CompanionUiRemote extends TypertRemoteService {
   }
 
   private control(agent: Agent, signal: AbortSignal): AbortSignal {
-    const principalKind: string | undefined = this.ctx.invocation?.peer.principal.kind
-    if (principalKind !== undefined && principalKind !== 'owner') {
-      throw new Error('companion: 仅拥有者的用户界面调用可修改全局设定。')
-    }
-    const combined = AbortSignal.any([this.lifetime, signal]); combined.throwIfAborted()
+    const combined = this.globalControl(signal)
     const agents = this.ctx.get('agents')
     if (agents?.get(agent.id) !== agent || !agents.roots().includes(agent)) throw new Error('companion: 请选择当前主会话。')
     return combined
@@ -628,6 +649,38 @@ export class CompanionUiRemote extends TypertRemoteService {
     return this.generation.evolveGrowth(agent, scope, combined)
   }
 
+  /**
+   * 拥有者配置跨端自动成长演化开关与触发轮数阈值（自动夹紧至 `10..500` 整数）。
+   * @param enabled - 是否开启跨端对话累计自动成长演化。
+   * @param everyTurns - 累计触发轮数阈值（默认 30，夹紧 10..500）。
+   * @param signal - 请求取消信号。
+   * @returns 已持久化的自动演化开关与夹紧后的轮数阈值。
+   */
+  @Remote
+  async setGlobalGrowthAutoEvolution(
+    enabled: boolean,
+    everyTurns: number,
+    signal: AbortSignal,
+  ): Promise<{ readonly growthAutoEvolveEnabled: boolean; readonly growthAutoEvolveEvery: number }> {
+    const combined = this.resolveOwnerSignal(signal)
+    const committed = await this.store.setGrowthAutoEvolution(enabled, everyTurns, combined)
+    this.publish()
+    emitCompanionUpdated(this.ctx, 'growth')
+    return committed
+  }
+
+  /**
+   * 无需选中或打开任何桌面会话，跨端整合 QQ 主人私聊、全局活跃主人记忆与活体桌面根会话执行一次真实成长演化。
+   * @param signal - 演化取消信号。
+   * @returns 本次跨端演化实际落盘的成长特征与统计。
+   */
+  @Remote
+  async requestGlobalGrowthEvolution(signal: AbortSignal): Promise<GrowthEvolutionResult> {
+    const combined = this.resolveOwnerSignal(signal)
+    if (this.crossSurfaceGrowth === undefined) throw new Error('companion: 跨端成长演化服务不可用。')
+    return this.crossSurfaceGrowth.evolveGlobal(combined)
+  }
+
   /** 用户读取唯一人设、已回落心情、生理和当前会话姿态，不改变事件时间或配置。
    * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
    * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
@@ -667,13 +720,8 @@ export class CompanionUiRemote extends TypertRemoteService {
     signal?: AbortSignal,
   ): Promise<void> {
     const combined = this.globalControl(signal ?? this.ctx.invocation?.signal ?? new AbortController().signal)
-    const beforeSilent = this.store.silent()
     await this.store.setVibePreset(preset, combined)
     this.publish()
-    const afterSilent = this.store.silent()
-    if (afterSilent !== beforeSilent) {
-      this.ctx.emit('avenlo/silent-changed', afterSilent)
-    }
     emitCompanionUpdated(this.ctx, 'vibe')
   }
 
@@ -701,30 +749,13 @@ export class CompanionUiRemote extends TypertRemoteService {
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
-    const trimmedSession = typeof sessionId === 'string' ? sessionId.trim() : ''
-    if (!trimmedSession) return Promise.resolve({ recorded: false })
-    try {
-      this.assertLiveRootSession(trimmedSession)
-    } catch (error: unknown) {
-      if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) throw error
-      this.ctx.logger.debug('companion: recordLearningSignal skipped inactive root session %s: %s', trimmedSession, error)
-      return Promise.resolve({ recorded: false })
-    }
-    const stored = this.store.recordLearningSignal(SessionId(trimmedSession), {
-      kind, topic, ...pickDefined({ title, detail }),
-    })
-    if (stored !== undefined) {
-      this.publish()
-      emitCompanionUpdated(this.ctx, 'learning')
-    }
-    return Promise.resolve({ recorded: stored !== undefined })
+    return Promise.resolve(recordLearningSignalOp({
+      ctx: this.ctx, store: this.store, assertLiveRootSession: (id) => { this.assertLiveRootSession(id) },
+      publish: () => { this.publish() }, sessionId, kind, topic, title, detail,
+    }))
   }
 
-  /**
-   * 持久化用户选择的搭子教学风格偏好（默认 `'balanced'`）。
-   * @param style - 目标教学风格偏好。
-   * @param signal - 请求取消信号。
-   */
+  /** 持久化用户选择的搭子教学风格偏好（默认 `'balanced'`）。 */
   @Remote
   async setTeachingStyle(
     style: 'balanced' | 'analogy-first' | 'hands-on-lab' | 'concise-direct',
@@ -736,12 +767,7 @@ export class CompanionUiRemote extends TypertRemoteService {
     emitCompanionUpdated(this.ctx, 'persona')
   }
 
-  /**
-   * 只读列出 `AttentionGate` 中当前保留的结构化升级项；未挂载门控服务时安全返回空数组。
-   * @param sessionId - 可选会话标识；传入时仅返回该会话桶中的升级项。
-   * @param signal - 可选请求取消信号。
-   * @returns 当前未确认的结构化升级列表。
-   */
+  /** 只读列出 `AttentionGate` 中当前保留的结构化升级项；未挂载门控服务时安全返回空数组。 */
   @Remote
   listEscalations(
     sessionId?: string,
@@ -749,21 +775,10 @@ export class CompanionUiRemote extends TypertRemoteService {
   ): Promise<readonly Omit<AttentionEscalation, 'metadata'>[]> {
     const resolved = resolveDualSessionSignalArgs(sessionId, signal, this.ctx.invocation?.signal)
     this.globalControl(resolved.signal)
-    const gate = this.ctx.get('avenloAttentionGate')
-    if (gate === undefined || typeof gate.listEscalations !== 'function') {
-      return Promise.resolve([])
-    }
-    return Promise.resolve(
-      gate.listEscalations(resolved.sessionId).map(({ metadata: _metadata, ...rest }) => rest),
-    )
+    return Promise.resolve(listEscalationsOp(this.ctx, resolved.sessionId))
   }
 
-  /**
-   * 确认并消解指定的结构化升级项；未挂载门控服务或 ID 不存在时安全返回 `false`。
-   * @param id - 升级项唯一标识。
-   * @param signal - 可选请求取消信号。
-   * @returns 成功消解返回 `true`，否则返回 `false`。
-   */
+  /** 确认并消解指定的结构化升级项；未挂载门控服务或 ID 不存在时安全返回 `false`。 */
   @Remote
   acknowledgeEscalation(
     id: string,
@@ -773,17 +788,93 @@ export class CompanionUiRemote extends TypertRemoteService {
       ? signal
       : (this.ctx.invocation?.signal ?? new AbortController().signal)
     this.globalControl(resolvedSignal)
-    if (typeof id !== 'string' || id.trim().length === 0) {
-      return Promise.resolve(false)
-    }
-    const gate = this.ctx.get('avenloAttentionGate')
-    if (gate === undefined || typeof gate.acknowledgeEscalation !== 'function') {
-      return Promise.resolve(false)
-    }
-    const acknowledged = gate.acknowledgeEscalation(id.trim())
-    if (acknowledged) {
-      this.changed()
-    }
-    return Promise.resolve(acknowledged)
+    return Promise.resolve(acknowledgeEscalationOp(this.ctx, id, () => { this.changed() }))
+  }
+
+  /** 读取个人待办列表（优先 `avenloPetTodos`，未挂载时回退至 `avenlo-core.sqlite`）。 */
+  @Remote
+  async listPersonalTodos(signal?: AbortSignal): Promise<PersonalTodoRecord[]> {
+    return listPersonalTodosOp(this.ctx, this.store.coreDb(), this.resolveOwnerSignal(signal))
+  }
+
+  /** 新增一条个人待办并通知搭子界面刷新。 */
+  @Remote
+  async addPersonalTodo(input: PersonalTodoCreateInput, signal?: AbortSignal): Promise<PersonalTodoRecord> {
+    const created = await addPersonalTodoOp(this.ctx, this.store.coreDb(), input, this.resolveOwnerSignal(signal))
+    this.changed()
+    emitCompanionUpdated(this.ctx, 'life')
+    return created
+  }
+
+  /** 按乐观锁版本更新个人待办正文、期限或完成态。 */
+  @Remote
+  async updatePersonalTodo(
+    id: string,
+    patch: PersonalTodoPatch,
+    expectedUpdatedAt: number,
+    signal?: AbortSignal,
+  ): Promise<PersonalTodoRecord> {
+    const updated = await updatePersonalTodoOp(this.ctx, this.store.coreDb(), id, patch, expectedUpdatedAt, this.resolveOwnerSignal(signal))
+    this.changed()
+    emitCompanionUpdated(this.ctx, 'life')
+    return updated
+  }
+
+  /** 按乐观锁版本切换个人待办完成状态。 */
+  @Remote
+  async togglePersonalTodo(
+    id: string,
+    done: boolean,
+    expectedUpdatedAt: number,
+    signal?: AbortSignal,
+  ): Promise<PersonalTodoRecord> {
+    const updated = await togglePersonalTodoOp(this.ctx, this.store.coreDb(), id, done, expectedUpdatedAt, this.resolveOwnerSignal(signal))
+    this.changed()
+    emitCompanionUpdated(this.ctx, 'life')
+    return updated
+  }
+
+  /** 按乐观锁版本删除个人待办并写入墓碑。 */
+  @Remote
+  async removePersonalTodo(id: string, expectedUpdatedAt: number, signal?: AbortSignal): Promise<number> {
+    const removed = await removePersonalTodoOp(this.ctx, this.store.coreDb(), id, expectedUpdatedAt, this.resolveOwnerSignal(signal))
+    this.changed()
+    emitCompanionUpdated(this.ctx, 'life')
+    return removed
+  }
+
+  /** 只读获取 PersonaTree 三层成长树与 DualMem 主观洞察溯源健康视图。 */
+  @Remote
+  getPersonaTree(signal?: AbortSignal): PersonaTreeView {
+    this.resolveOwnerSignal(signal)
+    return this.store.personaTree()
+  }
+
+  /** 拥有者对 `needs_review` / `demoted` 成长条目执行确认（恢复 grounded）或移除。 */
+  @Remote
+  async resolveGrowthReview(
+    id: GrowthId,
+    action: 'confirm' | 'remove',
+    signal?: AbortSignal,
+  ): Promise<{ persona: PersonaRecord; tree: PersonaTreeView }> {
+    const combined = this.resolveOwnerSignal(signal)
+    await this.store.resolveGrowthReview(id, action, combined)
+    this.publish()
+    emitCompanionUpdated(this.ctx, 'growth')
+    return { persona: this.store.persona(), tree: this.store.personaTree() }
+  }
+
+  /** 只读获取近 7 天本地脱敏桌面活跃节律摘要（零窗口标题与隐私明文）。 */
+  @Remote
+  getUserRhythmSummary(signal?: AbortSignal): CompanionUserRhythmSummary {
+    this.resolveOwnerSignal(signal)
+    return getUserRhythmSummaryOp(this.rhythmStore)
+  }
+
+  /** 清空 SQLite `companion_rhythm_days` 与内存中的全部 7 天桌面节律缓存。 */
+  @Remote
+  async clearUserRhythm(signal?: AbortSignal): Promise<{ cleared: boolean; removedDays: number }> {
+    const combined = this.resolveOwnerSignal(signal)
+    return clearUserRhythmOp(this.ctx, this.store, this.rhythmStore, () => { this.changed() }, combined)
   }
 }

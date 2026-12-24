@@ -8,6 +8,9 @@ import { lstat, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-workspace'
+import { reportKnowledgeUnexpectedFallback } from './events.ts'
+
+const MISSING_WORKSPACE_ROOT_CODES = new Set(['ENOENT', 'ENOTDIR'])
 
 /**
  * Canonicalize a workspace directory path via `fs.realpath`, falling back to `path.resolve` when not yet on disk.
@@ -18,9 +21,9 @@ export async function canonicalWorkspaceRoot(rawPath: string): Promise<string> {
   const resolved = resolve(rawPath)
   try {
     return await realpath(resolved)
-  } catch (error) {
+  } catch (error: unknown) {
     // Non-existent directories keep deterministic path.resolve normalization until created.
-    void error
+    reportKnowledgeUnexpectedFallback('canonical-workspace-root', error, MISSING_WORKSPACE_ROOT_CODES, true)
     return resolved
   }
 }

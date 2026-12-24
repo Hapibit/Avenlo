@@ -449,7 +449,7 @@ export const ANAPHORIC_SENTENCE_START_RE = /^(?:其|该|此|上述|它|其中|�
 export const MD_HEADING_LINE_RE = /^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$/u
 export const GFM_DELIM_LINE_RE = /^\|?[\s:]*-{3,}[\s:]*(?:\|[\s:]*-{3,}[\s:]*)+\|?$/u
 export const ASCII_CONTEXT_WORD_RE = /[A-Za-z][A-Za-z0-9_-]*/gu
-export const HAN_CONTEXT_RUN_RE = /[\p{Script_Extensions=Han}]+/gu
+export const HAN_CONTEXT_RUN_RE = /[\p{Script=Han}]+/gu
 export const CLAUSE_SPLIT_RE = /[,，]|\s+(?:and|or|while|whereas)\s+|(?:以及|同时|且)/giu
 
 export function splitTextIntoSentences(text: string): TextSentenceSpan[] {

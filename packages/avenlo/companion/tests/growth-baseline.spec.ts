@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -10,34 +10,32 @@ import { TestSessionQueryEngine } from '../../../session-query/session-query/tes
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
 import { CompanionStore } from '../src/store.ts'
 import type { CompanionLifestyleView, PersonaRecord } from '../src/types.ts'
+import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
 })
 
 const signal = () => new AbortController().signal
 const pickBase = (persona: PersonaRecord) => ({ name: persona.name, description: persona.description, style: persona.style })
-const trackedFiles = ['persona.json', 'mood.json', 'vitals.json', 'body.json', 'physiology.json', 'life-settings.json', 'diary.json', 'promises.json', 'schedule.json']
+const trackedKeys = ['persona_base', 'mood', 'vitals', 'body', 'physiology', 'life_settings', 'schedule'] as const
 
-async function files(directory: string): Promise<[string, string | null][]> {
-  return Promise.all(trackedFiles.map(async (name) => {
-    try {
-      return [name, await readFile(join(directory, name), 'utf8')] as [string, string]
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [name, null] as [string, null]
-      throw error
-    }
-  }))
+function kvEntries(dbPath: string): [string, string | undefined][] {
+  const values = readKvSnapshot(dbPath, trackedKeys)
+  return trackedKeys.map((key, index) => [key, values[index]])
 }
 
 function tempRoot(prefix: string, root: string): void {
   cleanup.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + prefix)) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   })
@@ -47,8 +45,8 @@ async function storeFixture() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-growth-baseline-store-'))
   tempRoot('avenlo-growth-baseline-store-', root)
   vi.stubEnv('DSH_HOME', root)
-  const directory = join(root, 'avenlo', 'companion'), path = join(directory, 'persona.json')
-  return { root, directory, path, baselinePath: join(directory, 'persona-baseline.json'), store: await CompanionStore.open(path) }
+  const dbPath = join(root, 'avenlo', 'avenlo-core.sqlite')
+  return { root, dbPath, store: await CompanionStore.open(dbPath) }
 }
 
 it('saves, reads and restores a versioned persona baseline without touching growth, mood or vitals', async () => {
@@ -56,20 +54,19 @@ it('saves, reads and restores a versioned persona baseline without touching grow
   const h = await storeFixture(), session = SessionId('baseline-root')
   await h.store.attachSession(session)
   await h.store.setMood(session, { label: '专注', deltas: { energy: 0.2 }, reason: '基准保存测试' })
-  const original = h.store.persona(), base = pickBase(original), before = await files(h.directory)
+  const original = h.store.persona(), base = pickBase(original), before = kvEntries(h.dbPath)
   expect(await h.store.personaBaseline()).toBeNull()
   await expect(h.store.restorePersonaBaseline()).rejects.toThrow(/基准|baseline/)
   await h.store.savePersonaBaseline()
   expect(await h.store.personaBaseline()).toEqual(base)
-  expect(JSON.parse(await readFile(h.baselinePath, 'utf8'))).toEqual({ format: 1, baseline: base })
-  // Saving a baseline must not rewrite the persona or any affect file.
-  expect(await files(h.directory)).toEqual(before)
+  expect(JSON.parse(readKvSnapshot(h.dbPath, ['persona_baseline'])[0]!)).toEqual({ format: 1, baseline: base })
+  expect(kvEntries(h.dbPath)).toEqual(before)
 
   await h.store.addGrowth({ text: '跨会话时先复述目标', source: '隔离测试的模拟特征' })
   await h.store.updatePersona({ name: '后来名字', description: '后来描述', style: { sass: 2, custom: '后来风格' } })
   await h.store.setGrowthEnabled(false)
   const grown = h.store.persona(), mood = h.store.snapshot().mood, vitals = h.store.snapshot().vitals
-  const affect = (await files(h.directory)).filter(([name]) => name !== 'persona.json')
+  const affect = kvEntries(h.dbPath).filter(([key]) => key !== 'persona_base')
   const restored = await h.store.restorePersonaBaseline()
   expect(restored).toEqual(base)
   const after = h.store.persona()
@@ -78,27 +75,27 @@ it('saves, reads and restores a versioned persona baseline without touching grow
   expect(after.growthEnabled).toBe(false)
   expect(h.store.snapshot().mood).toEqual(mood)
   expect(h.store.snapshot().vitals).toEqual(vitals)
-  expect((await files(h.directory)).filter(([name]) => name !== 'persona.json')).toEqual(affect)
-  const reopened = await CompanionStore.open(h.path)
+  expect(kvEntries(h.dbPath).filter(([key]) => key !== 'persona_base')).toEqual(affect)
+  const reopened = await CompanionStore.open(h.dbPath)
   expect(reopened.persona()).toEqual(after)
   expect(await reopened.personaBaseline()).toEqual(base)
 })
 
 it('does not let a missing or corrupt baseline block startup or get overwritten', async () => {
   const h = await storeFixture()
-  expect(await (await CompanionStore.open(h.path)).personaBaseline()).toBeNull()
+  expect(await (await CompanionStore.open(h.dbPath)).personaBaseline()).toBeNull()
   const corrupt = '{"format":1,"baseline":'
-  await writeFile(h.baselinePath, corrupt)
-  const reopened = await CompanionStore.open(h.path)
-  const personaFile = await readFile(h.path, 'utf8')
+  writeRawKv(h.dbPath, 'persona_baseline', corrupt)
+  const reopened = await CompanionStore.open(h.dbPath)
+  const personaRaw = readKvSnapshot(h.dbPath, ['persona_base'])[0]
   await expect(reopened.personaBaseline()).rejects.toThrow()
   await expect(reopened.savePersonaBaseline()).rejects.toThrow()
   await expect(reopened.restorePersonaBaseline()).rejects.toThrow()
   const canceled = new AbortController()
   canceled.abort(new Error('baseline read canceled'))
   await expect(reopened.personaBaseline(canceled.signal)).rejects.toThrow('baseline read canceled')
-  expect(await readFile(h.baselinePath, 'utf8')).toBe(corrupt)
-  expect(await readFile(h.path, 'utf8')).toBe(personaFile)
+  expect(readKvSnapshot(h.dbPath, ['persona_baseline'])[0]).toBe(corrupt)
+  expect(readKvSnapshot(h.dbPath, ['persona_base'])[0]).toBe(personaRaw)
   expect(reopened.persona()).toEqual(h.store.persona())
 })
 
@@ -111,7 +108,7 @@ it('clears every growth entry while preserving the persona base and other state'
   await h.store.addGrowth({ text: '回答前先确认上下文', source: '隔离测试的模拟特征' })
   const before = h.store.persona(), base = pickBase(before), count = before.growth.length
   const mood = h.store.snapshot().mood, vitals = h.store.snapshot().vitals
-  const others = (await files(h.directory)).filter(([name]) => name !== 'persona.json')
+  const others = kvEntries(h.dbPath).filter(([key]) => key !== 'persona_base')
   expect(await h.store.clearGrowth()).toBe(count)
   const after = h.store.persona()
   expect(after.growth).toEqual([])
@@ -119,8 +116,8 @@ it('clears every growth entry while preserving the persona base and other state'
   expect(pickBase(after)).toEqual(base)
   expect(h.store.snapshot().mood).toEqual(mood)
   expect(h.store.snapshot().vitals).toEqual(vitals)
-  expect((await files(h.directory)).filter(([name]) => name !== 'persona.json')).toEqual(others)
-  expect((await CompanionStore.open(h.path)).persona().growth).toEqual([])
+  expect(kvEntries(h.dbPath).filter(([key]) => key !== 'persona_base')).toEqual(others)
+  expect((await CompanionStore.open(h.dbPath)).persona().growth).toEqual([])
 })
 
 class Adapter extends LlmAdapter {
@@ -180,14 +177,14 @@ async function remoteFixture(maxGrowthEntries?: number) {
   const first = await loop.create(SessionId('growth-root-a'), { provider: 'mock', model: 'mock' })
   const second = await loop.create(SessionId('growth-root-b'), { provider: 'mock', model: 'mock' })
   const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
-  const directory = join(root, 'avenlo', 'companion')
+  const dbPath = join(root, 'avenlo', 'avenlo-core.sqlite')
   const send = async (agent: typeof first, text: string, reply: string): Promise<void> => {
     adapter.reply(reply)
     agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
     await agent.whenIdle()
     expect(agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
   }
-  return { root, directory, ctx, provider, first, second, owner, send, adapter }
+  return { root, dbPath, ctx, provider, first, second, owner, send, adapter }
 }
 
 it('commits settings growth through the selected root turn and returns the persisted revision', async () => {
@@ -270,6 +267,7 @@ it('reports a failed peer without rolling back the selected root receipt', async
 
 it('rejects disabled growth before using the model and preserves the existing entries', async () => {
   const h = await remoteFixture()
+  await h.owner.addGrowth('先复述问题要点再展开', signal())
   const saved = h.owner.persona(signal()).growth
   const entry = saved[0]!
   const generate = vi.spyOn(h.first, 'tryGenerateEphemeral').mockResolvedValue({ kind: 'text', text: '- 不应写入' })
@@ -283,6 +281,7 @@ it('rejects disabled growth before using the model and preserves the existing en
 
 it('reports a generated trait as unretained when the only slot is pinned', async () => {
   const h = await remoteFixture(1)
+  await h.owner.addGrowth('唯一置顶的成长特征', signal())
   const entry = h.owner.persona(signal()).growth[0]!
   await h.owner.editGrowth(entry.id, { pinned: true }, signal())
   h.adapter.grow('对复杂问题先澄清范围')
@@ -317,7 +316,7 @@ it('exposes owner-only baseline save, read and restore while preserving growth',
   await h.owner.addGrowth('先确认目标再给出步骤', signal())
   await h.owner.savePersonaBaseline(signal())
   expect(await h.owner.personaBaseline(signal())).toEqual(base)
-  expect(JSON.parse(await readFile(join(h.directory, 'persona-baseline.json'), 'utf8'))).toEqual({ format: 1, baseline: base })
+  expect(JSON.parse(readKvSnapshot(h.dbPath, ['persona_baseline'])[0]!)).toEqual({ format: 1, baseline: base })
   await h.owner.savePersona({ name: '改名后' }, base, signal())
   await h.owner.setGlobalGrowthEnabled(false, signal())
   const growth = h.owner.persona(signal()).growth
@@ -334,7 +333,7 @@ it('exposes owner-only baseline save, read and restore while preserving growth',
   expect(restored.growth).toEqual(growth)
   expect(restored.growthEnabled).toBe(false)
   expect(await h.owner.personaBaseline(signal())).toEqual(base)
-  const reopened = await CompanionStore.open(join(h.directory, 'persona.json'))
+  const reopened = await CompanionStore.open(h.dbPath)
   expect(reopened.persona()).toEqual(restored)
   expect(await reopened.personaBaseline()).toEqual(base)
 })
@@ -356,30 +355,30 @@ it('streams only the companion desktop expression and follows owner silence chan
   await expect(waiting).rejects.toThrow('expression disconnected')
 })
 
-it('clears growth through the owner UI while leaving other companion files intact', async () => {
+it('clears growth through the owner UI while leaving other companion kv rows intact', async () => {
   const h = await remoteFixture()
   await h.owner.addGrowth('表达前先确认对方意图', signal())
   const before = h.owner.persona(signal()), base = pickBase(before)
-  const others = (await files(h.directory)).filter(([name]) => name !== 'persona.json')
+  const others = kvEntries(h.dbPath).filter(([key]) => key !== 'persona_base')
   const result = await h.owner.clearGrowth(signal())
   expect(result).toEqual({ removed: before.growth.length })
   const after = h.owner.persona(signal())
   expect(after.growth).toEqual([])
   expect(after.growthEnabled).toBe(true)
   expect(pickBase(after)).toEqual(base)
-  expect((await files(h.directory)).filter(([name]) => name !== 'persona.json')).toEqual(others)
-  expect((await CompanionStore.open(join(h.directory, 'persona.json'))).persona().growth).toEqual([])
+  expect(kvEntries(h.dbPath).filter(([key]) => key !== 'persona_base')).toEqual(others)
+  expect((await CompanionStore.open(h.dbPath)).persona().growth).toEqual([])
 })
 
 it('refuses every new growth and baseline mutation from a real non-owner invocation', async () => {
   const h = await remoteFixture()
   const guest = asPrincipal(h.ctx, { kind: 'growth-baseline-test-guest' }).avenloCompanionUi
-  const personaFile = await readFile(join(h.directory, 'persona.json'), 'utf8')
+  const personaRaw = readKvSnapshot(h.dbPath, ['persona_base'])[0]
   await expect(guest.personaBaseline(signal())).rejects.toThrow(/拥有者/)
   await expect(guest.savePersonaBaseline(signal())).rejects.toThrow(/拥有者/)
   await expect(guest.restorePersonaBaseline(signal())).rejects.toThrow(/拥有者/)
   await expect(guest.clearGrowth(signal())).rejects.toThrow(/拥有者/)
   await expect(guest.requestGrowthEvolution(h.first, 'all', signal())).rejects.toThrow(/拥有者/)
-  expect(await readFile(join(h.directory, 'persona.json'), 'utf8')).toBe(personaFile)
-  await expect(readFile(join(h.directory, 'persona-baseline.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(readKvSnapshot(h.dbPath, ['persona_base'])[0]).toBe(personaRaw)
+  expect(readKvSnapshot(h.dbPath, ['persona_baseline'])[0]).toBeUndefined()
 })

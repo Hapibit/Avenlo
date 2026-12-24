@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -11,11 +11,19 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { BODY_SOOTHE_INTIMACY_COOLDOWN_MS } from '../src/body-action-transition.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
+import { readKvSnapshot } from './fixtures/sqlite-test-helpers.ts'
 import type { CompanionSnapshot } from '../src/types.ts'
 
 const cleanup: (() => Promise<void>)[] = []
-afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose(); vi.restoreAllMocks(); vi.unstubAllEnvs() })
+afterEach(async () => {
+  closeAllCompanionCoreDbs()
+  for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+})
 class Adapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
   override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -43,8 +51,19 @@ async function fixture() {
     await agent.whenIdle()
     expect(agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind).toBe('completed')
   }
-  const current = (agent = a) => ctx.get('avenloCompanionUi')!.current(agent, new AbortController().signal).current
-  const files = async () => Promise.all(['persona.json', 'mood.json', 'vitals.json'].map(name => readFile(join(root, 'avenlo', 'companion', name), 'utf8')))
+  const peerSignal = new AbortController().signal
+  const ownerInvocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'current', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'vitals-runtime-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal: peerSignal, dispose: async () => {} },
+    signal: peerSignal,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  const ownerUi = ctx.extend({ invocation: ownerInvocation }).avenloCompanionUi
+  const current = (agent = a) => ownerUi.current(agent, new AbortController().signal).current
+  const files = () => Promise.resolve(readKvSnapshot(join(root, 'avenlo', 'avenlo-core.sqlite'), ['persona_base', 'mood', 'vitals']))
   return { root, ctx, provider, adapter, a, b, call, send, current, files }
 }
 function projected(request: GenerateOptions): CompanionSnapshot {

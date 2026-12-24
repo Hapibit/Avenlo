@@ -1,147 +1,33 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/promises'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
-import { z } from 'zod'
 import type { KnowledgeLibrarySummary, WorkspaceLibraryBinding } from '../types.ts'
 import { reportKnowledgeUnexpectedFallback } from '../events.ts'
 import { assertRealpathInsideWorkspace } from '../workspace.ts'
 import { isMissing } from './originals.ts'
+import {
+  KNOWLEDGE_LIBRARY_ID,
+  LEGACY_HASH_DIR_PATTERN,
+  STANDALONE_DIR_PATTERN,
+  defaultLibraryName,
+  emptyRegistry,
+  legacyWorkspaceStorageDir,
+  normalizeLibraryName,
+  readManifestSummary,
+  registrySchema,
+  type RagliteLibraryRecord,
+  type RegistryDocument,
+  type WorkspaceBindingRecord,
+} from './registry-helpers.ts'
 
-/** Pattern matching host-issued UUIDv4 independent library identifiers. */
-export const KNOWLEDGE_LIBRARY_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u
+export { KNOWLEDGE_LIBRARY_ID, legacyWorkspaceStorageDir, type RagliteLibraryRecord }
 
-const LEGACY_HASH_DIR_PATTERN = /^[a-f0-9]{64}$/u
-const STANDALONE_DIR_PATTERN = /^libraries\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u
-const MAX_LIBRARY_NAME_CHARS = 80
-
-const libraryRecordSchema = z.object({
-  id: z.string().regex(KNOWLEDGE_LIBRARY_ID),
-  name: z.string().min(1).max(MAX_LIBRARY_NAME_CHARS),
-  storageDir: z.string().refine(
-    value => LEGACY_HASH_DIR_PATTERN.test(value) || STANDALONE_DIR_PATTERN.test(value),
-    'Invalid library storage directory',
-  ),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  legacyWorkspaceId: z.string().optional(),
-  legacyWorkspaceRoot: z.string().optional(),
-  linkedFolders: z.array(z.string()).optional(),
-})
-
-const workspaceBindingSchema = z.object({
-  mode: z.enum(['global', 'custom']).optional(),
-  attachedLibraryIds: z.array(z.string().regex(KNOWLEDGE_LIBRARY_ID)),
-  defaultLibraryId: z.string().regex(KNOWLEDGE_LIBRARY_ID).nullable(),
-})
-
-const registrySchema = z.object({
-  version: z.literal(1),
-  initialized: z.boolean().optional(),
-  libraries: z.record(z.string(), libraryRecordSchema),
-  workspaceBindings: z.record(z.string(), workspaceBindingSchema),
-})
-
-const legacyManifestSummarySchema = z.object({
-  version: z.literal(1),
-  workspaceId: z.string(),
-  workspaceRoot: z.string(),
-  lastSyncedAt: z.string().nullable(),
-  files: z.array(z.object({
-    status: z.string(),
-    chunkCount: z.number().int().nonnegative(),
-  })),
-})
-
-/** Persistent metadata record describing one standalone RAGLite library. */
-export interface RagliteLibraryRecord {
-  readonly id: string
-  readonly name: string
-  readonly storageDir: string
-  readonly createdAt: string
-  readonly updatedAt: string
-  readonly legacyWorkspaceId?: string | undefined
-  readonly legacyWorkspaceRoot?: string | undefined
-  readonly linkedFolders?: readonly string[] | undefined
-}
-
-type LibraryRecord = z.infer<typeof libraryRecordSchema>
-type WorkspaceBindingRecord = z.infer<typeof workspaceBindingSchema>
-type RegistryDocument = z.infer<typeof registrySchema>
-
-function emptyRegistry(): RegistryDocument {
-  return { version: 1, libraries: {}, workspaceBindings: {} }
-}
-
-function collapseControlWhitespace(text: string): string {
-  return text.replace(/\p{Cc}+/gu, ' ').trim()
-}
-
-/**
- * Validate and normalize a user-supplied independent library display name.
- * @param raw - Raw library name supplied by the owner UI or workspace metadata.
- * @returns Trimmed, control-character-free library name within the character limit.
- */
-function normalizeLibraryName(raw: string): string {
-  const collapsed = collapseControlWhitespace(raw)
-  if (collapsed.length === 0 || collapsed.length > MAX_LIBRARY_NAME_CHARS) {
-    throw new Error(`knowledge: 资料库名称须为 1–${MAX_LIBRARY_NAME_CHARS} 个字符。`)
-  }
-  return collapsed
-}
-
-function defaultLibraryName(workspaceTitle: string | undefined, workspaceRoot: string, workspaceId: string): string {
-  const fromTitle = workspaceTitle === undefined ? '' : collapseControlWhitespace(workspaceTitle)
-  if (fromTitle.length > 0 && fromTitle.length <= MAX_LIBRARY_NAME_CHARS) return fromTitle
-  const fromFolder = collapseControlWhitespace(basename(workspaceRoot))
-  if (fromFolder.length > 0 && fromFolder.length <= MAX_LIBRARY_NAME_CHARS) return fromFolder
-  return `默认资料库 (${workspaceId.slice(0, 8)})`
-}
-
-/**
- * Compute the legacy per-workspace RAGLite directory hash preserved for zero-reindex migration.
- * @param workspaceId - Registered workspace identifier.
- * @param workspaceRoot - Canonical absolute workspace root path.
- * @returns 64-hex-character SHA-256 directory name used by legacy RAGLite stores.
- */
-export function legacyWorkspaceStorageDir(workspaceId: string, workspaceRoot: string): string {
-  return createHash('sha256').update(JSON.stringify([workspaceId, workspaceRoot])).digest('hex')
-}
-
-async function readManifestSummary(libraryDir: string): Promise<{
-  readonly fileCount: number
-  readonly indexedFileCount: number
-  readonly totalChunks: number
-  readonly lastSyncedAt: string | null
-  readonly workspaceId?: string
-  readonly workspaceRoot?: string
-} | null> {
-  try {
-    const raw = await readFile(join(libraryDir, 'originals.json'), 'utf8')
-    const parsed = legacyManifestSummarySchema.safeParse(JSON.parse(raw))
-    if (!parsed.success) return null
-    const { files, lastSyncedAt, workspaceId, workspaceRoot } = parsed.data
-    let indexedFileCount = 0
-    let totalChunks = 0
-    for (const file of files) {
-      if (file.status === 'indexed') {
-        indexedFileCount += 1
-        totalChunks += file.chunkCount
-      }
-    }
-    return {
-      fileCount: files.length,
-      indexedFileCount,
-      totalChunks,
-      lastSyncedAt,
-      workspaceId,
-      workspaceRoot,
-    }
-  } catch (error) {
-    if (isMissing(error)) return null
-    return null
-  }
+/** Options controlling workspace library binding resolution under privacy lenses. */
+export interface EnsureWorkspaceBindingOptions {
+  /** When `false`, disables cross-workspace `mode: 'global'` auto-attachment and keeps only workspace-bound libraries. */
+  readonly allowGlobalAutoAttach?: boolean
 }
 
 /**
@@ -264,22 +150,81 @@ export class RagliteLibraryRegistry {
     return merged
   }
 
+  private isWorkspaceExclusiveLibrary(
+    doc: RegistryDocument,
+    workspaceId: string,
+    legacyStorageDir: string | undefined,
+    lib: RagliteLibraryRecord,
+  ): boolean {
+    if (lib.legacyWorkspaceId !== undefined && lib.legacyWorkspaceId !== workspaceId) return false
+    if (LEGACY_HASH_DIR_PATTERN.test(lib.storageDir)) {
+      const matchesOwnLegacy = legacyStorageDir !== undefined
+        ? lib.storageDir === legacyStorageDir
+        : lib.legacyWorkspaceId === workspaceId
+      if (!matchesOwnLegacy) return false
+    }
+    for (const [otherWs, otherBinding] of Object.entries(doc.workspaceBindings)) {
+      if (otherWs !== workspaceId && otherBinding.attachedLibraryIds.includes(lib.id)) {
+        return false
+      }
+    }
+    return true
+  }
+
   private resolveBindingUnlocked(
     current: RegistryDocument,
     workspaceId: string,
     workspaceRoot?: string,
     workspaceTitle?: string,
     knownTitleByWorkspace?: ReadonlyMap<string, string>,
+    allowGlobalAutoAttach = true,
   ): { readonly resolved: WorkspaceBindingRecord; readonly dirty: boolean; readonly notify: null | undefined } {
     let dirty = false
     let notify: null | undefined
-    if (Object.keys(current.libraries).length > 0 && current.initialized !== true) {
+    if (allowGlobalAutoAttach && Object.keys(current.libraries).length > 0 && current.initialized !== true) {
       current.initialized = true
       dirty = true
     }
     const currentBinding = current.workspaceBindings[workspaceId]
+    const legacyStorageDir = workspaceRoot !== undefined
+      ? legacyWorkspaceStorageDir(workspaceId, workspaceRoot)
+      : undefined
     let resolved: WorkspaceBindingRecord
-    if (currentBinding?.mode === 'custom') {
+    if (!allowGlobalAutoAttach) {
+      if (currentBinding !== undefined && currentBinding.mode !== 'global') {
+        const normalized = this.normalizeBinding(current, currentBinding)
+        const isolatedIds = normalized.attachedLibraryIds.filter((id) => {
+          const lib = current.libraries[id]
+          return lib !== undefined && this.isWorkspaceExclusiveLibrary(current, workspaceId, legacyStorageDir, lib)
+        })
+        const preservedDefault = normalized.defaultLibraryId !== null && isolatedIds.includes(normalized.defaultLibraryId)
+          ? normalized.defaultLibraryId
+          : (isolatedIds[0] ?? null)
+        resolved = {
+          mode: 'custom',
+          attachedLibraryIds: isolatedIds,
+          defaultLibraryId: preservedDefault,
+        }
+      } else {
+        const isLegacyMatch = (lib: RagliteLibraryRecord) =>
+          ((legacyStorageDir !== undefined && lib.storageDir === legacyStorageDir) || lib.legacyWorkspaceId === workspaceId)
+          && this.isWorkspaceExclusiveLibrary(current, workspaceId, legacyStorageDir, lib)
+        const ownLibs = Object.values(current.libraries)
+          .filter(isLegacyMatch)
+          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+        const ownIds = ownLibs.map(item => item.id)
+        const preservedDefault = currentBinding?.defaultLibraryId !== null
+          && currentBinding?.defaultLibraryId !== undefined
+          && ownIds.includes(currentBinding.defaultLibraryId)
+          ? currentBinding.defaultLibraryId
+          : (ownIds[0] ?? null)
+        resolved = {
+          mode: 'custom',
+          attachedLibraryIds: ownIds,
+          defaultLibraryId: preservedDefault,
+        }
+      }
+    } else if (currentBinding?.mode === 'custom') {
       resolved = this.normalizeBinding(current, currentBinding)
       if (resolved.defaultLibraryId !== currentBinding.defaultLibraryId
         || resolved.attachedLibraryIds.length !== currentBinding.attachedLibraryIds.length) {
@@ -287,9 +232,6 @@ export class RagliteLibraryRegistry {
         dirty = true
       }
     } else {
-      const legacyStorageDir = workspaceRoot !== undefined
-        ? legacyWorkspaceStorageDir(workspaceId, workspaceRoot)
-        : undefined
       if (Object.keys(current.libraries).length === 0 && current.initialized !== true) {
         const now = new Date().toISOString()
         const id = randomUUID()
@@ -308,7 +250,7 @@ export class RagliteLibraryRegistry {
         dirty = true
         notify = null
       }
-      const isLegacyMatch = (lib: LibraryRecord) =>
+      const isLegacyMatch = (lib: RagliteLibraryRecord) =>
         (legacyStorageDir !== undefined && lib.storageDir === legacyStorageDir) || lib.legacyWorkspaceId === workspaceId
       const allLibs = Object.values(current.libraries).sort((a, b) => {
         const aMatch = Number(isLegacyMatch(a))
@@ -692,20 +634,29 @@ export class RagliteLibraryRegistry {
     workspaceTitle?: string,
     signal?: AbortSignal,
     knownTitleByWorkspace?: ReadonlyMap<string, string>,
+    options?: EnsureWorkspaceBindingOptions,
   ): Promise<{
     readonly attached: readonly RagliteLibraryRecord[]
     readonly defaultLibrary: RagliteLibraryRecord | null
     readonly binding: WorkspaceBindingRecord
   }> {
     if (workspaceId.trim().length === 0) throw new Error('knowledge: 内置知识库需要已登记的工作区。')
+    const allowGlobalAutoAttach = options?.allowGlobalAutoAttach !== false
     const mergedTitles = this.mergeKnownTitles(workspaceId, workspaceTitle, knownTitleByWorkspace)
     const fastDoc = await this.tryReadOnlyDocument(signal)
     if (fastDoc !== undefined) {
-      const resolvedState = this.resolveBindingUnlocked(fastDoc, workspaceId, workspaceRoot, workspaceTitle, mergedTitles)
+      const resolvedState = this.resolveBindingUnlocked(
+        fastDoc,
+        workspaceId,
+        workspaceRoot,
+        workspaceTitle,
+        mergedTitles,
+        allowGlobalAutoAttach,
+      )
       if (!resolvedState.dirty) {
         const attached = resolvedState.resolved.attachedLibraryIds
           .map(id => fastDoc.libraries[id])
-          .filter((record): record is LibraryRecord => record !== undefined)
+          .filter((record): record is RagliteLibraryRecord => record !== undefined)
         const defaultLibrary = resolvedState.resolved.defaultLibraryId !== null
           ? (fastDoc.libraries[resolvedState.resolved.defaultLibraryId] ?? attached[0] ?? null)
           : null
@@ -714,7 +665,14 @@ export class RagliteLibraryRegistry {
     }
     const outcome = await this.mutate(signal, async (current) => {
       const adopted = await this.adoptLegacyUnlocked(current, mergedTitles)
-      const resolvedState = this.resolveBindingUnlocked(current, workspaceId, workspaceRoot, workspaceTitle, mergedTitles)
+      const resolvedState = this.resolveBindingUnlocked(
+        current,
+        workspaceId,
+        workspaceRoot,
+        workspaceTitle,
+        mergedTitles,
+        allowGlobalAutoAttach,
+      )
       return {
         doc: current,
         dirty: adopted || resolvedState.dirty,
@@ -725,7 +683,7 @@ export class RagliteLibraryRegistry {
 
     const attached = outcome.resolved.attachedLibraryIds
       .map(id => outcome.doc.libraries[id])
-      .filter((record): record is LibraryRecord => record !== undefined)
+      .filter((record): record is RagliteLibraryRecord => record !== undefined)
     const defaultLibrary = outcome.resolved.defaultLibraryId !== null
       ? (outcome.doc.libraries[outcome.resolved.defaultLibraryId] ?? attached[0] ?? null)
       : null

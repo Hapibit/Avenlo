@@ -1,17 +1,16 @@
-/** 海马体 0-Token 环形线索缓冲（cues.json）；仅做本地启发式摘录与安全过滤，绝不调用模型或触碰 persona.json。 */
-import { readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+/** 海马体 0-Token 环形线索缓冲（`avenlo-core.sqlite` `memory_cues`）；仅做本地启发式摘录与安全过滤，绝不调用模型或触碰 persona。 */
+import type { StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { z } from 'zod'
 import { extractAssertionSnippet, refuseDeniedWrite } from './authority.ts'
 import { isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
-import { readDocument } from './durable.ts'
+import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { literal as normalized, refuseSecrets } from './evolution.ts'
-import { isPlainRecord, lockOptions, pickDefined, writeJsonAtomic } from './internal-helpers.ts'
+import { isPlainRecord, pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
+import { isSkydiveCueSession } from './sources.ts'
 import type { MemoryCue, MemoryCueKind, MemoryCueStatus } from './types.ts'
 
 /** 环形缓冲最大保留条数硬顶。 */
@@ -351,53 +350,90 @@ interface QueuedCueMutation {
 }
 
 /**
- * 管理 `$DSH_HOME/avenlo/memory/cues.json` 的有界进程内与跨进程文件锁缓冲（支持高频事件单飞合并落盘）。
+ * 管理 `avenlo-core.sqlite` `memory_cues` 表的有界进程内与跨进程事务缓冲（支持高频事件单飞合并落盘）。
  */
-function readCueDiskStamp(filePath: string): string {
-  try {
-    const st = statSync(filePath)
-    return `${String(st.mtimeMs)}:${String(st.ctimeMs)}:${String(st.size)}`
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return 'missing'
-    return ''
+function readCuesRevFromStmt(prepare: (sql: string) => StatementSync): number {
+  const row = prepare("SELECT value FROM memory_meta WHERE key = 'cues_rev'").get() as { value?: string } | undefined
+  const n = typeof row?.value === 'string' ? Number(row.value) : 0
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0
+}
+
+function loadCuesDocFromStmt(prepare: (sql: string) => StatementSync): { readonly doc: CuesDocument; readonly rev: number } {
+  if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_cues'").get() === undefined) {
+    return { doc: emptyCuesDocument(), rev: 0 }
   }
+  const cueRows = prepare('SELECT payload_json FROM memory_cues ORDER BY rowid ASC').all() as { payload_json: string }[]
+  const metaRow = prepare("SELECT value FROM memory_meta WHERE key = 'cues_meta'").get() as { value?: string } | undefined
+  const cues: unknown[] = []
+  for (const row of cueRows) {
+    try { cues.push(JSON.parse(row.payload_json)) } catch (error) { reportMemoryUnexpectedFallback('loadCuesDocFromStmt cue parse skipped', error, 'json') }
+  }
+  let metaObj: Record<string, unknown> = {}
+  if (typeof metaRow?.value === 'string') {
+    try { const parsed: unknown = JSON.parse(metaRow.value); if (isPlainRecord(parsed)) metaObj = parsed } catch (error) { reportMemoryUnexpectedFallback('loadCuesDocFromStmt meta parse skipped', error, 'json') }
+  }
+  return { doc: parseCuesDocument({ format: 1, ...metaObj, cues }), rev: readCuesRevFromStmt(prepare) }
+}
+
+function saveCuesDocInTx(prepare: (sql: string) => StatementSync, before: CuesDocument, next: CuesDocument): number {
+  const beforeById = new Map(before.cues.map(c => [c.id, c] as const))
+  const nextIds = new Set<string>()
+  const upsertCue = prepare(
+    'INSERT INTO memory_cues (id, session_id, created_at, payload_json) VALUES (?, ?, ?, ?) '
+    + 'ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, created_at = excluded.created_at, payload_json = excluded.payload_json',
+  )
+  for (const cue of next.cues) {
+    nextIds.add(cue.id)
+    const prev = beforeById.get(cue.id)
+    if (prev === undefined || !isDeepStrictEqual(prev, cue)) upsertCue.run(cue.id, String(cue.sessionId), cue.at, JSON.stringify(cue))
+  }
+  const delCue = prepare('DELETE FROM memory_cues WHERE id = ?')
+  for (const prevId of beforeById.keys()) if (!nextIds.has(prevId)) delCue.run(prevId)
+  const metaPayload = pickDefined({
+    dismissedAtSeq: next.dismissedAtSeq, compactionFlagged: next.compactionFlagged,
+    lastDreamDay: next.lastDreamDay, lastDreamBySession: next.lastDreamBySession, suppressedSeqs: next.suppressedSeqs,
+  })
+  prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('cues_meta', ?)").run(JSON.stringify(metaPayload))
+  const nextRev = readCuesRevFromStmt(prepare) + 1
+  prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('cues_rev', ?)").run(String(nextRev))
+  return nextRev
 }
 
 export class CueBuffer {
   private flushTask: Promise<void> = Promise.resolve()
   private flushing = false
   private readonly queue: QueuedCueMutation[] = []
-  private readonly filePath: string
+  private readonly coreDb: AvenloCoreDbService
   private readonly lifetime = new AbortController()
-  private onBatchSignalAborted: (() => void) | undefined = undefined
   private committedDoc: CuesDocument
-  private lastDiskStamp: string
+  private lastDiskRev: number
+  private cueRevision = 0
 
   private constructor(
-    directory: string,
+    coreDb: AvenloCoreDbService,
     private doc: CuesDocument,
+    lastDiskRev: number,
     private readonly onChanged?: () => void,
+    private readonly ownsCoreDb = false,
   ) {
-    this.filePath = join(directory, 'cues.json')
+    this.coreDb = coreDb
     this.committedDoc = structuredClone(doc)
-    this.lastDiskStamp = readCueDiskStamp(this.filePath)
+    this.lastDiskRev = lastDiskRev
   }
 
-  /** 跨进程只读新鲜度探测：当本实例无挂起写且 `cues.json` 文件指纹变动时同步重载磁盘快照。 */
+  /** 跨进程只读新鲜度探测：当本实例无挂起写且 `memory_meta.cues_rev` 变动时同步重载快照。 */
   private syncIfStaleOnDiskSync(): void {
     if (this.flushing || this.queue.length > 0 || this.lifetime.signal.aborted) return
-    const stamp = readCueDiskStamp(this.filePath)
-    if (stamp === '' || stamp === this.lastDiskStamp) return
-    if (stamp === 'missing') {
-      this.committedDoc = emptyCuesDocument()
-      this.lastDiskStamp = stamp
-      this.rebuildPreview()
-      return
-    }
+    const diskRev = this.coreDb.withRead((_db, prepare) => {
+      const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
+      return hasMeta === undefined ? 0 : readCuesRevFromStmt(prepare)
+    }, -1)
+    if (diskRev < 0 || diskRev === this.lastDiskRev) return
     try {
-      const parsed = parseCuesDocument(JSON.parse(readFileSync(this.filePath, 'utf8')))
-      this.committedDoc = parsed
-      this.lastDiskStamp = stamp
+      const loaded = this.coreDb.withRead((_db, prepare) => loadCuesDocFromStmt(prepare), undefined)
+      if (loaded === undefined) return
+      this.committedDoc = loaded.doc
+      this.lastDiskRev = loaded.rev
       this.rebuildPreview()
     } catch (error) {
       reportMemoryUnexpectedFallback('cue syncIfStaleOnDiskSync read failed', error, 'fs-or-json')
@@ -411,34 +447,36 @@ export class CueBuffer {
       try {
         item.run(preview)
       } catch (error) {
-        // Ignore failing mutations when rebuilding the optimistic in-memory view.
         reportMemoryUnexpectedFallback('cue rebuildPreview skipped failed mutation', error, 'policy')
       }
     }
     preview.cues = trimCueRing(preview.cues)
     this.doc = preview
+    this.cueRevision += 1
   }
 
   /**
-   * 打开目录内的 cues.json；首次缺失仅在内存建立空缓冲，不提前落盘空文件。
-   * @param directory - 记忆存储目录。
+   * 打开 `avenlo-core.sqlite` 内的 `memory_cues` 缓冲；首次缺失仅在内存建立空缓冲，不提前落盘。
+   * @param dirOrDbPath - 记忆存储目录或 `avenlo-core.sqlite` 路径。
    * @param onChanged - 可选的线索状态变更通知。
+   * @param coreDb - 可选复用的共享核心数据库服务实例。
    * @returns 已校验的环形线索缓冲实例。
    */
-  static async open(directory: string, onChanged?: () => void): Promise<CueBuffer> {
-    const doc = await readDocument(join(directory, 'cues.json'), parseCuesDocument, emptyCuesDocument)
-    return new CueBuffer(directory, doc, onChanged)
+  static open(dirOrDbPath: string, onChanged?: () => void, coreDb?: AvenloCoreDbService): Promise<CueBuffer> {
+    const db = coreDb ?? openCoreDb(resolveCoreDbPath(dirOrDbPath))
+    const loaded = db.withRead((_conn, prepare) => loadCuesDocFromStmt(prepare), { doc: emptyCuesDocument(), rev: 0 })
+    return Promise.resolve(new CueBuffer(db, loaded.doc, loaded.rev, onChanged, coreDb === undefined))
   }
 
   private mutate<T>(change: (document: CuesDocument) => T, signal?: AbortSignal): Promise<T> {
     try {
       this.lifetime.signal.throwIfAborted()
       signal?.throwIfAborted()
-      // 同步预演更新进程内只读视图，并合批在单次文件锁中原子提交。
       const preview = structuredClone(this.doc)
       change(preview)
       preview.cues = trimCueRing(preview.cues)
       this.doc = preview
+      this.cueRevision += 1
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
@@ -469,7 +507,6 @@ export class CueBuffer {
           const reason: unknown = signal.reason
           item.reject(reason instanceof Error ? reason : new Error('memory: cue mutation aborted'))
           this.rebuildPreview()
-          this.onBatchSignalAborted?.()
         }
         signal.addEventListener('abort', onAbort, { once: true })
         cleanupAbort = () => { signal.removeEventListener('abort', onAbort) }
@@ -482,7 +519,7 @@ export class CueBuffer {
   private scheduleFlush(): void {
     if (this.flushing || this.queue.length === 0) return
     this.flushing = true
-    const nextFlush = this.flushTask.then(() => this.drainQueue())
+    const nextFlush = this.flushTask.then(() => { this.drainQueue() })
     this.flushTask = nextFlush.finally(() => {
       this.flushing = false
       if (this.queue.length > 0) {
@@ -491,16 +528,14 @@ export class CueBuffer {
     })
   }
 
-  private async drainQueue(): Promise<void> {
+  private drainQueue(): void {
     while (this.queue.length > 0) {
       const batch = this.queue.splice(0)
       if (this.lifetime.signal.aborted) {
         this.rebuildPreview()
         const reason: unknown = this.lifetime.signal.reason
         const error = reason instanceof Error ? reason : new Error('memory: cue buffer closed')
-        for (const item of batch) {
-          item.reject(error)
-        }
+        for (const item of batch) item.reject(error)
         continue
       }
       if (batch.every(item => item.signal?.aborted === true)) {
@@ -511,29 +546,16 @@ export class CueBuffer {
         }
         continue
       }
-      const batchIdleAbort = new AbortController()
-      let lockCallbackEntered = false
-      const abortIfAllCancelled = (): void => {
-        if (!lockCallbackEntered && batch.every(item => item.signal?.aborted === true)) {
-          batchIdleAbort.abort(new Error('memory: cue batch all aborted'))
-        }
-      }
-      this.onBatchSignalAborted = abortIfAllCancelled
-      const waitSignal = AbortSignal.any([this.lifetime.signal, batchIdleAbort.signal])
       const outcomes: { item: QueuedCueMutation; value?: unknown; error?: unknown }[] = []
       const commitState = { changed: false }
       try {
-        await withFileLock(this.filePath, async () => {
-          lockCallbackEntered = true
-          if (this.onBatchSignalAborted === abortIfAllCancelled) {
-            this.onBatchSignalAborted = undefined
-          }
+        this.coreDb.withImmediateTx((_db, prepare) => {
           for (const item of batch) {
             if (item.signal?.aborted !== true) item.inLock = true
           }
-          const current = await readDocument(this.filePath, parseCuesDocument, emptyCuesDocument)
-          const before = structuredClone(current)
-          let working = current
+          const loaded = loadCuesDocFromStmt(prepare)
+          const before = structuredClone(loaded.doc)
+          let working = loaded.doc
           for (const item of batch) {
             if (item.signal?.aborted === true) {
               const reason: unknown = item.signal.reason
@@ -556,23 +578,24 @@ export class CueBuffer {
           working.cues = trimCueRing(working.cues)
           if (isDeepStrictEqual(before, working)) {
             this.committedDoc = structuredClone(working)
-            this.lastDiskStamp = readCueDiskStamp(this.filePath)
+            this.lastDiskRev = loaded.rev
             this.rebuildPreview()
             return
           }
-          await writeJsonAtomic(this.filePath, working)
+          const nextRev = saveCuesDocInTx(prepare, before, working)
           this.committedDoc = structuredClone(working)
-          this.lastDiskStamp = readCueDiskStamp(this.filePath)
+          this.lastDiskRev = nextRev
           this.rebuildPreview()
           commitState.changed = true
-        }, lockOptions(waitSignal))
+        })
       } catch (ioError) {
         try {
-          const diskDoc = await readDocument(this.filePath, parseCuesDocument, emptyCuesDocument)
-          this.committedDoc = structuredClone(diskDoc)
-          this.lastDiskStamp = readCueDiskStamp(this.filePath)
+          const recovered = this.coreDb.withRead((_db, prepare) => loadCuesDocFromStmt(prepare), undefined)
+          if (recovered !== undefined) {
+            this.committedDoc = structuredClone(recovered.doc)
+            this.lastDiskRev = recovered.rev
+          }
         } catch (recoveryError) {
-          // 磁盘恢复读取失败时退回最近一次已提交状态，确保撤回未落盘预演。
           reportMemoryUnexpectedFallback('cue flush disk recovery read failed', recoveryError, 'fs-or-json')
         }
         this.rebuildPreview()
@@ -586,10 +609,6 @@ export class CueBuffer {
           }
         }
         continue
-      } finally {
-        if (this.onBatchSignalAborted === abortIfAllCancelled) {
-          this.onBatchSignalAborted = undefined
-        }
       }
       if (commitState.changed) {
         try {
@@ -599,11 +618,8 @@ export class CueBuffer {
         }
       }
       for (const entry of outcomes) {
-        if ('error' in entry && entry.error !== undefined) {
-          entry.item.reject(entry.error)
-        } else {
-          entry.item.resolve(entry.value)
-        }
+        if ('error' in entry && entry.error !== undefined) entry.item.reject(entry.error)
+        else entry.item.resolve(entry.value)
       }
     }
   }
@@ -653,6 +669,7 @@ export class CueBuffer {
 
   /** 处理根会话真人或已核实 ASR 消息：若为“不要记/取消记忆”则撤回最后一条未巩固线索，否则按 0-Token 规则入环。 */
   async recordUserMessage(sessionId: SessionId, seq: number, text: string, signal?: AbortSignal): Promise<MemoryCue | undefined> {
+    if (isSkydiveCueSession(sessionId)) return undefined
     if (this.isDeniedWrite(text, 'recordUserMessage denied-write retraction')) {
       await this.retractPendingIfAny(sessionId, signal)
       return undefined
@@ -680,6 +697,7 @@ export class CueBuffer {
     const sessionId = cleanPetId === 'voice' && cleanOriginSession.length > 0
       ? SessionId(`${VOICE_EPHEMERAL_SESSION_PREFIX}${cleanOriginSession}`)
       : SessionId(`avenlo-pet:${cleanPetId}`)
+    if (isSkydiveCueSession(cleanOriginSession) || isSkydiveCueSession(sessionId)) return undefined
     if (this.isDeniedWrite(cleanUserText, 'recordEphemeralCue denied-write retraction')) {
       await this.retractPendingIfAny(sessionId, signal)
       return undefined
@@ -707,6 +725,7 @@ export class CueBuffer {
   async recordToolCollaboration(
     sessionId: SessionId, seq: number, toolName: string, rawArgs: unknown, signal?: AbortSignal,
   ): Promise<MemoryCue | undefined> {
+    if (isSkydiveCueSession(sessionId)) return undefined
     const classified = classifyToolCollaborationCue(toolName, rawArgs)
     return classified === undefined ? undefined : this.appendCue({ sessionId, seq, ...classified }, signal)
   }
@@ -864,8 +883,13 @@ export class CueBuffer {
     }, signal)
   }
 
+  /** 读取当前线索缓冲的单调递增修订号（无挂起写时自动同步探测跨进程磁盘变更）。 */
+  getRevision(): number {
+    this.syncIfStaleOnDiskSync()
+    return this.cueRevision
+  }
   /** 等待挂起的线索落盘任务完成。 */
   async idle(): Promise<void> { while (this.flushing || this.queue.length > 0) await this.flushTask }
-  /** 终止挂起队列并触发缓冲级生命周期取消信号。 */
-  close(): void { this.lifetime.abort(new Error('memory: cue buffer closed')) }
+  /** 终止挂起队列、触发缓冲级生命周期取消信号并释放自建数据库句柄。 */
+  close(): void { this.lifetime.abort(new Error('memory: cue buffer closed')); if (this.ownsCoreDb) this.coreDb.close() }
 }

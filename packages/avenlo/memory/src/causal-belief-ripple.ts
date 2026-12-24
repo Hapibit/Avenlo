@@ -110,44 +110,110 @@ const CJK_SPLIT_DELIMS = new RegExp([
   String.raw`查出|过敏|忌口|不再|避免|需要|注意|附近|约|在|去|到|从|由|对|把|和|与|及|的|了|着)`,
 ].join(''), 'gu')
 
+interface CachedAnchorEntry {
+  readonly text: string
+  readonly topic: string
+  readonly tagsSnap: readonly string[] | undefined
+  readonly anchors: Set<string>
+}
+
 interface CachedRippleGraph {
   readonly len: number
-  readonly headId: MemoryId | undefined
-  readonly tailId: MemoryId | undefined
+  readonly refs: readonly (MemoryRecord | undefined)[]
+  readonly ids: readonly string[]
+  readonly texts: readonly string[]
+  readonly topics: readonly string[]
+  readonly tagsSnaps: readonly (readonly string[] | undefined)[]
+  readonly historySnaps: readonly (readonly string[] | undefined)[]
   readonly anchorList: ReadonlySet<string>[]
   readonly invertedIndex: Map<string, number[]>
   readonly historyIndex: Map<MemoryId, number[]>
 }
 
-const rippleAnchorCache = new WeakMap<object, { readonly sig: string; readonly anchors: Set<string> }>()
+const rippleAnchorCache = new WeakMap<object, CachedAnchorEntry>()
 const rippleGraphCache = new WeakMap<readonly MemoryRecord[], CachedRippleGraph>()
 
+function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === undefined && b === undefined) return true
+  if (a === undefined || b === undefined || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
 function getCachedAnchors(fact: Pick<RippleFactInput, 'text' | 'tags' | 'topic'>): Set<string> {
-  const sig = `${fact.text}|${fact.topic ?? ''}|${fact.tags?.length ?? 0}`
+  const topic = fact.topic ?? ''
   const cached = rippleAnchorCache.get(fact)
-  if (cached !== undefined && cached.sig === sig) return cached.anchors
+  if (
+    cached !== undefined
+    && cached.text === fact.text
+    && cached.topic === topic
+    && sameStringList(fact.tags, cached.tagsSnap)
+  ) {
+    return cached.anchors
+  }
   const anchors = extractAnchors(fact)
-  rippleAnchorCache.set(fact, { sig, anchors })
+  rippleAnchorCache.set(fact, {
+    text: fact.text,
+    topic,
+    tagsSnap: fact.tags === undefined ? undefined : fact.tags.slice(),
+    anchors,
+  })
   return anchors
 }
 
-function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippleGraph {
+function isGraphSnapshotCurrent(existing: CachedRippleGraph, allRecords: readonly MemoryRecord[]): boolean {
   const len = allRecords.length
-  const headId = allRecords[0]?.id
-  const tailId = len > 0 ? allRecords[len - 1]?.id : undefined
+  if (existing.len !== len) return false
+  const { refs, ids, texts, topics, tagsSnaps, historySnaps } = existing
+  for (let i = 0; i < len; i += 1) {
+    const rec = allRecords[i]
+    if (refs[i] !== rec) return false
+    if (rec === undefined) continue
+    if (
+      ids[i] !== rec.id
+      || texts[i] !== rec.text
+      || topics[i] !== (rec.topic ?? '')
+      || !sameStringList(rec.tags, tagsSnaps[i])
+      || !sameStringList(rec.historyFrom, historySnaps[i])
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippleGraph {
   const existing = rippleGraphCache.get(allRecords)
-  if (existing !== undefined && existing.len === len && existing.headId === headId && existing.tailId === tailId) {
+  if (existing !== undefined && isGraphSnapshotCurrent(existing, allRecords)) {
     return existing
   }
+  const len = allRecords.length
+  const refs = new Array<MemoryRecord | undefined>(len)
+  const ids = new Array<string>(len)
+  const texts = new Array<string>(len)
+  const topics = new Array<string>(len)
+  const tagsSnaps = new Array<readonly string[] | undefined>(len)
+  const historySnaps = new Array<readonly string[] | undefined>(len)
   const anchorList = new Array<ReadonlySet<string>>(len)
   const invertedIndex = new Map<string, number[]>()
   const historyIndex = new Map<MemoryId, number[]>()
   for (let i = 0; i < len; i += 1) {
     const rec = allRecords[i]
+    refs[i] = rec
     if (rec === undefined) {
+      ids[i] = ''
+      texts[i] = ''
+      topics[i] = ''
       anchorList[i] = new Set()
       continue
     }
+    ids[i] = rec.id
+    texts[i] = rec.text
+    topics[i] = rec.topic ?? ''
+    tagsSnaps[i] = rec.tags === undefined ? undefined : rec.tags.slice()
+    historySnaps[i] = rec.historyFrom === undefined ? undefined : rec.historyFrom.slice()
     const anchors = getCachedAnchors(rec)
     anchorList[i] = anchors
     if (rec.historyFrom !== undefined) {
@@ -163,7 +229,18 @@ function getOrBuildRippleGraph(allRecords: readonly MemoryRecord[]): CachedRippl
       else if (bucket.length < MAX_RIPPLE_ANCHOR_DEGREE) bucket.push(i)
     }
   }
-  const built: CachedRippleGraph = { len, headId, tailId, anchorList, invertedIndex, historyIndex }
+  const built: CachedRippleGraph = {
+    len,
+    refs,
+    ids,
+    texts,
+    topics,
+    tagsSnaps,
+    historySnaps,
+    anchorList,
+    invertedIndex,
+    historyIndex,
+  }
   rippleGraphCache.set(allRecords, built)
   return built
 }

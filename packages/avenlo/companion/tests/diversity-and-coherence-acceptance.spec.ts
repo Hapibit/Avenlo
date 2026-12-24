@@ -19,6 +19,7 @@ import {
   DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
 } from '../src/kv-cache-shield.ts'
 import { builtinDayPlan, builtinLifeSource, defaultLifeSettings, defaultSchedule } from '../src/life.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -26,6 +27,7 @@ const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
   vi.useRealTimers()
   vi.restoreAllMocks()
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
   vi.unstubAllEnvs()
 })
@@ -153,8 +155,8 @@ describe('Companion Diversity & Persona Coherence Acceptance Suite', () => {
 
     // Pre-seed body intimacy near the acquaintance (<20) / warming (>=20) boundary:
     // intimacy = 130 / 400 * 45 = 14.625 -> score 15 without shared memories, +8 with 10 shared memories -> score 23 (warming)
-    const companionDir = join(home, 'avenlo', 'companion')
-    const bodyStore = await HomeBodyStore.open(companionDir)
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    const bodyStore = await HomeBodyStore.open(dbPath)
     const now = Date.now()
     await bodyStore.update({ intimacy: 130, firstMetAt: now }, new AbortController().signal)
 
@@ -353,7 +355,7 @@ describe('Companion Diversity & Persona Coherence Acceptance Suite', () => {
 
   it('deduplicates near-duplicate activeSubjectiveInsights within the 3-item cap', async () => {
     const dir = await makeTempDir('avenlo-r2-acc-insights-')
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
 
     // 3 near-duplicate insights about giving intuition before math proofs + 2 distinct insights
     await store.addGrowth({

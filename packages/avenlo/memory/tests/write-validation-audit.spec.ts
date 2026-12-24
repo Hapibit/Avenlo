@@ -13,11 +13,13 @@ import {
   matchesWrite,
   passesSemanticSafetyGate,
 } from '../src/authority.ts'
+import { closeAllCoreDbs } from '../src/core-db.ts'
 import { detectProspectiveIntent, ProspectiveMemoryStore } from '../src/prospective-memory.ts'
 import { MemoryStore } from '../src/store.ts'
 import { executeLocalCardEdits } from '../src/store-lifecycle.ts'
 import { verifyLocalCardEditDiffs } from '../src/store-policy.ts'
 import { normalizeMemoryWriteArgs } from '../src/tools-arg-aliases.ts'
+import type { MemoryId } from '../src/types.ts'
 
 describe('memory write validation audit regressions (P0/P1/P2)', () => {
   const dirs: string[] = []
@@ -26,6 +28,7 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
   afterEach(async () => {
     vi.unstubAllEnvs()
     for (const fn of cleanups.splice(0).reverse()) await fn()
+    closeAllCoreDbs()
     for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true })
   })
 
@@ -298,8 +301,8 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
     expect(normalized.expires_at).toBe('2026-12-31T00:00:00.000Z')
 
     // P1-7: server-side diff verification drops forged diffs & delete fuse triggers at >= 2 active records
-    const realId = 'm-real' as unknown as import('../src/types.ts').MemoryId
-    const forgedId = 'm-forged' as unknown as import('../src/types.ts').MemoryId
+    const realId = 'm-real' as MemoryId
+    const forgedId = 'm-forged' as MemoryId
     const verified = verifyLocalCardEditDiffs(
       [
         { id: realId, cardPath: 'a.md', kind: 'modified', oldText: 'old', newText: 'new' },
@@ -312,8 +315,8 @@ describe('memory write validation audit regressions (P0/P1/P2)', () => {
 
     const nowIso = new Date().toISOString()
     const makeRec = (id: string) => ({
-      id: id as unknown as import('../src/types.ts').MemoryId,
-      factId: `f-${id}` as unknown as import('../src/types.ts').MemoryId,
+      id: id as MemoryId,
+      factId: `f-${id}` as MemoryId,
       category: 'user_fact' as const,
       text: `fact-${id}`,
       scope: { kind: 'global' as const },

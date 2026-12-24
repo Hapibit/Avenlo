@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -22,6 +22,8 @@ import {
   renderMemoryIndexBlock,
 } from '../src/memory-index-dir.ts'
 import { emptyPreferences } from '../src/preferences.ts'
+import { openCoreDb } from '../src/core-db.ts'
+import { readCoreMemoryWatermarks } from '../src/core-memory-dao.ts'
 import { closeRuntimeDb, MemoryRuntimeDb } from '../src/runtime-db.ts'
 import {
   rankAndFormatAsyncRecalledContextDetailed,
@@ -652,7 +654,7 @@ describe('Layer-3 memory index directory, hybrid retrieval, and recall feedback'
   it('closes the live AgentLoop MemoHarness pre-step feedback loop for hit_helpful, correction_after_recall, and noise_dismissed while projecting <memory_index>', async () => {
     const home = await mkdtemp(join(tmpdir(), 'avenlo-w12-loop-'))
     cleanups.push(async () => {
-      closeRuntimeDb(join(home, 'avenlo', 'memory'))
+      closeRuntimeDb(join(home, 'avenlo'))
       if (!resolve(home).startsWith(resolve(tmpdir()) + sep + 'avenlo-w12-loop-')) throw new Error('unexpected cleanup path')
       await rm(home, { recursive: true, force: true })
     })
@@ -729,7 +731,7 @@ describe('Layer-3 memory index directory, hybrid retrieval, and recall feedback'
     }
 
     const readHarnessState = () => {
-      const db = new MemoryRuntimeDb(join(home, 'avenlo', 'memory'))
+      const db = new MemoryRuntimeDb(join(home, 'avenlo'))
       try {
         return memory.parseMemoHarnessState(db.getMetaValue('memo_harness_state'))
       } finally {
@@ -777,7 +779,7 @@ describe('Layer-3 memory index directory, hybrid retrieval, and recall feedback'
   it('registers read-only concurrency-safe avenlo_memory_index tool with domain filtering, health counters, Plan-mode zero-write safety, and subagent isolation', async () => {
     const home = await mkdtemp(join(tmpdir(), 'avenlo-w12-index-tool-'))
     cleanups.push(async () => {
-      closeRuntimeDb(join(home, 'avenlo', 'memory'))
+      closeRuntimeDb(join(home, 'avenlo'))
       if (!resolve(home).startsWith(resolve(tmpdir()) + sep + 'avenlo-w12-index-tool-')) throw new Error('unexpected cleanup path')
       await rm(home, { recursive: true, force: true })
     })
@@ -794,7 +796,7 @@ describe('Layer-3 memory index directory, hybrid retrieval, and recall feedback'
     const sig = new AbortController().signal
 
     // Seed diverse domains (daily, project, study) directly through MemoryStore on disk before syncing
-    const memoryDir = join(home, 'avenlo', 'memory')
+    const memoryDir = join(home, 'avenlo')
     const seedStore = await MemoryStore.open(memoryDir)
     try {
       const src = (seq: number) => ({
@@ -897,9 +899,8 @@ describe('Layer-3 memory index directory, hybrid retrieval, and recall feedback'
     expect(studyVal.bucketCount).toBe(1)
     expect(studyVal.buckets).toEqual([expect.objectContaining({ bucket: 'study/线性代数', domain: 'study' })])
 
-    // 3. Plan Mode allows read-only avenlo_memory_index with zero writes to memories.json
-    const memoriesJsonPath = join(memoryDir, 'memories.json')
-    const rawBeforePlan = await readFile(memoriesJsonPath, 'utf8')
+    // 3. Plan Mode allows read-only avenlo_memory_index with zero writes to avenlo-core.sqlite
+    const beforeDocRev = readCoreMemoryWatermarks(openCoreDb(memoryDir)).docRev
     ctx.planMode.set(agent, true)
     const planRes = await ctx.tools.execute({
       name: 'avenlo_memory_index',
@@ -909,7 +910,7 @@ describe('Layer-3 memory index directory, hybrid retrieval, and recall feedback'
       signal: sig,
     })
     expect(planRes.isError).toBe(false)
-    expect(await readFile(memoriesJsonPath, 'utf8')).toBe(rawBeforePlan)
+    expect(readCoreMemoryWatermarks(openCoreDb(memoryDir)).docRev).toBe(beforeDocRev)
 
     // 4. Subagent does not get root avenlo_memory_index tool
     const subHandle = await ctx.agents.create({

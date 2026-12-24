@@ -1,19 +1,17 @@
 /**
- * 同步原子物化的明文原子 Markdown 卡片层（files/cards/*.md + 只读 INDEX.md）、
- * 受控 CAS 外部编辑差异对账（禁止覆写 trustTier 与不可变 Frontmatter 头，带 >50% 误删熔断），
+ * 单向只读明文 Markdown 卡片导出层（`files/cards/*.md` + 只读 `files/INDEX.md`）
  * 以及零 `git` CLI 依赖的纯 Node.js 工作区 4 级多锚定解析。
+ * 数据库真源位于 `avenlo-core.sqlite`，Markdown 导出仅作人类可读投影，绝不反向覆盖数据库。
  */
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
-import { refuseSecrets } from './evolution.ts'
-import { errorMessage, pickDefined, writeTextAtomic } from './internal-helpers.ts'
+import { readFile, realpath, rm, stat } from 'node:fs/promises'
+import { basename, isAbsolute, join, resolve } from 'node:path'
+import { pickDefined, writeTextAtomic } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
-import type { MemoryCardEditDiff, MemoryCardScanReport, MemoryId, MemoryRecord } from './types.ts'
+import type { MemoryCardScanReport, MemoryId, MemoryRecord } from './types.ts'
 export type { MemoryCardEditDiff, MemoryCardScanReport } from './types.ts'
 
-const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 
 /** 纯 Node.js 解析的工作区多锚定身份（兼容 Git worktree 共享、目录重命名与无 git CLI 的 Electron 桌面端）。 */
 export interface WorkspaceAnchorIdentity {
@@ -222,29 +220,11 @@ function renderMemoryCardMarkdown(record: MemoryRecord, existingContent?: string
   return lines.join('\n')
 }
 
-/** 从磁盘 Markdown 卡片提取正文（剥离 YAML Frontmatter 与 user-notes 区块）。 */
-function parseCardBodyFromMarkdown(markdown: string): { readonly id?: string; readonly body: string } {
-  const normalized = markdown.replaceAll('\r\n', '\n')
-  let id: string | undefined
-  let rest = normalized
-  const fm = /^---\n([\s\S]*?)\n---\n?/u.exec(normalized)
-  if (fm !== null) {
-    const idMatch = /^id:\s*"?([^"\n]+)"?\s*$/mu.exec(fm[1] ?? '')
-    id = idMatch?.[1]?.trim()
-    rest = normalized.slice(fm[0].length)
-  }
-  const notesStart = rest.indexOf(USER_NOTES_START)
-  if (notesStart >= 0) {
-    rest = rest.slice(0, notesStart)
-  }
-  return { ...pickDefined({ id }), body: rest.trim() }
-}
-
 /**
- * 同步原子物化受影响的明文卡片与只读根 `files/INDEX.md`（硬顶 <= 120 行）及学科/工作区只读子索引。
- * 失效/删除/替换卡片强制迁移至 `history/` 并清理原活跃 `cards/` 路径，绝不残留或反覆写活跃目录。
- * @param memoryDir - 记忆存储根目录路径。
- * @param allRecords - 当前记忆文档中的全部记录快照。
+ * 单向只读导出受影响的明文卡片与只读根 `files/INDEX.md`（硬顶 <= 120 行）及学科/工作区只读子索引。
+ * 失效/删除/替换卡片迁移至 `history/` 并清理原活跃 `cards/` 路径；导出失败绝不影响 `avenlo-core.sqlite` 事务提交。
+ * @param memoryDir - 导出根目录路径（卡片写入 `<memoryDir>/files/`）。
+ * @param allRecords - 当前记忆库中的全部记录快照。
  * @param touchedIds - 可选本次变更涉及的记录 ID 集合，未提供时全量对账。
  * @param workspaceAnchors - 可选预解析的工作区锚定信息映射。
  */
@@ -399,106 +379,21 @@ export async function syncMaterializedCards(
   }
 }
 
-async function listMarkdownFiles(dir: string): Promise<string[]> {
-  const results: string[] = []
-  try {
-    const entries = await readdir(dir, { withFileTypes: true })
-    for (const entry of entries) {
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        results.push(...await listMarkdownFiles(full))
-      } else if (entry.isFile() && entry.name.endsWith('.md')) {
-        results.push(full)
-      }
-    }
-  } catch (error) {
-    reportMemoryUnexpectedFallback('listMarkdownFiles readdir fallback', error, 'fs')
-    return []
-  }
-  return results
-}
-
 /**
- * 受控 CAS 扫描外部编辑器对 `files/cards/*.md` 的修改，返回只读 Diff 预览（绝不静默覆盖账本）：
- * 强忽略 Frontmatter 中 trustTier/scope 等权限字段篡改，逐条执行 `refuseSecrets`，并对 >50% 删除触发熔断。
- * @param memoryDir - 记忆存储根目录路径。
- * @param activeRecords - 当前账本中的全部活跃记忆记录。
- * @returns 包含安全更新、删除提案与被拦截或熔断项的扫描报告。
+ * Markdown 卡片已收敛为单向只读导出投影；扫描始终返回空差异报告，绝不从 Markdown 反向覆盖 `avenlo-core.sqlite`。
+ * @param _memoryDir - 保留兼容的导出目录参数。
+ * @param _activeRecords - 保留兼容的活跃记录参数。
+ * @returns 标记 `readOnlyExport: true` 的空扫描报告。
  */
-export async function scanLocalCardEdits(
-  memoryDir: string,
-  activeRecords: readonly MemoryRecord[],
+export function scanLocalCardEdits(
+  _memoryDir: string,
+  _activeRecords: readonly MemoryRecord[],
 ): Promise<MemoryCardScanReport> {
-  const cardsRoot = join(memoryDir, 'files', 'cards')
-  const diskFiles = await listMarkdownFiles(cardsRoot)
-  const diskById = new Map<string, { path: string; body: string }>()
-  for (const fullPath of diskFiles) {
-    try {
-      const content = await readFile(fullPath, 'utf8')
-      const parsed = parseCardBodyFromMarkdown(content)
-      if (parsed.id) {
-        diskById.set(parsed.id, { path: relative(join(memoryDir, 'files'), fullPath).replaceAll('\\', '/'), body: parsed.body })
-      }
-    } catch (error) {
-      // 跳过无法读取的文件
-      reportMemoryUnexpectedFallback('scanLocalCardEdits read skipped', error, 'fs')
-    }
-  }
-
-  const indexExists = existsSync(join(memoryDir, 'files', 'INDEX.md'))
-  const diffs: MemoryCardEditDiff[] = []
-  let deletedCount = 0
-  for (const record of activeRecords) {
-    const expectedPath = record.bodyRef ?? computeCardRelativePath(record)
-    const found = diskById.get(record.id)
-    if (found === undefined) {
-      // 仅当卡片目录曾物化（存在 INDEX.md 或其他卡）且记录有 bodyRef 时计为外部删除
-      if ((diskFiles.length > 0 || indexExists) && record.bodyRef !== undefined) {
-        deletedCount += 1
-        diffs.push({
-          id: record.id,
-          cardPath: expectedPath,
-          kind: 'deleted',
-          oldText: record.text,
-        })
-      }
-      continue
-    }
-    const oldSha = computeBodySha256(record.text)
-    const newSha = computeBodySha256(found.body)
-    if (oldSha !== newSha) {
-      let blockedReason: string | undefined
-      if (found.body.length === 0) {
-        blockedReason = '正文不能为空'
-      } else {
-        try {
-          refuseSecrets(found.body)
-        } catch (err) {
-          blockedReason = err instanceof Error ? errorMessage(err) : '包含禁止保存的敏感内容'
-        }
-      }
-      diffs.push({
-        id: record.id,
-        cardPath: found.path,
-        kind: 'modified',
-        oldText: record.text,
-        newText: found.body,
-        ...pickDefined({ blockedReason }),
-      })
-    }
-  }
-
-  const deletedRatio = activeRecords.length > 0 ? deletedCount / activeRecords.length : 0
-  const bulkDeleteTripped = activeRecords.length >= 2 && deletedRatio > 0.5
-  const finalDiffs: MemoryCardEditDiff[] = bulkDeleteTripped
-    ? diffs.map(diff => diff.kind === 'deleted' && diff.blockedReason === undefined
-      ? { ...diff, blockedReason: '检测到超过 50% 卡片被批量删除，已触发防误删熔断' }
-      : diff)
-    : diffs
-  return {
-    scannedFiles: diskFiles.length,
-    diffs: finalDiffs,
-    bulkDeleteTripped,
-    deletedRatio,
-  }
+  return Promise.resolve({
+    scannedFiles: 0,
+    diffs: [],
+    bulkDeleteTripped: false,
+    deletedRatio: 0,
+    readOnlyExport: true,
+  })
 }

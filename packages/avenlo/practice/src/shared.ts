@@ -1,7 +1,20 @@
 /** 实践保护包内部共享的基础判定、去空展开、错误码、并发映射与扫描忽略表。 */
 
-export const SKIP_SCAN_DIRS: ReadonlySet<string> = new Set([
-  '.git', 'node_modules', 'dist', '.next', '.vite', 'coverage',
+import type { Context } from '@deepseek-ai/cordis'
+
+/** Hard VCS and dependency directories never scanned as user practice targets at any depth. */
+export const HARD_SKIP_SCAN_DIRS: ReadonlySet<string> = new Set([
+  '.git',
+  'node_modules',
+])
+
+/**
+ * Generated build-output and tool-cache directory names.
+ * Only deprioritized/pruned at workspace top-level (depth 0) when untargeted by `protectedGlobs`;
+ * nested source directories such as `src/target` or `src/build` are never skipped.
+ */
+export const TOP_LEVEL_BUILD_OUTPUT_DIRS: ReadonlySet<string> = new Set([
+  'dist', '.next', '.vite', 'coverage',
   'target', 'build', 'out', '.turbo', '.cache', '__pycache__',
   '.venv', 'venv', '.pytest_cache', '.mypy_cache', '.gradle',
   '.nuxt', '.svelte-kit', '.parcel-cache', '.tox',
@@ -19,6 +32,22 @@ export function errnoCode(error: unknown): string | undefined {
     return error.code
   }
   return undefined
+}
+
+export function isErrno(error: unknown, code: string): boolean {
+  return errnoCode(error) === code
+}
+
+/**
+ * Log a non-fatal practice fallback at debug level when a Cordis logger is present.
+ * @param ctx - Optional owning Cordis context.
+ * @param message - Format string describing the fallback condition.
+ * @param error - Caught error value.
+ */
+export function debugPracticeFallback(ctx: Context | undefined, message: string, error: unknown): void {
+  if (ctx === undefined) return
+  const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
+  logger?.debug?.(message, error instanceof Error ? error.name : typeof error)
 }
 
 export function pickDefined<T extends Record<string, unknown>>(obj: T): {

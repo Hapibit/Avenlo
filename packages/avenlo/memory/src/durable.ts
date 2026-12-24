@@ -1,5 +1,4 @@
-/** JSON 文件边界的完整校验；错误文件不会被当作空库覆盖。 */
-import { readFile } from 'node:fs/promises'
+/** 记忆持久化边界的完整数据校验（用于 SQLite 载荷解析与参数校验）。 */
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import {
@@ -8,7 +7,7 @@ import {
   BELIEF_MAX_CONFIDENCE,
   BELIEF_MIN_CONFIDENCE,
 } from './belief-engine.ts'
-import { isErrorCode, isPlainRecord, pickDefined } from './internal-helpers.ts'
+import { isPlainRecord, pickDefined } from './internal-helpers.ts'
 import type {
   ApprovalRecord,
   MemoryBeliefState,
@@ -253,7 +252,7 @@ const VALID_DRAFT_REASONS = new Set([
   'sensitive', 'conflict', 'scope-upgrade', 'unverified-paraphrase', 'cautious',
   'concurrent-conflict', 'subagent-proposal', 'oscillation-frozen', 'tool-derived', 'dream-hygiene',
 ])
-function draft(value: unknown): MemoryDraft {
+export function parseMemoryDraft(value: unknown): MemoryDraft {
   const raw = object(value)
   const draftReason = typeof raw.draftReason === 'string' && VALID_DRAFT_REASONS.has(raw.draftReason)
     ? raw.draftReason as MemoryDraft['draftReason']
@@ -305,7 +304,7 @@ function draft(value: unknown): MemoryDraft {
     }),
   }
 }
-function record(value: unknown): MemoryRecord {
+export function parseMemoryRecord(value: unknown): MemoryRecord {
   const raw = object(value)
   const status = raw.status
   if (
@@ -313,7 +312,7 @@ function record(value: unknown): MemoryRecord {
     && status !== 'invalidated' && status !== 'expired'
     && status !== 'needs_reverify' && status !== 'stale_suspect'
   ) throw new Error('memory: invalid record status')
-  const parsed = draft(raw)
+  const parsed = parseMemoryDraft(raw)
   const useCount = raw.useCount === undefined ? 0 : raw.useCount
   if (typeof useCount !== 'number' || !Number.isSafeInteger(useCount) || useCount < 0) throw new Error('memory: invalid usage count')
   const serialNo = typeof raw.serialNo === 'number' && Number.isSafeInteger(raw.serialNo) && raw.serialNo >= 0 ? raw.serialNo : undefined
@@ -333,18 +332,20 @@ function record(value: unknown): MemoryRecord {
     }),
   }
 }
-function evolution(value: unknown): MemoryEvolution {
+export function parseMemoryEvolution(value: unknown): MemoryEvolution {
   const raw = object(value), kind = raw.kind
   if (kind !== 'replace' && kind !== 'merge' && kind !== 'expire' && kind !== 'undo') throw new Error('memory: invalid evolution kind')
   return {
     id: string(raw.id), at: timestamp(raw.at), kind, oldIds: ids(raw.oldIds), newIds: ids(raw.newIds),
-    summary: boundedString(raw.summary, 4096), before: array(raw.before).map(record), guards: array(raw.guards).map(record),
+    summary: boundedString(raw.summary, 4096),
+    before: array(raw.before).map(parseMemoryRecord),
+    guards: array(raw.guards).map(parseMemoryRecord),
     ...pickDefined({ undoOf: raw.undoOf === undefined ? undefined : string(raw.undoOf) }),
   }
 }
-function approval(value: unknown): ApprovalRecord {
+export function parseApprovalRecord(value: unknown): ApprovalRecord {
   const raw = object(value)
-  return { id: string(raw.id), at: string(raw.at), drafts: array(raw.drafts).map(draft),
+  return { id: string(raw.id), at: string(raw.at), drafts: array(raw.drafts).map(parseMemoryDraft),
     approve: ids(raw.approve), reject: ids(raw.reject) }
 }
 function sessionSource(value: unknown): MemorySessionSource {
@@ -352,7 +353,7 @@ function sessionSource(value: unknown): MemorySessionSource {
   if (parsed.kind === 'owner-ui' || parsed.kind === 'subagent-proposal') throw new Error('memory: recent requires Session source')
   return parsed
 }
-function note(value: unknown): RecentNote {
+export function parseRecentNote(value: unknown): RecentNote {
   const raw = object(value)
   const sharing = raw.sharing
   if (sharing !== 'session' && sharing !== 'shared') throw new Error('memory: invalid recent sharing')
@@ -378,54 +379,19 @@ export function parseMemories(value: unknown): MemoryDocument {
   const raw = object(value)
   if (raw.format !== 1 && raw.format !== 2) throw new Error('memory: unsupported file format')
   if (raw.cautious !== undefined && typeof raw.cautious !== 'boolean') throw new Error('memory: invalid cautious mode')
-  const result: MemoryDocument = { format: raw.format, drafts: array(raw.drafts).map(draft),
-    records: array(raw.records).map(record), approvals: array(raw.approvals).map(approval),
-    evolutions: raw.evolutions === undefined ? [] : array(raw.evolutions).map(evolution), cautious: raw.cautious === true }
+  const result: MemoryDocument = { format: raw.format, drafts: array(raw.drafts).map(parseMemoryDraft),
+    records: array(raw.records).map(parseMemoryRecord), approvals: array(raw.approvals).map(parseApprovalRecord),
+    evolutions: raw.evolutions === undefined ? [] : array(raw.evolutions).map(parseMemoryEvolution), cautious: raw.cautious === true }
   if (raw.format === 1 && [...result.drafts, ...result.records, ...result.approvals.flatMap(r => r.drafts), ...result.evolutions.flatMap(r => [...r.before, ...r.guards])].some(r => r.source.kind === 'owner-ui')) throw new Error('memory: owner source requires format2')
   const all = [...result.drafts, ...result.records].map(item => item.id)
   if (new Set(all).size !== all.length) throw new Error('memory: duplicate durable identity')
   return result
 }
 /** 校验近期事件，不把缺失字段静默降级成公开记录。
- * @param value - 来自模型参数或文件 JSON 的待校验值。
+ * @param value - 来自模型参数或持久化载荷的待校验值。
  * @returns 字段合法的近期文档。
  */
 export function parseRecent(value: unknown): RecentDocument {
   const raw = format(value)
-  return { format: 1, notes: array(raw.notes).map(note) }
-}
-const TRANSIENT_WINDOWS_READ_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'UNKNOWN'])
-const READ_DOCUMENT_RETRY_DELAYS_MS = [10, 25, 50] as const
-
-function isTransientWindowsReadError(error: unknown): boolean {
-  for (const code of TRANSIENT_WINDOWS_READ_ERROR_CODES) {
-    if (isErrorCode(error, code)) return true
-  }
-  return false
-}
-
-/** 只有首次不存在可创建空库；损坏、权限及 IO 错误向上传递；Windows 原子替换瞬态读锁最多退避重试 3 次。
- * @param path - 领域拥有者的本地持久文件路径。
- * @param parse - 完整文件解析器，字段错误必须上抛。
- * @param empty - 仅文件首次不存在时的初值工厂。
- * @returns 解析后的文档或仅首次缺文件的初值。
- */
-export async function readDocument<T>(path: string, parse: (value: unknown) => T, empty: () => T): Promise<T> {
-  let text: string
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      text = await readFile(path, 'utf8')
-      break
-    } catch (error) {
-      if (isErrorCode(error, 'ENOENT')) return empty()
-      const delayMs = READ_DOCUMENT_RETRY_DELAYS_MS[attempt]
-      if (delayMs !== undefined && isTransientWindowsReadError(error)) {
-        await new Promise(resolve => setTimeout(resolve, delayMs))
-        continue
-      }
-      throw error
-    }
-  }
-  const value: unknown = JSON.parse(text)
-  return parse(value)
+  return { format: 1, notes: array(raw.notes).map(parseRecentNote) }
 }

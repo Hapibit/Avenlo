@@ -51,285 +51,15 @@ export interface ProtectedEditValidation {
   readonly slotIds: readonly string[]
 }
 
-interface LineSpan {
-  readonly index: number
-  readonly lineNumber: number
-  readonly startOffset: number
-  readonly endOffset: number
-  readonly text: string
-  readonly canCarryDirective: boolean
-}
-
-type LexerMode =
-  | 'normal'
-  | 'block-comment'
-  | 'html-comment'
-  | 'single-quote'
-  | 'double-quote'
-  | 'template'
-  | 'triple-single'
-  | 'triple-double'
-
-type ParsedLineDirective =
-  | { readonly type: 'avenlo'; readonly slotKind: 'human' | 'ai'; readonly edge: 'start' | 'end'; readonly id?: string }
-  | { readonly type: 'todo-human' }
-
-const LINE_COMMENT_AVENLO = /^\s*(?:\/\/|#|--)\s*AVENLO:(HUMAN|AI)-(START|END)(?:\s+([A-Za-z0-9_.:-]+))?\s*$/u
-const BLOCK_COMMENT_AVENLO = /^\s*\/\*+\s*AVENLO:(HUMAN|AI)-(START|END)(?:\s+([A-Za-z0-9_.:-]+))?\s*\*+\/\s*$/u
-const HTML_COMMENT_AVENLO = /^\s*<!--\s*AVENLO:(HUMAN|AI)-(START|END)(?:\s+([A-Za-z0-9_.:-]+))?\s*-->\s*$/u
-
-const LINE_COMMENT_TODO = /^\s*(?:\/\/|#|--)\s*(?:TODO|FIXME)\(\s*human\s*\)(?:\s*[:：-]?\s*(.*))?$/iu
-const BLOCK_COMMENT_TODO = /^\s*\/\*+\s*(?:TODO|FIXME)\(\s*human\s*\)(?:\s*[:：-]?\s*((?:(?!\*\/).)*?))?\s*\*+\/\s*$/iu
-const HTML_COMMENT_TODO = /^\s*<!--\s*(?:TODO|FIXME)\(\s*human\s*\)(?:\s*[:：-]?\s*((?:(?!-->).)*?))?\s*-->\s*$/iu
-
-const REGEX_PRECEDING_KEYWORDS = /(?:^|[^A-Za-z0-9_$])(?:return|throw|case|typeof|void|delete|in|of)$/u
-const REGEX_PRECEDING_CHARS = new Set([
-  '=', '(', '[', '{', ',', ':', ';', '!', '&', '|', '?', '+', '-', '~', '^', '%', '<', '>',
-])
-
-function parseLineDirective(text: string): ParsedLineDirective | null {
-  const avenloMatch =
-    LINE_COMMENT_AVENLO.exec(text)
-    ?? BLOCK_COMMENT_AVENLO.exec(text)
-    ?? HTML_COMMENT_AVENLO.exec(text)
-  if (avenloMatch !== null) {
-    const slotKind = avenloMatch[1] === 'HUMAN' ? 'human' : 'ai'
-    const edge = avenloMatch[2] === 'START' ? 'start' : 'end'
-    const rawId = avenloMatch[3]?.trim()
-    return {
-      type: 'avenlo',
-      slotKind,
-      edge,
-      ...(rawId !== undefined && rawId.length > 0 ? { id: rawId } : {}),
-    }
-  }
-  if (
-    LINE_COMMENT_TODO.test(text)
-    || BLOCK_COMMENT_TODO.test(text)
-    || HTML_COMMENT_TODO.test(text)
-  ) {
-    return { type: 'todo-human' }
-  }
-  return null
-}
-
-function firstNonWhitespaceIndex(line: string): number {
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]
-    if (ch !== ' ' && ch !== '\t' && ch !== '\f' && ch !== '\v') return i
-  }
-  return -1
-}
-
-function canStartRegexLiteral(line: string, slashIdx: number, firstNonWs: number): boolean {
-  if (slashIdx === firstNonWs) return true
-  const prefix = line.slice(0, slashIdx).trimEnd()
-  if (prefix.length === 0) return true
-  const lastChar = prefix[prefix.length - 1]
-  if (lastChar !== undefined && REGEX_PRECEDING_CHARS.has(lastChar)) return true
-  return REGEX_PRECEDING_KEYWORDS.test(prefix)
-}
-
-function tryFindRegexEnd(line: string, slashIdx: number): number | undefined {
-  let inCharClass = false
-  for (let k = slashIdx + 1; k < line.length; k += 1) {
-    const ch = line[k]
-    if (ch === '\\') {
-      k += 1
-      continue
-    }
-    if (ch === '[') {
-      inCharClass = true
-      continue
-    }
-    if (ch === ']') {
-      inCharClass = false
-      continue
-    }
-    if (ch === '/' && !inCharClass) {
-      if (k === slashIdx + 1) return undefined
-      let end = k
-      while (end + 1 < line.length && /[dgimsuvy]/u.test(line[end + 1] ?? '')) {
-        end += 1
-      }
-      return end
-    }
-  }
-  return undefined
-}
-
-function isHashCommentAt(line: string, col: number, firstNonWs: number): boolean {
-  if (col === firstNonWs) {
-    if (line[col + 1] === '[') return false
-    if (/^#[A-Za-z_$][A-Za-z0-9_$]*\s*[=(]/u.test(line.slice(col))) return false
-    return true
-  }
-  const prev = line[col - 1] ?? ''
-  const next = line[col + 1] ?? ''
-  return /\s/u.test(prev) && (next === '' || /\s|#/u.test(next))
-}
-
-function isDoubleDashCommentAt(line: string, col: number, firstNonWs: number): boolean {
-  if (col === firstNonWs) return true
-  const prev = line[col - 1] ?? ''
-  const next = line[col + 2] ?? ''
-  return /\s/u.test(prev) && (next === '' || /\s|-/u.test(next))
-}
-
-const LEXER_CLOSERS: Readonly<
-  Partial<Record<LexerMode, { readonly token: string; readonly backslash?: boolean; readonly singleContinue?: boolean }>>
-> = {
-  'block-comment': { token: '*/' },
-  'html-comment': { token: '-->' },
-  'triple-double': { token: '"""', backslash: true },
-  'triple-single': { token: "'''", backslash: true },
-  'double-quote': { token: '"', backslash: true },
-  'single-quote': { token: "'", backslash: true, singleContinue: true },
-}
-
-const LEXER_OPENERS: ReadonlyArray<{ readonly token: string; readonly mode: LexerMode }> = [
-  { token: '/*', mode: 'block-comment' },
-  { token: '<!--', mode: 'html-comment' },
-  { token: '"""', mode: 'triple-double' },
-  { token: "'''", mode: 'triple-single' },
-  { token: '`', mode: 'template' },
-  { token: '"', mode: 'double-quote' },
-]
-
-function advanceLexerAcrossLine(
-  line: string,
-  state: { mode: LexerMode; readonly templateExprBraces: number[] },
-  onCodeChar?: (ch: string) => void,
-): boolean {
-  const firstNonWs = firstNonWhitespaceIndex(line)
-  if (firstNonWs === -1) {
-    if (state.mode === 'single-quote') state.mode = 'normal'
-    return false
-  }
-  const canCarryDirective = state.mode === 'normal' && state.templateExprBraces.length === 0
-  let continuedSingle = false
-
-  for (let col = 0; col < line.length; col += 1) {
-    const ch = line[col]
-    const closer = LEXER_CLOSERS[state.mode]
-    if (closer !== undefined) {
-      if (closer.backslash && ch === '\\') {
-        if (closer.singleContinue && col + 1 >= line.length) {
-          continuedSingle = true
-          break
-        }
-        if (state.mode === 'double-quote' && col + 1 >= line.length) break
-        col += 1
-        continue
-      }
-      if (line.startsWith(closer.token, col)) {
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-        col += closer.token.length - 1
-      }
-      continue
-    }
-    if (state.mode === 'template') {
-      if (ch === '\\') { col += 1; continue }
-      if (ch === '`') { state.mode = 'normal'; onCodeChar?.(' '); continue }
-      if (ch === '$' && line[col + 1] === '{') {
-        state.templateExprBraces.push(0)
-        state.mode = 'normal'
-        onCodeChar?.(' ')
-        col += 1
-      }
-      continue
-    }
-
-    if (state.templateExprBraces.length > 0) {
-      const topIdx = state.templateExprBraces.length - 1
-      const currentDepth = state.templateExprBraces[topIdx] ?? 0
-      if (ch === '{') { state.templateExprBraces[topIdx] = currentDepth + 1; onCodeChar?.('{'); continue }
-      if (ch === '}') {
-        if (currentDepth === 0) {
-          state.templateExprBraces.pop()
-          state.mode = 'template'
-          onCodeChar?.(' ')
-        } else {
-          state.templateExprBraces[topIdx] = currentDepth - 1
-          onCodeChar?.('}')
-        }
-        continue
-      }
-    }
-
-    if (ch === '/' && line[col + 1] === '/') break
-    if (ch === '#' && isHashCommentAt(line, col, firstNonWs)) break
-    if (ch === '-' && line[col + 1] === '-' && isDoubleDashCommentAt(line, col, firstNonWs)) break
-    if (ch === '/' && canStartRegexLiteral(line, col, firstNonWs)) {
-      const regexEnd = tryFindRegexEnd(line, col)
-      if (regexEnd !== undefined) { onCodeChar?.(' '); col = regexEnd; continue }
-    }
-    const opener = LEXER_OPENERS.find(entry => line.startsWith(entry.token, col))
-    if (opener !== undefined) {
-      state.mode = opener.mode
-      onCodeChar?.(' ')
-      col += opener.token.length - 1
-      continue
-    }
-    if (ch === '\'') {
-      const lifetimeMatch = /^'[A-Za-z_][A-Za-z0-9_]*(?!')/u.exec(line.slice(col))
-      if (lifetimeMatch !== null) {
-        if (onCodeChar !== undefined) for (const ltChar of lifetimeMatch[0]) onCodeChar(ltChar)
-        col += lifetimeMatch[0].length - 1
-        continue
-      }
-      state.mode = 'single-quote'
-      onCodeChar?.(' ')
-      continue
-    }
-    if (ch !== undefined) onCodeChar?.(ch)
-  }
-
-  if (state.mode === 'single-quote' && !continuedSingle) state.mode = 'normal'
-  return canCarryDirective
-}
-
-function splitLineSpans(content: string): LineSpan[] {
-  const spans: LineSpan[] = []
-  const lexState: { mode: LexerMode; readonly templateExprBraces: number[] } = {
-    mode: 'normal',
-    templateExprBraces: [],
-  }
-  let lineStart = 0
-  let lineIndex = 0
-  for (let i = 0; i < content.length; i += 1) {
-    if (content[i] === '\n') {
-      const text = content.slice(lineStart, i).replace(/\r$/u, '')
-      const canCarryDirective = advanceLexerAcrossLine(text, lexState)
-      spans.push({
-        index: lineIndex,
-        lineNumber: lineIndex + 1,
-        startOffset: lineStart,
-        endOffset: i + 1,
-        text,
-        canCarryDirective,
-      })
-      lineStart = i + 1
-      lineIndex += 1
-    }
-  }
-  if (lineStart <= content.length) {
-    const tail = content.slice(lineStart).replace(/\r$/u, '')
-    if (lineStart < content.length || spans.length === 0) {
-      const canCarryDirective = advanceLexerAcrossLine(tail, lexState)
-      spans.push({
-        index: lineIndex,
-        lineNumber: lineIndex + 1,
-        startOffset: lineStart,
-        endOffset: content.length,
-        text: tail,
-        canCarryDirective,
-      })
-    }
-  }
-  return spans
-}
+import {
+  advanceLexerAcrossLine,
+  parseLineDirective,
+  splitLineSpans,
+  usesGoRawBackticks,
+  usesRustLifetimes,
+  type LexerMode,
+  type LineSpan,
+} from './slots-lexer.ts'
 
 function stripSingleLineStringsAndComments(line: string): string {
   let out = ''
@@ -454,13 +184,19 @@ function lineCoveredByExplicitHumanSlot(lineNumber: number, explicitHuman: reado
  */
 export function inspectFileSlots(
   content: string,
-  options: { readonly multiStatementTodo?: boolean } = {},
+  options: { readonly multiStatementTodo?: boolean; readonly filePath?: string } = {},
 ): FileSlotInspection {
-  const spans = splitLineSpans(content)
+  const spans = splitLineSpans(content, usesGoRawBackticks(content, options.filePath), usesRustLifetimes(options.filePath))
   const humanSlots: FileSlotRegion[] = []
   const aiSlots: FileSlotRegion[] = []
   const malformed: string[] = []
-  let active: { kind: 'human' | 'ai'; id: string; startLine: number; startOffset: number } | undefined
+  let active: {
+    kind: 'human' | 'ai'
+    id: string
+    hasExplicitId: boolean
+    startLine: number
+    startOffset: number
+  } | undefined
   let autoId = 0
 
   for (const span of spans) {
@@ -482,6 +218,7 @@ export function inspectFileSlots(
       active = {
         kind: directive.slotKind,
         id: directive.id ?? `${directive.slotKind}-${String(autoId)}`,
+        hasExplicitId: directive.id !== undefined,
         startLine: span.lineNumber,
         startOffset: span.startOffset,
       }
@@ -493,8 +230,9 @@ export function inspectFileSlots(
       malformed.push(`Unexpected AVENLO:${upperKind}-END at line ${String(span.lineNumber)}`)
       continue
     }
-    if (endId !== undefined && endId !== active.id && !active.id.startsWith(`${directive.slotKind}-`)) {
-      malformed.push(`Mismatched AVENLO:${upperKind}-END id "${endId}" for "${active.id}" at line ${String(span.lineNumber)}`)
+    if (endId !== undefined && endId !== active.id) {
+      const startLabel = active.hasExplicitId ? `"${active.id}"` : `auto "${active.id}"`
+      malformed.push(`Mismatched AVENLO:${upperKind}-END id "${endId}" for ${startLabel} at line ${String(span.lineNumber)}`)
       active = undefined
       continue
     }
@@ -559,7 +297,8 @@ function replaceRangesWithTokens(content: string, ranges: readonly FileSlotRegio
   for (const region of sorted) {
     if (region.startOffset < cursor) continue
     out += content.slice(cursor, region.startOffset)
-    out += `<<${prefix}:${region.id}>>`
+    const trailingNewline = content[region.endOffset - 1] === '\n' ? '\n' : ''
+    out += `<<${prefix}:${region.id}>>${trailingNewline}`
     cursor = region.endOffset
   }
   out += content.slice(cursor)
@@ -572,14 +311,14 @@ function extractAiSlotInner(rawSlice: string): string {
   return lines.slice(1, -1).join('\n')
 }
 
-function isCommentOrMarkerLine(trimmed: string): boolean {
+function isCommentOrMarkerLine(trimmed: string, inBlockComment = false): boolean {
   if (trimmed === '') return true
   return (
-    trimmed.startsWith('//')
+    inBlockComment
+    || trimmed.startsWith('//')
     || trimmed.startsWith('#')
     || trimmed.startsWith('--')
     || trimmed.startsWith('/*')
-    || trimmed.startsWith('*')
     || trimmed.startsWith('<!--')
   )
 }
@@ -652,39 +391,17 @@ function findBraceSignatureOpen(
   let angleDepth = 0
   const maxIdx = Math.min(spans.length - 1, startIdx + MAX_SIGNATURE_LOOKAHEAD_LINES)
   for (let idx = startIdx; idx <= maxIdx; idx += 1) {
-    const line = spans[idx]?.text ?? ''
-    const trimmed = line.trim()
-    if (idx > startIdx && isCommentOrMarkerLine(trimmed)) continue
-    let inSingle = false
-    let inDouble = false
-    let escaped = false
-    for (let chIdx = 0; chIdx < line.length; chIdx += 1) {
-      const ch = line[chIdx]
-      if (escaped) {
-        escaped = false
-        continue
-      }
-      if (ch === '\\') {
-        escaped = true
-        continue
-      }
-      if (!inDouble && ch === '\'') {
-        inSingle = !inSingle
-        continue
-      }
-      if (!inSingle && ch === '"') {
-        inDouble = !inDouble
-        continue
-      }
-      if (inSingle || inDouble) continue
-      if (ch === '/' && line[chIdx + 1] === '/') break
+    const span = spans[idx]
+    if (span === undefined) break
+    if (idx > startIdx && isCommentOrMarkerLine(span.text.trim(), !span.canCarryDirective)) continue
+    for (const { ch, col } of span.codeChars) {
       if (ch === '(') parenDepth += 1
       else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1)
       else if (ch === '<' && parenDepth === 0) angleDepth += 1
-      else if (ch === '>' && parenDepth === 0 && line[chIdx - 1] !== '=') angleDepth = Math.max(0, angleDepth - 1)
+      else if (ch === '>' && parenDepth === 0 && span.text[col - 1] !== '=') angleDepth = Math.max(0, angleDepth - 1)
       else if (ch === ';' && parenDepth === 0 && angleDepth === 0) return undefined
       else if (ch === '{' && parenDepth === 0) {
-        return { headerEndIdx: idx, openBraceOffset: chIdx }
+        return { headerEndIdx: idx, openBraceOffset: col }
       }
     }
   }
@@ -707,8 +424,12 @@ function findPythonSignatureColon(spans: readonly LineSpan[], startIdx: number):
   return undefined
 }
 
-function extractFunctionBlocks(text: string): FunctionBlockSummary[] {
-  const spans = splitLineSpans(text)
+function extractFunctionBlocks(
+  text: string,
+  rawBackticks = usesGoRawBackticks(text),
+  rustLifetimes = false,
+): FunctionBlockSummary[] {
+  const spans = splitLineSpans(text, rawBackticks, rustLifetimes)
   const blocks: FunctionBlockSummary[] = []
   for (let i = 0; i < spans.length; i += 1) {
     const span = spans[i]
@@ -738,15 +459,18 @@ function extractFunctionBlocks(text: string): FunctionBlockSummary[] {
           const cur = spans[j]
           if (cur === undefined) break
           const startCol = j === open.headerEndIdx ? open.openBraceOffset : 0
-          for (let col = startCol; col < cur.text.length; col += 1) {
-            const ch = cur.text[col]
+          for (const { ch, col } of cur.codeChars) {
+            if (col < startCol) continue
             if (ch === '{') {
               depth += 1
               started = true
             } else if (ch === '}') {
               depth -= 1
-              if (started && depth <= 0 && j === open.headerEndIdx) {
-                singleLineInner = cur.text.slice(open.openBraceOffset + 1, col)
+              if (started && depth <= 0) {
+                if (j === open.headerEndIdx) {
+                  singleLineInner = cur.text.slice(open.openBraceOffset + 1, col)
+                }
+                break
               }
             }
           }
@@ -809,7 +533,11 @@ interface CollectedLogicLine {
   readonly sanitized: string
 }
 
-function collectLogicLines(lines: readonly string[]): CollectedLogicLine[] {
+function collectLogicLines(
+  lines: readonly string[],
+  rawBackticks = false,
+  rustLifetimes = false,
+): CollectedLogicLine[] {
   const logic: CollectedLogicLine[] = []
   const lexState: { mode: LexerMode; readonly templateExprBraces: number[] } = {
     mode: 'normal',
@@ -818,7 +546,7 @@ function collectLogicLines(lines: readonly string[]): CollectedLogicLine[] {
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
     let code = ''
-    advanceLexerAcrossLine(rawLine, lexState, (ch) => { code += ch })
+    advanceLexerAcrossLine(rawLine, lexState, (ch) => { code += ch }, rawBackticks, rustLifetimes)
     const sanitized = code.trim()
     if (trimmed === '' || sanitized === '' || isPurePunctuationOrCloser(sanitized)) continue
     if (trimmed.startsWith('<<HUMAN:') && trimmed.endsWith('>>')) continue
@@ -834,10 +562,18 @@ function checkAiScaffoldSegment(
   checkTopLevelStatements: boolean,
 ): ProtectedEditValidation {
   const isGo = /\.go$/iu.test(filePath)
+  const rawBackticks = usesGoRawBackticks(segmentText, filePath)
+  const rustLifetimes = usesRustLifetimes(filePath)
   const rawLines = segmentText.split(/\r?\n/u)
+  const lineLexState: { mode: LexerMode; readonly templateExprBraces: number[] } = {
+    mode: 'normal',
+    templateExprBraces: [],
+  }
   for (const raw of rawLines) {
     const trimmed = raw.trim()
-    if (isCommentOrMarkerLine(trimmed) || isPurePunctuationOrCloser(trimmed)) continue
+    const inBlockComment = lineLexState.mode === 'block-comment' || lineLexState.mode === 'html-comment'
+    advanceLexerAcrossLine(raw, lineLexState, undefined, rawBackticks, rustLifetimes)
+    if (isCommentOrMarkerLine(trimmed, inBlockComment) || isPurePunctuationOrCloser(trimmed)) continue
     if (trimmed.includes('<<HUMAN:')) continue
     if (trimmed.length > MAX_SCAFFOLD_LINE_CHARS) {
       return {
@@ -849,7 +585,7 @@ function checkAiScaffoldSegment(
     }
   }
 
-  const blocks = extractFunctionBlocks(segmentText)
+  const blocks = extractFunctionBlocks(segmentText, rawBackticks, rustLifetimes)
   for (const block of blocks) {
     if ((isGo || block.isGoFunc) && block.totalLines > MAX_GO_OUTER_FUNCTION_LINES) {
       return {
@@ -860,7 +596,7 @@ function checkAiScaffoldSegment(
       }
     }
 
-    const logic = collectLogicLines(block.bodyLines)
+    const logic = collectLogicLines(block.bodyLines, rawBackticks, rustLifetimes)
     for (const line of logic) {
       if (hasControlFlowKeyword(line.sanitized)) {
         return {
@@ -892,7 +628,7 @@ function checkAiScaffoldSegment(
     }
   }
   const uncoveredLines = rawLines.filter((_, idx) => !coveredLines.has(idx + 1))
-  const uncoveredLogic = collectLogicLines(uncoveredLines)
+  const uncoveredLogic = collectLogicLines(uncoveredLines, rawBackticks, rustLifetimes)
     .filter(line => !isStructuralDeclarationLine(line.raw))
     .filter(line => !/^(?:export\s+)?(?:async\s+)?function\b|^(?:export\s+)?(?:async\s+)?def\b|^func\b/u.test(line.sanitized))
     .filter(line => !isStubThrowOrPass(line.raw))
@@ -935,7 +671,7 @@ export function validateProtectedFileEdit(
   options: { readonly allowScaffold: boolean; readonly filePath: string },
 ): ProtectedEditValidation {
   const multiTodo = oldContent !== undefined
-  const nextSlots = inspectFileSlots(newContent, { multiStatementTodo: multiTodo })
+  const nextSlots = inspectFileSlots(newContent, { multiStatementTodo: multiTodo, filePath: options.filePath })
   const slotIds = nextSlots.humanSlots.map(slot => slot.id)
 
   if (nextSlots.malformed.length > 0) {
@@ -969,7 +705,7 @@ export function validateProtectedFileEdit(
     return checkAiScaffoldSegment(aiOnlySkeleton, options.filePath, slotIds, false)
   }
 
-  const prevSlots = inspectFileSlots(oldContent, { multiStatementTodo: true })
+  const prevSlots = inspectFileSlots(oldContent, { multiStatementTodo: true, filePath: options.filePath })
   const prevSlotIds = prevSlots.humanSlots.map(slot => slot.id)
   if (!prevSlots.hasMarkers || prevSlots.malformed.length > 0) {
     return {

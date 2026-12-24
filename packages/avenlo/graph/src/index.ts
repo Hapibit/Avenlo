@@ -20,14 +20,19 @@ export { defaultGlobalGraphDirectory, GRAPH_PATCH_TOOL, GRAPH_READ_MATERIAL_TOOL
 export { applyGraphPatch, MAX_GRAPH_PATCH_OPS, type GraphPatchOp, type GraphPatchResult } from './patch.ts'
 export type { GraphRenamePayload, GraphSummaryItem } from './selection-types.ts'
 export {
+  applyMemoryGraphLayout,
+  prepareMemoryGraphProjection,
   projectMemoriesToGraph,
+  resolveMemoryTrustCertainty,
   type AvenloGraphDocument,
   type AvenloGraphEdgeRecord,
   type AvenloGraphNodeRecord,
+  type MemoryGraphLaidOutBox,
   type MemoryGraphNodeMeta,
   type MemoryProjectionEntryDto,
   type MemoryProjectionRelationDto,
   type MemoryTrustTier,
+  type PreparedMemoryGraphProjection,
   type ProjectMemoriesToGraphOptions,
 } from './memory-projection.ts'
 
@@ -66,7 +71,9 @@ export function resolveRootSessionId(agents: AgentRegistry, agent: Agent): Sessi
 export async function apply(ctx: Context): Promise<void> {
   const lifetime = new AbortController()
   ctx.effect(() => () => { lifetime.abort(new Error('avenlo-graph disposed')) })
-  const selections = new GraphSelectionRegistry(ctx.pluginState)
+  const selections = new GraphSelectionRegistry(ctx.pluginState, (error) => {
+    ctx.logger.debug('graph: selection domain clear after unload (%s)', error instanceof Error ? error.name : typeof error)
+  })
   const remote = new GraphUiRemote(ctx, selections, lifetime.signal)
   await ctx.inject(['agents', 'tools'], (scope) => {
     const installed = new Map<Agent, () => void>()

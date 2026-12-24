@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -30,6 +30,7 @@ import { consolidateCues } from '../src/remote.ts'
 import { MemoryStore } from '../src/store.ts'
 import { MemoryV3Companion } from '../src/v3-companion.ts'
 import type { MemoryRecord } from '../src/types.ts'
+import { readCoreMemoryDoc, seedCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 class IdleAdapter extends LlmAdapter {
   override async * stream(_request: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -173,11 +174,11 @@ describe('Memory 4.0 pre-release adversarial review regression suite', () => {
     expect(promotedPreStep?.tier).toBe('long_term')
     expect(promotedPreStep?.reuseCount).toBe(2)
 
-    // 4) Legacy format-1 with undefined tier also auto-promotes inside commitLegacyUsageWrite
+    // 4) Record with undefined tier also auto-promotes inside recordMatchedUsage
     const legacyDir = await makeTempDir('avenlo-v4-legacy-')
     const legacyId = memoryId('legacy-short-1')
-    await writeFile(join(legacyDir, 'memories.json'), JSON.stringify({
-      format: 1,
+    seedCoreMemoryDoc(legacyDir, {
+      format: 2,
       cautious: false,
       drafts: [],
       approvals: [],
@@ -195,7 +196,7 @@ describe('Memory 4.0 pre-release adversarial review regression suite', () => {
         status: 'active',
         approvedBy: 'owner',
       }],
-    }), 'utf8')
+    })
     const legacyStore = await MemoryStore.open(legacyDir)
     cleanups.push(async () => { legacyStore.close() })
     const legacyPromoted = await legacyStore.recordMatchedUsage([legacyId], view)
@@ -242,14 +243,14 @@ describe('Memory 4.0 pre-release adversarial review regression suite', () => {
       useCount: 1,
     })
 
-    await writeFile(join(dir, 'memories.json'), JSON.stringify({
+    seedCoreMemoryDoc(dir, {
       format: 2,
       cautious: false,
       drafts: [],
       approvals: [],
       evolutions: [],
       records: [unpinnedExpired, ownerImmune, pinnedImmune, usedActive],
-    }), 'utf8')
+    })
 
     const store = await MemoryStore.open(dir)
     cleanups.push(async () => { store.close() })
@@ -418,7 +419,8 @@ describe('Memory 4.0 pre-release adversarial review regression suite', () => {
     const targetAlert = alertsBefore[0]!
     expect(v3First.dismissRippleAlert(targetAlert.id)).toBe(true)
     await v3First.flushDismissals()
-    expect(existsSync(join(dir, 'ripple-dismissals.json'))).toBe(true)
+    expect(existsSync(join(dir, 'ripple-dismissals.json'))).toBe(false)
+    expect(existsSync(join(dir, 'avenlo-core.sqlite'))).toBe(true)
     v3First.close()
 
     const v3Restarted = new MemoryV3Companion(dir)
@@ -681,33 +683,27 @@ describe('Memory 4.0 pre-release adversarial review regression suite', () => {
     const s2 = await callTool('avenlo_memory_search', { query: '9443', domain: 'project' }, 's-2')
     expect(s1.isError).not.toBe(true)
     expect(s2.isError).not.toBe(true)
-    const memoryDir = join(root, 'avenlo', 'memory')
-    const storeFile = JSON.parse(readFileSync(join(memoryDir, 'memories.json'), 'utf8')) as {
-      records: Array<{ text: string; tier?: string; reuseCount?: number; valueScore?: number }>
-    }
+    const memoryDir = join(root, 'avenlo')
+    const storeFile = readCoreMemoryDoc(memoryDir).memories
     const promotedRow = storeFile.records.find(r => r.text.includes('9443'))
     expect(promotedRow?.tier).toBe('long_term')
     expect(promotedRow?.reuseCount).toBe(2)
     expect(promotedRow?.valueScore).toBeGreaterThan(0)
 
     // 3) Real user message creating a prospective once trigger must NOT self-exhaust on creation turn
+    const prosStore = new ProspectiveMemoryStore(memoryDir)
+    cleanups.push(async () => { prosStore.close() })
     await sendUser('下次我提到上线发布的时候提醒我检查回滚清单')
     await vi.waitFor(() => {
-      expect(existsSync(join(memoryDir, 'prospective.json'))).toBe(true)
+      expect(prosStore.list().some(t => t.condition.includes('上线发布'))).toBe(true)
     }, { timeout: 3000 })
-    const prosFileBefore = JSON.parse(readFileSync(join(memoryDir, 'prospective.json'), 'utf8')) as {
-      triggers: Array<{ condition: string; status: string; fireCount: number }>
-    }
-    const pubTrigBefore = prosFileBefore.triggers.find(t => t.condition.includes('上线发布'))
+    const pubTrigBefore = prosStore.list().find(t => t.condition.includes('上线发布'))
     expect(pubTrigBefore?.status).toBe('armed')
     expect(pubTrigBefore?.fireCount).toBe(0)
 
     // Next turn mentioning the topic DOES fire the trigger once cleanly
     await sendUser('现在准备做上线发布了')
-    const prosFileAfter = JSON.parse(readFileSync(join(memoryDir, 'prospective.json'), 'utf8')) as {
-      triggers: Array<{ condition: string; status: string; fireCount: number }>
-    }
-    const pubTrigAfter = prosFileAfter.triggers.find(t => t.condition.includes('上线发布'))
+    const pubTrigAfter = prosStore.list().find(t => t.condition.includes('上线发布'))
     expect(pubTrigAfter?.status).toBe('fired')
     expect(pubTrigAfter?.fireCount).toBe(1)
 

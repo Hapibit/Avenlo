@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -6,9 +6,9 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
-import { parseMemories } from '../src/durable.ts'
 import { defaultScope, needsSensitiveConfirmation } from '../src/evolution.ts'
 import type { MemoryId, MemoryProposal, MemoryRecord, MemoryView, MemorySessionSource } from '../src/types.ts'
+import { readCoreMemoryDoc, seedRawCoreMemoryRow } from './core-sqlite-test-helpers.ts'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -58,7 +58,7 @@ it('projects undo status from complete audit while keeping private undo entries 
   expect(JSON.stringify(visible)).not.toContain(privateRecord.id)
   expect(JSON.stringify(visible)).not.toContain(privateRecord.text)
   for (const id of undo.newIds) expect(JSON.stringify(visible)).not.toContain(id)
-  const persisted = JSON.parse(await readFile(join(root, 'memories.json'), 'utf8')) as { evolutions: object[]; format: number }
+  const persisted = readCoreMemoryDoc(root).memories
   expect(persisted.format).toBe(2)
   expect(persisted.evolutions.every(row => !('undone' in row))).toBe(true)
 })
@@ -86,9 +86,9 @@ it('rejects expiry undo after a later nickname takes the default global scope', 
   await store.settleExpirations(a)
   const expiry = store.evolutions(a).find(row => row.kind === 'expire')!
   expect(active(await store.remember(input('以后叫我小李'), a)).scope).toEqual({ kind: 'global' })
-  const before = await readFile(join(root, 'memories.json'), 'utf8')
+  const before = readCoreMemoryDoc(root).memories
   await expect(store.undo(expiry.id, a)).rejects.toThrow('当前已有冲突的同类事实，不能撤销；请更正当前条目。')
-  expect(await readFile(join(root, 'memories.json'), 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(root).memories).toEqual(before)
   expect((await MemoryStore.open(root)).listApproved(a).map(row => row.text)).toEqual(['以后叫我小李'])
 })
 
@@ -108,12 +108,12 @@ it.each([
     if (!targeted) { expect(draft.replaces).toBeUndefined(); expect(draft.merge).toBeUndefined() }
     pending = draft.id
   }
-  const before = await readFile(join(root, 'memories.json'), 'utf8')
+  const before = readCoreMemoryDoc(root).memories
   const commit = () => pending === undefined
     ? store.remember(candidate, a)
     : store.completeReview(store.createReview(pending, a), { approve: [pending], reject: [] })
   await expect(commit()).rejects.toThrow('当前现状或本批结果存在冲突，请重新选择或创建草稿。')
-  expect(await readFile(join(root, 'memories.json'), 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(root).memories).toEqual(before)
   const reopened = await MemoryStore.open(root)
   expect(reopened.listApproved(a).map(row => row.id).sort()).toEqual([hot.id, tea.id].sort())
   expect(reopened.approvals()).toEqual([])
@@ -250,7 +250,7 @@ it('settles all expired sources while preserving private visibility and unrelate
   clock.mockReturnValue(now + 2000)
   expect((await store.recall('普通知识 私有', b)).map(row => row.id)).toEqual([global.id])
   expect(store.listApproved(a).some(row => row.text === '私有仍有效')).toBe(true)
-  const disk = parseMemories(JSON.parse(await readFile(join(root, 'memories.json'), 'utf8')))
+  const disk = readCoreMemoryDoc(root).memories
   expect(disk.records.find(row => row.id === expired.id)?.status).toBe('expired')
   expect((await MemoryStore.open(root)).listApproved(b).map(row => row.id)).toEqual([global.id])
 })
@@ -346,20 +346,19 @@ it('refuses secrets, invalid targets, scope elevation and cancelled writes witho
   expect((await MemoryStore.open(root)).get(local.id)?.text).toBe(local.text)
 })
 
-it('loads format-one records with explicit old defaults and rejects malformed added fields', async () => {
+it('loads minimal records with explicit old defaults and rejects malformed added fields', async () => {
   const { store, root } = await fixture()
   const draft = await store.propose(input('旧记忆'))
   await store.completeReview(store.createReview(draft.id), { approve: [draft.id], reject: [] })
-  const path = join(root, 'memories.json'), document = parseMemories(JSON.parse(await readFile(path, 'utf8')))
-  const { records, evolutions: _evolutions, cautious: _cautious, ...file } = document
-  const [record, ...remaining] = records
+  const document = readCoreMemoryDoc(root).memories
+  const [record] = document.records
   if (record === undefined) throw new Error('missing fixture record')
   const { scope: _scope, lastUsedAt: _lastUsedAt, useCount: _useCount, ...legacy } = record
-  const old = { ...file, records: [legacy, ...remaining] }
-  await writeFile(path, JSON.stringify(old))
+  seedRawCoreMemoryRow(root, 'memories', record.id, JSON.stringify(legacy))
   const reopened = await MemoryStore.open(root)
   expect(reopened.get(draft.id)).toMatchObject({ scope: { kind: 'global' }, useCount: 0, lastUsedAt: legacy.createdAt })
-  await writeFile(path, JSON.stringify({ ...old, records: [{ ...legacy, useCount: -1 }, ...remaining] }))
+  reopened.close()
+  seedRawCoreMemoryRow(root, 'memories', record.id, JSON.stringify({ ...legacy, useCount: -1 }))
   await expect(MemoryStore.open(root)).rejects.toThrow(/count|统计|number/)
 })
 
@@ -404,9 +403,9 @@ it('keeps a global correction auditable and undoable without exposing another Se
 it('validates recall before any expiry settlement or audit commit', async () => {
   const { store, root } = await fixture()
   await store.remember(input('今晚事件', { expiresAt: new Date(Date.now() - 1).toISOString() }), a)
-  const before = await readFile(join(root, 'memories.json'), 'utf8')
+  const before = readCoreMemoryDoc(root).memories
   await expect(store.recall('事件', a, undefined, 0)).rejects.toThrow(/limit/)
-  expect(await readFile(join(root, 'memories.json'), 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(root).memories).toEqual(before)
 })
 
 it('does not append an identical explicit correction or conflate C with C++', async () => {
@@ -561,9 +560,9 @@ it('rejects expiry undo when a new root already occupies the same fact slot', as
   await store.settleExpirations(a)
   const expiry = store.evolutions(a).find(row => row.kind === 'expire')!
   await store.remember(input('以后叫我小李', { scope }), a)
-  const before = await readFile(join(root, 'memories.json'), 'utf8')
+  const before = readCoreMemoryDoc(root).memories
   await expect(store.undo(expiry.id, a)).rejects.toThrow(/变化|冲突|撤销/)
-  expect(await readFile(join(root, 'memories.json'), 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(root).memories).toEqual(before)
   expect((await MemoryStore.open(root)).listApproved(a).map(row => row.text)).toEqual(['以后叫我小李'])
 })
 

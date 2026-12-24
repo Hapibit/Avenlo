@@ -7,11 +7,12 @@ import { checkNoCredentialRetention, checkRetentionConsent } from './growth-rete
 import { lifeReadAnchor, projectBodyForModel, projectLifeForModel } from './context.ts'
 import type { LifeReadQuery } from './context.ts'
 import type { CompanionGenerationBridge } from './generation.ts'
+import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
 import type { LifeCommand, LifeOverview } from './life.ts'
 import type { CompanionStore } from './store.ts'
 import { renderCompanionBodyOutput, renderCompanionLifeOutput } from './tool-render.ts'
-import type { BodyActionOutcome } from './types.ts'
+import type { BodyActionOutcome, BodyOverview } from './types.ts'
 import { collectLifeCommandTexts, localDay, pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent } from './shared.ts'
 
 const outputSchema = { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } } as const
@@ -353,7 +354,30 @@ export function registerLifestyleTools(
           date: rawArgs.date, period: rawArgs.period, offset: rawArgs.offset, limit: rawArgs.limit,
           itemOffset, itemLimit,
         })
-        return { result: JSON.stringify(projectLifeForModel(store.lifeOverview(lifeReadAnchor(day, query)), agent.session.id, day, query)) }
+        const sessionId = agent.session.id
+        const rawOverview = store.lifeOverview(lifeReadAnchor(day, query))
+        const sessionLens = readMemorySessionLens(owner, sessionId)
+        const isIsolated = isPersonalHistoryIsolatedLens(sessionLens)
+        const isIncognito = sessionLens === 'incognito'
+        const scopedOverview: LifeOverview = isIsolated
+          ? {
+            ...rawOverview,
+            diary: rawOverview.diary.filter(row => row.source === sessionId),
+            reviews: rawOverview.reviews.filter(row => row.meta['source'] === sessionId),
+            promises: rawOverview.promises.filter(row => row.source === sessionId && row.conversation === sessionId),
+            ...(isIncognito
+              ? {
+                schedule: rawOverview.schedule.source === sessionId
+                  ? rawOverview.schedule
+                  : { ...rawOverview.schedule, note: '', blocks: [] },
+                today: rawOverview.today?.source === sessionId ? rawOverview.today : null,
+                tomorrow: rawOverview.tomorrow?.source === sessionId ? rawOverview.tomorrow : null,
+                history: rawOverview.history.filter(plan => plan.source === sessionId),
+              }
+              : {}),
+          }
+          : rawOverview
+        return { result: JSON.stringify(projectLifeForModel(scopedOverview, sessionId, day, query)) }
       }
       const action: unknown = rawArgs.action
       if (action !== 'write' || ['date', 'period', 'offset', 'limit', 'itemOffset', 'itemLimit'].some(key => Object.hasOwn(normalizedKeys, key))) {
@@ -407,10 +431,14 @@ export function registerLifestyleTools(
         outcome = await store.actBody(args.action, before.day, signal, agent.session.id)
         publish()
       }
+      const isIncognito = readMemorySessionLens(owner, agent.session.id) === 'incognito'
+      const sanitizeBodyView = (view: BodyOverview): BodyOverview => isIncognito
+        ? { ...view, config: { ...view.config, note: '', alwaysPrompt: '', extraPrompt: '' } }
+        : view
       const result = args.action === 'get' ? before : capture()
       return {
         result: JSON.stringify({
-          ...projectBodyForModel(result.view, result.capturedAt),
+          ...projectBodyForModel(sanitizeBodyView(result.view), result.capturedAt),
           ...pickDefined({ saved: args.action === 'get' ? undefined : true, outcome }),
         }),
       }

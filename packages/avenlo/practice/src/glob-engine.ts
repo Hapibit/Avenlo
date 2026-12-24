@@ -5,6 +5,14 @@
  * @module @deepseek-ai/dsh-avenlo-practice/glob-engine
  */
 
+import {
+  collapseRedundantGlobStars,
+  compileGlobNfa,
+  findMatchingBraceGroup,
+  matchGlobNfa,
+  type BraceGroupMatch,
+  type CompiledGlobNfa,
+} from './glob-nfa.ts'
 import { toPosixSlashes } from './shared.ts'
 import { PracticeError } from './types.ts'
 
@@ -64,37 +72,6 @@ function escapeRegexChar(ch: string): string {
   return /[.+^$()|[\]\\{}]/u.test(ch) ? `\\${ch}` : ch
 }
 
-interface BraceGroupMatch {
-  readonly closeIndex: number
-  readonly parts: readonly string[]
-}
-
-function findMatchingBraceGroup(pattern: string, openIndex: number): BraceGroupMatch | null {
-  if (pattern.charAt(openIndex) !== '{') return null
-  const parts: string[] = []
-  let partStart = openIndex + 1
-  let depth = 1
-  let hasTopLevelComma = false
-  for (let i = openIndex + 1; i < pattern.length; i += 1) {
-    const ch = pattern.charAt(i)
-    if (ch === '{') {
-      depth += 1
-    } else if (ch === '}') {
-      depth -= 1
-      if (depth === 0) {
-        if (!hasTopLevelComma) return null
-        parts.push(pattern.slice(partStart, i))
-        return { closeIndex: i, parts }
-      }
-    } else if (ch === ',' && depth === 1) {
-      hasTopLevelComma = true
-      parts.push(pattern.slice(partStart, i))
-      partStart = i + 1
-    }
-  }
-  return null
-}
-
 function cleanExpandedBranch(branch: string): string {
   return branch
     .replace(/\/{2,}/gu, '/')
@@ -111,21 +88,6 @@ function hasGlobstarInsideBraces(pattern: string): boolean {
     else if (depth > 0 && ch === '*' && pattern[i + 1] === '*') return true
   }
   return false
-}
-
-function collapseRedundantGlobStars(normalized: string): string {
-  let prev = ''
-  let collapsed = normalized
-  while (collapsed !== prev) {
-    prev = collapsed
-    collapsed = collapsed
-      .replace(/(?:^|\/)\*\*(?:\/\*\*)+(?=\/|$)/gu, match => (match.startsWith('/') ? '/**' : '**'))
-      .replace(/(^|\/)\*\*\/((?:\*\/)+)\*\*(?=\/|$)/gu, '$1$2**')
-  }
-  if (collapsed.includes('***')) {
-    collapsed = collapsed.replace(/\*{3,}/gu, '**')
-  }
-  return collapsed
 }
 
 function globSegmentBodyToRegex(pattern: string): string {
@@ -232,6 +194,14 @@ type CompiledSegment =
   | { readonly kind: 'prefix'; readonly prefix: string; readonly minLen: number }
   | { readonly kind: 'regex'; readonly regex: RegExp }
 
+type InlineGlobToken =
+  | { readonly kind: 'lit'; readonly code: number }
+  | { readonly kind: 'qmark' }
+  | { readonly kind: 'star' }
+  | { readonly kind: 'globstar' }
+  | { readonly kind: 'globstar-slash' }
+  | { readonly kind: 'slash-globstar' }
+
 type BranchMatcher =
   | { readonly kind: 'exact'; readonly expected: string }
   | { readonly kind: 'prefix-dir'; readonly dir: string; readonly dirSlash: string }
@@ -243,7 +213,120 @@ type BranchMatcher =
     readonly requiredIncludes: readonly string[]
     readonly lastSuffix: string | undefined
   }
-  | { readonly kind: 'regex'; readonly regex: RegExp }
+  | { readonly kind: 'inline-glob'; readonly tokens: readonly InlineGlobToken[] }
+  | { readonly kind: 'nfa'; readonly nfa: CompiledGlobNfa }
+
+function compileInlineGlobTokens(collapsed: string, caseInsensitive: boolean): InlineGlobToken[] {
+  const cased = caseInsensitive ? collapsed.toLowerCase() : collapsed
+  const tokens: InlineGlobToken[] = []
+  let i = 0
+  while (i < cased.length) {
+    const ch = cased.charAt(i)
+    if (ch === '*' && cased[i + 1] === '*') {
+      const prevIsStartOrSlash = i === 0 || cased[i - 1] === '/'
+      const nextIdx = i + 2
+      if (prevIsStartOrSlash && cased[nextIdx] === '/') {
+        if (tokens[tokens.length - 1]?.kind !== 'globstar-slash') {
+          tokens.push({ kind: 'globstar-slash' })
+        }
+        i += 3
+        continue
+      }
+      if (prevIsStartOrSlash && nextIdx === cased.length) {
+        const prevTok = tokens[tokens.length - 1]
+        if (prevTok?.kind === 'lit' && prevTok.code === 47) {
+          tokens.pop()
+          tokens.push({ kind: 'slash-globstar' })
+        } else if (prevTok?.kind !== 'globstar') {
+          tokens.push({ kind: 'globstar' })
+        }
+        i += 2
+        continue
+      }
+      if (tokens[tokens.length - 1]?.kind !== 'globstar') {
+        tokens.push({ kind: 'globstar' })
+      }
+      i += 2
+      continue
+    }
+    if (ch === '*') {
+      const prev = tokens[tokens.length - 1]?.kind
+      if (prev !== 'star' && prev !== 'globstar') {
+        tokens.push({ kind: 'star' })
+      }
+      i += 1
+      continue
+    }
+    if (ch === '?') {
+      tokens.push({ kind: 'qmark' })
+      i += 1
+      continue
+    }
+    tokens.push({ kind: 'lit', code: cased.charCodeAt(i) })
+    i += 1
+  }
+  return tokens
+}
+
+function propagateInlineEpsilons(tokens: readonly InlineGlobToken[], dp: Uint8Array): void {
+  for (let j = 0; j < tokens.length; j += 1) {
+    if (dp[j] !== 1) continue
+    const kind = tokens[j]?.kind
+    if (kind === 'star' || kind === 'globstar' || kind === 'globstar-slash' || kind === 'slash-globstar') {
+      dp[j + 1] = 1
+    }
+  }
+}
+
+function matchInlineGlob(tokens: readonly InlineGlobToken[], casedText: string): boolean {
+  const m = tokens.length
+  const needed = m + 1
+  let dp = new Uint8Array(needed)
+  let nextDp = new Uint8Array(needed)
+  let wait = new Uint8Array(needed)
+  let nextWait = new Uint8Array(needed)
+  dp[0] = 1
+  propagateInlineEpsilons(tokens, dp)
+
+  for (let i = 0; i < casedText.length; i += 1) {
+    const code = casedText.charCodeAt(i)
+    nextDp.fill(0)
+    nextWait.fill(0)
+    for (let j = 0; j < m; j += 1) {
+      const tok = tokens[j]
+      if (tok === undefined) continue
+      switch (tok.kind) {
+        case 'lit':
+          if (dp[j] === 1 && code === tok.code) nextDp[j + 1] = 1
+          break
+        case 'qmark':
+          if (dp[j] === 1 && code !== 47) nextDp[j + 1] = 1
+          break
+        case 'star':
+          if (dp[j] === 1 && code !== 47) nextDp[j] = 1
+          break
+        case 'globstar':
+          if (dp[j] === 1) nextDp[j] = 1
+          break
+        case 'globstar-slash':
+          if (dp[j] === 1 || wait[j] === 1) nextWait[j] = 1
+          if (wait[j] === 1 && code === 47) nextDp[j + 1] = 1
+          break
+        case 'slash-globstar':
+          if ((dp[j] === 1 && code === 47) || wait[j] === 1) nextWait[j] = 1
+          break
+      }
+    }
+    propagateInlineEpsilons(tokens, nextDp)
+    const tmpDp = dp
+    dp = nextDp
+    nextDp = tmpDp
+    const tmpWait = wait
+    wait = nextWait
+    nextWait = tmpWait
+  }
+  return dp[m] === 1 || (m > 0 && tokens[m - 1]?.kind === 'slash-globstar' && wait[m - 1] === 1)
+}
 
 function hasInlineDoubleStar(branch: string): boolean {
   for (const part of branch.split('/')) {
@@ -402,7 +485,7 @@ function expandFiniteBraces(pattern: string): string[] | null {
 function compileBranchMatcher(branch: string, caseInsensitive: boolean): BranchMatcher {
   const collapsed = collapseRedundantGlobStars(branch)
   if (hasInlineDoubleStar(collapsed)) {
-    return { kind: 'regex', regex: compileGlob(collapsed, caseInsensitive) }
+    return { kind: 'inline-glob', tokens: compileInlineGlobTokens(collapsed, caseInsensitive) }
   }
   const cased = caseInsensitive ? collapsed.toLowerCase() : collapsed
   if (!cased.includes('*') && !cased.includes('?')) {
@@ -462,9 +545,10 @@ function getCompiledGlobEntry(rawPattern: string, caseInsensitive: boolean): Com
     return cached
   }
   const normalized = normalizeGlobPattern(rawPattern)
-  const expanded = expandFiniteBraces(collapseRedundantGlobStars(normalized))
+  const collapsed = collapseRedundantGlobStars(normalized)
+  const expanded = expandFiniteBraces(collapsed)
   const branches: readonly BranchMatcher[] = expanded === null
-    ? [{ kind: 'regex', regex: compileGlob(normalized, caseInsensitive) }]
+    ? [{ kind: 'nfa', nfa: compileGlobNfa(collapsed, caseInsensitive) }]
     : expanded.map(branch => compileBranchMatcher(branch, caseInsensitive))
   const entry: CompiledGlobEntry = { rawPattern, branches }
   if (compiledMatcherCache.size >= MAX_COMPILED_GLOB_CACHE) {
@@ -591,11 +675,67 @@ export function findMatchingGlob(
           if (matchSegmentPlan(branch.segments, pathSegs, casedPathSegs ?? pathSegs)) return entry.rawPattern
           break
         }
-        case 'regex':
-          if (branch.regex.test(clean)) return entry.rawPattern
+        case 'inline-glob':
+          if (matchInlineGlob(branch.tokens, casedClean)) return entry.rawPattern
+          break
+        case 'nfa':
+          if (matchGlobNfa(branch.nfa, casedClean)) return entry.rawPattern
           break
       }
     }
   }
   return undefined
+}
+
+/**
+ * Determine whether at least one glob pattern in `globs` can match a descendant path inside `relDirPosix`.
+ * Over-approximates safely (`true`) for >64-branch brace groups or inline `**` tokens so directory pruning
+ * never drops a directory that `findMatchingGlob` or `evaluatePathProtection` could protect.
+ * @param relDirPosix - Workspace-relative forward-slash directory prefix (e.g. `'target'` or `'src/target'`).
+ * @param globs - Candidate workspace-relative glob patterns.
+ * @returns `true` when at least one pattern could match a file inside `relDirPosix`.
+ */
+export function canGlobListMatchInsideDir(
+  relDirPosix: string,
+  globs: readonly string[],
+): boolean {
+  if (globs.length === 0) return false
+  const cleanDir = cleanRelativeMatchPath(relDirPosix)
+  if (cleanDir.length === 0) return true
+  const caseInsensitive = process.platform === 'win32'
+  const dirSegs = cleanDir.split('/')
+  const casedDirSegs = caseInsensitive ? cleanDir.toLowerCase().split('/') : dirSegs
+
+  for (const rawGlob of globs) {
+    let normalized: string
+    try {
+      normalized = collapseRedundantGlobStars(normalizeGlobPattern(rawGlob))
+    } catch (error: unknown) {
+      if (error instanceof PracticeError) return true
+      throw error
+    }
+    const branches = expandFiniteBraces(normalized)
+    if (branches === null) return true
+    for (const branch of branches) {
+      if (hasInlineDoubleStar(branch)) return true
+      const patSegs = branch.split('/')
+      const firstGlobstar = patSegs.indexOf('**')
+      if (firstGlobstar === -1 && patSegs.length <= dirSegs.length) continue
+      const limit = firstGlobstar === -1 ? dirSegs.length : Math.min(firstGlobstar, dirSegs.length)
+      let prefixMatches = true
+      for (let i = 0; i < limit; i += 1) {
+        const patSeg = patSegs[i]
+        const rawDirSeg = dirSegs[i]
+        const casedDirSeg = casedDirSegs[i]
+        if (patSeg === undefined || rawDirSeg === undefined || casedDirSeg === undefined) break
+        const compiled = compileSingleSegment(patSeg, caseInsensitive)
+        if (!matchSingleSegment(compiled, rawDirSeg, casedDirSeg)) {
+          prefixMatches = false
+          break
+        }
+      }
+      if (prefixMatches) return true
+    }
+  }
+  return false
 }

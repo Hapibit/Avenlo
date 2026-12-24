@@ -560,3 +560,32 @@ export function buildConflictGroupId(firstId: MemoryId, secondId: MemoryId): str
   const ordered = [firstId, secondId].sort().join(':')
   return `cg_${createHash('sha256').update(ordered, 'utf8').digest('hex').slice(0, 12)}`
 }
+
+const NON_BEHAVIORAL_MEMORY_KINDS = new Set<MemoryKind>([
+  'experience', 'pitfall', 'mistake', 'weak_concept', 'template', 'study_goal', 'reference', 'promise',
+])
+const SILENT_COMPLIANCE_META_RE = /\b(?:feedback|style|constraint|convention|preference)\b|(?:风格|规范|约定|约束|偏好|忌口)/iu
+const SILENT_BEHAVIORAL_STYLE_RE = new RegExp([
+  String.raw`(?:回答|输出|回复|语气|口吻|格式|排版|命名|注释|缩进|分号|引号|简洁|中文|英文|不要|别用|禁止|严禁|必须|一律|统一|默认|优先|`,
+  String.raw`\b(?:concise|style|tone|format|indent|semicolon|quotes?|lint|prefer|always|never|must|avoid|do\s+not|don't)\b)`,
+].join(''), 'iu')
+
+/**
+ * 判断记忆记录是否属于静默遵从类行为/风格/约束规则（模型遵循该规则往往与规则原文零词面重合，豁免被动 `hit_unadopted` 效用衰减）。
+ * @param record - 待判定的记忆记录字段切片。
+ * @returns 属于 `constraint`、`preference`、`style`、`feedback` 或 `convention` 行为约束规则时返回 `true`。
+ */
+export function isSilentComplianceBehavioralRecord(record: Pick<
+  MemoryRecord,
+  'kind' | 'reusableKind' | 'topic' | 'tags' | 'facets' | 'proceduralSkill' | 'text'
+>): boolean {
+  if (record.proceduralSkill !== undefined) return false
+  if (record.kind === 'feedback' || record.kind === 'convention') return true
+  if (record.kind !== undefined && NON_BEHAVIORAL_MEMORY_KINDS.has(record.kind)) return false
+  if (record.reusableKind === 'constraint') return true
+  if (record.topic !== undefined && SILENT_COMPLIANCE_META_RE.test(record.topic)) return true
+  if (record.tags?.some(tag => SILENT_COMPLIANCE_META_RE.test(tag)) === true) return true
+  if (record.facets?.some(facet => SILENT_COMPLIANCE_META_RE.test(facet)) === true) return true
+  if (record.reusableKind !== undefined && record.reusableKind !== 'preference') return false
+  return CONSTRAINT_RE.test(record.text) || PREFERENCE_RE.test(record.text) || SILENT_BEHAVIORAL_STYLE_RE.test(record.text)
+}

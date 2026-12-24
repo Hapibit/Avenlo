@@ -134,42 +134,37 @@ function expandBilingualRecallQuery(query: string): string | undefined {
   return added.length === 0 ? undefined : `${norm} ${added.join(' ')}`
 }
 
-function rerankStage1WithExactAndTopicSignals(
-  records: readonly MemoryRecord[],
-  query: string,
-): MemoryRecord[] {
+/** Stage-1 精确标识符词法重排加分上限，确保精确符号仅打破近似并列而不碾压高置信语义首项。 */
+export const MAX_STAGE1_EXACT_IDENT_BOOST = 0.35
+
+function rerankStage1WithExactAndTopicSignals(records: readonly MemoryRecord[], query: string): MemoryRecord[] {
   if (records.length <= 1) return [...records]
   const normQuery = query.normalize('NFKC')
   const exactIdents = [...new Set((normQuery.match(RECALL_EXACT_IDENT_RE) ?? []).map(s => s.toLowerCase()))]
-  const queryTerms = normQuery.toLocaleLowerCase().split(/\s+/u).filter(t => t.length >= 2)
+  const exactIdentSet = new Set(exactIdents)
+  const queryTerms = normQuery.toLocaleLowerCase().split(/\s+/u).filter(t => t.length >= 2 && !exactIdentSet.has(t))
   if (exactIdents.length === 0 && queryTerms.length === 0) return [...records]
   const escapeRe = (raw: string) => raw.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   const identRegexes = exactIdents.map(ident => ({
     ident,
-    re: /^[a-z0-9_.-]+$/u.test(ident)
-      ? new RegExp(`(?<![a-z0-9_-])${escapeRe(ident)}(?![a-z0-9_-])`, 'iu')
-      : undefined,
+    re: /^[a-z0-9_.-]+$/u.test(ident) ? new RegExp(`(?<![a-z0-9_-])${escapeRe(ident)}(?![a-z0-9_-])`, 'iu') : undefined,
   }))
+  const perText = MAX_STAGE1_EXACT_IDENT_BOOST / Math.max(1, identRegexes.length)
+  const perMeta = (MAX_STAGE1_EXACT_IDENT_BOOST * 0.8) / Math.max(1, identRegexes.length)
   const scored = records.map((record, idx) => {
     const textLower = record.text.normalize('NFKC').toLocaleLowerCase()
     const metaLower = [record.topic ?? '', ...(record.tags ?? [])].join(' ').normalize('NFKC').toLocaleLowerCase()
-    let boost = 0
+    let exactBoost = 0
     for (const { ident, re } of identRegexes) {
-      if (re !== undefined) {
-        if (re.test(textLower)) boost += 2.0
-        else if (metaLower.length > 0 && re.test(metaLower)) boost += 1.6
-      } else {
-        if (textLower.includes(ident)) boost += 2.0
-        else if (metaLower.length > 0 && metaLower.includes(ident)) boost += 1.6
-      }
+      const inText = re !== undefined ? re.test(textLower) : textLower.includes(ident)
+      const inMeta = !inText && metaLower.length > 0 && (re !== undefined ? re.test(metaLower) : metaLower.includes(ident))
+      if (inText) exactBoost += perText
+      else if (inMeta) exactBoost += perMeta
     }
-    if (metaLower.length > 0) {
-      for (const term of queryTerms) {
-        if (metaLower.includes(term)) boost += 0.25
-      }
-    }
+    let topicBoost = 0
+    if (metaLower.length > 0) for (const term of queryTerms) if (metaLower.includes(term)) topicBoost += 0.25
     const baseScore = 1 / (1 + 0.1 * idx)
-    return { record, idx, score: baseScore + boost }
+    return { record, idx, score: baseScore + Math.min(MAX_STAGE1_EXACT_IDENT_BOOST, exactBoost) + topicBoost }
   })
   scored.sort((a, b) => b.score - a.score || a.idx - b.idx)
   return scored.map(row => row.record)

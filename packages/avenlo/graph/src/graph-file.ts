@@ -288,44 +288,58 @@ function expandFrameBoundsToFitChildren(typedNodes: Array<Record<string, unknown
     childrenByFrame.set(node.parentId, list)
   }
   let changed = false
+  const visited = new Set<string>()
+  const visiting = new Set<string>()
+  const expandFrame = (node: Record<string, unknown>): void => {
+    if (node.kind !== 'frame' || node.collapsed === true) return
+    const id = node.id
+    if (typeof id !== 'string' || visited.has(id) || visiting.has(id)) return
+    visiting.add(id)
+    const children = childrenByFrame.get(id)
+    if (children !== undefined && children.length > 0) {
+      for (const child of children) {
+        if (child.kind === 'frame') expandFrame(child)
+      }
+      const fx = node.x as number
+      const fy = node.y as number
+      const fw = typeof node.width === 'number' ? node.width : 520
+      const fh = typeof node.height === 'number' ? node.height : 240
+      let minLeft = Number.POSITIVE_INFINITY
+      let minTop = Number.POSITIVE_INFINITY
+      let maxRight = Number.NEGATIVE_INFINITY
+      let maxBottom = Number.NEGATIVE_INFINITY
+      for (const child of children) {
+        const cx = child.x as number
+        const cy = child.y as number
+        const childBox = defaultNodeBox(pickDefined({
+          kind: typeof child.kind === 'string' ? child.kind : undefined,
+          shape: typeof child.shape === 'string' ? child.shape : undefined,
+          width: typeof child.width === 'number' ? child.width : undefined,
+          height: typeof child.height === 'number' ? child.height : undefined,
+          collapsed: typeof child.collapsed === 'boolean' ? child.collapsed : undefined,
+        }))
+        minLeft = Math.min(minLeft, cx - 44)
+        minTop = Math.min(minTop, cy - 76)
+        maxRight = Math.max(maxRight, cx + childBox.width + 44)
+        maxBottom = Math.max(maxBottom, cy + childBox.height + 44)
+      }
+      const nextX = Math.round(Math.min(fx, minLeft))
+      const nextY = Math.round(Math.min(fy, minTop))
+      const nextW = Math.round(Math.max(fx + fw, maxRight) - nextX)
+      const nextH = Math.round(Math.max(fy + fh, maxBottom) - nextY)
+      if (nextX !== fx || nextY !== fy || nextW !== node.width || nextH !== node.height) {
+        node.x = nextX
+        node.y = nextY
+        node.width = nextW
+        node.height = nextH
+        changed = true
+      }
+    }
+    visiting.delete(id)
+    visited.add(id)
+  }
   for (const node of typedNodes) {
-    if (node.kind !== 'frame' || node.collapsed === true) continue
-    const children = childrenByFrame.get(node.id as string)
-    if (children === undefined || children.length === 0) continue
-    const fx = node.x as number
-    const fy = node.y as number
-    const fw = typeof node.width === 'number' ? node.width : 520
-    const fh = typeof node.height === 'number' ? node.height : 240
-    let minLeft = Number.POSITIVE_INFINITY
-    let minTop = Number.POSITIVE_INFINITY
-    let maxRight = Number.NEGATIVE_INFINITY
-    let maxBottom = Number.NEGATIVE_INFINITY
-    for (const child of children) {
-      const cx = child.x as number
-      const cy = child.y as number
-      const childBox = defaultNodeBox(pickDefined({
-        kind: typeof child.kind === 'string' ? child.kind : undefined,
-        shape: typeof child.shape === 'string' ? child.shape : undefined,
-        width: typeof child.width === 'number' ? child.width : undefined,
-        height: typeof child.height === 'number' ? child.height : undefined,
-        collapsed: typeof child.collapsed === 'boolean' ? child.collapsed : undefined,
-      }))
-      minLeft = Math.min(minLeft, cx - 44)
-      minTop = Math.min(minTop, cy - 76)
-      maxRight = Math.max(maxRight, cx + childBox.width + 44)
-      maxBottom = Math.max(maxBottom, cy + childBox.height + 44)
-    }
-    const nextX = Math.round(Math.min(fx, minLeft))
-    const nextY = Math.round(Math.min(fy, minTop))
-    const nextW = Math.round(Math.max(fx + fw, maxRight) - nextX)
-    const nextH = Math.round(Math.max(fy + fh, maxBottom) - nextY)
-    if (nextX !== fx || nextY !== fy || nextW !== node.width || nextH !== node.height) {
-      node.x = nextX
-      node.y = nextY
-      node.width = nextW
-      node.height = nextH
-      changed = true
-    }
+    if (node.kind === 'frame') expandFrame(node)
   }
   return changed
 }

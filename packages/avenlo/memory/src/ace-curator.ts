@@ -99,12 +99,30 @@ export function extractHighSignalAnchors(text: string): string[] {
 }
 
 function truncateToUtf8Bytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
-  let out = text
-  while (out.length > 0 && Buffer.byteLength(out, 'utf8') > maxBytes) {
-    out = out.slice(0, -1)
+  if (maxBytes <= 0 || text.length === 0) return ''
+  let bytes = 0
+  let out = ''
+  let sawLoneSurrogate = false
+  let endIndex = 0
+  for (const ch of text) {
+    const codePoint = ch.codePointAt(0) ?? 0
+    if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
+      if (!sawLoneSurrogate) {
+        out = text.slice(0, endIndex)
+        sawLoneSurrogate = true
+      }
+      endIndex += ch.length
+      continue
+    }
+    const charBytes = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4
+    if (bytes + charBytes > maxBytes) {
+      return (sawLoneSurrogate ? out : text.slice(0, endIndex)).trimEnd()
+    }
+    bytes += charBytes
+    if (sawLoneSurrogate) out += ch
+    endIndex += ch.length
   }
-  return out.trimEnd()
+  return sawLoneSurrogate ? out : text
 }
 
 /**

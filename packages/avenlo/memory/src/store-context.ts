@@ -1,5 +1,6 @@
 /** 记忆存储的纯上下文投影、有界裁剪、近期要点校验、桌宠摘要与学习到期渲染逻辑。 */
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { isQqBridgedMemoryRecord, selectBalancedPetDigestItems, type PetDigestScoredCandidate } from './owner-global-recall.ts'
 import { MIN_BM25_SCORE, prepareBM25Tokens } from './bm25.ts'
 import {
   evaluateCompartmentForPassiveRecall,
@@ -1114,7 +1115,7 @@ export function buildPetDigestSnapshot(params: {
   }
   const cleanDigestText = (raw: string) => raw.replaceAll(/<\/?[\w:-]+>/gu, ' ').replaceAll(/\s+/gu, ' ').trim().slice(0, 60)
 
-  const candidates: { item: MemoryPetDigestItem; score: number }[] = []
+  const candidates: PetDigestScoredCandidate[] = []
   for (const row of approvedRecords) {
     if (row.scope.kind !== 'global' || row.category === 'ai_background' || row.source.nature === 'fictional') continue
     if (row.domain === 'project' || row.domain === 'study' || row.kind === 'feedback') continue
@@ -1138,6 +1139,7 @@ export function buildPetDigestSnapshot(params: {
     candidates.push({
       item: { id: row.id, kind, category: row.category, text: clean, summary: clean, updatedAt: anchorStr },
       score: computeEbbinghausScore(row, pinned, safeNow) * (kind === 'promise' ? 1.25 : kind === 'topic' ? 1.15 : 1),
+      isQqBridged: isQqBridgedMemoryRecord(row),
     })
   }
 
@@ -1167,10 +1169,7 @@ export function buildPetDigestSnapshot(params: {
     }
   }
 
-  const items = candidates
-    .sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt))
-    .slice(0, maxItems)
-    .map(entry => entry.item)
+  const items = selectBalancedPetDigestItems(candidates, maxItems)
   return { items, nextStaleAt }
 }
 

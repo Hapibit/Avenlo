@@ -3,10 +3,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
 import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './events.ts'
+import { readSessionMemoryLens, type SessionMemoryLens } from './memory-lens.ts'
 import { KnowledgeUiRemote, type RagflowSettingsAccess } from './remote.ts'
 import { registerKnowledgeTools, resolveRootAgent } from './tools.ts'
 import type { KnowledgeFileDetail, KnowledgeLocalPdfOcrStatus } from './types.ts'
 import { resolveOptionalAgentWorkspaceRoot } from './workspace.ts'
+
+export { readSessionMemoryLens, type SessionMemoryLens }
 
 const MAX_MANIFEST_SCAN = 30
 const MAX_MANIFEST_ITEMS = 15
@@ -17,18 +20,40 @@ const MANIFEST_PREFETCH_TIMEOUT_MS = 250
 interface ManifestEntry {
   dirty: boolean
   text: string
+  lens?: SessionMemoryLens
   cacheKey?: string
   store?: WorkspaceKnowledgeAccess
   stopWatch?: () => void
 }
 
+function escapeManifestXml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('\uFF1C', '&lt;')
+    .replaceAll('\uFF1E', '&gt;')
+}
+
+function sliceUtf16Safe(text: string, maxCodeUnits: number): string {
+  if (text.length <= maxCodeUnits) return text
+  let end = Math.max(0, maxCodeUnits)
+  if (end > 0) {
+    const lastUnit = text.charCodeAt(end - 1)
+    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) end -= 1
+  }
+  return text.slice(0, end)
+}
+
 function sanitizeManifestPath(rawPath: string): string {
   const cleaned = rawPath
-    .replaceAll(/<\/?workspace_knowledge>/giu, '')
-    .replaceAll(/[\r\n]+/gu, ' ')
+    .replaceAll(/[\r\n\u2028\u2029\p{Cc}\p{Cf}]+/gu, ' ')
     .trim()
-  if (cleaned.length <= MAX_MANIFEST_PATH_CHARS) return cleaned
-  return `${cleaned.slice(0, MAX_MANIFEST_PATH_CHARS - 1)}…`
+  if (cleaned.length === 0) return ''
+  const bounded = cleaned.length <= MAX_MANIFEST_PATH_CHARS
+    ? cleaned
+    : `${sliceUtf16Safe(cleaned, MAX_MANIFEST_PATH_CHARS - 1)}…`
+  return escapeManifestXml(bounded)
 }
 
 /**
@@ -123,30 +148,43 @@ export async function registerWorkspaceKnowledge(
       if (context.signal !== undefined) signals.push(context.signal)
       const signal = AbortSignal.any(signals)
       const existing = manifestByAgent.get(agent)
+      const lens = readSessionMemoryLens(scope, agent.session.id)
+      if (lens === 'incognito') {
+        existing?.stopWatch?.()
+        manifestByAgent.delete(agent)
+        return
+      }
       try {
         const workspace = await resolveOptionalAgentWorkspaceRoot(agent)
         if (agents.get(agent.id) !== agent || !agents.roots().includes(agent)) return
-        const isGlobalMode = backend === 'raglite'
+        const isUnboundRaglite = backend === 'raglite'
           && manager.forGlobal !== undefined
           && (workspace === null || workspace.workspaceId === undefined)
-        const cacheKey = isGlobalMode
+        const isGlobalMode = lens === 'full' && isUnboundRaglite
+        const cacheKey = `${lens}\0${isGlobalMode
           ? 'global'
-          : (workspace === null
+          : (workspace === null || isUnboundRaglite
             ? 'none'
-            : `${workspace.workspaceRoot}\0${workspace.workspaceHash}\0${workspace.workspaceId ?? ''}`)
-        if (existing !== undefined && !existing.dirty && existing.cacheKey === cacheKey) return
+            : `${workspace.workspaceRoot}\0${workspace.workspaceHash}\0${workspace.workspaceId ?? ''}`)}`
+        if (existing !== undefined && !existing.dirty && existing.cacheKey === cacheKey && existing.lens === lens) return
 
         let store: WorkspaceKnowledgeAccess | null = null
         if (isGlobalMode && manager.forGlobal !== undefined) {
           store = manager.forGlobal()
-        } else if (workspace !== null) {
+        } else if (workspace !== null && !isUnboundRaglite) {
           const stat = await lstat(workspace.workspaceRoot, { bigint: true })
           if (!stat.isDirectory()) {
             existing?.stopWatch?.()
             manifestByAgent.delete(agent)
             return
           }
-          store = manager.forCanonicalWorkspace(workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId)
+          store = manager.forCanonicalWorkspace(
+            workspace.workspaceRoot,
+            workspace.workspaceHash,
+            workspace.workspaceId,
+            undefined,
+            { lens },
+          )
         }
         if (store === null) {
           existing?.stopWatch?.()
@@ -191,12 +229,16 @@ export async function registerWorkspaceKnowledge(
         }
         const page = await store.files(0, MAX_MANIFEST_SCAN, signal)
         if (signal.aborted || agents.get(agent.id) !== agent || !agents.roots().includes(agent)) return
+        entry.lens = lens
         entry.cacheKey = cacheKey
         entry.text = formatWorkspaceKnowledgeManifest(page.items, page.total)
         entry.dirty = false
-      } catch {
-        // 预取目录失败或超时：保留已有有效摘要（stale-while-revalidate），无缓存则静默为空，绝不阻断 systemPrompt.assemble()
-        if (existing !== undefined && existing.text.length > 0) {
+      } catch (prefetchError: unknown) {
+        if (!signal.aborted) {
+          debugKnowledgeOptionalError(ctx, 'manifest-prefetch', prefetchError)
+        }
+        // 预取目录失败或超时：仅在同一隐私滤镜下保留已有摘要（stale-while-revalidate），无缓存或跨滤镜则静默清空
+        if (existing !== undefined && existing.lens === lens && existing.text.length > 0) {
           existing.dirty = true
         } else {
           existing?.stopWatch?.()
@@ -218,7 +260,10 @@ export async function registerWorkspaceKnowledge(
           || !agents.roots().includes(agent)
           || agent.session.header.origin === 'subagent'
         ) return ''
-        return manifestByAgent.get(agent)?.text ?? ''
+        const entry = manifestByAgent.get(agent)
+        const lens = readSessionMemoryLens(scope, agent.session.id)
+        if (lens === 'incognito' || entry === undefined || entry.lens !== lens) return ''
+        return entry.text
       },
     })
     scope.effect(() => clearManifests)

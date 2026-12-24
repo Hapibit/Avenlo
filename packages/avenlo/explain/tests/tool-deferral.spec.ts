@@ -17,6 +17,7 @@ import { describe, expect, it } from 'vitest'
 import { publicToolName, syncTools, type ToolBridgeOptions } from '../../../mcp/mcp-client/src/tools.ts'
 import * as explainPlugin from '../src/index.ts'
 import { inferCategoryFromToolName, isSkydiveTurnActiveOnContext } from '../src/tool-deferral-catalog.ts'
+import { safeJsonStringify } from '../src/tool-deferral-search.ts'
 import AvenloToolDeferralService, {
   AVENLO_TOOLS_SEARCH_NAME,
   clearToolSearchIndexCache,
@@ -491,21 +492,22 @@ describe('AvenloToolDeferralService', () => {
     expect(minimalPrefix).not.toContain('Use Mermaid for a static diagram')
     expect(minimalPrefix).toContain('never fall back to raw Mermaid/SVG')
 
+    // Shipped web-app disables tool deferral so mounted tools are directly available on Turn 1.
+    expect(base).toMatch(/id:\s*avenlo-tool-deferral[\s\S]{0,120}enabled:\s*false/u)
+
     // PTC must route all Avenlo tools through run_code + tools.* SDK, never direct tool calls.
-    expect(ptcPrefix).toContain('await tools.avenlo_tools_search')
+    expect(ptcPrefix).toContain('tools.avenlo_explain_widget')
     expect(ptcPrefix).toContain('tools.avenlo_kb_outline')
     expect(ptcPrefix).toContain('tools.avenlo_kb_read')
     expect(ptcPrefix).toContain('never invoke SDK-declared tools directly outside `run_code`')
-    expect(ptcPrefix).not.toContain('call `avenlo_tools_search` first')
 
-    // Super-agent must activate deferred avenlo_readonly_ptc via avenlo_tools_search before calling it.
-    expect(superAgentPrefix).toContain('activate `avenlo_readonly_ptc` via `avenlo_tools_search`')
+    // Super-agent calls avenlo_readonly_ptc directly when mounted (never via avenlo_tools_search).
+    expect(superAgentPrefix).toContain('call `avenlo_readonly_ptc` directly when mounted')
 
-    // All 6 Web bundle prompt layers include crisp Turn-1 deferred tool routing categories.
+    // All 6 Web bundle prompt layers expose direct Turn-1 tools without stale avenlo_tools_search instructions.
     for (const content of [extractPrefix(base), standardPrefix, superAgentPrefix, ptcPrefix, minimalPrefix, extractPrefix(cordis)]) {
-      expect(content).toContain('avenlo_tools_search')
-      expect(content).toContain('category: "explain"')
-      expect(content).toContain('category: "graph"')
+      expect(content).not.toContain('avenlo_tools_search')
+      expect(content).toContain('directly available on Turn 1')
       expect(content).toContain('never fall back to raw Mermaid/SVG')
     }
   })
@@ -767,10 +769,16 @@ describe('AvenloToolDeferralService', () => {
     expect(searchAlreadyPresent.deferredTools).toBe(0)
     expect(searchAlreadyPresent.eagerTools).toBe(2)
 
-    // Service with enabled: false + registerAgentTool edge cases + mode projection fallbacks
+    // Service with enabled: false skips deferral/prefetch overhead while keeping diagnostics & telemetry active
     const ctxDisabled = new Context()
     await mountAgentLoopTestDependencies(ctxDisabled, { systemPrompt: { includeHarnessIdentity: false } })
-    ctxDisabled.llm.registerAdapter(['mock'], new MockAdapter())
+    let resolveModelCallsWhenDisabled = 0
+    ctxDisabled.llm.registerAdapter(['mock'], new class extends MockAdapter {
+      override async resolveModel(model: string): Promise<LlmResolvedModelInfo> {
+        resolveModelCallsWhenDisabled += 1
+        return { id: model, provider: 'mock', name: model }
+      }
+    }())
     const loopDisabled = await mountAgentLoopTestHarness(ctxDisabled)
     await ctxDisabled.plugin(AvenloToolDeferralService, { enabled: false })
     try {
@@ -783,14 +791,30 @@ describe('AvenloToolDeferralService', () => {
       const makeRawTool = (name: string) => defineTool({
         name,
         description: name,
-        parameters: {},
+        parameters: { target_path: { type: 'string', required: true, description: 'Target path' } },
         output: simpleOutput,
         execute: () => Promise.resolve({ ok: true }),
       })
       deferralDisabled.registerAgentTool(rootDisabled, makeRawTool('avenlo_graph_patch'))
       expect(ctxDisabled.tools.schemas(rootDisabled).map(s => s.name)).toContain('avenlo_graph_patch')
+      expect(ctxDisabled.tools.schemas(rootDisabled).map(s => s.name)).not.toContain(AVENLO_TOOLS_SEARCH_NAME)
       rootDisabled.session.append('plan/mode', { active: true })
       ctxDisabled.emit('tools/change')
+      ctxDisabled.emit('llm/adapters-updated')
+      await ctxDisabled.systemPrompt.assemble({ scope: rootDisabled, agent: rootDisabled, readonly: false })
+      expect(resolveModelCallsWhenDisabled).toBe(0)
+
+      // Diagnostics (`enrichInvalidToolArgsFailure`) & telemetry (`reliabilityTracker`) remain active when enabled: false.
+      const invalidRes = await ctxDisabled.tools.execute({
+        name: 'avenlo_graph_patch',
+        callId: ToolCallId('disabled-invalid-args'),
+        arguments: { targetPath: 'wrong-camel-case' },
+        agent: rootDisabled,
+        signal: new AbortController().signal,
+      })
+      expect(invalidRes.isError).toBe(true)
+      expect(JSON.stringify(invalidRes.content)).toContain('target_path')
+      expect(deferralDisabled.getToolCallStats(rootDisabled).failedCalls).toBe(1)
     } finally {
       await ctxDisabled.fiber.dispose()
     }
@@ -1710,13 +1734,35 @@ describe('AvenloToolDeferralService', () => {
       'avenlo_observe_list_skills',
     ])
 
+    const localApiUrl = ['http:', '', 'localhost:3000', 'api', 'orders'].join('/')
+    const ipv6LoopbackUrl = ['http:', '', '[::1]:5173'].join('/')
+    const lanUrl = ['http:', '', '192.168.1.10:3000'].join('/')
+    const svgNsUrl = ['http:', '', 'www.w3.org', '2000', 'svg'].join('/')
+    const publicRepoUrl = 'https://github.com/Hapibit/Avenlo'
     for (const nonDesktop of [
       '帮我修改 src/utils.ts 里的 clamp 函数',
       'explain how TypeScript mapped types work',
       '早安，今天心情不错',
+      `请求 ${localApiUrl} 失败，请排查`,
+      `访问 ${ipv6LoopbackUrl}, 还有 ${lanUrl} 连接超时`,
+      `SVG xmlns="${svgNsUrl}" 图标不显示`,
+      'React click button 弹窗窗口关闭失败',
+      'Fix click outside handler in Dropdown.tsx',
+      '修复前端 Markdown 表格渲染 bug',
+      '前端导出 PDF 按钮报错，帮忙看下代码',
+      '我这里差点一下就崩了',
     ]) {
-      expect(detectPlainLanguageToolPrewarm(nonDesktop)).toEqual([])
+      expect(detectPlainLanguageToolPrewarm(nonDesktop), nonDesktop).toEqual([])
     }
+    expect(detectPlainLanguageToolPrewarm('刚弹出来一个报错窗口，请点击关闭')).toEqual(expectedDesktop6)
+    expect(detectPlainLanguageToolPrewarm('在 Word 里排版一下')).toEqual([
+      'avenlo_observe_l1',
+      'avenlo_observe_windows',
+    ])
+    expect(detectPlainLanguageToolPrewarm(`Error at ${localApiUrl}; see ${publicRepoUrl}`)).toEqual([
+      'web_search',
+      'web_fetch',
+    ])
 
     const ctx = new Context()
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -1907,12 +1953,19 @@ describe('AvenloToolDeferralService', () => {
       expect(detectPlainLanguageToolPrewarm(nonGui)).toEqual([])
     }
 
-    // 4. Turn TTL backoff automatically re-defers unused non-pinned prewarmed tools after prewarmTtlTurns
-    // on non-PTC 'in-history' routes, refreshes TTL on execution, and NEVER demotes search-activated or /plan-pinned tools.
+    // 4. Turn TTL backoff automatically re-defers unused non-pinned registered prewarmed tools after prewarmTtlTurns
+    // when BOTH toolUpdate === 'in-history' AND systemPromptUpdate === 'in-history', pins prewarmed tools once executed,
+    // and keeps inherited tools monotonic once activated.
     expect(DEFAULT_PREWARM_TTL_TURNS).toBe(2)
     class InHistoryMockAdapter extends MockAdapter {
       override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-        return Promise.resolve({ provider, id: model, name: model, toolUpdate: 'in-history' })
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          toolUpdate: 'in-history',
+          systemPromptUpdate: 'in-history',
+        })
       }
     }
     const ctx = new Context()
@@ -1921,16 +1974,12 @@ describe('AvenloToolDeferralService', () => {
     for (const name of [
       'read',
       'edit',
-      'avenlo_graph_read',
-      'avenlo_graph_write',
-      'avenlo_graph_patch',
-      'avenlo_memory_remember',
-      'avenlo_memory_correct',
       'exit_plan_mode',
+      'web_search',
     ]) {
       ctx.tools.register(defineTool({
         name,
-        description: `TTL test tool ${name}`,
+        description: `TTL inherited tool ${name}`,
         parameters: {},
         output: simpleOutput,
         execute: () => Promise.resolve({ ok: true }),
@@ -1941,25 +1990,41 @@ describe('AvenloToolDeferralService', () => {
 
     try {
       const agent = await loop.create(SessionId('prewarm-ttl-root'), { provider: 'mock', model: 'mock' })
-      // Search-activate avenlo_memory_remember (pinned permanently).
+      const deferral = ctx.get('avenloToolDeferral')
+      if (deferral === undefined) throw new Error('expected avenloToolDeferral')
+      for (const name of [
+        'avenlo_graph_read',
+        'avenlo_graph_write',
+        'avenlo_graph_patch',
+        'avenlo_memory_forget',
+      ]) {
+        deferral.registerAgentTool(agent, defineTool({
+          name,
+          description: `TTL registered tool ${name}`,
+          parameters: {},
+          output: simpleOutput,
+          execute: () => Promise.resolve({ ok: true }),
+        }))
+      }
+      // Search-activate avenlo_memory_forget (pinned permanently).
       await ctx.tools.execute({
         callId: ToolCallId('ttl-search'),
         name: AVENLO_TOOLS_SEARCH_NAME,
-        arguments: { query: 'avenlo_memory_remember' },
+        arguments: { query: 'avenlo_memory_forget' },
         agent,
         signal: new AbortController().signal,
       })
 
-      // Turn 1: pre-warm graph tools via plain language.
+      // Turn 1: pre-warm registered graph tools + inherited web_search via plain language.
       agent.session.append('user/message', createUserMessage({
-        content: [{ type: 'text', text: '帮我画个架构图' }],
+        content: [{ type: 'text', text: '帮我联网查一下并画个架构图' }],
         source: { kind: 'user' },
       }), { surfaceOp: 'append' })
       expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_graph_write')
       expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('avenlo_graph_read')
+      expect(ctx.tools.schemas(agent).map(s => s.name)).toContain('web_search')
 
-      // Execute avenlo_graph_read on Turn 1; still kept on Turn 2, then Turn 2 uses avenlo_graph_read again (refreshing its TTL),
-      // while unused avenlo_graph_write expires cleanly after 2 idle turns (Turn 3) and search-pinned avenlo_memory_remember stays active!
+      // Turn 2: execute avenlo_graph_read -> permanently pins it so it will NEVER sawtooth-unload later!
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: '继续分析代码' }],
         source: { kind: 'user' },
@@ -1974,8 +2039,8 @@ describe('AvenloToolDeferralService', () => {
         signal: new AbortController().signal,
       })
 
-      // Turn 3: 2 unused turns since Turn 1 for avenlo_graph_write -> demoted; avenlo_graph_read refreshed on Turn 2 -> kept;
-      // search-pinned avenlo_memory_remember -> kept!
+      // Turn 3: 2 unused turns since Turn 1 for unused registered tools (avenlo_graph_write, avenlo_graph_patch) -> demoted;
+      // executed avenlo_graph_read, inherited web_search, and search-pinned avenlo_memory_forget all remain active!
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: '再改一版文档结构' }],
         source: { kind: 'user' },
@@ -1984,16 +2049,18 @@ describe('AvenloToolDeferralService', () => {
       expect(namesTurn3).not.toContain('avenlo_graph_write')
       expect(namesTurn3).not.toContain('avenlo_graph_patch')
       expect(namesTurn3).toContain('avenlo_graph_read')
-      expect(namesTurn3).toContain('avenlo_memory_remember')
+      expect(namesTurn3).toContain('web_search')
+      expect(namesTurn3).toContain('avenlo_memory_forget')
 
-      // Turn 4: 2 idle turns since Turn 2 use of avenlo_graph_read -> now demotes too!
+      // Turn 4: executed avenlo_graph_read and inherited web_search stay permanently pinned (no sawtooth unload)!
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: '写个单测验证' }],
         source: { kind: 'user' },
       }), { surfaceOp: 'append' })
       const namesTurn4 = ctx.tools.schemas(agent).map(s => s.name)
-      expect(namesTurn4).not.toContain('avenlo_graph_read')
-      expect(namesTurn4).toContain('avenlo_memory_remember')
+      expect(namesTurn4).toContain('avenlo_graph_read')
+      expect(namesTurn4).toContain('web_search')
+      expect(namesTurn4).toContain('avenlo_memory_forget')
     } finally {
       await ctx.fiber.dispose()
     }
@@ -2076,6 +2143,7 @@ describe('AvenloToolDeferralService', () => {
           id: model,
           name: model,
           ...(toolUpdate === undefined ? {} : { toolUpdate }),
+          ...(model === 'in-history' ? { systemPromptUpdate: 'in-history' as const } : {}),
         })
       }
 
@@ -2430,6 +2498,125 @@ describe('AvenloToolDeferralService', () => {
       expect(parsed.matches).toHaveLength(5)
 
       disposeCircular()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('bounds safeJsonStringify depth, handles throwing Proxy ownKeys, and rolls back readonly exposure on register/restrict failures', async () => {
+    // P2-3: Infinite fresh-object toJSON recursion and throwing Proxy ownKeys.
+    const makeInfiniteToJson = (): { toJSON(): unknown } => ({
+      toJSON: () => makeInfiniteToJson(),
+    })
+    expect(safeJsonStringify(makeInfiniteToJson())).toContain('[MaxDepth]')
+
+    const throwingProxy = new Proxy({}, {
+      ownKeys() {
+        throw new Error('ownKeys boom')
+      },
+    })
+    expect(safeJsonStringify(throwingProxy)).toBe('{}')
+
+    // AB-6: Revoked Proxy, throwing .length getter, and sparse giant array.
+    const { proxy: revokedProxy, revoke } = Proxy.revocable<Record<string, unknown>>({ a: 1 }, {})
+    revoke()
+    expect(safeJsonStringify(revokedProxy)).toBe('null')
+
+    const throwingLengthArray = new Proxy([] as unknown[], {
+      get(target, prop, receiver): unknown {
+        if (prop === 'length') throw new Error('length boom')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    expect(safeJsonStringify(throwingLengthArray)).toBe('null')
+
+    const sparseJson = safeJsonStringify(new Array(1e7))
+    const parsedSparse = JSON.parse(sparseJson) as unknown[]
+    expect(Array.isArray(parsedSparse)).toBe(true)
+    expect(parsedSparse.length).toBe(1_000)
+
+    // P1-2: Synchronous register() throw must not leak exposure refcount.
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const deferral = new AvenloToolDeferralService(ctx)
+    try {
+      const agent = await loop.create(SessionId('exposure-rollback-root'), { provider: 'mock', model: 'mock' })
+      const readDef = defineTool({
+        name: 'probe_throw_reg_read',
+        description: 'Read tool whose temp register throws once',
+        planAccess: 'read',
+        parameters: {},
+        output: simpleOutput,
+        execute: () => Promise.resolve({ ok: true }),
+      })
+      deferral.registerAgentTool(agent, readDef, { category: 'knowledge' })
+
+      const origRegister = agent.ctx.tools.register.bind(agent.ctx.tools)
+      let failNext = true
+      agent.ctx.tools.register = (def: ToolDefinition) => {
+        if (failNext && def.name === 'probe_throw_reg_read') {
+          failNext = false
+          throw new Error('register boom')
+        }
+        return origRegister(def)
+      }
+
+      await expect(deferral.invokeReadonlyDeferredTool(agent, 'probe_throw_reg_read', () => Promise.resolve('nope'))).rejects.toThrow('register boom')
+      // Subsequent call must succeed and restore cleanly (proving refcount rolled back to 0).
+      const recovered = await deferral.invokeReadonlyDeferredTool(agent, 'probe_throw_reg_read', () => Promise.resolve('ok'))
+      expect(recovered).toBe('ok')
+      expect(agent.ctx.tools.get('probe_throw_reg_read', agent)).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('restores deniedInheritedNames when prevDisposer throws during invokeReadonlyDeferredTool', async () => {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const inheritedTool = defineTool({
+      name: 'inherited_probe_ro',
+      description: 'Inherited read-only deferred tool for disposer-throw regression',
+      planAccess: 'read',
+      parameters: {},
+      output: simpleOutput,
+      execute: () => Promise.resolve({ ok: true }),
+    })
+    ctx.tools.register(inheritedTool)
+    const deferral = new AvenloToolDeferralService(ctx, { deferInheritedTools: true })
+    try {
+      const agent = await loop.create(SessionId('inherit-dispose-boom-root'), { provider: 'mock', model: 'mock' })
+      const stateMap = Reflect.get(deferral, 'agentStates') as Map<unknown, {
+        readonly deniedInheritedNames: Set<string>
+        disposeDeny?: () => void
+        readonly entries: Map<string, { readonly source: 'registered' | 'inherited'; activated: boolean }>
+      }>
+      const state = stateMap.get(agent)
+      if (state === undefined) throw new Error('expected agent deferral state')
+      expect(state.deniedInheritedNames.has('inherited_probe_ro')).toBe(true)
+
+      const origRestrict = agent.ctx.tools.restrict.bind(agent.ctx.tools)
+      let latestDenyList: readonly string[] = []
+      agent.ctx.tools.restrict = (filter) => {
+        latestDenyList = [...(filter.deny ?? [])]
+        return origRestrict(filter)
+      }
+      const origDisposeDeny = state.disposeDeny
+      state.disposeDeny = () => {
+        origDisposeDeny?.()
+        throw new Error('dispose-boom')
+      }
+
+      await expect(
+        deferral.invokeReadonlyDeferredTool(agent, 'inherited_probe_ro', () => Promise.resolve('should-not-run')),
+      ).rejects.toThrow('dispose-boom')
+
+      expect(state.deniedInheritedNames.has('inherited_probe_ro')).toBe(true)
+      expect(latestDenyList).toContain('inherited_probe_ro')
     } finally {
       await ctx.fiber.dispose()
     }

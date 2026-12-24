@@ -9,7 +9,7 @@ import type {
   ReasoningEffortId,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { isAbortError, isErrorCode, isPlainRecord } from './internal-helpers.ts'
+import { isAbortError, isErrorCode } from './internal-helpers.ts'
 
 /** 后台或按需有界临时调用的归一化状态。 */
 export type BoundedEphemeralLlmStatus =
@@ -26,11 +26,10 @@ export type BoundedEphemeralLlmResult =
   | { readonly status: 'ok'; readonly text: string }
   | { readonly status: Exclude<BoundedEphemeralLlmStatus, 'ok'> }
 
-/** 仅用于 `ctx.logger.debug` 的无强制类型转换安全调试日志辅助。 */
+/** 安全调用 `ctx.logger.debug` 的调试日志辅助。 */
 export function logContextDebug(ctx: Context, message: string, detail: unknown): void {
-  const logger: unknown = Reflect.get(ctx, 'logger')
-  if (isPlainRecord(logger) && typeof logger['debug'] === 'function') {
-    Reflect.apply(logger['debug'], logger, [message, detail])
+  if (typeof ctx.logger.debug === 'function') {
+    ctx.logger.debug(message, detail)
   }
 }
 

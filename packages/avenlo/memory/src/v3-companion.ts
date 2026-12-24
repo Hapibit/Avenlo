@@ -7,15 +7,14 @@
  * - 前瞻性记忆触发器（本地时间窗 + 同轮冷却去重 + snooze）；
  * - 4 维价值评估门控 + 涌现场景缓存 + 元认知状态快照。
  */
-import { readFileSync, statSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { analyzeCausalBeliefRipple, type CausalRippleAlert } from './causal-belief-ripple.ts'
+import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { buildEmergentScenes, deriveMemoryScene, type MemorySceneSummary } from './emergent-scenes.ts'
 import { visible as inScope } from './evolution.ts'
-import { isPlainRecord, pickDefined, writeTextAtomic } from './internal-helpers.ts'
+import { pickDefined } from './internal-helpers.ts'
 import { evaluateMemoryValue, type MemoryValueCandidateInput } from './memory-governance.ts'
 import {
   EpisodicTimelineStore,
@@ -49,7 +48,6 @@ const MAX_RIPPLE_ALERTS = 16
 const MAX_SCENE_CACHE = 16
 const MAX_RIPPLE_CACHE = 32
 const MAX_EPISTEMIC_SESSIONS = 128
-const RIPPLE_DISMISSALS_FILENAME = 'ripple-dismissals.json'
 
 /** 识别用户提问中携带的历史回溯时间线索（仅此时才检索 SQLite 情景时间线，日常对话零开销）。 */
 export const HISTORICAL_TIME_CUE_RE = new RegExp([
@@ -97,19 +95,16 @@ export interface PreStepV3Enrichment {
   readonly historicalEpisodes: readonly EpisodicEventRecord[]
 }
 
-/** 伴生协调器：持有三大持久化子存储、有界作用域缓存及因果波纹告警。 */
+/** 伴生协调器：持有三大持久化子存储（共用 `avenlo-core.sqlite`）、有界作用域缓存及因果波纹告警。 */
 export class MemoryV3Companion {
   readonly episodic: EpisodicTimelineStore
   readonly tombstones: MemoryTombstoneStore
   readonly prospective: ProspectiveMemoryStore
+  private readonly coreDb: AvenloCoreDbService
   private rippleAlerts: CausalRippleAlert[] = []
   private readonly dismissedAlertIds = new Set<string>()
   private readonly dismissedTargetKeys = new Set<string>()
-  private readonly dismissalsFile: string
-  private dismissalsDiskMtimeMs = -1
-  private dismissalsDiskSize = -1
-  private dismissalsLoaded = false
-  private dismissalWriteChain: Promise<void> = Promise.resolve()
+  private dismissalsRev = -1
   private rippleVersion = 0
   get rippleGeneration(): number { return this.rippleVersion }
   private readonly rippleCache = new Map<string, readonly CausalRippleAlert[]>()
@@ -117,36 +112,58 @@ export class MemoryV3Companion {
   private readonly epistemicBySession = new Map<string, EpistemicRecallStatus>()
   private readonly forgottenMemoryIds = new Set<string>()
 
-  constructor(dir: string, options: { readonly onRevision?: () => void } = {}) {
-    this.episodic = new EpisodicTimelineStore(dir)
-    this.tombstones = new MemoryTombstoneStore(dir)
-    this.prospective = new ProspectiveMemoryStore(dir, options.onRevision ? { onMutated: options.onRevision } : {})
-    this.dismissalsFile = join(dir, RIPPLE_DISMISSALS_FILENAME)
+  private readonly ownsCoreDb: boolean
+
+  constructor(dirOrDbPath: string, options: { readonly onRevision?: () => void; readonly coreDb?: AvenloCoreDbService } = {}) {
+    const dbPath = resolveCoreDbPath(dirOrDbPath)
+    this.ownsCoreDb = options.coreDb === undefined
+    this.coreDb = options.coreDb ?? openCoreDb(dbPath)
+    this.episodic = new EpisodicTimelineStore(dbPath, { coreDb: this.coreDb })
+    this.tombstones = new MemoryTombstoneStore(dbPath, this.coreDb)
+    this.prospective = new ProspectiveMemoryStore(dbPath, {
+      ...(options.onRevision ? { onMutated: options.onRevision } : {}),
+      coreDb: this.coreDb,
+    })
   }
 
-  /**
-   * 记录被遗忘/删除记录的零明文哈希墓碑，清理受波及告警与情景时间线原文，并记入脱敏审计摘要。
-   * @param records - 被遗忘的记忆记录摘要列表。
-   * @param reason - 可选遗忘原因标签。
-   * @param view - 可选触发遗忘时的会话/工作区视图。
-   */
-  async recordForget(
+  /** 在外部 `BEGIN IMMEDIATE` 事务内原子写入遗忘墓碑、清理情景时间线并记入脱敏审计摘要。 */
+  recordForgetInTx(
+    db: DatabaseSync,
+    prepare: (sql: string) => StatementSync,
     records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
     reason?: string,
     view?: Pick<MemoryView, 'sessionId' | 'workspaceId'>,
-  ): Promise<void> {
+  ): void {
     if (records.length === 0) return
     const forgottenIds = records.map(r => r.id)
     this.invalidateRippleForIds(forgottenIds)
     for (const id of forgottenIds) this.forgottenMemoryIds.add(id)
-    this.episodic.purgeByMemoryIds(forgottenIds)
-    await this.tombstones.recordForget(records, reason)
-    this.episodic.appendEpisode({
+    this.episodic.purgeByMemoryIdsInTx(db, prepare, forgottenIds)
+    this.tombstones.recordForgetInTx(db, prepare, records, reason)
+    this.episodic.appendEpisodeInTx(db, prepare, {
       kind: 'forget',
       summary: `已按用户请求级联遗忘 ${records.length} 条记忆（仅保留零明文墓碑指纹）`,
       ...(view?.sessionId ? { sessionId: String(view.sessionId) } : {}),
       ...(view?.workspaceId ? { workspaceId: String(view.workspaceId) } : {}),
     })
+  }
+
+  /**
+   * 记录被遗忘/删除记录的零明文哈希墓碑，清理受波及告警与情景时间线原文，并记入脱敏审计摘要（单事务原子提交）。
+   * @param records - 被遗忘的记忆记录摘要列表。
+   * @param reason - 可选遗忘原因标签。
+   * @param view - 可选触发遗忘时的会话/工作区视图。
+   */
+  recordForget(
+    records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
+    reason?: string,
+    view?: Pick<MemoryView, 'sessionId' | 'workspaceId'>,
+  ): Promise<void> {
+    if (records.length === 0) return Promise.resolve()
+    this.coreDb.withImmediateTx((db, prepare) => {
+      this.recordForgetInTx(db, prepare, records, reason, view)
+    })
+    return Promise.resolve()
   }
 
   /**
@@ -335,9 +352,10 @@ export class MemoryV3Companion {
     this.bumpRippleVersion()
   }
 
-  /** 用户在 UI 忽略指定因果波纹告警或单条下游建议（原子持久化至 `ripple-dismissals.json`，重启后不再复活）。 */
+  /** 用户在 UI 忽略指定因果波纹告警或单条下游建议（原子持久化至 `memory_ripple_dismissals` 表，重启后不再复活）。 */
   dismissRippleAlert(alertId: string, targetRecordId?: MemoryId): boolean {
     this.ensureDismissalsLoaded()
+    const nowIso = new Date().toISOString()
     if (targetRecordId !== undefined) {
       const targetKey = `${alertId}:${targetRecordId}`
       this.dismissedTargetKeys.add(targetKey)
@@ -346,21 +364,19 @@ export class MemoryV3Companion {
         const remaining = alert.proposals.filter(p => p.targetRecordId !== targetRecordId)
         return remaining.length === 0 ? [] : [{ ...alert, proposals: remaining }]
       })
+      this.persistDismissalRow(targetKey, 'target', nowIso)
       this.bumpRippleVersion()
-      this.schedulePersistDismissals()
       return true
     }
     this.dismissedAlertIds.add(alertId)
     this.rippleAlerts = this.rippleAlerts.filter(a => a.id !== alertId)
+    this.persistDismissalRow(alertId, 'alert', nowIso)
     this.bumpRippleVersion()
-    this.schedulePersistDismissals()
     return true
   }
 
-  /** 等待所有待落盘的因果波纹忽略状态写入磁盘完成。 */
-  async flushDismissals(): Promise<void> {
-    await this.dismissalWriteChain
-  }
+  /** 兼容接口：因果波纹忽略状态已同步提交至 SQLite 事务，调用立即完成。 */
+  async flushDismissals(): Promise<void> {}
 
   /** 统一接入其余演化写路（OwnerCommit / Review / MoveOrPromote / Undo / Rollback）。 */
   recordEvolutionMutation(params: {
@@ -559,20 +575,22 @@ export class MemoryV3Companion {
   async captureUserMessageProspective(
     userText: string,
     workspaceId?: string,
-    options?: { readonly turnId?: string },
+    options?: { readonly turnId?: string; readonly utteranceStartedAt?: number | string },
   ): Promise<ProspectiveTrigger | undefined> {
     const intent = detectProspectiveIntent(userText)
     if (intent === undefined) return undefined
     const sourceMessageKey = normalizeProspectiveSourceKey(userText)
-    return this.prospective.add({
+    const created = await this.prospective.add({
       ...intent,
       sourceText: userText,
       ...pickDefined({
         workspaceId,
         createdTurnId: options?.turnId,
         sourceMessageKey,
+        utteranceStartedAt: options?.utteranceStartedAt,
       }),
     })
+    return created.droppedByTombstone === true ? undefined : created
   }
 
   /** 读取指定会话最近一次 pre-step 元认知状态，用于 UI 与概览暴露。 */
@@ -677,6 +695,9 @@ export class MemoryV3Companion {
     this.epistemicBySession.clear()
     this.forgottenMemoryIds.clear()
     this.episodic.close()
+    this.tombstones.close()
+    this.prospective.close()
+    if (this.ownsCoreDb) this.coreDb.close()
   }
 
   private bumpRippleVersion(): void {
@@ -685,59 +706,44 @@ export class MemoryV3Companion {
   }
 
   private ensureDismissalsLoaded(): void {
-    const st = statSync(this.dismissalsFile, { throwIfNoEntry: false })
-    if (st === undefined) {
-      this.dismissalsLoaded = true
-      return
-    }
-    if (this.dismissalsLoaded && st.mtimeMs === this.dismissalsDiskMtimeMs && st.size === this.dismissalsDiskSize) {
-      return
-    }
-    this.dismissalsLoaded = true
-    this.dismissalsDiskMtimeMs = st.mtimeMs
-    this.dismissalsDiskSize = st.size
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(this.dismissalsFile, 'utf8'))
-      if (!isPlainRecord(parsed)) return
-      let added = false
-      if (Array.isArray(parsed.alertIds)) {
-        for (const item of parsed.alertIds) {
-          if (typeof item === 'string' && !this.dismissedAlertIds.has(item)) {
-            this.dismissedAlertIds.add(item)
-            added = true
-          }
-        }
+    const rev = this.coreDb.withRead((_db, prepare) => {
+      if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get() === undefined) return -1
+      const row = prepare("SELECT value FROM memory_meta WHERE key = 'ripple_dismissals_rev'").get() as { value?: string } | undefined
+      const n = typeof row?.value === 'string' ? Number(row.value) : 0
+      return Number.isSafeInteger(n) && n >= 0 ? n : 0
+    }, -1)
+    if (rev === -1 || rev === this.dismissalsRev) return
+    this.dismissalsRev = rev
+    const rows = this.coreDb.withRead((_db, prepare) => (
+      prepare('SELECT dismiss_key, kind FROM memory_ripple_dismissals').all() as { dismiss_key: string; kind: string }[]
+    ), [] as { dismiss_key: string; kind: string }[])
+    let added = false
+    for (const row of rows) {
+      if (row.kind === 'alert' && !this.dismissedAlertIds.has(row.dismiss_key)) {
+        this.dismissedAlertIds.add(row.dismiss_key)
+        added = true
+      } else if (row.kind === 'target' && !this.dismissedTargetKeys.has(row.dismiss_key)) {
+        this.dismissedTargetKeys.add(row.dismiss_key)
+        added = true
       }
-      if (Array.isArray(parsed.targetKeys)) {
-        for (const item of parsed.targetKeys) {
-          if (typeof item === 'string' && !this.dismissedTargetKeys.has(item)) {
-            this.dismissedTargetKeys.add(item)
-            added = true
-          }
-        }
-      }
-      if (added) this.bumpRippleVersion()
-    } catch (error: unknown) {
-      void error
     }
+    if (added) this.bumpRippleVersion()
   }
 
-  private schedulePersistDismissals(): void {
-    const payload = JSON.stringify({
-      version: 1,
-      alertIds: [...this.dismissedAlertIds].sort(),
-      targetKeys: [...this.dismissedTargetKeys].sort(),
-    })
-    const writeFile = async (): Promise<void> => {
-      await mkdir(dirname(this.dismissalsFile), { recursive: true, mode: 0o700 })
-      await writeTextAtomic(this.dismissalsFile, payload, { ensureDir: false })
-      const st = statSync(this.dismissalsFile, { throwIfNoEntry: false })
-      if (st !== undefined) {
-        this.dismissalsDiskMtimeMs = st.mtimeMs
-        this.dismissalsDiskSize = st.size
-      }
+  private persistDismissalRow(dismissKey: string, kind: 'alert' | 'target', createdAt: string): void {
+    try {
+      this.dismissalsRev = this.coreDb.withImmediateTx((_db, prepare) => {
+        prepare(
+          'INSERT OR REPLACE INTO memory_ripple_dismissals (dismiss_key, kind, created_at) VALUES (?, ?, ?)',
+        ).run(dismissKey, kind, createdAt)
+        const cur = prepare("SELECT value FROM memory_meta WHERE key = 'ripple_dismissals_rev'").get() as { value?: string } | undefined
+        const nextRev = (typeof cur?.value === 'string' && Number.isSafeInteger(Number(cur.value)) ? Number(cur.value) : 0) + 1
+        prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('ripple_dismissals_rev', ?)").run(String(nextRev))
+        return nextRev
+      })
+    } catch (error: unknown) {
+      console.warn('[avenlo-memory] ripple dismissals persist failed:', error instanceof Error ? error.message : error)
     }
-    this.dismissalWriteChain = this.dismissalWriteChain.catch((prevErr: unknown) => { void prevErr }).then(writeFile)
   }
 
   private pushRippleAlert(alert: CausalRippleAlert): void {

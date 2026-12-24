@@ -17,7 +17,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, HarnessError, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -25,14 +24,15 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
+import { closeAllCompanionCoreDbs } from '../../companion/src/core-db-client.ts'
 import { CompanionGenerationBridge } from '../../companion/src/generation.ts'
-import { defaultLifeSettings } from '../../companion/src/life.ts'
 import { CompanionStore } from '../../companion/src/store.ts'
 import { registerCompanionTools } from '../../companion/src/tools.ts'
 import { registerGraphTools, GRAPH_PATCH_TOOL, GRAPH_READ_MATERIAL_TOOL } from '../../graph/src/tools.ts'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from '../../knowledge/src/access.ts'
 import { registerKnowledgeTools } from '../../knowledge/src/tools.ts'
 import { registerSubagentMemoryProposeTool } from '../../memory/src/subagent-bridge.ts'
+import { closeAllPetCoreDbs } from '../../pet/src/core-db-client.ts'
 import { PetStore } from '../../pet/src/store.ts'
 import { TodoStore } from '../../pet/src/todo-store.ts'
 import { registerPetTools } from '../../pet/src/tools.ts'
@@ -99,9 +99,13 @@ describe('Poteto v2 all-tools schema, deferral & PTC audit regressions', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks()
+    closeAllPetCoreDbs()
+    closeAllCompanionCoreDbs()
     for (const dispose of cleanups.splice(0).reverse()) {
       await dispose()
     }
+    closeAllPetCoreDbs()
+    closeAllCompanionCoreDbs()
   })
 
   it('P0-1: excludes avenlo_voice_hangup from readonly PTC, keeps it eager/Skydive-pinned under deferral, and indexes bilingual synonyms', async () => {
@@ -261,7 +265,7 @@ describe('Poteto v2 all-tools schema, deferral & PTC audit regressions', () => {
       search: async () => ({ query: '', hits: [], total: 0 }),
       files: async () => ({ total: 0, offset: 0, items: [] }),
       readCitation,
-    } as unknown as WorkspaceKnowledgeAccess
+    } as never
     const fakeManager: WorkspaceKnowledgeAccessManager = {
       forCanonicalWorkspace: () => fakeStore,
     }
@@ -337,10 +341,14 @@ describe('Poteto v2 all-tools schema, deferral & PTC audit regressions', () => {
 
   it('P2-8: companion tools throw ToolArgsError (INVALID_ARGS) and receive schema repair hints under deferral', async () => {
     const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-p2-8-'))
-    cleanups.push(() => rm(root, { recursive: true, force: true }))
-    await writeFile(join(root, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
-
-    const store = await CompanionStore.open(join(root, 'persona.json'))
+    cleanups.push(() => {
+      closeAllPetCoreDbs()
+      closeAllCompanionCoreDbs()
+      return rm(root, { recursive: true, force: true })
+    })
+    const dbPath = join(root, 'avenlo-core.sqlite')
+    const store = await CompanionStore.open(dbPath)
+    cleanups.push(() => { store.dispose() })
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
@@ -351,7 +359,8 @@ describe('Poteto v2 all-tools schema, deferral & PTC audit regressions', () => {
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('p2-8-companion'), { provider: 'mock', model: 'mock' })
     await store.attachSession(agent.session.id)
-    const todos = new TodoStore(join(root, 'todos.json'))
+    const todos = new TodoStore(dbPath)
+    cleanups.push(() => { todos.dispose() })
     ctx.reflect.provide('avenloPetTodos', todos)
 
     const lifetime = new AbortController()
@@ -493,7 +502,7 @@ describe('Poteto v2 all-tools schema, deferral & PTC audit regressions', () => {
     petCtx.llm.registerAdapter(['mock'], new MockAdapter())
     const petLoop = await mountAgentLoopTestHarness(petCtx)
     const petAgent = await petLoop.create(SessionId('p2-9-pet'), { provider: 'mock', model: 'mock' })
-    const petStore = await PetStore.open(join(petDir, 'pet.json'), { actionWaitMs: 120 })
+    const petStore = await PetStore.open(join(petDir, 'avenlo-core.sqlite'), { actionWaitMs: 120 })
     const petLifetime = new AbortController()
     cleanups.push(async () => {
       petLifetime.abort()
@@ -579,7 +588,7 @@ describe('Poteto v2 all-tools schema, deferral & PTC audit regressions', () => {
           },
         },
       },
-    } as unknown as Agent
+    } as never
 
     const lifetime = new AbortController()
     const dispose = registerSubagentMemoryProposeTool(

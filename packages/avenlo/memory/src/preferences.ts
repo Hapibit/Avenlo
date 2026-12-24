@@ -10,19 +10,21 @@ export interface MemoryPreferencesDocument { version: 1; items: MemoryPreference
  */
 export function emptyPreferences(): MemoryPreferencesDocument { return { version: 1, items: [] } }
 
+export function parsePreferenceEntry(raw: unknown): MemoryPreference {
+  if (typeof raw !== 'object' || raw === null || !('factId' in raw) || !('pinned' in raw) || typeof raw.pinned !== 'boolean'
+    || !('importance' in raw) || typeof raw.importance !== 'number' || !Number.isInteger(raw.importance) || raw.importance < 0 || raw.importance > 100
+    || !('updatedAt' in raw) || typeof raw.updatedAt !== 'string' || !Number.isFinite(Date.parse(raw.updatedAt)) || new Date(raw.updatedAt).toISOString() !== raw.updatedAt) throw new Error('memory: invalid preference entry')
+  return { factId: memoryId(raw.factId), pinned: raw.pinned, importance: raw.importance, updatedAt: raw.updatedAt }
+}
+
 /**
  * 校验完整排序元数据，损坏或重复身份不能当作空表覆盖。
- * @param value - 本地JSON边界输入。
+ * @param value - 持久化边界输入。
  * @returns 原件排序字段及Host时间；不含事实正文。
  */
 export function parsePreferences(value: unknown): MemoryPreferencesDocument {
   if (typeof value !== 'object' || value === null || !('version' in value) || value.version !== 1 || !('items' in value) || !Array.isArray(value.items)) throw new Error('memory: invalid preference document')
-  const items = value.items.map((raw: unknown): MemoryPreference => {
-    if (typeof raw !== 'object' || raw === null || !('factId' in raw) || !('pinned' in raw) || typeof raw.pinned !== 'boolean'
-      || !('importance' in raw) || typeof raw.importance !== 'number' || !Number.isInteger(raw.importance) || raw.importance < 0 || raw.importance > 100
-      || !('updatedAt' in raw) || typeof raw.updatedAt !== 'string' || !Number.isFinite(Date.parse(raw.updatedAt)) || new Date(raw.updatedAt).toISOString() !== raw.updatedAt) throw new Error('memory: invalid preference entry')
-    return { factId: memoryId(raw.factId), pinned: raw.pinned, importance: raw.importance, updatedAt: raw.updatedAt }
-  })
+  const items = value.items.map(parsePreferenceEntry)
   if (new Set(items.map(item => item.factId)).size !== items.length) throw new Error('memory: duplicate preference identity')
   return { version: 1, items }
 }

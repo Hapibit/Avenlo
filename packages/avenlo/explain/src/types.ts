@@ -18,8 +18,16 @@ export const MIN_PREFERRED_HEIGHT = 120
 /** Maximum preferred height in CSS pixels accepted for an explanation widget. */
 export const MAX_PREFERRED_HEIGHT = 960
 
-/** Parameters accepted by the `avenlo_explain_widget` tool. */
+/** Supported actions accepted by the `avenlo_explain_widget` tool. */
+export const EXPLAIN_WIDGET_ACTIONS = ['create', 'update'] as const
+
+/** Action union for `avenlo_explain_widget` (`'create'` renders new card, `'update'` patches in place). */
+export type ExplainWidgetAction = (typeof EXPLAIN_WIDGET_ACTIONS)[number]
+
+/** Parameters accepted by the `avenlo_explain_widget` tool sanitizer. */
 export interface ExplainWidgetInput {
+  /** Optional stable per-session widget identifier (`w_<8 hex>`) carried into persisted metadata. */
+  readonly widgetId?: string
   /** Concise widget card title displayed in the conversation header. */
   readonly title: string
   /** Optional one-line summary describing what the interactive widget demonstrates. */
@@ -34,6 +42,8 @@ export interface ExplainWidgetInput {
 export interface ExplainWidgetMeta {
   /** Discriminant identifying Avenlo explanation widget metadata. */
   readonly kind: typeof EXPLAIN_META_KIND
+  /** Stable per-session widget identifier (`w_<8 hex>`) used by `action: "update"` in-place patches. */
+  readonly widgetId?: string
   /** Normalized card title. */
   readonly title: string
   /** Optional normalized one-line summary. */

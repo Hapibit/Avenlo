@@ -9,6 +9,7 @@ import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { CompanionGenerationBridge } from '../src/generation.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import type { LifeCommand } from '../src/life.ts'
 import type { CompanionGenerationKind } from '../src/types.ts'
@@ -19,6 +20,7 @@ const item = { start: '00:00', end: '24:00', activity: '读书', location: '家'
 const plan = (date: string): LifeCommand => ({ kind: 'dayplan', date, title: '计划', mood: '', items: [item] })
 
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -45,7 +47,7 @@ async function fixture() {
     await rm(root, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', root)
-  const store = await CompanionStore.open(join(root, 'persona.json'))
+  const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -671,7 +673,7 @@ it('extracts first balanced JSON object with braces/escapes in strings, sizes ma
   ephemeralSpy.mockRejectedValueOnce(new Error('ephemeral transient failure'))
   await h.bridge.generateSilently('diary', '2026-11-13', signal(), { preferredAgent: h.a })
   expect(llmCallCount).toBe(1)
-  expect(h.store.lifeOverview('2026-11-13').diary.at(-1)?.text).toBe('回退直连生成的日记内容')
+  expect(h.store.lifeOverview('2026-11-13').diary[0]?.text).toBe('回退直连生成的日记内容')
 
   // 2) Ephemeral returns truncated/invalid JSON -> rejects cleanly WITHOUT triggering a second fallback LLM call
   ephemeralSpy.mockImplementationOnce(async (input) => {
@@ -690,7 +692,7 @@ it('extracts first balanced JSON object with braces/escapes in strings, sizes ma
   })
   await h.bridge.generateSilently('diary', '2026-11-14', signal(), { preferredAgent: h.a })
   expect(llmCallCount).toBe(2)
-  expect(h.store.lifeOverview('2026-11-14').diary.at(-1)?.text).toBe('回退直连生成的日记内容')
+  expect(h.store.lifeOverview('2026-11-14').diary[0]?.text).toBe('回退直连生成的日记内容')
 
   // 4) Ephemeral returns valid balanced JSON with string braces/escapes & trailing prose -> accepted directly
   ephemeralSpy.mockImplementationOnce(async (input) => {
@@ -702,7 +704,7 @@ it('extracts first balanced JSON object with braces/escapes in strings, sizes ma
   })
   await h.bridge.generateSilently('diary', '2026-11-15', signal(), { preferredAgent: h.a })
   expect(llmCallCount).toBe(2)
-  expect(h.store.lifeOverview('2026-11-15').diary.at(-1)?.text).toBe('今天写了 "} 花括号测试 } 也很顺利')
+  expect(h.store.lifeOverview('2026-11-15').diary[0]?.text).toBe('今天写了 "} 花括号测试 } 也很顺利')
 
   // Verify kind-based maxOutputTokens sizing (diary=1024, weekly=1536, dayplan=2048)
   ephemeralSpy.mockImplementationOnce(async (input) => {

@@ -1,4 +1,3 @@
-import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -24,6 +23,7 @@ import { memoryId } from '../src/durable.ts'
 import { computeRecordRevisionHash } from '../src/internal-helpers.ts'
 import { rerankRecallCandidates } from '../src/llm-index.ts'
 import { consolidateCues } from '../src/remote.ts'
+import { CueBuffer } from '../src/cues.ts'
 import { MemoryStore } from '../src/store.ts'
 import { formatHistoricalEpisodesBlock, MemoryV3Companion } from '../src/v3-companion.ts'
 import type { MemoryRecord } from '../src/types.ts'
@@ -54,9 +54,9 @@ async function makeTempDir(prefix = 'avenlo-nine-bugs-'): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   cleanups.push(async () => {
     closeRuntimeDb(dir)
-    closeRuntimeDb(join(dir, 'avenlo', 'memory'))
+    closeRuntimeDb(join(dir, 'avenlo'))
     closeEpisodicTimelineDb(dir)
-    closeEpisodicTimelineDb(join(dir, 'avenlo', 'memory'))
+    closeEpisodicTimelineDb(join(dir, 'avenlo'))
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + prefix)) throw new Error('unexpected cleanup path')
     await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 })
   })
@@ -283,9 +283,11 @@ describe('memory nine verified bugs regression suite', () => {
       arguments: JSON.stringify({ title: '成功的图谱协作' }),
     })
     // Before tool/result arrives, cue must NOT have been eagerly recorded yet
-    const cuesPath = join(home, 'avenlo', 'memory', 'cues.json')
+    const avenloDir = join(home, 'avenlo')
     await new Promise(r => setTimeout(r, 30))
-    expect(existsSync(cuesPath)).toBe(false)
+    const cueBefore = await CueBuffer.open(avenloDir)
+    expect(cueBefore.allCues()).toHaveLength(0)
+    cueBefore.close()
 
     agent.session.append('tool/result', {
       turn: 1,
@@ -316,17 +318,21 @@ describe('memory nine verified bugs regression suite', () => {
       isError: false,
     })
 
-    await vi.waitFor(() => {
-      expect(existsSync(cuesPath)).toBe(true)
-      const doc = JSON.parse(readFileSync(cuesPath, 'utf8')) as { cues: Array<{ seq: number; snippet: string }> }
-      expect(doc.cues).toHaveLength(2)
+    let persistedCues: readonly { readonly seq: number; readonly snippet: string }[] = []
+    await vi.waitFor(async () => {
+      const probe = await CueBuffer.open(avenloDir)
+      try {
+        persistedCues = probe.allCues()
+      } finally {
+        probe.close()
+      }
+      expect(persistedCues).toHaveLength(2)
     }, { timeout: 3000 })
 
-    const doc = JSON.parse(readFileSync(cuesPath, 'utf8')) as { cues: Array<{ seq: number; snippet: string }> }
-    expect(doc.cues.map(c => c.seq)).toEqual([okCallEv.seq, okPtcStart.seq])
-    expect(doc.cues.some(c => c.snippet.includes('成功的图谱协作'))).toBe(true)
-    expect(doc.cues.some(c => c.snippet.includes('成功的交互实验台'))).toBe(true)
-    expect(doc.cues.some(c => c.snippet.includes('失败的'))).toBe(false)
+    expect(persistedCues.map(c => c.seq)).toEqual([okCallEv.seq, okPtcStart.seq])
+    expect(persistedCues.some(c => c.snippet.includes('成功的图谱协作'))).toBe(true)
+    expect(persistedCues.some(c => c.snippet.includes('成功的交互实验台'))).toBe(true)
+    expect(persistedCues.some(c => c.snippet.includes('失败的'))).toBe(false)
   })
 
   it('[Bug 4] exposes Bailian region on ResolvedMemoryEmbedding and routes rerank URL to Singapore vs Beijing', async () => {
@@ -604,7 +610,7 @@ describe('memory nine verified bugs regression suite', () => {
     ctx.llm.registerAdapter(['mock'], new RecordingAdapter())
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(rootSessionId, { provider: 'mock', model: 'mock' })
-    const store = await MemoryStore.open(join(root, 'avenlo', 'memory'), {}, sid => ({ sessionId: sid }))
+    const store = await MemoryStore.open(join(root, 'avenlo'), {}, sid => ({ sessionId: sid }))
     cleanups.push(() => { store.close() })
 
     // Append one uncued message + 26 cued messages so promptEntries contains ONLY the last 24 (userSeqs[2..25])

@@ -1,0 +1,446 @@
+/**
+ * 跨端自动成长演化协调器与无会话全局成长演化引擎：
+ * - 不依赖任何已选中的桌面会话，直接整合 QQ 主人私聊、全局活跃主人记忆与活体桌面根会话执行真实演化；
+ * - 监听桌面非无痕根会话 `turn/end`、`'avenlo/memory-updated'` 与 QQ 主人私聊新增消息累计轮数，
+ *   达到阈值且满足静默/免打扰/专注/并发锁守卫时在后台非阻塞自动演化并归零计数。
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { AttentionArbiterService } from './attention-arbiter.ts'
+import {
+  buildCrossSurfaceGrowthPrompt,
+  collectCrossSurfaceGrowthMaterial,
+  countNewQqOwnerInboundInTx,
+  extractSessionBlockText,
+  MAX_CROSS_SURFACE_ITEM_CHARS,
+  parseCrossSurfaceProposals,
+  sanitizeCrossSurfaceSnippet,
+  type DesktopSessionSnippetBucket,
+} from './cross-surface-growth-material.ts'
+import { emitCompanionUpdated } from './events.ts'
+import { CompanionGenerationFailure } from './generation.ts'
+import { extractJsonObject } from './generation-silent-helpers.ts'
+import { DEFAULT_GROWTH_AUTO_EVOLVE_EVERY } from './growth-evolution-config.ts'
+import { isDesktopDndActive, isVoiceCallActive } from './life-scheduler-probes.ts'
+import { readDefaultModelSelectionService, readLlmService } from './service-contracts.ts'
+import {
+  DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
+  findIdleRootAgent,
+  pickDefined,
+  raceAbortSignal,
+  readMemorySessionLens,
+  resolvePositiveTimeoutMs,
+} from './shared.ts'
+import type { CompanionStore } from './store.ts'
+import type { GrowthEvolutionResult } from './types.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Listen for committed objective memory additions/approvals/preferences from `avenlo-memory`
+     * to synchronize cross-surface turn counters (including bridged QQ owner messages).
+     * @param detail - Memory update category.
+     * @mode emit
+     */
+    'avenlo/memory-updated'(detail: { readonly kind: 'remember' | 'approve' | 'preference' }): void
+  }
+}
+
+const AUTO_FAILURE_COOLDOWN_MS = 5 * 60_000
+
+const pickLowReasoningEffort: ConfigureCall = (
+  controls: Readonly<LlmCallControls>,
+  modelInfo: Readonly<LlmResolvedModelInfo>,
+): LlmCallControls => {
+  const efforts = modelInfo.reasoning?.efforts
+  if (efforts === undefined || efforts.length === 0) return { ...controls }
+  const ids = efforts
+    .map(item => item.id)
+    .filter((id): id is ReasoningEffortId => typeof id === 'string' && id.length > 0)
+  for (const preferred of ['off', 'none', 'minimal', 'low']) {
+    const match = ids.find(id => String(id) === preferred)
+    if (match !== undefined) return { ...controls, reasoningEffort: match }
+  }
+  const first = ids[0]
+  return first === undefined ? { ...controls } : { ...controls, reasoningEffort: first }
+}
+
+async function requestCrossSurfaceGrowthJson(
+  ctx: Context,
+  prompt: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<Record<string, unknown>> {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const combined = AbortSignal.any([signal, timeoutSignal])
+  const preferredAgent: Agent | undefined = findIdleRootAgent(ctx)
+  if (preferredAgent !== undefined) {
+    let ephemeral: Awaited<ReturnType<Agent['tryGenerateEphemeral']>> | undefined
+    try {
+      ephemeral = await raceAbortSignal(
+        preferredAgent.tryGenerateEphemeral({
+          prompt,
+          includeSystemContext: false,
+          maxOutputTokens: 1536,
+          preferLowReasoning: true,
+          signal: combined,
+        }),
+        combined,
+        'companion: 跨端成长演化超时。',
+      )
+    } catch (error: unknown) {
+      if (combined.aborted) throw error
+      ctx.logger.debug('companion: ephemeral cross-surface growth fell back to direct llm: %s', error)
+      ephemeral = undefined
+    }
+    if (ephemeral?.kind === 'text' && ephemeral.text.trim().length > 0) {
+      combined.throwIfAborted()
+      return extractJsonObject(ephemeral.text)
+    }
+  }
+
+  const llm = preferredAgent?.ctx.get('llm') !== undefined
+    ? readLlmService(preferredAgent.ctx)
+    : readLlmService(ctx)
+  const defaultModel = readDefaultModelSelectionService(preferredAgent?.ctx) ?? readDefaultModelSelectionService(ctx)
+  const selection = defaultModel?.currentSelection()
+  const provider = preferredAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
+  const model = preferredAgent?.options.model?.trim() || selection?.model?.trim() || ''
+  if (llm === undefined || llm.available === false || typeof llm.prepareCall !== 'function' || !provider || !model) {
+    throw new CompanionGenerationFailure('companion: 当前尚未配置可用的默认模型，无法执行跨端成长演化。', 'NO_DEFAULT_MODEL')
+  }
+
+  const tokenBudgets = [2048, 4096] as const
+  let rawText = ''
+  for (const [attempt, budget] of tokenBudgets.entries()) {
+    const prepared = await raceAbortSignal(
+      llm.prepareCall({ provider, model, maxTokens: budget }, combined, pickLowReasoningEffort),
+      combined,
+      'companion: 跨端成长演化超时。',
+    )
+    let deltaText = ''
+    let endedText = ''
+    let truncated = false
+    const streamRequest = {
+      ...prepared.config,
+      system: '请严格输出一个合法的 JSON 对象，不要包含任何代码块或多余解释。',
+      messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: prompt }] }],
+      signal: combined,
+    }
+    const chunkStream = prepared.streamEphemeral !== undefined
+      ? prepared.streamEphemeral(streamRequest)
+      : prepared.stream(streamRequest)
+    for await (const chunk of chunkStream) {
+      combined.throwIfAborted()
+      if (chunk.type === 'text-delta') deltaText += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
+        endedText += chunk.block.text
+      } else if (chunk.type === 'finish') {
+        if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+          const failureCode = typeof chunk.reason.failure?.code === 'string' ? chunk.reason.failure.code.trim() : ''
+          const failureMessage = typeof chunk.reason.failure?.message === 'string' ? chunk.reason.failure.message.trim() : ''
+          throw new CompanionGenerationFailure(
+            `companion: 跨端成长演化失败（${failureMessage || failureCode || chunk.reason.kind}）。`,
+            failureCode || undefined,
+          )
+        }
+        if (chunk.reason.kind === 'max-tokens') truncated = true
+      }
+    }
+    if (truncated) {
+      if (attempt + 1 < tokenBudgets.length) continue
+      throw new CompanionGenerationFailure('companion: 跨端成长演化输出被截断，已跳过保存。', 'MAX_TOKENS_TRUNCATED')
+    }
+    rawText = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
+    break
+  }
+  combined.throwIfAborted()
+  return extractJsonObject(rawText)
+}
+
+/** 协调跨端对话轮数累计、后台自动成长演化触发与无会话全局手动成长演化。 */
+export class CrossSurfaceGrowthCoordinator {
+  private readonly listeners: (() => void)[] = []
+  private readonly humanTurnSessions = new Set<string>()
+  private readonly recentDesktopBuckets = new Map<string, DesktopSessionSnippetBucket>()
+  private readonly timeoutMs: number
+  private readonly arbiter: AttentionArbiterService | undefined
+  private turnSyncChain: Promise<void> = Promise.resolve()
+  private inFlight: Promise<GrowthEvolutionResult> | undefined
+  private autoFailureCooldownUntil = 0
+  private disposed = false
+  private readonly onAbort = (): void => { this.dispose() }
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly store: CompanionStore,
+    private readonly lifetime: AbortSignal,
+    private readonly publish: () => void,
+    options: {
+      readonly arbiter?: AttentionArbiterService
+      readonly timeoutMs?: number
+    } = {},
+  ) {
+    this.arbiter = options.arbiter
+    this.timeoutMs = resolvePositiveTimeoutMs(options.timeoutMs, DEFAULT_SILENT_GENERATION_TIMEOUT_MS)
+    if (lifetime.aborted) {
+      this.disposed = true
+      return
+    }
+    this.listeners.push(
+      ctx.on('session/event', (session, event) => {
+        if (this.isInactive() || session.header.origin === 'subagent') return
+        if (event.type === 'user/message') {
+          if (event.data.source.kind === 'user') {
+            this.humanTurnSessions.add(session.id)
+            if (readMemorySessionLens(ctx, session.id) !== 'incognito') {
+              const clean = sanitizeCrossSurfaceSnippet(
+                extractSessionBlockText(event.data.content),
+                MAX_CROSS_SURFACE_ITEM_CHARS - 6,
+                true,
+              )
+              if (clean !== undefined) this.appendDesktopSnippet(session.id, `主人: ${clean}`, event.time)
+            }
+          }
+          return
+        }
+        if (event.type === 'assistant/message') {
+          if (readMemorySessionLens(ctx, session.id) !== 'incognito') {
+            const clean = sanitizeCrossSurfaceSnippet(
+              extractSessionBlockText(event.data.message.content),
+              MAX_CROSS_SURFACE_ITEM_CHARS - 4,
+              false,
+            )
+            if (clean !== undefined) this.appendDesktopSnippet(session.id, `我: ${clean}`, event.time)
+          }
+          return
+        }
+        if (event.type !== 'turn/end') return
+        const hadHumanTurn = this.humanTurnSessions.delete(session.id)
+        if (!hadHumanTurn || event.data.reason.kind !== 'completed') return
+        if (readMemorySessionLens(ctx, session.id) === 'incognito') return
+        void this.enqueueTurnSync({ desktopDelta: 1 })
+      }, { global: true }),
+    )
+    this.listeners.push(
+      ctx.on('session/disposed', (session) => {
+        this.humanTurnSessions.delete(session.id)
+        this.recentDesktopBuckets.delete(session.id)
+      }, { global: true }),
+    )
+    this.listeners.push(
+      ctx.on('avenlo/memory-updated', () => {
+        if (this.isInactive()) return
+        void this.enqueueTurnSync({ desktopDelta: 0 })
+      }, { global: true }),
+    )
+    this.listeners.push(
+      store.coreDb().subscribeDomainChanged((event) => {
+        if (this.isInactive() || (event.domain !== 'memory' && event.domain !== 'qq')) return
+        void this.enqueueTurnSync({ desktopDelta: 0 })
+      }),
+    )
+    lifetime.addEventListener('abort', this.onAbort, { once: true })
+  }
+
+  private appendDesktopSnippet(sessionId: string, line: string, at: number): void {
+    let bucket = this.recentDesktopBuckets.get(sessionId)
+    if (bucket === undefined) {
+      bucket = { lines: [], lastAt: at }
+      this.recentDesktopBuckets.set(sessionId, bucket)
+      while (this.recentDesktopBuckets.size > 16) {
+        const oldest = this.recentDesktopBuckets.keys().next()
+        if (oldest.done) break
+        this.recentDesktopBuckets.delete(oldest.value)
+      }
+    }
+    bucket.lines.push(line)
+    if (bucket.lines.length > 12) bucket.lines.splice(0, bucket.lines.length - 12)
+    bucket.lastAt = at
+  }
+
+  private isInactive(): boolean {
+    return this.disposed || this.lifetime.aborted
+  }
+
+  private enqueueTurnSync(input: {
+    readonly desktopDelta: number
+  }): Promise<void> {
+    const task = this.turnSyncChain.then(async () => {
+      if (this.isInactive()) return
+      const outcome = await this.store.updateGrowthAutoEvolution((current, prepare) => {
+        const qq = countNewQqOwnerInboundInTx(prepare, current.lastCountedQqMessageId ?? 0)
+        const totalDelta = input.desktopDelta + qq.count
+        if (totalDelta === 0 && qq.maxId === undefined) return undefined
+        const nextMaxQqId = qq.maxId !== undefined
+          ? Math.max(current.lastCountedQqMessageId ?? 0, qq.maxId)
+          : current.lastCountedQqMessageId
+        return {
+          ...current,
+          growthTurnsSinceLastEvolve: current.growthTurnsSinceLastEvolve + totalDelta,
+          ...pickDefined({ lastCountedQqMessageId: nextMaxQqId }),
+        }
+      }, this.lifetime)
+      if (outcome.changed) this.maybeTriggerAutoEvolution()
+    })
+    this.turnSyncChain = task.catch((error: unknown) => {
+      if (!this.isInactive()) {
+        this.ctx.logger.debug('companion: cross-surface growth turn sync skipped: %s', error)
+      }
+    })
+    return this.turnSyncChain
+  }
+
+  /** 供后台调度检查同步尚未入账的 QQ 主人私聊轮数，并在达到阈值时触发非阻塞自动成长演化。 */
+  syncQqTurnsAndMaybeAutoEvolve(): Promise<void> {
+    if (this.isInactive()) return Promise.resolve()
+    return this.enqueueTurnSync({ desktopDelta: 0 })
+  }
+
+  private canRunAutoEvolution(nowMs: number): boolean {
+    if (this.isInactive() || this.inFlight !== undefined) return false
+    if (nowMs < this.autoFailureCooldownUntil) return false
+    const persona = this.store.persona()
+    if (!persona.growthEnabled || persona.growthAutoEvolveEnabled === false) return false
+    const threshold = persona.growthAutoEvolveEvery ?? DEFAULT_GROWTH_AUTO_EVOLVE_EVERY
+    if ((persona.growthTurnsSinceLastEvolve ?? 0) < threshold) return false
+    if (this.store.silent() || this.store.currentVibePreset() === 'focus-silent') return false
+    if (isDesktopDndActive(this.ctx) || isVoiceCallActive(this.ctx)) return false
+    const focus = (this.arbiter ?? this.ctx.get('avenloAttentionArbiter'))?.getFocusLevel(nowMs)
+    if (focus === 'DND_OR_CALL' || focus === 'L0_CODING_FLOW') return false
+    return true
+  }
+
+  private maybeTriggerAutoEvolution(): void {
+    const nowMs = Date.now()
+    if (!this.canRunAutoEvolution(nowMs)) return
+    void this.runEvolution(this.lifetime, 'auto').catch((error: unknown) => {
+      if (this.isInactive()) return
+      this.autoFailureCooldownUntil = Date.now() + AUTO_FAILURE_COOLDOWN_MS
+      this.ctx.logger.warn(
+        'companion: auto cross-surface growth evolution failed: %s',
+        error instanceof Error ? error.message : String(error),
+      )
+    })
+  }
+
+  /**
+   * 执行一次不依赖任何选中桌面会话的全局跨端成长演化（合并 QQ 主人私聊、全局活跃主人记忆与活体桌面根会话）。
+   * @param signal - 当前拥有者请求取消信号。
+   * @returns 实际落盘的新增成长特质与统计结果。
+   */
+  async evolveGlobal(signal: AbortSignal): Promise<GrowthEvolutionResult> {
+    this.lifetime.throwIfAborted()
+    signal.throwIfAborted()
+    if (this.disposed) throw new Error('companion: 跨端成长演化协调器已关闭。')
+    if (!this.store.persona().growthEnabled) throw new Error('companion: growth is disabled by the user')
+    const combined = AbortSignal.any([signal, this.lifetime])
+    if (this.inFlight !== undefined) {
+      return raceAbortSignal(this.inFlight, combined, 'companion: 跨端成长演化已取消。')
+    }
+    return this.runEvolution(combined, 'manual')
+  }
+
+  private runEvolution(signal: AbortSignal, trigger: 'manual' | 'auto'): Promise<GrowthEvolutionResult> {
+    const run = this.executeEvolution(signal, trigger).finally(() => {
+      if (this.inFlight === run) this.inFlight = undefined
+    })
+    this.inFlight = run
+    return run
+  }
+
+  private async executeEvolution(signal: AbortSignal, trigger: 'manual' | 'auto'): Promise<GrowthEvolutionResult> {
+    signal.throwIfAborted()
+    if (!this.store.persona().growthEnabled) {
+      if (trigger === 'manual') throw new Error('companion: growth is disabled by the user')
+      return { added: 0, traits: [], scope: 'all' }
+    }
+    const nowMs = Date.now()
+    const material = await collectCrossSurfaceGrowthMaterial(
+      this.ctx,
+      this.store,
+      this.recentDesktopBuckets,
+      signal,
+      nowMs,
+    )
+    const hasAnyMaterial = material.qqMessages.length > 0
+      || material.memories.length > 0
+      || material.desktopSnippets.length > 0
+
+    if (!hasAnyMaterial) {
+      const emptySummary = '暂无可用的跨端对话或主人记忆素材，本次未新增成长特征。'
+      await this.store.updateGrowthAutoEvolution(current => ({
+        ...current,
+        growthTurnsSinceLastEvolve: 0,
+        growthLastEvolvedAt: nowMs,
+        growthLastEvolveSummary: emptySummary,
+      }), signal)
+      this.publish()
+      emitCompanionUpdated(this.ctx, 'growth')
+      return { added: 0, traits: [], scope: 'all' }
+    }
+
+    const prompt = buildCrossSurfaceGrowthPrompt(this.store, material)
+    const parsed = await requestCrossSurfaceGrowthJson(this.ctx, prompt, signal, this.timeoutMs)
+    signal.throwIfAborted()
+    const { proposals, modelSummary } = parseCrossSurfaceProposals(parsed, material)
+
+    const addedTraits: string[] = []
+    let notRetained = 0
+    for (const proposal of proposals) {
+      signal.throwIfAborted()
+      const commit = await this.store.addGrowth({
+        text: proposal.text,
+        source: material.sourceLabel,
+        weight: proposal.weight,
+        layer: proposal.layer,
+        stream: proposal.stream,
+        ...pickDefined({ evidenceMemoryIds: proposal.evidenceMemoryIds }),
+      }, signal, true)
+      if (commit.retained) addedTraits.push(proposal.text)
+      else notRetained += 1
+    }
+
+    const completedAt = Date.now()
+    const prefix = trigger === 'auto' ? '自动跨端演化' : '跨端演化'
+    const fallbackSummary = addedTraits.length > 0
+      ? `${prefix}新增 ${addedTraits.length} 条成长特征（来源：${material.surfaceDesc}）`
+      : `${prefix}复盘完成（${material.surfaceDesc}），暂无需新增成长特征`
+    const summary = modelSummary !== undefined && addedTraits.length === 0
+      ? `${prefix}（${material.surfaceDesc}）：${modelSummary}`
+      : addedTraits.length > 0 && modelSummary !== undefined
+        ? `${prefix}新增 ${addedTraits.length} 条（${material.surfaceDesc}）：${modelSummary}`
+        : fallbackSummary
+
+    await this.store.updateGrowthAutoEvolution(current => ({
+      ...current,
+      growthTurnsSinceLastEvolve: 0,
+      growthLastEvolvedAt: completedAt,
+      growthLastEvolveSummary: summary,
+      ...pickDefined({
+        lastCountedQqMessageId: material.latestQqMessageId !== undefined
+          ? Math.max(current.lastCountedQqMessageId ?? 0, material.latestQqMessageId)
+          : current.lastCountedQqMessageId,
+      }),
+    }), signal)
+    this.autoFailureCooldownUntil = 0
+    this.publish()
+    emitCompanionUpdated(this.ctx, 'growth')
+    return {
+      added: addedTraits.length,
+      traits: addedTraits,
+      scope: 'all',
+      ...pickDefined({ notRetained: notRetained > 0 ? notRetained : undefined }),
+    }
+  }
+
+  /** 释放事件监听，不中断已提交状态。 */
+  dispose(): void {
+    this.disposed = true
+    this.humanTurnSessions.clear()
+    this.recentDesktopBuckets.clear()
+    for (const off of this.listeners.splice(0)) off()
+    this.lifetime.removeEventListener('abort', this.onAbort)
+  }
+}

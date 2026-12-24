@@ -144,4 +144,46 @@ describe('@deepseek-ai/dsh-avenlo-practice glob ReDoS, caching, and path safety'
       else process.env.DSH_HOME = prevHome
     }
   })
+
+  it('matches inline ** glob patterns in O(N*M) linear time without exponential backtracking', () => {
+    const p10 = `${'a**'.repeat(10)}b`
+    const p20 = `${'a**'.repeat(20)}b`
+    findMatchingGlob('warmup', [p10, p20])
+
+    const t10 = performance.now()
+    expect(findMatchingGlob('a'.repeat(40), [p10])).toBeUndefined()
+    expect(performance.now() - t10).toBeLessThan(2)
+
+    const t20 = performance.now()
+    expect(findMatchingGlob('a'.repeat(60), [p20])).toBeUndefined()
+    expect(performance.now() - t20).toBeLessThan(2)
+
+    expect(findMatchingGlob('a/x/ab', ['a**b'])).toBe('a**b')
+    expect(findMatchingGlob('src/sub/foo-123-bar.ts', ['src/**/foo**bar.ts'])).toBe('src/**/foo**bar.ts')
+    expect(findMatchingGlob('src/foo/x/bar/baz', ['src/foo**bar/**'])).toBe('src/foo**bar/**')
+  })
+
+  it('evaluates >64-branch brace patterns with multiple inline ** in linear NFA time without ReDoS', () => {
+    const adversarialBraceGlob = `${'{a,a}'.repeat(7)}${'a**'.repeat(6)}b`
+    const adversarialInput = `aaaaaaa${'a'.repeat(34)}c`
+    findMatchingGlob('warmup', [adversarialBraceGlob])
+
+    const started = performance.now()
+    expect(findMatchingGlob(adversarialInput, [adversarialBraceGlob])).toBeUndefined()
+    expect(performance.now() - started).toBeLessThan(5)
+
+    // Matching semantics on >64-branch brace + inline ** and directory /** / **/ patterns.
+    expect(findMatchingGlob('aaaaaaa' + 'a'.repeat(34) + 'b', [adversarialBraceGlob])).toBe(adversarialBraceGlob)
+    expect(findMatchingGlob('aaaaaaa' + 'ax/y' + 'a'.repeat(5) + 'b', [adversarialBraceGlob])).toBe(adversarialBraceGlob)
+
+    const largeSlashGlob = '{a,{b,c}}/{d,e}/{f,g}/{h,i}/{j,k}/{l,m}/**/*.ts'
+    expect(findMatchingGlob('c/e/g/i/k/m/deep/file.ts', [largeSlashGlob])).toBe(largeSlashGlob)
+    expect(findMatchingGlob('c/e/g/i/k/m/file.ts', [largeSlashGlob])).toBe(largeSlashGlob)
+    expect(findMatchingGlob('c/e/g/i/k/z/file.ts', [largeSlashGlob])).toBeUndefined()
+
+    const largeEmptyBranchGlob = '{a,}/{b,c}/{d,e}/{f,g}/{h,i}/{j,k}/{l,m}.ts'
+    expect(findMatchingGlob('b/d/f/h/j/l.ts', [largeEmptyBranchGlob])).toBe(largeEmptyBranchGlob)
+    expect(findMatchingGlob('a/c/e/g/i/k/m.ts', [largeEmptyBranchGlob])).toBe(largeEmptyBranchGlob)
+    expect(findMatchingGlob('x/c/e/g/i/k/m.ts', [largeEmptyBranchGlob])).toBeUndefined()
+  })
 })

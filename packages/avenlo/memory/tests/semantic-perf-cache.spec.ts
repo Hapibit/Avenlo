@@ -7,7 +7,7 @@ import {
   SemanticIndex,
   type SemanticCandidate,
 } from '../src/semantic.ts'
-import type { VectorCacheLike } from '../src/vector-cache.ts'
+import type { VectorCacheLike } from '../src/runtime-db.ts'
 
 function referenceCosineFloat64(a: readonly number[], b: readonly number[]): number {
   let scaleA = 0

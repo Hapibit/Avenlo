@@ -151,7 +151,12 @@ function safeCallToJson(value: object, toJson: (...args: unknown[]) => unknown):
   try { return Reflect.apply(toJson, value, []) } catch { return UNREADABLE }
 }
 
-function serializeSafeJson(value: unknown, ancestors: WeakSet<object>): string | undefined {
+const MAX_SAFE_JSON_DEPTH = 64
+const MAX_SAFE_ARRAY_ITEMS = 1_000
+function safeObjectKeys(obj: object): string[] {
+  try { return Object.keys(obj) } catch { return [] }
+}
+function serializeSafeJson(value: unknown, ancestors: WeakSet<object>, depth: number): string | undefined {
   if (value === null) return 'null'
   if (typeof value === 'string') return JSON.stringify(value)
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null'
@@ -159,27 +164,35 @@ function serializeSafeJson(value: unknown, ancestors: WeakSet<object>): string |
   if (typeof value === 'bigint') return JSON.stringify(String(value))
   if (typeof value !== 'object') return undefined
   if (ancestors.has(value)) return '"[Circular]"'
+  if (depth >= MAX_SAFE_JSON_DEPTH) return '"[MaxDepth]"'
   ancestors.add(value)
   try {
     let target: object = value
     const toJson = safeReadProp(value, 'toJSON')
     if (typeof toJson === 'function') {
       const converted = safeCallToJson(value, toJson as (...args: unknown[]) => unknown)
-      if (converted !== UNREADABLE && converted !== value) return serializeSafeJson(converted, ancestors)
+      if (converted !== UNREADABLE && converted !== value) return serializeSafeJson(converted, ancestors, depth + 1)
       if (converted !== UNREADABLE) target = converted
     }
-    if (Array.isArray(target)) {
-      const items = Array.from({ length: target.length }, (_, i) => {
+    let isArr: boolean
+    try { isArr = Array.isArray(target) } catch { return 'null' }
+    if (isArr) {
+      let rawLength: unknown
+      try { rawLength = Reflect.get(target, 'length') } catch { return 'null' }
+      if (typeof rawLength !== 'number' || !Number.isFinite(rawLength) || rawLength < 0) return 'null'
+      const safeLen = Math.min(Math.trunc(rawLength), MAX_SAFE_ARRAY_ITEMS)
+      const items: string[] = []
+      for (let i = 0; i < safeLen; i += 1) {
         const item = safeReadProp(target, i)
-        return item === UNREADABLE ? 'null' : (serializeSafeJson(item, ancestors) ?? 'null')
-      })
+        items.push(item === UNREADABLE ? 'null' : (serializeSafeJson(item, ancestors, depth + 1) ?? 'null'))
+      }
       return `[${items.join(',')}]`
     }
     const parts: string[] = []
-    for (const key of Object.keys(target)) {
+    for (const key of safeObjectKeys(target)) {
       const propVal = safeReadProp(target, key)
       if (propVal === UNREADABLE) continue
-      const encoded = serializeSafeJson(propVal, ancestors)
+      const encoded = serializeSafeJson(propVal, ancestors, depth + 1)
       if (encoded !== undefined) parts.push(`${JSON.stringify(key)}:${encoded}`)
     }
     return `{${parts.join(',')}}`
@@ -189,7 +202,7 @@ function serializeSafeJson(value: unknown, ancestors: WeakSet<object>): string |
 }
 
 export function safeJsonStringify(value: unknown): string {
-  return serializeSafeJson(value, new WeakSet()) ?? 'null'
+  return serializeSafeJson(value, new WeakSet(), 0) ?? 'null'
 }
 
 function formatCompactEnumList(values: unknown): string | undefined {
@@ -210,7 +223,7 @@ function extractToolParameterEntries(parameters: unknown, maxEntries: number): E
   if (!isPlainRecord(parameters)) return []
   const rawType = readDefinedProp(parameters, 'type')
   const rawProps = readDefinedProp(parameters, 'properties')
-  const hasNonSchemaSibling = Object.keys(parameters).some(k => !SCHEMA_WRAPPER_KEYS.has(k))
+  const hasNonSchemaSibling = safeObjectKeys(parameters).some(k => !SCHEMA_WRAPPER_KEYS.has(k))
   const rawPropsIsFlatDesc = isPlainRecord(rawProps)
     && typeof readDefinedProp(rawProps, 'type') === 'string'
     && (readDefinedProp(rawProps, 'type') !== 'object' || !isPlainRecord(readDefinedProp(rawProps, 'properties')))
@@ -223,7 +236,7 @@ function extractToolParameterEntries(parameters: unknown, maxEntries: number): E
     ? new Set(rawRequired.filter((v): v is string => typeof v === 'string'))
     : new Set<string>()
   const entries: ExtractedToolParameter[] = []
-  for (const key of Object.keys(props)) {
+  for (const key of safeObjectKeys(props)) {
     const raw = readDefinedProp(props, key)
     if (!hasWrappedProps && !isPlainRecord(raw) && (key === 'type' || key === 'additionalProperties' || key === 'required' || key === 'properties')) {
       continue

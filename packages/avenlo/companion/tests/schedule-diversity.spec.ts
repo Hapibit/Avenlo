@@ -11,6 +11,7 @@ import type { BodyOverview } from '../src/body-state.ts'
 import { HomeBodyStore } from '../src/body-store.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { builtinDayPlan, builtinLifeSource, defaultLifeSettings, defaultSchedule, type DayPlan, type LifeOverview } from '../src/life.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 
 class IdleAdapter extends LlmAdapter {
@@ -25,6 +26,7 @@ const cleanups: (() => Promise<void>)[] = []
 const signal = () => new AbortController().signal
 
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -201,7 +203,7 @@ describe('companion daily schedule diversity (M3)', () => {
   it('injects 7-day forecast history, D-7 same-weekday anchor, multi-scene prompts, persona/body/promises grounding, and anti-fabrication guard for both dayplan and tomorrow', async () => {
     const root = await makeTempDir('avenlo-gen-diversity-')
     vi.stubEnv('DSH_HOME', root)
-    const store = await CompanionStore.open(join(root, 'persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -324,7 +326,7 @@ describe('companion daily schedule diversity (M3)', () => {
   it('removes virtual-cottage confinement from instruction() and scheduledInstruction() while keeping anti-fabrication boundaries', async () => {
     const root = await makeTempDir('avenlo-gen-instruction-')
     vi.stubEnv('DSH_HOME', root)
-    const store = await CompanionStore.open(join(root, 'persona.json'))
+    const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })

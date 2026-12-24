@@ -6,31 +6,33 @@ import type { DayPlan, LifeOverview, Review } from './life.ts'
 import {
   canonicalJsonStringify,
   canonicalizeStringSet,
-  classifyMoodLevel,
   stabilizeAmbientForPrompt,
   summarizeBodyCue,
 } from './kv-cache-shield.ts'
 import type { ExpressionBodyCueInput } from './kv-cache-shield.ts'
+import {
+  buildStyleCues,
+  classifyExpressionMood,
+  formatUserAddressCues,
+  isNeutralStyleBaseline,
+  type ExpressionSnapshotInput,
+} from './expression-style-cues.ts'
 import type {
   CompanionAmbientNow,
   CompanionGenerationKind,
   CompanionLearningSignal,
   CompanionRecentPetMoment,
   CompanionRelationshipSummary,
-  CompanionSnapshot,
-  CompanionStyle,
   CompanionTeachingStyle,
-  UserAddressEntry,
-  UserAddressScene,
 } from './types.ts'
-import { bucketMinutesStep, pickDefined } from './shared.ts'
+import { bucketMinutesStep, isGlobalOwnerCrossSurfacePromise, pickDefined } from './shared.ts'
+
+export type { ExpressionSnapshotInput } from './expression-style-cues.ts'
 
 const BASE_TUTORING_AFFECT_LINES = [
-  '学习探索与情绪陪伴指引（仅限本主会话，严禁出题、测验、打分或考核）：',
-  '- 起点校准与直观先行：探讨新概念时先用 1 句核心直觉与类比建立心智模型，再按用户追问展开，不一次倾倒长文。',
-  '- 卡点微步拆解：用户困惑或出现 `confused` 信号时，禁止从头重讲，直接用最小反例或单步追踪点破具体卡点（按需微调 `avenlo_companion_posture`）。',
-  '- 顿悟共鸣与轻延伸：用户跑通或出现 `aha` 信号时，自然共鸣并用 1–2 句提炼可迁移核心不变量，绝不强塞测验或空泛夸奖。',
-  '- 对事不对人：工作或学习中的纠错、返工与简洁格式要求均只针对任务，不扣减心情、不改写基础人设（`avenlo_companion_profile_set`）或长期成长附录（`avenlo_companion_growth`）。',
+  '探索与情绪指引（主会话，严禁出题、测验、打分或考核）：',
+  '- 起点校准与直观先行：新概念先给 1 句核心直觉/类比，按追问展开；卡点微步拆解：`confused` 时用最小反例或单步追踪直击卡点（按需微调 `avenlo_companion_posture`）。',
+  '- `aha` 时 1–2 句提炼可迁移不变量；纠错与简洁要求对事不对人，不扣心情、不改 `avenlo_companion_profile_set` 或 `avenlo_companion_growth`。',
 ] as const
 
 const TEACHING_STYLE_HINTS: Readonly<Record<CompanionTeachingStyle, string>> = {
@@ -189,155 +191,6 @@ export interface ExpressionContextOptions {
   readonly ambientBucketMinutes?: number
 }
 
-/** `renderExpressionContext` 接受的搭子快照（兼容极简 `{ silent, proactivity, persona: { style } }` 与完整 `CompanionSnapshot`）。 */
-export type ExpressionSnapshotInput = Pick<CompanionSnapshot, 'silent' | 'proactivity'> & {
-  readonly moodEnabled?: boolean | undefined
-  readonly mood?: {
-    readonly label?: string | undefined
-    readonly current?: Partial<Record<'energy' | 'warmth' | 'calm', number>> | undefined
-  } | undefined
-  readonly body?: ExpressionBodyCueInput | undefined
-  readonly persona: {
-    readonly style: Pick<CompanionStyle, 'playfulness' | 'proactivity'>
-      & Partial<Pick<CompanionStyle, 'length' | 'cute' | 'action' | 'custom' | 'filler' | 'selfMock' | 'userAddresses'>>
-  }
-}
-
-const DEFAULT_PERSONA_STYLE_CUSTOM = '用自然的中文交流，多用短句，日常回复简短，认真话题按需要展开。轻松时可以小小吐槽，带一点俏皮和自嘲。认真做事时表达清晰，说清楚依据和下一步。称呼跟随用户明确表达的喜好。'
-const NEUTRAL_MOOD_LEVEL = '平静|e:mid|w:low|c:mid'
-
-const USER_ADDRESS_SCENE_HINTS: Readonly<Record<UserAddressScene, string>> = {
-  default: '日常',
-  casual: '轻松闲聊',
-  focus: '专注做事',
-  late_night: '深夜',
-  hype: '开心庆祝',
-}
-
-function formatUserAddressCues(entries: readonly UserAddressEntry[] | undefined): string | undefined {
-  if (entries === undefined || entries.length === 0) return undefined
-  const formatted: string[] = []
-  for (const entry of entries.slice(0, 8)) {
-    const trimmed = entry.name.trim()
-    if (trimmed.length === 0 || !safeRoleText([trimmed])) continue
-    const safeName = clip(trimmed, 24)
-    const sceneLabel = entry.scene !== undefined && entry.scene !== 'default'
-      ? USER_ADDRESS_SCENE_HINTS[entry.scene]
-      : undefined
-    formatted.push(sceneLabel === undefined ? `「${safeName}」` : `「${safeName}」（${sceneLabel}）`)
-  }
-  return formatted.length > 0 ? formatted.join('、') : undefined
-}
-
-function isNeutralStyleBaseline(style: {
-  readonly playfulness: number
-  readonly proactivity: number
-  readonly styleLength: CompanionStyle['length'] | undefined
-  readonly cute: number | undefined
-  readonly action: number | undefined
-  readonly customStyle: string
-  readonly userAddressSummary: string | undefined
-}): boolean {
-  if (style.userAddressSummary !== undefined) return false
-  if (style.proactivity !== 50 || (style.action ?? 0) !== 0) return false
-  const isStyleOfOrMinimal = (style.styleLength === undefined || style.styleLength === 'normal')
-    && (style.cute === undefined || style.cute === 0)
-    && style.customStyle === ''
-    && (style.playfulness === 50 || style.playfulness === 15)
-  if (isStyleOfOrMinimal) return true
-  const isDefaultPersonaStyle = style.playfulness === 50
-    && style.styleLength === 'short'
-    && style.cute === 1
-    && (style.customStyle === DEFAULT_PERSONA_STYLE_CUSTOM || style.customStyle === '')
-  return isDefaultPersonaStyle
-}
-
-function classifyExpressionMood(snapshot: ExpressionSnapshotInput): {
-  readonly isNeutral: boolean
-  readonly label: string
-  readonly level: string
-} {
-  if (snapshot.moodEnabled === false || snapshot.mood === undefined) {
-    return { isNeutral: true, label: '', level: NEUTRAL_MOOD_LEVEL }
-  }
-  const label = (snapshot.mood.label ?? '').trim()
-  const normalizedLabel = label.length === 0 ? '平静' : label
-  const current = snapshot.mood.current
-  const level = classifyMoodLevel({
-    label: normalizedLabel,
-    current: {
-      energy: current?.energy ?? 0.5,
-      warmth: current?.warmth ?? 0.3,
-      calm: current?.calm ?? 0.5,
-    },
-  }, true)
-  const isNeutral = (label === '' || label === '平静') && level === NEUTRAL_MOOD_LEVEL
-  return { isNeutral, label: normalizedLabel, level }
-}
-
-function buildStyleCues(params: {
-  readonly playfulness: number
-  readonly proactivity: number
-  readonly styleLength: CompanionStyle['length'] | undefined
-  readonly cute: number | undefined
-  readonly action: number | undefined
-  readonly customStyle: string
-  readonly userAddressSummary: string | undefined
-  readonly isDefaultStyle: boolean
-  readonly mood: { readonly isNeutral: boolean; readonly label: string; readonly level: string }
-  readonly bodyCue: ReturnType<typeof summarizeBodyCue>
-  readonly relationship: { readonly stageLabel: string; readonly toneHint: string } | undefined
-}): readonly string[] | undefined {
-  const {
-    playfulness,
-    proactivity,
-    styleLength,
-    cute,
-    action,
-    customStyle,
-    userAddressSummary,
-    isDefaultStyle,
-    mood,
-    bodyCue,
-    relationship,
-  } = params
-  if (isDefaultStyle && mood.isNeutral && bodyCue === undefined && relationship === undefined) return undefined
-  const cues: string[] = []
-  if (playfulness >= 75) cues.push('高调皮度：闲聊时自然带一点打趣、吐槽或轻量自嘲，切回正事时立刻利落收敛')
-  else if (playfulness >= 58) cues.push('偏俏皮：日常交流可带轻松幽默感，不抢正事节奏')
-  else if (playfulness <= 25 && !(isDefaultStyle && playfulness === 15)) cues.push('低调皮度：保持沉稳克制，少玩笑与插科打诨')
-  else if (playfulness < 45) cues.push('偏稳重：语气温和平实，少用夸张吐槽')
-
-  if (proactivity >= 75) cues.push('高主动度：答完当前问题后可顺手补 1 个具体下一步或轻量提醒；无事不硬找话题')
-  else if (proactivity >= 58) cues.push('偏主动：适时接住话茬或轻声提醒待办，保持分寸不刷屏')
-  else if (proactivity <= 25) cues.push('低主动度：克制延展，只答当前所问，不主动追问或延伸闲聊')
-  else if (proactivity < 45) cues.push('偏克制：按需简洁回应，减少多余建议')
-
-  if (!isDefaultStyle && styleLength !== undefined) {
-    cues.push(styleLength === 'long'
-      ? '篇幅偏详尽：把背景、依据与步骤讲透，仍用大白话不堆废话'
-      : styleLength === 'short'
-        ? '短句优先：日常简短直给，复杂问题先给结论再按追问展开'
-        : '篇幅适中：结论先行，按需补充关键依据')
-  }
-  if (!isDefaultStyle && cute !== undefined) {
-    cues.push(cute >= 2 ? '高亲切可爱感：语气更轻快软和，技术与事实表达仍保持直白准确'
-      : cute === 0 ? '零卖萌：去掉软萌语气词，保持干净利落口吻' : '微亲切感：保持自然随和，不过度卖萌')
-  }
-  if (action !== undefined && action > 0) {
-    cues.push(action >= 2 ? '明显动作神态：闲聊可带轻量神态小动作，代码与排障时自动收敛' : '轻动作神态：偶尔点缀极简神态，不干扰主干信息')
-  }
-  if (customStyle.length > 0 && customStyle !== DEFAULT_PERSONA_STYLE_CUSTOM) cues.push(`偏好口吻：${clip(customStyle, 160)}`)
-  if (userAddressSummary !== undefined) cues.push(`用户自定称呼池（按当前场景自然低频穿插，不必每句都叫，专注排障时可省略）：${userAddressSummary}`)
-  if (!mood.isNeutral) {
-    cues.push(`此刻心境（${mood.label}，${mood.level.split('|').slice(1).join('/')}）：自然流露该情绪底色，不编造原因或耽误正事`)
-  }
-  if (bodyCue !== undefined) cues.push(`体感参考：${bodyCue.cue}`)
-  if (relationship !== undefined) cues.push(`关系尺度（${relationship.stageLabel}）：${relationship.toneHint}`)
-  cues.push('表达底线：用大白话直说真话，有依据给结论，不吹捧谄媚、不无条件附和错误前提')
-  return cues
-}
-
 /**
  * 将桌面脉冲连续停留分钟数收敛到粗粒度阶梯（0/15/30/60/90），避免按分钟/毫秒刷新击穿 KV 缓存。
  * @param rawMinutes - 原始连续停留分钟数。
@@ -359,11 +212,17 @@ export function renderExpressionContext(
   options?: ExpressionContextOptions,
 ): string {
   const silent = snapshot.silent
-  const playfulness = snapshot.persona.style.playfulness
+  const {
+    playfulness,
+    length: styleLength,
+    cute,
+    action,
+    swearLevel,
+    swearWords,
+    filler,
+    selfMock,
+  } = snapshot.persona.style
   const proactivity = snapshot.proactivity
-  const styleLength = snapshot.persona.style.length
-  const cute = snapshot.persona.style.cute
-  const action = snapshot.persona.style.action
   const customStyle = snapshot.persona.style.custom?.trim() ?? ''
   const userAddressSummary = formatUserAddressCues(snapshot.persona.style.userAddresses)
   const isDefaultStyle = isNeutralStyleBaseline({
@@ -373,6 +232,9 @@ export function renderExpressionContext(
     cute,
     action,
     customStyle,
+    swearLevel,
+    filler,
+    selfMock,
     userAddressSummary,
   })
   const mood = classifyExpressionMood(snapshot)
@@ -415,6 +277,10 @@ export function renderExpressionContext(
     cute,
     action,
     customStyle,
+    swearLevel,
+    swearWords,
+    filler,
+    selfMock,
     userAddressSummary,
     isDefaultStyle,
     mood,
@@ -675,7 +541,7 @@ export function projectLifeForModel(
     ? overview.diary.filter(row => visible(row.source, sessionId, row.visibility) && inRange(row.date, range))
     : []
   const safeDiary = visibleDiary.filter(row => safeRoleText([row.id, row.text, row.moodLabel]))
-  const diary = [...safeDiary].reverse().sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt).map(row => ({
+  const diary = [...safeDiary].sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt).map(row => ({
     id: clip(row.id, 256), date: row.date, text: clip(row.text, 2000),
     moodLabel: clip(row.moodLabel, 128), source: row.source, createdAt: row.createdAt,
   }))
@@ -692,7 +558,11 @@ export function projectLifeForModel(
       kind: row.kind, key: row.key, text: clip(row.text, explicit ? 4000 : 400), createdAt: row.createdAt, source: row.meta.source,
     }))
   const visiblePromises = settings.promiseEnabled ? overview.promises.filter((row) => {
-    if (!((row.source === 'owner-ui' && row.conversation === '') || (row.source === sessionId && row.conversation === sessionId))) return false
+    if (!(
+      (row.source === 'owner-ui' && row.conversation === '')
+      || isGlobalOwnerCrossSurfacePromise(row)
+      || (row.conversation === sessionId && (row.source === sessionId || row.source === 'avenlo-voice'))
+    )) return false
     if (range === null) return true
     if (row.dueAt === 0) return row.status === 'pending'
     const day = promiseDay(row.dueAt)

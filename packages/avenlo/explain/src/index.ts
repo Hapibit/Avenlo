@@ -8,10 +8,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { peekPtcRuntime, registerReadonlyPtcTool } from './readonly-ptc.ts'
+import { peekPtcRuntime, registerReadonlyPtcTool, supportsFullReadonlySandbox } from './readonly-ptc.ts'
+import { installExplainSelfRepair } from './self-repair.ts'
 import { registerExplainTools } from './tools.ts'
 import { DEFAULT_MAX_WIDGET_BYTES } from './types.ts'
 import type { ExplainLimits } from './types.ts'
+import { ExplainWidgetPatchStore } from './widget-patch-store.ts'
 
 export {
   MAX_READONLY_PTC_CODE_BYTES,
@@ -23,6 +25,7 @@ export {
   collectReadonlyTools,
   peekPtcRuntime,
   registerReadonlyPtcTool,
+  supportsFullReadonlySandbox,
   truncateUtf8Bytes,
 } from './readonly-ptc.ts'
 export type {
@@ -42,7 +45,38 @@ export type {
   Utf8TruncationResult,
 } from './readonly-ptc.ts'
 export { prepareExplainWidgetMeta } from './sanitize.ts'
+export {
+  EXPLAIN_SELF_REPAIR_SOURCE_KIND,
+  MAX_STEERS_PER_TURN,
+  MIN_PASTED_MARKUP_CHARS,
+  createExplainSelfRepairMessage,
+  emptyExplainTurnFacts,
+  findPastedInteractiveHtmlFence,
+  findPromisedExplainCard,
+  installExplainSelfRepair,
+  planExplainRepairs,
+} from './self-repair.ts'
+export type {
+  ExplainRepairKind,
+  ExplainRepairPlan,
+  ExplainTurnFacts,
+} from './self-repair.ts'
 export { registerExplainTools } from './tools.ts'
+export {
+  ExplainWidgetPatchStore,
+  MAX_TRACKED_SESSIONS,
+  MAX_WIDGETS_PER_SESSION,
+  STOP_AFTER,
+  applyExplainHtmlPatch,
+  classifyExplainFailure,
+  extractExplainWidgetsFromSessionEvents,
+  formatCircuitBreakerNotice,
+} from './widget-patch-store.ts'
+export type {
+  ExplainFailureCategory,
+  ExplainFailureRecord,
+  StoredExplainWidget,
+} from './widget-patch-store.ts'
 export {
   ToolCallReliabilityTracker,
   buildCompactSchemaSkeleton,
@@ -88,10 +122,16 @@ export {
   DEFAULT_MAX_WIDGET_BYTES,
   EXPLAIN_META_KIND,
   EXPLAIN_TOOL_NAME,
+  EXPLAIN_WIDGET_ACTIONS,
   MAX_PREFERRED_HEIGHT,
   MIN_PREFERRED_HEIGHT,
 } from './types.ts'
-export type { ExplainLimits, ExplainWidgetInput, ExplainWidgetMeta } from './types.ts'
+export type {
+  ExplainLimits,
+  ExplainWidgetAction,
+  ExplainWidgetInput,
+  ExplainWidgetMeta,
+} from './types.ts'
 
 /** Validated deployment configuration for `@deepseek-ai/dsh-avenlo-explain`. */
 export interface Config extends ExplainLimits {}
@@ -107,6 +147,7 @@ export const name = 'avenlo-explain'
 function mountOnRootAgents(
   scope: Pick<Context, 'agents' | 'on' | 'effect'>,
   register: (agent: Agent) => () => void,
+  onDisposed?: (agent: Agent) => void,
 ): void {
   const installed = new Map<Agent, () => void>()
   const install = (agent: Agent): void => {
@@ -121,6 +162,7 @@ function mountOnRootAgents(
       installed.get(agent)?.()
     } finally {
       installed.delete(agent)
+      onDisposed?.(agent)
     }
   })
   scope.effect(() => () => {
@@ -136,18 +178,27 @@ function mountOnRootAgents(
  */
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const lifetime = new AbortController()
+  const patchStore = new ExplainWidgetPatchStore()
   ctx.effect(() => () => {
     lifetime.abort(new Error('avenlo-explain disposed'))
+    patchStore.clearAll()
   })
 
   const maxWidgetBytes = config.maxWidgetBytes ?? DEFAULT_MAX_WIDGET_BYTES
+  installExplainSelfRepair(ctx, lifetime.signal)
 
   await ctx.inject(['agents', 'tools'], (scope) => {
-    mountOnRootAgents(scope, agent => registerExplainTools(agent, maxWidgetBytes, lifetime.signal))
+    mountOnRootAgents(
+      scope,
+      agent => registerExplainTools(agent, maxWidgetBytes, lifetime.signal, patchStore),
+      (agent) => { patchStore.clearSession(String(agent.session.id)) },
+    )
   })
 
-  const mountReadonlyPtc = ctx.inject(['agents', 'tools', 'ptcRuntime' as keyof Context], (scope) => {
+  const mountReadonlyPtc = ctx.inject(['agents', 'tools', 'ptcRuntime' as keyof Context], async (scope) => {
     if (peekPtcRuntime(scope)?.supportsStrictReadOnlyProcess !== true) return
+    if (!await supportsFullReadonlySandbox(scope, lifetime.signal)) return
+    if (lifetime.signal.aborted) return
     mountOnRootAgents(scope, agent => registerReadonlyPtcTool(agent, scope, lifetime.signal))
   })
   if (peekPtcRuntime(ctx)?.supportsStrictReadOnlyProcess === true) {

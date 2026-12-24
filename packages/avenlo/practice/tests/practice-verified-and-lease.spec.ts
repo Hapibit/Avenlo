@@ -341,17 +341,23 @@ describe('practice verification events, slot listing, and turn lease revocation'
       writeFileSync(join(h.workspaceDir, 'node_modules', 'dep', `nm-${String(i)}.js`), 'module.exports = 1\n', 'utf8')
     }
 
+    const verifiedEvents: PracticeVerifiedEvent[] = []
+    h.ctx.on('avenlo/practice-verified', (event) => {
+      verifiedEvents.push(event)
+    })
+
     const owner = h.ownerContext('protect')
     await owner.avenloPracticeUi.protect(h.sessionId, ['src/core/**'], undefined, new AbortController().signal)
 
     // Clean pass: post-test verification short-circuits all 16 unchanged files via (mtimeMs, size) and prunes unrelated dirs
     const passRes = await h.executeTool('bash', { command: 'vitest run tests/core.spec.ts' })
     expect(passRes.isError).toBe(false)
-    const cleanStats = practice.getLastPracticeSnapshotStats()
-    expect(cleanStats.mtimeCacheHits).toBe(16)
-    expect(cleanStats.hashedFiles).toBe(0)
-    expect(cleanStats.dirsVisited).toBeLessThanOrEqual(4)
-    expect(cleanStats.lstatCount).toBe(16)
+    const cleanStats = verifiedEvents[0]?.snapshotDiagnostics
+    expect(cleanStats).toBeDefined()
+    expect(cleanStats?.mtimeCacheHits).toBe(16)
+    expect(cleanStats?.hashedFiles).toBe(0)
+    expect(cleanStats?.dirsVisited).toBeLessThanOrEqual(4)
+    expect(cleanStats?.lstatCount).toBe(16)
 
     // Same-byte-length tamper must still miss cache, recompute SHA-256, reject run, and restore original bytes
     behavior = 'same-size-tamper'
@@ -359,8 +365,8 @@ describe('practice verification events, slot listing, and turn lease revocation'
     expect(tamperedRes.isError).toBe(true)
     expect(textContent(tamperedRes)).toContain('篡改')
     expect(readFileSync(join(h.workspaceDir, 'src', 'core', 'f00.ts'), 'utf8')).toBe('export const v = 100;\n')
-    const tamperStats = practice.getLastPracticeSnapshotStats()
-    expect(tamperStats.hashedFiles).toBeGreaterThanOrEqual(1)
+    const tamperStats = verifiedEvents[1]?.snapshotDiagnostics
+    expect(tamperStats?.hashedFiles).toBeGreaterThanOrEqual(1)
 
     // Newly created unauthorized file under src/core/ must still be detected and removed
     behavior = 'add-file'

@@ -1,18 +1,18 @@
 /** Deterministic test-only model over the shipped Loader profile; no real provider. */
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { CompanionSnapshot, VitalsSnapshot } from '../../src/types.ts'
+import { readKvSnapshot } from './sqlite-test-helpers.ts'
 
 export const name = 'avenlo-vitals-test-adapter'
 export const inject = ['llm']
 class Adapter extends LlmAdapter {
   private step = 0
   private initial: VitalsSnapshot | undefined
-  private untouched: string[] | undefined
+  private untouched: (string | undefined)[] | undefined
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
     return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 128000 } })
   }
@@ -26,7 +26,7 @@ class Adapter extends LlmAdapter {
     assert(request.tools?.some(tool => tool.name === 'avenlo_companion_vitals'))
     const home = process.env.DSH_HOME
     assert(home)
-    const sameFiles = await Promise.all(['persona.json', 'mood.json'].map(name => readFile(join(home, 'avenlo', 'companion', name), 'utf8')))
+    const sameFiles = readKvSnapshot(join(home, 'avenlo', 'avenlo-core.sqlite'), ['persona_base', 'mood'])
     if (this.step === 0) { this.initial = global.value.vitals; this.untouched = sameFiles }
     else assert.deepEqual(sameFiles, this.untouched)
     const initial = this.initial!

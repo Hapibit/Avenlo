@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { MemoryStore } from '../src/store.ts'
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { createScopedMemoryRead } from '../src/scoped-read.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -72,7 +73,7 @@ it('rejects nonempty results, unauthorized roots and cancellation without writes
   const id = await f.add('合成的异步事实', { kind: 'global' })
   const lifetime = new AbortController(), reader = createScopedMemoryRead(f.ctx, f.store, lifetime.signal)
   const signal = new AbortController().signal
-  const before = await readFile(join(f.directory, 'memories.json'), 'utf8')
+  const before = readCoreMemoryDoc(f.directory).memories
   expect(() => reader.search(f.first, '异步', signal)).toThrow(/freshness/u)
   expect(() => reader.validate(f.first, [{ id, category: 'user_fact', text: '合成的异步事实' }], signal)).toThrow(/freshness/u)
   expect(reader.search(f.first, '', signal)).toEqual([])
@@ -82,5 +83,5 @@ it('rejects nonempty results, unauthorized roots and cancellation without writes
   expect(() => reader.search(f.first, '异步', aborted.signal)).toThrow()
   f.setRoots([f.second]); expect(() => reader.search(f.first, '异步', signal)).toThrow(/root/u)
   lifetime.abort(); expect(() => reader.search(f.second, '异步', signal)).toThrow()
-  expect(await readFile(join(f.directory, 'memories.json'), 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(f.directory).memories).toEqual(before)
 })

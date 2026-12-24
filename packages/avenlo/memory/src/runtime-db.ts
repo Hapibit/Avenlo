@@ -1,31 +1,46 @@
 /**
- * 可随时删除一键重建的 `node:sqlite` WAL 派生运行时内核（memory-index.sqlite）：
+ * 复用 `avenlo-core.sqlite` WAL 连接池的记忆运行时派生索引内核：
  * - 缓存 `bm25.ts` 完整加权分词（绝不用丢失中文双字词与 `=>/::/∫` 的原生 FTS5）；
  * - 二进制 `Float32Array` BLOB 复合主键向量缓存 `(card_id, model_fingerprint)` + 批量加载；
  * - HippoRAG 2 无损原文–轻量实体二分图与有界 2-hop Personalized PageRank（PPR）；
  * - 确定性唯一工程槽位表 `temporal_slots` + 双窗口循环震荡侦测 + `card_entity_refs` 失效反链；
  * - 跨进程巩固租约 `consolidation_leases`（带单调 `fencing_token` 防慢 LLM 僵尸写）；
  * - 子代理提案箱 `subagent_proposals` 与 Sleep-Time 模型别名索引 `model_index`。
- *
- * 所有 SQLite 操作复用按规范路径键控的有界持久句柄池（LRU 上限 8 + `unref` 空闲自动关闭 + `closeRuntimeDb` / `close()` 同步释放）
- * 与每句柄预编译 `StatementSync` 缓存，同时通过 `statSync` 文件身份校验防外部删库/替换导致写脏句柄；
- * 既彻底消除每次 `withDb` 重开连接与重编译 SQL 的开销，又满足 Windows 下零残留 `EBUSY` 文件锁与跨进程 `WAL + busy_timeout=5000` 并发安全。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import { existsSync } from 'node:fs'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { prepareBM25Tokens } from './bm25.ts'
-import { closeAllEpisodicTimelineDbs, closeEpisodicTimelineDb } from './episodic-db.ts'
 import { isProjectMemoryText, isStudyMemoryText } from './confirmation-policy.ts'
+import {
+  closeAllCoreDbs,
+  closeCoreDb,
+  DEFAULT_CORE_DB_IDLE_CLOSE_MS,
+  evictCoreDbIfMissing, hasSqliteTable,
+  getCoreDbPoolStats,
+  MAX_OPEN_CORE_DB_HANDLES,
+  openCoreDb,
+  resolveCoreDbPath,
+  type AvenloCoreDbService,
+  type CoreDbPoolStats,
+} from './core-db.ts'
 import { memoryId, parseBeliefState } from './durable.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
-import { computeRecordRevisionHash, errorMessage, parseJsonStringArray, pickDefined, touchLruMap } from './internal-helpers.ts'
+import { computeRecordRevisionHash, errorMessage, parseJsonStringArray, pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback, scopeKeyOf } from './ops-log.ts'
 import type { MemoryBeliefState, MemoryId, MemoryIndexEntry, MemoryRecord, MemoryTrustTier } from './types.ts'
 import { isRecordValidAtTime } from './validity.ts'
-import { VectorCache, type VectorCacheLike } from './vector-cache.ts'
 export { isRecordValidAtTime } from './validity.ts'
+
+/** Derived vector cache contract backed by `node_vectors` in `avenlo-core.sqlite`. */
+export interface VectorCacheLike {
+  load(keys: readonly { id: string; revision: string }[], fingerprint: string): Map<string, number[]>
+  saveEmbeddings(entries: readonly { id: string; revision: string; vector: readonly number[] }[], fingerprint: string): boolean
+  saveEmbedding(id: string, revision: string, fingerprint: string, vector: readonly number[]): boolean
+  deleteEmbedding(id: string): void
+  resetModel(fingerprint: string): void
+  close(): void
+}
 
 /** 单次 2-hop 冲突传播标疑卡片最大返回上限，防止误伤雪崩。 */
 export const MAX_STALE_SUSPECT_CLOSURE = 32
@@ -131,109 +146,6 @@ export interface ConsolidationLeaseReceipt {
   readonly ownerId: string
   readonly expiresAtMs: number
 }
-
-const RUNTIME_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS card_tokens (
-  card_id TEXT PRIMARY KEY,
-  revision_hash TEXT NOT NULL,
-  tokens_json TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS node_vectors (
-  card_id TEXT NOT NULL,
-  revision_hash TEXT NOT NULL,
-  model_fingerprint TEXT NOT NULL,
-  dimensions INTEGER NOT NULL,
-  vector BLOB NOT NULL,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (card_id, model_fingerprint)
-);
-CREATE INDEX IF NOT EXISTS idx_node_vectors_fp ON node_vectors(model_fingerprint);
-CREATE TABLE IF NOT EXISTS entities (
-  eid TEXT PRIMARY KEY,
-  canonical_key TEXT NOT NULL,
-  scope_key TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS entity_aliases (
-  alias_norm TEXT NOT NULL,
-  eid TEXT NOT NULL,
-  origin TEXT NOT NULL,
-  PRIMARY KEY (alias_norm, eid)
-);
-CREATE TABLE IF NOT EXISTS card_entity_edges (
-  card_id TEXT NOT NULL,
-  eid TEXT NOT NULL,
-  weight REAL NOT NULL DEFAULT 1.0,
-  PRIMARY KEY (card_id, eid)
-);
-CREATE INDEX IF NOT EXISTS idx_card_entity_eid ON card_entity_edges(eid);
-CREATE TABLE IF NOT EXISTS temporal_slots (
-  scope_key TEXT NOT NULL,
-  slot_key TEXT NOT NULL,
-  active_card_id TEXT NOT NULL,
-  max_serial INTEGER NOT NULL,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (scope_key, slot_key)
-);
-CREATE TABLE IF NOT EXISTS slot_history (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  scope_key TEXT NOT NULL,
-  slot_key TEXT NOT NULL,
-  value_hash TEXT NOT NULL,
-  at_ms INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_slot_history_lookup ON slot_history(scope_key, slot_key, id DESC);
-CREATE TABLE IF NOT EXISTS card_entity_refs (
-  card_id TEXT NOT NULL,
-  scope_key TEXT NOT NULL,
-  entity_key TEXT NOT NULL,
-  PRIMARY KEY (card_id, scope_key, entity_key)
-);
-CREATE INDEX IF NOT EXISTS idx_card_entity_refs_lookup ON card_entity_refs(scope_key, entity_key);
-CREATE TABLE IF NOT EXISTS retrieval_stats (
-  card_id TEXT PRIMARY KEY,
-  retrieval_count INTEGER NOT NULL DEFAULT 0,
-  last_retrieved_at TEXT NOT NULL,
-  utility_score REAL NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS consolidation_leases (
-  scope_key TEXT PRIMARY KEY,
-  fencing_token INTEGER NOT NULL,
-  owner_pid INTEGER NOT NULL,
-  owner_id TEXT NOT NULL,
-  expires_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS subagent_proposals (
-  proposal_id TEXT PRIMARY KEY,
-  root_session_id TEXT NOT NULL,
-  subagent_session_id TEXT NOT NULL,
-  workspace_id TEXT,
-  base_commit_seq INTEGER NOT NULL,
-  trust_tier TEXT NOT NULL,
-  tainted INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'pending',
-  payload_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_subagent_proposals_root ON subagent_proposals(root_session_id, status);
-CREATE TABLE IF NOT EXISTS model_index (
-  card_id TEXT PRIMARY KEY,
-  revision_hash TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  aliases_json TEXT NOT NULL,
-  tags_json TEXT NOT NULL,
-  enriched_by TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS belief_states (
-  card_id TEXT PRIMARY KEY,
-  belief_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-`
 
 function hashString(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
@@ -342,324 +254,35 @@ export function runBipartitePPR(
   return scores
 }
 
-/** 持久 SQLite 运行时连接池允许同时保持打开的最大句柄数（超出按 LRU 淘汰并同步关闭）。 */
-export const MAX_OPEN_RUNTIME_DB_HANDLES = 8
-/** 单个池化运行时 SQLite 句柄的默认空闲自动关闭阈值（毫秒，`unref` 不阻塞进程退出）。 */
-export const DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS = 15_000
-/** 单个打开句柄最多缓存的预编译 `StatementSync` 条目数（有界 LRU，避免动态 `IN (...)` 膨胀）。 */
-const MAX_CACHED_STATEMENTS_PER_HANDLE = 64
+/** 持久 SQLite 核心连接池允许同时保持打开的最大句柄数。 */
+export const MAX_OPEN_RUNTIME_DB_HANDLES = MAX_OPEN_CORE_DB_HANDLES
+/** 单个池化 SQLite 句柄的默认空闲自动关闭阈值（毫秒）。 */
+export const DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS = DEFAULT_CORE_DB_IDLE_CLOSE_MS
 
 /** `MemoryRuntimeDb` 持久句柄池与预编译语句缓存的只读运行统计快照。 */
-export interface RuntimeDbPoolStats {
-  readonly openHandles: number
-  readonly maxOpenHandles: number
-  readonly totalOpens: number
-  readonly handleHits: number
-  readonly handleMisses: number
-  readonly statementCacheHits: number
-  readonly statementCacheMisses: number
-  readonly cachedStatements: number
-  readonly explicitCloses: number
-  readonly lruEvictions: number
-  readonly idleEvictions: number
-  readonly identityEvictions: number
-}
-
-interface FileIdentity {
-  readonly dev: bigint
-  readonly ino: bigint
-  readonly birthtimeNs: bigint
-  readonly size: bigint
-  readonly mtimeNs: bigint
-}
-
-interface PooledRuntimeDbHandle {
-  readonly key: string
-  readonly filePath: string
-  readonly db: DatabaseSync
-  readonly readOnly: boolean
-  readonly statements: Map<string, StatementSync>
-  identity: FileIdentity
-  idleTimer: ReturnType<typeof setTimeout> | undefined
-  idleCloseMs: number
-}
-
-type HandleDisposeReason = 'explicit' | 'lru' | 'idle' | 'identity' | 'upgrade' | 'error'
-
-const runtimeDbHandlePool = new Map<string, PooledRuntimeDbHandle>()
-const runtimeDbPoolCounters = {
-  totalOpens: 0,
-  handleHits: 0,
-  handleMisses: 0,
-  statementCacheHits: 0,
-  statementCacheMisses: 0,
-  explicitCloses: 0,
-  lruEvictions: 0,
-  idleEvictions: 0,
-  identityEvictions: 0,
-}
-
-let exitHookRegistered = false
-
-function canonicalDbPoolKey(filePath: string): string {
-  const resolved = resolve(filePath)
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-function closeSqliteDbSafely(
-  db: DatabaseSync,
-  context: string,
-  onError?: (error: unknown) => void,
-): void {
-  try {
-    db.close()
-  } catch (closeError) {
-    if (closeError instanceof Error && /not open|closed/iu.test(closeError.message)) return
-    if (onError !== undefined) onError(closeError)
-    else reportMemoryUnexpectedFallback(`runtime-db ${context}`, closeError)
-  }
-}
-
-function readFileIdentity(filePath: string): FileIdentity | undefined {
-  try {
-    const st = statSync(filePath, { bigint: true })
-    if (!st.isFile()) return undefined
-    return {
-      dev: st.dev,
-      ino: st.ino,
-      birthtimeNs: st.birthtimeNs,
-      size: st.size,
-      mtimeNs: st.mtimeNs,
-    }
-  } catch (error) {
-    reportMemoryUnexpectedFallback('runtime-db readFileIdentity', error, 'fs')
-    return undefined
-  }
-}
-
-function fileIdentityEquals(a: FileIdentity, b: FileIdentity): boolean {
-  return a.dev === b.dev
-    && a.ino === b.ino
-    && a.birthtimeNs === b.birthtimeNs
-    && a.size === b.size
-    && a.mtimeNs === b.mtimeNs
-}
-
-function refreshHandleIdentity(handle: PooledRuntimeDbHandle): void {
-  handle.identity = readFileIdentity(handle.filePath) ?? handle.identity
-}
-
-function clearIdleTimer(handle: PooledRuntimeDbHandle): void {
-  if (handle.idleTimer !== undefined) {
-    clearTimeout(handle.idleTimer)
-    handle.idleTimer = undefined
-  }
-}
-
-function disposePooledHandle(handle: PooledRuntimeDbHandle, reason: HandleDisposeReason): void {
-  clearIdleTimer(handle)
-  if (runtimeDbHandlePool.get(handle.key) === handle) {
-    runtimeDbHandlePool.delete(handle.key)
-  }
-  handle.statements.clear()
-  closeSqliteDbSafely(handle.db, `disposePooledHandle:${reason}`)
-  if (reason === 'explicit') runtimeDbPoolCounters.explicitCloses += 1
-  else if (reason === 'lru') runtimeDbPoolCounters.lruEvictions += 1
-  else if (reason === 'idle') runtimeDbPoolCounters.idleEvictions += 1
-  else if (reason === 'identity') runtimeDbPoolCounters.identityEvictions += 1
-}
-
-function scheduleIdleClose(handle: PooledRuntimeDbHandle, idleCloseMs: number): void {
-  clearIdleTimer(handle)
-  const boundedMs = Math.max(10, Math.trunc(idleCloseMs))
-  handle.idleCloseMs = boundedMs
-  const timer = setTimeout(() => {
-    if (runtimeDbHandlePool.get(handle.key) === handle) {
-      disposePooledHandle(handle, 'idle')
-    }
-  }, boundedMs)
-  timer.unref()
-  handle.idleTimer = timer
-}
-
-function ensureExitCleanupHook(): void {
-  if (exitHookRegistered) return
-  exitHookRegistered = true
-  process.once('exit', () => {
-    closeAllRuntimeDbs()
-  })
-}
-
-function prepareCached(handle: PooledRuntimeDbHandle, sql: string): StatementSync {
-  const existing = handle.statements.get(sql)
-  if (existing !== undefined) {
-    touchLruMap(handle.statements, sql, existing, MAX_CACHED_STATEMENTS_PER_HANDLE)
-    runtimeDbPoolCounters.statementCacheHits += 1
-    return existing
-  }
-  const compiled = handle.db.prepare(sql)
-  runtimeDbPoolCounters.statementCacheMisses += 1
-  touchLruMap(handle.statements, sql, compiled, MAX_CACHED_STATEMENTS_PER_HANDLE)
-  return compiled
-}
+export type RuntimeDbPoolStats = CoreDbPoolStats
 
 function evictPooledHandleIfMissing(filePath: string): boolean {
-  const key = canonicalDbPoolKey(filePath)
-  const existing = runtimeDbHandlePool.get(key)
-  const identity = readFileIdentity(filePath)
-  if (identity === undefined) {
-    if (existing !== undefined) {
-      disposePooledHandle(existing, 'identity')
-    }
-    return false
-  }
-  if (existing !== undefined && !fileIdentityEquals(existing.identity, identity)) {
-    disposePooledHandle(existing, 'identity')
-  }
-  return true
+  return evictCoreDbIfMissing(filePath)
 }
 
-function openFreshPooledHandle(
-  key: string,
-  filePath: string,
-  mode: 'readonly' | 'write-existing' | 'write-create',
-  idleCloseMs: number,
-  onError?: (error: unknown) => void,
-): PooledRuntimeDbHandle | undefined {
-  let db: DatabaseSync | undefined
-  try {
-    if (mode === 'readonly') {
-      db = new DatabaseSync(filePath, { readOnly: true })
-      db.exec('PRAGMA busy_timeout = 5000')
-      db.exec('PRAGMA temp_store = MEMORY')
-    } else {
-      if (mode === 'write-create') {
-        mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-      }
-      db = new DatabaseSync(filePath)
-      db.exec('PRAGMA foreign_keys = ON')
-      db.exec('PRAGMA busy_timeout = 5000')
-      db.exec('PRAGMA temp_store = MEMORY')
-      try {
-        db.exec('PRAGMA journal_mode = WAL')
-      } catch (walError) {
-        // 网络盘等不支持 WAL 的环境自动回退回滚日志。
-        if (!(walError instanceof Error && /wal|lock|busy|readonly|disk|not supported/iu.test(walError.message))) {
-          onError?.(walError)
-        }
-      }
-      db.exec('PRAGMA synchronous = NORMAL')
-      db.exec(RUNTIME_SCHEMA_SQL)
-    }
-    const identity = readFileIdentity(filePath)
-    if (identity === undefined) {
-      onError?.(new Error(`memory-runtime-db: unable to stat opened SQLite database at ${filePath}`))
-      closeSqliteDbSafely(db, 'openFreshPooledHandle-stat-failed', onError)
-      return undefined
-    }
-    while (runtimeDbHandlePool.size >= MAX_OPEN_RUNTIME_DB_HANDLES) {
-      const oldestKey = runtimeDbHandlePool.keys().next().value
-      if (oldestKey === undefined) break
-      const oldest = runtimeDbHandlePool.get(oldestKey)
-      if (oldest === undefined) {
-        runtimeDbHandlePool.delete(oldestKey)
-        continue
-      }
-      disposePooledHandle(oldest, 'lru')
-    }
-    ensureExitCleanupHook()
-    const handle: PooledRuntimeDbHandle = {
-      key,
-      filePath,
-      db,
-      readOnly: mode === 'readonly',
-      statements: new Map(),
-      identity,
-      idleTimer: undefined,
-      idleCloseMs,
-    }
-    runtimeDbPoolCounters.handleMisses += 1
-    runtimeDbPoolCounters.totalOpens += 1
-    runtimeDbHandlePool.set(key, handle)
-    scheduleIdleClose(handle, idleCloseMs)
-    return handle
-  } catch (error) {
-    onError?.(error)
-    if (db !== undefined) {
-      closeSqliteDbSafely(db, 'openFreshPooledHandle-catch', onError)
-    }
-    return undefined
-  }
-}
-
-function acquirePooledHandle(
-  filePath: string,
-  mode: 'readonly' | 'write-existing' | 'write-create',
-  idleCloseMs: number,
-  onError?: (error: unknown) => void,
-): PooledRuntimeDbHandle | undefined {
-  const resolvedPath = resolve(filePath)
-  const key = canonicalDbPoolKey(resolvedPath)
-  const currentIdentity = readFileIdentity(resolvedPath)
-  const existing = runtimeDbHandlePool.get(key)
-  if (existing !== undefined) {
-    if (currentIdentity === undefined || !fileIdentityEquals(existing.identity, currentIdentity)) {
-      disposePooledHandle(existing, 'identity')
-    } else if (mode !== 'readonly' && existing.readOnly) {
-      disposePooledHandle(existing, 'upgrade')
-    } else {
-      runtimeDbHandlePool.delete(key)
-      runtimeDbHandlePool.set(key, existing)
-      runtimeDbPoolCounters.handleHits += 1
-      scheduleIdleClose(existing, idleCloseMs)
-      return existing
-    }
-  }
-  if (mode !== 'write-create' && currentIdentity === undefined) {
-    return undefined
-  }
-  return openFreshPooledHandle(key, resolvedPath, mode, idleCloseMs, onError)
-}
-
-/** 同步关闭当前路径在进程连接池中的 SQLite 句柄并清空预编译语句缓存。 */
+/** 同步关闭当前路径在进程连接池中的核心 SQLite 句柄并清空预编译语句缓存。 */
 export function closeRuntimeDb(dbPathOrDirectory: string): boolean {
-  closeEpisodicTimelineDb(dbPathOrDirectory)
-  for (const candidate of [dbPathOrDirectory, join(dbPathOrDirectory, 'memory-index.sqlite')]) {
-    const handle = runtimeDbHandlePool.get(canonicalDbPoolKey(candidate))
-    if (handle !== undefined) {
-      disposePooledHandle(handle, 'explicit')
-      return true
-    }
-  }
-  return false
+  return closeCoreDb(dbPathOrDirectory)
 }
 
-/** 同步关闭当前进程句柄池内全部打开的 SQLite 运行时句柄并清空预编译语句缓存。 */
+/** 同步关闭当前进程句柄池内全部打开的核心 SQLite 句柄并清空预编译语句缓存。 */
 export function closeAllRuntimeDbs(): number {
-  closeAllEpisodicTimelineDbs()
-  const entries = [...runtimeDbHandlePool.values()]
-  for (const handle of entries) disposePooledHandle(handle, 'explicit')
-  return entries.length
+  return closeAllCoreDbs()
 }
 
-/** 读取进程级 `MemoryRuntimeDb` 持久句柄池与预编译语句缓存的只读运行指标快照。 */
+/** 读取进程级核心 SQLite 持久句柄池与预编译语句缓存的只读运行指标快照。 */
 export function getRuntimeDbPoolStats(): RuntimeDbPoolStats {
-  let cachedStatements = 0
-  for (const handle of runtimeDbHandlePool.values()) cachedStatements += handle.statements.size
-  return {
-    openHandles: runtimeDbHandlePool.size,
-    maxOpenHandles: MAX_OPEN_RUNTIME_DB_HANDLES,
-    totalOpens: runtimeDbPoolCounters.totalOpens,
-    handleHits: runtimeDbPoolCounters.handleHits,
-    handleMisses: runtimeDbPoolCounters.handleMisses,
-    statementCacheHits: runtimeDbPoolCounters.statementCacheHits,
-    statementCacheMisses: runtimeDbPoolCounters.statementCacheMisses,
-    cachedStatements,
-    explicitCloses: runtimeDbPoolCounters.explicitCloses,
-    lruEvictions: runtimeDbPoolCounters.lruEvictions,
-    idleEvictions: runtimeDbPoolCounters.idleEvictions,
-    identityEvictions: runtimeDbPoolCounters.identityEvictions,
-  }
+  return getCoreDbPoolStats()
+}
+
+class RuntimeTxRollbackSignal extends Error {
+  constructor() { super('runtime-db-tx-rollback') }
 }
 
 /** 持久化写失败诊断快照（用于追踪磁盘满、只读权限或 SQLite 异常并触发上层脏队列重试）。 */
@@ -669,21 +292,18 @@ export interface RuntimeDbPersistenceError {
   readonly at: string
 }
 
-/** 可删重建的 `node:sqlite` WAL 记忆运行时派生内核。 */
+/** 复用 `avenlo-core.sqlite` 的记忆运行时派生内核。 */
 export class MemoryRuntimeDb {
   private readonly dbPath: string
-  private readonly idleCloseMs: number
+  private readonly coreDb: AvenloCoreDbService
   private closed = false
   private graphCache: { cardToEntities: Map<string, string[]>; entityToCards: Map<string, string[]> } | undefined
   private lastPersistenceError: RuntimeDbPersistenceError | undefined
   private persistenceFailureCount = 0
 
-  constructor(directory: string, options?: { readonly idleCloseMs?: number }) {
-    this.dbPath = resolve(join(directory, 'memory-index.sqlite'))
-    const requestedIdleMs = options?.idleCloseMs
-    this.idleCloseMs = requestedIdleMs !== undefined && Number.isFinite(requestedIdleMs) && requestedIdleMs >= 10
-      ? Math.trunc(requestedIdleMs)
-      : DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS
+  constructor(dirOrDbPath: string, options?: { readonly idleCloseMs?: number; readonly coreDb?: AvenloCoreDbService }) {
+    this.dbPath = resolveCoreDbPath(dirOrDbPath)
+    this.coreDb = options?.coreDb ?? openCoreDb(this.dbPath, pickDefined({ idleCloseMs: options?.idleCloseMs }))
   }
 
   private recordPersistenceError(operation: string, error: unknown): void {
@@ -695,36 +315,30 @@ export class MemoryRuntimeDb {
     }
   }
 
-  private rollbackTransactionSafely(db: DatabaseSync, operation: string): void {
-    try {
-      db.exec('ROLLBACK')
-    } catch (rollbackError) {
-      if (!(rollbackError instanceof Error && /no transaction/iu.test(rollbackError.message))) {
-        this.recordPersistenceError(`${operation}.rollback`, rollbackError)
-      }
-    }
-  }
-
   private withTx<T>(
     mode: 'write-existing' | 'write-create',
     operation: string,
     fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => { readonly result: T; readonly rollback?: boolean },
     onError?: () => void,
   ): T | undefined {
-    return this.withDb(mode, (db, prepare) => {
-      try {
-        db.exec('BEGIN IMMEDIATE')
-        const { result, rollback } = fn(db, prepare)
-        if (rollback) db.exec('ROLLBACK')
-        else db.exec('COMMIT')
-        return result
-      } catch (error) {
-        onError?.()
-        this.rollbackTransactionSafely(db, operation)
-        this.recordPersistenceError(operation, error)
-        return undefined
-      }
-    }, operation)
+    if (this.closed) return undefined
+    if (mode === 'write-existing' && !existsSync(this.dbPath)) return undefined
+    let rollbackResult: T | undefined
+    try {
+      return this.coreDb.withImmediateTx((db, prepare) => {
+        const outcome = fn(db, prepare)
+        if (outcome.rollback) {
+          rollbackResult = outcome.result
+          throw new RuntimeTxRollbackSignal()
+        }
+        return outcome.result
+      })
+    } catch (error) {
+      if (error instanceof RuntimeTxRollbackSignal) return rollbackResult
+      onError?.()
+      this.recordPersistenceError(operation, error)
+      return undefined
+    }
   }
 
   private queryChunkedByIds(
@@ -758,47 +372,15 @@ export class MemoryRuntimeDb {
     operation = 'sqlite_op',
   ): T | undefined {
     if (this.closed) return undefined
-    let handle: PooledRuntimeDbHandle | undefined
-    const openFailure: { hasError: boolean; error?: unknown } = { hasError: false }
-    try {
-      handle = acquirePooledHandle(this.dbPath, mode, this.idleCloseMs, (err) => {
-        openFailure.hasError = true
-        openFailure.error = err
-      })
-      if (handle === undefined) {
-        if (openFailure.hasError && mode !== 'readonly') {
-          this.recordPersistenceError(operation, openFailure.error)
-        }
-        return undefined
-      }
-      const activeHandle = handle
-      const result = fn(activeHandle.db, sql => prepareCached(activeHandle, sql))
-      if (mode !== 'readonly') {
-        refreshHandleIdentity(activeHandle)
-      }
-      if (this.isClosed()) {
-        if (runtimeDbHandlePool.get(activeHandle.key) === activeHandle) {
-          disposePooledHandle(activeHandle, 'explicit')
-        }
-      } else if (runtimeDbHandlePool.get(activeHandle.key) === activeHandle) {
-        scheduleIdleClose(activeHandle, this.idleCloseMs)
-      }
-      return result
-    } catch (error) {
-      if (mode !== 'readonly') {
-        this.recordPersistenceError(operation, error)
-      }
-      if (handle !== undefined && runtimeDbHandlePool.get(handle.key) === handle) {
-        disposePooledHandle(handle, 'error')
-      }
-      return undefined
-    }
+    return this.coreDb.withDb(mode, fn, mode === 'readonly' ? undefined : (err) => {
+      this.recordPersistenceError(operation, err)
+    })
   }
 
   /** 执行 WAL 检查点并同步刷新池化句柄文件身份，避免本进程写入后被后续池查询误淘汰。 */
   checkpointWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'PASSIVE'): boolean {
     if (this.closed) return false
-    return this.withDb('write-existing', (db) => { db.exec(`PRAGMA wal_checkpoint(${mode})`); return true }, 'checkpointWal') ?? false
+    return this.coreDb.checkpointWal(mode)
   }
 
   private withReadOrRecover<T>(
@@ -811,11 +393,17 @@ export class MemoryRuntimeDb {
     return this.withDb('write-existing', fn)
   }
 
+  private withReadTable<T>(
+    table: string, fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, op?: string,
+  ): T | undefined {
+    return this.withDb('readonly', (db, prepare) => (hasSqliteTable(prepare, table) ? fn(db, prepare) : undefined), op)
+  }
+
   /** 检查底层 SQLite 派生库是否缺失、空表或水位线落后于主账本（用于删库/写失败后自动重建）。 */
   needsRebuild(expectedCommitSeq?: number): boolean {
     if (this.closed) return false
     if (!evictPooledHandleIfMissing(this.dbPath)) return true
-    const count = this.withDb('readonly', (_db, prepare) => {
+    const count = this.withReadTable('card_tokens', (_db, prepare) => {
       const row = prepare('SELECT COUNT(*) AS cnt FROM card_tokens').get() as { cnt?: number } | undefined
       return typeof row?.cnt === 'number' ? row.cnt : 0
     })
@@ -827,13 +415,13 @@ export class MemoryRuntimeDb {
   invalidateGraphCache(): void { this.graphCache = undefined }
 
   private withReadMissingFallback<T>(
-    allowRecovery: boolean,
-    missingFallback: T,
-    reader: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T,
+    allowRecovery: boolean, missingFallback: T,
+    reader: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, requiredTable?: string,
   ): T | undefined {
-    if (this.closed) return undefined
-    if (!evictPooledHandleIfMissing(this.dbPath)) return missingFallback
-    return this.withReadOrRecover(allowRecovery, reader)
+    if (this.closed) return undefined; if (!evictPooledHandleIfMissing(this.dbPath)) return missingFallback
+    return this.withReadOrRecover(allowRecovery, (db, prepare) => (
+      requiredTable !== undefined && !hasSqliteTable(prepare, requiredTable) ? missingFallback : reader(db, prepare)
+    ))
   }
 
   /** 区分“库未建/无值（返回 0）”与“只读打开脏 WAL 失败（返回 undefined）”的跨进程水位线读取。 */
@@ -842,7 +430,7 @@ export class MemoryRuntimeDb {
       const row = prepare("SELECT value FROM meta WHERE key = 'commit_seq'").get() as { value?: string } | undefined
       const parsed = row?.value !== undefined ? Number.parseInt(row.value, 10) : 0
       return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
-    })
+    }, 'meta')
   }
 
   /** 读取跨进程持久化的单调水位线 `meta.commit_seq`（严格只读，零磁盘写入）。 */
@@ -851,11 +439,9 @@ export class MemoryRuntimeDb {
   /** 区分“库未建/空表（返回空串）”与“只读打开脏 WAL 失败（返回 undefined）”的模型别名版本指纹读取。 */
   tryGetModelIndexRevision(allowRecovery = false): string | undefined {
     return this.withReadMissingFallback(allowRecovery, '', (_db, prepare) => {
-      const row = prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as {
-        rev?: string
-      } | undefined
+      const row = prepare("SELECT COALESCE(MAX(updated_at), '') || ':' || COUNT(*) AS rev FROM model_index").get() as { rev?: string } | undefined
       return typeof row?.rev === 'string' ? row.rev : ''
-    })
+    }, 'model_index')
   }
 
   /** 读取 `model_index` 版本指纹（用于检测他进程异步更新双语别名后的只读同步，零写盘）。 */
@@ -1053,7 +639,7 @@ export class MemoryRuntimeDb {
       addMapSet(entityToCardIds, entityKey, cardId)
       addMapSet(cardToEntityKeys, cardId, entityKey)
     }
-    this.withDb('readonly', (_db, prepare) => {
+    this.withReadTable('card_entity_refs', (_db, prepare) => {
       for (const row of prepare('SELECT card_id, entity_key FROM card_entity_refs WHERE scope_key = ?').all(scopeKey)) {
         const cardId = readStringColumn(row, 'card_id'), entityKey = readStringColumn(row, 'entity_key')
         if (cardId !== undefined && entityKey !== undefined) addEntityRef(cardId, entityKey)
@@ -1141,7 +727,7 @@ export class MemoryRuntimeDb {
     if (records !== undefined) return this.findTwoHopStaleSuspectCardIds(scopeKey, oldRecord, newRecord, records)
     const { retiredKeys, addedKeys } = diffTechOrPortKeys(oldRecord, newRecord)
     if (retiredKeys.length === 0) return []
-    return this.withDb('readonly', (_db, prepare) => {
+    return this.withReadTable('card_entity_refs', (_db, prepare) => {
       const stmt = prepare('SELECT card_id FROM card_entity_refs WHERE scope_key = ? AND entity_key = ?')
       const exempted = new Set<string>()
       for (const nk of addedKeys) {
@@ -1170,7 +756,7 @@ export class MemoryRuntimeDb {
   ): Map<string, number> {
     if (this.closed || seedCardWeights.size === 0 || visibleIds.size === 0) return new Map()
     if (this.graphCache === undefined) {
-      const loaded = this.withDb('readonly', (_db, prepare) => {
+      const loaded = this.withReadTable('card_entity_edges', (_db, prepare) => {
         const cardToEntities = new Map<string, string[]>()
         const entityToCards = new Map<string, string[]>()
         for (const row of prepare('SELECT card_id, eid FROM card_entity_edges').all()) {
@@ -1246,8 +832,8 @@ export class MemoryRuntimeDb {
     const out = new Map<string, number[]>()
     if (candidates.length === 0) return out
     const modelKey = hashString(fingerprint)
-    this.withDb('readonly', (_db, prepare) => {
-      const dimRow = prepare('SELECT value FROM meta WHERE key = ?').get(`vector_dim:${modelKey}`) as { value?: string } | undefined
+    this.withReadTable('node_vectors', (_db, prepare) => {
+      const dimRow = hasSqliteTable(prepare, 'meta') ? prepare('SELECT value FROM meta WHERE key = ?').get(`vector_dim:${modelKey}`) as { value?: string } | undefined : undefined
       const expectedMetaDim = dimRow?.value !== undefined ? Number.parseInt(dimRow.value, 10) : undefined
       const revRawById = new Map(candidates.map(c => [c.id, c.revision]))
       const revHashById = new Map(candidates.map(c => [c.id, hashString(c.revision)]))
@@ -1318,7 +904,7 @@ export class MemoryRuntimeDb {
         })
       }
       return out
-    })
+    }, 'model_index')
   }
 
   /** 严格只读加载 `model_index` 映射，只读受阻时回退为空映射。 */
@@ -1341,7 +927,7 @@ export class MemoryRuntimeDb {
         })
       }
     }
-    this.withDb('readonly', (_db, prepare) => {
+    this.withReadTable('retrieval_stats', (_db, prepare) => {
       if (cardIds === undefined) {
         addRows(prepare('SELECT card_id, retrieval_count, last_retrieved_at, utility_score FROM retrieval_stats').all() as StatsRow[])
       } else if (cardIds.length > 0) {
@@ -1432,8 +1018,7 @@ export class MemoryRuntimeDb {
         }
       }
     }
-    this.withDb('readonly', (_db, prepare) => {
-      if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'belief_states'").get() === undefined) return
+    this.withReadTable('belief_states', (_db, prepare) => {
       if (cardIds === undefined) {
         parseAndAdd(prepare('SELECT card_id, belief_json FROM belief_states').all() as BeliefRow[])
       } else {
@@ -1478,7 +1063,7 @@ export class MemoryRuntimeDb {
 
   /** 读取 `meta` 表任意键（纯只读零写盘）。 */
   getMetaValue(key: string): string | undefined {
-    return this.withDb('readonly', (_db, prepare) => {
+    return this.withReadTable('meta', (_db, prepare) => {
       const row = prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined
       return typeof row?.value === 'string' ? row.value : undefined
     })
@@ -1513,6 +1098,7 @@ export class MemoryRuntimeDb {
   /** 校验当前租约 `fencing_token` 仍有效且未被他进程抢占。 */
   isConsolidationLeaseValid(receipt: ConsolidationLeaseReceipt, nowMs = Date.now()): boolean {
     return this.withReadOrRecover(true, (_db, prepare) => {
+      if (!hasSqliteTable(prepare, 'consolidation_leases')) return false
       const row = prepare('SELECT fencing_token, owner_id, expires_at_ms FROM consolidation_leases WHERE scope_key = ?')
         .get(receipt.scopeKey) as LeaseRow | undefined
       return row !== undefined && row.fencing_token === receipt.fencingToken
@@ -1547,6 +1133,7 @@ export class MemoryRuntimeDb {
   /** 列出主会话待结算的子代理提案（写路径前置读，允许脏 WAL 自动恢复）。 */
   listPendingSubagentProposals(rootSessionId: string): SubagentProposalRecord[] {
     return this.withReadOrRecover(true, (_db, prepare) => {
+      if (!hasSqliteTable(prepare, 'subagent_proposals')) return []
       const rows = prepare(
         'SELECT proposal_id, root_session_id, subagent_session_id, workspace_id, base_commit_seq, '
         + 'trust_tier, tainted, status, payload_json, created_at '
@@ -1585,37 +1172,23 @@ export class MemoryRuntimeDb {
   }
 }
 
-/** 基于 `MemoryRuntimeDb` 构建兼容只读回退旧向量库的 `VectorCacheLike` 适配器。 */
-export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb, legacyVectorPath?: string): VectorCacheLike {
+/** 基于 `MemoryRuntimeDb`（`avenlo-core.sqlite` `node_vectors` 表）构建 `VectorCacheLike` 适配器。 */
+export function createRuntimeVectorCache(runtimeDb: MemoryRuntimeDb): VectorCacheLike {
   let closed = false
   const isDisposed = () => closed || runtimeDb.isClosed()
-  const withLegacy = <T>(readOnly: boolean, fn: (vc: VectorCache) => T): T | undefined => {
-    if (isDisposed() || legacyVectorPath === undefined || !existsSync(legacyVectorPath)) return undefined
-    // Per-load strictly read-only handle avoids -wal/-shm creation in Plan-mode and Windows file-lock conflicts.
-    const vc = new VectorCache(legacyVectorPath, readOnly ? { readOnly: true } : undefined)
-    try { return fn(vc) } finally { vc.close() }
-  }
   return {
     load(keys, fingerprint) {
       if (isDisposed() || keys.length === 0) return new Map()
-      const loaded = runtimeDb.loadVectorsBatch(keys, fingerprint)
-      if (loaded.size < keys.length) {
-        const missed = keys.filter(item => !loaded.has(item.id))
-        const legacyHits = withLegacy(true, r => r.load(missed, fingerprint))
-        if (legacyHits !== undefined) for (const [id, vec] of legacyHits.entries()) loaded.set(id, vec)
-      }
-      return loaded
+      return runtimeDb.loadVectorsBatch(keys, fingerprint)
     },
     saveEmbeddings: (entries, fingerprint) => (isDisposed() ? false : runtimeDb.saveVectors(entries, fingerprint)),
     saveEmbedding: (id, revision, fingerprint, vector) =>
       (isDisposed() ? false : runtimeDb.saveVectors([{ id, revision, vector }], fingerprint)),
     deleteEmbedding(id) {
-      if (isDisposed()) return
-      runtimeDb.deleteVector(id); withLegacy(false, (w) => { w.deleteEmbedding(id) })
+      if (!isDisposed()) runtimeDb.deleteVector(id)
     },
     resetModel(fingerprint) {
-      if (isDisposed()) return
-      runtimeDb.resetVectorModel(fingerprint); withLegacy(false, (w) => { w.resetModel(fingerprint) })
+      if (!isDisposed()) runtimeDb.resetVectorModel(fingerprint)
     },
     close() { closed = true },
   }

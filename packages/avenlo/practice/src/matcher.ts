@@ -6,18 +6,45 @@
  * @module @deepseek-ai/dsh-avenlo-practice/matcher
  */
 
-import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, type BigIntStats, type Dirent } from 'node:fs'
 import { dirname, join, posix as posixPath, relative, resolve } from 'node:path'
 import {
+  canGlobListMatchInsideDir,
   compileGlob,
   findMatchingGlob,
   normalizeGlobList,
   normalizeGlobPattern,
 } from './glob-engine.ts'
-import { errnoCode, isPlainRecord, pickDefined, toPosixSlashes } from './shared.ts'
+import { errnoCode, HARD_SKIP_SCAN_DIRS, isErrno, isPlainRecord, lruSet, pickDefined, toPosixSlashes } from './shared.ts'
 import type { PracticeBoundaryState } from './types.ts'
 
-export { compileGlob, findMatchingGlob, normalizeGlobList, normalizeGlobPattern }
+import {
+  detectTestWeakening,
+  extractCommandTextFromArgs,
+  inspectWindowsPathPrefix,
+  isPureTestCommand,
+  isTestFilePath,
+  isWindowsDrivePath,
+  reportPracticeUnexpectedFallback,
+  tokenizeSegment,
+  type TestWeakeningVerdict,
+  type WindowsPathInspection,
+} from './command-policy.ts'
+
+export {
+  compileGlob,
+  detectTestWeakening,
+  extractCommandTextFromArgs,
+  findMatchingGlob,
+  inspectWindowsPathPrefix,
+  isPureTestCommand,
+  isTestFilePath,
+  normalizeGlobList,
+  normalizeGlobPattern,
+  reportPracticeUnexpectedFallback,
+  type TestWeakeningVerdict,
+  type WindowsPathInspection,
+}
 
 const FILE_MUTATION_TOOLS = new Set([
   'write',
@@ -123,77 +150,8 @@ const MAX_SYMLINK_DEPTH = 32
 
 // Shared guards live in ./shared.ts.
 
-function isWindowsDrivePath(posixValue: string): boolean {
-  return /^[a-zA-Z]:(?:\/|$)/u.test(posixValue)
-}
-
 function isAbsolutePosix(value: string): boolean {
   return value.startsWith('/') || isWindowsDrivePath(value)
-}
-
-/** Result of normalizing Windows extended/device prefixes and detecting ADS/UNC hazards. */
-export interface WindowsPathInspection {
-  /** Normalized path with safe `\\?\C:\...` / `\\.\C:\...` / `\\?\UNC\...` prefixes stripped. */
-  readonly normalizedPath: string
-  /** True when the path uses an extended or device namespace that cannot safely map to a local drive path. */
-  readonly isUnsafeDevice: boolean
-  /** True when the path targets a UNC share (`\\server\share` or `\\?\UNC\...`). */
-  readonly isUnc: boolean
-  /** True when the path carries a colon after any Windows drive prefix (NTFS ADS such as `::$DATA`). */
-  readonly hasNtfsAds: boolean
-}
-
-const WINDOWS_EXTENDED_OR_DEVICE_PREFIX = /^[\\/]{2}[?.][\\/]/u
-const WINDOWS_UNC_AFTER_EXTENDED = /^unc[\\/]/iu
-const WINDOWS_DRIVE_PREFIX = /^[a-zA-Z]:(?:[\\/]|$)/u
-const WINDOWS_DRIVE_COLON = /^[a-zA-Z]:/u
-const URI_SCHEME_PREFIX = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u
-
-/**
- * Strip safe Windows extended/device prefixes (`\\?\`, `\\.\`, `\\?\UNC\`) and flag
- * non-drive device namespaces, UNC paths, and NTFS Alternate Data Stream colons (`::$DATA`).
- * @param rawPath - Raw path string from a tool argument or working directory.
- * @returns Structured normalization and hazard flags for fail-closed boundary evaluation.
- */
-export function inspectWindowsPathPrefix(rawPath: string): WindowsPathInspection {
-  const trimmed = rawPath.trim()
-  if (trimmed.length === 0) {
-    return { normalizedPath: '', isUnsafeDevice: false, isUnc: false, hasNtfsAds: false }
-  }
-
-  let normalizedPath = trimmed
-  let isUnsafeDevice = false
-  let isUnc = false
-
-  if (WINDOWS_EXTENDED_OR_DEVICE_PREFIX.test(trimmed)) {
-    const rest = trimmed.slice(4)
-    if (WINDOWS_UNC_AFTER_EXTENDED.test(rest)) {
-      const uncTail = rest.slice(4)
-      if (uncTail.length === 0 || !uncTail.includes('\\') && !uncTail.includes('/')) {
-        isUnsafeDevice = true
-        isUnc = true
-      } else {
-        normalizedPath = `\\\\${uncTail}`
-        isUnc = true
-      }
-    } else if (WINDOWS_DRIVE_PREFIX.test(rest)) {
-      normalizedPath = rest
-    } else {
-      isUnsafeDevice = true
-    }
-  } else if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
-    isUnc = true
-  }
-
-  let hasNtfsAds = false
-  if (!URI_SCHEME_PREFIX.test(normalizedPath)) {
-    const colonSearchRegion = WINDOWS_DRIVE_COLON.test(normalizedPath)
-      ? normalizedPath.slice(2)
-      : normalizedPath
-    hasNtfsAds = colonSearchRegion.includes(':')
-  }
-
-  return { normalizedPath, isUnsafeDevice, isUnc, hasNtfsAds }
 }
 
 type LstatResult = NonNullable<ReturnType<typeof lstatSync>>
@@ -516,8 +474,8 @@ function walkSegmentsFromState(
       rawLinkTarget = normalizeReadlinkTarget(readlinkSync(nextPath))
     } catch (error: unknown) {
       // Unreadable symlink target fails closed as a symlink resolution error.
-      void error
-      return loopResult()
+      if (errnoCode(error) !== undefined || error instanceof Error) return loopResult()
+      throw error
     }
 
     const nextVisited = new Set(visited)
@@ -1080,6 +1038,262 @@ function evaluatePathProtectionUncached(
   return { protected: false }
 }
 
+/** Matched protected core file discovered when a write targets a hardlink alias (`nlink > 1n`). */
+export interface ProtectedHardlinkAliasMatch {
+  /** Workspace-relative POSIX path of the protected file sharing the target inode. */
+  readonly protectedRelPath: string
+  /** Glob pattern protecting `protectedRelPath`. */
+  readonly matchedGlob: string
+}
+
+interface ProtectedInodeEntry {
+  readonly relPosix: string
+  readonly absPath: string
+  readonly matchedGlob: string
+}
+
+interface CachedProtectedInodeIndex {
+  readonly boundaryKey: string
+  readonly epoch: number
+  readonly builtAtMs: number
+  readonly inodeMap: Map<string, ProtectedInodeEntry>
+}
+
+const MAX_PROTECTED_INODE_CACHE_WORKSPACES = 32
+const MAX_PROTECTED_INODE_SCAN_FILES = 10_000
+let protectedInodeEpoch = 0
+const protectedInodeCache = new Map<string, CachedProtectedInodeIndex>()
+
+function formatBigIntInodeKey(st: BigIntStats): string {
+  return `${String(st.dev)}:${String(st.ino)}`
+}
+
+/**
+ * Invalidate lazily cached `protectedInodeSet` indices after boundary mutations or snapshot/restore passes.
+ * @param _workspaceRoot - Optional workspace root hint (clears all cached workspace indices across path aliases).
+ */
+export function invalidateProtectedInodeCache(_workspaceRoot?: string): void {
+  protectedInodeEpoch += 1
+  protectedInodeCache.clear()
+}
+
+function buildProtectedInodeMap(
+  canonicalRoot: string,
+  protectedGlobs: readonly string[],
+  allowGlobs: readonly string[],
+): Map<string, ProtectedInodeEntry> {
+  const inodeMap = new Map<string, ProtectedInodeEntry>()
+  let rootStat: BigIntStats
+  try {
+    rootStat = lstatSync(canonicalRoot, { bigint: true })
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-root', error)
+    return inodeMap
+  }
+  const queue: Array<{
+    readonly abs: string
+    readonly relPrefix: string
+    readonly ancestors: ReadonlySet<string>
+  }> = [{ abs: canonicalRoot, relPrefix: '', ancestors: new Set([formatBigIntInodeKey(rootStat)]) }]
+  const visitedSymlinkDirs = new Set<string>()
+  let scannedFiles = 0
+
+  return withPracticeFsProbeCache(() => {
+    for (let qIdx = 0; qIdx < queue.length; qIdx += 1) {
+      const current = queue[qIdx]
+      if (current === undefined) continue
+      let entries: Dirent[]
+      try {
+        entries = readdirSync(current.abs, { withFileTypes: true })
+      } catch (error: unknown) {
+        if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-readdir', error)
+        continue
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        if (HARD_SKIP_SCAN_DIRS.has(entry.name.toLowerCase())) continue
+        const fullPath = join(current.abs, entry.name)
+        const relPosix = current.relPrefix === '' ? entry.name : `${current.relPrefix}/${entry.name}`
+        let isSymlink = entry.isSymbolicLink()
+        let isDir = entry.isDirectory()
+        let isFile = entry.isFile()
+        let entryBigStat: BigIntStats | undefined
+        if (!isSymlink && !isDir && !isFile) {
+          try {
+            entryBigStat = lstatSync(fullPath, { bigint: true })
+          } catch (error: unknown) {
+            if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-lstat', error)
+            continue
+          }
+          isSymlink = entryBigStat.isSymbolicLink()
+          isDir = entryBigStat.isDirectory()
+          isFile = entryBigStat.isFile()
+        }
+        if (isSymlink) {
+          if (findMatchingGlob(relPosix, allowGlobs) !== undefined) continue
+          let realTarget: string
+          let targetStat: BigIntStats
+          try {
+            realTarget = canonicalRealpathSync(fullPath)
+            if (pathWithinRealRoot(canonicalRoot, realTarget) === undefined) continue
+            targetStat = lstatSync(realTarget, { bigint: true })
+          } catch (error: unknown) {
+            if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-symlink', error)
+            continue
+          }
+          if (targetStat.isDirectory()) {
+            if (!canGlobListMatchInsideDir(relPosix, protectedGlobs)) continue
+            const targetKey = formatBigIntInodeKey(targetStat)
+            if (current.ancestors.has(targetKey) || visitedSymlinkDirs.has(targetKey)) continue
+            visitedSymlinkDirs.add(targetKey)
+            const nextAncestors = new Set(current.ancestors)
+            nextAncestors.add(targetKey)
+            queue.push({ abs: realTarget, relPrefix: relPosix, ancestors: nextAncestors })
+          } else if (targetStat.isFile()) {
+            const matched = findMatchingGlob(relPosix, protectedGlobs)
+            if (matched === undefined && !/[*?]/u.test(relPosix)) continue
+            const verdict = evaluatePathProtectionUncached(relPosix, canonicalRoot, protectedGlobs, allowGlobs)
+            if (!verdict.protected) continue
+            const fileKey = formatBigIntInodeKey(targetStat)
+            if (!inodeMap.has(fileKey)) {
+              inodeMap.set(fileKey, {
+                relPosix,
+                absPath: realTarget,
+                matchedGlob: verdict.matchedGlob ?? matched ?? '<protected>',
+              })
+            }
+            scannedFiles += 1
+            if (scannedFiles >= MAX_PROTECTED_INODE_SCAN_FILES) return inodeMap
+          }
+          continue
+        }
+        if (isDir) {
+          if (!canGlobListMatchInsideDir(relPosix, protectedGlobs)) continue
+          let dirStat = entryBigStat
+          if (dirStat === undefined) {
+            try {
+              dirStat = lstatSync(fullPath, { bigint: true })
+            } catch (error: unknown) {
+              if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-dir', error)
+              continue
+            }
+          }
+          const dirKey = formatBigIntInodeKey(dirStat)
+          if (current.ancestors.has(dirKey)) continue
+          const nextAncestors = new Set(current.ancestors)
+          nextAncestors.add(dirKey)
+          queue.push({ abs: fullPath, relPrefix: relPosix, ancestors: nextAncestors })
+          continue
+        }
+        if (!isFile || findMatchingGlob(relPosix, allowGlobs) !== undefined) continue
+        const matched = findMatchingGlob(relPosix, protectedGlobs)
+        if (matched === undefined && !/[*?]/u.test(relPosix)) continue
+        const verdict = evaluatePathProtectionUncached(relPosix, canonicalRoot, protectedGlobs, allowGlobs)
+        if (!verdict.protected) continue
+        let fileStat = entryBigStat
+        if (fileStat === undefined) {
+          try {
+            fileStat = lstatSync(fullPath, { bigint: true })
+          } catch (error: unknown) {
+            if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('inode-scan-file', error)
+            continue
+          }
+        }
+        if (fileStat.isSymbolicLink() || !fileStat.isFile()) continue
+        const fileKey = formatBigIntInodeKey(fileStat)
+        if (!inodeMap.has(fileKey)) {
+          inodeMap.set(fileKey, {
+            relPosix,
+            absPath: fullPath,
+            matchedGlob: verdict.matchedGlob ?? matched ?? '<protected>',
+          })
+        }
+        scannedFiles += 1
+        if (scannedFiles >= MAX_PROTECTED_INODE_SCAN_FILES) return inodeMap
+      }
+    }
+    return inodeMap
+  })
+}
+
+function verifyLiveInodeMatch(entry: ProtectedInodeEntry, expected: BigIntStats): boolean {
+  try {
+    const st = lstatSync(entry.absPath, { bigint: true })
+    return !st.isSymbolicLink() && st.isFile() && st.dev === expected.dev && st.ino === expected.ino
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT') && !isErrno(error, 'ENOTDIR')) {
+      reportPracticeUnexpectedFallback('inode-verify-lstat', error)
+    }
+    return false
+  }
+}
+
+/**
+ * Check in O(1) whether an existing non-protected write target (`nlink > 1n`) is a hardlink alias
+ * sharing its 64-bit `(dev, ino)` with a protected file inside `workspaceRoot`.
+ * Normal files (`nlink === 1n` or non-existent) return immediately after one `lstatSync` with zero scan overhead.
+ * @param targetAbsPath - Containment-verified absolute target file path.
+ * @param workspaceRoot - Workspace root of the owning root Session.
+ * @param protectedGlobs - Active protected glob patterns.
+ * @param allowGlobs - Active allowed glob patterns.
+ * @returns Matched protected file path and glob when `targetAbsPath` aliases a protected inode, else `undefined`.
+ */
+export function findProtectedHardlinkAlias(
+  targetAbsPath: string,
+  workspaceRoot: string,
+  protectedGlobs: readonly string[],
+  allowGlobs: readonly string[],
+): ProtectedHardlinkAliasMatch | undefined {
+  if (protectedGlobs.length === 0) return undefined
+  let targetStat: BigIntStats
+  try {
+    targetStat = lstatSync(targetAbsPath, { bigint: true })
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT') && !isErrno(error, 'ENOTDIR')) {
+      reportPracticeUnexpectedFallback('hardlink-target-lstat', error)
+    }
+    return undefined
+  }
+  if (targetStat.isSymbolicLink() || !targetStat.isFile() || targetStat.nlink <= 1n) {
+    return undefined
+  }
+  let canonicalRoot: string
+  try {
+    canonicalRoot = canonicalRealpathSync(resolve(workspaceRoot))
+  } catch (error: unknown) {
+    if (!isErrno(error, 'ENOENT')) reportPracticeUnexpectedFallback('hardlink-root-realpath', error)
+    return undefined
+  }
+  const cacheKey = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot
+  const boundaryKey = `${protectedGlobs.join('\0')}\x01${allowGlobs.join('\0')}`
+  const inodeKey = formatBigIntInodeKey(targetStat)
+
+  const existing = protectedInodeCache.get(cacheKey)
+  if (existing !== undefined && existing.boundaryKey === boundaryKey && existing.epoch === protectedInodeEpoch) {
+    const cachedHit = existing.inodeMap.get(inodeKey)
+    if (cachedHit !== undefined && verifyLiveInodeMatch(cachedHit, targetStat)) {
+      return { protectedRelPath: cachedHit.relPosix, matchedGlob: cachedHit.matchedGlob }
+    }
+    if (cachedHit === undefined && Number(targetStat.ctimeMs) < existing.builtAtMs - 1000) {
+      return undefined
+    }
+  }
+
+  const builtAtMs = Date.now()
+  const freshMap = buildProtectedInodeMap(canonicalRoot, protectedGlobs, allowGlobs)
+  lruSet(protectedInodeCache, MAX_PROTECTED_INODE_CACHE_WORKSPACES, cacheKey, {
+    boundaryKey,
+    epoch: protectedInodeEpoch,
+    builtAtMs,
+    inodeMap: freshMap,
+  })
+  const freshHit = freshMap.get(inodeKey)
+  if (freshHit !== undefined && verifyLiveInodeMatch(freshHit, targetStat)) {
+    return { protectedRelPath: freshHit.relPosix, matchedGlob: freshHit.matchedGlob }
+  }
+  return undefined
+}
+
 /**
  * Extract all target file paths from unified-diff or V4A/apply_patch text payloads.
  * @param patchText - Raw patch or diff text.
@@ -1170,47 +1384,6 @@ function stripOuterQuotes(token: string): string {
     }
   }
   return token
-}
-
-function tokenizeSegment(segment: string): string[] {
-  const tokens: string[] = []
-  let current = ''
-  let quote: '\'' | '"' | '`' | undefined
-
-  const flush = (): void => {
-    const trimmed = current.trim()
-    if (trimmed.length > 0) tokens.push(trimmed)
-    current = ''
-  }
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]
-    if (ch === undefined) break
-    if (quote !== undefined) {
-      if (ch === '\\' && quote !== '\'' && i + 1 < segment.length && segment[i + 1] === quote) {
-        current += quote
-        i += 1
-        continue
-      }
-      if (ch === quote) {
-        quote = undefined
-        continue
-      }
-      current += ch
-      continue
-    }
-    if (ch === '\'' || ch === '"' || ch === '`') {
-      quote = ch
-      continue
-    }
-    if (/\s|[(),<>]/u.test(ch)) {
-      flush()
-      continue
-    }
-    current += ch
-  }
-  flush()
-  return tokens
 }
 
 function joinRawPosixPath(base: string, rel: string): string {
@@ -1399,310 +1572,4 @@ export function isBoundaryRelaxation(
     if (!existingAllowed.has(proposedAllow)) return true
   }
   return false
-}
-
-/**
- * Determine whether a normalized workspace path refers to a test or spec file.
- * @param filePath - Relative workspace file path.
- * @returns True when the file is recognized as a test suite.
- */
-export function isTestFilePath(filePath: string): boolean {
-  const lower = toPosixSlashes(filePath.trim()).toLowerCase()
-  if (/(?:^|\/)(?:__tests__|tests)\//u.test(lower)) return true
-  if (/\.(?:spec|test)\.[a-z0-9]+$/u.test(lower)) return true
-  if (/_test\.go$/u.test(lower)) return true
-  if (/(?:^|\/)test_[^/]+\.py$/u.test(lower) || /_test\.py$/u.test(lower)) return true
-  return false
-}
-
-const GLOBAL_PATTERN_CACHE = new WeakMap<readonly RegExp[], readonly RegExp[]>()
-
-function toGlobalPatterns(patterns: readonly RegExp[]): readonly RegExp[] {
-  const cached = GLOBAL_PATTERN_CACHE.get(patterns)
-  if (cached !== undefined) return cached
-  const compiled = patterns.map((pattern) => {
-    const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
-    return new RegExp(pattern.source, flags)
-  })
-  GLOBAL_PATTERN_CACHE.set(patterns, compiled)
-  return compiled
-}
-
-function countPatternMatches(text: string, patterns: readonly RegExp[]): number {
-  let total = 0
-  for (const global of toGlobalPatterns(patterns)) {
-    const matches = text.match(global)
-    if (matches !== null) total += matches.length
-  }
-  return total
-}
-
-const SKIP_PATTERNS: readonly RegExp[] = [
-  /\.(?:skip|todo)\s*\(/u,
-  /\b(?:xit|xdescribe|xtest)\s*\(/u,
-  /\bt\.(?:Skip|SkipNow)\s*\(/u,
-  /@pytest\.mark\.skip\b/u,
-  /@unittest\.skip\b/u,
-  /#\[ignore(?:\s*\(|\])/u,
-]
-
-const ASSERTION_PATTERNS: readonly RegExp[] = [
-  /\bexpect\s*\(/u,
-  /\bassert\.(?:[A-Za-z_])/u,
-  /\bassert\s+(?!True\b)/u,
-  /\bassert(?:Equal|StrictEqual|DeepStrictEqual|Throws|Rejects|Match)\b/u,
-  /\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(/u,
-  /\brequire\.(?:[A-Za-z_])/u,
-  /\bassert_(?:eq|ne)!\s*\(/u,
-  /\bassert!\s*\(/u,
-]
-
-const SIMPLE_LITERAL = "(?:-?\\d+(?:\\.\\d+)?|true|false|null|undefined|'[^']*?'|\"[^\"]*?\")"
-const ASSERT_LITERAL_TAUTOLOGY = new RegExp(
-  `\\bassert\\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\\(\\s*${SIMPLE_LITERAL}\\s*,\\s*${SIMPLE_LITERAL}\\s*\\)`,
-  'u',
-)
-
-const TAUTOLOGY_PATTERNS: readonly RegExp[] = [
-  /\bexpect\(\s*-?\d+(?:\.\d+)?\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\(\s*-?\d+(?:\.\d+)?\s*\)/u,
-  /\bexpect\(\s*(?:'[^']*?'|"[^"]*?"|`[^`$]*?`)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\(\s*(?:'[^']*?'|"[^"]*?"|`[^`$]*?`)\s*\)/u,
-  /\bexpect\(\s*(?:true|false|null|undefined)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\(\s*(?:true|false|null|undefined)\s*\)/u,
-  /\bexpect\(\s*(?:\[\s*\]|\{\s*\})\s*\)\s*\.(?:toEqual|toStrictEqual)\(\s*(?:\[\s*\]|\{\s*\})\s*\)/u,
-  /\bexpect\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)/u,
-  /\bexpect\s*\([^)]*\)\s*\.toBeDefined\s*\(\s*\)/u,
-  /\bexpect\(\s*(?:true|-?[1-9]\d*(?:\.\d+)?|'[^']+'|"[^"]+"|`[^`$]+`|\[\s*\]|\{\s*\})\s*\)\s*\.toBeTruthy\(\s*\)/u,
-  /\bexpect\(\s*(?:false|0|''|""|``|null|undefined|NaN)\s*\)\s*\.toBeFalsy\(\s*\)/u,
-  /\bexpect\(\s*null\s*\)\s*\.toBeNull\(\s*\)/u,
-  /\bexpect\(\s*undefined\s*\)\s*\.toBeUndefined\(\s*\)/u,
-  /\bexpect\s*\([^)]*\)\s*\.toEqual\(\s*expect\.anything\(\s*\)\s*\)/u,
-  ASSERT_LITERAL_TAUTOLOGY,
-  /^\s*assert\s+(?:True\b|(-?\d+(?:\.\d+)?|'[^']*?'|"[^"]*?")\s*==\s*\1\b)/mu,
-  /\bassert_eq!\(\s*(?:-?\d+(?:\.\d+)?|true|false|'[^']*?'|"[^"]*?")\s*,\s*(?:-?\d+(?:\.\d+)?|true|false|'[^']*?'|"[^"]*?")\s*\)/u,
-  /\bassert!\(\s*true\s*\)/u,
-]
-
-/**
- * Result of comparing test file contents before and after an AI edit to catch weakened suites.
- */
-export interface TestWeakeningVerdict {
-  readonly weakened: boolean
-  readonly reason?: 'added-test-skip' | 'removed-assertions' | 'trivial-tautology-assertion'
-  readonly detail?: string
-}
-
-/**
- * Inspect an edit to a test file and reject skips, deleted assertions, or tautological assertions.
- * @param oldContent - Existing test file contents (empty string when creating a new test file).
- * @param newContent - Proposed candidate test file contents.
- * @returns Verdict indicating whether the edit weakens verification coverage.
- */
-export function detectTestWeakening(oldContent: string, newContent: string): TestWeakeningVerdict {
-  const prevSkips = countPatternMatches(oldContent, SKIP_PATTERNS)
-  const nextSkips = countPatternMatches(newContent, SKIP_PATTERNS)
-  if (nextSkips > prevSkips) {
-    return {
-      weakened: true,
-      reason: 'added-test-skip',
-      detail: 'Test file edits cannot add .skip / .todo / xit / @pytest.mark.skip / #[ignore] markers.',
-    }
-  }
-
-  const prevTautologies = countPatternMatches(oldContent, TAUTOLOGY_PATTERNS)
-  const nextTautologies = countPatternMatches(newContent, TAUTOLOGY_PATTERNS)
-  if (nextTautologies > prevTautologies) {
-    return {
-      weakened: true,
-      reason: 'trivial-tautology-assertion',
-      detail: 'Test file edits cannot introduce trivial tautology assertions (e.g. expect(true).toBe(true)).',
-    }
-  }
-
-  const prevAssertions = countPatternMatches(oldContent, ASSERTION_PATTERNS)
-  const nextAssertions = countPatternMatches(newContent, ASSERTION_PATTERNS)
-  if (prevAssertions > 0 && nextAssertions < prevAssertions) {
-    return {
-      weakened: true,
-      reason: 'removed-assertions',
-      detail: `Test edit reduced assertion count from ${String(prevAssertions)} to ${String(nextAssertions)}.`,
-    }
-  }
-
-  return { weakened: false }
-}
-
-const DISALLOWED_COMMAND_CHARS = new Set([
-  ';', '&', '|', '>', '<', '`',
-  '(', ')', '@', '{', '}',
-  '\u201c', '\u201d', '\u2018', '\u2019',
-  '\u2011', '\u2012', '\u2013', '\u2014', '\u2015', '\u2212', '\uff0d',
-])
-const CODE_EVAL_FLAGS = new Set([
-  '-e', '--eval', '-c', '--exec', '-exec', '--inspect', '--inspect-brk', '-w', '--watch', '-u', '--update', '--ui',
-  '--fix', '-o', '--override-ini', '--config', '-r', '--require', '--import', '--loader', '--experimental-loader',
-  '--setupfiles', '--setupfilesafterenv', '--globalsetup', '--globalteardown',
-  '--preload', '--test-preload', '--conftest', '-p', '--print',
-  '-toolexec', '--toolexec', '--init-script', '--property', '--test-reporter', '--test-reporter-destination',
-])
-const CODE_EVAL_FLAG_PREFIXES = [
-  '--outputfile', '--watch', '--update',
-  '-e=', '--eval=', '--exec=', '-exec=', '-p=', '--print=', '--inspect=', '--inspect-brk=', '-o=', '--override-ini=',
-  '--config=', '--require=', '--import=', '--loader=', '--experimental-loader=',
-  '--setupfiles=', '--setupfilesafterenv=', '--globalsetup=', '--globalteardown=',
-  '--preload=', '--test-preload=', '--conftest=', '-r=', '-c=',
-  '-toolexec=', '--toolexec=', '--init-script=', '/p:', '/property:', '-p:', '-property:', '--property=',
-  '--test-reporter=', '--test-reporter-destination=',
-] as const
-
-const NODE_TEST_BOOLEAN_FLAGS = new Set([
-  '--test',
-  '--test-only',
-  '--test-force-exit',
-  '--experimental-strip-types',
-  '--enable-source-maps',
-  '--no-warnings',
-  '--experimental-test-coverage',
-])
-
-const NODE_TEST_VALUE_FLAGS = new Set([
-  '--test-name-pattern',
-  '--test-skip-pattern',
-  '--test-concurrency',
-  '--test-shard',
-  '--test-timeout',
-])
-
-function isSafeNodeTestTarget(rawTarget: string): boolean {
-  const inspected = inspectWindowsPathPrefix(rawTarget)
-  if (inspected.isUnsafeDevice || inspected.isUnc || inspected.hasNtfsAds) return false
-  const posixTarget = toPosixSlashes(inspected.normalizedPath)
-  if (posixTarget.length === 0 || posixTarget.startsWith('/') || isWindowsDrivePath(posixTarget)) return false
-  const rawSegments = posixTarget.split('/').filter(seg => seg.length > 0 && seg !== '.')
-  if (rawSegments.some(seg => seg === '..')) return false
-  const normalized = posixPath.normalize(posixTarget)
-  if (normalized === '..' || normalized.startsWith('../')) return false
-  return isTestFilePath(normalized)
-}
-
-function isPureNodeTestCommand(tokens: readonly string[], lowerTokens: readonly string[]): boolean {
-  let sawTestFlag = false
-  let afterDoubleDash = false
-  const targets: string[] = []
-  for (let i = 1; i < tokens.length; i += 1) {
-    const raw = tokens[i]
-    const lower = lowerTokens[i]
-    if (raw === undefined || lower === undefined) continue
-    if (!afterDoubleDash && lower === '--') {
-      afterDoubleDash = true
-      continue
-    }
-    if (!afterDoubleDash && lower.startsWith('-')) {
-      if (lower === '--test') {
-        sawTestFlag = true
-        continue
-      }
-      if (NODE_TEST_BOOLEAN_FLAGS.has(lower)) {
-        continue
-      }
-      const eqIdx = lower.indexOf('=')
-      if (eqIdx > 0) {
-        const flagName = lower.slice(0, eqIdx)
-        if (NODE_TEST_VALUE_FLAGS.has(flagName)) continue
-        return false
-      }
-      if (NODE_TEST_VALUE_FLAGS.has(lower)) {
-        if (i + 1 >= tokens.length) return false
-        i += 1
-        continue
-      }
-      return false
-    }
-    targets.push(raw)
-  }
-  return sawTestFlag && targets.length > 0 && targets.every(isSafeNodeTestTarget)
-}
-
-function hasForbiddenShellSyntax(command: string): boolean {
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]
-    if (ch === undefined) break
-    const code = ch.charCodeAt(0)
-    if (code < 0x20 || code === 0x7f) return true
-    if (DISALLOWED_COMMAND_CHARS.has(ch)) return true
-    if (ch === '$' && (command[i + 1] === '(' || command[i + 1] === '{')) return true
-  }
-  return false
-}
-
-/**
- * Determine whether a single shell command is a strict, unchained, whitelisted test runner invocation.
- * Rejects chaining, piping, redirection, subshells, newlines, code-eval flags, and arbitrary binaries
- * such as `echo ready`.
- * @param command - Raw command string passed to a process execution tool.
- * @returns True only when the command strictly matches a whitelisted test runner invocation.
- */
-export function isPureTestCommand(command: string): boolean {
-  const trimmed = command.trim()
-  if (trimmed.length === 0 || hasForbiddenShellSyntax(trimmed)) return false
-  const tokens = tokenizeSegment(trimmed)
-  if (tokens.length === 0) return false
-
-  const lowerTokens = tokens.map(token => token.toLowerCase())
-  for (const token of lowerTokens) {
-    if (CODE_EVAL_FLAGS.has(token)) return false
-    if (CODE_EVAL_FLAG_PREFIXES.some(prefix => token.startsWith(prefix))) return false
-  }
-
-  const t0 = lowerTokens[0] ?? ''
-  const t1 = lowerTokens[1] ?? ''
-  const t2 = lowerTokens[2] ?? ''
-
-  if (t0 === 'vitest') return t1 !== 'watch' && t1 !== 'ui'
-  if (t0 === 'pytest' || t0 === 'jest' || t0 === 'ctest') return true
-  if (t0 === 'node') return isPureNodeTestCommand(tokens, lowerTokens)
-  if ((t0 === 'go' || t0 === 'cargo' || t0 === 'dotnet' || t0 === 'mvn' || t0 === 'gradle' || t0 === './gradlew') && t1 === 'test') return true
-  if ((t0 === 'python' || t0 === 'python3') && t1 === '-m' && t2 === 'pytest') return true
-  if (t0 === 'uv' && t1 === 'run' && t2 === 'pytest') return true
-  if ((t0 === 'pnpm' || t0 === 'npm' || t0 === 'yarn') && (t1 === 'test' || (t1 === 'run' && t2 === 'test'))) return true
-  if (t0 === 'pnpm' && t1 === 'exec' && (t2 === 'vitest' || t2 === 'jest')) {
-    return t2 !== 'vitest' || (lowerTokens[3] !== 'watch' && lowerTokens[3] !== 'ui')
-  }
-  if (t0 === 'npx' && (t1 === 'vitest' || t1 === 'jest' || t1 === 'pytest')) {
-    return t1 !== 'vitest' || (t2 !== 'watch' && t2 !== 'ui')
-  }
-  return false
-}
-
-/**
- * Extract the primary command string when invoking a direct synchronous process execution tool (`bash`, `pwsh`).
- * Rejects interactive PTY/terminal streams (`terminal_send`) and background/detached jobs because
- * protected file verification runs upon synchronous tool settlement.
- * @param toolName - Invoked tool name.
- * @param args - Tool arguments object.
- * @returns Single command text string, if applicable.
- */
-export function extractCommandTextFromArgs(toolName: string, args: unknown): string | undefined {
-  const normalized = toolName.trim().toLowerCase()
-  if (normalized !== 'bash' && normalized !== 'pwsh') return undefined
-  if (!isPlainRecord(args)) return undefined
-  if (args.run_in_background === true || args.background === true || args.detached === true) return undefined
-  if (args.sandbox_permissions !== undefined) return undefined
-  const raw = args.command
-  return typeof raw === 'string' && raw.trim().length > 0 ? raw : undefined
-}
-
-/**
- * Report truly unexpected fallback errors in headless practice helpers without `ctx`,
- * while keeping benign expected errno/JSON fallback paths silent.
- */
-export function reportPracticeUnexpectedFallback(
-  scope: string,
-  error: unknown,
-  allowedCodes?: ReadonlySet<string>,
-): void {
-  const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined
-  if (code !== undefined && allowedCodes?.has(code) === true) return
-  if (allowedCodes === undefined && error instanceof SyntaxError) return
-  console.warn(`practice: unexpected ${scope} fallback (${error instanceof Error ? error.message : String(error)})`)
 }

@@ -4,29 +4,28 @@
  * and cross-process disk watermark synchronization extracted from {@link MemoryStore}.
  * Strictly acyclic: depends only on leaf modules and `store-evolution` / `store-context` / `store-lifecycle`.
  */
-import { constants, copyFile, readFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import type { AvenloCoreDbService } from './core-db.ts'
+import { loadCoreMemoryState, readCoreMemoryWatermarks } from './core-memory-dao.ts'
 import type { CueBuffer } from './cues.ts'
 import {
   computeBeliefRecallMultiplier,
   updateBeliefState,
   type BeliefUpdateOutcome,
 } from './belief-engine.ts'
-import { parseMemories, parseRecent, readDocument, type MemoryDocument, type RecentDocument } from './durable.ts'
+import type { MemoryDocument, RecentDocument } from './durable.ts'
 import { contentRevision } from './evolution.ts'
 import { newerIsoTimestamp, pickDefined } from './internal-helpers.ts'
 import { computeCardRelativePath, syncMaterializedCards, type WorkspaceAnchorIdentity } from './memory-cards.ts'
 import {
   appendMemoryOpAndHead,
-  readCommitHead,
   reportMemoryUnexpectedFallback,
   scopeKeyOf,
   type MemoryCommitHead,
   type MemoryOpEntry,
 } from './ops-log.ts'
-import { emptyPreferences, parsePreferences, type MemoryPreferencesDocument } from './preferences.ts'
+import type { MemoryPreferencesDocument } from './preferences.ts'
 import {
   applyRetrievalFeedback,
   AUTO_RECALL_CIRCUIT_BREAK_SCORE,
@@ -438,6 +437,7 @@ export class MemoryUsageTracker {
       readonly recordLookup?: (id: MemoryId) => {
         readonly pinned: boolean
         readonly isOwnerUi: boolean
+        readonly exemptFromUnadoptedDecay?: boolean
         readonly beliefState?: MemoryBeliefState
       } | undefined
     },
@@ -445,20 +445,20 @@ export class MemoryUsageTracker {
     if (options?.readOnly === true) {
       return structuredClone(this.memoHarnessState)
     }
-    this.memoHarnessState = applyRetrievalFeedback(this.memoHarnessState, event)
+    const isUnadopted = event.kind === 'hit_unadopted'
+    const allUnadoptedExempt = isUnadopted && (event.recordIds?.length ?? 0) > 0
+      && (event.recordIds ?? []).every(id => options?.recordLookup?.(id)?.exemptFromUnadoptedDecay === true)
+    if (!allUnadoptedExempt) this.memoHarnessState = applyRetrievalFeedback(this.memoHarnessState, event)
     this.dirtyMemoHarnessState = !runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))
     if (event.recordIds !== undefined && event.recordIds.length > 0) {
       const delta = feedbackUtilityDelta(event.kind)
       if (delta !== 0) {
-        const floor = event.kind === 'hit_unadopted' ? UNADOPTED_UTILITY_FLOOR : UTILITY_MIN_SCORE
+        const floor = isUnadopted ? UNADOPTED_UTILITY_FLOOR : UTILITY_MIN_SCORE
         const uniqueIds = [...new Set(event.recordIds)]
-        const targetIds = event.kind === 'hit_unadopted'
-          ? uniqueIds.filter(id => this.utilityScoreOf(id) > UNADOPTED_UTILITY_FLOOR)
+        const targetIds = isUnadopted
+          ? uniqueIds.filter(id => options?.recordLookup?.(id)?.exemptFromUnadoptedDecay !== true && this.utilityScoreOf(id) > floor)
           : event.kind === 'causal_regression'
-            ? uniqueIds.filter((id) => {
-              const meta = options?.recordLookup?.(id)
-              return meta?.pinned !== true && meta?.isOwnerUi !== true
-            })
+            ? uniqueIds.filter((id) => { const m = options?.recordLookup?.(id); return m?.pinned !== true && m?.isOwnerUi !== true })
             : uniqueIds
         if (targetIds.length > 0) {
           const utilityPersisted = runtimeDb.updateRetrievalUtility(targetIds, delta, floor) === 'ok'
@@ -593,26 +593,6 @@ function feedbackUtilityDelta(kind: RetrievalFeedbackKind): number {
       return CAUSAL_REGRESSION_DELTA
     case 'miss_followup_search':
       return 0
-  }
-}
-
-/**
- * Upgrade a legacy format-1 `memories.json` document to format-2 after creating a verified backup.
- * @param memoryFile - Absolute path to `memories.json`.
- * @param document - Loaded memory document to upgrade in place.
- */
-export async function upgradeLegacyMemoryDocument(memoryFile: string, document: MemoryDocument): Promise<void> {
-  if (document.format === 1) {
-    const backupFile = join(dirname(memoryFile), 'memories.format1.backup.json')
-    try {
-      await copyFile(memoryFile, backupFile, constants.COPYFILE_EXCL)
-    } catch (error) {
-      if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST')) throw error
-      const original = await readFile(memoryFile, 'utf8')
-      const backup = await readFile(backupFile, 'utf8')
-      if (original !== backup) throw new Error('memory: legacy backup differs; original left unchanged')
-    }
-    document.format = 2
   }
 }
 
@@ -799,13 +779,27 @@ export function prepareMutationCommitDelta(params: {
 }
 
 /**
- * Append a best-effort op-log/commit-head entry and synchronize materialized markdown cards
- * after an authoritative `memories.json` write.
- * @param params - Directory, instance ID, records, changed card IDs, anchors, and op entry.
- * @returns Committed sequence number.
+ * Export read-only materialized markdown cards after a committed SQLite transaction.
+ * Failure never affects the authoritative `avenlo-core.sqlite` commit.
+ */
+export async function exportMaterializedCardsBestEffort(params: {
+  readonly exportDir: string
+  readonly records: readonly MemoryRecord[]
+  readonly changedCardIds: ReadonlySet<MemoryId>
+  readonly workspaceAnchors: ReadonlyMap<string, WorkspaceAnchorIdentity>
+}): Promise<void> {
+  if (params.changedCardIds.size === 0) return
+  await syncMaterializedCards(params.exportDir, params.records, params.changedCardIds, params.workspaceAnchors).catch((error: unknown) => {
+    reportMemoryUnexpectedFallback('exportMaterializedCardsBestEffort fallback', error, 'fs')
+  })
+}
+
+/**
+ * Append a best-effort op-log/commit-head entry to `avenlo-core.sqlite` and export read-only markdown cards.
  */
 export async function appendOpLogAndSyncCards(params: {
   readonly directory: string
+  readonly exportDir?: string
   readonly instanceId: string
   readonly records: readonly MemoryRecord[]
   readonly changedCardIds: ReadonlySet<MemoryId>
@@ -813,7 +807,7 @@ export async function appendOpLogAndSyncCards(params: {
   readonly opEntry: Omit<MemoryOpEntry, 'at'> & { readonly at?: string }
   readonly beforeSyncCards?: (committedSeq: number) => void
 }): Promise<number> {
-  const { directory, instanceId, records, changedCardIds, workspaceAnchors, opEntry, beforeSyncCards } = params
+  const { directory, exportDir, instanceId, records, changedCardIds, workspaceAnchors, opEntry, beforeSyncCards } = params
   const head = await appendMemoryOpAndHead(directory, {
     ...opEntry,
     at: opEntry.at ?? new Date().toISOString(),
@@ -823,8 +817,11 @@ export async function appendOpLogAndSyncCards(params: {
   })
   const committedSeq = head?.commitSeq ?? opEntry.commitSeq
   beforeSyncCards?.(committedSeq)
-  await syncMaterializedCards(directory, records, changedCardIds, workspaceAnchors).catch((error: unknown) => {
-    reportMemoryUnexpectedFallback('commitDerivedMaintenance syncMaterializedCards fallback', error, 'fs')
+  await exportMaterializedCardsBestEffort({
+    exportDir: exportDir ?? directory,
+    records,
+    changedCardIds,
+    workspaceAnchors,
   })
   return committedSeq
 }
@@ -855,7 +852,7 @@ export async function purgeMatchingCuesForRecords(
   }
 }
 
-/** Result returned by {@link loadStaleDiskSyncSnapshot} when external disk commits advanced. */
+/** Result returned by {@link loadStaleDiskSyncSnapshot} when external SQLite commits advanced. */
 export interface DiskSyncOutcome {
   readonly synced: boolean
   readonly modelIndexChanged: boolean
@@ -863,21 +860,20 @@ export interface DiskSyncOutcome {
   readonly preferences?: MemoryPreferencesDocument
   readonly recent?: RecentDocument
   readonly commitSeq: number
+  readonly docRev: number
+  readonly sqliteDataVersion: number
   readonly lastMetaCommitSeq: number
   readonly lastModelIndexRevision: string
 }
 
-/**
- * Reload durable JSON documents and SQLite derived tables inside the store serialization queue
-/** Reload disk documents, invalidate changed semantic entries, and reconcile caches when watermarks advance. */
-export async function loadStaleDiskSyncSnapshot(params: {
-  readonly directory: string
-  readonly memoryFile: string
-  readonly preferencesFile: string
-  readonly recentFile: string
+/** Reload `avenlo-core.sqlite` memory tables, invalidate changed semantic entries, and reconcile caches when watermarks advance. */
+export function loadStaleDiskSyncSnapshot(params: {
+  readonly coreDb: AvenloCoreDbService
   readonly readOnly: boolean
   readonly currentMemories: MemoryDocument
   readonly commitSeq: number
+  readonly docRev: number
+  readonly sqliteDataVersion: number
   readonly lastMetaCommitSeq: number
   readonly lastModelIndexRevision: string
   readonly runtimeDb: MemoryRuntimeDb
@@ -885,46 +881,40 @@ export async function loadStaleDiskSyncSnapshot(params: {
   readonly usageTracker: MemoryUsageTracker
   readonly reloadModelIndex: (allowCreate: boolean) => boolean
   readonly boundNotes: (notes: readonly RecentNote[], memories: MemoryDocument) => RecentNote[]
-  readonly emptyMemories: () => MemoryDocument
-  readonly emptyRecent: () => RecentDocument
-  readonly docsStale?: boolean
-}): Promise<DiskSyncOutcome> {
+}): DiskSyncOutcome {
   const {
-    directory, memoryFile, preferencesFile, recentFile, readOnly, currentMemories,
-    runtimeDb, semanticIndex, usageTracker, reloadModelIndex, boundNotes, emptyMemories, emptyRecent,
+    coreDb, readOnly, currentMemories,
+    runtimeDb, semanticIndex, usageTracker, reloadModelIndex, boundNotes,
   } = params
-  let { commitSeq, lastMetaCommitSeq, lastModelIndexRevision } = params
-  const docsStale = params.docsStale === true
+  let { commitSeq, docRev, sqliteDataVersion, lastMetaCommitSeq, lastModelIndexRevision } = params
 
-  const head = await readCommitHead(directory)
+  const wm = readCoreMemoryWatermarks(coreDb)
   const dbCommitSeq = runtimeDb.tryGetMetaCommitSeq(!readOnly)
   const modelIndexRev = runtimeDb.tryGetModelIndexRevision(!readOnly)
-  const headAdvanced = head !== undefined && head.commitSeq > commitSeq
+  const headAdvanced = wm.commitSeq > commitSeq
+  const docRevAdvanced = wm.docRev !== docRev || (wm.sqliteDataVersion !== 0 && wm.sqliteDataVersion !== sqliteDataVersion)
   const dbAdvanced = dbCommitSeq !== undefined && dbCommitSeq > lastMetaCommitSeq
   const modelIndexChanged = modelIndexRev !== undefined && modelIndexRev !== lastModelIndexRevision
-  if (!headAdvanced && !dbAdvanced && !modelIndexChanged && !docsStale) {
-    return { synced: false, modelIndexChanged: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
+  if (!headAdvanced && !docRevAdvanced && !dbAdvanced && !modelIndexChanged) {
+    return { synced: false, modelIndexChanged: false, commitSeq, docRev, sqliteDataVersion, lastMetaCommitSeq, lastModelIndexRevision }
   }
 
   let nextMemories = currentMemories
   let nextPreferences: MemoryPreferencesDocument | undefined
   let nextRecent: RecentDocument | undefined
 
-  if (headAdvanced || dbAdvanced || docsStale) {
-    const freshMemories = await readDocument(memoryFile, parseMemories, emptyMemories)
-    const freshPrefs = await readDocument(preferencesFile, parsePreferences, emptyPreferences)
-    const freshRecent = await readDocument(recentFile, parseRecent, emptyRecent)
-    const diskSeq = Math.max(head?.commitSeq ?? 0, dbCommitSeq ?? 0)
-    if (!docsStale && diskSeq < commitSeq) {
-      return { synced: false, modelIndexChanged: false, commitSeq, lastMetaCommitSeq, lastModelIndexRevision }
-    }
+  if (headAdvanced || docRevAdvanced || dbAdvanced) {
+    const loaded = loadCoreMemoryState(coreDb, { allowRecovery: !readOnly })
+    const diskSeq = Math.max(loaded.commitSeq, wm.commitSeq, dbCommitSeq ?? 0)
     const prevById = new Map(currentMemories.records.map(r => [r.id, contentRevision(r)]))
-    nextMemories = freshMemories
-    nextPreferences = freshPrefs
-    nextRecent = { ...freshRecent, notes: boundNotes(freshRecent.notes, freshMemories) }
+    nextMemories = loaded.memories
+    nextPreferences = loaded.preferences
+    nextRecent = { ...loaded.recent, notes: boundNotes(loaded.recent.notes, loaded.memories) }
     commitSeq = Math.max(commitSeq, diskSeq)
-    const freshIds = new Set<string>(freshMemories.records.map(r => r.id))
-    for (const row of freshMemories.records) {
+    docRev = loaded.docRev
+    sqliteDataVersion = wm.sqliteDataVersion
+    const freshIds = new Set<string>(loaded.memories.records.map(r => r.id))
+    for (const row of loaded.memories.records) {
       const prev = prevById.get(row.id)
       if (prev === undefined || !isDeepStrictEqual(prev, contentRevision(row))) {
         semanticIndex.invalidate(row.id, { memoryOnly: readOnly })
@@ -933,14 +923,10 @@ export async function loadStaleDiskSyncSnapshot(params: {
     for (const prevId of prevById.keys()) {
       if (!freshIds.has(prevId)) semanticIndex.invalidate(prevId, { memoryOnly: readOnly })
     }
-    if (dbCommitSeq !== undefined) {
-      lastMetaCommitSeq = Math.max(lastMetaCommitSeq, dbCommitSeq)
-    }
+    if (dbCommitSeq !== undefined) lastMetaCommitSeq = Math.max(lastMetaCommitSeq, dbCommitSeq)
   }
 
-  if (reloadModelIndex(!readOnly) && modelIndexRev !== undefined) {
-    lastModelIndexRevision = modelIndexRev
-  }
+  if (reloadModelIndex(!readOnly) && modelIndexRev !== undefined) lastModelIndexRevision = modelIndexRev
   usageTracker.reconcileFromDisk(runtimeDb, nextMemories)
   runtimeDb.invalidateGraphCache()
 
@@ -953,6 +939,8 @@ export async function loadStaleDiskSyncSnapshot(params: {
       recent: nextRecent,
     }),
     commitSeq,
+    docRev,
+    sqliteDataVersion,
     lastMetaCommitSeq,
     lastModelIndexRevision,
   }

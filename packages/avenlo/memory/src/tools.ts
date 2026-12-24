@@ -95,6 +95,22 @@ interface OptionalMemoryDeferralReader {
   get(name: string, strict?: boolean): unknown
 }
 
+interface MemoryToolDeferralRegistrar {
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options: { readonly category: string; readonly keywords?: readonly string[]; readonly eager?: boolean },
+  ): unknown
+}
+
+function isMemoryToolDeferralRegistrar(value: unknown): value is MemoryToolDeferralRegistrar {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
+function isVoidDisposer(value: unknown): value is () => void {
+  return typeof value === 'function'
+}
+
 /** 记忆根会话核心立即可见工具集合（当 `avenloToolDeferral` 存在时以 `eager: true` 注册）。 */
 const CORE_EAGER_MEMORY_TOOLS: ReadonlySet<string> = new Set([
   'avenlo_memory_search',
@@ -130,12 +146,9 @@ export function registerMemoryToolWithDeferral(
 ): () => void {
   const reader: OptionalMemoryDeferralReader = agent.ctx
   const deferral = reader.get('avenloToolDeferral')
-  if (typeof deferral === 'object' && deferral !== null) {
-    const registerFn: unknown = Reflect.get(deferral, 'registerAgentTool')
-    if (typeof registerFn === 'function') {
-      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, options])
-      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
-    }
+  if (isMemoryToolDeferralRegistrar(deferral)) {
+    const disposer = deferral.registerAgentTool(agent, definition, options)
+    return isVoidDisposer(disposer) ? () => { disposer() } : () => {}
   }
   return agent.ctx.tools.register(definition)
 }
@@ -557,10 +570,12 @@ export function registerMemoryTools(
           })
           if (!quoteCheck.ok) throw new Error(quoteCheck.reason)
         }
+        if (args.replaces !== undefined && old !== undefined && old.category !== args.category) {
+          throw new Error('memory: 跨分类覆写被拒绝，目标与新提案的 category 必须一致。下一步建议：请确保 category 与更正目标一致，或改用 avenlo_memory_remember 新增独立条目。')
+        }
         if (
           args.replaces !== undefined
           && old !== undefined
-          && !matchesReplacement(evidence.text, args.text, old)
           && !passesSemanticSafetyGate(groundingTexts, args.text)
         ) {
           throw new Error('memory: 原话未授权更正这个目标。下一步建议：请确认 source_seq 指向包含明确更正意图的真实用户原话，并确保 text 忠实反映用户新表述（无极性反转或原话未提及实体）后再重试。')
@@ -586,6 +601,9 @@ export function registerMemoryTools(
         }
         if (args.merge !== undefined) {
           const targets = args.merge.map(id => store.get(memoryId(id), view))
+          if (targets.some(row => row !== undefined && row.category !== args.category)) {
+            throw new Error('memory: 跨分类合并被拒绝，所有待合并目标的 category 必须与新提案一致。')
+          }
           if (targets.some(row => row === undefined) || !matchesMerge(evidence.text, args.text, targets.filter(row => row !== undefined))) {
             throw new Error('memory: 合并必须由原话支持完整新正文并关联每个目标。下一步建议：请先调用 avenlo_memory_search 确认所有待合并的真实有效条目 id，并确保 source_seq 对应的用户原话支持合并后的完整 text。')
           }
@@ -744,7 +762,7 @@ export function registerMemoryTools(
         const semanticallyGrounded = hasGroundedSource(evidence.text, args.text)
         if (args.replaces !== undefined) {
           const old = store.get(memoryId(args.replaces), view)
-          if (old === undefined || (!matchesReplacement(evidence.text, args.text, old) && (!semanticallyGrounded || !isRelatedReplacementTarget(evidence.text, args.text, old, { directOwnerUtterance: evidence.direct, proposedCategory: args.category })))) throw new Error('memory: 原话未授权更正这个草稿目标。')
+          if (old === undefined || old.category !== args.category || !passesSemanticSafetyGate([evidence.text], args.text) || (!matchesReplacement(evidence.text, args.text, old) && (!semanticallyGrounded || !isRelatedReplacementTarget(evidence.text, args.text, old, { directOwnerUtterance: evidence.direct, proposedCategory: args.category })))) throw new Error('memory: 原话未授权更正这个草稿目标。')
         } else if (!matchesWrite(evidence.text, args.text) && !semanticallyGrounded) throw new Error('memory: 原话与草稿正文不匹配，未写入。')
         const scope = isTemporaryMemory(evidence.text)
           ? { kind: 'session' as const, sessionId: agent.session.id } : defaultScope(args.text, view)

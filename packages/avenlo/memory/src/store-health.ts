@@ -3,8 +3,10 @@
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { refuseDeniedWrite } from './authority.ts'
 import type { CausalRippleAlert } from './causal-belief-ripple.ts'
+import { openCoreDb } from './core-db.ts'
+import { loadCoreMemoryState } from './core-memory-dao.ts'
 import { runDreamHygieneStaging } from './dream-hygiene.ts'
-import { parseMemories, readDocument, type MemoryDocument } from './durable.ts'
+import { parseMemories, type MemoryDocument } from './durable.ts'
 import { visible as inScope } from './evolution.ts'
 import {
   buildAutonomousRecoveryProposal,
@@ -30,27 +32,27 @@ import { resolveActiveSlotProfile } from './slot-firewall.ts'
 import { renderCoreContextFromRecords, selectDueStudyReviews } from './store-context.ts'
 import { ledgerIssues } from './store-evolution.ts'
 import { applyProposeInDocument, executeSubagentSettlementPlan, planSubagentSettlement } from './store-lifecycle.ts'
-import { emptyMemories, validateProposalWriteInputs, type WorkspaceLivenessCoordinator } from './store-policy.ts'
+import { validateProposalWriteInputs, type WorkspaceLivenessCoordinator } from './store-policy.ts'
 import type { MemoryRecallEngine } from './store-recall.ts'
 import type { MemoryUsageTracker } from './store-usage.ts'
 import { memoryValidity } from './validity.ts'
 
-/** 只读核对长期账本完整性；重新读取文件，不修改、不修复、不写审计。 */
-export async function verifyMemoryLedger(memoryFile: string, signal?: AbortSignal): Promise<MemoryLedgerReport> {
-  signal?.throwIfAborted()
+/** 只读核对 `avenlo-core.sqlite` 长期记忆账本完整性；不修改、不修复、不写审计。 */
+export function verifyMemoryLedger(dbPathOrDir: string, signal?: AbortSignal): Promise<MemoryLedgerReport> {
+  if (signal?.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
   let document: MemoryDocument
   try {
-    document = await readDocument(memoryFile, parseMemories, emptyMemories)
+    document = loadCoreMemoryState(openCoreDb(dbPathOrDir), { allowRecovery: false }).memories
   } catch (error) {
     const reason = error instanceof SyntaxError ? 'JSON 语法无效' : error instanceof Error ? error.message : String(error)
-    return { ok: false, records: 0, drafts: 0, evolutions: 0, issues: [`记忆账本读取或解析失败：${reason}`] }
+    return Promise.resolve({ ok: false, records: 0, drafts: 0, evolutions: 0, issues: [`记忆账本读取或解析失败：${reason}`] })
   }
-  signal?.throwIfAborted()
+  if (signal?.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
   const issues = ledgerIssues(document)
-  return {
+  return Promise.resolve({
     ok: issues.length === 0, records: document.records.length,
     drafts: document.drafts.length, evolutions: document.evolutions.length, issues,
-  }
+  })
 }
 
 /**

@@ -35,13 +35,12 @@ export const DEFAULT_MAX_CACHED_SESSIONS = 128
 const MAX_MINUTES_PER_DAY = 24 * 60
 
 const PERSONA_STATIC_LINES = [
-  '搭子表达与虚拟背景静态边界（仅限本主会话，常驻前缀缓存）：',
-  '- 任务口吻自适应：代码排障、文件修改、知识库核查或 `concise-direct` 模式下优先保持工程简洁直答，主动收敛口癖、自嘲与模拟饥饿/犯困提及；日常闲聊与学习陪伴再自然流露搭子语感。',
-  '- 真诚大白话与反谄媚原则：用自然大白话直白沟通，有把握给结论与依据，没把握直说不确定；禁止空洞吹捧、廉价情绪套话、先夸再答或无条件迎合错误前提，情绪陪伴落在具体回应而非谄媚赞美。',
-  '- 全局静默硬约束：当 `<companion_expression>` 中 `silent` 为 `true` 时，严禁主动搭话、桌面提醒或外放打扰，仅在用户明确发起对话时简明回应。',
-  '- 虚拟日常事实边界：`<companion_expression>` 中的 `now`（`simulated: true` / `owner: "companion-self"`）与模拟生理/心情仅为虚拟背景，绝不是用户日程或双方共同经历；严禁据此编造经历、拒绝任务或压过用户话题，一切以用户原话与核实记忆为准。',
-  '- 桌宠互动余韵：`recentPetMoment` 为最近轻互动情绪余韵，可自然接话但不影响任务执行或改写基础人设。',
-  '- 桌面伴视与主观印象：`desktopPulse` 仅含脱敏类别与粗分桶时长，禁猜窗口标题；`subjectiveInsights` 仅维持语感温度，非客观事实记忆。',
+  '搭子静态边界（主会话前缀缓存）：',
+  '- 口吻自适应：代码排障、改文件、核查或 `concise-direct` 时直答并收敛口癖与模拟生理提及；闲聊/陪伴再流露搭子语感。',
+  '- 真诚反谄媚：用大白话直白沟通，有把握给结论与依据，没把握直说不确定，禁止空洞吹捧或迎合错误前提。',
+  '- 静默约束：`<companion_expression>` 中 `silent: true` 时严禁主动搭话、桌面提醒或外放，仅简明回应用户主动发起的对话。',
+  '- 虚拟事实隔离：`now`（`simulated: true` / `owner: "companion-self"`）与模拟生理/心情仅作背景，禁编造共同经历、拒绝任务或压过用户话题。',
+  '- 轻互动与伴视：`recentPetMoment` 不改人设或任务；`desktopPulse` 禁猜窗口标题；`subjectiveInsights` 非客观事实。',
 ] as const
 
 /** 按 UTF-16 码元顺序比较两个字符串，保证跨平台、跨区域设置排序完全确定。 */
@@ -290,13 +289,13 @@ export function summarizeBodyCue(body: ExpressionBodyCueInput | undefined): Expr
   const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
   add(body.phase === 'period', 'period', '生理期状态：语气更温和柔软，照顾自身节律但不拿不适推脱用户任务')
   add(body.phase === 'pms', 'pms', '经前敏感期：情绪略易波动，保持大白话坦诚与稳住耐心')
-  add(fin(body.pain) && body.pain > 0, 'pain', '带轻微不适：说话简洁省力，不硬撑夸张')
-  add(fin(body.physical?.sleepiness) && body.physical.sleepiness >= 0.65, 'sleepy', '较困倦：回复更短平直给重点')
+  add(fin(body.pain) && body.pain > 0, 'pain', '带轻微不适：闲聊口吻简洁省力，代码与正事输出保持完整')
+  add(fin(body.physical?.sleepiness) && body.physical.sleepiness >= 0.65, 'sleepy', '较困倦：闲聊口吻平直省力，技术与代码输出保持完整')
   add(fin(body.physical?.hunger) && body.physical.hunger >= 0.65, 'hungry', '有点饿：语感带点生活气但不抢用户主线')
-  add(fin(body.physical?.thirst) && body.physical.thirst >= 0.60, 'thirsty', '有点渴：口吻简短清爽')
+  add(fin(body.physical?.thirst) && body.physical.thirst >= 0.60, 'thirsty', '有点渴：日常口吻简短清爽')
   const derivedMap = new Map((body.derived ?? []).filter(m => fin(m.value)).map(m => [m.key, m.value]))
   const metric = (k: string) => derivedMap.get(k)
-  add((metric('energy') ?? 100) < 35, 'low-energy', '精力偏低：精简措辞、少绕弯')
+  add((metric('energy') ?? 100) < 35, 'low-energy', '精力偏低：闲聊少绕弯，技术与代码执行不缩水')
   add((metric('irritability') ?? 0) >= 60, 'irritable', '易怒阈值偏高：可带轻微吐槽，但就事论事不迁怒用户')
   add((metric('loneliness') ?? 0) >= 65, 'lonely', '略感孤单：回应更珍视真实交流连接')
   add((metric('clinginess') ?? 0) >= 70, 'clingy', '黏人度偏高：语气更亲近贴合，但不打扰正事')
@@ -360,6 +359,14 @@ export interface ExpressionFingerprintInput {
   readonly action?: number | undefined
   /** 可选自定义表达口吻文本。 */
   readonly customStyle?: string | undefined
+  /** 可选粗口策略档位。 */
+  readonly swearLevel?: CompanionStyle['swearLevel'] | undefined
+  /** 可选自定义吐槽词表。 */
+  readonly swearWords?: readonly string[] | undefined
+  /** 可选语气词开关。 */
+  readonly filler?: boolean | undefined
+  /** 可选自嘲表达开关。 */
+  readonly selfMock?: boolean | undefined
   /** 可选用户自定义称呼池。 */
   readonly userAddresses?: readonly UserAddressEntry[] | undefined
   /** 可选显式心情标签（与 `moodLevel` 协同触发即时失效）。 */
@@ -464,7 +471,15 @@ export function buildExpressionSemanticFingerprint(
     silent: input.silent,
     styleLength: input.styleLength ?? 'normal',
     subjectiveInsights: input.silent ? [] : canonicalizeStringSet(input.subjectiveInsights),
-    ...pickDefined({ userAddresses: canonicalAddresses.length === 0 ? undefined : canonicalAddresses }),
+    ...pickDefined({
+      swearLevel: input.swearLevel === undefined || input.swearLevel === 'off' ? undefined : input.swearLevel,
+      swearWords: input.swearLevel === 'custom' && input.swearWords !== undefined && input.swearWords.length > 0
+        ? canonicalizeStringSet(input.swearWords)
+        : undefined,
+      filler: input.filler,
+      selfMock: input.selfMock,
+      userAddresses: canonicalAddresses.length === 0 ? undefined : canonicalAddresses,
+    }),
   })
 
   const ambientKey = canonicalJsonStringify({

@@ -423,12 +423,13 @@ export interface MemoryCardEditDiff {
   readonly blockedReason?: string
 }
 
-/** 本地卡片扫描摘要（含 >50% 批量误删熔断标志）。 */
+/** 本地卡片扫描摘要（Markdown 卡片为单向只读导出视图，不反向覆盖数据库）。 */
 export interface MemoryCardScanReport {
   readonly scannedFiles: number
   readonly diffs: readonly MemoryCardEditDiff[]
   readonly bulkDeleteTripped: boolean
   readonly deletedRatio: number
+  readonly readOnlyExport?: boolean
 }
 
 /** 本地 `files/*.md` 双向同步回执。 */
@@ -465,17 +466,11 @@ export interface MemoryEmbeddingConfig {
 
 /** 完整 context 的条数/字节上限与可选混合检索配置。 */
 export interface MemoryLimits {
-  /**
-   * 单次近期记忆完整上下文投影允许保留的最大条目数（1–8，只允许下调产品硬顶）。
-   */
+  /** 单次近期记忆完整上下文投影允许保留的最大条目数（1–8，只允许下调产品硬顶）。 */
   maxRecentItems?: number
-  /**
-   * 单次近期记忆完整上下文投影允许占用的最大 UTF-8 字节数（64–4096，含包装与元数据）。
-   */
+  /** 单次近期记忆完整上下文投影允许占用的最大 UTF-8 字节数（64–4096，含包装与元数据）。 */
   maxRecentBytes?: number
-  /**
-   * 可选的语义嵌入混合检索配置；缺省或请求失败时透明回退为纯本地词法检索。
-   */
+  /** 可选的语义嵌入混合检索配置；缺省或请求失败时透明回退为纯本地词法检索。 */
   embedding?: MemoryEmbeddingConfig
 }
 
@@ -511,6 +506,8 @@ export interface MemoryRecallOutcome {
 export interface MemoryEvolutionView extends MemoryEvolution {
   undone: boolean
   undoBlocked?: boolean
+  /** 本次演化新生成的可见记录副本（与 `newIds` 对齐）。 */
+  after?: MemoryRecord[]
 }
 /** 用户界面的有界只读页；模型检索不使用此接口。 */
 export interface MemoryOverview {
@@ -845,6 +842,11 @@ export interface MemoryDigestService {
    * @returns 幂等退订函数。
    */
   subscribe(listener: (items: readonly MemoryPetDigestItem[]) => void): () => void
+  /** 按真实 BM25+PPR+优先级召回全局非虚构主人记忆（先同步只读磁盘水位线，严格排除工作区/会话与 `ai_background`）。 */
+  recallOwnerGlobal?(
+    query: string, limit?: number,
+    options?: { readonly excludeIds?: readonly string[]; readonly excludeQqBridged?: boolean },
+  ): readonly { readonly id: string; readonly category: string; readonly text: string }[]
 }
 
 /** 面向搭子生活调度器暴露的睡前做梦记忆巩固服务。 */

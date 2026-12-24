@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -10,12 +10,15 @@ import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import * as companion from '../src/index.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { checkGrowthRetention } from '../src/growth-retention.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
+import { seedPersonaKv } from './fixtures/sqlite-test-helpers.ts'
 import type { CompanionSnapshot, PersonaRecord } from '../src/types.ts'
 import { registerCompanionTools } from '../src/tools.ts'
 
@@ -53,24 +56,39 @@ class Adapter extends LlmAdapter {
 }
 
 const cleanup: (() => Promise<void>)[] = []
+function ownerUi(ctx: Context) {
+  const signal = new AbortController().signal
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'current', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'profile-tools-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal, dispose: async () => {} },
+    signal,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  return ctx.extend({ invocation }).avenloCompanionUi
+}
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.unstubAllEnvs()
 })
 async function fixture(maxSnapshotBytes = 16_384, install = true, withQuestions = true) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-companion-profile-'))
   cleanup.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-companion-profile-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', root)
-  const path = join(root, 'avenlo', 'companion', 'persona.json')
+  const path = join(root, 'avenlo', 'avenlo-core.sqlite')
   if (maxSnapshotBytes < 16_384) {
-    await mkdir(join(root, 'avenlo', 'companion'), { recursive: true })
-    await writeFile(path, JSON.stringify({ format: 1, persona: {
-      name: '搭子', description: '', growthEnabled: true, growth: [],
+    seedPersonaKv(path, {
+      name: '搭子', description: '', growthEnabled: true,
       style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
-    } }))
+    })
   }
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
@@ -143,7 +161,7 @@ it('keeps growth enablement in the human Remote and requires an exact user sourc
   h.adapter.nextArguments = { action: 'add', text: '更耐心地解释', source_seq: 999999 }
   await h.send()
   expect((await h.reopen()).growth).toEqual(before.growth)
-  const ui = h.ctx.get('avenloCompanionUi')!
+  const ui = ownerUi(h.ctx)
   await ui.setGrowthEnabled(h.first, false, new AbortController().signal)
   expect((await h.reopen()).growthEnabled).toBe(false)
   await ui.setGrowthEnabled(h.first, true, new AbortController().signal)
@@ -158,7 +176,7 @@ it('denies child mood and posture writes while leaving global mood and root post
   const child = await h.ctx.agents.create({ sessionId: SessionId('readonly-child'), parentAgent: h.first, agentOptions: { provider: 'mock', model: 'mock' } })
   expect((await invoke('avenlo_companion_mood', { label: '坏值', reason: '不允许' }, child.agent)).isError).toBe(true)
   expect((await invoke('avenlo_companion_posture', { label: '坏值' }, child.agent)).isError).toBe(true)
-  const current = h.ctx.get('avenloCompanionUi')!.current(h.first, new AbortController().signal).current
+  const current = ownerUi(h.ctx).current(h.first, new AbortController().signal).current
   expect(current.mood.label).toBe('轻松'); expect(current.posture?.label).toBe('严肃')
   await child.dispose()
 })
@@ -198,7 +216,7 @@ it.each([
   h.adapter.nextName = 'avenlo_companion_growth'; h.adapter.nextArguments = { action: 'add', text }
   await h.send(h.first, original)
   expect(h.first.session.snapshotEvents().findLast(event => event.type === 'tool/result')?.data.message.isError).toBe(true)
-  expect(await h.reopen()).toEqual(before)
+  expect(await h.reopen()).toEqual({ ...before, growthTurnsSinceLastEvolve: (before.growthTurnsSinceLastEvolve ?? 0) + 1 })
 })
 
 it('allows legitimate AI self-habit growth traits without false-positive user-fact rejection', () => {
@@ -231,7 +249,7 @@ it('applies retention checks to edits while allowing removal after a retention d
   h.adapter.nextArguments = edit; h.adapter.recoverMissingSource = edit
   await h.send(h.first, '不要记住我生病这件事')
   expect(h.first.session.snapshotEvents().findLast(event => event.type === 'tool/result')?.data.message.isError).toBe(true)
-  expect(await h.reopen()).toEqual(before)
+  expect(await h.reopen()).toEqual({ ...before, growthTurnsSinceLastEvolve: (before.growthTurnsSinceLastEvolve ?? 0) + 1 })
   const remove = { action: 'remove', id }
   h.adapter.nextArguments = remove; h.adapter.recoverMissingSource = remove
   await h.send(h.first, '不要保存，删除这条模拟成长')
@@ -288,16 +306,16 @@ it('exposes optional style controls to the Agent and persists their returned val
 it('rejects malformed and oversized style lists without changing durable values or Session projection', async () => {
   const { adapter, reopen, send, call } = await fixture()
   expect((await call({ swear_words: ['原词'], filler: true, self_mock: true })).isError).toBe(false)
-  const before = await reopen()
   await send()
   const projected = projectedStyle(adapter.requests.at(-1)!)
   for (const args of [
     { swear_words: [42] }, { swear_words: [''] }, { swear_words: ['汉'.repeat(22)] },
     { swear_words: Array.from({ length: 13 }, () => '词') }, { filler: 'false' }, { self_mock: 0 },
   ]) {
+    const beforeCall = await reopen()
     const result = await call({ ...args, name: '不能部分提交', custom_style: '不能部分提交' })
     expect(result.isError).toBe(true)
-    expect(await reopen()).toEqual(before)
+    expect(await reopen()).toEqual(beforeCall)
     await send()
     expect(projectedStyle(adapter.requests.at(-1)!)).toEqual(projected)
   }
@@ -471,7 +489,7 @@ it('accepts a complete voice-final source for companion growth and rejects incom
   expect((await h.reopen()).growth.some(row => row.text === '不允许的语音来源特征')).toBe(false)
 })
 
-it('skips companion tools on subagents and mounts avenlo_companion_todo only when avenloPetTodos is available', async () => {
+it('skips companion tools on subagents, mounts avenlo_companion_todo synchronously on Turn 1, and seamlessly switches to avenloPetTodos once provided', async () => {
   const h = await fixture()
   const child = await h.ctx.agents.create({
     sessionId: SessionId('profile-host-child'),
@@ -483,11 +501,59 @@ it('skips companion tools on subagents and mounts avenlo_companion_todo only whe
     expect(h.ctx.tools.get('avenlo_companion_growth', h.first)).toBeDefined()
     expect(h.ctx.tools.get('avenlo_companion_growth', child.agent)).toBeUndefined()
     expect(h.ctx.tools.get('avenlo_companion_get', child.agent)).toBeUndefined()
-    expect(h.ctx.tools.get('avenlo_companion_todo', h.first)).toBeUndefined()
 
-    h.ctx.reflect.provide('avenloPetTodos', {})
-    expect(h.ctx.tools.get('avenlo_companion_todo', h.first)).toBeDefined()
+    // Synchronously mounted on root agent BEFORE avenloPetTodos exists (zero post-Turn-1 tool insertion).
+    const todoBefore = h.ctx.tools.get('avenlo_companion_todo', h.first)
+    expect(todoBefore).toBeDefined()
     expect(h.ctx.tools.get('avenlo_companion_todo', child.agent)).toBeUndefined()
+
+    // Turn 1 tool prefix already includes avenlo_companion_todo and works via direct SQLite fallback.
+    h.first.followup(createUserMessage({ content: [{ type: 'text', text: '打个招呼' }], source: { kind: 'user', rpcId: 'todo-sync-turn1' } }))
+    await h.first.whenIdle()
+    const turn1Tools = h.adapter.requests[0]?.tools?.map(tool => tool.name) ?? []
+    expect(turn1Tools).toContain('avenlo_companion_todo')
+
+    const signal = new AbortController().signal
+    const addedBeforeMount = await h.ctx.tools.execute({
+      name: 'avenlo_companion_todo',
+      arguments: { action: 'add', text: 'SQLite回退待办' },
+      agent: h.first,
+      callId: ToolCallId('todo-sync-add-1'),
+      signal,
+    })
+    expect(addedBeforeMount.isError).toBe(false)
+    expect(JSON.parse((addedBeforeMount.value as { result: string }).result)).toMatchObject({ text: 'SQLite回退待办', done: false })
+
+    // Mounting avenloPetTodos later does NOT re-register tools and execute seamlessly delegates to the live service.
+    const liveList = vi.fn(async () => [{
+      id: 'pet-todo-live-1', text: '桌宠在线待办', dueAt: null, done: false, createdAt: 100, updatedAt: 100,
+    }])
+    h.ctx.reflect.provide('avenloPetTodos', {
+      list: liveList,
+      create: vi.fn(async () => ({ id: 'pet-todo-live-2', text: 'x', dueAt: null, done: false, createdAt: 101, updatedAt: 101 })),
+      update: vi.fn(async () => ({ id: 'pet-todo-live-1', text: 'x', dueAt: null, done: true, createdAt: 100, updatedAt: 102 })),
+      remove: vi.fn(async () => 1),
+    })
+    expect(h.ctx.tools.get('avenlo_companion_todo', h.first)).toBe(todoBefore)
+    expect(h.ctx.tools.get('avenlo_companion_todo', child.agent)).toBeUndefined()
+
+    const listedAfterMount = await h.ctx.tools.execute({
+      name: 'avenlo_companion_todo',
+      arguments: { action: 'list' },
+      agent: h.first,
+      callId: ToolCallId('todo-sync-list-2'),
+      signal,
+    })
+    expect(listedAfterMount.isError).toBe(false)
+    expect(liveList).toHaveBeenCalledTimes(1)
+    expect(JSON.parse((listedAfterMount.value as { result: string }).result)).toMatchObject([
+      { id: 'pet-todo-live-1', text: '桌宠在线待办' },
+    ])
+
+    // Turn 2 tool prefix remains byte-for-byte identical to Turn 1 (KV-Cache stable).
+    h.first.followup(createUserMessage({ content: [{ type: 'text', text: '继续聊' }], source: { kind: 'user', rpcId: 'todo-sync-turn2' } }))
+    await h.first.whenIdle()
+    expect(h.adapter.requests[1]?.tools?.map(tool => tool.name)).toEqual(turn1Tools)
   } finally {
     await child.dispose()
   }

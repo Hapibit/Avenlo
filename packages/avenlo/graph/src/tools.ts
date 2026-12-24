@@ -1,5 +1,5 @@
 /** 模型工具：读写当前会话工作目录内的 Avenlo 图文件（AI 画图）。 */
-import { lstat, mkdir, open, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -81,6 +81,22 @@ function graphWorkingDirectory(agent: Agent): string | undefined {
 
 const getOptionalService = (ctx: { get(name: string, strict?: boolean): unknown }, name: string): unknown => ctx.get(name)
 
+interface GraphToolDeferralRegistrar {
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options: { readonly category: string; readonly keywords: readonly string[] },
+  ): unknown
+}
+
+function isGraphToolDeferralRegistrar(value: unknown): value is GraphToolDeferralRegistrar {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
+function isDisposerFn(value: unknown): value is () => void {
+  return typeof value === 'function'
+}
+
 function withGraphKeyAliases(tool: ToolDefinition, aliases: Readonly<Record<string, string>>, label: string): ToolDefinition {
   return { ...tool, execute(rawArgs, exec) {
     if (!isRecord(rawArgs)) return tool.execute(rawArgs, exec)
@@ -128,6 +144,13 @@ export function cwdOfAgent(agent: Agent): string {
   return graphWorkingDirectory(agent) ?? defaultGlobalGraphDirectory()
 }
 
+const WIN_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
+
+function hasReservedDeviceSegment(candidatePath: string): boolean {
+  const withoutDrive = /^[A-Za-z]:[\\/]/u.test(candidatePath) ? candidatePath.slice(2) : candidatePath
+  return withoutDrive.split(/[\\/]+/u).some(segment => WIN_RESERVED_DEVICE_RE.test(segment))
+}
+
 function isInsideOrEqual(root: string, candidate: string): boolean {
   const rel = relative(root, candidate)
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
@@ -146,6 +169,9 @@ export async function resolveCanonicalInside(cwd: string, rawPath: string): Prom
     ? relative(lexicalCwd, resolve(rawPath))
     : rawPath
   const lexicalTarget = resolveInside(canonicalRoot, adjustedPath)
+  if (hasReservedDeviceSegment(adjustedPath) || hasReservedDeviceSegment(relative(canonicalRoot, lexicalTarget))) {
+    throw new Error(`路径包含 Windows 保留设备名：${rawPath}`)
+  }
   const targetStat = await lstat(lexicalTarget).catch((error: unknown) => {
     if (isErrnoException(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined
     throw error
@@ -395,44 +421,9 @@ export async function writeValidatedWorkspaceGraph(
   return { filePath: written.filePath, text: written.text, sha256: written.sha256, workspaceId: written.workspaceId }
 }
 
-/**
- * 将 UTF-8 字节缓冲区按字节预算安全截断在完整码点边界，避免切碎多字节字符产生 `\uFFFD`。
- * @param buf - 原始 UTF-8 字节缓冲区。
- * @param maxBytes - 允许的最大字节数。
- * @returns 不超过 `maxBytes` 且末尾不包含残缺多字节序列的切片。
- */
-export function clipUtf8Buffer(buf: Buffer, maxBytes: number): Buffer {
-  if (maxBytes <= 0 || buf.byteLength === 0) return buf.subarray(0, 0)
-  const end = Math.min(buf.byteLength, maxBytes)
-  const last = buf[end - 1]
-  if (last === undefined || (last & 0x80) === 0) return buf.subarray(0, end)
-  let pos = end - 1
-  while (pos >= 0 && ((buf[pos] ?? 0) & 0xc0) === 0x80) pos -= 1
-  const lead = pos >= 0 ? buf[pos] : undefined
-  if (lead === undefined) return buf.subarray(0, 0)
-  const expectedLen = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : (lead & 0xc0) === 0xc0 ? -1 : 1
-  if (expectedLen < 0) return buf.subarray(0, pos)
-  return end - pos >= expectedLen ? buf.subarray(0, end) : buf.subarray(0, pos)
-}
+import { clipUtf8Buffer, readBoundedTextFile } from './utf8-clip.ts'
 
-async function readBoundedTextFile(absPath: string, limit: number) {
-  const info = await lstat(absPath)
-  if (info.isSymbolicLink()) throw new Error(`路径超出当前会话工作目录（拒绝符号链接）：${absPath}`)
-  if (!info.isFile()) throw new Error(`源路径不是常规文件：${absPath}`)
-  const handle = await open(absPath, 'r')
-  try {
-    const safeLimit = Math.max(0, limit)
-    const buf = Buffer.allocUnsafe(safeLimit + 1)
-    const { bytesRead } = await handle.read(buf, 0, safeLimit + 1, 0)
-    const rawSlice = buf.subarray(0, Math.min(bytesRead, safeLimit))
-    if (rawSlice.includes(0)) return { binary: true as const, bytes: info.size }
-    const truncated = bytesRead > safeLimit
-    const slice = truncated ? clipUtf8Buffer(buf, safeLimit) : rawSlice
-    return { binary: false as const, bytes: info.size, content: slice.toString('utf8'), truncated }
-  } finally {
-    await handle.close()
-  }
-}
+export { clipUtf8Buffer }
 
 async function readMaterialAttachment(
   agent: Agent,
@@ -678,7 +669,7 @@ async function readNodeMaterialPayload(
     try {
       const excerpt = await readBoundedTextFile(targetAbs, Math.min(MAX_SOURCE_EXCERPT_BYTES, remainingBytes))
       await assertLiveWorkspace(scope, currentCwd)
-      if (excerpt.content !== undefined) remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(excerpt.content, 'utf8'))
+      if (!excerpt.binary) remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(excerpt.content, 'utf8'))
       sourceExcerpts.push({ kind: 'file', label: item.label, path: item.path, ...lineMeta, ...excerpt })
     } catch (error: unknown) {
       if (isErrnoException(error) && error.code === 'ENOENT') {
@@ -1109,13 +1100,13 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       },
     }), { nodeId: 'node_id' }, GRAPH_READ_MATERIAL_TOOL),
   ]
-  const deferral = getOptionalService(agent.ctx, 'avenloToolDeferral')
-  const registerFn: unknown = typeof deferral === 'object' && deferral !== null ? Reflect.get(deferral, 'registerAgentTool') : undefined
+  const rawDeferral = getOptionalService(agent.ctx, 'avenloToolDeferral')
+  const deferral = isGraphToolDeferralRegistrar(rawDeferral) ? rawDeferral : undefined
   const deferralOpts = { category: 'graph', keywords: ['画图', '图工作台', '架构图', '流程图', '知识图谱', '节点', '补丁', 'graph', 'diagram', 'canvas', 'patch'] }
   const disposers = definitions.map((definition) => {
-    if (typeof registerFn === 'function') {
-      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, deferralOpts])
-      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
+    if (deferral !== undefined) {
+      const disposer = deferral.registerAgentTool(agent, definition, deferralOpts)
+      return isDisposerFn(disposer) ? () => { disposer() } : () => {}
     }
     return agent.ctx.tools.register(definition)
   })

@@ -1,7 +1,6 @@
-/** Hard token & extra-call budget ledger plus SQLite-backed policy epoch tracking. */
-import { existsSync, mkdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+/** Hard token & extra-call budget ledger plus SQLite-backed policy epoch tracking (`avenlo-core.sqlite`). */
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
 import {
@@ -10,15 +9,6 @@ import {
   DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET,
   estimateMemoryTokenCount,
 } from './prestep-token-budget.ts'
-
-function closeSqliteHandleSafely(db: DatabaseSync, context: string): void {
-  try {
-    db.close()
-  } catch (error: unknown) {
-    if (error instanceof Error && /not open|closed/iu.test(error.message)) return
-    reportMemoryUnexpectedFallback(`budget-ledger ${context}`, error)
-  }
-}
 
 /** 后台额外模型调用（巩固、索引扩写等）默认共享预算窗口前缀（按 UTC 日期滚动）。 */
 export const DEFAULT_BACKGROUND_BUDGET_WINDOW = 'bg:extra-calls'
@@ -42,8 +32,6 @@ export {
   DEFAULT_TURN_DYNAMIC_TOKEN_BUDGET,
   estimateMemoryTokenCount,
 }
-
-const BUDGET_SQLITE_FILENAME = 'memory-budget.sqlite'
 
 /** 单窗口预算快照。 */
 export interface BudgetWindowSnapshot {
@@ -86,8 +74,10 @@ export interface BudgetReserveResult {
 export interface BudgetLedgerOptions {
   /** 测试或调用方传入的已打开 `DatabaseSync` 实例（例如 `:memory:`）。 */
   readonly db?: DatabaseSync
-  /** 记忆库目录路径；存在写入时才按需延迟创建 `memory-budget.sqlite`。 */
+  /** 记忆库目录或 `avenlo-core.sqlite` 路径；存在写入时按需延迟创建。 */
   readonly directory?: string
+  /** 可选复用的核心数据库服务实例。 */
+  readonly coreDb?: AvenloCoreDbService
   /** 显式强制禁用 SQLite，仅使用进程内内存账本。 */
   readonly inMemoryOnly?: boolean
 }
@@ -143,11 +133,9 @@ function applyBudgetSchema(db: DatabaseSync): void {
 
 /** 管理策略代次（`policyEpoch`）、窗口额度授予与幂等原子扣减的预算账本。 */
 export class BudgetLedger {
-  private readonly directory: string | undefined
-  private readonly dbPath: string | undefined
+  private readonly coreDb: AvenloCoreDbService | undefined
   private readonly inMemoryOnly: boolean
   private db: DatabaseSync | undefined
-  private ownsDb = false
   private sqliteDisabled: boolean
   private memEpoch = 0
   private memGeneration = 0
@@ -157,14 +145,14 @@ export class BudgetLedger {
   private closed = false
 
   constructor(options: BudgetLedgerOptions = {}) {
-    this.directory = options.directory === undefined ? undefined : resolve(options.directory)
-    this.dbPath = this.directory === undefined ? undefined : join(this.directory, BUDGET_SQLITE_FILENAME)
-    this.inMemoryOnly = options.inMemoryOnly === true || (options.db === undefined && options.directory === undefined)
+    this.inMemoryOnly = options.inMemoryOnly === true
+      || (options.db === undefined && options.directory === undefined && options.coreDb === undefined)
     this.sqliteDisabled = options.inMemoryOnly === true
     if (options.db !== undefined) {
       this.db = options.db
-      this.ownsDb = false
       applyBudgetSchema(this.db)
+    } else if (!this.inMemoryOnly) {
+      this.coreDb = options.coreDb ?? (options.directory !== undefined ? openCoreDb(options.directory) : undefined)
     }
   }
 
@@ -173,49 +161,57 @@ export class BudgetLedger {
     return this.explicitGrantedWindows.has(window)
   }
 
+  /** 在外部已开启的 `BEGIN IMMEDIATE` 事务内原子递增 `am_state.epoch`（供单事务忘却复用）。 */
+  bumpPolicyEpochInTx(_db: DatabaseSync, prepare: (sql: string) => StatementSync): number {
+    prepare('INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0)').run()
+    prepare('UPDATE am_state SET epoch = epoch + 1, generation = generation + 1 WHERE id = 1').run()
+    const row = prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get() as { epoch?: number; generation?: number } | undefined
+    const next = typeof row?.epoch === 'number' ? row.epoch : this.memEpoch + 1
+    const nextGen = typeof row?.generation === 'number' ? row.generation : this.memGeneration + 1
+    this.memEpoch = next
+    this.memGeneration = nextGen
+    return next
+  }
+
   private withDb<T>(forWrite: boolean, fallback: () => T, fn: (db: DatabaseSync) => T): T {
     if (this.closed || this.sqliteDisabled) return fallback()
     if (this.db !== undefined) return fn(this.db)
-    if (this.dbPath === undefined || this.directory === undefined) return fallback()
-    if (!forWrite && !existsSync(this.dbPath)) return fallback()
-    let handle: DatabaseSync | undefined
+    if (this.coreDb === undefined) return fallback()
     try {
-      if (forWrite && !existsSync(this.directory)) {
-        mkdirSync(this.directory, { recursive: true })
-      }
-      handle = forWrite
-        ? new DatabaseSync(this.dbPath)
-        : new DatabaseSync(this.dbPath, { readOnly: true })
       if (!forWrite) {
-        handle.exec('PRAGMA busy_timeout = 5000;')
-      } else {
-        applyBudgetSchema(handle)
+        return this.coreDb.withRead((db, prepare) => {
+          if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'am_state'").get() === undefined) {
+            return fallback()
+          }
+          return fn(db)
+        }, fallback())
+      }
+      return this.coreDb.withImmediateTx((db) => {
         if (this.memEpoch > 0 || this.memGeneration > 0) {
-          handle.prepare('UPDATE am_state SET epoch = MAX(epoch, ?), generation = MAX(generation, ?) WHERE id = 1')
+          db.prepare('UPDATE am_state SET epoch = MAX(epoch, ?), generation = MAX(generation, ?) WHERE id = 1')
             .run(this.memEpoch, this.memGeneration)
         }
         for (const [win, entry] of this.memBudgets) {
-          handle.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, ?)')
+          db.prepare('INSERT OR IGNORE INTO am_budget (window, granted, used) VALUES (?, ?, ?)')
             .run(win, entry.granted, entry.used)
         }
         for (const creditId of this.memCredits) {
-          handle.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
+          db.prepare('INSERT OR IGNORE INTO am_credit (id, created_at) VALUES (?, ?)')
             .run(creditId, new Date().toISOString())
         }
-      }
-      return fn(handle)
+        return fn(db)
+      })
     } catch (error: unknown) {
       if (forWrite) {
         if (!isTransientSqliteContentionError(error)) this.sqliteDisabled = true
         reportMemoryUnexpectedFallback('budget-ledger sqlite write fallback', error)
       }
       return fallback()
-    } finally {
-      if (handle !== undefined) closeSqliteHandleSafely(handle, 'transient close')
     }
   }
 
   private runInTx<T>(db: DatabaseSync, immediate: boolean, fn: () => T): T {
+    if (this.coreDb !== undefined && this.db === undefined) return fn()
     db.exec(immediate ? 'BEGIN IMMEDIATE' : 'BEGIN')
     try {
       const res = fn()
@@ -546,14 +542,11 @@ export class BudgetLedger {
     })
   }
 
-  /** 释放自身打开的 SQLite 文件句柄（外部传入的句柄由调用方自行管理）。 */
+  /** 标记账本关闭（共享核心连接由 `AvenloCoreDbService` 统一释放）。 */
   close(): void {
     if (this.closed) return
     this.closed = true
-    if (this.ownsDb && this.db !== undefined) {
-      closeSqliteHandleSafely(this.db, 'close')
-      this.db = undefined
-    }
+    this.db = undefined
   }
 }
 
@@ -578,8 +571,8 @@ function ensureExitCleanup(): void {
  * @param directory - 记忆库根目录。
  * @returns 共享的目录级 `BudgetLedger` 实例。
  */
-export function getOrCreateStoreBudgetLedger(directory: string): BudgetLedger {
-  const key = resolve(directory)
+export function getOrCreateStoreBudgetLedger(directoryOrDbPath: string): BudgetLedger {
+  const key = resolveCoreDbPath(directoryOrDbPath)
   const existing = storeLedgerPool.get(key)
   if (existing !== undefined) return existing
   ensureExitCleanup()
@@ -589,11 +582,11 @@ export function getOrCreateStoreBudgetLedger(directory: string): BudgetLedger {
 }
 
 /**
- * 关闭并从进程池移除指定记忆目录的预算账本句柄，避免测试清理残留文件锁。
- * @param directory - 记忆库根目录。
+ * 关闭并从进程池移除指定记忆目录或数据库路径的预算账本句柄。
+ * @param directoryOrDbPath - 记忆库根目录或核心数据库路径。
  */
-export function closeStoreBudgetLedger(directory: string): void {
-  const key = resolve(directory)
+export function closeStoreBudgetLedger(directoryOrDbPath: string): void {
+  const key = resolveCoreDbPath(directoryOrDbPath)
   const existing = storeLedgerPool.get(key)
   if (existing === undefined) return
   storeLedgerPool.delete(key)

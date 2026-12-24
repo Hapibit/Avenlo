@@ -38,7 +38,7 @@ async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   cleanups.push(async () => {
     closeRuntimeDb(dir)
-    closeRuntimeDb(join(dir, 'avenlo', 'memory'))
+    closeRuntimeDb(join(dir, 'avenlo'))
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + prefix)) throw new Error('unexpected cleanup path')
     await rm(dir, { recursive: true, force: true })
   })
@@ -148,7 +148,7 @@ describe('Auto-Dream consolidation prompt/parser, 0-cue sleep hygiene, and @Remo
     const root = await loop.create(SessionId('w12-merge-root'), { provider: 'mock', model: 'mock' })
     const sig = new AbortController().signal
 
-    const memoryDir = join(home, 'avenlo', 'memory')
+    const memoryDir = join(home, 'avenlo')
     const store = await MemoryStore.open(memoryDir)
     cleanups.push(async () => { store.close() })
     const view = { sessionId: root.session.id }
@@ -324,7 +324,7 @@ describe('Auto-Dream consolidation prompt/parser, 0-cue sleep hygiene, and @Remo
     expect(nextDayIdempotent.hygieneSummary?.duplicateClusters).toBe(1)
 
     // Verify original records were NEVER silently deleted or overwritten
-    const checkStore1 = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const checkStore1 = await MemoryStore.open(join(home, 'avenlo'))
     try {
       expect(checkStore1.get(dupA.record.id)?.status).toBe('active')
       expect(checkStore1.get(dupB.record.id)?.status).toBe('active')

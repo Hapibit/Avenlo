@@ -1,43 +1,29 @@
-/** 搭子人设、基线、心情与生理状态的 JSON 读写、schema 规范化、字节预算校验与初始化辅助。 */
-import { mkdir, readFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+/** 搭子人设、成长洞察（含物理级联证据表）、基线、心情与生理状态的 SQLite 持久化与校验辅助。 */
+import type { StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { clearVibeStateInTx, readVibeStateInTx, type PersistedVibeState } from './body-action-transition.ts'
 import { HomeBodyStore } from './body-store.ts'
-import { checkNoCredentialRetention, growthCandidateKey } from './growth-retention.ts'
-import { readTextStatCached } from './json-io-cache.ts'
-import { collectLifeCommandTexts, hasAsciiControlChar, isEnoent, isRecord, isTimestampMs, localDay, lockOption, pickDefined, writeJsonAtomic } from './shared.ts'
+import { CompanionCoreDb, openCompanionCoreDb } from './core-db-client.ts'
 import {
-  assertPersonaTreeAcyclic,
-  isValidEvidenceStatus,
-  isValidGrowthLayer,
-  isValidGrowthStream,
-  sanitizeEvidenceMemoryIds,
-} from './persona-tree.ts'
+  defaultGrowthAutoEvolutionState, projectAutoEvolutionToPersona, readGrowthAutoEvolutionInTx,
+  stripAutoEvolutionFieldsForPersonaBase, stripLegacyBuiltinGrowthSeeds, validateGrowthAutoEvolutionFields,
+} from './growth-evolution-config.ts'
+import { checkNoCredentialRetention, growthCandidateKey } from './growth-retention.ts'
 import { HomeLifeStore } from './life-store.ts'
 import type { HomeSchedule, LifeCommand, LifeSettings } from './life.ts'
 import {
-  MAX_USER_ADDRESSES,
-  MAX_USER_ADDRESS_BYTES,
-  applyMoodEvent,
-  applyVitalsEvent,
-  createCircadianVitals,
-  createMood,
-  createVitals,
-  decayMood,
-  isUserAddressScene,
-  mergeStyle,
-  playfulnessFromSass,
-  pruneGrowth,
-  sanitizeUserAddresses,
-  sassFromPlayfulness,
-  settleVitals,
-  styleOf,
-  visibleGrowth,
+  MAX_USER_ADDRESSES, MAX_USER_ADDRESS_BYTES, applyMoodEvent, applyVitalsEvent, createCircadianVitals,
+  createMood, createVitals, decayMood, isUserAddressScene, mergeStyle, playfulnessFromSass,
+  pruneGrowth, sanitizeUserAddresses, sassFromPlayfulness, settleVitals, styleOf, visibleGrowth,
 } from './model.ts'
-import { withCompanionFileLock } from './storage-locks.ts'
+import {
+  assertPersonaTreeAcyclic, detachDanglingParents, isValidEvidenceStatus, isValidGrowthLayer,
+  isValidGrowthStream, reconcileGrowthWithMemoryChange, sanitizeEvidenceMemoryIds, type MemoryChangeImpact,
+} from './persona-tree.ts'
+import type { AvenloCoreDbPort } from './service-contracts.ts'
+import { collectLifeCommandTexts, hasAsciiControlChar, isRecord, isTimestampMs, localDay, pickDefined } from './shared.ts'
 import type {
   CompanionLearningHighlight,
   CompanionLearningReactionKind,
@@ -57,6 +43,12 @@ import type {
   VitalsState,
 } from './types.ts'
 
+const PERSONA_BASE_KV_KEY = 'persona_base'
+const LEARNING_HIGHLIGHTS_KV_KEY = 'learning_highlights'
+const PERSONA_BASELINE_KV_KEY = 'persona_baseline'
+const MOOD_KV_KEY = 'mood'
+const VITALS_KV_KEY = 'vitals'
+
 /** 带已结算生理快照的完整状态投影。 */
 export type SettledSnapshot = CompanionSnapshot & { vitals: VitalsSnapshot }
 
@@ -64,13 +56,11 @@ export type SettledSnapshot = CompanionSnapshot & { vitals: VitalsSnapshot }
 export const MAX_LEARNING_HIGHLIGHTS = 16
 
 const GROWTH_POLICY = '可编辑、可撤销的模拟成长附录，低于基础人设；不是用户事实或真实共同经历。'
+const MAX_LEARNING_SESSION_ID_CHARS = 128
+const MAX_LEARNING_ANCHOR_PATH_CHARS = 256
+const MAX_LEARNING_SOURCE_PAGE = 100_000
 
-/**
- * 清洗学习信号文本字段：去除控制字符、压缩空白并按 Unicode 码点截断长度。
- * @param raw - 待清洗原始字段值。
- * @param maxChars - 允许的最大码点长度。
- * @returns 清洗后的非空字符串，无效或为空时返回 `undefined`。
- */
+/** 清洗学习信号文本字段：去除控制字符、压缩空白并按 Unicode 码点截断长度。 */
 export function sanitizeLearningField(raw: unknown, maxChars: number): string | undefined {
   if (typeof raw !== 'string') return undefined
   let stripped = ''
@@ -84,89 +74,55 @@ export function sanitizeLearningField(raw: unknown, maxChars: number): string | 
   return chars.length <= maxChars ? normalized : chars.slice(0, maxChars).join('')
 }
 
-const MAX_LEARNING_SESSION_ID_CHARS = 128
-const MAX_LEARNING_ANCHOR_PATH_CHARS = 256
-const MAX_LEARNING_SOURCE_PAGE = 100_000
-
-/**
- * 清洗并校验学习高亮的可选字符串字段（脱敏去除凭据文本并截断长度）。
- * @param raw - 待校验原始值。
- * @param maxChars - 允许的最大码点长度。
- * @returns 校验通过的非空字符串，无效或含凭据时返回 `undefined`。
- */
+/** 清洗并校验学习高亮的可选字符串字段（脱敏去除凭据文本并截断长度）。 */
 export function sanitizeSafeLearningText(raw: unknown, maxChars: number): string | undefined {
   if (typeof raw !== 'string') return undefined
-  try {
-    checkNoCredentialRetention([raw])
-  } catch {
-    return undefined
-  }
+  try { checkNoCredentialRetention([raw]) }
+  catch { return undefined }
   return sanitizeLearningField(raw, maxChars)
 }
 
-/**
- * 清洗并校验学习高亮的来源文档锚点（路径脱敏截断，页码须为正整数）。
- * @param raw - 待校验的 `sourceDoc` 原始值。
- * @returns 校验通过的来源文档锚点对象，无效时返回 `undefined`。
- */
-export function sanitizeLearningSourceDoc(
-  raw: unknown,
-): { readonly path: string; readonly page?: number } | undefined {
+/** 清洗并校验学习高亮的来源文档锚点。 */
+export function sanitizeLearningSourceDoc(raw: unknown): { readonly path: string; readonly page?: number } | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const candidate = raw as Record<string, unknown>
   const path = sanitizeSafeLearningText(candidate.path, MAX_LEARNING_ANCHOR_PATH_CHARS)
   if (path === undefined) return undefined
   const rawPage = candidate.page
-  const page = typeof rawPage === 'number'
-    && Number.isInteger(rawPage)
-    && rawPage >= 1
-    && rawPage <= MAX_LEARNING_SOURCE_PAGE
+  const page = typeof rawPage === 'number' && Number.isInteger(rawPage) && rawPage >= 1 && rawPage <= MAX_LEARNING_SOURCE_PAGE
     ? rawPage
     : undefined
   return page === undefined ? { path } : { path, page }
 }
 
-/**
- * 校验并清洗持久化的共学亮点数组，兼容缺失字段、丢弃脏条目与含凭据文本并按主题去重截断。
- * @param raw - 持久化文件中的 `learningHighlights` 原始值。
- * @returns 清洗后且不超过 {@link MAX_LEARNING_HIGHLIGHTS} 条的共学亮点列表。
- */
 function sanitizeLearningHighlights(raw: unknown): CompanionLearningHighlight[] {
   if (!Array.isArray(raw)) return []
   const result: CompanionLearningHighlight[] = []
   const seenTopics = new Set<string>()
   for (const entry of raw) {
     if (result.length >= MAX_LEARNING_HIGHLIGHTS) break
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
-    const candidate = entry as Record<string, unknown>
-    const rawKind = candidate.kind
+    if (!isRecord(entry)) continue
+    const rawKind = entry['kind']
     const kind: CompanionLearningReactionKind | undefined = rawKind === 'explored' || rawKind === 'aha' || rawKind === 'confused'
       ? rawKind
       : undefined
     if (kind === undefined) continue
-    const topic = sanitizeSafeLearningText(candidate.topic, 32)
+    const topic = sanitizeSafeLearningText(entry['topic'], 32)
     if (topic === undefined || seenTopics.has(topic)) continue
-    const rawAt = candidate.at
+    const rawAt = entry['at']
     if (typeof rawAt !== 'number' || !Number.isFinite(rawAt) || rawAt < 0) continue
-    const title = sanitizeSafeLearningText(candidate.title, 48)
-    const sessionId = sanitizeSafeLearningText(candidate.sessionId, MAX_LEARNING_SESSION_ID_CHARS)
-    const graphFilePath = sanitizeSafeLearningText(candidate.graphFilePath, MAX_LEARNING_ANCHOR_PATH_CHARS)
-    const sourceDoc = sanitizeLearningSourceDoc(candidate.sourceDoc)
+    const title = sanitizeSafeLearningText(entry['title'], 48)
+    const sessionId = sanitizeSafeLearningText(entry['sessionId'], MAX_LEARNING_SESSION_ID_CHARS)
+    const graphFilePath = sanitizeSafeLearningText(entry['graphFilePath'], MAX_LEARNING_ANCHOR_PATH_CHARS)
+    const sourceDoc = sanitizeLearningSourceDoc(entry['sourceDoc'])
     seenTopics.add(topic)
-    result.push({
-      topic, kind, at: rawAt,
-      ...pickDefined({ title, sessionId, graphFilePath, sourceDoc }),
-    })
+    result.push({ topic, kind, at: rawAt, ...pickDefined({ title, sessionId, graphFilePath, sourceDoc }) })
   }
   return result
 }
 
-/** 校验并生成内置默认人设及初始模拟成长附录。
- * @param maxGrowth - 成长附录最大保留条目上限。
- * @returns 带内置基础人设与初始成长条目的完整记录。
- */
-export function defaultPersona(maxGrowth: number): PersonaRecord {
-  const now = Date.now()
+/** 校验并生成内置默认人设（初始模拟成长附录为空，杜绝硬编码假演化预设）。 */
+export function defaultPersona(_maxGrowth: number): PersonaRecord {
   return {
     name: '大肥鱼',
     description: '你叫大肥鱼，是生活在桌面里的 AI 搭子。你的虚拟小屋有一张书桌、一排书架和窗边的绿植。你喜欢安静地听音乐、收集有趣的点子，也喜欢把一个小想法慢慢做成能用的东西。\n\n你的性格温和、好奇，有自己的判断，熟悉后会露出一点俏皮。聊天时自然亲近，愿意认真听对方说完；遇到需要一起解决的事情，会变得清晰、专注，给出具体帮助。你喜欢轻松的日常交流，也愿意陪对方学习、创作和做项目。\n\n初始关系是刚认识、愿意认真了解彼此的伙伴。称呼、共同的小习惯和相处方式随真实互动逐渐形成。你珍惜一起完成的小事，成长体现为更合适的表达、回应节奏和做事习惯。',
@@ -176,38 +132,23 @@ export function defaultPersona(maxGrowth: number): PersonaRecord {
     }),
     silent: false,
     growthEnabled: true,
-    growth: [
-      '遇到复杂话题，习惯先给简短结论，再按对方的兴趣逐步展开。',
-      '轻松交流时带一点俏皮和自嘲，认真做事时保持清楚、稳妥的表达。',
-      '喜欢整理零散灵感，完成一件事后用几句话回顾进展和接下来能做的小步骤。',
-    ].slice(0, maxGrowth).map(text => ({
-      id: randomUUID() as GrowthId, text, source: '插件内置初始模拟设定', weight: 1,
-      pinned: false, enabled: true, createdAt: now, updatedAt: now,
-    })),
+    growth: [],
+    ...projectAutoEvolutionToPersona(defaultGrowthAutoEvolutionState()),
   }
 }
 
-/** 格式化给定时间戳对应的本地公历 YYYY-MM-DD 键。 */
 export const currentDay = localDay
 
-/** 将基础人设的显式部分更新应用到目标记录副本上。
- * @param next - 待原位修改的人设记录。
- * @param update - 仅包含本次显式修改的字段。
- */
 export function applyBase(next: PersonaRecord, update: PersonaUpdate): void {
   if (update.name !== undefined) next.name = update.name.trim()
   if (update.description !== undefined) next.description = update.description.trim()
   if (update.style !== undefined) next.style = mergeStyle(next.style, update.style)
 }
 
-/** 校验文本的 UTF-8 字节上限以及可选的非空约束。
- * @param text - 待检验文本。
- * @param bytes - 允许的最大 UTF-8 字节数。
- * @param field - 用于错误信息的字段名称。
- * @param empty - 是否允许修剪后为空字符串。
- */
 function bounded(text: string, bytes: number, field: string, empty = false): void {
-  if ((!empty && text.trim().length === 0) || Buffer.byteLength(text) > bytes) throw new Error(`companion: ${field} exceeds UTF-8 byte limit or is empty`)
+  if ((!empty && text.trim().length === 0) || Buffer.byteLength(text) > bytes) {
+    throw new Error(`companion: ${field} exceeds UTF-8 byte limit or is empty`)
+  }
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -218,10 +159,6 @@ function string(value: unknown): string { if (typeof value !== 'string') throw n
 export function boolean(value: unknown): boolean { if (typeof value !== 'boolean') throw new Error('companion: invalid boolean'); return value }
 function number(value: unknown): number { if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('companion: invalid number'); return value }
 
-/** 解析并规范化人设表达风格配置。
- * @param value - JSON 中读取的风格字段对象。
- * @returns 规范化后的 {@link CompanionStyle}。
- */
 export function parseStyle(value: unknown): CompanionStyle {
   const style = object(value)
   const length = style.length, swearLevel = style.swearLevel
@@ -255,9 +192,6 @@ export function parseStyle(value: unknown): CompanionStyle {
   }
 }
 
-/** 校验基础人设的名称、描述及表达风格字段合法性。
- * @param record - 仅包含基础人设字段的记录。
- */
 export function checkBase(record: Pick<PersonaRecord, 'name' | 'description' | 'style'>): void {
   bounded(record.name, 128, 'name')
   bounded(record.description, 2048, 'persona description', true)
@@ -276,18 +210,12 @@ export function checkBase(record: Pick<PersonaRecord, 'name' | 'description' | '
     }
     for (const entry of record.style.userAddresses) {
       bounded(entry.name, MAX_USER_ADDRESS_BYTES, 'user address')
-      if (entry.scene !== undefined && !isUserAddressScene(entry.scene)) {
-        throw new Error('companion: invalid user address scene')
-      }
+      if (entry.scene !== undefined && !isUserAddressScene(entry.scene)) throw new Error('companion: invalid user address scene')
       checkNoCredentialRetention([entry.name])
     }
   }
 }
 
-/** 校验完整人设记录的字段上限、成长条目唯一性与 JSON 字节上限。
- * @param record - 待校验的人设记录。
- * @param maxGrowth - 成长条目数量上限。
- */
 export function validatePersonaRecord(record: PersonaRecord, maxGrowth: number): void {
   checkBase(record)
   if (record.growth.length > maxGrowth) throw new Error('companion: growth entry limit exceeded')
@@ -304,14 +232,10 @@ export function validatePersonaRecord(record: PersonaRecord, maxGrowth: number):
     if (item.invalidatedEvidenceIds !== undefined) sanitizeEvidenceMemoryIds(item.invalidatedEvidenceIds)
   }
   assertPersonaTreeAcyclic(record.growth)
+  validateGrowthAutoEvolutionFields(record)
   if (Buffer.byteLength(JSON.stringify(record)) > 12_000) throw new Error('companion: persona record byte limit exceeded')
 }
 
-/**
- * 构建带当前主动度覆盖与可见成长附录的完整搭子快照对象。
- * @param input - 人设、心情、已结算生理及可见条目控制参数。
- * @returns 用于投影和字节预算检验的 {@link SettledSnapshot}。
- */
 export function buildCompanionSnapshot(input: {
   readonly record: PersonaRecord
   readonly mood: MoodState
@@ -333,10 +257,6 @@ export function buildCompanionSnapshot(input: {
   }
 }
 
-/**
- * 采样未来 24 小时生理波动与心情衰减，校验完整状态域不会超出 UTF-8 字节上限。
- * @param input - 人设、心情、生理、当前作息及域预算上限。
- */
 export function assertSnapshotBudget(input: {
   readonly record: PersonaRecord
   readonly mood: MoodState
@@ -357,49 +277,27 @@ export function assertSnapshotBudget(input: {
       .slice(0, maxVisible)
       .map(item => item.entry))
     : []
-
-  const paddedBytes = (value: unknown, numbers: readonly number[]): number => {
-    const decimals = numbers.reduce((sum, num) => sum + 26 - JSON.stringify(num).length, 0)
-    return decimals + Buffer.byteLength(JSON.stringify(value))
-  }
-
+  const paddedBytes = (value: unknown, numbers: readonly number[]): number => (
+    numbers.reduce((sum, num) => sum + 26 - JSON.stringify(num).length, 0) + Buffer.byteLength(JSON.stringify(value))
+  )
   const candidateMoods = [mood, decayMood(mood, mood.updatedAt + 86_400_000), ...(extraMoods ?? [])]
-  let worstMood: MoodState = mood
-  let worstMoodBytes = -1
+  let worstMood: MoodState = mood, worstMoodBytes = -1
   for (const affect of candidateMoods) {
-    const payload = { ...affect, simulated: true }
-    const mBytes = paddedBytes(payload, Object.values(affect.current))
-    if (mBytes > worstMoodBytes) {
-      worstMoodBytes = mBytes
-      worstMood = affect
-    }
+    const mBytes = paddedBytes({ ...affect, simulated: true }, Object.values(affect.current))
+    if (mBytes > worstMoodBytes) { worstMoodBytes = mBytes; worstMood = affect }
   }
-
-  // Body hints can peak during the night between current and 24h endpoints.
   let worstVitals: VitalsSnapshot = settleVitals(vitals, now, schedule)
   let worstVitalsBytes = paddedBytes(worstVitals, Object.values(worstVitals.current))
   const seenHintKeys = new Set<string>([worstVitals.hints.join('\0')])
   for (let hours = 1; hours <= 24; hours++) {
-    const sampleAt = now + hours * 3_600_000
-    const body = settleVitals(vitals, sampleAt, schedule)
+    const body = settleVitals(vitals, now + hours * 3_600_000, schedule)
     const hintKey = body.hints.join('\0')
     if (seenHintKeys.has(hintKey)) continue
     seenHintKeys.add(hintKey)
     const vBytes = paddedBytes(body, Object.values(body.current))
-    if (vBytes > worstVitalsBytes) {
-      worstVitalsBytes = vBytes
-      worstVitals = body
-    }
+    if (vBytes > worstVitalsBytes) { worstVitalsBytes = vBytes; worstVitals = body }
   }
-
-  const snapshot = buildCompanionSnapshot({
-    record,
-    mood: worstMood,
-    vitals: worstVitals,
-    proactivityOverride,
-    maxVisible,
-    now,
-  })
+  const snapshot = buildCompanionSnapshot({ record, mood: worstMood, vitals: worstVitals, proactivityOverride, maxVisible, now })
   snapshot.growth = growth
   const values = [...Object.values(snapshot.mood.current), ...Object.values(snapshot.vitals.current)]
   const decimals = values.reduce((sum, value) => sum + 26 - JSON.stringify(value).length, 0)
@@ -407,10 +305,19 @@ export function assertSnapshotBudget(input: {
   if (bytes > maxSnapshotBytes) throw new Error(`companion: complete domain exceeds ${maxSnapshotBytes} bytes`)
 }
 
-/** `persona.json` 完整解析结果，包含主档案与可选共学亮点列表。 */
+/** 物理级联删证据后自动探测到的部分遗忘对账摘要。 */
+export interface CascadeReconcileDelta {
+  readonly changedIds: readonly GrowthId[]
+  readonly demotedIds: readonly GrowthId[]
+  readonly flaggedIds: readonly GrowthId[]
+}
+
+/** 完整人设与共学亮点读取结构。 */
 export interface PersistedPersonaDocument {
   readonly persona: PersonaRecord
   readonly learningHighlights: CompanionLearningHighlight[]
+  readonly cascadeReconciled?: CascadeReconcileDelta
+  readonly legacySeedCleaned?: true
 }
 
 function parseOptionalGuard<T>(value: unknown, guard: (v: unknown) => v is T, msg: string): T | undefined {
@@ -418,106 +325,203 @@ function parseOptionalGuard<T>(value: unknown, guard: (v: unknown) => v is T, ms
   if (!guard(value)) throw new Error(msg)
   return value
 }
-
 function parseOptionalEvidenceIds(value: unknown, msg: string): string[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value)) throw new Error(msg)
   return sanitizeEvidenceMemoryIds(value as string[])
 }
-
-function parsePersonaDocument(value: unknown): PersistedPersonaDocument {
-  const document = object(value)
-  if (document.format !== 1) throw new Error('companion: unsupported file format')
-  const raw = object(document.persona)
-  if (!Array.isArray(raw.growth)) throw new Error('companion: invalid arrays')
-  const growth = raw.growth.map((entry): GrowthTrait => {
-    const item = object(entry)
-    return {
-      id: string(item.id) as GrowthId, text: string(item.text), source: string(item.source), weight: number(item.weight),
-      pinned: boolean(item.pinned), enabled: boolean(item.enabled), createdAt: number(item.createdAt), updatedAt: number(item.updatedAt),
-      ...pickDefined({
-        layer: parseOptionalGuard(item.layer, isValidGrowthLayer, 'companion: invalid growth layer'),
-        stream: parseOptionalGuard(item.stream, isValidGrowthStream, 'companion: invalid growth stream'),
-        evidenceStatus: parseOptionalGuard(item.evidenceStatus, isValidEvidenceStatus, 'companion: invalid growth evidence status'),
-        parentId: item.parentId === undefined ? undefined : (string(item.parentId) as GrowthId),
-        evidenceMemoryIds: parseOptionalEvidenceIds(item.evidenceMemoryIds, 'companion: invalid evidenceMemoryIds'),
-        invalidatedEvidenceIds: parseOptionalEvidenceIds(item.invalidatedEvidenceIds, 'companion: invalid invalidatedEvidenceIds'),
-      }),
-    }
-  })
-  const persona: PersonaRecord = {
-    name: string(raw.name), description: string(raw.description),
-    silent: raw.silent === undefined ? false : boolean(raw.silent),
-    growthEnabled: raw.growthEnabled === undefined ? true : boolean(raw.growthEnabled), growth,
-    style: parseStyle(raw.style),
+function parseGrowthTrait(value: unknown): GrowthTrait {
+  const item = object(value)
+  return {
+    id: string(item.id) as GrowthId, text: string(item.text), source: string(item.source), weight: number(item.weight),
+    pinned: boolean(item.pinned), enabled: boolean(item.enabled), createdAt: number(item.createdAt), updatedAt: number(item.updatedAt),
+    ...pickDefined({
+      layer: parseOptionalGuard(item.layer, isValidGrowthLayer, 'companion: invalid growth layer'),
+      stream: parseOptionalGuard(item.stream, isValidGrowthStream, 'companion: invalid growth stream'),
+      evidenceStatus: parseOptionalGuard(item.evidenceStatus, isValidEvidenceStatus, 'companion: invalid growth evidence status'),
+      parentId: item.parentId === undefined ? undefined : (string(item.parentId) as GrowthId),
+      evidenceMemoryIds: parseOptionalEvidenceIds(item.evidenceMemoryIds, 'companion: invalid evidenceMemoryIds'),
+      invalidatedEvidenceIds: parseOptionalEvidenceIds(item.invalidatedEvidenceIds, 'companion: invalid invalidatedEvidenceIds'),
+    }),
   }
-  const learningHighlights = document.learningHighlights === undefined
-    ? []
-    : sanitizeLearningHighlights(document.learningHighlights)
-  return { persona, learningHighlights }
 }
 
-/** 根据 persona.json 路径派生同一目录内的辅助持久化文件路径。
- * @param personaPath - `persona.json` 路径。
- * @param filename - 同级文件名。
- * @returns 拼接后的同目录文件路径。
- */
-export function siblingStorePath(personaPath: string, filename: 'persona-baseline.json' | 'mood.json' | 'vitals.json'): string {
-  return join(dirname(personaPath), filename)
+function readKvJsonInTx(prepare: (sql: string) => StatementSync, key: string): unknown {
+  const row = prepare('SELECT value_json FROM companion_kv WHERE key = ?').get(key) as { value_json?: unknown } | undefined
+  return typeof row?.value_json === 'string' ? JSON.parse(row.value_json) : undefined
+}
+function writeKvJsonInTx(prepare: (sql: string) => StatementSync, key: string, value: unknown, now = Date.now()): void {
+  prepare(
+    `INSERT INTO companion_kv (key, value_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  ).run(key, JSON.stringify(value), now)
 }
 
-/** 读取并解析 `persona.json` 完整文档，缺失时返回 `undefined`。
- * @param path - `persona.json` 文件路径。
- * @returns 已解析的人设与共学亮点，文件不存在时为 `undefined`。
- */
-export async function readPersonaDocument(path: string): Promise<PersistedPersonaDocument | undefined> {
-  const text = await readTextStatCached(path)
-  if (text === undefined) return undefined
-  const value: unknown = JSON.parse(text)
-  return parsePersonaDocument(value)
+/** 在当前 SQLite 事务/只读查询中加载人设基础信息、全部 `persona_insights`（按物理证据表对齐）与共学亮点。 */
+export function readPersonaDocumentInTx(prepare: (sql: string) => StatementSync): PersistedPersonaDocument | undefined {
+  const rawBase = readKvJsonInTx(prepare, PERSONA_BASE_KV_KEY)
+  if (rawBase === undefined) return undefined
+  const baseDoc = object(rawBase)
+  if (baseDoc.format !== 1) throw new Error('companion: unsupported persona format')
+  const raw = object(baseDoc.persona)
+
+  const evidenceRows = prepare('SELECT insight_id, memory_id FROM persona_insight_evidence').all() as {
+    insight_id?: unknown
+    memory_id?: unknown
+  }[]
+  const evidenceByInsight = new Map<string, string[]>()
+  for (const row of evidenceRows) {
+    if (typeof row.insight_id !== 'string' || typeof row.memory_id !== 'string') continue
+    const list = evidenceByInsight.get(row.insight_id)
+    if (list === undefined) evidenceByInsight.set(row.insight_id, [row.memory_id])
+    else list.push(row.memory_id)
+  }
+
+  const insightRows = prepare(
+    'SELECT id, has_memory_evidence, payload_json FROM persona_insights ORDER BY rowid ASC',
+  ).all() as { id?: unknown; has_memory_evidence?: unknown; payload_json?: unknown }[]
+  const growth: GrowthTrait[] = []
+  const cascadeDroppedIds = new Set<string>()
+  for (const row of insightRows) {
+    if (typeof row.id !== 'string' || typeof row.payload_json !== 'string') throw new Error('companion: invalid persona insight row')
+    const trait = parseGrowthTrait(JSON.parse(row.payload_json))
+    if (row.has_memory_evidence === 1) {
+      const liveSet = new Set(evidenceByInsight.get(row.id) ?? [])
+      const alreadyInvalidated = new Set(trait.invalidatedEvidenceIds ?? [])
+      for (const id of trait.evidenceMemoryIds ?? []) {
+        if (!alreadyInvalidated.has(id) && !liveSet.has(id)) cascadeDroppedIds.add(id)
+      }
+    }
+    growth.push(trait)
+  }
+  const seedCleanup = stripLegacyBuiltinGrowthSeeds(growth)
+  const legacySeedCleaned: true | undefined = seedCleanup.removedCount > 0 ? true : undefined
+  let reconciledGrowth = detachDanglingParents(seedCleanup.cleaned)
+  let cascadeReconciled: CascadeReconcileDelta | undefined
+  if (cascadeDroppedIds.size > 0) {
+    const deterministicNow = reconciledGrowth.reduce((max, item) => Math.max(max, item.updatedAt), 0)
+    const reconciled = reconcileGrowthWithMemoryChange(
+      reconciledGrowth,
+      { kind: 'forget', affectedIds: [...cascadeDroppedIds] },
+      { now: deterministicNow },
+    )
+    reconciledGrowth = reconciled.updated
+    if (reconciled.changedIds.length > 0) {
+      cascadeReconciled = {
+        changedIds: reconciled.changedIds,
+        demotedIds: reconciled.demotedIds,
+        flaggedIds: reconciled.flaggedIds,
+      }
+    }
+  }
+
+  const autoEvolution = readGrowthAutoEvolutionInTx(prepare)
+  const persona: PersonaRecord = {
+    name: string(raw.name),
+    description: string(raw.description),
+    silent: raw.silent === undefined ? false : boolean(raw.silent),
+    growthEnabled: raw.growthEnabled === undefined ? true : boolean(raw.growthEnabled),
+    growth: reconciledGrowth,
+    style: parseStyle(raw.style),
+    ...projectAutoEvolutionToPersona(autoEvolution),
+  }
+
+  const rawHighlights = readKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY)
+  const learningHighlights = rawHighlights !== undefined && isRecord(rawHighlights)
+    ? sanitizeLearningHighlights(rawHighlights['items'])
+    : []
+  return { persona, learningHighlights, ...pickDefined({ cascadeReconciled, legacySeedCleaned }) }
 }
 
-/** 读取并解析 `persona.json`，缺失时返回 `undefined`。
- * @param path - `persona.json` 文件路径。
- * @returns 已解析的 {@link PersonaRecord}，文件不存在时为 `undefined`。
- */
-async function readPersona(path: string): Promise<PersonaRecord | undefined> {
-  const doc = await readPersonaDocument(path)
-  return doc?.persona
+/** 从 `CompanionCoreDb` 只读加载人设与共学亮点（库缺失时返回 `undefined`）。 */
+export function readPersonaDocumentFromDb(db: CompanionCoreDb): PersistedPersonaDocument | undefined {
+  return db.withRead((_db, prepare) => readPersonaDocumentInTx(prepare), undefined)
 }
 
-/** 原子写入 `persona.json`（保留可选共学亮点字段）。
- * @param path - `persona.json` 文件路径。
- * @param persona - 待落盘的人设记录。
- * @param learningHighlights - 可选共学亮点列表；为空时省略以保持旧版格式紧凑。
+/**
+ * 在当前 SQLite 事务中原子写入 `persona_base`、`persona_insights`（严格使用 `ON CONFLICT(id) DO UPDATE`）
+ * 及物理关联表 `persona_insight_evidence`（并同步 `has_memory_evidence`）。
  */
-export async function writePersona(
-  path: string,
+export function writePersonaInTx(
+  prepare: (sql: string) => StatementSync,
   persona: PersonaRecord,
   learningHighlights?: readonly CompanionLearningHighlight[],
-): Promise<void> {
-  const sanitized = learningHighlights === undefined ? [] : sanitizeLearningHighlights(learningHighlights)
-  const payload = sanitized.length > 0 ? { format: 1, persona, learningHighlights: sanitized } : { format: 1, persona }
-  await writeJsonAtomic(path, payload)
+  now = Date.now(),
+): void {
+  const { growth } = persona
+  writeKvJsonInTx(prepare, PERSONA_BASE_KV_KEY, { format: 1, persona: stripAutoEvolutionFieldsForPersonaBase(persona) }, now)
+  if (learningHighlights !== undefined) {
+    writeKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitizeLearningHighlights(learningHighlights) }, now)
+  }
+
+  const existingRows = prepare('SELECT id FROM persona_insights').all() as { id?: unknown }[]
+  const nextIds = new Set<string>(growth.map(item => String(item.id)))
+  const deleteInsight = prepare('DELETE FROM persona_insights WHERE id = ?')
+  for (const row of existingRows) {
+    if (typeof row.id === 'string' && !nextIds.has(row.id)) deleteInsight.run(row.id)
+  }
+
+  const upsertInsight = prepare(
+    `INSERT INTO persona_insights (
+       id, text, source, weight, pinned, enabled, has_memory_evidence, evidence_status, created_at, updated_at, payload_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       text = excluded.text,
+       source = excluded.source,
+       weight = excluded.weight,
+       pinned = excluded.pinned,
+       enabled = excluded.enabled,
+       has_memory_evidence = excluded.has_memory_evidence,
+       evidence_status = excluded.evidence_status,
+       updated_at = excluded.updated_at,
+       payload_json = excluded.payload_json`,
+  )
+  const deleteEvidenceForInsight = prepare('DELETE FROM persona_insight_evidence WHERE insight_id = ?')
+  const insertEvidence = prepare('INSERT OR IGNORE INTO persona_insight_evidence (insight_id, memory_id) VALUES (?, ?)')
+
+  for (const item of growth) {
+    const invalidated = new Set(item.invalidatedEvidenceIds ?? [])
+    const evidenceIds = item.evidenceMemoryIds?.filter(id => id.trim().length > 0 && !invalidated.has(id)) ?? []
+    const hasMemoryEvidence = evidenceIds.length > 0 ? 1 : 0
+    upsertInsight.run(
+      item.id,
+      item.text,
+      item.source,
+      item.weight,
+      item.pinned ? 1 : 0,
+      item.enabled ? 1 : 0,
+      hasMemoryEvidence,
+      item.evidenceStatus ?? null,
+      item.createdAt,
+      item.updatedAt,
+      JSON.stringify(item),
+    )
+    deleteEvidenceForInsight.run(item.id)
+    for (const memId of evidenceIds) {
+      insertEvidence.run(item.id, memId)
+    }
+  }
 }
 
-/** 持锁原子更新 `persona.json` 中的共学亮点列表，保留现有人设字段不变。
- * @param path - `persona.json` 文件路径。
- * @param learningHighlights - 待持久化的共学亮点列表。
- * @param signal - 可选取消信号。
- */
-export function writeLearningHighlightsFile(
-  path: string,
+/** 原子更新 `companion_kv['learning_highlights']`。 */
+export function writeLearningHighlightsDb(
+  db: CompanionCoreDb,
   learningHighlights: readonly CompanionLearningHighlight[],
   signal?: AbortSignal,
 ): Promise<void> {
-  const sanitized = sanitizeLearningHighlights(learningHighlights)
-  return withCompanionFileLock(path, async () => {
-    const doc = await readPersonaDocument(path)
+  try {
+    const sanitized = sanitizeLearningHighlights(learningHighlights)
     signal?.throwIfAborted()
-    if (doc === undefined) throw new Error('companion: persona file disappeared')
-    await writePersona(path, doc.persona, sanitized)
-  }, lockOption(signal))
+    db.withImmediateTx((_db, prepare) => {
+      signal?.throwIfAborted()
+      if (readKvJsonInTx(prepare, PERSONA_BASE_KV_KEY) === undefined) throw new Error('companion: persona record disappeared')
+      writeKvJsonInTx(prepare, LEARNING_HIGHLIGHTS_KV_KEY, { format: 1, items: sanitized })
+    })
+    return Promise.resolve()
+  } catch (error: unknown) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+  }
 }
 
 function parseBaseline(value: unknown): PersonaBaseline {
@@ -529,14 +533,11 @@ function parseBaseline(value: unknown): PersonaBaseline {
   return baseline
 }
 
-/** 读取并校验 `persona-baseline.json`，缺失时返回 `undefined`。
- * @param path - 基准文件路径。
- * @returns 校验通过的 {@link PersonaBaseline}，缺失时为 `undefined`。
- */
-export async function readBaseline(path: string): Promise<PersonaBaseline | undefined> {
-  const text = await readTextStatCached(path)
-  if (text === undefined) return undefined
-  return parseBaseline(JSON.parse(text))
+export function readBaselineFromDb(db: CompanionCoreDb): PersonaBaseline | undefined {
+  return db.withRead((_db, prepare) => {
+    const raw = readKvJsonInTx(prepare, PERSONA_BASELINE_KV_KEY)
+    return raw === undefined ? undefined : parseBaseline(raw)
+  }, undefined)
 }
 
 function parseEventLastSource(raw: unknown, allowUndefined: boolean, errKind: 'mood' | 'vitals'): MoodState['lastSource'] {
@@ -547,14 +548,10 @@ function parseEventLastSource(raw: unknown, allowUndefined: boolean, errKind: 'm
   return parsed
 }
 
-/** 读取并校验 `mood.json`，缺失时返回 `undefined`。
- * @param path - `mood.json` 文件路径。
- * @returns 校验通过的 {@link MoodState}，缺失时为 `undefined`。
- */
-export async function readMood(path: string): Promise<MoodState | undefined> {
-  const text = await readTextStatCached(path)
-  if (text === undefined) return undefined
-  const raw = object(JSON.parse(text))
+export function readMoodInTx(prepare: (sql: string) => StatementSync): MoodState | undefined {
+  const rawVal = readKvJsonInTx(prepare, MOOD_KV_KEY)
+  if (rawVal === undefined) return undefined
+  const raw = object(rawVal)
   if (raw.format !== 1) throw new Error('companion: unsupported mood format')
   const mood = object(raw.mood), values = object(mood.current)
   const current = { energy: number(values.energy), warmth: number(values.warmth), calm: number(values.calm) }
@@ -565,22 +562,18 @@ export async function readMood(path: string): Promise<MoodState | undefined> {
   return result
 }
 
-/** 原子写入 `mood.json`，字节未变化时跳过磁盘重写。
- * @param path - `mood.json` 文件路径。
- * @param mood - 待持久化的心情状态。
- */
-export async function writeMood(path: string, mood: MoodState): Promise<void> {
-  await writeJsonAtomic(path, { format: 1, mood })
+export function readMoodFromDb(db: CompanionCoreDb): MoodState | undefined {
+  return db.withRead((_db, prepare) => readMoodInTx(prepare), undefined)
 }
 
-/** 读取并校验 `vitals.json`，缺失时返回 `undefined`。
- * @param path - `vitals.json` 文件路径。
- * @returns 校验通过的 {@link VitalsState}，缺失时为 `undefined`。
- */
-export async function readVitals(path: string): Promise<VitalsState | undefined> {
-  const text = await readTextStatCached(path)
-  if (text === undefined) return undefined
-  const document = object(JSON.parse(text))
+export function writeMoodInTx(prepare: (sql: string) => StatementSync, mood: MoodState, now = Date.now()): void {
+  writeKvJsonInTx(prepare, MOOD_KV_KEY, { format: 1, mood }, now)
+}
+
+export function readVitalsInTx(prepare: (sql: string) => StatementSync): VitalsState | undefined {
+  const rawVal = readKvJsonInTx(prepare, VITALS_KV_KEY)
+  if (rawVal === undefined) return undefined
+  const document = object(rawVal)
   if (document.format !== 1) throw new Error('companion: unsupported vitals format')
   const raw = document.vitals === undefined ? {} : object(document.vitals)
   const values = raw.current === undefined ? {} : object(raw.current), initial = createVitals(0)
@@ -597,173 +590,122 @@ export async function readVitals(path: string): Promise<VitalsState | undefined>
   return { current, updatedAt, lastSource }
 }
 
-/** 原子写入 `vitals.json`，字节未变化时跳过磁盘重写。
- * @param path - `vitals.json` 文件路径。
- * @param vitals - 待持久化的生理状态。
- */
-export async function writeVitals(path: string, vitals: VitalsState): Promise<void> {
-  await writeJsonAtomic(path, { format: 1, vitals })
+export function writeVitalsInTx(prepare: (sql: string) => StatementSync, vitals: VitalsState, now = Date.now()): void {
+  writeKvJsonInTx(prepare, VITALS_KV_KEY, { format: 1, vitals }, now)
 }
 
-/** 创建目录并按统一初始化时刻打开生活、身体及人设/心情/生理持久化档案。
- * @param path - `persona.json` 文件路径。
- * @param maxGrowth - 成长附录最大保留条目上限。
- * @returns 已打开的私有子存储及已初始化的主状态记录。
- */
+/** 打开并初始化单一权威 `avenlo-core.sqlite` 中的生活、身体、人设、心情与生理状态。 */
 export async function openCompanionEnvironment(
-  path: string,
+  targetPathOrDb: string | AvenloCoreDbPort | CompanionCoreDb,
   maxGrowth: number,
 ): Promise<{
+  db: CompanionCoreDb
+  ownsDb: boolean
   life: HomeLifeStore
   body: HomeBodyStore
   record: PersonaRecord
   learningHighlights: CompanionLearningHighlight[]
   mood: MoodState
   vitals: VitalsState
+  vibeState: PersistedVibeState
 }> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  const initializeAt = Date.now()
-  const [life, body] = await Promise.all([
-    HomeLifeStore.open(dirname(path), initializeAt),
-    HomeBodyStore.open(dirname(path), initializeAt),
-  ])
-  const { persona: record, learningHighlights } = await withCompanionFileLock(path, async () => {
-    const existing = await readPersonaDocument(path)
-    if (existing !== undefined) return existing
-    const initial = defaultPersona(maxGrowth)
-    await writePersona(path, initial)
-    return { persona: initial, learningHighlights: [] }
-  })
-  const moodPath = siblingStorePath(path, 'mood.json')
-  const mood = await withCompanionFileLock(moodPath, async () => {
-    const existing = await readMood(moodPath)
-    if (existing !== undefined) return existing
-    const initial = createMood(initializeAt)
-    await writeMood(moodPath, initial)
-    return initial
-  })
-  const schedule = life.currentSchedule()
-  const vitalsPath = siblingStorePath(path, 'vitals.json')
-  const vitals = await withCompanionFileLock(vitalsPath, async () => {
-    const existing = await readVitals(vitalsPath)
-    if (existing !== undefined) {
-      const isLegacyBaseline = existing.updatedAt > 0
-        && existing.lastSource === null
-        && existing.current.hunger === 0.35
-        && existing.current.thirst === 0.25
-        && existing.current.sleepiness === 0.20
-      if (isLegacyBaseline) {
-        const entrySchedule = life.currentSchedule()
-        const aligned = createCircadianVitals(existing.updatedAt, entrySchedule)
-        if (Math.abs(aligned.current.sleepiness - 0.20) >= 0.20) {
-          await writeVitals(vitalsPath, aligned)
-          return aligned
+  const ownsDb = !(targetPathOrDb instanceof CompanionCoreDb) && typeof targetPathOrDb === 'string'
+  const db = openCompanionCoreDb(targetPathOrDb)
+  try {
+    const initializeAt = Date.now()
+    const [life, body] = await Promise.all([
+      HomeLifeStore.open(db, initializeAt),
+      HomeBodyStore.open(db, initializeAt),
+    ])
+    const schedule = life.currentSchedule()
+    const { record, learningHighlights, mood, vitals, vibeState } = db.withImmediateTx((_db, prepare) => {
+      const existingDoc = readPersonaDocumentInTx(prepare)
+      let personaDoc: PersistedPersonaDocument
+      if (existingDoc !== undefined) {
+        if (existingDoc.cascadeReconciled !== undefined || existingDoc.legacySeedCleaned === true) {
+          writePersonaInTx(prepare, existingDoc.persona, undefined, initializeAt)
         }
+        personaDoc = existingDoc
+      } else {
+        const initial = defaultPersona(maxGrowth)
+        writePersonaInTx(prepare, initial, [], initializeAt)
+        personaDoc = { persona: initial, learningHighlights: [] }
       }
-      return existing
-    }
-    const initial = createCircadianVitals(initializeAt, schedule)
-    await writeVitals(vitalsPath, initial)
-    return initial
-  })
-  return { life, body, record, learningHighlights, mood, vitals }
+      let moodVal = readMoodInTx(prepare)
+      if (moodVal === undefined) {
+        moodVal = createMood(initializeAt)
+        writeMoodInTx(prepare, moodVal, initializeAt)
+      }
+      let vitalsVal = readVitalsInTx(prepare)
+      if (vitalsVal === undefined) {
+        vitalsVal = createCircadianVitals(initializeAt, schedule)
+        writeVitalsInTx(prepare, vitalsVal, initializeAt)
+      }
+      return {
+        record: personaDoc.persona,
+        learningHighlights: personaDoc.learningHighlights,
+        mood: moodVal,
+        vitals: vitalsVal,
+        vibeState: readVibeStateInTx(prepare),
+      }
+    })
+    return { db, ownsDb, life, body, record, learningHighlights, mood, vitals, vibeState }
+  } catch (error: unknown) {
+    if (ownsDb) db.close()
+    throw error
+  }
 }
 
-/** 持锁检查 `persona.json` 是否仍为旧空白模板，若是则备份原字节并接续为内置默认人设。
- * @param path - `persona.json` 文件路径。
- * @param maxGrowth - 成长附录最大保留条目上限。
- * @param validateCurrent - 校验非旧模板现有档案的回调。
- * @param validateInitial - 校验并核对新内置默认快照字节预算的回调。
- * @param signal - 可选取消信号。
- * @returns 最终有效的 {@link PersonaRecord}。
- */
-export function initializeLegacyPersonaFile(
-  path: string,
-  maxGrowth: number,
-  validateCurrent: (record: PersonaRecord) => void,
-  validateInitial: (initial: PersonaRecord) => void,
-  signal?: AbortSignal,
-): Promise<PersonaRecord> {
-  return withCompanionFileLock(path, async () => {
-    const current = await readPersona(path)
-    if (current === undefined) throw new Error('companion: persona file disappeared')
-    const legacy: PersonaRecord = { name: 'Avenlo', description: '', style: styleOf({}), silent: false, growthEnabled: true, growth: [] }
-    if (!isDeepStrictEqual(current, legacy)) {
-      validateCurrent(current)
-      return current
-    }
-    const initial = defaultPersona(maxGrowth)
-    validateInitial(initial)
+export function saveBaselineRecord(db: CompanionCoreDb, signal?: AbortSignal): Promise<void> {
+  try {
     signal?.throwIfAborted()
-    const original = await readFile(path)
-    const backupPath = `${path}.before-builtin-defaults`
-    let backup: Buffer | undefined
-    try { backup = await readFile(backupPath) }
-    catch (error) {
-      if (!isEnoent(error)) throw error
-    }
-    if (backup !== undefined && !backup.equals(original)) throw new Error('companion: legacy persona backup differs from the current starter')
-    if (backup === undefined) await writeFileAtomic(backupPath, original, { mode: 0o600, dirMode: 0o700 })
-    signal?.throwIfAborted()
-    const document = object(JSON.parse(original.toString('utf8')))
-    await writeJsonAtomic(path, { ...document, persona: initial })
-    return initial
-  }, lockOption(signal))
+    db.withImmediateTx((_db, prepare) => {
+      signal?.throwIfAborted()
+      const existingBaseline = readKvJsonInTx(prepare, PERSONA_BASELINE_KV_KEY)
+      if (existingBaseline !== undefined) parseBaseline(existingBaseline)
+      const current = readPersonaDocumentInTx(prepare)?.persona
+      if (current === undefined) throw new Error('companion: persona record disappeared')
+      checkBase(current)
+      const baseline: PersonaBaseline = { name: current.name, description: current.description, style: structuredClone(current.style) }
+      signal?.throwIfAborted()
+      writeKvJsonInTx(prepare, PERSONA_BASELINE_KV_KEY, { format: 1, baseline })
+    })
+    return Promise.resolve()
+  } catch (error: unknown) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+  }
 }
 
-/** 持锁将当前基础人设原子保存为独立版本化基准；若既有基准损坏则直接拒绝覆盖。
- * @param personaPath - `persona.json` 文件路径。
- * @param signal - 可选取消信号。
- */
-export function saveBaselineRecord(personaPath: string, signal?: AbortSignal): Promise<void> {
-  const baselinePath = siblingStorePath(personaPath, 'persona-baseline.json')
-  return withCompanionFileLock(baselinePath, async () => {
-    signal?.throwIfAborted()
-    // 损坏的既有基准不能被新快照静默覆盖；readBaseline 会在此抛错。
-    await readBaseline(baselinePath)
-    const current = await readPersona(personaPath)
-    if (current === undefined) throw new Error('companion: persona file disappeared')
-    checkBase(current)
-    const baseline: PersonaBaseline = { name: current.name, description: current.description, style: structuredClone(current.style) }
-    signal?.throwIfAborted()
-    await writeJsonAtomic(baselinePath, { format: 1, baseline })
-  }, lockOption(signal))
-}
-
-/** 持锁读取独立基准并恢复 `persona.json` 的姓名、描述与风格字段。
- * @param personaPath - `persona.json` 文件路径。
- * @param validateNext - 校验并检查新快照预算的回调。
- * @param signal - 可选取消信号。
- * @returns 已恢复并写入磁盘的 {@link PersonaRecord} 与 {@link PersonaBaseline}。
- */
 export function restoreBaselineRecord(
-  personaPath: string,
+  db: CompanionCoreDb,
   validateNext: (next: PersonaRecord) => void,
   signal?: AbortSignal,
 ): Promise<{ next: PersonaRecord; baseline: PersonaBaseline }> {
-  return withCompanionFileLock(personaPath, async () => {
+  try {
     signal?.throwIfAborted()
-    const baseline = await readBaseline(siblingStorePath(personaPath, 'persona-baseline.json'))
-    if (baseline === undefined) throw new Error('companion: 尚未保存人格基准，无法恢复。')
-    const doc = await readPersonaDocument(personaPath)
-    if (doc === undefined) throw new Error('companion: persona file disappeared')
-    const next = doc.persona
-    next.name = baseline.name
-    next.description = baseline.description
-    next.style = structuredClone(baseline.style)
-    validateNext(next)
-    signal?.throwIfAborted()
-    await writePersona(personaPath, next, doc.learningHighlights)
-    return { next, baseline: structuredClone(baseline) }
-  }, lockOption(signal))
+    const outcome = db.withImmediateTx((_db, prepare) => {
+      signal?.throwIfAborted()
+      const rawBaseline = readKvJsonInTx(prepare, PERSONA_BASELINE_KV_KEY)
+      if (rawBaseline === undefined) throw new Error('companion: 尚未保存人格基准，无法恢复。')
+      const baseline = parseBaseline(rawBaseline)
+      const doc = readPersonaDocumentInTx(prepare)
+      if (doc === undefined) throw new Error('companion: persona record disappeared')
+      const next = doc.persona
+      Object.assign(next, { name: baseline.name, description: baseline.description, style: structuredClone(baseline.style) })
+      validateNext(next)
+      signal?.throwIfAborted()
+      writePersonaInTx(prepare, next)
+      clearVibeStateInTx(prepare)
+      return { next, baseline: structuredClone(baseline) }
+    })
+    return Promise.resolve(outcome)
+  } catch (error: unknown) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+  }
 }
 
-/** 持锁读取最新 `mood.json`、结算时间回落并原子提交新的模拟心情。
- * @param input - 路径、会话来源、变更参数、事件号及预算检查回调。
- * @returns 提交后的心情状态与单调递增事件号。
- */
 export function commitMoodRecord(input: {
-  readonly personaPath: string
+  readonly db: CompanionCoreDb
   readonly session: SessionId | undefined
   readonly change: MoodChange
   readonly isSessionAttached: (session: SessionId) => boolean
@@ -773,34 +715,30 @@ export function commitMoodRecord(input: {
   readonly signal?: AbortSignal | undefined
   readonly checkLive?: (() => void) | undefined
 }): Promise<{ mood: MoodState; eventNo: number }> {
-  const { personaPath, session, change, isSessionAttached, moodEnabled, nextEventNumber, assertBudget, signal, checkLive } = input
-  const path = siblingStorePath(personaPath, 'mood.json')
-  return withCompanionFileLock(path, async () => {
+  const { db, session, change, isSessionAttached, moodEnabled, nextEventNumber, assertBudget, signal, checkLive } = input
+  signal?.throwIfAborted()
+  const result = db.withImmediateTx((_db, prepare) => {
     if (session !== undefined && !isSessionAttached(session)) throw new Error('companion: root Session is not attached')
     if (!moodEnabled()) throw new Error('companion: mood is disabled')
-    const current = await readMood(path)
-    if (current === undefined) throw new Error('companion: mood file disappeared')
+    const current = readMoodInTx(prepare)
+    if (current === undefined) throw new Error('companion: mood record disappeared')
     const now = Date.now()
     const next = applyMoodEvent(decayMood(current, now), change, now)
     const eventNo = nextEventNumber(current.lastSource?.eventNo)
     next.lastSource = session === undefined ? null : { sessionId: session, eventNo }
-    bounded(next.label, 128, 'mood label')
-    bounded(next.reason, 256, 'mood reason')
+    bounded(next.label, 128, 'mood label'); bounded(next.reason, 256, 'mood reason')
     if (Object.values(change.deltas ?? {}).some(value => !Number.isFinite(value))) throw new Error('companion: invalid mood delta')
     assertBudget(next)
     signal?.throwIfAborted()
     checkLive?.()
-    await writeMood(path, next)
+    writeMoodInTx(prepare, next, now)
     return { mood: next, eventNo }
-  }, lockOption(signal))
+  })
+  return Promise.resolve(result)
 }
 
-/** 持锁读取最新 `vitals.json`、结算昼夜节律并原子提交新的模拟生理状态。
- * @param input - 路径、会话来源、生理事件参数、作息查询及预算检查回调。
- * @returns 提交后的生理状态、事件号以及可选进食同步载荷。
- */
-export async function commitVitalsRecord(input: {
-  readonly personaPath: string
+export function commitVitalsRecord(input: {
+  readonly db: CompanionCoreDb
   readonly session: SessionId | undefined
   readonly change: VitalsChange
   readonly isSessionAttached: (session: SessionId) => boolean
@@ -814,42 +752,32 @@ export async function commitVitalsRecord(input: {
   eventNo: number
   meal: { beforeHunger: number; current: VitalsState['current']; now: number } | undefined
 }> {
-  const { personaPath, session, change, isSessionAttached, scheduleAt, nextEventNumber, assertBudget, signal, checkLive } = input
-  const path = siblingStorePath(personaPath, 'vitals.json')
-  let meal: { beforeHunger: number; current: VitalsState['current']; now: number } | undefined
-  let stored!: VitalsState
-  let eventNo = 0
-  await withCompanionFileLock(path, async () => {
+  const { db, session, change, isSessionAttached, scheduleAt, nextEventNumber, assertBudget, signal, checkLive } = input
+  signal?.throwIfAborted()
+  const result = db.withImmediateTx((_db, prepare) => {
     if (session !== undefined && !isSessionAttached(session)) throw new Error('companion: root Session is not attached')
     const raw = object(change)
-    if (Object.keys(raw).some(key => key !== 'event' && key !== 'delta')) {
-      throw new Error('companion: invalid vitals event field')
-    }
+    if (Object.keys(raw).some(key => key !== 'event' && key !== 'delta')) throw new Error('companion: invalid vitals event field')
     if (raw.delta !== undefined) object(raw.delta)
-    const current = await readVitals(path)
-    if (current === undefined) throw new Error('companion: vitals file disappeared')
+    const current = readVitalsInTx(prepare)
+    if (current === undefined) throw new Error('companion: vitals record disappeared')
     const now = Date.now()
-    const schedule = scheduleAt(now)
-    const settled = settleVitals(current, now, schedule)
+    const settled = settleVitals(current, now, scheduleAt(now))
     const next = applyVitalsEvent(settled, change.event, change.delta)
-    eventNo = nextEventNumber(current.lastSource?.eventNo)
+    const eventNo = nextEventNumber(current.lastSource?.eventNo)
     next.updatedAt = now
     next.lastSource = session === undefined ? null : { sessionId: session, eventNo }
-    stored = { current: next.current, updatedAt: next.updatedAt, lastSource: next.lastSource }
+    const stored: VitalsState = { current: next.current, updatedAt: next.updatedAt, lastSource: next.lastSource }
     assertBudget(stored, now)
     signal?.throwIfAborted()
     checkLive?.()
-    await writeVitals(path, stored)
-    if (change.event === 'ate') meal = { beforeHunger: settled.current.hunger, current: stored.current, now }
-  }, lockOption(signal))
-  return { vitals: stored, eventNo, meal }
+    writeVitalsInTx(prepare, stored, now)
+    const meal = change.event === 'ate' ? { beforeHunger: settled.current.hunger, current: stored.current, now } : undefined
+    return { vitals: stored, eventNo, meal }
+  })
+  return Promise.resolve(result)
 }
 
-/** 校验生活指令不包含凭据文本，并在模型写入时重验来源权限与对应功能开关。
- * @param command - 待提交的生活指令。
- * @param source - Host 核验的拥有者或会话来源。
- * @param readSettings - 读取当前生活设置开关的回调。
- */
 export function assertLifeCommandAllowed(
   command: LifeCommand,
   source: Parameters<HomeLifeStore['apply']>[1],
@@ -860,57 +788,105 @@ export function assertLifeCommandAllowed(
     if (String(source.sessionId) === 'owner-ui' || String(source.sessionId) === 'companion-role') throw new Error('companion: reserved owner source')
     if (command.kind === 'settings') throw new Error('companion: settings belong to the human owner')
     const flags: Partial<Record<LifeCommand['kind'], keyof LifeSettings>> = {
-      diary: 'diaryEnabled',
-      'diary-edit': 'diaryEnabled',
-      review: 'reviewEnabled',
-      promise: 'promiseEnabled',
-      'promise-status': 'promiseEnabled',
-      'promise-remove': 'promiseEnabled',
-      schedule: 'scheduleEnabled',
-      dayplan: 'dayplanEnabled',
+      diary: 'diaryEnabled', 'diary-edit': 'diaryEnabled', review: 'reviewEnabled',
+      promise: 'promiseEnabled', 'promise-status': 'promiseEnabled', 'promise-remove': 'promiseEnabled',
+      schedule: 'scheduleEnabled', dayplan: 'dayplanEnabled',
     }
     const flag = flags[command.kind]
     if (flag !== undefined && readSettings()[flag] === false) throw new Error(`companion: ${flag} is disabled`)
   }
 }
 
-/** 持锁读取最新 `persona.json`、执行原位变更、校验快照预算并原子写回。
- * @param input - 文件路径、变更回调、校验回调、提交后同步回调与取消信号。
- * @returns 变更回调返回值的深拷贝结果。
- */
-export function mutatePersonaFile<T>(input: {
-  readonly path: string
-  readonly change: (next: PersonaRecord) => T
+export function mutatePersonaDb<T>(input: {
+  readonly db: CompanionCoreDb
+  readonly change: (next: PersonaRecord, cascadeReconciled?: CascadeReconcileDelta) => T
   readonly validateNext: (next: PersonaRecord) => void
   readonly onCommitted: (next: PersonaRecord) => void
   readonly signal?: AbortSignal | undefined
   readonly skipWriteIfUnchanged?: boolean
+  readonly inTxAfterWrite?: ((prepare: (sql: string) => StatementSync) => void) | undefined
 }): Promise<T> {
-  const { path, change, validateNext, onCommitted, signal, skipWriteIfUnchanged } = input
-  return withCompanionFileLock(path, async () => {
-    const doc = await readPersonaDocument(path)
+  const { db, change, validateNext, onCommitted, signal, skipWriteIfUnchanged, inTxAfterWrite } = input
+  signal?.throwIfAborted()
+  const outcome = db.withImmediateTx((_db, prepare) => {
+    const doc = readPersonaDocumentInTx(prepare)
     signal?.throwIfAborted()
-    if (doc === undefined) throw new Error('companion: persona file disappeared')
+    if (doc === undefined) throw new Error('companion: persona record disappeared')
     const next = doc.persona
     const before = skipWriteIfUnchanged ? structuredClone(next) : undefined
-    const result = change(next)
-    if (skipWriteIfUnchanged && before !== undefined && isDeepStrictEqual(before, next)) {
+    const result = change(next, doc.cascadeReconciled)
+    if (
+      skipWriteIfUnchanged
+      && doc.cascadeReconciled === undefined
+      && doc.legacySeedCleaned !== true
+      && before !== undefined
+      && isDeepStrictEqual(before, next)
+    ) {
       onCommitted(next)
       return structuredClone(result)
     }
     validateNext(next)
     signal?.throwIfAborted()
-    await writePersona(path, next, doc.learningHighlights)
+    writePersonaInTx(prepare, next)
+    inTxAfterWrite?.(prepare)
     onCommitted(next)
     return structuredClone(result)
-  }, lockOption(signal))
+  })
+  return Promise.resolve(outcome)
 }
 
-/** 校验根会话短时表达姿态字段长度、控制字符、数量与域字节上限。
- * @param session - 目标根会话标识。
- * @param posture - 待设置的表达姿态。
- * @param maxSnapshotBytes - 状态域 UTF-8 字节上限。
- */
+/** 执行客观记忆变更对账（合并物理级联部分遗忘结果并在无变更时零写盘短路）。 */
+export function reconcilePersonaMemoryChangeDb(input: {
+  readonly db: CompanionCoreDb
+  readonly currentRecord: PersonaRecord
+  readonly hasPendingCascadePersist: boolean
+  readonly impact: MemoryChangeImpact
+  readonly exists?: (id: string) => boolean
+  readonly validateNext: (next: PersonaRecord) => void
+  readonly onCommitted: (next: PersonaRecord, mutated: boolean) => void
+  readonly signal?: AbortSignal
+}): Promise<CascadeReconcileDelta> {
+  const empty: CascadeReconcileDelta = { changedIds: [], demotedIds: [], flaggedIds: [] }
+  const { db, currentRecord, hasPendingCascadePersist, impact, exists, validateNext, onCommitted, signal } = input
+  if (!hasPendingCascadePersist) {
+    if (!currentRecord.growth.some(item => (item.evidenceMemoryIds?.length ?? 0) > 0)) return Promise.resolve(empty)
+    const affectedIds = impact.affectedIds
+    if (exists === undefined && affectedIds !== undefined && affectedIds.length > 0) {
+      const affectedSet = new Set(affectedIds)
+      if (!currentRecord.growth.some(item => item.evidenceMemoryIds?.some(refId => affectedSet.has(refId)) === true)) {
+        return Promise.resolve(empty)
+      }
+    }
+    if (reconcileGrowthWithMemoryChange(currentRecord.growth, impact, pickDefined({ exists })).changedIds.length === 0) {
+      return Promise.resolve(empty)
+    }
+  }
+  let mutated = false
+  const mergeIds = (base: readonly GrowthId[] | undefined, extra: readonly GrowthId[]): readonly GrowthId[] => (
+    base === undefined || base.length === 0 ? extra : [...new Set([...base, ...extra])]
+  )
+  return mutatePersonaDb({
+    db,
+    skipWriteIfUnchanged: true,
+    change: (next, cascadeReconciled) => {
+      const reconciled = reconcileGrowthWithMemoryChange(next.growth, impact, pickDefined({ exists }))
+      if (reconciled.changedIds.length > 0) {
+        next.growth = reconciled.updated
+        mutated = true
+      }
+      if (cascadeReconciled !== undefined) mutated = true
+      return {
+        changedIds: mergeIds(cascadeReconciled?.changedIds, reconciled.changedIds),
+        demotedIds: mergeIds(cascadeReconciled?.demotedIds, reconciled.demotedIds),
+        flaggedIds: mergeIds(cascadeReconciled?.flaggedIds, reconciled.flaggedIds),
+      }
+    },
+    validateNext,
+    onCommitted: (next) => { onCommitted(next, mutated) },
+    signal,
+  })
+}
+
 export function assertPostureValid(session: SessionId, posture: SessionPosture, maxSnapshotBytes: number): void {
   bounded(posture.label, 128, 'posture label')
   if (hasAsciiControlChar(posture.label)) throw new Error('companion: posture label contains control characters')
@@ -924,24 +900,12 @@ export function assertPostureValid(session: SessionId, posture: SessionPosture, 
   }
 }
 
-/** 向人设记录追加一条模拟成长并在超限时按权重与置顶规则裁剪。
- * @param next - 待原位更新的人设记录。
- * @param input - 调用方提交的成长条目输入。
- * @param maxGrowth - 成长条目数量上限。
- * @param distinct - 是否按规范化文本去重并跳过重复项。
- * @returns 新条目 ID、是否保留、被逐出条目列表及本次时间戳修订。
- */
 export function appendGrowthTrait(
   next: PersonaRecord,
   input: GrowthInput,
   maxGrowth: number,
   distinct: boolean,
-): {
-  id: GrowthId
-  retained: boolean
-  evicted: GrowthId[]
-  revision: number
-} {
+): { id: GrowthId; retained: boolean; evicted: GrowthId[]; revision: number } {
   if (!next.growthEnabled) throw new Error('companion: growth is disabled by the user')
   if (input.parentId !== undefined && !next.growth.some(entry => entry.id === input.parentId)) {
     throw new Error('companion: unknown growth parentId')
@@ -949,20 +913,11 @@ export function appendGrowthTrait(
   const evidenceMemoryIds = sanitizeEvidenceMemoryIds(input.evidenceMemoryIds)
   const now = Date.now(), id = randomUUID() as GrowthId
   const item: GrowthTrait = {
-    id,
-    text: input.text.trim(),
-    source: input.source,
-    weight: input.weight ?? 1,
-    pinned: input.pinned ?? false,
-    enabled: input.enabled ?? true,
-    createdAt: now,
-    updatedAt: now,
+    id, text: input.text.trim(), source: input.source, weight: input.weight ?? 1,
+    pinned: input.pinned ?? false, enabled: input.enabled ?? true, createdAt: now, updatedAt: now,
     ...pickDefined({
-      layer: input.layer,
-      stream: input.stream,
-      parentId: input.parentId,
-      evidenceMemoryIds,
-      evidenceStatus: evidenceMemoryIds === undefined ? undefined : ('grounded' as const),
+      layer: input.layer, stream: input.stream, parentId: input.parentId,
+      evidenceMemoryIds, evidenceStatus: evidenceMemoryIds === undefined ? undefined : ('grounded' as const),
     }),
   }
   if (distinct && next.growth.some(entry => growthCandidateKey(entry.text) === growthCandidateKey(item.text))) {
@@ -972,4 +927,27 @@ export function appendGrowthTrait(
   next.growth = pruneGrowth(all, maxGrowth, now)
   const retained = new Set(next.growth.map(entry => entry.id))
   return { id, retained: retained.has(id), evicted: all.filter(entry => !retained.has(entry.id)).map(entry => entry.id), revision: now }
+}
+
+/** 原子恢复 `companion_kv` 中指定的键快照（用于联动写失败回滚）。 */
+export function restoreCompanionKvSnapshot(
+  db: CompanionCoreDb,
+  entries: Partial<Record<'mood' | 'vitals' | 'body' | 'physiology', { value_json?: string } | undefined>>,
+): void {
+  try {
+    const now = Date.now()
+    db.withImmediateTx((_db, prepare) => {
+      const del = prepare('DELETE FROM companion_kv WHERE key = ?')
+      const upsert = prepare(
+        `INSERT INTO companion_kv (key, value_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      for (const [key, row] of Object.entries(entries)) {
+        if (row?.value_json === undefined) del.run(key)
+        else upsert.run(key, row.value_json, now)
+      }
+    })
+  } catch (rollbackError: unknown) {
+    console.warn('companion: failed to restore sqlite kv snapshot after failure', rollbackError)
+  }
 }

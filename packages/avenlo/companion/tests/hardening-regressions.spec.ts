@@ -1,14 +1,19 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
+import * as companion from '../src/index.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
+import { restoreBaselineRecord, saveBaselineRecord } from '../src/store-persistence.ts'
 import { CompanionStore } from '../src/store.ts'
 
 class DiaryStubAdapter extends LlmAdapter {
@@ -28,6 +33,7 @@ const cleanupDirs: string[] = []
 afterEach(async () => {
   vi.useRealTimers()
   vi.restoreAllMocks()
+  closeAllCompanionCoreDbs()
   for (const dir of cleanupDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true })
   }
@@ -37,7 +43,7 @@ describe('companion backend hardening regressions', () => {
   it('triggers dream consolidation for both root sessions when turn/end arrives within the 200ms settle window', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-dream-multi-'))
     cleanupDirs.push(dir)
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const ctx = new Context()
     const lifetime = new AbortController()
 
@@ -51,35 +57,24 @@ describe('companion backend hardening regressions', () => {
     const a2 = await loop.create(s2, { provider: 'mock', model: 'mock' })
 
     const dreamed: string[] = []
-    const provideFn: unknown = Reflect.get(ctx, 'provide')
-    if (typeof provideFn === 'function') {
-      Reflect.apply(provideFn, ctx, ['avenloMemoryConsolidate', {
-        hasUnconsolidatedCues: () => true,
-        consolidateDream: async (sid: string) => {
-          dreamed.push(sid)
-          return { committed: [], drafts: [] }
-        },
-      }])
-    }
+    ctx.reflect.provide('avenloMemoryConsolidate', {
+      hasUnconsolidatedCues: () => true,
+      consolidateDream: async (sid: string) => {
+        dreamed.push(sid)
+        return { committed: [], drafts: [] }
+      },
+    })
 
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
 
     const generation = new CompanionGenerationBridge(ctx, store, lifetime.signal)
     const scheduler = new CompanionLifeScheduler(ctx, store, generation, lifetime.signal)
 
-    // Register both sessions as pending dream via real scheduled diary commits while both root agents are running.
     const s1Running = vi.spyOn(a1, 'status', 'get').mockReturnValue('running')
     const s2Running = vi.spyOn(a2, 'status', 'get').mockReturnValue('running')
-    await generation.generateSilently('diary', '2026-07-01', lifetime.signal, {
-      preferredAgent: a1,
-      scheduled: true,
-    })
-    await generation.generateSilently('diary', '2026-07-02', lifetime.signal, {
-      preferredAgent: a2,
-      scheduled: true,
-    })
+    await generation.generateSilently('diary', '2026-07-01', lifetime.signal, { preferredAgent: a1, scheduled: true })
+    await generation.generateSilently('diary', '2026-07-02', lifetime.signal, { preferredAgent: a2, scheduled: true })
 
-    // Both sessions finish turns 50ms apart — session 2 MUST NOT cancel session 1's dream timer.
     s1Running.mockReturnValue('idle')
     a1.session.append('turn/start', { turn: 1 })
     a1.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
@@ -102,24 +97,25 @@ describe('companion backend hardening regressions', () => {
   it('retries persisting dirty learningHighlights on flushLearningHighlights after a transient write failure', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-highlights-retry-'))
     cleanupDirs.push(dir)
-    const personaPath = join(dir, 'persona.json')
-    const store = await CompanionStore.open(personaPath)
+    const dbPath = join(dir, 'avenlo-core.sqlite')
+    const store = await CompanionStore.open(dbPath)
     const sid = SessionId('highlight-retry-session')
     await store.attachSession(sid)
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     store.recordLearningSignal(sid, { kind: 'aha', topic: 'binary-search', title: '二分查找' })
 
-    // Temporarily replacing the file with corrupt JSON causes writeLearningHighlightsFile to fail cleanly.
-    const validPersona = await readFile(personaPath, 'utf8')
-    await writeFile(personaPath, '{corrupt-json', 'utf8')
-    await expect(store.flushLearningHighlights()).rejects.toThrow()
+    const db = store.coreDb()
+    const validBase = db.readKvRaw('persona_base')
+    db.withImmediateTx((_db, prepare) => {
+      prepare("DELETE FROM companion_kv WHERE key = 'persona_base'").run()
+    })
+    await expect(store.flushLearningHighlights()).rejects.toThrow(/persona record disappeared/)
 
-    // Restore valid persona file; a subsequent flush MUST retry and persist the unsaved highlight!
-    await writeFile(personaPath, validPersona, 'utf8')
+    db.writeKvRaw('persona_base', validBase!)
     await expect(store.flushLearningHighlights()).resolves.toBeUndefined()
 
-    const reopened = await CompanionStore.open(personaPath)
+    const reopened = await CompanionStore.open(dbPath)
     expect(reopened.getLearningHighlights().map(item => item.topic)).toContain('binary-search')
     expect(warnSpy).toHaveBeenCalled()
     reopened.dispose()
@@ -129,7 +125,7 @@ describe('companion backend hardening regressions', () => {
   it('rejects ASCII control characters and newlines in SessionPosture label and constraints', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-posture-ctrl-'))
     cleanupDirs.push(dir)
-    const store = await CompanionStore.open(join(dir, 'persona.json'))
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
     const sid = SessionId('posture-ctrl-session')
     await store.attachSession(sid)
 
@@ -139,5 +135,122 @@ describe('companion backend hardening regressions', () => {
     await expect(store.setPosture(sid, { label: '认真简洁', constraints: ['直接给结论'] })).resolves.toBeUndefined()
     expect(store.snapshot(sid).posture).toEqual({ label: '认真简洁', constraints: ['直接给结论'] })
     store.dispose()
+  })
+
+  it('rolls back mood, vitals, body, and in-memory state when recordPetInteraction fails during body counter write', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-pet-rollback-'))
+    cleanupDirs.push(dir)
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
+    const sid = SessionId('pet-rollback-session')
+    await store.attachSession(sid)
+    await store.updateBody({ enabled: true }, new AbortController().signal)
+
+    const db = store.coreDb()
+    const moodBefore = db.readKvRaw('mood')
+    const vitalsBefore = db.readKvRaw('vitals')
+    const bodyBefore = db.readKvRaw('body')
+    const snapBefore = store.snapshot(sid)
+    const moodRevBefore: unknown = Reflect.get(store, 'moodRevision')
+
+    const bodyInternal = Reflect.get(store, 'body') as {
+      recordInteractionCount: (...args: unknown[]) => Promise<void>
+    }
+    const origRecord = bodyInternal.recordInteractionCount.bind(bodyInternal)
+    bodyInternal.recordInteractionCount = async () => {
+      throw new Error('injected body counter failure')
+    }
+
+    await expect(store.recordPetInteraction(sid, 'petting', () => true, new AbortController().signal)).rejects.toThrow('injected body counter failure')
+    expect(db.readKvRaw('mood')).toBe(moodBefore)
+    expect(store.snapshot(sid).mood).toEqual(snapBefore.mood)
+    expect(Reflect.get(store, 'moodRevision')).toBe(moodRevBefore)
+
+    await expect(store.recordPetInteraction(sid, 'feed', () => true, new AbortController().signal)).rejects.toThrow('injected body counter failure')
+    expect(db.readKvRaw('vitals')).toBe(vitalsBefore)
+    expect(db.readKvRaw('body')).toBe(bodyBefore)
+    expect(Reflect.get(store, 'moodRevision')).toBe(moodRevBefore)
+
+    bodyInternal.recordInteractionCount = origRecord
+    store.dispose()
+  })
+
+  it('preserves vibeProactivityOverride when updatePersona fails validation and clears it only after commit', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-proactivity-override-'))
+    cleanupDirs.push(dir)
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
+    try {
+      await store.setVibePreset('focus-silent', undefined, { preserveSilent: true })
+      expect(store.proactivity()).toBe(0)
+
+      await expect(store.updatePersona({ name: '', style: { proactivity: 42 } })).rejects.toThrow()
+      expect(store.proactivity()).toBe(0)
+
+      await expect(store.updatePersona({ style: { proactivity: 42 } })).resolves.toBeUndefined()
+      expect(store.proactivity()).toBe(42)
+    } finally {
+      store.dispose()
+    }
+  })
+
+  it('fails closed on persona, globalCurrent, current, and setGrowthEnabled when invocation principal is missing', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-remote-fail-closed-'))
+    cleanupDirs.push(dir)
+    vi.stubEnv('DSH_HOME', dir)
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+    await ctx.plugin(PluginState)
+    await ctx.plugin(companion)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const agent = await loop.create(SessionId('remote-auth-root'), { provider: 'mock', model: 'mock' })
+    const rawUi = ctx.get('avenloCompanionUi')
+    expect(rawUi).toBeDefined()
+    if (rawUi === undefined) return
+    const sig = new AbortController().signal
+    try {
+      expect(() => rawUi.persona(sig)).toThrow(/仅拥有者|owner/)
+      expect(() => rawUi.globalCurrent(sig)).toThrow(/仅拥有者|owner/)
+      expect(() => rawUi.current(agent, sig)).toThrow(/仅拥有者|owner/)
+      await expect(rawUi.setGrowthEnabled(agent, false, sig)).rejects.toThrow(/仅拥有者|owner/)
+
+      const invocation: RemoteInvocation = {
+        request: { namespace: 'avenloCompanion', method: 'globalCurrent', args: {} },
+        service: 'avenloCompanionUi',
+        peer: { id: 'hardening-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal: sig, dispose: async () => {} },
+        signal: sig,
+        uplink: <In>(): AsyncIterable<In> => ({
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        }),
+      }
+      const ownerUi = ctx.extend({ invocation }).avenloCompanionUi
+      expect(ownerUi.persona(sig).name).toBeTruthy()
+      expect(ownerUi.globalCurrent(sig).persona.name).toBeTruthy()
+      expect(ownerUi.current(agent, sig).persona.name).toBeTruthy()
+      await expect(ownerUi.setGrowthEnabled(agent, false, sig)).resolves.toEqual({ enabled: false })
+    } finally {
+      await ctx.fiber.dispose()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('commits saveBaselineRecord and restoreBaselineRecord atomically in avenlo-core.sqlite and honors pre-aborted signals', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-comp-baseline-sqlite-'))
+    cleanupDirs.push(dir)
+    const store = await CompanionStore.open(join(dir, 'avenlo-core.sqlite'))
+    try {
+      const db = store.coreDb()
+      await saveBaselineRecord(db)
+      const ac = new AbortController()
+      ac.abort(new Error('aborted-before-tx'))
+      await expect(saveBaselineRecord(db, ac.signal)).rejects.toThrow(/aborted-before-tx/)
+      await expect(restoreBaselineRecord(db, () => {}, ac.signal)).rejects.toThrow(/aborted-before-tx/)
+
+      await store.updatePersona({ name: '临时昵称' })
+      expect(store.persona().name).toBe('临时昵称')
+      const restored = await store.restorePersonaBaseline()
+      expect(restored.name).toBe('大肥鱼')
+      expect(store.persona().name).toBe('大肥鱼')
+    } finally {
+      store.dispose()
+    }
   })
 })

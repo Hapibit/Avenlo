@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 export function emitCompanionUpdated(ctx: Context, kind: string): void {
   try {
     ctx.emit('avenlo/companion-updated', { kind })
-  } catch (emitError) {
-    void emitError
+  } catch (emitError: unknown) {
+    ctx.logger.debug('companion: emit companion-updated skipped: %s', emitError)
   }
 }

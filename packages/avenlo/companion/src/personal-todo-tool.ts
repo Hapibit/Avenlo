@@ -1,29 +1,12 @@
-/** 搭子通过桌宠提供方操作同一份个人待办；不拥有第二份存储。 */
+/** 搭子通过桌宠 `avenloPetTodos` 或共享 `personal-todo-service.ts` SQLite 适配器管理真实个人待办。 */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
-import { registerAgentToolOrFallback } from './shared.ts'
+import type { CompanionCoreDb } from './core-db-client.ts'
+import { resolvePersonalTodoService } from './personal-todo-service.ts'
+import { isPetTodoServicePort, type AvenloCoreDbPort } from './service-contracts.ts'
+import { getOptionalService, registerAgentToolOrFallback } from './shared.ts'
 import { renderCompanionTodoOutput } from './tool-render.ts'
-
-interface TodoAccess {
-  list(signal?: AbortSignal): Promise<unknown[]>
-  create(input: { text: string; dueAt: number | null }, signal?: AbortSignal): Promise<unknown>
-  update(
-    id: string,
-    patch: { text?: string; dueAt?: number | null; done?: boolean },
-    expectedUpdatedAt: number,
-    signal?: AbortSignal,
-  ): Promise<unknown>
-  remove(id: string, expectedUpdatedAt: number, signal?: AbortSignal): Promise<number>
-}
-
-function isTodoAccess(value: unknown): value is TodoAccess {
-  return typeof value === 'object' && value !== null
-    && 'list' in value && typeof value.list === 'function'
-    && 'create' in value && typeof value.create === 'function'
-    && 'update' in value && typeof value.update === 'function'
-    && 'remove' in value && typeof value.remove === 'function'
-}
 
 const output = {
   schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } },
@@ -31,13 +14,17 @@ const output = {
 } as const
 
 /**
- * Register the shared personal to-do tool for one root Agent.
- * @param owner - Host context owning the optional shared to-do service.
- * @param agent - Root Agent allowed to call the tool.
- * @param lifetime - Plugin lifetime signal.
- * @returns Disposal callback for the tool registration.
+ * Register the shared personal to-do tool synchronously for one root Agent.
+ * Resolves live `avenloPetTodos` at execute time when mounted, falling back directly to
+ * `avenlo-core.sqlite` `commitments` (`kind = 'todo'`) so Turn-1 KV-Cache tool prefixes stay stable.
  */
-export function registerPersonalTodoTool(owner: Context, agent: Agent, lifetime: AbortSignal): () => void {
+export function registerPersonalTodoTool(
+  owner: Context,
+  agent: Agent,
+  lifetime: AbortSignal,
+  coreDb?: CompanionCoreDb | AvenloCoreDbPort,
+  getPetTodos: () => unknown = () => getOptionalService(owner, 'avenloPetTodos'),
+): () => void {
   const tool = defineTool({
     name: 'avenlo_companion_todo',
     description: '管理用户与桌宠、搭子页面共享的真实个人待办（仅限用户明确要求的现实待办；搭子模拟约定用 avenlo_companion_life，长期偏好用 avenlo_memory_remember）。update 和 remove 需先 list 取得 id 和 updatedAt（传入 expected_updated_at）；版本冲突时先重新 list。',
@@ -56,10 +43,14 @@ export function registerPersonalTodoTool(owner: Context, agent: Agent, lifetime:
     async execute(rawArgs, exec) {
       const signal = AbortSignal.any([lifetime, exec.signal]); signal.throwIfAborted()
       const agents = owner.get('agents')
-      if (exec.agent !== agent || agents?.get(agent.id) !== agent || !agents.roots().includes(agent)) throw new Error('companion todo: live root agent required')
-      const getService = owner.get.bind(owner)
-      const todos: unknown = Reflect.apply(getService, undefined, ['avenloPetTodos'])
-      if (!isTodoAccess(todos)) throw new Error('NO_PROVIDER: 桌宠个人待办服务未启用')
+      if (exec.agent !== agent || agents?.get(agent.id) !== agent || !agents.roots().includes(agent)) {
+        throw new Error('companion todo: live root agent required')
+      }
+      const livePetTodos = getPetTodos()
+      const todos = isPetTodoServicePort(livePetTodos)
+        ? livePetTodos
+        : resolvePersonalTodoService(owner, coreDb, 'companion-todo-tool')
+      if (todos === undefined) throw new Error('NO_PROVIDER: 桌宠个人待办服务未启用')
       const rawRecord: Record<string, unknown> = { ...rawArgs }
       const allowedTopKeys = new Set([
         'action', 'id', 'text', 'done',
@@ -71,9 +62,7 @@ export function registerPersonalTodoTool(owner: Context, agent: Agent, lifetime:
       }
       const readNumberAlias = (primary: number | undefined, aliasKey: string, label: string): number | undefined => {
         const hasAlias = Object.hasOwn(rawRecord, aliasKey) && rawRecord[aliasKey] !== undefined
-        if (primary !== undefined && hasAlias) {
-          throw new ToolArgsError([`companion todo: 请勿同时传入 ${label} 与别名 ${aliasKey}`])
-        }
+        if (primary !== undefined && hasAlias) throw new ToolArgsError([`companion todo: 请勿同时传入 ${label} 与别名 ${aliasKey}`])
         if (primary !== undefined) return primary
         if (!hasAlias) return undefined
         const candidate = rawRecord[aliasKey]
@@ -82,9 +71,7 @@ export function registerPersonalTodoTool(owner: Context, agent: Agent, lifetime:
       }
       const readBoolAlias = (primary: boolean | undefined, aliasKey: string, label: string): boolean | undefined => {
         const hasAlias = Object.hasOwn(rawRecord, aliasKey) && rawRecord[aliasKey] !== undefined
-        if (primary !== undefined && hasAlias) {
-          throw new ToolArgsError([`companion todo: 请勿同时传入 ${label} 与别名 ${aliasKey}`])
-        }
+        if (primary !== undefined && hasAlias) throw new ToolArgsError([`companion todo: 请勿同时传入 ${label} 与别名 ${aliasKey}`])
         if (primary !== undefined) return primary
         if (!hasAlias) return undefined
         const candidate = rawRecord[aliasKey]

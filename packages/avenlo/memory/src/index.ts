@@ -13,6 +13,8 @@ import type {} from '@deepseek-ai/dsh-session-query'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { SessionId, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { AvenloCoreDbService, openCoreDb } from './core-db.ts'
+import { attachMemoryDomainSync, recallOwnerGlobalMemories, type MemoryDomainChangeKind } from './owner-global-recall.ts'
 import { MemoryStore } from './store.ts'
 import { detectScopedHitContradictions } from './store-health.ts'
 import { MemoryHost } from './approval.ts'
@@ -27,9 +29,8 @@ import {
   CausalOutcomeTracker, computeAdoptedMemoryIds, inferRecallQueryDomain, type RetrievalFeedbackKind,
 } from './retrieval-harness.ts'
 import { isStudyMemoryText, isUserCorrectionOrDissatisfaction } from './confirmation-policy.ts'
-import { needsSensitiveConfirmation } from './evolution.ts'
 import { experienceCandidates } from './experience.ts'
-import { isOwnerSource, isSkydiveContinuation } from './sources.ts'
+import { isOwnerSource, isSkydiveContinuation, isSkydiveCueSession } from './sources.ts'
 import { resolveWorkspaceAnchors } from './memory-cards.ts'
 import {
   applyCommittedRootDelta,
@@ -38,10 +39,14 @@ import {
   collectInvalidatedDeliveredCoreIds,
   extractRecallTexts,
   isAgentInReadOnlyPlanMode,
+  normalizePetDigestCacheKey,
   PendingToolCueTracker,
+  renderVoiceAndRecentForSession,
   resolvePreStepTurnId,
   resolvePreStepWorkspaceName,
   schedulePreStepUsagePromotion,
+  seedForkSubagentPrivacy,
+  shouldRunPreStepRecall,
   type PendingRootDelta,
   type RecallMessageLike,
   type RootCoreProjection,
@@ -78,7 +83,15 @@ declare module '@deepseek-ai/dsh-llm' {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     avenloMemoryRead: ScopedMemoryRead
-    avenloMemoryContext: { renderForSession(sessionId: string): string }
+    avenloMemoryContext: {
+      renderForSession(sessionId: string): string
+      getSessionLens(sessionId: string): SessionMemoryLens
+      hasLiveMemory(memoryId: string): boolean
+      classifyMemoryIds(ids: readonly string[]): {
+        readonly liveIds: ReadonlySet<string>
+        readonly missingIds: ReadonlySet<string>
+      }
+    }
     avenloMemoryDigest: MemoryDigestService
     avenloMemoryConsolidate: MemoryConsolidateService
   }
@@ -124,11 +137,13 @@ export type {
   SessionMemoryPolicy,
 } from './types.ts'
 export { MEMORY_BAILIAN_MODELS, MEMORY_BAILIAN_REGIONS, MEMORY_EMBEDDING_MODES, MEMORY_RECALL_STRATEGIES } from './types.ts'
+export { AvenloCoreDbService, closeAllCoreDbs, closeCoreDb, getCoreDbPoolStats, initAvenloCoreSchema, openCoreDb, resolveCoreDbPath } from './core-db.ts'
+export type { AvenloCoreDomain, AvenloCoreDomainEvent, AvenloCoreDomainListener, CoreDbPoolStats } from './core-db.ts'
 export { computeEbbinghausScore, MAX_BM25_CACHE, RECENT_HARD_BYTES, writeRecent } from './store.ts'
 export { CueBuffer, CUE_PROMPT_THRESHOLD, MAX_CUE_BUFFER_ITEMS } from './cues.ts'
 export { isKnowledgeBaseDuplicateText, matchesMultiTurnWrite, passesSemanticSafetyGate } from './authority.ts'
 export { MIN_COSINE_SIMILARITY } from './semantic.ts'
-export type { VectorCacheLike } from './vector-cache.ts'
+export type { VectorCacheLike } from './runtime-db.ts'
 export { applyRetrievalFeedback, CausalOutcomeTracker, DEFAULT_MEMO_HARNESS_KNOBS, defaultMemoHarnessState, evaluateTurnCausalOutcome, isVerificationToolCall, MAX_CAUSAL_EVALUATED_TURNS, parseMemoHarnessState } from './retrieval-harness.ts'
 export type { CausalToolRecord, MemoHarnessKnobs, MemoHarnessState, MemoHarnessStats, RetrievalFeedbackEvent, RetrievalFeedbackKind, TurnCausalDecision, TurnCausalInput } from './retrieval-harness.ts'
 export { assertSafeWorkspaceMetadataPaths, collectConcreteAnchoredPaths, extractAnchoredWorkspacePaths, MemoryCodeLivenessChecker, normalizeWorkspaceRelativePath } from './code-grounding.ts'
@@ -146,7 +161,7 @@ export { computeVersionCausalClosure, readCommitHead, readMemoryOpsSince } from 
 export { computeCardRelativePath, resolveWorkspaceAnchors, sanitizePathSegment, scanLocalCardEdits, syncMaterializedCards } from './memory-cards.ts'
 export { closeAllRuntimeDbs, closeRuntimeDb, createRuntimeVectorCache, DEFAULT_RUNTIME_DB_IDLE_CLOSE_MS, getRuntimeDbPoolStats, isRecordValidAtTime, MAX_OPEN_RUNTIME_DB_HANDLES, MAX_STALE_SUSPECT_CLOSURE, MemoryRuntimeDb, runBipartitePPR } from './runtime-db.ts'
 export type { BipartitePprTemporalFilter, RuntimeDbPoolStats } from './runtime-db.ts'
-export { computeMemRlProceduralMultiplier, isProceduralSkillCandidate, rerankProceduralCandidatesWithQValue } from './store-recall.ts'
+export { computeMemRlProceduralMultiplier, isProceduralSkillCandidate, MAX_STAGE1_EXACT_IDENT_BOOST, rerankProceduralCandidatesWithQValue } from './store-recall.ts'
 export type { BM25CacheStats } from './store-recall.ts'
 export { buildAutonomousRecoveryProposal, distillProceduralSkill, experienceCandidates } from './experience.ts'
 export type { AutonomousRecoveryDraftInput, ExperienceCandidate, PlannedAutonomousRecoveryDraft } from './experience.ts'
@@ -164,10 +179,11 @@ export { closeEpisodicTimelineDb, EpisodicTimelineStore, getEpisodicDbPoolStats,
 export { computeFadeMemStrength, computeFadeMemTieBreakBonus, scoreMemorySurprise, shouldPrioritizeMemoryWrite, type SurpriseReason, type SurpriseScoreOptions, type SurpriseScoreResult } from './surprise-fade.ts'
 export { detectPersonalFactQuery, evaluateEpistemicRecallState, formatEpistemicGateContext, isTombstonedMemoryText, MemoryTombstoneStore, type EpistemicRecallEvaluation, type EpistemicRecallStatus, type MemoryTombstoneEntry } from './tombstone-abstention.ts'
 export { AssociativeGraphIndex, consolidateEpisodicCluster, extractAssociativeAnchors, MAX_ANCHOR_DEGREE, mergeAssociativeScoredHits, packMemoryContextByBudget, type AssociativeRecallHit, type ConsolidatedSemanticDraft, type PackedBudgetEntry } from './associative-consolidation.ts'
-export { applyReuseReinforcement, buildTemporalEvolveBounds, classifyReusableKind, computeEffectiveTier, computeReusableRecallBoost, describeEvolutionPrimitive, evaluateMemoryValue, evaluateShortTermPromotion, isLowSignalMemoryChatter, resolveMemoryConflict, scopeSpecificityRank, selectExpiredShortTermIds, SHORT_TERM_PROMOTION_REUSE_THRESHOLD, type ConflictArbitrationResult, type MemoryValueCandidateInput } from './memory-governance.ts'
+export { applyReuseReinforcement, buildTemporalEvolveBounds, classifyReusableKind, computeEffectiveTier, computeReusableRecallBoost, describeEvolutionPrimitive, evaluateMemoryValue, evaluateShortTermPromotion, isLowSignalMemoryChatter, isSilentComplianceBehavioralRecord, resolveMemoryConflict, scopeSpecificityRank, selectExpiredShortTermIds, SHORT_TERM_PROMOTION_REUSE_THRESHOLD, type ConflictArbitrationResult, type MemoryValueCandidateInput } from './memory-governance.ts'
+export { isTrivialPreRecallQuery, normalizePetDigestCacheKey, shouldRunPreStepRecall } from './index-prestep-helpers.ts'
 export { applyConflictResolutionInDocument, planConsolidationCandidateGate, requiresConsolidationConflictDraft, type ConsolidationGatePlan } from './memory-governance-ops.ts'
 export { analyzeCausalBeliefRipple, type CausalRippleAlert, type CausalRippleClassification, type CausalRippleNodeAssessment, type CausalRippleReport, type CausalRippleSuggestedAction, type RippleRepairProposal } from './causal-belief-ripple.ts'
-export { detectProspectiveIntent, formatProspectiveReminderBlock, matchProspectiveTriggers, ProspectiveMemoryStore, type CreateProspectiveTriggerInput, type DetectedProspectiveIntent, type ProspectiveCadence, type ProspectiveMatchContext, type ProspectiveStatus, type ProspectiveTrigger, type ProspectiveTriggerMatch, type ProspectiveTriggerType } from './prospective-memory.ts'
+export { detectProspectiveIntent, formatProspectiveReminderBlock, matchProspectiveTriggers, normalizeCommitmentKey, ProspectiveMemoryStore, type CreateProspectiveTriggerInput, type DetectedProspectiveIntent, type ProspectiveCadence, type ProspectiveMatchContext, type ProspectiveStatus, type ProspectiveTrigger, type ProspectiveTriggerMatch, type ProspectiveTriggerType } from './prospective-memory.ts'
 export { MemoryV3Companion, type PreStepV3Enrichment } from './v3-companion.ts'
 export {
   BudgetLedger, budgetDynamicPreStepBlocks, configureBackgroundBudgetLedger, configureTurnDynamicTokenBudget,
@@ -244,11 +260,6 @@ const LENS_POLICY_BLOCKS: Record<SessionMemoryLens, string> = {
   full: '<memory_policy>\n用户已恢复当前会话的完整记忆模式，可正常参考适用范围内的长期记忆。\n</memory_policy>',
 }
 
-const TRIVIAL_PRE_RECALL_QUERIES = new Set([
-  '继续', '继续吧', '好的', '好', '嗯', '嗯嗯', '行', '是的', '对', '收到', '谢谢', '可以',
-  'ok', 'okay', 'yes', 'yep', 'sure', 'continue', 'go on', 'thanks', 'thx', 'nice', 'cool',
-])
-
 type SubagentProjection = {
   readonly rootSessionId: SessionId
   snapshotInjected: boolean
@@ -266,11 +277,6 @@ type VisibleSeqsCacheEntry = {
 }
 type TurnAdoptionSignal = { turn: number; readonly assistantParts: string[]; readonly toolArgParts: string[] }
 
-function isTrivialPreRecallQuery(text: string): boolean {
-  const normalized = text.trim().replaceAll(/[。，,！!？?.…~～\s]+$/gu, '').toLowerCase()
-  return normalized.length < 2 || TRIVIAL_PRE_RECALL_QUERIES.has(normalized)
-}
-
 function joinNonCompanionText(content: readonly { readonly type: string; readonly text?: string }[]): string | undefined {
   const joined = content
     .filter((b): b is { readonly type: 'text'; readonly text: string } => b.type === 'text' && typeof b.text === 'string')
@@ -282,84 +288,47 @@ function readMessageId(raw: unknown): string | undefined {
   return typeof raw === 'string' && raw.length > 0 ? raw : undefined
 }
 
+interface LaunchEnvReader {
+  get(name: string): { readonly value?: unknown } | undefined
+}
+interface VolatileValueGetter {
+  get(): unknown
+}
+interface CompanionSilentProvider {
+  silent(): boolean
+}
+function isLaunchEnvReader(value: unknown): value is LaunchEnvReader {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+function isVolatileValueGetter(value: unknown): value is VolatileValueGetter {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+function isCompanionSilentProvider(value: unknown): value is CompanionSilentProvider {
+  return typeof value === 'object' && value !== null && 'silent' in value && typeof value.silent === 'function'
+}
+
 function readLaunchEnv(ctx: Context, envName: string): string | undefined {
   const launchEnv: unknown = (ctx as { get(key: string): unknown }).get('launchEnvironment')
-  if (typeof launchEnv !== 'object' || launchEnv === null) return undefined
-  const getFn: unknown = Reflect.get(launchEnv, 'get')
-  if (typeof getFn !== 'function') return undefined
-  const entry: unknown = Reflect.apply(getFn, launchEnv, [envName])
-  if (typeof entry !== 'object' || entry === null) return undefined
-  const value: unknown = Reflect.get(entry, 'value')
-  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+  if (!isLaunchEnvReader(launchEnv)) return undefined
+  const entry = launchEnv.get(envName)
+  if (entry === undefined) return undefined
+  return typeof entry.value === 'string' && entry.value.trim().length > 0 ? entry.value : undefined
 }
 
 function resolveRecallStrategy(config: Config): MemoryRecallStrategy {
   const raw: unknown = config.recallStrategy
-  const value: unknown = typeof raw === 'object' && raw !== null && 'get' in raw && typeof raw.get === 'function'
-    ? Reflect.apply(raw.get, raw, []) : raw
+  const value: unknown = isVolatileValueGetter(raw) ? raw.get() : raw
   return value === 'model-first' || value === 'embedding-only' || value === 'lexical' ? value : 'lexical'
 }
 
 function isCompanionSilent(ctx: Context): boolean {
   const svc: unknown = (ctx as { get(key: string): unknown }).get('avenloCompanion')
-  if (typeof svc !== 'object' || svc === null) return false
-  const silentFn: unknown = Reflect.get(svc, 'silent')
-  return typeof silentFn === 'function' && Reflect.apply(silentFn, svc, []) === true
+  return isCompanionSilentProvider(svc) && svc.silent()
 }
 
 function findLiveRoot(ctx: Context, sessionId: SessionId): Agent | undefined {
   const agents = ctx.get('agents')
   return agents?.roots().find(c => c.session.id === sessionId && isLiveNonSubagentRoot(agents, c))
-}
-
-function renderVoiceAndRecentForSession(ctx: Context, store: MemoryStore, sessionId: string, visible: ReadonlySet<number>): string {
-  const agents = ctx.get('agents')
-  const agent = agents?.list().find(candidate => candidate.session.id === sessionId)
-  if (agent === undefined || !isLiveNonSubagentRoot(agents, agent)) return ''
-  try {
-    const view = store.applySessionPolicyToView(memoryView(ctx, agent.session.id))
-    const maxTotalChars = 1200, maxTotalBytes = 3600
-    const summary = store.renderVoiceSummary(view, 10, 900)
-    const sepChars = summary.length > 0 ? 1 : 0
-    const remainingChars = maxTotalChars - summary.length - sepChars
-    if (remainingChars <= 0) return summary.slice(0, maxTotalChars)
-    const summaryBytes = Buffer.byteLength(summary, 'utf8')
-    const remainingBytes = Math.max(0, Math.min(maxTotalBytes - summaryBytes - sepChars, remainingChars * 3))
-    const renderOpts = { excludeDomains: ['project', 'study'] as const }
-    let recent = remainingBytes > 0 ? store.renderRecent(agent.session.id, visible, view, remainingBytes, renderOpts) : ''
-    if (recent.length > remainingChars) {
-      const scaled = Math.min(remainingBytes - 1, Math.floor((Buffer.byteLength(recent, 'utf8') * remainingChars) / recent.length))
-      recent = scaled > 0 ? store.renderRecent(agent.session.id, visible, view, scaled, renderOpts) : ''
-      if (recent.length > remainingChars) recent = store.renderRecent(agent.session.id, visible, view, remainingChars, renderOpts)
-    }
-    return [summary, recent].filter(Boolean).join('\n')
-  } catch (error) {
-    ctx.logger.debug('avenlo-memory: renderForSession degraded (%s): %s', sessionId, error)
-    return ''
-  }
-}
-
-function seedForkSubagentPrivacy(
-  ctx: Context, store: MemoryStore, rootSessionId: SessionId, rootCoreProjections: Map<SessionId, RootCoreProjection>,
-  inheritedEventCount: number, seededProjectedIds: Set<MemoryId>,
-): boolean {
-  if (inheritedEventCount <= 0) return false
-  try {
-    const rootApproved = store.listApproved(memoryView(ctx, rootSessionId))
-    const rootProj = rootCoreProjections.get(rootSessionId)
-    const relevantRows = rootProj?.baselineCommitted === true && !rootProj.hasUntrackedHistoryRecall
-      ? rootApproved.filter(row => rootProj.deliveredCoreIds.has(row.id) || rootProj.deliveredRecalledIds.has(row.id))
-      : rootApproved
-    let inheritedPrivacy = false
-    for (const row of relevantRows) {
-      seededProjectedIds.add(row.id)
-      if ((row.domain ?? 'daily') === 'daily' || needsSensitiveConfirmation(row.text, row.source.detail)) inheritedPrivacy = true
-    }
-    return inheritedPrivacy
-  } catch (error) {
-    ctx.logger.debug('avenlo-memory: fork subagent privacy view unavailable (%s): %s', rootSessionId, error)
-    return true
-  }
 }
 
 /**
@@ -389,7 +358,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     inFlightTasks.add(tracked)
     return task
   }
-  const lifecycle: { store?: MemoryStore; abortSessionControllers?: () => void; clearPluginState?: () => void } = {}
+  const lifecycle: {
+    coreDb?: AvenloCoreDbService
+    store?: MemoryStore
+    abortSessionControllers?: () => void
+    clearPluginState?: () => void
+  } = {}
   const isLifetimeDisposed = (): boolean => lifetime.signal.aborted
   let teardownPromise: Promise<void> | undefined
   const abortTimersAndLifetime = (): void => {
@@ -418,6 +392,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         await lifecycle.store.idle()
         lifecycle.store.close()
       }
+      lifecycle.coreDb?.close()
     })()
     return teardownPromise
   }
@@ -431,16 +406,27 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     readRemoteKey: settings => readRemoteEmbeddingKey(settings, ctx.get('credentials'), process.env, n => readLaunchEnv(ctx, n)),
   })
   const digestSubscribers = new Set<(items: readonly MemoryPetDigestItem[]) => void>()
-  let cachedDigest: { readonly items: readonly MemoryPetDigestItem[]; readonly builtAt: number; readonly nextStaleAt: number } | undefined
+  type CachedPetDigestEntry = {
+    readonly items: readonly MemoryPetDigestItem[]
+    readonly builtAt: number
+    readonly nextStaleAt: number
+    readonly storeRevision: string
+  }
+  const MAX_PET_DIGEST_CACHE_KEYS = 16
+  const DEFAULT_PET_DIGEST_KEY = normalizePetDigestCacheKey()
+  const cachedDigests = new Map<string, CachedPetDigestEntry>()
+  let lastNotifiedDigestRevision: string | undefined
   const refreshDigest = () => {
-    if (lifetime.signal.aborted) {
-      cachedDigest = { items: [], builtAt: Date.now(), nextStaleAt: Number.POSITIVE_INFINITY }
-      return
-    }
+    if (lifetime.signal.aborted) { cachedDigests.clear(); return }
+    const storeRevision = store.getPetDigestRevision()
+    if (storeRevision === lastNotifiedDigestRevision) return
+    lastNotifiedDigestRevision = storeRevision
+    cachedDigests.clear()
     const now = Date.now()
-    cachedDigest = { builtAt: now, ...store.getPetDigestSnapshot(now) }
+    const defaultEntry: CachedPetDigestEntry = { builtAt: now, storeRevision, ...store.getPetDigestSnapshot(now) }
+    touchLruMap(cachedDigests, DEFAULT_PET_DIGEST_KEY, defaultEntry, MAX_PET_DIGEST_CACHE_KEYS)
     for (const listener of [...digestSubscribers]) {
-      try { listener(cachedDigest.items) } catch (listenerError) {
+      try { listener(defaultEntry.items) } catch (listenerError) {
         ctx.logger.debug('avenlo-memory: digest subscriber isolated error: %s', listenerError)
       }
     }
@@ -529,8 +515,54 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     }
   }
 
+  const coreDbPath = dshHomePath('avenlo', 'avenlo-core.sqlite')
+  const coreDb = openCoreDb(coreDbPath)
+  lifecycle.coreDb = coreDb
+
+  const handleMemoryChanged = (detail: { readonly kind: MemoryDomainChangeKind; readonly affectedIds?: readonly MemoryId[] }) => {
+    if (lifetime.signal.aborted) return
+    const affectedSet = new Set<MemoryId>(detail.affectedIds ?? [])
+    for (const proj of subagentProjections.values()) {
+      for (const id of proj.projectedIds) {
+        if (!affectedSet.has(id) && store.get(id) !== undefined) continue
+        proj.projectedIds.delete(id); proj.invalidatedIds.add(id)
+        if (detail.kind === 'forget') proj.revokedByForget.add(id)
+      }
+    }
+    for (const rootProj of rootCoreProjections.values()) {
+      for (const id of rootProj.deliveredCoreIds) {
+        if (!affectedSet.has(id) && store.get(id) !== undefined) continue
+        const isUndoRestore = (detail.kind === 'undo' || detail.kind === 'revert') && store.findActiveReplacement(id) !== undefined
+        if (affectedSet.has(id) || isUndoRestore || !rootProj.invalidatedKinds.has(id)) {
+          rootProj.invalidatedKinds.set(id, detail.kind)
+        }
+      }
+    }
+    if (affectedSet.size > 0 && (detail.kind === 'correct' || detail.kind === 'forget')) {
+      const matchedRecalled = new Set<MemoryId>()
+      for (const hitSet of recentSearchHitsBySession.values()) {
+        for (const id of affectedSet) if (hitSet.delete(id)) matchedRecalled.add(id)
+      }
+      for (const helpfulSet of turnHelpfulCandidates.values()) {
+        for (const id of affectedSet) helpfulSet.delete(id)
+      }
+      if (matchedRecalled.size > 0) {
+        const feedbackKind = detail.kind === 'forget' ? 'noise_dismissed' : 'correction_after_recall'
+        store.recordRetrievalFeedback({ kind: feedbackKind, recordIds: [...matchedRecalled] })
+      }
+    }
+    refreshDigest()
+    if (detail.kind === 'correct') scheduleModelIndexWarmup()
+    ctx.emit('avenlo/memory-changed', detail)
+  }
+  const handleMemoryUpdated = (detail: { readonly kind: 'remember' | 'approve' | 'preference' }) => {
+    if (lifetime.signal.aborted) return
+    refreshDigest()
+    if (detail.kind === 'remember' || detail.kind === 'approve') { scheduleVectorWarmup(); scheduleModelIndexWarmup() }
+    ctx.emit('avenlo/memory-updated', detail)
+  }
   const store = await MemoryStore.open(
-    dshHomePath('avenlo', 'memory'), config,
+    coreDbPath, config,
     (sessionId) => {
       lifetime.signal.throwIfAborted()
       const agents = ctx.get('agents')
@@ -545,54 +577,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
       return memoryView(ctx, sessionId)
     },
-    (detail) => {
-      if (lifetime.signal.aborted) return
-      const affectedSet = new Set<MemoryId>(detail.affectedIds ?? [])
-      for (const proj of subagentProjections.values()) {
-        for (const id of proj.projectedIds) {
-          if (!affectedSet.has(id) && store.get(id) !== undefined) continue
-          proj.projectedIds.delete(id); proj.invalidatedIds.add(id)
-          if (detail.kind === 'forget') proj.revokedByForget.add(id)
-        }
-      }
-      for (const rootProj of rootCoreProjections.values()) {
-        for (const id of rootProj.deliveredCoreIds) {
-          if (!affectedSet.has(id) && store.get(id) !== undefined) continue
-          const isUndoRestore = (detail.kind === 'undo' || detail.kind === 'revert') && store.findActiveReplacement(id) !== undefined
-          if (affectedSet.has(id) || isUndoRestore || !rootProj.invalidatedKinds.has(id)) {
-            rootProj.invalidatedKinds.set(id, detail.kind)
-          }
-        }
-      }
-      if (affectedSet.size > 0 && (detail.kind === 'correct' || detail.kind === 'forget')) {
-        const matchedRecalled = new Set<MemoryId>()
-        for (const hitSet of recentSearchHitsBySession.values()) {
-          for (const id of affectedSet) if (hitSet.delete(id)) matchedRecalled.add(id)
-        }
-        for (const helpfulSet of turnHelpfulCandidates.values()) {
-          for (const id of affectedSet) helpfulSet.delete(id)
-        }
-        if (matchedRecalled.size > 0) {
-          store.recordRetrievalFeedback({
-            kind: detail.kind === 'forget' ? 'noise_dismissed' : 'correction_after_recall',
-            recordIds: [...matchedRecalled],
-          })
-        }
-      }
-      refreshDigest()
-      if (detail.kind === 'correct') scheduleModelIndexWarmup()
-      ctx.emit('avenlo/memory-changed', detail)
-    },
-    (detail) => {
-      if (lifetime.signal.aborted) return
-      refreshDigest()
-      if (detail.kind === 'remember' || detail.kind === 'approve') { scheduleVectorWarmup(); scheduleModelIndexWarmup() }
-      ctx.emit('avenlo/memory-updated', detail)
-    },
-    resolveEmbedding,
+    handleMemoryChanged, handleMemoryUpdated, resolveEmbedding,
     () => { if (!lifetime.signal.aborted) refreshDigest() },
-  )
+    { coreDb, cardsExportDir: dshHomePath('avenlo', 'memory') },
+  ).catch((error: unknown) => { ctx.logger.error('avenlo-memory: startup failed (%s): %s', coreDbPath, error); throw error })
   lifecycle.store = store
+  ctx.provide('avenloCoreDb', coreDb)
+  const unsubDigestRevisions = store.subscribeRevisions(() => { if (!lifetime.signal.aborted) refreshDigest() })
+  lifetime.signal.addEventListener('abort', unsubDigestRevisions, { once: true })
+  attachMemoryDomainSync({ coreDb, store, signal: lifetime.signal, instanceId: store.instanceId,
+    onSynced: refreshDigest, onMemoryChanged: handleMemoryChanged, onMemoryUpdated: handleMemoryUpdated })
   lifetime.signal.throwIfAborted()
   store.setRecallStrategyResolver(getRecallStrategy)
   store.setDebugLogger((message, ...args) => { ctx.logger.debug(message, ...args) })
@@ -641,7 +635,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (questions === undefined) throw new Error('NO_PROVIDER: 当前运行组合没有用户问答提供方，草稿保持未批准。')
     return questions.ask(request)
   })
-  bindBudgetLedgerOwner(ctx, getOrCreateStoreBudgetLedger(dshHomePath('avenlo', 'memory')))
+  bindBudgetLedgerOwner(ctx, getOrCreateStoreBudgetLedger(coreDbPath))
   const visibleSeqsCache = new WeakMap<Agent['session'], VisibleSeqsCacheEntry>()
   const getVisibleSeqs = (session: Agent['session']): ReadonlySet<number> => {
     const { nodes, replaceGeneration } = session.surface
@@ -662,6 +656,29 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (lifetime.signal.aborted) return ''
       const agent = ctx.get('agents')?.list().find(candidate => candidate.session.id === sessionId)
       return agent === undefined ? '' : renderVoiceAndRecentForSession(ctx, store, sessionId, getVisibleSeqs(agent.session))
+    },
+    getSessionLens: (sessionId: string): SessionMemoryLens => {
+      const trimmed = sessionId.trim()
+      if (lifetime.signal.aborted || trimmed.length === 0) return 'full'
+      const sid = SessionId(trimmed)
+      try {
+        return store.applySessionPolicyToView(memoryView(ctx, sid)).lens ?? 'full'
+      } catch (error) {
+        ctx.logger.debug('avenlo-memory: getSessionLens fallback (%s): %s', trimmed, error)
+        return store.getSessionPolicy(sid).lens
+      }
+    },
+    hasLiveMemory: (memoryId: string): boolean => !lifetime.signal.aborted && store.hasLiveMemory(memoryId),
+    classifyMemoryIds: (ids: readonly string[]) => {
+      const liveIds = new Set<string>(), missingIds = new Set<string>()
+      if (lifetime.signal.aborted) return { liveIds, missingIds }
+      for (const rawId of ids) {
+        const trimmed = rawId.trim()
+        if (trimmed.length === 0) continue
+        if (store.hasLiveMemory(trimmed)) liveIds.add(trimmed)
+        else missingIds.add(trimmed)
+      }
+      return { liveIds, missingIds }
     },
   })
 
@@ -691,18 +708,23 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   ctx.provide('avenloMemoryDigest', {
     getPetDigest: (now = Date.now(), options?: MemoryPetDigestOptions) => {
       if (lifetime.signal.aborted) return []
+      store.syncIfStaleOnDiskSyncReadOnly()
       const safeNow = Number.isFinite(now) ? now : Date.now()
-      if (options !== undefined) return store.getPetDigest(safeNow, options)
-      if (cachedDigest === undefined || safeNow >= cachedDigest.nextStaleAt || safeNow < cachedDigest.builtAt) {
-        cachedDigest = { builtAt: safeNow, ...store.getPetDigestSnapshot(safeNow) }
+      const cacheKey = normalizePetDigestCacheKey(options)
+      const storeRevision = store.getPetDigestRevision()
+      let entry = cachedDigests.get(cacheKey)
+      if (entry === undefined || entry.storeRevision !== storeRevision || safeNow >= entry.nextStaleAt || safeNow < entry.builtAt) {
+        entry = { builtAt: safeNow, storeRevision, ...store.getPetDigestSnapshot(safeNow, options) }
       }
-      return cachedDigest.items
+      touchLruMap(cachedDigests, cacheKey, entry, MAX_PET_DIGEST_CACHE_KEYS)
+      return entry.items
     },
     subscribe: (listener) => {
       if (lifetime.signal.aborted) return () => {}
       digestSubscribers.add(listener)
       return () => { digestSubscribers.delete(listener) }
     },
+    recallOwnerGlobal: (query, limit, options) => (lifetime.signal.aborted ? [] : recallOwnerGlobalMemories(store, query, limit, options)),
   })
   ctx.provide('avenloMemoryConsolidate', {
     hasUnconsolidatedCues: (sessionId?: string) => (lifetime.signal.aborted ? false : store.getCueStatus(sessionId).count > 0),
@@ -723,7 +745,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }))
     },
     recordEphemeralCue: async (payload) => {
-      if (isLifetimeDisposed()) return undefined
+      if (isLifetimeDisposed() || (typeof payload.sessionId === 'string' && isSkydiveCueSession(payload.sessionId))) return undefined
       const added = await trackInFlight(store.recordEphemeralCue(payload, lifetime.signal))
       if (added !== undefined && !isLifetimeDisposed()) refreshDigest()
       return added
@@ -943,7 +965,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     let rawRecalledIds: readonly MemoryId[] = []
     let budgeted = budgetDynamicPreStepBlocks<MemoryId>({ coreUpdateBlock, recalledBlock: '' })
     let recalledBudgetDroppedAll = false
-    if (currentLens !== 'incognito' && latestUserText.length > 0 && !isTrivialPreRecallQuery(latestUserText)) {
+    if (shouldRunPreStepRecall(currentLens, latestUserText)) {
       const recallQuery = priorUserTexts.length > 0 && latestUserText.length < 180
         ? `${latestUserText} ${priorUserTexts.reverse().join(' ')}`.slice(0, 400) : latestUserText
       const combinedSignal = AbortSignal.any([signal, lifetime.signal])
@@ -989,7 +1011,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
         ? store.renderDueStudyContext(view, 3) : ''
     }
-    if (currentLens !== 'incognito' && latestUserText.length > 0) {
+    if (shouldRunPreStepRecall(currentLens, latestUserText)) {
       const directHits = v3HitIds.map(id => store.get(id, view)).filter((rec): rec is MemoryRecord => rec !== undefined)
       const gateHits = directHits.length > 0
         ? directHits
@@ -1088,8 +1110,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   }
   lifecycle.clearPluginState = () => {
     for (const c of sessionCollections) c.clear()
-    digestSubscribers.clear(); causalTracker.clear(); pendingMutatingToolCalls.clear(); pendingToolCues.clear()
-    trustedRelayMsgIds.clear(); subagentProjections.clear(); anchoredWorkspacePaths.clear()
+    cachedDigests.clear(); digestSubscribers.clear(); causalTracker.clear(); pendingMutatingToolCalls.clear()
+    pendingToolCues.clear(); trustedRelayMsgIds.clear(); subagentProjections.clear(); anchoredWorkspacePaths.clear()
   }
 
   ctx.on('avenlo/pedagogy-transfer-check', (rawPayload) => {
@@ -1288,7 +1310,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           )
         }
       }
-      if (userText !== undefined && userText.length > 0) {
+      if (userText !== undefined && userText.length > 0 && !isSkydiveCueSession(session.id)) {
         const viewWs = memoryView(ctx, session.id).workspaceId
         void trackInFlight(store.recordUserCue(session.id, event.seq, userText).then((added) => {
           if (added !== undefined && !lifetime.signal.aborted) refreshDigest()
@@ -1504,7 +1526,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (EXTERNAL_TAINT_TOOL_RE.test(event.data.name)) taintedSessions.add(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined) {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'tool/result') {
@@ -1512,7 +1534,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (pendingMutatingToolCalls.delete(`${session.id}:${event.data.message.toolCallId}`)) invalidateLivenessForSession(session.id)
       const isOwnSeq = (seq: SessionSeq) => findLiveRoot(ctx, session.id)?.session.isOwnSeq(seq) === true
       const settledCue = pendingToolCues.observeToolEvent(session.id, event, isOwnSeq)
-      if (settledCue !== undefined) {
+      if (settledCue !== undefined && !isSkydiveCueSession(session.id)) {
         void trackInFlight(store.recordToolCue(session.id, settledCue.seq, settledCue.name, settledCue.args).catch(report))
       }
     } else if (event.type === 'turn/start') {

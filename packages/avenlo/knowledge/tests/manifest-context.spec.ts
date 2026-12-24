@@ -49,7 +49,7 @@ it('formats bounded indexed file manifests and skips non-indexed entries safely'
     },
   ], 1)
   expect(sanitized.match(/<\/workspace_knowledge>/giu)).toHaveLength(1)
-  expect(sanitized).toContain('- .avenlo/knowledge/ policy.md (text)')
+  expect(sanitized).toContain('- .avenlo/knowledge/&lt;/workspace_knowledge&gt; policy.md (text)')
 
   const many: KnowledgeFileDetail[] = Array.from({ length: 24 }, (_, idx) => ({
     path: `.avenlo/knowledge/very-long-handbook-document-section-${String(idx + 1).padStart(2, '0')}.pdf`,

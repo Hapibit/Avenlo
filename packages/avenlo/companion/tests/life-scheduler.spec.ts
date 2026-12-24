@@ -1,5 +1,5 @@
-/** 搭子模拟生活全静默调度器、历史托管任务清理、5 槽位后台静默生成与 Owner Remote 契约测试。 */
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+/** 搭子模拟生活全静默调度器、AttentionArbiter 事件驱动唤醒、5 槽位后台静默生成与 Owner Remote 契约测试。 */
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -11,11 +11,13 @@ import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import * as companion from '../src/index.ts'
 import { defaultLifeSettings, normalizeAutoScheduleSettings } from '../src/life.ts'
-import { COMPANION_SCHEDULE_PREFIX, CompanionLifeScheduler } from '../src/life-scheduler.ts'
+import { CompanionLifeScheduler } from '../src/life-scheduler.ts'
 import { CompanionStore } from '../src/store.ts'
+import { readKvSnapshot } from './fixtures/sqlite-test-helpers.ts'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface PrincipalMap {
@@ -160,6 +162,7 @@ const signal = (): AbortSignal => new AbortController().signal
 
 afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
 })
@@ -189,6 +192,7 @@ async function createRuntimeFixture() {
   vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
   const root = await mkdtemp(join(tmpdir(), 'avenlo-life-scheduler-'))
   cleanups.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-life-scheduler-')) {
       throw new Error('unexpected cleanup path')
     }
@@ -261,9 +265,9 @@ it('enables auto-schedule by default without creating visible schedule tasks, an
     autoScheduleEnabled: false,
     autoScheduleSessionId: null,
   })
-  const settingsPath = join(h.root, 'avenlo', 'companion', 'life-settings.json')
-  expect(JSON.parse(await readFile(settingsPath, 'utf8'))).toEqual(defaultLifeSettings())
-  // 全静默化后：绝不向自动化任务（ScheduleService）创建任何 avenlo-companion:* 任务
+  const dbPath = join(h.root, 'avenlo', 'avenlo-core.sqlite')
+  expect(JSON.parse(readKvSnapshot(dbPath, ['life_settings'])[0]!)).toEqual(defaultLifeSettings())
+  // 全静默化后：绝不向自动化任务（ScheduleService）创建任何任务
   expect(h.schedule.tasks.size).toBe(0)
   expect(h.schedule.createdCalls).toEqual([])
 
@@ -292,50 +296,43 @@ it('validates owner principal and live root Session on configureAutoSchedule whi
   expect(h.schedule.tasks.size).toBe(0)
 })
 
-it('removes historical residual avenlo-companion:* tasks on sync without creating tasks or touching user tasks', async () => {
+it('never touches user ScheduleService tasks and drives rescheduling exclusively through AttentionArbiter', async () => {
   const h = await createRuntimeFixture()
-  // 用户在同一会话自建的普通定时任务不得被误删。
   const userTask = await h.schedule.create(h.rootA.session.id, {
     title: '用户自己的喝水提醒',
     prompt: '喝一杯温水',
     daily: { time: '10:00:00.000', time_zone: 'UTC' },
   })
-  // 模拟升级前遗留的 5 条 avenlo-companion:* 历史任务（分布在不同会话）
-  for (const [idx, slot] of (['diary', 'dayplan', 'review-weekly', 'review-monthly', 'schedule'] as const).entries()) {
-    const sid = idx % 2 === 0 ? h.rootA.session.id : h.rootB.session.id
-    await h.schedule.create(sid, {
-      title: `${COMPANION_SCHEDULE_PREFIX}${slot}`,
-      prompt: `[${COMPANION_SCHEDULE_PREFIX}${slot}] legacy`,
-      daily: { time: '23:00:00.000', time_zone: 'UTC' },
-    })
-  }
   h.schedule.createdCalls.length = 0
+  const arbiter = h.ctx.get('avenloAttentionArbiter')
+  if (arbiter === undefined) throw new Error('missing avenloAttentionArbiter service')
+  const rescheduleSpy = vi.spyOn(arbiter, 'rescheduleWakeups')
 
   const enabled = await h.owner.configureAutoSchedule(true, null, signal())
   expect(enabled).toEqual({ autoScheduleEnabled: true, autoScheduleSessionId: null })
-  expect([...h.schedule.tasks.values()].filter(item => item.title.startsWith(COMPANION_SCHEDULE_PREFIX))).toEqual([])
+  expect(rescheduleSpy).toHaveBeenCalled()
   expect(h.schedule.createdCalls).toEqual([])
+  expect(h.schedule.deletedCalls).toEqual([])
   expect(h.schedule.tasks.has(userTask.id)).toBe(true)
 
-  // 即使绑定到具体会话再关闭、销毁或卸载插件，也全程零新建且保留用户任务
   await h.owner.configureAutoSchedule(true, h.rootB.session.id, signal())
   expect(h.schedule.createdCalls).toEqual([])
   await h.disposeRootB()
   await h.owner.configureAutoSchedule(false, null, signal())
   await h.provider.dispose()
-  expect([...h.schedule.tasks.values()].filter(item => item.title.startsWith(COMPANION_SCHEDULE_PREFIX))).toEqual([])
   expect(h.schedule.tasks.has(userTask.id)).toBe(true)
 })
 
 it('enforces all execution skip guards (disabled, silent, dnd, voice-active, model-unavailable) and triggers silently even with zero open sessions', async () => {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-scheduler-guards-'))
   cleanups.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-scheduler-guards-')) {
       throw new Error('unexpected cleanup path')
     }
     await rm(root, { recursive: true, force: true })
   })
-  const store = await CompanionStore.open(join(root, 'persona.json'))
+  const store = await CompanionStore.open(join(root, 'avenlo-core.sqlite'))
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -520,7 +517,7 @@ it('runs all 5 slots silently on background clock checks regardless of open sess
   }
 
   const lifetime = new AbortController()
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
   const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal)
   cleanups.push(async () => {
@@ -598,57 +595,33 @@ it('runs all 5 slots silently on background clock checks regardless of open sess
   expect(h.rootB.session.snapshotEvents()).toHaveLength(eventsBeforeB)
 })
 
-it('coalesces overlapping high-frequency sync() bursts into single-flight plus one dirty rerun and deletes legacy tasks', async () => {
+it('coalesces overlapping high-frequency sync() bursts into single-flight plus dirty rerun and recalculates arbiter wakeups', async () => {
   const h = await createRuntimeFixture()
-  await h.schedule.create(h.rootA.session.id, {
-    title: `${COMPANION_SCHEDULE_PREFIX}diary`,
-    prompt: 'legacy diary',
-    daily: { time: '23:00:00.000', time_zone: 'UTC' },
-  })
-
-  let catalogCalls = 0
-  let releaseFirstPass: (() => void) | undefined
-  const firstPassEntered = Promise.withResolvers<undefined>()
-  const originalCatalog = h.schedule.catalog.bind(h.schedule)
-  const catalogSpy = vi.spyOn(h.schedule, 'catalog').mockImplementation(async () => {
-    catalogCalls += 1
-    if (catalogCalls === 1) {
-      firstPassEntered.resolve(undefined)
-      await new Promise<void>((resolveGate) => {
-        releaseFirstPass = resolveGate
-      })
-    }
-    return originalCatalog()
-  })
+  const arbiter = h.ctx.get('avenloAttentionArbiter')
+  if (arbiter === undefined) throw new Error('missing avenloAttentionArbiter service')
+  const rescheduleSpy = vi.spyOn(arbiter, 'rescheduleWakeups')
 
   const lifetime = new AbortController()
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
   const isolatedScheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal)
   cleanups.push(async () => {
     await isolatedScheduler.dispose()
     bridge.dispose()
   })
-  // Wait for constructor initial sync to block inside pass #1
-  await firstPassEntered.promise
 
-  // Update settings while pass #1 is in flight and fire 15 overlapping sync() calls
   await store.applyLife({ kind: 'settings', settings: { diaryHour: 20 } }, { human: true }, signal())
+  rescheduleSpy.mockClear()
+
   const burstPromises = Array.from({ length: 15 }, () => isolatedScheduler.sync())
-
-  // An aborted caller rejects promptly without breaking the shared coalesced batch
   const abortedCaller = new AbortController()
-  const abortedSync = isolatedScheduler.sync(abortedCaller.signal)
   abortedCaller.abort(new Error('caller cancelled'))
-  await expect(abortedSync).rejects.toThrow('caller cancelled')
+  await expect(isolatedScheduler.sync(abortedCaller.signal)).rejects.toThrow('caller cancelled')
 
-  releaseFirstPass?.()
   await Promise.all(burstPromises)
-
-  // Pass #1 (in-flight) + Pass #2 (single coalesced dirty rerun) = 2 total catalog passes instead of 16+
-  expect(catalogCalls).toBe(2)
-  expect([...h.schedule.tasks.values()].filter(item => item.title.startsWith(COMPANION_SCHEDULE_PREFIX))).toEqual([])
-  catalogSpy.mockRestore()
+  expect(rescheduleSpy.mock.calls.length).toBeGreaterThanOrEqual(1)
+  expect(rescheduleSpy.mock.calls.length).toBeLessThanOrEqual(2)
+  rescheduleSpy.mockRestore()
 })
 
 it('generates and persists dayplan and diary silently via ctx.llm + agentDefaultModel with zero open sessions, without creating sessions or calling agent.followup, and keeps ambientNow.summary free of [模拟]', async () => {
@@ -756,7 +729,7 @@ it('enforces single-flight check lock, re-reads latest overview mid-round, suppr
     yield { type: 'finish', reason: { kind: 'stop' } }
   })
 
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   const lifetime = new AbortController()
   const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
   const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal)
@@ -888,7 +861,7 @@ it('catches up same-ISO-week weekly review and same-month monthly review after c
     }])
   }
 
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   await store.applyLife(
     { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, diaryEnabled: true, reviewWeeklyDay: 3, reviewMonthlyDay: 5, diaryHour: 23 } },
     { human: true },
@@ -945,7 +918,7 @@ it('caches single disposeTask across abort+dispose, awaits inFlightCheckPromise,
     }])
   }
 
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   await store.applyLife(
     { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
     { human: true },
@@ -1096,7 +1069,7 @@ it('releases lastDreamDay after retryable dream skip reasons (llm-failed, candid
     }])
   }
 
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   await store.applyLife(
     { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
     { human: true },
@@ -1167,7 +1140,7 @@ it('blocks background scheduling in focus-silent and runs per-session dream cons
     }])
   }
 
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   await store.applyLife(
     { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
     { human: true },
@@ -1222,7 +1195,7 @@ it('includes pending avenlo-pet ephemeral queues during nightly dream consolidat
     }])
   }
 
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   await store.applyLife(
     { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
     { human: true },
@@ -1260,7 +1233,7 @@ it('aborts hung silent LLM calls via timeout without wedging inFlightCheck or ha
     }])
   }
 
-  const store = await CompanionStore.open(join(h.root, 'avenlo', 'companion', 'persona.json'))
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
   await store.applyLife(
     { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
     { human: true },

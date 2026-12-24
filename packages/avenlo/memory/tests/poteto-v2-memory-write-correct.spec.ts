@@ -126,7 +126,7 @@ async function createFixture(options: { readonly workspaceId?: string } = {}) {
   }
 
   const openStore = async () => {
-    const store = await MemoryStore.open(join(root, 'avenlo', 'memory'))
+    const store = await MemoryStore.open(join(root, 'avenlo'))
     cleanups.push(async () => { store.close() })
     return store
   }
@@ -540,6 +540,11 @@ describe('Poteto v2: formal memory write & correct root-cause regressions', () =
 
     expect(isRelatedReplacementTarget('我改喝乌龙茶了', '我喜欢喝乌龙茶', drink, opts)).toBe(true)
     expect(isRelatedReplacementTarget('不是杭州而是搬到苏州了', '我现在住在苏州', residence, opts)).toBe(true)
-    expect(isRelatedReplacementTarget('我对坚果和花生都过敏', '我对坚果和花生过敏', allergy, opts)).toBe(true)
+    expect(isRelatedReplacementTarget('我对海鲜过敏', '我对海鲜过敏', allergy, opts)).toBe(false)
+    expect(isRelatedReplacementTarget('我今天确诊了感冒', '我今天确诊了感冒', allergy, opts)).toBe(false)
+    expect(isRelatedReplacementTarget('我改为对海鲜过敏', '我对海鲜过敏', allergy, opts)).toBe(false)
+    expect(isRelatedReplacementTarget('我对坚果和花生都过敏', '我对坚果和花生过敏', allergy, opts)).toBe(false)
+    expect(isRelatedReplacementTarget('我不再对花生过敏了', '我不再对花生过敏了', allergy, opts)).toBe(true)
+    expect(isRelatedReplacementTarget('更正一下，我对坚果和花生都过敏', '我对坚果和花生过敏', allergy, opts)).toBe(true)
   })
 })

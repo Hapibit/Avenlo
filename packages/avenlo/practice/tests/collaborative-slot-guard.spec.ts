@@ -273,6 +273,35 @@ describe('collaborative practice slot guard and handoff leases', () => {
     })).toMatchObject({ valid: false, reason: 'unmarked-protected-file' })
   })
 
+  it('scopes Rust lifetime lexing to .rs files so JS/TS single-quoted strings with quotes do not hide slots', () => {
+    const jsSource = [
+      'const msg = \'hello "world\'',
+      '// AVENLO:HUMAN-START s1',
+      'export const answer = 42',
+      '// AVENLO:HUMAN-END s1',
+    ].join('\n')
+
+    const noPath = practice.inspectFileSlots(jsSource)
+    expect(noPath.malformed).toEqual([])
+    expect(noPath.humanSlots.map(slot => slot.id)).toEqual(['s1'])
+
+    const tsPath = practice.inspectFileSlots(jsSource, { filePath: 'src/app.ts' })
+    expect(tsPath.malformed).toEqual([])
+    expect(tsPath.humanSlots.map(slot => slot.id)).toEqual(['s1'])
+
+    const rustSource = [
+      'pub fn pick<\'a>(x: &\'a str, _y: &\'static str) -> &\'a str {',
+      '    // AVENLO:HUMAN-START s1',
+      '    x',
+      '    // AVENLO:HUMAN-END s1',
+      '}',
+    ].join('\n')
+
+    const rsInspected = practice.inspectFileSlots(rustSource, { filePath: 'src/lib.rs' })
+    expect(rsInspected.malformed).toEqual([])
+    expect(rsInspected.humanSlots.map(slot => slot.id)).toEqual(['s1'])
+  })
+
   it('enforces slot guard, structured block marker, and avenlo_graph_patch protection end-to-end', async () => {
     const h = await createWave2Harness()
     mkdirSync(join(h.workspaceDir, 'src', 'core'), { recursive: true })
@@ -1169,7 +1198,8 @@ describe('collaborative practice slot guard and handoff leases', () => {
     const originalLarge = Buffer.alloc(1_200_000, 0x41)
     writeFileSync(bigPath, originalLarge)
 
-    // 1. Large (>1 MiB) protected file tamper detection detects corruption via streaming SHA-256 without overwriting user disk bytes.
+    // 1. Large (>1 MiB) protected file tamper detection detects corruption via streaming SHA-256
+    // and atomically restores original bytes from the temp spill backup.
     await h.executeTool(practice.PRACTICE_BOUNDARY_TOOL, {
       action: 'protect',
       protectedGlobs: ['**'],
@@ -1177,7 +1207,7 @@ describe('collaborative practice slot guard and handoff leases', () => {
     const largeTamper = await h.executeTool('bash', { command: 'vitest run tests/algo.spec.ts' })
     expect(largeTamper.isError).toBe(true)
     expect(textContent(largeTamper)).toContain('篡改')
-    expect(readFileSync(bigPath)[0]).toBe(0x42)
+    expect(readFileSync(bigPath)[0]).toBe(0x41)
 
     // 2. Under protectedGlobs: ['**'], avenlo_graph_write & avenlo_graph_patch on .graph.json pass, while .ts writes stay blocked.
     const graphWriteOk = await h.executeTool('avenlo_graph_write', {
@@ -1529,5 +1559,41 @@ describe('collaborative practice slot guard and handoff leases', () => {
     expect(writeBlockedOutside.isError).toBe(true)
     expect(textContent(writeBlockedOutside)).toContain('"reason":"scaffold-violation"')
     expect(textContent(writeBlockedOutside)).toContain('AI edits to an existing protected file are only allowed inside AVENLO:AI-START..END slots.')
+  })
+
+  it('avoids comment-directive ReDoS, rejects mismatched END ids regardless of prefix, and checks line length on *ptr code', () => {
+    // P1-4: Linear-time block/HTML TODO(human) directive scanning.
+    for (const spaces of [400, 2_000]) {
+      const startBlock = performance.now()
+      expect(practice.inspectFileSlots(`/* TODO(human)${' '.repeat(spaces)}x`).hasMarkers).toBe(false)
+      expect(performance.now() - startBlock).toBeLessThan(2)
+
+      const startHtml = performance.now()
+      expect(practice.inspectFileSlots(`<!-- TODO(human)${' '.repeat(spaces)}x`).hasMarkers).toBe(false)
+      expect(performance.now() - startHtml).toBeLessThan(2)
+    }
+    expect(practice.inspectFileSlots('/* TODO(human): fill this */').humanSlots).toHaveLength(1)
+    expect(practice.inspectFileSlots('<!-- FIXME( human ): fill this -->').humanSlots).toHaveLength(1)
+
+    // P2-1a: Mismatched END id must error for both auto-ID and explicit human-/ai- prefixed START ids.
+    const autoMismatch = practice.inspectFileSlots('// AVENLO:HUMAN-START\nconst x = 1\n// AVENLO:HUMAN-END wrong-id\n')
+    expect(autoMismatch.malformed.length).toBeGreaterThan(0)
+    const explicitPrefixedMismatch = practice.inspectFileSlots('// AVENLO:HUMAN-START human-foo\nconst x = 1\n// AVENLO:HUMAN-END wrong-id\n')
+    expect(explicitPrefixedMismatch.malformed.length).toBeGreaterThan(0)
+
+    // P2-1b: Pointer dereference lines (`*ptr = ...`) outside block comments must be checked for scaffold line length.
+    const longPtrLine = `*ptr = ${'x'.repeat(130)};`
+    const ptrScaffold = `// AVENLO:HUMAN-START h1\n// todo\n// AVENLO:HUMAN-END h1\n${longPtrLine}\n`
+    const ptrVerdict = practice.validateProtectedFileEdit(undefined, ptrScaffold, {
+      allowScaffold: true,
+      filePath: 'main.c',
+    })
+    expect(ptrVerdict).toMatchObject({ valid: false, reason: 'scaffold-line-too-long' })
+
+    const longCommentInsideBlock = `/*\n * ${'c'.repeat(130)}\n */\n// AVENLO:HUMAN-START h1\n// todo\n// AVENLO:HUMAN-END h1\n`
+    expect(practice.validateProtectedFileEdit(undefined, longCommentInsideBlock, {
+      allowScaffold: true,
+      filePath: 'main.c',
+    }).valid).toBe(true)
   })
 })

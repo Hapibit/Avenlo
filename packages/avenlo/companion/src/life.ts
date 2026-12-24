@@ -43,7 +43,7 @@ export type Review = { kind: 'daily' | 'weekly' | 'monthly'; key: string; text: 
 export type LifeHistoryTarget =
   | { kind: 'diary'; entry: Pick<DiaryEntry, 'id' | 'date' | 'text' | 'moodLabel' | 'createdAt'> }
   | { kind: 'review'; entry: Pick<Review, 'kind' | 'key' | 'text' | 'createdAt'> }
-/** 模拟承诺保留原会话标识及兑现状态。 */
+/** 模拟承诺保留原会话标识及兑现状态，向后兼容持久化语音通话 `callId` 与因果结算水位线。 */
 export type PromiseItem = {
   id: string
   text: string
@@ -54,6 +54,9 @@ export type PromiseItem = {
   createdAt: number
   doneAt: number
   remindedAt: number
+  callId?: string
+  resolvedAt?: number
+  updatedAt?: number
 }
 /** 作息时段可包含半小时；24 仅可作为时段结束。 */
 export type HomeSchedule = {

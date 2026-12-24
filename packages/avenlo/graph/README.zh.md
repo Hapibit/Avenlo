@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`@deepseek-ai/dsh-avenlo-graph` 提供 `.graph.json` 读取、整图写入、结构化增量补丁与节点资料读取工具（`avenlo_graph_read`、`avenlo_graph_write`、`avenlo_graph_patch`、`avenlo_graph_read_material`），导出零依赖 `./compound-layout` DAG 布局引擎，并为根会话维护 `avenlo-graph-selection` 选区投影与画布写盘通知。无工作区会话默认回退至 `$DSH_HOME/avenlo/graphs`。写入在跨进程锁内以 SHA-256 `expected_hash` 校验后原子替换；子代理共享主会话写盘通知且不另建选区域，`avenloGraph` 提供拥有者专属 Remote 读写而不维护独立图数据库。
+`@deepseek-ai/dsh-avenlo-graph` 提供 `.graph.json` 读取、整图写入、结构化增量补丁与节点资料读取工具（`avenlo_graph_read`、`avenlo_graph_write`、`avenlo_graph_patch`、`avenlo_graph_read_material`），导出零依赖 `./compound-layout` DAG 布局引擎与 `./memory-projection` 记忆拓扑投影模块，并为根会话维护 `avenlo-graph-selection` 选区投影与画布写盘通知。无工作区会话默认回退至 `$DSH_HOME/avenlo/graphs`。写入在跨进程锁内以 SHA-256 `expected_hash` 校验后原子替换；子代理共享主会话写盘通知且不另建选区域，`avenloGraph` 提供拥有者专属 Remote 读写而不维护独立图数据库。
 
 ## 目录
 
@@ -78,6 +78,7 @@ kind: "package-reference"
 | [`src/tools.ts`](src/tools.ts) | `avenlo_graph_read`、`avenlo_graph_write`、`avenlo_graph_patch`、`avenlo_graph_read_material`、`defaultGlobalGraphDirectory`、规范 `realpath` 边界校验与带锁原子写 |
 | [`src/patch.ts`](src/patch.ts) | 结构化增量补丁引擎（`MAX_GRAPH_PATCH_OPS = 100`），保留未修改节点、坐标、附件与扩展字段 |
 | [`src/compound-layout.ts`](src/compound-layout.ts) | 零依赖同构复合 DAG 布局引擎（`./compound-layout`），供 Host 工具与前端图工作台共享 |
+| [`src/memory-projection.ts`](src/memory-projection.ts) | 零依赖同构记忆转图视觉投影模块（`./memory-projection`），生成场景/主题复合分组框、CaMeL 信任与新鲜度元数据及确定性排版 |
 | [`src/graph-file.ts`](src/graph-file.ts) | 纯函数 `parseGraphJson` 格式校验（`format`、`version`、`graphType`、节点、边、`sources`、`certainty`） |
 | [`src/selection.ts`](src/selection.ts) | `GraphSelectionRegistry`、字段规范化、12 KiB `pluginState` 域与 32 条写盘事件流 |
 | [`src/selection-types.ts`](src/selection-types.ts) | 选区、图类型、节点形状、边类型与写盘事件的纯 JSON 类型定义 |

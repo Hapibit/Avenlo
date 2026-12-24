@@ -15,16 +15,11 @@ import { z } from 'zod'
 import type { WorkspaceKnowledgeAccess, WorkspaceKnowledgeAccessManager } from './access.ts'
 import { readBailianEmbeddingKey } from './bailian-embedding.ts'
 import { createDiskFileStream } from './disk-file-stream.ts'
-import {
-  normalizeEmbeddingProbeEndpoint,
-  testEmbeddingConnection as probeEmbeddingConnection,
-} from './embedding-probe.ts'
+import { normalizeEmbeddingProbeEndpoint, testEmbeddingConnection as probeEmbeddingConnection } from './embedding-probe.ts'
 import { debugKnowledgeOptionalError, emitKnowledgeRevisionChanged } from './events.ts'
 import { discoverLocalEmbeddingEndpoints } from './local-embedding-discovery.ts'
-import {
-  inspectLocalPdfOcr as inspectLocalPdfOcrDirectories,
-  resolveBundledLocalPdfOcrPaths,
-} from './local-pdf-ocr.ts'
+import { inspectLocalPdfOcr as inspectLocalPdfOcrDirectories, resolveBundledLocalPdfOcrPaths } from './local-pdf-ocr.ts'
+import { EMPTY_ISOLATED_KNOWLEDGE_STORE, readSessionMemoryLens, type SessionMemoryLens } from './memory-lens.ts'
 import {
   readCitationPreview as readCitationPreviewFromStore,
   readSourcePassageFromStore,
@@ -35,23 +30,10 @@ import { verifyRagliteSearch } from './raglite/citations.ts'
 import { isMissing, UnavailableOriginalError } from './raglite/originals.ts'
 import { isPlainRecord, pickDefined } from './shared/utils.ts'
 import type {
-  CitationPreviewRequest,
-  CitationPreviewResult,
-  EmbeddingProbeRequest,
-  EmbeddingProbeResult,
-  KnowledgeFilePage,
-  KnowledgeLibrarySummary,
-  KnowledgeLocalPdfOcrStatus,
-  KnowledgeOcrInspectionResult,
-  KnowledgeSearchFilter,
-  KnowledgeSearchResponse,
-  KnowledgeStatus,
-  KnowledgeSyncSummary,
-  KnowledgeUploadResult,
-  LocalEmbeddingProbeOutcome,
-  RagflowConnectionState,
-  RagflowRuntimeStatus,
-  WorkspaceLibraryBinding,
+  CitationPreviewRequest, CitationPreviewResult, EmbeddingProbeRequest, EmbeddingProbeResult, KnowledgeFilePage,
+  KnowledgeLibrarySummary, KnowledgeLocalPdfOcrStatus, KnowledgeOcrInspectionResult, KnowledgeSearchFilter,
+  KnowledgeSearchResponse, KnowledgeStatus, KnowledgeSyncSummary, KnowledgeUploadResult, LocalEmbeddingProbeOutcome,
+  RagflowConnectionState, RagflowRuntimeStatus, WorkspaceLibraryBinding,
 } from './types.ts'
 import {
   handleKnowledgeUpload, KNOWLEDGE_ORIGINAL_PATH, KNOWLEDGE_REVISION_ID, KNOWLEDGE_UPLOAD_PATH, KnowledgeUploadError,
@@ -118,9 +100,14 @@ interface ResolvedTargetStore {
   readonly libraryId?: string
 }
 
+interface SessionTargetBase {
+  readonly workspaceId: string | undefined
+  readonly lens: SessionMemoryLens
+}
+
 type SessionTarget =
-  | { readonly kind: 'agent'; readonly agent: Agent; readonly store: WorkspaceKnowledgeAccess | null; readonly workspaceId: string | undefined }
-  | { readonly kind: 'session'; readonly sessionId: string; readonly store: WorkspaceKnowledgeAccess; readonly workspaceId: string | undefined }
+  | (SessionTargetBase & { readonly kind: 'agent'; readonly agent: Agent; readonly store: WorkspaceKnowledgeAccess | null })
+  | (SessionTargetBase & { readonly kind: 'session'; readonly sessionId: string; readonly store: WorkspaceKnowledgeAccess })
 
 function isRootOriginRecord(value: unknown): boolean {
   if (!isPlainRecord(value)) return false
@@ -283,27 +270,31 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     if (parsed === null) return new Response(null, { status: 400, headers })
     const { workspaceId: id, libraryId, path, sha256, revisionId, sessionId } = parsed
     const signal = AbortSignal.any([this.lifetime, request.signal])
+    const readLens = (): SessionMemoryLens | undefined => (sessionId === null ? undefined : readSessionMemoryLens(this.ctx, sessionId))
 
-    const resolveSessionWorkspace = async (): Promise<boolean> => {
+    const resolveSessionWorkspace = async (lens: SessionMemoryLens | undefined): Promise<boolean> => {
       if (sessionId === null) return true
+      if (lens === 'incognito') return false
+      const allowGlobalAutoAttach = lens === undefined || lens === 'full'
       const matches = this.ctx.get('workspaceRegistry')?.list().filter(ws => ws.sessionIds.some(s => s === sessionId))
       if (!id) {
-        if (libraryId === null || this.manager.forGlobal === undefined || this.manager.libraries === undefined) return false
+        if (!allowGlobalAutoAttach || libraryId === null || !this.manager.forGlobal || !this.manager.libraries) return false
         if ((matches?.length ?? 0) > 1) return false
         const ws = matches?.length === 1 ? matches[0] : undefined
-        if (ws !== undefined) return this.manager.libraries.isLibraryAttached(ws.id, ws.path, ws.title, libraryId, signal)
+        if (ws !== undefined) return this.manager.libraries.isLibraryAttached(ws.id, ws.path, ws.title, libraryId, signal, { lens })
         return this.isAuthenticatedRootSession(sessionId, signal)
       }
       const ws = matches?.length === 1 ? matches[0] : undefined
       if (ws === undefined || ws.id !== id) return false
       if (libraryId !== null && this.manager.libraries !== undefined) {
-        return this.manager.libraries.isLibraryAttached(ws.id, ws.path, ws.title, libraryId, signal)
+        return this.manager.libraries.isLibraryAttached(ws.id, ws.path, ws.title, libraryId, signal, { lens, allowGlobalAutoAttach })
       }
       return true
     }
 
     try {
-      if (!await resolveSessionWorkspace()) return new Response(null, { status: 403, headers })
+      const initialLens = readLens()
+      if (!await resolveSessionWorkspace(initialLens)) return new Response(null, { status: 403, headers })
       let original: { bytes: Uint8Array; format: string }
       if (id === null && libraryId !== null) {
         if (this.manager.libraries === undefined) return new Response(null, { status: 404, headers })
@@ -312,12 +303,12 @@ export class KnowledgeUiRemote extends TypertRemoteService {
         original = await store.original(path, sha256, signal, revisionId)
       } else {
         if (id === null) return new Response(null, { status: 400, headers })
-        const { store, validate } = await this.resolveRegisteredStore(id, signal)
+        const { store, validate } = await this.resolveRegisteredStore(id, signal, initialLens)
         if (!store.original) return new Response(null, { status: 404, headers })
         original = await store.original(path, sha256, signal, revisionId, libraryId ?? undefined)
         await validate()
       }
-      if (!await resolveSessionWorkspace()) return new Response(null, { status: 403, headers })
+      if (!await resolveSessionWorkspace(readLens())) return new Response(null, { status: 403, headers })
       return new Response(Uint8Array.from(original.bytes).buffer, {
         headers: { ...headers, 'content-type': original.format === 'pdf' ? 'application/pdf' : 'application/octet-stream' },
       })
@@ -340,10 +331,10 @@ export class KnowledgeUiRemote extends TypertRemoteService {
   }
 
   private readContextService(name: string): unknown {
-    const getter: unknown = Reflect.get(this.ctx, 'get')
-    if (typeof getter === 'function') {
+    const ctxObj: unknown = this.ctx
+    if (typeof ctxObj === 'object' && ctxObj !== null && 'get' in ctxObj && typeof ctxObj.get === 'function') {
       try {
-        return Reflect.apply(getter, this.ctx, [name])
+        return (ctxObj as { get(key: string): unknown }).get(name)
       } catch (error) {
         debugKnowledgeOptionalError(this.ctx, `context-service-${name}`, error)
         return undefined
@@ -359,31 +350,30 @@ export class KnowledgeUiRemote extends TypertRemoteService {
 
     const sessions = this.readContextService('sessions')
     if (isPlainRecord(sessions)) {
-      const getFn: unknown = sessions['get']
-      const listFn: unknown = sessions['list']
-      let found: unknown = typeof getFn === 'function' ? Reflect.apply(getFn, sessions, [sessionId]) : undefined
-      if (found === undefined && typeof listFn === 'function') {
-        const items: unknown = Reflect.apply(listFn, sessions, [])
+      let found: unknown = typeof sessions['get'] === 'function'
+        ? (sessions as { get(id: string): unknown }).get(sessionId)
+        : undefined
+      if (found === undefined && typeof sessions['list'] === 'function') {
+        const items: unknown = (sessions as { list(): unknown }).list()
         if (Array.isArray(items)) found = items.find((item: unknown) => isPlainRecord(item) && item['id'] === sessionId)
       }
       if (found !== undefined) return isRootOriginRecord(found)
     }
 
     const persistence = this.readContextService('sessionPersistence')
-    if (isPlainRecord(persistence)) {
-      const statFn: unknown = persistence['stat']
-      if (typeof statFn === 'function') {
-        try {
-          const statArgs = signal === undefined ? [sessionId] : [sessionId, { signal }]
-          const stored: unknown = await Promise.resolve(Reflect.apply(statFn, persistence, statArgs))
-          if (stored !== undefined) return isRootOriginRecord(stored)
-        } catch (error) {
-          signal?.throwIfAborted()
-          if (!isMissing(error)) {
-            debugKnowledgeOptionalError(this.ctx, 'session-persistence-stat', error)
-          }
-          return false
+    if (isPlainRecord(persistence) && typeof persistence['stat'] === 'function') {
+      const statService = persistence as { stat(id: string, opts?: { readonly signal?: AbortSignal }): unknown }
+      try {
+        const stored: unknown = await Promise.resolve(
+          signal === undefined ? statService.stat(sessionId) : statService.stat(sessionId, { signal }),
+        )
+        if (stored !== undefined) return isRootOriginRecord(stored)
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (!isMissing(error)) {
+          debugKnowledgeOptionalError(this.ctx, 'session-persistence-stat', error)
         }
+        return false
       }
     }
     return false
@@ -394,53 +384,54 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     if (trimmed.length === 0) throw new Error('knowledge: sessionId 不能为空。')
     const agents = this.ctx.get('agents')
     if (agents === undefined) throw new Error('knowledge: 当前运行环境缺少 Agent 注册表。')
+    const lens = readSessionMemoryLens(this.ctx, trimmed)
+    const empty = EMPTY_ISOLATED_KNOWLEDGE_STORE
 
     const liveAgent = agents.list().find(agent => agent.session.id === trimmed && agents.get(agent.id) === agent)
     if (liveAgent !== undefined) {
       if (!agents.roots().includes(liveAgent)) throw new Error(`knowledge: 会话 ${trimmed} 不是当前存活的根会话 Agent。`)
+      if (lens === 'incognito') return { kind: 'agent', agent: liveAgent, store: empty, workspaceId: undefined, lens }
       const workspace = await resolveOptionalAgentWorkspaceRoot(liveAgent)
       if (workspace !== null && workspace.workspaceId !== undefined) {
-        return {
-          kind: 'agent',
-          agent: liveAgent,
-          store: this.manager.forCanonicalWorkspace(workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId),
-          workspaceId: workspace.workspaceId,
-        }
+        const store = this.manager.forCanonicalWorkspace(
+          workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId, undefined, { lens },
+        )
+        return { kind: 'agent', agent: liveAgent, store, workspaceId: workspace.workspaceId, lens }
       }
       if (this.manager.forGlobal !== undefined) {
-        return { kind: 'agent', agent: liveAgent, store: this.manager.forGlobal(), workspaceId: undefined }
+        return { kind: 'agent', agent: liveAgent, store: lens === 'full' ? this.manager.forGlobal() : empty, workspaceId: undefined, lens }
       }
-      return {
-        kind: 'agent',
-        agent: liveAgent,
-        store: workspace === null
-          ? null
-          : this.manager.forCanonicalWorkspace(workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId),
-        workspaceId: workspace?.workspaceId,
-      }
+      const store = workspace === null
+        ? null
+        : this.manager.forCanonicalWorkspace(
+          workspace.workspaceRoot, workspace.workspaceHash, workspace.workspaceId, undefined, { lens },
+        )
+      return { kind: 'agent', agent: liveAgent, store, workspaceId: workspace?.workspaceId, lens }
     }
 
     if (this.manager.forGlobal === undefined || !await this.isAuthenticatedRootSession(trimmed, signal)) {
       throw new Error(`knowledge: 会话 ${trimmed} 不是当前存活的根会话 Agent。`)
     }
+    if (lens === 'incognito') return { kind: 'session', sessionId: trimmed, store: empty, workspaceId: undefined, lens }
     const matches = this.ctx.get('workspaceRegistry')?.list().filter(ws => ws.sessionIds.some(s => s === trimmed)) ?? []
     if (matches.length > 1) throw new Error('knowledge: 当前会话具有多个官方工作区成员关系，拒绝歧义检索。')
     const ws = matches[0]
     if (ws !== undefined) {
-      const resolved = await this.resolveRegisteredStore(ws.id, signal ?? this.lifetime)
-      return { kind: 'session', sessionId: trimmed, store: resolved.store, workspaceId: ws.id }
+      const resolved = await this.resolveRegisteredStore(ws.id, signal ?? this.lifetime, lens)
+      return { kind: 'session', sessionId: trimmed, store: resolved.store, workspaceId: ws.id, lens }
     }
-    return { kind: 'session', sessionId: trimmed, store: this.manager.forGlobal(), workspaceId: undefined }
+    return { kind: 'session', sessionId: trimmed, store: lens === 'full' ? this.manager.forGlobal() : empty, workspaceId: undefined, lens }
   }
 
   private sameSessionTarget(left: SessionTarget, right: SessionTarget): boolean {
     return left.kind === right.kind
+      && left.lens === right.lens
       && left.workspaceId === right.workspaceId
       && left.store === right.store
       && (left.kind !== 'agent' || right.kind !== 'agent' || left.agent === right.agent)
   }
 
-  private async resolveRegisteredStore(workspaceId: string, signal: AbortSignal): Promise<{
+  private async resolveRegisteredStore(workspaceId: string, signal: AbortSignal, lens?: SessionMemoryLens): Promise<{
     readonly store: WorkspaceKnowledgeAccess
     readonly validate: () => Promise<void>
     readonly path: string
@@ -472,7 +463,7 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     }
     const directory = await readDirectory()
     const hash = computeWorkspaceHash(registeredPath)
-    const store = this.manager.forCanonicalWorkspace(registeredPath, hash, id, entry?.title)
+    const store = this.manager.forCanonicalWorkspace(registeredPath, hash, id, entry?.title, lens === undefined ? undefined : { lens })
     return {
       store,
       path: registeredPath,
@@ -855,6 +846,7 @@ export class KnowledgeUiRemote extends TypertRemoteService {
     sessionId: string, filePath: string, name: string, signal: AbortSignal,
   ): Promise<KnowledgeUploadResult> {
     const combined = AbortSignal.any([this.lifetime, signal])
+    let body: ReadableStream<Uint8Array> | undefined
     try {
       combined.throwIfAborted()
       const target = await this.resolveSessionTarget(sessionId, combined)
@@ -871,7 +863,7 @@ export class KnowledgeUiRemote extends TypertRemoteService {
           throw new KnowledgeUploadError('knowledge/workspace-unavailable', '工作区或会话状态已变化，请重试。')
         }
       }
-      const body = createDiskFileStream(filePath, combined)
+      body = createDiskFileStream(filePath, combined)
       const value = await target.store.importOriginal({
         name,
         body,
@@ -889,6 +881,11 @@ export class KnowledgeUiRemote extends TypertRemoteService {
       })
       return { ok: true, value }
     } catch (error) {
+      if (body !== undefined && !body.locked) {
+        void body.cancel().catch((cancelErr: unknown) => {
+          this.ctx.logger.debug('knowledge: import stream cancel skipped: %s', cancelErr)
+        })
+      }
       return this.translateUploadFailure(
         error, combined, '导入已取消。', '无法存入知识库，请检查文件格式或目录权限后重试。', 'avenlo-knowledge: 桌宠导入知识库失败',
       )

@@ -53,7 +53,7 @@ async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   cleanups.push(async () => {
     closeStoreBudgetLedger(dir)
-    closeStoreBudgetLedger(join(dir, 'avenlo', 'memory'))
+    closeStoreBudgetLedger(join(dir, 'avenlo'))
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + prefix)) throw new Error('unexpected cleanup path')
     await rm(dir, { recursive: true, force: true })
   })
@@ -296,7 +296,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     }
     expect(s1.record.text.length).toBeGreaterThan(210)
     expect(s2.record.text.length).toBeGreaterThan(210)
-    const memDir = join(home, 'avenlo', 'memory')
+    const memDir = join(home, 'avenlo')
     const inspectStore = await MemoryStore.open(memDir)
     cleanups.push(async () => { inspectStore.close() })
 
@@ -790,7 +790,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
     // 3. Real AgentLoop pre-step integration: tight dynamic cap trims studyDue + v3 without altering frozen <core_memory>
     const home = await makeTempDir('avenlo-w5-budget-')
     vi.stubEnv('DSH_HOME', home)
-    const memDir = join(home, 'avenlo', 'memory')
+    const memDir = join(home, 'avenlo')
     const seedStore = await MemoryStore.open(memDir)
     const seedSid = SessionId('w5-seed')
     await seedStore.remember({
@@ -868,7 +868,7 @@ describe('memory audit P0/P1/P2 fixes (#01, #03, #04, #05, #13)', () => {
   it('W5 P1: passive pre-step exposure alone does not promote short_term noise or negative-utility records while explicit search still promotes', async () => {
     const home = await makeTempDir('avenlo-w5-passive-promo-')
     vi.stubEnv('DSH_HOME', home)
-    const memDir = join(home, 'avenlo', 'memory')
+    const memDir = join(home, 'avenlo')
     const seedStore = await MemoryStore.open(memDir)
     const seedSid = SessionId('w5-promo-seed')
 

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -6,12 +6,16 @@ import { Context, FiberState } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import * as companion from '../src/index.ts'
 import { CompanionStore } from '../src/store.ts'
+import { readKvSnapshot } from './fixtures/sqlite-test-helpers.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
 })
@@ -19,19 +23,21 @@ afterEach(async () => {
 async function fixture(seed = false) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-global-view-'))
   cleanup.push(async () => {
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-global-view-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', root)
-  const directory = join(root, 'avenlo', 'companion')
+  const dbPath = join(root, 'avenlo', 'avenlo-core.sqlite')
   if (seed) {
-    const store = await CompanionStore.open(join(directory, 'persona.json'))
+    const store = await CompanionStore.open(dbPath)
     const session = SessionId('previous-root')
     await store.attachSession(session)
     await store.updatePersona({ name: '小鱼', description: '保持当前人设' })
     await store.setMood(session, { label: '振奋', deltas: { energy: 0.4 }, reason: '之前完成任务' })
     await store.setVitals(session, { event: 'stayed_up', delta: { hunger: 0.2 } })
     await store.detachSession(session)
+    store.dispose()
   }
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
@@ -39,9 +45,19 @@ async function fixture(seed = false) {
   await ctx.plugin(PluginState)
   const provider = await ctx.plugin(companion)
   expect(provider.state).toBe(FiberState.ACTIVE)
-  const remote = ctx.get('avenloCompanionUi')!
+  const peerSignal = new AbortController().signal
+  const invocation: RemoteInvocation = {
+    request: { namespace: 'avenloCompanion', method: 'globalCurrent', args: {} },
+    service: 'avenloCompanionUi',
+    peer: { id: 'global-view-owner' as PeerId, ctx, principal: { kind: 'owner' }, interactions: 'none', signal: peerSignal, dispose: async () => {} },
+    signal: peerSignal,
+    uplink: <In>(): AsyncIterable<In> => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+    }),
+  }
+  const remote = ctx.extend({ invocation }).avenloCompanionUi
   expect(remote).toBeDefined()
-  const files = () => Promise.all(['persona.json', 'mood.json', 'vitals.json'].map(name => readFile(join(directory, name), 'utf8')))
+  const files = () => Promise.resolve(readKvSnapshot(dbPath, ['persona_base', 'mood', 'vitals']))
   return { ctx, provider, remote, files }
 }
 

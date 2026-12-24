@@ -438,7 +438,7 @@ export class GraphUiRemote extends TypertRemoteService {
         }
       } catch (error: unknown) {
         // Invalid JSON files degrade to zero-count summary entries.
-        void error
+        debugGraphFallback(this.ctx, 'graph: summary parse fallback (%s)', error)
       }
       lruSet(this.summaryCache, MAX_SUMMARY_CACHE_ENTRIES, targetAbs, { mtimeMs, ctimeMs, size: stats.size, summary: summaryBody })
       return { filePath: relPath, ...summaryBody, updatedAt }
@@ -468,7 +468,7 @@ export class GraphUiRemote extends TypertRemoteService {
       return { childAbs, childRel: relativePosixPath(workspaceDir, childAbs) }
     } catch (error: unknown) {
       // Malformed/unreadable parents skip existing-child reuse and proceed to fresh child allocation.
-      void error
+      debugGraphFallback(this.ctx, 'graph: existing child probe fallback (%s)', error)
       return undefined
     }
   }

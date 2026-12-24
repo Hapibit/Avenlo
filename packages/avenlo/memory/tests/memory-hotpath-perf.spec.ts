@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -18,6 +18,7 @@ import {
 import { closeRuntimeDb } from '../src/runtime-db.ts'
 import { extractSlotsFromText } from '../src/slot-firewall.ts'
 import { MemoryStore } from '../src/store.ts'
+import { readCoreMemoryDoc, seedCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import type { MemoryRecord, MemoryView } from '../src/types.ts'
 
 const tempDirs: string[] = []
@@ -395,11 +396,8 @@ describe('M1: recordRetrievalFeedback preserves record.beliefState & single-scan
     }
 
     // Seed a persisted beliefState onto the durable record before reopening (with no SQLite belief_states row yet)
-    const memPath = join(storeDir, 'memories.json')
-    const parsed = JSON.parse(readFileSync(memPath, 'utf8')) as {
-      records: { id: string; beliefState?: unknown }[]
-    }
-    const targetRow = parsed.records.find(r => r.id === targetId)
+    const doc = readCoreMemoryDoc(storeDir).memories
+    const targetRow = doc.records.find(r => r.id === targetId)
     expect(targetRow).toBeDefined()
     if (targetRow === undefined) throw new Error('missing persisted record')
     targetRow.beliefState = {
@@ -409,7 +407,7 @@ describe('M1: recordRetrievalFeedback preserves record.beliefState & single-scan
       conditions: ['when-monorepo-active'],
       updatedAt: '2026-12-01T00:00:00.000Z',
     }
-    writeFileSync(memPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
+    seedCoreMemoryDoc(storeDir, doc)
 
     const secondStore = await MemoryStore.open(storeDir)
     try {

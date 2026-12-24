@@ -284,11 +284,7 @@ export function applyRememberInDocument(params: {
   const active = memoryValidity(document)
   const candidates = document.records.filter(row =>
     active(row.id) && (owner || inScope(row.scope, view)) && row.category === input.category)
-  const resolvedBase = attachExtractedAnchoredPaths(
-    resolveEvolution(document, input, scope, view, owner),
-    scope,
-    workspaceRoot,
-  )
+  const resolvedBase = attachExtractedAnchoredPaths(resolveEvolution(document, input, scope, view, owner), scope, workspaceRoot)
   const proposal = enrichProposalWithGovernanceValue({
     proposal: resolvedBase,
     scope,
@@ -301,6 +297,7 @@ export function applyRememberInDocument(params: {
   const old = targets.map((id) => {
     const row = document.records.find(record => record.id === id)
     if (row === undefined || !active(id) || (!owner && !inScope(row.scope, view))) throw new Error('memory: 目标不再有效或当前不可见。')
+    if (row.category !== input.category) throw new Error('memory: 跨分类覆写被拒绝，目标与新提案的 category 必须一致。')
     return row
   })
   if (scope.kind === 'global' && old.some(row => row.scope.kind !== 'global') && !options.confirmed) throw new Error('memory: scope 升为 global 必须取得用户确认。')

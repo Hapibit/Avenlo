@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -6,7 +6,6 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { SessionId } from '@deepseek-ai/dsh-session'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { parseMemories } from '../src/durable.ts'
 import * as memory from '../src/index.ts'
 import {
   buildPedagogyTransferProposal,
@@ -16,6 +15,7 @@ import {
   type PedagogyTransferCheckInput,
 } from '../src/pedagogy-bridge.ts'
 import { MemoryStore } from '../src/store.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import type { MemoryDraft, MemoryId, MemoryRecord } from '../src/types.ts'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -148,8 +148,7 @@ describe('pedagogy-bridge unit validation and proposal planning', () => {
       for (const facet of staged.facets ?? []) {
         expect(Buffer.byteLength(facet, 'utf8')).toBeLessThanOrEqual(64)
       }
-      const rawJson: unknown = JSON.parse(await readFile(join(root, 'memory', 'memories.json'), 'utf8'))
-      const parsedDoc = parseMemories(rawJson)
+      const parsedDoc = readCoreMemoryDoc(join(root, 'memory')).memories
       expect(parsedDoc.drafts).toHaveLength(1)
     } finally {
       store.close()
@@ -286,7 +285,7 @@ describe('avenlo-memory cross-fiber pedagogy-transfer-check runtime bridge', () 
     const root = await mkdtemp(join(tmpdir(), 'avenlo-pedagogy-bridge-'))
     cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
     vi.stubEnv('DSH_HOME', root)
-    const memDir = join(root, 'avenlo', 'memory')
+    const memDir = join(root, 'avenlo')
 
     const ctx = new Context()
     cleanups.push(async () => { await ctx.fiber.dispose() })
@@ -408,7 +407,7 @@ describe('avenlo-memory cross-fiber pedagogy-transfer-check runtime bridge', () 
     const root = await mkdtemp(join(tmpdir(), 'avenlo-pedagogy-plan-'))
     cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
     vi.stubEnv('DSH_HOME', root)
-    const memDir = join(root, 'avenlo', 'memory')
+    const memDir = join(root, 'avenlo')
 
     const ctx = new Context()
     cleanups.push(async () => { await ctx.fiber.dispose() })
@@ -467,7 +466,7 @@ describe('avenlo-memory cross-fiber pedagogy-transfer-check runtime bridge', () 
     const root = await mkdtemp(join(tmpdir(), 'avenlo-pedagogy-fsrs-loop-'))
     cleanups.push(async () => { await rm(root, { recursive: true, force: true }) })
     vi.stubEnv('DSH_HOME', root)
-    const memDir = join(root, 'avenlo', 'memory')
+    const memDir = join(root, 'avenlo')
 
     const ctx = new Context()
     cleanups.push(async () => { await ctx.fiber.dispose() })

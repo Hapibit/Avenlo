@@ -104,7 +104,7 @@ async function fixture(answer?: (request: AskUserQuestionRequest) => Promise<Ask
     await agent.whenIdle()
     return agent.session.snapshotEvents().findLast(event => event.type === 'user/message' && event.data.source.kind === 'user')!.seq
   }
-  return { ctx, agent, adapter, send, say, mountMemory, questions: () => questions, choose: (value: string) => { choice = value }, store: () => MemoryStore.open(join(root, 'avenlo', 'memory')) }
+  return { ctx, agent, adapter, send, say, mountMemory, questions: () => questions, choose: (value: string) => { choice = value }, store: () => MemoryStore.open(join(root, 'avenlo')) }
 }
 const proposal = (text: string) => ({ text, category: 'user_fact', detail: '本轮用户原话', nature: 'reported' })
 

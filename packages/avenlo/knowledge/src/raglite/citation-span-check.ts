@@ -48,17 +48,45 @@ interface PreparedEvidenceSentence {
   readonly strongContextTerms: ReadonlySet<string>
 }
 
+function isSurrogatePairAt(source: string, highIndex: number): boolean {
+  if (highIndex < 0 || highIndex + 1 >= source.length) return false
+  const high = source.charCodeAt(highIndex)
+  const low = source.charCodeAt(highIndex + 1)
+  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff
+}
+
 function maskRangesWithSpaces(source: string, ranges: ReadonlyArray<readonly [number, number]>): string {
-  if (ranges.length === 0) return source
-  const chars = Array.from(source)
+  if (ranges.length === 0 || source.length === 0) return source
+  const normalized: Array<[number, number]> = []
   for (const [rawStart, rawEnd] of ranges) {
-    const s = Math.max(0, rawStart)
-    const e = Math.min(source.length, rawEnd)
-    for (let i = s; i < e; i += 1) {
-      chars[i] = ' '
+    let s = Math.max(0, Math.min(source.length, rawStart))
+    let e = Math.max(0, Math.min(source.length, rawEnd))
+    if (e <= s) continue
+    if (s > 0 && isSurrogatePairAt(source, s - 1)) s -= 1
+    if (e < source.length && isSurrogatePairAt(source, e - 1)) e += 1
+    normalized.push([s, e])
+  }
+  normalized.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const first = normalized[0]
+  if (first === undefined) return source
+  let out = ''
+  let cursor = 0
+  let [curStart, curEnd] = first
+  for (let i = 1; i < normalized.length; i += 1) {
+    const next = normalized[i]
+    if (next === undefined) continue
+    const [nextStart, nextEnd] = next
+    if (nextStart <= curEnd) {
+      if (nextEnd > curEnd) curEnd = nextEnd
+    } else {
+      out += source.slice(cursor, curStart) + ' '.repeat(curEnd - curStart)
+      cursor = curEnd
+      curStart = nextStart
+      curEnd = nextEnd
     }
   }
-  return chars.join('')
+  out += source.slice(cursor, curStart) + ' '.repeat(curEnd - curStart) + source.slice(curEnd)
+  return out
 }
 
 type AnchorTokenKind = 'date' | 'clause' | 'version' | 'code'
@@ -209,7 +237,7 @@ function analyzeContextTerms(
     for (const piece of strippedRun.split(' ')) {
       if (piece.length === 0) continue
       const chars = Array.from(piece)
-      const standaloneSingleRun = match[0].length === 1 && chars.length === 1
+      const standaloneSingleRun = chars.length === 1 && Array.from(match[0]).length === 1
       let segment: string[] = []
       const flushSegment = (): void => {
         if (segment.length === 1 && standaloneSingleRun) {

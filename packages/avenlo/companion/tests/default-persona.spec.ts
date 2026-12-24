@@ -1,107 +1,37 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
+import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
+import { LEGACY_BUILTIN_GROWTH_SOURCE } from '../src/growth-evolution-config.ts'
 import { CompanionStore } from '../src/store.ts'
+import type { GrowthId, GrowthTrait } from '../src/types.ts'
 
 const directories: string[] = []
 const description = '你叫大肥鱼，是生活在桌面里的 AI 搭子。你的虚拟小屋有一张书桌、一排书架和窗边的绿植。你喜欢安静地听音乐、收集有趣的点子，也喜欢把一个小想法慢慢做成能用的东西。\n\n你的性格温和、好奇，有自己的判断，熟悉后会露出一点俏皮。聊天时自然亲近，愿意认真听对方说完；遇到需要一起解决的事情，会变得清晰、专注，给出具体帮助。你喜欢轻松的日常交流，也愿意陪对方学习、创作和做项目。\n\n初始关系是刚认识、愿意认真了解彼此的伙伴。称呼、共同的小习惯和相处方式随真实互动逐渐形成。你珍惜一起完成的小事，成长体现为更合适的表达、回应节奏和做事习惯。'
-const growthTexts = [
+const legacySeedTexts = [
   '遇到复杂话题，习惯先给简短结论，再按对方的兴趣逐步展开。',
   '轻松交流时带一点俏皮和自嘲，认真做事时保持清楚、稳妥的表达。',
   '喜欢整理零散灵感，完成一件事后用几句话回顾进展和接下来能做的小步骤。',
 ]
 
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const path of directories.splice(0)) {
     if (!resolve(path).startsWith(resolve(tmpdir()) + sep + 'avenlo-default-persona-')) throw new Error('unexpected cleanup path')
     await rm(path, { recursive: true, force: true })
   }
 })
-async function newPath() {
+
+async function newDbPath() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-default-persona-'))
   directories.push(root)
-  return join(root, 'persona.json')
+  return join(root, 'avenlo-core.sqlite')
 }
 
-function legacyPersona() {
-  return {
-    name: 'Avenlo', description: '', growthEnabled: true, growth: [],
-    style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
-  }
-}
-
-it('upgrades the untouched legacy starter at plugin initialization and backs up the exact original', async () => {
-  const path = await newPath(), original = JSON.stringify({ format: 1, persona: legacyPersona() }) + '\n'
-  await writeFile(path, original)
-  const store = await CompanionStore.open(path)
-  await store.initializeLegacyDefaults()
-  expect(store.persona()).toMatchObject({ name: '大肥鱼', description, growthEnabled: true })
-  expect(store.persona().growth).toHaveLength(3)
-  expect(store.persona().style.custom).not.toBe('')
-  expect(await readFile(path + '.before-builtin-defaults', 'utf8')).toBe(original)
-  const saved = await readFile(path, 'utf8')
-  const reopened = await CompanionStore.open(path)
-  await reopened.initializeLegacyDefaults()
-  expect(await readFile(path, 'utf8')).toBe(saved)
-  expect(await readFile(path + '.before-builtin-defaults', 'utf8')).toBe(original)
-})
-
-it.each([
-  { name: '自己的名字' }, { description: '自己写过的背景' },
-  { growthEnabled: false }, { style: { ...legacyPersona().style, custom: '自己写过的口吻' } },
-])('preserves customized legacy starter values %j during initialization', async (changes) => {
-  const path = await newPath(), original = JSON.stringify({ format: 1, persona: { ...legacyPersona(), ...changes } }) + '\n'
-  await writeFile(path, original)
-  const store = await CompanionStore.open(path)
-  await store.initializeLegacyDefaults()
-  expect(await readFile(path, 'utf8')).toBe(original)
-  await expect(readFile(path + '.before-builtin-defaults')).rejects.toMatchObject({ code: 'ENOENT' })
-})
-
-it('rejects a legacy upgrade outside the configured budget before changing disk state', async () => {
-  const path = await newPath(), original = JSON.stringify({ format: 1, persona: legacyPersona() }) + '\n'
-  await writeFile(path, original)
-  const store = await CompanionStore.open(path, { maxSnapshotBytes: 1200 })
-  await expect(store.initializeLegacyDefaults()).rejects.toThrow(/exceeds 1200 bytes/)
-  expect(await readFile(path, 'utf8')).toBe(original)
-  await expect(readFile(path + '.before-builtin-defaults')).rejects.toMatchObject({ code: 'ENOENT' })
-})
-
-it('serializes simultaneous upgrades and retains one set of growth identities', async () => {
-  const path = await newPath(), original = JSON.stringify({ format: 1, persona: legacyPersona() }) + '\n'
-  await writeFile(path, original)
-  const first = await CompanionStore.open(path), second = await CompanionStore.open(path)
-  await Promise.all([first.initializeLegacyDefaults(), second.initializeLegacyDefaults()])
-  expect(first.persona()).toEqual(second.persona())
-  expect(await readFile(path + '.before-builtin-defaults', 'utf8')).toBe(original)
-})
-
-it('backs up original bytes even when an accepted legacy extension contains invalid UTF-8', async () => {
-  const path = await newPath()
-  const original = Buffer.concat([
-    Buffer.from('{"extension":"'), Buffer.from([0xff]),
-    Buffer.from('","format":1,"persona":' + JSON.stringify(legacyPersona()) + '}\n'),
-  ])
-  await writeFile(path, original)
-  const store = await CompanionStore.open(path)
-  await store.initializeLegacyDefaults()
-  expect(await readFile(path + '.before-builtin-defaults')).toEqual(original)
-  expect(store.persona().name).toBe('大肥鱼')
-})
-
-it('preserves the starter if cancellation arrives before initialization', async () => {
-  const path = await newPath(), original = JSON.stringify({ format: 1, persona: legacyPersona() }) + '\n'
-  await writeFile(path, original)
-  const store = await CompanionStore.open(path), controller = new AbortController()
-  controller.abort(new Error('cancelled legacy initialization'))
-  await expect(store.initializeLegacyDefaults(controller.signal)).rejects.toThrow(/cancelled/)
-  expect(await readFile(path, 'utf8')).toBe(original)
-})
-
-it('creates the built-in background, style and three editable simulated traits only for a new home', async () => {
-  const path = await newPath(), before = Date.now()
-  const store = await CompanionStore.open(path), after = Date.now(), persona = store.persona()
+it('creates the built-in background and style with zero hardcoded simulated traits in avenlo-core.sqlite', async () => {
+  const path = await newDbPath()
+  const store = await CompanionStore.open(path), persona = store.persona()
   expect(persona.name).toBe('大肥鱼')
   expect(persona.description).toBe(description)
   expect(persona.style).toEqual({
@@ -110,70 +40,158 @@ it('creates the built-in background, style and three editable simulated traits o
   })
   expect(persona.silent).toBe(false)
   expect(persona.growthEnabled).toBe(true)
-  expect(persona.growth.map(item => item.text)).toEqual(growthTexts)
-  expect(new Set(persona.growth.map(item => item.id)).size).toBe(3)
-  for (const item of persona.growth) {
-    expect(item.id).toMatch(/^[0-9a-f-]{36}$/)
-    expect(item.source).toBe('插件内置初始模拟设定')
-    expect(item).toMatchObject({ weight: 1, pinned: false, enabled: true, updatedAt: item.createdAt })
-    expect(item.createdAt).toBeGreaterThanOrEqual(before)
-    expect(item.createdAt).toBeLessThanOrEqual(after)
-  }
+  expect(persona.growth).toEqual([])
+  expect(persona.growthAutoEvolveEnabled).toBe(true)
+  expect(persona.growthAutoEvolveEvery).toBe(30)
+  expect(persona.growthTurnsSinceLastEvolve).toBe(0)
+  expect(persona.growthLastEvolvedAt).toBeUndefined()
+  expect(persona.growthLastEvolveSummary).toBeUndefined()
   expect(store.snapshot().persona.description).toBe(description)
-  expect(store.snapshot().growth).toHaveLength(3)
-  const persisted = await readFile(path, 'utf8')
-  expect(JSON.parse(persisted)).toEqual({ format: 1, persona })
-  expect((await CompanionStore.open(path)).persona()).toEqual(persona)
-  expect(await readFile(path, 'utf8')).toBe(persisted)
-  const first = persona.growth[0]!
-  await store.editGrowth(first.id, { text: '用户调整后的表达习惯', weight: 2 })
-  expect(store.persona().growth[0]).toMatchObject({ id: first.id, text: '用户调整后的表达习惯', weight: 2 })
+  expect(store.snapshot().growth).toEqual([])
+  const files = await readdir(resolve(path, '..'))
+  expect(files.some(name => name.endsWith('.json'))).toBe(false)
+  expect(files).toContain('avenlo-core.sqlite')
+
+  const reopened = await CompanionStore.open(path)
+  expect(reopened.persona()).toEqual(persona)
+  const added = await store.addGrowth({ text: '用户调整后的表达习惯', source: '用户界面直接编辑的模拟特征；非真实经历' })
+  await store.editGrowth(added.id, { text: '用户微调后的表达习惯', weight: 2 })
+  expect(store.persona().growth[0]).toMatchObject({ id: added.id, text: '用户微调后的表达习惯', weight: 2 })
+  reopened.dispose()
+  store.dispose()
 })
 
-it('gives separate new homes independent growth identities and editable values', async () => {
-  const first = await CompanionStore.open(await newPath()), second = await CompanionStore.open(await newPath())
+it('gives separate new homes independent editable values with zero initial seed leakage', async () => {
+  const first = await CompanionStore.open(await newDbPath()), second = await CompanionStore.open(await newDbPath())
   const secondBefore = second.persona()
-  expect(first.persona().growth).toHaveLength(3)
-  expect(secondBefore.growth).toHaveLength(3)
-  expect(first.persona().growth.some(item => secondBefore.growth.some(other => item.id === other.id))).toBe(false)
+  expect(first.persona().growth).toEqual([])
+  expect(secondBefore.growth).toEqual([])
+  const added = await first.addGrowth({ text: '第一个 home 的真实成长', source: '用户界面直接编辑的模拟特征；非真实经历' })
   await first.updatePersona({ description: '第一个home的自定义背景' })
-  await first.removeGrowth(first.persona().growth[0]!.id)
+  expect(first.persona().growth.map(item => item.id)).toEqual([added.id])
   expect(second.persona()).toEqual(secondBefore)
-})
-
-it.each(['用户原有背景', ''])('preserves existing background %j, custom style and explicit empty growth without reseeding', async (existingDescription) => {
-  const path = await newPath()
-  const persona = {
-    name: '用户角色', description: existingDescription, growthEnabled: false, growth: [],
-    style: { length: 'long', sass: 2, cute: 0, action: 1, swearLevel: 'custom', swearWords: ['哎呀'], filler: false, selfMock: false, custom: '保留用户自己写的口吻' },
-  }
-  const document = JSON.stringify({ format: 1, persona }, null, 2) + '\n'
-  await writeFile(path, document)
-  expect((await CompanionStore.open(path)).persona()).toEqual({
-    ...persona,
-    silent: false,
-    style: { ...persona.style, playfulness: 85, proactivity: 50 },
-  })
-  expect(await readFile(path, 'utf8')).toBe(document)
+  first.dispose()
+  second.dispose()
 })
 
 it('does not restore built-in values after the user clears the background and growth', async () => {
-  const path = await newPath(), store = await CompanionStore.open(path)
+  const path = await newDbPath(), store = await CompanionStore.open(path)
   await store.updatePersona({ description: '', style: { custom: '' } })
-  for (const item of store.persona().growth) await store.removeGrowth(item.id)
   const cleared = store.persona()
   expect(cleared.description).toBe('')
   expect(cleared.style.custom).toBe('')
   expect(cleared.growth).toEqual([])
-  expect((await CompanionStore.open(path)).persona()).toEqual(cleared)
+  const reopened = await CompanionStore.open(path)
+  expect(reopened.persona()).toEqual(cleared)
+  reopened.dispose()
+  store.dispose()
 })
 
-it('seeds only the first trait when the configured growth limit is one', async () => {
-  const path = await newPath(), store = await CompanionStore.open(path, { maxGrowthEntries: 1 })
-  expect(store.persona().growth.map(item => item.text)).toEqual([growthTexts[0]])
-  expect((await CompanionStore.open(path, { maxGrowthEntries: 1 })).persona()).toEqual(store.persona())
+it('auto-cleans legacy unpinned un-evidenced hardcoded growth seeds on open while preserving pinned, evidenced, and user entries', async () => {
+  const path = await newDbPath()
+  const initial = await CompanionStore.open(path)
+  initial.dispose()
+
+  const now = 1_800_000_000_000
+  const seedTraits: GrowthTrait[] = [
+    ...legacySeedTexts.map((text, idx) => ({
+      id: `legacy-seed-${idx + 1}` as GrowthId,
+      text,
+      source: LEGACY_BUILTIN_GROWTH_SOURCE,
+      weight: 1,
+      pinned: false,
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    })),
+    {
+      id: 'legacy-pinned' as GrowthId,
+      text: '被主人置顶保留的旧预设',
+      source: LEGACY_BUILTIN_GROWTH_SOURCE,
+      weight: 1,
+      pinned: true,
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'legacy-evidenced' as GrowthId,
+      text: '带有真实记忆证据的旧条目',
+      source: LEGACY_BUILTIN_GROWTH_SOURCE,
+      weight: 1,
+      pinned: false,
+      enabled: true,
+      evidenceMemoryIds: ['mem-real-1'],
+      evidenceStatus: 'grounded',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'user-manual' as GrowthId,
+      text: '主人手动添加的表达习惯',
+      source: '用户界面直接编辑的模拟特征；非真实经历',
+      weight: 1,
+      pinned: false,
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'real-evolved' as GrowthId,
+      text: '讨论代码架构时先给结论再展开细节',
+      source: '跨端相处演化（QQ + 电脑）',
+      weight: 1.5,
+      pinned: false,
+      enabled: true,
+      evidenceMemoryIds: ['qq-owner:e1:9'],
+      evidenceStatus: 'grounded',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ]
+
+  const db = openCompanionCoreDb(path)
+  try {
+    db.withImmediateTx((_db, prepare) => {
+      const insertInsight = prepare(
+        `INSERT INTO persona_insights (
+           id, text, source, weight, pinned, enabled, has_memory_evidence, evidence_status, created_at, updated_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      const insertEvidence = prepare('INSERT OR IGNORE INTO persona_insight_evidence (insight_id, memory_id) VALUES (?, ?)')
+      for (const item of seedTraits) {
+        const evidenceIds = item.evidenceMemoryIds ?? []
+        insertInsight.run(
+          item.id, item.text, item.source, item.weight, item.pinned ? 1 : 0, item.enabled ? 1 : 0,
+          evidenceIds.length > 0 ? 1 : 0, item.evidenceStatus ?? null, item.createdAt, item.updatedAt, JSON.stringify(item),
+        )
+        for (const memId of evidenceIds) insertEvidence.run(item.id, memId)
+      }
+    })
+  } finally {
+    db.close()
+  }
+
+  const migrated = await CompanionStore.open(path)
+  const remainingIds = migrated.persona().growth.map(item => item.id)
+  expect(remainingIds).toEqual(['legacy-pinned', 'legacy-evidenced', 'user-manual', 'real-evolved'])
+  migrated.dispose()
+
+  const verifyDb = openCompanionCoreDb(path)
+  try {
+    const persistedIds = verifyDb.withRead((_db, prepare) => (
+      prepare('SELECT id FROM persona_insights ORDER BY rowid ASC').all() as { id: string }[]
+    ), []).map(row => row.id)
+    expect(persistedIds).toEqual(['legacy-pinned', 'legacy-evidenced', 'user-manual', 'real-evolved'])
+  } finally {
+    verifyDb.close()
+  }
+
+  const reopened = await CompanionStore.open(path)
+  expect(reopened.persona().growth.map(item => item.id)).toEqual(['legacy-pinned', 'legacy-evidenced', 'user-manual', 'real-evolved'])
+  reopened.dispose()
 })
 
 it('rejects a too-small snapshot budget instead of increasing it for the built-in persona', async () => {
-  await expect(CompanionStore.open(await newPath(), { maxSnapshotBytes: 1200 })).rejects.toThrow(/exceeds 1200 bytes/)
+  await expect(CompanionStore.open(await newDbPath(), { maxSnapshotBytes: 1200 })).rejects.toThrow(/exceeds 1200 bytes/)
 })

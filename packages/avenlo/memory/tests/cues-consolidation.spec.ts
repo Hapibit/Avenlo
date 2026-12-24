@@ -1,10 +1,9 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -13,17 +12,51 @@ import * as memory from '../src/index.ts'
 import { matchesMultiTurnWrite } from '../src/authority.ts'
 import { classifyToolCollaborationCue, classifyUserCue, CueBuffer, MAX_CUE_BUFFER_ITEMS } from '../src/cues.ts'
 import { consolidateCues } from '../src/remote.ts'
+import { closeCoreDb, openCoreDb } from '../src/core-db.ts'
 import { closeAllRuntimeDbs, closeRuntimeDb, getRuntimeDbPoolStats } from '../src/runtime-db.ts'
 import { computeEbbinghausScore, MemoryStore } from '../src/store.ts'
 import type { MemoryId, MemoryPetDigestItem, MemoryRecord } from '../src/types.ts'
+import { corruptCoreDbFile } from './core-sqlite-test-helpers.ts'
+
+function seedCoreCues(
+  dirOrDbPath: string,
+  cues: readonly {
+    readonly id: string
+    readonly sessionId: string
+    readonly seq: number
+    readonly snippet: string
+    readonly kind: string
+    readonly salience: number
+    readonly at: string
+    readonly consolidated: boolean
+  }[],
+): void {
+  const coreDb = openCoreDb(dirOrDbPath)
+  try {
+    coreDb.withImmediateTx((_db, prepare) => {
+      prepare('DELETE FROM memory_cues').run()
+      const ins = prepare(
+        'INSERT INTO memory_cues (id, session_id, created_at, payload_json) VALUES (?, ?, ?, ?)',
+      )
+      for (const cue of cues) {
+        ins.run(cue.id, cue.sessionId, cue.at, JSON.stringify(cue))
+      }
+      const prev = prepare("SELECT value FROM memory_meta WHERE key = 'cues_rev'").get() as { value?: string } | undefined
+      const nextRev = (typeof prev?.value === 'string' && Number.isSafeInteger(Number(prev.value)) ? Number(prev.value) : 0) + 1
+      prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('cues_rev', ?)").run(String(nextRev))
+    })
+  } finally {
+    coreDb.close()
+  }
+}
 
 describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDigest', () => {
   const dirs: string[] = []
 
   afterEach(async () => {
     for (const dir of dirs.splice(0).reverse()) {
-      closeRuntimeDb(dir)
-      closeRuntimeDb(join(dir, 'avenlo', 'memory'))
+      closeCoreDb(dir)
+      closeRuntimeDb(join(dir, 'avenlo'))
       await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
     }
   })
@@ -133,29 +166,21 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     await buffer.idle()
     expect(buffer.allCues()).toHaveLength(1)
 
-    // 1. Hold cues.json lock and abort signal while recordUserMessage is queued -> rolls back optimistic preview
-    const cuesPath = join(dir, 'cues.json')
-    let release!: () => void, ready!: () => void
-    const held = new Promise<void>((resolve) => { release = resolve }), acquired = new Promise<void>((resolve) => { ready = resolve })
-    const holder = withFileLock(cuesPath, async () => { ready(); await held })
-    await acquired
-
+    // 1. Abort signal synchronously while recordUserMessage is queued -> rolls back optimistic preview
     const abortCtrl = new AbortController()
     const failedWrite = buffer.recordUserMessage(sessionId, 2, '我周末喜欢去公园散步晒太阳', abortCtrl.signal)
     expect(buffer.allCues()).toHaveLength(2)
-    await new Promise(resolve => setTimeout(resolve, 20))
-    abortCtrl.abort()
+    abortCtrl.abort(new Error('aborted queued cue'))
     await expect(failedWrite).rejects.toBeDefined()
     expect(buffer.allCues()).toHaveLength(1)
 
-    // 2. Corrupt cues.json externally after releasing lock -> drainQueue ioError rolls back preview too
-    release()
-    await holder
-    await writeFile(cuesPath, '{corrupt', 'utf8')
+    // 2. Corrupt avenlo-core.sqlite externally -> drainQueue ioError rolls back preview too
+    await corruptCoreDbFile(dir, '{corrupt')
     const failedCorrupt = buffer.recordUserMessage(sessionId, 3, '我平时喜欢喝冰美式和乌龙茶')
     await expect(failedCorrupt).rejects.toBeDefined()
     expect(buffer.allCues()).toHaveLength(1)
     expect(buffer.allCues()[0]?.snippet).toContain('先写测试')
+    buffer.close()
   })
 
   it('notifies digestSubscribers once per memory write and recomputes cached getPetDigest(now) past expiresAt and 7-day cutoffs', async () => {
@@ -232,19 +257,6 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-cues-isolation-'))
     dirs.push(dir)
     const buffer = await CueBuffer.open(dir)
-    const cuesPath = join(dir, 'cues.json')
-
-    let markLockAcquired!: () => void
-    const lockAcquired = new Promise<void>((resolve) => { markLockAcquired = resolve })
-    let releaseLock!: () => void
-    const holdLock = new Promise<void>((resolve) => { releaseLock = resolve })
-
-    const lockTask = withFileLock(cuesPath, async () => {
-      markLockAcquired()
-      await holdLock
-    })
-
-    await lockAcquired
 
     const ctrlCancelled = new AbortController()
     const ctrlSibling = new AbortController()
@@ -263,8 +275,6 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
 
     const cancelledAssertion = expect(cancelledWrite).rejects.toThrow('caller-1 cancelled')
     ctrlCancelled.abort(new Error('caller-1 cancelled'))
-    releaseLock()
-    await lockTask
 
     await cancelledAssertion
     const saved = await siblingWrite
@@ -479,7 +489,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
       expect(ctx.avenloMemoryConsolidate.hasUnconsolidatedCues(petSessionId)).toBe(false)
 
       // Verify committed memories carry avenlo-pet source attribution and promise TTL
-      const reopened = await MemoryStore.open(join(dir, 'avenlo', 'memory'))
+      const reopened = await MemoryStore.open(join(dir, 'avenlo'))
       try {
         const active = reopened.listApproved({ sessionId: petSessionId })
         const coffee = active.find(row => row.text.includes('热美式'))
@@ -493,36 +503,29 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
 
         // 3. Direct consolidateCues check: observe MUST NOT be called for avenlo-pet:<petId>, and corrupted secret/denied cues are filtered
         const observeSpy = vi.fn(async () => ({ events: [], [Symbol.dispose]() {} }))
-        await writeFile(
-          join(dir, 'avenlo', 'memory', 'cues.json'),
-          JSON.stringify({
-            format: 1,
-            cues: [
-              {
-                id: 'bad-secret',
-                sessionId: 'avenlo-pet:kiki',
-                seq: 0,
-                snippet: '记住我的密码是 secret-token-99999',
-                kind: 'preference',
-                salience: 0.85,
-                at: new Date().toISOString(),
-                consolidated: false,
-              },
-              {
-                id: 'bad-denied',
-                sessionId: 'avenlo-pet:kiki',
-                seq: 1,
-                snippet: '不要记住我喜欢喝绿茶',
-                kind: 'preference',
-                salience: 0.85,
-                at: new Date().toISOString(),
-                consolidated: false,
-              },
-            ],
-          }),
-          'utf8',
-        )
-        const storeForBadCues = await MemoryStore.open(join(dir, 'avenlo', 'memory'))
+        seedCoreCues(join(dir, 'avenlo'), [
+          {
+            id: 'bad-secret',
+            sessionId: 'avenlo-pet:kiki',
+            seq: 0,
+            snippet: '记住我的密码是 secret-token-99999',
+            kind: 'preference',
+            salience: 0.85,
+            at: new Date().toISOString(),
+            consolidated: false,
+          },
+          {
+            id: 'bad-denied',
+            sessionId: 'avenlo-pet:kiki',
+            seq: 1,
+            snippet: '不要记住我喜欢喝绿茶',
+            kind: 'preference',
+            salience: 0.85,
+            at: new Date().toISOString(),
+            consolidated: false,
+          },
+        ])
+        const storeForBadCues = await MemoryStore.open(join(dir, 'avenlo'))
         try {
           const filteredRes = await consolidateCues({
             ctx,
@@ -558,24 +561,17 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
       const loop = await mountAgentLoopTestHarness(ctx)
       const rootAgent = await loop.create(SessionId('pet-p1-3-root'), { provider: 'mock', model: 'mock' })
       const sig = new AbortController().signal
-      const memoryDir = join(dir, 'avenlo', 'memory')
+      const memoryDir = join(dir, 'avenlo')
       const nowIso = new Date().toISOString()
 
       // Case 1: Adjacent denial veto + mixed secret cue consumption in a single pet session
       const petA = SessionId('avenlo-pet:kiki')
-      await writeFile(
-        join(memoryDir, 'cues.json'),
-        JSON.stringify({
-          format: 1,
-          cues: [
-            { id: 'k-0', sessionId: petA, seq: 0, snippet: '我平时喜欢喝乌龙茶', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-            { id: 'k-1', sessionId: petA, seq: 1, snippet: '我平时喜欢喝绿茶', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-            { id: 'k-2', sessionId: petA, seq: 2, snippet: '算了刚才那条别记', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-            { id: 'k-3', sessionId: petA, seq: 3, snippet: '记住我的密码是 secret-token-99999', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-          ],
-        }),
-        'utf8',
-      )
+      seedCoreCues(memoryDir, [
+        { id: 'k-0', sessionId: petA, seq: 0, snippet: '我平时喜欢喝乌龙茶', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+        { id: 'k-1', sessionId: petA, seq: 1, snippet: '我平时喜欢喝绿茶', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+        { id: 'k-2', sessionId: petA, seq: 2, snippet: '算了刚才那条别记', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+        { id: 'k-3', sessionId: petA, seq: 3, snippet: '记住我的密码是 secret-token-99999', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+      ])
       const storeA = await MemoryStore.open(memoryDir)
       try {
         vi.spyOn(rootAgent, 'tryGenerateEphemeral').mockImplementationOnce(async ({ prompt }) => {
@@ -603,18 +599,11 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
 
       // Case 2: All candidates vetoed by adjacent denial -> candidates-rejected AND consumes vetoed + denial cues so next run cannot leak
       const petB = SessionId('avenlo-pet:mimi')
-      await writeFile(
-        join(memoryDir, 'cues.json'),
-        JSON.stringify({
-          format: 1,
-          cues: [
-            { id: 'm-0', sessionId: petB, seq: 0, snippet: '我平时喜欢喝抹茶拿铁', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-            { id: 'm-1', sessionId: petB, seq: 1, snippet: '不要记这条', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-            { id: 'm-2', sessionId: petB, seq: 2, snippet: '我的 API key 是 sk-1234567890abcdef', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-          ],
-        }),
-        'utf8',
-      )
+      seedCoreCues(memoryDir, [
+        { id: 'm-0', sessionId: petB, seq: 0, snippet: '我平时喜欢喝抹茶拿铁', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+        { id: 'm-1', sessionId: petB, seq: 1, snippet: '不要记这条', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+        { id: 'm-2', sessionId: petB, seq: 2, snippet: '我的 API key 是 sk-1234567890abcdef', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+      ])
       const storeB = await MemoryStore.open(memoryDir)
       try {
         vi.spyOn(rootAgent, 'tryGenerateEphemeral').mockResolvedValueOnce({
@@ -638,18 +627,11 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
 
       // Case 3: Forbid orphan session scope; coerce to global and enforce draft confirmation boundary
       const petC = SessionId('avenlo-pet:nana')
-      await writeFile(
-        join(memoryDir, 'cues.json'),
-        JSON.stringify({
-          format: 1,
-          cues: [
-            { id: 'n-0', sessionId: petC, seq: 0, snippet: '今天临时借用会议室电脑调试', kind: 'experience', salience: 0.80, at: nowIso, consolidated: false },
-            { id: 'n-1', sessionId: petC, seq: 1, snippet: '我平时习惯用 Neovim 写代码', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-            { id: 'n-2', sessionId: petC, seq: 2, snippet: '我平时习惯早上喝热美式', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
-          ],
-        }),
-        'utf8',
-      )
+      seedCoreCues(memoryDir, [
+        { id: 'n-0', sessionId: petC, seq: 0, snippet: '今天临时借用会议室电脑调试', kind: 'experience', salience: 0.80, at: nowIso, consolidated: false },
+        { id: 'n-1', sessionId: petC, seq: 1, snippet: '我平时习惯用 Neovim 写代码', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+        { id: 'n-2', sessionId: petC, seq: 2, snippet: '我平时习惯早上喝热美式', kind: 'preference', salience: 0.85, at: nowIso, consolidated: false },
+      ])
       const storeC = await MemoryStore.open(memoryDir)
       try {
         vi.spyOn(rootAgent, 'tryGenerateEphemeral').mockResolvedValueOnce({
@@ -778,7 +760,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
       const root = await loop.create(SessionId('main-consolidate-pet'), { provider: 'mock', model: 'stub' })
 
       // 1. Retracting via colloquial phrase suppresses seq against re-recording and consolidation
-      const storeCheck = await MemoryStore.open(join(dir, 'avenlo', 'memory'))
+      const storeCheck = await MemoryStore.open(join(dir, 'avenlo'))
       try {
         const added = await storeCheck.recordUserCue(root.session.id, 10, '我喜欢喝冰美式')
         expect(added).toBeDefined()
@@ -885,7 +867,7 @@ describe('hippocampus cues, multi-turn authority, Ebbinghaus decay, and petDiges
       }
       expect(ephSpy).toHaveBeenCalledTimes(1)
       expect(ctx.avenloMemoryConsolidate.hasUnconsolidatedCues(root.session.id)).toBe(false)
-      const verifyStore = await MemoryStore.open(join(dir, 'avenlo', 'memory'))
+      const verifyStore = await MemoryStore.open(join(dir, 'avenlo'))
       try {
         expect(verifyStore.listApproved({ sessionId: root.session.id }).map(row => row.text)).toContain('我喜欢养橘猫')
       } finally {

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -10,7 +10,9 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import * as memory from '../src/index.ts'
+import { closeCoreDb } from '../src/core-db.ts'
 import { MemoryStore } from '../src/store.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import type { MemoryId } from '../src/types.ts'
 
 class Adapter extends LlmAdapter {
@@ -30,20 +32,25 @@ afterEach(async () => {
 async function fixture(initialUser = true, seedDraft = false, seedStore?: (store: MemoryStore) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'avenlo-source-gesture-'))
   disposers.push(async () => {
+    closeCoreDb(join(directory, 'avenlo'))
     if (!resolve(directory).startsWith(resolve(tmpdir()) + sep + 'avenlo-source-gesture-')) throw new Error('unexpected cleanup path')
     await rm(directory, { recursive: true, force: true })
   })
   vi.stubEnv('DSH_HOME', directory)
   if (seedDraft || seedStore !== undefined) {
-    const seed = await MemoryStore.open(join(directory, 'avenlo', 'memory'))
-    if (seedDraft) {
-      await seed.propose({
-        category: 'user_fact',
-        text: '原会话留下的待批内容',
-        source: { sessionId: SessionId('historical'), seqs: [1], detail: '合成的历史用户事件', nature: 'reported' },
-      })
+    const seed = await MemoryStore.open(join(directory, 'avenlo'))
+    try {
+      if (seedDraft) {
+        await seed.propose({
+          category: 'user_fact',
+          text: '原会话留下的待批内容',
+          source: { sessionId: SessionId('historical'), seqs: [1], detail: '合成的历史用户事件', nature: 'reported' },
+        })
+      }
+      if (seedStore !== undefined) await seedStore(seed)
+    } finally {
+      seed.close()
     }
-    if (seedStore !== undefined) await seedStore(seed)
   }
   const ctx = new Context()
   disposers.push(() => ctx.fiber.dispose())
@@ -68,7 +75,7 @@ async function fixture(initialUser = true, seedDraft = false, seedStore?: (store
   }
   if (initialUser) await send('请记住：用户偏好绿茶')
   const call = (name: string, args: object) => ctx.tools.execute({ name, callId: ToolCallId('source-check'), arguments: args, agent, signal: new AbortController().signal })
-  const reopen = () => MemoryStore.open(join(directory, 'avenlo', 'memory'))
+  const reopen = () => MemoryStore.open(join(directory, 'avenlo'))
   return {
     directory, ctx, adapter, agent, loop, send, call, reopen, questionFiber, questionRequests,
     setChoice: (value: string | undefined) => { choice = value },
@@ -307,9 +314,9 @@ it('returns authoritative undo state when the original audit and its undo occupy
   expect(older.evolutions.some(row => row.undoOf === original.id)).toBe(false)
   expect(older.evolutions.find(row => row.id === original.id)).toHaveProperty('undone', true)
   expect(recent.evolutions.find(row => row.kind === 'replace')).toHaveProperty('undone', false)
-  const file = join(h.directory, 'avenlo', 'memory', 'memories.json'), before = await readFile(file, 'utf8')
+  const avenloDir = join(h.directory, 'avenlo'), before = readCoreMemoryDoc(avenloDir).memories
   await expect(ui.undo(h.agent, original.id, signal)).rejects.toThrow(/已撤销/)
-  expect(await readFile(file, 'utf8')).toBe(before)
+  expect(readCoreMemoryDoc(avenloDir).memories).toEqual(before)
   expect((await h.reopen()).evolutions({ sessionId: h.agent.session.id }).find(row => row.id === original.id)).toHaveProperty('undone', true)
   expect(h.adapter.requests).toBe(0)
 })

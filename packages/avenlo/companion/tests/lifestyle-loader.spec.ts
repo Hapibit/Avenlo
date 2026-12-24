@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { runLoaderSmoke } from '@deepseek-ai/dsh-loader-smoke'
+import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 
 const repository = fileURLToPath(new URL('../../../../', import.meta.url))
 const llmModule = new URL('../../../llm/llm/src/index.ts', import.meta.url).href
@@ -90,19 +91,20 @@ export function apply(ctx) { ctx.llm.registerAdapter(['avenlo-lifestyle-fake'], 
 
 const driverSource = String.raw`
 import assert from 'node:assert/strict'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { bootProductionProfile } from __PROFILE_MODULE__
 
-const personaPath = join(process.cwd(), '.dsh', 'avenlo', 'companion', 'persona.json')
-await mkdir(join(process.cwd(), '.dsh', 'avenlo', 'companion'), { recursive: true })
-const legacyPersona = JSON.stringify({ format: 1, persona: {
-  name: 'Avenlo', description: '', growthEnabled: true, growth: [],
-  style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
-} }) + '\n'
-await writeFile(personaPath, legacyPersona)
 const ctx = await bootProductionProfile({ binName: 'avenlo-lifestyle-loader', profile: 'headless', overlayPaths: [process.argv[2]] })
 const controller = new AbortController()
+function readDiarySnapshot() {
+  const db = new DatabaseSync(join(process.env.DSH_HOME, 'avenlo', 'avenlo-core.sqlite'), { readOnly: true })
+  try {
+    return JSON.stringify(db.prepare('SELECT payload_json FROM companion_diary ORDER BY created_at ASC, rowid ASC').all().map(row => JSON.parse(row.payload_json)))
+  } finally {
+    db.close()
+  }
+}
 try {
   if (ctx.agents.roots().length === 0) await new Promise(resolve => { const off = ctx.on('agent/created', () => { off(); resolve() }) })
   const roots = ctx.agents.roots()
@@ -124,9 +126,8 @@ try {
   assert.equal(global.persona.name, '大肥鱼')
   assert(global.persona.description.includes('虚拟小屋'))
   assert(global.persona.style.custom.length > 0)
-  assert.equal(global.persona.growth.length, 3)
+  assert.equal(global.persona.growth.length, 0)
   assert.equal(global.current.persona.name, global.persona.name)
-  assert.equal(await readFile(personaPath + '.before-builtin-defaults', 'utf8'), legacyPersona)
   const stream = owner.watchLifestyle('2026-11-13', '2026-11', signal)
   assert.equal((await stream.next()).value.life.diary.length, 0)
   await owner.applyLife({ kind: 'dayplan', date: '2026-11-13', title: 'Loader 目标日程', mood: '', items: [{ start: '00:00', end: '24:00', activity: '读书', location: '家', detail: '', with: '' }] }, signal)
@@ -165,9 +166,8 @@ try {
   assert.equal(events.findLast(event => event.type === 'turn/end')?.data.reason.kind, 'completed')
   const frame = (await stream.next()).value
   assert(frame.life.diary.some(entry => entry.date === '2026-11-13' && entry.text === '合成角色日记'))
-  const path = join(process.env.DSH_HOME, 'avenlo', 'companion', 'diary.json')
-  const written = await readFile(path, 'utf8')
-  assert(JSON.parse(written).entries.some(entry => entry.date === '2026-11-13' && entry.text === '合成角色日记'))
+  const written = readDiarySnapshot()
+  assert(JSON.parse(written).some(entry => entry.date === '2026-11-13' && entry.text === '合成角色日记'))
   for (const date of ['2026-11-14', '2026-11-15']) {
     const count = agent.session.snapshotEvents().length
     await owner.enqueueGeneration(agent, 'diary', date, signal)
@@ -176,14 +176,14 @@ try {
     const results = turn.filter(event => event.type === 'tool/result')
     if (date === '2026-11-14') assert.equal(results.length, 0)
     else assert(results.some(event => event.data.message.isError === true))
-    assert.equal(await readFile(path, 'utf8'), written)
+    assert.equal(readDiarySnapshot(), written)
     assert(!owner.lifeOverview(date, signal).diary.some(entry => entry.date === date))
   }
   const beforeTrial = agent.session.snapshotEvents().length
   const trial = await owner.enqueueStyleTrial(agent, signal)
   assert.equal(trial.text, '合成试说')
   assert.equal(agent.session.snapshotEvents().length, beforeTrial)
-  assert.equal(await readFile(path, 'utf8'), written)
+  assert.equal(readDiarySnapshot(), written)
   assert.equal(ctx.agents.roots().length, 1)
   assert.equal(ctx.agents.list().length, 1)
   assert.equal(ctx.agents.roots()[0], agent)
@@ -253,8 +253,18 @@ it('runs owner generation through the real profile, root loop, tool, disk and UI
       label: 'avenlo-lifestyle', tempDirPrefix: 'avenlo-lifestyle-loader-', binScript: driver, libBinScript: driver, configPath,
       tsconfigPath: join(repository, 'tsconfig.json'), mode: 'src', sourceImport: 'tsx/esm', processTimeoutMs: 60_000,
       env: { DSH_TELEMETRY_DISABLED: '1' },
-      inspect: async (cwd) => {
-        persisted = JSON.parse(await readFile(join(cwd, '.dsh', 'avenlo', 'companion', 'diary.json'), 'utf8')) as typeof persisted
+      inspect: (cwd) => {
+        const db = openCompanionCoreDb(join(cwd, '.dsh', 'avenlo', 'avenlo-core.sqlite'))
+        try {
+          const rows = db.withRead((_db, prepare) => (
+            prepare('SELECT payload_json FROM companion_diary ORDER BY created_at ASC, rowid ASC').all() as { payload_json: string }[]
+          ), [])
+          persisted = { entries: rows.map(row => JSON.parse(row.payload_json) as { date: string; text: string }) }
+        } finally {
+          db.close()
+          closeAllCompanionCoreDbs()
+        }
+        return Promise.resolve()
       },
     })
     expect(result.stdout).toContain('AVENLO_LIFESTYLE_LOADER_OK')

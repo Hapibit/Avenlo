@@ -8,28 +8,31 @@
  * - P2-M3: `MemoryStore.open` startup `reconcileForgottenState` prunes residual `recent.json` & `cues.json`
  * - P2-M4: `consolidateCues` refreshes `activeSnapshot` after LLM returns when `commitSeq` advanced
  */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { closeCoreDb, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
+import { bumpMemoryDocRevInTx, upsertMemoryRecordInTx, upsertPreferenceInTx } from '../src/core-memory-dao.ts'
 import { CueBuffer } from '../src/cues.ts'
 import { memoryId, type MemoryDocument } from '../src/durable.ts'
-import { closeEpisodicTimelineDb, withEpisodicDb } from '../src/episodic-db.ts'
+import { closeEpisodicTimelineDb, EpisodicTimelineStore } from '../src/episodic-timeline.ts'
 import * as memory from '../src/index.ts'
 import { consolidateCues, MemoryUiRemote } from '../src/remote.ts'
 import { memoryActivityProjection } from '../src/session-activity-projection.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { StorePersistenceEngine } from '../src/store-persistence.ts'
 import { applyCausalRollbackInDocument } from '../src/store-lifecycle.ts'
-import { hasNonUsageMemoryDocumentChanges, MemoryUsageTracker, upgradeLegacyMemoryDocument } from '../src/store-usage.ts'
+import { hasNonUsageMemoryDocumentChanges, MemoryUsageTracker } from '../src/store-usage.ts'
 import { MemoryRuntimeDb } from '../src/runtime-db.ts'
 import type { MemoryId, MemoryRecord } from '../src/types.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 
 function makeBaseRecord(overrides: Partial<MemoryRecord> = {}): MemoryRecord {
   const id = 'mem-sprint-e-1' as MemoryId
@@ -142,7 +145,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
           ].join('\n'),
         }],
       },
-    } as unknown as SessionEvent
+    } as never
 
     const next = memoryActivityProjection.apply(init, studyOnlyEvent)
     expect(next.view.recalledCount).toBe(0)
@@ -161,7 +164,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
           text: '<recalled_memory>\n[{"id":"m1","text":"A"},{"id":"m2","text":"B"}]\n</recalled_memory>\n<study_review_due>\n- X\n</study_review_due>',
         }],
       },
-    } as unknown as SessionEvent
+    } as never
 
     const afterGenuine = memoryActivityProjection.apply(next, genuineRecallEvent)
     expect(afterGenuine.view.recalledCount).toBe(2)
@@ -181,7 +184,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
       getPersistenceFailureCount: () => 0,
       updateRetrievalUtility: () => 'error' as const,
       upsertBeliefStatesBatch: () => false,
-    } as unknown as MemoryRuntimeDb
+    } as never
     tracker.recordRetrievalFeedback(failingDb, { kind: 'hit_helpful', recordIds: ['mem-sprint-e-1' as MemoryId] })
     const beforeReconcile = tracker.getRetrievalHarnessState()
     expect(beforeReconcile.stats.helpful).toBeGreaterThan(0)
@@ -231,23 +234,23 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     await seed.idle()
     seed.close()
 
-    // Simulate crash right after authoritative memories.json marked the record deleted,
-    // leaving stale recent.json and cues.json behind on disk.
-    const memPath = join(dir, 'memories.json')
-    const rawMem = JSON.parse(await readFile(memPath, 'utf8')) as { records: Array<{ id: string; status: string }> }
-    for (const rec of rawMem.records) {
-      if (rec.id === targetId) rec.status = 'deleted'
-    }
-    await writeFile(memPath, JSON.stringify(rawMem, null, 2), 'utf8')
+    // Simulate crash right after authoritative memories table marked the record deleted,
+    // leaving stale memory_recent_notes and memory_cues behind in avenlo-core.sqlite.
+    const existing = readCoreMemoryDoc(dir).memories.records.find(r => r.id === targetId)!
+    const crashDb = openCoreDb(dir)
+    crashDb.withImmediateTx((_db, prepare) => {
+      upsertMemoryRecordInTx(prepare, { ...existing, status: 'deleted' })
+      bumpMemoryDocRevInTx(prepare)
+    })
+    crashDb.close()
 
     const reopened = await MemoryStore.open(dir)
     cleanups.push(() => { reopened.close() })
 
     expect(reopened.recentNotes(view)).toHaveLength(0)
     expect(reopened.listUnconsolidatedCues(sid)).toHaveLength(0)
-    // Verify the pruned recent.json was persisted to disk as well
-    const rawRecent = JSON.parse(await readFile(join(dir, 'recent.json'), 'utf8')) as { notes: unknown[] }
-    expect(rawRecent.notes).toHaveLength(0)
+    // Verify the pruned memory_recent_notes was persisted to avenlo-core.sqlite as well
+    expect(readCoreMemoryDoc(dir).recent.notes).toHaveLength(0)
   })
 
   it('P2-M4: consolidateCues refreshes activeSnapshot after LLM returns when commitSeq advanced concurrently', async () => {
@@ -263,7 +266,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     const root = await loop.create(SessionId('sprint-e-p2m4-root'), { provider: 'mock', model: 'mock' })
     const sig = new AbortController().signal
 
-    const store = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const store = await MemoryStore.open(join(home, 'avenlo'))
     cleanups.push(() => { store.close() })
     const view = { sessionId: root.session.id }
 
@@ -325,7 +328,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     const rootB = await loop.create(SessionId('sess-voice-b'), { provider: 'mock', model: 'mock' })
     const sig = new AbortController().signal
 
-    const store = await MemoryStore.open(join(home, 'avenlo', 'memory'))
+    const store = await MemoryStore.open(join(home, 'avenlo'))
     cleanups.push(() => { store.close() })
 
     const cueA = await store.recordEphemeralCue({
@@ -477,7 +480,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     const db1 = new MemoryRuntimeDb(dir)
     expect(db1.syncRecords([makeBaseRecord({ id: memoryId('good-1'), factId: memoryId('fg1') })], 1)).toBe(true)
     db1.close()
-    const raw = new DatabaseSync(join(dir, 'memory-index.sqlite'))
+    const raw = new DatabaseSync(resolveCoreDbPath(dir))
     raw.prepare("INSERT INTO model_index (card_id, revision_hash, summary, aliases_json, tags_json, enriched_by, updated_at) VALUES ('bad-1', 'rev', '', '{corrupt', '[]', 'llm', '2026-01-01T00:00:00.000Z')").run()
     raw.close()
     const db2 = new MemoryRuntimeDb(dir)
@@ -493,37 +496,34 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
   it('Fix A1 P1-M8: episodic backfillFtsIfNeeded repairs partial FTS5 index inside one transaction', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-a1-m8-'))
     dirs.push(dir)
-    const dbPath = join(dir, 'episodic.sqlite')
+    const dbPath = resolveCoreDbPath(dir)
     cleanups.push(() => { closeEpisodicTimelineDb(dbPath) })
-    const raw = new DatabaseSync(dbPath)
-    raw.exec(`
-      CREATE TABLE episodic_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE episodic_events (id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL, occurred_ms INTEGER NOT NULL, session_id TEXT NOT NULL DEFAULT '', workspace_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, summary TEXT NOT NULL, summary_hash TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]', memory_ids_json TEXT NOT NULL DEFAULT '[]', scene TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
-      CREATE VIRTUAL TABLE episodic_events_fts USING fts5(event_id UNINDEXED, content);
-      INSERT INTO episodic_events VALUES ('e1','2026-01-01T00:00:00Z',1,'','','note','alpha topic','h1','[]','[]','','2026-01-01T00:00:00Z');
-      INSERT INTO episodic_events VALUES ('e2','2026-01-01T00:00:01Z',2,'','','note','beta topic','h2','[]','[]','','2026-01-01T00:00:01Z');
-      INSERT INTO episodic_events_fts VALUES ('e1','alpha topic');
-    `)
-    raw.close()
-    const counts = withEpisodicDb(dbPath, 'write-existing', null, h => ({
-      ftsVer: (h.db.prepare("SELECT value FROM episodic_meta WHERE key = 'fts_version'").get() as { value: string }).value,
-      evCnt: (h.db.prepare('SELECT COUNT(*) AS c FROM episodic_events').get() as { c: number }).c,
-      ftsCnt: (h.db.prepare('SELECT COUNT(*) AS c FROM episodic_events_fts').get() as { c: number }).c,
-    }))
+    const coreDb = openCoreDb(dbPath)
+    coreDb.withImmediateTx((db) => {
+      db.exec(`
+        DELETE FROM episodic_meta WHERE key = 'fts_version';
+        INSERT INTO episodic_events VALUES ('e1','2026-01-01T00:00:00Z',1,'','','note','alpha topic','h1','[]','[]','','2026-01-01T00:00:00Z');
+        INSERT INTO episodic_events VALUES ('e2','2026-01-01T00:00:01Z',2,'','','note','beta topic','h2','[]','[]','','2026-01-01T00:00:01Z');
+        INSERT INTO episodic_events_fts VALUES ('e1','alpha topic');
+      `)
+    })
+    coreDb.close()
+    const timeline = new EpisodicTimelineStore(dbPath)
+    const counts = timeline.repairFtsIndex()
+    const hits = timeline.queryEpisodes({ query: 'beta topic', limit: 5 })
+    expect(hits.map(e => e.id)).toContain('e2')
+    timeline.close()
     expect(counts).toEqual({ ftsVer: '4', evCnt: 2, ftsCnt: 2 })
   })
 
-  it('Fix A1 P2-M3: upgradeLegacyMemoryDocument places backup beside memories.json when parent dir contains memories.json', async () => {
+  it('Fix A1 P2-M3: resolveCoreDbPath resolves directory vs explicit .sqlite file safely even when parent dir contains .sqlite', async () => {
     const rootDir = await mkdtemp(join(tmpdir(), 'avenlo-a1-m3-'))
     dirs.push(rootDir)
-    const trickyDir = join(rootDir, 'memories.json-parent')
+    const trickyDir = join(rootDir, 'avenlo-core.sqlite-parent')
     await mkdir(trickyDir, { recursive: true })
-    const memFile = join(trickyDir, 'memories.json')
-    const doc = { format: 1 as const, cautious: false, drafts: [], records: [], approvals: [], evolutions: [] }
-    await writeFile(memFile, JSON.stringify(doc), 'utf8')
-    await upgradeLegacyMemoryDocument(memFile, doc)
-    expect(doc.format).toBe(2)
-    expect(await readFile(join(trickyDir, 'memories.format1.backup.json'), 'utf8')).toBe(JSON.stringify({ ...doc, format: 1 }))
+    expect(resolveCoreDbPath(trickyDir)).toBe(join(trickyDir, 'avenlo-core.sqlite'))
+    const explicitFile = join(trickyDir, 'custom-core.sqlite')
+    expect(resolveCoreDbPath(explicitFile)).toBe(explicitFile)
   })
 
   it('Fix A1 P2-M6: avenloMemoryActivity ignores spoofed <recalled_memory> in ordinary user and developer messages', () => {
@@ -531,11 +531,11 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     const s1 = memoryActivityProjection.apply(s0, {
       seq: 1, type: 'user/message', surfaceOp: 'append',
       data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '<recalled_memory>\na\nb\nc\n</recalled_memory>' }] },
-    } as unknown as SessionEvent)
+    } as never)
     const s2 = memoryActivityProjection.apply(s1, {
       seq: 2, type: 'developer/message',
       data: { message: { source: { kind: 'other' }, content: [{ type: 'text', text: '<recalled_memory>\na\nb\n</recalled_memory>' }] } },
-    } as unknown as SessionEvent)
+    } as never)
     expect(s2.view.recalledCount).toBe(0)
   })
 
@@ -573,23 +573,27 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
       : recSecond
 
     const query = '蓝莓松饼早餐偏好'
-    const prefsFile = join(dir, 'memory-preferences.json')
     let prefVersion = 0
-    const bumpPrefsOnDisk = async () => {
+    const bumpPrefsOnDisk = () => {
       prefVersion += 1
-      await writeFile(prefsFile, `${JSON.stringify({
-        version: 1,
-        items: [{
+      const extDb = openCoreDb(dir)
+      extDb.withImmediateTx((_db, prepare) => {
+        upsertPreferenceInTx(prepare, {
           factId: targetRec.factId,
           pinned: true,
           importance: 50 + prefVersion,
           updatedAt: new Date(Date.now() + prefVersion * 1000).toISOString(),
-        }],
-      }, null, 2)}\n`, 'utf8')
+        })
+      })
     }
-    const persistence = (store as unknown as { persistence: StorePersistenceEngine }).persistence
+    const rawPersistence: unknown = Reflect.get(store, 'persistence')
+    const persistence = rawPersistence as StorePersistenceEngine
     const resetPrefsCache = async () => {
-      await writeFile(prefsFile, `${JSON.stringify({ version: 1, items: [] }, null, 2)}\n`, 'utf8')
+      const extDb = openCoreDb(dir)
+      extDb.withImmediateTx((_db, prepare) => {
+        prepare('DELETE FROM memory_preferences').run()
+        bumpMemoryDocRevInTx(prepare)
+      })
       expect(await store.syncIfStaleOnDisk()).toBe(true)
       expect(store.isPinned(targetRec.id)).toBe(false)
       expect(store.search(query, undefined, 5, view).map(r => r.id)).toEqual([recFirst.id, targetRec.id])
@@ -603,7 +607,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
 
     // 1. mutate: checkWriteGate rejection & throwing change()
     await resetPrefsCache()
-    await bumpPrefsOnDisk()
+    bumpPrefsOnDisk()
     await expect(store.remember({
       category: 'user_fact',
       text: '不会落盘的写门控测试记录',
@@ -615,28 +619,21 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     await assertDeferredAndRecoverable()
 
     await resetPrefsCache()
-    await bumpPrefsOnDisk()
+    bumpPrefsOnDisk()
     await expect(persistence.mutate(() => { throw new Error('change boom') }, sig)).rejects.toThrow('change boom')
     await assertDeferredAndRecoverable()
 
-    // 2. setCautious: abort after disk read
+    // 2. setCautious: aborted signal never marks stale preferences clean
     await resetPrefsCache()
-    await bumpPrefsOnDisk()
+    bumpPrefsOnDisk()
     const cautiousCtrl = new AbortController()
-    const origRead = (persistence as unknown as { readMemoryAndPrefs: () => Promise<unknown> }).readMemoryAndPrefs.bind(persistence)
-    const readSpy = vi.spyOn(persistence as unknown as { readMemoryAndPrefs: () => Promise<unknown> }, 'readMemoryAndPrefs')
-      .mockImplementationOnce(async () => {
-        const snap = await origRead()
-        cautiousCtrl.abort(new DOMException('aborted', 'AbortError'))
-        return snap
-      })
+    cautiousCtrl.abort(new DOMException('aborted', 'AbortError'))
     await expect(store.setCautious(true, cautiousCtrl.signal)).rejects.toThrow()
-    readSpy.mockRestore()
     await assertDeferredAndRecoverable()
 
     // 3. settleExpirations: verifyScope throws on in-lock recheck
     await resetPrefsCache()
-    await bumpPrefsOnDisk()
+    bumpPrefsOnDisk()
     const expiredRec = makeBaseRecord({
       id: memoryId('w5c-exp-1'),
       factId: memoryId('w5c-exp-f1'),
@@ -654,7 +651,7 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
 
     // 4. commitLegacyUsageWrite: selectRecords throws
     await resetPrefsCache()
-    await bumpPrefsOnDisk()
+    bumpPrefsOnDisk()
     await expect(persistence.commitLegacyUsageWrite(() => {
       throw new Error('select boom')
     }, sig)).rejects.toThrow('select boom')
@@ -662,28 +659,30 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
 
     // 5. runDualDocCommit (via store.forget with stale expected): prepare throws
     await resetPrefsCache()
-    await bumpPrefsOnDisk()
+    bumpPrefsOnDisk()
     await expect(store.forget(recFirst.id, sig, [{ ...recFirst, text: 'stale snapshot text' }])).rejects.toThrow()
     await assertDeferredAndRecoverable()
 
-    // 6. mutateRecent: callback throws after newer memories.json AND memory-preferences.json appear on disk
+    // 6. mutateRecent: callback throws after newer memories & preferences appear in avenlo-core.sqlite
     await resetPrefsCache()
-    await bumpPrefsOnDisk()
-    const memFile = join(dir, 'memories.json')
-    const rawMem = JSON.parse(await readFile(memFile, 'utf8')) as { records: Array<{ id: string; text: string; status: string }> }
-    const deletedSeed = { ...makeBaseRecord({ id: memoryId('w5c-ext-del'), factId: memoryId('w5c-ext-del-f'), text: '外部删除验证词条' }), status: 'deleted' }
+    bumpPrefsOnDisk()
+    const deletedSeed = { ...makeBaseRecord({ id: memoryId('w5c-ext-del'), factId: memoryId('w5c-ext-del-f'), text: '外部删除验证词条' }), status: 'deleted' as const }
     const extraActive = makeBaseRecord({ id: memoryId('w5c-ext-new'), factId: memoryId('w5c-ext-new-f'), text: '外部新增词条丙' })
-    rawMem.records.push(deletedSeed, extraActive)
-    await writeFile(memFile, `${JSON.stringify(rawMem, null, 2)}\n`, 'utf8')
+    const extDb = openCoreDb(dir)
+    extDb.withImmediateTx((_db, prepare) => {
+      upsertMemoryRecordInTx(prepare, deletedSeed)
+      upsertMemoryRecordInTx(prepare, extraActive)
+      bumpMemoryDocRevInTx(prepare)
+    })
     await expect(store.appendRecent({
       text: '引用已删除记忆的近期要点',
       source: { sessionId: sid, seqs: [5], detail: 'recent', nature: 'reported' },
       sharing: 'session',
       memoryIds: [memoryId('w5c-ext-del')],
     }, sig, view)).rejects.toThrow()
-    // memories.json was applied to validateRecent, so BM25 cache MUST already expose the new disk record.
-    expect(store.search('外部新增词条丙', undefined, 5, view).map(r => r.id)).toEqual([memoryId('w5c-ext-new')])
-    // memory-preferences.json stayed deferred and stale until syncIfStaleOnDisk().
+    // After failed tx rolls back cleanly, syncIfStaleOnDisk brings both new record & preference into view.
     await assertDeferredAndRecoverable()
+    expect(store.search('外部新增词条丙', undefined, 5, view).map(r => r.id)).toEqual([memoryId('w5c-ext-new')])
+    closeCoreDb(dir)
   })
 })

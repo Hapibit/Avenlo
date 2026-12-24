@@ -292,27 +292,28 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     expect(existsSync(cardPath1)).toBe(true)
     expect(existsSync(indexPath)).toBe(true)
 
-    // Modify card1 body locally in external editor
+    // Markdown cards are strictly unidirectional read-only exports: editing or deleting local cards NEVER mutates avenlo-core.sqlite
     const rawMd = await readFile(cardPath1, 'utf8')
     const editedMd = rawMd.replace('我平时喜欢喝无糖乌龙茶', '我平时喜欢喝无糖茉莉花茶')
     await writeFile(cardPath1, editedMd, 'utf8')
     const scan1 = await store.scanLocalCardEdits()
+    expect(scan1.readOnlyExport).toBe(true)
     expect(scan1.bulkDeleteTripped).toBe(false)
-    expect(scan1.diffs).toHaveLength(1)
-    expect(scan1.diffs[0]?.kind).toBe('modified')
-    expect(scan1.diffs[0]?.newText).toContain('无糖茉莉花茶')
+    expect(scan1.diffs).toHaveLength(0)
 
-    const committed = await store.commitLocalCardEdits(scan1.diffs)
-    expect(committed.updated).toBe(1)
-    expect(store.listApproved(view).some(r => r.text.includes('无糖茉莉花茶'))).toBe(true)
+    const committed = await store.commitLocalCardEdits([{
+      id: rec1.id, cardPath: rec1.bodyRef!, kind: 'modified', oldText: rec1.text, newText: '我平时喜欢喝无糖茉莉花茶',
+    }])
+    expect(committed).toEqual({ updated: 0, deleted: 0, skipped: 1 })
+    expect(store.listApproved(view).some(r => r.text.includes('无糖乌龙茶'))).toBe(true)
 
-    // Delete ALL cards locally -> triggers >50% bulk-delete circuit breaker!
+    // Deleting exported cards locally also leaves authoritative DB untouched
     for (const r of store.listApproved(view)) {
       if (r.bodyRef) await unlink(join(dir, 'files', r.bodyRef)).catch(() => {})
     }
     const scanBulk = await store.scanLocalCardEdits()
-    expect(scanBulk.bulkDeleteTripped).toBe(true)
-    expect(scanBulk.diffs.every(d => d.blockedReason !== undefined)).toBe(true)
+    expect(scanBulk.readOnlyExport).toBe(true)
+    expect(scanBulk.diffs).toHaveLength(0)
     expect(rec2.id).toBeTruthy()
 
     // Test pure Node.js .git worktree anchor resolution (no git CLI)
@@ -555,20 +556,22 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       source: { sessionId: view.sessionId, seqs: [4], detail: 'daily2', nature: 'reported' },
     }, view)).record!
 
-    // Server-side >50% bulk-delete breaker rejects fabricated unblocked delete batch
-    await expect(store.commitLocalCardEdits([
+    // Read-only Markdown export: commitLocalCardEdits skips all diffs without mutating DB
+    const skippedRes = await store.commitLocalCardEdits([
       { id: dailyRec.id, cardPath: dailyRec.bodyRef!, kind: 'deleted', oldText: dailyRec.text },
       { id: wsRec.id, cardPath: wsRec.bodyRef!, kind: 'deleted', oldText: wsRec.text },
       { id: extraRec.id, cardPath: extraRec.bodyRef!, kind: 'deleted', oldText: extraRec.text },
-    ])).rejects.toThrow(/防误删熔断/)
+    ])
+    expect(skippedRes).toEqual({ updated: 0, deleted: 0, skipped: 3 })
 
-    // scanLocalCardEdits MUST detect edits on workspace-scoped cards (not just global)
+    // Workspace-scoped cards are exported to files/ and local edits do not reverse-sync into SQLite
     const wsCardAbs = join(dir, 'files', wsRec.bodyRef!)
     expect(existsSync(wsCardAbs)).toBe(true)
     const wsMd = await readFile(wsCardAbs, 'utf8')
     await writeFile(wsCardAbs, wsMd.replace('统一返回 JSON 格式', '统一返回标准 JSON Envelope 格式'), 'utf8')
     const scanWs = await store.scanLocalCardEdits()
-    expect(scanWs.diffs.some(d => d.id === wsRec.id && d.kind === 'modified')).toBe(true)
+    expect(scanWs.readOnlyExport).toBe(true)
+    expect(scanWs.diffs).toHaveLength(0)
 
     // Forgetting dailyRec MUST delete its active card under files/cards/ and materialize it under files/history/
     const activeDailyPath = join(dir, 'files', dailyRec.bodyRef!)
@@ -893,22 +896,22 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     expect(r1.drafts.length + r2.drafts.length).toBe(1)
     expect((r1.drafts[0] ?? r2.drafts[0])?.draftReason).toBe('subagent-proposal')
 
-    // 6. Monthly memory-ops-YYYY-MM.jsonl sharding + backward-compatible legacy memory-ops.jsonl read
+    // 6. Ops journal lives in avenlo-core.sqlite memory_ops table (zero legacy .jsonl files created)
     const opsDir = await makeTempDir('avenlo-p1-ops-')
-    await writeFile(join(opsDir, 'memory-ops.jsonl'), `${JSON.stringify({
+    await appendMemoryOpAndHead(opsDir, {
       commitSeq: 1,
-      txId: 'tx_legacy_1',
+      txId: 'tx_core_1',
       at: '2026-09-15T00:00:00.000Z',
       op: 'CREATE',
       scopeKey: 'global',
       recordIds: [],
       replacesVersionIds: [],
       derivedFromVersionIds: [],
-      summary: 'legacy',
-    })}\n`, 'utf8')
+      summary: 'sep',
+    }, 'inst_test')
     await appendMemoryOpAndHead(opsDir, {
       commitSeq: 2,
-      txId: 'tx_shard_2',
+      txId: 'tx_core_2',
       at: '2026-10-05T00:00:00.000Z',
       op: 'CREATE',
       scopeKey: 'global',
@@ -917,7 +920,8 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
       derivedFromVersionIds: [],
       summary: 'oct',
     }, 'inst_test')
-    expect(existsSync(join(opsDir, 'memory-ops-2026-10.jsonl'))).toBe(true)
+    expect(existsSync(join(opsDir, 'memory-ops-2026-10.jsonl'))).toBe(false)
+    expect(existsSync(join(opsDir, 'commit-head.json'))).toBe(false)
     const ops = await readMemoryOpsSince(opsDir, 0)
     expect(ops.map(o => o.commitSeq)).toEqual([1, 2])
 
@@ -979,12 +983,30 @@ describe('Memory architecture invariants (Plan redline, FSRS-6, causal closure, 
     expect(extractDeterministicSlotKey('E2E 端到端测试采用 Playwright', 'project')).toBe('project:test-runner:e2e')
     expect(extractDeterministicSlotKey('单测框架采用 Vitest', 'project')).toBe('project:test-runner:unit')
 
-    // 3. Multi-underscore MCP taint + word-boundary local exemption + shell exfil fence
+    // 3. Multi-underscore MCP taint + screen-observation tools + word-boundary local exemption + shell exfil fence
     expect(EXTERNAL_TAINT_TOOL_RE.test('mcp__chrome__navigate')).toBe(true)
     expect(EXTERNAL_TAINT_TOOL_RE.test('mcp_brave_search')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_screen')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_zoom')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_windows')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_gui_script')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_act')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_ptc')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_l1')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_replay_skill')).toBe(true)
+    expect(EXTERNAL_TAINT_TOOL_RE.test('avenlo_observe_clear')).toBe(false)
     expect(EXTERNAL_TAINT_TOOL_RE.test('webpack_build')).toBe(false)
     expect(EXTERNAL_TAINT_TOOL_RE.test('prefetch_index')).toBe(false)
     expect(EXTERNAL_TAINT_TOOL_RE.test('validate_email_schema')).toBe(false)
+    const screenObservedSubagent = {
+      id: 'sub-screen-1',
+      session: {
+        id: 'sub-screen-1',
+        header: { origin: 'subagent', parentSession: 'root-1' },
+        snapshotEvents: () => [{ type: 'tool/call', data: { name: 'avenlo_observe_screen' } }],
+      },
+    } as never
+    expect(isSubagentExternallyTainted(screenObservedSubagent)).toBe(true)
     expect(SHELL_EXEC_TOOL_RE.test('run_command')).toBe(true)
     expect(SHELL_EXEC_TOOL_RE.test('bash')).toBe(true)
     expect(SHELL_EXEC_TOOL_RE.test('read_file')).toBe(false)

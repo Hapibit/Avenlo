@@ -532,25 +532,21 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
   })
 
   it('sanitizes foreign-content <style> bodies, decodes <meta http-equiv> entities, and ignores commented <head> raw tags', () => {
-    // 1. Foreign content (<svg>/<math>, respecting nested depth and self-closing />) must not treat <style> as rawtext.
-    const svgStyleImg = explainPlugin.prepareExplainWidgetMeta({
+    // 1. Foreign content (<svg>/<math>, respecting nested depth and self-closing />) fails closed on child open tags.
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
       title: 'SVG Style Img Onerror',
       html: '<svg><style><img onerror="alert(1)" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></style></svg>',
-    })
-    expect(svgStyleImg.html).not.toMatch(/\bonerror\b/iu)
-    expect(svgStyleImg.html).toContain('<img ')
+    })).toThrow('离线沙箱')
 
-    const mathStyleImg = explainPlugin.prepareExplainWidgetMeta({
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
       title: 'Math Style Img Onerror',
       html: '<math><style><img onerror="alert(2)"></style></math>',
-    })
-    expect(mathStyleImg.html).not.toMatch(/\bonerror\b/iu)
+    })).toThrow('离线沙箱')
 
-    const nestedSelfClosingSvg = explainPlugin.prepareExplainWidgetMeta({
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
       title: 'Nested Self-Closing SVG Style',
       html: '<svg><svg/><style><img onerror="alert(3)"></style></svg>',
-    })
-    expect(nestedSelfClosingSvg.html).not.toMatch(/\bonerror\b/iu)
+    })).toThrow('离线沙箱')
 
     const afterSelfClosingSvg = explainPlugin.prepareExplainWidgetMeta({
       title: 'HTML Style After Self-Closing SVG',
@@ -612,5 +608,39 @@ describe('@deepseek-ai/dsh-avenlo-explain', () => {
       html: '<html><head><!--><style>.after-abrupt{color:blue}</style>--></head><body><div>ok</div></body></html>',
     })
     expect(abruptHeadComment.html).toContain('.after-abrupt')
+
+    // 4. @import url(...) must never swallow url(...) payloads or bypass external/script CSS checks.
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Import URL External',
+      html: '<style>@import url("https://evil.example/a.css");</style><div>ok</div>',
+    })).toThrow('离线沙箱')
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Import URL Script',
+      html: '<style>@import url(javascript:alert(1));</style><div>ok</div>',
+    })).toThrow('javascript:')
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Image-Set External',
+      html: '<style>.hero{background-image:image-set("https://evil.example/a.png" 1x)}</style><div>ok</div>',
+    })).toThrow('离线沙箱')
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Comment-Adjacent Import URL',
+      html: '<style>@import/*c*/url("https://evil.example/a.css");</style><div>ok</div>',
+    })).toThrow('离线沙箱')
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Image-Set Nested Parens & Escaped Quote',
+      html: '<style>div{background:image-set(linear-gradient(red,blue) 1x,"a\\"b" 1x,"https://evil.example/a.png" 2x)}</style>',
+    })).toThrow('离线沙箱')
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Fake Comment Inside String Literal',
+      html: '<style>div{content:"/*";background:url("https://evil.example/a.png");content:"*/"}</style><div>ok</div>',
+    })).toThrow('离线沙箱')
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Bad-String Newline Recovery & Unclosed URL',
+      html: '<style>div{content:"unclosed\n;background:url("https://evil.example/a.png</style><div>ok</div>',
+    })).toThrow('离线沙箱')
+    expect(() => explainPlugin.prepareExplainWidgetMeta({
+      title: 'CSS Import Layer External String',
+      html: '<style>@import layer(base) "https://evil.example/a.css";</style><div>ok</div>',
+    })).toThrow('离线沙箱')
   })
 })

@@ -4,13 +4,11 @@
  * 零模型 <2ms 匹配话题提及、工作区进入、应用上下文、时间窗与动作前触发器。
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import type { StatementSync } from 'node:sqlite'
 import { refuseDeniedWrite } from './authority.ts'
+import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { refuseSecrets } from './evolution.ts'
-import { isPlainRecord, lockOptions, pickDefined, touchLruMap, writeTextAtomic } from './internal-helpers.ts'
+import { isPlainRecord, pickDefined, touchLruMap } from './internal-helpers.ts'
 
 /** 前瞻触发条件类型。 */
 export type ProspectiveTriggerType =
@@ -53,6 +51,10 @@ export interface ProspectiveTrigger {
   readonly createdTurnId?: string
   /** 可选规范化创建原句指纹，确保同源语句不会当轮自匹配。 */
   readonly sourceMessageKey?: string
+  /** 可选语音/输入起算时间戳（毫秒），用于因果水位线防迟到僵尸复活。 */
+  readonly utteranceStartedAt?: number
+  /** 当该创建请求命中 `commitment_tombstones` 因果水位线被静默拦截时为 `true`。 */
+  readonly droppedByTombstone?: boolean
 }
 
 /** 创建前瞻性记忆触发器时的输入。 */
@@ -63,9 +65,13 @@ export interface CreateProspectiveTriggerInput {
   readonly cadence?: ProspectiveCadence
   readonly cooldownMs?: number
   readonly workspaceId?: string
+  readonly sessionId?: string
+  readonly source?: string
   readonly sourceText?: string
   readonly createdTurnId?: string
   readonly sourceMessageKey?: string
+  readonly utteranceStartedAt?: number | string
+  readonly createdAt?: string
 }
 
 /** 每轮匹配前瞻触发器时提供的实时上下文。 */
@@ -106,7 +112,19 @@ export interface DetectedProspectiveIntent {
   readonly cadence: ProspectiveCadence
 }
 
-const PROSPECTIVE_FILENAME = 'prospective.json'
+/** 计算统一因果承诺表 `commitments.normalized_key` / `commitment_tombstones.normalized_key`（跨 `prospective` / `todo` / `promise` 对齐防复活）。 */
+export function normalizeCommitmentKey(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '').trim()
+}
+
+function formatProspectiveCommitmentText(condition: string, actionPrompt: string): string {
+  const normCondition = normalizeCommitmentKey(condition)
+  const normAction = normalizeCommitmentKey(actionPrompt)
+  if (normCondition.length === 0 || (normAction.length > 0 && normAction.includes(normCondition))) {
+    return actionPrompt
+  }
+  return `${condition}: ${actionPrompt}`
+}
 
 const ZH_ONCE_RE = new RegExp([
   String.raw`^(?:下次|下回|下一次)(?:我|咱们|我们)?(?:聊到|提到|说到|打开|进入|准备|写|做)?\s*(.+?)\s*`,
@@ -323,99 +341,173 @@ export function formatProspectiveReminderBlock(matches: readonly ProspectiveTrig
   return `<prospective_reminder>\n以下前瞻性约定已在当前时刻触发，请在回应中自然履行提醒：\n${lines.join('\n')}\n</prospective_reminder>`
 }
 
-interface ProspectiveDocument {
-  readonly version: 1
-  readonly triggers: ProspectiveTrigger[]
+const VALID_STATUSES: ReadonlySet<string> = new Set(['armed', 'fired', 'resolved', 'snoozed'])
+
+function mapTriggerStatusToCommitmentStatus(status: ProspectiveStatus): 'open' | 'done' | 'snoozed' {
+  return status === 'resolved' || status === 'fired' ? 'done' : status === 'snoozed' ? 'snoozed' : 'open'
 }
 
-const VALID_TRIGGER_TYPES = new Set<string>(['topic_mention', 'workspace_enter', 'app_context', 'time_window', 'before_action'])
-const VALID_CADENCES = new Set<string>(['once', 'recurring', 'until_resolved'])
-const VALID_STATUSES = new Set<string>(['armed', 'fired', 'resolved', 'snoozed'])
-
-function parseTriggerItem(raw: unknown): ProspectiveTrigger | undefined {
-  if (!isPlainRecord(raw)) return undefined
-  const id: unknown = raw.id
-  const triggerType: unknown = raw.triggerType
-  const condition: unknown = raw.condition
-  const actionPrompt: unknown = raw.actionPrompt
-  const cadence: unknown = raw.cadence
-  const status: unknown = raw.status
-  const cooldownMs: unknown = raw.cooldownMs
-  const createdAt: unknown = raw.createdAt
-  const updatedAt: unknown = raw.updatedAt
-  const fireCount: unknown = raw.fireCount
-  if (
-    typeof id !== 'string' || typeof condition !== 'string' || typeof actionPrompt !== 'string'
-    || typeof triggerType !== 'string' || !VALID_TRIGGER_TYPES.has(triggerType)
-    || typeof cadence !== 'string' || !VALID_CADENCES.has(cadence)
-    || typeof status !== 'string' || !VALID_STATUSES.has(status)
-    || typeof createdAt !== 'string' || typeof updatedAt !== 'string'
-  ) {
+function parseCommitmentRow(row: Record<string, unknown>): ProspectiveTrigger | undefined {
+  try {
+    const id = typeof row.id === 'string' ? row.id : undefined
+    const rowStatus = typeof row.status === 'string' ? row.status : 'open'
+    const metaJson = typeof row.meta_json === 'string' ? row.meta_json : undefined
+    if (id === undefined || metaJson === undefined) return undefined
+    const meta: unknown = JSON.parse(metaJson)
+    if (!isPlainRecord(meta)) return undefined
+    const { triggerType, condition, actionPrompt, cadence, status: rawStatus } = meta
+    const status: ProspectiveStatus = typeof rawStatus === 'string' && VALID_STATUSES.has(rawStatus)
+      ? rawStatus as ProspectiveStatus
+      : rowStatus === 'done' || rowStatus === 'cancelled' || rowStatus === 'expired' ? 'resolved'
+        : rowStatus === 'snoozed' ? 'snoozed' : 'armed'
+    if (
+      typeof condition !== 'string' || typeof actionPrompt !== 'string'
+      || typeof triggerType !== 'string' || !VALID_PROSPECTIVE_TRIGGER_TYPES.has(triggerType)
+      || typeof cadence !== 'string' || !VALID_PROSPECTIVE_CADENCES.has(cadence)
+    ) return undefined
+    const createdAtNum = typeof row.created_at === 'number' ? row.created_at : Date.now()
+    const updatedAtNum = typeof row.updated_at === 'number' ? row.updated_at : createdAtNum
+    const wsId = typeof row.workspace_id === 'string' ? row.workspace_id : undefined
+    const snoozeNum = typeof row.snooze_until === 'number' ? row.snooze_until : undefined
+    const remindedNum = typeof row.last_reminded_at === 'number' ? row.last_reminded_at : undefined
+    const resolvedNum = typeof row.resolved_at === 'number' ? row.resolved_at : undefined
+    const uttNum = typeof row.utterance_started_at === 'number' ? row.utterance_started_at : undefined
+    return {
+      id,
+      triggerType: triggerType as ProspectiveTriggerType,
+      condition,
+      actionPrompt,
+      cadence: cadence as ProspectiveCadence,
+      status,
+      cooldownMs: typeof meta.cooldownMs === 'number' && Number.isFinite(meta.cooldownMs) ? meta.cooldownMs : 0,
+      createdAt: typeof meta.createdAt === 'string' ? meta.createdAt : new Date(createdAtNum).toISOString(),
+      updatedAt: typeof meta.updatedAt === 'string' ? meta.updatedAt : new Date(updatedAtNum).toISOString(),
+      fireCount: typeof meta.fireCount === 'number' && Number.isFinite(meta.fireCount) ? meta.fireCount : 0,
+      ...pickDefined({
+        workspaceId: wsId ?? (typeof meta.workspaceId === 'string' ? meta.workspaceId : undefined),
+        snoozeUntil: typeof meta.snoozeUntil === 'string' ? meta.snoozeUntil : (snoozeNum !== undefined ? new Date(snoozeNum).toISOString() : undefined),
+        lastFiredAt: typeof meta.lastFiredAt === 'string' ? meta.lastFiredAt : (remindedNum !== undefined ? new Date(remindedNum).toISOString() : undefined),
+        resolvedAt: typeof meta.resolvedAt === 'string' ? meta.resolvedAt : (resolvedNum !== undefined ? new Date(resolvedNum).toISOString() : undefined),
+        sourceText: typeof meta.sourceText === 'string' ? meta.sourceText : undefined,
+        createdTurnId: typeof meta.createdTurnId === 'string' ? meta.createdTurnId : undefined,
+        sourceMessageKey: typeof meta.sourceMessageKey === 'string' ? meta.sourceMessageKey : undefined,
+        utteranceStartedAt: uttNum,
+      }),
+    }
+  } catch (error: unknown) {
+    console.warn('[avenlo-memory] prospective row parse fallback:', error instanceof Error ? error.message : error)
     return undefined
   }
-  const workspaceId: unknown = raw.workspaceId
-  const snoozeUntil: unknown = raw.snoozeUntil
-  const lastFiredAt: unknown = raw.lastFiredAt
-  const resolvedAt: unknown = raw.resolvedAt
-  const sourceText: unknown = raw.sourceText
-  const createdTurnId: unknown = raw.createdTurnId
-  const sourceMessageKey: unknown = raw.sourceMessageKey
-  return {
-    id,
-    triggerType: triggerType as ProspectiveTriggerType,
-    condition,
-    actionPrompt,
-    cadence: cadence as ProspectiveCadence,
-    status: status as ProspectiveStatus,
-    cooldownMs: typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) ? cooldownMs : 0,
-    createdAt,
-    updatedAt,
-    fireCount: typeof fireCount === 'number' && Number.isFinite(fireCount) ? fireCount : 0,
-    ...pickDefined({
-      workspaceId: typeof workspaceId === 'string' ? workspaceId : undefined,
-      snoozeUntil: typeof snoozeUntil === 'string' ? snoozeUntil : undefined,
-      lastFiredAt: typeof lastFiredAt === 'string' ? lastFiredAt : undefined,
-      resolvedAt: typeof resolvedAt === 'string' ? resolvedAt : undefined,
-      sourceText: typeof sourceText === 'string' ? sourceText : undefined,
-      createdTurnId: typeof createdTurnId === 'string' ? createdTurnId : undefined,
-      sourceMessageKey: typeof sourceMessageKey === 'string' ? sourceMessageKey : undefined,
-    }),
-  }
 }
 
-/** 原子持久化的前瞻性记忆触发器存储（空状态零落盘，带文件锁与同轮去重）。 */
+function parseTimestampMs(value: number | string | undefined): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : undefined
+  if (typeof value === 'string') { const ms = Date.parse(value); return Number.isFinite(ms) ? Math.trunc(ms) : undefined }
+  return undefined
+}
+
+function readProspectiveRev(prepare: (sql: string) => StatementSync): number {
+  const row = prepare("SELECT value FROM memory_meta WHERE key = 'prospective_rev'").get() as { value?: string } | undefined
+  const n = typeof row?.value === 'string' ? Number(row.value) : 0
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0
+}
+
+function bumpProspectiveRev(prepare: (sql: string) => StatementSync): number {
+  const next = readProspectiveRev(prepare) + 1
+  prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('prospective_rev', ?)").run(String(next))
+  return next
+}
+
+function loadTriggersFromStmt(prepare: (sql: string) => StatementSync): ProspectiveTrigger[] {
+  if (prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commitments'").get() === undefined) return []
+  const rows = prepare(
+    "SELECT id, status, text, normalized_key, source, session_id, workspace_id, snooze_until, last_reminded_at, created_at, updated_at, resolved_at, utterance_started_at, meta_json FROM commitments WHERE kind = 'prospective' ORDER BY created_at ASC, rowid ASC",
+  ).all() as Record<string, unknown>[]
+  return rows.map(parseCommitmentRow).filter((item): item is ProspectiveTrigger => item !== undefined)
+}
+
+function upsertTriggerInTx(
+  prepare: (sql: string) => StatementSync,
+  trigger: ProspectiveTrigger,
+  options: { readonly source?: string; readonly sessionId?: string; readonly statusOverride?: 'open' | 'done' | 'cancelled' | 'snoozed' | 'expired' } = {},
+): void {
+  const createdMs = parseTimestampMs(trigger.createdAt) ?? Date.now()
+  const commitmentText = formatProspectiveCommitmentText(trigger.condition, trigger.actionPrompt)
+  prepare(`
+    INSERT INTO commitments (
+      id, kind, status, text, normalized_key, source, session_id, workspace_id,
+      due_at, snooze_until, last_reminded_at, created_at, updated_at, resolved_at, utterance_started_at, meta_json
+    ) VALUES (?, 'prospective', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      status = excluded.status, text = excluded.text, normalized_key = excluded.normalized_key,
+      workspace_id = excluded.workspace_id, snooze_until = excluded.snooze_until, last_reminded_at = excluded.last_reminded_at,
+      updated_at = excluded.updated_at, resolved_at = excluded.resolved_at, meta_json = excluded.meta_json
+  `).run(
+    trigger.id,
+    options.statusOverride ?? mapTriggerStatusToCommitmentStatus(trigger.status),
+    commitmentText,
+    normalizeCommitmentKey(commitmentText),
+    options.source ?? 'prospective-memory',
+    options.sessionId ?? null,
+    trigger.workspaceId ?? null,
+    parseTimestampMs(trigger.snoozeUntil) ?? null,
+    parseTimestampMs(trigger.lastFiredAt) ?? null,
+    createdMs,
+    parseTimestampMs(trigger.updatedAt) ?? createdMs,
+    parseTimestampMs(trigger.resolvedAt) ?? null,
+    trigger.utteranceStartedAt ?? null,
+    JSON.stringify(trigger),
+  )
+}
+
+function recordCommitmentTombstoneInTx(
+  prepare: (sql: string) => StatementSync,
+  commitmentId: string,
+  normalizedKey: string,
+  text: string,
+  resolvedAtMs: number,
+  reason: string,
+): void {
+  prepare(
+    "INSERT INTO commitment_tombstones (id, commitment_id, kind, normalized_key, text, resolved_at, reason, source) VALUES (?, ?, 'prospective', ?, ?, ?, ?, 'prospective-memory')",
+  ).run(`ctomb_${randomUUID().replaceAll('-', '').slice(0, 14)}`, commitmentId, normalizedKey, text, resolvedAtMs, reason)
+}
+
+function findBlockingTombstoneInTx(
+  prepare: (sql: string) => StatementSync,
+  keys: readonly string[],
+  causalWatermarkMs: number,
+): number | undefined {
+  for (const key of new Set(keys)) {
+    if (key.length === 0) continue
+    const tomb = prepare(
+      'SELECT resolved_at FROM commitment_tombstones WHERE normalized_key = ? AND resolved_at >= ? ORDER BY resolved_at DESC LIMIT 1',
+    ).get(key, causalWatermarkMs) as { resolved_at?: number } | undefined
+    if (typeof tomb?.resolved_at === 'number') return tomb.resolved_at
+    const done = prepare(
+      "SELECT resolved_at FROM commitments WHERE normalized_key = ? AND status IN ('done', 'cancelled', 'expired') AND resolved_at IS NOT NULL AND resolved_at >= ? ORDER BY resolved_at DESC LIMIT 1",
+    ).get(key, causalWatermarkMs) as { resolved_at?: number } | undefined
+    if (typeof done?.resolved_at === 'number') return done.resolved_at
+  }
+  return undefined
+}
+
+/** 基于 `avenlo-core.sqlite` 统一 `commitments` / `commitment_tombstones` 表的前瞻性记忆触发器存储（空库零落盘，因果水位线防迟到复活）。 */
 export class ProspectiveMemoryStore {
   readonly filePath: string
+  private readonly coreDb: AvenloCoreDbService
+  private readonly ownsCoreDb: boolean
   private cache: ProspectiveTrigger[] | undefined
-  private diskMtimeMs = -1
-  private diskSize = -1
-  private dirReady = false
+  private cachedRev = -1
   private readonly lastFiredTurnById = new Map<string, string>()
   private readonly lastWorkspaceBySession = new Map<string, string>()
   private readonly onMutated?: (() => void) | undefined
 
-  constructor(dirOrFilePath: string, options: { readonly onMutated?: () => void } = {}) {
-    this.filePath = dirOrFilePath.endsWith('.json') ? resolve(dirOrFilePath) : resolve(join(dirOrFilePath, PROSPECTIVE_FILENAME))
+  constructor(dirOrDbPath: string, options: { readonly onMutated?: () => void; readonly coreDb?: AvenloCoreDbService } = {}) {
+    this.filePath = resolveCoreDbPath(dirOrDbPath)
+    this.ownsCoreDb = options.coreDb === undefined
+    this.coreDb = options.coreDb ?? openCoreDb(this.filePath)
     this.onMutated = options.onMutated
-  }
-
-  private async withLockedTriggers<T>(fn: () => Promise<T>): Promise<T> {
-    if (!this.dirReady) {
-      await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
-      this.dirReady = true
-    }
-    return withFileLock(this.filePath, async () => {
-      if (this.cache !== undefined && this.diskMtimeMs >= 0) {
-        try {
-          const st = statSync(this.filePath)
-          if (st.mtimeMs !== this.diskMtimeMs || st.size !== this.diskSize) this.invalidateCache()
-        } catch (statErr: unknown) {
-          void statErr
-          this.invalidateCache()
-        }
-      }
-      return fn()
-    }, lockOptions())
   }
 
   list(filter?: { readonly status?: ProspectiveStatus; readonly workspaceId?: string }): ProspectiveTrigger[] {
@@ -428,7 +520,15 @@ export class ProspectiveMemoryStore {
     })
   }
 
-  async add(input: CreateProspectiveTriggerInput): Promise<ProspectiveTrigger> {
+  add(input: CreateProspectiveTriggerInput): Promise<ProspectiveTrigger> {
+    try {
+      return Promise.resolve(this.addSync(input))
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  private addSync(input: CreateProspectiveTriggerInput): ProspectiveTrigger {
     if (!VALID_PROSPECTIVE_TRIGGER_TYPES.has(input.triggerType)) {
       throw new Error('memory: 非法的前瞻触发器类型。')
     }
@@ -450,10 +550,43 @@ export class ProspectiveMemoryStore {
     const resolvedCooldownMs = input.cooldownMs !== undefined
       ? Math.max(0, input.cooldownMs)
       : ((cadence === 'recurring' || cadence === 'until_resolved') ? DEFAULT_RECURRING_COOLDOWN_MS : 0)
+    const utteranceStartedMs = parseTimestampMs(input.utteranceStartedAt)
+    const explicitCreatedMs = parseTimestampMs(input.createdAt)
+    const causalWatermarkMs = utteranceStartedMs ?? explicitCreatedMs
 
-    const added = await this.withLockedTriggers(async () => {
-      const current = [...this.load()]
-      const nowIso = new Date().toISOString()
+    const added = this.coreDb.withImmediateTx((_db, prepare) => {
+      const commitmentText = formatProspectiveCommitmentText(condition, actionPrompt)
+      const normalizedKey = normalizeCommitmentKey(commitmentText)
+      const phraseKey = normalizeCommitmentKey(actionPrompt)
+      if (causalWatermarkMs !== undefined) {
+        const blockedAt = findBlockingTombstoneInTx(prepare, [normalizedKey, phraseKey], causalWatermarkMs)
+        if (blockedAt !== undefined) {
+          const blockedIso = new Date(blockedAt).toISOString()
+          const dropped: ProspectiveTrigger = {
+            id: `pm_dropped_${randomUUID().replaceAll('-', '').slice(0, 10)}`,
+            triggerType: input.triggerType,
+            condition,
+            actionPrompt,
+            cadence,
+            status: 'resolved',
+            cooldownMs: resolvedCooldownMs,
+            createdAt: blockedIso,
+            updatedAt: blockedIso,
+            resolvedAt: blockedIso,
+            fireCount: 0,
+            droppedByTombstone: true,
+            ...pickDefined({
+              workspaceId: input.workspaceId,
+              utteranceStartedAt: utteranceStartedMs,
+            }),
+          }
+          return { trigger: dropped, mutated: false }
+        }
+      }
+
+      const current = loadTriggersFromStmt(prepare)
+      const nowMs = explicitCreatedMs ?? Date.now()
+      const nowIso = new Date(nowMs).toISOString()
       const duplicate = current.find(item => (
         item.status !== 'resolved'
         && item.triggerType === input.triggerType
@@ -484,10 +617,14 @@ export class ProspectiveMemoryStore {
           sourceText: input.sourceText ? sanitizeLine(input.sourceText, 240) : undefined,
           createdTurnId: input.createdTurnId,
           sourceMessageKey,
+          utteranceStartedAt: utteranceStartedMs,
         }),
       }
+      upsertTriggerInTx(prepare, trigger, pickDefined({ source: input.source, sessionId: input.sessionId }))
+      const nextRev = bumpProspectiveRev(prepare)
       current.push(trigger)
-      await this.saveUnlocked(current)
+      this.cache = current
+      this.cachedRev = nextRev
       return { trigger, mutated: true }
     })
     if (added.mutated) this.onMutated?.()
@@ -495,7 +632,15 @@ export class ProspectiveMemoryStore {
   }
 
   /** 匹配当前轮次上下文并持久化触发计数与 `once` 自动解除武装状态；无命中时不写盘。 */
-  async matchAndMarkFired(context: ProspectiveMatchContext): Promise<ProspectiveTriggerMatch[]> {
+  matchAndMarkFired(context: ProspectiveMatchContext): Promise<ProspectiveTriggerMatch[]> {
+    try {
+      return Promise.resolve(this.matchAndMarkFiredSync(context))
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  private matchAndMarkFiredSync(context: ProspectiveMatchContext): ProspectiveTriggerMatch[] {
     const cachedSnapshot = this.load()
     const previousWorkspaceId = context.previousWorkspaceId
       ?? (context.sessionId !== undefined ? this.lastWorkspaceBySession.get(context.sessionId) : undefined)
@@ -519,8 +664,8 @@ export class ProspectiveMemoryStore {
       return []
     }
 
-    const outMatches = await this.withLockedTriggers(async () => {
-      const current = [...this.load()]
+    const outMatches = this.coreDb.withImmediateTx((_db, prepare) => {
+      const current = loadTriggersFromStmt(prepare)
       if (current.length === 0) return []
       const matches = matchProspectiveTriggers(current, effectiveContext).filter(m =>
         effectiveContext.turnId === undefined || this.lastFiredTurnById.get(m.trigger.id) !== effectiveContext.turnId,
@@ -534,7 +679,7 @@ export class ProspectiveMemoryStore {
         if (effectiveContext.turnId !== undefined) this.lastFiredTurnById.set(item.id, effectiveContext.turnId)
         const nextCount = item.fireCount + 1
         const nextStatus: ProspectiveStatus = item.cadence === 'once' ? 'fired' : 'armed'
-        return {
+        const updated: ProspectiveTrigger = {
           id: item.id,
           triggerType: item.triggerType,
           condition: item.condition,
@@ -552,10 +697,15 @@ export class ProspectiveMemoryStore {
             sourceText: item.sourceText,
             createdTurnId: item.createdTurnId,
             sourceMessageKey: item.sourceMessageKey,
+            utteranceStartedAt: item.utteranceStartedAt,
           }),
         }
+        upsertTriggerInTx(prepare, updated)
+        return updated
       })
-      await this.saveUnlocked(nextList)
+      const nextRev = bumpProspectiveRev(prepare)
+      this.cache = nextList
+      this.cachedRev = nextRev
       return matches.map((m) => {
         const updated = nextList.find(item => item.id === m.trigger.id)
         return updated ? { ...m, trigger: updated } : m
@@ -566,120 +716,102 @@ export class ProspectiveMemoryStore {
     return outMatches
   }
 
-  async resolve(id: string): Promise<ProspectiveTrigger | undefined> {
-    if (!existsSync(this.filePath) && (this.cache?.length ?? 0) === 0) return undefined
-    const updated = await this.withLockedTriggers(async () => {
-      const current = [...this.load()]
+  private resolveOrCancel(id: string, statusOverride: 'done' | 'cancelled', reason: string): ProspectiveTrigger | undefined {
+    if (this.load().length === 0) return undefined
+    const updated = this.coreDb.withImmediateTx((_db, prepare) => {
+      const current = loadTriggersFromStmt(prepare)
       const idx = current.findIndex(item => item.id === id)
-      if (idx < 0) return undefined
-      const nowIso = new Date().toISOString()
-      const target = current[idx]
+      const target = idx < 0 ? undefined : current[idx]
       if (target === undefined) return undefined
+      const nowMs = Date.now()
+      const nowIso = new Date(nowMs).toISOString()
       const next: ProspectiveTrigger = { ...target, status: 'resolved', resolvedAt: nowIso, updatedAt: nowIso }
+      upsertTriggerInTx(prepare, next, { statusOverride })
+      const commitmentText = formatProspectiveCommitmentText(target.condition, target.actionPrompt)
+      recordCommitmentTombstoneInTx(
+        prepare, target.id, normalizeCommitmentKey(commitmentText),
+        commitmentText, nowMs, reason,
+      )
       current[idx] = next
-      await this.saveUnlocked(current)
+      this.cache = current
+      this.cachedRev = bumpProspectiveRev(prepare)
       return next
     })
     if (updated !== undefined) this.onMutated?.()
     return updated
   }
 
-  async snooze(id: string, snoozeUntil: string): Promise<ProspectiveTrigger | undefined> {
+  resolve(id: string): Promise<ProspectiveTrigger | undefined> {
+    return Promise.resolve(this.resolveOrCancel(id, 'done', 'resolved'))
+  }
+  cancel(id: string): Promise<ProspectiveTrigger | undefined> {
+    return Promise.resolve(this.resolveOrCancel(id, 'cancelled', 'cancelled'))
+  }
+
+  snooze(id: string, snoozeUntil: string): Promise<ProspectiveTrigger | undefined> {
     const parsedMs = Date.parse(snoozeUntil)
-    if (!Number.isFinite(parsedMs)) throw new Error('memory: snoozeUntil 必须为有效时间戳。')
+    if (!Number.isFinite(parsedMs)) return Promise.reject(new Error('memory: snoozeUntil 必须为有效时间戳。'))
     const normalizedUntil = new Date(parsedMs).toISOString()
-    if (!existsSync(this.filePath) && (this.cache?.length ?? 0) === 0) return undefined
-    const updated = await this.withLockedTriggers(async () => {
-      const current = [...this.load()]
+    if (this.load().length === 0) return Promise.resolve(undefined)
+    const updated = this.coreDb.withImmediateTx((_db, prepare) => {
+      const current = loadTriggersFromStmt(prepare)
       const idx = current.findIndex(item => item.id === id)
-      if (idx < 0) return undefined
-      const target = current[idx]
+      const target = idx < 0 ? undefined : current[idx]
       if (target === undefined) return undefined
       const next: ProspectiveTrigger = { ...target, status: 'snoozed', snoozeUntil: normalizedUntil, updatedAt: new Date().toISOString() }
+      upsertTriggerInTx(prepare, next, { statusOverride: 'snoozed' })
       current[idx] = next
-      await this.saveUnlocked(current)
+      this.cache = current
+      this.cachedRev = bumpProspectiveRev(prepare)
       return next
     })
     if (updated !== undefined) this.onMutated?.()
-    return updated
+    return Promise.resolve(updated)
   }
 
-  async remove(id: string): Promise<boolean> {
-    if (!existsSync(this.filePath) && (this.cache?.length ?? 0) === 0) return false
-    const removed = await this.withLockedTriggers(async () => {
-      const current = [...this.load()]
-      const next = current.filter(item => item.id !== id)
-      if (next.length === current.length) return false
-      await this.saveUnlocked(next)
+  remove(id: string): Promise<boolean> {
+    if (this.load().length === 0) return Promise.resolve(false)
+    const removed = this.coreDb.withImmediateTx((_db, prepare) => {
+      const current = loadTriggersFromStmt(prepare)
+      const target = current.find(item => item.id === id)
+      if (target === undefined) return false
+      prepare("DELETE FROM commitments WHERE id = ? AND kind = 'prospective'").run(id)
+      const commitmentText = formatProspectiveCommitmentText(target.condition, target.actionPrompt)
+      recordCommitmentTombstoneInTx(
+        prepare, target.id, normalizeCommitmentKey(commitmentText),
+        commitmentText, Date.now(), 'removed',
+      )
+      this.cache = current.filter(item => item.id !== id)
+      this.cachedRev = bumpProspectiveRev(prepare)
       this.lastFiredTurnById.delete(id)
       return true
     })
     if (removed) this.onMutated?.()
-    return removed
+    return Promise.resolve(removed)
   }
 
   invalidateCache(): void {
     this.cache = undefined
-    this.diskMtimeMs = -1
-    this.diskSize = -1
+    this.cachedRev = -1
   }
 
   private load(): readonly ProspectiveTrigger[] {
-    if (this.cache !== undefined) {
-      try {
-        const st = statSync(this.filePath)
-        if (st.mtimeMs === this.diskMtimeMs && st.size === this.diskSize) return this.cache
-      } catch {
-        if (this.diskMtimeMs === -1 && this.cache.length === 0) return this.cache
-        this.cache = []
-        this.diskMtimeMs = -1
-        this.diskSize = -1
-        return this.cache
-      }
-      this.invalidateCache()
-    }
-    if (!existsSync(this.filePath)) {
+    const rev = this.coreDb.withRead((_db, prepare) => {
+      const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
+      return hasMeta === undefined ? -1 : readProspectiveRev(prepare)
+    }, -1)
+    if (rev === -1) {
       this.cache = []
-      this.diskMtimeMs = -1
-      this.diskSize = -1
+      this.cachedRev = -1
       return this.cache
     }
-    try {
-      const st = statSync(this.filePath)
-      const parsed: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'))
-      if (!isPlainRecord(parsed)) {
-        this.cache = []
-        this.diskMtimeMs = st.mtimeMs
-        this.diskSize = st.size
-        return this.cache
-      }
-      const rawList: unknown = parsed.triggers
-      if (!Array.isArray(rawList)) {
-        this.cache = []
-        this.diskMtimeMs = st.mtimeMs
-        this.diskSize = st.size
-        return this.cache
-      }
-      const triggers = rawList.map(parseTriggerItem).filter((item): item is ProspectiveTrigger => item !== undefined)
-      this.cache = triggers
-      this.diskMtimeMs = st.mtimeMs
-      this.diskSize = st.size
-      return triggers
-    } catch (error: unknown) {
-      void error
-      this.cache = []
-      this.diskMtimeMs = -1
-      this.diskSize = -1
-      return this.cache
-    }
+    if (this.cache !== undefined && this.cachedRev === rev) return this.cache
+    const triggers = this.coreDb.withRead((_db, prepare) => loadTriggersFromStmt(prepare), [] as ProspectiveTrigger[])
+    this.cache = triggers
+    this.cachedRev = rev
+    return triggers
   }
 
-  private async saveUnlocked(triggers: ProspectiveTrigger[]): Promise<void> {
-    const doc: ProspectiveDocument = { version: 1, triggers }
-    await writeTextAtomic(this.filePath, JSON.stringify(doc), { ensureDir: false })
-    const st = statSync(this.filePath)
-    this.diskMtimeMs = st.mtimeMs
-    this.diskSize = st.size
-    this.cache = triggers
-  }
+  /** 释放自建核心数据库句柄。 */
+  close(): void { if (this.ownsCoreDb) this.coreDb.close() }
 }

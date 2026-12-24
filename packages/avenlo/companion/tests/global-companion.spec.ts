@@ -1,19 +1,27 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
+import { readKvSnapshot, seedPersonaKv, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const roots: string[] = []
-afterEach(async () => { vi.restoreAllMocks(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }) })
+afterEach(async () => {
+  vi.restoreAllMocks()
+  closeAllCompanionCoreDbs()
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
+})
 async function fixture(neutral = false) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-global-companion-')); roots.push(root)
-  const path = join(root, 'persona.json')
-  if (neutral) await writeFile(path, JSON.stringify({ format: 1, persona: {
-    name: 'Avenlo', description: '', growthEnabled: true, growth: [],
-    style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
-  } }))
+  const path = join(root, 'avenlo-core.sqlite')
+  if (neutral) {
+    seedPersonaKv(path, {
+      name: 'Avenlo', description: '', growthEnabled: true,
+      style: { length: 'normal', sass: 0, cute: 0, action: 0, swearLevel: 'off', swearWords: [], filler: false, selfMock: false, custom: '' },
+    })
+  }
   return { path, store: await CompanionStore.open(path) }
 }
 
@@ -63,13 +71,15 @@ it('defaults growth on, migrates missing flags and respects explicit user off', 
   expect(store.persona().growth).toHaveLength(initialGrowth.length + 1)
   expect(store.persona().growth.slice(0, initialGrowth.length)).toEqual(initialGrowth)
   expect((await CompanionStore.open(path)).persona().growthEnabled).toBe(false)
-  const old = JSON.parse(await readFile(path, 'utf8')) as { persona: { growthEnabled?: boolean } }
+  const [rawOld] = readKvSnapshot(path, ['persona_base'])
+  const old = JSON.parse(rawOld!) as { persona: { growthEnabled?: boolean } }
   delete old.persona.growthEnabled
-  await writeFile(path, JSON.stringify(old))
+  writeRawKv(path, 'persona_base', JSON.stringify(old))
   const migrated = await CompanionStore.open(path)
   expect(migrated.persona().growthEnabled).toBe(true)
   await migrated.updatePersona({ name: '迁移后' })
-  expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({ persona: { growthEnabled: true } })
+  const [rawAfter] = readKvSnapshot(path, ['persona_base'])
+  expect(JSON.parse(rawAfter!)).toMatchObject({ persona: { growthEnabled: true } })
 })
 
 it('rejects oversized posture without changing either posture or global state', async () => {

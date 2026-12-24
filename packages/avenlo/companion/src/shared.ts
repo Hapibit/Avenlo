@@ -4,13 +4,16 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { checkNoCredentialRetention } from './growth-retention.ts'
-import { writeUtf8IfChanged } from './json-io-cache.ts'
 import type { LifeCommand } from './life.ts'
+import {
+  readDebugLogger,
+  readMemoryContextService,
+  readToolDeferralService,
+  type OptionalServiceReader,
+} from './service-contracts.ts'
 
 /** 可选 Cordis 服务只读查询接口（避免未声明服务类型直接触发 unsafe-assignment）。 */
-export interface OptionalServiceLookup {
-  get(name: string, strict?: boolean): unknown
-}
+export type OptionalServiceLookup = OptionalServiceReader
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -88,9 +91,9 @@ export function formatHalfHourClock(hour: number): string {
 }
 
 /** 统一角色文本安全检查：命中凭据或敏感模式时返回 `false`。 */
-export function isSafeRoleText(values: readonly string[]): boolean {
+export function isSafeRoleText(values: readonly (string | undefined)[]): boolean {
   try {
-    checkNoCredentialRetention(values)
+    checkNoCredentialRetention(values.filter((value): value is string => typeof value === 'string'))
     return true
   } catch (error: unknown) {
     if (!(error instanceof Error)) throw error
@@ -112,13 +115,29 @@ export function isCompanionLifeVisible(
     || visibility === 'companion-role'
 }
 
-/** 统一搭子待兑现约定可见性判断（全局模式仅消费共享条目，指定会话模式附带该会话条目）。 */
+/** QQ 主人私聊跨端同步承诺的来源与历史会话标识常量。 */
+export const QQ_OWNER_PROMISE_SOURCE = 'qq_owner_dm'
+export const QQ_OWNER_LEGACY_CONVERSATION = 'avenlo-qq:owner_main'
+
+/** 判断承诺条目是否属于跨端全端可见的 QQ 主人私聊约定（兼容新写入与旧库遗留行）。 */
+export function isGlobalOwnerCrossSurfacePromise(
+  item: { readonly source?: string; readonly conversation?: string },
+): boolean {
+  if (item.source === QQ_OWNER_PROMISE_SOURCE) {
+    return item.conversation === '' || item.conversation === QQ_OWNER_LEGACY_CONVERSATION
+  }
+  return item.conversation === QQ_OWNER_LEGACY_CONVERSATION
+    && (item.source === QQ_OWNER_LEGACY_CONVERSATION || item.source === '' || item.source === undefined)
+}
+
+/** 统一搭子待兑现约定可见性判断（全局模式消费共享与 QQ 主人跨端条目，指定会话模式另附该会话条目）。 */
 export function isCompanionPromiseVisible(
   item: { readonly source: string; readonly conversation: string },
   sessionId?: string,
 ): boolean {
   return item.source === 'owner-ui'
     || item.conversation === ''
+    || isGlobalOwnerCrossSurfacePromise(item)
     || (sessionId !== undefined && (item.source === sessionId || item.conversation === sessionId))
 }
 
@@ -183,6 +202,43 @@ export function readServiceRecord(ctx: OptionalServiceLookup | undefined, name: 
   return isRecord(service) ? service : undefined
 }
 
+/** 会话记忆隐私滤镜枚举切片（未安装记忆插件时默认 `'full'`）。 */
+export type CompanionMemoryLens = 'full' | 'workspace' | 'incognito'
+
+function logCompanionLensDebug(ctx: OptionalServiceLookup, message: string, error: unknown): void {
+  const logger = readDebugLogger(ctx)
+  if (logger === undefined) return
+  try {
+    logger.debug(message, error)
+  } catch (logErr: unknown) {
+    console.warn(message, error, logErr)
+  }
+}
+
+/**
+ * 读取指定会话当前的记忆隐私滤镜；记忆服务未挂载时回退 `'full'`，
+ * 已挂载但属性访问或方法调用抛错时按 Fail-Closed 降级为 `'incognito'`。
+ */
+export function readMemorySessionLens(ctx: OptionalServiceLookup | undefined, sessionId: string): CompanionMemoryLens {
+  if (ctx === undefined) return 'full'
+  let service: ReturnType<typeof readMemoryContextService>
+  try {
+    service = readMemoryContextService(ctx)
+  } catch (lookupError: unknown) {
+    logCompanionLensDebug(ctx, 'companion: avenloMemoryContext lookup degraded to full: %s', lookupError)
+    return 'full'
+  }
+  if (service === undefined) return 'full'
+  try {
+    if (typeof service.getSessionLens !== 'function') return 'full'
+    const lens: unknown = service.getSessionLens(sessionId)
+    return lens === 'incognito' || lens === 'workspace' || lens === 'full' ? lens : 'full'
+  } catch (lensError: unknown) {
+    logCompanionLensDebug(ctx, 'companion: getSessionLens threw, failing closed to incognito: %s', lensError)
+    return 'incognito'
+  }
+}
+
 export function isAbortSignalLike(value: unknown): value is AbortSignal {
   return typeof value === 'object' && value !== null && 'aborted' in value && typeof value.aborted === 'boolean'
 }
@@ -215,7 +271,11 @@ export function isLiveRootAgent(ctx: Context | undefined, agent: Agent | undefin
 
 export function findIdleRootAgent(ctx: Context | undefined): Agent | undefined {
   const agents = ctx?.get('agents')
-  return agents?.roots().find(candidate => agents.get(candidate.id) === candidate && candidate.status === 'idle')
+  return agents?.roots().find(candidate =>
+    agents.get(candidate.id) === candidate
+    && candidate.status === 'idle'
+    && candidate.session.header.origin !== 'subagent'
+    && readMemorySessionLens(ctx, candidate.session.id) !== 'incognito')
 }
 
 export function verifiedPetTextForEvent(agent: Agent, event: SessionEvent): string | undefined {
@@ -229,30 +289,21 @@ export function verifiedPetTextForEvent(agent: Agent, event: SessionEvent): stri
   return verified !== undefined && verified.length > 0 ? verified : undefined
 }
 
-interface OptionalCompanionServiceReader {
-  get(name: string, strict?: boolean): unknown
-}
-
 export function registerAgentToolOrFallback(
   owner: Context,
   agent: Agent,
   definition: ToolDefinition,
   keywords: readonly string[],
 ): () => void {
-  const reader: OptionalCompanionServiceReader = owner
-  const deferral = reader.get('avenloToolDeferral')
-  if (typeof deferral === 'object' && deferral !== null) {
-    const registerFn: unknown = Reflect.get(deferral, 'registerAgentTool')
-    if (typeof registerFn === 'function') {
-      const disposer: unknown = Reflect.apply(registerFn, deferral, [agent, definition, { category: 'companion', keywords }])
-      return typeof disposer === 'function' ? () => { Reflect.apply(disposer, undefined, []) } : () => {}
+  const deferral = readToolDeferralService(owner)
+  if (deferral !== undefined) {
+    const disposer: unknown = deferral.registerAgentTool(agent, definition, { category: 'companion', keywords })
+    if (typeof disposer === 'function') {
+      return () => { (disposer as () => void)() }
     }
+    return () => {}
   }
   return owner.tools.register(definition)
-}
-
-export function lockOption(signal?: AbortSignal): { signal: AbortSignal } | undefined {
-  return signal === undefined ? undefined : { signal }
 }
 
 export function isTimestampMs(value: unknown): value is number {
@@ -265,10 +316,6 @@ export function hasAsciiControlChar(value: string): boolean {
     if (code <= 0x1f || code === 0x7f) return true
   }
   return false
-}
-
-export async function writeJsonAtomic(filePath: string, value: unknown): Promise<boolean> {
-  return writeUtf8IfChanged(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
 }
 
 export function collectLifeCommandTexts(command: LifeCommand): string[] {
@@ -329,7 +376,9 @@ export async function raceAbortSignal<T>(
     return new Error(typeof reason === 'string' && reason.length > 0 ? reason : fallbackMessage)
   }
   if (signal.aborted) {
-    void promise.catch((error: unknown) => error)
+    void promise.catch((error: unknown) => {
+      console.warn('[avenlo-companion] aborted promise settled:', error instanceof Error ? error.name : error)
+    })
     throw toReasonError()
   }
   return await new Promise<T>((resolve, reject) => {

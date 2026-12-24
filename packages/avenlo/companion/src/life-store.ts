@@ -1,30 +1,53 @@
-/** 原件生活文件的单实例拥有者；默认只读打开，显式初始化及写入在锁内原子提交。 */
-import { mkdir, readdir } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+/** 搭子模拟生活（设置、日记、复盘、作息、日计划、统一因果承诺）的单一权威 SQLite 存储。 */
 import { isDeepStrictEqual } from 'node:util'
-import { readTextStatCached } from './json-io-cache.ts'
-import { withCompanionFileLock } from './storage-locks.ts'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import type { AmbientLifeInput } from './ambient.ts'
+import { CompanionCoreDb, openCompanionCoreDb } from './core-db-client.ts'
+import type { GenerationExpected } from './generation.ts'
+import {
+  insertPromiseTombstoneInTx,
+  isBlockedByCommitmentTombstone,
+  readDayPlanInTx,
+  readDayPlansInTx,
+  readDiaryEntriesInTx,
+  readKvParsed,
+  readPromisesInTx,
+  readReviewsInTx,
+  upsertPromiseInTx,
+  writeKvJson,
+} from './life-store-sqlite.ts'
+import {
+  builtinDayPlan,
+  builtinLifeSource,
+  builtinSchedule,
+  calendarDate,
+  defaultLifeSettings,
+  defaultSchedule,
+  initializationDay,
+  nextCalendarDay,
+  normalizeDayPlanItems,
+  periodKey,
+} from './life.ts'
+import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, LifeHistoryTarget, LifeOverview, LifeSettings, PromiseItem, Review } from './life.ts'
+import { summarizeRelationshipLife, type RelationshipLifeDigest } from './relationship.ts'
+import type { AvenloCoreDbPort } from './service-contracts.ts'
 import {
   dayEndMs,
   isCompanionLifeVisible,
   isCompanionPromiseVisible,
-  isEnoent,
   isRecord,
   isTimestampMs,
   localDay,
   pickDefined,
-  writeJsonAtomic,
+  QQ_OWNER_LEGACY_CONVERSATION,
+  QQ_OWNER_PROMISE_SOURCE,
 } from './shared.ts'
-import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
-import { builtinDayPlan, builtinLifeSource, builtinSchedule, calendarDate, defaultLifeSettings, defaultSchedule, initializationDay, nextCalendarDay, normalizeDayPlanItems, periodKey } from './life.ts'
-import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, LifeHistoryTarget, LifeOverview, LifeSettings, PromiseItem, Review } from './life.ts'
-import type { AmbientLifeInput } from './ambient.ts'
-import { summarizeRelationshipLife, type RelationshipLifeDigest } from './relationship.ts'
-import type { GenerationExpected } from './generation.ts'
-import type { CompanionAmbientPromiseItem, CompanionGenerationKind } from './types.ts'
+import type { CompanionAmbientPromiseItem, CompanionGenerationKind, CompanionHeroLatestDiary } from './types.ts'
+import { shouldSuppressVoiceCommitment } from './voice-commitment.ts'
 
-type DiaryDocument = { version: 1; entries: DiaryEntry[]; reviews: Record<string, Review> } & Record<string, unknown>
-type PromiseDocument = { version: 1; items: PromiseItem[] } & Record<string, unknown>
+const LIFE_SETTINGS_KV_KEY = 'life_settings'
+const SCHEDULE_KV_KEY = 'schedule'
+
 type LifeSource = {
   sessionId?: string
   turn?: number
@@ -82,7 +105,9 @@ function sourceLabel(source: LifeSource): string {
     if (source.sessionId === 'companion-role' || source.sessionId === 'owner-ui') throw new Error('companion life: reserved companion source')
     return source.sessionId.trim()
   }
-  if (typeof source.sessionId !== 'string' || !source.sessionId.trim() || Buffer.byteLength(source.sessionId) > 512) throw new Error('companion life: root Session required')
+  if (typeof source.sessionId !== 'string' || !source.sessionId.trim() || Buffer.byteLength(source.sessionId) > 512) {
+    throw new Error('companion life: root Session required')
+  }
   if (source.sessionId === 'companion-role') throw new Error('companion life: reserved companion source')
   return source.sessionId
 }
@@ -90,7 +115,9 @@ function isSharedRoleGeneration(source: LifeSource): boolean {
   return !source.human && source.approvedOverwrite === true
 }
 function generationSource(source: LifeSource, command: LifeCommand): void {
-  if (!source.human && source.approvedOverwrite === true && source.expected === undefined) throw new Error('companion life: overwrite requires expected snapshot')
+  if (!source.human && source.approvedOverwrite === true && source.expected === undefined) {
+    throw new Error('companion life: overwrite requires expected snapshot')
+  }
   if (source.expected === undefined) return
   if (source.human || source.approvedOverwrite !== true || !['diary', 'review', 'dayplan', 'schedule'].includes(command.kind)) {
     throw new Error('companion life: invalid generation approval')
@@ -101,6 +128,7 @@ function checkGenerationExpected(source: LifeSource, actual: GenerationExpected)
     throw new Error('companion life: target changed since generation was requested')
   }
 }
+
 const OPTIONAL_SETTING_KEYS = new Set([
   'autoScheduleEnabled',
   'autoScheduleSessionId',
@@ -113,9 +141,7 @@ const OPTIONAL_SETTING_KEYS = new Set([
 ])
 
 function validSettings(settings: LifeSettings): void {
-  for (const key of [
-    'moodEnabled', 'diaryEnabled', 'reviewEnabled', 'promiseEnabled', 'scheduleEnabled', 'dayplanEnabled',
-  ] as const) {
+  for (const key of ['moodEnabled', 'diaryEnabled', 'reviewEnabled', 'promiseEnabled', 'scheduleEnabled', 'dayplanEnabled'] as const) {
     if (typeof settings[key] !== 'boolean') throw new Error(`companion life: invalid ${key}`)
   }
   for (const [key, min, max] of [
@@ -157,6 +183,7 @@ function validSettings(settings: LifeSettings): void {
     }
   }
 }
+
 function parseSettings(value: unknown): LifeSettings {
   const raw = object(value), defaults = defaultLifeSettings()
   for (const key of Object.keys(defaults)) {
@@ -169,6 +196,7 @@ function parseSettings(value: unknown): LifeSettings {
   validSettings(result)
   return result
 }
+
 function parseReviewMeta(value: unknown): Review['meta'] {
   const result: Review['meta'] = Object.create(null) as Review['meta']
   for (const [key, entry] of Object.entries(object(value))) {
@@ -178,53 +206,49 @@ function parseReviewMeta(value: unknown): Review['meta'] {
   }
   return result
 }
+
 function parseVisibility(value: unknown): { visibility?: 'companion-role' } {
   if (value === undefined) return {}
   if (value === 'companion-role') return { visibility: 'companion-role' }
   throw new Error('companion life: invalid visibility')
 }
-function parseDiary(value: unknown): DiaryDocument {
-  const raw = object(value)
-  if (raw.version !== 1) throw new Error('companion life: unsupported diary version')
-  const entries = array(raw.entries).map((value) => {
-    const entry = object(value), date = string(entry.date)
-    calendarDate(date)
-    return {
-      ...entry, id: string(entry.id), date, text: string(entry.text),
-      moodLabel: string(entry.moodLabel), source: string(entry.source), createdAt: timestamp(entry.createdAt),
-      ...parseVisibility(entry.visibility),
-    }
-  })
-  const reviews: Record<string, Review> = {}
-  for (const [index, value] of Object.entries(object(raw.reviews))) {
-    const item = object(value), kind = item.kind, key = string(item.key)
-    if (kind !== 'daily' && kind !== 'weekly' && kind !== 'monthly') throw new Error('companion life: invalid review period')
-    if (index !== `${kind}:${key}` || !(kind === 'daily' ? /^\d{4}-\d{2}-\d{2}$/ : kind === 'weekly' ? /^\d{4}-W\d{2}$/ : /^\d{4}-\d{2}$/).test(key)) throw new Error('companion life: invalid review key')
-    if (kind === 'daily') calendarDate(key)
-    reviews[index] = {
-      ...item, kind, key, text: string(item.text), createdAt: timestamp(item.createdAt),
-      ...parseVisibility(item.visibility), meta: parseReviewMeta(item.meta),
-    }
+
+function compareDiaryNewestFirst(a: DiaryEntry, b: DiaryEntry): number {
+  return b.date.localeCompare(a.date) || b.createdAt - a.createdAt
+}
+
+function summarizeDiarySnippet(rawText: string, maxChars = 120): string {
+  const normalized = rawText.replace(/\s+/gu, ' ').trim()
+  const chars = Array.from(normalized)
+  return chars.length <= maxChars ? normalized : `${chars.slice(0, maxChars).join('')}…`
+}
+
+function parseDiaryEntry(value: unknown): DiaryEntry {
+  const entry = object(value), date = string(entry.date)
+  calendarDate(date)
+  return {
+    ...entry, id: string(entry.id), date, text: string(entry.text),
+    moodLabel: string(entry.moodLabel), source: string(entry.source), createdAt: timestamp(entry.createdAt),
+    ...parseVisibility(entry.visibility),
   }
-  return { ...raw, version: 1, entries, reviews }
 }
-function parsePromises(value: unknown): PromiseDocument {
-  const raw = object(value)
-  if (raw.version !== 1) throw new Error('companion life: unsupported promise version')
-  const items = array(raw.items).map((value): PromiseDocument['items'][number] => {
-    const item = object(value), status = item.status
-    if (status !== 'pending' && status !== 'done' && status !== 'missed') throw new Error('companion life: invalid promise status')
-    return {
-      ...item, id: string(item.id), text: string(item.text), dueAt: timestamp(item.dueAt), status,
-      source: string(item.source), conversation: string(item.conversation), createdAt: timestamp(item.createdAt),
-      doneAt: timestamp(item.doneAt), remindedAt: timestamp(item.remindedAt),
-    }
-  })
-  return { ...raw, version: 1, items }
+
+function parseReviewEntry(index: string, value: unknown): Review {
+  const item = object(value), kind = item.kind, key = string(item.key)
+  if (kind !== 'daily' && kind !== 'weekly' && kind !== 'monthly') throw new Error('companion life: invalid review period')
+  if (index !== `${kind}:${key}` || !(kind === 'daily' ? /^\d{4}-\d{2}-\d{2}$/ : kind === 'weekly' ? /^\d{4}-W\d{2}$/ : /^\d{4}-\d{2}$/).test(key)) {
+    throw new Error('companion life: invalid review key')
+  }
+  if (kind === 'daily') calendarDate(key)
+  return {
+    ...item, kind, key, text: string(item.text), createdAt: timestamp(item.createdAt),
+    ...parseVisibility(item.visibility), meta: parseReviewMeta(item.meta),
+  }
 }
+
 function validateBlocks(value: unknown): HomeSchedule['blocks'] {
-  return array(value).map((value) => {
-    const block = object(value), start = number(block.start), end = number(block.end), text = string(block.text)
+  return array(value).map((entry) => {
+    const block = object(entry), start = number(block.start), end = number(block.end), text = string(block.text)
     if (start < 0 || start >= 24 || end > 24 || end <= start || text.trim().length === 0 || Array.from(text).length > 200) {
       throw new Error('companion life: invalid schedule block')
     }
@@ -232,8 +256,10 @@ function validateBlocks(value: unknown): HomeSchedule['blocks'] {
   })
 }
 function validateSchedule(schedule: HomeSchedule): void {
-  if (!Number.isFinite(schedule.wakeHour) || schedule.wakeHour < 0 || schedule.wakeHour >= 24 ||
-      !Number.isFinite(schedule.sleepHour) || schedule.sleepHour < 0 || schedule.sleepHour > 24) throw new Error('companion life: invalid schedule hour')
+  if (!Number.isFinite(schedule.wakeHour) || schedule.wakeHour < 0 || schedule.wakeHour >= 24
+    || !Number.isFinite(schedule.sleepHour) || schedule.sleepHour < 0 || schedule.sleepHour > 24) {
+    throw new Error('companion life: invalid schedule hour')
+  }
   if (typeof schedule.note !== 'string' || Array.from(schedule.note).length > 200) throw new Error('companion life: invalid schedule note')
   validateBlocks(schedule.blocks)
   timestamp(schedule.evolvedAt); timestamp(schedule.updatedAt)
@@ -244,7 +270,6 @@ function parseSourceAndVisibility(raw: Record<string, unknown>): { source?: stri
     ...parseVisibility(raw.visibility),
   }
 }
-
 function isCrossSourceOverwrite(
   previous: { readonly source?: string } | undefined,
   source: LifeSource,
@@ -257,9 +282,9 @@ function isCrossSourceOverwrite(
   }
   return crossSource
 }
-
 function parseSchedule(value: unknown): HomeSchedule {
-  const raw = object(value), result = {
+  const raw = object(value)
+  const result: HomeSchedule = {
     ...raw, wakeHour: number(raw.wakeHour), sleepHour: number(raw.sleepHour), blocks: validateBlocks(raw.blocks),
     note: string(raw.note), evolvedAt: timestamp(raw.evolvedAt), updatedAt: timestamp(raw.updatedAt),
     ...parseSourceAndVisibility(raw),
@@ -271,17 +296,16 @@ function parseDayPlan(value: unknown, expectedDate: string): DayPlan {
   const raw = object(value), date = string(raw.date)
   calendarDate(date)
   if (date !== expectedDate) throw new Error('companion life: dayplan date mismatch')
-  const items = array(raw.items).map((value) => {
-    const item = object(value)
+  const items = array(raw.items).map((entry) => {
+    const item = object(entry)
     return {
       ...item, start: string(item.start), end: string(item.end), activity: string(item.activity),
       location: string(item.location), detail: string(item.detail), with: string(item.with),
     }
   })
-  // Validate persisted values without normalizing or rewriting the user's existing plan.
   normalizeDayPlanItems(items)
-  const changes = array(raw.changes).map((value) => {
-    const change = object(value)
+  const changes = array(raw.changes).map((entry) => {
+    const change = object(entry)
     return { ...change, at: string(change.at), note: string(change.note) }
   })
   return {
@@ -290,54 +314,8 @@ function parseDayPlan(value: unknown, expectedDate: string): DayPlan {
     ...parseSourceAndVisibility(raw),
   }
 }
-async function read<T>(path: string, parse: (value: unknown) => T): Promise<T | undefined> {
-  const text = await readTextStatCached(path)
-  if (text === undefined) return undefined
-  try {
-    const data: unknown = JSON.parse(text)
-    return parse(data)
-  }
-  catch (error) { throw new Error(`companion life: invalid file ${path}`, { cause: error }) }
-}
-async function readPlans(directory: string): Promise<Map<string, DayPlan>> {
-  let names: string[]
-  try { names = await readdir(directory) }
-  catch (error) {
-    if (isEnoent(error)) return new Map()
-    throw error
-  }
-  const plans = new Map<string, DayPlan>()
-  for (const name of names.filter(name => /^\d{4}-\d{2}-\d{2}\.json$/.test(name))) {
-    const day = name.slice(0, -5)
-    calendarDate(day)
-    const plan = await read(join(directory, name), value => parseDayPlan(value, day))
-    if (plan === undefined) throw new Error('companion life: dayplan disappeared during open')
-    plans.set(day, plan)
-  }
-  return plans
-}
 
-// life-settings 为已有的初始化完成标记；持标记锁到所有缺失产物提交完毕。
-async function initializeLife(directory: string, now: number): Promise<void> {
-  const day = initializationDay(now), tomorrow = nextCalendarDay(day)
-  await mkdir(directory, { recursive: true, mode: 0o700 })
-  const marker = join(directory, 'life-settings.json')
-  await withCompanionFileLock(marker, async () => {
-    if (await read(marker, parseSettings) !== undefined) return
-    const seed = async <T>(path: string, parse: (value: unknown) => T, value: T): Promise<void> => {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      await withCompanionFileLock(path, async () => {
-        if (await read(path, parse) !== undefined) return
-        await writeJsonAtomic(path, value)
-      })
-    }
-    await seed(join(directory, 'schedule.json'), parseSchedule, builtinSchedule(now))
-    for (const date of [day, tomorrow]) await seed(join(directory, 'dayplan', `${date}.json`), value => parseDayPlan(value, date), builtinDayPlan(date, now))
-    await writeJsonAtomic(marker, defaultLifeSettings())
-  })
-}
-
-/** `HomeLifeStore.overview` 的按需切片筛选选项，用于避免热点轮询或局部渲染时全量深克隆历史。 */
+/** `HomeLifeStore.overview` 的按需切片筛选选项。 */
 export interface LifeOverviewSliceOptions {
   readonly includeHistory?: boolean
   readonly historyLimit?: number
@@ -348,7 +326,7 @@ export interface LifeOverviewSliceOptions {
   readonly includeReviews?: boolean
 }
 
-/** 自主调度器所需的轻量只读生活检查快照，避免全量深克隆日记与多年日计划。 */
+/** 自主调度器所需的轻量只读生活检查快照。 */
 export interface LifeSchedulerSnapshot {
   readonly settings: LifeSettings
   readonly schedule: Pick<HomeSchedule, 'wakeHour' | 'sleepHour' | 'evolvedAt' | 'updatedAt'> & {
@@ -360,40 +338,85 @@ export interface LifeSchedulerSnapshot {
   hasReview(kind: 'weekly' | 'monthly', key: string): boolean
 }
 
-/** 由 CompanionStore 持有的原件日记、承诺、作息与逐日日程；无独立服务或后台任务。 */
+/** 由 `CompanionStore` 持有的单一权威 SQLite 模拟生活存储（含统一因果 `commitments`）。 */
 export class HomeLifeStore {
   private pending: Promise<void> = Promise.resolve()
 
   private constructor(
-    private readonly directory: string,
+    private readonly db: CompanionCoreDb,
+    private readonly ownsDb: boolean,
     private settings: LifeSettings,
-    private diary: DiaryDocument,
-    private promises: PromiseDocument,
+    private diaryEntries: DiaryEntry[],
+    private reviews: Record<string, Review>,
+    private promises: PromiseItem[],
     private schedule: HomeSchedule,
     private readonly plans: Map<string, DayPlan>,
   ) {}
 
-  /** 读取各文件；仅显式传入初始化时间时补齐首次默认值，已有标记或文件保留。损坏文件拒绝打开。
-   * @param directory - CompanionStore 领域目录。
-   * @param initializeAt - 首次默认的毫秒时间；省略时保持只读打开。
-   * @returns 持有解析后生活文件和写入队列的存储实例。
-   */
-  static async open(directory: string, initializeAt?: number): Promise<HomeLifeStore> {
-    if (initializeAt !== undefined) await initializeLife(directory, initializeAt)
-    const [settings, diary, promises, schedule, plans] = await Promise.all([
-      read(join(directory, 'life-settings.json'), parseSettings), read(join(directory, 'diary.json'), parseDiary),
-      read(join(directory, 'promises.json'), parsePromises), read(join(directory, 'schedule.json'), parseSchedule),
-      readPlans(join(directory, 'dayplan')),
-    ])
-    return new HomeLifeStore(directory, settings ?? defaultLifeSettings(), diary ?? { version: 1, entries: [], reviews: {} },
-      promises ?? { version: 1, items: [] }, schedule ?? defaultSchedule(), plans)
+  /** 打开生活表；仅显式传入 `initializeAt` 时在单事务内补齐首次默认值，否则只读零落盘打开。 */
+  static open(
+    targetPathOrDb: string | AvenloCoreDbPort | CompanionCoreDb,
+    initializeAt?: number,
+  ): Promise<HomeLifeStore> {
+    const ownsDb = !(targetPathOrDb instanceof CompanionCoreDb)
+    const db = openCompanionCoreDb(targetPathOrDb)
+    try {
+      if (initializeAt !== undefined) {
+        const day = initializationDay(initializeAt), tomorrow = nextCalendarDay(day)
+        db.withImmediateTx((_db, prepare) => {
+          if (readKvParsed(prepare, LIFE_SETTINGS_KV_KEY, parseSettings) !== undefined) return
+          if (readKvParsed(prepare, SCHEDULE_KV_KEY, parseSchedule) === undefined) {
+            writeKvJson(prepare, SCHEDULE_KV_KEY, builtinSchedule(initializeAt), initializeAt)
+          }
+          for (const date of [day, tomorrow]) {
+            if (readDayPlanInTx(prepare, date, parseDayPlan) === undefined) {
+              const plan = builtinDayPlan(date, initializeAt)
+              prepare(
+                `INSERT INTO companion_dayplans (date, updated_at, payload_json)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(date) DO UPDATE SET updated_at = excluded.updated_at, payload_json = excluded.payload_json`,
+              ).run(date, initializeAt, JSON.stringify(plan))
+            }
+          }
+          writeKvJson(prepare, LIFE_SETTINGS_KV_KEY, defaultLifeSettings(), initializeAt)
+        })
+      }
+      const loaded = db.withRead((_db, prepare) => ({
+        settings: readKvParsed(prepare, LIFE_SETTINGS_KV_KEY, parseSettings),
+        diaryEntries: readDiaryEntriesInTx(prepare, parseDiaryEntry),
+        reviews: readReviewsInTx(prepare, parseReviewEntry),
+        promises: readPromisesInTx(prepare),
+        schedule: readKvParsed(prepare, SCHEDULE_KV_KEY, parseSchedule),
+        plans: readDayPlansInTx(prepare, parseDayPlan),
+      }), {
+        settings: undefined,
+        diaryEntries: [] as DiaryEntry[],
+        reviews: {},
+        promises: [] as PromiseItem[],
+        schedule: undefined,
+        plans: new Map<string, DayPlan>(),
+      })
+      return Promise.resolve(new HomeLifeStore(
+        db,
+        ownsDb,
+        loaded.settings ?? defaultLifeSettings(),
+        loaded.diaryEntries,
+        loaded.reviews,
+        loaded.promises,
+        loaded.schedule ?? defaultSchedule(),
+        loaded.plans,
+      ))
+    } catch (error: unknown) {
+      if (ownsDb) db.close()
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
 
-  /** 返回可以独立修改的生活快照；传入切片选项时仅克隆必要历史与日记切片。
-   * @param day - 查看的本地日历键。
-   * @param options - 可选历史、日记和复盘裁剪参数。
-   * @returns 该日、次日、筛选后的历史和生活记录副本。
-   */
+  /** 从 SQLite 重新加载统一 `commitments` (`kind = 'promise'`) 内存镜像。 */
+  refreshPromisesFromDb(): void {
+    this.promises = this.db.withRead((_db, prepare) => readPromisesInTx(prepare), this.promises)
+  }
+
   overview(day: string, options?: LifeOverviewSliceOptions): LifeOverview {
     calendarDate(day)
     const tomorrow = day === '9999-12-31' ? null : nextCalendarDay(day)
@@ -413,21 +436,20 @@ export class HomeLifeStore {
     }
     let diary: DiaryEntry[] = []
     if (options?.includeDiary !== false) {
-      if (options?.diaryLimit === undefined) {
-        diary = this.diary.entries
-      } else {
+      if (options?.diaryLimit === undefined) diary = this.diaryEntries
+      else {
         const limit = Math.max(0, Math.trunc(options.diaryLimit))
-        diary = limit === 0 ? [] : this.diary.entries.slice(-limit)
+        diary = limit === 0 ? [] : this.diaryEntries.slice(0, limit)
       }
     }
     const reviews: Review[] = options?.includeReviews === false
       ? []
-      : Object.values(this.diary.reviews).sort((a, b) => b.createdAt - a.createdAt)
+      : Object.values(this.reviews).sort((a, b) => b.createdAt - a.createdAt)
     return structuredClone({
       settings: this.settings,
       diary,
       reviews,
-      promises: this.promises.items,
+      promises: this.promises,
       schedule: this.schedule,
       today: this.plans.get(day) ?? null,
       tomorrow: (tomorrow === null ? null : this.plans.get(tomorrow)) ?? null,
@@ -435,43 +457,28 @@ export class HomeLifeStore {
     })
   }
 
-  /** 构建仅供只读 `computeAmbientNow` 消费的轻量生活输入，零深克隆与全量历史排序。
-   * @param day - 当前本地日历日 YYYY-MM-DD。
-   * @param now - 取样毫秒时间戳。
-   * @param sessionId - 可选根会话标识。
-   * @returns 只读实时日常计算输入。
-   */
   ambientInput(day: string, now: number, sessionId?: string): AmbientLifeInput {
     calendarDate(day)
     const safeNow = Number.isFinite(now) ? now : Date.now()
     const endOfDayMs = dayEndMs(safeNow)
-
-    let latestDiaryMoodLabel = ''
-    let latestDiaryDate = ''
-    let latestCreatedAt = -1
-    for (const entry of this.diary.entries) {
-      if (!isCompanionLifeVisible(entry.source, entry.visibility, sessionId)) continue
-      if (entry.date > day) continue
+    let latestDiaryMoodLabel = '', latestDiaryDate = '', latestCreatedAt = -1
+    for (const entry of this.diaryEntries) {
+      if (!isCompanionLifeVisible(entry.source, entry.visibility, sessionId) || entry.date > day) continue
       if (entry.date > latestDiaryDate || (entry.date === latestDiaryDate && entry.createdAt > latestCreatedAt)) {
         latestDiaryDate = entry.date
         latestDiaryMoodLabel = entry.moodLabel
         latestCreatedAt = entry.createdAt
       }
     }
-
-    const duePromises: CompanionAmbientPromiseItem[] = this.promises.items
-      .filter(item =>
-        item.status === 'pending'
-        && (item.dueAt === 0 || item.dueAt <= endOfDayMs)
-        && isCompanionPromiseVisible(item, sessionId))
-      .sort((a, b) => (a.dueAt === 0 ? Number.MAX_SAFE_INTEGER : a.dueAt)
-        - (b.dueAt === 0 ? Number.MAX_SAFE_INTEGER : b.dueAt) || a.createdAt - b.createdAt)
+    const duePromises: CompanionAmbientPromiseItem[] = this.promises
+      .filter(item => item.status === 'pending' && (item.dueAt === 0 || item.dueAt <= endOfDayMs) && isCompanionPromiseVisible(item, sessionId))
+      .sort((a, b) => (
+        (a.dueAt === 0 ? Number.MAX_SAFE_INTEGER : a.dueAt)
+        - (b.dueAt === 0 ? Number.MAX_SAFE_INTEGER : b.dueAt)
+        || a.createdAt - b.createdAt
+      ))
       .slice(0, 2)
-      .map(item => ({
-        id: item.id,
-        text: item.text.slice(0, 80),
-        targetDate: item.dueAt > 0 ? localDay(item.dueAt) : day,
-      }))
+      .map(item => ({ id: item.id, text: item.text.slice(0, 80), targetDate: item.dueAt > 0 ? localDay(item.dueAt) : day }))
 
     const rawToday = this.plans.get(day) ?? null
     const todayPlan = rawToday !== null && isCompanionLifeVisible(rawToday.source, rawToday.visibility, sessionId) ? rawToday : null
@@ -479,380 +486,397 @@ export class HomeLifeStore {
     if (todayPlan === null && this.plans.size > 0) {
       const prior: DayPlan[] = []
       for (const candidate of this.plans.values()) {
-        if (candidate.date < day && isCompanionLifeVisible(candidate.source, candidate.visibility, sessionId)) {
-          prior.push(candidate)
-        }
+        if (candidate.date < day && isCompanionLifeVisible(candidate.source, candidate.visibility, sessionId)) prior.push(candidate)
       }
       if (prior.length > 0) {
         prior.sort((a, b) => b.date.localeCompare(a.date))
         history = prior.slice(0, 7)
       }
     }
-
-    return {
-      today: todayPlan,
-      ...(history === undefined ? {} : { history }),
-      schedule: this.schedule,
-      latestDiaryMoodLabel,
-      duePromises,
-    }
+    return { today: todayPlan, ...(history === undefined ? {} : { history }), schedule: this.schedule, latestDiaryMoodLabel, duePromises }
   }
 
-  /**
-   * 纯内存聚合关系成长所需计量摘要，不拷贝日记正文或日计划历史。
-   * @returns 关系演进所需的日记、约定与复盘聚合摘要。
-   */
   relationshipDigest(): RelationshipLifeDigest {
-    return summarizeRelationshipLife({
-      diary: this.diary.entries,
-      promises: this.promises.items,
-      reviews: this.diary.reviews,
-    })
+    return summarizeRelationshipLife({ diary: this.diaryEntries, promises: this.promises, reviews: this.reviews })
   }
 
-  /**
-   * 读取自主后台检查所需的轻量存在性与设置快照，跳过全量克隆。
-   * @param day - 当前本地公历日期键 `YYYY-MM-DD`。
-   * @param tomorrowDay - 明日计划预查日期键 `YYYY-MM-DD`，不检查时传 `null`。
-   * @returns 供后台调度判定使用的只读轻量切片。
-   */
   schedulerSlice(day: string, tomorrowDay: string | null): LifeSchedulerSnapshot {
     const todayPlan = this.plans.get(day)
     const tomorrowPlan = tomorrowDay === null ? undefined : this.plans.get(tomorrowDay)
     return {
       settings: { ...this.settings },
       schedule: {
-        wakeHour: this.schedule.wakeHour,
-        sleepHour: this.schedule.sleepHour,
-        ...pickDefined({ source: this.schedule.source }),
-        evolvedAt: this.schedule.evolvedAt,
-        updatedAt: this.schedule.updatedAt,
+        wakeHour: this.schedule.wakeHour, sleepHour: this.schedule.sleepHour,
+        ...pickDefined({ source: this.schedule.source }), evolvedAt: this.schedule.evolvedAt, updatedAt: this.schedule.updatedAt,
       },
       today: todayPlan === undefined ? null : { date: todayPlan.date, source: todayPlan.source },
       tomorrow: tomorrowPlan === undefined ? null : { date: tomorrowPlan.date, source: tomorrowPlan.source },
-      hasDiaryForDate: (targetDate: string) => this.diary.entries.some(entry => entry.date === targetDate),
-      hasReview: (kind: 'weekly' | 'monthly', key: string) => this.diary.reviews[`${kind}:${key}`] !== undefined,
+      hasDiaryForDate: (targetDate: string) => this.diaryEntries.some(entry => entry.date === targetDate),
+      hasReview: (kind: 'weekly' | 'monthly', key: string) => this.reviews[`${kind}:${key}`] !== undefined,
     }
   }
 
-  /**
-   * 检查指定 ID 与日期的日记条目是否存在（避免克隆全量历史）。
-   * @param id - 目标日记条目 ID。
-   * @param date - 目标本地日期 `YYYY-MM-DD`。
-   * @returns 存在对应日期与 ID 的条目时返回 `true`。
-   */
   hasDiaryEntry(id: string, date: string): boolean {
-    return this.diary.entries.some(entry => entry.id === id && entry.date === date)
+    return this.diaryEntries.some(entry => entry.id === id && entry.date === date)
   }
 
-  /**
-   * 仅克隆指定生成目标的当前持久版本，供单次授权对比。
-   * @param kind - 生活产物生成类别。
-   * @param date - 目标日期键 `YYYY-MM-DD`。
-   * @returns 用于并发防覆盖比对的期望基线快照。
-   */
+  /** 只读返回最新一篇日记摘要与日记总数（零历史克隆，供首屏英雄快照与调度状态使用）。 */
+  latestDiarySummary(): { readonly latestDiary?: CompanionHeroLatestDiary; readonly diaryCount: number } {
+    const diaryCount = this.diaryEntries.length
+    const newest = this.diaryEntries[0]
+    if (newest === undefined) return { diaryCount }
+    return {
+      diaryCount,
+      latestDiary: {
+        id: newest.id,
+        date: newest.date,
+        moodLabel: newest.moodLabel,
+        snippet: summarizeDiarySnippet(newest.text),
+        createdAt: newest.createdAt,
+      },
+    }
+  }
+
   targetExpected(kind: CompanionGenerationKind, date: string): GenerationExpected {
     switch (kind) {
-      case 'diary':
-        return structuredClone({
-          kind: 'diary',
-          date,
-          entries: this.diary.entries.filter(entry => entry.date === date),
-        })
+      case 'diary': return structuredClone({ kind: 'diary', date, entries: this.diaryEntries.filter(entry => entry.date === date) })
       case 'daily':
       case 'weekly':
       case 'monthly': {
         const key = periodKey(kind, date)
-        return structuredClone({
-          kind: 'review',
-          period: kind,
-          key,
-          value: this.diary.reviews[`${kind}:${key}`] ?? null,
-        })
+        return structuredClone({ kind: 'review', period: kind, key, value: this.reviews[`${kind}:${key}`] ?? null })
       }
       case 'dayplan':
-      case 'tomorrow':
-        return structuredClone({
-          kind: 'dayplan',
-          date,
-          value: this.plans.get(date) ?? null,
-        })
-      case 'schedule':
-        return structuredClone({
-          kind: 'schedule',
-          value: this.schedule,
-        })
-      default:
-        throw new Error('companion: 未知的角色生成类型。')
+      case 'tomorrow': return structuredClone({ kind: 'dayplan', date, value: this.plans.get(date) ?? null })
+      case 'schedule': return structuredClone({ kind: 'schedule', value: this.schedule })
+      default: throw new Error('companion: 未知的角色生成类型。')
     }
   }
 
-  /** Read the owner's last loaded simulated mood setting.
-   * @returns Whether mood interactions and projection are enabled.
-   */
   moodEnabled(): boolean { return this.settings.moodEnabled }
-
-  /** Read the current schedule without cloning full diary and dayplan history.
-   * @returns Live read-only schedule reference.
-   */
   currentSchedule(): HomeSchedule { return this.schedule }
-
-  /** Read the current life settings without cloning full diary and dayplan history.
-   * @returns Live read-only life settings reference.
-   */
   currentSettings(): LifeSettings { return this.settings }
 
-  /** Remove a confirmed diary or review version while holding the journal lock.
-   * @param target - Exact version shown in the owner confirmation.
-   * @param signal - Cancellation before persistence.
-   */
   removeHistory(target: LifeHistoryTarget, signal: AbortSignal): Promise<void> {
     const captured = structuredClone(target)
-    return this.serialize(() => this.change(join(this.directory, 'diary.json'), parseDiary, (diary) => {
-      if (diary === undefined) throw new Error('companion life: journal changed since preview')
-      if (captured.kind === 'diary') {
-        const { id, date, text, moodLabel, createdAt } = captured.entry
-        const current = diary.entries.find(entry => entry.id === id)
-        if (current === undefined || current.date !== date || current.text !== text
-          || current.moodLabel !== moodLabel || current.createdAt !== createdAt) {
-          throw new Error('companion life: diary changed since preview')
+    return this.serialize(() => {
+      signal.throwIfAborted()
+      this.db.withImmediateTx((_db, prepare) => {
+        if (captured.kind === 'diary') {
+          const { id, date, text, moodLabel, createdAt } = captured.entry
+          const entries = readDiaryEntriesInTx(prepare, parseDiaryEntry)
+          const current = entries.find(entry => entry.id === id)
+          if (current === undefined || current.date !== date || current.text !== text
+            || current.moodLabel !== moodLabel || current.createdAt !== createdAt) {
+            throw new Error('companion life: diary changed since preview')
+          }
+          signal.throwIfAborted()
+          prepare('DELETE FROM companion_diary WHERE id = ?').run(id)
+          this.diaryEntries = entries.filter(entry => entry.id !== id)
+          return
         }
-        return { value: { ...diary, entries: diary.entries.filter(entry => entry.id !== id) }, write: true }
-      }
-      const { kind, key, text, createdAt } = captured.entry
-      const index = `${kind}:${key}`
-      const current = diary.reviews[index]
-      if (current === undefined || current.text !== text || current.createdAt !== createdAt) {
-        throw new Error('companion life: review changed since preview')
-      }
-      const { [index]: _removed, ...reviews } = diary.reviews
-      return { value: { ...diary, reviews }, write: true }
-    }, (value) => { this.diary = value }, signal), signal)
+        const { kind, key, text, createdAt } = captured.entry
+        const index = `${kind}:${key}`
+        const reviews = readReviewsInTx(prepare, parseReviewEntry)
+        const current = reviews[index]
+        if (current === undefined || current.text !== text || current.createdAt !== createdAt) {
+          throw new Error('companion life: review changed since preview')
+        }
+        signal.throwIfAborted()
+        prepare('DELETE FROM companion_reviews WHERE period_key = ?').run(index)
+        const { [index]: _removed, ...rest } = reviews
+        this.reviews = rest
+      })
+    }, signal)
   }
 
-  /** 从相同文件拥有者读取指定日完整基线。
-   * @param date - 支持历法范围内的目标日期。
-   * @param signal - 读取前后检查的取消信号。
-   * @returns 文件中的完整副本；缺失时返回null且保持磁盘只读。
-   */
   async readDayPlan(date: string, signal: AbortSignal): Promise<DayPlan | null> {
     calendarDate(date)
     await this.pending
     signal.throwIfAborted()
-    const value = await read(join(this.directory, 'dayplan', `${date}.json`), value => parseDayPlan(value, date))
+    const value = this.db.withRead((_db, prepare) => readDayPlanInTx(prepare, date, parseDayPlan), undefined)
     signal.throwIfAborted()
     return structuredClone(value ?? null)
   }
 
-  private serialize(operation: () => Promise<void>, signal: AbortSignal): Promise<void> {
+  private serialize<T>(operation: () => Promise<T> | T, signal: AbortSignal): Promise<T> {
     const task = this.pending.then(() => { signal.throwIfAborted(); return operation() })
     this.pending = task.then(() => {}, () => {})
     return task
   }
-  private async change<T>(
-    path: string,
-    parse: (value: unknown) => T,
-    update: (previous: T | undefined) => { value: T; write: boolean },
-    publish: (value: T) => void,
-    signal: AbortSignal,
-  ): Promise<void> {
-    signal.throwIfAborted()
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-    await withCompanionFileLock(path, async () => {
-      const previous = await read(path, parse)
-      signal.throwIfAborted()
-      const result = update(previous)
-      if (result.write) {
-        signal.throwIfAborted()
-        await writeJsonAtomic(path, result.value)
-      }
-      publish(result.value)
-    }, { signal })
-  }
 
-  /** 排队提交显式命令，取消在原子提交前生效。
-   * @param command - 操作与待提交值，包括编辑所据的版本。
-   * @param source - Host 验证后的操作者和生成授权。
-   * @param signal - 停止排队或等待文件锁的信号。
-   */
   apply(command: LifeCommand, source: LifeSource, signal: AbortSignal): Promise<void> {
     let capturedCommand: LifeCommand, capturedSource: LifeSource
     try { capturedCommand = structuredClone(command); capturedSource = structuredClone(source) }
     catch (error) { return Promise.reject(error instanceof Error ? error : new Error('companion life: cannot copy command', { cause: error })) }
-    return this.serialize(async () => {
-      const command = capturedCommand, source = capturedSource
-      const label = sourceLabel(source)
-      generationSource(source, command)
-      switch (command.kind) {
-        case 'settings': {
-          const patch = object(command.settings), allowed = defaultLifeSettings()
-          for (const key of Object.keys(patch)) {
-            if (!Object.hasOwn(allowed, key) && !OPTIONAL_SETTING_KEYS.has(key)) {
-              throw new Error('companion life: unknown setting')
+    return this.serialize(() => {
+      const cmd = capturedCommand, src = capturedSource
+      const label = sourceLabel(src)
+      generationSource(src, cmd)
+      signal.throwIfAborted()
+      let notifyCommitments: Record<string, unknown> | undefined
+      this.db.withImmediateTx((_db, prepare) => {
+        switch (cmd.kind) {
+          case 'settings': {
+            const patch = object(cmd.settings), allowed = defaultLifeSettings()
+            for (const key of Object.keys(patch)) {
+              if (!Object.hasOwn(allowed, key) && !OPTIONAL_SETTING_KEYS.has(key)) throw new Error('companion life: unknown setting')
+              if (OPTIONAL_SETTING_KEYS.has(key) && patch[key] === undefined) throw new Error(`companion life: invalid ${key}`)
             }
-            if (OPTIONAL_SETTING_KEYS.has(key) && patch[key] === undefined) {
-              throw new Error(`companion life: invalid ${key}`)
-            }
-          }
-          validSettings({ ...allowed, ...patch })
-          await this.change(join(this.directory, 'life-settings.json'), parseSettings, (previous) => {
+            validSettings({ ...allowed, ...patch })
+            const previous = readKvParsed(prepare, LIFE_SETTINGS_KV_KEY, parseSettings)
             const next = { ...(previous ?? allowed), ...patch }
             validSettings(next)
-            return { value: next, write: true }
-          }, (value) => { this.settings = value }, signal)
-          break
-        }
-        case 'diary': {
-          calendarDate(command.date)
-          const text = bounded(command.text, 2000, 'diary'), moodLabel = bounded(command.moodLabel ?? '', 128, 'mood label', true)
-          await this.change(join(this.directory, 'diary.json'), parseDiary, (previous) => {
-            const diary: DiaryDocument = previous ?? { version: 1, entries: [], reviews: {} }
-            checkGenerationExpected(source, { kind: 'diary', date: command.date, entries: diary.entries.filter(entry => entry.date === command.date) })
+            signal.throwIfAborted()
+            writeKvJson(prepare, LIFE_SETTINGS_KV_KEY, next)
+            this.settings = next
+            break
+          }
+          case 'diary': {
+            calendarDate(cmd.date)
+            const text = bounded(cmd.text, 2000, 'diary'), moodLabel = bounded(cmd.moodLabel ?? '', 128, 'mood label', true)
+            const entries = readDiaryEntriesInTx(prepare, parseDiaryEntry)
+            checkGenerationExpected(src, { kind: 'diary', date: cmd.date, entries: entries.filter(entry => entry.date === cmd.date) })
             const entry: DiaryEntry = {
-              id: `d-${randomUUID()}`, date: command.date, text, moodLabel, source: label, createdAt: Date.now(),
-              ...pickDefined({ visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined }),
+              id: `d-${randomUUID()}`, date: cmd.date, text, moodLabel, source: label, createdAt: Date.now(),
+              ...pickDefined({ visibility: isSharedRoleGeneration(src) ? ('companion-role' as const) : undefined }),
             }
-            return { value: { ...diary, entries: [...diary.entries, entry] }, write: true }
-          }, (value) => { this.diary = value }, signal)
-          break
-        }
-        case 'diary-edit': {
-          const id = bounded(command.id, 256, 'diary id'), expectedText = string(command.expectedText)
-          calendarDate(command.date)
-          const text = bounded(command.text, 2000, 'diary')
-          const moodLabel = command.moodLabel === undefined ? undefined : bounded(command.moodLabel, 128, 'mood label', true)
-          await this.change(join(this.directory, 'diary.json'), parseDiary, (previous) => {
-            const diary: DiaryDocument = previous ?? { version: 1, entries: [], reviews: {} }
-            const current = diary.entries.find(entry => entry.id === id)
+            signal.throwIfAborted()
+            prepare('INSERT INTO companion_diary (id, date, created_at, payload_json) VALUES (?, ?, ?, ?)').run(
+              entry.id, entry.date, entry.createdAt, JSON.stringify(entry),
+            )
+            this.diaryEntries = [entry, ...entries].sort(compareDiaryNewestFirst)
+            break
+          }
+          case 'diary-edit': {
+            const id = bounded(cmd.id, 256, 'diary id'), expectedText = string(cmd.expectedText)
+            calendarDate(cmd.date)
+            const text = bounded(cmd.text, 2000, 'diary')
+            const moodLabel = cmd.moodLabel === undefined ? undefined : bounded(cmd.moodLabel, 128, 'mood label', true)
+            const entries = readDiaryEntriesInTx(prepare, parseDiaryEntry)
+            const current = entries.find(entry => entry.id === id)
             if (current === undefined) throw new Error('companion life: unknown diary entry')
-            if (!source.human && current.source !== label) throw new Error('companion life: diary belongs to another source')
+            if (!src.human && current.source !== label) throw new Error('companion life: diary belongs to another source')
             if (current.text !== expectedText
-              || (command.expectedDate === undefined ? command.date !== current.date : command.expectedDate !== current.date)
-              || (command.expectedMoodLabel === undefined
+              || (cmd.expectedDate === undefined ? cmd.date !== current.date : cmd.expectedDate !== current.date)
+              || (cmd.expectedMoodLabel === undefined
                 ? moodLabel !== undefined && current.moodLabel !== '' && moodLabel !== current.moodLabel
-                : command.expectedMoodLabel !== current.moodLabel)) throw new Error('companion life: diary changed since editing began')
-            const entries = diary.entries.map(entry => entry.id !== id ? entry : {
-              ...entry, date: command.date, text, ...pickDefined({ moodLabel }),
-            })
-            return { value: { ...diary, entries }, write: true }
-          }, (value) => { this.diary = value }, signal)
-          break
-        }
-        case 'review': {
-          const key = periodKey(command.period, command.date), text = bounded(command.text, 4000, 'review')
-          await this.change(join(this.directory, 'diary.json'), parseDiary, (previous) => {
-            const diary: DiaryDocument = previous ?? { version: 1, entries: [], reviews: {} }
-            const index = `${command.period}:${key}`
-            const old = diary.reviews[index]
-            checkGenerationExpected(source, { kind: 'review', period: command.period, key, value: old ?? null })
-            const crossSource = !source.human && old !== undefined && old.meta.source !== label
-            if (crossSource && source.approvedOverwrite !== true) throw new Error('companion life: review belongs to another source')
-            const base = crossSource ? undefined : old
-            const count = diary.entries.filter(entry =>
-              (source.human || entry.source === label) && periodKey(command.period, entry.date) === key).length
-            const meta = { ...(base?.meta ?? {}), count, source: label, ...pickDefined({ turn: source.turn }) }
-            const review: Review = {
-              ...(base ?? {}), kind: command.period, key, text, createdAt: Date.now(), meta,
-              ...pickDefined({ visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined }),
+                : cmd.expectedMoodLabel !== current.moodLabel)) {
+              throw new Error('companion life: diary changed since editing began')
             }
-            if (!isSharedRoleGeneration(source)) delete review.visibility
-            return { value: { ...diary, reviews: { ...diary.reviews, [index]: review } }, write: true }
-          }, (value) => { this.diary = value }, signal)
-          break
-        }
-        case 'promise': {
-          const text = bounded(command.text, 300, 'promise'), dueAt = timestamp(command.dueAt ?? 0), conversation = source.human ? '' : label
-          await this.change(join(this.directory, 'promises.json'), parsePromises, (previous) => {
-            const data: PromiseDocument = previous ?? { version: 1, items: [] }
-            if (data.items.some(item => item.status === 'pending' && item.text === text && item.conversation === conversation && item.source === label)) return { value: data, write: false }
-            const item: PromiseItem = { id: `p-${randomUUID()}`, text, dueAt, status: 'pending', source: label, conversation, createdAt: Date.now(), doneAt: 0, remindedAt: 0 }
-            return { value: { ...data, items: [...data.items, item] }, write: true }
-          }, (value) => { this.promises = value }, signal)
-          break
-        }
-        case 'promise-status':
-        case 'promise-remove': {
-          const id = bounded(command.id, 256, 'promise id')
-          let status: 'done' | 'missed' | undefined
-          if (command.kind === 'promise-status') {
-            const requested: unknown = command.status
-            if (requested !== 'done' && requested !== 'missed') throw new Error('companion life: invalid promise status')
-            status = requested
+            const updated: DiaryEntry = { ...current, date: cmd.date, text, ...pickDefined({ moodLabel }) }
+            signal.throwIfAborted()
+            prepare('UPDATE companion_diary SET date = ?, payload_json = ? WHERE id = ?').run(updated.date, JSON.stringify(updated), id)
+            this.diaryEntries = entries.map(entry => (entry.id === id ? updated : entry)).sort(compareDiaryNewestFirst)
+            break
           }
-          await this.change(join(this.directory, 'promises.json'), parsePromises, (previous) => {
-            const data: PromiseDocument = previous ?? { version: 1, items: [] }, current = data.items.find(item => item.id === id)
+          case 'review': {
+            const key = periodKey(cmd.period, cmd.date), text = bounded(cmd.text, 4000, 'review')
+            const entries = readDiaryEntriesInTx(prepare, parseDiaryEntry)
+            const reviews = readReviewsInTx(prepare, parseReviewEntry)
+            const index = `${cmd.period}:${key}`, old = reviews[index]
+            checkGenerationExpected(src, { kind: 'review', period: cmd.period, key, value: old ?? null })
+            const crossSource = !src.human && old !== undefined && old.meta.source !== label
+            if (crossSource && src.approvedOverwrite !== true) throw new Error('companion life: review belongs to another source')
+            const base = crossSource ? undefined : old
+            const count = entries.filter(entry => (src.human || entry.source === label) && periodKey(cmd.period, entry.date) === key).length
+            const meta = { ...(base?.meta ?? {}), count, source: label, ...pickDefined({ turn: src.turn }) }
+            const review: Review = {
+              ...(base ?? {}), kind: cmd.period, key, text, createdAt: Date.now(), meta,
+              ...pickDefined({ visibility: isSharedRoleGeneration(src) ? ('companion-role' as const) : undefined }),
+            }
+            if (!isSharedRoleGeneration(src)) delete review.visibility
+            signal.throwIfAborted()
+            prepare(
+              `INSERT INTO companion_reviews (period_key, payload_json) VALUES (?, ?)
+               ON CONFLICT(period_key) DO UPDATE SET payload_json = excluded.payload_json`,
+            ).run(index, JSON.stringify(review))
+            this.reviews = { ...reviews, [index]: review }
+            break
+          }
+          case 'promise': {
+            const text = bounded(cmd.text, 300, 'promise'), dueAt = timestamp(cmd.dueAt ?? 0), conversation = src.human ? '' : label
+            const items = readPromisesInTx(prepare)
+            if (items.some(item => item.status === 'pending' && item.text === text && item.conversation === conversation && item.source === label)) {
+              this.promises = items
+              break
+            }
+            const now = Date.now()
+            const item: PromiseItem = {
+              id: `p-${randomUUID()}`, text, dueAt, status: 'pending', source: label, conversation,
+              createdAt: now, updatedAt: now, doneAt: 0, remindedAt: 0,
+            }
+            signal.throwIfAborted()
+            upsertPromiseInTx(prepare, item)
+            this.promises = [...items, item]
+            notifyCommitments = { kind: 'promise', action: 'create', id: item.id }
+            break
+          }
+          case 'promise-status':
+          case 'promise-remove': {
+            const id = bounded(cmd.id, 256, 'promise id')
+            let status: 'done' | 'missed' | undefined
+            if (cmd.kind === 'promise-status') {
+              const requested: unknown = cmd.status
+              if (requested !== 'done' && requested !== 'missed') throw new Error('companion life: invalid promise status')
+              status = requested
+            }
+            const items = readPromisesInTx(prepare)
+            const current = items.find(item => item.id === id)
             if (current === undefined) throw new Error('companion life: unknown promise')
-            if (!source.human && current.conversation !== label) throw new Error('companion life: promise belongs to another Session')
-            const items = status === undefined ? data.items.filter(item => item.id !== id) : data.items.map(item =>
-              item.id !== id ? item : { ...item, status, doneAt: status === 'done' ? Date.now() : item.doneAt })
-            return { value: { ...data, items }, write: true }
-          }, (value) => { this.promises = value }, signal)
-          break
-        }
-        case 'schedule': {
-          const note = bounded(command.note, 200, 'schedule note', true)
-          const blocks = command.blocks === undefined ? undefined : validateBlocks(command.blocks)
-          const candidate = {
-            ...defaultSchedule(),
-            wakeHour: command.wakeHour,
-            sleepHour: command.sleepHour,
-            note,
-            ...pickDefined({ blocks }),
+            if (!src.human && current.conversation !== label) throw new Error('companion life: promise belongs to another Session')
+            const now = Date.now()
+            signal.throwIfAborted()
+            if (status === undefined) {
+              prepare("DELETE FROM commitments WHERE id = ? AND kind = 'promise'").run(id)
+              insertPromiseTombstoneInTx(prepare, current, now, 'removed', label)
+              this.promises = items.filter(item => item.id !== id)
+            } else {
+              const updated: PromiseItem = {
+                ...current, status, doneAt: status === 'done' ? now : current.doneAt, resolvedAt: now, updatedAt: now,
+              }
+              upsertPromiseInTx(prepare, updated)
+              insertPromiseTombstoneInTx(prepare, updated, now, status, label)
+              this.promises = items.map(item => (item.id === id ? updated : item))
+            }
+            notifyCommitments = { kind: 'promise', action: cmd.kind, id }
+            break
           }
-          validateSchedule(candidate)
-          await this.change(join(this.directory, 'schedule.json'), parseSchedule, (previous) => {
-            checkGenerationExpected(source, { kind: 'schedule', value: previous ?? defaultSchedule() })
-            if (command.expectedBlocks !== undefined
-              && (!source.human || !isDeepStrictEqual(command.expectedBlocks, (previous ?? defaultSchedule()).blocks))) {
+          case 'schedule': {
+            const note = bounded(cmd.note, 200, 'schedule note', true)
+            const blocks = cmd.blocks === undefined ? undefined : validateBlocks(cmd.blocks)
+            validateSchedule({ ...defaultSchedule(), wakeHour: cmd.wakeHour, sleepHour: cmd.sleepHour, note, ...pickDefined({ blocks }) })
+            const previous = readKvParsed(prepare, SCHEDULE_KV_KEY, parseSchedule)
+            checkGenerationExpected(src, { kind: 'schedule', value: previous ?? defaultSchedule() })
+            const prevBlocks = (previous ?? defaultSchedule()).blocks
+            if (cmd.expectedBlocks !== undefined && (!src.human || !isDeepStrictEqual(cmd.expectedBlocks, prevBlocks))) {
               throw new Error('companion life: schedule blocks changed since editing began')
             }
-            const crossSource = isCrossSourceOverwrite(previous, source, label, 'schedule')
+            const crossSource = isCrossSourceOverwrite(previous, src, label, 'schedule')
             const base = crossSource ? { ...defaultSchedule(), blocks: [] } : (previous ?? defaultSchedule())
             const now = Date.now()
             const next: HomeSchedule = {
-              ...base, wakeHour: command.wakeHour, sleepHour: command.sleepHour, note,
+              ...base, wakeHour: cmd.wakeHour, sleepHour: cmd.sleepHour, note,
               ...pickDefined({
                 blocks,
-                evolvedAt: source.human ? undefined : now,
-                visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined,
+                evolvedAt: src.human ? undefined : now,
+                visibility: isSharedRoleGeneration(src) ? ('companion-role' as const) : undefined,
               }),
               updatedAt: now, source: label,
             }
-            if (!isSharedRoleGeneration(source)) delete next.visibility
+            if (!isSharedRoleGeneration(src)) delete next.visibility
             validateSchedule(next)
-            return { value: next, write: true }
-          }, (value) => { this.schedule = value }, signal)
-          break
-        }
-        case 'dayplan': {
-          calendarDate(command.date)
-          const title = bounded(command.title, 80, 'dayplan title', true), mood = bounded(command.mood, 40, 'dayplan mood', true)
-          const dayType = command.dayType === undefined ? undefined : boundedExact(command.dayType, 80, 'dayplan type')
-          const hint = command.hint === undefined ? undefined : boundedExact(command.hint, 2000, 'dayplan hint')
-          const items = normalizeDayPlanItems(command.items)
-          const path = join(this.directory, 'dayplan', `${command.date}.json`)
-          await this.change(path, value => parseDayPlan(value, command.date), (previous) => {
-            checkGenerationExpected(source, { kind: 'dayplan', date: command.date, value: previous ?? null })
-            if (source.human && !isDeepStrictEqual(structuredClone(previous ?? null), command.expected ?? null)) throw new Error('companion life: dayplan changed since editing began')
-            const crossSource = isCrossSourceOverwrite(previous, source, label, 'dayplan')
-            const base = crossSource ? { date: command.date, dayType: '', hint: '', changes: [] } : (previous ?? { date: command.date, dayType: '', hint: '', changes: [] })
+            signal.throwIfAborted()
+            writeKvJson(prepare, SCHEDULE_KV_KEY, next, now)
+            this.schedule = next
+            break
+          }
+          case 'dayplan': {
+            calendarDate(cmd.date)
+            const title = bounded(cmd.title, 80, 'dayplan title', true), mood = bounded(cmd.mood, 40, 'dayplan mood', true)
+            const dayType = cmd.dayType === undefined ? undefined : boundedExact(cmd.dayType, 80, 'dayplan type')
+            const hint = cmd.hint === undefined ? undefined : boundedExact(cmd.hint, 2000, 'dayplan hint')
+            const items = normalizeDayPlanItems(cmd.items)
+            const previous = readDayPlanInTx(prepare, cmd.date, parseDayPlan)
+            checkGenerationExpected(src, { kind: 'dayplan', date: cmd.date, value: previous ?? null })
+            if (src.human && !isDeepStrictEqual(structuredClone(previous ?? null), cmd.expected ?? null)) {
+              throw new Error('companion life: dayplan changed since editing began')
+            }
+            const crossSource = isCrossSourceOverwrite(previous, src, label, 'dayplan')
+            const base = crossSource ? { date: cmd.date, dayType: '', hint: '', changes: [] } : (previous ?? { date: cmd.date, dayType: '', hint: '', changes: [] })
+            const now = Date.now()
             const next: DayPlan = {
-              ...base, date: command.date, generatedAt: new Date(Date.now()).toISOString(), title, mood, items, source: label,
+              ...base, date: cmd.date, generatedAt: new Date(now).toISOString(), title, mood, items, source: label,
               ...pickDefined({
                 dayType, hint,
-                visibility: isSharedRoleGeneration(source) ? ('companion-role' as const) : undefined,
+                visibility: isSharedRoleGeneration(src) ? ('companion-role' as const) : undefined,
               }),
             }
-            if (!isSharedRoleGeneration(source)) delete next.visibility
-            return { value: next, write: true }
-          }, (value) => { this.plans.set(command.date, value) }, signal)
-          break
+            if (!isSharedRoleGeneration(src)) delete next.visibility
+            signal.throwIfAborted()
+            prepare(
+              `INSERT INTO companion_dayplans (date, updated_at, payload_json) VALUES (?, ?, ?)
+               ON CONFLICT(date) DO UPDATE SET updated_at = excluded.updated_at, payload_json = excluded.payload_json`,
+            ).run(cmd.date, now, JSON.stringify(next))
+            this.plans.set(cmd.date, next)
+            break
+          }
+          default: throw new Error('companion life: unknown command')
         }
-        default: throw new Error('companion life: unknown command')
-      }
+      })
+      if (notifyCommitments !== undefined) this.db.notifyDomainChanged('commitments', notifyCommitments)
     }, signal)
   }
 
-  /** 等待本实例队列中已开始的生活操作，不启动后台工作。 */
+  /** 在单一 `withImmediateTx` 中检查 `commitments` 与 `commitment_tombstones` 因果水位线并幂等落盘语音承诺。 */
+  recordVoicePromise(
+    input: {
+      readonly text: string
+      readonly sessionId: string
+      readonly source?: string
+      readonly callId?: string
+      readonly at?: number
+      readonly utteranceStartedAt?: number
+      readonly callStartedAt?: number
+      readonly dueAt?: number
+    },
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const raw = { ...input }
+    const optMs = (v?: number): number | undefined => (v !== undefined && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined)
+    return this.serialize(() => {
+      const text = bounded(raw.text, 300, 'promise'), label = sourceLabel({ human: false, sessionId: raw.sessionId })
+      const rawSource = typeof raw.source === 'string' ? raw.source.trim() : ''
+      const isQqOwnerGlobal = rawSource === QQ_OWNER_PROMISE_SOURCE || label === QQ_OWNER_LEGACY_CONVERSATION
+      const itemSource = isQqOwnerGlobal
+        ? QQ_OWNER_PROMISE_SOURCE
+        : (rawSource.length > 0 && rawSource !== 'owner-ui' && rawSource !== 'companion-role' && Buffer.byteLength(rawSource) <= 128
+          ? rawSource
+          : label)
+      const conversation = isQqOwnerGlobal ? '' : label
+      const callId = raw.callId !== undefined && raw.callId.trim().length > 0 ? bounded(raw.callId, 128, 'promise callId') : undefined
+      const at = optMs(raw.at) ?? Date.now(), utteranceStartedAt = optMs(raw.utteranceStartedAt)
+      const callStartedAt = optMs(raw.callStartedAt), dueAt = timestamp(raw.dueAt ?? 0)
+      signal.throwIfAborted()
+      const created = this.db.withImmediateTx((_db, prepare) => {
+        const existing = readPromisesInTx(prepare)
+        if (shouldSuppressVoiceCommitment(existing, {
+          text,
+          at,
+          conversation,
+          ...pickDefined({ callId, utteranceStartedAt, callStartedAt }),
+        })) {
+          this.promises = existing
+          return undefined
+        }
+        if (isBlockedByCommitmentTombstone(prepare, {
+          text,
+          at,
+          ...pickDefined({ utteranceStartedAt, callStartedAt }),
+        })) {
+          this.promises = existing
+          return undefined
+        }
+        const item: PromiseItem = {
+          id: `p-${randomUUID()}`, text, dueAt, status: 'pending', source: itemSource, conversation,
+          createdAt: at, doneAt: 0, remindedAt: 0, ...pickDefined({ callId }),
+        }
+        signal.throwIfAborted()
+        upsertPromiseInTx(prepare, item, utteranceStartedAt)
+        this.promises = [...existing, item]
+        return item
+      })
+      if (created !== undefined) {
+        this.db.notifyDomainChanged('commitments', { kind: 'promise', action: 'voice-create', id: created.id })
+        return true
+      }
+      return false
+    }, signal)
+  }
+
   idle(): Promise<void> { return this.pending }
+
+  dispose(): void {
+    if (this.ownsDb) this.db.close()
+  }
 }

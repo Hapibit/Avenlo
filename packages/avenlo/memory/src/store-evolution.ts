@@ -179,8 +179,9 @@ export function validateReferences(document: MemoryDocument, proposal: MemoryPro
   if (proposal.replaces !== undefined && !active(proposal.replaces)) throw new Error('memory: replacement is no longer active')
   for (const id of proposal.derivedFrom ?? []) if (!active(id)) throw new Error('memory: derived source is no longer active')
   if (proposal.replaces !== undefined) {
-    const root = requireFound(document.records.find(row => row.id === proposal.replaces), 'memory: replacement is no longer active').factId
-    const dependsOnOldFact = factDependency(document, root)
+    const target = requireFound(document.records.find(row => row.id === proposal.replaces), 'memory: replacement is no longer active')
+    if (target.category !== proposal.category) throw new Error('memory: replacement category mismatch')
+    const dependsOnOldFact = factDependency(document, target.factId)
     if ((proposal.derivedFrom ?? []).some(id => dependsOnOldFact(id))) throw new Error('memory: replacement cannot depend on the fact it would invalidate')
   }
   if (proposal.merge !== undefined) {
@@ -189,8 +190,9 @@ export function validateReferences(document: MemoryDocument, proposal: MemoryPro
     if (mergeIds.length < 2) throw new Error('memory: invalid merge targets')
     for (const id of mergeIds) {
       if (!active(id)) throw new Error('memory: merge target is no longer active')
-      const root = requireFound(document.records.find(row => row.id === id), 'memory: merge target is no longer active').factId
-      const dependsOnOldFact = factDependency(document, root)
+      const target = requireFound(document.records.find(row => row.id === id), 'memory: merge target is no longer active')
+      if (target.category !== proposal.category) throw new Error('memory: merge target category mismatch')
+      const dependsOnOldFact = factDependency(document, target.factId)
       if ((proposal.derivedFrom ?? []).some(depId => dependsOnOldFact(depId))) {
         throw new Error('memory: merge cannot depend on a fact it would invalidate')
       }

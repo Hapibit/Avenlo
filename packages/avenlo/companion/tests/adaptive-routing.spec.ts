@@ -262,11 +262,35 @@ describe('Adaptive reasoning-effort routing', () => {
     }).tier).toBe('medium')
   })
 
-  it('maps tiers cleanly across 5-level, 2-level, and non-reasoning model families', async () => {
+  it('maps tiers cleanly across 5-level, multi-level-with-off, binary 2-level, and non-reasoning model families', async () => {
     const adapter = new MultiModelRoutingAdapter()
     const deepseekInfo = await adapter.resolveModel('deepseek', 'deepseek-flash')
     const qwenInfo = await adapter.resolveModel('aliyun-bailian', 'qwen-plus')
     const vlInfo = await adapter.resolveModel('aliyun-bailian', 'qwen-vl-max')
+    const threeLevelWithOff: LlmResolvedModelInfo = {
+      provider: 'multi',
+      id: 'multi-3-with-off',
+      name: 'Multi 3 With Off',
+      reasoning: {
+        efforts: [
+          { id: ReasoningEffortId('off'), name: 'Off' },
+          { id: ReasoningEffortId('medium'), name: 'Medium' },
+          { id: ReasoningEffortId('high'), name: 'High' },
+        ],
+        defaultEffort: ReasoningEffortId('high'),
+      },
+    }
+    const noneBinaryInfo: LlmResolvedModelInfo = {
+      provider: 'aliyun-bailian',
+      id: 'qwen-none-binary',
+      name: 'Qwen None Binary',
+      reasoning: {
+        efforts: [
+          { id: ReasoningEffortId('none'), name: 'None' },
+          { id: ReasoningEffortId('high'), name: 'High' },
+        ],
+      },
+    }
     const cfg = {
       enableCapabilityElevation: true,
       lightEffortOrder: ['low', 'minimal', 'off'],
@@ -279,9 +303,17 @@ describe('Adaptive reasoning-effort routing', () => {
     expect(resolveEffortForTier('heavy', false, deepseekInfo, ReasoningEffortId('high'), cfg)).toBe('xhigh')
     expect(resolveEffortForTier('heavy', true, deepseekInfo, ReasoningEffortId('high'), cfg)).toBe('max')
 
-    expect(resolveEffortForTier('light', false, qwenInfo, undefined, cfg)).toBe('off')
-    expect(resolveEffortForTier('medium', false, qwenInfo, undefined, cfg)).toBe('high')
-    expect(resolveEffortForTier('heavy', true, qwenInfo, undefined, cfg)).toBe('high')
+    // Multi-level models with 'off' never flip into 'off' when thinking started enabled,
+    // and never flip out of 'off' when thinking started disabled.
+    expect(resolveEffortForTier('light', false, threeLevelWithOff, ReasoningEffortId('high'), cfg)).toBe('medium')
+    expect(resolveEffortForTier('light', false, deepseekInfo, ReasoningEffortId('off'), cfg)).toBeUndefined()
+    expect(resolveEffortForTier('heavy', true, deepseekInfo, ReasoningEffortId('off'), cfg)).toBeUndefined()
+
+    // Binary thinking models (['off', 'high'] / ['none', 'high']) stay pinned to avoid enable_thinking KV-cache breaks.
+    expect(resolveEffortForTier('light', false, qwenInfo, undefined, cfg)).toBeUndefined()
+    expect(resolveEffortForTier('medium', false, qwenInfo, ReasoningEffortId('high'), cfg)).toBeUndefined()
+    expect(resolveEffortForTier('heavy', true, qwenInfo, ReasoningEffortId('off'), cfg)).toBeUndefined()
+    expect(resolveEffortForTier('light', false, noneBinaryInfo, ReasoningEffortId('high'), cfg)).toBeUndefined()
 
     expect(resolveEffortForTier('light', false, vlInfo, undefined, cfg)).toBeUndefined()
     expect(resolveEffortForTier('heavy', true, vlInfo, undefined, cfg)).toBeUndefined()
@@ -390,7 +422,7 @@ describe('Adaptive reasoning-effort routing', () => {
     }
   })
 
-  it('scales 2-level qwen-plus/qwen-flash between off and high without loggedHeader poisoning', async () => {
+  it('keeps binary-thinking 2-level qwen-plus/qwen-flash pinned without flipping off <-> high mid-session', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, {
@@ -408,14 +440,17 @@ describe('Adaptive reasoning-effort routing', () => {
     const loop = await mountAgentLoopTestHarness(ctx)
     await ctx.plugin(adaptiveRouting)
 
-    const agent = await loop.create(SessionId('adaptive-2level-qwen'), {
+    const agent = await loop.create(SessionId('adaptive-2level-qwen-high'), {
       provider: 'aliyun-bailian',
       model: 'qwen-plus',
+      reasoningEffort: ReasoningEffortId('high'),
     })
     const selection: ModelSelectionRef = {
       get current() {
         const header = agent.session.requestHeader()
-        if (header === undefined) return { provider: 'aliyun-bailian', model: 'qwen-plus' }
+        if (header === undefined) {
+          return { provider: 'aliyun-bailian', model: 'qwen-plus', reasoningEffort: ReasoningEffortId('high') }
+        }
         return {
           provider: header.config.provider,
           model: header.config.model,
@@ -426,15 +461,27 @@ describe('Adaptive reasoning-effort routing', () => {
     }
     installModelSelection(agent.ctx, selection)
 
+    // Light greeting MUST NOT flip enable_thinking from 'high' to 'off'.
     agent.followup(userMessage('你好呀'))
     await agent.whenIdle()
-    expect(adapter.requests[0]?.reasoningEffort).toBe('off')
+    expect(adapter.requests[0]?.reasoningEffort).toBe('high')
 
     adapter.onRequest = (_req, idx) => (idx === 1 ? { kind: 'tool', name: 'bash', arguments: { command: 'test' } } : { kind: 'text', text: 'fixed' })
     agent.followup(userMessage('帮我 debug 这个崩溃并分析根因'))
     await agent.whenIdle()
     expect(adapter.requests[1]?.reasoningEffort).toBe('high')
     expect(adapter.requests[2]?.reasoningEffort).toBe('high')
+
+    // Session starting with thinking 'off' MUST NOT flip to 'high' on heavy prompts either.
+    const offAgent = await loop.create(SessionId('adaptive-2level-qwen-off'), {
+      provider: 'aliyun-bailian',
+      model: 'qwen-flash',
+      reasoningEffort: ReasoningEffortId('off'),
+    })
+    adapter.onRequest = () => ({ kind: 'text', text: 'ok' })
+    offAgent.followup(userMessage('请排查这个并发 race condition 并重构架构'))
+    await offAgent.whenIdle()
+    expect(adapter.requests[3]?.reasoningEffort).toBe('off')
   })
 
   it('respects explicit user model/selection effort locks 100% and resumes routing when unlocked', async () => {
@@ -620,16 +667,9 @@ describe('Adaptive reasoning-effort routing', () => {
     expect(deepseekSavings).toBeGreaterThanOrEqual(0.40)
     expect(deepseekSavings).toBeLessThanOrEqual(0.60)
 
+    // Binary-thinking Qwen stays pinned across all 10 steps (never flips off <-> high and never busts KV-Cache).
     const qwenReqs = await runMixedTrajectory('aliyun-bailian', 'qwen-plus')
-    expect(qwenReqs.slice(0, 6).map(r => r.reasoningEffort)).toEqual(['off', 'off', 'off', 'off', 'off', 'off'])
-    expect(qwenReqs.slice(6, 8).map(r => r.reasoningEffort)).toEqual(['high', 'high'])
-    expect(qwenReqs.slice(8, 10).map(r => r.reasoningEffort)).toEqual(['high', 'high'])
-
-    const baselineQwenCost = 10 * effortCost('high')
-    const adaptiveQwenCost = qwenReqs.reduce((acc, req) => acc + effortCost(req.reasoningEffort), 0)
-    const qwenSavings = (baselineQwenCost - adaptiveQwenCost) / baselineQwenCost
-    expect(qwenSavings).toBeGreaterThanOrEqual(0.40)
-    expect(qwenSavings).toBeLessThanOrEqual(0.60)
+    expect(qwenReqs.map(r => r.reasoningEffort)).toEqual(Array.from({ length: 10 }, () => undefined))
   })
 
   it('persists explicit model/selection lock and avoids baselineEffort poisoning across JsonlSessionPersistence resume', async () => {
@@ -704,7 +744,7 @@ describe('Adaptive reasoning-effort routing', () => {
     expect(adapter1.requests[0]?.reasoningEffort).toBe('high')
     expect(host1.ctx.sessionProjections.stateOf(lockedAgent1.session, 'modelSelection')?.pending).toBeNull()
 
-    // (b) Unlocked 5-level & 2-level -> Turn 1 routes light ('low' / 'off').
+    // (b) Unlocked 5-level -> Turn 1 routes light ('low'); binary 2-level stays pinned (never flips off <-> high).
     const deepseek1 = await host1.loop.create(unlockedDeepseekId, {
       provider: 'deepseek',
       model: 'deepseek-flash',
@@ -728,7 +768,22 @@ describe('Adaptive reasoning-effort routing', () => {
     })
     qwen1.followup(userMessage('早安'))
     await qwen1.whenIdle()
-    expect(adapter1.requests[2]?.reasoningEffort).toBe('off')
+    expect(adapter1.requests[2]?.reasoningEffort).toBeUndefined()
+
+    const offDeepseekId = SessionId('resume-off-deepseek')
+    const offDeepseek1 = await host1.loop.create(offDeepseekId, {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEffort: ReasoningEffortId('off'),
+    })
+    mountSessionControllerSelection(offDeepseek1, {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEffort: ReasoningEffortId('off'),
+    })
+    offDeepseek1.followup(userMessage('请排查并发 race condition'))
+    await offDeepseek1.whenIdle()
+    expect(adapter1.requests[3]?.reasoningEffort).toBe('off')
 
     await host1.ctx.fiber.dispose()
 
@@ -760,7 +815,7 @@ describe('Adaptive reasoning-effort routing', () => {
     await resumedDeepseek.agent.whenIdle()
     expect(adapter2.requests[1]?.reasoningEffort).toBe('high')
 
-    // (c) Resumed unlocked 2-level session: Turn 2 medium edit MUST restore 'high' (not poisoned by 'off').
+    // (c) Resumed unlocked binary 2-level session: stays pinned (no off <-> high flip across resume).
     const resumedQwen = await host2.ctx.agents.resume({
       resumeSessionId: unlockedQwenId,
       agentOptions: { provider: 'aliyun-bailian', model: 'qwen-plus' },
@@ -770,7 +825,19 @@ describe('Adaptive reasoning-effort routing', () => {
     })
     resumedQwen.agent.followup(userMessage('帮我在 src/math.ts 里修改 clamp 函数边界'))
     await resumedQwen.agent.whenIdle()
-    expect(adapter2.requests[2]?.reasoningEffort).toBe('high')
+    expect(adapter2.requests[2]?.reasoningEffort).toBeUndefined()
+
+    // (d) Resumed multi-level session that started thinking-off: stays 'off' across resume (polarity preserved).
+    const resumedOffDeepseek = await host2.ctx.agents.resume({
+      resumeSessionId: offDeepseekId,
+      agentOptions: { provider: 'deepseek', model: 'deepseek-flash' },
+      setup: (_agentCtx, agent) => {
+        mountSessionControllerSelection(agent, { provider: 'deepseek', model: 'deepseek-flash' })
+      },
+    })
+    resumedOffDeepseek.agent.followup(userMessage('请排查并发 race condition'))
+    await resumedOffDeepseek.agent.whenIdle()
+    expect(adapter2.requests[3]?.reasoningEffort).toBe('off')
   })
 
   it('ignores transient tryGenerateEphemeral requests and preserves medium tier across read-then-edit steps', async () => {
@@ -1424,6 +1491,18 @@ describe('Adaptive reasoning-effort routing', () => {
         ],
       },
     }
+    const multiNoDefaultInfo: LlmResolvedModelInfo = {
+      provider: 'multi',
+      id: 'multi-3',
+      name: 'Multi 3',
+      reasoning: {
+        efforts: [
+          { id: ReasoningEffortId('off'), name: 'Off' },
+          { id: ReasoningEffortId('low'), name: 'Low' },
+          { id: ReasoningEffortId('high'), name: 'High' },
+        ],
+      },
+    }
     expect(resolveEffortForTier('light', false, customInfo, undefined, {
       enableCapabilityElevation: true,
       lightEffortOrder: ['none'],
@@ -1442,6 +1521,12 @@ describe('Adaptive reasoning-effort routing', () => {
       mediumEffortOrder: ['none'],
       heavyEffortOrder: ['none'],
     })).toBeUndefined()
+    expect(resolveEffortForTier('medium', false, multiNoDefaultInfo, undefined, {
+      enableCapabilityElevation: true,
+      lightEffortOrder: ['none'],
+      mediumEffortOrder: ['none'],
+      heavyEffortOrder: ['none'],
+    })).toBeUndefined()
     expect(resolveEffortForTier('heavy', false, customInfo, ReasoningEffortId('custom-a'), {
       enableCapabilityElevation: false,
       lightEffortOrder: ['low'],
@@ -1449,6 +1534,12 @@ describe('Adaptive reasoning-effort routing', () => {
       heavyEffortOrder: ['xhigh'],
     })).toBe('custom-a')
     expect(resolveEffortForTier('heavy', false, twoLevelInfo, undefined, {
+      enableCapabilityElevation: false,
+      lightEffortOrder: ['low'],
+      mediumEffortOrder: ['medium'],
+      heavyEffortOrder: ['xhigh'],
+    })).toBeUndefined()
+    expect(resolveEffortForTier('heavy', false, multiNoDefaultInfo, undefined, {
       enableCapabilityElevation: false,
       lightEffortOrder: ['low'],
       mediumEffortOrder: ['medium'],
@@ -2206,10 +2297,10 @@ describe('Adaptive reasoning-effort routing', () => {
       reasoningEffort: ReasoningEffortId('high'),
     })
 
-    // Turn 1: light -> routes 'off' (qwen) and 'low' (deepseek), logging auto-routed request/header.
+    // Turn 1: binary qwen stays pinned (undefined); 5-level deepseek routes 'low'.
     lruQwen.followup(userMessage('早安'))
     await lruQwen.whenIdle()
-    expect(lruAdapter.requests[0]?.reasoningEffort).toBe('off')
+    expect(lruAdapter.requests[0]?.reasoningEffort).toBeUndefined()
 
     lruDeepseek.followup(userMessage('早安'))
     await lruDeepseek.whenIdle()
@@ -2222,10 +2313,10 @@ describe('Adaptive reasoning-effort routing', () => {
       lruEmitter.emit('session/event', fakeSession, { type: 'plan/mode', seq: 0, time: 0, data: { active: false } })
     }
 
-    // Post-eviction Turn 2 on qwen (prior header was auto-routed 'off'): medium edit MUST restore 'high'!
+    // Post-eviction Turn 2 on binary qwen: stays pinned (no off <-> high flip).
     lruQwen.followup(userMessage('帮我在 src/math.ts 里修改 clamp 函数边界'))
     await lruQwen.whenIdle()
-    expect(lruAdapter.requests[2]?.reasoningEffort).toBe('high')
+    expect(lruAdapter.requests[2]?.reasoningEffort).toBeUndefined()
 
     // Post-eviction Turn 2 on deepseek (agent.options supplies 'high', prior header was auto-routed 'low'):
     // light greeting MUST STILL route to 'low' (NOT falsely locked to 'high')!
@@ -2399,8 +2490,10 @@ describe('Adaptive reasoning-effort routing', () => {
 
   it('retains effortSource through the real modelSelectionProjection reducer across reload while keeping wire view clean', async () => {
     expect(modelSelectionProjection.stateVersion).toBe(3)
-    const roundTrip = (state: ReturnType<typeof modelSelectionProjection.apply>) =>
-      modelSelectionProjection.stateSchema.parse(JSON.parse(JSON.stringify(state)) as unknown)
+    const roundTrip = (state: ReturnType<typeof modelSelectionProjection.apply>) => {
+      const parsed: unknown = JSON.parse(JSON.stringify(state))
+      return modelSelectionProjection.stateSchema.parse(parsed)
+    }
 
     let msState: ReturnType<typeof modelSelectionProjection.apply> = modelSelectionProjection.init()
     msState = modelSelectionProjection.apply(msState, {

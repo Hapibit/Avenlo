@@ -1,9 +1,14 @@
-/** 模拟身体互动动作的动力学过渡、防刷冷却、氛围预设、指标差值计算与桌宠瞬态互动映射。 */
+/** 模拟身体互动动作的动力学过渡、防刷冷却、氛围预设与持久化、指标差值计算与桌宠瞬态互动映射。 */
+import type { StatementSync } from 'node:sqlite'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { BodyAction, BodyMetric, BodyOverview, HomeBodyState } from './body-state.ts'
+import type { BodyAction, BodyCueSummary, BodyMetric, BodyOverview, HomeBodyState } from './body-state.ts'
+import type { CompanionCoreDb } from './core-db-client.ts'
+import { classifyMoodLevel, summarizeBodyCue } from './kv-cache-shield.ts'
+import { hasAsciiControlChar, isRecord, pickDefined } from './shared.ts'
 import type {
   BodyActionOutcome,
   CompanionExtendedPetAction,
+  CompanionRecentPetMoment,
   CompanionVibePreset,
   MoodChange,
   MoodState,
@@ -51,24 +56,117 @@ export const VIBE_PRESET_SPECS: Record<CompanionVibePreset, {
   },
 }
 
+const VIBE_STATE_KV_KEY = 'vibe_state'
+
+/** 持久化保存的搭子氛围档位与默认会话姿态。 */
+export interface PersistedVibeState {
+  readonly vibePreset?: CompanionVibePreset
+  readonly defaultPosture: SessionPosture
+}
+
+function isValidVibePreset(value: unknown): value is CompanionVibePreset {
+  return typeof value === 'string' && Object.hasOwn(VIBE_PRESET_SPECS, value)
+}
+
+function parsePersistedPosture(raw: unknown): SessionPosture | undefined {
+  if (!isRecord(raw) || typeof raw['label'] !== 'string') return undefined
+  const label = raw['label'].trim()
+  if (label.length === 0 || Buffer.byteLength(label) > 128 || hasAsciiControlChar(label)) return undefined
+  const rawConstraints = raw['constraints']
+  if (rawConstraints === undefined) return { label }
+  if (!Array.isArray(rawConstraints) || rawConstraints.length > 8) return undefined
+  const constraints: string[] = []
+  for (const line of rawConstraints) {
+    if (typeof line !== 'string' || line.trim().length === 0 || Buffer.byteLength(line) > 256 || hasAsciiControlChar(line)) {
+      return undefined
+    }
+    constraints.push(line)
+  }
+  return constraints.length > 0 ? { label, constraints } : { label }
+}
+
+/** 在 SQLite 事务中读取已持久化的氛围档位与默认姿态（缺失或损坏时安全回退自然默认值）。 */
+export function readVibeStateInTx(prepare: (sql: string) => StatementSync): PersistedVibeState {
+  const fallback: PersistedVibeState = { defaultPosture: structuredClone(VIBE_PRESET_SPECS['normal-buddy'].posture) }
+  const row = prepare('SELECT value_json FROM companion_kv WHERE key = ?').get(VIBE_STATE_KV_KEY) as { value_json?: unknown } | undefined
+  if (typeof row?.value_json !== 'string') return fallback
+  try {
+    const parsed: unknown = JSON.parse(row.value_json)
+    if (!isRecord(parsed) || parsed['format'] !== 1) return fallback
+    const vibePreset = isValidVibePreset(parsed['vibePreset']) ? parsed['vibePreset'] : undefined
+    const parsedPosture = parsePersistedPosture(parsed['defaultPosture'])
+    const defaultPosture = parsedPosture
+      ?? structuredClone((vibePreset !== undefined ? VIBE_PRESET_SPECS[vibePreset] : VIBE_PRESET_SPECS['normal-buddy']).posture)
+    return { ...pickDefined({ vibePreset }), defaultPosture }
+  } catch (error: unknown) {
+    if (error instanceof SyntaxError) return fallback
+    throw error
+  }
+}
+
+/** 在当前 SQLite 事务中写入氛围档位与默认姿态。 */
+export function writeVibeStateInTx(
+  prepare: (sql: string) => StatementSync,
+  state: PersistedVibeState,
+  now = Date.now(),
+): void {
+  prepare(
+    `INSERT INTO companion_kv (key, value_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  ).run(
+    VIBE_STATE_KV_KEY,
+    JSON.stringify({ format: 1, ...pickDefined({ vibePreset: state.vibePreset }), defaultPosture: state.defaultPosture }),
+    now,
+  )
+}
+
+/** 在当前 SQLite 事务中清除已保存的氛围覆盖状态（恢复跟随基础人设 `proactivity`）。 */
+export function clearVibeStateInTx(prepare: (sql: string) => StatementSync): void {
+  prepare('DELETE FROM companion_kv WHERE key = ?').run(VIBE_STATE_KV_KEY)
+}
+
+/** 原子持久化当前氛围预设与默认姿态至 `avenlo-core.sqlite`。 */
+export function writeVibeStateDb(db: CompanionCoreDb, state: PersistedVibeState, signal?: AbortSignal): void {
+  signal?.throwIfAborted()
+  db.withImmediateTx((_db, prepare) => {
+    signal?.throwIfAborted()
+    writeVibeStateInTx(prepare, state)
+  })
+}
+
+function posturesEqual(a: SessionPosture, b: SessionPosture): boolean {
+  return a.label === b.label
+    && (a.constraints?.length ?? 0) === (b.constraints?.length ?? 0)
+    && (a.constraints ?? []).every((line, idx) => line === b.constraints?.[idx])
+}
+
+/**
+ * 将仍保留指定预设默认姿态的已附加根会话恢复为自然默认姿态，避免破坏模型单独设置的自定义会话姿态。
+ */
+export function restoreNormalPosturesFromPreset(
+  postures: Map<SessionId, SessionPosture>,
+  previousPreset: CompanionVibePreset | undefined,
+): SessionPosture {
+  const normalPosture = VIBE_PRESET_SPECS['normal-buddy'].posture
+  if (previousPreset !== undefined) {
+    const previousPosture = VIBE_PRESET_SPECS[previousPreset].posture
+    for (const [sessionId, posture] of postures) {
+      if (posturesEqual(posture, previousPosture)) {
+        postures.set(sessionId, structuredClone(normalPosture))
+      }
+    }
+  }
+  return structuredClone(normalPosture)
+}
+
 /**
  * 取消全局静默时，将仍保留 `focus-silent` 姿态的已附加根会话恢复为自然默认姿态。
  * @param postures - 已附加根会话的瞬态姿态映射表。
  * @returns 新的默认普通姿态副本。
  */
 export function restoreNormalPosturesFromFocusSilent(postures: Map<SessionId, SessionPosture>): SessionPosture {
-  const normalPosture = VIBE_PRESET_SPECS['normal-buddy'].posture
-  const focusPosture = VIBE_PRESET_SPECS['focus-silent'].posture
-  for (const [sessionId, posture] of postures) {
-    if (
-      posture.label === focusPosture.label
-      && (posture.constraints?.length ?? 0) === (focusPosture.constraints?.length ?? 0)
-      && (posture.constraints ?? []).every((line, idx) => line === focusPosture.constraints?.[idx])
-    ) {
-      postures.set(sessionId, structuredClone(normalPosture))
-    }
-  }
-  return structuredClone(normalPosture)
+  return restoreNormalPosturesFromPreset(postures, 'focus-silent')
 }
 
 /** 桌宠扩展瞬态互动对应的心情/生理及身体联动规格。 */
@@ -152,6 +250,27 @@ export const PET_INTERACTION_SPECS: Readonly<Record<CompanionExtendedPetAction, 
     event: 'slept',
     summary: '刚刚伴着轻抚蜷起来准备小憩，呼吸平稳放松',
   },
+}
+
+/** 计算桌宠互动前后的离散表达状态键，仅当离散心情/体感阈值或余韵身份发生跃迁时才推进修订号。 */
+export function computeDiscretePetExpressiveState(params: {
+  readonly moodEnabled: boolean
+  readonly settledMood: { readonly label: string; readonly current: MoodState['current'] }
+  readonly settledVitals: { readonly label: string; readonly hints: readonly string[] }
+  readonly bodyCue: BodyCueSummary | undefined
+  readonly recentPetMoment: CompanionRecentPetMoment | undefined
+  readonly relStageId: string
+}): { readonly moodKey: string; readonly relStageId: string } {
+  const { moodEnabled, settledMood, settledVitals, bodyCue, recentPetMoment, relStageId } = params
+  const moodLabel = moodEnabled ? settledMood.label.trim() : ''
+  const moodLevel = classifyMoodLevel({ label: settledMood.label, current: { ...settledMood.current } }, moodEnabled)
+  const vitalsKey = `${settledVitals.label}|${settledVitals.hints.join(';')}`
+  const bodyCueKey = bodyCue === undefined ? 'disabled' : (summarizeBodyCue(bodyCue)?.key ?? 'none')
+  const momentKey = recentPetMoment === undefined ? 'none' : `${recentPetMoment.kind}|${recentPetMoment.summary.trim()}`
+  return {
+    moodKey: `${moodLabel}\0${moodLevel}\0${vitalsKey}\0${bodyCueKey}\0${momentKey}`,
+    relStageId,
+  }
 }
 
 /** 单次身体互动防刷冷却与亲密度节流的输入状态。 */

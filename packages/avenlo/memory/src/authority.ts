@@ -39,7 +39,14 @@ function stripNonAssertionFormatting(text: string): string {
     .replace(/(?<![A-Za-z])'([^'\n]*)'(?![A-Za-z])/gu, unwrapShortTechEntity)
 }
 
-const QUOTED_SPEECH_RE = /(?:他说|她说|别人说|有人说|引用(?:他|她|别人|他人|原话|对话|上文|下面|以下)?说|引用了|什么叫|是什么意思|怎么理解|what does)/iu
+const QUOTED_SPEECH_RE = new RegExp([
+  String.raw`(?:他说|她说|他们说|她们说|别人说|有人说|对方说|大家说|`,
+  String.raw`朋友说|同事说|同学说|家人说|室友说|网友说|老板说|老师说|`,
+  String.raw`听说|网上说|(?<![a-z0-9_])ai\s*说(?!明|法|服|话)|助手说|模型说|`,
+  String.raw`引用(?:他|她|别人|他人|原话|对话|上文|下面|以下)?说|引用了|什么叫|是什么意思|怎么理解|`,
+  String.raw`\b(?:someone|somebody|he|she|they|people|my\s+friend|a\s+friend|friend|colleague|coworker|ai|assistant|model)\s+(?:said|says|told\s+me)\b|`,
+  String.raw`\b(?:heard\s+that|online\s+(?:says?|said)|what\s+does)\b)`,
+].join(''), 'iu')
 
 function isProceduralConditionalRule(clause: string): boolean {
   const normalized = clause.normalize('NFKC').trim()
@@ -254,13 +261,21 @@ export function matchesWrite(original: string, proposed: string): boolean {
  * @returns 仅同时支持旧对象与新正文时为 true。
  */
 export function matchesReplacement(original: string, proposed: string, old: MemoryRecord): boolean {
+  if (hasForeignInstructionWords(proposed)) return false
   const withoutFences = original.replace(/```[\s\S]*?```/gu, '\n')
-  if (isHypotheticalOrQuestionClause(withoutFences)) return false
+  if (hasForeignInstructionWords(withoutFences) || isHypotheticalOrQuestionClause(withoutFences)) return false
+  const stripped = stripNonAssertionFormatting(withoutFences).trim()
+  if (stripped.length === 0 || hasForeignInstructionWords(stripped) || isHypotheticalOrQuestionClause(stripped)) return false
   if (sameFact(proposed, old) && matchesWrite(original, proposed)) return true
-  const match = /^(?:请)?(?:把)?(.+?)(?:更正为|改成|改为|纠正为)(.+?)[。.!！]*$/u.exec(withoutFences.trim())
+  const match = /^(?:请)?(?:把)?(.+?)(?:更正为|改成|改为|纠正为)(.+?)[。.!！]*$/u.exec(stripped)
   const [, previous, next] = match ?? []
   if (previous === undefined || next === undefined) return false
-  if (topic(previous) === topic(old.text) && topic(next) === topic(proposed)) return true
+  if (hasForeignInstructionWords(previous) || isHypotheticalOrQuestionClause(previous)) return false
+  if (hasForeignInstructionWords(next) || isHypotheticalOrQuestionClause(next)) return false
+  if (topic(previous) === topic(old.text) && topic(next) === topic(proposed)
+    && negationCount(previous) === negationCount(old.text) && negationCount(next) === negationCount(proposed)) {
+    return true
+  }
   return clauseSupportsFact(previous, old.text) && clauseSupportsFact(next, proposed)
 }
 
@@ -320,9 +335,9 @@ export function matchesMultiTurnWrite(sourceTexts: readonly string[], proposed: 
       refuseSecrets(sourceText)
       refuseDeniedWrite(sourceText)
     }
-  } catch (deniedOrSecret) {
-    // 任一源消息触发密钥阻断或“别记/取消记忆”指令即一票否决。
-    void deniedOrSecret
+  } catch (deniedOrSecret: unknown) {
+    // 任一源消息触发密钥阻断或“别记/取消记忆”指令即一票否决；非策略异常继续上抛。
+    if (!(deniedOrSecret instanceof Error) || !deniedOrSecret.message.startsWith('memory:')) throw deniedOrSecret
     return false
   }
 
@@ -422,9 +437,9 @@ export function passesSemanticSafetyGate(sourceTexts: readonly string[], propose
       refuseSecrets(sourceText)
       refuseDeniedWrite(sourceText)
     }
-  } catch (deniedOrSecret) {
-    // 任一源文本触发凭据拒止或“别记/取消记忆”指令即一票否决。
-    void deniedOrSecret
+  } catch (deniedOrSecret: unknown) {
+    // 任一源文本触发凭据拒止或“别记/取消记忆”指令即一票否决；非策略异常继续上抛。
+    if (!(deniedOrSecret instanceof Error) || !deniedOrSecret.message.startsWith('memory:')) throw deniedOrSecret
     return false
   }
 
@@ -637,6 +652,42 @@ const HEALTH_SAFETY_TERM_PATTERN =
 
 const PROTECTED_HEALTH_SAFETY_RE = new RegExp(HEALTH_SAFETY_TERM_PATTERN, 'iu')
 const PROTECTED_HEALTH_SAFETY_GLOBAL_RE = new RegExp(HEALTH_SAFETY_TERM_PATTERN, 'giu')
+const GENERIC_HEALTH_LABEL_RE = new RegExp(
+  '(?:过敏|禁忌|忌口|病史|病历|诊断|疾病|确诊|患有|住院|用药|药物|急救药|记录|史'
+  + '|\\b(?:allergy|allergic|medical|diagnosis|medication|history|severe|mild|has|have|user|owner'
+  + '|doctor|physician|nurse|hospital|clinic|patient|health|healthy|body|condition|issue|problem'
+  + '|advice|advised|advise|recommend|recommended|recommends|suggest|suggested|suggests'
+  + '|carry|carrying|bring|bringing|take|taking|avoid|careful|attention|note|noted|remind|reminder'
+  + '|habit|daily|symptom|symptoms|prescription|treatment|checkup|followup|emergency|always|keep)\\b)',
+  'giu',
+)
+const HEALTH_STOP_WORDS_RE = new RegExp(
+  '(?:随身携带|随身|带药|备药|吃药|服药|打针|治疗|检查|复查|复诊|就诊|就医|看病'
+  + '|医生|医师|大夫|护士|医院|诊所|患者|病患|医嘱|处方'
+  + '|建议|提醒|叮嘱|嘱咐|要求|提示|注意|留意|小心|避免|尽量|应该|应当|最好|必须|务必'
+  + '|情况|问题|身体|健康|习惯|状态|日常|病情|症状|发作|反应|定期|每天|每日|按时|及时'
+  + '|我|你|他|她|它|用户|本人|的|对|在|有|是|很|较|非常|严重|重度|轻度|平时|目前|当前|现在'
+  + '|今天|昨天|去年|今年|已经|需要|携带|不能|绝不能|不要|不|吃|喝|都|和|与|及|、|，|,|。|：|:|！|!)',
+  'gu',
+)
+
+function extractSpecificHealthTerms(text: string): string[] {
+  const cleaned = text.normalize('NFKC').toLowerCase()
+    .replace(GENERIC_HEALTH_LABEL_RE, ' ')
+    .replace(HEALTH_STOP_WORDS_RE, ' ')
+  const terms = new Set<string>()
+  for (const run of cleaned.match(/[\u4e00-\u9fff]+/gu) ?? []) {
+    if (run.length < 2) continue
+    terms.add(run)
+    for (let i = 0; run.length >= 3 && i < run.length - 1; i += 1) {
+      terms.add(run.slice(i, i + 2))
+    }
+  }
+  for (const word of cleaned.match(/[a-z0-9_+-]{3,}/gu) ?? []) {
+    if (!ENGLISH_STOP_WORDS.has(word)) terms.add(word)
+  }
+  return [...terms]
+}
 
 const PERSONAL_REPLACEMENT_SLOTS: readonly { readonly slot: string; readonly pattern: RegExp }[] = [
   { slot: 'residence', pattern: /(?:住在|居住(?:在)?|定居(?:在)?|生活在|常住(?:在)?|搬到|搬去|迁到|移居|\b(?:live|lives|living|moved|relocated|based)\s+(?:in|to)\b)/iu },
@@ -718,9 +769,12 @@ export function isRelatedReplacementTarget(
     && !hasSameLanguageZeroOverlap([sourceText], proposed)
 
   if (oldIsProtectedHealth) {
-    if (proposedSlots.has('personal:health-allergy')) return true
     if (!isDirectSafeCandidate()) return false
     const sourceLower = sourceText.normalize('NFKC').toLowerCase()
+    const specificTerms = extractSpecificHealthTerms(oldNormalized)
+    if (specificTerms.length > 0) {
+      return specificTerms.some(term => sourceLower.includes(term))
+    }
     const oldHealthTerms = oldNormalized.match(PROTECTED_HEALTH_SAFETY_GLOBAL_RE) ?? []
     return oldHealthTerms.some(term => sourceLower.includes(term.toLowerCase()))
   }

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -12,18 +12,20 @@ import PlanModeController from '@deepseek-ai/dsh-plan-mode'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecutionResult, ToolExecutionToken, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import { registerLifestyleTools } from '../src/lifestyle-tools.ts'
 import { defaultLifeSettings } from '../src/life.ts'
 import { CompanionStore } from '../src/store.ts'
 import { checkGrowthRetention } from '../src/growth-retention.ts'
 import { registerCompanionTools } from '../src/tools.ts'
+import { closeAllPetCoreDbs } from '../../pet/src/core-db-client.ts'
 import { TodoStore } from '../../pet/src/todo-store.ts'
 import { PetStore } from '../../pet/src/store.ts'
 import { PetUiRemote } from '../../pet/src/remote.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { readKvSnapshot, writeRawKv } from './fixtures/sqlite-test-helpers.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 const date = '2026-11-13'
@@ -38,6 +40,8 @@ function submitLegacyTrial(agent: Agent): void {
 const item = { start: '09:00', end: '10:00', activity: '读书', location: '家', detail: '', with: '' }
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  closeAllPetCoreDbs()
+  closeAllCompanionCoreDbs()
   vi.restoreAllMocks()
 })
 
@@ -71,12 +75,14 @@ async function fixture(withQuery = true) {
   vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 10, 13, 10).getTime())
   const root = await mkdtemp(join(tmpdir(), 'avenlo-lifestyle-loop-'))
   cleanup.push(async () => {
+    closeAllPetCoreDbs()
+    closeAllCompanionCoreDbs()
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-lifestyle-loop-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
-  // 已有生活配置、尚无日程的旧资料，保留空目标创建和工具防护场景。
-  await writeFile(join(root, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
-  const path = join(root, 'persona.json'), store = await CompanionStore.open(path), ctx = new Context()
+  const path = join(root, 'avenlo-core.sqlite')
+  writeRawKv(path, 'life_settings', JSON.stringify(defaultLifeSettings()))
+  const store = await CompanionStore.open(path), ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
   if (withQuery) await ctx.plugin(TestSessionQueryEngine)
@@ -162,23 +168,31 @@ it('reads only the current Session and owner UI records, bounds output, and neve
 
   const legacyRoot = join(h.root, 'legacy')
   await mkdir(legacyRoot)
-  await writeFile(join(legacyRoot, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
-  const legacyStore = await CompanionStore.open(join(legacyRoot, 'persona.json'))
+  const legacyDbPath = join(legacyRoot, 'avenlo-core.sqlite')
+  writeRawKv(legacyDbPath, 'life_settings', JSON.stringify(defaultLifeSettings()))
+  const legacyStore = await CompanionStore.open(legacyDbPath)
   await legacyStore.applyLife({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: '暂存' }, { human: true }, signal())
   await legacyStore.applyLife({ kind: 'diary', date, text: '无来源旧日记' }, { human: true }, signal())
   await legacyStore.applyLife({ kind: 'review', date, period: 'daily', text: '无来源旧复盘' }, { human: true }, signal())
   await legacyStore.applyLife({ kind: 'dayplan', date, title: '无来源旧日程', mood: '', items: [item] }, { human: true }, signal())
   const oldView = legacyStore.lifeOverview(date)
-  await writeFile(join(legacyRoot, 'diary.json'), JSON.stringify({ version: 1,
-    entries: oldView.diary.map(entry => ({ ...entry, source: '' })),
-    reviews: { [`daily:${date}`]: { ...oldView.reviews[0]!, meta: {} } },
-  }))
   const { source: _planSource, ...noPlanSource } = oldView.today!
-  await writeFile(join(legacyRoot, 'dayplan', `${date}.json`), JSON.stringify(noPlanSource))
   const legacy = legacyStore.lifeOverview(date).schedule
   const { source: _source, ...noSource } = { ...legacy, note: '无来源旧作息' }
-  await writeFile(join(legacyRoot, 'schedule.json'), JSON.stringify(noSource))
-  const reopened = await CompanionStore.open(join(legacyRoot, 'persona.json'))
+  const db = openCompanionCoreDb(legacyDbPath)
+  try {
+    db.withImmediateTx((_db, prepare) => {
+      for (const entry of oldView.diary) {
+        prepare('UPDATE companion_diary SET payload_json = ? WHERE id = ?').run(JSON.stringify({ ...entry, source: '' }), entry.id)
+      }
+      prepare('UPDATE companion_reviews SET payload_json = ? WHERE period_key = ?').run(JSON.stringify({ ...oldView.reviews[0]!, meta: {} }), `daily:${date}`)
+      prepare('UPDATE companion_dayplans SET payload_json = ? WHERE date = ?').run(JSON.stringify(noPlanSource), date)
+      prepare("UPDATE companion_kv SET value_json = ? WHERE key = 'schedule'").run(JSON.stringify(noSource))
+    })
+  } finally {
+    db.close()
+  }
+  const reopened = await CompanionStore.open(legacyDbPath)
   const legacyAgent = await h.loop.create(SessionId('life-legacy'), { provider: 'mock', model: 'mock' })
   const dispose = registerLifestyleTools(legacyAgent.ctx, legacyAgent, reopened, () => {}, h.lifetime.signal)
   const oldResult = parsed(await h.call('avenlo_companion_life', { action: 'get' }, legacyAgent))
@@ -360,11 +374,12 @@ it('rejects a credential split across role fields without committing a partial s
   expect(h.publications()).toBe(0)
 })
 
-it('reports scoped omissions for credentials in legacy owner content without exposing their text', async () => {
+it('reports scoped omissions for credentials in persisted owner content without exposing their text', async () => {
   const h = await fixture(), directory = join(h.root, 'legacy-secrets')
   await mkdir(directory)
-  await writeFile(join(directory, 'life-settings.json'), JSON.stringify(defaultLifeSettings()))
-  const oldStore = await CompanionStore.open(join(directory, 'persona.json'))
+  const dbPath = join(directory, 'avenlo-core.sqlite')
+  writeRawKv(dbPath, 'life_settings', JSON.stringify(defaultLifeSettings()))
+  const oldStore = await CompanionStore.open(dbPath)
   await oldStore.applyLife({ kind: 'diary', date, text: '我今天生病了' }, { human: true }, signal())
   await oldStore.applyLife({ kind: 'diary', date, text: 'DIARY_SECRET' }, { human: true }, signal())
   await oldStore.applyLife({ kind: 'diary', date, text: 'OTHER_SECRET' }, { human: false, sessionId: h.b.session.id }, signal())
@@ -373,19 +388,21 @@ it('reports scoped omissions for credentials in legacy owner content without exp
   await oldStore.applyLife({ kind: 'promise', text: 'PROMISE_SECRET' }, { human: true }, signal())
   await oldStore.applyLife({ kind: 'schedule', wakeHour: 8, sleepHour: 23, note: 'SCHEDULE_SECRET' }, { human: true }, signal())
   await oldStore.applyLife({ kind: 'dayplan', date, title: 'PLAN_SECRET', mood: '', items: [item] }, { human: true }, signal())
-  const replacements: [string, [string, string][]][] = [
-    ['diary.json', [['DIARY_SECRET', `ghp_${'a'.repeat(36)}`], ['OTHER_SECRET', `ghp_${'b'.repeat(36)}`], ['REVIEW_SECRET', `github_pat_${'c'.repeat(50)}`]]],
-    ['promises.json', [['PROMISE_SECRET', '密码：synthetic-password']]],
-    ['schedule.json', [['SCHEDULE_SECRET', `sk-proj-${'d'.repeat(30)}`]]],
-    [join('dayplan', `${date}.json`), [['PLAN_SECRET', `AKIA${'A'.repeat(16)}`]]],
-  ]
-  for (const [name, changes] of replacements) {
-    const path = join(directory, name)
-    let contents = await readFile(path, 'utf8')
-    for (const [before, after] of changes) contents = contents.replace(before, after)
-    await writeFile(path, contents)
+  const db = openCompanionCoreDb(dbPath)
+  try {
+    db.withImmediateTx((_db, prepare) => {
+      for (const [oldStr, newStr] of [['DIARY_SECRET', `ghp_${'a'.repeat(36)}`], ['OTHER_SECRET', `ghp_${'b'.repeat(36)}`]] as const) {
+        prepare('UPDATE companion_diary SET payload_json = replace(payload_json, ?, ?)').run(oldStr, newStr)
+      }
+      prepare('UPDATE companion_reviews SET payload_json = replace(payload_json, ?, ?)').run('REVIEW_SECRET', `github_pat_${'c'.repeat(50)}`)
+      prepare("UPDATE commitments SET text = replace(text, ?, ?) WHERE kind = 'promise'").run('PROMISE_SECRET', '密码：synthetic-password')
+      prepare("UPDATE companion_kv SET value_json = replace(value_json, ?, ?) WHERE key = 'schedule'").run('SCHEDULE_SECRET', `sk-proj-${'d'.repeat(30)}`)
+      prepare('UPDATE companion_dayplans SET payload_json = replace(payload_json, ?, ?)').run('PLAN_SECRET', `AKIA${'A'.repeat(16)}`)
+    })
+  } finally {
+    db.close()
   }
-  const reopened = await CompanionStore.open(join(directory, 'persona.json'))
+  const reopened = await CompanionStore.open(dbPath)
   const legacyAgent = await h.loop.create(SessionId('legacy-credentials-root'), { provider: 'mock', model: 'mock' })
   const dispose = registerLifestyleTools(legacyAgent.ctx, legacyAgent, reopened, () => {}, h.lifetime.signal)
   const view = parsed(await h.call('avenlo_companion_life', { action: 'get' }, legacyAgent))
@@ -445,15 +462,20 @@ it('returns the current body date, capture time and all valid notes for both rea
   expect(h.publications()).toBe(1)
 })
 
-it('omits unsafe legacy body notes on reads and actions without exposing their contents', async () => {
+it('omits unsafe persisted body notes on reads and actions without exposing their contents', async () => {
   const h = await fixture(), directory = join(h.root, 'legacy-body-secrets')
-  const oldStore = await CompanionStore.open(join(directory, 'persona.json'))
+  const dbPath = join(directory, 'avenlo-core.sqlite')
+  const oldStore = await CompanionStore.open(dbPath)
   await oldStore.updateBody({ note: 'NOTE_MARKER', alwaysPrompt: 'ALWAYS_MARKER', extraPrompt: 'EXTRA_MARKER' }, signal())
-  const path = join(directory, 'body.json')
-  const raw = await readFile(path, 'utf8')
-  await writeFile(path, raw.replace('NOTE_MARKER', `ghp_${'a'.repeat(36)}`)
-    .replace('ALWAYS_MARKER', `sk-proj-${'b'.repeat(30)}`).replace('EXTRA_MARKER', '密码：synthetic-password'))
-  const reopened = await CompanionStore.open(join(directory, 'persona.json'))
+  const raw = readKvSnapshot(dbPath, ['body'])[0]!
+  writeRawKv(
+    dbPath,
+    'body',
+    raw.replace('NOTE_MARKER', `ghp_${'a'.repeat(36)}`)
+      .replace('ALWAYS_MARKER', `sk-proj-${'b'.repeat(30)}`)
+      .replace('EXTRA_MARKER', '密码：synthetic-password'),
+  )
+  const reopened = await CompanionStore.open(dbPath)
   const legacyAgent = await h.loop.create(SessionId('legacy-body-root'), { provider: 'mock', model: 'mock' })
   await reopened.attachSession(legacyAgent.session.id)
   const dispose = registerLifestyleTools(legacyAgent.ctx, legacyAgent, reopened, () => {}, h.lifetime.signal)
@@ -752,20 +774,22 @@ it('accepts a real same-turn nested call using the root carrier callId', async (
   dispose()
 })
 
-it('rejects a UI-authorized overwrite when the file changes after authorization but before the lock', async () => {
+it('rejects a UI-authorized overwrite when SQLite changes after authorization but before applyLife commits', async () => {
   const h = await fixture()
   await h.store.applyLife({ kind: 'dayplan', date, title: '主人原计划', mood: '', items: [item] }, { human: true }, signal())
-  const original = h.store.lifeOverview(date).today!, path = join(h.root, 'dayplan', `${date}.json`)
-  let release!: () => void, ready!: () => void, started!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve }), acquired = new Promise<void>((resolve) => { ready = resolve })
-  const entered = new Promise<void>((resolve) => { started = resolve })
-  const lock = withFileLock(path, async () => {
-    ready(); await held
-    await writeFile(path, JSON.stringify({ ...original, title: '等待期间主人修改' }))
-  })
-  await acquired
+  const original = h.store.lifeOverview(date).today!
   const apply = h.store.applyLife.bind(h.store)
-  vi.spyOn(h.store, 'applyLife').mockImplementation((...args) => { started(); return apply(...args) })
+  vi.spyOn(h.store, 'applyLife').mockImplementation((...args) => {
+    const db = openCompanionCoreDb(h.path)
+    try {
+      db.withImmediateTx((_db, prepare) => {
+        prepare('UPDATE companion_dayplans SET payload_json = ? WHERE date = ?').run(JSON.stringify({ ...original, title: '等待期间主人修改' }), date)
+      })
+    } finally {
+      db.close()
+    }
+    return apply(...args)
+  })
   h.adapter.next = (request) => {
     const user = request.messages.findLast(message => message.role === 'user' && message.source?.kind === 'avenlo-companion-generation')
     if (user?.source?.kind !== 'avenlo-companion-generation') throw new Error('missing UI request')
@@ -773,41 +797,31 @@ it('rejects a UI-authorized overwrite when the file changes after authorization 
       command: { kind: 'dayplan', date, title: '不应覆盖', mood: '', items: [item] } } }
   }
   await h.bridge.enqueue(h.a, 'dayplan', date, signal())
-  await entered
-  release(); await lock; await h.a.whenIdle()
+  await h.a.whenIdle()
   const result = h.a.session.snapshotEvents().findLast(entry => entry.type === 'tool/result')
   expect(result?.type === 'tool/result' && result.data.message.isError).toBe(true)
   expect((await h.reopen()).lifeOverview(date).today?.title).toBe('等待期间主人修改')
   expect(h.publications()).toBe(0)
 })
 
-it('does not publish or commit when canceled while waiting for the Store file lock', async () => {
-  const h = await fixture(), path = join(h.root, 'diary.json')
+it('does not publish or commit when canceled before the Store transaction runs', async () => {
+  const h = await fixture()
   await h.store.applyLife({ kind: 'diary', date, text: '原始' }, { human: true }, signal())
-  let release!: () => void, ready!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve }), acquired = new Promise<void>((resolve) => { ready = resolve })
-  const lock = withFileLock(path, async () => { ready(); await held })
-  await acquired
-  let started!: () => void
-  const entered = new Promise<void>((resolve) => { started = resolve })
-  const apply = h.store.applyLife.bind(h.store)
-  vi.spyOn(h.store, 'applyLife').mockImplementation((...args) => { started(); return apply(...args) })
   const abort = new AbortController()
-  const pending = h.call('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: '不应保存' } }, h.a, abort.signal)
-  await entered
-  abort.abort(); const result = await pending
-  release(); await lock
+  abort.abort()
+  const result = await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'diary', date, text: '不应保存' } }, h.a, abort.signal)
   expect(result.isError).toBe(true)
   expect((await h.reopen()).lifeOverview(date).diary.map(entry => entry.text)).toEqual(['原始'])
   expect(h.publications()).toBe(0)
 })
 
 it('shares one owner todo store between the pet, companion page, and model tool', async () => {
-  const h = await fixture(), todos = new TodoStore(join(h.root, 'todos.json'))
+  const h = await fixture(), dbPath = join(h.root, 'avenlo-core.sqlite'), todos = new TodoStore(dbPath)
+  cleanup.push(async () => { todos.dispose() })
   h.ctx.reflect.provide('avenloPetTodos', todos)
   h.unregisterB()
   registerCompanionTools(h.b.ctx, h.b, h.store, () => {}, h.lifetime.signal, h.bridge)
-  const pet = await PetStore.open(join(h.root, 'pet.json'))
+  const pet = await PetStore.open(dbPath)
   cleanup.push(async () => { await pet.close() })
   new PetUiRemote(h.ctx, pet, h.lifetime.signal, todos)
   const signal = new AbortController().signal

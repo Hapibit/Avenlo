@@ -1,22 +1,14 @@
 /**
  * `packages/avenlo/memory` 内部共用基础工具：
  * 统一纯记录守卫、严格 `exactOptionalPropertyTypes` 字段过滤、LRU 淘汰、
- * 跨进程文件锁选项、原子文本/JSON 写入、错误归一化与修订指纹计算。
+ * 单向 Markdown 导出原子文本写入、错误归一化与修订指纹计算。
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { statSync } from 'node:fs'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import type {
   MemoryDomain, MemoryId, MemoryIndexEntry, MemoryProposal, MemoryRecord, MemoryScope, MemoryTrustTier,
 } from './types.ts'
-
-/** 跨进程文件锁等待上限（毫秒），避免并发操作命中默认 2 秒超时。 */
-export const FILE_LOCK_WAIT_MS = 15_000
-
-/** 敏感本地记忆文件的最小权限原子写入选项。 */
-export const ATOMIC_FILE_OPTIONS = { mode: 0o600, dirMode: 0o700 } as const
 
 /** 记忆信任等级排序表（数字越大信任度越高）。 */
 export const TRUST_RANK: Readonly<Record<MemoryTrustTier, number>> = {
@@ -169,16 +161,7 @@ export function touchLruSet(set: Set<string>, key: string, maxEntries: number): 
 }
 
 /**
- * 构造跨进程文件锁等待与取消选项。
- * @param signal - 可选取消信号。
- * @returns 带 `waitMs` 与可选 `signal` 的文件锁选项对象。
- */
-export function lockOptions(signal?: AbortSignal): { readonly signal?: AbortSignal; readonly waitMs: number } {
-  return signal === undefined ? { waitMs: FILE_LOCK_WAIT_MS } : { signal, waitMs: FILE_LOCK_WAIT_MS }
-}
-
-/**
- * 以 `0o600` 文件权限与 `0o700` 目录权限原子写入 UTF-8 文本文件。
+ * 以 `0o600` 文件权限与 `0o700` 目录权限原子写入 UTF-8 文本文件（仅用于只读 Markdown 卡片导出）。
  * @param filePath - 目标文件路径。
  * @param content - 待写入的完整文本内容。
  */
@@ -195,64 +178,12 @@ export async function writeTextAtomic(
   try {
     await rename(tmpPath, filePath)
   } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => undefined)
+    try {
+      await rm(tmpPath, { force: true })
+    } catch (cleanupErr) {
+      console.warn('[avenlo-memory] writeTextAtomic tmp cleanup skipped:', errorMessage(cleanupErr))
+    }
     throw err
-  }
-}
-
-/**
- * 以格式化 JSON + 尾换行方式原子写入本地持久化文件（权限 `0o600`）。
- * @param filePath - 目标 JSON 文件路径。
- * @param value - 待序列化的 JSON 数据。
- */
-export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
-  await writeFileAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`, ATOMIC_FILE_OPTIONS)
-}
-
-/** 读取单个持久化文件的指纹（含设备、inode、字节数与纳秒时间戳），缺失返回 `'missing'`，异常返回 `''`。 */
-export function readFileDiskStamp(filePath: string): string {
-  try {
-    const st = statSync(filePath, { bigint: true })
-    return `${String(st.dev)}:${String(st.ino)}:${String(st.size)}:${String(st.mtimeNs)}:${String(st.ctimeNs)}`
-  } catch (error) {
-    return isErrorCode(error, 'ENOENT') ? 'missing' : ''
-  }
-}
-
-/** 按文件维度独立跟踪 `memories.json` / `recent.json` / `memory-preferences.json` 的磁盘指纹，避免跨进程并发写相互覆盖。 */
-export interface DocsDiskStamps {
-  readonly memory: string
-  readonly recent: string
-  readonly prefs: string
-}
-
-export class DocsDiskStampTracker {
-  private stamps: DocsDiskStamps
-  constructor(private readonly memoryFile: string, private readonly recentFile: string, private readonly prefsFile: string) {
-    this.stamps = this.read()
-  }
-  read(): DocsDiskStamps {
-    return {
-      memory: readFileDiskStamp(this.memoryFile),
-      recent: readFileDiskStamp(this.recentFile),
-      prefs: readFileDiskStamp(this.prefsFile),
-    }
-  }
-  hasStale(current: DocsDiskStamps = this.read()): boolean {
-    const diff = (next: string, prev: string) => next !== '' && prev !== '' && next !== prev
-    return diff(current.memory, this.stamps.memory) || diff(current.recent, this.stamps.recent) || diff(current.prefs, this.stamps.prefs)
-  }
-  mark(slot: keyof DocsDiskStamps, explicitStamp?: string): void {
-    const path = slot === 'memory' ? this.memoryFile : slot === 'recent' ? this.recentFile : this.prefsFile
-    const stamp = explicitStamp ?? readFileDiskStamp(path)
-    if (stamp !== '') this.stamps = { ...this.stamps, [slot]: stamp }
-  }
-  apply(next: DocsDiskStamps): void {
-    this.stamps = {
-      memory: next.memory !== '' ? next.memory : this.stamps.memory,
-      recent: next.recent !== '' ? next.recent : this.stamps.recent,
-      prefs: next.prefs !== '' ? next.prefs : this.stamps.prefs,
-    }
   }
 }
 

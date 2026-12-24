@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -16,10 +16,10 @@ import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import * as memory from '../src/index.ts'
 import { isFeedbackMemoryText, isUserCorrectionOrDissatisfaction } from '../src/confirmation-policy.ts'
 import { classifyUserCue } from '../src/cues.ts'
-import { parseMemories } from '../src/durable.ts'
 import { buildAutonomousRecoveryProposal, experienceCandidates } from '../src/experience.ts'
 import { inspectMemoryHealth } from '../src/memory-health.ts'
 import { closeRuntimeDb, MemoryRuntimeDb } from '../src/runtime-db.ts'
+import { readCoreMemoryDoc } from './core-sqlite-test-helpers.ts'
 import { MemoryStore } from '../src/store.ts'
 import {
   rankAndFormatAsyncRecalledContextDetailed,
@@ -492,7 +492,7 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
   it('tracks lastTurnRecalledIdsBySession for owner-only correction_after_recall at most once per batch and clears on normal turns', async () => {
     const home = await makeTempDir('avenlo-m3-recall-fb-')
     cleanups.push(async () => {
-      closeRuntimeDb(join(home, 'avenlo', 'memory'))
+      closeRuntimeDb(join(home, 'avenlo'))
     })
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -535,7 +535,7 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
     }
 
     const readHarnessState = () => {
-      const db = new MemoryRuntimeDb(join(home, 'avenlo', 'memory'))
+      const db = new MemoryRuntimeDb(join(home, 'avenlo'))
       const raw = db.getMetaValue('memo_harness_state')
       return raw === undefined ? undefined : JSON.parse(raw) as { stats: { helpful: number; unadopted?: number; corrections: number } }
     }
@@ -647,9 +647,8 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
     expect(staged?.proceduralSkill?.outcome).toBe('failure_recovery')
     expect(store.listApproved(view)).toHaveLength(0)
 
-    // Verify memories.json parses cleanly
-    const rawJson: unknown = JSON.parse(await readFile(join(dir, 'memories.json'), 'utf8'))
-    expect(parseMemories(rawJson).drafts).toHaveLength(1)
+    // Verify avenlo-core.sqlite persists the single draft cleanly
+    expect(readCoreMemoryDoc(dir).memories.drafts).toHaveLength(1)
 
     // 4. Idempotent deduplication: identical trajectory in another turn produces undefined
     const eventsDup = makeRecoverySessionEvents({
@@ -696,7 +695,7 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
   it('auto-stages up to 2 recovery drafts per session on completed root turn/end and blocks denied/tainted turns', async () => {
     const home = await makeTempDir('avenlo-m3-turnend-')
     cleanups.push(async () => {
-      closeRuntimeDb(join(home, 'avenlo', 'memory'))
+      closeRuntimeDb(join(home, 'avenlo'))
     })
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -727,17 +726,14 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
       turn: 4, userText: '继续处理部署', failedTool: 'tool_a4', recoveredTool: 'tool_b4', seqOffset: 21,
     })
 
-    const memoriesFile = join(home, 'avenlo', 'memory', 'memories.json')
-    await vi.waitFor(async () => {
-      const raw = JSON.parse(await readFile(memoriesFile, 'utf8')) as { drafts: { kind?: string; draftReason?: string }[] }
-      expect(raw.drafts.length).toBeGreaterThanOrEqual(2)
+    const avenloDir = join(home, 'avenlo')
+    await vi.waitFor(() => {
+      const doc = readCoreMemoryDoc(avenloDir).memories
+      expect(doc.drafts.length).toBeGreaterThanOrEqual(2)
     }, { timeout: 3000 })
     await new Promise(resolve => setTimeout(resolve, 100))
 
-    const raw = JSON.parse(await readFile(memoriesFile, 'utf8')) as {
-      drafts: { kind?: string; draftReason?: string; trustTier?: string; text: string }[]
-      records: unknown[]
-    }
+    const raw = readCoreMemoryDoc(avenloDir).memories
     expect(raw.records).toHaveLength(0)
     expect(raw.drafts).toHaveLength(2)
     expect(raw.drafts.every(d => d.kind === 'pitfall' && d.draftReason === 'tool-derived' && d.trustTier === 'T2_CONSOLIDATED')).toBe(true)
@@ -749,7 +745,7 @@ describe('dynamic utility decay, soft circuit breakers, cues, autonomous recover
       turn: 1, userText: '抓取网页后修复错误', failedTool: 'web_fetch', recoveredTool: 'tool_clean', seqOffset: 100,
     })
     await new Promise(resolve => setTimeout(resolve, 100))
-    const rawAfterTainted = JSON.parse(await readFile(memoriesFile, 'utf8')) as { drafts: { text: string }[] }
+    const rawAfterTainted = readCoreMemoryDoc(avenloDir).memories
     expect(rawAfterTainted.drafts.some(d => d.text.includes('web_fetch'))).toBe(false)
   })
 

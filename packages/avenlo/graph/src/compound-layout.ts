@@ -703,10 +703,9 @@ export function layoutCompoundGraph(
     if (frame.collapsed === true) {
       for (const member of members) {
         if (member.kind === 'frame') layoutFrameRecursive(member)
-        relativeOffsets.set(member.id, {
-          dx: Math.round(member.x - frame.x),
-          dy: Math.round(member.y - frame.y),
-        })
+        const dx = Number.isFinite(member.x) && Number.isFinite(frame.x) ? member.x - frame.x : 0
+        const dy = Number.isFinite(member.y) && Number.isFinite(frame.y) ? member.y - frame.y : 0
+        relativeOffsets.set(member.id, { dx: Math.round(dx), dy: Math.round(dy) })
       }
       const collapsedBox = boxOf(frame)
       frameBoxes.set(frame.id, collapsedBox)
@@ -928,19 +927,8 @@ export function layoutCompoundGraph(
   return graph.nodes.map((node) => {
     const abs = absolutePositions.get(node.id) ?? { x: Math.round(node.x), y: Math.round(node.y) }
     const frameSize = node.kind === 'frame' ? frameBoxes.get(node.id) : undefined
-    if (frameSize !== undefined) {
-      return {
-        id: node.id,
-        x: abs.x,
-        y: abs.y,
-        width: frameSize.width,
-        height: frameSize.height,
-      }
-    }
-    return {
-      id: node.id,
-      x: abs.x,
-      y: abs.y,
-    }
+    return frameSize !== undefined
+      ? { id: node.id, x: abs.x, y: abs.y, width: frameSize.width, height: frameSize.height }
+      : { id: node.id, x: abs.x, y: abs.y }
   })
 }

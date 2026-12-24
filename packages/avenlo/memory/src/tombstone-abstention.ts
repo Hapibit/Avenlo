@@ -4,13 +4,11 @@
  * 在召回与自动抽取阶段防复活，并在存在冲突/已遗忘/缺失个人事实时显式拒答或澄清。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { canonicalFact } from './evolution.ts'
 import { extractDeterministicSlotKey } from './fsrs.ts'
-import { isPlainRecord, lockOptions, pickDefined, writeTextAtomic } from './internal-helpers.ts'
+import { isPlainRecord, pickDefined } from './internal-helpers.ts'
 import type { MemoryCategory, MemoryContradictionPair, MemoryRecord, MemoryScope } from './types.ts'
 
 /** 单条不可逆防复活墓碑摘要（零明文）。 */
@@ -41,7 +39,6 @@ export interface EpistemicRecallEvaluation {
   readonly guidance?: string
 }
 
-const TOMBSTONE_FILENAME = 'tombstones.json'
 const MAX_TOMBSTONES = 2000
 
 const SHINGLE_STOPWORDS = new Set([
@@ -444,148 +441,170 @@ export function formatEpistemicGateContext(evaluation: EpistemicRecallEvaluation
   return `<memory_evidence_gap>\n${evaluation.guidance ?? '缺少对应个人记忆证据，请诚实拒答。'}\n</memory_evidence_gap>`
 }
 
-interface TombstoneDocument {
-  readonly version: 1
-  readonly entries: MemoryTombstoneEntry[]
+function parseTombstonePayload(raw: unknown): MemoryTombstoneEntry | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  const id: unknown = raw.id
+  const contentHash: unknown = raw.contentHash
+  const shingleDigests: unknown = raw.shingleDigests
+  const forgottenAt: unknown = raw.forgottenAt
+  const scopeKey: unknown = raw.scopeKey
+  if (
+    typeof id !== 'string' || typeof contentHash !== 'string'
+    || !Array.isArray(shingleDigests) || typeof forgottenAt !== 'string' || typeof scopeKey !== 'string'
+  ) {
+    return undefined
+  }
+  const category: unknown = raw.category
+  const reason: unknown = raw.reason
+  const rawMemoryIds: unknown = raw.memoryIds
+  const memoryIds = Array.isArray(rawMemoryIds)
+    ? rawMemoryIds.filter((memId): memId is string => typeof memId === 'string' && memId.length > 0)
+    : undefined
+  const validCategory = category === 'user_fact' || category === 'ai_background' || category === 'shared_experience'
+    ? category : undefined
+  return {
+    id,
+    contentHash,
+    shingleDigests: shingleDigests.filter((d): d is string => typeof d === 'string'),
+    forgottenAt,
+    scopeKey,
+    ...pickDefined({
+      memoryIds: memoryIds !== undefined && memoryIds.length > 0 ? memoryIds : undefined,
+      category: validCategory,
+      reason: typeof reason === 'string' ? reason : undefined,
+    }),
+  }
 }
 
-/** 原子持久化的级联遗忘墓碑存储（Plan/空目录零落盘，零明文存储）。 */
+function readTombstonesRevFromStmt(prepare: (sql: string) => StatementSync): number {
+  const row = prepare("SELECT value FROM memory_meta WHERE key = 'tombstones_rev'").get() as { value?: string } | undefined
+  if (typeof row?.value !== 'string') return 0
+  const n = Number(row.value)
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0
+}
+
+/** 基于 `avenlo-core.sqlite` `memory_tombstones` 表的原子持久化级联遗忘墓碑存储（空库零落盘，零明文存储）。 */
 export class MemoryTombstoneStore {
   readonly filePath: string
+  private readonly coreDb: AvenloCoreDbService
+  private readonly ownsCoreDb: boolean
   private cache: readonly MemoryTombstoneEntry[] | undefined
-  private diskMtimeMs = -1
-  private diskSize = -1
+  private cachedRev = -1
 
-  constructor(dirOrFilePath: string) {
-    this.filePath = dirOrFilePath.endsWith('.json') ? resolve(dirOrFilePath) : resolve(join(dirOrFilePath, TOMBSTONE_FILENAME))
+  constructor(dirOrDbPath: string, coreDb?: AvenloCoreDbService) {
+    this.filePath = resolveCoreDbPath(dirOrDbPath)
+    this.ownsCoreDb = coreDb === undefined
+    this.coreDb = coreDb ?? openCoreDb(this.filePath)
   }
 
   list(): readonly MemoryTombstoneEntry[] {
-    const st = statSync(this.filePath, { throwIfNoEntry: false })
-    if (st === undefined) {
-      if (this.cache !== undefined && this.diskMtimeMs === -1) return this.cache
+    const rev = this.coreDb.withRead((_db, prepare) => {
+      const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
+      return hasMeta === undefined ? -1 : readTombstonesRevFromStmt(prepare)
+    }, -1)
+    if (rev === -1) {
+      if (this.cache !== undefined && this.cachedRev === -1) return this.cache
       const empty = Object.freeze([] as MemoryTombstoneEntry[])
       this.cache = empty
-      this.diskMtimeMs = -1
-      this.diskSize = -1
+      this.cachedRev = -1
       getTombstoneIndex(empty)
       return this.cache
     }
-    if (this.cache !== undefined && this.diskMtimeMs === st.mtimeMs && this.diskSize === st.size) {
-      return this.cache
-    }
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'))
-      if (!isPlainRecord(parsed)) {
-        this.cache = []
-        this.diskMtimeMs = st.mtimeMs
-        this.diskSize = st.size
-        return this.cache
-      }
-      const entriesRaw: unknown = parsed.entries
-      if (!Array.isArray(entriesRaw)) {
-        this.cache = []
-        this.diskMtimeMs = st.mtimeMs
-        this.diskSize = st.size
-        return this.cache
-      }
-      const entries: MemoryTombstoneEntry[] = []
-      for (const item of entriesRaw) {
-        if (!isPlainRecord(item)) continue
-        const id: unknown = item.id
-        const contentHash: unknown = item.contentHash
-        const shingleDigests: unknown = item.shingleDigests
-        const forgottenAt: unknown = item.forgottenAt
-        const scopeKey: unknown = item.scopeKey
-        if (
-          typeof id === 'string' && typeof contentHash === 'string'
-          && Array.isArray(shingleDigests) && typeof forgottenAt === 'string' && typeof scopeKey === 'string'
-        ) {
-          const category: unknown = item.category
-          const reason: unknown = item.reason
-          const rawMemoryIds: unknown = item.memoryIds
-          const memoryIds = Array.isArray(rawMemoryIds)
-            ? rawMemoryIds.filter((memId): memId is string => typeof memId === 'string' && memId.length > 0)
-            : undefined
-          const validCategory = category === 'user_fact' || category === 'ai_background' || category === 'shared_experience'
-            ? category : undefined
-          entries.push({
-            id,
-            contentHash,
-            shingleDigests: shingleDigests.filter((d): d is string => typeof d === 'string'),
-            forgottenAt,
-            scopeKey,
-            ...pickDefined({
-              memoryIds: memoryIds !== undefined && memoryIds.length > 0 ? memoryIds : undefined,
-              category: validCategory,
-              reason: typeof reason === 'string' ? reason : undefined,
-            }),
-          })
+    if (this.cache !== undefined && this.cachedRev === rev) return this.cache
+    const entries = this.coreDb.withRead((_db, prepare) => {
+      const rows = prepare('SELECT payload_json FROM memory_tombstones ORDER BY rowid ASC').all() as { payload_json: string }[]
+      const parsed: MemoryTombstoneEntry[] = []
+      for (const row of rows) {
+        try {
+          const item = parseTombstonePayload(JSON.parse(row.payload_json))
+          if (item !== undefined) parsed.push(item)
+        } catch (error: unknown) {
+          console.warn('[avenlo-memory] tombstone row parse fallback:', error instanceof Error ? error.message : error)
         }
       }
-      this.cache = entries
-      this.diskMtimeMs = st.mtimeMs
-      this.diskSize = st.size
-      getTombstoneIndex(entries)
-      return entries
-    } catch (error: unknown) {
-      void error
-      this.cache = []
-      this.diskMtimeMs = st.mtimeMs
-      this.diskSize = st.size
-      return this.cache
-    }
+      return parsed
+    }, [] as MemoryTombstoneEntry[])
+    this.cache = entries
+    this.cachedRev = rev
+    getTombstoneIndex(entries)
+    return entries
   }
 
-  /** 为被遗忘/删除的一组记忆记录生成零明文哈希与双元组摘要墓碑（带文件锁与原子写）。 */
-  async recordForget(
+  /** 在外部已开启的 `BEGIN IMMEDIATE` 事务中同步写入零明文哈希与双元组摘要墓碑（实现忘却单事务原子提交）。 */
+  recordForgetInTx(
+    _db: DatabaseSync,
+    prepare: (sql: string) => StatementSync,
+    records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
+    reason?: string,
+    nowIso: string = new Date().toISOString(),
+  ): MemoryTombstoneEntry[] {
+    if (records.length === 0) return []
+    const existingRows = prepare('SELECT id, payload_json FROM memory_tombstones ORDER BY rowid ASC')
+      .all() as { id: string; payload_json: string }[]
+    const existing: MemoryTombstoneEntry[] = []
+    for (const row of existingRows) {
+      try {
+        const parsed = parseTombstonePayload(JSON.parse(row.payload_json))
+        if (parsed !== undefined) existing.push(parsed)
+      } catch (error: unknown) {
+        console.warn('[avenlo-memory] tombstone tx parse fallback:', error instanceof Error ? error.message : error)
+      }
+    }
+    const created: MemoryTombstoneEntry[] = []
+    const deleteStmt = prepare('DELETE FROM memory_tombstones WHERE id = ?')
+    const insertStmt = prepare(
+      'INSERT INTO memory_tombstones (id, memory_id, scope_key, category, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    for (const rec of records) {
+      const norm = normalizeForHash(rec.text)
+      if (norm.length === 0) continue
+      const contentHash = sha256Hex(norm)
+      const scopeKey = formatTombstoneScopeKey(rec.scope)
+      const existingIndex = existing.findIndex(e => e.contentHash === contentHash && e.scopeKey === scopeKey)
+      const priorEntry = existingIndex >= 0 ? existing[existingIndex] : undefined
+      const priorIds = priorEntry?.memoryIds ?? []
+      const mergedMemoryIds = [...new Set([...priorIds, rec.id].filter(Boolean))].slice(-32)
+      const entry: MemoryTombstoneEntry = {
+        id: `tomb_${randomUUID().replaceAll('-', '').slice(0, 14)}`,
+        contentHash,
+        shingleDigests: extractShingleDigests(rec.text),
+        forgottenAt: nowIso,
+        scopeKey,
+        ...pickDefined({
+          memoryIds: mergedMemoryIds.length > 0 ? mergedMemoryIds : undefined,
+          category: rec.category,
+          reason,
+        }),
+      }
+      if (priorEntry !== undefined) {
+        deleteStmt.run(priorEntry.id)
+        existing.splice(existingIndex, 1)
+      }
+      insertStmt.run(entry.id, rec.id, scopeKey, rec.category, nowIso, JSON.stringify(entry))
+      existing.push(entry)
+      created.push(entry)
+    }
+    if (created.length === 0) return []
+    if (existing.length > MAX_TOMBSTONES) {
+      const overflow = existing.splice(0, existing.length - MAX_TOMBSTONES)
+      for (const drop of overflow) deleteStmt.run(drop.id)
+    }
+    const nextRev = readTombstonesRevFromStmt(prepare) + 1
+    prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('tombstones_rev', ?)").run(String(nextRev))
+    this.cache = existing
+    this.cachedRev = nextRev
+    getTombstoneIndex(existing)
+    return created
+  }
+
+  /** 为被遗忘/删除的一组记忆记录生成零明文哈希与双元组摘要墓碑（单事务原子提交）。 */
+  recordForget(
     records: readonly Pick<MemoryRecord, 'id' | 'text' | 'scope' | 'category'>[],
     reason?: string,
     nowIso: string = new Date().toISOString(),
   ): Promise<MemoryTombstoneEntry[]> {
-    if (records.length === 0) return []
-    await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
-    return withFileLock(this.filePath, async () => {
-      this.invalidateCache()
-      const existing = [...this.list()]
-      const created: MemoryTombstoneEntry[] = []
-
-      for (const rec of records) {
-        const norm = normalizeForHash(rec.text)
-        if (norm.length === 0) continue
-        const contentHash = sha256Hex(norm)
-        const scopeKey = formatTombstoneScopeKey(rec.scope)
-        const existingIndex = existing.findIndex(e => e.contentHash === contentHash && e.scopeKey === scopeKey)
-        const priorIds = existingIndex >= 0 ? (existing[existingIndex]?.memoryIds ?? []) : []
-        const mergedMemoryIds = [...new Set([...priorIds, rec.id].filter(Boolean))].slice(-32)
-        const entry: MemoryTombstoneEntry = {
-          id: `tomb_${randomUUID().replaceAll('-', '').slice(0, 14)}`,
-          contentHash,
-          shingleDigests: extractShingleDigests(rec.text),
-          forgottenAt: nowIso,
-          scopeKey,
-          ...pickDefined({
-            memoryIds: mergedMemoryIds.length > 0 ? mergedMemoryIds : undefined,
-            category: rec.category,
-            reason,
-          }),
-        }
-        if (existingIndex >= 0) existing.splice(existingIndex, 1)
-        existing.push(entry)
-        created.push(entry)
-      }
-
-      if (created.length === 0) return []
-      const trimmed = existing.length > MAX_TOMBSTONES ? existing.slice(-MAX_TOMBSTONES) : existing
-      const doc: TombstoneDocument = { version: 1, entries: trimmed }
-      await writeTextAtomic(this.filePath, `${JSON.stringify(doc, null, 2)}\n`)
-      const writtenStat = statSync(this.filePath, { throwIfNoEntry: false })
-      this.cache = trimmed
-      this.diskMtimeMs = writtenStat?.mtimeMs ?? -1
-      this.diskSize = writtenStat?.size ?? -1
-      getTombstoneIndex(trimmed)
-      return created
-    }, lockOptions())
+    if (records.length === 0) return Promise.resolve([])
+    return Promise.resolve(this.coreDb.withImmediateTx((db, prepare) => this.recordForgetInTx(db, prepare, records, reason, nowIso)))
   }
 
   /**
@@ -636,7 +655,9 @@ export class MemoryTombstoneStore {
 
   invalidateCache(): void {
     this.cache = undefined
-    this.diskMtimeMs = -1
-    this.diskSize = -1
+    this.cachedRev = -1
   }
+
+  /** 释放自建核心数据库句柄。 */
+  close(): void { if (this.ownsCoreDb) this.coreDb.close() }
 }

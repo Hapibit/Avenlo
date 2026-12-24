@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -213,15 +213,18 @@ describe('Memory 2.0/3.0 SOTA Core Capabilities', () => {
     const forgottenId = written.record?.id as MemoryId
     await store.forget(forgottenId, undefined, undefined, view)
 
-    const tombstonePath = join(dir, 'tombstones.json')
-    expect(existsSync(tombstonePath)).toBe(true)
-    const rawDisk = readFileSync(tombstonePath, 'utf8')
-    expect(rawDisk).not.toContain('花生')
-    expect(rawDisk).not.toContain('过敏')
-    expect(isTombstonedMemoryText('用户对花生和坚果严重过敏', store.v3.tombstones.list())).toBe(true)
+    expect(existsSync(join(dir, 'tombstones.json'))).toBe(false)
+    const tombEntries = store.v3.tombstones.list()
+    expect(tombEntries.length).toBeGreaterThan(0)
+    const rawTombJson = JSON.stringify(tombEntries)
+    expect(rawTombJson).not.toContain('花生')
+    expect(rawTombJson).not.toContain('过敏')
+    expect(isTombstonedMemoryText('用户对花生和坚果严重过敏', tombEntries)).toBe(true)
 
     // Auto-Dream hygiene must never stage/resurrect a merged draft matching a tombstone
-    const tombStore = new MemoryTombstoneStore(join(dir, 'unit-tomb.json'))
+    const unitTombDir = await makeTempDir()
+    const tombStore = new MemoryTombstoneStore(unitTombDir)
+    cleanups.push(async () => { tombStore.close() })
     await tombStore.recordForget([makeRecord('del1', '用户住在朝阳区望京SOHO附近')])
     const dupA = makeRecord('d1', '用户住在朝阳区望京SOHO附近工作')
     const dupB = makeRecord('d2', '用户常住朝阳区望京SOHO')

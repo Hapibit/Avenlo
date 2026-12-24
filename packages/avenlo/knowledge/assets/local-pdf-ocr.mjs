@@ -580,9 +580,19 @@ function sendIpcMessage(payload) {
 }
 
 if (process.argv.includes('--persistent')) {
+  const MAX_QUEUED_PDF_REQUESTS = 16
   let cachedEngine = null
   let shuttingDown = false
-  let requestQueue = Promise.resolve()
+  let closeRequested = false
+  let drainingQueue = false
+  const pendingRequests = []
+  const inFlightReplies = new Set()
+  const trackReply = (promise) => {
+    const wrapped = Promise.resolve(promise).catch(() => false)
+    inFlightReplies.add(wrapped)
+    void wrapped.finally(() => { inFlightReplies.delete(wrapped) })
+    return wrapped
+  }
 
   const destroyCachedEngine = async () => {
     const current = cachedEngine
@@ -622,6 +632,7 @@ if (process.argv.includes('--persistent')) {
   const shutdownPersistentWorker = async (exitCode) => {
     if (shuttingDown) return
     shuttingDown = true
+    await Promise.allSettled([...inFlightReplies])
     await destroyCachedEngine()
     process.exit(exitCode)
   }
@@ -715,16 +726,85 @@ if (process.argv.includes('--persistent')) {
     })
   }
 
-  if (typeof process.send === 'function') {
-    process.once('disconnect', () => {
-      requestQueue = requestQueue.then(
-        () => shutdownPersistentWorker(0),
-        () => shutdownPersistentWorker(0),
-      )
-    })
+  const drainRequestQueue = async () => {
+    if (drainingQueue) return
+    drainingQueue = true
+    try {
+      while (pendingRequests.length > 0 && !shuttingDown) {
+        const next = pendingRequests.shift()
+        if (!next) continue
+        await handlePersistentRequest(next.request, next.replyFn)
+      }
+      if (closeRequested && !shuttingDown) {
+        await shutdownPersistentWorker(0)
+      }
+    } finally {
+      drainingQueue = false
+    }
+  }
 
+  const enqueuePersistentRequest = (request, replyFn) => {
+    if (shuttingDown || !request || typeof request !== 'object') return
+    if (request.op === 'shutdown') {
+      const dropped = pendingRequests.splice(0, pendingRequests.length)
+      for (const item of dropped) {
+        if (item.request && typeof item.request.id === 'string') {
+          trackReply(item.replyFn({
+            id: item.request.id,
+            ok: false,
+            reason: 'ocr_worker_disposed',
+            failure: 'OCR worker is shutting down.',
+          }))
+        }
+      }
+      pendingRequests.push({ request, replyFn })
+      void drainRequestQueue()
+      return
+    }
+    if (request.op === 'recognize_png') {
+      for (let i = pendingRequests.length - 1; i >= 0; i -= 1) {
+        const existing = pendingRequests[i]
+        if (existing?.request?.op === 'recognize_png') {
+          pendingRequests.splice(i, 1)
+          if (typeof existing.request.id === 'string') {
+            trackReply(existing.replyFn({ id: existing.request.id, ok: false, reason: 'ocr_superseded' }))
+          }
+        }
+      }
+      pendingRequests.push({ request, replyFn })
+      void drainRequestQueue()
+      return
+    }
+    if (request.op === 'recognize') {
+      let queuedPdf = 0
+      for (const item of pendingRequests) {
+        if (item?.request?.op === 'recognize') queuedPdf += 1
+      }
+      if (queuedPdf >= MAX_QUEUED_PDF_REQUESTS) {
+        if (typeof request.id === 'string') {
+          trackReply(replyFn({
+            id: request.id,
+            ok: false,
+            reason: 'ocr_queue_full',
+            failure: 'OCR worker queue is full.',
+          }))
+        }
+        return
+      }
+      pendingRequests.push({ request, replyFn })
+      void drainRequestQueue()
+    }
+  }
+
+  const requestCloseOnDrain = () => {
+    closeRequested = true
+    void drainRequestQueue()
+  }
+
+  if (typeof process.send === 'function') {
+    process.once('disconnect', requestCloseOnDrain)
     process.on('message', (request) => {
-      requestQueue = requestQueue.then(() => handlePersistentRequest(request, sendIpcMessage))
+      enqueuePersistentRequest(request, sendIpcMessage)
     })
   }
 
@@ -739,14 +819,9 @@ if (process.argv.includes('--persistent')) {
       } catch {
         return
       }
-      requestQueue = requestQueue.then(() => handlePersistentRequest(parsed, sendNdjsonMessage))
+      enqueuePersistentRequest(parsed, sendNdjsonMessage)
     })
-    rl.once('close', () => {
-      requestQueue = requestQueue.then(
-        () => shutdownPersistentWorker(0),
-        () => shutdownPersistentWorker(0),
-      )
-    })
+    rl.once('close', requestCloseOnDrain)
   }
 } else {
   process.once('disconnect', () => { process.exit(1) })

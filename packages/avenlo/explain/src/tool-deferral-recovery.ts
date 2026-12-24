@@ -13,7 +13,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
-import { AVENLO_TOOLS_SEARCH_NAME, inferCategoryFromToolName } from './tool-deferral-catalog.ts'
+import {
+  AVENLO_TOOLS_SEARCH_NAME,
+  GOAL_MODE_REQUIRED_TOOLS,
+  PLAN_MODE_REQUIRED_TOOLS,
+  SKYDIVE_MODE_REQUIRED_TOOLS,
+  inferCategoryFromToolName,
+  isSkydiveTurnActiveOnContext,
+} from './tool-deferral-catalog.ts'
 import {
   boundedDamerauLevenshtein,
   findNearMissDeferredToolsInCatalog,
@@ -229,6 +236,51 @@ export function buildSearchToolResultJson(input: {
 /** Normalized provider/model dynamic tool-update capability mode. */
 export type ToolUpdateMode = 'none' | 'addition-only' | 'in-history'
 
+/** Normalized provider/model dynamic system-prompt update capability mode. */
+export type SystemPromptUpdateMode = 'none' | 'in-history'
+
+/** Resolved dynamic tool and system-prompt update capabilities for an LLM route. */
+export interface ResolvedModelUpdateCapabilities {
+  readonly toolUpdate: ToolUpdateMode
+  readonly systemPromptUpdate: SystemPromptUpdateMode
+}
+
+/** Maximum deduplicated user-message keys retained per root agent across batched turns. */
+export const MAX_PREWARMED_MESSAGE_KEYS = 64
+
+/** Queued plain-language prewarm candidate awaiting route capability resolution. */
+export interface PendingPrewarmMessage {
+  readonly msgKey: string
+  readonly text: string
+  readonly batchKey?: string | undefined
+}
+
+/**
+ * Record `msgKey` in a bounded LRU `Set` (`maxEntries`), returning `true` only on first sight.
+ * @param seen - Per-agent LRU set of already-processed user message keys.
+ * @param msgKey - Stable message deduplication key.
+ * @param maxEntries - Maximum retained entries before evicting least-recently-used key.
+ * @returns `true` if `msgKey` was newly added, or `false` if already processed.
+ */
+export function recordBoundedPrewarmKey(
+  seen: Set<string>,
+  msgKey: string,
+  maxEntries = MAX_PREWARMED_MESSAGE_KEYS,
+): boolean {
+  if (seen.has(msgKey)) {
+    seen.delete(msgKey)
+    seen.add(msgKey)
+    return false
+  }
+  while (seen.size >= maxEntries) {
+    const oldest = seen.values().next().value
+    if (oldest === undefined) break
+    seen.delete(oldest)
+  }
+  seen.add(msgKey)
+  return true
+}
+
 /** Resolved `(provider, model)` routing identity for a root agent. */
 export interface AgentRouteKey {
   readonly provider: string
@@ -275,6 +327,186 @@ export function resolveModelToolUpdateMode(info: unknown): ToolUpdateMode {
   if (raw === 'in-history') return 'in-history'
   if (raw === 'addition-only') return 'addition-only'
   return 'none'
+}
+
+/**
+ * Normalize raw `resolveModelInfo` metadata into `{ toolUpdate, systemPromptUpdate }` capabilities.
+ * @param info - Raw model metadata returned by `ctx.llm.resolveModelInfo`.
+ * @returns Normalized dynamic tool and system-prompt update capability modes.
+ */
+export function resolveModelUpdateCapabilities(info: unknown): ResolvedModelUpdateCapabilities {
+  if (!isPlainRecord(info)) return { toolUpdate: 'none', systemPromptUpdate: 'none' }
+  return {
+    toolUpdate: resolveModelToolUpdateMode(info),
+    systemPromptUpdate: info['systemPromptUpdate'] === 'in-history' ? 'in-history' : 'none',
+  }
+}
+
+interface LlmModelInfoLookup {
+  resolveModelInfo?(provider: string, model: string): Promise<unknown>
+}
+
+/**
+ * Generation-guarded per-service cache resolving `(provider, model)` tool and system-prompt update modes.
+ */
+export class ModelUpdateCapabilityCache {
+  private readonly cache = new Map<string, ResolvedModelUpdateCapabilities>()
+  private readonly pending = new Map<string, Promise<void>>()
+  private readonly pendingSelectedRoutes = new WeakMap<Session, AgentRouteKey>()
+  private adapterGeneration = 0
+
+  /** Monotonic generation incremented on every `llm/adapters-updated` event. */
+  get generation(): number {
+    return this.adapterGeneration
+  }
+
+  /** Invalidate cached model capabilities and discard any in-flight probes from older adapter registrations. */
+  onAdaptersUpdated(): void {
+    this.adapterGeneration += 1
+    this.cache.clear()
+    this.pending.clear()
+  }
+
+  /** Track a mid-session `model/selection` route transition before its next `request/header`. */
+  recordPendingSelection(session: Session, selected: AgentRouteKey): void {
+    this.pendingSelectedRoutes.set(session, selected)
+  }
+
+  /** Clear tracked `model/selection` state once `request/header` commits the matching route. */
+  clearConfirmedSelection(session: Session, provider: string, model: string): void {
+    const pending = this.pendingSelectedRoutes.get(session)
+    if (pending !== undefined && pending.provider === provider && pending.model === model) {
+      this.pendingSelectedRoutes.delete(session)
+    }
+  }
+
+  /** Release session-scoped pending route metadata on agent cleanup. */
+  cleanupSession(session: Session): void {
+    this.pendingSelectedRoutes.delete(session)
+  }
+
+  /** Resolve the active or pending `(provider, model)` route key for `agent`. */
+  resolveRoute(ctx: Context, agent: Agent): AgentRouteKey | undefined {
+    return resolveAgentRouteKey(
+      agent,
+      this.pendingSelectedRoutes.get(agent.session),
+      readSessionProjectionState(ctx, agent.session, 'modelSelection'),
+    )
+  }
+
+  private lookupResolver(ctx: Context): LlmModelInfoLookup | undefined {
+    const llm = (ctx as OptionalServiceLookup).get('llm')
+    if (!isPlainRecord(llm)) return undefined
+    const lookup: LlmModelInfoLookup = llm
+    return typeof lookup.resolveModelInfo === 'function' ? lookup : undefined
+  }
+
+  /** Return `true` when `agent`'s current route capabilities are already cached or no async `llm` probe exists. */
+  isWarmForAgent(ctx: Context, agent: Agent): boolean {
+    const route = this.resolveRoute(ctx, agent)
+    if (route === undefined) return true
+    if (this.cache.has(`${route.provider}\0${route.model}`)) return true
+    return this.lookupResolver(ctx) === undefined
+  }
+
+  /** Read cached capabilities for `agent`'s current route, defaulting to `{ toolUpdate: 'none', systemPromptUpdate: 'none' }`. */
+  getCapabilities(ctx: Context, agent: Agent): ResolvedModelUpdateCapabilities {
+    const route = this.resolveRoute(ctx, agent)
+    if (route === undefined) return { toolUpdate: 'none', systemPromptUpdate: 'none' }
+    return this.cache.get(`${route.provider}\0${route.model}`) ?? { toolUpdate: 'none', systemPromptUpdate: 'none' }
+  }
+
+  /** Probe and cache `resolveModelInfo` for `agent`'s active route, discarding stale-generation writes. */
+  async prefetch(ctx: Context, agent: Agent, isDisposed: () => boolean): Promise<void> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (isDisposed()) return
+      const route = this.resolveRoute(ctx, agent)
+      if (route === undefined) return
+      const key = `${route.provider}\0${route.model}`
+      if (this.cache.has(key)) return
+      const inflight = this.pending.get(key)
+      if (inflight !== undefined) {
+        const waitGeneration = this.adapterGeneration
+        await inflight
+        if (this.cache.has(key) || isDisposed()) return
+        const latestRoute = this.resolveRoute(ctx, agent)
+        const latestKey = latestRoute === undefined ? undefined : `${latestRoute.provider}\0${latestRoute.model}`
+        if (this.adapterGeneration === waitGeneration && latestKey === key) return
+        continue
+      }
+      const resolver = this.lookupResolver(ctx)
+      if (resolver === undefined) return
+      const capturedGeneration = this.adapterGeneration
+      const task = (async () => {
+        try {
+          const info = await resolver.resolveModelInfo?.(route.provider, route.model)
+          if (isDisposed() || this.adapterGeneration !== capturedGeneration) return
+          this.cache.set(key, resolveModelUpdateCapabilities(info))
+        } catch (error: unknown) {
+          const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
+          logger?.debug?.('explain: model toolUpdate probe failed (%s)', error instanceof Error ? error.name : typeof error)
+        }
+      })()
+      this.pending.set(key, task)
+      try {
+        await task
+      } finally {
+        if (this.pending.get(key) === task) {
+          this.pending.delete(key)
+        }
+      }
+      if (this.cache.has(key) || isDisposed()) return
+      const latestRoute = this.resolveRoute(ctx, agent)
+      const latestKey = latestRoute === undefined ? undefined : `${latestRoute.provider}\0${latestRoute.model}`
+      if (this.adapterGeneration === capturedGeneration && latestKey === key) return
+    }
+  }
+}
+
+/** Return `true` when `name` is currently pinned by an active `/plan`, `/goal`, or Skydive mode on `agent`. */
+export function isToolModePinnedForAgent(ctx: Context, agent: Agent, name: string): boolean {
+  return (PLAN_MODE_REQUIRED_TOOLS.includes(name) && isPlanModeActiveForAgent(ctx, agent))
+    || (GOAL_MODE_REQUIRED_TOOLS.includes(name) && isGoalModeActiveForAgent(ctx, agent))
+    || (SKYDIVE_MODE_REQUIRED_TOOLS.includes(name) && isSkydiveTurnActiveOnContext(ctx, agent.session.id))
+}
+
+function partitionRestrictableTools(agent: Agent, names: readonly string[]): {
+  readonly restrictable: string[]
+  readonly nonRestrictable: string[]
+} {
+  try {
+    agent.ctx.tools.restrict({ deny: names })()
+    return { restrictable: [...names], nonRestrictable: [] }
+  } catch {
+    if (names.length === 1) return { restrictable: [], nonRestrictable: [...names] }
+    const mid = Math.floor(names.length / 2)
+    const left = partitionRestrictableTools(agent, names.slice(0, mid))
+    const right = partitionRestrictableTools(agent, names.slice(mid))
+    return {
+      restrictable: [...left.restrictable, ...right.restrictable],
+      nonRestrictable: [...left.nonRestrictable, ...right.nonRestrictable],
+    }
+  }
+}
+
+/** Apply `agent.ctx.tools.restrict({ deny })`, partitioning out own-layer tools that reject restriction. */
+export function applyAgentDenyRestriction(
+  agent: Agent,
+  names: readonly string[],
+): { readonly disposer?: () => void; readonly denied: readonly string[]; readonly nonRestrictable: readonly string[] } {
+  try {
+    return { disposer: agent.ctx.tools.restrict({ deny: names }), denied: names, nonRestrictable: [] }
+  } catch {
+    const partitioned = partitionRestrictableTools(agent, names)
+    const disposer = partitioned.restrictable.length > 0
+      ? agent.ctx.tools.restrict({ deny: partitioned.restrictable })
+      : undefined
+    return {
+      ...(disposer === undefined ? {} : { disposer }),
+      denied: partitioned.restrictable,
+      nonRestrictable: partitioned.nonRestrictable,
+    }
+  }
 }
 
 /**

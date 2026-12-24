@@ -72,17 +72,35 @@ function emptyState(): LinkedFolderStateDoc {
   return { version: 1, entries: {} }
 }
 
+const NT_OBJECT_MANAGER_PREFIX_RE = /^[\\/]{1,2}\?\?(?:[\\/]|$)/u
+
 function stripWindowsExtendedPrefix(raw: string): string {
-  const backslash = raw.trim().replaceAll('/', '\\')
-  if (/^\\\\\?\\unc\\/iu.test(backslash)) return `\\\\${backslash.slice(8)}`
-  if (/^\\\\\?\\[a-zA-Z]:/u.test(backslash)) return backslash.slice(4)
-  if (/^\\\\\?\\/u.test(backslash)) return backslash.slice(4)
-  return raw.trim()
+  const trimmed = raw.trim()
+  const backslash = trimmed.replaceAll('/', '\\')
+  const uncMatch = /^(?:\\\\\?\\|\\{1,2}\?\?\\)unc\\/iu.exec(backslash)
+  if (uncMatch !== null) return `\\\\${backslash.slice(uncMatch[0].length)}`
+  const driveMatch = /^(?:\\\\\?\\|\\{1,2}\?\?\\)(?=[a-zA-Z]:(?:\\|$))/u.exec(backslash)
+  if (driveMatch !== null) return backslash.slice(driveMatch[0].length)
+  return trimmed
 }
 
 function isUncOrDevicePath(raw: string): boolean {
-  const stripped = stripWindowsExtendedPrefix(raw).replaceAll('/', '\\')
+  const trimmed = raw.trim()
+  if (NT_OBJECT_MANAGER_PREFIX_RE.test(trimmed)) return true
+  const rawBackslash = trimmed.replaceAll('/', '\\')
+  if (/^\\\\[.?](?:\\|$)/u.test(rawBackslash) && !/^\\\\\?\\[a-zA-Z]:(?:\\|$)/u.test(rawBackslash)) {
+    return true
+  }
+  const stripped = stripWindowsExtendedPrefix(trimmed).replaceAll('/', '\\')
   return /^\\\\[^?\\]/u.test(stripped) || /^\\\\[.?](?:\\|$)/u.test(stripped)
+}
+
+function hasWindowsAdsStream(raw: string): boolean {
+  const stripped = stripWindowsExtendedPrefix(raw)
+  if (/^[a-zA-Z]:/u.test(stripped)) {
+    return stripped.slice(2).includes(':')
+  }
+  return process.platform === 'win32' && stripped.includes(':')
 }
 
 function resolveWithWindowsAwareness(raw: string): { readonly resolved: string; readonly root: string; readonly isWinDrive: boolean } {
@@ -122,7 +140,7 @@ function isInsideTmpdir(candidate: string): boolean {
 }
 
 function checkForbiddenFolder(candidate: string): void {
-  if (isUncOrDevicePath(candidate)) {
+  if (isUncOrDevicePath(candidate) || hasWindowsAdsStream(candidate)) {
     throw new Error('knowledge: 不支持关联网络共享路径（UNC）或设备路径。')
   }
   if (isDriveRoot(candidate)) {
@@ -252,7 +270,7 @@ export async function resolveLinkedDiskFile(
   logicalPath: string,
 ): Promise<{ readonly folderPath: string; readonly diskPath: string } | undefined> {
   const state = await readLinkedFolderState(libraryDir)
-  const recorded = state.entries[logicalPath]
+  const recorded = Object.hasOwn(state.entries, logicalPath) ? state.entries[logicalPath] : undefined
   if (recorded !== undefined) {
     const matchedFolder = linkedFolders.find(folder => normalizePathKey(folder) === normalizePathKey(recorded.folderPath))
     if (matchedFolder !== undefined) {

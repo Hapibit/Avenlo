@@ -4,7 +4,6 @@
  * Copyright (c) 2026 xingzhu, MIT. 状态输入和持久化由 Avenlo 提供。
  */
 import { cycleCalendar, cycleDay, cycleForecast, hormoneLevels, phaseOf } from './body.ts'
-import { calendarDate, initializationDay } from './life.ts'
 import { toReferenceCircadianHour } from './model.ts'
 import { pickDefined } from './shared.ts'
 import type { CyclePhase } from './body.ts'
@@ -238,19 +237,19 @@ export function applyComfortConfigDelta(config: HomeBodyConfig, now?: number): H
   return applyBodyInteractionCount(config, 'soothe', now)
 }
 
-/** 首次缺失身体文件时的角色模拟设置，后续打开复用已保存的周期锚点。
+/** 首次缺失身体文件时的通用角色模拟设置；默认不伪造生理周期起点（`cycleStart: ''`），由用户按需显式开启。
  * @param now - 首次初始化的 Unix 毫秒时间。
- * @returns 将首次初始化的本地日设为周期第 12 天的身体状态。
+ * @returns 不含虚构周期起点的默认身体状态。
  */
 export function builtinBodyState(now: number): HomeBodyState {
-  const initial = initialBodyState(now), date = calendarDate(initializationDay(now))
-  date.setUTCDate(date.getUTCDate() - 11)
-  const start = date.toISOString().slice(0, 10)
-  calendarDate(start)
-  initial.config = { ...initial.config, cycleStart: start,
+  const initial = initialBodyState(now)
+  initial.config = {
+    ...initial.config,
+    cycleStart: '',
     ...pickDefined({ firstMetAt: now > 0 ? now : undefined }),
     note: '平时状态平稳，精神和身体感受随休息、活动与作息节律自然变化。',
-    alwaysPrompt: '这些数据描述当前角色的模拟身体状态。回应时自然参考当前精力、饥渴、困倦和周期感受，语气与行动服从逻辑模型的当前安排。' }
+    alwaysPrompt: '这些数据描述当前角色的模拟身体状态。回应时自然参考当前精力、饥渴、困倦和作息体感，语气与行动服从逻辑模型的当前安排。',
+  }
   return initial
 }
 

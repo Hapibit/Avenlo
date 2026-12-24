@@ -129,6 +129,18 @@ export interface PracticeVerifiedSlotSummary {
   readonly malformed: readonly string[]
 }
 
+/** Diagnostic counters recorded by a {@link snapshotProtectedFiles} pass. */
+export interface PracticeSnapshotDiagnostics {
+  /** Number of workspace directories visited during breadth-first traversal. */
+  readonly dirsVisited: number
+  /** Number of filesystem `lstat` calls executed. */
+  readonly lstatCount: number
+  /** Number of protected files read/streamed for SHA-256 hashing. */
+  readonly hashedFiles: number
+  /** Number of unchanged files short-circuited via `(mtimeMs, ctimeMs, size)` cache hits. */
+  readonly mtimeCacheHits: number
+}
+
 /** Machine-readable failure reason attached to `avenlo/practice-verified` when `passed` is `false`. */
 export type PracticeVerificationFailureReason =
   | 'test-failed'
@@ -160,12 +172,16 @@ export interface PracticeVerifiedEvent {
   readonly slots: readonly PracticeVerifiedSlotSummary[]
   /** Total count of remaining uncompleted human slots across inspected protected files. */
   readonly remainingHumanSlotCount: number
-  /** `true` when inspected protected files have zero remaining human slots and zero malformed markers. */
+  /** Count of non-binary protected files that could not be inspected for human slots, when non-zero. */
+  readonly unscannedProtectedFiles?: number
+  /** `true` only when every protected non-binary file was inspected with zero remaining human slots and zero malformed markers. */
   readonly allHumanSlotsCompleted: boolean
   /** ISO-8601 UTC timestamp when verification settled. */
   readonly verifiedAt: string
   /** Failure category when `passed` is `false`. */
   readonly failureReason?: PracticeVerificationFailureReason
+  /** Post-execution snapshot I/O diagnostic counters captured during verification. */
+  readonly snapshotDiagnostics?: PracticeSnapshotDiagnostics
 }
 
 /** Structured diagnostic marker embedded into blocked tool guard messages for UI parsing. */

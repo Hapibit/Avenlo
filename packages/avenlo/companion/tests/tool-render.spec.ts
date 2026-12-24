@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { lifeReadAnchor, projectBodyForModel, projectLifeForModel } from '../src/context.ts'
+import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import {
   renderCompanionBodyOutput,
@@ -14,6 +15,7 @@ import {
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
+  closeAllCompanionCoreDbs()
   for (const dispose of cleanup.splice(0).reverse()) await dispose()
 })
 
@@ -23,7 +25,7 @@ async function openTempStore(): Promise<CompanionStore> {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-tool-render-')) throw new Error('unexpected cleanup path')
     await rm(root, { recursive: true, force: true })
   })
-  return CompanionStore.open(join(root, 'persona.json'))
+  return CompanionStore.open(join(root, 'avenlo-core.sqlite'))
 }
 
 describe('companion read-only tool compact output rendering', () => {

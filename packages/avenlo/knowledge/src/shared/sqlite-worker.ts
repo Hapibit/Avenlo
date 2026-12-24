@@ -20,6 +20,7 @@ import {
   type RagliteSearchWorkerRequest,
   type RagliteWorkerSearchResult,
 } from '../raglite/sqlite-index.ts'
+import { reportKnowledgeUnexpectedFallback } from '../events.ts'
 import type { KnowledgeChunk, KnowledgeSearchHit } from '../types.ts'
 import { ABORT_FLAG_BYTES, WorkerTaskAbortedError } from './abort.ts'
 import { isPlainRecord } from './utils.ts'
@@ -337,8 +338,8 @@ class ResidentSqliteWorker {
       worker.once('exit', done)
       try {
         worker.postMessage({ type: 'close' } satisfies SqliteWorkerRequestMessage)
-      } catch (postError) {
-        void postError
+      } catch (postError: unknown) {
+        reportKnowledgeUnexpectedFallback('sqlite-worker-close-post', postError, new Set(['ERR_WORKER_NOT_RUNNING']))
         terminate()
       }
     }).finally(() => {
