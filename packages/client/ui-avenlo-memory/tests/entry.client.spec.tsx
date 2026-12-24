@@ -20,6 +20,12 @@ afterEach(() => { cleanup(); window.sessionStorage.clear() })
 
 function styleContaining(style: object): unknown { return expect.objectContaining(style) }
 
+function requestForget(): void {
+  fireEvent.click(screen.getByRole('button', { name: zh.recordUiMoreActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: zh.forget }))
+  expect(screen.queryByRole('menuitem', { name: zh.forget })).toBeNull()
+}
+
 it('mounts the same-owner lifestyle resource under the owner page she tab', () => {
   const f = ownerFixture(data(false)), view = lifestyleFixture(), addresses: string[] = []
   f.props.useResource = ((address: string) => {
@@ -31,7 +37,9 @@ it('mounts the same-owner lifestyle resource under the owner page she tab', () =
   expect(screen.getByRole('tab', { name: zh.lifeBodyNow })).toBeTruthy()
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview })).toBeTruthy()
   expect(screen.getByRole('tab', { name: zh.lifeRoutine })).toBeTruthy()
+  expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
   expect(document.querySelectorAll('details')).toHaveLength(0)
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(zh.lifeViewMetrics) })
   expect(metricsTrigger.getAttribute('aria-expanded')).toBe('false')
   fireEvent.click(metricsTrigger)
@@ -295,7 +303,11 @@ it('filters history by status and search, resets pages, and keeps the change and
     { ...sample, id: 'history-one' as MemoryId, status: 'superseded' as const, text: '旧版本内容', useCount: 2 },
     { ...sample, id: 'history-two' as MemoryId, status: 'deleted' as const, text: '已删除内容' },
   ]
-  value.evolutions = [{ id: 'evo-one', kind: 'replace' as const, at: sample.createdAt, oldIds: [sample.id], newIds: ['history-one' as MemoryId], summary: '更正内容', before: [{ ...sample }], guards: [], undone: false }]
+  value.evolutions = [{
+    id: 'evo-one', kind: 'replace' as const, at: sample.createdAt,
+    oldIds: [sample.id], newIds: ['evolved-one' as MemoryId], summary: '更正内容',
+    before: [{ ...sample }], after: [{ ...sample, id: 'evolved-one' as MemoryId, text: '更新后的版本内容' }], guards: [], undone: false,
+  }]
   value.historyTotal = 2; value.evolutionTotal = 1; value.historyPage = 0; value.historyPages = 2
   const f = ownerFixture(value), addresses: string[] = []
   const useResource = f.props.useResource
@@ -323,9 +335,10 @@ it('filters history by status and search, resets pages, and keeps the change and
   fireEvent.click(screen.getByRole('tab', { name: '演化 1' }))
   expect(screen.queryByText('旧版本内容')).toBeNull()
   expect(screen.getByText(/更正内容/u)).toBeTruthy()
-  expect(screen.getByText('影响 1 → 1 条')).toBeTruthy()
-  fireEvent.click(screen.getByText('修改前'))
+  expect(screen.getByText('旧 1 条 → 演化出 1 条')).toBeTruthy()
+  expect(screen.getByText('演化前')).toBeTruthy()
   expect(screen.getByText('一起讨论过网络')).toBeTruthy()
+  expect(screen.getByText('更新后的版本内容')).toBeTruthy()
   fireEvent.click(screen.getByRole('tab', { name: '变更记录 2' }))
   expect(screen.queryByText(/更正内容/u)).toBeNull()
 })
@@ -373,6 +386,10 @@ it('shows priority, usage and last use on current rows and enriches history and 
   fireEvent.click(screen.getByRole('tab', { name: '记忆' }))
   const row = screen.getByText('一起讨论过网络').closest('li')!
   expect(within(row).getByText('置顶')).toBeTruthy()
+  const details = within(row).getByRole('button', { name: zh.memoryDetails })
+  expect(details.getAttribute('aria-expanded')).toBe('false')
+  fireEvent.click(details)
+  expect(details.getAttribute('aria-expanded')).toBe('true')
   expect(within(row).getByText('重要度 75')).toBeTruthy()
   expect(within(row).getByText('使用 3 次')).toBeTruthy()
   expect(within(row).getByText(/最近使用/u)).toBeTruthy()
@@ -387,9 +404,9 @@ it('shows priority, usage and last use on current rows and enriches history and 
   expect(within(historyRow).getByText('来源：原用户表述')).toBeTruthy()
   fireEvent.click(screen.getByRole('tab', { name: '演化 1' }))
   const evolutionRow = screen.getByText(/更新了内容/u).closest('li')!
-  expect(within(evolutionRow).getByText('影响 1 → 1 条')).toBeTruthy()
-  fireEvent.click(within(evolutionRow).getByText('修改前'))
-  expect(within(evolutionRow).getByText('一起讨论过网络')).toBeTruthy()
+  expect(within(evolutionRow).getByText('旧 1 条 → 演化出 1 条')).toBeTruthy()
+  expect(within(evolutionRow).getByText('演化前')).toBeTruthy()
+  expect(within(evolutionRow).getAllByText('一起讨论过网络').length).toBeGreaterThanOrEqual(1)
 })
 
 it('creates owner memories globally without asking for a scope', async () => {
@@ -438,9 +455,14 @@ it('lets the human pin a memory and save its importance without editing the fact
   render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '记忆' }))
   const row = screen.getByText('一起讨论过网络').closest('li')!
-  await act(async () => { fireEvent.click(within(row).getByRole('button', { name: '置顶' })) })
+  fireEvent.click(within(row).getByRole('button', { name: zh.recordUiMoreActions }))
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: zh.pinMemory })) })
   expect(setPreference).toHaveBeenCalledWith('approved-one', { pinned: true }, null, expect.any(AbortSignal))
-  expect(within(row).getByRole('button', { name: '取消置顶' })).toBeTruthy()
+  fireEvent.click(within(row).getByRole('button', { name: zh.recordUiMoreActions }))
+  const unpin = screen.getByRole('menuitem', { name: zh.unpinMemory })
+  expect(unpin).toBeTruthy()
+  fireEvent.keyDown(unpin, { key: 'Escape' })
+  expect(screen.queryByRole('menuitem', { name: zh.unpinMemory })).toBeNull()
   fireEvent.click(within(row).getByRole('button', { name: zh.memoryDetails }))
   fireEvent.change(within(row).getByRole('spinbutton', { name: '重要度' }), { target: { value: '75' } })
   await act(async () => { fireEvent.click(within(row).getByRole('button', { name: '保存重要度' })) })
@@ -582,7 +604,7 @@ it('keeps global forget pending until the human confirms the exact Host preview 
   const f = ownerFixture(data(false))
   render(<CompanionPage {...f.props} />)
   fireEvent.click(screen.getByRole('tab', { name: '记忆' }))
-  fireEvent.click(screen.getByRole('button', { name: zh.forget }))
+  requestForget()
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.confirmForget })) })
   const dialog = screen.getByRole('dialog', { name: '确认记忆变更' })
   expect(within(dialog).getByText('一起讨论过网络')).toBeTruthy()
@@ -1108,7 +1130,7 @@ it('routes correction, scope and forget buttons to Host callbacks and reports th
   fireEvent.click(screen.getByRole('button', { name: zh.memoryDetails }))
   await act(async () => { fireEvent.change(screen.getByRole('combobox', { name: '使用范围' }), { target: { value: 'session' } }) })
   expect(f.actions.changeScope).toHaveBeenCalledWith('approved-one', 'session', expect.any(AbortSignal))
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '忘记' })) })
+  requestForget()
   expect(f.actions.forget).not.toHaveBeenCalled()
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.confirmForget })) })
   expect(f.actions.forget).toHaveBeenCalledWith(['approved-one'], expect.any(AbortSignal))
@@ -1131,7 +1153,7 @@ it('keeps the actual old record on failure and distinguishes cancellation from s
   f.actions.forget.mockRejectedValueOnce(new Error('disk write failed'))
   render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '忘记' })) })
+  requestForget()
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.confirmForget })) })
   expect(screen.getByRole('alert').textContent).toContain('disk write failed')
   expect(screen.getByText('一起讨论过网络')).toBeTruthy()
@@ -1394,7 +1416,7 @@ it('enables search box, category and scope tags/filters in session popover mode'
 })
 
 it('opens a pure memory popover without CompanionCapsuleDeck or companion tab via avenlo:open-memory-entry, and auto-expands manual add in add mode', () => {
-  const f = fixture(data(false))
+  const f = fixture(data(true))
   render(<MemoryEntry {...f.props} />)
   act(() => {
     window.dispatchEvent(new CustomEvent('avenlo:open-memory-entry', {
@@ -1413,7 +1435,14 @@ it('opens a pure memory popover without CompanionCapsuleDeck or companion tab vi
       detail: { sessionId: 'current-session', open: true, mode: 'add' },
     }))
   })
-  expect(within(dialog).getByRole('textbox', { name: '手动记下 · 记忆正文' })).toBeTruthy()
+  const input = within(dialog).getByRole('textbox', { name: '手动记下 · 记忆正文' })
+  expect(document.activeElement).toBe(input)
+  const pending = within(dialog).getByRole('region', { name: zh.pendingUpdatesTitle })
+  expect(within(pending).getByRole('button', { name: zh.pendingUpdatesExpand }).getAttribute('aria-expanded')).toBe('false')
+  expect(within(pending).queryByRole('button', { name: zh.pendingApproveAction })).toBeNull()
+  fireEvent.click(within(pending).getByRole('button', { name: zh.pendingUpdatesExpand }))
+  expect(within(pending).getByText('用户偏好绿茶')).toBeTruthy()
+  expect(within(pending).getByRole('button', { name: zh.pendingApproveAction })).toBeTruthy()
 })
 
 it('exposes scope switching in owner mode and requires confirmation before downgrading another session global memory to session', async () => {
@@ -1545,14 +1574,30 @@ it('removes presenceHero, keeps tabs/choices sliding indicators + keyboard nav, 
   fireEvent.keyDown(within(tablist).getByRole('tab', { name: zh.historyTab }), { key: 'Home' })
   expect(within(tablist).getByRole('tab', { name: zh.currentTab }).getAttribute('aria-selected')).toBe('true')
 
-  // 3. Full-page memory tab keeps manual composer collapsed inline inside approved card and recent notes unfolded without <details>
+  // 3. Full-page memory tab keeps manual composer collapsed inline inside approved card and omits empty recent notes
   expect(view.container.querySelectorAll('details')).toHaveLength(0)
   expect(screen.queryByRole('region', { name: zh.manual })).toBeNull()
   expect(screen.queryByRole('textbox', { name: `${zh.manual} · ${zh.memoryText}` })).toBeNull()
   const approvedSection = screen.getByRole('region', { name: zh.approved })
   fireEvent.click(within(approvedSection).getByRole('button', { name: zh.manual }))
   expect(within(approvedSection).getByRole('textbox', { name: `${zh.manual} · ${zh.memoryText}` })).toBeTruthy()
-  expect(screen.getByRole('region', { name: zh.recent })).toBeTruthy()
+  expect(screen.queryByRole('region', { name: zh.recent })).toBeNull()
+})
+
+it('opens the owner diary from the memory workspace without requesting generation', () => {
+  const f = ownerFixture(data(false))
+  const life = lifestyleFixture()
+  const generate = vi.fn(async () => {})
+  f.props.companionActions.generateSilently = generate
+  f.props.useResource = ((address: string) => ({
+    status: 'live', value: address.includes('avenlolifestyle') ? life : data(false),
+  })) as CompanionPageProps['useResource']
+  render(<CompanionPage {...f.props} />)
+  fireEvent.click(screen.getByRole('tab', { name: zh.currentTab }))
+  fireEvent.click(screen.getByRole('button', { name: zh.viewDiary }))
+  expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
+  expect(screen.getByText(zh.lifeDiaryEmpty)).toBeTruthy()
+  expect(generate).not.toHaveBeenCalled()
 })
 
 it('reloads CompanionLifestyle via refreshKey and focuses the life sub-tab when opening lifestyle from Hero', async () => {
@@ -1573,7 +1618,7 @@ it('reloads CompanionLifestyle via refreshKey and focuses the life sub-tab when 
   })
   expect(generateSilently).toHaveBeenCalledTimes(1)
 
-  fireEvent.click(screen.getByRole('button', { name: zh.heroViewLifestyle }))
+  fireEvent.click(within(screen.getByText(zh.heroWriteDiaryDone)).getByRole('button', { name: zh.viewDiary }))
   expect(screen.getByRole('tab', { name: zh.lifeLifestyleTab }).getAttribute('aria-selected')).toBe('true')
   expect(screen.getByRole('tab', { name: zh.lifeDiaryReview }).getAttribute('aria-selected')).toBe('true')
   const firstLifeAddr = addresses.findLast(addr => addr.startsWith('dsh-resource://avenlolifestyle/'))
@@ -1595,6 +1640,7 @@ it('omits onOpenLifestyle in non-owner MemoryEntry page view so quick tasks cann
   expect(generateSilently).toHaveBeenCalledTimes(1)
   expect(screen.getByText(zh.heroWriteDiaryDone)).toBeTruthy()
   expect(screen.queryByRole('button', { name: zh.heroViewLifestyle })).toBeNull()
+  expect(screen.queryByRole('button', { name: zh.viewDiary })).toBeNull()
 })
 
 it('hides single-draft Reject when reject callback is absent and clears forget confirmation when entering edit mode', () => {
@@ -1604,7 +1650,7 @@ it('hides single-draft Reject when reject callback is absent and clears forget c
 
   expect(screen.queryByRole('button', { name: zh.digestReject })).toBeNull()
 
-  fireEvent.click(screen.getByRole('button', { name: zh.forget }))
+  requestForget()
   expect(screen.getByRole('button', { name: zh.confirmForget })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: zh.edit }))
   expect(screen.queryByRole('button', { name: zh.confirmForget })).toBeNull()
@@ -1726,13 +1772,83 @@ it('renders session escalation strip only when unacknowledged items exist and di
   expect(within(refreshedRegion).getByText(`后台构建失败${zh.escalationCountSuffix.replace('{count}', '2')}`)).toBeTruthy()
 })
 
+it('surfaces an explicit error alert when acknowledging an escalation rejects and clears it on retry', async () => {
+  const f = fixture(data(false))
+  const escalation = {
+    id: 'esc-fail-1',
+    sessionId: String(f.props.sessionId),
+    kind: 'permission-blocked',
+    title: '审批超时提醒',
+    detail: '请重新确认',
+    severity: 'warning' as const,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    occurrences: 1,
+    suspended: false,
+  }
+  let items = [escalation]
+  const listEscalations = vi.fn(async () => items)
+  const acknowledgeEscalation = vi.fn()
+    .mockRejectedValueOnce(new Error('escalation locked'))
+    .mockImplementationOnce(async (id: string) => {
+      items = items.filter(entry => entry.id !== id)
+      return true
+    })
+
+  // 1. Header/popover mode (closed popover): rejection surfaces role="alert" and keeps item for retry
+  const headerView = render(
+    <MemoryEntry
+      {...f.props}
+      listEscalations={listEscalations}
+      acknowledgeEscalation={acknowledgeEscalation}
+    />,
+  )
+  const headerRegion = await screen.findByRole('region', { name: zh.escalationRegionLabel })
+  await act(async () => {
+    fireEvent.click(within(headerRegion).getByRole('button', { name: zh.escalationAck }))
+  })
+  const headerAlert = screen.getByRole('alert')
+  expect(headerAlert.textContent).toContain(zh.reviewFailed)
+  expect(headerAlert.textContent).toContain('escalation locked')
+  expect(within(headerRegion).getByText('审批超时提醒')).toBeTruthy()
+
+  // Retry succeeds -> alert clears and escalation is removed
+  await act(async () => {
+    fireEvent.click(within(headerRegion).getByRole('button', { name: zh.escalationAck }))
+  })
+  await waitFor(() => {
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('region', { name: zh.escalationRegionLabel })).toBeNull()
+  })
+  headerView.unmount()
+
+  // 2. Full-page mode: rejection also surfaces role="alert" inside panelBody
+  items = [escalation]
+  const pageAck = vi.fn(async () => { throw new Error('gateway unavailable') })
+  render(
+    <MemoryEntry
+      {...f.props}
+      presentation="page"
+      listEscalations={listEscalations}
+      acknowledgeEscalation={pageAck}
+    />,
+  )
+  const pageRegion = await screen.findByRole('region', { name: zh.escalationRegionLabel })
+  await act(async () => {
+    fireEvent.click(within(pageRegion).getByRole('button', { name: zh.escalationAck }))
+  })
+  const pageAlert = screen.getByRole('alert')
+  expect(pageAlert.textContent).toContain(zh.reviewFailed)
+  expect(pageAlert.textContent).toContain('gateway unavailable')
+})
+
 it('dismisses MemoryEntry action alert on close button or tab switch and guards Escape during IME composition', async () => {
   const f = fixture(data(false))
   f.actions.forget.mockRejectedValueOnce(new Error('Failed to fetch'))
   render(<MemoryEntry {...f.props} />)
   fireEvent.click(screen.getByRole('button', { name: '记忆簿' }))
 
-  fireEvent.click(screen.getByRole('button', { name: zh.forget }))
+  requestForget()
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.confirmForget })) })
   const alert = screen.getByRole('alert')
   expect(alert.textContent).toContain(zh.reviewFailed)
@@ -1744,7 +1860,7 @@ it('dismisses MemoryEntry action alert on close button or tab switch and guards 
 
   // Trigger another error, then switch tab -> error banner is cleared
   f.actions.forget.mockRejectedValueOnce(new Error('NetworkError when attempting to fetch resource'))
-  fireEvent.click(screen.getByRole('button', { name: zh.forget }))
+  requestForget()
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.confirmForget })) })
   expect(screen.getByRole('alert')).toBeTruthy()
   fireEvent.click(screen.getByRole('tab', { name: zh.historyTab }))
@@ -1910,4 +2026,155 @@ it('toggles manual composer inline inside approved memories and collapses after 
   await act(async () => { fireEvent.click(within(approvedPopover).getByRole('button', { name: zh.save })) })
   expect(within(approvedPopover).queryByRole('textbox', { name: `${zh.manual} · ${zh.memoryText}` })).toBeNull()
   expect(within(approvedPopover).getByRole('button', { name: zh.manual }).getAttribute('aria-expanded')).toBe('false')
+})
+
+it('completes consecutive persona style saves when watchSettingsChanges bumps revision mid-save', async () => {
+  const value = data(false)
+  let currentPersona = structuredClone(value.persona)
+  let notifyChange: (() => void) | undefined
+  let loadingAddress: string | undefined
+  const f = ownerFixture(value)
+  const baseUseResource = (address: string) => {
+    if (address === '') return { status: 'none' as const, value: undefined, failure: undefined }
+    if (address === loadingAddress) return { status: 'loading' as const, value: undefined, failure: undefined }
+    return { status: 'live' as const, value: { ...value, persona: structuredClone(currentPersona) }, failure: undefined }
+  }
+  f.props.useResource = baseUseResource as CompanionPageProps['useResource']
+  f.props.subscribeChanges = (refresh) => { notifyChange = refresh }
+  const savePersona = vi.fn(async (update: PersonaUpdate, _expected: Pick<PersonaRecord, 'name' | 'description' | 'style'>) => {
+    const next: PersonaRecord = {
+      ...currentPersona,
+      ...(update.name === undefined ? {} : { name: update.name }),
+      ...(update.description === undefined ? {} : { description: update.description }),
+      style: { ...currentPersona.style, ...update.style },
+    }
+    currentPersona = next
+    // Simulate CompanionUiRemote calling publish() before returning the RPC response.
+    loadingAddress = 'dsh-resource://avenloowner/all/0/0/0/0/1'
+    notifyChange?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    return structuredClone(next)
+  })
+  f.props.companionActions.savePersona = savePersona
+  const view = render(<CompanionPage {...f.props} />)
+
+  const expressionTab = screen.getByRole('tab', { name: zh.companionSectionExpression })
+  fireEvent.click(expressionTab)
+  expect(expressionTab.getAttribute('aria-selected')).toBe('true')
+
+  fireEvent.click(within(screen.getByRole('radiogroup', { name: zh.length })).getByRole('radio', { name: zh.styleLong }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave }))
+  })
+
+  expect(savePersona).toHaveBeenCalledTimes(1)
+  expect(expressionTab.getAttribute('aria-selected')).toBe('true')
+  expect(screen.queryByRole('region', { name: zh.floatingSaveBarAria })).toBeNull()
+
+  loadingAddress = undefined
+  view.rerender(<CompanionPage {...f.props} />)
+
+  fireEvent.click(within(screen.getByRole('radiogroup', { name: zh.swearLevel })).getByRole('radio', { name: zh.styleSwearMid }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
+  expect(screen.queryByRole('alert')).toBeNull()
+  const dialog = screen.getByRole('dialog', { name: zh.confirmPersona })
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole('button', { name: zh.confirmSave }))
+  })
+
+  expect(savePersona).toHaveBeenCalledTimes(2)
+  expect(savePersona.mock.calls[1]?.[1].style.length).toBe('long')
+  expect(savePersona.mock.calls[1]?.[0].style?.swearLevel).toBe('mid')
+})
+
+it('recovers from a clean stale-expected draft and keeps committed state across back-to-back saves', async () => {
+  const value = data(false)
+  const staleExpected = {
+    name: value.persona.name,
+    description: value.persona.description,
+    style: { ...value.persona.style, length: 'short' as const },
+  }
+  window.sessionStorage.setItem('avenlo.companion.persona-drafts.v1', JSON.stringify({
+    version: 1,
+    identity: null,
+    style: { expected: staleExpected, value: value.persona.style, words: value.persona.style.swearWords.join('、') },
+    trait: '',
+    traitEdit: null,
+  }))
+  const f = ownerFixture(value)
+  const savePersona = vi.fn(async (update: PersonaUpdate, expected: Pick<PersonaRecord, 'name' | 'description' | 'style'>) => ({
+    ...value.persona,
+    name: update.name ?? expected.name,
+    description: update.description ?? expected.description,
+    style: { ...expected.style, ...update.style },
+  }))
+  f.props.companionActions.savePersona = savePersona
+  render(<CompanionPage {...f.props} />)
+
+  fireEvent.click(screen.getByRole('tab', { name: zh.companionSectionExpression }))
+  fireEvent.click(within(screen.getByRole('radiogroup', { name: zh.swearLevel })).getByRole('radio', { name: zh.styleSwearMid }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave }))
+  })
+  expect(savePersona).toHaveBeenCalledTimes(1)
+  expect(savePersona.mock.calls[0]?.[1].style.length).toBe('normal')
+
+  // Second save immediately while propBase still lags on the original persona.
+  fireEvent.click(within(screen.getByRole('radiogroup', { name: zh.length })).getByRole('radio', { name: zh.styleLong }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave }))
+  })
+  expect(savePersona).toHaveBeenCalledTimes(2)
+  expect(savePersona.mock.calls[1]?.[1].style.swearLevel).toBe('mid')
+  expect(savePersona.mock.calls[1]?.[0].style?.length).toBe('long')
+})
+
+it('sends empty userAddresses when saving an archetype preset over existing nicknames', async () => {
+  const value = data(false)
+  value.persona = {
+    ...value.persona,
+    style: { ...value.persona.style, userAddresses: [{ name: '老板' }] },
+  }
+  const f = ownerFixture(value)
+  const savePersona = vi.fn(async (update: PersonaUpdate) => ({
+    ...value.persona,
+    name: update.name ?? value.persona.name,
+    description: update.description ?? value.persona.description,
+    style: { ...value.persona.style, ...update.style },
+  }))
+  f.props.companionActions.savePersona = savePersona
+  render(<CompanionPage {...f.props} />)
+
+  const presetsGroup = screen.getByRole('group', { name: zh.archetypeSectionTitle })
+  fireEvent.click(within(presetsGroup).getByRole('button', { name: new RegExp(zh.archetypeArchitectName) }))
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave }))
+  })
+
+  expect(savePersona).toHaveBeenCalledTimes(1)
+  expect(savePersona.mock.calls[0]?.[0].style?.userAddresses).toEqual([])
+})
+
+it('formats byte-limit save errors in Chinese and mirrors them inside the floating save bar', async () => {
+  const f = ownerFixture(data(false))
+  f.props.companionActions.savePersona = vi.fn(async () => {
+    throw new Error('companion: persona description exceeds UTF-8 byte limit or is empty')
+  })
+  render(<CompanionPage {...f.props} />)
+
+  fireEvent.change(screen.getByRole('textbox', { name: zh.personaName }), { target: { value: '超长测试' } })
+  fireEvent.click(screen.getByRole('button', { name: zh.floatingSaveAll }))
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog', { name: zh.confirmPersona })).getByRole('button', { name: zh.confirmSave }))
+  })
+
+  const alert = screen.getByRole('alert')
+  expect(alert.textContent).toContain('2048')
+  const floatingBar = screen.getByRole('region', { name: zh.floatingSaveBarAria })
+  expect(floatingBar.textContent).toContain('2048')
 })

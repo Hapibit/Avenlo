@@ -19,7 +19,8 @@ import { NumberField, TextArea, TextField } from './LifestyleFields.tsx'
 import css from './LifestylePanels.module.css'
 import homeCss from './MemoryEntry.module.css'
 
-type PlanDraft = { expected: DayPlan | null; date: string; title: string; mood: string; items: DayPlanItem[] }
+type PlanItemDraft = { id: string; item: DayPlanItem }
+type PlanDraft = { expected: DayPlan | null; date: string; title: string; mood: string; items: PlanItemDraft[] }
 
 function PlanCard({ minute, title, day, date, kind, t, disabled, canGenerate, run, onGenerate }: {
   minute?: number | undefined
@@ -123,7 +124,12 @@ export function SchedulePane({
   const [date, setDate] = useState(() => currentDay ?? localDay())
   const [scheduleDraft, setScheduleDraft] = useState<Partial<Pick<LifeOverview['schedule'], 'wakeHour' | 'sleepHour' | 'note'>>>({})
   type Blocks = LifeOverview['schedule']['blocks']
-  type BlockRowDraft = { startText: string; endText: string; text: string }
+  type BlockRowDraft = { id: string; startText: string; endText: string; text: string }
+  const nextDraftIdRef = useRef(0)
+  const nextDraftId = (prefix: string): string => {
+    nextDraftIdRef.current += 1
+    return `${prefix}-${nextDraftIdRef.current}`
+  }
   const [blockDraft, setBlockDraft] = useState<{ previous: Blocks; rows: BlockRowDraft[] } | null>(null)
   const [settingsDraft, setSettingsDraft] = useState<Partial<LifeSettings>>({})
   const [plan, setPlan] = useState<PlanDraft | null>(null)
@@ -155,12 +161,21 @@ export function SchedulePane({
   if (!life) return null
   const today = currentDay ?? life.today?.date ?? localDay(), tomorrow = shiftDay(today, 1)
   const schedule = { ...life.schedule, ...scheduleDraft }, settings = { ...life.settings, ...settingsDraft }
-  const toBlockRows = (list: Blocks): BlockRowDraft[] => list.map(block => ({
-    startText: formatScheduleHour(block.start),
-    endText: formatScheduleHour(block.end),
-    text: block.text,
-  }))
-  const blockRows = blockDraft?.rows ?? toBlockRows(schedule.blocks)
+  const toSavedBlockRows = (list: Blocks): BlockRowDraft[] => {
+    const counts = new Map<string, number>()
+    return list.map((block) => {
+      const base = `${block.start}|${block.end}|${block.text}`
+      const occurrence = (counts.get(base) ?? 0) + 1
+      counts.set(base, occurrence)
+      return {
+        id: `saved:${base}:${occurrence}`,
+        startText: formatScheduleHour(block.start),
+        endText: formatScheduleHour(block.end),
+        text: block.text,
+      }
+    })
+  }
+  const blockRows = blockDraft?.rows ?? toSavedBlockRows(schedule.blocks)
   const parsedRows = blockRows.map((row, index) => {
     const start = parseScheduleHour(row.startText, false)
     const end = parseScheduleHour(row.endText, true)
@@ -196,24 +211,30 @@ export function SchedulePane({
   const editBlockRows = (edit: (list: BlockRowDraft[]) => BlockRowDraft[]) => {
     setBlockDraft(draft => ({
       previous: draft?.previous ?? schedule.blocks,
-      rows: edit(draft?.rows ?? toBlockRows(schedule.blocks)),
+      rows: edit(draft?.rows ?? toSavedBlockRows(schedule.blocks)),
     }))
   }
-  const patchBlockRow = (index: number, patch: Partial<BlockRowDraft>) => {
-    editBlockRows(list => list.map((row, current) => current === index ? { ...row, ...patch } : row))
+  const patchBlockRow = (id: string, patch: Partial<Omit<BlockRowDraft, 'id'>>) => {
+    editBlockRows(list => list.map(row => row.id === id ? { ...row, ...patch } : row))
   }
   const setSetting = <K extends keyof LifeSettings>(key: K, value: LifeSettings[K]) => {
     setSettingsDraft(previous => ({ ...previous, [key]: value }))
   }
-  const setItem = (index: number, key: keyof DayPlanItem, value: string) => {
+  const setItem = (id: string, key: keyof DayPlanItem, value: string) => {
     setPlan(previous => previous && ({
       ...previous,
-      items: previous.items.map((item, i) => i === index ? { ...item, [key]: value } : item),
+      items: previous.items.map(entry => entry.id === id ? { ...entry, item: { ...entry.item, [key]: value } } : entry),
     }))
   }
   const autoActive = hasScheduler
     ? life.settings.autoScheduleEnabled !== false
     : life.settings.autoScheduleEnabled === true
+  const settingsDirty = Object.keys(settingsDraft).length > 0
+  const scheduleDirty = Object.keys(scheduleDraft).length > 0 || blockDraft !== null
+  const anyRoutineDirty = settingsDirty || scheduleDirty
+  const saveRoutineDisabled = disabled
+    || !anyRoutineDirty
+    || (scheduleDirty && (invalidTimeBlocks || hasIncompleteText))
   return <div className={css.pane}>
     {onGenerate && !canGenerate && <p className={css.inlineHint}>{t('lifeChooseSession')}</p>}
     <div className={css.planOverview}>
@@ -246,17 +267,11 @@ export function SchedulePane({
           onChange={(value) => { setSetting('dayplanHour', value) }}
         />
       </div>
-      {!autoActive && <p className={css.inlineHint}>{t('lifeNoSchedulerHint')}</p>}
-      <div className={css.footerRow}>
-        <Button
-          variant="outline"
-          disabled={disabled || Object.keys(settingsDraft).length === 0}
-          title={Object.keys(settingsDraft).length === 0 ? t('lifeModifyToSaveHint') : undefined}
-          onClick={() => { run(signal => onLife({ kind: 'settings', settings: settingsDraft }, signal), false, () => { setSettingsDraft({}) }) }}
-        >
-          {t('lifeSaveScheduleSettings')}
-        </Button>
-      </div>
+      {!autoActive && (
+        <p className={css.inlineHint}>
+          {t(hasScheduler ? 'lifeAutoSchedulePausedHint' : 'lifeNoSchedulerHint')}
+        </p>
+      )}
       <div className={css.groupDivider} aria-hidden="true" />
       <div className={css.fieldGrid}>
         <NumberField label={t('lifeWakeHour')} min={0} max={23} value={schedule.wakeHour} disabled={disabled} onChange={(value) => { setScheduleDraft(previous => ({ ...previous, wakeHour: value })) }} />
@@ -275,6 +290,7 @@ export function SchedulePane({
             onClick={() => {
               const nextSlot = nextFreeScheduleSlot(scheduledRanges, schedule.wakeHour)
               editBlockRows(list => [...list, {
+                id: nextDraftId('block'),
                 startText: formatScheduleHour(nextSlot.start),
                 endText: formatScheduleHour(nextSlot.end),
                 text: nextSlot.text,
@@ -293,11 +309,10 @@ export function SchedulePane({
               <span>{t('lifePlanActivity')}</span>
               <span />
             </div>
-            {/* biome-ignore lint/suspicious/noArrayIndexKey: schedule draft blocks are indexed positionally during editing. */}
             {parsedRows.map(({ row, validTimeRange, validText }, index) => {
               const rowInvalid = !validTimeRange || overlappingRows.has(index)
               return (
-                <div className={css.blockRow} key={index} data-invalid={rowInvalid ? 'true' : undefined}>
+                <div className={css.blockRow} key={row.id} data-invalid={rowInvalid ? 'true' : undefined}>
                   <Input
                     className={`${homeCss.homeInput ?? ''} ${homeCss.numberInput ?? ''} ${css.blockTimeInput ?? ''}`}
                     type="text"
@@ -308,7 +323,7 @@ export function SchedulePane({
                     aria-invalid={rowInvalid || undefined}
                     value={row.startText}
                     disabled={disabled}
-                    onChange={(event) => { patchBlockRow(index, { startText: event.currentTarget.value }) }}
+                    onChange={(event) => { patchBlockRow(row.id, { startText: event.currentTarget.value }) }}
                   />
                   <Input
                     className={`${homeCss.homeInput ?? ''} ${homeCss.numberInput ?? ''} ${css.blockTimeInput ?? ''}`}
@@ -320,7 +335,7 @@ export function SchedulePane({
                     aria-invalid={rowInvalid || undefined}
                     value={row.endText}
                     disabled={disabled}
-                    onChange={(event) => { patchBlockRow(index, { endText: event.currentTarget.value }) }}
+                    onChange={(event) => { patchBlockRow(row.id, { endText: event.currentTarget.value }) }}
                   />
                   <Input
                     className={`${homeCss.homeInput ?? ''} ${css.blockActivityInput ?? ''}`}
@@ -331,14 +346,14 @@ export function SchedulePane({
                     aria-invalid={(row.text.length > 0 && !validText) || undefined}
                     value={row.text}
                     disabled={disabled}
-                    onChange={(event) => { patchBlockRow(index, { text: event.currentTarget.value }) }}
+                    onChange={(event) => { patchBlockRow(row.id, { text: event.currentTarget.value }) }}
                   />
                   <Button
                     size="sm"
                     variant="ghost"
                     className={`${css.compactAction} ${css.dangerAction}`}
                     disabled={disabled}
-                    onClick={() => { editBlockRows(list => list.filter((_, current) => current !== index)) }}
+                    onClick={() => { editBlockRows(list => list.filter(current => current.id !== row.id)) }}
                   >
                     {t('lifeRemove')}
                   </Button>
@@ -350,15 +365,53 @@ export function SchedulePane({
         {invalidTimeBlocks && <p role="alert" className={css.alertText}>{t('lifeInvalidScheduleBlock')}</p>}
       </div>
       <div className={css.footerRow}>
+        {anyRoutineDirty && (
+          <>
+            <span className={css.dirtyStatus}>{t('lifeUnsavedChanges')}</span>
+            <Button
+              variant="ghost"
+              disabled={disabled}
+              onClick={() => {
+                setSettingsDraft({})
+                setScheduleDraft({})
+                setBlockDraft(null)
+              }}
+            >
+              {t('lifeDiscardChanges')}
+            </Button>
+          </>
+        )}
         <Button
           variant="primary"
-          disabled={disabled || invalidTimeBlocks || hasIncompleteText || (Object.keys(scheduleDraft).length === 0 && blockDraft === null)}
-          title={invalidTimeBlocks ? t('lifeInvalidScheduleBlock') : (Object.keys(scheduleDraft).length === 0 && blockDraft === null) ? t('lifeScheduleModifyToSaveHint') : undefined}
+          disabled={saveRoutineDisabled}
+          title={scheduleDirty && invalidTimeBlocks
+            ? t('lifeInvalidScheduleBlock')
+            : !anyRoutineDirty
+              ? t('lifeScheduleModifyToSaveHint')
+              : undefined}
           onClick={() => {
-            run(signal => onLife({
-              kind: 'schedule', wakeHour: schedule.wakeHour, sleepHour: schedule.sleepHour, note: schedule.note,
-              ...(blockDraft === null ? {} : { blocks: validBlocks, expectedBlocks: blockDraft.previous }),
-            }, signal), false, () => { setScheduleDraft({}); setBlockDraft(null) })
+            const pendingSettings = settingsDirty ? { ...settingsDraft } : null
+            const pendingSchedule = scheduleDirty
+              ? {
+                wakeHour: schedule.wakeHour,
+                sleepHour: schedule.sleepHour,
+                note: schedule.note,
+                ...(blockDraft === null ? {} : { blocks: validBlocks, expectedBlocks: blockDraft.previous }),
+              }
+              : null
+            run(async (signal) => {
+              if (pendingSettings !== null) {
+                await onLife({ kind: 'settings', settings: pendingSettings }, signal)
+                if (!signal.aborted) setSettingsDraft({})
+              }
+              if (pendingSchedule !== null) {
+                await onLife({ kind: 'schedule', ...pendingSchedule }, signal)
+                if (!signal.aborted) {
+                  setScheduleDraft({})
+                  setBlockDraft(null)
+                }
+              }
+            })
           }}
         >
           {t('lifeSaveSchedule')}
@@ -381,7 +434,13 @@ export function SchedulePane({
           <Button variant="outline" disabled={disabled || !date} onClick={() => { const targetDate = date; run(async (signal) => {
             if (!readDayPlan) throw new Error(t('lifeReadFailed'))
             const baseline = structuredClone(await readDayPlan(targetDate, signal))
-            if (!signal.aborted) setPlan({ date: targetDate, expected: baseline, title: baseline?.title ?? '', mood: baseline?.mood ?? '', items: baseline?.items.map(item => ({ ...item })) ?? [] })
+            if (!signal.aborted) setPlan({
+              date: targetDate,
+              expected: baseline,
+              title: baseline?.title ?? '',
+              mood: baseline?.mood ?? '',
+              items: baseline?.items.map(item => ({ id: nextDraftId('plan'), item: { ...item } })) ?? [],
+            })
           }, false, undefined, true) }}>{t('lifeEditSelectedPlan')}</Button>
           {onGenerate && <Button variant="outline" disabled={disabled || !canGenerate || !date || !settings.dayplanEnabled} onClick={() => { run(signal => onGenerate('dayplan', date, signal), true) }}>{t('lifeGenerateSelected')}</Button>}
         </div>
@@ -394,24 +453,23 @@ export function SchedulePane({
         </div>
         <div className={css.sectionHead}><h3>{t('lifePlanItems')}</h3></div>
         <p className={css.paneHint}>{t('lifePlanTimeHint')}</p>
-        {/* biome-ignore lint/suspicious/noArrayIndexKey: manual plan draft segments are indexed positionally during editing. */}
-        {plan.items.map((item, index) => <div className={css.segment} key={index}>
+        {plan.items.map((entry, index) => <div className={css.segment} key={entry.id}>
           <div className={css.segmentFields}>
             {([['start', 'lifePlanStart'], ['end', 'lifePlanEnd'], ['activity', 'lifePlanActivity'], ['location', 'lifePlanLocation'], ['detail', 'lifePlanDetail'], ['with', 'lifePlanWith']] as const).map(([field, label]) =>
-              <TextField key={field} label={`${t(label)} ${index + 1}`} value={item[field]} disabled={disabled} onChange={(value) => { setItem(index, field, value) }} />)}
+              <TextField key={field} label={`${t(label)} ${index + 1}`} value={entry.item[field]} disabled={disabled} onChange={(value) => { setItem(entry.id, field, value) }} />)}
           </div>
-          {!validPlanItem(item) && <p className={css.paneHint} role="alert">{t('lifePlanSegmentInvalid')}</p>}
-          <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setPlan({ ...plan, items: plan.items.filter((_, i) => i !== index) }) }}>{t('lifeRemoveSegment')} {index + 1}</Button>
+          {!validPlanItem(entry.item) && <p className={css.paneHint} role="alert">{t('lifePlanSegmentInvalid')}</p>}
+          <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setPlan({ ...plan, items: plan.items.filter(current => current.id !== entry.id) }) }}>{t('lifeRemoveSegment')} {index + 1}</Button>
         </div>)}
         <div className={css.editorActions}>
-          <Button variant="outline" disabled={disabled} onClick={() => { setPlan({ ...plan, items: [...plan.items, { start: '', end: '', activity: '', location: '', detail: '', with: '' }] }) }}>{t('lifeAddSegment')}</Button>
-          <Button variant="primary" disabled={disabled || !plan.date || plan.items.length === 0 || plan.items.some(item => !validPlanItem(item))}
+          <Button variant="outline" disabled={disabled} onClick={() => { setPlan({ ...plan, items: [...plan.items, { id: nextDraftId('plan'), item: { start: '', end: '', activity: '', location: '', detail: '', with: '' } }] }) }}>{t('lifeAddSegment')}</Button>
+          <Button variant="primary" disabled={disabled || !plan.date || plan.items.length === 0 || plan.items.some(entry => !validPlanItem(entry.item))}
             onClick={() => {
               const clearStaleHint = plan.expected !== null
                 && plan.expected.hint.trim().length > 0
                 && plan.expected.source !== 'owner-ui'
               run(signal => onLife({
-                kind: 'dayplan', expected: plan.expected, date: plan.date, title: plan.title.trim(), mood: plan.mood, items: plan.items,
+                kind: 'dayplan', expected: plan.expected, date: plan.date, title: plan.title.trim(), mood: plan.mood, items: plan.items.map(entry => entry.item),
                 ...(clearStaleHint ? { hint: '' } : {}),
               }, signal), false, () => { setPlan(null) })
             }}>{t('lifeSavePlan')}</Button>

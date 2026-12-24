@@ -181,7 +181,7 @@ export function CompanionPage({
       {...actionSessionId === undefined ? {} : { actionSessionId }}
       {...sessionOptions.length > 0 ? { sessionOptions } : {}}
       {...actionWorkspaceId === undefined ? {} : { actionWorkspaceId }}
-      {...actionSessionId === undefined || requestReview === undefined ? {} : { requestReview }}
+      {...requestReview === undefined ? {} : { requestReview }}
       {...verifyLedger === undefined ? {} : { verifyLedger }}
       {...inspectHealth === undefined ? {} : { inspectHealth }}
       {...runDreamHygiene === undefined ? {} : { runDreamHygiene }}

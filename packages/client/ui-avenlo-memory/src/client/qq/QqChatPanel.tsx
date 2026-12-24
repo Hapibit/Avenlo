@@ -1,0 +1,649 @@
+import type React from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
+import { HomeCard } from '../HomeCard.tsx'
+import { translateQqErrorCode, type QqLocale } from './locales.ts'
+import {
+  createQqChatTranslator,
+  formatQqChatTime,
+  translateTestPushReason,
+} from './qq-chat-locales.ts'
+import type {
+  QqChatMessageItem,
+  QqCompanionUiRemote,
+  QqContactTrustStatus,
+  QqConversationSummary,
+  QqGatewayStatus,
+  QqTestPushReceipt,
+} from './qq-contract.ts'
+import chatCss from './QqChatPanel.module.css'
+import qqCss from './QqCompanionPane.module.css'
+
+const MESSAGE_FETCH_LIMIT = 60
+
+function SelectChevron(): React.JSX.Element {
+  return (
+    <svg
+      className={chatCss.selectChevron}
+      width={12}
+      height={12}
+      viewBox="0 0 12 12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 4.5L6 7.5L9 4.5" />
+    </svg>
+  )
+}
+
+function normalizeTrustValue(raw: string): QqContactTrustStatus | null {
+  if (raw === 'known' || raw === 'allowlisted' || raw === 'blocked') return raw
+  return null
+}
+
+/** Props accepted by `QqChatPanel`. */
+export interface QqChatPanelProps {
+  readonly panelId: string
+  readonly tabId: string
+  readonly remote?: QqCompanionUiRemote | undefined
+  readonly locale: QqLocale
+  readonly gatewayStatus: QqGatewayStatus
+  readonly isLoggedIn: boolean
+}
+
+/**
+ * Render the 2-pane QQ Chats & Contacts workbench: contact/group sync, trust controls,
+ * recent message thread with quote previews, direct message composer, and owner test push.
+ * @param props - Tabpanel IDs, Remote bridge, locale, gateway status, and login flag.
+ * @returns Chats and contacts tabpanel element.
+ */
+export function QqChatPanel(props: QqChatPanelProps): React.JSX.Element {
+  const { panelId, tabId, remote, locale, gatewayStatus, isLoggedIn } = props
+  const copy = useMemo(() => createQqChatTranslator(locale), [locale])
+  const searchInputId = useId()
+  const composerInputId = useId()
+
+  const [conversations, setConversations] = useState<readonly QqConversationSummary[]>([])
+  const [selectedScopeKey, setSelectedScopeKey] = useState<string | null>(null)
+  const [messages, setMessages] = useState<readonly QqChatMessageItem[]>([])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [syncCounts, setSyncCounts] = useState<{ readonly friends: number; readonly groups: number } | null>(null)
+  const [loadingConversations, setLoadingConversations] = useState(false)
+  const [loadingMessages, setLoadingMessages] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [testingPush, setTestingPush] = useState(false)
+  const [busyTrustScopes, setBusyTrustScopes] = useState<ReadonlySet<string>>(() => new Set())
+  const [composerText, setComposerText] = useState('')
+  const [errorText, setErrorText] = useState<string | null>(null)
+  const [statusBanner, setStatusBanner] = useState<string | null>(null)
+  const [testPushReceipt, setTestPushReceipt] = useState<QqTestPushReceipt | null>(null)
+
+  const mountedRef = useRef(true)
+  const convoReqSeq = useRef(0)
+  const msgReqSeq = useRef(0)
+  const syncingRef = useRef(false)
+  const sendingRef = useRef(false)
+  const testingPushRef = useRef(false)
+  const busyTrustRef = useRef<Set<string>>(new Set())
+  const composingRef = useRef(false)
+  const selectedScopeKeyRef = useRef<string | null>(null)
+  selectedScopeKeyRef.current = selectedScopeKey
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const selectScopeKey = useCallback((nextScope: string | null): void => {
+    selectedScopeKeyRef.current = nextScope
+    setSelectedScopeKey(nextScope)
+  }, [])
+
+  const applyConversations = useCallback((nextList: readonly QqConversationSummary[]): void => {
+    setConversations(nextList)
+    setSelectedScopeKey((prev) => {
+      const next = prev && nextList.some(item => item.scopeKey === prev)
+        ? prev
+        : (nextList[0]?.scopeKey ?? null)
+      selectedScopeKeyRef.current = next
+      return next
+    })
+  }, [])
+
+  const loadConversations = useCallback(async (): Promise<void> => {
+    if (!remote) return
+    const seq = ++convoReqSeq.current
+    setLoadingConversations(true)
+    try {
+      const res = await remote.listConversations()
+      if (!mountedRef.current || seq !== convoReqSeq.current) return
+      if (res.ok) {
+        applyConversations(res.value)
+        setErrorText(null)
+      } else {
+        setErrorText(translateQqErrorCode(res.message || res.code, locale))
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current || seq !== convoReqSeq.current) return
+      const raw = err instanceof Error ? err.message : 'qq.err.chat_load_failed'
+      setErrorText(translateQqErrorCode(raw, locale))
+    } finally {
+      if (mountedRef.current && seq === convoReqSeq.current) setLoadingConversations(false)
+    }
+  }, [remote, locale, applyConversations])
+
+  const loadMessages = useCallback(async (scopeKey: string): Promise<void> => {
+    if (!remote) return
+    const seq = ++msgReqSeq.current
+    setLoadingMessages(true)
+    try {
+      const res = await remote.listMessages({ scopeKey, limit: MESSAGE_FETCH_LIMIT })
+      if (!mountedRef.current || seq !== msgReqSeq.current) return
+      if (res.ok) {
+        setMessages(res.value)
+        setErrorText(null)
+      } else {
+        setErrorText(translateQqErrorCode(res.message || res.code, locale))
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current || seq !== msgReqSeq.current) return
+      const raw = err instanceof Error ? err.message : 'qq.err.chat_messages_failed'
+      setErrorText(translateQqErrorCode(raw, locale))
+    } finally {
+      if (mountedRef.current && seq === msgReqSeq.current) setLoadingMessages(false)
+    }
+  }, [remote, locale])
+
+  useEffect(() => {
+    void loadConversations()
+  }, [loadConversations])
+
+  useEffect(() => {
+    if (!selectedScopeKey) {
+      setMessages([])
+      return
+    }
+    void loadMessages(selectedScopeKey)
+  }, [selectedScopeKey, loadMessages])
+
+  const selectedConversation = useMemo(
+    () => conversations.find(item => item.scopeKey === selectedScopeKey) ?? null,
+    [conversations, selectedScopeKey],
+  )
+
+  const filteredConversations = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return conversations
+    return conversations.filter(item =>
+      item.displayName.toLowerCase().includes(q)
+      || item.targetId.toLowerCase().includes(q)
+      || item.lastMessage.toLowerCase().includes(q),
+    )
+  }, [conversations, searchQuery])
+
+  const derivedCounts = useMemo(() => {
+    if (syncCounts) return syncCounts
+    let friends = 0
+    let groups = 0
+    for (const item of conversations) {
+      if (item.targetType === 'group') groups += 1
+      else friends += 1
+    }
+    return { friends, groups }
+  }, [syncCounts, conversations])
+
+  const handleSyncContacts = async (): Promise<void> => {
+    if (!remote || syncingRef.current) return
+    syncingRef.current = true
+    setSyncing(true)
+    setErrorText(null)
+    try {
+      const res = await remote.syncContacts()
+      if (!mountedRef.current) return
+      if (res.ok) {
+        setSyncCounts({ friends: res.value.friendsCount, groups: res.value.groupsCount })
+        applyConversations(res.value.conversations)
+        setStatusBanner(copy.syncSuccessStatus(res.value.friendsCount, res.value.groupsCount))
+      } else {
+        setErrorText(translateQqErrorCode(res.message || res.code, locale))
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return
+      const raw = err instanceof Error ? err.message : 'qq.err.chat_sync_failed'
+      setErrorText(translateQqErrorCode(raw, locale))
+    } finally {
+      syncingRef.current = false
+      if (mountedRef.current) setSyncing(false)
+    }
+  }
+
+  const handleRefreshActive = (): void => {
+    void loadConversations()
+    if (selectedScopeKey) void loadMessages(selectedScopeKey)
+  }
+
+  const handleTrustChange = async (item: QqConversationSummary, nextStatus: QqContactTrustStatus): Promise<void> => {
+    if (!remote || busyTrustRef.current.has(item.scopeKey) || item.trustStatus === nextStatus) return
+    busyTrustRef.current.add(item.scopeKey)
+    setBusyTrustScopes(new Set(busyTrustRef.current))
+    setErrorText(null)
+    try {
+      const res = await remote.setContactTrust({ scopeKey: item.scopeKey, trustStatus: nextStatus })
+      if (!mountedRef.current) return
+      if (res.ok) {
+        setConversations(prev =>
+          prev.map(row => (row.scopeKey === res.value.scopeKey ? { ...row, trustStatus: res.value.trustStatus } : row)),
+        )
+        setStatusBanner(copy.trustUpdatedStatus(item.displayName, copy.trustLabel(res.value.trustStatus)))
+      } else {
+        setErrorText(translateQqErrorCode(res.message || res.code, locale))
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return
+      const raw = err instanceof Error ? err.message : 'qq.err.chat_trust_failed'
+      setErrorText(translateQqErrorCode(raw, locale))
+    } finally {
+      busyTrustRef.current.delete(item.scopeKey)
+      if (mountedRef.current) setBusyTrustScopes(new Set(busyTrustRef.current))
+    }
+  }
+
+  const handleTestPush = async (): Promise<void> => {
+    if (!remote || testingPushRef.current) return
+    testingPushRef.current = true
+    setTestingPush(true)
+    setErrorText(null)
+    try {
+      const res = await remote.pushTestNudge()
+      if (!mountedRef.current) return
+      if (res.ok) {
+        setTestPushReceipt(res.value)
+      } else {
+        setErrorText(translateQqErrorCode(res.message || res.code, locale))
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return
+      const raw = err instanceof Error ? err.message : 'qq.err.chat_nudge_failed'
+      setErrorText(translateQqErrorCode(raw, locale))
+    } finally {
+      testingPushRef.current = false
+      if (mountedRef.current) setTestingPush(false)
+    }
+  }
+
+  const sendDraftMessage = async (): Promise<void> => {
+    if (composingRef.current || !remote || !selectedConversation || sendingRef.current) return
+    const clean = composerText.trim()
+    if (!clean) return
+
+    const targetConversation = selectedConversation
+    sendingRef.current = true
+    setSending(true)
+    setErrorText(null)
+    try {
+      const res = await remote.sendManualMessage({
+        targetType: targetConversation.targetType,
+        targetId: targetConversation.targetId,
+        text: clean,
+      })
+      if (!mountedRef.current) return
+      if (res.ok) {
+        setComposerText('')
+        const sentItem: QqChatMessageItem = {
+          id: res.value.messageId,
+          scopeKey: res.value.scopeKey,
+          direction: 'out',
+          senderId: 'self',
+          senderName: copy.selfSenderFallback,
+          text: clean,
+          createdAt: res.value.sentAt,
+        }
+        if (selectedScopeKeyRef.current === res.value.scopeKey) {
+          setMessages(prev => (prev.some(m => m.id === sentItem.id) ? prev : [...prev, sentItem]))
+        }
+        setConversations(prev =>
+          prev.map(row => (row.scopeKey === targetConversation.scopeKey
+            ? { ...row, lastMessage: clean, lastAt: res.value.sentAt, messageCount: row.messageCount + 1 }
+            : row)),
+        )
+        setStatusBanner(copy.sendSuccessStatus(targetConversation.displayName))
+      } else {
+        setErrorText(translateQqErrorCode(res.message || res.code, locale))
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return
+      const raw = err instanceof Error ? err.message : 'qq.err.chat_send_failed'
+      setErrorText(translateQqErrorCode(raw, locale))
+    } finally {
+      sendingRef.current = false
+      if (mountedRef.current) setSending(false)
+    }
+  }
+
+  const submitManualMessage = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    void sendDraftMessage()
+  }
+
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key !== 'Enter') return
+    if (isImeComposing(event) || composingRef.current) {
+      event.preventDefault()
+      return
+    }
+    if (!event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault()
+      void sendDraftMessage()
+    }
+  }
+
+  const gatewayDisconnected = gatewayStatus !== 'connected' && !isLoggedIn
+  const testPushText = testPushReceipt
+    ? (testPushReceipt.delivered
+      ? copy.testPushDelivered(testPushReceipt.targetQq, formatQqChatTime(testPushReceipt.sentAt))
+      : copy.testPushSkipped(
+        translateTestPushReason(testPushReceipt.reason, locale),
+        formatQqChatTime(testPushReceipt.sentAt),
+      ))
+    : null
+
+  return (
+    <div id={panelId} role="tabpanel" aria-labelledby={tabId} className={chatCss.chatHost}>
+      <HomeCard
+        {...(chatCss.chatCard ? { className: chatCss.chatCard } : {})}
+        title={copy.cardTitle}
+        subtitle={copy.cardSubtitle}
+        extra={(
+          <span className={chatCss.cardHeaderActions}>
+            <span className={chatCss.railSummary}>
+              {copy.syncedSummary(derivedCounts.friends, derivedCounts.groups)}
+            </span>
+          </span>
+        )}
+      >
+        {(gatewayDisconnected || statusBanner || errorText) && (
+          <div className={chatCss.bannerArea}>
+            {gatewayDisconnected && (
+              <p className={chatCss.statusStrip} data-tone="warning">
+                <span>{copy.gatewayDisconnectedBanner}</span>
+              </p>
+            )}
+            {statusBanner && (
+              <p role="status" className={chatCss.statusStrip} data-tone="success">
+                <span>{statusBanner}</span>
+              </p>
+            )}
+            {errorText && (
+              <p role="alert" className={qqCss.errorCallout}>
+                {errorText}
+              </p>
+            )}
+          </div>
+        )}
+
+        <div className={chatCss.splitPane}>
+          <div className={chatCss.contactsRail}>
+            <div className={chatCss.railToolbar}>
+              <div className={chatCss.railHeaderRow}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!remote || syncing}
+                  onClick={() => { void handleSyncContacts() }}
+                >
+                  {syncing ? copy.syncingButton : copy.syncButton}
+                </Button>
+                <span className={chatCss.railSummary}>
+                  {copy.conversationCount(conversations.length)}
+                </span>
+              </div>
+
+              <div role="search" className={chatCss.searchForm}>
+                <label htmlFor={searchInputId} className={qqCss.srOnly}>{copy.searchLabel}</label>
+                <input
+                  id={searchInputId}
+                  type="search"
+                  className={chatCss.searchInput}
+                  placeholder={copy.searchPlaceholder}
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={searchQuery}
+                  onChange={(e) => { setSearchQuery(e.currentTarget.value) }}
+                />
+              </div>
+            </div>
+
+            {loadingConversations && conversations.length === 0 ? (
+              <div className={chatCss.railEmpty}>
+                <p className={chatCss.railEmptyCopy}>{copy.loadingConversations}</p>
+              </div>
+            ) : conversations.length === 0 ? (
+              <div className={chatCss.railEmpty}>
+                <h3 className={chatCss.railEmptyTitle}>
+                  {gatewayDisconnected ? copy.emptyNotConnectedTitle : copy.emptyNoConversationsTitle}
+                </h3>
+                <p className={chatCss.railEmptyCopy}>
+                  {gatewayDisconnected ? copy.emptyNotConnectedBody : copy.emptyNoConversationsBody}
+                </p>
+              </div>
+            ) : filteredConversations.length === 0 ? (
+              <div className={chatCss.railEmpty}>
+                <p className={chatCss.railEmptyCopy}>{copy.emptySearchBody}</p>
+                <Button size="sm" variant="outline" onClick={() => { setSearchQuery('') }}>
+                  {copy.clearSearchButton}
+                </Button>
+              </div>
+            ) : (
+              <ul className={chatCss.conversationList} role="list" aria-label={copy.contactsListAria}>
+                {filteredConversations.map((item) => {
+                  const selected = item.scopeKey === selectedScopeKey
+                  const trustBusy = busyTrustScopes.has(item.scopeKey)
+                  const timeLabel = formatQqChatTime(item.lastAt)
+                  return (
+                    <li
+                      key={item.scopeKey}
+                      className={chatCss.conversationItem}
+                      data-selected={selected ? 'true' : 'false'}
+                    >
+                      <button
+                        type="button"
+                        className={chatCss.conversationTrigger}
+                        aria-pressed={selected}
+                        onClick={() => { selectScopeKey(item.scopeKey) }}
+                      >
+                        <span className={chatCss.conversationTopRow}>
+                          <span className={chatCss.conversationName} title={item.displayName}>
+                            {item.displayName}
+                          </span>
+                          {timeLabel && <span className={chatCss.conversationTime}>{timeLabel}</span>}
+                        </span>
+                        <span className={chatCss.dotMeta}>
+                          <span>{item.targetType === 'group' ? copy.targetGroup : copy.targetPrivate}</span>
+                          {item.isOwner === true && <span className={chatCss.ownerInk}>{copy.ownerMarker}</span>}
+                          {item.messageCount > 0 && <span>{copy.messageCountMeta(item.messageCount)}</span>}
+                        </span>
+                        <span className={chatCss.conversationPreview} title={item.lastMessage || copy.noPreviewMessage}>
+                          {item.lastMessage || copy.noPreviewMessage}
+                        </span>
+                      </button>
+
+                      <div className={chatCss.conversationControls}>
+                        <span className={chatCss.selectWrap}>
+                          <select
+                            className={chatCss.trustSelect}
+                            aria-label={copy.trustSelectAria(item.displayName)}
+                            data-trust={item.trustStatus}
+                            value={item.trustStatus}
+                            disabled={!remote || trustBusy || item.isOwner === true}
+                            onChange={(e) => {
+                              const next = normalizeTrustValue(e.currentTarget.value)
+                              if (next) void handleTrustChange(item, next)
+                            }}
+                          >
+                            <option value="known">{copy.trustKnown}</option>
+                            <option value="allowlisted">{copy.trustAllowlisted}</option>
+                            <option value="blocked">{copy.trustBlocked}</option>
+                          </select>
+                          <SelectChevron />
+                        </span>
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+
+          <div className={chatCss.threadPane} role="region" aria-label={copy.messagesRegionLabel}>
+            <div className={chatCss.threadHeader}>
+              <div className={chatCss.threadIdentity}>
+                <h3 className={chatCss.threadTitle}>
+                  {selectedConversation ? selectedConversation.displayName : copy.messagesRegionLabel}
+                </h3>
+                {selectedConversation && (
+                  <div className={chatCss.dotMeta}>
+                    <span>
+                      {selectedConversation.targetType === 'group' ? copy.targetGroup : copy.targetPrivate}
+                    </span>
+                    {selectedConversation.isOwner === true && (
+                      <span className={chatCss.ownerInk}>{copy.ownerMarker}</span>
+                    )}
+                    {selectedConversation.trustStatus !== 'known' && (
+                      <span className={selectedConversation.trustStatus === 'blocked' ? chatCss.blockedInk : undefined}>
+                        {copy.trustLabel(selectedConversation.trustStatus)}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className={chatCss.threadActions}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={chatCss.threadActionBtn}
+                  disabled={!remote || loadingConversations || loadingMessages}
+                  onClick={handleRefreshActive}
+                >
+                  {loadingMessages ? copy.refreshingButton : copy.refreshButton}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={chatCss.threadActionBtn}
+                  disabled={!remote || testingPush}
+                  onClick={() => { void handleTestPush() }}
+                >
+                  {testingPush ? copy.testPushingButton : copy.testPushButton}
+                </Button>
+              </div>
+            </div>
+
+            {testPushText && testPushReceipt && (
+              <div className={chatCss.threadInlineNotice}>
+                <p
+                  role="status"
+                  className={chatCss.statusStrip}
+                  data-tone={testPushReceipt.delivered ? 'success' : 'warning'}
+                >
+                  <span>{testPushText}</span>
+                </p>
+              </div>
+            )}
+
+            {selectedConversation?.trustStatus === 'blocked' && (
+              <div className={chatCss.threadInlineNotice}>
+                <p className={chatCss.statusStrip} data-tone="warning">
+                  <span>{copy.blockedContactHint}</span>
+                </p>
+              </div>
+            )}
+
+            <div className={chatCss.messageScroll}>
+              {!selectedConversation ? (
+                <div className={chatCss.threadEmpty}>
+                  <p>{gatewayDisconnected ? copy.emptyNotConnectedBody : copy.emptySelectConversation}</p>
+                </div>
+              ) : loadingMessages && messages.length === 0 ? (
+                <div className={chatCss.threadEmpty}>
+                  <p>{copy.loadingMessages}</p>
+                </div>
+              ) : messages.length === 0 ? (
+                <div className={chatCss.threadEmpty}>
+                  <p>{copy.emptyMessagesNote}</p>
+                </div>
+              ) : (
+                <ol className={chatCss.messageList} aria-label={copy.messagesListAria}>
+                  {messages.map((msg) => {
+                    const sender = msg.senderName.trim()
+                      || (msg.direction === 'out' ? copy.selfSenderFallback : copy.peerSenderFallback)
+                    const clock = formatQqChatTime(msg.createdAt)
+                    const quote = msg.quoteText?.trim()
+                    return (
+                      <li
+                        key={msg.id}
+                        className={chatCss.messageItem}
+                        data-direction={msg.direction}
+                      >
+                        <div className={chatCss.messageMeta}>
+                          <span>{sender}</span>
+                          {clock && <span>{clock}</span>}
+                        </div>
+                        <div className={chatCss.messageBubble}>
+                          {quote && (
+                            <blockquote className={chatCss.quoteBlock}>
+                              {copy.quotePrefix} {quote}
+                            </blockquote>
+                          )}
+                          <p className={chatCss.messageText}>{msg.text}</p>
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ol>
+              )}
+            </div>
+
+            <div className={chatCss.composerDock}>
+              <form className={chatCss.composerForm} onSubmit={submitManualMessage}>
+                <label htmlFor={composerInputId} className={qqCss.srOnly}>{copy.composerLabel}</label>
+                <div className={chatCss.composerField}>
+                  <input
+                    id={composerInputId}
+                    type="text"
+                    className={chatCss.composerInput}
+                    placeholder={copy.composerPlaceholder}
+                    enterKeyHint="send"
+                    value={composerText}
+                    disabled={!remote || !selectedConversation || sending}
+                    onCompositionStart={() => { composingRef.current = true }}
+                    onCompositionEnd={() => { composingRef.current = false }}
+                    onKeyDown={onComposerKeyDown}
+                    onChange={(e) => {
+                      setComposerText(e.currentTarget.value)
+                      if (errorText) setErrorText(null)
+                    }}
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  className={chatCss.sendButton}
+                  disabled={!remote || !selectedConversation || sending || composerText.trim().length === 0}
+                >
+                  {sending ? copy.sendingButton : copy.sendButton}
+                </Button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </HomeCard>
+    </div>
+  )
+}

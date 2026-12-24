@@ -14,7 +14,7 @@ import { CompanionPage } from '../src/client/CompanionPage.tsx'
 import { CompanionPromises } from '../src/client/CompanionPromises.tsx'
 import { MemoryToolChip, type MemoryToolChipProps } from '../src/client/MemoryToolChip.tsx'
 import { inject as mountInject, mountMemoryUi } from '../src/client/mount.ts'
-import { createPanicController, PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT } from '../src/client/PanicSwitch.tsx'
+import { createPanicController, handlePanicToggleEvent, PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT, PANIC_TOGGLE_RESULT_SYMBOL } from '../src/client/PanicSwitch.tsx'
 import { NS, zh } from '../src/client/locales.ts'
 import { lifestyleFixture } from './lifestyle-fixture.ts'
 
@@ -525,5 +525,95 @@ describe('CompanionPage session selection, PanicSwitch, MemoryToolChip undo, and
     expect(controller.getState().muted).toBe(false)
     unsub()
     controller.dispose()
+  })
+
+  it('P0-3C: propagates panic toggle success/failure via handlePanicToggleEvent without mutating event.detail', async () => {
+    const setCompanionSilent = vi.fn(async (silent: boolean) => {
+      if (!silent) throw new Error('unmute failed')
+    })
+    const controller = createPanicController({ initialMuted: true, setCompanionSilent })
+    const event = new CustomEvent(PANIC_TOGGLE_EVENT, { detail: { muted: false }, cancelable: true })
+    handlePanicToggleEvent(event, controller)
+    expect(event.detail).toEqual({ muted: false })
+    expect(event.defaultPrevented).toBe(true)
+    const result = Reflect.get(event, PANIC_TOGGLE_RESULT_SYMBOL) as Promise<boolean>
+    await expect(result).resolves.toBe(false)
+    expect(controller.getState().muted).toBe(true)
+
+    setCompanionSilent.mockResolvedValueOnce(undefined)
+    const retryEvent = new CustomEvent(PANIC_TOGGLE_EVENT, { detail: { muted: false }, cancelable: true })
+    handlePanicToggleEvent(retryEvent, controller)
+    const retryResult = Reflect.get(retryEvent, PANIC_TOGGLE_RESULT_SYMBOL) as Promise<boolean>
+    await expect(retryResult).resolves.toBe(true)
+    expect(controller.getState().muted).toBe(false)
+    controller.dispose()
+  })
+
+  it('P2-2: mountMemoryUi fails panic toggle cleanly without un-hiding pet when remote.avenloCompanion is unavailable', async () => {
+    const ctx = new Context()
+    const contributions: TypertRemoteContribution[] = [
+      { package: '@deepseek-ai/dsh-avenlo-memory', descriptors: [] },
+    ]
+    class FakeRemote extends Service {
+      constructor() { super(ctx, 'remote') }
+      async $mount() { return async () => {} }
+    }
+    new FakeRemote()
+    ctx.provide('sessions', { binding: vi.fn(), subagentAddress: vi.fn() } as never)
+    ctx.provide('remote.avenloMemory', {
+      revertWrite: vi.fn(),
+      forget: vi.fn(),
+      review: vi.fn(),
+      overview: vi.fn(),
+      ownerOverview: vi.fn(),
+      prepareOwner: vi.fn(),
+      commitOwner: vi.fn(),
+      cancelOwner: vi.fn(),
+      requestReview: vi.fn(),
+    })
+    ctx.provide('locale', new LocaleRuntime(ctx))
+    class FakeResources extends Service {
+      constructor() { super(ctx, 'resources') }
+      register = vi.fn(() => () => {})
+    }
+    new FakeResources()
+    await ctx.plugin(SlotRegistry)
+    ctx.slots.register({
+      name: 'root',
+      children: {
+        'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+        main: { kind: 'keyed', scope: 'root' },
+        'sidebar.panellist': { kind: 'list', scope: 'root' },
+        'sidebar.footer.action': { kind: 'list', scope: 'root' },
+        'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+      },
+    } as never, () => null)
+
+    const petEvents: boolean[] = []
+    const onPetHide = (ev: Event) => {
+      if (ev instanceof CustomEvent) petEvents.push(Boolean((ev.detail as { hidden?: boolean })?.hidden))
+    }
+    window.addEventListener(PANIC_HIDE_PET_EVENT, onPetHide)
+
+    try {
+      const fiber = ctx.plugin({ inject: [...mountInject], apply: c => mountMemoryUi(c, contributions) })
+      await fiber
+
+      const unmuteEvent = new CustomEvent(PANIC_TOGGLE_EVENT, { detail: { muted: false }, cancelable: true })
+      window.dispatchEvent(unmuteEvent)
+      const unmuteResult = Reflect.get(unmuteEvent, PANIC_TOGGLE_RESULT_SYMBOL) as Promise<boolean>
+      await expect(unmuteResult).resolves.toBe(false)
+      expect(petEvents).toEqual([])
+
+      const muteEvent = new CustomEvent(PANIC_TOGGLE_EVENT, { detail: { muted: true }, cancelable: true })
+      window.dispatchEvent(muteEvent)
+      const muteResult = Reflect.get(muteEvent, PANIC_TOGGLE_RESULT_SYMBOL) as Promise<boolean>
+      await expect(muteResult).resolves.toBe(false)
+
+      await fiber.dispose()
+    } finally {
+      window.removeEventListener(PANIC_HIDE_PET_EVENT, onPetHide)
+      await ctx.fiber.dispose()
+    }
   })
 })

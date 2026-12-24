@@ -379,6 +379,22 @@ it('accepts a valid segment even when a manual plan has no title', async () => {
   }), expect.any(AbortSignal))
 })
 
+it('shows the newest diary date and latest writing first without reordering the owner snapshot', () => {
+  const first = life.diary[0]!
+  const diary = [
+    first,
+    { ...first, id: 'same-day', createdAt: 2, text: '第二篇\n\n完整的第二段', source: 'companion-role' },
+    { ...first, id: 'backdated', date: '2026-11-11', createdAt: 3, text: '刚补写的前一天' },
+  ]
+  render(<LifestylePanels {...fixture('life')} life={{ ...life, diary }} />)
+  const list = screen.getByRole('list', { name: lifeZh.lifeJournalDiariesSection })
+  const entries = within(list).getAllByRole('article')
+  expect(entries[0]?.textContent).toContain('第二篇\n\n完整的第二段')
+  expect(entries[1]?.textContent).toContain(first.text)
+  expect(entries[2]?.textContent).toContain('刚补写的前一天')
+  expect(diary.map(item => item.id)).toEqual([first.id, 'same-day', 'backdated'])
+})
+
 it('creates a new diary separately from editing the selected entry', async () => {
   const props = { ...fixture('life'), life: { ...life, diary: [life.diary[0]!, { ...life.diary[0]!, id: 'diary-2', text: '同日另一篇' }] } }
   render(<LifestylePanels {...props} />)
@@ -497,10 +513,11 @@ it('allows saving auto-schedule enabled without selecting any conversation', asy
     },
   }
   render(<LifestylePanels {...props} />)
+  const settingsRegion = screen.getByRole('region', { name: lifeZh.lifeSettingsTitle })
   const autoSection = screen.getByRole('region', { name: lifeZh.lifeAutoScheduleTitle })
   const checkbox = within(autoSection).getByLabelText(lifeZh.lifeAutoScheduleEnabled)
   const select = within(autoSection).getByLabelText(lifeZh.lifeAutoScheduleSession)
-  const saveBtn = within(autoSection).getByRole('button', { name: lifeZh.lifeAutoScheduleSave })
+  const saveBtn = within(settingsRegion).getByRole('button', { name: lifeZh.lifeSaveSettings })
 
   expect(checkbox).toHaveProperty('checked', false)
   expect(select).toHaveProperty('value', '')

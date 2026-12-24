@@ -22,7 +22,7 @@ export const MAX_EXPLAIN_EXPORT_STEM_CHARS = 80
 
 const DEFAULT_STANDALONE_DOC_NAME = 'Avenlo Explainer'
 
-const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/iu
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 
 /** Input payload for {@link buildStandaloneExplainHtml} and {@link downloadStandaloneExplainHtml}. */
 export interface BuildStandaloneExplainHtmlOptions {

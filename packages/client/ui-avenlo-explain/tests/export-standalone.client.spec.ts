@@ -160,6 +160,7 @@ describe('buildStandaloneExplainHtml', () => {
     expect(doc).toContain('default-src &#39;none&#39;')
     expect(doc).toContain('connect-src &#39;none&#39;')
     expect(doc).toContain('frame-src &#39;none&#39;')
+    expect(doc).toContain('base-uri &#39;none&#39;')
     expect(doc).toContain('img-src data: blob:')
     expect(doc).not.toMatch(/https?:\/\//iu)
     expect(doc).not.toContain('<link ')

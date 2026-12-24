@@ -9,6 +9,7 @@ import type {
   CompanionBodyActionOutcome,
   CompanionLifestyleTab,
   CompanionLifestyleTabRequest,
+  CompanionRelationshipMilestone,
   CompanionRootSessionOption,
 } from './types.ts'
 import css from './LifestylePanels.module.css'
@@ -19,6 +20,7 @@ export type CompanionLifestyleProps =
   & {
     active?: boolean
     sessionOptions?: readonly CompanionRootSessionOption[]
+    milestones?: readonly CompanionRelationshipMilestone[] | undefined
     refreshKey?: number | undefined
     requestedTab?: CompanionLifestyleTabRequest | undefined
   }
@@ -71,10 +73,11 @@ export function CompanionLifestyle({
   actionSessionId,
   active = true,
   sessionOptions,
+  milestones,
   refreshKey = 0,
   requestedTab,
 }: CompanionLifestyleProps) {
-  const [tab, setTab] = useState<CompanionLifestyleTab>(requestedTab?.tab ?? 'body')
+  const [tab, setTab] = useState<CompanionLifestyleTab>(requestedTab?.tab ?? 'life')
   const [day, setDay] = useState(localDay)
   const [month, setMonth] = useState(() => day.slice(0, 7))
   const [revision, setRevision] = useState(0)
@@ -165,7 +168,7 @@ export function CompanionLifestyle({
         }
       } catch (error: unknown) {
         if (!controller.signal.aborted) {
-          console.debug('[avenlo-memory] ambient overview unavailable:', error instanceof Error ? error.message : String(error))
+          console.warn('[avenlo-memory] ambient overview unavailable:', error instanceof Error ? error.message : String(error))
         }
       }
     })()
@@ -193,9 +196,28 @@ export function CompanionLifestyle({
   const tomorrow = nextDayOf(day)
   const missingTomorrowPlan = life !== undefined && life.settings.dayplanEnabled && life.tomorrow?.date !== tomorrow
   const showLatePrompt = ready && nowHour >= 21 && (missingTodayDiary || missingTomorrowPlan)
+  const latePromptSection = (showLatePrompt || lateNotice !== null) ? <>
+    {showLatePrompt && <div className={css.actions} data-avenlo-late-prompt="">
+      {missingTodayDiary && <>
+        <span className={css.note}>{t('lifeLatePromptDiary')}</span>
+        <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
+          onClick={() => { runLateGenerate('diary', day) }}>
+          {t('lifeLateGenerateDiary')}
+        </Button>
+      </>}
+      {missingTomorrowPlan && <>
+        <span className={css.note}>{t('lifeLatePromptPlan')}</span>
+        <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
+          onClick={() => { runLateGenerate('dayplan', tomorrow) }}>
+          {t('lifeLateGeneratePlan')}
+        </Button>
+      </>}
+    </div>}
+    {lateNotice !== null && <p className={css.note} role={lateNotice.kind === 'error' ? 'alert' : 'status'}>{lateNotice.text}</p>}
+  </> : null
 
   return <>
-    {ambient !== undefined && <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
+    {ambient !== undefined ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
       <div className={css.nowHeader}>
         <strong>{t('lifeNowAt', { activity: ambient.activity })}</strong>
         <div className={css.nowHeaderMeta}>
@@ -233,28 +255,15 @@ export function CompanionLifestyle({
           </div>
         ))}
       </div>}
-      {showLatePrompt && <div className={css.actions}>
-        {missingTodayDiary && <>
-          <span className={css.note}>{t('lifeLatePromptDiary')}</span>
-          <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
-            onClick={() => { runLateGenerate('diary', day) }}>
-            {t('lifeLateGenerateDiary')}
-          </Button>
-        </>}
-        {missingTomorrowPlan && <>
-          <span className={css.note}>{t('lifeLatePromptPlan')}</span>
-          <Button size="sm" variant="outline" disabled={!hasGenerate || lateBusy}
-            onClick={() => { runLateGenerate('dayplan', tomorrow) }}>
-            {t('lifeLateGeneratePlan')}
-          </Button>
-        </>}
-      </div>}
-      {lateNotice !== null && <p className={css.note} role={lateNotice.kind === 'error' ? 'alert' : 'status'}>{lateNotice.text}</p>}
-    </section>}
+      {latePromptSection}
+    </section> : latePromptSection !== null ? <section className={css.nowStrip} aria-label={t('lifeNowTitle')}>
+      {latePromptSection}
+    </section> : null}
     <HomeTabs label={t('companionNavigation')} value={tab} onChange={setTab} items={[
-      { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
       { value: 'life', label: t('lifeDiaryReview'), id: `${tabId}-life`, panelId: `${tabId}-life-panel` },
       { value: 'schedule', label: t('lifeRoutine'), id: `${tabId}-schedule`, panelId: `${tabId}-schedule-panel` },
+      { value: 'body', label: t('lifeBodyNow'), id: `${tabId}-body`, panelId: `${tabId}-body-panel` },
+      { value: 'qq', label: t('lifeQqCompanion'), id: `${tabId}-qq`, panelId: `${tabId}-qq-panel` },
     ]} />
     <div role="tabpanel" id={`${tabId}-${tab}-panel`} aria-labelledby={`${tabId}-${tab}`}>
       <LifestylePanels
@@ -262,6 +271,7 @@ export function CompanionLifestyle({
         tab={tab}
         life={resource.value?.life}
         body={resource.value?.body}
+        {...milestones === undefined ? {} : { milestones }}
         currentDay={day}
         loading={resource.status === 'loading' || resource.status === 'none'}
         error={error}
@@ -286,6 +296,8 @@ export function CompanionLifestyle({
         onBodyAction={(action, signal): Promise<CompanionBodyActionOutcome | void> => (
           companionActions?.actBody?.(action, day, signal) ?? Promise.reject(new Error(t('lifeActionFailed')))
         )}
+        {...companionActions?.qqRemote === undefined ? {} : { qqRemote: companionActions.qqRemote }}
+        {...companionActions?.qqPane === undefined ? {} : { qqPane: companionActions.qqPane }}
         onMonthChange={setMonth}
         onRefresh={() => { setRevision(value => value + 1) }}
       />

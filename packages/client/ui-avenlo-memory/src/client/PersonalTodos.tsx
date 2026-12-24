@@ -1,24 +1,59 @@
 /** 个人待办界面，记录和写入均由桌宠 Host 持有。 */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, isImeComposing } from '@deepseek-ai/dsh-client-ui-primitives'
 import { TODO_TEXT_MAX } from '@deepseek-ai/dsh-avenlo-pet/todo-constraints'
+import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import type { MemoryKey } from './locales.ts'
-import type { PersonalTodo, PersonalTodoActions } from './types.ts'
+import type { MemoryChangeSubscription, PersonalTodo, PersonalTodoActions } from './types.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './PersonalTodos.module.css'
 
-interface Props { active: boolean; t: (key: MemoryKey) => string; actions?: PersonalTodoActions; refreshKey?: number }
+interface Props {
+  active: boolean
+  t: (key: MemoryKey) => string
+  actions?: PersonalTodoActions
+  refreshKey?: number
+  subscribeChanges?: MemoryChangeSubscription | undefined
+}
 type Translate = Props['t']
 function localDate(value: number): string {
   const date = new Date(value), pad = (n: number) => String(n).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-function TodoRow({ item, t, busy, editing, confirmingDelete, onToggle, onEdit, onRequestRemove, onCancelRemove, onConfirmRemove }: {
+function endOfLocalDayMs(nowMs: number): number {
+  const now = new Date(nowMs)
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime()
+}
+
+function pendingTodoBucket(dueAt: number | null, nowMs: number, endTodayMs: number): 0 | 1 | 2 | 3 {
+  if (dueAt === null) return 3
+  if (dueAt < nowMs) return 0
+  if (dueAt <= endTodayMs) return 1
+  return 2
+}
+
+/** Sort pending todos deterministically: overdue (oldest first) > due today > future (soonest first) > no due date. */
+export function sortPendingTodos(items: readonly PersonalTodo[], nowMs: number = Date.now()): readonly PersonalTodo[] {
+  const endTodayMs = endOfLocalDayMs(nowMs)
+  return items.slice().sort((a, b) => {
+    const bucketDiff = pendingTodoBucket(a.dueAt, nowMs, endTodayMs) - pendingTodoBucket(b.dueAt, nowMs, endTodayMs)
+    if (bucketDiff !== 0) return bucketDiff
+    if (a.dueAt !== null && b.dueAt !== null && a.dueAt !== b.dueAt) {
+      return a.dueAt - b.dueAt
+    }
+    return 0
+  })
+}
+
+function TodoRow({
+  item, t, busy, editing, overdue, confirmingDelete, onToggle, onEdit, onRequestRemove, onCancelRemove, onConfirmRemove,
+}: {
   item: PersonalTodo
   t: Translate
   busy: boolean
   editing: boolean
+  overdue: boolean
   confirmingDelete: boolean
   onToggle: (done: boolean) => void
   onEdit: () => void
@@ -28,7 +63,7 @@ function TodoRow({ item, t, busy, editing, confirmingDelete, onToggle, onEdit, o
 }) {
   const dueAt = item.dueAt
   const due = dueAt === null ? null : new Date(dueAt).toLocaleString()
-  return <li className={css.row} data-done={item.done} data-editing={editing}>
+  return <li className={css.row} data-done={item.done} data-editing={editing} data-overdue={overdue ? 'true' : undefined}>
     <label className={css.check}>
       <input type="checkbox" aria-label={`${t('todoComplete')}：${item.text}`} checked={item.done} disabled={busy}
         onChange={(event) => { onToggle(event.currentTarget.checked) }} />
@@ -39,7 +74,7 @@ function TodoRow({ item, t, busy, editing, confirmingDelete, onToggle, onEdit, o
         <span
           role="note"
           className={css.dueChip}
-          data-overdue={!item.done && dueAt < Date.now()}
+          data-overdue={overdue}
           aria-label={`${t('todoDue')}：${due}`}
           title={`${t('todoDue')}：${due}`}
         >
@@ -58,7 +93,7 @@ function TodoRow({ item, t, busy, editing, confirmingDelete, onToggle, onEdit, o
 }
 
 /** @param props 待办 Host 回调与页面可见状态。 @returns 同一份个人待办的用户界面。 */
-export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
+export function PersonalTodos({ active, t, actions, refreshKey, subscribeChanges }: Props) {
   const [items, setItems] = useState<readonly PersonalTodo[]>([])
   const [state, setState] = useState<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
   const [text, setText] = useState(''), [due, setDue] = useState(''), [editing, setEditing] = useState<string | null>(null)
@@ -71,11 +106,30 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
   const shouldRebase = useRef(false)
   const editingRef = useRef<string | null>(null)
   editingRef.current = editing
-  const draftActive = editing !== null || text !== '' || due !== ''
-  const draftActiveRef = useRef(false)
-  draftActiveRef.current = draftActive
+  const drafting = editing !== null || text !== '' || due !== ''
+  const draftingRef = useRef(false)
+  draftingRef.current = drafting
   const pendingPollRef = useRef<AbortController | null>(null)
   const write = useRef<AbortController | null>(null)
+  const tRef = useRef(t)
+  tRef.current = t
+
+  const applyLoadedList = useCallback((value: readonly PersonalTodo[]) => {
+    setItems(value)
+    setState('ready')
+    const currentEditing = editingRef.current
+    if (currentEditing !== null) {
+      const current = value.find(item => item.id === currentEditing)
+      if (current === undefined) {
+        setWriteError(tRef.current('todoGone'))
+        setEditingVersion(null)
+      } else if (shouldRebase.current) {
+        setEditingVersion(current.updatedAt)
+      }
+    }
+    shouldRebase.current = false
+  }, [])
+
   useEffect(() => {
     void revision
     void refreshKey
@@ -85,41 +139,65 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
     const controller = new AbortController()
     void actions.list(controller.signal).then((value) => {
       if (controller.signal.aborted || write.current !== null) return
-      setItems(value)
-      setState('ready')
-      const currentEditing = editingRef.current
-      if (currentEditing !== null) {
-        const current = value.find(item => item.id === currentEditing)
-        if (current === undefined) {
-          setWriteError(t('todoGone'))
-          setEditingVersion(null)
-        } else if (shouldRebase.current) setEditingVersion(current.updatedAt)
-      }
-      shouldRebase.current = false
+      applyLoadedList(value)
     }, () => { if (!controller.signal.aborted) setState('error') })
     return () => { controller.abort() }
-  }, [active, actions, revision, refreshKey, t])
+  }, [active, actions, revision, refreshKey, applyLoadedList])
   useEffect(() => {
     void actions
     setBusy(false)
     return () => { write.current?.abort(); write.current = null }
   }, [actions])
   useEffect(() => {
-    if (!draftActive) return
+    if (!active || subscribeChanges === undefined || !actions || !actions.available()) return
+    const subController = new AbortController()
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null
+    let syncController: AbortController | null = null
+    const triggerSync = (): void => {
+      if (subController.signal.aborted || write.current !== null) return
+      syncController?.abort()
+      const controller = new AbortController()
+      syncController = controller
+      void actions.list(controller.signal).then((value) => {
+        if (controller.signal.aborted || subController.signal.aborted || write.current !== null) return
+        applyLoadedList(value)
+      }, () => {
+        if (!controller.signal.aborted && !subController.signal.aborted) setState('error')
+      }).finally(() => {
+        if (syncController === controller) syncController = null
+      })
+    }
+    subscribeChanges(() => {
+      if (subController.signal.aborted) return
+      if (debounceTimer !== null) clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null
+        triggerSync()
+      }, 100)
+    }, subController.signal)
+    return () => {
+      if (debounceTimer !== null) clearTimeout(debounceTimer)
+      syncController?.abort()
+      syncController = null
+      subController.abort()
+    }
+  }, [active, actions, subscribeChanges, applyLoadedList])
+  useEffect(() => {
+    if (!drafting) return
     pendingPollRef.current?.abort()
     pendingPollRef.current = null
-  }, [draftActive])
+  }, [drafting])
   useEffect(() => {
     void revision
     void refreshKey
     if (!active || !actions || state !== 'ready' || busy) return
     const timer = setInterval(() => {
-      if (document.hidden || pendingPollRef.current !== null || draftActiveRef.current) return
+      if (document.hidden || pendingPollRef.current !== null || write.current !== null || draftingRef.current) return
       const controller = new AbortController()
       pendingPollRef.current = controller
       void actions.list(controller.signal).then((value) => {
-        if (!controller.signal.aborted && !draftActiveRef.current && write.current === null) setItems(value)
-      }, () => { if (!controller.signal.aborted && !draftActiveRef.current) setState('error') })
+        if (!controller.signal.aborted && write.current === null && !draftingRef.current) applyLoadedList(value)
+      }, () => { if (!controller.signal.aborted) setState('error') })
         .finally(() => { if (pendingPollRef.current === controller) pendingPollRef.current = null })
     }, 5000)
     return () => {
@@ -127,7 +205,7 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
       pendingPollRef.current?.abort()
       pendingPollRef.current = null
     }
-  }, [active, actions, state, busy, revision, refreshKey])
+  }, [active, actions, state, busy, revision, refreshKey, applyLoadedList])
   const perform = async (task: (signal: AbortSignal) => Promise<void>, reset = false): Promise<void> => {
     if (!actions || write.current !== null) return
     const controller = new AbortController(); write.current = controller; setBusy(true); setWriteError(null)
@@ -148,7 +226,10 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
   }
   if (!active) return null
   if (state === 'unavailable') return <section className={css.card}><p role="status" className={css.status}>{t('todoUnavailable')}</p></section>
-  const pending = items.filter(item => !item.done)
+  const nowMs = Date.now()
+  const diaryLocale = detectDiaryLocale(t('close'))
+  const pending = sortPendingTodos(items.filter(item => !item.done), nowMs)
+  const overdueCount = pending.filter(item => item.dueAt !== null && item.dueAt < nowMs).length
   const done = items.filter(item => item.done)
   const toggle = (item: PersonalTodo, value: boolean) => {
     if (actions) void perform(signal => actions.update(item.id, { done: value }, item.updatedAt, signal))
@@ -158,12 +239,22 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
     setConfirmDeleteId(null)
     if (actions) void perform(signal => actions.remove(item.id, item.updatedAt, signal), editing === item.id)
   }
-  const row = (item: PersonalTodo) => <TodoRow key={item.id} item={item} t={t} busy={busy || state !== 'ready'} editing={editing === item.id}
-    confirmingDelete={confirmDeleteId === item.id}
-    onToggle={(value) => { toggle(item, value) }} onEdit={() => { setConfirmDeleteId(null); edit(item) }}
-    onRequestRemove={() => { setConfirmDeleteId(item.id) }}
-    onCancelRemove={() => { setConfirmDeleteId(null) }}
-    onConfirmRemove={() => { removeItem(item) }} />
+  const row = (item: PersonalTodo) => (
+    <TodoRow
+      key={item.id}
+      item={item}
+      t={t}
+      busy={busy || state !== 'ready'}
+      editing={editing === item.id}
+      overdue={!item.done && item.dueAt !== null && item.dueAt < nowMs}
+      confirmingDelete={confirmDeleteId === item.id}
+      onToggle={(value) => { toggle(item, value) }}
+      onEdit={() => { setConfirmDeleteId(null); edit(item) }}
+      onRequestRemove={() => { setConfirmDeleteId(item.id) }}
+      onCancelRemove={() => { setConfirmDeleteId(null) }}
+      onConfirmRemove={() => { removeItem(item) }}
+    />
+  )
   const clean = text.trim()
   const tooLong = Array.from(clean).length > TODO_TEXT_MAX
   const dueAt = due ? new Date(due).getTime() : null
@@ -245,7 +336,17 @@ export function PersonalTodos({ active, t, actions, refreshKey }: Props) {
     {state === 'loading' && <p role="status" className={css.status}>{t('loading')}</p>}
     {state === 'ready' && items.length === 0 && <div className={css.empty}><p>{t('todoEmpty')}</p></div>}
     {pending.length > 0 && <section className={css.group} aria-label={t('lifePending')}>
-      <div className={css.groupHeader}><span className={css.groupLabel}>{t('lifePending')}</span><span className={css.groupCount}>{pending.length}</span></div>
+      <div className={css.groupHeader}>
+        <span className={css.groupTitleMeta}>
+          <span className={css.groupLabel}>{t('lifePending')}</span>
+          {overdueCount > 0 && (
+            <span className={css.overdueBadge} data-avenlo-todo-overdue-badge="">
+              {translateDiary(diaryLocale, 'todoOverdueCount', { count: overdueCount })}
+            </span>
+          )}
+        </span>
+        <span className={css.groupCount}>{pending.length}</span>
+      </div>
       <ul className={css.list}>{pending.map(row)}</ul>
     </section>}
     {done.length > 0 && <section className={css.group} aria-label={t('lifeDone')}>

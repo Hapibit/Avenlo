@@ -2,6 +2,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import memoryRemote from '@deepseek-ai/dsh-avenlo-memory/remote'
 import companionRemote from '@deepseek-ai/dsh-avenlo-companion/remote'
+import { QQ_TYPERT_REMOTE as qqRemote } from './qq/qq-remote-descriptor.ts'
+import { createQqRemoteBridge } from './qq/qq-remote-bridge.ts'
+import { QqCompanionPane } from './qq/QqCompanionPane.tsx'
 import { mountMemoryUi } from './mount.ts'
 
 export { inject } from './mount.ts'
@@ -42,9 +45,12 @@ export {
 } from './memory-export.ts'
 
 /**
- * Contribute the user entry and release both namespaces with its fiber.
+ * Contribute the user entry and release all three namespaces with its fiber.
  * @param ctx - Client application context.
  */
 export function apply(ctx: Context): void {
-  ctx.effect(() => mountMemoryUi(ctx, [memoryRemote, companionRemote]))
+  ctx.effect(() => mountMemoryUi(ctx, [memoryRemote, companionRemote, qqRemote], {
+    createQqRemoteBridge,
+    QqCompanionPane,
+  }))
 }

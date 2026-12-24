@@ -1,0 +1,131 @@
+/* The ledger sits on a single reading surface. Only pinned rows get an accent rail. */
+ul > li.record {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 16px 0;
+}
+
+.record + .record { border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.record[data-pinned="true"] { position: relative; }
+.record[data-pinned="true"]::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: -8px;
+  inset-block: 12px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--avenlo-hue-tangerine);
+}
+
+.content {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  row-gap: 5px;
+}
+
+.text {
+  margin: 0;
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.meta,
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.meta > span,
+.facts > span { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.meta > span + span::before,
+.facts > span + span::before {
+  content: '';
+  flex: none;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--dsw-alias-border-l3);
+}
+
+.meta .pinned { color: color-mix(in srgb, var(--avenlo-hue-tangerine) 75%, var(--dsw-alias-label-primary)); gap: 4px; }
+
+.controls,
+.confirmation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  gap: 2px;
+}
+
+.controls { margin-block-start: -3px; }
+.controls .iconButton,
+.controls .details {
+  padding: 0;
+  color: var(--dsw-alias-label-secondary);
+  height: 30px;
+}
+.controls .iconButton { width: 30px; }
+.controls .details { padding-inline: 7px; margin-inline-end: 4px; gap: 4px; font-weight: 400; }
+.controls .details[aria-expanded="true"] { color: var(--dsw-alias-link); }
+.details svg { transition: transform 160ms ease; }
+.details[aria-expanded="true"] svg { transform: rotate(180deg); }
+.moreIcon { display: grid; place-items: center; width: 100%; height: 100%; }
+
+.confirmation { grid-column: 1 / -1; gap: 8px; margin-block-start: 10px; }
+.confirmation .danger { color: var(--dsw-alias-state-error-primary); background: var(--dsw-alias-interactive-bg-hover-danger); }
+
+.record button:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .controls .iconButton:hover:not(:disabled),
+  .controls .details:hover { color: var(--dsw-alias-label-primary); }
+}
+
+@container (max-width: 520px) {
+  ul > li.record {
+    gap: 3px 0;
+    padding-block: 12px;
+  }
+  .content { display: contents; }
+  .text { grid-column: 1 / -1; font-size: 13.5px; }
+  .meta { grid-column: 1; align-self: center; gap: 3px 6px; color: var(--dsw-alias-label-tertiary); }
+  .controls { margin: 0; }
+  .controls .details { width: 32px; min-height: 32px; padding: 0; margin: 0; }
+  .controls .details span { display: none; }
+  .controls .iconButton { width: 32px; height: 32px; }
+}
+
+@container (max-width: 320px) {
+  .meta { grid-column: 1 / -1; }
+  .controls { grid-column: 1 / -1; justify-content: flex-start; }
+  .controls .details { width: auto; margin-inline-end: auto; }
+  .controls .details span { display: inline; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .details svg { transition: none; }
+}

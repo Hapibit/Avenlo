@@ -1,6 +1,7 @@
 /** Source-safe boundary between generated Remote contributions and the UI. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import type { QqUiAssembly } from './contract/qq-contract.ts'
 import {
   callOptionalMethod, getOptionalMethod, isPlainRecord, pickDefined, unwrapDynamicReply,
 } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -23,7 +24,7 @@ import { createMemoryEmbeddingSettings, type MemoryProfileConfig } from './embed
 import { MemoryEntry } from './MemoryEntry.tsx'
 import { MemorySettingsPage } from './MemorySettingsPage.tsx'
 import { MemoryToolChip } from './MemoryToolChip.tsx'
-import { createPanicController, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
+import { createPanicController, handlePanicToggleEvent, PANIC_TOGGLE_EVENT } from './PanicSwitch.tsx'
 import { ownerMemoryResourceProvider, memoryResourceProvider, lifestyleResourceProvider } from './resource.ts'
 import { COMPANION_PANEL_ID, CompanionIcon, CompanionPage } from './CompanionPage.tsx'
 import type {
@@ -32,28 +33,17 @@ import type {
 import type { MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import { NS, en, zh } from './locales.ts'
 import type {
-  CompanionAttentionEscalation,
-  CompanionDailyBriefingCue,
-  CompanionDailyBriefingItem,
-  CompanionDailyBriefingSource,
-  CompanionExtendedPetAction,
-  CompanionHumanActions,
-  CompanionLearningHighlight,
-  CompanionLifeHeroSnapshot,
-  CompanionPetDigestItem,
-  CompanionProactiveBudgetPatch,
-  CompanionRelationshipMilestone,
-  CompanionRelationshipStageId,
-  CompanionRelationshipSummary,
-  CompanionRootSessionOption,
-  CompanionTeachingStyle,
-  MemoryChangeSubscription,
-  MemoryDueStudyReviewItem,
-  MemoryEntryInjected,
-  MemoryOwnerInjected,
-  MemoryPendingSuggestionsSummary,
-  MemorySettingsInjected, PersonalTodo, PersonalTodoActions,
+  CompanionAttentionEscalation, CompanionDailyBriefingCue, CompanionDailyBriefingItem, CompanionDailyBriefingSource,
+  CompanionExtendedPetAction, CompanionHumanActions, CompanionLearningHighlight, CompanionLifeHeroSnapshot,
+  CompanionPetDigestItem, CompanionProactiveBudgetPatch, CompanionRelationshipMilestone, CompanionRelationshipStageId,
+  CompanionRelationshipSummary, CompanionRootSessionOption, CompanionTeachingStyle, MemoryChangeSubscription,
+  MemoryDueStudyReviewItem, MemoryEntryInjected, MemoryOwnerInjected, MemoryPendingSuggestionsSummary,
+  MemorySettingsInjected, PersonalTodoActions,
 } from './types.ts'
+import {
+  bindCompanionGrowthEvolutionActions, bindCompanionInsightActions, createPersonalTodoActions,
+  parseHeroLatestDiary, parseLifeSchedulerStatus,
+} from './companion-todo-fallback.ts'
 import { bindMemoryV4EntryActions } from './v4-actions.ts'
 import { parseBodyActionOutcome } from './body-action-outcome.ts'
 import { requestStyleTrial } from './style-trial.ts'
@@ -144,9 +134,14 @@ function emptyDreamHygieneResult(): MemoryDreamHygieneResult {
  * Install memory entry points even when the optional companion Remote is unavailable.
  * @param ctx - Client context.
  * @param contributions - Required memory Remote followed by the optional companion Remote.
+ * @param qqAssembly - Optional QQ domain bridge and pane assembled at the package entry.
  * @returns the complete reverse-order withdrawal.
  */
-export async function mountMemoryUi(ctx: Context, contributions: readonly TypertRemoteContribution[]): Promise<() => Promise<void>> {
+export async function mountMemoryUi(
+  ctx: Context,
+  contributions: readonly TypertRemoteContribution[],
+  qqAssembly?: QqUiAssembly,
+): Promise<() => Promise<void>> {
   const remotes: (() => void | Promise<void>)[] = []
   const disposeRemotes = async (): Promise<void> => { for (const dispose of [...remotes].reverse()) await dispose() }
   try {
@@ -157,7 +152,7 @@ export async function mountMemoryUi(ctx: Context, contributions: readonly Typert
         ctx.logger.warn('Avenlo companion Remote could not be mounted')
       }
     }
-    const ui = ctx.inject(['remote.avenloMemory'], registerUi)
+    const ui = ctx.inject(['remote.avenloMemory'], (inner) => { registerUi(inner, qqAssembly) })
     try { await ui } catch (error) { await ui.dispose(); throw error }
     return async () => { await ui.dispose(); await disposeRemotes() }
   } catch (error) {
@@ -302,7 +297,7 @@ function createLiveExpressionTracker(): LiveExpressionTracker {
   }
 }
 
-function registerUi(ctx: Context): void {
+function registerUi(ctx: Context, qqAssembly?: QqUiAssembly): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }))
   const read = { avenloMemory: ctx.remote.avenloMemory, get avenloCompanion() { return optionalCompanion(ctx) } }
   ctx.effect(() => ctx.resources.register(memoryResourceProvider(read)))
@@ -342,7 +337,9 @@ function registerUi(ctx: Context): void {
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: COMPANION_PANEL_ID, locale: NS,
     inject: (): MemoryOwnerInjected => ({
-      ...optionalCompanion(ctx) === undefined ? {} : { companionActions: humanCompanionActions(ctx, liveExpression) },
+      ...(optionalCompanion(ctx) === undefined
+        ? {}
+        : { companionActions: humanCompanionActions(ctx, liveExpression, undefined, qqAssembly) }),
       todoActions: personalTodoActions(ctx),
       ...sharedCompanionBriefingActions(ctx, liveExpression),
       subscribeChanges,
@@ -354,7 +351,7 @@ function registerUi(ctx: Context): void {
           ctx.remote.avenloMemory,
           'scanLocalCardEdits',
           signal,
-        ) ?? { scannedFiles: 0, diffs: [], bulkDeleteTripped: false, deletedRatio: 0 },
+        ) ?? { scannedFiles: 0, diffs: [], bulkDeleteTripped: false, deletedRatio: 0, readOnlyExport: true },
       commitLocalCardEdits: async (diffs, signal) =>
         await callOptionalMethod<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>(
           ctx.remote.avenloMemory,
@@ -379,7 +376,7 @@ function registerUi(ctx: Context): void {
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities', id: 'avenlo-memory-entry', order: -6, locale: NS,
     inject: sessionId => ({
-      ...entryActions(ctx, sessionId, liveExpression),
+      ...entryActions(ctx, sessionId, liveExpression, qqAssembly),
       subscribeChanges,
       capsuleRuntime: createCapsuleRuntime(ctx, sessionId, liveExpression),
     }),
@@ -424,7 +421,7 @@ function registerUi(ctx: Context): void {
   const panic = createPanicController({
     setCompanionSilent: async (silent, signal) => {
       const remote = optionalCompanion(ctx)
-      if (remote === undefined) return
+      if (remote === undefined) throw new Error('Companion service unavailable')
       const companionRemote: CompanionRemoteWithPanic = remote
       if (silent && getOptionalMethod(companionRemote, 'panicSilence') !== undefined) {
         await callOptionalMethod(companionRemote, 'panicSilence', signal)
@@ -560,12 +557,7 @@ function registerUi(ctx: Context): void {
         void panic.toggle()
       }
     }
-    const onCustomToggle = (event: Event) => {
-      const custom = event as CustomEvent<{ muted?: unknown } | null | undefined>
-      const rawMuted = custom.detail !== null && typeof custom.detail === 'object' ? custom.detail.muted : undefined
-      const muted = typeof rawMuted === 'boolean' ? rawMuted : undefined
-      void panic.toggle(muted)
-    }
+    const onCustomToggle = (event: Event) => { handlePanicToggleEvent(event, panic) }
     const onProactiveSyncEvent = (event: Event) => {
       const detail = (event as CustomEvent<Record<string, unknown> | null | undefined>).detail
       if (!isRecordObject(detail)) return
@@ -815,50 +807,9 @@ function createCapsuleRuntime(
   }
 }
 
-/** Optional namespace is owned and mounted by the pet UI; do not mount it a second time. */
+/** Optional pet namespace with seamless companion SQLite fallback; never mounts pet a second time. */
 function personalTodoActions(ctx: Context): PersonalTodoActions {
-  type Result = { ok: true; value: unknown } | { ok: false; error: Error }
-  type Remote = {
-    listTodos(signal: AbortSignal): Promise<Result>
-    addTodo(input: { text: string; dueAt: number | null }, signal: AbortSignal): Promise<Result>
-    updateTodo(
-      id: string, patch: { text?: string; dueAt?: number | null; done?: boolean }, expectedUpdatedAt: number, signal: AbortSignal,
-    ): Promise<Result>
-    removeTodo(id: string, expectedUpdatedAt: number, signal: AbortSignal): Promise<Result>
-  }
-  const getRemote = (): Remote | undefined => {
-    const value: unknown = ctx.get('remote.avenloPet')
-    if (value === null || typeof value !== 'object') return undefined
-    const supportedMethods = ['listTodos', 'addTodo', 'updateTodo', 'removeTodo']
-    if (!supportedMethods.every(name => getOptionalMethod(value, name) !== undefined)) return undefined
-    return value as Remote
-  }
-  const required = (): Remote => { const remote = getRemote(); if (!remote) throw new Error('个人待办暂不可用'); return remote }
-  return {
-    available: () => getRemote() !== undefined,
-    async list(signal) {
-      const result = unwrapDynamicReply(await required().listTodos(signal))
-      if (!Array.isArray(result)) throw new Error('invalid todo list')
-      return result.map((item: unknown): PersonalTodo => {
-        if (item === null || typeof item !== 'object') throw new Error('invalid todo item')
-        const id: unknown = Reflect.get(item, 'id'), text: unknown = Reflect.get(item, 'text')
-        const done: unknown = Reflect.get(item, 'done'), dueAt: unknown = Reflect.get(item, 'dueAt')
-        const updatedAt: unknown = Reflect.get(item, 'updatedAt')
-        if (finiteNum(updatedAt) === undefined || typeof id !== 'string' || typeof text !== 'string'
-          || typeof done !== 'boolean' || !(dueAt === null || finiteNum(dueAt) !== undefined)) {
-          throw new Error('invalid todo item')
-        }
-        return { id, text, done, dueAt: dueAt as number | null, updatedAt: updatedAt as number }
-      })
-    },
-    async add(input, signal) { unwrapDynamicReply(await required().addTodo(input, signal)) },
-    async update(id, patch, expected, signal) {
-      if (unwrapDynamicReply(await required().updateTodo(id, patch, expected, signal)) === null) throw new Error('待办不存在')
-    },
-    async remove(id, expected, signal) {
-      if (unwrapDynamicReply(await required().removeTodo(id, expected, signal)) === 0) throw new Error('待办不存在')
-    },
-  }
+  return createPersonalTodoActions(ctx)
 }
 
 function sharedCompanionBriefingActions(
@@ -943,13 +894,18 @@ function sharedMemoryEntryActions(
   }
 }
 
-function entryActions(ctx: Context, sessionId: SessionId, liveExpression?: LiveExpressionTracker): MemoryEntryInjected {
+function entryActions(
+  ctx: Context,
+  sessionId: SessionId,
+  liveExpression?: LiveExpressionTracker,
+  qqAssembly?: QqUiAssembly,
+): MemoryEntryInjected {
   const companion = optionalCompanion(ctx)
   const memoryRemote = ctx.remote.avenloMemory
   return {
     sessionId,
     ...(companion === undefined ? {} : {
-      companionActions: humanCompanionActions(ctx, liveExpression),
+      companionActions: humanCompanionActions(ctx, liveExpression, sessionId, qqAssembly),
       setGrowthEnabled: async (enabled: boolean, signal: AbortSignal) => {
         unwrapDynamicReply(await companion.setGrowthEnabled(sessionId, enabled, signal))
         return {}
@@ -1835,6 +1791,9 @@ function parseLifeHeroSnapshot(raw: Record<string, unknown>): CompanionLifeHeroS
     recentLearningHighlights: recentLearningHighlights !== undefined && recentLearningHighlights.length > 0
       ? recentLearningHighlights
       : undefined,
+    latestDiary: parseHeroLatestDiary(raw.latestDiary),
+    diaryCount: Math.max(0, Math.floor(finiteNum(raw.diaryCount) ?? 0)),
+    lifeSchedulerStatus: parseLifeSchedulerStatus(raw.lifeSchedulerStatus),
   })
 }
 
@@ -1926,7 +1885,12 @@ function prefillSessionDraftInContext(ctx: Context, sessionId: SessionId, rawTex
   return prefillSessionDraftViaScope(ctx, sessionId, text)
 }
 
-function humanCompanionActions(ctx: Context, liveExpression?: LiveExpressionTracker): CompanionHumanActions {
+function humanCompanionActions(
+  ctx: Context,
+  liveExpression?: LiveExpressionTracker,
+  fallbackSessionId?: SessionId,
+  qqAssembly?: QqUiAssembly,
+): CompanionHumanActions {
   const companion = () => {
     const remote = optionalCompanion(ctx)
     if (remote === undefined) throw new Error('Avenlo companion Remote is unavailable')
@@ -1938,7 +1902,13 @@ function humanCompanionActions(ctx: Context, liveExpression?: LiveExpressionTrac
     await callOptionalMethod(remote, 'generateLifeSilently', kind, date, signal)
     return true
   }
+  const qqRemote = qqAssembly?.createQqRemoteBridge?.(ctx, () => {
+    callBestEffort(ctx.logger, 'qq.panicSilent', optionalCompanion(ctx), 'setSilent', undefined, true)
+  })
+  const qqPane = qqAssembly?.QqCompanionPane
   return {
+    ...(qqRemote === undefined ? {} : { qqRemote }),
+    ...(qqPane === undefined ? {} : { qqPane }),
     readDayPlan: async (date, signal) => unwrapDynamicReply(await companion().readDayPlan(date, signal)),
     applyLife: async (command, signal) => { unwrapDynamicReply(await companion().applyLife(command, signal)) },
     configureAutoSchedule: async (enabled, sessionId, signal) =>
@@ -1999,5 +1969,14 @@ function humanCompanionActions(ctx: Context, liveExpression?: LiveExpressionTrac
     addGrowth: async (text, signal) => unwrapDynamicReply(await companion().addGrowth(text, signal)),
     editGrowth: async (id, update, signal) => unwrapDynamicReply(await companion().editGrowth(id, update, signal)).persona,
     removeGrowth: async (id, signal) => unwrapDynamicReply(await companion().removeGrowth(id, signal)).persona,
+    ...bindCompanionInsightActions(() => optionalCompanion(ctx)),
+    ...bindCompanionGrowthEvolutionActions(
+      () => optionalCompanion(ctx),
+      () => {
+        if (fallbackSessionId !== undefined) return fallbackSessionId
+        const sessions = readAvailableRootSessions(ctx)
+        return (sessions.find(item => item.live)?.id ?? sessions[0]?.id) as SessionId | undefined
+      },
+    ),
   }
 }

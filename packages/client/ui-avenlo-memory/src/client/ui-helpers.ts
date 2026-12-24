@@ -48,6 +48,39 @@ export function formatFriendlyMemoryError(error: unknown, fallback: string): str
 }
 
 /**
+ * Map raw companion store validation errors into concise Chinese guidance while keeping other messages verbatim.
+ * @param raw - Raw error message returned by the companion Host save operation.
+ * @returns User-readable error description.
+ */
+export function formatCompanionSaveError(raw: string): string {
+  if (/companion:\s*name exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '搭子名称不能为空，且不能超过 128 字节（约 42 个中文字）。'
+  }
+  if (/companion:\s*persona description exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '基础设定超出 2048 字节上限（约 680 个中文字），请精简后重试。'
+  }
+  if (/companion:\s*custom style exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '自定义口吻超出 1200 字节上限（约 400 个中文字），请精简后重试。'
+  }
+  if (/companion:\s*too many style words/iu.test(raw)) {
+    return '词表最多支持 12 个词语，请精简后重试。'
+  }
+  if (/companion:\s*style word exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '词表单个词语不能超过 64 字节（约 21 个中文字），请精简后重试。'
+  }
+  if (/companion:\s*too many user addresses/iu.test(raw)) {
+    return '自定义称呼最多支持 8 个。'
+  }
+  if (/companion:\s*user address exceeds UTF-8 byte limit/iu.test(raw)) {
+    return '单个称呼不能超过 32 字节（约 10 个中文字）。'
+  }
+  if (/companion:\s*(?:persona record byte limit exceeded|complete domain exceeds \d+ bytes)/iu.test(raw)) {
+    return '当前人设与成长记录总大小超出存储上限，请精简基础设定、自定义口吻或部分成长记录后重试。'
+  }
+  return raw
+}
+
+/**
  * Trigger a browser download for a UTF-8 text file and release its object URL afterwards.
  * @param filename - Target download filename.
  * @param content - UTF-8 file contents.

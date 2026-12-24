@@ -1706,7 +1706,7 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
     })
   })
 
-  it('renders compact co-learning & style section inside CompanionCapsuleDeck with 4-tier teachingStyle bidirectional sync, silent error fallback, and 3 intent chips', async () => {
+  it('renders compact co-learning & style section inside CompanionCapsuleDeck with 4-tier teachingStyle bidirectional sync, explicit error banner, and 3 intent chips', async () => {
     const setTeachingStyle = vi.fn()
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error('network blip'))
@@ -1759,13 +1759,16 @@ describe('Track G CompanionLifeHero & unified companion studio', () => {
       expect(styleButtons[2]?.getAttribute('aria-pressed')).toBe('true')
       expect(broadcasted).toEqual(['hands-on-lab'])
 
-      // Failure is silent: no alert banner, active style remains unchanged
+      // Failure surfaces explicit error alert while keeping the active style unchanged
       await act(async () => {
         fireEvent.click(styleButtons[3]!)
       })
       expect(setTeachingStyle).toHaveBeenCalledTimes(2)
       expect(styleButtons[2]?.getAttribute('aria-pressed')).toBe('true')
       expect(styleButtons[3]?.getAttribute('aria-pressed')).toBe('false')
+      const teachingAlert = within(view.container).getByRole('alert')
+      expect(teachingAlert.textContent).toContain('network blip')
+      fireEvent.click(within(teachingAlert).getByRole('button', { name: zh.close }))
       expect(within(view.container).queryByRole('alert')).toBeNull()
 
       // External COMPANION_TEACHING_STYLE_CHANGED_EVENT updates active pill without echoing setTeachingStyle

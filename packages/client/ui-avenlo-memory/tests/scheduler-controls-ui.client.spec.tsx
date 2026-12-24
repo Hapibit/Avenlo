@@ -127,14 +127,14 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     const checkbox = within(autoSection).getByLabelText(zh.lifeAutoScheduleEnabled)
     expect(checkbox).toHaveProperty('type', 'checkbox')
     expect(checkbox).toHaveProperty('checked', true)
-    expect(checkbox.getAttribute('id')).toBeTruthy()
+    expect(checkbox.closest('label')).not.toBeNull()
 
     const select = within(autoSection).getByLabelText(zh.lifeAutoScheduleSession)
     expect(select.tagName).toBe('SELECT')
     expect(select).toHaveProperty('value', '')
     expect(select.getAttribute('id')).toBeTruthy()
 
-    const saveBtn = within(autoSection).getByRole('button', { name: zh.lifeAutoScheduleSave })
+    const saveBtn = within(settingsRegion).getByRole('button', { name: zh.lifeSaveSettings })
     expect(saveBtn).toHaveProperty('disabled', true)
 
     // 共同里程碑时间轴卡片存在且标记默认初始里程碑
@@ -144,7 +144,7 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
 
     view.unmount()
 
-    // 显式设为 false 时展示“仅手动”及未启用提示，勾选开启但未选目标主会话时提示先选主会话
+    // 显式设为 false 时展示“仅手动”及已手动关闭提示（区分宿主无调度器），勾选开启后统一保存按钮可用
     const fOff = createUiFixture({ autoScheduleEnabled: false })
     render(
       <CompanionLifestyle
@@ -157,11 +157,12 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
 
     const offSettings = screen.getByRole('region', { name: zh.lifeSettingsTitle })
     expect(within(offSettings).getByText(zh.lifeManualOnly)).toBeTruthy()
-    expect(within(offSettings).getByText(zh.lifeNoSchedulerHint)).toBeTruthy()
+    expect(within(offSettings).getByText(zh.lifeAutoSchedulePausedHint)).toBeTruthy()
+    expect(within(offSettings).queryByText(zh.lifeNoSchedulerHint)).toBeNull()
 
     const offAutoSection = screen.getByRole('region', { name: zh.lifeAutoScheduleTitle })
     const offCheckbox = within(offAutoSection).getByLabelText(zh.lifeAutoScheduleEnabled)
-    const offSaveBtn = within(offAutoSection).getByRole('button', { name: zh.lifeAutoScheduleSave })
+    const offSaveBtn = within(offSettings).getByRole('button', { name: zh.lifeSaveSettings })
     expect(offCheckbox).toHaveProperty('checked', false)
     expect(offSaveBtn).toHaveProperty('disabled', true)
 
@@ -195,10 +196,11 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     )
     fireEvent.click(screen.getByRole('tab', { name: zh.lifeDiaryReview }))
 
+    const settingsRegion = screen.getByRole('region', { name: zh.lifeSettingsTitle })
     const autoSection = screen.getByRole('region', { name: zh.lifeAutoScheduleTitle })
     const checkbox = within(autoSection).getByLabelText(zh.lifeAutoScheduleEnabled)
     const select = within(autoSection).getByLabelText(zh.lifeAutoScheduleSession)
-    const saveBtn = within(autoSection).getByRole('button', { name: zh.lifeAutoScheduleSave })
+    const saveBtn = within(settingsRegion).getByRole('button', { name: zh.lifeSaveSettings })
 
     // 1. 缺省默认开启 true，一键取消勾选保存显式关闭 false
     expect(checkbox).toHaveProperty('checked', true)
@@ -213,7 +215,6 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     expect(screen.getByRole('status').textContent).toContain(zh.lifeSaved)
     expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
 
-    const settingsRegion = screen.getByRole('region', { name: zh.lifeSettingsTitle })
     expect(within(settingsRegion).getByText(zh.lifeManualOnly)).toBeTruthy()
 
     // 2. 重新开启自动带入当前主会话，用户切换至另一个存活主会话并保存
@@ -223,7 +224,7 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     expect(select).toHaveProperty('value', 'root-session-b')
 
     await act(async () => {
-      fireEvent.click(within(autoSection).getByRole('button', { name: zh.lifeAutoScheduleSave }))
+      fireEvent.click(within(settingsRegion).getByRole('button', { name: zh.lifeSaveSettings }))
     })
     expect(f.configureAutoSchedule).toHaveBeenLastCalledWith(true, 'root-session-b', expect.any(AbortSignal))
     expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/2')
@@ -245,6 +246,7 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     )
 
     // 身体页签既有控件
+    fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
     expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.lifeComfort }))
@@ -411,7 +413,7 @@ describe('companion auto-schedule UI controls and RPC wiring', () => {
     expect(select).toHaveProperty('value', '')
 
     await act(async () => {
-      fireEvent.click(within(autoSection).getByRole('button', { name: zh.lifeAutoScheduleSave }))
+      fireEvent.click(within(screen.getByRole('region', { name: zh.lifeSettingsTitle })).getByRole('button', { name: zh.lifeSaveSettings }))
     })
     expect(f.configureAutoSchedule).toHaveBeenCalledWith(true, null, expect.any(AbortSignal))
   })

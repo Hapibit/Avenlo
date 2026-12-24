@@ -12,7 +12,6 @@ import { parseBodyActionOutcome } from './body-action-outcome.ts'
 import { BodyActionFeedback, type BodyActionFeedbackState } from './BodyActionFeedback.tsx'
 import {
   COMPANION_TEACHING_STYLE_CHANGED_EVENT,
-  CompanionSegmentedFieldset,
   TEACHING_STYLE_DESC_KEYS,
   TEACHING_STYLE_OPTIONS,
   VIBE_DESC_KEYS,
@@ -23,6 +22,13 @@ import {
   type CompanionProactiveBudget,
   type CompanionVibePreset,
 } from './CompanionCapsule.tsx'
+import {
+  CompanionLatestDiaryCard,
+  SchedulerStatusReadout,
+  type CompanionHeroSnapshotWithDiary,
+} from './CompanionLatestDiaryCard.tsx'
+import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
+import { CompanionSegmentedFieldset } from './CompanionSegmentedFieldset.tsx'
 import { formatConsolidationSkippedReason, type MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import type { MemoryKey, NS } from './locales.ts'
 import type {
@@ -31,7 +37,7 @@ import type {
   CompanionDailyBriefingSource,
   CompanionHumanActions,
   CompanionLearningHighlight,
-  CompanionLifeHeroSnapshot,
+  CompanionLifestyleTab,
   CompanionPetDigestItem,
   CompanionRelationshipStageId,
   CompanionRootSessionOption,
@@ -39,10 +45,9 @@ import type {
   MemoryChangeSubscription,
   PersonalTodoActions,
 } from './types.ts'
-import { emotionTone, physicalVitalTone, vitalReservePercent } from './lifestyle-helpers.ts'
+import { localDay, physicalVitalTone, vitalReservePercent } from './lifestyle-helpers.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
 import css from './CompanionLifeHero.module.css'
-import lifeCss from './LifestylePanels.module.css'
 
 const DEFAULT_VOICE_HOTKEY = 'Alt+Space'
 
@@ -55,21 +60,14 @@ function extractAnchorFileName(rawPath: string): string {
 }
 
 const LEARNING_KIND_KEYS: Readonly<Record<CompanionLearningHighlight['kind'], MemoryKey>> = {
-  aha: 'heroLearningKindAha',
-  explored: 'heroLearningKindExplored',
-  confused: 'heroLearningKindConfused',
+  aha: 'heroLearningKindAha', explored: 'heroLearningKindExplored', confused: 'heroLearningKindConfused',
 }
-
 const LEARNING_DRAFT_KEYS: Readonly<Record<CompanionLearningHighlight['kind'], MemoryKey>> = {
-  aha: 'heroLearningDraftAha',
-  explored: 'heroLearningDraftExplored',
-  confused: 'heroLearningDraftConfused',
+  aha: 'heroLearningDraftAha', explored: 'heroLearningDraftExplored', confused: 'heroLearningDraftConfused',
 }
 
 function vitalLevel(pct: number): 'low' | 'mid' | 'high' {
-  if (pct <= 35) return 'low'
-  if (pct >= 70) return 'high'
-  return 'mid'
+  return pct <= 35 ? 'low' : pct >= 70 ? 'high' : 'mid'
 }
 
 function renderActionGlyph(kind: BodyAction | 'diary' | 'dayplan'): React.JSX.Element {
@@ -90,103 +88,46 @@ function renderActionGlyph(kind: BodyAction | 'diary' | 'dayplan'): React.JSX.El
 }
 
 const STAGE_KEYS: Readonly<Record<CompanionRelationshipStageId, MemoryKey>> = {
-  acquaintance: 'heroStageAcquaintance',
-  warming: 'heroStageWarming',
-  partner: 'heroStagePartner',
-  tacit: 'heroStageTacit',
-  soulmate: 'heroStageSoulmate',
+  acquaintance: 'heroStageAcquaintance', warming: 'heroStageWarming', partner: 'heroStagePartner', tacit: 'heroStageTacit', soulmate: 'heroStageSoulmate',
 }
-
 const DIGEST_KIND_KEYS: Readonly<Record<CompanionPetDigestItem['kind'], MemoryKey>> = {
-  habit: 'heroDigestHabit',
-  topic: 'heroDigestTopic',
-  promise: 'heroDigestPromise',
+  habit: 'heroDigestHabit', topic: 'heroDigestTopic', promise: 'heroDigestPromise',
 }
-
 const BRIEFING_SOURCE_KEYS: Readonly<Record<CompanionDailyBriefingSource, MemoryKey>> = {
-  'pet-todo': 'briefingSourceTodo',
-  'companion-promise': 'briefingSourcePromise',
-  'memory-promise': 'briefingSourceMemory',
+  'pet-todo': 'briefingSourceTodo', 'companion-promise': 'briefingSourcePromise', 'memory-promise': 'briefingSourceMemory',
 }
-
 const BRIEFING_CUE_KEYS: Readonly<Record<CompanionDailyBriefingCue, MemoryKey>> = {
-  overdue: 'briefingCueOverdue',
-  'due-soon': 'briefingCueDueSoon',
-  'time-window': 'briefingCueToday',
-  'return-greeting': 'briefingCueGentle',
-  'idle-gentle': 'briefingCueGentle',
+  overdue: 'briefingCueOverdue', 'due-soon': 'briefingCueDueSoon', 'time-window': 'briefingCueToday', 'return-greeting': 'briefingCueGentle', 'idle-gentle': 'briefingCueGentle',
 }
-
 const DEFAULT_HERO_BUDGET: CompanionProactiveBudget = {
-  enabled: true,
-  vibePreset: 'normal-buddy',
-  ambientSightEnabled: false,
-  voiceEnabled: true,
-  voiceHotkey: DEFAULT_VOICE_HOTKEY,
-  dailyMaxTurns: 3,
-  dailyMaxTokens: 1500,
+  enabled: true, vibePreset: 'normal-buddy', ambientSightEnabled: false, voiceEnabled: true, voiceHotkey: DEFAULT_VOICE_HOTKEY, dailyMaxTurns: 3, dailyMaxTokens: 1500,
 }
 
-function clampPercent(raw: number): number {
-  if (!Number.isFinite(raw)) return 0
-  return Math.round(Math.max(0, Math.min(100, raw)))
-}
-
-function stripSimulatedPrefix(raw: string): string {
-  return raw.trim().replace(/^\[(?:模拟|Simulated)\]\s*/iu, '')
-}
-
-function localDay(): string {
-  const now = new Date()
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
-}
+const clampPercent = (raw: number): number => (Number.isFinite(raw) ? Math.round(Math.max(0, Math.min(100, raw))) : 0)
+const stripSimulatedPrefix = (raw: string): string => raw.trim().replace(/^\[(?:模拟|Simulated)\]\s*/iu, '')
 
 function deriveFallbackDigest(
   approved: readonly MemoryRecord[],
   recent: readonly RecentNote[],
-  snapshot: CompanionLifeHeroSnapshot | null,
+  snapshot: CompanionHeroSnapshotWithDiary | null,
 ): readonly CompanionPetDigestItem[] {
   const out: CompanionPetDigestItem[] = []
   const seen = new Set<string>()
   const pushUnique = (item: CompanionPetDigestItem): void => {
     const clean = (item.summary || item.text).trim()
-    if (clean.length === 0 || seen.has(clean) || out.length >= 3) return
-    if (needsSensitiveConfirmation(clean)) return
+    if (clean.length === 0 || seen.has(clean) || out.length >= 3 || needsSensitiveConfirmation(clean)) return
     seen.add(clean)
     out.push({ ...item, summary: clean })
   }
-
   for (const promise of snapshot?.ambientNow.duePromises ?? []) {
-    pushUnique({
-      id: `promise-${promise.id}`,
-      kind: 'promise',
-      category: 'shared_experience',
-      text: promise.text,
-      summary: promise.text,
-      updatedAt: promise.targetDate,
-    })
+    pushUnique({ id: `promise-${promise.id}`, kind: 'promise', category: 'shared_experience', text: promise.text, summary: promise.text, updatedAt: promise.targetDate })
   }
   for (const note of recent) {
-    pushUnique({
-      id: `recent-${note.id}`,
-      kind: 'topic',
-      category: 'cue',
-      text: note.text,
-      summary: note.text,
-      updatedAt: note.at,
-    })
+    pushUnique({ id: `recent-${note.id}`, kind: 'topic', category: 'cue', text: note.text, summary: note.text, updatedAt: note.at })
   }
   for (const record of approved) {
     if (record.scope.kind !== 'global' || record.status !== 'active') continue
-    pushUnique({
-      id: record.id,
-      kind: record.category === 'shared_experience' ? 'topic' : 'habit',
-      category: record.category,
-      text: record.text,
-      summary: record.text,
-      updatedAt: record.lastUsedAt,
-    })
+    pushUnique({ id: record.id, kind: record.category === 'shared_experience' ? 'topic' : 'habit', category: record.category, text: record.text, summary: record.text, updatedAt: record.lastUsedAt })
   }
   return out
 }
@@ -196,12 +137,13 @@ export interface CompanionLifeHeroProps {
   readonly t: TranslateNS<typeof NS>
   readonly persona?: PersonaRecord | undefined
   readonly current?: CompanionSnapshot | undefined
+  readonly moodReason?: string | undefined
   readonly approvedMemories?: readonly MemoryRecord[] | undefined
   readonly recentNotes?: readonly RecentNote[] | undefined
   readonly petDigest?: readonly CompanionPetDigestItem[] | undefined
   readonly dailyBriefing?: readonly CompanionDailyBriefingItem[] | undefined
   readonly cueStatus?: MemoryDigestCueInfo | undefined
-  readonly initialSnapshot?: CompanionLifeHeroSnapshot | undefined
+  readonly initialSnapshot?: CompanionHeroSnapshotWithDiary | undefined
   readonly sessionId?: SessionId | undefined
   readonly sessionOptions?: readonly CompanionRootSessionOption[] | undefined
   readonly actions?: Partial<CompanionHumanActions> | undefined
@@ -212,6 +154,7 @@ export interface CompanionLifeHeroProps {
   readonly refreshToken?: number | undefined
   readonly onDataMutated?: (() => void) | undefined
   readonly onOpenLifestyle?: (() => void) | undefined
+  readonly onOpenLifestyleTab?: ((tab: CompanionLifestyleTab) => void) | undefined
   readonly onOpenTodos?: (() => void) | undefined
   readonly onOpenMemory?: (() => void) | undefined
 }
@@ -225,6 +168,7 @@ export function CompanionLifeHero({
   t,
   persona,
   current,
+  moodReason,
   approvedMemories = [],
   recentNotes = [],
   petDigest,
@@ -241,10 +185,16 @@ export function CompanionLifeHero({
   refreshToken = 0,
   onDataMutated,
   onOpenLifestyle,
+  onOpenLifestyleTab,
   onOpenTodos,
   onOpenMemory,
 }: CompanionLifeHeroProps): React.JSX.Element {
-  const [snapshot, setSnapshot] = useState<CompanionLifeHeroSnapshot | null>(initialSnapshot ?? null)
+  const [snapshot, setSnapshot] = useState<CompanionHeroSnapshotWithDiary | null>(initialSnapshot ?? null)
+  const [heroSettled, setHeroSettled] = useState<boolean>(
+    initialSnapshot !== undefined || actions?.getLifeHeroSnapshot === undefined,
+  )
+  const snapshotRef = useRef<CompanionHeroSnapshotWithDiary | null>(initialSnapshot ?? null)
+  snapshotRef.current = snapshot
   const [budget, setBudget] = useState<CompanionProactiveBudget>(() => ({
     ...DEFAULT_HERO_BUDGET,
     ...(initialSnapshot?.vibePreset !== undefined
@@ -281,6 +231,7 @@ export function CompanionLifeHero({
   const unmountControllerRef = useRef<AbortController | null>(null)
   const pendingOpRef = useRef(false)
   const mutationSeqRef = useRef(0)
+  const heroFetchInFlightRef = useRef(false)
   const budgetHydratedRef = useRef(false)
   const lastHotkeyRef = useRef(DEFAULT_VOICE_HOTKEY)
 
@@ -310,6 +261,7 @@ export function CompanionLifeHero({
   useEffect(() => {
     if (initialSnapshot !== undefined) {
       setSnapshot(initialSnapshot)
+      setHeroSettled(true)
       setAutoScheduleOn(initialSnapshot.autoScheduleEnabled)
       if (initialSnapshot.teachingStyle !== undefined) {
         setTeachingStyle(initialSnapshot.teachingStyle)
@@ -317,8 +269,10 @@ export function CompanionLifeHero({
       if (!budgetHydratedRef.current && actions?.getProactiveBudget === undefined) {
         setBudget(prev => ({ ...prev, vibePreset: initialSnapshot.vibePreset }))
       }
+    } else if (actions?.getLifeHeroSnapshot === undefined) {
+      setHeroSettled(true)
     }
-  }, [initialSnapshot, actions?.getProactiveBudget])
+  }, [initialSnapshot, actions?.getProactiveBudget, actions?.getLifeHeroSnapshot])
 
   useEffect(() => {
     if (externalCueStatus !== undefined) setCueState(externalCueStatus)
@@ -359,6 +313,7 @@ export function CompanionLifeHero({
     const readDigest = actions?.getPetDigest
     const readBriefing = actions?.getDailyBriefing
 
+    if (readHero !== undefined) heroFetchInFlightRef.current = true
     void Promise.allSettled([
       readHero ? readHero(sig, activeSessionId) : Promise.resolve(undefined),
       readBudget ? readBudget(sig, activeSessionId) : Promise.resolve(undefined),
@@ -367,8 +322,11 @@ export function CompanionLifeHero({
       readBriefing ? readBriefing(sig, activeSessionId) : Promise.resolve(undefined),
     ]).then(([heroRes, budgetRes, cueRes, digestRes, briefingRes]) => {
       if (sig.aborted || !mountedRef.current) return
+      heroFetchInFlightRef.current = false
+      setHeroSettled(true)
       const mutationClean = mutationSeqRef.current === seqAtStart
-      if (mutationClean && heroRes.status === 'fulfilled' && heroRes.value !== undefined) {
+      const canHydrateHero = mutationClean || snapshotRef.current === null
+      if (canHydrateHero && heroRes.status === 'fulfilled' && heroRes.value !== undefined) {
         const nextHero = heroRes.value
         setSnapshot(nextHero)
         setAutoScheduleOn(nextHero.autoScheduleEnabled)
@@ -400,6 +358,7 @@ export function CompanionLifeHero({
     })
 
     return () => {
+      heroFetchInFlightRef.current = false
       fetchController.abort()
     }
   }, [actions, activeSessionId, refreshToken, changeTick])
@@ -421,6 +380,9 @@ export function CompanionLifeHero({
     } catch (err) {
       if (isMounted() && !isOpAborted()) {
         setErrorNotice(formatFriendlyMemoryError(err, t('digestActionFailed')))
+        if (snapshotRef.current === null && !heroFetchInFlightRef.current && actions?.getLifeHeroSnapshot !== undefined) {
+          setChangeTick(value => value + 1)
+        }
       }
     } finally {
       pendingOpRef.current = false
@@ -523,16 +485,26 @@ export function CompanionLifeHero({
 
   const toggleAutoDream = (): void => {
     const configure = actions?.configureAutoSchedule
-    if (!hasAutoScheduler || configure === undefined) return
+    if (!hasAutoScheduler || configure === undefined || autoScheduleHydrating) return
     const nextEnabled = !autoScheduleOn
     void runHeroOp(async (signal) => {
-      const saved = await configure(
-        nextEnabled,
-        nextEnabled ? (activeSessionId ?? null) : null,
-        signal,
-      )
+      const saved = await configure(nextEnabled, nextEnabled ? (activeSessionId ?? null) : null, signal)
       if (!mountedRef.current || signal.aborted) return
       setAutoScheduleOn(saved.autoScheduleEnabled)
+      setSnapshot(prev => (prev === null ? null : {
+        ...prev,
+        autoScheduleEnabled: saved.autoScheduleEnabled,
+        ...(prev.lifeSchedulerStatus === undefined ? {} : {
+          lifeSchedulerStatus: {
+            ...prev.lifeSchedulerStatus,
+            autoEnabled: saved.autoScheduleEnabled,
+            lastSkipReason: saved.autoScheduleEnabled
+              ? (prev.lifeSchedulerStatus.lastSkipReason === 'disabled' ? null : prev.lifeSchedulerStatus.lastSkipReason)
+              : 'disabled',
+          },
+        }),
+      }))
+      setChangeTick(value => value + 1)
       onDataMutated?.()
     })
   }
@@ -554,7 +526,7 @@ export function CompanionLifeHero({
             setCueState(refreshedCue)
           } catch (error: unknown) {
             if (!signal.aborted) {
-              console.debug('[avenlo-memory] cue refresh after skip failed:', error instanceof Error ? error.message : String(error))
+              console.warn('[avenlo-memory] cue refresh after skip failed:', error instanceof Error ? error.message : String(error))
             }
           }
         }
@@ -604,6 +576,7 @@ export function CompanionLifeHero({
         if (!mountedRef.current || signal.aborted) return
         setQuickTaskDoneKind(kind)
         setQuickTaskNotice(t(kind === 'diary' ? 'heroWriteDiaryDone' : 'heroPlanTodayDone'))
+        setChangeTick(value => value + 1)
         onDataMutated?.()
       } finally {
         if (mountedRef.current) setQuickTaskBusyKind(null)
@@ -671,17 +644,19 @@ export function CompanionLifeHero({
     })
   }
 
+  const openLifestyle = (target: CompanionLifestyleTab): (() => void) | undefined => {
+    if (onOpenLifestyleTab !== undefined) return () => { onOpenLifestyleTab(target) }
+    return onOpenLifestyle
+  }
+
   const jumpForBriefingItem = (item: CompanionDailyBriefingItem): { readonly label: string; readonly onClick: () => void } | undefined => {
-    if (item.source === 'pet-todo' && onOpenTodos !== undefined) {
-      return { label: t('briefingOpenTodos'), onClick: onOpenTodos }
-    }
+    if (item.source === 'pet-todo' && onOpenTodos !== undefined) return { label: t('briefingOpenTodos'), onClick: onOpenTodos }
     if (item.source === 'companion-promise') {
-      if (onOpenLifestyle !== undefined) return { label: t('briefingOpenLifestyle'), onClick: onOpenLifestyle }
+      const openLife = openLifestyle('life')
+      if (openLife !== undefined) return { label: t('briefingOpenLifestyle'), onClick: openLife }
       if (onOpenTodos !== undefined) return { label: t('briefingOpenTodos'), onClick: onOpenTodos }
     }
-    if (item.source === 'memory-promise' && onOpenMemory !== undefined) {
-      return { label: t('briefingOpenMemory'), onClick: onOpenMemory }
-    }
+    if (item.source === 'memory-promise' && onOpenMemory !== undefined) return { label: t('briefingOpenMemory'), onClick: onOpenMemory }
     return undefined
   }
 
@@ -780,11 +755,20 @@ export function CompanionLifeHero({
 
   const cueCount = cueState?.count ?? 0
   const diaryHour = snapshot?.diaryHour ?? 23
-  const effectiveAutoScheduleOn = hasAutoScheduler && autoScheduleOn
+  const autoScheduleHydrating = hasAutoScheduler
+    && actions.getLifeHeroSnapshot !== undefined
+    && !heroSettled
+    && snapshot === null
+    && initialSnapshot === undefined
+  const effectiveAutoScheduleOn = hasAutoScheduler && !autoScheduleHydrating && autoScheduleOn
   const canConsolidate = !busy && activeSessionId !== undefined && actions?.consolidateNow !== undefined
   const displayVibePreset: CompanionVibePreset = effectiveSilent ? 'focus-silent' : budget.vibePreset
   const proactiveChecked = !effectiveSilent && budget.enabled
   const voiceChecked = !effectiveSilent && (budget.voiceEnabled ?? true)
+  const diaryLocale = detectDiaryLocale(t('close'))
+  const resolvedMoodReason = (moodReason ?? (current?.moodEnabled === false ? '' : current?.mood.reason) ?? '').trim()
+  const openLifeTab = openLifestyle('life')
+  const openScheduleTab = openLifestyle('schedule')
 
   const resolveLearningTargetSession = (item: CompanionLearningHighlight): SessionId | undefined => {
     const rawItemSession = typeof item.sessionId === 'string' ? item.sessionId.trim() : ''
@@ -836,33 +820,28 @@ export function CompanionLifeHero({
               <span className={css.identityMeta} data-stage={stageId}>{identityMeta}</span>
             </div>
             <p
-              className={`${css.statusLine} ${lifeCss[emotionTone(rawMood).mood]}`}
+              className={css.statusLine}
               data-has-moment={activePetMoment !== undefined ? 'true' : undefined}
               data-state={effectiveSilent ? 'silent' : 'alive'}
             >
               {statusLine}
             </p>
+            {!effectiveSilent && resolvedMoodReason.length > 0 && (
+              <p className={css.moodReasonLine} data-avenlo-mood-reason="">
+                {resolvedMoodReason}
+              </p>
+            )}
             {(actions?.actBody !== undefined || actions?.generateSilently !== undefined) && (
               <div className={css.heroActionBar}>
                 {actions.actBody !== undefined && (
                   <div className={css.heroBodyActions}>
                     <fieldset className={css.heroActionButtons} aria-label={t('lifeBodyActions')}>
-                      {([
-                        ['comfort', 'lifeComfort'],
-                        ['annoy', 'lifeAnnoy'],
-                        ['calm', 'lifeCalm'],
-                      ] as const).map(([action, labelKey]) => (
-                        <button
-                          key={action}
-                          type="button"
-                          className={css.heroActionBtn}
+                      {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm']] as const).map(([action, labelKey]) => (
+                        <button key={action} type="button" className={css.heroActionBtn}
                           data-primary={action === 'comfort' ? 'true' : undefined}
                           data-active={activeBodyAction === action ? 'true' : undefined}
-                          disabled={busy}
-                          onClick={() => { triggerBodyAction(action) }}
-                        >
-                          {renderActionGlyph(action)}
-                          {t(labelKey)}
+                          disabled={busy} onClick={() => { triggerBodyAction(action) }}>
+                          {renderActionGlyph(action)}{t(labelKey)}
                         </button>
                       ))}
                     </fieldset>
@@ -871,30 +850,19 @@ export function CompanionLifeHero({
                 )}
                 {actions.generateSilently !== undefined && (
                   <div className={css.heroQuickTasks}>
-                    <button
-                      type="button"
-                      className={css.heroQuickActionBtn}
-                      disabled={busy}
-                      onClick={() => { triggerQuickTask('diary') }}
-                    >
-                      {renderActionGlyph('diary')}
-                      {t(quickTaskBusyKind === 'diary' ? 'heroWriteDiaryBusy' : 'heroWriteDiaryBtn')}
+                    <button type="button" className={css.heroQuickActionBtn} disabled={busy} onClick={() => { triggerQuickTask('diary') }}>
+                      {renderActionGlyph('diary')}{t(quickTaskBusyKind === 'diary' ? 'heroWriteDiaryBusy' : 'heroWriteDiaryBtn')}
                     </button>
-                    <button
-                      type="button"
-                      className={css.heroQuickActionBtn}
-                      disabled={busy}
-                      onClick={() => { triggerQuickTask('dayplan') }}
-                    >
-                      {renderActionGlyph('dayplan')}
-                      {t(quickTaskBusyKind === 'dayplan' ? 'heroPlanTodayBusy' : 'heroPlanTodayBtn')}
+                    <button type="button" className={css.heroQuickActionBtn} disabled={busy} onClick={() => { triggerQuickTask('dayplan') }}>
+                      {renderActionGlyph('dayplan')}{t(quickTaskBusyKind === 'dayplan' ? 'heroPlanTodayBusy' : 'heroPlanTodayBtn')}
                     </button>
                     {quickTaskDoneKind !== null && quickTaskNotice !== null && (
                       <span className={css.consolidateNote} role="status">
                         {quickTaskNotice}
-                        {onOpenLifestyle !== undefined && (
-                          <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenLifestyle}>
-                            {t('heroViewLifestyle')}
+                        {(quickTaskDoneKind === 'diary' ? openLifeTab : openScheduleTab) !== undefined && (
+                          <button type="button" className={css.heroInlineLinkBtn}
+                            onClick={quickTaskDoneKind === 'diary' ? openLifeTab : openScheduleTab}>
+                            {t(quickTaskDoneKind === 'diary' ? 'viewDiary' : 'heroViewLifestyle')}
                           </button>
                         )}
                       </span>
@@ -905,6 +873,19 @@ export function CompanionLifeHero({
             )}
           </div>
         </header>
+
+        <CompanionLatestDiaryCard
+          locale={diaryLocale}
+          snapshotLoaded={snapshot !== null}
+          diaryCount={snapshot?.diaryCount ?? 0}
+          latestDiary={snapshot?.latestDiary}
+          schedulerStatus={snapshot?.lifeSchedulerStatus}
+          canGenerate={actions?.generateSilently !== undefined}
+          generatingDiary={quickTaskBusyKind === 'diary'}
+          busy={busy}
+          onWriteDiary={() => { triggerQuickTask('diary') }}
+          onOpenLife={openLifeTab}
+        />
 
         {(visibleBriefingItems.length > 0 || (dueStudyReviewCount > 0 && onOpenStudyReview !== undefined)) && (
           <div className={css.briefingCluster}>
@@ -930,7 +911,7 @@ export function CompanionLifeHero({
                     const urgent = item.triggerCue === 'overdue' || item.triggerCue === 'due-soon'
                     return (
                       <li key={item.id} className={css.briefingRow} data-source={item.source} data-cue={item.triggerCue}>
-                        {completable ? (
+                        {completable && (
                           <button
                             type="button"
                             className={css.briefingCheckBtn}
@@ -941,8 +922,6 @@ export function CompanionLifeHero({
                           >
                             <span className={css.briefingCheckRing} aria-hidden="true" />
                           </button>
-                        ) : (
-                          <span className={css.briefingBullet} aria-hidden="true" />
                         )}
                         <span className={css.briefingSourceTag}>{t(BRIEFING_SOURCE_KEYS[item.source])}</span>
                         <span className={css.briefingText}>{item.text}</span>
@@ -1030,8 +1009,8 @@ export function CompanionLifeHero({
               <div className={css.rhythmStrip} data-avenlo-rhythm-strip="">
                 <div className={css.rhythmHeader}>
                   <span className={css.rhythmHeading}>{t('heroRhythmHeading')}</span>
-                  {onOpenLifestyle !== undefined && (
-                    <button type="button" className={css.heroInlineLinkBtn} onClick={onOpenLifestyle}>
+                  {openScheduleTab !== undefined && (
+                    <button type="button" className={css.heroInlineLinkBtn} onClick={openScheduleTab}>
                       {t('heroRhythmOpenSchedule')}
                     </button>
                   )}
@@ -1275,7 +1254,7 @@ export function CompanionLifeHero({
               </div>
             </div>
 
-            <div className={css.settingRowToggle}>
+            <div className={css.settingRowToggle} data-hydrating={autoScheduleHydrating ? 'true' : undefined}>
               <div className={css.settingCopy}>
                 <span className={css.settingName}>
                   {t(hasAutoScheduler ? 'heroAutoDreamToggle' : 'heroAutoDreamUnavailableTitle')}
@@ -1283,16 +1262,27 @@ export function CompanionLifeHero({
                 <small className={css.settingSub}>
                   {!hasAutoScheduler
                     ? t('heroAutoDreamUnavailableHint')
-                    : effectiveAutoScheduleOn
-                      ? t('heroAutoDreamHint', { hour: diaryHour })
-                      : t('heroAutoDreamOffHint')}
+                    : autoScheduleHydrating
+                      ? translateDiary(diaryLocale, 'schedulerSyncing')
+                      : effectiveAutoScheduleOn
+                        ? t('heroAutoDreamHint', { hour: diaryHour })
+                        : t('heroAutoDreamOffHint')}
                 </small>
+                {hasAutoScheduler && !autoScheduleHydrating && snapshot?.lifeSchedulerStatus !== undefined && (
+                  <div className={css.schedulerStatusRow}>
+                    <SchedulerStatusReadout status={snapshot.lifeSchedulerStatus} locale={diaryLocale} />
+                  </div>
+                )}
               </div>
               <Switch
                 label={t(hasAutoScheduler ? 'heroAutoDreamToggle' : 'heroAutoDreamUnavailableTitle')}
                 checked={effectiveAutoScheduleOn}
-                disabled={busy || !hasAutoScheduler}
-                title={!hasAutoScheduler ? t('heroAutoDreamUnavailableHint') : undefined}
+                disabled={busy || !hasAutoScheduler || autoScheduleHydrating}
+                title={!hasAutoScheduler
+                  ? t('heroAutoDreamUnavailableHint')
+                  : autoScheduleHydrating
+                    ? translateDiary(diaryLocale, 'schedulerSyncing')
+                    : undefined}
                 onChange={toggleAutoDream}
               />
             </div>

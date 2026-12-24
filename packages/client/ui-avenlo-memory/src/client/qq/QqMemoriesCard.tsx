@@ -1,0 +1,388 @@
+import type React from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { HomeCard } from '../HomeCard.tsx'
+import lifeCss from '../LifestylePanels.module.css'
+import { translateQqErrorCode, type QqLocale } from './locales.ts'
+import {
+  createQqMemoriesTranslator,
+  translateExtractMemoryReason,
+  type QqMemoryScopeFilter,
+} from './locales/proactive.ts'
+import { formatSurfWatchTime } from './locales/surf.ts'
+import type {
+  QqCompanionUiRemote,
+  QqConversationSummary,
+  QqLearnedMemoryItem,
+} from './qq-contract.ts'
+import qqCss from './QqCompanionPane.module.css'
+import proCss from './QqProactiveAndMemories.module.css'
+
+const SCOPE_FILTERS: readonly QqMemoryScopeFilter[] = ['all', 'owner_main', 'social_dm', 'social_group']
+
+interface ExtractTargetOption {
+  readonly scopeKey: string
+  readonly displayName: string
+  readonly scopeType: 'owner_main' | 'social_dm' | 'social_group'
+}
+
+function SelectChevron(): React.JSX.Element {
+  return (
+    <svg
+      className={proCss.selectChevron}
+      width={12}
+      height={12}
+      viewBox="0 0 12 12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 4.5 6 7.5 9 4.5" />
+    </svg>
+  )
+}
+
+function inferScopeType(convo: QqConversationSummary): 'owner_main' | 'social_dm' | 'social_group' {
+  if (convo.scopeKey === 'owner_main' || convo.isOwner === true) return 'owner_main'
+  return convo.targetType === 'group' ? 'social_group' : 'social_dm'
+}
+
+/** Props accepted by `QqMemoriesCard`. */
+export interface QqMemoriesCardProps {
+  readonly remote?: QqCompanionUiRemote | undefined
+  readonly locale: QqLocale
+}
+
+/**
+ * Render the QQ learned memories & impressions card inside Activity & Friends with search,
+ * scope filter, on-demand memory extraction from conversations, desktop Memory Book bridge readout, and delete.
+ * @param props - Optional `avenloQq` Remote bridge and active UI locale.
+ * @returns Flush `HomeCard` for QQ learned memories.
+ */
+export function QqMemoriesCard(props: QqMemoriesCardProps): React.JSX.Element {
+  const { remote, locale } = props
+  const copy = createQqMemoriesTranslator(locale)
+  const extractSelectId = useId()
+
+  const [loading, setLoading] = useState(Boolean(remote))
+  const [memories, setMemories] = useState<readonly QqLearnedMemoryItem[]>([])
+  const [conversations, setConversations] = useState<readonly QqConversationSummary[]>([])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [scopeFilter, setScopeFilter] = useState<QqMemoryScopeFilter>('all')
+  const [extractScopeKey, setExtractScopeKey] = useState('owner_main')
+  const [extracting, setExtracting] = useState(false)
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<number>>(() => new Set())
+  const [statusNotice, setStatusNotice] = useState<{
+    readonly tone: 'success' | 'warning'
+    readonly text: string
+  } | null>(null)
+  const [errorText, setErrorText] = useState<string | null>(null)
+
+  const loadSeqRef = useRef(0)
+  const extractingRef = useRef(false)
+  const deletingIdsRef = useRef<Set<number>>(new Set())
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const loadMemories = useCallback(async (includeConversations: boolean): Promise<boolean> => {
+    if (!remote) return false
+    const seq = ++loadSeqRef.current
+    try {
+      const [memRes, convoRes] = await Promise.all([
+        remote.listQqMemories(),
+        includeConversations ? remote.listConversations() : Promise.resolve(null),
+      ])
+      if (!mountedRef.current || seq !== loadSeqRef.current) return false
+      if (memRes.ok) {
+        setMemories(memRes.value)
+        setErrorText(null)
+      } else {
+        setErrorText(translateQqErrorCode(memRes.message || memRes.code, locale))
+      }
+      if (convoRes && convoRes.ok) {
+        setConversations(convoRes.value)
+      }
+      setLoading(false)
+      return memRes.ok
+    } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return false
+      setErrorText(translateQqErrorCode(err instanceof Error ? err.message : 'qq.err.memories_load_failed', locale))
+      setLoading(false)
+      return false
+    }
+  }, [remote, locale])
+
+  useEffect(() => {
+    if (!remote) {
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    void loadMemories(true)
+  }, [remote, loadMemories])
+
+  const extractOptions = useMemo<readonly ExtractTargetOption[]>(() => {
+    const byKey = new Map<string, ExtractTargetOption>()
+    byKey.set('owner_main', {
+      scopeKey: 'owner_main',
+      displayName: copy.ownerDefaultName,
+      scopeType: 'owner_main',
+    })
+    for (const convo of conversations) {
+      byKey.set(convo.scopeKey, {
+        scopeKey: convo.scopeKey,
+        displayName: convo.displayName,
+        scopeType: inferScopeType(convo),
+      })
+    }
+    for (const mem of memories) {
+      if (!byKey.has(mem.scopeKey)) {
+        byKey.set(mem.scopeKey, {
+          scopeKey: mem.scopeKey,
+          displayName: mem.displayName,
+          scopeType: mem.scopeType,
+        })
+      }
+    }
+    return [...byKey.values()]
+  }, [conversations, memories, copy.ownerDefaultName])
+
+  const counts = useMemo<Readonly<Record<QqMemoryScopeFilter, number>>>(() => ({
+    all: memories.length,
+    owner_main: memories.filter(m => m.scopeType === 'owner_main').length,
+    social_dm: memories.filter(m => m.scopeType === 'social_dm').length,
+    social_group: memories.filter(m => m.scopeType === 'social_group').length,
+  }), [memories])
+
+  const trimmedQuery = searchQuery.trim().toLowerCase()
+  const filteredMemories = useMemo(() => memories.filter((item) => {
+    if (scopeFilter !== 'all' && item.scopeType !== scopeFilter) return false
+    if (!trimmedQuery) return true
+    const inContent = item.content.toLowerCase().includes(trimmedQuery)
+    const inName = item.displayName.toLowerCase().includes(trimmedQuery)
+    const inTags = item.tags.some(tag => tag.toLowerCase().includes(trimmedQuery))
+    return inContent || inName || inTags
+  }), [memories, scopeFilter, trimmedQuery])
+
+  const isFiltered = scopeFilter !== 'all' || trimmedQuery.length > 0
+
+  const handleExtract = (): void => {
+    if (!remote || extractingRef.current || !extractScopeKey) return
+    extractingRef.current = true
+    setExtracting(true)
+    setErrorText(null)
+    const isMounted = (): boolean => mountedRef.current
+    void remote.extractQqMemoriesNow({ scopeKey: extractScopeKey })
+      .then(async (res) => {
+        if (!isMounted()) return
+        if (!res.ok) {
+          setStatusNotice(null)
+          setErrorText(translateQqErrorCode(res.message || res.code, locale))
+          return
+        }
+        const refreshed = await loadMemories(false)
+        if (!isMounted()) return
+        if (!refreshed && res.value.items.length > 0) {
+          setMemories((prev) => {
+            const seen = new Set(prev.map(item => item.id))
+            const fresh = res.value.items.filter(item => !seen.has(item.id))
+            return [...fresh, ...prev]
+          })
+        }
+        if (res.value.extracted > 0) {
+          setStatusNotice({ tone: 'success', text: copy.extractSuccessStatus(res.value.extracted) })
+        } else {
+          setStatusNotice({
+            tone: 'warning',
+            text: copy.extractSkippedStatus(translateExtractMemoryReason(res.value.reason, locale)),
+          })
+        }
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return
+        setStatusNotice(null)
+        setErrorText(translateQqErrorCode(err instanceof Error ? err.message : 'qq.err.memories_extract_failed', locale))
+      })
+      .finally(() => {
+        extractingRef.current = false
+        if (mountedRef.current) setExtracting(false)
+      })
+  }
+
+  const handleDelete = (item: QqLearnedMemoryItem): void => {
+    if (!remote || deletingIdsRef.current.has(item.id)) return
+    deletingIdsRef.current.add(item.id)
+    setDeletingIds(new Set(deletingIdsRef.current))
+    setErrorText(null)
+    void remote.deleteQqMemory({ id: item.id })
+      .then((res) => {
+        if (!mountedRef.current) return
+        if (res.ok && res.value.deleted) {
+          setMemories(prev => prev.filter(row => row.id !== item.id))
+          setStatusNotice({ tone: 'success', text: copy.deleteSuccessStatus })
+        } else if (res.ok) {
+          setStatusNotice(null)
+          setErrorText(copy.deleteNotFoundError)
+        } else {
+          setStatusNotice(null)
+          setErrorText(translateQqErrorCode(res.message || res.code, locale))
+        }
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return
+        setStatusNotice(null)
+        setErrorText(translateQqErrorCode(err instanceof Error ? err.message : 'qq.err.memories_delete_failed', locale))
+      })
+      .finally(() => {
+        deletingIdsRef.current.delete(item.id)
+        if (mountedRef.current) setDeletingIds(new Set(deletingIdsRef.current))
+      })
+  }
+
+  return (
+    <HomeCard
+      title={copy.cardTitle}
+      extra={(
+        <span className={qqCss.statusReadout} data-tone="info">
+          {copy.countReadout(memories.length, filteredMemories.length, isFiltered)}
+        </span>
+      )}
+    >
+      <div role="search" className={proCss.memoryToolbar}>
+        <div className={proCss.memoryFilterRow}>
+          <input
+            type="search"
+            className={proCss.searchInput}
+            aria-label={copy.searchLabel}
+            placeholder={copy.searchPlaceholder}
+            value={searchQuery}
+            onChange={(event) => { setSearchQuery(event.currentTarget.value) }}
+          />
+          <div className={proCss.scopeFilterGroup} role="group" aria-label={copy.scopeFilterAria}>
+            {SCOPE_FILTERS.map(filter => (
+              <button
+                key={filter}
+                type="button"
+                className={proCss.scopeFilterBtn}
+                aria-pressed={scopeFilter === filter}
+                onClick={() => { setScopeFilter(filter) }}
+              >
+                {copy.scopeFilterLabel(filter, counts[filter])}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {remote && (
+          <div className={proCss.extractBar}>
+            <div className={proCss.extractScopeField}>
+              <label htmlFor={extractSelectId} className={proCss.extractScopeLabel}>
+                {copy.extractScopeLabel}
+              </label>
+              <span className={proCss.selectWrap}>
+                <select
+                  id={extractSelectId}
+                  className={proCss.nativeSelect}
+                  value={extractScopeKey}
+                  disabled={extracting}
+                  onChange={(event) => { setExtractScopeKey(event.currentTarget.value) }}
+                >
+                  {extractOptions.map(opt => (
+                    <option key={opt.scopeKey} value={opt.scopeKey}>
+                      {copy.extractOptionLabel(opt.displayName, opt.scopeType)}
+                    </option>
+                  ))}
+                </select>
+                <SelectChevron />
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={extracting || !extractScopeKey}
+              onClick={handleExtract}
+            >
+              {extracting ? copy.extractingButton : copy.extractButton}
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {statusNotice && (
+        <p role="status" className={proCss.inlineReceipt} data-tone={statusNotice.tone}>
+          {statusNotice.text}
+        </p>
+      )}
+      {errorText && (
+        <p role="alert" className={qqCss.errorCallout}>{errorText}</p>
+      )}
+
+      {loading ? (
+        <div className={proCss.emptyBlock}>
+          <p className={lifeCss.note}>{copy.loadingNote}</p>
+        </div>
+      ) : filteredMemories.length === 0 ? (
+        <div className={proCss.emptyBlock}>
+          {memories.length === 0 ? (
+            <>
+              <span className={proCss.emptyTitle}>{copy.emptyTitle}</span>
+              <p className={lifeCss.note}>{copy.emptyBody}</p>
+            </>
+          ) : (
+            <>
+              <p className={lifeCss.note}>{copy.emptyFilteredBody}</p>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setSearchQuery('')
+                  setScopeFilter('all')
+                }}
+              >
+                {copy.clearFilterButton}
+              </Button>
+            </>
+          )}
+        </div>
+      ) : (
+        <ul className={proCss.memoryList} aria-label={copy.listAria}>
+          {filteredMemories.map((item) => {
+            const busy = deletingIds.has(item.id)
+            const createdText = formatSurfWatchTime(item.createdAtMs)
+            return (
+              <li key={item.id} className={proCss.memoryRow}>
+                <div className={proCss.memoryBody}>
+                  <p className={proCss.memoryContent}>{item.content}</p>
+                  <div className={proCss.memoryDotMeta}>
+                    <span>{copy.scopeTargetMeta(item.displayName, item.scopeType)}</span>
+                    {createdText && <span>{createdText}</span>}
+                    {item.bridgedToCore && (
+                      <span className={proCss.bridgedInk}>{copy.bridgedToCoreLabel}</span>
+                    )}
+                  </div>
+                </div>
+                {remote && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => { handleDelete(item) }}
+                  >
+                    {busy ? copy.deletingButton : copy.deleteButton}
+                  </Button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </HomeCard>
+  )
+}

@@ -39,6 +39,7 @@ import {
   ExplainRuntimeErrorBanner,
   ExplainStyleReplayBanner,
 } from './ExplainCardHeader.tsx'
+import { ExplainStreamingPreview } from './ExplainStreamingPreview.tsx'
 import css from './ExplainWidgetCard.module.css'
 import { explainFramePool } from './frame-pool.ts'
 import {
@@ -51,6 +52,12 @@ import {
   parseExplainWidgetMeta,
   type ExplainStateSnapshot,
 } from './frame.ts'
+import {
+  extractPartialExplainArgs,
+  prepareStreamingPreviewHtml,
+  readPartialArgsFromPreparingBlock,
+  type PartialExplainArgs,
+} from './streaming-preview.ts'
 import { useExplainCardActions } from './useExplainCardActions.ts'
 import { useExplainTeachingStyle, type ActiveExplainCardRefValue } from './useExplainTeachingStyle.ts'
 
@@ -151,7 +158,6 @@ export const ExplainWidgetCard = memo(function ExplainWidgetCard(props: ExplainW
     frameLoadedRef.current = false
     const innerDoc = buildExplainFrameDoc({
       html: settledHtml,
-      token: frameToken,
       theme: initialTheme,
     })
     return buildExplainShellDoc({
@@ -365,8 +371,36 @@ export const ExplainWidgetCard = memo(function ExplainWidgetCard(props: ExplainW
     : undefined), [isLabExpanded, themeBundle.payload.tokens])
 
   const hasSettledCard = call.phase === 'result' && !call.isError && settledMeta !== null && srcDoc !== null
+  const isStreamingPhase = !hasSettledCard && (call.phase === 'preparing' || call.phase === 'start')
+  const preparingArgsReader = !('node' in props) && props.phase === 'preparing' ? props.block.args : undefined
+  const rawArgsPartial = useMemo<PartialExplainArgs | null>(() => {
+    if (!isStreamingPhase || call.argsRaw === undefined || call.argsRaw.length === 0) return null
+    return extractPartialExplainArgs(call.argsRaw)
+  }, [call.argsRaw, isStreamingPhase])
+  const streamingPartialArgs: PartialExplainArgs = !isStreamingPhase
+    ? {}
+    : rawArgsPartial ?? readPartialArgsFromPreparingBlock(preparingArgsReader)
+
+  const streamingPreviewHtml = useMemo(() => {
+    if (!isStreamingPhase || streamingPartialArgs.action === 'update') return ''
+    if (streamingPartialArgs.html === undefined || streamingPartialArgs.html.length === 0) return ''
+    return prepareStreamingPreviewHtml(streamingPartialArgs.html)
+  }, [isStreamingPhase, streamingPartialArgs.action, streamingPartialArgs.html])
+
   if (!hasSettledCard) {
-    return <ExplainPhaseStatusCard call={call} t={t} />
+    if (isStreamingPhase && streamingPreviewHtml.trim().length > 0) {
+      return (
+        <ExplainStreamingPreview
+          callId={callId}
+          title={streamingPartialArgs.title}
+          summary={streamingPartialArgs.summary}
+          previewHtml={streamingPreviewHtml}
+          themeBundle={themeBundle}
+          t={t}
+        />
+      )
+    }
+    return <ExplainPhaseStatusCard call={call} partialArgs={streamingPartialArgs} t={t} />
   }
 
   const effectiveHeight = layoutSize.height ?? clampFrameHeight(settledMeta.preferredHeight ?? DEFAULT_FRAME_HEIGHT_PX)

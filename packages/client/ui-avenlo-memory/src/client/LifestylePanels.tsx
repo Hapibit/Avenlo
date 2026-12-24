@@ -24,6 +24,8 @@ export function LifestylePanels({
   sessionOptions,
   readDayPlan,
   tab,
+  qqRemote,
+  qqPane: QqPane,
   life,
   body,
   milestones,
@@ -108,6 +110,9 @@ export function LifestylePanels({
         onGenerate={onGenerate}
         currentDay={currentDay}
       />
+    </div>
+    <div className={css.paneWrap} hidden={tab !== 'qq'}>
+      {QqPane !== undefined && <QqPane remote={qqRemote} active={active && tab === 'qq'} sampleTabLabel={t('lifeQqCompanion')} />}
     </div>
   </div>
 }

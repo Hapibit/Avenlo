@@ -182,3 +182,84 @@ it('routes session search and scope/category filters through sessionSearch while
   }, signal)
   expect(frames).toMatchObject([{ ok: true }])
 })
+
+it('re-fetches companion state when revision increments during search while reusing cache at the same revision', async () => {
+  const f = fixture(), signal = new AbortController().signal
+  let companionName = '旧名'
+  const readCompanion = vi.fn(async () => ({
+    ok: true as const,
+    value: {
+      persona: {
+        name: companionName,
+        description: '',
+        silent: false,
+        growthEnabled: true,
+        growth: [],
+        style: {
+          length: 'normal' as const, sass: 0, playfulness: 15, proactivity: 50,
+          cute: 0, action: 0, swearLevel: 'off' as const, swearWords: [],
+          filler: false, selfMock: false, custom: '',
+        },
+      },
+      current: {
+        persona: {
+          name: companionName,
+          description: '',
+          style: {
+            length: 'normal' as const, sass: 0, playfulness: 15, proactivity: 50,
+            cute: 0, action: 0, swearLevel: 'off' as const, swearWords: [],
+            filler: false, selfMock: false, custom: '',
+          },
+        },
+        growthEnabled: true, growth: [], growthPolicy: '', silent: false, proactivity: 50,
+        mood: { label: '平静', current: { energy: .5, warmth: .3, calm: .5 }, reason: '', updatedAt: 0, lastSource: null, simulated: true as const },
+      },
+    },
+  }))
+  const ownerProvider = ownerMemoryResourceProvider({
+    avenloMemory: {
+      ownerOverview: vi.fn(async () => ({ ok: true as const, value: f.page })),
+      ownerSearch: vi.fn(async () => ({ ok: true as const, value: f.page })),
+    },
+    avenloCompanion: { globalCurrent: readCompanion },
+  })
+  const drain = async (iterable: AsyncIterable<unknown>) => {
+    const out: unknown[] = []
+    for await (const frame of iterable) out.push(frame)
+    return out
+  }
+  const ownerRev0A = await drain(ownerProvider.open(ownerMemoryAddress('all', 0, 0, 0, 0, 0, { text: '茶', source: 'all' }), { signal }))
+  expect(ownerRev0A).toMatchObject([{ ok: true, value: { persona: { name: '旧名' } } }])
+  expect(readCompanion).toHaveBeenCalledTimes(1)
+
+  companionName = '新名'
+  const ownerRev0B = await drain(ownerProvider.open(ownerMemoryAddress('all', 0, 0, 0, 0, 0, { text: '咖啡', source: 'all' }), { signal }))
+  expect(ownerRev0B).toMatchObject([{ ok: true, value: { persona: { name: '旧名' } } }])
+  expect(readCompanion).toHaveBeenCalledTimes(1)
+
+  const ownerRev1 = await drain(ownerProvider.open(ownerMemoryAddress('all', 0, 0, 0, 0, 1, { text: '咖啡', source: 'all' }), { signal }))
+  expect(ownerRev1).toMatchObject([{ ok: true, value: { persona: { name: '新名' } } }])
+  expect(readCompanion).toHaveBeenCalledTimes(2)
+
+  companionName = '会话旧名'
+  const sessionRead = vi.fn(async () => readCompanion())
+  const sessionProvider = memoryResourceProvider({
+    avenloMemory: {
+      overview: vi.fn(async () => ({ ok: true as const, value: f.page })),
+      sessionSearch: vi.fn(async () => ({ ok: true as const, value: f.page })),
+    },
+    avenloCompanion: { current: sessionRead },
+  })
+  const sessRev0A = await drain(sessionProvider.open(memoryAddress('s-1' as SessionId, 0, 0, 0, 0, 0, 'global', { text: '茶', source: 'all' }), { signal }))
+  expect(sessRev0A).toMatchObject([{ ok: true, value: { persona: { name: '会话旧名' } } }])
+  expect(sessionRead).toHaveBeenCalledTimes(1)
+
+  companionName = '会话新名'
+  const sessRev0B = await drain(sessionProvider.open(memoryAddress('s-1' as SessionId, 0, 0, 0, 0, 0, 'global', { text: '书', source: 'all' }), { signal }))
+  expect(sessRev0B).toMatchObject([{ ok: true, value: { persona: { name: '会话旧名' } } }])
+  expect(sessionRead).toHaveBeenCalledTimes(1)
+
+  const sessRev1 = await drain(sessionProvider.open(memoryAddress('s-1' as SessionId, 0, 0, 0, 0, 1, 'global', { text: '书', source: 'all' }), { signal }))
+  expect(sessRev1).toMatchObject([{ ok: true, value: { persona: { name: '会话新名' } } }])
+  expect(sessionRead).toHaveBeenCalledTimes(2)
+})

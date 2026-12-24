@@ -131,7 +131,7 @@ const EMPTY_SVG_WIDTH = 480
 const EMPTY_SVG_HEIGHT = 280
 const MAX_FILENAME_STEM_CODEPOINTS = 80
 
-const WINDOWS_RESERVED_BASENAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/iu
+const WINDOWS_RESERVED_BASENAME = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 
 const EXPORT_EXTENSION_BY_FORMAT: Readonly<Record<GraphExportFormat | 'png', '.md' | '.mmd' | '.svg' | '.png'>> = {
   markdown: '.md',
@@ -952,13 +952,13 @@ function renderSvgScene(scene: SvgScene): string {
 
   const frameElements = scene.frames.map((frame) => {
     const { box } = frame
-    const accent = FRAME_ACCENT_HEX[frame.color]
+    const accent = Object.hasOwn(FRAME_ACCENT_HEX, frame.color) ? FRAME_ACCENT_HEX[frame.color] : FRAME_ACCENT_HEX.gray
     const maxUnits = Math.max(10, Math.floor((box.width - 42) / 7.2))
     const frameLine = wrapSvgLines(frame.label || frame.id, maxUnits, 1)[0] ?? frame.id
     return [
       `  <g data-frame-id="${escapeXml(frame.id)}">`,
-      `    <rect x="${roundCoord(box.x)}" y="${roundCoord(box.y)}" width="${roundCoord(box.width)}" height="${roundCoord(box.height)}" rx="14" fill="${accent}" fill-opacity="${palette.frameFillOpacity}" stroke="${accent}" stroke-opacity="${palette.frameStrokeOpacity}" stroke-width="1.25"/>`,
-      `    <circle cx="${roundCoord(box.x + 18)}" cy="${roundCoord(box.y + 20)}" r="4.5" fill="${accent}"/>`,
+      `    <rect x="${roundCoord(box.x)}" y="${roundCoord(box.y)}" width="${roundCoord(box.width)}" height="${roundCoord(box.height)}" rx="14" fill="${escapeXml(accent)}" fill-opacity="${escapeXml(palette.frameFillOpacity)}" stroke="${escapeXml(accent)}" stroke-opacity="${escapeXml(palette.frameStrokeOpacity)}" stroke-width="1.25"/>`,
+      `    <circle cx="${roundCoord(box.x + 18)}" cy="${roundCoord(box.y + 20)}" r="4.5" fill="${escapeXml(accent)}"/>`,
       `    <text x="${roundCoord(box.x + 30)}" y="${roundCoord(box.y + 24.5)}" fill="${escapeXml(palette.ink)}" font-size="13.5" font-weight="600">${escapeXml(frameLine)}</text>`,
       '  </g>',
     ].join('\n')
@@ -1330,7 +1330,7 @@ export async function downloadGraphPng(
  */
 export function buildGraphExportFilename(title: string | undefined, format: GraphExportFormat | 'png'): string {
   const extension = EXPORT_EXTENSION_BY_FORMAT[format]
-  let stem = (title ?? '').trim()
+  let stem = (title ?? '').replace(/\p{Cf}+/gu, '').replace(/[\u0080-\u009F]+/gu, '').trim()
   // Strip known graph/export suffixes so repeated exports do not stack extensions.
   stem = stem.replace(/(?:\.graph\.json|\.json|\.md|\.mmd|\.svg|\.png)+$/iu, '')
   // Strip ASCII control characters and Windows-illegal filename characters.
@@ -1344,7 +1344,7 @@ export function buildGraphExportFilename(title: string | undefined, format: Grap
   if (stem === '') {
     stem = FALLBACK_FILENAME_STEM
   } else if (WINDOWS_RESERVED_BASENAME.test(stem)) {
-    stem = `${stem}-graph`
+    stem = `graph-${stem}`
   }
   return `${stem}${extension}`
 }

@@ -1,6 +1,6 @@
 /** Unified session-header companion life-status capsule and quick-control deck. */
 import type React from 'react'
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MemoryId, SessionMemoryLens } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -14,6 +14,8 @@ import { StudyReviewModal } from './StudyReviewModal.tsx'
 import type { MemoryKey, NS } from './locales.ts'
 import type { CompanionTeachingStyle, MemoryDueStudyReviewItem } from './types.ts'
 import { formatFriendlyMemoryError } from './ui-helpers.ts'
+import { CompanionSegmentedFieldset } from './CompanionSegmentedFieldset.tsx'
+import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
 import css from './CompanionCapsule.module.css'
 
 /** Browser event synchronized bidirectionally across hero, capsule deck, and explanation cards when teaching style changes. */
@@ -225,67 +227,6 @@ export const TEACHING_STYLE_DESC_KEYS: Readonly<Record<CompanionTeachingStyle, M
   'concise-direct': 'heroTeachingStyleDescConcise',
 }
 
-/** Shared keyboard-arrow segmented button fieldset used across capsule and companion hero surfaces. */
-export function CompanionSegmentedFieldset<Value extends string>({
-  t,
-  ariaLabel,
-  value,
-  options,
-  disabled,
-  fieldsetClassName,
-  optionClassName,
-  slidingPillClassName,
-  dataAttr,
-  onSelect,
-}: {
-  readonly t: TranslateNS<typeof NS>
-  readonly ariaLabel: string
-  readonly value: Value
-  readonly options: readonly { readonly value: Value; readonly key: MemoryKey }[]
-  readonly disabled: boolean
-  readonly fieldsetClassName: string | undefined
-  readonly optionClassName: string | undefined
-  readonly slidingPillClassName?: string | undefined
-  readonly dataAttr?: Record<string, string> | undefined
-  readonly onSelect: (next: Value) => void
-}): React.JSX.Element {
-  const buttonRefs = useRef<(HTMLButtonElement | null)[]>([])
-  const activeIndex = Math.max(0, options.findIndex(option => option.value === value))
-  const hasSlidingPill = slidingPillClassName !== undefined
-  return (
-    <fieldset
-      className={fieldsetClassName}
-      aria-label={ariaLabel}
-      {...(hasSlidingPill ? {
-        'data-has-sliding-pill': 'true',
-        style: { '--seg-index': activeIndex, '--seg-count': options.length } as CSSProperties,
-      } : {})}
-      {...dataAttr}
-    >
-      {hasSlidingPill && <span className={slidingPillClassName} aria-hidden="true" />}
-      {options.map((option, index) => (
-        <button
-          key={option.value}
-          ref={(node) => { buttonRefs.current[index] = node }}
-          type="button"
-          className={optionClassName}
-          aria-pressed={value === option.value}
-          disabled={disabled}
-          onClick={() => { onSelect(option.value) }}
-          onKeyDown={(event) => {
-            if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
-            event.preventDefault()
-            const delta = event.key === 'ArrowRight' ? 1 : -1
-            buttonRefs.current[(index + delta + options.length) % options.length]?.focus()
-          }}
-        >
-          {t(option.key)}
-        </button>
-      ))}
-    </fieldset>
-  )
-}
-
 const STUDY_INTENT_CHIPS: readonly { readonly id: 'lab' | 'graph' | 'practice'; readonly labelKey: MemoryKey; readonly draftKey: MemoryKey }[] = [
   { id: 'lab', labelKey: 'capsuleIntentLab', draftKey: 'capsuleIntentLabDraft' },
   { id: 'graph', labelKey: 'capsuleIntentGraph', draftKey: 'capsuleIntentGraphDraft' },
@@ -306,6 +247,7 @@ const getDefaultExpression = (): CompanionLiveExpression => DEFAULT_EXPRESSION
 
 /** Props for the compact per-session memory lens switcher {@link SessionMemoryLensBar}. */
 export interface SessionMemoryLensBarProps {
+  readonly compact?: boolean
   readonly t: TranslateNS<typeof NS>
   readonly sessionId: SessionId
   readonly runtime: CompanionCapsuleRuntime
@@ -320,6 +262,7 @@ export interface SessionMemoryLensBarProps {
  * @returns Compact segmented bar with keyboard arrow navigation and live lens feedback.
  */
 export function SessionMemoryLensBar({
+  compact = false,
   t,
   sessionId,
   runtime,
@@ -385,9 +328,8 @@ export function SessionMemoryLensBar({
     })
   }
 
-  return (
-    <div className={css.lensSection} data-avenlo-capsule-memory-lens="">
-      <span className={css.studyTitle}>{t('capsuleMemoryLensTitle')}</span>
+  const controls = (
+    <>
       <CompanionSegmentedFieldset
         t={t}
         ariaLabel={t('capsuleMemoryLensTitle')}
@@ -400,6 +342,21 @@ export function SessionMemoryLensBar({
         onSelect={selectSessionLens}
       />
       <p className={css.vibeDesc}>{t(MEMORY_LENS_DESC_KEYS[activeLens])}</p>
+    </>
+  )
+  return (
+    <div className={compact ? css.compactLens : css.lensSection} data-avenlo-capsule-memory-lens="">
+      {compact ? (
+        <AnimatedDisclosure label={t('capsuleMemoryLensTitle')}
+          summaryExtra={t(MEMORY_LENS_OPTIONS.find(item => item.value === activeLens)?.key ?? 'capsuleMemoryLensFull')}>
+          {controls}
+        </AnimatedDisclosure>
+      ) : (
+        <>
+          <span className={css.studyTitle}>{t('capsuleMemoryLensTitle')}</span>
+          {controls}
+        </>
+      )}
       {onError === undefined && localError !== null && (
         <p className={css.errorText} role="alert">{localError}</p>
       )}
@@ -408,7 +365,7 @@ export function SessionMemoryLensBar({
 }
 
 /**
- * Render the compact session-header companion pill with breathing dot, name/short state, and pending badge.
+ * Render the compact session-header companion pill with name/short state and pending badge.
  * Full mood and status details live in the `title` tooltip and the expanded popover deck.
  * Preserves `aria-label={t('trigger')}` so existing header button selectors remain 100% compatible.
  * @param props - Trigger state, live expression hooks, and toggle callback.
@@ -460,7 +417,6 @@ export function CompanionCapsuleTrigger({
       data-memory-lens={activeLens !== 'full' ? activeLens : undefined}
       onClick={onToggle}
     >
-      <span className={css.breathDot} data-state={effectiveSilent ? 'silent' : 'alive'} aria-hidden="true" />
       <span className={css.moodLabel}>{shortLabel}</span>
       {activeLens !== 'full' && (
         <span className={css.lensTag} data-lens={activeLens}>
@@ -731,6 +687,7 @@ export function CompanionCapsuleDeck({
     pendingTeachingOpRef.current = true
     teachingSeqRef.current += 1
     setTeachingStyleBusy(true)
+    setErrorDetail(null)
     const signal = opController.signal
     void (async () => {
       try {
@@ -743,6 +700,9 @@ export function CompanionCapsuleDeck({
         onDataMutated?.()
       } catch (error: unknown) {
         logCapsuleDegraded('teaching style update failed', error, signal)
+        if (mountedRef.current && !signal.aborted && !isCapsuleAbort(error)) {
+          setErrorDetail(formatFriendlyMemoryError(error, t('digestActionFailed')))
+        }
       } finally {
         pendingTeachingOpRef.current = false
         if (mountedRef.current) {
@@ -789,7 +749,6 @@ export function CompanionCapsuleDeck({
     <section className={css.deck} aria-label={t('capsuleTitle')} data-avenlo-companion-deck="">
       <div className={css.deckHeader}>
         <div className={css.statusCluster}>
-          <span className={css.breathDot} data-state={effectiveSilent ? 'silent' : 'alive'} aria-hidden="true" />
           <span className={css.companionName}>
             {t('capsuleStatusHeadline', { name: resolvedName, mood: resolvedMood })}
           </span>

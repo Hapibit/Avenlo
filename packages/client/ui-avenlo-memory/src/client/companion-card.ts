@@ -52,7 +52,7 @@ export const COMPANION_STYLE_SWEAR_LEVELS: readonly CompanionStyle['swearLevel']
 const VALID_STYLE_LENGTHS = new Set<string>(COMPANION_STYLE_LENGTHS)
 const VALID_SWEAR_LEVELS = new Set<string>(COMPANION_STYLE_SWEAR_LEVELS)
 const VALID_USER_ADDRESS_SCENES = new Set<string>(USER_ADDRESS_SCENES)
-const WINDOWS_RESERVED_BASENAMES = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/iu
+const WINDOWS_RESERVED_BASENAMES = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 const MAX_FILENAME_STEM_CHARS = 64
 const MAX_EXPORTED_AT_LENGTH = 64
 const DEFAULT_FILENAME_STEM = 'companion'

@@ -10,6 +10,10 @@ import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import css from './ExplainToolRow.module.css'
 import { parseExplainWidgetMeta, readStreamedWidgetTitle } from './frame.ts'
 import type { NS } from './locales.ts'
+import {
+  extractPartialExplainArgs,
+  readPartialArgsFromPreparingBlock,
+} from './streaming-preview.ts'
 
 /** Complete props passed to {@link ExplainToolRow}. */
 export type ExplainToolRowProps = ToolCallViewProps & PropsLocale<typeof NS>
@@ -24,6 +28,14 @@ const noop = (): void => undefined
  */
 export function ExplainToolRow(props: ExplainToolRowProps): React.JSX.Element {
   if (props.phase === 'preparing') {
+    const partial = readPartialArgsFromPreparingBlock(props.block.args)
+    const hasStreamedHtml = partial.html !== undefined && partial.html.trim().length > 0
+    const statusText = partial.action === 'update'
+      ? props.t('toolRowUpdating')
+      : hasStreamedHtml
+        ? props.t('toolRowStreaming')
+        : undefined
+    const showSummary = statusText !== undefined || (partial.title !== undefined && partial.title.length > 0)
     return (
       <div
         role="status"
@@ -38,6 +50,16 @@ export function ExplainToolRow(props: ExplainToolRowProps): React.JSX.Element {
           expandable={false}
           onToggle={noop}
           running
+          collapsedContent={showSummary
+            ? (
+              <span className={css.summary}>
+                {statusText !== undefined && <span className={css.stateText}>{statusText}</span>}
+                {partial.title !== undefined && partial.title.length > 0 && (
+                  <span className={css.widgetTitle}>{partial.title}</span>
+                )}
+              </span>
+            )
+            : undefined}
         />
       </div>
     )
@@ -54,9 +76,10 @@ export function ExplainToolRow(props: ExplainToolRowProps): React.JSX.Element {
         : 'done'
   const settledMeta = settled && !block.isError ? parseExplainWidgetMeta(block.meta) : null
   const rawArgs = settled ? block.call?.argsRaw : block.argsRaw
-  const widgetTitle = settledMeta?.title ?? readStreamedWidgetTitle(rawArgs, '')
+  const partialArgs = settled ? {} : extractPartialExplainArgs(rawArgs)
+  const widgetTitle = settledMeta?.title ?? partialArgs.title ?? readStreamedWidgetTitle(rawArgs, '')
   const statusLabel = state === 'running'
-    ? t('toolRowRunning')
+    ? (partialArgs.action === 'update' ? t('toolRowUpdating') : t('toolRowRunning'))
     : state === 'stopped'
       ? t('toolRowStopped')
       : state === 'error'

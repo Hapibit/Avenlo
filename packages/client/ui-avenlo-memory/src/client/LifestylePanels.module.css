@@ -131,7 +131,7 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
   white-space: nowrap;
 }
 
-.nowBadge::before { background: var(--avenlo-hue-mint); content: ""; width: 6px; height: 6px; border-radius: 50%; corner-shape: round; }
+.nowBadge { color: color-mix(in srgb, var(--avenlo-hue-mint) 60%, var(--dsw-alias-label-primary)); font-weight: 500; }
 .nowSummary { margin: 0; font-size: 13.5px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
 .nowTimeline { gap: 1px; padding-top: 8px; border-top: 0.5px solid var(--dsw-alias-border-l3); }
 .nowTimelineHeading { margin: 0 0 3px; font-size: 12px; font-weight: 500; line-height: 1.4; color: var(--dsw-alias-label-tertiary); }
@@ -271,8 +271,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 }
 
 .tempPill strong { color: var(--dsw-alias-label-primary); font-weight: 500; }
-.statusDot { flex: none; width: 6px; height: 6px; border-radius: 50%; corner-shape: round; background: var(--avenlo-hue-jade); }
-.statusPill[data-sleeping="true"] .statusDot { background: var(--avenlo-hue-violet); }
 .emotionTags { display: flex; flex-wrap: wrap; gap: 6px; }
 
 .calm { --tag-hue: var(--avenlo-hue-sky); }
@@ -286,18 +284,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 .unknown { --tag-hue: var(--dsw-alias-label-tertiary); }
 
 .emotionTags > span[data-tone] { padding: 2px 8px; border: 0.5px solid color-mix(in srgb, var(--tag-hue) 26%, transparent); font-size: 12px; }
-
-.timelineMeta .diaryMood::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-inline-end: 6px;
-  vertical-align: 0.1em;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--tag-hue);
-}
 
 .emotionTags > span[data-tone],
 .reviewMeta[data-period] > [data-tone],
@@ -393,8 +379,7 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 
 .pane { min-width: 0; }
 .pane h3 { margin: 0; font-size: 14px; font-weight: 500; }
-.inlineHint { display: flex; align-items: baseline; gap: 8px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.6; }
-.inlineHint::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; corner-shape: round; background: var(--dsw-alias-state-warn-primary); }
+.inlineHint { color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.6; }
 
 .diaryToolbar,
 .toolbarRow {
@@ -412,7 +397,6 @@ fieldset.actions { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 .toolbarActions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .toolbarActions > button { height: 36px; border-radius: var(--dsw-radius-md); }
 .toolbarActions .writeDiary:enabled { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); border: 0; }
-.toolbarActions .writeDiary:enabled:hover { background: var(--dsw-alias-label-secondary); }
 
 .compactAction {
   box-sizing: border-box;
@@ -465,6 +449,21 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
 .timelineMeta small,
 .reviewKey { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .timelineMeta button { flex: none; }
+.diaryCount { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.diaryList .timelineItem + .timelineItem { margin-top: 20px; padding-top: 20px; }
+.diaryList .timelineMeta small { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.diaryList .reviewActions { gap: 2px; flex-wrap: wrap; }
+.diaryList .reviewActions button { min-height: 32px; color: var(--dsw-alias-label-secondary); }
+.diaryText {
+  max-inline-size: 44em;
+  padding-block-start: 8px;
+  font-size: 15px;
+  line-height: 1.85;
+  color: var(--dsw-alias-label-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .entryText { padding-top: 6px; font-size: 14.5px; line-height: 1.72; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .reviewList { border-top: 0.5px solid var(--dsw-alias-border-l1); }
@@ -479,6 +478,10 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
 .composeDue { flex: 0 1 210px; min-width: min(100%, 180px); }
 .composeRow > button { flex: none; height: 36px; }
 
+.diaryFilterRow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.diaryFilterInput { flex: 1 1 220px; min-width: 0; }
+.diaryFilterRow > button { flex: none; min-height: 36px; height: 36px; }
+
 .promiseRow { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; padding: 13px 0; border-top: 0.5px solid var(--dsw-alias-border-l1); }
 .promiseMain { flex: 1 1 220px; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .promiseMain > span { min-width: 0; overflow-wrap: anywhere; }
@@ -487,7 +490,8 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
 .rowActions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: none; }
 
 .toggleGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 24px; padding-bottom: 18px; border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
-.saveRow { display: flex; justify-content: flex-end; gap: 12px; padding-top: 14px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.saveRow { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 10px 12px; padding-top: 14px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.dirtyStatus { margin-inline-end: auto; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 .planOverview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
 .planHead { gap: 4px; }
 .planTitle { color: var(--dsw-alias-label-primary); font-size: 15px; font-weight: 500; line-height: 1.5; }
@@ -635,6 +639,7 @@ button.dangerConfirmBtn { border: 0.5px solid var(--dsw-alias-border-l2); backgr
 .compactAction:active:not(:disabled) { transform: scale(0.97); }
 
 @media (hover: hover) and (pointer: fine) {
+  .toolbarActions .writeDiary:enabled:hover { background: var(--dsw-alias-button-primary-hover); }
   .meter:hover { background: color-mix(in srgb, var(--dsw-alias-label-secondary) 6%, transparent); color: var(--dsw-alias-label-primary); }
   .meter:hover .meterLabel { color: var(--dsw-alias-label-primary); }
   .bodyCareGrid .careBtn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l3); color: var(--dsw-alias-label-primary); }

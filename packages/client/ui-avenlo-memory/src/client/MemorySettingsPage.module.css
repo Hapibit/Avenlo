@@ -59,7 +59,8 @@
   color: var(--dsw-alias-label-primary);
 }
 
-.statusWrap { display: inline-flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-secondary); }
+.statusWrap { display: inline-flex; align-items: center; color: var(--dsw-alias-label-secondary); }
+.statusWrap[data-tone="warning"] { color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 72%, var(--dsw-alias-label-primary)); font-weight: 500; }
 
 .card {
   padding: 2px 18px 12px;

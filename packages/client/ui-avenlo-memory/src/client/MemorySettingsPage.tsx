@@ -7,11 +7,9 @@ import {
   SelectMenu,
   SettingsForm,
   SettingsValueField,
-  StateDot,
   useAbortableResource,
   type SegmentedControlOption,
   type SelectMenuOption,
-  type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -173,11 +171,13 @@ export function MemorySettingsPage({
         ? 'memoryStatusLocal'
         : 'memoryStatusLexical'
 
-  const statusDot: StateDotState = state.savedMode === 'bailian'
-    ? (savedBailianAuthorized ? 'done' : 'warning')
-    : state.savedMode === 'remote'
-      ? (savedRemoteAuthorized && state.configured ? 'done' : 'warning')
-      : 'done'
+  const statusWarning = state.dirty || (
+    state.savedMode === 'bailian'
+      ? !savedBailianAuthorized
+      : state.savedMode === 'remote'
+        ? !(savedRemoteAuthorized && state.configured)
+        : false
+  )
 
   const updateWorkspaceSelection = (updater: (previous: readonly string[]) => readonly string[]): void => {
     const next = updater(workspaceIdsRef.current)
@@ -345,8 +345,7 @@ export function MemorySettingsPage({
           <h2>{t('memorySettingsTitle')}</h2>
         </div>
         {state.available && (
-          <div className={css.statusWrap} role="status">
-            <StateDot state={state.dirty ? 'warning' : statusDot} size={8} />
+          <div className={css.statusWrap} data-tone={statusWarning ? 'warning' : undefined} role="status">
             <span>{t(state.dirty ? 'memoryPendingChanges' : statusKey)}</span>
           </div>
         )}

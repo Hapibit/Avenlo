@@ -45,17 +45,17 @@ it('renders live body, diary and routine data from the same resource without gen
   const f = fixture()
   const view = render(<CompanionLifestyle {...f.props} />)
   expect(f.addresses[0]).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/0')
-  expect(screen.getByRole('tab', { name: '当前身体状态' }).getAttribute('aria-selected')).toBe('true')
+  expect(screen.getByRole('tab', { name: '日记 · 复盘' }).getAttribute('aria-selected')).toBe('true')
+  expect(screen.getByText('合成日记内容')).toBeTruthy()
+  const diaryGeneration = screen.queryByRole('button', { name: '现在写一篇' })
+  if (diaryGeneration) expect(diaryGeneration).toHaveProperty('disabled', true)
+  fireEvent.click(screen.getByRole('tab', { name: '当前身体状态' }))
   expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
   expect(view.container.querySelectorAll('details')).toHaveLength(0)
   const metricsTrigger = screen.getByRole('button', { name: new RegExp(zh.lifeViewMetrics) })
   expect(metricsTrigger.getAttribute('aria-expanded')).toBe('false')
   fireEvent.click(metricsTrigger)
   expect(screen.getByRole('meter', { name: '多巴胺' }).getAttribute('aria-valuenow')).toBe('50')
-  fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
-  expect(screen.getByText('合成日记内容')).toBeTruthy()
-  const diaryGeneration = screen.queryByRole('button', { name: '现在写一篇' })
-  if (diaryGeneration) expect(diaryGeneration).toHaveProperty('disabled', true)
   fireEvent.click(screen.getByRole('tab', { name: '作息' }))
   expect(screen.getByRole('textbox', { name: '当前作息说明' })).toHaveProperty('value', '合成作息')
   const scheduleGeneration = screen.queryByRole('button', { name: zh.lifeThink })
@@ -78,6 +78,7 @@ it('refreshes today, the default month and generation targets when the page rega
 it('keeps a deliberately browsed month while refreshing the current day across midnight', () => {
   const f = fixture()
   render(<CompanionLifestyle {...f.props} />)
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   fireEvent.click(screen.getByText(zh.lifeCycleDetails))
   fireEvent.click(screen.getByRole('button', { name: '上一月' }))
   vi.setSystemTime(new Date('2026-11-14T00:01:00'))
@@ -123,12 +124,14 @@ it('shows loading and retries a failed resource with a new revision', async () =
   expect(screen.getByRole('alert').textContent).toContain('synthetic transport failure')
   fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: '重试' }))
   expect(addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-11/1')
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   expect(screen.getByRole('meter', { name: zh.lifeHunger }).getAttribute('aria-valuenow')).toBe('65')
 })
 
 it('forwards body edits, body actions and life commands with the original abort signals', async () => {
   const f = fixture()
   render(<CompanionLifestyle {...f.props} />)
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   fireEvent.click(screen.getByText(zh.lifeCycleDetails))
   fireEvent.change(screen.getByRole('spinbutton', { name: '周期天数' }), { target: { value: '30' } })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存身体设置' })) })
@@ -146,11 +149,13 @@ it.each(['body', 'action', 'life'] as const)('reports failure rather than saving
   const f = fixture()
   render(<CompanionLifestyle {...f.props} companionActions={{}} />)
   if (kind === 'body') {
+    fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
     fireEvent.click(screen.getByText(zh.lifeCycleDetails))
     fireEvent.change(screen.getByRole('spinbutton', { name: '周期天数' }), { target: { value: '30' } })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存身体设置' })) })
     expect(screen.getByRole('spinbutton', { name: '周期天数' })).toHaveProperty('value', '30')
   } else if (kind === 'action') {
+    fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '哄一哄' })) })
   } else {
     fireEvent.click(screen.getByRole('tab', { name: '日记 · 复盘' }))
@@ -166,6 +171,7 @@ it.each(['body', 'action', 'life'] as const)('reports failure rather than saving
 it('changes month and refreshes by revising the resource address', async () => {
   const f = fixture()
   render(<CompanionLifestyle {...f.props} />)
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   fireEvent.click(screen.getByText(zh.lifeCycleDetails))
   fireEvent.click(screen.getByRole('button', { name: '上一月' }))
   expect(f.addresses.at(-1)).toBe('dsh-resource://avenlolifestyle/2026-11-13/2026-10/0')
@@ -197,6 +203,7 @@ it('releases old resource streams on month change and unmount using a cancellabl
     return useSyncExternalStore(binding.subscribe, binding.getSnapshot)
   }) as Props['useResource']
   const view = render(<CompanionLifestyle t={translate} useResource={useResource} companionActions={{}} />)
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   await waitFor(() => { expect(screen.getByRole('meter', { name: zh.lifeHunger })).toBeTruthy() })
   expect(opened[0]).toMatchObject({ day: '2026-11-13', month: '2026-11' })
   fireEvent.click(screen.getByText(zh.lifeCycleDetails))
@@ -288,6 +295,7 @@ it('forwards CompanionBodyActionOutcome inline in CompanionLifestyle and degrade
     .mockResolvedValueOnce(undefined)
 
   const view = render(<CompanionLifestyle {...f.props} />)
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh.lifeComfort })) })
   const outcomeBar = view.container.querySelector('[data-body-feedback="comfort"]')
   expect(outcomeBar?.getAttribute('aria-live')).toBe('polite')
@@ -307,6 +315,7 @@ it('preserves free-form NumberField drafts during partial typing and enables hal
   render(<CompanionLifestyle {...f.props} />)
 
   // 1. BodyPane NumberField keeps empty / partial-digit input mid-typing without snapping back to 28/20
+  fireEvent.click(screen.getByRole('tab', { name: zh.lifeBodyNow }))
   fireEvent.click(screen.getByText(zh.lifeCycleDetails))
   const cycleDaysInput = screen.getByRole<HTMLInputElement>('spinbutton', { name: zh.lifeCycleDays })
   expect(cycleDaysInput.value).toBe('28')

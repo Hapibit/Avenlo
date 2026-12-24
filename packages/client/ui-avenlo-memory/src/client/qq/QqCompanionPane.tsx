@@ -1,0 +1,856 @@
+import type React from 'react'
+import { useCallback, useEffect, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react'
+import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
+import { HomeCard, HomeChoices } from '../HomeCard.tsx'
+import { TextField } from '../LifestyleFields.tsx'
+import lifeCss from '../LifestylePanels.module.css'
+import { PANIC_HIDE_PET_EVENT, PANIC_TOGGLE_EVENT, PANIC_TOGGLE_RESULT_SYMBOL } from '../PanicSwitch.tsx'
+import {
+  createQqTranslator,
+  formatQqNotice,
+  resolveQqLocale,
+  translateQqErrorCode,
+} from './locales.ts'
+import { createQqChatTranslator } from './qq-chat-locales.ts'
+import type { QqCompanionPaneProps, QqDeliveryTarget } from './qq-contract.ts'
+export type { QqCompanionPaneProps } from './qq-contract.ts'
+import {
+  isPromiseLikeBoolean,
+  readEventSilenceTarget,
+  resolveSurfControlsView,
+} from './qq-pane-helpers.ts'
+import {
+  buildSaveRequest,
+  computeSettingsFormPhase,
+  createInitialQqUiState,
+  loadQqWorkspaceSnapshot,
+  reduceQqUiState,
+  type QqSettingsDraft,
+  type QqSubTab,
+} from './qq-ui-controller.ts'
+import { QqAgentWorkSection } from './QqAgentWorkSection.tsx'
+import { QqBehaviorSection } from './QqBehaviorSection.tsx'
+import { QqChatPanel } from './QqChatPanel.tsx'
+import qqCss from './QqCompanionPane.module.css'
+import { QqLedgerPanel } from './QqLedgerPanel.tsx'
+import { NapcatAdvancedControls, QqLoginCard } from './QqLoginCard.tsx'
+import { QqProactiveSection } from './QqProactiveSection.tsx'
+import { QqStickersPanel } from './QqStickersPanel.tsx'
+import { QqVoiceSection } from './QqVoiceSection.tsx'
+import { useQqLoginSession } from './use-qq-login.ts'
+
+const DELIVERY_TARGETS: readonly QqDeliveryTarget[] = ['desktop_pet', 'qq_owner_dm', 'silent']
+const VOICE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  'voiceReplyMode',
+  'ttsBackend',
+  'ttsVoiceId',
+  'ttsSpeechRate',
+  'ttsApiKey',
+])
+const ADVANCED_GATEWAY_ERROR_KEYS: ReadonlySet<string> = new Set(['wsUrl', 'botQq', 'oneBotToken'])
+const PROACTIVE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  'proactiveMinIntervalMinutes',
+  'proactiveQuietHours',
+  'proactiveThreshold',
+  'proactiveRate',
+])
+const AGENT_WORK_ERROR_KEYS: ReadonlySet<string> = new Set([
+  'ownerAgentMode',
+  'ownerAgentSessionId',
+])
+const PANIC_RECONCILE_DELAY_MS = 180
+
+interface QqSubTabItem {
+  readonly value: QqSubTab
+  readonly label: string
+  readonly id: string
+  readonly panelId: string
+  readonly dirty?: boolean | undefined
+}
+
+function QqSubTabs(props: {
+  readonly label: string
+  readonly value: QqSubTab
+  readonly items: readonly QqSubTabItem[]
+  readonly onChange: (value: QqSubTab) => void
+}): React.JSX.Element {
+  const { label, value, items, onChange } = props
+  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    const next = event.key === 'ArrowRight'
+      ? (index + 1) % items.length
+      : event.key === 'ArrowLeft'
+        ? (index + items.length - 1) % items.length
+        : event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? items.length - 1
+            : undefined
+    const item = next === undefined ? undefined : items[next]
+    if (next === undefined || item === undefined) return
+    event.preventDefault()
+    event.stopPropagation()
+    onChange(item.value)
+    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
+  }
+  return (
+    <div className={qqCss.subTabBar} role="tablist" aria-label={label}>
+      {items.map((item, index) => (
+        <button
+          key={item.value}
+          type="button"
+          role="tab"
+          id={item.id}
+          className={qqCss.subTabButton}
+          aria-controls={item.panelId}
+          aria-selected={value === item.value}
+          data-dirty={item.dirty === true ? 'true' : undefined}
+          tabIndex={value === item.value ? 0 : -1}
+          onClick={() => { onChange(item.value) }}
+          onKeyDown={(event) => { onKeyDown(event, index) }}
+        >
+          <span>{item.label}</span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * Render the Companion Lifestyle QQ sub-tab managing QQ QR login, preferences, voice, stickers, and activity ledger.
+ * @param props - Optional `avenloQq` Remote bridge, tab visibility flag, and sibling translated tab copy for locale sync.
+ * @returns QQ Companion workbench element.
+ */
+export function QqCompanionPane(props: QqCompanionPaneProps): React.JSX.Element {
+  const { remote, active = true, sampleTabLabel } = props
+  const locale = resolveQqLocale(sampleTabLabel)
+  const t = createQqTranslator(locale)
+  const chatT = createQqChatTranslator(locale)
+  const [state, dispatch] = useReducer(reduceQqUiState, undefined, createInitialQqUiState)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [auditioning, setAuditioning] = useState(false)
+  const [triggeringSurfPlatform, setTriggeringSurfPlatform] = useState<'auto' | 'bilibili' | 'douyin' | null>(null)
+  const [refreshingLedger, setRefreshingLedger] = useState(false)
+  const [reloadingBaseline, setReloadingBaseline] = useState(false)
+  const [busyStickerIds, setBusyStickerIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [busyScopeKeys, setBusyScopeKeys] = useState<ReadonlySet<string>>(() => new Set())
+
+  const navId = useId()
+  const deliveryHeadingId = useId()
+  const stickerReqSeq = useRef(0)
+  const auditionReqSeq = useRef(0)
+  const overviewSyncSeq = useRef(0)
+  const ledgerRefreshSeq = useRef(0)
+  const activePanicToggleRef = useRef<number | null>(null)
+  const savingRef = useRef(false)
+  const auditionInflightRef = useRef(false)
+  const triggeringSurfRef = useRef(false)
+  const refreshingLedgerRef = useRef(false)
+  const reloadingBaselineRef = useRef(false)
+  const busyStickerIdsRef = useRef<Set<string>>(new Set())
+  const busyScopeKeysRef = useRef<Set<string>>(new Set())
+  const prevHasAdvancedErrorsRef = useRef(false)
+  const mountedRef = useRef(true)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
+    if (!active || state.subTab !== 'gateway' || !state.auditionAudioBase64) {
+      audioRef.current?.pause()
+    }
+  }, [active, state.subTab, state.auditionAudioBase64])
+
+  useEffect(() => {
+    if (!active) return
+    let cancelled = false
+    const seq = ++overviewSyncSeq.current
+    void loadQqWorkspaceSnapshot(remote).then(
+      (action) => {
+        if (cancelled || !mountedRef.current) return
+        if (seq !== overviewSyncSeq.current) {
+          if (action.type === 'LOAD_SUCCESS') dispatch({ ...action, preserveOverview: true })
+          return
+        }
+        dispatch(action)
+      },
+      (err: unknown) => {
+        if (!cancelled && mountedRef.current && seq === overviewSyncSeq.current) {
+          dispatch({ type: 'LOAD_UNAVAILABLE', reason: err instanceof Error ? err.message : 'qq.err.load_failed' })
+        }
+      },
+    )
+    return () => { cancelled = true }
+  }, [remote, active])
+
+  useEffect(() => {
+    if (!active || !remote || typeof window === 'undefined') return
+    let reconcileTimer: number | null = null
+    const clearReconcileTimer = (): void => {
+      if (reconcileTimer !== null) {
+        window.clearTimeout(reconcileTimer)
+        reconcileTimer = null
+      }
+    }
+    const readSettledOverview = (seq: number, expectedMuted: boolean | undefined, allowFollowUp: boolean): void => {
+      void remote.getOverview()
+        .then((res) => {
+          if (!mountedRef.current || seq !== overviewSyncSeq.current || !res.ok) return
+          const mismatched = expectedMuted !== undefined && res.value.silentLatchActive !== expectedMuted
+          if (mismatched && allowFollowUp) {
+            clearReconcileTimer()
+            reconcileTimer = window.setTimeout(() => {
+              reconcileTimer = null
+              if (!mountedRef.current || seq !== overviewSyncSeq.current) return
+              readSettledOverview(seq, expectedMuted, false)
+            }, PANIC_RECONCILE_DELAY_MS)
+            return
+          }
+          dispatch({ type: 'SYNC_HOST_OVERVIEW', overview: res.value })
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          console.warn('[ui-avenlo-memory] qq silence overview refresh failed:', msg)
+        })
+    }
+    const refreshFromExternalSilence = (event: Event): void => {
+      if (event.type === PANIC_HIDE_PET_EVENT && activePanicToggleRef.current !== null) {
+        return
+      }
+      clearReconcileTimer()
+      const seq = ++overviewSyncSeq.current
+      const isPanicToggle = event.type === PANIC_TOGGLE_EVENT
+      if (isPanicToggle) activePanicToggleRef.current = seq
+      const expectedMuted = readEventSilenceTarget(event)
+      if (expectedMuted !== undefined) {
+        dispatch({ type: 'SYNC_OPTIMISTIC_SILENT', muted: expectedMuted })
+      }
+      const isStaleSync = (curSeq: number): boolean => !mountedRef.current || curSeq !== overviewSyncSeq.current
+      const awaitToggleAndSync = async (): Promise<void> => {
+        try {
+          await Promise.resolve()
+          if (isStaleSync(seq)) return
+          const rawResult: unknown = Reflect.get(event, PANIC_TOGGLE_RESULT_SYMBOL)
+          let effectiveExpected = expectedMuted
+          if (isPromiseLikeBoolean(rawResult)) {
+            try {
+              const toggleOk = await rawResult
+              if (!toggleOk) effectiveExpected = undefined
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err)
+              console.warn('[ui-avenlo-memory] qq panic toggle wait failed:', msg)
+              effectiveExpected = undefined
+            }
+          }
+          if (isStaleSync(seq)) return
+          readSettledOverview(seq, effectiveExpected, true)
+        } finally {
+          if (isPanicToggle && activePanicToggleRef.current === seq) {
+            activePanicToggleRef.current = null
+          }
+        }
+      }
+      void awaitToggleAndSync()
+    }
+    window.addEventListener(PANIC_TOGGLE_EVENT, refreshFromExternalSilence)
+    window.addEventListener(PANIC_HIDE_PET_EVENT, refreshFromExternalSilence)
+    return () => {
+      activePanicToggleRef.current = null
+      clearReconcileTimer()
+      window.removeEventListener(PANIC_TOGGLE_EVENT, refreshFromExternalSilence)
+      window.removeEventListener(PANIC_HIDE_PET_EVENT, refreshFromExternalSilence)
+    }
+  }, [remote, active])
+
+  const dispatchRpcError = useCallback((res: {
+    readonly code: string
+    readonly message: string
+    readonly fieldErrors?: Record<string, string> | undefined
+  }): void => {
+    dispatch({
+      type: 'SAVE_ERROR',
+      codeOrDetail: res.message || res.code,
+      ...(res.fieldErrors !== undefined ? { fieldErrors: res.fieldErrors } : {}),
+    })
+  }, [])
+
+  const dispatchCatchError = useCallback((err: unknown): void => {
+    if (!mountedRef.current) return
+    dispatch({ type: 'SAVE_ERROR', codeOrDetail: err instanceof Error ? err.message : 'qq.err.transport' })
+  }, [])
+
+  const syncOverviewAfterLogin = useCallback((): void => {
+    if (!remote) return
+    const seq = ++overviewSyncSeq.current
+    void remote.getOverview()
+      .then((res) => {
+        if (!mountedRef.current || seq !== overviewSyncSeq.current) return
+        if (res.ok) dispatch({ type: 'SYNC_HOST_OVERVIEW', overview: res.value })
+        else dispatchRpcError(res)
+      })
+      .catch((err: unknown) => {
+        if (seq === overviewSyncSeq.current) dispatchCatchError(err)
+      })
+  }, [remote, dispatchRpcError, dispatchCatchError])
+
+  const refreshLedger = useCallback((): void => {
+    if (!remote || refreshingLedgerRef.current) return
+    refreshingLedgerRef.current = true
+    setRefreshingLedger(true)
+    const seq = ++ledgerRefreshSeq.current
+    const ovSeq = ++overviewSyncSeq.current
+    void Promise.all([remote.listSurfAndSocialLedger(), remote.getOverview()])
+      .then(([ledgerRes, ovRes]) => {
+        if (!mountedRef.current || seq !== ledgerRefreshSeq.current) return
+        if (ledgerRes.ok) {
+          dispatch({
+            type: 'SYNC_LEDGER',
+            surfItems: ledgerRes.value.surfItems,
+            peerProfiles: ledgerRes.value.peerProfiles,
+            ...(ovRes.ok && ovSeq === overviewSyncSeq.current ? { overview: ovRes.value } : {}),
+          })
+        } else {
+          dispatchRpcError(ledgerRes)
+        }
+      })
+      .catch((err: unknown) => {
+        if (seq === ledgerRefreshSeq.current) dispatchCatchError(err)
+      })
+      .finally(() => {
+        refreshingLedgerRef.current = false
+        if (mountedRef.current) setRefreshingLedger(false)
+      })
+  }, [remote, dispatchRpcError, dispatchCatchError])
+
+  useEffect(() => {
+    if (!active || !remote || state.subTab !== 'ledger') return
+    refreshLedger()
+  }, [active, remote, state.subTab, refreshLedger])
+
+  const loginSession = useQqLoginSession(remote, active, syncOverviewAfterLogin)
+
+  const phase = computeSettingsFormPhase(state)
+  const phaseLabel = phase === 'unavailable' ? t.phaseUnavailable : phase === 'draft' ? t.phaseDraft : t.phaseSaved
+  const draft = state.draft
+  const ov = state.overview
+  const allErrorEntries = Object.entries(state.fieldErrors)
+  const hasErrors = allErrorEntries.length > 0
+  const advancedErrorEntries = allErrorEntries.filter(([k]) => ADVANCED_GATEWAY_ERROR_KEYS.has(k))
+  const voiceErrorEntries = allErrorEntries.filter(([k]) => VOICE_ERROR_KEYS.has(k))
+  const proactiveErrorEntries = allErrorEntries.filter(([k]) => PROACTIVE_ERROR_KEYS.has(k))
+  const agentWorkErrorEntries = allErrorEntries.filter(([k]) => AGENT_WORK_ERROR_KEYS.has(k))
+  const primaryErrorEntries = allErrorEntries.filter(
+    ([k]) => !ADVANCED_GATEWAY_ERROR_KEYS.has(k)
+      && !VOICE_ERROR_KEYS.has(k)
+      && !PROACTIVE_ERROR_KEYS.has(k)
+      && !AGENT_WORK_ERROR_KEYS.has(k),
+  )
+  const hasAdvancedErrors = advancedErrorEntries.length > 0 || Boolean(loginSession.advancedError)
+
+  useEffect(() => {
+    if (hasAdvancedErrors && !prevHasAdvancedErrorsRef.current) {
+      setAdvancedOpen(true)
+    }
+    prevHasAdvancedErrorsRef.current = hasAdvancedErrors
+  }, [hasAdvancedErrors])
+
+  const noticeOut = formatQqNotice(state.notice, locale)
+  const patchDraft = (patch: Partial<QqSettingsDraft>): void => { dispatch({ type: 'PATCH_DRAFT', patch }) }
+
+  const saveDraft = (): void => {
+    if (!remote || !ov || !state.baseline || !draft || hasErrors || phase !== 'draft' || state.saving || savingRef.current) {
+      return
+    }
+    savingRef.current = true
+    dispatch({ type: 'SAVE_START' })
+    void remote.saveSettings(buildSaveRequest(ov.revision, state.baseline, draft))
+      .then((res) => {
+        if (!mountedRef.current) return
+        if (res.ok) {
+          overviewSyncSeq.current += 1
+          dispatch({ type: 'SAVE_SUCCESS', overview: res.value })
+        } else if (res.code === 'REVISION_CONFLICT') {
+          dispatch({ type: 'SAVE_CONFLICT', currentRevision: res.currentRevision ?? ov.revision + 1 })
+        } else {
+          dispatchRpcError(res)
+        }
+      })
+      .catch(dispatchCatchError)
+      .finally(() => { savingRef.current = false })
+  }
+
+  const reloadHostBaseline = (): void => {
+    if (!remote || reloadingBaselineRef.current) return
+    reloadingBaselineRef.current = true
+    setReloadingBaseline(true)
+    const seq = ++overviewSyncSeq.current
+    void remote.getOverview()
+      .then((res) => {
+        if (!mountedRef.current || seq !== overviewSyncSeq.current) return
+        if (res.ok) dispatch({ type: 'RELOAD_HOST_BASELINE', overview: res.value })
+        else dispatchRpcError(res)
+      })
+      .catch((err: unknown) => {
+        if (seq === overviewSyncSeq.current) dispatchCatchError(err)
+      })
+      .finally(() => {
+        reloadingBaselineRef.current = false
+        if (mountedRef.current) setReloadingBaseline(false)
+      })
+  }
+
+  const runAudition = (): void => {
+    if (!remote || !draft || auditionInflightRef.current) return
+    auditionInflightRef.current = true
+    setAuditioning(true)
+    const seq = ++auditionReqSeq.current
+    void remote.auditionVoice({
+      backend: draft.ttsBackend,
+      voiceId: draft.ttsVoiceId,
+      speechRate: draft.ttsSpeechRate,
+    })
+      .then((res) => {
+        if (!mountedRef.current || seq !== auditionReqSeq.current) return
+        if (res.ok) dispatch({ type: 'AUDITION_READY', audioBase64: res.value.audioBase64, durationMs: res.value.durationMs })
+        else dispatchRpcError(res)
+      })
+      .catch((err: unknown) => {
+        if (seq === auditionReqSeq.current) dispatchCatchError(err)
+      })
+      .finally(() => {
+        auditionInflightRef.current = false
+        if (mountedRef.current) setAuditioning(false)
+      })
+  }
+
+  const runTriggerSurfNow = (platform: 'bilibili' | 'douyin' = 'bilibili'): void => {
+    if (!remote || triggeringSurfRef.current) return
+    triggeringSurfRef.current = true
+    setTriggeringSurfPlatform(platform)
+    void remote.triggerSurfNow({ platform })
+      .then((res) => {
+        if (!mountedRef.current) return
+        if (res.ok) {
+          ledgerRefreshSeq.current += 1
+          dispatch({ type: 'APPLY_SURF_RESULT', result: res.value, requestedPlatform: platform })
+        } else {
+          dispatchRpcError(res)
+        }
+      })
+      .catch(dispatchCatchError)
+      .finally(() => {
+        triggeringSurfRef.current = false
+        if (mountedRef.current) setTriggeringSurfPlatform(null)
+      })
+  }
+
+  const saveQuickSurfSettings = (patch: { readonly surfEnabled?: boolean; readonly surfFrameCount?: number }): void => {
+    if (!remote || !ov || state.saving || savingRef.current) return
+    savingRef.current = true
+    dispatch({ type: 'SAVE_START' })
+    void remote.saveSettings({ expectedRevision: ov.revision, ...patch })
+      .then((res) => {
+        if (!mountedRef.current) return
+        if (res.ok) {
+          overviewSyncSeq.current += 1
+          dispatch({ type: 'QUICK_SURF_SAVE_SUCCESS', overview: res.value })
+        } else if (res.code === 'REVISION_CONFLICT') {
+          dispatch({ type: 'SAVE_CONFLICT', currentRevision: res.currentRevision ?? ov.revision + 1 })
+        } else {
+          dispatchRpcError(res)
+        }
+      })
+      .catch(dispatchCatchError)
+      .finally(() => { savingRef.current = false })
+  }
+
+  const runStickerAction = (id: string, task: () => Promise<void>): void => {
+    if (busyStickerIdsRef.current.has(id)) return
+    busyStickerIdsRef.current.add(id)
+    setBusyStickerIds(new Set(busyStickerIdsRef.current))
+    void task().finally(() => {
+      busyStickerIdsRef.current.delete(id)
+      if (mountedRef.current) setBusyStickerIds(new Set(busyStickerIdsRef.current))
+    })
+  }
+
+  const runScopeAction = (scopeKey: string, task: () => Promise<void>): void => {
+    if (busyScopeKeysRef.current.has(scopeKey)) return
+    busyScopeKeysRef.current.add(scopeKey)
+    setBusyScopeKeys(new Set(busyScopeKeysRef.current))
+    void task().finally(() => {
+      busyScopeKeysRef.current.delete(scopeKey)
+      if (mountedRef.current) setBusyScopeKeys(new Set(busyScopeKeysRef.current))
+    })
+  }
+
+  const biliSnap = loginSession.snapshot?.bili
+  const surfControls = resolveSurfControlsView({
+    surfStatus: ov?.surfStatus,
+    silentLatchActive: ov?.silentLatchActive === true,
+    triggering: triggeringSurfPlatform !== null,
+    saving: state.saving,
+    locale,
+    t,
+  })
+  const isQqConnected = ov?.gatewayStatus === 'connected' || loginSession.snapshot?.login.isLogin === true
+  const gatewayExtra = ov?.silentLatchActive
+    ? (
+      <span className={qqCss.statusReadout} data-tone="warning">
+        {t.latchLockedTag}
+      </span>
+    )
+    : isQqConnected
+      ? (
+        <span className={qqCss.statusReadout} data-tone="success">
+          {t.latchRoutingTag}
+        </span>
+      )
+      : undefined
+
+  return (
+    <div className={lifeCss.stack}>
+      {noticeOut && <p role="status" className={lifeCss.feedback}>{noticeOut}</p>}
+      {state.conflictRevision !== null && (
+        <div className={qqCss.conflictBar}>
+          <span className={lifeCss.note}>{t.conflictBanner(state.conflictRevision)}</span>
+          <Button size="sm" variant="outline" disabled={reloadingBaseline} onClick={reloadHostBaseline}>
+            {t.reloadBaselineButton}
+          </Button>
+        </div>
+      )}
+
+      <QqSubTabs
+        label={t.navAria}
+        value={state.subTab}
+        onChange={(subTab) => { dispatch({ type: 'SET_SUBTAB', subTab }) }}
+        items={[
+          { value: 'gateway', label: t.tabGateway, id: `${navId}-gw`, panelId: `${navId}-gw-p`, dirty: phase === 'draft' },
+          { value: 'chat', label: chatT.tabChat, id: `${navId}-ch`, panelId: `${navId}-ch-p` },
+          { value: 'stickers', label: t.tabStickers(state.stickers.length), id: `${navId}-st`, panelId: `${navId}-st-p` },
+          { value: 'ledger', label: t.tabLedger(state.peerProfiles.length), id: `${navId}-lg`, panelId: `${navId}-lg-p` },
+        ]}
+      />
+
+      {phase === 'unavailable' && (
+        <HomeCard title={t.unavailableCardTitle} subtitle={t.unavailableCardSubtitle}>
+          <p className={lifeCss.note}>
+            {state.unavailableReason ? translateQqErrorCode(state.unavailableReason, locale) : t.unavailableFallbackNote}
+          </p>
+        </HomeCard>
+      )}
+
+      {phase !== 'unavailable' && draft && state.subTab === 'gateway' && (
+        <div id={`${navId}-gw-p`} role="tabpanel" aria-labelledby={`${navId}-gw`} className={lifeCss.stack}>
+          {remote && <QqLoginCard session={loginSession} locale={locale} t={t} />}
+
+          <HomeCard
+            title={t.gatewayCardTitle}
+            subtitle={t.gatewayCardSubtitle}
+            extra={gatewayExtra}
+          >
+            <div className={qqCss.sectionGroup} role="group" aria-labelledby={deliveryHeadingId}>
+              <span id={deliveryHeadingId} className={qqCss.srOnly}>{t.deliverySectionTitle}</span>
+              <div className={qqCss.singleField}>
+                <TextField
+                  label={t.ownerQqField}
+                  placeholder={t.ownerQqPlaceholder}
+                  value={draft.ownerQq}
+                  disabled={state.saving}
+                  onChange={(ownerQq) => { patchDraft({ ownerQq }) }}
+                />
+              </div>
+              <HomeChoices<QqDeliveryTarget>
+                label={t.deliveryGroupTitle}
+                value={draft.activeDeliveryTarget}
+                items={DELIVERY_TARGETS.map(value => ({ value, label: t.deliveryChoice(value) }))}
+                disabled={state.saving}
+                onChange={(activeDeliveryTarget) => { patchDraft({ activeDeliveryTarget }) }}
+              />
+              <div className={qqCss.surfToggleRow}>
+                <Checkbox
+                  label={t.surfEnableCheck}
+                  checked={draft.surfEnabled}
+                  disabled={state.saving}
+                  onChange={(surfEnabled) => { patchDraft({ surfEnabled }) }}
+                />
+                {remote && (
+                  <div className={qqCss.inlineMetaRow}>
+                    <span className={qqCss.statusReadout} data-tone={surfControls.pillMeta.tone}>
+                      {surfControls.pillMeta.label}
+                    </span>
+                    {biliSnap && (
+                      <span className={qqCss.statusReadout} data-tone={biliSnap.loggedIn ? 'success' : 'neutral'}>
+                        {t.login.biliInlineStatus(biliSnap.loggedIn, biliSnap.uname)}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className={qqCss.inlineLink}
+                      onClick={() => { dispatch({ type: 'SET_SUBTAB', subTab: 'ledger' }) }}
+                    >
+                      {t.login.manageBiliLink}
+                    </button>
+                  </div>
+                )}
+              </div>
+              {primaryErrorEntries.map(([k, code]) => (
+                <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
+              ))}
+            </div>
+
+            <QqBehaviorSection
+              locale={locale}
+              draft={draft}
+              disabled={state.saving}
+              onPatch={patchDraft}
+            />
+
+            <QqAgentWorkSection
+              locale={locale}
+              remote={remote}
+              draft={draft}
+              task={ov?.ownerAgentTask}
+              availableSessions={ov?.availableAgentSessions ?? []}
+              disabled={state.saving}
+              fieldErrors={agentWorkErrorEntries}
+              onPatch={patchDraft}
+              onTaskUpdated={(task) => { dispatch({ type: 'SYNC_OWNER_AGENT_TASK', task }) }}
+            />
+
+            <QqProactiveSection
+              locale={locale}
+              remote={remote}
+              draft={draft}
+              status={ov?.proactiveStatus}
+              disabled={state.saving}
+              fieldErrors={proactiveErrorEntries}
+              onPatch={patchDraft}
+              onStatusUpdated={(status) => { dispatch({ type: 'SYNC_PROACTIVE_STATUS', status }) }}
+            />
+
+            <QqVoiceSection
+              locale={locale}
+              t={t}
+              draft={draft}
+              disabled={state.saving}
+              nativeSilkAvailable={ov?.ttsConfig.nativeSilkAvailable}
+              hasSavedApiKey={ov?.ttsConfig.hasApiKey === true}
+              voiceErrorEntries={voiceErrorEntries}
+              auditionAudioBase64={state.auditionAudioBase64}
+              audioRef={audioRef}
+              onPatch={patchDraft}
+            />
+
+            <div className={qqCss.saveFooter}>
+              <span className={qqCss.statusReadout} data-tone={phase === 'draft' ? 'warning' : 'success'}>
+                {phaseLabel}
+              </span>
+              <div className={lifeCss.actions}>
+                <Button variant="outline" disabled={state.saving || auditioning || hasErrors} onClick={runAudition}>
+                  {auditioning ? t.auditioningButton : t.auditionButton}
+                </Button>
+                <Button
+                  variant="outline"
+                  disabled={state.saving || phase !== 'draft'}
+                  onClick={() => { dispatch({ type: 'DISCARD_DRAFT' }) }}
+                >
+                  {t.discardDraftButton}
+                </Button>
+                <Button variant="primary" disabled={state.saving || phase !== 'draft' || hasErrors} onClick={saveDraft}>
+                  {t.saveSettingsButton}
+                </Button>
+              </div>
+            </div>
+
+            <details
+              className={qqCss.disclosure}
+              open={advancedOpen}
+              onToggle={(e) => { setAdvancedOpen(e.currentTarget.open) }}
+            >
+              <summary>{t.advancedSettingsSummary(loginSession.snapshot?.mode ?? 'managed')}</summary>
+              <div className={qqCss.disclosureBody}>
+                <div className={qqCss.subHeader}>
+                  <h4 className={qqCss.subHeading}>{t.manualOneBotHeading}</h4>
+                  <p className={lifeCss.note}>{t.advancedGatewayHint}</p>
+                </div>
+                <div className={qqCss.formGrid}>
+                  <TextField
+                    label={t.wsUrlField}
+                    value={draft.wsUrl}
+                    disabled={state.saving}
+                    onChange={(wsUrl) => { patchDraft({ wsUrl }) }}
+                  />
+                  <TextField
+                    label={t.botQqField}
+                    value={draft.botQq}
+                    disabled={state.saving}
+                    onChange={(botQq) => { patchDraft({ botQq }) }}
+                  />
+                  <TextField
+                    label={t.oneBotTokenField}
+                    type="password"
+                    value={draft.oneBotTokenInput}
+                    disabled={state.saving}
+                    onChange={(oneBotTokenInput) => { patchDraft({ oneBotTokenInput, clearOneBotToken: false }) }}
+                  />
+                </div>
+                {ov?.hasOneBotToken && (
+                  <Checkbox
+                    label={t.clearOneBotTokenCheck}
+                    checked={draft.clearOneBotToken}
+                    disabled={state.saving}
+                    onChange={(clearOneBotToken) => {
+                      patchDraft({ clearOneBotToken, ...(clearOneBotToken ? { oneBotTokenInput: '' } : {}) })
+                    }}
+                  />
+                )}
+                {advancedErrorEntries.map(([k, code]) => (
+                  <p key={k} className={qqCss.fieldError}>{translateQqErrorCode(code, locale)}</p>
+                ))}
+
+                {remote && <NapcatAdvancedControls session={loginSession} locale={locale} t={t} />}
+              </div>
+            </details>
+          </HomeCard>
+        </div>
+      )}
+
+      {phase !== 'unavailable' && state.subTab === 'chat' && (
+        <QqChatPanel
+          panelId={`${navId}-ch-p`}
+          tabId={`${navId}-ch`}
+          remote={remote}
+          locale={locale}
+          gatewayStatus={ov?.gatewayStatus ?? 'disconnected'}
+          isLoggedIn={isQqConnected}
+        />
+      )}
+
+      {phase !== 'unavailable' && state.subTab === 'stickers' && (
+        <QqStickersPanel
+          panelId={`${navId}-st-p`}
+          tabId={`${navId}-st`}
+          remote={remote}
+          locale={locale}
+          t={t}
+          stickers={state.stickers}
+          stickersTotal={ov?.counts.stickersTotal ?? state.stickers.length}
+          stickerFilter={state.stickerFilter}
+          busyStickerIds={busyStickerIds}
+          onSelectFilterTag={(tag) => {
+            const seq = ++stickerReqSeq.current
+            const nextFilter = { ...state.stickerFilter, tag }
+            dispatch({ type: 'SET_STICKER_FILTER', patch: { tag } })
+            if (remote) {
+              void remote.listStickers(nextFilter)
+                .then((r) => {
+                  if (!mountedRef.current || seq !== stickerReqSeq.current) return
+                  if (r.ok) dispatch({ type: 'SET_STICKERS', stickers: r.value })
+                  else dispatchRpcError(r)
+                })
+                .catch((err: unknown) => {
+                  if (seq === stickerReqSeq.current) dispatchCatchError(err)
+                })
+            }
+          }}
+          onTogglePin={(st) => {
+            if (!remote) return
+            runStickerAction(st.id, async () => {
+              try {
+                const r = await remote.updateSticker(st.id, { pinManual: !st.pinManual })
+                if (!mountedRef.current) return
+                if (r.ok) dispatch({ type: 'UPSERT_STICKER', sticker: r.value })
+                else dispatchRpcError(r)
+              } catch (err) {
+                dispatchCatchError(err)
+              }
+            })
+          }}
+          onToggleNoRandom={(st) => {
+            if (!remote) return
+            runStickerAction(st.id, async () => {
+              try {
+                const r = await remote.updateSticker(st.id, { noRandom: !st.noRandom })
+                if (!mountedRef.current) return
+                if (r.ok) dispatch({ type: 'UPSERT_STICKER', sticker: r.value })
+                else dispatchRpcError(r)
+              } catch (err) {
+                dispatchCatchError(err)
+              }
+            })
+          }}
+          onDeleteSticker={(st) => {
+            if (!remote) return
+            runStickerAction(st.id, async () => {
+              try {
+                const r = await remote.deleteSticker(st.id)
+                if (!mountedRef.current) return
+                if (r.ok) dispatch({ type: 'REMOVE_STICKER', id: st.id })
+                else dispatchRpcError(r)
+              } catch (err) {
+                dispatchCatchError(err)
+              }
+            })
+          }}
+          onStickerUpdated={(sticker) => {
+            dispatch({ type: 'UPSERT_STICKER', sticker })
+          }}
+          onStickerUploaded={(sticker) => {
+            dispatch({ type: 'UPSERT_STICKER', sticker })
+          }}
+          onUploadBatchComplete={(count, hiddenByFilter) => {
+            dispatch({ type: 'SET_NOTICE', notice: { kind: 'sticker_uploaded', count, hiddenByFilter } })
+          }}
+        />
+      )}
+
+      {phase !== 'unavailable' && state.subTab === 'ledger' && (
+        <QqLedgerPanel
+          panelId={`${navId}-lg-p`}
+          tabId={`${navId}-lg`}
+          remote={remote}
+          locale={locale}
+          t={t}
+          loginSession={loginSession}
+          overview={ov}
+          surfItems={state.surfItems}
+          peerProfiles={state.peerProfiles}
+          surfPillMeta={surfControls.pillMeta}
+          surfSkipReason={surfControls.skipReason}
+          savingSurf={state.saving}
+          triggeringPlatform={triggeringSurfPlatform}
+          biliTriggerDisabled={surfControls.biliDisabled}
+          biliTriggerTitle={surfControls.biliTitle}
+          douyinTriggerDisabled={surfControls.douyinDisabled}
+          douyinTriggerTitle={surfControls.douyinTitle}
+          busyScopeKeys={busyScopeKeys}
+          refreshingLedger={refreshingLedger}
+          onRefreshLedger={refreshLedger}
+          onToggleSurfEnabled={(surfEnabled) => { saveQuickSurfSettings({ surfEnabled }) }}
+          onChangeSurfFrameCount={(surfFrameCount) => { saveQuickSurfSettings({ surfFrameCount }) }}
+          onTriggerSurfNow={runTriggerSurfNow}
+          onClearSocialScope={(scopeKey) => {
+            if (!remote) return
+            runScopeAction(scopeKey, async () => {
+              try {
+                const r = await remote.clearSocialScope(scopeKey)
+                if (!mountedRef.current) return
+                if (r.ok) {
+                  ledgerRefreshSeq.current += 1
+                  dispatch({ type: 'REMOVE_SCOPE', scopeKey })
+                } else {
+                  dispatchRpcError(r)
+                }
+              } catch (err) {
+                dispatchCatchError(err)
+              }
+            })
+          }}
+        />
+      )}
+    </div>
+  )
+}

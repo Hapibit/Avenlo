@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, isInaccessible, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -191,14 +191,25 @@ describe('MemoryHealthPanel', () => {
       busy={false} stagedNotice={null} errorDetail={null} onRefresh={vi.fn()} />)
     expect(screen.getByText(zh.healthEmpty)).toBeTruthy()
     expect(screen.queryByRole('progressbar')).toBeNull()
-    expect(screen.queryByText(zh.healthGradeHealthy)).toBeNull()
+    expect(screen.queryByText(/\d+%/u)).toBeNull()
     expect(screen.queryByText(zh.healthKpiCoverage)).toBeNull()
+    expect(screen.queryByRole('button', { name: zh.healthDetailsAction })).toBeNull()
     expect(screen.getByRole('button', { name: zh.healthRefreshAction })).toBeTruthy()
   })
 
 
-  it('renders healthy, attention, and rot_risk states with native progress and semantic dl KPIs', () => {
+  it('renders one percentage at full health, without an extra status or repeated score', () => {
+    render(<MemoryHealthPanel t={t} report={{ ...makeHealthyReport(), score: 100 }} loading={false}
+      staging={false} busy={false} stagedNotice={null} errorDetail={null} onRefresh={vi.fn()} />)
+    expect(screen.getByRole('progressbar', { name: zh.healthPanelTitle }).getAttribute('aria-valuetext')).toBe('100%')
+    expect(screen.getAllByText('100%')).toHaveLength(1)
+    expect(screen.queryByText(/状态良好|100 \/ 100/u)).toBeNull()
+  })
+
+  it('collapses a healthy report, reveals metrics and topics together, and keeps actionable reports visible', () => {
     const healthy = makeHealthyReport()
+    const onFilterTopic = vi.fn()
+    const onRefresh = vi.fn()
     const { rerender, container } = render(
       <MemoryHealthPanel
         t={t}
@@ -208,30 +219,51 @@ describe('MemoryHealthPanel', () => {
         busy={false}
         stagedNotice={null}
         errorDetail={null}
-        onRefresh={vi.fn()}
+        onRefresh={onRefresh}
+        onFilterTopic={onFilterTopic}
       />,
     )
 
     const panel = container.querySelector('[data-avenlo-memory-health]')
     expect(panel).not.toBeNull()
     expect(screen.getByText(zh.healthPanelTitle)).toBeTruthy()
-    expect(screen.getByText(zh.healthGradeHealthy)).toBeTruthy()
-    expect(screen.getByText('94 / 100')).toBeTruthy()
-    expect(screen.getByText(zh.healthAllClearHint)).toBeTruthy()
+    expect(screen.queryByText('状态良好')).toBeNull()
+    const expand = screen.getByRole('button', { name: zh.healthDetailsAction, expanded: false })
+    expect(screen.getAllByText('94%')).toHaveLength(1)
+    expect(screen.queryByText('94 / 100')).toBeNull()
+    expect(isInaccessible(screen.getByText(zh.healthSectionTopics))).toBe(true)
+    expect(screen.queryByRole('button', { name: '10 / 12' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: zh.healthRefreshAction }))
+    expect(onRefresh).toHaveBeenCalledOnce()
 
-    const progress = container.querySelector('progress')
-    expect(progress).not.toBeNull()
-    expect(progress?.getAttribute('max')).toBe('100')
-    expect(progress?.getAttribute('value')).toBe('94')
-    expect(progress?.getAttribute('data-grade')).toBe('healthy')
-    expect(progress?.textContent).toBe('')
-    expect(progress?.getAttribute('tabindex')).toBeNull()
+    const progress = screen.getByRole('progressbar', { name: zh.healthPanelTitle })
+    expect(progress.getAttribute('aria-valuetext')).toBe('94%')
+    expect(progress.tagName).toBe('PROGRESS')
+    expect(progress.getAttribute('max')).toBe('100')
+    expect(progress.getAttribute('value')).toBe('94')
+    expect(progress.getAttribute('data-grade')).toBe('healthy')
+    expect(progress.textContent).toBe('')
+    expect(progress.getAttribute('tabindex')).toBeNull()
 
+    fireEvent.click(expand)
+    const collapse = screen.getByRole('button', { name: zh.healthCollapseDetailsAction, expanded: true })
+    expect(screen.getAllByText('94%')).toHaveLength(1)
+    expect(screen.queryByText('状态良好')).toBeNull()
+    expect(screen.queryByText('94 / 100')).toBeNull()
+    expect(screen.getByRole('button', { name: '10 / 12' })).toBeTruthy()
     const dl = container.querySelector('dl')
     expect(dl).not.toBeNull()
     expect(dl?.querySelectorAll('dt')).toHaveLength(4)
     expect(dl?.querySelectorAll('dd')).toHaveLength(4)
     expect(within(dl as HTMLElement).getByText('10 / 12')).toBeTruthy()
+    expect(screen.getByText(zh.healthSectionTopics).closest('details')?.open).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: /project\/auth/u }))
+    expect(onFilterTopic).toHaveBeenCalledWith('auth')
+
+    fireEvent.click(collapse)
+    expect(screen.getByRole('button', { name: zh.healthDetailsAction, expanded: false })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /project\/auth/u })).toBeNull()
+    expect(screen.queryByRole('button', { name: '10 / 12' })).toBeNull()
 
     rerender(
       <MemoryHealthPanel
@@ -246,7 +278,10 @@ describe('MemoryHealthPanel', () => {
       />,
     )
     expect(screen.getByText(zh.healthGradeAttention)).toBeTruthy()
-    expect(screen.getByText('72 / 100')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: zh.healthDetailsAction })).toBeNull()
+    expect(screen.getByRole('button', { name: '1', description: zh.healthKpiContradictions })).toBeTruthy()
+    expect(isInaccessible(screen.getByText(zh.healthSectionContradictions, { selector: 'summary *' }))).toBe(false)
+    expect(screen.getAllByText('72%')).toHaveLength(1)
     expect(container.querySelector('progress')?.getAttribute('data-grade')).toBe('attention')
     expect(container.querySelector('progress')?.getAttribute('value')).toBe('72')
 
@@ -263,7 +298,8 @@ describe('MemoryHealthPanel', () => {
       />,
     )
     expect(screen.getByText(zh.healthGradeRotRisk)).toBeTruthy()
-    expect(screen.getByText('38 / 100')).toBeTruthy()
+    expect(isInaccessible(screen.getByText(zh.healthSectionRot))).toBe(false)
+    expect(screen.getAllByText('38%')).toHaveLength(1)
     expect(container.querySelector('progress')?.getAttribute('data-grade')).toBe('rot_risk')
     expect(container.querySelector('progress')?.getAttribute('value')).toBe('38')
   })
@@ -595,7 +631,7 @@ describe('MemoryHealthPanel', () => {
 
     await waitFor(() => {
       expect(inspectHealth).toHaveBeenCalledTimes(1)
-      expect(screen.getByText('74 / 100')).toBeTruthy()
+      expect(screen.getByText('74%')).toBeTruthy()
     })
 
     const search = screen.getByRole('searchbox', { name: zh.searchMemory })

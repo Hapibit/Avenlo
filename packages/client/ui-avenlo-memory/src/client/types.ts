@@ -2,15 +2,47 @@
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SettingsFormActions } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ConflictArbitrationAction, MemoryId, MemoryOverview, MemoryCategory, MemoryScope, MemoryRecord, MemoryOwnerCommand, MemoryOwnerPlan, MemoryOwnerResult, MemoryLedgerReport, MemoryHealthReport, MemoryDreamHygieneResult, ResolveConflictResult } from '@deepseek-ai/dsh-avenlo-memory/types'
-import type { PersonaRecord, PersonaUpdate, GrowthId, GrowthUpdate, CompanionSnapshot, CompanionStyle, PersonaBaseline, GrowthEvolutionResult, GrowthEvolutionScope, CompanionPetAction } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type {
+  CompanionHeroLatestDiary, CompanionLifeSchedulerReason, CompanionLifeSchedulerStatus, CompanionPetAction,
+  CompanionSnapshot, CompanionStyle, CompanionUserRhythmSummary, GrowthEvolutionResult, GrowthEvolutionScope,
+  GrowthId, GrowthNodeLayer, GrowthStreamKind, GrowthTrait, GrowthUpdate, PersonaBaseline, PersonaRecord, PersonaUpdate,
+} from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MemoryPreference, MemoryPreferenceUpdate } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { DayPlan, LifeCommand, LifeHistoryTarget, BodyUpdate, BodyAction, CompanionGenerationKind, CompanionLifestyleView, CompanionAmbientNow } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { CompanionConsolidateResult, CompanionProactiveBudget, CompanionVibePreset } from './CompanionCapsule.tsx'
 import type { MemoryDigestCueInfo } from './MemoryDigestCard.tsx'
 import type { MemoryEmbeddingMode, MemoryEmbeddingSettingsState } from './embedding-settings.ts'
+import type { GrowthAutoEvolutionMeta, PersonaRecordWithGrowthMeta } from './growth-evolution-helpers.ts'
 
-export type { CompanionVibePreset }
+export type {
+  CompanionHeroLatestDiary,
+  CompanionLifeSchedulerReason,
+  CompanionLifeSchedulerStatus,
+  CompanionUserRhythmSummary,
+  CompanionVibePreset,
+  GrowthAutoEvolutionMeta,
+  PersonaRecordWithGrowthMeta,
+}
+
+/** Directed node inside a PersonaTree view (`trait` -> `pattern` -> `evidence`). */
+export interface PersonaTreeNode {
+  readonly trait: GrowthTrait
+  readonly layer: GrowthNodeLayer
+  readonly stream: GrowthStreamKind
+  readonly children: readonly PersonaTreeNode[]
+}
+
+/** 3-layer PersonaTree + DualMem subjective insight stream read-only projection. */
+export interface PersonaTreeView {
+  readonly roots: readonly PersonaTreeNode[]
+  readonly traits: readonly GrowthTrait[]
+  readonly patterns: readonly GrowthTrait[]
+  readonly evidences: readonly GrowthTrait[]
+  readonly subjectiveInsights: readonly GrowthTrait[]
+  readonly needsReviewCount: number
+  readonly demotedCount: number
+}
 
 /** Extended tactile and emotional pet actions echoed into the companion 10-minute memory buffer. */
 export type CompanionExtendedPetAction =
@@ -89,6 +121,9 @@ export interface CompanionLifeHeroSnapshot {
   readonly vibePreset: CompanionVibePreset
   readonly teachingStyle?: CompanionTeachingStyle | undefined
   readonly recentLearningHighlights?: readonly CompanionLearningHighlight[] | undefined
+  readonly latestDiary?: CompanionHeroLatestDiary | undefined
+  readonly diaryCount?: number | undefined
+  readonly lifeSchedulerStatus?: CompanionLifeSchedulerStatus | undefined
 }
 
 /** Non-sensitive 7-day memory digest item surfaced under "3 things on their mind". */
@@ -164,10 +199,17 @@ export interface CompanionRootSessionOption {
   readonly live?: boolean | undefined
 }
 /** Sub-tab identifier inside the companion lifestyle panel. */
-export type CompanionLifestyleTab = 'body' | 'life' | 'schedule'
+export type CompanionLifestyleTab = 'body' | 'life' | 'schedule' | 'qq'
 /** Tokenized tab navigation request forwarded from Hero quick actions into CompanionLifestyle. */
 export interface CompanionLifestyleTabRequest {
   readonly tab: CompanionLifestyleTab
+  readonly token: number
+}
+/** Sub-section identifier inside CompanionSettings (`identity` / `expression` / `growth`). */
+export type CompanionSettingsSection = 'identity' | 'expression' | 'growth'
+/** Tokenized section navigation request forwarded from Evolution Hub into CompanionSettings. */
+export interface CompanionSettingsSectionRequest {
+  readonly section: CompanionSettingsSection
   readonly token: number
 }
 /** Authenticated human settings actions; these are not model tools. */
@@ -198,6 +240,8 @@ export interface CompanionHumanActions {
   generateSilently?: (kind: CompanionGenerationKind, date: string, signal: AbortSignal) => Promise<void>
   tryStyle?: (sessionId: SessionId, signal: AbortSignal) => Promise<string>
   evolveGrowth?: (sessionId: SessionId, signal: AbortSignal, scope?: GrowthEvolutionScope) => Promise<GrowthEvolutionResult>
+  evolveGrowthGlobal?: (signal: AbortSignal) => Promise<GrowthEvolutionResult>
+  setGrowthAutoEvolution?: (enabled: boolean, everyTurns: number, signal: AbortSignal) => Promise<void>
   clearGrowth?: (signal: AbortSignal) => Promise<{ removed: number }>
   personaBaseline?: (signal: AbortSignal) => Promise<PersonaBaseline | null>
   savePersonaBaseline?: (signal: AbortSignal) => Promise<void>
@@ -224,11 +268,30 @@ export interface CompanionHumanActions {
   getDailyBriefing?: (signal: AbortSignal, sessionId?: string) => Promise<readonly CompanionDailyBriefingItem[]>
   ambientOverview?: (signal: AbortSignal) => Promise<CompanionAmbientNow>
   watchAmbient?: (signal: AbortSignal) => AsyncIterable<CompanionAmbientNow>
+  qqRemote?: import('./contract/qq-contract.ts').QqCompanionUiRemote | undefined
+  qqPane?: import('./contract/qq-contract.ts').QqCompanionPaneComponent | undefined
   savePersona: (update: PersonaUpdate, expected: Pick<PersonaRecord, 'name' | 'description' | 'style'>, signal: AbortSignal) => Promise<PersonaRecord>
   setGrowthEnabled: (enabled: boolean, signal: AbortSignal) => Promise<void>
   addGrowth: (text: string, signal: AbortSignal) => Promise<{ id: GrowthId; retained: boolean; evicted: GrowthId[] }>
   editGrowth: (id: GrowthId, update: Omit<GrowthUpdate, 'source'>, signal: AbortSignal) => Promise<PersonaRecord>
   removeGrowth: (id: GrowthId, signal: AbortSignal) => Promise<PersonaRecord>
+  getPersonaTree?: (signal: AbortSignal) => Promise<PersonaTreeView>
+  resolveGrowthReview?: (
+    id: GrowthId,
+    action: 'confirm' | 'remove',
+    signal: AbortSignal,
+  ) => Promise<{ persona: PersonaRecord; tree: PersonaTreeView }>
+  getUserRhythmSummary?: (signal: AbortSignal) => Promise<CompanionUserRhythmSummary>
+  clearUserRhythm?: (signal: AbortSignal) => Promise<{ cleared: boolean; removedDays: number }>
+}
+/** Optional settings action surface passed into {@link CompanionSettings}. */
+export type CompanionSettingsActions = Partial<CompanionHumanActions> & {
+  getPersonaTree?: ((signal: AbortSignal) => Promise<PersonaTreeView>) | undefined
+  resolveGrowthReview?: ((id: GrowthId, action: 'confirm' | 'remove', signal: AbortSignal) => Promise<unknown>) | undefined
+  getUserRhythmSummary?: ((signal: AbortSignal) => Promise<CompanionUserRhythmSummary>) | undefined
+  clearUserRhythm?: ((signal: AbortSignal) => Promise<unknown>) | undefined
+  setGrowthAutoEvolution?: ((enabled: boolean, everyTurns: number, signal: AbortSignal) => Promise<void>) | undefined
+  evolveGrowthGlobal?: ((signal: AbortSignal) => Promise<GrowthEvolutionResult>) | undefined
 }
 /** The committed persona fields an editor draft is based on; used for its own CAS check. */
 export type CompanionPersonaBase = Pick<PersonaRecord, 'name' | 'description' | 'style'>
@@ -293,6 +356,7 @@ export interface MemoryLocalCardScanReport {
   readonly diffs: readonly MemoryLocalCardDiff[]
   readonly bulkDeleteTripped: boolean
   readonly deletedRatio: number
+  readonly readOnlyExport?: boolean | undefined
 }
 
 /** Browser-safe representation of a Chrono-Engram prospective trigger item. */

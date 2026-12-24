@@ -8,6 +8,8 @@ import { RemoteError, type TypertRemoteContribution } from '@deepseek-ai/dsh-typ
 import { expect, it, vi } from 'vitest'
 import { inject, mountMemoryUi } from '../src/client/mount.ts'
 import { MemoryEntry } from '../src/client/MemoryEntry.tsx'
+import { createQqRemoteBridge } from '../src/client/qq/qq-remote-bridge.ts'
+import { QqCompanionPane } from '../src/client/qq/QqCompanionPane.tsx'
 import type { MemoryEntryInjected, MemoryOwnerInjected, PersonalTodoActions } from '../src/client/types.ts'
 
 const contributions: TypertRemoteContribution[] = [
@@ -621,4 +623,103 @@ it('wires correctWithIntent to Session Remote and gracefully falls back to legac
     expect(correct).toHaveBeenCalledWith('sess-legacy', 'rec-2', '纠正错别字', undefined, signal)
     await fiber.dispose()
   } finally { await legacyOnly.ctx.fiber.dispose() }
+})
+
+it('wires global growth evolution and auto-evolution RPCs via getOptionalMethod with legacy all-session fallback', async () => {
+  // 1. New host with requestGlobalGrowthEvolution & setGlobalGrowthAutoEvolution
+  const modern = await fixture()
+  try {
+    const requestGlobalGrowthEvolution = vi.fn(async () => ({
+      ok: true as const,
+      value: { added: 2, traits: ['t1', 't2'], scope: 'all' as const },
+    }))
+    const setGlobalGrowthAutoEvolution = vi.fn(async () => ({
+      ok: true as const,
+      value: { enabled: false, everyTurns: 45 },
+    }))
+    Object.assign(modern.ctx.get('remote.avenloCompanion') as object, {
+      requestGlobalGrowthEvolution,
+      setGlobalGrowthAutoEvolution,
+    })
+
+    const fiber = modern.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+    const page = modern.ctx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
+    const injected = Reflect.apply(page.inject!, undefined, []) as {
+      companionActions?: MemoryOwnerInjected['companionActions']
+    }
+    const signal = new AbortController().signal
+
+    await expect(injected.companionActions?.evolveGrowthGlobal?.(signal)).resolves.toEqual({
+      added: 2,
+      traits: ['t1', 't2'],
+      scope: 'all',
+    })
+    expect(requestGlobalGrowthEvolution).toHaveBeenCalledWith(signal)
+    expect(modern.requestGrowthEvolution).not.toHaveBeenCalled()
+
+    await injected.companionActions?.setGrowthAutoEvolution?.(false, 45, signal)
+    expect(setGlobalGrowthAutoEvolution).toHaveBeenCalledWith(false, 45, signal)
+    await fiber.dispose()
+  } finally { await modern.ctx.fiber.dispose() }
+
+  // 2. Older host without requestGlobalGrowthEvolution falls back to requestGrowthEvolution(sessionId, 'all', signal)
+  const legacy = await fixture()
+  try {
+    const fiber = legacy.ctx.plugin({ inject: [...inject], apply: ctx => mountMemoryUi(ctx, contributions) })
+    await fiber
+    const entry = legacy.ctx.slots.entries('conversation.session.header.utilities').find(item => item.component === MemoryEntry)!
+    const injected = Reflect.apply(entry.inject!, undefined, ['legacy-root' as SessionId]) as MemoryEntryInjected
+    const signal = new AbortController().signal
+
+    await injected.companionActions?.evolveGrowthGlobal?.(signal)
+    expect(legacy.requestGrowthEvolution).toHaveBeenCalledWith('legacy-root', 'all', signal)
+    await expect(injected.companionActions?.setGrowthAutoEvolution?.(true, 30, signal)).rejects.toThrow(
+      'setGlobalGrowthAutoEvolution is unavailable',
+    )
+    await fiber.dispose()
+  } finally { await legacy.ctx.fiber.dispose() }
+})
+
+it('wires assembled QQ remote bridge and pane component into companionActions and syncs panic silence', async () => {
+  const f = await fixture()
+  try {
+    const setSilent = vi.fn(async () => ({ ok: true as const, value: { silent: true } }))
+    Object.assign(f.ctx.get('remote.avenloCompanion') as object, { setSilent })
+    const triggerPanicSilent = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        ok: true as const,
+        value: {
+          silent: true as const,
+          activeDeliveryTarget: 'silent' as const,
+          triggeredAtMs: 1_700_000_000_000,
+          elapsedMs: 1,
+          eventName: 'avenlo/silent-changed' as const,
+        },
+      },
+    }))
+    f.ctx.provide('remote.avenloQq' as never, {
+      getOverview: vi.fn(async () => ({ ok: true as const, value: { ok: true as const, value: {} } })),
+      triggerPanicSilent,
+    } as never)
+
+    const fiber = f.ctx.plugin({
+      inject: [...inject],
+      apply: ctx => mountMemoryUi(ctx, contributions, { createQqRemoteBridge, QqCompanionPane }),
+    })
+    await fiber
+
+    const page = f.ctx.slots.entriesOfSlot('main').find(entry => entry.options.key === 'avenlo-companion')!
+    const injected = Reflect.apply(page.inject!, undefined, []) as Pick<MemoryOwnerInjected, 'companionActions'>
+    expect(injected.companionActions?.qqPane).toBe(QqCompanionPane)
+    expect(injected.companionActions?.qqRemote).toBeDefined()
+
+    const panicRes = await injected.companionActions!.qqRemote!.triggerPanicSilent()
+    expect(panicRes.ok).toBe(true)
+    expect(triggerPanicSilent).toHaveBeenCalledTimes(1)
+    expect(setSilent).toHaveBeenCalledWith(true)
+
+    await fiber.dispose()
+  } finally { await f.ctx.fiber.dispose() }
 })

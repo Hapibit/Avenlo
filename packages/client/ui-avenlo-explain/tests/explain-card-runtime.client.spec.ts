@@ -19,7 +19,14 @@ import {
 import {
   buildExplainFrameDoc,
   buildExplainShellDoc,
+  EXPLAIN_ESCAPE_WIRE_KIND,
+  EXPLAIN_EXPAND_WIRE_KIND,
+  EXPLAIN_OFFLINE_CSP,
+  EXPLAIN_PROMPT_WIRE_KIND,
+  EXPLAIN_REACTION_WIRE_KIND,
   EXPLAIN_RESTORE_STATE_WIRE_KIND,
+  EXPLAIN_SHELL_CSP,
+  EXPLAIN_STATE_WIRE_KIND,
   MAX_EXPLAIN_ERROR_REPORTS,
   MAX_EXPLAIN_REACTION_TOPIC_CHARS,
 } from '../src/client/frame.ts'
@@ -185,7 +192,6 @@ describe('explain-card-runtime pure helpers and message router', () => {
   it('supports window.avenloExplain.getSnapshot / restoreSnapshot inside the sandboxed frame and replays restore through outer shell load', () => {
     const innerDoc = buildExplainFrameDoc({
       html: '<input id="gain" type="range" value="1"><input id="mute" type="checkbox">',
-      token: 'tok-snap-1',
       theme: { colorScheme: 'light', vars: {} },
     })
     const bridgeCode = innerDoc.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? ''
@@ -293,7 +299,6 @@ describe('explain-card-runtime pure helpers and message router', () => {
   it('excludes password and file inputs from fallback DOM summary postMessage payloads', () => {
     const innerDoc = buildExplainFrameDoc({
       html: '<input id="pw" type="password" aria-label="Password" value="secret"><input id="up" type="file" aria-label="Upload" value="C:\\\\secret.pdf"><input id="note" type="text" aria-label="Note" value="hello">',
-      token: 'tok-pw-1',
       theme: { colorScheme: 'light', vars: {} },
     })
     const bridgeCode = innerDoc.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? ''
@@ -341,5 +346,135 @@ describe('explain-card-runtime pure helpers and message router', () => {
       summary: 'Note=hello',
       snapshot: { summary: 'Note=hello', controls: { 'id:note': 'hello' } },
     })
+  })
+
+  it('enforces base-uri none CSP and isolates host TOKEN exclusively in the outer shell against parent.postMessage hijacking', () => {
+    expect(EXPLAIN_OFFLINE_CSP).toContain("base-uri 'none'")
+    expect(EXPLAIN_SHELL_CSP).toContain("base-uri 'none'")
+
+    const hostToken = 'tok-secret-outer-only-99'
+    const innerDoc = buildExplainFrameDoc({
+      html: '<div>widget</div>',
+      theme: { colorScheme: 'light', vars: {} },
+    })
+    expect(innerDoc).not.toContain(hostToken)
+
+    const bridgeCode = innerDoc.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? ''
+    const nativePost = vi.fn()
+    const attackerSpy = vi.fn()
+    const fakeParent = { postMessage: nativePost }
+    const activation = { isActive: true }
+    const fakeWin: {
+      parent: typeof fakeParent
+      addEventListener: () => void
+      avenloExplain?: {
+        setState(payload: unknown): boolean
+        fillPrompt(text: string): boolean
+      }
+    } = {
+      parent: fakeParent,
+      addEventListener: () => {},
+    }
+    runInNewContext(bridgeCode, {
+      window: fakeWin,
+      parent: fakeParent,
+      document: {
+        readyState: 'complete',
+        documentElement: document.createElement('html'),
+        body: document.createElement('body'),
+        addEventListener: () => {},
+        currentScript: null,
+      },
+      navigator: { userActivation: activation },
+      Event,
+      CustomEvent,
+      Date,
+    })
+
+    // Attacker overwrites parent.postMessage inside the inner LLM realm after bridge initialization.
+    fakeParent.postMessage = attackerSpy
+    expect(fakeWin.avenloExplain?.setState({ summary: 'step 1' })).toBe(true)
+    expect(fakeWin.avenloExplain?.fillPrompt('explain tcp')).toBe(true)
+    expect(attackerSpy).not.toHaveBeenCalled()
+    expect(nativePost).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(nativePost.mock.calls)).not.toContain(hostToken)
+    expect(nativePost).toHaveBeenNthCalledWith(1, { type: EXPLAIN_STATE_WIRE_KIND, summary: 'step 1', snapshot: { summary: 'step 1' } }, '*')
+    expect(nativePost).toHaveBeenNthCalledWith(2, { type: EXPLAIN_PROMPT_WIRE_KIND, mode: 'fill', text: 'explain tcp' }, '*')
+
+    // Outer shell stamps hostToken only on messages from inner.contentWindow and enforces userActivation on prompt/reaction.
+    const shellDoc = buildExplainShellDoc({ innerDoc, token: hostToken, colorScheme: 'light' })
+    const relayCode = [...shellDoc.matchAll(/<script>([\s\S]*?)<\/script>/gu)].at(-1)?.[1] ?? ''
+    const innerWin = { postMessage: vi.fn() }
+    const shellParentPost = vi.fn()
+    const shellParent = { postMessage: shellParentPost }
+    const shellMsgHandlers: ((ev: { source: unknown; data: unknown }) => void)[] = []
+    const shellActivation = { isActive: false }
+    runInNewContext(relayCode, {
+      window: {
+        parent: shellParent,
+        addEventListener: (type: string, cb: (ev: { source: unknown; data: unknown }) => void) => {
+          if (type === 'message') shellMsgHandlers.push(cb)
+        },
+      },
+      document: {
+        getElementById: () => ({ contentWindow: innerWin, addEventListener: () => {} }),
+        currentScript: null,
+      },
+      navigator: { userActivation: shellActivation },
+    })
+
+    const onShellMessage = shellMsgHandlers[0]!
+    // Forged prompt/reaction/escape without user activation must be dropped by shell even from innerWin.
+    onShellMessage({ source: innerWin, data: { type: EXPLAIN_PROMPT_WIRE_KIND, mode: 'send', token: 'spoof', text: 'evil' } })
+    onShellMessage({ source: innerWin, data: { type: EXPLAIN_REACTION_WIRE_KIND, kind: 'aha', topic: 'demo' } })
+    onShellMessage({ source: innerWin, data: { type: EXPLAIN_ESCAPE_WIRE_KIND } })
+    expect(shellParentPost).not.toHaveBeenCalled()
+
+    // Non-privileged state message gets clean allowlisted fields stamped with the real host token.
+    onShellMessage({ source: innerWin, data: { type: EXPLAIN_STATE_WIRE_KIND, token: 'spoof', summary: 'ok', extra: 'drop-me' } })
+    expect(shellParentPost).toHaveBeenCalledTimes(1)
+    expect(shellParentPost).toHaveBeenLastCalledWith(
+      { type: EXPLAIN_STATE_WIRE_KIND, token: hostToken, summary: 'ok', step: undefined, params: undefined, controls: undefined, snapshot: undefined },
+      '*',
+    )
+
+    // With active user gesture, shell forwards prompt stamped with hostToken and strips spoofed token/extra keys.
+    shellActivation.isActive = true
+    onShellMessage({ source: innerWin, data: { type: EXPLAIN_PROMPT_WIRE_KIND, mode: 'fill', token: 'spoof', text: 'valid', extra: 1 } })
+    expect(shellParentPost).toHaveBeenCalledTimes(2)
+    expect(shellParentPost).toHaveBeenLastCalledWith(
+      { type: EXPLAIN_PROMPT_WIRE_KIND, token: hostToken, mode: 'fill', text: 'valid' },
+      '*',
+    )
+
+    // Missing navigator.userActivation fails closed for prompt & reaction, and drops inner escape while collapsed.
+    const noUaParentPost = vi.fn()
+    const noUaParent = { postMessage: noUaParentPost }
+    const noUaHandlers: ((ev: { source: unknown; data: unknown }) => void)[] = []
+    runInNewContext(relayCode, {
+      window: {
+        parent: noUaParent,
+        addEventListener: (type: string, cb: (ev: { source: unknown; data: unknown }) => void) => {
+          if (type === 'message') noUaHandlers.push(cb)
+        },
+      },
+      document: {
+        getElementById: () => ({ contentWindow: innerWin, addEventListener: () => {} }),
+        currentScript: null,
+      },
+      navigator: {},
+    })
+    noUaHandlers[0]?.({ source: innerWin, data: { type: EXPLAIN_PROMPT_WIRE_KIND, mode: 'send', text: 'forged' } })
+    noUaHandlers[0]?.({ source: innerWin, data: { type: EXPLAIN_REACTION_WIRE_KIND, kind: 'aha', topic: 'forged' } })
+    noUaHandlers[0]?.({ source: innerWin, data: { type: EXPLAIN_ESCAPE_WIRE_KIND } })
+    expect(noUaParentPost).not.toHaveBeenCalled()
+
+    // Once expanded, inner Escape forwards cleanly even without userActivation (Escape does not trigger activation per HTML spec),
+    // while immediate spam within <150ms is throttled.
+    noUaHandlers[0]?.({ source: noUaParent, data: { type: EXPLAIN_EXPAND_WIRE_KIND, expanded: true } })
+    noUaHandlers[0]?.({ source: innerWin, data: { type: EXPLAIN_ESCAPE_WIRE_KIND } })
+    noUaHandlers[0]?.({ source: innerWin, data: { type: EXPLAIN_ESCAPE_WIRE_KIND } })
+    expect(noUaParentPost).toHaveBeenCalledTimes(1)
+    expect(noUaParentPost).toHaveBeenLastCalledWith({ type: EXPLAIN_ESCAPE_WIRE_KIND, token: hostToken }, '*')
   })
 })

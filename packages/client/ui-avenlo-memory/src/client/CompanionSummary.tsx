@@ -9,7 +9,9 @@ import type { CompanionPageView } from './types.ts'
 import type { NS } from './locales.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
+import insights from './CompanionPersonaInsights.module.css'
 import { HomeCard } from './HomeCard.tsx'
+import { detectLocaleFromCopy, tp } from './companion-persona-locales.ts'
 import { energyTone, physicalVitalTone, vitalReservePercent, type MeterTone } from './lifestyle-helpers.ts'
 
 type Translate = PropsLocale<typeof NS>['t']
@@ -60,6 +62,12 @@ export function CompanionSummary({
   hideVitals?: boolean
 }): React.JSX.Element {
   const vitals = current.vitals
+  const locale = detectLocaleFromCopy(t('close'))
+  const moodReason = current.moodEnabled !== false ? current.mood.reason.trim() : ''
+  const postureLabel = current.posture?.label.trim() ?? ''
+  const postureConstraints = current.posture?.constraints?.map(item => item.trim()).filter(Boolean) ?? []
+  const showPageMoodReason = !hideTelemetry && hideMood && moodReason.length > 0
+  const showPosture = !hidePosture && postureLabel.length > 0
   const playfulness = typeof persona.style.playfulness === 'number'
     ? persona.style.playfulness
     : persona.style.sass === 0 ? 15 : persona.style.sass === 2 ? 85 : 50
@@ -71,7 +79,7 @@ export function CompanionSummary({
     {!hideTelemetry && (!hideMood || !hideVitals) && <div className={css.stateGroups}>
       {!hideMood && <HomeCard title={t('mood')} className={settings.summaryCard ?? ''} extra={<Tag tone="neutral">{current.moodEnabled === false ? t('off') : current.mood.label}</Tag>}>
         {current.moodEnabled !== false && <>
-          <p className={settings.summaryText}>{current.mood.reason}</p>
+          {moodReason.length > 0 && <p className={settings.summaryText} data-mood-reason="true">{moodReason}</p>}
           {(['energy', 'warmth', 'calm'] as const).map(key => <StateBar key={key} label={t(key)} value={current.mood.current[key]} metric={key} />)}
         </>}
       </HomeCard>}
@@ -89,7 +97,37 @@ export function CompanionSummary({
         </>}
       </HomeCard>}
     </div>}
-    {!hidePosture && current.posture && <p className={settings.posture}><span>{t('posture')}</span><strong>{current.posture.label}</strong><span>{current.posture.constraints?.join('、')}</span></p>}
+    {(showPageMoodReason || showPosture) && (
+      <section
+        className={insights.statusNoteCard}
+        aria-label={showPosture ? t('posture') : tp(locale, 'summaryMoodReasonHeading')}
+        data-companion-status-notes="true"
+      >
+        {showPageMoodReason && (
+          <div className={insights.statusNoteBlock} data-mood-reason="true">
+            <div className={insights.statusNoteHead}>
+              <span className={insights.statusNoteLabel}>{tp(locale, 'summaryMoodReasonHeading')}</span>
+            </div>
+            <p className={insights.statusNoteText}>{moodReason}</p>
+          </div>
+        )}
+        {showPosture && (
+          <div className={insights.statusNoteBlock} data-companion-posture="true">
+            <div className={insights.statusNoteHead}>
+              <span className={insights.statusNoteLabel}>{t('posture')}</span>
+              <strong className={insights.statusNoteTag}>{postureLabel}</strong>
+            </div>
+            {postureConstraints.length > 0 && (
+              <div className={insights.postureConstraints}>
+                {postureConstraints.map(item => (
+                  <span key={item} className={insights.postureConstraintItem}>{item}</span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    )}
     {!hidePersona && <HomeCard title={t('persona')} className={settings.summaryCard ?? ''} extra={onEditPersona && <Button size="sm" variant="outline" disabled={!ready} onClick={onEditPersona}>{t('editPersona')}</Button>}>
       <div>{!hideName && <strong className={settings.summaryName}>{persona.name}</strong>}<p className={settings.summaryText}>{persona.description || t('descriptionEmpty')}</p></div>
       <dl className={settings.summaryValues} aria-label={t('style')}>

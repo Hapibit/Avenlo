@@ -338,7 +338,7 @@ describe('GraphCanvas offline Export menu UI', () => {
       { id: 'n1', type: 'graph' as const, position: { x: 0, y: 0 }, data: { label: 'Node A' } },
     ]
     downloadGraphSvg(nodes, [], { title: 'CON' })
-    expect(downloads[0]).toBe('CON-graph.svg')
+    expect(downloads[0]).toBe('graph-CON.svg')
     expect(createdBlobs[0]?.type).toBe('image/svg+xml;charset=utf-8')
 
     const drawImage = vi.fn()

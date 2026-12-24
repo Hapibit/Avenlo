@@ -21,7 +21,11 @@ export const lifeZh = {
   lifeComfort: '哄一哄', lifeAnnoy: '惹一惹', lifeCalm: '平静一下', lifeBodyActions: '调整当前状态', lifeBodyActionSaturated: '接近饱和',
   lifeSettingsTitle: '生活设置', lifeMoodEnabled: '心情系统', lifeDiaryEnabled: '写日记', lifeDiaryHour: '日记时间（点）',
   lifeReviewEnabled: '复盘', lifeReviewWeeklyDay: '周复盘（周几）', lifeReviewMonthlyDay: '月复盘（几号）', lifePromiseEnabled: '承诺', lifeSaveSettings: '保存生活设置',
-  lifeManualOnly: '仅手动', lifeNoSchedulerHint: '这些时间只作为设置保存；当前没有自动调度，不会自动写日记、复盘或生成日程。',
+  lifeManualOnly: '仅手动',
+  lifeNoSchedulerHint: '当前环境暂不支持自动调度，日记、复盘和日程需手动触发生成。',
+  lifeAutoSchedulePausedHint: '已手动关闭自动安排，日记、复盘和日程目前仅在手动触发时生成，可随时重新开启。',
+  lifeDiscardChanges: '放弃修改',
+  lifeUnsavedChanges: '有未保存的修改',
   lifeDiaryReview: '日记 · 复盘', lifeDiaryReviewCount: '日记 {diary} · 复盘 {reviews}', lifeDate: '日记和复盘日期',
   lifeGenerateDiary: '现在写一篇', lifeDaily: '日复盘', lifeWeekly: '周复盘', lifeMonthly: '月复盘', lifeManualDiary: '手动写日记', lifeEditDiary: '编辑日记',
   lifeDiaryDate: '日记日期', lifeDiaryText: '日记内容', lifeDiaryMood: '日记心情', lifeSaveDiary: '保存日记', lifeCancel: '取消',
@@ -84,6 +88,7 @@ export const lifeZh = {
   lifeJournalPromisesSection: '承诺',
   lifeJournalMilestonesSection: '已达成里程碑',
   lifeJournalDue: '到期',
+  lifeQqCompanion: 'QQ 分身',
 } as const
 
 /** 身体、生活与日程共享的本地化键。 */
@@ -112,7 +117,11 @@ export const lifeEn: Record<LifeKey, string> = {
   lifeComfort: 'Comfort', lifeAnnoy: 'Annoy', lifeCalm: 'Calm down', lifeBodyActions: 'Adjust current state', lifeBodyActionSaturated: 'Near limit',
   lifeSettingsTitle: 'Life settings', lifeMoodEnabled: 'Mood system', lifeDiaryEnabled: 'Write diaries', lifeDiaryHour: 'Diary hour',
   lifeReviewEnabled: 'Reviews', lifeReviewWeeklyDay: 'Weekly review day', lifeReviewMonthlyDay: 'Monthly review date', lifePromiseEnabled: 'Promises', lifeSaveSettings: 'Save life settings',
-  lifeManualOnly: 'Manual only', lifeNoSchedulerHint: 'These times are saved as settings only. Nothing is scheduled automatically, so diaries, reviews and plans are not generated on their own.',
+  lifeManualOnly: 'Manual only',
+  lifeNoSchedulerHint: 'Automatic scheduling is unavailable in this environment. Nothing is scheduled automatically; generate diaries, reviews, and plans manually.',
+  lifeAutoSchedulePausedHint: 'Auto-scheduling is turned off. Diaries, reviews, and plans only generate manually until you turn it back on.',
+  lifeDiscardChanges: 'Discard changes',
+  lifeUnsavedChanges: 'Unsaved changes',
   lifeDiaryReview: 'Diary · Reviews', lifeDiaryReviewCount: 'Diary {diary} · Reviews {reviews}', lifeDate: 'Diary and review date',
   lifeGenerateDiary: 'Write a diary now', lifeDaily: 'Daily review', lifeWeekly: 'Weekly review', lifeMonthly: 'Monthly review', lifeManualDiary: 'Write diary manually', lifeEditDiary: 'Edit diary',
   lifeDiaryDate: 'Diary date', lifeDiaryText: 'Diary text', lifeDiaryMood: 'Diary mood', lifeSaveDiary: 'Save diary', lifeCancel: 'Cancel',
@@ -133,7 +142,7 @@ export const lifeEn: Record<LifeKey, string> = {
   lifePlanStart: 'Start time', lifePlanEnd: 'End time', lifePlanTimeHint: 'Use HH:MM. An end time can be 24:00.', lifePlanSegmentInvalid: 'Incomplete or invalid segment: enter HH:MM start/end times (end after start) and an activity.', lifePlanActivity: 'Activity', lifePlanLocation: 'Location', lifePlanDetail: 'Details', lifePlanWith: 'With',
   lifeAddSegment: 'Add segment', lifeRemoveSegment: 'Remove segment', lifeSavePlan: 'Save plan', lifeGenerateSelected: 'Generate plan for selected date',
   lifeNowTitle: 'Now', lifeNowAt: 'Now · {activity}', lifeNowLocation: 'Location: {location}', lifeNowRhythmHeading: 'Today’s rhythm', lifeNowRhythmShow: 'Show today’s rhythm', lifeNowRhythmHide: 'Hide today’s rhythm', lifeNowMarker: 'Active',
-  lifeLatePromptDiary: 'Getting late — want to write today’s diary now?', lifeLatePromptPlan: 'Tomorrow has no plan yet — draft one now?',
+  lifeLatePromptDiary: 'Getting late, want to write today’s diary now?', lifeLatePromptPlan: 'Tomorrow has no plan yet. Draft one now?',
   lifeLateGenerateDiary: 'Write today’s diary', lifeLateGeneratePlan: 'Plan tomorrow',
   lifeAutoScheduleTitle: 'Auto-scheduling',
   lifeAutoScheduleEnabled: 'Enable life auto-scheduling',
@@ -177,4 +186,5 @@ export const lifeEn: Record<LifeKey, string> = {
   lifeJournalPromisesSection: 'Promises',
   lifeJournalMilestonesSection: 'Achieved Milestones',
   lifeJournalDue: 'Due',
+  lifeQqCompanion: 'QQ Companion',
 }

@@ -4,21 +4,32 @@
  */
 import type React from 'react'
 import { useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import { Button, Input, isImeComposing, Modal, RangeField, Switch, Tag, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, isImeComposing, Modal, RangeField, Switch, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   PersonaRecord,
   PersonaBaseline,
   CompanionStyle,
   GrowthId,
-  GrowthEvolutionResult,
   GrowthEvolutionScope,
   UserAddressEntry,
   UserAddressScene,
 } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { CompanionEditDrafts, CompanionHumanActions, CompanionPageView, CompanionPersonaBase } from './types.ts'
+import type {
+  CompanionEditDrafts,
+  CompanionPageView,
+  CompanionPersonaBase,
+  CompanionSettingsActions,
+  CompanionSettingsSection,
+  CompanionSettingsSectionRequest,
+} from './types.ts'
+import { CompanionPersonaTreePanel } from './CompanionPersonaTreePanel.tsx'
+import { CompanionRhythmCard } from './CompanionRhythmCard.tsx'
 import { CompanionSummary } from './CompanionSummary.tsx'
+import { GrowthEvolutionControlBar, GrowthTraitList } from './GrowthEvolutionControlBar.tsx'
+import type { GrowthEvolutionStatusState } from './growth-evolution-helpers.ts'
+import { detectLocaleFromCopy, tp } from './companion-persona-locales.ts'
 import { HomeCard, HomeChoices, HomeField, HomeTabs } from './HomeCard.tsx'
 import { buildLiveTonePreview } from './live-tone-preview.ts'
 import { en, zh, type NS, type MemoryKey } from './locales.ts'
@@ -34,9 +45,10 @@ import {
   utf8ByteLength,
   type CompanionPersonaCardParseErrorReason,
 } from './companion-card.ts'
-import { downloadTextFile, readUploadedTextFile } from './ui-helpers.ts'
+import { downloadTextFile, formatCompanionSaveError, readUploadedTextFile } from './ui-helpers.ts'
 import css from './MemoryEntry.module.css'
 import settings from './CompanionSettings.module.css'
+import insights from './CompanionPersonaInsights.module.css'
 
 const CARD_ERROR_KEYS: Readonly<Record<CompanionPersonaCardParseErrorReason, MemoryKey>> = {
   'too-large': 'personaCardErrorTooLarge',
@@ -50,9 +62,10 @@ const CARD_ERROR_KEYS: Readonly<Record<CompanionPersonaCardParseErrorReason, Mem
 type Base = CompanionPersonaBase
 type Props = CompanionPageView & { t: PropsLocale<typeof NS>['t']
   ready: boolean
-  actions?: Partial<CompanionHumanActions>
+  actions?: CompanionSettingsActions
   trialSessionId?: SessionId | undefined
   evolutionSessionId?: SessionId | undefined
+  requestedSection?: CompanionSettingsSectionRequest | undefined
   hideSilentCard?: boolean | undefined
   hideMood?: boolean | undefined
   hideVitals?: boolean | undefined
@@ -94,7 +107,14 @@ export {
   sassFromPlayfulness,
 }
 
-type CompanionSettingsSection = 'identity' | 'expression' | 'growth'
+function hasIdentityDiff(draft: CompanionEditDrafts['identity'], base: Base): boolean {
+  return draft !== null && (draft.value.name !== base.name || draft.value.description !== base.description)
+}
+
+function hasStyleDiff(draft: CompanionEditDrafts['style'], base: Base): boolean {
+  return draft !== null
+    && (!sameCompanionStyle(draft.value, base.style) || !sameWords(parseSwearWords(draft.words), base.style.swearWords))
+}
 
 /**
  * Edit the one global persona and simulated growth without sending a model prompt.
@@ -109,6 +129,7 @@ export function CompanionSettings({
   actions,
   trialSessionId,
   evolutionSessionId,
+  requestedSection,
   hideSilentCard = false,
   hideMood = false,
   hideVitals = false,
@@ -118,21 +139,49 @@ export function CompanionSettings({
   setDrafts,
 }: Props): React.JSX.Element {
   const [pendingBase, setPendingBase] = useState<Base | null>(null)
-  const baseBeforePending = useRef<Base | null>(null)
+  const supersededPropBases = useRef<readonly Base[]>([])
   const propBase = personaBaseOf(persona)
-  // A committed Host response is authoritative until the resource read catches up; a later external change wins.
-  const committed = pendingBase !== null && baseBeforePending.current !== null && samePersonaBase(propBase, baseBeforePending.current)
-    ? pendingBase
-    : propBase
+  const pendingCaughtUp = pendingBase !== null && samePersonaBase(propBase, pendingBase)
+  const propIsSuperseded = pendingBase !== null
+    && !pendingCaughtUp
+    && supersededPropBases.current.some(stale => samePersonaBase(propBase, stale))
+  const committed = propIsSuperseded ? pendingBase : propBase
+  useEffect(() => {
+    if (pendingBase !== null && !propIsSuperseded) {
+      supersededPropBases.current = []
+      setPendingBase(null)
+    }
+  }, [pendingBase, propIsSuperseded])
+  const commitPendingBase = (saved: PersonaRecord): void => {
+    const nextBase = personaBaseOf(saved)
+    const prevStale = propIsSuperseded ? [...supersededPropBases.current, pendingBase] : [propBase]
+    supersededPropBases.current = prevStale.some(stale => samePersonaBase(stale, propBase))
+      ? prevStale
+      : [...prevStale, propBase]
+    setPendingBase(nextBase)
+  }
   const identityDraft = drafts.identity, styleDraft = drafts.style
   const identity = identityDraft?.value ?? { name: committed.name, description: committed.description }
   const style = styleDraft?.value ?? committed.style
   const words = styleDraft?.words ?? committed.style.swearWords.join('、')
   const parsedWords = parseSwearWords(words)
-  const identityDirty = identityDraft !== null && (identity.name !== committed.name || identity.description !== committed.description)
-  const styleDirty = styleDraft !== null
-    && (!sameCompanionStyle(style, committed.style) || !sameWords(parsedWords, committed.style.swearWords))
+  const identityDirty = hasIdentityDiff(identityDraft, committed)
+  const styleDirty = hasStyleDiff(styleDraft, committed)
   const anyDirty = identityDirty || styleDirty
+  useEffect(() => {
+    const staleCleanIdentity = drafts.identity !== null
+      && !hasIdentityDiff(drafts.identity, committed)
+      && !samePersonaIdentity(drafts.identity.expected, committed)
+    const staleCleanStyle = drafts.style !== null
+      && !hasStyleDiff(drafts.style, committed)
+      && !samePersonaStyle(drafts.style.expected, committed)
+    if (!staleCleanIdentity && !staleCleanStyle) return
+    setDrafts(previous => ({
+      ...previous,
+      ...(staleCleanIdentity ? { identity: null } : {}),
+      ...(staleCleanStyle ? { style: null } : {}),
+    }))
+  }, [committed, drafts.identity, drafts.style, setDrafts])
   const trait = drafts.trait, traitEdit = drafts.traitEdit
   const [confirm, setConfirm] = useState<'identity' | 'style' | 'all' | null>(null)
   const [savedPillVisible, setSavedPillVisible] = useState(false)
@@ -162,15 +211,21 @@ export function CompanionSettings({
     }
   }, [])
   const updateIdentity = (patch: Partial<Pick<PersonaRecord, 'name' | 'description'>>) => { setDrafts((previous) => {
-    const existing = previous.identity ?? { expected: committed, value: { name: committed.name, description: committed.description } }
+    const existing = hasIdentityDiff(previous.identity, committed) && previous.identity !== null
+      ? previous.identity
+      : { expected: committed, value: { name: committed.name, description: committed.description } }
     return { ...previous, identity: { ...existing, value: { ...existing.value, ...patch } } }
   }) }
   const updateStyle = (change: (value: CompanionStyle) => CompanionStyle) => { setDrafts((previous) => {
-    if (previous.style !== null) return { ...previous, style: { ...previous.style, value: change(previous.style.value) } }
+    if (hasStyleDiff(previous.style, committed) && previous.style !== null) {
+      return { ...previous, style: { ...previous.style, value: change(previous.style.value) } }
+    }
     return { ...previous, style: { expected: committed, value: change(structuredClone(committed.style)), words: committed.style.swearWords.join('、') } }
   }) }
   const setWords = (value: string) => { setDrafts((previous) => {
-    if (previous.style !== null) return { ...previous, style: { ...previous.style, words: value } }
+    if (hasStyleDiff(previous.style, committed) && previous.style !== null) {
+      return { ...previous, style: { ...previous.style, words: value } }
+    }
     return { ...previous, style: { expected: committed, value: structuredClone(committed.style), words: value } }
   }) }
   const cancelIdentity = () => { setDrafts(previous => ({ ...previous, identity: null })); setError(null); setConfirm(null) }
@@ -186,14 +241,14 @@ export function CompanionSettings({
     setDrafts(previous => ({
       ...previous,
       identity: {
-        expected: previous.identity?.expected ?? committed,
+        expected: hasIdentityDiff(previous.identity, committed) && previous.identity !== null ? previous.identity.expected : committed,
         value: {
           name: t(preset.identityNameKey),
           description: t(preset.descriptionKey),
         },
       },
       style: {
-        expected: previous.style?.expected ?? committed,
+        expected: hasStyleDiff(previous.style, committed) && previous.style !== null ? previous.style.expected : committed,
         value: resolvedStyle,
         words: resolvedStyle.swearWords.join('、'),
       },
@@ -219,6 +274,12 @@ export function CompanionSettings({
   const [remove, setRemove] = useState<{ id: GrowthId; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ title: string; detail: string } | null>(null)
+  const errorNoticeRef = useRef<HTMLParagraphElement | null>(null)
+  useEffect(() => {
+    if (error !== null && typeof errorNoticeRef.current?.scrollIntoView === 'function') {
+      errorNoticeRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [error])
   const [feedback, setFeedback] = useState<MemoryKey | null>(null)
   const [importedCardName, setImportedCardName] = useState<string | null>(null)
   const cardFileInputRef = useRef<HTMLInputElement | null>(null)
@@ -227,28 +288,32 @@ export function CompanionSettings({
     mountedRef.current = true
     return () => { mountedRef.current = false }
   }, [])
-  const [growthStatus, setGrowthStatus] = useState<
-    ({ kind: 'done' } & GrowthEvolutionResult) | { kind: 'failed'; detail: string } | null
-  >(null)
-  const growthFailures = growthStatus?.kind === 'done'
-    ? growthStatus.roots?.filter(root => root.status === 'failed' || root.status === 'interrupted').length ?? Number(growthStatus.interrupted === true)
-    : 0
-  const growthSkipped = growthStatus?.kind === 'done'
-    ? (growthStatus.roots?.filter(root => root.status === 'skipped').length ?? 0) + (growthStatus.skippedRoots ?? 0)
-    : 0
+  const [growthStatus, setGrowthStatus] = useState<GrowthEvolutionStatusState>(null)
+  const [evolvingGrowth, setEvolvingGrowth] = useState(false)
   const [trialPreview, setTrialPreview] = useState<{ sessionId: SessionId; text: string; base: Base } | null>(null)
   const [confirmRestoreBaseline, setConfirmRestoreBaseline] = useState(false)
   const [clearGrowthOpen, setClearGrowthOpen] = useState(false)
+  const [growthRefreshSignal, setGrowthRefreshSignal] = useState(0)
+  const locale = detectLocaleFromCopy(t('close'))
   const [addressInput, setAddressInput] = useState('')
   const [addressScene, setAddressScene] = useState<UserAddressScene>('default')
   const [previewAddressScene, setPreviewAddressScene] = useState<UserAddressScene | undefined>(undefined)
   const [addressError, setAddressError] = useState<MemoryKey | null>(null)
   const sectionNavId = useId()
-  const [selectedSection, setSelectedSection] = useState<CompanionSettingsSection>(
-    actions?.savePersona !== undefined ? 'identity' : 'growth',
-  )
+  const initialSection: CompanionSettingsSection = requestedSection?.section
+    ?? (actions?.savePersona !== undefined ? 'identity' : 'growth')
+  const [selectedSection, setSelectedSection] = useState<CompanionSettingsSection>(initialSection)
   const [sectionNavDir, setSectionNavDir] = useState<'none' | 'forward' | 'backward'>('none')
-  const prevSectionIndexRef = useRef<number>(actions?.savePersona !== undefined ? 0 : 2)
+  const prevSectionIndexRef = useRef<number>(
+    initialSection === 'identity' ? 0 : initialSection === 'expression' ? 1 : 2,
+  )
+  const lastHandledSectionTokenRef = useRef<number>(requestedSection?.token ?? 0)
+  useEffect(() => {
+    if (requestedSection === undefined || requestedSection.token === lastHandledSectionTokenRef.current) return
+    lastHandledSectionTokenRef.current = requestedSection.token
+    setSectionNavDir('none')
+    setSelectedSection(requestedSection.section)
+  }, [requestedSection])
   const pending = useRef<AbortController | null>(null)
   useEffect(() => () => { pending.current?.abort() }, [])
   const { data: baseline, setData: setBaseline } = useAbortableResource<PersonaBaseline | null | undefined>(
@@ -280,7 +345,8 @@ export function CompanionSettings({
   const run = <T,>(operation: (signal: AbortSignal) => Promise<T>, accepted?: (result: T) => MemoryKey | void,
     errorLabel: MemoryKey = 'settingsSaveFailed'): Promise<void> => submit(operation, (outcome) => {
     if ('message' in outcome) {
-      setError({ title: t(errorLabel), detail: outcome.message || t(errorLabel) })
+      const detail = outcome.message ? formatCompanionSaveError(outcome.message) : t(errorLabel)
+      setError({ title: t(errorLabel), detail })
       setConfirm(null)
       return
     }
@@ -336,7 +402,7 @@ export function CompanionSettings({
   }
   const setGrowthEnabled = actions?.setGrowthEnabled
   const changeGrowth = setGrowthEnabled === undefined ? onGrowthEnabled
-    : (enabled: boolean) => { void run(signal => setGrowthEnabled(enabled, signal)) }
+    : (enabled: boolean) => { void run(signal => setGrowthEnabled(enabled, signal), () => { setGrowthRefreshSignal(n => n + 1) }) }
   const addTrait = (): void => {
     const add = actions?.addGrowth
     if (add === undefined) return
@@ -344,21 +410,58 @@ export function CompanionSettings({
       const result = await add(trait.trim(), signal)
       if (!result.retained) throw new Error(t('traitNotRetained'))
       return result
-    }, (result) => { setTrait(''); return result.evicted.length > 0 ? 'evictedTrait' : undefined })
+    }, (result) => {
+      setTrait('')
+      setGrowthRefreshSignal(n => n + 1)
+      return result.evicted.length > 0 ? 'evictedTrait' : undefined
+    })
   }
   const editGrowth = actions?.editGrowth
   const removeGrowth = actions?.removeGrowth
   const evolveGrowth = (scope: GrowthEvolutionScope) => {
     if (evolutionSessionId === undefined || actions?.evolveGrowth === undefined) return
     const evolve = actions.evolveGrowth
+    setEvolvingGrowth(true)
     void submit(signal => evolve(evolutionSessionId, signal, scope), (outcome) => {
+      setEvolvingGrowth(false)
       if ('message' in outcome) {
         setGrowthStatus({ kind: 'failed', detail: outcome.message })
         return
       }
       setGrowthStatus({ kind: 'done', ...outcome.value })
+      setGrowthRefreshSignal(n => n + 1)
       onCommitted()
     })
+  }
+  const canEvolveGlobal = actions?.evolveGrowthGlobal !== undefined
+    || (evolutionSessionId !== undefined && actions?.evolveGrowth !== undefined)
+  const evolveGrowthGlobal = () => {
+    const runGlobal = actions?.evolveGrowthGlobal
+    if (runGlobal !== undefined) {
+      setEvolvingGrowth(true)
+      void submit(signal => runGlobal(signal), (outcome) => {
+        setEvolvingGrowth(false)
+        if ('message' in outcome) {
+          setGrowthStatus({ kind: 'failed', detail: outcome.message })
+          return
+        }
+        setGrowthStatus({ kind: 'done', ...outcome.value })
+        setGrowthRefreshSignal(n => n + 1)
+        onCommitted()
+      })
+      return
+    }
+    evolveGrowth('all')
+  }
+  const saveGrowthAutoEvolution = async (enabled: boolean, everyTurns: number): Promise<boolean> => {
+    const saveAuto = actions?.setGrowthAutoEvolution
+    if (saveAuto === undefined) return false
+    const controller = new AbortController()
+    await saveAuto(enabled, everyTurns, controller.signal)
+    if (!mountedRef.current) return false
+    setGrowthRefreshSignal(n => n + 1)
+    onCommitted()
+    return true
   }
   const clearAllGrowth = () => {
     const clear = actions?.clearGrowth
@@ -370,6 +473,7 @@ export function CompanionSettings({
       }
       setClearGrowthOpen(false)
       setFeedback('growthCleared')
+      setGrowthRefreshSignal(n => n + 1)
       onCommitted()
     })
   }
@@ -391,14 +495,12 @@ export function CompanionSettings({
     const restore = actions?.restorePersonaBaseline
     if (restore === undefined) return
     const draftsOpen = identityDraft !== null || styleDraft !== null
-    const previousBase = committed
     void submit(signal => restore(signal), (outcome) => {
       if ('message' in outcome) {
         setError({ title: t('baselineFailed'), detail: outcome.message })
         return
       }
-      baseBeforePending.current = previousBase
-      setPendingBase(personaBaseOf(outcome.value.persona))
+      commitPendingBase(outcome.value.persona)
       setDrafts(previous => ({ ...previous, identity: null, style: null }))
       setBaseline(personaBaseOf(outcome.value.persona))
       setImportedCardName(null)
@@ -425,7 +527,7 @@ export function CompanionSettings({
     setConfirm('style')
   }
   const requestSaveAll = () => {
-    if (identityDirty && styleDirty) {
+    if (identityDraft !== null && styleDraft !== null && identityDirty && styleDirty) {
       if (!identity.name.trim()) return
       if (!samePersonaIdentity(identityDraft.expected, committed) || !samePersonaStyle(styleDraft.expected, committed)) {
         setError({ title: t('personaSectionConflict'), detail: t('personaSectionConflictHint') })
@@ -444,6 +546,21 @@ export function CompanionSettings({
     const save = actions?.savePersona
     if (save === undefined || confirm === null) return
     const expected = committed
+    const buildStyleUpdate = (): CompanionStyle => {
+      const playfulness = normalizePlayfulness(style)
+      const proactivity = normalizeProactivity(style)
+      const nextAddresses = normalizeAddressList(style.userAddresses)
+      const clearingAddresses = nextAddresses.length === 0
+        && normalizeAddressList(committed.style.userAddresses).length > 0
+      return {
+        ...style,
+        playfulness,
+        proactivity,
+        sass: sassFromPlayfulness(playfulness),
+        swearWords: parsedWords,
+        ...(clearingAddresses ? { userAddresses: [] } : {}),
+      }
+    }
     if (confirm === 'all') {
       if (
         identityDraft === null
@@ -453,21 +570,13 @@ export function CompanionSettings({
       ) {
         setError({ title: t('personaSectionConflict'), detail: t('personaSectionConflictHint') }); setConfirm(null); return
       }
-      const playfulness = normalizePlayfulness(style)
-      const proactivity = normalizeProactivity(style)
       const update = {
         name: identity.name,
         description: identity.description,
-        style: {
-          ...style,
-          playfulness,
-          proactivity,
-          sass: sassFromPlayfulness(playfulness),
-          swearWords: parsedWords,
-        },
+        style: buildStyleUpdate(),
       }
       void run(signal => save(update, expected, signal), (saved) => {
-        baseBeforePending.current = committed; setPendingBase(personaBaseOf(saved))
+        commitPendingBase(saved)
         setDrafts(previous => ({ ...previous, identity: null, style: null }))
         setImportedCardName(null)
         setConfirm(null)
@@ -479,7 +588,7 @@ export function CompanionSettings({
       }
       const update = { name: identity.name, description: identity.description }
       void run(signal => save(update, expected, signal), (saved) => {
-        baseBeforePending.current = committed; setPendingBase(personaBaseOf(saved))
+        commitPendingBase(saved)
         setDrafts(previous => ({ ...previous, identity: null })); setConfirm(null)
         if (!styleDirty) showSavedPillBriefly()
       })
@@ -487,11 +596,9 @@ export function CompanionSettings({
       if (styleDraft === null || !samePersonaStyle(styleDraft.expected, committed)) {
         setError({ title: t('personaSectionConflict'), detail: t('personaSectionConflictHint') }); setConfirm(null); return
       }
-      const playfulness = normalizePlayfulness(style)
-      const proactivity = normalizeProactivity(style)
-      const update = { style: { ...style, playfulness, proactivity, sass: sassFromPlayfulness(playfulness), swearWords: parsedWords } }
+      const update = { style: buildStyleUpdate() }
       void run(signal => save(update, expected, signal), (saved) => {
-        baseBeforePending.current = committed; setPendingBase(personaBaseOf(saved))
+        commitPendingBase(saved)
         setDrafts(previous => ({ ...previous, style: null })); setConfirm(null)
         if (!identityDirty) showSavedPillBriefly()
       })
@@ -554,11 +661,11 @@ export function CompanionSettings({
     setDrafts(previous => ({
       ...previous,
       identity: {
-        expected: previous.identity?.expected ?? committed,
+        expected: hasIdentityDiff(previous.identity, committed) && previous.identity !== null ? previous.identity.expected : committed,
         value: { name: card.identity.name, description: card.identity.description },
       },
       style: {
-        expected: previous.style?.expected ?? committed,
+        expected: hasStyleDiff(previous.style, committed) && previous.style !== null ? previous.style.expected : committed,
         value: structuredClone(card.style),
         words: card.style.swearWords.join('、'),
       },
@@ -572,10 +679,13 @@ export function CompanionSettings({
   const showSilentCard = !hideSilentCard && setSilent !== undefined
   const summaryHidePersona = actions?.savePersona !== undefined || actions?.addGrowth === undefined
   const summaryHideGrowth = actions?.addGrowth !== undefined || actions?.savePersona === undefined
+  const moodReasonText = current.moodEnabled !== false ? current.mood.reason.trim() : ''
   const showSummaryTelemetry = !hideMood || !hideVitals
-  const showSummaryPosture = current.posture !== undefined
+  const showSummaryMoodReason = hideMood && moodReasonText.length > 0
+  const showSummaryPosture = (current.posture?.label.trim().length ?? 0) > 0
   const showRightSummary = showSummaryTelemetry || showSummaryPosture || !summaryHidePersona || !summaryHideGrowth
   const hasRightRail = showSilentCard || showRightSummary
+  const showInlineMoodReason = !hasRightRail && showSummaryMoodReason
   const hasPersonaDraft = identityDraft !== null || styleDraft !== null
   const canEditPersona = actions?.savePersona !== undefined
   const canEditGrowth = actions?.addGrowth !== undefined
@@ -653,6 +763,13 @@ export function CompanionSettings({
     : identityDirty
       ? 'trialSaveIdentityHint'
       : 'trialSaveStyleHint'
+  const tryStyleDisabledReason = anyDirty
+    ? tp(locale, 'trialDirtyDisabledTooltip')
+    : trialSessionId === undefined
+      ? t('trialChooseSession')
+      : actions?.tryStyle === undefined
+        ? tp(locale, 'trialUnavailableTooltip')
+        : undefined
   const showFloatingBar = canEditPersona && anyDirty
   const previewBase: Base = confirm === 'all'
     ? {
@@ -683,7 +800,7 @@ export function CompanionSettings({
     data-has-floating-bar={showFloatingBar ? 'true' : undefined}
   >
     {error && (
-      <p className={settings.notice} role="alert">
+      <p ref={errorNoticeRef} className={settings.notice} role="alert">
         <strong>{error.title}</strong>
         {error.detail && error.detail !== error.title ? ` ${error.detail}` : ''}
       </p>
@@ -703,6 +820,12 @@ export function CompanionSettings({
 
     <div className={settings.studioGrid} data-single={hasRightRail ? undefined : 'true'}>
       <div className={settings.studioMain}>
+        {showInlineMoodReason && (
+          <p className={insights.pageMoodReasonStrip} data-mood-reason="true">
+            <span className={insights.pageMoodReasonLabel}>{tp(locale, 'summaryMoodReasonHeading')}</span>
+            <span className={insights.pageMoodReasonText}>{moodReasonText}</span>
+          </p>
+        )}
         {canEditPersona && (
           <div
             id={`${sectionNavId}-identity-panel`}
@@ -757,33 +880,10 @@ export function CompanionSettings({
                       )}
                     </div>
                     <div className={settings.cardPortabilityActions}>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={!available}
-                        title={t('personaCardExportHint')}
-                        onClick={exportPersonaCard}
-                      >
-                        {t('personaCardExport')}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={!available}
-                        title={t('personaCardImportHint')}
-                        onClick={() => { cardFileInputRef.current?.click() }}
-                      >
-                        {t('personaCardImport')}
-                      </Button>
-                      <input
-                        ref={cardFileInputRef}
-                        className={settings.hiddenFileInput}
-                        type="file"
-                        accept=".json,application/json"
-                        tabIndex={-1}
-                        aria-label={t('personaCardImportInputAria')}
-                        onChange={(event) => { void importPersonaCardFile(event) }}
-                      />
+                      <Button size="sm" variant="outline" disabled={!available} title={t('personaCardExportHint')} onClick={exportPersonaCard}>{t('personaCardExport')}</Button>
+                      <Button size="sm" variant="outline" disabled={!available} title={t('personaCardImportHint')} onClick={() => { cardFileInputRef.current?.click() }}>{t('personaCardImport')}</Button>
+                      <input ref={cardFileInputRef} className={settings.hiddenFileInput} type="file" accept=".json,application/json" tabIndex={-1}
+                        aria-label={t('personaCardImportInputAria')} onChange={(event) => { void importPersonaCardFile(event) }} />
                     </div>
                   </div>
                 </details>
@@ -807,6 +907,8 @@ export function CompanionSettings({
                 draftHint={actions.savePersonaBaseline !== undefined && hasPersonaDraft ? t('baselineDraftHint') : undefined}
                 onCancel={cancelIdentity} onSave={requestIdentitySave} />
             </HomeCard>
+            <CompanionRhythmCard active={activeSection === 'identity'} ready={available} locale={locale}
+              getUserRhythmSummary={actions.getUserRhythmSummary} clearUserRhythm={actions.clearUserRhythm} />
           </div>
         )}
 
@@ -834,7 +936,6 @@ export function CompanionSettings({
                 >
                   <div className={settings.livePreviewHeader}>
                     <div className={settings.livePreviewIdentity}>
-                      <span className={settings.livePreviewDot} aria-hidden="true" />
                       <strong className={settings.livePreviewSpeaker}>{livePreview.speaker}</strong>
                       <span className={settings.livePreviewMood}>{t(livePreview.moodWordKey)}</span>
                       <span className={settings.livePreviewBadge}>{t('livePreviewBadge')}</span>
@@ -1056,24 +1157,18 @@ export function CompanionSettings({
                   <div>
                     <strong>{t('tryStyleTitle')}</strong>
                     {(trialSessionId === undefined || anyDirty) && (
-                      <p className={settings.trialBlockedLine}>
+                      <p id={`${sectionNavId}-trial-hint`} className={settings.trialBlockedLine}>
                         <span>{t(trialSessionId === undefined ? 'trialChooseSession' : trialDirtyHintKey)}</span>
                         {trialSessionId !== undefined && anyDirty && (
-                          <button
-                            type="button"
-                            className={settings.trialQuickSaveLink}
-                            disabled={saveAllDisabled}
-                            onClick={requestSaveAll}
-                          >
+                          <button type="button" className={settings.trialQuickSaveLink} disabled={saveAllDisabled} onClick={requestSaveAll}>
                             {t('trialSaveNowAction')}
                           </button>
                         )}
                       </p>
                     )}
                   </div>
-                  <Button
-                    variant="outline"
-                    className={css.homeButton}
+                  <Button variant="outline" className={css.homeButton} title={tryStyleDisabledReason}
+                    aria-describedby={trialSessionId === undefined || anyDirty ? `${sectionNavId}-trial-hint` : undefined}
                     disabled={!available || anyDirty || trialSessionId === undefined || actions.tryStyle === undefined}
                     onClick={() => {
                       if (trialSessionId === undefined || actions.tryStyle === undefined) return
@@ -1083,8 +1178,7 @@ export function CompanionSettings({
                         if ('message' in outcome) setError({ title: t('trialFailed'), detail: outcome.message })
                         else setTrialPreview({ sessionId: trialSessionId, text: outcome.value, base: committed })
                       })
-                    }}
-                  >
+                    }}>
                     {t('tryStyle')}
                   </Button>
                 </div>
@@ -1109,134 +1203,73 @@ export function CompanionSettings({
             data-section-active={activeSection === 'growth' ? 'true' : 'false'}
             data-nav-dir={activeSection === 'growth' ? sectionNavDir : undefined}
           >
-            <HomeCard
-              title={t('growth')}
-              subtitle={t('growthLimits')}
-              className={settings.editorCard ?? ''}
+            <HomeCard title={t('growth')} subtitle={tp(locale, 'growthFriendlyLimits')} className={settings.editorCard ?? ''}
               extra={<div className={settings.growthHeaderControls}>
                 <span className={settings.addressCount}>
                   {persona.growth.filter(item => item.enabled).length} / {persona.growth.length}
                 </span>
-                {changeGrowth && (
-                  <Switch
-                    checked={persona.growthEnabled}
-                    label={t('growthToggle')}
-                    disabled={!available}
-                    onChange={changeGrowth}
-                  />
-                )}
-              </div>}
-            >
+                {changeGrowth && <Switch checked={persona.growthEnabled} label={t('growthToggle')} disabled={!available} onChange={changeGrowth} />}
+              </div>}>
               <div className={settings.cardBody}>
-                <div className={settings.traitComposer}>
-                  <Input
-                    className={css.homeInput ?? ''}
-                    aria-label={t('addTrait')}
-                    placeholder={t('addTrait')}
-                    value={trait}
-                    disabled={!available || !persona.growthEnabled}
-                    onChange={(event) => { setTrait(event.currentTarget.value) }}
-                    onKeyDown={(event) => {
-                      const composing = isImeComposing(event)
-                      if (event.key === 'Enter' && !composing && available && persona.growthEnabled && trait.trim()) addTrait()
-                    }}
-                  />
-                  <Button
-                    variant={trait.trim().length > 0 ? 'primary' : 'outline'}
-                    disabled={!available || !persona.growthEnabled || !trait.trim()}
-                    onClick={addTrait}
-                  >
-                    {t('addTraitAction')}
-                  </Button>
-                </div>
-                <div className={settings.growthAssistBar}>
-                  <div className={settings.growthAssistCopy}>
-                    {growthStatus === null
-                      ? <small className={settings.growthStatus} data-kind="hint">{t(evolutionSessionId === undefined ? 'growthEvolveChooseSession' : 'growthEvolveHint')}</small>
-                      : <small className={settings.growthStatus} data-kind={growthStatus.kind} role={growthStatus.kind === 'failed' ? 'alert' : 'status'}>
-                        {growthStatus.kind === 'failed'
-                          ? `${t('growthEvolveFailed')} ${growthStatus.detail}`
-                          : growthStatus.added > 0 ? t('growthEvolved', { count: growthStatus.added })
-                            : growthStatus.notRetained === undefined && growthFailures === 0 ? t('growthEvolveNoChange') : ''}
-                        {growthStatus.kind === 'done' && growthStatus.notRetained !== undefined
-                          && ` ${t('growthNotRetained', { count: growthStatus.notRetained })}`}
-                        {growthFailures > 0 && ` ${t('growthRootsFailed', { count: growthFailures })}`}
-                        {growthSkipped > 0 && ` ${t('growthRootsSkipped', { count: growthSkipped })}`}
-                      </small>}
-                  </div>
-                  <div className={settings.growthTools}>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={
-                        !available || !persona.growthEnabled
-                        || evolutionSessionId === undefined || actions.evolveGrowth === undefined
-                      }
-                      onClick={() => { evolveGrowth('current') }}
-                    >
-                      {t('growthEvolve')}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={
-                        !available || !persona.growthEnabled
-                        || evolutionSessionId === undefined || actions.evolveGrowth === undefined
-                      }
-                      title={t('growthEvolveAllHint')}
-                      onClick={() => { evolveGrowth('all') }}
-                    >
-                      {t('growthEvolveAll')}
-                    </Button>
-                    <span className={settings.growthDangerDivider} aria-hidden="true" />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className={settings.dangerAction}
-                      disabled={!available || actions.clearGrowth === undefined}
-                      onClick={() => { setClearGrowthOpen(true) }}
-                    >
-                      {t('growthClear')}
-                    </Button>
-                  </div>
-                </div>
-                {persona.growth.length === 0 ? <p className={settings.empty}>{t('growthEmpty')}</p> : <ul className={settings.traitList}>{persona.growth.map(item => <li key={item.id} data-enabled={item.enabled}>
-                  {traitEdit?.id === item.id ? <div className={settings.traitEditor}>
-                    <Input className={css.homeInput ?? ''} aria-label={t('traitText')} value={traitEdit.text} disabled={!available} onChange={(event) => { setTraitEdit({ id: item.id, text: event.currentTarget.value }) }} />
-                    <div className={settings.traitActions}>
-                      <Button size="sm" variant="primary" disabled={!available || !persona.growthEnabled || !traitEdit.text.trim() || editGrowth === undefined}
-                        onClick={() => {
-                          if (editGrowth !== undefined) {
-                            void run(signal => editGrowth(item.id, { text: traitEdit.text.trim() }, signal), () => { setTraitEdit(null) })
-                          }
-                        }}>{t('saveTrait')}</Button>
-                      <Button size="sm" variant="outline" disabled={busy} onClick={() => { setTraitEdit(null) }}>{t('cancelSettings')}</Button>
-                    </div>
-                  </div> : <div className={settings.traitContent}><p>{item.text}</p><div className={settings.traitTags}>
-                    {item.pinned && <Tag tone="info">{t('pinTrait')}</Tag>}
-                    {!item.enabled && <Tag tone="neutral">{t('off')}</Tag>}
-                  </div></div>}
-                  <div className={settings.traitActions}>
-                    <Button size="sm" variant="ghost" disabled={!available || !persona.growthEnabled} onClick={() => { setTraitEdit({ id: item.id, text: item.text }) }}>{t('editTrait')}</Button>
-                    <Button size="sm" variant="ghost" disabled={!available || !persona.growthEnabled || editGrowth === undefined}
-                      onClick={() => {
-                        if (editGrowth !== undefined) {
-                          void run(signal => editGrowth(item.id, { pinned: !item.pinned }, signal))
-                        }
-                      }}>
-                      {t(item.pinned ? 'unpinTrait' : 'pinTrait')}
-                    </Button>
-                    <Button size="sm" variant="ghost" disabled={!available || !persona.growthEnabled || editGrowth === undefined}
-                      onClick={() => {
-                        if (editGrowth !== undefined) {
-                          void run(signal => editGrowth(item.id, { enabled: !item.enabled }, signal))
-                        }
-                      }}>
-                      {t(item.enabled ? 'disableTrait' : 'enableTrait')}
-                    </Button>
-                    <Button size="sm" variant="ghost" className={settings.dangerAction} disabled={!available || !persona.growthEnabled} onClick={() => { setRemove({ id: item.id, text: item.text }) }}>{t('removeTrait')}</Button>
-                  </div>
-                </li>)}</ul>}
+                <GrowthEvolutionControlBar
+                  persona={persona}
+                  t={t}
+                  available={available}
+                  evolving={evolvingGrowth}
+                  canEvolveGlobal={canEvolveGlobal}
+                  canEvolveCurrent={evolutionSessionId !== undefined && actions.evolveGrowth !== undefined}
+                  canClear={actions.clearGrowth !== undefined}
+                  canConfigureAuto={actions.setGrowthAutoEvolution !== undefined}
+                  growthStatus={growthStatus}
+                  onSaveAutoEvolution={saveGrowthAutoEvolution}
+                  onEvolveGlobal={evolveGrowthGlobal}
+                  onEvolveCurrent={() => { evolveGrowth('current') }}
+                  onRequestClear={() => { setClearGrowthOpen(true) }}
+                />
+                <CompanionPersonaTreePanel
+                  active={activeSection === 'growth'}
+                  ready={available}
+                  locale={locale}
+                  growth={persona.growth}
+                  refreshSignal={growthRefreshSignal}
+                  getPersonaTree={actions.getPersonaTree}
+                  resolveGrowthReview={actions.resolveGrowthReview}
+                  onResolved={onCommitted}
+                />
+                <GrowthTraitList
+                  growth={persona.growth}
+                  growthEnabled={persona.growthEnabled}
+                  t={t}
+                  locale={locale}
+                  available={available}
+                  busy={busy}
+                  canEdit={editGrowth !== undefined}
+                  trait={trait}
+                  traitEdit={traitEdit}
+                  onChangeTrait={setTrait}
+                  onAddTrait={addTrait}
+                  onChangeTraitEdit={setTraitEdit}
+                  onSaveTraitText={(id, text) => {
+                    if (editGrowth === undefined) return
+                    void run(signal => editGrowth(id, { text }, signal), () => {
+                      setTraitEdit(null)
+                      setGrowthRefreshSignal(n => n + 1)
+                    })
+                  }}
+                  onTogglePin={(id, nextPinned) => {
+                    if (editGrowth === undefined) return
+                    void run(signal => editGrowth(id, { pinned: nextPinned }, signal), () => {
+                      setGrowthRefreshSignal(n => n + 1)
+                    })
+                  }}
+                  onToggleEnabled={(id, nextEnabled) => {
+                    if (editGrowth === undefined) return
+                    void run(signal => editGrowth(id, { enabled: nextEnabled }, signal), () => {
+                      setGrowthRefreshSignal(n => n + 1)
+                    })
+                  }}
+                  onRequestRemove={setRemove}
+                />
               </div>
             </HomeCard>
           </div>
@@ -1245,6 +1278,10 @@ export function CompanionSettings({
           <CompanionSummary persona={persona} current={current} t={t} ready={available}
             {...changeGrowth === undefined ? {} : { onGrowthEnabled: changeGrowth }}
             hideTelemetry hidePosture hideMood={hideMood} hideVitals={hideVitals} />
+        )}
+        {!canEditPersona && (
+          <CompanionRhythmCard ready={available} locale={locale}
+            getUserRhythmSummary={actions?.getUserRhythmSummary} clearUserRhythm={actions?.clearUserRhythm} />
         )}
       </div>
 
@@ -1283,8 +1320,13 @@ export function CompanionSettings({
         aria-label={t('floatingSaveBarAria')}
         data-avenlo-floating-save-bar=""
       >
+        {error !== null && (
+          <p className={settings.floatingSaveError} aria-hidden="true">
+            <strong>{error.title}</strong>
+            {error.detail && error.detail !== error.title ? ` ${error.detail}` : ''}
+          </p>
+        )}
         <div className={settings.floatingSaveMeta}>
-          <span className={settings.floatingDirtyDot} aria-hidden="true" />
           <span className={settings.floatingDirtyLabel}>{t(dirtySummaryKey)}</span>
           {dirtyChangeCount > 0 && (
             <span key={dirtyChangeCount} className={settings.floatingCountBadge} data-avenlo-dirty-count="">
@@ -1351,7 +1393,9 @@ export function CompanionSettings({
     <Modal open={remove !== null} title={t('confirmRemoveTrait')} closeLabel={t('close')} onClose={() => { if (!busy) setRemove(null) }}
       footer={<><Button disabled={busy} onClick={() => { setRemove(null) }}>{t('cancelSettings')}</Button>
         <Button variant="outline" className={settings.dangerConfirmBtn} disabled={!available || removeGrowth === undefined} onClick={() => {
-          if (remove !== null && removeGrowth !== undefined) void run(signal => removeGrowth(remove.id, signal), () => { setRemove(null) })
+          if (remove !== null && removeGrowth !== undefined) {
+            void run(signal => removeGrowth(remove.id, signal), () => { setRemove(null); setGrowthRefreshSignal(n => n + 1) })
+          }
         }}>{t('confirmRemove')}</Button></>}>
       <p>{remove?.text}</p>
     </Modal>

@@ -30,7 +30,6 @@ import type { ExplainStateSnapshot } from './frame.ts'
 export type BuildSnapshotRuntimeScriptOptions =
   | {
     readonly mode: 'frame'
-    readonly tokenLiteral: string
     readonly themeKindLiteral: string
     readonly errorKindLiteral: string
     readonly reactionKindLiteral: string
@@ -46,6 +45,10 @@ export type BuildSnapshotRuntimeScriptOptions =
 
 const FRAME_PREAMBLE_STATIC = [
   `  var STATE_THROTTLE_MS = ${String(EXPLAIN_STATE_THROTTLE_MS)};`,
+  '  var rawParentPostMessage = (typeof parent !== "undefined" && parent && typeof parent.postMessage === "function") ? parent.postMessage.bind(parent) : null;',
+  '  function postToShell(msg) {',
+  '    if (rawParentPostMessage !== null) rawParentPostMessage(msg, "*");',
+  '  }',
   '  var userActivation = typeof navigator !== "undefined" && navigator.userActivation',
   '    && typeof navigator.userActivation.isActive === "boolean" ? navigator.userActivation : null;',
   '  var seenErrors = Object.create(null);',
@@ -74,10 +77,10 @@ const FRAME_PREAMBLE_STATIC = [
   '    errorCount += 1;',
   '    var stack = typeof rawStack === "string" && rawStack.trim().length > 0',
   `      ? rawStack.slice(0, ${String(MAX_EXPLAIN_ERROR_STACK_CHARS)}) : undefined;`,
-  '    parent.postMessage({',
-  '      type: ERROR_KIND, token: TOKEN, sourceKind: sourceKind, message: msg,',
+  '    postToShell({',
+  '      type: ERROR_KIND, sourceKind: sourceKind, message: msg,',
   '      line: hasLine ? lineno : undefined, col: hasCol ? colno : undefined, stack: stack',
-  '    }, "*");',
+  '    });',
   '  }',
   '  window.addEventListener("error", function (event) {',
   '    var errObj = event && event.error;',
@@ -281,9 +284,9 @@ const FRAME_MODE_BRIDGE_STATIC = [
   '    var snapJson = snapshotObj ? JSON.stringify(snapshotObj) : "";',
   '    if (summaryText === lastPostedState && snapJson === lastPostedSnapshotJson) return;',
   '    lastStateSentAt = Date.now(); lastPostedState = summaryText; lastPostedSnapshotJson = snapJson;',
-  '    var msg = { type: STATE_KIND, token: TOKEN, summary: summaryText };',
+  '    var msg = { type: STATE_KIND, summary: summaryText };',
   '    if (snapshotObj) msg.snapshot = cloneSnapshot(snapshotObj);',
-  '    parent.postMessage(msg, "*");',
+  '    postToShell(msg);',
   '  }',
   '  function scheduleStatePost(summaryText, snapshotObj) {',
   '    var now = Date.now(); var elapsed = now - lastStateSentAt;',
@@ -390,7 +393,7 @@ const FRAME_MODE_BRIDGE_STATIC = [
   '  function relayPrompt(mode, rawInput) {',
   '    if (typeof rawInput !== "string") return false;',
   '    if (userActivation !== null && !userActivation.isActive) return false;',
-  '    parent.postMessage({ type: PROMPT_KIND, mode: mode, token: TOKEN, text: rawInput }, "*"); return true;',
+  '    postToShell({ type: PROMPT_KIND, mode: mode, text: rawInput }); return true;',
   '  }',
   '  function reportReaction(payload) {',
   '    if (userActivation !== null && !userActivation.isActive) return false;',
@@ -403,7 +406,7 @@ const FRAME_MODE_BRIDGE_STATIC = [
   '    if (payload.detail !== undefined && typeof payload.detail !== "string") return false;',
   '    var detail = typeof payload.detail === "string" ? payload.detail : undefined;',
   `    if (detail !== undefined && detail.trim().length > ${String(MAX_EXPLAIN_REACTION_DETAIL_CHARS)}) return false;`,
-  '    parent.postMessage({ type: REACTION_KIND, token: TOKEN, kind: kind, topic: payload.topic, detail: detail }, "*"); return true;',
+  '    postToShell({ type: REACTION_KIND, kind: kind, topic: payload.topic, detail: detail }); return true;',
   '  }',
   '  function isSafeTokenName(name) { return typeof name === "string" && /^--avenlo-explain-[a-z0-9-]+$/.test(name); }',
   '  function isSafeTokenValue(value) {',
@@ -510,11 +513,10 @@ export function buildSnapshotRuntimeScript(options: BuildSnapshotRuntimeScriptOp
       && options.promptKindLiteral === JSON.stringify(EXPLAIN_PROMPT_WIRE_KIND)
       && options.restoreKindLiteral === JSON.stringify(EXPLAIN_RESTORE_STATE_WIRE_KIND)
     if (isDefaultKinds) {
-      return `(function () {\n  var TOKEN = ${options.tokenLiteral};\n${DEFAULT_FRAME_KINDS_BODY}`
+      return `(function () {\n${DEFAULT_FRAME_KINDS_BODY}`
     }
     return [
       '(function () {',
-      `  var TOKEN = ${options.tokenLiteral};`,
       `  var THEME_KIND = ${options.themeKindLiteral};`,
       `  var ERROR_KIND = ${options.errorKindLiteral};`,
       `  var REACTION_KIND = ${options.reactionKindLiteral};`,

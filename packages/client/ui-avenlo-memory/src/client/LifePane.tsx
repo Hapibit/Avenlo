@@ -1,11 +1,11 @@
 /** 搭子生活面板：管理日记/复盘、承诺、共同里程碑与生活/自动安排设置。 */
-import { useEffect, useId, useRef, useState } from 'react'
-import { ActionMenu, Button, Checkbox, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { ActionMenu, Button, Checkbox, Input, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { BodyOverview, LifeCommand, LifeOverview, LifeSettings } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { HomeCard, HomeField } from './HomeCard.tsx'
+import { detectDiaryLocale, translateDiary } from './companion-diary-locales.ts'
 import {
   deriveLifeMilestones,
-  emotionTone,
   formatFriendlySessionLabel,
   localDay,
   reviewDay,
@@ -84,6 +84,21 @@ export function LifePane({
   const [remove, setRemove] = useState<{ id: string; text: string } | null>(null)
   const [removeHistory, setRemoveHistory] = useState<Parameters<NonNullable<LifestylePanelsProps['removeLifeHistory']>>[0] | null>(null)
   const [exportNotice, setExportNotice] = useState<{ kind: 'done' | 'error'; text: string } | null>(null)
+  const [diaryFilter, setDiaryFilter] = useState('')
+  const diaryLocale = detectDiaryLocale(t('lifeCancel'))
+  // Backdated entries belong to their diary date. Keep the owner's snapshot and export order intact.
+  const diaryEntries = useMemo(() => life?.diary.slice().sort((a, b) =>
+    b.date.localeCompare(a.date) || b.createdAt - a.createdAt,
+  ) ?? [], [life?.diary])
+  const normalizedDiaryFilter = diaryFilter.trim().toLowerCase()
+  const visibleDiaryEntries = useMemo(() => {
+    if (normalizedDiaryFilter.length === 0) return diaryEntries
+    return diaryEntries.filter(entry => (
+      entry.date.toLowerCase().includes(normalizedDiaryFilter)
+      || entry.text.toLowerCase().includes(normalizedDiaryFilter)
+      || entry.moodLabel.toLowerCase().includes(normalizedDiaryFilter)
+    ))
+  }, [diaryEntries, normalizedDiaryFilter])
   const previousDay = useRef(currentDay ?? localDay())
   useEffect(() => {
     if (currentDay && previousDay.current !== currentDay) {
@@ -150,7 +165,8 @@ export function LifePane({
   const selectedSessionId = autoDraft.sessionId ?? committedSessionId
   const autoDirty = autoEnabled !== committedEnabled
     || (autoEnabled && selectedSessionId !== committedSessionId)
-  const toggleId = `${autoControlId}-auto-schedule-enabled`
+  const lifeSettingsDirty = Object.keys(settingsDraft).length > 0
+  const anySettingsDirty = lifeSettingsDirty || autoDirty
   const selectId = `${autoControlId}-auto-schedule-session`
   const seenIds = new Set<string>()
   const rawCandidates: { id: string; label: string }[] = []
@@ -188,11 +204,11 @@ export function LifePane({
     <HomeCard
       title={t('lifeDiaryReview')}
       extra={<>
-        <Tag tone="neutral">
+        <small className={css.diaryCount}>
           {t('lifeDiaryReviewCount')
             .replace('{diary}', () => String(life.diary.length))
             .replace('{reviews}', () => String(life.reviews.length))}
-        </Tag>
+        </small>
         <Button
           size="sm"
           variant="outline"
@@ -251,25 +267,67 @@ export function LifePane({
           <Button variant="outline" disabled={disabled} onClick={() => { setDiary(null) }}>{t('lifeCancel')}</Button>
         </div>
       </div>}
-      {life.diary.length === 0
+      {diaryEntries.length === 0
         ? <p className={css.emptyLine}>{t('lifeDiaryEmpty')}</p>
-        : <ol className={css.timeline}>{life.diary.map(entry => <li key={entry.id} className={css.timelineItem}>
-          <article>
-            <div className={css.timelineMeta}>
-              <small className={entry.moodLabel ? `${css.diaryMood} ${css[emotionTone(entry.moodLabel).mood]}` : undefined}>
-                {entry.date}{entry.moodLabel && ` · ${entry.moodLabel}`}{(entry.source === 'manual' || entry.source === 'owner-ui') && ` · ${t('lifeManual')}`}
-              </small>
-              <div className={css.reviewActions}>
-                <Button size="sm" variant="outline" className={css.compactAction} disabled={disabled} onClick={() => { setDiary({ date: entry.date, text: entry.text, moodLabel: entry.moodLabel, original: { id: entry.id, text: entry.text, date: entry.date, moodLabel: entry.moodLabel } }) }}>{t('lifeEditDiary')}</Button>
-                {removeLifeHistory !== undefined && <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-                  const { id, date, text, moodLabel, createdAt } = entry
-                  setRemoveHistory({ kind: 'diary', entry: { id, date, text, moodLabel, createdAt } })
-                }}>{t('lifeRemoveDiary')}</Button>}
-              </div>
+        : <>
+          <div className={css.diaryFilterRow}>
+            <div className={css.diaryFilterInput}>
+              <Input
+                className={homeCss.homeInput ?? ''}
+                type="search"
+                aria-label={translateDiary(diaryLocale, 'diaryFilterLabel')}
+                placeholder={translateDiary(diaryLocale, 'diaryFilterPlaceholder')}
+                value={diaryFilter}
+                disabled={disabled}
+                onChange={(event) => { setDiaryFilter(event.currentTarget.value) }}
+              />
             </div>
-            <p className={css.entryText}>{entry.text}</p>
-          </article>
-        </li>)}</ol>}
+            {normalizedDiaryFilter.length > 0 && (
+              <>
+                <span className={css.diaryCount}>
+                  {translateDiary(diaryLocale, 'diaryFilterCount', {
+                    shown: visibleDiaryEntries.length,
+                    total: diaryEntries.length,
+                  })}
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className={css.compactAction}
+                  disabled={disabled}
+                  onClick={() => { setDiaryFilter('') }}
+                >
+                  {translateDiary(diaryLocale, 'diaryFilterClear')}
+                </Button>
+              </>
+            )}
+          </div>
+          {visibleDiaryEntries.length === 0
+            ? <p className={css.emptyLine}>{translateDiary(diaryLocale, 'diaryFilterEmpty')}</p>
+            : <ol className={`${css.timeline} ${css.diaryList}`} aria-label={t('lifeJournalDiariesSection')}>
+              {visibleDiaryEntries.map(entry => <li key={entry.id} className={css.timelineItem}>
+                <article>
+                  <header className={css.timelineMeta}>
+                    <small>
+                      {entry.date}{entry.moodLabel && ` · ${entry.moodLabel}`}
+                      {(entry.source === 'manual' || entry.source === 'owner-ui') && ` · ${t('lifeManual')}`}
+                    </small>
+                    <div className={css.reviewActions}>
+                      <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
+                        const { id, date, text, moodLabel } = entry
+                        setDiary({ date, text, moodLabel, original: { id, date, text, moodLabel } })
+                      }}>{t('lifeEditDiary')}</Button>
+                      {removeLifeHistory !== undefined && <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
+                        const { id, date, text, moodLabel, createdAt } = entry
+                        setRemoveHistory({ kind: 'diary', entry: { id, date, text, moodLabel, createdAt } })
+                      }}>{t('lifeRemoveDiary')}</Button>}
+                    </div>
+                  </header>
+                  <p className={css.diaryText}>{entry.text}</p>
+                </article>
+              </li>)}
+            </ol>}
+        </>}
       <div className={css.sectionHead}><h3>{t('lifeRecentReviews')}</h3></div>
       {review && <div className={css.editor}>
         <div className={css.editorGrid}>
@@ -424,35 +482,21 @@ export function LifePane({
         />
       </div>
       {!committedAutoEnabled && (
-        <p className={css.inlineHint}>{t('lifeNoSchedulerHint')}</p>
+        <p className={css.inlineHint}>
+          {t(hasScheduler ? 'lifeAutoSchedulePausedHint' : 'lifeNoSchedulerHint')}
+        </p>
       )}
-      <div className={css.saveRow}>
-        <Button
-          variant="primary"
-          disabled={disabled || Object.keys(settingsDraft).length === 0}
-          title={Object.keys(settingsDraft).length === 0 ? t('lifeModifyToSaveHint') : undefined}
-          onClick={() => {
-            run(signal => onLife({ kind: 'settings', settings: settingsDraft }, signal), false, () => {
-              setSettingsDraft({})
-            })
-          }}
-        >
-          {t('lifeSaveSettings')}
-        </Button>
-      </div>
       <section className={css.editor} aria-label={t('lifeAutoScheduleTitle')}>
         <div className={css.sectionHead}>
           <h3>{t('lifeAutoScheduleTitle')}</h3>
         </div>
         <p className={css.paneHint}>{t(hasScheduler ? 'lifeAutoScheduleDefaultOnHint' : 'lifeAutoScheduleHint')}</p>
         <div className={css.toggleRow}>
-          <input
-            id={toggleId}
-            type="checkbox"
+          <Checkbox
+            label={t('lifeAutoScheduleEnabled')}
             checked={autoEnabled}
             disabled={disabled}
-            onChange={(event) => {
-              const nextEnabled = event.currentTarget.checked
+            onChange={(nextEnabled) => {
               setAutoDraft((previous) => {
                 const currentSession = previous.sessionId ?? committedSessionId
                 const autoFill = nextEnabled && currentSession === '' && actionIsLive
@@ -462,7 +506,6 @@ export function LifePane({
               })
             }}
           />
-          <label htmlFor={toggleId}>{t('lifeAutoScheduleEnabled')}</label>
         </div>
         <div className={css.fields}>
           <div className={homeCss.homeField}>
@@ -484,28 +527,49 @@ export function LifePane({
             </select>
           </div>
         </div>
-        <div className={css.saveRow}>
-          <Button
-            variant="outline"
-            disabled={disabled || !autoDirty}
-            title={!autoDirty ? t('lifeModifyToSaveHint') : undefined}
-            onClick={() => {
-              const targetSession = autoEnabled && selectedSessionId !== '' ? selectedSessionId : null
-              run(
-                signal => (
-                  onConfigureAutoSchedule === undefined
-                    ? Promise.reject(new Error(t('lifeActionFailed')))
-                    : onConfigureAutoSchedule(autoEnabled, targetSession, signal)
-                ),
-                false,
-                () => { setAutoDraft({}) },
-              )
-            }}
-          >
-            {t('lifeAutoScheduleSave')}
-          </Button>
-        </div>
       </section>
+      <div className={css.saveRow}>
+        {anySettingsDirty && (
+          <>
+            <span className={css.dirtyStatus}>{t('lifeUnsavedChanges')}</span>
+            <Button
+              variant="ghost"
+              disabled={disabled}
+              onClick={() => {
+                setSettingsDraft({})
+                setAutoDraft({})
+              }}
+            >
+              {t('lifeDiscardChanges')}
+            </Button>
+          </>
+        )}
+        <Button
+          variant="primary"
+          disabled={disabled || !anySettingsDirty}
+          title={!anySettingsDirty ? t('lifeModifyToSaveHint') : undefined}
+          onClick={() => {
+            const targetSession = autoEnabled && selectedSessionId !== '' ? selectedSessionId : null
+            const pendingSettings = lifeSettingsDirty ? { ...settingsDraft } : null
+            const pendingAuto = autoDirty
+            run(async (signal) => {
+              if (pendingSettings !== null) {
+                await onLife({ kind: 'settings', settings: pendingSettings }, signal)
+                if (!signal.aborted) setSettingsDraft({})
+              }
+              if (pendingAuto) {
+                if (onConfigureAutoSchedule === undefined) {
+                  throw new Error(t('lifeActionFailed'))
+                }
+                await onConfigureAutoSchedule(autoEnabled, targetSession, signal)
+                if (!signal.aborted) setAutoDraft({})
+              }
+            })
+          }}
+        >
+          {t('lifeSaveSettings')}
+        </Button>
+      </div>
     </HomeCard>
   </div>
 }

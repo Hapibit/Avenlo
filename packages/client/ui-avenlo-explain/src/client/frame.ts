@@ -16,6 +16,7 @@ import {
   EXPLAIN_RESTORE_STATE_WIRE_KIND,
   EXPLAIN_STATE_THROTTLE_MS,
   EXPLAIN_STATE_WIRE_KIND,
+  EXPLAIN_STREAM_UPDATE_WIRE_KIND,
   EXPLAIN_THEME_WIRE_KIND,
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
   MAX_EXPLAIN_ERROR_REPORTS,
@@ -47,6 +48,7 @@ export {
   EXPLAIN_RESTORE_STATE_WIRE_KIND,
   EXPLAIN_STATE_THROTTLE_MS,
   EXPLAIN_STATE_WIRE_KIND,
+  EXPLAIN_STREAM_UPDATE_WIRE_KIND,
   EXPLAIN_THEME_WIRE_KIND,
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
   MAX_EXPLAIN_ERROR_REPORTS,
@@ -71,11 +73,11 @@ export const EXPLAIN_FRAME_SANDBOX = 'allow-scripts'
 /** Strict offline inline Content-Security-Policy embedded into every widget iframe document. */
 export const EXPLAIN_OFFLINE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-  + "img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'"
+  + "img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
 
 /** Outer shell Content-Security-Policy blocking child-frame navigation to any external/network or blob/data URL. */
 export const EXPLAIN_SHELL_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src about:; form-action 'none'"
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src about:; form-action 'none'; base-uri 'none'"
 
 /** Allowed semantic reaction kinds reported from an explanation widget. */
 export const EXPLAIN_REACTION_KINDS = ['explored', 'aha', 'confused'] as const
@@ -236,12 +238,14 @@ export function parseExplainWidgetMeta(raw: unknown): ExplainWidgetMeta | null {
   if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null
   if (typeof raw.html !== 'string' || raw.html.trim().length === 0) return null
   if (typeof raw.sizeBytes !== 'number' || !Number.isFinite(raw.sizeBytes) || raw.sizeBytes < 0) return null
+  const widgetId = typeof raw.widgetId === 'string' && raw.widgetId.trim().length > 0 ? raw.widgetId.trim() : undefined
   const summary = typeof raw.summary === 'string' && raw.summary.trim().length > 0 ? raw.summary : undefined
   const preferredHeight = typeof raw.preferredHeight === 'number' && Number.isFinite(raw.preferredHeight)
     ? clampFrameHeight(raw.preferredHeight)
     : undefined
   return {
     kind: 'avenlo-explain',
+    ...(widgetId === undefined ? {} : { widgetId }),
     title: raw.title,
     ...(summary === undefined ? {} : { summary }),
     html: raw.html,
@@ -326,8 +330,6 @@ function escapeHtmlAttr(value: string): string {
 export interface BuildExplainFrameDocOptions {
   /** Validated inline HTML body. */
   readonly html: string
-  /** Correlation token echoed in height, state, reaction, and prompt bridge messages. */
-  readonly token: string
   /** Bridged host theme variables and scheme. */
   readonly theme: ExplainResolvedTheme
 }
@@ -387,17 +389,6 @@ export function createExplainRestoreMessage(snapshot: ExplainStateSnapshot): Exp
   }
 }
 
-/**
- * Assemble the complete `srcDoc` HTML document for an explanation widget iframe, injecting:
- * 1. Strict offline inline CSP (`EXPLAIN_OFFLINE_CSP`),
- * 2. Bridged light/dark CSS custom properties (`--avenlo-explain-*`),
- * 3. Live `avenlo-explain-theme` parent-message listener for reload-free theme sync,
- * 4. Pre-body `error` and `unhandledrejection` listeners (capped at 5 unique reports per load),
- * 5. Frozen `window.avenloExplain = { fillPrompt, sendPrompt, reportReaction, setState }` + DOM fallback,
- * 6. Automatic `ResizeObserver` height reporting on `documentElement` + `body` (`+4px` subpixel safety) and `avenlo-explain:measure`.
- * @param options - Inline HTML fragment, frame token, and resolved host theme.
- * @returns Complete HTML document string for `<iframe srcDoc={...}>`.
- */
 const BASE_FRAME_STATIC_CSS =
   '*, *::before, *::after { box-sizing: border-box; } '
   + 'html, body { margin: 0; padding: 0; background: transparent; color: var(--avenlo-explain-fg); '
@@ -425,9 +416,11 @@ const FRAME_RESIZE_STATIC_BODY = [
   `  var MEASURE_KIND = ${JSON.stringify(EXPLAIN_MEASURE_WIRE_KIND)};`,
   `  var EXPAND_KIND = ${JSON.stringify(EXPLAIN_EXPAND_WIRE_KIND)};`,
   `  var ESCAPE_KIND = ${JSON.stringify(EXPLAIN_ESCAPE_WIRE_KIND)};`,
+  '  var rawParentPostMessage = (typeof parent !== "undefined" && parent && typeof parent.postMessage === "function") ? parent.postMessage.bind(parent) : null;',
+  '  var postToShell = function (msg) { if (rawParentPostMessage !== null) rawParentPostMessage(msg, "*"); };',
   '  window.addEventListener("keydown", function (event) {',
   '    if (!event || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;',
-  '    if (event.key === "Escape") parent.postMessage({ type: ESCAPE_KIND, token: TOKEN }, "*");',
+  '    if (event.key === "Escape") postToShell({ type: ESCAPE_KIND });',
   '  });',
   '  var previousViewport = -1; var previousHeight = -1; var lastSent = -1;',
   '  var ro = null; var mo = null; var rafId = 0; var observedDoc = false; var observedBody = false;',
@@ -455,7 +448,7 @@ const FRAME_RESIZE_STATIC_BODY = [
   '    var resizedWithViewport = previousViewport >= 0 && viewport !== previousViewport && Math.abs((measured - previousHeight) - (viewport - previousViewport)) <= 1;',
   '    previousViewport = viewport; previousHeight = measured;',
   '    if (resizedWithViewport || measured === lastSent) return;',
-  '    lastSent = measured; parent.postMessage({ type: HEIGHT_KIND, token: TOKEN, height: measured }, "*");',
+  '    lastSent = measured; postToShell({ type: HEIGHT_KIND, height: measured });',
   '  };',
   '  var scheduleReport = function () {',
   '    if (typeof requestAnimationFrame !== "function") { report(); return; }',
@@ -499,18 +492,45 @@ const SHELL_RELAY_STATIC_BODY = [
   `  var EXPAND_KIND = ${JSON.stringify(EXPLAIN_EXPAND_WIRE_KIND)};`,
   `  var ESCAPE_KIND = ${JSON.stringify(EXPLAIN_ESCAPE_WIRE_KIND)};`,
   `  var THEME_KIND = ${JSON.stringify(EXPLAIN_THEME_WIRE_KIND)};`,
+  `  var STREAM_UPDATE_KIND = ${JSON.stringify(EXPLAIN_STREAM_UPDATE_WIRE_KIND)};`,
   '  var inner = document.getElementById("avenlo-explain-inner");',
-  '  var latestTheme = null; var latestExpanded = false; var latestRestore = null;',
+  '  var rawParentPostMessage = (window.parent && typeof window.parent.postMessage === "function") ? window.parent.postMessage.bind(window.parent) : null;',
+  '  var shellUserActivation = typeof navigator !== "undefined" && navigator.userActivation',
+  '    && typeof navigator.userActivation.isActive === "boolean" ? navigator.userActivation : null;',
+  '  var postToHost = function (msg) { if (rawParentPostMessage !== null) rawParentPostMessage(msg, "*"); };',
+  '  var latestTheme = null; var latestExpanded = false; var latestRestore = null; var latestStream = null; var lastEscapeAt = 0;',
+  '  var buildStampedPayload = function (data) {',
+  '    if (!data || typeof data !== "object" || Array.isArray(data)) return null;',
+  '    var t = data.type;',
+  '    if (t === HEIGHT_KIND) return { type: t, token: TOKEN, height: data.height };',
+  '    if (t === ESCAPE_KIND) {',
+  '      if (!latestExpanded) return null;',
+  '      var nowEsc = Date.now();',
+  '      if (nowEsc - lastEscapeAt < 150) return null;',
+  '      lastEscapeAt = nowEsc;',
+  '      return { type: t, token: TOKEN };',
+  '    }',
+  '    if (t === ERROR_KIND) return { type: t, token: TOKEN, sourceKind: data.sourceKind, message: data.message, line: data.line, col: data.col, stack: data.stack };',
+  '    if (t === STATE_KIND) return { type: t, token: TOKEN, summary: data.summary, step: data.step, params: data.params, controls: data.controls, snapshot: data.snapshot };',
+  '    if (t === PROMPT_KIND) {',
+  '      if (shellUserActivation === null || !shellUserActivation.isActive) return null;',
+  '      return { type: t, token: TOKEN, mode: data.mode, text: data.text };',
+  '    }',
+  '    if (t === REACTION_KIND) {',
+  '      if (shellUserActivation === null || !shellUserActivation.isActive) return null;',
+  '      return { type: t, token: TOKEN, kind: data.kind, topic: data.topic, detail: data.detail };',
+  '    }',
+  '    return null;',
+  '  };',
   '  window.addEventListener("keydown", function (event) {',
   '    if (!event || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;',
-  '    if (event.key === "Escape") window.parent.postMessage({ type: ESCAPE_KIND, token: TOKEN }, "*");',
+  '    if (event.key === "Escape") postToHost({ type: ESCAPE_KIND, token: TOKEN });',
   '  });',
   '  window.addEventListener("message", function (event) {',
   '    if (!inner) return; var win = inner.contentWindow; var data = event.data;',
-  '    if (event.source === win && data && typeof data === "object" && data.token === TOKEN) {',
-  '      if (data.type === HEIGHT_KIND || data.type === PROMPT_KIND || data.type === ERROR_KIND || data.type === REACTION_KIND || data.type === STATE_KIND || data.type === ESCAPE_KIND) {',
-  '        window.parent.postMessage(data, "*");',
-  '      }',
+  '    if (event.source === win && data && typeof data === "object") {',
+  '      var stamped = buildStampedPayload(data);',
+  '      if (stamped !== null) postToHost(stamped);',
   '      return;',
   '    }',
   '    if (event.source === window.parent && data && typeof data === "object") {',
@@ -518,6 +538,7 @@ const SHELL_RELAY_STATIC_BODY = [
   '      else if (data.type === EXPAND_KIND) { latestExpanded = data.expanded === true; if (win) win.postMessage(data, "*"); }',
   '      else if (data.type === MEASURE_KIND) { if (win) win.postMessage(data, "*"); }',
   '      else if (data.type === RESTORE_KIND) { latestRestore = data; if (win) win.postMessage(data, "*"); }',
+  '      else if (data.type === STREAM_UPDATE_KIND) { latestStream = data; if (win) win.postMessage(data, "*"); }',
   '    }',
   '  });',
   '  if (inner) {',
@@ -525,35 +546,45 @@ const SHELL_RELAY_STATIC_BODY = [
   '      if (latestTheme && inner.contentWindow) inner.contentWindow.postMessage(latestTheme, "*");',
   '      if (latestExpanded && inner.contentWindow) inner.contentWindow.postMessage({ type: EXPAND_KIND, expanded: true }, "*");',
   '      if (latestRestore && inner.contentWindow) inner.contentWindow.postMessage(latestRestore, "*");',
+  '      if (latestStream && inner.contentWindow) inner.contentWindow.postMessage(latestStream, "*");',
   '    });',
   '  }',
   '  if (document.currentScript && document.currentScript.parentNode) document.currentScript.parentNode.removeChild(document.currentScript);',
   '})();',
 ].join('\n')
 
-function buildFrameResizeScript(tokenLiteral: string): string {
-  return `(function () {\n  var TOKEN = ${tokenLiteral};\n${FRAME_RESIZE_STATIC_BODY}`
+function buildFrameResizeScript(): string {
+  return `(function () {\n${FRAME_RESIZE_STATIC_BODY}`
 }
 
 function buildShellRelayScript(tokenLiteral: string): string {
   return `(function () {\n  var TOKEN = ${tokenLiteral};\n${SHELL_RELAY_STATIC_BODY}`
 }
 
+/**
+ * Assemble the complete `srcDoc` HTML document for an explanation widget iframe, injecting:
+ * 1. Strict offline inline CSP (`EXPLAIN_OFFLINE_CSP`),
+ * 2. Bridged light/dark CSS custom properties (`--avenlo-explain-*`),
+ * 3. Live `avenlo-explain-theme` parent-message listener for reload-free theme sync,
+ * 4. Pre-body `error` and `unhandledrejection` listeners (capped at 5 unique reports per load),
+ * 5. Frozen `window.avenloExplain = { fillPrompt, sendPrompt, reportReaction, setState }` + DOM fallback,
+ * 6. Automatic `ResizeObserver` height reporting on `documentElement` + `body` (`+4px` subpixel safety) and `avenlo-explain:measure`.
+ * @param options - Inline HTML fragment and resolved host theme (correlation token stays exclusively in the outer shell).
+ * @returns Complete HTML document string for `<iframe srcDoc={...}>`.
+ */
 export function buildExplainFrameDoc(options: BuildExplainFrameDocOptions): string {
-  const { theme, token } = options
+  const { theme } = options
   const tokens = buildExplainThemeTokens(theme)
   const customProps = [
     ...Object.entries(tokens).map(([name, value]) => `${name}: ${value};`),
     `color-scheme: ${theme.colorScheme};`,
   ].join(' ')
 
-  const tokenLiteral = serializeSafeInlineJson(token)
   const bridgeScript = buildSnapshotRuntimeScript({
     mode: 'frame',
-    tokenLiteral,
     ...DEFAULT_FRAME_KIND_LITERALS,
   })
-  const resizeScript = buildFrameResizeScript(tokenLiteral)
+  const resizeScript = buildFrameResizeScript()
 
   const darkAttr = theme.colorScheme === 'dark' ? ' data-ds-dark-theme=""' : ''
   const mathScriptTag = options.html.includes('avenloMath')

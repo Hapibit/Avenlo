@@ -12,7 +12,7 @@ import { MemoryEntry, type MemoryEntryProps } from '../src/client/MemoryEntry.ts
 import { MemoryProspectivePanel } from '../src/client/MemoryProspectivePanel.tsx'
 import { MemoryRecordRow } from '../src/client/MemoryRecordRow.tsx'
 import { en, NS, zh } from '../src/client/locales.ts'
-import { memoryV4En, memoryV4Zh } from '../src/client/locales/memory-v4.ts'
+import { memoryV4En, memoryV4Zh } from '../src/client/contract/locales/memory-v4.ts'
 import { memoryAddress, memoryResourceProvider, ownerMemoryAddress, ownerMemoryResourceProvider } from '../src/client/resource.ts'
 import type { CreateProspectiveTriggerPayload, MemoryPageView, ProspectiveTriggerItem } from '../src/client/types.ts'
 
@@ -104,10 +104,13 @@ describe('Chrono-Engram Memory 4.0 Consumer UI', () => {
         />
       </ul>,
     )
+    const details = screen.getByRole('button', { name: zh.memoryDetails })
+    expect(details.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(details)
+    expect(details.getAttribute('aria-expanded')).toBe('true')
     expect(view.container.textContent).toContain(zh.tierLongTerm)
     expect(view.container.textContent).toContain(zh.reusableConstraint)
     expect(view.container.textContent).toContain(zh.reuseCountBadge.replace('{count}', '5'))
-    fireEvent.click(screen.getByRole('button', { name: zh.memoryDetails }))
     expect(view.container.textContent).toContain(zh.valueScoreLabel.replace('{score}', '91'))
   })
 

@@ -1,7 +1,7 @@
 /** Architectural Memory Health & Auto-Dream 2.0 surface with native progress ring, borderless hairline KPI ledger, and disclosures. */
-import { useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import type React from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronDownOutlineRegular, IconRefreshOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   ConflictArbitrationAction,
@@ -35,8 +35,7 @@ export interface MemoryHealthPanelProps {
   readonly compact?: boolean
 }
 
-const GRADE_KEYS: Readonly<Record<MemoryHealthGrade, MemoryKey>> = {
-  healthy: 'healthGradeHealthy',
+const WARNING_KEYS: Readonly<Record<Exclude<MemoryHealthGrade, 'healthy'>, MemoryKey>> = {
   attention: 'healthGradeAttention',
   rot_risk: 'healthGradeRotRisk',
 }
@@ -209,9 +208,29 @@ function contradictionLocateQuery(pair: MemoryContradictionPair): string {
   return extractLocateExcerpt(pair.newerText)
 }
 
+/** A metric with optional drill-down. Associate its label with the numeric button for screen readers. */
+function HealthMetric({ label, value, tone, active, onOpen }: {
+  label: string
+  value: string
+  tone?: 'warn' | 'error' | undefined
+  active: boolean
+  onOpen?: (() => void) | undefined
+}) {
+  const labelId = useId()
+  return (
+    <div className={css.kpiItem} data-interactive={onOpen ? 'true' : undefined} data-active={active ? 'true' : undefined} data-tone={tone}>
+      <dt className={css.kpiLabel} id={labelId}>{label}</dt>
+      <dd className={css.kpiValue} data-tone={tone} data-muted={value === '0' ? 'true' : undefined}>
+        {onOpen ? (
+          <button type="button" className={css.kpiTrigger} aria-describedby={labelId} onClick={onOpen}>{value}</button>
+        ) : value}
+      </dd>
+    </div>
+  )
+}
+
 /**
- * Architectural memory health telemetry strip with 42×42px conic-gradient progress ring,
- * interactive KPI drill-down, hairline diagnostic disclosures, and safe merge staging.
+ * Summarize healthy memory in one row. Keep actionable diagnostics visible without an extra click.
  * @param props - Health audit snapshot, loading state, and user-initiated callbacks.
  * @returns The health control surface section.
  */
@@ -237,6 +256,8 @@ export function MemoryHealthPanel({
   const flakyRef = useRef<HTMLDetailsElement>(null)
   const rotRef = useRef<HTMLDetailsElement>(null)
   const topicsRef = useRef<HTMLDetailsElement>(null)
+  const reportId = useId()
+  const [showDetails, setShowDetails] = useState(false)
   const [openSections, setOpenSections] = useState<ReadonlySet<HealthSectionKey>>(() => new Set())
   const [confirmingConflictKey, setConfirmingConflictKey] = useState<string | null>(null)
 
@@ -256,12 +277,13 @@ export function MemoryHealthPanel({
     el.open = true
     syncSectionOpen(key, true)
     if (typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      el.scrollIntoView({ block: 'nearest' })
     }
   }
 
   const empty = report?.summary.activeCount === 0
   const score = report === null ? 0 : clampScore(report.score)
+  const scoreLabel = t('healthScoreReadout', { score })
   const controlsDisabled = loading || staging || busy
   const flakyProcedures = report?.flakyProcedures ?? []
   const attentionAndRotTotal = report === null
@@ -270,21 +292,20 @@ export function MemoryHealthPanel({
   const canStageHygiene = !empty && report !== null
     && report.summary.duplicateClusterCount > 0
     && onStageHygiene !== undefined
-  const hasDiagnostics = !empty && report !== null && (
+  const hasIssues = report !== null && (
     report.duplicates.length > 0
     || report.contradictions.length > 0
     || report.needsAttention.length > 0
     || flakyProcedures.length > 0
     || report.rotCandidates.length > 0
-    || report.topicBuckets.length > 0
+    || report.summary.duplicateClusterCount > 0
+    || report.summary.contradictionCount > 0
+    || attentionAndRotTotal > 0
   )
-  const allClear = report !== null
-    && report.summary.activeCount > 0
-    && report.duplicates.length === 0
-    && report.contradictions.length === 0
-    && report.needsAttention.length === 0
-    && flakyProcedures.length === 0
-    && report.rotCandidates.length === 0
+  const hasDiagnostics = !empty && report !== null && (hasIssues || report.topicBuckets.length > 0)
+  const allClear = report?.grade === 'healthy' && !empty && !hasIssues
+  const collapsed = allClear && !showDetails
+  const refreshLabel = t(loading ? 'healthRefreshingAction' : 'healthRefreshAction')
 
   return (
     <section
@@ -294,7 +315,7 @@ export function MemoryHealthPanel({
       data-compact={compact ? 'true' : undefined}
       aria-label={t('healthPanelAria')}
     >
-      <div className={css.heroBar} data-multi-action={canStageHygiene ? 'true' : undefined}>
+      <div className={css.heroBar}>
         <div className={css.scoreCluster}>
           {report !== null && !empty && (
             <div className={css.ringWrap} data-grade={report.grade}>
@@ -303,181 +324,50 @@ export function MemoryHealthPanel({
                 max={100}
                 value={score}
                 data-grade={report.grade}
-                aria-label={t('healthProgressAria', { score, grade: t(GRADE_KEYS[report.grade]) })}
-                aria-valuetext={t('healthScoreReadout', { score })}
-                style={{ '--health-ring-value': score } as React.CSSProperties}
+                aria-label={t('healthPanelTitle')}
+                aria-valuetext={scoreLabel}
+                style={{ '--health-score': score } as React.CSSProperties}
               />
-              <span className={css.ringCenter} aria-hidden="true">{score}</span>
+              <span className={css.ringCenter} aria-hidden="true">{scoreLabel}</span>
             </div>
           )}
           <div className={css.scoreMeta}>
             <h3 className={css.title}>{t('healthPanelTitle')}</h3>
             {empty && <span className={css.emptyHint}>{t('healthEmpty')}</span>}
-            {report !== null && !empty && (
-              <div className={css.subMetaRow}>
-                <span className={css.gradeBadge} data-grade={report.grade}>
-                  <span className={css.gradeDot} aria-hidden="true" />
-                  {t(GRADE_KEYS[report.grade])}
-                </span>
-                <span className={css.subMetaDivider} aria-hidden="true">·</span>
-                <span className={css.scoreValue} data-grade={report.grade}>
-                  {t('healthScoreReadout', { score })}
-                </span>
-              </div>
+            {report !== null && !empty && report.grade !== 'healthy' && (
+              <span className={css.warning} data-grade={report.grade}>{t(WARNING_KEYS[report.grade])}</span>
             )}
           </div>
         </div>
 
-        {report !== null && !empty && (
-          <dl className={css.kpiStrip}>
-            <div
-              className={css.kpiItem}
-              data-interactive={report.topicBuckets.length > 0 ? 'true' : undefined}
-              data-active={openSections.has('topics') ? 'true' : undefined}
-            >
-              <dt className={css.kpiLabel}>{t('healthKpiCoverage')}</dt>
-              <dd
-                className={css.kpiValue}
-                data-muted={report.summary.activeCount === 0 ? 'true' : undefined}
-              >
-                {report.topicBuckets.length > 0 ? (
-                  <button
-                    type="button"
-                    className={css.kpiTrigger}
-                    onClick={() => { openSection('topics', topicsRef) }}
-                  >
-                    {t('healthKpiCoverageValue', {
-                      core: report.summary.coreCoveredCount,
-                      active: report.summary.activeCount,
-                    })}
-                  </button>
-                ) : (
-                  t('healthKpiCoverageValue', {
-                    core: report.summary.coreCoveredCount,
-                    active: report.summary.activeCount,
-                  })
-                )}
-              </dd>
-            </div>
-            <div
-              className={css.kpiItem}
-              data-interactive={report.duplicates.length > 0 ? 'true' : undefined}
-              data-active={openSections.has('duplicates') ? 'true' : undefined}
-              data-tone={report.summary.duplicateClusterCount > 0 ? 'warn' : undefined}
-            >
-              <dt className={css.kpiLabel}>{t('healthKpiDuplicates')}</dt>
-              <dd
-                className={css.kpiValue}
-                data-tone={report.summary.duplicateClusterCount > 0 ? 'warn' : undefined}
-                data-muted={report.summary.duplicateClusterCount === 0 ? 'true' : undefined}
-              >
-                {report.duplicates.length > 0 ? (
-                  <button
-                    type="button"
-                    className={css.kpiTrigger}
-                    onClick={() => { openSection('duplicates', duplicatesRef) }}
-                  >
-                    <span className={css.kpiDot} data-tone="warn" aria-hidden="true" />
-                    {String(report.summary.duplicateClusterCount)}
-                  </button>
-                ) : (
-                  <>
-                    {report.summary.duplicateClusterCount > 0 && (
-                      <span className={css.kpiDot} data-tone="warn" aria-hidden="true" />
-                    )}
-                    {String(report.summary.duplicateClusterCount)}
-                  </>
-                )}
-              </dd>
-            </div>
-            <div
-              className={css.kpiItem}
-              data-interactive={report.contradictions.length > 0 ? 'true' : undefined}
-              data-active={openSections.has('contradictions') ? 'true' : undefined}
-              data-tone={report.summary.contradictionCount > 0 ? 'error' : undefined}
-            >
-              <dt className={css.kpiLabel}>{t('healthKpiContradictions')}</dt>
-              <dd
-                className={css.kpiValue}
-                data-tone={report.summary.contradictionCount > 0 ? 'error' : undefined}
-                data-muted={report.summary.contradictionCount === 0 ? 'true' : undefined}
-              >
-                {report.contradictions.length > 0 ? (
-                  <button
-                    type="button"
-                    className={css.kpiTrigger}
-                    onClick={() => { openSection('contradictions', contradictionsRef) }}
-                  >
-                    <span className={css.kpiDot} data-tone="error" aria-hidden="true" />
-                    {String(report.summary.contradictionCount)}
-                  </button>
-                ) : (
-                  <>
-                    {report.summary.contradictionCount > 0 && (
-                      <span className={css.kpiDot} data-tone="error" aria-hidden="true" />
-                    )}
-                    {String(report.summary.contradictionCount)}
-                  </>
-                )}
-              </dd>
-            </div>
-            <div
-              className={css.kpiItem}
-              data-interactive={report.needsAttention.length > 0 || flakyProcedures.length > 0 || report.rotCandidates.length > 0 ? 'true' : undefined}
-              data-active={openSections.has('attention') || openSections.has('flaky-procedures') || openSections.has('rot') ? 'true' : undefined}
-              data-tone={attentionAndRotTotal > 0 ? 'warn' : undefined}
-            >
-              <dt className={css.kpiLabel}>{t('healthKpiAttentionAndRot')}</dt>
-              <dd
-                className={css.kpiValue}
-                data-tone={attentionAndRotTotal > 0 ? 'warn' : undefined}
-                data-muted={attentionAndRotTotal === 0 ? 'true' : undefined}
-              >
-                {report.needsAttention.length > 0 || flakyProcedures.length > 0 || report.rotCandidates.length > 0 ? (
-                  <button
-                    type="button"
-                    className={css.kpiTrigger}
-                    onClick={() => {
-                      if (report.needsAttention.length > 0) openSection('attention', attentionRef)
-                      else if (flakyProcedures.length > 0) openSection('flaky-procedures', flakyRef)
-                      else openSection('rot', rotRef)
-                    }}
-                  >
-                    {attentionAndRotTotal > 0 && <span className={css.kpiDot} data-tone="warn" aria-hidden="true" />}
-                    {String(attentionAndRotTotal)}
-                  </button>
-                ) : (
-                  String(attentionAndRotTotal)
-                )}
-              </dd>
-            </div>
-          </dl>
-        )}
-
         <div className={css.headerActions}>
-          <button
-            type="button"
-            className={css.refreshAction}
-            data-loading={loading ? 'true' : undefined}
-            disabled={controlsDisabled}
-            onClick={onRefresh}
-          >
-            <svg
-              className={css.refreshIcon}
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
+          <Tooltip label={refreshLabel} side="top" portal>
+            <button
+              type="button"
+              className={css.refreshAction}
+              aria-label={refreshLabel}
+              data-loading={loading ? 'true' : undefined}
+              disabled={controlsDisabled}
+              onClick={onRefresh}
             >
-              <path
-                d="M13.25 8a5.25 5.25 0 1 1-1.3-3.46M13.25 2.75v2.75h-2.75"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <span>{t(loading ? 'healthRefreshingAction' : 'healthRefreshAction')}</span>
-          </button>
+              <IconRefreshOutlineRegular size={15} className={css.refreshIcon} />
+            </button>
+          </Tooltip>
+          {allClear && (
+            <button
+              type="button"
+              className={css.detailsAction}
+              aria-expanded={showDetails}
+              aria-controls={hasDiagnostics ? `${reportId} ${reportId}-sections` : reportId}
+              onClick={() => {
+                if (!showDetails && topicsRef.current) topicsRef.current.open = true
+                setShowDetails(!showDetails)
+              }}
+            >
+              {t(showDetails ? 'healthCollapseDetailsAction' : 'healthDetailsAction')}
+              <IconChevronDownOutlineRegular className={css.chevron} size={14} />
+            </button>
+          )}
           {canStageHygiene && (
             <Button
               size="sm"
@@ -511,12 +401,46 @@ export function MemoryHealthPanel({
         </p>
       )}
 
-      {allClear && (
-        <p className={css.allClearNote}>{t('healthAllClearHint')}</p>
+      {report !== null && !empty && (
+        <div id={reportId} hidden={collapsed} className={css.metrics}>
+          <dl className={css.kpiStrip}>
+            <HealthMetric
+              label={t('healthKpiCoverage')}
+              value={t('healthKpiCoverageValue', { core: report.summary.coreCoveredCount, active: report.summary.activeCount })}
+              active={openSections.has('topics')}
+              onOpen={report.topicBuckets.length ? () => { openSection('topics', topicsRef) } : undefined}
+            />
+            <HealthMetric
+              label={t('healthKpiDuplicates')}
+              value={String(report.summary.duplicateClusterCount)}
+              tone={report.summary.duplicateClusterCount > 0 ? 'warn' : undefined}
+              active={openSections.has('duplicates')}
+              onOpen={report.duplicates.length ? () => { openSection('duplicates', duplicatesRef) } : undefined}
+            />
+            <HealthMetric
+              label={t('healthKpiContradictions')}
+              value={String(report.summary.contradictionCount)}
+              tone={report.summary.contradictionCount > 0 ? 'error' : undefined}
+              active={openSections.has('contradictions')}
+              onOpen={report.contradictions.length ? () => { openSection('contradictions', contradictionsRef) } : undefined}
+            />
+            <HealthMetric
+              label={t('healthKpiAttentionAndRot')}
+              value={String(attentionAndRotTotal)}
+              tone={attentionAndRotTotal > 0 ? 'warn' : undefined}
+              active={openSections.has('attention') || openSections.has('flaky-procedures') || openSections.has('rot')}
+              onOpen={report.needsAttention.length || flakyProcedures.length || report.rotCandidates.length ? () => {
+                if (report.needsAttention.length) openSection('attention', attentionRef)
+                else if (flakyProcedures.length) openSection('flaky-procedures', flakyRef)
+                else openSection('rot', rotRef)
+              } : undefined}
+            />
+          </dl>
+        </div>
       )}
 
       {report !== null && hasDiagnostics && (
-        <div className={css.accordionStack}>
+        <div id={`${reportId}-sections`} hidden={collapsed} className={css.accordionStack}>
           {report.duplicates.length > 0 && (
             <details
               ref={duplicatesRef}
@@ -849,7 +773,6 @@ export function MemoryHealthPanel({
                         {...(chipTitle === undefined ? {} : { title: chipTitle })}
                         onClick={() => { onFilterTopic(query) }}
                       >
-                        <span className={css.topicDot} data-domain={bucket.domain} aria-hidden="true" />
                         <span className={css.topicName}>{displayLabel}</span>
                         <span className={css.topicCount}>
                           {t('healthTopicChipMeta', { count: bucket.count })}
@@ -862,7 +785,6 @@ export function MemoryHealthPanel({
                         data-domain={bucket.domain}
                         {...(chipTitle === undefined ? {} : { title: chipTitle })}
                       >
-                        <span className={css.topicDot} data-domain={bucket.domain} aria-hidden="true" />
                         <span className={css.topicName}>{displayLabel}</span>
                         <span className={css.topicCount}>
                           {t('healthTopicChipMeta', { count: bucket.count })}

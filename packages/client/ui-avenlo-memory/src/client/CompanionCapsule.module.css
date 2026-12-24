@@ -37,24 +37,8 @@
 
 .capsuleTrigger:disabled { opacity: 0.5; cursor: default; }
 
-.breathDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  corner-shape: round;
-  flex: none;
-  background: var(--dsw-alias-state-success-primary);
-  animation: capsuleBreath 2800ms ease-in-out infinite;
-}
-
-.breathDot[data-state="silent"] { background: var(--dsw-alias-label-tertiary); animation: none; opacity: 0.7; }
-
-@keyframes capsuleBreath {
-  0%, 100% { transform: scale(0.92); opacity: 0.72; }
-  50% { transform: scale(1.12); opacity: 1; }
-}
-
 .moodLabel { max-width: 132px; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }
+.capsuleTrigger[data-avenlo-companion-capsule="silent"] .moodLabel { color: var(--dsw-alias-label-secondary); }
 
 .countBadge {
   display: inline-flex;
@@ -378,6 +362,14 @@
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
 }
 
+.compactLens {
+  padding-block: 0 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+.compactLens .lensRow { margin-top: 6px; }
+.compactLens .vibeDesc { margin: 6px 0 2px; }
+
 .lensSection {
   gap: 5px;
   padding: 7px 0 9px;
@@ -428,7 +420,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .breathDot,
   .popover { animation: none; }
   .slidingPill,
   .studyDisclosureSummary::after,

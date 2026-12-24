@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CompanionSnapshot, CompanionStyle, GrowthId, LifeOverview, PersonaRecord } from '@deepseek-ai/dsh-avenlo-companion/types'
 import type { MemoryId, MemoryOwnerCommand, MemoryOwnerPlan, MemoryRecord } from '@deepseek-ai/dsh-avenlo-memory/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { CompanionPage } from '../src/client/CompanionPage.tsx'
+import { CompanionPage, type CompanionPageProps } from '../src/client/CompanionPage.tsx'
 import { CompanionSettings } from '../src/client/CompanionSettings.tsx'
 import { LifePane } from '../src/client/LifePane.tsx'
 import { MemoryEntry, type MemoryEntryProps } from '../src/client/MemoryEntry.tsx'
@@ -200,7 +200,9 @@ describe('CompanionSettings persona card export & import UI', () => {
     expect(capturedDownload).toBe('大肥鱼.avenlo-companion.json')
     expect(screen.getByRole('status').textContent).toContain(zh.personaCardExported)
 
-    const exportedText = await readCapturedBlobText(capturedBlobs[0])
+    const firstExportBlob = capturedBlobs[0]
+    if (firstExportBlob === undefined) throw new Error('expected exported persona blob')
+    const exportedText = await readCapturedBlobText(firstExportBlob)
     expect(exportedText).not.toContain('PRIVATE_GROWTH_SHOULD_NOT_EXPORT')
     expect(exportedText).not.toContain('PRIVATE_MOOD_REASON')
     const parsed = parseCompanionPersonaCard(exportedText)
@@ -367,7 +369,9 @@ describe('MemoryEntry Markdown backup export button', () => {
     expect(clickSpy).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('status').textContent).toContain(zh.memoryExported)
 
-    const markdown = await readCapturedBlobText(capturedBlobs[0])
+    const firstMarkdownBlob = capturedBlobs[0]
+    if (firstMarkdownBlob === undefined) throw new Error('expected exported markdown blob')
+    const markdown = await readCapturedBlobText(firstMarkdownBlob)
     expect(markdown).toContain(`## ${zh.memoryBackupDomainProject} (1)`)
     expect(markdown).toContain(`## ${zh.memoryBackupDomainStudy} (1)`)
     expect(markdown).toContain(`## ${zh.memoryBackupDomainPersonal} (1)`)
@@ -677,17 +681,16 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
     const commitMemory = vi.fn(async () => ({ write: { state: 'active' as const } }))
     const cancelMemory = vi.fn(async () => {})
 
-    render(
-      <CompanionPage
-        t={t as never}
-        useResource={(() => ({ status: 'live', value: view, failure: undefined })) as never}
-        useSessions={((selector: (state: { byId: Record<string, never> }) => unknown) => selector({ byId: {} })) as never}
-        useWorkspaces={((selector: (state: { items: readonly never[] }) => unknown) => selector({ items: [] })) as never}
-        prepareMemory={prepareMemory}
-        commitMemory={commitMemory}
-        cancelMemory={cancelMemory}
-      />,
-    )
+    const pageProps = {
+      t,
+      useResource: () => ({ status: 'live', value: view, failure: undefined }),
+      useSessions: (selector: (state: { byId: Record<string, never> }) => unknown) => selector({ byId: {} }),
+      useWorkspaces: (selector: (state: { items: readonly never[] }) => unknown) => selector({ items: [] }),
+      prepareMemory,
+      commitMemory,
+      cancelMemory,
+    } as never as CompanionPageProps
+    render(<CompanionPage {...pageProps} />)
 
     const backupJson = exportMemoriesToJson([
       sampleRecord('s-1', '我的血糖最近偏高需要复查', 'daily'),
@@ -769,5 +772,78 @@ describe('MemoryEntry structured JSON backup export & safe draft import UI', () 
     expect(within(dialog).getByText(zh.memoryImportNothingNew)).toBeTruthy()
     expect(within(dialog).getByRole('button', { name: t('memoryImportConfirmAction', { count: 0 }) })).toHaveProperty('disabled', true)
     expect(rememberSpy).not.toHaveBeenCalled()
+  })
+
+  it('always calls loadGraphRecords for full backup/import even when approvedTotal <= current page length, surfaces failures, and aborts on unmount', async () => {
+    const capturedBlobs: Blob[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((obj: Blob | MediaSource) => {
+      capturedBlobs.push(obj as Blob)
+      return 'blob:full-backup'
+    })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    const pageItem = sampleRecord('r-page', '当前筛选页记忆', 'project')
+    const hiddenItem = sampleRecord('r-hidden', '被筛选隐藏的全量记忆', 'study')
+    const view = makeMemoryPageView([pageItem]) // approvedTotal === 1 === exportableRecords.length
+
+    // 1. Export succeeds with full records from loadGraphRecords (NOT just pageItem)
+    const okLoader = vi.fn(async () => [pageItem, hiddenItem])
+    const { unmount } = render(<MemoryEntry {...makeMemoryEntryProps(view)} loadGraphRecords={okLoader} />)
+    fireEvent.click(screen.getByRole('button', { name: zh.memoryExportMenu }))
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryExportAction }))
+    await waitFor(() => {
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(okLoader).toHaveBeenCalledTimes(1)
+    const firstBlob = capturedBlobs[0]
+    if (firstBlob === undefined) throw new Error('expected exported blob')
+    const exportedText = await readCapturedBlobText(firstBlob)
+    expect(exportedText).toContain('当前筛选页记忆')
+    expect(exportedText).toContain('被筛选隐藏的全量记忆')
+    unmount()
+
+    // 2. Failing loadGraphRecords during export surfaces memoryExportFailed without false success toast or truncated download
+    clickSpy.mockClear()
+    const failingLoader = vi.fn(async () => { throw new Error('network dropped') })
+    const failExportRender = render(<MemoryEntry {...makeMemoryEntryProps(view)} loadGraphRecords={failingLoader} />)
+    fireEvent.click(screen.getByRole('button', { name: zh.memoryExportMenu }))
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryExportAction }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(zh.memoryExportFailed)
+    })
+    expect(clickSpy).not.toHaveBeenCalled()
+    expect(screen.queryByRole('status')).toBeNull()
+
+    // 3. Failing loadGraphRecords during import deduplication surfaces memoryImportFailed without opening truncated preview
+    const backup = JSON.stringify({
+      schemaVersion: 1,
+      items: [{ body: '被筛选隐藏的全量记忆', category: 'user_fact', domain: 'study', scopeKind: 'global', pinned: false }],
+    })
+    const fileInput = screen.getByLabelText(zh.memoryImportInputAria) as HTMLInputElement
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [new File([backup], 'imp.json', { type: 'application/json' })] } })
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(zh.memoryImportFailed)
+    })
+    expect(screen.queryByRole('dialog', { name: zh.memoryImportModalTitle })).toBeNull()
+    failExportRender.unmount()
+
+    // 4. Unmounting aborts the in-flight loadGraphRecords AbortSignal
+    let capturedSignal: AbortSignal | undefined
+    const pendingLoader = vi.fn((signal: AbortSignal) => new Promise<readonly MemoryRecord[]>((_resolve, reject) => {
+      capturedSignal = signal
+      signal.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
+    }))
+    const pendingRender = render(<MemoryEntry {...makeMemoryEntryProps(view)} loadGraphRecords={pendingLoader} />)
+    fireEvent.click(screen.getByRole('button', { name: zh.memoryExportMenu }))
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.memoryExportAction }))
+    await waitFor(() => {
+      expect(capturedSignal).toBeDefined()
+    })
+    expect(capturedSignal?.aborted).toBe(false)
+    pendingRender.unmount()
+    expect(capturedSignal?.aborted).toBe(true)
   })
 })

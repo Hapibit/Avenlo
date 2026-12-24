@@ -262,10 +262,19 @@ describe('graph-export domain module', () => {
     expect(buildGraphExportFilename(undefined, 'svg')).toBe('avenlo-graph.svg')
 
     // Windows reserved device basenames must be neutralized across all extensions
-    expect(buildGraphExportFilename('CON', 'markdown')).toBe('CON-graph.md')
-    expect(buildGraphExportFilename('nul', 'svg')).toBe('nul-graph.svg')
-    expect(buildGraphExportFilename('com1.txt', 'mermaid')).toBe('com1.txt-graph.mmd')
-    expect(buildGraphExportFilename('LPT9', 'svg')).toBe('LPT9-graph.svg')
+    expect(buildGraphExportFilename('CON', 'markdown')).toBe('graph-CON.md')
+    expect(buildGraphExportFilename('nul', 'svg')).toBe('graph-nul.svg')
+    expect(buildGraphExportFilename('com1.txt', 'mermaid')).toBe('graph-com1.txt.mmd')
+    expect(buildGraphExportFilename('LPT9', 'svg')).toBe('graph-LPT9.svg')
+    expect(buildGraphExportFilename('CON.txt', 'svg')).toBe('graph-CON.txt.svg')
+    expect(buildGraphExportFilename('NUL.foo', 'svg')).toBe('graph-NUL.foo.svg')
+    expect(buildGraphExportFilename('COM1.bar', 'svg')).toBe('graph-COM1.bar.svg')
+    expect(buildGraphExportFilename('COM¹', 'svg')).toBe('graph-COM¹.svg')
+    expect(buildGraphExportFilename('LPT².txt', 'svg')).toBe('graph-LPT².txt.svg')
+    expect(buildGraphExportFilename('COM1\u200b', 'svg')).toBe('graph-COM1.svg')
+    expect(buildGraphExportFilename('\u202eNUL', 'svg')).toBe('graph-NUL.svg')
+    expect(buildGraphExportFilename('report.md\u200b', 'markdown')).toBe('report.md')
+    expect(buildGraphExportFilename('a\u0085b\u009Bc', 'markdown')).toBe('abc.md')
 
     // Existing graph/export suffixes are stripped before appending the target extension
     expect(buildGraphExportFilename('system-architecture.graph.json', 'markdown')).toBe('system-architecture.md')
@@ -354,7 +363,7 @@ describe('graph-export domain module', () => {
 
   it('builds live canvas SVG with smooth routing, self-loops, hidden filtering, and Windows-safe .png filenames', () => {
     expect(buildGraphExportFilename('API: <Flow>.png', 'png')).toBe('API-Flow.png')
-    expect(buildGraphExportFilename('CON', 'png')).toBe('CON-graph.png')
+    expect(buildGraphExportFilename('CON', 'png')).toBe('graph-CON.png')
 
     const rfNodes: AnyGraphNode[] = [
       { id: 'f1', type: 'frame', position: { x: 0, y: 0 }, data: { label: 'Zone', color: 'sky', carry: false } },
@@ -403,5 +412,27 @@ describe('graph-export domain module', () => {
     }
     const md = exportGraphToMarkdown(doc)
     expect(md).toContain('[^1]: [URL] [a\\]b\\(c\\)\\[d\\]](https://example.invalid/p%29q%28r%29%5Bs%5D)')
+  })
+
+  it('guards FRAME_ACCENT_HEX lookups with Object.hasOwn against prototype keys and unknown colors', () => {
+    const protoFrame: AnyGraphNode = {
+      id: 'f-proto',
+      type: 'frame',
+      position: { x: 0, y: 0 },
+      data: { label: 'Proto Frame', color: 'gray', carry: false },
+    }
+    const ctorFrame: AnyGraphNode = {
+      id: 'f-ctor',
+      type: 'frame',
+      position: { x: 300, y: 0 },
+      data: { label: 'Ctor Frame', color: 'gray', carry: false },
+    }
+    Reflect.set(protoFrame.data, 'color', 'toString')
+    Reflect.set(ctorFrame.data, 'color', 'constructor')
+    const svg = buildGraphSvgString([protoFrame, ctorFrame], [], { title: 'Safe Colors' })
+    expect(svg).not.toContain('function toString')
+    expect(svg).not.toContain('function Object')
+    expect(svg).toContain('fill="#64748B"')
+    expect(svg).toContain('stroke="#64748B"')
   })
 })

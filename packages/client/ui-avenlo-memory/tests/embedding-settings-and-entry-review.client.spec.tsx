@@ -268,7 +268,8 @@ describe('MemorySettingsPage remote embedding and MemoryEntry FSRS-6 / causal ro
     expect(screen.getByText(zh.studyPromotedMastered)).toBeTruthy()
 
     // Promote to global requires explicit 2-step confirmation
-    fireEvent.click(screen.getByRole('button', { name: zh.promoteToGlobal }))
+    fireEvent.click(screen.getByRole('button', { name: zh.recordUiMoreActions }))
+    fireEvent.click(screen.getByRole('menuitem', { name: zh.promoteToGlobal }))
     expect(promoteToGlobal).not.toHaveBeenCalled()
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: zh.confirmPromoteGlobal }))

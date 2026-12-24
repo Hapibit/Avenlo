@@ -87,27 +87,27 @@
 }
 
 .statusLine {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
   margin: 8px 0 0;
   color: var(--dsw-alias-label-secondary);
   text-wrap: pretty;
 }
 
-.statusLine::before,
-.briefingBullet {
-  content: "";
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--tag-hue, var(--avenlo-hue-jade));
+.moodReasonLine {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  text-wrap: pretty;
 }
 
-.statusLine[data-state="silent"]::before,
-.briefingBullet { background: var(--dsw-alias-label-tertiary); }
+.schedulerStatusRow {
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.settingRowToggle[data-hydrating="true"] [role="switch"] {
+  opacity: 0.6;
+}
 
 .heroActionBar { margin-top: 12px; gap: 8px 16px; justify-content: space-between; align-items: flex-start; }
 
@@ -143,7 +143,6 @@
 
 .lifeHero :is(.heroActionBtn, .heroQuickActionBtn) { min-height: 32px; padding-inline: 12px; font-weight: 500; }
 .lifeHero .heroActionBtn[data-primary="true"]:enabled { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); }
-.lifeHero .heroActionBtn[data-primary="true"]:enabled:hover { background: var(--dsw-alias-button-primary-hover); }
 .lifeHero .heroQuickActionBtn { background: transparent; color: var(--dsw-alias-label-secondary); }
 .heroBtnIcon { flex: none; width: 16px; height: 16px; }
 
@@ -198,7 +197,6 @@
 
 .lifeHero .briefingCheckBtn { width: 36px; margin-inline: -9px; }
 .briefingCheckRing { width: 16px; height: 16px; border-radius: 50%; corner-shape: round; border: 0.5px solid var(--dsw-alias-label-tertiary); }
-.briefingBullet { margin-inline: 6px; }
 .briefingRow[data-cue="due-soon"] .briefingCheckRing { border-color: var(--avenlo-hue-amber); }
 .briefingRow[data-cue="overdue"] .briefingCheckRing { border-color: var(--avenlo-hue-coral); }
 .briefingCuePill[data-urgent="true"] { color: color-mix(in srgb, var(--avenlo-hue-amber) 60%, var(--dsw-alias-label-primary)); }
@@ -290,6 +288,7 @@
 
 @media (hover: hover) {
   .lifeHero button:where(:not(:disabled, [role="switch"])):hover { background-color: var(--dsw-alias-interactive-bg-hover); }
+  .lifeHero .heroActionBtn[data-primary="true"]:enabled:hover { background-color: var(--dsw-alias-button-primary-hover); }
   .lifeHero .briefingCheckBtn:hover .briefingCheckRing { border-color: var(--dsw-alias-link); }
 }
 
@@ -309,4 +308,13 @@
   .lifeHero :is(.heroActionBtn, .heroQuickActionBtn, .vibeOption, .briefingCheckBtn) { min-height: 44px; }
   .vibeGroup { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hotkeyAction { flex-direction: column-reverse; align-items: flex-end; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lifeHero button,
+  .vitalFill,
+  .arcFill {
+    transition: none;
+    animation: none;
+  }
 }

@@ -6,7 +6,7 @@ import type { CausalRippleAlert, MemoryId, MemorySceneSummary } from '@deepseek-
 import { MemoryScenesBar } from '../src/client/MemoryScenesBar.tsx'
 import { MemoryProspectivePanel } from '../src/client/MemoryProspectivePanel.tsx'
 import { en, NS, zh } from '../src/client/locales.ts'
-import { memoryV3En, memoryV3Zh } from '../src/client/locales/memory-v3.ts'
+import { memoryV3En, memoryV3Zh } from '../src/client/contract/locales/memory-v3.ts'
 import type { CreateProspectiveTriggerPayload, ProspectiveTriggerItem } from '../src/client/types.ts'
 
 const messages: Readonly<Record<string, string>> = zh

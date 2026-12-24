@@ -102,6 +102,7 @@ import {
   EXPLAIN_RESTORE_STATE_WIRE_KIND,
   EXPLAIN_SHELL_CSP,
   EXPLAIN_STATE_WIRE_KIND,
+  EXPLAIN_STREAM_UPDATE_WIRE_KIND,
   EXPLAIN_THEME_WIRE_KIND,
   EXPLAIN_WIDGET_TOOL_NAME,
   MAX_EXPLAIN_ERROR_MESSAGE_CHARS,
@@ -132,6 +133,24 @@ import type {
 } from './frame.ts'
 import { en, NS, zh } from './locales.ts'
 import type { ExplainUiKey } from './locales.ts'
+import {
+  buildExplainStreamingPreviewDoc,
+  buildExplainStreamingSyncScript,
+  clampStreamingPreviewHeight,
+  extractPartialExplainArgs,
+  prepareStreamingPreviewHtml,
+  readPartialArgsFromPreparingBlock,
+  STREAMING_PREVIEW_DEFAULT_HEIGHT_PX,
+  STREAMING_PREVIEW_MAX_HEIGHT_PX,
+  STREAMING_PREVIEW_MIN_HEIGHT_PX,
+  STREAMING_PREVIEW_THROTTLE_MS,
+  trimStreamingScripts,
+} from './streaming-preview.ts'
+import type {
+  BuildExplainStreamingPreviewDocOptions,
+  PartialArgsReaderLike,
+  PartialExplainArgs,
+} from './streaming-preview.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -164,10 +183,13 @@ export {
   buildExplainFixPrompt,
   buildExplainFrameDoc,
   buildExplainShellDoc,
+  buildExplainStreamingPreviewDoc,
+  buildExplainStreamingSyncScript,
   buildExplainThemeTokens,
   buildStandaloneExplainHtml,
   canExportExplainWidgetHtml,
   clampFrameHeight,
+  clampStreamingPreviewHeight,
   copyExplainWidgetSource,
   createExplainRestoreMessage,
   createExplainThemeMessage,
@@ -189,6 +211,7 @@ export {
   EXPLAIN_RESTORE_STATE_WIRE_KIND,
   EXPLAIN_SHELL_CSP,
   EXPLAIN_STATE_WIRE_KIND,
+  EXPLAIN_STREAM_UPDATE_WIRE_KIND,
   EXPLAIN_TEACHING_STYLE_CHANGED_EVENT,
   EXPLAIN_THEME_WIRE_KIND,
   EXPLAIN_VIEWPORT_ROOT_MARGIN,
@@ -199,6 +222,7 @@ export {
   ExplainStateSnapshotStore,
   explainStateSnapshotStore,
   ExplainWidgetCard,
+  extractPartialExplainArgs,
   HostThemeStore,
   MAX_ACTIVE_FRAMES_GLOBAL,
   MAX_ACTIVE_FRAMES_PER_SESSION,
@@ -220,20 +244,28 @@ export {
   MIN_FRAME_HEIGHT_PX,
   NS,
   parseExplainWidgetMeta,
+  prepareStreamingPreviewHtml,
   PromptRateGate,
   ReactionRateGate,
+  readPartialArgsFromPreparingBlock,
   resolveHostExplainTheme,
   resolveSessionConversationTarget,
   sanitizeCssTokenValue,
   sanitizeExplainStateSnapshot,
   sanitizeFollowUpPrompt,
   sendSessionPrompt,
+  STREAMING_PREVIEW_DEFAULT_HEIGHT_PX,
+  STREAMING_PREVIEW_MAX_HEIGHT_PX,
+  STREAMING_PREVIEW_MIN_HEIGHT_PX,
+  STREAMING_PREVIEW_THROTTLE_MS,
+  trimStreamingScripts,
   validateExplainFrameMessage,
   zh,
 }
 export type {
   BuildExplainFrameDocOptions,
   BuildExplainShellDocOptions,
+  BuildExplainStreamingPreviewDocOptions,
   BuildStandaloneExplainHtmlOptions,
   ExplainCardInjected,
   ExplainChatCallStage,
@@ -261,6 +293,8 @@ export type {
   ExplainToolViewCardProps,
   ExplainUiKey,
   ExplainWidgetCardProps,
+  PartialArgsReaderLike,
+  PartialExplainArgs,
   ValidatedExplainMessage,
 }
 

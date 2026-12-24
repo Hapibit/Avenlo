@@ -1,11 +1,12 @@
-/** 搭子身体面板：展示当前身体状态、模拟身体设置、可选周期、更多状态折叠区与就地互动反馈。 */
+/** 搭子身体面板：展示当前身心状态、相处互动统计、可选周期设置、高级提示折叠区与就地互动反馈。 */
 import { useState, type CSSProperties } from 'react'
 import { Button, Checkbox, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { BodyOverview, BodyUpdate } from '@deepseek-ai/dsh-avenlo-companion/types'
+import type { BodyOverview, BodyUpdate, HomeBodyConfig } from '@deepseek-ai/dsh-avenlo-companion/types'
 import { parseBodyActionOutcome } from './body-action-outcome.ts'
 import { BodyActionFeedback, type BodyActionFeedbackState } from './BodyActionFeedback.tsx'
 import { HomeCard, HomeField } from './HomeCard.tsx'
 import { AnimatedDisclosure } from './AnimatedDisclosure.tsx'
+import { detectLocaleFromCopy, tp, type PersonaUiLocale } from './companion-persona-locales.ts'
 import {
   emotionTone,
   energyTone,
@@ -23,15 +24,55 @@ import {
 } from './lifestyle-helpers.ts'
 import { Meter, NumberField, TextArea, TextField } from './LifestyleFields.tsx'
 import css from './LifestylePanels.module.css'
+import insights from './CompanionPersonaInsights.module.css'
 
 function sanitizeLegacyBodyNote(note: string): string {
   return note.replace(/模拟周期/gu, '作息节律')
 }
 
+function formatLocalDate(timestampMs: number): string {
+  const date = new Date(timestampMs)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+function formatBodyInteractionStats(config: HomeBodyConfig, locale: PersonaUiLocale): readonly string[] {
+  const parts: string[] = []
+  if (typeof config.petCount === 'number' && Number.isFinite(config.petCount) && config.petCount >= 0) {
+    parts.push(tp(locale, 'bodyStatPet', { count: Math.floor(config.petCount) }))
+  }
+  if (typeof config.sootheCount === 'number' && Number.isFinite(config.sootheCount) && config.sootheCount >= 0) {
+    parts.push(tp(locale, 'bodyStatSoothe', { count: Math.floor(config.sootheCount) }))
+  }
+  if (typeof config.treatCount === 'number' && Number.isFinite(config.treatCount) && config.treatCount >= 0) {
+    parts.push(tp(locale, 'bodyStatTreat', { count: Math.floor(config.treatCount) }))
+  }
+  if (typeof config.firstMetAt === 'number' && Number.isFinite(config.firstMetAt) && config.firstMetAt > 0) {
+    parts.push(tp(locale, 'bodyStatFirstMet', { date: formatLocalDate(config.firstMetAt) }))
+  }
+  return parts
+}
+
+function buildEffectiveBodyDraft(draft: BodyUpdate, base: HomeBodyConfig, displayNote: string): BodyUpdate {
+  const next: BodyUpdate = {}
+  if (draft.enabled !== undefined && draft.enabled !== base.enabled) next.enabled = draft.enabled
+  if (draft.cycleStart !== undefined && draft.cycleStart !== base.cycleStart) next.cycleStart = draft.cycleStart
+  if (draft.cycleDays !== undefined && draft.cycleDays !== base.cycleDays) next.cycleDays = draft.cycleDays
+  if (draft.periodDays !== undefined && draft.periodDays !== base.periodDays) next.periodDays = draft.periodDays
+  if (draft.jitter !== undefined && draft.jitter !== base.jitter) next.jitter = draft.jitter
+  if (draft.intimacy !== undefined && draft.intimacy !== base.intimacy) next.intimacy = draft.intimacy
+  if (draft.note !== undefined && draft.note !== displayNote && draft.note !== base.note) {
+    next.note = draft.note
+  }
+  if (draft.alwaysPrompt !== undefined && draft.alwaysPrompt !== base.alwaysPrompt) next.alwaysPrompt = draft.alwaysPrompt
+  if (draft.extraPrompt !== undefined && draft.extraPrompt !== base.extraPrompt) next.extraPrompt = draft.extraPrompt
+  return next
+}
+
 /**
- * 渲染搭子模拟身体与情绪状态面板，保留切页期间的未保存设置草稿。
+ * 渲染搭子身心与情绪状态面板，保留切页期间的未保存设置草稿。
  * @param props - 身体只读快照、本地化函数、禁用态、单飞队列及提交回调。
- * @returns 当前身体状态卡、身体设置卡与可选更多状态折叠卡，未加载完成时返回 `null`。
+ * @returns 当前身心状态卡、身体设置卡与可选更多状态折叠卡，未加载完成时返回 `null`。
  */
 export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonthChange }: {
   body: BodyOverview | undefined
@@ -49,13 +90,25 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
   const [intimacyDragging, setIntimacyDragging] = useState(false)
   const [bodyFeedback, setBodyFeedback] = useState<BodyActionFeedbackState | null>(null)
   if (!body) return null
+  const locale = detectLocaleFromCopy(t('lifeCancel'))
   const config = { ...body.config, ...draft }
   const displayNote = sanitizeLegacyBodyNote(body.config.note)
-  const simulationEnabled = body.config.enabled && body.moodEnabled !== false
+  const effectiveDraft = buildEffectiveBodyDraft(draft, body.config, displayNote)
+  const dirtyCount = Object.keys(effectiveDraft).length
+  const isDirty = dirtyCount > 0
+  const moodCardVisible = body.moodEnabled !== false
+  const hasCycleStart = body.config.cycleStart.trim().length > 0
+  const interactionStats = formatBodyInteractionStats(body.config, locale)
   const edit = <K extends keyof BodyUpdate>(key: K, value: BodyUpdate[K]) => { setDraft(previous => ({ ...previous, [key]: value })) }
   const calendarOffset = new Date(`${body.month}-01T00:00:00Z`).getUTCDay()
   const detailMetricCount = body.neurotransmitters.length + body.state.length + (body.hormones ? 3 : 0)
-  const cycleContent = <>
+  const cycleFields = <div className={css.fields}>
+    <TextField label={t('lifeCycleStart')} type="date" value={config.cycleStart} disabled={disabled} onChange={(value) => { edit('cycleStart', value) }} />
+    <NumberField label={t('lifeCycleDays')} min={20} max={45} value={config.cycleDays} disabled={disabled} onChange={(value) => { edit('cycleDays', value) }} />
+    <NumberField label={t('lifePeriodDays')} min={1} max={10} value={config.periodDays} disabled={disabled} onChange={(value) => { edit('periodDays', value) }} />
+    <NumberField label={t('lifeCycleJitter')} min={-2} max={2} value={config.jitter} disabled={disabled} onChange={(value) => { edit('jitter', value) }} />
+  </div>
+  const cycleContent = hasCycleStart ? <>
     <dl className={css.facts}><div><dt>{t('lifeToday')}</dt><dd>{body.day}</dd></div><div><dt>{t('lifeDay')}</dt><dd>{body.hormones?.day ?? '—'}</dd></div>
       <div><dt>{t('lifeIntimacy')}</dt><dd>{body.config.intimacy} / 400</dd></div><div><dt>{t('lifeDream')}</dt><dd>{t(body.dream ? 'lifeYes' : 'lifeNo')}</dd></div>
       <div><dt>{t('lifeNextPeriod')}</dt><dd>{body.forecast ? `${body.forecast.daysToNext} ${t('lifeDaysLater')}` : t('lifeNotSet')}</dd></div></dl>
@@ -70,18 +123,21 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
     </div>
     <div className={css.legend}>{(Object.keys(phaseKeys) as (keyof typeof phaseKeys)[]).map(phase => <span key={phase}><i data-phase={phase} />{t(phaseKeys[phase])}</span>)}<span><i data-predicted="true" />{t('lifePredicted')}</span></div>
     <p className={css.note}>{t('lifeTodayOutline')}{body.forecast && <> {t('lifeNextStart')} {body.forecast.nextStart}</>}</p>
-    <div className={css.fields}><TextField label={t('lifeCycleStart')} type="date" value={config.cycleStart} disabled={disabled} onChange={(value) => { edit('cycleStart', value) }} />
-      <NumberField label={t('lifeCycleDays')} min={20} max={45} value={config.cycleDays} disabled={disabled} onChange={(value) => { edit('cycleDays', value) }} />
-      <NumberField label={t('lifePeriodDays')} min={1} max={10} value={config.periodDays} disabled={disabled} onChange={(value) => { edit('periodDays', value) }} />
-      <NumberField label={t('lifeCycleJitter')} min={-2} max={2} value={config.jitter} disabled={disabled} onChange={(value) => { edit('jitter', value) }} /></div>
+    {cycleFields}
     <div><h3>{t('lifeBodyFeelings')}</h3><p className={css.note}>{t('lifeFlow')}: {body.flow} · {t('lifePain')}: {body.pain}</p>
       <div className={css.chips}>{body.symptoms.length ? body.symptoms.map(symptom => <span key={symptom}>{symptom}</span>) : <span>{t('lifeSymptomsEmpty')}</span>}</div></div>
+  </> : <>
+    <div className={insights.cycleEmptyNotice} data-cycle-inactive="true">
+      <p className={insights.cycleEmptyTitle}>{tp(locale, 'bodyCycleNotStartedBanner')}</p>
+      <p className={insights.cycleEmptyHint}>{tp(locale, 'bodyCycleNotStartedHint')}</p>
+    </div>
+    {cycleFields}
   </>
   const satietyPercent = vitalReservePercent(body.physical.hunger)
   const hydrationPercent = vitalReservePercent(body.physical.thirst)
   const vitalEnergyPercent = vitalReservePercent(body.physical.sleepiness)
   return <div className={css.stack}>
-    {simulationEnabled && <HomeCard title={t('lifeBodyCardTitle')}>
+    {moodCardVisible && <HomeCard title={t('lifeBodyCardTitle')}>
       <div className={css.currentState}>
         <div className={css.emotionTags}>{(
           body.moodLabel === undefined
@@ -93,7 +149,6 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         })}</div>
         <div className={css.bodyMetaStrip}>
           <span className={css.statusPill} data-sleeping={body.physical.sleeping ? 'true' : 'false'}>
-            <span className={css.statusDot} aria-hidden="true" />
             {body.day} · {t(body.physical.sleeping ? 'lifeSleeping' : 'lifeAwake')}
           </span>
           <span className={css.tempPill}>
@@ -103,6 +158,20 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
         </div>
       </div>
       {displayNote && <p className={css.stateNote}>{displayNote}</p>}
+      {!body.config.enabled && <p className={insights.bodyPauseBanner}>{tp(locale, 'bodyCycleDisabledNotice')}</p>}
+      {interactionStats.length > 0 && (
+        <div className={insights.interactionStatsStrip} data-body-interaction-stats="true">
+          <span className={insights.interactionStatsTitle}>{tp(locale, 'bodyInteractionStatsLabel')}</span>
+          <span className={insights.interactionStatsItems}>
+            {interactionStats.map((entry, idx) => (
+              <span key={entry}>
+                {idx > 0 && <span className={insights.interactionStatDot} aria-hidden="true"> · </span>}
+                {entry}
+              </span>
+            ))}
+          </span>
+        </div>
+      )}
       <div className={css.bodyVitalsGrid}>
         {body.derived.length > 0 && <div className={css.vitalZone}>
           <h3>{t('lifeDerivedGroup')}</h3>
@@ -137,24 +206,35 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
           <div className={`${css.vitalZone} ${css.bodyActionsZone}`}>
             <h3>{t('lifeBodyActions')}</h3>
             <fieldset className={css.bodyCareGrid} aria-label={t('lifeBodyActions')}>
-              {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm'], ['reroll', 'lifeReroll']] as const).map(([action, label]) => (
-                <Button
-                  key={action}
-                  variant="outline"
-                  className={css.careBtn}
-                  disabled={disabled}
-                  onClick={() => {
-                    run(async (signal) => {
-                      const raw: unknown = await onBodyAction(action, signal)
-                      if (signal.aborted) return
-                      const outcome = parseBodyActionOutcome(raw)
-                      setBodyFeedback(outcome === undefined ? { kind: 'void', action } : { kind: 'outcome', outcome })
-                    })
-                  }}
-                >
-                  {t(label)}
-                </Button>
-              ))}
+              {([['comfort', 'lifeComfort'], ['annoy', 'lifeAnnoy'], ['calm', 'lifeCalm'], ['reroll', 'lifeReroll']] as const).map(([action, label]) => {
+                const bodyActionsPaused = !body.config.enabled
+                const rerollNeedsCycle = action === 'reroll' && !hasCycleStart
+                const actionDisabled = disabled || bodyActionsPaused || rerollNeedsCycle
+                const actionTitle = bodyActionsPaused
+                  ? tp(locale, 'bodyActionsNeedEnabled')
+                  : rerollNeedsCycle
+                    ? tp(locale, 'bodyRerollNeedsCycle')
+                    : undefined
+                return (
+                  <Button
+                    key={action}
+                    variant="outline"
+                    className={css.careBtn}
+                    disabled={actionDisabled}
+                    title={actionTitle}
+                    onClick={() => {
+                      run(async (signal) => {
+                        const raw: unknown = await onBodyAction(action, signal)
+                        if (signal.aborted) return
+                        const outcome = parseBodyActionOutcome(raw)
+                        setBodyFeedback(outcome === undefined ? { kind: 'void', action } : { kind: 'outcome', outcome })
+                      })
+                    }}
+                  >
+                    {t(label)}
+                  </Button>
+                )
+              })}
             </fieldset>
           </div>
         </div>
@@ -177,13 +257,17 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
       <div className={css.groupDivider} aria-hidden="true" />
       <AnimatedDisclosure
         label={t('lifeMoreNotes')}
+        summaryExtra={tp(locale, 'bodyAdvancedPromptsExtra')}
         open={notesOpen}
         onOpenChange={setNotesOpen}
         contentClassName={css.detailContent ?? ''}
       >
         <div className={css.fields}>
           <TextArea label={t('lifeAlwaysPrompt')} value={config.alwaysPrompt} disabled={disabled} maxLength={1500} onChange={(value) => { edit('alwaysPrompt', value) }} />
-          <TextArea label={t('lifeExtraPrompt')} value={config.extraPrompt} disabled={disabled} maxLength={500} onChange={(value) => { edit('extraPrompt', value) }} />
+          <div>
+            <TextArea label={t('lifeExtraPrompt')} value={config.extraPrompt} disabled={disabled} maxLength={500} onChange={(value) => { edit('extraPrompt', value) }} />
+            <small className={insights.fieldHintLine}>{tp(locale, 'bodyExtraPromptDailyHint')}</small>
+          </div>
         </div>
       </AnimatedDisclosure>
       <div className={css.groupDivider} aria-hidden="true" />
@@ -196,18 +280,32 @@ export function BodyPane({ body, t, disabled, run, onBody, onBodyAction, onMonth
       >
         {cycleContent}
       </AnimatedDisclosure>
-      <div className={css.actions}>
-        <Button
-          variant="primary"
-          disabled={disabled || Object.keys(draft).length === 0}
-          title={Object.keys(draft).length === 0 ? t('lifeModifyToSaveHint') : undefined}
-          onClick={() => { run(signal => onBody(draft, signal), false, () => { setDraft({}) }) }}
-        >
-          {t('lifeSaveBody')}
-        </Button>
+      <div className={insights.bodySaveBar} data-dirty={isDirty ? 'true' : 'false'}>
+        <span className={insights.bodyDirtyStatus} data-dirty={isDirty ? 'true' : undefined}>
+          {isDirty ? tp(locale, 'bodyUnsavedState', { count: dirtyCount }) : tp(locale, 'bodySyncedState')}
+        </span>
+        <div className={insights.bodySaveActions}>
+          {isDirty && (
+            <Button
+              variant="ghost"
+              disabled={disabled}
+              onClick={() => { setDraft({}) }}
+            >
+              {tp(locale, 'bodyDiscardChanges')}
+            </Button>
+          )}
+          <Button
+            variant="primary"
+            disabled={disabled || !isDirty}
+            title={!isDirty ? t('lifeModifyToSaveHint') : undefined}
+            onClick={() => { run(signal => onBody(effectiveDraft, signal), false, () => { setDraft({}) }) }}
+          >
+            {t('lifeSaveBody')}
+          </Button>
+        </div>
       </div>
     </HomeCard>
-    {simulationEnabled && <HomeCard title={t('lifeStateDetails')}>
+    {moodCardVisible && <HomeCard title={t('lifeStateDetails')}>
       <AnimatedDisclosure
         label={t('lifeViewMetrics')}
         summaryExtra={String(detailMetricCount)}

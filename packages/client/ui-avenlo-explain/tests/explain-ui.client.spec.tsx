@@ -97,7 +97,7 @@ const sessionHooks: Omit<SessionStandardProps, 'sessionId' | 'useInput' | 'input
 
 it('observes documentElement + body with +4px subpixel safety, stops 100vh feedback, and supports avenlo-explain:measure', () => {
   const source = buildExplainFrameDoc({
-    html: '<div style="height: 100vh">Widget</div>', token: 'resize-fixture', theme: { colorScheme: 'light', vars: {} },
+    html: '<div style="height: 100vh">Widget</div>', theme: { colorScheme: 'light', vars: {} },
   })
   const resize = [...source.matchAll(/<script>([\s\S]*?)<\/script>/gu)].at(-1)?.[1]
   if (resize === undefined) throw new Error('Expected a resize observer script')
@@ -261,12 +261,11 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     expect(EXPLAIN_FRAME_SANDBOX).toBe('allow-scripts')
     expect(EXPLAIN_FRAME_SANDBOX).not.toContain('allow-same-origin')
     expect(EXPLAIN_OFFLINE_CSP).toBe(
-      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'",
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'",
     )
 
     const builtDoc = buildExplainFrameDoc({
       html: '<div id="demo">Step 1</div>',
-      token: 'call-1:0',
       theme: {
         vars: { fg: '#f9fafb', bg: '#111827', primary: '#60a5fa' },
         colorScheme: 'dark',
@@ -632,7 +631,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       // Execute injected bridge script directly to verify iframe-side parent check, CSS vars, and data-ds-dark-theme updates.
       const builtDoc = buildExplainFrameDoc({
         html: '<div>ok</div>',
-        token: 'tok-listener',
         theme: { vars: {}, colorScheme: 'light' },
       })
       const scriptMatch = builtDoc.match(/<script>([\s\S]*?)<\/script>/)
@@ -725,7 +723,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     const htmlWithUnclosedComment = '<div>Broken<!-- unclosed comment'
     const innerDoc = buildExplainFrameDoc({
       html: htmlWithUnclosedComment,
-      token: 'tok-hardened',
       theme: { vars: {}, colorScheme: 'light' },
     })
 
@@ -777,7 +774,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     fakeActivation.isActive = true
     expect(fakeWindow.avenloExplain?.fillPrompt('请解释快重传')).toBe(true)
     expect(fakeParent.postMessage).toHaveBeenCalledWith(
-      { type: EXPLAIN_PROMPT_WIRE_KIND, mode: 'fill', token: 'tok-hardened', text: '请解释快重传' },
+      { type: EXPLAIN_PROMPT_WIRE_KIND, mode: 'fill', text: '请解释快重传' },
       '*',
     )
 
@@ -1145,11 +1142,13 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       currentScript: { parentNode: { removeChild: vi.fn() } },
     }
     // oxlint-disable-next-line typescript/no-implied-eval -- test executes inline shell relay script
-    const runShell = new Function('window', 'document', relayCode) as (
+    const runShell = new Function('window', 'document', 'navigator', relayCode) as (
       win: typeof fakeWindow,
       doc: typeof fakeDoc,
+      nav: { userActivation?: { isActive: boolean } },
     ) => void
-    runShell(fakeWindow, fakeDoc)
+    const shellActivation = { isActive: true }
+    runShell(fakeWindow, fakeDoc, { userActivation: shellActivation })
     const relayHandler = messageHandlers[0]
     if (relayHandler === undefined) throw new Error('Expected shell message handler')
 
@@ -1169,16 +1168,22 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     relayHandler({ source: parentWin, data: { type: EXPLAIN_MEASURE_WIRE_KIND } })
     expect(innerWin.postMessage).toHaveBeenCalledWith({ type: EXPLAIN_MEASURE_WIRE_KIND }, '*')
 
-    // Unknown wire type or wrong token must be dropped
+    // Unknown wire type or untrusted event.source must be dropped; shell always stamps its own token.
     relayHandler({ source: innerWin, data: { type: 'avenlo-explain:evil', token: 'tok-shell-relay' } })
-    relayHandler({ source: innerWin, data: { type: EXPLAIN_REACTION_WIRE_KIND, token: 'wrong-token', kind: 'aha', topic: 'x' } })
+    relayHandler({ source: {}, data: { type: EXPLAIN_REACTION_WIRE_KIND, token: 'tok-shell-relay', kind: 'aha', topic: 'x' } })
     expect(parentWin.postMessage).toHaveBeenCalledTimes(5)
+
+    // Even if untrusted inner iframe sends a spoofed token, shell ignores it and stamps 'tok-shell-relay'.
+    relayHandler({ source: innerWin, data: { type: EXPLAIN_REACTION_WIRE_KIND, token: 'wrong-token', kind: 'aha', topic: 'x' } })
+    expect(parentWin.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: EXPLAIN_REACTION_WIRE_KIND, token: 'tok-shell-relay', kind: 'aha', topic: 'x' }),
+      '*',
+    )
   })
 
   it('gates reportReaction on userActivation & <=32 char topic, enforces ReactionRateGate, and emits decoupled reactions', async () => {
     const innerDoc = buildExplainFrameDoc({
       html: '<div>Lab</div>',
-      token: 'tok-rx',
       theme: { vars: {}, colorScheme: 'light' },
     })
     const bridgeCode = innerDoc.match(/<script>([\s\S]*?)<\/script>/)?.[1]
@@ -1223,7 +1228,8 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     expect(fakeWin.avenloExplain?.reportReaction({ kind: 'unknown', topic: '二分查找' })).toBe(false)
     expect(fakeParent.postMessage).not.toHaveBeenCalled()
 
-    // 3. Valid reaction posts exact wire payload
+    // 3. Valid reaction posts exact wire payload without exposing any correlation token inside the inner iframe
+    expect(innerDoc).not.toContain('tok-rx')
     expect(fakeWin.avenloExplain?.reportReaction({
       kind: 'aha',
       topic: '慢启动阈值',
@@ -1232,7 +1238,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     expect(fakeParent.postMessage).toHaveBeenCalledWith(
       {
         type: EXPLAIN_REACTION_WIRE_KIND,
-        token: 'tok-rx',
         kind: 'aha',
         topic: '慢启动阈值',
         detail: '滑块调到 cwnd=16 看懂了拐点',
@@ -1393,7 +1398,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
     // 1. Verify iframe-side error & unhandledrejection listener deduplication and 5-report cap without userActivation
     const docSource = buildExplainFrameDoc({
       html: '<script>boom()</script>',
-      token: 'tok-err',
       theme: { vars: {}, colorScheme: 'light' },
     })
     const bridgeCode = docSource.match(/<script>([\s\S]*?)<\/script>/)?.[1]
@@ -1792,7 +1796,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       vi.setSystemTime(new Date(10_000))
       const docSource = buildExplainFrameDoc({
         html: '<div>State Lab</div>',
-        token: 'tok-state',
         theme: { vars: {}, colorScheme: 'light' },
       })
       const bridgeCode = docSource.match(/<script>([\s\S]*?)<\/script>/)?.[1]
@@ -1829,13 +1832,13 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       ) => void
       execBridge(fakeWin, fakeParent, fakeDoc, { userActivation: { isActive: false } })
 
-      // 1. Automatic DOM fallback fires on input/change/click without explicit setState or userActivation
+      // 1. Automatic DOM fallback fires on input/change/click without explicit setState, userActivation, or leaked token
+      expect(docSource).not.toContain('tok-state')
       fakeBody.dispatchEvent(new Event('input', { bubbles: true }))
       expect(fakeParent.postMessage).toHaveBeenCalledTimes(1)
       expect(fakeParent.postMessage).toHaveBeenLastCalledWith(
         expect.objectContaining({
           type: EXPLAIN_STATE_WIRE_KIND,
-          token: 'tok-state',
           summary: '第 2 步：双红叔节点变色 · 插入值=15, 视角=rotate',
           snapshot: {
             summary: '第 2 步：双红叔节点变色 · 插入值=15, 视角=rotate',
@@ -1847,6 +1850,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
         }),
         '*',
       )
+      expect('token' in (fakeParent.postMessage.mock.calls[0]?.[0] as Record<string, unknown>)).toBe(false)
 
       // 2. Explicit setState works without userActivation, throttles within 300ms, and flushes trailing latest value <=500 chars
       vi.advanceTimersByTime(350)
@@ -1872,7 +1876,6 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
       expect(fakeParent.postMessage).toHaveBeenLastCalledWith(
         expect.objectContaining({
           type: EXPLAIN_STATE_WIRE_KIND,
-          token: 'tok-state',
           summary: '#6 · 根节点染黑完成 · blackHeight=3',
           snapshot: {
             summary: '#6 · 根节点染黑完成 · blackHeight=3',
@@ -1886,6 +1889,7 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
         }),
         '*',
       )
+      expect('token' in (fakeParent.postMessage.mock.calls[2]?.[0] as Record<string, unknown>)).toBe(false)
 
       // Parent sanitizeExplainLiveState enforces <=500 chars and strips control chars
       expect(sanitizeExplainLiveState({
@@ -2483,14 +2487,12 @@ describe('@deepseek-ai/dsh-client-ui-avenlo-explain', () => {
   it('injects CSP-safe window.avenloMath lazily only when HTML references avenloMath', () => {
     const plainDoc = buildExplainFrameDoc({
       html: '<div>no math runtime needed</div>',
-      token: 'plain-1',
       theme: { colorScheme: 'light', vars: {} },
     })
     expect(plainDoc).not.toContain('window.avenloMath=')
 
     const mathDoc = buildExplainFrameDoc({
       html: '<div id="plot"></div><script>window.avenloMath.evaluate("2x+1", {x:3})</script>',
-      token: 'math-1',
       theme: { colorScheme: 'dark', vars: {} },
     })
     expect(mathDoc).toContain('window.avenloMath=')

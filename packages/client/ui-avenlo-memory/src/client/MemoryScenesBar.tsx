@@ -21,83 +21,84 @@ export interface MemoryScenesBarProps {
 
 /** 渲染零配置的自然涌现 MemScenes 筛选胶囊与待整理/因果波纹摘要条。 */
 export function MemoryScenesBar(props: MemoryScenesBarProps): React.ReactElement | null {
-  const { t, scenes, selectedScene, onSelectScene, onInspectHygiene, onJumpToText } = props
+  const { t, scenes, selectedScene, onSelectScene } = props
+  if (!scenes.length) return <MemoryHygieneNotice {...props} />
+  return (
+    <div className={v3Css.scenesWrap} data-avenlo-mem-scenes="">
+      <div className={v3Css.scenesRow} role="group" aria-label={t('memScenesLabel')}>
+        <span className={v3Css.scenesTitle}>{t('memoryTopicFilter')}</span>
+        <button
+          type="button"
+          className={v3Css.sceneChip}
+          aria-pressed={selectedScene === 'all' || selectedScene === ''}
+          onClick={() => { onSelectScene('all') }}
+        >
+          {t('memScenesAll')}
+        </button>
+        {scenes.map((scene) => {
+          const label = scene.label === 'autonomous-recovery' ? t('memoryRecoveryTopic') : scene.label
+          const active = selectedScene === scene.id || selectedScene === scene.label
+          return (
+            <button
+              key={scene.id}
+              type="button"
+              className={v3Css.sceneChip}
+              aria-pressed={active}
+              aria-label={t('memScenesChipAria', { label, count: scene.count })}
+              title={scene.topTags.length > 0 ? scene.topTags.join(' · ') : label}
+              onClick={() => { onSelectScene(active ? 'all' : scene.id) }}
+            >
+              <span>{label}</span>
+              <span className={v3Css.sceneCount}>{scene.count}</span>
+            </button>
+          )
+        })}
+      </div>
+      <MemoryHygieneNotice {...props} />
+    </div>
+  )
+}
+
+/** Warnings stay visible when the user collapses optional filters. */
+export function MemoryHygieneNotice(props: Omit<MemoryScenesBarProps, 'scenes' | 'selectedScene' | 'onSelectScene'>): React.ReactElement | null {
+  const { t, onInspectHygiene, onJumpToText } = props
   const duplicatesCount = props.duplicatesCount ?? 0
   const conflictsCount = props.conflictsCount ?? 0
   const rippleAlerts = props.rippleAlerts ?? []
   const rippleProposalCount = rippleAlerts.reduce((sum, item) => sum + item.proposals.length, 0)
   const hasHygieneIssues = duplicatesCount > 0 || conflictsCount > 0
 
-  if (scenes.length === 0 && !hasHygieneIssues && rippleProposalCount === 0) {
-    return null
-  }
-
+  if (!hasHygieneIssues && rippleProposalCount === 0) return null
   const firstRippleTarget = rippleAlerts[0]?.proposals[0]?.targetText
-
   return (
-    <div className={v3Css.scenesWrap} data-avenlo-mem-scenes="">
-      {scenes.length > 0 && (
-        <div className={v3Css.scenesRow} role="group" aria-label={t('memScenesLabel')}>
-          <span className={v3Css.scenesTitle}>{t('memScenesLabel')}</span>
-          <button
-            type="button"
-            className={v3Css.sceneChip}
-            aria-pressed={selectedScene === 'all' || selectedScene === ''}
-            onClick={() => { onSelectScene('all') }}
-          >
-            {t('memScenesAll')}
-          </button>
-          {scenes.map((scene) => {
-            const active = selectedScene === scene.id || selectedScene === scene.label
-            return (
-              <button
-                key={scene.id}
-                type="button"
-                className={v3Css.sceneChip}
-                aria-pressed={active}
-                aria-label={t('memScenesChipAria', { label: scene.label, count: scene.count })}
-                title={scene.topTags.length > 0 ? scene.topTags.join(' · ') : scene.label}
-                onClick={() => { onSelectScene(active ? 'all' : scene.id) }}
-              >
-                <span>{scene.label}</span>
-                <span className={v3Css.sceneCount}>{scene.count}</span>
-              </button>
-            )
-          })}
-        </div>
-      )}
-
-      {(hasHygieneIssues || rippleProposalCount > 0) && (
-        <div
-          className={v3Css.summaryStrip}
-          role="region"
-          aria-label={t('hygieneQuickInspect')}
-          data-avenlo-hygiene-summary=""
+    <div
+      className={v3Css.summaryStrip}
+      role="region"
+      aria-label={t('hygieneQuickInspect')}
+      data-avenlo-hygiene-summary=""
+    >
+      <div className={v3Css.summaryText}>
+        {hasHygieneIssues && (
+          <span>{t('hygieneSummaryAlert', { duplicates: duplicatesCount, conflicts: conflictsCount })}</span>
+        )}
+        {rippleProposalCount > 0 && (
+          <span className={v3Css.summarySub}>{t('rippleSummaryAlert', { count: rippleProposalCount })}</span>
+        )}
+      </div>
+      {(onInspectHygiene !== undefined || (onJumpToText !== undefined && firstRippleTarget !== undefined)) && (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            if (onInspectHygiene !== undefined && hasHygieneIssues) {
+              onInspectHygiene()
+            } else if (onJumpToText !== undefined && firstRippleTarget !== undefined) {
+              onJumpToText(firstRippleTarget.slice(0, 32))
+            }
+          }}
         >
-          <div className={v3Css.summaryText}>
-            {hasHygieneIssues && (
-              <span>{t('hygieneSummaryAlert', { duplicates: duplicatesCount, conflicts: conflictsCount })}</span>
-            )}
-            {rippleProposalCount > 0 && (
-              <span className={v3Css.summarySub}>{t('rippleSummaryAlert', { count: rippleProposalCount })}</span>
-            )}
-          </div>
-          {(onInspectHygiene !== undefined || (onJumpToText !== undefined && firstRippleTarget !== undefined)) && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                if (onInspectHygiene !== undefined && hasHygieneIssues) {
-                  onInspectHygiene()
-                } else if (onJumpToText !== undefined && firstRippleTarget !== undefined) {
-                  onJumpToText(firstRippleTarget.slice(0, 32))
-                }
-              }}
-            >
-              {t('hygieneQuickInspect')}
-            </Button>
-          )}
-        </div>
+          {t('hygieneQuickInspect')}
+        </Button>
       )}
     </div>
   )

@@ -66,6 +66,9 @@ export const MAX_EXPLAIN_ERROR_REPORTS = 5
 /** PostMessage wire kind pushed from the host to update iframe CSS variables and scheme in place. */
 export const EXPLAIN_THEME_WIRE_KIND = 'avenlo-explain-theme'
 
+/** PostMessage wire kind pushed from the host to sync throttled HTML previews during streaming. */
+export const EXPLAIN_STREAM_UPDATE_WIRE_KIND = 'avenlo-explain:stream-update'
+
 const SAFE_INLINE_JSON_ESCAPE_RE = /[<>/\u2028\u2029]/gu
 const SAFE_INLINE_JSON_ESCAPES: Readonly<Record<string, string>> = {
   '<': '\\u003c',

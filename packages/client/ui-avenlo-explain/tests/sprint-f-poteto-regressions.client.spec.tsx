@@ -58,7 +58,7 @@ function makeInputState(): InputState {
     references: [],
     submitReady: false,
     submitting: false,
-  } as unknown as InputState
+  } as never
 }
 
 function makeInputActions(): InputActions {
@@ -67,7 +67,7 @@ function makeInputActions(): InputActions {
     insertText: vi.fn(),
     submit: vi.fn(),
     focus: vi.fn(),
-  } as unknown as InputActions
+  } as never
 }
 
 function formatZh(key: string, params?: Record<string, string | number>): string {
