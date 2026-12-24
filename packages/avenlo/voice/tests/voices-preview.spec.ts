@@ -97,13 +97,19 @@ import { createFakeAliyunProvider, createHttpExchange, createTestAgent, provideO
 let home: string
 let previousHome: string | undefined
 let previousEnvKey: string | undefined
+let previousAiEnvKey: string | undefined
+let previousQwenEnvKey: string | undefined
 
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'avenlo-voice-preview-'))
   previousHome = process.env.DSH_HOME
   previousEnvKey = process.env.DASHSCOPE_API_KEY
+  previousAiEnvKey = process.env.AI_DASHSCOPE_API_KEY
+  previousQwenEnvKey = process.env.QWEN_API_KEY
   process.env.DSH_HOME = home
   delete process.env.DASHSCOPE_API_KEY
+  delete process.env.AI_DASHSCOPE_API_KEY
+  delete process.env.QWEN_API_KEY
   transport.ttsCalls = 0
   transport.ttsVoice = ''
   transport.omniCalls = 0
@@ -117,6 +123,10 @@ afterEach(async () => {
   else process.env.DSH_HOME = previousHome
   if (previousEnvKey === undefined) delete process.env.DASHSCOPE_API_KEY
   else process.env.DASHSCOPE_API_KEY = previousEnvKey
+  if (previousAiEnvKey === undefined) delete process.env.AI_DASHSCOPE_API_KEY
+  else process.env.AI_DASHSCOPE_API_KEY = previousAiEnvKey
+  if (previousQwenEnvKey === undefined) delete process.env.QWEN_API_KEY
+  else process.env.QWEN_API_KEY = previousQwenEnvKey
   await rm(home, { recursive: true, force: true })
 })
 

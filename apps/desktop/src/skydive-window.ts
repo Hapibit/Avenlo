@@ -1,17 +1,20 @@
 /** One isolated, always-on-top controller per primary application document. */
 import { BrowserWindow, globalShortcut, ipcMain, nativeTheme, screen, type IpcMainInvokeEvent, type Rectangle } from 'electron'
 import { excludeWindowFromCapture } from './capture-exclusion.ts'
+import type { CoDriveControlState } from './ghost-spotlight-protocol.ts'
+import { applyNonActivatingWin32OverlayStyles } from './ghost-spotlight-win32.ts'
 import { SKYDIVE_IPC, SKYDIVE_URL, skydiveAction, skydiveState, type SkydiveAction, type SkydiveState, type Takeover } from './skydive-protocol.ts'
 
 const SHORTCUT = 'CommandOrControl+Shift+Space'
 const READY_TIMEOUT = 10_000
+const SKYDIVE_HOVER_IPC = 'dsh:skydive:hover'
 
 /** Keep the draggable voice pill and its wider live captions within the work area. */
 export function skydiveBounds(work: Rectangle, previous?: Rectangle): Rectangle {
   const width = Math.min(work.width, 420)
   const height = Math.min(work.height, 116)
   const x = previous?.x ?? Math.round(work.x + (work.width - width) / 2)
-  const y = previous?.y ?? work.y
+  const y = previous?.y ?? (work.y + work.height - height - 12)
   return {
     x: Math.min(Math.max(work.x, x), work.x + work.width - width),
     y: Math.min(Math.max(work.y, y), work.y + work.height - height),
@@ -32,6 +35,7 @@ export interface SkydiveDesktop {
   isActive(): boolean
   pointer(sessionId: string | undefined): void
   takeover(status: Takeover): void
+  setControlState(state: CoDriveControlState): void
   suspend(): void
   dispose(): void
 }
@@ -43,17 +47,24 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   let bar: BrowserWindow | undefined
   let state: SkydiveState | undefined
   let takeover: Takeover = 'idle'
+  let controlState: CoDriveControlState | undefined
   let pointerSession: string | undefined
   let ready = false
+  let pendingDelivered = false
+  let readyDelivered = false
   let unavailable = false
+  let suspended = false
   let captureExcluded = false
+  let clickThrough = false
+  let hoveringControls = false
   let lastReportedActive = false
   let timeout: ReturnType<typeof setTimeout> | undefined
   let unregisterOwner: (() => void) | undefined
   let lastHotkeyAt = -Infinity
 
+  const isActive = (): boolean => !disposed && !suspended && !unavailable && state?.enabled === true
   const syncActiveState = (): void => {
-    const active = !disposed && state?.enabled === true
+    const active = isActive()
     if (active === lastReportedActive) return
     lastReportedActive = active
     options.onActiveChange?.(active)
@@ -80,7 +91,11 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     const current = bar
     bar = undefined
     ready = false
+    pendingDelivered = false
+    readyDelivered = false
     captureExcluded = false
+    clickThrough = false
+    hoveringControls = false
     if (current && !current.isDestroyed()) current.destroy()
   }
   const resetOwner = (): void => {
@@ -90,16 +105,33 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     state = undefined
     pointerSession = undefined
     takeover = 'idle'
+    controlState = undefined
+    hoveringControls = false
     unavailable = false
+    suspended = false
     unregister()
     resetWindow()
     syncActiveState()
+  }
+  const ensureShortcut = (): void => {
+    if (shortcut || disposed) return
+    try {
+      shortcut = globalShortcut.register(SHORTCUT, () => {
+        const now = performance.now()
+        const repeat = now - lastHotkeyAt < 500
+        lastHotkeyAt = now
+        if (!repeat && shortcut && !options.blocked()) deliver({ type: 'toggle' })
+      })
+    } catch (error) {
+      console.warn('Desktop control shortcut unavailable', error instanceof Error ? error.name : typeof error)
+    }
   }
   const fail = (window: BrowserWindow | undefined): void => {
     if (bar !== window) return
     unavailable = true
     resetWindow()
     unregister()
+    syncActiveState()
     deliver({ type: 'unavailable' })
   }
   const ensureOwner = (primary: BrowserWindow): void => {
@@ -120,40 +152,57 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
       contents.removeListener('did-start-navigation', navigation)
       contents.removeListener('render-process-gone', resetOwner)
     }
-    try {
-      shortcut = globalShortcut.register(SHORTCUT, () => {
-        const now = performance.now()
-        const repeat = now - lastHotkeyAt < 500
-        lastHotkeyAt = now
-        if (!repeat && shortcut && !options.blocked()) deliver({ type: 'toggle' })
-      })
-    } catch (error) {
-      console.warn('Desktop control shortcut unavailable', error instanceof Error ? error.name : typeof error)
-    }
+    ensureShortcut()
   }
 
   const reposition = (): void => {
     if (!bar || bar.isDestroyed()) return
     const current = bar.getBounds()
     bar.setBounds(skydiveBounds(screen.getDisplayMatching(current).workArea, current))
+    applyNonActivatingWin32OverlayStyles(bar, { clickThrough })
   }
   const syncCaptureExclusion = (shouldExclude: boolean): void => {
     if (!bar || bar.isDestroyed() || captureExcluded === shouldExclude) return
-    captureExcluded = shouldExclude
-    excludeWindowFromCapture(bar, { enabled: shouldExclude })
+    if (excludeWindowFromCapture(bar, { enabled: shouldExclude })) captureExcluded = shouldExclude
+  }
+  const syncClickThrough = (): void => {
+    if (!bar || bar.isDestroyed() || typeof bar.setIgnoreMouseEvents !== 'function') return
+    const shouldIgnore = pointerSession !== undefined
+      || (!hoveringControls && (
+        controlState === 'executing'
+        || takeover === 'watching'
+        || state?.controlling === true
+      ))
+    if (clickThrough === shouldIgnore) return
+    clickThrough = shouldIgnore
+    if (shouldIgnore) bar.setIgnoreMouseEvents(true, { forward: true })
+    else bar.setIgnoreMouseEvents(false)
+    applyNonActivatingWin32OverlayStyles(bar, { clickThrough: shouldIgnore })
   }
   const publish = (): void => {
     if (!bar || bar.isDestroyed() || !ready || !state) return
-    if (!state.enabled || options.blocked()) {
+    if (!state.enabled || suspended || options.blocked()) {
+      if (pendingDelivered && !readyDelivered) {
+        pendingDelivered = false
+        readyDelivered = true
+        deliver({ type: 'ready' })
+      }
       syncCaptureExclusion(false)
       if (bar.isVisible()) bar.hide()
       return
     }
     if (bar.webContents.mainFrame.url !== SKYDIVE_URL) { fail(bar); return }
     syncCaptureExclusion(true)
+    syncClickThrough()
     if (!bar.isVisible()) {
       reposition()
       bar.showInactive()
+      applyNonActivatingWin32OverlayStyles(bar, { clickThrough })
+    }
+    if (!readyDelivered) {
+      readyDelivered = true
+      pendingDelivered = false
+      deliver({ type: 'ready' })
     }
     bar.webContents.send(SKYDIVE_IPC.view, {
       ...state,
@@ -179,6 +228,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     })
     bar = window
     window.setAlwaysOnTop(true, process.platform === 'darwin' ? 'floating' : 'screen-saver')
+    applyNonActivatingWin32OverlayStyles(window, { clickThrough: false })
     if (process.platform === 'darwin') window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     const contents = window.webContents
     contents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -210,21 +260,33 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     if (disposed || !primary || primary.isDestroyed()) return { available: false, shortcut: false }
     ensureOwner(primary)
     const showQuestion = next.questionPending && (!state?.questionPending || next.sessionId !== state.sessionId)
+    const wasEnabled = state?.enabled === true
+    const prevSessionId = state?.sessionId
     state = next
+    if (!next.enabled || !wasEnabled) {
+      unavailable = false
+      takeover = 'idle'
+      controlState = undefined
+      hoveringControls = false
+    }
+    if (!next.enabled || !wasEnabled || next.sessionId !== prevSessionId) {
+      suspended = false
+    }
     syncActiveState()
-    if (showQuestion && !options.blocked()) {
+    if (showQuestion && !next.enabled && !options.blocked()) {
       if (primary.isMinimized()) primary.restore()
       primary.show()
       primary.focus()
     }
-    if (!next.enabled) {
-      unavailable = false
-      takeover = 'idle'
-    }
     if (unavailable) return { available: false, shortcut: false }
+    if (!shortcut) ensureShortcut()
     if (!next.enabled || next.sessionId !== pointerSession) pointerSession = undefined
     try {
-      if (next.enabled && !options.blocked() && !bar) createBar()
+      if (next.enabled && !suspended && !options.blocked() && !bar) createBar()
+      if (next.enabled && !suspended && !options.blocked() && bar && !ready && !pendingDelivered) {
+        pendingDelivered = true
+        deliver({ type: 'pending' })
+      }
       publish()
     } catch (error) {
       console.warn('Desktop control window unavailable', error instanceof Error ? error.name : typeof error)
@@ -246,26 +308,44 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     if (!action || options.blocked()) return false
     return deliver(action)
   })
+  ipcMain.handle(SKYDIVE_HOVER_IPC, (event, hovering: unknown) => {
+    assertSatellite(event)
+    if (typeof hovering !== 'boolean' || disposed || !bar || !ready || !bar.isVisible()) return false
+    if (hoveringControls === hovering) return true
+    hoveringControls = hovering
+    syncClickThrough()
+    return true
+  })
   screen.on('display-removed', reposition)
   screen.on('display-metrics-changed', reposition)
   return {
-    isActive() {
-      return !disposed && state?.enabled === true
-    },
+    isActive,
     pointer(sessionId) {
       if (disposed || !state?.enabled || (sessionId && sessionId !== state.sessionId) || pointerSession === sessionId) return
       pointerSession = sessionId
+      syncClickThrough()
       if (bar?.isVisible()) publish()
     },
     takeover(next) {
       if (takeover === next || disposed) return
       takeover = next
+      syncClickThrough()
       if (bar?.isVisible()) publish()
+    },
+    setControlState(next) {
+      if (controlState === next || disposed) return
+      controlState = next
+      syncClickThrough()
     },
     suspend() {
       if (disposed || !state?.enabled) return
+      suspended = true
       pointerSession = undefined
+      controlState = undefined
+      hoveringControls = false
+      syncCaptureExclusion(false)
       if (bar && !bar.isDestroyed()) bar.hide()
+      syncActiveState()
       deliver({ type: 'emergency' })
     },
     dispose() {
@@ -277,6 +357,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
       ipcMain.removeHandler(SKYDIVE_IPC.sync)
       ipcMain.removeHandler(SKYDIVE_IPC.ready)
       ipcMain.removeHandler(SKYDIVE_IPC.input)
+      ipcMain.removeHandler(SKYDIVE_HOVER_IPC)
     },
   }
 }

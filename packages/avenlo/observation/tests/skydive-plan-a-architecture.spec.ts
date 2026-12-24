@@ -4,9 +4,9 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
-import { createToolResultMessage, createUserMessage, LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import * as observation from '../src/index.ts'
 import { bindVoiceHandoff } from './skydive-voice-fixture.ts'
@@ -25,11 +25,6 @@ import {
 } from '../src/skydive-fast-act.ts'
 import { ObservationCaptureStore } from '../src/tools-capture.ts'
 import { ObservationGuardStore } from '../src/tools-verify.ts'
-import {
-  resolveSkydiveGearProfile,
-  SKYDIVE_CONTINUOUS_STALL_LIMIT,
-  SkydiveContinuousDriver,
-} from '../src/skydive-continuous-driver.ts'
 import {
   AVENLO_INPUT_MARKER,
   decodeWin32KeyboardInput,
@@ -268,6 +263,10 @@ describe('Plan A Skydive fast architecture (observation)', () => {
     expect(shouldEnableBatchStopOnNoChange(undefined, true, [
       { kind: 'press_key', target: 'screen', key: 'ArrowLeft' },
       { kind: 'press_key', target: 'screen', key: 'ArrowUp' },
+    ])).toBe(false)
+    expect(shouldEnableBatchStopOnNoChange(true, true, [
+      { kind: 'press_key', target: 'screen', key: 'ArrowLeft' },
+      { kind: 'press_key', target: 'screen', key: 'ArrowUp' },
     ])).toBe(true)
 
     const home = await mkdtemp(join(tmpdir(), 'avenlo-skydive-plana-'))
@@ -294,8 +293,8 @@ describe('Plan A Skydive fast architecture (observation)', () => {
       attachmentId: AttachmentId('att-cruise-1'),
       mediaType: input.mediaType,
       bytes: input.data.byteLength,
-      width: 896,
-      height: 504,
+      width: 1280,
+      height: 720,
       name: input.name,
     }))
     const encodePreviewJpeg = vi.fn(async () => jpegBytes)
@@ -326,8 +325,8 @@ describe('Plan A Skydive fast architecture (observation)', () => {
             captureTop: 0,
             cropWidth: 1920,
             cropHeight: 1080,
-            outputWidth: 896,
-            outputHeight: 504,
+            outputWidth: 1280,
+            outputHeight: 720,
             capturedAt: new Date().toISOString(),
             pid: 10,
             hwnd: 99,
@@ -425,10 +424,12 @@ describe('Plan A Skydive fast architecture (observation)', () => {
     expect(fusedRes?.error).toBeUndefined()
     expect(fusedRes?.isError).toBe(false)
     expect(fusedRes?.content).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'image' })]))
-    expect(encodePreviewJpeg).toHaveBeenCalledOnce()
-    expect(saveImage).toHaveBeenCalledWith(expect.objectContaining({ mediaType: 'image/jpeg' }))
-    expect(inspectCalls).toContainEqual({ includeUiTree: false, maxDimension: 896 })
-    expect(inspectCalls.at(-1)).toEqual({ includeUiTree: true, maxDimension: undefined })
+    expect(encodePreviewJpeg).not.toHaveBeenCalled()
+    expect(saveImage).toHaveBeenCalledWith(expect.objectContaining({ mediaType: 'image/png' }))
+    expect(inspectCalls).toEqual([
+      { includeUiTree: false, maxDimension: 2048 },
+      { includeUiTree: false, maxDimension: 2048 },
+    ])
 
     expect(batchRes?.error).toBeUndefined()
     expect(batchRes?.isError).toBe(false)
@@ -440,165 +441,7 @@ describe('Plan A Skydive fast architecture (observation)', () => {
     expect(performExtendedAction.mock.calls.length - actCountBeforeBatch).toBe(2)
   })
 
-  it('drives Skydive continuous play gears, soft-pause/resume without revoking Tier-2, stall limit, and gated reflex keys', async () => {
-    expect(resolveSkydiveGearProfile('normal')).toMatchObject({ maxBatchSteps: 3, interKeyMs: 85, mouseSpeed: 'fast', terseSpeech: false })
-    expect(resolveSkydiveGearProfile('fast')).toMatchObject({ maxBatchSteps: 5, interKeyMs: 45, mouseSpeed: 'fast', terseSpeech: true })
-    expect(resolveSkydiveGearProfile('turbo')).toMatchObject({ maxBatchSteps: 6, interKeyMs: 25, mouseSpeed: 'instant', terseSpeech: true })
-
-    const ctx = new Context()
-    onTestFinished(async () => { await ctx.fiber.dispose() })
-    const followups: unknown[] = []
-    const steers: unknown[] = []
-    const sid = SessionId('continuous-2048')
-    const fakeAgent = {
-      status: 'idle' as 'idle' | 'running',
-      session: { id: sid },
-      inbox: { nextTurn: [], nextStep: [] },
-      followup: (msg: unknown) => { followups.push(msg) },
-      steer: (msg: unknown) => { steers.push(msg) },
-    }
-    ctx.provide('agents', { roots: () => [fakeAgent] } as never)
-
-    const controlTargets: string[] = []
-    const controlAbort = new AbortController()
-    let suppressed = false
-    const consent = {
-      activeTargets: (_id: SessionId, tier: 'observe' | 'control') => tier === 'control' ? controlTargets : [],
-      getControlSignal: () => controlAbort.signal,
-      hasSessionGrant: () => controlTargets.length > 0,
-      isSkydiveAutoSuppressed: () => suppressed,
-      revokeControlSession: () => { controlTargets.length = 0 },
-    }
-    const redirectControl = vi.fn(() => true)
-    const snapLiveVision = vi.fn()
-    const done = vi.fn()
-    const execute = Object.assign(vi.fn(async () => ({ performed: 'press_key', fastKeyboard: true })), { verifiedPointer: true })
-    const driver = new SkydiveContinuousDriver({
-      ctx, consent, redirectControl, snapLiveVision,
-      resolveBackend: () => ({
-        listWindows: async () => [], inspectScreen: async () => ({ target: 'screen', windows: [] }),
-        performExtendedAction: execute,
-      }),
-      isPanicSilent: () => false,
-      isSkydiveControlEnabled: () => true,
-      redirector: {
-        isInFlight: () => false,
-        begin: () => ({ signal: controlAbort.signal, getReason: () => undefined, done }),
-      },
-      platform: 'win32',
-    })
-
-    // Reflex key MUST be denied before Tier-2 control consent is granted.
-    expect(await driver.dispatchReflexKey(sid, { kind: 'key', key: 'ArrowUp' })).toEqual({
-      handled: false,
-      reason: 'no_control_consent',
-    })
-
-    controlTargets.push('title:2048')
-    expect(await driver.dispatchReflexKey(sid, { kind: 'key', key: 'ArrowUp' })).toEqual({
-      handled: true,
-      fastKeyboard: true,
-    })
-    expect(execute).toHaveBeenCalledExactlyOnceWith(
-      { kind: 'press_key', key: 'ArrowUp', target: 'title:2048' },
-      { deliveryMode: 'foreground', skydivePointer: true },
-      expect.any(AbortSignal),
-    )
-    expect(done).toHaveBeenCalledOnce()
-    for (const key of ['Enter', 'Space', 'Delete']) {
-      expect(await driver.dispatchReflexKey(sid, { kind: 'key', key })).toEqual({ handled: false, reason: 'requires_control_review' })
-    }
-    expect(await driver.dispatchReflexKey(sid, { kind: 'hotkey', keys: ['Ctrl', 'Z'] })).toMatchObject({ reason: 'requires_control_review' })
-    expect(execute).toHaveBeenCalledOnce()
-
-    driver.startGoal(sid, '玩 2048 合成 512', { gear: 'normal' })
-    expect(driver.isTerseSpeechActive(sid)).toBe(false)
-
-    // Speed up mid-flight -> fast -> turbo, keeping goal alive.
-    expect(driver.handlePlayControl(sid, 'faster')).toMatchObject({ handled: true, gear: 'fast', phase: 'running' })
-    expect(driver.isTerseSpeechActive(sid)).toBe(true)
-    expect(driver.handlePlayControl(sid, 'faster')).toMatchObject({ handled: true, gear: 'turbo', phase: 'running' })
-
-    // Pause for human -> redirects without revoking Tier-2 consent.
-    expect(driver.handlePlayControl(sid, 'pause')).toMatchObject({ handled: true, phase: 'paused_for_human' })
-    expect(redirectControl).toHaveBeenCalledWith(sid, 'voice_barge_in')
-    expect(consent.activeTargets(sid, 'control')).toEqual(['title:2048'])
-    expect(driver.onTurnCompleted(sid, '继续下一步')).toBe(false)
-
-    expect(driver.handlePlayControl(sid, 'slower')).toMatchObject({ phase: 'paused_for_human' })
-    expect(followups).toHaveLength(0)
-    // Resume -> immediately schedules a skydive: true continuation turn.
-    followups.length = 0
-    expect(driver.handlePlayControl(sid, 'resume')).toMatchObject({ handled: true, phase: 'running' })
-    expect(followups).toHaveLength(1)
-    expect(Reflect.get(followups[0] as object, 'source')).toEqual({ kind: 'user', skydive: true, skydiveContinuation: true })
-    const claimNext = () => {
-      const next = followups.shift() as { id: string }
-      driver.beginTurn(sid, next.id)
-    }
-    claimNext()
-
-    // Exercise the actual DSH message constructor. Only the call event carries the tool name.
-    const actionPair = (turn: number, changed: boolean, name = 'avenlo_observe_act', mismatch = false) => {
-      const seq = SessionSeq(turn * 2)
-      const callId = ToolCallId('id-' + String(turn))
-      driver.observeToolEvent(sid, {
-        type: 'tool/call', seq, time: 100, data: { turn, step: 1, callId, name, arguments: '{}' },
-      })
-      const text = JSON.stringify({ performed: 'press_key', postActionDiff: { changed, verificationSource: 'mad' } })
-      const message = createToolResultMessage({ callId, content: [{ type: 'text', text }], isError: false })
-      driver.observeToolEvent(sid, {
-        type: 'tool/result', seq: SessionSeq(turn * 2 + 1), time: 101, surfaceOp: 'append',
-        sourceEventSeqs: [mismatch ? SessionSeq(1) : seq], data: { turn, step: 1, message },
-      })
-    }
-    for (let turn = 1; turn <= SKYDIVE_CONTINUOUS_STALL_LIMIT + 1; turn++) {
-      actionPair(turn, true)
-      expect(driver.onTurnCompleted(sid, '继续')).toBe(true)
-      expect(driver.snapshot(sid)?.consecutiveNoChangeRounds).toBe(0)
-      claimNext()
-    }
-    actionPair(5, true, 'avenlo_observe_screen')
-    expect(driver.onTurnCompleted(sid, '继续')).toBe(true)
-    claimNext()
-    actionPair(6, true, 'avenlo_observe_act', true)
-    expect(driver.onTurnCompleted(sid, '继续')).toBe(true)
-    claimNext()
-    actionPair(7, false)
-    expect(driver.onTurnCompleted(sid, '继续')).toBe(false)
-    expect(driver.snapshot(sid)?.phase).toBe('stalled')
-
-    // Idle chat without active goal/control must NOT falsely intercept casual "pause".
-    driver.stop(sid)
-    controlTargets.length = 0
-    redirectControl.mockReturnValueOnce(false)
-    expect(driver.handlePlayControl(sid, 'pause')).toMatchObject({ handled: false })
-
-    // A persistent switch cannot substitute for a session grant. Refusal must never re-dispatch.
-    expect(await driver.dispatchReflexKey(sid, { kind: 'key', key: 'ArrowRight' })).toMatchObject({ reason: 'no_control_consent' })
-    controlTargets.push('title:2048')
-    suppressed = true
-    expect(await driver.dispatchReflexKey(sid, { kind: 'key', key: 'ArrowLeft' })).toMatchObject({ reason: 'control_stopped' })
-    expect(execute).toHaveBeenCalledOnce()
-    suppressed = false
-    execute.mockRejectedValueOnce(new Error('blocked_command_surface'))
-    expect(await driver.dispatchReflexKey(sid, { kind: 'key', key: 'ArrowDown' })).toMatchObject({
-      handled: false, reason: 'blocked_command_surface',
-    })
-    expect(execute).toHaveBeenCalledTimes(2)
-    expect(done).toHaveBeenCalledTimes(2)
-
-    // A stale queued continuation cannot re-arm after stop, even on a new turn.
-    driver.startGoal(sid, '完成目标')
-    expect(driver.onTurnCompleted(sid, '尚未完成')).toBe(true)
-    expect(driver.snapshot(sid)?.consecutiveNoChangeRounds).toBe(1)
-    driver.handlePlayControl(sid, 'stop')
-    claimNext()
-    expect(driver.isHeld(sid)).toBe(true)
-    expect(driver.isRunning(sid)).toBe(false)
-    expect(controlTargets).toHaveLength(0)
-
-    // Visual-only Skydive verification skips 150ms UIA probes when skipUiaProbe=true while preserving ROI/MAD diff.
+  it('skips 150ms UIA probes when skipUiaProbe=true while preserving ROI/MAD diff', async () => {
     const probeFocusedElement = vi.fn(async () => ({ activeWindow: '2048', focusedElement: 'Canvas' }))
     const sampleWatchThumbnail = vi.fn()
       .mockResolvedValueOnce({ target: 'screen', luma64x36: new Uint8Array(64 * 36).fill(10) })
@@ -617,7 +460,6 @@ describe('Plan A Skydive fast architecture (observation)', () => {
     await resolvePostActionDiff(roiBackend, 'screen', stdBaseline, new AbortController().signal)
     expect(probeFocusedElement).toHaveBeenCalledTimes(2)
   })
-
   it('fails closed on partial sendInput type_text without duplicate driver fallback and re-checks guardPointerOwner after await ensureDriver()', async () => {
     // 1. Long text spans >1 chunk (64 events/chunk): chunk 0 succeeds, chunk 1 fails -> throws CONTROL_DENIED, NO driver fallback!
     const longText = 'A'.repeat(40)
@@ -767,9 +609,6 @@ describe('Plan A Skydive fast architecture (observation)', () => {
     await ctx.plugin(observation, { enableControl: true })
     const loop = await mountAgentLoopTestHarness(ctx)
     const agent = await loop.create(SessionId('steer-pauses-continuous'), { provider: 'mock', model: 'mock' })
-    const pulse = ctx.get('avenloDesktopPulse')!
-    pulse.startSkydiveContinuousPlay?.(agent.session.id, '帮我玩 2048 到 512', 'fast')
-
     // Internal skydiveContinuation steer must never be misclassified as human redirect.
     expect(isUserRedirectInboxMessage(createUserMessage({
       source: { kind: 'user', skydive: true, skydiveContinuation: true },
@@ -818,7 +657,7 @@ describe('Plan A Skydive fast architecture (observation)', () => {
     expect(outcome.screenshotRef?.attachmentId).toBe('att-fast-ocr-1')
     expect(outcome.fusedCaptureMs).toBeLessThan(400)
 
-    // Once background OCR finishes for the current frame, R2 guard indexing still runs.
+    // R2 semantic guard persistence removed; findHitElementForStep returns undefined without a cached UI tree.
     resolveOcr.resolve(undefined)
     await new Promise<void>((resolve) => { setTimeout(resolve, 10) })
     const hit = guardStore.findHitElementForStep({
@@ -828,6 +667,6 @@ describe('Plan A Skydive fast architecture (observation)', () => {
       targetLabel: 'msedge',
       stepItem: { raw: { action: 'click', target: 'msedge', x: 140, y: 115 } },
     })
-    expect(hit?.name).toBe('确认支付')
+    expect(hit).toBeUndefined()
   })
 })

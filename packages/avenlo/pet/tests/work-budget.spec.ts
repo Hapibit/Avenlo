@@ -1,11 +1,12 @@
 import type { PetState } from '../src/state.ts'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import * as atomicWrite from '@deepseek-ai/dsh-atomic-write'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload, writePetStatePayload } from '../src/store-runtime-views.ts'
 import type { PetId, PetView } from '../src/types.ts'
 
 const roots: string[] = [], stores: PetStore[] = []
@@ -15,6 +16,7 @@ const task = '学'.repeat(40)
 afterEach(async () => {
   vi.restoreAllMocks(); vi.useRealTimers()
   for (const store of stores.splice(0)) await store.close()
+  closeAllPetCoreDbs()
   for (const root of roots.splice(0)) {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-work-budget-')) throw new Error('cleanup outside fixture')
     await rm(root, { recursive: true, force: true })
@@ -27,7 +29,7 @@ function budgetSize(view: PetView): number {
 }
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-work-budget-')); roots.push(root)
-  const path = join(root, 'pet.json')
+  const path = join(root, 'avenlo-core.sqlite')
   const probe = await PetStore.open(path); stores.push(probe)
   const initial = probe.view()
   await probe.close()
@@ -92,13 +94,15 @@ it('makes an extreme legacy view explicitly unavailable and recovers when the re
 
 it('notifies another pet even if an unavailable legacy work view makes its observer throw', async () => {
   const { path, initial } = await fixture()
-  const disk = JSON.parse(await readFile(path, 'utf8')) as { revision: number; pets: Record<string, PetState> }
+  const db = openPetCoreDb(path)
+  const disk = JSON.parse(readPetStatePayload(db) ?? '{}') as { revision: number; pets: Record<string, PetState> }
   const original = disk.pets[legacy]
   if (original === undefined) throw new Error('Fixture is missing the original pet')
   const other = structuredClone(original)
   other.profile.name = 'B'; other.profile.workEnabled = false
   disk.pets['pet-b'] = other; disk.revision = 1
-  await writeFile(path, JSON.stringify(disk))
+  writePetStatePayload(db, 1, JSON.stringify(disk))
+  db.close()
   const store = await openBudget(path, budgetSize(initial))
   const second = brandString<PetId>('pet-b')
   let otherNotifications = 0
@@ -123,12 +127,17 @@ it('never reports a committed profile write as failed when real work changes dur
   const budget = Math.max(budgetSize(renamed), budgetSize(working)) + 1
   expect(budget).toBeLessThan(budgetSize(both))
   const store = await openBudget(path, budget)
-  const before = await readFile(path)
+  const before = readPetStatePayload(openPetCoreDb(path))
   let entered!: () => void, resume!: () => void
   const enteredGate = new Promise<void>((resolve) => { entered = resolve })
   const resumeGate = new Promise<void>((resolve) => { resume = resolve })
-  const original = atomicWrite.writeFileAtomic
-  vi.spyOn(atomicWrite, 'writeFileAtomic').mockImplementationOnce(async (...args) => { entered(); await resumeGate; return original(...args) })
+  const rawPersist: unknown = Reflect.get(store, 'persistCollection')
+  if (typeof rawPersist !== 'function') throw new Error('missing persistCollection')
+  Reflect.set(store, 'persistCollection', async (...args: unknown[]): Promise<void> => {
+    entered()
+    await resumeGate
+    await Promise.resolve(Reflect.apply(rawPersist, store, args))
+  })
   const update = store.configure({ profile: { name } }, initial.revision, signal())
     .then(value => ({ value }), (error: unknown) => ({ error }))
   try {
@@ -137,7 +146,7 @@ it('never reports a committed profile write as failed when real work changes dur
       const outcome = await update
       if (!('error' in outcome)) throw new Error('Expected a rejected update before the atomic writer entered')
       expect(outcome.error).toBeInstanceOf(Error)
-      expect(await readFile(path)).toEqual(before)
+      expect(readPetStatePayload(openPetCoreDb(path))).toBe(before)
       store.setWork('work-root', 'thinking', task)
       expectTruthfulBoundedWork(store, budget, 'thinking')
       return
@@ -145,8 +154,8 @@ it('never reports a committed profile write as failed when real work changes dur
     store.setWork('work-root', 'thinking', task)
     resume()
     expect(await update).toMatchObject({ value: { profile: { name } } })
-    const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+    const disk: unknown = JSON.parse(readPetStatePayload(openPetCoreDb(path)) ?? '{}')
     expect(disk).toHaveProperty(['pets', legacy, 'profile', 'name'], name)
     expectTruthfulBoundedWork(store, budget, 'thinking')
-  } finally { resume(); await update }
+  } finally { Reflect.set(store, 'persistCollection', rawPersist); resume(); await update }
 })

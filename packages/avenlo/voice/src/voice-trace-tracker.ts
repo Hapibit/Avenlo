@@ -1,12 +1,50 @@
+import { randomUUID } from 'node:crypto'
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { pickDefined, setBoundedMapEntry } from './host-utils.js'
 
+/** Desensitized Skydive trace payload emitted via `avenlo/skydive-trace`. */
+export interface VoiceSkydiveTraceEvent {
+  readonly traceId: string
+  readonly sessionId?: string
+  readonly callId?: string
+  readonly turn?: number
+  readonly stage:
+    | 'speech_stopped'
+    | 'asr_final'
+    | 'route'
+    | 'model_request'
+    | 'model_first_token'
+    | 'tool_call'
+    | 'input_dispatch'
+    | 'input_ack'
+    | 'fg_before'
+    | 'fg_after'
+    | 'verify_result'
+    | 'turn_end'
+  readonly ts: number
+  readonly route?: 'local_reflex' | 'agent'
+  readonly reason?: string
+  readonly action?: string
+  readonly durationMs?: number
+  readonly outcome?: 'succeeded' | 'interrupted' | 'failed' | 'focus_lost' | 'paused'
+  readonly detail?: string
+}
+
+/** Speech onset timestamp and monotonic control epoch captured before ASR finalization. */
+export interface SpeechOnset {
+  readonly startedAt: number
+  readonly controlEpoch?: number
+}
+
 /** 单轮语音交互延迟与阶段时间戳追踪记录。 */
 export interface VoiceTurnTrace {
+  /** End-to-end untruncated trace identifier shared across voice, host, and worker. */
+  readonly traceId: string
   readonly turn: number
   readonly createdAt: number
   readonly startedAt: number
+  controlEpoch?: number
   speechStoppedAt?: number
   asrFinalAt?: number
   claimedAt?: number
@@ -54,35 +92,31 @@ export function logVoiceTrace(input: {
   readonly stage: string
   readonly at?: number
   readonly extras?: readonly string[]
+  readonly emit?: (event: VoiceSkydiveTraceEvent) => void
 }): void {
   const at = input.at ?? Date.now()
-  const sinceCallMs = Math.max(0, at - input.t0)
-  const elapsedMs = Math.max(0, at - input.trace.startedAt)
-  const fields = [
-    `call=${shortTraceId(input.callId)}`,
-    `turn=${input.trace.turn}`,
-    `mode=${input.mode}`,
-    `stage=${input.stage}`,
-    `ts=${at}`,
-    `sinceCallMs=${sinceCallMs}`,
-    `elapsedMs=${elapsedMs}`,
-  ]
-  if (input.stage === 'asr_final') {
-    if (input.trace.speechStoppedAt === undefined) {
-      fields.push('missing=speech_stopped')
-    } else {
-      fields.push(`sinceSpeechStoppedMs=${Math.max(0, at - input.trace.speechStoppedAt)}`)
-    }
-  } else if (input.stage !== 'speech_stopped' && input.trace.asrFinalAt !== undefined) {
-    fields.push(`sinceAsrMs=${Math.max(0, at - input.trace.asrFinalAt)}`)
+  const stageMap: Record<string, VoiceSkydiveTraceEvent['stage'] | undefined> = {
+    speech_stopped: 'speech_stopped',
+    asr_final: 'asr_final',
+    first_action_request: 'input_dispatch',
+    first_input_ack: 'input_ack',
+    tools_done: 'turn_end',
   }
-  if (input.stage === 'first_pcm' && input.trace.summaryReadyAt !== undefined) {
-    fields.push(`sinceSummaryMs=${Math.max(0, at - input.trace.summaryReadyAt)}`)
+  const mappedStage = stageMap[input.stage]
+  if (mappedStage !== undefined && input.emit !== undefined) {
+    const durationMs = input.stage === 'asr_final' && input.trace.speechStoppedAt !== undefined
+      ? Math.max(0, at - input.trace.speechStoppedAt)
+      : undefined
+    input.emit({
+      traceId: input.trace.traceId,
+      callId: input.callId,
+      turn: input.trace.turn,
+      stage: mappedStage,
+      ts: at,
+      ...(durationMs === undefined ? {} : { durationMs }),
+      detail: input.extras && input.extras.length > 0 ? input.extras.join(' ') : undefined,
+    })
   }
-  for (const extra of input.extras ?? []) {
-    if (extra && !fields.includes(extra)) fields.push(extra)
-  }
-  console.log(`[avenlo-voice] trace ${fields.join(' ')}`)
 }
 
 /**
@@ -95,6 +129,7 @@ export function markTraceToolsDone(input: {
   readonly t0: number
   readonly trace: VoiceTurnTrace | undefined
   readonly now?: number
+  readonly emit?: (event: VoiceSkydiveTraceEvent) => void
 }): void {
   const { trace } = input
   if (trace === undefined || trace.toolsDoneAt !== undefined) return
@@ -107,6 +142,7 @@ export function markTraceToolsDone(input: {
     trace,
     stage: 'tools_done',
     at: doneAt,
+    ...(input.emit === undefined ? {} : { emit: input.emit }),
   })
 }
 
@@ -150,13 +186,20 @@ export class VoiceTraceTracker {
   private readonly marks = new Set<string>()
   private skydiveStep: { turn: number; step: number; attemptId: string; trace: VoiceTurnTrace } | undefined
   private readonly pendingInputs = new Map<string, { seq: SessionEvent['seq']; at: number }>()
+  private readonly speechOnsetByItemId = new Map<string, SpeechOnset>()
+  private unboundSpeechOnset: SpeechOnset | undefined
   private traceTurnSeq = 0
   private utteranceSeq = 0
   /** 当前正在组装或最近派发的用户话语状态。 */
   activeUtterance: ActiveUtterance | undefined
 
   constructor(
-    private readonly meta: { readonly callId: string; readonly t0: number; readonly mode: () => 'session' | 'omni' },
+    private readonly meta: {
+      readonly callId: string
+      readonly t0: number
+      readonly mode: () => 'session' | 'omni'
+      readonly emit?: (event: VoiceSkydiveTraceEvent) => void
+    },
   ) {}
 
   /**
@@ -180,7 +223,7 @@ export class VoiceTraceTracker {
    */
   createTrace(startedAt = Date.now()): VoiceTurnTrace {
     const turn = ++this.traceTurnSeq
-    const trace: VoiceTurnTrace = { turn, createdAt: startedAt, startedAt }
+    const trace: VoiceTurnTrace = { traceId: randomUUID(), turn, createdAt: startedAt, startedAt }
     setBoundedMapEntry(this.turnTraces, turn, trace, 64)
     return trace
   }
@@ -233,7 +276,8 @@ export class VoiceTraceTracker {
       return
     }
     const { trace } = active
-    if (event.data.name !== 'avenlo_observe_act' || this.bySessionTurn.get(active.turn) !== trace
+    if (event.data.name !== 'avenlo_observe_act'
+      || this.bySessionTurn.get(active.turn) !== trace
       || trace !== this.activeUtterance?.trace || trace.firstInputAckAt !== undefined) return
     setBoundedMapEntry(this.pendingInputs, event.data.callId, { seq: event.seq, at: event.time }, 64)
     if (trace.firstActionRequestAt !== undefined) return
@@ -277,6 +321,26 @@ export class VoiceTraceTracker {
     this.logTrace(active.trace, 'first_input_ack', at, extras)
   }
 
+  recordActionRequest(trace: VoiceTurnTrace, path: 'local_reflex', at = Date.now()): void {
+    if (trace.firstActionRequestAt !== undefined || trace.firstInputAckAt !== undefined) return
+    trace.firstActionRequestAt = at
+    this.logTrace(trace, 'first_action_request', at, [`path=${path}`])
+  }
+
+  recordActionAck(
+    trace: VoiceTurnTrace,
+    path: 'local_reflex',
+    at = Date.now(),
+    requestAt?: number,
+  ): void {
+    if (trace.firstInputAckAt !== undefined) return
+    if (requestAt !== undefined && at < requestAt) return
+    trace.firstInputAckAt = at
+    const extras = [`path=${path}`]
+    if (requestAt !== undefined) extras.push(`sinceActionRequestMs=${at - requestAt}`)
+    this.logTrace(trace, 'first_input_ack', at, extras)
+  }
+
   /**
    * 标记当前轮次工具执行完成并记录 `tools_done` 日志。
    * @param trace - 目标追踪对象。
@@ -293,6 +357,19 @@ export class VoiceTraceTracker {
    * @param at - 可选事件时间戳。
    * @param extras - 可选附加键值标签数组。
    */
+  /** Emit a structured `route` trace event via `avenlo/skydive-trace`. */
+  emitRoute(trace: VoiceTurnTrace, route: 'local_reflex' | 'agent', reason: string, at = Date.now()): void {
+    this.meta.emit?.({
+      traceId: trace.traceId,
+      callId: this.meta.callId,
+      turn: trace.turn,
+      stage: 'route',
+      ts: at,
+      route,
+      reason,
+    })
+  }
+
   logTrace(trace: VoiceTurnTrace, stage: string, at = Date.now(), extras: readonly string[] = []): void {
     logVoiceTrace({ ...this.meta, mode: this.meta.mode(), trace, stage, at, extras })
   }
@@ -307,9 +384,53 @@ export class VoiceTraceTracker {
     console.log(`[avenlo-voice] +${Date.now() - this.meta.t0}ms ${label}`)
   }
 
+  recordSpeechOnset(itemId: string | undefined, startedAt: number, controlEpoch?: number): void {
+    const entry: SpeechOnset = controlEpoch === undefined ? { startedAt } : { startedAt, controlEpoch }
+    const normalizedId = itemId?.trim()
+    if (normalizedId) {
+      this.unboundSpeechOnset = undefined
+      setBoundedMapEntry(this.speechOnsetByItemId, normalizedId, entry, 64)
+      return
+    }
+    this.unboundSpeechOnset = entry
+  }
+
+  resolveSpeechOnset(ids: readonly (string | undefined)[]): SpeechOnset | undefined {
+    let startedAt: number | undefined
+    let controlEpoch: number | undefined
+    let hasExplicitId = false
+    for (const rawId of ids) {
+      const id = rawId?.trim()
+      if (!id) continue
+      hasExplicitId = true
+      const entry = this.speechOnsetByItemId.get(id)
+      if (entry === undefined) continue
+      if (startedAt === undefined || entry.startedAt < startedAt) startedAt = entry.startedAt
+      if (entry.controlEpoch !== undefined && (controlEpoch === undefined || entry.controlEpoch < controlEpoch)) {
+        controlEpoch = entry.controlEpoch
+      }
+    }
+    if (startedAt !== undefined) return controlEpoch === undefined ? { startedAt } : { startedAt, controlEpoch }
+    return hasExplicitId ? undefined : this.unboundSpeechOnset
+  }
+
+  stampOnset(utterance: ActiveUtterance, ids: readonly (string | undefined)[]): void {
+    const onset = this.resolveSpeechOnset(ids)
+    if (onset?.controlEpoch !== undefined
+      && (utterance.trace.controlEpoch === undefined || onset.controlEpoch < utterance.trace.controlEpoch)) {
+      utterance.trace.controlEpoch = onset.controlEpoch
+    }
+  }
+
+  clearSpeechOnsets(): void {
+    this.speechOnsetByItemId.clear()
+    this.unboundSpeechOnset = undefined
+  }
+
   clear(): void {
     this.skydiveStep = undefined
     this.pendingInputs.clear()
+    this.clearSpeechOnsets()
     this.turnTraces.clear(); this.byMessageId.clear(); this.bySessionTurn.clear(); this.activeUtterance = undefined
   }
 }

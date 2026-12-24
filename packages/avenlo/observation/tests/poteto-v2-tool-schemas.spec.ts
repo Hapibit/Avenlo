@@ -80,7 +80,7 @@ function makeStubController(): {
     })),
     replayDesktopSkill,
     executeL1Connector: vi.fn(async () => ({ lane: 'gui_fallback' as const })),
-  } as unknown as ObservationToolControllerContract
+  } as never
   return { controller, performBrowserAction, publishVisualAnnotation, replayDesktopSkill }
 }
 

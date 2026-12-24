@@ -6,6 +6,7 @@
 import { promisify } from 'node:util'
 import { deflate } from 'node:zlib'
 import { ensureWin32PerMonitorDpiAwareness, loadWin32KoffiModule, type LoadWin32KoffiOptions } from './cua-driver-loader.ts'
+import { budgetFrameDims } from './frame-budget.ts'
 import { assemblePngBytes, clampInt } from './internal-utils.ts'
 import type { CuaWindowInfo, SerializedDesktopState } from './cua-worker-protocol.ts'
 import type { VirtualScreenBounds } from './types-fast-control.ts'
@@ -200,6 +201,7 @@ export interface Win32DesktopCaptureFfi {
     outWidth: number,
     outHeight: number,
   ) => Uint8Array | null
+  readonly dispose?: () => void
 }
 
 let cachedWin32DesktopFfi: Win32DesktopCaptureFfi | null | undefined
@@ -254,6 +256,25 @@ export function loadWin32DesktopCaptureFfi(options: LoadWin32KoffiOptions = {}):
       'int',
       ['void*', 'void*', 'uint32', 'uint32', '_Out_ uint8*', '_Inout_ uint8*', 'uint32'],
     )
+
+    const bmi = Buffer.alloc(40)
+    const scratch: { memDc: unknown; bmp: unknown; width: number; height: number } = {
+      memDc: null,
+      bmp: null,
+      width: 0,
+      height: 0,
+    }
+    const disposeScratch = (): void => {
+      const bmp = scratch.bmp
+      const memDc = scratch.memDc
+      scratch.bmp = null
+      scratch.memDc = null
+      scratch.width = 0
+      scratch.height = 0
+      if (isHandleValid(bmp)) deleteObject(bmp)
+      if (isHandleValid(memDc)) deleteDC(memDc)
+    }
+    if (useCache) process.once('exit', disposeScratch)
 
     const bound: Win32DesktopCaptureFfi = {
       getForegroundHwnd: () => {
@@ -341,45 +362,75 @@ export function loadWin32DesktopCaptureFfi(options: LoadWin32KoffiOptions = {}):
       captureScaledBgra: (srcBounds, outWidth, outHeight) => {
         const screenDc = getDC(null)
         if (!isHandleValid(screenDc)) return null
-        const memDc = createCompatibleDC(screenDc)
-        const bmp = isHandleValid(memDc) ? createCompatibleBitmap(screenDc, outWidth, outHeight) : null
         let oldBmp: unknown = null
         let bmpSelected = false
+        let failed = false
+        const restoreSelected = (): boolean => {
+          if (!bmpSelected) return true
+          bmpSelected = false
+          if (isHandleValid(scratch.memDc) && isHandleValid(oldBmp)) {
+            try { selectObject(scratch.memDc, oldBmp) } catch { failed = true; return false }
+          }
+          return true
+        }
         try {
-          if (!isHandleValid(memDc) || !isHandleValid(bmp)) return null
-          oldBmp = selectObject(memDc, bmp)
+          if (
+            !isHandleValid(scratch.memDc)
+            || !isHandleValid(scratch.bmp)
+            || scratch.width !== outWidth
+            || scratch.height !== outHeight
+          ) {
+            disposeScratch()
+            scratch.memDc = createCompatibleDC(screenDc)
+            scratch.bmp = isHandleValid(scratch.memDc) ? createCompatibleBitmap(screenDc, outWidth, outHeight) : null
+            if (!isHandleValid(scratch.memDc) || !isHandleValid(scratch.bmp)) {
+              failed = true
+              return null
+            }
+            setStretchBltMode(scratch.memDc, HALFTONE)
+            setBrushOrgEx(scratch.memDc, 0, 0, null)
+            scratch.width = outWidth
+            scratch.height = outHeight
+            bmi.fill(0)
+            bmi.writeUInt32LE(40, 0)
+            bmi.writeInt32LE(outWidth, 4)
+            bmi.writeInt32LE(-outHeight, 8)
+            bmi.writeUInt16LE(1, 12)
+            bmi.writeUInt16LE(32, 14)
+            bmi.writeUInt32LE(0, 16)
+          }
+          oldBmp = selectObject(scratch.memDc, scratch.bmp)
           bmpSelected = true
-          setStretchBltMode(memDc, HALFTONE)
-          setBrushOrgEx(memDc, 0, 0, null)
           const bltRaw = stretchBlt(
-            memDc, 0, 0, outWidth, outHeight,
+            scratch.memDc, 0, 0, outWidth, outHeight,
             screenDc, srcBounds.left, srcBounds.top, srcBounds.width, srcBounds.height,
             SRCCOPY,
           )
-          selectObject(memDc, oldBmp)
-          bmpSelected = false
+          const restored = restoreSelected()
           const bltOk = typeof bltRaw === 'number' ? bltRaw !== 0 : Boolean(bltRaw)
-          if (!bltOk) return null
-
-          const bmi = Buffer.alloc(40)
-          bmi.writeUInt32LE(40, 0)
-          bmi.writeInt32LE(outWidth, 4)
-          bmi.writeInt32LE(-outHeight, 8)
-          bmi.writeUInt16LE(1, 12)
-          bmi.writeUInt16LE(32, 14)
-          bmi.writeUInt32LE(0, 16)
+          if (!bltOk || !restored) {
+            failed = true
+            return null
+          }
 
           const bgra = new Uint8Array(outWidth * outHeight * 4)
-          const linesRaw = getDIBits(memDc, bmp, 0, outHeight, bgra, bmi, 0)
+          const linesRaw = getDIBits(scratch.memDc, scratch.bmp, 0, outHeight, bgra, bmi, 0)
           const lines = typeof linesRaw === 'number' ? Math.trunc(linesRaw) : 0
-          return lines === outHeight ? bgra : null
+          if (lines !== outHeight) {
+            failed = true
+            return null
+          }
+          return bgra
+        } catch (error: unknown) {
+          failed = true
+          throw error
         } finally {
-          if (bmpSelected && isHandleValid(memDc) && isHandleValid(oldBmp)) selectObject(memDc, oldBmp)
-          if (isHandleValid(bmp)) deleteObject(bmp)
-          if (isHandleValid(memDc)) deleteDC(memDc)
+          restoreSelected()
+          if (failed) disposeScratch()
           releaseDC(null, screenDc)
         }
       },
+      dispose: disposeScratch,
     }
     if (useCache) cachedWin32DesktopFfi = bound
     return bound
@@ -397,6 +448,7 @@ export function loadWin32DesktopCaptureFfi(options: LoadWin32KoffiOptions = {}):
 export async function captureWin32DesktopState(options: {
   readonly scope: 'primary' | 'all'
   readonly maxDimension: number
+  readonly fitBudget?: boolean
   readonly monitorIndex?: number
   readonly focusWindowId?: string
   readonly ffi?: Win32DesktopCaptureFfi | null
@@ -421,7 +473,8 @@ export async function captureWin32DesktopState(options: {
   if (srcBounds === undefined || srcBounds.width < 1 || srcBounds.height < 1) {
     return { available: false, images: [] }
   }
-  const scaled = computeScaledDesktopDimensions(srcBounds.width, srcBounds.height, options.maxDimension)
+  const rawScaled = computeScaledDesktopDimensions(srcBounds.width, srcBounds.height, options.maxDimension)
+  const scaled = options.fitBudget === true ? budgetFrameDims(rawScaled.width, rawScaled.height) : rawScaled
   const bgra = ffi.captureScaledBgra(srcBounds, scaled.width, scaled.height)
   if (bgra === null || bgra.byteLength < scaled.width * scaled.height * 4) {
     return { available: false, images: [] }

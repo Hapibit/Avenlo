@@ -3,13 +3,22 @@
  * @module @deepseek-ai/dsh-avenlo-observation/src/win32-native-probes
  */
 import { loadWin32KoffiModule } from './cua-driver-loader.ts'
-import type { FocusedElementProbe, RawForegroundSenseSample, RawWatchThumbnailSample } from './types.ts'
+import { createWin32SecureDesktopProbe } from './win32-worker-guard.ts'
+import type {
+  FocusedElementProbe,
+  PointSecurityProbeResult,
+  RawForegroundSenseSample,
+  RawWatchThumbnailSample,
+} from './types.ts'
 import { sanitizeUiText, scrubUiSecretValue } from './ui-tree-utils.ts'
 
-/** Lightweight Win32 native probe interface for foreground rhythm, focus, and thumbnails. */
+/** Lightweight Win32 native probe interface for foreground rhythm, focus, point security, and thumbnails. */
 export interface Win32NativeProbes {
   readonly senseForeground: () => RawForegroundSenseSample | null
   readonly probeFocusedElement: () => FocusedElementProbe | null
+  readonly probePointElement: (x: number, y: number, target?: string) => PointSecurityProbeResult | null
+  readonly getWindowClassName?: (hwnd: string) => string | undefined
+  readonly isSecureDesktopActive?: () => boolean
   readonly sampleWatchThumbnail: (
     request: { readonly target?: string; readonly includeFrame?: boolean },
   ) => Promise<RawWatchThumbnailSample | null>
@@ -25,11 +34,24 @@ export interface Win32WatchThumbCapture {
   readonly pngBytes?: Uint8Array
 }
 
-const WEB_OR_UWP_FOCUS_CLASS_RE = new RegExp(
+const CUSTOM_RENDERED_FOCUS_CLASS_RE = new RegExp(
   '^(?:Chrome_WidgetWin_\\d+|Chrome_RenderWidgetHostHWND|MozillaWindowClass'
-  + '|ApplicationFrameWindow|Windows\\.UI\\.Core\\.CoreWindow|CefBrowserWindow|Intermediate D3D Window)$',
+  + '|ApplicationFrameWindow|Windows\\.UI\\.Core\\.CoreWindow|WinUIDesktopWin32WindowClass'
+  + '|Microsoft\\.UI\\.Content\\.DesktopChildSiteBridge|CefBrowserWindow|Intermediate D3D Window'
+  + '|HwndWrapper\\[[^\\]]*\\]?|AvaloniaWindow|SunAwtFrame|SunAwtDialog|SunAwtCanvas'
+  + '|Qt\\d+QWindow\\w*|FLUTTER_RUNNER_WIN32_WINDOW)$',
   'iu',
 )
+
+/**
+ * Return `true` when `className` belongs to a custom-rendered GUI toolkit (Chromium/Electron,
+ * JetBrains Swing, Qt, Flutter, WinUI, WPF, Avalonia) whose focused password inputs do not expose
+ * native Win32 `ES_PASSWORD` style bits and therefore require UIA security coverage verification.
+ */
+export function isUncertainPasswordFocusClass(className: string): boolean {
+  const trimmed = className.trim()
+  return trimmed.length > 0 && CUSTOM_RENDERED_FOCUS_CLASS_RE.test(trimmed)
+}
 
 let cachedWin32NativeProbes: Win32NativeProbes | null | undefined
 
@@ -61,6 +83,7 @@ export function loadWin32NativeProbes(
       return null
     }
     koffi.struct('AVENLO_LASTINPUTINFO', { cbSize: 'uint32', dwTime: 'uint32' })
+    koffi.struct('AVENLO_POINT', { x: 'int32', y: 'int32' })
     koffi.struct('AVENLO_RECT', { left: 'int32', top: 'int32', right: 'int32', bottom: 'int32' })
     koffi.struct('AVENLO_GUITHREADINFO', {
       cbSize: 'uint32', flags: 'uint32', hwndActive: 'void*', hwndFocus: 'void*', hwndCapture: 'void*',
@@ -77,6 +100,9 @@ export function loadWin32NativeProbes(
     const gdi32 = koffi.load('gdi32.dll')
 
     const getForegroundWindow = user32.func('GetForegroundWindow', 'void*', [])
+    const windowFromPoint = user32.func('WindowFromPoint', 'void*', ['AVENLO_POINT'])
+    const getAncestor = user32.func('GetAncestor', 'void*', ['void*', 'uint32'])
+    const getParent = user32.func('GetParent', 'void*', ['void*'])
     const getWindowThreadProcessId = user32.func('GetWindowThreadProcessId', 'uint32', ['void*', '_Out_ uint32*'])
     const getWindowTextW = user32.func('GetWindowTextW', 'int', ['void*', '_Out_ uint16*', 'int'])
     const getClassNameW = user32.func('GetClassNameW', 'int', ['void*', '_Out_ uint16*', 'int'])
@@ -87,8 +113,11 @@ export function loadWin32NativeProbes(
     const getSystemMetrics = user32.func('GetSystemMetrics', 'int', ['int'])
     const getDC = user32.func('GetDC', 'void*', ['void*'])
     const releaseDC = user32.func('ReleaseDC', 'int', ['void*', 'void*'])
+    const openInputDesktop = user32.func('OpenInputDesktop', 'void*', ['uint32', 'int', 'uint32'])
+    const closeDesktop = user32.func('CloseDesktop', 'int', ['void*'])
 
     const getTickCount = kernel32.func('GetTickCount', 'uint32', [])
+    const getLastError = kernel32.func('GetLastError', 'uint32', [])
     const openProcess = kernel32.func('OpenProcess', 'void*', ['uint32', 'int', 'uint32'])
     const closeHandle = kernel32.func('CloseHandle', 'int', ['void*'])
     const queryFullProcessImageNameW = kernel32.func('QueryFullProcessImageNameW', 'int', ['void*', 'uint32', '_Out_ uint16*', '_Inout_ uint32*'])
@@ -110,7 +139,7 @@ export function loadWin32NativeProbes(
       return !Number.isFinite(len) || len <= 0 ? '' : sanitizeUiText(scrubUiSecretValue(utf16ArrayToString(buf.subarray(0, len))), 160)
     }
 
-    const readProcessBasename = (pid: number): string => {
+    const readProcessFullPath = (pid: number): string => {
       if (pid <= 0) return ''
       const proc = openProcess(0x1000, 0, pid)
       if (!proc) return ''
@@ -118,12 +147,24 @@ export function loadWin32NativeProbes(
         const pathBuf = new Uint16Array(512)
         const sizeOut: [number] = [512]
         if (!queryFullProcessImageNameW(proc, 0, pathBuf, sizeOut)) return ''
-        const full = utf16ArrayToString(pathBuf.subarray(0, sizeOut[0]))
-        const slashIdx = Math.max(full.lastIndexOf('\\'), full.lastIndexOf('/'))
-        return sanitizeUiText((slashIdx >= 0 ? full.slice(slashIdx + 1) : full).replace(/\.exe$/iu, ''), 80)
+        return utf16ArrayToString(pathBuf.subarray(0, sizeOut[0]))
       } finally {
         closeHandle(proc)
       }
+    }
+
+    const readProcessBasename = (pid: number): string => {
+      const full = readProcessFullPath(pid)
+      if (!full) return ''
+      const slashIdx = Math.max(full.lastIndexOf('\\'), full.lastIndexOf('/'))
+      return sanitizeUiText((slashIdx >= 0 ? full.slice(slashIdx + 1) : full).replace(/\.exe$/iu, ''), 80)
+    }
+
+    const readClassName = (hwnd: unknown): string => {
+      if (!hwnd) return ''
+      const clsBuf = new Uint16Array(256)
+      const clsLen = Number(getClassNameW(hwnd, clsBuf, 256))
+      return clsLen > 0 ? utf16ArrayToString(clsBuf.subarray(0, clsLen)) : ''
     }
 
     const senseForeground = (): RawForegroundSenseSample | null => {
@@ -181,12 +222,12 @@ export function loadWin32NativeProbes(
           }
           if (getGuiThreadInfo(tid, gti) && gti.hwndFocus) {
             const focusHwnd = gti.hwndFocus
-            const clsBuf = new Uint16Array(64)
-            const clsLen = Number(getClassNameW(focusHwnd, clsBuf, 64))
+            const clsBuf = new Uint16Array(256)
+            const clsLen = Number(getClassNameW(focusHwnd, clsBuf, 256))
             const clsName = clsLen > 0 ? utf16ArrayToString(clsBuf.subarray(0, clsLen)) : ''
             const isPasswordStyle = /edit/iu.test(clsName) && (Number(getWindowLongW(focusHwnd, -16)) & 0x0020) !== 0
             isPasswordFocus = isPasswordStyle
-            passwordCheckUncertain = !isPasswordStyle && WEB_OR_UWP_FOCUS_CLASS_RE.test(clsName)
+            passwordCheckUncertain = !isPasswordStyle && isUncertainPasswordFocusClass(clsName)
             const txt = isPasswordStyle ? '' : readWindowTitle(focusHwnd)
             focusedElement = sanitizeUiText(txt.length > 0 ? `${clsName || 'control'}:${txt}` : clsName, 160)
           }
@@ -251,7 +292,69 @@ export function loadWin32NativeProbes(
       }
     })
 
-    cachedWin32NativeProbes = { senseForeground, probeFocusedElement, sampleWatchThumbnail }
+    const probePointElement = (x: number, y: number, _target?: string): PointSecurityProbeResult | null => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+      try {
+        const ptHwnd = windowFromPoint({ x: Math.round(x), y: Math.round(y) })
+        if (!ptHwnd) return null
+        // GA_ROOT = 2 resolves the owning top-level window for the control at (x, y).
+        const rootHwnd = getAncestor(ptHwnd, 2) || ptHwnd
+        const parentHwnd = getParent(ptHwnd)
+        const pidOut: [number] = [0]
+        getWindowThreadProcessId(rootHwnd, pidOut)
+        const pid = pidOut[0]
+        const exePath = readProcessFullPath(pid)
+        const processName = readProcessBasename(pid)
+        const windowTitle = readWindowTitle(rootHwnd)
+        const className = readClassName(ptHwnd)
+        const rootClassName = readClassName(rootHwnd)
+        const effectiveClass = className || rootClassName
+        const isPasswordStyle = /edit/iu.test(className) && (Number(getWindowLongW(ptHwnd, -16)) & 0x0020) !== 0
+        const elementName = isPasswordStyle ? '' : readWindowTitle(ptHwnd)
+        const parentName = parentHwnd && parentHwnd !== rootHwnd ? readWindowTitle(parentHwnd) : ''
+        const windowIdRaw = typeof rootHwnd === 'bigint' ? String(rootHwnd) : undefined
+        const passwordCheckUncertain = isUncertainPasswordFocusClass(className) || isUncertainPasswordFocusClass(rootClassName)
+        return {
+          safe: true,
+          ...(windowIdRaw ? { windowId: windowIdRaw } : {}),
+          ...(pid > 0 ? { pid } : {}),
+          ...(exePath ? { exePath } : {}),
+          ...(processName ? { processName } : {}),
+          ...(windowTitle ? { windowTitle } : {}),
+          ...(effectiveClass ? { className: effectiveClass } : {}),
+          ...(elementName ? { elementName } : {}),
+          ...(parentName ? { parentName } : {}),
+          ...(passwordCheckUncertain ? { passwordCheckUncertain: true } : {}),
+        }
+      } catch {
+        return null
+      }
+    }
+
+    const getWindowClassName = (hwnd: string): string | undefined => {
+      if (!/^[1-9][0-9]*$/u.test(hwnd)) return undefined
+      try {
+        const cls = readClassName(BigInt(hwnd))
+        return cls.length > 0 ? cls : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    const secureDesktopProbe = createWin32SecureDesktopProbe({
+      openInputDesktop: (flags, inherit, access) => openInputDesktop(flags, inherit, access),
+      closeDesktop: h => closeDesktop(h),
+      getLastError: () => Number(getLastError()),
+    })
+
+    cachedWin32NativeProbes = {
+      senseForeground,
+      probeFocusedElement,
+      probePointElement,
+      getWindowClassName,
+      isSecureDesktopActive: secureDesktopProbe.isSecureDesktopActive,
+      sampleWatchThumbnail,
+    }
     return cachedWin32NativeProbes
   } catch {
     cachedWin32NativeProbes = null

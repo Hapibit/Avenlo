@@ -17,6 +17,7 @@ import {
   anyCallActive,
   belongsToPet,
   busyMessage,
+  canShareWithPet,
   otherCallActive,
   resolveCallPhaseStatus,
   voiceOutputLevel,
@@ -82,6 +83,7 @@ export interface PetBridgeVoiceController {
   toggleVoiceReplyFromPrompt(generation: number, stopReason: string, promptText: string): Promise<void>
   startCall(event: Extract<PetDesktopEvent, { type: 'call-request' }>): Promise<void>
   callControl(event: Extract<PetDesktopEvent, { type: 'call-control' }>): Promise<void>
+  syncExternalCall(): void
   disposeCall(): Promise<void>
 }
 
@@ -100,7 +102,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
   let pttToggleActive = false
   const petIntent = { pet: true as const, ...(petId === undefined ? {} : { petId }) }
   const lostCall = (session: PetVoiceSession): boolean =>
-    session.snapshot.phase !== 'idle' && session.callOwner !== undefined && !belongsToPet(session, petId)
+    session.snapshot.phase !== 'idle' && !belongsToPet(session, petId)
   let pttSessionId: string | undefined
   let pttSessionUnsubscribe: (() => void) | undefined
   let ephemeralStartSeq = 0
@@ -133,13 +135,21 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
   let ephemeralRecorderStarting = false
   let micErrorHoldingBubble = false
 
-  /** 桌宠通话的稳定归属：明确 Session + 语音模块唯一客户端会话。 */
-  let activeCall: {
-    generation: number
-    sessionId: SessionId
-    session: PetVoiceSession
+  /** 桌宠通话的稳定归属：明确 Session + 语音模块唯一客户端会话（external=true 表示镜像普通聊天通话）。 */
+  type ActiveCallEntry = {
+    readonly external: boolean
+    readonly generation: number
+    readonly sessionId: SessionId
+    readonly session: PetVoiceSession
     unsubscribe: () => void
-  } | undefined
+    presentation: PetCallPresentation
+    text: string
+    muted: boolean | undefined
+  }
+  let activeCall: ActiveCallEntry | undefined
+  const matchesEntry = (entry: ActiveCallEntry, session: PetVoiceSession): boolean =>
+    entry.external ? canShareWithPet(session, petId) : belongsToPet(session, petId)
+  const callGeneration = (entry: ActiveCallEntry | undefined): number => getCurrentGeneration() ?? entry?.generation ?? 0
 
   const clearEphemeralStartUnwindTimer = (): void => {
     if (ephemeralStartUnwindTimer !== undefined) {
@@ -238,7 +248,7 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
   const callNotice = (call: PetCallPresentation, text: string, muted?: boolean): Promise<void> => {
     const currentCall = activeCall
     return desktop.notice({
-      generation: currentCall?.generation ?? getCurrentGeneration() ?? 0,
+      generation: callGeneration(currentCall),
       text: sanitizeNoticeText(text) || '...',
       call,
       ...(currentCall === undefined ? {} : { sessionId: String(currentCall.sessionId) }),
@@ -246,30 +256,125 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     }).catch(onError)
   }
 
-  const stopCall = async (state: 'ended' | 'failed', text: string): Promise<void> => {
+  const stopCall = async (state: 'ended' | 'failed', text: string, stopSession = true, awaitPendingFence = false): Promise<void> => {
     const currentCall = activeCall
     if (currentCall === undefined) return
     activeCall = undefined
     currentCall.unsubscribe()
     let stopError: unknown
-    try {
-      if (!lostCall(currentCall.session)) await currentCall.session.stop()
-    } catch (error) {
-      stopError = error
-      onError(error)
+    if (stopSession && matchesEntry(currentCall, currentCall.session)) {
+      try {
+        await currentCall.session.stop()
+      } catch (error) {
+        stopError = error
+        onError(error)
+      }
+    } else if (awaitPendingFence) {
+      const ownerFence = voice?.()?.stopFence
+      if (ownerFence?.state === 'pending') {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timedOut = new Promise<boolean>((resolve) => { timer = setTimeout(() => { resolve(true) }, 3000) })
+        try {
+          const didTimeout = await Promise.race([ownerFence.retry().then(() => false), timedOut])
+          if (didTimeout) stopError = new Error('pet: voice stop unconfirmed')
+        } catch (error) {
+          stopError = error
+          onError(error)
+        } finally {
+          clearTimeout(timer)
+        }
+      }
     }
     const fenceState = voice?.()?.stopFence?.state
     const unconfirmed = stopError !== undefined || (fenceState !== undefined && fenceState !== 'clear')
     if (!cancelled()) {
+      const gen = getCurrentGeneration() ?? currentCall.generation
+      void desktop.command({ kind: 'speaking', generation: gen, speaking: false, level: 0 }).catch(onError)
+      const externalId = voice?.()?.activeSessionId?.()
+      if (!unconfirmed && state === 'ended' && externalId !== undefined && externalId !== '' && externalId !== String(currentCall.sessionId)) {
+        if (syncExternalCall()) return
+      }
       const nextState: PetCallPresentation = unconfirmed ? 'failed' : state
       const rawNext = unconfirmed ? (t ? t('callStopUnconfirmed') : zh.callStopUnconfirmed) : text
       await desktop.notice({
-        generation: currentCall.generation,
+        generation: gen,
         text: sanitizeNoticeText(rawNext) || '...',
         call: nextState,
         sessionId: String(currentCall.sessionId),
       }).catch(onError)
     }
+  }
+
+  const attachCall = (entry: ActiveCallEntry): void => {
+    activeCall = entry
+    let sawConnecting = entry.external && entry.session.snapshot.phase === 'connecting'
+    let wasActive = entry.external && entry.session.snapshot.phase !== 'idle' && entry.session.snapshot.phase !== 'connecting'
+    let lastNoticeKey = ''
+    let previousLevel = 0
+    let previousSpeaking = false
+    const emitSpeakingLevel = (speaking: boolean, level: number): void => {
+      if (previousSpeaking === speaking && previousLevel === level) return
+      previousSpeaking = speaking
+      previousLevel = level
+      void desktop.command({ kind: 'speaking', generation: callGeneration(entry), speaking, level }).catch(onError)
+    }
+    entry.unsubscribe = entry.session.subscribe((state) => {
+      if (cancelled() || activeCall !== entry) return
+      if (state.phase !== 'idle' && !matchesEntry(entry, entry.session)) {
+        void stopCall('ended', '通话已结束。', false)
+        return
+      }
+      if (state.phase === 'idle') {
+        if (wasActive || sawConnecting) {
+          const detail = state.error
+          void stopCall(detail ? 'failed' : 'ended', detail ? `通话失败：${detail}` : '通话已结束。', false, detail === undefined)
+        }
+        return
+      }
+      if (state.phase === 'error') {
+        void stopCall('failed', `通话失败：${state.error ?? '语音服务错误'}`, !entry.external)
+        return
+      }
+      if (state.phase === 'connecting') {
+        sawConnecting = true
+        emitSpeakingLevel(false, 0)
+        const key = `connecting:${String(state.muted)}`
+        if (lastNoticeKey === key) return
+        lastNoticeKey = key
+        entry.presentation = 'connecting'
+        entry.text = '正在接通语音…'
+        entry.muted = state.muted
+        void callNotice('connecting', entry.text, state.muted)
+        return
+      }
+      wasActive = true
+      const speakingPhase = state.phase === 'speaking'
+      const level = voiceOutputLevel(state)
+      emitSpeakingLevel(speakingPhase, level)
+      const key = `${state.phase}:${speakingPhase ? '1' : '0'}:${String(state.muted)}`
+      if (key === lastNoticeKey) return
+      lastNoticeKey = key
+      const label = resolveCallPhaseStatus(speakingPhase, state.phase, t, state.muted)
+      entry.presentation = speakingPhase ? 'speaking' : 'connected'
+      entry.text = label
+      entry.muted = state.muted
+      void callNotice(entry.presentation, label, state.muted)
+    })
+  }
+
+  const syncExternalCall = (): boolean => {
+    if (petId !== undefined || activeCall !== undefined || cancelled()) return false
+    const control = voice?.()
+    const externalId = control?.activeSessionId?.()
+    if (control === undefined || externalId === undefined || externalId === '') return false
+    const session = control.sessionOf(externalId)
+    if (session.snapshot.phase === 'idle' || session.snapshot.phase === 'error' || session.callOwner !== 'chat') return false
+    const generation = getCurrentGeneration() ?? 0
+    attachCall({
+      external: true, generation, sessionId: externalId as SessionId, session, unsubscribe: () => {},
+      presentation: 'connecting', text: '正在接通语音…', muted: session.snapshot.muted,
+    })
+    return true
   }
 
   const startCall = async (event: Extract<PetDesktopEvent, { type: 'call-request' }>): Promise<void> => {
@@ -279,6 +384,8 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
       await desktop.notice({ generation: event.generation, text: '语音模块尚未接通。', call: 'failed' }).catch(onError)
       return
     }
+    syncExternalCall()
+    if (activeCall?.external) return
     if (otherCallActive(control, petId)) {
       await desktop.notice({ generation: event.generation, text: busyMessage(t), call: 'failed' }).catch(onError)
       return
@@ -297,77 +404,47 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     }
     const session = control.sessionOf(String(sessionId))
     if (cancelled() || getCurrentGeneration() !== event.generation) return
-    if (otherCallActive(control, petId) || (session.snapshot.phase !== 'idle' && !belongsToPet(session, petId))) {
+    if (
+      otherCallActive(control, petId)
+      || (session.snapshot.phase !== 'idle' && !canShareWithPet(session, petId))
+    ) {
       await desktop.notice({ generation: event.generation, text: busyMessage(t), call: 'failed' }).catch(onError)
       return
     }
-    const entry = { generation: event.generation, sessionId, session, unsubscribe: () => {} }
-    activeCall = entry
-    let sawConnecting = false
-    let wasActive = false
-    let lastNoticeKey = ''
-    let previousLevel = 0
-    entry.unsubscribe = session.subscribe((state) => {
-      if (cancelled() || activeCall !== entry) return
-      if (lostCall(session)) {
-        void stopCall('ended', '通话已结束。')
-        return
-      }
-      if (state.phase === 'idle') {
-        if (wasActive) {
-          void stopCall('ended', '通话已结束。')
-        } else if (sawConnecting) {
-          const detail = state.error
-          void stopCall(detail ? 'failed' : 'ended', detail ? `通话失败：${detail}` : '通话已结束。')
-        }
-        return
-      }
-      if (state.phase === 'error') {
-        void stopCall('failed', `通话失败：${state.error ?? '语音服务错误'}`)
-        return
-      }
-      if (state.phase === 'connecting') {
-        sawConnecting = true
-        const key = `connecting:${String(state.muted)}`
-        if (lastNoticeKey === key) return
-        lastNoticeKey = key
-        void callNotice('connecting', '正在接通语音…', state.muted)
-        return
-      }
-      wasActive = true
-      const level = voiceOutputLevel(state)
-      const speaking = level > 0
-      if (previousLevel !== level) {
-        previousLevel = level
-        void desktop.command({ kind: 'speaking', generation: event.generation, speaking, level }).catch(onError)
-      }
-      const key = `${state.phase}:${speaking ? '1' : '0'}:${String(state.muted)}`
-      if (key === lastNoticeKey) return
-      lastNoticeKey = key
-      const label = resolveCallPhaseStatus(speaking, state.phase, t)
-      void callNotice(speaking ? 'speaking' : 'connected', label, state.muted)
-    })
+    if (session.snapshot.phase !== 'idle' && session.callOwner === 'chat') {
+      syncExternalCall()
+      return
+    }
+    const entry: ActiveCallEntry = {
+      external: false, generation: event.generation, sessionId, session, unsubscribe: () => {},
+      presentation: 'connecting', text: '正在接通语音…', muted: undefined,
+    }
+    attachCall(entry)
     try {
       await session.start(petIntent)
       if (activeCall === entry && session.snapshot.phase === 'idle') {
         const errText = session.snapshot.error
-        await stopCall(errText ? 'failed' : 'ended', errText ? `通话失败：${errText}` : '通话已结束。')
+        await stopCall(errText ? 'failed' : 'ended', errText ? `通话失败：${errText}` : '通话已结束。', false)
       }
     } catch (error) {
-      if (activeCall === entry) await stopCall('failed', `通话失败：${error instanceof Error ? error.message : String(error)}`)
+      if (activeCall === entry) await stopCall('failed', `通话失败：${error instanceof Error ? error.message : String(error)}`, true)
     }
   }
 
   const callControl = async (event: Extract<PetDesktopEvent, { type: 'call-control' }>): Promise<void> => {
     const currentCall = activeCall
-    if (currentCall === undefined || lostCall(currentCall.session)) {
+    if (currentCall === undefined || (currentCall.session.snapshot.phase !== 'idle' && !matchesEntry(currentCall, currentCall.session))) {
       await desktop.notice({ generation: event.generation, text: '当前没有进行中的通话。', call: 'ended' }).catch(onError)
       return
     }
-    if (event.action === 'hangup') { await stopCall('ended', '通话已结束。'); return }
+    if (event.action === 'hangup') { await stopCall('ended', '通话已结束。', true); return }
     if (event.action === 'mute') { currentCall.session.toggleMute(); return }
+    const prevPresentation = currentCall.presentation
+    const prevText = currentCall.text
     currentCall.session.interrupt()
-    await callNotice('connected', '已打断当前语音。')
+    if (activeCall === currentCall && currentCall.presentation === prevPresentation && currentCall.text === prevText) {
+      await callNotice(currentCall.presentation, currentCall.text, currentCall.muted)
+    }
   }
 
   const sendEphemeralText = async (
@@ -964,11 +1041,19 @@ export function createPetBridgeVoiceController(host: PetBridgeVoiceHost): PetBri
     },
     startCall,
     callControl,
+    syncExternalCall: () => { syncExternalCall() },
     async disposeCall() {
+      clearPttSessionWatch()
+      pttToggleActive = false
+      pttSessionId = undefined
       const call = activeCall
       activeCall = undefined
       call?.unsubscribe()
-      if (call !== undefined && !lostCall(call.session)) {
+      if (call === undefined) return
+      if (!cancelled()) {
+        void desktop.command({ kind: 'speaking', generation: callGeneration(call), speaking: false, level: 0 }).catch(onError)
+      }
+      if (!call.external && matchesEntry(call, call.session)) {
         try {
           await call.session.stop()
         } catch (error) {

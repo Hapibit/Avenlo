@@ -1,11 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { initialState, parseState } from '../src/state.ts'
 import { resolveLimits } from '../src/config.ts'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload, writePetStatePayload } from '../src/store-runtime-views.ts'
 import type { PetId } from '../src/types.ts'
 
 const roots: string[] = [], stores: PetStore[] = []
@@ -13,6 +15,7 @@ const legacyId = brandString<PetId>('avenlo-pet')
 const signal = () => new AbortController().signal
 afterEach(async () => {
   for (const store of stores.splice(0)) await store.close()
+  closeAllPetCoreDbs()
   for (const root of roots.splice(0)) {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-pet-size-')) throw new Error('unsafe fixture cleanup')
     await rm(root, { recursive: true, force: true })
@@ -20,7 +23,7 @@ afterEach(async () => {
 })
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-pet-size-')); roots.push(root)
-  const path = join(root, 'pet.json')
+  const path = join(root, 'avenlo-core.sqlite')
   const open = async () => { const store = await PetStore.open(path); stores.push(store); return store }
   return { path, open }
 }
@@ -40,14 +43,15 @@ it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '462'])(
     expect(() => parseState({ ...state, profile: { ...state.profile, sizePx } }, resolveLimits({}))).toThrow(/profile/)
   },
 )
-it.each([1, 2])('reads missing sizePx from legacy format %i without resizing or rewriting the pet', async (format) => {
+it('reads missing sizePx from format 2 state in avenlo-core.sqlite without resizing or rewriting the pet', async () => {
   const { path, open } = await fixture(), old = oldState()
-  const raw = Buffer.from(JSON.stringify(format === 1 ? old : { format: 2, revision: 3, pets: { [legacyId]: old } }))
-  await writeFile(path, raw)
+  const raw = JSON.stringify({ format: 2, revision: 3, pets: { [legacyId]: old } })
+  const db = openPetCoreDb(path)
+  writePetStatePayload(db, 3, raw)
+  db.close()
   const store = await open()
   expect(store.view()).toMatchObject({ revision: 8, profile: { sizePx: 269 }, placement: old.placement })
-  if (format === 1) expect(await readFile(`${path}.format1.bak`)).toEqual(raw)
-  else expect(await readFile(path)).toEqual(raw)
+  expect(readPetStatePayload(openPetCoreDb(path))).toBe(raw)
 })
 it('retains configured width across runtime resizing, reopen and adding another pet', async () => {
   const { path, open } = await fixture(), store = await open()
@@ -59,6 +63,7 @@ it('retains configured width across runtime resizing, reopen and adding another 
   await store.close()
   const reopened = await open()
   expect(reopened.view()).toMatchObject({ profile: { sizePx: 462 }, placement: { width: 150, height: 150 } })
-  const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+  const raw = readPetStatePayload(openPetCoreDb(path))
+  const disk: unknown = JSON.parse(raw ?? '{}')
   expect(disk).toHaveProperty(['pets', legacyId, 'profile', 'sizePx'], 462)
 })

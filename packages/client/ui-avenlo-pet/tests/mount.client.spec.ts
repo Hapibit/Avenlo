@@ -225,10 +225,33 @@ async function multiFixture() {
     subscribe: (listener: () => void) => { sessionListeners.add(listener); return () => { sessionListeners.delete(listener) } },
   }
   ctx.provide('sessions', { create, list: sessionList } as never)
+  const voiceListeners = new Set<(state: { phase: string }) => void>()
+  let voiceState: { phase: string } = { phase: 'idle' }
+  const setVoiceState = (next: { phase: string }) => {
+    voiceState = next
+    for (const listener of voiceListeners) listener(voiceState)
+  }
   const voiceSession = {
-    snapshot: { phase: 'idle' },
-    subscribe: vi.fn((listener: (state: { phase: string }) => void) => { listener({ phase: 'idle' }); return () => {} }),
-    start: vi.fn(async () => {}), stop: vi.fn(async () => {}), interrupt: vi.fn(), toggleMute: vi.fn(),
+    callOwner: 'chat' as 'chat' | 'skydive' | 'pet' | undefined,
+    petCallId: undefined as string | undefined,
+    get snapshot() { return voiceState },
+    subscribe: vi.fn((listener: (state: { phase: string }) => void) => {
+      voiceListeners.add(listener)
+      listener(voiceState)
+      return () => { voiceListeners.delete(listener) }
+    }),
+    start: vi.fn(async (intent?: { pet?: true; petId?: string }) => {
+      voiceSession.callOwner = intent?.pet ? 'pet' : 'chat'
+      voiceSession.petCallId = intent?.pet ? intent.petId : undefined
+      setVoiceState({ phase: 'listening' })
+    }),
+    stop: vi.fn(async () => {
+      voiceSession.callOwner = 'chat'
+      voiceSession.petCallId = undefined
+      setVoiceState({ phase: 'idle' })
+    }),
+    interrupt: vi.fn(),
+    toggleMute: vi.fn(),
   }
   let fenceState: 'clear' | 'pending' | 'unknown' = 'clear'
   const stopFence = {
@@ -2356,6 +2379,34 @@ it('queries document-relative voice settings for PTT, blocks missing key when no
     })
   } finally {
     vi.unstubAllGlobals()
+    await f.ctx.fiber.dispose()
+  }
+})
+
+it('P1-6: retryCollection clears pre-activation desktopError and restarts a bridge that failed desktop.open', async () => {
+  const f = await multiFixture()
+  f.failOpen.add('pet-cat')
+  try {
+    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountPetUi(ctx, [], f.desktop) })
+    await fiber; await flush()
+    expect(f.desktopError()).toBe(true)
+
+    // Activate alpha; cat still failed pre-activation so desktopError remains true.
+    f.emit({ type: 'ready', petId: 'avenlo-pet', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', petId: 'avenlo-pet', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', petId: 'avenlo-pet', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+    expect(f.desktopError()).toBe(true)
+
+    // Fix native open failure and click retryCollection -> clears desktopError and retries cat cleanly.
+    f.failOpen.delete('pet-cat')
+    const catOpensBefore = vi.mocked(f.desktop.open).mock.calls.filter(([req]) => req.petId === 'pet-cat').length
+    f.retryCollection()
+    await flush()
+    expect(f.desktopError()).toBe(false)
+    const catOpensAfter = vi.mocked(f.desktop.open).mock.calls.filter(([req]) => req.petId === 'pet-cat').length
+    expect(catOpensAfter).toBeGreaterThan(catOpensBefore)
+    await fiber.dispose()
+  } finally {
     await f.ctx.fiber.dispose()
   }
 })

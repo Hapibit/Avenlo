@@ -42,7 +42,7 @@ export interface WebRtcDialCallbacks {
   readonly onInputLevel: (level: number) => void
   readonly onOutputLevel: (level: number) => void
   readonly onPlaybackIdle?: () => void
-  readonly onVideoTelemetry: (telemetry: LiveVideoTelemetry) => void
+  readonly onVideoTelemetry?: (telemetry: LiveVideoTelemetry) => void
   readonly onMicrophoneEnded: (reason: string) => void
   readonly onMicrophoneMuted: (muted: boolean) => void
   readonly onScreenShareEnded: (reason: string) => void
@@ -87,7 +87,7 @@ export async function dialAliyunWebRtcCall(cb: WebRtcDialCallbacks): Promise<Web
     cb.bindLiveCall(call)
     const traceCall = shortTraceCallId(call.callId)
     console.info(
-      `[avenlo-voice] trace call=${traceCall} turn=0 mode=webrtc-h264 stage=dial_click ts=${cb.dialStart} hasH264=${prepared.hasH264Video}`,
+      `[avenlo-voice] trace call=${traceCall} turn=0 mode=webrtc stage=dial_click ts=${cb.dialStart} offerH264=${prepared.hasH264Video}`,
     )
     handedToPeer = true
     const peer = await prepared.complete({
@@ -102,7 +102,7 @@ export async function dialAliyunWebRtcCall(cb: WebRtcDialCallbacks): Promise<Web
       onInputLevel: cb.onInputLevel,
       onOutputLevel: cb.onOutputLevel,
       ...(cb.onPlaybackIdle ? { onPlaybackIdle: cb.onPlaybackIdle } : {}),
-      onVideoTelemetry: cb.onVideoTelemetry,
+      ...(cb.onVideoTelemetry ? { onVideoTelemetry: cb.onVideoTelemetry } : {}),
       onMicrophoneEnded: cb.onMicrophoneEnded,
       onMicrophoneMuted: cb.onMicrophoneMuted,
       onScreenShareEnded: cb.onScreenShareEnded,

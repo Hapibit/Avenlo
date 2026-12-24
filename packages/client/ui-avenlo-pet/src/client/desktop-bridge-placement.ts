@@ -44,6 +44,7 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
   let placementWriting = false
   let placementRevision = 0
   let nativePlacement: { key: string; revision?: number } | undefined
+  let preservedDragOriginKey: string | undefined
   let appliedPlacementKey = ''
   let openingPlacementKey = ''
   let placementOpening = false
@@ -69,23 +70,28 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
   const flushPlacement = async (): Promise<void> => {
     if (placementWriting) return
     placementWriting = true
+    let failed = false
+    let failedOriginKey: string | undefined
     try {
       while (!cancelled() && placementPending !== undefined) {
         const pending = placementPending
         placementPending = undefined
         const view = getView()
         if (view === undefined || pending.generation !== view.renderer.generation) continue
+        failedOriginKey = requestedKey(view)
         const result = await remote.configure({ placement: pending.bounds }, Math.max(view.revision, placementRevision), lifetimeSignal)
         placementRevision = Math.max(placementRevision, result.revision)
         if (nativePlacement?.key === placementKey(pending.bounds)) nativePlacement.revision = result.revision
       }
     } catch (error) {
+      failed = true
+      preservedDragOriginKey = failedOriginKey
       nativePlacement = undefined
       placementPending = undefined
       fail(error)
     } finally {
       placementWriting = false
-      syncPlacement()
+      if (!failed) syncPlacement()
     }
   }
 
@@ -137,6 +143,13 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
     }
     const placement = requestedBounds(frame)
     const key = requestedKey(frame)
+    if (preservedDragOriginKey !== undefined) {
+      if (key === preservedDragOriginKey) {
+        queuedOpen = undefined
+        return
+      }
+      preservedDragOriginKey = undefined
+    }
     if (key === appliedPlacementKey || key === openingPlacementKey) {
       queuedOpen = undefined
       return
@@ -159,6 +172,7 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
     const key = placementKey(event.bounds)
     if (key === placementKey(frame.placement) || key === nativePlacement?.key) return
     appliedPlacementKey = requestedKey({ ...frame, placement: event.bounds })
+    preservedDragOriginKey = undefined
     queuedOpen = undefined
     nativePlacement = { key }
     placementPending = { generation: event.generation, bounds: event.bounds }
@@ -170,6 +184,7 @@ export function createPetBridgePlacementController(host: PetBridgePlacementHost)
     openingPlacementKey = ''
     queuedOpen = undefined
     nativePlacement = undefined
+    preservedDragOriginKey = undefined
   }
 
   return {

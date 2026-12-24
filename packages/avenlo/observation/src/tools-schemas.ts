@@ -9,9 +9,8 @@ import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-computer-use'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
-import type { InferValue, ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { InferValue, ParameterPropertySpec, ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { assertLiveRootAgent } from './consent.ts'
-import type { SkydiveLineStream } from './skydive-line-stream.ts'
 import { pickDefined } from './internal-utils.ts'
 import {
   assertNoUnknownObsKeys,
@@ -113,6 +112,26 @@ interface OptionalObservationServiceReader {
   get(name: string, strict?: boolean): unknown
 }
 
+interface RawObservationToolDeferralService {
+  registerAgentTool(
+    agent: Agent,
+    definition: ToolDefinition,
+    options?: {
+      readonly category?: string
+      readonly keywords?: readonly string[]
+      readonly eager?: boolean
+    },
+  ): unknown
+}
+
+function isRawObservationToolDeferralService(value: unknown): value is RawObservationToolDeferralService {
+  return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
+}
+
+function isDisposerFn(value: unknown): value is () => void {
+  return typeof value === 'function'
+}
+
 /**
  * Inspect whether `ctx` exposes the optional `avenloToolDeferral` service.
  * @param ctx - Host plugin or agent Cordis context.
@@ -121,15 +140,11 @@ interface OptionalObservationServiceReader {
 export function peekObservationToolDeferral(ctx: Context): OptionalObservationToolDeferralService | undefined {
   const reader: OptionalObservationServiceReader = ctx
   const raw = reader.get('avenloToolDeferral')
-  if (typeof raw !== 'object' || raw === null) return undefined
-  const registerFn: unknown = Reflect.get(raw, 'registerAgentTool')
-  if (typeof registerFn !== 'function') return undefined
+  if (!isRawObservationToolDeferralService(raw)) return undefined
   return {
     registerAgentTool: (agent, definition, options) => {
-      const disposer: unknown = Reflect.apply(registerFn, raw, [agent, definition, options])
-      return typeof disposer === 'function'
-        ? () => { Reflect.apply(disposer, undefined, []) }
-        : () => {}
+      const disposer = raw.registerAgentTool(agent, definition, options)
+      return isDisposerFn(disposer) ? () => { disposer() } : () => {}
     },
   }
 }
@@ -333,7 +348,7 @@ export interface ObservationToolControllerContract {
     signal: AbortSignal,
     callId?: string,
     beforeInput?: () => void,
-    actionSource?: 'voice-reflex' | 'omni' | 'model-tool' | 'stream',
+    actionSource?: 'voice-reflex' | 'omni' | 'model-tool',
   ): Promise<{ readonly receipt: ObservationControlReceipt; readonly screenshotRef?: ImageAttachmentRef }>
   /** Publish a click-through visual coach annotation without OS input. */
   publishVisualAnnotation?(agent: Agent, args: Readonly<Record<string, unknown>>): Record<string, unknown>
@@ -387,151 +402,65 @@ export interface ObservationToolControllerContract {
 }
 
 const ANNOTATE_ONLY_PARAMETERS = {
-  annotation_shape: {
-    type: 'string',
-    enum: ['circle', 'arrow', 'box', 'step_pin'],
-    description: '仅 annotate 动作使用：屏幕点击穿透标注形状（圆圈、箭头、高亮框或步骤标号）。',
-  },
-  annotation_accent: {
-    type: 'string',
-    enum: ['sky', 'amber', 'emerald', 'rose'],
-    description: '仅 annotate 动作使用：标注高亮色。',
-  },
-  annotation_step: {
-    type: 'number',
-    description: '仅 annotate 动作使用：步骤序号（1–9）。',
-  },
-  annotation_note: {
-    type: 'string',
-    description: '仅 annotate 动作使用：简短指引文字（最多 80 字）。',
-  },
-  from_x: {
-    type: 'number',
-    description: '仅 annotate(shape="arrow") 使用：箭头起点横坐标。',
-  },
-  from_y: {
-    type: 'number',
-    description: '仅 annotate(shape="arrow") 使用：箭头起点纵坐标。',
-  },
+  annotation_shape: { type: 'string', enum: ['circle', 'arrow', 'box', 'step_pin'], description: 'annotate：点击穿透标注形状。' },
+  annotation_accent: { type: 'string', enum: ['sky', 'amber', 'emerald', 'rose'], description: 'annotate：标注高亮色。' },
+  annotation_step: { type: 'number', description: 'annotate：步骤序号（1–9）。' },
+  annotation_note: { type: 'string', description: 'annotate：简短指引文字（<=80 字）。' },
+  from_x: { type: 'number', description: 'annotate(arrow) 起点 X。' },
+  from_y: { type: 'number', description: 'annotate(arrow) 起点 Y。' },
 } as const
 
 const ATOMIC_ACT_SHARED_PARAMETERS = {
-  target: {
-    type: 'string',
-    description: '目标窗口标题、进程名或 "screen"（默认 "screen"；传入 element_id 时默认继承其所属窗口目标）。',
-  },
-  element_id: {
-    type: 'string',
-    description: '最近一次 avenlo_observe_screen(include_ui_tree=true) 返回的控件编号（如 "e3"）；自动解析坐标或 UIA 选择器。',
-  },
-  element_token: {
-    type: 'string',
-    description: '由 @trycua/cua-driver 快照返回的实时元素句柄令牌。',
-  },
-  snapshot_id: {
-    type: 'string',
-    description: '与 element_token 绑定的 UIA 快照标识符。',
-  },
-  from_zoom: {
-    type: 'boolean',
-    description: '坐标是否来自 avenlo_observe_zoom 的局部放大区域图像。',
-  },
-  zoom_id: {
-    type: 'string',
-    description: '与 avenlo_observe_zoom 返回结果绑定的局部放大几何标识 zoomId。',
-  },
-  delivery_mode: {
-    type: 'string',
-    enum: ['background', 'foreground'],
-    description: '投递模式：Windows 默认 "foreground" 直接落点；如需不抢占焦点可显式设为 "background"。',
-  },
-  x: {
-    type: 'number',
-    description: 'click、double_click、triple_click、hover、drag 起点或定点 scroll 动作的横坐标。',
-  },
-  y: {
-    type: 'number',
-    description: 'click、double_click、triple_click、hover、drag 起点或定点 scroll 动作的纵坐标。',
-  },
-  to_x: {
-    type: 'number',
-    description: 'drag 动作的终点横坐标。',
-  },
-  to_y: {
-    type: 'number',
-    description: 'drag 动作的终点纵坐标。',
-  },
-  coordinate_space: {
-    type: 'string',
-    enum: ['screen', 'image'],
-    description: '输入坐标所在坐标系：默认 "screen"（物理屏幕坐标，对应 UIA bounds/center）；若使用截图 PNG 像素坐标须显式设为 "image"。',
-  },
-  button: {
-    type: 'string',
-    enum: ['left', 'right', 'middle'],
-    description: 'click、double_click、triple_click 或 drag 动作的鼠标按键，默认 left。',
-  },
-  delta_x: {
-    type: 'number',
-    description: 'scroll 动作的水平滚轮格数（每格 120 单位）。',
-  },
-  delta_y: {
-    type: 'number',
-    description: 'scroll 动作的垂直滚轮格数（正数向上，负数向下，每格 120 单位）。',
-  },
-  text: {
-    type: 'string',
-    description: 'type_text 动作输入文本（Unicode SendInput）或 set_value 动作写入 UIA ValuePattern 的文本（严禁写入密码框与只读框）。',
-  },
-  key: {
-    type: 'string',
-    description: 'press_key 动作要按下的按键名称。',
-  },
-  keys: {
-    type: 'array',
-    items: { type: 'string' },
-    description: 'hotkey 动作按顺序按下并反向原子释放的 1–5 个按键数组（如 ["Ctrl", "Shift", "S"]）。',
-  },
-  url: {
-    type: 'string',
-    description: 'open_url 动作在用户默认浏览器中打开的公网 https:// 网址（例如搜索或网页应用）。',
-  },
-  duration_ms: {
-    type: 'integer',
-    description: 'wait 动作的等待毫秒数（整数 50..5000，支持随时中断）。',
-  },
-  automation_id: {
-    type: 'string',
-    description: 'invoke_element / set_value 动作目标控件的 UIA AutomationId（<= 120 字符）。',
-  },
-  name: {
-    type: 'string',
-    description: 'invoke_element / set_value 动作目标控件的可访问名称（<= 120 字符）。',
-  },
-  control_type: {
-    type: 'string',
-    description: 'invoke_element / set_value 动作可选控件角色过滤（如 "button"、"edit"、"checkbox"）。',
-  },
-  pattern: {
-    type: 'string',
-    enum: ['invoke', 'toggle', 'select', 'expand'],
-    description: 'invoke_element 动作显式指定的 UIA 交互 Pattern（invoke / toggle / select / expand）。',
-  },
+  target: { type: 'string', description: '目标窗口标题、进程名或 "screen"（默认 "screen"，传 element_id 时默认继承其窗口）。' },
+  element_id: { type: 'string', description: '最近一次 uiTree 的控件编号（如 "e3"），自动解析坐标或 UIA 选择器。' },
+  element_token: { type: 'string', description: 'cua-driver 快照返回的实时元素句柄令牌。' },
+  snapshot_id: { type: 'string', description: '与 element_token 绑定的 UIA 快照 ID。' },
+  from_zoom: { type: 'boolean', description: '坐标是否来自 avenlo_observe_zoom 局部放大图。' },
+  zoom_id: { type: 'string', description: 'avenlo_observe_zoom 返回的局部放大标识 zoomId。' },
+  delivery_mode: { type: 'string', enum: ['background', 'foreground'], description: '投递模式：Windows 默认 "foreground"；不抢焦点可设为 "background"。' },
+  x: { type: 'number', description: 'click/hover/drag 起点或 scroll 横坐标。' },
+  y: { type: 'number', description: 'click/hover/drag 起点或 scroll 纵坐标。' },
+  to_x: { type: 'number', description: 'drag 终点横坐标。' },
+  to_y: { type: 'number', description: 'drag 终点纵坐标。' },
+  coordinate_space: { type: 'string', enum: ['screen', 'image'], description: '坐标系：默认 "screen"（物理屏幕/UIA）；截图 PNG 像素须传 "image"。' },
+  button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标按键，默认 left。' },
+  delta_x: { type: 'number', description: 'scroll 水平滚轮格数（每格 120）。' },
+  delta_y: { type: 'number', description: 'scroll 垂直滚轮格数（正上负下，每格 120）。' },
+  text: { type: 'string', description: 'type_text 输入或 set_value 写入 UIA 的文本。' },
+  key: { type: 'string', description: 'press_key 按键名。' },
+  keys: { type: 'array', items: { type: 'string' }, description: 'hotkey 顺序按下并反向释放的 1–5 个按键（如 ["Ctrl","Shift","S"]）。' },
+  url: { type: 'string', description: 'open_url 在默认浏览器打开的公网 https:// 网址。' },
+  duration_ms: { type: 'integer', description: 'wait 等待毫秒数（整数 50..5000，可中断）。' },
+  automation_id: { type: 'string', description: 'invoke_element / set_value 目标 UIA AutomationId（<=120 字符）。' },
+  name: { type: 'string', description: 'invoke_element / set_value 目标可访问名称（<=120 字符）。' },
+  control_type: { type: 'string', description: 'invoke_element / set_value 控件角色过滤（如 "button"、"edit"）。' },
+  pattern: { type: 'string', enum: ['invoke', 'toggle', 'select', 'expand'], description: 'invoke_element 指定的 UIA 交互 Pattern。' },
 } as const
+
+type WithoutDescription<T extends Record<string, ParameterPropertySpec>> = { [K in keyof T]: Omit<T[K], 'description'> }
+
+function stripParameterDescriptions<const T extends Record<string, ParameterPropertySpec>>(params: T): WithoutDescription<T> {
+  const out: Record<string, Omit<ParameterPropertySpec, 'description'>> = {}
+  for (const [key, spec] of Object.entries(params)) {
+    const { description: _omitted, ...rest } = spec
+    out[key] = rest
+  }
+  return out as WithoutDescription<T>
+}
+
+const ATOMIC_ACT_STEP_PARAMETERS = stripParameterDescriptions(ATOMIC_ACT_SHARED_PARAMETERS)
 
 /**
  * Construct all enabled observation tool definitions bound to `rootAgent`, `controller`, and `lifetime`.
  * @param rootAgent - Owning live root Agent scope.
  * @param controller - Host observation controller handling consent, caching, and dispatch.
  * @param lifetime - Host plugin lifetime abort signal.
- * @param lines - Only the active Skydive bundle may offer a line planner.
  * @returns Array of registered {@link ToolDefinition} objects.
  */
 export function buildObservationToolDefinitions(
   rootAgent: Agent,
   controller: ObservationToolControllerContract,
   lifetime: AbortSignal,
-  lines?: SkydiveLineStream,
 ): ToolDefinition[] {
   const verifyCaller = (caller: Agent | undefined, signal: AbortSignal): { caller: Agent; signal: AbortSignal } => {
     const verified = assertLiveRootAgent(rootAgent.ctx, caller, rootAgent)
@@ -583,7 +512,7 @@ export function buildObservationToolDefinitions(
         },
         include_screenshot: {
           type: 'boolean',
-          description: '当底层提供方支持截图且当前模型支持图像输入时，是否通过附件服务保存并附带 PNG 截图。',
+          description: '当底层提供方支持截图且当前模型支持图像输入时，是否通过附件服务保存并附带截图（Skydive 模式下自动缩放为符合视觉 token 预算的 JPEG）。',
         },
         include_ui_tree: {
           type: 'boolean',
@@ -592,7 +521,7 @@ export function buildObservationToolDefinitions(
         detail: {
           type: 'string',
           enum: ['standard', 'high'],
-          description: '截图分辨率档位：默认 "standard"（长边不超过 1568px）；需要辨认小字或精细细节时设为 "high"（最高 4096px）。',
+          description: '截图分辨率档位：默认 "standard"（长边不超过 1568px）；非 Skydive 场景需要辨认小字或精细细节时设为 "high"（最高 4096px）。Skydive 控屏模式下所有截图均自动缩放以符合视觉 token 预算；如需辨认小字请改用 avenlo_observe_zoom 截取 ≤1280×960 的局部区域。',
         },
         ui_query: {
           type: 'string',
@@ -623,7 +552,6 @@ export function buildObservationToolDefinitions(
           args.detail,
           resolveObsStringAlias(raw, 'ui_query', 'uiQuery'),
           resolveObsBoolAlias(raw, 'annotate_som', 'annotateSom'),
-          ...(exec.parent && lines?.allowsChild(exec) ? [{ requireReference: true }] as const : []),
         )
         const payload = {
           ...out.snapshot,
@@ -646,10 +574,10 @@ export function buildObservationToolDefinitions(
         defineTool({
           name: 'avenlo_observe_zoom',
           description:
-            '对已授权窗口截图中的矩形区域执行原生分辨率局部放大采样（zoom），返回裁剪 PNG 图像与缩放几何信息；'
+            '对已授权窗口截图中的矩形区域执行原生分辨率局部放大采样（zoom），返回裁剪图像（小区域保持无损 PNG，超出视觉 token 预算时自动缩放为 JPEG）与缩放几何信息；'
             + (controller.supportsControlActions()
-              ? '随后可在 avenlo_observe_act 或 avenlo_observe_ptc（gui.act(...)）中传入 from_zoom=true 精准回映射点击坐标。'
-              : '当前未开启电脑控制时仅用于只读放大观察（开启电脑控制后可在 avenlo_observe_act 或 avenlo_observe_ptc 中传入 from_zoom=true 回映射坐标）。'),
+              ? '随后可在 avenlo_observe_act 或非 Skydive 场景下的 avenlo_observe_ptc（gui.act(...)）中传入 from_zoom=true 精准回映射点击坐标。'
+              : '当前未开启电脑控制时仅用于只读放大观察（开启电脑控制后可在 avenlo_observe_act 或非 Skydive 场景下的 avenlo_observe_ptc 中传入 from_zoom=true 回映射坐标）。'),
           planAccess: 'read',
           parameters: {
             target: { type: 'string', description: '目标窗口标题、进程名或 pid:<id>。' },
@@ -709,61 +637,37 @@ export function buildObservationToolDefinitions(
         defineTool({
           name: 'avenlo_observe_act',
           description:
-            '执行点击、双击、三击、悬停、拖拽、滚轮、Unicode 文本输入、单键、原子组合键、'
-            + 'UIA 语义直调/安全填值（invoke_element / set_value）、点击穿透标注（annotate）、有界等待（wait）或 1–6 步原子批量宏（batch）。'
-            + '支持传入最近一次 uiTree 的 element_id 直达元素；默认坐标系为物理屏幕 "screen"，若用截图像素必须显式传 coordinate_space="image"。'
-            + '可传 dryRun=true 先在桌面高亮标注靶心预演而不落真点击，或通过 mouseSpeed（"instant" | "fast" | "natural"）调节鼠标移动速度档位。计划模式下仅允许 annotate。'
+            '执行键鼠操作、UIA 语义直调/填值（invoke_element / set_value）、点击穿透标注（annotate）、等待（wait）或 1–6 步批量宏（batch）。'
+            + '支持 element_id 直达元素；默认物理屏幕坐标 "screen"，截图像素需传 coordinate_space="image"；支持 dryRun 预演与 mouseSpeed 调速；计划模式仅允许 annotate。'
             + '\n示例: {"action":"batch","target":"Chrome","steps":[{"action":"set_value","element_id":"e3","text":"hello"},{"action":"click","element_id":"e4"}]}',
           planAccess: args => (args.action === 'annotate' ? 'read' : undefined),
           parameters: {
             action: {
               type: 'string',
               required: true,
-              enum: [...SKILL_ATOMIC_ACTIONS, 'mouse_move', 'batch', 'annotate', ...(lines ? ['stream'] : [])],
-              description: '桌面控制动作类型（invoke_element / set_value 通过 UIA 直达控件，annotate 为只读屏幕高亮标注，batch 顺序执行 1–6 步原子动作）。',
+              enum: [...SKILL_ATOMIC_ACTIONS, 'mouse_move', 'batch', 'annotate'],
+              description: '动作类型（invoke_element / set_value 直调 UIA，annotate 只读标注，batch 执行 1–6 步）。',
             },
-            dryRun: {
-              type: 'boolean',
-              description: '可选。设为 true 时先在桌面标注靶心预演并校验权限边界，绝不落真点击或注入按键（未传时继承设置页默认 Dry-Run 开关）。',
-            },
-            mouseSpeed: {
-              type: 'string',
-              enum: ['instant', 'fast', 'natural'],
-              description: '可选。覆盖鼠标速度档位："instant"（<1ms 瞬达，默认）、"fast"（平滑疾速）或 "natural"（自然人手轨迹）。',
-            },
+            dryRun: { type: 'boolean', description: '设为 true 仅高亮靶心预演，不注入真输入（默认继承设置）。' },
+            mouseSpeed: { type: 'string', enum: ['instant', 'fast', 'natural'], description: '鼠标速度档位："instant"（默认）、"fast" 或 "natural"。' },
             return_screenshot: {
               type: 'string',
               enum: ['none', 'cruise', 'standard'],
-              description: '可选。操作完成后是否同次直接附带轻量巡航截图（"cruise" 为 896px 跳过 UIA 树，Skydive 模式默认开启以减半轮次）。',
+              description: '操作后是否同次附带自适应轻量截图（跳过 UIA 树，Skydive 默认开启）。',
             },
-            inter_key_ms: {
-              type: 'number',
-              description: '可选。batch 连续按键时的步间节拍毫秒数（20–500，默认按 Skydive 速度档调节）。',
-            },
-            stop_on_no_change: {
-              type: 'boolean',
-              description: '可选。batch 连续按键时在步间采样局部视觉变化，无变化时立即早停剩余步骤并返回新帧。',
-            },
+            inter_key_ms: { type: 'number', description: 'batch 连续按键步间毫秒数（20–500）。' },
+            stop_on_no_change: { type: 'boolean', description: 'batch 步间检测无视觉变化时早停并返回新帧。' },
             ...ANNOTATE_ONLY_PARAMETERS,
             ...ATOMIC_ACT_SHARED_PARAMETERS,
             steps: {
               type: 'array',
-              description: 'batch 动作顺序执行的 1–6 个原子子动作数组（禁止嵌套 batch）。',
+              description: '动作步骤数组（1–6 步，字段定义同顶层同名参数，禁止嵌套 batch）。',
               items: {
                 type: 'object',
                 additionalProperties: true,
                 properties: {
-                  action: {
-                    type: 'string',
-                    required: true,
-                    enum: [...SKILL_ATOMIC_ACTIONS, 'mouse_move'],
-                  },
-                  mouseSpeed: {
-                    type: 'string',
-                    enum: ['instant', 'fast', 'natural'],
-                    description: '可选。覆盖当前子步骤的鼠标速度档位。',
-                  },
-                  ...ATOMIC_ACT_SHARED_PARAMETERS,
+                  action: { type: 'string', required: true, enum: [...SKILL_ATOMIC_ACTIONS, 'mouse_move'] },
+                  ...ATOMIC_ACT_STEP_PARAMETERS,
                 },
               },
             },
@@ -790,27 +694,18 @@ export function buildObservationToolDefinitions(
               return toScreenObserveOutput(controller.publishVisualAnnotation(caller, args))
             }
             const { caller, signal } = verifyWritable(exec, exec.agent, exec.signal, 'observation: 计划模式（Plan Mode）下禁止执行键鼠控制操作')
-            if (args.action === 'stream') {
-              if (!lines || exec.parent) throw new ObservationError('CONTROL_DENIED', '仅实时控屏允许流式规划。')
-              assertNoUnknownObsKeys({ ...args }, ['action', 'target'], ['action', 'target'], 'avenlo_observe_act')
-              const out = await lines.run(caller, exec, args.target ?? 'screen', signal)
-              return toScreenObserveOutput(out.receipt, out.screenshotRef)
-            }
-            const check = lines && exec.parent ? () => { lines.checkFrame(exec) } : lines?.bindDirect(caller)
             const normalized = normalizeActToolArgs(args)
             if (controller.performControlActionWithScreenshot !== undefined) {
-              const source = lines && exec.parent ? 'stream' : 'model-tool'
-              const out = await controller.performControlActionWithScreenshot(caller, normalized, signal, exec.rootCallId, check, source)
+              const out = await controller.performControlActionWithScreenshot(caller, normalized, signal, exec.rootCallId, undefined, 'model-tool')
               return toScreenObserveOutput(out.receipt, out.screenshotRef)
             }
-            if (check) throw new ObservationError('CONTROL_DENIED', '当前控屏驱动不支持派发前校验。')
             const receipt = await controller.performControlAction(caller, normalized, signal)
             return toScreenObserveOutput(receipt)
           },
         }),
       ]
       : []),
-    ...(controller.getExtensions()?.getBrowserLane() !== undefined
+    ...(controller.supportsControlActions() && controller.getExtensions()?.getBrowserLane() !== undefined
       ? [
         withObsKeyAliases(defineTool({
           name: 'avenlo_browser_act',
@@ -872,77 +767,64 @@ export function buildObservationToolDefinitions(
             return { result: JSON.stringify(await controller.listDesktopSkills(caller, signal)) }
           },
         }),
-        defineTool({
-          name: 'avenlo_observe_save_skill',
-          description:
-            '在用户显式交互确认后保存参数化桌面自动化技能配方（自动脱敏 PII/密码/令牌并提取 {{param}} 变量），'
-            + '独立存储于 $DSH_HOME/avenlo/observation/skills/<id>.json，绝不自动保存。',
-          parameters: {
-            id: { type: 'string', required: true, description: '技能唯一标识符（字母、数字、下划线或连字符，1–64 字符）。' },
-            name: { type: 'string', required: true, description: '技能名称。' },
-            description: { type: 'string', required: true, description: '技能功能说明。' },
-            steps: {
-              type: 'array', required: true, description: '桌面操作步骤数组（每步含 action，可选 targetSelector、elementSelector{role,name,automationId}、coords{x,y}、textTemplate、keys、riskTier）。',
-              items: { type: 'object', additionalProperties: true },
+        ...(controller.supportsControlActions() ? [
+          defineTool({
+            name: 'avenlo_observe_save_skill',
+            description:
+              '在用户显式交互确认后保存参数化桌面自动化技能配方（自动脱敏 PII/密码/令牌并提取 {{param}} 变量），'
+              + '独立存储于 $DSH_HOME/avenlo/observation/skills/<id>.json，绝不自动保存。',
+            parameters: {
+              id: { type: 'string', required: true, description: '技能唯一标识符（字母、数字、下划线或连字符，1–64 字符）。' },
+              name: { type: 'string', required: true, description: '技能名称。' },
+              description: { type: 'string', required: true, description: '技能功能说明。' },
+              steps: {
+                type: 'array', required: true, description: '桌面操作步骤数组（每步含 action，可选 targetSelector、elementSelector{role,name,automationId}、coords{x,y}、textTemplate、keys、riskTier）。',
+                items: { type: 'object', additionalProperties: true },
+              },
+              parameters: { type: 'array', items: { type: 'string' }, description: '可选参数名列表。' },
+              parameter_values: { type: 'object', additionalProperties: true, description: '可选参数字面量映射，用于自动参数化为 {{param}}。' },
             },
-            parameters: { type: 'array', items: { type: 'string' }, description: '可选参数名列表。' },
-            parameter_values: { type: 'object', additionalProperties: true, description: '可选参数字面量映射，用于自动参数化为 {{param}}。' },
-          },
-          output: JSON_TEXT_OUTPUT,
-          async execute(args, exec) {
-            const { caller, signal } = verifyWritable(exec, exec.agent, exec.signal, 'observation: 计划模式下禁止保存桌面自动化技能')
-            const raw: Record<string, unknown> = { ...args }
-            assertNoUnknownObsKeys(
-              raw,
-              ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values', 'parameterValues'],
-              ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values'],
-              'avenlo_observe_save_skill',
-            )
-            const hasParamAlias = Object.hasOwn(raw, 'parameterValues') && raw['parameterValues'] !== undefined
-            if (args.parameter_values !== undefined && hasParamAlias) {
-              throw new ToolArgsError(['observation: 请勿同时传入 parameter_values 与别名 parameterValues'])
-            }
-            if (hasParamAlias && !isPlainObject(raw['parameterValues'])) {
-              throw new ToolArgsError(['observation: parameter_values 必须为对象'])
-            }
-            const rawParamMap = args.parameter_values ?? (isPlainObject(raw['parameterValues']) ? raw['parameterValues'] : undefined)
-            const rawSteps: Record<string, unknown>[] = Array.isArray(args.steps) ? args.steps.filter(s => isPlainObject(s)) : []
-            const paramValues = collectStringRecord(rawParamMap)
-            const saved = await controller.saveDesktopSkill(
-              caller,
-              {
-                id: args.id,
-                name: args.name,
-                description: args.description,
-                steps: rawSteps,
+            output: JSON_TEXT_OUTPUT,
+            async execute(args, exec) {
+              const { caller, signal } = verifyWritable(exec, exec.agent, exec.signal, 'observation: 计划模式下禁止保存桌面自动化技能')
+              const raw: Record<string, unknown> = { ...args }
+              assertNoUnknownObsKeys(raw, ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values', 'parameterValues'], ['id', 'name', 'description', 'steps', 'parameters', 'parameter_values'], 'avenlo_observe_save_skill')
+              const hasParamAlias = Object.hasOwn(raw, 'parameterValues') && raw['parameterValues'] !== undefined
+              if (args.parameter_values !== undefined && hasParamAlias) throw new ToolArgsError(['observation: 请勿同时传入 parameter_values 与别名 parameterValues'])
+              if (hasParamAlias && !isPlainObject(raw['parameterValues'])) throw new ToolArgsError(['observation: parameter_values 必须为对象'])
+              const rawParamMap = args.parameter_values ?? (isPlainObject(raw['parameterValues']) ? raw['parameterValues'] : undefined)
+              const rawSteps: Record<string, unknown>[] = Array.isArray(args.steps) ? args.steps.filter(s => isPlainObject(s)) : []
+              const paramValues = collectStringRecord(rawParamMap)
+              const saved = await controller.saveDesktopSkill(caller, {
+                id: args.id, name: args.name, description: args.description, steps: rawSteps,
                 ...pickDefined({
                   parameters: args.parameters,
                   parameterValues: Object.keys(paramValues).length > 0 ? paramValues : undefined,
                 }),
-              },
-              signal,
-            )
-            return { result: JSON.stringify(saved) }
-          },
-        }),
-        withObsKeyAliases(defineTool({
-          name: 'avenlo_observe_replay_skill',
-          description: '零大模型调用快速本地回放已保存的桌面技能配方（支持 UIA/OCR 自愈与 R2 高风险步骤强制截图确认硬停）。',
-          parameters: {
-            skill_id: { type: 'string', required: true, description: '要回放的技能 ID。' },
-            params: { type: 'object', additionalProperties: true, description: '可选模板参数键值对（替换配方中的 {{param}} 占位符）。' },
-          },
-          output: JSON_TEXT_OUTPUT,
-          async execute(args, exec) {
-            const { caller, signal } = verifyWritable(exec, exec.agent, exec.signal, 'observation: 计划模式下禁止回放桌面自动化技能')
-            assertNoUnknownObsKeys({ ...args }, ['skill_id', 'params'], ['skill_id', 'params'], 'avenlo_observe_replay_skill')
-            return {
-              result: JSON.stringify(
-                await controller.replayDesktopSkill(caller, { skillId: args.skill_id, params: collectStringRecord(args.params) }, signal),
-              ),
-            }
-          },
-        }), { skillId: 'skill_id' }, 'avenlo_observe_replay_skill'),
+              }, signal)
+              return { result: JSON.stringify(saved) }
+            },
+          }),
+          withObsKeyAliases(defineTool({
+            name: 'avenlo_observe_replay_skill',
+            description: '零大模型调用快速本地回放已保存的桌面技能配方（支持 UIA/OCR 自愈与 R2 高风险步骤强制截图确认硬停）。',
+            parameters: {
+              skill_id: { type: 'string', required: true, description: '要回放的技能 ID。' },
+              params: { type: 'object', additionalProperties: true, description: '可选模板参数键值对（替换配方中的 {{param}} 占位符）。' },
+            },
+            output: JSON_TEXT_OUTPUT,
+            async execute(args, exec) {
+              const { caller, signal } = verifyWritable(exec, exec.agent, exec.signal, 'observation: 计划模式下禁止回放桌面自动化技能')
+              assertNoUnknownObsKeys({ ...args }, ['skill_id', 'params'], ['skill_id', 'params'], 'avenlo_observe_replay_skill')
+              const replay = await controller.replayDesktopSkill(
+                caller,
+                { skillId: args.skill_id, params: collectStringRecord(args.params) },
+                signal,
+              )
+              return { result: JSON.stringify(replay) }
+            },
+          }), { skillId: 'skill_id' }, 'avenlo_observe_replay_skill'),
+        ] : []),
       ]
       : []),
     ...((controller.getExtensions()?.getL1Connectors().length ?? 0) > 0

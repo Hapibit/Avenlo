@@ -12,11 +12,12 @@ import {
   pathDedupKey,
   resolveNonOverwritingDest,
   resolveOrganizeTarget,
+  resolvePetDefaultWarehouseDir,
   sameDirectory,
+  warmWindowsCloudPlaceholderCache,
 } from './file-organizer.ts'
 import {
   findMatchingOrganizeExclusion,
-  hasOrganizerControlChars,
   normalizeOrganizeUserRules,
   type NormalizedOrganizeUserRules,
   type PetOrganizePreviewItem,
@@ -29,8 +30,9 @@ import {
   isUncOrDevicePath,
   validateExplicitWarehouseDir,
 } from './file-organizer-security.ts'
-import { isRecord } from './shared.ts'
+import { hasAsciiControl, isRecord } from './shared.ts'
 import type { PetFileSniffResult } from './types.ts'
+import { WindowsDesktopEnvironment, type CloudPlaceholderDetector } from './windows-known-folders.ts'
 
 type PreviewCandidateEval =
   | { readonly kind: 'duplicate' }
@@ -80,9 +82,12 @@ export interface FileOrganizePreviewPlan {
 export interface BuildFileOrganizePreviewOptions {
   readonly warehouseDir?: string | undefined
   readonly fallbackWarehouseDir?: string | undefined
+  readonly resolveDefaultWarehouseDir?: ((signal?: AbortSignal) => Promise<string>) | undefined
   readonly rules?: PetOrganizeUserRules | NormalizedOrganizeUserRules | undefined
   readonly existingTargetPaths?: ReadonlySet<string> | readonly string[] | undefined
   readonly sniffOverride?: ((filePath: string) => PetFileSniffResult | undefined) | undefined
+  readonly isCloudPlaceholder?: CloudPlaceholderDetector | undefined
+  readonly env?: WindowsDesktopEnvironment | undefined
   readonly pure?: boolean | undefined
   readonly signal?: AbortSignal | undefined
 }
@@ -96,7 +101,11 @@ export interface OrganizeRequestArgsInput {
 }
 
 /** Resolve the effective warehouse root without touching the filesystem; throws on invalid explicit override. */
-export function resolvePreviewWarehouseRoot(overrideDir?: string, fallbackDir?: string): string {
+export function resolvePreviewWarehouseRoot(
+  overrideDir?: string,
+  fallbackDir?: string,
+  env?: WindowsDesktopEnvironment,
+): string {
   if (overrideDir !== undefined) {
     return validateExplicitWarehouseDir(overrideDir, isRestrictedOrganizerPath)
   }
@@ -104,7 +113,34 @@ export function resolvePreviewWarehouseRoot(overrideDir?: string, fallbackDir?: 
   if (trimmedFallback !== undefined && trimmedFallback.length > 0) {
     return validateExplicitWarehouseDir(trimmedFallback, isRestrictedOrganizerPath)
   }
-  return normalize(defaultPetWarehouseDir())
+  return normalize(defaultPetWarehouseDir(undefined, env))
+}
+
+/**
+ * Resolve the effective warehouse root asynchronously, honoring Windows OneDrive / redirected
+ * `MyDocuments\Avenlo大肥鱼仓库` when neither `overrideDir` nor `fallbackDir` is provided.
+ */
+export async function resolvePreviewWarehouseRootAsync(
+  overrideDir?: string,
+  fallbackDir?: string,
+  options?: {
+    readonly signal?: AbortSignal | undefined
+    readonly resolveDefaultWarehouseDir?: ((signal?: AbortSignal) => Promise<string>) | undefined
+    readonly env?: WindowsDesktopEnvironment | undefined
+  },
+): Promise<string> {
+  if (overrideDir !== undefined) {
+    return validateExplicitWarehouseDir(overrideDir, isRestrictedOrganizerPath)
+  }
+  const trimmedFallback = fallbackDir?.trim()
+  if (trimmedFallback !== undefined && trimmedFallback.length > 0) {
+    return validateExplicitWarehouseDir(trimmedFallback, isRestrictedOrganizerPath)
+  }
+  const customResolver = options?.resolveDefaultWarehouseDir
+  const resolved = customResolver !== undefined
+    ? await customResolver(options?.signal)
+    : await resolvePetDefaultWarehouseDir(options?.signal, options?.env)
+  return normalize(resolved)
 }
 
 /** Validate and normalize a remote organize/preview request using saved pet settings as defaults. */
@@ -172,7 +208,7 @@ function evaluatePureCandidate(
   sniffOverride?: (filePath: string) => PetFileSniffResult | undefined,
 ): PreviewCandidateEval {
   const candidate = typeof rawPath === 'string' ? rawPath.trim() : ''
-  if (!candidate || hasOrganizerControlChars(candidate) || isUncOrDevicePath(candidate) || !isAbsolute(candidate)) {
+  if (!candidate || hasAsciiControl(candidate) || isUncOrDevicePath(candidate) || !isAbsolute(candidate)) {
     return {
       kind: 'skip',
       sourcePath: candidate || '(empty)',
@@ -244,17 +280,28 @@ function evaluatePureCandidate(
 async function computePreviewOutcome(
   filePaths: readonly string[],
   options: BuildFileOrganizePreviewOptions,
+  env?: WindowsDesktopEnvironment,
 ): Promise<{
   readonly plan: FileOrganizePreviewPlan
   readonly orderedItems: readonly PetOrganizePreviewItem[]
 }> {
   options.signal?.throwIfAborted()
-  const warehouseDir = resolvePreviewWarehouseRoot(options.warehouseDir, options.fallbackWarehouseDir)
-  const normalizedRules = normalizeOrganizeUserRules(options.rules)
   const usePureEvaluation = options.pure === true || options.sniffOverride !== undefined
+  const desktopEnv = env ?? options.env ?? (usePureEvaluation ? undefined : new WindowsDesktopEnvironment())
+  const warehouseDir = usePureEvaluation && options.resolveDefaultWarehouseDir === undefined
+    ? resolvePreviewWarehouseRoot(options.warehouseDir, options.fallbackWarehouseDir, desktopEnv)
+    : await resolvePreviewWarehouseRootAsync(options.warehouseDir, options.fallbackWarehouseDir, {
+      signal: options.signal,
+      resolveDefaultWarehouseDir: options.resolveDefaultWarehouseDir,
+      env: desktopEnv,
+    })
+  const normalizedRules = normalizeOrganizeUserRules(options.rules)
   const realWarehouseDir = usePureEvaluation
     ? undefined
     : await assertSafeWarehouseRealPath(warehouseDir, isRestrictedOrganizerPath)
+  if (!usePureEvaluation && options.isCloudPlaceholder === undefined) {
+    await warmWindowsCloudPlaceholderCache(filePaths, options.signal, desktopEnv)
+  }
 
   const seenBatchPaths = new Set<string>()
   const plannedDestKeys = new Set<string>()
@@ -274,7 +321,14 @@ async function computePreviewOutcome(
     options.signal?.throwIfAborted()
     const evaluated: PreviewCandidateEval = usePureEvaluation
       ? evaluatePureCandidate(rawPath, warehouseDir, normalizedRules, seenBatchPaths, options.sniffOverride)
-      : await evaluateOrganizeCandidate(rawPath, warehouseDir, normalizedRules, seenBatchPaths, realWarehouseDir)
+      : await evaluateOrganizeCandidate(
+        rawPath,
+        warehouseDir,
+        normalizedRules,
+        seenBatchPaths,
+        realWarehouseDir,
+        { isCloudPlaceholder: options.isCloudPlaceholder, signal: options.signal, env: desktopEnv },
+      )
 
     if (evaluated.kind === 'duplicate') continue
     if (evaluated.kind === 'skip') {
@@ -346,8 +400,9 @@ async function computePreviewOutcome(
 export async function buildFileOrganizePreview(
   filePaths: readonly string[],
   options: BuildFileOrganizePreviewOptions = {},
+  env?: WindowsDesktopEnvironment,
 ): Promise<FileOrganizePreviewPlan> {
-  const { plan } = await computePreviewOutcome(filePaths, options)
+  const { plan } = await computePreviewOutcome(filePaths, options, env)
   return plan
 }
 
@@ -355,13 +410,15 @@ export async function buildFileOrganizePreview(
  * Produce flat legacy `PetOrganizePreviewItem[]` dry-run output using the shared R1 preview engine.
  * @param filePaths - Candidate local file paths to evaluate.
  * @param options - Optional warehouse root, custom rules, and cancellation signal.
+ * @param env - Optional isolated Windows desktop environment instance.
  * @returns Read-only discriminated preview outcomes in input order.
  */
 export async function previewOrganizeItems(
   filePaths: readonly string[],
   options: BuildFileOrganizePreviewOptions = {},
+  env?: WindowsDesktopEnvironment,
 ): Promise<readonly PetOrganizePreviewItem[]> {
-  const { orderedItems } = await computePreviewOutcome(filePaths, options)
+  const { orderedItems } = await computePreviewOutcome(filePaths, options, env)
   return orderedItems
 }
 

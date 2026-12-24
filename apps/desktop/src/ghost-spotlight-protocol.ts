@@ -5,6 +5,7 @@
  */
 
 export const SPOTLIGHT_DOCUMENT_URL = 'dsh-app://pet/spotlight.html'
+export const SPOTLIGHT_UPDATE_CHANNEL = 'spotlight:update'
 export const SPOTLIGHT_PADDING_X = 12
 export const SPOTLIGHT_PADDING_TOP = 32
 export const SPOTLIGHT_PADDING_BOTTOM = 12
@@ -13,6 +14,7 @@ export const SPOTLIGHT_MIN_HEIGHT = 48
 export const SPOTLIGHT_POINT_BOX_RADIUS = 24
 export const SPOTLIGHT_LABELED_MIN_WINDOW_WIDTH = 220
 export const SPOTLIGHT_IDLE_DISPOSE_DELAY_MS = 30_000
+export const SPOTLIGHT_DRY_RUN_PREVIEW_TTL_MS = 2_500
 export const CODRIVE_PAUSED_HUD_TEXT = '已暂停操作，鼠标交还给你'
 export const CODRIVE_DOUBLE_ESC_HUD_TEXT = '双击 Esc 触发全局急停，鼠标交还给你'
 export const CODRIVE_CORNER_SLAM_HUD_TEXT = '触发屏幕四角急停保护，鼠标交还给你'
@@ -102,13 +104,18 @@ export interface GhostSpotlightViewState {
   readonly annotation?: GhostSpotlightAnnotation
 }
 
+/** Authoritative Skydive control kernel state emitted by host observation. */
+export type CoDriveControlState = 'off' | 'idle' | 'executing' | 'paused' | 'revoked'
+
 /** Normalized CoDrive frame parsed from `ObservationUiRemote.watchCoDrive()`. */
 export interface NormalizedCoDriveFrame {
   readonly pointerConfirmed?: true
+  readonly requireConfirmedPointer?: true
   readonly takeoverId?: string
   readonly active: boolean
   readonly sessionId: string
   readonly phase: 'background' | 'spotlight' | 'paused'
+  readonly controlState?: CoDriveControlState
   readonly targetRect?: GhostSpotlightRect
   readonly point?: GhostSpotlightPoint
   readonly mode: GhostSpotlightMode
@@ -337,13 +344,23 @@ export function parseCoDriveFrame(raw: unknown): NormalizedCoDriveFrame | null {
   const confirmed = raw.pointerConfirmed === true && raw.mode === 'live' && active && phase === 'spotlight'
     && isValidSpotlightPoint(raw.point) && targetRect === undefined && sessionId.length > 0
     && typeof raw.takeoverId === 'string' && raw.takeoverId.length > 0
+  const requireConfirmedPointer = raw.requireConfirmedPointer === true
+  const controlState: CoDriveControlState | undefined = raw.controlState === 'off'
+    || raw.controlState === 'idle'
+    || raw.controlState === 'executing'
+    || raw.controlState === 'paused'
+    || raw.controlState === 'revoked'
+    ? raw.controlState
+    : undefined
 
   return {
     active,
     sessionId,
     ...(confirmed ? { pointerConfirmed: true as const } : {}),
+    ...(requireConfirmedPointer ? { requireConfirmedPointer: true as const } : {}),
     ...(typeof raw.takeoverId === 'string' && raw.takeoverId.length > 0 ? { takeoverId: raw.takeoverId } : {}),
     phase,
+    ...(controlState === undefined ? {} : { controlState }),
     ...(targetRect === undefined ? {} : { targetRect }),
     ...(point === undefined ? {} : { point }),
     mode,
@@ -511,9 +528,39 @@ export function parseHostRpcEnvelopeValue(envelope: unknown, rpcId: string): unk
   return envelope.result.value
 }
 
+/** Compare two Spotlight view states without allocating serialized JSON strings. */
+export function isSameSpotlightViewState(
+  a: GhostSpotlightViewState | undefined,
+  b: GhostSpotlightViewState,
+): boolean {
+  if (a === undefined) return false
+  if (
+    a.visible !== b.visible
+    || a.phase !== b.phase
+    || a.mode !== b.mode
+    || a.label !== b.label
+    || a.pointerConfirmed !== b.pointerConfirmed
+    || a.ripple !== b.ripple
+    || a.rippleSeq !== b.rippleSeq
+  ) return false
+  if (a.frame?.x !== b.frame?.x || a.frame?.y !== b.frame?.y || a.frame?.w !== b.frame?.w || a.frame?.h !== b.frame?.h) {
+    return false
+  }
+  if (a.point?.x !== b.point?.x || a.point?.y !== b.point?.y) return false
+  const annA = a.annotation
+  const annB = b.annotation
+  if (annA === undefined || annB === undefined) return annA === annB
+  return annA.shape === annB.shape
+    && annA.accent === annB.accent
+    && annA.stepNumber === annB.stepNumber
+    && annA.note === annB.note
+    && annA.durationMs === annB.durationMs
+    && annA.fromPoint?.x === annB.fromPoint?.x
+    && annA.fromPoint?.y === annB.fromPoint?.y
+}
+
 /** Extract `cornerFailSafe` boolean updates from an `avenloObservation/watchSettings` stream frame. */
 export function parseSettingsCornerFailSafe(raw: unknown): boolean | undefined {
   if (!isPlainRecord(raw)) return undefined
   return typeof raw.cornerFailSafe === 'boolean' ? raw.cornerFailSafe : undefined
 }
-

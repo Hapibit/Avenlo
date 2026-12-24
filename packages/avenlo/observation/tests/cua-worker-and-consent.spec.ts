@@ -26,6 +26,7 @@ import { createCuaWorkerDispatcher } from '../src/cua-worker-entry.ts'
 import * as observation from '../src/index.ts'
 import type { CoDriveEvent, CuaDriverModule, ObservationControlReceipt, R2ConfirmationPreview } from '../src/index.ts'
 import { decodeBase64Screenshot, detectImageMediaType, validateImageBuffer } from '../src/ui-tree-utils.ts'
+import { buildHeldModifierReleaseInputs, createWin32ModifierReleaser } from '../src/win32-worker-guard.ts'
 
 function crc32(bytes: Uint8Array): number {
   let c = 0xffffffff
@@ -1642,21 +1643,26 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     await expect(dispatcher.dispatch({ id: 'rel-2', op: 'release_modifiers' }))
       .resolves.toMatchObject({ released: false, osReleased: false })
 
-    // 4b. Verify real loadWin32ModifierReleaser -> buildWin32ModifierReleaseInputs binary INPUT layout (x64 40B & ia32 28B offsets).
+    // 4b. Verify real loadWin32ModifierReleaser -> buildHeldModifierReleaseInputs binary INPUT layout (x64 40B & ia32 28B offsets),
+    // skipping SendInput when zero modifiers are held and NEVER emitting MOUSEEVENTF_RIGHTUP/LEFTUP/MIDDLEUP.
     if (process.platform === 'win32') {
       const execFileAsync = promisify(execFile)
       const entryUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '../src/cua-worker-entry.ts')).href
-      const inspectArchLayout = async (arch: 'x64' | 'ia32') => {
+      const inspectArchLayout = async (arch: 'x64' | 'ia32', heldVks: readonly number[]) => {
         const probeCode = [
           'import { createRequire } from "node:module";',
           `Object.defineProperty(process, "arch", { value: ${JSON.stringify(arch)}, configurable: true });`,
+          `const held = new Set(${JSON.stringify(heldVks)});`,
           'const req = createRequire(import.meta.url);',
           'const ModuleCtor = req("node:module");',
-          'let captured;',
+          'let captured = null;',
           'const origLoad = ModuleCtor._load;',
           'ModuleCtor._load = function(id, parent, isMain) {',
           '  if (id === "koffi") {',
-          '    return { load: () => ({ func: (_n, _r, _a) => (count, buf, sz) => { captured = { count, sz, hex: Buffer.from(buf).toString("hex") }; return count; } }) };',
+          '    return { load: () => ({ func: (name) => {',
+          '      if (name === "GetAsyncKeyState") return (vk) => (held.has(vk) ? 0x8000 : 0);',
+          '      return (count, buf, sz) => { captured = { count, sz, hex: Buffer.from(buf).toString("hex") }; return count; };',
+          '    } }) };',
           '  }',
           '  return origLoad.apply(this, arguments);',
           '};',
@@ -1672,36 +1678,37 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
         })
         return JSON.parse(stdout.trim()) as {
           readonly out: { readonly released: boolean; readonly osReleased: boolean; readonly modifiers: readonly string[] }
-          readonly captured: { readonly count: number; readonly sz: number; readonly hex: string }
+          readonly captured: { readonly count: number; readonly sz: number; readonly hex: string } | null
         }
       }
-      const x64Res = await inspectArchLayout('x64')
-      const ia32Res = await inspectArchLayout('ia32')
-      for (const [arch, res, expectedSz, unionOff, mouseOff] of [
-        ['x64', x64Res, 40, 8, 20],
-        ['ia32', ia32Res, 28, 4, 16],
+      // Zero held modifiers -> returns true without invoking SendInput at all.
+      const noneHeldRes = await inspectArchLayout('x64', [])
+      expect(noneHeldRes.out.released).toBe(true)
+      expect(noneHeldRes.out.osReleased).toBe(true)
+      expect(noneHeldRes.captured).toBeNull()
+
+      const heldSubset = [0xa2, 0x5c] as const // VK_LCONTROL + VK_RWIN (extended)
+      const x64Res = await inspectArchLayout('x64', heldSubset)
+      const ia32Res = await inspectArchLayout('ia32', heldSubset)
+      for (const [arch, res, expectedSz, unionOff] of [
+        ['x64', x64Res, 40, 8],
+        ['ia32', ia32Res, 28, 4],
       ] as const) {
         expect(res.out.released, arch).toBe(true)
         expect(res.out.osReleased, arch).toBe(true)
-        expect(res.captured.count, arch).toBe(14)
-        expect(res.captured.sz, arch).toBe(expectedSz)
-        const buf = Buffer.from(res.captured.hex, 'hex')
-        expect(buf.byteLength, arch).toBe(14 * expectedSz)
-        const expectedVks = [0x11, 0xa2, 0xa3, 0x10, 0xa0, 0xa1, 0x12, 0xa4, 0xa5, 0x5b, 0x5c]
+        expect(res.captured, arch).not.toBeNull()
+        expect(res.captured!.count, arch).toBe(heldSubset.length)
+        expect(res.captured!.sz, arch).toBe(expectedSz)
+        const buf = Buffer.from(res.captured!.hex, 'hex')
+        expect(buf.byteLength, arch).toBe(heldSubset.length * expectedSz)
         const extVks = new Set([0xa3, 0xa5, 0x5b, 0x5c])
-        for (let i = 0; i < expectedVks.length; i += 1) {
+        for (let i = 0; i < heldSubset.length; i += 1) {
           const base = i * expectedSz
-          expect(buf.readUInt32LE(base), `${arch}[${String(i)}].type`).toBe(1)
-          const vk = expectedVks[i]!
+          expect(buf.readUInt32LE(base), `${arch}[${String(i)}].type`).toBe(1) // INPUT_KEYBOARD only (zero INPUT_MOUSE)
+          const vk = heldSubset[i]!
           expect(buf.readUInt16LE(base + unionOff), `${arch}[${String(i)}].vk`).toBe(vk)
           const expectedFlags = 0x0002 | (extVks.has(vk) ? 0x0001 : 0)
           expect(buf.readUInt32LE(base + unionOff + 4), `${arch}[${String(i)}].flags`).toBe(expectedFlags)
-        }
-        const expectedMouseFlags = [0x0004, 0x0010, 0x0040]
-        for (let j = 0; j < expectedMouseFlags.length; j += 1) {
-          const base = (11 + j) * expectedSz
-          expect(buf.readUInt32LE(base), `${arch}[mouse ${String(j)}].type`).toBe(0)
-          expect(buf.readUInt32LE(base + mouseOff), `${arch}[mouse ${String(j)}].flags`).toBe(expectedMouseFlags[j])
         }
       }
     }
@@ -1993,5 +2000,102 @@ describe('Milestone M2a: Persistent CuaWorker, R2 Highlighting, Background/Escal
     expect(wcPidRes.isError).toBe(false)
     expect(askedQuestionIds).toEqual([])
     expect(controlDriverCalls).toHaveLength(2)
+  })
+
+  it('releases only held modifiers with zero MOUSEEVENTF_RIGHTUP and keeps in-flight observe ops alive during release_modifiers', async () => {
+    // 1. Pure buildHeldModifierReleaseInputs & createWin32ModifierReleaser emit ZERO mouse-up events.
+    const sendSpy = vi.fn((count: number, _buf: Uint8Array, _sz: number) => count)
+    const held = new Set<number>()
+    const releaser = createWin32ModifierReleaser({
+      pointerSize: 8,
+      sendInput: sendSpy,
+      getAsyncKeyState: vk => (held.has(vk) ? 0x8000 : 0),
+    })
+    expect(releaser.releaseAll()).toBe(true)
+    expect(sendSpy).not.toHaveBeenCalled()
+
+    held.add(0xa0) // VK_LSHIFT
+    held.add(0xa5) // VK_RMENU (extended)
+    expect(releaser.releaseAll()).toBe(true)
+    expect(sendSpy).toHaveBeenCalledTimes(1)
+    const payload = sendSpy.mock.calls[0]![1]
+    expect(payload.byteLength).toBe(2 * 40)
+    expect(Buffer.from(payload).readUInt32LE(0)).toBe(1)
+    expect(Buffer.from(payload).readUInt16LE(8)).toBe(0xa0)
+    expect(Buffer.from(payload).readUInt32LE(12)).toBe(0x0002)
+    expect(Buffer.from(payload).readUInt32LE(40)).toBe(1)
+    expect(Buffer.from(payload).readUInt16LE(48)).toBe(0xa5)
+    expect(Buffer.from(payload).readUInt32LE(52)).toBe(0x0003)
+    expect(buildHeldModifierReleaseInputs([], 8).byteLength).toBe(0)
+
+    // 2. release_modifiers aborts only 'control' in-flight ops and NEVER aborts 'observe' ops (e.g. list_windows / get_window_state).
+    const observeStarted = Promise.withResolvers<undefined>()
+    const observeRelease = Promise.withResolvers<undefined>()
+    const controlStarted = Promise.withResolvers<undefined>()
+    const fakeMod: CuaDriverModule = {
+      CuaDriver: {
+        create: () => ({
+          isAvailable: () => true,
+          metadata: async () => ({ driverVersion: '0.28.0', contractVersion: '1' }),
+          listToolsJson: async () => '{"tools":[]}',
+          listWindows: async () => {
+            observeStarted.resolve(undefined)
+            await observeRelease.promise
+            return { windows: [] }
+          },
+          getWindowState: async input => ({ pid: input.pid, windowId: input.windowId, images: [] }),
+          click: async (_input, opts) => {
+            controlStarted.resolve(undefined)
+            const sig = opts?.signal
+            await new Promise<undefined>((_, reject) => {
+              sig?.addEventListener('abort', () => {
+                reject(sig.reason instanceof Error ? sig.reason : new Error('aborted'))
+              }, { once: true })
+            })
+            return { effect: 0, route: 0 }
+          },
+          drag: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          typeText: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          pressKey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          hotkey: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          scroll: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          moveCursor: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          callTool: async () => ({ text: 'ok', rawJson: '{}', isError: false }),
+          shutdown: async () => {},
+        }),
+      },
+      ActionTarget: {
+        Window: class { constructor(readonly inner: { readonly pid: number; readonly windowId: bigint }) {} },
+        Desktop: class { constructor(readonly inner: { readonly displayId: string }) {} },
+      },
+      ClickPosition: {
+        Element: class { constructor(readonly inner: { readonly elementToken: string }) {} },
+        Coordinates: class { constructor(readonly inner: { readonly x: number; readonly y: number }) {} },
+      },
+      InputDeliveryMode: { Background: 0, Foreground: 1 },
+    }
+    const dispatcher = createCuaWorkerDispatcher({
+      loadCuaDriver: async () => fakeMod,
+      releaseOsModifiers: () => true,
+    })
+    try {
+      const pendingObserve = dispatcher.dispatch({ id: 'obs-1', op: 'list_windows', params: {} })
+      const pendingControl = dispatcher.dispatch({
+        id: 'ctl-1',
+        op: 'act',
+        params: { kind: 'click', pid: 100, windowId: '50', x: 10, y: 10, fastMouse: false },
+      })
+      await Promise.all([observeStarted.promise, controlStarted.promise])
+
+      const rel = await dispatcher.dispatch({ id: 'rel-obs-safe', op: 'release_modifiers', params: {} })
+      expect(rel).toMatchObject({ released: true, osReleased: true, abortedCount: 1 })
+      await expect(pendingControl).rejects.toMatchObject({ code: 'ABORTED' })
+
+      // In-flight observe call completes cleanly without being aborted!
+      observeRelease.resolve(undefined)
+      await expect(pendingObserve).resolves.toMatchObject({ windows: [] })
+    } finally {
+      await dispatcher.dispose()
+    }
   })
 })

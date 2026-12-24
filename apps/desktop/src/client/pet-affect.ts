@@ -86,6 +86,11 @@ const BASE_SLEEPINESS = 0.2
 const DEFAULT_TAIL_SLAP_COOLDOWN_MS = 15 * 60_000
 const DEFAULT_POKE_WINDOW_MS = 6000
 const DEFAULT_DECAY_TAU_MS = 48_000
+const TAIL_SLAP_MAX_STAY_MS = 15_000
+const WARN_PROTEST_MAX_STAY_MS = 90_000
+const MIN_SULKING_STAY_MS = 15_000
+const MAX_SULKING_MS = 15 * 60_000
+const GROGGY_DURATION_MS = 12_000
 
 const clamp01 = (value: number): number =>
   Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0
@@ -116,11 +121,17 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
   let sleepiness = BASE_SLEEPINESS
   let phase: PetAffectPhase = 'normal'
   let updatedAt = clock()
+  let phaseEnteredAt = updatedAt
   let lastTailSlapAt = Number.NEGATIVE_INFINITY
   const pokeTimestamps: number[] = []
   let lineCursor = 0
   let petName = '大肥鱼'
   const resolveName = (): string => options.getPetName?.().trim() || petName
+  const setPhase = (next: PetAffectPhase, now: number): void => {
+    if (phase === next) return
+    phase = next
+    phaseEnteredAt = now
+  }
 
   const prunePokes = (now: number): number => {
     while (pokeTimestamps.length > 0 && now - (pokeTimestamps[0] ?? 0) > pokeWindowMs) pokeTimestamps.shift()
@@ -137,12 +148,19 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
       mischief = approachBaseline(mischief, BASE_MISCHIEF, dt, decayTauMs)
       sleepiness = approachBaseline(sleepiness, baseSleepiness, dt, decayTauMs)
       updatedAt = now
-      if (
-        (phase === 'sulking' && patience >= 0.66)
-        || ((phase === 'warn' || phase === 'protest') && patience >= 0.68 && prunePokes(now) === 0)
-        || (phase === 'groggy' && dt >= 12_000)
+      if (phase === 'tail-slap' && now - phaseEnteredAt >= TAIL_SLAP_MAX_STAY_MS) {
+        setPhase('sulking', now)
+      } else if (
+        (phase === 'sulking' && (
+          now - phaseEnteredAt >= MAX_SULKING_MS
+          || (basePatience > 0.05 && now - phaseEnteredAt >= MIN_SULKING_STAY_MS && patience >= Math.min(0.66, basePatience - 0.01))
+        ))
+        || ((phase === 'warn' || phase === 'protest')
+          && prunePokes(now) === 0
+          && (patience >= Math.min(0.68, Math.max(0.15, basePatience - 0.02)) || now - phaseEnteredAt >= WARN_PROTEST_MAX_STAY_MS))
+        || (phase === 'groggy' && now - phaseEnteredAt >= GROGGY_DURATION_MS)
       ) {
-        phase = 'normal'
+        setPhase('normal', now)
       }
     }
     prunePokes(now)
@@ -178,14 +196,14 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
   const triggerOrFallbackTailSlap = (now: number, reasonBubble: string): PetAffectReaction => {
     if (now - lastTailSlapAt >= tailSlapCooldownMs) {
       lastTailSlapAt = now
-      phase = 'tail-slap'
+      setPhase('tail-slap', now)
       return react(now, ['用鲸鱼尾巴拍打屏幕', '用鲸鱼尾巴拍打地面', '玩游戏气急败坏', '原地敲击桌面互动'], {
         bubbleText: reasonBubble,
         triggerTailSlapFx: true,
         rushScale: 1.22,
       })
     }
-    phase = 'sulking'
+    setPhase('sulking', now)
     return react(now, ['玩游戏气急败坏', '原地敲击桌面互动', '点击回应-傲娇生气'], {
       bubbleText: '哼！不理你了，背过去生闷气！（摸摸头或喂块冰西瓜才哄得好）',
       reverseFacing: true,
@@ -245,7 +263,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
         return triggerOrFallbackTailSlap(now, `忍无可忍啦！吃${resolveName()}一记巨尾拍屏——啪！！`)
       }
       if (count >= 5 || (lateOrNap && count >= 3)) {
-        phase = 'protest'
+        setPhase('protest', now)
         return react(now, ['原地敲击桌面互动', '玩游戏气急败坏', '点击回应-傲娇生气'], {
           bubbleText: lateOrNap
             ? '困得眼睛都睁不开啦还猛戳！敲敲屏幕抗议！！'
@@ -253,7 +271,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
         })
       }
       if (count >= 4 || phase === 'warn' || phase === 'protest') {
-        if (phase === 'normal' || phase === 'groggy') phase = 'warn'
+        if (phase === 'normal' || phase === 'groggy') setPhase('warn', now)
         return react(now, ['点击回应-傲娇生气'], {
           bubbleText: lineCursor++ % 2 === 0 ? '唔！别老戳我脑门啦，再戳真生气咯！' : '哼，手欠戳鱼是要付出代价的！',
         })
@@ -266,13 +284,13 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
       if (!Number.isFinite(speed) || speed < 650) return react(now, [])
       patience = clamp01(patience - 0.15)
       if (patience < 0.18) return triggerOrFallbackTailSlap(now, '居然把我甩墙上！看招，大鲸鱼尾巴拍脸——啪！！')
-      if (phase === 'normal' || phase === 'groggy') phase = 'warn'
+      if (phase === 'normal' || phase === 'groggy') setPhase('warn', now)
       return react(now, ['点击回应-傲娇生气'], { bubbleText: '呜哇，撞得尾巴都麻啦！轻点甩嘛！' })
     },
 
     onSoftSleepWakePoke() {
       const now = stepAt()
-      phase = 'groggy'
+      setPhase('groggy', now)
       sleepiness = clamp01(Math.max(sleepiness, 0.58))
       patience = clamp01(patience - 0.06)
       return react(now, ['打瞌睡被惊醒'], {
@@ -284,7 +302,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
     completeGroggyStretch() {
       const now = stepAt()
       if (phase === 'groggy') {
-        phase = 'normal'
+        setPhase('normal', now)
         sleepiness = clamp01(sleepiness - 0.22)
       }
       return buildSnapshot(now)
@@ -292,7 +310,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
 
     enterSulkingAfterTailSlap() {
       const now = stepAt()
-      phase = 'sulking'
+      setPhase('sulking', now)
       return buildSnapshot(now)
     },
 
@@ -304,7 +322,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
         patience = clamp01(patience + (wasUpset ? 0.44 : 0.24))
         affection = clamp01(affection + 0.14)
         mischief = clamp01(mischief - 0.06)
-        phase = 'normal'
+        setPhase('normal', now)
         const bubbleText = wasUpset
           ? '呜……看在你这么温柔顺毛的份上，这次就原谅你啦~'
           : (lineCursor++ % 2 === 0 ? '呼噜噜~ 头顶顺毛最舒服啦' : '被温柔摸摸头了，尾巴尖都在开心晃~')
@@ -318,7 +336,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
         if (phase === 'sulking') {
           patience = clamp01(patience + 0.18)
           if (patience >= 0.48) {
-            phase = 'normal'
+            setPhase('normal', now)
             pokeTimestamps.length = 0
             return react(now, ['点击回应-挠痒咯咯笑'], {
               bubbleText: '噗哈哈犯规！生闷气的时候不许偷挠肚皮啦~',
@@ -350,7 +368,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
         patience = clamp01(patience + (isDrink ? 0.52 : 0.48))
         affection = clamp01(affection + (isDrink ? 0.16 : 0.18))
         if (!isDrink) mischief = clamp01(mischief + 0.08)
-        phase = 'normal'
+        setPhase('normal', now)
         const followUp = isDrink ? '点击回应-害羞惊讶' : '点击回应-挠痒咯咯笑'
         return react(
           now,
@@ -367,7 +385,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
       }
       patience = clamp01(patience + 0.3)
       affection = clamp01(affection + 0.1)
-      if (patience >= 0.45) phase = 'normal'
+      if (patience >= 0.45) setPhase('normal', now)
       return react(now, ['吃饭·碗饭', '吃饭团', '吃白饭'], {
         bubbleText: wasUpset && phase === 'normal' ? '吃饱饱就不气啦，元气恢复中~' : '大口干饭香喷喷，元气恢复中~',
         heartPulse: wasUpset && phase === 'normal',
@@ -381,18 +399,18 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
       if (mood === 'angry') {
         patience = clamp01(patience - 0.25 * Math.max(0.4, c))
         if (c >= 0.72 || patience < 0.18) return triggerOrFallbackTailSlap(now, '哼！！说得我都炸毛了，看尾巴——啪！！')
-        phase = 'protest'
+        setPhase('protest', now)
         return react(now, ['原地敲击桌面互动', '点击回应-傲娇生气'])
       }
       if (mood === 'tsundere') {
         mischief = clamp01(mischief + 0.1 * c)
-        if (phase === 'normal') phase = 'warn'
+        if (phase === 'normal') setPhase('warn', now)
         return react(now, ['点击回应-傲娇生气', '点击回应-害羞惊讶'])
       }
       if (mood === 'happy') {
         affection = clamp01(affection + 0.12 * c)
         patience = clamp01(patience + 0.15 * c)
-        if (phase !== 'tail-slap' && (phase !== 'sulking' || c >= 0.7)) phase = 'normal'
+        if (phase !== 'tail-slap' && (phase !== 'sulking' || c >= 0.7)) setPhase('normal', now)
         return react(now, ['点击回应-开心跃动', '工作状态-雀跃庆祝', '轻快摇摆舞'], {
           heartPulse: c >= 0.55,
           reverseFacing: phase === 'sulking',
@@ -400,7 +418,7 @@ export function createPetAffect(options: PetAffectOptions = {}): PetAffectContro
       }
       if (mood === 'shy') {
         affection = clamp01(affection + 0.1 * c)
-        if (phase === 'warn' || phase === 'protest') phase = 'normal'
+        if (phase === 'warn' || phase === 'protest') setPhase('normal', now)
         return react(now, ['点击回应-害羞惊讶', '点击回应-挠痒咯咯笑'], { heartPulse: true })
       }
       if (mood === 'curious') {

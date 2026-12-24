@@ -32,6 +32,9 @@ function ownerRemote(ctx: Context) {
 }
 
 it('revokes all active observe and control grants across sessions when avenlo/panic-silent(true) fires', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'avenlo-obs-panic-grants-'))
+  cleanups.push(() => rm(home, { recursive: true, force: true }))
+  vi.stubEnv('DSH_HOME', home)
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
@@ -115,6 +118,20 @@ it('revokes all active observe and control grants across sessions when avenlo/pa
   expect(remote.status(s1, sig).observeTargets).toEqual([])
   expect(remote.status(s2, sig).active).toBe(false)
   expect(remote.status(s2, sig).controlTargets).toEqual([])
+
+  // P0-3A: avenlo/silent-changed(false) lifts panic lockout without auto-restoring revoked grants, allowing fresh grants to work again.
+  ctx.emit('avenlo/silent-changed', false)
+  expect(remote.status(s1, sig).active).toBe(false)
+  expect(remote.status(s2, sig).active).toBe(false)
+  const freshCtrlRes = await ctx.tools.execute({
+    name: 'avenlo_observe_act',
+    callId: ToolCallId('call-ctrl-after-unmute'),
+    arguments: { target: 'screen', action: 'click', x: 100, y: 100 },
+    agent: agent2,
+    signal: callSig,
+  })
+  expect(freshCtrlRes.isError).toBe(false)
+  expect(remote.status(s2, sig).controlTargets).toContain('screen')
 })
 
 it('pauses ambient sensing on avenlo/silent-changed(true) and recovers after panic-silent via avenlo/silent-changed(false)', async () => {
@@ -175,18 +192,23 @@ it('pauses ambient sensing on avenlo/silent-changed(true) and recovers after pan
   })
   const callsAfterNormalResume = senseCalls
 
-  // 3. Emergency panic-silent(true) CANNOT be lifted by avenlo/silent-changed(false); only panic-silent(false) recovers.
+  // 3. P0-3A: Both avenlo/silent-changed(false) and avenlo/panic-silent(false) clear panicSilentActive and resume ambient sensing.
   ctx.emit('avenlo/panic-silent', true)
   expect(pulse?.current().paused).toBe(true)
-  ctx.emit('avenlo/silent-changed', false)
-  await new Promise<void>((resolve) => { setTimeout(resolve, 40) })
-  expect(pulse?.current().paused).toBe(true)
   expect(pulse?.current().pauseReason).toBe('panic-silent')
-  expect(senseCalls).toBe(callsAfterNormalResume)
-
-  ctx.emit('avenlo/panic-silent', false)
+  ctx.emit('avenlo/silent-changed', false)
   await vi.waitFor(() => {
     expect(senseCalls).toBeGreaterThan(callsAfterNormalResume)
+    expect(pulse?.current().paused).toBe(false)
+    expect(pulse?.current().category).toBe('coding')
+  })
+  const callsAfterSilentChangedRecovery = senseCalls
+
+  ctx.emit('avenlo/panic-silent', true)
+  expect(pulse?.current().paused).toBe(true)
+  ctx.emit('avenlo/panic-silent', false)
+  await vi.waitFor(() => {
+    expect(senseCalls).toBeGreaterThan(callsAfterSilentChangedRecovery)
     expect(pulse?.current().paused).toBe(false)
     expect(pulse?.current().category).toBe('coding')
   })

@@ -10,32 +10,19 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { ensureCurrentProcessDpiAware, loadCuaDriverModule } from './cua-driver-loader.ts'
 import {
-  ESCALATION_REASONS,
-  ESCALATION_TARGETS,
-  parseBigIntWindowId,
-  parseFastMouseSteps,
-  parseToolRawJson,
-  serializeCallToolPayload,
-  serializeCuaWindow,
-  serializeCuaWindowState,
-  toFastMouseStepFromActParams,
-  type CuaWorkerDispatcher,
-  type CuaWorkerDispatcherOptions,
-  type CuaWorkerOp,
-  type CuaWorkerRequest,
-  type CuaWorkerResponse,
-  type CuaWorkerRoiCaptureResult,
-  type SerializedCuaElement,
-  type SerializedCuaWindow,
-  type SerializedCuaWindowState,
-  type SerializedDesktopState,
+  createSerialQueue, ESCALATION_REASONS, ESCALATION_TARGETS, parseBigIntWindowId, parseFastMouseSteps,
+  parseToolRawJson, serializeCallToolPayload, serializeCuaWindow, serializeCuaWindowState, toFastMouseStepFromActParams,
+  type CuaWorkerDispatcher, type CuaWorkerDispatcherOptions, type CuaWorkerOp, type CuaWorkerRequest,
+  type CuaWorkerResponse, type CuaWorkerRoiCaptureResult, type SerializedCuaElement, type SerializedCuaWindow,
+  type SerializedCuaWindowState, type SerializedDesktopState,
 } from './cua-worker-protocol.ts'
 import { asFiniteNumber, clampInt, errorMessage, pickDefined, setBoundedMapEntry } from './internal-utils.ts'
 import { ObservationError, toAbortedObservationError } from './types.ts'
 import type { CuaActionResult, CuaDriverInstance, CuaDriverModule, CuaWindowState } from './types.ts'
 import { isMouseSpeedProfile, type FastMousePoint, type FastMouseStep } from './types-fast-control.ts'
 import { assertSignalNotAborted, isPlainObject, reportObservationUnexpectedFallback, waitWithAbortSignal } from './ui-tree-utils.ts'
-import { createWin32KeyboardFfi, FOREGROUND_TEXT_CHUNK_UNITS, tryDispatchWin32FastKeyAction, type Win32KeyboardFfi } from './win32-fast-keyboard.ts'
+import { createWin32KeyboardFfi, flushPendingClipboardRestore, FOREGROUND_TEXT_CHUNK_UNITS, tryDispatchWin32FastKeyAction, type Win32KeyboardFfi } from './win32-fast-keyboard.ts'
+import { createWin32FocusManager, isGlobalShellHotkey, type Win32FocusApi } from './win32-focus.ts'
 import { executeFastMouseBatch, loadWin32FastMouseFfi, type Win32MouseFfi } from './win32-fast-mouse.ts'
 import { guardPointerOwner, loadPointerOwner, type PointerOwner } from './skydive-pointer.ts'
 import { captureRoiGrayscale, loadWin32RoiCaptureFfi, type Win32RoiCaptureFfi } from './win32-fast-roi-diff.ts'
@@ -44,18 +31,17 @@ import {
   loadWin32DesktopCaptureFfi,
   selectVisibleForegroundWindow,
 } from './win32-desktop-capture.ts'
-import { loadWin32ElevationProbe, loadWin32ModifierReleaser } from './win32-worker-guard.ts'
+import {
+  assertWin32SecureDesktopReady,
+  createPreClickRoiCaptureSlot,
+  loadWin32ElevationProbe,
+  loadWin32ModifierReleaser,
+  loadWin32SecureDesktopProbe,
+} from './win32-worker-guard.ts'
 
 export type {
-  CuaWorkerDispatcher,
-  CuaWorkerDispatcherOptions,
-  CuaWorkerOp,
-  CuaWorkerRequest,
-  CuaWorkerResponse,
-  CuaWorkerRoiCaptureResult,
-  SerializedCuaElement,
-  SerializedCuaWindow,
-  SerializedCuaWindowState,
+  CuaWorkerDispatcher, CuaWorkerDispatcherOptions, CuaWorkerOp, CuaWorkerRequest, CuaWorkerResponse,
+  CuaWorkerRoiCaptureResult, SerializedCuaElement, SerializedCuaWindow, SerializedCuaWindowState,
 }
 
 interface CachedSnapshotContext {
@@ -103,13 +89,19 @@ export function createCuaWorkerDispatcher(
   options: CuaWorkerDispatcherOptions & {
     readonly pointerOwner?: PointerOwner
     readonly win32KeyboardFfi?: Win32KeyboardFfi
+    readonly isSecureDesktopActive?: () => boolean
+    readonly focusApi?: Win32FocusApi
   } = {},
 ): CuaWorkerDispatcher {
   let pointerOwner = options.pointerOwner
+  const focusMgr = createWin32FocusManager(options.focusApi ? { api: options.focusApi } : {})
   let mod: CuaDriverModule | undefined
   let driver: CuaDriverInstance | undefined
   let driverInitPromise: Promise<{ readonly mod: CuaDriverModule; readonly driver: CuaDriverInstance }> | undefined
-  const inFlight = new Map<string, AbortController>()
+  const inFlight = new Map<string, { readonly controller: AbortController; readonly kind: 'control' | 'observe' }>()
+  const CONTROL_IN_FLIGHT_OPS = new Set<CuaWorkerRequest['op']>(['act', 'batch_act', 'fast_mouse_batch', 'browser_tool', 'cursor_control'])
+  const SERIAL_CONTROL_OPS = new Set<CuaWorkerRequest['op']>(['act', 'batch_act', 'fast_mouse_batch'])
+  const serialControl = createSerialQueue()
   const snapshots = new Map<string, CachedSnapshotContext>()
   const zooms = new Map<string, CachedZoomContext>()
   const exePathByPid = new Map<number, string>()
@@ -139,6 +131,20 @@ export function createCuaWorkerDispatcher(
         `observation: 目标窗口 (pid=${String(normalizedPid)}) 以管理员权限运行（受 Windows UIPI 隔离限制，普通权限进程无法向其注入鼠标或键盘输入）；请以管理员身份启动 Avenlo 或手动完成该操作`,
       )
     }
+  }
+
+  const checkSecureDesktop = (): void => {
+    const active = options.isSecureDesktopActive !== undefined ? options.isSecureDesktopActive()
+      : (options.loadCuaDriver !== undefined ? false : (loadWin32SecureDesktopProbe()?.isSecureDesktopActive() ?? false))
+    assertWin32SecureDesktopReady(active)
+  }
+  const buildPointerGuards = (src: Readonly<Record<string, unknown>>) => {
+    if (src.skydivePointer !== true) return {}
+    const owner = (pointerOwner ??= loadPointerOwner())
+    const rawPid = asFiniteNumber(src.pid)
+    const p = rawPid !== undefined ? Math.trunc(rawPid) : undefined
+    const w = src.windowId !== undefined ? parseBigIntWindowId(src.windowId) : undefined
+    return { assertHit: guardPointerOwner(owner, p, w, asString(src.expectedExePath)) }
   }
 
   const ensureDriver = async (): Promise<{ readonly mod: CuaDriverModule; readonly driver: CuaDriverInstance }> => {
@@ -227,16 +233,15 @@ export function createCuaWorkerDispatcher(
   }
 
   const cancel = (targetId: string, reason?: string): boolean => {
-    const controller = inFlight.get(targetId)
-    if (controller === undefined) return false
-    controller.abort(toAbortedObservationError(new Error(reason ?? '操作已被撤销或中止')))
+    const entry = inFlight.get(targetId)
+    if (entry === undefined) return false
+    entry.controller.abort(toAbortedObservationError(new Error(reason ?? '操作已被撤销或中止')))
     return true
   }
 
   const dispose = async (): Promise<void> => {
-    for (const controller of inFlight.values()) {
-      controller.abort(toAbortedObservationError(new Error('worker disposed')))
-    }
+    for (const entry of inFlight.values()) entry.controller.abort(toAbortedObservationError(new Error('worker disposed')))
+    flushPendingClipboardRestore()
     inFlight.clear()
     snapshots.clear()
     zooms.clear()
@@ -377,6 +382,7 @@ export function createCuaWorkerDispatcher(
     const displayId = asString(params.displayId) ?? 'primary'
 
     if (pid !== undefined && actionKind !== 'bring_to_front') checkTargetUipiElevation(pid)
+    if (actionKind !== 'bring_to_front' && actionKind !== 'wait') checkSecureDesktop()
 
     const physical = params.skydivePointer === true
     const fastStep = extractFastMouseStepCandidate(params)
@@ -396,12 +402,18 @@ export function createCuaWorkerDispatcher(
         if (physical && !hasCoords) {
           throw new ObservationError('INVALID_ACTION', '控屏要求指定鼠标位置和受控移动轨迹。')
         }
-        const fastRes = await executeFastMouseBatch([fastStep], fastFfi, physical
-          ? {
-            ...effectiveMouseOptions,
-            assertHit: guardPointerOwner(pointerOwner ??= loadPointerOwner(), windowPid, targetWinId, expectedExePath),
-          }
-          : effectiveMouseOptions)
+        const isClickStep = fastStep.kind === 'click' || fastStep.kind === 'right_click'
+          || fastStep.kind === 'double_click' || fastStep.kind === 'triple_click'
+        const preClickSlot = params.capturePreClickRoi === true && isClickStep
+          ? createPreClickRoiCaptureSlot(resolveRoiCaptureFfi)
+          : undefined
+        const resolvedOwner = physical ? (pointerOwner ??= loadPointerOwner()) : pointerOwner
+        const fgBefore = focusMgr.sampleForeground()
+        const fastRes = await executeFastMouseBatch([fastStep], fastFfi, {
+          ...effectiveMouseOptions,
+          ...(preClickSlot === undefined ? {} : { onBeforeClickDown: preClickSlot.onBeforeClickDown }),
+          ...(physical ? { assertHit: guardPointerOwner(resolvedOwner, windowPid, targetWinId, expectedExePath) } : {}),
+        })
         if (fastRes.aborted) {
           throw new ObservationError(
             'ABORTED',
@@ -422,6 +434,9 @@ export function createCuaWorkerDispatcher(
           finalY: fastRes.finalPos.y,
           ...(physical && fastRes.dispatchedEvents > 0 && !abortedAfterMouse(signal)
             ? readConfirmedCursor(fastFfi, fastRes.finalPos) : undefined),
+          ...(fgBefore ? { fgBefore } : {}),
+          ...((fgAfter => fgAfter ? { fgAfter } : {})(focusMgr.sampleForeground())),
+          ...preClickSlot?.readFields(),
           ...coordMeta,
         }
       }
@@ -430,15 +445,25 @@ export function createCuaWorkerDispatcher(
     if (physical && (params.deliveryMode !== 'foreground' || !['type_text', 'press_key', 'hotkey'].includes(actionKind))) {
       throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', '实体鼠标驱动不可用，已取消操作。')
     }
-    const pointerGuard = physical
+    const shellHotkey = targetWinId === undefined && isGlobalShellHotkey(actionKind, params.keys)
+    const pointerGuard = physical && !shellHotkey
       ? guardPointerOwner(pointerOwner ??= loadPointerOwner(), windowPid, targetWinId, expectedExePath)
       : undefined
-    pointerGuard?.()
     if ((params.deliveryMode === 'foreground' || physical) && (actionKind === 'press_key' || actionKind === 'hotkey' || actionKind === 'type_text')) {
+      const fgCheck = shellHotkey ? { ok: true as const } : await focusMgr.ensureForegroundForKeyboard(targetWinId)
+      if (!fgCheck.ok) {
+        throw new ObservationError('CONTROL_DENIED', `focus_lost: ${JSON.stringify({ hwnd: fgCheck.current?.hwnd, pid: fgCheck.current?.pid })}`)
+      }
+      pointerGuard?.()
       const fastKeyReceipt = await tryDispatchWin32FastKeyAction(actionKind, params, resolveFastKeyboardFfi(), signal, pointerGuard)
-      if (fastKeyReceipt !== undefined) return fastKeyReceipt
+      if (fastKeyReceipt !== undefined) {
+        return {
+          ...fastKeyReceipt,
+          ...(fgCheck.fgBefore ? { fgBefore: fgCheck.fgBefore } : {}), ...(fgCheck.fgAfter ? { fgAfter: fgCheck.fgAfter } : {}),
+        }
+      }
       assertSignalNotAborted(signal)
-    }
+    } else pointerGuard?.()
     const { mod: loadedMod, driver: instance } = await ensureDriver()
     assertSignalNotAborted(signal)
     pointerGuard?.()
@@ -565,14 +590,11 @@ export function createCuaWorkerDispatcher(
         return { performed: 'hover', deliveryMode: 'foreground', x, y }
       }
       case 'drag': {
-        const x = asFiniteNumber(params.x) ?? 0
-        const y = asFiniteNumber(params.y) ?? 0
-        const toX = asFiniteNumber(params.toX) ?? 0
-        const toY = asFiniteNumber(params.toY) ?? 0
-        const coords = { x, y, toX, toY }
+        const x = asFiniteNumber(params.x) ?? 0, y = asFiniteNumber(params.y) ?? 0
+        const toX = asFiniteNumber(params.toX) ?? 0, toY = asFiniteNumber(params.toY) ?? 0
         return runDriverOrCallTool(
           { from_x: x, from_y: y, to_x: toX, to_y: toY, ...(fromZoom ? { from_zoom: true } : {}) },
-          coords,
+          { x, y, toX, toY },
           () => instance.drag({ startX: x, startY: y, endX: toX, endY: toY, target: cuaTarget }, { signal }),
         )
       }
@@ -710,6 +732,7 @@ export function createCuaWorkerDispatcher(
         return apps !== undefined ? { apps } : { apps: [], rawText: out.text }
       }
       case 'list_windows': {
+        focusMgr.sampleForeground()
         const { driver: instance } = await readyDriver(signal)
         const pid = asFiniteNumber(params.pid)
         const out = await instance.listWindows(
@@ -735,6 +758,7 @@ export function createCuaWorkerDispatcher(
         return { windows: out.windows.map(win => serializeCuaWindow(win, maxZ, exePathByPid, foregroundWindowId)) }
       }
       case 'get_desktop_state': {
+        focusMgr.sampleForeground()
         const scope = asString(params.scope) === 'all' ? 'all' : 'primary'
         const rawMonitor = asFiniteNumber(params.monitorIndex)
         const monitorIndex = rawMonitor !== undefined && Number.isInteger(rawMonitor) && rawMonitor >= 1
@@ -751,6 +775,7 @@ export function createCuaWorkerDispatcher(
             maxDimension,
             ...(monitorIndex === undefined ? {} : { monitorIndex }),
             ...(focusWindowId ? { focusWindowId } : {}),
+            ...(asBoolean(params.fitBudget) === true ? { fitBudget: true } : {}),
           })
           if (nativeShot.available) return nativeShot
         }
@@ -862,15 +887,18 @@ export function createCuaWorkerDispatcher(
       case 'batch_act': {
         const steps: readonly unknown[] = Array.isArray(params.steps) ? params.steps : []
         const sharedBase = pickDefined({
-          pid: asFiniteNumber(params.pid),
-          windowId: params.windowId,
-          displayId: asString(params.displayId),
-          deliveryMode: asString(params.deliveryMode),
-          fastMouse: asBoolean(params.fastMouse),
+          pid: asFiniteNumber(params.pid), windowId: params.windowId, displayId: asString(params.displayId),
+          deliveryMode: asString(params.deliveryMode), fastMouse: asBoolean(params.fastMouse),
           mouseSpeed: isMouseSpeedProfile(params.mouseSpeed) ? params.mouseSpeed : undefined,
-          cornerFailSafe: asBoolean(params.cornerFailSafe),
-          dryRun: asBoolean(params.dryRun),
+          cornerFailSafe: asBoolean(params.cornerFailSafe), dryRun: asBoolean(params.dryRun),
+          skydivePointer: asBoolean(params.skydivePointer), expectedExePath: asString(params.expectedExePath),
         })
+        const widKey = (v: unknown) => (typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint') ? String(v) : v
+        const sameGuardKey = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean =>
+          asFiniteNumber(a.pid) === asFiniteNumber(b.pid)
+          && widKey(a.windowId) === widKey(b.windowId)
+          && asString(a.expectedExePath) === asString(b.expectedExePath)
+          && (a.skydivePointer === true) === (b.skydivePointer === true)
         const completedSteps: Readonly<Record<string, unknown>>[] = []
         const failBatch = (stepIndex: number, action: string, code: string, error: string) => ({
           batchSucceeded: false, totalSteps: steps.length, completedCount: completedSteps.length, completedSteps,
@@ -893,7 +921,7 @@ export function createCuaWorkerDispatcher(
               if (!isPlainObject(nextRaw)) break
               const nextMerged = { ...sharedBase, ...nextRaw }
               const nextFast = extractFastMouseStepCandidate(nextMerged)
-              if (nextFast === undefined) break
+              if (nextFast === undefined || !sameGuardKey(mergedFirst, nextMerged)) break
               runSteps.push(nextFast)
               runKinds.push(asString(nextRaw.kind) ?? nextFast.kind)
               runPids.push(asFiniteNumber(nextMerged.pid))
@@ -901,11 +929,13 @@ export function createCuaWorkerDispatcher(
             }
             let completedInRun = 0
             try {
+              checkSecureDesktop()
               for (const stepPid of runPids) {
                 if (stepPid !== undefined) checkTargetUipiElevation(stepPid)
               }
               const fastBatch = await executeFastMouseBatch(runSteps, fastFfi, {
                 ...fastMouseOptionsFromParams(mergedFirst, signal),
+                ...buildPointerGuards(mergedFirst),
                 onStepComplete: (done) => {
                   completedInRun = done + 1
                   const doneKind = runKinds[done] ?? 'move'
@@ -960,17 +990,17 @@ export function createCuaWorkerDispatcher(
         return { batchSucceeded: true, totalSteps: steps.length, completedCount: completedSteps.length, completedSteps }
       }
       case 'fast_mouse_batch': {
+        checkSecureDesktop()
         const pid = asFiniteNumber(params.pid)
         if (pid !== undefined) checkTargetUipiElevation(pid)
         const fastSteps = parseFastMouseSteps(params.steps)
-        const ffi = resolveFastMouseFfi()
-        if (ffi === null) {
-          throw new ObservationError(
-            'ACTION_DRIVER_UNAVAILABLE',
-            'observation: 当前环境未启用 Win32 fast_mouse_batch 硬件直连驱动',
-          )
+        const fastFfi = resolveFastMouseFfi()
+        if (fastFfi === null) {
+          throw new ObservationError('ACTION_DRIVER_UNAVAILABLE', 'observation: 当前环境未启用 Win32 fast_mouse_batch 硬件直连驱动')
         }
-        return await executeFastMouseBatch(fastSteps, ffi, fastMouseOptionsFromParams(params, signal))
+        return await executeFastMouseBatch(fastSteps, fastFfi, {
+          ...fastMouseOptionsFromParams(params, signal), ...buildPointerGuards(params),
+        })
       }
       case 'roi_diff_capture': {
         const x = asFiniteNumber(params.x) ?? 0
@@ -1019,9 +1049,9 @@ export function createCuaWorkerDispatcher(
       }
       case 'release_modifiers': {
         let abortedCount = 0
-        for (const [id, ctrl] of inFlight.entries()) {
-          if (id !== req.id) {
-            ctrl.abort(toAbortedObservationError(new Error('co-drive interrupted: release_modifiers')))
+        for (const [id, entry] of inFlight.entries()) {
+          if (id !== req.id && entry.kind === 'control') {
+            entry.controller.abort(toAbortedObservationError(new Error('co-drive interrupted: release_modifiers')))
             abortedCount += 1
           }
         }
@@ -1056,7 +1086,7 @@ export function createCuaWorkerDispatcher(
       throw toAbortedObservationError(externalSignal.reason)
     }
     const callController = new AbortController()
-    inFlight.set(req.id, callController)
+    inFlight.set(req.id, { controller: callController, kind: CONTROL_IN_FLIGHT_OPS.has(req.op) ? 'control' : 'observe' })
     const onExternalAbort = (): void => {
       callController.abort(toAbortedObservationError(externalSignal?.reason))
     }
@@ -1065,7 +1095,11 @@ export function createCuaWorkerDispatcher(
       const combined = externalSignal === undefined
         ? callController.signal
         : AbortSignal.any([externalSignal, callController.signal])
-      return await runOperation(req, combined)
+      const exec = () => {
+        if (combined.aborted) throw toAbortedObservationError(combined.reason)
+        return runOperation(req, combined)
+      }
+      return await (SERIAL_CONTROL_OPS.has(req.op) ? serialControl(exec) : exec())
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort)
       inFlight.delete(req.id)

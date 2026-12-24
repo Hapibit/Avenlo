@@ -111,7 +111,7 @@ export interface PetProtocolHost {
   readonly playLocalEvent: (shape: Shape, category: 'balance' | 'whisper') => void
   readonly startSoftSleep: (shape: Shape) => void
   readonly endSoftSleep: (shape: Shape) => void
-  readonly setCallSpeaking: (shape: Shape | undefined, speaking: boolean, level?: number) => void
+  readonly setCallSpeaking: (shape: Shape | undefined, speaking: boolean, level?: number, source?: 'command' | 'call') => void
 }
 
 /** 桌宠协议命令执行与消息接收句柄。 */
@@ -155,7 +155,7 @@ const COMMAND_HANDLERS: { [K in PetDesktopCommand['kind']]: CommandHandler<K> } 
   speaking: (host, cmd) => {
     const { dom, state, audioCtrl, bubbleTimer, bubbleView } = host
     if (cmd.speaking) { audioCtrl.stopVoice(); audioCtrl.stopBubbleSpeechSfx() }
-    host.setCallSpeaking(state.current, cmd.speaking, cmd.level)
+    host.setCallSpeaking(state.current, cmd.speaking, cmd.level, 'command')
     const caption = cmd.caption
     if (cmd.speaking && caption?.text !== undefined) {
       bubbleView.setStatus(caption.text, 60_000)
@@ -181,15 +181,17 @@ const COMMAND_HANDLERS: { [K in PetDesktopCommand['kind']]: CommandHandler<K> } 
   },
 
   'panic-hide': (host, cmd) => {
-    const { container, state, audioCtrl, stageFx } = host
+    const { container, state, hooks, audioCtrl, stageFx, bubbleView } = host
     if (cmd.hidden) {
-      audioCtrl.stopVoice(); audioCtrl.stopBubbleSpeechSfx()
+      audioCtrl.stopVoice(); audioCtrl.stopBubbleSpeechSfx(); bubbleView.finishActivePtt(true)
       host.clearTailRush(state.current); container.dataset.panicHidden = 'true'
+      hooks.releaseInput()
     } else {
       delete container.dataset.panicHidden
     }
     stageFx.setSuppressed({ panicHidden: cmd.hidden })
     host.syncEdgePeekSuppression(); host.syncLivingRigState()
+    if (!cmd.hidden) { host.layoutCtrl.updateBodyHit(); hooks.requestInputSync() }
   },
 
   'walk-to': (host, cmd) => {
@@ -570,7 +572,7 @@ function handleNoticeMessage(host: PetProtocolHost, message: Extract<PetDesktopM
       return
     }
     const pending = { id: request.requestId, generation: state.generation }
-    state.pendingReminder = pending; setStatus(message.text, 10_000); state.visibleReminder = request.requestId
+    state.pendingReminder = pending; setStatus(message.text, 10_000, undefined, undefined, undefined, 'reminder'); state.visibleReminder = request.requestId
     view.requestAnimationFrame(() => view.requestAnimationFrame(() => {
       if (state.pendingReminder !== pending || state.disposed) return
       const visible = state.generation === pending.generation && state.current === shape && shape.sleep === 'awake'
@@ -631,7 +633,8 @@ function handleNoticeMessage(host: PetProtocolHost, message: Extract<PetDesktopM
     }
     dom.callPanel.hidden = !activeCall || (wasRequested && !dom.composer.hidden)
     dom.callState.textContent = message.text
-    host.setCallSpeaking(state.current, message.call === 'speaking')
+    if (!activeCall && state.current !== undefined) state.current.commandSpeaking = false
+    host.setCallSpeaking(state.current, message.call === 'speaking', undefined, 'call')
     if (message.muted !== undefined) presentMuteButton(doc, dom.mute, message.muted)
     if (!activeCall) { state.callRequested = false; presentMuteButton(doc, dom.mute, false) }
     if (dom.menu.open && wasRequested !== state.callRequested) menuCtrl.renderActions()
@@ -785,13 +788,20 @@ export function createPetProtocolHandler(host: PetProtocolHost): PetProtocolHand
     init: (m) => { host.initialize(m.generation, m.layout, m.identity) },
     layout: (m) => { if (m.generation === state.generation) layoutCtrl.applyLayout(m.layout) },
     viewport: (m) => { if (m.generation === state.generation) layoutCtrl.syncViewport(m.viewport) },
+    'skydive-passive': (m) => {
+      if (m.generation !== state.generation) return
+      state.skydivePassive = m.passive
+      if (state.skydivePassive) hooks.cancelTransientOverlay(true)
+      host.syncLivingRigState()
+      if (state.controlsMounted) layoutCtrl.layoutStatus()
+    },
     displays: (m) => {
       state.displays = m.displays
       if (edgePeekCtrl.isActive()) edgePeekCtrl.exit(false)
       if (state.current?.motion !== undefined) layoutCtrl.reclampMotionForDisplays(state.current)
       menuCtrl.layoutMenu(); host.evaluateEdgePeekAtRest(); hooks.requestInputSync()
     },
-    'overlay-cancel': () => { hooks.cancelTransientOverlay() },
+    'overlay-cancel': (m) => { hooks.cancelTransientOverlay(m.includePanel === true) },
     'cursor-gaze': (m) => {
       if (m.generation !== state.generation || !state.current || state.current.disposed || state.current.sleep !== 'awake'
         || state.current.motion !== undefined || container.hidden || doc.hidden || container.dataset.panicHidden === 'true'

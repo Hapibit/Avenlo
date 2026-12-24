@@ -6,6 +6,25 @@ import type { DesktopBrowserBridge } from '@deepseek-ai/dsh-client-ui-sidebar-br
 import type { PetDesktopApi } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import type { SkydiveBridge } from './skydive-protocol.ts'
 
+/** Immutable display geometry bound to a granted `getDisplayMedia()` WebRTC screen video stream. */
+export interface WebRtcStreamViewport {
+  readonly displayId: string
+  readonly physicalBounds: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
+  readonly logicalBounds: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
+  readonly dpiScale: number
+  readonly captureEpoch: number
+}
+
 /** IPC channel names kept private to the desktop application bundle. */
 export const DESKTOP_IPC = {
   shortcutsInput: 'dsh-desktop:shortcuts-input',
@@ -24,6 +43,7 @@ export const DESKTOP_IPC = {
   browserOpenRequested: 'dsh-desktop:browser-open-requested',
   directoryPick: 'dsh-desktop:directory-pick',
   deviceInfo: 'dsh-desktop:device-info',
+  displayMediaViewport: 'dsh-desktop:display-media-viewport',
   localeBootstrap: 'dsh-desktop:locale-bootstrap',
   localeChanged: 'dsh-desktop:locale-changed',
   updatesStatus: 'dsh-desktop:updates-status',
@@ -83,6 +103,8 @@ export interface DshDesktopProductApi {
    * @returns `name=value` fields separated by `; `, with no hostname, user name, or serial number.
    */
   deviceInfo(): Promise<string>
+  /** Read the immutable display viewport bound to the latest granted `getDisplayMedia()` screen track. */
+  displayMediaViewport?(): Promise<WebRtcStreamViewport | null>
   readonly updates: {
     status(): Promise<DesktopUpdatePresentation>
     open(): Promise<void>

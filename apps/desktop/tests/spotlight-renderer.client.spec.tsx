@@ -113,5 +113,6 @@ describe('Ghost Spotlight renderer (client DOM & reduced-motion CSS)', () => {
     expect(arrowHead.getAttribute('points')).toContain('160,150')
     expect(pin.hidden).toBe(false)
     expect(pin.textContent).toBe('1')
+    expect(pin.style.transform).toContain('translate3d(')
   })
 })

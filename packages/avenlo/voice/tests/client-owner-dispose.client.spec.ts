@@ -189,7 +189,7 @@ describe('LiveVoiceOwner and LiveClientSession teardown', () => {
     expect(mocks.stopConfirmed).toHaveBeenCalledWith('call-token-1')
   })
 
-  it('blocks cross-surface dials with CALL_BUSY and broadcasts setVoice across sibling idle sessions', async () => {
+  it('blocks Skydive cross-surface dials with CALL_BUSY while allowing chat <-> pet conversation handoff across sessions', async () => {
     const owner = new LiveVoiceOwner()
     try {
       const chatA = owner.sessionOf('chat-a')
@@ -203,23 +203,145 @@ describe('LiveVoiceOwner and LiveClientSession teardown', () => {
       expect(chatB.snapshot.voice).toBe('Momo')
       expect(skydive.snapshot.voice).toBe('Momo')
 
-      // Active chat call blocks Skydive and Pet dials with CALL_BUSY without mutating rejected session callOwner.
+      // Active chat call blocks Skydive with CALL_BUSY without mutating rejected session callOwner.
       await chatA.start()
       expect(chatA.snapshot.phase).toBe('listening')
       expect(pet.callOwner).toBe('chat')
       await skydive.start({ skydive: true, shareScreen: true })
       expect(skydive.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
       expect(skydive.callOwner).toBe('chat')
-      await pet.start({ pet: true, petId: 'pet-1' })
-      expect(pet.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
-      expect(pet.callOwner).toBe('chat')
-      await chatA.stop()
 
-      // Active pet call blocks chat dial with CALL_BUSY.
+      // Conversation handoff: chat -> pet stops chatA before connecting pet-session.
       await pet.start({ pet: true, petId: 'pet-1' })
+      expect(chatA.snapshot.phase).toBe('idle')
       expect(pet.snapshot.phase).toBe('listening')
+      expect(pet.callOwner).toBe('pet')
+
+      // Active pet call also blocks Skydive with CALL_BUSY.
+      await skydive.start({ skydive: true, shareScreen: true })
+      expect(skydive.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
+
+      // Conversation handoff: pet -> chat stops pet-session before connecting chatB (no CALL_BUSY, no dual call).
       await chatB.start()
-      expect(chatB.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
+      expect(pet.snapshot.phase).toBe('idle')
+      expect(chatB.snapshot.phase).toBe('listening')
+      expect(chatB.snapshot.errorCode).toBeUndefined()
+      await chatB.stop()
+
+      // Failed closeSkydiveCall keeps retry ownership until stopConfirmed succeeds.
+      vi.mocked(startLiveCall).mockResolvedValueOnce({
+        callToken: 'sky-token-1',
+        callId: 'sky-1',
+        voice: 'Tina',
+        transport: 'aliyun-websocket',
+        audioPath: '/plugins/avenlo-voice/audio?call=sky-token-1',
+        skydive: true,
+        shareScreen: true,
+      })
+      await skydive.start({ skydive: true, shareScreen: true })
+      expect(skydive.snapshot.phase).toBe('listening')
+      mocks.stopConfirmed.mockRejectedValueOnce(new Error('host unreachable'))
+      await expect(owner.closeSkydiveCall('avenlo-skydive-1')).rejects.toThrow('host unreachable')
+      expect(owner.get('avenlo-skydive-1')).toBe(skydive)
+      mocks.stopConfirmed.mockResolvedValueOnce(undefined)
+      await owner.closeSkydiveCall('avenlo-skydive-1')
+      expect(owner.get('avenlo-skydive-1')).toBeUndefined()
+    } finally {
+      owner.dispose()
+    }
+  })
+
+  it('aborts a connecting chat session before dialing a replacement chat session', async () => {
+    const owner = new LiveVoiceOwner()
+    try {
+      const chatA = owner.sessionOf('chat-connect-a')
+      const chatB = owner.sessionOf('chat-connect-b')
+      let releaseStatusA: (() => void) | undefined
+      vi.spyOn(chatA, 'refreshStatus').mockImplementationOnce(() => new Promise<void>((resolve) => { releaseStatusA = resolve }))
+      const dialA = chatA.start()
+      expect(chatA.snapshot.phase).toBe('connecting')
+      const dialB = chatB.start()
+      await Promise.resolve()
+      expect(chatA.snapshot.phase).toBe('idle')
+      releaseStatusA?.()
+      await Promise.all([dialA, dialB])
+      expect(chatB.snapshot.phase).toBe('listening')
+      await chatB.stop()
+    } finally {
+      owner.dispose()
+    }
+  })
+
+  it('arbitrates concurrent B + C conversation dials during A teardown so at most one AudioContext opens', async () => {
+    const owner = new LiveVoiceOwner()
+    try {
+      const a = owner.sessionOf('race-a')
+      const b = owner.sessionOf('race-b')
+      const c = owner.sessionOf('race-c')
+      const skydive = owner.sessionOf('race-skydive')
+
+      await a.start()
+      expect(a.snapshot.phase).toBe('listening')
+      mocks.audioContextCtorCount = 0
+
+      let releaseStopA: () => void = () => {}
+      const stopGate = new Promise<void>((resolve) => { releaseStopA = resolve })
+      const origStopA = a.stop.bind(a)
+      vi.spyOn(a, 'stop').mockImplementationOnce(async () => {
+        await stopGate
+        await origStopA()
+      })
+
+      const dialB = b.start()
+      const dialC = c.start()
+      await Promise.resolve()
+
+      // Cross-surface Skydive dial during in-flight conversation handoff is rejected with CALL_BUSY.
+      await skydive.start({ skydive: true, shareScreen: true })
+      expect(skydive.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_BUSY' })
+
+      releaseStopA()
+      await Promise.all([dialB, dialC])
+
+      expect(mocks.audioContextCtorCount).toBe(1)
+      expect(a.snapshot.phase).toBe('idle')
+      expect(b.snapshot.phase).toBe('idle')
+      expect(c.snapshot.phase).toBe('listening')
+      await c.stop()
+    } finally {
+      owner.dispose()
+    }
+  })
+
+  it('blocks concurrent B + C dials with zero AudioContexts while A hangup stopFence is still pending', async () => {
+    const owner = new LiveVoiceOwner()
+    try {
+      const a = owner.sessionOf('hangup-a')
+      const b = owner.sessionOf('hangup-b')
+      const c = owner.sessionOf('hangup-c')
+
+      await a.start()
+      expect(a.snapshot.phase).toBe('listening')
+      mocks.audioContextCtorCount = 0
+
+      let releaseRemoteStop: () => void = () => {}
+      const remoteStopGate = new Promise<void>((resolve) => { releaseRemoteStop = resolve })
+      mocks.stopConfirmed.mockImplementationOnce(async () => {
+        await remoteStopGate
+      })
+
+      const hangupA = a.stop()
+      expect(a.snapshot.phase).toBe('idle')
+      expect(owner.activity.stopState).toBe('pending')
+
+      await Promise.all([b.start(), c.start({ pet: true })])
+      expect(mocks.audioContextCtorCount).toBe(0)
+      expect(b.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_STOP_UNCONFIRMED' })
+      expect(c.snapshot).toMatchObject({ phase: 'idle', errorCode: 'CALL_STOP_UNCONFIRMED' })
+
+      releaseRemoteStop()
+      await hangupA
+      expect(owner.activity.stopState).toBe('clear')
     } finally {
       owner.dispose()
     }

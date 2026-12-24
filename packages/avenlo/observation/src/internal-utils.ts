@@ -56,9 +56,12 @@ export async function runWithAbortSignal<T>(signal: AbortSignal, task: () => Pro
   })
 }
 
-/** Clamp a finite number (or truncated integer) into `[min, max]`. */
+/** Clamp a finite number (or truncated integer) into `[min, max]`, returning `min` for non-finite values. */
 export function clampInt(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.trunc(value)))
+  const safeMin = Number.isFinite(min) ? Math.trunc(min) : 0
+  const safeMax = Number.isFinite(max) ? Math.trunc(max) : safeMin
+  if (!Number.isFinite(value)) return safeMin
+  return Math.min(safeMax, Math.max(safeMin, Math.trunc(value)))
 }
 
 /** Read a finite integer clamped to `[min, max]`, returning `fallback` when invalid. */

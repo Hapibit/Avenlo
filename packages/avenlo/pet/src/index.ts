@@ -1,17 +1,23 @@
 /** Host桌宠的单一生命周期：先收口持久操作，再撤回工具、Remote和自有域。 */
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import { z } from 'zod'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-plugin-state'
 import type { DomainHandle } from '@deepseek-ai/dsh-plugin-state'
 import type {} from '@deepseek-ai/dsh-tools'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { debugPetOptionalError, readCompanionPersonaContext, readOptionalService } from './ephemeral-chat.ts'
+import { openPetCoreDb } from './core-db-client.ts'
+import {
+  debugPetOptionalError, isIncognitoPetSession, readCompanionPersonaContext, readPetSessionMemoryLens,
+} from './ephemeral-chat.ts'
+import { hasActiveVoiceCall } from './remote-whisper.ts'
+import {
+  readAttentionArbiterPort, readCompanionService, readCompanionUiService, readCoreDbPort,
+  readDesktopPulseService, readMemoryDigestService, type FocusSignalInput,
+} from './service-contracts.ts'
 import { PetStore } from './store.ts'
+import { projectPluginStateCollectionView } from './store-runtime-views.ts'
 import { TodoStore } from './todo-store.ts'
 import { TodoReminderLeases } from './todo-reminder-lease.ts'
 declare module '@deepseek-ai/cordis' {
@@ -45,6 +51,8 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 import { wrapAttentionGateService } from './ambient-replan-dispatcher.ts'
+import { createPetProactiveDeliveryBridge } from './proactive-delivery-bridge.ts'
+import { parseProactiveFeedbackStateJson } from './proactive-replan-bridge.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { FlowBreakTracker } from './flow-break.ts'
@@ -68,10 +76,11 @@ import {
 } from './proactive-prompts.ts'
 import { DesktopFileWatcher } from './desktop-watcher.ts'
 import { PetFileOrganizer } from './file-organizer.ts'
+import { WindowsDesktopEnvironment } from './windows-known-folders.ts'
 import { MEME_DESCRIPTIONS } from './meme-descriptions.ts'
 import { PetUiRemote, readCompanionPosture } from './remote.ts'
 import { desktopInteractionSettings, proactiveChatSettings } from './state.ts'
-import { collapseWhitespace, finiteNumber, isRecord, lockedWriteJsonAtomic, nonEmptyTrimmed, pickDefined } from './shared.ts'
+import { collapseWhitespace, finiteNumber, isRecord, nonEmptyTrimmed, pickDefined } from './shared.ts'
 import { registerPetTools } from './tools.ts'
 import { petWorkTransition, taskFromTodo, workTaskFromEvent } from './work.ts'
 import type { Config } from './config.ts'
@@ -165,11 +174,9 @@ export function deriveDesktopPulseWorkPosture(
   }
 }
 function readCompanionProactivity(ctx: Context): number | undefined {
-  const raw: unknown = ctx.get('avenloCompanion')
-  if (typeof raw !== 'object' || raw === null || !('proactivity' in raw) || typeof raw.proactivity !== 'function') {
-    return undefined
-  }
-  const value: unknown = raw.proactivity.call(raw)
+  const service = readCompanionService(ctx)
+  if (typeof service?.proactivity !== 'function') return undefined
+  const value: unknown = service.proactivity()
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
@@ -181,28 +188,11 @@ function logPetProbeFallback(ctx: Context, scope: string, error: unknown): void 
   debugPetOptionalError(ctx, scope, error)
 }
 
-function hasActiveVoiceCall(ctx: Context, sessionId?: string): boolean {
-  const raw: unknown = ctx.get('avenloVoicePresence')
-  if (typeof raw !== 'object' || raw === null || !('hasActiveCall' in raw) || typeof raw.hasActiveCall !== 'function') return false
-  try {
-    const active: unknown = sessionId === undefined ? raw.hasActiveCall.call(raw) : raw.hasActiveCall.call(raw, sessionId)
-    return active === true
-  } catch (error: unknown) {
-    logPetProbeFallback(ctx, 'voice-presence-active', error)
-    return false
-  }
-}
-
-function readServiceRecord(ctx: Context, name: string): Record<string, unknown> | undefined {
-  const service = readOptionalService(ctx, name); return isRecord(service) ? service : undefined
-}
-function isServiceMethod(value: unknown): value is (...args: unknown[]) => unknown { return typeof value === 'function' }
-
 function readCompanionVoiceTier(ctx: Context): CompanionVoiceTier {
-  const service = readServiceRecord(ctx, 'avenloCompanion')
-  if (service === undefined || !isServiceMethod(service.snapshot)) return 'playful'
+  const service = readCompanionService(ctx)
+  if (typeof service?.snapshot !== 'function') return 'playful'
   try {
-    const rawSnap = service.snapshot.call(service)
+    const rawSnap = service.snapshot()
     const snap = isRecord(rawSnap) ? rawSnap : undefined
     const persona = isRecord(snap?.persona) ? snap.persona : undefined
     const style = isRecord(persona?.style) ? persona.style : undefined
@@ -210,7 +200,6 @@ function readCompanionVoiceTier(ctx: Context): CompanionVoiceTier {
     const input: CompanionStyleVoiceInput = pickDefined({
       playfulness: finiteNumber(style.playfulness),
       cute: finiteNumber(style.cute),
-      sass: finiteNumber(style.sass),
     })
     return resolveCompanionVoiceTier(input)
   } catch (error: unknown) {
@@ -219,15 +208,20 @@ function readCompanionVoiceTier(ctx: Context): CompanionVoiceTier {
   }
 }
 
-function readAttentionGate(ctx: Context): AmbientAttentionGate | undefined {
-  return wrapAttentionGateService(readServiceRecord(ctx, 'avenloAttentionGate'))
+function readAttentionArbiter(ctx: Context): AmbientAttentionGate | undefined {
+  return wrapAttentionGateService(readAttentionArbiterPort(ctx))
+}
+
+function syncArbiterFocusSignal(ctx: Context, signal: FocusSignalInput): void {
+  try { readAttentionArbiter(ctx)?.updateFocusSignal?.(signal) }
+  catch (error: unknown) { logPetProbeFallback(ctx, 'attention-arbiter-focus', error) }
 }
 
 function readCompanionInnerState(ctx: Context, store: PetStore): InnerStateSnapshot | undefined {
-  const service = readServiceRecord(ctx, 'avenloCompanion')
-  if (service === undefined || !isServiceMethod(service.snapshot)) return undefined
+  const service = readCompanionService(ctx)
+  if (typeof service?.snapshot !== 'function') return undefined
   try {
-    const snap = service.snapshot.call(service)
+    const snap = service.snapshot()
     const vitalsRaw = isRecord(snap) && isRecord(snap.vitals) && isRecord(snap.vitals.current)
       ? snap.vitals.current
       : undefined
@@ -238,8 +232,8 @@ function readCompanionInnerState(ctx: Context, store: PetStore): InnerStateSnaps
       ? { hunger, thirst, sleepiness }
       : undefined
     let resting: 'awake' | 'nap' | 'sleep' | undefined
-    if (isServiceMethod(service.ambientNow)) {
-      const ambient = service.ambientNow.call(service)
+    if (typeof service.ambientNow === 'function') {
+      const ambient = service.ambientNow()
       const rawResting = isRecord(ambient) ? ambient.resting : undefined
       if (rawResting === 'awake' || rawResting === 'nap' || rawResting === 'sleep') {
         resting = rawResting
@@ -269,16 +263,16 @@ export function readCompanionAngerSnapshot(ctx: Context, store: PetStore): {
   readonly moodLabel?: string
   readonly userSleeping?: boolean
 } | undefined {
-  const service = readServiceRecord(ctx, 'avenloCompanion')
+  const service = readCompanionService(ctx)
   const userSleeping = store.isUserSleeping()
   if (service === undefined) {
     return userSleeping ? { userSleeping: true } : undefined
   }
   try {
-    let rawAnger = isServiceMethod(service.anger) ? finiteNumber(service.anger.call(service)) : undefined
-    let label = isServiceMethod(service.moodLabel) ? nonEmptyTrimmed(service.moodLabel.call(service)) : undefined
-    if ((rawAnger === undefined || !isServiceMethod(service.moodLabel)) && isServiceMethod(service.snapshot)) {
-      const snap = service.snapshot.call(service)
+    let rawAnger = typeof service.anger === 'function' ? finiteNumber(service.anger()) : undefined
+    let label = typeof service.moodLabel === 'function' ? nonEmptyTrimmed(service.moodLabel()) : undefined
+    if ((rawAnger === undefined || typeof service.moodLabel !== 'function') && typeof service.snapshot === 'function') {
+      const snap = service.snapshot()
       const snapRec = isRecord(snap) ? snap : undefined
       const rawMood = isRecord(snapRec?.mood) ? snapRec.mood : undefined
       label ??= nonEmptyTrimmed(rawMood?.label)
@@ -315,10 +309,10 @@ function parseDesktopPulseSnap(rawSnap: unknown): ProactivePulseView | undefined
 }
 
 function readDesktopPulseSnapshot(ctx: Context): ProactivePulseView | undefined {
-  const pulse = readServiceRecord(ctx, 'avenloDesktopPulse')
-  if (pulse === undefined || !isServiceMethod(pulse.current)) return undefined
+  const pulse = readDesktopPulseService(ctx)
+  if (typeof pulse?.current !== 'function') return undefined
   try {
-    return parseDesktopPulseSnap(pulse.current.call(pulse))
+    return parseDesktopPulseSnap(pulse.current())
   } catch (error: unknown) {
     logPetProbeFallback(ctx, 'desktop-pulse-snapshot', error)
     return undefined
@@ -341,10 +335,10 @@ function boundNonEmptyStrings(val: unknown): readonly string[] | undefined {
 }
 
 function readMemoryDigestSnapshot(ctx: Context, nowMs: number = Date.now()): PetMemoryDigestView | undefined {
-  const digestService = readServiceRecord(ctx, 'avenloMemoryDigest')
-  if (digestService === undefined || !isServiceMethod(digestService.getPetDigest)) return undefined
+  const digestService = readMemoryDigestService(ctx)
+  if (digestService === undefined) return undefined
   try {
-    const rawValue: unknown = digestService.getPetDigest.call(digestService, nowMs)
+    const rawValue: unknown = digestService.getPetDigest(nowMs)
     if (Array.isArray(rawValue)) {
       const promises: string[] = []
       const recentTopics: string[] = []
@@ -424,26 +418,26 @@ export function readCompanionLearningHighlights(
   sessionId?: string,
   nowMs = Date.now(),
 ): readonly ProactiveLearningHighlight[] {
-  const service = readServiceRecord(ctx, 'avenloCompanion')
+  const service = readCompanionService(ctx)
   if (service === undefined) return []
   try {
     let rawList: unknown
-    if (isServiceMethod(service.learningHighlights)) {
-      rawList = service.learningHighlights.call(service)
-    } else if (isServiceMethod(service.recentLearningHighlights)) {
-      rawList = service.recentLearningHighlights.call(service)
+    if (typeof service.learningHighlights === 'function') {
+      rawList = service.learningHighlights()
+    } else if (typeof service.recentLearningHighlights === 'function') {
+      rawList = (service.recentLearningHighlights as () => unknown)()
     } else if (Array.isArray(service.recentLearningHighlights)) {
       rawList = service.recentLearningHighlights
-    } else if (isServiceMethod(service.lifeHeroSnapshot)) {
-      const hero = service.lifeHeroSnapshot.call(service, sessionId, nowMs)
+    } else if (typeof service.lifeHeroSnapshot === 'function') {
+      const hero = service.lifeHeroSnapshot(sessionId, nowMs)
       rawList = isRecord(hero) ? hero.recentLearningHighlights : undefined
     }
     const cleanSession = sessionId?.trim()
     if ((!Array.isArray(rawList) || rawList.length === 0) && cleanSession) {
-      if (isServiceMethod(service.learningTrailFor)) {
-        rawList = service.learningTrailFor.call(service, cleanSession, nowMs)
-      } else if (isServiceMethod(service.learningSignalFor)) {
-        const single: unknown = service.learningSignalFor.call(service, cleanSession, nowMs)
+      if (typeof service.learningTrailFor === 'function') {
+        rawList = service.learningTrailFor(cleanSession, nowMs)
+      } else if (typeof service.learningSignalFor === 'function') {
+        const single: unknown = service.learningSignalFor(cleanSession, nowMs)
         rawList = single === undefined ? [] : [single]
       }
     }
@@ -461,24 +455,6 @@ export function readCompanionLearningHighlights(
   }
 }
 
-const ProactiveFeedbackFileSchema = z.object({
-  version: z.literal(1),
-  calibration: z.array(z.unknown()),
-  retiredIntentIds: z.array(z.unknown()),
-})
-
-const FeedbackCalibrationItemSchema = z.object({
-  kind: z.string(),
-  cooldownMultiplier: z.number(),
-  consecutiveNegative: z.number().catch(0),
-  positiveStreak: z.number().catch(0),
-  replied: z.number().catch(0),
-  dismissed: z.number().catch(0),
-  ignored: z.number().catch(0),
-  silencedAfter: z.number().catch(0),
-  lastFeedbackAt: z.number().optional().catch(undefined),
-})
-
 /**
  * @param ctx Host插件fiber。
  * @param config 有界部署配置。
@@ -488,33 +464,39 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   // 同一effect中的资源逆序串行释放；独立fiber effects会并发卸载，不能承担提交收口顺序。
   await ctx.effect(async () => {
     const lifetime = new AbortController()
-    let feedbackWriteQueue: Promise<void> = Promise.resolve()
-    const flushFeedbackWrites = async (): Promise<void> => {
-      for (;;) {
-        const current = feedbackWriteQueue
-        await current
-        if (current === feedbackWriteQueue) break
+    const sharedPort = readCoreDbPort(ctx)
+    const coreDb = openPetCoreDb(sharedPort ?? dshHomePath('avenlo', 'avenlo-core.sqlite'))
+    const cleanupRefs: { store?: PetStore; todos?: TodoStore; offSessionDisposed?: () => void } = {}
+    let shutdownReady = false; let cleanupPromise: Promise<void> | undefined
+    const installed = new Map<Agent, ReturnType<Context['inject']>>(); const retiring = new Set<Promise<void>>()
+    const cleanupAll = (): Promise<void> => (cleanupPromise ??= (async () => {
+      cleanupRefs.offSessionDisposed?.(); lifetime.abort(new Error('pet plugin disposed'))
+      cleanupRefs.todos?.dispose(); await cleanupRefs.store?.close(); coreDb.close()
+      const fibers = [...installed.values()]; installed.clear()
+      await Promise.all(fibers.map(fiber => fiber.dispose()))
+      while (retiring.size > 0) await Promise.all([...retiring])
+    })())
+    ctx.effect(() => async () => { if (!shutdownReady) await cleanupAll() })
+    void ctx.inject(['avenloCoreDb'], (dbScope) => {
+      const port = readCoreDbPort(dbScope)
+      if (port !== undefined && coreDb.attachExternalPort(port)) {
+        dbScope.effect(() => () => { coreDb.detachExternalPort(port) })
       }
-    }
-    const store = await PetStore.open(dshHomePath('avenlo', 'pet', 'pet.json'), config)
-    ctx.effect(() => async () => {
-      lifetime.abort(new Error('pet plugin disposed'))
-      await flushFeedbackWrites()
-      await store.close()
     })
+    const store = await PetStore.open(coreDb, config, dshHomePath('avenlo', 'pet', 'assets')); cleanupRefs.store = store
+    const todos = new TodoStore(coreDb); cleanupRefs.todos = todos
     const domain = ctx.pluginState.register('avenlo-pet', { scope: { kind: 'global' }, maxBytes: store.limits.maxSnapshotBytes, rootsOnly: true })
     let lastJson: string | undefined
     const publish = () => {
       if (lifetime.signal.aborted || ctx.fiber.uid === null) return
-      // 只发布有界集合摘要；逐宠完整视图通过工具和owner流读取。
-      const nextJson = JSON.stringify(store.cachedCollectionView())
+      // 只发布去除易变 placement 坐标与单调 revision 的有界摘要，避免拖宠触发 KV-Cache 抖动；完整视图归工具与 Remote。
+      const nextJson = JSON.stringify(projectPluginStateCollectionView(store.cachedCollectionView()))
       if (nextJson === lastJson) return
       lastJson = nextJson
       const value: unknown = JSON.parse(nextJson)
       domain.write(value as Parameters<DomainHandle['write']>[0])
     }
     publish(); ctx.effect(() => store.subscribe(publish))
-    const todos = new TodoStore(dshHomePath('avenlo', 'pet', 'todos.json'))
     ctx.provide('avenloPetTodos', todos)
     ctx.provide('avenloPetPresence', {
       verifiedPetTextForMessage: (sessionId: string, messageId: string) =>
@@ -558,10 +540,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       readonly resting?: string
       readonly duePromises?: readonly (string | { readonly id?: string; readonly text: string; readonly targetDate?: string })[]
     } | undefined => {
-      const service = readServiceRecord(ctx, 'avenloCompanion')
-      if (service === undefined || !isServiceMethod(service.ambientNow)) return undefined
+      const service = readCompanionService(ctx)
+      if (typeof service?.ambientNow !== 'function') return undefined
       try {
-        const raw = service.ambientNow.call(service)
+        const raw = service.ambientNow()
         if (!isRecord(raw)) return undefined
         const activity = nonEmptyTrimmed(raw.activity)
         const summary = nonEmptyTrimmed(raw.summary)
@@ -598,28 +580,27 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         return undefined
       }
     }
-    const feedbackStatePath = dshHomePath('avenlo', 'pet', 'proactive-feedback.json')
     let initialFeedbackState: import('./proactive-engine.ts').ProactiveFeedbackState | undefined
-    if (existsSync(feedbackStatePath)) {
-      try {
-        const doc = ProactiveFeedbackFileSchema.safeParse(JSON.parse(await readFile(feedbackStatePath, 'utf8')))
-        if (doc.success) {
-          const calibration = doc.data.calibration
-            .map(item => FeedbackCalibrationItemSchema.safeParse(item))
-            .filter(parsed => parsed.success)
-            .map(parsed => pickDefined({ ...parsed.data })) as import('./proactive-engine.ts').ProactiveCalibrationSnapshot[]
-          const retiredIntentIds = doc.data.retiredIntentIds.filter((entry): entry is string => typeof entry === 'string')
-          initialFeedbackState = { version: 1, calibration, retiredIntentIds }
-        }
-      } catch (error: unknown) {
-        // Missing or damaged derived feedback calibration file starts fresh.
-        debugPetOptionalError(ctx, 'proactive-feedback-load', error)
-      }
+    const rawFeedbackJson = coreDb.withRead((_db, prepare) => {
+      const row = prepare('SELECT payload_json FROM pet_proactive_feedback WHERE singleton = 1').get()
+      return isRecord(row) && typeof row['payload_json'] === 'string' ? row['payload_json'] : undefined
+    }, undefined)
+    if (rawFeedbackJson !== undefined) {
+      try { initialFeedbackState = parseProactiveFeedbackStateJson(rawFeedbackJson) }
+      catch (error: unknown) { debugPetOptionalError(ctx, 'proactive-feedback-load', error) }
     }
+    const proactiveDelivery = createPetProactiveDeliveryBridge({
+      ctx,
+      pushDesktopBubble: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+      readDesktopIdleMs: () => { const p = readDesktopPulseSnapshot(ctx); return p?.enabled && !p.paused ? p.idleMs : undefined },
+      hasActiveVoiceCall: () => hasActiveVoiceCall(ctx),
+      isAborted: () => lifetime.signal.aborted,
+    })
+    const deliverProactiveNotice = (input: Parameters<typeof proactiveDelivery.deliver>[0]) => proactiveDelivery.deliver(input)
     const proactiveEngine = new ProactiveEngine({
       ctx,
       budget: proactiveBudget,
-      attentionGate: () => readAttentionGate(ctx),
+      attentionGate: () => readAttentionArbiter(ctx),
       voiceTier: () => readCompanionVoiceTier(ctx),
       readProfile: () => resolveActivePetView()?.profile,
       allRootsIdle,
@@ -629,9 +610,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       hasActiveCall: () => hasActiveVoiceCall(ctx),
       readProactivity: () => readCompanionProactivity(ctx),
       readDesktopPulse: () => readDesktopPulseSnapshot(ctx),
-      readPersonaContext: (sessionId, nowMs) => readCompanionPersonaContext(ctx, sessionId, nowMs),
+      readSessionLens: sessionId => readPetSessionMemoryLens(ctx, sessionId),
+      readPersonaContext: (sid, nowMs) => (isIncognitoPetSession(ctx, sid) ? undefined : readCompanionPersonaContext(ctx, sid, nowMs)),
       readCompanionSnapshot: () => readCompanionAngerSnapshot(ctx, store),
-      readMemoryDigest: () => readMemoryDigestSnapshot(ctx),
+      readMemoryDigest: sid => (isIncognitoPetSession(ctx, sid) ? undefined : readMemoryDigestSnapshot(ctx)),
       readSurfacedDigestIds: () => store.readSurfacedDigestIds(),
       markDigestSurfaced: (id, atMs) => {
         void store.recordSurfacedDigest(id, atMs).catch((error: unknown) => {
@@ -640,24 +622,31 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       },
       readAmbientNow: readAmbientNowView,
       readUpcomingTodos: () => todos.cachedUpcoming(4),
-      readLearningHighlights: (sessionId, nowMs) => readCompanionLearningHighlights(ctx, sessionId, nowMs),
+      readLearningHighlights: (sid, nowMs) => (isIncognitoPetSession(ctx, sid) ? [] : readCompanionLearningHighlights(ctx, sid, nowMs)),
       pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+      deliverNotice: deliverProactiveNotice,
       clearNotices: () => { store.clearSilentNotices() },
       ...pickDefined({ initialFeedbackState }),
       onFeedbackStateChanged: (nextState) => {
         if (lifetime.signal.aborted) return
-        feedbackWriteQueue = feedbackWriteQueue
-          .then(() => lockedWriteJsonAtomic(feedbackStatePath, nextState, { waitMs: 5_000 }))
-          .catch((error: unknown) => {
-            ctx.logger.warn(`pet: failed to persist proactive feedback state: ${error instanceof Error ? error.message : String(error)}`)
+        try {
+          coreDb.withImmediateTx((_db, prepare) => {
+            prepare(
+              `INSERT INTO pet_proactive_feedback (singleton, payload_json, updated_at)
+               VALUES (1, ?, ?)
+               ON CONFLICT(singleton) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at`,
+            ).run(JSON.stringify(nextState), Date.now())
           })
+        } catch (error: unknown) {
+          ctx.logger.warn(`pet: failed to persist proactive feedback state: ${error instanceof Error ? error.message : String(error)}`)
+        }
       },
     })
-    const organizer = new PetFileOrganizer({
-      dbPath: dshHomePath('avenlo', 'pet', 'organizer.sqlite'),
-    })
+    const desktopEnv = new WindowsDesktopEnvironment()
+    const organizer = new PetFileOrganizer({ coreDb, env: desktopEnv })
     ctx.effect(() => () => { organizer.close() })
     const desktopWatcher = new DesktopFileWatcher({
+      env: desktopEnv,
       onFileDiscovered: (discovery) => {
         if (lifetime.signal.aborted || panicSilent) return
         if (readCompanionPosture(ctx).silent || hasActiveVoiceCall(ctx)) return
@@ -737,7 +726,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       store,
       lifetime.signal,
       todos,
-      new TodoReminderLeases(dshHomePath('avenlo', 'pet', 'todo-reminder-leases.json'), todos),
+      new TodoReminderLeases(coreDb, todos),
       proactiveEngine,
       organizer,
       () => { syncDesktopWatcher() },
@@ -752,8 +741,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       const flowBreak = new FlowBreakTracker({
         allRootsIdle,
         budget: proactiveBudget,
-        attentionGate: () => readAttentionGate(ctx),
+        attentionGate: () => readAttentionArbiter(ctx),
         pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+        deliverNotice: deliverProactiveNotice,
         isSilent: () => readCompanionPosture(ctx).silent,
         isPanicSilent: () => panicSilent,
         hasActiveCall: () => hasActiveVoiceCall(ctx),
@@ -761,7 +751,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       })
       const innerStateNotices = new InnerStateNoticeScheduler({
         budget: proactiveBudget,
-        attentionGate: () => readAttentionGate(ctx),
+        attentionGate: () => readAttentionArbiter(ctx),
         voiceTier: () => readCompanionVoiceTier(ctx),
         quickChatActions: true,
         allRootsIdle,
@@ -772,6 +762,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         readCompanionState: () => readCompanionInnerState(ctx, store),
         readDesktopPulse: () => readDesktopPulseSnapshot(ctx),
         pushNotice: (sessionId, text, ttlMs, options) => store.pushSilentNotice(sessionId, text, ttlMs, options),
+        deliverNotice: deliverProactiveNotice,
         clearNotices: () => { store.clearSilentNotices() },
       })
       let lastDesktopPulseSnapshot: ProactivePulseView | undefined
@@ -797,17 +788,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         appliedDesktopPulseKey = nextKey
         store.setWork(DESKTOP_PULSE_WORK_KEY, next.state, next.task)
       }
+      const pushPulseToArbiter = (pulse: ProactivePulseView): void => {
+        syncArbiterFocusSignal(ctx, {
+          desktopCategory: pulse.enabled ? pulse.category : null, desktopPaused: pulse.paused,
+          pauseReason: pulse.pauseReason ?? null, continuousMinutes: Math.floor(pulse.continuousCategoryMs / 60_000),
+          idleMs: pulse.enabled ? pulse.idleMs : 0,
+          inCall: hasActiveVoiceCall(ctx), dnd: panicSilent || readCompanionPosture(ctx).silent, nowMs: pulse.sampledAt,
+        })
+      }
       void ctx.inject(['avenloDesktopPulse'], (pulseCtx) => {
-        const rawService: unknown = pulseCtx.get('avenloDesktopPulse')
-        if (typeof rawService !== 'object' || rawService === null) return
-        const pulseObj = rawService as {
-          isEnabled?(): boolean
-          subscribe?(listener: (snap: unknown) => void): (() => void) | void
-        }
-        // Authoritative L0 enabled state lives in observation's persisted settings-store; never override it from pet.json on startup.
+        const pulseObj = readDesktopPulseService(pulseCtx)
+        if (pulseObj === undefined) return
         const initialPulse = readDesktopPulseSnapshot(ctx)
         if (initialPulse !== undefined) {
           lastDesktopPulseSnapshot = initialPulse
+          pushPulseToArbiter(initialPulse)
           syncDesktopPulsePosture(initialPulse)
         }
         if (typeof pulseObj.subscribe === 'function') {
@@ -816,6 +811,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             const pulse = readDesktopPulseSnapshot(ctx) ?? parseDesktopPulseSnap(rawSnap)
             if (pulse === undefined) return
             lastDesktopPulseSnapshot = pulse
+            pushPulseToArbiter(pulse)
             const rootSid = resolvePrimaryRootAgent()?.session.id ?? null
             flowBreak.observeDesktopPulse(pulse, rootSid)
             proactiveEngine.onDesktopPulse(pulse)
@@ -831,11 +827,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
       })
       void ctx.inject(['avenloMemoryDigest'], (digestCtx) => {
-        const rawService: unknown = digestCtx.get('avenloMemoryDigest')
-        if (typeof rawService !== 'object' || rawService === null) return
-        const digestObj = rawService as {
-          subscribe?(listener: () => void): (() => void) | void
-        }
+        const digestObj = readMemoryDigestService(digestCtx)
+        if (digestObj === undefined) return
         if (!lifetime.signal.aborted) {
           scheduleDeferredPostBoot(() => { void proactiveEngine.evaluateTick() })
         }
@@ -848,9 +841,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           }
         }
       })
+      void ctx.inject(['avenloAttentionArbiter'], (arbiterCtx) => {
+        if (lifetime.signal.aborted) return
+        const gate = wrapAttentionGateService(readAttentionArbiterPort(arbiterCtx))
+        if (gate !== undefined) {
+          const detach = proactiveDelivery.attachArbiter(gate)
+          arbiterCtx.effect(() => detach)
+        }
+        proactiveEngine.syncCalibrationToAttentionGate()
+        innerStateNotices.attachWakeupSchedule()
+        if (lastDesktopPulseSnapshot !== undefined) pushPulseToArbiter(lastDesktopPulseSnapshot)
+      })
       void ctx.inject(['avenloCompanion'], (compCtx) => {
         if (!lifetime.signal.aborted) {
           proactiveEngine.syncCalibrationToAttentionGate()
+          innerStateNotices.attachWakeupSchedule()
         }
         const persistedVibe = resolveActivePetView()?.profile.proactiveChat?.vibePreset
         if (persistedVibe === undefined || lifetime.signal.aborted) return
@@ -858,20 +863,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           const onVibeSyncError = (error: unknown): void => {
             debugPetOptionalError(ctx, 'companion-vibe-sync', error)
           }
-          const compSvc = readServiceRecord(compCtx, 'avenloCompanion')
-          if (compSvc !== undefined && isServiceMethod(compSvc.setVibePreset)) {
-            void Promise.resolve(compSvc.setVibePreset.call(
-              compSvc,
-              persistedVibe,
-              lifetime.signal,
-              { preserveSilent: true },
-            )).catch(onVibeSyncError)
+          const compSvc = readCompanionService(compCtx)
+          if (typeof compSvc?.setVibePreset === 'function') {
+            void Promise.resolve(compSvc.setVibePreset(persistedVibe, lifetime.signal, { preserveSilent: true }))
+              .catch(onVibeSyncError)
             return
           }
-          if (readCompanionPosture(ctx).silent && persistedVibe !== 'focus-silent') return
-          const compUi = readServiceRecord(compCtx, 'avenloCompanionUi')
-          if (compUi !== undefined && isServiceMethod(compUi.setVibePreset)) {
-            void Promise.resolve(compUi.setVibePreset.call(compUi, persistedVibe, lifetime.signal)).catch(onVibeSyncError)
+          if (readCompanionPosture(ctx).silent || persistedVibe === 'focus-silent') return
+          const compUi = readCompanionUiService(compCtx)
+          if (typeof compUi?.setVibePreset === 'function') {
+            void Promise.resolve(compUi.setVibePreset(persistedVibe, lifetime.signal)).catch(onVibeSyncError)
           }
         })
       })
@@ -880,26 +881,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         innerStateNotices.onLifeGenerated(info)
       }, { global: true })
       const applySilenceTransition = (silent: boolean, fromPanic: boolean) => {
+        if (lifetime.signal.aborted) return
         if (fromPanic) panicSilent = silent
         else if (!silent) panicSilent = false
-        if (silent) {
-          flowBreak.abortPending()
-          clearDesktopPulsePosture()
-        } else {
-          syncDesktopPulsePosture()
-        }
-        if (fromPanic) innerStateNotices.onPanicSilent(silent)
-        else innerStateNotices.onSilentChanged(silent)
-        if (fromPanic) proactiveEngine.onPanicSilent(silent)
-        else proactiveEngine.onSilentChanged(silent)
+        syncArbiterFocusSignal(ctx, { dnd: silent || panicSilent || readCompanionPosture(ctx).silent, inCall: hasActiveVoiceCall(ctx) })
+        if (silent) { flowBreak.abortPending(); clearDesktopPulsePosture() } else { syncDesktopPulsePosture() }
+        if (fromPanic) { innerStateNotices.onPanicSilent(silent); proactiveEngine.onPanicSilent(silent) }
+        else { innerStateNotices.onSilentChanged(silent); proactiveEngine.onSilentChanged(silent) }
         syncDesktopWatcher()
       }
-      const offPanic = ctx.on('avenlo/panic-silent', (silent) => {
-        applySilenceTransition(silent, true)
-      }, { global: true })
-      const offSilent = ctx.on('avenlo/silent-changed', (silent) => {
-        applySilenceTransition(silent, false)
-      }, { global: true })
+      const offPanic = ctx.on('avenlo/panic-silent', (silent) => { applySilenceTransition(silent, true) }, { global: true })
+      const offSilent = ctx.on('avenlo/silent-changed', (silent) => { applySilenceTransition(silent, false) }, { global: true })
       const off = ctx.on('session/event', (session: unknown, event: unknown) => {
         if (lifetime.signal.aborted) return
         store.observeWhisperSessionEvent(session as Session, event as SessionEvent)
@@ -915,6 +907,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         flowBreak.observe(brandString<SessionId>(id), event)
         const eventType = (event as { type?: unknown } | null)?.type
         if (eventType === 'turn/start') {
+          syncArbiterFocusSignal(ctx, { activeChatTurn: true, lastChatActivityAt: Date.now(), inCall: hasActiveVoiceCall(ctx) })
           proactiveEngine.onTurnStart()
         }
         if (eventType === 'user/message') {
@@ -922,10 +915,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           const msgSource = isRecord(data) && isRecord(data.source) ? data.source : undefined
           const sourceKind = msgSource?.kind
           if (sourceKind === undefined || sourceKind === 'user' || sourceKind === 'avenlo-pet' || sourceKind === 'avenlo-voice') {
+            syncArbiterFocusSignal(ctx, { lastChatActivityAt: Date.now(), inCall: hasActiveVoiceCall(ctx) })
             proactiveEngine.recordUserActivity()
           }
         }
         if (eventType === 'turn/end') {
+          syncArbiterFocusSignal(ctx, { activeChatTurn: !allRootsIdle(), lastChatActivityAt: Date.now(), inCall: hasActiveVoiceCall(ctx) })
           innerStateNotices.onRootTurnSettled()
           proactiveEngine.onTurnEnd()
         }
@@ -942,12 +937,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }, { global: true })
       return () => {
         clearDesktopPulsePosture(); desktopWatcher.dispose(); off(); offLife(); offPanic(); offSilent()
-        flowBreak.dispose(); innerStateNotices.dispose(); proactiveEngine.dispose()
+        flowBreak.dispose(); innerStateNotices.dispose(); proactiveEngine.dispose(); proactiveDelivery.dispose()
       }
     }, 'pet session work status')
-    const installed = new Map<Agent, ReturnType<Context['inject']>>()
     const install = async (agent: Agent) => {
-      if (!ctx.agents.roots().includes(agent) || installed.has(agent)) return
+      if (lifetime.signal.aborted || !ctx.agents.roots().includes(agent) || installed.has(agent)) return
       const fiber = agent.ctx.inject(['tools'], (owner) => {
         owner.fiber.assertActive()
         lifetime.signal.throwIfAborted()
@@ -957,11 +951,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       await fiber
     }
     ctx.on('agent/created', async ({ agent }) => { await install(agent) })
-    const retiring = new Set<Promise<void>>()
     const offSessionDisposed = ctx.on('session/disposed', (session: unknown) => {
       const id = (session as { id?: unknown } | null)?.id
       if (typeof id === 'string' && id.length > 0) store.clearVerifiedPetSession(id)
-    })
+    }); cleanupRefs.offSessionDisposed = offSessionDisposed
     ctx.on('agent/disposed', ({ agent }) => {
       store.observeWhisperAgentDisposed(agent); store.clearWork(agent.session.id)
       if (ctx.get('sessions')?.get(agent.session.id) === undefined) store.clearVerifiedPetSession(agent.session.id)
@@ -972,14 +965,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         .finally(() => { retiring.delete(task) })
       retiring.add(task)
     })
-    const shutdown = async () => {
-      offSessionDisposed(); lifetime.abort(new Error('pet plugin disposed'))
-      await flushFeedbackWrites(); await store.close()
-      const fibers = [...installed.values()]; installed.clear()
-      await Promise.all(fibers.map(fiber => fiber.dispose()))
-      while (retiring.size > 0) await Promise.all([...retiring])
-    }
     for (const agent of ctx.agents.list()) await install(agent)
-    return shutdown
+    shutdownReady = true
+    return () => cleanupAll()
   }, 'pet owner lifecycle')
 }

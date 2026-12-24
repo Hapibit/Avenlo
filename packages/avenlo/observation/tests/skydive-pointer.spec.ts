@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { createLocalObservationBackend } from '../src/backend.ts'
 import type { CuaWorkerClient } from '../src/backend-cua-worker.ts'
 import { createCuaWorkerDispatcher } from '../src/cua-worker-entry.ts'
-import { guardPointerOwner, isCommandSurface, loadPointerOwner, type PointerOwner } from '../src/skydive-pointer.ts'
-import { decodeWin32MouseInput, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, type Win32MouseFfi } from '../src/win32-fast-mouse.ts'
+import { guardPointerOwner, loadPointerOwner, type PointerOwner } from '../src/skydive-pointer.ts'
+import { decodeWin32MouseInput, executeFastMouseBatch, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_MOVE, type Win32MouseFfi } from '../src/win32-fast-mouse.ts'
 
 const target = { windowId: 55n, pid: 100, foreground: 55n }
 const click = { skydivePointer: true, deliveryMode: 'foreground', pid: 100, windowId: '55', kind: 'click', x: 380, y: 540, mouseSpeed: 'natural' }
@@ -66,7 +66,7 @@ describe('Windows Skydive visible pointer', () => {
     } finally { await f.dispose() }
   })
 
-  it('refuses an unbound screen, missing hit, password focus/hit, background and semantic fallback while allowing popup PID changes', async () => {
+  it('refuses an unbound screen, missing hit, background and semantic fallback while allowing popup PID changes', async () => {
     const f = fixture(() => target)
     try {
       for (const patch of [{ windowId: undefined }, { elementToken: 'uia' }, { deliveryMode: 'background' }, { kind: 'invoke_element' }]) {
@@ -75,21 +75,12 @@ describe('Windows Skydive visible pointer', () => {
       expect(f.events).toEqual([])
       expect(f.driver).not.toHaveBeenCalled()
       expect(() => { guardPointerOwner(() => undefined, 100, 55n)() }).toThrow()
-      expect(() => { guardPointerOwner(() => ({ ...target, passwordHit: true }), 100, 55n)({ x: 10, y: 10 }) }).toThrow()
-      expect(() => { guardPointerOwner(() => ({ ...target, passwordFocused: true }), 100, 55n)() }).toThrow()
       // Human-supervised popup/mini-program PID shift does not hard-reject
       await expect(f.act({ ...click, pid: 300 })).resolves.toMatchObject({ performed: 'click', fastMouse: true })
     } finally { await f.dispose() }
   })
 
-  it('blocks terminal processes and shell Run dialogs without blocking an ordinary Explorer window', () => {
-    expect(isCommandSurface('C:\\Windows\\System32\\cmd.exe', 'ConsoleWindowClass', '')).toBe(true)
-    expect(isCommandSurface('WindowsTerminal.exe', 'Window', '')).toBe(true)
-    expect(isCommandSurface('explorer.exe', '#32770', '运行')).toBe(true)
-    expect(isCommandSurface('explorer.exe', 'CabinetWClass', 'Documents')).toBe(false)
-  })
-
-  it('blocks point-targeted owner checks whenever GetForegroundWindow() is a command surface', () => {
+  it('allows point-targeted owner checks even when GetForegroundWindow() is a terminal surface', () => {
     const fgShell = 111n
     const bgNotepad = 222n
     let activeHwnd = fgShell
@@ -135,13 +126,103 @@ describe('Windows Skydive visible pointer', () => {
 
     const owner = loadPointerOwner(() => fakeKoffi as never)
     expect(owner).toBeDefined()
-    // Even though WindowFromPoint({ x: 300, y: 300 }) hits benign Notepad, foreground powershell.exe MUST block it.
-    expect(owner!({ x: 300, y: 300 })).toBeUndefined()
+    // Command-surface blocking removed: point hit succeeds even when foreground is powershell.exe.
+    expect(owner!({ x: 300, y: 300 })).toEqual({
+      windowId: bgNotepad, pid: 902, foreground: fgShell, exePath: 'C:\\Windows\\notepad.exe',
+    })
 
-    // Once foreground switches back to Notepad, point hit succeeds.
     activeHwnd = bgNotepad
     expect(owner!({ x: 300, y: 300 })).toEqual({
       windowId: bgNotepad, pid: 902, foreground: bgNotepad, exePath: 'C:\\Windows\\notepad.exe',
     })
+  })
+
+  it('allows cross-PID drag endpoints while still blocking Avenlo-owned overlay PIDs', () => {
+    const otherApp = { windowId: 777n, pid: 900, foreground: 777n }
+    const avenloOverlay = { windowId: 888n, pid: process.pid, foreground: 55n }
+    const checkOther = guardPointerOwner(() => otherApp, 100, 55n)
+    expect(() => { checkOther({ x: 500, y: 500 }) }).toThrow(/其他进程/)
+    expect(() => { checkOther({ x: 500, y: 500 }, { allowCrossPid: true }) }).not.toThrow()
+    const checkOverlay = guardPointerOwner(() => avenloOverlay, 100, 55n)
+    expect(() => { checkOverlay({ x: 500, y: 500 }, { allowCrossPid: true }) }).toThrow(/Avenlo/)
+  })
+
+  it('passes allowCrossPid to post-move assertHit during instant drag while blocking Avenlo overlay PIDs', async () => {
+    let cursor = { x: 200, y: 200 }
+    const mouse: Win32MouseFfi = {
+      getVirtualScreenBounds: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getCursorPos: () => cursor,
+      setCursorPos: (x, y) => { cursor = { x, y }; return true },
+      sendInput: count => count,
+    }
+    const otherApp = { windowId: 777n, pid: 900, foreground: 777n }
+    const avenloOverlay = { windowId: 888n, pid: process.pid, foreground: 55n }
+    const hitCalls: Array<{ readonly x?: number; readonly y?: number; readonly allowCrossPid?: boolean }> = []
+    const otherGuard = guardPointerOwner(() => (cursor.x >= 450 ? otherApp : target), 100, 55n)
+
+    const result = await executeFastMouseBatch(
+      [{ kind: 'drag', x: 200, y: 200, toX: 500, toY: 500 }],
+      mouse,
+      {
+        speedProfile: 'instant',
+        sleepMs: async () => {},
+        assertHit: (point, opts) => {
+          hitCalls.push({
+            ...(point ? { x: point.x, y: point.y } : {}),
+            ...(opts?.allowCrossPid === undefined ? {} : { allowCrossPid: opts.allowCrossPid }),
+          })
+          otherGuard(point, opts)
+        },
+      },
+    )
+    expect(result.aborted).toBe(false)
+    const dropCalls = hitCalls.filter(c => c.x === 500 && c.y === 500)
+    expect(dropCalls.length).toBeGreaterThanOrEqual(2)
+    expect(dropCalls.every(c => c.allowCrossPid === true)).toBe(true)
+
+    cursor = { x: 200, y: 200 }
+    const overlayGuard = guardPointerOwner(() => (cursor.x >= 450 ? avenloOverlay : target), 100, 55n)
+    await expect(executeFastMouseBatch(
+      [{ kind: 'drag', x: 200, y: 200, toX: 500, toY: 500 }],
+      mouse,
+      { speedProfile: 'instant', sleepMs: async () => {}, assertHit: overlayGuard },
+    )).rejects.toThrow(/Avenlo/)
+  })
+
+  it('P1-7: instant SetCursorPos skips quantized absolute move and drag waypoints emit MOUSEEVENTF_MOVE', async () => {
+    let cursor = { x: 100, y: 100 }
+    const sentFlags: number[] = []
+    const mouse: Win32MouseFfi = {
+      getVirtualScreenBounds: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getCursorPos: () => cursor,
+      setCursorPos: (x, y) => { cursor = { x, y }; return true },
+      sendInput(count, buffer) {
+        for (let i = 0; i < count; i += 1) {
+          sentFlags.push(decodeWin32MouseInput(buffer, i, 8).dwFlags)
+        }
+        return count
+      },
+    }
+
+    // 1. Instant click with working SetCursorPos never re-sends MOUSEEVENTF_ABSOLUTE.
+    const clickRes = await executeFastMouseBatch(
+      [{ kind: 'click', x: 320, y: 240 }],
+      mouse,
+      { speedProfile: 'instant', sleepMs: async () => {} },
+    )
+    expect(clickRes.aborted).toBe(false)
+    expect(sentFlags.some(f => (f & MOUSEEVENTF_ABSOLUTE) !== 0)).toBe(false)
+
+    // 2. Instant drag intermediate waypoints emit plain MOUSEEVENTF_MOVE (no absolute quantization).
+    sentFlags.length = 0
+    cursor = { x: 100, y: 100 }
+    const dragRes = await executeFastMouseBatch(
+      [{ kind: 'drag', x: 100, y: 100, toX: 400, toY: 400 }],
+      mouse,
+      { speedProfile: 'instant', sleepMs: async () => {} },
+    )
+    expect(dragRes.aborted).toBe(false)
+    expect(sentFlags.some(f => (f & MOUSEEVENTF_ABSOLUTE) !== 0)).toBe(false)
+    expect(sentFlags.filter(f => f === MOUSEEVENTF_MOVE)).toHaveLength(2)
   })
 })

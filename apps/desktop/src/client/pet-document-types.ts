@@ -19,6 +19,7 @@ import type { PetCoDrivePhase } from './pet-behavior-brain.ts'
 import type { Behavior, Motion } from './pet-motion-runner.ts'
 import type { ScorePopupMount } from './pet-motion/index.ts'
 import { indexAtPoint, nearestIndex, type Rect } from './pet-motion/index.ts'
+import type { PetBubbleHistoryPanel } from './pet-bubble-history.ts'
 import type { PetTodoPanel } from './pet-todo.ts'
 
 /** R2 高风险操作确认卡片载荷（仅驻留内存，不落盘）。 */
@@ -56,6 +57,11 @@ export type DesktopPetHudMessage =
     readonly type: 'viewport'
     readonly generation: number
     readonly viewport: PetDesktopBounds
+  }
+  | {
+    readonly type: 'skydive-passive'
+    readonly generation: number
+    readonly passive: boolean
   }
 
 /** 文档内的媒体超时与可替换播放器；不改变 Host 或原生桥接口。 */
@@ -100,6 +106,8 @@ export interface Shape {
   justDraggedUntil: number
   squashAnimation: Animation | undefined
   callSpeaking: boolean
+  commandSpeaking?: boolean
+  noticeCallSpeaking?: boolean
   callAmbient: string | undefined
   failedLocals: Set<string>
   sleepTransition: boolean
@@ -183,6 +191,7 @@ export interface PetDocumentDom {
   chatLog: HTMLDivElement
   stagedFilesBar: HTMLDivElement
   statusPill: HTMLDivElement
+  skydiveChip: HTMLDivElement
   failedInputs: HTMLDivElement
   callPanel: HTMLDivElement
   mute: HTMLButtonElement
@@ -262,6 +271,9 @@ export interface PetDocumentState {
   todoPanel: PetTodoPanel | undefined
   todoObserver: ResizeObserver | undefined
   todoPending: Map<string, TodoPendingEntry>
+  historyPanel: PetBubbleHistoryPanel | undefined
+  historyObserver: ResizeObserver | undefined
+  skydivePassive: boolean
   edgePeekWindowX: number | undefined
   taskGuard: { activeTaskId: string | undefined; priority: 'foreground' | 'background' | undefined }
   windowSupervisorEnabled: boolean
@@ -396,6 +408,9 @@ export function createInitialPetDocumentState(): PetDocumentState {
     todoPanel: undefined,
     todoObserver: undefined,
     todoPending: new Map(),
+    historyPanel: undefined,
+    historyObserver: undefined,
+    skydivePassive: false,
     edgePeekWindowX: undefined,
     taskGuard: { activeTaskId: undefined, priority: undefined },
     windowSupervisorEnabled: false,

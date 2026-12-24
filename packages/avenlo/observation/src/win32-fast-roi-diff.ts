@@ -27,6 +27,10 @@ export const DEFAULT_ROI_PIXEL_DELTA_THRESHOLD = 12
 export const DEFAULT_ROI_MAD_THRESHOLD = 0.004
 /** Default changed-pixel fraction `[0..1]` marking a localized control transition (`12x12` in `128x128` = `0.0088`). */
 export const DEFAULT_ROI_CHANGED_RATIO_THRESHOLD = 0.003
+/** Maximum thin-axis span (px) treated as a blinking text caret / hairline artifact rather than a UI transition. */
+export const MAX_CARET_BLINK_EXTENT_PX = 3
+/** Maximum changed-pixel count eligible for thin-axis caret-blink suppression. */
+export const MAX_CARET_BLINK_PIXELS = 96
 
 const SRCCOPY = 0x00cc0020
 const SM_CXSCREEN = 0
@@ -39,7 +43,9 @@ const SM_CYVIRTUALSCREEN = 79
 /** Injectable Win32 GDI ROI capture interface enabling offline deterministic verification. */
 export interface Win32RoiCaptureFfi {
   readonly getVirtualScreenBounds: () => VirtualScreenBounds
+  readonly getPrimaryScreenBounds?: () => VirtualScreenBounds
   readonly captureRegionBgra: (bounds: RoiBounds) => Uint8Array | null
+  readonly dispose?: () => void
 }
 
 /** Pixel MAD and changed-pixel fraction metrics returned by {@link computeRoiPixelMad}. */
@@ -66,17 +72,19 @@ export function clampRoiBounds(
   virtualBounds: VirtualScreenBounds,
 ): RoiBounds {
   const safeRadius = Number.isFinite(radius) && radius >= 1 ? Math.trunc(radius) : DEFAULT_ROI_RADIUS
-  const vWidth = Math.max(1, Math.trunc(virtualBounds.width))
-  const vHeight = Math.max(1, Math.trunc(virtualBounds.height))
-  const vLeft = Math.trunc(virtualBounds.left)
-  const vTop = Math.trunc(virtualBounds.top)
+  const vWidth = Number.isFinite(virtualBounds.width) ? Math.max(1, Math.trunc(virtualBounds.width)) : 1
+  const vHeight = Number.isFinite(virtualBounds.height) ? Math.max(1, Math.trunc(virtualBounds.height)) : 1
+  const vLeft = Number.isFinite(virtualBounds.left) ? Math.trunc(virtualBounds.left) : 0
+  const vTop = Number.isFinite(virtualBounds.top) ? Math.trunc(virtualBounds.top) : 0
   const targetSide = safeRadius * 2
   const width = Math.min(targetSide, vWidth)
   const height = Math.min(targetSide, vHeight)
   const maxLeft = vLeft + vWidth - width
   const maxTop = vTop + vHeight - height
-  const left = clampInt(Math.round(x) - Math.floor(width / 2), vLeft, maxLeft)
-  const top = clampInt(Math.round(y) - Math.floor(height / 2), vTop, maxTop)
+  const centerX = Number.isFinite(x) ? Math.round(x) : vLeft
+  const centerY = Number.isFinite(y) ? Math.round(y) : vTop
+  const left = clampInt(centerX - Math.floor(width / 2), vLeft, maxLeft)
+  const top = clampInt(centerY - Math.floor(height / 2), vTop, maxTop)
   return { left, top, width, height }
 }
 
@@ -88,7 +96,10 @@ export function clampRoiBounds(
  * @returns Grayscale luma buffer of length `width * height`.
  */
 export function bgraToGrayscaleLuma(bgra: Uint8Array, width: number, height: number): Uint8Array {
-  const pixelCount = Math.max(0, Math.trunc(width) * Math.trunc(height))
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return new Uint8Array(0)
+  }
+  const pixelCount = Math.trunc(width) * Math.trunc(height)
   const availablePixels = Math.min(pixelCount, Math.floor(bgra.byteLength / 4))
   const luma = new Uint8Array(availablePixels)
   for (let i = 0; i < availablePixels; i += 1) {
@@ -148,8 +159,44 @@ export function computeRoiPixelMad(
   }
 }
 
+function isCaretBlinkArtifact(
+  beforeGray: Uint8Array,
+  afterGray: Uint8Array,
+  width: number,
+  height: number,
+  deltaFloor: number,
+  changedPixels: number,
+): boolean {
+  if (changedPixels <= 0 || changedPixels > MAX_CARET_BLINK_PIXELS) return false
+  if (width <= 0 || height <= 0 || width * height !== beforeGray.byteLength || beforeGray.byteLength !== afterGray.byteLength) {
+    return false
+  }
+  let minX = width
+  let maxX = -1
+  let minY = height
+  let maxY = -1
+  for (let i = 0; i < beforeGray.byteLength; i += 1) {
+    const left = beforeGray[i] ?? 0
+    const right = afterGray[i] ?? 0
+    const delta = left >= right ? left - right : right - left
+    if (delta < deltaFloor) continue
+    const x = i % width
+    const y = Math.floor(i / width)
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  }
+  if (maxX < minX || maxY < minY) return false
+  const bboxW = maxX - minX + 1
+  const bboxH = maxY - minY + 1
+  return (bboxW <= MAX_CARET_BLINK_EXTENT_PX && bboxH <= 32)
+    || (bboxH <= MAX_CARET_BLINK_EXTENT_PX && bboxW <= 16)
+}
+
 /**
  * Compare pre-action and post-action {@link RoiGrayscaleSample} buffers and emit a structured {@link RoiDiffResult}.
+ * Suppresses tiny `<= 3px` cursor/caret blink artifacts while preserving real localized control transitions.
  * @param before - Pre-action ROI grayscale sample.
  * @param after - Post-action ROI grayscale sample.
  * @param options - Optional MAD, pixel-delta, and changed-ratio thresholds.
@@ -164,15 +211,25 @@ export function compareRoiGrayscale(
     readonly changedRatioThreshold?: number
   } = {},
 ): RoiDiffResult {
+  const deltaThreshold = options.pixelDiffThreshold ?? DEFAULT_ROI_PIXEL_DELTA_THRESHOLD
   const metrics = computeRoiPixelMad(
     before.luma,
     after.luma,
-    options.pixelDiffThreshold ?? DEFAULT_ROI_PIXEL_DELTA_THRESHOLD,
+    deltaThreshold,
   )
   const madThreshold = options.madThreshold ?? DEFAULT_ROI_MAD_THRESHOLD
   const ratioThreshold = options.changedRatioThreshold ?? DEFAULT_ROI_CHANGED_RATIO_THRESHOLD
+  const rawChanged = metrics.mad >= madThreshold || metrics.changedRatio >= ratioThreshold
+  const caretBlink = rawChanged && isCaretBlinkArtifact(
+    before.luma,
+    after.luma,
+    after.roiBounds.width,
+    after.roiBounds.height,
+    deltaThreshold,
+    metrics.changedPixels,
+  )
   return {
-    changed: metrics.mad >= madThreshold || metrics.changedRatio >= ratioThreshold,
+    changed: rawChanged && !caretBlink,
     mad: metrics.mad,
     changedRatio: metrics.changedRatio,
     roiBounds: after.roiBounds,
@@ -200,14 +257,60 @@ export function readWin32VirtualScreenBounds(
     const raw = getSystemMetrics(metric)
     return typeof raw === 'number' && Number.isFinite(raw) ? Math.trunc(raw) : 0
   }
-  const width = readMetric(SM_CXVIRTUALSCREEN) || readMetric(SM_CXSCREEN) || 1920
-  const height = readMetric(SM_CYVIRTUALSCREEN) || readMetric(SM_CYSCREEN) || 1080
+  const readExtent = (metric: number): number => {
+    const val = readMetric(metric)
+    return val > 0 ? val : 0
+  }
+  const width = readExtent(SM_CXVIRTUALSCREEN) || readExtent(SM_CXSCREEN) || 1920
+  const height = readExtent(SM_CYVIRTUALSCREEN) || readExtent(SM_CYSCREEN) || 1080
   return {
     left: readMetric(SM_XVIRTUALSCREEN),
     top: readMetric(SM_YVIRTUALSCREEN),
-    width: Math.max(1, width),
-    height: Math.max(1, height),
+    width,
+    height,
   }
+}
+
+/**
+ * Read the primary Win32 display bounds (`SM_CXSCREEN` / `SM_CYSCREEN`) from `user32.GetSystemMetrics`,
+ * falling back to virtual screen metrics or `1920x1080` when unavailable.
+ */
+export function readWin32PrimaryScreenBounds(
+  getSystemMetrics: (metric: number) => unknown,
+): VirtualScreenBounds {
+  const readExtent = (metric: number): number => {
+    const raw = getSystemMetrics(metric)
+    const val = typeof raw === 'number' && Number.isFinite(raw) ? Math.trunc(raw) : 0
+    return val > 0 ? val : 0
+  }
+  const width = readExtent(SM_CXSCREEN) || readExtent(SM_CXVIRTUALSCREEN) || 1920
+  const height = readExtent(SM_CYSCREEN) || readExtent(SM_CYVIRTUALSCREEN) || 1080
+  return {
+    left: 0,
+    top: 0,
+    width,
+    height,
+  }
+}
+
+/**
+ * Query live Win32 primary or multi-monitor virtual screen bounds without static `1920x1080` drift,
+ * falling back to `1920x1080` only on non-Windows platforms or when Koffi FFI is unavailable.
+ */
+export function resolveWin32FallbackScreenBounds(options: {
+  readonly allMonitors?: boolean
+  readonly platform?: NodeJS.Platform
+} = {}): VirtualScreenBounds {
+  if ((options.platform ?? process.platform) === 'win32') {
+    const ffi = loadWin32RoiCaptureFfi()
+    if (ffi !== null) {
+      const bounds = options.allMonitors === true
+        ? ffi.getVirtualScreenBounds()
+        : (ffi.getPrimaryScreenBounds?.() ?? ffi.getVirtualScreenBounds())
+      if (bounds.width > 0 && bounds.height > 0) return bounds
+    }
+  }
+  return { left: 0, top: 0, width: 1920, height: 1080 }
 }
 
 /**
@@ -253,18 +356,70 @@ export function loadWin32RoiCaptureFfi(options: LoadWin32KoffiOptions = {}): Win
       ['void*', 'void*', 'uint32', 'uint32', '_Out_ uint8*', '_Inout_ uint8*', 'uint32'],
     )
 
+    const bmi = Buffer.alloc(40)
+    const scratch: { memDc: unknown; bmp: unknown; width: number; height: number } = {
+      memDc: null,
+      bmp: null,
+      width: 0,
+      height: 0,
+    }
+    const disposeScratch = (): void => {
+      const bmp = scratch.bmp
+      const memDc = scratch.memDc
+      scratch.bmp = null
+      scratch.memDc = null
+      scratch.width = 0
+      scratch.height = 0
+      if (isHandleSet(bmp)) deleteObject(bmp)
+      if (isHandleSet(memDc)) deleteDC(memDc)
+    }
+    if (useCache) process.once('exit', disposeScratch)
+
     const bound: Win32RoiCaptureFfi = {
       getVirtualScreenBounds: () => readWin32VirtualScreenBounds(getSystemMetrics),
+      getPrimaryScreenBounds: () => readWin32PrimaryScreenBounds(getSystemMetrics),
       captureRegionBgra: (bounds) => {
         const screenDc = getDC(null)
         if (!isHandleSet(screenDc)) return null
-        const memDc = createCompatibleDC(screenDc)
-        const bmp = isHandleSet(memDc) ? createCompatibleBitmap(screenDc, bounds.width, bounds.height) : null
+        let oldBmp: unknown = null
+        let bmpSelected = false
+        let failed = false
+        const restoreSelected = (): boolean => {
+          if (!bmpSelected) return true
+          bmpSelected = false
+          if (isHandleSet(scratch.memDc) && isHandleSet(oldBmp)) {
+            try { selectObject(scratch.memDc, oldBmp) } catch { failed = true; return false }
+          }
+          return true
+        }
         try {
-          if (!isHandleSet(memDc) || !isHandleSet(bmp)) return null
-          const oldBmp = selectObject(memDc, bmp)
+          if (
+            !isHandleSet(scratch.memDc)
+            || !isHandleSet(scratch.bmp)
+            || scratch.width !== bounds.width
+            || scratch.height !== bounds.height
+          ) {
+            disposeScratch()
+            scratch.memDc = createCompatibleDC(screenDc)
+            scratch.bmp = isHandleSet(scratch.memDc) ? createCompatibleBitmap(screenDc, bounds.width, bounds.height) : null
+            if (!isHandleSet(scratch.memDc) || !isHandleSet(scratch.bmp)) {
+              failed = true
+              return null
+            }
+            scratch.width = bounds.width
+            scratch.height = bounds.height
+            bmi.fill(0)
+            bmi.writeUInt32LE(40, 0)
+            bmi.writeInt32LE(bounds.width, 4)
+            bmi.writeInt32LE(-bounds.height, 8)
+            bmi.writeUInt16LE(1, 12)
+            bmi.writeUInt16LE(32, 14)
+            bmi.writeUInt32LE(0, 16)
+          }
+          oldBmp = selectObject(scratch.memDc, scratch.bmp)
+          bmpSelected = true
           const bltRaw = bitBlt(
-            memDc,
+            scratch.memDc,
             0,
             0,
             bounds.width,
@@ -274,28 +429,31 @@ export function loadWin32RoiCaptureFfi(options: LoadWin32KoffiOptions = {}): Win
             bounds.top,
             SRCCOPY,
           )
-          selectObject(memDc, oldBmp)
+          const restored = restoreSelected()
           const bltOk = typeof bltRaw === 'number' ? bltRaw !== 0 : Boolean(bltRaw)
-          if (!bltOk) return null
-
-          const bmi = Buffer.alloc(40)
-          bmi.writeUInt32LE(40, 0)
-          bmi.writeInt32LE(bounds.width, 4)
-          bmi.writeInt32LE(-bounds.height, 8)
-          bmi.writeUInt16LE(1, 12)
-          bmi.writeUInt16LE(32, 14)
-          bmi.writeUInt32LE(0, 16)
+          if (!bltOk || !restored) {
+            failed = true
+            return null
+          }
 
           const bgra = new Uint8Array(bounds.width * bounds.height * 4)
-          const linesRaw = getDIBits(memDc, bmp, 0, bounds.height, bgra, bmi, 0)
+          const linesRaw = getDIBits(scratch.memDc, scratch.bmp, 0, bounds.height, bgra, bmi, 0)
           const lines = typeof linesRaw === 'number' ? Math.trunc(linesRaw) : 0
-          return lines === bounds.height ? bgra : null
+          if (lines !== bounds.height) {
+            failed = true
+            return null
+          }
+          return bgra
+        } catch (error: unknown) {
+          failed = true
+          throw error
         } finally {
-          if (isHandleSet(bmp)) deleteObject(bmp)
-          if (isHandleSet(memDc)) deleteDC(memDc)
+          restoreSelected()
+          if (failed) disposeScratch()
           releaseDC(null, screenDc)
         }
       },
+      dispose: disposeScratch,
     }
     if (useCache) cachedWin32RoiCaptureFfi = bound
     return bound

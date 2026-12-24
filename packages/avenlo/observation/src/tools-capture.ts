@@ -9,6 +9,7 @@ import { isAttachmentError } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { encodeBudgetFrame, fitsDeepSeekBudget, resolveAttachmentOwner } from './frame-budget.ts'
 import {
   DEFAULT_STANDARD_SCREENSHOT_DIMENSION,
   filterTargetWindows,
@@ -32,8 +33,14 @@ import {
   type CachedUiTreeEntry,
   type EncodedImageDimensions,
 } from './capture-store.ts'
+import {
+  attachFrameOcr,
+  commitAtomicFrame,
+  commitZoomPreviewFrame,
+  isSameFrameEntry,
+} from './frame-snapshot.ts'
 import { fuseOcrWithUiTree } from './ocr-fusion.ts'
-import { pickDefined, runWithAbortSignal } from './internal-utils.ts'
+import { pickDefined, runWithAbortSignal, setBoundedMapEntry } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import type { ScreenshotDetail } from './tools-schemas.ts'
@@ -123,6 +130,10 @@ export function ocrLineToUiElement(line: OcrTextLine): UiElementNode {
  * @param signal - Cancellation signal.
  * @returns `true` when the active model declares `'image'` in `inputModalities`.
  */
+const MODEL_IMAGE_CAPABLE_TTL_MS = 60_000
+const MAX_MODEL_CAPABLE_CACHE_ENTRIES = 64
+const modelImageCapableCache = new WeakMap<object, Map<string, { readonly value: boolean; readonly expiresAt: number }>>()
+
 export async function isModelImageCapable(ctx: Context, agent: Agent, signal: AbortSignal): Promise<boolean> {
   const routed = agent.session.requestHeader()?.config
   const provider = routed?.provider ?? agent.options.provider
@@ -131,12 +142,27 @@ export async function isModelImageCapable(ctx: Context, agent: Agent, signal: Ab
   if (provider === undefined || provider.length === 0 || model === undefined || model.length === 0 || llm === undefined) {
     return false
   }
+  const cacheKey = `${provider}\0${model}`
+  const perLlm = modelImageCapableCache.get(llm)
+  const cached = perLlm?.get(cacheKey)
+  if (cached !== undefined && Date.now() < cached.expiresAt) {
+    return cached.value
+  }
   try {
     const info = await runWithAbortSignal(
       signal,
       () => llm.resolveModelInfo(provider, model, signal),
     )
-    return info.inputModalities?.includes('image') === true
+    const capable = info.inputModalities?.includes('image') === true
+    const targetMap = perLlm ?? new Map<string, { readonly value: boolean; readonly expiresAt: number }>()
+    setBoundedMapEntry(
+      targetMap,
+      cacheKey,
+      { value: capable, expiresAt: Date.now() + MODEL_IMAGE_CAPABLE_TTL_MS },
+      MAX_MODEL_CAPABLE_CACHE_ENTRIES,
+    )
+    if (perLlm === undefined) modelImageCapableCache.set(llm, targetMap)
+    return capable
   } catch {
     assertSignalNotAborted(signal)
     return false
@@ -164,6 +190,8 @@ async function tryPersistScreenshot(
   signal: AbortSignal,
   candidate?: CachedScreenshotEntry['fused'],
   compressLargePng = false,
+  useBudgetFrame = false,
+  sourceSize?: { readonly width: number; readonly height: number },
 ): Promise<{
   readonly ref?: ImageAttachmentRef
   readonly owner?: object
@@ -185,20 +213,43 @@ async function tryPersistScreenshot(
   if (maxImagesPerMessage < 1) {
     return { omittedReason: 'screenshot_exceeds_max_images_per_message' }
   }
+  const attachmentsOwner = resolveAttachmentOwner(attachments)
+  const desiredMode = useBudgetFrame ? 'budget' : 'standard'
+  // Reuse matching cached attachment before running Sharp encoding.
+  if (candidate?.owner === attachmentsOwner && candidate.mode === desiredMode) {
+    return { ref: candidate.ref, owner: attachmentsOwner }
+  }
   let uploadBytes = pngBytes
   let detectedType = detectImageMediaType(pngBytes) ?? 'image/png'
-  const encoder = (attachments as {
-    readonly encodePreviewJpeg?: (bytes: Uint8Array, maxBytes: number) => Promise<Uint8Array | undefined>
+  const rawEncoder = (attachments as {
+    readonly encodePreviewJpeg?: (bytes: Uint8Array, maxBytes: number, maxSide?: number) => Promise<Uint8Array | undefined>
   }).encodePreviewJpeg
-  if (
+  const encoder = typeof rawEncoder === 'function' ? rawEncoder.bind(attachments) : undefined
+  if (useBudgetFrame) {
+    const budgetStore = encoder !== undefined
+      ? { imageLimits: attachments.imageLimits, encodePreviewJpeg: encoder }
+      : { imageLimits: attachments.imageLimits }
+    const encoded = await runWithAbortSignal(signal, () => encodeBudgetFrame(
+      budgetStore,
+      pngBytes,
+      sourceSize?.width,
+      sourceSize?.height,
+      signal,
+    ))
+    assertSignalNotAborted(signal)
+    if (encoded === undefined) return { omittedReason: 'encode_failed' }
+    uploadBytes = encoded.data
+    detectedType = encoded.mediaType
+  } else if (
     compressLargePng
     && detectedType === 'image/png'
     && pngBytes.byteLength > STANDARD_SCREENSHOT_JPEG_MAX_BYTES
     && mediaTypes.includes('image/jpeg')
-    && typeof encoder === 'function'
+    && encoder !== undefined
   ) {
     try {
-      const jpeg = await runWithAbortSignal(signal, () => encoder(pngBytes, STANDARD_SCREENSHOT_JPEG_MAX_BYTES))
+      const maxSide = sourceSize !== undefined ? Math.min(1568, Math.max(sourceSize.width, sourceSize.height)) : 1568
+      const jpeg = await runWithAbortSignal(signal, () => encoder(pngBytes, STANDARD_SCREENSHOT_JPEG_MAX_BYTES, maxSide))
       assertSignalNotAborted(signal)
       if (jpeg && jpeg.byteLength > 0 && jpeg.byteLength < pngBytes.byteLength && detectImageMediaType(jpeg) === 'image/jpeg') {
         uploadBytes = jpeg
@@ -218,10 +269,6 @@ async function tryPersistScreenshot(
   if (uploadBytes.byteLength > maxMessageImageBytes) {
     return { omittedReason: 'screenshot_exceeds_max_message_image_bytes' }
   }
-  // A new planner needs a real reference, even after an identical, authorized recapture.
-  if (candidate?.owner === attachments && candidate.mode === 'standard') {
-    return { ref: candidate.ref, owner: attachments }
-  }
   const ext = detectedType === 'image/webp' ? 'webp' : (detectedType === 'image/jpeg' ? 'jpg' : 'png')
   try {
     const ref = await runWithAbortSignal(
@@ -238,7 +285,7 @@ async function tryPersistScreenshot(
     }
     return {
       ref,
-      owner: attachments,
+      owner: attachmentsOwner,
       ...(uploadBytes !== pngBytes ? { encodedBytes: uploadBytes } : {}),
     }
   } catch (error: unknown) {
@@ -541,10 +588,11 @@ export async function applyLocalOcrAndFusion(options: {
 export function attachBackgroundObserveOcr(options: {
   readonly pendingOcrPromise: Promise<CachedScreenshotEntry['localOcr'] | undefined> | undefined
   readonly captureStore: ObservationCaptureStore
-  readonly states: ObservationStateRegistry
+  readonly states?: ObservationStateRegistry
   readonly sessionId: SessionId
   readonly targetKey: string
-  readonly expectedGeneration: number
+  readonly expectedGeneration?: number
+  readonly expectedFused?: CachedScreenshotEntry['fused']
   readonly signal: AbortSignal
   readonly baseGeometry?: CaptureGeometry
   readonly displayedGeometry?: CaptureGeometry
@@ -552,8 +600,8 @@ export function attachBackgroundObserveOcr(options: {
   readonly logger?: { debug(message: string, ...args: unknown[]): void }
 }): void {
   const {
-    pendingOcrPromise, captureStore, states, sessionId, targetKey,
-    expectedGeneration, signal, baseGeometry, displayedGeometry, onLateOcr, logger,
+    pendingOcrPromise, captureStore, states, sessionId,
+    expectedGeneration, expectedFused, signal, baseGeometry, displayedGeometry, onLateOcr, logger,
   } = options
   if (pendingOcrPromise === undefined) return
   const pendingShot = captureStore.getLastScreenshot(sessionId)
@@ -561,61 +609,21 @@ export function attachBackgroundObserveOcr(options: {
     if (
       lateOcr === undefined
       || signal.aborted
-      || states.generation(sessionId) !== expectedGeneration
+      || (states !== undefined && expectedGeneration !== undefined && states.generation(sessionId) !== expectedGeneration)
       || pendingShot === undefined
-      || captureStore.getLastScreenshot(sessionId) !== pendingShot
+      || (expectedFused !== undefined && pendingShot.fused !== expectedFused)
+      || !isSameFrameEntry(captureStore.getLastScreenshot(sessionId), pendingShot)
     ) {
       return
     }
     const targetGeom = displayedGeometry ?? pendingShot.geometry
     const alignedOcr = rescaleLocalOcrResult(lateOcr, baseGeometry, targetGeom) ?? lateOcr
-    cacheLastScreenshot(captureStore, sessionId, pendingShot.png, {
-      previous: pendingShot,
-      targetKey,
-      localOcr: alignedOcr,
-      fused: pendingShot.fused,
-      attachmentId: pendingShot.attachmentId,
-      attachmentSize: pendingShot.attachmentSize,
-      geometry: pendingShot.geometry,
-    })
+    if (!attachFrameOcr(captureStore, sessionId, pendingShot, alignedOcr)) return
     if (alignedOcr.lines.length > 0) onLateOcr(alignedOcr)
   }).catch((error: unknown) => {
     if (!signal.aborted) {
       logger?.debug('observation: background observe OCR failed: %s', error instanceof Error ? error.message : String(error))
     }
-  })
-}
-
-/**
- * Store or refresh the latest cached screenshot buffer and canonical metadata for `sessionId`.
- * @param captureStore - Session capture cache store.
- * @param sessionId - Root session identity.
- * @param png - Raw captured PNG bytes.
- * @param options - Target key, deduplication state, attachment metadata, and canonical capture geometry.
- */
-export function cacheLastScreenshot(
-  captureStore: ObservationCaptureStore,
-  sessionId: SessionId,
-  png: Uint8Array,
-  options: {
-    readonly targetKey?: string
-    readonly localOcr?: CachedScreenshotEntry['localOcr']
-    readonly fused?: CachedScreenshotEntry['fused']
-    readonly previous?: CachedScreenshotEntry | undefined
-    readonly somAnnotated?: boolean | undefined
-    readonly attachmentId?: string | undefined
-    readonly attachmentSize?: CachedScreenshotEntry['attachmentSize']
-    readonly geometry?: CaptureGeometry | undefined
-  },
-): void {
-  const { previous, ...metadata } = options
-  const stillOwned = previous && captureStore.getLastScreenshot(sessionId) === previous
-  const reused = metadata.attachmentId && previous?.attachmentId === metadata.attachmentId ? previous.attachmentSize : undefined
-  const attachmentSize = metadata.attachmentSize ?? reused
-  captureStore.setLastScreenshot(sessionId, {
-    png: stillOwned ? previous.png : png,
-    ...pickDefined({ ...metadata, attachmentSize }),
-    expiresAt: Date.now() + SCREENSHOT_CACHE_TTL_MS,
   })
 }
 
@@ -639,6 +647,7 @@ export async function dedupAndPersistScreenshot(options: {
   readonly imageCapable: boolean
   readonly persistScreenshot: boolean
   readonly compressLargePng?: boolean
+  readonly useBudgetFrame?: boolean
   readonly somAnnotatedActive: boolean
   readonly inspection: ScreenInspectionResult
   readonly signal: AbortSignal
@@ -677,22 +686,36 @@ export async function dedupAndPersistScreenshot(options: {
       if (!imageCapable) {
         screenshotOmittedReason = 'model_not_image_capable'
       } else if (persistScreenshot) {
-        const same = previous?.attachmentId && Boolean(previous.somAnnotated) === somAnnotatedActive
+        const desiredMode = options.useBudgetFrame === true ? 'budget' : 'standard'
+        const rawAttachments = ctx.get('attachments')
+        const sameTarget = previous !== undefined && Boolean(previous.somAnnotated) === somAnnotatedActive
           && previous.targetKey === targetKey && captureStore.getLastScreenshot(sessionId) === previous
+        const modeMatches = previous !== undefined && (previous.fused?.mode === desiredMode
+          || (desiredMode === 'standard' && previous.fused === undefined))
+        const same = sameTarget && Boolean(previous.attachmentId) && modeMatches
         if (same && !options.requireReference) {
           screenshotUnchanged = true
           reusedAttachmentId = previous.attachmentId
           fused = previous.fused
         } else {
-          const cached = same && previous.fused?.ref.attachmentId === previous.attachmentId ? previous.fused : undefined
+          const cached = sameTarget && rawAttachments !== undefined
+            && previous.fused?.mode === desiredMode
+            && previous.fused.owner === resolveAttachmentOwner(rawAttachments)
+            ? previous.fused
+            : undefined
           const outcome = await tryPersistScreenshot(
-            ctx, states, inspection.screenshotPng, sessionId, expectedGeneration, signal, cached, options.compressLargePng === true,
+            ctx, states, inspection.screenshotPng, sessionId, expectedGeneration, signal, cached,
+            options.compressLargePng === true,
+            options.useBudgetFrame === true,
+            inspection.captureGeometry
+              ? { width: inspection.captureGeometry.outputWidth, height: inspection.captureGeometry.outputHeight }
+              : undefined,
           )
           screenshotRef = outcome.ref
           screenshotOmittedReason = outcome.omittedReason
           encodedBytes = outcome.encodedBytes
           if (screenshotRef && outcome.owner && !somAnnotatedActive) {
-            fused = { mode: 'standard', owner: outcome.owner, ref: screenshotRef }
+            fused = { mode: desiredMode, owner: outcome.owner, ref: screenshotRef }
           }
         }
       }
@@ -710,10 +733,9 @@ export async function dedupAndPersistScreenshot(options: {
     reusedAttachmentSize,
   })
   let activeGeometry: CaptureGeometry | undefined
-  if (includeScreenshot === false) {
-    captureStore.deleteTargetGeometry(sessionId, targetKey)
-  } else if (
-    inspection.captureGeometry !== undefined
+  if (
+    includeScreenshot !== false
+    && inspection.captureGeometry !== undefined
     && (screenshotRef !== undefined || screenshotUnchanged || !persistScreenshot || inspection.screenshotPng === undefined)
     && screenshotOmittedReason === undefined
   ) {
@@ -723,27 +745,24 @@ export async function dedupAndPersistScreenshot(options: {
       encodedBytes,
       reusedAttachmentSize,
     })
-    if (activeGeometry !== undefined) {
-      captureStore.setTargetGeometry(sessionId, targetKey, activeGeometry)
-    }
-  } else {
-    captureStore.deleteTargetGeometry(sessionId, targetKey)
   }
 
   const cachedGeometry = activeGeometry ?? inspection.captureGeometry
   const alignedLocalOcr = rescaleLocalOcrResult(options.localOcr, inspection.captureGeometry, cachedGeometry)
-  if (inspection.screenshotPng !== undefined && inspection.screenshotPng.byteLength > 0) {
-    cacheLastScreenshot(captureStore, sessionId, inspection.screenshotPng, {
-      previous: options.previous,
-      targetKey,
-      fused,
-      localOcr: alignedLocalOcr,
-      somAnnotated: somAnnotatedActive,
-      attachmentId: screenshotRef?.attachmentId ?? reusedAttachmentId,
-      attachmentSize: resizedAttachmentSize,
-      geometry: cachedGeometry,
-    })
-  }
+  commitAtomicFrame(captureStore, sessionId, {
+    targetKey,
+    geometry: activeGeometry,
+    screenshotGeometry: cachedGeometry,
+    png: inspection.screenshotPng,
+    previous: options.previous,
+    fused,
+    localOcr: alignedLocalOcr,
+    somAnnotated: somAnnotatedActive,
+    attachmentId: options.useBudgetFrame === true && encodedBytes !== undefined
+      ? undefined
+      : (screenshotRef?.attachmentId ?? reusedAttachmentId),
+    attachmentSize: resizedAttachmentSize,
+  })
 
   return {
     ...pickDefined({ screenshotRef, screenshotOmittedReason, reusedAttachmentId, activeGeometry }),
@@ -885,8 +904,13 @@ export async function processZoomMedia(options: {
     const groundedConfident = grounded?.ok === true && grounded.confidence !== undefined
       && grounded.confidence >= 0.8 && grounded.confidence <= 1
     const imageCapable = await isModelImageCapable(ctx, agent, signal)
+    let encodedBytes: Uint8Array | undefined
     if (imageCapable) {
       if (input.persistScreenshot !== false && !groundedConfident) {
+        const zoomSourceDims = captureGeometry !== undefined
+          ? { width: captureGeometry.outputWidth, height: captureGeometry.outputHeight }
+          : readEncodedImageDimensions(screenshotPng)
+        const zoomOverBudget = zoomSourceDims !== undefined && !fitsDeepSeekBudget(zoomSourceDims.width, zoomSourceDims.height)
         const outcome = await tryPersistScreenshot(
           ctx,
           states,
@@ -894,18 +918,23 @@ export async function processZoomMedia(options: {
           sessionId,
           expectedGeneration,
           signal,
+          undefined,
+          false,
+          zoomOverBudget,
+          zoomSourceDims,
         )
         screenshotRef = outcome.ref
+        encodedBytes = outcome.encodedBytes
       }
     } else if (ocrProvider !== undefined) {
       const ocrOut = await ocrProvider.recognizePng(screenshotPng, signal).catch(() => undefined)
       if (ocrOut?.ok) ocrLines = ocrOut.lines
     }
     assertSignalNotAborted(signal)
-    activeGeometry = resolveDisplayedCaptureGeometry(captureGeometry, { screenshotRef })
-    cacheLastScreenshot(captureStore, sessionId, screenshotPng, {
-      attachmentId: screenshotRef?.attachmentId,
-      attachmentSize: resolveResizedAttachmentSize(captureGeometry, { screenshotRef }),
+    activeGeometry = resolveDisplayedCaptureGeometry(captureGeometry, { screenshotRef, encodedBytes })
+    commitZoomPreviewFrame(captureStore, sessionId, screenshotPng, {
+      attachmentId: encodedBytes !== undefined ? undefined : screenshotRef?.attachmentId,
+      attachmentSize: resolveResizedAttachmentSize(captureGeometry, { screenshotRef, encodedBytes }),
       geometry: activeGeometry,
     })
   }

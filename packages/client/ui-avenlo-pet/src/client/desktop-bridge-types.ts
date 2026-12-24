@@ -143,7 +143,7 @@ interface PetCallIntent {
 
 /** 一个明确 Session 的唯一语音会话；与现有语音模块共用实例。 */
 export interface PetVoiceSession {
-  readonly callOwner?: 'chat' | 'skydive' | 'pet'
+  readonly callOwner?: 'chat' | 'skydive' | 'pet' | undefined
   readonly petCallId?: string | undefined
   readonly snapshot: PetVoiceState
   subscribe(listener: (state: PetVoiceState) => void): () => void
@@ -166,6 +166,7 @@ export interface PetVoiceStopFence {
 export interface PetVoiceControl {
   sessionOf(sessionId: string): PetVoiceSession
   activeSessionId?(): string | undefined
+  hasActiveSkydiveCall?(): boolean
   setPushToTalk?(active: boolean, sessionId?: string, intent?: PetCallIntent): Promise<boolean | void> | void
   recordUtterance?(options?: { maxDurationMs?: number; signal?: AbortSignal; onAutoStop?: () => void }): Promise<{
     stop(): Promise<string>

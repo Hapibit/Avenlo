@@ -21,14 +21,14 @@ const NOISE_TOKEN_SPLIT_RE = /[\s\p{P}\p{S}]+/gu
 const SKYDIVE_NOISE_FILLER_RE = new RegExp(
   '^(?:' + [
     '嗯+', '啊+', '呃+', '额+', '哦+', '噢+', '诶+', '欸+', '哎+', '唉+',
-    '哼+', '哈+', '呵+', '嘿+', '嘶+', '呼+', '咳+', '喂+', '唔+', '呐+', '呀+', '哇+', '咦+',
+    '哼+', '哈+', '呵+', '嘿+', '嘶+', '呼+', '咳+', '唔+', '呐+', '呀+', '哇+', '咦+',
     'uh+', 'um+', 'ah+', 'oh+', 'hm+', 'mm+', 'mhm+', 'err+', 'er+', 'eh+',
     'huh+', 'ugh+', 'phew+', 'shh+', 'tsk+', 'ha+', 'haha+', 'hehe+',
   ].join('|') + ')$',
   'iu',
 )
 
-const COMPOUND_ZH_FILLER_RE = /^[嗯啊呃额哦噢诶欸哎唉哼哈呵嘿嘶呼咳喂唔]+$/u
+const COMPOUND_ZH_FILLER_RE = /^[嗯啊呃额哦噢诶欸哎唉哼哈呵嘿嘶呼咳唔]+$/u
 
 /**
  * Detect short ambient-noise, non-speech ASR annotation, or hesitation-filler transcripts

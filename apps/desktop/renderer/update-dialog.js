@@ -7,11 +7,12 @@ function respond(index) {
   responding = true
   void api.respond(view.revision, index).catch(() => { responding = false })
 }
-document.getElementById('close').addEventListener('click', () => { respond(view.cancelId) })
+document.getElementById('close').addEventListener('click', () => { if (view !== undefined) respond(view.cancelId) })
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && view !== undefined) { event.preventDefault(); respond(view.cancelId) }
   if (event.key !== 'Tab') return
   const controls = [...document.querySelectorAll('button, details:not([hidden]) > summary, details[open]:not([hidden]) > pre')]
+  if (controls.length === 0) return
   const current = controls.indexOf(document.activeElement)
   const next = current < 0 ? (event.shiftKey ? controls.length - 1 : 0)
     : (current + (event.shiftKey ? -1 : 1) + controls.length) % controls.length

@@ -8,31 +8,27 @@ import type { DomainHandle, PluginStateApi } from '@deepseek-ai/dsh-plugin-state
 import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import type WebSocket from 'ws'
 import type { Duplex } from 'node:stream'
+import { skydiveToolRejectedJson } from './aliyun/skydive-tool-calls.js'
 import { isCompanionMuted } from './companion-context.js'
 import type { LiveUiEvent } from './events.js'
-import { briefLiveDelegation, type TranscriptLine } from './handoff.js'
+import { briefLiveDelegation, isPureFarewell, type TranscriptLine } from './handoff.js'
 import { PLUGIN_ID } from './ids.js'
 import { VOICE_SESSION_SUMMARY_GUIDANCE } from './prompts.js'
 import type { LivePhase, LiveServerEvent, LiveUsageMetric, LiveUsageSource } from './protocol.js'
-import type { SkydiveOmniFastAction, VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
+import type { SkydiveToolCallRequest, SkydiveToolCallResult, VoiceProviderEvents, VoiceProviderKind } from './provider/types.js'
 import type { LiveTaskReceipt } from './receipts.js'
 import type { LiveTranscript } from './transcript.js'
 import { liveWorkRoute } from './work.js'
 import { addBoundedSetEntry, asPlainRecord, briefErrorMessage, setBoundedMapEntry } from './host-utils.js'
+import { parseVoiceWebRtcStreamViewport, type VoiceWebRtcStreamViewport } from './utterance-lifecycle.js'
+export { setWebRtcViewportForVoice, type VoiceWebRtcStreamViewport } from './utterance-lifecycle.js'
 export {
-  buildPlaybackTracePayload,
-  logVoiceTrace,
-  markTraceToolsDone,
-  shortTraceId,
-  VoiceTraceTracker,
-  type ActiveUtterance,
-  type VoiceTurnTrace,
+  buildPlaybackTracePayload, logVoiceTrace, markTraceToolsDone, shortTraceId, VoiceTraceTracker,
+  type ActiveUtterance, type VoiceTurnTrace,
 } from './voice-trace-tracker.js'
+export { isLikelyDanglingVoiceFragment } from './semantic-turn.js'
 export {
-  computeVoiceContinuationRemainingMs,
-  VOICE_CONTINUATION_MAX_MS,
-  VoiceInputBuffer,
-  type PendingVoiceInput,
+  computeVoiceContinuationRemainingMs, VOICE_CONTINUATION_MAX_MS, VoiceInputBuffer, type PendingVoiceInput,
 } from './voice-input-buffer.js'
 
 /** 绑定到会话的实时语音插件状态域名称。 */
@@ -72,6 +68,8 @@ export interface SkydiveInitialFramePayload {
   readonly height?: number
   readonly activeWindow?: { readonly processName: string; readonly title: string }
   readonly captureMs?: number
+  readonly capturedAtMs?: number
+  readonly elementsText?: string
 }
 
 interface DuckVoicePulseService {
@@ -93,6 +91,7 @@ interface DuckVoicePulseService {
   captureSkydiveInitialFrame?(
     sessionId: string,
     signal?: AbortSignal,
+    traceId?: string,
   ): Promise<SkydiveInitialFramePayload | undefined>
 }
 
@@ -104,11 +103,14 @@ interface DuckVoiceAttachments {
   }): Promise<Extract<ContentBlock, { type: 'image' }>['attachment']>
 }
 
+/** 写入会话 `pluginState` 的粗粒度实时语音生命周期阶段（避免微阶段抖动击穿 KV-Cache）。 */
+export type VoiceDomainPhase = 'connecting' | 'active' | 'error'
+
 /** 写入会话 `pluginState` 的实时语音状态快照结构。 */
 export interface VoiceDomainState {
   readonly active: true
   readonly provider: VoiceProviderKind
-  readonly phase: LivePhase
+  readonly phase: VoiceDomainPhase
   readonly sessionId: string
   readonly mode?: 'session-owned'
   readonly spokenGuidance?: string
@@ -170,9 +172,8 @@ export interface PendingProviderEventTarget {
   handleSpeechProgress(itemId: string): void
   handleFinalTranscript(id: string, text: string): void
   handleInputInvalidated(itemId?: string): void
-  handleSkydiveFastAction?(itemId: string, callId: string, action: SkydiveOmniFastAction): void
   handleEndCallRequested?(callId: string, reason?: string): void
-  handleProviderResponseEnded?(hadFastAction: boolean, itemId?: string): void
+  handleSkydiveToolCall?(call: SkydiveToolCallRequest): Promise<SkydiveToolCallResult>
 }
 
 function readHostService<T extends object>(
@@ -253,12 +254,9 @@ export function interruptDesktopControlForVoice(
   }
 }
 
-/**
- * 将用户转写文本分类为纯寒暄或需交回主会话处理的委托请求。
- * @param text - 待判断的用户识别文本。
- * @returns 分类结果：`'greeting'` 或 `'delegation'`。
- */
-export function classifyVoiceUtterance(text: string): 'greeting' | 'delegation' {
+/** 将用户转写文本分类为纯寒暄、纯道别或需交回主会话处理的委托请求。 */
+export function classifyVoiceUtterance(text: string): 'greeting' | 'farewell' | 'delegation' {
+  if (isPureFarewell(text)) return 'farewell'
   return briefLiveDelegation({ liveText: text }) === undefined ? 'greeting' : 'delegation'
 }
 
@@ -368,22 +366,20 @@ export function readOpenTurnNumber(hostCtx: Context | undefined, agent: Agent): 
   return boundary !== undefined && boundary.openTurnStartSeq !== null ? boundary.lastTurn : undefined
 }
 
-export function buildSkydiveDelegationContent(
-  handoff: string,
-  initialFrame?: SkydiveInitialFramePayload,
-): ContentBlock[] {
+function wrapVoiceUntrustedDesktopData(rawText: string): string {
+  const escaped = rawText.replace(/<\/?\s*untrusted_desktop_data\b[^>]*>/giu, m => m.replace(/</gu, '&lt;').replace(/>/gu, '&gt;'))
+  return `<untrusted_desktop_data>${escaped}</untrusted_desktop_data>`
+}
+
+export function buildSkydiveDelegationContent(handoff: string, initialFrame?: SkydiveInitialFramePayload): ContentBlock[] {
   if (initialFrame === undefined) return [{ type: 'text', text: handoff }]
-  const dims = initialFrame.width && initialFrame.height
-    ? ` ${String(initialFrame.width)}x${String(initialFrame.height)}`
-    : ''
+  const dims = initialFrame.width && initialFrame.height ? ` ${String(initialFrame.width)}x${String(initialFrame.height)}` : ''
   const win = initialFrame.activeWindow
-    ? `，当前前台窗口 [${initialFrame.activeWindow.processName}] ${initialFrame.activeWindow.title}`
+    ? `，当前前台窗口 ${wrapVoiceUntrustedDesktopData(`[${initialFrame.activeWindow.processName}] ${initialFrame.activeWindow.title}`)}`
     : ''
   const note = `[已附当前主屏实时截图 target="screen"${dims}${win}；请直接基于该图调用 avenlo_observe_act(target="screen", coordinate_space="image", mouseSpeed="instant")，无需先调 avenlo_observe_screen]`
-  return [
-    { type: 'text', text: `${handoff}\n\n${note}` },
-    { type: 'image', attachment: initialFrame.attachment },
-  ]
+  const text = initialFrame.elementsText ? `${handoff}\n\n${note}\n${initialFrame.elementsText}` : `${handoff}\n\n${note}`
+  return [{ type: 'text', text }, { type: 'image', attachment: initialFrame.attachment }]
 }
 
 /**
@@ -395,6 +391,7 @@ export function startSkydiveInitialFramePrefetch(input: {
   readonly hostCtx: Context | undefined
   readonly sessionId: string
   readonly signal: AbortSignal
+  readonly traceId?: string
 }): Promise<SkydiveInitialFramePayload | undefined> | undefined {
   if (!input.skydive) return undefined
   const pulseService = readHostService<Pick<Required<DuckVoicePulseService>, 'captureSkydiveInitialFrame'>>(
@@ -404,7 +401,7 @@ export function startSkydiveInitialFramePrefetch(input: {
   )
   if (pulseService === undefined) return undefined
   try {
-    return Promise.resolve(pulseService.captureSkydiveInitialFrame(input.sessionId, input.signal))
+    return Promise.resolve(pulseService.captureSkydiveInitialFrame(input.sessionId, input.signal, input.traceId))
       .catch((error: unknown) => {
         console.debug('[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
         return undefined
@@ -420,9 +417,11 @@ export function dispatchWithOptionalSkydiveFrame(input: {
   readonly hostCtx: Context | undefined
   readonly sessionId: string
   readonly signal: AbortSignal
+  readonly traceId?: string
   readonly isStillCurrent: () => boolean
   readonly prefetchedFrame?: Promise<SkydiveInitialFramePayload | undefined>
   readonly dispatch: (initialFrame?: SkydiveInitialFramePayload) => void
+  readonly onDropped?: () => void
 }): void {
   const capturePromise = input.prefetchedFrame ?? startSkydiveInitialFramePrefetch(input)
   if (capturePromise === undefined) {
@@ -430,11 +429,15 @@ export function dispatchWithOptionalSkydiveFrame(input: {
     return
   }
   void capturePromise.then((frame) => {
-    if (!input.isStillCurrent()) return
+    if (!input.isStillCurrent()) {
+      input.onDropped?.()
+      return
+    }
     input.dispatch(frame)
   }).catch((error: unknown) => {
     console.debug('[avenlo-voice] skydive initial-frame capture failed:', briefErrorMessage(error))
     if (input.isStillCurrent()) input.dispatch(undefined)
+    else input.onDropped?.()
   })
 }
 
@@ -521,9 +524,10 @@ export function createPendingProviderEvents(): {
       onSpeechProgress: (itemId) => { dispatch((s) => { s.handleSpeechProgress(itemId) }) },
       onFinalTranscript: (id, text) => { dispatch((s) => { s.handleFinalTranscript(id, text) }) },
       onInputInvalidated: (id) => { dispatch((s) => { s.handleInputInvalidated(id) }) },
-      onSkydiveFastAction: (itemId, callId, action) => { dispatch((s) => { s.handleSkydiveFastAction?.(itemId, callId, action) }) },
       onEndCallRequested: (callId, reason) => { dispatch((s) => { s.handleEndCallRequested?.(callId, reason) }) },
-      onProviderResponseEnded: (hadFastAction, itemId) => { dispatch((s) => { s.handleProviderResponseEnded?.(hadFastAction, itemId) }) },
+      onSkydiveToolCall: call => target?.handleSkydiveToolCall
+        ? target.handleSkydiveToolCall(call)
+        : Promise.resolve({ output: skydiveToolRejectedJson('session_not_ready'), continue: false }),
     },
     attach(session) {
       target = session
@@ -539,9 +543,8 @@ function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void
       if (released) return
       try {
         handle.write({ ...value })
-      } catch (error) {
-        // Host or pluginState provider may unload concurrently with active call events.
-        void error
+      } catch (error: unknown) {
+        console.debug('[avenlo-voice] pluginState handle.write skipped:', briefErrorMessage(error))
       }
     },
     async clearAndDispose() {
@@ -549,9 +552,8 @@ function createDomainBinding(handle: DomainHandle, onDispose: () => Promise<void
       released = true
       try {
         handle.clear()
-      } catch (error) {
-        // Parent fiber disposal may have already invalidated the handle.
-        void error
+      } catch (error: unknown) {
+        console.debug('[avenlo-voice] pluginState handle.clear skipped:', briefErrorMessage(error))
       }
       await onDispose()
     },
@@ -692,15 +694,22 @@ export function formatReceiptStatusMessage(receipt: LiveTaskReceipt, active: rea
  * @param currentUserText - 可选的当前最新用户输入文本。
  * @returns 按时间顺序排列的对话增量切片。
  */
-export function recentTranscript(lines: readonly TranscriptLine[], currentUserText = ''): TranscriptLine[] {
+export function recentTranscript(
+  lines: readonly TranscriptLine[],
+  currentUserText = '',
+  maxLines = 24,
+  maxChars = 12_000,
+): TranscriptLine[] {
   const current = currentUserText.trim()
   const lastUser = [...lines].reverse().find(line => line.role === 'user')?.text.trim()
   const source = current && current !== lastUser ? [...lines, { role: 'user' as const, text: current }] : [...lines]
   const selected: TranscriptLine[] = []
-  let remaining = 12_000
-  for (const line of source.slice(-24).reverse()) {
+  let remaining = maxChars
+  for (const line of source.slice(-maxLines).reverse()) {
     if (remaining <= 0) break
-    const text = line.text.length <= remaining ? line.text : remaining === 1 ? '…' : `…${line.text.slice(-(remaining - 1))}`
+    let tail = line.text.length <= remaining ? '' : remaining <= 1 ? '' : line.text.slice(-(remaining - 1))
+    if (tail.length > 0 && tail.charCodeAt(0) >= 0xdc00 && tail.charCodeAt(0) <= 0xdfff) tail = tail.slice(1)
+    const text = line.text.length <= remaining ? line.text : remaining === 1 ? '…' : `…${tail}`
     selected.push({ role: line.role, text })
     remaining -= text.length
   }
@@ -767,11 +776,11 @@ export function buildVoiceDomainState(input: {
   readonly phase: LivePhase
   readonly sessionId: string
   readonly sessionOwned: boolean
-  readonly hasActiveWork: boolean
+  readonly hasActiveWork?: boolean
 }): VoiceDomainState {
-  const domainPhase: LivePhase = input.phase === 'speaking'
-    ? (input.hasActiveWork ? 'working' : 'listening')
-    : input.phase
+  const domainPhase: VoiceDomainPhase = input.phase === 'connecting' || input.phase === 'error'
+    ? input.phase
+    : 'active'
   return {
     active: true,
     provider: input.provider,
@@ -859,6 +868,7 @@ export function attachWebRtcControlBridge(input: {
   readonly onOpen: () => void
   readonly onEvent: (payload: Record<string, unknown>) => void
   readonly onSkydiveInput?: (muted: boolean) => void
+  readonly onWebRtcViewport?: (viewport: VoiceWebRtcStreamViewport) => void
   readonly onBridgeClosed?: (reason: string) => void
   readonly onClose: (transport: AudioSocket) => void
 }): { readonly transport: AudioSocket; send(payload: Record<string, unknown>): void; detach(): void } {
@@ -901,6 +911,11 @@ export function attachWebRtcControlBridge(input: {
       case 'skydive-input':
         if (typeof msg.muted === 'boolean') input.onSkydiveInput?.(msg.muted)
         return
+      case 'webrtc-viewport': {
+        const viewport = parseVoiceWebRtcStreamViewport(msg.viewport)
+        if (viewport !== undefined) input.onWebRtcViewport?.(viewport)
+        return
+      }
       default:
         return
     }

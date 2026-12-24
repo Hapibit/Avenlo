@@ -53,6 +53,8 @@ export interface PetContextMenuHost {
   readonly onPanicToggle: (boundGeneration: number) => void
   readonly onBalanceRequest: (boundGeneration: number) => void
   readonly onShowTodo: () => void
+  readonly onShowHistory?: () => void
+  readonly getHistoryCount?: () => number
   readonly onResetHome: () => void
   readonly onShowChat: () => void
   readonly onToggleCall: () => void
@@ -89,8 +91,8 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
     document, view, container, body, menu, actions, stopButton, hideButton,
     valid, isDisposed, getGeometry, workAreas, getShapeState, canWhisper, isCallRequested,
     syncDockQuickButtons, requestInputSync, onMenuClosedResume, report,
-    onToggleSleep, onRequestWhisper, onPanicToggle, onBalanceRequest, onShowTodo, onResetHome, onShowChat, onToggleCall,
-    onUserGesture,
+    onToggleSleep, onRequestWhisper, onPanicToggle, onBalanceRequest, onShowTodo, onShowHistory,
+    getHistoryCount, onResetHome, onShowChat, onToggleCall, onUserGesture,
   } = host
 
   const MENU_GAP = 4
@@ -174,7 +176,12 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
       const right = Math.max(a.left, b.left)
       const y = Math.max(a.top, b.top)
       const bottom = Math.min(a.bottom, b.bottom)
-      if (right > x && bottom > y) menuKeepAlive.push({ x, y, width: right - x, height: bottom - y })
+      const width = right - x
+      const height = bottom - y
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(width) && Number.isFinite(height)
+        && width > 0 && height > 0 && (width <= 16 || height <= 16)) {
+        menuKeepAlive.push({ x, y, width, height })
+      }
     }
     requestInputSync()
   }
@@ -316,10 +323,13 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
       button.disabled = !whisperAllowed
       return [leaf(button)]
     }
+    const historyCount = getHistoryCount?.() ?? 0
+    const historyLabel = historyCount > 0 ? `最近消息 (${String(historyCount)})` : '最近消息'
     menuNodes = [
       menuItem('对话', 'petChatItem', false, 'L 键'),
       menuItem(isCallRequested() ? '结束通话' : '语音通话', 'petCallItem'),
       menuItem('待办事项', 'petTodo', false, 'D 键'),
+      ...(onShowHistory !== undefined ? [menuItem(historyLabel, 'petHistory')] : []),
       menuItem('碎碎念', 'petWhisper', !whisperAllowed, undefined, whisperDisabledReason),
       divider(),
       ...(catalog.some(action => action.pool === 'sleep')
@@ -392,6 +402,7 @@ export function createPetContextMenuController(host: PetContextMenuHost): PetCon
       ['[data-pet-panic]', () => { closeMenu(); onPanicToggle(boundGeneration) }],
       ['[data-pet-balance]', () => { closeMenu(); onBalanceRequest(boundGeneration) }],
       ['[data-pet-todo]', onShowTodo],
+      ['[data-pet-history]', () => { onShowHistory?.() }],
       ['[data-pet-reset]', onResetHome],
       ['[data-pet-chat-item]', onShowChat],
       ['[data-pet-call-item]', onToggleCall],

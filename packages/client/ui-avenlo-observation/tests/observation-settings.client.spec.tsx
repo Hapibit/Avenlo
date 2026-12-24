@@ -715,7 +715,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     expect(watchSettings).toHaveBeenCalledTimes(2)
   })
 
-  it('renders Vision Grounder, Co-Driving/Spotlight controls, and live R2 highlighted PNG modal preview', async () => {
+  it('renders Vision Grounder and Co-Driving/Spotlight controls', async () => {
     const base: ObservationSettingsView = {
       enableControl: true,
       ambientEnabled: false,
@@ -736,25 +736,6 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       return { ...featureState }
     })
 
-    const r2Queue: Array<R2ConfirmationPreview | null> = []
-    let wakeR2: (() => void) | null = null
-    let closedR2 = false
-    const watchR2Prompt = vi.fn(() => ({
-      dispose(): void { closedR2 = true; wakeR2?.() },
-      async *[Symbol.asyncIterator]() {
-        while (!closedR2) {
-          if (r2Queue.length === 0) {
-            await new Promise<void>((resolve) => { wakeR2 = resolve })
-            wakeR2 = null
-            continue
-          }
-          const next = r2Queue.shift()
-          if (next !== undefined) yield next
-        }
-      },
-    }))
-    const onR2Decision = vi.fn()
-
     root = createRoot(container)
     await act(async () => {
       root!.render(
@@ -764,9 +745,6 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
           setControlEnabled={async () => ({ ...featureState })}
           revokeAllGlobal={async () => ({ ...featureState })}
           setFeatureSettings={setFeatureSettings}
-          r2SessionId="sess-r2-ui"
-          watchR2Prompt={watchR2Prompt}
-          onR2Decision={onR2Decision}
         />,
       )
     })
@@ -814,122 +792,7 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
       },
       expect.any(AbortSignal),
     )
-
-    // Push an active R2 confirmation preview frame with highlighted PNG bytes.
-    const validPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-    const fakePngBase64 = validPngBytes.toString('base64')
-    await act(async () => {
-      r2Queue.push({
-        token: 'r2-tok-1',
-        sessionId: 'sess-r2-ui',
-        actionSummary: 'click「发送」',
-        targetLabel: 'WeChat',
-        controlName: '发送',
-        windowId: '999',
-        pid: 4242,
-        pngBase64: fakePngBase64,
-        expiresAt: Date.now() + 60_000,
-      })
-      wakeR2?.()
-      await Promise.resolve()
-    })
-
-    const modal = document.body.querySelector('[data-avenlo-r2-modal]')
-    expect(modal).not.toBeNull()
-    expect(modal?.querySelector('[data-avenlo-r2-summary]')?.textContent).toContain('click「发送」')
-    const previewImg = modal?.querySelector<HTMLImageElement>('[data-avenlo-r2-preview-img]')
-    expect(previewImg?.getAttribute('src')).toBe(`data:image/png;base64,${fakePngBase64}`)
-
-    const allowOnceBtn = modal?.querySelector<HTMLButtonElement>('[data-avenlo-r2-allow-once]')
-    const allowSessionBtn = modal?.querySelector<HTMLButtonElement>('[data-avenlo-r2-allow-session]')
-    const denyBtn = modal?.querySelector<HTMLButtonElement>('[data-avenlo-r2-deny]')
-    assert(allowOnceBtn && allowSessionBtn && denyBtn)
-
-    await act(async () => { allowOnceBtn.click() })
-    expect(onR2Decision).toHaveBeenCalledWith('allow-once', expect.objectContaining({ token: 'r2-tok-1' }))
-
-    await act(async () => { allowSessionBtn.click() })
-    expect(onR2Decision).toHaveBeenCalledWith('allow-session', expect.objectContaining({ token: 'r2-tok-1' }))
-
-    await act(async () => { denyBtn.click() })
-    expect(onR2Decision).toHaveBeenCalledWith('deny', expect.objectContaining({ token: 'r2-tok-1' }))
-
-    // Expired R2 preview (expiresAt <= Date.now()) clears any active modal instead of rendering stale consent UI.
-    await act(async () => {
-      r2Queue.push({
-        token: 'r2-tok-expired',
-        sessionId: 'sess-r2-ui',
-        actionSummary: 'expired action',
-        targetLabel: 'WeChat',
-        expiresAt: Date.now() - 1_000,
-      })
-      wakeR2?.()
-      await Promise.resolve()
-    })
     expect(document.body.querySelector('[data-avenlo-r2-modal]')).toBeNull()
-
-    // Explicit r2PreviewToken + getR2Preview fallback loads active preview modal and dismisses when that token expires.
-    const resetListeners: Array<() => void> = []
-    let expiredTokens = false
-    const getR2Preview = vi.fn(async (_sessionId: string, token: string) => (
-      !expiredTokens && token === 'r2-tok-fallback'
-        ? {
-          token: 'r2-tok-fallback',
-          sessionId: 'sess-r2-ui',
-          actionSummary: 'fallback「删除」',
-          targetLabel: 'Notes',
-          pngBase64: fakePngBase64,
-          expiresAt: Date.now() + 60_000,
-        }
-        : {
-          token,
-          sessionId: 'sess-r2-ui',
-          actionSummary: 'expired fallback',
-          targetLabel: 'Notes',
-          expiresAt: Date.now() - 5_000,
-        }
-    ))
-    await act(async () => {
-      root!.render(
-        <ObservationSettingsPage
-          t={formatZh as SettingsProps['t']}
-          getSettings={async () => ({ ...featureState })}
-          setControlEnabled={async () => ({ ...featureState })}
-          revokeAllGlobal={async () => ({ ...featureState })}
-          r2SessionId="sess-r2-ui"
-          r2PreviewToken="r2-tok-fallback"
-          getR2Preview={getR2Preview}
-          onR2Decision={onR2Decision}
-        />,
-      )
-    })
-    await vi.waitFor(() => {
-      expect(getR2Preview).toHaveBeenCalledWith('sess-r2-ui', 'r2-tok-fallback', expect.any(AbortSignal))
-      expect(document.body.querySelector('[data-avenlo-r2-summary]')?.textContent).toContain('fallback「删除」')
-    })
-
-    expiredTokens = true
-    await act(async () => {
-      root!.render(
-        <ObservationSettingsPage
-          t={formatZh as SettingsProps['t']}
-          getSettings={async () => ({ ...featureState })}
-          setControlEnabled={async () => ({ ...featureState })}
-          revokeAllGlobal={async () => ({ ...featureState })}
-          r2SessionId="sess-r2-ui"
-          r2PreviewToken="r2-tok-fallback"
-          subscribeReset={(cb) => {
-            resetListeners.push(cb)
-            return () => {}
-          }}
-          getR2Preview={getR2Preview}
-          onR2Decision={onR2Decision}
-        />,
-      )
-    })
-    await act(async () => {
-      for (const listener of resetListeners) listener()
-    })
   })
 
   it('renders ObservationCapsule live session R2 highlighted PNG modal and settles all 3 buttons via pendingInteraction.answer', async () => {
@@ -1475,5 +1338,71 @@ describe('ObservationSettingsPage & settings.section mount integration', () => {
     for (const copy of [zh.settingsControlDesc, zh.settingsControlGuard1, en.settingsControlDesc, en.settingsControlGuard1]) {
       expect(copy).not.toMatch(jargonPattern)
     }
+  })
+
+  it('clears pendingOp on subscribeReset so an aborted in-flight mutation never permanently locks settings controls', async () => {
+    const baseSettings: ObservationSettingsView = {
+      enableControl: false,
+      ambientEnabled: false,
+      ambientCategory: 'blind',
+      ambientPaused: true,
+      activeObserveSessions: 0,
+      activeControlSessions: 0,
+    }
+    let resetListener: (() => void) | undefined
+    let resolvePendingControl: ((view: ObservationSettingsView) => void) | undefined
+    const setControlEnabled = vi.fn(
+      (enabled: boolean, signal?: AbortSignal) => new Promise<ObservationSettingsView>((resolve, reject) => {
+        resolvePendingControl = resolve
+        signal?.addEventListener('abort', () => {
+          reject(new Error('aborted by reset'))
+        }, { once: true })
+        if (enabled && signal === undefined) resolve({ ...baseSettings, enableControl: enabled })
+      }),
+    )
+    const getSettings = vi.fn(async () => ({ ...baseSettings }))
+    const revokeAllGlobal = vi.fn(async () => ({ ...baseSettings }))
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <ObservationSettingsPage
+          t={formatZh as SettingsProps['t']}
+          getSettings={getSettings}
+          setControlEnabled={setControlEnabled}
+          revokeAllGlobal={revokeAllGlobal}
+          subscribeReset={(listener) => {
+            resetListener = listener
+            return () => { resetListener = undefined }
+          }}
+        />,
+      )
+    })
+
+    const controlSwitch = container.querySelector<HTMLButtonElement>('[data-avenlo-settings-card="control"] button[role="switch"]')
+    expect(controlSwitch).not.toBeNull()
+    expect(controlSwitch?.disabled).toBe(false)
+
+    // Start an in-flight control toggle mutation that disables the switch while pending.
+    await act(async () => {
+      controlSwitch?.click()
+    })
+    expect(setControlEnabled).toHaveBeenCalledTimes(1)
+    expect(controlSwitch?.disabled).toBe(true)
+
+    // Trigger stream reset while the first mutation is still unresolved.
+    await act(async () => {
+      resetListener?.()
+    })
+    // Wait for reload after epoch increment and verify controls are unlocked again.
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const refreshedSwitch = container.querySelector<HTMLButtonElement>('[data-avenlo-settings-card="control"] button[role="switch"]')
+    expect(refreshedSwitch).not.toBeNull()
+    expect(refreshedSwitch?.disabled).toBe(false)
+    // Late resolution of stale mutation must remain harmless.
+    resolvePendingControl?.({ ...baseSettings, enableControl: true })
   })
 })

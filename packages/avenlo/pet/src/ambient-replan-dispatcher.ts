@@ -1,8 +1,22 @@
 /**
- * Bridge & boundary-replanner dispatcher connecting host `avenloAttentionGate` (`enqueueAmbient` /
- * `drainAmbient` / `replanAmbient`) with Pet's proactive, flow-break, and inner-state notice channels.
+ * Bridge & boundary-replanner dispatcher connecting host `avenloAttentionArbiter` / `avenloAttentionGate`
+ * (`enqueueAmbient` / `drainAmbient` / `replanAmbient` / focus & wakeup arbiter APIs) with Pet's
+ * proactive, flow-break, and inner-state notice channels.
  */
 import type { PetBubbleAction } from './desktop.ts'
+import {
+  isAttentionArbiterServicePort,
+  type AmbientGateEvaluation,
+  type AttentionArbiterServicePort,
+  type AttentionFocusLevel,
+  type BackgroundLlmBudgetSnapshot,
+  type BackgroundLlmPermitDecision,
+  type BackgroundLlmPermitRequest,
+  type FocusSignalInput,
+  type ProactiveDeliveryRequest,
+  type ProactiveDeliveryRouteResult,
+  type ProactiveDeliverySurface,
+} from './service-contracts.ts'
 import { finiteNumber, isRecord, lruSet, pickDefined } from './shared.ts'
 import type { PetNoticeActionHint } from './types.ts'
 
@@ -87,7 +101,7 @@ export interface ReplannedAmbientQueueResult<T extends AmbientCandidate = Ambien
   readonly decisions: readonly BoundaryDeliveryEvaluation<T>[]
 }
 
-/** Ambient-channel contract of host `avenloAttentionGate` service. */
+/** Ambient & event-driven arbiter contract of host `avenloAttentionArbiter` / `avenloAttentionGate` service. */
 export interface AmbientAttentionGate {
   canEmitAmbient(category: string, nowMs?: number, options?: AmbientEmitOptions): boolean
   recordAmbientEmitted(category: string, nowMs?: number): void
@@ -118,6 +132,24 @@ export interface AmbientAttentionGate {
     readonly cooldownMultiplier: number
     readonly consecutiveNegative: number
   } | undefined
+  getFocusLevel?(nowMs?: number): AttentionFocusLevel
+  afkDurationMs?(nowMs?: number): number
+  hasRemoteDeliveryChannel?(): boolean
+  updateFocusSignal?(signal: FocusSignalInput): AttentionFocusLevel
+  dispatchProactiveDelivery?(
+    request: ProactiveDeliveryRequest,
+    desktopDeliver?: (request: ProactiveDeliveryRequest) => boolean | Promise<boolean>,
+  ): Promise<ProactiveDeliveryRouteResult>
+  evaluateAmbientGate?(category: string, nowMs?: number, options?: AmbientEmitOptions): AmbientGateEvaluation | undefined
+  acquireBackgroundLlmPermit?(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision | undefined
+  recordBackgroundLlmUsage?(tokens: number, nowMs?: number): void
+  getBackgroundLlmBudget?(nowMs?: number): BackgroundLlmBudgetSnapshot | undefined
+  registerWakeupTask?(
+    id: string,
+    computeNextDueAt: (nowMs: number) => number | null,
+    onDue: (nowMs: number) => void | Promise<void>,
+  ): () => void
+  rescheduleWakeups?(nowMs?: number): void
 }
 
 /** Minimal desktop pulse slice inspected for context fingerprinting, deep-flow detection, and boundary transitions. */
@@ -141,9 +173,14 @@ export interface QueuedAmbientNoticeMetadata {
   readonly kind?: string | undefined
 }
 
-function callRawMethod(service: Record<string, unknown>, method: string, ...args: unknown[]): unknown {
-  const fn = service[method]
-  return typeof fn === 'function' ? fn.apply(service, args) : undefined
+function parseFocusLevel(value: unknown): AttentionFocusLevel | undefined {
+  return value === 'L0_CODING_FLOW'
+    || value === 'L1_ACTIVE_CHAT'
+    || value === 'L2_IDLE_TRANSITION'
+    || value === 'L3_DEEP_IDLE'
+    || value === 'DND_OR_CALL'
+    ? value
+    : undefined
 }
 
 function parsePresentationMode(value: unknown): AmbientPresentationMode | undefined {
@@ -226,65 +263,151 @@ function parseReplannedAmbientResult(raw: unknown): ReplannedAmbientQueueResult 
   return { deliver, held, withdrawn, withdrawnIds, peripheralGlowIds, decisions }
 }
 
-/**
- * Attach `enqueueAmbient`, `drainAmbient`, and `replanAmbient` onto a wrapped `AmbientAttentionGate`
- * when exported by the host `avenloAttentionGate` service, validating boundaries without unsafe casts.
- */
-export function attachAttentionGateQueueMethods(
-  rawValue: Record<string, unknown>,
+function parseAmbientGateEvaluation(raw: unknown): AmbientGateEvaluation | undefined {
+  if (!isRecord(raw) || typeof raw['allowed'] !== 'boolean') return undefined
+  const focusLevel = parseFocusLevel(raw['focusLevel'])
+  if (focusLevel === undefined) return undefined
+  const reason = typeof raw['reason'] === 'string' ? raw['reason'] : undefined
+  return { allowed: raw['allowed'], focusLevel, ...pickDefined({ reason }) }
+}
+
+function parseBackgroundLlmPermitDecision(raw: unknown): BackgroundLlmPermitDecision | undefined {
+  if (!isRecord(raw) || typeof raw['allowed'] !== 'boolean') return undefined
+  const focusLevel = parseFocusLevel(raw['focusLevel'])
+  const remainingCalls = finiteNumber(raw['remainingCalls'])
+  const remainingTokens = finiteNumber(raw['remainingTokens'])
+  if (focusLevel === undefined || remainingCalls === undefined || remainingTokens === undefined) return undefined
+  const reason = typeof raw['reason'] === 'string' ? raw['reason'] : undefined
+  return { allowed: raw['allowed'], focusLevel, remainingCalls, remainingTokens, ...pickDefined({ reason }) }
+}
+
+function parseBackgroundLlmBudget(raw: unknown): BackgroundLlmBudgetSnapshot | undefined {
+  if (!isRecord(raw) || typeof raw['day'] !== 'string') return undefined
+  const usedCalls = finiteNumber(raw['usedCalls'])
+  const maxCalls = finiteNumber(raw['maxCalls'])
+  const usedTokens = finiteNumber(raw['usedTokens'])
+  const maxTokens = finiteNumber(raw['maxTokens'])
+  if (usedCalls === undefined || maxCalls === undefined || usedTokens === undefined || maxTokens === undefined) return undefined
+  return { day: raw['day'], usedCalls, maxCalls, usedTokens, maxTokens }
+}
+
+function parseProactiveDeliverySurface(value: unknown): ProactiveDeliverySurface | undefined {
+  return value === 'desktop_pet' || value === 'qq_owner_dm' || value === 'suppressed' ? value : undefined
+}
+
+function parseProactiveDeliveryRouteResult(raw: unknown, fallbackEventKey: string): ProactiveDeliveryRouteResult {
+  if (!isRecord(raw)) {
+    return { delivered: false, surface: 'suppressed', eventKey: fallbackEventKey, reason: 'invalid_route_result' }
+  }
+  const surface = parseProactiveDeliverySurface(raw['surface']) ?? 'suppressed'
+  const eventKey = typeof raw['eventKey'] === 'string' && raw['eventKey'].trim().length > 0
+    ? raw['eventKey']
+    : fallbackEventKey
+  const reason = typeof raw['reason'] === 'string' && raw['reason'].trim().length > 0 ? raw['reason'] : undefined
+  return {
+    delivered: raw['delivered'] === true,
+    surface,
+    eventKey,
+    ...pickDefined({ reason }),
+  }
+}
+
+function attachAttentionArbiterOptionalMethods(
+  service: AttentionArbiterServicePort,
   base: AmbientAttentionGate,
 ): void {
-  if (typeof rawValue.recordAmbientFeedback === 'function') {
-    base.recordAmbientFeedback = (category, outcome, nowMs) =>
-      callRawMethod(rawValue, 'recordAmbientFeedback', category, outcome, nowMs)
+  if (typeof service.recordAmbientFeedback === 'function') {
+    base.recordAmbientFeedback = (category, outcome, nowMs) => service.recordAmbientFeedback?.(category, outcome, nowMs)
   }
-  if (typeof rawValue.supersedeAmbientIgnored === 'function') {
-    base.supersedeAmbientIgnored = (category, outcome, nowMs) =>
-      callRawMethod(rawValue, 'supersedeAmbientIgnored', category, outcome, nowMs)
+  if (typeof service.supersedeAmbientIgnored === 'function') {
+    base.supersedeAmbientIgnored = (category, outcome, nowMs) => service.supersedeAmbientIgnored?.(category, outcome, nowMs)
   }
-  if (typeof rawValue.hydrateAmbientCalibration === 'function') {
-    base.hydrateAmbientCalibration = (entries) => {
-      callRawMethod(rawValue, 'hydrateAmbientCalibration', entries)
-    }
+  if (typeof service.hydrateAmbientCalibration === 'function') {
+    base.hydrateAmbientCalibration = (entries) => { service.hydrateAmbientCalibration?.(entries) }
   }
-  if (typeof rawValue.getAmbientCalibration === 'function') {
+  if (typeof service.getAmbientCalibration === 'function') {
     base.getAmbientCalibration = (category) => {
-      const snap = callRawMethod(rawValue, 'getAmbientCalibration', category)
+      const snap = service.getAmbientCalibration?.(category)
       const cooldownMultiplier = isRecord(snap) ? finiteNumber(snap.cooldownMultiplier) : undefined
       const consecutiveNegative = isRecord(snap) ? finiteNumber(snap.consecutiveNegative) : undefined
       return cooldownMultiplier !== undefined && consecutiveNegative !== undefined
-        ? { cooldownMultiplier, consecutiveNegative } : undefined
+        ? { cooldownMultiplier, consecutiveNegative }
+        : undefined
     }
   }
-  if (typeof rawValue.enqueueAmbient === 'function') {
-    base.enqueueAmbient = (candidate: AmbientCandidateInput) =>
-      parseAmbientCandidate(callRawMethod(rawValue, 'enqueueAmbient', candidate))
+  if (typeof service.enqueueAmbient === 'function') {
+    base.enqueueAmbient = (candidate: AmbientCandidateInput) => parseAmbientCandidate(service.enqueueAmbient?.(candidate))
   }
-  if (typeof rawValue.drainAmbient === 'function') {
-    base.drainAmbient = (nowMs?: number) =>
-      parseAmbientCandidateList(callRawMethod(rawValue, 'drainAmbient', nowMs))
+  if (typeof service.drainAmbient === 'function') {
+    base.drainAmbient = (nowMs?: number) => parseAmbientCandidateList(service.drainAmbient?.(nowMs))
   }
-  if (typeof rawValue.replanAmbient === 'function') {
-    base.replanAmbient = (liveContext?: AmbientLiveContext, filter?: (candidate: AmbientCandidate) => boolean) =>
-      parseReplannedAmbientResult(callRawMethod(rawValue, 'replanAmbient', liveContext, filter))
+  if (typeof service.replanAmbient === 'function') {
+    base.replanAmbient = (liveContext?: AmbientLiveContext, filter?: (candidate: AmbientCandidate) => boolean) => {
+      const wrappedFilter = filter === undefined
+        ? undefined
+        : (rawCandidate: unknown): boolean => {
+          const parsed = parseAmbientCandidate(rawCandidate)
+          return parsed !== undefined && filter(parsed)
+        }
+      return parseReplannedAmbientResult(service.replanAmbient?.(liveContext, wrappedFilter))
+    }
+  }
+  if (typeof service.getFocusLevel === 'function') {
+    base.getFocusLevel = (nowMs?: number) => parseFocusLevel(service.getFocusLevel?.(nowMs)) ?? 'L2_IDLE_TRANSITION'
+  }
+  if (typeof service.afkDurationMs === 'function') {
+    base.afkDurationMs = (nowMs?: number) => {
+      const raw = finiteNumber(service.afkDurationMs?.(nowMs))
+      return raw !== undefined && raw >= 0 ? raw : 0
+    }
+  }
+  if (typeof service.hasRemoteDeliveryChannel === 'function') {
+    base.hasRemoteDeliveryChannel = () => service.hasRemoteDeliveryChannel?.() === true
+  }
+  if (typeof service.updateFocusSignal === 'function') {
+    base.updateFocusSignal = (signal: FocusSignalInput) =>
+      parseFocusLevel(service.updateFocusSignal?.(signal)) ?? 'L2_IDLE_TRANSITION'
+  }
+  if (typeof service.dispatchProactiveDelivery === 'function') {
+    base.dispatchProactiveDelivery = async (request, desktopDeliver) => {
+      const raw = await Promise.resolve(service.dispatchProactiveDelivery?.(request, desktopDeliver))
+      return parseProactiveDeliveryRouteResult(raw, request.eventKey)
+    }
+  }
+  if (typeof service.evaluateAmbientGate === 'function') {
+    base.evaluateAmbientGate = (category, nowMs, options) =>
+      parseAmbientGateEvaluation(service.evaluateAmbientGate?.(category, nowMs, options as Record<string, unknown> | undefined))
+  }
+  if (typeof service.acquireBackgroundLlmPermit === 'function') {
+    base.acquireBackgroundLlmPermit = request => parseBackgroundLlmPermitDecision(service.acquireBackgroundLlmPermit?.(request))
+  }
+  if (typeof service.recordBackgroundLlmUsage === 'function') {
+    base.recordBackgroundLlmUsage = (tokens, nowMs) => { service.recordBackgroundLlmUsage?.(tokens, nowMs) }
+  }
+  if (typeof service.getBackgroundLlmBudget === 'function') {
+    base.getBackgroundLlmBudget = nowMs => parseBackgroundLlmBudget(service.getBackgroundLlmBudget?.(nowMs))
+  }
+  if (typeof service.registerWakeupTask === 'function') {
+    base.registerWakeupTask = (id, computeNextDueAt, onDue) => service.registerWakeupTask?.(id, computeNextDueAt, onDue) ?? (() => {})
+  }
+  if (typeof service.rescheduleWakeups === 'function') {
+    base.rescheduleWakeups = (nowMs?: number) => { service.rescheduleWakeups?.(nowMs) }
   }
 }
 
 /**
- * Wrap a raw host `avenloAttentionGate` service record into a validated {@link AmbientAttentionGate}
- * exposing feedback calibration as well as `enqueueAmbient`, `drainAmbient`, and `replanAmbient`.
+ * Wrap a raw host `avenloAttentionArbiter` / `avenloAttentionGate` service into a validated
+ * {@link AmbientAttentionGate} exposing focus-level, background-LLM permit, coalesced wakeup,
+ * feedback calibration, and boundary-replanning methods without `.call`/`.apply` or unsafe casts.
  */
 export function wrapAttentionGateService(rawValue: unknown): AmbientAttentionGate | undefined {
-  if (!isRecord(rawValue) || typeof rawValue.canEmitAmbient !== 'function' || typeof rawValue.recordAmbientEmitted !== 'function') {
-    return undefined
-  }
-  const canEmitFn = rawValue.canEmitAmbient
-  const recordEmitFn = rawValue.recordAmbientEmitted
+  if (!isAttentionArbiterServicePort(rawValue)) return undefined
   const base: AmbientAttentionGate = {
-    canEmitAmbient: (category, nowMs, options) => canEmitFn.call(rawValue, category, nowMs, options) === true,
-    recordAmbientEmitted: (category, nowMs) => { recordEmitFn.call(rawValue, category, nowMs) },
+    canEmitAmbient: (category, nowMs, options) =>
+      rawValue.canEmitAmbient(category, nowMs, options as Record<string, unknown> | undefined) === true,
+    recordAmbientEmitted: (category, nowMs) => { rawValue.recordAmbientEmitted(category, nowMs) },
   }
-  attachAttentionGateQueueMethods(rawValue, base)
+  attachAttentionArbiterOptionalMethods(rawValue, base)
   return base
 }
 
@@ -400,7 +523,20 @@ export function parseQueuedBubbleMetadata(candidate: AmbientCandidate): QueuedAm
   }
 }
 
-function requeuePreservingMetadata(gate: AmbientAttentionGate, candidate: AmbientCandidate): void {
+const NON_RETRYABLE_DELIVERY_REASONS = new Set([
+  'already_delivered_on_sibling_surface',
+  'disposed',
+  'empty_text',
+  'delivery_in_flight',
+])
+
+/** Return true when a suppressed/failed async proactive delivery should be rolled back and retried later. */
+export function isRetryableProactiveFailure(reason: string | undefined): boolean {
+  return reason === undefined || !NON_RETRYABLE_DELIVERY_REASONS.has(reason)
+}
+
+/** Re-enqueue an ambient candidate into `gate` preserving its original ID, deadline, and payload metadata. */
+export function requeuePreservingMetadata(gate: AmbientAttentionGate, candidate: AmbientCandidate): void {
   const originalTtlMs = Math.max(1, candidate.expiresAt - candidate.createdAt)
   gate.enqueueAmbient?.({
     id: candidate.id,

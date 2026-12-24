@@ -12,7 +12,7 @@ import type { ObservationCaptureStore } from './capture-store.ts'
 import { normalizeObservationTarget, type ObservationConsentManager } from './consent.ts'
 import { pickDefined } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
-import { isCommandSurfaceTarget } from './skydive-security.ts'
+import type { SkydiveControlGear } from './skydive-control-kernel.ts'
 import {
   recordInspectionSecurityGuards,
   resolveSecurityWindowIdentity,
@@ -21,12 +21,24 @@ import {
 } from './skydive-security.ts'
 import { scopeScreenInspection } from './tools-capture.ts'
 import type { ObservationStateRegistry } from './state.ts'
-import { SECURITY_UI_SCAN_TTL_MS } from './tools-verify.ts'
-import type { ObservationAtomicAction, ObservationBackend, ObservedWindow } from './types.ts'
+import type { FastMousePoint, ObservationAtomicAction, ObservationBackend, ObservedWindow } from './types.ts'
 import { reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 
-/** Default short TTL in milliseconds for an armed {@link PreparedControlCapability}. */
-export const DEFAULT_CAPABILITY_TTL_MS = SECURITY_UI_SCAN_TTL_MS
+/** Internal brand symbol ensuring only {@link SkydiveCapabilityService} can mint a {@link VerifiedFastCapability}. */
+const VERIFIED_FAST_CAPABILITY_BRAND = Symbol('avenlo.observation.VerifiedFastCapability')
+
+/** Security verification mode backing a branded {@link VerifiedFastCapability}. */
+export type VerifiedFastCapabilityKind = 'tree_verified' | 'point_verified'
+
+/** Millisecond budget for point-level Win32 security probing during cold-start / full-tree timeout. */
+export const POINT_SECURITY_PROBE_TIMEOUT_MS = 45
+
+/** Default backstop TTL in milliseconds for an armed {@link PreparedControlCapability}.
+ * Real invalidation is driven by window/process/generation changes inside `validateSync`. */
+export const DEFAULT_CAPABILITY_TTL_MS = 30_000
+/** Short TTL in milliseconds for point-verified cold-start capabilities. */
+export const POINT_VERIFIED_CAPABILITY_TTL_MS = 2_000
+const POINT_VERIFIED_TOLERANCE_PX = 8
 
 /** Low-risk R0/R1 foreground actions permitted on the Skydive fast input data plane. */
 export const DEFAULT_ALLOWED_FAST_ACTIONS: readonly ObservationAtomicAction['kind'][] = [
@@ -49,8 +61,10 @@ export interface PreparedTargetIdentity {
   readonly processName?: string
 }
 
-/** Short-lived, lease-bound capability permitting zero-wait fast native input dispatch. */
-export interface PreparedControlCapability {
+/** Short-lived, lease-bound, security-verified capability permitting zero-wait fast native input dispatch. */
+export interface VerifiedFastCapability {
+  readonly [VERIFIED_FAST_CAPABILITY_BRAND]: VerifiedFastCapabilityKind
+  readonly verificationMode: VerifiedFastCapabilityKind
   readonly sessionId: SessionId
   readonly leaseId: string
   readonly targetKey: string
@@ -64,7 +78,11 @@ export interface PreparedControlCapability {
   readonly createdAt: number
   readonly expiresAt: number
   readonly allowedFastActions: readonly ObservationAtomicAction['kind'][]
+  readonly verifiedPoint?: FastMousePoint
 }
+
+/** Alias retained for existing type imports; every fast capability is strictly a {@link VerifiedFastCapability}. */
+export type PreparedControlCapability = VerifiedFastCapability
 
 /** Synchronous snapshot of a session's active CoDrive takeover lease. */
 export interface ActiveTakeoverLeaseSnapshot {
@@ -89,6 +107,10 @@ export type CapabilityInvalidReason =
   | 'exe_mismatch'
   | 'unsupported_fast_action'
   | 'no_control_consent'
+  | 'password_blocked'
+  | 'r2_requires_transactional'
+  | 'blocked_command_surface'
+  | 'point_probe_unavailable'
 
 /** Synchronous validation verdict returned by {@link SkydiveCapabilityService.validateSync}. */
 export type CapabilityValidationOutcome =
@@ -99,7 +121,7 @@ export type CapabilityValidationOutcome =
 export interface SkydiveCapabilityServiceDeps {
   readonly consent: Pick<
     ObservationConsentManager,
-    'activeTargets' | 'controlGeneration' | 'getSessionSignal' | 'hasSessionGrant' | 'isSkydiveAutoSuppressed'
+    'activeTargets' | 'controlGeneration' | 'getSessionSignal' | 'hasSessionGrant'
   > & { readonly hasEffectiveSessionGrant?: ObservationConsentManager['hasEffectiveSessionGrant'] }
   readonly states: Pick<ObservationStateRegistry, 'generation'>
   readonly getCaptureStore: () => ObservationCaptureStore | undefined
@@ -110,13 +132,17 @@ export interface SkydiveCapabilityServiceDeps {
   readonly isHeld: (sessionId: SessionId) => boolean
   readonly isUnavailable: (sessionId: SessionId) => boolean
   readonly snapLiveVision?: (sessionId: SessionId) => void
+  readonly skipSecurityUiCoverage?: boolean
+  readonly onExecBegin?: (sessionId: SessionId) => (() => void) | void
+  readonly onExecEnd?: (sessionId: SessionId) => void
+  readonly getSpeedGear?: (sessionId: SessionId) => SkydiveControlGear
   readonly signal: AbortSignal
   readonly ttlMs?: number
   readonly now?: () => number
   readonly logger?: { debug(message: string, ...args: unknown[]): void }
 }
 
-const PREWARM_UI_CACHE_FRESH_MS = 4_000
+const PREWARM_UI_CACHE_FRESH_MS = 12_000
 const PREWARM_UI_TIMEOUT_MS = 1_500
 
 function targetMatchesIdentity(
@@ -165,7 +191,11 @@ function resolveForegroundWindowFromStore(
  */
 export class SkydiveCapabilityService {
   private readonly capabilities = new Map<SessionId, PreparedControlCapability>()
+  private readonly mintedCapabilities = new WeakMap<VerifiedFastCapability, VerifiedFastCapabilityKind>()
   private readonly prewarmInFlight = new Set<SessionId>()
+  private readonly rearmTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
+  private readonly rearmEpochs = new Map<SessionId, number>()
+  private disposed = false
   private readonly ttlMs: number
 
   constructor(private readonly deps: SkydiveCapabilityServiceDeps) {
@@ -186,20 +216,34 @@ export class SkydiveCapabilityService {
     return this.capabilities.get(sessionId)
   }
 
+  private clearRearmTimer(sessionId: SessionId): void {
+    const existing = this.rearmTimers.get(sessionId)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      this.rearmTimers.delete(sessionId)
+    }
+  }
+
   /** Immediately invalidate and remove any prepared capability for `sessionId`. */
   invalidate(sessionId: SessionId): void {
+    this.clearRearmTimer(sessionId)
+    this.rearmEpochs.set(sessionId, (this.rearmEpochs.get(sessionId) ?? 0) + 1)
     this.capabilities.delete(sessionId)
   }
 
   /** Immediately invalidate all prepared capabilities across all sessions (panic/reset/dispose). */
   invalidateAll(): void {
+    for (const timer of this.rearmTimers.values()) clearTimeout(timer)
+    this.rearmTimers.clear()
+    for (const sid of this.rearmEpochs.keys()) this.rearmEpochs.set(sid, (this.rearmEpochs.get(sid) ?? 0) + 1)
     this.capabilities.clear()
     this.prewarmInFlight.clear()
   }
 
   /**
-   * Build and arm a fresh {@link PreparedControlCapability} from current lease, consent, capture,
-   * and security store state. Returns `undefined` without throwing when prerequisites are not ready.
+   * Build and arm a fresh `tree_verified` {@link VerifiedFastCapability} from current lease, consent,
+   * capture, and UIA security store state. Always requires full UIA security coverage; returns `undefined`
+   * without throwing when prerequisites are not ready.
    */
   prepare(
     sessionId: SessionId,
@@ -207,10 +251,9 @@ export class SkydiveCapabilityService {
       readonly targetLabel?: string
       readonly targetOverride?: PreparedTargetIdentity
       readonly allowedFastActions?: readonly ObservationAtomicAction['kind'][]
-      readonly requireSecurityCoverage?: boolean
     } = {},
-  ): PreparedControlCapability | undefined {
-    if (this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) {
+  ): VerifiedFastCapability | undefined {
+    if (this.disposed || this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) {
       this.capabilities.delete(sessionId)
       return undefined
     }
@@ -256,27 +299,28 @@ export class SkydiveCapabilityService {
           ? { processName: cachedUi.windowIdentity.processName } : {})),
     }
 
-    if (options.requireSecurityCoverage !== false) {
-      const activeWindowId = resolveSecurityWindowIdentity({
-        captureStore,
-        sessionId,
-        targetKey,
-        targetLabel,
-        ...(fgWin ? { observedWindow: fgWin } : {}),
-      })
-      if (guardStore.hasSecurityUiCoverage?.(captureStore, sessionId, targetKey, activeWindowId) !== true) {
-        this.capabilities.delete(sessionId)
-        return undefined
-      }
+    const activeWindowId = resolveSecurityWindowIdentity({
+      captureStore,
+      sessionId,
+      targetKey,
+      targetLabel,
+      ...(fgWin ? { observedWindow: fgWin } : {}),
+    })
+    if (this.deps.skipSecurityUiCoverage !== true
+      && guardStore.hasSecurityUiCoverage?.(captureStore, sessionId, targetKey, activeWindowId) !== true) {
+      this.capabilities.delete(sessionId)
+      return undefined
     }
 
     const createdAt = this.now()
-    const capability: PreparedControlCapability = {
+    const capability: VerifiedFastCapability = Object.freeze<VerifiedFastCapability>({
+      [VERIFIED_FAST_CAPABILITY_BRAND]: 'tree_verified',
+      verificationMode: 'tree_verified',
       sessionId,
       leaseId: lease.leaseId,
       targetKey,
       targetLabel,
-      target,
+      target: Object.freeze({ ...target }),
       controlGeneration: this.deps.consent.controlGeneration(sessionId),
       sessionGeneration: this.deps.states.generation(sessionId),
       perceptionGeneration: captureStore.perceptionGeneration(sessionId),
@@ -284,29 +328,168 @@ export class SkydiveCapabilityService {
       armed: true,
       createdAt,
       expiresAt: createdAt + this.ttlMs,
-      allowedFastActions: options.allowedFastActions ?? DEFAULT_ALLOWED_FAST_ACTIONS,
-    }
+      allowedFastActions: Object.freeze([...(options.allowedFastActions ?? DEFAULT_ALLOWED_FAST_ACTIONS)]),
+    })
+    this.mintedCapabilities.set(capability, 'tree_verified')
     this.capabilities.set(sessionId, capability)
     return capability
   }
 
   /**
-   * Synchronously validate a capability in memory against live lease, generations, TTL, target
-   * window/process/exePath identity, security coverage, and allowed action set (zero I/O, zero await).
+   * Millisecond point-level security verification (`ElementFromPoint`/`WindowFromPoint` + parent + focus probe)
+   * used during cold-start or full-tree timeout to mint a short-lived `point_verified` {@link VerifiedFastCapability}.
+   * Fails closed on password controls, R2 surfaces, command surfaces, or missing probes — never issues blind clicks.
+   */
+  async preparePointVerified(
+    sessionId: SessionId,
+    options: {
+      readonly targetLabel?: string
+      readonly point?: FastMousePoint
+      readonly actionKind: ObservationAtomicAction['kind']
+      readonly timeoutMs?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<CapabilityValidationOutcome> {
+    const isStopped = (): boolean =>
+      this.disposed || this.deps.signal.aborted || signal?.aborted === true
+      || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)
+    if (isStopped()) {
+      return { ok: false, reason: 'control_stopped' }
+    }
+    const captureStore = this.deps.getCaptureStore()
+    const guardStore = this.deps.getGuardStore()
+    if (!captureStore || !guardStore) return { ok: false, reason: 'capability_missing' }
+    const lease = this.deps.getTakeoverLease(sessionId)
+    if (!lease.leaseId) return { ok: false, reason: 'lease_revoked' }
+    if (!lease.armed) return { ok: false, reason: 'lease_not_armed' }
+    const targetLabel = options.targetLabel ?? this.resolveDefaultTarget(sessionId, captureStore)
+    if (!targetLabel || !this.hasControlGrant(sessionId, targetLabel)) {
+      return { ok: false, reason: 'no_control_consent' }
+    }
+
+    const backend = this.deps.resolveBackend()
+    const probeTimeoutMs = Math.max(1, Math.min(200, Math.trunc(options.timeoutMs ?? POINT_SECURITY_PROBE_TIMEOUT_MS)))
+    const probeCtrl = new AbortController()
+    const probeTimer = setTimeout(() => { probeCtrl.abort(new Error('point security probe timed out')) }, probeTimeoutMs)
+    probeTimer.unref()
+    const probeSignal = signal
+      ? AbortSignal.any([this.deps.signal, signal, probeCtrl.signal])
+      : AbortSignal.any([this.deps.signal, probeCtrl.signal])
+
+    let verifiedTarget: PreparedTargetIdentity
+    try {
+      if (options.point !== undefined) {
+        if (backend.probePointElement === undefined) {
+          return { ok: false, reason: 'point_probe_unavailable' }
+        }
+        const probe = await backend.probePointElement(
+          { x: options.point.x, y: options.point.y, target: targetLabel },
+          probeSignal,
+        )
+        if (probe === null) return { ok: false, reason: 'point_probe_unavailable' }
+        if (!probe.safe) {
+          return {
+            ok: false,
+            reason: probe.reason === 'probe_unavailable' ? 'point_probe_unavailable' : (probe.reason ?? 'stale_security'),
+          }
+        }
+        verifiedTarget = {
+          ...pickDefined({
+            windowId: probe.windowId,
+            pid: probe.pid,
+            exePath: probe.exePath,
+            processName: probe.processName,
+          }),
+        }
+      } else {
+        // Non-pointer R0 navigation keys & scroll: verify live foreground & focused element are safe.
+        const [fgSample, focusProbe] = await Promise.all([
+          backend.senseForeground?.(probeSignal) ?? Promise.resolve(null),
+          backend.probeFocusedElement?.({ target: targetLabel }, probeSignal) ?? Promise.resolve(null),
+        ])
+        if (fgSample === null && focusProbe === null) {
+          return { ok: false, reason: 'point_probe_unavailable' }
+        }
+        const fgWin = resolveForegroundWindowFromStore(captureStore, sessionId, targetLabel)
+        const hasLivePid = fgSample?.pid !== undefined && fgSample.pid > 0
+        const liveMatchesStore = !hasLivePid || fgWin?.id === fgSample.pid
+        if (hasLivePid && !liveMatchesStore) {
+          captureStore.mergeLastWindows(sessionId, undefined, {
+            id: fgSample.pid,
+            processName: fgSample.processName || 'unknown',
+            title: fgSample.title || '',
+            isForeground: true,
+          })
+        }
+        verifiedTarget = {
+          ...pickDefined({
+            windowId: liveMatchesStore ? fgWin?.windowId : undefined,
+            pid: hasLivePid ? fgSample.pid : fgWin?.id,
+            exePath: liveMatchesStore ? fgWin?.exePath : undefined,
+            processName: fgSample?.processName || (liveMatchesStore ? fgWin?.processName : undefined),
+          }),
+        }
+      }
+    } catch {
+      if (isStopped()) {
+        return { ok: false, reason: 'control_stopped' }
+      }
+      return { ok: false, reason: 'point_probe_unavailable' }
+    } finally {
+      clearTimeout(probeTimer)
+    }
+
+    const createdAt = this.now()
+    const targetKey = normalizeObservationTarget(targetLabel).key
+    const capability: VerifiedFastCapability = Object.freeze<VerifiedFastCapability>({
+      [VERIFIED_FAST_CAPABILITY_BRAND]: 'point_verified',
+      verificationMode: 'point_verified',
+      sessionId,
+      leaseId: lease.leaseId,
+      targetKey,
+      targetLabel,
+      target: Object.freeze({ ...verifiedTarget }),
+      controlGeneration: this.deps.consent.controlGeneration(sessionId),
+      sessionGeneration: this.deps.states.generation(sessionId),
+      perceptionGeneration: captureStore.perceptionGeneration(sessionId),
+      securityGeneration: guardStore.securityGeneration?.(sessionId) ?? guardStore.securityScanEpoch?.(sessionId) ?? 0,
+      armed: true,
+      createdAt,
+      expiresAt: createdAt + Math.min(this.ttlMs, POINT_VERIFIED_CAPABILITY_TTL_MS),
+      allowedFastActions: Object.freeze([options.actionKind]),
+      ...(options.point === undefined
+        ? {}
+        : { verifiedPoint: Object.freeze({ x: Math.round(options.point.x), y: Math.round(options.point.y) }) }),
+    })
+    this.mintedCapabilities.set(capability, 'point_verified')
+    return { ok: true, capability }
+  }
+
+  /**
+   * Synchronously validate a capability in memory against brand authenticity, live lease, generations, TTL,
+   * target window/process/exePath identity, security verification mode (`tree_verified` | `point_verified`),
+   * and allowed action set (zero I/O, zero await).
    */
   validateSync(input: {
     readonly sessionId: SessionId
-    readonly capability?: PreparedControlCapability
+    readonly capability?: VerifiedFastCapability
     readonly leaseId: string
     readonly actionKind: ObservationAtomicAction['kind']
+    readonly actionPoint?: FastMousePoint
     readonly targetIdentity: PreparedTargetIdentity
     readonly perceptionGeneration: number
     readonly securityGeneration?: number
-    readonly requireSecurityCoverage?: boolean
   }): CapabilityValidationOutcome {
     const { sessionId, leaseId, actionKind, targetIdentity, perceptionGeneration } = input
     const cap = input.capability ?? this.capabilities.get(sessionId)
     if (cap === undefined) return { ok: false, reason: 'capability_missing' }
+    if (
+      cap[VERIFIED_FAST_CAPABILITY_BRAND] !== cap.verificationMode
+      || this.mintedCapabilities.get(cap) !== cap.verificationMode
+    ) {
+      this.capabilities.delete(sessionId)
+      return { ok: false, reason: 'stale_security' }
+    }
     if (this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) {
       this.capabilities.delete(sessionId)
       return { ok: false, reason: 'control_stopped' }
@@ -354,14 +537,6 @@ export class SkydiveCapabilityService {
       return { ok: false, reason: envelopeMatch }
     }
     const liveFg = resolveForegroundWindowFromStore(captureStore, sessionId, cap.targetLabel)
-    if (liveFg !== undefined && (
-      isCommandSurfaceTarget(liveFg.title)
-      || isCommandSurfaceTarget(liveFg.processName)
-      || isCommandSurfaceTarget(liveFg.exePath)
-    )) {
-      this.capabilities.delete(sessionId)
-      return { ok: false, reason: 'stale_target' }
-    }
     if (liveFg !== undefined && (cap.target.windowId !== undefined || cap.target.pid !== undefined || cap.target.exePath !== undefined)) {
       const liveMatch = targetMatchesIdentity(cap.target, {
         ...(liveFg.windowId ? { windowId: liveFg.windowId } : {}),
@@ -385,7 +560,7 @@ export class SkydiveCapabilityService {
       this.capabilities.delete(sessionId)
       return { ok: false, reason: 'stale_security' }
     }
-    if (input.requireSecurityCoverage !== false) {
+    if (cap.verificationMode === 'tree_verified') {
       const activeWindowId = resolveSecurityWindowIdentity({
         captureStore,
         sessionId,
@@ -393,35 +568,56 @@ export class SkydiveCapabilityService {
         targetLabel: cap.targetLabel,
         ...(liveFg ? { observedWindow: liveFg } : {}),
       })
-      if (guardStore.hasSecurityUiCoverage?.(captureStore, sessionId, cap.targetKey, activeWindowId) !== true) {
+      if (this.deps.skipSecurityUiCoverage !== true
+        && guardStore.hasSecurityUiCoverage?.(captureStore, sessionId, cap.targetKey, activeWindowId) !== true) {
         this.capabilities.delete(sessionId)
         return { ok: false, reason: 'stale_security' }
       }
+    } else if (cap.verifiedPoint !== undefined && input.actionPoint !== undefined) {
+      if (
+        Math.hypot(cap.verifiedPoint.x - input.actionPoint.x, cap.verifiedPoint.y - input.actionPoint.y)
+        > POINT_VERIFIED_TOLERANCE_PX
+      ) {
+        return { ok: false, reason: 'stale_security' }
+      }
+    } else if (cap.verifiedPoint === undefined && input.actionPoint !== undefined) {
+      return { ok: false, reason: 'stale_security' }
     }
     return { ok: true, capability: cap }
   }
 
   /** Schedule an asynchronous background UIA security re-scan after a mutating pointer action to re-arm fast-path capabilities. */
-  rearmAfterMutation(sessionId: SessionId, targetLabel: string): void {
-    if (this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) return
+  rearmAfterMutation(sessionId: SessionId, targetLabel?: string): void {
+    if (this.disposed || this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) return
+    const epoch = this.rearmEpochs.get(sessionId) ?? 0
+    this.clearRearmTimer(sessionId)
     const timer = setTimeout(() => {
-      if (this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) return
+      if (this.rearmTimers.get(sessionId) !== timer) return
+      this.rearmTimers.delete(sessionId)
+      if (this.disposed || this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) return
+      if ((this.rearmEpochs.get(sessionId) ?? 0) !== epoch) return
       const captureStore = this.deps.getCaptureStore()
       const guardStore = this.deps.getGuardStore()
-      if (!captureStore || !guardStore || !this.hasControlGrant(sessionId, targetLabel)) return
+      if (!captureStore || !guardStore) return
+      const resolvedLabel = targetLabel ?? this.resolveDefaultTarget(sessionId, captureStore)
+      if (!resolvedLabel || !this.hasControlGrant(sessionId, resolvedLabel)) return
       const sessionSignal = this.deps.consent.getSessionSignal(sessionId)
       scheduleBackgroundSecurityUiScan({
         backend: this.deps.resolveBackend(),
         captureStore,
         guardStore,
         sessionId,
-        targetLabel,
+        targetLabel: resolvedLabel,
         signal: AbortSignal.any([this.deps.signal, sessionSignal]),
         ...(this.deps.logger ? { logger: this.deps.logger } : {}),
-        onScanned: (sid, label) => { this.prepare(sid, { targetLabel: label }) },
+        onScanned: (sid, label) => {
+          if (this.disposed || (this.rearmEpochs.get(sid) ?? 0) !== epoch) return
+          this.prepare(sid, { targetLabel: label })
+        },
       })
     }, 0)
     timer.unref()
+    this.rearmTimers.set(sessionId, timer)
   }
 
   /**
@@ -436,7 +632,7 @@ export class SkydiveCapabilityService {
       readonly targetLabel?: string
     } = {},
   ): void {
-    if (this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) return
+    if (this.disposed || this.deps.signal.aborted || this.deps.isHeld(sessionId) || this.deps.isUnavailable(sessionId)) return
     const backend: ObservationBackend & Partial<ExtendedObservationBackend> = this.deps.resolveBackend()
     try {
       backend.warmWorker?.()
@@ -510,7 +706,7 @@ export class SkydiveCapabilityService {
             backend, captureStore, guardStore, sessionId, targetLabel: target,
             signal: AbortSignal.any([this.deps.signal, sessionSignal]),
             ...(this.deps.logger ? { logger: this.deps.logger } : {}),
-            onScanned: (sid, label) => { this.prepare(sid, { targetLabel: label }) },
+            onScanned: (sid, label) => { if (!this.disposed) this.prepare(sid, { targetLabel: label }) },
           })
         }
       })
@@ -541,6 +737,7 @@ export class SkydiveCapabilityService {
   }
 
   dispose(): void {
+    this.disposed = true
     this.invalidateAll()
   }
 }

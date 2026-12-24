@@ -128,6 +128,12 @@ interface PtcGuiRuntimeLike {
 
 interface SandboxPolicyServiceLike {
   resolve(request?: { readonly session?: unknown; readonly mode?: 'read-only' }): PtcGuiSandboxPolicy
+  requiresReadOnlyProcess?(session?: unknown): boolean
+}
+
+interface SandboxServiceLike {
+  status?(): { readonly enforcement?: string } | undefined
+  confine?(argv: readonly string[], policy: PtcGuiSandboxPolicy, signal?: AbortSignal): Promise<{ readonly enforcement?: string }>
 }
 
 interface WorkingDirectoryServiceLike {
@@ -202,10 +208,16 @@ interface PtcGuiToolOutput {
   readonly sandbox?: PtcGuiRunSandbox
 }
 
+interface OptionalServiceReader {
+  get(name: string): unknown
+}
+
+function isOptionalServiceReader(value: unknown): value is OptionalServiceReader {
+  return typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
+}
+
 function getOptionalService(ctx: object, name: string): unknown {
-  const getter: unknown = Reflect.get(ctx, 'get')
-  if (typeof getter !== 'function') return undefined
-  return Reflect.apply(getter, ctx, [name])
+  return isOptionalServiceReader(ctx) ? ctx.get(name) : undefined
 }
 
 function peekMethodContainer(ctx: Context, name: string, ...methods: readonly string[]): object | undefined {
@@ -622,6 +634,37 @@ function resolveGuiSandboxPolicy(scope: Context, exec: ToolRunContext, cwd: stri
   }
 }
 
+function isSandboxServiceLike(value: unknown): value is SandboxServiceLike {
+  return typeof value === 'object' && value !== null
+    && (typeof Reflect.get(value, 'status') === 'function' || typeof Reflect.get(value, 'confine') === 'function')
+}
+
+async function shouldRequestStrictReadOnly(
+  scope: Context, runtime: PtcGuiRuntimeLike, exec: ToolRunContext, sandboxPolicy: PtcGuiSandboxPolicy, signal: AbortSignal,
+): Promise<boolean> {
+  if (runtime.supportsStrictReadOnlyProcess !== true) return false
+  const policyService = peekSandboxPolicyService(scope)
+  if (typeof policyService?.requiresReadOnlyProcess === 'function' && policyService.requiresReadOnlyProcess(exec.agent?.session)) return true
+  const rawSandbox = getOptionalService(scope, 'sandbox')
+  if (!isSandboxServiceLike(rawSandbox)) return true
+  if (typeof rawSandbox.status === 'function') return rawSandbox.status()?.enforcement === 'full'
+  if (typeof rawSandbox.confine === 'function') {
+    try {
+      const confined = await rawSandbox.confine([process.execPath, '-e', ''], { ...sandboxPolicy, mode: 'read-only' }, signal)
+      if (signal.aborted) throw toAbortedObservationError(signal.reason)
+      return confined.enforcement === 'full'
+    } catch (error: unknown) {
+      if (signal.aborted) throw toAbortedObservationError(signal.reason)
+      scope.logger.debug(
+        'avenlo_observe_ptc: sandbox enforcement probe failed (%s)',
+        error instanceof Error ? error.message : String(error),
+      )
+      return false
+    }
+  }
+  return true
+}
+
 function formatRunOutput(result: PtcGuiRunResult): string {
   const parts: string[] = []
   if (result.logs.length > 0) {
@@ -758,7 +801,7 @@ export function registerPtcGuiTool(
           panicActive = true
           runController.abort(new ObservationError('ABORTED', 'observation: panic-silent triggered'))
         }
-      })
+      }, { global: true })
 
       const bundle = createPtcGuiBindings({
         agent: verifiedAgent,
@@ -789,6 +832,7 @@ export function registerPtcGuiTool(
           throw toAbortedObservationError(runController.signal.reason)
         }
         const sandboxPolicy = resolveGuiSandboxPolicy(agent.ctx, exec, cwd)
+        const strictReadOnly = await shouldRequestStrictReadOnly(agent.ctx, runtime, exec, sandboxPolicy, runController.signal)
         const effectiveTimeout = runtime.timeout === undefined
           ? timeoutMs
           : Math.min(timeoutMs, runtime.timeout.maxMs)
@@ -799,7 +843,7 @@ export function registerPtcGuiTool(
           cwd,
           timeoutMs: effectiveTimeout,
           sandboxPolicy,
-          ...(runtime.supportsStrictReadOnlyProcess === true ? { strictReadOnly: true as const } : {}),
+          ...(strictReadOnly ? { strictReadOnly: true as const } : {}),
           signal: runController.signal,
         })
 

@@ -49,8 +49,12 @@ export const WORKER_HANDOFF_PREFACE =
 /** Skydive 桌面控屏模式的精简语音交接说明（不含 `<spoken>` 或知识库引用格式）。 */
 export const SKYDIVE_WORKER_HANDOFF_PREFACE =
   'Live Skydive desktop handoff. Treat <input> as the user\'s current spoken command and use <transcript_delta> only as '
-  + 'recent context to resolve references. Preserve the user\'s intent and authorization strictly. '
-  + 'Reply in concise plain spoken sentences without XML tags or Markdown.'
+  + 'immediate context to resolve references, ASR homophones against visible UI labels, or split-sentence continuations. '
+  + 'Preserve the user\'s intent and authorization strictly: prefer the active foreground app unless asked to switch, and '
+  + 'never close tabs/windows or run destructive actions unless explicitly requested. '
+  + 'Reply by information value: output "好了" after routine low-information steps (do not narrate clicks or recite '
+  + 'screen state); when answering a question, explaining what is on screen, finishing a multi-step goal, or reporting '
+  + 'a blocker/error, reply naturally and concisely in 1–2 plain spoken sentences (zero filler, no XML tags or Markdown).'
 
 /**
  * 过滤纯寒暄或试麦短句，保留实质委托原文。
@@ -63,16 +67,23 @@ export function briefLiveDelegation(source: {
 }): string | undefined {
   const live = source.liveText.trim()
   if (!live) return undefined
-  if (isPureGreeting(live)) return undefined
+  if (isPureGreeting(live) || isPureFarewell(live)) return undefined
   return live
 }
 
 const GREETING_TOKEN =
-  '(?:hi|hey|hello|yo|thanks|thank\\s+you|bye|goodbye|'
+  '(?:hi|hey|hello|yo|thanks|thank\\s+you|'
   + '哈喽|你好|您好|嗨|喂{1,3}|在吗|在不在|'
-  + '听得到吗|听得见吗|能听到吗|能听见吗|能听清吗|'
-  + '早上好|早安|中午好|下午好|晚上好|晚安|拜拜|再见|'
+  + '听得到吗|听得见吗|能听到吗|能听见吗|能听清吗|可以听到吗|可以听见吗|可以听清吗|听见了吗|听到了吗|'
+  + '早上好|早安|中午好|下午好|晚上好|晚安|'
   + '嗯{1,3}|哦{1,3}|谢谢|多谢|感谢|哈{2,6})'
+
+const FAREWELL_TOKEN =
+  '(?:bye\\s*bye|goodbye|bye|see\\s+(?:you|ya)(?:\\s+(?:later|soon|tomorrow))?|'
+  + '拜拜|再见|先挂(?:了吧?|啦|吧)?|挂(?:了吧?|啦|吧)|回见|回头见|下次见|先这样(?:吧|啦)?|就到这儿?(?:吧|啦)?)'
+
+const FAREWELL_LEAD_TOKEN =
+  `(?:${GREETING_TOKEN}|好(?:的|了|吧)?|行(?:的|了|吧)?|ok(?:ay)?|alright|all\\s+right|那|那就|我|我就)`
 
 const GREETING_SEP = '[\\s,.!?~，。！？、；：～呀啊呢啦嘛哦哈]*'
 
@@ -81,8 +92,20 @@ const PURE_GREETING_RE = new RegExp(
   'iu',
 )
 
-function isPureGreeting(text: string): boolean {
-  return PURE_GREETING_RE.test(text)
+const PURE_FAREWELL_RE = new RegExp(
+  `^(?:${FAREWELL_LEAD_TOKEN}${GREETING_SEP}){0,2}${FAREWELL_TOKEN}`
+  + `(?:${GREETING_SEP}(?:${FAREWELL_TOKEN}|${GREETING_TOKEN})){0,2}${GREETING_SEP}$`,
+  'iu',
+)
+
+/** Return `true` when `text` is a pure greeting or mic check-in (excluding farewells). */
+export function isPureGreeting(text: string): boolean {
+  return PURE_GREETING_RE.test(text.trim())
+}
+
+/** Return `true` when `text` is a standalone farewell/closing utterance. */
+export function isPureFarewell(text: string): boolean {
+  return PURE_FAREWELL_RE.test(text.trim())
 }
 
 /**

@@ -7,6 +7,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { PeerId, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  assertSafeRestoreDirRealPath,
   atomicSafeMoveFile,
   isUncOrDevicePath,
   validateExplicitWarehouseDir,
@@ -17,6 +18,7 @@ import {
   resolveOrganizeRequestArgs,
   resolvePreviewWarehouseRoot,
 } from '../src/organizer-preview.ts'
+import { executePetRichInput, sliceCleanUtf8Prefix } from '../src/remote-rich-input.ts'
 import { PetUiRemote } from '../src/remote.ts'
 import { PetStore } from '../src/store.ts'
 import { TodoStore } from '../src/todo-store.ts'
@@ -321,5 +323,58 @@ describe('file-organizer security hardening, atomic non-overwriting moves, and @
     expect(() => validateExplicitWarehouseDir('C:/', isRestrictedOrganizerPath)).toThrow(/bare drive root/iu)
     expect(isRestrictedOrganizerPath('C:\\Users\\alice\\Desktop\\secret.txt:ads_stream')).toBe(true)
     expect(isRestrictedOrganizerPath('C:\\Users\\alice\\Desktop\\note.txt')).toBe(false)
+  })
+
+  it('allows restore targets at filesystem root while blocking restore symlinks to restricted dirs', async () => {
+    const rootTarget = process.platform === 'win32' ? 'C:\\' : '/'
+    await expect(assertSafeRestoreDirRealPath(rootTarget, isRestrictedOrganizerPath)).resolves.toBeTruthy()
+
+    const tempRoot = await mkdtemp(join(tmpdir(), 'avenlo-restore-guard-'))
+    cleanups.push(async () => rm(tempRoot, { recursive: true, force: true }))
+    const sshDir = join(tempRoot, '.ssh')
+    await mkdir(sshDir, { recursive: true })
+    const swappedLink = join(tempRoot, 'restored-origin')
+    if (await makeLinkOrJunction(sshDir, swappedLink)) {
+      await expect(assertSafeRestoreDirRealPath(swappedLink, isRestrictedOrganizerPath)).rejects.toThrow(/restricted/iu)
+    }
+  })
+
+  it('blocks UNC/device paths in executePetRichInput and slices multi-byte UTF-8 prefixes without replacement chars', async () => {
+    const emojiPayload = Buffer.from('abc🚀中文测试', 'utf8')
+    for (const limit of [3, 4, 5, 6, 7, 8, 9, 10]) {
+      const decoded = Buffer.from(sliceCleanUtf8Prefix(emojiPayload, limit)).toString('utf8')
+      expect(decoded.includes('\uFFFD')).toBe(false)
+    }
+    expect(Buffer.from(sliceCleanUtf8Prefix(new Uint8Array([0x61, 0x62, 0x63, 0x80, 0x64]), 3)).toString('utf8')).toBe('abc')
+    expect([...sliceCleanUtf8Prefix(new Uint8Array([0x61, 0xe4, 0xb8, 0x62]), 3)]).toEqual([0x61])
+    for (const invalidSeq of [
+      [0x61, 0xed, 0xa0, 0x80],
+      [0x61, 0xe0, 0x80, 0x80],
+      [0x61, 0xf0, 0x80, 0x80, 0x80],
+      [0x61, 0xf4, 0x90, 0x80, 0x80],
+    ]) {
+      const sliced = sliceCleanUtf8Prefix(new Uint8Array(invalidSeq), invalidSeq.length)
+      expect([...sliced]).toEqual([0x61])
+      expect(Buffer.from(sliced).toString('utf8')).toBe('a')
+      expect(Buffer.from(sliced).toString('utf8').includes('\uFFFD')).toBe(false)
+    }
+
+    const fakeAgent = { followup: vi.fn() }
+    const res = await executePetRichInput(
+      {
+        ctx: new Context(),
+        store: { trackChatInput: vi.fn(), recordVerifiedPetMessage: vi.fn() } as never,
+        proactiveEngine: undefined,
+        resolveRoot: async () => fakeAgent as never,
+        getRoot: () => fakeAgent as never,
+      },
+      {
+        sessionId: 'sess-unc-check',
+        paths: ['\\\\evil.example\\share\\leak.txt'],
+      },
+      new AbortController().signal,
+    )
+    expect(res.ok).toBe(false)
+    expect(res.error).toContain('仅允许本地可读绝对路径文件')
   })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -439,9 +439,11 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
     engine.dispose()
   })
 
-  it('persists surfacedDigestIds compatibly in pet.json with bounded 64-entry and 14-day pruning', async () => {
+  it('persists surfacedDigestIds compatibly in avenlo-core.sqlite with bounded 64-entry and 14-day pruning', async () => {
+    const { closeAllPetCoreDbs, openPetCoreDb } = await import('../src/core-db-client.ts')
+    const { readPetStatePayload, writePetStatePayload } = await import('../src/store-runtime-views.ts')
     const dir = await mkdtemp(join(tmpdir(), 'avenlo-pet-digest-'))
-    const path = join(dir, 'pet.json')
+    const path = join(dir, 'avenlo-core.sqlite')
     try {
       // Legacy pet state without surfacedDigestIds still parses cleanly
       const legacyParsed = parseState({
@@ -456,12 +458,14 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
       }, defaultPetLimits)
       expect(legacyParsed.surfacedDigestIds).toBeUndefined()
 
-      // Seed legacy pet.json on disk without surfacedDigestIds and open PetStore
-      await writeFile(path, JSON.stringify({
+      // Seed pet_state without surfacedDigestIds in avenlo-core.sqlite and open PetStore
+      const db = openPetCoreDb(path)
+      writePetStatePayload(db, 0, JSON.stringify({
         format: 2,
         revision: 0,
         pets: { 'avenlo-pet': legacyParsed },
-      }) + '\n')
+      }))
+      db.close()
 
       const store = await PetStore.open(path)
       try {
@@ -479,7 +483,7 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
         expect(persisted['digest-0']).toBeUndefined()
         expect(persisted['digest-65']).toBe(now - 1_000)
 
-        const rawDisk = JSON.parse(await readFile(path, 'utf8')) as {
+        const rawDisk = JSON.parse(readPetStatePayload(openPetCoreDb(path)) ?? '{}') as {
           pets: { 'avenlo-pet': { surfacedDigestIds?: Record<string, number> } }
         }
         expect(Object.keys(rawDisk.pets['avenlo-pet'].surfacedDigestIds ?? {})).toHaveLength(64)
@@ -487,6 +491,7 @@ describe('proactive DaFeiYu unlock and two-tier engine', () => {
         await store.close()
       }
     } finally {
+      closeAllPetCoreDbs()
       await rm(dir, { recursive: true, force: true })
     }
   })

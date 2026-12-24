@@ -64,7 +64,18 @@ button:disabled { opacity: .55; cursor: default; }
 }
 #wave canvas { filter: drop-shadow(0 1px 1px #15376a33); }
 @media (prefers-reduced-motion: no-preference) {
-  #wave canvas { filter: drop-shadow(0 1px 1px rgb(21 55 106 / calc(.2 + min(.2, var(--level, 0))))); }
+  #wave::before {
+    content: "";
+    position: absolute;
+    inset: -3px 0 auto;
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    pointer-events: none;
+    background: radial-gradient(circle at 50% 52%, rgb(21 55 106 / .24) 0%, transparent 72%);
+    opacity: min(1, calc(var(--level, 0) * 5));
+    transform: translateY(1px);
+  }
 }
 #wave canvas:not([data-painted]) { background: radial-gradient(ellipse at center, #55deff, #2274ef 56%, transparent 58%); }
 body[data-voice-phase="muted"] #wave canvas { filter: saturate(.35); opacity: .85; }

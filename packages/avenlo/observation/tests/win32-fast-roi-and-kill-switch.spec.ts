@@ -15,13 +15,10 @@ import {
   KillSwitchCoordinator,
   loadWin32RoiCaptureFfi,
   POST_ACTION_MAD_CHANGE_THRESHOLD,
-  type FastMousePoint,
   type VirtualScreenBounds,
-  type Win32MouseFfi,
   type Win32RoiCaptureFfi,
 } from '../src/index.ts'
 import { createCuaWorkerDispatcher } from '../src/cua-worker-entry.ts'
-import { decodeWin32MouseInput, MOUSEEVENTF_ABSOLUTE } from '../src/win32-fast-mouse.ts'
 
 function createSyntheticScreenRoiFfi(
   screenWidth: number,
@@ -242,66 +239,20 @@ describe('Win32 Fast 128x128 ROI Diff & Triple Kill-Switch Engine', () => {
     coord.reset()
     expect(coord.isTripped()).toBe(false)
 
-    // Human takeover mid-macro stops immediately after step 1.
-    let cursorPos: FastMousePoint = { x: 100, y: 100 }
-    let humanHijacked = false
-    const takeoverFfi: Win32MouseFfi = {
-      pointerSize: 8,
-      getVirtualScreenBounds: () => primary,
-      getCursorPos: () => ({ ...cursorPos }),
-      sendInput: (count, buf) => {
-        const last = decodeWin32MouseInput(buf, count - 1, 8)
-        if ((last.dwFlags & MOUSEEVENTF_ABSOLUTE) !== 0 && !humanHijacked) {
-          cursorPos = {
-            x: Math.round((last.dx * 1919) / 65535),
-            y: Math.round((last.dy * 1079) / 65535),
-          }
-          // Simulate human physically yanking cursor 120px away right after first AI step.
-          humanHijacked = true
-          cursorPos = { x: cursorPos.x + 120, y: cursorPos.y }
-        }
-        return count
+    // Phase 4a: duplicate worker-side Esc/36px takeover polling removed (owned by desktop WM_INPUT lease).
+    // Verify pre-tripped coordinator still aborts immediately without sending mouse events.
+    coord.trigger('manual_abort')
+    const trippedRes = await executeFastMouseBatch(
+      [{ kind: 'move', x: 500, y: 500 }],
+      {
+        pointerSize: 8,
+        getVirtualScreenBounds: () => primary,
+        getCursorPos: () => ({ x: 500, y: 500 }),
+        sendInput: count => count,
       },
-    }
-    const batchRes = await executeFastMouseBatch(
-      [
-        { kind: 'click', x: 400, y: 400 },
-        { kind: 'click', x: 700, y: 700 },
-      ],
-      takeoverFfi,
       { speedProfile: 'instant', killSwitch: coord },
     )
-    expect(batchRes.aborted).toBe(true)
-    expect(batchRes.abortReason).toBe('human_mouse_takeover')
-    expect(batchRes.executedSteps).toBe(1)
-
-    // Double Esc polled via GetAsyncKeyState trips macro on second rising edge.
-    coord.reset()
-    let escState = 0
-    let escChecks = 0
-    const escFfi: Win32MouseFfi = {
-      pointerSize: 8,
-      getVirtualScreenBounds: () => primary,
-      getCursorPos: () => ({ x: 500, y: 500 }),
-      getAsyncKeyState: () => {
-        escChecks += 1
-        // Rising edges on check 2 (down) -> check 3 (up) -> check 4 (down)
-        escState = escChecks === 2 || escChecks === 4 ? 0x8000 : 0
-        return escState
-      },
-      sendInput: count => count,
-    }
-    const escRes = await executeFastMouseBatch(
-      [
-        { kind: 'move', x: 500, y: 500 },
-        { kind: 'move', x: 510, y: 500 },
-        { kind: 'move', x: 520, y: 500 },
-        { kind: 'move', x: 530, y: 500 },
-      ],
-      escFfi,
-      { speedProfile: 'instant', killSwitch: coord },
-    )
-    expect(escRes.aborted).toBe(true)
-    expect(escRes.abortReason).toBe('double_esc')
+    expect(trippedRes.aborted).toBe(true)
+    expect(trippedRes.abortReason).toBe('manual_abort')
   })
 })

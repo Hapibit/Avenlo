@@ -1,27 +1,34 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload, writePetStatePayload } from '../src/store-runtime-views.ts'
 import type { PetId } from '../src/types.ts'
 
 describe('PetStore autoProvisionBuiltin', () => {
   it('adds stage 1 once to an untouched installed built-in pet and preserves deliberate removal', async () => {
     const root = await mkdtemp(join(tmpdir(), 'avenlo-auto-provision-pet-'))
-    const path = join(root, 'pet.json')
+    const path = join(root, 'avenlo-core.sqlite')
     const signal = new AbortController().signal
     try {
       const installed = await PetStore.open(path, { autoProvisionBuiltin: true })
       await installed.close()
-      // Reproduce the previous release's untouched collection snapshot.
-      const saved = JSON.parse(await readFile(path, 'utf8')) as {
+      // Reproduce an untouched collection snapshot without stage-1.
+      const db = openPetCoreDb(path)
+      const raw = readPetStatePayload(db)
+      if (raw === undefined) throw new Error('pet_state missing')
+      const saved = JSON.parse(raw) as {
+        revision: number
         pets: Record<string, { growth: { enabled: boolean; currentStageId: string | null; stages: unknown[] } }>
       }
       const legacy = saved.pets['avenlo-pet']
       if (legacy === undefined) throw new Error('default pet missing')
       legacy.growth = { enabled: false, currentStageId: null, stages: [] }
-      await writeFile(path, JSON.stringify(saved), 'utf8')
+      writePetStatePayload(db, saved.revision, JSON.stringify(saved))
+      db.close()
       const migrated = await PetStore.open(path, { autoProvisionBuiltin: true })
       try {
         expect(migrated.view().growth).toMatchObject({ enabled: false, currentStageId: 'stage-1', stages: [{ id: 'stage-1' }] })
@@ -30,12 +37,12 @@ describe('PetStore autoProvisionBuiltin', () => {
       const reopened = await PetStore.open(path, { autoProvisionBuiltin: true })
       try { expect(reopened.view().growth.stages).toEqual([]) }
       finally { await reopened.close() }
-    } finally { await rm(root, { recursive: true, force: true }) }
+    } finally { closeAllPetCoreDbs(); await rm(root, { recursive: true, force: true }) }
   }, 30_000)
 
   it('automatically installs and enables the 115-action builtin 大肥鱼 on a fresh store', async () => {
     const root = await mkdtemp(join(tmpdir(), 'avenlo-auto-provision-pet-'))
-    const path = join(root, 'pet.json')
+    const path = join(root, 'avenlo-core.sqlite')
     const signal = new AbortController().signal
     const store = await PetStore.open(path, { autoProvisionBuiltin: true })
     try {

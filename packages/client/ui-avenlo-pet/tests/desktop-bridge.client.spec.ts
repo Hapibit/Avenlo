@@ -62,13 +62,24 @@ function fixture() {
   const callListeners = new Set<(state: { phase: string; outputLevel?: number; error?: string; muted?: boolean }) => void>()
   let callState: { phase: string; outputLevel?: number; error?: string; muted?: boolean } = { phase: 'idle' }
   const callSession = {
+    callOwner: 'chat' as 'chat' | 'skydive' | 'pet' | undefined,
+    petCallId: undefined as string | undefined,
     get snapshot() { return callState },
     subscribe: vi.fn((listener: (state: typeof callState) => void) => {
       callListeners.add(listener); listener(callState)
       return () => { callListeners.delete(listener) }
     }),
-    start: vi.fn(async () => { setCallState({ phase: 'connecting' }); setCallState({ phase: 'listening' }) }),
-    stop: vi.fn(async () => { setCallState({ phase: 'idle' }) }),
+    start: vi.fn(async (intent?: { pet?: true; petId?: string }) => {
+      callSession.callOwner = intent?.pet ? 'pet' : 'chat'
+      callSession.petCallId = intent?.pet ? intent.petId : undefined
+      setCallState({ phase: 'connecting' })
+      setCallState({ phase: 'listening' })
+    }),
+    stop: vi.fn(async () => {
+      callSession.callOwner = 'chat'
+      callSession.petCallId = undefined
+      setCallState({ phase: 'idle' })
+    }),
     interrupt: vi.fn(),
     toggleMute: vi.fn(),
   }
@@ -995,7 +1006,7 @@ it('an external stop ends only the initiating pet call and permits another call'
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
 
-it('shared-pet-voice coalesces repeated level updates within one speaking phase', async () => {
+it('shared-pet-voice coalesces repeated level updates, keeps speaking:true across breath gaps, and emits speaking:false on drain', async () => {
   const f = multiFixture(), coordinator = f.sharedVoice()
   const a = f.start(f.alpha, 'alpha', coordinator), b = f.start(f.beta, 'beta', coordinator)
   try {
@@ -1005,14 +1016,19 @@ it('shared-pet-voice coalesces repeated level updates within one speaking phase'
     vi.mocked(f.desktop.notice).mockClear()
     f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.5 })
     f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.8 })
-    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.9 }); await flush()
+    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.9 })
+    // Mid-sentence breath gap (<= 0.01): level drops to 0 while speaking stays true.
+    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0.004 }); await flush()
     const speaking = vi.mocked(f.desktop.notice).mock.calls.filter(([message]) => message.call === 'speaking')
     expect(speaking.map(([message]) => message.petId)).toEqual(['alpha'])
-    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', level: 0.8 }))
-    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', level: 0.9 }))
+    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: true, level: 0.8 }))
+    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: true, level: 0.9 }))
+    expect(f.desktop.command).toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: true, level: 0 }))
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: false }))
     expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'beta', kind: 'speaking', speaking: true }))
+    // Exiting speaking right after a 0-level breath gap must still emit speaking: false, level: 0.
     f.alpha.setCallState({ phase: 'listening', outputLevel: 0 }); await flush()
-    expect(f.desktop.command).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'speaking', speaking: false, level: 0 }))
+    expect(f.desktop.command).toHaveBeenLastCalledWith(expect.objectContaining({ petId: 'alpha', kind: 'speaking', speaking: false, level: 0 }))
   } finally { await Promise.all([a.dispose(), b.dispose()]); await Promise.all([a.done, b.done]); await coordinator?.dispose() }
 })
 
@@ -1517,7 +1533,7 @@ it('waits for an in-flight ownerFence stop instead of emitting false stop-unconf
   }
 })
 
-it.each(['chat', 'skydive'] as const)('does not mirror or control a %s call from a pet', async (callOwner) => {
+it('mirrors and bidirectionally controls a chat call from a pet without tearing it down on pet dispose', async () => {
   const f = multiFixture()
   f.alpha.first.appearance = f.alpha.first.pendingAppearance
   f.alpha.first.pendingAppearance = null
@@ -1545,7 +1561,105 @@ it.each(['chat', 'skydive'] as const)('does not mirror or control a %s call from
     vi.mocked(f.desktop.notice).mockClear()
     vi.mocked(f.desktop.command).mockClear()
 
-    Object.assign(f.alpha.callSession, { callOwner })
+    Object.assign(f.alpha.callSession, { callOwner: 'chat' })
+    currentActiveId = 'main-session-1'
+    f.alpha.setCallState({ phase: 'listening', muted: false })
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'alpha', generation: 2, call: 'connected',
+    }))
+
+    f.alpha.setCallState({ phase: 'speaking', outputLevel: 0, muted: false }); await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'alpha', generation: 2, call: 'speaking',
+    }))
+
+    f.alpha.setCallState({ phase: 'listening', outputLevel: 0, muted: false }); await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'interrupt' }); await flush()
+    expect(f.alpha.callSession.interrupt).toHaveBeenCalledOnce()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'alpha', generation: 2, call: 'connected',
+    }))
+
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'mute' }); await flush()
+    expect(f.alpha.callSession.toggleMute).toHaveBeenCalledOnce()
+
+    // Closing the pet detaches the mirror without tearing down a chat-originated call.
+    await a.dispose(); await a.done
+    expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
+  } finally {
+    await a.dispose().catch(() => {}); await a.done; await coordinator?.dispose()
+  }
+})
+
+it('allows hanging up a mirrored chat call explicitly from the pet coordinator', async () => {
+  const f = multiFixture()
+  f.alpha.first.appearance = f.alpha.first.pendingAppearance
+  f.alpha.first.pendingAppearance = null
+  f.alpha.first.renderer.ready = true
+  const activityListeners = new Set<() => void>()
+  let currentActiveId: string | undefined
+  Object.assign(f.alpha.voice, {
+    activeSessionId: () => currentActiveId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const coordinator = f.sharedVoice(() => f.alpha.voice, (listener) => {
+    activityListeners.add(listener)
+    return () => { activityListeners.delete(listener) }
+  })
+  const a = f.start(f.alpha, 'alpha', coordinator)
+  try {
+    await flush()
+    f.alpha.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', petId: 'alpha', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+    Object.assign(f.alpha.callSession, { callOwner: 'chat' })
+    currentActiveId = 'main-session-1'
+    f.alpha.setCallState({ phase: 'listening', muted: false })
+    for (const listener of activityListeners) listener()
+    await flush()
+    f.emit({ type: 'call-control', petId: 'alpha', generation: 2, action: 'hangup' }); await flush()
+    expect(f.alpha.callSession.stop).toHaveBeenCalledOnce()
+  } finally {
+    await a.dispose().catch(() => {}); await a.done; await coordinator?.dispose()
+  }
+})
+
+it('does not mirror or control a skydive call from a pet', async () => {
+  const f = multiFixture()
+  f.alpha.first.appearance = f.alpha.first.pendingAppearance
+  f.alpha.first.pendingAppearance = null
+  f.alpha.first.renderer.ready = true
+  const activityListeners = new Set<() => void>()
+  let currentActiveId: string | undefined
+  Object.assign(f.alpha.voice, {
+    activeSessionId: () => currentActiveId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const coordinator = f.sharedVoice(() => f.alpha.voice, (listener) => {
+    activityListeners.add(listener)
+    return () => { activityListeners.delete(listener) }
+  })
+  const a = f.start(f.alpha, 'alpha', coordinator)
+  try {
+    await flush()
+    f.alpha.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', petId: 'alpha', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', petId: 'alpha', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    vi.mocked(f.desktop.command).mockClear()
+
+    Object.assign(f.alpha.callSession, { callOwner: 'skydive' })
     currentActiveId = 'main-session-1'
     f.alpha.setCallState({ phase: 'listening', muted: false })
     for (const listener of activityListeners) listener()
@@ -1566,7 +1680,7 @@ it.each(['chat', 'skydive'] as const)('does not mirror or control a %s call from
     expect(f.alpha.callSession.toggleMute).not.toHaveBeenCalled()
     expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
 
-    // Closing the pet cannot tear down the call owned by another surface.
+    // Closing the pet cannot tear down the call owned by Skydive.
     await a.dispose(); await a.done
     expect(f.alpha.callSession.stop).not.toHaveBeenCalled()
   } finally {
@@ -2685,5 +2799,377 @@ it('transitions stop fence to timed-out after 3s so a subsequent join retries st
     await disposing
   } finally {
     vi.useRealTimers()
+  }
+})
+
+it('disposes legacy single-pet calls on close/hide/disable while keeping mirrored chat calls alive', async () => {
+  const f = fixture()
+  const activityListeners = new Set<() => void>()
+  let activeId: string | undefined
+  Object.assign(f.voice, {
+    activeSessionId: () => activeId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const bridge = startPetDesktopBridge({
+    remote: f.remote,
+    desktop: f.desktop,
+    failureText: '失败',
+    actionFailedText: '失败',
+    sessionFailedText: '失败',
+    queryBalance: async () => null,
+    startChat: f.startChat,
+    newSession: f.newSession,
+    openSession: f.openSession,
+    voice: () => f.voice,
+    watchActivity: (listener) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+    onError: f.onError,
+  })
+  try {
+    await flush()
+    f.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 2, requestId: 'candidate', appearanceRevision: 1 }); await flush()
+
+    // Pet-originated call stops on hide-request.
+    Object.assign(f.callSession, { callOwner: 'pet', petCallId: undefined })
+    f.emit({ type: 'call-request', generation: 2, requestId: 'legacy-pet-1' }); await flush()
+    expect(f.callSession.start).toHaveBeenCalledOnce()
+    f.emit({ type: 'hide-request', generation: 2 }); await flush()
+    expect(f.callSession.stop).toHaveBeenCalledOnce()
+
+    // Pet-originated call stops on closed.
+    vi.mocked(f.callSession.stop).mockClear()
+    f.setCallState({ phase: 'idle' })
+    f.emit({ type: 'call-request', generation: 2, requestId: 'legacy-pet-2' }); await flush()
+    f.emit({ type: 'closed', generation: 2 }); await flush()
+    expect(f.callSession.stop).toHaveBeenCalledOnce()
+
+    // Mirrored chat call stays alive on hide-request/closed.
+    vi.mocked(f.callSession.stop).mockClear()
+    Object.assign(f.callSession, { callOwner: 'chat' })
+    activeId = 'chat-session-1'
+    f.setCallState({ phase: 'listening', muted: false })
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ generation: 2, call: 'connected' }))
+    f.emit({ type: 'closed', generation: 2 }); await flush()
+    expect(f.callSession.stop).not.toHaveBeenCalled()
+  } finally {
+    await bridge.dispose()
+    await bridge.done
+  }
+})
+
+it('suppresses automatic whispers while a voice call is active', async () => {
+  vi.useFakeTimers()
+  try {
+    const f = fixture()
+    f.first.appearance = f.first.pendingAppearance
+    f.first.pendingAppearance = null
+    f.first.renderer.ready = true
+    f.first.profile.automaticWhisper = { enabled: true, minMinutes: 2, maxMinutes: 3 }
+    const requestAutomaticWhisper = vi.fn(async (_sid: string, requestId: string) => ({ queued: true as const, requestId }))
+    Object.assign(f.remote, { requestAutomaticWhisper })
+    const activityListeners = new Set<() => void>()
+    Object.assign(f.voice, {
+      activity: { idle: false, muted: false, stopState: 'clear' },
+      subscribeActivity: (listener: () => void) => {
+        activityListeners.add(listener)
+        return () => { activityListeners.delete(listener) }
+      },
+    })
+    const bridge = startPetDesktopBridge({
+      petId: 'alpha',
+      ownerToken: 'owner',
+      remote: f.remote,
+      desktop: f.desktop,
+      failureText: '失败',
+      actionFailedText: '失败',
+      sessionFailedText: '失败',
+      queryBalance: async () => null,
+      startChat: f.startChat,
+      newSession: f.newSession,
+      currentSession: () => SessionId('call-session'),
+      voice: () => f.voice,
+      watchActivity: (listener) => {
+        activityListeners.add(listener)
+        return () => { activityListeners.delete(listener) }
+      },
+      onError: f.onError,
+    })
+    try {
+      await flush()
+      f.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+      f.emit({ type: 'ready', petId: 'alpha', ownerToken: 'owner', generation: 2 }); await flush()
+      f.emit({ type: 'prepared', petId: 'alpha', ownerToken: 'owner', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true })
+      await flush()
+      f.emit({ type: 'activated', petId: 'alpha', ownerToken: 'owner', generation: 2, requestId: 'resume:1', appearanceRevision: 1 })
+      await flush()
+
+      await vi.advanceTimersByTimeAsync(200_000)
+      expect(requestAutomaticWhisper).not.toHaveBeenCalled()
+    } finally {
+      await bridge.dispose()
+      await bridge.done
+    }
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('retires coordinator on silent idle start and clears stale external observer on leave', async () => {
+  const f = multiFixture()
+  const activityListeners = new Set<() => void>()
+  let activeId: string | undefined
+  Object.assign(f.alpha.voice, {
+    activeSessionId: () => activeId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const coordinator = f.sharedVoice(() => f.alpha.voice, (listener) => {
+    activityListeners.add(listener)
+    return () => { activityListeners.delete(listener) }
+  })
+  try {
+    if (coordinator === undefined) throw new Error('expected coordinator')
+    f.alpha.callSession.start.mockResolvedValueOnce(undefined)
+    const pa = coordinator.participant('alpha')
+    const pb = coordinator.participant('beta')
+    await pa.join(1)
+    await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    await pb.join(1)
+    await flush()
+    expect(f.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({
+      petId: 'beta', call: 'connecting',
+    }))
+    await pb.leave(1)
+
+    // External chat call: present(1) -> join(2) -> leave(2) must not resurrect stale generation 1.
+    Object.assign(f.alpha.callSession, { callOwner: 'chat' })
+    activeId = 'chat-s1'
+    f.alpha.setCallState({ phase: 'listening', muted: false })
+    pa.present?.(1)
+    await pa.join(2)
+    await pa.leave(2)
+    vi.mocked(f.desktop.notice).mockClear()
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(f.desktop.notice).not.toHaveBeenCalledWith(expect.objectContaining({ petId: 'alpha', generation: 1 }))
+  } finally {
+    await coordinator?.dispose()
+  }
+})
+
+it('does not re-attach legacy single-pet mirror while hidden/closed or emit duplicate error notices', async () => {
+  const f = fixture()
+  const activityListeners = new Set<() => void>()
+  let activeId: string | undefined
+  Object.assign(f.voice, {
+    activeSessionId: () => activeId,
+    subscribeActivity: (listener: () => void) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+  })
+  const bridge = startPetDesktopBridge({
+    remote: f.remote,
+    desktop: f.desktop,
+    failureText: '失败',
+    actionFailedText: '失败',
+    sessionFailedText: '失败',
+    queryBalance: async () => null,
+    startChat: f.startChat,
+    newSession: f.newSession,
+    openSession: f.openSession,
+    voice: () => f.voice,
+    watchActivity: (listener) => {
+      activityListeners.add(listener)
+      return () => { activityListeners.delete(listener) }
+    },
+    onError: f.onError,
+  })
+  try {
+    await flush()
+    f.asset.resolve({ mime: 'video/webm', dataBase64: 'a', digest: 'a' })
+    f.emit({ type: 'ready', generation: 2 }); await flush()
+    f.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 2, requestId: 'candidate', appearanceRevision: 1 }); await flush()
+
+    Object.assign(f.callSession, { callOwner: 'chat' })
+    activeId = 'chat-err'
+    f.setCallState({ phase: 'error', error: 'boom' })
+    vi.mocked(f.desktop.notice).mockClear()
+    for (const listener of activityListeners) listener()
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(vi.mocked(f.desktop.notice).mock.calls.filter(([n]) => n.call === 'failed')).toHaveLength(0)
+
+    f.setCallState({ phase: 'listening', muted: false })
+    f.emit({ type: 'hide-request', generation: 2 }); await flush()
+    vi.mocked(f.desktop.notice).mockClear()
+    for (const listener of activityListeners) listener()
+    await flush()
+    expect(vi.mocked(f.desktop.notice).mock.calls.filter(([n]) => n.call === 'connected')).toHaveLength(0)
+  } finally {
+    await bridge.dispose()
+    await bridge.done
+  }
+})
+
+it('replays panic-hide on initial activation and across re-activation when setPanicHidden(true) was called before activation', async () => {
+  const f = fixture()
+  f.first.appearance = f.first.pendingAppearance
+  f.first.pendingAppearance = null
+  f.first.renderer.ready = true
+  const bridge = f.start()
+  try {
+    await flush()
+    // Set panicHidden before the native renderer finishes activating.
+    bridge.setPanicHidden?.(true)
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'panic-hide' }))
+
+    f.asset.resolve({ mime: 'video/webm', dataBase64: 'video', digest: 'digest' }); await flush()
+    f.emit({ type: 'prepared', generation: 2, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 2, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+
+    expect(f.desktop.command).toHaveBeenCalledWith({
+      kind: 'panic-hide',
+      generation: 2,
+      hidden: true,
+    })
+
+    // A later generation re-activation (e.g. reconnect / window recreate) must also receive panic-hide.
+    vi.mocked(f.desktop.command).mockClear()
+    f.push({
+      ...f.first,
+      revision: f.first.revision + 1,
+      renderer: { ...f.first.renderer, generation: 3, ready: false },
+    })
+    await flush()
+    f.emit({ type: 'prepared', generation: 3, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 3, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+
+    expect(f.desktop.command).toHaveBeenCalledWith({
+      kind: 'panic-hide',
+      generation: 3,
+      hidden: true,
+    })
+
+    // Clearing panicHidden sends hidden: false, and subsequent re-activation does not emit spurious panic-hide.
+    vi.mocked(f.desktop.command).mockClear()
+    bridge.setPanicHidden?.(false)
+    expect(f.desktop.command).toHaveBeenCalledWith({
+      kind: 'panic-hide',
+      generation: 3,
+      hidden: false,
+    })
+    vi.mocked(f.desktop.command).mockClear()
+    f.push({
+      ...f.first,
+      revision: f.first.revision + 2,
+      renderer: { ...f.first.renderer, generation: 4, ready: false },
+    })
+    await flush()
+    f.emit({ type: 'prepared', generation: 4, requestId: 'resume:1', appearanceRevision: 1, ok: true }); await flush()
+    f.emit({ type: 'activated', generation: 4, requestId: 'resume:1', appearanceRevision: 1 }); await flush()
+
+    expect(f.desktop.command).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'panic-hide' }))
+  } finally {
+    await bridge.dispose()
+    await bridge.done
+  }
+})
+
+it('P1-6: reverts visible when hide-request configure fails, never skips fail(error) when discard throws, and preserves dragged placement on revision conflict', async () => {
+  // 1. hide-request configure failure reverts visible so subsequent global-voice-toggle still works.
+  const f1 = fixture()
+  f1.remote.transcribeSpeech = vi.fn(async () => '测试')
+  f1.remote.sendEphemeralChat = vi.fn(async () => ({ ok: true, reply: '收到' }))
+  const recordSpeech = vi.fn(async () => ({ stop: vi.fn(async () => 'AQID'), cancel: vi.fn() }))
+  const f1Bridge = startPetDesktopBridge({
+    remote: f1.remote,
+    desktop: f1.desktop,
+    failureText: '桌宠操作失败',
+    actionFailedText: '动作未执行',
+    sessionFailedText: '无法打开新会话',
+    queryBalance: vi.fn(async () => null),
+    startChat: f1.startChat,
+    newSession: f1.newSession,
+    currentSession: () => SessionId('hide-revert-sess'),
+    openSession: f1.openSession,
+    recordSpeech,
+    onError: f1.onError,
+  })
+  try {
+    await flush()
+    f1.asset.resolve({ mime: 'video/webm', dataBase64: 'video', digest: 'digest' }); await flush()
+    f1.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    f1.emit({ type: 'activated', generation: 2, requestId: 'candidate', appearanceRevision: 1 }); await flush()
+    f1.emit({ type: 'visibility-state', generation: 2, visible: true }); await flush()
+
+    vi.mocked(f1.remote.configure).mockRejectedValueOnce(new Error('hide revision conflict'))
+    f1.emit({ type: 'hide-request', generation: 2 }); await flush()
+    expect(f1.onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'hide revision conflict' }))
+
+    f1.emit({ type: 'global-voice-toggle', generation: 2 }); await flush()
+    expect(recordSpeech).toHaveBeenCalledOnce()
+  } finally {
+    await f1Bridge.dispose()
+    await f1Bridge.done
+  }
+
+  // 2. prepared catch still calls fail(error) even when desktop.discard rejects.
+  const f2 = fixture()
+  const f2Bridge = f2.start()
+  try {
+    await flush()
+    f2.asset.resolve({ mime: 'video/webm', dataBase64: 'video', digest: 'digest' }); await flush()
+    const confirmError = new Error('confirm rpc dropped')
+    vi.mocked(f2.remote.confirmAppearance).mockRejectedValueOnce(confirmError)
+    vi.mocked(f2.desktop.discard).mockRejectedValueOnce(new Error('discard ipc closed'))
+
+    f2.emit({ type: 'prepared', generation: 2, requestId: 'candidate', appearanceRevision: 1, ok: true }); await flush()
+    expect(f2.onError).toHaveBeenCalledWith(confirmError)
+    expect(f2.desktop.notice).toHaveBeenCalledWith(expect.objectContaining({ generation: 2 }))
+  } finally {
+    await f2Bridge.dispose()
+    await f2Bridge.done
+  }
+
+  // 3. placement revision conflict keeps the user's dragged position instead of snapping back to stale frame.placement.
+  const f3 = fixture()
+  const f3Bridge = await activateCommitted(f3)
+  try {
+    const opensBeforeDrag = vi.mocked(f3.desktop.open).mock.calls.length
+    const dragged = { ...f3.first.placement, x: 520, y: 410 }
+    vi.mocked(f3.remote.configure).mockRejectedValueOnce(new Error('revision conflict'))
+
+    f3.emit({ type: 'placement', generation: 2, bounds: dragged }); await flush()
+    expect(f3.desktop.open).toHaveBeenCalledTimes(opensBeforeDrag)
+
+    // A later watch frame with bumped revision and same stale placement also must NOT snap back.
+    f3.push({ ...f3.first, revision: 4, placement: { ...f3.first.placement } }); await flush()
+    expect(f3.desktop.open).toHaveBeenCalledTimes(opensBeforeDrag)
+
+    // An explicit Settings placement change (different from stale origin) DOES apply.
+    const explicitSettings = { x: 800, y: 600, width: 320, height: 320 }
+    f3.push({ ...f3.first, revision: 5, placement: explicitSettings }); await flush()
+    expect(f3.desktop.open).toHaveBeenCalledTimes(opensBeforeDrag + 1)
+    expect(f3.desktop.open).toHaveBeenLastCalledWith({
+      generation: 2, bounds: explicitSettings, visible: true, sizePercent: 20,
+    })
+  } finally {
+    await f3Bridge.dispose()
+    await f3Bridge.done
   }
 })

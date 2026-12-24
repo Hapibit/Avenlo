@@ -256,7 +256,7 @@ describe('Sprint C Client Voice Poteto Regressions (P1-V2, P1-V5)', () => {
     const abort = new AbortController()
     const prepared = await prepareAliyunWebRtcOffer(abort.signal)
     const peer = await prepared.complete({
-      context: { state: 'running', destination: {} } as unknown as AudioContext,
+      context: { state: 'running', destination: {} } as never,
       callToken: 'tok-v5',
       callId: 'call-v5',
       answerSdp: ANSWER_SDP,
@@ -350,7 +350,7 @@ describe('Sprint C Client Voice Poteto Regressions (P1-V2, P1-V5)', () => {
     const abort = new AbortController()
     const prepared = await prepareAliyunWebRtcOffer(abort.signal)
     const peer = await prepared.complete({
-      context: { state: 'running', destination: {} } as unknown as AudioContext,
+      context: { state: 'running', destination: {} } as never,
       callToken: 'tok-late-track',
       callId: 'call-late-track',
       answerSdp: ANSWER_SDP,

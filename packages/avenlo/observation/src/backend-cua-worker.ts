@@ -462,6 +462,7 @@ export class CuaWorkerClient {
       readonly monitorIndex?: number
       readonly maxDimension?: number
       readonly focusWindowId?: string
+      readonly fitBudget?: boolean
     } = {},
     signal?: AbortSignal,
   ): Promise<SerializedDesktopState> {

@@ -7,17 +7,39 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { LlmCallConfig, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { AliyunConfig } from './aliyun/config.js'
+import {
+  aliyunWorkspaceChatCompletionsUrl,
+  canUseSkydiveOmniLlmConfig,
+  redactSecrets,
+  SKYDIVE_OMNI_LLM_DEFAULT_MODEL,
+  SKYDIVE_OMNI_LLM_PROVIDER,
+} from './aliyun/skydive-omni-llm-adapter.js'
+import { resolveAliyunConfigFor } from './settings.js'
 
 const LOW_VOICE_REASONING_EFFORTS = ['low', 'minimal', 'off', 'none'] as const
 const SKYDIVE_FAST_REASONING_EFFORTS = ['off', 'none', 'minimal', 'low'] as const
 
-/** Snapshot of pre-call reasoning settings recorded before downgrading a `sessionOwned` call. */
+function describeUnavailableOmniConfig(config: AliyunConfig | undefined): string {
+  if (config === undefined) return 'Aliyun config unavailable'
+  if (config.apiKey.trim().length === 0) return 'missing Aliyun API key'
+  try {
+    aliyunWorkspaceChatCompletionsUrl(config.baseUrl)
+    return 'Aliyun Omni config unusable'
+  } catch (error: unknown) {
+    return error instanceof Error ? error.message : 'invalid Aliyun workspace endpoint'
+  }
+}
+
+/** Snapshot of pre-call model/reasoning settings recorded before overriding a call. */
 export interface DowngradedReasoningBaseline {
   readonly provider: string
   readonly model: string
   readonly explicitEffort: ReasoningEffortId | undefined
   readonly effectiveEffort: ReasoningEffortId | undefined
-  readonly loweredEffort: ReasoningEffortId
+  readonly loweredEffort: ReasoningEffortId | undefined
+  readonly activeProvider?: string
+  readonly activeModel?: string
   headerRewritten: boolean
 }
 
@@ -29,14 +51,16 @@ interface PendingReasoningRestore {
 /** Pending post-hangup reasoning effort restorations keyed by root Agent. */
 export const pendingReasoningRestores = new WeakMap<Agent, PendingReasoningRestore>()
 
-/** Check whether a request header matches a downgraded call baseline. */
+/** Check whether a request header matches a downgraded or Skydive-routed call baseline. */
 export function matchesBaselineHeader(
   header: ReturnType<Session['requestHeader']>,
   baseline: DowngradedReasoningBaseline,
 ): boolean {
+  const expectedProvider = baseline.activeProvider ?? baseline.provider
+  const expectedModel = baseline.activeModel ?? baseline.model
   return header !== undefined
-    && header.config.provider === baseline.provider
-    && header.config.model === baseline.model
+    && header.config.provider === expectedProvider
+    && header.config.model === expectedModel
     && header.config.reasoningEffort === baseline.loweredEffort
 }
 
@@ -60,9 +84,11 @@ export function trackCallReasoningSessionEvent(
   if (event.type === 'request/header') {
     if (baseline !== undefined) {
       const { provider, model, reasoningEffort } = event.data.header.config
-      if (provider === baseline.provider && model === baseline.model && reasoningEffort === baseline.loweredEffort) {
+      const expectedProvider = baseline.activeProvider ?? baseline.provider
+      const expectedModel = baseline.activeModel ?? baseline.model
+      if (provider === expectedProvider && model === expectedModel && reasoningEffort === baseline.loweredEffort) {
         baseline.headerRewritten = true
-      } else if (provider !== baseline.provider || model !== baseline.model) {
+      } else if (provider !== expectedProvider || model !== expectedModel) {
         onClearBaseline()
       }
     }
@@ -90,7 +116,67 @@ export async function resolveCallReasoningDowngrade(options: {
   }
   const llm = (typeof options.hostCtx?.get === 'function' ? options.hostCtx.get('llm') : undefined)
     ?? (typeof options.agent.ctx.get === 'function' ? options.agent.ctx.get('llm') : undefined)
-  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return config
+  if (llm === undefined) return config
+  if (
+    options.skydive === true
+    && typeof llm.listProviders === 'function'
+    && llm.listProviders().some(item => item.id === SKYDIVE_OMNI_LLM_PROVIDER)
+  ) {
+    const configCtx = options.hostCtx ?? options.agent.ctx
+    try {
+      const aliyunConfig = await resolveAliyunConfigFor(configCtx)
+      if (options.isClosed()) return config
+      signal.throwIfAborted()
+      if (canUseSkydiveOmniLlmConfig(aliyunConfig)) {
+        const targetModel = SKYDIVE_OMNI_LLM_DEFAULT_MODEL
+        if (
+          !options.userChanged()
+          && options.getBaseline() === undefined
+          && (config.provider !== SKYDIVE_OMNI_LLM_PROVIDER
+            || config.model !== targetModel
+            || config.reasoningEffort !== undefined)
+        ) {
+          const priorHeader = readRequestHeader(options.agent)
+          const priorMatchesRoute = priorHeader !== undefined
+            && priorHeader.config.provider === config.provider && priorHeader.config.model === config.model
+          const explicitEffort = config.reasoningEffort !== undefined
+            ? config.reasoningEffort
+            : priorMatchesRoute && priorHeader.adapterDefaults?.reasoningEffort !== true
+              ? priorHeader.config.reasoningEffort
+              : undefined
+          const priorEffort = priorMatchesRoute ? priorHeader.config.reasoningEffort : undefined
+          options.setBaseline({
+            provider: config.provider,
+            model: config.model,
+            explicitEffort,
+            effectiveEffort: explicitEffort ?? priorEffort,
+            loweredEffort: undefined,
+            activeProvider: SKYDIVE_OMNI_LLM_PROVIDER,
+            activeModel: targetModel,
+            headerRewritten: false,
+          })
+        }
+        const { reasoningEffort: _droppedEffort, ...withoutEffort } = config
+        return { ...withoutEffort, provider: SKYDIVE_OMNI_LLM_PROVIDER, model: targetModel }
+      }
+      console.warn(
+        '[avenlo-voice] Skydive Omni LLM unavailable (%s); falling back to %s/%s',
+        describeUnavailableOmniConfig(aliyunConfig),
+        config.provider,
+        config.model,
+      )
+    } catch (error: unknown) {
+      signal.throwIfAborted()
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+      console.warn(
+        '[avenlo-voice] Skydive Omni LLM routing failed (%s); falling back to %s/%s',
+        redactSecrets(detail),
+        config.provider,
+        config.model,
+      )
+    }
+  }
+  if (typeof llm.resolveModelInfo !== 'function') return config
   try {
     const modelInfo = await llm.resolveModelInfo(config.provider, config.model, signal)
     if (options.isClosed()) return config
@@ -167,13 +253,16 @@ export function installPendingReasoningRestore(agent: Agent, baseline: Downgrade
   const offRequest = agent.ctx.on('agent/request', async ({ agent: reqAgent }, next): Promise<LlmCallConfig> => {
     const config = await next()
     if (disposed || reqAgent !== agent) return config
-    if (config.provider !== baseline.provider || config.model !== baseline.model) {
+    const expectedProvider = baseline.activeProvider ?? baseline.provider
+    const expectedModel = baseline.activeModel ?? baseline.model
+    if (config.provider !== expectedProvider || config.model !== expectedModel) {
       dispose()
       return config
     }
     if (config.reasoningEffort !== baseline.loweredEffort) return config
-    if (baseline.explicitEffort !== undefined) return { ...config, reasoningEffort: baseline.explicitEffort }
-    const { reasoningEffort: _lowered, ...withoutLoweredEffort } = config
+    const restoredBase: LlmCallConfig = { ...config, provider: baseline.provider, model: baseline.model }
+    if (baseline.explicitEffort !== undefined) return { ...restoredBase, reasoningEffort: baseline.explicitEffort }
+    const { reasoningEffort: _lowered, ...withoutLoweredEffort } = restoredBase
     return withoutLoweredEffort
   }, { prepend: true })
   let restoringSelfAppend = false

@@ -234,7 +234,14 @@ describe('single-dial config/credential dedup, instruction skip, and TTS OK stat
     expect(sky.res.statusCode).toBe(200)
     expect(JSON.parse(sky.bodyText())).toMatchObject({ skydive: true, shareScreen: false })
     expect(sockets.at(-1)?.sessionUpdate).toMatchObject({
-      session: { modalities: ['text', 'audio'], tools: [{ function: { name: 'voice_delegate_task' } }, { function: { name: 'voice_end_call' } }] },
+      session: {
+        modalities: ['text', 'audio'],
+        tools: [
+          { function: { name: 'voice_delegate_task' } },
+          { function: { name: 'desktop_quick_action' } },
+          { function: { name: 'voice_end_call' } },
+        ],
+      },
     })
     expect((await readStoredProviderConfig()).transportMode).toBe('asr-tts')
     const normal = await dial({})

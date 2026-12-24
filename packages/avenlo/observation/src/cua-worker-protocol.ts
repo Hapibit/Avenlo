@@ -373,6 +373,16 @@ const WORKER_PASSWORD_ROLE_RE = /password|securetext/iu
 const WORKER_PASSWORD_LABEL_RE = /password|passcode|pin|密码|口令|密钥/iu
 const asStr = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
 
+/** Create a FIFO promise queue ensuring queued async tasks never overlap. */
+export function createSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
+  let tail: Promise<unknown> = Promise.resolve()
+  return <T>(task: () => Promise<T>): Promise<T> => {
+    const run = tail.then(task, task)
+    tail = run.then(() => undefined, () => undefined)
+    return run
+  }
+}
+
 /**
  * Parse a 64-bit OS window handle string or safe integer into a native `bigint`.
  * @param value - Candidate window handle value.

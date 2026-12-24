@@ -12,7 +12,7 @@ export const MAX_ORGANIZE_USER_RULES = 64
 const MAX_PATTERN_LENGTH = 128
 const MAX_KEYWORD_LENGTH = 64
 const MAX_EXTENSION_LENGTH = 24
-const WINDOWS_RESERVED_NAME_RE = /^(?:con|conin\$|conout\$|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/iu
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 const VALID_EXTENSION_BARE_RE = /^[a-z0-9][a-z0-9_+-]*$/u
 const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 
@@ -77,15 +77,6 @@ export interface PetOrganizePreviewSkipItem {
 export type PetOrganizePreviewItem = PetOrganizePreviewMoveItem | PetOrganizePreviewSkipItem
 
 /**
- * Check whether a string contains any ASCII control characters (`0x00..0x1f` or `0x7f`).
- * @param value - Input string to inspect.
- * @returns `true` if `value` contains at least one ASCII control character.
- */
-export function hasOrganizerControlChars(value: string): boolean {
-  return hasAsciiControl(value)
-}
-
-/**
  * Validate and trim an organizer semantic category folder name, rejecting path traversal,
  * illegal filesystem characters, control characters, and Windows reserved device names.
  * @param category - Candidate category folder name.
@@ -96,7 +87,7 @@ export function sanitizeCategoryName(category: string): string {
   if (
     trimmed.length === 0
     || trimmed.length > 48
-    || hasOrganizerControlChars(trimmed)
+    || hasAsciiControl(trimmed)
     || /[<>:"/\\|?*]/u.test(trimmed)
     || trimmed === '.'
     || trimmed === '..'
@@ -119,7 +110,7 @@ function trySanitizeCategoryName(category: unknown): string | undefined {
 
 function normalizeExtensionKey(rawExt: string): string | undefined {
   const trimmed = rawExt.trim().toLowerCase()
-  if (trimmed.length === 0 || hasOrganizerControlChars(trimmed)) return undefined
+  if (trimmed.length === 0 || hasAsciiControl(trimmed)) return undefined
   const bare = trimmed.startsWith('.') ? trimmed.slice(1) : trimmed
   if (
     bare.length === 0
@@ -137,7 +128,7 @@ function normalizeExclusionPattern(rawPattern: unknown): string | undefined {
   if (
     trimmed.length === 0
     || trimmed.length > MAX_PATTERN_LENGTH
-    || hasOrganizerControlChars(trimmed)
+    || hasAsciiControl(trimmed)
   ) {
     return undefined
   }
@@ -201,7 +192,7 @@ export function normalizeOrganizeUserRules(
       if (
         keyword.length === 0
         || keyword.length > MAX_KEYWORD_LENGTH
-        || hasOrganizerControlChars(keyword)
+        || hasAsciiControl(keyword)
       ) {
         continue
       }

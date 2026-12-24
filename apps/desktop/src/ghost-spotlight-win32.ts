@@ -5,9 +5,9 @@
 import type { BrowserWindow, Rectangle } from 'electron'
 import {
   convertPhysicalRectToDip,
-  loadWin32Koffi,
   type PhysicalToDipScreenApi,
-} from './pet-window.ts'
+} from './pet-window-win32.ts'
+import { loadWin32Koffi } from './win32-koffi.ts'
 import { reportDesktopMainFallback } from './pet-ipc.ts'
 import {
   SPOTLIGHT_MIN_HEIGHT,
@@ -107,7 +107,22 @@ function resolveWin32StyleApi(
   }
 }
 
-function readWindowHandleBigInt(window: SpotlightWindowLike): bigint | undefined {
+export interface Win32NativeHandleWindowLike {
+  getNativeWindowHandle?(): Buffer
+}
+
+export interface Win32ToolWindowStyleOptions {
+  readonly loadKoffi?: typeof loadWin32Koffi
+  readonly platform?: NodeJS.Platform
+  readonly arch?: string
+  readonly hasExplicitLoader?: boolean
+}
+
+export interface NonActivatingWin32OverlayStyleOptions extends Win32ToolWindowStyleOptions {
+  readonly clickThrough?: boolean
+}
+
+function readWindowHandleBigInt(window: Win32NativeHandleWindowLike): bigint | undefined {
   if (typeof window.getNativeWindowHandle !== 'function') return undefined
   try {
     const buf = window.getNativeWindowHandle()
@@ -122,16 +137,18 @@ function readWindowHandleBigInt(window: SpotlightWindowLike): bigint | undefined
 }
 
 /**
- * Apply Win32 `WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` to a Spotlight HWND
- * via `loadWin32Koffi()`.
+ * Apply ONLY Win32 `WS_EX_TOOLWINDOW` (`0x80`) via `SetWindowLongPtrW(GWL_EXSTYLE)` +
+ * `SetWindowPos(SWP_FRAMECHANGED)` without touching `WS_EX_NOACTIVATE`, `WS_EX_TRANSPARENT`,
+ * or `WS_EX_LAYERED` so focusable transparent overlays never leak into Alt+Tab or Win+Tab.
  */
-export function applySpotlightWin32Styles(
-  window: SpotlightWindowLike,
-  loadKoffiFn: typeof loadWin32Koffi = loadWin32Koffi,
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-  hasExplicitLoader = false,
+export function applyWin32ToolWindowStyle(
+  window: Win32NativeHandleWindowLike,
+  options: Win32ToolWindowStyleOptions = {},
 ): boolean {
+  const loadKoffiFn = options.loadKoffi ?? loadWin32Koffi
+  const hasExplicitLoader = options.hasExplicitLoader ?? (options.loadKoffi !== undefined)
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
   const api = resolveWin32StyleApi(loadKoffiFn, platform, arch, hasExplicitLoader)
   if (api === null) return false
   const hwnd = readWindowHandleBigInt(window)
@@ -139,8 +156,50 @@ export function applySpotlightWin32Styles(
   try {
     const currentRaw = api.getWindowLongPtr(hwnd, GWL_EXSTYLE)
     const current = typeof currentRaw === 'bigint' ? currentRaw : BigInt(currentRaw)
-    const desired = current | BigInt(WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
-    api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(desired & 0xffffffffn) : desired)
+    const desired = current | BigInt(WS_EX_TOOLWINDOW)
+    api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(BigInt.asIntN(32, desired)) : desired)
+    api.setWindowPos(
+      hwnd,
+      0n,
+      0,
+      0,
+      0,
+      0,
+      SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    )
+    return true
+  } catch (error: unknown) {
+    reportDesktopMainFallback('pet-win32-toolwindow', error, true)
+    return false
+  }
+}
+
+/**
+ * Apply Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (and optionally `WS_EX_TRANSPARENT` when
+ * `clickThrough: true`) via `SetWindowLongPtrW(GWL_EXSTYLE)` + `SetWindowPos(SWP_FRAMECHANGED)`
+ * so desktop overlays never steal foreground focus or appear in the taskbar/Alt-Tab switcher.
+ */
+export function applyNonActivatingWin32OverlayStyles(
+  window: Win32NativeHandleWindowLike,
+  options: NonActivatingWin32OverlayStyleOptions = {},
+): boolean {
+  const loadKoffiFn = options.loadKoffi ?? loadWin32Koffi
+  const hasExplicitLoader = options.hasExplicitLoader ?? (options.loadKoffi !== undefined)
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  const api = resolveWin32StyleApi(loadKoffiFn, platform, arch, hasExplicitLoader)
+  if (api === null) return false
+  const hwnd = readWindowHandleBigInt(window)
+  if (hwnd === undefined || hwnd === 0n) return false
+  try {
+    const currentRaw = api.getWindowLongPtr(hwnd, GWL_EXSTYLE)
+    const current = typeof currentRaw === 'bigint' ? currentRaw : BigInt(currentRaw)
+    const baseMask = BigInt(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    const transparentBit = BigInt(WS_EX_TRANSPARENT)
+    const desired = options.clickThrough === true
+      ? (current | baseMask | transparentBit)
+      : ((current | baseMask) & ~transparentBit)
+    api.setWindowLongPtr(hwnd, GWL_EXSTYLE, arch === 'ia32' ? Number(BigInt.asIntN(32, desired)) : desired)
     api.setWindowPos(
       hwnd,
       0n,
@@ -155,6 +214,26 @@ export function applySpotlightWin32Styles(
     reportDesktopMainFallback('spotlight-win32-exstyle', error, true)
     return false
   }
+}
+
+/**
+ * Apply Win32 `WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` to a Spotlight HWND
+ * via `loadWin32Koffi()`.
+ */
+export function applySpotlightWin32Styles(
+  window: SpotlightWindowLike,
+  loadKoffiFn: typeof loadWin32Koffi = loadWin32Koffi,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  hasExplicitLoader = false,
+): boolean {
+  return applyNonActivatingWin32OverlayStyles(window, {
+    clickThrough: true,
+    loadKoffi: loadKoffiFn,
+    platform,
+    arch,
+    hasExplicitLoader,
+  })
 }
 
 /**
@@ -199,6 +278,7 @@ export function computeSpotlightPhysicalBounds(
     readonly dipToScreenPoint?: (point: { x: number; y: number }) => { x: number; y: number }
   },
   win: BrowserWindow | null,
+  precomputedDipTarget?: Rectangle,
 ): Rectangle {
   if (typeof screenApi.dipToScreenPoint === 'function') {
     try {
@@ -228,7 +308,7 @@ export function computeSpotlightPhysicalBounds(
   const safeH = Math.max(1, Math.round(physicalRect.h))
   const safeX = Math.round(physicalRect.x)
   const safeY = Math.round(physicalRect.y)
-  const dipTarget = convertPhysicalRectToDip(
+  const dipTarget = precomputedDipTarget ?? convertPhysicalRectToDip(
     { left: safeX, top: safeY, right: safeX + safeW, bottom: safeY + safeH },
     screenApi,
     win,

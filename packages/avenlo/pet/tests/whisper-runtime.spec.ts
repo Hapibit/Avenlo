@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -8,7 +8,9 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, StreamChunk, UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload } from '../src/store-runtime-views.ts'
 import type { PetId } from '../src/types.ts'
 
 class Adapter extends LlmAdapter {
@@ -31,7 +33,7 @@ class Adapter extends LlmAdapter {
 const cleanup: (() => Promise<void>)[] = []
 const legacy = brandString<PetId>('avenlo-pet')
 const signal = () => new AbortController().signal
-afterEach(async () => { vi.restoreAllMocks(); for (const dispose of cleanup.splice(0).reverse()) await dispose() })
+afterEach(async () => { vi.restoreAllMocks(); for (const dispose of cleanup.splice(0).reverse()) await dispose(); closeAllPetCoreDbs() })
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-whisper-runtime-'))
@@ -45,7 +47,7 @@ async function fixture() {
   const adapter = new Adapter(); ctx.llm.registerAdapter(['whisper-fixture'], adapter)
   const loop = await mountAgentLoopTestHarness(ctx)
   const agent = await loop.create(SessionId('whisper-root'), { provider: 'whisper-fixture', model: 'whisper-fixture' })
-  const path = join(root, 'pet.json'), store = await PetStore.open(path)
+  const path = join(root, 'avenlo-core.sqlite'), store = await PetStore.open(path)
   cleanup.push(() => store.close())
   const listeners = [
     ctx.on('agent/inbox/claimed', ({ agent: source, message, turn }) => { store.observeWhisperClaim(source, message, turn) }, { global: true }),
@@ -83,7 +85,7 @@ function hold(adapter: Adapter): { started: Promise<void>; release(): void } {
 }
 
 it('publishes one completed original-session reply to the requested pet without writing a second history', async () => {
-  const h = await fixture(), before = await readFile(h.path)
+  const h = await fixture(), before = readPetStatePayload(openPetCoreDb(h.path))
   h.adapter.replies.push('合成碎碎念')
   let notices = 0
   const off = h.store.subscribePet(h.second, () => { if (h.store.whisperFor(h.second) !== null) notices++ })
@@ -99,7 +101,7 @@ it('publishes one completed original-session reply to the requested pet without 
   const end = h.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')!
   h.store.observeWhisperSessionEvent(h.agent.session, end)
   expect(notices).toBe(1)
-  expect(await readFile(h.path)).toEqual(before)
+  expect(readPetStatePayload(openPetCoreDb(h.path))).toBe(before)
   off()
 })
 
@@ -233,11 +235,11 @@ it('does not revive a request when another store hides and shows the pet before 
   cleanup.push(() => second.close())
   let releaseRefresh!: () => void
   const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve })
-  const rawRefresh: unknown = Reflect.get(h.store, 'refreshFromDisk')
-  if (typeof rawRefresh !== 'function') throw new Error('missing refreshFromDisk')
+  const rawRefresh: unknown = Reflect.get(h.store, 'refreshFromDb')
+  if (typeof rawRefresh !== 'function') throw new Error('missing refreshFromDb')
   const originalRefresh = (currentSignal: AbortSignal): Promise<void> =>
     Promise.resolve(Reflect.apply(rawRefresh, h.store, [currentSignal]))
-  Reflect.set(h.store, 'refreshFromDisk', async (currentSignal: AbortSignal) => {
+  Reflect.set(h.store, 'refreshFromDb', async (currentSignal: AbortSignal) => {
     await refreshGate
     await originalRefresh(currentSignal)
   })
@@ -247,13 +249,13 @@ it('does not revive a request when another store hides and shows the pet before 
     await second.configureFor(legacy, { enabled: false }, second.viewFor(legacy).revision, signal())
     await second.configureFor(legacy, { enabled: true }, second.viewFor(legacy).revision, signal())
     expect(() => h.store.whisperFor(legacy)).toThrow(/stale/i)
-    const hooked: unknown = Reflect.get(h.store, 'refreshFromDisk')
-    if (typeof hooked !== 'function') throw new Error('missing hooked refreshFromDisk')
+    const hooked: unknown = Reflect.get(h.store, 'refreshFromDb')
+    if (typeof hooked !== 'function') throw new Error('missing hooked refreshFromDb')
     const refresh = Promise.resolve(Reflect.apply(hooked, h.store, [signal()]))
     releaseRefresh()
     await refresh
   } finally {
-    Reflect.set(h.store, 'refreshFromDisk', rawRefresh)
+    Reflect.set(h.store, 'refreshFromDb', rawRefresh)
     releaseRefresh()
     gate.release()
   }

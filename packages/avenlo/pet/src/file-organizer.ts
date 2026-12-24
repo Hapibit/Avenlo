@@ -4,28 +4,33 @@
  */
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync } from 'node:fs'
 import { lstat, mkdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, normalize } from 'node:path'
-import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import type { StatementSync } from 'node:sqlite'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { z } from 'zod'
-import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import { openPetCoreDb, PetCoreDb } from './core-db-client.ts'
+import { isAbortFailure, reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import type { AvenloCoreDbPort } from './service-contracts.ts'
 import {
   assertSafeCategoryDestDir,
+  assertSafeRestoreDirRealPath,
   assertSafeWarehouseRealPath,
   atomicSafeMoveFile,
   isUncOrDevicePath,
+  resolveSafeParentBackedSourcePath,
   resolveSafeSourceRealPath,
   validateExplicitWarehouseDir,
+  type AtomicSafeMoveFsOps,
 } from './file-organizer-security.ts'
 import {
   PET_ORGANIZE_CATEGORIES,
   classifySniffedFile,
   resolveOrganizeTarget,
+  sniffFilenameOnly,
   sniffLocalFile,
 } from './file-organizer-sniff.ts'
-import { isSensitiveCredentialPath } from './shared.ts'
+import { hasAsciiControl, isRecord, isSensitiveCredentialPath } from './shared.ts'
 import type {
   PetFileSniffResult,
   PetListOrganizedEntriesRequest,
@@ -34,7 +39,6 @@ import type {
 } from './types.ts'
 import {
   findMatchingOrganizeExclusion,
-  hasOrganizerControlChars,
   normalizeOrganizeUserRules,
   sanitizeCategoryName,
   type NormalizedOrganizeUserRules,
@@ -42,11 +46,22 @@ import {
   type PetOrganizeSkipReason,
   type PetOrganizeUserRules,
 } from './file-organizer-rules.ts'
+import {
+  DEFAULT_PET_WAREHOUSE_FOLDER_NAME,
+  WindowsDesktopEnvironment,
+  isWindowsCloudPlaceholder,
+  resolveDefaultWarehouseDir,
+  resolveDefaultWarehouseDirSync,
+  type CloudPlaceholderDetector,
+  type WindowsKnownFolderResolverOptions,
+} from './windows-known-folders.ts'
 
 export {
   PET_ORGANIZE_CATEGORIES,
   classifySniffedFile,
+  resolveDefaultWarehouseDir,
   resolveOrganizeTarget,
+  sniffFilenameOnly,
   sniffLocalFile,
 }
 
@@ -61,8 +76,8 @@ export type {
   PetOrganizeUserRules,
 } from './file-organizer-rules.ts'
 
-/** Default repository directory created under the user's Documents folder. */
-export const DEFAULT_PET_WAREHOUSE_DIR_NAME = 'Avenlo大肥鱼仓库'
+/** Default warehouse folder name created inside the owner's UTF-8 resolved Windows MyDocuments or Documents directory. */
+export const DEFAULT_PET_WAREHOUSE_DIR_NAME = DEFAULT_PET_WAREHOUSE_FOLDER_NAME
 
 const MAX_ORGANIZE_FILE_BYTES = 512 * 1024 * 1024
 const DEFAULT_ORGANIZED_ENTRIES_LIMIT = 50
@@ -103,11 +118,70 @@ function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
 
 /**
  * Resolve the default warehouse root directory under the owner's Documents folder.
- * @param homeDirectory - Optional user home directory override (defaults to `os.homedir()`).
+ * Uses an explicit `homeDirectory` override when supplied, or the resolved Windows `MyDocuments`
+ * folder when cached, falling back to `join(homedir(), 'Documents', 'Avenlo大肥鱼仓库')`.
+ * @param homeDirectory - Optional user home directory override.
  * @returns Absolute path to the default pet warehouse folder.
  */
-export function defaultPetWarehouseDir(homeDirectory = homedir()): string {
-  return join(homeDirectory, 'Documents', DEFAULT_PET_WAREHOUSE_DIR_NAME)
+export function defaultPetWarehouseDir(homeDirectory?: string, env?: WindowsDesktopEnvironment): string {
+  return resolveDefaultWarehouseDirSync(homeDirectory, isRestrictedOrganizerPath, env)
+}
+
+/**
+ * Asynchronously resolve the default warehouse root under the owner's real `MyDocuments` folder
+ * (honoring Windows OneDrive / UTF-8 KnownFolder redirection with restricted-path validation).
+ */
+export function resolvePetDefaultWarehouseDir(
+  options?: AbortSignal | WindowsKnownFolderResolverOptions,
+  env?: WindowsDesktopEnvironment,
+): Promise<string> {
+  return resolveDefaultWarehouseDir(options, isRestrictedOrganizerPath, env)
+}
+
+/**
+ * Batch-warm an instance's Windows cloud-placeholder attribute cache across candidate paths in a
+ * single non-hydrating PowerShell probe so dry-run previews and batch moves avoid per-file cold starts.
+ */
+export async function warmWindowsCloudPlaceholderCache(
+  rawPaths: readonly string[],
+  signal?: AbortSignal,
+  env?: WindowsDesktopEnvironment,
+): Promise<void> {
+  signal?.throwIfAborted()
+  const platform = env?.platform ?? process.platform
+  if (platform !== 'win32' || rawPaths.length === 0 || env === undefined) return
+  const validPaths: string[] = []
+  const seen = new Set<string>()
+  for (const rawPath of rawPaths) {
+    const candidate = typeof rawPath === 'string' ? rawPath.trim() : ''
+    if (!candidate || hasAsciiControl(candidate) || isUncOrDevicePath(candidate) || !isAbsolute(candidate)) {
+      continue
+    }
+    const key = pathDedupKey(candidate)
+    if (seen.has(key) || classifyRestrictedPath(candidate) !== undefined) continue
+    seen.add(key)
+    validPaths.push(candidate)
+  }
+  if (validPaths.length === 0) return
+  const statEntries = await Promise.all(
+    validPaths.map(async (filePath) => {
+      try {
+        const st = await lstat(filePath)
+        return st.isFile() && !st.isSymbolicLink()
+          ? { filePath, hint: { size: st.size, mtimeMs: st.mtimeMs } }
+          : undefined
+      } catch {
+        return undefined
+      }
+    }),
+  )
+  signal?.throwIfAborted()
+  const regularFiles = statEntries.filter(
+    (entry): entry is { readonly filePath: string; readonly hint: { readonly size: number; readonly mtimeMs: number } } =>
+      entry !== undefined,
+  )
+  if (regularFiles.length === 0) return
+  await Promise.all(regularFiles.map(entry => env.isCloudPlaceholder(entry.filePath, entry.hint, signal)))
 }
 
 export function classifyRestrictedPath(filePath: string): 'restricted' | 'transient' | undefined {
@@ -174,28 +248,31 @@ export async function resolveNonOverwritingDest(
   return fallbackPath
 }
 
-async function safeMoveFile(srcPath: string, destDir: string, preferredName: string): Promise<string> {
+async function safeMoveFile(
+  srcPath: string,
+  destDir: string,
+  preferredName: string,
+  moveOps?: AtomicSafeMoveFsOps,
+): Promise<string> {
   if (isUncOrDevicePath(srcPath) || isUncOrDevicePath(destDir)) {
     throw new Error('pet: invalid UNC or device path')
   }
-  return atomicSafeMoveFile(srcPath, destDir, preferredName)
+  return atomicSafeMoveFile(srcPath, destDir, preferredName, moveOps)
 }
 
 const ORGANIZER_CLEANUP_CODES = new Set(['ENOENT'])
 
-function closeOrganizerDbBestEffort(db: DatabaseSync): void {
-  try {
-    db.close()
-  } catch (error: unknown) {
-    if (error instanceof Error && /not open|closed/iu.test(error.message)) return
-    reportPetUnexpectedFallback('organizer-db-close', error)
-  }
-}
-
-async function revertOrganizedMoveBestEffort(sourcePath: string, targetDir: string, targetName: string): Promise<void> {
-  await safeMoveFile(sourcePath, targetDir, targetName).catch((error: unknown) => {
-    reportPetUnexpectedFallback('organizer-rollback-move', error, ORGANIZER_CLEANUP_CODES)
-  })
+async function revertOrganizedMoveBestEffort(
+  sourcePath: string,
+  targetDir: string,
+  targetName: string,
+  moveOps?: AtomicSafeMoveFsOps,
+): Promise<void> {
+  await assertSafeRestoreDirRealPath(targetDir, isRestrictedOrganizerPath)
+    .then(safeDir => safeMoveFile(sourcePath, safeDir, targetName, moveOps))
+    .catch((error: unknown) => {
+      reportPetUnexpectedFallback('organizer-rollback-move', error, ORGANIZER_CLEANUP_CODES)
+    })
 }
 
 export function sameDirectory(leftDir: string, rightDir: string): boolean {
@@ -269,15 +346,25 @@ function skipCandidate(
   return { kind: 'skip', sourcePath, reason, previewDetail, batchFailureReason }
 }
 
+export interface EvaluateOrganizeCandidateExtraOptions {
+  readonly isCloudPlaceholder?: CloudPlaceholderDetector | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly env?: WindowsDesktopEnvironment | undefined
+}
+
 export async function evaluateOrganizeCandidate(
   rawPath: string,
   warehouseRoot: string,
   normalizedRules: NormalizedOrganizeUserRules,
   seenBatchPaths: Set<string>,
   realWarehouseRoot?: string,
+  extraOptions?: EvaluateOrganizeCandidateExtraOptions,
+  env?: WindowsDesktopEnvironment,
 ): Promise<CandidateEvaluation> {
+  extraOptions?.signal?.throwIfAborted()
+  const effectiveEnv = env ?? extraOptions?.env
   const candidate = typeof rawPath === 'string' ? rawPath.trim() : ''
-  if (!candidate || hasOrganizerControlChars(candidate) || isUncOrDevicePath(candidate) || !isAbsolute(candidate)) {
+  if (!candidate || hasAsciiControl(candidate) || isUncOrDevicePath(candidate) || !isAbsolute(candidate)) {
     return skipCandidate(candidate || '(empty)', 'invalid-path', '仅支持本地有效绝对路径文件')
   }
   const dedupKey = pathDedupKey(candidate)
@@ -307,16 +394,55 @@ export async function evaluateOrganizeCandidate(
   if (!initialStat.isFile() || initialStat.isSymbolicLink()) {
     return skipCandidate(candidate, 'not-a-file', '仅支持普通本地文件，不直接移动文件夹或符号链接')
   }
+  const parentCheck = await resolveSafeParentBackedSourcePath(candidate, classifyRestrictedPath)
+  if (!parentCheck.ok) {
+    const batchReason = parentCheck.reason === 'restricted' || parentCheck.reason === 'transient'
+      ? '安全策略拦截敏感凭据、密钥或系统/临时文件' : parentCheck.detail
+    return skipCandidate(candidate, parentCheck.reason, parentCheck.detail, batchReason)
+  }
+  if (initialStat.size > MAX_ORGANIZE_FILE_BYTES) {
+    return skipCandidate(candidate, 'too-large', '文件超过 512 MiB 整理上限')
+  }
+  const initialId = captureIdentity(initialStat)
+
+  const detector: CloudPlaceholderDetector = extraOptions?.isCloudPlaceholder
+    ?? ((fp, hint, sig) => isWindowsCloudPlaceholder(fp, hint, sig, effectiveEnv))
+  let cloudPlaceholder = false
+  try {
+    cloudPlaceholder = await detector(
+      candidate,
+      { size: initialId.size, mtimeMs: initialId.mtimeMs },
+      extraOptions?.signal,
+    )
+  } catch (detectorErr: unknown) {
+    extraOptions?.signal?.throwIfAborted()
+    if (
+      (extraOptions?.signal !== undefined && isAbortFailure(detectorErr, extraOptions.signal))
+      || (detectorErr instanceof Error && detectorErr.name === 'AbortError')
+    ) {
+      throw detectorErr
+    }
+    reportPetUnexpectedFallback('organizer-cloud-placeholder-detect', detectorErr)
+    if ((effectiveEnv?.platform ?? process.platform) === 'win32') cloudPlaceholder = true
+  }
+  extraOptions?.signal?.throwIfAborted()
+  if (cloudPlaceholder) {
+    const metadataSniff = sniffFilenameOnly(candidate, initialId.size)
+    const predicted = resolveOrganizeTarget(metadataSniff, normalizedRules)
+    return skipCandidate(
+      candidate,
+      'transient',
+      `云端仅在线占位文件（cloud-placeholder，按文件名识别为「${predicted.category}」），未触发下载，已跳过整理`,
+      `cloud-placeholder: 云端仅在线占位文件（按文件名识别为「${predicted.category}」），为避免触发下载或云端误删已跳过移动`,
+    )
+  }
+
   const safeReal = await resolveSafeSourceRealPath(candidate, classifyRestrictedPath)
   if (!safeReal.ok) {
     const batchReason = safeReal.reason === 'restricted' || safeReal.reason === 'transient'
       ? '安全策略拦截敏感凭据、密钥或系统/临时文件' : safeReal.detail
     return skipCandidate(candidate, safeReal.reason, safeReal.detail, batchReason)
   }
-  if (initialStat.size > MAX_ORGANIZE_FILE_BYTES) {
-    return skipCandidate(candidate, 'too-large', '文件超过 512 MiB 整理上限')
-  }
-  const initialId = captureIdentity(initialStat)
 
   let sniff: PetFileSniffResult
   try {
@@ -368,34 +494,70 @@ export async function evaluateOrganizeCandidate(
 
 /** Configuration options for {@link PetFileOrganizer}. */
 export interface PetFileOrganizerOptions {
-  readonly dbPath: string
+  readonly dbPath?: string
+  readonly coreDb?: PetCoreDb | AvenloCoreDbPort
   readonly defaultWarehouseDir?: string
+  readonly resolveDefaultWarehouseDir?: (signal?: AbortSignal) => Promise<string>
+  readonly isCloudPlaceholder?: CloudPlaceholderDetector
+  readonly env?: WindowsDesktopEnvironment
+  readonly moveOps?: AtomicSafeMoveFsOps
   readonly openInExplorer?: (filePath: string) => void
 }
 
 const StoredRowSchema = z.object({
-  entry_id: z.string(),
-  pet_id: z.string(),
+  id: z.string(),
+  batch_id: z.string(),
   source_path: z.string(),
-  target_path: z.string(),
-  file_name: z.string(),
+  dest_path: z.string(),
   category: z.string(),
-  reason: z.string(),
-  dev: z.string(),
-  ino: z.string(),
-  size: z.number(),
-  mtime_ms: z.number(),
+  file_name: z.string(),
+  size_bytes: z.number(),
+  sha256: z.string().nullable(),
+  organized_at: z.number(),
   status: z.string(),
-  created_at: z.number(),
-  updated_at: z.number(),
+  undone_at: z.number().nullable(),
+  error: z.string().nullable(),
 })
 
 type StoredRow = z.infer<typeof StoredRowSchema>
 
+interface OrganizedEntryMeta {
+  readonly petId?: string
+  readonly reason?: string
+  readonly createdAt?: number
+  readonly updatedAt?: number
+  readonly dev?: string
+  readonly ino?: string
+  readonly mtimeMs?: number
+}
+
+function parseEntryMeta(raw: string | null): OrganizedEntryMeta {
+  if (raw === null || !raw.startsWith('{')) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isRecord(parsed)) return {}
+    return {
+      ...(typeof parsed['petId'] === 'string' ? { petId: parsed['petId'] } : {}),
+      ...(typeof parsed['reason'] === 'string' ? { reason: parsed['reason'] } : {}),
+      ...(typeof parsed['createdAt'] === 'number' && Number.isFinite(parsed['createdAt']) ? { createdAt: parsed['createdAt'] } : {}),
+      ...(typeof parsed['updatedAt'] === 'number' && Number.isFinite(parsed['updatedAt']) ? { updatedAt: parsed['updatedAt'] } : {}),
+      ...(typeof parsed['dev'] === 'string' ? { dev: parsed['dev'] } : {}),
+      ...(typeof parsed['ino'] === 'string' ? { ino: parsed['ino'] } : {}),
+      ...(typeof parsed['mtimeMs'] === 'number' && Number.isFinite(parsed['mtimeMs']) ? { mtimeMs: parsed['mtimeMs'] } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
+function serializeEntryMeta(meta: OrganizedEntryMeta): string {
+  return JSON.stringify(meta)
+}
+
 function parseStoredRow(raw: unknown): StoredRow {
-  if (typeof raw !== 'object' || raw === null) throw new Error('pet: invalid organized_entries row')
+  if (typeof raw !== 'object' || raw === null) throw new Error('pet: invalid pet_organized_entries row')
   const parsed = StoredRowSchema.safeParse(raw)
-  if (!parsed.success) throw new Error('pet: corrupted organized_entries row')
+  if (!parsed.success) throw new Error('pet: corrupted pet_organized_entries row')
   return parsed.data
 }
 
@@ -405,33 +567,42 @@ function parseOptionalStoredRow(raw: unknown): StoredRow | undefined {
 
 function rowToEntry(row: StoredRow): PetOrganizedEntry {
   const status: PetOrganizedEntry['status'] = row.status === 'refiled' || row.status === 'undone' ? row.status : 'moved'
+  const meta = parseEntryMeta(row.sha256)
   return {
-    entryId: row.entry_id,
-    petId: row.pet_id,
+    entryId: row.id,
+    petId: meta.petId ?? row.batch_id,
     sourcePath: row.source_path,
-    targetPath: row.target_path,
+    targetPath: row.dest_path,
     fileName: row.file_name,
     category: row.category,
-    reason: row.reason,
+    reason: meta.reason ?? '',
     status,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: meta.createdAt ?? row.organized_at,
+    updatedAt: meta.updatedAt ?? row.undone_at ?? row.organized_at,
   }
 }
 
 /**
- * Owns reversible local file organization into categorized warehouse folders backed by `node:sqlite`.
+ * Owns reversible local file organization into categorized warehouse folders backed by `avenlo-core.sqlite`.
  */
 export class PetFileOrganizer {
-  private db: DatabaseSync | undefined
+  private readonly coreDb: PetCoreDb
+  private readonly ownsDb: boolean
   private closed = false
-  private readonly stmtCache = new Map<string, StatementSync>()
   private opQueue: Promise<unknown> = Promise.resolve()
-  private readonly fallbackWarehouseDir: string
+  private readonly explicitDefaultWarehouseDir: string | undefined
+  private resolvedFallbackWarehouseDir: string | undefined
+  private readonly desktopEnv: WindowsDesktopEnvironment
   private readonly openExplorer: (filePath: string) => void
 
-  constructor(private readonly options: PetFileOrganizerOptions) {
-    this.fallbackWarehouseDir = options.defaultWarehouseDir ?? defaultPetWarehouseDir()
+  constructor(private readonly options: PetFileOrganizerOptions = {}) {
+    this.ownsDb = options.coreDb === undefined
+    this.coreDb = options.coreDb !== undefined
+      ? openPetCoreDb(options.coreDb)
+      : openPetCoreDb(options.dbPath ?? dshHomePath('avenlo', 'avenlo-core.sqlite'))
+    this.explicitDefaultWarehouseDir = options.defaultWarehouseDir
+    this.resolvedFallbackWarehouseDir = options.defaultWarehouseDir
+    this.desktopEnv = options.env ?? new WindowsDesktopEnvironment()
     this.openExplorer = options.openInExplorer ?? defaultOpenInExplorer
   }
 
@@ -456,61 +627,8 @@ export class PetFileOrganizer {
     return run
   }
 
-  private prepareCached(db: DatabaseSync, sql: string): StatementSync {
-    this.assertOpen()
-    if (db !== this.db) {
-      return db.prepare(sql)
-    }
-    let stmt = this.stmtCache.get(sql)
-    if (stmt === undefined) {
-      stmt = db.prepare(sql)
-      this.stmtCache.set(sql, stmt)
-    }
-    return stmt
-  }
-
-  private ensureDb(): DatabaseSync {
-    this.assertOpen()
-    if (this.db !== undefined) return this.db
-    if (this.options.dbPath !== ':memory:') {
-      mkdirSync(dirname(this.options.dbPath), { recursive: true })
-    }
-    const db = new DatabaseSync(this.options.dbPath)
-    try {
-      db.exec(`
-        PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
-        CREATE TABLE IF NOT EXISTS organized_entries (
-          entry_id TEXT PRIMARY KEY,
-          pet_id TEXT NOT NULL,
-          source_path TEXT NOT NULL,
-          target_path TEXT NOT NULL,
-          file_name TEXT NOT NULL,
-          category TEXT NOT NULL,
-          reason TEXT NOT NULL,
-          dev TEXT NOT NULL,
-          ino TEXT NOT NULL,
-          size INTEGER NOT NULL,
-          mtime_ms REAL NOT NULL,
-          status TEXT NOT NULL,
-          created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_organized_updated ON organized_entries(updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_organized_updated_order ON organized_entries(updated_at DESC, created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_organized_status_updated ON organized_entries(status, updated_at DESC, created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_organized_pet_status_updated ON organized_entries(pet_id, status, updated_at DESC, created_at DESC);
-      `)
-    } catch (err) {
-      closeOrganizerDbBestEffort(db)
-      throw err
-    }
-    this.db = db
-    return db
-  }
-
   /**
-   * Resolve effective warehouse root path for a given pet setting.
+   * Resolve effective warehouse root path synchronously for a given pet setting.
    * @param overrideDir - Optional custom absolute warehouse directory configured by the owner.
    * @returns Validated normalized warehouse root path.
    */
@@ -518,7 +636,31 @@ export class PetFileOrganizer {
     if (overrideDir !== undefined) {
       return validateExplicitWarehouseDir(overrideDir, isRestrictedOrganizerPath)
     }
-    return normalize(this.fallbackWarehouseDir)
+    return normalize(this.resolvedFallbackWarehouseDir ?? defaultPetWarehouseDir(undefined, this.desktopEnv))
+  }
+
+  /**
+   * Resolve effective warehouse root path asynchronously, querying Windows KnownFolder (`MyDocuments`)
+   * with UTF-8 output when no explicit warehouse override or constructor default was configured.
+   */
+  async resolveWarehouseRootAsync(overrideDir?: string, signal?: AbortSignal): Promise<string> {
+    if (overrideDir !== undefined) {
+      return validateExplicitWarehouseDir(overrideDir, isRestrictedOrganizerPath)
+    }
+    if (this.explicitDefaultWarehouseDir !== undefined) {
+      return normalize(this.explicitDefaultWarehouseDir)
+    }
+    if (this.resolvedFallbackWarehouseDir !== undefined) {
+      return normalize(this.resolvedFallbackWarehouseDir)
+    }
+    const customResolver = this.options.resolveDefaultWarehouseDir
+    const resolved = customResolver !== undefined
+      ? await customResolver(signal)
+      : await resolvePetDefaultWarehouseDir(signal, this.desktopEnv)
+    if (signal?.aborted !== true) {
+      this.resolvedFallbackWarehouseDir = resolved
+    }
+    return normalize(resolved)
   }
 
   /**
@@ -541,14 +683,19 @@ export class PetFileOrganizer {
     options: {
       readonly warehouseDir?: string
       readonly rules?: PetOrganizeUserRules
+      readonly isCloudPlaceholder?: CloudPlaceholderDetector
       readonly signal?: AbortSignal
     } = {},
   ): Promise<readonly PetOrganizePreviewItem[]> {
     return this.withLock(async () => {
       options.signal?.throwIfAborted()
-      const warehouseRoot = this.resolveWarehouseRoot(options.warehouseDir)
+      const warehouseRoot = await this.resolveWarehouseRootAsync(options.warehouseDir, options.signal)
       const realWarehouseRoot = await assertSafeWarehouseRealPath(warehouseRoot, isRestrictedOrganizerPath)
       const normalizedRules = normalizeOrganizeUserRules(options.rules)
+      const cloudDetector = options.isCloudPlaceholder ?? this.options.isCloudPlaceholder
+      if (cloudDetector === undefined) {
+        await warmWindowsCloudPlaceholderCache(rawPaths, options.signal, this.desktopEnv)
+      }
 
       const items: PetOrganizePreviewItem[] = []
       const seenBatchPaths = new Set<string>()
@@ -556,7 +703,14 @@ export class PetFileOrganizer {
 
       for (const rawPath of rawPaths) {
         options.signal?.throwIfAborted()
-        const evaluated = await evaluateOrganizeCandidate(rawPath, warehouseRoot, normalizedRules, seenBatchPaths, realWarehouseRoot)
+        const evaluated = await evaluateOrganizeCandidate(
+          rawPath,
+          warehouseRoot,
+          normalizedRules,
+          seenBatchPaths,
+          realWarehouseRoot,
+          { isCloudPlaceholder: cloudDetector, signal: options.signal, env: this.desktopEnv },
+        )
         if (evaluated.kind === 'duplicate') continue
         if (evaluated.kind === 'skip') {
           items.push({
@@ -599,33 +753,37 @@ export class PetFileOrganizer {
       readonly warehouseDir?: string
       readonly signal?: AbortSignal
       readonly rules?: PetOrganizeUserRules
+      readonly isCloudPlaceholder?: CloudPlaceholderDetector
     } = {},
   ): Promise<PetOrganizeBatchResult> {
     return this.withLock(async () => {
       options.signal?.throwIfAborted()
-      if (this.options.dbPath !== ':memory:') {
-        await mkdir(dirname(this.options.dbPath), { recursive: true })
-      }
-      const db = this.ensureDb()
-      const warehouseRoot = this.resolveWarehouseRoot(options.warehouseDir)
+      this.assertOpen()
+      const warehouseRoot = await this.resolveWarehouseRootAsync(options.warehouseDir, options.signal)
       const realWarehouseRoot = await assertSafeWarehouseRealPath(warehouseRoot, isRestrictedOrganizerPath)
       await mkdir(realWarehouseRoot, { recursive: true })
       const normalizedRules = normalizeOrganizeUserRules(options.rules)
+      const cloudDetector = options.isCloudPlaceholder ?? this.options.isCloudPlaceholder
+      if (cloudDetector === undefined) {
+        await warmWindowsCloudPlaceholderCache(rawPaths, options.signal, this.desktopEnv)
+      }
 
       const entries: PetOrganizedEntry[] = []
       const failed: Array<{ readonly path: string; readonly reason: string }> = []
       const seenBatchPaths = new Set<string>()
-      const pendingInserts: Array<{
-        readonly entry: PetOrganizedEntry
-        readonly finalId: ReturnType<typeof captureIdentity>
-        readonly candidate: string
-        readonly destPath: string
-      }> = []
       const petId = options.petId?.trim() || 'avenlo-pet'
 
       for (const rawPath of rawPaths) {
         options.signal?.throwIfAborted()
-        const evaluated = await evaluateOrganizeCandidate(rawPath, warehouseRoot, normalizedRules, seenBatchPaths, realWarehouseRoot)
+        this.assertOpen()
+        const evaluated = await evaluateOrganizeCandidate(
+          rawPath,
+          warehouseRoot,
+          normalizedRules,
+          seenBatchPaths,
+          realWarehouseRoot,
+          { isCloudPlaceholder: cloudDetector, signal: options.signal, env: this.desktopEnv },
+        )
         if (evaluated.kind === 'duplicate') continue
         if (evaluated.kind === 'skip') {
           failed.push({ path: evaluated.sourcePath, reason: evaluated.batchFailureReason })
@@ -639,8 +797,11 @@ export class PetFileOrganizer {
             realWarehouseRoot,
             isRestrictedOrganizerPath,
           )
-          destPath = await safeMoveFile(candidate, safeDestDir, basename(candidate))
+          options.signal?.throwIfAborted()
+          this.assertOpen()
+          destPath = await safeMoveFile(candidate, safeDestDir, basename(candidate), this.options.moveOps)
         } catch (err) {
+          if (options.signal?.aborted === true || this.closed) throw err
           failed.push({ path: candidate, reason: err instanceof Error ? err.message : '移动文件失败' })
           continue
         }
@@ -648,9 +809,8 @@ export class PetFileOrganizer {
         const finalStat = await lstat(destPath).catch(() => evaluated.latestStat)
         const finalId = captureIdentity(finalStat)
         const now = Date.now()
-        const entryId = `org-${randomUUID()}`
         const entry: PetOrganizedEntry = {
-          entryId,
+          entryId: `org-${randomUUID()}`,
           petId,
           sourcePath: candidate,
           targetPath: destPath,
@@ -661,56 +821,31 @@ export class PetFileOrganizer {
           createdAt: now,
           updatedAt: now,
         }
-        pendingInserts.push({ entry, finalId, candidate, destPath })
-      }
-
-      if (pendingInserts.length > 0) {
-        const insertStmt = this.prepareCached(db, `
-          INSERT INTO organized_entries
-            (entry_id, pet_id, source_path, target_path, file_name, category, reason, dev, ino, size, mtime_ms, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        let batchCommitted = false
+        const metaJson = serializeEntryMeta({
+          petId: entry.petId,
+          reason: entry.reason,
+          createdAt: entry.createdAt,
+          updatedAt: entry.updatedAt,
+          dev: finalId.dev,
+          ino: finalId.ino,
+          mtimeMs: finalId.mtimeMs,
+        })
         try {
-          db.exec('BEGIN IMMEDIATE')
-          for (const item of pendingInserts) {
-            const { entry, finalId } = item
-            insertStmt.run(
-              entry.entryId, entry.petId, entry.sourcePath, entry.targetPath, entry.fileName,
-              entry.category, entry.reason, finalId.dev, finalId.ino, finalId.size, finalId.mtimeMs,
-              entry.status, entry.createdAt, entry.updatedAt,
+          this.coreDb.withImmediateTx((_db, prepare) => {
+            prepare(`
+              INSERT INTO pet_organized_entries
+                (id, batch_id, source_path, dest_path, category, file_name, size_bytes, sha256, organized_at, status, undone_at, error)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+            `).run(
+              entry.entryId, entry.petId, entry.sourcePath, entry.targetPath, entry.category,
+              entry.fileName, finalId.size, metaJson, entry.createdAt, entry.status,
             )
-          }
-          db.exec('COMMIT')
-          batchCommitted = true
-          for (const item of pendingInserts) {
-            entries.push(item.entry)
-          }
-        } catch {
-          try {
-            db.exec('ROLLBACK')
-          } catch (rollbackErr: unknown) {
-            if (!(rollbackErr instanceof Error && /no transaction/iu.test(rollbackErr.message))) {
-              reportPetUnexpectedFallback('organizer-sqlite-rollback', rollbackErr)
-            }
-          }
-        }
-
-        if (!batchCommitted) {
-          for (const item of pendingInserts) {
-            const { entry, finalId, candidate, destPath } = item
-            try {
-              insertStmt.run(
-                entry.entryId, entry.petId, entry.sourcePath, entry.targetPath, entry.fileName,
-                entry.category, entry.reason, finalId.dev, finalId.ino, finalId.size, finalId.mtimeMs,
-                entry.status, entry.createdAt, entry.updatedAt,
-              )
-              entries.push(entry)
-            } catch (dbErr) {
-              await revertOrganizedMoveBestEffort(destPath, dirname(candidate), basename(candidate))
-              failed.push({ path: candidate, reason: dbErr instanceof Error ? dbErr.message : '写入归档账本失败' })
-            }
-          }
+          })
+          entries.push(entry)
+        } catch (dbErr) {
+          await revertOrganizedMoveBestEffort(destPath, dirname(candidate), basename(candidate), this.options.moveOps)
+          if (this.closed) throw dbErr
+          failed.push({ path: candidate, reason: dbErr instanceof Error ? dbErr.message : '写入归档账本失败' })
         }
       }
 
@@ -747,20 +882,23 @@ export class PetFileOrganizer {
         readonly warehouseRoot?: string
         readonly preferredName: string
       }
-      readonly updateRow: (db: DatabaseSync, row: StoredRow, nextTarget: string, now: number) => void
+      readonly updateRow: (prepare: (sql: string) => StatementSync, row: StoredRow, nextTarget: string, now: number) => void
     },
   ): Promise<PetOrganizedEntry> {
     return this.withLock(async () => {
       options.signal?.throwIfAborted()
-      const db = this.ensureDb()
-      const row = parseOptionalStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
+      this.assertOpen()
+      const row = this.coreDb.withRead(
+        (_db, prepare) => parseOptionalStoredRow(prepare('SELECT * FROM pet_organized_entries WHERE id = ?').get(entryId)),
+        undefined,
+      )
       if (row === undefined) throw new Error('pet: 未找到该归档记录')
       if (row.status === 'undone') return options.onUndone(row)
-      const currentStat = await lstat(row.target_path).catch(() => undefined)
+      const currentStat = await lstat(row.dest_path).catch(() => undefined)
       if (currentStat === undefined || !currentStat.isFile() || currentStat.isSymbolicLink()) {
         throw new Error(options.missingFileError)
       }
-      const safeSource = await resolveSafeSourceRealPath(row.target_path, classifyRestrictedPath)
+      const safeSource = await resolveSafeSourceRealPath(row.dest_path, classifyRestrictedPath)
       if (!safeSource.ok) throw new Error(safeSource.detail)
       const { moved, destDir, warehouseRoot, preferredName } = options.resolveTarget(row)
       let safeDestDir = destDir
@@ -773,17 +911,28 @@ export class PetFileOrganizer {
             isRestrictedOrganizerPath,
           )
         } else {
-          safeDestDir = await assertSafeWarehouseRealPath(destDir, isRestrictedOrganizerPath)
+          safeDestDir = await assertSafeRestoreDirRealPath(destDir, isRestrictedOrganizerPath)
         }
       }
-      const nextTarget = moved ? await safeMoveFile(row.target_path, safeDestDir, preferredName) : row.target_path
+      const nextTarget = moved
+        ? await safeMoveFile(row.dest_path, safeDestDir, preferredName, this.options.moveOps)
+        : row.dest_path
       try {
-        options.updateRow(db, row, nextTarget, Date.now())
+        return this.coreDb.withImmediateTx((_db, prepare) => {
+          options.updateRow(prepare, row, nextTarget, Date.now())
+          return rowToEntry(parseStoredRow(prepare('SELECT * FROM pet_organized_entries WHERE id = ?').get(entryId)))
+        })
       } catch (dbErr) {
-        if (moved) await revertOrganizedMoveBestEffort(nextTarget, dirname(row.target_path), basename(row.target_path))
+        if (moved) {
+          await revertOrganizedMoveBestEffort(
+            nextTarget,
+            dirname(row.dest_path),
+            basename(row.dest_path),
+            this.options.moveOps,
+          )
+        }
         throw dbErr
       }
-      return rowToEntry(parseStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId)))
     })
   }
 
@@ -805,20 +954,23 @@ export class PetFileOrganizer {
       missingFileError: 'pet: 原归档文件已不在仓库目标位置',
       onUndone: () => { throw new Error('pet: 该文件已撤回原位，无法改放') },
       resolveTarget: (row) => {
-        const root = options.warehouseDir ? this.resolveWarehouseRoot(options.warehouseDir) : dirname(dirname(row.target_path))
+        const root = options.warehouseDir ? this.resolveWarehouseRoot(options.warehouseDir) : dirname(dirname(row.dest_path))
         const destDir = join(root, cleanCategory)
         return {
-          moved: !sameDirectory(dirname(row.target_path), destDir),
+          moved: !sameDirectory(dirname(row.dest_path), destDir),
           destDir,
           warehouseRoot: root,
           preferredName: row.file_name,
         }
       },
-      updateRow: (db, _row, nextTarget, now) => {
-        this.prepareCached(db, `
-          UPDATE organized_entries SET target_path = ?, file_name = ?, category = ?, status = 'refiled', updated_at = ?
-          WHERE entry_id = ?
-        `).run(nextTarget, basename(nextTarget), cleanCategory, now, entryId)
+      updateRow: (prepare, row, nextTarget, now) => {
+        const meta = parseEntryMeta(row.sha256)
+        const nextMeta = serializeEntryMeta({ ...meta, createdAt: meta.createdAt ?? row.organized_at, updatedAt: now })
+        prepare(`
+          UPDATE pet_organized_entries
+          SET dest_path = ?, file_name = ?, category = ?, status = 'refiled', organized_at = ?, sha256 = ?
+          WHERE id = ?
+        `).run(nextTarget, basename(nextTarget), cleanCategory, now, nextMeta, entryId)
       },
     })
   }
@@ -835,10 +987,14 @@ export class PetFileOrganizer {
       missingFileError: 'pet: 待撤回文件已不在当前仓库位置',
       onUndone: rowToEntry,
       resolveTarget: row => ({ moved: true, destDir: dirname(row.source_path), preferredName: basename(row.source_path) }),
-      updateRow: (db, _row, restoredPath, now) => {
-        this.prepareCached(db, `
-          UPDATE organized_entries SET target_path = ?, file_name = ?, status = 'undone', updated_at = ? WHERE entry_id = ?
-        `).run(restoredPath, basename(restoredPath), now, entryId)
+      updateRow: (prepare, row, restoredPath, now) => {
+        const meta = parseEntryMeta(row.sha256)
+        const nextMeta = serializeEntryMeta({ ...meta, createdAt: meta.createdAt ?? row.organized_at, updatedAt: now })
+        prepare(`
+          UPDATE pet_organized_entries
+          SET dest_path = ?, file_name = ?, status = 'undone', organized_at = ?, undone_at = ?, sha256 = ?
+          WHERE id = ?
+        `).run(restoredPath, basename(restoredPath), now, now, nextMeta, entryId)
       },
     })
   }
@@ -852,14 +1008,17 @@ export class PetFileOrganizer {
   async openEntryInExplorer(entryId: string, signal?: AbortSignal): Promise<PetOrganizedEntry> {
     return this.withLock(async () => {
       signal?.throwIfAborted()
-      const db = this.ensureDb()
-      const row = parseOptionalStoredRow(this.prepareCached(db, 'SELECT * FROM organized_entries WHERE entry_id = ?').get(entryId))
+      this.assertOpen()
+      const row = this.coreDb.withRead(
+        (_db, prepare) => parseOptionalStoredRow(prepare('SELECT * FROM pet_organized_entries WHERE id = ?').get(entryId)),
+        undefined,
+      )
       if (row === undefined) throw new Error('pet: 未找到该归档记录')
-      const currentStat = await lstat(row.target_path).catch(() => undefined)
+      const currentStat = await lstat(row.dest_path).catch(() => undefined)
       if (currentStat === undefined || !currentStat.isFile()) {
         throw new Error('pet: 目标文件已不存在，无法打开定位')
       }
-      this.openExplorer(row.target_path)
+      this.openExplorer(row.dest_path)
       return rowToEntry(row)
     })
   }
@@ -870,10 +1029,14 @@ export class PetFileOrganizer {
    * @returns Newest-first list of organized entries.
    */
   listRecentEntries(limit = 20): readonly PetOrganizedEntry[] {
-    const db = this.ensureDb()
+    this.assertOpen()
     const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)))
-    const rows = this.prepareCached(db, 'SELECT * FROM organized_entries ORDER BY updated_at DESC LIMIT ?').all(safeLimit).map(parseStoredRow)
-    return rows.map(rowToEntry)
+    return this.coreDb.withRead((_db, prepare) => (
+      prepare('SELECT * FROM pet_organized_entries ORDER BY organized_at DESC, rowid DESC LIMIT ?')
+        .all(safeLimit)
+        .map(parseStoredRow)
+        .map(rowToEntry)
+    ), [])
   }
 
   /**
@@ -890,30 +1053,11 @@ export class PetFileOrganizer {
       throw new Error('pet: invalid organize entry status filter')
     }
     const category = options?.category?.trim()
-    if (category !== undefined && category.length > 0 && hasOrganizerControlChars(category)) {
+    if (category !== undefined && category.length > 0 && hasAsciiControl(category)) {
       return []
     }
 
-    let db: DatabaseSync
-    let temporaryReadOnly = false
-    if (this.db !== undefined) {
-      db = this.db
-    } else {
-      if (this.options.dbPath === ':memory:' || !existsSync(this.options.dbPath)) {
-        return []
-      }
-      db = new DatabaseSync(this.options.dbPath, { readOnly: true })
-      temporaryReadOnly = true
-    }
-
-    try {
-      if (temporaryReadOnly) {
-        const table = db.prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'organized_entries'",
-        ).get()
-        if (table === undefined) return []
-      }
-
+    return this.coreDb.withRead((_db, prepare) => {
       const conditions: string[] = []
       const params: Array<string | number> = []
       if (rawStatus === 'moved') {
@@ -927,20 +1071,14 @@ export class PetFileOrganizer {
       }
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
       params.push(safeLimit)
-      const sql = `SELECT * FROM organized_entries ${whereClause} ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT ?`
-      return db.prepare(sql).all(...params).map(parseStoredRow).map(rowToEntry)
-    } finally {
-      if (temporaryReadOnly) closeOrganizerDbBestEffort(db)
-    }
+      const sql = `SELECT * FROM pet_organized_entries ${whereClause} ORDER BY organized_at DESC, rowid DESC LIMIT ?`
+      return prepare(sql).all(...params).map(parseStoredRow).map(rowToEntry)
+    }, [])
   }
 
   /** Close underlying SQLite database handle cleanly on plugin unload. */
   close(): void {
     this.closed = true
-    this.stmtCache.clear()
-    if (this.db !== undefined) {
-      closeOrganizerDbBestEffort(this.db)
-      this.db = undefined
-    }
+    if (this.ownsDb) this.coreDb.close()
   }
 }

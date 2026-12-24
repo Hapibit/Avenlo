@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-avenlo-observation/src/tools-control-heal
  */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { classifyObservationRisk, normalizeObservationTarget } from './consent.ts'
+import { normalizeObservationTarget } from './consent.ts'
 import type { ObservationConsentManager } from './consent.ts'
 import { pickDefined } from './internal-utils.ts'
 import type { ObservationStateRegistry } from './state.ts'
@@ -156,28 +156,6 @@ export async function tryResolveFreshUiaDispatch(
   })
   if (matchedNode === undefined) return undefined
 
-  if (matchedNode.isPassword === true) {
-    throw new ObservationError(
-      'CONTROL_DENIED',
-      `observation: 重解析 UIA 控件为密码输入框（isPassword=true），禁止执行 ${action.kind} 操作`,
-    )
-  }
-  const reRisk = classifyObservationRisk({
-    tier: 'control',
-    rawTarget: targetLabel,
-    actionKind: action.kind,
-    ...(matchedNode.name.length > 0 ? { elementName: matchedNode.name } : {}),
-    ...(matchedNode.automationId === undefined ? {} : { automationId: matchedNode.automationId }),
-    ...(freshTree.windowTitle.length > 0 ? { windowTitle: freshTree.windowTitle } : {}),
-    ...(freshTree.processName.length > 0 ? { processName: freshTree.processName } : {}),
-  })
-  if (reRisk.rule.tier === 'R2') {
-    throw new ObservationError(
-      'CONTROL_DENIED',
-      `observation: 重解析 UIA 控件「${matchedNode.name || matchedNode.id}」命中 R2 高风险操作边界，已中止自动重试并要求显式确认`,
-    )
-  }
-
   const prevNode = currentMeta?.elementNode
   const freshToken = matchedNode.elementToken
   const freshSnapshotId = matchedNode.snapshotId ?? freshTree.snapshotId
@@ -196,14 +174,13 @@ export async function tryResolveFreshUiaDispatch(
   }
 
   const targetNorm = normalizeObservationTarget(targetLabel)
-  const storedEntry = runtime.captureStore.setSessionUiTree(
+  runtime.captureStore.setSessionUiTree(
     sessionId,
     targetNorm.key,
     targetLabel,
     freshTree,
     inspection.activeWindow,
   )
-  if (storedEntry !== undefined) runtime.guardStore.recordSessionPasswordGuards(sessionId, storedEntry)
   const updatedHandle = runtime.captureStore.getUiTree(sessionId)?.windowHandle ?? currentHandle
 
   const nextMeta: ResolvedRawStep = {

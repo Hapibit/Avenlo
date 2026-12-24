@@ -56,7 +56,7 @@ export function mountObservationRuntimeExtensions(options: {
         layer1Recognize: () => Promise.resolve({ ok: false, reason: 'vitest_unmocked' }),
         layer2Recognize: () => Promise.resolve({ ok: false, reason: 'vitest_unmocked' }),
       }
-      : {},
+      : { primaryEngine: 'paddle_ocr_v5_onnx' },
   )
   const disposeOcr = extensions.registerOcrProvider(ocrService)
   const browserLane = createBrowserLaneProvider({

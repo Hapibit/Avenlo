@@ -367,24 +367,16 @@ describe('Win32 Fast Mouse Engine (SendInput binary layout, virtual desktop, tra
     const lastCall = mock.calls.at(-1)
     expect(lastCall?.events.some(e => (e.dwFlags & MOUSEEVENTF_LEFTUP) !== 0)).toBe(true)
 
-    // Also verify kill-switch corner_slam during instant batch releases right button cleanly.
+    // Mouse SendInput packets default dwExtraInfo to AVENLO_INPUT_MARKER so WM_INPUT filters AI self-input.
     const ks = new KillSwitchCoordinator({ virtualBounds: { left: 0, top: 0, width: 1920, height: 1080 } })
-    const dragMock = createMockWin32MouseFfi({
-      initialCursor: { x: 300, y: 300 },
-      onSendInput: (_idx, events) => {
-        if (events.some(e => (e.dwFlags & MOUSEEVENTF_RIGHTDOWN) !== 0)) {
-          dragMock.setCursorPos({ x: 0, y: 0 })
-        }
-      },
-    })
+    const dragMock = createMockWin32MouseFfi({ initialCursor: { x: 300, y: 300 } })
     const ksRes = await executeFastMouseBatch(
       [{ kind: 'drag', x: 300, y: 300, toX: 600, toY: 600, button: 'right' }],
       dragMock.ffi,
       { speedProfile: 'instant', killSwitch: ks },
     )
-    expect(ksRes.aborted).toBe(true)
-    expect(ksRes.abortReason).toBe('corner_slam')
-    expect(dragMock.calls.at(-1)?.events.some(e => (e.dwFlags & MOUSEEVENTF_RIGHTUP) !== 0)).toBe(true)
+    expect(ksRes.aborted).toBe(false)
+    expect(dragMock.calls.every(c => c.events.every(e => e.dwExtraInfo === 0x4156_4e4cn))).toBe(true)
 
     // Short SendInput (UIPI / desktop locked) fails loudly with CONTROL_DENIED.
     const uipiMock = createMockWin32MouseFfi({ returnShortCountOnCall: 0 })
@@ -714,7 +706,7 @@ describe('Win32 Fast Mouse Engine (SendInput binary layout, virtual desktop, tra
     expect(res.finalPos).toEqual({ x: -1888, y: 460 })
     // Re-snapped once after cross-DPI drift.
     expect(setCursorCalls).toEqual([{ x: -1888, y: 460 }, { x: -1888, y: 460 }])
-    // Never emitted MOVE|ABSOLUTE|VIRTUALDESK (which triggers win32k mixed-DPI coordinate warp).
+    // Skips redundant quantized MOVE|ABSOLUTE|VIRTUALDESK after double-snapped SetCursorPos; emits pure LEFTDOWN/LEFTUP with 12ms dwell.
     expect(sendCalls).toHaveLength(2)
     expect(sendCalls[0]?.[0]).toMatchObject({ dx: 0, dy: 0, dwFlags: MOUSEEVENTF_LEFTDOWN })
     expect(sendCalls[1]?.[0]).toMatchObject({ dx: 0, dy: 0, dwFlags: MOUSEEVENTF_LEFTUP })

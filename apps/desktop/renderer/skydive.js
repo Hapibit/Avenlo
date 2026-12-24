@@ -70,6 +70,7 @@ function render() {
   else voice.setAttribute('aria-pressed', String(muted))
   voice.disabled = !sessionId || busy || voicePhase === 'connecting' || (Boolean(warning) && (muted || offline))
   stop.hidden = !sessionId || !(task || warning)
+  stop.disabled = Boolean(busy)
   exit.disabled = false
   renderLevel()
 
@@ -106,18 +107,41 @@ async function act(type) {
   if (issue) { issue = ''; render() }
   try {
     if (await bridge.input(type === 'voice' || type === 'stop' ? { type, sessionId } : { type })) return
-  } catch {
+  } catch (error) {
     // A renderer restart may disconnect the owner before the action can be acknowledged.
+    console.debug('[skydive] input dispatch failed:', error instanceof Error ? error.message : String(error))
   }
   if (sessionId !== state.sessionId) return
   issue = text('操作未确认，请回到 Avenlo 检查', 'Not confirmed. Check Avenlo.')
   render()
 }
 
-stop.onclick = () => { if (!stop.hidden) void act('stop') }
+const interactiveButtons = [stop, voice, exit]
+let hoveringControls = false
+
+function setHoveringControls(next) {
+  if (hoveringControls === next || typeof bridge.hover !== 'function') return
+  hoveringControls = next
+  void bridge.hover(next)
+}
+
+function isPointOverControls(x, y) {
+  return interactiveButtons.some((btn) => {
+    if (!btn || btn.hidden || btn.disabled) return false
+    const rect = btn.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+  })
+}
+
+stop.onclick = () => { if (!stop.hidden && !stop.disabled) void act('stop') }
 voice.onclick = () => { void act('voice') }
 exit.onclick = () => { void act('exit') }
-window.addEventListener('blur', () => { lastEscape = 0 })
+window.addEventListener('mousemove', event => { setHoveringControls(isPointOverControls(event.clientX, event.clientY)) })
+document.documentElement.addEventListener('mouseleave', () => { setHoveringControls(false) })
+window.addEventListener('blur', () => {
+  lastEscape = 0
+  setHoveringControls(false)
+})
 window.addEventListener('keydown', event => {
   if (!state || event.isComposing || event.repeat || event.keyCode === 229) return
   if (event.key === 'Escape') {
@@ -133,12 +157,15 @@ window.addEventListener('keydown', event => {
 })
 const unsubscribe = bridge.subscribe(update)
 function clearHiddenCaption() {
-  if (!document.hidden || !state?.caption) return
+  if (!document.hidden) return
+  setHoveringControls(false)
+  if (!state?.caption) return
   state = { ...state, caption: '' }
   renderCaption()
 }
 document.addEventListener('visibilitychange', clearHiddenCaption)
 window.addEventListener('pagehide', () => {
+  setHoveringControls(false)
   document.removeEventListener('visibilitychange', clearHiddenCaption)
   unsubscribe()
 }, { once: true })

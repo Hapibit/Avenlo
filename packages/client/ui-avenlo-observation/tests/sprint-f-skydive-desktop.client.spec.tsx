@@ -71,4 +71,35 @@ describe('Sprint F Wave F2 useSkydiveDesktop Poteto Regression (P2-Desktop-1)', 
     expect(sync.mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(latestStatus).toEqual({ available: true, shortcut: true })
   })
+
+  it('quantizes voiceLevel to 2 decimals, skips unchanged sync IPC, and holds available=false while satellite is pending', async () => {
+    let listener: ((action: DesktopAction) => void) | undefined
+    const sync = vi.fn(async () => ({ available: true, shortcut: true }))
+    const bridge: SkydiveDesktopBridge = {
+      subscribe: (fn) => { listener = fn; return () => { listener = undefined } },
+      sync,
+    }
+    let latestStatus = { available: false, shortcut: false }
+    function Harness({ state }: { readonly state: DesktopState }) {
+      latestStatus = useSkydiveDesktop(bridge, state, () => {})
+      return null
+    }
+
+    await act(async () => { root.render(<Harness state={{ ...baseState, voiceLevel: 0.201 }} />) })
+    expect(sync).toHaveBeenCalledTimes(1)
+    expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ voiceLevel: 0.2 }))
+    expect(latestStatus.available).toBe(true)
+
+    await act(async () => { root.render(<Harness state={{ ...baseState, voiceLevel: 0.204 }} />) })
+    expect(sync).toHaveBeenCalledTimes(1)
+
+    await act(async () => { root.render(<Harness state={{ ...baseState, voicePhase: 'working', voiceLevel: 0.85 }} />) })
+    expect(sync).toHaveBeenCalledTimes(2)
+    expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ voiceLevel: 0 }))
+
+    await act(async () => { listener?.({ type: 'pending' }) })
+    expect(latestStatus).toEqual({ available: false, shortcut: true })
+    await act(async () => { listener?.({ type: 'ready' }) })
+    expect(latestStatus).toEqual({ available: true, shortcut: true })
+  })
 })

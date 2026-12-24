@@ -3,13 +3,13 @@ import type { PetDesktopApi, PetDesktopAsset, PetDesktopEvent } from '@deepseek-
 import type { PetAsset, PetCompanionState, PetView } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { selectFeedingActionsForTreat, selectPreferredFeedingActions } from './schedule.ts'
-import { zh } from './locales.ts'
 import { randomUUID } from './uuid.ts'
 import { watchPetWithRetry } from './watch-retry.ts'
 import { createPetBridgePlacementController } from './desktop-bridge-placement.ts'
 import { createPetBridgeRequestController } from './desktop-bridge-requests.ts'
 import { createPetBridgeSpeechController, prefillComposerFromExplainDraft } from './desktop-bridge-speech.ts'
 import { createPetBridgeTactileController } from './desktop-bridge-tactile.ts'
+import { createPetBridgeTodoActionsController } from './desktop-bridge-todo-actions.ts'
 import { createPetBridgeVoiceController } from './desktop-bridge-voice.ts'
 import {
   buildCompanionStateCommand,
@@ -121,6 +121,8 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   let softSleeping = false
   let manualBubbleSleep = false
   let panicHidden = false
+  let syncedPanicHidden = false
+  let panicHideSeq = 0
   let lastUserInteractionAt = Date.now()
   let hasActiveVoiceCall = (): boolean => false
   let isEphemeralVoiceActive = (): boolean => false
@@ -143,35 +145,14 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     hasActiveEphemeralVoice: () => isEphemeralVoiceActive(),
   })
 
-  const pendingTodoActions = new Map<string, {
-    readonly id: string
-    readonly text: string
-    readonly updatedAt: number
-    readonly expiresAt: number
-  }>()
-  let pendingTodoSeq = 0
-  const registerTodoOptions = (
-    options: readonly { readonly id: string; readonly text: string; readonly updatedAt: number }[],
-  ): readonly import('@deepseek-ai/dsh-avenlo-pet/types').PetBubbleAction[] => {
-    const now = Date.now()
-    for (const [key, item] of pendingTodoActions.entries()) {
-      if (item.expiresAt <= now) pendingTodoActions.delete(key)
-    }
-    return options.slice(0, 3).map((opt, idx) => {
-      pendingTodoSeq += 1
-      const id = `complete-todo:${String(pendingTodoSeq)}`
-      pendingTodoActions.set(id, {
-        id: opt.id,
-        text: opt.text,
-        updatedAt: opt.updatedAt,
-        expiresAt: now + 90_000,
-      })
-      const clipped = opt.text.length > 14 ? `${opt.text.slice(0, 12)}…` : opt.text
-      const label = t?.('bubbleCompleteTodo', { text: clipped })
-        ?? zh.bubbleCompleteTodo.replace('{text}', clipped)
-      return { id, label, primary: idx === 0 }
-    })
-  }
+  const todoActionsCtrl = createPetBridgeTodoActionsController({
+    desktop,
+    remote,
+    t,
+    lifetimeSignal: lifetime.signal,
+    cancelled,
+    onError,
+  })
 
   const voiceCtrl = createPetBridgeVoiceController({
     petId, desktop, remote, t, sessionFailedText, lifetimeSignal: lifetime.signal,
@@ -179,7 +160,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     getCurrentGeneration: () => view?.renderer.generation,
     stopSpeech: (reason) => { speechCtrl.stopSpeech(reason) },
     markChatReplySeen: (requestId, expiresAt) => { speechCtrl.markChatReplySeen(requestId, expiresAt) },
-    registerTodoOptions,
+    registerTodoOptions: options => todoActionsCtrl.registerTodoOptions(options),
     presentChatReplyBubble: (gen, reqId, text, sid, actions) => {
       speechCtrl.presentChatReplyBubble(gen, reqId, text, sid, actions)
     },
@@ -191,6 +172,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
   const stopWatchingActivity = watchActivity?.(() => {
     speechCtrl.handleActivityChanged()
     notifyVoiceActivityToRenderer()
+    if (petId === undefined && projection?.activated === true && view?.enabled === true && visible !== false) voiceCtrl.syncExternalCall()
   })
 
   const cancelVoiceAndWhisper = (generation?: number): void => {
@@ -331,7 +313,8 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     }
     clearTimeout(old?.startupTimer)
     old?.controller.abort(); projection = undefined
-    commandKey = ''; workKey = ''; behaviorKey = ''; edgePeekKey = ''; windowSupervisorKey = ''; companionStateKey = ''; syncedVoiceCallActive = false
+    commandKey = ''; workKey = ''; behaviorKey = ''; edgePeekKey = ''; windowSupervisorKey = ''; companionStateKey = ''
+    syncedVoiceCallActive = false; syncedPanicHidden = false
     sleeping = undefined; visible = undefined; softSleeping = false; manualBubbleSleep = false
     placementCtrl.reset()
   }
@@ -440,6 +423,19 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     })
   }
   notifyVoiceActivityToRenderer = () => { syncCompanionState() }
+  const syncPanicHidden = (force = false): void => {
+    const item = projection
+    if (cancelled() || item === undefined || !current(item) || !item.activated) return
+    if (!force && panicHidden === syncedPanicHidden) return
+    const hidden = panicHidden
+    const seq = ++panicHideSeq
+    syncedPanicHidden = hidden
+    void desktop.command({ kind: 'panic-hide', generation: item.generation, hidden }).catch((error: unknown) => {
+      if (!current(item) || seq !== panicHideSeq) return
+      if (syncedPanicHidden === hidden) syncedPanicHidden = !hidden
+      onError(error)
+    })
+  }
   const syncCommand = (): void => {
     const item = projection, command = view?.command, appearance = view?.appearance
     if (item === undefined || !current(item) || !item.activated || !view?.renderer.ready
@@ -522,7 +518,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     if ((!frame.enabled && frame.pendingAppearance === null && !discardedCommit) || appearance === null) {
       const previousGeneration = projection?.generation
       const hadProjection = previousGeneration !== undefined
-      if (hadProjection && voiceParticipant !== undefined) void voiceParticipant.leave().catch(onError)
+      if (hadProjection) void (voiceParticipant?.leave() ?? voiceCtrl.disposeCall()).catch(onError)
       cancelProjection()
       if (hadProjection) void desktop.hide(undefined, previousGeneration).catch(fail)
       return
@@ -727,7 +723,11 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         const committed = readCommitted(item)
         if (committed !== undefined) requestActivation(item, committed)
         else {
-          await discard(item)
+          try {
+            await discard(item)
+          } catch (discardError) {
+            console.debug('[ui-avenlo-pet] discard skipped after confirm error:', discardError)
+          }
           fail(error)
         }
       }
@@ -738,11 +738,16 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         || event.requestId !== item.requestId || event.appearanceRevision !== item.revision || item.committed === undefined) return
       item.activated = true
       item.activatedAt = Date.now()
+      syncedPanicHidden = false
+      syncPanicHidden()
       placementCtrl.syncPlacement()
       await markReady(item, item.committed)
       if (!current(item)) return
       if (item.readySession === item.committed.boundSessionId) {
-        if (item.committed.enabled) voiceParticipant?.present?.(event.generation)
+        if (item.committed.enabled) {
+          voiceParticipant?.present?.(event.generation)
+          if (petId === undefined && visible !== false) voiceCtrl.syncExternalCall()
+        }
         voiceParticipant?.resume(event.generation)
       }
       if (!item.committed.enabled) await desktop.hide(undefined, item.generation)
@@ -762,7 +767,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     }
     if (event.type === 'closed') {
       sleeping = true; visible = false; speechCtrl.cancelWhisper()
-      if (voiceParticipant !== undefined) void voiceParticipant.leave(event.generation).catch(onError)
+      void (voiceParticipant?.leave(event.generation) ?? voiceCtrl.disposeCall()).catch(onError)
       cancelProjection()
       await remote.rendererDetached(event.generation, lifetime.signal)
       return
@@ -781,9 +786,20 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
       return
     }
     if (event.type === 'hide-request') {
+      const previousVisible = visible
+      const hideGeneration = event.generation
+      const isStillHidden = (): boolean => visible === false
       visible = false
-      cancelVoiceAndWhisper(event.generation)
-      await remote.configure({ enabled: false }, frame.revision, lifetime.signal)
+      cancelVoiceAndWhisper(hideGeneration)
+      void (voiceParticipant?.leave(hideGeneration) ?? voiceCtrl.disposeCall()).catch(onError)
+      try {
+        await remote.configure({ enabled: false }, frame.revision, lifetime.signal)
+      } catch (error) {
+        if (!cancelled() && projection?.generation === hideGeneration && isStillHidden()) {
+          visible = previousVisible
+        }
+        throw error
+      }
       return
     }
     if (event.type === 'stop-request') {
@@ -831,28 +847,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     }
     if (event.type === 'bubble-action') {
       if (event.actionId.startsWith('complete-todo:')) {
-        const option = pendingTodoActions.get(event.actionId)
-        pendingTodoActions.delete(event.actionId)
-        if (option === undefined || option.expiresAt <= Date.now()) {
-          await desktop.notice({ generation: event.generation, text: '这条待办确认已过期，可以直接跟我说要完成哪条～' }).catch(onError)
-          return
-        }
-        if (remote.updateTodo === undefined) {
-          await desktop.notice({ generation: event.generation, text: '当前待办更新通道暂不可用。' }).catch(onError)
-          return
-        }
-        try {
-          const updated = await remote.updateTodo(option.id, { done: true }, option.updatedAt, lifetime.signal)
-          const msg = updated !== null
-            ? `好耶！「${option.text}」已经帮你勾掉标成已完成啦～`
-            : `待办「${option.text}」刚刚被改过，刷新后再确认试试～`
-          await desktop.notice({ generation: event.generation, text: msg, actionHint: 'celebrate' }).catch(onError)
-        } catch (err) {
-          if (!cancelled()) {
-            await desktop.notice({ generation: event.generation, text: '勾选待办时出了点小状况，请稍后再试～' }).catch(onError)
-            onError(err)
-          }
-        }
+        await todoActionsCtrl.handleCompleteTodoAction(event.actionId, event.generation)
         return
       }
       if (event.actionId === 'dismiss') {
@@ -1220,7 +1215,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
     stopWatchingSession?.()
     stopWatchingActivity?.()
     voiceCtrl.cancelEphemeralVoiceTurn()
-    pendingTodoActions.clear()
+    todoActionsCtrl.clear()
     speechCtrl.dispose()
     lifetime.abort()
     cancelProjection()
@@ -1270,8 +1265,7 @@ export function startPetDesktopBridge(options: PetBridgeOptions): PetBridgeHandl
         cancelVoiceAndWhisper(item?.generation)
         speechCtrl.stopSpeech('panic silence')
       }
-      if (cancelled() || item === undefined || !current(item) || !item.activated) return
-      void desktop.command({ kind: 'panic-hide', generation: item.generation, hidden }).catch(onError)
+      syncPanicHidden(true)
     },
     setCompanionState(nextState) {
       companionState = nextState

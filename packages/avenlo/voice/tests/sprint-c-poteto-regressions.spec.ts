@@ -1,18 +1,16 @@
 /**
  * Sprint C (Poteto Rule 2: RED-before-GREEN) host voice regression suite verifying:
- * - P1-V1: WS Omni `#handleResponseDone` invokes `onProviderResponseEnded`, and pending hangup ignores trailing final ASR
+ * - P1-V1b: pending hangup ignores trailing final ASR so farewell playback completes
  * - P1-V3: Speculative TTS `prepareSpeech` errors do NOT kill an active live call via `events.onError`
  * - P1-V4: `closeSession()` during in-flight `startExclusive()` causes `throwIfTerminated()` to reject instead of returning dead handle
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { WebSocketServer } from 'ws'
-import { AliyunVoiceProvider } from '../src/aliyun/client.ts'
 import { LiveCallRegistry } from '../src/controller.ts'
 import { AliyunSessionVoiceProvider } from '../src/provider/aliyun-asr-tts.ts'
 import type { VoiceProvider, VoiceProviderEvents } from '../src/provider/types.ts'
 import { createTestAgent } from './test-doubles.ts'
 
-describe('Sprint C Host Voice Poteto Regressions (P1-V1, P1-V3, P1-V4)', () => {
+describe('Sprint C Host Voice Poteto Regressions (P1-V1b, P1-V3, P1-V4)', () => {
   const cleanups: Array<() => Promise<void> | void> = []
 
   afterEach(async () => {
@@ -20,60 +18,6 @@ describe('Sprint C Host Voice Poteto Regressions (P1-V1, P1-V3, P1-V4)', () => {
     for (const fn of cleanups.splice(0).reverse()) {
       await fn()
     }
-  })
-
-  it('P1-V1a: AliyunVoiceProvider WS #handleResponseDone emits onProviderResponseEnded', async () => {
-    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
-    await new Promise<void>((resolve) => { wss.once('listening', () => { resolve() }) })
-    cleanups.push(() => new Promise<void>((resolve) => { wss.close(() => { resolve() }) }))
-    const addr = wss.address()
-    const port = typeof addr === 'object' && addr !== null ? addr.port : 0
-    const serverSockets: Array<{ send(data: string): void }> = []
-    wss.on('connection', (ws) => {
-      serverSockets.push(ws)
-      ws.send(JSON.stringify({ type: 'session.created', session: { id: 'sess-v1a' } }))
-      ws.on('message', (raw) => {
-        const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : (typeof raw === 'string' ? raw : '{}')
-        const msg = JSON.parse(text) as { type?: string }
-        if (msg.type === 'session.update') {
-          ws.send(JSON.stringify({ type: 'session.updated', session: { id: 'sess-v1a' } }))
-        }
-      })
-    })
-
-    const provider = new AliyunVoiceProvider(
-      async () => ({ baseUrl: `ws://127.0.0.1:${String(port)}`, apiKey: 'sk-test', model: 'qwen-omni' }),
-      { allowLoopback: true },
-    )
-    const onProviderResponseEnded = vi.fn()
-    const session = await provider.start({
-      sessionId: 'sess-v1a',
-      realtimeSessionId: 'rt-v1a',
-      voice: 'Cherry',
-      instructions: 'hi',
-      signal: new AbortController().signal,
-    }, {
-      onEvent: () => {},
-      onClose: () => {},
-      onProviderResponseEnded,
-    })
-    cleanups.push(() => session.close())
-    await session.connect()
-    await vi.waitFor(() => { expect(serverSockets.length).toBeGreaterThan(0) })
-
-    serverSockets[0]!.send(JSON.stringify({
-      type: 'input_audio_buffer.speech_started',
-      item_id: 'item-farewell-1',
-    }))
-    serverSockets[0]!.send(JSON.stringify({
-      type: 'response.done',
-      response: { id: 'resp-farewell-1', status: 'completed' },
-    }))
-
-    await vi.waitFor(() => {
-      expect(onProviderResponseEnded).toHaveBeenCalledTimes(1)
-    }, { timeout: 300 })
-    expect(onProviderResponseEnded).toHaveBeenCalledWith(false, 'item-farewell-1')
   })
 
   it('P1-V1b: trailing final transcript while hangup is pending does NOT cancel farewell playback', async () => {
@@ -104,7 +48,8 @@ describe('Sprint C Host Voice Poteto Regressions (P1-V1, P1-V3, P1-V4)', () => {
     cleanups.push(() => registry.closeAll())
     await registry.start({ sessionId: built.agent.session.id, voice: 'Cherry' })
 
-    // Trigger Omni end-call hangup while farewell audio is playing
+    // User explicitly requested hangup, then Omni triggers end-call while farewell audio is playing
+    capturedEvents?.onFinalTranscript?.('user-bye-1', '好了，拜拜，挂了吧')
     capturedEvents?.onEndCallRequested?.('call-end-1', 'bye')
     send.mockClear()
     cancelSpeech.mockClear()

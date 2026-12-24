@@ -1,4 +1,5 @@
 import { floatChannelsToPcm16Le } from '../edge-whale-tts.js'
+import { PTT_RELEASE_SILENCE_BYTES } from '../protocol.js'
 import { LiveVoiceError } from '../failure.js'
 import {
   DEFAULT_OPENAI_ASR_MODEL,
@@ -65,8 +66,6 @@ const DEFAULT_SPEECH_RMS_THRESHOLD = 500
 const DEFAULT_SILENCE_COMMIT_MS = 640
 /** 默认触发转写的最小人声字节数（约 10 ms）。 */
 const DEFAULT_MIN_SPEECH_BYTES = 320
-/** 客户端 PTT 松手后控制器注入的 320 ms 全零静音提交帧阈值。 */
-const PTT_SILENCE_FLUSH_BYTES = 10_240
 /** 默认下行 24 kHz PCM16 分片大小（约 400 ms）。 */
 const DEFAULT_TTS_CHUNK_BYTES = 19_200
 
@@ -719,7 +718,7 @@ export class OpenAiCompatibleSessionVoiceProvider implements VoiceProvider {
         const aligned = evenLength === pcm16.length ? pcm16 : pcm16.subarray(0, evenLength)
 
         // Controller injects a 320 ms all-zero frame on PTT release to commit buffered speech immediately.
-        if (speaking && aligned.length >= PTT_SILENCE_FLUSH_BYTES && pcm16Rms(aligned) === 0) {
+        if (speaking && aligned.length >= PTT_RELEASE_SILENCE_BYTES && pcm16Rms(aligned) === 0) {
           appendSpeechSlice(aligned); commitSpeech(); return Promise.resolve()
         }
         for (let offset = 0; offset < aligned.length; offset += VAD_FRAME_BYTES) {

@@ -9,10 +9,14 @@ export type { GhostSpotlightViewState } from '../ghost-spotlight-protocol.ts'
 declare global {
   interface Window {
     __dshSpotlightUpdate?: (state: GhostSpotlightViewState) => void
+    dshSpotlight?: {
+      subscribe(listener: (state: GhostSpotlightViewState) => void): () => void
+    }
   }
 }
 
 let lastRippleSeq: number | undefined
+let pendingRippleRaf = 0
 
 interface SpotlightDomCache {
   readonly root: HTMLElement
@@ -89,6 +93,7 @@ function applyBullseyeState(
     bullseyeEl.style.left = ''
     bullseyeEl.style.top = ''
     if (rippleEl !== null) {
+      if (pendingRippleRaf) { cancelAnimationFrame(pendingRippleRaf); pendingRippleRaf = 0 }
       rippleEl.hidden = true
       rippleEl.classList.remove('is-active')
     }
@@ -102,6 +107,7 @@ function applyBullseyeState(
 
   if (rippleEl === null) return
   if (state.ripple !== true) {
+    if (pendingRippleRaf) { cancelAnimationFrame(pendingRippleRaf); pendingRippleRaf = 0 }
     rippleEl.hidden = true
     rippleEl.classList.remove('is-active')
     return
@@ -110,9 +116,22 @@ function applyBullseyeState(
   rippleEl.hidden = false
   if (state.rippleSeq === undefined || state.rippleSeq !== lastRippleSeq) {
     lastRippleSeq = state.rippleSeq
-    rippleEl.classList.remove('is-active')
-    void rippleEl.offsetWidth
-    rippleEl.classList.add('is-active')
+    const wasActive = rippleEl.classList.contains('is-active')
+    if (!wasActive) {
+      rippleEl.classList.add('is-active')
+    } else if (typeof rippleEl.getAnimations === 'function') {
+      for (const anim of rippleEl.getAnimations()) {
+        anim.currentTime = 0
+        anim.play()
+      }
+    } else {
+      rippleEl.classList.remove('is-active')
+      if (pendingRippleRaf) cancelAnimationFrame(pendingRippleRaf)
+      pendingRippleRaf = requestAnimationFrame(() => {
+        pendingRippleRaf = 0
+        rippleEl.classList.add('is-active')
+      })
+    }
   }
 }
 
@@ -162,8 +181,7 @@ function applyAnnotationOverlay(dom: SpotlightDomCache, state: GhostSpotlightVie
     if (ann.stepNumber !== undefined) {
       pinEl.hidden = false
       pinEl.textContent = String(ann.stepNumber)
-      pinEl.style.left = `${tx + 22}px`
-      pinEl.style.top = `${Math.max(28, ty - 24)}px`
+      pinEl.style.transform = `translate3d(${tx + 22}px, ${Math.max(28, ty - 24)}px, 0) translate(-50%, -50%)`
     } else {
       pinEl.hidden = true
     }
@@ -194,3 +212,10 @@ export function applySpotlightViewState(state: GhostSpotlightViewState): void {
 }
 
 window.__dshSpotlightUpdate = applySpotlightViewState
+const unsubscribeSpotlight = window.dshSpotlight?.subscribe(applySpotlightViewState)
+if (unsubscribeSpotlight !== undefined) {
+  window.addEventListener('pagehide', () => {
+    if (pendingRippleRaf) { cancelAnimationFrame(pendingRippleRaf); pendingRippleRaf = 0 }
+    unsubscribeSpotlight()
+  }, { once: true })
+}

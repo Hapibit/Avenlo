@@ -12,8 +12,9 @@ import {
   type LoadWin32KoffiOptions,
 } from './cua-driver-loader.ts'
 import { ObservationError, toAbortedObservationError } from './types.ts'
-import { waitWithAbortSignal } from './ui-tree-utils.ts'
-import { WIN32_INPUT_SIZE_X64, WIN32_INPUT_SIZE_X86 } from './win32-fast-mouse.ts'
+import { reportObservationUnexpectedFallback, waitWithAbortSignal } from './ui-tree-utils.ts'
+import { AVENLO_INPUT_MARKER, WIN32_INPUT_SIZE_X64, WIN32_INPUT_SIZE_X86 } from './win32-fast-mouse.ts'
+export { AVENLO_INPUT_MARKER }
 
 /** Win32 `INPUT.type` discriminator for keyboard input (`INPUT_KEYBOARD = 1`). */
 export const WIN32_INPUT_KEYBOARD = 1
@@ -23,8 +24,6 @@ export const KEYEVENTF_EXTENDEDKEY = 0x0001
 export const KEYEVENTF_KEYUP = 0x0002
 /** Win32 `KEYEVENTF_UNICODE` flag injecting a UTF-16 code unit via `wScan` with `wVk = 0`. */
 export const KEYEVENTF_UNICODE = 0x0004
-/** Fixed 32-bit `dwExtraInfo` fingerprint (`'AVNL'`) stamping Avenlo-synthesized Win32 inputs. */
-export const AVENLO_INPUT_MARKER = 0x4156_4e4cn
 
 /** Single keyboard event descriptor encoded into a Win32 `KEYBDINPUT` struct. */
 export interface Win32KeyboardEventSpec {
@@ -45,11 +44,24 @@ export interface DecodedWin32KeyboardInput {
   readonly dwExtraInfo: bigint
 }
 
+/** Optional Win32 clipboard seam enabling transactional `Ctrl+V` safe paste for CJK or long text. */
+export interface Win32ClipboardFfi {
+  /** Read current Unicode clipboard text (`null` if empty/non-text, `undefined` if locked/unavailable). */
+  readonly readUnicodeText: () => string | null | undefined
+  /** Write Unicode text onto the clipboard (`true` on success, `false` when locked/blocked). */
+  readonly writeUnicodeText: (text: string) => boolean
+  /** Clear clipboard contents when restoring an initially empty clipboard. */
+  readonly clear?: () => boolean
+  /** Read Win32 `GetClipboardSequenceNumber()` to skip delayed restore if user copied something new. */
+  readonly sequenceNumber?: () => number
+}
+
 /** Minimal injectable Win32 keyboard `SendInput` FFI surface. */
 export interface Win32KeyboardFfi {
   readonly sendInput: (count: number, buffer: Uint8Array, structSize: number) => number
   readonly pointerSize?: 4 | 8
   readonly mapVirtualKey?: (vk: number, mapType: number) => number
+  readonly clipboard?: Win32ClipboardFfi
 }
 
 /** Resolved Win32 virtual key code and extended-key bit. */
@@ -238,6 +250,158 @@ export function decodeWin32KeyboardInput(
   }
 }
 
+const CF_BITMAP = 2
+const CF_DIB = 8
+const CF_UNICODETEXT = 13
+const CF_HDROP = 15
+const GMEM_MOVEABLE = 0x0002
+const CJK_OR_IME_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+/** Minimum codepoint length triggering transactional clipboard paste instead of raw `KEYEVENTF_UNICODE`. */
+export const SAFE_PASTE_MIN_CHARS = 8
+const DEFAULT_SAFE_PASTE_SETTLE_MS = 120
+const PASTE_CTRL_LEAD_MS = 8
+const PASTE_KEY_DWELL_MS = 12
+const PASTE_CTRL_TRAIL_MS = 6
+const UNICODE_FALLBACK_INTER_CHUNK_MS = 4
+const HWND_MESSAGE = -3
+const STATIC_CLASS_UTF16 = new Uint16Array([0x53, 0x54, 0x41, 0x54, 0x49, 0x43, 0])
+
+/** Return `true` when `text` should prefer transactional clipboard paste (`Ctrl+V`) to avoid CJK IME swallowing. */
+export function shouldUseSafeClipboardPaste(text: string): boolean {
+  if (text.length === 0) return false
+  if (CJK_OR_IME_CHAR_RE.test(text)) return true
+  return Array.from(text).length >= SAFE_PASTE_MIN_CHARS
+}
+
+function createWin32ClipboardFfi(
+  koffi: NonNullable<ReturnType<typeof loadWin32KoffiModule>>,
+  user32: ReturnType<NonNullable<ReturnType<typeof loadWin32KoffiModule>>['load']>,
+): Win32ClipboardFfi | undefined {
+  try {
+    const kernel32 = koffi.load('kernel32.dll')
+    const openClipboard = user32.func('OpenClipboard', 'int', ['void*'])
+    const closeClipboard = user32.func('CloseClipboard', 'int', [])
+    const emptyClipboard = user32.func('EmptyClipboard', 'int', [])
+    const countClipboardFormats = user32.func('CountClipboardFormats', 'int', [])
+    const isClipboardFormatAvailable = user32.func('IsClipboardFormatAvailable', 'int', ['uint32'])
+    const getClipboardData = user32.func('GetClipboardData', 'void*', ['uint32'])
+    const setClipboardData = user32.func('SetClipboardData', 'void*', ['uint32', 'void*'])
+    const getClipboardSequenceNumber = user32.func('GetClipboardSequenceNumber', 'uint32', [])
+    const globalAlloc = kernel32.func('GlobalAlloc', 'void*', ['uint32', 'size_t'])
+    const globalLock = kernel32.func('GlobalLock', 'void*', ['void*'])
+    const globalUnlock = kernel32.func('GlobalUnlock', 'int', ['void*'])
+    const globalSize = kernel32.func('GlobalSize', 'size_t', ['void*'])
+    const globalFree = kernel32.func('GlobalFree', 'void*', ['void*'])
+    const rtlMoveMemoryWrite = kernel32.func('RtlMoveMemory', 'void', ['void*', 'const uint8*', 'size_t'])
+    const rtlMoveMemoryRead = kernel32.func('RtlMoveMemory', 'void', ['_Out_ uint8*', 'void*', 'size_t'])
+
+    let ownerHwnd: unknown = null
+    try {
+      const createWindowExW = user32.func('CreateWindowExW', 'void*', [
+        'uint32', 'const uint16*', 'const uint16*', 'uint32',
+        'int32', 'int32', 'int32', 'int32',
+        'intptr', 'void*', 'void*', 'void*',
+      ])
+      const created = createWindowExW(0, STATIC_CLASS_UTF16, null, 0, 0, 0, 0, 0, HWND_MESSAGE, null, null, null)
+      if (created !== null && created !== undefined && created !== 0 && created !== 0n) {
+        ownerHwnd = created
+      }
+    } catch (error: unknown) {
+      console.warn('win32-fast-keyboard: HWND_MESSAGE clipboard owner fallback:', error instanceof Error ? error.message : String(error))
+      ownerHwnd = null
+    }
+
+    const tryOpen = (): boolean => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (Number(openClipboard(ownerHwnd)) !== 0) return true
+      }
+      return false
+    }
+
+    return {
+      readUnicodeText: () => {
+        if (!tryOpen()) return undefined
+        try {
+          if (
+            Number(isClipboardFormatAvailable(CF_DIB)) !== 0
+            || Number(isClipboardFormatAvailable(CF_BITMAP)) !== 0
+            || Number(isClipboardFormatAvailable(CF_HDROP)) !== 0
+          ) {
+            return undefined
+          }
+          if (Number(isClipboardFormatAvailable(CF_UNICODETEXT)) === 0) {
+            return Number(countClipboardFormats()) > 0 ? undefined : null
+          }
+          const handle = getClipboardData(CF_UNICODETEXT)
+          if (!handle) return undefined
+          const byteLen = Number(globalSize(handle))
+          if (!Number.isFinite(byteLen) || byteLen <= 0 || byteLen > 1024 * 1024) return undefined
+          if (byteLen <= 2) return ''
+          const ptr = globalLock(handle)
+          if (!ptr) return undefined
+          try {
+            const raw = Buffer.alloc(byteLen)
+            rtlMoveMemoryRead(raw, ptr, byteLen)
+            let zeroPos = byteLen
+            for (let i = 0; i + 1 < byteLen; i += 2) {
+              if (raw[i] === 0 && raw[i + 1] === 0) { zeroPos = i; break }
+            }
+            return raw.subarray(0, zeroPos).toString('utf16le')
+          } finally {
+            globalUnlock(handle)
+          }
+        } catch {
+          return undefined
+        } finally {
+          closeClipboard()
+        }
+      },
+      writeUnicodeText: (text: string) => {
+        if (!tryOpen()) return false
+        try {
+          if (Number(emptyClipboard()) === 0) return false
+          const utf16 = Buffer.from(`${text}\0`, 'utf16le')
+          const hMem = globalAlloc(GMEM_MOVEABLE, utf16.byteLength)
+          if (!hMem) return false
+          const ptr = globalLock(hMem)
+          if (!ptr) {
+            globalFree(hMem)
+            return false
+          }
+          try {
+            rtlMoveMemoryWrite(ptr, utf16, utf16.byteLength)
+          } finally {
+            globalUnlock(hMem)
+          }
+          if (!setClipboardData(CF_UNICODETEXT, hMem)) {
+            globalFree(hMem)
+            return false
+          }
+          return true
+        } catch {
+          return false
+        } finally {
+          closeClipboard()
+        }
+      },
+      clear: () => {
+        if (!tryOpen()) return false
+        try {
+          return Number(emptyClipboard()) !== 0
+        } catch {
+          return false
+        } finally {
+          closeClipboard()
+        }
+      },
+      sequenceNumber: () => Number(getClipboardSequenceNumber()),
+    }
+  } catch (error: unknown) {
+    reportObservationUnexpectedFallback('win32-fast-keyboard: clipboard FFI init failed', error, 'process')
+    return undefined
+  }
+}
+
 let cachedKeyboardFfi: Win32KeyboardFfi | null | undefined
 
 /**
@@ -266,10 +430,12 @@ export function createWin32KeyboardFfi(
     const rawSendInput = user32.func('SendInput', 'uint32', ['uint32', 'uint8*', 'int'])
     const rawMapVirtualKey = user32.func('MapVirtualKeyW', 'uint32', ['uint32', 'uint32'])
     const pointerSize: 4 | 8 = process.arch === 'ia32' ? 4 : 8
+    const clipboard = createWin32ClipboardFfi(koffi, user32)
     const ffi: Win32KeyboardFfi = {
       pointerSize,
       sendInput: (count, buffer, structSize) => Number(rawSendInput(count, buffer, structSize)),
       mapVirtualKey: (vk, mapType) => Number(rawMapVirtualKey(vk, mapType)),
+      ...(clipboard === undefined ? {} : { clipboard }),
     }
     if (isDefault) cachedKeyboardFfi = ffi
     return ffi
@@ -358,6 +524,9 @@ export function dispatchWin32FastHotkey(keys: readonly string[], ffi?: Win32Keyb
   return sendKeySequence(activeFfi, events.length, buf, structSize)
 }
 
+const TIMED_SINGLE_KEY_DWELL_MS = 4
+const TIMED_CHORD_DWELL_MS = 8
+
 async function dispatchWin32TimedKeys(
   keys: readonly ResolvedWin32VirtualKey[],
   ffi: Win32KeyboardFfi,
@@ -378,6 +547,7 @@ async function dispatchWin32TimedKeys(
     dwExtraInfo: AVENLO_INPUT_MARKER,
   }))
   const downBuf = encodeWin32KeyboardInputs(downEvents, pointerSize)
+  const upBuf = encodeWin32KeyboardInputs(upEvents, pointerSize)
   const sentDown = ffi.sendInput(downEvents.length, downBuf, structSize)
   if (sentDown === 0) return false
   if (sentDown < downEvents.length) {
@@ -385,14 +555,14 @@ async function dispatchWin32TimedKeys(
     ffi.sendInput(sentDown, partialUp, structSize)
     throw new ObservationError('CONTROL_DENIED', '按键序列仅部分送达，已阻止自动重放。请检查前台窗口。')
   }
+  const dwellMs = keys.length === 1 ? TIMED_SINGLE_KEY_DWELL_MS : TIMED_CHORD_DWELL_MS
   try {
     if (signal !== undefined) {
-      await waitWithAbortSignal(14, signal)
+      await waitWithAbortSignal(dwellMs, signal)
     } else {
-      await new Promise<void>((resolve) => { setTimeout(resolve, 14) })
+      await new Promise<void>((resolve) => { setTimeout(resolve, dwellMs) })
     }
   } finally {
-    const upBuf = encodeWin32KeyboardInputs(upEvents, pointerSize)
     ffi.sendInput(upEvents.length, upBuf, structSize)
   }
   return true
@@ -452,22 +622,170 @@ export function encodeWin32UnicodeTextEvents(
   return events
 }
 
+async function sleepPasteDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return
+  if (signal !== undefined) await waitWithAbortSignal(ms, signal)
+  else await new Promise<void>((resolve) => { setTimeout(resolve, ms) })
+}
+
+async function sendClipboardPasteChord(ffi: Win32KeyboardFfi, signal?: AbortSignal, onSent?: () => void): Promise<boolean> {
+  if (signal?.aborted) throw toAbortedObservationError(signal.reason)
+  const lCtrl = resolveWin32VirtualKey('LCtrl')
+  const vKey = resolveWin32VirtualKey('v')
+  if (lCtrl === undefined || vKey === undefined) return false
+  const pointerSize: 4 | 8 = ffi.pointerSize ?? (process.arch === 'ia32' ? 4 : 8)
+  const structSize = pointerSize === 8 ? WIN32_INPUT_SIZE_X64 : WIN32_INPUT_SIZE_X86
+  const ctrlScan = resolveHardwareScanCode(ffi, lCtrl.vk)
+  const vScan = resolveHardwareScanCode(ffi, vKey.vk)
+  const sendOne = (vk: number, scan: number, flags: number): boolean => {
+    const buf = encodeWin32KeyboardInputs([{ vk, scan, dwFlags: flags, dwExtraInfo: AVENLO_INPUT_MARKER }], pointerSize)
+    return ffi.sendInput(1, buf, structSize) === 1
+  }
+  if (!sendOne(lCtrl.vk, ctrlScan, 0)) return false
+  let vDown = false
+  try {
+    await sleepPasteDelay(PASTE_CTRL_LEAD_MS, signal)
+    if (!sendOne(vKey.vk, vScan, 0)) return false
+    vDown = true
+    onSent?.()
+    await sleepPasteDelay(PASTE_KEY_DWELL_MS, signal)
+    sendOne(vKey.vk, vScan, KEYEVENTF_KEYUP)
+    vDown = false
+    await sleepPasteDelay(PASTE_CTRL_TRAIL_MS, signal)
+  } finally {
+    if (vDown) sendOne(vKey.vk, vScan, KEYEVENTF_KEYUP)
+    const ctrlReleased = sendOne(lCtrl.vk, ctrlScan, KEYEVENTF_KEYUP)
+    if (!ctrlReleased && !sendOne(lCtrl.vk, ctrlScan, KEYEVENTF_KEYUP))
+      reportObservationUnexpectedFallback('win32-fast-keyboard: LCtrl key-up failed', new Error('SendInput returned 0'), 'process')
+  }
+  return true
+}
+
+const CLIPBOARD_RESTORE_DELAY_MS = 500
+let pendingClipboardRestore: {
+  readonly timer: ReturnType<typeof setTimeout>
+  readonly clipboard: Win32ClipboardFfi
+  readonly backup: string | null
+  readonly expectedSeq: number | undefined
+} | undefined
+
+function restoreClipboardSnapshot(clipboard: Win32ClipboardFfi, backup: string | null, expectedSeq: number | undefined): void {
+  if (expectedSeq !== undefined && clipboard.sequenceNumber !== undefined && clipboard.sequenceNumber() !== expectedSeq) return
+  try {
+    if (typeof backup === 'string') clipboard.writeUnicodeText(backup)
+    else clipboard.clear?.()
+  } catch (error: unknown) {
+    reportObservationUnexpectedFallback('win32-fast-keyboard: clipboard restore skipped', error, 'process')
+  }
+}
+
+function scheduleClipboardRestore(clipboard: Win32ClipboardFfi, backup: string | null, expectedSeq: number | undefined): void {
+  const timer = setTimeout(() => {
+    pendingClipboardRestore = undefined
+    restoreClipboardSnapshot(clipboard, backup, expectedSeq)
+  }, CLIPBOARD_RESTORE_DELAY_MS)
+  timer.unref()
+  pendingClipboardRestore = { timer, clipboard, backup, expectedSeq }
+}
+
+/** Flush any deferred clipboard restore immediately (used on worker shutdown). */
+export function flushPendingClipboardRestore(): void {
+  const pending = pendingClipboardRestore
+  if (pending === undefined) return
+  clearTimeout(pending.timer)
+  pendingClipboardRestore = undefined
+  restoreClipboardSnapshot(pending.clipboard, pending.backup, pending.expectedSeq)
+}
+
+/** Transactional clipboard paste (`Ctrl+V` with delayed sequence-checked backup/restore). */
+export async function dispatchWin32SafeClipboardPaste(
+  text: string, ffi: Win32KeyboardFfi, signal?: AbortSignal, recheckForeground?: () => void,
+  options: { readonly settleMs?: number } = {},
+): Promise<boolean> {
+  if (signal?.aborted) throw toAbortedObservationError(signal.reason)
+  const clipboard = ffi.clipboard
+  if (clipboard === undefined) return false
+  const prior = pendingClipboardRestore
+  if (prior !== undefined) { clearTimeout(prior.timer); pendingClipboardRestore = undefined }
+  const restorePrior = (): void => { if (prior !== undefined) scheduleClipboardRestore(prior.clipboard, prior.backup, prior.expectedSeq) }
+  const seqNow = clipboard.sequenceNumber?.()
+  const canInherit = prior !== undefined && prior.clipboard === clipboard
+    && (prior.expectedSeq === undefined || seqNow === undefined || prior.expectedSeq === seqNow)
+  const backup = canInherit ? prior.backup : clipboard.readUnicodeText()
+  if (backup === undefined) { restorePrior(); return false }
+  const segments = /[\r\n\t]/u.test(text) ? text.split(/(\r\n|\r|\n|\t)/u).filter(part => part.length > 0) : [text]
+  const firstTextIdx = segments.findIndex(seg => seg !== '\r\n' && seg !== '\r' && seg !== '\n' && seg !== '\t')
+  if (firstTextIdx === -1) { restorePrior(); return false }
+  if (firstTextIdx === 0 && !clipboard.writeUnicodeText(segments[0] ?? '')) { restorePrior(); return false }
+  let clipboardDirty = firstTextIdx === 0
+  let lastWrittenSeq = clipboardDirty ? clipboard.sequenceNumber?.() : undefined
+  const settleMs = options.settleMs ?? DEFAULT_SAFE_PASTE_SETTLE_MS
+  let injectedAny = false, pasteChordSent = false, completed = false
+  try {
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i] ?? ''
+      if (signal?.aborted) throw toAbortedObservationError(signal.reason)
+      recheckForeground?.()
+      if (seg === '\r\n' || seg === '\r' || seg === '\n' || seg === '\t') {
+        const keyName = seg === '\t' ? 'Tab' : 'Enter'
+        const resolved = resolveWin32VirtualKey(keyName)
+        if (resolved === undefined) return false
+        const sent = ffi.mapVirtualKey !== undefined
+          ? await dispatchWin32TimedKeys([resolved], ffi, signal)
+          : dispatchWin32FastKey(keyName, ffi)
+        if (!sent) {
+          if (injectedAny) throw new ObservationError('CONTROL_DENIED', 'observation: Win32 type_text 部分注入后失败，已阻断回退以避免重复输入')
+          return false
+        }
+        injectedAny = true
+        continue
+      }
+      if (i !== 0 || firstTextIdx !== 0) {
+        if (clipboardDirty && lastWrittenSeq !== undefined && clipboard.sequenceNumber !== undefined
+          && clipboard.sequenceNumber() !== lastWrittenSeq) {
+          throw new ObservationError('CONTROL_DENIED', 'observation: Win32 type_text 期间剪贴板被外部修改，已中止避免覆盖')
+        }
+        if (!clipboard.writeUnicodeText(seg)) {
+          if (injectedAny) throw new ObservationError('CONTROL_DENIED', 'observation: Win32 type_text 剪贴板写入中断，已阻断回退以避免重复输入')
+          return false
+        }
+        clipboardDirty = true; lastWrittenSeq = clipboard.sequenceNumber?.()
+      }
+      const pasted = await sendClipboardPasteChord(ffi, signal, () => { injectedAny = true; pasteChordSent = true })
+      if (!pasted) {
+        if (injectedAny) throw new ObservationError('CONTROL_DENIED', 'observation: Win32 type_text 部分注入后失败，已阻断回退以避免重复输入')
+        return false
+      }
+      injectedAny = true; pasteChordSent = true
+      if (i < segments.length - 1 || options.settleMs !== undefined) await sleepPasteDelay(settleMs, signal)
+    }
+    completed = true
+    return true
+  } finally {
+    if (!clipboardDirty) restorePrior()
+    else if (completed || pasteChordSent) scheduleClipboardRestore(clipboard, backup, lastWrittenSeq)
+    else restoreClipboardSnapshot(clipboard, backup, lastWrittenSeq)
+  }
+}
+
 /**
- * Type Unicode text immediately into the Windows foreground via chunked `user32.SendInput` (`KEYEVENTF_UNICODE`).
- * Let the worker consume pending abort messages and verify the foreground between chunks.
- * Fails closed with `ObservationError('CONTROL_DENIED', ...)` if `SendInput` fails after any events have already been
- * injected, preventing duplicate typing via driver fallback.
+ * Type Unicode text immediately into the Windows foreground.
+ * Uses transactional clipboard paste (`Ctrl+V` with backup/restore) for CJK or long (`>= 8` char) text
+ * when clipboard FFI is available, falling back gracefully to spaced `KEYEVENTF_UNICODE` chunks if blocked.
+ * Fails closed with `ObservationError('CONTROL_DENIED', ...)` if `SendInput` fails after partial injection.
  * @param text - String to type.
  * @param ffi - Optional injected {@link Win32KeyboardFfi}.
  * @param signal - Optional cancellation signal checked before each chunk.
  * @param recheckForeground - Revalidate the initial target after yielding to the event loop.
- * @returns `true` if `SendInput` dispatched every event, or `false` when keyboard FFI is unavailable or fails before injecting any event.
+ * @param options - Optional paste settle override for deterministic tests.
+ * @returns `true` if text was delivered, or `false` when keyboard FFI is unavailable or fails before injecting any event.
  */
 export async function dispatchWin32FastTypeText(
   text: string,
   ffi: Win32KeyboardFfi | null = createWin32KeyboardFfi(),
   signal?: AbortSignal,
   recheckForeground?: () => void,
+  options: { readonly pasteSettleMs?: number } = {},
 ): Promise<boolean> {
   if (signal?.aborted) throw toAbortedObservationError(signal.reason)
   if (ffi === null) return false
@@ -476,13 +794,38 @@ export async function dispatchWin32FastTypeText(
     throw new ObservationError('INVALID_ACTION', 'observation: type_text 包含不受支持的控制字符或无效 UTF-16 代理对')
   }
   if (events.length === 0) return true
+
+  let spacedUnicodeFallback = false
+  if (shouldUseSafeClipboardPaste(text) && ffi.clipboard !== undefined) {
+    const pasted = await dispatchWin32SafeClipboardPaste(
+      text,
+      ffi,
+      signal,
+      recheckForeground,
+      options.pasteSettleMs === undefined ? {} : { settleMs: options.pasteSettleMs },
+    )
+    if (pasted) return true
+    spacedUnicodeFallback = true
+  }
+
   const pointerSize = ffi.pointerSize ?? (process.arch === 'ia32' ? 4 : 8)
   const structSize = pointerSize === 8 ? WIN32_INPUT_SIZE_X64 : WIN32_INPUT_SIZE_X86
+  const chunkLimit = spacedUnicodeFallback ? 8 : UNICODE_TYPE_CHUNK_EVENTS
   for (let offset = 0; offset < events.length;) {
-    if (offset > 0) await yieldForInput()
+    if (offset > 0) {
+      if (spacedUnicodeFallback) {
+        if (signal !== undefined) {
+          await waitWithAbortSignal(UNICODE_FALLBACK_INTER_CHUNK_MS, signal)
+        } else {
+          await new Promise<void>((resolve) => { setTimeout(resolve, UNICODE_FALLBACK_INTER_CHUNK_MS) })
+        }
+      } else {
+        await yieldForInput()
+      }
+    }
     if (signal?.aborted) throw toAbortedObservationError(signal.reason)
     if (offset > 0) recheckForeground?.()
-    let end = Math.min(events.length, offset + UNICODE_TYPE_CHUNK_EVENTS)
+    let end = Math.min(events.length, offset + chunkLimit)
     // Each UTF-16 unit emits down/up. Never split a surrogate pair across a cancellation point.
     const lastScan = events[end - 1]?.scan
     if (lastScan !== undefined && lastScan >= 0xd800 && lastScan <= 0xdbff) end -= 2

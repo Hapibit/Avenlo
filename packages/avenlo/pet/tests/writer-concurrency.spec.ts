@@ -1,11 +1,12 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import * as atomicWrite from '@deepseek-ai/dsh-atomic-write'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload } from '../src/store-runtime-views.ts'
 import type { PetCommandId, PetId, PetView, PlaybackId, PlaybackRecord } from '../src/types.ts'
 
 const roots: string[] = [], stores: PetStore[] = []
@@ -14,11 +15,25 @@ const signal = () => new AbortController().signal
 afterEach(async () => {
   vi.restoreAllMocks(); vi.useRealTimers()
   for (const store of stores.splice(0)) await store.close()
+  closeAllPetCoreDbs()
   for (const root of roots.splice(0)) {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-writer-race-')) throw new Error('cleanup outside fixture')
     await rm(root, { recursive: true, force: true })
   }
 })
+function pauseNextPersist(store: PetStore): { enteredGate: Promise<void>; resume: () => void; restore: () => void } {
+  let entered!: () => void, resume!: () => void
+  const enteredGate = new Promise<void>((resolve) => { entered = resolve })
+  const resumeGate = new Promise<void>((resolve) => { resume = resolve })
+  const rawPersist: unknown = Reflect.get(store, 'persistCollection')
+  if (typeof rawPersist !== 'function') throw new Error('missing persistCollection')
+  let intercepted = false
+  Reflect.set(store, 'persistCollection', async (...args: unknown[]): Promise<void> => {
+    if (!intercepted) { intercepted = true; entered(); await resumeGate }
+    await Promise.resolve(Reflect.apply(rawPersist, store, args))
+  })
+  return { enteredGate, resume, restore: () => { Reflect.set(store, 'persistCollection', rawPersist) } }
+}
 function budgetSize(view: PetView): number {
   const value: PetView = {
     ...view,
@@ -39,7 +54,7 @@ function command(view: PetView, commandId: string): PlaybackRecord {
 }
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-writer-race-')); roots.push(root)
-  const path = join(root, 'pet.json'), probe = await PetStore.open(path); stores.push(probe)
+  const path = join(root, 'avenlo-core.sqlite'), probe = await PetStore.open(path); stores.push(probe)
   const manifest = JSON.stringify({ id: 'fish', version: '1', actions: [
     { name: 'idle', file: 'idle.webm', role: 'idle' }, { name: 'wave', file: 'wave.webm', role: 'action' },
   ] })
@@ -66,22 +81,18 @@ it.each(['new', 'replacement'] as const)('does not accept a %s command while tha
   const added = await store.addPet(legacy, '另一只', store.collectionView().revision, signal())
   const other = store.viewFor(added.petId)
   store.rendererReadyFor(added.petId, null, other.renderer.generation)
-  let entered!: () => void, resume!: () => void
-  const enteredGate = new Promise<void>((resolve) => { entered = resolve })
-  const resumeGate = new Promise<void>((resolve) => { resume = resolve })
-  const original = atomicWrite.writeFileAtomic
-  vi.spyOn(atomicWrite, 'writeFileAtomic').mockImplementationOnce(async (...args) => { entered(); await resumeGate; return original(...args) })
+  const gate = pauseNextPersist(store)
   const update = store.configure({ profile: { name } }, view.revision, signal()).then(value => ({ value }), (error: unknown) => ({ error }))
   try {
-    const first = await Promise.race([enteredGate.then(() => 'writer' as const), update.then(() => 'settled' as const)])
+    const first = await Promise.race([gate.enteredGate.then(() => 'writer' as const), update.then(() => 'settled' as const)])
     expect(first).toBe('writer')
     expect(() => store.play(session, 'wave', view.appearance!.revision, brandString<PetCommandId>(longId))).toThrow(/commit|busy|retry|写入|稍后/i)
     expect(store.playFor(added.petId, session, 'wave', other.appearance!.revision, brandString<PetCommandId>('other'))).toMatchObject({ petId: added.petId, status: 'accepted' })
-    resume()
+    gate.resume()
     expect(await update).toMatchObject({ value: { profile: { name } } })
-    const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+    const disk: unknown = JSON.parse(readPetStatePayload(openPetCoreDb(path)) ?? '{}')
     expect(disk).toHaveProperty(['pets', legacy, 'profile', 'name'], name)
-  } finally { resume(); await update }
+  } finally { gate.restore(); gate.resume(); await update }
 })
 
 it('accepts existing command receipts during a writer without misreporting its committed result', async () => {
@@ -89,20 +100,16 @@ it('accepts existing command receipts during a writer without misreporting its c
   const store = await PetStore.open(path); stores.push(store)
   const initial = store.view(); store.rendererReady(null, initial.renderer.generation)
   const record = store.play(session, 'wave', initial.appearance!.revision, brandString<PetCommandId>('existing'))
-  let entered!: () => void, resume!: () => void
-  const enteredGate = new Promise<void>((resolve) => { entered = resolve })
-  const resumeGate = new Promise<void>((resolve) => { resume = resolve })
-  const original = atomicWrite.writeFileAtomic
-  vi.spyOn(atomicWrite, 'writeFileAtomic').mockImplementationOnce(async (...args) => { entered(); await resumeGate; return original(...args) })
+  const gate = pauseNextPersist(store)
   const update = store.configure({ profile: { name: '写入时收到回执' } }, initial.revision, signal()).then(value => ({ value }), (error: unknown) => ({ error }))
   try {
-    await enteredGate
+    await gate.enteredGate
     expect(store.report({ ...record, status: 'playing' })).toBe('ok')
     expect(store.stop()?.cancelRequestedAt).toBeTypeOf('number')
     expect(store.report({ ...record, status: 'cancelled' })).toBe('ok')
-    resume()
+    gate.resume()
     expect(await update).toMatchObject({ value: { profile: { name: '写入时收到回执' }, command: { status: 'cancelled', rendererTerminalReported: true } } })
-  } finally { resume(); await update }
+  } finally { gate.restore(); gate.resume(); await update }
 })
 
 it('does not accept a new command for a pet while its removal writer is in progress', async () => {
@@ -110,18 +117,14 @@ it('does not accept a new command for a pet while its removal writer is in progr
   const store = await PetStore.open(path); stores.push(store)
   const added = await store.addPet(legacy, '待删除', 0, signal()), view = store.viewFor(added.petId)
   store.rendererReadyFor(added.petId, null, view.renderer.generation)
-  let entered!: () => void, resume!: () => void
-  const enteredGate = new Promise<void>((resolve) => { entered = resolve })
-  const resumeGate = new Promise<void>((resolve) => { resume = resolve })
-  const original = atomicWrite.writeFileAtomic
-  vi.spyOn(atomicWrite, 'writeFileAtomic').mockImplementationOnce(async (...args) => { entered(); await resumeGate; return original(...args) })
+  const gate = pauseNextPersist(store)
   const removal = store.removePet(added.petId, added.collection.revision, signal())
     .then(value => ({ value }), (error: unknown) => ({ error }))
   try {
-    await enteredGate
+    await gate.enteredGate
     expect(() => store.playFor(added.petId, session, 'wave', view.appearance!.revision, brandString<PetCommandId>('during-removal'))).toThrow(/commit|busy|retry|写入|稍后/i)
-    resume()
+    gate.resume()
     expect(await removal).toMatchObject({ value: { pets: [{ petId: legacy }] } })
     expect(() => store.viewFor(added.petId)).toThrow(/unknown|removed/i)
-  } finally { resume(); await removal }
+  } finally { gate.restore(); gate.resume(); await removal }
 })

@@ -1,9 +1,6 @@
 import type { RealtimeFrame } from '../realtime-frame.js'
 import type { VoiceProviderKind } from '../kinds.js'
 import type { LiveClientMessage, LiveServerEvent } from '../protocol.js'
-import type { SkydiveOmniFastAction } from '../skydive-reflex.js'
-
-export type { SkydiveOmniFastAction }
 
 /** 支持的实时语音底层服务提供方类型。 */
 export type { VoiceProviderKind }
@@ -36,6 +33,24 @@ export interface VoiceProviderStart {
   signal: AbortSignal
 }
 
+/** One Skydive realtime model tool call forwarded to the controller for verified-ASR admission. */
+export interface SkydiveToolCallRequest {
+  readonly callId: string
+  readonly name: string
+  readonly args: string
+  readonly speechItemId?: string
+  readonly responseId?: string
+  readonly signal?: AbortSignal
+}
+
+/** Result returned to the realtime provider after executing a Skydive tool call. */
+export interface SkydiveToolCallResult {
+  readonly output: string
+  readonly continue: boolean
+  /** Optional promise that keeps the tool-call `AbortController` alive after `function_call_output` is emitted. */
+  readonly holdSignalUntil?: Promise<unknown>
+}
+
 export interface VoiceProviderEvents {
   onEvent(event: LiveServerEvent): void
   onClose(reason: string): void
@@ -50,12 +65,10 @@ export interface VoiceProviderEvents {
   onFinalTranscript?(id: string, text: string): void
   /** A failed recognition or disconnected input stream invalidated pending desktop commands. */
   onInputInvalidated?(itemId?: string): void
-  /** Single-brain realtime video+audio model proposed a direct Skydive visual fast action. */
-  onSkydiveFastAction?(itemId: string, callId: string, action: SkydiveOmniFastAction): void
   /** Realtime voice model requested ending the active call after a brief spoken farewell. */
   onEndCallRequested?(callId: string, reason?: string): void
-  /** Provider finished a response turn (allows fast-action waiters to fall back immediately when unused). */
-  onProviderResponseEnded?(hadFastAction: boolean, itemId?: string): void
+  /** Realtime Skydive model invoked a desktop or delegation tool directly. */
+  onSkydiveToolCall?(call: SkydiveToolCallRequest): Promise<SkydiveToolCallResult>
 }
 
 export interface VoiceProviderSession {
@@ -80,6 +93,8 @@ export interface VoiceProviderSession {
   sendAudio(pcm16: Buffer): Promise<void>
   /** Invalidate uncommitted Skydive audio and any screen frame being encoded for that input. */
   discardInputAudio?(): Promise<void>
+  /** Clear any pending input-audio discard barrier when Skydive microphone input resumes. */
+  resumeInputAudio?(): void
   /** Attach the client `oai-events` DataChannel relay sender for WebRTC sessions. */
   attachWebRtcSender?(send: (payload: Record<string, unknown>) => void): () => void
   /** Notify a WebRTC session that the client's `oai-events` DataChannel is open. */
@@ -88,8 +103,6 @@ export interface VoiceProviderSession {
   handleWebRtcEvent?(payload: Record<string, unknown>): void
   /** Notify a WebRTC session that the client's `oai-events` DataChannel closed unexpectedly. */
   notifyWebRtcClosed?(reason: string): void
-  /** Send a deferred `function_call_output` receipt for a host-handled realtime tool call. */
-  respondToFunctionCall?(callId: string, output: string): void
   cancelSpeech(): Promise<void>
   close(): Promise<void>
 }

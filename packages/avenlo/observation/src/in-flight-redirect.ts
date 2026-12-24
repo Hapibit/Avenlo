@@ -43,8 +43,12 @@ export interface InFlightControlRedirectorOptions {
   readonly onStateChange?: (sessionId: SessionId, inFlight: boolean) => void
 }
 
+/** Kind of in-flight control registration: `'input'` mutates OS state; `'plan'` wraps a streaming planner loop. */
+export type InFlightEntryKind = 'input' | 'plan'
+
 interface InFlightEntry {
   readonly ctrl: AbortController
+  readonly kind: InFlightEntryKind
   reason: ControlRedirectReason | undefined
 }
 
@@ -90,9 +94,10 @@ export class InFlightControlRedirector {
    * @param sessionId - Root session executing the desktop control action.
    * @returns Handle exposing the soft-redirect `AbortSignal`, reason accessor, and `done()` disposer.
    */
-  begin(sessionId: SessionId): InFlightControlHandle {
+  begin(sessionId: SessionId, kind: InFlightEntryKind = 'input'): InFlightControlHandle {
     const entry: InFlightEntry = {
       ctrl: new AbortController(),
+      kind,
       reason: undefined,
     }
     if (this.disposed) {
@@ -158,6 +163,23 @@ export class InFlightControlRedirector {
     if (trimmed.length === 0) return false
     const entries = this.activeBySession.get(SessionId(trimmed))
     return entries !== undefined && entries.size > 0
+  }
+
+  /**
+   * Check whether any native OS input dispatch (`kind === 'input'`) is still unsettled for `sessionId`.
+   * Planner-level registrations (`kind === 'plan'`) remain interruptible via {@link redirect} without
+   * self-blocking their own child input dispatches.
+   */
+  hasUnsettledInput(sessionId: string): boolean {
+    if (this.disposed) return false
+    const trimmed = sessionId.trim()
+    if (trimmed.length === 0) return false
+    const entries = this.activeBySession.get(SessionId(trimmed))
+    if (entries === undefined || entries.size === 0) return false
+    for (const entry of entries) {
+      if (entry.kind === 'input') return true
+    }
+    return false
   }
 
   /**

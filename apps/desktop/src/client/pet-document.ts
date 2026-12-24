@@ -23,14 +23,8 @@ import { mountPetStageFx } from './pet-stage-fx.ts'
 import { createPetTactileReactionHelper } from './pet-tactile-reactions.ts'
 import { createPetWorkRailController } from './pet-work-rail.ts'
 import {
-  createHeartPulseManager,
-  createPetAudioController,
-  createPetDomTree,
-  renderFailedInputsList,
-  renderStagedFilesBar,
-  syncDockQuickButtonsView,
-  syncSpeakingBadgeView,
-  syncStatusPillView,
+  createHeartPulseManager, createPetAudioController, createPetDomTree, renderFailedInputsList,
+  renderStagedFilesBar, syncDockQuickButtonsView, syncSpeakingBadgeView, syncStatusPillView,
 } from './pet-document-dom.ts'
 import { bindPetDocumentInteractions, type PetDocumentInteractionHooks } from './pet-document-interactions.ts'
 import { createPetLayoutController } from './pet-document-layout.ts'
@@ -60,23 +54,12 @@ import {
 
 export type { PetDocumentOptions } from './pet-document-types.ts'
 
-type TimeoutKey =
-  | 'lastChatAffectTimer'
-  | 'lastExplainReactionTimer'
-  | 'noticeThinkTimer'
-  | 'cursorStillnessTimer'
-  | 'chatAffectGraceTimer'
-  | 'whisperTimer'
-  | 'tailRushTimer'
+type TimeoutKey = 'lastChatAffectTimer' | 'lastExplainReactionTimer' | 'noticeThinkTimer'
+  | 'cursorStillnessTimer' | 'chatAffectGraceTimer' | 'whisperTimer' | 'tailRushTimer'
 
 const WORK_STATE_LABELS: Readonly<Record<WorkState, string>> = {
-  idle: '',
-  thinking: '思考中',
-  working: '处理中',
-  result: '整理结果中',
-  waiting: '等待处理',
-  success: '本轮完成',
-  error: '执行失败',
+  idle: '', thinking: '思考中', working: '处理中', result: '整理结果中',
+  waiting: '等待处理', success: '本轮完成', error: '执行失败',
 }
 
 /**
@@ -105,7 +88,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
   const hooks: PetDocumentInteractionHooks = {
     resetDock: () => {}, requestInputSync: () => {}, openComposerFromBubble: () => {}, closeComposerFromOverlay: () => {},
-    menuToggleSleep: () => {}, menuShowTodo: () => {}, menuResetHome: () => {}, menuToggleCall: () => {},
+    menuToggleSleep: () => {}, menuShowTodo: () => {}, menuShowHistory: () => {}, menuResetHome: () => {}, menuToggleCall: () => {},
     cancelTransientOverlay: () => {}, releaseInput: () => {},
     syncBubbleHover: () => { bubbleTimer.setHovered(state.statusHovered, dom.status.classList.contains('is-on')) },
   }
@@ -229,6 +212,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       else audioCtrl.playBubbleSpeechSfx(text)
     },
     onBubbleCleared: () => { audioCtrl.stopBubbleSpeechSfx() },
+    onHistoryChanged: () => { state.historyPanel?.refresh() },
     onUserGesture: () => { audioCtrl.unlockAudioOnGesture() },
     openComposerFromBubble: (draft) => { hooks.openComposerFromBubble(draft) },
     report: (event) => { report(event) },
@@ -236,8 +220,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const { setStatus } = bubbleView
 
   const setWhisperStatus = (text: string, ttl: number, image?: string, interactiveMeta?: PetBubbleInteractiveMeta): void => {
-    setStatus(text, ttl, image, undefined, interactiveMeta)
-    state.whisperStatus = true
+    setStatus(text, ttl, image, undefined, interactiveMeta, 'whisper'); state.whisperStatus = true
   }
   const clearLocalWhisper = (): void => {
     state.pendingWhisper = undefined
@@ -338,6 +321,10 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const reportTodoCancellation = (error: unknown): void => {
     console.warn('pet: todo cancellation failed', error instanceof Error ? error.name : typeof error)
   }
+  function closeHistory(): void {
+    state.historyObserver?.disconnect(); state.historyObserver = undefined
+    state.historyPanel?.dispose(); state.historyPanel = undefined
+  }
   function closeTodo(): void {
     state.todoObserver?.disconnect(); state.todoObserver = undefined
     state.todoPanel?.dispose(); state.todoPanel = undefined
@@ -402,6 +389,8 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       if (state.current !== undefined) playLocalEvent(state.current, 'balance')
     },
     onShowTodo: () => { hooks.menuShowTodo() },
+    onShowHistory: () => { hooks.menuShowHistory() },
+    getHistoryCount: () => bubbleView.getRecentHistoryCount(),
     onResetHome: () => { hooks.menuResetHome() },
     onShowChat: () => { hooks.openComposerFromBubble() },
     onToggleCall: () => { hooks.menuToggleCall() },
@@ -429,7 +418,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     hooks.releaseInput = () => {}; state.statusHovered = false
     hooks.syncBubbleHover = () => { bubbleTimer.setHovered(state.statusHovered, dom.status.classList.contains('is-on')) }
     hooks.openComposerFromBubble = () => {}; hooks.menuToggleSleep = () => {}
-    hooks.menuShowTodo = () => {}; hooks.menuResetHome = () => {}; hooks.menuToggleCall = () => {}
+    hooks.menuShowTodo = () => {}; hooks.menuShowHistory = () => {}; hooks.menuResetHome = () => {}; hooks.menuToggleCall = () => {}
   }
   const on = (target: EventTarget, name: string, listener: EventListener, capture = false): void => {
     target.addEventListener(name, listener, capture)
@@ -444,7 +433,6 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const playLocal = (shape: Shape, action: PetActionMeta, loop: boolean): boolean => {
     if (shape.disposed || shape !== state.current) return false
     clearSchedule(shape)
-    if (shape.ambient !== undefined) stopAmbient(shape)
     const command = createLocalCommand(shape, action)
     shape.ambient = command.commandId
     shape.ambientIdle = loop && action.pool === 'idle' ? 'loading' : undefined
@@ -622,8 +610,8 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
       if (workState === 'success') audioCtrl.maybePlayWorkDoneVoice()
       else if (workState === 'error') audioCtrl.playVoice('error')
     }
-    stopAmbient(shape); motionRunner.stopMoveOnly(shape); shape.work.local = undefined
-    if (workState === 'idle') { enterDwell(shape); return }
+    motionRunner.stopMoveOnly(shape); shape.work.local = undefined
+    if (workState === 'idle') { stopAmbient(shape); enterDwell(shape); return }
     const action = selectWorkAction(shape, workState)
     const terminal = workState === 'success' || workState === 'error'
     if (workState !== 'thinking') {
@@ -636,7 +624,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
         runPetClientBestEffort('work-notification', () => { new Notification('桌宠', { body: label }) })
       }
     }
-    if (!action) { armNext(shape); return }
+    if (!action) { stopAmbient(shape); armNext(shape); return }
     playLocal(shape, action, !terminal)
     shape.work.local = shape.ambient
   }
@@ -670,9 +658,14 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     if (shape.ambient === command.commandId) { shape.ambient = undefined; shape.ambientIdle = undefined }
     shape.lastAction = command.name
     if (command.status === 'failed') {
-      state.pendingFollowUpAction = undefined; shape.failedLocals.add(command.name); shape.work.local = undefined
+      const isIdle = findActionMeta(shape, command.name)?.role === 'idle'
+      state.pendingFollowUpAction = undefined; shape.work.local = undefined
+      if (!isIdle) shape.failedLocals.add(command.name)
       if (shape.sleep !== 'awake') setSleepPhase(shape, 'awake')
-      setStatus('动作播放失败，正在尝试恢复。', 6000); resumeWork(shape); return
+      setStatus('动作播放失败，正在尝试恢复。', 6000)
+      if (isIdle) armNext(shape)
+      else resumeWork(shape)
+      return
     }
     if ((command.name === '用鲸鱼尾巴拍打屏幕' || command.name === '用鲸鱼尾巴拍打地面') && affect.snapshot().phase === 'tail-slap') {
       clearTailRush(shape); affect.enterSulkingAfterTailSlap()
@@ -871,12 +864,21 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     if (action !== undefined && !playLocal(shape, action, false)) armNext(shape)
   }
 
-  const setCallSpeaking = (shape: Shape | undefined, speaking: boolean, level?: number): void => {
+  const setCallSpeaking = (
+    shape: Shape | undefined,
+    speaking: boolean,
+    level?: number,
+    source?: 'command' | 'call',
+  ): void => {
     if (shape === undefined) {
       state.lastSpeechLevel = 0; dom.status.classList.remove('is-speaking')
       livingRig.setSpeechLevel(0, false); stageFx.setVoicePulse(0, false); return
     }
-    const activeSpeaking = speaking && shape.sleep === 'awake'
+    if (source === 'command') shape.commandSpeaking = speaking
+    else if (source === 'call') shape.noticeCallSpeaking = speaking
+    else { shape.commandSpeaking = speaking; shape.noticeCallSpeaking = speaking }
+    const effectiveSpeaking = Boolean(shape.commandSpeaking || shape.noticeCallSpeaking)
+    const activeSpeaking = effectiveSpeaking && shape.sleep === 'awake'
     dom.status.classList.toggle('is-speaking', activeSpeaking && dom.status.classList.contains('is-on'))
     if (activeSpeaking || bubbleTimer.isHovered() || bubbleTimer.isSpeakingHold()) dom.status.dataset.bubblePaused = 'true'
     else delete dom.status.dataset.bubblePaused
@@ -904,10 +906,10 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     }
     syncSpeakingBadge(shape)
     if (shape === state.current) syncLivingRigState()
-    if (shape.callSpeaking === speaking) return
-    shape.callSpeaking = speaking
+    if (shape.callSpeaking === effectiveSpeaking) return
+    shape.callSpeaking = effectiveSpeaking
     if (shape === state.current) syncLivingRigState()
-    if (speaking) { if (shape.sleep === 'awake') resumeWork(shape); return }
+    if (effectiveSpeaking) { if (shape.sleep === 'awake') resumeWork(shape); return }
     clearChatAffectGrace()
     const shouldResume = shape.ambient === undefined || shape.ambient === shape.callAmbient
     if (shape.ambient !== undefined && shape.ambient === shape.callAmbient) stopAmbient(shape)
@@ -916,7 +918,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   const stopActions = (shape: Shape): void => {
-    setSleepPhase(shape, 'awake'); shape.callSpeaking = false; shape.callAmbient = undefined
+    setSleepPhase(shape, 'awake'); shape.callSpeaking = false; shape.commandSpeaking = false; shape.noticeCallSpeaking = false; shape.callAmbient = undefined
     state.lastSpeechLevel = 0; livingRig.setSpeechLevel(0, false); stageFx.setVoicePulse(0, false)
     clearShapeSpeechVisuals(shape); syncSpeakingBadge(shape)
     stopAmbient(shape); motionRunner.stopMoveOnly(shape)
@@ -924,7 +926,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   }
 
   const resetRuntimeTransient = (): void => {
-    failReminder(); closeTodo(); clearLocalWhisper(); clearChatInputs(); moveDispatcher.reset()
+    failReminder(); closeTodo(); closeHistory(); clearLocalWhisper(); clearChatInputs(); moveDispatcher.reset()
     state.voiceTranscriptPending = false
     state.lastGestureReportedAt.clear(); state.awakeClickTimes.length = 0
     if (state.sleepEmoteTimer !== undefined) { clearInterval(state.sleepEmoteTimer); state.sleepEmoteTimer = undefined }
@@ -950,7 +952,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   const bind = (boundGeneration: number): void => {
     bindPetDocumentInteractions({
       ...sharedHost, api, native, on, addBindingCleanup: (cleanup) => { bindings.push(cleanup) },
-      clearBindings, clearNegativeChatAffect, closeTodo, requestTodo, clearStagedFiles,
+      clearBindings, clearNegativeChatAffect, closeTodo, closeHistory, requestTodo, clearStagedFiles,
       syncStatusPill, setSleepPhase, startSleep, wake, stopActions,
     }, boundGeneration)
   }
@@ -971,6 +973,7 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
     resetRuntimeTransient()
     renderFailedInputs()
     state.windowSupervisorEnabled = false; delete container.dataset.petWindowSupervisor
+    state.skydivePassive = false; delete container.dataset.petSkydivePassive
     edgePeekCtrl.setEnabled(false); dom.stage.style.transform = ''; dom.stage.style.transformOrigin = ''
     state.rendererIdentity = identity; state.generation = next
     state.callRequested = false; dom.callPanel.hidden = true
@@ -1024,17 +1027,11 @@ export function mountPetDocument(container: HTMLElement, api: PetRendererApi, op
   return {
     dispose() {
       if (state.disposed) return
-      failReminder()
-      state.disposed = true
-      bubbleTimer.onCleared()
-      chatOverlay.reset()
-      audioCtrl.dispose()
-      resetRuntimeTransient()
-      livingRig.dispose(); stageFx.dispose(); edgePeekCtrl.dispose()
-      statusObserver?.disconnect(); state.incoming = undefined
-      unsubscribe()
-      destroy(state.current); state.current = undefined
-      container.replaceChildren()
+      failReminder(); state.disposed = true
+      bubbleTimer.onCleared(); bubbleView.clearRecentHistory(); chatOverlay.reset(); audioCtrl.dispose()
+      resetRuntimeTransient(); livingRig.dispose(); stageFx.dispose(); edgePeekCtrl.dispose()
+      statusObserver?.disconnect(); state.incoming = undefined; unsubscribe()
+      destroy(state.current); state.current = undefined; container.replaceChildren()
     },
   }
 }

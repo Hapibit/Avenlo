@@ -3,6 +3,7 @@ import type { PetAsset } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { describe, expect, it, vi } from 'vitest'
 import { startPetDesktopBridge, type PetBridgeRemote, type PetVoiceControl } from '../src/client/desktop-bridge.ts'
+import type { PetVoiceState } from '../src/client/desktop-bridge-types.ts'
 import { createPetBridgeRequestController } from '../src/client/desktop-bridge-requests.ts'
 import { createPetBridgeVoiceController } from '../src/client/desktop-bridge-voice.ts'
 import { petFixture } from './fixture.ts'
@@ -263,26 +264,34 @@ describe('desktop bridge ephemeral voice and single-pet call safety', () => {
     let fenceState: 'clear' | 'pending' | 'unknown' = 'clear'
     const stopSpy = vi.fn(async () => {
       if (stopThrows) throw new Error('stop rpc failed')
+      voiceSession.callOwner = 'chat'
+      voiceSession.petCallId = undefined
       setSnapshot({ phase: 'idle' })
     })
     const voiceSession = {
+      callOwner: 'chat' as 'chat' | 'skydive' | 'pet',
+      petCallId: undefined as string | undefined,
       get snapshot() { return snapshot },
       subscribe: (listener: (state: typeof snapshot) => void) => {
         listeners.add(listener)
         listener(snapshot)
         return () => { listeners.delete(listener) }
       },
-      start: vi.fn(async () => {
+      start: vi.fn(async (intent?: { pet?: true; petId?: string }) => {
         if (mode === 'blocked-idle') {
           fenceState = 'unknown'
           setSnapshot({ phase: 'idle', error: '上次语音启动或停止结果未确认，暂不能重拨。' })
           return
         }
         if (mode === 'connect-fail') {
+          voiceSession.callOwner = intent?.pet ? 'pet' : 'chat'
+          voiceSession.petCallId = intent?.pet ? intent.petId : undefined
           setSnapshot({ phase: 'connecting' })
           setSnapshot({ phase: 'idle', error: 'API Key 无效' })
           return
         }
+        voiceSession.callOwner = intent?.pet ? 'pet' : 'chat'
+        voiceSession.petCallId = intent?.pet ? intent.petId : undefined
         setSnapshot({ phase: 'connecting' })
         setSnapshot({ phase: 'listening' })
       }),
@@ -349,6 +358,28 @@ describe('desktop bridge ephemeral voice and single-pet call safety', () => {
     await ctrl.callControl({ type: 'call-control', generation: 2, action: 'hangup' })
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'stop rpc failed' }))
     expect(notices.at(-1)).toMatchObject({ call: 'failed', text: '通话停止未确认，请稍后重试。' })
+
+    // 5. External initiateStop() moves phase to 'idle' while stopFence is 'pending' -> awaits retry() and emits 'ended'.
+    stopThrows = false
+    fenceState = 'clear'
+    let currentListener: ((s: PetVoiceState) => void) | undefined
+    const origSubscribe = voiceSession.subscribe
+    voiceSession.subscribe = (cb) => { currentListener = cb; return origSubscribe(cb) }
+    await ctrl.startCall({ type: 'call-request', generation: 2, requestId: 'c5' })
+    currentListener?.({ phase: 'speaking', muted: false, outputLevel: 0.4 })
+    currentListener?.({ phase: 'speaking', muted: false, outputLevel: 0.003 })
+    fenceState = 'pending'
+    voiceControl.stopFence!.retry = async () => { fenceState = 'clear' }
+    currentListener?.({ phase: 'idle', muted: false })
+    await flush()
+    expect(notices.at(-1)).toMatchObject({ call: 'ended', text: '通话已结束。' })
+
+    // 6. Active call jumping directly to idle with state.error reports 'failed' instead of 'ended'.
+    fenceState = 'clear'
+    await ctrl.startCall({ type: 'call-request', generation: 2, requestId: 'c6' })
+    currentListener?.({ phase: 'idle', muted: false, error: 'mic disconnected' })
+    await flush()
+    expect(notices.at(-1)).toMatchObject({ call: 'failed', text: '通话失败：mic disconnected' })
   })
 
   it('clears stale PTT release notice when missing recorder without mic error, recovers hung recordSpeech unwind after 2s, and reports callStopUnconfirmed on idle LiveVoice PTT', async () => {

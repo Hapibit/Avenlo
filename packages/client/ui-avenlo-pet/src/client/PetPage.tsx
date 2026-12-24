@@ -24,6 +24,7 @@ import {
   type WhisperInterval,
   type WhisperIntervalDraft,
 } from './PetProactiveSection.tsx'
+import { PetPlacementSection } from './PetPlacementSection.tsx'
 import { PetSelectMenu } from './PetSelectMenu.tsx'
 import { DEFAULT_PET_SIZE_PX } from './pet-size.ts'
 import type { PetPageInjected } from './types.ts'
@@ -82,6 +83,7 @@ function sanitizeGreetingLine(raw: string): string {
 export function PetPage({
   t, openSection, usePetView, usePetCollection, useCollectionStatus, useSelectedPet, useDesktopError,
   useStartupGreetingStatus, previewStartupGreeting, desktopAvailable, isWebCarrier, companionName,
+  panicHidden, resumeFromPanicSilence,
   configure, importAppearance, selectPet, retryCollection, addPet, removePet,
   configurePet, importPetAppearance, previewAsset, importBuiltinPetAppearance, listCustomAppearances, removeCustomAppearance,
   setProactiveSettings, previewOrganizeFiles, previewOrganizePlan, organizeFiles,
@@ -163,11 +165,22 @@ export function PetPage({
     getCompanionNameSnapshot,
     getCompanionNameSnapshot,
   )
+  const subscribePanicHidden = useCallback(
+    (listener: () => void) => (panicHidden ? panicHidden.subscribe(listener) : subscribeEmpty()),
+    [panicHidden],
+  )
+  const getPanicHiddenSnapshot = useCallback(() => panicHidden?.getSnapshot() ?? false, [panicHidden])
+  const isPanicHidden = useSyncExternalStore(
+    subscribePanicHidden,
+    getPanicHiddenSnapshot,
+    getPanicHiddenSnapshot,
+  )
   const [adding, setAdding] = usePetDraft(petId, false)
   const [newPetName, setNewPetDraftName] = usePetDraft(petId, '')
   const [confirmingPetRemoval, setConfirmingPetRemoval] = usePetDraft(petId, false)
   const [collectionFailure, setCollectionFailure] = usePetDraft<string | null>(petId, null)
   const [collectionBusy, setCollectionBusy] = useState(false)
+  const [resumingPanic, setResumingPanic] = useState(false)
   const [collectionTargetId, setCollectionTargetId] = useState<string | null>(null)
   const requests = useRef(new Map<string, AbortController>())
   const collectionRequest = useRef<AbortController | null>(null)
@@ -368,6 +381,30 @@ export function PetPage({
     const revision = expectedRevision ?? data.revision
     return run(signal => collection === undefined ? configure(value, revision, signal)
       : configurePet(petId, value, revision, signal), success, scope)
+  }
+
+  const handleResumeFromPanicSilence = async (): Promise<void> => {
+    if (resumeFromPanicSilence === undefined || resumingPanic) return
+    setResumingPanic(true); setFeedbackScope('page')
+    setFeedback(null); setFailed(false); setFailureDetail(null)
+    try {
+      const resumed = await resumeFromPanicSilence()
+      if (mountedRef.current && resumed === false) { setFailed(true); setFeedback('resumeFromPanicSilenceFailed'); setFailureDetail(null) }
+    } catch (error) {
+      if (mountedRef.current) { setFailed(true); setFeedback('resumeFromPanicSilenceFailed'); setFailureDetail(error instanceof Error ? error.message : String(error)) }
+    } finally {
+      if (mountedRef.current) setResumingPanic(false)
+    }
+  }
+
+  const toggleEnabled = async (): Promise<void> => {
+    if (data === undefined) return
+    const nextEnabled = !data.enabled
+    const shouldResumePanic = nextEnabled && isPanicHidden
+    const saved = await update({ enabled: nextEnabled })
+    if (saved && shouldResumePanic && (panicHidden?.getSnapshot() ?? true)) {
+      await handleResumeFromPanicSilence()
+    }
   }
 
   const appearance = usePetAppearanceController({
@@ -689,11 +726,17 @@ export function PetPage({
                   ? t('disabledHintNeedsAppearance')
                   : undefined
             }
-            onClick={() => { void update({ enabled: !data.enabled }) }}
+            onClick={() => { void toggleEnabled() }}
           >
             {t(data.enabled ? 'hide' : 'show')}
           </Button>
         </div>
+        {isPanicHidden && <div role="status" className={`${css.feedback} ${css.toolbar}`}>
+          <p>{t('panicHiddenNotice')}</p>
+          <Button size="sm" variant="outline" disabled={resumingPanic} onClick={() => { void handleResumeFromPanicSilence() }}>
+            {t('resumeFromPanicSilence')}
+          </Button>
+        </div>}
         {data.appearance === null && <p className={css.empty}>{t('empty')}</p>}
         {data.pendingAppearance !== null && <p className={css.hint}>{t('pending')}</p>}
         {collection === undefined && <><div className={css.kindTabs}>
@@ -1020,63 +1063,18 @@ export function PetPage({
           )
         })()}
 
-        <details className={css.detailsCard} data-pet-desktop-only={isWebCarrier === true ? 'true' : undefined}>
-          <summary>
-            <span>{t('placement')}</span>
-            {isWebCarrier === true && (
-              <span className={`${css.statusPill} ${css.webDesktopSummaryBadge}`}>{t('webDesktopOnlyBadge')}</span>
-            )}
-          </summary>
-          <div className={css.detailsBody}>
-            <span className={css.hint}>{t('placementHint')}</span>
-            <div className={css.form}>
-              {(['x', 'y'] as const).map(field => <label key={field} htmlFor={`${fieldId}-placement-${field}`}>
-                {t(field)}
-                <Input
-                  id={`${fieldId}-placement-${field}`} type="number" step={1} disabled={!ready}
-                  value={placementDraftText[field] ?? String((placement ?? data.placement)[field])}
-                  onChange={(event) => {
-                    const raw = event.target.value
-                    setPlacementDraftText({ ...placementDraftText, [field]: raw })
-                    const trimmed = raw.trim()
-                    const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN
-                    setPlacement({ ...(placement ?? data.placement), [field]: parsed })
-                  }}
-                  onBlur={() => {
-                    const raw = placementDraftText[field]
-                    if (raw === undefined) return
-                    const trimmed = raw.trim()
-                    if (trimmed.length > 0 && Number.isFinite(Number(trimmed))) {
-                      setPlacementDraftText({
-                        ...(field !== 'x' && placementDraftText.x !== undefined ? { x: placementDraftText.x } : {}),
-                        ...(field !== 'y' && placementDraftText.y !== undefined ? { y: placementDraftText.y } : {}),
-                      })
-                    }
-                  }}
-                />
-              </label>)}
-            </div>
-            <div className={css.toolbar}>
-              <Button
-                size="sm" variant="primary"
-                disabled={!ready || placement === null || !Object.values(placement).every(Number.isInteger)
-                  || placement.width <= 0 || placement.height <= 0}
-                title={placement === null ? t('disabledHintModifyPlacementToSave') : undefined}
-                onClick={() => {
-                  if (placement === null) return
-                  void update({ placement }).then((ok) => {
-                    if (ok) {
-                      setPlacement(null)
-                      setPlacementDraftText({})
-                    }
-                  })
-                }}
-              >
-                {t('savePlacement')}
-              </Button>
-            </div>
-          </div>
-        </details>
+        <PetPlacementSection
+          fieldId={fieldId}
+          isWebCarrier={isWebCarrier === true}
+          ready={ready}
+          savedPlacement={data.placement}
+          placement={placement}
+          placementDraftText={placementDraftText}
+          setPlacement={setPlacement}
+          setPlacementDraftText={setPlacementDraftText}
+          update={update}
+          t={t}
+        />
       </div>
 
       <section className={css.saveBar} data-dirty={hasUnsavedChanges || undefined} aria-label={hasUnsavedChanges ? t('unsavedChangesTitle') : undefined}>

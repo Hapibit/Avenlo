@@ -215,6 +215,8 @@ export function parseOptionalDeliveryMode(rawMode: string | undefined): 'backgro
     )
 }
 
+const POINTER_SPACE_ACTIONS = new Set(['click', 'double_click', 'triple_click', 'hover', 'mouse_move', 'drag', 'scroll'])
+
 function assertScreenOnlySpace(action: string, coordSpace: CoordinateSpace | undefined): void {
   if (coordSpace === 'image') {
     throw new ObservationError('INVALID_ACTION', `observation: ${action} 动作不支持 image 坐标系`)
@@ -288,14 +290,12 @@ function parseAtomicObservationAction(raw: RawActionInput, targetLabel: string):
       return { kind: 'scroll', target: targetLabel, ...pos, ...pickDefined({ deltaX, deltaY, coordinateSpace: coordSpace }) }
     }
     case 'type_text': {
-      assertScreenOnlySpace('type_text', coordSpace)
       if (typeof raw.text !== 'string' || raw.text.length === 0) {
         throw new ObservationError('INVALID_ACTION', 'observation: type_text 动作必须提供非空 text')
       }
       return { kind: 'type_text', target: targetLabel, text: raw.text }
     }
     case 'press_key': {
-      assertScreenOnlySpace('press_key', coordSpace)
       if (typeof raw.key !== 'string' || (raw.key !== ' ' && raw.key.trim().length === 0)) {
         throw new ObservationError('INVALID_ACTION', 'observation: press_key 动作必须提供非空 key')
       }
@@ -304,7 +304,6 @@ function parseAtomicObservationAction(raw: RawActionInput, targetLabel: string):
       return { kind: 'press_key', target: targetLabel, key: keyValue }
     }
     case 'hotkey': {
-      assertScreenOnlySpace('hotkey', coordSpace)
       if (!Array.isArray(raw.keys)) {
         throw new ObservationError('INVALID_ACTION', 'observation: hotkey 动作必须提供非空字符串数组 keys')
       }
@@ -497,9 +496,6 @@ export function extractBatchStepRaw(candidate: unknown, stepIndex: number): RawA
 export function parseObservationAction(raw: RawActionInput, targetLabel: string): ObservationAction {
   if (raw.action === 'batch') {
     const coordSpace = parseOptionalCoordinateSpace(raw.coordinate_space ?? raw.coordinateSpace)
-    if (coordSpace === 'image') {
-      throw new ObservationError('INVALID_ACTION', 'observation: batch 顶层不支持 coordinate_space="image"，请在具体子步骤中指定')
-    }
     const rawSteps: readonly unknown[] | undefined = Array.isArray(raw.steps) ? raw.steps : undefined
     if (rawSteps === undefined || rawSteps.length < 1 || rawSteps.length > MAX_BATCH_STEPS) {
       throw new ObservationError(
@@ -520,7 +516,10 @@ export function parseObservationAction(raw: RawActionInput, targetLabel: string)
           )
         }
       }
-      steps.push(parseAtomicObservationAction(stepRaw, targetLabel))
+      const inheritSpace = coordSpace !== undefined && stepRaw.coordinate_space === undefined
+        && stepRaw.coordinateSpace === undefined && typeof stepRaw.action === 'string' && POINTER_SPACE_ACTIONS.has(stepRaw.action)
+        && (stepRaw.action !== 'scroll' || stepRaw.x !== undefined || stepRaw.y !== undefined)
+      steps.push(parseAtomicObservationAction(inheritSpace ? { ...stepRaw, coordinate_space: coordSpace } : stepRaw, targetLabel))
     }
     return {
       kind: 'batch',

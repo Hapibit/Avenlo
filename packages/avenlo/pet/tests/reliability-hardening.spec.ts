@@ -1,36 +1,20 @@
-import * as fs from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import * as atomicWrite from '@deepseek-ai/dsh-atomic-write'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import * as petPlugin from '../src/index.ts'
 import { PetStore } from '../src/store.ts'
-
-vi.mock('node:fs', async (importOriginal) => {
-  const original = await importOriginal<typeof fs>()
-  return {
-    ...original,
-    readFileSync: vi.fn(original.readFileSync),
-  }
-})
-
-vi.mock('@deepseek-ai/dsh-atomic-write', async (importOriginal) => {
-  const original = await importOriginal<typeof atomicWrite>()
-  return {
-    ...original,
-    withFileLock: vi.fn(original.withFileLock),
-    writeFileAtomic: vi.fn(original.writeFileAtomic),
-  }
-})
+import { readPetStatePayload, writePetStatePayload } from '../src/store-runtime-views.ts'
 
 class SilentAdapter extends LlmAdapter {
   override async *stream(_request: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -46,9 +30,11 @@ const signal = () => new AbortController().signal
 
 afterEach(async () => {
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   for (const cleanup of cleanups.splice(0).reverse()) {
     await cleanup().catch(() => {})
   }
+  closeAllPetCoreDbs()
   for (const dir of dirs.splice(0)) {
     if (!resolve(dir).startsWith(resolve(tmpdir()) + sep + 'avenlo-pet-hardening-')) {
       throw new Error('unexpected cleanup path')
@@ -86,35 +72,31 @@ function ownerRemoteFor(ctx: Context): petPlugin.PetUiRemote {
 }
 
 describe('pet reliability & caching hardening', () => {
-  it('skips repeated synchronous readFileSync on hot view calls via (mtimeMs, size) cache while catching external edits', async () => {
+  it('reads pet_state cleanly from avenlo-core.sqlite on hot view calls while catching external SQLite edits', async () => {
     const dir = await makeTempDir()
-    const path = join(dir, 'pet.json')
+    const path = join(dir, 'avenlo-core.sqlite')
     const store = await PetStore.open(path)
     cleanups.push(() => store.close())
-
-    const readSpy = vi.mocked(fs.readFileSync)
-    readSpy.mockClear()
 
     for (let i = 0; i < 6; i++) {
       expect(store.collectionView().revision).toBe(0)
       expect(store.view().revision).toBe(0)
       await expect(store.readCollectionView(signal())).resolves.toMatchObject({ revision: 0 })
     }
-    expect(readSpy).not.toHaveBeenCalled()
 
-    const raw = JSON.parse(await readFile(path, 'utf8')) as { revision: number; pets: Record<string, { revision: number; profile: { name: string } }> }
+    const db = openPetCoreDb(path)
+    const raw = JSON.parse(readPetStatePayload(db) ?? '{}') as { revision: number; pets: Record<string, { revision: number; profile: { name: string } }> }
     const petEntry = raw.pets['avenlo-pet']
     if (petEntry !== undefined) {
       petEntry.revision += 1
       petEntry.profile.name = '外部修改触发校验'
     }
-    await writeFile(path, JSON.stringify(raw), 'utf8')
+    writePetStatePayload(db, raw.revision, JSON.stringify(raw))
 
     expect(() => store.collectionView()).toThrow(/stale|refresh|同步/iu)
-    expect(readSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('serializes feedback writes with withFileLock and flushes pending feedbackWriteQueue on shutdown', async () => {
+  it('persists proactive feedback to pet_proactive_feedback in avenlo-core.sqlite and flushes on shutdown', async () => {
     const home = await makeTempDir()
     vi.stubEnv('DSH_HOME', home)
     const ctx = new Context()
@@ -126,45 +108,20 @@ describe('pet reliability & caching hardening', () => {
     await mountAgentLoopTestHarness(ctx)
     await ctx.plugin(petPlugin)
 
-    const feedbackPath = join(home, 'avenlo', 'pet', 'proactive-feedback.json')
-    const lockSpy = vi.mocked(atomicWrite.withFileLock)
-    const writeSpy = vi.mocked(atomicWrite.writeFileAtomic)
-    const originalWrite = writeSpy.getMockImplementation()
-    if (originalWrite === undefined) throw new Error('expected writeFileAtomic spy')
-
-    let enteredFeedbackWrite!: () => void
-    let releaseFeedbackWrite!: () => void
-    const enteredGate = new Promise<void>((resolveGate) => { enteredFeedbackWrite = resolveGate })
-    const holdGate = new Promise<void>((resolveGate) => { releaseFeedbackWrite = resolveGate })
-
-    let gatedOnce = false
-    writeSpy.mockImplementation(async (targetPath, content, opts) => {
-      if (!gatedOnce && targetPath === feedbackPath) {
-        gatedOnce = true
-        enteredFeedbackWrite()
-        await holdGate
-      }
-      return originalWrite(targetPath, content, opts)
-    })
-
     const owner = ownerRemoteFor(ctx)
     owner.recordNoticeFeedback({ outcome: 'dismissed', noticeId: 'proactive-lock-1' }, signal())
-    await enteredGate
-
-    // Enqueue a second write and start plugin shutdown before the first lock/atomic write finishes.
     owner.recordNoticeFeedback({ outcome: 'replied', noticeId: 'proactive-lock-2' }, signal())
-    let disposed = false
-    const disposeTask = ctx.fiber.dispose().then(() => { disposed = true })
+    await ctx.fiber.dispose()
 
-    await new Promise(resolveDelay => setTimeout(resolveDelay, 30))
-    expect(disposed).toBe(false)
+    const coreDbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    expect(existsSync(coreDbPath)).toBe(true)
+    expect(existsSync(join(home, 'avenlo', 'pet', 'proactive-feedback.json'))).toBe(false)
 
-    releaseFeedbackWrite()
-    await disposeTask
-
-    expect(disposed).toBe(true)
-    expect(lockSpy.mock.calls.some(([target]) => target === feedbackPath)).toBe(true)
-    const persisted = JSON.parse(await readFile(feedbackPath, 'utf8')) as {
+    const db = openPetCoreDb(coreDbPath)
+    const row = db.withRead(tx =>
+      tx.prepare('SELECT payload_json FROM pet_proactive_feedback WHERE singleton = 1').get(),
+    undefined) as { payload_json?: string } | undefined
+    const persisted = JSON.parse(row?.payload_json ?? '{}') as {
       version: number
       calibration: readonly { kind: string; dismissed: number; replied: number }[]
     }
@@ -174,7 +131,7 @@ describe('pet reliability & caching hardening', () => {
 
   it('uses lightweight anger() and moodLabel() without calling snapshot() or bodyOverview() in readCompanionAngerSnapshot', async () => {
     const dir = await makeTempDir()
-    const store = await PetStore.open(join(dir, 'pet.json'))
+    const store = await PetStore.open(join(dir, 'avenlo-core.sqlite'))
     cleanups.push(() => store.close())
 
     const angerSpy = vi.fn(() => 0.42)

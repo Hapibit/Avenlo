@@ -10,17 +10,12 @@ import type { LiveVisionStreamManager } from './live-vision-stream.ts'
 import type {
   DesktopPulseService,
   DesktopPulseSnapshot,
-  SkydiveDirectActionResult,
-  SkydiveDirectStreamInput,
-  SkydiveDirectStreamResult,
   SkydiveInitialFrameResult,
-  SkydiveOmniFastActionRequest,
   SkydivePlayControlAction,
   SkydivePlayControlResult,
   SkydiveReflexKeyRequest,
   SkydiveReflexKeyResult,
-  SkydiveReflexTargetRequest,
-  SkydiveSpeedGear,
+  WebRtcStreamViewport,
 } from './types.ts'
 
 /**
@@ -36,25 +31,31 @@ export function createLiveVisionDesktopPulse(deps: {
   readonly isPanicSilent: () => boolean
   readonly setAmbientEnabled: (enabled: boolean) => DesktopPulseSnapshot
   readonly redirectControl: (sessionId: SessionId, reason: ControlRedirectReason) => boolean
-  readonly dispatchSkydiveReflexKey?: (sessionId: SessionId, request: SkydiveReflexKeyRequest) => Promise<SkydiveReflexKeyResult>
-  readonly dispatchSkydiveReflexTarget?: (sessionId: SessionId, request: SkydiveReflexTargetRequest) => Promise<SkydiveDirectActionResult>
-  readonly dispatchSkydiveOmniAction?: (sessionId: SessionId, request: SkydiveOmniFastActionRequest) => Promise<SkydiveDirectActionResult>
-  readonly handleSkydivePlayControl?: (sessionId: SessionId, action: SkydivePlayControlAction) => SkydivePlayControlResult
-  readonly startSkydiveContinuousPlay?: (sessionId: SessionId, goalText: string, gear?: SkydiveSpeedGear) => void
-  readonly isSkydiveTerseSpeechActive?: (sessionId: SessionId) => boolean
-  readonly prewarmSkydivePerception?: (sessionId: SessionId) => void
-  readonly releaseSkydiveLease?: (sessionId: SessionId) => void
-  readonly captureSkydiveInitialFrame?: (sessionId: SessionId, signal?: AbortSignal) => Promise<SkydiveInitialFrameResult | undefined>
-  readonly dispatchSkydiveDirectStream?: (
+  readonly dispatchSkydiveReflexKey?: (
     sessionId: SessionId,
-    input: SkydiveDirectStreamInput,
-    signal: AbortSignal,
-  ) => Promise<SkydiveDirectStreamResult>
+    request: SkydiveReflexKeyRequest,
+    signal?: AbortSignal,
+  ) => Promise<SkydiveReflexKeyResult>
+  readonly handleSkydivePlayControl?: (sessionId: SessionId, action: SkydivePlayControlAction) => SkydivePlayControlResult
+  readonly releaseSkydiveLease?: (sessionId: SessionId) => void
+  readonly setWebRtcViewport?: (sessionId: SessionId, viewport: WebRtcStreamViewport | null) => void
+  readonly currentSkydiveControlEpoch?: (sessionId: SessionId) => number
+  readonly beginSkydiveCall?: (sessionId: SessionId, startedAtMs?: number) => void
+  readonly prewarmSkydivePerception?: (sessionId: SessionId) => void
+  readonly isSkydiveTerseSpeechActive?: (sessionId: SessionId) => boolean
+  readonly captureSkydiveInitialFrame?: (
+    sessionId: SessionId,
+    signal?: AbortSignal,
+    traceId?: string,
+  ) => Promise<SkydiveInitialFrameResult | undefined>
 }): DesktopPulseService {
   const {
-    dispatchSkydiveReflexKey, dispatchSkydiveReflexTarget, dispatchSkydiveOmniAction,
-    handleSkydivePlayControl, startSkydiveContinuousPlay, isSkydiveTerseSpeechActive,
-    prewarmSkydivePerception, releaseSkydiveLease, captureSkydiveInitialFrame, dispatchSkydiveDirectStream,
+    dispatchSkydiveReflexKey,
+    handleSkydivePlayControl,
+    releaseSkydiveLease, setWebRtcViewport,
+    currentSkydiveControlEpoch,
+    beginSkydiveCall, prewarmSkydivePerception, isSkydiveTerseSpeechActive,
+    captureSkydiveInitialFrame,
   } = deps
   return {
     current: () => deps.ambient.current(),
@@ -66,9 +67,10 @@ export function createLiveVisionDesktopPulse(deps: {
       deps.liveVision.clearAll()
     },
     isLiveVisionActive: sessionId => deps.liveVision.isActive(sessionId),
-    peekLiveFrame: (sessionId, after) => deps.isPanicSilent() ? undefined : deps.liveVision.peekLiveFrame(sessionId, after),
-    isLiveFrameCurrent: (sessionId, capturedAt, target) =>
-      !deps.isPanicSilent() && deps.liveVision.isLiveFrameCurrent(sessionId, capturedAt, target),
+    peekLiveFrame: (sessionId, after, options) =>
+      deps.isPanicSilent() ? undefined : deps.liveVision.peekLiveFrame(sessionId, after, options),
+    isLiveFrameCurrent: (sessionId, capturedAt, target, options) =>
+      !deps.isPanicSilent() && deps.liveVision.isLiveFrameCurrent(sessionId, capturedAt, target, options),
     peekWatchFrames: (sessionId, target) => {
       if (deps.isPanicSilent() || deps.liveVision.isPrivacyPaused(sessionId)) return []
       const live = deps.liveVision.peekFrames(sessionId, target)
@@ -88,52 +90,45 @@ export function createLiveVisionDesktopPulse(deps: {
     },
     interruptForRedirect: (id, reason) => Boolean(id.trim()) && deps.redirectControl(SessionId(id.trim()), reason),
     ...(dispatchSkydiveReflexKey && {
-      dispatchSkydiveReflexKey: (id, req) => id.trim()
-        ? dispatchSkydiveReflexKey(SessionId(id.trim()), req)
+      dispatchSkydiveReflexKey: (id, req, signal) => id.trim()
+        ? dispatchSkydiveReflexKey(SessionId(id.trim()), req, signal)
         : Promise.resolve({ handled: false }),
-    }),
-    ...(dispatchSkydiveReflexTarget && {
-      dispatchSkydiveReflexTarget: (id, req) => id.trim()
-        ? dispatchSkydiveReflexTarget(SessionId(id.trim()), req)
-        : Promise.resolve({ handled: false, delegate: true }),
-    }),
-    ...(dispatchSkydiveOmniAction && {
-      dispatchSkydiveOmniAction: (id, req) => id.trim()
-        ? dispatchSkydiveOmniAction(SessionId(id.trim()), req)
-        : Promise.resolve({ handled: false, delegate: true }),
     }),
     ...(handleSkydivePlayControl && {
       handleSkydivePlayControl: (id, act) => id.trim()
         ? handleSkydivePlayControl(SessionId(id.trim()), act)
         : { handled: false, phase: 'idle', gear: 'normal' },
     }),
-    ...(startSkydiveContinuousPlay && {
-      startSkydiveContinuousPlay: (id, goal, gear) => {
-        if (id.trim()) startSkydiveContinuousPlay(SessionId(id.trim()), goal, gear)
+    ...(releaseSkydiveLease && {
+      releaseSkydiveLease: (id) => {
+        if (id.trim()) releaseSkydiveLease(SessionId(id.trim()))
       },
     }),
-    ...(isSkydiveTerseSpeechActive && {
-      isSkydiveTerseSpeechActive: id => Boolean(id.trim()) && isSkydiveTerseSpeechActive(SessionId(id.trim())),
+    ...(setWebRtcViewport && {
+      setWebRtcViewport: (id, viewport) => {
+        if (id.trim()) setWebRtcViewport(SessionId(id.trim()), viewport)
+      },
+    }),
+    ...(currentSkydiveControlEpoch && {
+      currentSkydiveControlEpoch: id => id.trim() ? currentSkydiveControlEpoch(SessionId(id.trim())) : 0,
+    }),
+    ...(beginSkydiveCall && {
+      beginSkydiveCall: (id, startedAtMs) => {
+        if (id.trim()) beginSkydiveCall(SessionId(id.trim()), startedAtMs)
+      },
     }),
     ...(prewarmSkydivePerception && {
       prewarmSkydivePerception: (id) => {
         if (id.trim()) prewarmSkydivePerception(SessionId(id.trim()))
       },
     }),
-    ...(releaseSkydiveLease && {
-      releaseSkydiveLease: (id) => {
-        if (id.trim()) releaseSkydiveLease(SessionId(id.trim()))
-      },
+    ...(isSkydiveTerseSpeechActive && {
+      isSkydiveTerseSpeechActive: id => Boolean(id.trim()) && isSkydiveTerseSpeechActive(SessionId(id.trim())),
     }),
     ...(captureSkydiveInitialFrame && {
-      captureSkydiveInitialFrame: (id, signal) => id.trim()
-        ? captureSkydiveInitialFrame(SessionId(id.trim()), signal)
+      captureSkydiveInitialFrame: (id, signal, traceId) => id.trim()
+        ? captureSkydiveInitialFrame(SessionId(id.trim()), signal, traceId)
         : Promise.resolve(undefined),
-    }),
-    ...(dispatchSkydiveDirectStream && {
-      dispatchSkydiveDirectStream: (id, input, signal) => id.trim()
-        ? dispatchSkydiveDirectStream(SessionId(id.trim()), input, signal ?? new AbortController().signal)
-        : Promise.resolve({ handled: false, reason: 'invalid_session' }),
     }),
   }
 }

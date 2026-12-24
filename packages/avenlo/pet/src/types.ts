@@ -1,6 +1,4 @@
-export type { TodoRecord } from './todo-types.ts'
-export type { TodoPatch } from './todo-store.ts'
-export type { ReminderLease, ReminderVersion } from './todo-reminder-lease.ts'
+export type { ReminderLease, ReminderVersion, TodoPatch, TodoRecord } from './todo-types.ts'
 export type {
   PetAvatarDriver,
   PetBubbleAction,

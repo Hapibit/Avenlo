@@ -1,25 +1,14 @@
 import type { PetState } from '../src/state.ts'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import * as fs from 'node:fs'
-import * as fsPromises from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
-import * as atomicWrite from '@deepseek-ai/dsh-atomic-write'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { closeAllPetCoreDbs, openPetCoreDb, runSerializedForPetDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload, writePetStatePayload } from '../src/store-runtime-views.ts'
 import type { PetCommandId, PetId } from '../src/types.ts'
-
-vi.mock('node:fs', async (importOriginal) => {
-  const original = await importOriginal<typeof fs>()
-  return { ...original, watch: vi.fn(original.watch), readFileSync: vi.fn(original.readFileSync) }
-})
-vi.mock('node:fs/promises', async (importOriginal) => {
-  const original = await importOriginal<typeof fsPromises>()
-  return { ...original, readFile: vi.fn(original.readFile) }
-})
 
 const roots: string[] = [], stores: PetStore[] = []
 const legacy = brandString<PetId>('avenlo-pet')
@@ -31,15 +20,22 @@ const files = () => ['idle.webm', 'wave.webm'].map(path => ({ path, dataBase64: 
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const store of stores.splice(0)) await store.close()
+  closeAllPetCoreDbs()
   for (const root of roots.splice(0)) {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-cross-store-')) throw new Error('cleanup outside fixture')
     await rm(root, { recursive: true, force: true })
   }
 })
 
+function readDbPayload(path: string): string {
+  const raw = readPetStatePayload(openPetCoreDb(path))
+  if (raw === undefined) throw new Error('pet_state missing')
+  return raw
+}
+
 async function fixture(appearance = false) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-cross-store-')); roots.push(root)
-  const path = join(root, 'pet.json')
+  const path = join(root, 'avenlo-core.sqlite')
   const first = await PetStore.open(path); stores.push(first)
   if (appearance) {
     const candidate = await first.importAppearance(manifest('fish'), files(), first.view().revision, signal())
@@ -77,7 +73,7 @@ it('reconciles another store’s added pet before committing an unrelated edit',
   await second.configure({ profile: { name: '旧宠已改' } }, 0, signal())
   expect(second.collectionView().pets.map(pet => pet.petId)).toContain(added.petId)
   expect(second.viewFor(added.petId)).toMatchObject({ profile: { name: '外部新增' }, revision: 0 })
-  const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+  const disk: unknown = JSON.parse(readDbPayload(path))
   expect(disk).toHaveProperty(['pets', legacy, 'profile', 'name'], '旧宠已改')
   expect(disk).toHaveProperty(['pets', added.petId, 'profile', 'name'], '外部新增')
 })
@@ -102,9 +98,9 @@ it('revokes a stale candidate and refreshes the pet when another store commits a
   const original = first.view()
   const candidate = await second.importAppearance(manifest('candidate'), files(), second.view().revision, signal())
   await first.configure({ profile: { name: '另一进程的新名字' } }, original.revision, signal())
-  const bytes = await readFile(path)
+  const beforePayload = readDbPayload(path)
   await expect(second.confirmAppearance(candidate.pendingAppearance!.requestId, true, '', signal())).rejects.toThrow(/revision|revoked|pending|conflict/i)
-  expect(await readFile(path)).toEqual(bytes)
+  expect(readDbPayload(path)).toBe(beforePayload)
   expect(second.view()).toMatchObject({ revision: original.revision + 1, profile: { name: '另一进程的新名字' }, appearance: { id: 'fish' }, pendingAppearance: null })
 })
 
@@ -149,21 +145,22 @@ it('preserves an unchanged pet candidate when another store only adds a differen
   expect(second.view().pendingAppearance?.requestId).toBe(pending.pendingAppearance!.requestId)
 })
 
-it('closes the watcher and cancels its blocked refresh before waiting on another writer', async () => {
+it('cancels a blocked refresh before waiting on another serialized writer when closing', async () => {
   const { path, first } = await fixture()
   let entered!: () => void, release!: () => void
   const enteredGate = new Promise<void>((resolve) => { entered = resolve })
   const releaseGate = new Promise<void>((resolve) => { release = resolve })
-  const holder = withFileLock(path, async () => { entered(); await releaseGate })
+  const holder = runSerializedForPetDb(path, undefined, async () => { entered(); await releaseGate }, 'pet-state')
   await enteredGate
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const disk = JSON.parse(await readFile(path, 'utf8')) as { revision: number; pets: Record<string, PetState> }
+    const db = openPetCoreDb(path)
+    const disk = JSON.parse(readDbPayload(path)) as { revision: number; pets: Record<string, PetState> }
     const originalPet = disk.pets[legacy]
     if (originalPet === undefined) throw new Error('Fixture is missing the original pet')
     originalPet.revision++
     originalPet.profile.name = '另一写入者'
-    await writeFile(path, JSON.stringify(disk))
+    writePetStatePayload(db, disk.revision, JSON.stringify(disk))
     expect(() => first.collectionView()).toThrow(/stale|refresh|同步/i)
     const timeout = new Promise<string>((resolve) => { timer = setTimeout(() => { resolve('timeout') }, 1000) })
     const result = await Promise.race([first.close().then(() => 'closed'), timeout])
@@ -173,13 +170,18 @@ it('closes the watcher and cancels its blocked refresh before waiting on another
   } finally { if (timer !== undefined) clearTimeout(timer); release(); await holder }
 })
 
-it('waits for an already-started atomic writer before close completes', async () => {
+it('waits for an already-started writer before close completes', async () => {
   const { path, first } = await fixture()
   let entered!: () => void, resume!: () => void
   const enteredGate = new Promise<void>((resolve) => { entered = resolve })
   const resumeGate = new Promise<void>((resolve) => { resume = resolve })
-  const original = atomicWrite.writeFileAtomic
-  vi.spyOn(atomicWrite, 'writeFileAtomic').mockImplementationOnce(async (...args) => { entered(); await resumeGate; return original(...args) })
+  const rawPersist: unknown = Reflect.get(first, 'persistCollection')
+  if (typeof rawPersist !== 'function') throw new Error('missing persistCollection')
+  Reflect.set(first, 'persistCollection', async (...args: unknown[]): Promise<void> => {
+    entered()
+    await resumeGate
+    await Promise.resolve(Reflect.apply(rawPersist, first, args))
+  })
   const update = first.configure({ profile: { name: '已开始写入' } }, 0, signal())
   await enteredGate
   try {
@@ -189,57 +191,25 @@ it('waits for an already-started atomic writer before close completes', async ()
     expect(closed).toBe(false)
     resume()
     await update; await closing
-    const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+    const disk: unknown = JSON.parse(readDbPayload(path))
     expect(disk).toHaveProperty(['pets', legacy, 'profile', 'name'], '已开始写入')
     expect(() => first.view()).toThrow(/disposed|closed|closing/i)
-  } finally { resume(); await update.catch(() => {}) }
+  } finally { Reflect.set(first, 'persistCollection', rawPersist); resume(); await update.catch(() => {}) }
 })
 
-it('does not retry a persistently corrupt external file in an observer notification loop', async () => {
+it('does not retry a persistently corrupt external row in an observer notification loop', async () => {
   const { path, first } = await fixture()
   let notifications = 0
   const off = first.subscribe(() => { notifications++; try { first.collectionView() } catch { /* 消费方观察明确错误。 */ } })
   try {
-    await writeFile(path, '{broken')
+    const db = openPetCoreDb(path)
+    writePetStatePayload(db, 1, '{broken')
+    db.notifyDomainChanged('pet', { revision: 1 })
     await vi.waitFor(() => { expect(notifications).toBeGreaterThan(0) }, { timeout: 3000, interval: 20 })
     const before = notifications
     await new Promise<void>((resolve) => { setTimeout(resolve, 150) })
     expect(notifications - before).toBeLessThan(10)
     expect(() => first.collectionView()).toThrow(/external|invalid|sync|同步/i)
-    expect(await readFile(path, 'utf8')).toBe('{broken')
+    expect(readDbPayload(path)).toBe('{broken')
   } finally { off(); first.dispose(); await first.idle() }
-})
-
-it('rebuilds a failed watcher and publishes the next external collection revision to existing subscribers', async () => {
-  const { path, first } = await fixture()
-  const result = vi.mocked(fs.watch).mock.results.at(-1)
-  const watcher = result?.type === 'return' ? result.value : undefined
-  if (watcher === undefined) throw new Error('fixture watcher missing')
-  const off = first.subscribe(vi.fn())
-  try {
-    watcher.emit('error', Object.assign(new Error('fixture watcher error'), { code: 'EPERM' }))
-    expect(first.collectionView().revision).toBe(0)
-    await vi.waitFor(() => { expect(vi.mocked(fs.watch).mock.results.at(-1)?.value).not.toBe(watcher) })
-    const second = await PetStore.open(path); stores.push(second)
-    const changed = vi.fn()
-    const offChanged = first.subscribe(changed)
-    try {
-      const pet = await second.addPet(legacy, '监听恢复', 0, signal())
-      await vi.waitFor(() => { expect(changed).toHaveBeenCalled() })
-      expect(first.collectionView().pets.some(item => item.petId === pet.petId)).toBe(true)
-    } finally { offChanged() }
-  } finally { off() }
-})
-
-it('retries a transient filesystem read when reading a pet snapshot and preserves corruption errors', async () => {
-  const { path, first } = await fixture()
-  vi.mocked(fs.readFileSync).mockImplementationOnce(() => {
-    throw Object.assign(new Error('fixture synchronous read temporarily busy'), { code: 'EACCES' })
-  })
-  await expect(first.readCollectionView(signal())).resolves.toMatchObject({ revision: 0 })
-  vi.mocked(fsPromises.readFile).mockRejectedValueOnce(Object.assign(new Error('fixture read temporarily busy'), { code: 'EBUSY' }))
-  await expect(first.readPetView(legacy, signal())).resolves.toMatchObject({ revision: 0 })
-  await writeFile(path, '{broken')
-  await expect(first.readCollectionView(signal())).rejects.toThrow()
-  expect(await readFile(path, 'utf8')).toBe('{broken')
 })

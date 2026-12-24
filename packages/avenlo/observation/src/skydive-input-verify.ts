@@ -10,18 +10,23 @@ import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { readEncodedImageDimensions, type EncodedImageDimensions } from './capture-geometry-utils.ts'
 import type { ObservationCaptureStore } from './capture-store.ts'
 import { normalizeObservationTarget } from './consent.ts'
+import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
+import { patchFrameSha256 } from './frame-snapshot.ts'
 import { pickDefined } from './internal-utils.ts'
 import {
   captureFusedPostActionScreenshot,
   DEFAULT_FUSED_SETTLE_MS,
+  resolveAdaptiveFusedSettleMs,
   type FusedScreenshotMode,
 } from './skydive-fast-act.ts'
 import type { SkydiveSecurityGuardSink } from './skydive-security.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import {
   DIRTY_RECT_HASH_TIMEOUT_MS,
+  KEYBOARD_FULLSCREEN_MAD_THRESHOLD,
   resolvePostActionDiff,
   type ActionVerificationBaseline,
 } from './tools-verify-roi.ts'
@@ -53,6 +58,7 @@ export type SkydiveVerificationOutcome =
     readonly fusedCaptureMs?: number
     readonly fusedScreenshotMode?: FusedScreenshotMode
     readonly fusedScreenshotOmittedReason?: string
+    readonly elementsText?: string
   }
   | {
     readonly status: 'unknown'
@@ -65,6 +71,7 @@ export type SkydiveVerificationOutcome =
     readonly fusedCaptureMs?: number
     readonly fusedScreenshotMode?: FusedScreenshotMode
     readonly fusedScreenshotOmittedReason?: string
+    readonly elementsText?: string
   }
 
 /** Request payload scheduling asynchronous verification after `input_ack`. */
@@ -79,6 +86,7 @@ export interface ScheduleInputVerificationRequest {
   readonly skipUiaProbe?: boolean
   readonly settleMs?: number
   readonly fusedScreenshotMode?: Exclude<FusedScreenshotMode, 'none'>
+  readonly matchPriorDimension?: boolean
   readonly skydive?: boolean
   readonly signal: AbortSignal
   readonly onTimings?: (patch: { readonly verification_start_at?: number; readonly verification_done_at?: number }) => void
@@ -138,17 +146,6 @@ export class SkydiveInputVerificationService {
     return this.deps.now === undefined ? performance.now() : this.deps.now()
   }
 
-  /** Read the settled verification outcome for `requestId`, or `undefined` if still pending/absent. */
-  getResult(requestId: string): SkydiveVerificationOutcome | undefined {
-    return this.records.get(requestId)?.outcome
-  }
-
-  /** Await the asynchronous verification outcome for `requestId` (if tracked). */
-  waitFor(requestId: string): Promise<SkydiveVerificationOutcome | undefined> {
-    const rec = this.records.get(requestId)
-    return rec ? rec.promise : Promise.resolve(undefined)
-  }
-
   /**
    * Schedule asynchronous verification immediately after `input_ack` without delaying the caller.
    * Returns a handle carrying the exact same `requestId` and settlement promise.
@@ -157,12 +154,25 @@ export class SkydiveInputVerificationService {
     readonly requestId: string
     readonly promise: Promise<SkydiveVerificationOutcome>
   } {
-    const lastShot = this.deps.getCaptureStore()?.getLastScreenshot(request.sessionId)
+    const captureStore = this.deps.getCaptureStore()
+    const lastShot = captureStore?.getLastScreenshot(request.sessionId)
     const priorTargetKey = lastShot?.targetKey
-    const priorSha256 = lastShot !== undefined && lastShot.png.byteLength > 0
-      ? createHash('sha256').update(lastShot.png).digest('hex')
+    const priorRawDimensions: EncodedImageDimensions | undefined = lastShot !== undefined && lastShot.png.byteLength > 0
+      ? (readEncodedImageDimensions(lastShot.png)
+        ?? (lastShot.geometry !== undefined
+          ? { width: lastShot.geometry.outputWidth, height: lastShot.geometry.outputHeight }
+          : undefined))
       : undefined
-    const promise = this.runVerification(request, priorTargetKey, priorSha256)
+    let priorSha256: string | undefined
+    if (lastShot !== undefined && lastShot.png.byteLength > 0) {
+      if (lastShot.sha256 !== undefined) {
+        priorSha256 = lastShot.sha256
+      } else {
+        priorSha256 = createHash('sha256').update(lastShot.png).digest('hex')
+        if (captureStore !== undefined) patchFrameSha256(captureStore, request.sessionId, lastShot, priorSha256)
+      }
+    }
+    const promise = this.runVerification(request, priorTargetKey, priorSha256, priorRawDimensions)
     const record: VerificationRecord = {
       requestId: request.requestId,
       sessionId: request.sessionId,
@@ -184,6 +194,7 @@ export class SkydiveInputVerificationService {
     request: ScheduleInputVerificationRequest,
     priorTargetKey: string | undefined,
     priorSha256: string | undefined,
+    priorRawDimensions: EncodedImageDimensions | undefined,
   ): Promise<SkydiveVerificationOutcome> {
     // Yield one microtask so fast-path `input_ack` always returns to callers strictly before verification starts.
     await Promise.resolve()
@@ -199,38 +210,120 @@ export class SkydiveInputVerificationService {
     }
 
     const backend = this.deps.resolveBackend()
+    const isKeyboardFullscreenAction = baseline?.roi === undefined
+      && (actionKind === 'press_key' || actionKind === 'hotkey' || actionKind === 'type_text')
     const probeOptions = {
       ...(request.skipUiaProbe === true ? { skipUiaProbe: true } : {}),
+      ...(isKeyboardFullscreenAction ? { madThreshold: KEYBOARD_FULLSCREEN_MAD_THRESHOLD } : {}),
       ...pickDefined({ targetWindowHandle: request.targetWindowHandle }),
     }
 
     const captureStore = this.deps.getCaptureStore()
+    const fgProcessName = request.targetWindowHandle?.processName
+      || captureStore?.getLastWindows(sessionId).find(w => w.isForeground === true)?.processName
+    const effectiveSettleMs = resolveAdaptiveFusedSettleMs({
+      actionKind,
+      ...(request.settleMs === undefined ? {} : { explicitSettleMs: request.settleMs }),
+      ...(fgProcessName === undefined ? {} : { activeProcessName: fgProcessName }),
+      ...(baseline?.activeWindow === undefined ? {} : { activeWindowLabel: baseline.activeWindow }),
+    })
+    const hasBaselineProbes = baseline !== undefined && (
+      baseline.roi !== undefined
+      || baseline.luma !== undefined
+      || baseline.activeWindow !== undefined
+      || baseline.focusedElement !== undefined
+    )
+    const skydiveFused = request.skydive === true
+    const skydiveFusedSettleMs = request.settleMs ?? DEFAULT_FUSED_SETTLE_MS
+    const canEarlyExitSettle = !skydiveFused
+      && request.settleMs === undefined
+      && effectiveSettleMs > DEFAULT_FUSED_SETTLE_MS
+      && hasBaselineProbes
+
+    let earlySettleReleased = false
+    let releaseEarlySettle: (() => void) | undefined
+    let sharedSettlePromise: Promise<void> | undefined
+    const triggerEarlySettle = (): void => {
+      earlySettleReleased = true
+      releaseEarlySettle?.()
+    }
+    const getSharedSettle = (): Promise<void> => {
+      if (sharedSettlePromise === undefined) {
+        const targetWaitMs = skydiveFused ? skydiveFusedSettleMs : effectiveSettleMs
+        const remaining = targetWaitMs - (this.now() - deliveredAt)
+        const allowEarlyGate = skydiveFused ? request.settleMs === undefined : canEarlyExitSettle
+        if (remaining <= 0 || (allowEarlyGate && earlySettleReleased)) {
+          sharedSettlePromise = Promise.resolve()
+        } else if (allowEarlyGate) {
+          const earlyGate = new Promise<void>((resolve) => { releaseEarlySettle = resolve })
+          sharedSettlePromise = Promise.race([
+            waitWithAbortSignal(Math.ceil(remaining), signal),
+            earlyGate,
+          ])
+        } else {
+          sharedSettlePromise = waitWithAbortSignal(Math.ceil(remaining), signal)
+        }
+        void sharedSettlePromise.catch(() => undefined)
+      }
+      return sharedSettlePromise
+    }
+
+    const probeDeadlineMs = Math.max(DIRTY_RECT_HASH_TIMEOUT_MS, effectiveSettleMs + DIRTY_RECT_HASH_TIMEOUT_MS)
     const runDiff = async (): Promise<{ readonly diff?: PostActionDiff; readonly timedOut: boolean }> => {
-      if (baseline === undefined || (baseline.roi === undefined && baseline.luma === undefined
-        && baseline.activeWindow === undefined && baseline.focusedElement === undefined)) {
+      if (baseline === undefined || !hasBaselineProbes) {
+        if (!skydiveFused) triggerEarlySettle()
         return { timedOut: false }
       }
-      let secondSignal: AbortSignal | undefined
+      let boundedSignal: AbortSignal | undefined
+      const probeBounded = async (): Promise<PostActionDiff | undefined> => {
+        const budget = Math.floor(probeDeadlineMs - Math.max(0, this.now() - deliveredAt))
+        if (budget <= 0 || isAborted()) return undefined
+        boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(budget)])
+        return resolvePostActionDiff(backend, targetLabel, baseline, boundedSignal, probeOptions)
+      }
       try {
         const first = await resolvePostActionDiff(backend, targetLabel, baseline, signal, probeOptions)
-        if (!first.changed && !isAborted() && (baseline.roi !== undefined || baseline.luma !== undefined)) {
-          const settleMs = request.settleMs ?? DEFAULT_FUSED_SETTLE_MS
-          const remaining = settleMs - (this.now() - deliveredAt)
-          if (remaining > 0) await waitWithAbortSignal(Math.ceil(remaining), signal)
-          if (!isAborted()) {
-            const budget = Math.floor(DIRTY_RECT_HASH_TIMEOUT_MS - Math.max(0, this.now() - deliveredAt))
-            if (budget > 0) {
-              secondSignal = AbortSignal.any([signal, AbortSignal.timeout(budget)])
-              return { diff: await resolvePostActionDiff(backend, targetLabel, baseline, secondSignal, probeOptions), timedOut: false }
+        if (first.changed || isAborted()) {
+          if (first.changed && skydiveFused) {
+            triggerEarlySettle()
+          } else if (first.changed && canEarlyExitSettle) {
+            const minPaintRemain = DEFAULT_FUSED_SETTLE_MS - (this.now() - deliveredAt)
+            if (minPaintRemain > 0) await waitWithAbortSignal(Math.ceil(minPaintRemain), signal)
+          }
+          return { diff: first, timedOut: false }
+        }
+        if (baseline.roi !== undefined || baseline.luma !== undefined || canEarlyExitSettle) {
+          const checkpoints = canEarlyExitSettle
+            ? [DEFAULT_FUSED_SETTLE_MS, Math.min(75, effectiveSettleMs), effectiveSettleMs]
+            : [request.settleMs ?? DEFAULT_FUSED_SETTLE_MS]
+          let latestDiff: PostActionDiff = first
+          let prevCheckpoint = -1
+          for (const targetElapsedMs of checkpoints) {
+            if (targetElapsedMs <= prevCheckpoint || isAborted()) continue
+            prevCheckpoint = targetElapsedMs
+            if (!canEarlyExitSettle && targetElapsedMs === effectiveSettleMs) {
+              await getSharedSettle()
+            } else {
+              const remaining = targetElapsedMs - (this.now() - deliveredAt)
+              if (remaining > 0) await waitWithAbortSignal(Math.ceil(remaining), signal)
+            }
+            const next = await probeBounded()
+            if (next === undefined) break
+            latestDiff = next
+            if (next.changed) {
+              return { diff: next, timedOut: false }
             }
           }
+          return { diff: latestDiff, timedOut: false }
         }
         return { diff: first, timedOut: false }
       } catch (error: unknown) {
         if (isAborted()) return { timedOut: false }
-        if (secondSignal?.aborted || isAbortOrTimeoutError(error)) return { timedOut: true }
+        if (boundedSignal?.aborted || isAbortOrTimeoutError(error)) return { timedOut: true }
         this.deps.ctx.logger.debug('skydive-input-verify: diff probe failed (%s)', sanitizeVerificationError(error))
         return { timedOut: false }
+      } finally {
+        if (!skydiveFused) triggerEarlySettle()
       }
     }
 
@@ -247,13 +340,19 @@ export class SkydiveInputVerificationService {
           captureStore,
           ...(guardStore === undefined ? {} : { guardStore }),
           ...(this.deps.states === undefined ? {} : { states: this.deps.states }),
-          ...(request.skydive === true ? { skydive: true } : {}),
+          ...(skydiveFused ? { skydive: true } : {}),
           ...(ocrProvider === undefined ? {} : { ocrProvider }),
           ...(this.deps.onSecurityScanned === undefined ? {} : { onSecurityScanned: this.deps.onSecurityScanned }),
           targetLabel,
           actionKind,
           mode: request.fusedScreenshotMode,
-          ...(request.settleMs === undefined ? {} : { settleMs: request.settleMs }),
+          ...(request.matchPriorDimension === true && priorRawDimensions !== undefined
+            ? { maxDimension: Math.max(SKYDIVE_CAPTURE_MAX_DIMENSION, priorRawDimensions.width, priorRawDimensions.height) }
+            : {}),
+          ...(skydiveFused
+            ? { settleMs: skydiveFusedSettleMs }
+            : (request.settleMs === undefined ? {} : { settleMs: request.settleMs })),
+          settleWait: getSharedSettle(),
           signal,
         })
       } catch (error: unknown) {
@@ -278,18 +377,44 @@ export class SkydiveInputVerificationService {
         fusedCaptureMs: fused.fusedCaptureMs,
         fusedScreenshotMode: fused.fusedScreenshotMode,
         fusedScreenshotOmittedReason: fused.omittedReason,
+        elementsText: fused.elementsText,
       })
 
     if (isAborted()) {
       return { status: 'unknown', requestId, reason: 'aborted', verificationStartAt, verificationDoneAt, ...fusedFields }
     }
 
+    const expectedTargetKey = normalizeObservationTarget(targetLabel).key
+    const targetMatches = priorTargetKey !== undefined && priorTargetKey === expectedTargetKey
+    const dimensionsMatch = priorRawDimensions !== undefined
+      && fused?.rawDimensions !== undefined
+      && priorRawDimensions.width === fused.rawDimensions.width
+      && priorRawDimensions.height === fused.rawDimensions.height
+    const sha256Changed = fused?.screenshotRef !== undefined
+      && priorSha256 !== undefined
+      && fused.postSha256 !== undefined
+      && targetMatches
+      && dimensionsMatch
+      ? fused.postSha256 !== priorSha256
+      : undefined
+
     if (diff !== undefined && diff.verificationSource !== 'none') {
-      const verificationSource = diff.roiDiff !== undefined ? 'roi' as const : diff.verificationSource
+      const combineUiaWithSha = diff.verificationSource === 'uia' && sha256Changed !== undefined
+      const verificationSource = diff.roiDiff !== undefined
+        ? 'roi' as const
+        : (combineUiaWithSha ? 'mad-and-uia' as const : diff.verificationSource)
+      const fullscreenShaConfirmed = diff.roiDiff === undefined
+        && diff.verificationSource === 'mad'
+        && !diff.changed
+        && sha256Changed === true
+        && (diff.visualDiffMad ?? 0) >= 0.002
+      const changed = combineUiaWithSha
+        ? (diff.changed || sha256Changed)
+        : (diff.changed || fullscreenShaConfirmed)
       const outcome: SkydiveVerificationOutcome = {
         status: 'verified',
         requestId,
-        changed: diff.changed,
+        changed,
         verificationSource,
         ...pickDefined({
           visualDiffMad: diff.visualDiffMad,
@@ -301,32 +426,24 @@ export class SkydiveInputVerificationService {
         verificationDoneAt,
         ...fusedFields,
       }
-      if (diff.changed) {
+      if (changed) {
         captureStore?.bumpPerceptionGeneration(sessionId)
         this.deps.onSceneChanged?.(sessionId, outcome)
       }
       return outcome
     }
 
-    const expectedTargetKey = normalizeObservationTarget(targetLabel).key
-    const targetMatches = priorTargetKey === undefined || priorTargetKey === expectedTargetKey
-    if (
-      fused?.screenshotRef !== undefined
-      && priorSha256 !== undefined
-      && fused.postSha256 !== undefined
-      && targetMatches
-    ) {
-      const changed = fused.postSha256 !== priorSha256
+    if (sha256Changed !== undefined) {
       const outcome: SkydiveVerificationOutcome = {
         status: 'verified',
         requestId,
-        changed,
+        changed: sha256Changed,
         verificationSource: 'mad',
         verificationStartAt,
         verificationDoneAt,
         ...fusedFields,
       }
-      if (changed) {
+      if (sha256Changed) {
         captureStore?.bumpPerceptionGeneration(sessionId)
         this.deps.onSceneChanged?.(sessionId, outcome)
       }

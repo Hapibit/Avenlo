@@ -3,6 +3,7 @@ import type { RawData } from 'ws'
 import { aliyunSocketFailure, LiveVoiceError } from '../failure.js'
 import { asPlainRecord } from '../host-utils.js'
 import { parseUsageMetrics, type LiveUsageMetric } from '../protocol.js'
+import { ALIYUN_TTS_SYSTEM_VOICES, QWEN_OMNI_DEFAULT_VOICE } from './voices-catalog.js'
 
 /** 阿里云实时 WebSocket 帧的松散对象视图。 */
 export type UnknownRecord = Record<string, unknown>
@@ -12,6 +13,7 @@ export interface ClientResponseSlot {
   readonly seq: number
   id: string | undefined
   cancelled: boolean
+  readonly continuation?: { readonly itemId: string; readonly taskId: string }
 }
 
 /** 遇服务器响应忙时的延迟重试定时器状态。 */
@@ -52,6 +54,29 @@ export function rawDataToString(data: RawData): string {
 export function closeSocket(socket: WebSocket): void {
   if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
     socket.close(1000, 'done')
+  }
+}
+
+/** 从百炼 `session.updated` 事件核验服务端实际接受的 VAD 模式与阈值。 */
+export function summarizeSessionUpdatedConfig(payload: UnknownRecord): {
+  readonly vadType: string
+  readonly silenceDurationMs?: number
+  readonly threshold?: number
+  readonly downgradedFromEc: boolean
+} {
+  const session = asPlainRecord(payload.session)
+  const td = session === undefined ? undefined : asPlainRecord(session.turn_detection)
+  const vadType = td === undefined ? 'unknown' : (stringField(td, 'type') ?? 'unknown')
+  const silenceDurationMs = typeof td?.silence_duration_ms === 'number' && Number.isFinite(td.silence_duration_ms)
+    ? td.silence_duration_ms
+    : undefined
+  const threshold = typeof td?.threshold === 'number' && Number.isFinite(td.threshold) ? td.threshold : undefined
+  const downgradedFromEc = vadType !== 'unknown' && vadType !== 'semantic_vad_ec'
+  return {
+    vadType,
+    ...(silenceDurationMs === undefined ? {} : { silenceDurationMs }),
+    ...(threshold === undefined ? {} : { threshold }),
+    downgradedFromEc,
   }
 }
 
@@ -290,4 +315,52 @@ export async function openAliyunRealtimeSocket(params: {
       if (!settled) finish(new Error(`Aliyun realtime session closed (${code})`))
     })
   })
+}
+
+const MAX_RECONNECT_AUDIO_BYTES = 96_000
+
+/** Bounded PCM16 ring buffer holding audio chunks captured while the realtime socket reconnects. */
+export class AliyunReconnectAudioBuffer {
+  readonly #chunks: Buffer[] = []
+  #bytes = 0
+
+  get length(): number { return this.#chunks.length }
+
+  enqueue(pcm16: Buffer): void {
+    const copy = Buffer.from(pcm16)
+    this.#chunks.push(copy)
+    this.#bytes += copy.length
+    while (this.#bytes > MAX_RECONNECT_AUDIO_BYTES && this.#chunks.length > 1) {
+      const dropped = this.#chunks.shift()
+      if (dropped !== undefined) this.#bytes -= dropped.length
+    }
+  }
+
+  drain(): Buffer[] {
+    this.#bytes = 0
+    return this.#chunks.splice(0)
+  }
+
+  clear(): void {
+    this.#chunks.length = 0
+    this.#bytes = 0
+  }
+}
+
+/** Resolve the effective Qwen-Omni voice name, mapping TTS-only/CosyVoice names to the Omni default. */
+export function resolveEffectiveAliyunVoice(
+  configuredVoiceId: string | undefined,
+  requestedVoice: string,
+  transcriptionOnly = false,
+): string {
+  const configured = configuredVoiceId?.trim()
+  if (configured) return configured
+  const requested = requestedVoice.trim()
+  if (
+    !transcriptionOnly
+    && ((ALIYUN_TTS_SYSTEM_VOICES as readonly string[]).includes(requested) || requested.startsWith('cosyvoice-'))
+  ) {
+    return QWEN_OMNI_DEFAULT_VOICE
+  }
+  return requested
 }

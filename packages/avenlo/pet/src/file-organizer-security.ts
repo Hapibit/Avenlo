@@ -5,27 +5,16 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, lstat, mkdir, open, realpath, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, extname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path'
+import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
+import { errnoCode, hasAsciiControl } from './shared.ts'
 
 const SAFE_MOVE_FALLBACK_CODES = new Set(['EXDEV', 'ENOTSUP', 'EPERM', 'EACCES', 'EMLINK', 'ENOSYS'])
+const DATASYNC_FALLBACK_CODES = new Set(['EINVAL', 'ENOSYS', 'ENOTSUP', 'EPERM', 'EACCES'])
 const UNLINK_ENOENT_CODES = new Set(['ENOENT'])
 const COPY_CHUNK_BYTES = 262_144
 
 const targetDirMutexTails = new Map<string, Promise<void>>()
-
-function errnoCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined
-}
-
-function hasControlChars(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index)
-    if ((code >= 0 && code <= 31) || code === 127) return true
-  }
-  return false
-}
 
 function dedupKey(filePath: string): string {
   const norm = normalize(filePath)
@@ -38,16 +27,54 @@ function splitNameAndExt(fileName: string): { readonly stem: string; readonly ex
   return { stem, ext }
 }
 
+const NT_OR_UNC_PREFIX_RE = /^(?:\\\\|\/\/|[\\/]\?\?(?:[\\/]|$))/u
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
+
+function hasAdsOrReservedSegment(rawPath: string): boolean {
+  const afterDrive = /^[a-zA-Z]:/u.test(rawPath) ? rawPath.slice(2) : rawPath
+  if (afterDrive.includes(':')) return true
+  for (const segment of afterDrive.split(/[\\/]+/u)) {
+    if (segment.length > 0 && WINDOWS_RESERVED_NAME_RE.test(segment)) return true
+  }
+  return false
+}
+
 /**
  * Reject Windows UNC (`\\server\share`), forward-slash UNC (`//server/share`),
- * and device namespace (`\\?\...`, `\\.\...`) prefixes BEFORE normalization.
+ * Win32 device namespace (`\\?\...`, `\\.\...`), and NT Object Manager (`\??\...`) prefixes BEFORE normalization.
  */
 export function isUncOrDevicePath(rawPath: string): boolean {
   const trimmed = rawPath.trim()
   if (trimmed.length === 0) return false
-  if (/^(?:\\\\|\/\/)/u.test(trimmed)) return true
+  if (NT_OR_UNC_PREFIX_RE.test(trimmed)) return true
   const normalized = normalize(trimmed)
-  return /^(?:\\\\|\/\/)/u.test(normalized)
+  return NT_OR_UNC_PREFIX_RE.test(normalized)
+}
+
+function validateTargetDirectoryPath(
+  rawDir: string,
+  isRestricted: (candidatePath: string) => boolean,
+  allowBareRoot: boolean,
+): string {
+  const trimmed = rawDir.trim()
+  if (trimmed.length === 0) {
+    throw new Error('pet: warehouseDir must not be empty')
+  }
+  if (hasAsciiControl(trimmed) || isUncOrDevicePath(trimmed) || !isAbsolute(trimmed)) {
+    throw new Error('pet: invalid warehouseDir path (UNC, device, or relative paths are forbidden)')
+  }
+  const normalized = normalize(trimmed)
+  if (hasAdsOrReservedSegment(trimmed) || hasAdsOrReservedSegment(normalized)) {
+    throw new Error('pet: invalid warehouseDir path (NTFS ADS or Windows reserved device name is forbidden)')
+  }
+  const parsedRoot = normalize(parse(normalized).root)
+  if (!allowBareRoot && dedupKey(normalized) === dedupKey(parsedRoot)) {
+    throw new Error('pet: bare drive root warehouseDir is forbidden')
+  }
+  if (isRestricted(normalized)) {
+    throw new Error('pet: restricted or sensitive warehouseDir is forbidden')
+  }
+  return normalized
 }
 
 /**
@@ -58,34 +85,13 @@ export function validateExplicitWarehouseDir(
   rawDir: string,
   isRestricted: (candidatePath: string) => boolean,
 ): string {
-  const trimmed = rawDir.trim()
-  if (trimmed.length === 0) {
-    throw new Error('pet: warehouseDir must not be empty')
-  }
-  if (hasControlChars(trimmed) || isUncOrDevicePath(trimmed) || !isAbsolute(trimmed)) {
-    throw new Error('pet: invalid warehouseDir path (UNC, device, or relative paths are forbidden)')
-  }
-  const normalized = normalize(trimmed)
-  const parsedRoot = normalize(parse(normalized).root)
-  if (dedupKey(normalized) === dedupKey(parsedRoot)) {
-    throw new Error('pet: bare drive root warehouseDir is forbidden')
-  }
-  if (isRestricted(normalized)) {
-    throw new Error('pet: restricted or sensitive warehouseDir is forbidden')
-  }
-  return normalized
+  return validateTargetDirectoryPath(rawDir, isRestricted, false)
 }
 
-/**
- * Walk upward to the nearest existing ancestor of `targetDir`, resolve its canonical `realpath`
- * (closing directory-level Symlink & Windows Junction escapes), reconstruct uncreated child segments,
- * and reject UNC/device, non-directory ancestor conflicts, or restricted/credential targets.
- */
-export async function assertSafeWarehouseRealPath(
-  targetDir: string,
+async function resolveSafeTargetRealPath(
+  validated: string,
   isRestricted: (candidatePath: string) => boolean,
 ): Promise<string> {
-  const validated = validateExplicitWarehouseDir(targetDir, isRestricted)
   const parsedRoot = normalize(parse(validated).root)
   const remainingSegments: string[] = []
   let probe = validated
@@ -131,6 +137,29 @@ export async function assertSafeWarehouseRealPath(
 }
 
 /**
+ * Walk upward to the nearest existing ancestor of `targetDir`, resolve its canonical `realpath`
+ * (closing directory-level Symlink & Windows Junction escapes), reconstruct uncreated child segments,
+ * and reject UNC/device, non-directory ancestor conflicts, or restricted/credential targets.
+ */
+export async function assertSafeWarehouseRealPath(
+  targetDir: string,
+  isRestricted: (candidatePath: string) => boolean,
+): Promise<string> {
+  return resolveSafeTargetRealPath(validateExplicitWarehouseDir(targetDir, isRestricted), isRestricted)
+}
+
+/**
+ * Validate and canonicalize an undo/rollback restore directory, enforcing all symlink/junction,
+ * UNC/device, directory-type, and restricted-folder checks while permitting bare local drive roots.
+ */
+export async function assertSafeRestoreDirRealPath(
+  targetDir: string,
+  isRestricted: (candidatePath: string) => boolean,
+): Promise<string> {
+  return resolveSafeTargetRealPath(validateTargetDirectoryPath(targetDir, isRestricted, true), isRestricted)
+}
+
+/**
  * Return whether a canonical `realpath`-resolved directory lies strictly inside `rootRealPath`.
  */
 export function isRealPathInsideRoot(childRealPath: string, rootRealPath: string): boolean {
@@ -161,6 +190,41 @@ export async function assertSafeCategoryDestDir(
     throw new Error('pet: category destination resolves outside warehouseDir')
   }
   return resolvedDestDir
+}
+
+/**
+ * Verify a candidate file's parent directory canonical `realpath` without opening a handle to the file itself
+ * (prevents hydrating `FILE_ATTRIBUTE_RECALL_ON_OPEN` Windows cloud placeholders while still blocking
+ * directory-level symlinks and Windows junctions pointing into restricted directories).
+ */
+export async function resolveSafeParentBackedSourcePath(
+  candidate: string,
+  classifyRestricted: (filePath: string) => 'restricted' | 'transient' | undefined,
+): Promise<
+  | { readonly ok: true; readonly canonicalPath: string }
+  | { readonly ok: false; readonly reason: 'restricted' | 'transient' | 'missing'; readonly detail: string }
+> {
+  let realParent: string
+  try {
+    realParent = await realpath(dirname(candidate))
+  } catch (error) {
+    if (errnoCode(error) === 'ENOENT') {
+      return { ok: false, reason: 'missing', detail: '文件不存在或无法读取' }
+    }
+    return { ok: false, reason: 'restricted', detail: '无法解析目标文件所在目录真实路径，已安全跳过' }
+  }
+  const reconstructed = normalize(join(realParent, basename(candidate)))
+  if (isUncOrDevicePath(realParent) || isUncOrDevicePath(reconstructed)) {
+    return { ok: false, reason: 'restricted', detail: '安全策略拦截 UNC 或设备路径' }
+  }
+  const kind = classifyRestricted(reconstructed)
+  if (kind === 'restricted') {
+    return { ok: false, reason: 'restricted', detail: '安全策略拦截敏感凭据、密钥或系统文件' }
+  }
+  if (kind === 'transient') {
+    return { ok: false, reason: 'transient', detail: '下载中或临时锁文件，跳过整理' }
+  }
+  return { ok: true, canonicalPath: reconstructed }
 }
 
 /**
@@ -227,6 +291,7 @@ function candidateDestName(stem: string, ext: string, preferredName: string, idx
 async function copyIntoExclusiveHandle(
   srcPath: string,
   destHandle: Awaited<ReturnType<typeof open>>,
+  setHandleTimes?: (handle: Awaited<ReturnType<typeof open>>, atime: Date, mtime: Date) => Promise<void>,
 ): Promise<void> {
   const srcHandle = await open(srcPath, 'r')
   try {
@@ -246,6 +311,20 @@ async function copyIntoExclusiveHandle(
     const destInfo = await destHandle.stat()
     if (srcInfo.size !== destInfo.size) {
       throw new Error('organizer: cross-volume copy size mismatch')
+    }
+    try {
+      await destHandle.datasync()
+    } catch (syncError: unknown) {
+      reportPetUnexpectedFallback('organizer-cross-volume-datasync', syncError, DATASYNC_FALLBACK_CODES)
+    }
+    try {
+      if (setHandleTimes !== undefined) {
+        await setHandleTimes(destHandle, srcInfo.atime, srcInfo.mtime)
+      } else {
+        await destHandle.utimes(srcInfo.atime, srcInfo.mtime)
+      }
+    } catch (utimesError: unknown) {
+      reportPetUnexpectedFallback('organizer-cross-volume-utimes', utimesError)
     }
   } finally {
     await srcHandle.close().catch((error: unknown) => {
@@ -271,6 +350,7 @@ async function unlinkBestEffort(filePath: string): Promise<void> {
  */
 export interface AtomicSafeMoveFsOps {
   readonly link?: typeof link
+  readonly setHandleTimes?: (handle: Awaited<ReturnType<typeof open>>, atime: Date, mtime: Date) => Promise<void>
 }
 
 /**
@@ -329,7 +409,7 @@ export async function atomicSafeMoveFile(
 
     try {
       tempHandle = await open(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR)
-      await copyIntoExclusiveHandle(srcPath, tempHandle)
+      await copyIntoExclusiveHandle(srcPath, tempHandle, ops?.setHandleTimes)
       await tempHandle.close()
       tempClosed = true
 

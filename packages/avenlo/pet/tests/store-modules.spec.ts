@@ -15,7 +15,6 @@ import {
   buildNextSurfacedDigestState,
   createPetRuntime,
   isRuntimeUserSleeping,
-  isTransientReadError,
   projectCachedCollectionView,
   recordRuntimePetInteraction,
   resolveOptionalRuntimePetId,
@@ -110,7 +109,7 @@ describe('pet store-runtime-views: projection, digest state, interactions & PetW
     for (const rt of runtimes.values()) rt.playback.dispose()
   })
 
-  it('tracks work states with todo precedence and identifies transient filesystem read errors', () => {
+  it('tracks work states with todo precedence', () => {
     let changes = 0
     const tracker = new PetWorkTracker({
       isActive: () => true,
@@ -131,10 +130,5 @@ describe('pet store-runtime-views: projection, digest state, interactions & PetW
     expect(tracker.clearWork('s1')).toBe(false)
     expect(changes).toBeGreaterThanOrEqual(4)
     tracker.dispose()
-
-    const busyErr = Object.assign(new Error('busy'), { code: 'EBUSY' })
-    const fatalErr = Object.assign(new Error('invalid'), { code: 'EINVAL' })
-    expect(isTransientReadError(busyErr)).toBe(true)
-    expect(isTransientReadError(fatalErr)).toBe(false)
   })
 })

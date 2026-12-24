@@ -131,6 +131,14 @@ export function createPetDomTree(
   const statusPill = el(doc, 'div', {
     className: 'pet-status-pill', dataset: { petStatusPill: '' }, hidden: true, attrs: { 'aria-hidden': 'true' },
   })
+  const skydiveChip = el(doc, 'div', {
+    className: 'pet-skydive-chip', dataset: { petSkydivePassive: '' }, hidden: true,
+    attrs: { 'aria-live': 'polite' },
+    children: [
+      el(doc, 'span', { className: 'pet-skydive-dot', attrs: { 'aria-hidden': 'true' } }),
+      el(doc, 'span', { className: 'pet-skydive-label', text: '语音接管中 · 桌宠休眠' }),
+    ],
+  })
   const failedInputs = el(doc, 'div', {
     className: 'pet-failed-inputs', dataset: { petFailedInputs: '' }, hidden: true, attrs: { 'aria-label': '待处理的消息' },
   })
@@ -181,7 +189,10 @@ export function createPetDomTree(
 
   const anchor = el(doc, 'div', {
     className: 'pet-anchor', dataset: { petAnchor: '' },
-    children: [rigLayer, speakingBadge, statusPill, body, status, workRail, dock, feedTray, composerStack, callPanel, dropOverlay],
+    children: [
+      rigLayer, speakingBadge, statusPill, skydiveChip, body, status,
+      workRail, dock, feedTray, composerStack, callPanel, dropOverlay,
+    ],
   })
   anchor.style.width = `${view.innerWidth}px`
   anchor.style.height = `${view.innerHeight}px`
@@ -189,7 +200,7 @@ export function createPetDomTree(
   return {
     rigLayer, stage, body, status, dock, chat, call, dockTalk, dockFeed, dockSleep, dockAction,
     feedTray, feedMealBtn, feedDrinkBtn, feedTokenBtn, composer, plus, filePicker, input, send,
-    composerStack, chatLog, stagedFilesBar, statusPill, failedInputs, callPanel, mute, interrupt,
+    composerStack, chatLog, stagedFilesBar, statusPill, skydiveChip, failedInputs, callPanel, mute, interrupt,
     callState, hangup, menu, summary, actions, stop, hide, anchor, speakingBadge, dropOverlay,
     dropBadge, dropModes, dropAskPill, dropKbPill, dropOrganizePill, workRail,
   }
@@ -288,12 +299,17 @@ export function renderFailedInputsList(
   dom.chat.setAttribute('aria-label', dom.failedInputs.hidden ? '聊天' : '聊天，有待处理的消息')
 }
 
-/** 同步悬停状态胶囊的可见性与展示文本。 */
+/** 同步悬停状态胶囊与 Skydive 语音接管休眠状态指示芯片的可见性。 */
 export function syncStatusPillView(dom: PetDocumentDom, container: HTMLElement, state: PetDocumentState): void {
   const shape = state.current
+  const skydiveActive = !state.disposed && state.skydivePassive
+    && !container.hidden && container.dataset.panicHidden !== 'true'
+  dom.skydiveChip.hidden = !skydiveActive
+  if (skydiveActive) container.dataset.petSkydivePassive = 'true'
+  else delete container.dataset.petSkydivePassive
   const parts = [state.companionState?.activity?.trim(), state.companionState?.moodLabel?.trim()]
     .filter((entry): entry is string => entry !== undefined && entry.length > 0)
-  const canShow = !state.disposed && state.hoverPillVisible && !dom.status.classList.contains('is-on')
+  const canShow = !skydiveActive && !state.disposed && state.hoverPillVisible && !dom.status.classList.contains('is-on')
     && shape !== undefined && !shape.disposed && shape.sleep === 'awake'
     && !container.hidden && container.dataset.panicHidden !== 'true' && parts.length > 0
   dom.statusPill.hidden = !canShow
@@ -464,7 +480,7 @@ export function createPetAudioController(host: PetAudioHost): PetAudioController
       }
     },
     playTactileSound: (kind: PetTactileSoundKind) => {
-      if (!canPlayTactileSound() || kind !== 'shatter') return
+      if (!voiceIdleClear() || kind !== 'shatter') return
       runPetClientBestEffort('tactile-audio', () => {
         const ctx = resolveAudioContext()
         if (ctx === undefined) return
@@ -472,7 +488,7 @@ export function createPetAudioController(host: PetAudioHost): PetAudioController
         if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
           const triggeredAt = Date.now()
           void ctx.resume().then(() => {
-            if (!state.disposed && canPlayTactileSound() && ctx.state === 'running' && Date.now() - triggeredAt < 120) {
+            if (!state.disposed && voiceIdleClear() && ctx.state === 'running' && Date.now() - triggeredAt < 120) {
               runPetClientBestEffort('tactile-audio-resumed', () => { scheduleShatterThud(ctx) })
             }
           }, (error: unknown) => { reportPetClientFallback('tactile-audio-resume', error) })

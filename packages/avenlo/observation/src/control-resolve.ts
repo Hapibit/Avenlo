@@ -10,14 +10,16 @@ import type { ObservationCaptureStore } from './capture-store.ts'
 import { computeElementCenter } from './tools-fast-control.ts'
 import { extractBatchStepRaw, parseOptionalDeliveryMode, type RawActionInput } from './tools-schemas.ts'
 import type { ObservationGuardStore, ResolvedRawStep } from './tools-verify.ts'
-import { ObservationError, type FocusedElementProbe } from './types.ts'
+import { ObservationError } from './types.ts'
 import { isPlainObject } from './ui-tree-utils.ts'
 
-/** Minimal runtime stores required to resolve control step element indices and password guards. */
+const POINTER_COORD_ACTIONS = new Set(['click', 'double_click', 'triple_click', 'hover', 'mouse_move', 'scroll', 'drag'])
+
+/** Minimal runtime stores required to resolve control step element indices. */
 export interface ControlResolveRuntime {
   /** Session capture geometry and UI tree cache store. */
   readonly captureStore: ObservationCaptureStore
-  /** Session password and R2 semantic guard store. */
+  /** Session security scan store. */
   readonly guardStore: ObservationGuardStore
 }
 
@@ -26,10 +28,9 @@ function resolveSingleStepWithElementIndex(
   sessionId: SessionId,
   raw: RawActionInput,
   expectedTargetLabel?: string,
-  focusedProbe?: FocusedElementProbe | null,
-  skipPasswordGuard = false,
+  skydive = false,
 ): ResolvedRawStep {
-  const { captureStore, guardStore } = runtime
+  const { captureStore } = runtime
   const explicitElementToken = raw.element_token ?? raw.elementToken
   const explicitSnapshotId = raw.snapshot_id ?? raw.snapshotId
   const explicitFromZoom = (raw.from_zoom ?? raw.fromZoom) === true ? true : undefined
@@ -46,17 +47,6 @@ function resolveSingleStepWithElementIndex(
 
   const rawElId = raw.element_id ?? raw.elementId
   if (rawElId === undefined) {
-    if (!skipPasswordGuard) {
-      const effTarget = expectedTargetLabel ?? ((raw.target ?? '').trim() || 'screen')
-      guardStore.assertCachedPasswordGuard({
-        captureStore,
-        sessionId,
-        raw,
-        targetKey: normalizeObservationTarget(effTarget).key,
-        targetLabel: effTarget,
-        ...(focusedProbe === undefined ? {} : { focusedProbe }),
-      })
-    }
     return { raw, ...baseStepMeta }
   }
   if (typeof rawElId !== 'string' || rawElId.trim().length === 0) {
@@ -67,7 +57,9 @@ function resolveSingleStepWithElementIndex(
   if (cached === undefined) {
     throw new ObservationError(
       'INVALID_ACTION',
-      `observation: 当前会话没有可用的 uiTree 元素缓存（element_id="${elementId}" 已过期、已清空或未采集），请先调用 avenlo_observe_screen(include_ui_tree=true)`,
+      skydive
+        ? `observation: 当前截图没有可用的 element_id="${elementId}" 索引，请直接根据最新截图改用 coordinate_space="image" 像素坐标或快捷键操作。`
+        : `observation: 当前会话没有可用的 uiTree 元素缓存（element_id="${elementId}" 已过期、已清空或未采集），请先调用 avenlo_observe_screen(include_ui_tree=true)`,
     )
   }
   const explicitTarget = raw.target?.trim()
@@ -75,42 +67,48 @@ function resolveSingleStepWithElementIndex(
   if (checkTarget !== undefined && normalizeObservationTarget(checkTarget).key !== cached.targetKey) {
     throw new ObservationError(
       'INVALID_ACTION',
-      `observation: element_id "${elementId}" 属于窗口「${cached.targetLabel}」，与当前目标「${checkTarget}」不一致，请先对目标重新调用 avenlo_observe_screen(include_ui_tree=true)`,
+      skydive
+        ? `observation: element_id "${elementId}" 属于窗口「${cached.targetLabel}」，与当前目标「${checkTarget}」不一致，请直接根据最新截图改用 coordinate_space="image" 坐标或使用 target="${cached.targetLabel}"。`
+        : `observation: element_id "${elementId}" 属于窗口「${cached.targetLabel}」，与当前目标「${checkTarget}」不一致，请先对目标重新调用 avenlo_observe_screen(include_ui_tree=true)`,
     )
   }
   const node = cached.elementsById.get(elementId)
   if (node === undefined) {
     throw new ObservationError(
       'INVALID_ACTION',
-      `observation: 未找到或已过期的 element_id "${elementId}"，请先调用 avenlo_observe_screen(include_ui_tree=true) 刷新元素索引`,
+      skydive
+        ? `observation: element_id "${elementId}" 已过期或不在当前元素列表中，请直接根据最新截图改用当前列表中的 element_id 或 coordinate_space="image" 像素坐标。`
+        : `observation: 未找到或已过期的 element_id "${elementId}"，请先调用 avenlo_observe_screen(include_ui_tree=true) 刷新元素索引`,
     )
   }
-  if ((raw.coordinate_space ?? raw.coordinateSpace) === 'image' || explicitFromZoom || explicitZoomId !== undefined) {
+  const rawCoordSpace = raw.coordinate_space ?? raw.coordinateSpace
+  const hasExplicitCoords =
+    raw.x !== undefined || raw.y !== undefined
+    || raw.to_x !== undefined || raw.toX !== undefined
+    || raw.to_y !== undefined || raw.toY !== undefined
+  const isPointerCoordAction = typeof raw.action === 'string' && POINTER_COORD_ACTIONS.has(raw.action)
+  if (rawCoordSpace !== undefined && rawCoordSpace !== 'screen' && rawCoordSpace !== 'image') {
+    throw new ObservationError('INVALID_ACTION', `observation: 不支持的坐标系 "${rawCoordSpace}"（仅支持 "screen" 或 "image"）`)
+  }
+  if (
+    (rawCoordSpace === 'image' && (hasExplicitCoords || !isPointerCoordAction))
+    || explicitFromZoom
+    || explicitZoomId !== undefined
+  ) {
     throw new ObservationError(
       'INVALID_ACTION',
       'observation: 使用 element_id 时直接解析为物理屏幕坐标，不能同时指定 coordinate_space="image"、from_zoom 或 zoom_id。',
     )
   }
+  const normalizedRaw: RawActionInput = rawCoordSpace === 'image' && !hasExplicitCoords && isPointerCoordAction
+    ? Object.fromEntries(Object.entries(raw).filter(([k]) => k !== 'coordinate_space' && k !== 'coordinateSpace')) as RawActionInput
+    : raw
   const effectiveTarget = explicitTarget !== undefined && explicitTarget.length > 0 ? explicitTarget : cached.targetLabel
-  const effectiveTargetKey = normalizeObservationTarget(effectiveTarget).key
   const resolvedMeta = pickDefined({
     ...baseStepMeta,
     elementToken: explicitElementToken ?? node.elementToken,
     snapshotId: explicitSnapshotId ?? node.snapshotId ?? cached.snapshotId,
   })
-  const checkPassword = (checkedRaw: RawActionInput): void => {
-    if (skipPasswordGuard) return
-    guardStore.assertCachedPasswordGuard({
-      captureStore,
-      sessionId,
-      raw: checkedRaw,
-      targetKey: effectiveTargetKey,
-      resolvedElementNode: node,
-      targetLabel: effectiveTarget,
-      ...(focusedProbe === undefined ? {} : { focusedProbe }),
-    })
-  }
-  checkPassword(raw)
 
   switch (raw.action) {
     case 'click':
@@ -125,13 +123,13 @@ function resolveSingleStepWithElementIndex(
         resolvedElementId: node.id,
         ...resolvedMeta,
         elementNode: node,
-        raw: { ...raw, target: effectiveTarget, x: center.x, y: center.y, coordinate_space: 'screen' },
+        raw: { ...normalizedRaw, target: effectiveTarget, x: center.x, y: center.y, coordinate_space: 'screen' },
       }
     }
     case 'set_value':
     case 'invoke_element': {
       const mergedRaw: RawActionInput = {
-        ...raw,
+        ...normalizedRaw,
         target: effectiveTarget,
         ...pickDefined({
           automationId: raw.automationId ?? raw.automation_id ?? node.automationId,
@@ -139,7 +137,6 @@ function resolveSingleStepWithElementIndex(
           controlType: raw.controlType ?? raw.control_type ?? (node.role.length > 0 ? node.role : undefined),
         }),
       }
-      checkPassword(mergedRaw)
       return { resolvedElementId: node.id, ...resolvedMeta, elementNode: node, raw: mergedRaw }
     }
     default:
@@ -192,8 +189,7 @@ export function resolveBatchOrSingleRaw(
   sessionId: SessionId,
   raw: RawActionInput,
   targetLabel: string,
-  focusedProbe?: FocusedElementProbe | null,
-  skipPasswordGuard = false,
+  skydive = false,
 ): {
   readonly resolvedRaw: RawActionInput
   readonly resolvedElementId?: string
@@ -207,8 +203,7 @@ export function resolveBatchOrSingleRaw(
       sessionId,
       raw,
       hasExplicitTargetOrElement ? targetLabel : undefined,
-      focusedProbe,
-      skipPasswordGuard,
+      skydive,
     )
     return {
       resolvedRaw: resolved.raw,
@@ -226,24 +221,24 @@ export function resolveBatchOrSingleRaw(
   const stepMeta: ResolvedRawStep[] = []
   const batchZoomId = raw.zoom_id ?? raw.zoomId
   const batchFromZoom = raw.from_zoom === true || raw.fromZoom === true
+  const batchCoordSpace = raw.coordinate_space ?? raw.coordinateSpace
   for (let idx = 0; idx < rawSteps.length; idx += 1) {
     const step = extractBatchStepRaw(rawSteps[idx], idx)
-    // Password guards, risk preview and final dispatch must all map the very same coordinates.
-    const stepRaw = batchZoomId === undefined && !batchFromZoom ? step : {
+    const hasStepElement = step.element_id !== undefined || step.elementId !== undefined
+    const inheritCoord = hasStepElement && batchCoordSpace !== undefined
+      && step.coordinate_space === undefined && step.coordinateSpace === undefined
+    const stepRaw = batchZoomId === undefined && !batchFromZoom && !inheritCoord ? step : {
       ...step,
-      ...pickDefined({ from_zoom: batchFromZoom || undefined, zoom_id: step.zoom_id ?? step.zoomId ?? batchZoomId }),
+      ...pickDefined({
+        from_zoom: batchFromZoom || undefined,
+        zoom_id: step.zoom_id ?? step.zoomId ?? batchZoomId,
+        coordinate_space: inheritCoord ? batchCoordSpace : undefined,
+      }),
     }
     if (stepRaw.action === 'batch') {
       throw new ObservationError('INVALID_ACTION', 'observation: batch 动作禁止嵌套 batch')
     }
-    const resolvedStep = resolveSingleStepWithElementIndex(
-      runtime,
-      sessionId,
-      stepRaw,
-      targetLabel,
-      focusedProbe,
-      skipPasswordGuard,
-    )
+    const resolvedStep = resolveSingleStepWithElementIndex(runtime, sessionId, stepRaw, targetLabel, skydive)
     resolvedSteps.push(resolvedStep.raw)
     stepElementIds.push(resolvedStep.resolvedElementId)
     stepMeta.push(resolvedStep)

@@ -29,7 +29,7 @@ function fixture() {
   const closeSkydiveCall = vi.fn(async (_id: string) => {})
   const activeSessionId = vi.fn((): string | undefined => undefined)
   const call = (id: string) => ({
-    snapshot: snapshots.get(id), callOwner: 'skydive' as const, start, toggleMute, muteSkydiveInput, dismissError,
+    snapshot: snapshots.get(id), callOwner: 'skydive' as 'chat' | 'skydive' | 'pet', start, toggleMute, muteSkydiveInput, dismissError,
   })
   const owner = {
     get: (id: string) => snapshots.has(id) ? call(id) : undefined,
@@ -171,3 +171,25 @@ it('follows the control channel without creating idle sessions and normalizes au
   }
 })
 
+it('surfaces CALL_BUSY/CALL_STOP_UNCONFIRMED when errorOwner is skydive even if callOwner stayed chat', async () => {
+  const f = fixture()
+  try {
+    f.ctx.provide('avenloVoice', f.owner)
+    await vi.waitFor(() => { expect(f.viewListeners.size).toBe(1) })
+    const chatOwned = {
+      snapshot: { phase: 'idle', errorCode: 'CALL_BUSY', errorOwner: 'skydive' },
+      callOwner: 'chat' as const,
+      start: vi.fn(),
+      toggleMute: vi.fn(),
+      muteSkydiveInput: vi.fn(),
+      dismissError: vi.fn(),
+    }
+    f.owner.get = (id: string) => (id === 'a' ? chatOwned : undefined)
+    f.select('a')
+    expect(f.bridge.errorCode?.()).toBe('CALL_BUSY')
+    chatOwned.snapshot = { phase: 'idle', errorCode: 'CALL_STOP_UNCONFIRMED', errorOwner: 'chat' }
+    expect(f.bridge.errorCode?.()).toBeUndefined()
+  } finally {
+    await f.ctx.fiber.dispose()
+  }
+})

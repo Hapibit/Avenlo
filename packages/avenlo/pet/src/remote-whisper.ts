@@ -4,7 +4,43 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { type readCompanionAmbient, runPetLlmFallbackStream } from './ephemeral-chat.ts'
+import { debugPetOptionalError, type readCompanionAmbient, runPetLlmFallbackStream } from './ephemeral-chat.ts'
+import { readAttentionArbiterPort, readVoicePresenceService } from './service-contracts.ts'
+
+/**
+ * Read whether the Host voice presence service currently reports an active voice call.
+ * @param ctx - Host plugin context.
+ * @param sessionId - Optional session identifier to scope the presence query.
+ * @returns `true` when an active voice call is reported.
+ */
+export function hasActiveVoiceCall(ctx: Context, sessionId?: string): boolean {
+  const voice = readVoicePresenceService(ctx)
+  if (voice === undefined) return false
+  try {
+    const active: unknown = sessionId === undefined ? voice.hasActiveCall() : voice.hasActiveCall(sessionId)
+    return active === true
+  } catch (error: unknown) {
+    if (error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError) {
+      ctx.logger.warn('pet: unexpected voice-presence-active fault (%s)', `${error.name}: ${error.message}`)
+      return false
+    }
+    debugPetOptionalError(ctx, 'voice-presence-active', error)
+    return false
+  }
+}
+
+/** 核验宿主 `AttentionArbiter` 当前是否处于禁止自动碎碎念的 `L0_CODING_FLOW` 或 `DND_OR_CALL` 状态。 */
+export function hasBlockedAttentionFocus(ctx: Context): boolean {
+  const arbiter = readAttentionArbiterPort(ctx)
+  if (typeof arbiter?.getFocusLevel !== 'function') return false
+  try {
+    const level = arbiter.getFocusLevel()
+    return level === 'L0_CODING_FLOW' || level === 'DND_OR_CALL'
+  } catch (error: unknown) {
+    debugPetOptionalError(ctx, 'attention-focus-level', error)
+    return false
+  }
+}
 
 /**
  * Check whether an Agent currently has queued next-turn or next-step inbox items.
@@ -69,6 +105,7 @@ export async function generateFallbackStreamWhisper(
   agent: Agent,
   input: string,
   signal: AbortSignal,
+  isAutomatic = false,
 ): Promise<{ kind: 'text'; text: string } | { kind: 'unavailable' }> {
   if (!fallbackStillEligible(agent, signal)) return { kind: 'unavailable' }
   try {
@@ -81,6 +118,7 @@ export async function generateFallbackStreamWhisper(
       signal,
       requireNoEphemeralHook: true,
       shouldContinue: () => fallbackStillEligible(agent, signal),
+      ...(isAutomatic ? { backgroundPermit: { kind: 'pet-whisper' as const, sessionId: String(agent.session.id), estimatedTokens: 512 } } : {}),
     })
     return res.text !== undefined ? { kind: 'text', text: res.text } : { kind: 'unavailable' }
   } catch {

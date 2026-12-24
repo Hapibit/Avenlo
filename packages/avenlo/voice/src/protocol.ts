@@ -1,5 +1,7 @@
 import type { LiveConnectionCode } from './kinds.js'
 export const CONTEXT_CHUNK_BYTES = 500
+/** 客户端 PTT 松手后注入的 320 ms 全零静音提交帧字节数（16 kHz PCM16）。 */
+export const PTT_RELEASE_SILENCE_BYTES = 10_240
 
 export type LiveContextChannel = 'speakable' | 'commentary'
 

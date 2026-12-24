@@ -3,33 +3,27 @@
  * `StableWindowHandle` (`HWND + PID + ExePath`) binding, background-first delivery with `ActionEscalation`,
  * multi-monitor / DPI geometry support, and pure `ui-tree-utils.ts` re-exports.
  */
-import { promisify } from 'node:util'
-import { deflate, deflateSync } from 'node:zlib'
-
-const deflateAsync = promisify(deflate)
 import {
-  assemblePngBytes,
-  clampInt,
-  nonEmptyErrorMessage,
-  pickDefined,
-  scrubScalarReceipt,
-  serializeAtomicActionParams,
-  setBoundedMapEntry,
+  clampInt, nonEmptyErrorMessage, pickDefined,
+  scrubScalarReceipt, serializeAtomicActionParams, setBoundedMapEntry,
 } from './internal-utils.ts'
+import {
+  createCachedWatchThumbSampler,
+  createCachedWatchThumbSamplerAsync,
+  createScopedWin32ThumbnailSampler,
+  encodeBgra32ToPng,
+  encodeBgra32ToPngAsync,
+  type CapturedWatchThumbData,
+} from './backend-watch-thumb.ts'
 import { loadWin32NativeProbes } from './win32-native-probes.ts'
 import {
-  CuaWorkerClient,
-  type CuaWorkerClientOptions,
-  type CuaWorkerHealth,
-  type ModifierReleaseReceipt,
-  type CuaWorkerVerifyStateResult,
-  type CuaWorkerZoomResult,
-  type SerializedCuaWindow,
-  type SerializedCuaWindowState,
-  type SerializedDesktopState,
+  CuaWorkerClient, type CuaWorkerClientOptions, type CuaWorkerHealth, type ModifierReleaseReceipt,
+  type CuaWorkerVerifyStateResult, type CuaWorkerZoomResult, type SerializedCuaWindow,
+  type SerializedCuaWindowState, type SerializedDesktopState,
 } from './backend-cua-worker.ts'
 import type { MouseSpeedProfile, RoiGrayscaleSample } from './types-fast-control.ts'
 import { captureRoiGrayscale } from './win32-fast-roi-diff.ts'
+import { SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
 import { WINDOW_PROBE_MAX_DIMENSION, windowProbeLuma } from './r2-highlight-png.ts'
 import {
   collapseTargetWhitespace,
@@ -446,8 +440,54 @@ function resolveForegroundWindow(windows: readonly ObservedWindow[]): ObservedWi
   return best ?? windows[0]
 }
 
-/** Traversal budget shared by the worker and local guard extraction. */
+/** Initial fast UIA traversal budget for lightweight native windows. */
 export const MAX_CUA_ELEMENTS = 300
+/**
+ * Auto-escalated UIA traversal budget learned dynamically when a window's live UIA tree
+ * overflows 300 nodes, depth >= 28, or hosts web DOM.
+ */
+export const MAX_DEEP_CUA_ELEMENTS = 1200
+export const MAX_DEEP_CUA_DEPTH = 64
+
+interface UiInspectionBudget {
+  readonly maxElements: number
+  readonly maxDepth: number
+}
+
+const SHALLOW_UI_INSPECTION_BUDGET: UiInspectionBudget = { maxElements: 120, maxDepth: 16 }
+const DEFAULT_UI_INSPECTION_BUDGET: UiInspectionBudget = { maxElements: MAX_CUA_ELEMENTS, maxDepth: 32 }
+const DEEP_UI_INSPECTION_BUDGET: UiInspectionBudget = { maxElements: MAX_DEEP_CUA_ELEMENTS, maxDepth: MAX_DEEP_CUA_DEPTH }
+const MAX_LEARNED_DEEP_PROFILES = 128
+
+function shouldAutoEscalateUiInspection(state: SerializedCuaWindowState, usedBudget: UiInspectionBudget): boolean {
+  if (usedBudget.maxElements >= MAX_DEEP_CUA_ELEMENTS) return false
+  if (state.truncated === true || state.elementsComplete === false) return true
+  const elems: readonly unknown[] | undefined = state.elements
+  if (!Array.isArray(elems)) return false
+  if (elems.length >= usedBudget.maxElements) return true
+  return elems.some((el: unknown) => (
+    isPlainObject(el)
+    && (el.inWebContent === true || (typeof el.depth === 'number' && el.depth >= usedBudget.maxDepth - 4))
+  ))
+}
+
+/** Build a stable process-restart-safe profile key `(exePath, windowClass)` for UIA depth caching. */
+export function buildDeepUiProfileKey(exePath?: string, windowClass?: string, processName?: string): string | undefined {
+  const exeNorm = (exePath?.trim() || processName?.trim() || '').toLowerCase()
+  const clsNorm = (windowClass?.trim() || '').toLowerCase()
+  if (exeNorm.length === 0 && clsNorm.length === 0) return undefined
+  return `${exeNorm}\0${clsNorm}`
+}
+
+function rememberDeepUiProfile(cache: Set<string>, profileKey: string | undefined): void {
+  if (profileKey === undefined || profileKey.length === 0) return
+  if (cache.has(profileKey)) cache.delete(profileKey)
+  else if (cache.size >= MAX_LEARNED_DEEP_PROFILES) {
+    const oldest = cache.values().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.add(profileKey)
+}
 
 function mapSerializedElementsToUiTree(
   state: SerializedCuaWindowState,
@@ -455,9 +495,10 @@ function mapSerializedElementsToUiTree(
   elapsedMs: number,
   uiQuery?: string,
   defaultRole = 'control',
+  elementCap = MAX_CUA_ELEMENTS,
 ): Pick<ScreenInspectionResult, 'uiTree' | 'securityUiOverflow' | 'securityUiComplete'> {
-  const rawElements = state.elements && state.elements.length > MAX_CUA_ELEMENTS
-    ? state.elements.slice(0, MAX_CUA_ELEMENTS) : state.elements ?? []
+  const rawElements = state.elements && state.elements.length > elementCap
+    ? state.elements.slice(0, elementCap) : state.elements ?? []
   const allElements: UiElementNode[] = []
   for (const item of rawElements) {
     const frame = item.frame
@@ -519,7 +560,7 @@ function mapSerializedElementsToUiTree(
   )
   // The display cap is not a security boundary. Do not expose these nodes to model output.
   return uiQuery === undefined && allElements.length > MAX_UI_TREE_ELEMENTS
-    ? { uiTree, securityUiOverflow: allElements.slice(MAX_UI_TREE_ELEMENTS, MAX_CUA_ELEMENTS), securityUiComplete: !truncated }
+    ? { uiTree, securityUiOverflow: allElements.slice(MAX_UI_TREE_ELEMENTS, elementCap), securityUiComplete: !truncated }
     : { uiTree, securityUiComplete: !truncated }
 }
 
@@ -850,174 +891,13 @@ export async function resolveControlTargetWindow(options: {
   return { targetWindow, usedCache: false }
 }
 
-function prepareBgra32PngInputs(
-  bgra: Uint8Array,
-  width: number,
-  height: number,
-): { readonly scanlines: Buffer; readonly ihdr: Buffer } {
-  const w = Math.max(1, Math.trunc(width))
-  const h = Math.max(1, Math.trunc(height))
-  const rowStride = 1 + w * 4
-  const scanlines = Buffer.allocUnsafe(h * rowStride)
-  for (let y = 0; y < h; y += 1) {
-    const dstRow = y * rowStride
-    scanlines[dstRow] = 0
-    for (let x = 0; x < w; x += 1) {
-      const src = (y * w + x) * 4
-      const dst = dstRow + 1 + x * 4
-      scanlines[dst] = bgra[src + 2] ?? 0
-      scanlines[dst + 1] = bgra[src + 1] ?? 0
-      scanlines[dst + 2] = bgra[src] ?? 0
-      scanlines[dst + 3] = 255
-    }
-  }
-  const ihdr = Buffer.allocUnsafe(13)
-  ihdr.writeUInt32BE(w, 0)
-  ihdr.writeUInt32BE(h, 4)
-  ihdr[8] = 8
-  ihdr[9] = 6
-  ihdr[10] = 0
-  ihdr[11] = 0
-  ihdr[12] = 0
-  return { scanlines, ihdr }
-}
-
-/**
- * Encode raw 32-bit BGRA pixels (with zeroed/opaque alpha) into an uncompressed-filter RGBA PNG buffer.
- * @param bgra - Row-major top-down BGRA pixel buffer (`>= width * height * 4` bytes).
- * @param width - Pixel width (`>= 1`).
- * @param height - Pixel height (`>= 1`).
- * @returns Encoded PNG bytes.
- */
-export function encodeBgra32ToPng(bgra: Uint8Array, width: number, height: number): Uint8Array {
-  const { scanlines, ihdr } = prepareBgra32PngInputs(bgra, width, height)
-  const compressed = deflateSync(scanlines, { level: 1 })
-  return assemblePngBytes(ihdr, compressed)
-}
-
-/**
- * Asynchronous variant of {@link encodeBgra32ToPng} offloading zlib deflate to libuv so
- * watch-thumbnail PNG encoding never stalls the Host event loop.
- * @param bgra - Raw BGRA pixel buffer (4 bytes per pixel).
- * @param width - Image width in pixels.
- * @param height - Image height in pixels.
- * @returns Encoded RGBA PNG bytes.
- */
-export async function encodeBgra32ToPngAsync(bgra: Uint8Array, width: number, height: number): Promise<Uint8Array> {
-  const { scanlines, ihdr } = prepareBgra32PngInputs(bgra, width, height)
-  const compressed = await deflateAsync(scanlines, { level: 1 })
-  return assemblePngBytes(ihdr, compressed)
-}
-
-/** Raw color/luma watch thumbnail frame returned by OS screen probes before optional PNG encoding. */
-export interface CapturedWatchThumbData {
-  readonly target: string
-  readonly luma64x36: Uint8Array
-  readonly bgra?: Uint8Array
-  readonly width?: number
-  readonly height?: number
-  readonly pngBytes?: Uint8Array
-}
-
-interface WatchThumbEntry {
-  readonly capturedAt: number
-  readonly target: string
-  readonly luma64x36: Uint8Array
-  readonly width: number
-  readonly height: number
-  bgra: Uint8Array | undefined
-  pngBytes: Uint8Array | undefined
-  encoding: Promise<Uint8Array> | undefined
-}
-
-/** Publish a new capture before encoding. Late completions can only update their own entry. */
-function createWatchThumbCacheState(
-  captureRaw: () => CapturedWatchThumbData | null,
-  options?: { readonly now?: () => number; readonly ttlMs?: number },
-) {
-  const now = options?.now ?? Date.now
-  const ttlMs = options?.ttlMs ?? 250
-  let cached: WatchThumbEntry | undefined
-  return (wantFrame: boolean): WatchThumbEntry | undefined => {
-    const capturedAt = now()
-    if (wantFrame && cached && capturedAt >= cached.capturedAt && capturedAt - cached.capturedAt <= ttlMs
-      && (cached.pngBytes?.length || cached.bgra)) return cached
-    const raw = captureRaw()
-    cached = raw ? {
-      capturedAt, target: raw.target, luma64x36: raw.luma64x36,
-      width: raw.width ?? 64, height: raw.height ?? 36,
-      bgra: raw.pngBytes?.length ? undefined : raw.bgra, pngBytes: raw.pngBytes, encoding: undefined,
-    } : undefined
-    return cached
-  }
-}
-
-function thumbnailResult(entry: WatchThumbEntry, wantFrame: boolean): RawWatchThumbnailSample {
-  const { target, luma64x36, pngBytes, width, height } = entry
-  if (!wantFrame || !pngBytes?.length) return { target, luma64x36 }
-  entry.bgra = undefined
-  return { target, luma64x36, pngBytes, width, height }
-}
-
-/**
- * Wrap a raw watch thumbnail sampler with a short-TTL frame cache so a subsequent
- * `{ includeFrame: true }` follow-up after MAD trigger encodes PNG from cached pixels
- * without performing a second OS/GDI screen capture.
- * @param captureRaw - Raw thumbnail pixel/luma capture callback.
- * @param options - Optional clock function and cache TTL override in milliseconds.
- * @returns Cached thumbnail sampler returning luma and optional PNG bytes.
- */
-export function createCachedWatchThumbSampler(
-  captureRaw: () => CapturedWatchThumbData | null,
-  options?: { readonly now?: () => number; readonly ttlMs?: number },
-): (request?: { readonly includeFrame?: boolean }) => RawWatchThumbnailSample | null {
-  const select = createWatchThumbCacheState(captureRaw, options)
-  return (request) => {
-    const wantFrame = request?.includeFrame === true
-    const entry = select(wantFrame)
-    if (!entry) return null
-    if (wantFrame && entry.bgra) entry.pngBytes = encodeBgra32ToPng(entry.bgra, entry.width, entry.height)
-    return thumbnailResult(entry, wantFrame)
-  }
-}
-
-/**
- * Asynchronous variant of {@link createCachedWatchThumbSampler} encoding cached/captured
- * BGRA frames via libuv `deflate` instead of blocking the event loop with `deflateSync`.
- * @param captureRaw - Raw thumbnail pixel/luma capture callback.
- * @param options - Optional clock function and cache TTL override in milliseconds.
- * @returns Asynchronous cached thumbnail sampler returning luma and optional PNG bytes.
- */
-export function createCachedWatchThumbSamplerAsync(
-  captureRaw: () => CapturedWatchThumbData | null,
-  options?: { readonly now?: () => number; readonly ttlMs?: number },
-): (request?: { readonly includeFrame?: boolean }) => Promise<RawWatchThumbnailSample | null> {
-  const select = createWatchThumbCacheState(captureRaw, options)
-  return async (request) => {
-    const wantFrame = request?.includeFrame === true
-    const entry = select(wantFrame)
-    if (!entry) return null
-    if (wantFrame && entry.bgra) {
-      try {
-        entry.encoding ??= encodeBgra32ToPngAsync(entry.bgra, entry.width, entry.height)
-        entry.pngBytes = await entry.encoding
-      } finally {
-        entry.encoding = undefined
-      }
-    }
-    return thumbnailResult(entry, wantFrame)
-  }
-}
-
-/** GDI only captures a whole display. Each authorized scope has its own frame cache. */
-export function createScopedWin32ThumbnailSampler(capture: (all: boolean) => CapturedWatchThumbData | null) {
-  const primary = createCachedWatchThumbSamplerAsync(() => capture(false))
-  const virtual = createCachedWatchThumbSamplerAsync(() => capture(true))
-  return async (request: { readonly target?: string; readonly includeFrame?: boolean }): Promise<RawWatchThumbnailSample | null> => {
-    const scope = parseScreenScope(request.target ?? '')
-    if (!scope || scope.kind === 'monitor') return null
-    return scope.kind === 'all' ? virtual(request) : primary(request)
-  }
+export {
+  createCachedWatchThumbSampler,
+  createCachedWatchThumbSamplerAsync,
+  createScopedWin32ThumbnailSampler,
+  encodeBgra32ToPng,
+  encodeBgra32ToPngAsync,
+  type CapturedWatchThumbData,
 }
 
 /** Options accepted by {@link createLocalObservationBackend} plus optional worker overrides. */
@@ -1060,6 +940,87 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
       ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
     })
     return workerClient
+  }
+
+  const learnedDeepUiProfiles = new Set<string>()
+  const fetchAdaptiveWindowState = async (
+    params: {
+      readonly pid: number
+      readonly windowId: string
+      readonly exePath?: string
+      readonly processName?: string
+      readonly windowClass?: string
+      readonly query?: string
+      readonly includeAccessibilityTree: boolean
+      readonly includeScreenshot: boolean
+      readonly maxDimension: number
+      readonly shallow?: boolean
+    },
+    signal: AbortSignal,
+  ): Promise<{ readonly state: SerializedCuaWindowState; readonly budget: UiInspectionBudget }> => {
+    const shallow = params.shallow === true
+    const resolvedClass = shallow
+      ? params.windowClass
+      : (params.windowClass ?? (useRealWin32Probes
+        ? loadWin32NativeProbes(createScopedWin32ThumbnailSampler)?.getWindowClassName?.(params.windowId)
+        : undefined))
+    const profileKey = shallow ? undefined : buildDeepUiProfileKey(params.exePath, resolvedClass, params.processName)
+    const initialBudget = shallow
+      ? SHALLOW_UI_INSPECTION_BUDGET
+      : (params.includeAccessibilityTree && profileKey !== undefined && learnedDeepUiProfiles.has(profileKey)
+        ? DEEP_UI_INSPECTION_BUDGET
+        : DEFAULT_UI_INSPECTION_BUDGET)
+    const hop1 = await ensureWorker().getWindowState(
+      {
+        pid: params.pid,
+        windowId: params.windowId,
+        ...(params.query === undefined ? {} : { query: params.query }),
+        includeAccessibilityTree: params.includeAccessibilityTree,
+        includeScreenshot: params.includeScreenshot,
+        maxElements: initialBudget.maxElements,
+        maxDepth: initialBudget.maxDepth,
+        maxDimension: params.maxDimension,
+      },
+      signal,
+    )
+    assertSignalNotAborted(signal)
+    if (shallow || !params.includeAccessibilityTree || !shouldAutoEscalateUiInspection(hop1, initialBudget)) {
+      return { state: hop1, budget: initialBudget }
+    }
+    const learnedKey = profileKey ?? buildDeepUiProfileKey(undefined, resolvedClass, hop1.appName)
+    rememberDeepUiProfile(learnedDeepUiProfiles, learnedKey)
+    const hop1HasValidScreenshot = params.includeScreenshot
+      && hop1.screenshotFrameValid !== false
+      && hop1.images.length > 0
+      && (hop1.images[0]?.dataBase64.trim().length ?? 0) > 0
+    const hop2 = await ensureWorker().getWindowState(
+      {
+        pid: params.pid,
+        windowId: params.windowId,
+        ...(params.query === undefined ? {} : { query: params.query }),
+        includeAccessibilityTree: true,
+        // Reuse hop-1 screenshot on hop-2 escalation to avoid duplicate capture & PNG encode latency.
+        includeScreenshot: params.includeScreenshot && !hop1HasValidScreenshot,
+        maxElements: DEEP_UI_INSPECTION_BUDGET.maxElements,
+        maxDepth: DEEP_UI_INSPECTION_BUDGET.maxDepth,
+        maxDimension: params.maxDimension,
+      },
+      signal,
+    )
+    assertSignalNotAborted(signal)
+    const mergedState: SerializedCuaWindowState = hop1HasValidScreenshot
+      ? {
+        ...hop2,
+        images: hop1.images,
+        ...pickDefined({
+          screenshotWidth: hop1.screenshotWidth,
+          screenshotHeight: hop1.screenshotHeight,
+          screenshotFrameValid: hop1.screenshotFrameValid,
+          windowBounds: hop1.windowBounds ?? hop2.windowBounds,
+        }),
+      }
+      : hop2
+    return { state: mergedState, budget: DEEP_UI_INSPECTION_BUDGET }
   }
 
   const resolveEnv = async (signal: AbortSignal): Promise<TEnv> => {
@@ -1142,6 +1103,7 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
         scope: desktopScope,
         ...(desktopMonitorIndex === undefined ? {} : { monitorIndex: desktopMonitorIndex }),
         maxDimension: effectiveMaxDimension,
+        ...(effectiveMaxDimension === SKYDIVE_CAPTURE_MAX_DIMENSION ? { fitBudget: true } : {}),
       }, signal).catch((error: unknown) => ({ available: false as const, images: [] as const, error }))
       : undefined
     const allWindows = await readWindows(signal, false, env)
@@ -1191,27 +1153,30 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
             const startedAt = Date.now()
             const requestAccessibilityTree = spec.shouldInspectAccessibilityTree?.(shouldInspectUiTree, env) ?? shouldInspectUiTree
             try {
-              const state = await ensureWorker().getWindowState(
+              const { state, budget: uiBudget } = await fetchAdaptiveWindowState(
                 {
                   pid: inspectedWindow.id,
                   windowId: uiTargetWindowId,
-                  ...(uiQuery === undefined ? {} : { query: uiQuery }),
+                  ...pickDefined({
+                    exePath: inspectedWindow.exePath,
+                    processName: inspectedWindow.processName,
+                    windowClass: inspectedWindow.windowClass,
+                    query: uiQuery,
+                  }),
                   includeAccessibilityTree: requestAccessibilityTree,
                   includeScreenshot: false,
-                  maxElements: MAX_CUA_ELEMENTS,
-                  maxDepth: 32,
                   maxDimension: effectiveMaxDimension,
+                  ...(request.shallowUiTree === true ? { shallow: true } : {}),
                 },
                 signal,
               )
-              assertSignalNotAborted(signal)
               verifiedWindows.recordOne(inspectedWindow)
               const elapsed = Math.max(0, Date.now() - startedAt)
               const omitted = spec.omittedUiTreeReason?.(env, state)
               if (omitted !== undefined) {
                 return { uiTree: emptyOmittedTree(omitted, inspectedWindow, elapsed) }
               }
-              return mapSerializedElementsToUiTree(state, inspectedWindow, elapsed, uiQuery, spec.defaultElementRole)
+              return mapSerializedElementsToUiTree(state, inspectedWindow, elapsed, uiQuery, spec.defaultElementRole, uiBudget.maxElements)
             } catch (error: unknown) {
               assertSignalNotAborted(signal)
               const reason = nonEmptyErrorMessage(error, spec.driverFailedReason)
@@ -1244,20 +1209,23 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
       const fetchUiTreeHere = shouldInspectUiTree && uiTree === undefined
       try {
         assertSignalNotAborted(signal)
-        const state = await ensureWorker().getWindowState(
+        const { state, budget: uiBudget } = await fetchAdaptiveWindowState(
           {
             pid: inspectedWindow.id,
             windowId: inspectedWindow.windowId,
-            ...(uiQuery === undefined ? {} : { query: uiQuery }),
+            ...pickDefined({
+              exePath: inspectedWindow.exePath,
+              processName: inspectedWindow.processName,
+              windowClass: inspectedWindow.windowClass,
+              query: uiQuery,
+            }),
             includeAccessibilityTree: fetchUiTreeHere ? requestAccessibilityTree : false,
             includeScreenshot: shouldCaptureScreenshot,
-            maxElements: MAX_CUA_ELEMENTS,
-            maxDepth: 32,
             maxDimension: effectiveMaxDimension,
+            ...(request.shallowUiTree === true ? { shallow: true } : {}),
           },
           signal,
         )
-        assertSignalNotAborted(signal)
         if (state.pid !== inspectedWindow.id || state.windowId !== inspectedWindow.windowId) {
           throw new ObservationError('INVALID_TARGET', '窗口身份已变化，请重新观察目标窗口。')
         }
@@ -1268,7 +1236,9 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
           if (omitted !== undefined) {
             uiTree = emptyOmittedTree(omitted, inspectedWindow, elapsed)
           } else {
-            const tree = mapSerializedElementsToUiTree(state, inspectedWindow, elapsed, uiQuery, spec.defaultElementRole)
+            const tree = mapSerializedElementsToUiTree(
+              state, inspectedWindow, elapsed, uiQuery, spec.defaultElementRole, uiBudget.maxElements,
+            )
             uiTree = tree.uiTree
             securityUiOverflow = tree.securityUiOverflow
             securityUiComplete = tree.securityUiComplete
@@ -1651,25 +1621,20 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
     const client = ensureWorker()
     assertControlReady(signal)
     const physical = 'skydivePointer' in dispatchOptions && dispatchOptions.skydivePointer === true
-    const handle = dispatchOptions.targetWindowHandle
-    const fallbackBound = targetWindow !== undefined
-      && targetWindow.id > 0
-      && targetWindow.windowId !== undefined
-      && targetWindow.windowId.length > 0
-      ? { pid: targetWindow.id, windowId: targetWindow.windowId }
-      : undefined
-    const resolvedPid = handle?.pid ?? fallbackBound?.pid
-    const resolvedWindowId = handle?.windowId ?? fallbackBound?.windowId
-    const expectedExePath = handle?.exePath || targetWindow?.exePath
+    const resolvePhysicalMeta = (dOpts: ExtendedActionDispatchOptions, win?: ObservedWindow) => {
+      const h = dOpts.targetWindowHandle
+      const fb = win !== undefined && win.id > 0 && win.windowId ? win : undefined
+      return pickDefined({
+        pid: h?.pid ?? fb?.id,
+        windowId: h?.windowId ?? fb?.windowId,
+        expectedExePath: h?.exePath || win?.exePath || undefined,
+      })
+    }
     const baseParams: Record<string, unknown> = {
       ...buildWorkerTargetFields(screen, targetWindow, deliveryMode, dispatchOptions),
+      ...(dispatchOptions.capturePreClickRoi === true ? { capturePreClickRoi: true } : {}),
       ...(physical
-        ? {
-          skydivePointer: true,
-          pid: resolvedPid,
-          windowId: resolvedWindowId,
-          ...(expectedExePath ? { expectedExePath } : {}),
-        }
+        ? { skydivePointer: true, ...resolvePhysicalMeta(dispatchOptions, targetWindow) }
         : buildStepDispatchMeta(action, dispatchOptions.elementToken, dispatchOptions.snapshotId, dispatchOptions.fromZoom)),
     }
     const workerReceipt = await callWorkerWithWindowGuard(
@@ -1698,14 +1663,23 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
     const rawTarget = collapseTargetWhitespace(steps[0]?.target ?? 'screen')
     const { screen } = validateControlPreconditions(rawTarget, dispatchOptions, steps)
     const { targetWindow, usedCachedWindowHandle } = await resolveTargetWindowIfNeeded(screen, rawTarget, dispatchOptions, signal)
+    const physical = 'skydivePointer' in dispatchOptions && dispatchOptions.skydivePointer === true
+    const h = dispatchOptions.targetWindowHandle
+    const fb = targetWindow !== undefined && targetWindow.id > 0 && targetWindow.windowId ? targetWindow : undefined
+    const physicalMeta = pickDefined({
+      pid: h?.pid ?? fb?.id,
+      windowId: h?.windowId ?? fb?.windowId,
+      expectedExePath: h?.exePath || targetWindow?.exePath || undefined,
+    })
     const serializedSteps = steps.map((step, idx) => {
       const stepOpt = dispatchOptions.stepDispatchOptions?.[idx]
-      return serializeAtomicActionParams(step, buildStepDispatchMeta(
+      const meta = buildStepDispatchMeta(
         step,
         stepOpt?.elementToken ?? dispatchOptions.elementToken,
         stepOpt?.snapshotId ?? dispatchOptions.snapshotId,
         stepOpt?.fromZoom ?? dispatchOptions.fromZoom,
-      ))
+      )
+      return serializeAtomicActionParams(step, physical ? { skydivePointer: true, ...physicalMeta } : meta)
     })
     const rawBatch = await callWorkerWithWindowGuard(
       () => ensureWorker().batchAct({
@@ -1780,6 +1754,11 @@ export function createCuaWorkerObservationBackend<TEnv = undefined>(
     probeFocusedElement: (request, signal) => runSensorProbe(
       () => delegate?.probeFocusedElement?.(request, signal),
       () => loadWin32NativeProbes(createScopedWin32ThumbnailSampler)?.probeFocusedElement() ?? null,
+      signal,
+    ),
+    probePointElement: (request, signal) => runSensorProbe(
+      () => delegate?.probePointElement?.(request, signal),
+      () => loadWin32NativeProbes(createScopedWin32ThumbnailSampler)?.probePointElement(request.x, request.y, request.target) ?? null,
       signal,
     ),
     sampleRoiGrayscale: async (x, y, radius = 64, signal): Promise<RoiGrayscaleSample | null> => {

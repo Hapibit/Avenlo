@@ -21,12 +21,13 @@ export interface SkydiveState {
   readonly busy?: boolean
   readonly controlling?: boolean
   readonly liveVision?: boolean
+  readonly mediaState?: 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
   readonly locale?: 'zh' | 'en'
   readonly dark?: boolean
 }
 
 export type SkydiveAction =
-  | { readonly type: 'toggle' | 'exit' | 'emergency' | 'unavailable' }
+  | { readonly type: 'toggle' | 'exit' | 'emergency' | 'unavailable' | 'pending' | 'ready' }
   | { readonly type: 'voice' | 'stop'; readonly sessionId: string }
 
 export interface SkydiveBridge {
@@ -80,6 +81,12 @@ export function skydiveState(raw: unknown): SkydiveState {
     busy: raw.busy === true,
     controlling: raw.controlling === true,
     liveVision: raw.liveVision === true,
+    ...(raw.mediaState === 'live_video'
+      || raw.mediaState === 'low_fps_video'
+      || raw.mediaState === 'audio_only'
+      || raw.mediaState === 'video_unavailable'
+      ? { mediaState: raw.mediaState }
+      : {}),
     ...(raw.locale === 'zh' || raw.locale === 'en' ? { locale: raw.locale } : {}),
     ...(typeof raw.dark === 'boolean' ? { dark: raw.dark } : {}),
   }

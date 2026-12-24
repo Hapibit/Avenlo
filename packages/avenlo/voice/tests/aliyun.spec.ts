@@ -480,6 +480,7 @@ describe('Aliyun realtime session', () => {
     f.send({
       type: 'response.function_call_arguments.done',
       call_id: 'call-3',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ request: 'Summarize the diff' }),
     })
     await waitFor(() => events.find(
@@ -498,6 +499,7 @@ describe('Aliyun realtime session', () => {
     f.send({
       type: 'response.function_call_arguments.done',
       call_id: 'call-4',
+      name: 'voice_delegate_task',
       arguments: 'not json',
     })
     await waitFor(() => events.find(
@@ -516,6 +518,7 @@ describe('Aliyun realtime session', () => {
     f.send({
       type: 'response.function_call_arguments.done',
       call_id: 'call-5',
+      name: 'voice_delegate_task',
       arguments: { text: 'Explain the failure' },
     })
     await waitFor(() => events.find(
@@ -530,6 +533,19 @@ describe('Aliyun realtime session', () => {
         content: [{ type: 'input_text', text: 'Explain the failure' }],
       },
     })
+    // Even without response_id, each valid voice_delegate_task sends exactly 1 {"status":"accepted"} output.
+    for (const callId of ['call-3', 'call-4', 'call-5']) {
+      await waitFor(() => f.frames.find(
+        frame => frame.type === 'conversation.item.create'
+          && (frame.item as Record<string, unknown> | undefined)?.call_id === callId,
+      ))
+      const outputs = f.frames.filter(
+        frame => frame.type === 'conversation.item.create'
+          && (frame.item as Record<string, unknown> | undefined)?.call_id === callId,
+      )
+      expect(outputs).toHaveLength(1)
+      expect((outputs[0]?.item as Record<string, unknown>).output).toBe('{"status":"accepted"}')
+    }
   })
 
   it('does not send a cancel while idle but suppresses a response created after the stop', async () => {
@@ -712,15 +728,21 @@ describe('Aliyun realtime session', () => {
     ))
     const framesBeforeDrop = f.frames.length
     f.closeFromServer(1011, 'transient drop')
+    await waitFor(() => (f.connections[0]?.readyState === WebSocket.CLOSED ? true : undefined))
+    await new Promise(resolve => setTimeout(resolve, 10))
+    // Skydive must NOT queue or replay pre-disconnect audio onto a fresh WS connection.
+    const staleAudio = Buffer.alloc(640, 0x2a)
+    await session.sendAudio(staleAudio)
 
     await waitFor(() => (f.connections.length >= 2 ? f.connections[1] : undefined))
     const replayedUpdate = await waitFor(() => f.frames.slice(framesBeforeDrop).find(frame => frame.type === 'session.update'))
     expect(replayedUpdate.session).toMatchObject({
       instructions: 'steered instructions',
       voice: 'Cherry',
-      turn_detection: { type: 'semantic_vad_ec', threshold: 0.45, silence_duration_ms: 250 },
+      turn_detection: { type: 'semantic_vad_ec', threshold: 0.45, silence_duration_ms: 500 },
     })
     await waitFor(() => events.find(event => event.type === 'session.updated'))
+    expect(f.frames.slice(framesBeforeDrop).some(frame => frame.type === 'input_audio_buffer.append')).toBe(false)
     expect(events.filter(event => event.type === 'session.started')).toHaveLength(1)
     expect(closes).toEqual([])
 
@@ -948,5 +970,283 @@ describe('Aliyun realtime session', () => {
     const connection = await f.waitForConnection()
     abort.abort()
     await waitFor(() => (connection.readyState === WebSocket.CLOSED ? true : undefined))
+  })
+
+  it('recovers WS Skydive tool names via output_item.added, guards finished responses, preserves speechItemId after transcript.done, and rejects unhandled tools', async () => {
+    const f = await fixture()
+    const provider = new AliyunVoiceProvider(envFor(f.url), { allowLoopback: true })
+    const toolCalls: Array<{ callId: string; name: string; args: string; speechItemId?: string }> = []
+    const endCalls: string[] = []
+    const errors: string[] = []
+    const session = await provider.start({
+      sessionId: 'session-ws-tools',
+      realtimeSessionId: 'rt-ws-tools',
+      voice: 'Cherry',
+      instructions: 'Skydive',
+      skydive: true,
+      signal: new AbortController().signal,
+    }, {
+      onEvent: (ev) => { if (ev.type === 'error') errors.push(ev.message) },
+      onClose: () => {},
+      onEndCallRequested: (callId) => { endCalls.push(callId) },
+      onSkydiveToolCall: async (call) => {
+        toolCalls.push(call)
+        return call.callId === 'fc-continue'
+          ? { output: '{"status":"denied","message":"blocked"}', continue: true }
+          : { output: '{"status":"done"}', continue: false }
+      },
+    })
+    await session.connect()
+    await waitFor(() => f.frames.find(frame => frame.type === 'session.update'))
+
+    // 1. User speech -> audio_transcript.done before function_call_arguments.done (name omitted, recovered from output_item.added).
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-ws-1' })
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-ws-1' })
+    f.send({ type: 'response.created', response: { id: 'resp-ws-1' } })
+    f.send({ type: 'response.audio_transcript.done', response_id: 'resp-ws-1', transcript: '好的' })
+    f.send({
+      type: 'response.output_item.added',
+      response_id: 'resp-ws-1',
+      item: { id: 'oi-1', type: 'function_call', call_id: 'fc-ws-1', name: 'desktop_quick_action' },
+    })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-ws-1',
+      item_id: 'oi-1',
+      call_id: 'fc-ws-1',
+      arguments: '{"action":"key","key":"ArrowUp"}',
+    })
+    await waitFor(() => (toolCalls.length === 1 ? true : undefined))
+    expect(toolCalls[0]).toMatchObject({
+      callId: 'fc-ws-1',
+      name: 'desktop_quick_action',
+      args: '{"action":"key","key":"ArrowUp"}',
+      speechItemId: 'u-ws-1',
+      responseId: 'resp-ws-1',
+    })
+    expect((toolCalls[0] as { signal?: AbortSignal }).signal).toBeInstanceOf(AbortSignal)
+
+    // 2. Unhandled Skydive tool flushes as rejected/unhandled_tool (never fake accepted).
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-ws-1',
+      call_id: 'fc-unknown',
+      name: 'nonexistent_tool',
+      arguments: '{}',
+    })
+    f.send({ type: 'response.done', response: { id: 'resp-ws-1', status: 'completed' } })
+    const unknownOut = await waitFor(() => f.frames.find(
+      frame => frame.type === 'conversation.item.create'
+        && (frame.item as Record<string, unknown> | undefined)?.call_id === 'fc-unknown',
+    ))
+    expect((unknownOut.item as Record<string, unknown>).output).toBe('{"status":"rejected","reason":"unhandled_tool"}')
+
+    // 3. Late tool call & late voice_end_call on finished resp-ws-1 are dropped completely.
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-ws-1',
+      call_id: 'fc-late-act',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowDown"}',
+    })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-ws-1',
+      call_id: 'fc-late-end',
+      name: 'voice_end_call',
+      arguments: '{}',
+    })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(toolCalls).toHaveLength(1)
+    expect(endCalls).toEqual([])
+
+    // 4. continue:true queues behind active resp-ws-2 (no premature response.create) and flushes on response.done with 0 fatal errors.
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-ws-2' })
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-ws-2' })
+    f.send({ type: 'response.created', response: { id: 'resp-ws-2' } })
+    const createsBefore = f.frames.filter(frame => frame.type === 'response.create').length
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-ws-2',
+      call_id: 'fc-continue',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"Enter"}',
+    })
+    await waitFor(() => f.frames.find(
+      frame => frame.type === 'conversation.item.create'
+        && (frame.item as Record<string, unknown> | undefined)?.call_id === 'fc-continue',
+    ))
+    expect(f.frames.filter(frame => frame.type === 'response.create').length).toBe(createsBefore)
+    f.send({ type: 'response.done', response: { id: 'resp-ws-2', status: 'completed' } })
+    await waitFor(() => (f.frames.filter(frame => frame.type === 'response.create').length > createsBefore ? true : undefined))
+    expect(errors).toEqual([])
+    await session.close()
+  })
+
+  it('aborts in-flight Skydive tool signal on cloud cancelled response.done without emitting stale output, while keeping completed responses live', async () => {
+    const f = await fixture()
+    const provider = new AliyunVoiceProvider(envFor(f.url), { allowLoopback: true })
+    const gates = new Map<string, PromiseWithResolvers<{ output: string; continue: boolean }>>()
+    const seenSignals = new Map<string, AbortSignal | undefined>()
+    const session = await provider.start({
+      sessionId: 'session-ws-abort',
+      realtimeSessionId: 'rt-ws-abort',
+      voice: 'Cherry',
+      instructions: 'Skydive',
+      skydive: true,
+      signal: new AbortController().signal,
+    }, {
+      onEvent: () => {},
+      onClose: () => {},
+      onSkydiveToolCall: (call) => {
+        seenSignals.set(call.callId, call.signal)
+        const gate = Promise.withResolvers<{ output: string; continue: boolean }>()
+        gates.set(call.callId, gate)
+        return gate.promise
+      },
+    })
+    await session.connect()
+    await waitFor(() => f.frames.find(frame => frame.type === 'session.update'))
+
+    // 1. Cloud cancels resp-abort while tool call is still awaiting ASR final -> signal aborts & no output frame sent.
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-ab-1' })
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-ab-1' })
+    f.send({ type: 'response.created', response: { id: 'resp-abort' } })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-abort',
+      call_id: 'fc-abort',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"PageDown"}',
+    })
+    await waitFor(() => (seenSignals.has('fc-abort') ? true : undefined))
+    expect(seenSignals.get('fc-abort')?.aborted).toBe(false)
+    f.send({ type: 'response.done', response: { id: 'resp-abort', status: 'cancelled' } })
+    await waitFor(() => (seenSignals.get('fc-abort')?.aborted ? true : undefined))
+    gates.get('fc-abort')?.resolve({ output: '{"status":"input_sent"}', continue: false })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(f.frames.some(
+      frame => frame.type === 'conversation.item.create'
+        && (frame.item as Record<string, unknown> | undefined)?.call_id === 'fc-abort',
+    )).toBe(false)
+
+    // 2. Normal response.done(status:'completed') does NOT abort an in-flight tool call.
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-ok-2' })
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-ok-2' })
+    f.send({ type: 'response.created', response: { id: 'resp-ok' } })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-ok',
+      call_id: 'fc-ok',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowUp"}',
+    })
+    await waitFor(() => (seenSignals.has('fc-ok') ? true : undefined))
+    f.send({ type: 'response.done', response: { id: 'resp-ok', status: 'completed' } })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(seenSignals.get('fc-ok')?.aborted).toBe(false)
+    gates.get('fc-ok')?.resolve({ output: '{"status":"input_sent"}', continue: false })
+    await waitFor(() => f.frames.find(
+      frame => frame.type === 'conversation.item.create'
+        && (frame.item as Record<string, unknown> | undefined)?.call_id === 'fc-ok',
+    ))
+
+    // 3. cancelSpeech() aborts ALL in-flight Skydive tools across concurrent responses AND '__unbound__'.
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-multi' })
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-multi' })
+    // Emit an unbound function call before response.created arrives.
+    f.send({
+      type: 'response.function_call_arguments.done',
+      call_id: 'fc-unbound',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowUp"}',
+    })
+    f.send({ type: 'response.created', response: { id: 'resp-c1' } })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-c1',
+      call_id: 'fc-c1',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowDown"}',
+    })
+    f.send({ type: 'response.created', response: { id: 'resp-c2' } })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-c2',
+      call_id: 'fc-c2',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowLeft"}',
+    })
+    await waitFor(() => (seenSignals.has('fc-unbound') && seenSignals.has('fc-c1') && seenSignals.has('fc-c2') ? true : undefined))
+    await session.cancelSpeech()
+    expect(seenSignals.get('fc-unbound')?.aborted).toBe(true)
+    expect(seenSignals.get('fc-c1')?.aborted).toBe(true)
+    expect(seenSignals.get('fc-c2')?.aborted).toBe(true)
+    f.send({ type: 'response.done', response: { id: 'resp-c1', status: 'cancelled' } })
+    f.send({ type: 'response.done', response: { id: 'resp-c2', status: 'cancelled' } })
+
+    // 4. Cancelled response.done with explicit responseId also aborts any residual '__unbound__' tool call.
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-unb-2' })
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-unb-2' })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      call_id: 'fc-unbound-2',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowRight"}',
+    })
+    await waitFor(() => (seenSignals.has('fc-unbound-2') ? true : undefined))
+    f.send({ type: 'response.created', response: { id: 'resp-unb-cancel' } })
+    f.send({ type: 'response.done', response: { id: 'resp-unb-cancel', status: 'cancelled' } })
+    await waitFor(() => (seenSignals.get('fc-unbound-2')?.aborted ? true : undefined))
+
+    // 5. Raw VAD speech_started (audio barge-in) must NOT abort an in-flight Skydive tool call when cloud acknowledges response.cancel.
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-barge-1' })
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-barge-1' })
+    f.send({ type: 'response.created', response: { id: 'resp-barge' } })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-barge',
+      call_id: 'fc-barge',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"open","name":"微信"}',
+    })
+    await waitFor(() => (seenSignals.has('fc-barge') ? true : undefined))
+    // Simulate a cough / ambient noise triggering raw VAD speech_started before resp-barge finishes.
+    f.send({ type: 'input_audio_buffer.speech_started', item_id: 'u-cough' })
+    f.send({ type: 'response.done', response: { id: 'resp-barge', status: 'cancelled' } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(seenSignals.get('fc-barge')?.aborted).toBe(false)
+    gates.get('fc-barge')?.resolve({ output: '{"status":"verified"}', continue: false })
+    await waitFor(() => f.frames.find(
+      frame => frame.type === 'conversation.item.create'
+        && (frame.item as Record<string, unknown> | undefined)?.call_id === 'fc-barge',
+    ))
+
+    // 6. Explicit cancelSpeech() for an unsolicited response must NOT collateral-abort a prior completed response's running tool.
+    f.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'u-cough' })
+    f.send({ type: 'response.created', response: { id: 'resp-done-ok' } })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-done-ok',
+      call_id: 'fc-done-ok',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"open","name":"记事本"}',
+    })
+    await waitFor(() => (seenSignals.has('fc-done-ok') ? true : undefined))
+    f.send({ type: 'response.done', response: { id: 'resp-done-ok', status: 'completed' } })
+    f.send({ type: 'response.created', response: { id: 'resp-extra' } })
+    f.send({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-extra',
+      call_id: 'fc-extra',
+      name: 'desktop_quick_action',
+      arguments: '{"action":"key","key":"ArrowDown"}',
+    })
+    await waitFor(() => (seenSignals.has('fc-extra') ? true : undefined))
+    await session.cancelSpeech()
+    expect(seenSignals.get('fc-extra')?.aborted).toBe(true)
+    expect(seenSignals.get('fc-done-ok')?.aborted).toBe(false)
+    gates.get('fc-done-ok')?.resolve({ output: '{"status":"verified"}', continue: false })
+    await session.close()
   })
 })

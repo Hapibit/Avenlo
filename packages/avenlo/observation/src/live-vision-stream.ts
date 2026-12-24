@@ -515,26 +515,43 @@ export class LiveVisionStreamManager {
   }
 
   /** Borrow only inside this manager. Every external image reader receives an owned copy. */
-  private authorizedVoiceFrame(sessionId: string): WatchBufferedFrame | undefined {
+  private authorizedVoiceFrame(
+    sessionId: string,
+    options?: { readonly allowScreenTarget?: boolean },
+  ): WatchBufferedFrame | undefined {
     const state = this.readableSession(sessionId)
     if (!state) return undefined
     const frame = state.frames.at(-1)
     const target = this.resolvePrimaryTarget(state.sessionId)
-    if (!frame || !target || !isWindowTarget(target) || !isWindowTarget(frame.target)
-      || !targetsMatch(frame.target, target)) return undefined
+    if (!frame || !target || !targetsMatch(frame.target, target)) return undefined
+    const allowScreen = options?.allowScreenTarget === true
+    if (!allowScreen && (!isWindowTarget(target) || !isWindowTarget(frame.target))) return undefined
+    if (allowScreen && !isWindowTarget(target)) {
+      if (!this.hasObserveConsent(state.sessionId, target)) return undefined
+      return frame
+    }
     if (!this.hasVoiceWindowGrant(state.sessionId, target)) return undefined
     return frame
   }
 
   /** Skip unchanged frames before allocating the image copy. */
-  peekLiveFrame(sessionId: string, after?: number): WatchBufferedFrame | undefined {
-    const frame = this.authorizedVoiceFrame(sessionId)
+  peekLiveFrame(
+    sessionId: string,
+    after?: number,
+    options?: { readonly allowScreenTarget?: boolean },
+  ): WatchBufferedFrame | undefined {
+    const frame = this.authorizedVoiceFrame(sessionId, options)
     return frame && (after === undefined || frame.capturedAt > after) ? copyWatchFrame(frame) : undefined
   }
 
   /** Recheck the current window and its live sharing consent after asynchronous encoding. */
-  isLiveFrameCurrent(sessionId: string, capturedAt: number, target: string): boolean {
-    const latest = this.authorizedVoiceFrame(sessionId)
+  isLiveFrameCurrent(
+    sessionId: string,
+    capturedAt: number,
+    target: string,
+    options?: { readonly allowScreenTarget?: boolean },
+  ): boolean {
+    const latest = this.authorizedVoiceFrame(sessionId, options)
     return latest?.capturedAt === capturedAt && latest.target === target
   }
 

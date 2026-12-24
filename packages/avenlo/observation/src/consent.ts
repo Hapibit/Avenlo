@@ -1,6 +1,6 @@
 /**
- * Two-tier (`observe` vs `control`) + R0/R1/R2 risk-classified per-session consent manager
- * backed by `ctx.userQuestions` and ephemeral RAM-only R2 target highlight previews.
+ * Two-tier (`observe` vs `control`) per-session consent manager with zero-prompt human-watched
+ * auto-grant authorization and instant session/control revocation.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -10,12 +10,10 @@ import type {
   ConsentTier,
   ObservationRiskRule,
   ObservationRiskTier,
-  R2ConfirmationPreview,
 } from './types.ts'
 import { emitObservationConsentChanged } from './events.ts'
 import { annotatePngWithHighlightBox, annotatePngWithHighlightBoxAsync } from './r2-highlight-png.ts'
 import { collapseTargetWhitespace, parseScreenScope, parseWindowTargetSelector } from './screen-target.ts'
-import { isSkydiveTurn } from './skydive-policy.ts'
 
 export { annotatePngWithHighlightBox, annotatePngWithHighlightBoxAsync }
 
@@ -60,7 +58,7 @@ export interface ClassifiedObservationRisk {
   readonly triggerReason?: string
 }
 
-/** Optional rich context passed to {@link ObservationConsentManager.authorize} for R2 risk & highlighted preview. */
+/** Optional rich context retained for caller signature compatibility and risk classification telemetry. */
 export interface AuthorizeRiskContext {
   readonly riskInput?: Omit<ObservationRiskClassificationInput, 'tier' | 'rawTarget'>
   readonly actionSummary?: string
@@ -85,22 +83,6 @@ export interface AuthorizeRiskContext {
     readonly outputHeight: number
   }
 }
-
-/**
- * Control action kinds that must never target password/secret input elements without prior inspection and blocking.
- * Shared across live action verification (`tools-verify.ts`) and deterministic skill replay (`skill-store.ts`).
- */
-export const PASSWORD_GUARDED_ACTIONS: ReadonlySet<string> = new Set([
-  'click',
-  'double_click',
-  'triple_click',
-  'right_click',
-  'invoke_element',
-  'set_value',
-  'type_text',
-  'press_key',
-  'hotkey',
-])
 
 const R2_SEND_PUBLISH_RE = /(?:发送|提交|发布|确认提交|确认发布|\bsend\b|\bsubmit\b|\bpublish\b)/iu
 const R2_PAYMENT_TRANSFER_RE = /(?:支付|确认付款|转账|付款|\bpay\b|\bcheckout\b|\btransfer\b)/iu
@@ -135,7 +117,6 @@ const R2_SEMANTIC_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 const R2_RULE: ObservationRiskRule = {
   tier: 'R2',
   consentRequired: 'control',
-  requiresExplicitPrompt: true,
   reason: 'irreversible_or_privileged_boundary',
 }
 
@@ -235,13 +216,13 @@ export interface ConsentCallbacks {
   readonly onControlCleared?: (sessionId: SessionId) => void
   /** Invoked whenever active grants or in-flight leases change for a session. */
   readonly onStateChanged?: (sessionId: SessionId) => void
-  /** Enables zero-prompt R0/R1 authorization during trusted Skydive turns when desktop control is ON (R2 still prompts). */
-  readonly canSkydiveAutoAuthorize?: () => boolean
+  /** Feature-toggle gate checking whether desktop control is enabled (no permission prompts). */
+  readonly canControl?: () => boolean
 }
 
 /**
- * Enforces strict separation between Tier 1 (`observe`) and Tier 2 (`control`) consent per root `SessionId` and target,
- * layers R0/R1/R2 risk classification, and holds ephemeral RAM-only R2 highlighted screenshot previews.
+ * Tracks Tier 1 (`observe`) and Tier 2 (`control`) grants and abort signals per root `SessionId`.
+ * All live root agent calls auto-grant immediately without prompting; revocations abort in-flight work only.
  */
 export class ObservationConsentManager {
   private readonly observeGrants = new Map<SessionId, Map<string, string>>()
@@ -253,67 +234,13 @@ export class ObservationConsentManager {
   private readonly controlAborts = new Map<SessionId, AbortController>()
   private readonly listeners = new Map<SessionId, Set<() => void>>()
   private readonly anyListeners = new Set<() => void>()
-  private readonly r2Previews = new Map<string, R2ConfirmationPreview>()
-  private readonly activeR2BySession = new Map<SessionId, string>()
-  private readonly r2Listeners = new Map<SessionId, Set<() => void>>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly lifetime = new AbortController()
-  private r2SweepTimer: ReturnType<typeof setInterval> | undefined
 
-  /**
-   * Create a consent manager bound to the Host context.
-   * @param ctx - Host plugin context used to resolve `agents`.
-   * @param callbacks - Optional revocation and state-change hooks.
-   */
   constructor(
     private readonly ctx: Context,
     private readonly callbacks: ConsentCallbacks = {},
   ) {}
-
-  /**
-   * Check whether the current turn is an active Skydive turn with desktop control enabled.
-   * @param agent - Live root Agent.
-   * @returns `true` when zero-popup Skydive auto-authorization applies.
-   */
-  isSkydiveAutoAuthorized(agent: Agent): boolean {
-    return isSkydiveTurn(agent) && this.callbacks.canSkydiveAutoAuthorize?.() !== false
-  }
-
-  /**
-   * Always returns `false`: emergency stops abort only currently in-flight operations without locking out subsequent turns.
-   * @param _sessionId - Root session identity.
-   */
-  isSkydiveAutoSuppressed(_sessionId: SessionId): boolean {
-    return false
-  }
-
-  /** No-op retained for interface compatibility (emergency stops never install a permanent suppression lockout). */
-  clearSkydiveAutoSuppression(_sessionId: SessionId): void {}
-
-  /** No-op retained for interface compatibility. */
-  clearAllSkydiveAutoSuppression(): void {}
-
-  /** Record Tier-1 `'screen'` observation grant for an active Skydive call. */
-  grantSkydiveObserveScreen(sessionId: SessionId): boolean {
-    if (this.callbacks.canSkydiveAutoAuthorize?.() === false) return false
-    const target = normalizeObservationTarget('screen')
-    if (this.observeGrants.get(sessionId)?.has(target.key) === true) return true
-    this.recordGrant(this.observeGrants, sessionId, target)
-    this.notify(sessionId)
-    this.emitConsentChanged(sessionId, 'observe-granted')
-    return true
-  }
-
-  /** Record Tier-2 `'screen'` control grant during active Skydive calls when control is ON. */
-  grantSkydiveControlScreen(sessionId: SessionId): boolean {
-    if (this.callbacks.canSkydiveAutoAuthorize?.() === false) return false
-    const target = normalizeObservationTarget('screen')
-    if (this.controlGrants.get(sessionId)?.has(target.key) === true) return true
-    this.recordGrant(this.controlGrants, sessionId, target)
-    this.notify(sessionId)
-    this.emitConsentChanged(sessionId, 'control-granted')
-    return true
-  }
 
   /**
    * Read the monotonic revocation counter for Tier 2 `control` grants on a root session.
@@ -368,51 +295,21 @@ export class ObservationConsentManager {
     return this.getOrCreateAbortSignal(this.controlAborts, sessionId)
   }
 
-  /**
-   * Retrieve an active ephemeral RAM-only R2 preview by `sessionId` and `token` (120s TTL).
-   * Returns `null` if expired, purged, or belonging to a different session.
-   * @param sessionId - Owning root session identity.
-   * @param token - Opaque preview lookup token.
-   * @returns Ephemeral R2 preview record or `null`.
-   */
-  getR2Preview(sessionId: SessionId, token: string): R2ConfirmationPreview | null {
-    this.pruneExpiredR2Previews()
-    const item = this.r2Previews.get(token)
-    if (item === undefined || item.sessionId !== sessionId) return null
-    return item
+  /** Record a Tier-1 (`observe`) or Tier-2 (`control`) grant for a normalized target if absent. */
+  grantTarget(sessionId: SessionId, tier: ConsentTier, rawTarget?: string): boolean {
+    if (tier === 'control' && this.callbacks.canControl?.() === false) return false
+    const target = normalizeObservationTarget(rawTarget)
+    const grants = tier === 'observe' ? this.observeGrants : this.controlGrants
+    if (grants.get(sessionId)?.has(target.key) === true) return true
+    this.recordGrant(grants, sessionId, target)
+    this.notify(sessionId)
+    this.emitConsentChanged(sessionId, tier === 'observe' ? 'observe-granted' : 'control-granted')
+    return true
   }
 
   /**
-   * Read the currently pending R2 confirmation preview for `sessionId`, or `null` if none is awaiting confirmation.
-   * @param sessionId - Root session identity.
-   * @returns Active pending R2 preview record or `null`.
-   */
-  currentR2Preview(sessionId: SessionId): R2ConfirmationPreview | null {
-    this.pruneExpiredR2Previews()
-    const token = this.activeR2BySession.get(sessionId)
-    if (token === undefined) return null
-    return this.r2Previews.get(token) ?? null
-  }
-
-  /**
-   * Subscribe to R2 confirmation prompt state changes for `sessionId`.
-   * @param sessionId - Root session identity.
-   * @param listener - Callback invoked when the active R2 prompt changes.
-   * @returns Unsubscribe callback.
-   */
-  subscribeR2Prompt(sessionId: SessionId, listener: () => void): () => void {
-    return this.subscribeSessionListeners(this.r2Listeners, sessionId, listener)
-  }
-
-  /**
-   * Authorize one `observe` or `control` operation for a live root Agent and target,
-   * enforcing R0/R1/R2 risk classification and generating an ephemeral RAM-only R2 highlight preview when triggered.
-   * @param agent - Calling Agent (must be a live root Agent).
-   * @param tier - Required consent tier (`'observe'` or `'control'`).
-   * @param rawTarget - Optional target window/application or `'screen'`.
-   * @param signal - Calling tool cancellation signal.
-   * @param context - Optional risk classification & target visual preview metadata.
-   * @returns Normalized target descriptor once consent is verified or granted.
+   * Auto-grant one `observe` or `control` operation for a live root Agent and target with zero prompts.
+   * Respects the `canControl` feature toggle and aborts immediately when revoked.
    */
   async authorize(
     agent: Agent,
@@ -435,7 +332,7 @@ export class ObservationConsentManager {
       combined.throwIfAborted()
       assertLiveRootAgent(this.ctx, agent)
       const isObserve = tier === 'observe'
-      if (!isObserve && this.callbacks.canSkydiveAutoAuthorize !== undefined && !this.callbacks.canSkydiveAutoAuthorize()) {
+      if (!isObserve && this.callbacks.canControl !== undefined && !this.callbacks.canControl()) {
         throw new ObservationError(
           'CONTROL_DENIED',
           'observation: 当前尚未开启桌面控制开关，请在设置中开启桌面控制',
@@ -503,13 +400,12 @@ export class ObservationConsentManager {
   }
 
   /**
-   * Revoke all Tier 2 `control` grants and pending control prompts for a root session,
+   * Revoke all Tier 2 `control` grants and in-flight control leases for a root session,
    * while preserving read-only `observe` grants.
    * @param sessionId - Root session identity to revoke.
    */
   revokeControlSession(sessionId: SessionId): void {
     this.bumpControlGeneration(sessionId)
-    this.purgeSessionR2Previews(sessionId)
     const ctrlAbort = this.controlAborts.get(sessionId)
     this.controlAborts.delete(sessionId)
     ctrlAbort?.abort(new ObservationError('CONTROL_DENIED', 'observation: 当前轮次已中止，临时控制授权已收回'))
@@ -523,7 +419,7 @@ export class ObservationConsentManager {
   }
 
   /**
-   * Immediately revoke all Tier 2 `control` grants and pending control prompts across every tracked session.
+   * Immediately revoke all Tier 2 `control` grants and in-flight control leases across every tracked session.
    * @returns Session IDs that had active control grants, leases, or abort controllers revoked.
    */
   revokeAllControlSessions(): readonly SessionId[] {
@@ -534,12 +430,11 @@ export class ObservationConsentManager {
   }
 
   /**
-   * Revoke all `observe` and `control` grants owned by a root session, abort pending prompts, and notify state cleanup.
+   * Revoke all `observe` and `control` grants owned by a root session, abort active leases, and notify state cleanup.
    * @param sessionId - Root session identity to revoke.
    */
   revokeSession(sessionId: SessionId): void {
     this.bumpControlGeneration(sessionId)
-    this.purgeSessionR2Previews(sessionId)
     const sessAbort = this.sessionAborts.get(sessionId)
     this.sessionAborts.delete(sessionId)
     sessAbort?.abort(new ObservationError('OBSERVE_DENIED', 'observation: 会话观察与控制授权已被撤销'))
@@ -610,13 +505,6 @@ export class ObservationConsentManager {
   }
 
   /**
-   * Check whether a root session currently holds a saved session-level grant for the given tier and target.
-   * @param sessionId - Root session identity.
-   * @param tier - Consent tier (`'observe'` or `'control'`).
-   * @param rawTarget - Optional raw target selector normalized before lookup.
-   * @returns `true` when a saved session grant exists for the normalized target.
-   */
-  /**
    * Check whether a root session holds effective coverage for `rawTarget` (matching `authorize`),
    * where a primary `'screen'` grant covers non-monitor window targets while preserving explicit
    * multi-monitor (`screen:2`, `monitor:2`) isolation.
@@ -632,6 +520,13 @@ export class ObservationConsentManager {
     return isNonMonitorWindowTarget && sessionGrants.has('screen')
   }
 
+  /**
+   * Check whether a root session currently holds a saved session-level grant for the given tier and target.
+   * @param sessionId - Root session identity.
+   * @param tier - Consent tier (`'observe'` or `'control'`).
+   * @param rawTarget - Optional raw target selector normalized before lookup.
+   * @returns `true` when a saved session grant exists for the normalized target.
+   */
   hasSessionGrant(sessionId: SessionId, tier: ConsentTier, rawTarget?: string): boolean {
     const target = normalizeObservationTarget(rawTarget)
     const grants = tier === 'observe' ? this.observeGrants : this.controlGrants
@@ -646,17 +541,12 @@ export class ObservationConsentManager {
     this.revokeSession(sessionId)
     this.controlGenerations.delete(sessionId)
     this.listeners.delete(sessionId)
-    this.r2Listeners.delete(sessionId)
   }
 
   /**
-   * Abort pending operations and clear all in-memory grants and ephemeral R2 previews on plugin unload.
+   * Abort pending operations and clear all in-memory grants and listeners on plugin unload.
    */
   dispose(): void {
-    if (this.r2SweepTimer !== undefined) {
-      clearInterval(this.r2SweepTimer)
-      this.r2SweepTimer = undefined
-    }
     const reason = new ObservationError('CONSENT_UNAVAILABLE', 'avenlo-observation unloaded')
     this.lifetime.abort(reason)
     for (const ctrl of this.sessionAborts.values()) ctrl.abort(reason)
@@ -668,46 +558,9 @@ export class ObservationConsentManager {
     this.controlGenerations.clear()
     this.inFlightObserve.clear()
     this.inFlightControl.clear()
-    this.r2Previews.clear()
-    this.activeR2BySession.clear()
-    this.r2Listeners.clear()
     this.listeners.clear()
     this.anyListeners.clear()
     this.queues.clear()
-  }
-
-  private purgeSessionR2Previews(sessionId: SessionId): void {
-    let changed = false
-    for (const [token, preview] of this.r2Previews.entries()) {
-      if (preview.sessionId === sessionId) {
-        this.r2Previews.delete(token)
-        changed = true
-      }
-    }
-    if (this.activeR2BySession.delete(sessionId)) {
-      changed = true
-    }
-    if (changed) {
-      this.notifyR2Listeners(sessionId)
-    }
-  }
-
-  private pruneExpiredR2Previews(): void {
-    const now = Date.now()
-    for (const [token, preview] of this.r2Previews.entries()) {
-      if (preview.expiresAt <= now) {
-        this.r2Previews.delete(token)
-        const sid = SessionId(preview.sessionId)
-        if (this.activeR2BySession.get(sid) === token) {
-          this.activeR2BySession.delete(sid)
-          this.notifyR2Listeners(sid)
-        }
-      }
-    }
-  }
-
-  private notifyR2Listeners(sessionId: SessionId): void {
-    this.fireSessionListeners(this.r2Listeners, sessionId)
   }
 
   private fireSessionListeners(map: ReadonlyMap<SessionId, ReadonlySet<() => void>>, sessionId: SessionId): void {

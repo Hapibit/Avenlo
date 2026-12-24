@@ -173,6 +173,7 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
   let appearance: PetPlayerAppearance | undefined
   let current: VideoRun | undefined
   let pending: VideoRun | undefined
+  let startedIdleRecoveryUsed = false
   const seen = new Set<string>()
   const owners = new Map<PetVideoTarget, VideoRun>()
   const ownsPending = (run: VideoRun): boolean => !disposed && run.valid && pending === run
@@ -239,7 +240,9 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     if (current === run) current = undefined
     const stopped = retire(run)
     const finalReason = stopped ? reason : 'stop-unconfirmed'
-    if (run.kind === 'idle' && status === 'failed') {
+    const isIdleFailure = run.kind === 'idle' && status === 'failed'
+    const canRetryStartedIdle = isIdleFailure && run.started && stopped && !run.preparing && !startedIdleRecoveryUsed
+    if (isIdleFailure && !canRetryStartedIdle) {
       const allowed = ['asset-load', 'decode-error', 'play-rejected', 'play-not-running', 'load-timeout', 'stop-unconfirmed'] as const
       const diagnosticReason = allowed.find(value => value === finalReason) ?? 'asset-load'
       options.onDiagnostic?.({ stage: 'idle-recovery', reason: diagnosticReason })
@@ -251,9 +254,15 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     } else report(run, stopped ? status : 'failed', finalReason)
     run.reject?.(new Error(finalReason))
     // 已展示的素材出错或替换动作准备失败后，最多尝试一次内部待机。
-    // 内部待机自身失败不再递归重试；回执回调若已接管，restoreIdle 会保留其状态。
-    if (status === 'failed' && stopped && !run.preparing && run.kind !== 'idle'
-      && (run.started || run.command !== undefined)) restoreIdle(run.video)
+    // 未启动的内部待机恢复失败或已用尽恢复预算时不再递归重试；回执回调若已接管，restoreIdle 会保留其状态。
+    if (canRetryStartedIdle) {
+      startedIdleRecoveryUsed = true
+      restoreIdle(run.video)
+    } else if (status === 'failed' && stopped && !run.preparing && run.kind !== 'idle'
+      && (run.started || run.command !== undefined)) {
+      if (run.kind === 'appearance' && run.started) startedIdleRecoveryUsed = true
+      restoreIdle(run.video)
+    }
   }
 
   const commit = (run: VideoRun): void => {
@@ -272,6 +281,7 @@ export function createPetPlayer(options: PetPlayerOptions): PetPlayer {
     run.started = true
     clearTimer(run)
     if (run.kind === 'appearance') appearance = run.appearance
+    if (run.kind !== 'idle') startedIdleRecoveryUsed = false
     run.video.classList.add('is-front')
     run.resolve?.()
     report(run, 'playing')

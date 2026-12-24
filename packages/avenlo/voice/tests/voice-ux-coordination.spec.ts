@@ -430,7 +430,6 @@ describe('voice streaming stability, multi-step tools, and multi-surface coordin
     })
     await settle()
     expect(speakSegment).toHaveBeenCalledTimes(5)
-    expect(logs.filter(line => line.includes('stage=summary_ready'))).toHaveLength(2)
   })
 
   it('serializes cross-turn close before creating new TTS stream and coalesces overlapping prepareSpeech + speakSegment on one handshake', async () => {

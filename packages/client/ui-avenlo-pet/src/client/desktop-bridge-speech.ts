@@ -454,6 +454,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
 
   const seenSilentNotices = new Map<string, number>()
   let activeSilentNoticeGeneration: number | undefined
+  const isAutoWhisperBlocked = (): boolean => isSilent?.() === true || !isVoiceCallIdle() || hasActiveEphemeralVoice?.() === true
 
   const receiveWhisper = (result: PetWhisperView | null): void => {
     if (result === null) {
@@ -529,7 +530,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
       || result.petId !== petId || result.sessionId !== attempt.sessionId || result.requestId !== attempt.requestId
       || result.generation !== attempt.generation || result.generation !== item.generation
       || (currentSession !== undefined && currentSession() !== attempt.sessionId)
-      || (attempt.automatic && (isSilent?.() === true || frame.profile.automaticWhisper?.enabled !== true))
+      || (attempt.automatic && (isAutoWhisperBlocked() || frame.profile.automaticWhisper?.enabled !== true))
       || !Number.isSafeInteger(result.expiresAt) || result.expiresAt <= Date.now()) return
     const text = sanitizeNoticeText(result.text)
     if (text === '') return
@@ -600,7 +601,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
       || whisperIds.size >= 128 || item === undefined
       || !isCurrentProjection(item) || !item.activated || frame === undefined || !frame.enabled || !frame.renderer.ready
       || frame.pendingAppearance !== null || item.generation !== event.generation || enqueueWhisper === undefined
-      || (automatic && (isSilent?.() === true || automaticWhisper === undefined || currentSession === undefined
+      || (automatic && (isAutoWhisperBlocked() || automaticWhisper === undefined || currentSession === undefined
         || frame.profile.automaticWhisper?.enabled !== true))) {
       if (!automatic) whisperFailure(event.generation, event.requestId)
       return
@@ -653,9 +654,8 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
   let automaticTimer: ReturnType<typeof setTimeout> | undefined
   let automaticSettingsKey = ''
   const scheduleAutomatic = (frame: PetView): void => {
-    const settings = frame.profile.automaticWhisper
-    const silent = isSilent?.() === true
-    const enabled = !silent && settings?.enabled === true && remote.requestAutomaticWhisper !== undefined && ownerToken !== undefined
+    const settings = frame.profile.automaticWhisper, blocked = isAutoWhisperBlocked()
+    const enabled = !blocked && settings?.enabled === true && remote.requestAutomaticWhisper !== undefined && ownerToken !== undefined
     const key = enabled ? `${settings.minMinutes}:${settings.maxMinutes}` : ''
     if (key === automaticSettingsKey && automaticTimer !== undefined) return
     if (automaticTimer !== undefined) clearTimeout(automaticTimer)
@@ -670,7 +670,7 @@ export function createPetBridgeSpeechController(host: PetBridgeSpeechHost): PetB
     automaticTimer = setTimeout(() => {
       automaticTimer = undefined
       const currentFrame = getView()
-      if (!cancelled() && isSilent?.() !== true && currentFrame?.profile.automaticWhisper?.enabled && currentSession?.() !== undefined) {
+      if (!cancelled() && !isAutoWhisperBlocked() && currentFrame?.profile.automaticWhisper?.enabled && currentSession?.() !== undefined) {
         requestWhisper({ type: 'whisper-request', generation: currentFrame.renderer.generation, requestId: randomUUID() }, true)
       }
       const nextFrame = getView()

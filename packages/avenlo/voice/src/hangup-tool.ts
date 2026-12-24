@@ -15,6 +15,14 @@ const POST_DRAIN_HANGUP_DELAY_MS = 250
 const OMNI_SILENT_HANGUP_DELAY_MS = 350
 const TOOL_FAREWELL_MAX_WAIT_MS = 12_000
 const OMNI_FAREWELL_MAX_WAIT_MS = 6_000
+const VOICE_HANGUP_TOOL_TIMEOUT_MS = 10_000
+const ALLOWED_HANGUP_PARAM_KEYS: ReadonlySet<string> = new Set(['reason', 'immediate'])
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
 
 type HangupState = 'idle' | 'awaiting_turn' | 'draining_playback' | 'scheduled' | 'disposed'
 
@@ -197,6 +205,7 @@ export function registerVoiceHangupTool(options: {
       + '默认 immediate=false：调用后可在本轮回复一句简短 <spoken> 道别，系统会在道别语音播完后自动挂断；'
       + '若用户要求立刻静音挂断且无需道别，可传 immediate=true。',
     planAccess: 'read',
+    timeoutMs: VOICE_HANGUP_TOOL_TIMEOUT_MS,
     parameters: {
       type: 'object',
       properties: {
@@ -219,36 +228,58 @@ export function registerVoiceHangupTool(options: {
         additionalProperties: false,
       },
       render(_args: unknown, value: unknown) {
-        const text = typeof value === 'object' && value !== null && typeof Reflect.get(value, 'result') === 'string'
-          ? Reflect.get(value, 'result') as string
-          : JSON.stringify(value)
+        const rawResult: unknown = typeof value === 'object' && value !== null ? Reflect.get(value, 'result') : undefined
+        const text = typeof rawResult === 'string' ? rawResult : JSON.stringify(value)
         return [{ type: 'text', text }]
       },
     },
-    execute(rawArgs: unknown, exec: { readonly agent?: Agent }) {
-      const caller = exec.agent ?? options.agent
-      if (caller.session.header.origin === 'subagent' || caller.session.id !== options.agent.session.id) {
-        return Promise.reject(new Error('avenlo_voice_hangup: 仅允许当前语音通话的根会话挂断通话。'))
-      }
-      if (!options.isCallActive()) {
-        return Promise.resolve({
-          result: JSON.stringify({ ok: false, reason: 'no_active_call', message: '当前没有进行中的语音通话。' }),
+    execute(rawArgs: unknown, exec: { readonly agent?: Agent; readonly signal?: AbortSignal }) {
+      return new Promise((resolve) => {
+        exec.signal?.throwIfAborted()
+        const caller = exec.agent ?? options.agent
+        if (caller.session.header.origin === 'subagent' || caller.session.id !== options.agent.session.id) {
+          throw new Error('avenlo_voice_hangup: 仅允许当前语音通话的根会话挂断通话。')
+        }
+        if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
+          throw new Error('avenlo_voice_hangup: 参数必须为普通对象。')
+        }
+        const entries = rawArgs === undefined ? [] : Object.entries(rawArgs)
+        const unknownKeys = entries
+          .filter(([key, value]) => value !== undefined && !ALLOWED_HANGUP_PARAM_KEYS.has(key))
+          .map(([key]) => key)
+        if (unknownKeys.length > 0) {
+          throw new Error(`avenlo_voice_hangup: 不支持的参数字段 ${unknownKeys.join(', ')}（可用：reason, immediate）。`)
+        }
+        const rawReason = entries.find(([key]) => key === 'reason')?.[1]
+        if (rawReason !== undefined && typeof rawReason !== 'string') {
+          throw new Error('avenlo_voice_hangup: reason 必须为字符串。')
+        }
+        const rawImmediate = entries.find(([key]) => key === 'immediate')?.[1]
+        if (rawImmediate !== undefined && typeof rawImmediate !== 'boolean') {
+          throw new Error('avenlo_voice_hangup: immediate 必须为布尔值。')
+        }
+        if (!options.isCallActive()) {
+          resolve({
+            result: JSON.stringify({ ok: false, reason: 'no_active_call', message: '当前没有进行中的语音通话。' }),
+          })
+          return
+        }
+        const trimmedReason = rawReason?.trim() ?? ''
+        const reason = trimmedReason.length > 0 ? Array.from(trimmedReason).slice(0, 120).join('') : 'user_requested'
+        const immediate = rawImmediate === true
+        exec.signal?.throwIfAborted()
+        options.requestHangup({ reason, immediate })
+        resolve({
+          result: JSON.stringify({
+            ok: true,
+            scheduled: true,
+            mode: immediate ? 'immediate' : 'after_farewell',
+            reason,
+            note: immediate
+              ? '通话即将立即挂断。'
+              : '已安排挂断：请用一句简短的 <spoken> 道别，语音播完后通话将自动挂断。',
+          }),
         })
-      }
-      const args = typeof rawArgs === 'object' && rawArgs !== null ? rawArgs as Record<string, unknown> : {}
-      const reason = typeof args.reason === 'string' && args.reason.trim().length > 0 ? args.reason.trim().slice(0, 120) : 'user_requested'
-      const immediate = args.immediate === true
-      options.requestHangup({ reason, immediate })
-      return Promise.resolve({
-        result: JSON.stringify({
-          ok: true,
-          scheduled: true,
-          mode: immediate ? 'immediate' : 'after_farewell',
-          reason,
-          note: immediate
-            ? '通话即将立即挂断。'
-            : '已安排挂断：请用一句简短的 <spoken> 道别，语音播完后通话将自动挂断。',
-        }),
       })
     },
   }

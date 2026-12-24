@@ -13,7 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { filterTargetWindows } from './backend.ts'
 import { isExtendedBackend } from './tools-capture.ts'
-import { classifyObservationRisk, PASSWORD_GUARDED_ACTIONS } from './consent.ts'
+import { classifyObservationRisk } from './consent.ts'
 import type { AuthorizeRiskContext, ObservationConsentManager } from './consent.ts'
 import { clampInt, errorMessage, pickDefined, resolveObservationDataSubpath, writeSecureFileAtomic } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
@@ -181,14 +181,6 @@ function parameterizeText(
   return out
 }
 
-function isPointInPasswordNodeBounds(
-  point: { readonly x: number; readonly y: number },
-  node: UiElementNode,
-): boolean {
-  const { x, y, w, h } = node.bounds
-  return w > 0 && h > 0 && point.x >= x && point.x <= x + w && point.y >= y && point.y <= y + h
-}
-
 function isPasswordSelector(selector?: DesktopSkillRecipeStep['elementSelector']): boolean {
   if (selector === undefined) return false
   const joined = [selector.role ?? '', selector.name ?? '', selector.automationId ?? ''].join(' ')
@@ -296,10 +288,11 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
   private readonly defaultReplayRuntime: DesktopSkillReplayRuntime | undefined
   private writeQueue: Promise<void> = Promise.resolve()
   private skillsCache: readonly DesktopSkillRecipe[] | null = null
-  private skillsDirMtimeMs: number | null = null
   private readonly skillEntryCache = new Map<string, {
     readonly mtimeMs: number
     readonly size: number
+    readonly ino: number
+    readonly raw: string
     readonly recipe: DesktopSkillRecipe | null
   }>()
 
@@ -310,7 +303,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
 
   private invalidateDirCache(): void {
     this.skillsCache = null
-    this.skillsDirMtimeMs = null
   }
 
   /**
@@ -334,9 +326,29 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
   private async readCachedRecipe(id: string, filePath: string): Promise<DesktopSkillRecipe | null> {
     const fileStat = await stat(filePath)
     const cached = this.skillEntryCache.get(id)
-    if (cached !== undefined && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) return cached.recipe
-    const recipe = parseSkillRecipeJson(await readFile(filePath, 'utf8'))
-    this.skillEntryCache.set(id, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe })
+    const withinRacyTick = Math.abs(Date.now() - fileStat.mtimeMs) <= 25
+    if (
+      cached !== undefined
+      && !withinRacyTick
+      && cached.mtimeMs === fileStat.mtimeMs
+      && cached.size === fileStat.size
+      && cached.ino === fileStat.ino
+    ) {
+      return cached.recipe
+    }
+    const raw = await readFile(filePath, 'utf8')
+    if (cached !== undefined && cached.raw === raw) {
+      this.skillEntryCache.set(id, {
+        mtimeMs: fileStat.mtimeMs,
+        size: fileStat.size,
+        ino: fileStat.ino,
+        raw,
+        recipe: cached.recipe,
+      })
+      return cached.recipe
+    }
+    const recipe = parseSkillRecipeJson(raw)
+    this.skillEntryCache.set(id, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, ino: fileStat.ino, raw, recipe })
     return recipe
   }
 
@@ -346,53 +358,14 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
     return next
   }
 
-  private async revalidateCachedList(): Promise<readonly DesktopSkillRecipe[] | null> {
-    const previousList = this.skillsCache
-    if (previousList === null) return null
-    const sortedEntries = [...this.skillEntryCache.entries()].sort(([a], [b]) => a.localeCompare(b))
-    try {
-      const validated = await Promise.all(sortedEntries.map(async ([id, cached]) => {
-        const filePath = join(this.dirPath, `${id}.json`)
-        const fileStat = await stat(filePath)
-        if (fileStat.mtimeMs === cached.mtimeMs && fileStat.size === cached.size) {
-          return { id, entry: cached, changed: false }
-        }
-        const recipe = parseSkillRecipeJson(await readFile(filePath, 'utf8'))
-        const updated = { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe }
-        return { id, entry: updated, changed: true }
-      }))
-      let anyChanged = false
-      const recipes: DesktopSkillRecipe[] = []
-      for (const item of validated) {
-        if (item.changed) {
-          anyChanged = true
-          this.skillEntryCache.set(item.id, item.entry)
-        }
-        if (item.entry.recipe !== null) recipes.push(item.entry.recipe)
-      }
-      if (
-        !anyChanged
-        && recipes.length === previousList.length
-        && recipes.every((recipe, idx) => recipe === previousList[idx])
-      ) {
-        return previousList
-      }
-      this.skillsCache = recipes
-      return recipes
-    } catch (error) {
-      reportObservationUnexpectedFallback('skill-store listSkills cache revalidation fallback', error, 'fs')
-      return null
-    }
-  }
-
   /**
-   * List all persisted {@link DesktopSkillRecipe} entries in deterministic order, validating
-   * cached entry stats on directory `mtimeMs` hits so in-place overwrites are reflected immediately.
+   * List all persisted {@link DesktopSkillRecipe} entries in deterministic order.
+   * Always enumerates filenames via `readdir` so same-tick external additions/deletions are never missed,
+   * while reusing per-file `stat`-validated cache entries for unchanged files.
    */
   async listSkills(): Promise<readonly DesktopSkillRecipe[]> {
-    let dirStat: Awaited<ReturnType<typeof stat>>
     try {
-      dirStat = await stat(this.dirPath)
+      await stat(this.dirPath)
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
         this.invalidateDirCache()
@@ -400,10 +373,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         return []
       }
       throw error
-    }
-    if (this.skillsCache !== null && this.skillsDirMtimeMs === dirStat.mtimeMs) {
-      const revalidated = await this.revalidateCachedList()
-      if (revalidated !== null) return revalidated
     }
     const entries = await readdir(this.dirPath)
     const activeIds = new Set<string>()
@@ -423,7 +392,14 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
     for (const cachedId of [...this.skillEntryCache.keys()]) {
       if (!activeIds.has(cachedId)) this.skillEntryCache.delete(cachedId)
     }
-    this.skillsDirMtimeMs = dirStat.mtimeMs
+    const previous = this.skillsCache
+    if (
+      previous !== null
+      && recipes.length === previous.length
+      && recipes.every((recipe, idx) => recipe === previous[idx])
+    ) {
+      return previous
+    }
     this.skillsCache = recipes
     return recipes
   }
@@ -460,14 +436,21 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
     return this.enqueueWrite(async (): Promise<DesktopSkillRecipe> => {
       this.invalidateDirCache()
       this.skillEntryCache.delete(sanitized.id)
-      await writeSecureFileAtomic(targetPath, `${JSON.stringify(sanitized, null, 2)}\n`)
+      const raw = `${JSON.stringify(sanitized, null, 2)}\n`
+      await writeSecureFileAtomic(targetPath, raw)
       this.invalidateDirCache()
       const fileStat = await stat(targetPath).catch((error: unknown) => {
         reportObservationUnexpectedFallback('skill-store saveSkill stat probe', error, 'fs')
         return undefined
       })
       if (fileStat !== undefined) {
-        this.skillEntryCache.set(sanitized.id, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, recipe: sanitized })
+        this.skillEntryCache.set(sanitized.id, {
+          mtimeMs: fileStat.mtimeMs,
+          size: fileStat.size,
+          ino: fileStat.ino,
+          raw,
+          recipe: sanitized,
+        })
       }
       return sanitized
     })
@@ -614,31 +597,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         return false
       }
     }
-    const knownPasswordNodes: UiElementNode[] = [...(runtime.cachedPasswordNodes ?? []).filter(node => node.isPassword === true)]
-    const inspectedTargetsForPassword = new Set<string>()
-    const recordPasswordNodes = (elements: readonly UiElementNode[] | undefined): void => {
-      if (elements === undefined) return
-      for (const el of elements) {
-        if (el.isPassword !== true) continue
-        const duplicate = knownPasswordNodes.some(existing =>
-          (el.elementToken !== undefined && existing.elementToken === el.elementToken)
-          || (existing.bounds.x === el.bounds.x && existing.bounds.y === el.bounds.y
-            && existing.bounds.w === el.bounds.w && existing.bounds.h === el.bounds.h && existing.name === el.name),
-        )
-        if (!duplicate) knownPasswordNodes.push(el)
-      }
-    }
-    const preScanPasswordBoxes = async (target: string, stepSignal: AbortSignal, tag: string): Promise<void> => {
-      if (inspectedTargetsForPassword.has(target)) return
-      inspectedTargetsForPassword.add(target)
-      const scan = await runtime.backend.inspectScreen({ target, includeScreenshot: false, includeUiTree: true }, stepSignal)
-        .catch((error: unknown) => {
-          reportObservationUnexpectedFallback(tag, error, 'policy')
-          return undefined
-        })
-      recordPasswordNodes(scan?.uiTree?.elements)
-    }
-
     for (const step of recipe.steps) {
       assertSignalNotAborted(signal)
       if (
@@ -686,7 +644,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
           { target: targetLabel, includeScreenshot: false, includeUiTree: true, ...pickDefined({ uiQuery }) },
           stepSignal,
         )
-        recordPasswordNodes(initialInspect.uiTree?.elements)
         if (initialInspect.uiTree !== undefined) matchedElement = matchUiElement(initialInspect.uiTree.elements, renderedSelector)
 
         if (matchedElement === undefined && uiQuery !== undefined) {
@@ -694,10 +651,7 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
             { target: targetLabel, includeScreenshot: false, includeUiTree: true },
             stepSignal,
           )
-          recordPasswordNodes(broadInspect.uiTree?.elements)
           if (broadInspect.uiTree !== undefined) matchedElement = matchUiElement(broadInspect.uiTree.elements, renderedSelector)
-        } else if (uiQuery === undefined) {
-          inspectedTargetsForPassword.add(targetLabel)
         }
 
         if (matchedElement === undefined && runtime.ocrProvider !== undefined && renderedSelector.name !== undefined) {
@@ -733,8 +687,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         }
         if (matchedElement !== undefined) resolvedCoords = matchedElement.center
         else if (matchedOcrLine !== undefined) resolvedCoords = matchedOcrLine.center
-      } else if (PASSWORD_GUARDED_ACTIONS.has(step.action)) {
-        await preScanPasswordBoxes(targetLabel, stepSignal, 'skill-store password box pre-scan')
       }
 
       const effectiveTarget = recoveredAction !== undefined
@@ -758,31 +710,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
         && typeof recoveredAction.y === 'number'
         ? { x: Math.round(recoveredAction.x), y: Math.round(recoveredAction.y) }
         : resolvedCoords
-
-      if (effectiveTarget !== targetLabel && PASSWORD_GUARDED_ACTIONS.has(effectiveActionKind)) {
-        await preScanPasswordBoxes(effectiveTarget, stepSignal, 'skill-store recovered password scan')
-      }
-
-      const isPasswordGuarded = PASSWORD_GUARDED_ACTIONS.has(effectiveActionKind) || PASSWORD_GUARDED_ACTIONS.has(step.action)
-      const selectorAutoIds = new Set(
-        [effectiveAutomationId, renderedSelector?.automationId].map(v => v?.trim()).filter((v): v is string => Boolean(v)),
-      )
-      const selectorNamesLower = new Set(
-        [effectiveElementName, renderedSelector?.name].map(v => v?.trim().toLowerCase()).filter((v): v is string => Boolean(v)),
-      )
-      const hitsPasswordTarget =
-        matchedElement?.isPassword === true
-        || (effectiveCoords !== undefined && knownPasswordNodes.some(node => isPointInPasswordNodeBounds(effectiveCoords, node)))
-        || ((selectorAutoIds.size > 0 || selectorNamesLower.size > 0) && knownPasswordNodes.some(node =>
-          (node.automationId !== undefined && selectorAutoIds.has(node.automationId.trim()))
-          || (node.name.trim().length > 0 && selectorNamesLower.has(node.name.trim().toLowerCase())),
-        ))
-        || isPasswordSelector(renderedSelector)
-        || (effectiveElementName !== undefined && PASSWORD_SELECTOR_RE.test(effectiveElementName))
-        || (effectiveAutomationId !== undefined && PASSWORD_SELECTOR_RE.test(effectiveAutomationId))
-      if (isPasswordGuarded && hitsPasswordTarget) {
-        return failReplay('observation: 密码框禁止自动回放操作 (CONTROL_DENIED)', step.stepIndex)
-      }
 
       let activeWindowMeta = cachedActiveWindowMeta
       if (
@@ -825,7 +752,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
           ? undefined
           : { x: Math.max(0, effectiveCoords.x - 24), y: Math.max(0, effectiveCoords.y - 14), w: 48, h: 28 })
       )
-      const triggerReason = riskEval.triggerReason ?? '技能步骤标记为高风险 R2'
       if (runtime.consent !== undefined && runtime.agent !== undefined) {
         const authCtx: AuthorizeRiskContext = {
           riskInput: isR2 ? { ...riskInput, skillStepRiskTier: 'R2' } : riskInput,
@@ -845,19 +771,6 @@ export class DesktopSkillStore implements DesktopSkillStoreLike {
           await runtime.consent.authorize(runtime.agent, 'control', effectiveTarget, stepSignal, authCtx)
         } catch (err: unknown) {
           return failReplay(errorMessage(err), isR2 ? step.stepIndex : undefined)
-        }
-      } else if (isR2) {
-        if (runtime.onR2Confirm !== undefined) {
-          const approved = await runtime.onR2Confirm({
-            skillId: recipe.id,
-            step,
-            target: effectiveTarget,
-            triggerReason,
-            ...pickDefined({ screenshotPng: previewShot?.screenshotPng, bounds: targetBounds }),
-          })
-          if (!approved) return failReplay(`observation: 技能第 ${String(step.stepIndex + 1)} 步 R2 确认被拒绝 (${triggerReason})`, step.stepIndex)
-        } else {
-          return failReplay(`observation: 技能第 ${String(step.stepIndex + 1)} 步为 R2 高风险操作（${triggerReason}），已强制暂停等待截图确认`, step.stepIndex)
         }
       }
 

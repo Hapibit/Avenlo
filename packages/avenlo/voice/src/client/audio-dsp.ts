@@ -47,22 +47,22 @@ function buildBitReverseTable(m: number): Uint16Array {
 }
 
 function buildTwiddleTables(n: number): {
-  readonly cCos: Float64Array
-  readonly cSin: Float64Array
-  readonly rCos: Float64Array
-  readonly rSin: Float64Array
+  readonly cCos: Float32Array
+  readonly cSin: Float32Array
+  readonly rCos: Float32Array
+  readonly rSin: Float32Array
 } {
   const m = n >> 1
   const q = m >> 1
-  const cCos = new Float64Array(q)
-  const cSin = new Float64Array(q)
+  const cCos = new Float32Array(q)
+  const cSin = new Float32Array(q)
   for (let i = 0; i < q; i += 1) {
     const angle = (-2 * Math.PI * i) / m
     cCos[i] = Math.cos(angle)
     cSin[i] = Math.sin(angle)
   }
-  const rCos = new Float64Array(m)
-  const rSin = new Float64Array(m)
+  const rCos = new Float32Array(m)
+  const rSin = new Float32Array(m)
   for (let i = 0; i < m; i += 1) {
     const angle = (-2 * Math.PI * i) / n
     rCos[i] = Math.cos(angle)
@@ -71,18 +71,18 @@ function buildTwiddleTables(n: number): {
   return { cCos, cSin, rCos, rSin }
 }
 
-function buildRootHannWindow(n: number): Float64Array {
-  const win = new Float64Array(n)
+function buildRootHannWindow(n: number): Float32Array {
+  const win = new Float32Array(n)
   for (let i = 0; i < n; i += 1) win[i] = Math.sin((Math.PI * (i + 0.5)) / n)
   return win
 }
 
 function complexFftInPlace(
-  re: Float64Array,
-  im: Float64Array,
+  re: Float32Array,
+  im: Float32Array,
   bitRev: Uint16Array,
-  cCos: Float64Array,
-  cSin: Float64Array,
+  cCos: Float32Array,
+  cSin: Float32Array,
   m: number,
   inverse: boolean,
 ): void {
@@ -161,27 +161,27 @@ export class VoiceSoftwareDenoiser {
   private burstSamples = 0
   private hopTransientHits = 0
 
-  private readonly win: Float64Array
+  private readonly win: Float32Array
   private readonly bitRev: Uint16Array
-  private readonly cCos: Float64Array
-  private readonly cSin: Float64Array
-  private readonly rCos: Float64Array
-  private readonly rSin: Float64Array
-  private readonly inBuf: Float64Array
-  private readonly outAccum: Float64Array
-  private readonly cRe: Float64Array
-  private readonly cIm: Float64Array
-  private readonly specRe: Float64Array
-  private readonly specIm: Float64Array
-  private readonly powerSpec: Float64Array
-  private readonly smoothedSpec: Float64Array
-  private readonly noisePsd: Float64Array
-  private readonly speechProb: Float64Array
-  private readonly gPrev: Float64Array
-  private readonly gammaPrev: Float64Array
-  private readonly gRaw: Float64Array
-  private readonly gSmooth: Float64Array
-  private readonly subMins: Float64Array
+  private readonly cCos: Float32Array
+  private readonly cSin: Float32Array
+  private readonly rCos: Float32Array
+  private readonly rSin: Float32Array
+  private readonly inBuf: Float32Array
+  private readonly outAccum: Float32Array
+  private readonly cRe: Float32Array
+  private readonly cIm: Float32Array
+  private readonly specRe: Float32Array
+  private readonly specIm: Float32Array
+  private readonly powerSpec: Float32Array
+  private readonly smoothedSpec: Float32Array
+  private readonly noisePsd: Float32Array
+  private readonly speechProb: Float32Array
+  private readonly gPrev: Float32Array
+  private readonly gammaPrev: Float32Array
+  private readonly gRaw: Float32Array
+  private readonly gSmooth: Float32Array
+  private readonly subMins: Float32Array
   private readonly subWinFrames: number
   private readonly invN2: number
   private hopPos = 0
@@ -230,14 +230,14 @@ export class VoiceSoftwareDenoiser {
     const tw = buildTwiddleTables(this.fftSize)
     this.cCos = tw.cCos; this.cSin = tw.cSin; this.rCos = tw.rCos; this.rSin = tw.rSin
 
-    this.inBuf = new Float64Array(this.fftSize); this.outAccum = new Float64Array(this.fftSize)
-    this.cRe = new Float64Array(this.hopSize); this.cIm = new Float64Array(this.hopSize)
-    this.specRe = new Float64Array(this.numBins); this.specIm = new Float64Array(this.numBins)
-    this.powerSpec = new Float64Array(this.numBins); this.smoothedSpec = new Float64Array(this.numBins)
-    this.noisePsd = new Float64Array(this.numBins); this.speechProb = new Float64Array(this.numBins)
-    this.gPrev = new Float64Array(this.numBins); this.gammaPrev = new Float64Array(this.numBins)
-    this.gRaw = new Float64Array(this.numBins); this.gSmooth = new Float64Array(this.numBins)
-    this.subMins = new Float64Array(DSP_CONSTANTS.minStatSubWindows * this.numBins)
+    this.inBuf = new Float32Array(this.fftSize); this.outAccum = new Float32Array(this.fftSize)
+    this.cRe = new Float32Array(this.hopSize); this.cIm = new Float32Array(this.hopSize)
+    this.specRe = new Float32Array(this.numBins); this.specIm = new Float32Array(this.numBins)
+    this.powerSpec = new Float32Array(this.numBins); this.smoothedSpec = new Float32Array(this.numBins)
+    this.noisePsd = new Float32Array(this.numBins); this.speechProb = new Float32Array(this.numBins)
+    this.gPrev = new Float32Array(this.numBins); this.gammaPrev = new Float32Array(this.numBins)
+    this.gRaw = new Float32Array(this.numBins); this.gSmooth = new Float32Array(this.numBins)
+    this.subMins = new Float32Array(DSP_CONSTANTS.minStatSubWindows * this.numBins)
     const totalMinFrames = Math.max(12, Math.round((DSP_CONSTANTS.minStatWindowSec * sr) / this.hopSize))
     this.subWinFrames = Math.max(3, Math.floor(totalMinFrames / DSP_CONSTANTS.minStatSubWindows))
 
@@ -547,7 +547,7 @@ export class VoiceSoftwareDenoiser {
       }
 
       gateGain += (targetGate - gateGain) * gateCoeff
-      const effectiveGate = gateGain < 0.001 && targetGate === 0 ? 0 : gateGain
+      const effectiveGate = DSP_CONSTANTS.gateFloor + (1 - DSP_CONSTANTS.gateFloor) * gateGain
       const rawOut = stftOut * effectiveGate
       const finalSample = rawOut > 1 ? 1 : rawOut < -1 ? -1 : rawOut >= -1 ? rawOut : 0
       if (output !== undefined) output[i] = finalSample

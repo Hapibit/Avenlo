@@ -146,6 +146,45 @@ describe('ui-avenlo-pet carrier speaking states, soft-sleep, and Stage-2 manifes
     window.dispatchEvent(new CustomEvent('avenlo:panic-hide-pet', { detail: { hidden: false } }))
     expect(root?.dataset.panicHidden).toBeUndefined()
     expect(root?.dataset.hidden).toBe('false')
+
+    // P1-6: command({ kind: 'panic-hide' }) must update carrier-level panicHidden so new slots and chat-affect never get stuck.
+    window.dispatchEvent(new CustomEvent('avenlo:panic-hide-pet', { detail: { hidden: true } }))
+    expect(root?.dataset.panicHidden).toBe('true')
+    await carrier.command({
+      petId: 'avenlo-pet',
+      generation: 1,
+      ownerToken: claimed.ownerToken,
+      kind: 'panic-hide',
+      hidden: false,
+    })
+    expect(root?.dataset.panicHidden).toBeUndefined()
+    await carrier.open({
+      petId: 'pet-second',
+      generation: 1,
+      visible: true,
+      ownerToken: claimed.ownerToken,
+      bounds: { x: 400, y: 400, width: 220, height: 220 },
+    })
+    const secondRoot = document.querySelector<HTMLElement>('[data-avenlo-web-pet="pet-second"]')
+    expect(secondRoot?.dataset.panicHidden).toBeUndefined()
+
+    await carrier.command({
+      petId: 'avenlo-pet',
+      generation: 1,
+      ownerToken: claimed.ownerToken,
+      kind: 'panic-hide',
+      hidden: true,
+    })
+    await carrier.open({
+      petId: 'pet-third',
+      generation: 1,
+      visible: true,
+      ownerToken: claimed.ownerToken,
+      bounds: { x: 200, y: 200, width: 220, height: 220 },
+    })
+    const thirdRoot = document.querySelector<HTMLElement>('[data-avenlo-web-pet="pet-third"]')
+    expect(thirdRoot?.dataset.panicHidden).toBe('true')
+    expect(secondRoot?.dataset.panicHidden).toBe('true')
     unsub()
   })
 

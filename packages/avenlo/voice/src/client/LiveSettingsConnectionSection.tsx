@@ -167,6 +167,12 @@ export function parseLocalVoiceCandidates(raw: Record<string, unknown> | undefin
   return result
 }
 
+/** 表示服务端已提交但后续配置落盘失败时的凭据变更方向。 */
+export interface ProviderKeyChanges {
+  readonly aliyun?: 'stored'
+  readonly openai?: 'stored' | 'deleted'
+}
+
 /** 表示提供方设置保存或读取返回非 2xx 响应的错误。 */
 export class ProviderSettingsError extends Error {
   constructor(
@@ -175,6 +181,7 @@ export class ProviderSettingsError extends Error {
     readonly keyUpdateUnknown: boolean,
     readonly status: number,
     readonly code?: LiveConnectionCode,
+    readonly keyChanges: ProviderKeyChanges = {},
   ) {
     super(message)
   }
@@ -419,8 +426,15 @@ export async function providerSettingsRequest(
     const message = typeof parsed?.error === 'string' ? parsed.error : ''
     const keyUpdated = parsed?.keyUpdated === true
     const keyUpdateUnknown = parsed?.keyUpdateUnknown === true
+    const rawChanges = parsed?.keyChanges
+    const parsedChanges: { aliyun?: 'stored'; openai?: 'stored' | 'deleted' } = {}
+    if (typeof rawChanges === 'object' && rawChanges !== null && !Array.isArray(rawChanges)) {
+      const record = rawChanges as Record<string, unknown>
+      if (record.aliyun === 'stored') parsedChanges.aliyun = 'stored'
+      if (record.openai === 'stored' || record.openai === 'deleted') parsedChanges.openai = record.openai
+    }
     throw new ProviderSettingsError(message, keyUpdated, keyUpdateUnknown, response.status,
-      isLiveConnectionCode(parsed?.code) ? parsed.code : undefined)
+      isLiveConnectionCode(parsed?.code) ? parsed.code : undefined, parsedChanges)
   }
   if (parsed === undefined) {
     throw new InvalidSettingsResponseError()

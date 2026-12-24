@@ -167,13 +167,26 @@ function parseCustomVoicesSetting(rawVoices: unknown): StoredProviderConfig['cus
   })
 }
 
-async function commitCredentialOp(webCtx: Context, action: () => Promise<boolean>, failureLog: string): Promise<void> {
+/** Directional credential mutations committed before a downstream settings failure. */
+export type VoiceCredentialChanges = {
+  aliyun?: 'stored'
+  openai?: 'stored' | 'deleted'
+}
+
+async function commitCredentialOp(
+  webCtx: Context,
+  action: () => Promise<boolean>,
+  failureLog: string,
+  keyChanges: Readonly<VoiceCredentialChanges> = {},
+): Promise<void> {
   let ok = false
+  const hasPartial = keyChanges.aliyun !== undefined || keyChanges.openai !== undefined
+  const partialFlag = hasPartial ? { keyUpdated: true, keyChanges: { ...keyChanges } } : {}
   try { ok = await action() } catch (error) {
     webCtx.logger.error(failureLog, errorMessage(error))
-    throw new RouteAbort(503, { error: 'credential update outcome unknown', keyUpdateUnknown: true, settingsSaved: false })
+    throw new RouteAbort(503, { error: 'credential update outcome unknown', keyUpdateUnknown: true, ...partialFlag, settingsSaved: false })
   }
-  if (!ok) failRoute(503, 'credential service is unavailable')
+  if (!ok) failRoute(503, 'credential service is unavailable', { ...partialFlag, settingsSaved: false })
 }
 
 function readEnumField<T extends string>(
@@ -243,9 +256,13 @@ export async function applySettingsPutMutation(
   webCtx: Context,
   fields: Record<string, unknown>,
   stored: StoredProviderConfig,
-): Promise<{ readonly next: StoredProviderConfig; readonly keyUpdated: boolean }> {
+): Promise<{
+  readonly next: StoredProviderConfig
+  readonly keyUpdated: boolean
+  readonly keyChanges: Readonly<VoiceCredentialChanges>
+}> {
   const next: StoredProviderConfig = { ...stored }
-  let keyUpdated = false
+  const keyChanges: VoiceCredentialChanges = {}
 
   const transportMode = readEnumField(fields, 'transportMode', ['omni', 'asr-tts'], 'invalid transport mode')
   if (transportMode !== undefined) next.transportMode = transportMode
@@ -331,25 +348,26 @@ export async function applySettingsPutMutation(
   if (openAiKeyInput.clearRequested) clearOpenAiKey = true
   else if (newOpenAiKey !== undefined) clearOpenAiKey = false
   if (newKey !== undefined) {
-    await commitCredentialOp(webCtx, () => storeAliyunKey(webCtx, newKey), '[avenlo-voice] failed to store Aliyun API key: %s')
-    keyUpdated = true
+    await commitCredentialOp(webCtx, () => storeAliyunKey(webCtx, newKey), '[avenlo-voice] failed to store Aliyun API key: %s', keyChanges)
+    keyChanges.aliyun = 'stored'
     delete next.keyHint
   }
   if (newOpenAiKey !== undefined) {
     await commitCredentialOp(
-      webCtx, () => storeOpenAiCompatibleKey(webCtx, newOpenAiKey), '[avenlo-voice] failed to store OpenAI-compatible API key: %s',
+      webCtx, () => storeOpenAiCompatibleKey(webCtx, newOpenAiKey), '[avenlo-voice] failed to store OpenAI-compatible API key: %s', keyChanges,
     )
-    keyUpdated = true
+    keyChanges.openai = 'stored'
     if (newOpenAiKey.length >= 8) next.openaiKeyHint = newOpenAiKey.slice(-4)
     else delete next.openaiKeyHint
   } else if (clearOpenAiKey) {
     await commitCredentialOp(
-      webCtx, () => deleteOpenAiCompatibleKey(webCtx), '[avenlo-voice] failed to delete OpenAI-compatible API key: %s',
+      webCtx, () => deleteOpenAiCompatibleKey(webCtx), '[avenlo-voice] failed to delete OpenAI-compatible API key: %s', keyChanges,
     )
-    keyUpdated = true
+    keyChanges.openai = 'deleted'
     delete next.openaiKeyHint
   }
-  return { next, keyUpdated }
+  const keyUpdated = keyChanges.aliyun !== undefined || keyChanges.openai !== undefined
+  return { next, keyUpdated, keyChanges }
 }
 
 /** 构造返回前端设置的语音配置与就绪状态响应体。 */

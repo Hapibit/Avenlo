@@ -10,6 +10,7 @@ import {
 } from './aliyun/voices.js'
 import { resolveTtsVoiceInRegion } from './aliyun/voices-catalog.js'
 import { aliyunEndpointRegion } from './aliyun/config.js'
+import { createSkydiveOmniLlmAdapter, SKYDIVE_OMNI_LLM_PROVIDER } from './aliyun/skydive-omni-llm-adapter.js'
 import {
   disposeBuiltinWhaleWarmupTimers,
   resolveBuiltinWhaleOmniVoiceForDial,
@@ -25,7 +26,13 @@ import type { VoiceProvider } from './provider/types.js'
 import { AliyunVoiceProvider } from './aliyun/client.js'
 import { createAliyunAsr } from './aliyun/asr.js'
 import { executeLiveCommand, LIVE_COMMAND_DESCRIPTION } from './command.js'
-import { isCompanionSilent, renderCompanionContext, renderMemoryContext, renderRecentConversationContext } from './companion-context.js'
+import {
+  isCompanionSilent,
+  renderCompanionContext,
+  renderMemoryContext,
+  renderRecentConversationContext,
+  renderSkydiveCompanionPersona,
+} from './companion-context.js'
 import { LiveCallRegistry } from './controller.js'
 import { BOOT_MARKER, PLUGIN_NAME } from './ids.js'
 import { DEFAULT_LIVE_TRANSPORT } from './kinds.js'
@@ -128,6 +135,12 @@ declare module '@deepseek-ai/cordis' {
         readonly verification_done_at?: number
       }
     }): void
+    /**
+     * Structured desensitized Skydive trace event persisted by `avenlo-observation`.
+     * @mode emit
+     * @param payload - Lifecycle timing, route, focus, and verification metadata.
+     */
+    'avenlo/skydive-trace'(payload: import('./voice-trace-tracker.js').VoiceSkydiveTraceEvent): void
     /**
      * 全局紧急静默姿态变更通知。
      * @mode emit
@@ -619,14 +632,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       aliyun,
       turnSettleMs: config.turnSettleMs ?? DEFAULT_TURN_SETTLE_MS,
       turnContinuationMs: config.turnContinuationMs ?? DEFAULT_TURN_CONTINUATION_MS,
-      instructions: (sessionId, options) => renderLiveInstructions(
-        renderCompanionContext(ctx, sessionId),
-        {
-          memory: renderMemoryContext(ctx, sessionId),
-          recentConversation: renderRecentConversationContext(ctx, sessionId),
-          ...options,
-        },
-      ),
+      instructions: (sessionId, options) => options?.skydive === true
+        ? renderLiveInstructions(renderSkydiveCompanionPersona(ctx, sessionId), options)
+        : renderLiveInstructions(
+          renderCompanionContext(ctx, sessionId),
+          {
+            memory: renderMemoryContext(ctx, sessionId),
+            recentConversation: renderRecentConversationContext(ctx, sessionId),
+            ...options,
+          },
+        ),
       prepareDial: async ({ voice: requestedVoice, signal, skydive }) => {
         const stored = await readStoredProviderConfig()
         if (stored.provider === 'openai-compatible') {
@@ -848,6 +863,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     clearBroadcastCache: () => { broadcastCacheInstance?.clear() },
   })
   registerAsrStreamRoute(ctx)
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['llm'], (llmCtx) => {
+      const adapter = createSkydiveOmniLlmAdapter({
+        resolveConfig: () => resolveAliyunConfigFor(llmCtx),
+        resolveAttachments: () => (typeof llmCtx.get === 'function' ? llmCtx.get('attachments') : undefined),
+      })
+      llmCtx.effect(
+        () => llmCtx.llm.registerAdapter([SKYDIVE_OMNI_LLM_PROVIDER], adapter),
+        'avenlo-voice: skydive omni llm adapter',
+      )
+    })
+  }
   ctx.effect(() => ctx.commands.register({
     name: 'live',
     description: LIVE_COMMAND_DESCRIPTION,

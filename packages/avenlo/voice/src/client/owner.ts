@@ -49,15 +49,26 @@ export function chooseStoredVoice(voice: LiveVoice): void {
   for (const listener of voiceHub) listener()
 }
 
+export type LiveCallOwner = 'chat' | 'skydive' | 'pet'
+
 /** Presentation ownership stays on the client. It never grants access to the microphone or desktop. */
 export type CallLaunchIntent = VoiceCallIntent & { readonly pet?: true; readonly petId?: string }
+
+/**
+ * 判定通话归属是否属于普通对话语音表面（主界面聊天与桌宠双向共享状态与控制）。
+ * @param owner - 归一化后的通话归属表面标识。
+ * @returns 非 Skydive 控屏通话时返回 `true`。
+ */
+export function isConversationCallOwner(owner: LiveCallOwner | undefined): boolean {
+  return owner !== 'skydive'
+}
 
 /**
  * 根据拨号意图归一化客户端通话归属表面（普通聊天、桌宠或控屏 Skydive）。
  * @param intent - 客户端通话启动意图。
  * @returns 归一化后的通话归属表面标识。
  */
-export function callOwnerOf(intent: CallLaunchIntent): 'chat' | 'skydive' | 'pet' {
+export function callOwnerOf(intent: CallLaunchIntent): LiveCallOwner {
   return intent.skydive ? 'skydive' : intent.pet ? 'pet' : 'chat'
 }
 
@@ -73,7 +84,7 @@ export interface LiveVoiceActivity {
 /** `LiveVoiceOwnerBase` 托管单会话客户端实例所需的最小契约。 */
 export interface ManagedLiveClientSession {
   readonly snapshot: { readonly phase: string; readonly muted: boolean }
-  readonly callOwner: 'chat' | 'skydive' | 'pet'
+  readonly callOwner: LiveCallOwner
   ownedBy(intent: CallLaunchIntent): boolean
   subscribe(listener: () => void): () => void
   dispose(): void
@@ -83,9 +94,18 @@ export interface ManagedLiveClientSession {
   panicStopLocal(): void
 }
 
+interface InFlightDialReservation {
+  readonly ticket: number
+  readonly owner: LiveCallOwner
+}
+
 /** 拥有同一 Client 中按 Session 唯一的语音会话及其停止门槛的基础实现。 */
 export class LiveVoiceOwnerBase<TSession extends ManagedLiveClientSession> {
   private readonly sessions = new Map<string, TSession>()
+  private readonly pendingSkydiveCloses = new Map<string, TSession>()
+  private readonly inFlightDials = new Map<string, InFlightDialReservation>()
+  private conversationDialSeq = 0
+  private handoffTail: Promise<void> = Promise.resolve()
   /** 所有 Session 共用的停止确认门槛。 */
   readonly stopFence = new LiveVoiceStopFence()
   private readonly listeners = new Set<(activity: LiveVoiceActivity) => void>()
@@ -98,7 +118,8 @@ export class LiveVoiceOwnerBase<TSession extends ManagedLiveClientSession> {
       sessionId: string,
       stopFence: LiveVoiceStopFence,
       canDial: (intent: CallLaunchIntent) => boolean,
-      prepareDial?: (intent: CallLaunchIntent) => Promise<void> | undefined,
+      prepareDial?: (intent: CallLaunchIntent) => Promise<boolean | void> | undefined,
+      releaseDial?: () => void,
     ) => TSession,
   ) {}
 
@@ -110,7 +131,10 @@ export class LiveVoiceOwnerBase<TSession extends ManagedLiveClientSession> {
     const snapshots = [...this.sessions.values()].map(session => session.snapshot)
     const stopState = this.stopFence.state
     return {
-      idle: !this.disposed && stopState === 'clear' && snapshots.every(state => state.phase === 'idle'),
+      idle: !this.disposed
+        && stopState === 'clear'
+        && this.inFlightDials.size === 0
+        && snapshots.every(state => state.phase === 'idle'),
       muted: snapshots.some(state => state.muted),
       stopState,
     }
@@ -130,50 +154,114 @@ export class LiveVoiceOwnerBase<TSession extends ManagedLiveClientSession> {
   private notifyActivity(): void {
     const state = this.activity
     for (const listener of this.listeners) {
-      try { listener(state) } catch (error) { console.warn('voice: activity observer failed', error instanceof Error ? error.name : typeof error) }
+      try {
+        listener(state)
+      } catch (error) {
+        console.warn('voice: activity observer failed', error instanceof Error ? error.name : typeof error)
+      }
     }
+  }
+
+  private hasOtherInFlightDial(sessionId: string): boolean {
+    for (const id of this.inFlightDials.keys()) {
+      if (id !== sessionId) return true
+    }
+    return false
+  }
+
+  private isDialSuperseded(ticket: number): boolean {
+    return this.disposed || this.conversationDialSeq !== ticket
+  }
+
+  private clearOwnInFlight(sessionId: string, ticket: number): void {
+    if (this.inFlightDials.get(sessionId)?.ticket === ticket) {
+      this.inFlightDials.delete(sessionId)
+      this.notifyActivity()
+    }
+  }
+
+  private releaseDialSession(sessionId: string): void {
+    if (this.inFlightDials.delete(sessionId)) {
+      this.notifyActivity()
+    }
+  }
+
+  private collectConversationSessions(excludeSessionId: string): TSession[] {
+    const conflicting: TSession[] = []
+    for (const [id, session] of this.sessions) {
+      if (id !== excludeSessionId && session.snapshot.phase !== 'idle' && isConversationCallOwner(session.callOwner)) {
+        conflicting.push(session)
+      }
+    }
+    return conflicting
   }
 
   private canDialSession(sessionId: string, intent: CallLaunchIntent): boolean {
     const incomingOwner = callOwnerOf(intent)
     for (const [id, session] of this.sessions) {
       if (id === sessionId || session.snapshot.phase === 'idle') continue
-      if (session.callOwner === 'chat' && incomingOwner === 'chat') continue
+      if (isConversationCallOwner(session.callOwner) && isConversationCallOwner(incomingOwner)) continue
+      return false
+    }
+    for (const [id, dial] of this.inFlightDials) {
+      if (id === sessionId) continue
+      if (isConversationCallOwner(dial.owner) && isConversationCallOwner(incomingOwner)) continue
       return false
     }
     return true
   }
 
-  /** 在 `chat -> chat` 切换拨号前先停止旧聊天会话，避免本地麦克风与 AudioContext 短暂双开重叠；无冲突时同步返回 `undefined` 以保留用户手势同步路径。 */
-  private prepareDialSession(sessionId: string, intent: CallLaunchIntent): Promise<void> | undefined {
-    if (callOwnerOf(intent) !== 'chat') return undefined
-    const conflicting: TSession[] = []
-    for (const [id, session] of this.sessions) {
-      if (
-        id !== sessionId
-        && session.snapshot.phase !== 'idle'
-        && session.snapshot.phase !== 'connecting'
-        && session.callOwner === 'chat'
-      ) {
-        conflicting.push(session)
+  /**
+   * 在普通对话语音（`chat <-> pet`）跨会话切换拨号前串行停止旧对话通话并仲裁并发拨号，
+   * 避免并发拨号在旧会话挂断窗口同时通过导致本地麦克风与 `AudioContext` 双开；
+   * 无冲突时同步返回 `undefined` 以保留用户手势同步路径。
+   */
+  private prepareDialSession(sessionId: string, intent: CallLaunchIntent): Promise<boolean | void> | undefined {
+    const incomingOwner = callOwnerOf(intent)
+    if (!isConversationCallOwner(incomingOwner)) return undefined
+    const conflicting = this.collectConversationSessions(sessionId)
+    if (conflicting.length === 0 && !this.hasOtherInFlightDial(sessionId)) return undefined
+    const ticket = ++this.conversationDialSeq
+    this.inFlightDials.set(sessionId, { ticket, owner: incomingOwner })
+    this.notifyActivity()
+    const run = this.handoffTail.then(async (): Promise<boolean> => {
+      if (this.isDialSuperseded(ticket)) {
+        this.clearOwnInFlight(sessionId, ticket)
+        return false
       }
-    }
-    if (conflicting.length === 0) return undefined
-    return (async () => {
       for (const session of conflicting) {
         await session.stop()
       }
-    })()
+      if (this.isDialSuperseded(ticket)) {
+        this.clearOwnInFlight(sessionId, ticket)
+        return false
+      }
+      for (const session of this.collectConversationSessions(sessionId)) {
+        await session.stop()
+      }
+      if (this.isDialSuperseded(ticket)) {
+        this.clearOwnInFlight(sessionId, ticket)
+        return false
+      }
+      return this.inFlightDials.get(sessionId)?.ticket === ticket
+    })
+    this.handoffTail = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
   }
 
   /** 释放聚合监听并关闭所有活跃语音会话，销毁后的状态保持不可用。 */
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.inFlightDials.clear()
     for (const unsubscribe of this.sessionUnsubscribers.values()) unsubscribe()
     this.sessionUnsubscribers.clear()
     for (const session of this.sessions.values()) session.dispose()
     this.sessions.clear()
+    this.pendingSkydiveCloses.clear()
     this.notifyActivity()
     this.listeners.clear()
     this.unsubscribeFence()
@@ -193,6 +281,7 @@ export class LiveVoiceOwnerBase<TSession extends ManagedLiveClientSession> {
       this.stopFence,
       intent => this.canDialSession(sessionId, intent),
       intent => this.prepareDialSession(sessionId, intent),
+      () => { this.releaseDialSession(sessionId) },
     )
     this.sessions.set(sessionId, created)
     this.sessionUnsubscribers.set(sessionId, created.subscribe(() => { this.notifyActivity() }))
@@ -212,14 +301,29 @@ export class LiveVoiceOwnerBase<TSession extends ManagedLiveClientSession> {
    */
   async closeSkydiveCall(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId)
-    if (session?.callOwner !== 'skydive') return
+    if (session === undefined) return
+    const pendingRetry = this.pendingSkydiveCloses.get(sessionId) === session
+    if (session.callOwner !== 'skydive' && !pendingRetry) return
+    this.pendingSkydiveCloses.set(sessionId, session)
     await session.stopConfirmed()
-    if (this.sessions.get(sessionId) !== session || session.snapshot.phase !== 'idle' || !session.ownedBy({ skydive: true })) return
+    if (this.pendingSkydiveCloses.get(sessionId) === session) this.pendingSkydiveCloses.delete(sessionId)
+    if (this.sessions.get(sessionId) !== session || session.snapshot.phase !== 'idle') return
     this.sessionUnsubscribers.get(sessionId)?.()
     this.sessionUnsubscribers.delete(sessionId)
     this.sessions.delete(sessionId)
     session.dispose()
     this.notifyActivity()
+  }
+
+  /**
+   * 查询当前是否存在活跃的 Skydive 控屏语音通话。
+   * @returns 存在非 idle 的 Skydive 通话时返回 `true`。
+   */
+  hasActiveSkydiveCall(): boolean {
+    for (const session of this.sessions.values()) {
+      if (session.snapshot.phase !== 'idle' && session.callOwner === 'skydive') return true
+    }
+    return false
   }
 
   /**
@@ -254,7 +358,7 @@ export class LiveVoiceOwnerBase<TSession extends ManagedLiveClientSession> {
   }
 
   /**
-   * 按住说话（PTT）：按住立即开麦（若尚未建连则自动拨号并就绪后开麦），松手延迟 200ms 提交并保持 3 分钟静音热待命。
+   * 按住说话（PTT）：按住立即开麦（若尚未建连则自动拨号并就绪后开麦），松手延迟 100ms（`PTT_COMMIT_TAIL_MS`）提交并保持 3 分钟静音热待命。
    * @param active - `true` 表示按住开麦，`false` 表示松手收尾待命。
    * @param sessionId - 可选目标 Session 身份；省略时取当前活跃或首个已建会话。
    * @param intent - 可选调用表面启动意图。

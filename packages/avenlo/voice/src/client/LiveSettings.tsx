@@ -404,17 +404,7 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     } catch (error) {
       if (signal?.aborted) return
       if (error instanceof ProviderSettingsError && error.keyUpdated) {
-        const current = providerSettingsRef.current
-        if (snapshot.provider === 'openai-compatible') {
-          openaiApiKeyRef.current = ''
-          setOpenaiApiKey('')
-          setProviderSettings({ ...current, openaiHasKey: true })
-        } else {
-          apiKeyRef.current = ''
-          setApiKey('')
-          setProviderSettings({ ...current, hasKey: true, aliyunHasKey: true })
-        }
-        setProviderError(props.t('settings.tts.keyPartial'))
+        applyPartialCredentialError(error, snapshot.provider)
       } else if (error instanceof ProviderSettingsError && error.keyUpdateUnknown) {
         setProviderError(props.t('settings.tts.keyUnknown'))
       } else {
@@ -423,6 +413,33 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
     } finally {
       if (!signal?.aborted) setSavingProvider(false)
     }
+  }
+
+  const applyPartialCredentialError = (error: ProviderSettingsError, fallbackProvider: VoiceProviderKind): void => {
+    const current = providerSettingsRef.current
+    if (current === undefined) {
+      setProviderError(props.t('settings.tts.keyPartial'))
+      return
+    }
+    const { aliyun, openai } = error.keyChanges
+    const hasExplicit = aliyun !== undefined || openai !== undefined
+    let nextSettings = current
+    if (openai === 'deleted') {
+      openaiApiKeyRef.current = ''
+      setOpenaiApiKey('')
+      nextSettings = { ...nextSettings, openaiHasKey: false, openaiKeyHint: '' }
+    } else if (openai === 'stored' || (!hasExplicit && fallbackProvider === 'openai-compatible')) {
+      openaiApiKeyRef.current = ''
+      setOpenaiApiKey('')
+      nextSettings = { ...nextSettings, openaiHasKey: true }
+    }
+    if (aliyun === 'stored' || (!hasExplicit && fallbackProvider !== 'openai-compatible')) {
+      apiKeyRef.current = ''
+      setApiKey('')
+      nextSettings = { ...nextSettings, hasKey: true, aliyunHasKey: true }
+    }
+    setProviderSettings(nextSettings)
+    setProviderError(props.t('settings.tts.keyPartial'))
   }
 
   const onClearOpenaiApiKey = async (): Promise<void> => {
@@ -448,7 +465,13 @@ export function LiveVoiceSettings(props: LiveVoiceSettingsProps) {
       setOpenaiPreviewBadge('')
     } catch (error) {
       if (signal?.aborted) return
-      setProviderError(formatSettingsError(error, 'openai-compatible'))
+      if (error instanceof ProviderSettingsError && error.keyUpdated) {
+        applyPartialCredentialError(error, 'openai-compatible')
+      } else if (error instanceof ProviderSettingsError && error.keyUpdateUnknown) {
+        setProviderError(props.t('settings.tts.keyUnknown'))
+      } else {
+        setProviderError(formatSettingsError(error, 'openai-compatible'))
+      }
     } finally {
       if (!signal?.aborted) setSavingProvider(false)
     }

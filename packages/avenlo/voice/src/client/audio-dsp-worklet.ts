@@ -14,7 +14,7 @@ export const DSP_CONSTANTS = {
   transientSlowTauSec: 0.035,
   transientMinEnvFloor: 1e-4,
   transientMinThresh: 0.012,
-  transientRatioThresh: 3.8,
+  transientRatioThresh: 4.8,
   transientMaxBurstSec: 0.012,
   transientClampRatio: 1.3,
   transientMinClamp: 0.005,
@@ -38,13 +38,14 @@ export const DSP_CONSTANTS = {
   speechPeakPreserveThresh: 0.45,
   speechBandLowHz: 300,
   speechBandHighHz: 3_400,
-  gateRmsThreshold: 0.0065,
-  gateSpeechRatioThreshold: 0.32,
-  gateTop3SnrMin: 2.8,
-  gateConfirmSec: 0.022,
+  gateRmsThreshold: 0.0055,
+  gateSpeechRatioThreshold: 0.28,
+  gateTop3SnrMin: 2.2,
+  gateConfirmSec: 0.016,
   gateHangoverSec: 0.32,
   gateAttackTauSec: 0.005,
   gateReleaseTauSec: 0.04,
+  gateFloor: 0.3,
   psdFloor: 1e-10,
 } as const
 
@@ -68,7 +69,7 @@ function createVoiceDspKernel(rawSampleRate) {
   const alphaFast = 1 - Math.exp(-1 / (${c.transientFastTauSec} * sr))
   const alphaSlow = 1 - Math.exp(-1 / (${c.transientSlowTauSec} * sr))
   const maxBurstSamples = Math.max(1, Math.round(${c.transientMaxBurstSec} * sr))
-  const win = new Float64Array(n), bitRev = new Uint16Array(m)
+  const win = new Float32Array(n), bitRev = new Uint16Array(m)
   for (let i = 0; i < n; i += 1) win[i] = Math.sin((Math.PI * (i + 0.5)) / n)
   let bits = 0
   while ((1 << bits) < m) bits += 1
@@ -77,14 +78,14 @@ function createVoiceDspKernel(rawSampleRate) {
     for (let b = 0; b < bits; b += 1) if ((i & (1 << b)) !== 0) rev |= 1 << (bits - 1 - b)
     bitRev[i] = rev
   }
-  const cCos = new Float64Array(q), cSin = new Float64Array(q), rCos = new Float64Array(m), rSin = new Float64Array(m)
+  const cCos = new Float32Array(q), cSin = new Float32Array(q), rCos = new Float32Array(m), rSin = new Float32Array(m)
   for (let i = 0; i < q; i += 1) { const a = (-2 * Math.PI * i) / m; cCos[i] = Math.cos(a); cSin[i] = Math.sin(a) }
   for (let i = 0; i < m; i += 1) { const a = (-2 * Math.PI * i) / n; rCos[i] = Math.cos(a); rSin[i] = Math.sin(a) }
-  const inBuf = new Float64Array(n), outAccum = new Float64Array(n), cRe = new Float64Array(m), cIm = new Float64Array(m)
-  const specRe = new Float64Array(numBins), specIm = new Float64Array(numBins), powerSpec = new Float64Array(numBins)
-  const smoothedSpec = new Float64Array(numBins), noisePsd = new Float64Array(numBins), speechProb = new Float64Array(numBins)
-  const gPrev = new Float64Array(numBins), gammaPrev = new Float64Array(numBins), gRaw = new Float64Array(numBins)
-  const gSmooth = new Float64Array(numBins), subMins = new Float64Array(${c.minStatSubWindows} * numBins)
+  const inBuf = new Float32Array(n), outAccum = new Float32Array(n), cRe = new Float32Array(m), cIm = new Float32Array(m)
+  const specRe = new Float32Array(numBins), specIm = new Float32Array(numBins), powerSpec = new Float32Array(numBins)
+  const smoothedSpec = new Float32Array(numBins), noisePsd = new Float32Array(numBins), speechProb = new Float32Array(numBins)
+  const gPrev = new Float32Array(numBins), gammaPrev = new Float32Array(numBins), gRaw = new Float32Array(numBins)
+  const gSmooth = new Float32Array(numBins), subMins = new Float32Array(${c.minStatSubWindows} * numBins)
   const subWinFrames = Math.max(3, Math.floor(Math.max(12, Math.round((${c.minStatWindowSec} * sr) / m)) / ${c.minStatSubWindows}))
   const confirmHopsRequired = Math.max(3, Math.round((${c.gateConfirmSec} * sr) / m))
   const hangoverLimitSamples = Math.max(1, Math.round(${c.gateHangoverSec} * sr))
@@ -285,7 +286,7 @@ function createVoiceDspKernel(rawSampleRate) {
       inBuf[m + hopPos] = stage2; hopPos += 1
       if (hopPos >= m) { processStftHop(); targetGate = hangoverRemaining > 0 ? 1 : 0; gateCoeff = targetGate > gateGain ? attackAlpha : releaseAlpha }
       gateGain += (targetGate - gateGain) * gateCoeff
-      const rawOut = stftOut * (gateGain < 0.001 && targetGate === 0 ? 0 : gateGain)
+      const rawOut = stftOut * (${c.gateFloor} + (1 - ${c.gateFloor}) * gateGain)
       output[i] = rawOut > 1 ? 1 : rawOut < -1 ? -1 : rawOut >= -1 ? rawOut : 0
     }
   }

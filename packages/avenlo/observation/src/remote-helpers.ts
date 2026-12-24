@@ -55,12 +55,16 @@ export interface ObservationUiRemoteOptions {
   readonly shouldSoftYieldCoDrive?: (sessionId: SessionId) => boolean
   /** Soft-yield handler interrupting in-flight control actions without revoking Tier-2 session consent. */
   readonly onCoDriveSoftYield?: (sessionId: SessionId) => boolean
+  /** Notified when active `watchCoDrive` subscriber count transitions between 0 and >=1. */
+  readonly onCoDriveSubscriberChange?: (count: number) => void
   /** Isolated desktop skill store instance or lazy accessor backing skill management Remote APIs. */
   readonly skillStore?: DesktopSkillStoreLike | (() => DesktopSkillStoreLike | undefined)
   /** Return whether continuous active-session live screen vision streaming is running for `sessionId`. */
   readonly isLiveVisionActive?: (sessionId: SessionId) => boolean
   /** Return whether a desktop control action or CoDrive batch is currently in flight for `sessionId`. */
   readonly isInFlightControl?: (sessionId: SessionId) => boolean
+  /** Maximum milliseconds `waitCoDriveReady` waits for desktop takeover ACK before failing closed (default `1500`). */
+  readonly takeoverReadyTimeoutMs?: number
 }
 
 /**
@@ -143,7 +147,9 @@ export function sameCoDriveEventFrame(left: CoDriveEvent, right: CoDriveEvent): 
     && left.sessionId === right.sessionId
     && left.phase === right.phase
     && left.mode === right.mode
+    && left.controlState === right.controlState
     && left.ripple === right.ripple
+    && left.requireConfirmedPointer === right.requireConfirmedPointer
     && left.label === right.label
     && left.reason === right.reason
     && left.point?.x === right.point?.x

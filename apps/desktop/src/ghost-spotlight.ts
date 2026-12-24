@@ -5,7 +5,7 @@
  * bullseye + click ripple + dry-run preview rendering, and Host `ObservationUiRemote` CoDrive / R2 bridge.
  */
 import { randomUUID } from 'node:crypto'
-import { BrowserWindow, screen, type Rectangle } from 'electron'
+import { screen, type Rectangle } from 'electron'
 import WebSocket, { type RawData } from 'ws'
 import {
   parseRemoteStreamServerMessage,
@@ -13,52 +13,34 @@ import {
   REMOTE_EVENT_STREAM_ENDPOINT,
   REMOTE_STREAM_MUX_PATH,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol'
-import { excludeWindowFromCapture } from './capture-exclusion.ts'
 import {
-  convertPhysicalRectToDip,
-  loadWin32Koffi,
-  type PhysicalToDipScreenApi,
-} from './pet-window.ts'
-import {
-  reportDesktopMainFallback,
   runDesktopTeardown,
   type PetCoDriveHudEvent,
   type PetR2ConfirmPayload,
   type PetR2DecisionEvent,
 } from './pet-ipc.ts'
 import {
-  SPOTLIGHT_DOCUMENT_URL,
-  SPOTLIGHT_IDLE_DISPOSE_DELAY_MS,
-  buildPointTargetRect,
-  buildR2PreviewCacheKey,
-  extractPendingR2Question,
-  hasValidR2PreviewImage,
-  isPlainRecord,
-  isRemoteEventDownlinkFrame,
-  isValidSpotlightRect,
-  normalizeGhostSpotlightTarget,
-  parseCoDriveFrame,
-  parseHostRpcEnvelopeValue,
-  parseSettingsCornerFailSafe,
-  resolveOverlayWindowLayout,
-  resolveR2DecisionAnswerLabel,
-  toCoDrivePausedHudText,
-  toHostCoDriveInterruptReason,
-  type GhostSpotlightPhase,
-  type GhostSpotlightTarget,
-  type GhostSpotlightViewState,
+  buildPointTargetRect, buildR2PreviewCacheKey, extractPendingR2Question, hasValidR2PreviewImage,
+  isPlainRecord, isRemoteEventDownlinkFrame, isValidSpotlightRect,
+  parseCoDriveFrame, parseHostRpcEnvelopeValue, parseSettingsCornerFailSafe,
+  resolveR2DecisionAnswerLabel, toCoDrivePausedHudText, toHostCoDriveInterruptReason,
+  type CoDriveControlState,
   type PendingR2RemoteEvent,
 } from './ghost-spotlight-protocol.ts'
 import {
-  applySpotlightWin32Styles,
-  computeSpotlightPhysicalBounds,
-  positionSpotlightWin32,
-  type SpotlightWindowLike,
-} from './ghost-spotlight-win32.ts'
+  createGhostSpotlight,
+  type GhostSpotlightHandle,
+  type GhostSpotlightOptions,
+} from './ghost-spotlight-window.ts'
 import type { WmInputInterruptEvent, WmInputLeaseHandle } from './wm-input-lease.ts'
 import type { Takeover } from './skydive-protocol.ts'
 
 export * from './ghost-spotlight-protocol.ts'
+export {
+  createGhostSpotlight,
+  type GhostSpotlightHandle,
+  type GhostSpotlightOptions,
+}
 export {
   GWL_EXSTYLE,
   WS_EX_NOACTIVATE,
@@ -70,397 +52,6 @@ export {
   type SpotlightWebContentsLike,
   type SpotlightWindowLike,
 } from './ghost-spotlight-win32.ts'
-
-export interface GhostSpotlightOptions {
-  readonly onPointerChange?: (sessionId: string | undefined) => void
-  readonly documentUrl?: string
-  readonly loadKoffi?: typeof loadWin32Koffi
-  readonly createWindow?: (options: Electron.BrowserWindowConstructorOptions) => SpotlightWindowLike
-  readonly screenApi?: PhysicalToDipScreenApi
-  readonly platform?: NodeJS.Platform
-  readonly arch?: string
-  readonly idleDisposeDelayMs?: number
-}
-
-export interface GhostSpotlightHandle {
-  prepare?(): void
-  show(target: GhostSpotlightTarget): boolean
-  pause(reason?: string): boolean
-  hide(completedSession?: string): boolean
-  isVisible(): boolean
-  hasWindow?(): boolean
-  getBounds(): Rectangle | null
-  dispose(): void
-}
-
-/**
- * Create a lazy, non-focusable, click-through Ghost Spotlight window controller.
- */
-export function createGhostSpotlight(options: GhostSpotlightOptions = {}): GhostSpotlightHandle {
-  const documentUrl = options.documentUrl ?? SPOTLIGHT_DOCUMENT_URL
-  if (documentUrl !== SPOTLIGHT_DOCUMENT_URL) {
-    throw new TypeError(`Ghost spotlight requires trusted ${SPOTLIGHT_DOCUMENT_URL} document`)
-  }
-  const idleDisposeDelayMs = options.idleDisposeDelayMs ?? SPOTLIGHT_IDLE_DISPOSE_DELAY_MS
-  if (!Number.isFinite(idleDisposeDelayMs) || idleDisposeDelayMs < 0) {
-    throw new RangeError('Ghost spotlight idleDisposeDelayMs must be a non-negative finite number')
-  }
-  const loadKoffiFn = options.loadKoffi ?? loadWin32Koffi
-  const hasExplicitLoader = options.loadKoffi !== undefined
-  const platform = options.platform ?? process.platform
-  const arch = options.arch ?? process.arch
-  const screenApi = options.screenApi ?? screen
-  const createWin: (options: Electron.BrowserWindowConstructorOptions) => SpotlightWindowLike =
-    options.createWindow ?? (ctorOpts => new BrowserWindow(ctorOpts))
-
-  let win: SpotlightWindowLike | undefined
-  let disposed = false
-  let visible = false
-  let loaded = false
-  let shownForCurrentLoad = false
-  let rippleSeq = 0
-  let lastBounds: Rectangle | null = null
-  let lastPushedViewStateKey: string | undefined
-  let idleDisposeTimer: ReturnType<typeof setTimeout> | undefined
-  let annotationTimer: ReturnType<typeof setTimeout> | undefined
-  let pointerSession: string | undefined
-  let pointerTimer: ReturnType<typeof setTimeout> | undefined
-  const clearAnnotationTimer = (): void => {
-    if (annotationTimer === undefined) return
-    clearTimeout(annotationTimer)
-    annotationTimer = undefined
-  }
-  const clearPointer = (): void => {
-    clearTimeout(pointerTimer)
-    pointerTimer = undefined
-    if (!pointerSession) return
-    pointerSession = undefined
-    options.onPointerChange?.(undefined)
-  }
-  let pendingViewState: GhostSpotlightViewState = {
-    visible: false,
-    phase: 'paused',
-  }
-
-  const clearIdleDisposeTimer = (): void => {
-    if (idleDisposeTimer === undefined) return
-    clearTimeout(idleDisposeTimer)
-    idleDisposeTimer = undefined
-  }
-
-  const destroyIdleWindow = (): void => {
-    clearIdleDisposeTimer()
-    if (disposed || visible) return
-    const active = win
-    if (active === undefined) return
-    win = undefined
-    loaded = false
-    shownForCurrentLoad = false
-    lastPushedViewStateKey = undefined
-    if (!active.isDestroyed()) {
-      runDesktopTeardown('spotlight-idle-destroy', () => {
-        active.destroy()
-      })
-    }
-  }
-
-  const armIdleDisposeTimer = (): void => {
-    clearIdleDisposeTimer()
-    if (disposed || visible || win === undefined || win.isDestroyed()) return
-    const timer = setTimeout(() => {
-      if (idleDisposeTimer !== timer) return
-      idleDisposeTimer = undefined
-      destroyIdleWindow()
-    }, idleDisposeDelayMs)
-    if (typeof timer.unref === 'function') timer.unref()
-    idleDisposeTimer = timer
-  }
-
-  const pushViewState = (): void => {
-    if (disposed || win === undefined || win.isDestroyed() || !loaded) return
-    const payload = JSON.stringify(pendingViewState)
-    if (payload === lastPushedViewStateKey) return
-    lastPushedViewStateKey = payload
-    const contents = win.webContents
-    if (typeof contents.executeJavaScript === 'function') {
-      void contents.executeJavaScript(`window.__dshSpotlightUpdate?.(${payload})`).catch((error: unknown) => {
-        reportDesktopMainFallback('spotlight-push-js', error, true)
-      })
-    } else if (typeof contents.send === 'function') {
-      const sendIpc = contents.send.bind(contents)
-      runDesktopTeardown('spotlight-push-ipc', () => {
-        sendIpc('spotlight:update', pendingViewState)
-      })
-    }
-  }
-
-  const ensureWindow = (): SpotlightWindowLike | undefined => {
-    if (disposed) return undefined
-    if (win !== undefined && !win.isDestroyed()) return win
-
-    loaded = false
-    shownForCurrentLoad = false
-    lastPushedViewStateKey = undefined
-    const created = createWin({
-      x: 0,
-      y: 0,
-      width: 240,
-      height: 120,
-      transparent: true,
-      backgroundColor: '#00000000',
-      frame: false,
-      alwaysOnTop: true,
-      focusable: false,
-      skipTaskbar: true,
-      show: false,
-      resizable: false,
-      hasShadow: false,
-      webPreferences: {
-        nodeIntegration: false,
-        contextIsolation: true,
-        sandbox: true,
-        webSecurity: true,
-        webviewTag: false,
-        backgroundThrottling: false,
-        spellcheck: false,
-      },
-    })
-
-    if (typeof created.setIgnoreMouseEvents === 'function') {
-      created.setIgnoreMouseEvents(true)
-    }
-    if (typeof created.setAlwaysOnTop === 'function') {
-      created.setAlwaysOnTop(true, platform === 'darwin' ? 'floating' : 'screen-saver')
-    }
-    applySpotlightWin32Styles(created, loadKoffiFn, platform, arch, hasExplicitLoader)
-    excludeWindowFromCapture(created, { platform, arch, ...(hasExplicitLoader ? { loadKoffi: loadKoffiFn } : {}) })
-
-    const preventNavigation = (event: { preventDefault(): void }): void => {
-      event.preventDefault()
-    }
-    const markLoaded = (): void => {
-      if (disposed || win !== created || created.isDestroyed()) return
-      loaded = true
-      pushViewState()
-      if (visible && !shownForCurrentLoad) {
-        shownForCurrentLoad = true
-        if (typeof created.showInactive === 'function') {
-          created.showInactive()
-        }
-        if (pointerSession) options.onPointerChange?.(pointerSession)
-      }
-    }
-    const contents = created.webContents
-    contents.on('will-navigate', preventNavigation)
-    contents.on('will-frame-navigate', preventNavigation)
-    contents.on('will-redirect', preventNavigation)
-    contents.setWindowOpenHandler(() => ({ action: 'deny' }))
-    contents.on('did-finish-load', markLoaded)
-
-    created.once('closed', () => {
-      if (win === created) {
-        clearPointer()
-        clearIdleDisposeTimer()
-        win = undefined
-        loaded = false
-        shownForCurrentLoad = false
-        lastPushedViewStateKey = undefined
-        visible = false
-      }
-    })
-
-    win = created
-    void created.loadURL(documentUrl).then(markLoaded).catch((error: unknown) => {
-      console.warn('[ghost-spotlight] failed to load spotlight URL:', error instanceof Error ? error.message : String(error))
-    })
-    return created
-  }
-
-  const hideInternal = (phase: GhostSpotlightPhase, label?: string): boolean => {
-    clearPointer()
-    clearAnnotationTimer()
-    visible = false
-    shownForCurrentLoad = false
-    pendingViewState = { visible: false, phase, ...(label === undefined ? {} : { label }) }
-    if (disposed || win === undefined || win.isDestroyed()) {
-      clearIdleDisposeTimer()
-      return false
-    }
-    pushViewState()
-    win.hide()
-    armIdleDisposeTimer()
-    return true
-  }
-
-  return {
-    prepare(): void {
-      if (disposed || visible || win) return
-      ensureWindow()
-      armIdleDisposeTimer()
-    },
-    show(target: GhostSpotlightTarget): boolean {
-      if (disposed) return false
-      const normalized = normalizeGhostSpotlightTarget(target)
-      if (normalized === null) {
-        return hideInternal(target.phase, target.label)
-      }
-      clearIdleDisposeTimer()
-      const windowRef = ensureWindow()
-      if (windowRef === undefined || windowRef.isDestroyed()) return false
-      const confirmedSession = normalized.phase === 'spotlight' && normalized.mode === 'live'
-        && normalized.isPointOnly && normalized.point ? target.confirmedPointerSession : undefined
-      if (confirmedSession !== pointerSession) clearPointer()
-
-      const dipWin = typeof BrowserWindow === 'function' && windowRef instanceof BrowserWindow ? windowRef : null
-      const spannedRect = normalized.annotation?.fromPoint !== undefined
-        ? (() => {
-          const fp = normalized.annotation.fromPoint
-          const left = Math.min(normalized.rect.x, fp.x - 16)
-          const top = Math.min(normalized.rect.y, fp.y - 16)
-          const right = Math.max(normalized.rect.x + normalized.rect.w, fp.x + 16)
-          const bottom = Math.max(normalized.rect.y + normalized.rect.h, fp.y + 16)
-          return { x: left, y: top, w: Math.max(1, right - left), h: Math.max(1, bottom - top) }
-        })()
-        : normalized.rect
-      const dipTarget = convertPhysicalRectToDip(
-        {
-          left: spannedRect.x,
-          top: spannedRect.y,
-          right: spannedRect.x + spannedRect.w,
-          bottom: spannedRect.y + spannedRect.h,
-        },
-        screenApi,
-        dipWin,
-      )
-      const dipPoint = normalized.point === undefined
-        ? undefined
-        : (() => {
-          const converted = convertPhysicalRectToDip(
-            {
-              left: normalized.point.x,
-              top: normalized.point.y,
-              right: normalized.point.x,
-              bottom: normalized.point.y,
-            },
-            screenApi,
-            dipWin,
-          )
-          return { x: converted.x, y: converted.y }
-        })()
-      const layout = resolveOverlayWindowLayout(dipTarget, dipPoint, normalized)
-      lastBounds = layout.dipBounds
-      const physicalBounds = computeSpotlightPhysicalBounds(spannedRect, layout.dipBounds, screenApi, dipWin)
-      const positionedViaWin32 = platform === 'win32'
-        && positionSpotlightWin32(windowRef, physicalBounds, loadKoffiFn, platform, arch, hasExplicitLoader)
-      if (!positionedViaWin32 && typeof windowRef.setBounds === 'function') {
-        windowRef.setBounds(layout.dipBounds)
-      }
-      if (typeof windowRef.setIgnoreMouseEvents === 'function') {
-        windowRef.setIgnoreMouseEvents(true)
-      }
-      if (!positionedViaWin32 && typeof windowRef.setAlwaysOnTop === 'function') {
-        windowRef.setAlwaysOnTop(true, platform === 'darwin' ? 'floating' : 'screen-saver')
-      }
-      visible = true
-      if (normalized.ripple) {
-        rippleSeq += 1
-      }
-      const localAnnotation = normalized.annotation === undefined
-        ? undefined
-        : (() => {
-          const ann = normalized.annotation
-          if (ann.fromPoint === undefined) return ann
-          const dipFrom = convertPhysicalRectToDip(
-            { left: ann.fromPoint.x, top: ann.fromPoint.y, right: ann.fromPoint.x, bottom: ann.fromPoint.y },
-            screenApi,
-            dipWin,
-          )
-          return {
-            ...ann,
-            fromPoint: {
-              x: Math.max(4, Math.min(layout.dipBounds.width - 4, Math.round(dipFrom.x - layout.dipBounds.x))),
-              y: Math.max(4, Math.min(layout.dipBounds.height - 4, Math.round(dipFrom.y - layout.dipBounds.y))),
-            },
-          }
-        })()
-      pendingViewState = {
-        visible: true,
-        ...(confirmedSession ? { pointerConfirmed: true } : {}),
-        phase: normalized.phase,
-        mode: normalized.mode,
-        frame: layout.frame,
-        ...(normalized.label === undefined ? {} : { label: normalized.label }),
-        ...(layout.localPoint === undefined ? {} : { point: layout.localPoint }),
-        ...(normalized.ripple ? { ripple: true, rippleSeq } : {}),
-        ...(localAnnotation === undefined ? {} : { annotation: localAnnotation }),
-      }
-      clearAnnotationTimer()
-      if (localAnnotation !== undefined && !confirmedSession) {
-        annotationTimer = setTimeout(() => { hideInternal('paused') }, localAnnotation.durationMs ?? 5_500)
-        annotationTimer.unref()
-      }
-      if (confirmedSession) {
-        pointerSession = confirmedSession
-        // Bound the visual lifetime to one click ripple, never the duration of the next model turn.
-        clearTimeout(pointerTimer)
-        pointerTimer = setTimeout(() => { hideInternal('paused') }, 520)
-        pointerTimer.unref()
-      }
-      if (loaded) {
-        pushViewState()
-        if (!shownForCurrentLoad) {
-          shownForCurrentLoad = true
-          if (typeof windowRef.showInactive === 'function') {
-            windowRef.showInactive()
-          }
-        }
-        if (confirmedSession) options.onPointerChange?.(confirmedSession)
-      }
-      return true
-    },
-
-    pause(reason?: string): boolean {
-      return hideInternal('paused', reason)
-    },
-
-    hide(completedSession?: string): boolean {
-      // A normal end-of-step frame may arrive before the compositor has painted the readback.
-      if (completedSession && completedSession === pointerSession) return true
-      return hideInternal('paused')
-    },
-
-    isVisible(): boolean {
-      return !disposed && visible && win !== undefined && !win.isDestroyed()
-    },
-
-    hasWindow(): boolean {
-      return !disposed && win !== undefined && !win.isDestroyed()
-    },
-
-    getBounds(): Rectangle | null {
-      return lastBounds === null ? null : { ...lastBounds }
-    },
-
-    dispose(): void {
-      if (disposed) return
-      disposed = true
-      clearAnnotationTimer()
-      clearPointer()
-      visible = false
-      shownForCurrentLoad = false
-      clearIdleDisposeTimer()
-      const active = win
-      win = undefined
-      loaded = false
-      lastPushedViewStateKey = undefined
-      if (active !== undefined && !active.isDestroyed()) {
-        runDesktopTeardown('spotlight-dispose-destroy', () => {
-          active.destroy()
-        })
-      }
-    },
-  }
-}
 
 export interface CoDrivePetBridgeTarget {
   isVisible(): boolean
@@ -479,6 +70,7 @@ export interface CoDriveMuxSocket {
 
 export interface ObservationCoDriveBridgeOptions {
   readonly onTakeoverChange?: (status: Takeover) => void
+  readonly onControlStateChange?: (state: CoDriveControlState) => void
   readonly spotlight: GhostSpotlightHandle
   readonly wmInputLease: WmInputLeaseHandle
   readonly pet: CoDrivePetBridgeTarget
@@ -497,6 +89,11 @@ export interface ObservationCoDriveBridge {
   dispose(): void
 }
 
+/** Whether the desktop pet overlay should stay click-through (passive) for the current Skydive state. */
+export function shouldPetBeSkydivePassive(controlState: CoDriveControlState | undefined): boolean {
+  return controlState === 'executing'
+}
+
 function rawDataToUtf8(data: RawData): string {
   if (typeof data === 'string') return data
   if (Buffer.isBuffer(data)) return data.toString('utf8')
@@ -512,18 +109,31 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   const { spotlight, wmInputLease, pet } = options
   const createSocket = options.createSocket ?? ((url, cookie) => new WebSocket(url, { headers: { cookie } }))
   const fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init))
-  const reconnectDelayMs = options.reconnectDelayMs ?? 2_000
+  const reconnectDelayMs = options.reconnectDelayMs ?? 500
   const r2StreamDedupWaitMs = options.r2StreamDedupWaitMs ?? 80
 
   const screenMod: unknown = screen
+  let cachedDisplayBounds: Rectangle[] | undefined
+  const invalidateDisplayBounds = (): void => { cachedDisplayBounds = undefined }
+  let detachDisplayListeners: (() => void) | undefined
   if (
     typeof screenMod === 'object'
     && screenMod !== null
     && typeof Reflect.get(screenMod, 'getAllDisplays') === 'function'
     && typeof Reflect.get(screenMod, 'getCursorScreenPoint') === 'function'
   ) {
+    if (typeof Reflect.get(screenMod, 'on') === 'function' && typeof Reflect.get(screenMod, 'removeListener') === 'function') {
+      screen.on('display-added', invalidateDisplayBounds)
+      screen.on('display-removed', invalidateDisplayBounds)
+      screen.on('display-metrics-changed', invalidateDisplayBounds)
+      detachDisplayListeners = () => {
+        screen.removeListener('display-added', invalidateDisplayBounds)
+        screen.removeListener('display-removed', invalidateDisplayBounds)
+        screen.removeListener('display-metrics-changed', invalidateDisplayBounds)
+      }
+    }
     wmInputLease.configureFailSafe?.({
-      virtualScreenBounds: () => screen.getAllDisplays().map(display => display.bounds),
+      virtualScreenBounds: () => (cachedDisplayBounds ??= screen.getAllDisplays().map(display => display.bounds)),
       getCursorPos: () => screen.getCursorScreenPoint(),
     })
   }
@@ -534,8 +144,8 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   let socket: CoDriveMuxSocket | undefined
   let socketOpen = false
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let reconnectAttempts = 0
   let eventClientId: string | undefined
-  let lastCoDriveSessionId = ''
   const watchedR2Sessions = new Set<string>()
   const pendingR2ByEventId = new Map<string, PendingR2RemoteEvent>()
   const deliveredR2PreviewsByToken = new Map<string, Record<string, unknown>>()
@@ -554,20 +164,26 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     confirmed?: boolean
   }
   const pendingWsInterrupts = new Map<string, PendingInterrupt>()
+  const skydiveSessions = new Set<string>()
+  let lastNotifiedControlState: CoDriveControlState | undefined
+  const notifyControlState = (next: CoDriveControlState): void => {
+    if (lastNotifiedControlState === next) return
+    lastNotifiedControlState = next
+    options.onControlStateChange?.(next)
+  }
   interface CoDriveLeaseState {
     readonly attempt: number
     readonly sessionId: string
     readonly takeoverId: string
+    phase: 'arming' | 'paused' | 'watching'
     confirmed: boolean
     spotlightActive: boolean
+    dryRunPreviewActive: boolean
   }
   let leaseAttemptSeq = 0
   let activeLease: CoDriveLeaseState | undefined
   let latestInterrupt: PendingInterrupt | undefined
-  const clearLease = (): void => {
-    leaseAttemptSeq += 1
-    activeLease = undefined
-  }
+  const clearLease = (): void => { leaseAttemptSeq += 1; activeLease = undefined }
   const isConfirmedLease = (sessionId: string, takeoverId: string): boolean =>
     activeLease !== undefined && activeLease.confirmed && activeLease.sessionId === sessionId && activeLease.takeoverId === takeoverId
 
@@ -621,16 +237,8 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   }
 
   const isMuxSocketOpen = (): boolean =>
-    socket !== undefined
-    && socketOpen
-    && (socket.readyState === undefined || socket.readyState === WebSocket.OPEN)
-
-  const clearReconnectTimer = (): void => {
-    if (reconnectTimer !== undefined) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = undefined
-    }
-  }
+    socket !== undefined && socketOpen && (socket.readyState === undefined || socket.readyState === WebSocket.OPEN)
+  const clearReconnectTimer = (): void => { if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); reconnectTimer = undefined } }
 
   const invokeHostRpc = async (
     method: string,
@@ -733,25 +341,43 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     }
   }
 
-  const armTakeover = (sessionId: string, takeoverId: string, active: boolean): void => {
-    if (latestInterrupt !== undefined && !latestInterrupt.confirmed && latestInterrupt.sessionId === sessionId) return
+  const armTakeover = (sessionId: string, takeoverId: string, active: boolean): boolean => {
+    if (latestInterrupt !== undefined && !latestInterrupt.confirmed && latestInterrupt.sessionId === sessionId) return false
     if (activeLease?.sessionId === sessionId && activeLease.takeoverId === takeoverId) {
+      const wasActive = activeLease.spotlightActive
       activeLease.spotlightActive = active
-      if (!active && !latestInterrupt) wmInputLease.pauseLease?.()
-      return
+      if (active) activeLease.dryRunPreviewActive = false
+      if (!active) {
+        activeLease.phase = 'paused'
+        if (!latestInterrupt) {
+          wmInputLease.pauseLease?.()
+          if (wasActive) options.onTakeoverChange?.('idle')
+        }
+        return true
+      }
+      if (!wasActive || !wmInputLease.isActive()) {
+        const resumed = wmInputLease.startLease(sessionId)
+        if (!resumed) return false
+      }
+      if (activeLease.confirmed) activeLease.phase = 'watching'
+      return true
     }
     if (spotlight.isVisible()) spotlight.hide()
     wmInputLease.stopLease()
-    const lease: CoDriveLeaseState = { attempt: ++leaseAttemptSeq, sessionId, takeoverId, confirmed: false, spotlightActive: active }
+    const lease: CoDriveLeaseState = {
+      attempt: ++leaseAttemptSeq, sessionId, takeoverId,
+      phase: active ? 'arming' : 'paused', confirmed: false, spotlightActive: active, dryRunPreviewActive: false,
+    }
     activeLease = lease
     latestInterrupt = undefined
     const unavailable = () => {
       if (disposed || activeLease !== lease || latestInterrupt) return
-      const releasedModifiers = wmInputLease.releaseModifiers()
+      wmInputLease.releaseModifiers()
       wmInputLease.stopLease()
-      requestInterrupt({ sessionId, reason: 'esc', elapsedMs: 0, releasedModifiers }, true)
+      activeLease = undefined
+      options.onTakeoverChange?.('unavailable')
     }
-    if (!wmInputLease.startLease(sessionId)) { unavailable(); return }
+    if (!wmInputLease.startLease(sessionId)) { unavailable(); return false }
     if (!active) wmInputLease.pauseLease?.()
     void invokeHostRpc('avenloObservation/confirmCoDriveLease', {
       input: { sessionId, takeoverId },
@@ -759,8 +385,12 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       if (disposed || activeLease !== lease || latestInterrupt) return
       if (!isPlainRecord(ack) || ack.armed !== true) { unavailable(); return }
       lease.confirmed = true
-      if (lease.spotlightActive) options.onTakeoverChange?.('watching')
+      if (lease.spotlightActive) {
+        lease.phase = 'watching'
+        options.onTakeoverChange?.('watching')
+      }
     }, unavailable)
+    return true
   }
 
   const sendEventResult = async (
@@ -775,9 +405,12 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     }).catch(() => undefined)
   }
 
+  const isSkydiveR2Suppressed = (sessionId: string): boolean =>
+    skydiveSessions.has(sessionId) || sessionId.startsWith('avenlo-skydive-')
+
   const ensureWatchingR2Session = (sessionId: string): void => {
     const trimmed = sessionId.trim()
-    if (trimmed.length === 0 || trimmed.startsWith('avenlo-skydive-') || watchedR2Sessions.has(trimmed) || socket === undefined) return
+    if (trimmed.length === 0 || isSkydiveR2Suppressed(trimmed) || watchedR2Sessions.has(trimmed) || socket === undefined) return
     if (watchedR2Sessions.size >= 8) {
       const oldest = watchedR2Sessions.values().next().value
       if (oldest !== undefined) {
@@ -804,17 +437,40 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   const handleCoDriveFrame = (raw: unknown): void => {
     const frame = parseCoDriveFrame(raw)
     if (frame === null) return
+    if (frame.controlState !== undefined) notifyControlState(frame.controlState)
+    else if (!frame.active && lastNotifiedControlState === 'executing'
+      && (frame.reason === 'panic' || frame.reason === 'disabled' || frame.reason === 'turn_end')) notifyControlState('idle')
 
+    if (frame.requireConfirmedPointer && frame.sessionId.length > 0) {
+      skydiveSessions.add(frame.sessionId)
+      if (watchedR2Sessions.delete(frame.sessionId) && socket !== undefined) {
+        const targetSocket = socket
+        runDesktopTeardown('spotlight-ws-skydive-r2-cancel', () => {
+          targetSocket.send(JSON.stringify({ type: 'cancel', streamId: `r2:${frame.sessionId}` }))
+        })
+      }
+    }
+    const isDryRunPreview = frame.phase === 'spotlight'
+      && ((frame.mode === 'dry_run' && !frame.ripple) || frame.annotation !== undefined)
+    const isNonTakeoverFrame = frame.active && (frame.phase === 'background' || isDryRunPreview)
     if (frame.sessionId.length > 0) {
-      lastCoDriveSessionId = frame.sessionId
       ensureWatchingR2Session(frame.sessionId)
     }
-
-    const isNonTakeoverFrame = frame.active
-      && (frame.phase === 'background' || (frame.phase === 'spotlight' && frame.annotation !== undefined))
+    if (!frame.active && frame.reason === 'speculation_aborted') {
+      const canHideDryRun = activeLease === undefined || !activeLease.spotlightActive || activeLease.dryRunPreviewActive
+      if (activeLease !== undefined) activeLease.dryRunPreviewActive = false
+      if (canHideDryRun) {
+        spotlight.hide(frame.sessionId || undefined)
+        if (frame.sessionId.length > 0 && !activeLease?.spotlightActive) {
+          pet.publishCoDrive({ active: false, sessionId: frame.sessionId, phase: 'paused' })
+        }
+      }
+      return
+    }
+    let leaseArmedByTakeover: boolean | undefined
     if (!isNonTakeoverFrame && frame.takeoverId && frame.sessionId && (frame.active || frame.reason === undefined)) {
-      const spotlightActive = frame.active && frame.phase === 'spotlight' && frame.annotation === undefined
-      armTakeover(frame.sessionId, frame.takeoverId, spotlightActive)
+      const spotlightActive = frame.active && frame.phase === 'spotlight' && !isDryRunPreview
+      leaseArmedByTakeover = armTakeover(frame.sessionId, frame.takeoverId, spotlightActive)
       if (latestInterrupt) return
       if (!frame.active) {
         spotlight.hide(frame.reason === undefined ? frame.sessionId : undefined)
@@ -829,9 +485,10 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       }
     }
     if (frame.active && frame.phase === 'spotlight') {
-      if (frame.annotation !== undefined && (frame.targetRect !== undefined || frame.point !== undefined)) {
-        // Coach-mode visual annotations inject zero OS input; never arm hardware mouse-takeover lease
-        // so the user can move their own mouse to click the circled/arrowed target without dismissing it.
+      if (isDryRunPreview && (frame.targetRect !== undefined || frame.point !== undefined)) {
+        if (activeLease !== undefined && (frame.sessionId.length === 0 || activeLease.sessionId === frame.sessionId)) {
+          activeLease.dryRunPreviewActive = true
+        }
         spotlight.show({
           ...(frame.targetRect === undefined ? {} : { rect: frame.targetRect }),
           ...(frame.point === undefined ? {} : { point: frame.point }),
@@ -839,15 +496,29 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
           phase: 'spotlight',
           mode: 'dry_run',
           ripple: frame.ripple,
-          annotation: frame.annotation,
+          ...(frame.annotation === undefined ? {} : { annotation: frame.annotation }),
         })
+        if (frame.annotation === undefined) {
+          const gazeRect = frame.targetRect ?? (frame.point !== undefined ? buildPointTargetRect(frame.point) : undefined)
+          pet.publishCoDrive({
+            active: true,
+            sessionId: frame.sessionId,
+            phase: 'spotlight',
+            ...(gazeRect === undefined ? {} : { targetRect: gazeRect }),
+            ...(frame.label === undefined ? {} : { label: frame.label }),
+          })
+        }
         return
       }
-      const armed = frame.sessionId.length > 0 && wmInputLease.startLease(frame.sessionId)
+      const armed = leaseArmedByTakeover !== undefined
+        ? leaseArmedByTakeover
+        : (frame.sessionId.length > 0 && wmInputLease.startLease(frame.sessionId))
       if (!armed) options.onTakeoverChange?.('unavailable')
-      else if (frame.takeoverId === undefined || isConfirmedLease(frame.sessionId, frame.takeoverId)) options.onTakeoverChange?.('watching')
+      else if (frame.takeoverId !== undefined && isConfirmedLease(frame.sessionId, frame.takeoverId)) {
+        options.onTakeoverChange?.('watching')
+      }
       const windowsPointer = process.platform === 'win32' && frame.mode === 'live'
-        && frame.sessionId.startsWith('avenlo-skydive-')
+        && frame.requireConfirmedPointer === true
       if (windowsPointer && frame.pointerConfirmed && armed && frame.point) {
         spotlight.show({
           confirmedPointerSession: frame.sessionId, point: frame.point,
@@ -969,7 +640,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   }
 
   const handleR2StreamFrame = (sessionId: string, raw: unknown): void => {
-    if (sessionId.trim().startsWith('avenlo-skydive-')) return
+    if (isSkydiveR2Suppressed(sessionId.trim())) return
     if (raw === null) {
       if (pendingR2ByEventId.size === 0) {
         deliveredR2PreviewsByToken.clear()
@@ -1005,7 +676,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       return
     }
     if (raw.type !== 'waterfall' || raw.event !== 'user-questions/request') return
-    if (typeof raw.agentId === 'string' && raw.agentId.trim().startsWith('avenlo-skydive-')) {
+    if (typeof raw.agentId === 'string' && isSkydiveR2Suppressed(raw.agentId.trim())) {
       await sendEventResult(raw.eventId, { kind: 'next' })
       return
     }
@@ -1063,10 +734,13 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     socketOpen = false
     eventClientId = undefined
     watchedR2Sessions.clear()
+    skydiveSessions.clear()
+    if (lastNotifiedControlState === 'executing') notifyControlState('idle')
     pendingR2ByEventId.clear()
     deliveredR2PreviewsByToken.clear()
     for (const streamId of [...pendingWsInterrupts.keys()]) finishInterrupt(streamId)
     latestInterrupt = undefined
+    wmInputLease.stopLease()
     clearLease()
     clearR2StreamWaiters()
     const current = socket
@@ -1090,6 +764,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     ws.on('open', () => {
       if (socket !== ws || disposed) return
       socketOpen = true
+      reconnectAttempts = 0
       ws.send(JSON.stringify({
         type: 'open',
         streamId: 'codrive',
@@ -1124,6 +799,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
         return
       }
       if (frame.type === 'error' || frame.type === 'end') {
+        if (frame.streamId.startsWith('r2:')) watchedR2Sessions.delete(frame.streamId.slice(3))
         if (frame.streamId === 'codrive') {
           // An ended cursor stream cannot keep a visible marker or an input lease alive.
           scheduleReconnect()
@@ -1156,44 +832,45 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       socketOpen = false
       eventClientId = undefined
       watchedR2Sessions.clear()
+      if (lastNotifiedControlState === 'executing') notifyControlState('paused')
       const hasTakeover = activeLease !== undefined && !latestInterrupt
-      const releasedModifiers = hasTakeover ? wmInputLease.releaseModifiers() : false
+      if (hasTakeover) wmInputLease.releaseModifiers()
       wmInputLease.stopLease()
-      if (hasTakeover) {
-        requestInterrupt({ sessionId: lastCoDriveSessionId, reason: 'esc', elapsedMs: 0, releasedModifiers })
-      }
       clearLease()
       for (const streamId of pendingWsInterrupts.keys()) fallbackInterrupt(streamId)
       clearR2StreamWaiters()
+      const maxDelay = Math.max(reconnectDelayMs, 30_000)
+      const baseDelay = Math.min(maxDelay, reconnectDelayMs * 2 ** reconnectAttempts)
+      reconnectAttempts = Math.min(reconnectAttempts + 1, 10)
+      const delayMs = Math.round(baseDelay * (0.8 + Math.random() * 0.4))
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined
         openMuxSocket()
-      }, reconnectDelayMs)
+      }, delayMs)
       reconnectTimer.unref()
     }
 
-    ws.on('error', () => {
-      scheduleReconnect()
-    })
-    ws.on('close', () => {
-      scheduleReconnect()
-    })
+    ws.on('error', scheduleReconnect)
+    ws.on('close', scheduleReconnect)
   }
 
   return {
     connect(hostUrl: string, hostCookie: string): void {
       if (disposed) return
+      const hadLease = activeLease !== undefined
       teardownSocket()
+      if (hadLease) options.onTakeoverChange?.('idle')
+      reconnectAttempts = 0
       connectedHostUrl = hostUrl
       connectedCookie = hostCookie
       openMuxSocket()
     },
 
     disconnect(): void {
+      reconnectAttempts = 0
       connectedHostUrl = undefined
       connectedCookie = undefined
       teardownSocket()
-      wmInputLease.stopLease()
       options.onTakeoverChange?.('idle')
       spotlight.hide()
       pet.presentR2Confirm(null)
@@ -1205,7 +882,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
       const targetPending = decision.eventId !== undefined ? pendingR2ByEventId.get(decision.eventId)
         : [...pendingR2ByEventId.values()].find(item => item.token === decision.token && item.agentId === decision.sessionId)
       if (!targetPending || targetPending.agentId !== decision.sessionId || targetPending.token !== decision.token) {
-        pet.presentR2Confirm(null)
+        if (pendingR2ByEventId.size === 0) pet.presentR2Confirm(null)
         return
       }
       pet.presentR2Confirm(null)
@@ -1235,6 +912,9 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     dispose(): void {
       if (disposed) return
       disposed = true
+      detachDisplayListeners?.()
+      detachDisplayListeners = undefined
+      cachedDisplayBounds = undefined
       connectedHostUrl = undefined
       connectedCookie = undefined
       teardownSocket()

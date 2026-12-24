@@ -26,7 +26,7 @@ import { DesktopProjectManager } from './project-manager.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
 import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-view.ts'
 import { installDesktopDirectoryPicker } from './directory-picker.ts'
-import { installDisplayMediaPermissions, installMicrophonePermissions } from './microphone-permissions.ts'
+import { installDisplayMediaPermissions, installMicrophonePermissions, type WebRtcStreamViewport } from './microphone-permissions.ts'
 import { installSkydiveWindow } from './skydive-window.ts'
 import { DesktopBackendController } from './backend-controller.ts'
 import { DESKTOP_IPC, SCHEME, assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
@@ -74,6 +74,7 @@ import {
 import {
   createGhostSpotlight,
   createObservationCoDriveBridge,
+  shouldPetBeSkydivePassive,
   type ObservationCoDriveBridge,
 } from './ghost-spotlight.ts'
 import { createWmInputLease } from './wm-input-lease.ts'
@@ -511,8 +512,8 @@ async function main(): Promise<void> {
   }
   const publishUpdate = (state: DesktopUpdateState): DesktopUpdateState => {
     updateJournal?.state(state); updateState = state; mandatoryUI?.sync()
-    for (const window of BrowserWindow.getAllWindows()) {
-      window.webContents.send(DESKTOP_IPC.updatesPresentation, presentDesktopUpdate(state))
+    if (mainWindow !== undefined && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(DESKTOP_IPC.updatesPresentation, presentDesktopUpdate(state))
     }
     if (state.phase === 'error' && state.failedOperation !== 'check') {
       const restoreHost = state.failedOperation === 'install' && updateStoppedHost && !quitting
@@ -626,13 +627,26 @@ async function main(): Promise<void> {
   }
 
   installDesktopDirectoryPicker(() => mainWindow)
+  const petRef: { current?: ReturnType<typeof installDesktopPet> } = {}
+  let skydiveActive = false
+  let lastControlState: 'off' | 'idle' | 'executing' | 'paused' | 'revoked' | undefined
+  const syncPetSkydiveState = (): void => {
+    const passive = skydiveActive && shouldPetBeSkydivePassive(lastControlState)
+    petRef.current?.setSkydivePassive(passive)
+    petRef.current?.setCaptureExcluded(skydiveActive || passive)
+  }
   const skydive = installSkydiveWindow({
     primary: currentMainWindow,
     assertProductSender,
     blocked: () => quitting || sessionEnding || isMandatory() || shellInstallerOwnsQuit,
     locale: () => locale.id === 'zh-CN' ? 'zh' : 'en',
     preload: fileURLToPath(new URL('./preload-skydive.cjs', import.meta.url)),
-    onActiveChange: (active) => { mainWindowMemoryHygiene?.onBackgroundWorkStateChanged(active) },
+    onActiveChange: (active) => {
+      skydiveActive = active
+      mainWindowMemoryHygiene?.onBackgroundWorkStateChanged(active)
+      if (!active) lastControlState = undefined
+      syncPetSkydiveState()
+    },
   })
   const voiceHotkey = createVoiceHotkeyController(() => { pet.triggerGlobalVoiceToggle() })
   const spotlight = createGhostSpotlight({ onPointerChange: (sessionId) => { skydive.pointer(sessionId) } })
@@ -650,9 +664,15 @@ async function main(): Promise<void> {
     },
     onR2Decision: (decision) => { void coDriveBridgeRef.current?.handleR2Decision(decision) },
   })
+  petRef.current = pet
   const coDriveBridge = createObservationCoDriveBridge({
     spotlight, wmInputLease, pet, fetchFn: (input, init) => net.fetch(input, init),
     onTakeoverChange: (status) => { skydive.takeover(status) },
+    onControlStateChange: (state) => {
+      lastControlState = state
+      skydive.setControlState(state)
+      syncPetSkydiveState()
+    },
   })
   coDriveBridgeRef.current = coDriveBridge
   const disposeCompanionServices = (): void => { skydive.dispose(); voiceHotkey.unregister(); coDriveBridge.dispose(); pet.dispose() }
@@ -661,8 +681,15 @@ async function main(): Promise<void> {
   protocol.handle(SCHEME, request => resolveProtocolRequest(
     request, resources, pet, () => backend.host !== undefined, () => hostUrl, () => hostCookie,
   ))
+  let boundDisplayMediaViewport: WebRtcStreamViewport | undefined
   installMicrophonePermissions(session.defaultSession, () => mainWindow?.webContents)
-  installDisplayMediaPermissions(session.defaultSession, () => mainWindow?.webContents)
+  installDisplayMediaPermissions(
+    session.defaultSession,
+    () => mainWindow?.webContents,
+    undefined,
+    undefined,
+    (viewport) => { boundDisplayMediaViewport = viewport },
+  )
   const shortcuts = installDesktopShortcuts(
     () => mainWindow, app.getPath('userData'),
     process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux',
@@ -677,6 +704,7 @@ async function main(): Promise<void> {
   handleProduct(DESKTOP_IPC.browserRelease, (event, lease) => browserGuests.release(event.sender, lease))
   handleProduct(DESKTOP_IPC.updatesStatus, () => presentDesktopUpdate(updates.state))
   handleProduct(DESKTOP_IPC.deviceInfo, () => readDeviceInfo())
+  handleProduct(DESKTOP_IPC.displayMediaViewport, () => boundDisplayMediaViewport ?? null)
   ipcMain.handle(DESKTOP_IPC.onboardingApiKey, async (event) => {
     assertProductSender(event)
     return (await readWelcomeState()).hasApiKey

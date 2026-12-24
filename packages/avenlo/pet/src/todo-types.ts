@@ -9,6 +9,13 @@
 import { TODO_TEXT_MAX } from './todo-constraints.ts'
 export { TODO_TEXT_MAX } from './todo-constraints.ts'
 
+/** Editable fields accepted when updating a persisted to-do. */
+export interface TodoPatch { text?: string; dueAt?: number | null; done?: boolean }
+/** Identity and modification timestamps required to claim a due to-do. */
+export interface ReminderVersion { id: string; updatedAt: number; lastRemindedAt: number | null }
+/** Time-limited ownership token for a due reminder delivery. */
+export interface ReminderLease extends ReminderVersion { token: string; expiresAt: number }
+
 /** 单条待办：磁盘与 HTTP 响应共用。 */
 export interface TodoRecord {
   /** 实例内唯一；只含 `[A-Za-z0-9_-]`，会出现在 URL 路径里。 */

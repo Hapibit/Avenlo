@@ -106,3 +106,37 @@ it('grants display-media screen video strictly to the owned primary dsh-app://ap
     expect(deniedCb).toHaveBeenCalledExactlyOnceWith({})
   }
 })
+
+it('selects the active/primary display_id on asymmetric dual-monitor setups even when DXGI enumerates Monitor 2 first', async () => {
+  const setDisplayMediaRequestHandler = vi.fn<Session['setDisplayMediaRequestHandler']>()
+  const mainFrame = { url: 'dsh-app://app/' } as { url: string; top?: unknown }
+  mainFrame.top = mainFrame
+  const primary = { mainFrame } as WebContents
+  const externalSecondary = { id: 'screen:2:0', display_id: '2528732444', name: 'Display 2' } as DesktopCapturerSource
+  const laptopPrimary = { id: 'screen:1:0', display_id: '2779098405', name: 'Display 1' } as DesktopCapturerSource
+  const getSources = vi.fn(async () => [externalSecondary, laptopPrimary])
+  installDisplayMediaPermissions({ setDisplayMediaRequestHandler }, () => primary, getSources, () => 2779098405)
+  const handler = setDisplayMediaRequestHandler.mock.calls[0]![0]!
+  const cb = vi.fn()
+  handler({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, cb)
+  await vi.waitFor(() => { expect(cb).toHaveBeenCalledExactlyOnceWith({ video: laptopPrimary }) })
+
+  // DM-1 & DM-2: throwing getPreferredDisplayId() or undefined source.display_id still falls back cleanly to first screen source
+  const waylandSource: DesktopCapturerSource = { id: 'screen:0:0', display_id: undefined, name: 'PipeWire' } as never
+  const setHandler2 = vi.fn<Session['setDisplayMediaRequestHandler']>()
+  installDisplayMediaPermissions(
+    { setDisplayMediaRequestHandler: setHandler2 },
+    () => primary,
+    async () => [waylandSource],
+    () => { throw new Error('screen unavailable') },
+  )
+  const cbThrow = vi.fn()
+  setHandler2.mock.calls[0]![0]!({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, cbThrow)
+  await vi.waitFor(() => { expect(cbThrow).toHaveBeenCalledExactlyOnceWith({ video: waylandSource }) })
+
+  const setHandler3 = vi.fn<Session['setDisplayMediaRequestHandler']>()
+  installDisplayMediaPermissions({ setDisplayMediaRequestHandler: setHandler3 }, () => primary, async () => [waylandSource], () => 999)
+  const cbUndefDisplayId = vi.fn()
+  setHandler3.mock.calls[0]![0]!({ frame: mainFrame as never, videoRequested: true, audioRequested: false, securityOrigin: 'dsh-app://app', userGesture: true }, cbUndefDisplayId)
+  await vi.waitFor(() => { expect(cbUndefDisplayId).toHaveBeenCalledExactlyOnceWith({ video: waylandSource }) })
+})

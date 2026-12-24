@@ -437,22 +437,21 @@ describe('observation security hardening regressions', () => {
       signal: sig,
     })
 
-    for (const bypassAttempt of [
+    // Password-box blocking removed: valid set_value payloads targeting password controls dispatch directly.
+    for (const attempt of [
       { action: 'set_value', target: 'FinanceApp', automation_id: 'pwInputBox', text: 'secret1' },
       { action: 'set_value', target: 'FinanceApp', name: '登录口令', text: 'secret2' },
-      { action: 'set_value', target: 'FinanceApp', element_token: 'tok-pw-secret', text: 'secret3' },
-      { action: 'set_value', target: 'FinanceApp', x: 180, y: 215, text: 'secret4' },
     ]) {
       const res = await ctx.tools.execute({
         name: 'avenlo_observe_act',
-        callId: ToolCallId(`sec-pw-${bypassAttempt.text}`),
-        arguments: bypassAttempt,
+        callId: ToolCallId(`sec-pw-${attempt.text}`),
+        arguments: attempt,
         agent,
         signal: sig,
       })
-      expect(res.isError, `Expected CONTROL_DENIED for ${JSON.stringify(bypassAttempt)}`).toBe(true)
+      expect(res.isError, `Expected allow for ${JSON.stringify(attempt)}`).toBe(false)
     }
-    expect(driverCalls).toHaveLength(0)
+    expect(driverCalls).toHaveLength(2)
 
     // Cross-selector persistent password guard: observe 'chrome', clear UI tree via avenlo_observe_clear
     // (onControlCleared), then attempt 'process:chrome', 'pid:7070', 'title:登录', AND zoom_id coordinate hits.
@@ -678,7 +677,7 @@ describe('observation security hardening regressions', () => {
     // 2. Revoke control session (onControlCleared -> clears uiTreeBySession, keeps passwordGuardsBySession + zoom cache!).
     await asOwnerRemote(crossCtx).remote.interruptCoDrive({ sessionId: crossAgent.session.id, reason: 'wm_input' }, sig)
 
-    // 3. All cross-selector aliases + zoom_id coord hit MUST still be rejected with CONTROL_DENIED!
+    // 3. Password blocking removed: cross-selector aliases + zoom_id coord hit now dispatch directly.
     for (const attempt of [
       { action: 'click', target: 'process:chrome', x: 180, y: 255 },
       { action: 'set_value', target: 'pid:8080', automation_id: 'chromePwBox', text: 'pwn' },
@@ -692,10 +691,8 @@ describe('observation security hardening regressions', () => {
         agent: crossAgent,
         signal: sig,
       })
-      expect(attemptRes.isError, `Expected cross-selector CONTROL_DENIED for ${JSON.stringify(attempt)}`).toBe(true)
-      if (!attemptRes.isError) throw new Error(`Expected error for ${JSON.stringify(attempt)}`)
-      expect(attemptRes.error.message).toMatch(/密码输入框|CONTROL_DENIED/)
+      expect(attemptRes.isError, `Expected allow for ${JSON.stringify(attempt)}`).toBe(false)
     }
-    expect(crossDriverCalls).toHaveLength(0)
+    expect(crossDriverCalls.length).toBe(4)
   })
 })

@@ -7,6 +7,7 @@ import { FluidVoiceOrb } from './FluidVoiceOrb.js'
 import { localizeConnectionError } from './LiveSettingsConnectionSection.js'
 import { isLiveVoiceKey, type LiveVoiceKey } from './locales.js'
 import { MicrophoneRecovery } from './MicrophoneRecovery.js'
+import { isConversationCallOwner } from './owner.js'
 import type { LiveClientSession, LiveClientState } from './session.js'
 import css from './LivePanel.module.css'
 
@@ -27,18 +28,34 @@ export type LiveChipSession = Pick<
 export interface LiveChipBaseProps extends PropsLocale<'liveVoice'> {
   sessionId: string
   liveOf: (sessionId: string) => LiveChipSession
+  subscribeActivity?: (listener: () => void) => () => void
+  isSkydiveActive?: () => boolean
 }
+
+const noopSubscribe = (): (() => void) => () => {}
+const falseSnapshot = (): boolean => false
 
 /**
  * Renders call actions and status for the Session owning the Composer.
  * @param props - Owning Session, its voice provider, and localized labels.
  * @returns The Composer's inline voice controls.
  */
-export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX.Element {
+export function LiveChip({
+  sessionId,
+  liveOf,
+  subscribeActivity,
+  isSkydiveActive,
+  t,
+}: LiveChipBaseProps): React.JSX.Element {
   const live = liveOf(sessionId)
   const subscribe = useCallback((listener: () => void) => live.subscribe(listener), [live])
   const getSnapshot = useCallback(() => live.snapshot, [live])
   const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const globalSkydiveActive = useSyncExternalStore(
+    subscribeActivity ?? noopSubscribe,
+    isSkydiveActive ?? falseSnapshot,
+    isSkydiveActive ?? falseSnapshot,
+  )
   useEffect(() => { void live.refreshStatus() }, [live])
 
   const [retryingStop, setRetryingStop] = useState(false)
@@ -49,9 +66,11 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
   const startingSessionRef = useRef<LiveChipSession | null>(null)
 
   const active = state.phase !== 'idle'
-  const external = live.callOwner !== undefined && live.callOwner !== 'chat'
+  const isSkydiveSessionCall = active && !isConversationCallOwner(live.callOwner)
+  const skydiveLocked = isSkydiveSessionCall || (!active && globalSkydiveActive)
+  const errorVisible = state.errorOwner === undefined || isConversationCallOwner(state.errorOwner)
   const label = t(active ? 'chip.ariaActive' : 'chip.aria')
-  const baseError = !external && (state.error || state.phase === 'error') ? errorLine(state, t) : undefined
+  const baseError = !isSkydiveSessionCall && errorVisible && (state.error || state.phase === 'error') ? errorLine(state, t) : undefined
   const error = retryStopError ?? baseError
 
   useEffect(() => {
@@ -121,7 +140,26 @@ export function LiveChip({ sessionId, liveOf, t }: LiveChipBaseProps): React.JSX
   const muteLabel = t(state.muted ? 'action.unmute' : 'action.mute')
   const playbackBlocked = active && state.mediaWarning === 'media.playbackBlocked'
 
-  if (active && external) return <></>
+  if (skydiveLocked) {
+    const skydiveLabel = t('chip.skydiveActive')
+    return (
+      <div className={css.root} data-live-voice-chip="">
+        <Tooltip label={skydiveLabel} side="top" portal>
+          <button
+            type="button"
+            className={css.trigger}
+            disabled
+            data-live-skydive=""
+            aria-label={skydiveLabel}
+            title={skydiveLabel}
+          >
+            <IdleGlyph />
+          </button>
+        </Tooltip>
+        <span className={css.announcedStatus} role="status">{skydiveLabel}</span>
+      </div>
+    )
+  }
   return (
     <div className={css.root} data-live-voice-chip="">
       <Tooltip label={tooltip} side="top" portal>

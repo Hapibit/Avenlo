@@ -14,6 +14,7 @@ import {
   DualLayerOcrService,
   resolveLocalOcrWorkerScript,
   resolvePaddleOcrDirectories,
+  sendIpcRequestFrame,
 } from '../src/ocr-pipeline.ts'
 import {
   fuseOcrWithUiTree,
@@ -161,17 +162,68 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
     })
   })
 
-  it('degrades gracefully with ocr_runtime_missing when AVENLO_BUNDLED_OCR_DIR is absent and writes zero temp files', async () => {
-    vi.stubEnv('AVENLO_BUNDLED_OCR_DIR', '')
-    const beforeTmp = new Set(await readdir(tmpdir()))
-
+  it('prefers PaddleOCR v5 when primaryEngine is paddle_ocr_v5_onnx and collapses WinRT Han spaces on fallback', async () => {
+    const winRtSpy = vi.fn(async () => ({
+      ok: true,
+      fullText: '微 信 搜 索',
+      lines: [{ text: '微 信 搜 索', bounds: { x: 10, y: 10, w: 80, h: 20 } }],
+    }))
+    let paddleOk = true
     const service = createDualLayerOcrService({
-      platform: 'linux',
-      bundledOcrDir: join(tmpdir(), 'avenlo-nonexistent-ocr-bundle'),
+      platform: 'win32',
+      primaryEngine: 'paddle_ocr_v5_onnx',
+      layer1Recognize: winRtSpy,
+      layer2Recognize: async () => (paddleOk
+        ? { ok: true, fullText: '古文杰', lines: [{ text: '古文杰', bounds: { x: 20, y: 30, w: 60, h: 20 }, confidence: 0.96 }] }
+        : { ok: false, reason: 'ocr_runtime_missing' }),
     })
     cleanups.push(() => { service.dispose() })
 
-    expect(resolvePaddleOcrDirectories({ bundledOcrDir: join(tmpdir(), 'avenlo-nonexistent-ocr-bundle') })).toBeUndefined()
+    const primary = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
+    expect(primary.ok).toBe(true)
+    expect(primary.engine).toBe('paddle_ocr_v5_onnx')
+    expect(winRtSpy).not.toHaveBeenCalled()
+
+    paddleOk = false
+    const fallback = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
+    expect(fallback.ok).toBe(true)
+    expect(fallback.engine).toBe('windows_media_ocr')
+    expect(fallback.fullText).toBe('微信搜索')
+    expect(fallback.lines[0]?.text).toBe('微信搜索')
+  })
+
+  it('treats child.send() returning false under IPC backpressure as ok and surfaces callback errors', async () => {
+    const errors: number[] = []
+    let cbRef: ((err: Error | null) => void) | undefined
+    const status = sendIpcRequestFrame({
+      connected: true,
+      send: (_msg: unknown, cb?: (err: Error | null) => void) => {
+        cbRef = cb
+        return false
+      },
+    } as Pick<ChildProcess, 'connected' | 'send'>, { id: 'p-1' }, () => { errors.push(1) })
+    expect(status).toBe('ok')
+    cbRef?.(null)
+    expect(errors).toEqual([])
+    cbRef?.(new Error('EPIPE'))
+    expect(errors).toEqual([1])
+  })
+
+  it('degrades gracefully with ocr_runtime_missing when AVENLO_BUNDLED_OCR_DIR is absent and writes zero temp files', async () => {
+    const isolatedTmp = await mkdtemp(join(tmpdir(), 'avenlo-ocr-isolated-tmp-'))
+    cleanups.push(async () => rm(isolatedTmp, { recursive: true, force: true }))
+    vi.stubEnv('AVENLO_BUNDLED_OCR_DIR', '')
+    vi.stubEnv('TEMP', isolatedTmp)
+    vi.stubEnv('TMP', isolatedTmp)
+    vi.stubEnv('TMPDIR', isolatedTmp)
+
+    const service = createDualLayerOcrService({
+      platform: 'linux',
+      bundledOcrDir: join(isolatedTmp, 'avenlo-nonexistent-ocr-bundle'),
+    })
+    cleanups.push(() => { service.dispose() })
+
+    expect(resolvePaddleOcrDirectories({ bundledOcrDir: join(isolatedTmp, 'avenlo-nonexistent-ocr-bundle') })).toBeUndefined()
 
     const res = await service.recognizePng(MINIMAL_VALID_PNG, new AbortController().signal)
     expect(res.ok).toBe(false)
@@ -179,9 +231,7 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
     expect(res.fullText).toBe('')
     expect(res.lines).toEqual([])
 
-    const afterTmp = await readdir(tmpdir())
-    const newSpills = afterTmp.filter(name => !beforeTmp.has(name) && name.startsWith('dsh-'))
-    expect(newSpills).toEqual([])
+    expect(await readdir(isolatedTmp)).toEqual([])
   })
 
   it('rejects invalid PNG payloads without invoking OCR subprocesses', async () => {
@@ -309,11 +359,15 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
 
   it('streams DualLayerOcrService Layer 2 via local-pdf-ocr.mjs NDJSON worker without disk spill', async () => {
     const bundleRoot = await mkdtemp(join(tmpdir(), 'avenlo-m2b-live-bundle-'))
+    const isolatedTmp = await mkdtemp(join(tmpdir(), 'avenlo-ocr-isolated-tmp-'))
     cleanups.push(async () => rm(bundleRoot, { recursive: true, force: true }))
+    cleanups.push(async () => rm(isolatedTmp, { recursive: true, force: true }))
     await createMockOcrRuntimeWithoutMupdf(join(bundleRoot, 'runtime'))
     await mkdir(join(bundleRoot, 'models'), { recursive: true })
+    vi.stubEnv('TEMP', isolatedTmp)
+    vi.stubEnv('TMP', isolatedTmp)
+    vi.stubEnv('TMPDIR', isolatedTmp)
 
-    const beforeTmp = new Set(await readdir(tmpdir()))
     const service = createDualLayerOcrService({
       platform: 'linux',
       bundledOcrDir: bundleRoot,
@@ -324,9 +378,7 @@ describe('DualLayerOcrService & RAM-only OCR pipeline (M2b)', () => {
     expect(res.ok).toBe(false)
     expect(res.reason).toBe('ocr_runtime_missing')
 
-    const afterTmp = await readdir(tmpdir())
-    const newSpills = afterTmp.filter(name => !beforeTmp.has(name) && name.startsWith('dsh-'))
-    expect(newSpills).toEqual([])
+    expect(await readdir(isolatedTmp)).toEqual([])
   })
 
   it.skipIf(process.platform !== 'win32')('runs live warm RAM-only Windows.Media.Ocr helper on win32', async () => {

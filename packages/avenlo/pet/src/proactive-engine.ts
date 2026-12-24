@@ -11,59 +11,33 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import {
-  detectPulseBoundaryTransition,
-  drainOwnedAmbientCandidates,
-} from './ambient-replan-dispatcher.ts'
+import { detectPulseBoundaryTransition, drainOwnedAmbientCandidates } from './ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from './desktop.ts'
 import {
-  debugPetOptionalError,
-  readCompanionPersonaContext,
-  resolveModelSelection,
-  runPetLlmFallbackStream,
+  checkPetBackgroundLlmPermit, debugPetOptionalError, readCompanionPersonaContext, readPetSessionMemoryLens,
+  recordPetBackgroundLlmUsage, resolveModelSelection, runPetLlmFallbackStream, type PetSessionMemoryLens,
 } from './ephemeral-chat.ts'
 import type { AmbientAttentionGate, ProactiveFeedbackOutcome, ProactiveNoticeBudget } from './inner-state-notices.ts'
+import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './proactive-delivery-bridge.ts'
 import {
-  emptyCalibration,
-  enqueueProactiveDeferredCandidate,
-  estimateProactiveTokens as estimateTokens,
-  FEEDBACK_OUTCOME_RULES,
-  inferProactiveKindFromNoticeId,
-  pickProactiveMemeImage,
-  roundFeedbackMultiplier,
-  runProactiveAmbientReplan,
+  computeProactiveWakeupAt, emptyCalibration, enqueueProactiveDeferredCandidate,
+  estimateProactiveTokens as estimateTokens, EventDrivenWakeupController, FEEDBACK_OUTCOME_RULES,
+  inferProactiveKindFromNoticeId, pickProactiveMemeImage, roundFeedbackMultiplier, runProactiveAmbientReplan,
   type StoredLocalCalibration,
 } from './proactive-replan-bridge.ts'
 import { addBoundedSet, collapseWhitespace, localDayKey, lruSet, pickDefined } from './shared.ts'
 import {
-  buildUnifiedProspectiveIntents,
-  formatProspectiveIntentNote,
-  isNearDuplicateIntent,
-  type ProspectiveIntentItem,
+  buildUnifiedProspectiveIntents, formatProspectiveIntentNote, isNearDuplicateIntent, type ProspectiveIntentItem,
 } from './prospective-intents.ts'
 import {
-  buildProactiveQuickChatDraft,
-  buildTierBPrompt,
-  DIGEST_HOOK_COOLDOWN_MS,
-  getAmbientCheckinFallbackLines,
-  pickDigestHook,
-  quickChatPair,
-  resolveProactiveActionHint,
-  type CompanionVoiceTier,
-  type PickedDigestHook,
-  type ProactiveDigestItem,
-  type ProactiveLearningHighlight,
-  type ProactiveMoment,
+  buildProactiveQuickChatDraft, buildTierBPrompt, DIGEST_HOOK_COOLDOWN_MS, getAmbientCheckinFallbackLines,
+  pickDigestHook, quickChatPair, resolveProactiveActionHint,
+  type CompanionVoiceTier, type PickedDigestHook, type ProactiveDigestItem,
+  type ProactiveLearningHighlight, type ProactiveMoment,
 } from './proactive-prompts.ts'
 import {
-  applyNaturalJitter,
-  isInHotChatWindow,
-  LATE_NIGHT_GRIND_MS,
-  MINUTE_MS,
-  NEGLECTED_THRESHOLD_MS,
-  shouldHoldOffForActiveTyping,
-  VIBE_POLICIES,
-  type VibePolicy,
+  applyNaturalJitter, isInHotChatWindow, LATE_NIGHT_GRIND_MS, MINUTE_MS, NEGLECTED_THRESHOLD_MS,
+  shouldHoldOffForActiveTyping, VIBE_POLICIES, type VibePolicy,
 } from './proactive-timing.ts'
 import { proactiveChatSettings, pruneSurfacedDigestIds } from './state.ts'
 import { extractPetChatReplyText } from './store.ts'
@@ -199,11 +173,11 @@ export interface ProactiveEngineOptions {
   readonly readUpcomingTodos?: () => readonly { readonly id?: string; readonly text: string; readonly dueAt: number | null }[]
   /** Optional reader returning recent cross-session learning highlights (`confused` / `aha` / `explored`). */
   readonly readLearningHighlights?: (sessionId?: string, nowMs?: number) => readonly ProactiveLearningHighlight[]
+  /** Optional privacy lens resolver (`'incognito'` suppresses personal memory/digest proactive leakage). */
+  readonly readSessionLens?: (sessionId: string) => PetSessionMemoryLens
   /** Silent bubble publisher (strictly zero unsolicited TTS). */
   readonly pushNotice: (
-    sessionId: SessionId | null,
-    text: string,
-    ttlMs: number,
+    sessionId: SessionId | null, text: string, ttlMs: number,
     options?: {
       noticeId?: string
       actions?: readonly PetBubbleAction[]
@@ -212,6 +186,8 @@ export interface ProactiveEngineOptions {
       imageName?: string
     },
   ) => boolean
+  /** Optional cross-device delivery bridge routing proactive notices through `avenloAttentionArbiter`. */
+  readonly deliverNotice?: (input: PetProactiveDeliveryInput) => Promise<PetProactiveDeliveryOutcome>
   /** Immediate bubble clearer invoked on `panic-silent` or silence toggle. */
   readonly clearNotices: () => void
   /** Optional callback triggering a gentle local pet animation clip alongside a Tier B opener. */
@@ -252,7 +228,9 @@ export class ProactiveEngine {
   private readonly readAmbientNow: NonNullable<ProactiveEngineOptions['readAmbientNow']>
   private readonly readUpcomingTodos: NonNullable<ProactiveEngineOptions['readUpcomingTodos']>
   private readonly readLearningHighlights: NonNullable<ProactiveEngineOptions['readLearningHighlights']>
+  private readonly readSessionLens: (sessionId: string) => PetSessionMemoryLens
   private readonly pushNotice: ProactiveEngineOptions['pushNotice']
+  private readonly deliverNotice: ProactiveEngineOptions['deliverNotice']
   private readonly clearNotices: () => void
   private readonly onSyncPetAction: (() => void) | undefined
   private readonly readSurfacedDigestIdsOption: (() => Readonly<Record<string, number>> | undefined) | undefined
@@ -290,7 +268,8 @@ export class ProactiveEngine {
   private panicSilent = false
   private disposed = false
   private inFlightTierB: AbortController | undefined
-  private pollTimer: ReturnType<typeof setInterval> | undefined
+  private readonly pendingDeliveryRef: { current: Promise<void> | undefined } = { current: undefined }
+  private readonly wakeup: EventDrivenWakeupController
 
   /**
    * Create a new proactive companion engine.
@@ -321,15 +300,16 @@ export class ProactiveEngine {
     this.readAmbientNow = options.readAmbientNow ?? (() => undefined)
     this.readUpcomingTodos = options.readUpcomingTodos ?? (() => [])
     this.readLearningHighlights = options.readLearningHighlights ?? (() => [])
+    this.readSessionLens = options.readSessionLens ?? (
+      ctx !== undefined ? sessionId => readPetSessionMemoryLens(ctx, sessionId) : () => 'full'
+    )
     this.pushNotice = options.pushNotice
+    this.deliverNotice = options.deliverNotice
     this.clearNotices = options.clearNotices
     this.onSyncPetAction = options.onSyncPetAction
     this.readSurfacedDigestIdsOption = options.readSurfacedDigestIds
     this.markDigestSurfacedOption = options.markDigestSurfaced
     this.onFeedbackStateChangedOption = options.onFeedbackStateChanged
-    if (options.initialFeedbackState !== undefined) {
-      this.hydrateFeedbackState(options.initialFeedbackState)
-    }
 
     const startNow = this.now()
     this.lastUserInteractionAt = startNow
@@ -337,14 +317,39 @@ export class ProactiveEngine {
     this.currentDayKey = localDayKey(startNow)
     this.lastKnownDayKey = this.currentDayKey
 
-    const pollIntervalMs = options.pollIntervalMs ?? MINUTE_MS
-    if (pollIntervalMs > 0) {
-      this.pollTimer = setInterval(() => {
-        void this.evaluateTick()
-      }, pollIntervalMs)
-      this.pollTimer.unref()
+    const wakeupIntervalMs = options.pollIntervalMs ?? MINUTE_MS
+    this.wakeup = new EventDrivenWakeupController(
+      `pet-proactive-${randomUUID().slice(0, 8)}`, wakeupIntervalMs, this.now, () => this.resolveAttentionGate(),
+      (nowMs) => {
+        const settings = this.effectiveSettings()
+        const pendingExpiry = this.activeNotice !== undefined && !this.activeNotice.resolved && !this.activeNotice.tentativeIgnored
+          ? this.activeNotice.expiresAt + FEEDBACK_IGNORE_GRACE_MS : undefined
+        return computeProactiveWakeupAt({
+          nowMs, intervalMs: wakeupIntervalMs, enabled: settings.enabled,
+          inactive: this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall() || settings.vibePreset === 'focus-silent',
+          lastUserInteractionAt: this.lastUserInteractionAt, lastCheckinAt: this.lastCheckinAt,
+          neglectedThresholdMs: NEGLECTED_THRESHOLD_MS,
+          checkinGapMs: settings.enabled ? this.ensureAmbientJitterGap(settings.vibePreset, settings.policy) : 0,
+          immediateCheckPending: settings.enabled && this.greetedFirstOpenDay !== localDayKey(nowMs),
+          ...pickDefined({ pendingNoticeExpiryAt: pendingExpiry }),
+        })
+      },
+      () => this.evaluateTick().then(() => undefined),
+    )
+    if (options.initialFeedbackState !== undefined) {
+      this.hydrateFeedbackState(options.initialFeedbackState)
+    } else {
+      this.wakeup.sync()
     }
   }
+
+  private isFocusBlocked(nowMs: number): boolean {
+    const level = this.resolveAttentionGate()?.getFocusLevel?.(nowMs)
+    return level === 'L0_CODING_FLOW' || level === 'DND_OR_CALL'
+  }
+
+  /** 注册或刷新事件驱动合并唤醒任务（优先托管给 `AttentionArbiter`）。 */
+  attachWakeupSchedule(): void { this.wakeup.sync() }
 
   private refreshDay(nowMs: number): { readonly crossedDay: boolean; readonly dayKey: string } {
     const key = localDayKey(nowMs)
@@ -430,16 +435,25 @@ export class ProactiveEngine {
     this.nextAmbientCheckinGapMs = undefined
     this.hadAfkGap = false
     this.afkReturnedAt = undefined
+    this.wakeup.sync()
+  }
+
+  private isIncognitoSession(sessionId: string | null | undefined): boolean {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return false
+    try {
+      return this.readSessionLens(sessionId) === 'incognito'
+    } catch (error: unknown) {
+      debugPetOptionalError(this.ctx, 'proactive-session-lens', error)
+      return true
+    }
   }
 
   /**
    * Build the unified, deduplicated Pro-Memory prospective intent view uniting
    * `companion` promises, `pet` todos, and `memory` promises (filtering out one-shot retired intents).
-   * @param sessionId - Optional active root Session identifier.
-   * @param nowMs - Optional evaluation timestamp in Unix milliseconds.
-   * @returns Deduplicated, cue-annotated prospective intents sorted by urgency.
    */
   getUnifiedProspectiveIntents(sessionId?: string, nowMs = this.now()): readonly ProspectiveIntentItem[] {
+    if (this.isIncognitoSession(sessionId)) return []
     const ambient = this.readAmbientNow()
     const digest = this.readMemoryDigest(sessionId)
     const surfaced = this.surfacedDigestMap(nowMs)
@@ -518,6 +532,7 @@ export class ProactiveEngine {
   /** Push locally hydrated calibration state into an attached `AttentionGate`. */
   syncCalibrationToAttentionGate(): void {
     const gate = this.resolveAttentionGate()
+    this.wakeup.sync()
     if (gate?.hydrateAmbientCalibration === undefined || this.localCalibrationByKind.size === 0) return
     gate.hydrateAmbientCalibration(
       [...this.localCalibrationByKind.keys()].map((kind) => {
@@ -658,6 +673,7 @@ export class ProactiveEngine {
     }
     this.recentlyReplannedKeys.clear()
     drainOwnedAmbientCandidates(this.resolveAttentionGate(), 'proactive', nowMs)
+    this.wakeup.clearStandalone()
     this.abortTierB()
     this.clearNotices()
   }
@@ -672,8 +688,10 @@ export class ProactiveEngine {
     options: { readonly atWorkflowBoundary?: boolean | undefined; readonly pulse?: ProactivePulseView | undefined } = {},
   ): number {
     const nowMs = this.now(), { dayKey } = this.refreshDay(nowMs)
+    if (this.isFocusBlocked(nowMs)) return 0
     const pulse = options.pulse ?? this.readDesktopPulse() ?? this.lastPulseSnapshot
     const settings = this.effectiveSettings(), rootAgent = this.resolveRootAgent()
+    if (this.isIncognitoSession(rootAgent?.session.id)) return 0
     return runProactiveAmbientReplan({
       gate: this.resolveAttentionGate(), pulse, defaultSessionId: rootAgent?.session.id ?? null,
       allRootsIdle: this.allRootsIdle(), atWorkflowBoundary: options.atWorkflowBoundary === true, nowMs,
@@ -683,10 +701,13 @@ export class ProactiveEngine {
       isPaused: pulse !== undefined && pulse.enabled && pulse.paused, isFocusSilent: !settings.enabled || settings.vibePreset === 'focus-silent',
       canEmitKind: (kind, atMs) => this.canEmitKind(kind, atMs, settings.policy),
       pushNotice: (sid, text, ttl, opts) => this.pushNotice(sid as SessionId | null, text, ttl, opts),
-      recordEmitted: (noticeId, kind, atMs) => {
+      ...pickDefined({ deliverNotice: this.deliverNotice }),
+      pendingDeliveryRef: this.pendingDeliveryRef, now: this.now,
+      isBlockedNow: () => this.disposed || this.isSilent() || this.panicSilent || this.isPanicSilent() || this.hasActiveCall(),
+      recordEmitted: (noticeId, kind, atMs, recordOpts) => {
         if (kind === 'next-day-digest') this.digestSurfacedDay = dayKey
         if (kind === 'ambient-checkin' || kind === 'neglected-3h') { this.lastCheckinAt = atMs; this.refreshAmbientJitterGap(settings.vibePreset, settings.policy) }
-        this.recordEmittedNotice({ noticeId, kind, emittedAt: atMs, expiresAt: atMs + this.noticeTtlMs, resolved: false, tentativeIgnored: false }, atMs, 'A')
+        this.recordEmittedNotice({ noticeId, kind, emittedAt: atMs, expiresAt: atMs + this.noticeTtlMs, resolved: false, tentativeIgnored: false }, atMs, 'A', recordOpts)
       },
       resolveActionHint: kind => resolveProactiveActionHint(kind, this.readAmbientNow()?.activity),
     })
@@ -724,6 +745,7 @@ export class ProactiveEngine {
     const settings = this.effectiveSettings()
     if (settings.vibePreset === 'focus-silent') this.silenceAndClearActiveNotice()
     this.refreshAmbientJitterGap(settings.vibePreset, settings.policy)
+    this.wakeup.sync()
     return this.getDailyUsage()
   }
 
@@ -748,6 +770,7 @@ export class ProactiveEngine {
   onPanicSilent(silent: boolean): void {
     this.panicSilent = silent
     if (silent) this.silenceAndClearActiveNotice()
+    else this.wakeup.sync()
   }
 
   /**
@@ -757,6 +780,7 @@ export class ProactiveEngine {
   onSilentChanged(silent: boolean): void {
     if (!silent) {
       this.panicSilent = false
+      this.wakeup.sync()
       return
     }
     this.silenceAndClearActiveNotice()
@@ -764,13 +788,8 @@ export class ProactiveEngine {
 
   private isEnvironmentQuietAndSafe(pulse: ProactivePulseView | undefined): boolean {
     if (this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent()) return false
-    if (this.hasActiveCall() || !this.allRootsIdle()) return false
-    const companion = this.readCompanionSnapshot()
-    if (companion?.userSleeping === true) return false
-    if (pulse !== undefined && pulse.enabled && pulse.paused) {
-      return false
-    }
-    return true
+    if (this.hasActiveCall() || !this.allRootsIdle() || this.readCompanionSnapshot()?.userSleeping === true) return false
+    return !(pulse !== undefined && pulse.enabled && pulse.paused)
   }
 
   private surfacedDigestMap(nowMs: number): Record<string, number> {
@@ -851,42 +870,70 @@ export class ProactiveEngine {
     this.kindLastAt.set(kind, atMs)
   }
 
-  private recordEmittedNotice(notice: ActiveProactiveNoticeRecord, nowMs: number, tier: 'A' | 'B'): void {
-    this.activeNotice = notice
+  private recordEmittedNotice(
+    notice: ActiveProactiveNoticeRecord, nowMs: number, tier: 'A' | 'B',
+    opts?: { readonly skipArbiterRecord?: boolean; readonly trackDesktopFeedback?: boolean },
+  ): void {
+    const trackDesktop = opts?.trackDesktopFeedback !== false
+    if (trackDesktop) this.activeNotice = notice
     if (tier === 'A') this.tierACountToday += 1
     else this.tierBTurnsToday += 1
     this.emittedNoticesToday += 1
     this.markAttemptAt(notice.kind, nowMs)
-    this.resolveAttentionGate()?.recordAmbientEmitted(notice.kind, nowMs)
+    if (opts?.skipArbiterRecord !== true) this.resolveAttentionGate()?.recordAmbientEmitted(notice.kind, nowMs)
     this.budget?.recordEmit(nowMs)
+    if (trackDesktop) this.wakeup.requestEarlier(notice.expiresAt + FEEDBACK_IGNORE_GRACE_MS)
+  }
+
+  private buildTierAPayload(
+    kind: string, sessionId: SessionId | null, text: string, actions: readonly PetBubbleAction[], nowMs: number,
+  ) {
+    const noticeId = `proactive-${kind}-${randomUUID()}`, imageName = pickProactiveMemeImage(kind)
+    const rec: ActiveProactiveNoticeRecord = {
+      noticeId, kind, emittedAt: nowMs, expiresAt: nowMs + this.noticeTtlMs, resolved: false, tentativeIgnored: false,
+    }
+    return {
+      opts: { noticeId, actions, priority: 'interactive' as const, actionHint: resolveProactiveActionHint(kind), ...pickDefined({ imageName }) },
+      rec,
+      input: { source: 'proactive-engine' as const, category: kind, sessionId, text, ttlMs: this.noticeTtlMs, nowMs },
+    }
   }
 
   private emitTierABubble(
     kind: string, sessionId: SessionId | null, text: string, actions: readonly PetBubbleAction[], nowMs: number,
   ): boolean {
-    const noticeId = `proactive-${kind}-${randomUUID()}`
-    const imageName = pickProactiveMemeImage(kind)
-    if (!this.pushNotice(sessionId, text, this.noticeTtlMs, {
-      noticeId, actions, priority: 'interactive', actionHint: resolveProactiveActionHint(kind), ...pickDefined({ imageName }),
-    })) return false
-    this.recordEmittedNotice({ noticeId, kind, emittedAt: nowMs, expiresAt: nowMs + this.noticeTtlMs, resolved: false, tentativeIgnored: false }, nowMs, 'A')
+    const { opts, rec, input } = this.buildTierAPayload(kind, sessionId, text, actions, nowMs)
+    if (this.deliverNotice !== undefined) {
+      if (this.pendingDeliveryRef.current !== undefined) return false
+      const task = this.deliverNotice({ ...input, options: opts })
+        .then((res) => { if (!this.disposed && res.delivered) this.recordEmittedNotice(rec, nowMs, 'A', { skipArbiterRecord: res.viaArbiter, trackDesktopFeedback: res.surface === 'desktop_pet' }) })
+        .catch((err: unknown) => { console.warn('pet: proactive tier-a delivery failed:', err instanceof Error ? err.message : String(err)) })
+        .finally(() => { if (this.pendingDeliveryRef.current === task) this.pendingDeliveryRef.current = undefined })
+      this.pendingDeliveryRef.current = task
+      return true
+    }
+    if (!this.pushNotice(sessionId, text, this.noticeTtlMs, opts)) return false
+    this.recordEmittedNotice(rec, nowMs, 'A')
     return true
   }
 
-  /**
-   * Handle an incoming L0 `avenloDesktopPulse` transition and trigger Tier A/B reactions when appropriate.
-   * @param pulse - Latest privacy-filtered desktop pulse snapshot.
-   * @returns `true` if a Tier A bubble was immediately emitted.
-   */
+  private async emitTierABubbleAsync(
+    kind: string, sessionId: SessionId | null, text: string, actions: readonly PetBubbleAction[], nowMs: number, awayOnly = false,
+  ): Promise<boolean> {
+    if (this.deliverNotice === undefined) return awayOnly ? false : this.emitTierABubble(kind, sessionId, text, actions, nowMs)
+    const { opts, rec, input } = this.buildTierAPayload(kind, sessionId, text, actions, nowMs)
+    const res = await this.deliverNotice({ ...input, options: opts, ...(awayOnly ? { awayOnly: true } : {}) })
+    if (this.disposed || !res.delivered) return false
+    this.recordEmittedNotice(rec, nowMs, 'A', { skipArbiterRecord: res.viaArbiter, trackDesktopFeedback: res.surface === 'desktop_pet' })
+    return true
+  }
+
+  /** Wait for any in-flight async proactive delivery to settle (for deterministic tests). */
+  flushPendingDelivery(): Promise<void> { return this.pendingDeliveryRef.current ?? Promise.resolve() }
+
   onDesktopPulse(pulse: ProactivePulseView): boolean {
-    if (this.disposed) return false
-    if (!pulse.enabled) {
-      return false
-    }
-    if (pulse.paused) {
-      this.abortTierB()
-      return false
-    }
+    if (this.disposed || !pulse.enabled) return false
+    if (pulse.paused) { this.abortTierB(); return false }
 
     const nowMs = this.now()
     this.settleExpiredNoticeIfIgnored(nowMs)
@@ -901,9 +948,10 @@ export class ProactiveEngine {
       else if (nowMs - this.afkReturnedAt > afkReturnTtlMs) { this.hadAfkGap = false; this.afkReturnedAt = undefined }
     }
     const prevPulse = this.lastPulseSnapshot; this.lastPulseSnapshot = pulse
-    if (settings.vibePreset === 'focus-silent' || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) return false
+    if (settings.vibePreset === 'focus-silent' || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall() || this.isFocusBlocked(nowMs)) return false
     const rootAgent = this.resolveRootAgent(), sessionId = rootAgent?.session.id ?? null
-    const canTriggerTierB = rootAgent !== undefined || this.canUseFallbackLlm()
+    const incognitoRoot = this.isIncognitoSession(sessionId)
+    const canTriggerTierB = !incognitoRoot && (rootAgent !== undefined || this.canUseFallbackLlm())
     const prevCategory = this.lastPulseCategory, prevContinuousMs = this.lastPulseContinuousMs
     this.lastPulseCategory = pulse.category; this.lastPulseContinuousMs = pulse.continuousCategoryMs
     if (pulse.idleMs >= 10 * MINUTE_MS) { this.hadAfkGap = true; this.afkReturnedAt = undefined }
@@ -949,7 +997,9 @@ export class ProactiveEngine {
       if (emitOrDeferLateNightGrind(nowMs, settings, pulse)) return true
     }
     if (!this.isEnvironmentQuietAndSafe(pulse)) return false
-    const digestSelection = pickDigestHook(this.readMemoryDigest(sessionId ?? undefined), this.surfacedDigestMap(nowMs), nowMs)
+    const digestSelection = incognitoRoot
+      ? undefined
+      : pickDigestHook(this.readMemoryDigest(sessionId ?? undefined), this.surfacedDigestMap(nowMs), nowMs)
     if (settings.enabled && canTriggerTierB) {
       const codingOrTerm = prevCategory === 'coding' || prevCategory === 'terminal' || prevCategory === 'docs'
       const pulseTriggers: readonly { readonly moment: ProactiveMoment; readonly ready: boolean }[] = [
@@ -988,14 +1038,11 @@ export class ProactiveEngine {
   }
 
   private async tryMomentTierB(
-    moment: ProactiveMoment,
-    rootAgent: Agent | undefined,
-    nowMs: number,
-    settings: ReturnType<ProactiveEngine['effectiveSettings']>,
-    digestSelection?: PickedDigestHook,
+    moment: ProactiveMoment, rootAgent: Agent | undefined, nowMs: number,
+    settings: ReturnType<ProactiveEngine['effectiveSettings']>, digestSelection?: PickedDigestHook, awayOnly = false,
   ): Promise<'emitted' | 'aborted' | 'skipped'> {
     if (!this.canEmitTierB(moment, nowMs, settings)) return 'skipped'
-    const outcome = await this.triggerTierB(moment, rootAgent, nowMs, settings, digestSelection)
+    const outcome = await this.triggerTierB(moment, rootAgent, nowMs, settings, digestSelection, awayOnly)
     if (outcome === 'emitted') return 'emitted'
     return outcome === 'aborted' || !this.canContinueTick(rootAgent) ? 'aborted' : 'skipped'
   }
@@ -1012,12 +1059,14 @@ export class ProactiveEngine {
     const { dayKey } = this.refreshDay(nowMs)
     const pulse = this.readDesktopPulse()
     const settings = this.effectiveSettings()
-    if (settings.vibePreset === 'focus-silent' || this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall()) return false
+    if (settings.vibePreset === 'focus-silent' || this.disposed || this.panicSilent || this.isPanicSilent() || this.isSilent() || this.hasActiveCall() || this.isFocusBlocked(nowMs)) return false
     const companionBlocked = this.readCompanionSnapshot()?.userSleeping === true || (pulse !== undefined && pulse.enabled && pulse.paused)
     if (companionBlocked) return false
 
     const rootAgent = this.resolveRootAgent()
     const sessionId = rootAgent?.session.id ?? null
+    const incognitoRoot = this.isIncognitoSession(sessionId)
+    if (incognitoRoot) return false
     const digestSelection = pickDigestHook(this.readMemoryDigest(sessionId ?? undefined), this.surfacedDigestMap(nowMs), nowMs)
     const digestHook = digestSelection?.text
     const checkinThresholdMs = this.ensureAmbientJitterGap(settings.vibePreset, settings.policy)
@@ -1059,17 +1108,9 @@ export class ProactiveEngine {
       if (
         this.tierACountToday < settings.policy.maxTierAPerDay
         && this.canEmitKind('next-day-digest', nowMs, settings.policy)
-        && this.emitTierABubble(
-          'next-day-digest',
-          sessionId,
-          `对了，我还记着咱们上次聊到的「${digestHook}」呢，今天要接着推进吗？`,
-          quickChatPair(`来，接着聊聊「${digestHook}」的下一步吧！`, sessionId),
-          nowMs,
-        )
+        && await this.emitTierABubbleAsync('next-day-digest', sessionId, `对了，我还记着咱们上次聊到的「${digestHook}」呢，今天要接着推进吗？`, quickChatPair(`来，接着聊聊「${digestHook}」的下一步吧！`, sessionId), nowMs)
       ) {
-        this.digestSurfacedDay = dayKey
-        this.greetedFirstOpenDay = dayKey
-        this.recordDigestSurfaced(digestSelection.id, nowMs)
+        this.digestSurfacedDay = dayKey; this.greetedFirstOpenDay = dayKey; this.recordDigestSurfaced(digestSelection.id, nowMs)
         return true
       }
     }
@@ -1113,7 +1154,7 @@ export class ProactiveEngine {
     ) {
       const nText = `忙了好一阵啦，${this.resolvedPetName()}在桌角冒个泡陪你喘口气，手头还顺利吗？`
       const nActions = quickChatPair('摸摸头，刚刚一直在忙手头的事～', sessionId)
-      if (this.canEmitKind('neglected-3h', nowMs, settings.policy) && this.emitTierABubble('neglected-3h', sessionId, nText, nActions, nowMs)) {
+      if (this.canEmitKind('neglected-3h', nowMs, settings.policy) && await this.emitTierABubbleAsync('neglected-3h', sessionId, nText, nActions, nowMs)) {
         return markCheckin()
       }
       this.enqueueDeferredProactive('neglected-3h', sessionId, nText, nActions, nowMs, pulse)
@@ -1144,16 +1185,20 @@ export class ProactiveEngine {
       && Math.max(0, nowMs - this.lastCheckinAt) >= checkinThresholdMs
     ) {
       const heldForTyping = shouldHoldOffForActiveTyping('ambient-checkin', pulse)
-      if (!heldForTyping && (pulse === undefined || !pulse.enabled || pulse.idleMs < 2 * MINUTE_MS)) {
+      const awayRoutable = this.deliverNotice !== undefined
+        && this.resolveAttentionGate()?.hasRemoteDeliveryChannel?.() === true
+        && pulse !== undefined && pulse.enabled && pulse.idleMs >= 5 * MINUTE_MS
+      const awayOnly = awayRoutable && pulse.idleMs >= 2 * MINUTE_MS
+      if (!heldForTyping && (pulse === undefined || !pulse.enabled || pulse.idleMs < 2 * MINUTE_MS || awayRoutable)) {
         if (canTriggerTierB) {
-          const res = await this.tryMomentTierB('ambient-checkin', rootAgent, nowMs, settings, digestSelection)
+          const res = await this.tryMomentTierB('ambient-checkin', rootAgent, nowMs, settings, digestSelection, awayOnly)
           if (res === 'emitted') return markCheckin()
           if (res === 'aborted') return false
         }
         if (this.tierACountToday < settings.policy.maxTierAPerDay && this.canEmitKind('ambient-checkin', nowMs, settings.policy)) {
           const fallbackLines = getAmbientCheckinFallbackLines(this.voiceTier())
           const line = fallbackLines[(this.tierACountToday + this.tierBTurnsToday) % fallbackLines.length] ?? fallbackLines[0]
-          if (this.emitTierABubble('ambient-checkin', sessionId, line, quickChatPair(`嗨${this.resolvedPetName()}，刚好歇一会儿聊两句～`, sessionId), nowMs)) {
+          if (await this.emitTierABubbleAsync('ambient-checkin', sessionId, line, quickChatPair(`嗨${this.resolvedPetName()}，刚好歇一会儿聊两句～`, sessionId), nowMs, awayOnly)) {
             return markCheckin()
           }
         }
@@ -1168,14 +1213,9 @@ export class ProactiveEngine {
     return false
   }
 
-  private canUseFallbackLlm(): boolean {
-    return this.ctx?.get('llm') !== undefined && resolveModelSelection(this.ctx) !== undefined
-  }
-
+  private canUseFallbackLlm(): boolean { return this.ctx?.get('llm') !== undefined && resolveModelSelection(this.ctx) !== undefined }
   private canContinueTick(agent: Agent | undefined): boolean {
-    if (this.disposed) return false
-    if (this.effectiveSettings().vibePreset === 'focus-silent') return false
-    if (!this.isEnvironmentQuietAndSafe(this.readDesktopPulse())) return false
+    if (this.disposed || this.effectiveSettings().vibePreset === 'focus-silent' || !this.isEnvironmentQuietAndSafe(this.readDesktopPulse())) return false
     return agent !== undefined ? agent.status === 'idle' : this.allRootsIdle()
   }
 
@@ -1193,51 +1233,42 @@ export class ProactiveEngine {
   }
 
   private async triggerTierB(
-    moment: ProactiveMoment,
-    agent: Agent | undefined,
-    nowMs: number,
-    settings: ReturnType<ProactiveEngine['effectiveSettings']>,
-    digestSelection?: PickedDigestHook,
+    moment: ProactiveMoment, agent: Agent | undefined, nowMs: number,
+    settings: ReturnType<ProactiveEngine['effectiveSettings']>, digestSelection?: PickedDigestHook, awayOnly = false,
   ): Promise<'emitted' | 'skipped' | 'aborted'> {
     const digestHook = digestSelection?.text
     if (this.inFlightTierB !== undefined) return 'aborted'
     if (agent !== undefined ? agent.status !== 'idle' : !this.allRootsIdle()) return 'aborted'
+    if (this.isIncognitoSession(agent?.session.id) || this.isFocusBlocked(nowMs)) return 'skipped'
     const ctrl = new AbortController()
+    const isAborted = (): boolean => ctrl.signal.aborted
     this.inFlightTierB = ctrl
 
+    const permit = await checkPetBackgroundLlmPermit({
+      ctx: this.ctx, agent, arbiter: this.resolveAttentionGate(), kind: 'pet-proactive',
+      sessionId: agent?.session.id ?? null, estimatedTokens: TIER_B_MAX_TOKENS, signal: ctrl.signal, nowMs,
+    })
+    if (!permit.allowed || isAborted() || !this.canContinueTick(agent)) {
+      if (this.inFlightTierB === ctrl) this.inFlightTierB = undefined
+      return !permit.allowed ? 'skipped' : 'aborted'
+    }
     const companion = this.readCompanionSnapshot()
-    const personaContext = this.readPersonaContext(agent?.session.id, nowMs)
-    const ambient = this.readAmbientNow()
+    const personaContext = this.readPersonaContext(agent?.session.id, nowMs), ambient = this.readAmbientNow()
     const unifiedIntents = this.getUnifiedProspectiveIntents(agent?.session.id, nowMs)
-    const nonDuplicateIntents = digestSelection === undefined
-      ? unifiedIntents
-      : unifiedIntents.filter(intent => (
-        intent.id !== `mem:${digestSelection.id}`
-        && !isNearDuplicateIntent(intent.text, digestSelection.text)
-      ))
+    const nonDuplicateIntents = digestSelection === undefined ? unifiedIntents
+      : unifiedIntents.filter(intent => intent.id !== `mem:${digestSelection.id}` && !isNearDuplicateIntent(intent.text, digestSelection.text))
     const primaryIntent = nonDuplicateIntents[0] ?? unifiedIntents[0]
-    const prospectiveIntentNote = nonDuplicateIntents.length > 0
-      ? formatProspectiveIntentNote(nonDuplicateIntents, 2)
-      : undefined
+    const prospectiveIntentNote = nonDuplicateIntents.length > 0 ? formatProspectiveIntentNote(nonDuplicateIntents, 2) : undefined
     const learningHighlights = moment === 'next-day-continuation' || moment === 'afk-welcome' || moment === 'ambient-checkin'
-      ? this.safeReadLearningHighlights(agent?.session.id, nowMs)
-      : []
-    const petName = this.resolvedPetName()
-    const recentOpener = this.recentTierBLines.at(-1)
+      ? this.safeReadLearningHighlights(agent?.session.id, nowMs) : []
+    const petName = this.resolvedPetName(), recentOpener = this.recentTierBLines.at(-1)
     const promptByMoment = buildTierBPrompt({
-      moment,
-      petName,
-      nowMs,
-      lastUserInteractionAt: this.lastUserInteractionAt,
+      moment, petName, nowMs, lastUserInteractionAt: this.lastUserInteractionAt,
       ...pickDefined({
-        personaContext: personaContext || undefined,
-        moodLabel: companion?.moodLabel || undefined,
-        ambientActivity: ambient?.activity || undefined,
-        ambientSummary: ambient?.summary || undefined,
-        digestHook: digestHook || undefined,
-        learningHighlights: learningHighlights.length > 0 ? learningHighlights : undefined,
-        prospectiveIntentNote: prospectiveIntentNote || undefined,
-        recentOpener: recentOpener || undefined,
+        personaContext: personaContext || undefined, moodLabel: companion?.moodLabel || undefined,
+        ambientActivity: ambient?.activity || undefined, ambientSummary: ambient?.summary || undefined,
+        digestHook: digestHook || undefined, learningHighlights: learningHighlights.length > 0 ? learningHighlights : undefined,
+        prospectiveIntentNote: prospectiveIntentNote || undefined, recentOpener: recentOpener || undefined,
       }),
     })
 
@@ -1249,6 +1280,7 @@ export class ProactiveEngine {
       this.tierBTokensToday = settings.dailyMaxTokens > 0
         ? Math.min(settings.dailyMaxTokens, this.tierBTokensToday + spent)
         : (this.tierBTokensToday + spent)
+      recordPetBackgroundLlmUsage({ ctx: this.ctx, arbiter: this.resolveAttentionGate(), tokens: spent, nowMs: this.now() })
       llmAttempts = 0
     }
     try {
@@ -1274,7 +1306,7 @@ export class ProactiveEngine {
       } else {
         await tryFallback()
       }
-      if (ctrl.signal.aborted || !this.canContinueTick(agent)) {
+      if (isAborted() || !this.canContinueTick(agent)) {
         chargeTierBTokens()
         return 'aborted'
       }
@@ -1323,44 +1355,34 @@ export class ProactiveEngine {
         return 'skipped'
       }
 
-      // Strictly publish via silent bubble (`pushNotice` -> `silentNotice: true`, NEVER unsolicited TTS!)
-      const imageName = pickProactiveMemeImage(moment)
-      const noticeId = `proactive-tierb-${moment}-${randomUUID()}`
-      const surfaced = this.pushNotice(
-        agent?.session.id ?? null,
-        line,
-        this.noticeTtlMs,
-        {
-          noticeId,
-          actions: quickChatPair(draft, agent?.session.id ?? null),
-          priority: 'interactive',
-          actionHint: resolveProactiveActionHint(moment, ambient?.activity),
-          ...pickDefined({ imageName }),
-        },
-      )
-      if (!surfaced) {
-        this.markAttemptAt(moment, completedAt)
-        return 'skipped'
+      // Strictly publish via silent bubble or cross-device arbiter (NEVER unsolicited TTS!)
+      const imageName = pickProactiveMemeImage(moment), noticeId = `proactive-tierb-${moment}-${randomUUID()}`
+      const noticeOpts = {
+        noticeId, actions: quickChatPair(draft, agent?.session.id ?? null), priority: 'interactive' as const,
+        actionHint: resolveProactiveActionHint(moment, ambient?.activity), ...pickDefined({ imageName }),
       }
+      let surfaced = false, skipArbiterRecord = false, deliveredOnDesktop = true
+      if (this.deliverNotice !== undefined) {
+        const res = await this.deliverNotice({
+          source: 'proactive-engine', category: moment, sessionId: agent?.session.id ?? null, text: line, ttlMs: this.noticeTtlMs, options: noticeOpts, nowMs: completedAt, ...(awayOnly ? { awayOnly: true } : {}),
+        })
+        surfaced = res.delivered; skipArbiterRecord = res.viaArbiter; deliveredOnDesktop = res.surface === 'desktop_pet'
+      } else {
+        surfaced = awayOnly ? false : this.pushNotice(agent?.session.id ?? null, line, this.noticeTtlMs, noticeOpts)
+      }
+      if (!surfaced) { this.markAttemptAt(moment, completedAt); return 'skipped' }
       this.recordEmittedNotice({
-        noticeId,
-        kind: moment,
-        emittedAt: completedAt,
-        expiresAt: completedAt + this.noticeTtlMs,
-        ...pickDefined({ intentId: primaryIntent?.id }),
-        resolved: false,
-        tentativeIgnored: false,
-      }, completedAt, 'B')
+        noticeId, kind: moment, emittedAt: completedAt, expiresAt: completedAt + this.noticeTtlMs,
+        ...pickDefined({ intentId: primaryIntent?.id }), resolved: false, tentativeIgnored: false,
+      }, completedAt, 'B', { skipArbiterRecord, trackDesktopFeedback: deliveredOnDesktop })
       this.recentTierBLines.push(line)
       if (this.recentTierBLines.length > 5) this.recentTierBLines.shift()
-      if (digestSelection !== undefined) {
-        this.recordDigestSurfaced(digestSelection.id, completedAt)
-      }
-      this.onSyncPetAction?.()
+      if (digestSelection !== undefined) this.recordDigestSurfaced(digestSelection.id, completedAt)
+      if (deliveredOnDesktop) this.onSyncPetAction?.()
       return 'emitted'
     } catch {
       chargeTierBTokens()
-      if (ctrl.signal.aborted || !this.canContinueTick(agent)) {
+      if (isAborted() || !this.canContinueTick(agent)) {
         return 'aborted'
       }
       this.markAttemptAt(moment, this.now())
@@ -1395,19 +1417,20 @@ export class ProactiveEngine {
       signal,
       acceptMaxTokensFinish: true,
       shouldContinue: () => !signal.aborted && stillIdle(),
+      backgroundPermit: {
+        kind: 'pet-proactive', sessionId: agent?.session.id ?? null,
+        arbiter: this.resolveAttentionGate(), estimatedTokens: TIER_B_MAX_TOKENS, nowMs: this.now(),
+      },
     })
     return { text: res.text, attempts: res.attempts }
   }
 
-  /** Stop periodic timers and abort any in-flight Tier B request cleanly. */
+  /** Stop scheduled wakeup tasks and abort any in-flight Tier B request cleanly. */
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
     this.abortTierB()
-    if (this.pollTimer !== undefined) {
-      clearInterval(this.pollTimer)
-      this.pollTimer = undefined
-    }
+    this.wakeup.dispose()
   }
 }
 
@@ -1415,10 +1438,6 @@ export { HOUR_MS, MINUTE_MS, NEGLECTED_THRESHOLD_MS, VIBE_POLICIES } from './pro
 export type { ProactiveLearningHighlight, ProactiveMoment } from './proactive-prompts.ts'
 export type { ProactiveFeedbackOutcome } from './inner-state-notices.ts'
 export {
-  buildUnifiedProspectiveIntents,
-  formatProspectiveIntentNote,
-  type ProspectiveIntentInput,
-  type ProspectiveIntentItem,
-  type ProspectiveIntentSource,
-  type ProspectiveTriggerCue,
+  buildUnifiedProspectiveIntents, formatProspectiveIntentNote,
+  type ProspectiveIntentInput, type ProspectiveIntentItem, type ProspectiveIntentSource, type ProspectiveTriggerCue,
 } from './prospective-intents.ts'

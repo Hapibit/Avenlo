@@ -288,7 +288,9 @@ describe('cancelled dial generations cannot resurrect calls', () => {
 describe('voice-confirm retains uncertainty until the actual stop is acknowledged', () => {
   it('retains one uncertain start when another session finishes its pending stop', async () => {
     const owner = new voiceSessionModule.LiveVoiceOwner()
-    const first = owner.sessionOf('first'), second = owner.sessionOf('second'), third = owner.sessionOf('third')
+    const first = new voiceSessionModule.LiveClientSession('first', owner.stopFence)
+    const second = new voiceSessionModule.LiveClientSession('second', owner.stopFence)
+    const third = owner.sessionOf('third')
     sessions.push(first, second, third)
     const lost = deferred<{ callToken: string }>()
     const late = deferred<{ callToken: string }>()
@@ -781,6 +783,29 @@ describe('barge-in, PTT dial release, playback wakeups, reconnect states, and CA
     mocks.stop.mockResolvedValueOnce(undefined)
     await live.retryStop()
     expect(mocks.stop).toHaveBeenLastCalledWith('late-token-recover')
+    expect(owner.stopFence.state).toBe('clear')
+  })
+
+  it('closes a late token independently instead of reusing an earlier unconfirmed stopAction', async () => {
+    const owner = new voiceSessionModule.LiveVoiceOwner()
+    const live = owner.sessionOf('late-token-chain')
+    sessions.push(live)
+    const starting = live.start()
+    await settle()
+    peerConnect.resolve(currentPeer)
+    await settle()
+    event({ type: 'ready' })
+    await starting
+    mocks.stop.mockRejectedValueOnce(new Error('old token stop failed'))
+    await live.stop()
+    expect(owner.stopFence.state).toBe('unknown')
+    mocks.stop.mockRejectedValueOnce(new Error('new token stop failed'))
+    const closeLate = Reflect.get(live, 'closeLateCall') as (token: string) => Promise<void>
+    await expect(closeLate.call(live, 'new-late-token')).rejects.toThrow('new token stop failed')
+    expect(mocks.stop).toHaveBeenCalledWith('fixture-token')
+    expect(mocks.stop).toHaveBeenCalledWith('new-late-token')
+    mocks.stop.mockResolvedValue(undefined)
+    await live.retryStop()
     expect(owner.stopFence.state).toBe('clear')
   })
 

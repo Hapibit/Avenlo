@@ -392,7 +392,12 @@ describe('Windows Tier 2 desktop control opt-in & SendKeys normalization', () =>
       const agent = await loop.create(SessionId('obs-ctrl-1'), { provider: 'mock', model: 'mock' })
       const actTool = agent.ctx.tools.get('avenlo_observe_act', agent)
       expect(actTool?.name).toBe('avenlo_observe_act')
-      expect(actTool?.planAccess).toBeUndefined()
+      expect(typeof actTool?.planAccess).toBe('function')
+      if (typeof actTool?.planAccess === 'function') {
+        expect(actTool.planAccess({ action: 'annotate' })).toBe('read')
+        expect(actTool.planAccess({ action: 'click' })).toBeUndefined()
+        expect(actTool.planAccess({ action: 'press_key', key: 'Enter' })).toBeUndefined()
+      }
 
       const result = await ctx.tools.execute({
         name: 'avenlo_observe_act',

@@ -8,11 +8,27 @@ import { isAbsolute } from 'node:path'
 import { BrowserWindow, screen, type Rectangle } from 'electron'
 import type { PetDesktopDisplay, PetDesktopHome, PetDesktopLayout, PetDesktopMessage, PetRendererInputState } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { excludeWindowFromCapture } from './capture-exclusion.ts'
-import { PET_IPC, reportDesktopMainFallback, runDesktopTeardown } from './pet-ipc.ts'
-import { createWin32ForegroundProbe, type ForegroundWindowInfo } from './pet-window-win32.ts'
+import { applyWin32ToolWindowStyle } from './ghost-spotlight-win32.ts'
+import { PET_IPC, runDesktopTeardown } from './pet-ipc.ts'
+import {
+  convertPhysicalRectToDip,
+  createExternalDragButtonProbe,
+  createSystemWin32ForegroundProbe,
+  doesForegroundWindowOverlap,
+  readNativeWindowHandle,
+  type ForegroundWindowInfo,
+} from './pet-window-win32.ts'
 import { loadWin32Koffi } from './win32-koffi.ts'
 
-export { createWin32ForegroundProbe, type ForegroundWindowInfo, type Win32ForegroundApi } from './pet-window-win32.ts'
+export {
+  convertPhysicalRectToDip,
+  createWin32ForegroundProbe,
+  DWMWA_CLOAKED,
+  DWMWA_EXTENDED_FRAME_BOUNDS,
+  type ForegroundWindowInfo,
+  type PhysicalToDipScreenApi,
+  type Win32ForegroundApi,
+} from './pet-window-win32.ts'
 export { loadWin32Koffi } from './win32-koffi.ts'
 
 /** 仅由桌面装配根传入的本地入口及 DIP 几何。 */
@@ -26,8 +42,12 @@ export interface PetWindowOptions {
   displayHint?: Rectangle
   /** 可选 Win32 前景窗口守护开关；启用后当活动前景窗口与桌宠重叠时柔和让出置顶。 */
   windowSupervisor?: boolean
+  /** 从前景守护重叠判定中排除的 Win32 HWND（如 Avenlo 自身主窗口）。 */
+  isExcludedForegroundHandle?: (hwnd: bigint) => boolean
   /** 跨屏指针视线遥测回调；仅由装配桥在可见且非拖拽/非最小化时转发给渲染端。 */
   onCursorGaze?: (gaze: { nx: number; ny: number }) => void
+  /** 原生窗口被系统异步移动或缩放时回调最新的内容视口矩形。 */
+  onViewportChange?: (viewport: Rectangle) => void
 }
 
 /** 渲染器当前命中与输入占用状态；字段由所属窗口桥校验。 */
@@ -62,6 +82,12 @@ export interface PetWindowHandle {
   setFullscreenSuppressed(suppressed: boolean): boolean
   /** 启用或关闭前景窗口守护；启用时若前景应用遮挡/重叠则暂停周期性置顶重申并柔和让出。 */
   setWindowSupervisor?(enabled: boolean): boolean
+  /** Skydive 活跃期进入被动穿透模式：锁定穿透、暂停置顶重申与前景守护，并禁止抢占焦点。 */
+  setSkydivePassive(passive: boolean): boolean
+  /** 紧急隐藏（panic-hide）期间释放穿透与焦点热区并暂停命中轮询，解除后恢复。 */
+  setPanicHidden?(hidden: boolean): boolean
+  /** 按需开启或关闭系统截屏与录屏排除；仅在 Skydive 活跃或被动穿透期间启用。 */
+  setCaptureExcluded?(excluded: boolean): boolean
 }
 
 /**
@@ -81,14 +107,17 @@ const EXTERNAL_DRAG_MAGNET_MARGIN = 20
 const EXTERNAL_DRAG_LEASE_MS = 1000
 const POINTER_INTERVAL_MS = 60
 const OVERLAY_OUTSIDE_MS = 120
+const OVERLAY_CORRIDOR_MAX_SPAN = 16
 const TOPMOST_REASSERT_MS = 5000
 const WINDOW_SUPERVISOR_POLL_MS = 250
-const VK_LBUTTON = 0x01
 
 let cachedWin32ButtonProbe: (() => boolean) | null | undefined
 let customExternalDragProbe: (() => boolean) | undefined
 
-let cachedWin32ForegroundProbe: ((selfWindow: BrowserWindow) => ForegroundWindowInfo | null) | null | undefined
+let cachedWin32ForegroundProbe:
+  | ((selfWindow: BrowserWindow, extraExcludedHandle?: (hwnd: bigint) => boolean) => ForegroundWindowInfo | null)
+  | null
+  | undefined
 let customForegroundWindowProbe: (() => ForegroundWindowInfo | null) | undefined
 
 /** 注入或清除外拖鼠标按键探测钩子（仅供确定性单测验证磁吸穿透恢复，生产默认走 Win32 GetAsyncKeyState）。 */
@@ -101,102 +130,24 @@ export function setForegroundWindowProbeForTest(probe?: () => ForegroundWindowIn
   customForegroundWindowProbe = probe
 }
 
-function readSelfWindowHandle(window: BrowserWindow): bigint | undefined {
-  if (typeof window.getNativeWindowHandle !== 'function') return undefined
-  try {
-    const buf = window.getNativeWindowHandle()
-    if (!Buffer.isBuffer(buf)) return undefined
-    if (buf.byteLength >= 8) return buf.readBigUInt64LE(0)
-    if (buf.byteLength >= 4) return BigInt(buf.readUInt32LE(0))
-  } catch {
-    return undefined
-  }
-  return undefined
-}
-
-/** Minimal Electron `screen` DPI conversion surface used to map Win32 physical pixel rects into DIPs. */
-export interface PhysicalToDipScreenApi {
-  readonly screenToDipPoint?: (point: { x: number; y: number }) => { x: number; y: number }
-  readonly screenToDipRect?: (window: BrowserWindow | null, rect: Rectangle) => Rectangle
-}
-
-function hasFiniteNumbers(value: unknown, keys: readonly string[]): boolean {
-  if (value === null || typeof value !== 'object') return false
-  return keys.every((key) => {
-    const field: unknown = Reflect.get(value, key)
-    return typeof field === 'number' && Number.isFinite(field)
-  })
-}
-
-const isFinitePoint = (value: unknown): value is { x: number; y: number } => hasFiniteNumbers(value, ['x', 'y'])
-const isFiniteRect = (value: unknown): value is Rectangle => hasFiniteNumbers(value, ['x', 'y', 'width', 'height'])
-
-/**
- * Convert a Win32 physical-pixel bounding box `(left, top, right, bottom)` into Electron DIP coordinates.
- * Prefers per-corner `screenToDipPoint` so mixed-DPI multi-monitor foreground windows use the scale factor
- * of the monitor they actually occupy instead of the primary monitor, falling back to `screenToDipRect(win, rect)`.
- */
-export function convertPhysicalRectToDip(
-  physical: { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number },
-  screenApi: PhysicalToDipScreenApi,
-  win: BrowserWindow | null,
-): Rectangle {
-  const rect: Rectangle = {
-    x: physical.left,
-    y: physical.top,
-    width: Math.max(0, physical.right - physical.left),
-    height: Math.max(0, physical.bottom - physical.top),
-  }
-  if (typeof screenApi.screenToDipPoint === 'function') {
-    try {
-      const topLeft: unknown = screenApi.screenToDipPoint({ x: physical.left, y: physical.top })
-      const bottomRight: unknown = screenApi.screenToDipPoint({ x: physical.right, y: physical.bottom })
-      if (isFinitePoint(topLeft) && isFinitePoint(bottomRight)) {
-        return {
-          x: topLeft.x,
-          y: topLeft.y,
-          width: Math.max(0, bottomRight.x - topLeft.x),
-          height: Math.max(0, bottomRight.y - topLeft.y),
-        }
-      }
-    } catch (error: unknown) {
-      reportDesktopMainFallback('pet-window-dip-point', error, true)
+function readForegroundWindowInfo(
+  selfWindow: BrowserWindow,
+  isExcludedHandle?: (hwnd: bigint) => boolean,
+): ForegroundWindowInfo | null {
+  if (customForegroundWindowProbe !== undefined) {
+    const info = customForegroundWindowProbe()
+    if (info !== null && info.hwnd !== undefined && isExcludedHandle?.(info.hwnd) === true) {
+      return { isSelf: true, rect: { x: 0, y: 0, width: 0, height: 0 }, isZoomed: false, title: '' }
     }
+    return info
   }
-  if (typeof screenApi.screenToDipRect === 'function') {
-    try {
-      const converted: unknown = screenApi.screenToDipRect(win, rect)
-      if (isFiniteRect(converted)) {
-        return { x: converted.x, y: converted.y, width: converted.width, height: converted.height }
-      }
-    } catch (error: unknown) {
-      reportDesktopMainFallback('pet-window-dip-rect', error, true)
-    }
-  }
-  return rect
-}
-
-function readForegroundWindowInfo(selfWindow: BrowserWindow): ForegroundWindowInfo | null {
-  if (customForegroundWindowProbe !== undefined) return customForegroundWindowProbe()
   if (process.env.VITEST !== undefined || process.platform !== 'win32') return null
   if (cachedWin32ForegroundProbe === undefined) {
     try {
-      const koffi = loadWin32Koffi()
-      const user32 = koffi.load('user32.dll')
-      cachedWin32ForegroundProbe = createWin32ForegroundProbe(
-        {
-          getForegroundWindow: user32.func('void * __stdcall GetForegroundWindow()'),
-          getWindowRect: user32.func('bool __stdcall GetWindowRect(void *hWnd, _Out_ int32_t *lpRect)') as (
-            hwnd: unknown, rect: Int32Array,
-          ) => boolean,
-          isZoomed: user32.func('bool __stdcall IsZoomed(void *hWnd)') as (hwnd: unknown) => boolean,
-          getWindowTextW: user32.func(
-            'int __stdcall GetWindowTextW(void *hWnd, _Out_ uint16_t *lpString, int nMaxCount)',
-          ) as (hwnd: unknown, buf: Uint16Array, maxCount: number) => number,
-          ...(typeof koffi.address === 'function' ? { addressOf: koffi.address.bind(koffi) } : {}),
-        },
+      cachedWin32ForegroundProbe = createSystemWin32ForegroundProbe(
+        loadWin32Koffi,
         (physical, win) => convertPhysicalRectToDip(physical, screen, win),
-        readSelfWindowHandle,
+        readNativeWindowHandle,
       )
     } catch {
       cachedWin32ForegroundProbe = null
@@ -204,40 +155,20 @@ function readForegroundWindowInfo(selfWindow: BrowserWindow): ForegroundWindowIn
   }
   if (cachedWin32ForegroundProbe === null) return null
   try {
-    return cachedWin32ForegroundProbe(selfWindow)
+    return cachedWin32ForegroundProbe(selfWindow, isExcludedHandle)
   } catch {
     return null
   }
-}
-
-function doesForegroundWindowOverlap(info: ForegroundWindowInfo | null, petBounds: Rectangle): boolean {
-  if (info === null || info.isSelf === true || info.rect.width <= 0 || info.rect.height <= 0) return false
-  const trimmedTitle = info.title.trim()
-  if (trimmedTitle === '' || trimmedTitle === 'Program Manager') return false
-  return info.rect.x < petBounds.x + petBounds.width
-    && info.rect.x + info.rect.width > petBounds.x
-    && info.rect.y < petBounds.y + petBounds.height
-    && info.rect.y + info.rect.height > petBounds.y
 }
 
 function isExternalDragButtonDown(): boolean {
   if (customExternalDragProbe !== undefined) return customExternalDragProbe()
   if (process.env.VITEST !== undefined || process.platform !== 'win32') return false
   if (cachedWin32ButtonProbe === undefined) {
-    try {
-      const user32 = loadWin32Koffi().load('user32.dll')
-      const getAsyncKeyState = user32.func('short __stdcall GetAsyncKeyState(int vKey)') as (vKey: number) => number
-      cachedWin32ButtonProbe = () => (getAsyncKeyState(VK_LBUTTON) & 0x8000) !== 0
-    } catch {
-      cachedWin32ButtonProbe = null
-    }
+    try { cachedWin32ButtonProbe = createExternalDragButtonProbe(loadWin32Koffi) } catch { cachedWin32ButtonProbe = null }
   }
   if (cachedWin32ButtonProbe === null) return false
-  try {
-    return cachedWin32ButtonProbe()
-  } catch {
-    return false
-  }
+  try { return cachedWin32ButtonProbe() } catch { return false }
 }
 
 interface ScheduledPointerWindow {
@@ -373,18 +304,20 @@ function constrainBounds(requested: Rectangle, sizePercent: number | undefined, 
   }
 }
 
-/** 透明余量可探出屏幕；屏幕内尽量容纳完整工作区，同时保证宠物锚点处于内容区。 */
+function viewportSizeFor(bounds: Rectangle, area: Rectangle): { width: number; height: number } {
+  return {
+    width: Math.min(bounds.width + VIEWPORT_HORIZONTAL_MARGIN * 2, Math.max(area.width, bounds.width)),
+    height: Math.min(bounds.height + VIEWPORT_VERTICAL_MARGIN * 2, Math.max(area.height, bounds.height)),
+  }
+}
+
+/** 透明余量贴合目标工作区且不超出显示器尺寸，避免 Win32 顶底裁切；宠物锚点越界时同步跟随。 */
 function viewportFor(bounds: Rectangle, targetArea?: Rectangle): Rectangle {
   assertBounds(bounds)
   const area = targetArea ?? resolveTargetWorkArea(bounds)
   assertBounds(area)
-  const width = bounds.width + VIEWPORT_HORIZONTAL_MARGIN * 2
-  const height = bounds.height + VIEWPORT_VERTICAL_MARGIN * 2
+  const { width, height } = viewportSizeFor(bounds, area)
   const position = (start: number, size: number, windowSize: number, areaStart: number, areaSize: number, margin: number): number => {
-    if (windowSize >= areaSize) {
-      const centered = Math.round(areaStart + (areaSize - windowSize) / 2)
-      return Math.max(start + size - windowSize, Math.min(centered, start))
-    }
     const opposite = areaStart + areaSize - windowSize
     const fitted = Math.max(Math.min(areaStart, opposite), Math.min(start - margin, Math.max(areaStart, opposite)))
     return Math.max(start + size - windowSize, Math.min(fitted, start))
@@ -435,6 +368,9 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     skipTaskbar: true,
     show: false,
     resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
     hasShadow: false,
     focusable: false,
     webPreferences: {
@@ -448,11 +384,14 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       spellcheck: false,
     },
   })
-  // Exclude the transparent pet overlay from OS screen captures & WebRTC video so it never occludes user apps.
-  excludeWindowFromCapture(window, { enabled: true })
   let disposed = false
+  let allowNativeClose = false
   let wantsVisible = true
   let fullscreenSuppressed = false
+  let skydivePassive = false
+  let panicHidden = false
+  const inputSuppressed = (): boolean => skydivePassive || panicHidden
+  let captureExcluded = false
   let windowSupervisorEnabled = options.windowSupervisor === true
   let windowSupervisorYielded = false
   let loaded = false
@@ -464,7 +403,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   let lastSupervisorPollMs = 0
 
   const reassertTopmost = (): void => {
-    if (!alive() || fullscreenSuppressed || windowSupervisorYielded) return
+    if (!alive() || fullscreenSuppressed || inputSuppressed() || windowSupervisorYielded) return
     window.setAlwaysOnTop(true, process.platform === 'darwin' ? 'floating' : 'screen-saver')
     lastTopmostAssertMs = Date.now()
   }
@@ -472,11 +411,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   const restoreSupervisorTopmost = (): void => {
     if (!windowSupervisorYielded) return
     windowSupervisorYielded = false
-    if (!fullscreenSuppressed && window.isVisible()) reassertTopmost()
+    if (!fullscreenSuppressed && !inputSuppressed() && window.isVisible()) reassertTopmost()
   }
 
   const syncWindowSupervisor = (force = false): boolean => {
-    if (!alive()) return false
+    if (!alive() || inputSuppressed()) return windowSupervisorYielded
     const canEvaluate = windowSupervisorEnabled && wantsVisible && !fullscreenSuppressed
       && window.isVisible() && !inputState.dragging && !inputState.menuOpen && inputState.panelOpen !== true
     if (!canEvaluate) {
@@ -488,7 +427,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       return windowSupervisorYielded
     }
     lastSupervisorPollMs = now
-    if (doesForegroundWindowOverlap(readForegroundWindowInfo(window), bounds)) {
+    if (doesForegroundWindowOverlap(readForegroundWindowInfo(window, options.isExcludedForegroundHandle), bounds)) {
       if (!windowSupervisorYielded) {
         windowSupervisorYielded = true
         if (typeof window.setAlwaysOnTop === 'function') window.setAlwaysOnTop(false)
@@ -498,6 +437,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     restoreSupervisorTopmost()
     return false
   }
+  applyWin32ToolWindowStyle(window)
   reassertTopmost()
 
   const applyInput = (interactive: boolean): void => {
@@ -506,11 +446,18 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     window.setIgnoreMouseEvents(!interactive, { forward: true })
   }
 
+  const syncFocusable = (needsFocus: boolean): void => {
+    if (needsFocus === focusable) return
+    focusable = needsFocus
+    if (typeof window.setFocusable === 'function') window.setFocusable(needsFocus)
+    if (!needsFocus && window.isVisible()) reassertTopmost()
+  }
+
   const contains = (rectangle: Rectangle, x: number, y: number): boolean =>
     x >= rectangle.x && x < rectangle.x + rectangle.width && y >= rectangle.y && y < rectangle.y + rectangle.height
 
   let overlayOutsideSince: number | undefined
-  let overlayCancelled = false
+  let overlayCancelled: 'none' | 'menu' | 'all' = 'none'
   let externalDragStartedAt: number | undefined
   let externalDragTimedOut = false
   let lastCursorScreen: { x: number; y: number } | undefined
@@ -521,7 +468,7 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     const onGaze = options.onCursorGaze
     if (onGaze === undefined || !Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return
     const minimized = typeof window.isMinimized === 'function' && window.isMinimized()
-    if (!wantsVisible || !window.isVisible() || inputState.dragging || minimized || fullscreenSuppressed) {
+    if (!wantsVisible || !window.isVisible() || inputState.dragging || minimized || fullscreenSuppressed || inputSuppressed()) {
       lastCursorScreen = { x: cursor.x, y: cursor.y }
       lastEmittedGaze = undefined
       return
@@ -550,15 +497,23 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     onGaze({ nx, ny })
   }
 
-  const cancelOverlay = (): void => {
-    if (overlayCancelled || !inputState.menuOpen || !alive()) return
-    overlayCancelled = true
+  const cancelOverlay = (includePanel = false): void => {
+    const hasOverlay = inputState.menuOpen || (includePanel && inputState.panelOpen === true)
+    const alreadyCancelled = includePanel ? overlayCancelled === 'all' : overlayCancelled !== 'none'
+    if (alreadyCancelled || !hasOverlay || !alive()) return
+    overlayCancelled = includePanel ? 'all' : 'menu'
+    const message: PetDesktopMessage = includePanel ? { type: 'overlay-cancel', includePanel: true } : { type: 'overlay-cancel' }
     runDesktopTeardown('pet-window-overlay-cancel', () => {
-      window.webContents.send(PET_IPC.message, { type: 'overlay-cancel' } satisfies PetDesktopMessage)
+      window.webContents.send(PET_IPC.message, message)
     })
   }
 
+  const rectsEqual = (a: Rectangle | undefined, b: Rectangle): boolean => (
+    a !== undefined && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+  )
   let cachedViewport: Rectangle | undefined
+  let lastNotifiedViewport: Rectangle = { ...initialViewport }
+  let applyingBounds = false
   let inputSyncRevision = 0
   let lastSyncedInputRevision = -1
   let lastPolledCursorX = Number.NaN
@@ -568,10 +523,30 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     cachedViewport = undefined
     inputSyncRevision += 1
   }
-  const readCachedViewport = (): Rectangle => (cachedViewport ??= window.getContentBounds())
+  const readCachedViewport = (): Rectangle => {
+    if (cachedViewport === undefined) {
+      cachedViewport = window.getContentBounds()
+      lastNotifiedViewport = cachedViewport
+    }
+    return cachedViewport
+  }
+  const onNativeGeometryChange = (): void => {
+    const previous = cachedViewport ?? lastNotifiedViewport
+    invalidateViewport()
+    if (applyingBounds || !alive()) return
+    const next = readCachedViewport()
+    if (rectsEqual(previous, next)) return
+    lastNotifiedViewport = next
+    options.onViewportChange?.({ ...next })
+  }
 
   const syncInput = (): void => {
     if (!alive()) return
+    if (inputSuppressed()) {
+      externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined
+      applyInput(false)
+      return
+    }
     if (inputState.dragging) {
       lastPolledCursorX = Number.NaN; lastPolledCursorY = Number.NaN
       externalDragStartedAt = undefined; externalDragTimedOut = false
@@ -589,18 +564,24 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     const localX = cursor.x - viewport.x
     const localY = cursor.y - viewport.y
     const hasRegions = inputState.body !== undefined || inputState.rects !== undefined
+    const hasBody = !hasRegions || inputState.body !== undefined
     const bodyLeft = inputState.body !== undefined ? inputState.body.x : bounds.x + bounds.width * BODY_LEFT
     const bodyRight = inputState.body !== undefined ? inputState.body.x + inputState.body.width : bounds.x + bounds.width * BODY_RIGHT
     const bodyTop = inputState.body !== undefined ? inputState.body.y : bounds.y + bounds.height * BODY_TOP
     const bodyBottom = inputState.body !== undefined ? inputState.body.y + inputState.body.height : bounds.y + bounds.height * BODY_BOTTOM
     const probeX = inputState.body !== undefined ? localX : cursor.x
     const probeY = inputState.body !== undefined ? localY : cursor.y
-    const bodyHit = probeX >= bodyLeft && probeX < bodyRight && probeY >= bodyTop && probeY < bodyBottom
+    const bodyHit = hasBody && probeX >= bodyLeft && probeX < bodyRight && probeY >= bodyTop && probeY < bodyBottom
     const regionHit = bodyHit || (inputState.rects?.some(rectangle => contains(rectangle, localX, localY)) ?? false)
     const baseAccepts = hasRegions ? regionHit : inputState.interactive || inputState.menuOpen || bodyHit
+    const overlayHit = inputState.overlayRects?.some(rectangle => contains(rectangle, localX, localY)) ?? false
+    const corridorHit = inputState.menuOpen && (inputState.overlayRects?.some(
+      rectangle => (rectangle.width <= OVERLAY_CORRIDOR_MAX_SPAN || rectangle.height <= OVERLAY_CORRIDOR_MAX_SPAN)
+        && contains(rectangle, localX, localY),
+    ) ?? false)
 
     let externalDragAccepts = false
-    const inMagnetZone = probeX >= bodyLeft - EXTERNAL_DRAG_MAGNET_MARGIN
+    const inMagnetZone = hasBody && probeX >= bodyLeft - EXTERNAL_DRAG_MAGNET_MARGIN
       && probeX < bodyRight + EXTERNAL_DRAG_MAGNET_MARGIN
       && probeY >= bodyTop - EXTERNAL_DRAG_MAGNET_MARGIN
       && probeY < bodyBottom + EXTERNAL_DRAG_MAGNET_MARGIN
@@ -612,21 +593,20 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (!buttonDown) {
       externalDragStartedAt = undefined
       externalDragTimedOut = false
-    } else if (!baseAccepts && !externalDragTimedOut) {
+    } else if (!baseAccepts && !corridorHit && !externalDragTimedOut) {
       const now = Date.now()
       externalDragStartedAt ??= now
       if (now - externalDragStartedAt < EXTERNAL_DRAG_LEASE_MS) externalDragAccepts = true
       else externalDragTimedOut = true
     }
 
-    applyInput(baseAccepts || externalDragAccepts)
+    applyInput(baseAccepts || externalDragAccepts || corridorHit)
     emitCursorGazeIfMoved(cursor)
 
     if (!inputState.menuOpen || !window.isVisible()) {
       overlayOutsideSince = undefined
       return
     }
-    const overlayHit = inputState.overlayRects?.some(rectangle => contains(rectangle, localX, localY)) ?? false
     const inside = hasRegions || inputState.overlayRects !== undefined
       ? regionHit || overlayHit : contains(viewport, cursor.x, cursor.y)
     if (inside) overlayOutsideSince = undefined
@@ -636,12 +616,12 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
 
   const pointerEntry: ScheduledPointerWindow = {
     ownerSetInterval: globalThis.setInterval,
-    isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && window.isVisible(),
+    isEligible: () => alive() && wantsVisible && !fullscreenSuppressed && !inputSuppressed() && window.isVisible(),
     tick: () => {
       syncInput()
       const yielded = syncWindowSupervisor()
       const elapsed = Date.now() - lastTopmostAssertMs
-      if (alive() && wantsVisible && !fullscreenSuppressed && !yielded && window.isVisible()
+      if (alive() && wantsVisible && !fullscreenSuppressed && !inputSuppressed() && !yielded && window.isVisible()
         && (elapsed < 0 || elapsed >= TOPMOST_REASSERT_MS)) {
         reassertTopmost()
       }
@@ -654,7 +634,9 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   }
   const visibilityRequested = (): boolean => wantsVisible
   const showIfReady = (): void => {
-    if (alive() && loaded && wantsVisible && !window.isVisible()) {
+    const minimized = typeof window.isMinimized === 'function' && window.isMinimized()
+    if (alive() && loaded && wantsVisible && (!window.isVisible() || minimized)) {
+      if (minimized && typeof window.restore === 'function') window.restore()
       window.showInactive()
       syncPointerSchedule()
       syncInput()
@@ -663,6 +645,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   }
   const onReady = (): void => { loaded = true; showIfReady() }
   const onBlur = (): void => { cancelOverlay() }
+  const onClose = (event: { preventDefault(): void }): void => {
+    if (allowNativeClose || disposed) return
+    event.preventDefault()
+    cancelOverlay(true)
+  }
   const preventNavigation = (event: { preventDefault(): void }): void => { event.preventDefault() }
   const petContents = window.webContents
   const onShow = (): void => { invalidateViewport(); syncPointerSchedule() }
@@ -678,9 +665,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         window.removeListener('ready-to-show', onReady)
         window.removeListener('show', onShow)
         window.removeListener('hide', syncPointerSchedule)
-        window.removeListener('move', invalidateViewport)
-        window.removeListener('resize', invalidateViewport)
+        window.removeListener('move', onNativeGeometryChange)
+        window.removeListener('resize', onNativeGeometryChange)
         window.removeListener('blur', onBlur)
+        window.removeListener('close', onClose)
         window.removeListener('closed', cleanup)
       })
     }
@@ -696,9 +684,10 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
   window.once('ready-to-show', onReady)
   window.on('show', onShow)
   window.on('hide', syncPointerSchedule)
-  window.on('move', invalidateViewport)
-  window.on('resize', invalidateViewport)
+  window.on('move', onNativeGeometryChange)
+  window.on('resize', onNativeGeometryChange)
   window.on('blur', onBlur)
+  window.on('close', onClose)
   window.once('closed', cleanup)
   petContents.on('will-navigate', preventNavigation)
   petContents.on('will-frame-navigate', preventNavigation)
@@ -719,34 +708,47 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     if (!alive()) return false
     assertBounds(effective)
     const currentViewport = readCachedViewport()
-    const expectedWidth = effective.width + VIEWPORT_HORIZONTAL_MARGIN * 2
-    const expectedHeight = effective.height + VIEWPORT_VERTICAL_MARGIN * 2
-    const sizeTolerance = expectedWidth === lastViewportTarget.width && expectedHeight === lastViewportTarget.height
+    const area = targetArea ?? resolveTargetWorkArea(effective)
+    assertBounds(area)
+    const expectedSize = viewportSizeFor(effective, area)
+    const sizeTolerance = expectedSize.width === lastViewportTarget.width && expectedSize.height === lastViewportTarget.height
       ? VIEWPORT_DPI_TOLERANCE : 0
-    const sameSize = Math.abs(currentViewport.width - expectedWidth) <= sizeTolerance
-      && Math.abs(currentViewport.height - expectedHeight) <= sizeTolerance
+    const sameSize = Math.abs(currentViewport.width - expectedSize.width) <= sizeTolerance
+      && Math.abs(currentViewport.height - expectedSize.height) <= sizeTolerance
     const padX = Math.min(48, Math.max(0, Math.floor((currentViewport.width - effective.width) / 4)))
     const padY = Math.min(48, Math.max(0, Math.floor((currentViewport.height - effective.height) / 4)))
+    const leftPad = currentViewport.x > area.x + VIEWPORT_DPI_TOLERANCE ? padX : 0
+    const rightPad = currentViewport.x + currentViewport.width < area.x + area.width - VIEWPORT_DPI_TOLERANCE ? padX : 0
+    const topPad = currentViewport.y > area.y + VIEWPORT_DPI_TOLERANCE ? padY : 0
+    const bottomPad = currentViewport.y + currentViewport.height < area.y + area.height - VIEWPORT_DPI_TOLERANCE ? padY : 0
     const keepViewport = allowHysteresis && sameSize
-      && effective.x >= currentViewport.x + padX && effective.x + effective.width <= currentViewport.x + currentViewport.width - padX
-      && effective.y >= currentViewport.y + padY && effective.y + effective.height <= currentViewport.y + currentViewport.height - padY
+      && effective.x >= currentViewport.x + leftPad
+      && effective.x + effective.width <= currentViewport.x + currentViewport.width - rightPad
+      && effective.y >= currentViewport.y + topPad
+      && effective.y + effective.height <= currentViewport.y + currentViewport.height - bottomPad
     if (!keepViewport) {
-      const viewport = viewportFor(effective, targetArea)
+      const viewport = viewportFor(effective, area)
       const posTolerance = allowHysteresis && sameSize ? VIEWPORT_DPI_TOLERANCE : 0
       const samePos = Math.abs(currentViewport.x - viewport.x) <= posTolerance
         && Math.abs(currentViewport.y - viewport.y) <= posTolerance
       if (!samePos || !sameSize) {
-        if (sameSize && typeof window.setPosition === 'function') window.setPosition(viewport.x, viewport.y)
-        else window.setBounds(viewport)
-        if (typeof window.getBounds === 'function') {
-          const applied = window.getBounds()
-          if (Math.abs(applied.x - viewport.x) > VIEWPORT_DPI_TOLERANCE
-            || Math.abs(applied.y - viewport.y) > VIEWPORT_DPI_TOLERANCE
-            || Math.abs(applied.width - viewport.width) > VIEWPORT_DPI_TOLERANCE
-            || Math.abs(applied.height - viewport.height) > VIEWPORT_DPI_TOLERANCE) window.setBounds(viewport)
+        applyingBounds = true
+        try {
+          if (sameSize && typeof window.setPosition === 'function') window.setPosition(viewport.x, viewport.y)
+          else window.setBounds(viewport)
+          if (typeof window.getContentBounds === 'function') {
+            const applied = window.getContentBounds()
+            if (Math.abs(applied.x - viewport.x) > VIEWPORT_DPI_TOLERANCE
+              || Math.abs(applied.y - viewport.y) > VIEWPORT_DPI_TOLERANCE
+              || Math.abs(applied.width - viewport.width) > VIEWPORT_DPI_TOLERANCE
+              || Math.abs(applied.height - viewport.height) > VIEWPORT_DPI_TOLERANCE) window.setBounds(viewport)
+          }
+          lastViewportTarget = { width: viewport.width, height: viewport.height }
+          invalidateViewport()
+          lastNotifiedViewport = readCachedViewport()
+        } finally {
+          applyingBounds = false
         }
-        lastViewportTarget = { width: viewport.width, height: viewport.height }
-        invalidateViewport()
       }
     }
     const boundsChanged = bounds.x !== effective.x || bounds.y !== effective.y
@@ -764,13 +766,35 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
     return true
   }
 
+  const syncInputSuppression = (wasSuppressed: boolean): void => {
+    const suppressed = inputSuppressed()
+    if (suppressed === wasSuppressed) return
+    if (suppressed) {
+      if (inputState.menuOpen || inputState.panelOpen === true) { overlayCancelled = 'none'; cancelOverlay(true) }
+      syncFocusable(false)
+      externalDragStartedAt = undefined; externalDragTimedOut = false; overlayOutsideSince = undefined
+      lastCursorScreen = undefined; lastEmittedGaze = undefined
+      applyInput(false); syncPointerSchedule()
+    } else {
+      overlayCancelled = 'none'; syncFocusable(inputState.menuOpen || inputState.panelOpen === true)
+      inputSyncRevision += 1; syncPointerSchedule()
+      if (window.isVisible()) { syncInput(); if (!syncWindowSupervisor(true)) reassertTopmost() }
+    }
+  }
+
   return {
     window,
     ready,
     show: () => runWindowAction(() => { wantsVisible = true; showIfReady() }),
     hide: () => runWindowAction(() => { wantsVisible = false; window.hide() }),
-    close: () => runWindowAction(() => { window.close() }),
-    destroy: () => runWindowAction(() => { window.destroy() }),
+    close: () => runWindowAction(() => {
+      allowNativeClose = true
+      try { window.close() } finally { allowNativeClose = false }
+    }),
+    destroy: () => runWindowAction(() => {
+      allowNativeClose = true
+      try { window.destroy() } finally { allowNativeClose = false }
+    }),
     dispose: () => {
       if (disposed) return
       cleanup()
@@ -804,9 +828,11 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       if (fullscreenSuppressed === suppressed) return true
       fullscreenSuppressed = suppressed
       if (suppressed) {
+        cancelOverlay()
         if (typeof window.setAlwaysOnTop === 'function') window.setAlwaysOnTop(false)
         syncPointerSchedule()
       } else {
+        inputSyncRevision += 1
         syncPointerSchedule()
         if (window.isVisible()) {
           syncInput()
@@ -822,6 +848,21 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
       else syncWindowSupervisor(true)
       return true
     },
+    setSkydivePassive: (passive) => {
+      if (!alive() || typeof passive !== 'boolean') return false
+      const was = inputSuppressed(); skydivePassive = passive; syncInputSuppression(was); return true
+    },
+    setPanicHidden: (hidden) => {
+      if (!alive() || typeof hidden !== 'boolean') return false
+      const was = inputSuppressed(); panicHidden = hidden; syncInputSuppression(was); return true
+    },
+    setCaptureExcluded: (excluded) => {
+      if (!alive() || typeof excluded !== 'boolean') return false
+      if (captureExcluded === excluded) return true
+      const applied = excludeWindowFromCapture(window, { enabled: excluded })
+      if (applied) captureExcluded = excluded
+      return applied
+    },
     setInputState: (state) => {
       if (!alive()) return false
       if (![state.interactive, state.dragging, state.menuOpen].every(value => typeof value === 'boolean')
@@ -829,16 +870,19 @@ export function createPetWindow(options: PetWindowOptions): PetWindowHandle {
         throw new TypeError('Pet window interaction flags must be booleans')
       }
       const wasOverlay = inputState.menuOpen
-      const openedEditor = state.panelOpen === true && inputState.panelOpen !== true
+      const wasPanel = inputState.panelOpen === true
+      const wasDragging = inputState.dragging
+      const openedEditor = state.panelOpen === true && !wasPanel
+      const supervisorStateChanged = state.dragging !== wasDragging
+        || state.menuOpen !== wasOverlay
+        || (state.panelOpen === true) !== wasPanel
       inputState = { ...state }
       inputSyncRevision += 1
-      if (state.menuOpen !== wasOverlay) { overlayOutsideSince = undefined; overlayCancelled = false }
-      const needsFocus = state.menuOpen || state.panelOpen === true
-      if (needsFocus !== focusable) {
-        focusable = needsFocus
-        if (typeof window.setFocusable === 'function') window.setFocusable(needsFocus)
-      }
-      if ((openedEditor || (state.menuOpen && !wasOverlay)) && typeof window.focus === 'function') window.focus()
+      if (state.menuOpen !== wasOverlay) { overlayOutsideSince = undefined; overlayCancelled = 'none' }
+      else if ((state.panelOpen === true) !== wasPanel) { overlayCancelled = 'none' }
+      if (supervisorStateChanged) syncWindowSupervisor(true)
+      syncFocusable(!inputSuppressed() && (state.menuOpen || state.panelOpen === true))
+      if (!inputSuppressed() && (openedEditor || (state.menuOpen && !wasOverlay)) && typeof window.focus === 'function') window.focus()
       syncPointerSchedule()
       syncInput()
       return true

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,7 +8,7 @@ import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { AttentionGate } from '../../companion/src/attention-gate.ts'
+import { AttentionGate } from '../../companion/src/attention-arbiter.ts'
 import * as petPlugin from '../src/index.ts'
 import {
   buildUnifiedProspectiveIntents,
@@ -435,31 +435,40 @@ describe('Pro-Memory unified prospective intents & proactive feedback self-calib
     expect(gate.getAmbientCalibration('ambient-checkin').dismissed).toBe(1)
     engine.dispose()
 
-    // 4. Host avenlo-pet plugin readAttentionGate() forwards hydrateAmbientCalibration on startup
+    // 4. Host avenlo-pet plugin forwards hydrateAmbientCalibration on startup from avenlo-core.sqlite
+    const { closeAllPetCoreDbs, openPetCoreDb } = await import('../src/core-db-client.ts')
     const home = await mkdtemp(join(tmpdir(), 'avenlo-pet-gate-bridge-'))
     proMemoryCleanups.push(async () => {
+      closeAllPetCoreDbs()
       if (!resolve(home).startsWith(resolve(tmpdir()) + sep + 'avenlo-pet-gate-bridge-')) {
         throw new Error('unexpected cleanup path')
       }
       await rm(home, { recursive: true, force: true })
     })
     vi.stubEnv('DSH_HOME', home)
-    const petDir = join(home, 'avenlo', 'pet')
-    await mkdir(petDir, { recursive: true })
-    await writeFile(join(petDir, 'proactive-feedback.json'), JSON.stringify({
-      version: 1,
-      calibration: [{
-        kind: 'ambient-checkin',
-        cooldownMultiplier: 2.25,
-        consecutiveNegative: 2,
-        positiveStreak: 0,
-        replied: 0,
-        dismissed: 2,
-        ignored: 0,
-        silencedAfter: 0,
-      }],
-      retiredIntentIds: [],
-    }), 'utf8')
+    const coreDbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    const seededDb = openPetCoreDb(coreDbPath)
+    seededDb.withImmediateTx((tx) => {
+      tx.prepare(
+        `INSERT INTO pet_proactive_feedback (singleton, payload_json, updated_at)
+         VALUES (1, ?, ?)
+         ON CONFLICT(singleton) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at`,
+      ).run(JSON.stringify({
+        version: 1,
+        calibration: [{
+          kind: 'ambient-checkin',
+          cooldownMultiplier: 2.25,
+          consecutiveNegative: 2,
+          positiveStreak: 0,
+          replied: 0,
+          dismissed: 2,
+          ignored: 0,
+          silencedAfter: 0,
+        }],
+        retiredIntentIds: [],
+      }), Date.now())
+    })
+    seededDb.close()
 
     const ctx = new Context()
     proMemoryCleanups.push(() => ctx.fiber.dispose())

@@ -3,41 +3,17 @@ import { closeAudioContext, shortTraceCallId } from './audio-utils.js'
 import { prepareAliyunCapture, type PreparedCapture } from './capture-prepare.js'
 import { MicrophoneAccessError } from './microphone-error.js'
 import { DEFAULT_LIVE_VOICE, type LiveVoice, resolveLiveVoice } from '../voices.js'
+import { isLiveClientErrorCode, type LiveClientErrorCode, type LiveFailureKind, type VoiceProviderKind } from '../kinds.js'
+import { liveFailureKind, LiveVoiceStopFence, loadVoice, statusFetchFailure } from './session-helpers.js'
 import {
-  isLiveClientErrorCode,
-  type LiveClientErrorCode,
-  type LiveFailureKind,
-  type VoiceProviderKind,
-} from '../kinds.js'
-import {
-  liveFailureKind,
-  LiveVoiceStopFence,
-  loadVoice,
-  statusFetchFailure,
-} from './session-helpers.js'
-import {
-  callOwnerOf,
-  chooseStoredVoice,
-  LiveVoiceOwnerBase,
-  storedLiveVoice,
-  subscribeStoredVoice,
-  type CallLaunchIntent,
-  type LiveVoiceActivity,
+  callOwnerOf, chooseStoredVoice, isConversationCallOwner, LiveVoiceOwnerBase, storedLiveVoice,
+  subscribeStoredVoice, type CallLaunchIntent, type LiveCallOwner, type LiveVoiceActivity,
 } from './owner.js'
 import type { LiveUsageMetric, LiveUsageSource } from '../protocol.js'
 import {
-  cancelLiveSpeech,
-  fetchLiveStatus,
-  LiveCallError,
-  startLiveCall,
-  stopLiveCallConfirmed,
-  stopLiveSessionConfirmed,
-  subscribeLiveEvents,
-  type LiveCallResponse,
-  type LiveCallTransport,
-  type LiveStatus,
-  type LiveUiEvent,
-  type LiveVideoTelemetry,
+  cancelLiveSpeech, fetchLiveStatus, LiveCallError, startLiveCall, stopLiveCallConfirmed,
+  stopLiveSessionConfirmed, subscribeLiveEvents, type LiveCallResponse, type LiveCallTransport,
+  type LiveStatus, type LiveUiEvent, type LiveVideoTelemetry,
 } from './api.js'
 import { createAliyunPeer } from './aliyun.js'
 import { canUseAliyunWebRtc } from './aliyun-webrtc.js'
@@ -105,6 +81,7 @@ export interface LiveClientState {
   error?: string | undefined
   errorKind?: LiveFailureKind | undefined
   errorCode?: LiveClientErrorCode | undefined
+  errorOwner?: LiveCallOwner | undefined
   mediaWarning?: string | undefined
   usageSource?: LiveUsageSource | undefined
   usageMetrics?: readonly LiveUsageMetric[] | undefined
@@ -122,7 +99,8 @@ export type LiveClientListener = (state: LiveClientState) => void
 /** 拥有同一 Client 中按 Session 唯一的语音会话及其停止门槛。 */
 export class LiveVoiceOwner extends LiveVoiceOwnerBase<LiveClientSession> {
   constructor() {
-    super((sessionId, stopFence, canDial, prepareDial) => new LiveClientSession(sessionId, stopFence, canDial, prepareDial))
+    super((sessionId, stopFence, canDial, prepareDial, releaseDial) =>
+      new LiveClientSession(sessionId, stopFence, canDial, prepareDial, releaseDial))
   }
 }
 
@@ -135,12 +113,14 @@ export class LiveClientSession {
   private unconfirmedToken: string | undefined
   private pendingCall: Promise<LiveCallResponse> | undefined
   private stopAction: (() => Promise<void>) | undefined
+  private readonly lateStops = new Map<string, object>()
   private dialStopMarkedUnknown = false
   private callIntent: CallLaunchIntent = {}
   private lastConfirmedToken: string | undefined
   private phaseBeforeMute: LivePhase | undefined
   private startAbort: AbortController | undefined
   private starting = false
+  private preparingDial = false
   private startGen = 0
   private sessionProofReady = false
   private pendingPhase: LivePhase | undefined
@@ -179,12 +159,13 @@ export class LiveClientSession {
     private readonly sessionId: string,
     private readonly stopFence = new LiveVoiceStopFence(),
     private readonly canDial: (intent: CallLaunchIntent) => boolean = () => true,
-    private readonly prepareDial: (intent: CallLaunchIntent) => Promise<void> | undefined = () => undefined,
+    private readonly prepareDial: (intent: CallLaunchIntent) => Promise<boolean | void> | undefined = () => undefined,
+    private readonly releaseDial: () => void = () => {},
   ) {
     this.unsubscribeVoice = subscribeStoredVoice(() => {
       const next = loadVoice()
       if (next === this.state.voice) return
-      if (this.state.phase !== 'idle' || this.starting) return
+      if (this.state.phase !== 'idle' || this.starting || this.preparingDial) return
       this.patch({ voice: next })
     })
   }
@@ -251,7 +232,8 @@ export class LiveClientSession {
         },
         error: failure.message,
         errorKind: failure.kind,
-        ...pickDefined({ errorCode: failure.code }),
+        errorCode: failure.code,
+        errorOwner: undefined,
       })
     }
   }
@@ -273,7 +255,8 @@ export class LiveClientSession {
 
   async toggle(intent: CallLaunchIntent = {}): Promise<void> {
     if (this.state.phase !== 'idle') {
-      if (!this.ownedBy(intent)) return
+      const shared = isConversationCallOwner(this.callOwner) && isConversationCallOwner(callOwnerOf(intent))
+      if (!this.ownedBy(intent) && !shared) return
       await this.stop()
       return
     }
@@ -297,6 +280,7 @@ export class LiveClientSession {
       error: undefined,
       errorKind: undefined,
       errorCode: undefined,
+      errorOwner: undefined,
       microphoneBlocked: undefined,
     })
   }
@@ -592,25 +576,43 @@ export class LiveClientSession {
   }
 
   async start(intent: CallLaunchIntent = {}): Promise<void> {
-    if (this.disposed || this.state.phase !== 'idle') return
+    if (this.disposed || this.starting || this.preparingDial || this.state.phase !== 'idle') return
+    const requestedOwner = callOwnerOf(intent)
     if (!this.canDial(intent)) {
-      this.patch({ error: '已有通话正在进行，请先在原入口结束通话。', errorKind: 'session', errorCode: 'CALL_BUSY' })
+      this.patch({
+        error: '已有通话正在进行，请先在原入口结束通话。', errorKind: 'session', errorCode: 'CALL_BUSY', errorOwner: requestedOwner,
+      })
       return
     }
+    const prepGen = this.startGen
     const stopPeerPromise = this.prepareDial(intent)
     if (stopPeerPromise !== undefined) {
-      await stopPeerPromise
-      if (!this.canStillStartAfterAwait()) return
+      this.preparingDial = true
+      let admitted: boolean | void
+      try {
+        admitted = await stopPeerPromise
+      } finally {
+        this.preparingDial = false
+      }
+      if (admitted === false || prepGen !== this.startGen || !this.canStillStartAfterAwait()) {
+        this.releaseDial()
+        return
+      }
       if (!this.canDial(intent)) {
-        this.patch({ error: '已有通话正在进行，请先在原入口结束通话。', errorKind: 'session', errorCode: 'CALL_BUSY' })
+        this.releaseDial()
+        this.patch({
+          error: '已有通话正在进行，请先在原入口结束通话。', errorKind: 'session', errorCode: 'CALL_BUSY', errorOwner: requestedOwner,
+        })
         return
       }
     }
     if (this.stopFence.state !== 'clear') {
+      this.releaseDial()
       this.patch({
         error: '上次语音启动或停止结果未确认，暂不能重拨。',
         errorKind: 'network',
         errorCode: 'CALL_STOP_UNCONFIRMED',
+        errorOwner: requestedOwner,
       })
       return
     }
@@ -630,6 +632,7 @@ export class LiveClientSession {
       error: undefined,
       errorKind: undefined,
       errorCode: undefined,
+      errorOwner: undefined,
       microphoneBlocked: false,
       transcript: undefined,
       voice: loadVoice(),
@@ -687,6 +690,7 @@ export class LiveClientSession {
           : intent.skydive ? undefined : this.state.status?.provider?.errorCode,
       )
     } finally {
+      this.releaseDial()
       if (this.startAbort === abort) this.startAbort = undefined
       if (gen === this.startGen) this.starting = false
     }
@@ -1063,9 +1067,15 @@ export class LiveClientSession {
 
   private closeLateCall(token: string): Promise<void> {
     if (this.lastConfirmedToken === token) return Promise.resolve()
-    const action = this.stopAction ?? this.tokenStop(token)
-    this.stopAction = action
-    return this.stopFence.track(this, action)
+    if (this.unconfirmedToken === token && this.stopAction !== undefined) return this.stopFence.track(this, this.stopAction)
+    const owner = this.lateStops.get(token) ?? {}
+    this.lateStops.set(token, owner)
+    return this.stopFence.track(owner, async () => {
+      await stopLiveCallConfirmed(token)
+      this.lastConfirmedToken = token
+      if (this.unconfirmedToken === token) this.unconfirmedToken = undefined
+      if (this.lateStops.get(token) === owner) this.lateStops.delete(token)
+    })
   }
 
   private initiateStop(error?: string, kind?: LiveFailureKind, code?: LiveClientErrorCode): Promise<void> {
@@ -1109,6 +1119,8 @@ export class LiveClientSession {
       : this.stopFence.track(this, this.stopAction)
     this.startGen += 1
     this.starting = false
+    this.preparingDial = false
+    this.releaseDial()
     this.resetTurnState()
     this.startAbort?.abort()
     this.startAbort = undefined
@@ -1125,6 +1137,8 @@ export class LiveClientSession {
       audio.context.removeEventListener('statechange', audio.syncState)
       closeAudioContext(audio.context, 'call audio context close failed')
     }
+    const lastOwner = this.callOwner
+    this.callIntent = {}
     this.patch({
       phase: 'idle',
       stage: undefined,
@@ -1143,8 +1157,8 @@ export class LiveClientSession {
       usageMetrics: undefined,
       receipts: stopTrackingLiveTaskReceipts(this.state.receipts),
       ...error === undefined
-        ? { error: this.state.error, errorKind: this.state.errorKind, errorCode: this.state.errorCode }
-        : { error, errorKind: kind, errorCode: code },
+        ? { error: this.state.error, errorKind: this.state.errorKind, errorCode: this.state.errorCode, errorOwner: this.state.errorOwner }
+        : { error, errorKind: kind, errorCode: code, errorOwner: lastOwner },
     })
     return stopping
   }
@@ -1157,7 +1171,7 @@ export class LiveClientSession {
     try {
       await this.stopFence.retry()
       if (!this.disposed && this.state.phase === 'idle' && this.state.errorCode === 'CALL_STOP_UNCONFIRMED') {
-        this.patch({ error: undefined, errorKind: undefined, errorCode: undefined })
+        this.patch({ error: undefined, errorKind: undefined, errorCode: undefined, errorOwner: undefined })
       }
     } catch (error) {
       if (!this.disposed && this.state.phase === 'idle') {

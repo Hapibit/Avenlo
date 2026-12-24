@@ -76,6 +76,11 @@ export type DesktopPetHudMessage =
     readonly generation: number
     readonly viewport: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
   }
+  | {
+    readonly type: 'skydive-passive'
+    readonly generation: number
+    readonly passive: boolean
+  }
 
 /**
  * Report unexpected desktop main-process fallback errors while letting benign window/socket/Win32

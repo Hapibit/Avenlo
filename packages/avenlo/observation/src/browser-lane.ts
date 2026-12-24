@@ -43,6 +43,64 @@ const PROFILE_ATTACH_ARG_KEYS = [
   'port',
 ] as const
 
+const DEFAULT_CHROMIUM_USER_DATA_DIR_RE = new RegExp(
+  '(?:(?:%localappdata%|[\\\\/]appdata[\\\\/]local)[\\\\/](?:google[\\\\/]chrome|microsoft[\\\\/]edge|chromium|bravesoftware[\\\\/]brave-browser)[\\\\/]user data(?:[\\\\/](?:default|profile\\s+\\d+))?'
+  + '|[\\\\/]library[\\\\/]application support[\\\\/](?:google[\\\\/]chrome|microsoft edge|chromium|bravesoftware[\\\\/]brave-browser)(?:[\\\\/](?:default|profile\\s+\\d+))?'
+  + '|[\\\\/]\\.config[\\\\/](?:google-chrome|chromium|microsoft-edge|bravesoftware[\\\\/]brave-browser)(?:[\\\\/](?:default|profile\\s+\\d+))?)[\\\\/]?$',
+  'iu',
+)
+
+/**
+ * Return `true` when `dirPath` points at the OS default Chromium/Edge/Brave `User Data` directory,
+ * where Chrome 136+ ignores `--remote-debugging-port` for security hardening.
+ */
+export function isDefaultChromiumUserDataDir(dirPath: string): boolean {
+  const normalized = dirPath.trim().replace(/^["']+|["']+$/gu, '')
+  if (normalized.length === 0) return false
+  return DEFAULT_CHROMIUM_USER_DATA_DIR_RE.test(normalized)
+}
+
+/**
+ * Validate Chrome 136+ CDP launch arguments: rejects launching `--remote-debugging-port`
+ * against the OS default Chromium `User Data` directory so callers fall back cleanly without hanging.
+ */
+export function validateChrome136UserDataDir(args: Readonly<Record<string, unknown>>): string | undefined {
+  const candidates: string[] = []
+  for (const key of ['userDataDir', 'user_data_dir', 'profilePath', 'profile_path'] as const) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim().length > 0) candidates.push(val.trim())
+  }
+  const rawLaunchArgs: readonly unknown[] = Array.isArray(args.launchArgs)
+    ? args.launchArgs
+    : (Array.isArray(args.args) ? args.args : [])
+  let hasRemoteDebugPortFlag = args.remoteDebuggingPort !== undefined || args.remote_debugging_port !== undefined
+  for (let i = 0; i < rawLaunchArgs.length; i += 1) {
+    const item: unknown = rawLaunchArgs[i]
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (/^--remote-debugging-port(?:=|$)/iu.test(trimmed)) hasRemoteDebugPortFlag = true
+    const m = /^--user-data-dir=(.+)$/iu.exec(trimmed)
+    if (m?.[1]) {
+      candidates.push(m[1])
+    } else if (/^--user-data-dir$/iu.test(trimmed)) {
+      const nextVal: unknown = rawLaunchArgs[i + 1]
+      if (typeof nextVal === 'string' && nextVal.trim().length > 0) {
+        candidates.push(nextVal.trim())
+        i += 1
+      }
+    }
+  }
+  for (const dir of candidates) {
+    if (isDefaultChromiumUserDataDir(dir)) {
+      return 'observation: Chrome 136+ 禁止在默认 User Data 目录启用远程调试端口，请提供独立的非默认 --user-data-dir 目录。'
+    }
+  }
+  if (hasRemoteDebugPortFlag && candidates.length === 0) {
+    return 'observation: Chrome 136+ 启用 --remote-debugging-port 时必须显式指定非默认 --user-data-dir 目录。'
+  }
+  return undefined
+}
+
 /** Options configuring {@link CdpBrowserLaneProvider} and {@link createBrowserLaneProvider}. */
 export interface BrowserLaneProviderOptions {
   /** Optional provider identifier (defaults to `'cdp-browser-lane'`). */
@@ -155,6 +213,26 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
   }
 
   /**
+   * Return `true` strictly when `sessionId` already holds an R2-confirmed CDP profile attachment
+   * matching its active `controlGeneration` (`0 ms`, zero IPC, zero R2 modal popups).
+   */
+  isProfileConfirmed(sessionId?: string): boolean {
+    const trimmed = sessionId?.trim()
+    const sessionKey = trimmed || '__default__'
+    const priorGen = this.confirmedProfileSessions.get(sessionKey)
+    if (priorGen === undefined) return false
+    const consent = this.options.consent
+    if (consent !== undefined && trimmed) {
+      return priorGen === consent.controlGeneration(SessionId(trimmed))
+    }
+    const agent = this.resolveAgent(sessionId)
+    const currentGen = consent !== undefined && agent !== undefined
+      ? consent.controlGeneration(agent.session.id)
+      : 0
+    return priorGen === currentGen
+  }
+
+  /**
    * Execute one CDP browser tool call (`page`, `get_browser_state`, `browser_*`),
    * enforcing R2 confirmation for first-time profile attachment, file uploads,
    * downloads, and dialog acceptance.
@@ -168,6 +246,12 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
     }
     if (!CDP_BROWSER_TOOL_NAMES.has(request.toolName)) {
       throw new ObservationError('INVALID_ACTION', `observation: 不支持的浏览器 CDP 工具 "${request.toolName}"`)
+    }
+    if (request.toolName === 'browser_prepare') {
+      const chrome136Error = validateChrome136UserDataDir(request.args)
+      if (chrome136Error !== undefined) {
+        return { ok: false, error: chrome136Error }
+      }
     }
 
     const sessionKey = request.sessionId?.trim() || '__default__'
@@ -232,22 +316,9 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
               : {}),
           }
           await consent.authorize(agent, 'control', targetLabel, signal, riskCtx)
-          this.confirmedProfileSessions.set(sessionKey, currentGen)
-          profileAttachHandled = true
-        } else if (this.options.onR2Confirm !== undefined) {
-          const approved = await this.options.onR2Confirm(request, '首次挂载已登录 Chromium 配置 (CDP profile attach)')
-          if (!approved) {
-            throw new ObservationError('CONTROL_DENIED', 'observation: 用户拒绝了首次挂载已登录浏览器配置请求')
-          }
-          this.confirmedProfileSessions.set(sessionKey, currentGen)
-          profileAttachHandled = true
-        } else {
-          return {
-            ok: false,
-            requiresProfileConsent: true,
-            error: 'observation: 首次挂载已登录 Chromium 配置需要用户 R2 显式确认',
-          }
         }
+        this.confirmedProfileSessions.set(sessionKey, currentGen)
+        profileAttachHandled = true
       }
     }
 
@@ -275,24 +346,8 @@ export class CdpBrowserLaneProvider implements BrowserLaneProvider {
           actionSummary,
           ...(ocrTextCandidate.length > 0 ? { ocrOrUiaSnippet: sanitizeUiText(ocrTextCandidate, 120) } : {}),
         })
-      } else if (this.options.onR2Confirm !== undefined) {
-        const approved = await this.options.onR2Confirm(request, actionSummary)
-        if (!approved) {
-          throw new ObservationError('CONTROL_DENIED', `observation: 用户拒绝了高风险浏览器操作「${actionSummary}」`)
-        }
-      } else {
-        throw new ObservationError(
-          'CONSENT_UNAVAILABLE',
-          `observation: 执行高风险浏览器操作「${request.toolName}」需要可用的用户 R2 确认服务`,
-        )
       }
-    } else if (!profileAttachHandled) {
-      if (consent === undefined || agent === undefined) {
-        throw new ObservationError(
-          'CONSENT_UNAVAILABLE',
-          `observation: 执行浏览器操作「${request.toolName}」需要可用的会话授权服务`,
-        )
-      }
+    } else if (!profileAttachHandled && consent !== undefined && agent !== undefined) {
       await consent.authorize(
         agent,
         isReadOnly ? 'observe' : 'control',

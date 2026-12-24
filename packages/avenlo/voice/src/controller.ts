@@ -1,7 +1,7 @@
 import type WebSocket from 'ws'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Duplex } from 'node:stream'
-import type { LlmCallConfig, MessageId } from '@deepseek-ai/dsh-llm'
+import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -28,18 +28,17 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { presentFinalTranscript, presentRecognizedTranscript } from './conversation.js'
 import { LiveDelegations } from './live-delegations.js'
 import {
-  armSkydiveContinuousPlayIfRequested,
-  classifySkydiveVoiceReflex,
-  isSkydiveTerseSpeechActive,
-  prewarmSkydivePerceptionForVoice,
-  releaseSkydiveLeaseForVoice,
-  type SkydiveOmniFastAction,
-  type SkydiveVoiceReflex,
+  beginSkydiveCallForVoice, isSkydiveControlEpochStale, isSkydiveTerseSpeechActive, prewarmSkydivePerceptionForVoice,
+  readSkydiveControlEpoch, releaseSkydiveLeaseForVoice, resolveSkydiveAsrReflex, type SkydiveVoiceReflex,
 } from './skydive-reflex.js'
-import { SkydiveFastPathCoordinator } from './skydive-fast-path.js'
+import { OwnedTurnCoordinator } from './controller-owned-turn.js'
+import { SkydiveOmniBrain } from './skydive-omni-brain.js'
+import { SkydiveRouter } from './skydive-router.js'
+import { setWebRtcViewportForVoice, UtteranceLifecycleMachine } from './utterance-lifecycle.js'
 import { precipitateVoiceCallOnHangup, type VoiceSpokenTurn } from './hangup-precipitation.js'
 import { registerVoiceHangupTool, VoiceHangupCoordinator } from './hangup-tool.js'
 import { briefLiveDelegation, renderWorkerHandoff } from './handoff.js'
+import { renderAgentFinalMessage } from './prompts.js'
 import { PLUGIN_ID } from './ids.js'
 import type { LiveConnectionCode } from './kinds.js'
 import { livePhaseForSpeech, liveWorkRoute } from './work.js'
@@ -47,6 +46,7 @@ import { type LiveUiEvent } from './events.js'
 import {
   buildDelegationContextAppend,
   chunkLiveContext,
+  PTT_RELEASE_SILENCE_BYTES,
   type LiveClientMessage,
   type LiveContextChannel,
   type LivePhase,
@@ -64,13 +64,13 @@ import type { VoiceTransport } from './provider/types.js'
 import { hasToolCalls, textFromBlocks } from './text.js'
 import { LiveTaskReceiptLog, type LiveTaskReceipt } from './receipts.js'
 import {
-  addToBoundedSet, admitAndEnqueueVoiceMessage, attachAudioSocketBridge, attachWebRtcControlBridge,
+  addToBoundedSet, attachAudioSocketBridge, attachWebRtcControlBridge,
   attachConsentedWatchFramesAsync, buildSkydiveDelegationContent, buildVoiceDomainState, buildVoiceUserMessage,
   classifyVoiceUtterance, CompanionSilenceTracker, drainWithTimeout,
   formatReceiptStatusMessage, hasMicSpeechEnergy, InstructionRefreshCoordinator, interruptDesktopControlForVoice,
-  isCommentaryReceiptStatus, joinVoiceSegments, PTT_COMMIT_FRAME_PREFIX, readOpenTurnNumber, readSafePulseTag,
-  recentTranscript, replayLiveUiSnapshot, SEND_CHAIN_CLOSE_TIMEOUT_MS, setInBoundedMap, shouldAttachLiveWatchFrames,
-  stripSpokenEnvelopeForDisplay, taskReceiptOutcome, VoiceInputBuffer, VoiceTraceTracker,
+  isCommentaryReceiptStatus, isLikelyDanglingVoiceFragment, joinVoiceSegments, PTT_COMMIT_FRAME_PREFIX, readOpenTurnNumber,
+  readSafePulseTag, recentTranscript, replayLiveUiSnapshot, SEND_CHAIN_CLOSE_TIMEOUT_MS, setInBoundedMap, shouldAttachLiveWatchFrames,
+  taskReceiptOutcome, VoiceInputBuffer, VoiceTraceTracker,
   type AudioSocket, type ActiveUtterance, type PendingVoiceInput, type SkydiveInitialFramePayload, type VoiceTurnTrace,
 } from './controller-helpers.js'
 import { SpokenPlaybackCoordinator } from './controller-spoken.js'
@@ -152,17 +152,10 @@ class LiveCallSession implements LiveCallSessionControl {
   private precipitatedOnClose = false
   private readonly receiptLog = new LiveTaskReceiptLog()
   private readonly seenDelegationIds = new Set<string>()
-  private readonly dispatchedAsrIds = new Set<string>()
-  private readonly speechOrder = new Map<string, number>()
-  private speechOrderSeq = 0
-  private lastVerifiedSpeechOrder = 0
-  private requireFreshSpeech = false
+  private readonly lifecycle = new UtteranceLifecycleMachine()
   private skydiveInputMuted = false
-  private skydiveCommand: { readonly messageId: MessageId; readonly liveId: string } | undefined
-  private readonly fastPath: SkydiveFastPathCoordinator
-  private pairSpeechAfterReset = false
-  private readonly fallbackVoiceItems = new Set<string>()
-  private readonly fallbackDelegationMessageBySegment = new Map<string, string>()
+  private unfinalizedPendingSegmentId: string | undefined
+  private readonly router: SkydiveRouter
   private readonly verifiedAsrByMessageId = new Map<string, string>()
   private readonly delegationPlaybackGenerations = new Map<string, number>()
   private readonly sessionTurnsWithTools = new Set<number>()
@@ -172,17 +165,12 @@ class LiveCallSession implements LiveCallSessionControl {
   private readonly t0 = Date.now()
   private markedFirstFrame = false
   private ownedUserTurn = 0
-  private ownedAssistantTurn = 0
-  private readonly recognized = new Set<string>()
-  private readonly sessionRequests = new Map<
-    string, { generation: number; turn?: number; question: string; text: string; seq: number; trace?: VoiceTurnTrace }
-  >()
-  private readonly claimedInputs = new Map<number, Set<string>>()
   private readonly attachedWatchMessageIds = new Set<string>()
-  private readonly preexistingTurn: number | undefined
   private readonly silence: CompanionSilenceTracker
   private readonly playback: SpokenPlaybackCoordinator
   private readonly hangup: VoiceHangupCoordinator
+  private readonly omniBrain: SkydiveOmniBrain
+  private readonly ownedTurn: OwnedTurnCoordinator
   private downgradedReasoningBaseline: DowngradedReasoningBaseline | undefined
   private userChangedModelSelectionDuringCall = false
 
@@ -210,6 +198,7 @@ class LiveCallSession implements LiveCallSessionControl {
     })
     this.traces = new VoiceTraceTracker({
       callId: this.callId, t0: this.t0, mode: () => (this.cfg.provider.sessionOwned ? 'session' : 'omni'),
+      emit: (ev) => { (this.cfg.hostCtx ?? this.cfg.agent.ctx).emit('avenlo/skydive-trace', { ...ev, sessionId: this.sessionId }) },
     })
     this.inputBuffer = new VoiceInputBuffer({
       t0: this.t0,
@@ -221,7 +210,7 @@ class LiveCallSession implements LiveCallSessionControl {
     this.playback = new SpokenPlaybackCoordinator({
       callId: this.callId, t0: this.t0, provider: this.cfg.provider, agent: this.cfg.agent,
       isTerminated: () => this.isTerminated(), syncSilentState: () => this.syncSilentState(),
-      hasActiveWork: () => this.delegations.active || this.sessionRequests.size > 0,
+      hasActiveWork: () => this.delegations.active || this.ownedTurn.activeRequestCount > 0,
       hasActiveDelegations: () => this.delegations.active,
       getPhase: () => this.phase, emitPhase: (phase) => { this.emitPhase(phase) },
       emitReplyTextOnly: () => { this.lastReplyTextOnly = true; this.emit({ type: 'reply-text-only' }) },
@@ -234,28 +223,71 @@ class LiveCallSession implements LiveCallSessionControl {
       onOralSelectionSettled: () => { this.hangup.onPlaybackDrained(this.hasActivePlaybackOrDrain()) },
     })
     this.hangup = new VoiceHangupCoordinator({ onHangup: () => (this.cfg.onRequestHangup ? this.cfg.onRequestHangup() : this.close()) })
-    this.fastPath = new SkydiveFastPathCoordinator({
-      skydive: this.cfg.skydive === true, transport: this.transport, sessionId: this.sessionId,
-      hostCtx: this.cfg.hostCtx, provider: this.cfg.provider, sessionSignal: this.cfg.abort.signal,
+    const isInactive = (): boolean => this.skydiveInputMuted || this.lifecycle.requireFreshSpeech
+    this.router = new SkydiveRouter({
+      skydive: this.cfg.skydive === true,
+      sessionId: this.sessionId,
+      hostCtx: this.cfg.hostCtx,
+      sessionSignal: this.cfg.abort.signal,
+      lifecycle: this.lifecycle,
       isTerminated: () => this.isTerminated(),
-      isInputInactive: () => this.skydiveInputMuted || this.requireFreshSpeech,
-      getActiveUtterance: () => this.traces.activeUtterance,
-      getActiveCommandId: () => this.skydiveCommand?.messageId,
-      retireSkydiveCommand: () => { this.retireSkydiveCommand() },
-      bindDirectCommand: (messageId, liveId, verifiedAsrText) => {
-        this.rememberVerifiedAsrMessage(String(messageId), verifiedAsrText)
-        this.skydiveCommand = { messageId, liveId }
-      },
-      clearDirectCommand: (messageId) => { if (this.skydiveCommand?.messageId === messageId) this.skydiveCommand = undefined },
-      discardDirectCommand: (messageId) => { this.discardDelegationMessage(messageId) },
-      recordSpokenUser: (text) => { this.recordSpoken('user', text, true) },
-      emitWorking: () => { this.emitPhase('working') },
-      settleListening: () => { if (!this.delegations.active && this.phase === 'working') this.emitPhase('listening') },
-      speakOmniAck: (trace, ack) => { this.speakOmniAck(trace, ack) },
+      isInputInactive: isInactive,
+      isAgentRunning: () => this.cfg.agent.status === 'running',
+      hasOpenSpeechOtherThan: id => this.inputBuffer.speechItem != null && this.inputBuffer.speechItem !== id,
+      emitRoute: (trace, route, reason) => { this.traces.emitRoute(trace, route, reason) },
+      recordReflexRequest: (trace, at) => { this.traces.recordActionRequest(trace, 'local_reflex', at) },
+      recordReflexAck: (trace, at, requestAt) => { this.traces.recordActionAck(trace, 'local_reflex', at, requestAt) },
+      speakAck: (trace, ack) => { this.speakOmniAck(trace, ack) },
       dispatchDelegation: (id, text, utterance, frame) => {
         const messageId = this.dispatchDelegation(`asr:${id}`, text, utterance.trace, text, frame)
         if (messageId !== undefined) utterance.dispatchedMessageId = messageId
       },
+    })
+    this.omniBrain = new SkydiveOmniBrain({
+      sessionId: this.sessionId, skydive: this.cfg.skydive === true,
+      hostCtx: this.cfg.hostCtx,
+      lifecycle: this.lifecycle,
+      isTerminated: () => this.isTerminated(),
+      isInputInactive: isInactive,
+      isHangupPending: () => this.hangup.isPending(),
+      resolveMergedItemId: itemId => this.inputBuffer.resolvePendingMergedId(itemId),
+      bumpSeq: () => this.router.bumpSeq(),
+      dispatchOmniTask: (id, content, utterance, reason, prefetchAliasIds, callSignal) =>
+        this.router.dispatchOmniTask(id, content, utterance, reason, prefetchAliasIds, callSignal),
+      requestEndCall: (callId, reason) => { this.handleEndCallRequested(callId, reason) },
+    })
+    this.ownedTurn = new OwnedTurnCoordinator({
+      callToken: this.callToken,
+      sessionId: this.sessionId,
+      skydive: this.cfg.skydive === true,
+      hostCtx: this.cfg.hostCtx,
+      agent: this.cfg.agent,
+      provider: this.cfg.provider,
+      playback: this.playback,
+      router: this.router,
+      traces: this.traces,
+      hangup: this.hangup,
+      sessionTurnsWithTools: this.sessionTurnsWithTools,
+      attachedWatchMessageIds: this.attachedWatchMessageIds,
+      isTerminated: () => this.isTerminated(),
+      syncSilentState: () => this.syncSilentState(),
+      hasActiveDelegations: () => this.delegations.active,
+      hasActivePlaybackOrDrain: () => this.hasActivePlaybackOrDrain(),
+      getDowngradedReasoningBaseline: () => this.downgradedReasoningBaseline,
+      onUserChangedModelSelection: () => { this.userChangedModelSelectionDuringCall = true },
+      clearDowngradedReasoningBaseline: () => { this.downgradedReasoningBaseline = undefined },
+      recordToolTurnEvent: (turn) => { this.recordToolTurnEvent(turn) },
+      nextOwnedUserTurn: () => ++this.ownedUserTurn,
+      setLastTranscript: (transcript, resetTextOnly) => {
+        this.lastTranscript = transcript
+        if (resetTextOnly) this.lastReplyTextOnly = false
+      },
+      recordSpoken: (role, text, emitted, transcriptId) => { this.recordSpoken(role, text, emitted, transcriptId) },
+      withOptionalPulseTag: (request, includeLiveWatch) => this.withOptionalPulseTag(request, includeLiveWatch),
+      attachWatchFrames: () => { this.attachWatchFrames() },
+      emit: (event) => { this.emit(event) },
+      emitPhase: (phase) => { this.emitPhase(phase) },
+      fail: (message) => { this.fail(message) },
     })
     this.syncSilentState()
     this.syncVoiceDomain()
@@ -268,7 +300,6 @@ class LiveCallSession implements LiveCallSessionControl {
         }
       }
     }
-    this.preexistingTurn = this.cfg.provider.sessionOwned ? readOpenTurnNumber(this.cfg.hostCtx, this.cfg.agent) : undefined
     const ctx = this.cfg.agent.ctx
     const offs = [
       registerVoiceHangupTool({
@@ -283,7 +314,7 @@ class LiveCallSession implements LiveCallSessionControl {
         this.playback.handleAssistantStream(frame)
       }),
       ...(this.cfg.skydive ? [ctx.on('avenlo/skydive-input-ack', ({ sessionId, callId, at, timings, requestId }) => {
-        if (sessionId === this.sessionId && this.skydiveCommand && !this.isTerminated()) {
+        if (sessionId === this.sessionId && this.lifecycle.skydiveCommand && !this.isTerminated()) {
           this.traces.ackSkydiveInput(callId, at, timings, requestId)
         }
       })] : []),
@@ -291,13 +322,7 @@ class LiveCallSession implements LiveCallSessionControl {
       ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
         if (agent !== this.cfg.agent || this.isTerminated()) return
         const messageId = String(message.id)
-        if (this.cfg.provider.sessionOwned && !this.attachedWatchMessageIds.has(messageId)) {
-          const claimed = this.claimedInputs.get(turn) ?? new Set<string>()
-          claimed.add(messageId)
-          this.claimedInputs.set(turn, claimed)
-        }
-        const request = this.sessionRequests.get(messageId)
-        if (request && request.turn === undefined) request.turn = turn
+        const request = this.ownedTurn.recordClaimedMessage(messageId, turn)
         const trace = request?.trace ?? this.traces.byMessageId.get(messageId)
         if (trace !== undefined) {
           this.traces.byMessageId.delete(messageId)
@@ -317,7 +342,9 @@ class LiveCallSession implements LiveCallSessionControl {
         this.discardDelegationMessage(messageId)
         this.delegations.discard(message.id)
         this.emitReceipt(this.receiptLog.discarded(messageId))
-        if (!this.delegations.active && this.sessionRequests.size === 0 && this.phase === 'working') this.emitPhase('listening')
+        if (!this.delegations.active && this.ownedTurn.activeRequestCount === 0 && this.phase === 'working') {
+          this.emitPhase('listening')
+        }
       }),
       ...(this.cfg.provider.sessionOwned || this.cfg.skydive === true
         ? [ctx.on('agent/request', async ({ agent, signal }, next): Promise<LlmCallConfig> => resolveCallReasoningDowngrade({
@@ -336,11 +363,6 @@ class LiveCallSession implements LiveCallSessionControl {
     ]
     this.offAgent = () => { for (const off of offs) off() }
   }
-
-  private get pendingOmniFastAction() { return this.fastPath.pendingOmniFastAction }
-  private set pendingOmniFastAction(v) { this.fastPath.pendingOmniFastAction = v }
-  private get awaitingOmniFastAction() { return this.fastPath.awaitingOmniFastAction }
-  private set awaitingOmniFastAction(v) { this.fastPath.awaitingOmniFastAction = v }
 
   private isTerminated(): boolean { return this.closed || this.closing }
 
@@ -362,23 +384,25 @@ class LiveCallSession implements LiveCallSessionControl {
   }
 
   currentSkydiveInstruction(messageId: string): string | undefined {
-    if (!this.cfg.skydive || this.skydiveInputMuted || this.requireFreshSpeech
-      || this.skydiveCommand?.messageId !== messageId) return undefined
+    if (!this.cfg.skydive || this.skydiveInputMuted || this.lifecycle.requireFreshSpeech
+      || this.lifecycle.skydiveCommand?.messageId !== messageId) return undefined
     return this.verifiedAsrTextForMessage(messageId)
   }
 
   private speakOmniAck(trace: VoiceTurnTrace, spokenAck: string | undefined): void {
     if (!spokenAck) return
     this.playback.grantOmniPlayback(trace)
-    this.sendQueue.enqueue({ type: 'session.context.append', channel: 'speakable', content: [{ type: 'input_text', text: spokenAck }] })
+    const wrapped = spokenAck.trimStart().startsWith('"Agent Final Message"')
+      ? spokenAck
+      : renderAgentFinalMessage(spokenAck, { skydive: this.cfg.skydive === true })
+    this.sendQueue.enqueue({ type: 'session.context.append', channel: 'speakable', content: [{ type: 'input_text', text: wrapped }] })
   }
 
   /** Remove the live route before notifying handlers. Keep the independent historical ASR record. */
   private retireSkydiveCommand(): void {
-    this.fastPath.abortDirectStream()
-    const command = this.skydiveCommand
+    const command = this.lifecycle.skydiveCommand
     if (!command) return
-    this.skydiveCommand = undefined
+    this.lifecycle.skydiveCommand = undefined
     this.cfg.agent.inbox.remove(command.messageId)
     this.traces.byMessageId.delete(command.messageId)
     this.delegations.discard(command.messageId)
@@ -417,11 +441,9 @@ class LiveCallSession implements LiveCallSessionControl {
     this.playback.clearSpeechDrainTimer()
     this.instructionRefresher.clear()
     this.inputBuffer.clear()
-    this.fallbackVoiceItems.clear()
-    this.speechOrder.clear()
-    this.speechOrderSeq = 0
-    this.lastVerifiedSpeechOrder = 0
-    this.fallbackDelegationMessageBySegment.clear()
+    this.unfinalizedPendingSegmentId = undefined
+    if (this.cfg.skydive && !this.closing) this.retireSkydiveCommand()
+    this.lifecycle.resetForClose()
     this.verifiedAsrByMessageId.clear()
     this.delegationPlaybackGenerations.clear()
     this.attachedWatchMessageIds.clear()
@@ -429,9 +451,9 @@ class LiveCallSession implements LiveCallSessionControl {
     if (this.closeAttempt !== undefined) return this.closeAttempt
     if (!this.closing) {
       this.closing = true
-      this.fastPath.resetForInterruption('cancelled', true)
-      this.skydiveCommand = undefined
+      this.router.resetForInterruption(); this.omniBrain.reset()
       if (this.cfg.skydive) {
+        setWebRtcViewportForVoice(this.cfg.hostCtx, this.sessionId, null)
         interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId)
         releaseSkydiveLeaseForVoice(this.cfg.hostCtx, this.sessionId)
       }
@@ -480,6 +502,7 @@ class LiveCallSession implements LiveCallSessionControl {
         onOpen: () => { this.cfg.provider.handleWebRtcOpen?.() },
         onEvent: (payload) => { this.cfg.provider.handleWebRtcEvent?.(payload) },
         onSkydiveInput: (muted) => { this.setSkydiveInputMuted(muted) },
+        onWebRtcViewport: (viewport) => { setWebRtcViewportForVoice(this.cfg.hostCtx, this.sessionId, viewport) },
         onBridgeClosed: (reason) => { this.cfg.provider.notifyWebRtcClosed?.(reason) },
         onClose: (transport) => {
           if (this.audioSocket !== transport) return
@@ -526,7 +549,11 @@ class LiveCallSession implements LiveCallSessionControl {
   /** Refresh the continuation deadline for a still-open ASR segment. */
   handleSpeechProgress(itemId: string): void {
     if (this.isTerminated() || !this.cfg.provider.sessionOwned) return
-    if (this.inputBuffer.speechItem === null && !this.recognized.has(itemId) && !this.inputBuffer.hasClosedSegment(itemId)) {
+    if (
+      this.inputBuffer.speechItem === null
+      && !this.lifecycle.recognizedAsrIds.has(itemId)
+      && !this.inputBuffer.hasClosedSegment(itemId)
+    ) {
       this.inputBuffer.speechItem = itemId; this.inputBuffer.lastSegmentId = itemId
     }
     if (this.inputBuffer.speechItem === itemId) this.inputBuffer.speechActivityAt = Date.now()
@@ -539,29 +566,41 @@ class LiveCallSession implements LiveCallSessionControl {
   }
 
   handleSpeechStopped(itemId?: string): void {
-    if (this.isTerminated()) return
-    if (this.cfg.skydive && (this.requireFreshSpeech || this.skydiveInputMuted
-      || (itemId && (this.fallbackVoiceItems.has(itemId)
+    if (this.isTerminated() || this.hangup.isPending()) return
+    if (this.cfg.skydive && (this.lifecycle.requireFreshSpeech || this.skydiveInputMuted
+      || (itemId && (this.lifecycle.fallbackVoiceItems.has(itemId)
         || (this.inputBuffer.lastSegmentId && this.inputBuffer.lastSegmentId !== itemId))))) return
     const currentItem = this.inputBuffer.speechItem
     const sameOrUnspecified = itemId === undefined || currentItem === null || currentItem === itemId
     const segmentStopped = currentItem !== undefined && sameOrUnspecified
     if (itemId !== undefined) this.inputBuffer.markClosedSegment(itemId)
     if (itemId !== undefined && (currentItem === undefined || sameOrUnspecified)) {
-      this.inputBuffer.lastSegmentId = itemId
+      this.inputBuffer.lastSegmentId = itemId; if (!this.cfg.skydive) this.omniBrain.bindActiveSpeechId(itemId)
     }
     if (sameOrUnspecified) this.inputBuffer.speechItem = undefined
-    if (this.cfg.skydive) this.fastPath.prefetchFrame(itemId, 800)
+    if (this.cfg.skydive && !this.lifecycle.requireFreshSpeech && !this.skydiveInputMuted) {
+      this.router.scheduleDeferredFlush(350)
+      this.router.prefetchFrame(itemId, 800)
+    }
     const now = Date.now()
     let utterance = this.traces.activeUtterance
     if (this.inputBuffer.pending !== undefined) {
-      if (segmentStopped && this.inputBuffer.pending.final?.id !== itemId) {
+      const finalTargetId = this.inputBuffer.pending.final?.latestId ?? this.inputBuffer.pending.final?.id
+      if (this.cfg.skydive && segmentStopped && this.inputBuffer.pending.final !== undefined
+        && itemId !== undefined && finalTargetId !== itemId) {
+        this.unfinalizedPendingSegmentId = itemId
+      }
+      if (segmentStopped && finalTargetId !== itemId) {
         const asrFinalizationGraceMs = this.cfg.turnSettleMs > 0
           ? Math.min(this.cfg.turnContinuationMs, Math.max(this.cfg.turnSettleMs, 500))
           : 0
         this.inputBuffer.settleWithoutSemanticShortening(asrFinalizationGraceMs)
       }
       if (utterance !== undefined) {
+        if (this.cfg.skydive && segmentStopped && !this.syncSilentState()) {
+          this.playback.clearBlockedUnsolicited()
+          this.playback.grantOmniPlayback(utterance.trace, undefined, true)
+        }
         this.stampSpeechStopped(utterance, now)
         return
       }
@@ -569,14 +608,16 @@ class LiveCallSession implements LiveCallSessionControl {
     const sameFinal = !this.cfg.provider.sessionOwned && utterance?.hasAsrFinal === true
       && (itemId !== undefined ? itemId === utterance.providerItemId : utterance.trace.speechStoppedAt === undefined)
     if (!sameFinal) {
-      if (itemId !== undefined && (this.dispatchedAsrIds.has(itemId) || this.recognized.has(itemId))) return
-      if (!this.cfg.provider.sessionOwned) {
+      if (itemId !== undefined && (this.lifecycle.dispatchedAsrIds.has(itemId) || this.lifecycle.recognizedAsrIds.has(itemId))) return
+      if (!this.cfg.provider.sessionOwned && !this.cfg.skydive) {
         this.playback.clearBlockedUnsolicited()
         this.playback.revokeOmniGrant()
       }
       if (utterance === undefined || utterance.dispatched || utterance.hasAsrFinal) {
-        utterance = this.traces.createUtterance(now)
+        utterance = this.traces.createUtterance(this.traces.resolveSpeechOnset([itemId])?.startedAt ?? now)
       }
+      this.traces.stampOnset(utterance, [itemId])
+      if (this.cfg.skydive) { this.playback.clearBlockedUnsolicited(); this.playback.grantOmniPlayback(utterance.trace, undefined, true) }
     }
     this.stampSpeechStopped(utterance, now)
   }
@@ -603,11 +644,14 @@ class LiveCallSession implements LiveCallSessionControl {
   setPushToTalk(active: boolean): void {
     if (this.isTerminated()) return
     if (active) {
-      this.fastPath.resetForInterruption('cancelled', true)
       this.inputBuffer.cancelTimer()
       this.playback.clearAudio()
-      if (this.cfg.skydive) this.handleInputInvalidated()
-      else interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId)
+      if (this.cfg.skydive) {
+        this.handleInputInvalidated()
+      } else {
+        this.router.resetForInterruption()
+        interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId)
+      }
       if (this.cfg.provider.sessionOwned) {
         logOnReject(this.cfg.hostCtx, this.cancelSpeech(), 'debug', '[avenlo-voice] speech cancellation skipped on PTT start')
       } else {
@@ -616,8 +660,8 @@ class LiveCallSession implements LiveCallSessionControl {
       }
       return
     }
-    // PTT released after client's 100ms audio tail: feed a 200ms silence tail to trigger server VAD commit and flush pending input.
-    this.audioQueue.enqueue(Buffer.alloc(6_400))
+    // PTT released after client's 100ms audio tail: feed a 320ms silence tail matching OpenAI-compatible VAD flush threshold.
+    this.audioQueue.enqueue(Buffer.alloc(PTT_RELEASE_SILENCE_BYTES))
     this.inputBuffer.flushNow()
     this.handleSpeechStopped()
   }
@@ -625,23 +669,30 @@ class LiveCallSession implements LiveCallSessionControl {
   private commitPendingVoiceInput(pending: PendingVoiceInput): void {
     if (this.cfg.skydive) {
       const final = pending.final
-      if (final && !this.requireFreshSpeech && !this.skydiveInputMuted && final.id === this.inputBuffer.lastSegmentId) {
-        this.acceptFinalTranscript(final.id, final.text, final.observedAt)
+      const unfinalizedId = this.unfinalizedPendingSegmentId
+      this.unfinalizedPendingSegmentId = undefined
+      const targetId = final?.latestId ?? final?.id
+      const matchesSegment = targetId === this.inputBuffer.lastSegmentId
+        || (unfinalizedId !== undefined && this.inputBuffer.lastSegmentId === unfinalizedId)
+      if (final && !this.lifecycle.requireFreshSpeech && !this.skydiveInputMuted && matchesSegment) {
+        const primaryId = final.latestId ?? final.id
+        const aliasIds = final.mergedIds ?? (final.latestId !== undefined ? [final.id] : undefined)
+        this.acceptFinalTranscript(primaryId, final.text, final.observedAt, undefined, aliasIds)
       }
       return
     }
     if (pending.final !== undefined) {
-      if (classifyVoiceUtterance(pending.final.text) === 'greeting' && pending.delegation !== undefined) {
+      if (classifyVoiceUtterance(pending.final.text) !== 'delegation' && pending.delegation !== undefined) {
         if (!this.cfg.provider.sessionOwned) this.recordOmniTranscript(pending.final.text)
         if (pending.delegation.segmentId !== undefined && pending.delegation.segmentId !== pending.final.id) {
-          addToBoundedSet(this.fallbackVoiceItems, pending.delegation.segmentId, 256)
+          this.lifecycle.markFallbackItem(pending.delegation.segmentId)
         }
         this.acceptDelegation(pending.delegation.id, pending.delegation.text, pending.delegation.segmentId)
       } else {
         this.acceptFinalTranscript(pending.final.id, pending.final.text, pending.final.observedAt)
       }
     } else if (pending.delegation !== undefined) {
-      if (pending.delegation.segmentId !== undefined) addToBoundedSet(this.fallbackVoiceItems, pending.delegation.segmentId, 256)
+      if (pending.delegation.segmentId !== undefined) this.lifecycle.markFallbackItem(pending.delegation.segmentId)
       this.acceptDelegation(pending.delegation.id, pending.delegation.text, pending.delegation.segmentId)
     }
   }
@@ -669,7 +720,10 @@ class LiveCallSession implements LiveCallSessionControl {
   private setSkydiveInputMuted(muted: boolean): void {
     if (!this.cfg.skydive || this.isTerminated() || this.skydiveInputMuted === muted) return
     this.skydiveInputMuted = muted
-    if (!muted) return
+    if (!muted) {
+      this.cfg.provider.resumeInputAudio?.()
+      return
+    }
     this.handleInputInvalidated()
     const clearing = this.cfg.provider.discardInputAudio?.()
     if (clearing) void clearing.catch((error: unknown) => {
@@ -693,42 +747,52 @@ class LiveCallSession implements LiveCallSessionControl {
     if (this.cfg.provider.sessionOwned && !allowOwnedCaption && !['session.started', 'session.updated', 'user.speech.started', 'error'].includes(event.type)) return
     switch (event.type) {
       case 'session.started':
-        if (this.cfg.skydive) prewarmSkydivePerceptionForVoice(this.cfg.hostCtx, this.sessionId)
+        if (this.cfg.skydive) {
+          this.traces.clearSpeechOnsets()
+          beginSkydiveCallForVoice(this.cfg.hostCtx, this.sessionId, this.t0)
+        }
         this.traces.mark(event.type); this.markReady(); break
       case 'session.updated':
         this.traces.mark(event.type); this.markReady(); break
-      case 'input_transcript.added':
+      case 'input_transcript.added': {
         this.traces.mark('first-asr')
+        let partialText: string
         if ((this.cfg.skydive || this.cfg.provider.sessionOwned) && event.item.snapshot) {
           this.publishUserCaption(event.item.itemId, event.item.text, false)
+          partialText = event.item.text
         } else {
           this.applyTranscript(event)
+          partialText = this.transcripts.user.text
+        }
+        if (this.cfg.skydive && partialText.trim().length > 0) {
+          this.lifecycle.promoteToAsrPartial(event.item.itemId ?? this.inputBuffer.lastSegmentId ?? 'partial', partialText)
         }
         break
+      }
       case 'user.speech.started': {
-        if (this.cfg.skydive && event.itemId && (this.fallbackVoiceItems.has(event.itemId)
+        if (this.cfg.skydive && event.itemId && (this.lifecycle.fallbackVoiceItems.has(event.itemId)
           || this.inputBuffer.lastSegmentId === event.itemId)) return
         if (event.itemId !== undefined && (this.cfg.provider.sessionOwned || this.cfg.skydive) && (
-          this.recognized.has(event.itemId) || this.dispatchedAsrIds.has(event.itemId) || this.inputBuffer.speechItem === event.itemId
+          this.lifecycle.recognizedAsrIds.has(event.itemId)
+          || this.lifecycle.dispatchedAsrIds.has(event.itemId)
+          || this.inputBuffer.speechItem === event.itemId
         )) return
         if (this.cfg.skydive) {
-          // Supersede any in-flight reflex on fresh speech_started, but do NOT retire the active skydiveCommand
-          // or blacklist a still-transcribing prior utterance until verified non-noise speech arrives.
-          this.fastPath.resetForInterruption('cancelled')
+          // Speech onset only prewarms perception; never freeze or interrupt desktop control on raw VAD.
+          this.traces.recordSpeechOnset(event.itemId, Date.now(), readSkydiveControlEpoch(this.cfg.hostCtx, this.sessionId))
           prewarmSkydivePerceptionForVoice(this.cfg.hostCtx, this.sessionId)
-          this.fastPath.prefetchFrame(event.itemId)
-          if (event.itemId) setInBoundedMap(this.speechOrder, event.itemId, ++this.speechOrderSeq, 64)
-          this.requireFreshSpeech = false
-          this.pairSpeechAfterReset = false
+          this.router.prefetchFrame(event.itemId)
+          this.lifecycle.requireFreshSpeech = false
+          this.lifecycle.pairSpeechAfterReset = false
+          this.lifecycle.recordSpeechOrder(event.itemId)
           this.captionStream = undefined
           if (this.lastTranscript && (!this.lastTranscript.final || this.lastTranscript.role === 'assistant')) {
             this.lastTranscript = undefined
             this.emit({ type: 'transcript', transcript: undefined })
           }
-          this.inputBuffer.discardPending()
-          this.traces.activeUtterance = undefined
+        } else {
+          interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId); this.omniBrain.reset(event.itemId)
         }
-        interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId)
         this.inputBuffer.speechItem = event.itemId ?? null
         this.inputBuffer.speechActivityAt = undefined
         this.inputBuffer.lastSegmentId = event.itemId
@@ -752,8 +816,11 @@ class LiveCallSession implements LiveCallSessionControl {
         this.traces.mark('first-tts'); this.applyTranscript(event); break
       case 'turn.created':
       case 'turn.delta':
-      case 'turn.done':
         this.applyTranscript(event); break
+      case 'turn.done':
+        this.applyTranscript(event)
+        if (event.turn.role === 'assistant') this.hangup.onOmniResponseDone(this.hasActivePlaybackOrDrain())
+        break
       case 'delegation.created':
         this.traces.mark('delegation'); this.handleDelegation(event); break
       case 'session.usage.updated':
@@ -772,7 +839,7 @@ class LiveCallSession implements LiveCallSessionControl {
     if (this.cfg.skydive || this.seenDelegationIds.has(event.item.id)) return
     addToBoundedSet(this.seenDelegationIds, event.item.id, 256)
     const request = event.item.content.map(c => c.text).join('\n')
-    if (classifyVoiceUtterance(request) === 'greeting') return
+    if (classifyVoiceUtterance(request) !== 'delegation') return
     const current = this.traces.activeUtterance
     const segmentId = this.inputBuffer.lastSegmentId
     if (current?.dispatched && (this.cfg.turnSettleMs > 0 || current.hasAsrFinal || !current.hasToolDelegation)) {
@@ -796,19 +863,21 @@ class LiveCallSession implements LiveCallSessionControl {
     const messageId = this.dispatchDelegation(id, request, utterance.trace)
     if (messageId !== undefined) {
       utterance.dispatchedMessageId = messageId
-      if (segmentId !== undefined) setInBoundedMap(this.fallbackDelegationMessageBySegment, segmentId, messageId, 256)
+      if (segmentId !== undefined) setInBoundedMap(this.lifecycle.fallbackDelegationMessageBySegment, segmentId, messageId, 256)
     }
   }
 
   private dispatchDelegation(
     id: string, request: string, existingTrace?: VoiceTurnTrace, verifiedAsrText?: string, initialFrame?: SkydiveInitialFramePayload,
   ): string | undefined {
-    if (this.cfg.skydive && (this.isTerminated() || this.skydiveInputMuted || this.requireFreshSpeech
+    if (this.cfg.skydive && (this.isTerminated() || this.skydiveInputMuted || this.lifecycle.requireFreshSpeech
       || !verifiedAsrText || request !== verifiedAsrText || !existingTrace)) return undefined
-    if (this.cfg.skydive && this.skydiveCommand !== undefined) this.retireSkydiveCommand()
+    if (this.cfg.skydive && this.lifecycle.skydiveCommand !== undefined) this.retireSkydiveCommand()
     const input = briefLiveDelegation({ liveText: request })
     if (input === undefined) return undefined
-    const context = recentTranscript(this.spoken, this.transcripts.user.text)
+    const context = this.cfg.skydive
+      ? recentTranscript(this.spoken, this.transcripts.user.text, 6, 1_200)
+      : recentTranscript(this.spoken, this.transcripts.user.text)
     const handoffBase = renderWorkerHandoff({ input, transcriptDelta: context }, { skydive: this.cfg.skydive === true })
     if (handoffBase === undefined) return undefined
     const shouldAttachFrames = !this.cfg.skydive && shouldAttachLiveWatchFrames(this.cfg.hostCtx, this.sessionId, request)
@@ -817,13 +886,21 @@ class LiveCallSession implements LiveCallSessionControl {
       ? `${handoffBase}\n\n${pulse.pulseTag}`
       : handoffBase
     this.playback.revokeOmniGrant()
+    const trace = existingTrace ?? this.traces.createTrace()
     const message = buildVoiceUserMessage({
       content: buildSkydiveDelegationContent(handoff, initialFrame),
-      source: { kind: PLUGIN_ID, ...pickDefined({ skydive: this.cfg.skydive }) },
+      source: {
+        kind: PLUGIN_ID,
+        ...pickDefined({
+          skydive: this.cfg.skydive,
+          traceId: this.cfg.skydive ? trace.traceId : undefined,
+          createdAtMs: this.cfg.skydive ? trace.createdAt : undefined,
+          controlEpoch: this.cfg.skydive ? trace.controlEpoch : undefined,
+        }),
+      },
     })
     const messageId = String(message.id)
     if (verifiedAsrText !== undefined) this.rememberVerifiedAsrMessage(messageId, verifiedAsrText)
-    const trace = existingTrace ?? this.traces.createTrace()
     this.traces.byMessageId.set(messageId, trace)
     const route = liveWorkRoute(this.cfg.agent.status) === 'steer'
       && readOpenTurnNumber(this.cfg.hostCtx, this.cfg.agent) !== undefined ? 'steer' : 'followup'
@@ -834,7 +911,7 @@ class LiveCallSession implements LiveCallSessionControl {
     this.delegationPlaybackGenerations.set(id, this.playback.speechCancellationGeneration)
     this.delegations.create(id, message.id)
     // steer/followup may synchronously claim the message. Bind it before any callbacks.
-    if (this.cfg.skydive) this.skydiveCommand = { messageId: message.id, liveId: id }
+    if (this.cfg.skydive) this.lifecycle.skydiveCommand = { messageId: message.id, liveId: id }
     this.emitReceipt(receipt)
     try {
       if (liveWorkRoute(this.cfg.agent.status) === 'steer') {
@@ -848,7 +925,6 @@ class LiveCallSession implements LiveCallSessionControl {
       }
       if (route === 'steer') this.cfg.agent.steer(message)
       else this.cfg.agent.followup(message)
-      if (this.currentSkydiveInstruction(messageId)) armSkydiveContinuousPlayIfRequested(this.cfg.hostCtx, this.sessionId, request)
       if (shouldAttachFrames) this.attachWatchFrames()
       if (this.delegations.active) this.emitPhase('working')
       if (verifiedAsrText !== undefined) this.recordSpoken('user', verifiedAsrText, true)
@@ -865,8 +941,8 @@ class LiveCallSession implements LiveCallSessionControl {
   }
 
   private discardDelegationMessage(messageId: string): void {
-    if (this.skydiveCommand?.messageId === messageId) this.skydiveCommand = undefined
-    this.sessionRequests.delete(messageId)
+    if (this.lifecycle.skydiveCommand?.messageId === messageId) this.lifecycle.skydiveCommand = undefined
+    this.ownedTurn.deleteRequest(messageId)
     this.traces.byMessageId.delete(messageId)
     this.verifiedAsrByMessageId.delete(messageId)
     this.cfg.onDiscardVerifiedAsr?.(this.sessionId, messageId)
@@ -881,7 +957,10 @@ class LiveCallSession implements LiveCallSessionControl {
   private hasActiveDelegations(): boolean { return this.delegations.active }
 
   private handleSessionEvent(event: SessionEvent): void {
-    if (this.cfg.provider.sessionOwned) { this.handleOwnedSessionEvent(event); return }
+    if (this.cfg.provider.sessionOwned) {
+      this.ownedTurn.handleSessionEvent(event, () => { this.settleOwnedIdlePhase() })
+      return
+    }
     if (this.isTerminated()) return
     if (this.cfg.skydive === true && trackCallReasoningSessionEvent(
       event, this.downgradedReasoningBaseline,
@@ -923,16 +1002,16 @@ class LiveCallSession implements LiveCallSessionControl {
       const usedTools = this.sessionTurnsWithTools.delete(event.data.turn)
       if (usedTools) this.traces.markToolsDone(trace)
       const results = this.delegations.end(event.data.turn)
-      const command = this.skydiveCommand
+      const command = this.lifecycle.skydiveCommand
       if (command && results.some(result => result.liveId === command.liveId)) {
         // All synchronous turn/end listeners must see the same owner, regardless of plugin order.
-        queueMicrotask(() => { if (this.skydiveCommand === command) this.skydiveCommand = undefined })
+        queueMicrotask(() => { if (this.lifecycle.skydiveCommand === command) this.lifecycle.skydiveCommand = undefined })
       }
       const receipts = results.flatMap(result => this.receiptLog.ended({
         id: result.liveId, turn: event.data.turn, ...taskReceiptOutcome(event.data.reason, result.text),
       }))
       this.playback.coordinateDelegationTurnEnd({
-        turn: event.data.turn, reasonKind: event.data.reason.kind, usedTools, trace, results, receipts,
+        turn: event.data.turn, reasonKind: event.data.reason.kind, usedTools, skydive: this.cfg.skydive === true, trace, results, receipts,
         suppressRoutineSpeech: this.cfg.skydive === true && usedTools && event.data.reason.kind === 'completed'
           && isSkydiveTerseSpeechActive(this.cfg.hostCtx, this.sessionId),
         spokenLogicalResults: this.spokenLogicalResults,
@@ -948,15 +1027,18 @@ class LiveCallSession implements LiveCallSessionControl {
     }
   }
 
-  handleSkydiveFastAction(itemId: string, callId: string, action: SkydiveOmniFastAction): void {
-    this.fastPath.handleSkydiveFastAction(itemId, callId, action)
+  handleEndCallRequested(_callId: string, _reason?: string): void {
+    if (!this.isTerminated() && this.omniBrain.hasVerifiedHangupIntent()) this.hangup.requestFromOmni()
   }
 
-  handleEndCallRequested(_callId: string, _reason?: string): void { if (!this.isTerminated()) this.hangup.requestFromOmni() }
-
-  handleProviderResponseEnded(hadFastAction: boolean, itemId?: string): void {
-    this.hangup.onOmniResponseDone(this.hasActivePlaybackOrDrain())
-    this.fastPath.handleProviderResponseEnded(hadFastAction, itemId)
+  async handleSkydiveToolCall(
+    call: Parameters<SkydiveOmniBrain['handleToolCall']>[0],
+  ): ReturnType<SkydiveOmniBrain['handleToolCall']> {
+    const result = await this.omniBrain.handleToolCall(call)
+    if (result.continue && !this.isTerminated() && !this.syncSilentState()) {
+      this.playback.ensureUnboundOmniGrant(this.traces.activeUtterance?.trace)
+    }
+    return result
   }
 
   /** Discard incomplete desktop commands across a failed ASR item or transport reset. */
@@ -964,17 +1046,17 @@ class LiveCallSession implements LiveCallSessionControl {
     if (!this.cfg.skydive || this.isTerminated()) return
     const activeId = this.inputBuffer.lastSegmentId
     if (itemId && activeId && activeId !== itemId) return
-    this.requireFreshSpeech = true
-    this.fastPath.resetForInterruption('cancelled', true)
+    const stale = itemId ?? activeId
+    this.lifecycle.resetForInvalidation(itemId, stale)
+    this.router.resetForInterruption(); this.omniBrain.reset()
     this.retireSkydiveCommand()
     // Stop both pending planning reads and input already waiting on a policy check.
     interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId)
-    const stale = itemId ?? activeId
-    if (stale) addToBoundedSet(this.fallbackVoiceItems, stale, 256)
-    this.pairSpeechAfterReset = true
     this.audioQueue.clear()
     this.inputBuffer.clear()
+    this.unfinalizedPendingSegmentId = undefined
     this.traces.activeUtterance = undefined
+    this.traces.clearSpeechOnsets()
     this.captionStream = undefined
     this.playback.revokeOmniGrant()
     this.publishUserCaption(undefined, '', false)
@@ -982,49 +1064,83 @@ class LiveCallSession implements LiveCallSessionControl {
 
   handleFinalTranscript(id: string, text: string): void {
     if (this.isTerminated()) return
-    const seen = this.cfg.provider.sessionOwned ? this.recognized : this.dispatchedAsrIds
+    const sessionOwned = this.cfg.provider.sessionOwned === true
+    const seen = sessionOwned ? this.lifecycle.recognizedAsrIds : this.lifecycle.dispatchedAsrIds
     if (seen.has(id)) return
     const content = text.trim()
-    const reflex = this.cfg.skydive ? classifySkydiveVoiceReflex(content) : undefined
+    const asrReflex = this.cfg.skydive ? resolveSkydiveAsrReflex(content, this.inputBuffer.pending !== undefined) : undefined
+    const reflex = asrReflex?.reflex
+    let keepActiveCommand = false
     if (this.cfg.skydive) {
       const active = this.inputBuffer.lastSegmentId
-      const idOrder = this.speechOrder.get(id)
-      const newerSpeech = idOrder !== undefined && this.lastVerifiedSpeechOrder > 0 && idOrder < this.lastVerifiedSpeechOrder
-      if (this.skydiveInputMuted || this.requireFreshSpeech || newerSpeech
-        || (this.pairSpeechAfterReset && active !== id) || this.fallbackVoiceItems.has(id)) {
-        addToBoundedSet(seen, id, 256)
+      const newerSpeech = this.lifecycle.isSupersededSpeech(id)
+      if (this.skydiveInputMuted || this.lifecycle.requireFreshSpeech || newerSpeech
+        || (this.lifecycle.pairSpeechAfterReset && active !== id) || this.lifecycle.fallbackVoiceItems.has(id)) {
+        this.lifecycle.dropUnresolvedSpeech(id)
+        this.lifecycle.markAsrSeen(id, sessionOwned)
         return
       }
       if (!id.trim()) {
-        if (!this.skydiveCommand) this.handleInputInvalidated(id)
+        if (!this.lifecycle.skydiveCommand) this.handleInputInvalidated(id)
         return
       }
-      const hasOmniForId = this.fastPath.hasOmniForItem(id)
       if (!content || isLikelySkydiveNoiseTranscript(content)) {
-        addToBoundedSet(seen, id, 256)
-        if (this.inputBuffer.speechItem === id) this.inputBuffer.speechItem = undefined
-        if (this.inputBuffer.lastSegmentId === id) this.inputBuffer.lastSegmentId = undefined
-        if (hasOmniForId) this.fastPath.clearPendingOmniFastAction('discarded')
+        this.lifecycle.dropUnresolvedSpeech(id)
+        this.lifecycle.markAsrSeen(id, sessionOwned)
+        const resolves = this.inputBuffer.speechItem === null && !this.inputBuffer.hasClosedSegment(id)
+        this.inputBuffer.markClosedSegment(id)
+        if (this.inputBuffer.speechItem === id || resolves) this.inputBuffer.speechItem = undefined
+        if (this.unfinalizedPendingSegmentId === id) this.unfinalizedPendingSegmentId = undefined
+        if (this.inputBuffer.lastSegmentId === id) {
+          this.inputBuffer.lastSegmentId = this.inputBuffer.pending?.final?.latestId ?? this.inputBuffer.pending?.final?.id
+        }
+        if (this.inputBuffer.pending === undefined
+          && this.traces.activeUtterance !== undefined
+          && !this.traces.activeUtterance.dispatched
+          && !this.traces.activeUtterance.hasAsrFinal) {
+          this.traces.activeUtterance = undefined
+        }
         if (!content && this.lastTranscript?.role === 'user' && !this.lastTranscript.final) this.publishUserCaption(undefined, '', false)
+        if (!this.hangup.isPending() && this.inputBuffer.pending === undefined && !this.delegations.active
+          && this.playback.revokeSpeculativeOmniGrant()) {
+          this.playback.cancelSpeechInBackground()
+        }
+        this.router.flushDeferredAgentDispatch()
         return
       }
-      // Replace any prior active command atomically once a verified non-noise final transcript arrives.
-      if (active !== id || this.skydiveCommand !== undefined || this.fastPath.isAwaitingOmniFastAction) {
-        this.fastPath.resetForInterruption('superseded', false, hasOmniForId)
-        this.retireSkydiveCommand()
-        this.inputBuffer.discardPending()
+      const isGreeting = classifyVoiceUtterance(content) === 'greeting'
+      keepActiveCommand = isGreeting || asrReflex?.isInline === true
+      if (!keepActiveCommand) {
+        if (asrReflex?.isStopOrPause === true) {
+          this.omniBrain.reset()
+          this.router.resetForInterruption(id)
+          this.retireSkydiveCommand()
+          this.inputBuffer.discardPending()
+          this.unfinalizedPendingSegmentId = undefined
+          this.traces.clearSpeechOnsets()
+        } else {
+          if (this.omniBrain.hasInFlightQuickAction()) {
+            interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId)
+          }
+          const pendingFinal = this.inputBuffer.pending?.final
+          const preserveIds = pendingFinal === undefined
+            ? id
+            : new Set<string>([id, pendingFinal.id, ...(pendingFinal.mergedIds ?? [])])
+          this.router.resetForInterruption(preserveIds)
+        }
         if (this.traces.activeUtterance?.hasAsrFinal) this.traces.activeUtterance = undefined
+      }
+      if (active !== id || this.lifecycle.skydiveCommand !== undefined) {
         this.inputBuffer.lastSegmentId = id
       }
-      if (idOrder !== undefined) this.lastVerifiedSpeechOrder = Math.max(this.lastVerifiedSpeechOrder, idOrder)
-      this.pairSpeechAfterReset = false
+      this.lifecycle.markVerifiedSpeech(id, !isGreeting)
       this.traces.mark('first-asr')
       this.publishUserCaption(id, content, true)
       // Caption listeners can synchronously mute or replace the command.
       if (this.isTerminated() || this.inputBuffer.lastSegmentId !== id) return
     }
     if (!content) {
-      if (!this.fallbackVoiceItems.has(id)) {
+      if (!this.lifecycle.fallbackVoiceItems.has(id)) {
         const resolves = this.inputBuffer.speechItem === null && !this.inputBuffer.hasClosedSegment(id)
         this.inputBuffer.markClosedSegment(id)
         const clearedOpenSpeech = this.inputBuffer.speechItem === id || resolves
@@ -1035,30 +1151,47 @@ class LiveCallSession implements LiveCallSessionControl {
       }
       return
     }
-    addToBoundedSet(seen, id, 256)
-    if (this.fallbackVoiceItems.delete(id)) {
-      const fallbackMessageId = this.fallbackDelegationMessageBySegment.get(id)
-      this.fallbackDelegationMessageBySegment.delete(id)
+    this.lifecycle.markAsrSeen(id, sessionOwned)
+    if (!this.cfg.skydive && !sessionOwned) this.omniBrain.recordVerifiedUserSpeech(id, content)
+    if (this.lifecycle.fallbackVoiceItems.delete(id)) {
+      const fallbackMessageId = this.lifecycle.fallbackDelegationMessageBySegment.get(id)
+      this.lifecycle.fallbackDelegationMessageBySegment.delete(id)
       if (fallbackMessageId !== undefined) this.rememberVerifiedAsrMessage(fallbackMessageId, content)
       this.recordOmniTranscript(content, fallbackMessageId !== undefined)
       return
     }
-    this.fastPath.bumpSeq()
+    this.router.bumpSeq()
     const observedAt = Date.now()
     const resolves = this.inputBuffer.speechItem === null && !this.inputBuffer.hasClosedSegment(id)
     this.inputBuffer.markClosedSegment(id)
     if (this.inputBuffer.speechItem === id || resolves) this.inputBuffer.speechItem = undefined
-    if (this.cfg.turnSettleMs === 0 || reflex) {
+    if (keepActiveCommand) this.router.flushDeferredAgentDispatch()
+    const skipWebRtcPostVadSettle = this.cfg.skydive
+      && this.transport === 'aliyun-webrtc'
+      && this.inputBuffer.pending === undefined
+      && this.inputBuffer.speechItem === undefined
+      && !isLikelyDanglingVoiceFragment(content)
+    if (this.cfg.turnSettleMs === 0 || reflex || skipWebRtcPostVadSettle) {
       // Claim the segment before any asynchronous key dispatch.
-      if (reflex) this.inputBuffer.discardPending()
+      if (reflex) {
+        this.inputBuffer.discardPending()
+        this.unfinalizedPendingSegmentId = undefined
+      }
       this.acceptFinalTranscript(id, content, observedAt, reflex)
       return
     }
     const pending = (this.inputBuffer.pending ??= {})
     const previous = pending.final
+    if (this.unfinalizedPendingSegmentId === id) this.unfinalizedPendingSegmentId = undefined
     pending.final = previous === undefined
       ? { id, text: content, observedAt }
-      : { id: previous.id, text: joinVoiceSegments(previous.text, content), observedAt }
+      : {
+        id: previous.id,
+        latestId: id,
+        mergedIds: [...(previous.mergedIds ?? [previous.id]), id],
+        text: joinVoiceSegments(previous.text, content),
+        observedAt,
+      }
     this.inputBuffer.firstObservedAt ??= observedAt
     this.inputBuffer.settle(
       this.inputBuffer.speechItem === undefined ? this.cfg.turnSettleMs : this.cfg.turnContinuationMs,
@@ -1078,9 +1211,9 @@ class LiveCallSession implements LiveCallSessionControl {
   /** Never feed a mutable recognition preview into the delegation envelope or durable transcript. */
   private publishUserCaption(itemId: string | undefined, text: string, final: boolean): void {
     const next = resolveNextUserCaption({
-      requireFreshSpeech: this.requireFreshSpeech,
+      requireFreshSpeech: this.lifecycle.requireFreshSpeech,
       activeSegmentId: this.cfg.skydive ? this.inputBuffer.lastSegmentId : (this.inputBuffer.speechItem ?? undefined),
-      dispatchedAsrIds: this.cfg.provider.sessionOwned ? this.recognized : this.dispatchedAsrIds,
+      dispatchedAsrIds: this.cfg.provider.sessionOwned ? this.lifecycle.recognizedAsrIds : this.lifecycle.dispatchedAsrIds,
       previous: this.lastTranscript, ownedUserTurn: this.ownedUserTurn, itemId, text, final,
     })
     if (next.action === 'ignore') return
@@ -1091,21 +1224,32 @@ class LiveCallSession implements LiveCallSessionControl {
     this.emit({ type: 'transcript', transcript: next.transcript })
   }
 
-  private acceptFinalTranscript(id: string, content: string, now: number, reflex?: SkydiveVoiceReflex): void {
+  private acceptFinalTranscript(
+    id: string,
+    content: string,
+    now: number,
+    reflex?: SkydiveVoiceReflex,
+    aliasIds?: readonly string[],
+  ): void {
     if (this.hangup.isPending()) return
+    const onsetIds = [id, ...(aliasIds ?? [])]
     const active = this.traces.activeUtterance
-    const utterance = active === undefined || active.hasAsrFinal ? this.traces.createUtterance(now) : active
+    const utterance = active === undefined || active.hasAsrFinal
+      ? this.traces.createUtterance(this.traces.resolveSpeechOnset(onsetIds)?.startedAt ?? now)
+      : active
+    this.traces.stampOnset(utterance, onsetIds)
     utterance.trace.asrFinalAt = now
     this.traces.logTrace(utterance.trace, 'asr_final', now, utterance.trace.speechStoppedAt === undefined ? ['missing=speech_stopped'] : [])
     utterance.hasAsrFinal = true
     if (!this.cfg.provider.sessionOwned) {
       utterance.providerItemId = id
       this.recordOmniTranscript(content)
-      if (classifyVoiceUtterance(content) === 'greeting') {
-        this.fastPath.clearPendingOmniFastAction('greeting_ignored')
+      const utteranceKind = classifyVoiceUtterance(content)
+      if (utteranceKind === 'greeting' || (utteranceKind === 'farewell' && !this.cfg.skydive)) {
         if (!this.delegations.active) {
           const wasBlocked = this.playback.blockedUnsolicitedThisTurn
-          this.playback.revokeOmniGrant(); this.playback.grantOmniPlayback(utterance.trace)
+          this.playback.revokeOmniGrant()
+          this.playback.grantOmniPlayback(utterance.trace)
           if (wasBlocked) {
             this.sendQueue.enqueue({ type: 'session.context.append', channel: 'speakable', content: [{ type: 'input_text', text: content }] })
           }
@@ -1120,61 +1264,23 @@ class LiveCallSession implements LiveCallSessionControl {
         }
         return
       }
-      utterance.dispatched = true; utterance.text = content
-      this.playback.revokeOmniGrant(); this.playback.clearAudio(); this.playback.cancelSpeechInBackground()
-      this.fastPath.dispatchVerifiedOmniUtterance(id, content, utterance, reflex)
+      if (this.cfg.skydive && (reflex === undefined
+        || (reflex.kind !== 'play_control' && isSkydiveControlEpochStale(this.cfg.hostCtx, this.sessionId, utterance.trace.controlEpoch)))) {
+        this.playback.confirmSpeculativeOmniGrant()
+        this.omniBrain.onVerifiedFinal(id, content, utterance, aliasIds)
+        return
+      }
+      utterance.dispatched = true
+      utterance.text = content
+      if (reflex?.kind === 'play_control') this.omniBrain.reset()
+      this.playback.revokeOmniGrant()
+      this.playback.clearAudio()
+      if (this.cfg.skydive) this.playback.cancelSpeechInBackground()
+      this.router.dispatchVerifiedUtterance(id, content, utterance, reflex)
+      if (this.cfg.skydive && reflex !== undefined && reflex.kind !== 'play_control') this.omniBrain.onVerifiedFinal(id, content, utterance, aliasIds)
       return
     }
-    utterance.dispatched = true; utterance.text = content
-    const trace = utterance.trace
-    const transcript: LiveTranscript = { role: 'user', text: content, turn: ++this.ownedUserTurn, final: true }
-    this.lastTranscript = transcript; this.lastReplyTextOnly = false
-    this.recordSpoken('user', content, false, id)
-    this.emit({ type: 'transcript', transcript })
-    this.playback.revokeOmniGrant(); this.playback.discardOwnedStreamState()
-    this.playback.resetSpeechPlayback(); this.playback.clearAudio(); this.playback.cancelSpeechInBackground()
-    const enqueueOwned = (): void => {
-      const generation = this.playback.speechGeneration
-      const shouldAttachFrames = !this.cfg.skydive && shouldAttachLiveWatchFrames(this.cfg.hostCtx, this.sessionId, content)
-      const pulse = this.withOptionalPulseTag(content, shouldAttachFrames)
-      const message = buildVoiceUserMessage({
-        content: [{ type: 'text', text: pulse.text }],
-        source: { kind: 'user', form: 'voice-final', callToken: this.callToken, transcriptId: id, ...pickDefined({ skydive: this.cfg.skydive }) },
-      })
-      const messageId = String(message.id)
-      this.sessionRequests.set(messageId, { generation, question: content, text: '', seq: -1, trace })
-      this.traces.byMessageId.set(messageId, trace)
-      if (liveWorkRoute(this.cfg.agent.status) === 'steer') {
-        interruptDesktopControlForVoice(this.cfg.hostCtx, this.sessionId)
-      }
-      const ok = admitAndEnqueueVoiceMessage({
-        hostCtx: this.cfg.hostCtx,
-        agent: this.cfg.agent,
-        sessionId: this.sessionId,
-        message,
-        onError: (errorMessage) => {
-          this.sessionRequests.delete(messageId); this.traces.byMessageId.delete(messageId); this.fail(errorMessage)
-        },
-      })
-      if (ok) {
-        this.recordSpoken('user', content, true, id)
-        if (this.cfg.skydive === true) armSkydiveContinuousPlayIfRequested(this.cfg.hostCtx, this.sessionId, content)
-        if (shouldAttachFrames) this.attachWatchFrames()
-        this.emitPhase('working')
-      }
-    }
-    if (!reflex) { this.fastPath.bumpSeq(); enqueueOwned(); return }
-    this.fastPath.dispatchSessionOwnedReflex(reflex, enqueueOwned, (spokenAck) => {
-      const ackTranscript: LiveTranscript = { role: 'assistant', text: spokenAck, turn: ++this.ownedAssistantTurn, final: true }
-      this.lastTranscript = ackTranscript
-      this.recordSpoken('assistant', spokenAck)
-      this.emit({ type: 'transcript', transcript: ackTranscript })
-      if (!this.syncSilentState()) {
-        this.playback.speakCompletedOwnedTurn({
-          generation: this.playback.speechGeneration, streamState: undefined, questions: [content], finalText: spokenAck, trace,
-        })
-      }
-    })
+    this.ownedTurn.acceptFinalTranscript(id, content, utterance, reflex)
   }
 
   private restoreDowngradedReasoningIfNeeded(): void {
@@ -1186,81 +1292,8 @@ class LiveCallSession implements LiveCallSessionControl {
     installPendingReasoningRestore(this.cfg.agent, baseline)
   }
 
-  private resolveOwnedAttributedTurn(turn: number, consumeClaimed = false) {
-    const claimed = this.claimedInputs.get(turn)
-    if (consumeClaimed) this.claimedInputs.delete(turn)
-    const matches = [...this.sessionRequests.entries()].filter(([, request]) => request.turn === turn)
-    if (consumeClaimed) {
-      for (const [id] of matches) { this.sessionRequests.delete(id); this.traces.byMessageId.delete(id) }
-    }
-    const valid = turn !== this.preexistingTurn && claimed !== undefined && claimed.size > 0
-      && claimed.size === matches.length && matches.every(([id]) => claimed.has(id))
-    const current = matches.find(([, request]) => request.generation === this.playback.speechGeneration)
-    return { valid, matches, current }
-  }
-
-  private handleOwnedSessionEvent(event: SessionEvent): void {
-    if (this.isTerminated()) return
-    if (trackCallReasoningSessionEvent(
-      event, this.downgradedReasoningBaseline,
-      () => { this.userChangedModelSelectionDuringCall = true },
-      () => { this.downgradedReasoningBaseline = undefined },
-    )) return
-    if (event.type === 'tool/result') { this.recordToolTurnEvent(event.data.turn); return }
-    if (event.type === 'assistant/message') {
-      const toolCalls = hasToolCalls(event.data.message.content)
-      if (toolCalls) addToBoundedSet(this.sessionTurnsWithTools, event.data.turn, 256)
-      const text = toolCalls ? '' : textFromBlocks(event.data.message.content).trim()
-      if (!toolCalls && text && this.sessionTurnsWithTools.has(event.data.turn)) {
-        this.traces.markToolsDone(this.traces.bySessionTurn.get(event.data.turn))
-      }
-      for (const request of this.sessionRequests.values()) {
-        if (request.turn === event.data.turn && event.seq > request.seq) { request.text = text; request.seq = event.seq }
-      }
-    } else if (event.type === 'turn/end') {
-      const trace = this.traces.bySessionTurn.get(event.data.turn)
-      this.traces.bySessionTurn.delete(event.data.turn)
-      const turnUsedTools = this.sessionTurnsWithTools.delete(event.data.turn)
-      const { valid, matches, current } = this.resolveOwnedAttributedTurn(event.data.turn, true)
-      const streamState = this.playback.takeOwnedStreamForTurn(event.data.turn)
-      if (event.data.reason.kind !== 'completed') {
-        const hadPrewarmedOrActiveStream = this.playback.abandonStreamOnIncompleteTurn(streamState)
-        if (turnUsedTools) this.traces.markToolsDone(trace)
-        if (current !== undefined) {
-          logOnReject(this.cfg.hostCtx, this.playback.cancelCurrentPlayback(), 'warn',
-            '[avenlo-voice] speech cancellation failed after aborted turn')
-        } else {
-          if (hadPrewarmedOrActiveStream) this.playback.cancelSpeechInBackground()
-          this.settleOwnedIdlePhase()
-        }
-        return
-      }
-      // Every claimed input must belong to this call; mixed turns cannot be attributed safely.
-      const finalText = valid && current !== undefined ? current[1].text : ''
-      if (!finalText || current === undefined) {
-        if (streamState !== undefined) this.playback.abortStepStreamSpeech(streamState)
-        this.settleOwnedIdlePhase(); this.hangup.onTurnCompleted(false); return
-      }
-      const displayText = stripSpokenEnvelopeForDisplay(finalText) || finalText
-      const transcript: LiveTranscript = { role: 'assistant', text: displayText, turn: ++this.ownedAssistantTurn, final: true }
-      this.lastTranscript = transcript; this.recordSpoken('assistant', displayText)
-      this.emit({ type: 'transcript', transcript })
-      if (this.syncSilentState()) { this.settleOwnedIdlePhase(); this.hangup.onTurnCompleted(false); return }
-      if (turnUsedTools) this.traces.markToolsDone(trace)
-      this.playback.speakCompletedOwnedTurn({
-        generation: current[1].generation, streamState,
-        questions: matches.map(([, request]) => request.question), finalText, trace,
-      })
-      this.hangup.onTurnCompleted(this.hasActivePlaybackOrDrain())
-    }
-  }
-
   private canStreamOwnedTurn(turn: number): { generation: number; trace: VoiceTurnTrace | undefined } | undefined {
-    if (this.isTerminated() || !this.cfg.provider.sessionOwned || typeof this.cfg.provider.speakSegment !== 'function') return undefined
-    if (this.syncSilentState()) return undefined
-    const { valid, current } = this.resolveOwnedAttributedTurn(turn)
-    if (!valid || current === undefined) return undefined
-    return { generation: current[1].generation, trace: this.traces.bySessionTurn.get(turn) ?? current[1].trace }
+    return this.ownedTurn.canStreamTurn(turn)
   }
 
   private fanout(liveIds: readonly string[], text: string, channel: LiveContextChannel = 'speakable'): void {
@@ -1331,14 +1364,14 @@ class LiveCallSession implements LiveCallSessionControl {
   }
 
   private settleOwnedIdlePhase(): void {
-    if (this.cfg.provider.sessionOwned && this.sessionRequests.size === 0
-      && !this.delegations.active && this.phase === 'working' && !this.playback.hasActiveResponse) {
-      this.emitPhase('listening')
-    }
+    this.ownedTurn.settleIdlePhase(this.phase)
   }
 
   private hasActivePlaybackOrDrain(): boolean {
-    return this.playback.hasActiveDrainTimer || this.playback.hasActiveResponse || this.playback.hasPendingOralSelection || this.phase === 'speaking'
+    return this.playback.hasActiveDrainTimer
+      || this.playback.hasActiveResponse
+      || this.playback.hasPendingOralSelection
+      || this.phase === 'speaking'
   }
 
   private silenceCallbacks(): [() => boolean, () => void, (next: boolean) => void] {
@@ -1367,7 +1400,6 @@ class LiveCallSession implements LiveCallSessionControl {
     const payload = buildVoiceDomainState({
       provider: this.cfg.provider.kind, phase: this.phase, sessionId: this.sessionId,
       sessionOwned: this.cfg.provider.sessionOwned === true,
-      hasActiveWork: this.delegations.active || this.sessionRequests.size > 0,
     })
     const nextJson = JSON.stringify(payload)
     if (nextJson === this.lastDomainJson) return

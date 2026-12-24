@@ -161,8 +161,11 @@ export function SkydiveLauncher({
     }
     setVoicePhase(voice.getPhase())
     return voice.subscribe((phase, level = 0) => {
-      setVoiceLevel(level)
-      setVoicePhase(phase)
+      const quantized = phase === 'listening' || phase === 'speaking'
+        ? Math.round(Math.min(1, Math.max(0, Number.isFinite(level) ? level : 0)) * 100) / 100
+        : 0
+      setVoiceLevel(prev => prev === quantized ? prev : quantized)
+      setVoicePhase(prev => prev === phase ? prev : phase)
       if (phase === 'listening' || phase === 'working' || phase === 'speaking') {
         setNotice(current => (current && !current.error ? null : current))
       }
@@ -281,9 +284,9 @@ export function SkydiveLauncher({
     signal.addEventListener('abort', timedOut, { once: true })
     try {
       if (kind === 'open') {
-        if (prepareControl) await prepareControl(id, signal)
-        if (superseded()) return
-        const prior = prepareControl ? await getSettings(signal) : undefined
+        const prior = prepareControl
+          ? (await Promise.all([prepareControl(id, signal), getSettings(signal)]))[1]
+          : undefined
         if (superseded()) return
         const updated = prior?.enableControl ? prior : await setControlEnabled(true, signal)
         if (superseded()) return

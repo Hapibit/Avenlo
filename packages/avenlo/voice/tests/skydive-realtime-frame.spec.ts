@@ -89,10 +89,14 @@ it('keeps the desktop tool and pause threshold on session refresh', async () => 
   const updates = socket.frames.filter(frame => frame.type === 'session.update')
   expect(updates).toHaveLength(2)
   for (const frame of updates) {
-    expect(JSON.stringify(frame)).toContain('foreground desktop')
+    expect(JSON.stringify(frame)).toContain('desktop_quick_action')
     expect(frame).toMatchObject({ session: {
-      turn_detection: { type: 'semantic_vad_ec', threshold: 0.45, silence_duration_ms: 250 },
-      tools: [{ function: { name: 'voice_delegate_task' } }, { function: { name: 'voice_end_call' } }],
+      turn_detection: { type: 'semantic_vad_ec', threshold: 0.45, silence_duration_ms: 500 },
+      tools: [
+        { function: { name: 'voice_delegate_task' } },
+        { function: { name: 'desktop_quick_action' } },
+        { function: { name: 'voice_end_call' } },
+      ],
     } })
   }
 })

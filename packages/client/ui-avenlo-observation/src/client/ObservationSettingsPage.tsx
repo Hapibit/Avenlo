@@ -1,4 +1,4 @@
-/** Unified system settings section for computer control, Vision Grounder, Co-Driving, R2 preview, and revocation. */
+/** Unified system settings section for computer control, Vision Grounder, Co-Driving, and revocation. */
 import { useEffect, useRef, useState } from 'react'
 import type * as React from 'react'
 import type {
@@ -6,7 +6,7 @@ import type {
   ObservationSettingsView,
   R2ConfirmationPreview,
 } from '@deepseek-ai/dsh-avenlo-observation/types'
-import { Button, Input, Modal, pickDefined, StateDot, Switch, Tag, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, pickDefined, Switch, useAbortableResource } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { NS, ObservationUiKey } from './locales.ts'
 import css from './ObservationSettingsPage.module.css'
@@ -108,7 +108,7 @@ export type ObservationSettingsPageProps =
 
 /**
  * Render native-styled system settings rows for computer control, Vision Grounder sidecar,
- * Co-Driving / Ghost Spotlight toggles, live R2 highlighted PNG modal preview, and one-click revocation.
+ * Co-Driving / Ghost Spotlight toggles, and one-click revocation.
  * @param props - Localized `t` helper and injected `avenloObservation` Remote actions.
  * @returns Settings section JSX element.
  */
@@ -121,11 +121,6 @@ export function ObservationSettingsPage({
   revokeAllGlobal,
   subscribeReset,
   setFeatureSettings,
-  r2SessionId,
-  r2PreviewToken,
-  watchR2Prompt,
-  getR2Preview,
-  onR2Decision,
   listDesktopSkills,
   getDesktopSkill,
   deleteDesktopSkill,
@@ -135,7 +130,6 @@ export function ObservationSettingsPage({
   const [revokeDone, setRevokeDone] = useState(false)
   const [groundingDraft, setGroundingDraft] = useState<{ endpoint: string; model: string } | null>(null)
   const [featureSavedDone, setFeatureSavedDone] = useState(false)
-  const [r2Preview, setR2Preview] = useState<R2ConfirmationPreview | null>(null)
   const lifetimeRef = useRef<AbortController | null>(null)
   const settingsGenerationRef = useRef(0)
   const [streamEpoch, setStreamEpoch] = useState(0)
@@ -187,56 +181,12 @@ export function ObservationSettingsPage({
       controller.abort()
       streamHandle?.dispose()
       lifetimeRef.current = null
+      setPendingOp(null)
     }
   }, [abortSettingsResource, clearSettingsResourceError, setSettings, watchSettings, streamEpoch])
 
-  useEffect(() => {
-    const trimmedSession = r2SessionId?.trim() ?? ''
-    if (trimmedSession.length === 0) {
-      setR2Preview(null)
-      return
-    }
-    const controller = new AbortController()
-    let r2Handle: ReturnType<NonNullable<typeof watchR2Prompt>> | undefined
-    if (watchR2Prompt !== undefined) {
-      void (async () => {
-        try {
-          r2Handle = watchR2Prompt(trimmedSession, controller.signal)
-          for await (const frame of r2Handle) {
-            if (controller.signal.aborted) return
-            if (frame === null || frame.expiresAt <= Date.now()) {
-              setR2Preview(null)
-            } else {
-              setR2Preview(frame)
-            }
-          }
-        } catch (error) {
-          logOptionalSettingsFallback(controller.signal, 'R2 watch stream degraded to token lookup', error)
-        }
-      })()
-    }
-    const trimmedToken = r2PreviewToken?.trim() ?? ''
-    if (getR2Preview !== undefined && trimmedToken.length > 0) {
-      void getR2Preview(trimmedSession, trimmedToken, controller.signal)
-        .then((fetched) => {
-          if (controller.signal.aborted) return
-          if (fetched === null || fetched.expiresAt <= Date.now()) {
-            setR2Preview(prev => (prev?.token === trimmedToken ? null : prev))
-          } else {
-            setR2Preview(fetched)
-          }
-        })
-        .catch((error: unknown) => {
-          logOptionalSettingsFallback(controller.signal, 'R2 preview fetch unavailable', error)
-        })
-    }
-    return () => {
-      controller.abort()
-      r2Handle?.dispose?.()
-    }
-  }, [r2SessionId, r2PreviewToken, watchR2Prompt, getR2Preview, streamEpoch])
-
   useEffect(() => subscribeReset?.(() => {
+    setPendingOp(null)
     setStreamEpoch(value => value + 1)
   }), [subscribeReset])
 
@@ -626,87 +576,6 @@ export function ObservationSettingsPage({
             subscribeReset,
           })}
         />
-      )}
-      {r2Preview !== null && (
-        <Modal
-          open
-          title={t('r2ConfirmTitle')}
-          description={t('r2ConfirmDesc')}
-          closeLabel={t('practiceClose')}
-          onClose={() => {
-            if (onR2Decision !== undefined) {
-              void onR2Decision('deny', r2Preview)
-            }
-          }}
-        >
-          <div className={css.settingRow} data-avenlo-r2-modal="">
-            <div className={css.titleGroup}>
-              <Tag tone="warning">
-                <span className={css.badgeInner}>
-                  <StateDot state="warning" />
-                  <span>{r2Preview.targetLabel}</span>
-                </span>
-              </Tag>
-            </div>
-            <p className={css.description} data-avenlo-r2-summary="">
-              {r2Preview.actionSummary}
-            </p>
-            {(r2Preview.controlName !== undefined || r2Preview.windowId !== undefined || r2Preview.pid !== undefined) && (
-              <details className={css.safetyDetails}>
-                <summary>{t('r2DetailsSummary')}</summary>
-                <p className={css.ambientStatusLine} data-avenlo-r2-identity="">
-                  {[
-                    r2Preview.controlName !== undefined ? t('r2TargetControl', { name: r2Preview.controlName }) : '',
-                    r2Preview.windowId !== undefined ? `windowId=${r2Preview.windowId}` : '',
-                    r2Preview.pid !== undefined ? `pid=${String(r2Preview.pid)}` : '',
-                    r2Preview.exePath !== undefined ? `exe=${r2Preview.exePath}` : '',
-                  ].filter(Boolean).join(' · ')}
-                </p>
-              </details>
-            )}
-            {r2Preview.ocrOrUiaSnippet !== undefined && r2Preview.ocrOrUiaSnippet.length > 0 && (
-              <p className={css.ambientStatusLine}>{r2Preview.ocrOrUiaSnippet}</p>
-            )}
-            {r2Preview.pngBase64 !== undefined
-              && r2Preview.pngBase64.length > 0
-              && /^[A-Za-z0-9+/=]+$/u.test(r2Preview.pngBase64) && (
-              <img
-                src={`data:image/png;base64,${r2Preview.pngBase64}`}
-                alt={r2Preview.actionSummary}
-                data-avenlo-r2-preview-img=""
-                className={css.r2PreviewImg}
-              />
-            )}
-            {onR2Decision !== undefined && (
-              <div className={css.r2Actions}>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  data-avenlo-r2-deny=""
-                  onClick={() => { void onR2Decision('deny', r2Preview) }}
-                >
-                  {t('r2Deny')}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  data-avenlo-r2-allow-session=""
-                  onClick={() => { void onR2Decision('allow-session', r2Preview) }}
-                >
-                  {t('r2AllowSession')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  data-avenlo-r2-allow-once=""
-                  onClick={() => { void onR2Decision('allow-once', r2Preview) }}
-                >
-                  {t('r2AllowOnce')}
-                </Button>
-              </div>
-            )}
-          </div>
-        </Modal>
       )}
     </section>
   )

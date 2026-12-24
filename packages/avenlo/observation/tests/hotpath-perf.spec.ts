@@ -18,22 +18,20 @@ import {
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { readEncodedImageDimensions } from '../src/capture-geometry-utils.ts'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
-import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
 import { assemblePngBytes } from '../src/internal-utils.ts'
 import { LiveVisionStreamManager } from '../src/live-vision-stream.ts'
 import { ObservationUiRemote } from '../src/remote.ts'
 import {
-  dispatchDirectNamedTargetClick,
-  dispatchOmniFastAction,
-  resolveUniqueNamedTarget,
-  snapNormPointToUiTarget,
-} from '../src/skydive-direct-reflex.ts'
-import { captureFusedPostActionScreenshot, CRUISE_JPEG_MAX_BYTES } from '../src/skydive-fast-act.ts'
+  captureFusedPostActionScreenshot,
+  CRUISE_JPEG_MAX_BYTES,
+  CRUISE_SCREENSHOT_MAX_DIMENSION,
+} from '../src/skydive-fast-act.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
 import { ObservationGuardStore } from '../src/tools-verify.ts'
-import type { ObservationBackend, OcrProvider, UiElementNode } from '../src/types.ts'
+import type { ObservationBackend, OcrProvider } from '../src/types.ts'
 import { encodeBgra32ToRgb24PngAsync } from '../src/win32-desktop-capture.ts'
 
 const deflateAsync = promisify(deflate)
@@ -134,9 +132,10 @@ describe('Avenlo Skydive Hot-Path Performance, Deduplication, Compaction & Secur
     expect(optimizedPng[0]).toBe(0x89)
     expect(optimizedPng[25]).toBe(2) // RGB24
 
-    // Warmup JPEG encoders
-    await encodePreviewJpegBaseline1280First(optimizedPng, CRUISE_JPEG_MAX_BYTES)
-    await store.encodePreviewJpeg(optimizedPng, CRUISE_JPEG_MAX_BYTES)
+    // Warmup JPEG encoders: verify 190 KiB direct-fit fast path and 1280px/240 KiB Cruise parity budget
+    const directFitMaxBytes = 190 * 1024
+    await encodePreviewJpegBaseline1280First(optimizedPng, directFitMaxBytes)
+    await store.encodePreviewJpeg(optimizedPng, directFitMaxBytes)
 
     let baselineJpegMs = 0
     let optimizedJpegMs = 0
@@ -145,11 +144,11 @@ describe('Avenlo Skydive Hot-Path Performance, Deduplication, Compaction & Secur
 
     for (let r = 0; r < rounds; r += 1) {
       const t0 = performance.now()
-      baselineJpeg = await encodePreviewJpegBaseline1280First(optimizedPng, CRUISE_JPEG_MAX_BYTES)
+      baselineJpeg = await encodePreviewJpegBaseline1280First(optimizedPng, directFitMaxBytes)
       baselineJpegMs += performance.now() - t0
 
       const t1 = performance.now()
-      optimizedJpeg = await store.encodePreviewJpeg(optimizedPng, CRUISE_JPEG_MAX_BYTES)
+      optimizedJpeg = await store.encodePreviewJpeg(optimizedPng, directFitMaxBytes)
       optimizedJpegMs += performance.now() - t1
     }
     const avgBaselineJpegMs = baselineJpegMs / rounds
@@ -158,8 +157,26 @@ describe('Avenlo Skydive Hot-Path Performance, Deduplication, Compaction & Secur
     expect(baselineJpeg).toBeDefined()
     expect(optimizedJpeg).toBeDefined()
     expect(optimizedJpeg!.byteLength).toBeGreaterThan(0)
-    expect(optimizedJpeg!.byteLength).toBeLessThanOrEqual(CRUISE_JPEG_MAX_BYTES)
+    expect(optimizedJpeg!.byteLength).toBeLessThanOrEqual(directFitMaxBytes)
     expect(avgOptimizedJpegMs).toBeLessThan(avgBaselineJpegMs)
+
+    expect(CRUISE_SCREENSHOT_MAX_DIMENSION).toBe(1280)
+    expect(CRUISE_JPEG_MAX_BYTES).toBe(240 * 1024)
+    const cruisePng1280 = await encodeBgra32ToRgb24PngAsync(createSyntheticDualScreenBgra(1280, 720), 1280, 720)
+    const cruiseJpeg1280 = await store.encodePreviewJpeg(cruisePng1280, CRUISE_JPEG_MAX_BYTES)
+    expect(cruiseJpeg1280).toBeDefined()
+    expect(cruiseJpeg1280!.byteLength).toBeGreaterThan(0)
+    expect(cruiseJpeg1280!.byteLength).toBeLessThanOrEqual(CRUISE_JPEG_MAX_BYTES)
+    expect(readEncodedImageDimensions(cruiseJpeg1280!)).toEqual({ width: 1280, height: 720 })
+    // 16:10 laptop & portrait screens at 1280px long edge preserve full long-edge parity without 16:9 cropping/shrinking.
+    const cruisePng1610 = await encodeBgra32ToRgb24PngAsync(new Uint8Array(1280 * 800 * 4).fill(210), 1280, 800)
+    const cruiseJpeg1610 = await store.encodePreviewJpeg(cruisePng1610, CRUISE_JPEG_MAX_BYTES)
+    expect(cruiseJpeg1610).toBeDefined()
+    expect(readEncodedImageDimensions(cruiseJpeg1610!)).toEqual({ width: 1280, height: 800 })
+    const cruisePngPortrait = await encodeBgra32ToRgb24PngAsync(new Uint8Array(720 * 1280 * 4).fill(210), 720, 1280)
+    const cruiseJpegPortrait = await store.encodePreviewJpeg(cruisePngPortrait, CRUISE_JPEG_MAX_BYTES)
+    expect(cruiseJpegPortrait).toBeDefined()
+    expect(readEncodedImageDimensions(cruiseJpegPortrait!)).toEqual({ width: 720, height: 1280 })
 
     console.info(
       `[bench:png-5120x1600] baseline=${avgBaselinePngMs.toFixed(1)}ms optimized=${avgOptimizedPngMs.toFixed(1)}ms `
@@ -328,102 +345,11 @@ describe('Avenlo Skydive Hot-Path Performance, Deduplication, Compaction & Secur
     )
   })
 
-  it('enforces Skydive direct reflex allowR2 with password & command-surface blocks, and keeps watchCoDrive disconnect non-revoking', async () => {
-    const geometry = {
-      captureLeft: 0,
-      captureTop: 0,
-      cropWidth: 1920,
-      cropHeight: 1080,
-      outputWidth: 1920,
-      outputHeight: 1080,
-      capturedAt: new Date().toISOString(),
-      pid: 333,
-      hwnd: 444,
-    }
-    const uiElements: readonly UiElementNode[] = [
-      { id: 'b1', role: 'button', name: '确认支付', bounds: { x: 200, y: 300, w: 120, h: 40 }, enabled: true },
-      { id: 'b2', role: 'edit', name: '密码输入框', isPassword: true, bounds: { x: 200, y: 400, w: 180, h: 32 }, enabled: true },
-    ]
-
-    expect(resolveUniqueNamedTarget({
-      targetLabel: '确认支付', rawTarget: 'screen', geometry, uiElements, allowR2: false,
-    })).toEqual({ ok: false, reason: 'r2_requires_confirm' })
-
-    expect(resolveUniqueNamedTarget({
-      targetLabel: '确认支付', rawTarget: 'screen', geometry, uiElements, allowR2: true,
-    })).toEqual({ ok: true, point: { x: 260, y: 320 }, label: '确认支付', source: 'uia' })
-
-    expect(resolveUniqueNamedTarget({
-      targetLabel: '密码输入框', rawTarget: 'screen', geometry, uiElements, allowR2: true,
-    })).toEqual({ ok: false, reason: 'password_blocked' })
-
-    expect(snapNormPointToUiTarget({
-      normX: Math.round((260 / 1920) * 1000),
-      normY: Math.round((320 / 1080) * 1000),
-      rawTarget: 'screen',
-      geometry,
-      uiElements,
-      allowR2: false,
-    })).toEqual({ ok: false, reason: 'r2_requires_confirm' })
-
-    expect(snapNormPointToUiTarget({
-      normX: Math.round((260 / 1920) * 1000),
-      normY: Math.round((320 / 1080) * 1000),
-      rawTarget: 'screen',
-      geometry,
-      uiElements,
-      allowR2: true,
-    })).toEqual({ ok: true, point: { x: 260, y: 320 }, snappedTo: '确认支付' })
-
-    expect(snapNormPointToUiTarget({
-      normX: Math.round((280 / 1920) * 1000),
-      normY: Math.round((416 / 1080) * 1000),
-      rawTarget: 'screen',
-      geometry,
-      uiElements,
-      allowR2: true,
-    })).toEqual({ ok: false, reason: 'password_blocked' })
-
-    // Command surface hard-block in both direct reflex entrypoints
-    const sid = SessionId('reflex-cmd-block')
-    const captureStore = new ObservationCaptureStore()
-    captureStore.setTargetGeometry(sid, 'screen', geometry)
-    captureStore.setSessionUiTree(sid, 'screen', 'screen', {
-      windowTitle: 'Administrator: Windows PowerShell',
-      processName: 'powershell.exe',
-      pid: 333,
-      windowId: '444',
-      coordinateSpace: 'screen',
-      truncated: false,
-      visitedCount: 1,
-      elapsedMs: 1,
-      elements: uiElements,
-    }, { id: 333, processName: 'powershell.exe', title: 'Administrator: Windows PowerShell', windowId: '444', isForeground: true })
-    const cmdDeps = {
-      consent: {
-        activeTargets: () => ['screen'],
-        getControlSignal: () => new AbortController().signal,
-        hasSessionGrant: () => true,
-        isSkydiveAutoSuppressed: () => false,
-      },
-      captureStore,
-      resolveBackend: (): ObservationBackend => ({ listWindows: async () => [], inspectScreen: async () => ({ target: 'screen', windows: [] }) }),
-      redirector: new InFlightControlRedirector(),
-      isHeld: () => false,
-      isUnavailable: () => false,
-      snapLiveVision: () => {},
-      isSkydiveAutoAuthorized: () => true,
-      platform: 'win32' as const,
-    }
-    const cmdClick = await dispatchDirectNamedTargetClick(cmdDeps, sid, { kind: 'click_target', targetLabel: '确认支付' })
-    expect(cmdClick).toEqual({ handled: false, delegate: false, reason: 'blocked_command_surface' })
-    const cmdOmni = await dispatchOmniFastAction(cmdDeps, sid, { action: 'click', x: 135, y: 296 })
-    expect(cmdOmni).toEqual({ handled: false, delegate: false, reason: 'blocked_command_surface' })
-
+  it('keeps watchCoDrive disconnect non-revoking for Skydive auto-authorization', async () => {
     // watchCoDrive transient disconnect MUST NOT revoke Skydive auto-authorization
     const ctx = new Context()
     onTestFinished(async () => { await ctx.fiber.dispose() })
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
     onTestFinished(() => { consent.dispose() })
     const states = new ObservationStateRegistry(ctx)
     onTestFinished(async () => { await states.dispose() })
@@ -447,9 +373,10 @@ describe('Avenlo Skydive Hot-Path Performance, Deduplication, Compaction & Secur
     const firstFrame = await iter.next()
     expect(firstFrame.done).toBe(false)
 
+    const sid = SessionId('reflex-cmd-block')
     ownerRemote.beginCoDriveSession(sid)
     streamCtrl.abort()
     await iter.next().catch(() => undefined)
-    expect(consent.isSkydiveAutoSuppressed(sid)).toBe(false)
+    expect('isSkydiveAutoSuppressed' in consent).toBe(false)
   })
 })

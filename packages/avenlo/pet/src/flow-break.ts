@@ -8,10 +8,13 @@ import {
   drainOwnedAmbientCandidates,
   enqueueDeferredAmbient,
   isDeepFlowPulse,
+  isRetryableProactiveFailure,
   parseQueuedBubbleMetadata,
+  requeuePreservingMetadata,
 } from './ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from './desktop.ts'
 import type { AmbientAttentionGate } from './inner-state-notices.ts'
+import type { PetProactiveDeliveryInput, PetProactiveDeliveryOutcome } from './proactive-delivery-bridge.ts'
 import { buildQuickChatBubbleActions, isRecord, localDayKey, lruSet, pickDefined } from './shared.ts'
 import { PET_OWNER_SESSION } from './store.ts'
 
@@ -65,6 +68,8 @@ export interface FlowBreakTrackerOptions {
       actionHint?: import('./types.ts').PetNoticeActionHint
     },
   ) => boolean
+  /** Optional cross-device delivery bridge routing break check-ins through `avenloAttentionArbiter`. */
+  deliverNotice?: (input: PetProactiveDeliveryInput) => Promise<PetProactiveDeliveryOutcome>
   /** Optional predicate reading companion silence state (`true` suppresses notices). */
   isSilent?: () => boolean
   /** Optional predicate reading global panic-silent state (`true` suppresses notices). */
@@ -121,6 +126,7 @@ export class FlowBreakTracker {
   private readonly now: () => number
   private readonly allRootsIdle: () => boolean
   private readonly pushNotice: FlowBreakTrackerOptions['pushNotice']
+  private readonly deliverNotice: FlowBreakTrackerOptions['deliverNotice']
   private readonly isSilent: () => boolean
   private readonly isPanicSilent: () => boolean
   private readonly hasActiveCall: () => boolean
@@ -146,12 +152,14 @@ export class FlowBreakTracker {
   private pendingTimer: ReturnType<typeof setTimeout> | undefined
   private lastPulse: FlowDesktopPulseInput | undefined
   private readonly recentlyReplannedKeys = new Map<string, number>()
+  private pendingDelivery: Promise<void> | undefined
   private disposed = false
 
   constructor(options: FlowBreakTrackerOptions) {
     this.now = options.now ?? Date.now
     this.allRootsIdle = options.allRootsIdle
     this.pushNotice = options.pushNotice
+    this.deliverNotice = options.deliverNotice
     this.isSilent = options.isSilent ?? (() => false)
     this.isPanicSilent = options.isPanicSilent ?? (() => false)
     this.hasActiveCall = options.hasActiveCall ?? (() => false)
@@ -253,6 +261,11 @@ export class FlowBreakTracker {
     return typeof this.attentionGate === 'function' ? this.attentionGate() : this.attentionGate
   }
 
+  private isFocusBlocked(gate: AmbientAttentionGate | undefined, nowMs: number): boolean {
+    const level = gate?.getFocusLevel?.(nowMs)
+    return level === 'L0_CODING_FLOW' || level === 'DND_OR_CALL'
+  }
+
   private enqueueDeferredBreak(
     sessionId: SessionId,
     pulse: FlowDesktopPulseInput | undefined,
@@ -291,7 +304,7 @@ export class FlowBreakTracker {
     const level = this.proactivity()
     if (level !== undefined && level < DEFAULT_MIN_PROACTIVITY) return false
     const gate = this.resolveAttentionGate()
-    if (gate?.replanAmbient === undefined) return false
+    if (gate?.replanAmbient === undefined || this.isFocusBlocked(gate, nowMs)) return false
     const outcome = dispatchReplannedAmbientQueue({
       gate,
       liveContext: buildLiveAmbientContext({
@@ -318,25 +331,81 @@ export class FlowBreakTracker {
         const meta = parseQueuedBubbleMetadata(candidate)
         const targetSid = (candidate.sessionId ?? sessionId) as SessionId
         const actions = meta.actions ?? buildQuickChatBubbleActions('刚忙完这一小段，陪我歇两分钟聊两句～')
-        if (!this.pushNotice(targetSid, candidate.text, meta.ttlMs ?? this.noticeTtlMs, {
+        const dedupeKey = candidate.dedupeKey || candidate.id
+        return this.dispatchBreakNotice(targetSid, candidate.text, meta.ttlMs ?? this.noticeTtlMs, {
           noticeId: `flow-break-${randomUUID()}`,
           actions,
           priority: resolvedMode === 'peripheral-glow' || isGlow ? 'normal' : 'interactive',
           actionHint: meta.actionHint ?? 'comfort',
-        })) {
-          return false
-        }
-        this.noticeCursor++
-        this.dailyNotices++
-        this.lastNoticeAt = nowMs
-        gate.recordAmbientEmitted('flow-break', nowMs)
-        this.budget?.recordEmit(nowMs)
-        this.buckets.clear()
-        this.completedTurns = 0
-        return true
+        }, nowMs, gate, (reason) => {
+          this.recentlyReplannedKeys.delete(dedupeKey)
+          const blocked = this.disposed || this.isSilent() || this.isPanicSilent() || this.hasActiveCall()
+          if (!blocked && isRetryableProactiveFailure(reason) && candidate.expiresAt > this.now()) {
+            requeuePreservingMetadata(gate, candidate)
+          }
+        })
       },
     })
     return outcome.delivered > 0
+  }
+
+  private dispatchBreakNotice(
+    sessionId: SessionId,
+    text: string,
+    ttlMs: number,
+    options: {
+      noticeId: string
+      actions: readonly PetBubbleAction[]
+      priority: 'normal' | 'interactive'
+      actionHint: import('./types.ts').PetNoticeActionHint
+    },
+    nowMs: number,
+    gate: AmbientAttentionGate | undefined,
+    onAsyncFailed?: (reason?: string) => void,
+  ): boolean {
+    const commitDelivered = (viaArbiter: boolean): void => {
+      this.noticeCursor++
+      this.dailyNotices++
+      this.lastNoticeAt = nowMs
+      lruSet(this.recentlyReplannedKeys, `flow-break:${sessionId}`, nowMs, 32)
+      if (!viaArbiter) gate?.recordAmbientEmitted('flow-break', nowMs)
+      this.budget?.recordEmit(nowMs)
+      this.buckets.clear()
+      this.completedTurns = 0
+    }
+    if (this.deliverNotice !== undefined) {
+      if (this.pendingDelivery !== undefined) return false
+      const task = this.deliverNotice({
+        source: 'flow-break',
+        category: 'flow-break',
+        sessionId,
+        text,
+        ttlMs,
+        options,
+        nowMs,
+      }).then((outcome) => {
+        if (this.disposed) return
+        if (outcome.delivered) commitDelivered(outcome.viaArbiter)
+        else onAsyncFailed?.(outcome.reason)
+      }).catch((error: unknown) => {
+        console.warn('pet: flow-break proactive delivery failed:', error instanceof Error ? error.message : String(error))
+        onAsyncFailed?.('arbiter_dispatch_error')
+      }).finally(() => {
+        if (this.pendingDelivery === task) this.pendingDelivery = undefined
+      })
+      this.pendingDelivery = task
+      return true
+    }
+    if (!this.pushNotice(sessionId, text, ttlMs, options)) {
+      return false
+    }
+    commitDelivered(false)
+    return true
+  }
+
+  /** Wait for any in-flight cross-device proactive delivery to settle (for deterministic tests). */
+  flushPendingDelivery(): Promise<void> {
+    return this.pendingDelivery ?? Promise.resolve()
   }
 
   private tryEmit(sessionId: SessionId): boolean {
@@ -353,6 +422,7 @@ export class FlowBreakTracker {
       return false
     }
     const gate = this.resolveAttentionGate()
+    if (this.isFocusBlocked(gate, nowMs)) return false
     if (gate !== undefined) {
       if (!gate.canEmitAmbient('flow-break', nowMs, {
         silent: this.isSilent(),
@@ -371,23 +441,12 @@ export class FlowBreakTracker {
 
     const text = BREAK_NOTICES[this.noticeCursor % BREAK_NOTICES.length] ?? BREAK_NOTICES[0]
     const actions = buildQuickChatBubbleActions('刚忙完这一小段，陪我歇两分钟聊两句～')
-    if (!this.pushNotice(sessionId, text, this.noticeTtlMs, {
+    return this.dispatchBreakNotice(sessionId, text, this.noticeTtlMs, {
       noticeId: `flow-break-${randomUUID()}`,
       actions,
       priority: 'interactive',
       actionHint: 'comfort',
-    })) {
-      return false
-    }
-    this.noticeCursor++
-    this.dailyNotices++
-    this.lastNoticeAt = nowMs
-    lruSet(this.recentlyReplannedKeys, `flow-break:${sessionId}`, nowMs, 32)
-    gate?.recordAmbientEmitted('flow-break', nowMs)
-    this.budget?.recordEmit(nowMs)
-    this.buckets.clear()
-    this.completedTurns = 0
-    return true
+    }, nowMs, gate)
   }
 
   /** Immediately cancel any armed idle settle timer (e.g. on panic-silent or silence toggle). */

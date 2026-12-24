@@ -3,12 +3,16 @@
   --glass: var(--dsw-alias-bg-layer-1);
   --danger: color-mix(in srgb, var(--dsw-alias-state-error-primary) 80%, var(--ink));
   --edge: min(145px, 50vw);
-  --center: clamp(var(--edge), calc(50vw + var(--dx)), calc(100vw - var(--edge)));
+  --center: clamp(var(--edge), calc(50vw + var(--dx, 0px)), calc(100vw - var(--edge)));
   position: fixed;
   z-index: 1050;
-  top: clamp(8px, calc(8px + var(--dy)), max(8px, calc(100vh - 108px)));
-  left: var(--center);
-  transform: translateX(-50%);
+  top: 8px;
+  left: 50%;
+  transform: translate3d(
+    calc(var(--center) - 50vw - 50%),
+    clamp(0px, var(--dy, 0px), max(0px, calc(100vh - 116px))),
+    0
+  );
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -37,7 +41,18 @@
 }
 .cloud canvas { filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--dsw-static-blue-950) 20%, transparent)); }
 @media (prefers-reduced-motion: no-preference) {
-  .cloud canvas { filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--dsw-static-blue-950) calc(20% + min(20%, var(--level, 0) * 100%)), transparent)); }
+  .cloud::before {
+    content: "";
+    position: absolute;
+    inset: -3px 0 auto;
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    pointer-events: none;
+    background: radial-gradient(circle at 50% 52%, color-mix(in srgb, var(--dsw-static-blue-950) 24%, transparent) 0%, transparent 72%);
+    opacity: min(1, calc(var(--level, 0) * 5));
+    transform: translateY(1px);
+  }
 }
 .cloud canvas:not([data-painted]) {
   background: radial-gradient(var(--dsw-static-blue-300), var(--dsw-static-blue-500) 56%, transparent 58%);

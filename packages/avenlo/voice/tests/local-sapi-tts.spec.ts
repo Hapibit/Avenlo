@@ -621,6 +621,8 @@ describe('avenloReminderSpeech local Windows SAPI fallback integration', () => {
     cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 5 }))
     vi.stubEnv('DSH_HOME', home)
     vi.stubEnv('DASHSCOPE_API_KEY', '')
+    vi.stubEnv('AI_DASHSCOPE_API_KEY', '')
+    vi.stubEnv('QWEN_API_KEY', '')
 
     if (options?.baseUrl !== undefined) {
       // Bypass write validation directly if testing invalid URL config in store is unnecessary;

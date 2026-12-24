@@ -6,6 +6,11 @@ import type { PetBubbleAction } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type { PetBubbleCapsule, PetDesktopEvent } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import { PET_MEMES } from './memes.ts'
 import type { PetBubbleTimerController } from './pet-bubble-controller.ts'
+import {
+  createPetBubbleHistoryStore,
+  type PetBubbleHistoryEntry,
+  type PetBubbleHistorySource,
+} from './pet-bubble-history.ts'
 import { el, pickDefined, runPetClientBestEffort, stopProp } from './pet-document-types.ts'
 import type { PetTactileReactionHelper } from './pet-tactile-reactions.ts'
 
@@ -70,6 +75,7 @@ export interface PetBubbleViewHost {
     readonly hasDetail: boolean
   }) => void
   readonly onBubbleCleared?: () => void
+  readonly onHistoryChanged?: () => void
   readonly onUserGesture?: () => void
   readonly openComposerFromBubble: (draft?: string) => void
   readonly report: (event: PetDesktopEvent) => void
@@ -77,9 +83,14 @@ export interface PetBubbleViewHost {
 
 export interface PetBubbleViewController {
   readonly setStatus: (
-    text: string, ttl?: number, image?: string, detail?: string, interactiveMeta?: PetBubbleInteractiveMeta,
+    text: string, ttl?: number, image?: string, detail?: string,
+    interactiveMeta?: PetBubbleInteractiveMeta, source?: PetBubbleHistorySource,
   ) => void
   readonly clearHistory: () => void
+  readonly getRecentHistory: () => readonly PetBubbleHistoryEntry[]
+  readonly getRecentHistoryCount: () => number
+  readonly clearRecentHistory: () => void
+  readonly recallHistoryEntry: (entry: PetBubbleHistoryEntry) => void
   readonly cancelPendingHold: () => void
   readonly finishActivePtt: (emitRelease: boolean) => void
 }
@@ -90,13 +101,14 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
     isDisposed, getGeneration, isControlsMounted, isCallSpeaking, isCallRequested,
     isPttFailureNoticeActive, setPttFailureNoticeActive, setChipPttCapturing,
     onResetBubbleMeta, layoutStatus, requestInputSync, onBubbleVisibilityChange, onBubbleHoverSync,
-    onBubblePresented, onBubbleCleared, onUserGesture, openComposerFromBubble, report,
+    onBubblePresented, onBubbleCleared, onHistoryChanged, onUserGesture, openComposerFromBubble, report,
   } = host
 
   let pendingChipHoldCancel: (() => void) | undefined
   let activeChipPttCleanup: ((emitRelease: boolean) => void) | undefined
   let currentBubble: PetBubbleSnapshot | undefined
   let recallBubble: PetBubbleSnapshot | undefined
+  const recentHistory = createPetBubbleHistoryStore(20)
 
   const isImportantSnapshot = (snap: PetBubbleSnapshot): boolean => (
     snap.text !== '' && (snap.interactiveMeta?.priority === 'interactive' || (snap.interactiveMeta?.actions?.length ?? 0) > 0)
@@ -205,6 +217,7 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
     detail?: string,
     interactiveMeta?: PetBubbleInteractiveMeta,
     isRecallSwap = false,
+    source?: PetBubbleHistorySource,
   ): void => {
     if (text === '') clearHistory()
     else if (!isRecallSwap && currentBubble !== undefined && currentBubble.text !== text && isImportantSnapshot(currentBubble)) {
@@ -229,6 +242,12 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
     if (recallBubble !== undefined && nowShown - recallBubble.savedAt > RECALL_MAX_AGE_MS) recallBubble = undefined
     const activeSnap: PetBubbleSnapshot = pickDefined({ text, ttl, image, detail, interactiveMeta, savedAt: nowShown })
     currentBubble = activeSnap
+    if (!isRecallSwap) {
+      const recorded = recentHistory.record(pickDefined({
+        text, timestamp: nowShown, source, ttl, detail, image, interactiveMeta,
+      }))
+      if (recorded !== undefined) onHistoryChanged?.()
+    }
     const emitAction = (actionId: string, sessionId?: string, draft?: string): void => {
       const activeGen = getGeneration()
       if (activeGen <= 0) return
@@ -392,10 +411,28 @@ export function createPetBubbleViewController(host: PetBubbleViewHost): PetBubbl
   }
 
   return {
-    setStatus: (text, ttl = 4500, image, detail, interactiveMeta) => {
-      setStatusInternal(text, ttl, image, detail, interactiveMeta, false)
+    setStatus: (text, ttl = 4500, image, detail, interactiveMeta, source) => {
+      setStatusInternal(text, ttl, image, detail, interactiveMeta, false, source)
     },
     clearHistory,
+    getRecentHistory: () => recentHistory.list(),
+    getRecentHistoryCount: () => recentHistory.count(),
+    clearRecentHistory: () => {
+      if (recentHistory.count() === 0) return
+      recentHistory.clear()
+      onHistoryChanged?.()
+    },
+    recallHistoryEntry: (entry) => {
+      setStatusInternal(
+        entry.text,
+        Math.max(entry.ttl, 12_000),
+        entry.image,
+        entry.detail,
+        entry.interactiveMeta,
+        true,
+        entry.source,
+      )
+    },
     cancelPendingHold,
     finishActivePtt,
   }

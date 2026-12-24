@@ -148,7 +148,7 @@ function attachAsrStreamSession(
   let carryByte: Buffer | undefined
   let asr: AsrStreamHandle | undefined
   let finishTimer: ReturnType<typeof setTimeout> | undefined
-  const committed: string[] = []
+  let committedText = ''
   let currentPartial = ''
 
   const clearFinishTimer = (): void => {
@@ -158,14 +158,13 @@ function attachAsrStreamSession(
     }
   }
 
-  const joinTranscript = (): string => {
-    const parts = currentPartial.length > 0 ? [...committed, currentPartial] : committed
-    let combined = ''
-    for (const part of parts) {
-      combined = combined.length === 0 ? part : joinVoiceSegments(combined, part)
-    }
-    return combined.trim()
-  }
+  const joinTranscript = (): string => (
+    currentPartial.length === 0
+      ? committedText
+      : committedText.length === 0
+        ? currentPartial
+        : joinVoiceSegments(committedText, currentPartial)
+  )
 
   const cleanup = (): void => {
     if (closed) return
@@ -328,7 +327,9 @@ function attachAsrStreamSession(
           if (closed || terminalSent) return
           const trimmed = text.trim()
           currentPartial = ''
-          if (trimmed.length > 0) committed.push(trimmed)
+          if (trimmed.length > 0) {
+            committedText = committedText.length === 0 ? trimmed : joinVoiceSegments(committedText, trimmed)
+          }
           sendJson(ws, { type: 'partial', text: joinTranscript() }, webCtx.logger)
         },
         onFinished: () => {

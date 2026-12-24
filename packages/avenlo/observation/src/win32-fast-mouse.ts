@@ -74,6 +74,8 @@ export const MOUSEEVENTF_ABSOLUTE = 0x8000
 export const WIN32_WHEEL_DELTA = 120
 /** Win32 virtual-key code for `Escape` (`VK_ESCAPE = 0x1B`). */
 export const VK_ESCAPE = 0x1b
+/** Fixed 32-bit `dwExtraInfo` fingerprint (`'AVNL'`) stamping Avenlo-synthesized Win32 inputs. */
+export const AVENLO_INPUT_MARKER = 0x4156_4e4cn
 
 /**
  * Encode a sequence of Win32 mouse events into exact ABI-aligned `INPUT[]` memory
@@ -102,7 +104,7 @@ export function encodeWin32MouseInputs(
     buf.writeUInt32LE((Math.trunc(ev.time ?? 0)) >>> 0, base + unionOffset + 16)
     const extra = typeof ev.dwExtraInfo === 'bigint'
       ? ev.dwExtraInfo
-      : BigInt(Math.trunc(ev.dwExtraInfo ?? 0))
+      : BigInt(Math.trunc(ev.dwExtraInfo ?? Number(AVENLO_INPUT_MARKER)))
     if (pointerSize === 8) {
       buf.writeBigUInt64LE(BigInt.asUintN(64, extra), base + 32)
     } else {
@@ -331,7 +333,9 @@ function defaultAbortableSleepMs(ms: number, signal?: AbortSignal): Promise<void
 export async function executeFastMouseBatch(
   steps: readonly FastMouseStep[],
   ffi: Win32MouseFfi,
-  options: FastMouseExecutionOptions & { readonly assertHit?: (point?: FastMousePoint) => void } = {},
+  options: FastMouseExecutionOptions & {
+    readonly assertHit?: (point?: FastMousePoint, opts?: { readonly allowCrossPid?: boolean }) => void
+  } = {},
 ): Promise<FastMouseBatchResult> {
   const nowMs = options.nowMs ?? (() => performance.now())
   const sleepMs = options.sleepMs ?? defaultAbortableSleepMs
@@ -352,12 +356,9 @@ export async function executeFastMouseBatch(
 
   const initialCursor = ffi.getCursorPos()
   let lastKnownPos: FastMousePoint = initialCursor ?? { x: virtualBounds.left, y: virtualBounds.top }
-  let lastExpectedPos: FastMousePoint | undefined
-  let preSendCursorPos: FastMousePoint | undefined
   let lastSyncFailed = false
   let dispatchedEvents = 0
   let executedSteps = 0
-  let prevEscDown = ffi.getAsyncKeyState !== undefined ? (ffi.getAsyncKeyState(VK_ESCAPE) & 0x8000) !== 0 : false
   const heldButtons = new Set<FastMouseButton>()
 
   const releaseHeldButtons = (): void => {
@@ -395,33 +396,12 @@ export async function executeFastMouseBatch(
       releaseHeldButtons()
       return snap
     }
-    if (ffi.getAsyncKeyState !== undefined) {
-      const escDown = (ffi.getAsyncKeyState(VK_ESCAPE) & 0x8000) !== 0
-      if (escDown && !prevEscDown) {
-        killSwitch.recordEscapeKey(Date.now())
-      }
-      prevEscDown = escDown
-    }
     if (killSwitch.isTripped()) {
       releaseHeldButtons()
       return killSwitch.snapshot()
     }
     const curPos = ffi.getCursorPos()
-    if (curPos !== null) {
-      lastKnownPos = curPos
-      // When SetCursorPos could not synchronously move the cursor and it stayed parked at preSendCursorPos (<4px),
-      // avoid falsely blaming human takeover; real physical moves (>=4px from preSend) still trip immediately.
-      const cursorUnflushedAfterSyncFailure =
-        lastSyncFailed
-        && preSendCursorPos !== undefined
-        && Math.hypot(curPos.x - preSendCursorPos.x, curPos.y - preSendCursorPos.y) < 4
-      const expectedForTakeover = cursorUnflushedAfterSyncFailure ? undefined : lastExpectedPos
-      const snap = killSwitch.checkCursor(curPos, expectedForTakeover, virtualBounds)
-      if (snap.tripped) {
-        releaseHeldButtons()
-        return snap
-      }
-    }
+    if (curPos !== null) lastKnownPos = curPos
     return killSwitch.snapshot()
   }
 
@@ -436,16 +416,21 @@ export async function executeFastMouseBatch(
     dispatchedEvents,
   })
 
+  const within1Px = (pt: FastMousePoint | null, norm: NormalizedVirtualCoord): boolean =>
+    pt !== null && Math.abs(pt.x - norm.clampedX) <= 1 && Math.abs(pt.y - norm.clampedY) <= 1
+
   const syncCursorToPhysicalPos = (norm: NormalizedVirtualCoord): boolean => {
     lastSyncFailed = false
     if (dryRun || ffi.setCursorPos === undefined) return false
     try {
-      const ok = ffi.setCursorPos(norm.clampedX, norm.clampedY)
+      let ok = ffi.setCursorPos(norm.clampedX, norm.clampedY)
       if (ok) {
         // Cross-monitor mixed-DPI jumps on Windows 10/11 can clamp on the first SetCursorPos; re-snap once if off.
-        const actual = ffi.getCursorPos()
-        if (actual && (Math.abs(actual.x - norm.clampedX) > 1 || Math.abs(actual.y - norm.clampedY) > 1)) {
-          ffi.setCursorPos(norm.clampedX, norm.clampedY)
+        let actual = ffi.getCursorPos()
+        if (actual && !within1Px(actual, norm)) {
+          ok = ffi.setCursorPos(norm.clampedX, norm.clampedY)
+          actual = ok ? ffi.getCursorPos() : null
+          if (ok && !within1Px(actual, norm)) ok = false
         }
       }
       lastSyncFailed = !ok
@@ -457,20 +442,25 @@ export async function executeFastMouseBatch(
     }
   }
 
-  const dispatchClickSpecsWithDwell = async (specs: readonly Win32MouseEventSpec[]): Promise<KillSwitchSnapshot | null> => {
+  const dispatchClickSpecsWithDwell = async (
+    specs: readonly Win32MouseEventSpec[],
+    skipInitialPreSafety = false,
+  ): Promise<KillSwitchSnapshot | null> => {
     const pureSpecs = specs.map(s => ({ ...s, dx: 0, dy: 0 }))
     const isPairedClicks = pureSpecs.length >= 2
       && pureSpecs.length % 2 === 0
       && pureSpecs.every(s => (s.dwFlags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL)) === 0)
     if (!isPairedClicks) {
-      const safety = checkSafety()
-      if (safety.tripped) return safety
+      const safety = skipInitialPreSafety ? null : checkSafety()
+      if (safety !== null && safety.tripped) return safety
       sendSpecs(pureSpecs)
       return null
     }
     for (let i = 0; i < pureSpecs.length; i += 2) {
-      const preSafety = checkSafety()
-      if (preSafety.tripped) return preSafety
+      if (i === 0 && !skipInitialPreSafety) {
+        const preSafety = checkSafety()
+        if (preSafety.tripped) return preSafety
+      }
       const down = pureSpecs[i]
       const up = pureSpecs[i + 1]
       if (down) sendSpecs([down])
@@ -487,16 +477,15 @@ export async function executeFastMouseBatch(
     return null
   }
 
-  const recordTargetPos = (norm: NormalizedVirtualCoord, priorPos: FastMousePoint): void => {
-    preSendCursorPos = priorPos
+  const recordTargetPos = (norm: NormalizedVirtualCoord, _priorPos: FastMousePoint): void => {
     lastKnownPos = { x: norm.clampedX, y: norm.clampedY }
-    if (!dryRun) lastExpectedPos = lastKnownPos
   }
 
   const moveAlongTrajectory = async (
     targetX: number,
     targetY: number,
     profile: MouseSpeedProfile,
+    allowCrossPid = false,
   ): Promise<KillSwitchSnapshot | null> => {
     const waypoints = planMouseTrajectory(lastKnownPos, { x: targetX, y: targetY }, profile)
     for (const wp of waypoints) {
@@ -505,7 +494,7 @@ export async function executeFastMouseBatch(
       if (safety.tripped) return safety
       const priorPos = lastKnownPos
       const norm = normalizeVirtualDesktopCoord(wp.x, wp.y, virtualBounds)
-      if (heldButtons.size > 0) options.assertHit?.({ x: norm.clampedX, y: norm.clampedY })
+      if (heldButtons.size > 0 || allowCrossPid) options.assertHit?.({ x: norm.clampedX, y: norm.clampedY }, { allowCrossPid: true })
       const positioned = syncCursorToPhysicalPos(norm)
       if (!positioned) sendSpecs([{ dx: norm.dx, dy: norm.dy, dwFlags: norm.flags }])
       recordTargetPos(norm, priorPos)
@@ -513,35 +502,48 @@ export async function executeFastMouseBatch(
     return null
   }
 
+  const hasClickDownSpec = (specs: readonly Win32MouseEventSpec[]): boolean =>
+    specs.some(s => (s.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN)) !== 0)
+
   const moveAndDispatch = async (
     x: number,
     y: number,
     profile: MouseSpeedProfile,
     extraSpecs: readonly Win32MouseEventSpec[],
     holdButton?: FastMouseButton,
+    allowCrossPid = false,
   ): Promise<KillSwitchSnapshot | null> => {
+    const hitOpts = allowCrossPid ? { allowCrossPid: true } : undefined
+    const willClickDown = hasClickDownSpec(extraSpecs)
     if (options.assertHit) {
       const norm = normalizeVirtualDesktopCoord(x, y, virtualBounds)
       if (norm.clampedX !== Math.round(x) || norm.clampedY !== Math.round(y)) {
         throw new ObservationError('INVALID_TARGET', '鼠标目标超出当前桌面。')
       }
-      options.assertHit({ x: norm.clampedX, y: norm.clampedY })
+      options.assertHit({ x: norm.clampedX, y: norm.clampedY }, hitOpts)
     }
     if (profile !== 'instant') {
-      const aborted = await moveAlongTrajectory(x, y, profile)
+      const aborted = await moveAlongTrajectory(x, y, profile, allowCrossPid)
       if (aborted !== null) return aborted
       if (options.assertHit) {
         const actual = ffi.getCursorPos()
         if (!actual || Math.abs(actual.x - x) > 1 || Math.abs(actual.y - y) > 1) {
           throw new ObservationError('CONTROL_DENIED', '鼠标未到达预期位置，已取消操作。')
         }
-        options.assertHit(actual)
+        options.assertHit(actual, hitOpts)
       }
       if (extraSpecs.length === 0) return null
+      if (willClickDown && options.onBeforeClickDown !== undefined) {
+        await sleepMs(6, options.signal)
+        const preClickSafety = checkSafety()
+        if (preClickSafety.tripped) return preClickSafety
+        const actual = ffi.getCursorPos()
+        if (actual && options.assertHit) options.assertHit(actual, hitOpts)
+        await options.onBeforeClickDown(actual ?? { x: Math.round(x), y: Math.round(y) })
+      }
     }
     const priorPos = lastKnownPos
     const norm = normalizeVirtualDesktopCoord(x, y, virtualBounds)
-    if (holdButton !== undefined) heldButtons.add(holdButton)
     if (profile === 'instant') {
       const positioned = syncCursorToPhysicalPos(norm)
       recordTargetPos(norm, priorPos)
@@ -550,18 +552,44 @@ export async function executeFastMouseBatch(
           await sleepMs(6, options.signal)
           const postMoveSafety = checkSafety()
           if (postMoveSafety.tripped) return postMoveSafety
-          return dispatchClickSpecsWithDwell(extraSpecs)
+          const actual = options.assertHit || (willClickDown && options.onBeforeClickDown !== undefined)
+            ? ffi.getCursorPos()
+            : null
+          if (options.assertHit && actual) options.assertHit(actual, hitOpts)
+          if (willClickDown && options.onBeforeClickDown !== undefined) {
+            await options.onBeforeClickDown(actual ?? { x: norm.clampedX, y: norm.clampedY })
+          }
+          if (holdButton !== undefined) heldButtons.add(holdButton)
+          return dispatchClickSpecsWithDwell(extraSpecs, true)
         }
         return null
       }
+      if (willClickDown && options.onBeforeClickDown !== undefined) {
+        sendSpecs([{ dx: norm.dx, dy: norm.dy, dwFlags: norm.flags }])
+        await sleepMs(6, options.signal)
+        const postMoveSafety = checkSafety()
+        if (postMoveSafety.tripped) return postMoveSafety
+        if (options.assertHit) {
+          const actual = ffi.getCursorPos()
+          if (actual) options.assertHit(actual, hitOpts)
+        }
+        await options.onBeforeClickDown({ x: norm.clampedX, y: norm.clampedY })
+        const mappedAfterHover = extraSpecs.map(s => ({ ...s, dx: norm.dx, dy: norm.dy }))
+        if (holdButton !== undefined) heldButtons.add(holdButton)
+        sendSpecs(mappedAfterHover)
+        return null
+      }
       const mapped = extraSpecs.map(s => ({ ...s, dx: norm.dx, dy: norm.dy }))
+      if (holdButton !== undefined) heldButtons.add(holdButton)
       sendSpecs([{ dx: norm.dx, dy: norm.dy, dwFlags: norm.flags }, ...mapped])
       return null
     }
     if (!dryRun && ffi.setCursorPos !== undefined && !lastSyncFailed) {
+      if (holdButton !== undefined) heldButtons.add(holdButton)
       return dispatchClickSpecsWithDwell(extraSpecs)
     }
     const mapped = extraSpecs.map(s => ({ ...s, dx: norm.dx, dy: norm.dy }))
+    if (holdButton !== undefined) heldButtons.add(holdButton)
     sendSpecs(mapped)
     return null
   }
@@ -579,14 +607,30 @@ export async function executeFastMouseBatch(
         return moveAndDispatch(step.x, step.y, profile, buildClickPairs(0, 0, button, clickCount))
       }
       case 'drag': {
-        options.assertHit?.({ x: step.toX, y: step.toY })
+        options.assertHit?.({ x: step.x, y: step.y })
+        options.assertHit?.({ x: step.toX, y: step.toY }, { allowCrossPid: true })
+        options.assertDragTransition?.({ x: step.x, y: step.y }, { x: step.toX, y: step.toY })
         const button: FastMouseButton = step.button ?? 'left'
         const { down, up } = BUTTON_FLAGS[button]
         const abortStart = await moveAndDispatch(step.x, step.y, profile, [{ dx: 0, dy: 0, dwFlags: down }], button)
         if (abortStart !== null) return abortStart
+        if (profile === 'instant' && Math.hypot(step.toX - step.x, step.toY - step.y) > 8) {
+          for (const t of [1 / 3, 2 / 3]) {
+            const preSafety = checkSafety()
+            if (preSafety.tripped) return preSafety
+            const midX = Math.round(step.x + (step.toX - step.x) * t)
+            const midY = Math.round(step.y + (step.toY - step.y) * t)
+            const midAbort = await moveAndDispatch(midX, midY, profile, [], undefined, true)
+            if (midAbort !== null) return midAbort
+            if (!lastSyncFailed && ffi.setCursorPos !== undefined) {
+              sendSpecs([{ dx: 0, dy: 0, dwFlags: MOUSEEVENTF_MOVE }])
+            }
+            await sleepMs(4, options.signal)
+          }
+        }
         const midSafety = checkSafety()
         if (midSafety.tripped) return midSafety
-        const abortEnd = await moveAndDispatch(step.toX, step.toY, profile, [{ dx: 0, dy: 0, dwFlags: up }])
+        const abortEnd = await moveAndDispatch(step.toX, step.toY, profile, [{ dx: 0, dy: 0, dwFlags: up }], undefined, true)
         if (abortEnd !== null) return abortEnd
         heldButtons.delete(button)
         return null
@@ -606,12 +650,23 @@ export async function executeFastMouseBatch(
   }
 
   try {
-    const initialSafety = checkSafety()
-    if (initialSafety.tripped) return makeAbortedResult(initialSafety)
+    if (options.signal?.aborted) {
+      const snap = killSwitch.trigger('manual_abort', 'Fast mouse execution aborted by caller signal', lastKnownPos)
+      releaseHeldButtons()
+      return makeAbortedResult(snap)
+    }
+    if (killSwitch.isTripped()) {
+      releaseHeldButtons()
+      return makeAbortedResult(killSwitch.snapshot())
+    }
 
-    for (const step of steps) {
-      const preSafety = checkSafety()
-      if (preSafety.tripped) return makeAbortedResult(preSafety)
+    for (let stepIdx = 0; stepIdx < steps.length; stepIdx += 1) {
+      const step = steps[stepIdx]
+      if (step === undefined) continue
+      if (stepIdx > 0) {
+        const preSafety = checkSafety()
+        if (preSafety.tripped) return makeAbortedResult(preSafety)
+      }
       const stepAborted = await dispatchStep(step, step.speedProfile ?? defaultSpeed)
       if (stepAborted !== null) return makeAbortedResult(stepAborted)
 

@@ -46,6 +46,12 @@ export function meterHeights(input: number): number[] {
   })
 }
 
+/** Quantize a normalized 0–1 audio level to 2 decimal places to curb IPC/UI churn. */
+export function quantizeLevel(value: number): number {
+  const clamped = Math.max(0, Math.min(1, value))
+  return Math.round(clamped * 100) / 100
+}
+
 export function createLevelMonitor(
   stream: MediaStream,
   onLevel: (level: number) => void,
@@ -60,11 +66,16 @@ export function createLevelMonitor(
   let frame = 0
   let smoothed = 0
   let lastEmit = 0
+  let lastQuantized = -1
   const tick = (now: number): void => {
     smoothed = smoothLevel(smoothed, rmsFromAnalyser(analyser, buffer))
     if (now - lastEmit >= 80) {
       lastEmit = now
-      onLevel(smoothed)
+      const quantized = quantizeLevel(smoothed)
+      if (quantized !== lastQuantized) {
+        lastQuantized = quantized
+        onLevel(quantized)
+      }
     }
     frame = window.requestAnimationFrame(tick)
   }

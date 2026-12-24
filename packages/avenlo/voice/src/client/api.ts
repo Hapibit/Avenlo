@@ -30,6 +30,9 @@ import type { WebRtcVideoQosProfile } from './webrtc-qos.js'
 
 export type LiveCallTransport = 'aliyun-websocket' | 'aliyun-webrtc'
 
+/** Truthful live media state surfaced to the Skydive floating bar. */
+export type LiveVideoMediaState = 'live_video' | 'low_fps_video' | 'audio_only' | 'video_unavailable'
+
 /** Real-time WebRTC outbound video telemetry sampled from `RTCPeerConnection.getStats()`. */
 export interface LiveVideoTelemetry {
   readonly transport: 'aliyun-webrtc'
@@ -40,6 +43,8 @@ export interface LiveVideoTelemetry {
   readonly bitrateKbps: number
   readonly framesSent: number
   readonly capturedAt: number
+  /** Truthful media readiness state derived from track status and `getStats()`. */
+  readonly mediaState?: LiveVideoMediaState
   /** Active adaptive H.264 QoS profile (`idle_static | reading | active | turbo`). */
   readonly qosProfile?: WebRtcVideoQosProfile
   /** Estimated bandwidth/token reduction percentage vs constant 1.5 Mbps streaming. */

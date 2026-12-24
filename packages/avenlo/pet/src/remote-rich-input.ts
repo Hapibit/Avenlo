@@ -17,7 +17,10 @@ import {
   stripAsciiControls,
   trimBounded,
 } from './ephemeral-chat.ts'
+import { classifyRestrictedPath } from './file-organizer.ts'
+import { isUncOrDevicePath } from './file-organizer-security.ts'
 import type { ProactiveEngine } from './proactive-engine.ts'
+import { readKnowledgeUiService } from './service-contracts.ts'
 import { isSensitiveCredentialPath } from './shared.ts'
 import type { PetStore } from './store.ts'
 
@@ -61,10 +64,85 @@ function isAllowedImageMime(mime: string): mime is 'image/png' | 'image/jpeg' | 
 }
 
 function isSensitiveLocalPath(resolvedPath: string): boolean {
+  if (isUncOrDevicePath(resolvedPath)) return true
   const normalized = normalize(resolvedPath)
-  if (isSensitiveCredentialPath(normalized)) return true
+  if (isSensitiveCredentialPath(normalized) || classifyRestrictedPath(normalized) === 'restricted') return true
+  const afterDrive = /^[a-zA-Z]:/u.test(normalized) ? normalized.slice(2) : normalized
+  if (afterDrive.includes(':')) return true
   if (process.platform === 'win32' && normalized.toLowerCase().includes('\\windows\\system32\\config\\')) return true
   return false
+}
+
+function utf8ExpectedLeadLength(leadByte: number): number {
+  if (leadByte >= 0xc2 && leadByte <= 0xdf) return 2
+  if (leadByte >= 0xe0 && leadByte <= 0xef) return 3
+  if (leadByte >= 0xf0 && leadByte <= 0xf4) return 4
+  return 1
+}
+
+function isInvalidUtf8LeadByte(byte: number): boolean {
+  return byte === 0xc0 || byte === 0xc1 || byte >= 0xf5
+}
+
+function isValidUtf8SecondByte(lead: number, second: number): boolean {
+  if (lead === 0xe0) return second >= 0xa0
+  if (lead === 0xed) return second <= 0x9f
+  if (lead === 0xf0) return second >= 0x90
+  if (lead === 0xf4) return second <= 0x8f
+  return true
+}
+
+/**
+ * Truncate a UTF-8 byte buffer to at most `maxBytes` without splitting a trailing multi-byte character
+ * or leaving trailing orphan continuation / invalid UTF-8 lead bytes.
+ */
+export function sliceCleanUtf8Prefix(buf: Uint8Array, maxBytes: number): Uint8Array {
+  if (maxBytes <= 0) return buf.subarray(0, 0)
+  let end = Math.min(buf.byteLength, maxBytes)
+  while (end > 0) {
+    const last = buf[end - 1] ?? 0
+    if (isInvalidUtf8LeadByte(last)) {
+      end -= 1
+      continue
+    }
+    if ((last & 0xc0) === 0x80) {
+      let contCount = 0
+      while (contCount < end && ((buf[end - 1 - contCount] ?? 0) & 0xc0) === 0x80) {
+        contCount += 1
+      }
+      const leadIdx = end - 1 - contCount
+      if (leadIdx < 0) {
+        end = 0
+        break
+      }
+      const lead = buf[leadIdx] ?? 0
+      const expectedLen = utf8ExpectedLeadLength(lead)
+      const actualLen = contCount + 1
+      if (expectedLen === 1) {
+        end = leadIdx + (isInvalidUtf8LeadByte(lead) ? 0 : 1)
+        continue
+      }
+      if (actualLen < expectedLen) {
+        end = leadIdx
+        continue
+      }
+      if (actualLen > expectedLen) {
+        end = leadIdx + expectedLen
+        continue
+      }
+      if (!isValidUtf8SecondByte(lead, buf[leadIdx + 1] ?? 0)) {
+        end = leadIdx
+        continue
+      }
+      break
+    }
+    if (utf8ExpectedLeadLength(last) > 1) {
+      end -= 1
+      continue
+    }
+    break
+  }
+  return buf.subarray(0, end)
 }
 
 /** Request payload for dropping local files, inline images, or text onto the desktop pet. */
@@ -135,12 +213,16 @@ export async function executePetRichInput(
     readonly size: number
   }> = []
   for (const rawPath of rawPaths) {
-    if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0') || !isAbsolute(rawPath.trim())) {
+    const trimmedPath = typeof rawPath === 'string' ? rawPath.trim() : ''
+    if (!trimmedPath || trimmedPath.includes('\0') || isUncOrDevicePath(trimmedPath) || !isAbsolute(trimmedPath)) {
       return { ok: false, mode, error: 'pet: 仅允许本地可读绝对路径文件' }
+    }
+    if (isSensitiveLocalPath(trimmedPath)) {
+      return { ok: false, mode, error: `pet: 安全策略拦截敏感凭据或密钥文件 (${basename(trimmedPath)})` }
     }
     let canonicalPath: string
     try {
-      canonicalPath = await realpath(rawPath.trim())
+      canonicalPath = await realpath(trimmedPath)
       const fileStat = await stat(canonicalPath)
       if (!fileStat.isFile()) {
         return { ok: false, mode, error: `pet: 不支持文件夹或特殊设备路径 (${basename(canonicalPath)})` }
@@ -168,15 +250,15 @@ export async function executePetRichInput(
     if (validatedFiles.length === 0) {
       return { ok: false, mode, error: 'pet: 存入知识库请拖入本地文件（暂不支持仅内联截图直接入库）' }
     }
-    const kbService = record(readOptionalService(deps.ctx, 'avenloKnowledgeUi'))
-    const importLocal = kbService?.importLocalFileForSession
-    if (kbService === undefined || typeof importLocal !== 'function') {
+    const kbService = readKnowledgeUiService(deps.ctx)
+    if (kbService === undefined) {
       return { ok: false, mode, error: 'pet: 当前知识库服务尚未就绪，无法存入文件' }
     }
+    let sessionRefusalMessage: string | undefined
     for (const file of validatedFiles) {
       try {
         const outcome = record(await Promise.resolve(
-          importLocal.call(kbService, String(sessionId), file.canonicalPath, file.name, signal),
+          kbService.importLocalFileForSession(String(sessionId), file.canonicalPath, file.name, signal),
         ))
         if (outcome?.ok === true) {
           const val = record(outcome.value)
@@ -187,17 +269,34 @@ export async function executePetRichInput(
           kbImported.push({ name: file.name, path: savedPath })
         } else {
           const errObj = record(outcome?.error)
+          const errCode = typeof errObj?.code === 'string' ? errObj.code : undefined
           const reason = typeof errObj?.message === 'string' && errObj.message.length > 0
             ? errObj.message
             : '入库失败'
+          if (errCode === 'knowledge/workspace-unavailable') {
+            if (kbImported.length === 0) sessionRefusalMessage = reason
+            else kbFailed.push({ name: file.name, reason })
+            break
+          }
           kbFailed.push({ name: file.name, reason })
         }
       } catch (error) {
         if (signal.aborted) throw error
-        kbFailed.push({ name: file.name, reason: error instanceof Error ? error.message : '入库失败' })
+        const errRec = record(error)
+        const errCode = typeof errRec?.code === 'string' ? errRec.code : undefined
+        const reason = error instanceof Error && error.message.length > 0 ? error.message : '入库失败'
+        if (errCode === 'knowledge/workspace-unavailable') {
+          if (kbImported.length === 0) sessionRefusalMessage = reason
+          else kbFailed.push({ name: file.name, reason })
+          break
+        }
+        kbFailed.push({ name: file.name, reason })
       }
     }
     if (kbImported.length === 0) {
+      if (sessionRefusalMessage !== undefined && kbFailed.length === 0) {
+        return { ok: false, mode, error: `pet: ${sessionRefusalMessage}` }
+      }
       const detail = kbFailed.map(entry => `${entry.name}（${entry.reason}）`).join('；')
       return { ok: false, mode, error: `pet: 文件未能存入知识库：${detail}` }
     }
@@ -255,12 +354,14 @@ export async function executePetRichInput(
     if (TEXT_FILE_EXTS.has(file.ext) && remainingExcerptBytes > 256) {
       try {
         const rawBuf = await readFile(file.canonicalPath, { signal })
-        const sliceLen = Math.min(rawBuf.byteLength, remainingExcerptBytes)
-        const snippet = stripAsciiControls(rawBuf.subarray(0, sliceLen).toString('utf8')).trim()
+        const cleanSlice = sliceCleanUtf8Prefix(rawBuf, remainingExcerptBytes)
+        const snippet = stripAsciiControls(
+          Buffer.from(cleanSlice.buffer, cleanSlice.byteOffset, cleanSlice.byteLength).toString('utf8'),
+        ).trim()
         if (snippet.length > 0) {
-          const truncated = rawBuf.byteLength > sliceLen ? '\n…[已截断]' : ''
+          const truncated = rawBuf.byteLength > cleanSlice.byteLength ? '\n…[已截断]' : ''
           textSections.push(`<file path="${file.name}">\n${snippet}${truncated}\n</file>`)
-          remainingExcerptBytes = Math.max(0, remainingExcerptBytes - sliceLen)
+          remainingExcerptBytes = Math.max(0, remainingExcerptBytes - cleanSlice.byteLength)
         }
       } catch (error: unknown) {
         // Keep @path reference even if UTF-8 decode fails

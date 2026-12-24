@@ -52,6 +52,10 @@ const DEFAULT_MAX_CONTINUATION_MS = 3_000
 const DEFAULT_MIN_SETTLE_MS = 150
 const DEFAULT_INCOMPLETE_FLOOR_MS = 1_350
 const DEFAULT_HESITATION_FLOOR_MS = 1_650
+const SKYDIVE_DANGLING_GRACE_MS = 650
+
+const DANGLING_SUBJECT_OR_LEAD_RE =
+  /^(?:我|你|他|她|它|那|这|那个|这个|然后|就是|再|还有|如果|只要|但是|可是|不过|而且|或者|先把|给我|帮我|你帮我|我先说|我想|我要)$/u
 
 const OPEN_TO_CLOSE_DELIMITER = new Map<string, string>([
   ['(', ')'],
@@ -166,6 +170,15 @@ function stripTrailingPunctuationForClause(text: string): string {
   return text.replace(/[\s,，、;；:：.。!！?？…—-]+$/gu, '').trim()
 }
 
+/**
+ * Detect lone incomplete lead fragments (e.g. a bare pronoun or lead-in connector)
+ * even when cloud ASR auto-appends terminal punctuation like `。`.
+ */
+export function isLikelyDanglingVoiceFragment(transcript: string): boolean {
+  const stripped = stripTrailingPunctuationForClause(transcript.trim())
+  return stripped.length > 0 && DANGLING_SUBJECT_OR_LEAD_RE.test(stripped)
+}
+
 function isCrispCommandOrQuestion(trimmed: string): boolean {
   if (COMPLETE_ZH_PHRASE_RE.test(trimmed) || COMPLETE_EN_PHRASE_RE.test(trimmed)) return true
   if (ZH_QUESTION_ENDING_RE.test(trimmed) || EN_QUESTION_STARTER_RE.test(trimmed)) return true
@@ -184,13 +197,17 @@ function computeRecommendedSettleMs(
 ): number {
   let settled: number
   if (baseSettleMs <= 60) {
-    // Skydive ultra-low-latency mode: once 250ms server VAD confirms speech end,
-    // never inflate settle delay to 1350-1650ms even on trailing fillers/conjunctions.
-    settled = baseSettleMs === 0
-      ? 0
-      : decision === 'complete' && reason !== 'neutral-complete'
+    // Skydive ultra-low-latency mode: keep complete commands crisp, but hold obviously half-spoken
+    // fragments ("我。", "我叫你合出一百。") briefly so the continuation merges into one coherent turn.
+    if (baseSettleMs === 0) {
+      settled = 0
+    } else if (reason === 'dangling-fragment') {
+      settled = Math.min(maxContinuationMs, SKYDIVE_DANGLING_GRACE_MS)
+    } else {
+      settled = decision === 'complete' && reason !== 'neutral-complete'
         ? Math.min(baseSettleMs, Math.max(minSettleMs, Math.round(baseSettleMs * 0.55)))
         : baseSettleMs
+    }
   } else if (decision === 'complete') {
     settled = reason === 'neutral-complete'
       ? baseSettleMs
@@ -235,6 +252,9 @@ export function evaluateSemanticTurnEnd(
   if (stripped.length === 0) return finish('hesitation', 0.75, 'punctuation-only')
   if (PURE_ZH_HESITATION_RE.test(stripped) || PURE_EN_HESITATION_RE.test(stripped)) {
     return finish('hesitation', 0.9, 'hesitation-filler')
+  }
+  if (isLikelyDanglingVoiceFragment(trimmed)) {
+    return finish('incomplete', 0.9, 'dangling-fragment')
   }
 
   const hasTerminal = TERMINAL_PUNCTUATION_RE.test(trimmed) && !TRAILING_ELLIPSIS_RE.test(trimmed)

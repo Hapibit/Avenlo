@@ -71,14 +71,14 @@ export function statusFetchFailure(error: unknown): {
   readonly kind: LiveFailureKind
   readonly code?: LiveClientErrorCode
 } {
-  const message = error instanceof Error && error.message.trim().length > 0
+  const detail = error instanceof Error && error.message.trim().length > 0
     ? error.message
     : 'Unable to reach local voice service.'
   if (error instanceof LiveCallError) {
     const kind = error.kind !== 'unknown' ? error.kind : 'network'
-    return { message, kind, ...pickDefined({ code: error.code }) }
+    return { message: detail, kind, ...pickDefined({ code: error.code }) }
   }
-  return { message, kind: 'network' }
+  return { message: detail, kind: 'network' }
 }
 
 /** 提取结构化异常上的有效语音失败分类。 */

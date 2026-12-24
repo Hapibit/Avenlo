@@ -12,19 +12,24 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { normalizeObservationTarget } from './consent.ts'
 import { computeLumaMadScore, WATCH_THUMB_BYTES } from './ambient-sense.ts'
 import { filterTargetWindows } from './backend.ts'
-import { rescaleLocalOcrResult, rescaleOcrLinesToGeometry } from './capture-geometry-utils.ts'
+import {
+  readEncodedImageDimensions,
+  rescaleLocalOcrResult,
+  rescaleOcrLinesToGeometry,
+  type EncodedImageDimensions,
+} from './capture-geometry-utils.ts'
 import { clampInt, pickDefined, runWithAbortSignal } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
 import {
   recordInspectionSecurityGuards,
   resolveSecurityWindowIdentity,
-  scheduleBackgroundSecurityUiScan,
   type SkydiveSecurityGuardSink,
 } from './skydive-security.ts'
 import type { ObservationStateRegistry } from './state.ts'
+import { commitAtomicFrame } from './frame-snapshot.ts'
 import {
   applyLocalOcrAndFusion,
-  cacheLastScreenshot,
+  attachBackgroundObserveOcr,
   resolveDisplayedCaptureGeometry,
   resolveResizedAttachmentSize,
   scopeScreenInspection,
@@ -42,25 +47,87 @@ import type {
   OcrProvider,
   StableWindowHandle,
 } from './types.ts'
-import { assertSignalNotAborted, detectImageMediaType, waitWithAbortSignal } from './ui-tree-utils.ts'
+import { encodeBudgetFrame, resolveAttachmentOwner, SKYDIVE_CAPTURE_MAX_DIMENSION } from './frame-budget.ts'
+import { commitSkydiveElements, fetchSkydiveElements } from './skydive-elements.ts'
+import { assertSignalNotAborted, waitWithAbortSignal } from './ui-tree-utils.ts'
 
 /** Screenshot return mode supported by fused `avenlo_observe_act` calls. */
 export type FusedScreenshotMode = 'none' | 'cruise' | 'standard'
 
-/** Default long-edge pixel cap for lightweight Skydive Cruise JPEG post-action frames. */
-export const CRUISE_SCREENSHOT_MAX_DIMENSION = 896
-/** Maximum byte budget for inline Cruise JPEG encoding (`190 KiB`). */
-export const CRUISE_JPEG_MAX_BYTES = 190 * 1024
+/** Default long-edge pixel cap for lightweight Skydive Cruise JPEG post-action frames (aligned with Turn-1 initial frame). */
+export const CRUISE_SCREENSHOT_MAX_DIMENSION = 1280
+/** Maximum byte budget for inline Cruise JPEG encoding (`240 KiB`). */
+export const CRUISE_JPEG_MAX_BYTES = 240 * 1024
 /** Default settle wait after normal keyboard/click actions before capturing a fused frame (ms). */
-export const DEFAULT_FUSED_SETTLE_MS = 45
+export const DEFAULT_FUSED_SETTLE_MS = 25
+/** Maximum adaptive settle budget (ms) for Chromium/Electron/Web UI transitions (early-exits on ROI/focus change). */
+export const HEAVY_WEB_FUSED_SETTLE_MS = 110
+/** Maximum adaptive settle budget (ms) for JVM/Swing/heavy IDE UI transitions such as IntelliJ IDEA (early-exits on ROI/focus change). */
+export const HEAVY_IDE_FUSED_SETTLE_MS = 180
 /** Default settle wait after `open_url` before capturing a fused browser frame (ms). */
 export const DEFAULT_OPEN_URL_SETTLE_MS = 280
+
+const UI_TRANSITION_SETTLE_ACTIONS = new Set([
+  'click',
+  'double_click',
+  'triple_click',
+  'hotkey',
+  'press_key',
+])
+
+const HEAVY_IDE_PROCESS_RE = new RegExp(
+  '^(?:idea64|idea|pycharm64|pycharm|webstorm64|webstorm|goland64|goland|clion64|clion'
+  + '|rider64|rider|phpstorm64|phpstorm|rubymine64|rubymine|datagrip64|datagrip'
+  + '|studio64|eclipse|devenv|javaw)$',
+  'iu',
+)
+
+const HEAVY_WEB_APP_PROCESS_RE = new RegExp(
+  '^(?:chrome|msedge|firefox|brave|vivaldi|arc|opera|code|cursor|windsurf'
+  + '|electron|feishu|lark|wechat|weixin|dingtalk|slack|discord|notion|obsidian|figma)$',
+  'iu',
+)
+
+function extractLeadingProcessToken(rawProcessName?: string, activeWindowLabel?: string): string {
+  const direct = rawProcessName?.trim().replace(/\.exe$/iu, '') ?? ''
+  if (direct.length > 0) {
+    const slash = Math.max(direct.lastIndexOf('\\'), direct.lastIndexOf('/'))
+    return (slash >= 0 ? direct.slice(slash + 1) : direct).trim().toLowerCase()
+  }
+  const match = activeWindowLabel === undefined
+    ? null
+    : /^\[([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]/u.exec(activeWindowLabel.trim())
+  return (match?.[1]?.replace(/\.exe$/iu, '') ?? '').trim().toLowerCase()
+}
+
+/**
+ * Resolve the post-action UI settle budget (ms) before capturing a fused screenshot.
+ * Honors explicit `settleMs` verbatim, preserves `25 ms` for lightweight/native apps and typing/scrolling,
+ * and allocates bounded adaptive budgets for heavy IDEs (`180 ms`) and browsers/Electron (`110 ms`).
+ */
+export function resolveAdaptiveFusedSettleMs(input: {
+  readonly actionKind: string
+  readonly explicitSettleMs?: number
+  readonly activeProcessName?: string
+  readonly activeWindowLabel?: string
+}): number {
+  if (input.explicitSettleMs !== undefined && Number.isFinite(input.explicitSettleMs)) {
+    return clampInt(input.explicitSettleMs, 0, 1500)
+  }
+  if (input.actionKind === 'open_url') return DEFAULT_OPEN_URL_SETTLE_MS
+  if (!UI_TRANSITION_SETTLE_ACTIONS.has(input.actionKind)) return DEFAULT_FUSED_SETTLE_MS
+  const proc = extractLeadingProcessToken(input.activeProcessName, input.activeWindowLabel)
+  if (proc.length === 0) return DEFAULT_FUSED_SETTLE_MS
+  if (HEAVY_IDE_PROCESS_RE.test(proc)) return HEAVY_IDE_FUSED_SETTLE_MS
+  if (HEAVY_WEB_APP_PROCESS_RE.test(proc)) return HEAVY_WEB_FUSED_SETTLE_MS
+  return DEFAULT_FUSED_SETTLE_MS
+}
 /** Default inter-key cadence for fast keyboard batches in Skydive (ms). */
 export const DEFAULT_SKYDIVE_INTER_KEY_MS = 45
 /** Minimum normalized grayscale MAD confirming visible screen movement between batched keys. */
 export const BATCH_STEP_VISUAL_CHANGE_THRESHOLD = 0.004
 /** Inline wait cap (ms) for security OCR during fused `imageCapable` Cruise JPEG return (remaining OCR finishes async). */
-export const FUSED_SECURITY_OCR_TIMEOUT_MS = 40
+export const FUSED_SECURITY_OCR_TIMEOUT_MS = 25
 /** Maximum age in milliseconds for reusing unchanged-frame OCR without re-running local recognition. */
 const FUSED_UNCHANGED_OCR_TTL_MS = 1_500
 
@@ -74,7 +141,8 @@ function isWithinFusedOcrSecurityTtl(previous: CachedScreenshotEntry | undefined
 }
 
 interface AttachmentEncoderService {
-  encodePreviewJpeg?(bytes: Uint8Array, maxBytes: number): Promise<Uint8Array | undefined>
+  readonly imageLimits?: { readonly mediaTypes?: readonly string[] }
+  encodePreviewJpeg?(bytes: Uint8Array, maxBytes: number, maxSide?: number): Promise<Uint8Array | undefined>
   saveImage?(input: { readonly data: Uint8Array; readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; readonly name: string }): Promise<ImageAttachmentRef>
 }
 
@@ -107,8 +175,7 @@ export function resolveBatchInterKeyMs(rawMs: number | undefined, fallbackMs = 0
 
 /**
  * Determine whether a `batch` should perform fast step-level visual-change early stopping.
- * Enabled explicitly via `stop_on_no_change=true`, or automatically for Skydive multi-key batches
- * (`>= 2` pure `press_key` steps) unless explicitly disabled with `stop_on_no_change=false`.
+ * Enabled only when explicitly requested via `stop_on_no_change=true` and `steps.length >= 2`.
  * @param explicit - Explicit boolean flag from tool arguments.
  * @param skydive - Whether the current turn is a Skydive desktop turn.
  * @param steps - Validated atomic steps in the batch.
@@ -116,10 +183,10 @@ export function resolveBatchInterKeyMs(rawMs: number | undefined, fallbackMs = 0
  */
 export function shouldEnableBatchStopOnNoChange(
   explicit: boolean | undefined,
-  skydive: boolean,
+  _skydive: boolean,
   steps: readonly ObservationAtomicAction[],
 ): boolean {
-  return steps.length >= 2 && (explicit ?? (skydive && steps.every(step => step.kind === 'press_key')))
+  return steps.length >= 2 && explicit === true
 }
 
 /**
@@ -146,30 +213,12 @@ export function compareBatchStepVisualProbes(
 export interface FusedPostActionScreenshotOutcome {
   readonly screenshotRef?: ImageAttachmentRef
   readonly postSha256?: string
+  readonly rawDimensions?: EncodedImageDimensions
   readonly captureGeometry?: CaptureGeometry
   readonly fusedCaptureMs: number
   readonly fusedScreenshotMode: FusedScreenshotMode
   readonly omittedReason?: string
-}
-
-const STANDARD_JPEG_MAX_BYTES = 260 * 1024
-
-async function encodeFrame(ctx: Context, attachments: AttachmentEncoderService, raw: Uint8Array, mode: FusedScreenshotMode) {
-  const mediaType = detectImageMediaType(raw) ?? 'image/png'
-  const maxBytes = mode === 'cruise'
-    ? CRUISE_JPEG_MAX_BYTES
-    : (mode === 'standard' && raw.byteLength > STANDARD_JPEG_MAX_BYTES ? STANDARD_JPEG_MAX_BYTES : undefined)
-  if (maxBytes !== undefined && mediaType === 'image/png' && attachments.encodePreviewJpeg !== undefined) {
-    try {
-      const data = await attachments.encodePreviewJpeg(raw, maxBytes)
-      if (data && data.byteLength > 0 && data.byteLength <= maxBytes && detectImageMediaType(data) === 'image/jpeg') {
-        return { data, mediaType: 'image/jpeg' as const }
-      }
-    } catch (error: unknown) {
-      ctx.logger.debug('skydive-fast-act: JPEG preview encode fallback to PNG: %s', error instanceof Error ? error.message : String(error))
-    }
-  }
-  return { data: raw, mediaType }
+  readonly elementsText?: string
 }
 
 /**
@@ -192,7 +241,9 @@ export async function captureFusedPostActionScreenshot(options: {
   readonly targetLabel: string
   readonly actionKind: string
   readonly mode: Exclude<FusedScreenshotMode, 'none'>
+  readonly maxDimension?: number
   readonly settleMs?: number
+  readonly settleWait?: Promise<void>
   readonly securityOcrTimeoutMs?: number
   readonly onSecurityScanned?: (sessionId: SessionId, targetLabel: string) => void
   readonly signal: AbortSignal
@@ -203,16 +254,29 @@ export async function captureFusedPostActionScreenshot(options: {
   })
   const attachments = ctx.get('attachments') as AttachmentEncoderService | undefined
   if (attachments?.saveImage === undefined) return omitted('attachments_unavailable')
-  const defaultSettle = actionKind === 'open_url' ? DEFAULT_OPEN_URL_SETTLE_MS : DEFAULT_FUSED_SETTLE_MS
-  const settleMs = options.settleMs !== undefined && Number.isFinite(options.settleMs)
-    ? clampInt(options.settleMs, 0, 1500)
-    : defaultSettle
+  const attachmentsOwner = resolveAttachmentOwner(attachments)
+  const fgProcessName = captureStore.getLastWindows(sessionId).find(w => w.isForeground === true)?.processName
+  const settleMs = resolveAdaptiveFusedSettleMs({
+    actionKind,
+    ...(options.settleMs === undefined ? {} : { explicitSettleMs: options.settleMs }),
+    ...(fgProcessName === undefined ? {} : { activeProcessName: fgProcessName }),
+  })
   // Model capability and consent checks already overlap the post-input settle interval.
-  const remaining = settleMs - (performance.now() - startedAt)
-  if (remaining > 0) await waitWithAbortSignal(Math.ceil(remaining), signal)
+  if (options.settleWait !== undefined) {
+    await options.settleWait
+  } else {
+    const remaining = settleMs - (performance.now() - startedAt)
+    if (remaining > 0) await waitWithAbortSignal(Math.ceil(remaining), signal)
+  }
   assertSignalNotAborted(signal)
 
-  const maxDimension = mode === 'cruise' ? CRUISE_SCREENSHOT_MAX_DIMENSION : 1568
+  const maxDimension = options.maxDimension !== undefined && Number.isFinite(options.maxDimension) && options.maxDimension > 0
+    ? Math.trunc(options.maxDimension)
+    : SKYDIVE_CAPTURE_MAX_DIMENSION
+  const targetKey = normalizeObservationTarget(targetLabel).key
+  const elementsPromise = options.skydive === true && targetKey === 'screen'
+    ? fetchSkydiveElements(backend, signal, 350)
+    : undefined
   const inspection = await runWithAbortSignal(signal, () =>
     backend.inspectScreen(
       {
@@ -225,7 +289,6 @@ export async function captureFusedPostActionScreenshot(options: {
     ),
   )
   assertSignalNotAborted(signal)
-  const targetKey = normalizeObservationTarget(targetLabel).key
   if (normalizeObservationTarget(inspection.target).key !== targetKey) return omitted('target_mismatch')
   const scoped = scopeScreenInspection({
     targetLabel,
@@ -236,15 +299,19 @@ export async function captureFusedPostActionScreenshot(options: {
   if (scoped.targetMismatch) return omitted('target_mismatch')
   const rawBytes = inspection.screenshotPng
   if (rawBytes === undefined || rawBytes.byteLength === 0) return omitted('empty_screenshot')
-  const postSha256 = createHash('sha256').update(rawBytes).digest('hex')
-
+  const rawDimensions = readEncodedImageDimensions(rawBytes)
+    ?? (inspection.captureGeometry !== undefined
+      ? { width: inspection.captureGeometry.outputWidth, height: inspection.captureGeometry.outputHeight }
+      : undefined)
   // Reuse expensive derived data only after a fresh, authorized, byte-exact capture.
   const previous = captureStore.matchScreenshot(sessionId, targetKey, rawBytes)
-  const reused = previous?.fused?.owner === attachments && previous.fused.mode === mode ? previous.fused.ref : undefined
+  const postSha256 = previous?.sha256 ?? createHash('sha256').update(rawBytes).digest('hex')
+  const reused = previous?.fused?.owner === attachmentsOwner && previous.fused.mode === 'budget' ? previous.fused.ref : undefined
   const ocrBudgetMs = options.securityOcrTimeoutMs !== undefined && Number.isFinite(options.securityOcrTimeoutMs)
     ? clampInt(options.securityOcrTimeoutMs, 1, 5_000)
     : FUSED_SECURITY_OCR_TIMEOUT_MS
   const hasInlineOcr = (inspection.ocrLines?.length ?? 0) > 0
+  const effectiveOcrProvider = options.skydive === true ? undefined : ocrProvider
   const cachedOcr = previous?.localOcr
   const reusableOcr = cachedOcr !== undefined
     && ocrProvider !== undefined
@@ -252,8 +319,7 @@ export async function captureFusedPostActionScreenshot(options: {
     && isWithinFusedOcrSecurityTtl(previous)
     ? cachedOcr
     : undefined
-  const skipAsyncOcr = hasInlineOcr || ocrProvider === undefined || reusableOcr !== undefined
-  const ocrDeadline = performance.now() + ocrBudgetMs
+  const skipAsyncOcr = hasInlineOcr || effectiveOcrProvider === undefined || reusableOcr !== undefined
   const ocrPromise = skipAsyncOcr
     ? undefined
     : applyLocalOcrAndFusion({
@@ -264,14 +330,18 @@ export async function captureFusedPostActionScreenshot(options: {
       inspection,
       scopedActiveWindow: scoped.scopedActiveWindow,
       scopedUiTree: undefined,
-      ocrProvider,
+      ocrProvider: effectiveOcrProvider,
       grounderProvider: undefined,
       signal,
+      ocrBudgetMs,
       logger: ctx.logger,
     })
-  // Prevent unhandledRejection if encodeFrame/saveImage aborts before Promise.race consumes ocrPromise.
-  void ocrPromise?.catch(() => undefined)
-  const encoded = reused ? undefined : await encodeFrame(ctx, attachments, rawBytes, mode)
+  // Prevent unhandledRejection if encodeFrame/saveImage aborts before ocrPromise is awaited.
+  void ocrPromise?.then((res) => { void res.pendingOcrPromise?.catch(() => undefined) }, () => undefined)
+  const encoded = reused
+    ? undefined
+    : await runWithAbortSignal(signal, () => encodeBudgetFrame(attachments, rawBytes, rawDimensions?.width, rawDimensions?.height, signal))
+  if (!reused && encoded === undefined) return omitted('encode_failed')
   assertSignalNotAborted(signal)
   let screenshotRef = reused
   if (encoded) {
@@ -285,7 +355,6 @@ export async function captureFusedPostActionScreenshot(options: {
 
   type FusedOcrResult = Awaited<ReturnType<typeof applyLocalOcrAndFusion>>
   let fusedOcr: FusedOcrResult | undefined
-  let ocrTimedOut = false
   if (ocrPromise === undefined) {
     if (hasInlineOcr && inspection.ocrLines !== undefined) {
       fusedOcr = {
@@ -300,25 +369,9 @@ export async function captureFusedPostActionScreenshot(options: {
       }
     }
   } else {
-    const remainingOcrMs = Math.max(0, Math.ceil(ocrDeadline - performance.now()))
-    let ocrWaitTimer: ReturnType<typeof setTimeout> | undefined
-    try {
-      const settled = await Promise.race([
-        ocrPromise.then(result => ({ kind: 'done' as const, result })),
-        new Promise<{ readonly kind: 'timeout' }>((resolve) => {
-          ocrWaitTimer = setTimeout(() => { resolve({ kind: 'timeout' }) }, remainingOcrMs)
-          ocrWaitTimer.unref()
-        }),
-      ])
-      if (settled.kind === 'done') {
-        fusedOcr = settled.result
-      } else {
-        ocrTimedOut = true
-      }
-    } finally {
-      if (ocrWaitTimer !== undefined) clearTimeout(ocrWaitTimer)
-    }
+    fusedOcr = await ocrPromise
   }
+  const ocrTimedOut = fusedOcr?.pendingOcrPromise !== undefined
   assertSignalNotAborted(signal)
 
   // Establish one canonical geometry reflecting only genuine attachment/preview downscaling.
@@ -334,10 +387,11 @@ export async function captureFusedPostActionScreenshot(options: {
     encodedBytes,
     reusedAttachmentSize,
   })
+  assertSignalNotAborted(signal)
+  const elementsSnapshot = elementsPromise === undefined ? undefined : await elementsPromise
+  assertSignalNotAborted(signal)
   captureStore.mergeLastWindows(sessionId, scoped.scopedWindows, scoped.scopedActiveWindow)
-  if (geometry !== undefined) captureStore.setTargetGeometry(sessionId, targetKey, geometry)
-  else captureStore.deleteTargetGeometry(sessionId, targetKey)
-  const fusedCacheMeta = { owner: attachments, mode, ref: screenshotRef }
+  const fusedCacheMeta = { owner: attachmentsOwner, mode: 'budget' as const, ref: screenshotRef }
   const cachedAttachmentId = encoded ? (encoded.data === rawBytes ? screenshotRef.attachmentId : undefined) : previous?.attachmentId
   const alignedLocalOcr = rescaleLocalOcrResult(fusedOcr?.localOcr, inspection.captureGeometry, geometry)
   const alignedSecurityOcrLines = alignedLocalOcr !== undefined
@@ -347,12 +401,16 @@ export async function captureFusedPostActionScreenshot(options: {
       inspection.captureGeometry,
       geometry,
     )
-  cacheLastScreenshot(captureStore, sessionId, rawBytes, {
-    previous, targetKey, localOcr: alignedLocalOcr,
+  commitAtomicFrame(captureStore, sessionId, {
+    targetKey,
+    geometry,
+    png: rawBytes,
+    previous,
+    sha256: postSha256,
+    localOcr: alignedLocalOcr,
     fused: fusedCacheMeta,
     attachmentId: cachedAttachmentId,
     attachmentSize: resizedAttachmentSize,
-    geometry,
   })
   const activeWindowId = resolveSecurityWindowIdentity({
     captureStore,
@@ -379,66 +437,61 @@ export async function captureFusedPostActionScreenshot(options: {
       hasUiQuery: false,
     })
   }
-  if (ocrTimedOut && ocrPromise !== undefined) {
-    const pendingShot = captureStore.getLastScreenshot(sessionId)
-    void ocrPromise.then((lateOcr) => {
-      // Identical pixels do not prove this is still the same capture after an interrupt or a new input.
-      if (signal.aborted || pendingShot?.fused !== fusedCacheMeta || captureStore.getLastScreenshot(sessionId) !== pendingShot) return
-      const alignedLateLocal = rescaleLocalOcrResult(lateOcr.localOcr, inspection.captureGeometry, geometry)
-      const alignedLateSecurity = rescaleOcrLinesToGeometry(lateOcr.securityOcrLines, inspection.captureGeometry, geometry)
-      cacheLastScreenshot(captureStore, sessionId, pendingShot.png, {
-        previous: pendingShot,
+  attachBackgroundObserveOcr({
+    pendingOcrPromise: fusedOcr?.pendingOcrPromise,
+    captureStore,
+    sessionId,
+    targetKey,
+    expectedFused: fusedCacheMeta,
+    signal,
+    logger: ctx.logger,
+    ...pickDefined({ baseGeometry: inspection.captureGeometry, displayedGeometry: geometry }),
+    onLateOcr: (late) => {
+      if (guardStore === undefined) return
+      recordInspectionSecurityGuards({
+        guardStore,
+        sessionId,
         targetKey,
-        localOcr: alignedLateLocal,
-        fused: fusedCacheMeta,
-        attachmentId: cachedAttachmentId,
-        attachmentSize: resizedAttachmentSize,
-        geometry,
+        targetLabel,
+        activeWindowId,
+        preserveSecurityCoverage: true,
+        ...pickDefined({
+          sanitizedTree: scoped.sanitizedTree,
+          ocrLines: late.lines,
+          activeWindow: scoped.scopedActiveWindow,
+          captureGeometry: geometry,
+        }),
+        targetMismatch: scoped.targetMismatch,
+        hasUiQuery: false,
       })
-      if (guardStore !== undefined && alignedLateSecurity !== undefined && alignedLateSecurity.length > 0) {
-        recordInspectionSecurityGuards({
-          guardStore,
-          sessionId,
-          targetKey,
-          targetLabel,
-          activeWindowId,
-          preserveSecurityCoverage: true,
-          ...pickDefined({
-            sanitizedTree: scoped.sanitizedTree,
-            ocrLines: alignedLateSecurity,
-            activeWindow: scoped.scopedActiveWindow,
-            captureGeometry: geometry,
-          }),
-          targetMismatch: scoped.targetMismatch,
-          hasUiQuery: false,
-        })
-      }
-    }).catch((error: unknown) => {
-      if (!signal.aborted) {
-        ctx.logger.debug('skydive-fast-act: background security OCR failed: %s', error instanceof Error ? error.message : String(error))
-      }
-    })
-  }
+    },
+  })
 
-  if (options.skydive === true && guardStore !== undefined) {
-    scheduleBackgroundSecurityUiScan({
-      backend,
-      captureStore,
-      guardStore,
-      ...(options.states === undefined ? {} : { states: options.states }),
-      sessionId,
-      targetLabel,
-      signal,
-      logger: ctx.logger,
-      ...(options.onSecurityScanned === undefined ? {} : { onScanned: options.onSecurityScanned }),
-    })
+  let elementsText: string | undefined
+  if (options.skydive === true) {
+    if (targetKey === 'screen') {
+      const clearUnchanged = previous !== undefined && (elementsSnapshot === undefined || elementsSnapshot.elements.length === 0)
+      elementsText = commitSkydiveElements(
+        captureStore,
+        sessionId,
+        elementsSnapshot,
+        geometry,
+        scoped.scopedActiveWindow,
+        clearUnchanged ? { bumpPerception: false } : undefined,
+      )
+    } else {
+      captureStore.invalidateTreeOnScreenMismatch(sessionId, targetKey, scoped.scopedActiveWindow)
+    }
+    options.onSecurityScanned?.(sessionId, targetLabel)
   }
   return {
     screenshotRef,
     postSha256,
+    ...(rawDimensions === undefined ? {} : { rawDimensions }),
     ...(geometry === undefined ? {} : { captureGeometry: geometry }),
     fusedCaptureMs: Math.round(performance.now() - startedAt),
     fusedScreenshotMode: mode,
+    ...(elementsText === undefined ? {} : { elementsText }),
   }
 }
 
@@ -459,6 +512,7 @@ export function attachFusedScreenshotMeta(
     fusedCaptureMs: fused.fusedCaptureMs,
     ...(fused.captureGeometry === undefined ? {} : { captureGeometry: fused.captureGeometry }),
     ...(fused.omittedReason === undefined ? {} : { fusedScreenshotOmittedReason: fused.omittedReason }),
+    ...(fused.elementsText === undefined ? {} : { elementsText: fused.elementsText }),
   }
 }
 

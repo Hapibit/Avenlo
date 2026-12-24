@@ -29,15 +29,12 @@ import {
   type FusedScreenshotMode,
 } from './skydive-fast-act.ts'
 import type { SkydiveCapabilityService } from './skydive-capability.ts'
+import type { SkydiveControlGear } from './skydive-control-kernel.ts'
 import type { ActionEnvelopeSource, FastInputDispatcher } from './skydive-fast-input.ts'
 import { tryExecuteSkydiveFastToolAction } from './skydive-three-plane.ts'
 import { parseScreenScope } from './screen-target.ts'
-import { isSkydiveTurn } from './skydive-policy.ts'
-import {
-  assertMidBatchFocusedNotPassword,
-  runPreActionSecurityChecks,
-  stepMayChangeFocus,
-} from './skydive-security.ts'
+import { isSkydiveTurn, recordSkydiveVerifyOutcome } from './skydive-policy.ts'
+import { mergePreClickRoiBaseline, stripAndExtractPreClickRoi } from './tools-verify-roi.ts'
 import type { ObservationStateRegistry } from './state.ts'
 import { inferRawTargetLabel, resolveBatchOrSingleRaw } from './control-resolve.ts'
 import { isExtendedBackend, runWithAbortSignal, type ObservationCaptureStore } from './tools-capture.ts'
@@ -56,16 +53,10 @@ import {
 } from './tools-fast-control.ts'
 import { parseObservationAction, parseOptionalDeliveryMode, type RawActionInput } from './tools-schemas.ts'
 import {
-  DIRTY_RECT_HASH_TIMEOUT_MS,
-  isRecoverableFocusError,
-  isRecoverableStaleElementError,
-  isWindowNotForeground,
-  resolvePostActionDiagnosticHint,
-  resolvePostActionDiff,
-  sampleActionBaseline,
-  type ActionVerificationBaseline,
-  type ObservationGuardStore,
-  type ResolvedRawStep,
+  DIRTY_RECT_HASH_TIMEOUT_MS, finalizeSkydiveControlReceipt, isRecoverableFocusError,
+  isRecoverableStaleElementError, isWindowNotForeground, resolvePostActionDiagnosticHint,
+  resolvePostActionDiff, resolveVerifyStatus, sampleActionBaseline,
+  type ActionVerificationBaseline, type ObservationGuardStore, type ResolvedRawStep,
 } from './tools-verify.ts'
 import { assertControlAuthUnchanged, tryBringTargetToFront, tryResolveFreshUiaDispatch } from './tools-control-heal.ts'
 import { ObservationError, READ_ONLY_ACTION_ERROR_MESSAGE, toAbortedObservationError } from './types.ts'
@@ -88,6 +79,13 @@ import { assertSignalNotAborted, reportObservationUnexpectedFallback } from './u
 
 export { inferRawTargetLabel }
 
+/** Map a Skydive speed gear to its post-action fused screenshot settle override (ms). */
+export function resolveSpeedGearSettleMs(gear: SkydiveControlGear | undefined): number | undefined {
+  if (gear === 'turbo') return 10
+  if (gear === 'fast') return 15
+  return undefined
+}
+
 /** Runtime dependencies supplied by {@link ObservationController} for control action execution. */
 export interface ControlExecutionRuntime {
   /** Host Cordis context. */
@@ -106,6 +104,15 @@ export interface ControlExecutionRuntime {
   readonly publishCoDrive: (event: CoDriveEvent) => void
   /** Host-only acknowledgement, before post-action verification. No model-visible success is inferred. */
   readonly onInputDelivered?: () => void
+  readonly onForegroundSample?: (sessionId: SessionId, action: string, fgBefore: unknown, fgAfter: unknown) => void
+  readonly onVerifyTrace?: (event: {
+    readonly sessionId: SessionId
+    readonly callId?: string
+    readonly action: string
+    readonly verifyStatus: 'changed' | 'unchanged' | 'unknown'
+    readonly captureMs?: number
+  }) => void
+  readonly onFocusLost?: (sessionId: SessionId, action: string, detail?: string) => void
   /** Verify a streamed command still belongs to the observed scene after authorization. */
   readonly beforeInput?: () => void
   /** Optional resolver returning current persisted fast-control & kill-switch preferences. */
@@ -114,6 +121,9 @@ export interface ControlExecutionRuntime {
   readonly redirector?: InFlightControlRedirector
   readonly isHeld?: (sessionId: SessionId) => boolean
   readonly waitCoDriveReady?: (sessionId: SessionId, signal: AbortSignal) => Promise<void>
+  readonly onExecBegin?: (sessionId: SessionId) => (() => void) | void
+  readonly onExecEnd?: (sessionId: SessionId) => void
+  readonly getSpeedGear?: (sessionId: SessionId) => SkydiveControlGear
   readonly fastInput?: FastInputDispatcher
   readonly capabilities?: SkydiveCapabilityService
   readonly actionSource?: ActionEnvelopeSource
@@ -232,11 +242,17 @@ async function dispatchAtomicStep(
     if (remaining > 0) await waitWithAbortSignal(remaining, signal)
     return { ...receipt, performed: receipt.performed ?? 'wait' }
   }
-  const delivered = await runWithAbortSignal(signal, invokeBackend)
-  if (!ctx.skydive) return delivered
-
-  // Strip the desktop-only readback before either a single or batch result reaches the model.
-  const { observedCursorX: x, observedCursorY: y, ...receipt } = delivered
+  const delivered = await runWithAbortSignal(signal, invokeBackend).catch((error: unknown) => {
+    const msg = error instanceof Error ? error.message : ''
+    if (msg.startsWith('focus_lost')) runtime.onFocusLost?.(sessionId, dispatched.kind, msg)
+    throw error
+  })
+  // Strip non-model-visible foreground snapshots before either single or batch results reach the model.
+  const { observedCursorX: x, observedCursorY: y, fgBefore, fgAfter, ...receipt } = delivered
+  if (fgBefore !== undefined || fgAfter !== undefined) {
+    runtime.onForegroundSample?.(sessionId, dispatched.kind, fgBefore, fgAfter)
+  }
+  if (!ctx.skydive) return receipt
   if (receipt.escalated === true) return receipt
   // An interruption during visual verification must not resurrect stale screenshot OCR.
   if (ctx.deliveredAt === undefined) {
@@ -250,6 +266,7 @@ async function dispatchAtomicStep(
     try {
       runtime.publishCoDrive({
         active: true, sessionId, phase: 'spotlight', mode: 'live', point: { x, y }, pointerConfirmed: true,
+        requireConfirmedPointer: true,
         ripple: dispatched.kind === 'click' || dispatched.kind === 'double_click' || dispatched.kind === 'triple_click',
       })
     } catch (error) {
@@ -277,7 +294,10 @@ async function verifyDeliveredAction(
   const options = { ...visualProbeOptions(ctx), ...pickDefined({ finalSample }) }
   const first = await resolvePostActionDiff(backend, targetLabel, baseline, combinedSignal, options)
   if (deliveredAt === undefined || first.changed || finalSample || (!baseline.roi && !baseline.luma)) return first
-  const remaining = DEFAULT_FUSED_SETTLE_MS - (performance.now() - deliveredAt)
+  const effectiveSettleMs = ctx.skydive
+    ? (resolveSpeedGearSettleMs(runtime.getSpeedGear?.(ctx.sessionId)) ?? DEFAULT_FUSED_SETTLE_MS)
+    : DEFAULT_FUSED_SETTLE_MS
+  const remaining = effectiveSettleMs - (performance.now() - deliveredAt)
   if (remaining <= 0) return first
   await waitWithAbortSignal(Math.ceil(remaining), combinedSignal)
   assertCtxControlAuth(runtime, ctx, 'observation: 操作后复核已取消，未再次采样')
@@ -379,8 +399,18 @@ async function executeBatchControlAction(
           let stopReason: 'no_visual_change' | 'verification_unavailable' | 'backend_incomplete' | undefined
           let batchEscalation: { readonly target: string; readonly reason: string } | undefined
           const enableEarlyStop = shouldEnableBatchStopOnNoChange(ctx.stopOnNoChange, ctx.skydive, steps)
+          const skydiveBatchEligible = !ctx.skydive || (
+            (process.platform !== 'win32' || (
+              isExtendedBackend(backend)
+              && backend.performExtendedAction !== undefined
+              && 'verifiedPointer' in backend.performExtendedAction
+              && backend.performExtendedAction.verifiedPointer === true
+            ))
+            && (ctx.cachedHandle !== undefined || ctx.isScreenScope)
+            && preparedSteps.every(item => PHYSICAL_SKYDIVE_ACTIONS.has(item.step.kind) || item.step.kind === 'wait')
+          )
           const canUseSingleHopBatch =
-            !ctx.skydive && !enableEarlyStop && isExtendedBackend(backend)
+            skydiveBatchEligible && !enableEarlyStop && isExtendedBackend(backend)
             && backend.performBatchAction !== undefined
             && preparedSteps.every(item => (item.meta?.deliveryMode ?? topDeliveryMode) === topDeliveryMode)
 
@@ -391,8 +421,9 @@ async function executeBatchControlAction(
               snapshotId: item.meta?.snapshotId,
               fromZoom: item.resolved.remappedFromZoom ? undefined : item.meta?.fromZoom,
             }))
-            const batchDispatchOpts: ExtendedActionDispatchOptions = {
+            const batchDispatchOpts: ExtendedActionDispatchOptions & { readonly skydivePointer?: true } = {
               deliveryMode: topDeliveryMode,
+              ...(ctx.skydive ? { skydivePointer: true } : {}),
               ...pickDefined({
                 multiMonitorConsented: multiMonitorConsented ? true : undefined,
                 targetWindowHandle: cachedHandle,
@@ -402,6 +433,7 @@ async function executeBatchControlAction(
               }),
             }
             const dispatchedSteps = preparedSteps.map(p => p.resolved.dispatched)
+            if (preparedSteps.some(item => item.step.kind !== 'wait')) runtime.beforeInput?.()
             let batchRes = await runWithAbortSignal(combinedSignal, () => performBatch(dispatchedSteps, batchDispatchOpts, combinedSignal))
             if (
               !batchRes.batchSucceeded
@@ -424,6 +456,11 @@ async function executeBatchControlAction(
                 ? rawPerf
                 : item.step.kind
               completedSteps.push(buildCompletedStepReceipt(i, item.step.kind, performed, item.resolved, item.elementId))
+            }
+            if (ctx.skydive && completedSteps.some(s => s.action !== 'wait')) {
+              if (ctx.deliveredAt === undefined) runtime.captureStore.invalidateSessionScreenshotOcr(sessionId)
+              ctx.deliveredAt = performance.now()
+              runtime.onInputDelivered?.()
             }
             if (isSoftRedirectAbort(runtime, ctx)) return buildBatchRedirectReceipt()
             assertSignalNotAborted(combinedSignal)
@@ -453,15 +490,11 @@ async function executeBatchControlAction(
             let prevProbe = enableEarlyStop && distinctRoi
               ? await sampleActionBaseline(backend, targetLabel, combinedSignal, probeOptions)
               : baseline
-            let focusMayHaveChanged = false
             for (let idx = 0; idx < preparedSteps.length; idx += 1) {
               assertCtxControlAuth(runtime, ctx, `observation: 控制授权已在批量执行第 ${String(idx + 1)} 步前被撤销，已停止后续步骤`)
               const item = preparedSteps[idx]
               if (item === undefined) continue
               try {
-                if (focusMayHaveChanged) {
-                  await assertMidBatchFocusedNotPassword(backend, targetLabel, item.step, combinedSignal, runtime.ctx.logger)
-                }
                 const stepDeliveryMode = item.meta?.deliveryMode ?? topDeliveryMode
                 const forwardStepFromZoom = !item.resolved.remappedFromZoom && item.meta?.fromZoom === true
                 const receipt = await dispatchAtomicStep(
@@ -491,7 +524,6 @@ async function executeBatchControlAction(
                 completedSteps.push(
                   buildCompletedStepReceipt(idx, item.step.kind, receipt.performed ?? item.step.kind, item.resolved, item.elementId),
                 )
-                if (stepMayChangeFocus(item.step)) focusMayHaveChanged = true
                 if (idx < preparedSteps.length - 1 && (interKeyMs > 0 || enableEarlyStop)) {
                   if (ctx.skydive && enableEarlyStop && !prevProbe.roi && !prevProbe.luma) {
                     stopReason = 'verification_unavailable'
@@ -673,23 +705,21 @@ async function executeSingleControlAction(
               },
             )
             assertSignalNotAborted(combinedSignal)
-            const receipt = await dispatchAtomicStep(
-              runtime,
-              ctx,
-              attemptAction,
-              buildStepDispatchOpts(
-                singleDeliveryMode,
-                attemptMeta,
-                useZoomForward,
-                multiMonitorConsented,
-                attemptHandle,
-                fastControl,
-              ),
+            const isClickKind = attemptAction.kind === 'click' || attemptAction.kind === 'double_click' || attemptAction.kind === 'triple_click'
+            const stepDispatchOpts = buildStepDispatchOpts(
+              singleDeliveryMode, attemptMeta, useZoomForward, multiMonitorConsented, attemptHandle, fastControl,
             )
-            return {
-              receipt,
-              diff: await verifyDeliveredAction(runtime, ctx, baseline),
-            }
+            const rawReceipt = await dispatchAtomicStep(
+              runtime, ctx, attemptAction,
+              {
+                ...stepDispatchOpts,
+                ...(isClickKind && singleDeliveryMode === 'foreground' ? { capturePreClickRoi: true } : {}),
+              },
+            )
+            const { cleanReceipt, preClickRoi, preClickRoiPoint } = stripAndExtractPreClickRoi(rawReceipt)
+            const effectiveBaseline = mergePreClickRoiBaseline(baseline, preClickRoi, preClickRoiPoint) ?? baseline
+            const diff = await verifyDeliveredAction(runtime, ctx, effectiveBaseline)
+            return { receipt: cleanReceipt as Readonly<Record<string, ObservationActionScalar>>, diff }
           }
 
           const retryWithUiaRefresh = async (requireChangedNode: boolean) => {
@@ -821,6 +851,7 @@ async function executeTransactionalControlActionFlow(input: {
   const expectedControlGen = runtime.consent.controlGeneration(sessionId)
   const inFlight = runtime.redirector?.begin(sessionId)
   const lifetime = { sessionId, expectedGeneration, expectedControlGen, inFlight, callerSignal: signal }
+  const releaseExec = runtime.onExecBegin?.(sessionId)
   try {
     // Register before the first await so takeover cancels readiness, security scans and consent too.
     const combinedSignal = AbortSignal.any([
@@ -830,25 +861,12 @@ async function executeTransactionalControlActionFlow(input: {
       ...(inFlight ? [inFlight.signal] : []),
     ])
     assertSignalNotAborted(combinedSignal)
-    const waitCoDrive = (skydive && !initialControl.dryRun && runtime.waitCoDriveReady && prelimSteps.some(step => step.kind !== 'wait'))
-      ? runtime.waitCoDriveReady(sessionId, combinedSignal)
-      : undefined
-    const preSecurityPromise = runPreActionSecurityChecks({
-      backend: runtime.resolveBackend(),
-      captureStore: runtime.captureStore,
-      guardStore: runtime.guardStore,
-      states: runtime.states,
-      sessionId,
-      targetLabel: preliminaryTarget,
-      preliminary,
-      skydive,
-      signal: combinedSignal,
-      logger: runtime.ctx.logger,
-    })
-    const [, preSecurity] = await Promise.all([waitCoDrive, preSecurityPromise])
+    if (skydive && !initialControl.dryRun && runtime.waitCoDriveReady && prelimSteps.some(step => step.kind !== 'wait')) {
+      await runtime.waitCoDriveReady(sessionId, combinedSignal)
+    }
     assertSignalNotAborted(combinedSignal)
     assertControlNotHeld(sessionId, isHeld)
-    const guardCheckedPre = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, preSecurity.focusedProbe)
+    const guardCheckedPre = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, skydive)
 
     const riskContext = runtime.guardStore.buildControlRiskContext({
       captureStore: runtime.captureStore,
@@ -876,7 +894,7 @@ async function executeTransactionalControlActionFlow(input: {
     )
     assertLiveRootAgent(runtime.ctx, agent)
 
-    const postResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, target.label, preSecurity.focusedProbe)
+    const postResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, target.label, skydive)
     const validated = parseObservationAction(postResolved.resolvedRaw, target.label)
     const isScreenScope = parseScreenScope(target.label) !== undefined
     const multiMonitorConsented = isScreenScope && parseScreenScope(target.label)?.kind !== 'primary'
@@ -930,9 +948,24 @@ async function executeTransactionalControlActionFlow(input: {
       }),
     }
 
-    const receipt = await (validated.kind === 'batch'
+    let receipt = await (validated.kind === 'batch'
       ? executeBatchControlAction(runtime, dispatchCtx, validated.steps, preResolved.stepMeta[0]?.elementNode?.bounds)
       : executeSingleControlAction(runtime, dispatchCtx, validated))
+    const willRunFusedInCaller = runtime.fusedScreenshotMode !== undefined && !receipt.dryRun && !receipt.redirected && !receipt.escalated
+    if (skydive && validated.kind !== 'wait' && receipt.postActionDiff !== undefined && !willRunFusedInCaller) {
+      const verifyStatus = resolveVerifyStatus(receipt.postActionDiff)
+      runtime.onVerifyTrace?.({
+        sessionId,
+        ...(runtime.callId === undefined ? {} : { callId: runtime.callId }),
+        action: validated.kind,
+        verifyStatus,
+        ...(receipt.fusedCaptureMs === undefined ? {} : { captureMs: receipt.fusedCaptureMs }),
+      })
+      receipt = finalizeSkydiveControlReceipt({
+        receipt, actionKind: validated.kind, targetLabel: target.label, hasFusedScreenshot: false,
+        recordVerifyOutcome: status => recordSkydiveVerifyOutcome(agent.ctx, sessionId, status),
+      })
+    }
     const isUrlLaunch = validated.kind === 'open_url'
     if (dispatchCtx.deliveredAt !== undefined) {
       if (isUrlLaunch) runtime.capabilities?.invalidate(sessionId)
@@ -966,6 +999,8 @@ async function executeTransactionalControlActionFlow(input: {
     }
   } finally {
     inFlight?.done()
+    if (typeof releaseExec === 'function') releaseExec()
+    else runtime.onExecEnd?.(sessionId)
   }
 }
 
@@ -982,7 +1017,7 @@ export async function executeControlActionFlow(
   }
   const sessionId = agent.session.id
   const inferredTarget = inferRawTargetLabel(runtime.captureStore, sessionId, raw)
-  const preResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, undefined, true)
+  const preResolved = resolveBatchOrSingleRaw(runtime, sessionId, raw, inferredTarget, skydive)
   const preliminary = parseObservationAction(preResolved.resolvedRaw, inferredTarget)
   const prelimSteps = preliminary.kind === 'batch' ? preliminary.steps : [preliminary]
   if (skydive && (preResolved.stepMeta.some(meta => meta.deliveryMode === 'background')
@@ -999,12 +1034,11 @@ export async function executeControlActionFlow(
   assertSignalNotAborted(signal)
   assertControlNotHeld(sessionId, isHeld)
 
-  let fastFallbackReason: string | undefined
   if (skydive && runtime.fastInput !== undefined && runtime.capabilities !== undefined
     && !initialControl.dryRun && preliminary.kind !== 'batch' && preliminary.kind !== 'wait') {
-    if (runtime.capabilities.get(sessionId) === undefined && runtime.consent.isSkydiveAutoAuthorized(agent)) {
+    if (runtime.capabilities.get(sessionId) === undefined) {
       if (parseScreenScope(preliminaryTarget) !== undefined && !runtime.consent.hasSessionGrant(sessionId, 'control', 'screen')) {
-        runtime.consent.grantSkydiveControlScreen(sessionId)
+        runtime.consent.grantTarget(sessionId, 'control', 'screen')
       }
       runtime.capabilities.prepare(sessionId, { targetLabel: preliminaryTarget })
     }
@@ -1020,34 +1054,26 @@ export async function executeControlActionFlow(
       preliminaryTarget,
       stepMeta: preResolved.stepMeta,
       fastControl: initialControl,
+      onRecordVerifyOutcome: status => recordSkydiveVerifyOutcome(agent.ctx, sessionId, status),
       ...pickDefined({
         actionSource: runtime.actionSource,
         callId: runtime.callId,
         fusedScreenshotMode: runtime.fusedScreenshotMode,
         awaitVerification: runtime.awaitVerification,
         beforeInput: runtime.beforeInput,
+        onVerifyTrace: runtime.onVerifyTrace,
+        getSpeedGear: runtime.getSpeedGear,
       }),
     })
     if (fastAttempt.kind === 'handled') {
       runtime.onFastHandled?.(fastAttempt.screenshotRef)
       return fastAttempt.receipt
     }
-    fastFallbackReason = fastAttempt.reason
   }
 
   const runTransactional = () => executeTransactionalControlActionFlow({
     runtime, agent, raw, signal, skydive, sessionId, inferredTarget,
     preResolved, preliminary, prelimSteps, preliminaryTarget, initialControl, isHeld,
   })
-  if (runtime.fastInput !== undefined) {
-    return runtime.fastInput.dispatchTransactional(
-      {
-        sessionId,
-        source: runtime.actionSource ?? 'model-tool',
-        ...(fastFallbackReason === undefined ? {} : { reason: fastFallbackReason }),
-      },
-      runTransactional,
-    )
-  }
   return runTransactional()
 }

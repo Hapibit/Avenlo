@@ -6,21 +6,15 @@
  */
 import type { PetActionMeta } from '@deepseek-ai/dsh-avenlo-pet/types'
 import type {
-  PetDesktopEvent,
-  PetFeedingTreat,
-  PetGestureKind,
-  PetRendererApi,
-  PetTodoItem,
-  PetTodoRequest,
+  PetDesktopEvent, PetFeedingTreat, PetGestureKind, PetRendererApi, PetTodoItem, PetTodoRequest,
 } from '@deepseek-ai/dsh-avenlo-pet/desktop'
 import {
-  chooseClick,
-  selectFeedingActionsForTreat,
-  selectPreferredFeedingActions,
+  chooseClick, selectFeedingActionsForTreat, selectPreferredFeedingActions,
 } from '@deepseek-ai/dsh-client-ui-avenlo-pet/src/client/schedule.ts'
 import type { createPetActionChoreographer } from './pet-action-choreography.ts'
 import type { createPetAffect, PetAffectReaction } from './pet-affect.ts'
 import { computeBubbleTtlMs, type createPetBubbleTimerController } from './pet-bubble-controller.ts'
+import { mountPetBubbleHistoryOverlay } from './pet-bubble-history.ts'
 import type { createPetBubbleViewController } from './pet-bubble-view.ts'
 import type { createPetChatOverlayController } from './pet-chat-overlay.ts'
 import type { createPetContextMenuController } from './pet-context-menu.ts'
@@ -35,22 +29,9 @@ import { createPetTodoPanel } from './pet-todo.ts'
 import type { PetAudioController, PetHeartPulseManager } from './pet-document-dom.ts'
 import type { PetLayoutController } from './pet-document-layout.ts'
 import {
-  applyPetGazeFocus,
-  clamp,
-  findPreferredClip,
-  hasControlCharacter,
-  hasMultiTreatCatalog,
-  isCompanionSilent,
-  isLateOrNapNow,
-  pickDefined,
-  pickWorkArea,
-  requireItem,
-  runPetClientBestEffort,
-  stopProp,
-  type PetDocumentDom,
-  type PetDocumentState,
-  type PetListenerRegistrar,
-  type Shape,
+  applyPetGazeFocus, clamp, findPreferredClip, hasControlCharacter, hasMultiTreatCatalog,
+  isCompanionSilent, isLateOrNapNow, pickDefined, pickWorkArea, requireItem, runPetClientBestEffort,
+  stopProp, type PetDocumentDom, type PetDocumentState, type PetListenerRegistrar, type Shape,
 } from './pet-document-types.ts'
 
 /** 每代绑定向主文档暴露的可重绑生命周期钩子集合。 */
@@ -61,9 +42,10 @@ export interface PetDocumentInteractionHooks {
   closeComposerFromOverlay: () => void
   menuToggleSleep: () => void
   menuShowTodo: () => void
+  menuShowHistory: () => void
   menuResetHome: () => void
   menuToggleCall: () => void
-  cancelTransientOverlay: () => void
+  cancelTransientOverlay: (includePanel?: boolean) => void
   releaseInput: (preserveDockDelay?: boolean) => void
   syncBubbleHover: () => void
 }
@@ -102,6 +84,7 @@ export interface PetInteractionsHost {
   readonly failReminder: () => void
   readonly closeScorePopup: () => void
   readonly closeTodo: () => void
+  readonly closeHistory: () => void
   readonly requestTodo: (request: PetTodoRequest) => Promise<readonly PetTodoItem[]>
   readonly renderStagedFiles: () => void
   readonly clearStagedFiles: () => void
@@ -127,6 +110,7 @@ interface InteractionSession {
   bodyHovered: boolean
   dockHovered: boolean
   feedTrayHovered: boolean
+  feedTrayOpenedByHoverAt: number
   feedTrayTimer: ReturnType<typeof setTimeout> | undefined
   pttHoldTimer: ReturnType<typeof setTimeout> | undefined
   pttActive: boolean
@@ -146,13 +130,17 @@ interface InteractionSession {
 
 interface SharedInteractionActions {
   readonly valid: () => boolean
-  readonly syncInput: () => void
+  readonly syncInput: (focusComposer?: boolean) => void
+  readonly clearIdleInteractive: () => boolean
+  readonly setZoneHover: (zone: 'body' | 'dock', hovered: boolean) => void
+  readonly ensureBodyHover: () => void
+  readonly revealDock: () => void
   readonly closeFeedTray: () => void
   readonly cancelFeedTrayTimer: () => void
-  readonly endPttHold: (emitReport: boolean) => void
+  readonly endPttHold: (emitReport: boolean, clearSuppressClick?: boolean) => void
   readonly closeComposer: () => void
   readonly closeOverlays: () => void
-  readonly showTodo: (shape: Shape) => void
+  readonly showTodo: () => void
   readonly showChat: (draft?: string) => void
   readonly toggleSleep: (shape: Shape) => void
   readonly isComposerEditing: () => boolean
@@ -162,53 +150,27 @@ interface SharedInteractionActions {
   readonly hangupVoiceCall: () => void
   readonly wakeAndEatFiles: (shape: Shape | undefined, playEat: boolean, withFeedingAffect: boolean) => void
   readonly sendDropFiles: (
-    payload: Extract<PetDesktopEvent, { type: 'drop-files' }>,
-    clearPendingOnError: boolean,
-    errorText: string,
+    payload: Extract<PetDesktopEvent, { type: 'drop-files' }>, clearPendingOnError: boolean, errorText: string,
   ) => void
-  readonly playFallbackClick: (shape: Shape, allowResume?: boolean) => void
-  readonly applyReactionOrClick: (shape: Shape, reaction: PetAffectReaction, x: number, y: number, allowResume?: boolean) => void
 }
 
-function bindHoverAndOverlayHandlers(
-  host: PetInteractionsHost,
-  boundGeneration: number,
-  session: InteractionSession,
-  actions: SharedInteractionActions,
-): void {
+interface InteractionContext {
+  readonly host: PetInteractionsHost
+  readonly boundGeneration: number
+  readonly session: InteractionSession
+  readonly actions: SharedInteractionActions
+}
+
+function bindHoverAndOverlayHandlers({ host, boundGeneration, session, actions }: InteractionContext): void {
   const {
     document: doc, view, container, dom, state, hooks,
     livingRig, stageFx, bubbleView, menuCtrl, motionRunner, layoutCtrl, audioCtrl, on,
   } = host
-  const { valid, syncInput, closeComposer, closeOverlays, showTodo, showChat, toggleSleep, isComposerEditing, cancelRelease } = actions
+  const {
+    valid, syncInput, clearIdleInteractive, setZoneHover, closeComposer, closeOverlays,
+    showTodo, showChat, toggleSleep, isComposerEditing, cancelRelease,
+  } = actions
   const dragMotion = () => motionRunner.dragMotion()
-
-  const setZoneHover = (zone: 'body' | 'dock', hovered: boolean): void => {
-    if (!valid()) return
-    const wasBody = session.bodyHovered
-    if (zone === 'body') session.bodyHovered = hovered
-    else session.dockHovered = hovered
-    state.hoverPillVisible = session.bodyHovered || session.dockHovered
-    if (hovered) {
-      dom.dock.classList.add('is-visible')
-      session.interactive = true
-      if (zone === 'body' && !wasBody && state.current?.sleep === 'awake' && state.current.motion === undefined) {
-        const nowApproach = Date.now()
-        if (nowApproach - session.lastApproachPulseAt >= 6_000) {
-          const longAway = session.lastApproachPulseAt > 0 && nowApproach - session.lastApproachPulseAt >= 30_000
-          session.lastApproachPulseAt = nowApproach
-          livingRig.pulsePresence(0.95)
-          if (longAway && !isCompanionSilent(state.companionState)) {
-            const m = layoutCtrl.getAnchorMetrics()
-            stageFx.pulseMoodEmote('sparkle', m.centerX + m.width * 0.18, Math.max(18, m.centerY - m.height * 0.34))
-          }
-        }
-      }
-    } else if (dragMotion() === undefined) {
-      session.interactive = false
-    }
-    hooks.syncBubbleHover(); host.syncStatusPill(); syncInput()
-  }
 
   on(dom.body, 'pointerenter', () => { setZoneHover('body', true) })
   on(dom.body, 'pointerleave', () => { setZoneHover('body', false) })
@@ -227,9 +189,7 @@ function bindHoverAndOverlayHandlers(
   on(dom.status, 'pointerleave', () => {
     if (!valid()) return
     state.statusHovered = false; hooks.syncBubbleHover()
-    if (dragMotion() === undefined && !session.bodyHovered && !session.dockHovered && !dom.menu.open) {
-      session.interactive = false; syncInput()
-    }
+    if (clearIdleInteractive()) syncInput()
   })
 
   on(doc, 'pointerdown', () => { if (valid() && session.keyboardFocus) { session.keyboardFocus = false; syncInput() } })
@@ -240,17 +200,13 @@ function bindHoverAndOverlayHandlers(
       syncInput()
     }
   })
-  on(dom.dock, 'focusin', () => {
-    if (!valid()) return
-    if (session.keyboardFocus) dom.dock.classList.add('is-visible')
-    syncInput()
-  })
+  on(dom.dock, 'focusin', () => { if (valid()) { if (session.keyboardFocus) dom.dock.classList.add('is-visible'); syncInput() } })
   on(dom.dock, 'focusout', () => { if (valid()) queueMicrotask(() => { if (valid()) syncInput() }) })
   on(dom.dock, 'transitionend', () => { if (valid()) syncInput() })
   on(dom.status, 'transitionend', () => { if (valid()) hooks.requestInputSync() })
   on(dom.menu, 'pointerenter', () => { if (valid()) { session.interactive = true; syncInput() } })
-  on(dom.menu, 'pointerleave', () => { if (valid() && dragMotion() === undefined) { session.interactive = false; syncInput() } })
-  on(dom.menu, 'toggle', () => { if (valid()) syncInput() })
+  on(dom.menu, 'pointerleave', () => { if (valid() && clearIdleInteractive()) syncInput() })
+  on(dom.menu, 'toggle', () => { if (valid()) { clearIdleInteractive(); syncInput() } })
   on(dom.menu, 'pointerdown', stopProp)
   on(dom.menu, 'click', stopProp)
   on(view, 'resize', () => { if (valid() && dragMotion() === undefined) { menuCtrl.layoutMenu(); syncInput() } })
@@ -271,15 +227,13 @@ function bindHoverAndOverlayHandlers(
 
   on(doc, 'pointerdown', (event) => {
     if (!valid() || (event instanceof view.MouseEvent && event.button !== 0)) return
-    const target = event.target
-    if (dom.menu.open && (!(target instanceof view.Node) || !dom.menu.contains(target))) menuCtrl.closeMenu()
+    const node = event.target instanceof view.Node ? event.target : null
+    if (dom.menu.open && !dom.menu.contains(node)) menuCtrl.closeMenu()
     if (session.composing) return
-    if (state.todoPanel !== undefined && (!(target instanceof view.Node) || !state.todoPanel.el.contains(target))) {
-      host.closeTodo(); syncInput()
-    }
-    const pressedPetBody = target instanceof view.Node && dom.body.contains(target)
-    if (!dom.composer.hidden && !(pressedPetBody && isComposerEditing()) && (!(target instanceof view.Node)
-      || (!dom.composerStack.contains(target) && !(target instanceof view.Element && target.closest('[data-pet-chat]') !== null)))) {
+    if (state.todoPanel !== undefined && !state.todoPanel.el.contains(node)) { host.closeTodo(); syncInput() }
+    if (state.historyPanel !== undefined && !state.historyPanel.el.contains(node)) { host.closeHistory(); syncInput() }
+    const inChat = event.target instanceof view.Element && event.target.closest('[data-pet-chat]') !== null
+    if (!dom.composer.hidden && !(dom.body.contains(node) && isComposerEditing()) && !dom.composerStack.contains(node) && !inChat) {
       closeComposer(); syncInput()
     }
   })
@@ -293,7 +247,9 @@ function bindHoverAndOverlayHandlers(
   on(doc, 'keydown', (event) => {
     if (!valid() || !(event instanceof view.KeyboardEvent) || event.defaultPrevented || event.isComposing || session.composing) return
     if (event.key === 'Escape') {
-      if (dom.menu.open || !dom.composer.hidden || state.todoPanel !== undefined) { closeOverlays(); syncInput() }
+      if (dom.menu.open || !dom.composer.hidden || state.todoPanel !== undefined || state.historyPanel !== undefined) {
+        closeOverlays(); syncInput()
+      }
       return
     }
     if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return
@@ -302,13 +258,13 @@ function bindHoverAndOverlayHandlers(
     if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return
     const shape = state.current
     if (!shape || shape.disposed || shape.appearance.generation !== boundGeneration
-      || container.hidden || (!session.bodyHovered && !dom.menu.open) || shape.motion?.kind === 'drag') return
+      || container.hidden || container.dataset.panicHidden === 'true' || (!session.bodyHovered && !dom.menu.open) || shape.motion?.kind === 'drag') return
     const key = event.key.toLowerCase()
     if (key !== 'd' && key !== 'l' && key !== 'z') return
     if (key === 'z' && !shape.appearance.catalog.actions.some(action => action.pool === 'sleep')) return
     event.preventDefault()
     motionRunner.stopMotion(shape)
-    if (key === 'd') showTodo(shape)
+    if (key === 'd') showTodo()
     else if (key === 'l') showChat()
     else toggleSleep(shape)
   })
@@ -316,15 +272,14 @@ function bindHoverAndOverlayHandlers(
   on(view, 'mouseleave', () => {
     if (!valid()) return
     livingRig.setCursorTarget(0, 0); stageFx.setGazeHighlight(null)
-    if (dom.menu.open) { menuCtrl.closeMenu(); syncInput() }
   })
   on(view, 'blur', () => {
-    bubbleView.finishActivePtt(true); actions.endPttHold(true); cancelRelease(); hooks.releaseInput(true)
+    bubbleView.finishActivePtt(true); actions.endPttHold(true, true); cancelRelease(); hooks.releaseInput(true)
   })
   on(doc, 'visibilitychange', () => {
     if (doc.hidden) {
       audioCtrl.stopVoice(); audioCtrl.stopBubbleSpeechSfx()
-      bubbleView.finishActivePtt(true); actions.endPttHold(true); stageFx.clearNow()
+      bubbleView.finishActivePtt(true); actions.endPttHold(true, true); stageFx.clearNow()
       host.failReminder()
       if (state.visibleReminder !== undefined) bubbleView.setStatus('')
       host.clearLocalWhisper(); cancelRelease(); hooks.releaseInput()
@@ -334,36 +289,40 @@ function bindHoverAndOverlayHandlers(
   })
 }
 
-function bindPointerDragAndTactileHandlers(
-  host: PetInteractionsHost,
-  boundGeneration: number,
-  session: InteractionSession,
-  actions: SharedInteractionActions,
-): void {
+function bindPointerDragAndTactileHandlers({ host, boundGeneration, session, actions }: InteractionContext): void {
   const {
     document: doc, view, container, dom, state, hooks,
     affect, choreography, tactileReactions, livingRig, stageFx,
     bubbleTimer, bubbleView, menuCtrl, motionRunner, edgePeekCtrl,
     layoutCtrl, audioCtrl, heartPulse, on,
   } = host
-  const { valid, syncInput, closeComposer, isComposerEditing, finishDrag, cancelRelease, playFallbackClick, applyReactionOrClick } = actions
+  const {
+    valid, syncInput, ensureBodyHover, revealDock, closeComposer, isComposerEditing, finishDrag, cancelRelease,
+  } = actions
   const { setStatus } = bubbleView
   const dragMotion = () => motionRunner.dragMotion()
   const { normalScreen, normalWindow } = layoutCtrl.geometry
+  const playFallbackClick = (shape: Shape, allowResume = true): void => {
+    const clip = chooseClick(shape.appearance.catalog.actions, Math.random, choreography.recentNames())
+    if (clip !== undefined) host.playLocal(shape, clip, false)
+    else if (allowResume) host.resumeWork(shape)
+  }
+  const applyReactionOrClick = (shape: Shape, reaction: PetAffectReaction, x: number, y: number, allowResume = true): void => {
+    if (!host.applyAffectReaction(shape, reaction, x, y)) playFallbackClick(shape, allowResume)
+  }
 
   on(dom.body, 'pointerdown', (event) => {
     if (!valid() || !(event instanceof view.MouseEvent) || event.button !== 0) return
     const shape = state.current
     if (shape === undefined) return
     if (dom.menu.open) { menuCtrl.closeMenu(); syncInput() }
-    if (state.todoPanel !== undefined) { host.closeTodo(); syncInput() }
+    if (state.todoPanel !== undefined || state.historyPanel !== undefined) { host.closeTodo(); host.closeHistory(); syncInput() }
     if (!dom.composer.hidden && !isComposerEditing()) { closeComposer(); syncInput() }
     const flight = shape.motion?.kind === 'flight' ? shape.motion : undefined
     state.scorePressFired = flight !== undefined
     if (flight !== undefined && !event.ctrlKey && !event.metaKey) {
       const speed = Math.hypot(flight.vx, flight.vy)
       if (speed >= SCORE_MIN_SPEED) {
-        state.scorePressFired = true
         const box = motionRunner.bodyBox(shape), score = clickScore(speed, box.width)
         host.closeScorePopup(); spawnScoreBurst(event.clientX, event.clientY)
         const area = requireItem(pickWorkArea(
@@ -374,8 +333,7 @@ function bindPointerDragAndTactileHandlers(
         state.scorePopup = mountScorePopup({
           x: event.clientX, y: event.clientY, score, speed, size: box.width,
           clamp: {
-            x: cx, y: cy,
-            width: Math.min(vp.width, area.x + area.width - vp.x) - cx,
+            x: cx, y: cy, width: Math.min(vp.width, area.x + area.width - vp.x) - cx,
             height: Math.min(vp.height, area.y + area.height - vp.y) - cy,
           },
           onClose: () => { state.scorePopup = undefined; hooks.requestInputSync() },
@@ -430,6 +388,7 @@ function bindPointerDragAndTactileHandlers(
   }
   on(dom.body, 'pointermove', (event) => {
     if (!valid() || !(event instanceof view.MouseEvent) || event.buttons !== 0) { resetHeadStroke(); return }
+    if (dragMotion() === undefined) ensureBodyHover()
     const shape = state.current
     if (!shape || shape.appearance.generation !== boundGeneration || shape.sleep !== 'awake'
       || shape.motion !== undefined || affect.snapshot().phase === 'tail-slap') { resetHeadStroke(); return }
@@ -479,6 +438,7 @@ function bindPointerDragAndTactileHandlers(
     if (state.scorePressFired) { state.scorePressFired = false; return }
     if ((shape.justDraggedUntil > 0 && performance.now() <= shape.justDraggedUntil) || shape.motion?.kind === 'drag') return
     if (edgePeekCtrl.isActive() && edgePeekCtrl.onClick()) return
+    revealDock()
     audioCtrl.unlockAudioOnGesture()
     audioCtrl.playClickSound()
     tactileReactions.maybeBargeInSpeaking(shape.callSpeaking, state.callRequested, boundGeneration, host.report)
@@ -563,20 +523,16 @@ function bindPointerDragAndTactileHandlers(
   })
 }
 
-function bindDockFeedAndVoiceHandlers(
-  host: PetInteractionsHost,
-  boundGeneration: number,
-  session: InteractionSession,
-  actions: SharedInteractionActions,
-): void {
+function bindDockFeedAndVoiceHandlers({ host, boundGeneration, session, actions }: InteractionContext): void {
   const {
     view, dom, state, hooks, affect, choreography, tactileReactions,
     livingRig, stageFx, bubbleTimer, bubbleView, chatOverlay, menuCtrl,
     motionRunner, layoutCtrl, audioCtrl, heartPulse, on,
   } = host
-  const { valid, syncInput, closeFeedTray, cancelFeedTrayTimer, endPttHold, toggleSleep, startVoiceCall, hangupVoiceCall } = actions
+  const {
+    valid, syncInput, clearIdleInteractive, closeFeedTray, cancelFeedTrayTimer, endPttHold, toggleSleep, startVoiceCall, hangupVoiceCall,
+  } = actions
   const { setStatus } = bubbleView
-  const dragMotion = () => motionRunner.dragMotion()
 
   on(dom.stop, 'click', () => {
     if (!valid()) return
@@ -592,11 +548,12 @@ function bindDockFeedAndVoiceHandlers(
   on(dom.chat, 'click', () => {
     if (!valid()) return
     audioCtrl.unlockAudioOnGesture(); session.interactive = true
-    menuCtrl.closeMenu(); closeFeedTray()
+    closeFeedTray()
     const opened = chatOverlay.toggleComposer()
-    dom.callPanel.hidden = true; host.renderStagedFiles(); host.syncLivingRigState()
+    dom.callPanel.hidden = opened ? true : !state.callRequested
+    host.renderStagedFiles(); menuCtrl.closeMenu(); host.syncLivingRigState()
     if (opened) { livingRig.pulsePresence(0.85); dom.input.focus() }
-    syncInput()
+    syncInput(opened)
   })
 
   on(dom.call, 'pointerdown', (event) => {
@@ -619,10 +576,9 @@ function bindDockFeedAndVoiceHandlers(
     }, 220)
     syncInput()
   })
-  const releaseCallPtt = (): void => { endPttHold(true); syncInput() }
-  on(dom.call, 'pointerup', releaseCallPtt)
-  on(dom.call, 'pointercancel', releaseCallPtt)
-  on(dom.call, 'lostpointercapture', releaseCallPtt)
+  on(dom.call, 'pointerup', () => { endPttHold(true, false); syncInput() })
+  on(dom.call, 'pointercancel', () => { endPttHold(true, true); syncInput() })
+  on(dom.call, 'lostpointercapture', () => { endPttHold(true, session.pttActive); syncInput() })
   on(dom.call, 'click', () => {
     if (!valid()) return
     audioCtrl.unlockAudioOnGesture()
@@ -640,7 +596,9 @@ function bindDockFeedAndVoiceHandlers(
   }
   on(dom.dockFeed, 'pointerenter', () => {
     if (!valid() || state.current?.sleep !== 'awake' || !hasMultiTreatCatalog(state.current.appearance.catalog.actions)) return
-    cancelFeedTrayTimer(); dom.feedTray.hidden = false; host.syncEdgePeekSuppression(); syncInput()
+    cancelFeedTrayTimer()
+    if (dom.feedTray.hidden) { dom.feedTray.hidden = false; session.feedTrayOpenedByHoverAt = performance.now() }
+    host.syncEdgePeekSuppression(); syncInput()
   })
   on(dom.dockFeed, 'pointerleave', () => { if (valid() && !dom.feedTray.hidden) scheduleCloseFeedTray() })
   on(dom.feedTray, 'pointerenter', () => {
@@ -649,14 +607,14 @@ function bindDockFeedAndVoiceHandlers(
   })
   on(dom.feedTray, 'pointerleave', () => {
     if (!valid()) return
-    session.feedTrayHovered = false
-    if (dragMotion() === undefined && !session.bodyHovered && !session.dockHovered) session.interactive = false
-    scheduleCloseFeedTray(); syncInput()
+    session.feedTrayHovered = false; clearIdleInteractive(); scheduleCloseFeedTray(); syncInput()
   })
 
-  const performTreatFeeding = (treat: PetFeedingTreat, originX = 0, originY = 0): void => {
+  const performTreatFeeding = (treat: PetFeedingTreat, event: Event): void => {
     const shape = state.current
     if (!valid() || shape?.appearance.generation !== boundGeneration || shape.sleep !== 'awake') return
+    const mouseEv = event instanceof view.MouseEvent ? event : undefined
+    const originX = mouseEv?.clientX ?? 0, originY = mouseEv?.clientY ?? 0
     menuCtrl.closeMenu(); closeFeedTray(); state.awakeClickTimes.length = 0; host.clearNegativeChatAffect()
     const feedReaction = affect.onFeeding(treat)
     audioCtrl.playTactileSound('crunch'); audioCtrl.playVoice('feed')
@@ -683,20 +641,21 @@ function bindDockFeedAndVoiceHandlers(
     if (!valid() || shape?.appearance.generation !== boundGeneration || shape.sleep !== 'awake') return
     audioCtrl.unlockAudioOnGesture()
     if (hasMultiTreatCatalog(shape.appearance.catalog.actions)) {
-      cancelFeedTrayTimer(); dom.feedTray.hidden = !dom.feedTray.hidden
+      cancelFeedTrayTimer()
+      const justHoverOpened = !dom.feedTray.hidden && performance.now() - session.feedTrayOpenedByHoverAt <= 500
+      session.feedTrayOpenedByHoverAt = Number.NEGATIVE_INFINITY
+      dom.feedTray.hidden = justHoverOpened ? false : !dom.feedTray.hidden
       menuCtrl.closeMenu(); host.syncEdgePeekSuppression(); syncInput(); return
     }
     if (!selectPreferredFeedingActions(shape.appearance.catalog.actions).some(a => !shape.failedLocals.has(a.name))) return
-    const mouseEv = event instanceof view.MouseEvent ? event : undefined
-    performTreatFeeding('meal', mouseEv?.clientX ?? 0, mouseEv?.clientY ?? 0)
+    performTreatFeeding('meal', event)
   })
   on(dom.feedTray, 'click', (event) => {
     if (!valid() || !(event.target instanceof view.HTMLElement)) return
     const treat = event.target.closest<HTMLButtonElement>('[data-pet-feed-treat]')?.dataset.petFeedTreat
     if (treat !== 'meal' && treat !== 'drink' && treat !== 'token') return
     audioCtrl.unlockAudioOnGesture()
-    const mouseEv = event instanceof view.MouseEvent ? event : undefined
-    performTreatFeeding(treat, mouseEv?.clientX ?? 0, mouseEv?.clientY ?? 0)
+    performTreatFeeding(treat, event)
   })
   on(dom.dockTalk, 'click', () => {
     if (!valid() || state.current?.appearance.generation !== boundGeneration || state.current.sleep !== 'awake') return
@@ -747,12 +706,7 @@ function bindDockFeedAndVoiceHandlers(
   })
 }
 
-function bindComposerAndFileHandlers(
-  host: PetInteractionsHost,
-  boundGeneration: number,
-  session: InteractionSession,
-  actions: SharedInteractionActions,
-): void {
+function bindComposerAndFileHandlers({ host, boundGeneration, session, actions }: InteractionContext): void {
   const { document: doc, view, api, dom, state, hooks, choreography, stageFx, bubbleView, chatOverlay, layoutCtrl, audioCtrl, on } = host
   const { valid, syncInput, wakeAndEatFiles, sendDropFiles } = actions
   const { setStatus } = bubbleView
@@ -906,7 +860,7 @@ function bindComposerAndFileHandlers(
 export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGeneration: number): void {
   const {
     document: doc, view, container, api, dom, state, hooks,
-    affect, choreography, livingRig, bubbleTimer, bubbleView, chatOverlay, menuCtrl,
+    affect, livingRig, stageFx, bubbleTimer, bubbleView, chatOverlay, menuCtrl,
     motionRunner, layoutCtrl, audioCtrl, on, addBindingCleanup,
   } = host
   const { setStatus } = bubbleView
@@ -914,6 +868,7 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
   host.clearBindings()
   const session: InteractionSession = {
     interactive: false, bodyHovered: false, dockHovered: false, feedTrayHovered: false,
+    feedTrayOpenedByHoverAt: Number.NEGATIVE_INFINITY,
     feedTrayTimer: undefined, pttHoldTimer: undefined, pttActive: false, pttPointerId: undefined,
     suppressNextCallClick: false, headStrokeAccumPx: 0, headStrokeLastX: undefined, headStrokeLastAt: 0,
     headStrokeMidCueFired: false, lastHeadSootheUiAt: Number.NEGATIVE_INFINITY, keyboardFocus: true,
@@ -926,26 +881,35 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
   const cancelFeedTrayTimer = (): void => {
     if (session.feedTrayTimer !== undefined) { clearTimeout(session.feedTrayTimer); session.feedTrayTimer = undefined }
   }
-  const closeFeedTray = (): void => { cancelFeedTrayTimer(); session.feedTrayHovered = false; dom.feedTray.hidden = true }
+  const closeFeedTray = (): void => {
+    cancelFeedTrayTimer(); session.feedTrayHovered = false
+    session.feedTrayOpenedByHoverAt = Number.NEGATIVE_INFINITY; dom.feedTray.hidden = true
+  }
   const valid = (): boolean => !state.disposed && state.generation === boundGeneration
   const dragMotion = () => motionRunner.dragMotion()
+  const clearIdleInteractive = (): boolean => {
+    if (dragMotion() !== undefined || session.bodyHovered || session.dockHovered
+      || session.feedTrayHovered || state.statusHovered || dom.menu.open) return false
+    session.interactive = false; return true
+  }
 
-  const endPttHold = (emitReport: boolean): void => {
+  const endPttHold = (emitReport: boolean, clearSuppressClick = false): void => {
     if (session.pttHoldTimer !== undefined) { clearTimeout(session.pttHoldTimer); session.pttHoldTimer = undefined }
-    if (session.pttPointerId !== undefined && typeof dom.call.hasPointerCapture === 'function' && dom.call.hasPointerCapture(session.pttPointerId)) {
-      const id = session.pttPointerId
-      runPetClientBestEffort('call-release-pointer-capture', () => { dom.call.releasePointerCapture(id) })
+    if (clearSuppressClick) session.suppressNextCallClick = false
+    const wasActive = session.pttActive; session.pttActive = false
+    const pointerId = session.pttPointerId; session.pttPointerId = undefined
+    if (pointerId !== undefined && typeof dom.call.hasPointerCapture === 'function' && dom.call.hasPointerCapture(pointerId)) {
+      runPetClientBestEffort('call-release-pointer-capture', () => { dom.call.releasePointerCapture(pointerId) })
     }
-    session.pttPointerId = undefined
-    if (!session.pttActive) return
-    session.pttActive = false; state.dockPttActive = false; dom.call.classList.remove('is-ptt-active')
+    if (!wasActive) return
+    state.dockPttActive = false; dom.call.classList.remove('is-ptt-active')
     if (emitReport && valid()) {
       host.report({ type: 'ptt-voice', generation: boundGeneration, active: false })
       if (!bubbleTimer.isInteractiveLock() && !state.pttFailureNoticeActive) setStatus('已松开对讲，正在处理…', 3000)
     }
   }
 
-  let syncInput = (): void => {}
+  let syncInput: (focusComposer?: boolean) => void = () => {}
   const wakeAndEatFiles = (shape: Shape | undefined, playEat: boolean, withFeedingAffect: boolean): void => {
     if (!shape || shape.appearance.generation !== boundGeneration) return
     if (shape.sleep !== 'awake') { shape.softSleeping = false; host.setSleepPhase(shape, 'awake') }
@@ -958,9 +922,7 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
     if (withFeedingAffect) { host.syncFacingWithPrimarySide(shape); host.syncLivingRigState() }
   }
   const sendDropFiles = (
-    payload: Extract<PetDesktopEvent, { type: 'drop-files' }>,
-    clearPendingOnError: boolean,
-    errorText: string,
+    payload: Extract<PetDesktopEvent, { type: 'drop-files' }>, clearPendingOnError: boolean, errorText: string,
   ): void => {
     void api.report(payload).catch(() => {
       if (!state.disposed && state.generation === payload.generation) {
@@ -968,14 +930,6 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
         setStatus(errorText, 6000); syncInput()
       }
     })
-  }
-  const playFallbackClick = (shape: Shape, allowResume = true): void => {
-    const clip = chooseClick(shape.appearance.catalog.actions, Math.random, choreography.recentNames())
-    if (clip !== undefined) host.playLocal(shape, clip, false)
-    else if (allowResume) host.resumeWork(shape)
-  }
-  const applyReactionOrClick = (shape: Shape, reaction: PetAffectReaction, x: number, y: number, allowResume = true): void => {
-    if (!host.applyAffectReaction(shape, reaction, x, y)) playFallbackClick(shape, allowResume)
   }
 
   const dropCtrl = createPetDropFilesController({
@@ -1020,53 +974,70 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
   addBindingCleanup(() => {
     cancelDockTimer(); closeFeedTray(); dropCtrl.clearDropOverlay(); endPttHold(false); dom.dock.classList.remove('is-visible')
   })
-
-  syncInput = (): void => {
+  const isInputHidden = (): boolean => Boolean(container.hidden) || container.dataset.panicHidden === 'true'
+  const sendEmptyInput = (emptyRects: boolean): void => {
+    const empty = { interactive: false, dragging: false, menuOpen: false, ...(emptyRects ? { rects: [] } : {}) }
+    host.native(api.input(boundGeneration, empty), boundGeneration)
+  }
+  syncInput = (focusComposer): void => {
     if (!valid()) return
     host.syncEdgePeekSuppression()
+    if (isInputHidden()) { cancelDockTimer(); sendEmptyInput(true); return }
     const holdDock = session.bodyHovered || session.dockHovered || session.feedTrayHovered || dom.menu.open
       || !dom.composer.hidden || !dom.callPanel.hidden || session.pttActive
       || (session.keyboardFocus && (dom.dock.contains(doc.activeElement) || dom.feedTray.contains(doc.activeElement)))
     if (holdDock) cancelDockTimer()
     else if (dom.dock.classList.contains('is-visible') && session.dockTimer === undefined) {
       session.dockTimer = setTimeout(() => {
-        session.dockTimer = undefined
-        if (!valid()) return
+        session.dockTimer = undefined; if (!valid()) return
         closeFeedTray(); dom.dock.classList.remove('is-visible'); syncInput()
       }, 2000)
     }
     const dragging = dragMotion() !== undefined
-    if (dragging && !dom.menu.open && dom.composer.hidden && state.todoPanel === undefined) {
+    if (dragging && !dom.menu.open && dom.composer.hidden && state.todoPanel === undefined && state.historyPanel === undefined) {
       host.native(api.input(boundGeneration, { interactive: true, dragging: true, menuOpen: false }), boundGeneration); return
     }
     layoutCtrl.layoutStatus()
     const { rects, body: bodyRect } = layoutCtrl.collectInputHitRegions({ holdDock, isExternalDragging: dropCtrl.isExternalDragging() })
     const pttCapturing = session.pttActive || session.pttHoldTimer !== undefined || state.chipPttCapturing
-    host.native(api.input(boundGeneration, pickDefined({
+    const inputPromise = api.input(boundGeneration, pickDefined({
       interactive: session.interactive || dropCtrl.isExternalDragging() || pttCapturing, dragging, menuOpen: dom.menu.open,
-      panelOpen: !dom.composer.hidden || state.todoPanel !== undefined ? true : undefined,
+      panelOpen: !dom.composer.hidden || state.todoPanel !== undefined || state.historyPanel !== undefined ? true : undefined,
       rects: pttCapturing ? undefined : rects, body: pttCapturing ? undefined : bodyRect, overlayRects: menuCtrl.getKeepAliveRects(),
-    })), boundGeneration)
+    }))
+    const next = focusComposer ? inputPromise.then(() => { if (valid() && !dom.composer.hidden) dom.input.focus() }) : inputPromise
+    host.native(next, boundGeneration)
   }
-
-  const closeComposer = (): void => {
+  const hideComposerState = (): void => {
     if (!dom.composer.hidden) session.composing = false
     dom.composer.hidden = true; dom.callPanel.hidden = !state.callRequested
-    host.renderStagedFiles(); chatOverlay.renderChatLog(); host.syncLivingRigState(); syncInput()
+    host.renderStagedFiles(); chatOverlay.renderChatLog(); host.syncLivingRigState()
   }
+  const closeComposer = (): void => { hideComposerState(); syncInput() }
   hooks.closeComposerFromOverlay = closeComposer
+  const closeOverlays = (): void => {
+    session.composing = false; menuCtrl.closeMenu(); closeComposer(); host.closeTodo(); host.closeHistory()
+  }
 
-  const closeOverlays = (): void => { session.composing = false; menuCtrl.closeMenu(); closeComposer(); host.closeTodo() }
+  const showHistory = (): void => {
+    mountPetBubbleHistoryOverlay({
+      document: doc, view, valid, anchor: dom.anchor, composerHidden: Boolean(dom.composer.hidden), state,
+      bubbleView, closeHistory: host.closeHistory, closeTodo: host.closeTodo, hideComposerState,
+      closeMenu: menuCtrl.closeMenu, renderMenuActions: menuCtrl.renderActions,
+      layoutPanel: layoutCtrl.layoutTodoPanel, syncInput,
+    })
+  }
 
-  const showTodo = (_shape: Shape): void => {
-    host.closeTodo(); menuCtrl.closeMenu(); closeComposer()
+  const showTodo = (): void => {
+    host.closeTodo(); host.closeHistory()
     state.todoPanel = createPetTodoPanel({
-      list: () => host.requestTodo({ action: 'list' }),
-      add: draft => host.requestTodo({ action: 'add', ...draft }),
+      list: () => host.requestTodo({ action: 'list' }), add: draft => host.requestTodo({ action: 'add', ...draft }),
       update: (id, patch, expectedUpdatedAt) => host.requestTodo({ action: 'update', id, patch, expectedUpdatedAt }),
       remove: (id, expectedUpdatedAt) => host.requestTodo({ action: 'remove', id, expectedUpdatedAt }),
     })
     dom.anchor.append(state.todoPanel.el)
+    if (!dom.composer.hidden) hideComposerState()
+    menuCtrl.closeMenu()
     const panel = state.todoPanel.el
     const layoutTodo = (): void => { if (valid() && state.todoPanel?.el === panel) { layoutCtrl.layoutTodoPanel(panel); syncInput() } }
     if (typeof view.ResizeObserver === 'function') { state.todoObserver = new view.ResizeObserver(layoutTodo); state.todoObserver.observe(panel) }
@@ -1078,33 +1049,36 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
   }
 
   const showChat = (draft?: string): void => {
-    closeFeedTray(); dom.composer.hidden = false; dom.callPanel.hidden = true
+    closeFeedTray(); host.closeHistory(); dom.composer.hidden = false; dom.callPanel.hidden = true
     if (draft !== undefined && draft.trim().length > 0) {
       dom.input.value = draft
       runPetClientBestEffort('chat-selection-range', () => { dom.input.setSelectionRange(draft.length, draft.length) })
     }
     host.renderStagedFiles(); chatOverlay.renderChatLog(); menuCtrl.closeMenu()
-    livingRig.pulsePresence(0.85); host.syncLivingRigState(); dom.input.focus(); syncInput()
+    livingRig.pulsePresence(0.85); host.syncLivingRigState(); dom.input.focus(); syncInput(true)
   }
   hooks.openComposerFromBubble = showChat
 
   const toggleSleep = (shape: Shape): void => { host.startSleep(shape); menuCtrl.renderActions(); menuCtrl.closeMenu() }
   hooks.menuToggleSleep = () => { if (state.current !== undefined) toggleSleep(state.current) }
-  hooks.menuShowTodo = () => { if (state.current !== undefined) showTodo(state.current) }
+  hooks.menuShowTodo = () => { if (state.current !== undefined) showTodo() }
+  hooks.menuShowHistory = showHistory
   hooks.menuResetHome = () => { if (state.current !== undefined) { motionRunner.returnHome(state.current); menuCtrl.closeMenu() } }
   hooks.requestInputSync = syncInput
-
   const frontObserver = new view.MutationObserver(() => {
     if (valid() && dragMotion() === undefined) { layoutCtrl.updateBodyHit(); syncInput() }
   })
   frontObserver.observe(dom.stage, { subtree: true, attributes: true, attributeFilter: ['class'] })
   addBindingCleanup(() => { frontObserver.disconnect() })
-
-  hooks.cancelTransientOverlay = () => { host.closeScorePopup(); menuCtrl.closeMenu(); syncInput() }
+  hooks.cancelTransientOverlay = (includePanel) => {
+    host.closeScorePopup()
+    if (includePanel === true) closeOverlays(); else menuCtrl.closeMenu()
+    clearIdleInteractive(); syncInput()
+  }
 
   hooks.releaseInput = (preserveDockDelay) => {
     const pointerId = session.dragPointer; session.dragPointer = undefined
-    endPttHold(true); dropCtrl.clearDropOverlay(); closeFeedTray()
+    endPttHold(true, true); dropCtrl.clearDropOverlay(); closeFeedTray()
     if (state.current?.motion?.kind === 'drag') motionRunner.stopMotion(state.current)
     session.interactive = false; state.statusHovered = false; session.bodyHovered = false; session.dockHovered = false
     hooks.syncBubbleHover(); state.hoverPillVisible = false; host.syncStatusPill(); session.keyboardFocus = false
@@ -1115,10 +1089,9 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
     if (pointerId !== undefined && typeof dom.body.hasPointerCapture === 'function' && dom.body.hasPointerCapture(pointerId)) {
       dom.body.releasePointerCapture(pointerId)
     }
-    if (preserveDockDelay) syncInput()
-    else host.native(api.input(boundGeneration, { interactive: false, dragging: false, menuOpen: false }), boundGeneration)
+    if (preserveDockDelay && !isInputHidden()) syncInput()
+    else sendEmptyInput(isInputHidden())
   }
-
   hooks.syncBubbleHover = (): void => {
     const hoveredAny = state.statusHovered || session.bodyHovered || session.dockHovered
     if (hoveredAny) { bubbleTimer.setHovered(true, false); dom.status.dataset.bubblePaused = 'true'; return }
@@ -1126,7 +1099,6 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
     if (bubbleTimer.isSpeakingHold() || state.current?.callSpeaking === true) dom.status.dataset.bubblePaused = 'true'
     else delete dom.status.dataset.bubblePaused
   }
-
   const isComposerEditing = (): boolean => !dom.composer.hidden && (
     session.composing || dom.input.value.trim().length > 0 || state.stagedFiles.length > 0 || view.document.activeElement === dom.input
   )
@@ -1146,13 +1118,42 @@ export function bindPetDocumentInteractions(host: PetInteractionsHost, boundGene
     host.report({ type: 'call-control', generation: boundGeneration, action: 'hangup' }); syncInput()
   }
   hooks.menuToggleCall = () => { if (state.callRequested) hangupVoiceCall(); else startVoiceCall() }
-  const sharedActions: SharedInteractionActions = {
-    valid, syncInput, closeFeedTray, cancelFeedTrayTimer, endPttHold, closeComposer, closeOverlays,
-    showTodo, showChat, toggleSleep, isComposerEditing, finishDrag, cancelRelease, startVoiceCall, hangupVoiceCall,
-    wakeAndEatFiles, sendDropFiles, playFallbackClick, applyReactionOrClick,
+  const setZoneHover = (zone: 'body' | 'dock', hovered: boolean): void => {
+    if (!valid()) return
+    const wasBody = session.bodyHovered
+    if (zone === 'body') session.bodyHovered = hovered; else session.dockHovered = hovered
+    state.hoverPillVisible = session.bodyHovered || session.dockHovered
+    if (hovered) {
+      dom.dock.classList.add('is-visible'); session.interactive = true
+      if (zone === 'body' && !wasBody && state.current?.sleep === 'awake' && state.current.motion === undefined) {
+        const nowApproach = Date.now()
+        if (nowApproach - session.lastApproachPulseAt >= 6_000) {
+          const longAway = session.lastApproachPulseAt > 0 && nowApproach - session.lastApproachPulseAt >= 30_000
+          session.lastApproachPulseAt = nowApproach; livingRig.pulsePresence(0.95)
+          if (longAway && !isCompanionSilent(state.companionState)) {
+            const m = layoutCtrl.getAnchorMetrics()
+            stageFx.pulseMoodEmote('sparkle', m.centerX + m.width * 0.18, Math.max(18, m.centerY - m.height * 0.34))
+          }
+        }
+      }
+    } else clearIdleInteractive()
+    hooks.syncBubbleHover(); host.syncStatusPill(); syncInput()
   }
-  bindHoverAndOverlayHandlers(host, boundGeneration, session, sharedActions)
-  bindPointerDragAndTactileHandlers(host, boundGeneration, session, sharedActions); menuCtrl.bind(on, boundGeneration); dropCtrl.bind(on)
-  bindDockFeedAndVoiceHandlers(host, boundGeneration, session, sharedActions)
-  bindComposerAndFileHandlers(host, boundGeneration, session, sharedActions)
+  const ensureBodyHover = (): void => { if (valid() && (!session.bodyHovered || !dom.dock.classList.contains('is-visible'))) setZoneHover('body', true) }
+  const revealDock = (): void => {
+    if (!valid()) return
+    const hadTimer = session.dockTimer !== undefined, wasVisible = dom.dock.classList.contains('is-visible')
+    cancelDockTimer(); dom.dock.classList.add('is-visible')
+    if (!wasVisible || hadTimer || !session.bodyHovered) syncInput()
+  }
+  const sharedActions: SharedInteractionActions = {
+    valid, syncInput, clearIdleInteractive, setZoneHover, ensureBodyHover, revealDock, closeFeedTray, cancelFeedTrayTimer,
+    endPttHold, closeComposer, closeOverlays, showTodo, showChat, toggleSleep, isComposerEditing, finishDrag, cancelRelease,
+    startVoiceCall, hangupVoiceCall, wakeAndEatFiles, sendDropFiles,
+  }
+  const ctx: InteractionContext = { host, boundGeneration, session, actions: sharedActions }
+  bindHoverAndOverlayHandlers(ctx)
+  bindPointerDragAndTactileHandlers(ctx); menuCtrl.bind(on, boundGeneration); dropCtrl.bind(on)
+  bindDockFeedAndVoiceHandlers(ctx)
+  bindComposerAndFileHandlers(ctx)
 }

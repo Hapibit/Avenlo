@@ -1,23 +1,24 @@
-/** 同机 Host 共享的待办提醒租约；与待办正文分开保存。 */
+/** 同机 Host 共享的待办提醒租约（持久化在 `avenlo-core.sqlite` `pet_leases` 表 `lease_key = 'todo-reminder'`）。 */
 import { randomUUID } from 'node:crypto'
-import { mkdir } from 'node:fs/promises'
-import { dirname } from 'node:path'
-import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import type { StatementSync } from 'node:sqlite'
 import { z } from 'zod'
+import { openPetCoreDb, PetCoreDb, runSerializedForPetDb } from './core-db-client.ts'
 import { reportPetUnexpectedFallback } from './ephemeral-chat.ts'
-import { readOptionalUtf8 } from './shared.ts'
-import type { TodoRecord } from './todo-types.ts'
+import type { AvenloCoreDbPort } from './service-contracts.ts'
+import { isRecord } from './shared.ts'
+import type { ReminderLease, ReminderVersion, TodoRecord } from './todo-types.ts'
 
-/** Identity and modification timestamps required to claim a due to-do. */
-export interface ReminderVersion { id: string; updatedAt: number; lastRemindedAt: number | null }
-/** Time-limited ownership token for a due reminder delivery. */
-export interface ReminderLease extends ReminderVersion { token: string; expiresAt: number }
+export type { ReminderLease, ReminderVersion } from './todo-types.ts'
+
+const TODO_REMINDER_LEASE_KEY = 'todo-reminder'
+
 interface LeaseFile { version: 1; lastNow: number; leases: ReminderLease[] }
 /** The to-do store operations required by reminder lease handling. */
 export interface ReminderLeaseTodos {
   list(signal?: AbortSignal): Promise<TodoRecord[]>
   markReminded(id: string, updatedAt: number, last: number | null, at: number, signal?: AbortSignal, expiresAt?: number): Promise<boolean>
 }
+
 const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 const ReminderVersionSchema = z.object({
   id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
@@ -47,154 +48,235 @@ function sameLease(a: ReminderLease, b: ReminderLease): boolean {
   return a.token === b.token && sameVersion(a, b) && a.expiresAt === b.expiresAt
 }
 
-/** 租约可跨进程争抢；锁只适用于同一台机器和同一 PID 命名空间。 */
+function readLeaseFileInTx(prepare: (sql: string) => StatementSync): LeaseFile {
+  const row = prepare('SELECT payload_json FROM pet_leases WHERE lease_key = ?').get(TODO_REMINDER_LEASE_KEY)
+  if (row === undefined) return { version: 1, lastNow: 0, leases: [] }
+  if (!isRecord(row) || typeof row['payload_json'] !== 'string') throw new Error('Invalid reminder lease file')
+  let value: unknown
+  try { value = JSON.parse(row['payload_json']) }
+  catch { throw new Error('Invalid reminder lease file') }
+  const parsed = LeaseFileSchema.safeParse(value)
+  if (!parsed.success) throw new Error('Invalid reminder lease file')
+  return parsed.data
+}
+
+function writeLeaseFileInTx(prepare: (sql: string) => StatementSync, file: LeaseFile): void {
+  const maxExpiry = file.leases.reduce((acc, item) => Math.max(acc, item.expiresAt), file.lastNow)
+  prepare(
+    `INSERT INTO pet_leases (lease_key, token, expires_at, payload_json)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(lease_key) DO UPDATE SET
+       token = excluded.token,
+       expires_at = excluded.expires_at,
+       payload_json = excluded.payload_json`,
+  ).run(TODO_REMINDER_LEASE_KEY, TODO_REMINDER_LEASE_KEY, maxExpiry, JSON.stringify(file))
+}
+
+/** 基于 `avenlo-core.sqlite` (`pet_leases`) 的跨进程待办提醒租约管理器。 */
 export class TodoReminderLeases {
-  constructor(private readonly path: string, private readonly todos: ReminderLeaseTodos, private readonly now: () => number = Date.now) {}
-  private async transaction<T>(fn: (file: LeaseFile, now: number) => Promise<T> | T, signal?: AbortSignal): Promise<T> {
-    signal?.throwIfAborted()
-    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
-    return withFileLock(this.path, async () => {
-      const raw = await readOptionalUtf8(this.path)
-      const value: unknown = raw === undefined ? { version: 1, lastNow: 0, leases: [] } : JSON.parse(raw)
-      const parsed = LeaseFileSchema.safeParse(value)
-      if (!parsed.success) throw new Error('Invalid reminder lease file')
-      const file: LeaseFile = parsed.data
-      const now = this.now()
-      if (typeof now !== 'number' || !Number.isFinite(now) || now < file.lastNow) throw new Error('Reminder lease clock moved backwards')
-      file.lastNow = now
-      const result = await fn(file, now)
-      signal?.throwIfAborted()
-      await writeFileAtomic(this.path, JSON.stringify(file) + '\n', { mode: 0o600, dirMode: 0o700 })
-      return result
-    }, signal === undefined ? undefined : { signal })
+  private readonly db: PetCoreDb
+  private readonly ownsDb: boolean
+
+  constructor(
+    targetPathOrDb: string | AvenloCoreDbPort | PetCoreDb,
+    private readonly todos: ReminderLeaseTodos,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.ownsDb = !(targetPathOrDb instanceof PetCoreDb) && typeof targetPathOrDb === 'string'
+    this.db = openPetCoreDb(targetPathOrDb)
   }
+
+  private mutateSync<T>(fn: (file: LeaseFile, now: number) => T, signal?: AbortSignal): T {
+    signal?.throwIfAborted()
+    return this.db.withImmediateTx((_db, prepare) => {
+      signal?.throwIfAborted()
+      const file = readLeaseFileInTx(prepare)
+      const now = this.now()
+      if (typeof now !== 'number' || !Number.isFinite(now) || now < file.lastNow) {
+        throw new Error('Reminder lease clock moved backwards')
+      }
+      file.lastNow = now
+      const result = fn(file, now)
+      signal?.throwIfAborted()
+      writeLeaseFileInTx(prepare, file)
+      return result
+    })
+  }
+
+  private serialize<T>(signal: AbortSignal | undefined, task: () => Promise<T> | T): Promise<T> {
+    return runSerializedForPetDb(this.db.dbPath, signal, task, 'todo-reminder-lease')
+  }
+
   private async current(version: ReminderVersion, signal?: AbortSignal): Promise<boolean> {
     const todo = (await this.todos.list(signal)).find(item => item.id === version.id)
     return todo !== undefined && !todo.done && todo.dueAt !== null && sameVersion(todo, version)
   }
+
   /**
    * 按当前待办版本抢占；已有未过期租约时返回 null。
-   * @param version Version of the resource or to-do identified by this operation.
-   * @param durationMs Requested duration in milliseconds.
-   * @param signal Cancellation signal for the owning request or subscription.
-   * @returns The active delivery lease, or `null` when the reminder cannot be claimed.
    */
   acquire(version: ReminderVersion, durationMs: number, signal?: AbortSignal): Promise<ReminderLease | null> {
-    if (!validVersion(version) || !Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 60_000) throw new Error('Invalid reminder lease request')
-    return this.transaction(async (file, now) => {
-      file.leases = file.leases.filter(lease => lease.expiresAt > now)
-      if (file.leases.some(lease => lease.id === version.id) || !await this.current(version, signal)) return null
-      const lease: ReminderLease = {
-        id: version.id, updatedAt: version.updatedAt, lastRemindedAt: version.lastRemindedAt,
-        token: randomUUID(), expiresAt: now + durationMs,
+    if (!validVersion(version) || !Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 60_000) {
+      throw new Error('Invalid reminder lease request')
+    }
+    return this.serialize(signal, async () => {
+      const isCurrentBefore = await this.current(version, signal)
+      const acquired = this.mutateSync((file, now) => {
+        file.leases = file.leases.filter(lease => lease.expiresAt > now)
+        if (!isCurrentBefore || file.leases.some(lease => lease.id === version.id)) return null
+        const lease: ReminderLease = {
+          id: version.id,
+          updatedAt: version.updatedAt,
+          lastRemindedAt: version.lastRemindedAt,
+          token: randomUUID(),
+          expiresAt: now + durationMs,
+        }
+        if (!Number.isSafeInteger(lease.expiresAt)) throw new Error('Invalid reminder lease expiry')
+        file.leases.push(lease)
+        return { ...lease }
+      }, signal)
+      if (acquired === null) return null
+      if (!await this.current(version, signal)) {
+        this.releaseDirectBestEffort(acquired)
+        return null
       }
-      if (!Number.isSafeInteger(lease.expiresAt)) throw new Error('Invalid reminder lease expiry')
-      file.leases.push(lease)
-      return { ...lease }
-    }, signal)
+      return acquired
+    })
   }
+
   /**
    * 仅本人 token 可释放；他人的租约不受影响。
-   * @param lease Proof of ownership for the pending delivery or update.
-   * @param signal Cancellation signal for the owning request or subscription.
-   * @returns Whether the matching reminder lease was released.
    */
   release(lease: ReminderLease, signal?: AbortSignal): Promise<boolean> {
     if (!validLease(lease)) throw new Error('Invalid reminder lease')
-    return this.transaction((file) => {
+    return this.serialize(signal, () => this.mutateSync((file) => {
       const index = file.leases.findIndex(item => sameLease(item, lease))
       if (index < 0) return false
-      file.leases.splice(index, 1); return true
-    }, signal)
+      file.leases.splice(index, 1)
+      return true
+    }, signal))
   }
+
   /**
    * 展示前核验：此调用结束后仍需在过期前展示，并拒绝迟到回执。
-   * @param lease Proof of ownership for the pending delivery or update.
-   * @param signal Cancellation signal for the owning request or subscription.
-   * @returns Whether the given lease still owns a due reminder.
    */
   validate(lease: ReminderLease, signal?: AbortSignal): Promise<boolean> {
     if (!validLease(lease)) throw new Error('Invalid reminder lease')
-    return this.transaction(async (file, now) => {
-      const found = file.leases.find(item => sameLease(item, lease))
-      if (found === undefined || now >= found.expiresAt || !await this.current(lease, signal)) return false
-      const checkedAt = this.now()
-      if (!isFiniteNumber(checkedAt) || checkedAt < now) throw new Error('Reminder lease clock moved backwards')
-      file.lastNow = checkedAt
-      return checkedAt < found.expiresAt
-    }, signal)
+    return this.serialize(signal, async () => {
+      const initial = this.mutateSync((file, now) => {
+        const found = file.leases.find(item => sameLease(item, lease))
+        return found !== undefined && now < found.expiresAt ? now : null
+      }, signal)
+      if (initial === null || !await this.current(lease, signal)) return false
+      return this.mutateSync((file, checkedAt) => {
+        if (!isFiniteNumber(checkedAt) || checkedAt < initial) throw new Error('Reminder lease clock moved backwards')
+        const found = file.leases.find(item => sameLease(item, lease))
+        return found !== undefined && checkedAt < found.expiresAt
+      }, signal)
+    })
   }
+
   /**
    * 仅实际显示回执之后使用；租约锁内再执行待办 CAS。
-   * @param lease Proof of ownership for the pending delivery or update.
-   * @param signal Cancellation signal for the owning request or subscription.
-   * @returns Whether display of the reminder was acknowledged under the current lease.
    */
   confirm(lease: ReminderLease, signal?: AbortSignal): Promise<boolean> {
     if (!validLease(lease)) throw new Error('Invalid reminder lease')
-    const work = this.transaction(async (file, now) => {
-      const index = file.leases.findIndex(item => sameLease(item, lease))
-      if (index < 0) return false
-      try {
-        if (now >= lease.expiresAt || !await this.current(lease, signal)) return false
-        const checkedAt = this.now()
-        if (!isFiniteNumber(checkedAt) || checkedAt < now) throw new Error('Reminder lease clock moved backwards')
-        file.lastNow = checkedAt
-        if (checkedAt >= lease.expiresAt) return false
-        return await this.todos.markReminded(lease.id, lease.updatedAt, lease.lastRemindedAt, checkedAt, signal, lease.expiresAt)
-      } finally { file.leases.splice(index, 1) }
-    }, signal)
+    const work = this.serialize(signal, async () => {
+      const claimed = this.mutateSync((file, now) => {
+        const index = file.leases.findIndex(item => sameLease(item, lease))
+        if (index < 0) return null
+        file.leases.splice(index, 1)
+        return now < lease.expiresAt ? now : null
+      }, signal)
+      if (claimed === null) return false
+      if (!await this.current(lease, signal)) return false
+      const checkedAt = this.mutateSync((_file, now) => {
+        if (!isFiniteNumber(now) || now < claimed) throw new Error('Reminder lease clock moved backwards')
+        return now
+      }, signal)
+      if (checkedAt >= lease.expiresAt) return false
+      return this.todos.markReminded(lease.id, lease.updatedAt, lease.lastRemindedAt, checkedAt, signal, lease.expiresAt)
+    })
     return work.catch(async (error: unknown) => {
       await this.releaseBestEffort(lease)
       throw error
     })
   }
+
+  private releaseDirectBestEffort(lease: ReminderLease): void {
+    try {
+      this.mutateSync((file) => {
+        const index = file.leases.findIndex(item => sameLease(item, lease))
+        if (index < 0) return false
+        file.leases.splice(index, 1)
+        return true
+      })
+    } catch (releaseError: unknown) {
+      reportPetUnexpectedFallback('todo-lease-release', releaseError)
+    }
+  }
+
   private async releaseBestEffort(lease: ReminderLease): Promise<void> {
     try {
       await this.release(lease)
     } catch (releaseError: unknown) {
-      // 保留原始失败；过期后可重新抢占。
       reportPetUnexpectedFallback('todo-lease-release', releaseError)
     }
   }
+
   /**
    * 锁内核验租约和待办，等待真实显示回执后 CAS；显示回调必须响应 signal。
-   * @param lease Proof of ownership for the pending delivery or update.
-   * @param display Display bounds used to place the renderer window.
-   * @param signal Cancellation signal for the owning request or subscription.
-   * @returns Whether the reminder was displayed and its lease was confirmed.
    */
   run(
     lease: ReminderLease, display: (signal: AbortSignal) => Promise<boolean>, signal?: AbortSignal,
   ): Promise<{ displayed: boolean; confirmed: boolean }> {
     if (!validLease(lease)) throw new Error('Invalid reminder lease')
-    const work = this.transaction(async (file, now) => {
-      const index = file.leases.findIndex(item => sameLease(item, lease))
-      if (index < 0) return { displayed: false, confirmed: false }
-      if (now >= lease.expiresAt || !await this.current(lease, signal)) {
-        file.leases.splice(index, 1)
+    const work = this.serialize(signal, async () => {
+      const startedAt = this.mutateSync((file, now) => {
+        const index = file.leases.findIndex(item => sameLease(item, lease))
+        if (index < 0) return null
+        if (now >= lease.expiresAt) {
+          file.leases.splice(index, 1)
+          return null
+        }
+        return now
+      }, signal)
+      if (startedAt === null) return { displayed: false, confirmed: false }
+      if (!await this.current(lease, signal)) {
+        this.releaseDirectBestEffort(lease)
         return { displayed: false, confirmed: false }
       }
       const timer = new AbortController()
-      const handle = setTimeout(() =>{  timer.abort(new Error('reminder lease expired')) }, lease.expiresAt - now)
+      const handle = setTimeout(() => { timer.abort(new Error('reminder lease expired')) }, lease.expiresAt - startedAt)
       const combined = signal === undefined ? timer.signal : AbortSignal.any([signal, timer.signal])
       try {
         combined.throwIfAborted()
         const displayed = await display(combined)
         combined.throwIfAborted()
-        const at = this.now()
-        if (!isFiniteNumber(at) || at < now) throw new Error('Reminder lease clock moved backwards')
+        const at = this.mutateSync((file, now) => {
+          if (!isFiniteNumber(now) || now < startedAt) throw new Error('Reminder lease clock moved backwards')
+          const idx = file.leases.findIndex(item => sameLease(item, lease))
+          if (idx >= 0) file.leases.splice(idx, 1)
+          return now
+        }, combined)
         if (at >= lease.expiresAt) return { displayed, confirmed: false }
-        file.lastNow = at
         const confirmed = displayed && await this.todos.markReminded(
           lease.id, lease.updatedAt, lease.lastRemindedAt, at, combined, lease.expiresAt,
         )
         return { displayed, confirmed }
-      } finally { clearTimeout(handle); file.leases.splice(index, 1) }
-    }, signal)
+      } finally {
+        clearTimeout(handle)
+        this.releaseDirectBestEffort(lease)
+      }
+    })
     return work.catch(async (error: unknown) => {
       await this.releaseBestEffort(lease)
       throw error
     })
+  }
+
+  /** 仅当独立打开连接时关闭底层数据库池句柄。 */
+  close(): void {
+    if (this.ownsDb) this.db.close()
   }
 }

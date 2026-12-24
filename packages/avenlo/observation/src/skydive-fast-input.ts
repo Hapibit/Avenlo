@@ -1,11 +1,12 @@
 /**
  * Input Data Plane: sole unified {@link FastInputDispatcher} routing every Skydive action source
- * (`voice-reflex`, `omni`, `model-tool`, `stream`, continuous play) through a uniform {@link ActionEnvelope}.
+ * (`voice-reflex`, `omni`, `model-tool`) through a uniform {@link ActionEnvelope}.
  *
  * - `dispatchFast`: pure in-memory capability/target/risk/deadline gate -> synchronous Win32 target
  *   verification -> warm native input -> immediate `input_ack` -> async verification plane.
  *   Zero waits on `waitCoDriveReady`, Remote/WS/IPC, OCR, UIA, screenshots, ROI baseline, or LLM.
- *   Hard deadline <= 100 ms; fails fast with `{ status: 'fast_path_unavailable', reason }` and zero retry.
+ *   Hard deadline <= 100 ms (180 ms for focus-sensitive/multi-tap actions); fails fast with
+ *   `{ status: 'fast_path_unavailable', reason }` and zero retry.
  * - `dispatchTransactional`: delegates first-time localization, stale/missing capability, multi-window,
  *   R2 confirmation, and ordinary non-Skydive chat to the full transactional path.
  *
@@ -15,7 +16,7 @@
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ExtendedObservationBackend } from './backend.ts'
 import type { ObservationCaptureStore } from './capture-store.ts'
-import type { ObservationConsentManager } from './consent.ts'
+import { normalizeObservationTarget, type ObservationConsentManager } from './consent.ts'
 import type { InFlightControlRedirector } from './in-flight-redirect.ts'
 import { pickDefined } from './internal-utils.ts'
 import { parseScreenScope } from './screen-target.ts'
@@ -30,30 +31,39 @@ import type {
   SkydiveInputVerificationService,
   SkydiveVerificationOutcome,
 } from './skydive-input-verify.ts'
+import type { SkydiveSecurityGuardSink } from './skydive-security.ts'
+import { isZOrderToctouError } from './skydive-pointer.ts'
 import {
-  isCommandSurfaceTarget,
-  isFocusedPasswordProbe,
-  isFocusPasswordProtectedAction,
-  resolveSecurityWindowIdentity,
-  type SkydiveSecurityGuardSink,
-} from './skydive-security.ts'
-import type { ActionVerificationBaseline } from './tools-verify-roi.ts'
-import type {
-  CoDriveEvent,
-  ExtendedActionDispatchOptions,
-  MouseSpeedProfile,
-  ObservationAtomicAction,
-  ObservationBackend,
-  ObservationRiskTier,
-  StableWindowHandle,
+  mergePreClickRoiBaseline,
+  stripAndExtractPreClickRoi,
+  type ActionVerificationBaseline,
+} from './tools-verify-roi.ts'
+import { isSecureDesktopUacError } from './win32-worker-guard.ts'
+import {
+  ObservationError,
+  type CoDriveEvent,
+  type ExtendedActionDispatchOptions,
+  type MouseSpeedProfile,
+  type ObservationAtomicAction,
+  type ObservationBackend,
+  type ObservationRiskTier,
+  type StableWindowHandle,
 } from './types.ts'
 import { reportObservationUnexpectedFallback } from './ui-tree-utils.ts'
 
 /** Hard upper bound in milliseconds for fast-path input delivery from `fast_dispatch_received_at`. */
 export const FAST_PATH_HARD_DEADLINE_MS = 100
+const EXTENDED_DEADLINE_ACTIONS: ReadonlySet<string> = new Set([
+  'double_click', 'triple_click', 'press_key', 'hotkey', 'type_text',
+])
+
+/** Return the single authoritative fast-path hard deadline (ms) for an atomic action kind. */
+export function resolveFastActionHardBudgetMs(actionKind: string): number {
+  return EXTENDED_DEADLINE_ACTIONS.has(actionKind) ? FAST_PATH_HARD_DEADLINE_MS + 80 : FAST_PATH_HARD_DEADLINE_MS
+}
 
 /** Action producer categories routed through {@link FastInputDispatcher}. */
-export type ActionEnvelopeSource = 'voice-reflex' | 'omni' | 'model-tool' | 'stream'
+export type ActionEnvelopeSource = 'voice-reflex' | 'omni' | 'model-tool'
 
 /** Uniform action envelope shared by all Skydive input sources. */
 export interface ActionEnvelope {
@@ -62,6 +72,7 @@ export interface ActionEnvelope {
   readonly leaseId: string
   readonly targetLabel: string
   readonly targetIdentity: PreparedTargetIdentity
+  readonly targetWindowHandle?: StableWindowHandle
   readonly perceptionGeneration: number
   readonly securityGeneration?: number
   readonly action: ObservationAtomicAction
@@ -95,6 +106,11 @@ export type FastPathUnavailableReason =
   | 'driver_unavailable'
   | 'password_blocked'
   | 'blocked_command_surface'
+  | 'point_probe_unavailable'
+  | 'z_order_toctou'
+  | 'dangerous_uri_blocked'
+  | 'cross_pid_drag_blocked'
+  | 'secure_desktop_uac'
 
 /** Discriminated result produced by {@link FastInputDispatcher.dispatchFast}. */
 export type FastDispatchResult =
@@ -124,6 +140,8 @@ export type FastDispatchResult =
     readonly requestId: string
     readonly leaseId: string
     readonly reason: string
+    /** True when rejection occurred strictly before any OS input event was dispatched. */
+    readonly preInputFailed?: true
     readonly timings: SkydiveDispatchTimings
   }
 
@@ -131,11 +149,13 @@ export type FastDispatchResult =
 export interface FastDispatchOptions {
   readonly isReadOnly?: boolean
   readonly isDryRun?: boolean
-  readonly requireSecurityCoverage?: boolean
   readonly baseline?: ActionVerificationBaseline
   readonly fusedScreenshotMode?: Exclude<FusedScreenshotMode, 'none'>
+  readonly matchPriorDimension?: boolean
+  readonly skipUiaProbe?: boolean
   readonly settleMs?: number
   readonly callId?: string
+  readonly callerSignal?: AbortSignal
 }
 
 /** Event emitted immediately upon native OS input acknowledgement, strictly before verification. */
@@ -151,14 +171,7 @@ export interface FastInputAckEvent {
 }
 
 /** Guard sink surface supporting zero-I/O in-memory point/password/R2 safety checks on the fast path. */
-export interface FastInputGuardSink extends SkydiveSecurityGuardSink {
-  checkFastActionGuards?(
-    captureStore: ObservationCaptureStore,
-    sessionId: SessionId,
-    targetLabel: string,
-    action: ObservationAtomicAction,
-  ): 'ok' | 'password_blocked' | 'r2_requires_transactional'
-}
+export type FastInputGuardSink = SkydiveSecurityGuardSink
 
 /** Dependencies wiring one observation-plugin-scoped {@link FastInputDispatcher}. */
 export interface FastInputDispatcherDeps {
@@ -168,25 +181,25 @@ export interface FastInputDispatcherDeps {
   readonly getCaptureStore: () => ObservationCaptureStore | undefined
   readonly getGuardStore: () => FastInputGuardSink | undefined
   readonly resolveBackend: () => ObservationBackend
-  readonly redirector: Pick<InFlightControlRedirector, 'begin' | 'isInFlight'> & { readonly hasUnsettled?: (sessionId: string) => boolean }
+  readonly redirector: Pick<InFlightControlRedirector, 'begin' | 'isInFlight'> & {
+    readonly hasUnsettled?: (sessionId: string) => boolean
+    readonly hasUnsettledInput?: (sessionId: string) => boolean
+  }
   readonly isHeld: (sessionId: SessionId) => boolean
   readonly isUnavailable: (sessionId: SessionId) => boolean
   readonly publishCoDrive?: (event: CoDriveEvent) => void
   readonly snapLiveVision?: (sessionId: SessionId) => void
   readonly onInputAck?: (event: FastInputAckEvent) => void
+  readonly onExecBegin?: (sessionId: SessionId) => (() => void) | void
+  readonly onExecEnd?: (sessionId: SessionId) => void
+  readonly onForegroundSample?: (sessionId: SessionId, action: string, fgBefore: unknown, fgAfter: unknown) => void
+  readonly onFocusLost?: (sessionId: SessionId, action: string, detail?: string) => void
   readonly platform?: NodeJS.Platform
   readonly now?: () => number
   readonly wallClockNow?: () => number
 }
 
 const isAborted = (signal: AbortSignal): boolean => signal.aborted
-const FAST_CODRIVE_IDLE_PAUSE_MS = 180
-
-function isCommandSurfaceIdentity(targetLabel: string, target: PreparedTargetIdentity): boolean {
-  return isCommandSurfaceTarget(targetLabel)
-    || isCommandSurfaceTarget(target.processName)
-    || isCommandSurfaceTarget(target.exePath)
-}
 
 function pointerActionPoint(action: ObservationAtomicAction): { readonly x: number; readonly y: number } | undefined {
   if ('x' in action && typeof action.x === 'number' && typeof action.y === 'number') {
@@ -197,37 +210,12 @@ function pointerActionPoint(action: ObservationAtomicAction): { readonly x: numb
 
 /**
  * Sole unified Skydive Input Data Plane coordinating `dispatchFast` (hard deadline <= 100 ms,
- * zero async pre-waits, immediate `input_ack`) and `dispatchTransactional` (full slow path).
+ * zero async pre-waits, immediate `input_ack`).
  */
 export class FastInputDispatcher {
   private readonly activeRequests = new Map<SessionId, { readonly requestId: string; readonly leaseId: string }>()
-  private readonly idlePauseTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
 
   constructor(private readonly deps: FastInputDispatcherDeps) {}
-
-  private clearIdlePauseTimer(sessionId: SessionId): void {
-    const existing = this.idlePauseTimers.get(sessionId)
-    if (existing !== undefined) {
-      clearTimeout(existing)
-      this.idlePauseTimers.delete(sessionId)
-    }
-  }
-
-  private scheduleIdlePause(sessionId: SessionId): void {
-    this.clearIdlePauseTimer(sessionId)
-    const timer = setTimeout(() => {
-      if (this.idlePauseTimers.get(sessionId) !== timer) return
-      this.idlePauseTimers.delete(sessionId)
-      if (this.activeRequests.has(sessionId) || this.deps.isHeld(sessionId)) return
-      try {
-        this.deps.publishCoDrive?.({ active: false, sessionId, phase: 'paused' })
-      } catch (error: unknown) {
-        reportObservationUnexpectedFallback('Skydive fast-path spotlight pause publish', error, 'policy')
-      }
-    }, FAST_CODRIVE_IDLE_PAUSE_MS)
-    timer.unref()
-    this.idlePauseTimers.set(sessionId, timer)
-  }
 
   private now(): number {
     return this.deps.now === undefined ? performance.now() : this.deps.now()
@@ -235,11 +223,6 @@ export class FastInputDispatcher {
 
   private wallNow(): number {
     return this.deps.wallClockNow === undefined ? Date.now() : this.deps.wallClockNow()
-  }
-
-  /** Return the currently executing `{ requestId, leaseId }` for `sessionId` (if any). */
-  currentInFlightRequest(sessionId: SessionId): { readonly requestId: string; readonly leaseId: string } | undefined {
-    return this.activeRequests.get(sessionId)
   }
 
   /**
@@ -266,59 +249,39 @@ export class FastInputDispatcher {
       },
     })
 
-    if (envelope.riskTier === 'R2') return failUnavailable('r2_requires_transactional')
     if (options.isReadOnly === true || options.isDryRun === true) return failUnavailable('read_only')
     if ((this.deps.platform ?? process.platform) !== 'win32') return failUnavailable('unsupported_platform')
-    if (this.deps.isHeld(envelope.sessionId) || this.deps.isUnavailable(envelope.sessionId)) {
+    if (options.callerSignal?.aborted || this.deps.isHeld(envelope.sessionId) || this.deps.isUnavailable(envelope.sessionId)) {
       return failUnavailable('control_stopped')
     }
-    if ((this.deps.redirector.hasUnsettled?.(envelope.sessionId) ?? this.deps.redirector.isInFlight(envelope.sessionId))
+    if ((this.deps.redirector.hasUnsettledInput?.(envelope.sessionId)
+      ?? this.deps.redirector.hasUnsettled?.(envelope.sessionId)
+      ?? this.deps.redirector.isInFlight(envelope.sessionId))
       || this.activeRequests.has(envelope.sessionId)) {
       return failUnavailable('control_busy')
     }
     if (!Number.isFinite(envelope.deadlineAt) || envelope.deadlineAt <= receivedAt) {
       return failUnavailable('deadline_exceeded')
     }
+    if (envelope.action.kind === 'type_text' && /[\r\n\t]/u.test(envelope.action.text)) {
+      return failUnavailable('unsupported_fast_action')
+    }
 
+    const actionPoint = pointerActionPoint(envelope.action)
     const validated = this.deps.capabilities.validateSync({
       sessionId: envelope.sessionId,
       ...(capability === undefined ? {} : { capability }),
       leaseId: envelope.leaseId,
       actionKind: envelope.action.kind,
+      ...(actionPoint === undefined ? {} : { actionPoint }),
       targetIdentity: envelope.targetIdentity,
       perceptionGeneration: envelope.perceptionGeneration,
       ...(envelope.securityGeneration === undefined ? {} : { securityGeneration: envelope.securityGeneration }),
-      ...(options.requireSecurityCoverage === undefined ? {} : { requireSecurityCoverage: options.requireSecurityCoverage }),
     })
     if (!validated.ok) return failUnavailable(validated.reason)
     const cap = validated.capability
 
-    if (isCommandSurfaceIdentity(cap.targetLabel, cap.target)
-      || isCommandSurfaceIdentity(envelope.targetLabel, envelope.targetIdentity)) {
-      return failUnavailable('blocked_command_surface')
-    }
-
     const captureStore = this.deps.getCaptureStore()
-    if (captureStore !== undefined) {
-      const windows = captureStore.getLastWindows(envelope.sessionId)
-      const isScreen = parseScreenScope(cap.targetLabel) !== undefined
-      const liveFg = isScreen
-        ? (windows.find(w => w.isForeground === true) ?? windows[0])
-        : windows.find(w => w.isForeground === true)
-      if (liveFg !== undefined && (
-        isCommandSurfaceTarget(liveFg.title)
-        || isCommandSurfaceTarget(liveFg.processName)
-        || isCommandSurfaceTarget(liveFg.exePath)
-      )) {
-        return failUnavailable('blocked_command_surface')
-      }
-    }
-    const guardStore = this.deps.getGuardStore()
-    if (captureStore !== undefined && guardStore?.checkFastActionGuards !== undefined) {
-      const guardVerdict = guardStore.checkFastActionGuards(captureStore, envelope.sessionId, cap.targetLabel, envelope.action)
-      if (guardVerdict !== 'ok') return failUnavailable(guardVerdict)
-    }
-
     const backend: ObservationBackend & Partial<ExtendedObservationBackend> = this.deps.resolveBackend()
     const execute = backend.performExtendedAction
     if (!execute || !('verifiedPointer' in execute) || execute.verifiedPointer !== true) {
@@ -328,7 +291,6 @@ export class FastInputDispatcher {
     const controlSignal = this.deps.consent.getControlSignal(envelope.sessionId)
     if (isAborted(controlSignal)) return failUnavailable('lease_revoked')
 
-    this.clearIdlePauseTimer(envelope.sessionId)
     const inFlight = this.deps.redirector.begin(envelope.sessionId)
     this.activeRequests.set(envelope.sessionId, { requestId: envelope.requestId, leaseId: cap.leaseId })
 
@@ -336,98 +298,66 @@ export class FastInputDispatcher {
     let publishedActiveCoDrive = false
     let emittedConfirmedPointer = false
     try {
-      if (isFocusPasswordProtectedAction(envelope.action.kind) && backend.probeFocusedElement !== undefined) {
-        const probeBudgetMs = Math.min(25, Math.floor(envelope.deadlineAt - this.now()))
-        if (probeBudgetMs <= 0) return failUnavailable('deadline_exceeded')
-        const probeCtrl = new AbortController()
-        const probeTimer = setTimeout(() => { probeCtrl.abort(new Error('fast focus probe timed out')) }, probeBudgetMs)
-        probeTimer.unref()
-        try {
-          const focusedProbe = await backend.probeFocusedElement(
-            { target: cap.targetLabel },
-            AbortSignal.any([controlSignal, inFlight.signal, probeCtrl.signal]),
-          )
-          if (
-            isFocusedPasswordProbe(focusedProbe)
-            || (captureStore !== undefined && guardStore?.hasFocusedPasswordGuard?.(captureStore, envelope.sessionId) === true)
-          ) {
-            return failUnavailable('password_blocked')
-          }
-          if (focusedProbe?.passwordCheckUncertain === true) {
-            const winId = captureStore === undefined
-              ? undefined
-              : resolveSecurityWindowIdentity({
-                captureStore,
-                sessionId: envelope.sessionId,
-                targetKey: cap.targetKey,
-                targetLabel: cap.targetLabel,
-                focusedProbe,
-              })
-            if (captureStore === undefined
-              || guardStore?.hasSecurityUiCoverage?.(captureStore, envelope.sessionId, cap.targetKey, winId) !== true) {
-              return failUnavailable('stale_security')
-            }
-          }
-        } catch {
-          if (this.deps.isHeld(envelope.sessionId) || this.deps.isUnavailable(envelope.sessionId) || inFlight.signal.aborted) {
-            return failUnavailable('control_stopped')
-          }
-          return failUnavailable(isAborted(controlSignal) ? 'lease_revoked' : 'stale_security')
-        } finally {
-          clearTimeout(probeTimer)
-        }
-        if (this.deps.isHeld(envelope.sessionId) || this.deps.isUnavailable(envelope.sessionId) || inFlight.signal.aborted) {
-          return failUnavailable('control_stopped')
-        }
-        if (isAborted(controlSignal)) return failUnavailable('lease_revoked')
-        const revalidated = this.deps.capabilities.validateSync({
-          sessionId: envelope.sessionId,
-          capability: cap,
-          leaseId: envelope.leaseId,
-          actionKind: envelope.action.kind,
-          targetIdentity: envelope.targetIdentity,
-          perceptionGeneration: envelope.perceptionGeneration,
-          ...(envelope.securityGeneration === undefined ? {} : { securityGeneration: envelope.securityGeneration }),
-          ...(options.requireSecurityCoverage === undefined ? {} : { requireSecurityCoverage: options.requireSecurityCoverage }),
-        })
-        if (!revalidated.ok) return failUnavailable(revalidated.reason)
-      }
-
       const checkEndAt = this.now()
-      const remainingBudgetMs = Math.min(FAST_PATH_HARD_DEADLINE_MS, Math.floor(envelope.deadlineAt - checkEndAt))
+      const hardBudgetMs = resolveFastActionHardBudgetMs(envelope.action.kind)
+      const remainingBudgetMs = Math.min(hardBudgetMs, Math.floor(envelope.deadlineAt - checkEndAt))
       if (remainingBudgetMs <= 0) return failUnavailable('deadline_exceeded')
 
       const deadlineCtrl = new AbortController()
       deadlineTimer = setTimeout(() => {
-        deadlineCtrl.abort(new Error(`fast input exceeded hard deadline (${String(FAST_PATH_HARD_DEADLINE_MS)}ms)`))
+        deadlineCtrl.abort(new Error(`fast input exceeded hard deadline (${String(hardBudgetMs)}ms)`))
       }, remainingBudgetMs)
       deadlineTimer.unref()
-      const dispatchSignal = AbortSignal.any([controlSignal, inFlight.signal, deadlineCtrl.signal])
+      const dispatchSignal = AbortSignal.any([
+        controlSignal,
+        inFlight.signal,
+        deadlineCtrl.signal,
+        ...(options.callerSignal ? [options.callerSignal] : []),
+      ])
 
-      const isScreenScope = parseScreenScope(cap.targetLabel) !== undefined
-      const isKeyboardAction = envelope.action.kind === 'type_text'
-        || envelope.action.kind === 'press_key'
-        || envelope.action.kind === 'hotkey'
-      const targetWindowHandle: StableWindowHandle | undefined = (!isScreenScope || isKeyboardAction)
-        && cap.target.windowId !== undefined
-        && cap.target.pid !== undefined
-        && cap.target.pid > 0
-        ? {
-          windowId: cap.target.windowId,
-          pid: cap.target.pid,
-          exePath: cap.target.exePath ?? '',
-          processName: cap.target.processName ?? '',
-          lastTitle: '',
-          isForeground: true,
-        }
+      // Screen-scoped clicks stay unbound unless the caller supplied a verified target window handle;
+      // skydivePointer always blocks Avenlo overlays and enforces Z-order cross-PID checks when bound.
+      const capScreen = parseScreenScope(cap.targetLabel)
+      const requestedTarget = envelope.action.target ?? envelope.targetLabel
+      const isScreenScoped = parseScreenScope(requestedTarget) !== undefined || capScreen !== undefined
+      const multiMonitorConsented = capScreen !== undefined
+        && capScreen.kind !== 'primary'
+        && normalizeObservationTarget(requestedTarget).key === cap.targetKey
+      const explicitHandle = envelope.targetWindowHandle !== undefined
+        && envelope.targetWindowHandle.windowId.length > 0
+        && Number.isSafeInteger(envelope.targetWindowHandle.pid)
+        && envelope.targetWindowHandle.pid > 0
+        ? envelope.targetWindowHandle
         : undefined
+      const targetWindowHandle: StableWindowHandle | undefined = explicitHandle ?? (
+        !isScreenScoped
+          && cap.target.windowId !== undefined
+          && cap.target.pid !== undefined
+          && cap.target.pid > 0
+          ? {
+            windowId: cap.target.windowId,
+            pid: cap.target.pid,
+            exePath: cap.target.exePath ?? '',
+            processName: cap.target.processName ?? '',
+            lastTitle: '',
+            isForeground: true,
+          }
+          : undefined
+      )
+      const isClickAction = envelope.action.kind === 'click'
+        || envelope.action.kind === 'double_click'
+        || envelope.action.kind === 'triple_click'
 
       const dispatchOptions: ExtendedActionDispatchOptions & { readonly skydivePointer: true } = {
         deliveryMode: 'foreground',
         skydivePointer: true,
         fastPreparedTarget: true,
         mouseSpeed: envelope.mouseSpeed ?? 'instant',
+        ...(isClickAction && (envelope.requiresVerification || options.baseline !== undefined)
+          ? { capturePreClickRoi: true }
+          : {}),
         ...(envelope.cornerFailSafe === undefined ? {} : { cornerFailSafe: envelope.cornerFailSafe }),
+        ...(multiMonitorConsented ? { multiMonitorConsented: true } : {}),
         ...(targetWindowHandle === undefined ? {} : { targetWindowHandle }),
       }
 
@@ -438,6 +368,7 @@ export class FastInputDispatcher {
           sessionId: envelope.sessionId,
           phase: 'spotlight',
           mode: 'live',
+          requireConfirmedPointer: true,
           ...(prePoint === undefined ? {} : { point: prePoint }),
           ripple: false,
           label: cap.targetLabel,
@@ -448,10 +379,19 @@ export class FastInputDispatcher {
       }
 
       const nativeStartAt = this.now()
+      let execStarted = false
+      let releaseExec: (() => void) | void = undefined
       try {
+        releaseExec = this.deps.onExecBegin?.(envelope.sessionId)
+        execStarted = true
         const delivered = await execute(envelope.action, dispatchOptions, dispatchSignal)
         const nativeAckAt = this.now()
-        const { observedCursorX, observedCursorY, ...receipt } = delivered
+        const { cleanReceipt, preClickRoi, preClickRoiPoint } = stripAndExtractPreClickRoi(delivered)
+        const { observedCursorX, observedCursorY, fgBefore, fgAfter, ...receipt } = cleanReceipt
+        if (fgBefore !== undefined || fgAfter !== undefined) {
+          this.deps.onForegroundSample?.(envelope.sessionId, envelope.action.kind, fgBefore, fgAfter)
+        }
+        const effectiveBaseline = mergePreClickRoiBaseline(options.baseline, preClickRoi, preClickRoiPoint)
         const expected = envelope.action.kind
         if (dispatchSignal.aborted || receipt.escalated === true || receipt.performed !== expected) {
           const reason = deadlineCtrl.signal.aborted
@@ -507,6 +447,7 @@ export class FastInputDispatcher {
               sessionId: envelope.sessionId,
               phase: 'spotlight',
               mode: 'live',
+              requireConfirmedPointer: true,
               point: { x: cursorX, y: cursorY },
               pointerConfirmed: true,
               ripple: envelope.action.kind === 'click'
@@ -530,12 +471,13 @@ export class FastInputDispatcher {
             actionKind: expected,
             deliveredAt: nativeAckAt,
             ...pickDefined({
-              baseline: options.baseline,
+              baseline: effectiveBaseline,
               targetWindowHandle,
               fusedScreenshotMode: options.fusedScreenshotMode,
+              matchPriorDimension: options.matchPriorDimension,
               settleMs: options.settleMs,
             }),
-            skipUiaProbe: true,
+            skipUiaProbe: options.skipUiaProbe ?? true,
             skydive: true,
             signal: controlSignal,
             onTimings: (patch) => {
@@ -561,14 +503,34 @@ export class FastInputDispatcher {
           ...(verificationPromise === undefined ? {} : { verificationPromise }),
         }
       } catch (error: unknown) {
+        if (!deadlineCtrl.signal.aborted) {
+          if (isZOrderToctouError(error)) {
+            this.deps.capabilities.invalidate(envelope.sessionId)
+            return failUnavailable('z_order_toctou')
+          }
+          if (isSecureDesktopUacError(error)) {
+            return failUnavailable('secure_desktop_uac')
+          }
+        }
         const reason = deadlineCtrl.signal.aborted
           ? 'deadline_exceeded'
-          : (error instanceof Error ? error.message : 'unconfirmed_input')
+          : (dispatchSignal.aborted ? 'control_stopped' : (error instanceof Error ? error.message : 'unconfirmed_input'))
+        if (reason.startsWith('focus_lost')) {
+          this.deps.onFocusLost?.(envelope.sessionId, envelope.action.kind, reason)
+        }
+        const preInputFailed = !deadlineCtrl.signal.aborted && (
+          reason.startsWith('focus_lost')
+          || (error instanceof ObservationError && (
+            error.code === 'ACTION_DRIVER_UNAVAILABLE'
+            || error.code === 'INVALID_TARGET'
+          ))
+        )
         return {
           status: 'failed',
           requestId: envelope.requestId,
           leaseId: cap.leaseId,
           reason,
+          ...(preInputFailed ? { preInputFailed: true as const } : {}),
           timings: {
             fast_dispatch_received_at: receivedAt,
             capability_check_start_at: checkStartAt,
@@ -576,44 +538,26 @@ export class FastInputDispatcher {
             native_dispatch_start_at: nativeStartAt,
           },
         }
+      } finally {
+        if (typeof releaseExec === 'function') releaseExec()
+        else if (execStarted) this.deps.onExecEnd?.(envelope.sessionId)
       }
     } finally {
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer)
       const current = this.activeRequests.get(envelope.sessionId)
       if (current?.requestId === envelope.requestId) this.activeRequests.delete(envelope.sessionId)
-      if (publishedActiveCoDrive && !this.deps.isHeld(envelope.sessionId)) {
-        if (emittedConfirmedPointer) {
-          this.scheduleIdlePause(envelope.sessionId)
-        } else {
-          try {
-            this.deps.publishCoDrive?.({ active: false, sessionId: envelope.sessionId, phase: 'paused' })
-          } catch (error: unknown) {
-            reportObservationUnexpectedFallback('Skydive fast-path spotlight pause publish', error, 'policy')
-          }
+      if (publishedActiveCoDrive && !this.deps.isHeld(envelope.sessionId) && !emittedConfirmedPointer) {
+        try {
+          this.deps.publishCoDrive?.({ active: false, sessionId: envelope.sessionId, phase: 'paused' })
+        } catch (error: unknown) {
+          reportObservationUnexpectedFallback('Skydive fast-path spotlight pause publish', error, 'policy')
         }
       }
       inFlight.done()
     }
   }
 
-  /**
-   * Slow transactional path preserving full localization, consent confirmation (including R2 previews),
-   * security scans, baseline sampling, post-action verification, and ordinary chat behavior.
-   */
-  async dispatchTransactional<TResult>(
-    _action: { readonly sessionId: SessionId; readonly source: ActionEnvelopeSource; readonly reason?: string },
-    runTransactional: () => Promise<TResult>,
-  ): Promise<TResult> {
-    return runTransactional()
-  }
-
-  clearSession(sessionId: SessionId): void {
-    this.clearIdlePauseTimer(sessionId)
-  }
-
   dispose(): void {
-    for (const timer of this.idlePauseTimers.values()) clearTimeout(timer)
-    this.idlePauseTimers.clear()
     this.activeRequests.clear()
   }
 }

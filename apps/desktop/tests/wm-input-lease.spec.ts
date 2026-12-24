@@ -18,10 +18,11 @@ import {
   type CoDriveMuxSocket,
   type SpotlightWindowLike,
 } from '../src/ghost-spotlight.ts'
+import { applyNonActivatingWin32OverlayStyles, applyWin32ToolWindowStyle } from '../src/ghost-spotlight-win32.ts'
 import {
+  DEFAULT_MOUSE_DEADZONE_WINDOW_MS,
   HWND_MESSAGE,
   MODIFIER_VIRTUAL_KEYS,
-  MOUSE_BUTTON_UP_FLAGS,
   RID_INPUT,
   RIDEV_INPUTSINK,
   RIDEV_REMOVE,
@@ -32,6 +33,7 @@ import {
   buildRawInputDeviceBuffer,
   createWmInputLease,
   parseRawInputBuffer,
+  stepMouseDeadzone,
   type WmInputInterruptEvent,
 } from '../src/wm-input-lease.ts'
 import { PET_IPC, type PetCoDriveHudEvent, type PetR2ConfirmPayload } from '../src/pet-ipc.ts'
@@ -182,7 +184,8 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     expect(totalMs).toBeLessThan(10)
     expect(hookActive).toBe(false)
     expect(lease.isActive()).toBe(false)
-    expect(releaseSpy).toHaveBeenCalledTimes(1)
+    // Human wm_input takeover MUST NOT call releaseModifiers() to disturb the human's own key/mouse press.
+    expect(releaseSpy).not.toHaveBeenCalled()
     expect(interrupts).toHaveLength(1)
     expect(interrupts[0]!.elapsedMs).toBeGreaterThanOrEqual(0)
     expect(interrupts[0]!.elapsedMs).toBeLessThan(10)
@@ -193,12 +196,13 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       releasedModifiers: true,
     })
 
-    // Re-arm lease and verify VK_ESCAPE emergency stop
+    // Re-arm lease and verify VK_ESCAPE keeps custom hook alive for 600ms double_escape escalation
     expect(lease.startLease('sess-co-2')).toBe(true)
     expect(hookActive).toBe(true)
-    registeredCallback!(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0))
-    expect(hookActive).toBe(false)
-    expect(releaseSpy).toHaveBeenCalledTimes(2)
+    registeredCallback!(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0))
+    expect(hookActive).toBe(true)
+    expect(lease.isActive()).toBe(false)
+    expect(releaseSpy).toHaveBeenCalledTimes(1)
     expect(interrupts).toHaveLength(2)
     expect(interrupts[1]!.elapsedMs).toBeGreaterThanOrEqual(0)
     expect(interrupts[1]!.elapsedMs).toBeLessThan(10)
@@ -209,25 +213,36 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       releasedModifiers: true,
     })
 
+    // Second Esc within 600ms fires double_escape and tears down the custom hook
+    registeredCallback!(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0))
+    expect(hookActive).toBe(false)
+    expect(releaseSpy).toHaveBeenCalledTimes(2)
+    expect(interrupts).toHaveLength(3)
+    expect(interrupts[2]).toMatchObject({
+      sessionId: 'sess-co-2',
+      reason: 'double_escape',
+      releasedModifiers: true,
+    })
+
     // Clean stopLease when no interrupt occurred
     expect(lease.startLease('sess-co-3')).toBe(true)
     expect(hookActive).toBe(true)
     lease.stopLease()
     expect(hookActive).toBe(false)
-    expect(interrupts).toHaveLength(2)
+    expect(interrupts).toHaveLength(3)
 
     lease.dispose()
   })
 
-  it('builds explicit Win32 SendInput key-up packets for all 11 modifier VKs + mouse buttons and invokes Win32 RAWINPUT APIs via loadWin32Koffi', async () => {
+  it('builds held-only Win32 SendInput key-up packets with ZERO phantom mouse-up events and invokes Win32 RAWINPUT APIs via loadWin32Koffi', async () => {
     const inputsBuf = buildModifierReleaseInputs(8)
-    expect(inputsBuf.byteLength).toBe((MODIFIER_VIRTUAL_KEYS.length + MOUSE_BUTTON_UP_FLAGS.length) * 40)
+    expect(inputsBuf.byteLength).toBe(MODIFIER_VIRTUAL_KEYS.length * 40)
 
     const extendedKeys = new Set<number>([0xa3, 0xa5, 0x5b, 0x5c])
     const decodedVks: number[] = []
     for (let i = 0; i < MODIFIER_VIRTUAL_KEYS.length; i += 1) {
       const base = i * 40
-      expect(inputsBuf.readUInt32LE(base)).toBe(1) // INPUT_KEYBOARD
+      expect(inputsBuf.readUInt32LE(base)).toBe(1) // INPUT_KEYBOARD only (never INPUT_MOUSE)
       const vk = inputsBuf.readUInt16LE(base + 8)
       decodedVks.push(vk)
       const flags = inputsBuf.readUInt32LE(base + 12)
@@ -235,14 +250,6 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       expect(flags).toBe(expectedFlags)
     }
     expect(decodedVks).toEqual([...MODIFIER_VIRTUAL_KEYS])
-
-    const decodedMouseFlags: number[] = []
-    for (let i = 0; i < MOUSE_BUTTON_UP_FLAGS.length; i += 1) {
-      const base = (MODIFIER_VIRTUAL_KEYS.length + i) * 40
-      expect(inputsBuf.readUInt32LE(base)).toBe(0) // INPUT_MOUSE
-      decodedMouseFlags.push(inputsBuf.readUInt32LE(base + 20))
-    }
-    expect(decodedMouseFlags).toEqual([...MOUSE_BUTTON_UP_FLAGS])
 
     const regDeviceBuf = buildRawInputDeviceBuffer(0xabcdefn, false, 8)
     expect(regDeviceBuf.readUInt16LE(2)).toBe(0x02) // Mouse
@@ -265,7 +272,8 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
     const destroyWindowSpy = vi.fn(() => true)
     const unregisterClassSpy = vi.fn(() => true)
     const unregisterCbSpy = vi.fn()
-    const sendInputSpy = vi.fn((count: number) => count)
+    const sendInputSpy = vi.fn((count: number, _buf: Uint8Array, _cbSize: number) => count)
+    const heldModifiers = new Set<number>()
 
     const fakeKoffi = {
       load: (dll: string) => ({
@@ -278,6 +286,7 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
           if (sig.includes('UnregisterClassW')) return unregisterClassSpy
           if (sig.includes('RegisterRawInputDevices')) return registerRawInputDevicesSpy
           if (sig.includes('GetRawInputData')) return () => 0
+          if (sig.includes('GetAsyncKeyState')) return (vk: number) => (heldModifiers.has(vk) ? 0x8000 : 0)
           if (sig.includes('SendInput')) return sendInputSpy
           return () => 0
         },
@@ -298,10 +307,68 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
 
     expect(lease.startLease('win32-sess')).toBe(true)
     expect(registerRawInputDevicesSpy).toHaveBeenCalledTimes(1)
+
+    // When no modifier is held, releaseModifiers() returns true WITHOUT calling SendInput.
     expect(lease.releaseModifiers()).toBe(true)
-    expect(sendInputSpy).toHaveBeenCalledWith(14, expect.any(Buffer), 40)
-    sendInputSpy.mockReturnValueOnce(7)
+    expect(sendInputSpy).not.toHaveBeenCalled()
+
+    // When ONLY VK_LCONTROL (0xa2) and VK_RWIN (0x5c) are held, SendInput receives ONLY those 2 key-up entries (ZERO mouse-up).
+    heldModifiers.add(0xa2)
+    heldModifiers.add(0x5c)
+    expect(lease.releaseModifiers()).toBe(true)
+    expect(sendInputSpy).toHaveBeenCalledTimes(1)
+    expect(sendInputSpy).toHaveBeenCalledWith(2, expect.any(Buffer), 40)
+    const sentBuf = sendInputSpy.mock.calls[0]![1] as Buffer
+    expect(sentBuf.readUInt32LE(0)).toBe(1)
+    expect(sentBuf.readUInt16LE(8)).toBe(0xa2)
+    expect(sentBuf.readUInt32LE(12)).toBe(0x0002)
+    expect(sentBuf.readUInt32LE(40)).toBe(1)
+    expect(sentBuf.readUInt16LE(48)).toBe(0x5c)
+    expect(sentBuf.readUInt32LE(52)).toBe(0x0003)
+
+    // Short SendInput returns false.
+    sendInputSpy.mockReturnValueOnce(1)
     expect(lease.releaseModifiers()).toBe(false)
+
+    // Human wm_input takeover does NOT emit SendInput even when human is holding a modifier.
+    sendInputSpy.mockClear()
+    expect(lease.handleRawInputBufferForTest(makeRawMouseBuffer(0x2001n))).toBe(true)
+    expect(sendInputSpy).not.toHaveBeenCalled()
+
+    // Fallback when GetAsyncKeyState cannot bind: NEVER blind-fires VK_LWIN/VK_RWIN/VK_MENU/mouse-up.
+    const fallbackSendSpy = vi.fn((count: number, _buf: Uint8Array, _cbSize: number) => count)
+    const fallbackLease = createWmInputLease({
+      platform: 'win32',
+      arch: 'x64',
+      onInterrupt: () => {},
+      loadKoffi: () => ({
+        load: () => ({
+          func: (sig: string) => {
+            if (sig.includes('GetAsyncKeyState')) throw new Error('missing GetAsyncKeyState')
+            if (sig.includes('SendInput')) return fallbackSendSpy
+            return () => 0
+          },
+        }),
+        address: (value: unknown) => (typeof value === 'bigint' ? value : 0x8000n),
+        proto: () => ({}),
+        pointer: () => ({}),
+        register: () => ({ id: 'cb-fb' }),
+        unregister: () => {},
+      }),
+    })
+    expect(fallbackLease.releaseModifiers()).toBe(true)
+    expect(fallbackSendSpy).toHaveBeenCalledTimes(1)
+    const fbCount = fallbackSendSpy.mock.calls[0]![0]
+    const fbBuf = fallbackSendSpy.mock.calls[0]![1] as Buffer
+    const fbVks: number[] = []
+    for (let i = 0; i < fbCount; i += 1) {
+      expect(fbBuf.readUInt32LE(i * 40)).toBe(1) // INPUT_KEYBOARD only
+      fbVks.push(fbBuf.readUInt16LE(i * 40 + 8))
+    }
+    for (const forbiddenVk of [0x12, 0xa4, 0xa5, 0x5b, 0x5c]) {
+      expect(fbVks).not.toContain(forbiddenVk)
+    }
+    fallbackLease.dispose()
 
     lease.stopLease()
     expect(registerRawInputDevicesSpy).toHaveBeenCalledTimes(2)
@@ -467,7 +534,83 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
 
     spotlight.pause(CODRIVE_PAUSED_HUD_TEXT)
     expect(spotlight.isVisible()).toBe(false)
+
+    // Verify synthetic hDevice===0 or AVENLO_INPUT_MARKER packets never trip Esc or corner slam,
+    // while real hardware double-Esc still fires panic.
+    let cb: ((buf: Uint8Array) => void) | undefined
+    const interrupts: WmInputInterruptEvent[] = []
+    const filterLease = createWmInputLease({
+      onInterrupt: (ev) => { interrupts.push(ev) },
+      releaseInputHook: () => true,
+      registerHook: (fn) => { cb = fn; return () => { cb = undefined } },
+      getCursorPos: () => ({ x: 0, y: 0 }),
+      virtualScreenBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      cornerPollIntervalMs: 0,
+    })
+    filterLease.startLease('sess-filter')
+    const synthEsc = makeRawKeyboardBuffer(0n, VK_ESCAPE)
+    const markedEsc = makeRawKeyboardBuffer(0x99n, VK_ESCAPE)
+    markedEsc.writeUInt32LE(0x4156_4e4c, 24 + 12)
+    const markedCornerMouse = makeRawMouseBuffer(0x99n)
+    markedCornerMouse.writeUInt32LE(0x4156_4e4c, 24 + 20)
+    expect(cb && filterLease.handleRawInputBufferForTest(synthEsc, 100)).toBe(false)
+    expect(filterLease.handleRawInputBufferForTest(markedEsc, 150)).toBe(false)
+    expect(filterLease.handleRawInputBufferForTest(markedCornerMouse, 200)).toBe(false)
+    expect(interrupts).toHaveLength(0)
+    expect(filterLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE), 1000)).toBe(true)
+    expect(filterLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE), 1200)).toBe(true)
+    expect(interrupts.at(-1)?.reason).toBe('double_escape')
+    filterLease.dispose()
+
+    // Corner poll must NOT trip when starting with cursor already in a corner or right after synthetic mouse input.
+    vi.useFakeTimers()
+    let pollPos = { x: 0, y: 0 }
+    const cornerInterrupts: WmInputInterruptEvent[] = []
+    const cornerLease = createWmInputLease({
+      onInterrupt: (ev) => { cornerInterrupts.push(ev) },
+      releaseInputHook: () => true,
+      registerHook: () => () => {},
+      getCursorPos: () => pollPos,
+      virtualScreenBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      cornerFailSafe: true,
+      cornerPollIntervalMs: 25,
+    })
+    expect(cornerLease.startLease('sess-corner-guard')).toBe(true)
+    vi.advanceTimersByTime(100)
+    expect(cornerInterrupts).toHaveLength(0)
+    cornerLease.handleRawInputBufferForTest(markedCornerMouse, 100)
+    pollPos = { x: 1919, y: 1079 }
+    vi.advanceTimersByTime(50)
+    expect(cornerInterrupts).toHaveLength(0)
+    cornerLease.dispose()
+    vi.useRealTimers()
+
+    // Verify applyNonActivatingWin32OverlayStyles clears WS_EX_TRANSPARENT when clickThrough: false.
+    let styleWord = BigInt(WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    const fakeOverlayKoffi = {
+      load: () => ({
+        func: (sig: string) => {
+          if (sig.includes('GetWindowLongPtrW')) return () => styleWord
+          if (sig.includes('SetWindowLongPtrW')) return (_h: bigint, _i: number, v: bigint) => { styleWord = v; return v }
+          return () => true
+        },
+      }),
+    }
+    expect(applyNonActivatingWin32OverlayStyles(win, { clickThrough: false, loadKoffi: () => fakeOverlayKoffi as never, platform: 'win32', arch: 'x64' })).toBe(true)
+    expect((styleWord & BigInt(WS_EX_TRANSPARENT))).toBe(0n)
+    expect((styleWord & BigInt(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))).toBe(BigInt(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
     expect(win.visible).toBe(false)
+
+    // When positionSpotlightWin32 fails (SetWindowPos returns false), fallback setBounds/setAlwaysOnTop re-applies Win32 overlay styles.
+    setWindowPosSpy.mockReturnValueOnce(false)
+    const callsBeforeFallback = setWindowPosSpy.mock.calls.length
+    expect(spotlight.show({
+      rect: { x: 2120, y: 200, w: 300, h: 100 },
+      label: '回退定位',
+      phase: 'spotlight',
+    })).toBe(true)
+    expect(win.setBounds).toHaveBeenCalled()
+    expect(setWindowPosSpy.mock.calls.length).toBe(callsBeforeFallback + 2)
 
     spotlight.dispose()
     expect(win.destroyed).toBe(true)
@@ -932,7 +1075,7 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
                 return pkt.byteLength
               }
               if (rawMode === 'escDown') {
-                const pkt = makeRawKeyboardBuffer(0n, VK_ESCAPE, 0)
+                const pkt = makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0)
                 pData!.set(pkt, 0)
                 pcbSize[0] = pkt.byteLength
                 return pkt.byteLength
@@ -1374,10 +1517,297 @@ describe('WM_INPUT hardware lease and Ghost Spotlight host runtime', () => {
       value: { active: false, sessionId: 'avenlo-skydive-p04b', phase: 'paused', takeoverId: 'tk-p04b' },
     }))
     expect(wmInputLease.isActive()).toBe(false)
-    expect(wmInputLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 2000)).toBe(false)
-    expect(wmInputLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0n, VK_ESCAPE, 0), 2250)).toBe(true)
+    expect(wmInputLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), 2000)).toBe(false)
+    expect(wmInputLease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), 2250)).toBe(true)
     expect(interrupts.at(-1)).toMatchObject({ sessionId: 'avenlo-skydive-p04b', reason: 'double_escape' })
 
     bridge.dispose()
+  })
+
+  it('W-1: decays isolated sensor micro-jitter outside 140ms window while tripping immediately on deliberate human burst motion or button clicks', () => {
+    const makeMouseDelta = (dx: number, dy: number, buttonFlags = 0): Buffer => {
+      const buf = makeRawMouseBuffer(0x707n, 8)
+      buf.writeUInt16LE(buttonFlags, 24 + 4)
+      buf.writeInt32LE(dx, 24 + 12)
+      buf.writeInt32LE(dy, 24 + 16)
+      return buf
+    }
+    const interrupts: WmInputInterruptEvent[] = []
+    const lease = createWmInputLease({
+      mouseDeadzonePx: 16,
+      mouseDeadzoneWindowMs: DEFAULT_MOUSE_DEADZONE_WINDOW_MS,
+      releaseInputHook: () => true,
+      registerHook: () => () => {},
+      onInterrupt: (ev) => { interrupts.push(ev) },
+    })
+    expect(lease.startLease('sess-deadzone')).toBe(true)
+
+    // Ten isolated 3px desk vibrations spaced 250ms apart (> 140ms decay window) never accumulate to 16px.
+    for (let i = 0; i < 10; i += 1) {
+      expect(lease.handleRawInputBufferForTest(makeMouseDelta(2, 1), 1000 + i * 250)).toBe(false)
+    }
+    expect(interrupts).toHaveLength(0)
+    expect(lease.isActive()).toBe(true)
+
+    // pauseLease -> startLease also clears any partial in-window motion.
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(10, 0), 5000)).toBe(false)
+    lease.pauseLease?.()
+    expect(lease.startLease('sess-deadzone')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(10, 0), 5020)).toBe(false)
+    expect(interrupts).toHaveLength(0)
+
+    // Deliberate human burst (10px + 8px = 18px >= 16px within 20ms) trips immediately!
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(8, 0), 5040)).toBe(true)
+    expect(interrupts).toHaveLength(1)
+    expect(interrupts[0]).toMatchObject({ sessionId: 'sess-deadzone', reason: 'wm_input' })
+
+    // Hardware mouse button click (dx=0, dy=0, buttonFlags=0x0001) bypasses deadzone and trips immediately!
+    expect(lease.startLease('sess-btn')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeMouseDelta(0, 0, 0x0001), 6000)).toBe(true)
+    expect(interrupts).toHaveLength(2)
+
+    expect(stepMouseDeadzone(null, 5, 5, 100, 16, 140)).toEqual({
+      tripped: false,
+      next: { sumDx: 5, sumDy: 5, accumulatedPx: Math.hypot(5, 5), windowStartMs: 100, updatedAtMs: 100 },
+    })
+
+    // 1000Hz-8000Hz ±1px micro-jitter cancels out in Euclidean displacement over 200 packets within 50ms.
+    let jitterState = null
+    for (let i = 0; i < 200; i += 1) {
+      const dx = i % 2 === 0 ? 1 : -1
+      const dy = i % 2 === 0 ? -1 : 1
+      const step = stepMouseDeadzone(jitterState, dx, dy, 2000 + Math.floor(i / 4), 16, 140)
+      expect(step.tripped).toBe(false)
+      jitterState = step.next
+    }
+    expect(jitterState?.accumulatedPx).toBeLessThan(2)
+
+    // Fixed-window 140ms epoch cap resets slow sub-threshold drift once nowMs - windowStartMs > 140ms.
+    let driftState = null
+    for (let i = 0; i < 14; i += 1) {
+      const step = stepMouseDeadzone(driftState, 1, 0, 3000 + i * 10, 16, 140)
+      expect(step.tripped).toBe(false)
+      driftState = step.next
+    }
+    const afterEpochReset = stepMouseDeadzone(driftState, 1, 0, 3150, 16, 140)
+    expect(afterEpochReset.tripped).toBe(false)
+    expect(afterEpochReset.next?.windowStartMs).toBe(3150)
+    expect(afterEpochReset.next?.sumDx).toBe(1)
+
+    // Deliberate diagonal Euclidean burst (12, 12) -> hypot 16.97 >= 16 trips immediately.
+    expect(stepMouseDeadzone(null, 12, 12, 4000, 16, 140)).toEqual({ tripped: true, next: null })
+
+    // Adversarial L4 Fix (S1-F3): NaN delta or NaN timestamp MUST fail-safe immediately (`tripped: true, next: null`)
+    // rather than poisoning `accumulatedPx` with NaN and swallowing subsequent deliberate human takeover!
+    const afterValid = stepMouseDeadzone(null, 4, 3, 1000, 16, 140)
+    expect(afterValid.tripped).toBe(false)
+    expect(stepMouseDeadzone(afterValid.next, Number.NaN, 0, 1020, 16, 140)).toEqual({
+      tripped: true,
+      next: null,
+    })
+    expect(stepMouseDeadzone(afterValid.next, 2, 2, Number.NaN, 16, 140)).toEqual({
+      tripped: true,
+      next: null,
+    })
+    lease.dispose()
+  })
+
+  it('C-5: resets double-Escape timer when starting a different session after single Escape interrupted the prior session', () => {
+    const killReasons: Array<{ readonly sessionId: string; readonly reason: string }> = []
+    let fakeNow = 1000
+    const lease = createWmInputLease({
+      platform: 'win32',
+      doubleEscWindowMs: 600,
+      now: () => fakeNow,
+      releaseInputHook: () => true,
+      registerHook: () => () => {},
+      onInterrupt: () => {},
+      onKillSwitch: (reason, event) => {
+        killReasons.push({ sessionId: event.sessionId, reason })
+      },
+    })
+
+    // Cross-session: Esc in sess-A -> startLease('sess-B') within 600ms -> single Esc in sess-B must be 'escape'
+    expect(lease.startLease('sess-A')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), fakeNow)).toBe(true)
+    expect(killReasons.at(-1)).toEqual({ sessionId: 'sess-A', reason: 'escape' })
+
+    fakeNow = 1200
+    expect(lease.startLease('sess-B')).toBe(true)
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), fakeNow)).toBe(true)
+    expect(killReasons.at(-1)).toEqual({ sessionId: 'sess-B', reason: 'escape' })
+
+    // Same-session: follow-up Esc within 600ms in sess-B still escalates to 'double_escape'
+    fakeNow = 1400
+    expect(lease.handleRawInputBufferForTest(makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0), fakeNow)).toBe(true)
+    expect(killReasons.at(-1)).toEqual({ sessionId: 'sess-B', reason: 'double_escape' })
+
+    lease.dispose()
+  })
+
+  it('P1-B: requires recent physical WM_INPUT before corner_slam polling when rawInputRegistered is true even with injected getCursorPos', () => {
+    vi.useFakeTimers()
+    let pollPos = { x: 500, y: 500 }
+    const interrupts: WmInputInterruptEvent[] = []
+    const fakeKoffi = {
+      load: (dll: string) => ({
+        func: (sig: string) => {
+          if (dll === 'kernel32.dll' && sig.includes('GetModuleHandleW')) return () => 0x7000n
+          if (sig.includes('DefWindowProcW')) return () => 0n
+          if (sig.includes('RegisterClassExW')) return () => 42
+          if (sig.includes('CreateWindowExW')) return () => 0x5555n
+          if (sig.includes('DestroyWindow')) return () => true
+          if (sig.includes('UnregisterClassW')) return () => true
+          if (sig.includes('RegisterRawInputDevices')) return () => true
+          if (sig.includes('GetRawInputData')) return () => 0
+          if (sig.includes('SendInput')) return (count: number) => count
+          return () => 0
+        },
+      }),
+      address: (value: unknown) => (typeof value === 'bigint' ? value : 0x8000n),
+      proto: () => ({}),
+      pointer: () => ({}),
+      register: () => ({ id: 'cb-p1b' }),
+      unregister: () => {},
+    }
+    const lease = createWmInputLease({
+      platform: 'win32',
+      arch: 'x64',
+      loadKoffi: () => fakeKoffi,
+      getCursorPos: () => pollPos,
+      virtualScreenBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      cornerFailSafe: true,
+      cornerPollIntervalMs: 25,
+      mouseDeadzonePx: 16,
+      onInterrupt: (ev) => { interrupts.push(ev) },
+    })
+    try {
+      expect(lease.startLease('sess-p1b')).toBe(true)
+
+      // 1. Instant SetCursorPos to (0, 0) without any WM_INPUT packet must NOT trip corner_slam.
+      pollPos = { x: 0, y: 0 }
+      vi.advanceTimersByTime(100)
+      expect(interrupts).toHaveLength(0)
+      expect(lease.isActive()).toBe(true)
+
+      // 2. Return cursor to (500, 500) so the poll records the non-corner baseline.
+      pollPos = { x: 500, y: 500 }
+      vi.advanceTimersByTime(25)
+      expect(interrupts).toHaveLength(0)
+
+      // 3. Sub-deadzone physical WM_INPUT mouse packet sets lastHumanMouseAt while keeping the lease active;
+      // moving cursor to (0, 0) and advancing the poll timer now fires corner_slam.
+      const humanMousePkt = makeRawMouseBuffer(0x1001n, 8)
+      humanMousePkt.writeInt32LE(2, 24 + 12)
+      expect(lease.handleRawInputBufferForTest(humanMousePkt)).toBe(false)
+      expect(lease.isActive()).toBe(true)
+      pollPos = { x: 0, y: 0 }
+      vi.advanceTimersByTime(25)
+      expect(interrupts).toHaveLength(1)
+      expect(interrupts[0]).toMatchObject({ sessionId: 'sess-p1b', reason: 'corner_slam' })
+      expect(lease.isActive()).toBe(false)
+    } finally {
+      lease.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('P2-10: upgrades rapid double-Esc arriving within a single Win32 WndProc tick to double_escape', async () => {
+    const interrupts: WmInputInterruptEvent[] = []
+    let wndProc: ((hwnd: bigint, msg: number, wParam: bigint, lParam: bigint) => bigint) | undefined
+    let fakeNow = 2000
+    const escPkt = makeRawKeyboardBuffer(0x99n, VK_ESCAPE, 0, 8)
+    const fakeKoffi = {
+      load: (dll: string) => ({
+        func: (sig: string) => {
+          if (dll === 'kernel32.dll' && sig.includes('GetModuleHandleW')) return () => 0x7000n
+          if (sig.includes('DefWindowProcW')) return () => 0n
+          if (sig.includes('RegisterClassExW')) return () => 42
+          if (sig.includes('CreateWindowExW')) return () => 0x8888n
+          if (sig.includes('DestroyWindow')) return () => true
+          if (sig.includes('UnregisterClassW')) return () => true
+          if (sig.includes('RegisterRawInputDevices')) return () => true
+          if (sig.includes('GetRawInputData')) {
+            return (_hRaw: bigint, _cmd: number, outBuf: Buffer, pcbSize: Uint32Array) => {
+              escPkt.copy(outBuf, 0)
+              pcbSize[0] = escPkt.byteLength
+              return escPkt.byteLength
+            }
+          }
+          if (sig.includes('SendInput')) return (count: number) => count
+          return () => 0
+        },
+      }),
+      address: (value: unknown) => (typeof value === 'bigint' ? value : 0x8000n),
+      proto: () => ({}),
+      pointer: () => ({}),
+      register: (fn: (hwnd: bigint, msg: number, wParam: bigint, lParam: bigint) => bigint) => {
+        wndProc = fn
+        return { id: 'cb-p210' }
+      },
+      unregister: () => {},
+    }
+    const lease = createWmInputLease({
+      platform: 'win32',
+      arch: 'x64',
+      doubleEscWindowMs: 600,
+      now: () => fakeNow,
+      loadKoffi: () => fakeKoffi,
+      onInterrupt: (ev) => { interrupts.push(ev) },
+    })
+    try {
+      expect(lease.startLease('sess-p210')).toBe(true)
+      expect(wndProc).toBeDefined()
+      // Two hardware Esc WM_INPUT messages delivered synchronously in the same Win32 tick (before microtask drain).
+      wndProc!(0x8888n, 0x00ff, 0n, 1n)
+      fakeNow = 2050
+      wndProc!(0x8888n, 0x00ff, 0n, 2n)
+      await flushMicrotasks()
+      expect(interrupts.map(ev => ev.reason)).toEqual(['esc', 'double_escape'])
+      expect(lease.isActive()).toBe(false)
+    } finally {
+      lease.dispose()
+    }
+  })
+
+  it('P0-4: applyWin32ToolWindowStyle ORs only WS_EX_TOOLWINDOW without touching WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, or WS_EX_LAYERED', () => {
+    const WS_EX_LAYERED = 0x00080000n
+    const win = new FakeSpotlightWindow({})
+    let styleWord = WS_EX_LAYERED | 0x00000008n
+    const setWindowPosSpy = vi.fn(() => true)
+    const setWindowLongSpy = vi.fn((_hwnd: bigint, index: number, value: bigint) => {
+      expect(index).toBe(GWL_EXSTYLE)
+      styleWord = value
+      return value
+    })
+    const fakeKoffi = {
+      load: () => ({
+        func: (sig: string) => {
+          if (sig.includes('GetWindowLongPtrW')) return () => styleWord
+          if (sig.includes('SetWindowLongPtrW')) return setWindowLongSpy
+          if (sig.includes('SetWindowPos')) return setWindowPosSpy
+          return () => 0
+        },
+      }),
+    }
+
+    expect(applyWin32ToolWindowStyle(win, {
+      loadKoffi: () => fakeKoffi as never,
+      platform: 'win32',
+      arch: 'x64',
+    })).toBe(true)
+    expect(styleWord).toBe(WS_EX_LAYERED | 0x00000008n | BigInt(WS_EX_TOOLWINDOW))
+    expect(styleWord & BigInt(WS_EX_NOACTIVATE)).toBe(0n)
+    expect(styleWord & BigInt(WS_EX_TRANSPARENT)).toBe(0n)
+    expect(styleWord & WS_EX_LAYERED).toBe(WS_EX_LAYERED)
+    expect(setWindowPosSpy).toHaveBeenCalledWith(
+      0x12345n,
+      0n,
+      0,
+      0,
+      0,
+      0,
+      0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020,
+    )
   })
 })

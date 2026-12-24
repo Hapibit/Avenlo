@@ -12,6 +12,22 @@ import {
   type RequestMessage,
   type ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
+import {
+  wrapAttentionGateService,
+  type AmbientAttentionGate,
+} from './ambient-replan-dispatcher.ts'
+import {
+  extractReasoningModelCapabilities,
+  isMandatoryReasoningModel,
+  readAttentionArbiterPort,
+  readCompanionService,
+  readDebugLogger,
+  readDefaultModelSelectionService,
+  readLlmModelInfoResolver,
+  readMemoryContextService,
+  readMemoryCueRecorder,
+  readMemoryDigestService,
+} from './service-contracts.ts'
 import { errnoCode, isRecord, pickDefined, stripAsciiControls } from './shared.ts'
 
 export { stripAsciiControls }
@@ -28,6 +44,47 @@ export function readOptionalService(ctx: Context, name: string): unknown {
   return ctx.get(name)
 }
 
+/** Session memory privacy lens exposed by `avenloMemoryContext.getSessionLens(sessionId)`. */
+export type PetSessionMemoryLens = 'full' | 'workspace' | 'incognito'
+
+/**
+ * Read the active session privacy lens from optional `avenloMemoryContext.getSessionLens(sessionId)`.
+ * Defaults to `'full'` when the service/method is absent or `sessionId` is blank, and fails closed
+ * to `'incognito'` whenever a mounted `getSessionLens` accessor or invocation throws.
+ */
+export function readPetSessionMemoryLens(
+  ctx: Context | undefined,
+  sessionId: string | null | undefined,
+): PetSessionMemoryLens {
+  if (ctx === undefined || typeof sessionId !== 'string') return 'full'
+  const cleanSession = sessionId.trim()
+  if (cleanSession.length === 0) return 'full'
+  let service: ReturnType<typeof readMemoryContextService>
+  try {
+    service = readMemoryContextService(ctx)
+  } catch (error: unknown) {
+    debugPetOptionalError(ctx, 'memory-context-lookup', error)
+    return 'full'
+  }
+  if (service === undefined) return 'full'
+  try {
+    if (typeof service.getSessionLens !== 'function') return 'full'
+    const outcome = service.getSessionLens(cleanSession)
+    return outcome === 'incognito' || outcome === 'workspace' || outcome === 'full' ? outcome : 'full'
+  } catch (error: unknown) {
+    debugPetOptionalError(ctx, 'memory-session-lens', error)
+    return 'incognito'
+  }
+}
+
+/** Return `true` when `sessionId` resolves to an `'incognito'` privacy lens (including fail-closed throws). */
+export function isIncognitoPetSession(
+  ctx: Context | undefined,
+  sessionId: string | null | undefined,
+): boolean {
+  return readPetSessionMemoryLens(ctx, sessionId) === 'incognito'
+}
+
 function errorKindLabel(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
 }
@@ -38,12 +95,10 @@ function errorKindLabel(error: unknown): string {
  */
 export function debugPetOptionalError(ctx: Context | undefined, scope: string, error: unknown): void {
   if (error instanceof DOMException && error.name === 'AbortError') return
-  if (ctx !== undefined) {
-    const logger = Reflect.get(ctx, 'logger') as { debug?: (msg: string, ...args: unknown[]) => void } | undefined
-    if (typeof logger?.debug === 'function') {
-      logger.debug('pet: optional %s fallback (%s)', scope, errorKindLabel(error))
-      return
-    }
+  const logger = readDebugLogger(ctx)
+  if (logger !== undefined) {
+    logger.debug('pet: optional %s fallback (%s)', scope, errorKindLabel(error))
+    return
   }
   console.warn(`pet: optional ${scope} fallback (${errorKindLabel(error)})`)
 }
@@ -70,10 +125,6 @@ export function reportPetUnexpectedFallback(
  */
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return isRecord(value) ? value : undefined
-}
-
-function isSelectionModelService(value: unknown): value is { currentSelection(): { provider?: string; model?: string } } {
-  return typeof value === 'object' && value !== null && 'currentSelection' in value && typeof value.currentSelection === 'function'
 }
 
 const DSML_OR_TOOL_BLOCK_RE = new RegExp([
@@ -116,6 +167,26 @@ export function trimBounded(value: unknown, maxChars: number): string | undefine
   return points.length > maxChars ? `${points.slice(0, maxChars).join('')}…` : clean
 }
 
+function resolveModelCandidate(
+  ctx: Context | undefined,
+  agent?: Agent,
+): { readonly provider?: string; readonly model: string } | undefined {
+  const maybeSession: unknown = agent?.session
+  const headerConfig: unknown = isRecord(maybeSession) && typeof maybeSession['requestHeader'] === 'function'
+    ? agent?.session.requestHeader()?.config
+    : undefined
+  const headerProvider = isRecord(headerConfig) && typeof headerConfig['provider'] === 'string' ? headerConfig['provider'].trim() : ''
+  const headerModel = isRecord(headerConfig) && typeof headerConfig['model'] === 'string' ? headerConfig['model'].trim() : ''
+  const selection = readDefaultModelSelectionService(ctx)?.currentSelection()
+  const maybeOptions: unknown = agent?.options
+  const optProvider = isRecord(maybeOptions) && typeof maybeOptions['provider'] === 'string' ? maybeOptions['provider'].trim() : ''
+  const optModel = isRecord(maybeOptions) && typeof maybeOptions['model'] === 'string' ? maybeOptions['model'].trim() : ''
+  const provider = headerProvider || optProvider || selection?.provider?.trim() || undefined
+  const model = headerModel || optModel || selection?.model?.trim() || undefined
+  if (!model) return undefined
+  return provider !== undefined ? { provider, model } : { model }
+}
+
 /**
  * Resolve the effective `{ provider, model }` pair from the root Agent or Host default model selector.
  * @param ctx - Host Cordis context.
@@ -123,20 +194,95 @@ export function trimBounded(value: unknown, maxChars: number): string | undefine
  * @returns Resolved provider and model identifiers, or `undefined` when unconfigured.
  */
 export function resolveModelSelection(
-  ctx: Context,
+  ctx: Context | undefined,
   agent?: Agent,
 ): { provider: string; model: string } | undefined {
-  const headerConfig = agent?.session.requestHeader()?.config
-  const rawModel = readOptionalService(ctx, 'agentDefaultModel')
-  const selection = isSelectionModelService(rawModel) ? rawModel.currentSelection() : undefined
-  const provider = headerConfig?.provider
-    ?? (agent?.options.provider?.trim() ? agent.options.provider : undefined)
-    ?? (selection?.provider?.trim() ? selection.provider : undefined)
-  const model = headerConfig?.model
-    ?? (agent?.options.model?.trim() ? agent.options.model : undefined)
-    ?? (selection?.model?.trim() ? selection.model : undefined)
-  if (!provider || !model) return undefined
-  return { provider, model }
+  const candidate = resolveModelCandidate(ctx, agent)
+  if (candidate === undefined || candidate.provider === undefined) return undefined
+  return { provider: candidate.provider, model: candidate.model }
+}
+
+/**
+ * 核验后台静默 LLM 调用（主动开聊 Tier B / 自动碎碎念）是否通过 `AttentionArbiter` 门控与
+ * `allowReasoningModels: false` 硬锁；未挂载仲裁器时使用同口径本地强制推理模型检查兜底。
+ */
+export async function checkPetBackgroundLlmPermit(params: {
+  readonly ctx?: Context | undefined
+  readonly agent?: Agent | undefined
+  readonly arbiter?: AmbientAttentionGate | undefined
+  readonly kind: 'pet-proactive' | 'pet-whisper'
+  readonly sessionId?: string | null | undefined
+  readonly estimatedTokens?: number
+  readonly signal?: AbortSignal | undefined
+  readonly nowMs?: number
+}): Promise<{ readonly allowed: boolean; readonly reason?: string }> {
+  const candidate = resolveModelCandidate(params.ctx, params.agent)
+  let caps: { readonly hasReasoningCapability: boolean; readonly reasoningEfforts: readonly string[] } = {
+    hasReasoningCapability: false,
+    reasoningEfforts: [],
+  }
+  const llmResolver = readLlmModelInfoResolver(params.ctx)
+  if (candidate?.provider !== undefined && typeof llmResolver?.resolveModelInfo === 'function') {
+    try {
+      const info = await Promise.resolve(llmResolver.resolveModelInfo(candidate.provider, candidate.model, params.signal))
+      caps = extractReasoningModelCapabilities(info)
+    } catch (error: unknown) {
+      debugPetOptionalError(params.ctx, 'background-llm-model-info', error)
+    }
+  }
+  const lens = params.ctx !== undefined && typeof params.sessionId === 'string' && params.sessionId.trim().length > 0
+    ? readPetSessionMemoryLens(params.ctx, params.sessionId)
+    : 'full'
+  const effectiveArbiter = params.arbiter
+    ?? (params.ctx !== undefined ? wrapAttentionGateService(readAttentionArbiterPort(params.ctx)) : undefined)
+  if (effectiveArbiter?.acquireBackgroundLlmPermit !== undefined) {
+    const decision = effectiveArbiter.acquireBackgroundLlmPermit({
+      kind: params.kind,
+      allowReasoningModels: false,
+      ...(candidate !== undefined ? { modelId: candidate.model } : {}),
+      hasReasoningCapability: caps.hasReasoningCapability,
+      reasoningEfforts: caps.reasoningEfforts,
+      lens,
+      ...(params.estimatedTokens !== undefined ? { estimatedTokens: params.estimatedTokens } : {}),
+      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+    })
+    if (decision !== undefined) {
+      if (!decision.allowed) {
+        return { allowed: false, ...pickDefined({ reason: decision.reason }) }
+      }
+      if (isMandatoryReasoningModel({
+        modelId: candidate?.model,
+        hasReasoningCapability: caps.hasReasoningCapability,
+        reasoningEfforts: caps.reasoningEfforts,
+      })) {
+        return { allowed: false, reason: 'reasoning_model_blocked' }
+      }
+      return { allowed: true }
+    }
+  }
+  if (lens === 'incognito') return { allowed: false, reason: 'incognito_lens' }
+  if (isMandatoryReasoningModel({
+    modelId: candidate?.model,
+    hasReasoningCapability: caps.hasReasoningCapability,
+    reasoningEfforts: caps.reasoningEfforts,
+  })) {
+    return { allowed: false, reason: 'reasoning_model_blocked' }
+  }
+  return { allowed: true }
+}
+
+/** 将后台静默 LLM 实际消耗记入 `AttentionArbiter` 日预算账本。 */
+export function recordPetBackgroundLlmUsage(
+  params: {
+    readonly ctx?: Context | undefined
+    readonly arbiter?: AmbientAttentionGate | undefined
+    readonly tokens: number
+    readonly nowMs?: number
+  },
+): void {
+  const effectiveArbiter = params.arbiter
+    ?? (params.ctx !== undefined ? wrapAttentionGateService(readAttentionArbiterPort(params.ctx)) : undefined)
+  effectiveArbiter?.recordBackgroundLlmUsage?.(params.tokens, params.nowMs)
 }
 
 /**
@@ -276,10 +422,10 @@ export function formatTeachingStyleHint(style: unknown): string | undefined {
  * @returns 格式化后的教学风格提示，不可用或为默认均衡风格时返回 `undefined`。
  */
 export function readCompanionTeachingStyle(ctx: Context): string | undefined {
-  const service = asRecord(readOptionalService(ctx, 'avenloCompanion'))
-  if (service === undefined || typeof service.teachingStyle !== 'function') return undefined
+  const service = readCompanionService(ctx)
+  if (typeof service?.teachingStyle !== 'function') return undefined
   try {
-    return formatTeachingStyleHint(service.teachingStyle.call(service))
+    return formatTeachingStyleHint(service.teachingStyle())
   } catch {
     return undefined
   }
@@ -297,17 +443,17 @@ export function readCompanionPersonaContext(
   sessionId?: string,
   nowMs = Date.now(),
 ): string | undefined {
-  const service = asRecord(readOptionalService(ctx, 'avenloCompanion'))
+  const service = readCompanionService(ctx)
   if (service === undefined) return undefined
   try {
     let raw: unknown
     const cleanSession = sessionId?.trim()
     if (cleanSession !== undefined && cleanSession.length > 0 && typeof service.snapshotFor === 'function') {
-      raw = service.snapshotFor.call(service, cleanSession)
+      raw = service.snapshotFor(cleanSession)
     } else if (typeof service.snapshot === 'function') {
-      raw = service.snapshot.call(service)
+      raw = service.snapshot()
     } else if (typeof service.getSnapshot === 'function') {
-      raw = service.getSnapshot.call(service)
+      raw = service.getSnapshot()
     }
     const state = asRecord(raw)
     if (state === undefined) return undefined
@@ -352,7 +498,7 @@ export function readCompanionPersonaContext(
       }
     }
     if (typeof service.relationshipSummary === 'function') {
-      const rel = asRecord(service.relationshipSummary.call(service, nowMs))
+      const rel = asRecord(service.relationshipSummary(nowMs))
       const stageLabel = trimBounded(rel?.stageLabel, 24)
       const toneHint = trimBounded(rel?.toneHint, 100)
       if (stageLabel && toneHint) {
@@ -368,13 +514,13 @@ export function readCompanionPersonaContext(
     const vitalsLabel = trimBounded(asRecord(state.vitals)?.label, 32)
     if (vitalsLabel) parts.push(`身体状态:${vitalsLabel}`)
     if (typeof service.recentPetMoment === 'function') {
-      const moment = asRecord(service.recentPetMoment.call(service, nowMs))
+      const moment = asRecord(service.recentPetMoment(nowMs))
       const momentSummary = trimBounded(moment?.summary, 120)
       if (momentSummary) parts.push(`近期桌宠余韵:${momentSummary}`)
     }
     if (typeof service.teachingStyle === 'function') {
       try {
-        const teachingHint = formatTeachingStyleHint(service.teachingStyle.call(service))
+        const teachingHint = formatTeachingStyleHint(service.teachingStyle())
         if (teachingHint) parts.push(`教学偏好:${teachingHint}`)
       } catch (error: unknown) {
         debugPetOptionalError(ctx, 'companion-teaching-style', error)
@@ -399,10 +545,10 @@ export function readCompanionLearningSignal(
   nowMs = Date.now(),
 ): string | undefined {
   if (sessionId === undefined || sessionId.trim().length === 0) return undefined
-  const service = asRecord(readOptionalService(ctx, 'avenloCompanion'))
-  if (service === undefined || typeof service.learningSignalFor !== 'function') return undefined
+  const service = readCompanionService(ctx)
+  if (typeof service?.learningSignalFor !== 'function') return undefined
   try {
-    const raw = asRecord(service.learningSignalFor.call(service, sessionId, nowMs))
+    const raw = asRecord(service.learningSignalFor(sessionId, nowMs))
     if (raw === undefined) return undefined
     const kind = raw.kind
     const topic = trimBounded(raw.topic, 32)
@@ -436,15 +582,11 @@ export function readCompanionAmbient(ctx: Context, sessionId?: string): {
   summary?: string
   duePromises?: string[]
 } | undefined {
-  const service = asRecord(readOptionalService(ctx, 'avenloCompanion'))
-  if (service === undefined || typeof service.ambientNow !== 'function') return undefined
+  const service = readCompanionService(ctx)
+  if (typeof service?.ambientNow !== 'function') return undefined
   try {
     const cleanSession = sessionId?.trim()
-    const raw = asRecord(
-      cleanSession
-        ? service.ambientNow.call(service, cleanSession)
-        : service.ambientNow.call(service),
-    )
+    const raw = asRecord(cleanSession ? service.ambientNow(cleanSession) : service.ambientNow())
     if (raw === undefined) return undefined
     const activity = trimBounded(raw.activity ?? raw.phase, 32)
     const resting = trimBounded(raw.resting, 16)
@@ -475,19 +617,16 @@ export function readCompanionAmbient(ctx: Context, sessionId?: string): {
  * @returns Single-line memory digest summary, or `undefined` when unavailable or empty.
  */
 export function readMemoryDigestSummary(ctx: Context, nowMs: number = Date.now()): string | undefined {
-  const service = asRecord(readOptionalService(ctx, 'avenloMemoryDigest'))
-  if (service === undefined || typeof service.getPetDigest !== 'function') return undefined
+  const service = readMemoryDigestService(ctx)
+  if (service === undefined) return undefined
   try {
-    const raw: unknown = service.getPetDigest.call(service, nowMs)
-    if (Array.isArray(raw)) {
-      const lines = raw
-        .map(item => trimBounded(asRecord(item)?.summary ?? asRecord(item)?.text, 80))
-        .filter((item): item is string => item !== undefined)
-        .slice(0, 3)
-      return lines.length > 0 ? lines.join(' / ') : undefined
-    }
-    const obj = asRecord(raw)
-    return trimBounded(obj?.summary, 140)
+    const raw: unknown = service.getPetDigest(nowMs)
+    if (!Array.isArray(raw)) return undefined
+    const lines = raw
+      .map(item => trimBounded(asRecord(item)?.summary ?? asRecord(item)?.text, 80))
+      .filter((item): item is string => item !== undefined)
+      .slice(0, 3)
+    return lines.length > 0 ? lines.join(' / ') : undefined
   } catch {
     return undefined
   }
@@ -503,20 +642,29 @@ export function recordOptionalEphemeralMemoryCue(
   payload: { petId: string; userText: string; replyText?: string; sessionId?: string; at?: number },
 ): void {
   for (const serviceName of ['avenloMemory', 'avenloMemoryConsolidate'] as const) {
-    const service = asRecord(readOptionalService(ctx, serviceName))
+    const service = readMemoryCueRecorder(ctx, serviceName)
     if (service === undefined) continue
-    for (const method of ['recordEphemeralCue', 'recordCue', 'addCue', 'noteCue'] as const) {
-      const fn = service[method]
-      if (typeof fn === 'function') {
-        try {
-          void Promise.resolve(fn.call(service, payload)).catch((error: unknown) => {
-            debugPetOptionalError(ctx, 'memory-cue', error)
-          })
-        } catch (error: unknown) {
+    const invoke = (): unknown => {
+      if (typeof service.recordEphemeralCue === 'function') return service.recordEphemeralCue(payload)
+      if (typeof service.recordCue === 'function') return service.recordCue(payload)
+      if (typeof service.addCue === 'function') return service.addCue(payload)
+      if (typeof service.noteCue === 'function') return service.noteCue(payload)
+      return undefined
+    }
+    if (
+      typeof service.recordEphemeralCue === 'function'
+      || typeof service.recordCue === 'function'
+      || typeof service.addCue === 'function'
+      || typeof service.noteCue === 'function'
+    ) {
+      try {
+        void Promise.resolve(invoke()).catch((error: unknown) => {
           debugPetOptionalError(ctx, 'memory-cue', error)
-        }
-        return
+        })
+      } catch (error: unknown) {
+        debugPetOptionalError(ctx, 'memory-cue', error)
       }
+      return
     }
   }
 }
@@ -578,6 +726,14 @@ export interface PetLlmFallbackStreamOptions {
   readonly requireNoEphemeralHook?: boolean
   readonly acceptMaxTokensFinish?: boolean
   readonly allowUnfinishedText?: boolean
+  /** 后台静默调用（主动开聊 / 自动碎碎念）必填：硬锁 `allowReasoningModels: false` 与日预算。 */
+  readonly backgroundPermit?: {
+    readonly kind: 'pet-proactive' | 'pet-whisper'
+    readonly sessionId?: string | null | undefined
+    readonly arbiter?: AmbientAttentionGate | undefined
+    readonly estimatedTokens?: number
+    readonly nowMs?: number
+  }
 }
 
 /** Shared budget-retry LLM streaming collector used by ephemeral chat, fallback whispers, and Tier-B proactive bubbles. */
@@ -590,6 +746,7 @@ export async function runPetLlmFallbackStream(
   readonly exhaustedMaxTokens: boolean
   readonly missingLlm?: boolean
   readonly missingModel?: boolean
+  readonly blockedByPolicy?: boolean
 }> {
   const { ctx, agent, signal, budgets, shouldContinue } = options
   const isAborted = (): boolean => signal.aborted
@@ -597,15 +754,47 @@ export async function runPetLlmFallbackStream(
   if (llm === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingLlm: true }
   const resolved = resolveModelSelection(ctx, agent)
   if (resolved === undefined) return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, missingModel: true }
+  if (options.backgroundPermit !== undefined) {
+    const permit = await checkPetBackgroundLlmPermit({
+      ctx,
+      agent,
+      arbiter: options.backgroundPermit.arbiter,
+      kind: options.backgroundPermit.kind,
+      sessionId: options.backgroundPermit.sessionId,
+      ...(options.backgroundPermit.estimatedTokens !== undefined ? { estimatedTokens: options.backgroundPermit.estimatedTokens } : {}),
+      ...(options.backgroundPermit.nowMs !== undefined ? { nowMs: options.backgroundPermit.nowMs } : {}),
+      signal,
+    })
+    if (!permit.allowed) {
+      return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, blockedByPolicy: true }
+    }
+  }
   let attempts = 0
   let lastErrorDetail = ''
   let exhaustedMaxTokens = false
   for (const [attempt, budget] of budgets.entries()) {
+    const blockState = { blocked: false }
+    const configureCall: ConfigureCall = (controls, modelInfo) => {
+      if (options.backgroundPermit !== undefined) {
+        const caps = extractReasoningModelCapabilities(modelInfo)
+        if (isMandatoryReasoningModel({
+          modelId: resolved.model,
+          hasReasoningCapability: caps.hasReasoningCapability,
+          reasoningEfforts: caps.reasoningEfforts,
+        })) {
+          blockState.blocked = true
+        }
+      }
+      return pickLowReasoningEffort(controls, modelInfo)
+    }
     const prepared = await llm.prepareCall(
       { provider: resolved.provider, model: resolved.model, maxTokens: budget },
       signal,
-      pickLowReasoningEffort,
+      configureCall,
     )
+    if (blockState.blocked) {
+      return { attempts: 0, lastErrorDetail: '', exhaustedMaxTokens: false, blockedByPolicy: true }
+    }
     if (options.requireNoEphemeralHook && prepared.streamEphemeral !== undefined) break
     if (isAborted() || (shouldContinue !== undefined && !shouldContinue())) break
     attempts += 1

@@ -7,7 +7,7 @@ import {
   LOCAL_VOICE_ONNX_PRESETS,
   type LocalVoiceDiscoveryFetch,
 } from '../src/local-voice-discovery.js'
-import { evaluateSemanticTurnEnd } from '../src/semantic-turn.js'
+import { evaluateSemanticTurnEnd, isLikelyDanglingVoiceFragment } from '../src/semantic-turn.js'
 
 afterEach(() => {
   vi.useRealTimers()
@@ -150,6 +150,46 @@ describe('semantic end-of-turn scorer', () => {
     expect(committed).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(1_300)
     expect(committed).toEqual(['我本来想改一下配置但是还是先跑测试吧。', '那个...'])
+  })
+
+  it('holds lone incomplete lead fragments even with auto-appended period and merges continuations', async () => {
+    for (const frag of ['我。', '你。', '然后。', '帮我。', '我要。']) {
+      expect(isLikelyDanglingVoiceFragment(frag), frag).toBe(true)
+      const evalRes = evaluateSemanticTurnEnd(frag, { baseSettleMs: 60, maxContinuationMs: 3_000 })
+      expect(evalRes.decision, frag).toBe('incomplete')
+      expect(evalRes.reason, frag).toBe('dangling-fragment')
+      expect(evalRes.recommendedSettleMs, frag).toBe(650)
+    }
+    expect(isLikelyDanglingVoiceFragment('打开设置然后')).toBe(false)
+    expect(evaluateSemanticTurnEnd('打开设置然后', { baseSettleMs: 60, maxContinuationMs: 3_000 }).recommendedSettleMs)
+      .toBeLessThanOrEqual(60)
+    for (const crisp of ['打开浏览器。', '往下滑到最下面。', '上。', '保存当前文件。']) {
+      expect(isLikelyDanglingVoiceFragment(crisp), crisp).toBe(false)
+      const evalRes = evaluateSemanticTurnEnd(crisp, { baseSettleMs: 60, maxContinuationMs: 3_000 })
+      expect(evalRes.decision, crisp).toBe('complete')
+      expect(evalRes.recommendedSettleMs, crisp).toBeLessThanOrEqual(60)
+    }
+
+    vi.useFakeTimers()
+    vi.setSystemTime(20_000)
+    const committed: string[] = []
+    const buffer = new VoiceInputBuffer({
+      t0: 20_000,
+      turnContinuationMs: 3_000,
+      isTerminated: () => false,
+      getSpeechStoppedAt: () => 19_900,
+      onCommit: (pending) => {
+        if (pending.final !== undefined) committed.push(pending.final.text)
+      },
+    })
+    buffer.pending = { final: { id: 's-1', text: '帮我。', observedAt: Date.now() } }
+    buffer.settle(60, true)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(committed).toEqual([])
+    buffer.pending = { final: { id: 's-1', latestId: 's-2', text: '帮我。打开系统设置。', observedAt: Date.now() } }
+    buffer.settle(60, false)
+    await vi.advanceTimersByTimeAsync(70)
+    expect(committed).toEqual(['帮我。打开系统设置。'])
   })
 
   it('recognizes Kokoro-FastAPI, Sherpa-ONNX, and SenseVoice local endpoints with capability tags', async () => {

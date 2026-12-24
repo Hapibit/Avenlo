@@ -1,5 +1,5 @@
 /** Typed labels for the pet control page. */
-import { organizerPreviewEn, organizerPreviewZh } from './locales/organizer-preview.ts'
+import { organizerPreviewEn, organizerPreviewZh } from './contract/locales/organizer-preview.ts'
 export const NS = 'avenlo.pet' as const/** Chinese controls, status feedback and native notices. */
 export const zh = {
   navigation: '桌宠',
@@ -108,6 +108,9 @@ export const zh = {
   unbound: '未绑定',
   show: '显示桌宠',
   hide: '隐藏桌宠',
+  panicHiddenNotice: '当前处于「全端闭麦静默」状态，桌宠已暂时隐藏。',
+  resumeFromPanicSilence: '解除静默并恢复桌宠',
+  resumeFromPanicSilenceFailed: '未能解除全端静默，请检查连接后重试。',
   actions: '可用动作',
   stop: '停止动作',
   growth: '形态成长',
@@ -572,6 +575,9 @@ export const en: Record<PetKey, string> = {
   unbound: 'Not bound',
   show: 'Show pet',
   hide: 'Hide pet',
+  panicHiddenNotice: 'Global silence mode is active; the desktop pet is temporarily hidden.',
+  resumeFromPanicSilence: 'Unmute and show pet',
+  resumeFromPanicSilenceFailed: 'Could not exit global silence mode. Please check the connection and try again.',
   actions: 'Available actions',
   stop: 'Stop action',
   growth: 'Appearance growth',

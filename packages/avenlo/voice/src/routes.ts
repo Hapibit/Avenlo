@@ -369,18 +369,27 @@ export function registerLiveVoiceRoutes(
       if (req.method === 'GET') { await respondSettingsSnapshot(res, await readStoredProviderConfig()); return }
       const fields = await readRouteJsonObject(req, res)
       if (fields === undefined) return
-      let keyUpdated = false
+      const partial: {
+        keyUpdated: boolean
+        keyChanges: Readonly<{ aliyun?: 'stored'; openai?: 'stored' | 'deleted' }>
+      } = { keyUpdated: false, keyChanges: {} }
       let saved: StoredProviderConfig
       try {
         saved = await mutateStoredProviderConfig(async (stored) => {
           const outcome = await applySettingsPutMutation(webCtx, fields, stored)
-          keyUpdated = outcome.keyUpdated
+          partial.keyUpdated = outcome.keyUpdated
+          partial.keyChanges = outcome.keyChanges
           return outcome.next
         })
       } catch (error) {
         if (error instanceof RouteAbort) throw error
         webCtx.logger.error('[avenlo-voice] failed to write provider settings: %s', errorMessage(error))
-        json(res, 500, { error: 'failed to write provider settings', keyUpdated, settingsSaved: false })
+        json(res, 500, {
+          error: 'failed to write provider settings',
+          keyUpdated: partial.keyUpdated,
+          ...(partial.keyUpdated ? { keyChanges: partial.keyChanges } : {}),
+          settingsSaved: false,
+        })
         return
       }
       invalidateAliyunTtsVoiceCache()

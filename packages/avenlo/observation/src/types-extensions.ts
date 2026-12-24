@@ -85,6 +85,11 @@ export interface BrowserLaneResult {
 export interface BrowserLaneProvider {
   readonly id: string
   execute(request: BrowserLaneRequest, signal: AbortSignal): Promise<BrowserLaneResult>
+  /**
+   * Pure synchronous zero-modal check returning `true` when `sessionId` already holds
+   * an R2-confirmed CDP profile attachment for the current `controlGeneration`.
+   */
+  isProfileConfirmed?(sessionId?: string): boolean
   dispose?(): void
 }
 

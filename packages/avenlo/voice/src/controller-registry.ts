@@ -125,7 +125,7 @@ export class LiveCallRegistryBase {
       const eventBridge = createPendingProviderEvents()
       const usesWebRtc = input.transport === 'aliyun-webrtc'
       const readScreenFrame = input.skydive && input.shareScreen && !usesWebRtc && this.opts.ctx
-        ? createRealtimeFrameReader(this.opts.ctx, input.sessionId, abort.signal) : undefined
+        ? createRealtimeFrameReader(this.opts.ctx, input.sessionId, abort.signal, { allowScreenTarget: true }) : undefined
       const instructionOptions = input.skydive
         ? { skydive: true as const, ...(input.shareScreen && (usesWebRtc || readScreenFrame) ? { shareScreen: true } : {}) } : undefined
       const instructionsProvider = this.opts.instructions

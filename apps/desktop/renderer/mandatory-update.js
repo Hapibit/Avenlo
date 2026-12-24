@@ -93,12 +93,13 @@ async function act(action) {
   const navigation = ['page', 'copy'].includes(action)
   const confirmation = current?.confirmation !== undefined && ['install', 'later'].includes(action)
   if (current === undefined || (busy && !navigation && !confirmation)) return
-  if (!navigation) busy = true
+  const acquiredBusy = !navigation && !confirmation
+  if (acquiredBusy) busy = true
   localError = undefined
   render(current)
   try { await api.action(action, current.confirmation?.version ?? current.update.version, current.confirmation?.revision) }
   catch { localError = current.locale.messages.mandatoryActionFailed }
-  finally { if (!navigation) busy = false; render(current) }
+  finally { if (acquiredBusy) busy = false; render(current) }
 }
 
 for (const action of ['refresh', 'page', 'copy', 'later']) element(action).addEventListener('click', () => { void act(action) })

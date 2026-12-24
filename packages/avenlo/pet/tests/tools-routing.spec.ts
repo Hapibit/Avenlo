@@ -49,9 +49,11 @@ async function fixture(withAppearance = false) {
   await agent.ctx.inject(['tools'], (owner) => { registerPetTools(owner, agent, store, lifetime.signal) })
   if (withAppearance) {
     const manifest = JSON.stringify({ id: 'fish', version: '1', actions: [
-      { name: 'idle', file: 'idle.webm', role: 'idle' }, { name: 'wave', file: 'wave.webm', role: 'action' },
+      { name: 'idle', file: 'idle.webm', role: 'idle' },
+      { name: 'wave', file: 'wave.webm', role: 'action' },
+      { name: 'jump', file: 'jump.webm', role: 'action' },
     ] })
-    const files = ['idle.webm', 'wave.webm'].map(path => ({ path, dataBase64: Buffer.from(`synthetic-${path}`).toString('base64') }))
+    const files = ['idle.webm', 'wave.webm', 'jump.webm'].map(path => ({ path, dataBase64: Buffer.from(`synthetic-${path}`).toString('base64') }))
     const pending = await store.importAppearance(manifest, files, store.view().revision, signal())
     await store.confirmAppearance(pending.pendingAppearance!.requestId, true, '', signal())
     await store.configure({ enabled: true }, store.view().revision, signal())
@@ -177,4 +179,72 @@ it('requires an explicit pet ID when the formerly unique legacy target is remove
   expect(JSON.stringify(result.content)).toMatch(/pet_id|指定/i)
   expect(survivor).toBeDefined()
   expect(store.viewFor(survivor).growth.currentStageId).toBeNull()
+})
+
+it('uses per-invocation callId so two PTC avenlo_pet_action calls sharing rootCallId succeed while same callId stays idempotent', async () => {
+  const { ctx, agent, store } = await fixture(true)
+  const view = store.view()
+  store.rendererReadyFor(legacy, null, view.renderer.generation)
+  const appearanceRev = view.appearance!.revision
+
+  // Auto-acknowledge every accepted pet command from the renderer so sequential PTC calls settle immediately.
+  const off = store.subscribePet(legacy, () => {
+    const cmd = store.view().command
+    if (cmd?.status === 'accepted') {
+      store.reportFor(legacy, { ...cmd, status: 'playing' })
+      store.reportFor(legacy, { ...cmd, status: 'ended' })
+    }
+  })
+  cleanup.push(async () => { off() })
+
+  const sharedRoot = ToolCallId('ptc-run-code-root-1')
+  const firstCallId = ToolCallId('ptc-run-code-root-1:ptc:1')
+  const secondCallId = ToolCallId('ptc-run-code-root-1:ptc:2')
+
+  const firstRes = await ctx.tools.execute({
+    name: 'avenlo_pet_action',
+    arguments: { name: 'wave', appearance_revision: appearanceRev },
+    agent,
+    callId: firstCallId,
+    rootCallId: sharedRoot,
+    signal: signal(),
+  })
+  const firstRecord = parsed(firstRes) as PlaybackRecord
+  expect(firstRecord).toMatchObject({
+    name: 'wave',
+    commandId: firstCallId,
+    status: 'ended',
+    rendererTerminalReported: true,
+  })
+
+  // Second PTC sub-call shares rootCallId with a distinct callId and different action name -> MUST NOT collide!
+  const secondRes = await ctx.tools.execute({
+    name: 'avenlo_pet_action',
+    arguments: { name: 'jump', appearance_revision: appearanceRev },
+    agent,
+    callId: secondCallId,
+    rootCallId: sharedRoot,
+    signal: signal(),
+  })
+  const secondRecord = parsed(secondRes) as PlaybackRecord
+  expect(secondRecord).toMatchObject({
+    name: 'jump',
+    commandId: secondCallId,
+    status: 'ended',
+    rendererTerminalReported: true,
+  })
+  expect(secondRecord.playbackId).not.toBe(firstRecord.playbackId)
+
+  // Replaying the exact same callId remains idempotent and returns the same playback record.
+  const replayRes = await ctx.tools.execute({
+    name: 'avenlo_pet_action',
+    arguments: { name: 'jump', appearance_revision: appearanceRev },
+    agent,
+    callId: secondCallId,
+    rootCallId: sharedRoot,
+    signal: signal(),
+  })
+  const replayRecord = parsed(replayRes) as PlaybackRecord
+  expect(replayRecord.playbackId).toBe(secondRecord.playbackId)
+  expect(replayRecord.commandId).toBe(secondCallId)
 })

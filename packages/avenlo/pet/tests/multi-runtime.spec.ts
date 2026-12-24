@@ -1,12 +1,14 @@
 import type { PetState } from '../src/state.ts'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { PetAssets } from '../src/assets.ts'
+import { closeAllPetCoreDbs, openPetCoreDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload } from '../src/store-runtime-views.ts'
 import type { PetCommandId, PetId } from '../src/types.ts'
 
 const roots: string[] = []
@@ -21,17 +23,21 @@ const files = () => ['idle.webm', 'wave.webm'].map(path => ({ path, dataBase64: 
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const store of openedStores.splice(0)) await store.close()
+  closeAllPetCoreDbs()
   for (const root of roots.splice(0)) {
     if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-multipet-runtime-')) throw new Error('cleanup outside fixture')
     await rm(root, { recursive: true, force: true })
   }
 })
+function readDbJson(path: string): unknown {
+  return JSON.parse(readPetStatePayload(openPetCoreDb(path)) ?? '{}')
+}
 async function openPet(path: string): Promise<PetStore> { const store = await PetStore.open(path); openedStores.push(store); return store }
 
 async function fixture(appearance = true) {
   const root = await mkdtemp(join(tmpdir(), 'avenlo-multipet-runtime-'))
   roots.push(root)
-  const path = join(root, 'pet.json'), store = await openPet(path)
+  const path = join(root, 'avenlo-core.sqlite'), store = await openPet(path)
   if (appearance) {
     const pending = await store.importAppearance(manifest('fish'), files(), store.view().revision, signal())
     await store.confirmAppearance(pending.pendingAppearance!.requestId, true, '', signal())
@@ -53,7 +59,7 @@ it('persists simultaneous per-pet edits at the same revision without overwriting
   expect(store.viewFor(legacy)).toMatchObject({ revision: 1, profile: { name: '第一只' }, placement: { x: 11, y: 12 } })
   expect(store.viewFor(second)).toMatchObject({ revision: 1, profile: { name: '第二只新名' }, placement: { x: 31, y: 32 } })
   expect(store.collectionView().revision).toBe(1)
-  const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+  const disk: unknown = readDbJson(path)
   expect(disk).toHaveProperty(['pets', legacy, 'profile', 'name'], '第一只')
   expect(disk).toHaveProperty(['pets', second, 'profile', 'name'], '第二只新名')
   store.dispose()
@@ -152,7 +158,7 @@ it('uses the same growth event independently for each pet and cancels only the s
   const aCommitted = await store.confirmAppearanceFor(legacy, aRetry.pendingAppearance!.requestId, true, '', signal())
   expect(aCommitted).toMatchObject({ appearance: { id: 'grown' }, growth: { currentStageId: 'grown-stage' } })
   expect(await store.growFor(second, session, 'grown-stage', 'same-event', b.revision, signal())).toEqual(bCommitted)
-  const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+  const disk: unknown = readDbJson(path)
   const expectedEvents = [{ id: 'same-event', targetStageId: 'grown-stage' }]
   expect(disk).toHaveProperty(['pets', legacy, 'processedGrowthEvents'], expectedEvents)
   expect(disk).toHaveProperty(['pets', second, 'processedGrowthEvents'], expectedEvents)
@@ -168,7 +174,7 @@ it('removes a pet without deleting shared assets and rejects its late confirmati
   expect(() => store.viewFor(second)).toThrow(/pet|unknown|removed/i)
   expect(store.viewFor(legacy).appearance?.id).toBe('fish')
   expect(await readdir(join(root, 'assets'))).toEqual(assets)
-  expect((JSON.parse(await readFile(path, 'utf8')) as { pets: Record<string, PetState> }).pets).not.toHaveProperty(second)
+  expect((readDbJson(path) as { pets: Record<string, PetState> }).pets).not.toHaveProperty(second)
   store.dispose()
 })
 
@@ -190,6 +196,6 @@ it('does not resurrect a pet when removal waits behind an in-flight confirmation
   expect(await confirmation).toMatchObject({ appearance: { id: 'changing' } })
   await removal
   await expect(store.confirmAppearanceFor(second, pending.pendingAppearance!.requestId, true, '', signal())).rejects.toThrow(/pet|unknown|removed/i)
-  expect((JSON.parse(await readFile(path, 'utf8')) as { pets: Record<string, PetState> }).pets).not.toHaveProperty(second)
+  expect((readDbJson(path) as { pets: Record<string, PetState> }).pets).not.toHaveProperty(second)
   store.dispose()
 })

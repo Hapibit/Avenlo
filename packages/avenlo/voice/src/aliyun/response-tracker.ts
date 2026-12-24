@@ -20,6 +20,7 @@ export class AliyunResponseTracker {
   #busyAttempts = 0
   #pendingSpeakable: PendingSpeakableRetry | undefined
   readonly #cancelledResponseIds = new Set<string>()
+  readonly #audioBargeInCancelledIds = new Set<string>()
 
   /**
    * 检查当前是否存在等待忙态重试的可播报响应请求。
@@ -58,9 +59,15 @@ export class AliyunResponseTracker {
       ?? [...this.#liveServerResponses.entries()].reverse().find(([, entry]) => !entry.cancelled)?.[0]
   }
 
-  /** 在用户停声后解除对服务端主动创建响应的抑制标记。 */
+  /** 在用户停声后解除对服务端主动创建响应的抑制标记，并丢弃已被打断取消的旧续步槽位。 */
   allowUnsolicitedCreates(): void {
     this.#suppressUnsolicitedCreates = false
+    for (let i = this.#unclaimedCreates.length - 1; i >= 0; i -= 1) {
+      const slot = this.#unclaimedCreates[i]
+      if (slot.cancelled && slot.continuation !== undefined) {
+        this.#unclaimedCreates.splice(i, 1)
+      }
+    }
   }
 
   /** 重置服务端忙态重试计数。 */
@@ -83,13 +90,30 @@ export class AliyunResponseTracker {
    * @returns 被取消的最近可见响应 ID（如有）。
    */
   cancelInFlightResponses(suppressUnsolicited: boolean): string | undefined {
-    const cancelledId = this.currentVisibleResponseId()
-    this.#markSlotsCancelled(true)
+    return this.cancelInFlightResponsesDetailed(suppressUnsolicited).primaryId
+  }
+
+  /**
+   * 取消当前全部在途请求与服务端响应槽位，返回主响应 ID 及全部受影响的响应 ID 列表。
+   * 当 `options.audioBargeInOnly` 为 `true`（Skydive 原始 VAD 停嘴打断）时，记录仅停播报标记，
+   * 避免后续云端 `response.done(status:'cancelled')` 误杀已通过 ASR 校验的在途桌面操作。
+   */
+  cancelInFlightResponsesDetailed(
+    suppressUnsolicited: boolean,
+    options?: { readonly audioBargeInOnly?: boolean },
+  ): { readonly primaryId: string | undefined; readonly cancelledIds: readonly string[] } {
+    const primaryId = this.currentVisibleResponseId()
+    const cancelledIds = this.#markSlotsCancelled(true)
+    if (options?.audioBargeInOnly === true) {
+      for (const id of cancelledIds) addBoundedSetEntry(this.#audioBargeInCancelledIds, id, 32)
+    } else {
+      for (const id of cancelledIds) this.#audioBargeInCancelledIds.delete(id)
+    }
     if (suppressUnsolicited) this.#suppressUnsolicitedCreates = true
     this.#lastSentSpeakable = false
     this.#busyAttempts = 0
     this.clearPendingSpeakable()
-    return cancelledId
+    return { primaryId, cancelledIds }
   }
 
   /**
@@ -130,23 +154,40 @@ export class AliyunResponseTracker {
   }
 
   /**
-   * 处理 `response.created` 帧，按 FIFO 认领客户端槽位并判定是否需立即取消。
+   * 处理 `response.created` 帧，按 FIFO 认领客户端槽位并判定是否需立即取消及是否由客户端发起。
    * @param id - 服务端新创建的响应 ID。
-   * @returns 该响应已被取消或受抑制、调用方需立即发送取消帧时返回 `true`。
+   * @returns 取消判定及该响应是否认领了客户端 `response.create` 槽位。
    */
-  handleResponseCreated(id: string): boolean {
+  handleResponseCreatedDetailed(
+    id: string,
+  ): {
+    readonly shouldCancel: boolean
+    readonly clientInitiated: boolean
+    readonly continuation?: { readonly itemId: string; readonly taskId: string }
+  } {
     const slot = this.#unclaimedCreates.shift()
+    const clientInitiated = slot !== undefined
     if (slot !== undefined) slot.id = id
+    const continuation = slot?.continuation
     const shouldCancel = this.#cancelledResponseIds.has(id)
       || (slot !== undefined ? slot.cancelled : this.#suppressUnsolicitedCreates)
     if (shouldCancel) {
       this.#markCancelledResponse(id)
       this.#liveServerResponses.set(id, { ...pickDefined({ slot }), cancelled: true })
       if (slot !== undefined && this.#currentRequest === slot) this.#currentRequest = undefined
-      return true
+      return { shouldCancel: true, clientInitiated, ...(continuation === undefined ? {} : { continuation }) }
     }
     this.#liveServerResponses.set(id, { ...pickDefined({ slot }), cancelled: false })
-    return false
+    return { shouldCancel: false, clientInitiated, ...(continuation === undefined ? {} : { continuation }) }
+  }
+
+  /**
+   * 处理 `response.created` 帧，按 FIFO 认领客户端槽位并判定是否需立即取消。
+   * @param id - 服务端新创建的响应 ID。
+   * @returns 该响应已被取消或受抑制、调用方需立即发送取消帧时返回 `true`。
+   */
+  handleResponseCreated(id: string): boolean {
+    return this.handleResponseCreatedDetailed(id).shouldCancel
   }
 
   /**
@@ -219,9 +260,17 @@ export class AliyunResponseTracker {
    * @param incrementBusy - 是否递增忙态重试次数。
    * @returns 新创建的占位槽位，供发送失败时回滚使用。
    */
-  beginCreateSlot(incrementBusy: boolean): ClientResponseSlot {
+  beginCreateSlot(
+    incrementBusy: boolean,
+    continuation?: { readonly itemId: string; readonly taskId: string },
+  ): ClientResponseSlot {
     this.#suppressUnsolicitedCreates = false
-    const slot: ClientResponseSlot = { seq: ++this.#nextSlotSeq, id: undefined, cancelled: false }
+    const slot: ClientResponseSlot = {
+      seq: ++this.#nextSlotSeq,
+      id: undefined,
+      cancelled: false,
+      ...(continuation === undefined ? {} : { continuation }),
+    }
     this.#unclaimedCreates.push(slot)
     this.#currentRequest = slot
     this.#lastSentSpeakable = true
@@ -260,12 +309,14 @@ export class AliyunResponseTracker {
   handleResponseDone(
     responseId: string | undefined,
     status: string | undefined,
-  ): { readonly wasCancelled: boolean; readonly shouldFlushPending: boolean } {
+  ): { readonly wasCancelled: boolean; readonly shouldFlushPending: boolean; readonly audioBargeInOnly: boolean } {
     const liveEntry = responseId === undefined ? undefined : this.#liveServerResponses.get(responseId)
     if (responseId !== undefined) this.#liveServerResponses.delete(responseId)
+    const bargeInCancelled = responseId !== undefined && this.#audioBargeInCancelledIds.delete(responseId)
     const wasCancelled = (responseId !== undefined && this.#cancelledResponseIds.has(responseId))
       || liveEntry?.cancelled === true
       || status === 'cancelled'
+    const audioBargeInOnly = bargeInCancelled && status !== 'failed' && status !== 'incomplete'
     if (
       this.#currentRequest !== undefined
       && (
@@ -286,7 +337,7 @@ export class AliyunResponseTracker {
         this.#busyAttempts = 0
       }
     }
-    return { wasCancelled, shouldFlushPending }
+    return { wasCancelled, shouldFlushPending, audioBargeInOnly }
   }
 
   /** 在 WebSocket 重连前清理瞬态槽位与忙态重试状态，保留跨重连去重集合。 */
@@ -306,6 +357,7 @@ export class AliyunResponseTracker {
     this.#unclaimedCreates.length = 0
     this.#liveServerResponses.clear()
     this.#cancelledResponseIds.clear()
+    this.#audioBargeInCancelledIds.clear()
   }
 
   #removeUnclaimedSlot(target: ClientResponseSlot): void {
@@ -313,21 +365,26 @@ export class AliyunResponseTracker {
     if (index >= 0) this.#unclaimedCreates.splice(index, 1)
   }
 
-  #markSlotsCancelled(includeCurrent: boolean): void {
+  #markSlotsCancelled(includeCurrent: boolean): string[] {
+    const ids = new Set<string>()
     if (includeCurrent && this.#currentRequest !== undefined) {
       this.#currentRequest.cancelled = true
+      if (this.#currentRequest.id) ids.add(this.#currentRequest.id)
       this.#markCancelledResponse(this.#currentRequest.id)
       this.#currentRequest = undefined
     }
     for (const slot of this.#unclaimedCreates) {
       slot.cancelled = true
+      if (slot.id) ids.add(slot.id)
       this.#markCancelledResponse(slot.id)
     }
     for (const [id, entry] of this.#liveServerResponses) {
       if (!entry.cancelled) entry.cancelled = true
       if (entry.slot !== undefined) entry.slot.cancelled = true
+      ids.add(id)
       this.#markCancelledResponse(id)
     }
+    return [...ids]
   }
 
   #markCancelledResponse(responseId: string | undefined): void {

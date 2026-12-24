@@ -9,7 +9,7 @@ import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk }
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
-import { AttentionGate } from '../../companion/src/attention-gate.ts'
+import { AttentionGate } from '../../companion/src/attention-arbiter.ts'
 import { wrapAttentionGateService } from '../src/ambient-replan-dispatcher.ts'
 import type { PetBubbleAction } from '../src/desktop.ts'
 import * as petPlugin from '../src/index.ts'

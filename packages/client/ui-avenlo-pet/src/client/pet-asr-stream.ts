@@ -361,6 +361,7 @@ export async function startPetAsrStreamRecorder(
   const isCancelled = (): boolean => state.cancelled
   const queuedFrames: ArrayBuffer[] = []
   let serverDoneText: string | undefined
+  let serverError: Error | undefined
   const socketListeners: { detach?: () => void } = {}
   let settleReady: ((err?: Error) => void) | undefined
   let settleFinish: ((result: { ok: true; text: string } | { ok: false; error: Error }) => void) | undefined
@@ -487,9 +488,11 @@ export async function startPetAsrStreamRecorder(
       if (!state.ready) {
         settleReady?.(new AsrStreamUnavailableError(detail))
       } else {
+        const err = new Error(detail)
+        serverError = err
         const finishCb = settleFinish
         settleFinish = undefined
-        finishCb?.({ ok: false, error: new Error(detail) })
+        finishCb?.({ ok: false, error: err })
       }
     }
   }
@@ -500,6 +503,8 @@ export async function startPetAsrStreamRecorder(
       const finishCb = settleFinish
       settleFinish = undefined
       finishCb({ ok: false, error: new Error('语音识别连接中断，请稍后重试~') })
+    } else if (state.stopped && serverDoneText === undefined) {
+      serverError ??= new Error('语音识别连接中断，请稍后重试~')
     }
   }
   const onSocketClose = (): void => {
@@ -509,6 +514,8 @@ export async function startPetAsrStreamRecorder(
       const finishCb = settleFinish
       settleFinish = undefined
       finishCb({ ok: false, error: new Error('语音识别连接已关闭，请稍后重试~') })
+    } else if (state.stopped && serverDoneText === undefined) {
+      serverError ??= new Error('语音识别连接已关闭，请稍后重试~')
     }
   }
   activeSocket.addEventListener('message', onSocketMessage)
@@ -678,6 +685,7 @@ export async function startPetAsrStreamRecorder(
         releaseAudioHardware()
         if (isCancelled()) return ''
         try {
+          if (serverError !== undefined) throw serverError
           if (serverDoneText !== undefined) return serverDoneText
           return await new Promise<string>((resolve, reject) => {
             settleFinish = (outcome) => {

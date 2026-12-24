@@ -1,12 +1,13 @@
 /** Short, volatile captions. Subscribe to deltas only, never materialize a chat window. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { isPlainRecord } from '@deepseek-ai/dsh-client-ui-primitives'
 
 const CAPTION_LIMIT = 160
 const COALESCE_MS = 40
 const RESTORE_ENTRIES = 512
 const RESTORE_TEXT_LIMIT = 32_768
-type VoiceUpdate = (text: string, role: 'assistant' | 'user', final: boolean) => void
+type VoiceUpdate = (text: string, role: 'assistant' | 'user', final: boolean, cancelled?: boolean) => void
 type ActivityLabels = { readonly viewing: string; readonly controlling: string }
 
 function activity(name?: string): keyof ActivityLabels | undefined {
@@ -21,8 +22,15 @@ function controlInput(input: { readonly kind: string; readonly skydive?: unknown
   return undefined
 }
 
+const TAG_HEAD_RE = /^[a-zA-Z/]$/u
+const TAG_BODY_RE = /^[a-zA-Z0-9_/\s="-]$/u
+const TAG_NAME_RE = /^\/?[a-z][a-z0-9_-]*$/u
+const HIDDEN_TAG_RE = /^(?:think|thinking|analysis|reasoning|tool_call|tool_result|function_call|arguments)$/u
+const LEAD_LOW_SURROGATE_RE = /^[\uDC00-\uDFFF]/u
+const WHITESPACE_RUN_RE = /\s+/gu
+
 /** Skip split presentation tags and keep private/tool payloads out of the visible tail. */
-function captionText() {
+function createCaptionFilter() {
   let tag = ''
   let hidden = ''
   let tail = ''
@@ -31,39 +39,72 @@ function captionText() {
     tail += text
     if (tail.length > CAPTION_LIMIT * 2) tail = tail.slice(-CAPTION_LIMIT)
   }
-  return (delta: string) => {
-    for (const ch of delta) {
-      if (ch === '<') {
-        if (tag) appendTail(tag)
-        tag = '<'
-      } else if (tag) {
-        if (ch !== '>') {
-          const validNext = tag.length === 1
-            ? /^[a-zA-Z/]$/u.test(ch)
-            : tag.length < 96 && /^[a-zA-Z0-9_/\s="-]$/u.test(ch)
-          if (validNext) {
-            tag += ch
+  return {
+    reset() {
+      tag = ''
+      hidden = ''
+      tail = ''
+    },
+    push(delta: string) {
+      for (const ch of delta) {
+        if (ch === '<') {
+          if (tag) appendTail(tag)
+          tag = '<'
+        } else if (tag) {
+          if (ch !== '>') {
+            const validNext = tag.length === 1
+              ? TAG_HEAD_RE.test(ch)
+              : tag.length < 96 && TAG_BODY_RE.test(ch)
+            if (validNext) {
+              tag += ch
+              continue
+            }
+            appendTail(tag + ch)
+            tag = ''
             continue
           }
-          appendTail(tag + ch)
-          tag = ''
-          continue
-        }
-        const name = tag.slice(1).trim().toLowerCase().split(/\s/u)[0] ?? ''
-        if (/^\/?[a-z][a-z0-9_-]*$/u.test(name)) {
-          if (hidden && name === '/' + hidden) hidden = ''
-          else if (!hidden && /^(?:think|thinking|analysis|reasoning|tool_call|tool_result|function_call|arguments)$/u.test(name)) {
-            hidden = name
+          const name = tag.slice(1).trim().toLowerCase().split(/\s/u)[0] ?? ''
+          if (TAG_NAME_RE.test(name)) {
+            if (hidden && name === '/' + hidden) hidden = ''
+            else if (!hidden && HIDDEN_TAG_RE.test(name)) {
+              hidden = name
+            }
+          } else {
+            appendTail(tag + '>')
           }
+          tag = ''
         } else {
-          appendTail(tag + '>')
+          appendTail(ch)
         }
-        tag = ''
-      } else {
-        appendTail(ch)
       }
-    }
-    return tail.slice(-CAPTION_LIMIT).replace(/^[\uDC00-\uDFFF]/u, '').replace(/\s+/gu, ' ').trim()
+      return tail.slice(-CAPTION_LIMIT).replace(LEAD_LOW_SURROGATE_RE, '').replace(WHITESPACE_RUN_RE, ' ').trim()
+    },
+  }
+}
+
+/** Subscribe a Skydive voice bridge to `watchSkydivePreview`, tracking cancellation phases separately from passive transcript clears. */
+export function createSkydiveVoicePreviewSource(
+  subscribePhase: (listener: (phase: string) => void) => () => void,
+  readSession: () => { readonly skydiveActive?: boolean; readonly snapshot?: unknown } | undefined,
+): (notify: VoiceUpdate) => () => void {
+  return (notify) => {
+    let previous: unknown
+    let previousCancelled = false
+    return subscribePhase((phase) => {
+      const session = readSession()
+      const cancelled = phase === 'muted' || phase === 'error' || phase === 'idle'
+      const transcript = !cancelled && session?.skydiveActive && isPlainRecord(session.snapshot)
+        ? session.snapshot.transcript : undefined
+      if (previous === transcript && previousCancelled === cancelled) return
+      previous = transcript
+      previousCancelled = cancelled
+      if (isPlainRecord(transcript) && typeof transcript.text === 'string'
+        && (transcript.role === 'assistant' || transcript.role === 'user')) {
+        notify(transcript.text, transcript.role, transcript.final === true)
+      } else {
+        notify('', 'user', true, cancelled)
+      }
+    })
   }
 }
 
@@ -86,7 +127,8 @@ export function watchSkydivePreview(
   let interruptedThrough: number | undefined
   let speaking = false
   let attempt: string | undefined
-  let append = captionText()
+  const streamFilter = createCaptionFilter()
+  const scratchFilter = createCaptionFilter()
   let preparing: { id: string; name: string } | undefined
   let origin: 'model' | 'user' | 'assistant' | 'preparing' | 'tool' | undefined
   let tool: { id: string; seq: number } | undefined
@@ -144,7 +186,7 @@ export function watchSkydivePreview(
       resetAttempt()
       if (origin === 'model') clear()
       attempt = attemptId
-      append = captionText()
+      streamFilter.reset()
     }
     if (chunk.type === 'finish' && chunk.reason.kind !== 'tool-calls') {
       resetAttempt()
@@ -152,7 +194,7 @@ export function watchSkydivePreview(
       return
     }
     if (preparing || tool) return
-    if (chunk.type === 'text-delta') return append(chunk.text)
+    if (chunk.type === 'text-delta') return streamFilter.push(chunk.text)
     if (chunk.type !== 'tool-call-delta' || !chunk.name) return
     const key = activity(chunk.name)
     const label = key && labels.preparing?.[key]
@@ -182,9 +224,32 @@ export function watchSkydivePreview(
       const event = entries[i]?.event
       if (event?.type === 'user/message') {
         acceptCommand(event)
-        if (attempt === undefined) visible = ''
+        if (attempt === undefined && tool === undefined) visible = ''
         continue
-      } else if (active && event?.type === 'assistant/live-chunk' && event.data.turn === turn) {
+      }
+      if (event === undefined || (typeof event.data === 'object'
+        && 'turn' in event.data && event.data.turn !== turn)) continue
+      if (active && event.type === 'tool/call') {
+        const { name, callId } = event.data
+        const key = activity(name)
+        preparing = undefined
+        if (key) {
+          tool = { id: callId, seq: event.seq }
+          visible = labels[key]
+        } else {
+          tool = undefined
+          visible = ''
+        }
+        continue
+      } else if (active && event.type === 'tool/result' && tool && tool.id === event.data.message.source.callId
+        && event.data.message.toolCallId === tool.id
+        && event.sourceEventSeqs !== undefined
+        && event.sourceEventSeqs.length === 1
+        && event.sourceEventSeqs[0] === tool.seq) {
+        tool = undefined
+        visible = ''
+        continue
+      } else if (active && event.type === 'assistant/live-chunk') {
         const { attemptId, chunk } = event.data
         if (attempt !== attemptId) {
           visible = ''
@@ -197,20 +262,21 @@ export function watchSkydivePreview(
         visible = readChunk(event.data) ?? visible
         if (attempt === undefined) visible = ''
         continue
-      } else if (event?.type !== 'assistant/message' && event?.type !== 'assistant/attempt' && event?.type !== 'step/end') continue
+      } else if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt' && event.type !== 'step/end') continue
       resetAttempt()
+      tool = undefined
       visible = ''
     }
-    if (active && visible) show(visible, preparing ? 'preparing' : 'model', false)
+    if (active && visible) show(visible, tool ? 'tool' : (preparing ? 'preparing' : 'model'), false)
   }
-  const stopVoice = subscribeVoice((text, role, final) => {
+  const stopVoice = subscribeVoice((text, role, final, cancelled) => {
     if (speaking && role === 'assistant') return
     if (role === 'user') {
       const startsSpeech = !!text && !final && !speaking
       speaking = !!text && !final
       // Only a new partial or explicit cancellation can invalidate an open command.
-      // A late final (or continuation of an existing partial) must not replace its progress.
-      if (active && (startsSpeech || (!text && (origin === 'preparing' || origin === 'tool')))) {
+      // A late final or passive transcript clear must not cancel active command progress.
+      if (active && (startsSpeech || (cancelled === true && !text && (origin === 'preparing' || origin === 'tool')))) {
         interruptedThrough = commandSeq
         resetCommand()
       } else if (text && (origin === 'preparing' || origin === 'tool' || origin === 'model') && !startsSpeech) {
@@ -221,7 +287,8 @@ export function watchSkydivePreview(
       if (origin === 'assistant' || origin === 'user') clear()
       return
     }
-    const clean = captionText()(text)
+    scratchFilter.reset()
+    const clean = scratchFilter.push(text)
     if (clean) show(role === 'user' ? '“' + clean + '”' : clean, role, final)
   })
   const stopEvents = source?.subscribe(() => {
@@ -280,10 +347,10 @@ export function watchSkydivePreview(
         if (hint && event.data.message.content.some(block =>
           block.type === 'tool-call' && block.name === hint.name && block.id === hint.id)) continue
         resetAttempt()
-        const clean = captionText()
+        scratchFilter.reset()
         let text = ''
         for (const block of event.data.message.content) {
-          if (block.type === 'text') text = clean(block.text)
+          if (block.type === 'text') text = scratchFilter.push(block.text)
         }
         if (text) show(text, 'model', true)
         else if (origin === 'model') clear()

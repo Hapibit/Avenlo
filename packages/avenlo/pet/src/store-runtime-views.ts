@@ -4,19 +4,12 @@
  * extracted from {@link PetStore}. Strictly acyclic: never imports `store.ts`.
  */
 import { randomUUID } from 'node:crypto'
-import { watch, type FSWatcher } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { basename, dirname } from 'node:path'
-import { setTimeout as wait } from 'node:timers/promises'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ValidatedAppearance } from './appearance.ts'
 import type { PetAssets } from './assets.ts'
 import {
-  backupFormat1,
-  initialCollection,
   LEGACY_PET_ID,
   parseCollection,
   parsePetId,
@@ -29,7 +22,6 @@ import {
   applyMoodLabel as sanitizeMoodLabel,
   buildStartupGreeting,
   desktopInteractionSettings,
-  object,
   parseState,
   pruneSurfacedDigestIds,
   startupGreetingSettings,
@@ -37,6 +29,11 @@ import {
   updateState,
   type PetState,
 } from './state.ts'
+export {
+  loadOrInitializeCollectionInCoreDb,
+  readPetStatePayload,
+  writePetStatePayload,
+} from './store-persistence.ts'
 import {
   assertPetCollectionBudget,
   assertPetViewBudget,
@@ -114,23 +111,6 @@ export interface PreparedReconcileItem {
   readonly added: boolean
 }
 
-/** 以已验证的常驻形象登记阶段 1，保留独立的成长开关与形象修订。 */
-function initializeStandingStage(
-  state: PetState,
-  appearance: Pick<ValidatedAppearance, 'id' | 'version'>,
-): PetState {
-  const stage = { id: 'stage-1', label: '阶段 1', appearanceId: appearance.id, appearanceVersion: appearance.version }
-  return { ...state, growth: { ...state.growth, stages: [stage], currentStageId: stage.id } }
-}
-
-/** Provision the built-in appearance and initial growth stage onto an untouched default pet state. */
-function provisionBuiltin(state: PetState, appearance: ValidatedAppearance): PetState {
-  return initializeStandingStage(updateState(state, {
-    appearance: { id: appearance.id, version: appearance.version },
-    enabled: true,
-  }), appearance)
-}
-
 /**
  * Replace `runtime.pending` while releasing any previously held candidate asset lease.
  * @param runtime - Target live pet runtime.
@@ -170,123 +150,6 @@ export function createPetRuntime(
       maxRecords: limits.maxPlaybackRecords,
     }),
     observers: new Set(),
-  }
-}
-
-/** Load and deduplicate all validated appearances referenced by `collection`. */
-async function loadCollectionAppearances(
-  collection: PetCollectionState,
-  assets: PetAssets,
-): Promise<Map<PetId, ValidatedAppearance | null>> {
-  const loaded = new Map<string, ValidatedAppearance>()
-  const result = new Map<PetId, ValidatedAppearance | null>()
-  for (const [key, state] of Object.entries(collection.pets)) {
-    const id = parsePetId(key), selected = state.appearance
-    if (selected === null) { result.set(id, null); continue }
-    const cacheKey = JSON.stringify([selected.id, selected.version])
-    let appearance = loaded.get(cacheKey)
-    if (appearance === undefined) {
-      appearance = await assets.load(selected.id, selected.version)
-      loaded.set(cacheKey, appearance)
-    }
-    result.set(id, appearance)
-  }
-  return result
-}
-
-/**
- * Load, migrate (format-1 -> format-2), or auto-provision the durable pet collection on disk
- * while holding the state file lock.
- * @param path - Absolute path to the persisted collection JSON file.
- * @param autoProvisionBuiltin - Whether to install and select the built-in appearance on fresh setups.
- * @param limits - Resolved bounded collection and snapshot limits.
- * @param assets - Appearance asset store used to load or install assets.
- * @param signal - Cancellation signal for disk and asset I/O.
- * @returns Loaded collection state, appearance map, serialized bytes, and disk commit callback.
- */
-export async function loadOrInitializeCollectionOnDisk(
-  path: string,
-  autoProvisionBuiltin: boolean,
-  limits: PetLimits,
-  assets: PetAssets,
-  signal: AbortSignal,
-): Promise<{
-  readonly collection: PetCollectionState
-  readonly appearances: Map<PetId, ValidatedAppearance | null>
-  readonly bytes: Buffer
-  readonly commitDisk: () => Promise<void>
-}> {
-  let raw: Buffer
-  try {
-    raw = await readFile(path)
-  } catch (error) {
-    if (!(typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT')) throw error
-    const initial = initialCollection()
-    let defaultAppearance: ValidatedAppearance | null = null
-    if (autoProvisionBuiltin) {
-      defaultAppearance = await assets.installBuiltin(signal)
-      const seedPet = initial.state.pets[LEGACY_PET_ID]
-      if (seedPet !== undefined) {
-        initial.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, defaultAppearance)
-      }
-    }
-    const bytes = Buffer.from(JSON.stringify(initial.state) + '\n')
-    return {
-      collection: initial.state,
-      appearances: new Map([[LEGACY_PET_ID, defaultAppearance]]),
-      bytes,
-      commitDisk: async () => {
-        await writeFileAtomic(path, bytes, { mode: 0o600, dirMode: 0o700 })
-      },
-    }
-  }
-  const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw))
-  const input = object(decoded)
-  const migrated = input.format === 1
-  const collection = migrated
-    ? parseCollection({ format: 2, revision: 0, pets: { [LEGACY_PET_ID]: input } }, limits)
-    : parseCollection(decoded, limits)
-  const petKeys = Object.keys(collection.state.pets)
-  const seedPet = collection.state.pets[LEGACY_PET_ID]
-  const untouchedDefault = autoProvisionBuiltin
-    && collection.state.revision === 0
-    && petKeys.length === 1
-    && petKeys[0] === LEGACY_PET_ID
-    && seedPet?.revision === 0
-    && seedPet.growth.stages.length === 0
-  if (untouchedDefault && seedPet.appearance === null && !seedPet.enabled) {
-    const builtin = await assets.installBuiltin(signal)
-    collection.state.pets[LEGACY_PET_ID] = provisionBuiltin(seedPet, builtin)
-    const provisionedBytes = Buffer.from(JSON.stringify(collection.state) + '\n')
-    return {
-      collection: collection.state,
-      appearances: new Map([[LEGACY_PET_ID, builtin]]),
-      bytes: provisionedBytes,
-      commitDisk: async () => {
-        if (migrated) await backupFormat1(path, raw)
-        await writeFileAtomic(path, provisionedBytes, { mode: 0o600, dirMode: 0o700 })
-      },
-    }
-  }
-  const appearances = await loadCollectionAppearances(collection.state, assets)
-  const installed = appearances.get(LEGACY_PET_ID)
-  const addStage = untouchedDefault && installed?.id === 'dsh-pet-original' && installed.version === 'c253868-1'
-  const rawPets = { ...collection.rawPets }
-  if (addStage) {
-    const withStage = initializeStandingStage(seedPet, installed)
-    collection.state.pets[LEGACY_PET_ID] = withStage
-    rawPets[LEGACY_PET_ID] = { ...object(rawPets[LEGACY_PET_ID]), growth: withStage.growth }
-  }
-  const changed = migrated || addStage
-  const bytes = changed ? Buffer.from(JSON.stringify({ ...collection.state, pets: rawPets }) + '\n') : raw
-  return {
-    collection: collection.state,
-    appearances,
-    bytes,
-    commitDisk: async () => {
-      if (migrated) await backupFormat1(path, raw)
-      if (changed) await writeFileAtomic(path, bytes, { mode: 0o600, dirMode: 0o700 })
-    },
   }
 }
 
@@ -367,11 +230,45 @@ export function projectCandidateView(
   }, maxSnapshotBytes)
 }
 
+/** KV-Cache-stable LLM-facing pet summary omitting volatile `placement` coordinates and monotonic `revision`. */
+export interface PetPluginStateSummary {
+  readonly petId: PetId
+  readonly name: string
+  readonly enabled: boolean
+  readonly appearance: { readonly id: string; readonly version: string; readonly revision: number } | null
+  readonly growth: { readonly enabled: boolean; readonly currentStageId: string | null }
+}
+
+/** Bounded global `pluginState` collection snapshot stable across desktop drag/placement/revision churn. */
+export interface PetPluginStateView {
+  readonly pets: readonly PetPluginStateSummary[]
+}
+
+/**
+ * Strip volatile desktop `placement` coordinates and monotonic `revision` counters from a collection view
+ * before publishing to global LLM-facing `pluginState`. Full `placement` and `revision` remain on UI Remote / IPC.
+ * @param collection - Full in-memory pet collection summary.
+ * @returns KV-Cache-stable projection for `avenlo-pet` `pluginState`.
+ */
+export function projectPluginStateCollectionView(
+  collection: PetCollectionView,
+): PetPluginStateView {
+  return {
+    pets: collection.pets.map(({ petId, name, enabled, appearance, growth }) => ({
+      petId,
+      name,
+      enabled,
+      appearance: appearance === null ? null : { ...appearance },
+      growth: { ...growth },
+    })),
+  }
+}
+
 /**
  * Project an in-memory collection summary directly from live runtimes without touching disk.
  * @param collectionRevision - Current collection revision counter.
  * @param runtimes - Live pet runtimes keyed by pet ID.
- * @returns Collection summary view for domain publishing.
+ * @returns Collection summary view for UI Remote / IPC consumers.
  */
 export function projectCachedCollectionView(
   collectionRevision: number,
@@ -840,101 +737,6 @@ export class PetWorkTracker {
       this.workExpiryTimer = undefined
     }
     this.workHasTodoTask.clear()
-  }
-}
-
-const WATCHER_RETRY_MS = [100, 250, 500] as const
-const WATCHER_POLL_MS = 5000
-const STATE_READ_RETRY_MS = [25, 50, 100] as const
-const TRANSIENT_READ_ERRORS = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE', 'ENOENT', 'EPERM'])
-
-/**
- * Check whether a filesystem error code represents a transient retryable read error.
- * @param error - Caught error value from file I/O.
- * @returns `true` if the error code is a transient lock/open race code.
- */
-export function isTransientReadError(error: unknown): boolean {
-  return error instanceof Error && 'code' in error && typeof error.code === 'string' && TRANSIENT_READ_ERRORS.has(error.code)
-}
-
-/**
- * Read raw pet state bytes with short bounded backoff for transient Windows/POSIX lock races.
- * @param path - Absolute path to the persisted collection JSON file.
- * @param signal - Cancellation signal aborting pending retries.
- * @returns Raw file contents buffer.
- */
-export async function readStateBytesWithRetry(path: string, signal: AbortSignal): Promise<Buffer> {
-  let retries = 0
-  while (true) {
-    signal.throwIfAborted()
-    try { return await readFile(path, { signal }) }
-    catch (error) {
-      const delay = STATE_READ_RETRY_MS[retries++]
-      if (delay === undefined || !isTransientReadError(error)) throw error
-      await wait(delay, undefined, { signal })
-    }
-  }
-}
-
-/** Manages the non-persistent directory `FSWatcher` with bounded retry/polling recovery. */
-export class PetFileWatcher {
-  private watcher: FSWatcher | undefined
-  private watcherTimer: ReturnType<typeof setTimeout> | undefined
-  private watcherRetries = 0
-
-  constructor(
-    private readonly path: string,
-    private readonly isActive: () => boolean,
-    private readonly onChange: () => void,
-  ) {}
-
-  /** Start watching the durable pet state file directory. */
-  start(): void {
-    if (!this.isActive()) return
-    const expected = basename(this.path)
-    const openedAt = performance.now()
-    try {
-      const watcher = watch(dirname(this.path), { persistent: false }, (_event, filename) => {
-        if (this.watcher !== watcher) return
-        if (filename !== null) {
-          const actual = process.platform === 'win32' ? filename.toLowerCase() : filename
-          const target = process.platform === 'win32' ? expected.toLowerCase() : expected
-          if (actual !== target && !(actual.startsWith(`${target}.`) && actual.endsWith('.tmp'))) return
-        }
-        this.onChange()
-      })
-      this.watcher = watcher
-      watcher.on('error', () => {
-        if (this.watcher !== watcher) return
-        this.stop()
-        if (performance.now() - openedAt >= WATCHER_POLL_MS) this.watcherRetries = 0
-        this.scheduleRecovery()
-      })
-    } catch {
-      this.scheduleRecovery()
-    }
-  }
-
-  private scheduleRecovery(): void {
-    if (!this.isActive()) return
-    const delay = WATCHER_RETRY_MS[this.watcherRetries]
-    if (delay !== undefined) this.watcherRetries++
-    this.watcherTimer = setTimeout(() => {
-      this.watcherTimer = undefined
-      this.onChange()
-      if (delay !== undefined) this.start()
-      else this.scheduleRecovery()
-    }, delay ?? WATCHER_POLL_MS)
-    this.watcherTimer.unref()
-  }
-
-  /** Close the active `FSWatcher` and clear any scheduled recovery timer. */
-  stop(): void {
-    const watcher = this.watcher
-    this.watcher = undefined
-    watcher?.close()
-    clearTimeout(this.watcherTimer)
-    this.watcherTimer = undefined
   }
 }
 

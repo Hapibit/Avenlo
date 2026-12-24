@@ -277,3 +277,104 @@ it('finishDrag commits non-transient resting position when startFlight returns f
   expect(moveNative).toHaveBeenCalledWith(1, { x: restingX, y: restingY, width: 240, height: 240 }, false)
   expect(normalScreen).toEqual({ x: restingX, y: restingY })
 })
+
+it('prefers the .is-front video with src in startMove and throttles syncInput during flight/move/walk-to', () => {
+  let now = 2000
+  vi.spyOn(performance, 'now').mockImplementation(() => now)
+  const container = document.createElement('div')
+  const body = document.createElement('div')
+  const element = document.createElement('div')
+  const squashLayer = document.createElement('div')
+  const staleBack = document.createElement('video')
+  Object.defineProperty(staleBack, 'currentSrc', { configurable: true, value: 'blob:stale-back' })
+  Object.defineProperty(staleBack, 'duration', { configurable: true, value: 99 })
+  Object.defineProperty(staleBack, 'currentTime', { configurable: true, value: 0 })
+  Object.defineProperty(staleBack, 'paused', { configurable: true, value: true })
+  const activeFront = document.createElement('video')
+  activeFront.className = 'is-front'
+  Object.defineProperty(activeFront, 'currentSrc', { configurable: true, value: 'blob:active-front' })
+  Object.defineProperty(activeFront, 'duration', { configurable: true, value: 1 })
+  Object.defineProperty(activeFront, 'currentTime', { configurable: true, value: 0.95 })
+  Object.defineProperty(activeFront, 'paused', { configurable: true, value: false })
+  squashLayer.append(staleBack, activeFront)
+  element.append(squashLayer)
+  document.body.append(element)
+
+  const normalScreen = { x: 400, y: 200 }
+  const moveNative = vi.fn()
+  const syncInput = vi.fn()
+  const rafQueue: Array<(time: number) => void> = []
+  vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+    rafQueue.push(cb)
+    return rafQueue.length
+  })
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {})
+  vi.spyOn(Math, 'random').mockReturnValue(0.5)
+
+  const shape: PetMotionShape = {
+    appearance: { generation: 1, catalog: { actions: [] } },
+    element,
+    squashLayer,
+    disposed: false,
+    facing: 'right',
+    sleep: 'awake',
+    ambient: undefined,
+    motion: undefined,
+    motionFrame: undefined,
+    lastPressAt: 0,
+    justDraggedUntil: 0,
+    squashAnimation: undefined,
+    behavior: createDefaultBehavior(),
+  }
+  const area = { x: 0, y: 0, width: 1920, height: 1080 }
+  const runner = createPetMotionRunner({
+    view: window,
+    container,
+    body,
+    getCurrent: () => shape,
+    getDisplays: () => [{ bounds: area, workArea: area }],
+    getNormalScreen: () => normalScreen,
+    getNormalWindow: () => ({ width: 240, height: 240 }),
+    setNormalScreen: (x, y) => { normalScreen.x = x; normalScreen.y = y },
+    workAreas: () => [area],
+    syncLivingRigState: () => {},
+    stopAmbient: () => {},
+    cancelHostCommands: () => {},
+    playLocal: () => false,
+    resumeWork: () => {},
+    isInteractiveBubbleLock: () => false,
+    setStatus: () => {},
+    onWallImpact: () => ({
+      state: {
+        affection: 0.5, patience: 0.5, mischief: 0, sleepiness: 0, phase: 'normal',
+        updatedAt: 0, lastTailSlapAt: 0, pokeCountInWindow: 0,
+      },
+      preferredActions: [],
+      heartPulse: false,
+    }),
+    applyAffectReaction: () => {},
+    moveNative,
+    syncInput,
+  })
+
+  // 1. startMove must pick activeFront (duration=1, currentTime=0.95 -> progress=1 immediately) rather than staleBack (duration=99)
+  runner.startMove(shape, { minDist: 80, maxDist: 80, margin: 20, leadSec: 0.05, tailSec: 0.05 })
+  expect(shape.motion?.kind).toBe('move')
+  now += 16
+  rafQueue.shift()?.(now)
+  expect(shape.motion).toBeUndefined()
+  expect(syncInput).toHaveBeenCalled()
+
+  // 2. startFlight throttles syncInput (~100ms) while flying across the screen so catch-score clicks track the moving body
+  syncInput.mockClear()
+  rafQueue.length = 0
+  expect(runner.startFlight(shape, 900, 0, { x: 400, y: 200 })).toBe(true)
+  for (let i = 0; i < 12; i += 1) {
+    now += 25
+    rafQueue.shift()?.(now)
+  }
+  expect(syncInput.mock.calls.length).toBeGreaterThanOrEqual(2)
+  expect(syncInput.mock.calls.length).toBeLessThanOrEqual(4)
+  runner.stopMotion(shape)
+  element.remove()
+})

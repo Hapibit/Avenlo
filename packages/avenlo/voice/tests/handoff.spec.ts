@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
+import { classifyVoiceUtterance, recentTranscript } from '../src/controller-helpers.ts'
 import {
   briefLiveDelegation,
+  isPureFarewell,
+  isPureGreeting,
   parseRealtimeDelegation,
   renderRealtimeDelegation,
   renderWorkerHandoff,
@@ -92,6 +95,28 @@ describe('renderWorkerHandoff', () => {
     expect(rendered).toBe(`${SKYDIVE_WORKER_HANDOFF_PREFACE}\n\n${envelope}`)
     expect(SKYDIVE_WORKER_HANDOFF_PREFACE).not.toContain('<spoken>')
     expect(SKYDIVE_WORKER_HANDOFF_PREFACE).not.toContain('.avenlo/knowledge/')
+    expect(SKYDIVE_WORKER_HANDOFF_PREFACE).toContain('ASR homophones')
+    expect(SKYDIVE_WORKER_HANDOFF_PREFACE).toContain('split-sentence continuations')
+    expect(SKYDIVE_WORKER_HANDOFF_PREFACE).toContain('active foreground app')
+    expect(SKYDIVE_WORKER_HANDOFF_PREFACE).toContain('Reply by information value')
+  })
+
+  it('caps recentTranscript to tight Skydive line and char limits without splitting UTF-16 surrogate pairs', () => {
+    const history = Array.from({ length: 12 }, (_, idx) => ({
+      role: idx % 2 === 0 ? 'user' as const : 'assistant' as const,
+      text: `turn-${String(idx + 1)}-${'内容'.repeat(80)}`,
+    }))
+    const skydiveSlice = recentTranscript(history, '', 6, 1_200)
+    expect(skydiveSlice).toHaveLength(6)
+    expect(skydiveSlice[0]?.text).toContain('turn-7-')
+    expect(skydiveSlice.at(-1)?.text).toContain('turn-12-')
+    const totalChars = skydiveSlice.reduce((sum, item) => sum + item.text.length, 0)
+    expect(totalChars).toBeLessThanOrEqual(1_200)
+
+    // Surrogate-safe tail truncation must never emit a lone UTF-16 low surrogate.
+    const emojiTruncated = recentTranscript([{ role: 'user', text: '你好世界😀完成' }], '', 6, 4)
+    expect(emojiTruncated[0]?.text).toBe('…完成')
+    expect(Array.from(emojiTruncated[0]?.text ?? '').every(ch => ch.codePointAt(0)! < 0xd800 || ch.codePointAt(0)! > 0xdfff)).toBe(true)
   })
 })
 
@@ -118,6 +143,24 @@ describe('briefLiveDelegation', () => {
     expect(briefLiveDelegation({ liveText: '你好，看看当前任务进度' })).toBe('你好，看看当前任务进度')
     expect(briefLiveDelegation({ liveText: '喂，帮我查一下最新模型' })).toBe('喂，帮我查一下最新模型')
     expect(briefLiveDelegation({ liveText: '在吗，看看报错' })).toBe('在吗，看看报错')
+  })
+
+  it('splits standalone farewells out of pure greetings so Skydive can admit voice_end_call', () => {
+    for (const farewell of ['再见', '拜拜', '先挂了', 'bye', 'goodbye', 'see you', '好了，拜拜']) {
+      expect(isPureGreeting(farewell), `not greeting: ${farewell}`).toBe(false)
+      expect(isPureFarewell(farewell), `is farewell: ${farewell}`).toBe(true)
+      expect(classifyVoiceUtterance(farewell), `classify: ${farewell}`).toBe('farewell')
+      expect(briefLiveDelegation({ liveText: farewell }), `never delegates: ${farewell}`).toBeUndefined()
+    }
+    for (const greeting of ['Hi', '您好！', '喂。', '在吗？', '晚安']) {
+      expect(isPureGreeting(greeting), `is greeting: ${greeting}`).toBe(true)
+      expect(isPureFarewell(greeting), `not farewell: ${greeting}`).toBe(false)
+      expect(classifyVoiceUtterance(greeting), `classify: ${greeting}`).toBe('greeting')
+    }
+    for (const embedded of ['帮我在 QQ 里给小王发一句再见', '给老板发拜拜', 'send bye to Alex', '输入再见']) {
+      expect(isPureFarewell(embedded), `not pure farewell: ${embedded}`).toBe(false)
+      expect(classifyVoiceUtterance(embedded), `delegation: ${embedded}`).toBe('delegation')
+    }
   })
 
   it('preserves verbal confirmations instead of swallowing them as greetings', () => {

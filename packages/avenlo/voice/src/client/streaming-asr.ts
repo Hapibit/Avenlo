@@ -340,8 +340,8 @@ export async function startStreamingAsrSession(
         }
         case 'error': {
           const code = typeof parsed.code === 'string' && parsed.code.length > 0 ? parsed.code : 'ASR_STREAM_ERROR'
-          const message = typeof parsed.message === 'string' && parsed.message.length > 0 ? parsed.message : 'Streaming ASR failed.'
-          const err = new StreamingAsrError(message, code)
+          const detail = typeof parsed.message === 'string' && parsed.message.length > 0 ? parsed.message : 'Streaming ASR failed.'
+          const err = new StreamingAsrError(detail, code)
           if (!settled) {
             settleErr(err)
           } else if (rejectDoneWaiter !== undefined) {

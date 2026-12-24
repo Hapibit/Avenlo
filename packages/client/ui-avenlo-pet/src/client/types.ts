@@ -169,6 +169,10 @@ export interface PetPageInjected extends PetPageActions {
   ): Promise<{ readonly ok: boolean; readonly entry?: PetOrganizedEntry | undefined; readonly error?: string | undefined }>
   /** Optional host-projected companion name for opt-in pet naming sync. */
   companionName?: ObservableSnapshot<string | undefined>
+  /** Optional reactive state indicating whether global silence currently hides the desktop pet. */
+  panicHidden?: ObservableSnapshot<boolean>
+  /** Optional action requesting global silence exit so hidden desktop pets become visible again. */
+  resumeFromPanicSilence?(this: void): Promise<boolean> | boolean | void
   hooks: {
     startupGreetingStatus: ObservableSnapshot<Readonly<Record<string, StartupGreetingStatus>> >
     desktopError: ObservableSnapshot<boolean>

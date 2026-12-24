@@ -18,7 +18,7 @@ const MAX_KEYWORD_LENGTH = 64
 const MAX_EXTENSION_LENGTH = 24
 const MAX_CATEGORY_LENGTH = 48
 const MAX_PREVIEW_PATHS = 200
-const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(?:\.|$)/iu
 const VALID_EXTENSION_BARE_RE = /^[a-z0-9][a-z0-9_+-]*$/u
 const ILLEGAL_CATEGORY_CHARS_RE = /[<>:"/\\|?*]/u
 

@@ -23,6 +23,7 @@ import type {
   VisionGrounderRequest,
   VisionGrounderResult,
 } from './types-extensions.ts'
+import type { ExtendedActionDispatchOptions } from './types-dispatch.ts'
 import type {
   ControlRedirectReason,
   FastMousePoint,
@@ -69,7 +70,6 @@ export type {
   RoiBounds,
   RoiDiffResult,
   RoiGrayscaleSample,
-  SkydiveBridgeConfig,
   VirtualScreenBounds,
 } from './types-fast-control.ts'
 
@@ -174,7 +174,6 @@ export type ObservationRiskRule =
   | {
     readonly tier: 'R2'
     readonly consentRequired: 'control'
-    readonly requiresExplicitPrompt: true
     readonly reason: 'irreversible_or_privileged_boundary'
   }
 
@@ -203,6 +202,10 @@ export interface ObservedWindow {
   readonly exePath?: string
   /** Optional display identifier hosting the window. */
   readonly displayId?: string
+  /** Optional native OS window class name (e.g. Win32 `GetClassNameW` for adaptive UIA depth caching). */
+  readonly windowClass?: string
+  /** Optional physical screen bounds of the window (`x`, `y`, `width`, `height`) for cross-display viewport gating. */
+  readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
   /** Whether this window is currently in the OS foreground. */
   readonly isForeground?: boolean
   /** Optional OS window stacking order (higher values are closer to the front). */
@@ -243,7 +246,7 @@ export type UiAutomationPatternName = 'Invoke' | 'Toggle' | 'SelectionItem' | 'E
 export type InvokeElementPattern = 'invoke' | 'toggle' | 'select' | 'expand'
 
 /** Signal source(s) backing a lightweight post-action verification receipt. */
-export type PostActionVerificationSource = 'mad-and-uia' | 'uia' | 'mad' | 'none'
+export type PostActionVerificationSource = 'roi' | 'mad-and-uia' | 'uia' | 'mad' | 'none'
 
 /** Lightweight post-action visual/UIA diff summary attached to {@link ObservationControlReceipt}. */
 export interface PostActionDiff {
@@ -259,6 +262,66 @@ export interface PostActionDiff {
   readonly focusedElementAfter?: string
   /** Verification source(s) that succeeded without degrading. */
   readonly verificationSource: PostActionVerificationSource
+}
+
+export interface WebRtcEncodedContentRect {
+  readonly left: number
+  readonly top: number
+  readonly width: number
+  readonly height: number
+}
+
+export interface WebRtcStreamViewport {
+  readonly displayId: string
+  readonly physicalBounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly logicalBounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly dpiScale: number
+  readonly captureEpoch: number
+  readonly encodedFrameSize?: { readonly width: number; readonly height: number }
+  readonly encodedContentRect?: WebRtcEncodedContentRect
+}
+
+export interface PointSecurityProbeRequest {
+  readonly x: number
+  readonly y: number
+  readonly target?: string
+}
+
+export interface PointSecurityProbeResult {
+  readonly safe: boolean
+  readonly reason?: 'password_blocked' | 'r2_requires_transactional' | 'blocked_command_surface' | 'probe_unavailable'
+  readonly windowId?: string
+  readonly pid?: number
+  readonly exePath?: string
+  readonly processName?: string
+  readonly windowTitle?: string
+  readonly className?: string
+  readonly elementName?: string
+  readonly parentName?: string
+  readonly automationId?: string
+  readonly role?: string
+  readonly isPassword?: boolean
+  readonly passwordCheckUncertain?: boolean
+}
+
+export interface SkydiveInitialFrameAttachment {
+  readonly attachmentId: string
+  readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  readonly bytes: number
+  readonly width?: number
+  readonly height?: number
+  readonly name?: string
+}
+
+export interface SkydiveInitialFrameResult {
+  readonly attachment: SkydiveInitialFrameAttachment
+  readonly target: 'screen'
+  readonly width?: number
+  readonly height?: number
+  readonly activeWindow?: { readonly processName: string; readonly title: string }
+  readonly captureMs: number
+  readonly capturedAtMs?: number
+  readonly elementsText?: string
 }
 
 /** Sanitized foreground window and UI Automation focus probe returned by `probeFocusedElement`. */
@@ -375,6 +438,8 @@ export interface ScreenInspectionRequest {
   readonly maxDimension?: number
   /** Optional UI Automation keyword or role filter (`<= 80` characters) prioritizing matching controls. */
   readonly uiQuery?: string
+  /** When `true` alongside `includeUiTree`, use shallow bounded UIA without deep hop-2 escalation. */
+  readonly shallowUiTree?: boolean
   /** When `true` alongside `includeScreenshot` and `includeUiTree`, draws Set-of-Mark labels onto the PNG. */
   readonly annotateSom?: boolean
   /** Optional cropped zoom inspection rectangle in screen coordinates. */
@@ -624,6 +689,7 @@ export interface ObservationControlReceipt {
   readonly fusedScreenshotOmittedReason?: string
   /** Optional updated capture geometry from a fused post-action screenshot. */
   readonly captureGeometry?: CaptureGeometry
+  readonly elementsText?: string
   /** Additional scalar receipt fields reported by the underlying backend driver. */
   readonly [key: string]:
     | ObservationActionScalar
@@ -698,6 +764,17 @@ export interface ObservationBackend {
     signal: AbortSignal,
   ): Promise<FocusedElementProbe | null>
   /**
+   * Millisecond point-level OS element + parent + focus security probe at physical `(x, y)`
+   * used to mint `point_verified` fast capabilities during cold-start or full-tree timeout.
+   * @param request - Target physical screen coordinate and optional target label.
+   * @param signal - Cancellation signal bounding the probe.
+   * @returns Sanitized point security probe result, or `null` when unsupported.
+   */
+  probePointElement?(
+    request: PointSecurityProbeRequest,
+    signal: AbortSignal,
+  ): Promise<PointSecurityProbeResult | null>
+  /**
    * Sample a native `128x128` local grayscale ROI around `(x, y)` for localized post-action visual diffing.
    * @param x - Physical screen X coordinate.
    * @param y - Physical screen Y coordinate.
@@ -717,21 +794,13 @@ export interface ObservationBackend {
   dispose?(): void
 }
 
-/** Deployment-configurable limits for `@deepseek-ai/dsh-avenlo-observation`. */
 export interface ObservationLimits {
-  /** Maximum number of visible windows queried from the local OS inspector (1-100, default 30). */
   readonly windowListLimit?: number
-  /** Subprocess timeout in milliseconds for local OS inspection queries (500-30000, default 5000). */
   readonly commandTimeoutMs?: number
-  /** Subprocess timeout in milliseconds for `win32` screenshot capture (500-30000, default 8000). */
   readonly screenshotTimeoutMs?: number
-  /** Per-session `pluginState` UTF-8 byte ceiling (512-8192, default 8192). */
   readonly maxStateBytes?: number
-  /** Toggle enabling Windows Tier 2 input actions (`click`, `type_text`, `press_key`) (default `true`). */
   readonly enableControl?: boolean
-  /** Opt-in toggle enabling L0 zero-token ambient foreground rhythm sensing (default `false`). */
   readonly ambientEnabled?: boolean
-  /** Poll interval in milliseconds for L0 ambient foreground sensing (5000-120000, default 20000). */
   readonly ambientIntervalMs?: number
 }
 
@@ -790,27 +859,16 @@ export interface RawWatchThumbnailSample {
   readonly height?: number
 }
 
-/** Privacy-filtered L0 desktop rhythm snapshot published via `avenloDesktopPulse`. */
 export interface DesktopPulseSnapshot {
-  /** Whether L0 ambient sensing is currently enabled by the owner. */
   readonly enabled: boolean
-  /** Coarse foreground category (`'blind'` or `'dnd'` when privacy/fullscreen shield engages). */
   readonly category: AmbientActivityCategory
-  /** `true` when disabled, blinded by privacy rules, suppressed by fullscreen/meeting DND, or halted by `panic-silent`. */
   readonly paused: boolean
-  /** Machine-readable reason when `paused` is `true`. */
   readonly pauseReason?: AmbientPauseReason
-  /** Safe normalized process family label (omitted whenever `paused` is `true`). */
   readonly processTag?: string
-  /** Milliseconds since last local user keyboard/mouse activity. */
   readonly idleMs: number
-  /** Milliseconds spent continuously in the current active category without long AFK breaks. */
   readonly continuousCategoryMs: number
-  /** Foreground category switches observed within the rolling 5-minute window. */
   readonly switchCount5m: number
-  /** Rapid `coding <-> terminal` back-and-forth transitions within the rolling 5-minute window. */
   readonly ideTerminalPingPong5m: number
-  /** Epoch milliseconds when this snapshot was produced. */
   readonly sampledAt: number
 }
 
@@ -830,51 +888,27 @@ export interface WatchBufferedFrame {
   readonly height: number
 }
 
-/** Speed gear governing batching, cadence, and terse speech during Skydive continuous play. */
-export type SkydiveSpeedGear = 'normal' | 'fast' | 'turbo'
-
-/** Meta play-control commands handled locally by the Skydive continuous driver. */
-export type SkydivePlayControlAction = 'pause' | 'faster' | 'slower' | 'resume' | 'stop'
-
 import type { CoDriveAnnotation } from './skydive-annotations.ts'
 import type {
-  SkydiveDirectActionResult, SkydiveDirectStreamInput, SkydiveDirectStreamResult, SkydiveInitialFrameAttachment, SkydiveInitialFrameResult,
-  SkydiveOmniFastActionRequest, SkydiveReflexTargetRequest,
-} from './types-skydive-direct.ts'
+  SkydivePlayControlAction,
+  SkydivePlayControlResult,
+  SkydiveReflexKeyRequest,
+  SkydiveReflexKeyResult,
+} from './skydive-reflex-types.ts'
 export type {
-  SkydiveDirectActionResult, SkydiveDirectStreamInput, SkydiveDirectStreamResult, SkydiveInitialFrameAttachment, SkydiveInitialFrameResult,
-  SkydiveOmniFastActionRequest, SkydiveReflexTargetRequest,
-}
-
-/** Direct local voice reflex key/scroll request dispatched when Tier-2 desktop control is already granted. */
-export interface SkydiveReflexKeyRequest {
-  readonly kind: 'key' | 'hotkey' | 'scroll'
-  readonly key?: string
-  readonly keys?: readonly string[]
-  readonly deltaY?: number
-}
-
-/** Result of attempting a Tier-2-gated local voice reflex keystroke. */
-export interface SkydiveReflexKeyResult {
-  readonly handled: boolean
-  readonly fastKeyboard?: boolean
-  readonly reason?: string
-}
-
-/** Result of handling a Skydive continuous play-control command. */
-export interface SkydivePlayControlResult {
-  readonly handled: boolean
-  readonly phase: 'idle' | 'running' | 'paused_for_human' | 'stalled' | 'completed'
-  readonly gear: SkydiveSpeedGear
-  readonly spokenAck?: string
-}
+  SkydivePlayControlAction,
+  SkydivePlayControlResult,
+  SkydiveReflexKeyRequest,
+  SkydiveReflexKeyResult,
+  SkydiveSpeedGear,
+} from './skydive-reflex-types.ts'
 
 /** Read-only Host service `avenloDesktopPulse` consumed by pet proactive engine and voice visual deixis. */
 export interface DesktopPulseService {
   /** Latest frame from this session's authorized screen stream only. Never uses ambient samples. */
-  peekLiveFrame?(sessionId: string, after?: number): WatchBufferedFrame | undefined
+  peekLiveFrame?(sessionId: string, after?: number, opts?: { readonly allowScreenTarget?: boolean }): WatchBufferedFrame | undefined
   /** Recheck authorization and identity at socket dispatch without cloning the image a second time. */
-  isLiveFrameCurrent?(sessionId: string, capturedAt: number, target: string): boolean
+  isLiveFrameCurrent?(sessionId: string, capturedAt: number, target: string, opts?: { readonly allowScreenTarget?: boolean }): boolean
   /**
    * Subscribe to L0 desktop pulse transitions.
    * @param listener - Callback invoked with each updated pulse snapshot.
@@ -886,10 +920,7 @@ export interface DesktopPulseService {
    * @returns The current {@link DesktopPulseSnapshot}.
    */
   current(): DesktopPulseSnapshot
-  /**
-   * Return whether L0 ambient sensing is currently enabled.
-   * @returns `true` when ambient foreground sensing is enabled.
-   */
+  /** Return whether L0 ambient sensing is currently enabled. */
   isEnabled(): boolean
   /**
    * Enable or disable L0 ambient sensing and return the resulting snapshot.
@@ -921,19 +952,19 @@ export interface DesktopPulseService {
    */
   interruptForRedirect?(sessionId: string, reason: ControlRedirectReason): Promise<boolean> | boolean
   /** Dispatch a Tier-2-gated local reflex keystroke (`< 1 ms` Win32 `SendInput`) with zero LLM round trips. */
-  dispatchSkydiveReflexKey?(sessionId: string, request: SkydiveReflexKeyRequest): Promise<SkydiveReflexKeyResult>
-  dispatchSkydiveReflexTarget?(sessionId: string, request: SkydiveReflexTargetRequest): Promise<SkydiveDirectActionResult>
-  dispatchSkydiveOmniAction?(sessionId: string, request: SkydiveOmniFastActionRequest): Promise<SkydiveDirectActionResult>
+  dispatchSkydiveReflexKey?(sessionId: string, request: SkydiveReflexKeyRequest, signal?: AbortSignal): Promise<SkydiveReflexKeyResult>
   /** Handle a Skydive play-control command (`pause | faster | slower | resume | stop`) preserving Tier-2 consent on pause. */
   handleSkydivePlayControl?(sessionId: string, action: SkydivePlayControlAction): SkydivePlayControlResult
-  /** Arm or update a Skydive continuous autonomous play goal for `sessionId`. */
-  startSkydiveContinuousPlay?(sessionId: string, goalText: string, gear?: SkydiveSpeedGear): void
-  /** Return `true` when terse milestone-only speech is active during rapid Skydive autonomous execution. */
-  isSkydiveTerseSpeechActive?(sessionId: string): boolean
-  prewarmSkydivePerception?(sessionId: string): void
   releaseSkydiveLease?(sessionId: string): void
-  captureSkydiveInitialFrame?(sessionId: string, signal?: AbortSignal): Promise<SkydiveInitialFrameResult | undefined>
-  dispatchSkydiveDirectStream?(sessionId: string, input: SkydiveDirectStreamInput, signal?: AbortSignal): Promise<SkydiveDirectStreamResult>
+  /** Bind or clear the immutable `WebRtcStreamViewport` chosen by `getDisplayMedia` for `[0..1000]` projection. */
+  setWebRtcViewport?(sessionId: string, viewport: WebRtcStreamViewport | null): void
+  /** Read the monotonic hard-revoke epoch for `sessionId` (advances on session/global hard revoke). */
+  currentSkydiveControlEpoch?(sessionId: string): number
+  /** Arm Skydive control kernel (`CALL_START`) and prewarm worker/capabilities when a fresh Skydive call connects. */
+  beginSkydiveCall?(sessionId: string, startedAtMs?: number): void
+  prewarmSkydivePerception?(sessionId: string): void
+  isSkydiveTerseSpeechActive?(sessionId: string): boolean
+  captureSkydiveInitialFrame?(sessionId: string, signal?: AbortSignal, traceId?: string): Promise<SkydiveInitialFrameResult | undefined>
   /**
    * Read buffered MAD keyframes (or capture one on-demand frame) strictly gated by active Tier-1 `observe` consent.
    * @param options - Session identity, optional target selector, and abort signal.
@@ -1130,11 +1161,15 @@ export interface CoDriveEvent {
   readonly point?: FastMousePoint
   /** Live Skydive point measured after input delivery in physical desktop pixels. */
   readonly pointerConfirmed?: true
+  /** Explicit Skydive frame contract requiring OS cursor readback before undocking Ghost Spotlight pointer. */
+  readonly requireConfirmedPointer?: boolean
   readonly mode?: CoDriveMode
   readonly ripple?: boolean
   readonly label?: string
   readonly reason?: string
   readonly annotation?: CoDriveAnnotation
+  /** Read-only host kernel control state projected to Electron overlays. */
+  readonly controlState?: 'off' | 'idle' | 'executing' | 'paused' | 'revoked'
 }
 
 /** Owner-facing global computer observation and Tier-2 control settings view exposed via `ObservationUiRemote`. */
@@ -1222,62 +1257,10 @@ export interface ObservationUiStatus {
   readonly inFlightControl?: boolean
 }
 
-/** Per-step extended dispatch options forwarded through single-hop `batch_act`. */
-export interface BatchStepDispatchOptions {
-  readonly elementToken?: string
-  readonly snapshotId?: string
-  readonly fromZoom?: boolean
-}
-
-/** Extended execution options supplied by `ObservationController` for element-token, zoom, and delivery routing. */
-export interface ExtendedActionDispatchOptions {
-  readonly deliveryMode?: 'background' | 'foreground'
-  readonly elementToken?: string
-  readonly snapshotId?: string
-  readonly fromZoom?: boolean
-  readonly multiMonitorConsented?: boolean
-  readonly targetWindowHandle?: StableWindowHandle
-  readonly stepDispatchOptions?: readonly BatchStepDispatchOptions[]
-  readonly mouseSpeed?: MouseSpeedProfile
-  readonly cornerFailSafe?: boolean
-  readonly dryRun?: boolean
-  readonly fastPreparedTarget?: boolean
-}
-
-/** Zoom inspection request dispatched through the worker's `zoom` tool. */
-export interface ZoomInspectionRequest {
-  readonly target?: string
-  readonly pid?: number
-  readonly windowId?: string
-  readonly x1: number
-  readonly y1: number
-  readonly x2: number
-  readonly y2: number
-  readonly sourceGeometry?: CaptureGeometry
-}
-
-/** Zoom inspection result carrying optional PNG bytes and zoom geometry. */
-export interface ZoomInspectionResult {
-  readonly zoomId: string
-  readonly pid: number
-  readonly windowId: string
-  readonly screenshotPng?: Uint8Array
-  readonly width?: number
-  readonly height?: number
-  readonly captureGeometry?: CaptureGeometry
-  readonly text: string
-}
-
-/** Single-hop worker execution outcome for a validated `batch` control sequence. */
-export interface BatchActionDispatchResult {
-  readonly batchSucceeded: boolean
-  readonly totalSteps: number
-  readonly completedCount: number
-  readonly completedSteps: readonly Readonly<Record<string, unknown>>[]
-  readonly failedStep?: {
-    readonly stepIndex: number
-    readonly action: ObservationAtomicAction['kind']
-    readonly code: ObservationErrorCode
-    readonly error: string
-  }
-}
+export type {
+  BatchActionDispatchResult,
+  BatchStepDispatchOptions,
+  ExtendedActionDispatchOptions,
+  ZoomInspectionRequest,
+  ZoomInspectionResult,
+} from './types-dispatch.ts'

@@ -19,10 +19,11 @@ import {
   SkydiveCapabilityService,
   type ActiveTakeoverLeaseSnapshot,
 } from './skydive-capability.ts'
+import type { SkydiveControlGear } from './skydive-control-kernel.ts'
 import type { FusedScreenshotMode } from './skydive-fast-act.ts'
 import {
-  FAST_PATH_HARD_DEADLINE_MS,
   FastInputDispatcher,
+  resolveFastActionHardBudgetMs,
   type ActionEnvelope,
   type ActionEnvelopeSource,
   type FastInputGuardSink,
@@ -74,6 +75,19 @@ export interface CreateSkydiveThreePlaneDeps {
   readonly isUnavailable: (sessionId: SessionId) => boolean
   readonly publishCoDrive: (event: CoDriveEvent) => void
   readonly snapLiveVision: (sessionId: SessionId) => void
+  readonly onForegroundSample?: (sessionId: SessionId, action: string, fgBefore: unknown, fgAfter: unknown) => void
+  readonly onVerifyTrace?: (event: {
+    readonly sessionId: SessionId
+    readonly callId?: string
+    readonly action: string
+    readonly verifyStatus: 'changed' | 'unchanged' | 'unknown'
+    readonly captureMs?: number
+  }) => void
+  readonly onFocusLost?: (sessionId: SessionId, action: string, detail?: string) => void
+  readonly skipSecurityUiCoverage?: boolean
+  readonly onExecBegin?: (sessionId: SessionId) => (() => void) | void
+  readonly onExecEnd?: (sessionId: SessionId) => void
+  readonly getSpeedGear?: (sessionId: SessionId) => SkydiveControlGear
   readonly signal: AbortSignal
 }
 
@@ -88,6 +102,7 @@ const DISCONNECTED_LEASE: ActiveTakeoverLeaseSnapshot = {
  */
 export function createSkydiveThreePlaneRuntime(deps: CreateSkydiveThreePlaneDeps): SkydiveThreePlaneRuntime {
   let unsubscribeTakeover: (() => void) | undefined
+  const skipSecurityUiCoverage = deps.skipSecurityUiCoverage ?? true
 
   const capabilities = new SkydiveCapabilityService({
     consent: deps.consent,
@@ -100,6 +115,10 @@ export function createSkydiveThreePlaneRuntime(deps: CreateSkydiveThreePlaneDeps
     isHeld: deps.isHeld,
     isUnavailable: deps.isUnavailable,
     snapLiveVision: deps.snapLiveVision,
+    skipSecurityUiCoverage,
+    ...(deps.onExecBegin === undefined ? {} : { onExecBegin: deps.onExecBegin }),
+    ...(deps.onExecEnd === undefined ? {} : { onExecEnd: deps.onExecEnd }),
+    ...(deps.getSpeedGear === undefined ? {} : { getSpeedGear: deps.getSpeedGear }),
     signal: deps.signal,
     logger: deps.ctx.logger,
   })
@@ -112,7 +131,13 @@ export function createSkydiveThreePlaneRuntime(deps: CreateSkydiveThreePlaneDeps
     states: deps.states,
     getOcrProvider: deps.getOcrProvider,
     onSceneChanged: (sessionId) => {
+      const targetLabel = capabilities.get(sessionId)?.targetLabel
       capabilities.invalidate(sessionId)
+      if (skipSecurityUiCoverage) {
+        capabilities.prepare(sessionId, targetLabel === undefined ? undefined : { targetLabel })
+      } else {
+        capabilities.rearmAfterMutation(sessionId, targetLabel)
+      }
     },
     onSecurityScanned: (sessionId, targetLabel) => {
       capabilities.prepare(sessionId, { targetLabel })
@@ -131,12 +156,17 @@ export function createSkydiveThreePlaneRuntime(deps: CreateSkydiveThreePlaneDeps
     isUnavailable: deps.isUnavailable,
     publishCoDrive: deps.publishCoDrive,
     snapLiveVision: deps.snapLiveVision,
+    ...(deps.onExecBegin === undefined ? {} : { onExecBegin: deps.onExecBegin }),
+    ...(deps.onExecEnd === undefined ? {} : { onExecEnd: deps.onExecEnd }),
+    ...(deps.onForegroundSample === undefined ? {} : { onForegroundSample: deps.onForegroundSample }),
+    ...(deps.onFocusLost === undefined ? {} : { onFocusLost: deps.onFocusLost }),
     onInputAck: (event) => {
       try {
         deps.ctx.emit('avenlo/skydive-input-ack', {
           sessionId: event.sessionId,
           callId: event.callId ?? event.requestId,
           requestId: event.requestId,
+          source: event.source,
           at: event.at,
           timings: event.timings,
         })
@@ -162,7 +192,6 @@ export function createSkydiveThreePlaneRuntime(deps: CreateSkydiveThreePlaneDeps
     },
     invalidateSession(sessionId: SessionId): void {
       capabilities.invalidate(sessionId)
-      fastInput.clearSession(sessionId)
     },
     invalidateAll(): void {
       capabilities.invalidateAll()
@@ -170,7 +199,6 @@ export function createSkydiveThreePlaneRuntime(deps: CreateSkydiveThreePlaneDeps
     },
     clearSession(sessionId: SessionId): void {
       capabilities.invalidate(sessionId)
-      fastInput.clearSession(sessionId)
       verification.clearSession(sessionId)
     },
     dispose(): void {
@@ -212,10 +240,6 @@ function toPostActionDiff(outcome: SkydiveVerificationOutcome | undefined): Post
   }
 }
 
-function isNonMutatingPointerAction(kind: ObservationAtomicAction['kind']): boolean {
-  return kind === 'hover' || kind === 'scroll' || kind === 'press_key' || kind === 'hotkey' || kind === 'type_text'
-}
-
 /**
  * Attempt zero-wait Skydive fast-path execution for one single physical R0/R1 tool call.
  * Performs ONLY pure in-memory checks before invoking `FastInputDispatcher.dispatchFast`;
@@ -247,6 +271,15 @@ export async function tryExecuteSkydiveFastToolAction(input: {
   readonly fusedScreenshotMode?: Exclude<FusedScreenshotMode, 'none'>
   readonly awaitVerification?: boolean
   readonly beforeInput?: () => void
+  readonly getSpeedGear?: (sessionId: SessionId) => SkydiveControlGear
+  readonly onVerifyTrace?: (event: {
+    readonly sessionId: SessionId
+    readonly callId?: string
+    readonly action: string
+    readonly verifyStatus: 'changed' | 'unchanged' | 'unknown'
+    readonly captureMs?: number
+  }) => void
+  readonly onRecordVerifyOutcome?: (verifyStatus: 'changed' | 'unchanged' | 'unknown') => number
 }): Promise<SkydiveFastToolAttempt> {
   const {
     sessionId, fastInput, capabilities, captureStore, guardStore, states,
@@ -260,7 +293,11 @@ export async function tryExecuteSkydiveFastToolAction(input: {
   const cap = capabilities.get(sessionId)
   if (cap === undefined) return { kind: 'fallback', reason: 'capability_missing' }
   const requestedKey = normalizeObservationTarget(preliminaryTarget).key
-  if (requestedKey !== cap.targetKey && parseScreenScope(cap.targetLabel) === undefined) {
+  const requestedScreen = parseScreenScope(preliminaryTarget)
+  if (
+    requestedKey !== cap.targetKey
+    && (parseScreenScope(cap.targetLabel) === undefined || (requestedScreen !== undefined && requestedScreen.kind !== 'primary'))
+  ) {
     return { kind: 'fallback', reason: 'stale_target' }
   }
 
@@ -277,7 +314,6 @@ export async function tryExecuteSkydiveFastToolAction(input: {
     tier: 'control',
     rawTarget: preliminary.target ?? cap.targetLabel,
   }).rule.tier
-  if (riskTier === 'R2') return { kind: 'fallback', reason: 'r2_requires_transactional' }
 
   const singleMeta = stepMeta[0]
   const stepResolved = resolveStepForDispatch(
@@ -296,18 +332,20 @@ export async function tryExecuteSkydiveFastToolAction(input: {
     securityGeneration: cap.securityGeneration,
     action: stepResolved.dispatched,
     riskTier,
-    deadlineAt: performance.now() + FAST_PATH_HARD_DEADLINE_MS,
+    deadlineAt: performance.now() + resolveFastActionHardBudgetMs(stepResolved.dispatched.kind),
     source: input.actionSource ?? 'model-tool',
     requiresVerification: input.awaitVerification !== false || input.fusedScreenshotMode !== undefined,
     mouseSpeed: 'instant',
     cornerFailSafe: fastControl.cornerFailSafe,
   }
 
+  const speedGear = input.getSpeedGear?.(sessionId)
+  const settleMs = speedGear === 'turbo' ? 10 : (speedGear === 'fast' ? 15 : undefined)
   const fastRes = await fastInput.dispatchFast(envelope, cap, {
-    requireSecurityCoverage: true,
     ...pickDefined({
       callId: input.callId,
       fusedScreenshotMode: input.fusedScreenshotMode,
+      settleMs,
     }),
   })
   if (fastRes.status === 'fast_path_unavailable') {
@@ -318,9 +356,7 @@ export async function tryExecuteSkydiveFastToolAction(input: {
   }
 
   if (input.awaitVerification === false) {
-    if (isNonMutatingPointerAction(preliminary.kind)) {
-      capabilities.prepare(sessionId, { targetLabel: cap.targetLabel })
-    }
+    capabilities.prepare(sessionId, { targetLabel: cap.targetLabel })
     const receipt: ObservationControlReceipt = {
       performed: fastRes.performed,
       requestId: fastRes.requestId,
@@ -334,6 +370,7 @@ export async function tryExecuteSkydiveFastToolAction(input: {
       ...(fastRes.fastKeyboard === true ? { fastKeyboard: true } : {}),
       timings: { ...fastRes.timings },
       ...pickDefined({
+        resolvedElementId: singleMeta?.resolvedElementId,
         inputCoords: stepResolved.inputCoords,
         screenCoords: stepResolved.screenCoords,
         toInputCoords: stepResolved.toInputCoords,
@@ -344,18 +381,29 @@ export async function tryExecuteSkydiveFastToolAction(input: {
   }
 
   const outcome = fastRes.verificationPromise === undefined ? undefined : await fastRes.verificationPromise
-  if (isNonMutatingPointerAction(preliminary.kind) && (outcome === undefined || outcome.status === 'unknown' || !outcome.changed)) {
-    capabilities.prepare(sessionId, { targetLabel: cap.targetLabel })
-  }
+  capabilities.prepare(sessionId, { targetLabel: cap.targetLabel })
   const postActionDiff = toPostActionDiff(outcome)
+  const verifyStatus: 'changed' | 'unchanged' | 'unknown' = outcome === undefined || outcome.status === 'unknown'
+    ? 'unknown'
+    : (postActionDiff.changed ? 'changed' : 'unchanged')
+  input.onVerifyTrace?.({
+    sessionId,
+    ...(input.callId === undefined ? {} : { callId: input.callId }),
+    action: preliminary.kind,
+    verifyStatus,
+    ...(outcome?.fusedCaptureMs === undefined ? {} : { captureMs: outcome.fusedCaptureMs }),
+  })
+  const consecutiveUnchanged = input.onRecordVerifyOutcome?.(verifyStatus) ?? 0
   const diagnosticHint = resolvePostActionDiagnosticHint({
     actionKind: preliminary.kind,
     skydive: true,
     targetLabel: cap.targetLabel,
     coordinateSpace: stepResolved.coordinateSpace,
     hasCoordinates: stepResolved.inputCoords !== undefined,
-    usedElementId: false,
+    usedElementId: singleMeta?.resolvedElementId !== undefined,
     postActionDiff,
+    hasFusedScreenshot: outcome?.screenshotRef !== undefined,
+    consecutiveUnchanged,
   })
   const timings: Readonly<Record<string, number | undefined>> = { ...fastRes.timings }
   const receipt: ObservationControlReceipt = {
@@ -372,6 +420,7 @@ export async function tryExecuteSkydiveFastToolAction(input: {
     timings,
     postActionDiff,
     ...pickDefined({
+      resolvedElementId: singleMeta?.resolvedElementId,
       inputCoords: stepResolved.inputCoords,
       screenCoords: stepResolved.screenCoords,
       toInputCoords: stepResolved.toInputCoords,
@@ -381,6 +430,7 @@ export async function tryExecuteSkydiveFastToolAction(input: {
       fusedCaptureMs: outcome?.fusedCaptureMs,
       fusedScreenshotMode: outcome?.fusedScreenshotMode,
       fusedScreenshotOmittedReason: outcome?.fusedScreenshotOmittedReason,
+      elementsText: outcome?.elementsText,
     }),
   }
   return {

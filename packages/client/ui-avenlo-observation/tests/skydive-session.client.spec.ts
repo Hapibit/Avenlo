@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { createControlChannel, createSkydiveSessionActions, resolveMainSessionId } from '../src/client/skydive-session.ts'
-import { watchSkydivePreview } from '../src/client/skydive-preview.ts'
+import { createSkydiveVoicePreviewSource, watchSkydivePreview } from '../src/client/skydive-preview.ts'
 
 function events() {
   const listeners = new Set<() => void>()
@@ -99,7 +99,105 @@ it('restores only an open control attempt on subscription or reconnect and conti
   a.replace(start, control, delta('旧任务'), { type: 'turn/end' }, start, delta('普通会话'))
   a.replace(start, control, ...Array.from({ length: 520 }, () => delta('过长')))
   expect(preview).not.toHaveBeenCalled()
+  // P2: restore() also restores active tool/call caption, clears on matching tool/result, and ignores cross-turn tools.
+  const toolCall = { type: 'tool/call', seq: 11, data: { name: 'avenlo_observe_act', callId: 'c11', turn: 3 } }
+  const toolResult = { type: 'tool/result', seq: 12, sourceEventSeqs: [11], data: { turn: 3, message: { toolCallId: 'c11', source: { callId: 'c11' } } } }
+  const otherTurnTool = { type: 'tool/call', seq: 13, data: { name: 'avenlo_observe_screen', callId: 'c13', turn: 2 } }
+  a.replace(start, control, toolCall)
+  expect(preview).toHaveBeenLastCalledWith('Controlling')
+  a.replace(start, control, toolCall, otherTurnTool)
+  expect(preview).toHaveBeenLastCalledWith('Controlling')
+  a.replace(start, control, toolCall, toolResult)
+  expect(preview).toHaveBeenLastCalledWith('')
   stop()
+})
+
+it('P1-5: createSkydiveVoicePreviewSource preserves tool caption on passive clear and cancels on working->muted transition even when transcript was already undefined or still populated', () => {
+  vi.useFakeTimers()
+  try {
+    const { ctx, a } = fixture()
+    const preview = vi.fn()
+    let emitPhase!: (phase: string) => void
+    let sessionView: { skydiveActive?: boolean; snapshot?: unknown } = { skydiveActive: true, snapshot: {} }
+    const source = createSkydiveVoicePreviewSource(
+      (listener) => { emitPhase = listener; return () => {} },
+      () => sessionView,
+    )
+    const stop = watchSkydivePreview(ctx, 'a', preview, source, { viewing: 'Viewing', controlling: 'Controlling' })
+
+    // 1. working with transcript -> passive clear (transcript=undefined, phase=working) keeps tool caption -> muted cancels!
+    a.append({ type: 'turn/start', data: { turn: 1 } })
+    a.append({ type: 'user/message', data: { source: { kind: 'avenlo-voice', skydive: true } } })
+    sessionView = { skydiveActive: true, snapshot: { transcript: { text: '打开设置', role: 'user', final: true } } }
+    emitPhase('working')
+    a.append({ type: 'tool/call', seq: 1, data: { name: 'avenlo_observe_act', callId: 'c1', turn: 1 } })
+    vi.advanceTimersByTime(50)
+    expect(preview).toHaveBeenLastCalledWith('Controlling')
+
+    sessionView = { skydiveActive: true, snapshot: {} }
+    emitPhase('working')
+    vi.advanceTimersByTime(50)
+    a.append({ type: 'tool/call', seq: 2, data: { name: 'avenlo_observe_screen', callId: 'c2', turn: 1 } })
+    vi.advanceTimersByTime(50)
+    expect(preview).toHaveBeenLastCalledWith('Viewing')
+
+    // Transition working -> muted while transcript is STILL undefined must emit cancelled=true!
+    emitPhase('muted')
+    preview.mockClear()
+    a.append({ type: 'tool/call', seq: 3, data: { name: 'avenlo_observe_act', callId: 'c3', turn: 1 } })
+    vi.advanceTimersByTime(50)
+    expect(preview).not.toHaveBeenCalled()
+
+    // 2. New turn where snapshot.transcript is STILL populated when phase transitions directly to muted -> must cancel!
+    emitPhase('listening')
+    a.append({ type: 'turn/start', data: { turn: 2 } })
+    a.append({ type: 'user/message', data: { source: { kind: 'avenlo-voice', skydive: true } } })
+    sessionView = { skydiveActive: true, snapshot: { transcript: { text: '关闭窗口', role: 'user', final: true } } }
+    emitPhase('working')
+    a.append({ type: 'tool/call', seq: 4, data: { name: 'avenlo_observe_act', callId: 'c4', turn: 2 } })
+    vi.advanceTimersByTime(50)
+    expect(preview).toHaveBeenLastCalledWith('Controlling')
+
+    emitPhase('muted')
+    preview.mockClear()
+    a.append({ type: 'tool/call', seq: 5, data: { name: 'avenlo_observe_screen', callId: 'c5', turn: 2 } })
+    vi.advanceTimersByTime(50)
+    expect(preview).not.toHaveBeenCalled()
+    stop()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('P1-5: passive empty voice transcript clear does not falsely cancel active tool captions, while explicit cancelled=true does', () => {
+  vi.useFakeTimers()
+  try {
+    const { ctx, a } = fixture()
+    const preview = vi.fn()
+    let notifyVoice!: (text: string, role: 'assistant' | 'user', final: boolean, cancelled?: boolean) => void
+    const stop = watchSkydivePreview(ctx, 'a', preview, (cb) => { notifyVoice = cb; return () => {} }, { viewing: 'Viewing', controlling: 'Controlling' })
+    a.append({ type: 'turn/start', data: { turn: 1 } })
+    a.append({ type: 'user/message', data: { source: { kind: 'avenlo-voice', skydive: true } } })
+    a.append({ type: 'tool/call', seq: 1, data: { name: 'avenlo_observe_screen', callId: 'c1' } })
+    expect(preview).toHaveBeenLastCalledWith('Viewing')
+
+    // Passive clear (transcript === undefined during active call, cancelled = false) MUST NOT cancel command caption stream.
+    notifyVoice('', 'user', true, false)
+    vi.advanceTimersByTime(50)
+    a.append({ type: 'tool/call', seq: 2, data: { name: 'avenlo_observe_act', callId: 'c2' } })
+    vi.advanceTimersByTime(50)
+    expect(preview).toHaveBeenLastCalledWith('Controlling')
+
+    // Explicit cancellation (muted/error/idle, cancelled = true) MUST cancel command caption stream cleanly.
+    notifyVoice('', 'user', true, true)
+    preview.mockClear()
+    a.append({ type: 'tool/call', seq: 3, data: { name: 'avenlo_observe_screen', callId: 'c3' } })
+    vi.advanceTimersByTime(50)
+    expect(preview).not.toHaveBeenCalled()
+    stop()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 function fixture() {

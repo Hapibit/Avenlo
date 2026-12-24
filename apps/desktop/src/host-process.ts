@@ -202,6 +202,7 @@ export class DesktopHostProcess {
         ...this.environment,
         DSH_BUNDLED_PRIMARY_RUNTIME: primaryRuntime,
         AVENLO_BUNDLED_OCR_DIR: bundledOcrDir,
+        AVENLO_DESKTOP_PID: String(process.pid),
       }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })

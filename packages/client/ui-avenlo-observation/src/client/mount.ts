@@ -38,7 +38,7 @@ import type {
 import { SkydiveLauncher } from './SkydiveLauncher.tsx'
 import { desktopBridge } from './skydive-desktop.ts'
 import { createControlChannel, createSkydiveSessionActions } from './skydive-session.ts'
-import { watchSkydivePreview } from './skydive-preview.ts'
+import { createSkydiveVoicePreviewSource, watchSkydivePreview } from './skydive-preview.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -237,7 +237,13 @@ export function createSkydiveVoiceBridge(innerCtx: Context, activeId: () => stri
   const currentSession = (): VoiceSessionView | undefined => {
     const id = activeId()
     const session = id === undefined ? undefined : owner()?.get?.(id)
-    return session?.callOwner && session.callOwner !== 'skydive' ? undefined : session
+    if (session === undefined) return undefined
+    const snap = isPlainRecord(session.snapshot) ? session.snapshot : undefined
+    const phase = typeof snap?.phase === 'string' ? snap.phase : 'idle'
+    if (phase !== 'idle') return session.callOwner && session.callOwner !== 'skydive' ? undefined : session
+    const errorOwner = typeof snap?.errorOwner === 'string' ? snap.errorOwner : undefined
+    if (errorOwner !== undefined) return errorOwner === 'skydive' ? session : undefined
+    return session.callOwner && session.callOwner !== 'skydive' ? undefined : session
   }
   const read = () => readVoiceState(currentSession()?.snapshot)
   const publish = (): void => {
@@ -638,20 +644,10 @@ function registerObservationUi(innerCtx: Context): void {
     },
     releaseControl: channel.release,
     detachControl: stopDetached,
-    watchPreview: (id, listener) => watchSkydivePreview(innerCtx, id, listener, (notify) => {
-      let previous: unknown
-      return voice.subscribe((phase) => {
-        const session = (innerCtx.get('avenloVoice') as VoiceOwnerView | undefined)?.get?.(id)
-        const transcript = phase !== 'error' && phase !== 'idle' && session?.skydiveActive && isPlainRecord(session.snapshot)
-          ? session.snapshot.transcript : undefined
-        if (previous === transcript) return
-        previous = transcript
-        if (isPlainRecord(transcript) && typeof transcript.text === 'string'
-          && (transcript.role === 'assistant' || transcript.role === 'user')) {
-          notify(transcript.text, transcript.role, transcript.final === true)
-        } else notify('', 'user', true)
-      })
-    }, {
+    watchPreview: (id, listener) => watchSkydivePreview(innerCtx, id, listener, createSkydiveVoicePreviewSource(
+      voice.subscribe,
+      () => (innerCtx.get('avenloVoice') as VoiceOwnerView | undefined)?.get?.(id),
+    ), {
       viewing: t('skydiveViewing'), controlling: t('skydiveControlling'),
       preparing: { viewing: t('skydivePreparingView'), controlling: t('skydivePreparingControl') },
     }),

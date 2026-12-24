@@ -46,14 +46,6 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 40; i += 1) await Promise.resolve()
 }
 
-function spyConsoleLogs(): string[] {
-  const logs: string[] = []
-  vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
-    logs.push(args.map(item => String(item)).join(' '))
-  })
-  return logs
-}
-
 async function createMockAliyunServer() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await new Promise<void>((resolve, reject) => {
@@ -134,9 +126,10 @@ const MARKED_SEARCH_REPLY = `<spoken>谷歌目前发布的主力模型有 Gemini
 describe('R8 search repetition, gating, spoken distillation, and desensitized telemetry', () => {
   it('dispatches Omni search immediately on final ASR, blocks early speech, speaks summary once, and logs trace', async () => {
     const server = await createMockAliyunServer()
-    const logs = spyConsoleLogs()
+    const emittedTraceEvents: Array<{ stage: string; detail?: string; ts: number }> = []
 
     const built = createTestAgent('search-omni-session')
+    built.ctx.on('avenlo/skydive-trace', (ev) => { emittedTraceEvents.push(ev) })
     const provider = new AliyunVoiceProvider({
       DASHSCOPE_API_KEY: 'test-secret-key-value',
       DASHSCOPE_BASE_URL: server.url,
@@ -169,12 +162,14 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-early',
       call_id: 'call-dup-1',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     server.send({
       type: 'response.function_call_arguments.done',
       response_id: 'resp-early-repeat',
       call_id: 'call-dup-2',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await new Promise(resolve => setTimeout(resolve, 30))
@@ -280,11 +275,11 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
     expect(audio.frames.some(frame => typeof frame === 'string' && frame.includes('playback-trace'))).toBe(true)
 
     // 7. Desensitized trace records correlated call + turn milestones without leaking speech/URLs/secrets.
-    const traceLines = logs.filter(line => line.includes('[avenlo-voice] trace'))
-    const joinedTrace = traceLines.join('\n')
-    for (const stage of ['speech_stopped', 'asr_final', 'session_claimed', 'tools_done', 'summary_ready', 'first_pcm']) {
-      expect(joinedTrace).toContain(`stage=${stage}`)
+    const emittedStages = new Set(emittedTraceEvents.map(ev => ev.stage))
+    for (const stage of ['speech_stopped', 'asr_final', 'turn_end']) {
+      expect(emittedStages.has(stage)).toBe(true)
     }
+    const joinedTrace = JSON.stringify(emittedTraceEvents)
     expect(joinedTrace).not.toContain('查一下谷歌最新的模型')
     expect(joinedTrace).not.toContain('Gemini 2.5 Pro')
     expect(joinedTrace).not.toContain('https://')
@@ -364,8 +359,6 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
   })
 
   it('speaks committed ordinary and tool-backed replies once', async () => {
-    const logs = spyConsoleLogs()
-
     const built = createTestAgent('owned-voice-session')
     let events: VoiceProviderEvents | undefined
     const speak = vi.fn(async (_text: string, _id: string) => {})
@@ -399,6 +392,8 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
     if (!events?.onFinalTranscript) throw new Error('expected onFinalTranscript')
 
     const ui: LiveUiEvent[] = []
+    const emittedTraceEvents: Array<{ stage: string; detail?: string; ts: number }> = []
+    built.ctx.on('avenlo/skydive-trace', (ev) => { emittedTraceEvents.push(ev) })
     call.subscribe(event => ui.push(event))
 
     // A question about the term “搜索” uses the same committed reply path.
@@ -587,8 +582,7 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
     expect(spokenPayload).not.toContain('https://')
     expect(spokenPayload).not.toContain('###')
     expect(spokenPayload).not.toContain('| --- |')
-    expect(logs.some(line => line.includes('stage=tools_done'))).toBe(true)
-    expect(logs.some(line => line.includes('stage=summary_ready'))).toBe(true)
+    expect(emittedTraceEvents.some(ev => ev.stage === 'turn_end')).toBe(true)
   })
 
   it('includes spoken-first summary guidance in prompts', () => {
@@ -621,6 +615,7 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-tool-first',
       call_id: 'call-tool-first',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await waitFor(() => (built.followup.mock.calls.length === 1 ? true : undefined))
@@ -642,6 +637,7 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-tool-first',
       call_id: 'call-tool-first',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await new Promise(resolve => setTimeout(resolve, 30))
@@ -761,6 +757,7 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
       type: 'response.function_call_arguments.done',
       response_id: 'resp-late-stopped',
       call_id: 'late-repeated-search',
+      name: 'voice_delegate_task',
       arguments: JSON.stringify({ text: '查一下谷歌最新的模型' }),
     })
     await new Promise(resolve => setTimeout(resolve, 35))
@@ -909,7 +906,6 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
     { kind: 'code', text: `\`\`\`javascript\n${'console.log("detailed result")\n'.repeat(20)}\`\`\``, spoken: undefined },
     { kind: 'details', text: `### 明细\n${'- 单项来源与详情\n'.repeat(20).trimEnd()}`, spoken: undefined },
   ])('applies the spoken-answer contract to $kind content in AgentLoop', async ({ text, spoken: expectedSpeech }) => {
-    const logs = spyConsoleLogs()
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
     await ctx.plugin(PluginState)
@@ -991,6 +987,8 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
     cleanups.push(() => call.close())
     if (!providerEvents?.onFinalTranscript) throw new Error('expected provider onFinalTranscript')
     const ui: LiveUiEvent[] = []
+    const emittedTraceEvents: Array<{ stage: string; detail?: string; ts: number }> = []
+    ctx.on('avenlo/skydive-trace', (ev) => { emittedTraceEvents.push(ev) })
     call.subscribe(event => ui.push(event))
 
     providerEvents.onEvent({ type: 'session.started', session: { id: 'loop-call-1' } })
@@ -1018,11 +1016,11 @@ describe('R8 search repetition, gating, spoken distillation, and desensitized te
     expect(finalTranscript?.type === 'transcript' ? finalTranscript.transcript?.text : '').toBe(expectedDisplayText)
     expect(agent.session.deriveMessages().flatMap(message => message.role === 'assistant'
       ? message.content.flatMap(block => block.type === 'text' ? [block.text] : []) : [])).toContain(text)
-    // 3. When sessionOwned has no speech_stopped event, asr_final log explicitly marks missing=speech_stopped + wallclock ts.
-    const asrLog = logs.find(line => line.includes('[avenlo-voice] trace') && line.includes('stage=asr_final'))
-    expect(asrLog).toBeDefined()
-    expect(asrLog).toContain('missing=speech_stopped')
-    expect(asrLog).toContain('ts=')
+    // 3. When sessionOwned has no speech_stopped event, asr_final trace explicitly marks missing=speech_stopped + wallclock ts.
+    const asrTrace = emittedTraceEvents.find(ev => ev.stage === 'asr_final')
+    expect(asrTrace).toBeDefined()
+    expect(asrTrace?.detail).toContain('missing=speech_stopped')
+    expect(typeof asrTrace?.ts).toBe('number')
   })
 
   it('keeps long unmarked answers silent and speaks marked answers after text-then-tool turns', async () => {

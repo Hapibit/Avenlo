@@ -14,7 +14,6 @@ import { startPetAsrStreamRecorder } from '../src/client/pet-asr-stream.ts'
 import { createWebPetVoicePackPlayer } from '../src/client/web-pet-voice-pack.ts'
 import { createBrowserPetCarrier } from '../src/client/web-pet-carrier.ts'
 import { clearStageTilt, startStageSquash } from '../src/client/web-pet-carrier-motion.ts'
-import type { PetSlotState } from '../src/client/web-pet-carrier-assets.ts'
 import { petFixture } from './fixture.ts'
 
 async function flush(turns = 30): Promise<void> {
@@ -542,7 +541,7 @@ describe('poteto-v2 client pet regressions', () => {
       value: vi.fn((keyframes: Keyframe[]) => {
         const anim = { keyframes, cancel: vi.fn() }
         createdAnimations.push(anim)
-        return anim as unknown as Animation
+        return anim as never
       }),
     })
 
@@ -551,7 +550,7 @@ describe('poteto-v2 client pet regressions', () => {
       stage,
       squashAnimation: undefined,
       squashTimer: undefined,
-    } as unknown as PetSlotState
+    } as never
 
     stage.style.transformOrigin = '50% 20%'
     stage.style.transform = 'rotateZ(12.50deg)'
@@ -755,7 +754,7 @@ describe('poteto-v2 client pet regressions', () => {
     ])
     expect(outcome).not.toBe('TIMED_OUT_HANG')
     // Late mic resolution still cleans up tracks!
-    resolvePendingMic({ getTracks: () => [{ stop: lateTrackStop }] } as unknown as MediaStream)
+    resolvePendingMic({ getTracks: () => [{ stop: lateTrackStop }] } as never)
     await flush()
     expect(lateTrackStop).toHaveBeenCalledTimes(1)
 
@@ -997,5 +996,98 @@ describe('poteto-v2 client pet regressions', () => {
     nowMs = 1050
     expect(player.play('tap')).toBe(true)
     player.dispose()
+  })
+
+  it('pet-asr-stream rejects immediately when server error arrives during the 50ms AudioWorklet flush window', async () => {
+    vi.stubGlobal('__DSH_TRANSPORT__', { streamBaseUrl: 'http://127.0.0.1:4321/' })
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })) },
+    })
+
+    let fakePort: { onmessage: ((ev: MessageEvent) => void) | null; postMessage: (msg: unknown) => void; close: () => void } | undefined
+    const wsInstances: TestWorkletWs[] = []
+
+    class TestWorkletWs extends EventTarget {
+      static readonly CONNECTING = 0
+      static readonly OPEN = 1
+      static readonly CLOSING = 2
+      static readonly CLOSED = 3
+      readonly CONNECTING = 0
+      readonly OPEN = 1
+      readonly CLOSING = 2
+      readonly CLOSED = 3
+      readyState = 1
+      binaryType = 'blob'
+      close = vi.fn(() => { this.readyState = 3 })
+      send = vi.fn()
+      constructor() {
+        super()
+        queueMicrotask(() => {
+          this.dispatchEvent(new Event('open'))
+          this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'ready' }) }))
+        })
+      }
+    }
+
+    class WorkletAudioContext {
+      state: AudioContextState = 'running'
+      sampleRate = 16_000
+      destination = {}
+      audioWorklet = { addModule: vi.fn(async () => {}) }
+      resume = vi.fn(async () => {})
+      close = vi.fn(async () => { this.state = 'closed' })
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }))
+      createGain = vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }))
+    }
+
+    class FakeWorkletNode {
+      port = {
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        postMessage: (msg: unknown) => {
+          if (msg === 'flush') {
+            // Simulate server error arriving while awaiting worklet 'flushed' reply.
+            wsInstances[0]?.dispatchEvent(new MessageEvent('message', {
+              data: JSON.stringify({ type: 'error', message: 'upstream ASR boom' }),
+            }))
+            queueMicrotask(() => {
+              this.port.onmessage?.(new MessageEvent('message', { data: 'flushed' }))
+            })
+          }
+        },
+        close: vi.fn(),
+      }
+      connect = vi.fn()
+      disconnect = vi.fn()
+      constructor() {
+        fakePort = this.port
+      }
+    }
+
+    vi.stubGlobal('URL', Object.assign(URL, {
+      createObjectURL: vi.fn(() => 'blob:mock-worklet'),
+      revokeObjectURL: vi.fn(),
+    }))
+    vi.stubGlobal('AudioContext', WorkletAudioContext)
+    vi.stubGlobal('AudioWorkletNode', FakeWorkletNode)
+    vi.stubGlobal('WebSocket', new Proxy(TestWorkletWs, {
+      construct(target, args, newTarget) {
+        const instance = Reflect.construct(target, args, newTarget) as TestWorkletWs
+        wsInstances.push(instance)
+        return instance
+      },
+    }))
+
+    const rec = await startPetAsrStreamRecorder()
+    expect(fakePort).toBeDefined()
+    const outcome = await Promise.race([
+      rec.finish().then(
+        text => ({ ok: true, text }),
+        (err: unknown) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }),
+      ),
+      new Promise<{ ok: false; message: string }>(resolve => setTimeout(() => { resolve({ ok: false, message: 'TIMED_OUT_HANG' }) }, 300)),
+    ])
+    expect(outcome).toEqual({ ok: false, message: 'upstream ASR boom' })
+    expect(wsInstances[0]?.send).not.toHaveBeenCalledWith(JSON.stringify({ type: 'finish' }))
   })
 })

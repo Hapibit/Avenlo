@@ -130,7 +130,7 @@ async function createLiveCopilotFixture(options: {
     ...(options.skydive === undefined ? {} : { skydive: options.skydive }),
     ...(options.shareScreen === undefined ? {} : { shareScreen: options.shareScreen }),
   })
-  return { ...built, call, events, speak, sessionId, readScreenFrame }
+  return { ...built, call, events, speak, sessionId, readScreenFrame, registry }
 }
 
 describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot', () => {
@@ -158,9 +158,12 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       f.events.onFinalTranscript?.('u1', '打开浏览器。')
       preview('迟到的识别')
       await flushMicrotasks()
+      expect(f.followup).not.toHaveBeenCalled()
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-u1', name: 'voice_delegate_task', args: '{"text":"打开游览器"}', speechItemId: 'u1' })
+      await flushMicrotasks()
       expect(f.followup).toHaveBeenCalledTimes(1)
       expect(JSON.stringify(f.followup.mock.calls[0])).not.toContain('游览器')
-      expect(captions).toEqual(['user:preview:打开游览器', 'user:preview:打开浏览器', 'user:final:打开浏览器。'])
+      expect(captions.filter(c => c.startsWith('user:'))).toEqual(['user:preview:打开游览器', 'user:preview:打开浏览器', 'user:final:打开浏览器。'])
     } finally {
       unsubscribe()
       await f.call.close()
@@ -213,12 +216,14 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
         type: 'delegation.created',
         item: { type: 'delegation', target: 'client', id: 'late-task', content: [{ type: 'input_text', text: '迟到的提案' }] },
       })
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-first', name: 'voice_delegate_task', args: '{"text":"标注的两列"}', speechItemId: 'first' })
       await flushMicrotasks()
       expect(f.steer).toHaveBeenCalledTimes(1)
       expect(JSON.stringify(f.steer.mock.calls[0])).toContain('只指出表格的第一列')
       expect(JSON.stringify(f.steer.mock.calls[0])).not.toMatch(/标注的两列|重复回包|迟到的提案/u)
       f.events.onEvent({ type: 'user.speech.started', itemId: 'correction' })
       f.events.onFinalTranscript?.('correction', '暂停，先看左侧那一列')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-corr', name: 'voice_delegate_task', args: '{"text":"先看左侧那一列"}', speechItemId: 'correction' })
       await flushMicrotasks()
       expect(f.steer).toHaveBeenCalledTimes(2)
       for (const [message] of f.steer.mock.calls) {
@@ -244,6 +249,7 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       await flushMicrotasks()
       expect(f.followup).not.toHaveBeenCalled()
       f.events.onFinalTranscript?.('new', '查看窗口标题')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-new', name: 'voice_delegate_task', args: '{"text":"查看窗口标题"}', speechItemId: 'new' })
       await flushMicrotasks()
       expect(f.followup).toHaveBeenCalledTimes(1)
     } finally { await f.call.close(); await f.ctx.fiber.dispose() }
@@ -258,9 +264,18 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       })
       try {
         f.events.onFinalTranscript?.('first', '打开表格的筛选菜单')
+        if (skydive) {
+          await f.events.onSkydiveToolCall?.({ callId: 'tc-mark', name: 'voice_delegate_task', args: '{"text":"打开筛选"}', speechItemId: 'first' })
+        }
         await flushMicrotasks()
         expect(f.followup).toHaveBeenCalledTimes(1)
-        expect(f.followup.mock.calls[0]?.[0].source).toEqual(skydive ? { kind: 'avenlo-voice', skydive } : { kind: 'avenlo-voice' })
+        const src = f.followup.mock.calls[0]?.[0].source as Record<string, unknown>
+        if (skydive) {
+          expect(src).toMatchObject({ kind: 'avenlo-voice', skydive })
+          expect(typeof src.traceId).toBe('string')
+        } else {
+          expect(src).toEqual({ kind: 'avenlo-voice' })
+        }
         expect(f.readScreenFrame).toBeUndefined()
       } finally { await f.call.close() }
     }
@@ -521,12 +536,15 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       // 1. Fresh Skydive command captures and attaches primary-screen JPEG right on Turn 1 without touching watch buffers!
       f.events.onEvent({ type: 'user.speech.started', itemId: 'u-init-1' })
       f.events.onFinalTranscript?.('u-init-1', '点击设置')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-init-1', name: 'voice_delegate_task', args: '{"text":"点击设置"}', speechItemId: 'u-init-1' })
       await flushMicrotasks()
       expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(1)
       expect(basePulse.peekWatchFrames).not.toHaveBeenCalled()
       expect(f.followup).toHaveBeenCalledTimes(1)
       const firstMsg = f.followup.mock.calls[0]?.[0] as UserMessage
-      expect(firstMsg.source).toEqual({ kind: 'avenlo-voice', skydive: true })
+      const firstSrc = firstMsg.source as Record<string, unknown>
+      expect(firstSrc).toMatchObject({ kind: 'avenlo-voice', skydive: true })
+      expect(typeof firstSrc.traceId).toBe('string')
       expect(firstMsg.content.some(block => block.type === 'image')).toBe(true)
       const textBlock = firstMsg.content.find(block => block.type === 'text')
       expect(textBlock?.type === 'text' ? textBlock.text : '').toContain('target="screen" 1280x720')
@@ -534,6 +552,7 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       // 2. If user barges in while captureSkydiveInitialFrame is still in flight, stale utterance is cleanly dropped!
       f.events.onEvent({ type: 'user.speech.started', itemId: 'u-stale-2' })
       f.events.onFinalTranscript?.('u-stale-2', '打开旧页面')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-stale-2', name: 'voice_delegate_task', args: '{"text":"打开旧页面"}', speechItemId: 'u-stale-2' })
       await flushMicrotasks()
       expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(2)
       expect(f.followup).toHaveBeenCalledTimes(1)
@@ -543,6 +562,7 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
       expect(f.followup).toHaveBeenCalledTimes(1)
       gate = Promise.withResolvers<undefined>()
       f.events.onFinalTranscript?.('u-fresh-3', '关闭弹窗')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-fresh-3', name: 'voice_delegate_task', args: '{"text":"关闭弹窗"}', speechItemId: 'u-fresh-3' })
       await flushMicrotasks()
       expect(f.followup).toHaveBeenCalledTimes(2)
       const secondPayload = JSON.stringify(f.followup.mock.calls[1])
@@ -553,6 +573,299 @@ describe('Voice Skydive real-time barge-in halt & automatic live vision co-pilot
     } finally {
       await f.call.close()
       await f.ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps active Skydive command intact on raw VAD, noise, and greeting, and steers cleanly on a real replacement command', async () => {
+    const hostCtx = new Context()
+    const pulse = attachFakeDesktopPulse(hostCtx, { liveVision: true })
+    const f = await createLiveCopilotFixture({ hostCtx, skydive: true, sessionOwned: false })
+    const removeSpy = vi.spyOn(f.agent.inbox, 'remove')
+    try {
+      // Simulate a real AgentLoop moving idle -> running and opening turn 1 when the initial Skydive command is dispatched.
+      f.followup.mockImplementationOnce(() => {
+        f.setStatus('running')
+        f.ctx.emit('session/event', f.session, { type: 'turn/start', seq: SessionSeq(1), time: 2, data: { turn: 1 } })
+      })
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-cmd-1' })
+      f.events.onFinalTranscript?.('u-cmd-1', '打开设置')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-cmd-1', name: 'voice_delegate_task', args: '{"text":"打开设置"}', speechItemId: 'u-cmd-1' })
+      await flushMicrotasks()
+
+      expect(f.followup).toHaveBeenCalledTimes(1)
+      const firstMsg = f.followup.mock.calls[0]?.[0] as UserMessage
+      expect(f.registry.currentSkydiveInstruction(f.sessionId, firstMsg.id)).toBe('打开设置')
+      expect(pulse.interruptForRedirect).not.toHaveBeenCalled()
+
+      // Raw VAD + noise transcript must neither interrupt desktop control nor retire the active command.
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-noise-2' })
+      f.events.onFinalTranscript?.('u-noise-2', '嗯')
+      await flushMicrotasks()
+      expect(pulse.interruptForRedirect).not.toHaveBeenCalled()
+      expect(removeSpy).not.toHaveBeenCalled()
+      expect(f.steer).not.toHaveBeenCalled()
+      expect(f.registry.currentSkydiveInstruction(f.sessionId, firstMsg.id)).toBe('打开设置')
+
+      // Raw VAD + greeting must also leave the active command untouched.
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-greet-3' })
+      f.events.onFinalTranscript?.('u-greet-3', '你好')
+      await flushMicrotasks()
+      expect(pulse.interruptForRedirect).not.toHaveBeenCalled()
+      expect(removeSpy).not.toHaveBeenCalled()
+      expect(f.steer).not.toHaveBeenCalled()
+      expect(f.registry.currentSkydiveInstruction(f.sessionId, firstMsg.id)).toBe('打开设置')
+
+      // A real replacement command interrupts and steers cleanly.
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-replace-4' })
+      f.events.onFinalTranscript?.('u-replace-4', '关闭窗口')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-rep-4', name: 'voice_delegate_task', args: '{"text":"关闭窗口"}', speechItemId: 'u-replace-4' })
+      await flushMicrotasks()
+      expect(f.steer).toHaveBeenCalledTimes(1)
+      const replacementMsg = f.steer.mock.calls[0]?.[0] as UserMessage
+      expect(JSON.stringify(replacementMsg)).toContain('<input>关闭窗口</input>')
+      expect(pulse.interruptForRedirect).toHaveBeenCalledExactlyOnceWith(f.sessionId, 'voice_barge_in')
+      expect(f.registry.currentSkydiveInstruction(f.sessionId, firstMsg.id)).toBeUndefined()
+      expect(f.registry.currentSkydiveInstruction(f.sessionId, replacementMsg.id)).toBe('关闭窗口')
+    } finally {
+      removeSpy.mockRestore()
+      await f.call.close()
+      await f.ctx.fiber.dispose()
+    }
+  })
+
+  it('holds in-flight Skydive command across raw VAD noise and flushes with captured frame once noise clears', async () => {
+    const hostCtx = new Context()
+    const gate = Promise.withResolvers<undefined>()
+    const captureSkydiveInitialFrame = vi.fn(async () => {
+      await gate.promise
+      return {
+        attachment: {
+          attachmentId: 'skydive-noise-hold-1' as Extract<ContentBlock, { type: 'image' }>['attachment']['attachmentId'],
+          mediaType: 'image/jpeg' as const,
+          bytes: 2048,
+          width: 1280,
+          height: 720,
+          name: 'avenlo-skydive-initial.jpg',
+        },
+        target: 'screen' as const,
+        width: 1280,
+        height: 720,
+        activeWindow: { processName: 'msedge.exe', title: 'Settings' },
+        captureMs: 22,
+      }
+    })
+    attachFakeDesktopPulse(hostCtx, { liveVision: true, captureSkydiveInitialFrame })
+
+    const f = await createLiveCopilotFixture({ hostCtx, skydive: true, sessionOwned: false })
+    try {
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-cmd' })
+      f.events.onFinalTranscript?.('u-cmd', '点击设置')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-cmd', name: 'voice_delegate_task', args: '{"text":"点击设置"}', speechItemId: 'u-cmd' })
+      await flushMicrotasks()
+      expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(1)
+      expect(f.followup).not.toHaveBeenCalled()
+
+      // Raw VAD for noise starts before initial frame capture resolves.
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-noise' })
+      gate.resolve(undefined)
+      await flushMicrotasks()
+      // Held while u-noise is still open (not prematurely dispatched and not dropped).
+      expect(f.followup).not.toHaveBeenCalled()
+
+      // Noise transcript closes u-noise and immediately flushes the held command with its captured frame.
+      f.events.onFinalTranscript?.('u-noise', '嗯')
+      await flushMicrotasks()
+      expect(f.followup).toHaveBeenCalledTimes(1)
+      const payload = JSON.stringify(f.followup.mock.calls[0])
+      expect(payload).toContain('<input>点击设置</input>')
+      expect(payload).toContain('skydive-noise-hold-1')
+    } finally {
+      await f.call.close()
+      await f.ctx.fiber.dispose()
+    }
+  })
+
+  it('P1-D: cancels deferred Skydive command on stop reflex even before skydiveCommand is bound', async () => {
+    const hostCtx = new Context()
+    const gate = Promise.withResolvers<undefined>()
+    const captureSkydiveInitialFrame = vi.fn(async () => {
+      await gate.promise
+      return undefined
+    })
+    attachFakeDesktopPulse(hostCtx, { liveVision: true, captureSkydiveInitialFrame })
+
+    const f = await createLiveCopilotFixture({ hostCtx, skydive: true, sessionOwned: false })
+    try {
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-a' })
+      f.events.onFinalTranscript?.('u-a', '点击设置')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-a', name: 'voice_delegate_task', args: '{"text":"点击设置"}', speechItemId: 'u-a' })
+      await flushMicrotasks()
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-b' })
+      gate.resolve(undefined)
+      await flushMicrotasks()
+      expect(f.followup).not.toHaveBeenCalled()
+
+      f.events.onFinalTranscript?.('u-b', '停止')
+      await flushMicrotasks()
+      f.events.onEvent({ type: 'user.speech.started', itemId: 'u-c' })
+      f.events.onFinalTranscript?.('u-c', '嗯')
+      await flushMicrotasks()
+      expect(f.followup).not.toHaveBeenCalled()
+    } finally {
+      await f.call.close()
+      await f.ctx.fiber.dispose()
+    }
+  })
+
+  it('P1-D: cancels deferred Skydive command on buffered replacement with turnSettleMs > 0', async () => {
+    vi.useFakeTimers()
+    const hostCtx = new Context()
+    const gate = Promise.withResolvers<undefined>()
+    const captureSkydiveInitialFrame = vi.fn(async () => {
+      await gate.promise
+      return undefined
+    })
+    attachFakeDesktopPulse(hostCtx, { liveVision: true, captureSkydiveInitialFrame })
+    const built = createTestAgent('skydive-p1d-settle')
+    let events!: VoiceProviderEvents
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async (_input, providerEvents) => {
+        events = providerEvents
+        return {
+          kind: 'aliyun',
+          callId: 'call-p1d-settle',
+          transport: 'aliyun-websocket',
+          sessionOwned: false,
+          speak: vi.fn(async () => {}),
+          connect: async () => {},
+          send: async () => {},
+          sendAudio: async () => {},
+          cancelSpeech: async () => {},
+          close: async () => {},
+        }
+      },
+    }
+    const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, ctx: hostCtx, turnSettleMs: 60 })
+    const call = await registry.start({ sessionId: 'skydive-p1d-settle', skydive: true })
+    try {
+      events.onEvent({ type: 'user.speech.started', itemId: 'u-a' })
+      events.onFinalTranscript?.('u-a', '点击设置')
+      const tcA = events.onSkydiveToolCall?.({ callId: 'tc-pa', name: 'voice_delegate_task', args: '{"text":"点击设置"}', speechItemId: 'u-a' })
+      await vi.advanceTimersByTimeAsync(120)
+      await tcA
+      await flushMicrotasks()
+      expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(1)
+      events.onEvent({ type: 'user.speech.started', itemId: 'u-b' })
+      gate.resolve(undefined)
+      await flushMicrotasks()
+      expect(built.followup).not.toHaveBeenCalled()
+
+      // u-b buffers inside turnSettleMs; u-c noise before settle must never resurrect u-a.
+      events.onFinalTranscript?.('u-b', '关闭窗口')
+      events.onEvent({ type: 'user.speech.started', itemId: 'u-c' })
+      events.onFinalTranscript?.('u-c', '嗯')
+      await flushMicrotasks()
+      expect(built.followup).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(3500)
+      await events.onSkydiveToolCall?.({ callId: 'tc-pb', name: 'voice_delegate_task', args: '{"text":"关闭窗口"}', speechItemId: 'u-b' })
+      await flushMicrotasks()
+      expect(built.followup).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(built.followup.mock.calls[0])).toContain('<input>关闭窗口</input>')
+      expect(JSON.stringify(built.followup.mock.calls[0])).not.toContain('<input>点击设置</input>')
+    } finally {
+      await call.close()
+      await built.ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('P0-3: dispatches merged multi-segment Skydive ASR commands instead of silently dropping them', async () => {
+    vi.useFakeTimers()
+    const hostCtx = new Context()
+    const built = createTestAgent('skydive-p03-merged')
+    let events!: VoiceProviderEvents
+    const provider: VoiceProvider = {
+      kind: 'aliyun',
+      status: async () => ({ kind: 'aliyun', ready: true, hasKey: true, voices: [] }),
+      start: async (_input, providerEvents) => {
+        events = providerEvents
+        return {
+          kind: 'aliyun',
+          callId: 'call-p03-merged',
+          transport: 'aliyun-websocket',
+          sessionOwned: false,
+          speak: vi.fn(async () => {}),
+          connect: async () => {},
+          send: async () => {},
+          sendAudio: async () => {},
+          cancelSpeech: async () => {},
+          close: async () => {},
+        }
+      },
+    }
+    const registry = new LiveCallRegistry(() => built.agent, { aliyun: provider, ctx: hostCtx, turnSettleMs: 60 })
+    const call = await registry.start({ sessionId: 'skydive-p03-merged', skydive: true })
+    try {
+      events.onEvent({ type: 'user.speech.started', itemId: 's1' })
+      events.onSpeechStopped?.('s1')
+      events.onFinalTranscript?.('s1', '打开')
+      events.onEvent({ type: 'user.speech.started', itemId: 's2' })
+      events.onSpeechStopped?.('s2')
+      events.onFinalTranscript?.('s2', '浏览器')
+
+      await vi.advanceTimersByTimeAsync(3500)
+      await events.onSkydiveToolCall?.({ callId: 'tc-m', name: 'voice_delegate_task', args: '{"text":"打开浏览器"}', speechItemId: 's2' })
+      await flushMicrotasks()
+      expect(built.followup).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(built.followup.mock.calls[0])).toContain('<input>打开浏览器</input>')
+    } finally {
+      await call.close()
+      await built.ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('P1-11: flushes deferredAgentDispatch after 350ms grace when follow-up segment stops without a final transcript', async () => {
+    vi.useFakeTimers()
+    const hostCtx = new Context()
+    const gate = Promise.withResolvers<undefined>()
+    const captureSkydiveInitialFrame = vi.fn(async () => {
+      await gate.promise
+      return undefined
+    })
+    attachFakeDesktopPulse(hostCtx, { liveVision: true, captureSkydiveInitialFrame })
+
+    const f = await createLiveCopilotFixture({ hostCtx, skydive: true, sessionOwned: false })
+    try {
+      f.events.onEvent({ type: 'user.speech.started', itemId: 's1' })
+      f.events.onFinalTranscript?.('s1', '点击设置')
+      await f.events.onSkydiveToolCall?.({ callId: 'tc-s1', name: 'voice_delegate_task', args: '{"text":"点击设置"}', speechItemId: 's1' })
+      await flushMicrotasks()
+      expect(captureSkydiveInitialFrame).toHaveBeenCalledTimes(1)
+
+      // Follow-up segment s2 starts before frame capture resolves, holding s1 in deferredAgentDispatch.
+      f.events.onEvent({ type: 'user.speech.started', itemId: 's2' })
+      gate.resolve(undefined)
+      await flushMicrotasks()
+      expect(f.followup).not.toHaveBeenCalled()
+
+      // s2 stops and drops its final transcript -> s1 stays held during grace, then flushes at 350ms.
+      f.events.onSpeechStopped?.('s2')
+      await vi.advanceTimersByTimeAsync(300)
+      await flushMicrotasks()
+      expect(f.followup).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(60)
+      await flushMicrotasks()
+      expect(f.followup).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(f.followup.mock.calls[0])).toContain('<input>点击设置</input>')
+    } finally {
+      await f.call.close()
+      await f.ctx.fiber.dispose()
+      vi.useRealTimers()
     }
   })
 })

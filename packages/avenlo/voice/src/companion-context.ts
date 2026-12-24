@@ -364,6 +364,35 @@ export function renderCompanionContext(ctx: Context, sessionId: string): string 
   return `<companion>\n${body}\nStay in this character. Let the mood colour wording and pace, but NEVER refuse, delay, or shorten a reply because of mood, hunger, thirst, or sleepiness.\n</companion>`
 }
 
+/**
+ * Lightweight persona-only projection for Skydive desktop control: preserves the companion's
+ * name and speaking tone without injecting simulated virtual-cabin routines, vitals, or history.
+ * @param ctx - host context exposing the optional `avenloCompanion` service.
+ * @param sessionId - active session identifier.
+ * @returns compact `<companion>` persona snippet, or empty string when unavailable.
+ */
+export function renderSkydiveCompanionPersona(ctx: Context, sessionId: string): string {
+  let raw: unknown
+  try {
+    const api = typeof ctx.get === 'function' ? ctx.get('avenloCompanion') as CompanionApi | undefined : undefined
+    raw = api?.snapshotFor?.(sessionId) ?? api?.snapshot?.()
+  } catch (error) {
+    logCompanionFallback(ctx, 'renderSkydiveCompanionPersona snapshot skipped', error)
+    return ''
+  }
+  if (asPlainRecord(raw) === undefined) return ''
+  const snapshot = raw as CompanionSnapshotLike
+  const lines: string[] = []
+  const name = clean(snapshot.persona?.name, 80)
+  if (name.length > 0) lines.push(`Name: ${name}`)
+  const description = clean(snapshot.persona?.description, 240)
+  if (description.length > 0) lines.push(`Persona: ${description}`)
+  const style = styleLine(snapshot.persona?.style)
+  if (style.length > 0) lines.push(`Tone: ${style}`)
+  if (lines.length === 0) return ''
+  return `<companion>\n${lines.join('\n')}\nKeep this natural tone when speaking, without mentioning simulated cabin routines.\n</companion>`
+}
+
 interface MemoryContextApi {
   renderForSession?(sessionId: string): string
 }

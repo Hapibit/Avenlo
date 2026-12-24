@@ -2,11 +2,11 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } fro
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
-import * as atomicWrite from '@deepseek-ai/dsh-atomic-write'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { closeAllPetCoreDbs, openPetCoreDb, runSerializedForPetDb } from '../src/core-db-client.ts'
 import { PetStore } from '../src/store.ts'
+import { readPetStatePayload, writePetStatePayload } from '../src/store-runtime-views.ts'
 import { PetAssets } from '../src/assets.ts'
 import type { PetCommandId, PetLimits } from '../src/types.ts'
 
@@ -15,18 +15,24 @@ const openedStores: PetStore[] = []
 afterEach(async () => {
   vi.restoreAllMocks(); vi.useRealTimers()
   for (const store of openedStores.splice(0)) await store.close()
+  closeAllPetCoreDbs()
   for (const root of roots.splice(0)) { if (!resolve(root).startsWith(resolve(tmpdir()) + sep + 'avenlo-pet-')) throw new Error('cleanup outside fixture'); await rm(root, { recursive: true, force: true }) }
 })
 const signal = () => new AbortController().signal
 const session = SessionId('pet-root')
 const manifest = (id = 'fish', version = '1') => JSON.stringify({ id, version, actions: [{ name: '静止', file: 'idle.webm', role: 'idle' }, { name: '招手', file: 'wave.webm', role: 'action' }] })
 const files = () => ['idle.webm', 'wave.webm'].map(path => ({ path, dataBase64: Buffer.from('synthetic-video-' + path).toString('base64') }))
+function readDbText(path: string): string {
+  const raw = readPetStatePayload(openPetCoreDb(path))
+  if (raw === undefined) throw new Error('pet_state missing')
+  return raw
+}
 async function openPet(path: string, limits: Partial<PetLimits> = {}) {
   const store = await PetStore.open(path, limits)
   openedStores.push(store)
   return store
 }
-async function fixture(limits: Partial<PetLimits> = {}) { const root = await mkdtemp(join(tmpdir(), 'avenlo-pet-')); roots.push(root); const path = join(root, 'pet.json'); return { root, path, store: await openPet(path, limits) } }
+async function fixture(limits: Partial<PetLimits> = {}) { const root = await mkdtemp(join(tmpdir(), 'avenlo-pet-')); roots.push(root); const path = join(root, 'avenlo-core.sqlite'); return { root, path, store: await openPet(path, limits) } }
 async function ready(store: PetStore) {
   await store.importAppearance(manifest(), files(), store.view().revision, signal())
   await store.confirmAppearance(store.view().pendingAppearance!.requestId, true, '', signal())
@@ -63,7 +69,7 @@ it('reopens the legacy pet in format2 without persisting playback or renderer', 
   expect(command.status).toBe('accepted')
   const reopened = await openPet(path)
   expect(reopened.view()).toMatchObject({ enabled: true, boundSessionId: session, appearance: { id: 'fish', actions: [{ name: '静止' }, { name: '招手' }] }, command: null, renderer: { ready: false } })
-  const disk: unknown = JSON.parse(await readFile(path, 'utf8'))
+  const disk: unknown = JSON.parse(readDbText(path))
   expect(disk).toMatchObject({ format: 2, revision: 0, pets: { 'avenlo-pet': { format: 1, appearance: { id: 'fish' } } } })
   expect(disk).not.toHaveProperty('command'); expect(disk).not.toHaveProperty('renderer'); expect(disk).not.toHaveProperty('persona')
   expect(disk).not.toHaveProperty('pets.avenlo-pet.command')
@@ -72,11 +78,11 @@ it('reopens the legacy pet in format2 without persisting playback or renderer', 
   store.dispose(); reopened.dispose()
 })
 it('rejects stale CAS and aborted commits while preserving exact durable bytes', async () => {
-  const { store, path } = await fixture(); const before = await readFile(path, 'utf8')
+  const { store, path } = await fixture(); const before = readDbText(path)
   await expect(store.configure({ enabled: true }, 99, signal())).rejects.toThrow(/revision|冲突/)
   const aborted = new AbortController(); aborted.abort(new Error('cancelled'))
   await expect(store.configure({ enabled: true }, 0, aborted.signal)).rejects.toThrow(/cancelled/)
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
 })
 it('serializes two store instances under CAS without losing the first commit', async () => {
   const { store, path } = await fixture(); const other = await openPet(path)
@@ -85,17 +91,20 @@ it('serializes two store instances under CAS without losing the first commit', a
   expect((await openPet(path)).view().placement.x).toBe(-50)
 })
 it('fails closed on corrupt durable format and never overwrites it', async () => {
-  const { path } = await fixture(); await writeFile(path, '{"format":99}')
+  const { path } = await fixture()
+  const db = openPetCoreDb(path)
+  writePetStatePayload(db, 0, '{"format":99}')
+  db.close()
   await expect(openPet(path)).rejects.toThrow(/format/)
-  expect(await readFile(path, 'utf8')).toBe('{"format":99}')
+  expect(readDbText(path)).toBe('{"format":99}')
 })
 it('keeps the selected appearance when replacement assets are missing, unsafe or oversized', async () => {
   const { store, path } = await fixture(); await ready(store)
-  const before = await readFile(path, 'utf8'), view = store.view()
+  const before = readDbText(path), view = store.view()
   await expect(store.importAppearance(manifest('new'), files().slice(0, 1), view.revision, signal())).rejects.toThrow(/missing/)
   await expect(store.importAppearance(manifest('new'), [{ path: '../escape.webm', dataBase64: 'YQ==' }], view.revision, signal())).rejects.toThrow(/path/)
   await expect(store.configure({ appearance: { id: 'missing', version: '1' } }, view.revision, signal())).rejects.toThrow()
-  expect(await readFile(path, 'utf8')).toBe(before); expect(store.view().appearance).toEqual(view.appearance)
+  expect(readDbText(path)).toBe(before); expect(store.view().appearance).toEqual(view.appearance)
 })
 it('grows only through user configured stages and deduplicates event identities', async () => {
   const { store, path } = await fixture(); await ready(store)
@@ -113,7 +122,7 @@ it('grows only through user configured stages and deduplicates event identities'
 })
 it('changes the selected stage mapping only after the new appearance is confirmed', async () => {
   const { store, path } = await fixture(); await selectedGrowthStage(store)
-  const before = await readFile(path, 'utf8')
+  const before = readDbText(path)
   const stages = [
     { id: 'young', label: '幼年', appearanceId: 'grown', appearanceVersion: '1' },
     { id: 'grown', label: '成年', appearanceId: 'grown', appearanceVersion: '1' },
@@ -122,9 +131,9 @@ it('changes the selected stage mapping only after the new appearance is confirme
   expect(pending).toMatchObject({ appearance: { id: 'fish' }, growth: { currentStageId: 'young', stages: [
     { id: 'young', appearanceId: 'fish' }, { id: 'grown', appearanceId: 'grown' },
   ] }, pendingAppearance: { id: 'grown' } })
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
   await store.confirmAppearance(pending.pendingAppearance!.requestId, false, 'decode failed', signal())
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
   expect(store.view()).toMatchObject({ appearance: { id: 'fish' }, growth: { currentStageId: 'young', stages: [
     { id: 'young', appearanceId: 'fish' }, { id: 'grown', appearanceId: 'grown' },
   ] }, pendingAppearance: null })
@@ -193,12 +202,12 @@ it('revokes a growth confirmation still validating assets when the owner disable
 it('keeps an imported appearance candidate when the owner tries to disable growth', async () => {
   const { store, path } = await fixture(); await ready(store)
   await store.configure({ growth: { enabled: true } }, store.view().revision, signal())
-  const before = await readFile(path, 'utf8')
+  const before = readDbText(path)
   const candidate = await store.importAppearance(manifest('imported'), files(), store.view().revision, signal())
   const requestId = candidate.pendingAppearance!.requestId
   await expect(store.configure({ growth: { enabled: false } }, candidate.revision, signal())).rejects.toThrow(/pending/)
   expect(store.view()).toMatchObject({ appearance: { id: 'fish' }, growth: { enabled: true }, pendingAppearance: { requestId, id: 'imported' } })
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
   const confirmed = await store.confirmAppearance(requestId, true, '', signal())
   expect(confirmed).toMatchObject({ appearance: { id: 'imported' }, growth: { enabled: true }, pendingAppearance: null })
   store.dispose()
@@ -214,13 +223,13 @@ it('keeps an existing stage selected when applying its installed appearance dire
 
 it('keeps an explicit appearance candidate when the owner tries to adjust a stage', async () => {
   const { store, path } = await fixture(); await selectedGrowthStage(store)
-  const before = await readFile(path, 'utf8')
+  const before = readDbText(path)
   const candidate = await store.configure({ appearance: { id: 'grown', version: '1' } }, store.view().revision, signal())
   const requestId = candidate.pendingAppearance!.requestId
   const stages = [{ id: 'young', label: '新名称', appearanceId: 'fish', appearanceVersion: '1' }]
   await expect(store.configure({ growth: { stages } }, candidate.revision, signal())).rejects.toThrow(/pending/)
   expect(store.view()).toMatchObject({ appearance: { id: 'fish' }, growth: { currentStageId: 'young' }, pendingAppearance: { requestId, id: 'grown' } })
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
   const confirmed = await store.confirmAppearance(requestId, true, '', signal())
   expect(confirmed).toMatchObject({ appearance: { id: 'grown' }, growth: { currentStageId: 'grown' }, pendingAppearance: null })
   store.dispose()
@@ -265,14 +274,14 @@ it.each(['selection', 'mapping'] as const)('lets the owner cancel an uncommitted
 })
 it('commits a new appearance only after decode confirmation and preserves last-good on failure or restart', async () => {
   const { store, path } = await fixture(); await ready(store)
-  const before = await readFile(path, 'utf8')
+  const before = readDbText(path)
   const pending = await store.importAppearance(manifest('broken'), files(), store.view().revision, signal())
   expect(pending.appearance?.id).toBe('fish'); expect(pending.pendingAppearance?.id).toBe('broken')
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
   expect((await openPet(path)).view().appearance?.id).toBe('fish')
   await store.confirmAppearance(pending.pendingAppearance!.requestId, false, 'decode failed', signal())
   expect(store.view().pendingAppearance).toBeNull(); expect(store.view().appearance?.id).toBe('fish')
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
   await expect(store.confirmAppearance(pending.pendingAppearance!.requestId, true, '', signal())).rejects.toThrow(/pending|request/)
 })
 it('requires current renderer readiness and appearance revision; local owner and root identities are both accepted', async () => {
@@ -295,7 +304,7 @@ it('serves only admitted action names and bounds the complete own-domain result'
   expect(asset.digest).toMatch(/^[0-9a-f]{64}$/)
   expect(JSON.stringify(store.view())).not.toContain(root)
   await expect(store.asset('fish', '1', '../pet.json', signal())).rejects.toThrow()
-  const bounded = await openPet(join(root, 'small.json'), { maxSnapshotBytes: 1000 })
+  const bounded = await openPet(join(root, 'small.sqlite'), { maxSnapshotBytes: 1000 })
   await expect(bounded.configure({ growth: { stages: Array.from({ length: 10 }, (_, i) => ({ id: `stage-${i}`, label: '汉'.repeat(100), appearanceId: 'fish', appearanceVersion: '1' })) } }, 0, signal())).rejects.toThrow(/byte|limit|上限/)
 })
 
@@ -313,7 +322,7 @@ it('keeps the prepared renderer lease when one confirmed update also changes bin
 it('prechecks the complete settings projection with an old command before writing anything', async () => {
   const { store, path } = await fixture({ maxSnapshotBytes: 2000 }); await ready(store)
   store.play(session, '招手', store.view().appearance!.revision, brandString<PetCommandId>('budget-command'))
-  const before = store.view(), bytes = await readFile(path, 'utf8')
+  const before = store.view(), bytes = readDbText(path)
   const size = (value: typeof before) => Buffer.byteLength(JSON.stringify({ domain: 'avenlo-pet', scope: { kind: 'global' }, value }))
   const candidates = Array.from({ length: 16 }, (_, i) => Array.from({ length: i + 1 }, (_, index) => ({
     id: `stage-${index}`, label: '汉'.repeat(30), appearanceId: 'fish', appearanceVersion: '1',
@@ -324,33 +333,33 @@ it('prechecks the complete settings projection with an old command before writin
   })
   expect(stages).toBeDefined()
   await expect(store.configure({ growth: { stages: stages! } }, before.revision, signal())).rejects.toThrow(/byte|limit/)
-  expect(await readFile(path, 'utf8')).toBe(bytes); expect(store.view()).toEqual(before)
+  expect(readDbText(path)).toBe(bytes); expect(store.view()).toEqual(before)
 })
 
 it('rejects an action that cannot retain its largest permitted receipt before creating a command', async () => {
   const { store, path } = await fixture({ maxSnapshotBytes: 1000 }); await ready(store)
-  const before = store.view(), bytes = await readFile(path, 'utf8')
+  const before = store.view(), bytes = readDbText(path)
   expect(() => store.play(session, '招手', before.appearance!.revision, brandString<PetCommandId>('x'.repeat(128)))).toThrow(/byte|limit/)
-  expect(store.view()).toEqual(before); expect(await readFile(path, 'utf8')).toBe(bytes)
+  expect(store.view()).toEqual(before); expect(readDbText(path)).toBe(bytes)
 })
 
 it('rejects an oversized imported projection before installing any immutable package', async () => {
   const { store, path, root } = await fixture({ maxSnapshotBytes: 1000 }); await ready(store)
-  const bytes = await readFile(path, 'utf8'), before = store.view(), installed = await readdir(join(root, 'assets'))
+  const bytes = readDbText(path), before = store.view(), installed = await readdir(join(root, 'assets'))
   const actions = Array.from({ length: 6 }, (_, index) => ({
     name: `${'a'.repeat(100)}${index}`, file: `${index}.webm`, role: index === 0 ? 'idle' : 'action',
   }))
   await expect(store.importAppearance(JSON.stringify({ id: 'oversized-projection', version: '1', actions }), actions.map(action => ({ path: action.file, dataBase64: 'YQ==' })), before.revision, signal())).rejects.toThrow(/byte|limit/)
-  expect(store.view()).toEqual(before); expect(await readFile(path, 'utf8')).toBe(bytes)
+  expect(store.view()).toEqual(before); expect(readDbText(path)).toBe(bytes)
   expect(await readdir(join(root, 'assets'))).toEqual(installed)
 })
 
 it('waits for owned cancelled lock operations before reporting idle', async () => {
-  const { store, path } = await fixture(), before = await readFile(path, 'utf8')
+  const { store, path } = await fixture(), before = readDbText(path)
   let acquired!: () => void, release!: () => void
   const acquiredGate = new Promise<void>((resolve) => { acquired = resolve })
   const releaseGate = new Promise<void>((resolve) => { release = resolve })
-  const holder = withFileLock(path, async () => { acquired(); await releaseGate })
+  const holder = runSerializedForPetDb(path, undefined, async () => { acquired(); await releaseGate }, 'pet-state')
   await acquiredGate
   const control = new AbortController(), reason = new Error('owned-cancelled')
   const operation = store.configure({ enabled: true }, 0, control.signal)
@@ -360,7 +369,7 @@ it('waits for owned cancelled lock operations before reporting idle', async () =
   try { await Promise.resolve(); await Promise.resolve(); expect(settled).toBe(false) }
   finally { control.abort(reason); release(); await holder; await idle; await outcome }
   expect(await outcome).toBe(reason)
-  expect(await readFile(path, 'utf8')).toBe(before)
+  expect(readDbText(path)).toBe(before)
   store.dispose()
 })
 
@@ -416,7 +425,7 @@ it('bounds an aborted disconnected action and returns an explicitly unconfirmed 
 it('rejects confirmation when detach revokes the candidate while actual asset validation is awaiting', async () => {
   const { store, path } = await fixture(); await ready(store)
   const candidate = await store.importAppearance(manifest('race-candidate'), files(), store.view().revision, signal())
-  const before = await readFile(path, 'utf8')
+  const before = readDbText(path)
   let loaded!: () => void, resume!: () => void
   const loadedGate = new Promise<void>((resolve) => { loaded = resolve }), resumeGate = new Promise<void>((resolve) => { resume = resolve })
   // oxlint-disable-next-line typescript/unbound-method -- The original instance is explicitly supplied with .call below.
@@ -432,7 +441,7 @@ it('rejects confirmation when detach revokes the candidate while actual asset va
   resume()
   const confirmationOutcome = await outcome
   expect('error' in confirmationOutcome ? confirmationOutcome.error : undefined).toBeInstanceOf(Error)
-  expect(store.view()).toEqual(detached); expect(await readFile(path, 'utf8')).toBe(before)
+  expect(store.view()).toEqual(detached); expect(readDbText(path)).toBe(before)
 })
 
 it('preserves detach after the confirmed selection has entered its atomic writer', async () => {
@@ -441,47 +450,58 @@ it('preserves detach after the confirmed selection has entered its atomic writer
   let entered!: () => void, resume!: () => void
   const enteredGate = new Promise<void>((resolve) => { entered = resolve })
   const resumeGate = new Promise<void>((resolve) => { resume = resolve })
-  const original = atomicWrite.writeFileAtomic
-  vi.spyOn(atomicWrite, 'writeFileAtomic').mockImplementationOnce(async (...args) => { entered(); await resumeGate; return original(...args) })
+  const rawPersist: unknown = Reflect.get(store, 'persistCollection')
+  if (typeof rawPersist !== 'function') throw new Error('missing persistCollection')
+  Reflect.set(store, 'persistCollection', async (...args: unknown[]): Promise<void> => {
+    entered()
+    await resumeGate
+    await Promise.resolve(Reflect.apply(rawPersist, store, args))
+  })
   const confirmation = store.confirmAppearance(candidate.pendingAppearance!.requestId, true, '', signal())
-  await enteredGate
-  const detached = store.rendererDetached(candidate.renderer.generation)
-  let readinessError: unknown, actionError: unknown
-  try { store.rendererReady(session, detached.renderer.generation) } catch (error) { readinessError = error }
-  try { store.play(session, '招手', detached.appearance!.revision, brandString<PetCommandId>('during-commit')) } catch (error) { actionError = error }
-  resume()
-  const committed = await confirmation
-  expect(readinessError).toBeInstanceOf(Error)
-  expect(actionError).toBeInstanceOf(Error)
-  expect(committed).toMatchObject({ appearance: { id: 'committing-candidate' }, pendingAppearance: null, renderer: { ready: false } })
-  // The detached generation could have started resuming A while B was committing; it cannot acknowledge B.
-  expect(committed.renderer.generation).toBeGreaterThan(detached.renderer.generation)
-  expect(() => store.rendererReady(session, detached.renderer.generation)).toThrow(/generation/)
-  expect(committed.command).toBeNull()
-  const committedFile: unknown = JSON.parse(await readFile(path, 'utf8'))
-  expect(committedFile).toMatchObject({ format: 2, pets: { 'avenlo-pet': { appearance: { id: 'committing-candidate' } } } })
-  expect(() => store.rendererReady(session, candidate.renderer.generation)).toThrow(/generation/)
+  try {
+    await enteredGate
+    const detached = store.rendererDetached(candidate.renderer.generation)
+    let readinessError: unknown, actionError: unknown
+    try { store.rendererReady(session, detached.renderer.generation) } catch (error) { readinessError = error }
+    try { store.play(session, '招手', detached.appearance!.revision, brandString<PetCommandId>('during-commit')) } catch (error) { actionError = error }
+    resume()
+    const committed = await confirmation
+    expect(readinessError).toBeInstanceOf(Error)
+    expect(actionError).toBeInstanceOf(Error)
+    expect(committed).toMatchObject({ appearance: { id: 'committing-candidate' }, pendingAppearance: null, renderer: { ready: false } })
+    // The detached generation could have started resuming A while B was committing; it cannot acknowledge B.
+    expect(committed.renderer.generation).toBeGreaterThan(detached.renderer.generation)
+    expect(() => store.rendererReady(session, detached.renderer.generation)).toThrow(/generation/)
+    expect(committed.command).toBeNull()
+    const committedFile: unknown = JSON.parse(readDbText(path))
+    expect(committedFile).toMatchObject({ format: 2, pets: { 'avenlo-pet': { appearance: { id: 'committing-candidate' } } } })
+    expect(() => store.rendererReady(session, candidate.renderer.generation)).toThrow(/generation/)
+  } finally { Reflect.set(store, 'persistCollection', rawPersist); resume() }
 })
 
 it('releases committing admission only after a detached atomic writer fails', async () => {
   const { store, path } = await fixture(); await ready(store)
   const candidate = await store.importAppearance(manifest('failing-commit'), files(), store.view().revision, signal())
-  const before = await readFile(path, 'utf8')
+  const before = readDbText(path)
   let entered!: () => void, resume!: () => void
   const enteredGate = new Promise<void>((resolve) => { entered = resolve })
   const resumeGate = new Promise<void>((resolve) => { resume = resolve })
   const failure = new Error('synthetic atomic writer failure')
-  vi.spyOn(atomicWrite, 'writeFileAtomic').mockImplementationOnce(async () => { entered(); await resumeGate; throw failure })
+  const rawPersist: unknown = Reflect.get(store, 'persistCollection')
+  if (typeof rawPersist !== 'function') throw new Error('missing persistCollection')
+  Reflect.set(store, 'persistCollection', async () => { entered(); await resumeGate; throw failure })
   const confirmation = store.confirmAppearance(candidate.pendingAppearance!.requestId, true, '', signal())
   const outcome = confirmation.then(value => ({ value }), (error: unknown) => ({ error }))
-  await enteredGate
-  const detached = store.rendererDetached(candidate.renderer.generation)
-  resume()
-  expect(await outcome).toEqual({ error: failure })
-  expect(await readFile(path, 'utf8')).toBe(before)
-  expect(store.view()).toMatchObject({ appearance: { id: 'fish' }, renderer: { generation: detached.renderer.generation, ready: false }, command: null })
-  store.rendererReady(session, detached.renderer.generation)
-  expect(store.play(session, '招手', detached.appearance!.revision, brandString<PetCommandId>('after-failed-commit'))).toMatchObject({ status: 'accepted', rendererTerminalReported: false })
+  try {
+    await enteredGate
+    const detached = store.rendererDetached(candidate.renderer.generation)
+    resume()
+    expect(await outcome).toEqual({ error: failure })
+    expect(readDbText(path)).toBe(before)
+    expect(store.view()).toMatchObject({ appearance: { id: 'fish' }, renderer: { generation: detached.renderer.generation, ready: false }, command: null })
+    store.rendererReady(session, detached.renderer.generation)
+    expect(store.play(session, '招手', detached.appearance!.revision, brandString<PetCommandId>('after-failed-commit'))).toMatchObject({ status: 'accepted', rendererTerminalReported: false })
+  } finally { Reflect.set(store, 'persistCollection', rawPersist); resume() }
 })
 
 it('recovers only reserved crash staging and preserves every published asset package', async () => {
@@ -499,10 +519,10 @@ it('recovers only reserved crash staging and preserves every published asset pac
 it.each(['user-materials', '.import-not-a-uuid'])('never cleans an unknown asset-root directory %s', async (name) => {
   const { store, root, path } = await fixture(); await ready(store)
   const folder = join(root, 'assets', name); await mkdir(folder); await writeFile(join(folder, 'keep.txt'), 'preserve user data')
-  const bytes = await readFile(path, 'utf8')
+  const bytes = readDbText(path)
   await expect(store.importAppearance(manifest('reject-unknown'), files(), store.view().revision, signal())).rejects.toThrow(/unexpected|staging|asset/)
   expect(await readFile(join(folder, 'keep.txt'), 'utf8')).toBe('preserve user data')
-  expect(await readFile(path, 'utf8')).toBe(bytes)
+  expect(readDbText(path)).toBe(bytes)
 })
 
 it('refuses staging symlinks and leaves their targets untouched', async () => {

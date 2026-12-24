@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { meterHeights, rmsFromPcm16, shouldGateEcho, smoothLevel } from '../src/client/levels.ts'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createLevelMonitor, meterHeights, quantizeLevel, rmsFromPcm16, shouldGateEcho, smoothLevel } from '../src/client/levels.ts'
 
 describe('echo gate', () => {
   it('drops quiet mic samples while the speaker is active', () => {
@@ -48,5 +48,53 @@ describe('rmsFromPcm16', () => {
     expect(rmsFromPcm16(new Int16Array(64))).toBe(0)
     const active = new Int16Array(64).fill(8192)
     expect(rmsFromPcm16(active)).toBeGreaterThan(0.2)
+  })
+})
+
+describe('quantizeLevel and createLevelMonitor dedup', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('clamps and rounds levels to two decimal places', () => {
+    expect(quantizeLevel(-0.2)).toBe(0)
+    expect(quantizeLevel(0.1234)).toBe(0.12)
+    expect(quantizeLevel(0.126)).toBe(0.13)
+    expect(quantizeLevel(1.5)).toBe(1)
+  })
+
+  it('skips duplicate consecutive quantized RMS emissions', () => {
+    let rafCallback: ((now: number) => void) | undefined
+    let sampleByte = 128
+    class FakeAudioContext {
+      state: AudioContextState = 'running'
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() })
+      createAnalyser = () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.7,
+        getByteTimeDomainData: (buf: Uint8Array) => { buf.fill(sampleByte) },
+      })
+      resume = vi.fn(async () => undefined)
+      close = vi.fn(async () => undefined)
+    }
+    vi.stubGlobal('AudioContext', FakeAudioContext)
+    vi.stubGlobal('window', {
+      requestAnimationFrame: (cb: (now: number) => void) => { rafCallback = cb; return 1 },
+      cancelAnimationFrame: vi.fn(),
+    })
+
+    const emitted: number[] = []
+    const stop = createLevelMonitor({} as MediaStream, (level) => { emitted.push(level) })
+    rafCallback?.(100)
+    rafCallback?.(200) // still 0 -> deduplicated
+    sampleByte = 192
+    rafCallback?.(300) // rises above 0
+    stop()
+
+    expect(emitted.length).toBe(2)
+    expect(emitted[0]).toBe(0)
+    expect(emitted[1]).toBeGreaterThan(0)
+    expect(Number(emitted[1]!.toFixed(2))).toBe(emitted[1])
   })
 })
