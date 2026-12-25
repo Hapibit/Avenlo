@@ -79,6 +79,24 @@ export function isLiveNonSubagentRoot(agents: AgentRegistry | undefined, agent: 
     && readSessionHeader(agent)?.origin !== 'subagent'
 }
 
+/** 构造主根会话记忆工具的统一活体 Agent 与生命周期中止信号守卫。 */
+export function createLiveMemoryToolControl(
+  agent: Agent,
+  lifetime: AbortSignal,
+): (caller: Agent | undefined, signal: AbortSignal) => AbortSignal {
+  return (caller, signal) => {
+    if (caller !== agent || agent.ctx.get('agents')?.get(agent.id) !== agent) {
+      throw new Error('memory: 调用方不是登记时的 live Agent。')
+    }
+    if (!isLiveNonSubagentRoot(agent.ctx.get('agents'), agent)) {
+      throw new Error('memory: 子任务不能自动取得主会话的长期记忆。')
+    }
+    const combined = AbortSignal.any([lifetime, signal])
+    combined.throwIfAborted()
+    return combined
+  }
+}
+
 /**
  * 双沿血缘上溯真实根会话 ID（复用 `avenlo/graph` 范式）：
  * 优先沿运行时 `isOwnedBy` 向上查找，次选持久化 `header.parentSession`，统一覆盖 6 类多 Agent 形态。

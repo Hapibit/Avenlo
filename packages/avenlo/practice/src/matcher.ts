@@ -16,7 +16,6 @@ import {
   normalizeGlobPattern,
 } from './glob-engine.ts'
 import { errnoCode, HARD_SKIP_SCAN_DIRS, isErrno, isPlainRecord, lruSet, pickDefined, toPosixSlashes } from './shared.ts'
-import type { PracticeBoundaryState } from './types.ts'
 
 import {
   detectTestWeakening,
@@ -25,7 +24,9 @@ import {
   isPureTestCommand,
   isTestFilePath,
   isWindowsDrivePath,
+  normalizeWindowsPathSegment,
   reportPracticeUnexpectedFallback,
+  splitPathSegments,
   tokenizeSegment,
   type TestWeakeningVerdict,
   type WindowsPathInspection,
@@ -278,7 +279,8 @@ function normalizeWindowsDrivePosixPath(posixValue: string): string {
   const drive = posixValue.slice(0, 2)
   const rest = posixValue.slice(2)
   const prefixed = rest.startsWith('/') ? rest : `/${rest}`
-  const normalizedRest = posixPath.normalize(prefixed)
+  const sanitized = prefixed.split('/').map(seg => (seg.length > 0 ? normalizeWindowsPathSegment(seg) : '')).join('/')
+  const normalizedRest = posixPath.normalize(sanitized)
   return `${drive}${normalizedRest.startsWith('/') ? normalizedRest : `/${normalizedRest}`}`
 }
 
@@ -333,7 +335,7 @@ function splitAnchorAndSegments(rawPath: string, defaultBase: string): {
     rest = posixRaw
   }
 
-  const segments = rest.split('/').filter(seg => seg.length > 0 && seg !== '.')
+  const segments = splitPathSegments(rest)
   return { anchor, segments }
 }
 
@@ -712,7 +714,7 @@ function resolveCallerCwdLexicalSegments(
     }
     return undefined
   }
-  const foldedCwd = foldNonEscapingTail(posixCwd.split('/').filter(seg => seg.length > 0 && seg !== '.'))
+  const foldedCwd = foldNonEscapingTail(splitPathSegments(posixCwd))
   if (foldedCwd === undefined) return undefined
   return foldedCwd.length === 0 ? [] : foldedCwd.split('/')
 }
@@ -728,7 +730,7 @@ function resolveLexicalRelativePath(
   const realRoot = rootState.loopOrError === true ? baseRoot : rootState.currentPath
   const baseSegments = resolveCallerCwdLexicalSegments(baseRoot, realRoot, posixRoot, workspaceIsPosixRoot, callerCwd)
   if (baseSegments === undefined) return undefined
-  const rawSegments = toPosixSlashes(rawPath.trim()).split('/').filter(seg => seg.length > 0 && seg !== '.')
+  const rawSegments = splitPathSegments(toPosixSlashes(rawPath.trim()))
   const collapsed = foldNonEscapingTail([...baseSegments, ...rawSegments])
   if (collapsed === undefined || collapsed.length === 0 || collapsed === '.') return undefined
   return collapsed
@@ -741,11 +743,14 @@ function collectWorkspaceCandidatesSync(
 ): WorkspaceCandidateCollection {
   const rawInspection = inspectWindowsPathPrefix(rawPath)
   const trimmed = rawInspection.normalizedPath
-  if (trimmed.length === 0 || rawInspection.isUnsafeDevice) return { candidates: [] }
+  if (trimmed.length === 0 || rawInspection.isUnsafeDevice || rawInspection.isDriveRelative) return { candidates: [] }
 
   const rootInspection = inspectWindowsPathPrefix(workspaceRoot)
   const effectiveWorkspaceRoot = rootInspection.isUnsafeDevice ? workspaceRoot.trim() : rootInspection.normalizedPath
   const cwdInspection = callerCwd === undefined ? undefined : inspectWindowsPathPrefix(callerCwd)
+  if (cwdInspection !== undefined && (cwdInspection.isUnsafeDevice || cwdInspection.isDriveRelative)) {
+    return { candidates: [] }
+  }
   const effectiveCallerCwd = cwdInspection === undefined || cwdInspection.normalizedPath.length === 0
     ? undefined
     : cwdInspection.normalizedPath
@@ -860,7 +865,7 @@ function collectWorkspaceCandidatesSync(
       && !isOutOfWorkspaceOsAbsolutePath(normalizedPosixRaw, posixRoot, baseRoot, normStripped, workspaceIsPosixRoot)
     ) {
       return resolveWithLexicalFallback(baseRoot, rawStripped, () => {
-        const folded = foldNonEscapingTail(rawStripped.split('/').filter(seg => seg.length > 0 && seg !== '.'))
+        const folded = foldNonEscapingTail(splitPathSegments(rawStripped))
         return folded !== rawStripped ? folded : undefined
       })
     }
@@ -970,18 +975,25 @@ function evaluatePathProtectionUncached(
   })
   const rawInspection = inspectWindowsPathPrefix(rawPath)
   if (rawInspection.isUnsafeDevice) return block('<windows-device-path>')
+  if (rawInspection.isDriveRelative) return block('<windows-drive-relative-path>')
   if (rawInspection.hasNtfsAds) return block('<windows-ads-path>')
+  let cwdInspection: WindowsPathInspection | undefined
   if (callerCwd !== undefined && callerCwd.trim() !== '') {
-    const cwdInspection = inspectWindowsPathPrefix(callerCwd)
+    cwdInspection = inspectWindowsPathPrefix(callerCwd)
     if (cwdInspection.isUnsafeDevice) return block('<windows-device-path>', callerCwd)
+    if (cwdInspection.isDriveRelative) return block('<windows-drive-relative-path>', callerCwd)
     if (cwdInspection.hasNtfsAds) return block('<windows-ads-path>', callerCwd)
   }
 
   const rootInspection = inspectWindowsPathPrefix(workspaceRoot)
+  if (rawInspection.isUnc && !rootInspection.isUnc) return block('<windows-unc-path>')
+  if (cwdInspection !== undefined && cwdInspection.isUnc && !rootInspection.isUnc) {
+    return block('<windows-unc-path>', callerCwd)
+  }
   const effectiveWorkspaceRoot = rootInspection.isUnsafeDevice ? workspaceRoot : rootInspection.normalizedPath
-  const effectiveCallerCwd = callerCwd === undefined || callerCwd.trim() === ''
+  const effectiveCallerCwd = cwdInspection === undefined || cwdInspection.normalizedPath.length === 0
     ? undefined
-    : inspectWindowsPathPrefix(callerCwd).normalizedPath
+    : cwdInspection.normalizedPath
 
   const baseRoot = resolve(effectiveWorkspaceRoot)
   let rootExists = false
@@ -1548,28 +1560,4 @@ export function extractMutatedFilePaths(toolName: string, args: unknown): string
   return []
 }
 
-/**
- * Determine whether updating `current` to `(nextProtectedGlobs, nextAllowGlobs)` relaxes
- * an already-active `'protected-core'` boundary (removing any protected glob or adding
- * a new allow exception) and therefore requires explicit user confirmation.
- * @param current - Existing root-session boundary state.
- * @param nextProtectedGlobs - Proposed normalized `protectedGlobs`.
- * @param nextAllowGlobs - Proposed normalized `allowGlobs`.
- * @returns True when the proposed update narrows protection or widens `allowGlobs`.
- */
-export function isBoundaryRelaxation(
-  current: PracticeBoundaryState,
-  nextProtectedGlobs: readonly string[],
-  nextAllowGlobs: readonly string[],
-): boolean {
-  if (current.mode !== 'protected-core') return false
-  const nextProtected = new Set(nextProtectedGlobs)
-  for (const existingProtected of current.protectedGlobs) {
-    if (!nextProtected.has(existingProtected)) return true
-  }
-  const existingAllowed = new Set(current.allowGlobs)
-  for (const proposedAllow of nextAllowGlobs) {
-    if (!existingAllowed.has(proposedAllow)) return true
-  }
-  return false
-}
+export { isBoundaryRelaxation } from './command-policy.ts'

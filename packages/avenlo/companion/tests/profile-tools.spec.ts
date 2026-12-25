@@ -181,18 +181,53 @@ it('denies child mood and posture writes while leaving global mood and root post
   await child.dispose()
 })
 
-it('lets a second-turn model recover the growth source from the real tool response', async () => {
+it('auto-resolves omitted source_seq on Turn 2+ to current.at(-1) without failing and documents growth/mood schemas', async () => {
   const h = await fixture()
   const before = await h.reopen()
-  await h.send()
+  await h.send(h.first, '第一轮普通聊天')
   h.adapter.nextName = 'avenlo_companion_growth'
   h.adapter.nextArguments = { action: 'add', text: '更耐心地给提示' }
-  h.adapter.recoverMissingSource = { action: 'add', text: '更耐心地给提示' }
-  await h.send()
-  expect((await h.reopen()).growth.map(row => row.text)).toEqual([...before.growth.map(row => row.text), '更耐心地给提示'])
+  await h.send(h.first, '第二轮希望提示更耐心')
+  const afterTurn2 = await h.reopen()
+  const turn2UserEvent = h.first.session.snapshotEvents().findLast(
+    event => event.type === 'user/message' && event.data.source.kind === 'user',
+  )!
+  const turn2ToolResults = h.first.session.snapshotEvents().filter(event => event.type === 'tool/result')
+  expect(turn2ToolResults).toHaveLength(1)
+  expect(turn2ToolResults[0]?.data.message.isError).not.toBe(true)
+  expect(afterTurn2.growth.map(row => row.text)).toEqual([...before.growth.map(row => row.text), '更耐心地给提示'])
+  expect(afterTurn2.growth.at(-1)?.source).toContain(`source ${turn2UserEvent.seq}`)
   expect(h.questions).toEqual([])
-  expect(h.adapter.requests.some(request => request.messages.some(message => message.role === 'tool'
-    && message.content.some(block => block.type === 'text' && block.text.includes('source_refs='))))).toBe(true)
+
+  // Turn 3 edit omitting source_seq also auto-resolves to Turn 3 user message
+  const addedId = afterTurn2.growth.at(-1)!.id
+  h.adapter.nextName = 'avenlo_companion_growth'
+  h.adapter.nextArguments = { action: 'edit', id: addedId, text: '更耐心地分步给提示', pinned: true }
+  await h.send(h.first, '第三轮可以再分步一点')
+  const afterTurn3 = await h.reopen()
+  const turn3UserEvent = h.first.session.snapshotEvents().findLast(
+    event => event.type === 'user/message' && event.data.source.kind === 'user',
+  )!
+  const edited = afterTurn3.growth.find(row => row.id === addedId)
+  expect(edited?.text).toBe('更耐心地分步给提示')
+  expect(edited?.pinned).toBe(true)
+  expect(edited?.source).toContain(`source ${turn3UserEvent.seq}`)
+
+  // Schema descriptions include action/id/pinned/enabled on growth & [-1, 1] + byte caps on mood
+  const growthProps = h.adapter.requests.at(-1)!.tools!.find(tool => tool.name === 'avenlo_companion_growth')!.parameters.properties as
+    Record<string, { description?: string }>
+  expect(growthProps.action?.description).toContain('add')
+  expect(growthProps.id?.description).toContain('avenlo_companion_get')
+  expect(growthProps.pinned?.description).toBeTruthy()
+  expect(growthProps.enabled?.description).toBeTruthy()
+
+  const moodProps = h.adapter.requests.at(-1)!.tools!.find(tool => tool.name === 'avenlo_companion_mood')!.parameters.properties as
+    Record<string, { description?: string }>
+  expect(moodProps.energy_delta?.description).toContain('[-1, 1]')
+  expect(moodProps.warmth_delta?.description).toContain('[-1, 1]')
+  expect(moodProps.calm_delta?.description).toContain('[-1, 1]')
+  expect(moodProps.label?.description).toContain('128')
+  expect(moodProps.reason?.description).toContain('256')
 })
 
 it.each([

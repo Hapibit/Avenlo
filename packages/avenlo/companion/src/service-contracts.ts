@@ -4,8 +4,9 @@
  */
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
+import type { ConfigureCall } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { isRecord } from './record-guard.ts'
 
 /** 可选 Cordis 服务只读查询接口（与 `Context` 结构兼容，零类型强转）。 */
 export interface OptionalServiceReader {
@@ -24,10 +25,14 @@ export interface AvenloCoreDomainEvent {
 /** 跨领域变更监听回调类型。 */
 export type AvenloCoreDomainListener = (event: AvenloCoreDomainEvent) => void
 
-/** 与 `memory/src/core-db.ts` 的 `AvenloCoreDbService` 方法签名精确对齐的端口接口。 */
-export interface AvenloCoreDbPort {
-  readonly dbPath: string
+/** 仅包含只读查询能力的 `avenloCoreDb` 最小端口接口（供跨面摘要等只读消费方复用）。 */
+export interface AvenloCoreDbReadOnlyPort {
   withRead<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, fallback: T): T
+}
+
+/** 与 `memory/src/core-db.ts` 的 `AvenloCoreDbService` 方法签名精确对齐的端口接口。 */
+export interface AvenloCoreDbPort extends AvenloCoreDbReadOnlyPort {
+  readonly dbPath: string
   withImmediateTx<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T): T
   getSqliteDataVersion(): number
   notifyDomainChanged(domain: AvenloCoreDomain, detail?: Record<string, unknown>): void
@@ -151,53 +156,58 @@ export interface DebugLoggerPort {
   debug(message: string, ...args: unknown[]): void
 }
 
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+/** 判断未知值是否满足 {@link AvenloCoreDbReadOnlyPort} 只读查询接口。 */
+export function isAvenloCoreDbReadOnlyPort(value: unknown): value is AvenloCoreDbReadOnlyPort {
+  return isRecord(value) && typeof value['withRead'] === 'function'
 }
 
 /** 判断未知值是否满足 {@link AvenloCoreDbPort} 全部必需方法与属性。 */
 export function isAvenloCoreDbPort(value: unknown): value is AvenloCoreDbPort {
-  return isObjectRecord(value)
+  return isRecord(value)
     && typeof value['dbPath'] === 'string'
-    && typeof value['withRead'] === 'function'
     && typeof value['withImmediateTx'] === 'function'
     && typeof value['getSqliteDataVersion'] === 'function'
     && typeof value['notifyDomainChanged'] === 'function'
     && typeof value['subscribeDomainChanged'] === 'function'
     && typeof value['close'] === 'function'
+    && isAvenloCoreDbReadOnlyPort(value)
 }
 
 /** 判断未知值是否满足 {@link PetTodoServicePort}。 */
 export function isPetTodoServicePort(value: unknown): value is PetTodoServicePort {
-  return isObjectRecord(value)
+  return isRecord(value)
     && typeof value['list'] === 'function'
     && typeof value['create'] === 'function'
     && typeof value['update'] === 'function'
     && typeof value['remove'] === 'function'
 }
 
-function isMemoryContextServicePort(value: unknown): value is MemoryContextServicePort { return isObjectRecord(value) }
+function isMemoryContextServicePort(value: unknown): value is MemoryContextServicePort { return isRecord(value) }
 function isMemoryDigestServicePort(value: unknown): value is MemoryDigestServicePort {
-  return isObjectRecord(value) && typeof value['getPetDigest'] === 'function'
+  return isRecord(value) && typeof value['getPetDigest'] === 'function'
 }
 function isMemoryConsolidateServicePort(value: unknown): value is MemoryConsolidateServicePort {
-  return isObjectRecord(value) && typeof value['consolidateDream'] === 'function'
+  return isRecord(value) && typeof value['consolidateDream'] === 'function'
 }
 function isDesktopPulseServicePort(value: unknown): value is DesktopPulseServicePort {
-  return isObjectRecord(value) && typeof value['current'] === 'function'
+  return isRecord(value) && typeof value['current'] === 'function'
 }
-function isVoicePresenceProbePort(value: unknown): value is VoicePresenceProbePort { return isObjectRecord(value) }
+function isVoicePresenceProbePort(value: unknown): value is VoicePresenceProbePort { return isRecord(value) }
 function isToolDeferralServicePort(value: unknown): value is ToolDeferralServicePort {
-  return isObjectRecord(value) && typeof value['registerAgentTool'] === 'function'
+  return isRecord(value) && typeof value['registerAgentTool'] === 'function'
 }
 function isDefaultModelSelectionPort(value: unknown): value is DefaultModelSelectionPort {
-  return isObjectRecord(value) && typeof value['currentSelection'] === 'function'
+  return isRecord(value) && typeof value['currentSelection'] === 'function'
 }
-function isLlmServicePort(value: unknown): value is LlmServicePort { return isObjectRecord(value) }
+function isLlmServicePort(value: unknown): value is LlmServicePort { return isRecord(value) }
 function isDebugLoggerPort(value: unknown): value is DebugLoggerPort {
-  return isObjectRecord(value) && typeof value['debug'] === 'function'
+  return isRecord(value) && typeof value['debug'] === 'function'
 }
 
+export function readCoreDbReadOnlyPort(ctx: OptionalServiceReader | undefined): AvenloCoreDbReadOnlyPort | undefined {
+  const raw = ctx?.get('avenloCoreDb')
+  return isAvenloCoreDbReadOnlyPort(raw) ? raw : undefined
+}
 export function readCoreDbPort(ctx: OptionalServiceReader | undefined): AvenloCoreDbPort | undefined {
   const raw = ctx?.get('avenloCoreDb')
   return isAvenloCoreDbPort(raw) ? raw : undefined
@@ -242,7 +252,7 @@ export function readLlmService(ctx: OptionalServiceReader | undefined): LlmServi
   return isLlmServicePort(raw) ? raw : undefined
 }
 export function readDebugLogger(ctx: OptionalServiceReader | undefined): DebugLoggerPort | undefined {
-  if (!isObjectRecord(ctx)) return undefined
+  if (!isRecord(ctx)) return undefined
   const logger = ctx['logger']
   return isDebugLoggerPort(logger) ? logger : undefined
 }
@@ -252,22 +262,16 @@ export function extractReasoningModelCapabilities(info: unknown): {
   readonly hasReasoningCapability: boolean
   readonly reasoningEfforts: readonly string[]
 } {
-  if (!isObjectRecord(info)) return { hasReasoningCapability: false, reasoningEfforts: [] }
+  if (!isRecord(info)) return { hasReasoningCapability: false, reasoningEfforts: [] }
   const reasoning = info['reasoning']
-  if (!isObjectRecord(reasoning)) return { hasReasoningCapability: false, reasoningEfforts: [] }
+  if (!isRecord(reasoning)) return { hasReasoningCapability: false, reasoningEfforts: [] }
   const rawEfforts = reasoning['efforts']
   const efforts: string[] = []
   if (Array.isArray(rawEfforts)) {
     for (const item of rawEfforts) {
-      if (isObjectRecord(item) && typeof item['id'] === 'string' && item['id'].trim().length > 0) efforts.push(item['id'].trim())
+      if (isRecord(item) && typeof item['id'] === 'string' && item['id'].trim().length > 0) efforts.push(item['id'].trim())
       else if (typeof item === 'string' && item.trim().length > 0) efforts.push(item.trim())
     }
   }
   return { hasReasoningCapability: true, reasoningEfforts: efforts }
 }
-
-/** 类型对齐占位导出，保持 `ConfigureCall` 签名同步检查。 */
-export type CompanionConfigureCall = (
-  controls: Readonly<LlmCallControls>,
-  modelInfo: Readonly<LlmResolvedModelInfo>,
-) => LlmCallControls

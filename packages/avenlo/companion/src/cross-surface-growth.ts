@@ -6,28 +6,36 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { AttentionArbiterService } from './attention-arbiter.ts'
 import {
   buildCrossSurfaceGrowthPrompt,
   collectCrossSurfaceGrowthMaterial,
   countNewQqOwnerInboundInTx,
   extractSessionBlockText,
+  isAuxiliaryContextUserSource,
+  isGenuineDesktopHumanUserSource,
   MAX_CROSS_SURFACE_ITEM_CHARS,
   parseCrossSurfaceProposals,
-  sanitizeCrossSurfaceSnippet,
   type DesktopSessionSnippetBucket,
 } from './cross-surface-growth-material.ts'
+import { loadCoreTombstoneMatcher } from './core-tombstone-matcher.ts'
+import { inspectCoreTables, sanitizeCrossSurfaceSnippet } from './cross-surface-sanitize.ts'
 import { emitCompanionUpdated } from './events.ts'
 import { CompanionGenerationFailure } from './generation.ts'
 import { extractJsonObject } from './generation-silent-helpers.ts'
 import { DEFAULT_GROWTH_AUTO_EVOLVE_EVERY } from './growth-evolution-config.ts'
 import { isDesktopDndActive, isVoiceCallActive } from './life-scheduler-probes.ts'
-import { readDefaultModelSelectionService, readLlmService } from './service-contracts.ts'
+import {
+  extractReasoningModelCapabilities,
+  readDefaultModelSelectionService,
+  readLlmService,
+} from './service-contracts.ts'
 import {
   DEFAULT_SILENT_GENERATION_TIMEOUT_MS,
   findIdleRootAgent,
+  isPersonalHistoryIsolatedLens,
   pickDefined,
+  pickLowReasoningEffort,
   raceAbortSignal,
   readMemorySessionLens,
   resolvePositiveTimeoutMs,
@@ -49,114 +57,122 @@ declare module '@deepseek-ai/cordis' {
 
 const AUTO_FAILURE_COOLDOWN_MS = 5 * 60_000
 
-const pickLowReasoningEffort: ConfigureCall = (
-  controls: Readonly<LlmCallControls>,
-  modelInfo: Readonly<LlmResolvedModelInfo>,
-): LlmCallControls => {
-  const efforts = modelInfo.reasoning?.efforts
-  if (efforts === undefined || efforts.length === 0) return { ...controls }
-  const ids = efforts
-    .map(item => item.id)
-    .filter((id): id is ReasoningEffortId => typeof id === 'string' && id.length > 0)
-  for (const preferred of ['off', 'none', 'minimal', 'low']) {
-    const match = ids.find(id => String(id) === preferred)
-    if (match !== undefined) return { ...controls, reasoningEffort: match }
-  }
-  const first = ids[0]
-  return first === undefined ? { ...controls } : { ...controls, reasoningEffort: first }
+function estimateCrossSurfaceTokens(prompt: string, outputText: string, attempts = 1): number {
+  const promptChars = Array.from(prompt).length * Math.max(1, attempts)
+  const outputChars = Array.from(outputText).length
+  return Math.max(16, Math.ceil((promptChars + outputChars) * 0.75))
 }
 
 async function requestCrossSurfaceGrowthJson(
   ctx: Context,
+  preferredAgent: Agent | undefined,
   prompt: string,
   signal: AbortSignal,
   timeoutMs: number,
+  onDispatchedTokens: (tokens: number) => void,
 ): Promise<Record<string, unknown>> {
   const timeoutSignal = AbortSignal.timeout(timeoutMs)
   const combined = AbortSignal.any([signal, timeoutSignal])
-  const preferredAgent: Agent | undefined = findIdleRootAgent(ctx)
-  if (preferredAgent !== undefined) {
-    let ephemeral: Awaited<ReturnType<Agent['tryGenerateEphemeral']>> | undefined
-    try {
-      ephemeral = await raceAbortSignal(
-        preferredAgent.tryGenerateEphemeral({
-          prompt,
-          includeSystemContext: false,
-          maxOutputTokens: 1536,
-          preferLowReasoning: true,
-          signal: combined,
-        }),
+  let totalOutputText = ''
+  let dispatchedAttempts = 0
+  try {
+    if (preferredAgent !== undefined) {
+      let ephemeral: Awaited<ReturnType<Agent['tryGenerateEphemeral']>> | undefined
+      try {
+        ephemeral = await raceAbortSignal(
+          preferredAgent.tryGenerateEphemeral({
+            prompt,
+            includeSystemContext: false,
+            maxOutputTokens: 1536,
+            preferLowReasoning: true,
+            signal: combined,
+          }),
+          combined,
+          'companion: 跨端成长演化超时。',
+        )
+      } catch (error: unknown) {
+        dispatchedAttempts += 1
+        if (combined.aborted) throw error
+        ctx.logger.debug('companion: ephemeral cross-surface growth fell back to direct llm: %s', error)
+        ephemeral = undefined
+      }
+      if (ephemeral?.kind === 'text') {
+        dispatchedAttempts += 1
+        totalOutputText += ephemeral.text
+        if (ephemeral.text.trim().length > 0) {
+          combined.throwIfAborted()
+          return extractJsonObject(ephemeral.text)
+        }
+      }
+    }
+
+    const llm = readLlmService(preferredAgent?.ctx) ?? readLlmService(ctx)
+    const defaultModel = readDefaultModelSelectionService(preferredAgent?.ctx) ?? readDefaultModelSelectionService(ctx)
+    const selection = defaultModel?.currentSelection()
+    const provider = preferredAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
+    const model = preferredAgent?.options.model?.trim() || selection?.model?.trim() || ''
+    if (llm === undefined || llm.available === false || typeof llm.prepareCall !== 'function' || !provider || !model) {
+      throw new CompanionGenerationFailure('companion: 当前尚未配置可用的默认模型，无法执行跨端成长演化。', 'NO_DEFAULT_MODEL')
+    }
+
+    const tokenBudgets = [2048, 4096] as const
+    let rawText = ''
+    for (const [attempt, budget] of tokenBudgets.entries()) {
+      const prepared = await raceAbortSignal(
+        llm.prepareCall({ provider, model, maxTokens: budget }, combined, pickLowReasoningEffort),
         combined,
         'companion: 跨端成长演化超时。',
       )
-    } catch (error: unknown) {
-      if (combined.aborted) throw error
-      ctx.logger.debug('companion: ephemeral cross-surface growth fell back to direct llm: %s', error)
-      ephemeral = undefined
-    }
-    if (ephemeral?.kind === 'text' && ephemeral.text.trim().length > 0) {
-      combined.throwIfAborted()
-      return extractJsonObject(ephemeral.text)
-    }
-  }
-
-  const llm = preferredAgent?.ctx.get('llm') !== undefined
-    ? readLlmService(preferredAgent.ctx)
-    : readLlmService(ctx)
-  const defaultModel = readDefaultModelSelectionService(preferredAgent?.ctx) ?? readDefaultModelSelectionService(ctx)
-  const selection = defaultModel?.currentSelection()
-  const provider = preferredAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
-  const model = preferredAgent?.options.model?.trim() || selection?.model?.trim() || ''
-  if (llm === undefined || llm.available === false || typeof llm.prepareCall !== 'function' || !provider || !model) {
-    throw new CompanionGenerationFailure('companion: 当前尚未配置可用的默认模型，无法执行跨端成长演化。', 'NO_DEFAULT_MODEL')
-  }
-
-  const tokenBudgets = [2048, 4096] as const
-  let rawText = ''
-  for (const [attempt, budget] of tokenBudgets.entries()) {
-    const prepared = await raceAbortSignal(
-      llm.prepareCall({ provider, model, maxTokens: budget }, combined, pickLowReasoningEffort),
-      combined,
-      'companion: 跨端成长演化超时。',
-    )
-    let deltaText = ''
-    let endedText = ''
-    let truncated = false
-    const streamRequest = {
-      ...prepared.config,
-      system: '请严格输出一个合法的 JSON 对象，不要包含任何代码块或多余解释。',
-      messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: prompt }] }],
-      signal: combined,
-    }
-    const chunkStream = prepared.streamEphemeral !== undefined
-      ? prepared.streamEphemeral(streamRequest)
-      : prepared.stream(streamRequest)
-    for await (const chunk of chunkStream) {
-      combined.throwIfAborted()
-      if (chunk.type === 'text-delta') deltaText += chunk.text
-      else if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
-        endedText += chunk.block.text
-      } else if (chunk.type === 'finish') {
-        if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
-          const failureCode = typeof chunk.reason.failure?.code === 'string' ? chunk.reason.failure.code.trim() : ''
-          const failureMessage = typeof chunk.reason.failure?.message === 'string' ? chunk.reason.failure.message.trim() : ''
-          throw new CompanionGenerationFailure(
-            `companion: 跨端成长演化失败（${failureMessage || failureCode || chunk.reason.kind}）。`,
-            failureCode || undefined,
-          )
-        }
-        if (chunk.reason.kind === 'max-tokens') truncated = true
+      dispatchedAttempts += 1
+      let deltaText = ''
+      let endedText = ''
+      let truncated = false
+      const streamRequest = {
+        ...prepared.config,
+        system: '请严格输出一个合法的 JSON 对象，不要包含任何代码块或多余解释。',
+        messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: prompt }] }],
+        signal: combined,
       }
+      const chunkStream = prepared.streamEphemeral !== undefined
+        ? prepared.streamEphemeral(streamRequest)
+        : prepared.stream(streamRequest)
+      let attemptText = ''
+      try {
+        for await (const chunk of chunkStream) {
+          combined.throwIfAborted()
+          if (chunk.type === 'text-delta') deltaText += chunk.text
+          else if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
+            endedText += chunk.block.text
+          } else if (chunk.type === 'finish') {
+            if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+              const failureCode = typeof chunk.reason.failure?.code === 'string' ? chunk.reason.failure.code.trim() : ''
+              const failureMessage = typeof chunk.reason.failure?.message === 'string' ? chunk.reason.failure.message.trim() : ''
+              throw new CompanionGenerationFailure(
+                `companion: 跨端成长演化失败（${failureMessage || failureCode || chunk.reason.kind}）。`,
+                failureCode || undefined,
+              )
+            }
+            if (chunk.reason.kind === 'max-tokens') truncated = true
+          }
+        }
+      } finally {
+        attemptText = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
+        totalOutputText += attemptText
+      }
+      if (truncated) {
+        if (attempt + 1 < tokenBudgets.length) continue
+        throw new CompanionGenerationFailure('companion: 跨端成长演化输出被截断，已跳过保存。', 'MAX_TOKENS_TRUNCATED')
+      }
+      rawText = attemptText
+      break
     }
-    if (truncated) {
-      if (attempt + 1 < tokenBudgets.length) continue
-      throw new CompanionGenerationFailure('companion: 跨端成长演化输出被截断，已跳过保存。', 'MAX_TOKENS_TRUNCATED')
+    combined.throwIfAborted()
+    return extractJsonObject(rawText)
+  } finally {
+    if (dispatchedAttempts > 0) {
+      onDispatchedTokens(estimateCrossSurfaceTokens(prompt, totalOutputText, dispatchedAttempts))
     }
-    rawText = (deltaText.trim().length > 0 ? deltaText : endedText).trim()
-    break
   }
-  combined.throwIfAborted()
-  return extractJsonObject(rawText)
 }
 
 /** 协调跨端对话轮数累计、后台自动成长演化触发与无会话全局手动成长演化。 */
@@ -191,10 +207,14 @@ export class CrossSurfaceGrowthCoordinator {
     this.listeners.push(
       ctx.on('session/event', (session, event) => {
         if (this.isInactive() || session.header.origin === 'subagent') return
+        if (event.type === 'turn/start') {
+          this.humanTurnSessions.delete(session.id)
+          return
+        }
         if (event.type === 'user/message') {
-          if (event.data.source.kind === 'user') {
+          if (isGenuineDesktopHumanUserSource(event.data.source)) {
             this.humanTurnSessions.add(session.id)
-            if (readMemorySessionLens(ctx, session.id) !== 'incognito') {
+            if (!isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) {
               const clean = sanitizeCrossSurfaceSnippet(
                 extractSessionBlockText(event.data.content),
                 MAX_CROSS_SURFACE_ITEM_CHARS - 6,
@@ -202,11 +222,14 @@ export class CrossSurfaceGrowthCoordinator {
               )
               if (clean !== undefined) this.appendDesktopSnippet(session.id, `主人: ${clean}`, event.time)
             }
+          } else if (!isAuxiliaryContextUserSource(event.data.source)) {
+            this.humanTurnSessions.delete(session.id)
           }
           return
         }
         if (event.type === 'assistant/message') {
-          if (readMemorySessionLens(ctx, session.id) !== 'incognito') {
+          if (!this.humanTurnSessions.has(session.id)) return
+          if (!isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) {
             const clean = sanitizeCrossSurfaceSnippet(
               extractSessionBlockText(event.data.message.content),
               MAX_CROSS_SURFACE_ITEM_CHARS - 4,
@@ -219,7 +242,7 @@ export class CrossSurfaceGrowthCoordinator {
         if (event.type !== 'turn/end') return
         const hadHumanTurn = this.humanTurnSessions.delete(session.id)
         if (!hadHumanTurn || event.data.reason.kind !== 'completed') return
-        if (readMemorySessionLens(ctx, session.id) === 'incognito') return
+        if (isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, session.id))) return
         void this.enqueueTurnSync({ desktopDelta: 1 })
       }, { global: true }),
     )
@@ -233,6 +256,12 @@ export class CrossSurfaceGrowthCoordinator {
       ctx.on('avenlo/memory-updated', () => {
         if (this.isInactive()) return
         void this.enqueueTurnSync({ desktopDelta: 0 })
+      }, { global: true }),
+    )
+    this.listeners.push(
+      ctx.on('avenlo/memory-changed', () => {
+        if (this.isInactive()) return
+        this.purgeTombstonedDesktopSnippets()
       }, { global: true }),
     )
     this.listeners.push(
@@ -258,6 +287,22 @@ export class CrossSurfaceGrowthCoordinator {
     bucket.lines.push(line)
     if (bucket.lines.length > 12) bucket.lines.splice(0, bucket.lines.length - 12)
     bucket.lastAt = at
+  }
+
+  private purgeTombstonedDesktopSnippets(): void {
+    if (this.recentDesktopBuckets.size === 0 || this.store.coreDb().isClosed()) return
+    const matcher = this.store.coreDb().withRead((_db, prepare) => {
+      const tables = inspectCoreTables(prepare, ['memory_tombstones'])
+      return loadCoreTombstoneMatcher(prepare, tables, (msg, err) => { this.ctx.logger.debug(msg, err) })
+    }, undefined)
+    if (matcher === undefined) return
+    for (const [sessionId, bucket] of this.recentDesktopBuckets) {
+      const kept = bucket.lines.filter(line => !matcher.matches(line))
+      if (kept.length === 0) this.recentDesktopBuckets.delete(sessionId)
+      else if (kept.length !== bucket.lines.length) {
+        bucket.lines.splice(0, bucket.lines.length, ...kept)
+      }
+    }
   }
 
   private isInactive(): boolean {
@@ -350,12 +395,69 @@ export class CrossSurfaceGrowthCoordinator {
     return run
   }
 
+  private async acquireAutoBackgroundPermit(
+    preferredAgent: Agent | undefined,
+    estimatedTokens: number,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    const arbiter = this.arbiter ?? this.ctx.get('avenloAttentionArbiter')
+    if (arbiter === undefined) {
+      throw new CompanionGenerationFailure('companion: 缺少 AttentionArbiter，已拒绝后台自动成长演化。', 'BACKGROUND_PERMIT_DENIED')
+    }
+    const defaultModel = readDefaultModelSelectionService(preferredAgent?.ctx)
+      ?? readDefaultModelSelectionService(this.ctx)
+    const selection = defaultModel?.currentSelection()
+    const provider = preferredAgent?.options.provider?.trim() || selection?.provider?.trim() || ''
+    const modelId = preferredAgent?.options.model?.trim() || selection?.model?.trim() || ''
+    const llmSvc = readLlmService(preferredAgent?.ctx) ?? readLlmService(this.ctx)
+    if (!provider || !modelId || llmSvc === undefined || typeof llmSvc.resolveModelInfo !== 'function') {
+      throw new CompanionGenerationFailure('companion: 无法校验跨端自动成长演化模型推理能力，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+    }
+    let hasReasoningCapability = false
+    let reasoningEfforts: readonly string[] = []
+    try {
+      const info = await Promise.resolve(llmSvc.resolveModelInfo(provider, modelId, signal))
+      if (typeof info !== 'object' || info === null) {
+        throw new CompanionGenerationFailure('companion: 跨端自动成长演化模型元数据缺失，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+      }
+      const caps = extractReasoningModelCapabilities(info)
+      hasReasoningCapability = caps.hasReasoningCapability
+      reasoningEfforts = caps.reasoningEfforts
+    } catch (infoError: unknown) {
+      if (signal.aborted || infoError instanceof CompanionGenerationFailure) throw infoError
+      throw new CompanionGenerationFailure('companion: 跨端自动成长演化模型元数据解析失败，已拒绝执行。', 'BACKGROUND_PERMIT_DENIED')
+    }
+    const lens = preferredAgent !== undefined ? readMemorySessionLens(this.ctx, preferredAgent.session.id) : 'full'
+    const permit = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-growth',
+      allowReasoningModels: false,
+      modelId,
+      hasReasoningCapability,
+      reasoningEfforts,
+      lens,
+      estimatedTokens,
+      nowMs: Date.now(),
+    })
+    if (!permit.allowed) {
+      const code = permit.reason === 'daily_call_budget_exceeded' || permit.reason === 'daily_token_budget_exceeded'
+        ? 'DAILY_BUDGET_EXCEEDED'
+        : 'BACKGROUND_PERMIT_DENIED'
+      throw new CompanionGenerationFailure(
+        `companion: 跨端自动成长演化未获 AttentionArbiter 许可（${permit.reason ?? 'denied'}）。`,
+        code,
+      )
+    }
+    return permit.reservationId
+  }
+
   private async executeEvolution(signal: AbortSignal, trigger: 'manual' | 'auto'): Promise<GrowthEvolutionResult> {
     signal.throwIfAborted()
-    if (!this.store.persona().growthEnabled) {
+    const initialPersona = this.store.persona()
+    if (!initialPersona.growthEnabled) {
       if (trigger === 'manual') throw new Error('companion: growth is disabled by the user')
       return { added: 0, traits: [], scope: 'all' }
     }
+    const consumedTurns = Math.max(0, Math.trunc(initialPersona.growthTurnsSinceLastEvolve ?? 0))
     const nowMs = Date.now()
     const material = await collectCrossSurfaceGrowthMaterial(
       this.ctx,
@@ -372,7 +474,7 @@ export class CrossSurfaceGrowthCoordinator {
       const emptySummary = '暂无可用的跨端对话或主人记忆素材，本次未新增成长特征。'
       await this.store.updateGrowthAutoEvolution(current => ({
         ...current,
-        growthTurnsSinceLastEvolve: 0,
+        growthTurnsSinceLastEvolve: Math.max(0, current.growthTurnsSinceLastEvolve - consumedTurns),
         growthLastEvolvedAt: nowMs,
         growthLastEvolveSummary: emptySummary,
       }), signal)
@@ -381,8 +483,34 @@ export class CrossSurfaceGrowthCoordinator {
       return { added: 0, traits: [], scope: 'all' }
     }
 
+    const preferredAgent = findIdleRootAgent(this.ctx)
     const prompt = buildCrossSurfaceGrowthPrompt(this.store, material)
-    const parsed = await requestCrossSurfaceGrowthJson(this.ctx, prompt, signal, this.timeoutMs)
+    let autoReservationId: string | undefined
+    if (trigger === 'auto') {
+      const estimatedPermitTokens = Math.max(1536, estimateCrossSurfaceTokens(prompt, '', 1))
+      autoReservationId = await this.acquireAutoBackgroundPermit(preferredAgent, estimatedPermitTokens, signal)
+    }
+    let dispatchedTokens = 0
+    let parsed: Record<string, unknown>
+    try {
+      parsed = await requestCrossSurfaceGrowthJson(
+        this.ctx,
+        preferredAgent,
+        prompt,
+        signal,
+        this.timeoutMs,
+        (tokens) => { dispatchedTokens = tokens },
+      )
+    } finally {
+      if (autoReservationId !== undefined) {
+        const arbiter = this.arbiter ?? this.ctx.get('avenloAttentionArbiter')
+        if (dispatchedTokens > 0) {
+          arbiter?.recordBackgroundLlmUsage(dispatchedTokens, Date.now(), autoReservationId)
+        } else {
+          arbiter?.releaseBackgroundLlmPermit?.(autoReservationId, Date.now())
+        }
+      }
+    }
     signal.throwIfAborted()
     const { proposals, modelSummary } = parseCrossSurfaceProposals(parsed, material)
 
@@ -415,7 +543,7 @@ export class CrossSurfaceGrowthCoordinator {
 
     await this.store.updateGrowthAutoEvolution(current => ({
       ...current,
-      growthTurnsSinceLastEvolve: 0,
+      growthTurnsSinceLastEvolve: Math.max(0, current.growthTurnsSinceLastEvolve - consumedTurns),
       growthLastEvolvedAt: completedAt,
       growthLastEvolveSummary: summary,
       ...pickDefined({
@@ -427,6 +555,15 @@ export class CrossSurfaceGrowthCoordinator {
     this.autoFailureCooldownUntil = 0
     this.publish()
     emitCompanionUpdated(this.ctx, 'growth')
+    this.ctx.logger.info(
+      'companion: cross-surface growth evolution completed trigger=%s surface=%s qq=%d mem=%d desktop=%d added=%d',
+      trigger,
+      material.surfaceDesc,
+      material.qqMessages.length,
+      material.memories.length,
+      material.desktopSnippets.length,
+      addedTraits.length,
+    )
     return {
       added: addedTraits.length,
       traits: addedTraits,

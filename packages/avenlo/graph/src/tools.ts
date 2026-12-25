@@ -50,15 +50,8 @@ const writeOutput = {
 } as const
 
 const readOutput = {
-  schema: {
-    type: 'object',
-    additionalProperties: false,
-    properties: { result: { type: 'string', required: true }, hash: { type: 'string', required: true } },
-  },
-  render: (_args: object, value: { result: string; hash: string }) => [
-    { type: 'text' as const, text: value.result },
-    { type: 'text' as const, text: `hash: ${value.hash}` },
-  ],
+  schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true }, hash: { type: 'string', required: true } } },
+  render: (_args: object, value: { result: string; hash: string }) => [{ type: 'text' as const, text: value.result }, { type: 'text' as const, text: `hash: ${value.hash}` }],
 } as const
 
 const MAX_GRAPH_BYTES = 2 * 1024 * 1024
@@ -93,21 +86,29 @@ function isGraphToolDeferralRegistrar(value: unknown): value is GraphToolDeferra
   return typeof value === 'object' && value !== null && 'registerAgentTool' in value && typeof value.registerAgentTool === 'function'
 }
 
-function isDisposerFn(value: unknown): value is () => void {
-  return typeof value === 'function'
-}
+const isDisposerFn = (value: unknown): value is () => void => typeof value === 'function'
 
-function withGraphKeyAliases(tool: ToolDefinition, aliases: Readonly<Record<string, string>>, label: string): ToolDefinition {
-  return { ...tool, execute(rawArgs, exec) {
-    if (!isRecord(rawArgs)) return tool.execute(rawArgs, exec)
+function withGraphKeyAliases(
+  tool: ToolDefinition, aliases: Readonly<Record<string, string>>, label: string,
+  transform?: (next: Record<string, unknown>) => void,
+): ToolDefinition {
+  const norm = (rawArgs: unknown): unknown => {
+    if (!isRecord(rawArgs)) return rawArgs
     const next: Record<string, unknown> = { ...rawArgs }
     for (const [alias, canonical] of Object.entries(aliases)) {
       if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
-      if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) throw new ToolArgsError([`graph (${label}): 请勿同时传入 ${canonical} 与别名 ${alias}。`])
+      if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) {
+        throw new ToolArgsError([`graph (${label}): 请勿同时传入 ${canonical} 与别名 ${alias}。`])
+      }
       next[canonical] = next[alias]; Reflect.deleteProperty(next, alias)
     }
-    return tool.execute(next, exec)
-  } }
+    transform?.(next); return next
+  }
+  const safe = (a: unknown) => tool.isConcurrencySafe?.(norm(a)) ?? false
+  const plan = (a: unknown) => (typeof tool.planAccess === 'function' ? tool.planAccess(norm(a)) : undefined)
+  return { ...tool, ...(tool.isConcurrencySafe === undefined ? {} : { isConcurrencySafe: safe }),
+    ...(typeof tool.planAccess === 'function' ? { planAccess: plan } : {}),
+    async execute(rawArgs, exec) { return tool.execute(norm(rawArgs), exec) } }
 }
 
 interface SandboxPolicyLike {
@@ -983,22 +984,22 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         }
       },
     }),
-    defineTool({
+    withGraphKeyAliases(defineTool({
       name: GRAPH_WRITE_TOOL,
       description: [
-        '写入当前工作目录可编辑 Avenlo 图（画图优先用本工具或 avenlo_graph_patch，禁退回 Mermaid/SVG）。',
+        '用于持久化结构图/脑图/流程图（.graph.json）；需要交互式动画/滑块/实验台演示改用 avenlo_explain_widget。写入当前工作目录可编辑 Avenlo 图（画图优先用本工具或 avenlo_graph_patch，禁退回 Mermaid/SVG）。',
         '新建路径须语义化（如 .avenlo/graphs/<topic>.graph.json）并设简洁顶层 name，禁 session-<uuid>；改现有图取 avenlo-graph-selection.graph.filePath（选区只决定修改范围，没有选中项仍修改同一文件；dirty: true 先处理）。',
         `格式：JSON 含 format:"avenlo-graph"、version:1、nodes、edges；可选 graphType(${GRAPH_TYPES.join('/')})、parentGraph、parentNodeId。`,
         '分层下钻：复杂系统先画第 1 层总览（3–5 frame、6–15 节点）并提示可点开子图；展开节点时同传 path+parent_path+parent_node_id+open_in_canvas:true 原子挂载 childGraph；同轮预建子图且留在总图传 open_in_canvas:false。',
         '排版：分层图（kind:"frame"+parentId）与有边无框图推荐统一省略 x/y（或全 0）自动分层防重叠；显式坐标（卡 340×150px）须水平步进>=420px、垂直>=220px、frame 内边距左右/底>=44px、顶>=76px，禁重叠压边。',
         `字段：frame 用中文序标配 color(${FRAME_COLORS.join('/')})；节点 label<=14 字、description 1–2 句、shape(${NODE_SHAPES.join('/')})；分组/素材 kind(${NODE_KINDS.join('/')})（普通省略），可选 certainty(${NODE_CERTAINTIES.join('/')})、collapsed、childGraph、sources(kind:${GRAPH_SOURCE_KINDS.join('/')}, label, path+line/page 或 http(s) href)。`,
         `连线：唯一 id+source/target，顺主轴少交叉，edgeKind(${EDGE_KINDS.join('/')})，label 2–8 字（常规可省）。`,
-        '安全：覆盖前先 avenlo_graph_read 取 hash 传 expected_hash（冲突先读合并），省略仅限新建；读写上限 2 MiB。',
+        '安全：expected_hash 始终校验目标 path 文件自身（写关联子图时也只对应子图 path，切勿传 parent_path 的 hash）；覆盖已有 path 前先 avenlo_graph_read 取 hash，新建必须省略；读写上限 2 MiB。',
       ].join(' '),
       parameters: {
         path: { type: 'string', required: true, examples: ['.avenlo/graphs/architecture.graph.json'], description: '图文件路径，相对会话工作目录（推荐 .avenlo/graphs/<readable-topic>.graph.json，严禁 session-<uuid>）。' },
-        json: { type: 'string', required: true, description: '完整图 JSON。推荐省略全部节点 x/y 触发自动排版；显式坐标须水平>=420px、垂直>=220px。' },
-        expected_hash: { type: 'string', description: '新建省略；覆盖传 avenlo_graph_read 返回的 64 位小写 SHA-256。' },
+        json: { required: true, oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }], description: '完整图 JSON 字符串（亦兼容直接传图 JSON 对象，自动序列化防双重转义）。推荐省略全部节点 x/y 触发自动排版；显式坐标须水平>=420px、垂直>=220px。' },
+        expected_hash: { type: 'string', description: '目标 path 文件自身的 64 位小写 SHA-256（仅覆盖已有 path 时传 avenlo_graph_read(path) 返回值；新建文件或新建关联子图时必须省略，切勿传 parent_path 的 hash）。' },
         parent_path: { type: 'string', description: '可选。关联子图时传父图相对路径（须与 parent_node_id 同传），原子回写父节点 childGraph。' },
         parent_node_id: { type: 'string', description: '可选。父图中挂载该子图的节点或 frame id（须与 parent_path 同传）。' },
         open_in_canvas: { type: 'boolean', description: '可选。写子图时是否切画布：展开节点传 true，后台预建保留总图传 false。' },
@@ -1006,7 +1007,7 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
       output: readOutput,
       timeoutMs: 30_000,
       async execute(rawArgs, execCtx: { readonly signal?: AbortSignal } = {}) {
-        const args = normalizeGraphWriteArgs(rawArgs)
+        const args = normalizeGraphWriteArgs({ ...rawArgs, json: typeof rawArgs.json === 'string' ? rawArgs.json : JSON.stringify(rawArgs.json) })
         if ((args.parent_path !== undefined) !== (args.parent_node_id !== undefined)) {
           throw new Error('graph: parent_path 与 parent_node_id 必须同时提供。')
         }
@@ -1026,11 +1027,13 @@ export function registerGraphTools(agent: Agent, options?: RegisterGraphToolsOpt
         const written = await commitGraphWrite(directory, args.path, args.json, expectedHash, edit, execCtx.signal, args.open_in_canvas)
         return { result: `已写入 ${written.nodeCount} 个节点、${written.edgeCount} 条边到 ${written.filePath}`, hash: written.sha256 }
       },
+    }), { expectedHash: 'expected_hash', parentPath: 'parent_path', parentNodeId: 'parent_node_id', openInCanvas: 'open_in_canvas' }, GRAPH_WRITE_TOOL, (next) => {
+      if (isRecord(next.json)) { try { next.json = JSON.stringify(next.json) } catch (e) { throw new ToolArgsError([`graph (${GRAPH_WRITE_TOOL}): json 对象无法序列化：${e instanceof Error ? e.message : String(e)}`]) } }
     }),
     withGraphKeyAliases(defineTool({
       name: GRAPH_PATCH_TOOL,
       description: [
-        '对已有 .graph.json / .json 图文件执行结构化增量补丁（每次 1 至 100 步），保留未涉及的节点、坐标、附件与扩展字段（禁退回 Mermaid/SVG）。',
+        '用于持久化结构图/脑图/流程图（.graph.json）的结构化增量补丁（每次 1 至 100 步），保留未涉及的节点、坐标、附件与扩展字段；需要交互式动画/滑块/实验台演示改用 avenlo_explain_widget（禁退回 Mermaid/SVG）。',
         '改现有图取 avenlo-graph-selection.graph.filePath（选区只决定修改范围，没有选中项仍修改同一文件；dirty: true 先处理）；修改已有大图的一部分节点或连线时优先使用本工具，减少全量 JSON 重写；新增节点请放入合适 parentId 或保持横向 >= 420px、纵向 >= 220px 间距，新增边标签保持 2–8 字少交叉。覆盖前须先用 avenlo_graph_read 获取最新 hash 并传为 expected_hash。',
       ].join(' '),
       parameters: {

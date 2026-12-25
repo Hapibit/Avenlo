@@ -327,7 +327,7 @@ describe('Avenlo Chrono-Engram Memory 4.0 Scale Benchmark & Governance Suite', (
     })
     expect(consolidatePlanNoise.action).toBe('discard_noise')
 
-    // Pillar 2 & 3: Two-tier lifecycle, auto-promotion (reuseCount >= 2 with provenance), FadeMem expiry, Reusable flywheel
+    // Pillar 2 & 3: Two-tier lifecycle, auto-promotion (reuseCount >= 2 with source memory IDs), FadeMem expiry, Reusable flywheel
     const shortRec = makeRecord('st-1', '项目构建习惯先运行 typecheck 再打包', {
       tier: 'short_term',
       reusableKind: 'procedure',

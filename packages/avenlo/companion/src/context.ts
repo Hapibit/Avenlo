@@ -30,16 +30,22 @@ import { bucketMinutesStep, isGlobalOwnerCrossSurfacePromise, pickDefined } from
 export type { ExpressionSnapshotInput } from './expression-style-cues.ts'
 
 const BASE_TUTORING_AFFECT_LINES = [
-  '探索与情绪指引（主会话，严禁出题、测验、打分或考核）：',
+  '探索与情绪指引（主会话，默认不主动出题、测验、打分或考核；仅在用户明确要求练习或自测时配合）：',
   '- 起点校准与直观先行：新概念先给 1 句核心直觉/类比，按追问展开；卡点微步拆解：`confused` 时用最小反例或单步追踪直击卡点（按需微调 `avenlo_companion_posture`）。',
   '- `aha` 时 1–2 句提炼可迁移不变量；纠错与简洁要求对事不对人，不扣心情、不改 `avenlo_companion_profile_set` 或 `avenlo_companion_growth`。',
 ] as const
+
+const TEACHING_STYLE_PRECEDENCE_LINE = '- 优先级说明：以下用户教学风格偏好覆盖默认类比/分步讲解措辞（但仍不得违反系统教学策略 `teaching:policy` 或用户当前明确的新指令）。'
 
 const TEACHING_STYLE_HINTS: Readonly<Record<CompanionTeachingStyle, string>> = {
   balanced: '',
   'analogy-first': '- 用户教学偏好（直观类比优先）：优先用生活直觉、具象画面和对比例子搭起心智模型，确认直觉立住后再点出术语与推导细节。',
   'hands-on-lab': '- 用户教学偏好（实验台动手优先）：涉及算法、状态机、公式或系统流程时优先生成轻量可拨弄交互实验台或结构图，鼓励用户亲自改参数观察因果。',
   'concise-direct': '- 用户教学偏好（极简直给结论）：先用 1–2 句直击关键结论与核心不变量，省略铺垫和比喻展开，仅在追问时补充细节或实验台。',
+}
+
+function escapeXmlJson(json: string): string {
+  return json.replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
 }
 
 function learningAdaptationHint(
@@ -132,7 +138,7 @@ function buildTutoringAffectLines(
   }
   return {
     styleHint,
-    signalLines: ['<recent_learning_signal>', canonicalJsonStringify(signalPayload), '</recent_learning_signal>'],
+    signalLines: ['<recent_learning_signal>', escapeXmlJson(canonicalJsonStringify(signalPayload)), '</recent_learning_signal>'],
   }
 }
 
@@ -150,7 +156,12 @@ export function renderTutoringAffectDynamicContext(
 ): string {
   const { styleHint, signalLines } = buildTutoringAffectLines(learningInput, nowOrStyle, maybeNow)
   if (!styleHint && signalLines.length === 0) return ''
-  return ['<companion_tutoring_affect>', ...(styleHint ? [styleHint] : []), ...signalLines, '</companion_tutoring_affect>'].join('\n')
+  return [
+    '<companion_tutoring_affect>',
+    ...(styleHint ? [TEACHING_STYLE_PRECEDENCE_LINE, styleHint] : []),
+    ...signalLines,
+    '</companion_tutoring_affect>',
+  ].join('\n')
 }
 
 /**
@@ -166,7 +177,9 @@ export function renderTutoringAffectContext(
   maybeNow?: number,
 ): string {
   const { styleHint, signalLines } = buildTutoringAffectLines(learningInput, nowOrStyle, maybeNow)
-  const headerLines = styleHint ? [...BASE_TUTORING_AFFECT_LINES, styleHint] : [...BASE_TUTORING_AFFECT_LINES]
+  const headerLines = styleHint
+    ? [...BASE_TUTORING_AFFECT_LINES, TEACHING_STYLE_PRECEDENCE_LINE, styleHint]
+    : [...BASE_TUTORING_AFFECT_LINES]
   return ['<companion_tutoring_affect>', ...headerLines, ...signalLines, '</companion_tutoring_affect>'].join('\n')
 }
 
@@ -189,6 +202,8 @@ export interface ExpressionContextOptions {
   readonly compactStaticProse?: boolean
   /** 可选粗粒度日程相位分桶宽度（分钟，默认 30），用于收敛 `now.start`/`now.end` 避免分钟抖动。 */
   readonly ambientBucketMinutes?: number
+  /** 当前会话处于实时语音通话或 Skydive 桌面接管时为 `true`，收束 `long`/高主动度/动作神态提示。 */
+  readonly spokenOrSkydiveActive?: boolean
 }
 
 /**
@@ -214,15 +229,18 @@ export function renderExpressionContext(
   const silent = snapshot.silent
   const {
     playfulness,
-    length: styleLength,
+    length: rawStyleLength,
     cute,
-    action,
+    action: rawAction,
     swearLevel,
     swearWords,
     filler,
     selfMock,
   } = snapshot.persona.style
-  const proactivity = snapshot.proactivity
+  const spokenOrSkydiveActive = options?.spokenOrSkydiveActive === true
+  const styleLength = spokenOrSkydiveActive && rawStyleLength === 'long' ? 'short' : rawStyleLength
+  const action = spokenOrSkydiveActive ? 0 : rawAction
+  const proactivity = spokenOrSkydiveActive ? Math.min(snapshot.proactivity, 57) : snapshot.proactivity
   const customStyle = snapshot.persona.style.custom?.trim() ?? ''
   const userAddressSummary = formatUserAddressCues(snapshot.persona.style.userAddresses)
   const isDefaultStyle = isNeutralStyleBaseline({
@@ -286,6 +304,7 @@ export function renderExpressionContext(
     mood,
     bodyCue,
     relationship,
+    spokenOrSkydiveActive,
   })
   if (
     !silent
@@ -323,7 +342,7 @@ export function renderExpressionContext(
       subjectiveInsights: subjectiveInsights.length > 0 ? subjectiveInsights : undefined,
     }),
   }
-  return `<companion_expression>\n${canonicalJsonStringify(payload)}\n</companion_expression>`
+  return `<companion_expression>\n${escapeXmlJson(canonicalJsonStringify(payload))}\n</companion_expression>`
 }
 
 /** 生活读取参数；未指定日期或周期时保留原近期视图。 */

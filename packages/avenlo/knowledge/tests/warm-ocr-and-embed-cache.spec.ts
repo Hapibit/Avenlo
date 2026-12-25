@@ -84,10 +84,6 @@ function createFakeWorkerFactory(options: { readonly autoCloseOnKill?: boolean; 
         emitter.off(event, listener)
         return worker
       },
-      removeListener(event, listener) {
-        emitter.removeListener(event, listener)
-        return worker
-      },
       send(message, callback) {
         if (closed) {
           callback?.(new Error('IPC channel closed'))
@@ -707,6 +703,52 @@ describe('QueryEmbeddingCache and knowledge store query caching', () => {
       await engine.close?.()
       vi.unstubAllEnvs()
       await rm(temp, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps error listener attached through SIGKILL in handleWorkerError until close fires so secondary errors never crash Host', async () => {
+    const emitter = new EventEmitter()
+    let killCount = 0
+    const fakeProc: LocalPdfOcrWorkerProcess = {
+      on(event, listener) { emitter.on(event, listener); return fakeProc },
+      once(event, listener) { emitter.once(event, listener); return fakeProc },
+      off(event, listener) { emitter.off(event, listener); return fakeProc },
+      send(_message, callback) { callback?.(null); return true },
+      kill() {
+        killCount += 1
+        // Emit a synchronous secondary error DURING kill('SIGKILL') — would throw uncaught if error listener was detached early!
+        emitter.emit('error', new Error('EPIPE during SIGKILL'))
+        return true
+      },
+      unref() {},
+      ref() {},
+    }
+
+    const host = new PersistentLocalPdfOcrHost({
+      idleTimeoutMs: 60_000,
+      requestTimeoutMs: 5_000,
+      spawnWorker: () => fakeProc,
+    })
+
+    try {
+      const pending = host.recognize(configA, pdfBytes, [1])
+      await Promise.resolve()
+
+      // Primary worker error triggers handleWorkerError -> kill('SIGKILL') -> synchronous secondary 'error'
+      expect(() => { emitter.emit('error', new Error('primary IPC error')) }).not.toThrow()
+      expect(killCount).toBe(1)
+      await expect(pending).rejects.toThrow('Local PDF OCR failed.')
+
+      // Subsequent async error BEFORE 'close' MUST ALSO be swallowed cleanly without uncaught EventEmitter throw
+      expect(emitter.listenerCount('error')).toBe(1)
+      expect(() => { emitter.emit('error', new Error('late async teardown error')) }).not.toThrow()
+      expect(killCount).toBe(1)
+
+      // Once 'close' fires, the error listener is detached cleanly (0 leak)
+      emitter.emit('close', null, 'SIGKILL')
+      expect(emitter.listenerCount('error')).toBe(0)
+    } finally {
+      await host.dispose()
     }
   })
 })

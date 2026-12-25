@@ -259,18 +259,12 @@ export interface LocalPdfOcrWorkerProcess {
   on(event: 'error', listener: (error: Error) => void): unknown
   /** Subscribe once to subprocess exit and IPC channel closure. */
   once(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
-  /** Detach a previously registered listener when available. */
-  off?(event: 'message', listener: (message: unknown) => void): unknown
-  /** Detach an error listener when available. */
-  off?(event: 'error', listener: (error: Error) => void): unknown
-  /** Detach a close listener when available. */
-  off?(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
-  /** Legacy EventEmitter listener removal fallback when `off` is unavailable. */
-  removeListener?(event: 'message', listener: (message: unknown) => void): unknown
-  /** Legacy EventEmitter error listener removal fallback when `off` is unavailable. */
-  removeListener?(event: 'error', listener: (error: Error) => void): unknown
-  /** Legacy EventEmitter close listener removal fallback when `off` is unavailable. */
-  removeListener?(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
+  /** Detach a previously registered message listener. */
+  off(event: 'message', listener: (message: unknown) => void): unknown
+  /** Detach a previously registered error listener. */
+  off(event: 'error', listener: (error: Error) => void): unknown
+  /** Detach a previously registered close listener. */
+  off(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
   /** Send one IPC message to the worker subprocess. */
   send(message: LocalPdfOcrWorkerRequest, callback?: (error: Error | null) => void): boolean
   /** Terminate the worker subprocess with the given signal. */
@@ -626,15 +620,9 @@ export class PersistentLocalPdfOcrHost {
 
   private detachWorkerListeners(slot: WorkerSlot): void {
     const proc = slot.process
-    if (proc.off !== undefined) {
-      proc.off('message', slot.onMessage)
-      proc.off('error', slot.onError)
-      proc.off('close', slot.onClose)
-    } else if (proc.removeListener !== undefined) {
-      proc.removeListener('message', slot.onMessage)
-      proc.removeListener('error', slot.onError)
-      proc.removeListener('close', slot.onClose)
-    }
+    proc.off('message', slot.onMessage)
+    proc.off('error', slot.onError)
+    proc.off('close', slot.onClose)
   }
 
   private spawnSlot(configKey: string): WorkerSlot {
@@ -737,12 +725,17 @@ export class PersistentLocalPdfOcrHost {
   }
 
   private handleWorkerError(slot: WorkerSlot): void {
+    const alreadyClosed = slot.closed
     slot.closed = true
     this.liveSlots.delete(slot)
     if (this.worker === slot) this.worker = undefined
-    this.detachWorkerListeners(slot)
+    if (alreadyClosed) return
+    const proc = slot.process
+    proc.off('message', slot.onMessage)
+    proc.off('close', slot.onClose)
+    proc.once('close', () => { proc.off('error', slot.onError) })
     try {
-      slot.process.kill('SIGKILL')
+      proc.kill('SIGKILL')
     } catch (error: unknown) {
       // Ignore secondary kill failure when spawn itself errored.
       reportKnowledgeUnexpectedFallback('ocr-error-kill', error, OCR_KILL_CODES)
@@ -968,6 +961,14 @@ export async function disposeLocalPdfOcrHost(): Promise<void> {
   }
 }
 
+function safeKillInspectChild(child: { kill(signal?: NodeJS.Signals | number): boolean }, scope: string): void {
+  try {
+    child.kill('SIGKILL')
+  } catch (error: unknown) {
+    reportKnowledgeUnexpectedFallback(scope, error, OCR_KILL_CODES)
+  }
+}
+
 /**
  * Inspect candidate local OCR runtime and PP-OCRv5 model directories in a 5-second disposable subprocess.
  * Verifies the 7 pinned runtime packages, 3 model file SHA-256 hashes, and `PaddleOcrService` CPU initialization
@@ -1016,14 +1017,14 @@ export async function inspectLocalPdfOcr(
 
     const timeout = setTimeout(() => {
       timedOut = true
-      child.kill('SIGKILL')
+      safeKillInspectChild(child, 'ocr-diagnose-timeout-kill')
     }, OCR_DIAGNOSE_TIMEOUT_MS)
 
     const abort = signal === undefined
       ? undefined
       : addAbortListener(signal, () => {
         callerAborted = true
-        child.kill('SIGKILL')
+        safeKillInspectChild(child, 'ocr-diagnose-abort-kill')
       })
 
     const finish = createOnceSettler(() => {
@@ -1032,7 +1033,7 @@ export async function inspectLocalPdfOcr(
     })
 
     child.on('error', () => {
-      child.kill('SIGKILL')
+      safeKillInspectChild(child, 'ocr-diagnose-error-kill')
       finish(() => {
         if (callerAborted) {
           reject(toAbortError(signal))
@@ -1044,7 +1045,7 @@ export async function inspectLocalPdfOcr(
 
     child.on('message', (message: unknown) => {
       if (rawReply === undefined) rawReply = message
-      else child.kill('SIGKILL')
+      else safeKillInspectChild(child, 'ocr-diagnose-extra-message-kill')
     })
 
     child.once('close', (code) => {
@@ -1068,10 +1069,10 @@ export async function inspectLocalPdfOcr(
 
     try {
       child.send({ mode: 'diagnose', runtimeDirectory, modelDirectory }, (error) => {
-        if (error) child.kill('SIGKILL')
+        if (error) safeKillInspectChild(child, 'ocr-diagnose-send-cb-kill')
       })
     } catch {
-      child.kill('SIGKILL')
+      safeKillInspectChild(child, 'ocr-diagnose-send-kill')
     }
   })
 }

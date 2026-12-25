@@ -11,6 +11,7 @@ import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
+import { AttentionArbiter } from '../src/attention-arbiter.ts'
 import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
 import * as companion from '../src/index.ts'
@@ -1273,4 +1274,463 @@ it('aborts hung silent LLM calls via timeout without wedging inFlightCheck or ha
   const inFlight = scheduler.runSilentBackgroundCheck(nextNight)
   await expect(scheduler.dispose()).resolves.toBeUndefined()
   await inFlight
+})
+
+it('preserves LLM failure backoff and suppressedConfigError across subagent and same-model root lifecycle events', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+  }
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  await store.applyLife(
+    { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 22 } },
+    { human: true },
+    signal(),
+  )
+  const lifetime = new AbortController()
+  const nowMs = new Date(2026, 10, 28, 22, 15, 0).getTime()
+  const arbiter = new AttentionArbiter({ now: () => nowMs, readProactivity: () => 80 })
+  vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, { arbiter })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    await scheduler.dispose()
+    arbiter.dispose()
+    bridge.dispose()
+  })
+
+  // 1) Transient slot failure sets 5-minute slotFailureCooldown
+  let genCalls = 0
+  const genSpy = vi.spyOn(bridge, 'generateSilently').mockImplementation(async () => {
+    genCalls += 1
+    throw new Error('upstream 503 temporary overload')
+  })
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(genCalls).toBe(1)
+  const wakeupAfterSlotFail = scheduler.computeNextWakeupAt(nowMs)
+  expect(wakeupAfterSlotFail).toBe(nowMs + 5 * 60_000)
+
+  // Subagent create + dispose must NOT wipe slotFailureCooldowns
+  const sub = await h.ctx.agents.create({
+    sessionId: SessionId('sched-subagent-backoff'),
+    parentAgent: h.rootA,
+    agentOptions: { provider: 'mock', model: 'mock' },
+  })
+  await sub.dispose()
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(nowMs + 5 * 60_000)
+  await scheduler.runSilentBackgroundCheck(nowMs + 30_000)
+  expect(genCalls).toBe(1)
+
+  // Root agent create + dispose with same model must NOT wipe slotFailureCooldowns either
+  const peerRoot = await h.ctx.agents.create({
+    sessionId: SessionId('sched-root-same-model'),
+    agentOptions: { provider: 'mock', model: 'mock' },
+  })
+  await peerRoot.dispose()
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(nowMs + 5 * 60_000)
+  await scheduler.runSilentBackgroundCheck(nowMs + 60_000)
+  expect(genCalls).toBe(1)
+
+  // 2) Static config error sets suppressedConfigError and defers wakeup to nextLocalMidnight (no 60s spin all day)
+  const expectedMidnight = new Date(2026, 10, 29, 0, 0, 0, 0).getTime()
+  await scheduler.sync()
+  genSpy.mockImplementation(async () => {
+    genCalls += 1
+    const err = new Error('missing api key') as Error & { code: string }
+    err.code = 'MISSING_CREDENTIAL'
+    throw err
+  })
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(genCalls).toBe(2)
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(expectedMidnight)
+
+  // Subagent create + dispose must NOT clear suppressedConfigError or midnight deferral
+  const sub2 = await h.ctx.agents.create({
+    sessionId: SessionId('sched-subagent-config'),
+    parentAgent: h.rootA,
+    agentOptions: { provider: 'mock', model: 'mock' },
+  })
+  await sub2.dispose()
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(expectedMidnight)
+  await scheduler.runSilentBackgroundCheck(nowMs + 70_000)
+  expect(genCalls).toBe(2)
+  expect(scheduler.computeNextWakeupAt(nowMs + 70_000)).toBe(expectedMidnight)
+
+  // Root agent with the SAME modelKey must NOT clear suppressedConfigError
+  const sameModelRoot = await h.ctx.agents.create({
+    sessionId: SessionId('sched-root-same-key'),
+    agentOptions: { provider: 'mock', model: 'mock' },
+  })
+  await scheduler.runSilentBackgroundCheck(nowMs + 140_000)
+  expect(genCalls).toBe(2)
+  expect(scheduler.computeNextWakeupAt(nowMs + 140_000)).toBe(expectedMidnight)
+  await sameModelRoot.dispose()
+
+  // Root agent bringing a DIFFERENT modelKey DOES clear suppressedConfigError & midnight deferral so the new model can run
+  await h.disposeRootA()
+  genSpy.mockResolvedValueOnce({ ok: true, command: { kind: 'diary', date: '2026-11-28', text: '恢复', moodLabel: '平实' } })
+  const changedModelRoot = await h.ctx.agents.create({
+    sessionId: SessionId('sched-root-new-model'),
+    agentOptions: { provider: 'mock', model: 'mock-v2' },
+  })
+  cleanups.push(async () => { await changedModelRoot.dispose() })
+  expect(scheduler.computeNextWakeupAt(nowMs + 140_000)).toBe(nowMs + 140_000)
+  await scheduler.runSilentBackgroundCheck(nowMs + 140_000)
+  expect(genCalls).toBe(2)
+  expect(genSpy).toHaveBeenCalledTimes(3)
+})
+
+it('wakes on schedule for failed/deferred dream retries instead of sleeping until tomorrow and stops after max attempts', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  let nowMs = new Date(2026, 10, 29, 23, 15, 0).getTime()
+  vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  let dreamResult: { committed: unknown[]; drafts: unknown[]; skippedReason?: string } = {
+    committed: [],
+    drafts: [],
+    skippedReason: 'llm-failed',
+  }
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+    Reflect.apply(provideFn, h.ctx, ['avenloMemoryConsolidate', {
+      hasUnconsolidatedCues: () => true,
+      consolidateDream: async () => dreamResult,
+    }])
+  }
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  await store.applyLife(
+    { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
+    { human: true },
+    signal(),
+  )
+  // Today's diary already exists -> normally next wakeup would be tomorrow 23:00!
+  await store.applyLife(
+    { kind: 'diary', date: '2026-11-29', text: '今日日记已完成，待做梦巩固。', moodLabel: '沉静' },
+    { human: true },
+    signal(),
+  )
+  const arbiter = new AttentionArbiter({ now: () => nowMs, readProactivity: () => 80 })
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, { arbiter })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    await scheduler.dispose()
+    arbiter.dispose()
+    bridge.dispose()
+  })
+
+  const tomorrowDiaryAt = new Date(2026, 10, 30, 23, 0, 0, 0).getTime()
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(tomorrowDiaryAt)
+
+  // Attempt 1 fails -> backoff 5m -> computeNextWakeupAt MUST wake in 5m, NOT tomorrow!
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(nowMs + 5 * 60_000)
+  expect(arbiter.nextWakeupAt()).toBe(nowMs + 5 * 60_000)
+
+  // Attempt 2 (+5m) fails -> backoff 5m
+  nowMs += 5 * 60_000
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(nowMs + 5 * 60_000)
+
+  // Attempt 3 (+5m) fails -> backoff 15m
+  nowMs += 5 * 60_000
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(nowMs + 15 * 60_000)
+
+  // Attempt 4 (+15m) fails -> reaches max attempts (4) -> falls back to tomorrow 23:00
+  nowMs += 15 * 60_000
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(tomorrowDiaryAt)
+
+  // Next day: retry succeeds and clears retry entry cleanly
+  nowMs = new Date(2026, 10, 30, 23, 15, 0).getTime()
+  await store.applyLife(
+    { kind: 'diary', date: '2026-11-30', text: '次日日记完成。', moodLabel: '宁静' },
+    { human: true },
+    signal(),
+  )
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(nowMs + 5 * 60_000)
+  dreamResult = { committed: [], drafts: [] }
+  nowMs += 5 * 60_000
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(scheduler.dreamConsolidatedDay(h.rootA.session.id)).toBe('2026-11-30')
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(new Date(2026, 11, 1, 23, 0, 0, 0).getTime())
+})
+
+it('prevents concurrent maybeConsolidateDream TOCTOU runs across resolveModelInfo await and preserves lastDreamDay on in-flight skip', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  const nowMs = new Date(2026, 11, 1, 23, 15, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(nowMs)
+
+  let releaseModelInfo!: () => void
+  const modelInfoGate = new Promise<void>((resolveGate) => { releaseModelInfo = resolveGate })
+  let modelInfoCalls = 0
+  const origResolve = h.ctx.llm.resolveModelInfo.bind(h.ctx.llm)
+  vi.spyOn(h.ctx.llm, 'resolveModelInfo').mockImplementation(async (provider, model, sig) => {
+    modelInfoCalls += 1
+    if (modelInfoCalls === 1) await modelInfoGate
+    return await origResolve(provider, model, sig)
+  })
+
+  let consolidateCalls = 0
+  let nextOutcome: { committed: unknown[]; drafts: unknown[]; skippedReason?: string } = { committed: [], drafts: [] }
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+    Reflect.apply(provideFn, h.ctx, ['avenloMemoryConsolidate', {
+      hasUnconsolidatedCues: () => true,
+      consolidateDream: async () => {
+        consolidateCalls += 1
+        return nextOutcome
+      },
+    }])
+  }
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  await store.applyLife(
+    { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
+    { human: true },
+    signal(),
+  )
+  await store.applyLife(
+    { kind: 'diary', date: '2026-12-01', text: '并发做梦竞态验证。', moodLabel: '宁静' },
+    { human: true },
+    signal(),
+  )
+  const arbiter = new AttentionArbiter({ now: () => nowMs, readProactivity: () => 80 })
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, { arbiter })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    await scheduler.dispose()
+    arbiter.dispose()
+    bridge.dispose()
+  })
+
+  // Start two concurrent maybeConsolidateDream calls during the resolveModelInfo await window
+  const maybeConsolidate = Reflect.get(scheduler, 'maybeConsolidateDream') as (sid: string, now?: number) => Promise<boolean>
+  const run1 = maybeConsolidate.call(scheduler, h.rootA.session.id, nowMs)
+  await vi.waitFor(() => { expect(modelInfoCalls).toBe(1) })
+  const run2 = maybeConsolidate.call(scheduler, h.rootA.session.id, nowMs)
+
+  // Second caller must short-circuit synchronously before calling resolveModelInfo or consolidateDream
+  expect(await run2).toBe(false)
+  expect(modelInfoCalls).toBe(1)
+  releaseModelInfo()
+  expect(await run1).toBe(true)
+  expect(consolidateCalls).toBe(1)
+  expect(scheduler.dreamConsolidatedDay(h.rootA.session.id)).toBe('2026-12-01')
+
+  // On next day, an 'in-flight' skip from memory store must NOT delete an existing lastDreamDay or leak reserved budget
+  const day2Ms = new Date(2026, 11, 2, 23, 15, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(day2Ms)
+  const lastDreamMap = Reflect.get(scheduler, 'lastDreamDayBySession') as Map<string, string>
+  nextOutcome = { committed: [], drafts: [], skippedReason: 'in-flight' }
+  const origConsolidate = Reflect.get(h.ctx.get('avenloMemoryConsolidate') as object, 'consolidateDream') as () => Promise<unknown>
+  Reflect.set(h.ctx.get('avenloMemoryConsolidate') as object, 'consolidateDream', async () => {
+    // Simulate a sibling path completing today's dream before this call gets 'in-flight'
+    lastDreamMap.set(h.rootA.session.id, '2026-12-02')
+    return await origConsolidate()
+  })
+  expect(await maybeConsolidate.call(scheduler, h.rootA.session.id, day2Ms)).toBe(false)
+  expect(scheduler.dreamConsolidatedDay(h.rootA.session.id)).toBe('2026-12-02')
+  expect(arbiter.getBackgroundLlmBudget(day2Ms).usedCalls).toBe(0)
+})
+
+it('fails closed in maybeConsolidateDream when model/resolveModelInfo is missing, bills returned or conservative non-zero tokens, and settles cross-midnight with fresh Date.now()', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  let clock = new Date(2026, 11, 3, 23, 59, 55).getTime()
+  vi.spyOn(Date, 'now').mockImplementation(() => clock)
+
+  let nextDreamOutcome: Record<string, unknown> = { committed: [], drafts: [], usedTokens: 420 }
+  let currentDefaultSelection: { provider: string; model: string } | undefined = { provider: 'mock', model: 'mock' }
+  let onDreamStart: (() => void) | undefined
+  let dreamGate: Promise<void> | undefined
+  let dreamCalls = 0
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => currentDefaultSelection,
+    }])
+    Reflect.apply(provideFn, h.ctx, ['avenloMemoryConsolidate', {
+      hasUnconsolidatedCues: () => true,
+      consolidateDream: async () => {
+        dreamCalls += 1
+        onDreamStart?.()
+        if (dreamGate !== undefined) await dreamGate
+        return nextDreamOutcome
+      },
+    }])
+  }
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  const arbiter = new AttentionArbiter({ now: () => clock, readProactivity: () => 80 })
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, { arbiter })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    await scheduler.dispose()
+    arbiter.dispose()
+    bridge.dispose()
+  })
+
+  const maybeConsolidate = Reflect.get(scheduler, 'maybeConsolidateDream') as (sid: string, now?: number) => Promise<boolean>
+
+  // 1. Missing llm.resolveModelInfo MUST fail closed (never acquire permit or invoke consolidateDream)
+  const permitSpy = vi.spyOn(arbiter, 'acquireBackgroundLlmPermit')
+  const origResolveDesc = Object.getOwnPropertyDescriptor(h.ctx.llm, 'resolveModelInfo')
+  Object.defineProperty(h.ctx.llm, 'resolveModelInfo', { value: undefined, configurable: true, writable: true })
+  try {
+    expect(await maybeConsolidate.call(scheduler, h.rootA.session.id, clock)).toBe(false)
+    expect(permitSpy).not.toHaveBeenCalled()
+    expect(dreamCalls).toBe(0)
+  } finally {
+    if (origResolveDesc !== undefined) Object.defineProperty(h.ctx.llm, 'resolveModelInfo', origResolveDesc)
+    else Reflect.deleteProperty(h.ctx.llm, 'resolveModelInfo')
+  }
+
+  // 2. Missing provider/modelId MUST fail closed
+  const origRootProvider = h.rootA.options.provider
+  const origRootModel = h.rootA.options.model
+  currentDefaultSelection = undefined
+  Reflect.set(h.rootA.options, 'provider', '')
+  Reflect.set(h.rootA.options, 'model', '')
+  try {
+    expect(await maybeConsolidate.call(scheduler, h.rootA.session.id, clock)).toBe(false)
+    expect(permitSpy).not.toHaveBeenCalled()
+    expect(dreamCalls).toBe(0)
+  } finally {
+    Reflect.set(h.rootA.options, 'provider', origRootProvider)
+    Reflect.set(h.rootA.options, 'model', origRootModel)
+    currentDefaultSelection = { provider: 'mock', model: 'mock' }
+  }
+
+  // 3. Explicit usedTokens returned by consolidateDream + cross-midnight settlement uses fresh Day 2 Date.now()
+  let releaseDream!: () => void
+  dreamGate = new Promise<void>((resolveGate) => { releaseDream = resolveGate })
+  let dreamEntered!: () => void
+  const enteredPromise = new Promise<void>((resolveEnter) => { dreamEntered = resolveEnter })
+  onDreamStart = () => { dreamEntered() }
+
+  const usageSpy = vi.spyOn(arbiter, 'recordBackgroundLlmUsage')
+  const day1Late = clock
+  const day2Early = new Date(2026, 11, 4, 0, 0, 5).getTime()
+  const crossMidnightRun = maybeConsolidate.call(scheduler, h.rootA.session.id, day1Late)
+  await enteredPromise
+  clock = day2Early
+  releaseDream()
+  expect(await crossMidnightRun).toBe(true)
+  expect(usageSpy).toHaveBeenCalledWith(420, day2Early, expect.any(String))
+  expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+    day: '2026-12-04',
+    usedCalls: 1,
+    usedTokens: 420,
+  })
+
+  // 4. Dispatched consolidateDream omitting token count bills conservative non-zero estimate (NOT 0)
+  clock = new Date(2026, 11, 5, 23, 15, 0).getTime()
+  dreamGate = undefined
+  onDreamStart = undefined
+  nextDreamOutcome = { committed: [], drafts: [] }
+  expect(await maybeConsolidate.call(scheduler, h.rootA.session.id, clock)).toBe(true)
+  expect(arbiter.getBackgroundLlmBudget(clock).usedCalls).toBe(1)
+  expect(arbiter.getBackgroundLlmBudget(clock).usedTokens).toBeGreaterThan(0)
+})
+
+it('defers wakeup to nextLocalMidnight on pre-check modelCheck.issue and awaits in-flight scheduled maybeConsolidateDream in dispose()', async () => {
+  const h = await createRuntimeFixture()
+  await h.disposeRootB()
+  const nowMs = new Date(2026, 11, 6, 23, 15, 0).getTime()
+  vi.spyOn(Date, 'now').mockReturnValue(nowMs)
+
+  const store = await CompanionStore.open(join(h.root, 'avenlo', 'avenlo-core.sqlite'))
+  await store.applyLife(
+    { kind: 'settings', settings: { scheduleEnabled: false, dayplanEnabled: false, reviewEnabled: false, diaryEnabled: true, diaryHour: 23 } },
+    { human: true },
+    signal(),
+  )
+
+  let dreamStarted!: () => void
+  const dreamStartedPromise = new Promise<void>((resolveStart) => { dreamStarted = resolveStart })
+  let finishDream!: () => void
+  const dreamWait = new Promise<void>((resolveDone) => { finishDream = resolveDone })
+  let dreamSignalAborted = false
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+    Reflect.apply(provideFn, h.ctx, ['avenloMemoryConsolidate', {
+      hasUnconsolidatedCues: () => true,
+      consolidateDream: async (_sid: string, _day: string, dreamSig?: AbortSignal) => {
+        dreamStarted()
+        dreamSig?.addEventListener('abort', () => { dreamSignalAborted = true }, { once: true })
+        await dreamWait
+        return { committed: [], drafts: [] }
+      },
+    }])
+  }
+
+  const arbiter = new AttentionArbiter({ now: () => nowMs, readProactivity: () => 80 })
+  const lifetime = new AbortController()
+  const bridge = new CompanionGenerationBridge(h.ctx, store, lifetime.signal)
+  const scheduler = new CompanionLifeScheduler(h.ctx, store, bridge, lifetime.signal, undefined, {
+    arbiter,
+    disposeTimeoutMs: 2_000,
+  })
+  scheduler.clearBootGrace()
+  cleanups.push(async () => {
+    finishDream()
+    await scheduler.dispose()
+    arbiter.dispose()
+    bridge.dispose()
+  })
+
+  // 1. Pre-check modelCheck.issue (static credential error) MUST defer to nextLocalMidnight instead of 60s
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const expectedMidnight = new Date(2026, 11, 7, 0, 0, 0, 0).getTime()
+  const resolveModelSpy = vi.spyOn(h.ctx.llm, 'resolveModelInfo').mockRejectedValue(
+    Object.assign(new Error('missing api key'), { code: 'MISSING_CREDENTIAL' }),
+  )
+  await scheduler.runSilentBackgroundCheck(nowMs)
+  expect(scheduler.computeNextWakeupAt(nowMs)).toBe(expectedMidnight)
+  // Subsequent suppressedConfigError short-circuit also keeps nextLocalMidnight
+  await scheduler.runSilentBackgroundCheck(nowMs + 70_000)
+  expect(scheduler.computeNextWakeupAt(nowMs + 70_000)).toBe(expectedMidnight)
+  expect(warnSpy).toHaveBeenCalledTimes(1)
+  resolveModelSpy.mockRestore()
+  await scheduler.sync()
+
+  // 2. Fire-and-forget scheduleDreamAfterSettle -> maybeConsolidateDream MUST be awaited by dispose()
+  const scheduleDream = Reflect.get(scheduler, 'scheduleDreamAfterSettle') as (sid: string) => void
+  scheduleDream.call(scheduler, h.rootA.session.id)
+  await dreamStartedPromise
+
+  let disposeDone = false
+  const disposePromise = scheduler.dispose().then(() => { disposeDone = true })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(dreamSignalAborted).toBe(true)
+  expect(disposeDone).toBe(false)
+
+  finishDream()
+  await disposePromise
+  expect(disposeDone).toBe(true)
 })

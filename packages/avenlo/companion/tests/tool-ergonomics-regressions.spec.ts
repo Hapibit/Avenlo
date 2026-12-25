@@ -173,12 +173,42 @@ describe('companion custom tool ergonomics regressions', () => {
     expect(badWrite.isError).toBe(true)
     expect(JSON.stringify(badWrite.content)).toContain('command')
 
-    // 5. B4: Wrong-typed aliases and conflicting dual keys must throw instead of silently dropping!
-    const badPromiseDue = await h.call('avenlo_companion_life', {
+    // 5. B4 + ISO-8601 coercion: timezone-qualified ISO-8601 strings coerce cleanly to Unix ms,
+    //    while timezone-less strings, invalid types, and dual-key conflicts fail with actionable format examples!
+    const isoUtcPromise = unwrapJson(await h.call('avenlo_companion_life', {
       action: 'write',
-      command: { kind: 'promise', text: '测试错误期限', due_at: '2026-11-14T10:00:00Z' },
+      command: { kind: 'promise', text: 'ISO UTC 期限承诺', due_at: '2026-11-14T10:00:00Z' },
+    }))
+    expect(isoUtcPromise).toMatchObject({ saved: true, kind: 'promise' })
+    expect(h.store.lifeOverview(TEST_DATE).promises).toEqual(expect.arrayContaining([
+      expect.objectContaining({ text: 'ISO UTC 期限承诺', dueAt: Date.UTC(2026, 10, 14, 10, 0, 0) }),
+    ]))
+
+    const isoOffsetPromise = unwrapJson(await h.call('avenlo_companion_life', {
+      action: 'write',
+      command: { kind: 'promise', text: 'ISO 东八区期限承诺', dueAt: '2026-12-25T23:00:00+08:00' },
+    }))
+    expect(isoOffsetPromise).toMatchObject({ saved: true, kind: 'promise' })
+    expect(h.store.lifeOverview(TEST_DATE).promises).toEqual(expect.arrayContaining([
+      expect.objectContaining({ text: 'ISO 东八区期限承诺', dueAt: Date.parse('2026-12-25T23:00:00+08:00') }),
+    ]))
+
+    const tzLessPromiseDue = await h.call('avenlo_companion_life', {
+      action: 'write',
+      command: { kind: 'promise', text: '无时区拒绝', due_at: '2026-11-14T10:00:00' },
     })
-    expect(badPromiseDue.isError).toBe(true)
+    expect(tzLessPromiseDue.isError).toBe(true)
+    expect(JSON.stringify(tzLessPromiseDue.content)).toContain('2026-12-25T23:00:00+08:00')
+
+    const missingReviewPeriod = await h.call('avenlo_companion_life', {
+      action: 'write',
+      command: { kind: 'review', date: TEST_DATE, text: '缺周期' },
+    })
+    expect(missingReviewPeriod.isError).toBe(true)
+    const missingReviewText = missingReviewPeriod.content.map(b => (b.type === 'text' ? b.text : '')).join('')
+    expect(missingReviewText).toContain('kind="review"')
+    expect(missingReviewText).toContain('daily / weekly / monthly')
+
     const dualAliasConflict = await h.call('avenlo_companion_life', {
       action: 'write',
       command: { kind: 'promise', text: '冲突双键', dueAt: promiseDue, due_at: promiseDue + 1000 },
@@ -224,10 +254,47 @@ describe('companion custom tool ergonomics regressions', () => {
     const dueMs = Date.UTC(2026, 10, 14, 10, 0)
     const badDue = await h.call('avenlo_companion_todo', {
       action: 'add',
-      text: '误传字符串期限',
+      text: '误传无时区字符串期限',
       dueAt: '2026-11-14',
     })
     expect(badDue.isError).toBe(true)
+    expect(JSON.stringify(badDue.content)).toContain('2026-12-25T23:00:00+08:00')
+
+    const tzLessTodoDue = await h.call('avenlo_companion_todo', {
+      action: 'add',
+      text: '无时区日期时间拒绝',
+      due_at: '2026-12-25T23:00:00',
+    })
+    expect(tzLessTodoDue.isError).toBe(true)
+    expect(JSON.stringify(tzLessTodoDue.content)).toContain('2026-12-25T23:00:00+08:00')
+
+    const missingTodoText = await h.call('avenlo_companion_todo', { action: 'add' })
+    expect(missingTodoText.isError).toBe(true)
+    const missingTodoMsg = missingTodoText.content.map(b => (b.type === 'text' ? b.text : '')).join('')
+    expect(missingTodoMsg).toContain('action="add"')
+    expect(missingTodoMsg).toContain('text')
+
+    const isoTodoAdded = unwrapJson(await h.call('avenlo_companion_todo', {
+      action: 'add',
+      text: '带东八区时区的待办',
+      due_at: '2026-12-25T23:00:00+08:00',
+    }))
+    expect(isoTodoAdded).toMatchObject({
+      text: '带东八区时区的待办',
+      dueAt: Date.parse('2026-12-25T23:00:00+08:00'),
+      done: false,
+    })
+
+    const isoUtcTodoUpdated = unwrapJson(await h.call('avenlo_companion_todo', {
+      action: 'update',
+      id: isoTodoAdded.id,
+      due_at: '2026-12-26T01:30:00Z',
+      expected_updated_at: isoTodoAdded.updatedAt,
+    }))
+    expect(isoUtcTodoUpdated).toMatchObject({
+      id: isoTodoAdded.id,
+      dueAt: Date.UTC(2026, 11, 26, 1, 30, 0),
+    })
 
     const unknownTodoKey = await h.call('avenlo_companion_todo', {
       action: 'add',

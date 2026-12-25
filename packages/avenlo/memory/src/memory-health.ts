@@ -152,7 +152,7 @@ function formatPreviewText(text: string, maxChars = MAX_PREVIEW_CHARS): string {
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
-function truncateUtf8Bytes(text: string, maxBytes: number): string {
+function truncateUtf8Graphemes(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
   const graphemes = Array.from(GRAPHEME_SEGMENTER.segment(text), seg => seg.segment)
   let lo = 0
@@ -480,7 +480,7 @@ export function buildSafeMergeProposalText(
   const primaryCanonical = canonicalFact(primary)
   if (primaryCanonical.length > 0) coveredCanonicals.add(primaryCanonical)
 
-  let merged = truncateUtf8Bytes(primary, MAX_MERGE_PROPOSAL_BYTES)
+  let merged = truncateUtf8Graphemes(primary, MAX_MERGE_PROPOSAL_BYTES)
   const useHanSeparator = /\p{Script_Extensions=Han}/u.test(merged)
   const separator = useHanSeparator ? '；' : '; '
 
@@ -516,7 +516,7 @@ export function buildSafeMergeProposalText(
     }
   }
 
-  merged = truncateUtf8Bytes(merged, MAX_MERGE_PROPOSAL_BYTES)
+  merged = truncateUtf8Graphemes(merged, MAX_MERGE_PROPOSAL_BYTES)
   refuseSecrets(merged)
   return merged
 }

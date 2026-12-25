@@ -200,7 +200,7 @@ describe('avenlo-companion living companion extensions', () => {
     if (!rootRequest) return
     const rootSystem = systemPromptText(rootRequest)
     expect(rootSystem).toContain('<companion_tutoring_guide>')
-    expect(rootSystem).toContain('严禁出题、测验、打分或考核')
+    expect(rootSystem).toContain('默认不主动出题、测验、打分或考核；仅在用户明确要求练习或自测时配合')
     expect(rootSystem).toContain('avenlo_companion_posture')
     expect(rootSystem).toContain('recentPetMoment')
     const rootContext = runtimeContextText(rootRequest)

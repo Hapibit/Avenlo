@@ -3,7 +3,6 @@
  * 与情景→语义睡眠巩固 & 令牌预算边际增益打包引擎。
  * 严格无模块级可变全局状态，缓存按实例与 `contentGeneration` 绑定。
  */
-import { createHash } from 'node:crypto'
 import { canonicalFact } from './evolution.ts'
 import { extractDeterministicSlotKey, extractEntityKeys } from './fsrs.ts'
 import { computeReusableRecallBoost, scopeSpecificityRank } from './memory-governance.ts'
@@ -42,6 +41,24 @@ const ASSOCIATIVE_CONCEPT_HUBS: readonly { readonly hub: string; readonly patter
     pattern: /(?:周报|例会|日程|闹钟|习惯|每周|每天|作息|截止|deadline|meeting|weekly|schedule|routine)/iu,
   },
 ]
+
+/** 高优先级安全/饮食红线概念枢纽集合：即便已有弱词法命中也须触发联想扩散召回。 */
+export const PRIORITY_CONSTRAINT_HUBS: ReadonlySet<string> = new Set(['hub:dining_diet', 'hub:health_safety'])
+
+const ASSOCIATIVE_CONSTRAINT_RE = /(?:过敏|忌口|禁止|禁用|严禁|不能吃|切忌|红线|allergic|allergy|forbid|must\s+not|never\s+(?:eat|drink|use))/iu
+
+/** 判断记忆记录是否属于高优先级红线/忌口约束条目。 */
+export function isAssociativeConstraintRecord(record: Pick<MemoryRecord, 'reusableKind' | 'text'>): boolean {
+  return record.reusableKind === 'constraint' || ASSOCIATIVE_CONSTRAINT_RE.test(record.text)
+}
+
+/** 判断查询文本是否命中高优先级约束概念枢纽（如饮食忌口/健康安全红线）。 */
+export function hasPriorityConstraintHubQuery(query: string): boolean {
+  for (const hub of ASSOCIATIVE_CONCEPT_HUBS) {
+    if (hub.constraintBoost === true && hub.pattern.test(query)) return true
+  }
+  return false
+}
 
 const STOP_ANCHORS = new Set([
   '用户', '我们', '自己', '这个', '那个', '什么', '怎么', '为什么', '可以', '需要', '应该',
@@ -370,7 +387,7 @@ export function consolidateEpisodicCluster(
       }
     }
 
-    // Order newest/longest first; keep unique sentences preserving provenance without hallucination
+    // Order newest/longest first; keep unique sentences preserving source memory IDs without hallucination
     cluster.sort((a, b) => b.text.length - a.text.length || b.createdAt.localeCompare(a.createdAt))
     const representative = cluster[0] ?? base
     const uniqueParts: string[] = []
@@ -454,12 +471,7 @@ export function packMemoryContextByBudget(
   return selected
 }
 
-/** 计算稳定生成快照指纹（辅助缓存失效判定）。 */
-export function hashRecordIdsRevision(ids: readonly MemoryId[]): string {
-  return createHash('sha256').update(ids.join(','), 'utf8').digest('hex').slice(0, 16)
-}
-
-/** 将 Spreading Activation 联想召回命中（即使零字面重合）与已有 BM25 scoredHits 融合。 */
+/** 将 Spreading Activation 联想召回命中（零字面重合、弱词法未满额或高优先级约束枢纽）与已有 BM25 scoredHits 融合。 */
 export function mergeAssociativeScoredHits(params: {
   readonly associativeIndex: AssociativeGraphIndex
   readonly records: readonly MemoryRecord[]
@@ -473,7 +485,9 @@ export function mergeAssociativeScoredHits(params: {
 }): readonly { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }[] {
   const { associativeIndex, records, contentGeneration, query, scoredHits, visibleIds, resolvedView, limit, minBm25Score } = params
   associativeIndex.ensureBuilt(records, contentGeneration)
-  if (scoredHits.length > 0 || query.trim().length < 2) return scoredHits
+  if (query.trim().length < 2) return scoredHits
+  const hasPriorityHub = hasPriorityConstraintHubQuery(query)
+  if (scoredHits.length >= limit && !hasPriorityHub) return scoredHits
   const spreadHits = associativeIndex.spreadActivation({
     query,
     visibleIds,
@@ -483,12 +497,37 @@ export function mergeAssociativeScoredHits(params: {
   })
   if (spreadHits.length === 0) return scoredHits
   const seen = new Set(scoredHits.map(h => h.id))
+  const topHit = scoredHits[0]
+  const recordById = topHit === undefined ? undefined : new Map(records.map(r => [r.id, r] as const))
+  const remainingSlots = scoredHits.length >= limit ? 2 : Math.max(1, limit - scoredHits.length)
   const extra: { readonly id: MemoryId; readonly score: number; readonly lexicalScore: number }[] = []
   for (const hit of spreadHits) {
+    if (extra.length >= remainingSlots) break
     if (seen.has(hit.recordId)) continue
+    const isPriorityHit = hit.bridgeAnchors.some(anchor => PRIORITY_CONSTRAINT_HUBS.has(anchor))
+    if (topHit !== undefined) {
+      if (hit.hop > 1) continue
+      const rec = recordById?.get(hit.recordId)
+      if (rec === undefined || !isAssociativeConstraintRecord(rec)) continue
+      if (hasPriorityHub) {
+        if (!isPriorityHit) continue
+      } else if (topHit.lexicalScore >= 1.8 || !hit.bridgeAnchors.some(anchor => anchor.startsWith('hub:'))) {
+        continue
+      }
+    }
     seen.add(hit.recordId)
-    const lexicalScore = Math.max(minBm25Score * 1.5, Math.min(2.5, hit.score * 3.5))
-    extra.push({ id: hit.recordId, score: lexicalScore, lexicalScore })
+    const rawLexical = Math.max(minBm25Score * 1.5, Math.min(2.5, hit.score * 3.5))
+    if (topHit === undefined) {
+      extra.push({ id: hit.recordId, score: rawLexical, lexicalScore: rawLexical })
+    } else {
+      const capBelowTop = Math.max(minBm25Score * 1.1, topHit.lexicalScore * 0.85)
+      const survivalFloor = isPriorityHit
+        ? Math.max(minBm25Score * 1.5, topHit.lexicalScore * 0.55)
+        : Math.max(minBm25Score * 1.1, topHit.lexicalScore * 0.48)
+      const lexicalScore = Math.min(capBelowTop, Math.max(rawLexical, Math.min(capBelowTop, survivalFloor)))
+      const score = Math.max(minBm25Score * 1.05, Math.min(topHit.score * 0.85, lexicalScore))
+      extra.push({ id: hit.recordId, score, lexicalScore })
+    }
   }
   return extra.length === 0 ? scoredHits : [...scoredHits, ...extra]
 }

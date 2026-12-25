@@ -1,5 +1,6 @@
 /** 记忆存储的只读查询、总览过滤分页、演化视图、巩固上下文与词法/混合召回排序逻辑。 */
-import { createBM25Index, STOP_HAN_CHARS, type WeightedToken } from './bm25.ts'
+import { createBM25Index, STOP_EN_WORDS, STOP_HAN_CHARS, type WeightedToken } from './bm25.ts'
+import { hasPriorityConstraintHubQuery, isAssociativeConstraintRecord, PRIORITY_CONSTRAINT_HUBS } from './associative-consolidation.ts'
 import { memoryId, type MemoryDocument } from './durable.ts'
 import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { needsSensitiveConfirmation, visible as inScope } from './evolution.ts'
@@ -514,15 +515,6 @@ export function buildConsolidationContext(params: {
   return structuredClone(merged)
 }
 
-const OVERVIEW_STOP_EN = new Set([
-  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-  'to', 'of', 'in', 'on', 'for', 'with', 'at', 'by', 'from', 'as',
-  'it', 'its', 'this', 'that', 'these', 'those', 'my', 'your', 'our',
-  'we', 'me', 'you', 'what', 'how', 'why', 'when', 'where', 'which', 'who',
-  'do', 'does', 'did', 'can', 'could', 'should', 'would', 'will',
-  'have', 'has', 'had', 'and', 'or', 'but', 'if', 'then', 'about', 'into',
-])
-
 const OVERVIEW_EXACT_IDENT_RE = new RegExp([
   String.raw`(?:[a-z]{2,}[_-][a-z0-9_-]{1,24}`,
   String.raw`|\bv?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?\b`,
@@ -552,7 +544,7 @@ function extractOverviewQueryTerms(query: string): {
   const filtered: string[] = []
   const seen = new Set<string>()
   for (const part of rawParts) {
-    if (OVERVIEW_STOP_EN.has(part) || isPureHanStopword(part)) continue
+    if (STOP_EN_WORDS.has(part) || isPureHanStopword(part)) continue
     if (!seen.has(part)) {
       seen.add(part)
       filtered.push(part)
@@ -593,7 +585,12 @@ export function rankLexicalAndPprSearch(params: {
     query: string,
     seedIds: readonly MemoryId[],
     visibleIds: ReadonlySet<MemoryId>,
-  ) => readonly { readonly recordId: MemoryId; readonly score: number }[]) | undefined
+  ) => readonly {
+    readonly recordId: MemoryId
+    readonly score: number
+    readonly hop?: 1 | 2 | 3
+    readonly bridgeAnchors?: readonly string[]
+  }[]) | undefined
   readonly getNormalizedLower?: ((record: MemoryRecord) => { readonly textLower: string; readonly metaLower: string }) | undefined
   readonly now?: number | undefined
 }): MemoryRecord[] {
@@ -726,19 +723,10 @@ export function rankLexicalAndPprSearch(params: {
   )
 
   const combined: MemoryRecord[] = scoredRows.slice(0, returnLimit).map(row => row.item)
-  if (combined.length === 0 && associativeExpand !== undefined) {
-    const effectiveById = new Map(effective.map(item => [item.id, item]))
-    const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
-    const assocHits = associativeExpand(query, [], visibleIds)
-    for (const hit of assocHits) {
-      if (combined.length >= returnLimit) break
-      const rec = effectiveById.get(hit.recordId)
-      if (rec !== undefined) combined.push(rec)
-    }
-  } else if (combined.length > 0 && combined.length < returnLimit) {
-    const effectiveById = new Map(effective.map(item => [item.id, item]))
-    const combinedIds = new Set(combined.map(item => item.id))
-    const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
+  const effectiveById = new Map(effective.map(item => [item.id, item]))
+  const combinedIds = new Set(combined.map(item => item.id))
+  const visibleIds = new Set<MemoryId>(effective.map(item => item.id))
+  if (combined.length > 0 && combined.length < returnLimit) {
     const seedWeights = new Map<string, number>()
     for (const [idx, item] of combined.slice(0, 5).entries()) {
       seedWeights.set(item.id, 1 / (idx + 1))
@@ -754,6 +742,38 @@ export function rankLexicalAndPprSearch(params: {
     for (const rec of expanded) {
       if (combined.length >= returnLimit) break
       if (!combinedIds.has(rec.id)) {
+        combinedIds.add(rec.id)
+        combined.push(rec)
+      }
+    }
+  }
+  const hasPriorityHub = hasPriorityConstraintHubQuery(query)
+  const hadLexicalHits = scoredRows.length > 0
+  const topLexicalRelevance = scoredRows[0]?.relevance ?? 0
+  if (associativeExpand !== undefined && (combined.length < limit || hasPriorityHub)) {
+    const assocHits = associativeExpand(query, [], visibleIds)
+    for (const hit of assocHits) {
+      if (combinedIds.has(hit.recordId)) continue
+      const rec = effectiveById.get(hit.recordId)
+      if (rec === undefined) continue
+      const isPriorityHit = hit.bridgeAnchors?.some(anchor => PRIORITY_CONSTRAINT_HUBS.has(anchor)) === true
+      if (hadLexicalHits) {
+        if ((hit.hop ?? 1) > 1 || !isAssociativeConstraintRecord(rec)) continue
+        if (hasPriorityHub) {
+          if (!isPriorityHit) continue
+        } else if (topLexicalRelevance >= 1.2 || hit.bridgeAnchors?.some(anchor => anchor.startsWith('hub:')) !== true) {
+          continue
+        }
+      }
+      const missingConstraintInTop = combined.length >= limit && limit >= 2
+        && combined.slice(0, limit).every(r => !isAssociativeConstraintRecord(r))
+      if (hasPriorityHub && isPriorityHit && missingConstraintInTop) {
+        combined.splice(limit - 1, 0, rec)
+        combinedIds.add(rec.id)
+        if (combined.length > returnLimit) combined.length = returnLimit
+        break
+      }
+      if (combined.length < returnLimit) {
         combinedIds.add(rec.id)
         combined.push(rec)
       }

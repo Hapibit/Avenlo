@@ -6,6 +6,7 @@ import { DatabaseSync, StatementSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WorkerTaskAbortedError } from '../src/shared/abort.ts'
 import { cosine, normalizeVector } from '../src/shared/vector.ts'
+import { canonicalDbPathKey } from '../src/raglite/doc-block-cache.ts'
 import {
   closeRagliteDatabases,
   executeRagliteRemove,
@@ -919,5 +920,70 @@ describe('RAGLite incremental dense vector matrix & prepared statement caching',
     expect(corpusRes.supportingHits).toHaveLength(1)
     expect(corpusRes.supportingHits?.[0]?.snippet).toContain('Intro earliest section chunk zero.')
     expect(sqlRes.supportingHits).toEqual(corpusRes.supportingHits)
+  })
+
+  it('unifies SQLite handles, vector caches, and invalidation across different path casings on Windows', () => {
+    const baseDbPath = join(tempDir, 'CaseCasingDir', 'RagLite-Index.sqlite')
+    const flippedDbPath = process.platform === 'win32'
+      ? join(tempDir.toLowerCase(), 'casecasingdir', 'raglite-index.sqlite')
+      : baseDbPath
+    if (process.platform === 'win32') {
+      expect(baseDbPath).not.toBe(flippedDbPath)
+      expect(canonicalDbPathKey(baseDbPath)).toBe(canonicalDbPathKey(flippedDbPath))
+    }
+
+    const doc = makeDoc('win-case-doc', 'v1', [
+      { section: 'Intro', text: 'Windows path casing normalization prevents split RAGLite handles and caches.' },
+    ])
+    const dims = 8
+    const vec = makeBasisVector(dims, 1)
+    executeRagliteReplace({
+      dbPath: baseDbPath,
+      source: doc,
+      vectorModel: 'case-model',
+      segments: [{ chunkIndex: 0, segmentIndex: 0, vector: vec }],
+    })
+
+    // First search populates cache under baseDbPath
+    const res1 = executeRagliteSearch({
+      dbPath: baseDbPath,
+      query: 'normalization',
+      active: [doc],
+      limit: 5,
+      embedding: { modelKey: 'case-model', vector: vec },
+    })
+    expect(res1.hits).toHaveLength(1)
+    expect(getRagliteVectorCacheStats(baseDbPath).fullLoads).toBe(1)
+
+    // Second search via flipped casing MUST hit the same handle & vector cache (0 extra fullLoads, 1 cacheHit)
+    const res2 = executeRagliteSearch({
+      dbPath: flippedDbPath,
+      query: 'normalization',
+      active: [doc],
+      limit: 5,
+      embedding: { modelKey: 'case-model', vector: vec },
+    })
+    expect(res2.hits).toHaveLength(1)
+    const statsFromFlipped = getRagliteVectorCacheStats(flippedDbPath)
+    expect(statsFromFlipped).toMatchObject({
+      entries: 1,
+      docCount: 1,
+      fullLoads: 1,
+      cacheHits: 1,
+      fullInvalidations: 0,
+    })
+    expect(statsFromFlipped.preparedStatements).toBeGreaterThan(0)
+
+    // Remove via flipped casing updates the exact same cache entry
+    executeRagliteRemove({ dbPath: flippedDbPath, path: doc.path, sha256: doc.sha256 })
+    expect(getRagliteVectorCacheStats(baseDbPath)).toMatchObject({
+      entries: 0,
+      docCount: 0,
+      incrementalRemovals: 1,
+    })
+
+    // Closing via flipped casing closes the handle opened under baseDbPath
+    closeRagliteDatabases(flippedDbPath)
+    expect(getRagliteVectorCacheStats(baseDbPath).preparedStatements).toBe(0)
   })
 })

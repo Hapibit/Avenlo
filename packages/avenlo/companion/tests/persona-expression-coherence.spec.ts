@@ -155,14 +155,14 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
       },
     }
 
-    // Non-default style traits individually trigger styleCues + anti-sycophancy floor
+    // Non-default style traits individually trigger styleCues without duplicating static anti-sycophancy prose
     const longCtx = renderExpressionContext({
       ...baseSnapshot,
       persona: { style: { ...baseSnapshot.persona.style, length: 'long' } },
     })
     expect(longCtx).toContain('styleCues')
     expect(longCtx).toContain('篇幅偏详尽')
-    expect(longCtx).toContain('不吹捧谄媚')
+    expect(longCtx).not.toContain('表达底线')
 
     const cuteCtx = renderExpressionContext({
       ...baseSnapshot,
@@ -224,8 +224,7 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
       ['cute', { cute: 2 }],
       ['action', { action: 1 }],
       ['customStyle', { customStyle: '改用简洁工程口吻' }],
-      ['moodLabel', { moodLabel: '开心' }],
-      ['bodyCueKey', { bodyCueKey: 'pms|low-energy' }],
+      ['explicitMood', { moodRevision: 2, moodLevel: '开心|e:high|w:high|c:mid', moodLabel: '开心' }],
     ]
     mutations.forEach(([label, patch], index) => {
       const res = cache.getOrRenderExpression(
@@ -238,6 +237,27 @@ describe('M4: Companion Persona Expression, Relationship Coherence & Anti-Slop',
       expect(res.reason).toBe('urgent-change')
       expect(res.text).toBe(`v-${label}`)
     })
+
+    // Passive decay of moodLabel & bodyCueKey respects ambient freeze window and refreshes after cooldown
+    const p0 = cache.getOrRenderExpression('fp-passive', buildExpressionSemanticFingerprint(baseFpInput), t0, () => 'p0')
+    expect(p0.reason).toBe('cold')
+    const pFrozen = cache.getOrRenderExpression(
+      'fp-passive',
+      buildExpressionSemanticFingerprint({ ...baseFpInput, moodLabel: '疲惫', bodyCueKey: 'pms|low-energy' }),
+      t0 + 60_000,
+      () => 'p-frozen',
+    )
+    expect(pFrozen.hit).toBe(true)
+    expect(pFrozen.reason).toBe('frozen-ambient')
+    const pRefreshed = cache.getOrRenderExpression(
+      'fp-passive',
+      buildExpressionSemanticFingerprint({ ...baseFpInput, moodLabel: '疲惫', bodyCueKey: 'pms|low-energy' }),
+      t0 + DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
+      () => 'p-refreshed',
+    )
+    expect(pRefreshed.hit).toBe(false)
+    expect(pRefreshed.reason).toBe('ambient-refresh')
+    expect(pRefreshed.text).toBe('p-refreshed')
 
     // Static persona section stays anti-sycophancy and strictly free of 'vitals'
     const staticSection = renderCompanionPersonaStaticSection()

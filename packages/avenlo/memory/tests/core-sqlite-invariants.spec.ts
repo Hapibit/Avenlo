@@ -2,15 +2,17 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
-import { getOrCreateStoreBudgetLedger } from '../src/budget-ledger.ts'
+import { BudgetLedger, getOrCreateStoreBudgetLedger } from '../src/budget-ledger.ts'
 import { closeAllCoreDbs, openCoreDb, resolveCoreDbPath } from '../src/core-db.ts'
 import { readMemoryOpsSince } from '../src/ops-log.ts'
 import { normalizeCommitmentKey, ProspectiveMemoryStore } from '../src/prospective-memory.ts'
 import { createRuntimeVectorCache, MemoryRuntimeDb } from '../src/runtime-db.ts'
 import { MemoryStore } from '../src/store.ts'
+import type { StorePersistenceEngine } from '../src/store-persistence.ts'
+import { MemoryTombstoneStore } from '../src/tombstone-abstention.ts'
 import type { MemoryId, MemoryView } from '../src/types.ts'
 
 const dirs: string[] = []
@@ -555,6 +557,210 @@ describe('Phase A Core SQLite L4 Invariants (avenlo-core.sqlite)', () => {
     } finally {
       store.close()
       coreDb.close()
+    }
+  })
+
+  it('L4-6: rollback after recordForgetInTx or bumpPolicyEpochInTx never poisons tombstone cache or leaks rolled-back epoch', async () => {
+    const dir = await makeTempDir('avenlo-l4-tx-rollback-invariants-')
+    const coreDb = openCoreDb(dir)
+    const tombstones = new MemoryTombstoneStore(dir, coreDb)
+    const peerTombstones = new MemoryTombstoneStore(dir, coreDb)
+    const ledger = new BudgetLedger({ coreDb })
+    try {
+      // Prime tombstone cache at initial revision before rollback
+      expect(tombstones.list()).toEqual([])
+      expect(ledger.getPolicyEpoch()).toBe(0)
+      expect(ledger.getGeneration()).toBe(0)
+
+      // 1. Roll back a transaction that called recordForgetInTx + bumpPolicyEpochInTx
+      expect(() => {
+        coreDb.withImmediateTx((db, prepare) => {
+          const bumped = ledger.bumpPolicyEpochInTx(db, prepare)
+          expect(bumped).toBe(1)
+          tombstones.recordForgetInTx(db, prepare, [{
+            id: 'mem-rolled-back-1' as MemoryId,
+            text: '我住在杭州市西湖区文三路',
+            scope: { kind: 'global' },
+            category: 'user_fact',
+          }], 'rollback-test')
+          throw new Error('simulated mid-transaction failure')
+        })
+      }).toThrow('simulated mid-transaction failure')
+
+      // Immediately after rollback, neither tombstone nor policy epoch was persisted or cached
+      expect(tombstones.list()).toEqual([])
+      expect(tombstones.isTombstoned('我住在杭州市西湖区文三路', { kind: 'global' })).toBe(false)
+      expect(ledger.getPolicyEpoch()).toBe(0)
+      expect(ledger.getGeneration()).toBe(0)
+
+      // 2. Commit a DIFFERENT tombstone via a peer store, advancing SQLite tombstones_rev to prevRev + 1
+      await peerTombstones.recordForget([{
+        id: 'mem-real-forget-2' as MemoryId,
+        text: '我对青霉素严重过敏',
+        scope: { kind: 'global' },
+        category: 'user_fact',
+      }], 'real-forget')
+
+      // Original store MUST reload committed rev=1 from SQLite instead of serving rolled-back cache at rev=1
+      expect(tombstones.list()).toHaveLength(1)
+      expect(tombstones.isTombstoned('我住在杭州市西湖区文三路', { kind: 'global' })).toBe(false)
+      expect(tombstones.isTombstoned('我对青霉素严重过敏', { kind: 'global' })).toBe(true)
+
+      // 3. Subsequent BudgetLedger write (which runs MAX(epoch, memEpoch)) MUST NOT leak rolled-back epoch 1
+      const grant = ledger.grant('day:2026-12-24', 500, 1000)
+      expect(grant.applied).toBe(true)
+      expect(ledger.getPolicyEpoch()).toBe(0)
+      expect(ledger.getGeneration()).toBe(0)
+
+      // Next real epoch bump advances cleanly from 0 -> 1 (not 1 -> 2)
+      expect(ledger.bumpPolicyEpoch()).toBe(1)
+      expect(ledger.getPolicyEpoch()).toBe(1)
+      expect(ledger.getGeneration()).toBe(1)
+    } finally {
+      ledger.close()
+      peerTombstones.close()
+      tombstones.close()
+      coreDb.close()
+    }
+  })
+
+  it('L4-7: mid-tx and COMMIT rollbacks in runDualDocCommit, mutate, mutateRecent, and commitOwnerPreference leave all in-memory state and recallEngine uncorrupted', async () => {
+    const dir = await makeTempDir('avenlo-l4-store-persistence-rollback-')
+    const sid = SessionId('l4-rollback-sess')
+    const view: MemoryView = { sessionId: sid }
+    const sig = new AbortController().signal
+    const store = await MemoryStore.open(dir)
+    try {
+      const recA = (await store.remember({
+        category: 'user_fact',
+        text: '我习惯在周末早晨喝手冲耶加雪菲咖啡',
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [1], detail: 'seed-a', nature: 'reported' },
+      }, view, sig)).record!
+      await store.appendRecent({
+        text: '初始近期要点基准记录',
+        source: { sessionId: sid, seqs: [2], detail: 'recent-seed', nature: 'reported' },
+        sharing: 'shared',
+      }, sig, view)
+      await store.setOwnerPreference(recA.id, { pinned: false, importance: 25 }, null, sig)
+
+      const rawPersistence: unknown = Reflect.get(store, 'persistence')
+      const persistence = rawPersistence as StorePersistenceEngine
+      // Prime recallEngine modelIndexCache & tokenCache for recA so rollback corruption is directly observable
+      persistence.applyModelIndexEntries([{
+        id: recA.id,
+        domain: 'daily',
+        kind: 'profile',
+        summary: '周末手冲咖啡偏好',
+        aliases: ['yirgacheffe_rollback_sentinel'],
+        tags: ['coffee_sentinel'],
+        enrichedBy: 'llm',
+        revisionHash: 'rev-l4-7',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      }])
+      expect(store.search('yirgacheffe_rollback_sentinel', undefined, 5, view).map(r => r.id)).toEqual([recA.id])
+
+      const snapDocRev = persistence.docRev
+      const snapCommitSeq = persistence.commitSeq
+      const snapMemoryIds = store.listApproved(view).map(r => r.id)
+      const snapRecentTexts = persistence.recent.notes.map(n => n.text)
+      const snapPref = structuredClone(persistence.preferences.items)
+
+      const assertAllUnchanged = () => {
+        expect(persistence.docRev).toBe(snapDocRev)
+        expect(persistence.commitSeq).toBe(snapCommitSeq)
+        expect(store.listApproved(view).map(r => r.id)).toEqual(snapMemoryIds)
+        expect(persistence.memories.records.find(r => r.id === recA.id)?.status).toBe('active')
+        expect(persistence.recent.notes.map(n => n.text)).toEqual(snapRecentTexts)
+        expect(persistence.preferences.items).toEqual(snapPref)
+        expect(store.isPinned(recA.id)).toBe(false)
+        expect(store.search('yirgacheffe_rollback_sentinel', undefined, 5, view).map(r => r.id)).toEqual([recA.id])
+      }
+
+      // A. Pure SQLite mid-tx RAISE(ABORT) trigger on memory_ops during runDualDocCommit (store.forget)
+      //    Fires AFTER commitMemoryDocumentDiffInTx, commitRecentNotesDiffInTx, and inTxAfterPrimary!
+      const coreDb = store.getCoreDb()
+      coreDb.withImmediateTx((db) => {
+        db.exec(`
+          CREATE TRIGGER trg_test_abort_memory_ops
+          BEFORE INSERT ON memory_ops
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated-ops-trigger-abort');
+          END;
+        `)
+      })
+      try {
+        await expect(store.forget(recA.id, sig, undefined, view)).rejects.toThrow('simulated-ops-trigger-abort')
+        assertAllUnchanged()
+        expect(store.v3.tombstones.list()).toEqual([])
+      } finally {
+        coreDb.withImmediateTx((db) => {
+          db.exec('DROP TRIGGER IF EXISTS trg_test_abort_memory_ops;')
+        })
+      }
+
+      // B. Worst-case post-body outer COMMIT failure: every SQLite statement (including nested SAVEPOINTs
+      //    such as runtimeDb.purgeCards / syncRecords) finishes inside a real SQLite transaction, then fails
+      //    at the outer COMMIT so SQLite rolls back; zero in-memory state or recallEngine caches may mutate.
+      const originalWithImmediateTx = coreDb.withImmediateTx.bind(coreDb)
+      let failNextOuterCommit = false
+      let spyDepth = 0
+      vi.spyOn(coreDb, 'withImmediateTx').mockImplementation(fn => originalWithImmediateTx((db, prepare) => {
+        const isOuter = spyDepth === 0
+        spyDepth += 1
+        try {
+          const result = fn(db, prepare)
+          if (isOuter && failNextOuterCommit) {
+            failNextOuterCommit = false
+            throw new Error('simulated COMMIT failure')
+          }
+          return result
+        } finally {
+          spyDepth -= 1
+        }
+      }))
+
+      // 1. runDualDocCommit (forget recA -> runs diff, recent diff, v3.recordForgetInTx, ops, purgeCards)
+      failNextOuterCommit = true
+      await expect(store.forget(recA.id, sig, undefined, view)).rejects.toThrow('simulated COMMIT failure')
+      assertAllUnchanged()
+      expect(store.v3.tombstones.list()).toEqual([])
+
+      // 2. mutate (remember new fact -> runs diff, ops, syncRecords)
+      failNextOuterCommit = true
+      await expect(store.remember({
+        category: 'user_fact',
+        text: '这条回滚后的新记忆绝对不能留在内存中',
+        scope: { kind: 'global' },
+        source: { sessionId: sid, seqs: [3], detail: 'rollback-remember', nature: 'reported' },
+      }, view, sig)).rejects.toThrow('simulated COMMIT failure')
+      assertAllUnchanged()
+
+      // 3. mutateRecent (append new recent note -> runs commitRecentNotesDiffInTx)
+      failNextOuterCommit = true
+      await expect(store.appendRecent({
+        text: '这条回滚后的近期要点绝对不能留在内存中',
+        source: { sessionId: sid, seqs: [4], detail: 'rollback-recent', nature: 'reported' },
+        sharing: 'shared',
+      }, sig, view)).rejects.toThrow('simulated COMMIT failure')
+      assertAllUnchanged()
+
+      // 4. commitOwnerPreference (pin recA -> runs upsertPreferenceInTx)
+      failNextOuterCommit = true
+      await expect(
+        store.setOwnerPreference(recA.id, { pinned: true, importance: 99 }, snapPref[0]!, sig),
+      ).rejects.toThrow('simulated COMMIT failure')
+      assertAllUnchanged()
+
+      // Verify clean recovery on a subsequent non-failing commit
+      vi.restoreAllMocks()
+      const updatedPref = await store.setOwnerPreference(recA.id, { pinned: true, importance: 99 }, snapPref[0]!, sig)
+      expect(updatedPref.pinned).toBe(true)
+      expect(store.isPinned(recA.id)).toBe(true)
+      expect(persistence.docRev).toBe(snapDocRev + 1)
+    } finally {
+      vi.restoreAllMocks()
+      store.close()
     }
   })
 })

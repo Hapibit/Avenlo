@@ -79,22 +79,27 @@ function registerKnowledgeToolWithDeferral(
 }
 
 function withRagflowReadAliases(tool: ToolDefinition): ToolDefinition {
+  const normalize = (rawArgs: unknown): unknown => {
+    if (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs)) return rawArgs
+    const next: Record<string, unknown> = { ...(rawArgs as Record<string, unknown>) }
+    for (const [alias, canonical] of [['documentId', 'document_id'], ['chunkId', 'chunk_id']] as const) {
+      if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
+      if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) {
+        throw new ToolArgsError([`knowledge: 请勿同时传入冲突的参数名：${canonical}, ${alias}`])
+      }
+      next[canonical] = next[alias]
+      Reflect.deleteProperty(next, alias)
+    }
+    return next
+  }
   return {
     ...tool,
+    ...(tool.isConcurrencySafe === undefined ? {} : { isConcurrencySafe: args => tool.isConcurrencySafe?.(normalize(args)) ?? false }),
+    ...(typeof tool.planAccess === 'function'
+      ? { planAccess: args => (typeof tool.planAccess === 'function' ? tool.planAccess(normalize(args)) : undefined) }
+      : {}),
     execute(rawArgs, exec) {
-      if (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs)) {
-        return tool.execute(rawArgs, exec)
-      }
-      const next: Record<string, unknown> = { ...(rawArgs as Record<string, unknown>) }
-      for (const [alias, canonical] of [['documentId', 'document_id'], ['chunkId', 'chunk_id']] as const) {
-        if (!Object.hasOwn(next, alias) || next[alias] === undefined) continue
-        if (Object.hasOwn(next, canonical) && next[canonical] !== undefined) {
-          throw new ToolArgsError([`knowledge: 请勿同时传入冲突的参数名：${canonical}, ${alias}`])
-        }
-        next[canonical] = next[alias]
-        Reflect.deleteProperty(next, alias)
-      }
-      return tool.execute(next, exec)
+      return tool.execute(normalize(rawArgs), exec)
     },
   }
 }
@@ -608,10 +613,10 @@ export function registerKnowledgeTools(
     defineTool({
       name: 'avenlo_kb_search',
       description: raglite
-        ? '回答用户上传资料、手册或本工作区现行文档问题时优先调用此工具查找依据。优先依据 verifiedSource 原文回答，并在原对话标明文件名与物理页码、工作表或行号；规则与例外分散时合并核实多条命中及 supportingHits，其余命中可用 path、sha256、revisionId 与对应位置调用 avenlo_kb_read 核对正文或续读。ocr 为 true 表示扫描识别页，引用时注明。若未找到依据、sourceVerificationFailed 为 true 或所需文件在 unavailableUpdates 中，明确说明无法核实当前规定，切勿沿用旧对话数值或编造条款。知识库文档与个人长期记忆分治：切勿将检索到的文档大段正文、SHA-256 或分块元数据复制到 avenlo_memory_remember，需要时应重新实时检索以保证版本鲜度。'
+        ? '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料与工作区现行文档）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。优先依据 verifiedSource 原文回答，并在原对话标明文件名与物理页码、工作表或行号；规则与例外分散时合并核实多条命中及 supportingHits，其余命中可用 path、sha256、revisionId 与对应位置调用 avenlo_kb_read 核对正文或续读。ocr 为 true 表示扫描识别页，引用时注明。若未找到依据、sourceVerificationFailed 为 true 或所需文件在 unavailableUpdates 中，明确说明无法核实当前规定，切勿沿用旧对话数值或编造条款。知识库文档与个人长期记忆分治：切勿将检索到的文档大段正文、SHA-256 或分块元数据复制到 avenlo_memory_remember，需要时应重新实时检索以保证版本鲜度。'
         : ragflow
-          ? '从当前工作区资料检索证据。最相关命中的 verifiedSource 是从索引按来源回读的正文。其他命中用 path、source.documentId 和 source.chunkId 调用 avenlo_kb_read 核对正文。请注明文件名，返回页码时一并引用。原文未找到时告知用户。知识库正文请按需实时检索，切勿整段复制写入 avenlo_memory_remember。'
-          : '回答用户上传资料或当前工作区文档的问题时，用此工具查找证据。最相关命中的 verifiedSource 是已经按引用位置和文件 SHA-256 回读的原文，可据其正文回答并标明文件名和页码、工作表或行号。其他命中的 snippet 用于定位，用 path、sha256 和对应位置调用 avenlo_kb_read 核对原文。若 sourceVerificationFailed 为 true，可重新检索。无相关原文时请向用户说明。ocr 为 true 表示该页来自扫描识别，引用时标明。知识库文档与个人长期记忆分治：切勿把已入库文档正文或哈希元数据转存到 avenlo_memory_remember，需要时实时调用本工具核实。',
+          ? '仅用于用户上传的 PDF/Office/资料库文档（从当前工作区已上传/已索引的 PDF/Office/知识库资料检索证据）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。最相关命中的 verifiedSource 是从索引按来源回读的正文。其他命中用 path、source.documentId 和 source.chunkId 调用 avenlo_kb_read 核对正文。请注明文件名，返回页码时一并引用。原文未找到时告知用户。知识库正文请按需实时检索，切勿整段复制写入 avenlo_memory_remember。'
+          : '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料与工作区文档证据）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。最相关命中的 verifiedSource 是已经按引用位置和文件 SHA-256 回读的原文，可据其正文回答并标明文件名和页码、工作表或行号。其他命中的 snippet 用于定位，用 path、sha256 和对应位置调用 avenlo_kb_read 核对原文。若 sourceVerificationFailed 为 true，可重新检索。无相关原文时请向用户说明。ocr 为 true 表示该页来自扫描识别，引用时标明。知识库文档与个人长期记忆分治：切勿把已入库文档正文或哈希元数据转存到 avenlo_memory_remember，需要时实时调用本工具核实。',
       parameters: {
         query: {
           type: 'string',
@@ -724,10 +729,10 @@ export function registerKnowledgeTools(
     (ragflow ? withRagflowReadAliases : (tool: ToolDefinition) => tool)(defineTool({
       name: 'avenlo_kb_read',
       description: ragflow
-        ? '用搜索命中的 path、source.documentId、source.chunkId 回读资料分块正文。引用实际文件名和返回的页码。若返回 nextOffsetChars，保持来源身份并用它作为 content_offset 续读。切勿把回读的文档原文大段转存到 avenlo_memory_remember。'
+        ? '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料分块正文）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。传入搜索命中的 path、source.documentId、source.chunkId。引用实际文件名和返回的页码。若返回 nextOffsetChars，保持来源身份并用它作为 content_offset 续读。切勿把回读的文档原文大段转存到 avenlo_memory_remember。'
         : raglite
-          ? '按页码、Excel 工作表或行号回读上传资料原文，并将命中的 sha256 与 revisionId 原样传入 expected_sha256 和 expected_revision_id。根据核实正文回答用户，标明实际文件名与物理页码、工作表或行号（ocr 为 true 时一并注明）。若返回 stale，须调用 avenlo_kb_search 重新检索最新修订。若返回 nextOffsetChars，保持同一 path、expected_sha256、expected_revision_id 与范围并用它作为 content_offset 续读。切勿将回读的资料原文转存进 avenlo_memory_remember，以防文档更新后长期记忆过期。'
-          : '按页码、Excel 工作表或行号回读原文，把检索命中的 sha256 传入 expected_sha256。根据核实的正文回答用户，用实际文件名及页码、工作表或行号标明出处。原件变更返回 stale 和空正文，此时重新检索。若返回 nextOffsetChars，保持其他参数及 sha256 不变，用它作为 content_offset 续读。切勿将回读的资料原文转存进 avenlo_memory_remember。',
+          ? '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料原文，按页码、Excel 工作表或行号回读）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。核验检索命中时可原样传入可选的 expected_sha256（命中的 sha256）与 expected_revision_id（命中的 revisionId），其中 content_offset > 0 续读时 expected_sha256 必填。根据核实正文回答用户，标明实际文件名与物理页码、工作表或行号（ocr 为 true 时一并注明）。若返回 stale，须调用 avenlo_kb_search 重新检索最新修订。若返回 nextOffsetChars，保持同一 path、expected_sha256、expected_revision_id 与范围并用它作为 content_offset 续读。切勿将回读的资料原文转存进 avenlo_memory_remember，以防文档更新后长期记忆过期。'
+          : '仅用于用户上传的 PDF/Office/资料库文档（PDF/Office/知识库资料原文，按页码、Excel 工作表或行号回读）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。核验或续读时可传入可选的 expected_sha256（content_offset > 0 续读时必填）。根据核实的正文回答用户，用实际文件名及页码、工作表或行号标明出处。原件变更返回 stale 和空正文，此时重新检索。若返回 nextOffsetChars，保持其他参数及 sha256 不变，用它作为 content_offset 续读。切勿将回读的资料原文转存进 avenlo_memory_remember。',
       parameters: {
         path: {
           type: 'string',
@@ -739,9 +744,17 @@ export function registerKnowledgeTools(
           document_id: { type: 'string' as const, required: true as const, description: '搜索命中的 source.documentId。' },
           chunk_id: { type: 'string' as const, required: true as const, description: '搜索命中的 source.chunkId。' },
         } : {
-          expected_sha256: { type: 'string', description: '续读检索引用时传入命中的 sha256。' },
+          expected_sha256: {
+            type: 'string',
+            examples: ['e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+            description: '可选（content_offset > 0 续读时必填）。传入检索命中的 64 位十六进制 sha256 以校验文件版本。',
+          },
           ...(raglite ? {
-            expected_revision_id: { type: 'string' as const, description: '回读或续读时原样使用命中的 revisionId。' },
+            expected_revision_id: {
+              type: 'string' as const,
+              examples: ['rev_01J9X2K3M4N5P6Q7R8S9T0VWXY'],
+              description: '可选。核验检索命中或续读时原样传入命中的 revisionId 以防跨版本漂移。',
+            },
             library_id: { type: 'string' as const, description: '可选。多库存在同名文件时传入命中的 libraryId。' },
           } : {}),
           page: { type: 'integer', description: '可选。1 起始页码或幻灯片编号（适用于 PDF、PPTX）。' },
@@ -831,7 +844,7 @@ export function registerKnowledgeTools(
     })),
     defineTool({
       name: 'avenlo_kb_outline',
-      description: '读取指定知识库文档的章节目录树（PDF 原生书签页码、Markdown 标题行号区间、PPTX 幻灯片标题、XLSX 工作表列表或 DOCX 标题层级），便于先定位目标章节再精准跳页调用 avenlo_kb_read 核对正文。',
+      description: '仅用于用户上传的 PDF/Office/资料库文档章节目录树（PDF 原生书签页码、Markdown 标题行号区间、PPTX 幻灯片标题、XLSX 工作表列表或 DOCX 标题层级）；查本地代码用 grep/read，查个人偏好记忆用 avenlo_memory_search，查公网用 web_search。便于先定位目标章节再精准跳页调用 avenlo_kb_read 核对正文。',
       parameters: {
         path: {
           type: 'string',

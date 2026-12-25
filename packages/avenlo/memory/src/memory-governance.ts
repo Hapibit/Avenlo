@@ -382,7 +382,11 @@ export function selectExpiredShortTermIds(
 export function applyShortTermPromotionsInDocument(
   records: MemoryRecord[],
   ids: readonly MemoryId[],
-  options?: { readonly reuseCountsById?: ReadonlyMap<MemoryId, number>; readonly nowIso?: string },
+  options?: {
+    readonly reuseCountsById?: ReadonlyMap<MemoryId, number>
+    readonly nowIso?: string
+    readonly utilityScoreOf?: (id: MemoryId) => number
+  },
 ): number {
   if (ids.length === 0) return 0
   const idSet = new Set(ids)
@@ -390,6 +394,7 @@ export function applyShortTermPromotionsInDocument(
   const nowIso = options?.nowIso ?? new Date().toISOString()
   for (const row of records) {
     if (!idSet.has(row.id) || row.status !== 'active') continue
+    if (options?.utilityScoreOf !== undefined && options.utilityScoreOf(row.id) < 0) continue
     if (options?.reuseCountsById === undefined) {
       const reinforced = applyReuseReinforcement(row, nowIso)
       if (reinforced.promotedToLongTerm || isShortTermEligible(row)) {

@@ -161,14 +161,19 @@ it('refreshes decayed global mood during two attempts of the same step after rea
       return entry.value
     }
     const mood = (request: GenerateOptions) => state(request).mood
-    expect(mood(adapter.requests.at(-2)!).current.energy).toBe(1)
-    expect(mood(adapter.requests.at(-1)!).current.energy).toBeCloseTo(.75)
+    expect('current' in mood(adapter.requests.at(-2)!)).toBe(false)
+    expect('current' in mood(adapter.requests.at(-1)!)).toBe(false)
+    expect(ctx.avenloCompanion.snapshot().mood.current.energy).toBeCloseTo(.75)
     expect(mood(adapter.requests.at(-1)!).updatedAt).toBe(start)
     const firstBody = state(adapter.requests.at(-2)!).vitals, retryBody = state(adapter.requests.at(-1)!).vitals
     if (firstBody === undefined || retryBody === undefined) throw new Error('missing Companion vitals')
     expect(firstBody.simulated).toBe(true)
-    expect(retryBody.current.hunger).toBeGreaterThan(firstBody.current.hunger)
+    expect('current' in firstBody).toBe(false)
+    expect('current' in retryBody).toBe(false)
+    expect(retryBody.hints.length).toBeGreaterThan(firstBody.hints.length)
+    expect(ctx.avenloCompanion.snapshot().vitals!.current.hunger).toBeGreaterThan(0.4)
     expect(firstBody.updatedAt).toBe(start); expect(retryBody.updatedAt).toBe(start)
-    expect(retryBody.lastSource).toEqual(firstBody.lastSource)
+    expect(firstBody.lastSource).toBeNull()
+    expect(retryBody.lastSource).toEqual({ sessionId: 'overflow-root', eventNo: 2 })
   } finally { await ctx.fiber.dispose(); vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }) }
 })

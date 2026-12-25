@@ -380,14 +380,16 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
     })
 
     // C. Daily token & call budget caps
-    expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_500, nowMs }).allowed).toBe(true)
-    arbiter.recordBackgroundLlmUsage(1_500, nowMs)
+    const firstPermit = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_500, nowMs })
+    expect(firstPermit.allowed).toBe(true)
+    arbiter.recordBackgroundLlmUsage(1_500, nowMs, firstPermit.reservationId)
     expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 2_000, nowMs })).toMatchObject({
       allowed: false,
       reason: 'daily_token_budget_exceeded',
     })
-    expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_000, nowMs }).allowed).toBe(true)
-    arbiter.recordBackgroundLlmUsage(1_000, nowMs)
+    const secondPermit = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_000, nowMs })
+    expect(secondPermit.allowed).toBe(true)
+    arbiter.recordBackgroundLlmUsage(1_000, nowMs, secondPermit.reservationId)
     expect(arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 100, nowMs })).toMatchObject({
       allowed: false,
       reason: 'daily_call_budget_exceeded',
@@ -852,5 +854,104 @@ describe('Phase A L4: avenlo-core.sqlite single-source, physical cascade, causal
     companionDb.subscribeDomainChanged((event) => { afterCloseSeen.push(event.domain) })
     hostDb.notifyDomainChanged('memory')
     expect(afterCloseSeen).toEqual([])
+  })
+
+  it('atomically reserves background LLM call/token slots in acquireBackgroundLlmPermit and reconciles or refunds cleanly', () => {
+    const nowMs = new Date(2026, 7, 15, 11, 0, 0).getTime()
+    const arbiter = new AttentionArbiter({
+      now: () => nowMs,
+      maxDailyBackgroundCalls: 2,
+      maxDailyBackgroundTokens: 3_000,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // Concurrent permit #1 immediately reserves 1 call + 2000 estimated tokens
+    const p1 = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 2_000, nowMs })
+    expect(p1.allowed).toBe(true)
+    expect(typeof p1.reservationId).toBe('string')
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 1, usedTokens: 2_000 })
+
+    // Concurrent permit #2 before #1 settles MUST fail token budget (no TOCTOU over-admission)
+    expect(
+      arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 1_500, nowMs }),
+    ).toMatchObject({ allowed: false, reason: 'daily_token_budget_exceeded' })
+
+    // Concurrent permit #3 fits remaining 1 call + 1000 tokens
+    const p3 = arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 500, nowMs })
+    expect(p3.allowed).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 2, usedTokens: 2_500 })
+
+    // Concurrent permit #4 MUST fail call budget immediately
+    expect(
+      arbiter.acquireBackgroundLlmPermit({ kind: 'companion-life', modelId: 'deepseek-chat', estimatedTokens: 100, nowMs }),
+    ).toMatchObject({ allowed: false, reason: 'daily_call_budget_exceeded' })
+
+    // Reconciling p1 with lower actual tokens frees unused estimated tokens
+    arbiter.recordBackgroundLlmUsage(800, nowMs, p1.reservationId)
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 2, usedTokens: 1_300 })
+
+    // Refunding p3 (when dispatch never started) releases both reserved call & estimated tokens
+    expect(arbiter.releaseBackgroundLlmPermit(p3.reservationId!, nowMs)).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(nowMs)).toMatchObject({ usedCalls: 1, usedTokens: 800 })
+    expect(arbiter.releaseBackgroundLlmPermit(p3.reservationId!, nowMs)).toBe(false)
+  })
+
+  it('never evicts an unrelated active reservation when recordBackgroundLlmUsage omits reservationId, and enforces monotonic day transitions', () => {
+    const day1Late = new Date(2026, 7, 15, 23, 59, 50).getTime()
+    const day2Early = new Date(2026, 7, 16, 0, 0, 10).getTime()
+    let clock = day2Early
+    const arbiter = new AttentionArbiter({
+      now: () => clock,
+      maxDailyBackgroundCalls: 4,
+      maxDailyBackgroundTokens: 4_000,
+      readProactivity: () => 80,
+    })
+    cleanupFns.push(() => { arbiter.dispose() })
+
+    // 1. Live reservation on Day 2 MUST NOT be evicted by an unreserved recordBackgroundLlmUsage call
+    const livePermit = arbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'deepseek-chat',
+      estimatedTokens: 1_500,
+      nowMs: day2Early,
+    })
+    expect(livePermit.allowed).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({ usedCalls: 1, usedTokens: 1_500 })
+
+    arbiter.recordBackgroundLlmUsage(400, day2Early)
+    // Both the live reservation (1 call / 1500 tokens) AND the unreserved usage (1 call / 400 tokens) are accounted
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({ usedCalls: 2, usedTokens: 1_900 })
+
+    // 2. Monotonic refreshDay/refreshBackgroundDay: stale Day 1 timestamp never regresses Day 2 or wipes counters
+    arbiter.recordAmbientEmitted('checkin', day2Early)
+    expect(arbiter.ambientDailyCount(day2Early)).toBe(1)
+
+    // Pass stale Day 1 timestamp into ambient & background APIs -> Day 2 state stays intact!
+    expect(arbiter.evaluateAmbientGate('other', day1Late, { maxDailyNotices: 1 })).toMatchObject({
+      allowed: false,
+      reason: 'daily_cap',
+    })
+    expect(arbiter.ambientDailyCount(day1Late)).toBe(1)
+    expect(arbiter.getBackgroundLlmBudget(day1Late)).toMatchObject({
+      day: '2026-08-16',
+      usedCalls: 2,
+      usedTokens: 1_900,
+    })
+    // Active Day 2 reservation survived the stale Day 1 timestamp and can still be released cleanly
+    expect(arbiter.releaseBackgroundLlmPermit(livePermit.reservationId!, day1Late)).toBe(true)
+    expect(arbiter.getBackgroundLlmBudget(day2Early)).toMatchObject({
+      day: '2026-08-16',
+      usedCalls: 1,
+      usedTokens: 400,
+    })
+
+    // Advancing strictly forward to Day 3 resets counters as expected
+    clock = new Date(2026, 7, 17, 0, 1, 0).getTime()
+    expect(arbiter.ambientDailyCount(clock)).toBe(0)
+    expect(arbiter.getBackgroundLlmBudget(clock)).toMatchObject({
+      day: '2026-08-17',
+      usedCalls: 0,
+      usedTokens: 0,
+    })
   })
 })

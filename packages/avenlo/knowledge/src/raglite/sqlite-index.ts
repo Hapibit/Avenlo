@@ -3,15 +3,10 @@
  * @module @deepseek-ai/dsh-avenlo-knowledge/src/raglite/sqlite-index
  */
 
-import { createHash } from 'node:crypto'
 import { mkdirSync, statSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import {
-  buildBilingualQueryConcepts,
-  detectExactQueryIntent,
-  expandBilingualEngineeringSynonyms,
-  extractCompoundIdentifiers,
   hasOrderedProximity,
   isStructuralTocChunk,
   isTocQuery,
@@ -32,6 +27,12 @@ import {
 import type { KnowledgeChunk, KnowledgeFileFormat, KnowledgeSearchHit } from '../types.ts'
 import { collectCorpusLexicalHits } from './corpus-and-expr.ts'
 import {
+  canonicalDbPathKey,
+  createBaseDocBlockCounters,
+  DocBlockMatrixCache,
+  type DocBlockMatrixCacheEntry,
+} from './doc-block-cache.ts'
+import {
   estimateSq8MatrixBytes,
   getRagliteSq8VectorCacheStats,
   getValidSq8VectorCacheEntry,
@@ -47,8 +48,38 @@ import {
   type Sq8VectorMatrixCacheEntry,
   upsertDocInSq8Cache,
 } from './sq8-vector-cache.ts'
+import {
+  BACKWARD_REFERENCE,
+  buildRagliteQueryPlan,
+  clearDocIdCache,
+  COMPOUND_QUERY,
+  encodePathTokens,
+  encodeRagliteIndexTokens,
+  encodeSectionTokens,
+  fastLowerNfkc,
+  forEachHanNgram,
+  FORWARD_REFERENCE,
+  HAN_RUN,
+  hexEncodeTerm,
+  lruGet,
+  lruSet,
+  parseFormat,
+  type RagliteQueryPlan,
+  RAW_TOKEN_PATTERN,
+  resolveDocId,
+  sha256Text,
+  stripPathBasenameStem,
+} from './query-encoding.ts'
 
-export { dotProduct4Way, getRagliteSq8VectorCacheStats, TopKMinHeap }
+export {
+  buildRagliteQueryPlan,
+  dotProduct4Way,
+  encodeRagliteIndexTokens,
+  getRagliteSq8VectorCacheStats,
+  stripPathBasenameStem,
+  TopKMinHeap,
+}
+export type { RagliteQueryPlan }
 
 const RAGLITE_APP_ID = 0x4156524c
 /** Current monotonic SQLite user_version for the 3-column BM25F RAGLite schema. */
@@ -70,10 +101,7 @@ const MAX_OPEN_RAGLITE_DBS = 16
 const MAX_PREPARED_STATEMENTS_PER_DB = 64
 const MAX_TRACKED_COUNTER_PATHS = 64
 const VECTOR_CANCEL_CHECK_INTERVAL = 512
-const MAX_FTS_QUERY_TOKENS = 128
 const MAX_RERANK_CANDIDATE_CHARS = 1_800
-const MAX_DOC_ID_CACHE_ENTRIES = 16_384
-const QUERY_PLAN_CACHE_MAX = 64
 const MMR_NEAR_DUP_JACCARD_THRESHOLD = 0.80
 const MMR_REDUNDANCY_PENALTY = 0.45
 const MAX_SUPPORTING_ITEMS = 2
@@ -86,28 +114,6 @@ const BM25F_WEIGHT_BODY = 1.0
 const BM25F_B_PATH = 0.2
 const BM25F_B_SECTION = 0.3
 const BM25F_B_BODY = 0.65
-
-const HAN_RUN = /^[\p{Script_Extensions=Han}]+$/u
-const RAW_TOKEN_PATTERN =
-  /(?<![a-z0-9_])c\+\+|(?<![a-z0-9_])c#|(?<![a-z0-9_])\.net(?![a-z_])|[\p{Script_Extensions=Han}]+|[\p{L}\p{N}_]+/giu
-const COMPOUND_QUERY = /例外|但书|分别|同时|以及|还需|还要|并且|一并|两种情况|\b(?:exception|exceptions|unless|both|and also)\b/iu
-const FORWARD_REFERENCE = /下(?:一)?页|下一段|下段|\bnext (?:page|paragraph)\b/iu
-const BACKWARD_REFERENCE = /上(?:一)?页|上一段|上段|\bprevious (?:page|paragraph)\b/iu
-const FULLWIDTH_OR_COMPAT_RE = /[\uFF00-\uFFEF\u3000\u00A0\u2000-\u206F]/u
-const FORMAT_BY_NAME: ReadonlyMap<string, KnowledgeFileFormat> = new Map([
-  ['pdf', 'pdf'],
-  ['docx', 'docx'],
-  ['pptx', 'pptx'],
-  ['xlsx', 'xlsx'],
-  ['csv', 'csv'],
-  ['tsv', 'tsv'],
-  ['text', 'text'],
-])
-
-/** High-frequency Chinese function characters excluded from single-character `u<hex>` fallback tokens. */
-const STOP_HAN_CHARS: ReadonlySet<string> = new Set(
-  Array.from('的了是在我有你他她它们这那个和与或都也就还把被让给向从到对为着过得地吗呢吧啊哦呀嘛什么怎哪谁几多少很太更最不没别'),
-)
 
 /** Exact logical path and content digest authorized by the owning workspace manifest. */
 export interface RagliteRevisionRef {
@@ -230,452 +236,6 @@ export interface RagliteWorkerSearchResult {
   readonly retrievalMode: 'lexical' | 'hybrid' | 'vector'
 }
 
-function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
-  const existing = map.get(key)
-  if (existing !== undefined && map.size > 1) {
-    map.delete(key)
-    map.set(key, existing)
-  }
-  return existing
-}
-
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
-  if (map.has(key)) map.delete(key)
-  while (map.size >= maxEntries) {
-    const oldest = map.keys().next().value
-    if (oldest === undefined) break
-    map.delete(oldest)
-  }
-  map.set(key, value)
-}
-
-const docIdCache = new Map<string, string>()
-
-function sha256Text(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex')
-}
-
-function resolveDocId(path: string, sha256: string): string {
-  const key = `${path}\0${sha256}`
-  const cached = docIdCache.get(key)
-  if (cached !== undefined) return cached
-  const docId = sha256Text(key)
-  lruSet(docIdCache, key, docId, MAX_DOC_ID_CACHE_ENTRIES)
-  return docId
-}
-
-function parseFormat(value: unknown): KnowledgeFileFormat | undefined {
-  return typeof value === 'string' ? FORMAT_BY_NAME.get(value) : undefined
-}
-
-function hexEncodeTerm(prefix: 't' | 's' | 'u', raw: string): string {
-  return `${prefix}${Buffer.from(raw, 'utf8').toString('hex')}`
-}
-
-function fastLowerNfkcRaw(text: string): string {
-  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC') : text
-}
-
-function fastLowerNfkc(text: string): string {
-  return FULLWIDTH_OR_COMPAT_RE.test(text) ? text.normalize('NFKC').toLowerCase() : text.toLowerCase()
-}
-
-function splitDelimitedParts(compound: string): string[] {
-  if (!compound.includes('.') && !compound.includes('-') && !compound.includes('/')) return []
-  return compound.split(/[.\-/]/u).filter(part => part.length >= 2 && part !== compound)
-}
-
-function splitCompoundSubparts(rawWord: string): string[] {
-  const underscoreSegs = rawWord.split('_').map(s => s.toLowerCase()).filter(s => s.length > 0)
-  const expanded = rawWord
-    .replace(/_/g, ' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/([A-Za-z])([0-9]+)/g, '$1 $2')
-    .replace(/([0-9]+)([A-Za-z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(p => p.length > 0)
-  const lowerWhole = rawWord.toLowerCase()
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const part of [...underscoreSegs, ...expanded]) {
-    if (part !== lowerWhole && !seen.has(part)) {
-      seen.add(part)
-      out.push(part)
-    }
-  }
-  return out
-}
-
-function forEachHanNgram(
-  raw: string,
-  onSingle: (ch: string, isStop: boolean) => void,
-  onBigram: (bigram: string, bothStop: boolean) => void,
-  onMultiChar?: (ch: string, isStop: boolean) => void,
-): void {
-  const chars = Array.from(raw)
-  if (chars.length === 1) {
-    const ch = chars[0]
-    if (ch !== undefined) onSingle(ch, STOP_HAN_CHARS.has(ch))
-    return
-  }
-  for (let i = 0; i + 1 < chars.length; i += 1) {
-    const first = chars[i] ?? ''
-    const second = chars[i + 1] ?? ''
-    onBigram(`${first}${second}`, STOP_HAN_CHARS.has(first) && STOP_HAN_CHARS.has(second))
-  }
-  if (onMultiChar !== undefined) {
-    for (const ch of chars) onMultiChar(ch, STOP_HAN_CHARS.has(ch))
-  }
-}
-
-/**
- * Extract the extensionless basename stem of a file path so directory prefixes and file extensions
- * do not pollute BM25F `path_tokens`.
- * @param filePath - Logical or workspace-relative file path.
- * @returns Basename without its trailing file extension.
- */
-export function stripPathBasenameStem(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/g, '')
-  const slashIdx = normalized.lastIndexOf('/')
-  const base = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized
-  const dotIdx = base.lastIndexOf('.')
-  return dotIdx > 0 ? base.slice(0, dotIdx) : base
-}
-
-/**
- * Encode normalized index-side FTS5 tokens (`t<hex>` whole/bigram, `s<hex>` subword, `u<hex>` non-stop Han char).
- * @param value - Text of one field (`path` stem, `section + tableHeader`, or `body`).
- * @returns Space-delimited FTS5 token string compatible with `unicode61`.
- */
-export function encodeRagliteIndexTokens(value: string): string {
-  const normalized = value.normalize('NFKC')
-  if (normalized.trim().length === 0) return ''
-  const primary: string[] = []
-  const pureStopBigrams: string[] = []
-
-  for (const compound of extractCompoundIdentifiers(normalized)) {
-    primary.push(hexEncodeTerm('t', compound))
-    for (const part of splitDelimitedParts(compound)) primary.push(hexEncodeTerm('s', part))
-    const cut = Math.max(compound.lastIndexOf('.'), compound.lastIndexOf('-'))
-    if (cut > 1) {
-      const prefix = compound.slice(0, cut)
-      if (prefix.length >= 3 && prefix !== compound) primary.push(hexEncodeTerm('s', prefix))
-    }
-  }
-
-  for (const raw of normalized.match(RAW_TOKEN_PATTERN) ?? []) {
-    const lower = raw.toLowerCase()
-    if (lower === 'c++' || lower === 'c#') {
-      primary.push(hexEncodeTerm('t', lower))
-    } else if (lower === '.net') {
-      primary.push(hexEncodeTerm('t', '.net'), hexEncodeTerm('s', 'net'))
-    } else if (HAN_RUN.test(raw)) {
-      forEachHanNgram(
-        raw,
-        (ch, isStop) => {
-          primary.push(hexEncodeTerm('t', ch))
-          if (!isStop) primary.push(hexEncodeTerm('u', ch))
-        },
-        (bg, bothStop) => (bothStop ? pureStopBigrams : primary).push(hexEncodeTerm('t', bg)),
-        (ch, isStop) => { if (!isStop) primary.push(hexEncodeTerm('u', ch)) },
-      )
-    } else {
-      primary.push(hexEncodeTerm('t', lower))
-      for (const subpart of splitCompoundSubparts(raw)) primary.push(hexEncodeTerm('s', subpart))
-    }
-  }
-
-  return (primary.length > 0 ? primary : pureStopBigrams).join(' ')
-}
-
-function encodePathTokens(filePath: string): string {
-  return encodeRagliteIndexTokens(stripPathBasenameStem(filePath))
-}
-
-function encodeSectionTokens(section: string | null | undefined, tableHeader: string | null | undefined): string {
-  const combined = [section, tableHeader].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-  return encodeRagliteIndexTokens(combined.join('\n'))
-}
-
-interface RagliteQueryPlan {
-  readonly weights: ReadonlyMap<string, number>
-  readonly tier1Weights: ReadonlyMap<string, number>
-  readonly tier2Weights: ReadonlyMap<string, number>
-  readonly andFtsExpr?: string
-  readonly exactCompounds: readonly string[]
-  readonly queryConcepts: readonly (readonly string[])[]
-  readonly orderedTerms: readonly string[]
-  readonly isExactIntent: boolean
-  readonly isTocIntent: boolean
-  readonly normalizedQuery: string
-  readonly highlightTerms: readonly string[]
-}
-
-function encodeConceptFtsAtoms(variant: string): readonly string[] {
-  const normalized = variant.normalize('NFKC').trim()
-  if (normalized.length === 0) return []
-  const compoundTokens: string[] = []
-  for (const compound of extractCompoundIdentifiers(normalized)) {
-    const tok = hexEncodeTerm('t', compound)
-    if (!compoundTokens.includes(tok)) compoundTokens.push(tok)
-  }
-  if (compoundTokens.length === 1 && compoundTokens[0] !== undefined) {
-    return [compoundTokens[0], hexEncodeTerm('s', normalized.toLowerCase())]
-  }
-  if (compoundTokens.length > 1) return [`(${compoundTokens.slice(0, 6).join(' AND ')})`]
-
-  const parts: string[] = []
-  let singleAsciiSubword: string | undefined
-  for (const raw of normalized.match(RAW_TOKEN_PATTERN) ?? []) {
-    const lower = raw.toLowerCase()
-    if (lower === 'c++' || lower === 'c#' || lower === '.net') {
-      parts.push(hexEncodeTerm('t', lower))
-    } else if (HAN_RUN.test(raw)) {
-      forEachHanNgram(
-        raw,
-        (ch, isStop) => { if (!isStop) parts.push(hexEncodeTerm('t', ch)) },
-        (bg, bothStop) => { if (!bothStop && parts.length < 6) parts.push(hexEncodeTerm('t', bg)) },
-      )
-    } else if (lower.length >= 2) {
-      parts.push(hexEncodeTerm('t', lower))
-      singleAsciiSubword = parts.length === 1 ? hexEncodeTerm('s', lower) : undefined
-    }
-    if (parts.length >= 6) break
-  }
-  if (parts.length === 0) return []
-  if (parts.length === 1 && parts[0] !== undefined) {
-    return singleAsciiSubword !== undefined ? [parts[0], singleAsciiSubword] : [parts[0]]
-  }
-  return [`(${parts.slice(0, 6).join(' AND ')})`]
-}
-
-function formatConceptGroup(variants: readonly string[]): string | undefined {
-  const atoms: string[] = []
-  for (const variant of variants) {
-    for (const atom of encodeConceptFtsAtoms(variant)) {
-      if (!atoms.includes(atom)) atoms.push(atom)
-      if (atoms.length >= 8) break
-    }
-    if (atoms.length >= 8) break
-  }
-  if (atoms.length === 0) return undefined
-  return atoms.length === 1 ? atoms[0] : `(${atoms.join(' OR ')})`
-}
-
-function pushUniqueGroups(items: Iterable<string | readonly string[]>, max: number): string[] {
-  const groups: string[] = []
-  for (const item of items) {
-    const grp = formatConceptGroup(typeof item === 'string' ? [item] : item)
-    if (grp !== undefined && !groups.includes(grp)) groups.push(grp)
-    if (groups.length >= max) break
-  }
-  return groups
-}
-
-function buildAndFtsExpression(
-  conceptList: readonly (readonly string[])[],
-  exactCompounds: readonly string[],
-  orderedTerms: ReadonlySet<string>,
-): string | undefined {
-  const compoundSet = new Set(exactCompounds.map(item => item.toLowerCase()))
-  const prioritized = [...conceptList].sort((a, b) => {
-    const diff = (b.some(v => compoundSet.has(v.toLowerCase())) ? 1 : 0)
-      - (a.some(v => compoundSet.has(v.toLowerCase())) ? 1 : 0)
-    return diff !== 0 ? diff : a.length - b.length
-  })
-  if (exactCompounds.length >= 2 && conceptList.length > 5) {
-    const compoundGroups = pushUniqueGroups(exactCompounds.slice(0, 4), 4)
-    if (compoundGroups.length >= 2) return compoundGroups.join(' AND ')
-  }
-  let groupExprs = pushUniqueGroups(prioritized.slice(0, 5), 5)
-  if (groupExprs.length < 2 && orderedTerms.size >= 2) groupExprs = pushUniqueGroups(orderedTerms, 5)
-  return groupExprs.length >= 2 ? groupExprs.join(' AND ') : undefined
-}
-
-const queryPlanCache = new Map<string, RagliteQueryPlan>()
-
-/**
- * Build tiered weighted query-side FTS5 lookup tokens (`1.0` exact/compound/bigram, `0.85` subword, `0.55` bilingual synonym,
- * `0.35` 1-char Han, `0.25` multi-char Han unigram fallback), separating Tier 1 core terms from Tier 2 unigram/subword fallback
- * to prevent `MAX_FTS_QUERY_TOKENS` truncation and `LIMIT` candidate starvation.
- * @param query - Raw user or model query text.
- * @returns Tiered FTS5 token weights, exact/concept metadata, and plain-text highlight substrings.
- */
-export function buildRagliteQueryPlan(query: string): RagliteQueryPlan {
-  const cached = lruGet(queryPlanCache, query)
-  if (cached !== undefined) return cached
-
-  const normalized = fastLowerNfkcRaw(query)
-  const tier1Weights = new Map<string, number>()
-  const tier1Priorities = new Map<string, number>()
-  const hanBigramKeys = new Set<string>()
-  const tier2Weights = new Map<string, number>()
-  const fallbackStopWeights = new Map<string, number>()
-  const exactCompoundSet = new Set<string>()
-  const primaryHighlightSet = new Set<string>()
-  const subwordHighlightSet = new Set<string>()
-  const singleCharHighlightSet = new Set<string>()
-  const orderedTermSet = new Set<string>()
-
-  const upsertMax = (target: Map<string, number>, key: string, value: number): void => {
-    if (value > (target.get(key) ?? 0)) target.set(key, value)
-  }
-  const upsertTier1 = (token: string, weight: number, priority: number): void => {
-    upsertMax(tier1Weights, token, weight)
-    upsertMax(tier1Priorities, token, priority)
-  }
-
-  for (const compound of extractCompoundIdentifiers(normalized)) {
-    exactCompoundSet.add(compound)
-    upsertTier1(hexEncodeTerm('t', compound), 1.0, 4)
-    primaryHighlightSet.add(compound)
-    orderedTermSet.add(compound)
-    for (const part of splitDelimitedParts(compound)) {
-      upsertMax(tier2Weights, hexEncodeTerm('s', part), 0.75)
-      upsertMax(tier2Weights, hexEncodeTerm('t', part), 0.75)
-      subwordHighlightSet.add(part)
-    }
-  }
-
-  for (const raw of normalized.match(RAW_TOKEN_PATTERN) ?? []) {
-    const lower = raw.toLowerCase()
-    if (lower === 'c++' || lower === 'c#') {
-      upsertTier1(hexEncodeTerm('t', lower), 1.0, 4)
-      primaryHighlightSet.add(lower)
-      orderedTermSet.add(lower)
-    } else if (lower === '.net') {
-      upsertTier1(hexEncodeTerm('t', '.net'), 1.0, 4)
-      upsertMax(tier2Weights, hexEncodeTerm('t', 'net'), 0.85)
-      upsertMax(tier2Weights, hexEncodeTerm('s', 'net'), 0.85)
-      primaryHighlightSet.add('.net')
-      subwordHighlightSet.add('net')
-      orderedTermSet.add('.net')
-    } else if (HAN_RUN.test(raw)) {
-      let segment: string[] = []
-      forEachHanNgram(
-        raw,
-        (ch, isStop) => {
-          if (isStop) upsertMax(fallbackStopWeights, hexEncodeTerm('t', ch), 0.25)
-          else {
-            upsertTier1(hexEncodeTerm('t', ch), 1.0, 2)
-            upsertMax(tier2Weights, hexEncodeTerm('u', ch), 0.35)
-            singleCharHighlightSet.add(ch)
-          }
-        },
-        (bg, bothStop) => {
-          const key = hexEncodeTerm('t', bg)
-          if (bothStop) upsertMax(fallbackStopWeights, key, 0.25)
-          else {
-            upsertTier1(key, 1.0, 2)
-            hanBigramKeys.add(key)
-            primaryHighlightSet.add(bg)
-          }
-        },
-        (ch, isStop) => {
-          if (isStop) {
-            if (segment.length >= 2) orderedTermSet.add(segment.join(''))
-            segment = []
-          } else {
-            segment.push(ch)
-            upsertMax(tier2Weights, hexEncodeTerm('u', ch), 0.25)
-            singleCharHighlightSet.add(ch)
-          }
-        },
-      )
-      if (segment.length >= 2) orderedTermSet.add(segment.join(''))
-    } else {
-      const hasCamelOrSnake = raw.includes('_') || /[a-z][A-Z]/u.test(raw) || /[A-Z]{2,}[a-z]/u.test(raw)
-      const isCompoundAsciiId = hasCamelOrSnake || /[A-Za-z]\d|\d[A-Za-z]/u.test(raw)
-      upsertTier1(hexEncodeTerm('t', lower), 1.0, isCompoundAsciiId ? 4 : (lower.length >= 2 ? 3 : 2))
-      upsertMax(tier2Weights, hexEncodeTerm('s', lower), 0.85)
-      primaryHighlightSet.add(lower)
-      if (lower.length >= 2) orderedTermSet.add(lower)
-      if (hasCamelOrSnake) exactCompoundSet.add(lower)
-      for (const subpart of splitCompoundSubparts(raw)) {
-        upsertMax(tier2Weights, hexEncodeTerm('t', subpart), 0.85)
-        upsertMax(tier2Weights, hexEncodeTerm('s', subpart), 0.85)
-        if (subpart.length >= 2) subwordHighlightSet.add(subpart)
-      }
-    }
-  }
-
-  const synonymHighlightSet = new Set<string>()
-  for (const phrase of expandBilingualEngineeringSynonyms(normalized)) {
-    synonymHighlightSet.add(phrase.toLowerCase())
-    for (const raw of phrase.match(RAW_TOKEN_PATTERN) ?? []) {
-      const lower = raw.toLowerCase()
-      if (HAN_RUN.test(raw)) {
-        forEachHanNgram(raw, () => {}, (bg, bothStop) => {
-          if (bothStop) return
-          const key = hexEncodeTerm('t', bg)
-          if (!tier1Weights.has(key)) upsertTier1(key, 0.55, 1)
-        })
-      } else if (lower.length >= 2) {
-        const key = hexEncodeTerm('t', lower)
-        if (!tier1Weights.has(key)) upsertTier1(key, 0.55, 1)
-      }
-    }
-  }
-
-  const conceptList = buildBilingualQueryConcepts(normalized)
-  if (hanBigramKeys.size > 12) {
-    const damped = Math.max(0.1, Math.min(1.0, 12 / hanBigramKeys.size))
-    for (const key of hanBigramKeys) {
-      const current = tier1Weights.get(key)
-      if (current !== undefined && current > damped) tier1Weights.set(key, damped)
-    }
-  }
-
-  const boundedTier1Weights: ReadonlyMap<string, number> = tier1Weights.size > MAX_FTS_QUERY_TOKENS
-    ? new Map(
-      [...tier1Weights.entries()]
-        .sort((a, b) => (tier1Priorities.get(b[0]) ?? 0) - (tier1Priorities.get(a[0]) ?? 0) || b[1] - a[1])
-        .slice(0, MAX_FTS_QUERY_TOKENS),
-    )
-    : tier1Weights
-
-  const combinedWeights = new Map<string, number>()
-  const addBounded = (source: ReadonlyMap<string, number>, priorities?: ReadonlyMap<string, number>): void => {
-    const sorted = [...source.entries()].sort((a, b) =>
-      ((priorities?.get(b[0]) ?? 0) - (priorities?.get(a[0]) ?? 0)) || (b[1] - a[1]))
-    for (const [k, v] of sorted) {
-      if (combinedWeights.size >= MAX_FTS_QUERY_TOKENS) break
-      upsertMax(combinedWeights, k, v)
-    }
-  }
-  if (boundedTier1Weights.size > 0 || tier2Weights.size > 0) {
-    addBounded(boundedTier1Weights, tier1Priorities)
-    addBounded(tier2Weights)
-  } else {
-    addBounded(fallbackStopWeights)
-  }
-
-  const andFtsExpr = buildAndFtsExpression(conceptList, [...exactCompoundSet], orderedTermSet)
-  const plan: RagliteQueryPlan = {
-    weights: combinedWeights,
-    tier1Weights: boundedTier1Weights,
-    tier2Weights,
-    ...pickDefined({ andFtsExpr }),
-    exactCompounds: [...exactCompoundSet],
-    queryConcepts: conceptList,
-    orderedTerms: [...orderedTermSet],
-    isExactIntent: detectExactQueryIntent(normalized),
-    isTocIntent: isTocQuery(normalized),
-    normalizedQuery: normalized.trim().toLowerCase(),
-    highlightTerms: [
-      ...exactCompoundSet,
-      ...[...primaryHighlightSet].filter(item => !exactCompoundSet.has(item)),
-      ...[...subwordHighlightSet].filter(item => !primaryHighlightSet.has(item) && !exactCompoundSet.has(item)),
-      ...[...synonymHighlightSet].filter(item => !primaryHighlightSet.has(item)),
-      ...singleCharHighlightSet,
-    ],
-  }
-  lruSet(queryPlanCache, query, plan, QUERY_PLAN_CACHE_MAX)
-  return plan
-}
-
 const LOCATED_COLS =
   'c.chunk_id, c.doc_id, c.chunk_index, d.path, d.sha256, d.format, c.section, c.table_header, c.body, c.page, c.start_line, c.end_line'
 const CACHE_COLS = `c.rowid AS rid, ${LOCATED_COLS}, c.path_tokens, c.section_tokens, c.search_tokens`
@@ -769,6 +329,9 @@ interface CachedRagliteChunk {
 interface RagliteCorpusIndex {
   readonly totalChunks: number
   readonly avgTotalDl: number
+  readonly avgPathDl: number
+  readonly avgSectionDl: number
+  readonly avgBodyDl: number
   readonly postings: Map<string, CachedRagliteChunk[]>
   readonly byDocChunks: Map<string, CachedRagliteChunk[]>
 }
@@ -800,24 +363,7 @@ interface DocVectorBlock {
   readonly bytes: number
 }
 
-interface DenseVectorMatrixCacheEntry {
-  readonly dbPath: string
-  readonly modelKey: string
-  readonly dimensions: number
-  readonly docs: Map<string, DocVectorBlock>
-  count: number
-  bytes: number
-  dataVersion: number
-  mutationSeq: number
-}
-
-interface VectorCacheCounters {
-  fullLoads: number
-  cacheHits: number
-  incrementalUpdates: number
-  incrementalRemovals: number
-  fullInvalidations: number
-}
+type DenseVectorMatrixCacheEntry = DocBlockMatrixCacheEntry<DocVectorBlock>
 
 /** Read-only snapshot of worker-local dense vector cache state and lifecycle telemetry. */
 export interface RagliteVectorCacheTelemetry {
@@ -845,9 +391,14 @@ export interface RagliteVectorCacheTelemetry {
 
 const openDatabases = new Map<string, OpenRagliteDatabase>()
 const databaseStatementCaches = new WeakMap<DatabaseSync, Map<string, StatementSync>>()
-const vectorMatrixCache = new Map<string, DenseVectorMatrixCacheEntry>()
-const vectorCacheCounters = new Map<string, VectorCacheCounters>()
-let vectorCacheTotalBytes = 0
+const vectorMatrixCache = new DocBlockMatrixCache<DocVectorBlock>({
+  maxEntries: MAX_VECTOR_CACHE_ENTRIES,
+  maxBytes: MAX_VECTOR_CACHE_BYTES,
+  maxTrackedCounterPaths: MAX_TRACKED_COUNTER_PATHS,
+  createCounters: createBaseDocBlockCounters,
+  canEvictCounterPath: candidatePath => !openDatabases.has(candidatePath),
+  countInvalidationOnInvalidate: true,
+})
 
 function prepareCached(db: DatabaseSync, sql: string): StatementSync {
   const cache = databaseStatementCaches.get(db)
@@ -859,82 +410,13 @@ function prepareCached(db: DatabaseSync, sql: string): StatementSync {
   return stmt
 }
 
-function touchVectorCacheCounters(resolvedPath: string): VectorCacheCounters {
-  const existing = lruGet(vectorCacheCounters, resolvedPath)
-  if (existing !== undefined) return existing
-  if (vectorCacheCounters.size >= MAX_TRACKED_COUNTER_PATHS) {
-    for (const candidatePath of vectorCacheCounters.keys()) {
-      if (!openDatabases.has(candidatePath)) {
-        vectorCacheCounters.delete(candidatePath)
-        break
-      }
-    }
-  }
-  const created: VectorCacheCounters = {
-    fullLoads: 0,
-    cacheHits: 0,
-    incrementalUpdates: 0,
-    incrementalRemovals: 0,
-    fullInvalidations: 0,
-  }
-  lruSet(vectorCacheCounters, resolvedPath, created, MAX_TRACKED_COUNTER_PATHS)
-  return created
-}
-
-function vectorCacheKey(dbPath: string, modelKey: string, dimensions: number): string {
-  return `${resolve(dbPath)}\0${modelKey}\0${dimensions}`
-}
-
-function evictVectorEntry(key: string, entry: DenseVectorMatrixCacheEntry): void {
-  vectorMatrixCache.delete(key)
-  vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - entry.bytes)
-}
-
-function trimVectorCacheToBudget(protectedKey?: string): void {
-  for (const [oldestKey, oldestEntry] of [...vectorMatrixCache.entries()]) {
-    const withinEntries = protectedKey !== undefined || vectorMatrixCache.size + 1 <= MAX_VECTOR_CACHE_ENTRIES
-    if (withinEntries && vectorCacheTotalBytes <= MAX_VECTOR_CACHE_BYTES) break
-    if (oldestKey === protectedKey) continue
-    evictVectorEntry(oldestKey, oldestEntry)
-  }
-}
-
-function setVectorCacheEntry(key: string, entry: DenseVectorMatrixCacheEntry): void {
-  if (entry.count <= 0 || entry.bytes <= 0 || entry.bytes > MAX_VECTOR_CACHE_BYTES) return
-  const previous = vectorMatrixCache.get(key)
-  if (previous !== undefined) evictVectorEntry(key, previous)
-  for (const [oldestKey, oldestEntry] of [...vectorMatrixCache.entries()]) {
-    if (vectorMatrixCache.size + 1 <= MAX_VECTOR_CACHE_ENTRIES
-      && vectorCacheTotalBytes + entry.bytes <= MAX_VECTOR_CACHE_BYTES) {
-      break
-    }
-    evictVectorEntry(oldestKey, oldestEntry)
-  }
-  vectorMatrixCache.set(key, entry)
-  vectorCacheTotalBytes += entry.bytes
-}
-
 /**
  * Clear retained dense vector matrix cache entries for a specific database path or all databases.
  * @param dbPath - Optional database path restricting invalidation; omitted clears every cached database.
  */
 export function invalidateRagliteVectorCache(dbPath?: string): void {
   invalidateSq8VectorCache(dbPath)
-  if (dbPath === undefined) {
-    const affected = new Set([...vectorMatrixCache.values()].map(entry => entry.dbPath))
-    vectorMatrixCache.clear()
-    vectorCacheTotalBytes = 0
-    for (const path of affected) touchVectorCacheCounters(path).fullInvalidations += 1
-    return
-  }
-  const resolvedPath = resolve(dbPath)
-  let cleared = 0
-  for (const [key, entry] of [...vectorMatrixCache.entries()]) {
-    if (entry.dbPath !== resolvedPath) continue
-    evictVectorEntry(key, entry)
-    cleared += 1
-  }
-  if (cleared > 0) touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
+  vectorMatrixCache.invalidate(dbPath)
 }
 
 function readSqliteDataVersion(db: DatabaseSync): number {
@@ -966,25 +448,7 @@ function removeDocFromVectorCache(
   currentDataVersion?: number,
   nextMutationSeq?: number,
 ): void {
-  const resolvedPath = resolve(dbPath)
-  let removedAny = false
-  for (const [key, entry] of [...vectorMatrixCache.entries()]) {
-    if (entry.dbPath !== resolvedPath) continue
-    if (currentDataVersion !== undefined && entry.dataVersion !== currentDataVersion) {
-      invalidateRagliteVectorCache(resolvedPath)
-      return
-    }
-    if (nextMutationSeq !== undefined) entry.mutationSeq = nextMutationSeq
-    const block = entry.docs.get(docId)
-    if (block === undefined) continue
-    entry.docs.delete(docId)
-    entry.count = Math.max(0, entry.count - block.count)
-    entry.bytes = Math.max(0, entry.bytes - block.bytes)
-    vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - block.bytes)
-    if (entry.count <= 0 || entry.docs.size === 0) vectorMatrixCache.delete(key)
-    removedAny = true
-  }
-  if (removedAny) touchVectorCacheCounters(resolvedPath).incrementalRemovals += 1
+  vectorMatrixCache.removeDoc(dbPath, docId, currentDataVersion, nextMutationSeq, invalidateRagliteVectorCache)
 }
 
 interface CommittedEncodedSegment {
@@ -1004,50 +468,29 @@ function upsertDocInVectorCache(
 ): void {
   const firstSegment = segments[0]
   if (firstSegment === undefined) return
-  const resolvedPath = resolve(dbPath)
-  const dbEntries = [...vectorMatrixCache.entries()].filter(([, entry]) => entry.dbPath === resolvedPath)
-  if (dbEntries.length === 0) return
-
   const uniformDimensions = firstSegment.dimensions
   const validSegments = segments.every(seg => seg.validChunkIndex && seg.dimensions === uniformDimensions)
-  const matchingEntries = validSegments && dbEntries.every(([, entry]) =>
-    entry.modelKey === modelKey && entry.dimensions === uniformDimensions
-    && (currentDataVersion === undefined || entry.dataVersion === currentDataVersion))
-  const targetKey = vectorCacheKey(resolvedPath, modelKey, uniformDimensions)
-  const targetEntry = matchingEntries ? vectorMatrixCache.get(targetKey) : undefined
-  if (targetEntry === undefined) {
-    invalidateRagliteVectorCache(resolvedPath)
-    return
-  }
-
-  const chunkIds: string[] = []
-  const vectors = new Float32Array(segments.length * uniformDimensions)
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i]
-    if (seg === undefined) continue
-    chunkIds.push(seg.chunkId)
-    vectors.set(seg.vector, i * uniformDimensions)
-  }
-  const newBlock: DocVectorBlock = { chunkIds, vectors, count: chunkIds.length, bytes: vectors.byteLength }
-  const previousBlock = targetEntry.docs.get(docId)
-  const prevBytes = previousBlock?.bytes ?? 0
-  const nextEntryBytes = targetEntry.bytes - prevBytes + newBlock.bytes
-  if (nextEntryBytes > MAX_VECTOR_CACHE_BYTES) {
-    evictVectorEntry(targetKey, targetEntry)
-    touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
-    return
-  }
-
-  targetEntry.docs.set(docId, newBlock)
-  targetEntry.count = targetEntry.count - (previousBlock?.count ?? 0) + newBlock.count
-  targetEntry.bytes = nextEntryBytes
-  if (currentDataVersion !== undefined) targetEntry.dataVersion = currentDataVersion
-  if (nextMutationSeq !== undefined) targetEntry.mutationSeq = nextMutationSeq
-  vectorCacheTotalBytes = Math.max(0, vectorCacheTotalBytes - prevBytes + newBlock.bytes)
-  vectorMatrixCache.delete(targetKey)
-  vectorMatrixCache.set(targetKey, targetEntry)
-  trimVectorCacheToBudget(targetKey)
-  touchVectorCacheCounters(resolvedPath).incrementalUpdates += 1
+  vectorMatrixCache.upsertDoc({
+    dbPath,
+    docId,
+    modelKey,
+    dimensions: uniformDimensions,
+    validSegments,
+    currentDataVersion,
+    nextMutationSeq,
+    onMismatch: invalidateRagliteVectorCache,
+    buildBlock: () => {
+      const chunkIds: string[] = []
+      const vectors = new Float32Array(segments.length * uniformDimensions)
+      for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i]
+        if (seg === undefined) continue
+        chunkIds.push(seg.chunkId)
+        vectors.set(seg.vector, i * uniformDimensions)
+      }
+      return { chunkIds, vectors, count: chunkIds.length, bytes: vectors.byteLength }
+    },
+  })
 }
 
 /**
@@ -1056,16 +499,7 @@ function upsertDocInVectorCache(
  * @returns Cached entry count and total retained `Float32Array` byte usage.
  */
 export function ragliteVectorCacheStats(dbPath?: string): { readonly entries: number; readonly totalBytes: number } {
-  if (dbPath === undefined) return { entries: vectorMatrixCache.size, totalBytes: vectorCacheTotalBytes }
-  const resolvedPath = resolve(dbPath)
-  let entries = 0
-  let totalBytes = 0
-  for (const entry of vectorMatrixCache.values()) {
-    if (entry.dbPath !== resolvedPath) continue
-    entries += 1
-    totalBytes += entry.bytes
-  }
-  return { entries, totalBytes }
+  return vectorMatrixCache.entrySummary(dbPath)
 }
 
 /**
@@ -1074,38 +508,19 @@ export function ragliteVectorCacheStats(dbPath?: string): { readonly entries: nu
  * @returns Current cache occupancy and cumulative load/hit/patch/invalidation counters.
  */
 export function getRagliteVectorCacheStats(dbPath?: string): RagliteVectorCacheTelemetry {
-  const targetPath = dbPath === undefined ? undefined : resolve(dbPath)
-  let entries = 0
-  let docCount = 0
-  let vectorCount = 0
-  let totalBytes = 0
-  for (const entry of vectorMatrixCache.values()) {
-    if (targetPath !== undefined && entry.dbPath !== targetPath) continue
-    entries += 1
-    docCount += entry.docs.size
-    vectorCount += entry.count
-    totalBytes += entry.bytes
-  }
-  let fullLoads = 0
-  let cacheHits = 0
-  let incrementalUpdates = 0
-  let incrementalRemovals = 0
-  let fullInvalidations = 0
-  for (const [path, counters] of vectorCacheCounters) {
-    if (targetPath !== undefined && path !== targetPath) continue
-    fullLoads += counters.fullLoads
-    cacheHits += counters.cacheHits
-    incrementalUpdates += counters.incrementalUpdates
-    incrementalRemovals += counters.incrementalRemovals
-    fullInvalidations += counters.fullInvalidations
-  }
+  const stats = vectorMatrixCache.aggregateStats(dbPath)
+  const targetPath = dbPath === undefined ? undefined : canonicalDbPathKey(dbPath)
   let preparedStatements = 0
   for (const [path, handle] of openDatabases) {
     if (targetPath === undefined || path === targetPath) preparedStatements += handle.statements.size
   }
   return {
-    entries, docCount, vectorCount, totalBytes,
-    fullLoads, cacheHits, incrementalUpdates, incrementalRemovals, fullInvalidations, preparedStatements,
+    entries: stats.entries,
+    docCount: stats.docCount,
+    vectorCount: stats.vectorCount,
+    totalBytes: stats.totalBytes,
+    ...stats.counters,
+    preparedStatements,
   }
 }
 
@@ -1137,7 +552,7 @@ function disposeOpenRagliteHandle(handle: OpenRagliteDatabase): void {
 
 function discardRagliteDb(dbPath: string): void {
   invalidateRagliteVectorCache(dbPath)
-  const key = resolve(dbPath)
+  const key = canonicalDbPathKey(dbPath)
   const handle = openDatabases.get(key)
   if (handle === undefined) return
   openDatabases.delete(key)
@@ -1145,20 +560,21 @@ function discardRagliteDb(dbPath: string): void {
 }
 
 function openRagliteDb(dbPath: string): DatabaseSync {
-  const key = resolve(dbPath)
+  const filePath = resolve(dbPath)
+  const key = canonicalDbPathKey(filePath)
   const existing = openDatabases.get(key)
   if (existing !== undefined) {
-    const stats = statSync(key, { bigint: true, throwIfNoEntry: false })
+    const stats = statSync(filePath, { bigint: true, throwIfNoEntry: false })
     const replaced = stats === undefined
       || (stats.ino !== 0n && existing.fileIno !== 0n && (stats.dev !== existing.fileDev || stats.ino !== existing.fileIno))
     if (!replaced) {
       lruGet(openDatabases, key)
       return existing.db
     }
-    discardRagliteDb(key)
+    discardRagliteDb(filePath)
   }
-  mkdirSync(dirname(key), { recursive: true, mode: 0o700 })
-  const db = new DatabaseSync(key)
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
+  const db = new DatabaseSync(filePath)
   try {
     ensureRagliteSchema(db)
   } catch (error) {
@@ -1170,7 +586,7 @@ function openRagliteDb(dbPath: string): DatabaseSync {
     discardRagliteDb(oldestKey)
   }
   const statements = new Map<string, StatementSync>()
-  const stats = statSync(key, { bigint: true, throwIfNoEntry: false })
+  const stats = statSync(filePath, { bigint: true, throwIfNoEntry: false })
   openDatabases.set(key, { db, statements, mutationSeq: 0, fileDev: stats?.dev ?? 0n, fileIno: stats?.ino ?? 0n })
   databaseStatementCaches.set(db, statements)
   return db
@@ -1186,7 +602,7 @@ export function closeRagliteDatabases(dbPath?: string): void {
     return
   }
   invalidateRagliteVectorCache()
-  docIdCache.clear()
+  clearDocIdCache()
   for (const [key, handle] of [...openDatabases.entries()]) {
     openDatabases.delete(key)
     disposeOpenRagliteHandle(handle)
@@ -1432,7 +848,7 @@ export function computeRagliteChunkHash(chunks: readonly KnowledgeChunk[]): stri
  */
 export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { readonly committedVectors: boolean } {
   const { dbPath, source, vectorModel, segments, reuseShaVectors } = request
-  const resolvedPath = resolve(dbPath)
+  const resolvedPath = canonicalDbPathKey(dbPath)
   return withRagliteDb(dbPath, (db) => {
     const docId = resolveDocId(source.path, source.sha256)
     const chunkHash = computeRagliteChunkHash(source.chunks)
@@ -1566,7 +982,7 @@ export function executeRagliteReplace(request: RagliteReplaceWorkerRequest): { r
  */
 export function executeRagliteRemove(request: RagliteRemoveWorkerRequest): null {
   const { dbPath, path, sha256 } = request
-  const resolvedPath = resolve(dbPath)
+  const resolvedPath = canonicalDbPathKey(dbPath)
   return withRagliteDb(dbPath, (db) => {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -1920,17 +1336,11 @@ function loadOrReadDenseVectorMatrix(
   currentMutationSeq: number,
   cancelBuffer?: SharedArrayBuffer,
 ): DenseVectorMatrixCacheEntry {
-  const resolvedPath = resolve(dbPath)
-  const key = vectorCacheKey(resolvedPath, modelKey, dimensions)
-  const cached = lruGet(vectorMatrixCache, key)
-  if (cached !== undefined) {
-    if (cached.dataVersion === currentDataVersion && cached.mutationSeq === currentMutationSeq && cached.count === totalCount) {
-      touchVectorCacheCounters(resolvedPath).cacheHits += 1
-      return cached
-    }
-    evictVectorEntry(key, cached)
-    touchVectorCacheCounters(resolvedPath).fullInvalidations += 1
-  }
+  const resolvedPath = canonicalDbPathKey(dbPath)
+  const cached = vectorMatrixCache.getValid(
+    dbPath, modelKey, dimensions, totalCount, currentDataVersion, currentMutationSeq,
+  )
+  if (cached !== undefined) return cached
 
   const pendingByDoc = new Map<string, { readonly chunkIds: string[]; readonly blobs: Uint8Array[] }>()
   const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
@@ -1969,12 +1379,12 @@ function loadOrReadDenseVectorMatrix(
     totalBytes += block.bytes
   }
 
-  touchVectorCacheCounters(resolvedPath).fullLoads += 1
+  vectorMatrixCache.touchCounters(resolvedPath).fullLoads += 1
   const entry: DenseVectorMatrixCacheEntry = {
     dbPath: resolvedPath, modelKey, dimensions, docs, count: loaded, bytes: totalBytes,
     dataVersion: currentDataVersion, mutationSeq: currentMutationSeq,
   }
-  if (loaded > 0) setVectorCacheEntry(key, entry)
+  if (loaded > 0) vectorMatrixCache.set(entry)
   return entry
 }
 
@@ -1993,7 +1403,7 @@ function loadOrReadSq8VectorMatrix(
   )
   if (existing !== undefined) return existing
 
-  const resolvedPath = resolve(dbPath)
+  const resolvedPath = canonicalDbPathKey(dbPath)
   const pendingByDoc = new Map<string, { readonly chunkIds: string[]; readonly rowIds: number[]; readonly blobs: Uint8Array[] }>()
   const expectedBlobBytes = dimensions * Float32Array.BYTES_PER_ELEMENT
   let loaded = 0
@@ -2206,6 +1616,9 @@ function ensureCorpusIndex(
   const byDocChunks = new Map<string, CachedRagliteChunk[]>()
   let count = 0
   let totalDl = 0
+  let totalPathDl = 0
+  let totalSectionDl = 0
+  let totalBodyDl = 0
 
   for (const raw of prepareCached(db, SQL_SELECT_ALL_CACHE_CHUNKS).all()) {
     if (typeof raw.rid !== 'number') continue
@@ -2220,6 +1633,9 @@ function ensureCorpusIndex(
       storeChunkInCache(chunkCache, chunk)
     }
     count += 1
+    totalPathDl += chunk.pathStats.dl
+    totalSectionDl += chunk.sectionStats.dl
+    totalBodyDl += chunk.bodyStats.dl
     totalDl += chunk.pathStats.dl + chunk.sectionStats.dl + chunk.bodyStats.dl
     let docList = byDocChunks.get(chunk.row.docId)
     if (docList === undefined) {
@@ -2244,7 +1660,16 @@ function ensureCorpusIndex(
     for (const tok of bTf.keys()) if (!pTf.has(tok) && !sTf.has(tok)) indexPosting(tok)
   }
 
-  const corpus: RagliteCorpusIndex = { totalChunks: count, avgTotalDl: Math.max(1, totalDl / Math.max(1, count)), postings, byDocChunks }
+  const denom = Math.max(1, count)
+  const corpus: RagliteCorpusIndex = {
+    totalChunks: count,
+    avgTotalDl: Math.max(1, totalDl / denom),
+    avgPathDl: Math.max(1, totalPathDl / denom),
+    avgSectionDl: Math.max(1, totalSectionDl / denom),
+    avgBodyDl: Math.max(1, totalBodyDl / denom),
+    postings,
+    byDocChunks,
+  }
   chunkCache.corpusIndex = corpus
   return corpus
 }
@@ -2637,9 +2062,9 @@ function runLexicalLane(
   }
   if (candidates.length === 0) return empty
 
-  const avgPathDl = Math.max(1, totalPathDl / candidates.length)
-  const avgSectionDl = Math.max(1, totalSectionDl / candidates.length)
-  const avgBodyDl = Math.max(1, totalBodyDl / candidates.length)
+  const avgPathDl = corpusIndex !== undefined ? corpusIndex.avgPathDl : Math.max(1, totalPathDl / candidates.length)
+  const avgSectionDl = corpusIndex !== undefined ? corpusIndex.avgSectionDl : Math.max(1, totalSectionDl / candidates.length)
+  const avgBodyDl = corpusIndex !== undefined ? corpusIndex.avgBodyDl : Math.max(1, totalBodyDl / candidates.length)
   const qIdfWeights = new Float64Array(qLen)
   for (let qi = 0; qi < qLen; qi += 1) {
     const df = Math.min(activeTotal, qDfs[qi] ?? 1)
@@ -2666,7 +2091,7 @@ function runLexicalLane(
         + (bTf > 0 ? BM25F_WEIGHT_BODY * (bTf / bodyLenNorm) : 0)
       if (pseudoTf > 0) score += (qIdfWeights[qi] ?? 0) * ((pseudoTf * (BM25F_K1 + 1)) / (pseudoTf + BM25F_K1))
     }
-    if (candidate.ftsBm25 > 0) score += 0.25 * Math.min(20, candidate.ftsBm25)
+    if (corpusIndex === undefined && candidate.ftsBm25 > 0) score += 0.25 * Math.min(20, candidate.ftsBm25)
 
     let exactScore = 0
     if (queryPlan.queryConcepts.length > 1) {
@@ -2907,7 +2332,7 @@ export function executeRagliteSearch(request: RagliteSearchWorkerRequest): Ragli
   const cancelView = cancelBuffer === undefined ? undefined : new Int32Array(cancelBuffer)
   throwIfCancelledView(cancelView)
   if (query.trim().length === 0 || active.length === 0 || limit < 1) return { hits: [], retrievalMode: 'lexical' }
-  const resolvedPath = resolve(dbPath)
+  const resolvedPath = canonicalDbPathKey(dbPath)
   return withRagliteDb(dbPath, (db) => {
     db.exec('BEGIN')
     try {

@@ -21,7 +21,8 @@ export const STOP_HAN_CHARS: ReadonlySet<string> = new Set(
 /** 文档进入词法排序前的最低原始 BM25 得分门槛（不含偏好加权），拦截纯虚词或极弱偶然单字碰撞。 */
 export const MIN_BM25_SCORE = 0.35
 
-const STOP_EN_WORDS: ReadonlySet<string> = new Set([
+/** 高频英文停用词集合（供 BM25 切分与总览词法查询共享，防止纯功能词污染排名）。 */
+export const STOP_EN_WORDS: ReadonlySet<string> = new Set([
   'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
   'to', 'of', 'in', 'on', 'for', 'with', 'at', 'by', 'from', 'as',
   'it', 'its', 'this', 'that', 'these', 'those', 'my', 'your', 'our',
@@ -70,9 +71,9 @@ function tokenizeWeighted(rawText: string, isQuery: boolean): WeightedToken[] {
   const tokens: WeightedToken[] = []
   const normalized = (text.includes('+') || text.includes('#') || text.includes('.'))
     ? text
-      .replace(/c\+\+/giu, ' cpp cplusplus ')
-      .replace(/c#/giu, ' csharp ')
-      .replace(/f#/giu, ' fsharp ')
+      .replace(/(?<![a-z0-9_])c\+\+/giu, ' cpp cplusplus ')
+      .replace(/(?<![a-z0-9_])c#/giu, ' csharp ')
+      .replace(/(?<![a-z0-9_])f#/giu, ' fsharp ')
       .replace(/\.net\b/giu, ' dotnet ')
     : text
 

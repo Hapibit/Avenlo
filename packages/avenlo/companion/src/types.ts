@@ -214,6 +214,14 @@ export interface CompanionVoiceCommitmentInput {
   readonly callStartedAt?: number
   readonly source?: string
 }
+/** 电脑桌面主对话或桌宠自由聊自动捕获主人承诺的输入。 */
+export interface CompanionOwnerChatPromiseInput {
+  readonly sessionId: string
+  readonly text: string
+  readonly messageId?: string
+  readonly at?: number
+  readonly source?: string
+}
 
 /** 搭子主页展示的近期共学亮点印记（持久化保存于 persona.json，独立于基础人设与事实记忆库）。 */
 export interface CompanionLearningHighlight {
@@ -333,7 +341,8 @@ export interface CompanionAmbientTimelineItem {
 export interface CompanionAmbientPromiseItem {
   id: string
   text: string
-  targetDate: string
+  targetDate?: string
+  dueAt?: number
 }
 /** 搭子零 Token 快层此刻模拟日常只读快照。 */
 export interface CompanionAmbientNow {
@@ -457,6 +466,13 @@ export interface CompanionService {
   personaTree?(): import('./persona-tree.ts').PersonaTreeView
   /** 按当前话题查询条件化下钻 PersonaTree，返回相关特质/洞察及支撑证据链。 */
   queryPersonaTree?(query: string, maxNodes?: number): import('./persona-tree.ts').PersonaTreeQueryResult
+  /**
+   * 从主人对话原文提取明确承诺并幂等持久化至跨端承诺清单（遵循静默、主动度、`promiseEnabled` 与去重/墓碑门控）。
+   * @param input - 对话会话标识、原文文本、可选消息标识、时间戳与来源标识（缺省为 `desktop_owner_chat`）。
+   * @param signal - 可选取消信号。
+   * @returns 提取命中且成功新增持久化承诺时返回 `true`，否则返回 `false`。
+   */
+  recordOwnerChatPromise?(input: CompanionOwnerChatPromiseInput, signal?: AbortSignal): Promise<boolean>
 }
 export type {
   AttentionEscalation,

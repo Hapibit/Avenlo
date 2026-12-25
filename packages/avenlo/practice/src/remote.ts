@@ -114,6 +114,12 @@ export class PracticeUiRemote extends TypertRemoteService {
     return { id, agent }
   }
 
+  /**
+   * Subscribe to protection status updates for an open root Session.
+   * @param sessionId - Target open root Session identifier.
+   * @param signal - Stream cancellation signal.
+   * @returns Async iterable yielding the initial and updated {@link PracticeUiStatus} snapshots.
+   */
   @Remote({ mode: 'stream' })
   async *watchStatus(sessionId: string, signal: AbortSignal): AsyncIterable<PracticeUiStatus> {
     const combined = this.owner(signal)
@@ -138,6 +144,14 @@ export class PracticeUiRemote extends TypertRemoteService {
     }
   }
 
+  /**
+   * Enable or update practice path protection rules for a live root Session.
+   * @param sessionId - Target live root Session identifier.
+   * @param protectedGlobs - Workspace-relative paths or glob patterns to protect.
+   * @param allowGlobs - Optional explicit allowlist globs exempted from protection.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link PracticeUiStatus} snapshot.
+   */
   @Remote
   async protect(
     sessionId: string, protectedGlobs: string[], allowGlobs: string[] | undefined, signal: AbortSignal,
@@ -156,6 +170,13 @@ export class PracticeUiRemote extends TypertRemoteService {
     )
   }
 
+  /**
+   * Clear practice protection after the standard release check matching `expectedUpdatedAt`.
+   * @param sessionId - Target live root Session identifier.
+   * @param expectedUpdatedAt - Optimistic concurrency timestamp shown in the owner UI.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link PracticeUiStatus} snapshot.
+   */
   @Remote
   async clear(sessionId: string, expectedUpdatedAt: string, signal: AbortSignal): Promise<PracticeUiStatus> {
     const combined = this.owner(signal)
@@ -163,6 +184,13 @@ export class PracticeUiRemote extends TypertRemoteService {
     return publicStatus(await this.controller.clear(agent, combined, expectedUpdatedAt), this.controller)
   }
 
+  /**
+   * Directly clear practice protection from the owner UI matching `expectedUpdatedAt`.
+   * @param sessionId - Target live root Session identifier.
+   * @param expectedUpdatedAt - Optimistic concurrency timestamp shown in the owner UI.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link PracticeUiStatus} snapshot.
+   */
   @Remote
   async clearDirect(sessionId: string, expectedUpdatedAt: string, signal: AbortSignal): Promise<PracticeUiStatus> {
     const combined = this.owner(signal)
@@ -170,6 +198,14 @@ export class PracticeUiRemote extends TypertRemoteService {
     return publicStatus(await this.controller.clearDirect(agent, combined, expectedUpdatedAt), this.controller)
   }
 
+  /**
+   * Add a workspace-relative allowlist path or glob under the active protection boundary.
+   * @param sessionId - Target live root Session identifier.
+   * @param pathOrGlob - Workspace-relative file, directory, or glob rule to allow.
+   * @param expectedUpdatedAt - Optimistic concurrency timestamp shown in the owner UI.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link PracticeUiStatus} snapshot.
+   */
   @Remote
   async grantAllowPath(
     sessionId: string, pathOrGlob: string, expectedUpdatedAt: string, signal: AbortSignal,
@@ -185,6 +221,13 @@ export class PracticeUiRemote extends TypertRemoteService {
     return publicStatus(await this.controller.grantAllowPath(agent, rule, combined, expectedUpdatedAt), this.controller)
   }
 
+  /**
+   * Inspect collaboration slot markers inside one regular workspace file.
+   * @param sessionId - Target open root Session identifier.
+   * @param filePath - Workspace-relative path of the file to inspect.
+   * @param signal - Request cancellation signal.
+   * @returns Slot inspection summary for the requested file.
+   */
   @Remote
   async inspectSlots(sessionId: string, filePath: string, signal: AbortSignal): Promise<SlotInspectionSummary> {
     const combined = this.owner(signal)
@@ -214,6 +257,12 @@ export class PracticeUiRemote extends TypertRemoteService {
     }
   }
 
+  /**
+   * Revoke any active turn-scoped write lease for the live root Session.
+   * @param sessionId - Target live root Session identifier.
+   * @param signal - Request cancellation signal.
+   * @returns Updated {@link PracticeUiStatus} snapshot.
+   */
   @Remote
   async revokeTurnLease(sessionId: string, signal: AbortSignal): Promise<PracticeUiStatus> {
     const combined = this.owner(signal)
@@ -221,6 +270,12 @@ export class PracticeUiRemote extends TypertRemoteService {
     return publicStatus(await this.controller.revokeTurnLease(agent, combined), this.controller)
   }
 
+  /**
+   * Scan protected workspace files for human-owned or malformed collaboration slot markers.
+   * @param sessionId - Target open root Session identifier.
+   * @param signal - Request cancellation signal.
+   * @returns Sorted summaries of protected files containing human or malformed slots.
+   */
   @Remote
   async listProtectedSlots(sessionId: string, signal: AbortSignal): Promise<SlotInspectionSummary[]> {
     const combined = this.owner(signal)

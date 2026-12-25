@@ -34,7 +34,21 @@ export interface LoadedCoreMemoryState {
 export interface CoreMemoryWatermarks {
   readonly commitSeq: number
   readonly docRev: number
+  readonly tombstonesRev: number
+  readonly prospectiveRev: number
   readonly sqliteDataVersion: number
+  readonly localWriteSeq: number
+  readonly fastSkipped?: boolean
+}
+
+/** `readCoreMemoryWatermarks` 可选的已知水位线快跳提示。 */
+export interface KnownCoreMemoryWatermarks {
+  readonly commitSeq: number
+  readonly docRev: number
+  readonly tombstonesRev: number
+  readonly prospectiveRev: number
+  readonly sqliteDataVersion: number
+  readonly localWriteSeq: number
 }
 
 function scopeIdOf(record: Pick<MemoryRecord, 'scope'>): string | null {
@@ -55,6 +69,23 @@ export function readMemoryDocRevFromStmt(prepare: (sql: string) => StatementSync
   if (typeof row?.value !== 'string') return 0
   const parsed = Number(row.value)
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
+}
+
+/** 在当前事务语句上下文读取 `memory_meta` 核心领域修订水位（`doc_rev` 与 `commit_seq`）。 */
+export function readMemoryCoreRevsFromStmt(
+  prepare: (sql: string) => StatementSync,
+): { readonly docRev: number; readonly commitSeq: number } {
+  const rows = prepare("SELECT key, value FROM memory_meta WHERE key IN ('doc_rev', 'commit_seq')")
+    .all() as { key?: string; value?: string }[]
+  let docRev = 0
+  let commitSeq = 0
+  for (const row of rows) {
+    const parsed = Number(row.value)
+    if (!Number.isSafeInteger(parsed) || parsed < 0) continue
+    if (row.key === 'doc_rev') docRev = parsed
+    else if (row.key === 'commit_seq') commitSeq = parsed
+  }
+  return { docRev, commitSeq }
 }
 
 /** 在当前 `BEGIN IMMEDIATE` 事务中原子递增 `memory_meta.doc_rev` 并返回最新修订号。 */
@@ -211,25 +242,58 @@ export function cloneWorkingPreferences(doc: MemoryPreferencesDocument): MemoryP
   return { version: 1, items: doc.items.map(item => ({ ...item })) }
 }
 
-/** 纯只读探测跨进程水位线（库缺失时零落盘返回全 0）。 */
-export function readCoreMemoryWatermarks(coreDb: AvenloCoreDbService): CoreMemoryWatermarks {
+/**
+ * 纯只读探测跨进程水位线（库缺失时零落盘返回全 0）。
+ * 当传入 `known` 且 `PRAGMA data_version` 与进程内 `localWriteSeq` 均未变化时直接 O(1) 快跳，免读 `memory_meta`。
+ */
+export function readCoreMemoryWatermarks(
+  coreDb: AvenloCoreDbService,
+  known?: KnownCoreMemoryWatermarks,
+): CoreMemoryWatermarks {
+  const fallback: CoreMemoryWatermarks = {
+    commitSeq: 0, docRev: 0, tombstonesRev: 0, prospectiveRev: 0, sqliteDataVersion: 0, localWriteSeq: coreDb.getLocalWriteSeq(),
+  }
   return coreDb.withRead((_db, prepare) => {
+    const localWriteSeq = coreDb.getLocalWriteSeq()
     const dvRow = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
     const sqliteDataVersion = typeof dvRow?.data_version === 'number' ? dvRow.data_version : 0
+    if (
+      known !== undefined
+      && sqliteDataVersion !== 0
+      && sqliteDataVersion === known.sqliteDataVersion
+      && localWriteSeq === known.localWriteSeq
+    ) {
+      return {
+        commitSeq: known.commitSeq,
+        docRev: known.docRev,
+        tombstonesRev: known.tombstonesRev,
+        prospectiveRev: known.prospectiveRev,
+        sqliteDataVersion,
+        localWriteSeq,
+        fastSkipped: true,
+      }
+    }
     const hasMeta = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'").get()
-    if (hasMeta === undefined) return { commitSeq: 0, docRev: 0, sqliteDataVersion }
-    const rows = prepare("SELECT key, value FROM memory_meta WHERE key IN ('commit_seq', 'doc_rev')")
-      .all() as { key?: string; value?: string }[]
+    if (hasMeta === undefined) {
+      return { commitSeq: 0, docRev: 0, tombstonesRev: 0, prospectiveRev: 0, sqliteDataVersion, localWriteSeq }
+    }
+    const rows = prepare(
+      "SELECT key, value FROM memory_meta WHERE key IN ('commit_seq', 'doc_rev', 'tombstones_rev', 'prospective_rev')",
+    ).all() as { key?: string; value?: string }[]
     let commitSeq = 0
     let docRev = 0
+    let tombstonesRev = 0
+    let prospectiveRev = 0
     for (const row of rows) {
       const n = Number(row.value)
       if (!Number.isSafeInteger(n) || n < 0) continue
       if (row.key === 'commit_seq') commitSeq = n
       else if (row.key === 'doc_rev') docRev = n
+      else if (row.key === 'tombstones_rev') tombstonesRev = n
+      else if (row.key === 'prospective_rev') prospectiveRev = n
     }
-    return { commitSeq, docRev, sqliteDataVersion }
-  }, { commitSeq: 0, docRev: 0, sqliteDataVersion: 0 })
+    return { commitSeq, docRev, tombstonesRev, prospectiveRev, sqliteDataVersion, localWriteSeq }
+  }, fallback)
 }
 
 /** 单行增量 UPSERT 记忆记录（精确触发 `AFTER UPDATE OF status ON memories` 物理级联触发器）。 */

@@ -217,11 +217,14 @@ describe('Companion KV-Cache Prefix Stability Shield', () => {
     expect(first.reason).toBe('cold')
     expect(renderCalls).toBe(1)
 
-    // Advance 1m, 4m, 7m with sub-bucket clock & pulse churn -> exact cache hits, zero re-renders
+    // Default ambient freeze window is tuned to 8 minutes for crisp perception with strong KV-cache reuse
+    expect(DEFAULT_AMBIENT_FREEZE_WINDOW_MS).toBe(8 * 60_000)
+
+    // Advance 1m, 4m, 5m with sub-bucket clock & pulse churn -> exact cache hits, zero re-renders
     for (const [offsetMin, start, end, pulse] of [
       [1, '10:03', '10:26', 17],
       [4, '10:06', '10:28', 22],
-      [7, '10:09', '10:29', 29],
+      [5, '10:09', '10:29', 29],
     ] as const) {
       const step = renderAt(makeAmbient({ start, end, activity: '深度编程' }), pulse, t0 + offsetMin * 60_000)
       expect(step.hit).toBe(true)
@@ -234,11 +237,11 @@ describe('Companion KV-Cache Prefix Stability Shield', () => {
     expect(cache.misses).toBe(1)
     expect(cache.suppressedJitterRefreshes).toBe(0)
 
-    // At +8m (inside 10m freeze window), schedule slot and pulse bucket shift -> suppressed cleanly!
+    // At +6m (inside 8m freeze window), schedule slot and pulse bucket shift -> suppressed cleanly!
     const jittered = renderAt(
       makeAmbient({ start: '11:00', end: '12:00', activity: '午休小憩', resting: 'nap' }),
       35,
-      t0 + 8 * 60_000,
+      t0 + 6 * 60_000,
     )
     expect(jittered.hit).toBe(true)
     expect(jittered.suppressedJitter).toBe(true)
@@ -250,7 +253,7 @@ describe('Companion KV-Cache Prefix Stability Shield', () => {
     expect(cache.suppressedJitterRefreshes).toBe(1)
     expect(cache.hitRate).toBeCloseTo(4 / 5, 6)
 
-    // At +10m (cooldown elapsed), the ambient shift commits cleanly
+    // At +8m (cooldown elapsed), the ambient shift commits cleanly
     const refreshed = renderAt(
       makeAmbient({ start: '11:00', end: '12:00', activity: '午休小憩', resting: 'nap' }),
       35,
@@ -350,6 +353,57 @@ describe('Companion KV-Cache Prefix Stability Shield', () => {
     })
     expect(rMood.hit).toBe(false)
     expect(rMood.reason).toBe('urgent-change')
+
+    // 3b. Passive decay of bodyCueKey and decayed moodLabel respects the 8m ambient freeze window,
+    //     while explicit mood update invalidates immediately via moodRevision + raw committed moodLevel!
+    const decayBase = {
+      personaRevision: 1,
+      moodRevision: 1,
+      moodLevel: '开心|e:high|w:high|c:mid',
+      moodLabel: '开心',
+      bodyCueKey: 'none',
+      silent: false,
+      playfulness: 70,
+      proactivity: 70,
+      ambient: baseAmbient,
+    }
+    const d0 = cache.getOrRenderExpression('passive-decay-session', buildExpressionSemanticFingerprint(decayBase), t0, () => 'decay-v0')
+    expect(d0.reason).toBe('cold')
+    const dFrozen = cache.getOrRenderExpression(
+      'passive-decay-session',
+      buildExpressionSemanticFingerprint({ ...decayBase, moodLabel: '平静', bodyCueKey: 'hungry|sleepy' }),
+      t0 + 4 * 60_000,
+      () => 'should-freeze',
+    )
+    expect(dFrozen.hit).toBe(true)
+    expect(dFrozen.suppressedJitter).toBe(true)
+    expect(dFrozen.reason).toBe('frozen-ambient')
+    expect(dFrozen.text).toBe('decay-v0')
+
+    const dRefreshed = cache.getOrRenderExpression(
+      'passive-decay-session',
+      buildExpressionSemanticFingerprint({ ...decayBase, moodLabel: '平静', bodyCueKey: 'hungry|sleepy' }),
+      t0 + DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
+      () => 'decay-refreshed',
+    )
+    expect(dRefreshed.hit).toBe(false)
+    expect(dRefreshed.reason).toBe('ambient-refresh')
+    expect(dRefreshed.text).toBe('decay-refreshed')
+
+    const dExplicit = cache.getOrRenderExpression(
+      'passive-decay-session',
+      buildExpressionSemanticFingerprint({
+        ...decayBase,
+        moodRevision: 2,
+        moodLevel: '振奋|e:high|w:mid|c:mid',
+        moodLabel: '振奋',
+      }),
+      t0 + DEFAULT_AMBIENT_FREEZE_WINDOW_MS + 1_000,
+      () => 'explicit-mood',
+    )
+    expect(dExplicit.hit).toBe(false)
+    expect(dExplicit.reason).toBe('urgent-change')
+    expect(dExplicit.text).toBe('explicit-mood')
 
     // 4. New pet interaction 4 seconds later -> immediate invalidation!
     const petMoment: CompanionRecentPetMoment = {

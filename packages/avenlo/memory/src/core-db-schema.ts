@@ -95,6 +95,24 @@ function upgradeMemoriesCascadeTriggers(db: DatabaseSync): void {
   }
 }
 
+/** Budget 账本与策略代次表 DDL（供 `avenlo-core.sqlite` 主模式与独立注入 `DatabaseSync` 共享）。 */
+export const AM_BUDGET_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS am_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  epoch INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0);
+CREATE TABLE IF NOT EXISTS am_budget (
+  window TEXT PRIMARY KEY,
+  granted INTEGER NOT NULL DEFAULT 0,
+  used INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS am_credit (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);`
+
 /** `avenlo-core.sqlite` 幂等建表、建索引与跨领域级联触发器 DDL。 */
 export const AVENLO_CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS core_meta (
@@ -339,22 +357,7 @@ CREATE INDEX IF NOT EXISTS idx_episodic_ws_occurred ON episodic_events(workspace
 CREATE INDEX IF NOT EXISTS idx_episodic_session_occurred ON episodic_events(session_id, occurred_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_episodic_summary_hash ON episodic_events(summary_hash, occurred_ms DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS episodic_events_fts USING fts5(event_id UNINDEXED, content);
-
-CREATE TABLE IF NOT EXISTS am_state (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  epoch INTEGER NOT NULL DEFAULT 0,
-  generation INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0);
-CREATE TABLE IF NOT EXISTS am_budget (
-  window TEXT PRIMARY KEY,
-  granted INTEGER NOT NULL DEFAULT 0,
-  used INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS am_credit (
-  id TEXT PRIMARY KEY,
-  created_at TEXT NOT NULL
-);
+${AM_BUDGET_SCHEMA_SQL}
 
 CREATE TABLE IF NOT EXISTS companion_kv (
   key TEXT PRIMARY KEY,

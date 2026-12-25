@@ -12,7 +12,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
-import { defineContentToolFixture, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { defineContentToolFixture, type ToolExecutionResult, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import UserQuestions, { type AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as practice from '../src/index.ts'
 import type { AttentionGateEscalationRecord } from '../src/index.ts'
@@ -523,5 +523,143 @@ describe('Phase 1A: PolicyRevision tracking and three-stage subagent TaskMandate
     expect(textContent(silentDenied)).toContain('silent')
 
     await reopenedRoot.dispose()
+  })
+
+  it('revokes all subagent mandates on root session disposal so stale mandates never resurrect after 4,096+ disposed-session evictions', async () => {
+    const h = await createMandateHarness({ locale: 'en' })
+    const tracker = new practice.PolicyRevisionTracker()
+    const registry = new practice.TaskMandateRegistry(h.ctx, tracker)
+    const guard = practice.createMandateToolGuard(h.ctx, tracker, registry, 'en')
+    cleanups.push(async () => { tracker.dispose() })
+
+    const victimRootId = SessionId('mandate-evict-victim')
+    const victimRoot = await h.ctx.agents.create({
+      sessionId: victimRootId,
+      meta: { cwd: h.workspaceRoot },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const victimChild = await h.createSubagent(victimRootId, 1)
+    const victimGrandchild = await h.createSubagent(victimChild.session.id, 2)
+    const survivorChild = await h.createSubagent(h.secondRootSessionId, 1)
+
+    expect(registry.issueForSubagent(victimChild)).toBeDefined()
+    expect(registry.issueForSubagent(victimGrandchild)).toBeDefined()
+    expect(registry.issueForSubagent(survivorChild)).toBeDefined()
+
+    // 1. Disposing victimRoot via tracker.deleteSession revokes all subagent mandates for victimRootId immediately.
+    tracker.deleteSession(victimRootId)
+    expect(registry.get(victimChild.session.id)).toBeUndefined()
+    expect(registry.get(victimGrandchild.session.id)).toBeUndefined()
+    expect(registry.get(survivorChild.session.id)).toBeDefined()
+
+    // 2. Churn 4,200 other disposed sessions (> 4,096 bounded set cap) to evict victimRootId from disposedMandateSessions.
+    for (let i = 0; i < 4_200; i += 1) {
+      const churnId = SessionId(`mandate-churn-${String(i)}`)
+      tracker.noteMandateIssued(churnId)
+      tracker.deleteSession(churnId)
+    }
+    expect(tracker.snapshot(victimRootId)).toEqual({ practice: 0, observation: 0, knowledge: 0, silent: 0 })
+
+    // Even after tombstone eviction, stale child & grandchild mandates MUST NEVER resurrect in createMandateToolGuard.
+    const makeExec = (agent: typeof victimChild) => {
+      const callId = ToolCallId('evict-probe')
+      return {
+        callId,
+        rootCallId: callId,
+        token: Symbol('evict-probe') as ToolExecutionToken,
+        name: 'read',
+        arguments: {},
+        agent,
+        signal: new AbortController().signal,
+      }
+    }
+    expect(guard(makeExec(victimChild), undefined)).toContain('missing a valid TaskMandate')
+    expect(guard(makeExec(victimGrandchild), undefined)).toContain('missing a valid TaskMandate')
+    expect(guard(makeExec(survivorChild), undefined)).toBeUndefined()
+
+    // 3. End-to-end plugin teardownRootSession: disposing & reopening victimRoot keeps prior subagents blocked fail-closed.
+    await victimRoot.dispose()
+    const reopened = await h.ctx.agents.create({
+      sessionId: victimRootId,
+      meta: { cwd: h.workspaceRoot },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const staleChildRes = await h.invokeTool(victimChild, 'read')
+    expect(staleChildRes.isError).toBe(true)
+    expect(textContent(staleChildRes)).toContain('missing a valid TaskMandate')
+    const staleGrandRes = await h.invokeTool(victimGrandchild, 'read')
+    expect(staleGrandRes.isError).toBe(true)
+    expect(textContent(staleGrandRes)).toContain('missing a valid TaskMandate')
+
+    // Newly spawned subagent under the reopened root and unrelated active root's subagent both succeed.
+    const freshChild = await h.createSubagent(victimRootId, 1)
+    expect((await h.invokeTool(freshChild, 'read')).isError).toBe(false)
+    expect((await h.invokeTool(survivorChild, 'read')).isError).toBe(false)
+    await reopened.dispose()
+  })
+
+  it('refuses to issue an immortal MAX_SAFE_INTEGER mandate to a racing subagent under a disposed root and normalizes snapshot keys', async () => {
+    const h = await createMandateHarness({ locale: 'en' })
+    const tracker = new practice.PolicyRevisionTracker()
+    const registry = new practice.TaskMandateRegistry(h.ctx, tracker)
+    const guard = practice.createMandateToolGuard(h.ctx, tracker, registry, 'en')
+    cleanups.push(async () => { tracker.dispose() })
+
+    const racingRootId = SessionId('mandate-disposed-race')
+    const racingRoot = await h.ctx.agents.create({
+      sessionId: racingRootId,
+      meta: { cwd: h.workspaceRoot },
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const initialSub = await h.createSubagent(racingRootId, 1)
+    const racingSub = await h.createSubagent(racingRootId, 1)
+
+    expect(registry.issueForSubagent(initialSub)).toBeDefined()
+    tracker.deleteSession(racingRootId)
+    expect(tracker.isDisposed(racingRootId)).toBe(true)
+
+    // Racing subagent spawning under an already-disposed root MUST receive undefined (fail-closed),
+    // never an immortal Number.MAX_SAFE_INTEGER mandate.
+    expect(registry.issueForSubagent(racingSub)).toBeUndefined()
+    expect(registry.get(racingSub.session.id)).toBeUndefined()
+
+    const callId = ToolCallId('disposed-race-probe')
+    expect(guard({
+      callId,
+      rootCallId: callId,
+      token: Symbol('disposed-race-probe') as ToolExecutionToken,
+      name: 'read',
+      arguments: {},
+      agent: racingSub,
+      signal: new AbortController().signal,
+    }, undefined)).toContain('missing a valid TaskMandate')
+
+    // Defense in depth: findStaleMandateDomains still flags MAX_SAFE_INTEGER disposed snapshots as stale.
+    const maxedVector = Object.freeze({
+      practice: Number.MAX_SAFE_INTEGER,
+      observation: Number.MAX_SAFE_INTEGER,
+      knowledge: Number.MAX_SAFE_INTEGER,
+      silent: Number.MAX_SAFE_INTEGER,
+    })
+    expect(practice.findStaleMandateDomains('read', {
+      mandateId: 'synthetic',
+      rootSessionId: racingRootId,
+      revisionSnapshot: maxedVector,
+      createdAt: new Date().toISOString(),
+    }, maxedVector)).toEqual(['practice', 'silent'])
+
+    // Whitespace-padded sessionId normalizes identically across bumpPractice, snapshot, deleteSession, isDisposed, and reopenSession.
+    tracker.bumpPractice(' padded-root ')
+    expect(tracker.snapshot('padded-root').practice).toBe(1)
+    expect(tracker.snapshot(' padded-root ').practice).toBe(1)
+    tracker.noteMandateIssued(' padded-root ')
+    tracker.deleteSession('padded-root')
+    expect(tracker.isDisposed(' padded-root ')).toBe(true)
+    expect(tracker.snapshot(' padded-root ').practice).toBe(Number.MAX_SAFE_INTEGER)
+    tracker.reopenSession(' padded-root ')
+    expect(tracker.isDisposed('padded-root')).toBe(false)
+    expect(tracker.snapshot(' padded-root ').practice).toBe(0)
+
+    await racingRoot.dispose()
   })
 })

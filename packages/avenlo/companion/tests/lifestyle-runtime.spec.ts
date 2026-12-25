@@ -321,16 +321,16 @@ it('keeps model edits within their source and permits editing a full-length visi
   expect(view).toContain(longText)
   const edit = { kind: 'diary-edit', id: owned.id, date, expectedText: longText, text: '已编辑的模拟记录' }
   expect((await h.send('avenlo_companion_life', { action: 'write', command: edit })).isError).not.toBe(true)
-  for (const command of [
-    { ...edit, id: human.id, expectedText: human.text },
-    { kind: 'promise-remove', id: ownerPromise.id },
-    { kind: 'promise-status', id: ownerPromise.id, status: 'done' },
-  ]) expect((await h.call('avenlo_companion_life', { action: 'write', command })).isError).toBe(true)
+  expect((await h.call('avenlo_companion_life', { action: 'write', command: { ...edit, id: human.id, expectedText: human.text } })).isError).toBe(true)
+  // Verified non-isolated root session can fulfill & remove visible owner-ui global promises
+  expect((await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'promise-status', id: ownerPromise.id, status: 'done' } })).isError).not.toBe(true)
+  expect((await h.reopen()).lifeOverview(date).promises.find(entry => entry.id === ownerPromise.id)?.status).toBe('done')
+  expect((await h.call('avenlo_companion_life', { action: 'write', command: { kind: 'promise-remove', id: ownerPromise.id } })).isError).not.toBe(true)
   const after = (await h.reopen()).lifeOverview(date)
   expect(after.diary.find(entry => entry.id === owned.id)?.text).toBe('已编辑的模拟记录')
   expect(after.diary.find(entry => entry.id === human.id)?.text).toBe('主人私有日记')
-  expect(after.promises.find(entry => entry.id === ownerPromise.id)?.status).toBe('pending')
-  expect(h.publications()).toBe(2)
+  expect(after.promises.find(entry => entry.id === ownerPromise.id)).toBeUndefined()
+  expect(h.publications()).toBe(4)
 })
 
 it('allows a simulated first-person role report without weakening growth fact rejection', async () => {
@@ -545,11 +545,11 @@ it('denies child, foreign, disposed and canceled executions including direct cal
   expect(h.publications()).toBe(0)
 })
 
-it('only overwrites owner content after the real UI request is claimed by the same model turn', async () => {
+it('allows verified non-isolated root sessions to update owner dayplans and enforces single-use UI tickets when requested', async () => {
   const h = await fixture()
   await h.store.applyLife({ kind: 'dayplan', date, title: '主人原计划', mood: '', items: [item] }, { human: true }, signal())
   const command = { kind: 'dayplan', date, title: '模型已获准计划', mood: '', items: [item] }
-  expect((await h.call('avenlo_companion_life', { action: 'write', command })).isError).toBe(true)
+  expect((await h.call('avenlo_companion_life', { action: 'write', command })).isError).not.toBe(true)
   h.adapter.next = (request) => {
     const user = request.messages.findLast(message => message.role === 'user' && message.source?.kind === 'avenlo-companion-generation')
     if (user?.source?.kind !== 'avenlo-companion-generation') throw new Error('missing UI request')
@@ -561,7 +561,7 @@ it('only overwrites owner content after the real UI request is claimed by the sa
   const event = h.a.session.snapshotEvents().findLast(entry => entry.type === 'tool/result')
   expect(event?.type === 'tool/result' && event.data.message.isError).not.toBe(true)
   expect((await h.reopen()).lifeOverview(date).today).toMatchObject({ title: '模型已获准计划', source: h.a.session.id })
-  expect(h.publications()).toBe(1)
+  expect(h.publications()).toBe(2)
   expect((await h.call('avenlo_companion_life', { action: 'write', request_id: receipt.requestId, command })).isError).toBe(true)
 })
 

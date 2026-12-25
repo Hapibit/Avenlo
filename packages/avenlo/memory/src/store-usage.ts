@@ -19,11 +19,9 @@ import { contentRevision } from './evolution.ts'
 import { newerIsoTimestamp, pickDefined } from './internal-helpers.ts'
 import { computeCardRelativePath, syncMaterializedCards, type WorkspaceAnchorIdentity } from './memory-cards.ts'
 import {
-  appendMemoryOpAndHead,
   reportMemoryUnexpectedFallback,
   scopeKeyOf,
   type MemoryCommitHead,
-  type MemoryOpEntry,
 } from './ops-log.ts'
 import type { MemoryPreferencesDocument } from './preferences.ts'
 import {
@@ -66,7 +64,6 @@ import type {
   MemoryId,
   MemoryRecord,
   MemoryScope,
-  RecentNote,
 } from './types.ts'
 import { memoryValidity } from './validity.ts'
 
@@ -89,6 +86,7 @@ export interface DirtyUsageFlushPlan {
   readonly flushedSnapshots: Map<MemoryId, FlushedUsageSnapshot>
   readonly pendingIds: MemoryId[]
   readonly presentIds: Set<MemoryId>
+  readonly applyPostCommit?: () => void
 }
 
 /**
@@ -239,6 +237,7 @@ export class MemoryUsageTracker {
     }))
     this.beliefOverlayCache.set(id, next)
     this.dirtyBeliefIds.add(id)
+    this.usageOverlayRev += 1
     return next
   }
 
@@ -373,47 +372,63 @@ export class MemoryUsageTracker {
   }
 
   /** Merge fresh SQLite stats onto `document` and compute which records need writing during flush. */
-  prepareDirtyUsageFlush(document: MemoryDocument, runtimeDb: MemoryRuntimeDb): DirtyUsageFlushPlan {
-    if (this.dirtyMemoHarnessState) {
-      this.dirtyMemoHarnessState = !runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))
+  prepareDirtyUsageFlush(
+    document: MemoryDocument, runtimeDb: MemoryRuntimeDb, options?: { readonly deferInMemoryCommit?: boolean },
+  ): DirtyUsageFlushPlan {
+    const defer = options?.deferInMemoryCommit === true
+    const postCommit: (() => void)[] = []
+    const commit = (fn: () => void): void => { if (defer) postCommit.push(fn); else fn() }
+    if (this.dirtyMemoHarnessState && runtimeDb.setMetaValue('memo_harness_state', JSON.stringify(this.memoHarnessState))) {
+      commit(() => { this.dirtyMemoHarnessState = false })
     }
-    if (this.dirtyUtilityDeltas.size > 0) {
-      for (const [id, pending] of [...this.dirtyUtilityDeltas.entries()]) {
-        if (runtimeDb.updateRetrievalUtility([id], pending.delta, pending.floor) === 'ok') this.dirtyUtilityDeltas.delete(id)
+    const clearedUtilityIds = new Set<MemoryId>()
+    for (const [id, pending] of [...this.dirtyUtilityDeltas.entries()]) {
+      if (runtimeDb.updateRetrievalUtility([id], pending.delta, pending.floor) === 'ok') {
+        clearedUtilityIds.add(id)
+        commit(() => { this.dirtyUtilityDeltas.delete(id) })
       }
     }
     if (this.dirtyBeliefIds.size > 0) {
       const beliefEntries: { readonly cardId: MemoryId; readonly belief: MemoryBeliefState }[] = []
+      const missingIds: MemoryId[] = []
       for (const id of this.dirtyBeliefIds) {
         const belief = this.beliefOverlayCache.get(id)
         if (belief !== undefined) beliefEntries.push({ cardId: id, belief })
+        else missingIds.push(id)
       }
-      if (beliefEntries.length === 0) this.dirtyBeliefIds.clear()
-      else if (runtimeDb.upsertBeliefStatesBatch(beliefEntries)) {
-        for (const entry of beliefEntries) this.dirtyBeliefIds.delete(entry.cardId)
+      if (missingIds.length > 0) commit(() => { for (const id of missingIds) this.dirtyBeliefIds.delete(id) })
+      if (beliefEntries.length > 0 && runtimeDb.upsertBeliefStatesBatch(beliefEntries)) {
+        commit(() => { for (const entry of beliefEntries) this.dirtyBeliefIds.delete(entry.cardId) })
       }
     }
     const pendingIds = [...this.dirtyUsageIds]
+    const diskStats = new Map<MemoryId, RetrievalStatSnapshot>()
     for (const [id, stat] of runtimeDb.loadRetrievalStats(pendingIds).entries()) {
-      this.mergeStatCache(id, stat.count, stat.lastRetrievedAt, stat.utilityScore)
+      const score = clearedUtilityIds.has(id)
+        ? (Number.isFinite(stat.utilityScore) ? stat.utilityScore : 0)
+        : this.effectiveDiskUtilityScore(id, stat.utilityScore)
+      diskStats.set(id, { count: stat.count, lastRetrievedAt: stat.lastRetrievedAt, utilityScore: score })
+      commit(() => { this.mergeStatCache(id, stat.count, stat.lastRetrievedAt, score) })
     }
-    const flushedSnapshots = new Map<MemoryId, FlushedUsageSnapshot>()
-    const presentIds = new Set<MemoryId>()
+    const flushedSnapshots = new Map<MemoryId, FlushedUsageSnapshot>(), presentIds = new Set<MemoryId>()
     let flushed = 0
     for (const row of document.records) {
       presentIds.add(row.id)
-      const stat = this.retrievalStatsCache.get(row.id)
-      if (stat === undefined) continue
-      const nextCount = Math.max(row.useCount, stat.count)
-      const nextUsedAt = newerIsoTimestamp(row.lastUsedAt, stat.lastRetrievedAt)
+      const cached = this.retrievalStatsCache.get(row.id), disk = diskStats.get(row.id)
+      if (cached === undefined && disk === undefined) continue
+      const statCount = Math.max(cached?.count ?? 0, disk?.count ?? 0)
+      const statUsedAt = cached === undefined ? (disk?.lastRetrievedAt ?? '')
+        : disk === undefined ? cached.lastRetrievedAt : newerIsoTimestamp(cached.lastRetrievedAt, disk.lastRetrievedAt)
+      const nextCount = Math.max(row.useCount, statCount), nextUsedAt = newerIsoTimestamp(row.lastUsedAt, statUsedAt)
       if (nextCount !== row.useCount || nextUsedAt !== row.lastUsedAt) {
-        row.useCount = nextCount
-        row.lastUsedAt = nextUsedAt
-        flushed += 1
+        row.useCount = nextCount; row.lastUsedAt = nextUsedAt; flushed += 1
       }
       flushedSnapshots.set(row.id, { count: row.useCount, lastUsedAt: row.lastUsedAt })
     }
-    return { flushed, flushedSnapshots, pendingIds, presentIds }
+    return {
+      flushed, flushedSnapshots, pendingIds, presentIds,
+      ...(defer ? { applyPostCommit: () => { for (const fn of postCommit) fn() } } : {}),
+    }
   }
 
   /**
@@ -421,6 +436,7 @@ export class MemoryUsageTracker {
    * @param plan - Flush plan returned by {@link prepareDirtyUsageFlush}.
    */
   finishDirtyUsageFlush(plan: DirtyUsageFlushPlan): void {
+    plan.applyPostCommit?.()
     // Only clear dirty flags whose latest derived count/timestamp did not advance concurrently during lock/write.
     this.clearFlushedDirtyIds(plan.flushedSnapshots)
     for (const id of plan.pendingIds) {
@@ -539,6 +555,14 @@ export class MemoryUsageTracker {
     return this.listLowReliabilityProceduralItems(records, threshold).map(item => item.id)
   }
 
+  private effectiveDiskUtilityScore(id: MemoryId, diskScore: number): number {
+    const base = Number.isFinite(diskScore) ? diskScore : 0
+    const pending = this.dirtyUtilityDeltas.get(id)
+    if (pending === undefined) return base
+    if (pending.delta < 0 && base <= pending.floor) return base
+    return Math.max(pending.floor, Math.min(UTILITY_MAX_SCORE, Math.round((base + pending.delta) * 10_000) / 10_000))
+  }
+
   /** Reconcile cached stats and MemoHarness state after syncing newer disk commits. */
   reconcileFromDisk(runtimeDb: MemoryRuntimeDb, memories: MemoryDocument): void {
     const freshStats = runtimeDb.loadRetrievalStats(), freshBeliefs = runtimeDb.loadBeliefStates()
@@ -547,16 +571,23 @@ export class MemoryUsageTracker {
     for (const id of [...this.retrievalStatsCache.keys()]) {
       if (activeFreshIds.has(id)) continue
       this.retrievalStatsCache.delete(id); this.dirtyUsageIds.delete(id); this.dirtyUtilityDeltas.delete(id)
+      this.usageOverlayRev += 1
     }
     for (const id of [...this.beliefOverlayCache.keys(), ...this.dirtyBeliefIds]) {
       if (activeFreshIds.has(id)) continue
-      this.beliefOverlayCache.delete(id); this.dirtyBeliefIds.delete(id)
+      if (this.beliefOverlayCache.delete(id)) this.usageOverlayRev += 1
+      this.dirtyBeliefIds.delete(id)
     }
     for (const [cardId, stat] of freshStats.entries()) {
-      if (activeFreshIds.has(cardId)) this.mergeStatCache(cardId, stat.count, stat.lastRetrievedAt, stat.utilityScore)
+      if (activeFreshIds.has(cardId)) {
+        this.mergeStatCache(cardId, stat.count, stat.lastRetrievedAt, this.effectiveDiskUtilityScore(cardId, stat.utilityScore))
+      }
     }
     for (const [cardId, belief] of freshBeliefs.entries()) {
-      if (activeFreshIds.has(cardId) && !this.dirtyBeliefIds.has(cardId)) this.beliefOverlayCache.set(cardId, belief)
+      if (activeFreshIds.has(cardId) && !this.dirtyBeliefIds.has(cardId)) {
+        this.beliefOverlayCache.set(cardId, belief)
+        this.usageOverlayRev += 1
+      }
     }
     if (!this.dirtyMemoHarnessState) this.memoHarnessState = parseMemoHarnessState(runtimeDb.getMetaValue('memo_harness_state'))
   }
@@ -564,16 +595,20 @@ export class MemoryUsageTracker {
   /** Remove purged card IDs from in-memory usage, belief overlay, and dirty tracking caches. */
   purgeIds(ids: readonly MemoryId[]): void {
     for (const id of ids) {
-      this.retrievalStatsCache.delete(id); this.dirtyUsageIds.delete(id)
-      this.beliefOverlayCache.delete(id); this.dirtyBeliefIds.delete(id); this.dirtyUtilityDeltas.delete(id)
+      const removedStat = this.retrievalStatsCache.delete(id)
+      const removedBelief = this.beliefOverlayCache.delete(id)
+      this.dirtyUsageIds.delete(id); this.dirtyBeliefIds.delete(id); this.dirtyUtilityDeltas.delete(id)
+      if (removedStat || removedBelief) this.usageOverlayRev += 1
     }
   }
 
   /** Clear all in-memory usage tracking, belief overlay, and dirty retry caches on store close. */
   clear(): void {
+    const hadEntries = this.retrievalStatsCache.size > 0 || this.beliefOverlayCache.size > 0
     this.retrievalStatsCache.clear(); this.dirtyUsageIds.clear()
     this.beliefOverlayCache.clear(); this.dirtyBeliefIds.clear(); this.dirtyUtilityDeltas.clear()
     this.dirtyMemoHarnessState = false
+    if (hadEntries) this.usageOverlayRev += 1
   }
 }
 
@@ -795,38 +830,6 @@ export async function exportMaterializedCardsBestEffort(params: {
 }
 
 /**
- * Append a best-effort op-log/commit-head entry to `avenlo-core.sqlite` and export read-only markdown cards.
- */
-export async function appendOpLogAndSyncCards(params: {
-  readonly directory: string
-  readonly exportDir?: string
-  readonly instanceId: string
-  readonly records: readonly MemoryRecord[]
-  readonly changedCardIds: ReadonlySet<MemoryId>
-  readonly workspaceAnchors: ReadonlyMap<string, WorkspaceAnchorIdentity>
-  readonly opEntry: Omit<MemoryOpEntry, 'at'> & { readonly at?: string }
-  readonly beforeSyncCards?: (committedSeq: number) => void
-}): Promise<number> {
-  const { directory, exportDir, instanceId, records, changedCardIds, workspaceAnchors, opEntry, beforeSyncCards } = params
-  const head = await appendMemoryOpAndHead(directory, {
-    ...opEntry,
-    at: opEntry.at ?? new Date().toISOString(),
-  }, instanceId).catch((error: unknown) => {
-    reportMemoryUnexpectedFallback('commitDerivedMaintenance appendMemoryOpAndHead fallback', error, 'fs')
-    return undefined
-  })
-  const committedSeq = head?.commitSeq ?? opEntry.commitSeq
-  beforeSyncCards?.(committedSeq)
-  await exportMaterializedCardsBestEffort({
-    exportDir: exportDir ?? directory,
-    records,
-    changedCardIds,
-    workspaceAnchors,
-  })
-  return committedSeq
-}
-
-/**
  * Best-effort purge of matching unconsolidated cues after authoritative forget/revert commit.
  * @param cueBuffer - Optional cue buffer instance.
  * @param records - Forgotten or reverted records.
@@ -861,87 +864,83 @@ export interface DiskSyncOutcome {
   readonly recent?: RecentDocument
   readonly commitSeq: number
   readonly docRev: number
+  readonly tombstonesRev: number
+  readonly prospectiveRev: number
   readonly sqliteDataVersion: number
+  readonly localWriteSeq: number
   readonly lastMetaCommitSeq: number
   readonly lastModelIndexRevision: string
 }
 
-/** Reload `avenlo-core.sqlite` memory tables, invalidate changed semantic entries, and reconcile caches when watermarks advance. */
+/** Reload `avenlo-core.sqlite` memory tables only on Memory watermark advance; skip unrelated `data_version` bumps. */
 export function loadStaleDiskSyncSnapshot(params: {
   readonly coreDb: AvenloCoreDbService
   readonly readOnly: boolean
   readonly currentMemories: MemoryDocument
   readonly commitSeq: number
   readonly docRev: number
+  readonly tombstonesRev?: number
+  readonly prospectiveRev?: number
   readonly sqliteDataVersion: number
+  readonly localWriteSeq?: number
   readonly lastMetaCommitSeq: number
   readonly lastModelIndexRevision: string
   readonly runtimeDb: MemoryRuntimeDb
   readonly semanticIndex: SemanticIndex
   readonly usageTracker: MemoryUsageTracker
   readonly reloadModelIndex: (allowCreate: boolean) => boolean
-  readonly boundNotes: (notes: readonly RecentNote[], memories: MemoryDocument) => RecentNote[]
 }): DiskSyncOutcome {
-  const {
-    coreDb, readOnly, currentMemories,
-    runtimeDb, semanticIndex, usageTracker, reloadModelIndex, boundNotes,
-  } = params
+  const { coreDb, readOnly, currentMemories, runtimeDb, semanticIndex, usageTracker, reloadModelIndex } = params
   let { commitSeq, docRev, sqliteDataVersion, lastMetaCommitSeq, lastModelIndexRevision } = params
-
-  const wm = readCoreMemoryWatermarks(coreDb)
+  let tombstonesRev = params.tombstonesRev ?? 0
+  let prospectiveRev = params.prospectiveRev ?? 0
+  let localWriteSeq = params.localWriteSeq ?? 0
+  const known = params.localWriteSeq !== undefined && params.tombstonesRev !== undefined && params.prospectiveRev !== undefined
+    ? { commitSeq, docRev, tombstonesRev, prospectiveRev, sqliteDataVersion, localWriteSeq } : undefined
+  const noopOutcome = (): DiskSyncOutcome => ({
+    synced: false, modelIndexChanged: false, commitSeq, docRev, tombstonesRev, prospectiveRev,
+    sqliteDataVersion, localWriteSeq, lastMetaCommitSeq, lastModelIndexRevision,
+  })
+  const wm = readCoreMemoryWatermarks(coreDb, known)
+  if (wm.fastSkipped === true) return noopOutcome()
+  sqliteDataVersion = wm.sqliteDataVersion; localWriteSeq = wm.localWriteSeq
+  tombstonesRev = wm.tombstonesRev; prospectiveRev = wm.prospectiveRev
   const dbCommitSeq = runtimeDb.tryGetMetaCommitSeq(!readOnly)
   const modelIndexRev = runtimeDb.tryGetModelIndexRevision(!readOnly)
   const headAdvanced = wm.commitSeq > commitSeq
-  const docRevAdvanced = wm.docRev !== docRev || (wm.sqliteDataVersion !== 0 && wm.sqliteDataVersion !== sqliteDataVersion)
+  const docRevAdvanced = wm.docRev !== docRev
   const dbAdvanced = dbCommitSeq !== undefined && dbCommitSeq > lastMetaCommitSeq
   const modelIndexChanged = modelIndexRev !== undefined && modelIndexRev !== lastModelIndexRevision
-  if (!headAdvanced && !docRevAdvanced && !dbAdvanced && !modelIndexChanged) {
-    return { synced: false, modelIndexChanged: false, commitSeq, docRev, sqliteDataVersion, lastMetaCommitSeq, lastModelIndexRevision }
-  }
+  if (!headAdvanced && !docRevAdvanced && !dbAdvanced && !modelIndexChanged) return noopOutcome()
 
   let nextMemories = currentMemories
   let nextPreferences: MemoryPreferencesDocument | undefined
   let nextRecent: RecentDocument | undefined
-
   if (headAdvanced || docRevAdvanced || dbAdvanced) {
     const loaded = loadCoreMemoryState(coreDb, { allowRecovery: !readOnly })
     const diskSeq = Math.max(loaded.commitSeq, wm.commitSeq, dbCommitSeq ?? 0)
     const prevById = new Map(currentMemories.records.map(r => [r.id, contentRevision(r)]))
     nextMemories = loaded.memories
     nextPreferences = loaded.preferences
-    nextRecent = { ...loaded.recent, notes: boundNotes(loaded.recent.notes, loaded.memories) }
+    nextRecent = loaded.recent
     commitSeq = Math.max(commitSeq, diskSeq)
     docRev = loaded.docRev
-    sqliteDataVersion = wm.sqliteDataVersion
     const freshIds = new Set<string>(loaded.memories.records.map(r => r.id))
     for (const row of loaded.memories.records) {
       const prev = prevById.get(row.id)
-      if (prev === undefined || !isDeepStrictEqual(prev, contentRevision(row))) {
-        semanticIndex.invalidate(row.id, { memoryOnly: readOnly })
-      }
+      if (prev === undefined || !isDeepStrictEqual(prev, contentRevision(row))) semanticIndex.invalidate(row.id, { memoryOnly: readOnly })
     }
-    for (const prevId of prevById.keys()) {
-      if (!freshIds.has(prevId)) semanticIndex.invalidate(prevId, { memoryOnly: readOnly })
-    }
+    for (const prevId of prevById.keys()) { if (!freshIds.has(prevId)) semanticIndex.invalidate(prevId, { memoryOnly: readOnly }) }
     if (dbCommitSeq !== undefined) lastMetaCommitSeq = Math.max(lastMetaCommitSeq, dbCommitSeq)
   }
 
   if (reloadModelIndex(!readOnly) && modelIndexRev !== undefined) lastModelIndexRevision = modelIndexRev
   usageTracker.reconcileFromDisk(runtimeDb, nextMemories)
   runtimeDb.invalidateGraphCache()
-
+  const changedMem = nextMemories === currentMemories ? undefined : nextMemories
   return {
-    synced: true,
-    modelIndexChanged,
-    ...pickDefined({
-      memories: nextMemories === currentMemories ? undefined : nextMemories,
-      preferences: nextPreferences,
-      recent: nextRecent,
-    }),
-    commitSeq,
-    docRev,
-    sqliteDataVersion,
-    lastMetaCommitSeq,
-    lastModelIndexRevision,
+    synced: true, modelIndexChanged,
+    ...pickDefined({ memories: changedMem, preferences: nextPreferences, recent: nextRecent }),
+    commitSeq, docRev, tombstonesRev, prospectiveRev, sqliteDataVersion, localWriteSeq, lastMetaCommitSeq, lastModelIndexRevision,
   }
 }

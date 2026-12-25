@@ -7,11 +7,13 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
+import { sanitizeCrossSurfaceSnippet } from '../src/cross-surface-sanitize.ts'
 import {
   formatDailyCrossSurfacePromptBlocks,
   readDailyCrossSurfaceDigest,
 } from '../src/daily-cross-surface-digest.ts'
 import { CompanionGenerationBridge } from '../src/generation.ts'
+import { looksLikeSecretCredential } from '../src/owner-promise-extract.ts'
 import { isSafeRoleText } from '../src/shared.ts'
 import { CompanionStore } from '../src/store.ts'
 
@@ -416,6 +418,22 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
     expect(digest.honeycomb).toEqual(['安全桌面互动 今天一起喝了乌龙茶'])
     expect(digest.qqOwner).toEqual(['20:00 主人: 今晚去楼下散步看到了很亮的月亮'])
 
+    // Inbound QQ owner messages with explicit retention refusal MUST be excluded (checkConsent: direction === 'in'),
+    // while outbound assistant acknowledgments stay eligible
+    h.coreDb.withImmediateTx((_db, prepare) => {
+      const insertQq = prepare(
+        'INSERT INTO qq_chat_messages (scope_key, direction, sender_id, sender_name, text, quote_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      insertQq.run('owner_main', 'in', '10086001', '主人', '这句话别记下来，我只是随口吐槽一下', '', todayMid + 9_000)
+      insertQq.run('owner_main', 'in', '10086001', '主人', "Please don't remember this temporary note", '', todayMid + 10_000)
+      insertQq.run('owner_main', 'out', 'bot-1', '搭子', '好哒，这条不要保存，我不会写进记忆库', '', todayMid + 11_000)
+    })
+    const consentDigest = readDailyCrossSurfaceDigest(h.ctx, TARGET_DATE, isSafeRoleText)
+    expect(consentDigest.qqOwner).toEqual([
+      '20:00 主人: 今晚去楼下散步看到了很亮的月亮',
+      '20:00 我: 好哒，这条不要保存，我不会写进记忆库',
+    ])
+
     // Removing verified owner (leaving only is_owner = 0 or non-qq owner) MUST block ALL QQ messages
     h.coreDb.withImmediateTx((_db, prepare) => {
       prepare("UPDATE im_identities SET is_owner = 0 WHERE platform = 'qq'").run()
@@ -532,31 +550,26 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
   it('degrades cleanly to empty digest when tables are absent, avenloCoreDb is missing, date is invalid, or DB read fails', async () => {
     // 1) Standalone DB without QQ or memory_recent_notes/memory_cues tables
     const standalone = await createHarness({ createExtraTables: false })
-    expect(readDailyCrossSurfaceDigest(standalone.ctx, TARGET_DATE, isSafeRoleText)).toEqual({
+    const emptyDigest = {
       honeycomb: [],
       qqOwner: [],
-    })
+      sharedVideos: [],
+      simulatedSurfVideos: [],
+      settledPromises: [],
+    }
+    expect(readDailyCrossSurfaceDigest(standalone.ctx, TARGET_DATE, isSafeRoleText)).toEqual(emptyDigest)
     expect(formatDailyCrossSurfacePromptBlocks({ honeycomb: [], qqOwner: [] })).toEqual([])
 
     // 2) Missing avenloCoreDb on ctx
     const noDb = await createHarness({ mountCoreDb: false })
-    expect(readDailyCrossSurfaceDigest(noDb.ctx, TARGET_DATE, isSafeRoleText)).toEqual({
-      honeycomb: [],
-      qqOwner: [],
-    })
+    expect(readDailyCrossSurfaceDigest(noDb.ctx, TARGET_DATE, isSafeRoleText)).toEqual(emptyDigest)
     await noDb.bridge.generateSilently('diary', TARGET_DATE, signal())
     expect(noDb.seenPrompts.at(-1)).not.toContain('今日桌面（Honeycomb）真实互动摘录')
     expect(noDb.seenPrompts.at(-1)).not.toContain('今日 QQ 与主人私聊互动')
 
     // 3) Invalid calendar dates
-    expect(readDailyCrossSurfaceDigest(standalone.ctx, '2026-02-31', isSafeRoleText)).toEqual({
-      honeycomb: [],
-      qqOwner: [],
-    })
-    expect(readDailyCrossSurfaceDigest(standalone.ctx, 'not-a-date', isSafeRoleText)).toEqual({
-      honeycomb: [],
-      qqOwner: [],
-    })
+    expect(readDailyCrossSurfaceDigest(standalone.ctx, '2026-02-31', isSafeRoleText)).toEqual(emptyDigest)
+    expect(readDailyCrossSurfaceDigest(standalone.ctx, 'not-a-date', isSafeRoleText)).toEqual(emptyDigest)
 
     // 4) Throwing withRead is caught and logged via ctx.logger.debug
     const brokenCtx = new Context()
@@ -567,10 +580,7 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
         throw new Error('simulated sqlite lock')
       },
     })
-    expect(readDailyCrossSurfaceDigest(brokenCtx, TARGET_DATE, isSafeRoleText)).toEqual({
-      honeycomb: [],
-      qqOwner: [],
-    })
+    expect(readDailyCrossSurfaceDigest(brokenCtx, TARGET_DATE, isSafeRoleText)).toEqual(emptyDigest)
     expect(debugSpy).toHaveBeenCalled()
   })
 
@@ -603,5 +613,144 @@ describe('daily cross-surface synthesis for evening diary and daily review', () 
       expect(prompt).not.toContain('今日桌面（Honeycomb）真实互动摘录')
       expect(prompt).not.toContain('仅日记可见的桌面互动句子')
     }
+  })
+
+  it('blocks upgraded modern credential formats, JWTs, bare token=, NFKC fullwidth variants, and Chinese secret fields across sanitize and daily digests', async () => {
+    const h = await createHarness()
+    const todayIso = localIso(2026, 11, 13, 14, 0)
+    const todayMid = localMs(2026, 11, 13, 19, 30)
+
+    const secretSamples = [
+      '请妥善保存 github_pat_11AAAAAA0123456789abcdef 令牌',
+      '部署用 GitLab glpat-1234567890abcdef1234 凭证',
+      'Slack 机器人 xoxb-1234567890-abcdef123456 报错',
+      'Slack 用户 xoxp-9876543210-fedcba654321 轮换',
+      '地图服务 AIzaSyD1234567890abcdefghijklm 配置',
+      '登录态 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123 过期了',
+      '调试链接里带了 token=shortval99',
+      '全角变形 ｔｏｋｅｎ＝fullwidth99 测试',
+      '新环境密钥：abc12345 不要外传',
+      '服务器密码=qwerty99 改好了',
+      '内部口令是openSesame2026 记住',
+    ]
+
+    for (const sample of secretSamples) {
+      expect(looksLikeSecretCredential(sample), `looksLikeSecretCredential should block: ${sample}`).toBe(true)
+      expect(sanitizeCrossSurfaceSnippet(sample, 140), `sanitizeCrossSurfaceSnippet should block: ${sample}`).toBeUndefined()
+    }
+    expect(looksLikeSecretCredential('今天一起在阳台看了晚霞')).toBe(false)
+    expect(sanitizeCrossSurfaceSnippet('今天一起在阳台看了晚霞', 140)).toBe('今天一起在阳台看了晚霞')
+
+    h.coreDb.withImmediateTx((_db, prepare) => {
+      prepare(
+        `INSERT INTO im_identities (platform, external_uid, lens_tier, is_owner, display_alias, trust_status, created_at_ms, updated_at_ms)
+         VALUES ('qq', '10086001', 'owner_main', 1, '主人', 'owner_verified', ?, ?)`,
+      ).run(todayMid, todayMid)
+      const insertNote = prepare(
+        'INSERT INTO memory_recent_notes (id, scope_kind, scope_id, shared, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      const insertQq = prepare(
+        'INSERT INTO qq_chat_messages (scope_key, direction, sender_id, sender_name, text, quote_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      secretSamples.forEach((sample, idx) => {
+        insertNote.run(`sec-note-${String(idx)}`, 'global', null, 1, todayIso, JSON.stringify({
+          id: `sec-note-${String(idx)}`, at: todayIso, text: sample, sharing: 'shared',
+          source: { sessionId: 's1', seqs: [idx + 1], detail: 'ok', nature: 'reported' }, shadowedSeqs: [],
+        }))
+        insertQq.run('owner_main', 'in', '10086001', '主人', sample, '', todayMid + idx * 1_000)
+      })
+      insertNote.run('clean-note', 'global', null, 1, todayIso, JSON.stringify({
+        id: 'clean-note', at: todayIso, text: '安全日常记录：晚饭后去散步了', sharing: 'shared',
+        source: { sessionId: 's1', seqs: [99], detail: 'ok', nature: 'reported' }, shadowedSeqs: [],
+      }))
+      insertQq.run('owner_main', 'in', '10086001', '主人', '今天天气真不错，适合出门走走', '', todayMid + 99_000)
+    })
+
+    const digest = readDailyCrossSurfaceDigest(h.ctx, TARGET_DATE, isSafeRoleText)
+    expect(digest.honeycomb).toEqual(['安全日常记录：晚饭后去散步了'])
+    expect(digest.qqOwner).toEqual(['19:31 主人: 今天天气真不错，适合出门走走'])
+  })
+
+  it('includes today shared videos from companion_surf_log and settled promises from commitments (capped at 5, sanitized) in evening diary', async () => {
+    const h = await createHarness()
+    const baseMs = localMs(2026, 11, 13, 14, 0, 0, 0)
+    const yesterdayMs = localMs(2026, 11, 12, 22, 0, 0, 0)
+
+    h.coreDb.withImmediateTx((db, prepare) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS companion_surf_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          platform TEXT NOT NULL,
+          video_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          digest TEXT NOT NULL DEFAULT '',
+          mood_tag TEXT NOT NULL DEFAULT 'curious',
+          attention_level TEXT NOT NULL DEFAULT 'L2_IDLE_TRANSITION',
+          tokens_used INTEGER NOT NULL DEFAULT 0,
+          simulated_surf INTEGER NOT NULL DEFAULT 1,
+          shared_to_owner INTEGER NOT NULL DEFAULT 0,
+          created_at_ms INTEGER NOT NULL
+        );
+      `)
+      const insertSurf = prepare(
+        'INSERT INTO companion_surf_log (platform, video_id, title, shared_to_owner, created_at_ms) VALUES (?, ?, ?, ?, ?)',
+      )
+      // Excluded: not shared, yesterday, or contains secret
+      insertSurf.run('bilibili', 'BVunshared', '未分享的自看视频不应进入日记', 0, baseMs + 1_000)
+      insertSurf.run('bilibili', 'BVyesterday', '昨天分享的旧视频不应进入今天', 1, yesterdayMs)
+      insertSurf.run('douyin', 'DYsecret', '包含 sk-1234567890abcdef1234 的危险标题', 1, baseMs + 2_000)
+      // 6 valid shared videos today -> capped to latest 5 in chronological order
+      for (let i = 1; i <= 6; i += 1) {
+        insertSurf.run(
+          i % 2 === 1 ? 'bilibili' : 'douyin',
+          `VID-${String(i)}`,
+          `第${String(i)}个共享视频讲解`,
+          1,
+          baseMs + (i + 10) * 60_000,
+        )
+      }
+
+      const insertCommitment = prepare(
+        `INSERT INTO commitments (id, kind, status, text, normalized_key, source, session_id, workspace_id, due_at, snooze_until, last_reminded_at, created_at, updated_at, resolved_at, utterance_started_at, meta_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, '{}')`,
+      )
+      // Excluded: todo kind, open promise, yesterday promise, secret promise
+      insertCommitment.run('t-done', 'todo', 'done', '普通待办不是共同约定', 'todo1', 'owner-ui', null, baseMs, baseMs + 1_000, baseMs + 1_000)
+      insertCommitment.run('p-open', 'promise', 'open', '尚未结算的进行中约定', 'open1', 'owner-ui', null, baseMs, baseMs + 2_000, null)
+      insertCommitment.run('p-old', 'promise', 'done', '昨天完成的旧约定', 'old1', 'owner-ui', null, yesterdayMs, yesterdayMs, yesterdayMs)
+      insertCommitment.run('p-sec', 'promise', 'done', '换掉 password=secret999 的约定', 'sec1', 'owner-ui', null, baseMs, baseMs + 3_000, baseMs + 3_000)
+      // 6 settled promises today (mix of done and expired/missed) -> capped at latest 5
+      for (let i = 1; i <= 6; i += 1) {
+        const st = i % 2 === 1 ? 'done' : 'expired'
+        const ts = baseMs + (i + 20) * 60_000
+        insertCommitment.run(`p-set-${String(i)}`, 'promise', st, `今日结算约定第${String(i)}项`, `k${String(i)}`, 'owner-ui', null, baseMs, ts, ts)
+      }
+    })
+
+    const digest = readDailyCrossSurfaceDigest(h.ctx, TARGET_DATE, isSafeRoleText)
+    expect(digest.sharedVideos).toHaveLength(5)
+    expect(digest.sharedVideos[0]).toBe('[抖音] 第2个共享视频讲解')
+    expect(digest.sharedVideos[4]).toBe('[抖音] 第6个共享视频讲解')
+    expect(digest.sharedVideos.join('\n')).not.toContain('未分享')
+    expect(digest.sharedVideos.join('\n')).not.toContain('sk-1234567890')
+
+    expect(digest.settledPromises).toHaveLength(5)
+    expect(digest.settledPromises[0]).toBe('[未做到] 今日结算约定第2项')
+    expect(digest.settledPromises[1]).toBe('[已做到] 今日结算约定第3项')
+    expect(digest.settledPromises[4]).toBe('[未做到] 今日结算约定第6项')
+    expect(digest.settledPromises.join('\n')).not.toContain('普通待办')
+    expect(digest.settledPromises.join('\n')).not.toContain('尚未结算')
+    expect(digest.settledPromises.join('\n')).not.toContain('password=')
+
+    const blocks = formatDailyCrossSurfacePromptBlocks(digest)
+    expect(blocks.some(b => b.includes('今日分享给主人的视频') && b.includes('[B站] 第3个共享视频讲解'))).toBe(true)
+    expect(blocks.some(b => b.includes('今日结算的共同约定') && b.includes('[已做到] 今日结算约定第3项'))).toBe(true)
+
+    await h.bridge.generateSilently('diary', TARGET_DATE, signal())
+    const diaryPrompt = h.seenPrompts.at(-1) ?? ''
+    expect(diaryPrompt).toContain('今日分享给主人的视频')
+    expect(diaryPrompt).toContain('[抖音] 第6个共享视频讲解')
+    expect(diaryPrompt).toContain('今日结算的共同约定')
+    expect(diaryPrompt).toContain('[已做到] 今日结算约定第5项')
   })
 })

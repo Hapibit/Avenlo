@@ -2,9 +2,60 @@
 import type { LifeSchedulerSnapshot } from './life-store.ts'
 import { builtinLifeSource, periodKey, type LifeSettings } from './life.ts'
 import { toIsoWeekday } from './life-scheduler-probes.ts'
-import type { CompanionScheduleSlot } from './life-scheduler.ts'
-import { localDay } from './shared.ts'
+import { isRecord, localDay } from './shared.ts'
 import type { CompanionGenerationKind, CompanionLifeSchedulerReason, CompanionLifeSchedulerStatus } from './types.ts'
+
+/** 支持受控自主调度的生活槽位标识。 */
+export type CompanionScheduleSlot = 'diary' | 'dayplan' | 'review-weekly' | 'review-monthly' | 'schedule'
+
+/** 自主调度触发被守卫静默跳过的原因分类。 */
+export type CompanionScheduleSkipReason =
+  | 'disposed'
+  | 'disabled'
+  | 'silent'
+  | 'dnd'
+  | 'voice-active'
+  | 'missing-session'
+  | 'model-unavailable'
+  | 'enqueue-failed'
+
+/** 单次自主调度触发的执行结果。 */
+export interface CompanionScheduleTriggerResult {
+  readonly executed: boolean
+  readonly slot: CompanionScheduleSlot
+  readonly requestId?: string
+  readonly reason?: CompanionScheduleSkipReason
+}
+
+/** 睡前记忆巩固未上报用量时的保守后台令牌估算值。 */
+export const DEFAULT_DREAM_ESTIMATED_TOKENS = 1_024
+
+/**
+ * 从睡前记忆巩固结果中提取实际消耗令牌数；缺失或非法时回退到保守非零估算。
+ * @param outcome - 睡前记忆巩固返回对象。
+ * @returns 实际消耗令牌数或保守估算令牌数。
+ */
+export function extractDreamBilledTokens(outcome: unknown): number {
+  if (isRecord(outcome)) {
+    for (const key of ['usedTokens', 'tokensUsed', 'billedTokens'] as const) {
+      const value = outcome[key]
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        return Math.trunc(value)
+      }
+    }
+    const usage = outcome['usage']
+    if (isRecord(usage)) {
+      const total = usage['totalTokens']
+      if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
+        return Math.trunc(total)
+      }
+    }
+  }
+  return DEFAULT_DREAM_ESTIMATED_TOKENS
+}
+
+/** 睡前记忆巩固单日最大重试次数。 */
+export const MAX_DREAM_RETRY_ATTEMPTS = 4
 
 /** 睡前记忆巩固属于临时阻塞或可重试失败的跳过原因；仅 `'already-dreamed-today'` 等终态不重置当日门闩。 */
 export const RETRYABLE_DREAM_SKIP_REASONS = new Set<string>([
@@ -20,6 +71,22 @@ export const RETRYABLE_DREAM_SKIP_REASONS = new Set<string>([
   'silent',
   'candidates-rejected',
 ])
+
+/** 睡前记忆巩固未实际调用 LLM 即退出的跳过原因（应释放预留而非扣减后台令牌配额）。 */
+export const NON_LLM_DREAM_SKIP_REASONS = new Set<string>([
+  'in-flight',
+  'no-unconsolidated-cues',
+  'agent-busy',
+  'silent',
+  'voice-active',
+])
+
+/** 调度槽位与睡前记忆巩固共享的按日指数退避记录。 */
+export interface ScheduleRetryBackoffEntry {
+  readonly day: string
+  readonly attempts: number
+  readonly nextRetryAt: number
+}
 
 /** 计算给定本地时间戳次日零点的 Unix 毫秒时间戳。 */
 export function nextLocalMidnight(nowMs: number): number {
@@ -187,10 +254,11 @@ export function computeNextLifeWakeupAt(params: {
   readonly tomorrow: string
   readonly overview: LifeSchedulerSnapshot
   readonly slotFailureCooldowns: ReadonlyMap<CompanionScheduleSlot, { readonly day: string; readonly nextRetryAt: number }>
+  readonly dreamRetryBySession?: ReadonlyMap<string, { readonly day: string; readonly attempts: number; readonly nextRetryAt: number }>
   readonly checkCooldownUntil: number
   readonly bootGraceUntil: number
 }): number | null {
-  const { safeNow, today, tomorrow, overview, slotFailureCooldowns, checkCooldownUntil, bootGraceUntil } = params
+  const { safeNow, today, tomorrow, overview, slotFailureCooldowns, dreamRetryBySession, checkCooldownUntil, bootGraceUntil } = params
   const settings = overview.settings
   const d = new Date(safeNow)
   const startOfToday = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime()
@@ -252,6 +320,13 @@ export function computeNextLifeWakeupAt(params: {
       const dayDelta = Math.max(0, settings.reviewMonthlyDay - d.getDate())
       const baseDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayDelta, 0, 0, 0, 0).getTime()
       candidates.push(clampWithCooldown('review-monthly', Math.max(safeNow, atLocalHour(baseDay, settings.diaryHour))))
+    }
+  }
+  if (dreamRetryBySession !== undefined) {
+    for (const retry of dreamRetryBySession.values()) {
+      if (retry.day === today && retry.attempts < MAX_DREAM_RETRY_ATTEMPTS && Number.isFinite(retry.nextRetryAt)) {
+        candidates.push(Math.max(safeNow, retry.nextRetryAt))
+      }
     }
   }
   if (candidates.length === 0) return null

@@ -401,18 +401,6 @@ export interface MemoryIndexEntry {
   readonly updatedAt: string
 }
 
-/** 单个本地 Markdown 整理文件摘要（供 `INDEX.md`、UI 文件树与大模型导航检索使用）。 */
-export interface MemoryFileSummary {
-  readonly path: string
-  readonly domain: MemoryDomain
-  readonly kind: MemoryKind | 'mastered' | 'archive'
-  readonly topic?: string
-  readonly count: number
-  readonly tags: readonly string[]
-  readonly archived: boolean
-  readonly updatedAt: string
-}
-
 /** 外部编辑器修改卡片正文后扫描得到的差异项。 */
 export interface MemoryCardEditDiff {
   readonly id: MemoryId
@@ -430,16 +418,6 @@ export interface MemoryCardScanReport {
   readonly bulkDeleteTripped: boolean
   readonly deletedRatio: number
   readonly readOnlyExport?: boolean
-}
-
-/** 本地 `files/*.md` 双向同步回执。 */
-export interface MemoryFileSyncReport {
-  readonly scannedFiles: number
-  readonly added: number
-  readonly updated: number
-  readonly removed: number
-  readonly skippedSecrets: number
-  readonly writtenFiles: number
 }
 
 /**
@@ -842,7 +820,13 @@ export interface MemoryDigestService {
    * @returns 幂等退订函数。
    */
   subscribe(listener: (items: readonly MemoryPetDigestItem[]) => void): () => void
-  /** 按真实 BM25+PPR+优先级召回全局非虚构主人记忆（先同步只读磁盘水位线，严格排除工作区/会话与 `ai_background`）。 */
+  /**
+   * 按真实 BM25+PPR+优先级召回全局非虚构主人记忆（先同步只读磁盘水位线，严格排除工作区/会话与 `ai_background`）。
+   * @param query - 检索查询文本。
+   * @param limit - 可选最大返回条目数上限。
+   * @param options - 可选排除过滤项（按记忆 ID 列表排除，或排除 QQ 桥接来源记忆）。
+   * @returns 命中的全局主人记忆精简只读条目列表。
+   */
   recallOwnerGlobal?(
     query: string, limit?: number,
     options?: { readonly excludeIds?: readonly string[]; readonly excludeQqBridged?: boolean },

@@ -48,8 +48,23 @@ export type OutputBudgetListener = (event: OutputBudgetChangeEvent) => void
 
 /** 提供给客户端、观测端与测试消费的轻量预算池服务契约。 */
 export interface OutputBudgetService {
+  /**
+   * 查询指定根会话或已挂载子会话所属预算池的只读快照。
+   * @param sessionId - 根会话或子会话标识。
+   * @returns 对应的预算池只读快照；未绑定预算池时返回 `undefined`。
+   */
   getSnapshot(sessionId: string): OutputBudgetPoolSnapshot | undefined
+  /**
+   * 订阅预算池状态变更事件。
+   * @param listener - 状态变更回调。
+   * @returns 幂等退订函数。
+   */
   subscribe(listener: OutputBudgetListener): () => void
+  /**
+   * 清理指定根会话的预算池及其挂载映射。
+   * @param rootSessionId - 根会话标识。
+   * @returns 是否确实存在并移除了对应预算池。
+   */
   clearPool(rootSessionId: string): boolean
 }
 

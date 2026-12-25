@@ -331,4 +331,40 @@ describe('0-Token relationship growth evolution and milestones', () => {
     expect(pureComforted.config.intimacy).toBe(2)
     expect(pureComforted.config.firstMetAt).toBe(now)
   })
+
+  it('progresses users who keep promises and interact across surfaces without grinding manual pet buttons', () => {
+    const dayZero = new Date(2026, 9, 1, 9, 0, 0).getTime()
+    const now = new Date(2026, 9, 16, 12, 0, 0).getTime()
+    const state = builtinBodyState(dayZero)
+    // Zero manual pet clicks, zero intimacy grinding
+    expect(state.config.intimacy).toBe(0)
+    const body = projectBodyState(state, '2026-10', '2026-10-16', canonical, now)
+
+    const keepingPromisesOnly = computeRelationshipSummary({
+      body,
+      life: createLifeFixture({
+        promises: Array.from({ length: 5 }, (_, idx) => makeDonePromise(idx + 1, dayZero, now)),
+      }),
+      now,
+    })
+    expect(keepingPromisesOnly.stageId).toBe('warming')
+    expect(keepingPromisesOnly.score).toBeGreaterThanOrEqual(20)
+
+    const deepRealInteractions = computeRelationshipSummary({
+      body,
+      life: createLifeFixture({
+        diary: Array.from({ length: 8 }, (_, i) => makeDiary(i + 1, `2026-10-${String(i + 1).padStart(2, '0')}`, dayZero + i * 86_400_000)),
+        promises: Array.from({ length: 5 }, (_, idx) => makeDonePromise(idx + 1, dayZero, now)),
+      }),
+      now,
+      sharedMemoryCount: 15,
+      activeInteractionDays: 10,
+      qqInteractionCount: 12,
+      voiceInteractionCount: 3,
+    })
+    expect(deepRealInteractions.stageId).toBe('tacit')
+    expect(deepRealInteractions.score).toBeGreaterThanOrEqual(70)
+    expect(deepRealInteractions.milestones.find(m => m.id === 'first-meeting')?.achieved).toBe(true)
+    expect(deepRealInteractions.milestones.find(m => m.id === 'partner-bond')?.achieved).toBe(true)
+  })
 })

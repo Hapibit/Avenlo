@@ -623,4 +623,152 @@ describe('practice security hardening regressions', () => {
       expect(resolveWorkspaceFileStatus(process.cwd(), undefined, reserved), reserved).toBeUndefined()
     }
   })
+
+  it('blocks Windows NTFS trailing dot and space path-protection bypasses for new files and missing directories', async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), 'avenlo-practice-ntfs-dot-'))
+    cleanups.push(() => rm(workspaceRoot, { recursive: true, force: true }))
+    // Deliberately leave `src/core` and `src/core/auth.ts` non-existent so evaluation exercises missingDepth > 0.
+    const protectedGlobs = ['src/core/*.ts', 'src/core/auth.ts', 'src/core/.env']
+
+    // Cross-platform Windows drive path check (runs on all OSes).
+    for (const winDriveBypass of [
+      'C:\\ws\\src\\core\\auth.ts.',
+      'C:\\ws\\src\\core\\auth.ts .',
+      'C:\\ws\\src\\core.\\new.ts',
+      'C:\\ws\\src\\core \\new.ts',
+    ]) {
+      const verdict = practice.evaluatePathProtection(winDriveBypass, 'C:\\ws', protectedGlobs, [])
+      expect(verdict.protected, winDriveBypass).toBe(true)
+    }
+
+    if (process.platform === 'win32') {
+      for (const bypassPath of [
+        'src/core/auth.ts.',
+        'src/core/auth.ts...',
+        'src/core/auth.ts . ',
+        'src/core./new.ts',
+        'src/core /new.ts',
+        'src/core . /auth.ts.',
+        '/src/core./new.ts',
+        'src/core/.env.',
+        join(workspaceRoot, 'src', 'core', 'auth.ts.'),
+        join(workspaceRoot, 'src', 'core.', 'new.ts'),
+      ]) {
+        const verdict = practice.evaluatePathProtection(bypassPath, workspaceRoot, protectedGlobs, [])
+        expect(verdict.protected, bypassPath).toBe(true)
+      }
+
+      // Unprotected new path outside protected globs remains allowed, and leading-dot protected file stays protected.
+      expect(practice.evaluatePathProtection('src/utils/new.ts.', workspaceRoot, protectedGlobs, []).protected).toBe(false)
+      expect(practice.evaluatePathProtection('src/core/.env', workspaceRoot, protectedGlobs, []).protected).toBe(true)
+    }
+  })
+
+  it('fails closed on decoded file:// device/NT/UNC URIs and Windows drive-relative paths', async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), 'avenlo-practice-c3-'))
+    cleanups.push(() => rm(workspaceRoot, { recursive: true, force: true }))
+    const protectedGlobs = ['src/core/**']
+    const allowGlobs = ['src/secret.ts']
+
+    // 1. file:// URIs decoding to Win32 extended/device or NT object manager prefixes fail closed.
+    for (const deviceUri of [
+      'file:////?/C:/repo/src/secret.ts',
+      'file:////./GLOBALROOT/Device/HarddiskVolume1/secret.ts',
+      'file:///\\??\\C:\\repo\\src\\secret.ts',
+      'file:///??/C:/repo/src/secret.ts',
+      'file:///\\\\?\\C:\\repo\\src\\secret.ts',
+      'file:////%3f/C:/repo/src/secret.ts',
+      'file:///%5c%3f%3f%5cC:%5crepo%5csecret.ts',
+    ]) {
+      const inspected = practice.inspectWindowsPathPrefix(deviceUri)
+      expect(inspected.isUnsafeDevice, deviceUri).toBe(true)
+      const verdict = practice.evaluatePathProtection(deviceUri, workspaceRoot, protectedGlobs, allowGlobs)
+      expect(verdict.protected, deviceUri).toBe(true)
+      expect(verdict.matchedGlob, deviceUri).toBe('<windows-device-path>')
+      expect(resolveWorkspaceFileStatus(workspaceRoot, undefined, deviceUri), deviceUri).toBeUndefined()
+    }
+
+    // 2. file:// URIs decoding to UNC shares (authority or double-slash path) fail closed against local workspaces.
+    for (const uncUri of [
+      'file:////server/share/file',
+      'file:///\\\\server\\share\\file',
+      'file:///%2fserver/share/file',
+      'file://remote/share/file',
+    ]) {
+      const inspected = practice.inspectWindowsPathPrefix(uncUri)
+      expect(inspected.isUnc, uncUri).toBe(true)
+      const verdict = practice.evaluatePathProtection(uncUri, workspaceRoot, protectedGlobs, allowGlobs)
+      expect(verdict.protected, uncUri).toBe(true)
+      expect(verdict.matchedGlob, uncUri).toBe('<windows-unc-path>')
+      expect(resolveWorkspaceFileStatus(workspaceRoot, undefined, uncUri), uncUri).toBeUndefined()
+    }
+
+    // 3. Windows drive-relative paths (C:src/secret.ts) fail closed instead of joining as bogus relative paths.
+    for (const driveRel of ['C:src/secret.ts', 'd:secret.ts', 'file:///C:src/secret.ts']) {
+      const inspected = practice.inspectWindowsPathPrefix(driveRel)
+      expect(inspected.isDriveRelative, driveRel).toBe(true)
+      const verdict = practice.evaluatePathProtection(driveRel, workspaceRoot, protectedGlobs, allowGlobs)
+      expect(verdict.protected, driveRel).toBe(true)
+      expect(verdict.matchedGlob, driveRel).toBe('<windows-drive-relative-path>')
+      expect(practice.toWorkspaceRelativeCandidates(driveRel, workspaceRoot), driveRel).toEqual([])
+      expect(resolveWorkspaceFileStatus(workspaceRoot, undefined, driveRel), driveRel).toBeUndefined()
+    }
+    expect(isPureTestCommand('vitest run C:tests/a.spec.ts')).toBe(false)
+    expect(isPureTestCommand('node --test C:tests/a.test.js')).toBe(false)
+
+    // 4. Normal local file:///C:/... URI remains unflagged by device/UNC/drive-relative guards.
+    const normalUri = practice.inspectWindowsPathPrefix('file:///C:/repo/src/helper.ts')
+    expect(normalUri).toEqual({
+      normalizedPath: 'C:/repo/src/helper.ts',
+      isUnsafeDevice: false,
+      isUnc: false,
+      hasNtfsAds: false,
+      isDriveRelative: false,
+    })
+  })
+
+  it('closes .only/.skipIf/.todoIf/bracket-subscript test weakening and go test compiler/overlay flag bypasses', () => {
+    const baseline = 'it("works", () => { expect(solve(3)).toBe(6) })\n'
+    const skipBypasses = [
+      'it.only("works", () => { expect(solve(3)).toBe(6) })\n',
+      'describe.only("suite", () => { it("works", () => { expect(solve(3)).toBe(6) }) })\n',
+      'it.skipIf(true)("works", () => { expect(solve(3)).toBe(6) })\n',
+      'test.todoIf(cond)("works", () => { expect(solve(3)).toBe(6) })\n',
+      'it.skip.each([1])("works", () => { expect(solve(3)).toBe(6) })\n',
+      'it.only.each([1])("works", () => { expect(solve(3)).toBe(6) })\n',
+      'it[\'skip\']("works", () => { expect(solve(3)).toBe(6) })\n',
+      'it[\'only\']("works", () => { expect(solve(3)).toBe(6) })\n',
+      'const s = it["skip"]; s("works", () => { expect(solve(3)).toBe(6) })\n',
+      'const o = test["only"]; o("works", () => { expect(solve(3)).toBe(6) })\n',
+      'test[`skipIf`](true)("works", () => { expect(solve(3)).toBe(6) })\n',
+    ]
+    for (const candidate of skipBypasses) {
+      const verdict = detectTestWeakening(baseline, candidate)
+      expect(verdict, candidate).toMatchObject({ weakened: true, reason: 'added-test-skip' })
+    }
+
+    const blockedGoFlags = [
+      'go test -overlay evil.json ./...',
+      'go test --overlay evil.json ./...',
+      'go test -overlay=evil.json ./...',
+      'go test --overlay=evil.json ./...',
+      'go test -ldflags "-extld=/tmp/evil" ./...',
+      'go test --ldflags "-extld=/tmp/evil" ./...',
+      'go test -ldflags=-extld=/tmp/evil ./...',
+      'go test --ldflags=-extld=/tmp/evil ./...',
+      'go test -gcflags all=-N ./...',
+      'go test --gcflags all=-N ./...',
+      'go test -gcflags=all=-N ./...',
+      'go test --gcflags=all=-N ./...',
+      'go test -asmflags all=-D ./...',
+      'go test --asmflags all=-D ./...',
+      'go test -asmflags=all=-D ./...',
+      'go test --asmflags=all=-D ./...',
+    ]
+    for (const cmd of blockedGoFlags) {
+      expect(isPureTestCommand(cmd), cmd).toBe(false)
+    }
+    expect(isPureTestCommand('go test ./...')).toBe(true)
+    expect(isPureTestCommand('go test -v ./...')).toBe(true)
+  })
 })

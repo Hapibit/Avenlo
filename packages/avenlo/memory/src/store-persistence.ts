@@ -7,8 +7,8 @@ import { closeStoreBudgetLedger, getOrCreateStoreBudgetLedger } from './budget-l
 import type { AvenloCoreDbService } from './core-db.ts'
 import {
   cloneWorkingMemoryDocument, cloneWorkingPreferences, cloneWorkingRecent, commitMemoryDocumentDiffInTx,
-  commitRecentNotesDiffInTx, loadCoreMemoryStateFromStmt, readCoreMemoryWatermarks, readMemoryDocRevFromStmt,
-  updateMemoryRecordsUsageInTx, upsertPreferenceInTx,
+  commitRecentNotesDiffInTx, loadCoreMemoryStateFromStmt, readCoreMemoryWatermarks, readMemoryCoreRevsFromStmt,
+  updateMemoryRecordsUsageInTx, upsertPreferenceInTx, type LoadedCoreMemoryState,
 } from './core-memory-dao.ts'
 import type { CueBuffer } from './cues.ts'
 import type { MemoryDocument, RecentDocument } from './durable.ts'
@@ -16,7 +16,7 @@ import type { ResolvedMemoryEmbedding } from './embedding.ts'
 import { defaultScope, visible as inScope } from './evolution.ts'
 import { normalizeTopicFilter, pickDefined } from './internal-helpers.ts'
 import { appendMemoryOpInTx, readCommitHeadFromStmt, reportMemoryUnexpectedFallback, scopeKeyOf, type MemoryOpEntry } from './ops-log.ts'
-import { applySyncedDiskSnapshot, hasStaleDiskWatermarks } from './owner-global-recall.ts'
+import { applySyncedDiskSnapshot, hasStaleDiskWatermarks, type CleanVersionRefreshPayload } from './owner-global-recall.ts'
 import type { MemoryPreferencesDocument } from './preferences.ts'
 import { closeRuntimeDb, createRuntimeVectorCache, MemoryRuntimeDb } from './runtime-db.ts'
 import { SemanticIndex } from './semantic.ts'
@@ -52,6 +52,7 @@ export interface DualDocCommitPlan<T> {
   readonly result: T
   readonly beforeWrite?: () => void
   readonly inTxAfterPrimary?: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => void
+  readonly forgottenIdsToTrack?: readonly MemoryId[]
 }
 
 /** 管理 `MemoryStore` 的 `avenlo-core.sqlite` 按行增量持久化、派生索引同步及跨进程水位线同步。 */
@@ -73,14 +74,9 @@ export class StorePersistenceEngine {
   preferences: MemoryPreferencesDocument
   recordById = new Map<MemoryId, MemoryRecord>()
   prefByFactId = new Map<string, MemoryPreference>()
-  commitSeq = 0
-  docRev = 0
-  sqliteDataVersion = 0
-  lastMetaCommitSeq = 0
-  lastModelIndexRevision = ''
-  contentGeneration = 0
-  stableContextGeneration = 0
-  prefsGeneration = 0
+  commitSeq = 0; docRev = 0; tombstonesRev = 0; prospectiveRev = 0; sqliteDataVersion = 0; localWriteSeq = 0
+  lastMetaCommitSeq = 0; lastModelIndexRevision = ''
+  contentGeneration = 0; stableContextGeneration = 0; prefsGeneration = 0
   readonly v3: MemoryV3Companion
 
   constructor(private readonly deps: {
@@ -105,29 +101,19 @@ export class StorePersistenceEngine {
     readonly onCueChanged?: () => void
     readonly getSessionPolicyEpoch?: () => number
   }) {
-    this.dbPath = deps.dbPath
-    this.cardsExportDir = deps.cardsExportDir
-    this.coreDb = deps.coreDb
-    this.memories = deps.memories
-    this.recent = deps.recent
-    this.preferences = deps.preferences
-    this.docRev = deps.docRev
-    this.commitSeq = deps.commitSeq
+    this.dbPath = deps.dbPath; this.cardsExportDir = deps.cardsExportDir; this.coreDb = deps.coreDb
+    this.memories = deps.memories; this.recent = deps.recent; this.preferences = deps.preferences
+    this.docRev = deps.docRev; this.commitSeq = deps.commitSeq
     this.runtimeDb = new MemoryRuntimeDb(deps.dbPath, { coreDb: deps.coreDb })
     this.v3 = new MemoryV3Companion(deps.dbPath, { onRevision: () => { this.notifyRevision() }, coreDb: deps.coreDb })
     this.semanticIndex = new SemanticIndex(createRuntimeVectorCache(this.runtimeDb))
     for (const row of deps.memories.records) {
       if (row.serialNo !== undefined && row.serialNo > this.commitSeq) this.commitSeq = row.serialNo
     }
-    this.setMemories(deps.memories)
-    this.setPreferences(deps.preferences)
-    this.recallEngine.hydrateModelIndex(this.runtimeDb)
-    this.usageTracker.hydrateFromRuntimeDb(this.runtimeDb)
-    const runtimeConfig = resolveStoreLimitsAndEmbedding(deps.limits, RECENT_HARD_ITEMS, RECENT_HARD_BYTES, deps.resolveEmbedding)
-    this.maxItems = runtimeConfig.maxItems
-    this.maxBytes = runtimeConfig.maxBytes
-    this.resolveEmbeddingFn = runtimeConfig.resolveEmbeddingFn
-    this.recent.notes = this.bounded(this.recent.notes)
+    this.setMemories(deps.memories); this.setPreferences(deps.preferences)
+    this.recallEngine.hydrateModelIndex(this.runtimeDb); this.usageTracker.hydrateFromRuntimeDb(this.runtimeDb)
+    const cfg = resolveStoreLimitsAndEmbedding(deps.limits, RECENT_HARD_ITEMS, RECENT_HARD_BYTES, deps.resolveEmbedding)
+    this.maxItems = cfg.maxItems; this.maxBytes = cfg.maxBytes; this.resolveEmbeddingFn = cfg.resolveEmbeddingFn
   }
 
   /** 从 SQLite 元表初始化启动水位线。 */
@@ -136,9 +122,20 @@ export class StorePersistenceEngine {
     const wm = readCoreMemoryWatermarks(this.coreDb)
     if (wm.commitSeq > this.commitSeq) this.commitSeq = wm.commitSeq
     this.docRev = Math.max(this.docRev, wm.docRev)
-    this.sqliteDataVersion = wm.sqliteDataVersion
+    this.tombstonesRev = wm.tombstonesRev; this.prospectiveRev = wm.prospectiveRev
+    this.sqliteDataVersion = wm.sqliteDataVersion; this.localWriteSeq = wm.localWriteSeq
     this.lastMetaCommitSeq = this.runtimeDb.getMetaCommitSeq()
     this.lastModelIndexRevision = this.runtimeDb.getModelIndexRevision()
+  }
+
+  private refreshDbProbeVersion(): void {
+    this.sqliteDataVersion = this.coreDb.getSqliteDataVersion(); this.localWriteSeq = this.coreDb.getLocalWriteSeq()
+  }
+
+  readonly onCleanVersionRefresh = (wm: CleanVersionRefreshPayload): void => {
+    if (wm.tombstonesRev !== this.tombstonesRev) this.v3.tombstones.invalidateCache()
+    this.tombstonesRev = wm.tombstonesRev; this.prospectiveRev = wm.prospectiveRev
+    this.sqliteDataVersion = wm.sqliteDataVersion; this.localWriteSeq = wm.localWriteSeq
   }
 
   /** 启动/重载幂等对账：清理主账本已删除记录在情景库、近期要点与线索缓冲中的孤立残留并补录缺失墓碑（无已删记录时零写盘）。 */
@@ -151,16 +148,18 @@ export class StorePersistenceEngine {
     const diskNotes = this.coreDb.withRead((_db, prepare) => loadCoreMemoryStateFromStmt(prepare).recent.notes, this.recent.notes)
     const candidateNext = filterRecentNotesForForgotten(diskNotes, affected, forgotten, this.memories, bound)
     if (!isDeepStrictEqual(diskNotes, candidateNext)) {
-      this.coreDb.withImmediateTx((_db, prepare) => {
+      const committed = this.runImmediateTx((_db, prepare) => {
         const fresh = loadCoreMemoryStateFromStmt(prepare)
         const nextNotes = filterRecentNotesForForgotten(fresh.recent.notes, affected, forgotten, fresh.memories, bound)
-        if (!isDeepStrictEqual(fresh.recent.notes, nextNotes)) {
-          const { docRev } = commitRecentNotesDiffInTx(prepare, fresh.recent.notes, nextNotes)
-          this.recent = { format: 1, notes: nextNotes }
-          this.docRev = docRev
-        }
+        if (isDeepStrictEqual(fresh.recent.notes, nextNotes)) return undefined
+        const { docRev } = commitRecentNotesDiffInTx(prepare, fresh.recent.notes, nextNotes)
+        return { ...fresh, docRev, recent: { format: 1 as const, notes: nextNotes } }
       })
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
+      if (committed !== undefined) {
+        const prevMemories = this.memories, prevPreferences = this.preferences
+        this.applyCommittedDocs(committed)
+        this.syncBm25IfChanged(prevMemories, this.memories, prevPreferences, this.preferences)
+      }
     }
     await purgeMatchingCuesForRecords(this.deps.cueBuffer, forgotten)
   }
@@ -225,11 +224,31 @@ export class StorePersistenceEngine {
   purgeDerivedCards(ids: readonly MemoryId[], commitSeq?: number): void {
     if (ids.length === 0 && commitSeq === undefined) return
     this.runtimeDb.purgeCards(ids, commitSeq)
+    this.purgeDerivedMemoryCaches(ids)
+  }
+
+  private purgeDerivedMemoryCaches(ids: readonly MemoryId[]): void {
     if (ids.length === 0) return
     this.recallEngine.purgeCardIds(ids)
     this.usageTracker.purgeIds(ids)
     const nextRev = this.runtimeDb.tryGetModelIndexRevision(false)
     if (nextRev !== undefined) this.lastModelIndexRevision = nextRev
+  }
+
+  private runImmediateTx<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T): T {
+    try { return this.coreDb.withImmediateTx(fn) } catch (error) { this.runtimeDb.invalidateGraphCache(); throw error }
+  }
+
+  private applyCommittedDocs(state: LoadedCoreMemoryState): void {
+    this.docRev = state.docRev; this.setMemories(state.memories); this.setPreferences(state.preferences)
+    this.recent = state.recent
+    if (state.commitSeq > this.commitSeq) this.commitSeq = state.commitSeq; this.refreshDbProbeVersion()
+  }
+
+  private applyExpiryPostCommit(expiry: { readonly commitSeq: number; readonly purgedIds: readonly MemoryId[] }): void {
+    this.commitSeq = Math.max(this.commitSeq, expiry.commitSeq)
+    this.purgeDerivedMemoryCaches(expiry.purgedIds)
+    this.lastMetaCommitSeq = Math.max(this.lastMetaCommitSeq, this.runtimeDb.getMetaCommitSeq())
   }
 
   /** 在版本级因果回滚完成后同步恢复记录并更新 SQLite 元水位线。 */
@@ -254,20 +273,9 @@ export class StorePersistenceEngine {
     })
   }
 
-  private loadCurrentStateInTx(
-    prepare: (sql: string) => StatementSync,
-    cloneRecords = true,
-  ): {
-    readonly memories: MemoryDocument
-    readonly recent: RecentDocument
-    readonly preferences: MemoryPreferencesDocument
-    readonly docRev: number
-    readonly commitSeq: number
-  } {
-    const diskDocRev = readMemoryDocRevFromStmt(prepare)
-    const dvRow = prepare('PRAGMA data_version').get() as { data_version?: number } | undefined
-    const diskDv = typeof dvRow?.data_version === 'number' ? dvRow.data_version : 0
-    if (diskDocRev === this.docRev && (diskDv === 0 || diskDv === this.sqliteDataVersion)) {
+  private loadCurrentStateInTx(prepare: (sql: string) => StatementSync, cloneRecords = true): LoadedCoreMemoryState {
+    const { docRev: diskDocRev, commitSeq: diskCommitSeq } = readMemoryCoreRevsFromStmt(prepare)
+    if (diskDocRev === this.docRev && diskCommitSeq <= this.commitSeq) {
       return {
         memories: cloneWorkingMemoryDocument(this.memories, cloneRecords),
         recent: cloneWorkingRecent(this.recent),
@@ -277,13 +285,7 @@ export class StorePersistenceEngine {
       }
     }
     const loaded = loadCoreMemoryStateFromStmt(prepare)
-    return {
-      memories: loaded.memories,
-      recent: loaded.recent,
-      preferences: loaded.preferences,
-      docRev: loaded.docRev,
-      commitSeq: Math.max(this.commitSeq, loaded.commitSeq),
-    }
+    return { ...loaded, commitSeq: Math.max(this.commitSeq, loaded.commitSeq) }
   }
 
   private syncRevisionAfterRead(
@@ -321,29 +323,32 @@ export class StorePersistenceEngine {
     return this.serialize(() => {
       if (!this.usageTracker.hasDirtyUsage()) return 0
       signal?.throwIfAborted()
-      const prevMemories = this.memories
-      let flushed = 0
-      this.coreDb.withImmediateTx((_db, prepare) => {
+      const prevMemories = this.memories, prevPreferences = this.preferences
+      const committed = this.runImmediateTx((_db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, true)
         const beforeUsage = new Map(current.memories.records.map(r => [r.id, `${r.useCount}:${r.lastUsedAt}`] as const))
-        const plan = this.usageTracker.prepareDirtyUsageFlush(current.memories, this.runtimeDb)
+        const plan = this.usageTracker.prepareDirtyUsageFlush(current.memories, this.runtimeDb, { deferInMemoryCommit: true })
+        let nextDocRev: number | undefined
         if (plan.flushed > 0) {
           const updatedIds = new Set<MemoryId>()
           for (const row of current.memories.records) {
             if (beforeUsage.get(row.id) !== `${row.useCount}:${row.lastUsedAt}`) updatedIds.add(row.id)
           }
-          this.docRev = updateMemoryRecordsUsageInTx(prepare, current.memories.records, updatedIds)
-          this.setMemories(current.memories)
+          nextDocRev = updateMemoryRecordsUsageInTx(prepare, current.memories.records, updatedIds)
         }
-        this.usageTracker.finishDirtyUsageFlush(plan)
-        flushed = plan.flushed
+        return { ...current, plan, nextDocRev }
       })
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
-      if (flushed > 0) {
-        if (hasBm25RelevantRecordChanges(prevMemories, this.memories)) this.changed()
-        else if (hasNonUsageMemoryDocumentChanges(prevMemories, this.memories)) this.stableContextGeneration += 1
+      if (committed.nextDocRev !== undefined) this.applyCommittedDocs({ ...committed, docRev: committed.nextDocRev })
+      this.usageTracker.finishDirtyUsageFlush(committed.plan)
+      if (committed.nextDocRev !== undefined) {
+        const bm25Dirty = hasBm25RelevantRecordChanges(prevMemories, this.memories)
+          || hasBm25RelevantPreferenceChanges(prevPreferences, this.preferences)
+        if (bm25Dirty) this.changed()
+        else if (hasNonUsageMemoryDocumentChanges(prevMemories, this.memories) || !isDeepStrictEqual(prevPreferences, this.preferences)) {
+          this.stableContextGeneration += 1
+        }
       }
-      return flushed
+      return committed.plan.flushed
     }, signal)
   }
 
@@ -360,12 +365,9 @@ export class StorePersistenceEngine {
       const prevMemories = this.memories
       const prevPreferences = this.preferences
       const mutatesRecords = options?.mutatesRecords !== false
-      let exportPayload: { readonly records: readonly MemoryRecord[]; readonly changedIds: ReadonlySet<MemoryId> } | undefined
-      let invalidatedSemanticIds: MemoryId[] = []
-
-      const outcome = this.coreDb.withImmediateTx((db, prepare) => {
+      const outcome = this.runImmediateTx((db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, mutatesRecords)
-        const { memories: next, preferences: nextPreferences } = current
+        const { memories: next, preferences: nextPreferences, recent: nextRecent } = current
         const diskHead = readCommitHeadFromStmt(prepare)
         if (options?.writeGate) checkWriteGateSync(options.writeGate, diskHead?.commitSeq ?? 0, this.commitSeq, next, this.policyEpoch)
         signal?.throwIfAborted()
@@ -382,9 +384,13 @@ export class StorePersistenceEngine {
           && next.approvals.every((a, idx) => a === beforeDoc.approvals[idx] || isDeepStrictEqual(a, beforeDoc.approvals[idx]))
           && next.evolutions.every((e, idx) => e === beforeDoc.evolutions[idx] || isDeepStrictEqual(e, beforeDoc.evolutions[idx]))
         if (unchanged) {
-          beforeCommit?.(); this.docRev = current.docRev; this.commitSeq = Math.max(this.commitSeq, current.commitSeq)
-          this.setMemories(next); this.setPreferences(nextPreferences)
-          return { result: structuredClone(result), unchanged: true, next, nextPreferences }
+          beforeCommit?.()
+          return {
+            ...current, result: structuredClone(result), unchanged: true,
+            memories: next, preferences: nextPreferences, recent: nextRecent,
+            commitSeq: Math.max(this.commitSeq, current.commitSeq), syncedDerived: false,
+            invalidatedSemanticIds: [] as MemoryId[], exportPayload: undefined, flushedSnapshots: undefined,
+          }
         }
         beforeCommit?.()
         const delta = prepareMutationCommitDelta({
@@ -392,11 +398,12 @@ export class StorePersistenceEngine {
           runtimeDb: this.runtimeDb, usageTracker: this.usageTracker,
           anchorLabelForScope: scope => this.deps.liveness.anchorLabelForScope(scope),
         })
-        this.docRev = commitMemoryDocumentDiffInTx(prepare, beforeDoc, next).docRev
+        const nextDocRev = commitMemoryDocumentDiffInTx(prepare, beforeDoc, next).docRev
         const nextIds = new Set<string>(next.records.map(row => row.id))
         const toInvalidate: MemoryId[] = delta.changedRecords.map(r => r.id)
         for (const id of delta.beforeById.keys()) { if (!nextIds.has(id)) toInvalidate.push(id) }
-        invalidatedSemanticIds = toInvalidate
+        let nextCommitSeq = this.commitSeq, syncedDerived = false
+        let exportPayload: { readonly records: readonly MemoryRecord[]; readonly changedIds: ReadonlySet<MemoryId> } | undefined
         if (delta.changedRecords.length > 0) {
           const primary = delta.newActiveRecords[0] ?? delta.changedRecords[0]
           let committedSeq = delta.nextCommitSeq
@@ -414,28 +421,38 @@ export class StorePersistenceEngine {
             }, this.instanceId)
             committedSeq = head.commitSeq
           }
-          const prevSeq = this.commitSeq
-          this.commitSeq = Math.max(this.commitSeq, committedSeq)
-          if (!this.runtimeDb.syncRecords(this.runtimeDb.needsRebuild(prevSeq) ? next.records : delta.changedRecords, this.commitSeq)) {
+          nextCommitSeq = Math.max(this.commitSeq, committedSeq)
+          const recordsToSync = this.runtimeDb.needsRebuild(this.commitSeq) ? next.records : delta.changedRecords
+          if (!this.runtimeDb.syncRecords(recordsToSync, nextCommitSeq)) {
             reportMemoryUnexpectedFallback('store mutate syncRecords failed', this.runtimeDb.getLastPersistenceError()?.message ?? 'syncRecords returned false')
           }
-          this.lastMetaCommitSeq = Math.max(this.lastMetaCommitSeq, this.runtimeDb.getMetaCommitSeq())
-          this.lastModelIndexRevision = this.runtimeDb.getModelIndexRevision()
+          syncedDerived = true
           exportPayload = { records: next.records, changedIds: new Set(delta.changedRecords.map(r => r.id)) }
         }
-        this.setMemories(next); this.setPreferences(nextPreferences)
-        this.usageTracker.syncAfterDocumentWrite(this.runtimeDb, next.records, delta.flushedSnapshots)
-        return { result: structuredClone(result), unchanged: false, next, nextPreferences }
+        return {
+          ...current, result: structuredClone(result), unchanged: false,
+          memories: next, preferences: nextPreferences, recent: nextRecent,
+          docRev: nextDocRev, commitSeq: Math.max(nextCommitSeq, current.commitSeq),
+          syncedDerived, invalidatedSemanticIds: toInvalidate, exportPayload, flushedSnapshots: delta.flushedSnapshots,
+        }
       })
 
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
-      for (const id of invalidatedSemanticIds) this.semanticIndex.invalidate(id)
+      this.applyCommittedDocs(outcome)
+      if (outcome.syncedDerived) {
+        this.lastMetaCommitSeq = Math.max(this.lastMetaCommitSeq, this.runtimeDb.getMetaCommitSeq())
+        this.lastModelIndexRevision = this.runtimeDb.getModelIndexRevision()
+      }
+      if (outcome.flushedSnapshots !== undefined) {
+        this.usageTracker.syncAfterDocumentWrite(this.runtimeDb, outcome.memories.records, outcome.flushedSnapshots)
+      }
+      this.refreshDbProbeVersion()
+      for (const id of outcome.invalidatedSemanticIds) this.semanticIndex.invalidate(id)
       if (outcome.unchanged) {
-        this.syncBm25IfChanged(prevMemories, outcome.next, prevPreferences, outcome.nextPreferences)
+        this.syncBm25IfChanged(prevMemories, outcome.memories, prevPreferences, outcome.preferences)
         return outcome.result
       }
-      if (exportPayload !== undefined) await this.exportCards(exportPayload.changedIds, exportPayload.records)
-      this.syncRevisionAfterRead(prevMemories, outcome.next, prevPreferences, outcome.nextPreferences)
+      if (outcome.exportPayload !== undefined) await this.exportCards(outcome.exportPayload.changedIds, outcome.exportPayload.records)
+      this.syncRevisionAfterRead(prevMemories, outcome.memories, prevPreferences, outcome.preferences)
       this.coreDb.notifyDomainChanged('memory', { commitSeq: this.commitSeq, originInstanceId: this.instanceId })
       return outcome.result
     }, signal)
@@ -443,7 +460,7 @@ export class StorePersistenceEngine {
 
   private recordExpiryOpInTx(
     db: DatabaseSync, prepare: (sql: string) => StatementSync, doc: MemoryDocument, settled: ReadonlySet<MemoryId>,
-  ): void {
+  ): { readonly commitSeq: number; readonly purgedIds: readonly MemoryId[] } {
     const nextCommitSeq = computeNextCommitSeq(this.commitSeq, doc, readCommitHeadFromStmt(prepare))
     const ids = [...settled]
     const firstSettled = doc.records.find(r => settled.has(r.id))
@@ -452,18 +469,17 @@ export class StorePersistenceEngine {
       scopeKey: firstSettled ? scopeKeyOf(firstSettled.scope) : 'global', recordIds: ids,
       replacesVersionIds: [], derivedFromVersionIds: [], summary: `到期结算 ${String(settled.size)} 条记忆`,
     }, this.instanceId)
-    this.commitSeq = Math.max(this.commitSeq, head.commitSeq)
-    this.purgeDerivedCards(ids, this.commitSeq)
-    this.lastMetaCommitSeq = Math.max(this.lastMetaCommitSeq, this.runtimeDb.getMetaCommitSeq())
+    const committedSeq = Math.max(this.commitSeq, head.commitSeq)
+    this.runtimeDb.purgeCards(ids, committedSeq)
+    return { commitSeq: committedSeq, purgedIds: ids }
   }
 
   /** 在单事务内按行增量更新 `memory_recent_notes` 并按预算裁剪。 */
   mutateRecent<T>(change: (document: RecentDocument) => T, signal?: AbortSignal): Promise<T> {
     return this.serialize(() => {
       signal?.throwIfAborted()
-      const prevMemories = this.memories
-      const prevPreferences = this.preferences
-      const result = this.coreDb.withImmediateTx((_db, prepare) => {
+      const prevMemories = this.memories, prevPreferences = this.preferences
+      const committed = this.runImmediateTx((_db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, false)
         const beforeNotes = cloneWorkingRecent(current.recent).notes
         const next = current.recent
@@ -471,15 +487,11 @@ export class StorePersistenceEngine {
         next.notes = this.bounded(next.notes, current.memories)
         signal?.throwIfAborted()
         const { docRev } = commitRecentNotesDiffInTx(prepare, beforeNotes, next.notes)
-        this.docRev = docRev
-        this.setMemories(current.memories)
-        this.recent = next
-        this.setPreferences(current.preferences)
-        return structuredClone(value)
+        return { ...current, value: structuredClone(value), docRev, recent: next }
       })
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
+      this.applyCommittedDocs(committed)
       this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences)
-      return result
+      return committed.value
     }, signal)
   }
 
@@ -487,29 +499,17 @@ export class StorePersistenceEngine {
   setCautious(enabled: boolean, signal?: AbortSignal): Promise<void> {
     return this.serialize(() => {
       signal?.throwIfAborted()
-      const prevMemories = this.memories
-      const prevPreferences = this.preferences
-      const mutated = this.coreDb.withImmediateTx((_db, prepare) => {
+      const prevMemories = this.memories, prevPreferences = this.preferences
+      const committed = this.runImmediateTx((_db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, false)
-        if (current.memories.cautious === enabled) {
-          this.docRev = current.docRev
-          this.setMemories(current.memories)
-          this.setPreferences(current.preferences)
-          return false
-        }
+        if (current.memories.cautious === enabled) return { ...current, mutated: false }
         const beforeDoc = cloneWorkingMemoryDocument(current.memories, false)
         current.memories.cautious = enabled
         const { docRev } = commitMemoryDocumentDiffInTx(prepare, beforeDoc, current.memories)
-        this.docRev = docRev
-        this.setMemories(current.memories)
-        this.setPreferences(current.preferences)
-        return true
+        return { ...current, mutated: true, docRev }
       })
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
-      if (!mutated) {
-        this.syncBm25IfChanged(prevMemories, this.memories, prevPreferences, this.preferences)
-        return
-      }
+      this.applyCommittedDocs(committed)
+      if (!committed.mutated) { this.syncBm25IfChanged(prevMemories, this.memories, prevPreferences, this.preferences); return }
       this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences)
     }, signal)
   }
@@ -521,26 +521,23 @@ export class StorePersistenceEngine {
     return this.serialize(async () => {
       signal?.throwIfAborted()
       verifyScope()
-      const prevMemories = this.memories
-      const prevPreferences = this.preferences
-      const settledIds = this.coreDb.withImmediateTx((db, prepare) => {
+      const prevMemories = this.memories, prevPreferences = this.preferences
+      const committed = this.runImmediateTx((db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, true)
         const beforeDoc = cloneWorkingMemoryDocument(current.memories, true)
         const settled = settleExpiredRecords(current.memories)
-        this.setMemories(current.memories)
-        this.setPreferences(current.preferences)
-        if (settled.size === 0) { this.docRev = current.docRev; return settled }
-        this.docRev = commitMemoryDocumentDiffInTx(prepare, beforeDoc, current.memories).docRev
-        this.recordExpiryOpInTx(db, prepare, current.memories, settled)
-        return settled
+        if (settled.size === 0) return { ...current, settled, expiry: undefined }
+        const { docRev } = commitMemoryDocumentDiffInTx(prepare, beforeDoc, current.memories)
+        const expiry = this.recordExpiryOpInTx(db, prepare, current.memories, settled)
+        return { ...current, settled, docRev, commitSeq: Math.max(current.commitSeq, expiry.commitSeq), expiry }
       })
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
-      if (settledIds.size === 0) {
-        this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences, false, true)
-        return
+      this.applyCommittedDocs(committed)
+      if (committed.expiry !== undefined) this.applyExpiryPostCommit(committed.expiry)
+      if (committed.settled.size === 0) {
+        this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences, false, true); return
       }
-      for (const id of settledIds) this.semanticIndex.invalidate(id)
-      await this.exportCards(settledIds)
+      for (const id of committed.settled) this.semanticIndex.invalidate(id)
+      await this.exportCards(committed.settled)
       this.changed()
     }, signal)
   }
@@ -554,34 +551,37 @@ export class StorePersistenceEngine {
   ): Promise<MemoryRecord[]> {
     return this.serialize(async () => {
       signal?.throwIfAborted()
-      const prevMemories = this.memories
-      const prevPreferences = this.preferences
-      const { settledIds, promotedCount, matchedOut } = this.coreDb.withImmediateTx((db, prepare) => {
+      const prevMemories = this.memories, prevPreferences = this.preferences
+      const committed = this.runImmediateTx((db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, true)
         const beforeDoc = cloneWorkingMemoryDocument(current.memories, true)
         const { matched, settled } = selectRecords(current.memories)
         if (settled.size === 0 && matched.length === 0) {
-          this.docRev = current.docRev; this.setMemories(current.memories); this.setPreferences(current.preferences)
-          return { settledIds: settled, promotedCount: 0, matchedOut: [] as MemoryRecord[] }
+          return { ...current, settledIds: settled, promotedCount: 0, matched: [] as MemoryRecord[], expiry: undefined }
         }
         const promoted = promoteLegacyMatchedUsageInDocument(current.memories, matched, nowIso, {
           ...pickDefined({ skipShortTermPromotion: options?.skipShortTermPromotion }),
           utilityScoreOf: id => this.usageTracker.utilityScoreOf(id),
         })
         this.usageTracker.applyDerivedUsageInPlace(current.memories)
-        this.docRev = commitMemoryDocumentDiffInTx(prepare, beforeDoc, current.memories).docRev
-        if (settled.size > 0) this.recordExpiryOpInTx(db, prepare, current.memories, settled)
-        this.setMemories(current.memories); this.setPreferences(current.preferences)
-        this.usageTracker.syncAfterMatchedUsageWrite(this.runtimeDb, matched, nowIso)
-        return { settledIds: settled, promotedCount: promoted, matchedOut: matched.map(row => this.usageTracker.overlayUsage(row)) }
+        const { docRev } = commitMemoryDocumentDiffInTx(prepare, beforeDoc, current.memories)
+        const expiry = settled.size > 0 ? this.recordExpiryOpInTx(db, prepare, current.memories, settled) : undefined
+        return {
+          ...current, settledIds: settled, promotedCount: promoted, matched, docRev,
+          commitSeq: Math.max(current.commitSeq, expiry?.commitSeq ?? 0), expiry,
+        }
       })
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
-      for (const id of settledIds) this.semanticIndex.invalidate(id)
-      if (settledIds.size > 0) await this.exportCards(settledIds)
+      this.applyCommittedDocs(committed)
+      if (committed.expiry !== undefined) this.applyExpiryPostCommit(committed.expiry)
+      this.usageTracker.syncAfterMatchedUsageWrite(this.runtimeDb, committed.matched, nowIso)
+      const matchedOut = committed.matched.map(row => this.usageTracker.overlayUsage(row))
+      this.refreshDbProbeVersion()
+      for (const id of committed.settledIds) this.semanticIndex.invalidate(id)
+      if (committed.settledIds.size > 0) await this.exportCards(committed.settledIds)
       const prefsBm25Changed = !isDeepStrictEqual(prevPreferences, this.preferences)
         && hasBm25RelevantPreferenceChanges(prevPreferences, this.preferences)
-      const revisionDirty = settledIds.size > 0 || prefsBm25Changed || promotedCount > 0
-      const onlyNonUsage = matchedOut.length === 0 && settledIds.size === 0
+      const revisionDirty = committed.settledIds.size > 0 || prefsBm25Changed || committed.promotedCount > 0
+      const onlyNonUsage = matchedOut.length === 0 && committed.settledIds.size === 0
       this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences, revisionDirty, onlyNonUsage)
       return matchedOut
     }, signal)
@@ -602,52 +602,48 @@ export class StorePersistenceEngine {
   ): Promise<T> {
     return this.serialize(async () => {
       signal?.throwIfAborted()
-      const committed = this.coreDb.withImmediateTx((db, prepare) => {
+      const committed = this.runImmediateTx((db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, true)
         const beforeDoc = cloneWorkingMemoryDocument(current.memories, true)
         const beforeRecentNotes = cloneWorkingRecent(current.recent).notes
         const plan = preparePlan({
-          document: current.memories,
-          recent: current.recent,
-          nextCommitSeqFor: (doc: MemoryDocument) =>
-            computeNextCommitSeq(this.commitSeq, doc, readCommitHeadFromStmt(prepare)),
+          document: current.memories, recent: current.recent,
+          nextCommitSeqFor: (doc: MemoryDocument) => computeNextCommitSeq(this.commitSeq, doc, readCommitHeadFromStmt(prepare)),
         })
         signal?.throwIfAborted()
         plan.beforeWrite?.()
         const { docRev: memRev } = commitMemoryDocumentDiffInTx(prepare, beforeDoc, plan.document)
-        let latestRev = memRev
-        if (plan.shouldWriteRecent) {
-          latestRev = commitRecentNotesDiffInTx(prepare, beforeRecentNotes, plan.recent.notes).docRev
-        }
-        this.docRev = latestRev
+        const latestRev = plan.shouldWriteRecent
+          ? commitRecentNotesDiffInTx(prepare, beforeRecentNotes, plan.recent.notes).docRev
+          : memRev
         plan.inTxAfterPrimary?.(db, prepare)
-        const head = appendMemoryOpInTx(db, prepare, {
-          ...plan.opEntry,
-          at: plan.opEntry.at ?? new Date().toISOString(),
-        }, this.instanceId)
-        this.commitSeq = Math.max(this.commitSeq, head.commitSeq)
-        this.purgeDerivedCards([...plan.invalidatedIds], this.commitSeq)
-        if (plan.restoredToSync !== undefined && plan.restoredToSync.length > 0) {
-          this.runtimeDb.syncRecords(plan.restoredToSync, this.commitSeq)
+        const head = appendMemoryOpInTx(db, prepare, { ...plan.opEntry, at: plan.opEntry.at ?? new Date().toISOString() }, this.instanceId)
+        const nextCommitSeq = Math.max(this.commitSeq, head.commitSeq)
+        this.runtimeDb.purgeCards([...plan.invalidatedIds], nextCommitSeq)
+        const restored = plan.restoredToSync
+        if (restored !== undefined && restored.length > 0) this.runtimeDb.syncRecords(restored, nextCommitSeq)
+        return {
+          ...current, plan, docRev: latestRev, commitSeq: Math.max(nextCommitSeq, current.commitSeq),
+          memories: plan.document, recent: plan.recent,
         }
-        this.lastMetaCommitSeq = Math.max(this.lastMetaCommitSeq, this.runtimeDb.getMetaCommitSeq())
-        this.setMemories(plan.document)
-        if (plan.shouldWriteRecent) this.recent = plan.recent
-        this.setPreferences(current.preferences)
-        return plan
       })
 
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
-      for (const id of committed.invalidatedIds) this.semanticIndex.invalidate(id)
+      this.applyCommittedDocs(committed)
+      this.purgeDerivedMemoryCaches(committed.plan.invalidatedIds)
+      if (committed.plan.forgottenIdsToTrack !== undefined && committed.plan.forgottenIdsToTrack.length > 0) {
+        this.v3.applyForgetPostCommit(committed.plan.forgottenIdsToTrack)
+      }
+      this.lastMetaCommitSeq = Math.max(this.lastMetaCommitSeq, this.runtimeDb.getMetaCommitSeq())
+      for (const id of committed.plan.invalidatedIds) this.semanticIndex.invalidate(id)
       try {
-        await purgeMatchingCuesForRecords(this.deps.cueBuffer, committed.purgeCueRows)
-        await this.exportCards(committed.changedCardIds, committed.document.records)
+        await purgeMatchingCuesForRecords(this.deps.cueBuffer, committed.plan.purgeCueRows)
+        await this.exportCards(committed.plan.changedCardIds, committed.plan.document.records)
       } finally {
         this.changed()
-        this.deps.onMemoryChanged?.(committed.changeEvent)
-        this.coreDb.notifyDomainChanged('memory', { kind: committed.changeEvent.kind, commitSeq: this.commitSeq, originInstanceId: this.instanceId })
+        this.deps.onMemoryChanged?.(committed.plan.changeEvent)
+        this.coreDb.notifyDomainChanged('memory', { kind: committed.plan.changeEvent.kind, commitSeq: this.commitSeq, originInstanceId: this.instanceId })
       }
-      return structuredClone(committed.result)
+      return structuredClone(committed.plan.result)
     }, signal)
   }
 
@@ -662,9 +658,8 @@ export class StorePersistenceEngine {
     const { id, update, expected, signal, assertVisible } = params
     return this.serialize(() => {
       signal.throwIfAborted()
-      const prevMemories = this.memories
-      const prevPreferences = this.preferences
-      const { next, preferenceChanged } = this.coreDb.withImmediateTx((_db, prepare) => {
+      const prevMemories = this.memories, prevPreferences = this.preferences
+      const committed = this.runImmediateTx((_db, prepare) => {
         const current = this.loadCurrentStateInTx(prepare, false)
         const active = memoryValidity(current.memories)
         const record = current.memories.records.find(item => item.id === id && active(item.id))
@@ -682,28 +677,26 @@ export class StorePersistenceEngine {
         signal.throwIfAborted()
         if (index < 0) prefsDoc.items.push(nextPref)
         else prefsDoc.items[index] = nextPref
-        this.docRev = upsertPreferenceInTx(prepare, nextPref)
-        this.setMemories(current.memories); this.setPreferences(prefsDoc)
-        return { next: nextPref, preferenceChanged: changed }
+        const docRev = upsertPreferenceInTx(prepare, nextPref)
+        return { ...current, next: nextPref, preferenceChanged: changed, docRev, preferences: prefsDoc }
       })
-      this.sqliteDataVersion = this.coreDb.getSqliteDataVersion()
-      this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences, preferenceChanged)
-      if (preferenceChanged) {
+      this.applyCommittedDocs(committed)
+      this.syncRevisionAfterRead(prevMemories, this.memories, prevPreferences, this.preferences, committed.preferenceChanged)
+      if (committed.preferenceChanged) {
         this.deps.onMemoryUpdated?.({ kind: 'preference' })
         this.coreDb.notifyDomainChanged('memory', { kind: 'preference', originInstanceId: this.instanceId })
       }
-      return structuredClone(next)
+      return structuredClone(committed.next)
     }, signal)
   }
 
   private loadStaleSnapshot(readOnly: boolean) {
     return loadStaleDiskSyncSnapshot({
       coreDb: this.coreDb, readOnly, currentMemories: this.memories, commitSeq: this.commitSeq, docRev: this.docRev,
-      sqliteDataVersion: this.sqliteDataVersion, lastMetaCommitSeq: this.lastMetaCommitSeq,
-      lastModelIndexRevision: this.lastModelIndexRevision, runtimeDb: this.runtimeDb,
-      semanticIndex: this.semanticIndex, usageTracker: this.usageTracker,
+      tombstonesRev: this.tombstonesRev, prospectiveRev: this.prospectiveRev, sqliteDataVersion: this.sqliteDataVersion,
+      localWriteSeq: this.localWriteSeq, lastMetaCommitSeq: this.lastMetaCommitSeq, lastModelIndexRevision: this.lastModelIndexRevision,
+      runtimeDb: this.runtimeDb, semanticIndex: this.semanticIndex, usageTracker: this.usageTracker,
       reloadModelIndex: allowCreate => this.recallEngine.reloadModelIndexFromDb(this.runtimeDb, allowCreate),
-      boundNotes: (notes, mem) => this.bounded(notes, mem),
     })
   }
 
@@ -711,10 +704,13 @@ export class StorePersistenceEngine {
     return applySyncedDiskSnapshot({
       outcome, prevMemories: this.memories, prevPreferences: this.preferences, prevRecent: this.recent, readOnly,
       setMemories: (next) => { this.setMemories(next) }, setPreferences: (next) => { this.setPreferences(next) },
-      setRecent: (next) => { this.recent = next },
-      trackForgottenRecords: (records) => { this.v3.trackForgottenRecords(records) },
+      setRecent: (next) => { this.recent = next }, trackForgottenRecords: (records) => { this.v3.trackForgottenRecords(records) },
       setWatermarks: (wm) => {
+        if (wm.tombstonesRev !== undefined && wm.tombstonesRev !== this.tombstonesRev) this.v3.tombstones.invalidateCache()
         this.commitSeq = wm.commitSeq; this.docRev = wm.docRev; this.sqliteDataVersion = wm.sqliteDataVersion
+        if (wm.tombstonesRev !== undefined) this.tombstonesRev = wm.tombstonesRev
+        if (wm.prospectiveRev !== undefined) this.prospectiveRev = wm.prospectiveRev
+        if (wm.localWriteSeq !== undefined) this.localWriteSeq = wm.localWriteSeq
         this.lastMetaCommitSeq = wm.lastMetaCommitSeq; this.lastModelIndexRevision = wm.lastModelIndexRevision
       },
       hasBm25RecordChanges: hasBm25RelevantRecordChanges, hasBm25PreferenceChanges: hasBm25RelevantPreferenceChanges,
@@ -735,8 +731,8 @@ export class StorePersistenceEngine {
     if (!hasStaleDiskWatermarks(this, readOnly)) return false
     return this.serialize(async () => {
       const outcome = this.loadStaleSnapshot(readOnly)
-      if (!outcome.synced) return false
       const synced = this.applyDiskSync(outcome, readOnly)
+      if (!synced) return false
       if (!readOnly && outcome.memories !== undefined) await this.v3.reconcileForgottenRecords(outcome.memories.records)
       return synced
     })
@@ -770,16 +766,17 @@ export class StorePersistenceEngine {
     const { input, resolvedView, resolveView, signal, options } = params
     const scope = input.scope ?? defaultScope(input.text, resolvedView, input.expiresAt)
     if (!inScope(scope, resolvedView)) return Promise.reject(new Error('memory: scope 不属于当前可见会话/工作区。'))
-    if (
-      options.allowTombstoneResurrection !== true
-      && input.source.kind !== 'owner-ui'
-      && this.v3.isTombstoned(input.text, scope, {
-        sessionId: String(resolvedView.sessionId),
-        ...(resolvedView.workspaceId !== undefined ? { workspaceId: String(resolvedView.workspaceId) } : {}),
-      })
-    ) {
-      return Promise.reject(new Error('memory: 该内容命中遗忘墓碑，禁止自动或隐式重建。'))
+    const checkTombstone = (targetView: MemoryView): void => {
+      if (
+        options.allowTombstoneResurrection !== true
+        && input.source.kind !== 'owner-ui'
+        && this.v3.isTombstoned(input.text, scope, {
+          sessionId: String(targetView.sessionId),
+          ...(targetView.workspaceId !== undefined ? { workspaceId: String(targetView.workspaceId) } : {}),
+        })
+      ) throw new Error('memory: 该内容命中遗忘墓碑，禁止自动或隐式重建。')
     }
+    checkTombstone(resolvedView)
     const workspaceRoot = this.deps.liveness.resolveRoot(
       scope.kind === 'workspace' ? scope.workspaceId : resolvedView.workspaceId,
     )
@@ -791,9 +788,11 @@ export class StorePersistenceEngine {
       return Promise.reject(new Error('memory: expiresAt must be a strict ISO timestamp'))
     }
     const { outcome, evolved, affectedIds } = await this.mutate((document) => {
+      const liveView = resolveView(resolvedView)
+      checkTombstone(liveView)
       const evolutionsBefore = document.evolutions.length
       const written = applyRememberInDocument({
-        document, input, scope, resolvedView: resolveView(resolvedView), options,
+        document, input, scope, resolvedView: liveView, options,
         effectiveUseCountOf: row => this.usageTracker.effectiveUseCountOf(row),
         effectiveLastUsedAtOf: row => this.usageTracker.effectiveLastUsedAtOf(row),
         checkSlotOscillation: (sk, slk, n, p) => this.runtimeDb.recordSlotTransitionAndCheckOscillation(sk, slk, n, p),
@@ -934,6 +933,7 @@ export class StorePersistenceEngine {
             this.v3.recordForgetInTx(db, prepare, revertedRows, 'revert-forget', resolvedView)
           }
         },
+        ...(result.kind === 'forget' && revertedRows.length > 0 ? { forgottenIdsToTrack: revertedRows.map(r => r.id) } : {}),
       }
     }, signal)
     this.v3.recordEvolutionMutation({ restoredOrAdded: res.restored, retiredIds: res.affectedIds, allActiveRecords: this.memories.records.filter(r => r.status === 'active'), view: resolvedView })
@@ -968,6 +968,7 @@ export class StorePersistenceEngine {
         this.budgetLedger().bumpPolicyEpochInTx(db, prepare)
         this.v3.recordForgetInTx(db, prepare, params.forgotten, params.reason, params.resolvedView)
       },
+      forgottenIdsToTrack: params.forgotten.map(r => r.id),
     }
   }
 

@@ -8,7 +8,8 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { CompanionGenerationBridge } from '../src/generation.ts'
+import { AttentionArbiter } from '../src/attention-arbiter.ts'
+import { CompanionGenerationBridge, isAgentModelAvailable } from '../src/generation.ts'
 import { closeAllCompanionCoreDbs } from '../src/core-db-client.ts'
 import { CompanionStore } from '../src/store.ts'
 import type { LifeCommand } from '../src/life.ts'
@@ -795,4 +796,121 @@ it('passes kind-appropriate maxItems and windowDays horizons to avenloMemoryDige
   await h.bridge.generateSilently('monthly', '2026-11-14', signal())
   expect(seenPrompts.at(-1)).toContain('旧版摘要一条')
   expect(seenPrompts.at(-1)).toContain('旧版摘要二条')
+})
+
+it('bills scheduled silent LLM calls in finally on error, abort, and max-tokens while blocking concurrent budget TOCTOU and refunding undispatched permits', async () => {
+  const h = await fixture()
+  const nowMs = Date.now()
+  const arbiter = new AttentionArbiter({
+    now: () => nowMs,
+    maxDailyBackgroundCalls: 4,
+    maxDailyBackgroundTokens: 100_000,
+  })
+  cleanup.push(async () => { arbiter.dispose() })
+  const provideFn: unknown = Reflect.get(h.ctx, 'provide')
+  if (typeof provideFn === 'function') {
+    Reflect.apply(provideFn, h.ctx, ['avenloAttentionArbiter', arbiter])
+    Reflect.apply(provideFn, h.ctx, ['agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+    }])
+  }
+  const usageSpy = vi.spyOn(arbiter, 'recordBackgroundLlmUsage')
+
+  // 1) Stream finish kind='error' MUST bill usage in finally
+  const prepareSpy = vi.spyOn(h.ctx.llm, 'prepareCall').mockImplementationOnce((async () => ({
+    config: {},
+    stream: async function* () {
+      yield { type: 'text-delta' as const, text: '{"text":"partial' }
+      yield { type: 'finish' as const, reason: { kind: 'error' as const, failure: { code: 'UPSTREAM_500', message: 'boom' } } }
+    },
+  })) as never)
+  await expect(h.bridge.generateSilently('diary', '2026-11-18', signal(), { scheduled: true })).rejects.toThrow('boom')
+  expect(usageSpy).toHaveBeenCalledTimes(1)
+  expect(arbiter.getBackgroundLlmBudget(nowMs).usedCalls).toBe(1)
+  expect(arbiter.getBackgroundLlmBudget(nowMs).usedTokens).toBeGreaterThan(0)
+
+  // 2) Stream finish kind='max-tokens' on both budgets MUST bill usage in finally
+  prepareSpy.mockImplementation((async () => ({
+    config: {},
+    stream: async function* () {
+      yield { type: 'text-delta' as const, text: '{"text":"truncated' }
+      yield { type: 'finish' as const, reason: { kind: 'max-tokens' as const } }
+    },
+  })) as never)
+  await expect(h.bridge.generateSilently('diary', '2026-11-19', signal(), { scheduled: true })).rejects.toThrow(/截断/u)
+  expect(usageSpy).toHaveBeenCalledTimes(2)
+  expect(arbiter.getBackgroundLlmBudget(nowMs).usedCalls).toBe(2)
+
+  // 3) Mid-stream abort MUST bill usage in finally
+  const abortCtrl = new AbortController()
+  prepareSpy.mockImplementationOnce((async () => ({
+    config: {},
+    stream: async function* () {
+      yield { type: 'text-delta' as const, text: '{"text":"half' }
+      abortCtrl.abort(new Error('caller cancelled mid-stream'))
+      yield { type: 'text-delta' as const, text: 'more' }
+    },
+  })) as never)
+  await expect(h.bridge.generateSilently('diary', '2026-11-20', abortCtrl.signal, { scheduled: true })).rejects.toThrow()
+  expect(usageSpy).toHaveBeenCalledTimes(3)
+  expect(arbiter.getBackgroundLlmBudget(nowMs).usedCalls).toBe(3)
+
+  // 4) Failure BEFORE dispatch (prepareCall throws) refunds reservation cleanly so call slot is NOT lost
+  prepareSpy.mockRejectedValueOnce(new Error('prepareCall failed before dispatch'))
+  await expect(h.bridge.generateSilently('diary', '2026-11-21', signal(), { scheduled: true })).rejects.toThrow('prepareCall failed before dispatch')
+  expect(usageSpy).toHaveBeenCalledTimes(3)
+  expect(arbiter.getBackgroundLlmBudget(nowMs).usedCalls).toBe(3)
+
+  // 5) With only 1 remaining call (3/4 used), two concurrent scheduled calls MUST admit only ONE (no TOCTOU)
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolveGate) => { releaseFirst = resolveGate })
+  let startedStreams = 0
+  prepareSpy.mockImplementation((async () => ({
+    config: {},
+    stream: async function* () {
+      startedStreams += 1
+      await firstGate
+      yield { type: 'text-delta' as const, text: JSON.stringify({ text: '并发预算保护测试', moodLabel: '平实' }) }
+      yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+    },
+  })) as never)
+  const firstCall = h.bridge.generateSilently('diary', '2026-11-22', signal(), { scheduled: true })
+  await vi.waitFor(() => { expect(startedStreams).toBe(1) })
+  await expect(
+    h.bridge.generateSilently('diary', '2026-11-23', signal(), { scheduled: true }),
+  ).rejects.toMatchObject({ code: 'DAILY_BUDGET_EXCEEDED' })
+  releaseFirst()
+  await expect(firstCall).resolves.toMatchObject({ ok: true })
+  expect(startedStreams).toBe(1)
+  expect(arbiter.getBackgroundLlmBudget(nowMs).usedCalls).toBe(4)
+})
+
+it('falls back to root ctx llm service when agent.ctx.get("llm") returns null or non-record', async () => {
+  const h = await fixture()
+  vi.spyOn(h.a, 'tryGenerateEphemeral').mockResolvedValue({ kind: 'unavailable' })
+  vi.spyOn(h.ctx.llm, 'prepareCall').mockImplementation((async () => ({
+    config: {},
+    stream: async function* () {
+      yield { type: 'text-delta' as const, text: JSON.stringify({ text: '回退根服务成功。', moodLabel: '轻松' }) }
+      yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+    },
+  })) as never)
+
+  const origGet = h.a.ctx.get.bind(h.a.ctx)
+  for (const badChildLlm of [null, 'broken-non-record']) {
+    const getSpy = vi.spyOn(h.a.ctx, 'get').mockImplementation(((name: string, strict?: boolean): unknown => {
+      if (name === 'llm') return badChildLlm
+      const result: unknown = Reflect.apply(origGet, h.a.ctx, [name, strict])
+      return result
+    }) as never)
+    try {
+      expect(await isAgentModelAvailable(h.ctx, h.a, signal())).toBe(true)
+      const res = await h.bridge.generateSilently('diary', badChildLlm === null ? '2026-11-24' : '2026-11-25', signal(), {
+        preferredAgent: h.a,
+      })
+      expect(res.ok).toBe(true)
+    } finally {
+      getSpy.mockRestore()
+    }
+  }
 })

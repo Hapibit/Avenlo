@@ -15,6 +15,11 @@ import { recordSubagentLineage, resolveOwningRootLineage } from './tools.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
+    /**
+     * Broadcast after a root Session's practice boundary (`protect`, `relax`, `grantAllowPath`, or `clear`) commits.
+     * @param payload - Read-only root Session identity whose practice boundary changed.
+     * @mode emit
+     */
     'avenlo/practice-boundary-changed'(payload: { readonly sessionId: string }): void
     /**
      * Desktop observation or control consent changed.
@@ -22,8 +27,23 @@ declare module '@deepseek-ai/cordis' {
      * @param payload - Session, current control generation and change reason.
      */
     'avenlo/observation-consent-changed'(payload: { readonly sessionId: string; readonly controlGeneration: number; readonly reason: string }): void
+    /**
+     * Broadcast when workspace or global knowledge-base revision advances.
+     * @param payload - Read-only knowledge revision metadata.
+     * @mode emit
+     */
     'avenlo/knowledge-revision-changed'(payload: { readonly workspaceId?: string; readonly libraryId?: string; readonly reason: string }): void
+    /**
+     * Broadcast global panic silence so active subagent mandates recheck immediately.
+     * @param silent - Effective global panic silence flag.
+     * @mode emit
+     */
     'avenlo/panic-silent'(silent: boolean): void
+    /**
+     * Broadcast explicit companion silence toggle changes committed by the owner.
+     * @param silent - Effective explicit silence flag.
+     * @mode emit
+     */
     'avenlo/silent-changed'(silent: boolean): void
   }
 }
@@ -82,9 +102,14 @@ export class PolicyRevisionTracker {
   private readonly observationRevisions = new Map<string, number>()
   private readonly issuedMandateSessions = new Set<string>()
   private readonly disposedMandateSessions = new Set<string>()
+  private readonly mandateRevokers = new Set<WeakRef<{ revokeForRoot(rootSessionId: string): number }>>()
   private globalObservationRevision = 0
   private globalKnowledgeRevision = 0
   private globalSilentRevision = 0
+
+  registerMandateRevoker(revoker: { revokeForRoot(rootSessionId: string): number }): void {
+    this.mandateRevokers.add(new WeakRef(revoker))
+  }
 
   noteMandateIssued(rootSessionId: SessionId | string): void {
     const key = normalizeKey(rootSessionId)
@@ -117,6 +142,11 @@ export class PolicyRevisionTracker {
     if (key === undefined) return
     this.practiceRevisions.delete(key)
     this.observationRevisions.delete(key)
+    for (const ref of this.mandateRevokers) {
+      const target = ref.deref()
+      if (target === undefined) this.mandateRevokers.delete(ref)
+      else target.revokeForRoot(key)
+    }
     if (this.issuedMandateSessions.delete(key)) addBoundedSet(this.disposedMandateSessions, 4096, key)
   }
 
@@ -125,9 +155,14 @@ export class PolicyRevisionTracker {
     if (key !== undefined) this.disposedMandateSessions.delete(key)
   }
 
+  isDisposed(sessionId: SessionId | string | undefined): boolean {
+    const key = normalizeKey(sessionId === undefined ? undefined : String(sessionId))
+    return key !== undefined && this.disposedMandateSessions.has(key)
+  }
+
   snapshot(rootSessionId: SessionId | string): PolicyRevisionVector {
-    const key = String(rootSessionId)
-    if (this.disposedMandateSessions.has(key)) {
+    const key = normalizeKey(String(rootSessionId))
+    if (key !== undefined && this.disposedMandateSessions.has(key)) {
       return Object.freeze({
         practice: Number.MAX_SAFE_INTEGER,
         observation: Number.MAX_SAFE_INTEGER,
@@ -136,8 +171,8 @@ export class PolicyRevisionTracker {
       })
     }
     return Object.freeze({
-      practice: this.practiceRevisions.get(key) ?? 0,
-      observation: (this.observationRevisions.get(key) ?? 0) + this.globalObservationRevision,
+      practice: key === undefined ? 0 : (this.practiceRevisions.get(key) ?? 0),
+      observation: (key === undefined ? 0 : (this.observationRevisions.get(key) ?? 0)) + this.globalObservationRevision,
       knowledge: this.globalKnowledgeRevision,
       silent: this.globalSilentRevision,
     })
@@ -159,6 +194,7 @@ export class PolicyRevisionTracker {
     this.observationRevisions.clear()
     this.issuedMandateSessions.clear()
     this.disposedMandateSessions.clear()
+    this.mandateRevokers.clear()
     this.globalObservationRevision = 0
     this.globalKnowledgeRevision = 0
     this.globalSilentRevision = 0
@@ -169,7 +205,9 @@ export class PolicyRevisionTracker {
 export class TaskMandateRegistry {
   private readonly mandates = new Map<SessionId, TaskMandate>()
 
-  constructor(private readonly ctx: Context, private readonly revisions: PolicyRevisionTracker) {}
+  constructor(private readonly ctx: Context, private readonly revisions: PolicyRevisionTracker) {
+    this.revisions.registerMandateRevoker(this)
+  }
 
   issueForSubagent(agent: Agent): TaskMandate | undefined {
     if (agent.session.header.origin !== 'subagent') return undefined
@@ -177,6 +215,7 @@ export class TaskMandateRegistry {
     const lineage = resolveOwningRootLineage(this.ctx, agent)
     if (!lineage.verified) return undefined
     const rootSessionId = lineage.rootSessionId
+    if (this.revisions.isDisposed(rootSessionId)) return undefined
     this.revisions.noteMandateIssued(rootSessionId)
     const mandate: TaskMandate = Object.freeze({
       mandateId: randomUUID(),
@@ -190,6 +229,19 @@ export class TaskMandateRegistry {
 
   get(subagentSessionId: SessionId): TaskMandate | undefined { return this.mandates.get(subagentSessionId) }
   delete(subagentSessionId: SessionId): void { this.mandates.delete(subagentSessionId) }
+  /** Explicitly revoke and delete all subagent mandates owned by a disposed root session. */
+  revokeForRoot(rootSessionId: SessionId | string): number {
+    const key = normalizeKey(String(rootSessionId))
+    if (key === undefined) return 0
+    let removed = 0
+    for (const [subagentSessionId, mandate] of this.mandates) {
+      if (normalizeKey(String(mandate.rootSessionId)) === key) {
+        this.mandates.delete(subagentSessionId)
+        removed += 1
+      }
+    }
+    return removed
+  }
   clear(): void { this.mandates.clear() }
 }
 
@@ -198,7 +250,9 @@ export function findStaleMandateDomains(toolName: string, mandate: TaskMandate, 
   const checked: PolicyRevisionDomain[] = ['practice', 'silent']
   if (toolName.startsWith('avenlo_observe_')) checked.push('observation')
   if (toolName.startsWith('avenlo_kb_')) checked.push('knowledge')
-  return checked.filter(domain => current[domain] > mandate.revisionSnapshot[domain])
+  return checked.filter(domain =>
+    current[domain] >= Number.MAX_SAFE_INTEGER || current[domain] > mandate.revisionSnapshot[domain],
+  )
 }
 
 interface ContextServiceReader {

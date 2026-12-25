@@ -150,13 +150,14 @@ export function buildStyleCues(params: {
   readonly mood: { readonly isNeutral: boolean; readonly label: string; readonly level: string }
   readonly bodyCue: ExpressionBodyCue | undefined
   readonly relationship: { readonly stageLabel: string; readonly toneHint: string } | undefined
+  readonly spokenOrSkydiveActive?: boolean | undefined
 }): readonly string[] | undefined {
   const {
     playfulness,
-    proactivity,
-    styleLength,
+    proactivity: rawProactivity,
+    styleLength: rawStyleLength,
     cute,
-    action,
+    action: rawAction,
     customStyle,
     swearLevel,
     swearWords,
@@ -167,7 +168,12 @@ export function buildStyleCues(params: {
     mood,
     bodyCue,
     relationship,
+    spokenOrSkydiveActive,
   } = params
+  const suppressForSpokenOrSkydive = spokenOrSkydiveActive === true
+  const proactivity = suppressForSpokenOrSkydive ? Math.min(rawProactivity, 57) : rawProactivity
+  const styleLength = suppressForSpokenOrSkydive && rawStyleLength === 'long' ? 'short' : rawStyleLength
+  const action = suppressForSpokenOrSkydive ? 0 : rawAction
   if (isDefaultStyle && mood.isNeutral && bodyCue === undefined && relationship === undefined) return undefined
   const cues: string[] = []
   if (playfulness >= 75) cues.push('高调皮度：闲聊时自然带一点打趣、吐槽或轻量自嘲，切回正事时立刻利落收敛')
@@ -221,6 +227,5 @@ export function buildStyleCues(params: {
   }
   if (bodyCue !== undefined) cues.push(`体感参考：${bodyCue.cue}`)
   if (relationship !== undefined) cues.push(`关系尺度（${relationship.stageLabel}）：${relationship.toneHint}`)
-  cues.push('表达底线：用大白话直说真话，有依据给结论，不吹捧谄媚、不无条件附和错误前提')
-  return cues
+  return cues.length > 0 ? cues : undefined
 }

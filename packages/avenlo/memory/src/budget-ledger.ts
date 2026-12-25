@@ -1,5 +1,6 @@
 /** Hard token & extra-call budget ledger plus SQLite-backed policy epoch tracking (`avenlo-core.sqlite`). */
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import { AM_BUDGET_SCHEMA_SQL } from './core-db-schema.ts'
 import { openCoreDb, resolveCoreDbPath, type AvenloCoreDbService } from './core-db.ts'
 import { pickDefined } from './internal-helpers.ts'
 import { reportMemoryUnexpectedFallback } from './ops-log.ts'
@@ -110,25 +111,7 @@ function isTransientSqliteContentionError(error: unknown): boolean {
 }
 
 function applyBudgetSchema(db: DatabaseSync): void {
-  db.exec(`
-    PRAGMA busy_timeout = 5000;
-    PRAGMA journal_mode = DELETE;
-    CREATE TABLE IF NOT EXISTS am_state (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      epoch INTEGER NOT NULL DEFAULT 0,
-      generation INTEGER NOT NULL DEFAULT 0
-    );
-    INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0);
-    CREATE TABLE IF NOT EXISTS am_budget (
-      window TEXT PRIMARY KEY,
-      granted INTEGER NOT NULL DEFAULT 0,
-      used INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS am_credit (
-      id TEXT PRIMARY KEY,
-      created_at TEXT NOT NULL
-    );
-  `)
+  db.exec(`PRAGMA busy_timeout = 5000;\n${AM_BUDGET_SCHEMA_SQL}`)
 }
 
 /** 管理策略代次（`policyEpoch`）、窗口额度授予与幂等原子扣减的预算账本。 */
@@ -164,13 +147,13 @@ export class BudgetLedger {
   /** 在外部已开启的 `BEGIN IMMEDIATE` 事务内原子递增 `am_state.epoch`（供单事务忘却复用）。 */
   bumpPolicyEpochInTx(_db: DatabaseSync, prepare: (sql: string) => StatementSync): number {
     prepare('INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0)').run()
+    if (this.memEpoch > 0 || this.memGeneration > 0) {
+      prepare('UPDATE am_state SET epoch = MAX(epoch, ?), generation = MAX(generation, ?) WHERE id = 1')
+        .run(this.memEpoch, this.memGeneration)
+    }
     prepare('UPDATE am_state SET epoch = epoch + 1, generation = generation + 1 WHERE id = 1').run()
-    const row = prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get() as { epoch?: number; generation?: number } | undefined
-    const next = typeof row?.epoch === 'number' ? row.epoch : this.memEpoch + 1
-    const nextGen = typeof row?.generation === 'number' ? row.generation : this.memGeneration + 1
-    this.memEpoch = next
-    this.memGeneration = nextGen
-    return next
+    const row = prepare('SELECT epoch FROM am_state WHERE id = 1').get() as { epoch?: number } | undefined
+    return typeof row?.epoch === 'number' ? row.epoch : this.memEpoch + 1
   }
 
   private withDb<T>(forWrite: boolean, fallback: () => T, fn: (db: DatabaseSync) => T): T {
@@ -268,19 +251,23 @@ export class BudgetLedger {
    * @returns 递增后的最新策略代次。
    */
   bumpPolicyEpoch(): number {
-    return this.withDb(true, () => {
+    const res = this.withDb<{ readonly epoch: number; readonly generation?: number }>(true, () => {
       this.memEpoch += 1
       this.memGeneration += 1
-      return this.memEpoch
+      return { epoch: this.memEpoch }
     }, db => this.runInTx(db, true, () => {
+      db.prepare('INSERT OR IGNORE INTO am_state (id, epoch, generation) VALUES (1, 0, 0)').run()
       db.prepare('UPDATE am_state SET epoch = epoch + 1, generation = generation + 1 WHERE id = 1').run()
       const row = db.prepare('SELECT epoch, generation FROM am_state WHERE id = 1').get()
-      const next = typeof row?.epoch === 'number' ? row.epoch : this.memEpoch + 1
-      const nextGen = typeof row?.generation === 'number' ? row.generation : this.memGeneration + 1
-      this.memEpoch = next
-      this.memGeneration = nextGen
-      return next
+      const epoch = typeof row?.epoch === 'number' ? row.epoch : this.memEpoch + 1
+      const generation = typeof row?.generation === 'number' ? row.generation : this.memGeneration + 1
+      return { epoch, generation }
     }))
+    if (res.generation !== undefined) {
+      this.memEpoch = res.epoch
+      this.memGeneration = res.generation
+    }
+    return res.epoch
   }
 
   /**

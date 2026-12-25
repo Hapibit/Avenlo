@@ -1,8 +1,8 @@
 /** Streamed upload of one workspace knowledge original. */
 
 import { createHash, randomUUID } from 'node:crypto'
-import type { BigIntStats } from 'node:fs'
-import { link, lstat, mkdir, open, rm } from 'node:fs/promises'
+import { constants as fsConstants, type BigIntStats } from 'node:fs'
+import { link, lstat, mkdir, open, rm, unlink, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { KnowledgeUploadErrorCode, KnowledgeUploadResult } from './types.ts'
 
@@ -49,8 +49,91 @@ export interface WorkspaceKnowledgeUpload {
   readonly reportIncomplete: (error: unknown) => void
 }
 
+const HARDLINK_UNSUPPORTED_CODES: ReadonlySet<string> = new Set(['EPERM', 'EXDEV', 'ENOSYS', 'ENOTSUP'])
+const TRANSIENT_READ_RETRY_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EACCES', 'EPERM'])
+const DEDUP_VERIFY_RETRY_DELAYS_MS = [15, 25, 40, 60, 80, 120, 160] as const
+
 function codeOf(error: unknown): string | undefined {
   return error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined
+}
+
+async function delayWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function linkOrExclusiveCopy(
+  source: string,
+  destination: string,
+  signal: AbortSignal,
+  onCleanupError: (error: unknown) => void,
+): Promise<boolean> {
+  try {
+    await link(source, destination)
+    return true
+  } catch (error) {
+    const code = codeOf(error)
+    if (code === 'EEXIST') return false
+    if (code === undefined || !HARDLINK_UNSUPPORTED_CODES.has(code)) throw error
+  }
+  let destinationHandle: FileHandle | undefined
+  try {
+    destinationHandle = await open(
+      destination,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+      0o600,
+    )
+  } catch (openError) {
+    if (codeOf(openError) === 'EEXIST') return false
+    throw openError
+  }
+  let sourceHandle: FileHandle | undefined
+  try {
+    sourceHandle = await open(source, 'r')
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    for (;;) {
+      signal.throwIfAborted()
+      const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, null)
+      if (bytesRead === 0) break
+      let written = 0
+      while (written < bytesRead) {
+        signal.throwIfAborted()
+        const step = await destinationHandle.write(buffer, written, bytesRead - written)
+        if (step.bytesWritten <= 0) throw new Error('Unable to advance knowledge fallback copy.')
+        written += step.bytesWritten
+      }
+    }
+    await destinationHandle.sync()
+    await destinationHandle.close()
+    destinationHandle = undefined
+    await sourceHandle.close()
+    sourceHandle = undefined
+    return true
+  } catch (copyError) {
+    if (sourceHandle !== undefined) {
+      try { await sourceHandle.close() } catch (closeError) { onCleanupError(closeError) }
+    }
+    if (destinationHandle !== undefined) {
+      try { await destinationHandle.close() } catch (closeError) { onCleanupError(closeError) }
+    }
+    try {
+      const partial = await lstat(destination)
+      if (partial.isFile() && !partial.isSymbolicLink()) await unlink(destination)
+    } catch (cleanupError) {
+      if (codeOf(cleanupError) !== 'ENOENT') onCleanupError(cleanupError)
+    }
+    throw copyError
+  }
 }
 
 function sameInode(first: BigIntStats, second: BigIntStats): boolean {
@@ -114,30 +197,41 @@ async function* uploadChunks(
 }
 
 async function sameOriginal(path: string, size: number, sha256: string, signal: AbortSignal): Promise<boolean> {
-  // Concurrent identical retries unlink their own staging hardlink, which updates the shared inode ctimeNs on Windows NTFS.
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  // Concurrent identical retries unlink their own staging hardlink (updating ctimeNs on Windows NTFS),
+  // and concurrent non-hardlink writers may still be flushing bytes right after EEXIST creation.
+  for (let attempt = 0; attempt <= DEDUP_VERIFY_RETRY_DELAYS_MS.length; attempt += 1) {
     signal.throwIfAborted()
-    const entry = await lstat(path, { bigint: true })
-    if (!entry.isFile() || entry.size !== BigInt(size)) return false
-    const source = await open(path, 'r')
     try {
-      const initial = await source.stat({ bigint: true })
-      if (!sameInode(initial, entry) || initial.size !== entry.size) return false
-      const hash = createHash('sha256')
-      const bytes = source.createReadStream({ autoClose: false, start: 0, end: size - 1, signal }) as AsyncIterable<Buffer>
-      for await (const chunk of bytes) {
-        hash.update(chunk)
+      const entry = await lstat(path, { bigint: true })
+      if (!entry.isFile() || entry.isSymbolicLink()) return false
+      if (entry.size === BigInt(size)) {
+        const source = await open(path, 'r')
+        try {
+          const initial = await source.stat({ bigint: true })
+          if (sameInode(initial, entry) && initial.size === entry.size) {
+            const hash = createHash('sha256')
+            const bytes = source.createReadStream({ autoClose: false, start: 0, end: size - 1, signal }) as AsyncIterable<Buffer>
+            for await (const chunk of bytes) {
+              hash.update(chunk)
+            }
+            const latest = await lstat(path, { bigint: true })
+            const contentStable = sameInode(latest, initial)
+              && latest.size === initial.size
+              && latest.mtimeNs === initial.mtimeNs
+              && hash.digest('hex') === sha256
+            if (contentStable && latest.ctimeNs === initial.ctimeNs) return true
+          }
+        } finally {
+          await source.close()
+        }
       }
-      const latest = await lstat(path, { bigint: true })
-      const contentStable = sameInode(latest, initial)
-        && latest.size === initial.size
-        && latest.mtimeNs === initial.mtimeNs
-        && hash.digest('hex') === sha256
-      if (!contentStable) return false
-      if (latest.ctimeNs === initial.ctimeNs) return true
-    } finally {
-      await source.close()
+    } catch (error) {
+      const code = codeOf(error)
+      if (code === undefined || !TRANSIENT_READ_RETRY_CODES.has(code)) throw error
     }
+    const delayMs = DEDUP_VERIFY_RETRY_DELAYS_MS[attempt]
+    if (delayMs === undefined) return false
+    await delayWithSignal(delayMs, signal)
   }
   return false
 }
@@ -229,12 +323,8 @@ export async function publishKnowledgeOriginal(root: string, maxFileBytes: numbe
       await validateWorkspace()
       await checkStorageDirectories(nestedDirectories)
     }
-    let created = false
-    try {
-      await link(staging, destination)
-      created = true
-    } catch (error) {
-      if (codeOf(error) !== 'EEXIST') throw error
+    const created = await linkOrExclusiveCopy(staging, destination, signal, reportIncomplete)
+    if (!created) {
       if (!await sameOriginal(destination, size, sha256, signal)) {
         throw new KnowledgeUploadError('knowledge/name-conflict', '工作区已有同名文件，请改名后重试。')
       }

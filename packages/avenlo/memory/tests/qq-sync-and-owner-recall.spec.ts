@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
@@ -753,5 +755,53 @@ describe('QQ SQLite sync, cross-process read-only reload, recallOwnerGlobal, and
     const normalCue = await seeder.recordUserCue(sid, 1, '我最喜欢喝燕麦拿铁，明天提醒我继续看方案')
     expect(normalCue).toBeDefined()
     expect(normalCue?.sessionId).toBe(sid)
+  })
+
+  it('skips recording desktop memory_cues for bridged QQ owner turns (origin: avenlo-qq-owner) while keeping desktop user turns', async () => {
+    class SimpleReplyAdapter extends LlmAdapter {
+      override async *stream(_request: GenerateOptions): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '好的。' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const { ctx, agent } = await mountMemoryPluginHarness('avenlo-qq-origin-cue-skip-')
+    ctx.llm.registerAdapter(['mock'], new SimpleReplyAdapter())
+
+    const readCues = (): Array<{ readonly id: string; readonly payload_json: string }> => ctx.avenloCoreDb.withRead((_db, prepare) => {
+      const hasTable = prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_cues'").get()
+      if (hasTable === undefined) return []
+      return prepare('SELECT id, payload_json FROM memory_cues ORDER BY rowid ASC').all() as Array<{ id: string; payload_json: string }>
+    }, [])
+
+    // 1. Bridged QQ owner message MUST NOT create desktop memory_cues rows
+    const qqBridgeSource: { readonly kind: 'user'; readonly origin: 'avenlo-qq-owner'; readonly qqMessageId: string } = {
+      kind: 'user',
+      origin: 'avenlo-qq-owner',
+      qqMessageId: 'qq-msg-cue-1',
+    }
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: '我最喜欢喝燕麦拿铁，明天提醒我继续看方案' }],
+      source: qqBridgeSource,
+    }))
+    await agent.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 120))
+    expect(readCues()).toHaveLength(0)
+
+    // 2. Genuine desktop human message MUST still record desktop memory_cues
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: '我平时写后端主要用 TypeScript 和 SQLite，下周提醒我复盘架构' }],
+      source: { kind: 'user', rpcId: 'desktop-rpc-cue-1' },
+    }))
+    await agent.whenIdle()
+    const deadline = Date.now() + 3_000
+    while (readCues().length === 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    const cues = readCues()
+    expect(cues).toHaveLength(1)
+    expect(cues[0]?.payload_json).toContain('TypeScript')
+    expect(cues[0]?.payload_json).not.toContain('燕麦拿铁')
   })
 })

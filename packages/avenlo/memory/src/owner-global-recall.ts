@@ -12,15 +12,27 @@ import type { MemoryRuntimeDb } from './runtime-db.ts'
 import type { MemoryCategory, MemoryId, MemoryPetDigestItem, MemoryRecord, MemoryView } from './types.ts'
 import { isRecordValidAtTime } from './validity.ts'
 
+/** 仅其他领域表推进 `data_version` 时用于刷新本实例探测水位的载荷。 */
+export interface CleanVersionRefreshPayload {
+  readonly sqliteDataVersion: number
+  readonly localWriteSeq: number
+  readonly tombstonesRev: number
+  readonly prospectiveRev: number
+}
+
 /** `StorePersistenceEngine` 跨进程水位线状态快照。 */
 export interface DiskSyncWatermarkState {
   readonly coreDb: AvenloCoreDbService
   readonly runtimeDb: MemoryRuntimeDb
   readonly commitSeq: number
   readonly docRev: number
+  readonly tombstonesRev?: number
+  readonly prospectiveRev?: number
   readonly sqliteDataVersion: number
+  readonly localWriteSeq?: number
   readonly lastMetaCommitSeq: number
   readonly lastModelIndexRevision: string
+  readonly onCleanVersionRefresh?: (wm: CleanVersionRefreshPayload) => void
 }
 
 /** `loadStaleDiskSyncSnapshot` 的最小返回载荷契约。 */
@@ -32,29 +44,53 @@ export interface SyncedDiskSnapshotLike {
   readonly recent?: RecentDocument
   readonly commitSeq: number
   readonly docRev: number
+  readonly tombstonesRev?: number
+  readonly prospectiveRev?: number
   readonly sqliteDataVersion: number
+  readonly localWriteSeq?: number
   readonly lastMetaCommitSeq: number
   readonly lastModelIndexRevision: string
 }
 
 /**
- * O(1) 检查 `avenlo-core.sqlite` 与派生 `runtimeDb` 的跨进程水位线是否领先当前内存视图。
- * 本实例写入后各水位线已同步推进，因此自写广播直接返回 `false` 避免重读与循环。
+ * O(1) 检查 `avenlo-core.sqlite` 与派生 `runtimeDb` 的跨进程水位线是否领先当前内存视图：
+ * - 若 `PRAGMA data_version` 与进程内 `localWriteSeq` 均未变化，O(1) 快跳免查 `memory_meta`；
+ * - 若仅其他领域表（如 `companion_kv` / `pet_leases`）推进 `data_version` 而 Memory 领域水位未变，
+ *   直接刷新 `sqliteDataVersion` 并返回 `false`，绝不触发 6 表全量重载或清空 `graphCache`。
  */
 export function hasStaleDiskWatermarks(
   state: DiskSyncWatermarkState,
   readOnly: boolean,
 ): boolean {
   if (state.coreDb.isClosed()) return false
-  const wm = readCoreMemoryWatermarks(state.coreDb)
+  const known = state.localWriteSeq !== undefined && state.tombstonesRev !== undefined && state.prospectiveRev !== undefined
+    ? {
+      commitSeq: state.commitSeq,
+      docRev: state.docRev,
+      tombstonesRev: state.tombstonesRev,
+      prospectiveRev: state.prospectiveRev,
+      sqliteDataVersion: state.sqliteDataVersion,
+      localWriteSeq: state.localWriteSeq,
+    }
+    : undefined
+  const wm = readCoreMemoryWatermarks(state.coreDb, known)
+  if (wm.fastSkipped === true) return false
   const dbSeqProbe = state.runtimeDb.tryGetMetaCommitSeq(!readOnly)
   const modelRevProbe = state.runtimeDb.tryGetModelIndexRevision(!readOnly)
-  const docStale = wm.docRev !== state.docRev
-    || (wm.sqliteDataVersion !== 0 && wm.sqliteDataVersion !== state.sqliteDataVersion)
-  return wm.commitSeq > state.commitSeq
+  const memoryDomainStale = wm.docRev !== state.docRev
+    || wm.commitSeq > state.commitSeq
     || (dbSeqProbe !== undefined && dbSeqProbe > state.lastMetaCommitSeq)
     || (modelRevProbe !== undefined && modelRevProbe !== state.lastModelIndexRevision)
-    || docStale
+  if (!memoryDomainStale) {
+    state.onCleanVersionRefresh?.({
+      sqliteDataVersion: wm.sqliteDataVersion,
+      localWriteSeq: wm.localWriteSeq,
+      tombstonesRev: wm.tombstonesRev,
+      prospectiveRev: wm.prospectiveRev,
+    })
+    return false
+  }
+  return true
 }
 
 /**
@@ -74,7 +110,10 @@ export function applySyncedDiskSnapshot(params: {
   readonly setWatermarks: (wm: {
     readonly commitSeq: number
     readonly docRev: number
+    readonly tombstonesRev?: number
+    readonly prospectiveRev?: number
     readonly sqliteDataVersion: number
+    readonly localWriteSeq?: number
     readonly lastMetaCommitSeq: number
     readonly lastModelIndexRevision: string
   }) => void
@@ -85,7 +124,19 @@ export function applySyncedDiskSnapshot(params: {
   readonly onPreserveBm25Change: (invalidateStableContext: boolean) => void
 }): boolean {
   const { outcome, prevMemories, prevPreferences, prevRecent } = params
-  if (!outcome.synced) return false
+  if (!outcome.synced) {
+    params.setWatermarks({
+      commitSeq: outcome.commitSeq,
+      docRev: outcome.docRev,
+      ...(outcome.tombstonesRev !== undefined ? { tombstonesRev: outcome.tombstonesRev } : {}),
+      ...(outcome.prospectiveRev !== undefined ? { prospectiveRev: outcome.prospectiveRev } : {}),
+      sqliteDataVersion: outcome.sqliteDataVersion,
+      ...(outcome.localWriteSeq !== undefined ? { localWriteSeq: outcome.localWriteSeq } : {}),
+      lastMetaCommitSeq: outcome.lastMetaCommitSeq,
+      lastModelIndexRevision: outcome.lastModelIndexRevision,
+    })
+    return false
+  }
   if (outcome.memories !== undefined) {
     params.setMemories(outcome.memories)
     params.trackForgottenRecords(outcome.memories.records)
@@ -95,7 +146,10 @@ export function applySyncedDiskSnapshot(params: {
   params.setWatermarks({
     commitSeq: outcome.commitSeq,
     docRev: outcome.docRev,
+    ...(outcome.tombstonesRev !== undefined ? { tombstonesRev: outcome.tombstonesRev } : {}),
+    ...(outcome.prospectiveRev !== undefined ? { prospectiveRev: outcome.prospectiveRev } : {}),
     sqliteDataVersion: outcome.sqliteDataVersion,
+    ...(outcome.localWriteSeq !== undefined ? { localWriteSeq: outcome.localWriteSeq } : {}),
     lastMetaCommitSeq: outcome.lastMetaCommitSeq,
     lastModelIndexRevision: outcome.lastModelIndexRevision,
   })

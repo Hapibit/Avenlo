@@ -5,6 +5,7 @@
  */
 
 import { reportKnowledgeUnexpectedFallback } from './events.ts'
+import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority } from './shared/utils.ts'
 import type {
   EmbeddingProbeRequest,
   EmbeddingProbeResult,
@@ -46,7 +47,6 @@ export const MAX_EMBEDDING_PROBE_TIMEOUT_MS = 8_000
 
 const MAX_ERROR_LENGTH = 200
 const LOOPBACK_HOSTS = new Set<string>(['localhost', '127.0.0.1', '[::1]'])
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/u
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -88,15 +88,6 @@ export function redactEmbeddingProbeSecrets(text: string, secret?: string): stri
     .trim()
   if (sanitized.length <= MAX_ERROR_LENGTH) return sanitized
   return `${sanitized.slice(0, MAX_ERROR_LENGTH - 1)}…`
-}
-
-function hasCanonicalLoopbackAuthority(rawUrl: string): boolean {
-  const schemeSep = rawUrl.indexOf('://')
-  if (schemeSep < 0) return false
-  const rest = rawUrl.slice(schemeSep + 3)
-  const authorityEnd = rest.search(/[/?#]/u)
-  const authority = (authorityEnd < 0 ? rest : rest.slice(0, authorityEnd)).toLowerCase()
-  return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/u.test(authority)
 }
 
 /**

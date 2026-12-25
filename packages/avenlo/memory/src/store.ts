@@ -24,17 +24,17 @@ import { buildPetDigestSnapshot, formatDueStudyContext, formatRecentContextText,
 import { StoreContextCoordinator, type StoreContextDeps } from './store-cue.ts'
 import { boundedText, resolveEvolution, uniqueIds, validPreferenceUpdate } from './store-evolution.ts'
 import { applyPedagogyTransferCheckInStore, executeResolveConflictPairInStore, inspectStoreHealth, listStoreDueStudyReviews, runStoreDreamHygiene, stageAutonomousRecoveryDraftInStore, stagePedagogyTransferDraftInStore, SubagentSettlementCoordinator, verifyMemoryLedger } from './store-health.ts'
-import { executeStoreRecordMatchedUsage } from './store-usage-promotion.ts'
+import { executeShortTermPromotionOnFeedback, executeStoreRecordMatchedUsage } from './store-usage-promotion.ts'
 import {
   applyCausalRollbackInDocument, applyMoveOrPromoteInDocument, applyProposeInDocument, applyStudyReviewInDocument,
   applyUndoInDocument, type CausalRollbackOutcome, MemoryReviewRegistry, OwnerPlanRegistry,
 } from './store-lifecycle.ts'
-import { buildConsolidationContext, buildEmbeddingOverviewFields, buildOwnerOverview, buildSessionOverview, buildVisibleEvolutions, cachedOverviewBuild, findAffectedDerivedForDraft, rankCrossWorkspaceRecords, sortApprovedByPriority, validateOverviewParams } from './store-overview.ts'
+import { buildConsolidationContext, buildEmbeddingOverviewFields, buildOwnerOverview, buildSessionOverview, buildVisibleEvolutions, cachedOverviewBuild, findAffectedDerivedForDraft, rankCrossWorkspaceRecords, sortApprovedByPriority, validateOverviewParams, type CrossWorkspaceRecallHit } from './store-overview.ts'
 import { StorePersistenceEngine } from './store-persistence.ts'
 import type { MemoryV3Companion } from './v3-companion.ts'
 import {
   ConsolidationFlightRegistry, type DreamHygieneOptions, isRecentNoteVisibleInView,
-  type MoveOrPromoteUpdate, RECENT_HARD_BYTES, type RememberWriteOptions, resolveScopedView,
+  type MoveOrPromoteUpdate, type ProposeWriteOptions, RECENT_HARD_BYTES, type RememberWriteOptions, resolveScopedView,
   RevisionObserverHub, SessionPolicyRegistry, validateProposalWriteInputs, WorkspaceLivenessCoordinator,
 } from './store-policy.ts'
 import { type BM25CacheStats } from './store-recall.ts'
@@ -274,33 +274,33 @@ export class MemoryStore {
   /** 写入待审草稿，不使其可检索也不生成近期要点。 */
   async propose(
     input: MemoryProposal, signal?: AbortSignal, view?: MemoryView, verifiedSourceText?: string,
-    confirmed = false, expectedTargets?: readonly MemoryId[],
-    options?: {
-      deferSensitiveConfirmation?: boolean
-      draftReason?: MemoryDraft['draftReason']
-      conflictPeerIds?: readonly MemoryId[]
-      beforeCommit?: () => void
-      writeGate?: WriteGateSnapshot
-    },
+    confirmed = false, expectedTargets?: readonly MemoryId[], options?: ProposeWriteOptions,
   ): Promise<MemoryDraft> {
     const resolvedScope = input.scope ?? { kind: 'global' as const }
-    if (!confirmed && input.source.kind !== 'owner-ui' && this.v3.isTombstoned(input.text, resolvedScope, view ? { sessionId: String(view.sessionId), ...(view.workspaceId ? { workspaceId: String(view.workspaceId) } : {}) } : undefined)) {
-      throw new Error('memory: 草稿内容命中遗忘墓碑，禁止自动或隐式复活。')
+    const checkTombstone = (target?: MemoryView): void => {
+      if (confirmed || input.source.kind === 'owner-ui') return
+      const scopeHint = target === undefined
+        ? undefined
+        : { sessionId: String(target.sessionId), ...(target.workspaceId ? { workspaceId: String(target.workspaceId) } : {}) }
+      if (this.v3.isTombstoned(input.text, resolvedScope, scopeHint)) {
+        throw new Error('memory: 草稿内容命中遗忘墓碑，禁止自动或隐式复活。')
+      }
     }
+    checkTombstone(view)
     const workspaceRoot = this.resolveWorkspaceRoot(input.scope?.kind === 'workspace' ? input.scope.workspaceId : view?.workspaceId)
     validateProposalWriteInputs({
       input, requireSensitiveConfirmation: true, confirmed,
-      deferSensitiveConfirmation: options?.deferSensitiveConfirmation === true,
-      ...pickDefined({ verifiedSourceText, workspaceRoot }),
+      deferSensitiveConfirmation: options?.deferSensitiveConfirmation === true, ...pickDefined({ verifiedSourceText, workspaceRoot }),
     })
     const syncConflictPeers = options?.draftReason === 'conflict' || (options?.conflictPeerIds?.length ?? 0) > 0
-    const change = (document: MemoryDocument) => applyProposeInDocument({
-      document, input,
-      ...pickDefined({
-        resolvedView: this.resolveOpt(view), expectedTargets, draftReason: options?.draftReason,
-        conflictPeerIds: options?.conflictPeerIds, workspaceRoot,
-      }),
-    })
+    const change = (document: MemoryDocument) => {
+      const resolvedView = this.resolveOpt(view)
+      checkTombstone(resolvedView)
+      const extra = pickDefined({
+        resolvedView, expectedTargets, draftReason: options?.draftReason, conflictPeerIds: options?.conflictPeerIds, workspaceRoot,
+      })
+      return applyProposeInDocument({ document, input, ...extra })
+    }
     return syncConflictPeers
       ? this.persistence.mutate(change, signal, options?.beforeCommit, undefined, pickDefined({ writeGate: options?.writeGate }))
       : this.mutateDraftOnly(change, signal, options?.beforeCommit, options?.writeGate)
@@ -431,20 +431,26 @@ export class MemoryStore {
     })
   }
 
+  /** 在 `turn/end` 正向效用反馈后，将已达复用阈值的短期记忆原子晋升为 `long_term`。 */
+  promoteShortTermOnFeedback(ids: readonly MemoryId[], signal?: AbortSignal): Promise<number> {
+    return executeShortTermPromotionOnFeedback({
+      ids, recordById: this.persistence.recordById, usageTracker: this.usageTracker,
+      mutate: (fn, sig) => this.persistence.mutate(fn, sig),
+      notifyRevision: () => { this.persistence.notifyRevision() }, ...pickDefined({ signal }),
+    })
+  }
   /** 仅对最终返回给模型的召回条目记录使用统计，并在达阈值时统一晋升短期记忆为长期记忆。 */
   async recordMatchedUsage(
     ids: readonly MemoryId[], view: MemoryView, signal?: AbortSignal, options?: { readonly skipShortTermPromotion?: boolean },
   ): Promise<MemoryRecord[]> {
+    const skipShortTermPromotion = options?.skipShortTermPromotion
     return executeStoreRecordMatchedUsage({
       ids, currentView: this.resolve(view), document: this.memories, recordById: this.persistence.recordById,
-      usageTracker: this.usageTracker, runtimeDb: this.runtimeDb,
-      mutate: (fn, sig) => this.persistence.mutate(fn, sig),
+      usageTracker: this.usageTracker, runtimeDb: this.runtimeDb, mutate: (fn, sig) => this.persistence.mutate(fn, sig),
       commitLegacyUsageWrite: (sel, sig, ts, opts) => this.persistence.commitLegacyUsageWrite(sel, sig, ts, opts),
-      notifyRevision: () => { this.persistence.notifyRevision() },
-      ...pickDefined({ signal, skipShortTermPromotion: options?.skipShortTermPromotion }),
+      notifyRevision: () => { this.persistence.notifyRevision() }, ...pickDefined({ signal, skipShortTermPromotion }),
     })
   }
-
   /** 模型召回并在同次操作内更新使用统计。 */
   async recall(query: string, view: MemoryView, category?: MemoryCategory, limit = 5, signal?: AbortSignal): Promise<MemoryRecord[]> {
     return (await this.recallDetailed(query, view, category, limit, signal)).records
@@ -957,9 +963,7 @@ export class MemoryStore {
   /** 同步只读跨进程水位线检查与刷新（无变更时 O(1) 返回 `false`）。 */
   syncIfStaleOnDiskSyncReadOnly(): boolean { return this.persistence.syncIfStaleOnDiskSyncReadOnly() }
   /** 跨进程水位线检查并在磁盘领先时同步内存快照。 */
-  async syncIfStaleOnDisk(options?: { readonly readOnly?: boolean }): Promise<boolean> {
-    return this.persistence.syncIfStaleOnDisk(options)
-  }
+  async syncIfStaleOnDisk(opts?: { readonly readOnly?: boolean }): Promise<boolean> { return this.persistence.syncIfStaleOnDisk(opts) }
 
   /** 跨 60 天版本级前向因果闭包回滚并恢复旧版本。 */
   async rollbackCausalClosure(targetTxIdOrRecordId: string, view?: MemoryView, signal?: AbortSignal): Promise<CausalRollbackOutcome> {
@@ -1051,9 +1055,7 @@ export class MemoryStore {
   /** 子代理向隔离提案箱追加候选。 */
   enqueueSubagentProposal(record: Omit<SubagentProposalRecord, 'status'>): boolean { return this.runtimeDb.enqueueSubagentProposal(record) }
   /** 列出主会话待结算的子代理提案。 */
-  listPendingSubagentProposals(rootSessionId: string): SubagentProposalRecord[] {
-    return this.runtimeDb.listPendingSubagentProposals(rootSessionId)
-  }
+  listPendingSubagentProposals(rootId: string): SubagentProposalRecord[] { return this.runtimeDb.listPendingSubagentProposals(rootId) }
   /** 忽略当前根会话全部待处理提案（标记 rejected）。 */
   dismissSubagentProposals(rootSessionId: string): number {
     const pending = this.runtimeDb.listPendingSubagentProposals(rootSessionId)
@@ -1061,7 +1063,6 @@ export class MemoryStore {
     if (pending.length > 0) this.persistence.notifyRevision()
     return pending.length
   }
-
   /** 主代理 Lead-Gate 确定性结算器（SWMR + multi-CaMeL + Abstain 矛盾弃权）。 */
   async settleSubagentProposals(
     rootSessionId: SessionId, view: MemoryView, signal?: AbortSignal,
@@ -1075,11 +1076,8 @@ export class MemoryStore {
         this.remember(proposal, resolvedView, signal, { approval: 'lead-gate', verifiedSourceText: sourceText, baseCommitSeq }),
     })
   }
-
   /** 显式按需跨工作区只读检索。 */
-  recallCrossWorkspace(
-    query: string, view: MemoryView, limit = 5,
-  ): { readonly record: MemoryRecord; readonly sourceWorkspaceId: string }[] {
+  recallCrossWorkspace(query: string, view: MemoryView, limit = 5): CrossWorkspaceRecallHit[] {
     return rankCrossWorkspaceRecords({
       memories: this.memories, query, resolvedView: this.resolve(view), tokensFor: item => this.recallEngine.tokensFor(item), limit,
     })

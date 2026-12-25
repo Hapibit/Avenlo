@@ -24,6 +24,13 @@ describe('knowledge vs long-term memory boundary deduplication guidance', () => 
       const dispose = registerKnowledgeTools(agent, {} as never, lifetime.signal, backend)
       const searchDesc = agent.ctx.tools.get('avenlo_kb_search', agent)?.description ?? ''
       const readDesc = agent.ctx.tools.get('avenlo_kb_read', agent)?.description ?? ''
+      const outlineDesc = agent.ctx.tools.get('avenlo_kb_outline', agent)?.description ?? ''
+      for (const desc of [searchDesc, readDesc, outlineDesc]) {
+        expect(desc).toContain('PDF/Office/资料库文档')
+        expect(desc).toContain('grep/read')
+        expect(desc).toContain('avenlo_memory_search')
+        expect(desc).toContain('web_search')
+      }
       expect(searchDesc).toContain('avenlo_memory_remember')
       expect(readDesc).toContain('avenlo_memory_remember')
       dispose()

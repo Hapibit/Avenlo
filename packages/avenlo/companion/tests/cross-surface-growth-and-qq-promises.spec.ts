@@ -4,16 +4,20 @@ import { join, resolve, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import PluginState from '@deepseek-ai/dsh-plugin-state'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { PeerId, Principal, RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import { TestSessionQueryEngine } from '../../../session-query/session-query/tests/test-service.ts'
+import { closeCoreDb } from '../../memory/src/core-db.ts'
+import { MemoryTombstoneStore } from '../../memory/src/tombstone-abstention.ts'
 import { projectLifeForModel } from '../src/context.ts'
 import { closeAllCompanionCoreDbs, openCompanionCoreDb } from '../src/core-db-client.ts'
+import { extractSnippetsFromEvents } from '../src/cross-surface-growth-material.ts'
+import { readDailyCrossSurfaceDigest } from '../src/daily-cross-surface-digest.ts'
 import * as companion from '../src/index.ts'
-import { isCompanionPromiseVisible } from '../src/shared.ts'
+import { isCompanionPromiseVisible, isSafeRoleText } from '../src/shared.ts'
 import { CompanionStore } from '../src/store.ts'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -152,6 +156,19 @@ class SimpleChatAdapter extends LlmAdapter {
   }
 }
 
+class EchoChatAdapter extends LlmAdapter {
+  override async * stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+    const promptText = [...request.messages]
+      .reverse()
+      .filter(m => m.role === 'user')
+      .map(m => m.content.map(block => (block.type === 'text' ? block.text : '')).join(' ').trim())
+      .find(text => text.length > 0 && !text.startsWith('Current runtime context')) ?? ''
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: `回复:${promptText}` } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
 function mockPrepareCallReturningJson(ctx: Context, getResponse: (prompt: string) => Record<string, unknown>) {
   const capturedPrompts: string[] = []
   const spy = vi.spyOn(ctx.llm, 'prepareCall').mockImplementation((async () => ({
@@ -243,6 +260,7 @@ describe('P1: QQ owner DM promises are visible across all surfaces (new writes &
     const newItem = overview.promises.find(item => item.text === '新 QQ 约定：明天下午一起看发布复盘')
     const legacyItem = overview.promises.find(item => item.id === 'p-legacy-qq')
     expect(newItem).toMatchObject({ source: 'qq_owner_dm', conversation: '', status: 'pending' })
+    expect(newItem!.dueAt).toBeGreaterThan(now)
     expect(legacyItem).toMatchObject({ source: 'avenlo-qq:owner_main', conversation: 'avenlo-qq:owner_main' })
 
     // 1. Visibility helper: visible globally (undefined) AND in any Honeycomb desktop session
@@ -251,13 +269,16 @@ describe('P1: QQ owner DM promises are visible across all surfaces (new writes &
     expect(isCompanionPromiseVisible(legacyItem!)).toBe(true)
     expect(isCompanionPromiseVisible(legacyItem!, 'honeycomb-root-1')).toBe(true)
 
-    // 2. Ambient / Desktop Pet view: BOTH new and legacy QQ promises are visible (while other desktop session promise is hidden)
+    // 2. Ambient / Desktop Pet view: today shows undated legacy QQ promise (hides other desktop session),
+    //    and tomorrow's ambient surfaces the inferred-tomorrow QQ promise!
     const petAmbient = owner.ambientOverview(makeSignal())
-    expect(petAmbient.duePromises.map(p => p.text)).toEqual(expect.arrayContaining([
+    expect(petAmbient.duePromises.map(p => p.text)).toContain('旧库 QQ 约定：周末一起整理照片')
+    expect(petAmbient.duePromises.some(p => p.text.includes('仅限其他桌面会话'))).toBe(false)
+    const tomorrowAmbient = ctx.avenloCompanion.ambientNow(undefined, now + 86_400_000)
+    expect(tomorrowAmbient.duePromises.map(p => p.text)).toEqual(expect.arrayContaining([
       '旧库 QQ 约定：周末一起整理照片',
       '新 QQ 约定：明天下午一起看发布复盘',
     ]))
-    expect(petAmbient.duePromises.some(p => p.text.includes('仅限其他桌面会话'))).toBe(false)
 
     // 3. Honeycomb model context (`projectLifeForModel`): BOTH new and legacy QQ promises visible; other/forged remain blocked
     const withForged = {
@@ -535,6 +556,7 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
 
     const updatedEvents: string[] = []
     ctx.on('avenlo/companion-updated', (detail) => { updatedEvents.push(detail.kind) }, { global: true })
+    const usageSpy = vi.spyOn(ctx.avenloAttentionArbiter, 'recordBackgroundLlmUsage')
 
     // Spy on ephemeral / prepareCall to capture auto-evolution LLM call
     const autoJson = JSON.stringify({
@@ -553,6 +575,10 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
 
     await waitForCondition(() => owner.persona(makeSignal()).growth.length === 1)
     expect(ephemSpy).toHaveBeenCalledTimes(1)
+    expect(usageSpy).toHaveBeenCalledTimes(1)
+    expect(usageSpy.mock.calls[0]?.[0]).toBeGreaterThan(0)
+    expect(ctx.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(1)
+    expect(ctx.avenloAttentionArbiter.getBackgroundLlmBudget().usedTokens).toBeGreaterThan(0)
     const afterAuto = owner.persona(makeSignal())
     expect(afterAuto.growthTurnsSinceLastEvolve).toBe(0)
     expect(typeof afterAuto.growthLastEvolvedAt).toBe('number')
@@ -580,5 +606,709 @@ describe('Feature + P2: Cross-surface global growth evolution & auto-evolution b
     await waitForCondition(() => (owner.persona(makeSignal()).growthTurnsSinceLastEvolve ?? 0) === 10)
     await new Promise(resolve => setTimeout(resolve, 100))
     expect(ephemSpy).not.toHaveBeenCalled()
+  })
+
+  it('prevents non-human generation, growth-evolution, skydiveContinuation, and QQ-bridged assistant monologues from leaking into live or cold-read snippets', async () => {
+    // 1. Direct cold-read `extractSnippetsFromEvents` verification (including interleaved runtime-context)
+    const skydiveSource: { readonly kind: 'user'; readonly skydiveContinuation: true } = {
+      kind: 'user',
+      skydiveContinuation: true,
+    }
+    const qqBridgeSource: { readonly kind: 'user'; readonly origin: 'avenlo-qq-owner'; readonly qqMessageId: string } = {
+      kind: 'user',
+      origin: 'avenlo-qq-owner',
+      qqMessageId: 'qq-msg-cold-1',
+    }
+    const baseTime = Date.now()
+    const makeAsst = (text: string) => createAssistantMessage({
+      content: [{ type: 'text', text }],
+      source: { provider: 'mock', model: 'mock' },
+    })
+    const events: SessionEvent[] = [
+      { type: 'turn/start', seq: SessionSeq(0), time: baseTime, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: SessionSeq(1),
+        time: baseTime + 1,
+        surfaceOp: 'append',
+        data: createUserMessage({ content: [{ type: 'text', text: '桌面真实需求：整理本周发布清单' }], source: { kind: 'user' } }),
+      },
+      {
+        type: 'user/message',
+        seq: SessionSeq(2),
+        time: baseTime + 2,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text: 'Runtime snapshot: 15:00' }],
+          source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'time', text: '15:00' }] },
+        }),
+      },
+      {
+        type: 'assistant/message',
+        seq: SessionSeq(3),
+        time: baseTime + 3,
+        surfaceOp: 'append',
+        data: { turn: 1, step: 1, message: makeAsst('好的，先列核心发布检查项。'), stream: [] },
+      },
+      { type: 'turn/end', seq: SessionSeq(4), time: baseTime + 4, data: { turn: 1, reason: { kind: 'completed' } } },
+      // Non-human generation turn
+      { type: 'turn/start', seq: SessionSeq(5), time: baseTime + 5, data: { turn: 2 } },
+      {
+        type: 'user/message',
+        seq: SessionSeq(6),
+        time: baseTime + 6,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text: '后台日记生成指令' }],
+          source: { kind: 'avenlo-companion-generation', requestId: 'req-gen-1', purpose: 'generation' },
+        }),
+      },
+      {
+        type: 'assistant/message',
+        seq: SessionSeq(7),
+        time: baseTime + 7,
+        surfaceOp: 'append',
+        data: { turn: 2, step: 1, message: makeAsst('COLD_GEN_MONOLOGUE_LEAK'), stream: [] },
+      },
+      { type: 'turn/end', seq: SessionSeq(8), time: baseTime + 8, data: { turn: 2, reason: { kind: 'completed' } } },
+      // Non-human growth-evolution turn
+      {
+        type: 'user/message',
+        seq: SessionSeq(9),
+        time: baseTime + 9,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text: '成长演化系统指令' }],
+          source: { kind: 'avenlo-companion-generation', requestId: 'req-evo-1', purpose: 'growth-evolution' },
+        }),
+      },
+      {
+        type: 'assistant/message',
+        seq: SessionSeq(10),
+        time: baseTime + 10,
+        surfaceOp: 'append',
+        data: { turn: 3, step: 1, message: makeAsst('COLD_EVO_MONOLOGUE_LEAK'), stream: [] },
+      },
+      { type: 'turn/end', seq: SessionSeq(11), time: baseTime + 11, data: { turn: 3, reason: { kind: 'completed' } } },
+      // Skydive continuation turn
+      {
+        type: 'user/message',
+        seq: SessionSeq(12),
+        time: baseTime + 12,
+        surfaceOp: 'append',
+        data: createUserMessage({ content: [{ type: 'text', text: 'COLD_SKYDIVE_CONT' }], source: skydiveSource }),
+      },
+      {
+        type: 'assistant/message',
+        seq: SessionSeq(13),
+        time: baseTime + 13,
+        surfaceOp: 'append',
+        data: { turn: 4, step: 1, message: makeAsst('COLD_SKYDIVE_ASST_LEAK'), stream: [] },
+      },
+      { type: 'turn/end', seq: SessionSeq(14), time: baseTime + 14, data: { turn: 4, reason: { kind: 'completed' } } },
+      // QQ-bridged desktop turn (already read cleanly from qq_chat_messages)
+      {
+        type: 'user/message',
+        seq: SessionSeq(15),
+        time: baseTime + 15,
+        surfaceOp: 'append',
+        data: createUserMessage({ content: [{ type: 'text', text: 'COLD_QQ_BRIDGE_PROMPT' }], source: qqBridgeSource }),
+      },
+      {
+        type: 'assistant/message',
+        seq: SessionSeq(16),
+        time: baseTime + 16,
+        surfaceOp: 'append',
+        data: { turn: 5, step: 1, message: makeAsst('COLD_QQ_BRIDGE_ASST_LEAK'), stream: [] },
+      },
+      { type: 'turn/end', seq: SessionSeq(17), time: baseTime + 17, data: { turn: 5, reason: { kind: 'completed' } } },
+    ]
+
+    expect(extractSnippetsFromEvents(events)).toEqual([
+      '主人: 桌面真实需求：整理本周发布清单',
+      '我: 好的，先列核心发布检查项。',
+    ])
+
+    // 2. Live coordinator: recentDesktopBuckets, turn counting, arbiter usage, and metadata-only audit log
+    const home = await makeTempHome('avenlo-growth-echo-guard-')
+    vi.stubEnv('DSH_HOME', home)
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(TestSessionQueryEngine)
+    await ctx.plugin(PluginState)
+    await ctx.plugin(companion)
+    ctx.llm.registerAdapter(['mock'], new EchoChatAdapter())
+    provideDefaultModel(ctx)
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const root = await loop.create(SessionId('desktop-echo-root'), { provider: 'mock', model: 'mock' })
+    const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
+    await owner.setGlobalGrowthAutoEvolution(false, 50, makeSignal())
+
+    const runTurn = async (text: string, source: Parameters<typeof createUserMessage>[0]['source']): Promise<void> => {
+      root.followup(createUserMessage({ content: [{ type: 'text', text }], source }))
+      await root.whenIdle()
+    }
+
+    await runTurn('LIVE_HUMAN_DESKTOP_PROMPT', { kind: 'user' })
+    await runTurn('LIVE_GEN_MONOLOGUE_PROMPT', {
+      kind: 'avenlo-companion-generation',
+      requestId: 'live-gen-1',
+      purpose: 'generation',
+    })
+    await runTurn('LIVE_EVO_MONOLOGUE_PROMPT', {
+      kind: 'avenlo-companion-generation',
+      requestId: 'live-evo-1',
+      purpose: 'growth-evolution',
+    })
+    await runTurn('LIVE_SKYDIVE_CONT_PROMPT', skydiveSource)
+    await runTurn('LIVE_QQ_BRIDGE_PROMPT', qqBridgeSource)
+
+    // Only the single genuine desktop human turn increments the desktop turn counter
+    await waitForCondition(() => owner.persona(makeSignal()).growthTurnsSinceLastEvolve === 1)
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(owner.persona(makeSignal()).growthTurnsSinceLastEvolve).toBe(1)
+
+    const capturedPrompts: string[] = []
+    vi.spyOn(root, 'tryGenerateEphemeral').mockImplementation(async (input) => {
+      capturedPrompts.push(input.prompt)
+      return {
+        kind: 'text',
+        text: JSON.stringify({
+          traits: [{ text: '梳理发布清单时先给关键核对项再按追问展开', layer: 'trait', stream: 'subjective_insight' }],
+          summary: '提炼桌面协作表达习惯',
+        }),
+      }
+    })
+    const usageSpy = vi.spyOn(ctx.avenloAttentionArbiter, 'recordBackgroundLlmUsage')
+    const infoSpy = vi.spyOn(ctx.logger, 'info')
+
+    const res = await owner.requestGlobalGrowthEvolution(makeSignal())
+    expect(res.added).toBe(1)
+    expect(capturedPrompts).toHaveLength(1)
+    const prompt = capturedPrompts[0] ?? ''
+    expect(prompt).toContain('主人: LIVE_HUMAN_DESKTOP_PROMPT')
+    expect(prompt).toContain('我: 回复:LIVE_HUMAN_DESKTOP_PROMPT')
+    expect(prompt).not.toContain('LIVE_GEN_MONOLOGUE_PROMPT')
+    expect(prompt).not.toContain('LIVE_EVO_MONOLOGUE_PROMPT')
+    expect(prompt).not.toContain('LIVE_SKYDIVE_CONT_PROMPT')
+    expect(prompt).not.toContain('LIVE_QQ_BRIDGE_PROMPT')
+
+    // Manual trigger does NOT drain background AttentionArbiter budget, and still emits metadata-only audit line (zero private text)
+    expect(usageSpy).not.toHaveBeenCalled()
+    expect(ctx.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(0)
+    const auditCall = infoSpy.mock.calls.find(args => typeof args[0] === 'string' && args[0].includes('cross-surface growth evolution completed'))
+    expect(auditCall).toBeDefined()
+    expect(auditCall?.slice(1)).toEqual(['manual', '电脑全局相处', 0, 0, 2, 1])
+    const serializedAudit = JSON.stringify(auditCall)
+    expect(serializedAudit).not.toContain('LIVE_HUMAN_DESKTOP_PROMPT')
+    expect(serializedAudit).not.toContain('梳理发布清单')
+  })
+
+  it('P1-1a: blocks auto cross-surface growth when AttentionArbiter denies (budget exhausted or reasoning model), while preserving manual trigger', async () => {
+    const home = await makeTempHome('avenlo-growth-permit-gate-')
+    vi.stubEnv('DSH_HOME', home)
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+
+    const ctx = new Context()
+    const sharedCoreDb = openCompanionCoreDb(dbPath)
+    cleanups.push(async () => {
+      await ctx.fiber.dispose()
+      sharedCoreDb.close()
+    })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(PluginState)
+    ctx.reflect.provide('avenloCoreDb', sharedCoreDb)
+    await ctx.plugin(companion)
+    ctx.llm.registerAdapter(['mock'], new SimpleChatAdapter())
+    provideDefaultModel(ctx, 'mock', 'mock')
+
+    const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
+    await owner.setGlobalGrowthAutoEvolution(true, 10, makeSignal())
+
+    const { spy: prepareSpy } = mockPrepareCallReturningJson(ctx, () => ({
+      traits: [{ text: '处理任务时先确认核心目标再分步推进', layer: 'trait', stream: 'subjective_insight' }],
+      summary: '手动演化提炼协作节奏',
+    }))
+    const warnSpy = vi.spyOn(ctx.logger, 'warn')
+    const permitSpy = vi.spyOn(ctx.avenloAttentionArbiter, 'acquireBackgroundLlmPermit')
+
+    // Case 1: Exhaust daily background call budget (12 calls) -> auto evolution MUST be denied without LLM dispatch
+    const now = Date.now()
+    for (let i = 0; i < 12; i += 1) {
+      ctx.avenloAttentionArbiter.recordBackgroundLlmUsage(100, now)
+    }
+    seedQqAndMemoriesTables(dbPath, {
+      verifiedOwner: true,
+      qqMessages: Array.from({ length: 10 }, (_, idx) => ({
+        direction: 'in' as const,
+        text: `预算耗尽期 QQ 私聊第 ${idx + 1} 条：一起核对计划`,
+        createdAt: now + idx * 1_000,
+      })),
+    })
+    sharedCoreDb.notifyDomainChanged('qq', { kind: 'chat' })
+    await waitForCondition(() => warnSpy.mock.calls.some(args => String(args[1] ?? '').includes('daily_call_budget_exceeded')))
+    expect(permitSpy).toHaveBeenCalled()
+    expect(prepareSpy).not.toHaveBeenCalled()
+    expect(owner.persona(makeSignal()).growthTurnsSinceLastEvolve).toBe(10)
+    expect(ctx.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(12)
+
+    // Manual trigger STILL works as user-initiated WITHOUT draining background budget or evicting live background reservations
+    const manualRes = await owner.requestGlobalGrowthEvolution(makeSignal())
+    expect(manualRes.added).toBe(1)
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(ctx.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(12)
+
+    // Case 2: Mandatory reasoning model metadata -> auto evolution MUST be blocked fail-closed
+    const home2 = await makeTempHome('avenlo-growth-permit-reasoning-')
+    vi.stubEnv('DSH_HOME', home2)
+    const dbPath2 = join(home2, 'avenlo', 'avenlo-core.sqlite')
+    const ctx2 = new Context()
+    const sharedCoreDb2 = openCompanionCoreDb(dbPath2)
+    cleanups.push(async () => {
+      await ctx2.fiber.dispose()
+      sharedCoreDb2.close()
+    })
+    await mountAgentLoopTestDependencies(ctx2, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx2.plugin(PluginState)
+    ctx2.reflect.provide('avenloCoreDb', sharedCoreDb2)
+    await ctx2.plugin(companion)
+    ctx2.llm.registerAdapter(['mock'], new SimpleChatAdapter())
+    provideDefaultModel(ctx2, 'mock', 'opaque-reasoning-model')
+    vi.spyOn(ctx2.llm, 'resolveModelInfo').mockResolvedValue({
+      id: 'opaque-reasoning-model',
+      reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+    } as never)
+
+    const owner2 = asPrincipal(ctx2, { kind: 'owner' }).avenloCompanionUi
+    await owner2.setGlobalGrowthAutoEvolution(true, 10, makeSignal())
+    const { spy: prepareSpy2 } = mockPrepareCallReturningJson(ctx2, () => ({ traits: [] }))
+    const warnSpy2 = vi.spyOn(ctx2.logger, 'warn')
+    seedQqAndMemoriesTables(dbPath2, {
+      verifiedOwner: true,
+      qqMessages: Array.from({ length: 10 }, (_, idx) => ({
+        direction: 'in' as const,
+        text: `推理模型测试 QQ 私聊第 ${idx + 1} 条：整理需求`,
+        createdAt: now + idx * 1_000,
+      })),
+    })
+    sharedCoreDb2.notifyDomainChanged('qq', { kind: 'chat' })
+    await waitForCondition(() => warnSpy2.mock.calls.some(args => String(args[1] ?? '').includes('reasoning_model_blocked')))
+    expect(prepareSpy2).not.toHaveBeenCalled()
+    expect(owner2.persona(makeSignal()).growthTurnsSinceLastEvolve).toBe(10)
+    expect(ctx2.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(0)
+  })
+
+  it('P1-1b: manual evolveGlobal never drains budget or evicts live reservations, while auto evolution bills in finally on MAX_TOKENS_TRUNCATED and JSON parse failure', async () => {
+    const now = Date.now()
+
+    // 1. Manual evolveGlobal while another background task holds a live reservation MUST NOT bill or evict it
+    const homeManual = await makeTempHome('avenlo-growth-manual-no-drain-')
+    vi.stubEnv('DSH_HOME', homeManual)
+    const dbPathManual = join(homeManual, 'avenlo', 'avenlo-core.sqlite')
+    const ctxManual = new Context()
+    cleanups.push(() => ctxManual.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctxManual, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctxManual.plugin(PluginState)
+    await ctxManual.plugin(companion)
+    provideDefaultModel(ctxManual)
+    seedQqAndMemoriesTables(dbPathManual, {
+      verifiedOwner: true,
+      qqMessages: [{ direction: 'in', text: '晚上写代码喜欢直接看结论', createdAt: now }],
+    })
+    const livePermit = ctxManual.avenloAttentionArbiter.acquireBackgroundLlmPermit({
+      kind: 'companion-life',
+      modelId: 'mock',
+      estimatedTokens: 1_500,
+      nowMs: now,
+    })
+    expect(livePermit.allowed).toBe(true)
+    const manualUsageSpy = vi.spyOn(ctxManual.avenloAttentionArbiter, 'recordBackgroundLlmUsage')
+    const manualReleaseSpy = vi.spyOn(ctxManual.avenloAttentionArbiter, 'releaseBackgroundLlmPermit')
+    mockPrepareCallReturningJson(ctxManual, () => ({
+      traits: [{ text: '写代码时先直接给出核心结论再补细节', layer: 'trait', stream: 'subjective_insight' }],
+      summary: '手动演化完成',
+    }))
+    const ownerManual = asPrincipal(ctxManual, { kind: 'owner' }).avenloCompanionUi
+    const manualOutcome = await ownerManual.requestGlobalGrowthEvolution(makeSignal())
+    expect(manualOutcome.added).toBe(1)
+    expect(manualUsageSpy).not.toHaveBeenCalled()
+    expect(manualReleaseSpy).not.toHaveBeenCalled()
+    expect(ctxManual.avenloAttentionArbiter.getBackgroundLlmBudget(now)).toMatchObject({ usedCalls: 1, usedTokens: 1_500 })
+    expect(ctxManual.avenloAttentionArbiter.releaseBackgroundLlmPermit?.(livePermit.reservationId!, now)).toBe(true)
+
+    // 2. Auto evolution truncated stream (2048/4096 budgets hit max-tokens) STILL bills in finally and clears reservation
+    const homeTrunc = await makeTempHome('avenlo-growth-failed-billing-trunc-')
+    vi.stubEnv('DSH_HOME', homeTrunc)
+    const dbPathTrunc = join(homeTrunc, 'avenlo', 'avenlo-core.sqlite')
+    const ctxTrunc = new Context()
+    const coreDbTrunc = openCompanionCoreDb(dbPathTrunc)
+    cleanups.push(async () => {
+      await ctxTrunc.fiber.dispose()
+      coreDbTrunc.close()
+    })
+    await mountAgentLoopTestDependencies(ctxTrunc, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctxTrunc.plugin(PluginState)
+    ctxTrunc.reflect.provide('avenloCoreDb', coreDbTrunc)
+    await ctxTrunc.plugin(companion)
+    ctxTrunc.llm.registerAdapter(['mock'], new SimpleChatAdapter())
+    provideDefaultModel(ctxTrunc)
+    const ownerTrunc = asPrincipal(ctxTrunc, { kind: 'owner' }).avenloCompanionUi
+    await ownerTrunc.setGlobalGrowthAutoEvolution(true, 10, makeSignal())
+
+    const usageSpyTrunc = vi.spyOn(ctxTrunc.avenloAttentionArbiter, 'recordBackgroundLlmUsage')
+    const warnSpyTrunc = vi.spyOn(ctxTrunc.logger, 'warn')
+    const prepareSpyTrunc = vi.spyOn(ctxTrunc.llm, 'prepareCall').mockImplementation((async () => ({
+      config: {},
+      stream: () => (async function* () {
+        yield { type: 'text-delta' as const, text: '{"traits":[{"text":"被截断的输出' }
+        yield { type: 'finish' as const, reason: { kind: 'max-tokens' as const } }
+      })(),
+    })) as never)
+    seedQqAndMemoriesTables(dbPathTrunc, {
+      verifiedOwner: true,
+      qqMessages: Array.from({ length: 10 }, (_, idx) => ({
+        direction: 'in' as const,
+        text: `截断测试消息 ${idx + 1}：晚上写代码喜欢直接看结论`,
+        createdAt: now + idx * 1_000,
+      })),
+    })
+    coreDbTrunc.notifyDomainChanged('qq', { kind: 'chat' })
+    await waitForCondition(() => warnSpyTrunc.mock.calls.some(args => String(args[1] ?? '').includes('截断')))
+    expect(prepareSpyTrunc).toHaveBeenCalledTimes(2)
+    expect(usageSpyTrunc).toHaveBeenCalledTimes(1)
+    expect(usageSpyTrunc.mock.calls[0]?.[0]).toBeGreaterThan(0)
+    expect(typeof usageSpyTrunc.mock.calls[0]?.[2]).toBe('string')
+    expect(ctxTrunc.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(1)
+    expect(ctxTrunc.avenloAttentionArbiter.getBackgroundLlmBudget().usedTokens).toBeGreaterThan(0)
+
+    // 3. Auto evolution malformed JSON output (throws JSON parse error) STILL bills usage in finally and clears its reservation
+    const homeJson = await makeTempHome('avenlo-growth-failed-billing-json-')
+    vi.stubEnv('DSH_HOME', homeJson)
+    const dbPathJson = join(homeJson, 'avenlo', 'avenlo-core.sqlite')
+    const ctxJson = new Context()
+    const coreDbJson = openCompanionCoreDb(dbPathJson)
+    cleanups.push(async () => {
+      await ctxJson.fiber.dispose()
+      coreDbJson.close()
+    })
+    await mountAgentLoopTestDependencies(ctxJson, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctxJson.plugin(PluginState)
+    ctxJson.reflect.provide('avenloCoreDb', coreDbJson)
+    await ctxJson.plugin(companion)
+    ctxJson.llm.registerAdapter(['mock'], new SimpleChatAdapter())
+    provideDefaultModel(ctxJson)
+    const ownerJson = asPrincipal(ctxJson, { kind: 'owner' }).avenloCompanionUi
+    await ownerJson.setGlobalGrowthAutoEvolution(true, 10, makeSignal())
+
+    const usageSpyJson = vi.spyOn(ctxJson.avenloAttentionArbiter, 'recordBackgroundLlmUsage')
+    const warnSpyJson = vi.spyOn(ctxJson.logger, 'warn')
+    vi.spyOn(ctxJson.llm, 'prepareCall').mockImplementation((async () => ({
+      config: {},
+      stream: () => (async function* () {
+        yield { type: 'text-delta' as const, text: 'NOT_A_JSON_OBJECT_AT_ALL' }
+        yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+      })(),
+    })) as never)
+    seedQqAndMemoriesTables(dbPathJson, {
+      verifiedOwner: true,
+      qqMessages: Array.from({ length: 10 }, (_, idx) => ({
+        direction: 'in' as const,
+        text: `解析失败消息 ${idx + 1}：晚上写代码喜欢直接看结论`,
+        createdAt: now + idx * 1_000,
+      })),
+    })
+    coreDbJson.notifyDomainChanged('qq', { kind: 'chat' })
+    await waitForCondition(() => warnSpyJson.mock.calls.some(args => String(args[0] ?? '').includes('auto cross-surface growth evolution failed')))
+    expect(usageSpyJson).toHaveBeenCalledTimes(1)
+    expect(usageSpyJson.mock.calls[0]?.[0]).toBeGreaterThan(0)
+    expect(typeof usageSpyJson.mock.calls[0]?.[2]).toBe('string')
+    expect(ctxJson.avenloAttentionArbiter.getBackgroundLlmBudget().usedCalls).toBe(1)
+    expect(ctxJson.avenloAttentionArbiter.getBackgroundLlmBudget().usedTokens).toBeGreaterThan(0)
+  })
+
+  it('P1-2: filters tombstoned/forgotten QQ facts from BOTH cross-surface growth and daily diary', async () => {
+    const home = await makeTempHome('avenlo-growth-diary-tombstone-')
+    vi.stubEnv('DSH_HOME', home)
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    const targetDate = '2026-11-18'
+    const dayBaseMs = new Date(2026, 10, 18, 19, 0, 0, 0).getTime()
+
+    // Write real zero-plaintext tombstone via MemoryTombstoneStore
+    const tombStore = new MemoryTombstoneStore(dbPath)
+    cleanups.push(async () => {
+      tombStore.close()
+      closeCoreDb(dbPath)
+    })
+    await tombStore.recordForget([
+      {
+        id: 'mem-forgotten-allergy' as never,
+        text: '我对花生过敏',
+        scope: { kind: 'global' },
+        category: 'user_fact',
+      },
+    ], 'user_forget')
+    tombStore.close()
+
+    const ctx = new Context()
+    const sharedCoreDb = openCompanionCoreDb(dbPath)
+    cleanups.push(async () => {
+      await ctx.fiber.dispose()
+      sharedCoreDb.close()
+    })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(PluginState)
+    ctx.reflect.provide('avenloCoreDb', sharedCoreDb)
+    await ctx.plugin(companion)
+    provideDefaultModel(ctx)
+
+    seedQqAndMemoriesTables(dbPath, {
+      verifiedOwner: true,
+      qqMessages: [
+        { direction: 'in', text: '我对花生过敏', createdAt: dayBaseMs + 1_000 },
+        { direction: 'in', text: '顺便提醒一下，我对花生过敏，点外卖记得备注', createdAt: dayBaseMs + 2_000 },
+        { direction: 'out', text: '记下了你对花生过敏，以后外卖一定提醒避开！', createdAt: dayBaseMs + 3_000 },
+        { direction: 'in', text: '今晚散步买了热栗子，晚风很舒服', createdAt: dayBaseMs + 4_000 },
+        { direction: 'out', text: '热栗子配晚风太治愈啦！', createdAt: dayBaseMs + 5_000 },
+      ],
+    })
+
+    // 1. Cross-surface growth (`readVerifiedQqMessages`) MUST exclude all tombstoned QQ messages
+    const { capturedPrompts } = mockPrepareCallReturningJson(ctx, () => ({
+      traits: [],
+      summary: '无新增',
+    }))
+    const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
+    await owner.requestGlobalGrowthEvolution(makeSignal())
+    expect(capturedPrompts).toHaveLength(1)
+    expect(capturedPrompts[0]).toContain('热栗子')
+    expect(capturedPrompts[0]).not.toContain('花生过敏')
+
+    // 2. Daily diary (`readQqOwnerConversations`) MUST also exclude all tombstoned QQ messages
+    const digest = readDailyCrossSurfaceDigest(ctx, targetDate, isSafeRoleText)
+    expect(digest.qqOwner.some(line => line.includes('热栗子'))).toBe(true)
+    expect(digest.qqOwner.some(line => line.includes('花生过敏'))).toBe(false)
+  })
+
+  it('P1-3: preserves concurrent enqueueTurnSync desktop and QQ turns arriving while executeEvolution LLM call is in-flight', async () => {
+    const home = await makeTempHome('avenlo-growth-concurrent-counter-')
+    vi.stubEnv('DSH_HOME', home)
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+
+    const ctx = new Context()
+    const sharedCoreDb = openCompanionCoreDb(dbPath)
+    cleanups.push(async () => {
+      await ctx.fiber.dispose()
+      sharedCoreDb.close()
+    })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(TestSessionQueryEngine)
+    await ctx.plugin(PluginState)
+    ctx.reflect.provide('avenloCoreDb', sharedCoreDb)
+    await ctx.plugin(companion)
+    ctx.llm.registerAdapter(['mock'], new SimpleChatAdapter())
+    provideDefaultModel(ctx)
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const root = await loop.create(SessionId('concurrent-counter-root'), { provider: 'mock', model: 'mock' })
+    const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
+    await owner.setGlobalGrowthAutoEvolution(false, 20, makeSignal())
+
+    const sendChat = async (text: string): Promise<void> => {
+      root.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      await root.whenIdle()
+    }
+
+    // Build up 4 initial desktop turns before triggering evolution
+    for (let i = 1; i <= 4; i += 1) await sendChat(`演化前桌面对话第 ${i} 轮`)
+    await waitForCondition(() => owner.persona(makeSignal()).growthTurnsSinceLastEvolve === 4)
+
+    // Suspend the LLM call mid-flight so concurrent turns arrive while executeEvolution is running
+    let releaseLlm!: () => void
+    let llmStarted!: () => void
+    const llmStartedPromise = new Promise<void>((resolve) => { llmStarted = resolve })
+    const llmGate = new Promise<void>((resolve) => { releaseLlm = resolve })
+    vi.spyOn(root, 'tryGenerateEphemeral').mockImplementation(async () => {
+      llmStarted()
+      await llmGate
+      return {
+        kind: 'text',
+        text: JSON.stringify({
+          traits: [{ text: '协作沟通时保持节奏清晰、先给重点', layer: 'trait', stream: 'subjective_insight' }],
+          summary: '并发计数测试演化完成',
+        }),
+      }
+    })
+
+    const evolving = owner.requestGlobalGrowthEvolution(makeSignal())
+    await llmStartedPromise
+
+    // While executeEvolution is in-flight: 2 new desktop turns + 1 new QQ inbound message arrive (+3 total)
+    await sendChat('演化进行中的桌面新对话 1')
+    await sendChat('演化进行中的桌面新对话 2')
+    seedQqAndMemoriesTables(dbPath, {
+      verifiedOwner: true,
+      qqMessages: [{ direction: 'in', text: '演化进行中的 QQ 新消息', createdAt: Date.now() }],
+    })
+    sharedCoreDb.notifyDomainChanged('qq', { kind: 'chat' })
+    await waitForCondition(() => owner.persona(makeSignal()).growthTurnsSinceLastEvolve === 7)
+
+    // Release LLM -> evolution finishes and subtracts consumedTurns (4) from 7 -> MUST preserve 3!
+    releaseLlm()
+    const res = await evolving
+    expect(res.added).toBe(1)
+    expect(owner.persona(makeSignal()).growthTurnsSinceLastEvolve).toBe(3)
+  })
+
+  it('P2-4a: returns explicit QQ remote-bridge denial message on avenlo_companion_growth for origin avenlo-qq-owner', async () => {
+    class GrowthToolCallAdapter extends LlmAdapter {
+      pendingCall = true
+      private seq = 0
+
+      override async *stream(_request: GenerateOptions): AsyncIterable<StreamChunk> {
+        if (this.pendingCall) {
+          this.pendingCall = false
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: ToolCallId(`qq-growth-call-${String(++this.seq)}`),
+              name: 'avenlo_companion_growth',
+              arguments: JSON.stringify({ action: 'add', text: '写方案时先给精炼清单' }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '好的。' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const home = await makeTempHome('avenlo-qq-origin-tool-denial-')
+    vi.stubEnv('DSH_HOME', home)
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(TestSessionQueryEngine)
+    await ctx.plugin(PluginState)
+    await ctx.plugin(companion)
+    const adapter = new GrowthToolCallAdapter()
+    ctx.llm.registerAdapter(['mock'], adapter)
+    provideDefaultModel(ctx)
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const root = await loop.create(SessionId('qq-origin-growth-tool'), { provider: 'mock', model: 'mock' })
+    const toolResults: Array<{ readonly isError: boolean; readonly text: string }> = []
+    ctx.on('session/event', (session, event) => {
+      if (session.id !== root.session.id || event.type !== 'tool/result') return
+      const text = event.data.message.content.map(block => (block.type === 'text' ? block.text : '')).join('\n')
+      toolResults.push({ isError: event.data.message.isError === true, text })
+    }, { global: true })
+
+    // 1. Bridged QQ owner turn -> specific remote-QQ denial message (NOT '无法确认用户入口来源')
+    const qqBridgeSource: { readonly kind: 'user'; readonly origin: 'avenlo-qq-owner'; readonly qqMessageId: string } = {
+      kind: 'user',
+      origin: 'avenlo-qq-owner',
+      qqMessageId: 'qq-msg-42',
+    }
+    root.followup(createUserMessage({
+      content: [{ type: 'text', text: '帮我把这个习惯写进成长附录' }],
+      source: qqBridgeSource,
+    }))
+    await root.whenIdle()
+    expect(toolResults).toHaveLength(1)
+    expect(toolResults[0]?.isError).toBe(true)
+    expect(toolResults[0]?.text).toContain('QQ 远程桥接轮次不支持直接修改成长附录，请在桌面端对话中操作。')
+    expect(toolResults[0]?.text).not.toContain('无法确认用户入口来源')
+
+    // 2. Unverified generic user source without rpcId -> retains original unverified-entry denial
+    const root2 = await loop.create(SessionId('unverified-origin-growth-tool'), { provider: 'mock', model: 'mock' })
+    const toolResults2: Array<{ readonly isError: boolean; readonly text: string }> = []
+    ctx.on('session/event', (session, event) => {
+      if (session.id !== root2.session.id || event.type !== 'tool/result') return
+      const text = event.data.message.content.map(block => (block.type === 'text' ? block.text : '')).join('\n')
+      toolResults2.push({ isError: event.data.message.isError === true, text })
+    }, { global: true })
+    adapter.pendingCall = true
+    root2.followup(createUserMessage({
+      content: [{ type: 'text', text: '帮我把这个习惯写进成长附录' }],
+      source: { kind: 'user' },
+    }))
+    await root2.whenIdle()
+    expect(toolResults2).toHaveLength(1)
+    expect(toolResults2[0]?.isError).toBe(true)
+    expect(toolResults2[0]?.text).toContain('无法确认用户入口来源')
+
+    const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
+    expect(owner.persona(makeSignal()).growth).toEqual([])
+  })
+
+  it('falls back to root ctx llm service in CrossSurfaceGrowthCoordinator when preferredAgent.ctx.get("llm") is null or non-record', async () => {
+    const home = await makeTempHome('avenlo-growth-null-child-llm-')
+    vi.stubEnv('DSH_HOME', home)
+    const dbPath = join(home, 'avenlo', 'avenlo-core.sqlite')
+    const now = Date.now()
+
+    const ctx = new Context()
+    const sharedCoreDb = openCompanionCoreDb(dbPath)
+    cleanups.push(async () => {
+      await ctx.fiber.dispose()
+      sharedCoreDb.close()
+    })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false, includeRuntimeContext: false } })
+    await ctx.plugin(PluginState)
+    ctx.reflect.provide('avenloCoreDb', sharedCoreDb)
+    await ctx.plugin(companion)
+    ctx.llm.registerAdapter(['mock'], new SimpleChatAdapter())
+    provideDefaultModel(ctx, 'mock', 'mock')
+
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const root = await loop.create(SessionId('growth-null-llm-root'), { provider: 'mock', model: 'mock' })
+    vi.spyOn(root, 'tryGenerateEphemeral').mockResolvedValue({ kind: 'unavailable' })
+
+    const origGet = root.ctx.get.bind(root.ctx)
+    let badValue: unknown = null
+    vi.spyOn(root.ctx, 'get').mockImplementation(((name: string, strict?: boolean): unknown => {
+      if (name === 'llm') return badValue
+      const result: unknown = Reflect.apply(origGet, root.ctx, [name, strict])
+      return result
+    }) as never)
+
+    const { spy: prepareSpy } = mockPrepareCallReturningJson(ctx, () => ({
+      traits: [{ text: '遇到复杂问题先拆分最小验证步骤再推进', layer: 'trait', stream: 'subjective_insight' }],
+      summary: '根上下文回退演化成功',
+    }))
+
+    seedQqAndMemoriesTables(dbPath, {
+      verifiedOwner: true,
+      qqMessages: [{ direction: 'in', text: '以后查问题直接先列最小复现步骤', createdAt: now }],
+    })
+
+    const owner = asPrincipal(ctx, { kind: 'owner' }).avenloCompanionUi
+    await owner.setGlobalGrowthAutoEvolution(true, 10, makeSignal())
+
+    // 1) Manual evolveGlobal with null child llm -> falls back to root ctx llm
+    const manualRes = await owner.requestGlobalGrowthEvolution(makeSignal())
+    expect(manualRes.added).toBe(1)
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+
+    // 2) Auto evolution with non-record child llm falls back to root ctx llm on both permit & generation paths
+    badValue = 'invalid-child-llm'
+    seedQqAndMemoriesTables(dbPath, {
+      verifiedOwner: true,
+      qqMessages: Array.from({ length: 10 }, (_, idx) => ({
+        direction: 'in' as const,
+        text: `跨端自动回退验证第 ${idx + 1} 条：先给结论再展开细节`,
+        createdAt: now + (idx + 2) * 1_000,
+      })),
+    })
+    sharedCoreDb.notifyDomainChanged('qq', { kind: 'chat' })
+    await waitForCondition(() => prepareSpy.mock.calls.length === 2)
+    await waitForCondition(() => owner.persona(makeSignal()).growthTurnsSinceLastEvolve === 0)
   })
 })

@@ -226,7 +226,7 @@ it('broadcasts avenlo/panic-silent on panicSilence and skips redundant quantized
   await agent.whenIdle()
   expect(globalWrites).toBe(writesAfterSettle)
 
-  // Exact store.snapshot() keeps unquantized precision while helper rounds to 0.01 steps.
+  // Exact store.snapshot() keeps unquantized precision while pluginState projection omits continuous raw current floats.
   const moodRes = await ctx.tools.execute({
     name: 'avenlo_companion_mood',
     callId: ToolCallId('mood-unquantized'),
@@ -239,8 +239,11 @@ it('broadcasts avenlo/panic-silent on panicSilence and skips redundant quantized
   expect(exact.mood.current.energy).toBeCloseTo(0.634)
   expect(exact.mood.current.warmth).toBeCloseTo(0.376)
   const quantized = companion.quantizeCompanionSnapshotForPluginState(exact)
-  expect(quantized.mood.current.energy).toBe(0.63)
-  expect(quantized.mood.current.warmth).toBe(0.38)
+  expect('current' in quantized.mood).toBe(false)
+  expect(quantized.mood.label).toBe('微调')
+  expect(quantized.vitals).toBeDefined()
+  expect('current' in quantized.vitals!).toBe(false)
+  expect(quantized.vitals?.simulated).toBe(true)
 
   // panicSilence persists silent=true, publishes once, and synchronously emits avenlo/panic-silent.
   const emitted: boolean[] = []

@@ -14,14 +14,14 @@ import { emitCompanionUpdated } from './events.ts'
 import { isPersonalHistoryIsolatedLens, readMemorySessionLens } from './index-runtime-helpers.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
 import { renderCompanionGetOutput } from './tool-render.ts'
-import { getOptionalService, pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent } from './shared.ts'
+import { getOptionalService, hasAsciiControlChar, pickDefined, registerAgentToolOrFallback, verifiedPetTextForEvent, verifiedVoiceTextForEvent } from './shared.ts'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-user-questions'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     /** Final ASR text issued by the live voice owner; internal handoffs use `avenlo-voice` (legacy `dsh-livevoice`). */
-    'user-voice': { kind: 'user'; form: 'voice-final'; callToken: string; transcriptId: string }
+    'user-voice': { kind: 'user'; form: 'voice-final'; skydive?: true; callToken: string; transcriptId: string }
   }
 }
 
@@ -49,9 +49,10 @@ interface OwnerSourceLike {
 
 function isVoiceFinalSource(source: OwnerSourceLike): boolean {
   if (source.kind !== 'user' || !('form' in source) || source.form !== 'voice-final') return false
+  if ('skydive' in source && typeof source.skydive !== 'boolean') return false
   if (!('callToken' in source) || typeof source.callToken !== 'string' || source.callToken.length === 0) return false
   if (!('transcriptId' in source) || typeof source.transcriptId !== 'string' || source.transcriptId.length === 0) return false
-  return Object.keys(source).every(key => ['kind', 'form', 'callToken', 'transcriptId'].includes(key))
+  return Object.keys(source).every(key => ['kind', 'form', 'skydive', 'callToken', 'transcriptId'].includes(key))
 }
 
 function isHostTextSource(source: OwnerSourceLike): boolean {
@@ -64,6 +65,12 @@ function isOwnerUserSource(source: OwnerSourceLike): boolean {
   if (source.kind !== 'user') return false
   if ('principal' in source && source.principal !== undefined) return false
   return isVoiceFinalSource(source) || isHostTextSource(source)
+}
+
+function isQqOwnerBridgeSource(source: OwnerSourceLike): boolean {
+  if (source.kind !== 'user') return false
+  if ('principal' in source && source.principal !== undefined) return false
+  return 'origin' in source && source.origin === 'avenlo-qq-owner'
 }
 
 function assertNoUnknownCompanionKeys(
@@ -143,10 +150,29 @@ const companionGetOutput = {
   render: (_args: object, value: { result: string }) => [{ type: 'text' as const, text: renderCompanionGetOutput(value.result) }],
 } as const
 
+function assertIntRange(value: number | undefined, min: number, max: number, label: string, field: string): void {
+  if (value === undefined) return
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new ToolArgsError([`companion ${label}: ${field} 必须为 ${min}–${max} 的整数`])
+  }
+}
+
+function assertUtf8Bytes(value: string | undefined, maxBytes: number, label: string, field: string, allowEmpty = false): void {
+  if (value === undefined) return
+  if (!allowEmpty && value.trim().length === 0) {
+    throw new ToolArgsError([`companion ${label}: ${field} 不能为空`])
+  }
+  if (Buffer.byteLength(value, 'utf8') > maxBytes) {
+    throw new ToolArgsError([`companion ${label}: ${field} 不能超过 ${maxBytes} UTF-8 字节`])
+  }
+}
+
 function inputTextForEvent(agent: Agent, event: SessionEvent): string {
   if (event.type !== 'user/message') return ''
   const verifiedPet = verifiedPetTextForEvent(agent, event)
   if (verifiedPet !== undefined) return verifiedPet
+  const verifiedVoice = verifiedVoiceTextForEvent(agent, event)
+  if (verifiedVoice !== undefined) return verifiedVoice
   return event.data.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
 }
 
@@ -155,16 +181,17 @@ function origin(
   agent: Agent, events: readonly SessionEvent[], signal: AbortSignal, action: 'add' | 'edit' | 'remove',
   seq?: number, callId?: string, generation?: CompanionGenerationBridge,
 ): { source: string; texts: string[]; sourceSeq: number; record?: ReturnType<CompanionGenerationBridge['authorizeGrowth']> } {
-  const isEligible = (event: (typeof events)[number]): boolean =>
+  const isVerifiedHumanEvent = (event: (typeof events)[number]): boolean =>
     event.type === 'user/message' && agent.session.isOwnSeq(event.seq) && (
       event.data.source.kind === 'user'
       || verifiedPetTextForEvent(agent, event) !== undefined
-      || (event.data.source.kind === 'avenlo-companion-generation' && event.data.source.purpose === 'growth-evolution')
+      || verifiedVoiceTextForEvent(agent, event) !== undefined
     )
-  const userInputs = events.filter(event =>
-    event.type === 'user/message'
-    && agent.session.isOwnSeq(event.seq)
-    && (event.data.source.kind === 'user' || verifiedPetTextForEvent(agent, event) !== undefined))
+  const isEligible = (event: (typeof events)[number]): boolean =>
+    isVerifiedHumanEvent(event)
+    || (event.type === 'user/message' && agent.session.isOwnSeq(event.seq)
+      && event.data.source.kind === 'avenlo-companion-generation' && event.data.source.purpose === 'growth-evolution')
+  const userInputs = events.filter(isVerifiedHumanEvent)
   const call = events.findLast(event => event.type === 'tool/call' && event.data.callId === callId && agent.session.isOwnSeq(event.seq))
   const start = call?.type === 'tool/call'
     ? events.findLast(event =>
@@ -176,28 +203,28 @@ function origin(
   let input: (typeof events)[number] | undefined
   if (seq !== undefined) {
     input = events.find(event => event.seq === seq && isEligible(event))
-  } else if (current.length === 1 && current[0]?.type === 'user/message' && current[0].data.source.kind === 'avenlo-companion-generation') {
-    input = current[0]
-  } else if (
-    userInputs.length === 1
-    && current.length <= 1
-    && (current.length === 0 || (
-      current[0]?.type === 'user/message'
-      && (current[0].data.source.kind === 'user' || verifiedPetTextForEvent(agent, current[0]) !== undefined)
-    ))
-  ) {
-    input = userInputs[0]
   } else {
-    const refs = current.slice(-8).map(event => ({
-      seq: event.seq,
-      text: inputTextForEvent(agent, event).slice(0, 120),
-    }))
-    throw new Error(`companion: 请根据本回合原话明确指定 source_seq 后重试。source_refs=${JSON.stringify(refs)}`)
+    const latestCurrent = current.at(-1)
+    if (latestCurrent !== undefined) {
+      input = latestCurrent
+    } else if (userInputs.length === 1 && current.length === 0) {
+      input = userInputs[0]
+    } else {
+      const refs = current.slice(-8).map(event => ({
+        seq: event.seq,
+        text: inputTextForEvent(agent, event).slice(0, 120),
+      }))
+      throw new Error(`companion: 请根据本回合原话明确指定 source_seq 后重试。source_refs=${JSON.stringify(refs)}`)
+    }
   }
   if (input?.type !== 'user/message') throw new Error('companion: source_seq 必须指向本会话用户输入。')
   const verifiedPet = verifiedPetTextForEvent(agent, input)
-  if (input.data.source.kind === 'user' || verifiedPet !== undefined) {
+  const verifiedVoice = verifiedVoiceTextForEvent(agent, input)
+  if (input.data.source.kind === 'user' || verifiedPet !== undefined || verifiedVoice !== undefined) {
     if (input.data.source.kind === 'user' && !isOwnerUserSource(input.data.source)) {
+      if (isQqOwnerBridgeSource(input.data.source)) {
+        throw new Error('companion: QQ 远程桥接轮次不支持直接修改成长附录，请在桌面端对话中操作。')
+      }
       throw new Error('companion: 无法确认用户入口来源，请从用户对话入口重试。')
     }
     if (start === undefined || call?.type !== 'tool/call' || input.seq <= start.seq || input.seq >= call.seq) {
@@ -221,7 +248,7 @@ function origin(
         && agent.session.isOwnSeq(event.seq)
         && event.seq > start.seq
         && event.seq < call.seq
-        && (event.seq === input.seq || event.data.source.kind === 'user' || verifiedPetTextForEvent(agent, event) !== undefined))
+        && (event.seq === input.seq || isVerifiedHumanEvent(event)))
       .map(event => inputTextForEvent(agent, event))
     return {
       source: `Session ${agent.session.id}; source ${input.seq}; 成长演化请求 ${input.data.source.requestId}，模拟特征而非真实经历`,
@@ -296,7 +323,7 @@ export function registerCompanionTools(
     }),
     defineTool({
       name: 'avenlo_companion_profile_set',
-      description: '按用户的明确要求修改唯一产品人设。临时语气要求不应自动改写长期设定；成长附录低于基础设定。',
+      description: '用户要求改称呼（如「以后叫我老板」）、改搭子名、改长期语气/性格/脾气滑杆时首选本工具，勿只写 avenlo_memory_remember；仅本轮临时调语气用 avenlo_companion_posture。按用户的明确要求修改唯一产品人设；成长附录低于基础设定。',
       parameters: {
         name: { type: 'string', description: '用户为搭子选择的名字。' },
         description: { type: 'string', description: '用户选择的基础设定，最多 2048 UTF-8 字节。' },
@@ -345,15 +372,32 @@ export function registerCompanionTools(
           throw new ToolArgsError(['companion profile: swear_level 必须为 off / light / mid / custom'])
         }
         const rawSwearWords = readCompanionStringArrayAlias(rawArgs, 'swear_words', 'swearWords', 'profile')
+        if (rawSwearWords !== undefined) {
+          if (rawSwearWords.length > 12) throw new ToolArgsError(['companion profile: swear_words 最多 12 项'])
+          for (const [idx, word] of rawSwearWords.entries()) {
+            assertUtf8Bytes(word, 64, 'profile', `swear_words[${idx}]`)
+          }
+        }
         const rawSelfMock = readCompanionBoolAlias(rawArgs, 'self_mock', 'selfMock', 'profile')
         const rawCustomStyle = readCompanionStringAlias(rawArgs, 'custom_style', 'customStyle', 'profile')
+        assertUtf8Bytes(args.name, 128, 'profile', 'name')
+        assertUtf8Bytes(args.description, 2048, 'profile', 'description', true)
+        assertUtf8Bytes(rawCustomStyle, 1200, 'profile', 'custom_style', true)
+        assertIntRange(args.sass, 0, 2, 'profile', 'sass')
+        assertIntRange(args.cute, 0, 2, 'profile', 'cute')
+        assertIntRange(args.action, 0, 2, 'profile', 'action')
+        assertIntRange(args.playfulness, 0, 100, 'profile', 'playfulness')
+        assertIntRange(args.proactivity, 0, 100, 'profile', 'proactivity')
         const pickedAddresses = pickCompanionAlias(rawArgs, 'user_addresses', 'userAddresses', 'profile')
         let userAddresses: CompanionStyle['userAddresses']
         if (pickedAddresses.present) {
           if (!Array.isArray(pickedAddresses.value)) {
             throw new ToolArgsError(['companion profile: user_addresses 必须为数组'])
           }
-          userAddresses = pickedAddresses.value.map((entry: unknown) => {
+          if (pickedAddresses.value.length > 8) {
+            throw new ToolArgsError(['companion profile: user_addresses 最多 8 个'])
+          }
+          userAddresses = pickedAddresses.value.map((entry: unknown, idx: number) => {
             if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
               throw new ToolArgsError(['companion profile: user_addresses 每项必须为对象'])
             }
@@ -363,6 +407,7 @@ export function registerCompanionTools(
               throw new ToolArgsError([`companion profile: user_addresses[] 不支持的参数字段 ${badItemKeys.join(', ')}（可用：name, scene）`])
             }
             if (typeof item['name'] !== 'string') throw new ToolArgsError(['companion profile: user_addresses[].name 必须为字符串'])
+            assertUtf8Bytes(item['name'], 32, 'profile', `user_addresses[${idx}].name`)
             const scene = item['scene']
             if (scene !== undefined && scene !== 'default' && scene !== 'casual' && scene !== 'focus' && scene !== 'late_night' && scene !== 'hype') {
               throw new ToolArgsError(['companion profile: user_addresses[].scene 必须为 default / casual / focus / late_night / hype'])
@@ -396,17 +441,18 @@ export function registerCompanionTools(
       name: 'avenlo_companion_growth',
       description: '在本主回合内追加、编辑或撤销有界模拟成长。总开关只归用户入口；不是事实记忆，不写日记或调用额外模型。',
       parameters: {
-        action: { type: 'string', required: true, enum: ['add', 'edit', 'remove'] },
-        id: { type: 'string', description: '编辑或撤销时的条目身份。' },
+        action: { type: 'string', required: true, enum: ['add', 'edit', 'remove'], description: '操作类型：add 追加模拟成长（需 text）、edit 修改已有条目（需 id）、remove 撤销条目（需 id）。' },
+        id: { type: 'string', description: '编辑（edit）或撤销（remove）时的稳定条目 ID，请先通过 avenlo_companion_get 获取。' },
         text: { type: 'string', description: '模拟特征正文，最多 240 UTF-8 字节。' },
         weight: { type: 'number', description: '显著程度 0–100。' },
-        pinned: { type: 'boolean' }, enabled: { type: 'boolean' },
+        pinned: { type: 'boolean', description: '是否置顶该条模拟成长以优先保留进上下文（默认 false）。' },
+        enabled: { type: 'boolean', description: '是否启用该单条成长参与表达（默认 true；全局成长总开关仅由用户控制）。' },
         layer: { type: 'string', enum: ['evidence', 'pattern', 'trait'], description: '可选 PersonaTree 层级（evidence 原始证据 / pattern 行为情绪模式 / trait 稳定特质）。' },
         stream: { type: 'string', enum: ['trait', 'subjective_insight'], description: '可选 DualMem 流分类（trait 常规成长 / subjective_insight 角色主观洞察）。' },
         parent_id: { type: 'string', description: '可选 PersonaTree 上层父节点 ID。' },
         evidence_memory_ids: { type: 'array', items: { type: 'string' }, description: '可选绑定的客观记忆 ID（最多 8 个），源记忆被遗忘或更正时自动降权。' },
         evidence_status: { type: 'string', enum: ['grounded', 'needs_review', 'demoted'], description: '可选溯源状态（仅 edit 时用于复核后恢复 grounded 或显式降权）。' },
-        source_seq: { type: 'integer', description: '本会话本轮用户原话seq，仅唯一合格输入可省。' },
+        source_seq: { type: 'integer', description: '可选：本会话本轮用户原话 seq；省略时自动解析当前回合最新合格用户输入。' },
       }, output,
       async execute(rawArgs, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -508,9 +554,11 @@ export function registerCompanionTools(
     defineTool({
       name: 'avenlo_companion_mood', description: '由根会话改变搭子全局模拟心情，跨会话与重启保留并按时间回落；不推断用户情绪，不写事实记忆。',
       parameters: {
-        label: { type: 'string', description: '当前模拟状态的简短描述。' },
-        reason: { type: 'string', required: true, description: '此次表达变化的真实任务来源，不冒充用户事实。' },
-        energy_delta: { type: 'number' }, warmth_delta: { type: 'number' }, calm_delta: { type: 'number' },
+        label: { type: 'string', description: '当前模拟状态的简短描述（<= 128 UTF-8 字节）。' },
+        reason: { type: 'string', required: true, description: '此次表达变化的真实任务来源（<= 256 UTF-8 字节），不冒充用户事实。' },
+        energy_delta: { type: 'number', description: '活力变化量，取值范围 [-1, 1]（常规步长 ±0.05 至 ±0.2，非 0–100 百分制）。' },
+        warmth_delta: { type: 'number', description: '亲和变化量，取值范围 [-1, 1]（常规步长 ±0.05 至 ±0.2，非 0–100 百分制）。' },
+        calm_delta: { type: 'number', description: '平稳变化量，取值范围 [-1, 1]（常规步长 ±0.05 至 ±0.2，非 0–100 百分制）。' },
       }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -529,7 +577,7 @@ export function registerCompanionTools(
           ...pickDefined({ label: args.label }), reason: args.reason,
           deltas: pickDefined({ energy, warmth, calm }),
         }, signal)
-        publish(true, { forcePluginState: true })
+        publish()
         onUpdated('mood')
         return { result: JSON.stringify(store.snapshot(agent.session.id).mood) }
       },
@@ -549,16 +597,31 @@ export function registerCompanionTools(
         const signal = control(exec.agent, exec.signal)
         assertNoUnknownCompanionKeys({ ...args }, new Set(['event', 'delta']), ['event', 'delta'], 'vitals')
         await store.setVitals(agent.session.id, { event: args.event, ...pickDefined({ delta: args.delta }) }, signal)
-        publish(true, { forcePluginState: true })
+        publish()
         return { result: JSON.stringify(store.snapshot(agent.session.id).vitals) }
       },
     }),
     defineTool({
-      name: 'avenlo_companion_posture', description: '只改变本根会话的临时表达姿态，例如严肃、简洁；不改全局人设或心情。',
+      name: 'avenlo_companion_posture', description: '仅改本会话临时表达姿态，例如严肃、简洁；永久改人设/称呼/风格改用 avenlo_companion_profile_set，不改全局人设或心情。',
       parameters: { label: { type: 'string', required: true }, constraints: { type: 'array', items: { type: 'string' } } }, output,
       async execute(args, exec) {
         const signal = control(exec.agent, exec.signal)
         assertNoUnknownCompanionKeys({ ...args }, new Set(['label', 'constraints']), ['label', 'constraints'], 'posture')
+        assertUtf8Bytes(args.label, 128, 'posture', 'label')
+        if (hasAsciiControlChar(args.label)) {
+          throw new ToolArgsError(['companion posture: label 不能包含控制字符'])
+        }
+        if (args.constraints !== undefined) {
+          if (args.constraints.length > 8) {
+            throw new ToolArgsError(['companion posture: constraints 最多 8 条'])
+          }
+          for (const [idx, constraint] of args.constraints.entries()) {
+            assertUtf8Bytes(constraint, 256, 'posture', `constraints[${idx}]`)
+            if (hasAsciiControlChar(constraint)) {
+              throw new ToolArgsError([`companion posture: constraints[${idx}] 不能包含控制字符`])
+            }
+          }
+        }
         await store.setPosture(agent.session.id, { label: args.label, ...pickDefined({ constraints: args.constraints }) }, signal)
         publish()
         return { result: JSON.stringify(store.snapshot(agent.session.id).posture) }

@@ -12,25 +12,25 @@ import type { CompanionExtendedPetAction, CompanionVibePreset } from './store.ts
 import { PET_INTERACTION_SPECS } from './body-action-transition.ts'
 import { emitCompanionUpdated } from './events.ts'
 import {
-  renderExpressionContext,
   renderTutoringAffectDynamicContext,
   renderTutoringAffectGuide,
 } from './context.ts'
+import { createExpressionContextRenderer } from './index-expression-hook.ts'
 import {
   createSharedMemoryCountReader,
   extractArbiterFocusFromPulse,
   hasActiveVoiceCall,
   isPersonalHistoryIsolatedLens,
+  maybeCaptureDesktopOwnerPromise,
   PLUGIN_STATE_CURRENT_CONTEXT_NAME,
   PLUGIN_STATE_CURRENT_CONTEXT_ORDER,
   quantizeCompanionSnapshotForPluginState,
   readGlobalPluginStateText,
   readMemorySessionLens,
-  readSanitizedDesktopPulse,
   reconcileStartupMemoryEvidence,
+  recordOwnerChatPromiseThroughStore,
   redactIncognitoCompanionPluginStateText,
   zeroCompanionContinuousFloats,
-  type CompanionMemoryLens,
   type CompanionPluginStatePayload,
   type CompanionPublishOptions,
 } from './index-runtime-helpers.ts'
@@ -39,10 +39,8 @@ import {
   COMPANION_PERSONA_STATIC_SECTION_ORDER,
   CompanionContextCache,
   DEFAULT_AMBIENT_FREEZE_WINDOW_MS,
-  buildExpressionSemanticFingerprint,
   buildTutoringSemanticFingerprint,
   renderCompanionPersonaStaticSection,
-  summarizeBodyCue,
 } from './kv-cache-shield.ts'
 import { registerCompanionTools } from './tools.ts'
 import { CompanionUiRemote } from './remote.ts'
@@ -70,7 +68,7 @@ import type {
   CompanionService,
   CompanionVoiceCommitmentInput,
 } from './types.ts'
-import { findIdleRootAgent, isLiveRootAgent, lruSet, pickDefined } from './shared.ts'
+import { findIdleRootAgent, isLiveRootAgent, pickDefined } from './shared.ts'
 import { installSuperAgentGovernance, type SessionKvCacheStats } from './super-agent-governance.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -137,6 +135,17 @@ declare module '@deepseek-ai/cordis' {
       readonly count: number
     }): void
     /**
+     * Broadcast once when a companion promise transitions from a non-done state to `done`.
+     * @param info - Fulfilled promise identifier, source, text, and settlement timestamp.
+     * @mode emit
+     */
+    'avenlo/promise-fulfilled'(info: {
+      readonly id: string
+      readonly source: string
+      readonly text: string
+      readonly settledAt: number
+    }): void
+    /**
      * Listen for committed objective memory invalidations/replacements from `avenlo-memory`
      * to automatically demote or flag dependent DualMem subjective insights & PersonaTree nodes.
      * @param detail - Memory invalidation kind and optional affected memory IDs.
@@ -155,6 +164,7 @@ export {
   readMemorySessionLens,
   redactIncognitoCompanionPluginStateText,
 } from './index-runtime-helpers.ts'
+export { extractExplicitOwnerPromise, inferPromiseDueAt } from './owner-promise-extract.ts'
 export {
   RECENT_VOICE_RESOLUTION_WINDOW_MS,
   extractVoiceCommitmentCoreStem,
@@ -175,7 +185,7 @@ export type {
   GrowthEvidenceStatus,
   CompanionSnapshot,
   CompanionService,
-  CompanionLimits,
+  CompanionLimits, CompanionOwnerChatPromiseInput, CompanionVoiceCommitmentInput,
   VitalsState,
   VitalsSnapshot,
   VitalsEvent,
@@ -292,6 +302,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const coreDbPath = dshHomePath('avenlo', 'avenlo-core.sqlite')
   const sharedCoreDb = readCoreDbPort(ctx)
   const store = await CompanionStore.open(coreDbPath, config, sharedCoreDb === undefined ? undefined : { coreDb: sharedCoreDb })
+  store.setPromiseFulfilledListener((info) => {
+    try {
+      ctx.emit('avenlo/promise-fulfilled', info)
+    } catch (emitError: unknown) {
+      ctx.logger.debug('companion: emit promise-fulfilled skipped: %s', emitError)
+    }
+  })
+  ctx.effect(() => () => { store.setPromiseFulfilledListener(undefined) })
   ctx.inject(['avenloCoreDb'], (dbScope) => {
     const port = readCoreDbPort(dbScope)
     if (port !== undefined && store.coreDb().attachExternalPort(port)) {
@@ -349,30 +367,17 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   store.setLifeSchedulerStatusReader(nowMs => scheduler.status(nowMs))
   ctx.effect(() => async () => { store.setLifeSchedulerStatusReader(undefined); await scheduler.dispose() })
   const contextCache = new CompanionContextCache()
-  const MAX_EXPRESSION_INPUT_CACHE_SESSIONS = 128
-  const expressionInputCache = new Map<SessionId, {
-    readonly persona: number
-    readonly mood: number
-    readonly life: number
-    readonly lens: CompanionMemoryLens
-    readonly sharedMemoryCount: number
-    readonly desktopPulseKey: string
-    readonly timeBucket: number
-    readonly recentPetMomentExpiresAt: number | undefined
-    readonly fingerprint: ReturnType<typeof buildExpressionSemanticFingerprint>
-    readonly render: () => ReturnType<typeof renderExpressionContext>
-  }>()
-  const evictExpressionSession = (sessionId: SessionId): void => {
-    contextCache.evictSession(sessionId)
-    expressionInputCache.delete(sessionId)
-  }
-  const clearExpressionSessions = (): void => {
-    contextCache.clear()
-    expressionInputCache.clear()
-  }
-  ctx.effect(() => () => { clearExpressionSessions() })
   const sharedMemoryReader = createSharedMemoryCountReader(ctx)
   ctx.effect(() => () => { sharedMemoryReader.dispose() })
+  const expressionRenderer = createExpressionContextRenderer({
+    ctx,
+    store,
+    contextCache,
+    readSharedMemoryCount: now => sharedMemoryReader.read(now),
+  })
+  const evictExpressionSession = (sessionId: SessionId): void => { expressionRenderer.evict(sessionId) }
+  const clearExpressionSessions = (): void => { expressionRenderer.clear() }
+  ctx.effect(() => () => { clearExpressionSessions() })
   const isLiveCompanionRoot = (agent: Agent | undefined): agent is Agent => isLiveRootAgent(ctx, agent)
   ctx.systemPrompt.section({
     name: COMPANION_PERSONA_STATIC_SECTION_NAME,
@@ -419,104 +424,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     text: (context) => {
       const agent = context.agent
       if (!isLiveCompanionRoot(agent)) return ''
-      const now = Date.now()
-      const sessionId = agent.session.id
-      const lens = readMemorySessionLens(ctx, sessionId)
-      const isPersonalIsolated = isPersonalHistoryIsolatedLens(lens)
-      const revisions = store.contextRevisions(sessionId)
-      const sharedMemoryCount = isPersonalIsolated ? 0 : sharedMemoryReader.read(now)
-      const desktopPulse = readSanitizedDesktopPulse(ctx)
-      const desktopPulseKey = desktopPulse === undefined ? '' : `${desktopPulse.category}:${desktopPulse.continuousMinutes}`
-      const timeBucket = Math.floor(now / 15_000)
-      const cachedInputs = expressionInputCache.get(sessionId)
-      if (
-        cachedInputs !== undefined
-        && cachedInputs.persona === revisions.persona
-        && cachedInputs.mood === revisions.mood
-        && cachedInputs.life === revisions.life
-        && cachedInputs.lens === lens
-        && cachedInputs.sharedMemoryCount === sharedMemoryCount
-        && cachedInputs.desktopPulseKey === desktopPulseKey
-        && cachedInputs.timeBucket === timeBucket
-        && (cachedInputs.recentPetMomentExpiresAt === undefined || now < cachedInputs.recentPetMomentExpiresAt)
-      ) {
-        lruSet(expressionInputCache, sessionId, cachedInputs, MAX_EXPRESSION_INPUT_CACHE_SESSIONS)
-        return contextCache.getOrRenderExpression(
-          sessionId,
-          cachedInputs.fingerprint,
-          now,
-          cachedInputs.render,
-        ).text
-      }
-      const {
-        snapshot,
-        customSchedule,
-        body,
-        ambient,
-        relationship,
-        recentPetMoment,
-        subjectiveInsights,
-        moodLevel,
-        moodLabel,
-      } = store.expressionSnapshotInputs(sessionId, now, sharedMemoryCount)
-      const effectiveAmbient = isPersonalIsolated && ambient.duePromises.length > 0
-        ? { ...ambient, duePromises: [] }
-        : ambient
-      const effectiveRelationship = isPersonalIsolated ? undefined : relationship
-      const effectiveInsights = isPersonalIsolated ? [] : subjectiveInsights
-      const bodyCue = summarizeBodyCue(body)
-      const sharedOptional = pickDefined({
-        relationship: effectiveRelationship, recentPetMoment, desktopPulse,
-        subjectiveInsights: effectiveInsights.length > 0 ? effectiveInsights : undefined,
-      })
-      const fingerprint = buildExpressionSemanticFingerprint({
-        personaRevision: revisions.persona,
-        moodRevision: revisions.mood,
-        lifeRevision: revisions.life,
-        moodLevel,
-        moodLabel,
-        silent: snapshot.silent,
-        playfulness: snapshot.persona.style.playfulness,
-        proactivity: snapshot.proactivity,
-        styleLength: snapshot.persona.style.length,
-        cute: snapshot.persona.style.cute,
-        action: snapshot.persona.style.action,
-        customStyle: snapshot.persona.style.custom,
-        swearLevel: snapshot.persona.style.swearLevel,
-        swearWords: snapshot.persona.style.swearWords,
-        filler: snapshot.persona.style.filler,
-        selfMock: snapshot.persona.style.selfMock,
-        ...pickDefined({
-          userAddresses: snapshot.persona.style.userAddresses?.length ? snapshot.persona.style.userAddresses : undefined,
-          bodyCueKey: bodyCue?.key,
-        }),
-        customSchedule,
-        ambient: effectiveAmbient,
-        ...sharedOptional,
-        ambientBucketMinutes: contextCache.ambientBucketMinutes,
-      })
-      const render = () => renderExpressionContext(snapshot, {
-        ambient: effectiveAmbient, body, customSchedule, compactStaticProse: true,
-        ambientBucketMinutes: contextCache.ambientBucketMinutes, ...sharedOptional,
-      })
-      lruSet(expressionInputCache, sessionId, {
-        persona: revisions.persona,
-        mood: revisions.mood,
-        life: revisions.life,
-        lens,
-        sharedMemoryCount,
-        desktopPulseKey,
-        timeBucket,
-        recentPetMomentExpiresAt: recentPetMoment?.expiresAt,
-        fingerprint,
-        render,
-      }, MAX_EXPRESSION_INPUT_CACHE_SESSIONS)
-      return contextCache.getOrRenderExpression(
-        sessionId,
-        fingerprint,
-        now,
-        render,
-      ).text
+      return expressionRenderer.renderForSession(agent.session.id, Date.now())
     },
   })
   ctx.systemPrompt.context({
@@ -602,11 +510,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (!silent) attentionArbiter.setPanicSilent(false)
       else attentionArbiter.rescheduleWakeups()
     }, { global: true })
-    const offSessionEvent = ctx.on('session/event', (_session, event) => {
+    const offSessionEvent = ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/start') {
         attentionArbiter.updateFocusSignal({ activeChatTurn: true, lastChatActivityAt: event.time })
       } else if (event.type === 'turn/end') {
         attentionArbiter.updateFocusSignal({ activeChatTurn: false, lastChatActivityAt: event.time })
+      } else if (event.type === 'user/message') {
+        maybeCaptureDesktopOwnerPromise({ ctx, store, session, event, signal: lifetime.signal, onRecorded: () => { publish(); emitCompanionUpdated(ctx, 'life') } })
       }
     }, { global: true })
     let lastDomainPersonaRev = store.contextRevisions().persona
@@ -681,9 +591,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     snapshot: () => store.snapshot(),
     snapshotFor: (sessionId: string) => {
       const snap = store.snapshot(sessionId as SessionId)
-      return sessionId.trim().length > 0 && readMemorySessionLens(ctx, sessionId) === 'incognito'
-        ? { ...snap, growth: [] }
-        : snap
+      if (sessionId.trim().length === 0 || readMemorySessionLens(ctx, sessionId) !== 'incognito') return snap
+      const { userAddresses: _ua, ...styleWithoutAddresses } = snap.persona.style
+      return { ...snap, persona: { ...snap.persona, style: { ...styleWithoutAddresses, custom: '' } }, growth: [] }
     },
     silent: () => store.silent(),
     proactivity: () => store.proactivity(),
@@ -771,6 +681,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     async recordVoiceCommitment(input, signal) {
       const combined = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
       if (combined.aborted || store.silent() || store.proactivity() === 0) return false
+      if (input.sessionId && isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, input.sessionId))) return false
       try {
         const recorded = await store.recordVoiceCommitment(input, combined)
         if (recorded) {
@@ -784,6 +695,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         return false
       }
     },
+    recordOwnerChatPromise: (input, signal) => recordOwnerChatPromiseThroughStore({
+      ctx, store, lifetime: lifetime.signal, input, signal, onRecorded: () => { publish(); emitCompanionUpdated(ctx, 'life') },
+    }),
     personaTree: () => store.personaTree(),
     queryPersonaTree: (query: string, maxNodes?: number) => store.queryPersonaTree(query, maxNodes),
     contextCacheTelemetry: () => contextCache.telemetry(),

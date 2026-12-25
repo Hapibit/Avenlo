@@ -366,11 +366,6 @@ export function parseRecentNote(value: unknown): RecentNote {
     }),
   }
 }
-function format(value: unknown): Record<string, unknown> {
-  const raw = object(value)
-  if (raw.format !== 1) throw new Error('memory: unsupported file format')
-  return raw
-}
 /** 校验长期库，保留失效链和批准时展示的内容。
  * @param value - 来自模型参数或文件 JSON 的待校验值。
  * @returns 补齐旧格式默认值的完整长期文档。
@@ -386,12 +381,4 @@ export function parseMemories(value: unknown): MemoryDocument {
   const all = [...result.drafts, ...result.records].map(item => item.id)
   if (new Set(all).size !== all.length) throw new Error('memory: duplicate durable identity')
   return result
-}
-/** 校验近期事件，不把缺失字段静默降级成公开记录。
- * @param value - 来自模型参数或持久化载荷的待校验值。
- * @returns 字段合法的近期文档。
- */
-export function parseRecent(value: unknown): RecentDocument {
-  const raw = format(value)
-  return { format: 1, notes: array(raw.notes).map(parseRecentNote) }
 }

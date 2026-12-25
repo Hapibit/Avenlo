@@ -87,11 +87,24 @@ export async function commitMatchedUsageWithPromotion(params: {
   let finalRows = updated
   if (promotableIds.length > 0) {
     try {
+      const promotedIds: MemoryId[] = []
+      const promotableSet = new Set(promotableIds)
       await params.mutate(
-        doc => applyShortTermPromotionsInDocument(doc.records, promotableIds, { reuseCountsById, nowIso: params.nowIso }),
+        (doc) => {
+          promotedIds.length = 0
+          const promoted = applyShortTermPromotionsInDocument(doc.records, promotableIds, {
+            reuseCountsById,
+            nowIso: params.nowIso,
+            utilityScoreOf: id => params.usageTracker.utilityScoreOf(id),
+          })
+          for (const row of doc.records) {
+            if (promotableSet.has(row.id) && row.tier === 'long_term') promotedIds.push(row.id)
+          }
+          return promoted
+        },
         params.signal,
       )
-      finalRows = syncPromotedRowsInMemory(updated, promotableIds, reuseCountsById)
+      finalRows = syncPromotedRowsInMemory(updated, promotedIds, reuseCountsById)
     } catch (error: unknown) {
       if (params.signal?.aborted || isAbortError(error)) throw error
       reportMemoryUnexpectedFallback(params.fallbackLabel, error, 'fs')
@@ -175,6 +188,45 @@ export function promoteLegacyMatchedUsageInDocument(
   if (promotableIds.length === 0) return 0
   return applyShortTermPromotionsInDocument(document.records, promotableIds, {
     reuseCountsById,
-    ...pickDefined({ nowIso }),
+    ...pickDefined({ nowIso, utilityScoreOf: options?.utilityScoreOf }),
   })
+}
+
+/**
+ * 在 `turn/end` 正向检索反馈（`hit_helpful` / `causal_verified_pass`）结算时，
+ * 针对已达 `SHORT_TERM_PROMOTION_REUSE_THRESHOLD` 且效用非负的 `short_term` 记录执行持久化晋升为 `long_term`。
+ */
+export async function executeShortTermPromotionOnFeedback(params: {
+  readonly ids: readonly MemoryId[]
+  readonly recordById: ReadonlyMap<MemoryId, MemoryRecord>
+  readonly usageTracker: MemoryUsageTracker
+  readonly mutate: (change: (doc: MemoryDocument) => number, signal?: AbortSignal) => Promise<number>
+  readonly notifyRevision: () => void
+  readonly signal?: AbortSignal
+}): Promise<number> {
+  params.signal?.throwIfAborted()
+  if (params.ids.length === 0) return 0
+  const candidates: MemoryRecord[] = []
+  const seen = new Set<MemoryId>()
+  for (const id of params.ids) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    const row = params.recordById.get(id)
+    if (row !== undefined) candidates.push(params.usageTracker.overlayUsage(row))
+  }
+  const { promotableIds, reuseCountsById } = collectPromotableUsageEntries(candidates, {
+    utilityScoreOf: id => params.usageTracker.utilityScoreOf(id),
+  })
+  if (promotableIds.length === 0) return 0
+  const nowIso = new Date(Date.now()).toISOString()
+  const promoted = await params.mutate(
+    doc => applyShortTermPromotionsInDocument(doc.records, promotableIds, {
+      reuseCountsById,
+      nowIso,
+      utilityScoreOf: id => params.usageTracker.utilityScoreOf(id),
+    }),
+    params.signal,
+  )
+  if (promoted > 0) params.notifyRevision()
+  return promoted
 }

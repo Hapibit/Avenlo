@@ -363,6 +363,10 @@ function isContradictionList(
   return Array.isArray(value)
 }
 
+function escapeXmlAngles(text: string): string {
+  return text.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+}
+
 /**
  * Memory 4.0 四态元认知认知门控：
  * 1) GROUNDED_HIGH  2) CONFLICTING_EVIDENCE  3) FORGOTTEN_TOMBSTONE  4) LOW_EVIDENCE_ABSTAIN
@@ -396,7 +400,7 @@ export function evaluateEpistemicRecallState(
       status: 'CONFLICTING_EVIDENCE',
       shouldAskPersonalFact,
       conflictingHits: conflictPair,
-      guidance: `检索到两条可能冲突的记忆：1)「${a.text}」(时间:${aTime})；2)「${b.text}」(时间:${bTime})。请自然列出两条时间与内容差异并向用户确认哪条为现状，禁止静默猜测。`,
+      guidance: `检索到两条可能冲突的记忆：1)「${escapeXmlAngles(a.text)}」(时间:${escapeXmlAngles(aTime)})；2)「${escapeXmlAngles(b.text)}」(时间:${escapeXmlAngles(bTime)})。请自然列出两条时间与内容差异并向用户确认哪条为现状，禁止静默猜测。`,
     }
   }
 
@@ -591,9 +595,7 @@ export class MemoryTombstoneStore {
     }
     const nextRev = readTombstonesRevFromStmt(prepare) + 1
     prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES ('tombstones_rev', ?)").run(String(nextRev))
-    this.cache = existing
-    this.cachedRev = nextRev
-    getTombstoneIndex(existing)
+    this.invalidateCache()
     return created
   }
 

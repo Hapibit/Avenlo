@@ -1,6 +1,7 @@
 /** 搭子模块共享的无副作用基础校验、边界裁剪与宿主轻量辅助。 */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ConfigureCall, LlmCallControls, LlmResolvedModelInfo, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { checkNoCredentialRetention } from './growth-retention.ts'
@@ -15,8 +16,22 @@ import {
 /** 可选 Cordis 服务只读查询接口（避免未声明服务类型直接触发 unsafe-assignment）。 */
 export type OptionalServiceLookup = OptionalServiceReader
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+export { isRecord } from './record-guard.ts'
+
+/**
+ * 按最大 UTF-16 码元长度安全截断文本，绝不在高代理项（`0xD800`–`0xDBFF`）与低代理项之间劈裂代理对。
+ * @param text - 原始输入文本。
+ * @param maxCodeUnits - 允许保留的最大 UTF-16 码元数量（非正数时返回空串）。
+ * @returns 截断后保证 UTF-16 良构的字符串。
+ */
+export function sliceUtf16Safe(text: string, maxCodeUnits: number): string {
+  const limit = Math.max(0, Math.trunc(maxCodeUnits))
+  if (limit === 0) return ''
+  if (text.length <= limit) return text
+  let end = limit
+  const last = text.charCodeAt(end - 1)
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  return text.slice(0, end)
 }
 
 export function errnoCode(error: unknown): string | undefined {
@@ -115,16 +130,38 @@ export function isCompanionLifeVisible(
     || visibility === 'companion-role'
 }
 
-/** QQ 主人私聊跨端同步承诺的来源与历史会话标识常量。 */
+/** QQ 主人私聊、电脑桌面主对话、桌宠自由聊与非隔离语音通话跨端同步承诺的来源与历史会话标识常量。 */
 export const QQ_OWNER_PROMISE_SOURCE = 'qq_owner_dm'
 export const QQ_OWNER_LEGACY_CONVERSATION = 'avenlo-qq:owner_main'
+export const DESKTOP_OWNER_PROMISE_SOURCE = 'desktop_owner_chat'
+export const PET_OWNER_PROMISE_SOURCE = 'pet_ephemeral_chat'
+export const VOICE_OWNER_PROMISE_SOURCE = 'avenlo-voice'
 
-/** 判断承诺条目是否属于跨端全端可见的 QQ 主人私聊约定（兼容新写入与旧库遗留行）。 */
+const GLOBAL_OWNER_CROSS_SURFACE_SOURCES: ReadonlySet<string> = new Set([
+  QQ_OWNER_PROMISE_SOURCE,
+  DESKTOP_OWNER_PROMISE_SOURCE,
+  PET_OWNER_PROMISE_SOURCE,
+  VOICE_OWNER_PROMISE_SOURCE,
+])
+
+/** 判断来源标识是否属于全局跨端主人承诺来源（QQ 私聊、电脑桌面主对话、桌宠自由聊或语音通话）。 */
+export function isGlobalOwnerCrossSurfacePromiseSource(source: string | undefined): boolean {
+  return source !== undefined && GLOBAL_OWNER_CROSS_SURFACE_SOURCES.has(source)
+}
+
+/** 判断承诺条目是否属于跨端全端可见的主人约定（覆盖 QQ 主人私聊、桌面主对话、桌宠自由聊、非隔离语音通话及旧库遗留行）。 */
 export function isGlobalOwnerCrossSurfacePromise(
   item: { readonly source?: string; readonly conversation?: string },
 ): boolean {
   if (item.source === QQ_OWNER_PROMISE_SOURCE) {
     return item.conversation === '' || item.conversation === QQ_OWNER_LEGACY_CONVERSATION
+  }
+  if (
+    item.source === DESKTOP_OWNER_PROMISE_SOURCE
+    || item.source === PET_OWNER_PROMISE_SOURCE
+    || item.source === VOICE_OWNER_PROMISE_SOURCE
+  ) {
+    return item.conversation === ''
   }
   return item.conversation === QQ_OWNER_LEGACY_CONVERSATION
     && (item.source === QQ_OWNER_LEGACY_CONVERSATION || item.source === '' || item.source === undefined)
@@ -197,13 +234,31 @@ export function getOptionalService(ctx: OptionalServiceLookup | undefined, name:
   return ctx?.get(name)
 }
 
-export function readServiceRecord(ctx: OptionalServiceLookup | undefined, name: string): Record<string, unknown> | undefined {
-  const service = getOptionalService(ctx, name)
-  return isRecord(service) ? service : undefined
+/** 为后台静默调用优先选择关闭或最低思考档位（`off`/`none`/`minimal`/`low`）。 */
+export const pickLowReasoningEffort: ConfigureCall = (
+  controls: Readonly<LlmCallControls>,
+  modelInfo: Readonly<LlmResolvedModelInfo>,
+): LlmCallControls => {
+  const efforts = modelInfo.reasoning?.efforts
+  if (efforts === undefined || efforts.length === 0) return { ...controls }
+  const ids = efforts
+    .map(item => item.id)
+    .filter((id): id is ReasoningEffortId => typeof id === 'string' && id.length > 0)
+  for (const preferred of ['off', 'none', 'minimal', 'low']) {
+    const match = ids.find(id => String(id) === preferred)
+    if (match !== undefined) return { ...controls, reasoningEffort: match }
+  }
+  const first = ids[0]
+  return first === undefined ? { ...controls } : { ...controls, reasoningEffort: first }
 }
 
 /** 会话记忆隐私滤镜枚举切片（未安装记忆插件时默认 `'full'`）。 */
 export type CompanionMemoryLens = 'full' | 'workspace' | 'incognito'
+
+/** 判断当前会话隐私滤镜是否需要屏蔽跨会话个人成长、主观洞察、到期约定与跨会话生活记录（`'incognito'` 与 `'workspace'` 均隔离）。 */
+export function isPersonalHistoryIsolatedLens(lens: CompanionMemoryLens): boolean {
+  return lens === 'incognito' || lens === 'workspace'
+}
 
 function logCompanionLensDebug(ctx: OptionalServiceLookup, message: string, error: unknown): void {
   const logger = readDebugLogger(ctx)
@@ -289,6 +344,16 @@ export function verifiedPetTextForEvent(agent: Agent, event: SessionEvent): stri
   return verified !== undefined && verified.length > 0 ? verified : undefined
 }
 
+export function verifiedVoiceTextForEvent(agent: Agent, event: SessionEvent): string | undefined {
+  if (event.type !== 'user/message') return undefined
+  const sourceKind: string = event.data.source.kind
+  if (sourceKind !== 'avenlo-voice') return undefined
+  const messageId = typeof event.data.id === 'string' && event.data.id.length > 0 ? String(event.data.id) : undefined
+  if (messageId === undefined) return undefined
+  const verified = agent.ctx.get('avenloVoicePresence')?.verifiedAsrTextForMessage?.(agent.session.id, messageId)?.trim()
+  return verified !== undefined && verified.length > 0 ? verified : undefined
+}
+
 export function registerAgentToolOrFallback(
   owner: Context,
   agent: Agent,
@@ -308,6 +373,48 @@ export function registerAgentToolOrFallback(
 
 export function isTimestampMs(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && Number.isFinite(new Date(value).getTime())
+}
+
+const TZ_QUALIFIED_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-](\d{2}):?(\d{2}))$/iu
+
+/** 到期时间戳字段的统一格式示例说明，供工具 schema 与参数报错复用。 */
+export const DUE_AT_FORMAT_EXAMPLE = 'Unix 毫秒数字（如 1763114400000）或带时区的 ISO-8601 字符串（如 "2026-12-25T23:00:00+08:00" 或 "2026-12-25T15:00:00Z"；不接受无时区日期/时间）'
+
+/**
+ * 解析到期时刻为非负 Unix 毫秒：支持有限非负数字与带时区偏移或 `Z` 的 ISO-8601 字符串，
+ * 严格拒绝无时区日期/时间、非法公历日期或越界时区偏移（返回 `null`）。
+ */
+export function parseDueAtMs(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return isTimestampMs(value) ? Math.trunc(value) : null
+  }
+  if (typeof value !== 'string') return null
+  const match = TZ_QUALIFIED_ISO_RE.exec(value.trim())
+  if (match === null) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = match[6] === undefined ? 0 : Number(match[6])
+  const fraction = match[7] === undefined ? 0 : Number(match[7].slice(0, 3).padEnd(3, '0'))
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day))
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
+    return null
+  }
+  const tz = match[8] ?? ''
+  let offsetMinutes = 0
+  if (tz.toUpperCase() !== 'Z') {
+    const offHour = Number(match[9])
+    const offMin = Number(match[10])
+    if (offHour > 23 || offMin > 59) return null
+    offsetMinutes = (tz.startsWith('-') ? -1 : 1) * (offHour * 60 + offMin)
+  }
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, fraction) - offsetMinutes * 60_000
+  return isTimestampMs(utcMs) ? utcMs : null
 }
 
 export function hasAsciiControlChar(value: string): boolean {

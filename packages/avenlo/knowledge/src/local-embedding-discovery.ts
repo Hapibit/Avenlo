@@ -5,6 +5,7 @@
  */
 
 import { resolveLocalEmbeddingConfig } from './local-embedding.ts'
+import { CONTROL_CHAR_PATTERN, hasCanonicalLoopbackAuthority } from './shared/utils.ts'
 import type {
   LocalEmbeddingCandidate,
   LocalEmbeddingProbeOutcome,
@@ -66,7 +67,6 @@ export const DEFAULT_LOCAL_EMBEDDING_TARGETS: readonly LocalEmbeddingProbeTarget
 const MAX_DISCOVERY_TIMEOUT_MS = 30_000
 const MAX_REASON_LENGTH = 200
 const LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', '[::1]', 'localhost']
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/u
 const VALID_RUNTIMES: readonly LocalEmbeddingRuntimeKind[] = ['ollama', 'lmstudio', 'openai-compatible']
 const INVALID_TARGET_ERROR = 'knowledge: 本地词向量探测地址必须是无凭据、查询参数和片段的本机环回 HTTP(S) 地址。'
 
@@ -151,15 +151,6 @@ function resolveTimeoutMs(timeoutMs: number | undefined): number {
     throw new Error('knowledge: 本地词向量探测超时时间必须是大于 0 的有限毫秒数。')
   }
   return Math.min(MAX_DISCOVERY_TIMEOUT_MS, Math.ceil(timeoutMs))
-}
-
-function hasCanonicalLoopbackAuthority(rawUrl: string): boolean {
-  const schemeSep = rawUrl.indexOf('://')
-  if (schemeSep < 0) return false
-  const rest = rawUrl.slice(schemeSep + 3)
-  const authorityEnd = rest.search(/[/?#]/u)
-  const authority = (authorityEnd < 0 ? rest : rest.slice(0, authorityEnd)).toLowerCase()
-  return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/u.test(authority)
 }
 
 function resolveLoopbackTarget(target: LocalEmbeddingProbeTarget): ResolvedProbeTarget {

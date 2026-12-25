@@ -22,9 +22,10 @@ import { inferMemoryMetadata, PROMISE_DEFAULT_TTL_MS } from './confirmation-poli
 import { defaultScope, isExplicitPromiseText, isTemporaryMemory, needsSensitiveConfirmation, refuseSecrets, sameFact, visible } from './evolution.ts'
 import { hasSameLanguageZeroOverlap, isKnowledgeBaseDuplicateText, isRelatedReplacementTarget, matchesWrite, matchesForget, matchesMerge, matchesReplacement, passesSemanticSafetyGate, refuseDeniedWrite } from './authority.ts'
 import { memoryView } from './workspace.ts'
-import { isLiveNonSubagentRoot } from './subagent-bridge.ts'
+import { createLiveMemoryToolControl } from './subagent-bridge.ts'
 import { isOwnerSource, isSkydiveContinuation } from './sources.ts'
 import {
+  companionRoutingHintForMemoryText,
   normalizeMemoryDraftArgs,
   normalizeMemoryForgetArgs,
   normalizeMemoryIndexArgs,
@@ -38,11 +39,11 @@ import {
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     /** Internal voice delegation handoff issued by `avenlo-voice`. */
-    'avenlo-voice': { kind: 'avenlo-voice' }
+    'avenlo-voice': { kind: 'avenlo-voice'; skydive?: true }
     /** Read-only legacy voice handoff marker kept for pre-rename session logs. */
     'dsh-livevoice': { kind: 'dsh-livevoice' }
     /** Final ASR text issued by the live voice owner; internal handoffs use `avenlo-voice`. */
-    'user-voice': { kind: 'user'; form: 'voice-final'; callToken: string; transcriptId: string }
+    'user-voice': { kind: 'user'; form: 'voice-final'; skydive?: true; callToken: string; transcriptId: string }
   }
 }
 
@@ -156,9 +157,10 @@ export function registerMemoryToolWithDeferral(
 const STR = { type: 'string' } as const
 const REQ_STR = { type: 'string', required: true } as const
 const STR_ARR = { type: 'array', items: STR } as const
-const CAT_PARAM = { type: 'string', required: true, enum: ['user_fact', 'ai_background', 'shared_experience'] } as const
-const NATURE_PARAM = { type: 'string', required: true, enum: ['reported', 'observed', 'fictional'] } as const
-const SEQ_PARAM = { type: 'integer', description: '当前会话真实用户消息 seq；仅有多条输入时必填。' } as const
+const CAT_OUT = { type: 'string', required: true, enum: ['user_fact', 'ai_background', 'shared_experience'] } as const
+const CAT_PARAM = { type: 'string', required: true, enum: ['user_fact', 'ai_background', 'shared_experience'], description: '记忆分类：user_fact（用户真实事实/偏好/约束，不可与 nature=fictional 搭配）、ai_background（助手角色/能力背景）、shared_experience（共同经历与协作经验）。' } as const
+const NATURE_PARAM = { type: 'string', required: true, enum: ['reported', 'observed', 'fictional'], description: '来源性质：reported（用户口述事实/偏好）、observed（带会话事件依据的观察）、fictional（角色/模拟设定，禁止与 category=user_fact 搭配）。' } as const
+const SEQ_PARAM = { type: 'integer', description: '通常省略，默认自动绑定本轮最新用户输入；仅在明确回指历史消息时填写该真实用户消息的 seq。' } as const
 const toOptId = (id?: string): MemoryId | undefined => (id === undefined ? undefined : memoryId(id))
 
 const output = {
@@ -180,7 +182,7 @@ const searchOutput = {
     mode: { type: 'string', enum: ['hybrid', 'hybrid-partial', 'keyword'], required: true },
     reason: STR,
     records: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
-      id: REQ_STR, category: CAT_PARAM, text: REQ_STR, useCount: { type: 'integer', required: true }, lastUsedAt: REQ_STR,
+      id: REQ_STR, category: CAT_OUT, text: REQ_STR, useCount: { type: 'integer', required: true }, lastUsedAt: REQ_STR,
     } } },
   } },
 } as const
@@ -201,11 +203,11 @@ const forgetOutput = {
   } },
 } as const
 
-function describeWrite(outcome: MemoryWriteResult | { cancelled: true }) {
-  const result = JSON.stringify(outcome)
+function describeWrite(outcome: MemoryWriteResult | { cancelled: true }, routingHint?: string) {
+  const attachHint = routingHint !== undefined && !('cancelled' in outcome)
+  const result = JSON.stringify(attachHint ? { ...outcome, routingHint } : outcome)
   if ('cancelled' in outcome) return { result, state: 'cancelled' as const }
-  const id = (outcome.record ?? outcome.draft)?.id
-  return { result, state: outcome.state, ...pickDefined({ id, duplicate: outcome.duplicate }) }
+  return { result, state: outcome.state, ...pickDefined({ id: (outcome.record ?? outcome.draft)?.id, duplicate: outcome.duplicate }) }
 }
 
 /** 从一条 `user/message` 会话事件提取已核验文本（直连用户消息、已核验 ASR 或桌宠消息）。 */
@@ -352,13 +354,7 @@ export function registerMemoryTools(
     }) => void
   },
 ): () => void {
-  const control = (caller: Agent | undefined, signal: AbortSignal): AbortSignal => {
-    if (caller !== agent || agent.ctx.get('agents')?.get(agent.id) !== agent) throw new Error('memory: 调用方不是登记时的 live Agent。')
-    if (!isLiveNonSubagentRoot(agent.ctx.get('agents'), agent)) throw new Error('memory: 子任务不能自动取得主会话的长期记忆。')
-    const combined = AbortSignal.any([lifetime, signal])
-    combined.throwIfAborted()
-    return combined
-  }
+  const control = createLiveMemoryToolControl(agent, lifetime)
   const readVerifiedEvidence = async (
     detail: string, nature: MemorySource['nature'], signal: AbortSignal,
     seq?: number, callId?: string, candidateText?: string, checkDeniedWrite = true,
@@ -411,14 +407,14 @@ export function registerMemoryTools(
       planAccess: 'read',
       isConcurrencySafe: () => true,
       timeoutMs: 30_000,
-      description: '召回长期记忆与检索模式。提及“还记得”/既往约定/偏好且 <recent_memory>/<core_memory> 未覆盖时先查勿猜。',
+      description: '召回长期记忆与检索模式。提及“还记得”/既往约定/偏好且 <recent_memory>/<core_memory> 未覆盖时先查勿猜。边界：查用户上传文档/手册改用 avenlo_kb_search；查本地工作区代码改用 grep/read；查历史对话原文改用 session_search；查搭子日常/日记/口头约定改用 avenlo_companion_life；查个人定时提醒待办改用 avenlo_companion_todo。',
       parameters: {
-        query: { type: 'string', required: true, description: '查询词。' },
-        category: { type: 'string', enum: ['user_fact', 'ai_background', 'shared_experience'], description: '分类。' },
-        domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '域。' },
-        topic: { type: 'string', description: '主题。' },
-        cross_workspace: { type: 'boolean', description: '跨工作区参考（默认 false）。' },
-        limit: { type: 'integer', description: '上限（1–20，默认 5）。' },
+        query: { type: 'string', required: true, description: '检索关键词或自然语言问题（中英文均可，优先含核心实体、项目名或偏好词）。' },
+        category: { type: 'string', enum: ['user_fact', 'ai_background', 'shared_experience'], description: '可选分类过滤：user_fact（用户真实事实/偏好）、ai_background（助手设定/背景）、shared_experience（共同经历）。' },
+        domain: { type: 'string', enum: [...MEMORY_DOMAINS], description: '可选业务域过滤：daily（日常偏好与约束）、project（项目规范/决策/避坑）、study（学习错题与薄弱点）。' },
+        topic: { type: 'string', description: '可选学科或模块主题子串过滤（不确定时可先用 avenlo_memory_index 浏览桶目录）。' },
+        cross_workspace: { type: 'boolean', description: '是否附带只读跨工作区参考命中（默认 false；workspace 透镜下忽略）。' },
+        limit: { type: 'integer', description: '最多返回条数（1–20 整数，默认 5）。' },
       }, output: searchOutput,
       async execute(rawArgs, exec) {
         const signal = control(exec.agent, exec.signal)
@@ -504,15 +500,15 @@ export function registerMemoryTools(
     ...(['remember', 'correct'] as const).map(operation => defineTool({
       name: operation === 'remember' ? 'avenlo_memory_remember' : 'avenlo_memory_correct',
       description: operation === 'remember'
-        ? '按用户原话记录长期偏好、协作反馈、项目约定/决策或已验证坑点（默认 global；项目限定用 workspace；临时近况用 session）。勿记一次性任务指令、普通问答、未确认推测或虚构/搭子模拟内容；若与既有记忆冲突，先用 avenlo_memory_search 查旧 id 并改用 avenlo_memory_correct 替换。例：{"category":"user_fact","text":"本项目统一用 pnpm 禁止 npm","detail":"用户明确约定","nature":"reported","scope":"workspace","kind":"convention"}'
-        : '更正已有记忆：以用户最新原话为准，先用 avenlo_memory_search 查得可见条目 id 传入 replaces 停用旧值并保留历史。勿写入一次性任务指令、普通问答、未确认推测或虚构/搭子模拟内容。例：{"category":"user_fact","text":"本项目改用 Rust 重写后端","detail":"用户明确更正技术栈","nature":"reported","scope":"workspace","replaces":"<search返回的旧id>"}',
+        ? '按用户原话记录长期偏好、协作反馈、项目约定/决策或已验证坑点（默认 global；项目限定用 workspace；临时近况用 session）。勿记一次性任务指令、普通问答、未确认推测或虚构/搭子模拟内容；严禁用于修改搭子名字/对用户的称呼/长期语气风格（改用 avenlo_companion_profile_set）、本轮临时语气姿态（改用 avenlo_companion_posture）或个人定时提醒待办（改用 avenlo_companion_todo）。若与既有记忆冲突，先用 avenlo_memory_search 查旧 id 并改用 avenlo_memory_correct 替换。例：{"category":"user_fact","text":"本项目统一用 pnpm 禁止 npm","detail":"用户明确约定","nature":"reported","scope":"workspace","kind":"convention"}'
+        : '更正已有记忆：以用户最新原话为准，先用 avenlo_memory_search 查得可见条目 id 传入 replaces 停用旧值并保留历史。勿写入一次性任务指令、普通问答、未确认推测或虚构/搭子模拟内容；严禁用于修改搭子名字/对用户的称呼/长期语气风格（改用 avenlo_companion_profile_set）、本轮临时语气姿态（改用 avenlo_companion_posture）或个人定时提醒待办（改用 avenlo_companion_todo）。例：{"category":"user_fact","text":"本项目改用 Rust 重写后端","detail":"用户明确更正技术栈","nature":"reported","scope":"workspace","replaces":"<search返回的旧id>"}',
       parameters: {
         category: CAT_PARAM,
         text: { type: 'string', required: true, description: '由用户原话支持的正文，最多4096字节。' },
         detail: { type: 'string', required: true, description: '会随正文保留的来源说明，不是授权证明；敏感内容须确认，凭据拒绝保存。' },
         nature: NATURE_PARAM,
         scope: { type: 'string', enum: ['global', 'workspace', 'session'], description: '可选范围，身份由当前会话解析；扩大范围需要确认。' },
-        expires_at: { type: 'string', examples: ['2026-12-31T00:00:00Z'], description: '可选到期时间，严格ISO UTC。' },
+        expires_at: { type: 'string', examples: ['2026-12-31T00:00:00Z', '2026-12-31T23:59:59+08:00'], description: '可选到期时间，支持 ISO-8601 UTC（如 2026-12-31T00:00:00Z）或带时区偏移格式（如 2026-12-31T23:59:59+08:00，自动归一化为 UTC）。' },
         replaces: {
           type: 'string',
           ...(operation === 'correct' ? { required: true as const } : {}),
@@ -735,7 +731,7 @@ export function registerMemoryTools(
           || scopeUpgradeToGlobal
           || zeroOverlapParaphrase
         const result = await host.write(proposal, view, { agent, signal, view, verifiedSourceText: evidence.text }, confirmation)
-        const described = describeWrite(result)
+        const described = describeWrite(result, operation === 'remember' ? companionRoutingHintForMemoryText(args.text) : undefined)
         return masteryDowngraded
           ? { ...described, result: `${described.result}（提示：study 域不可跳过间隔复测直接标为 mastered，已按规则记录为 reviewing。）` }
           : described
@@ -762,7 +758,20 @@ export function registerMemoryTools(
         const semanticallyGrounded = hasGroundedSource(evidence.text, args.text)
         if (args.replaces !== undefined) {
           const old = store.get(memoryId(args.replaces), view)
-          if (old === undefined || old.category !== args.category || !passesSemanticSafetyGate([evidence.text], args.text) || (!matchesReplacement(evidence.text, args.text, old) && (!semanticallyGrounded || !isRelatedReplacementTarget(evidence.text, args.text, old, { directOwnerUtterance: evidence.direct, proposedCategory: args.category })))) throw new Error('memory: 原话未授权更正这个草稿目标。')
+          if (old === undefined) {
+            throw new Error('memory: 未找到目标记忆，请先调用 avenlo_memory_search 核对 ID。')
+          }
+          if (old.category !== args.category) {
+            throw new Error('memory: 跨分类更正被拒绝，请保持 category 一致。')
+          }
+          const isAuthorized = passesSemanticSafetyGate([evidence.text], args.text)
+            && (matchesReplacement(evidence.text, args.text, old)
+              || (semanticallyGrounded && isRelatedReplacementTarget(evidence.text, args.text, old, {
+                directOwnerUtterance: evidence.direct, proposedCategory: args.category,
+              })))
+          if (!isAuthorized) {
+            throw new Error('memory: 原话未授权更正这个草稿目标。')
+          }
         } else if (!matchesWrite(evidence.text, args.text) && !semanticallyGrounded) throw new Error('memory: 原话与草稿正文不匹配，未写入。')
         const scope = isTemporaryMemory(evidence.text)
           ? { kind: 'session' as const, sessionId: agent.session.id } : defaultScope(args.text, view)
@@ -793,8 +802,8 @@ export function registerMemoryTools(
         const args = normalizeMemoryForgetArgs(rawArgs)
         const evidence = await readVerifiedEvidence('忘记请求', 'reported', signal, args.source_seq, exec.rootCallId, undefined, false)
         const view = memoryView(agent.ctx, agent.session.id), ids = args.ids.map(memoryId)
-        if (ids.length < 1 || ids.length > 20 || new Set(ids).size !== ids.length) throw new Error('memory: 需要1–20个不同身份。')
-        const records = ids.map((id) => { const row = store.getForgettable(id, view); if (!row) throw new Error('memory: 条目无效或不可见。'); return row })
+        if (ids.length < 1 || ids.length > 20 || new Set(ids).size !== ids.length) throw new Error('memory: 需要1–20个不同身份（ids 须为 1–20 个不重复的有效记忆 id）。下一步建议：请先调用 avenlo_memory_search 获取真实条目 id，或调用 avenlo_memory_index 浏览主题目录后再检索。')
+        const records = ids.map((id) => { const row = store.getForgettable(id, view); if (!row) throw new Error(`memory: 条目无效或不可见（id=${id}）。下一步建议：请先调用 avenlo_memory_search 查得当前会话可见的真实条目 id（或先用 avenlo_memory_index 浏览已有主题），勿传入已遗忘或编造的 id。`); return row })
         if (/不要忘|别忘|不许忘|保留|别删|不要删|不删除|取消/u.test(evidence.text + evidence.later)) throw new Error('memory: 用户要求保留或取消，未忘记。')
         const current = store.listApproved(view).filter(row => row.source.kind !== 'owner-ui' && row.source.kind !== 'subagent-proposal' && row.source.sessionId === agent.session.id
           && row.source.seqs.some(seq => evidence.ownUserSeqs.some(own => own === seq) && seq < evidence.sourceSeq)), latest = current[0]
@@ -850,7 +859,7 @@ export function registerMemoryTools(
       parameters: {
         id: { type: 'string', required: true, description: '要推进复习状态的学习域记忆条目 id（先通过 avenlo_memory_search 或 <study_review_due> 获取）。' },
         rating: { type: 'integer', required: true, enum: [1, 2, 3, 4], examples: [3], description: 'FSRS-6 回忆评分：1=Again, 2=Hard, 3=Good, 4=Easy。' },
-        source_seq: { type: 'integer', description: '用户本次作答或自评对应的真实用户输入 seq；只有一条输入时可省略。' },
+        source_seq: SEQ_PARAM,
       },
       output,
       async execute(rawArgs, exec) {

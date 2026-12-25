@@ -685,4 +685,131 @@ describe('Sprint E Memory Poteto Regressions (P1-M1..M3 + P2-M1)', () => {
     expect(store.search('外部新增词条丙', undefined, 5, view).map(r => r.id)).toEqual([memoryId('w5c-ext-new')])
     closeCoreDb(dir)
   })
+
+  it('blocks tombstone resurrection inside serialized mutate() under concurrent forget for both remember() and propose()', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-tombstone-race-'))
+    dirs.push(dir)
+    const sig = new AbortController().signal
+    const sid = SessionId('sess-tombstone-race')
+    const view = { sessionId: sid }
+
+    const store = await MemoryStore.open(dir)
+    cleanups.push(() => { store.close(); closeCoreDb(dir) })
+
+    const secretText = '用户的内部测试代号是 银河九号 严禁自动复活'
+    const first = await store.remember({
+      category: 'user_fact',
+      text: secretText,
+      source: { sessionId: sid, seqs: [1], detail: 'seed', nature: 'reported' },
+      scope: { kind: 'global' },
+    }, view, sig)
+    expect(first.record).toBeDefined()
+    const firstId = first.record!.id
+
+    const persistence = Reflect.get(store, 'persistence') as StorePersistenceEngine
+    const storeB = await MemoryStore.open(dir)
+    cleanups.push(() => { storeB.close() })
+
+    // Hold store.serialize while storeB commits forget(); then store's queued remember()/propose() run inside mutate()
+    let releaseBlocker!: () => void
+    const holdGate = new Promise<void>((resolveGate) => { releaseBlocker = resolveGate })
+    const serializeFn = Reflect.get(persistence, 'serialize')
+    const holdTask = serializeFn.call(persistence, async () => { await holdGate })
+
+    // Neither remember() nor propose() sees the tombstone yet during pre-lock check!
+    const racingRemember = store.remember({
+      category: 'user_fact',
+      text: secretText,
+      source: { sessionId: sid, seqs: [2], detail: 'race-remember', nature: 'reported' },
+      scope: { kind: 'global' },
+    }, view, sig)
+    const racingPropose = store.propose({
+      category: 'user_fact',
+      text: secretText,
+      source: { sessionId: sid, seqs: [3], detail: 'race-propose', nature: 'reported' },
+      scope: { kind: 'global' },
+    }, sig, view)
+
+    // Concurrent forget lands in avenlo-core.sqlite BEFORE store's mutate() callbacks execute
+    await storeB.forget(firstId, sig)
+    releaseBlocker()
+    await holdTask
+
+    await expect(racingRemember).rejects.toThrow(/墓碑/u)
+    await expect(racingPropose).rejects.toThrow(/墓碑/u)
+    expect(storeB.search('银河九号', undefined, 5, view)).toEqual([])
+    await store.syncIfStaleOnDisk()
+    expect(store.search('银河九号', undefined, 5, view)).toEqual([])
+    expect((await store.sessionOverview(view, 'all', 0, 0, 0, 0)).pending).toEqual([])
+
+    // Explicit owner-ui write remains allowed
+    const ownerRewrite = await store.remember({
+      category: 'user_fact',
+      text: secretText,
+      source: { kind: 'owner-ui', operationId: 'op-owner-readd', detail: 'owner-readd', nature: 'reported' },
+      scope: { kind: 'global' },
+    }, view, sig)
+    expect(ownerRewrite.state).toBe('active')
+  })
+
+  it('bumps usageOverlayRev on belief updates/disk sync and preserves unflushed dirtyUtilityDeltas across reconcileFromDisk and flush', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'avenlo-usage-overlay-rev-'))
+    dirs.push(dir)
+    const db = new MemoryRuntimeDb(dir)
+    cleanups.push(() => { db.close() })
+    const tracker = new MemoryUsageTracker()
+    const rec = makeBaseRecord({ id: memoryId('mem-overlay-1'), factId: memoryId('mem-overlay-1') })
+    const doc = makeDoc([rec])
+    db.syncRecords(doc.records, 1)
+
+    // 1) recordBeliefUpdate MUST bump overlayRevision
+    const rev0 = tracker.overlayRevision
+    tracker.recordBeliefUpdate(rec.id, 'support', { weight: 1.5 })
+    expect(tracker.overlayRevision).toBeGreaterThan(rev0)
+
+    // 2) Disk belief sync via reconcileFromDisk MUST also bump overlayRevision
+    const freshTracker = new MemoryUsageTracker()
+    db.upsertBeliefStatesBatch([{ cardId: rec.id, belief: tracker.effectiveBeliefOf(rec)! }])
+    const revBeforeSync = freshTracker.overlayRevision
+    freshTracker.reconcileFromDisk(db, doc)
+    expect(freshTracker.overlayRevision).toBeGreaterThan(revBeforeSync)
+    expect(freshTracker.effectiveBeliefOf(rec)).toBeDefined()
+
+    // 3) Unflushed dirtyUtilityDeltas MUST NOT be clobbered by reconcileFromDisk or prepareDirtyUsageFlush
+    db.recordRetrievalStats([{ id: rec.id, baseUseCount: 1 }], '2026-12-18T12:05:00.000Z')
+    db.updateRetrievalUtility([rec.id], 0.5, -5.0)
+    const dirtyTracker = new MemoryUsageTracker()
+    dirtyTracker.hydrateFromRuntimeDb(db)
+    expect(dirtyTracker.utilityScoreOf(rec.id)).toBe(0.5)
+
+    const failingDb = {
+      setMetaValue: () => false,
+      getPersistenceFailureCount: () => 0,
+      updateRetrievalUtility: () => 'error' as const,
+      upsertBeliefStatesBatch: () => false,
+      loadRetrievalStats: (ids?: readonly MemoryId[]) => db.loadRetrievalStats(ids),
+    } as never
+    dirtyTracker.recordRetrievalFeedback(failingDb, { kind: 'causal_verified_pass', recordIds: [rec.id] })
+    // 0.5 (disk) + 0.8 (unflushed delta) = 1.3
+    expect(dirtyTracker.utilityScoreOf(rec.id)).toBe(1.3)
+
+    // reconcileFromDisk sees disk utilityScore=0.5, MUST preserve unflushed +0.8 -> 1.3
+    dirtyTracker.reconcileFromDisk(db, doc)
+    expect(dirtyTracker.utilityScoreOf(rec.id)).toBe(1.3)
+
+    // Even if disk advanced independently by +0.5 (to 1.0), reconcileFromDisk merges 1.0 + 0.8 = 1.8
+    db.updateRetrievalUtility([rec.id], 0.5, -5.0)
+    dirtyTracker.reconcileFromDisk(db, doc)
+    expect(dirtyTracker.utilityScoreOf(rec.id)).toBe(1.8)
+
+    // prepareDirtyUsageFlush while updateRetrievalUtility STILL fails also preserves pending delta
+    dirtyTracker.recordDerivedUsage(db, [rec], '2026-12-18T12:10:00.000Z')
+    dirtyTracker.prepareDirtyUsageFlush(doc, failingDb)
+    expect(dirtyTracker.utilityScoreOf(rec.id)).toBe(1.8)
+
+    // Once real SQLite succeeds during flush, delta flushes cleanly and matches disk (1.0 + 0.8 = 1.8)
+    dirtyTracker.prepareDirtyUsageFlush(doc, db)
+    expect(dirtyTracker.utilityScoreOf(rec.id)).toBe(1.8)
+    expect(db.loadRetrievalStats([rec.id]).get(rec.id)?.utilityScore).toBe(1.8)
+  })
 })

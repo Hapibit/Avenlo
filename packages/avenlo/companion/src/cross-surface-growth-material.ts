@@ -6,29 +6,22 @@
 import type { StatementSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { loadCoreTombstoneMatcher, type CoreTombstoneMatcher } from './core-tombstone-matcher.ts'
+import {
+  formatClockHm,
+  hasVerifiedQqOwner,
+  inspectCoreTables,
+  sanitizeCrossSurfaceSnippet,
+} from './cross-surface-sanitize.ts'
 import { clipBoundedText } from './generation-silent-helpers.ts'
-import { checkGrowthRetention, checkNoCredentialRetention, checkRetentionConsent, growthCandidate } from './growth-retention.ts'
+import { checkGrowthRetention, checkNoCredentialRetention, growthCandidate } from './growth-retention.ts'
 import { isValidGrowthLayer, isValidGrowthStream, sanitizeEvidenceMemoryIds } from './persona-tree.ts'
 import { inspectCompanionSession } from './session-evidence.ts'
-import { isLiveRootAgent, isRecord, isSafeRoleText, pickDefined, readMemorySessionLens } from './shared.ts'
+import { isLiveRootAgent, isPersonalHistoryIsolatedLens, isRecord, isSafeRoleText, pickDefined, readMemorySessionLens } from './shared.ts'
 import type { CompanionStore } from './store.ts'
 import type { GrowthNodeLayer, GrowthStreamKind } from './types.ts'
 
-const INSPECTED_GROWTH_TABLES_SQL =
-  "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('im_identities', 'qq_chat_messages', 'memories')"
-const SESSION_ONLY_RE = /仅本会话/u
-const HTML_TAG_RE = /<\/?[\w:-]+>/gu
-const SECRET_LIKE_RE = new RegExp(
-  [
-    '\\bsk-[A-Za-z0-9_-]{16,}\\b',
-    '|\\bgh[pousr]_[A-Za-z0-9]{20,}\\b',
-    '|\\bAKIA[0-9A-Z]{16}\\b',
-    '|-----BEGIN\\s+[A-Z0-9\\s-]*PRIVATE\\s+KEY-----',
-    '|\\bBearer\\s+[A-Za-z0-9._~+/=-]{8,}\\b',
-    '|(?:api[_-]?key|password|passwd|secret|access[_-]?token)\\s*[:=：]\\s*\\S{8,}',
-  ].join(''),
-  'iu',
-)
+const GROWTH_CORE_TABLES = ['im_identities', 'qq_chat_messages', 'memories', 'memory_tombstones'] as const
 
 const MAX_QQ_TURNS = 24
 const MAX_MEMORIES_TOTAL = 24
@@ -67,40 +60,6 @@ export interface ParsedGrowthProposal {
   readonly evidenceMemoryIds?: readonly string[]
 }
 
-function collapseCleanText(raw: string): string {
-  const withoutTags = raw.replaceAll(HTML_TAG_RE, ' ')
-  let cleaned = ''
-  for (let i = 0; i < withoutTags.length; i += 1) {
-    const code = withoutTags.charCodeAt(i)
-    cleaned += code <= 0x1f || code === 0x7f ? ' ' : (withoutTags[i] ?? '')
-  }
-  return cleaned.replaceAll(/\s+/gu, ' ').trim()
-}
-
-function passesRetentionConsent(text: string): boolean {
-  try {
-    checkRetentionConsent([text])
-    return true
-  } catch (error: unknown) {
-    if (!(error instanceof Error)) throw error
-    return false
-  }
-}
-
-export function sanitizeCrossSurfaceSnippet(raw: unknown, maxChars: number, checkConsent: boolean): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) return undefined
-  if (SESSION_ONLY_RE.test(trimmed) || SECRET_LIKE_RE.test(trimmed)) return undefined
-  if (!isSafeRoleText([trimmed])) return undefined
-  if (checkConsent && !passesRetentionConsent(trimmed)) return undefined
-  const collapsed = collapseCleanText(trimmed)
-  if (collapsed.length === 0 || SESSION_ONLY_RE.test(collapsed) || SECRET_LIKE_RE.test(collapsed)) return undefined
-  if (!isSafeRoleText([collapsed])) return undefined
-  const bounded = clipBoundedText(collapsed, maxChars)
-  return bounded.length > 0 ? bounded : undefined
-}
-
 export function extractSessionBlockText(content: readonly { readonly type: string; readonly text?: unknown }[]): string {
   const parts: string[] = []
   for (const block of content) {
@@ -109,11 +68,6 @@ export function extractSessionBlockText(content: readonly { readonly type: strin
     }
   }
   return parts.join(' ').trim()
-}
-
-function formatClockHm(epochMs: number): string {
-  const date = new Date(epochMs)
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
 function isTimestampPassed(value: unknown, nowMs: number): boolean {
@@ -134,29 +88,12 @@ function isTimestampInFuture(value: unknown, nowMs: number): boolean {
   return false
 }
 
-function inspectGrowthTables(prepare: (sql: string) => StatementSync): Set<string> {
-  const rows = prepare(INSPECTED_GROWTH_TABLES_SQL).all()
-  const tables = new Set<string>()
-  for (const row of rows) {
-    if (isRecord(row) && typeof row['name'] === 'string') tables.add(row['name'])
-  }
-  return tables
-}
-
-function hasVerifiedQqOwner(prepare: (sql: string) => StatementSync, tables: ReadonlySet<string>): boolean {
-  if (!tables.has('im_identities') || !tables.has('qq_chat_messages')) return false
-  const verified = prepare(
-    "SELECT 1 AS verified FROM im_identities WHERE platform = 'qq' AND is_owner = 1 LIMIT 1",
-  ).get()
-  return verified !== undefined
-}
-
 /** 在当前事务中统计自 `lastCountedId` 以来新增的已验证 QQ 主人私聊入站消息数及最新 ID。 */
 export function countNewQqOwnerInboundInTx(
   prepare: (sql: string) => StatementSync,
   lastCountedId: number,
 ): { readonly count: number; readonly maxId: number | undefined } {
-  const tables = inspectGrowthTables(prepare)
+  const tables = inspectCoreTables(prepare, GROWTH_CORE_TABLES)
   if (!hasVerifiedQqOwner(prepare, tables)) return { count: 0, maxId: undefined }
   const row = prepare(
     'SELECT COUNT(1) AS cnt, MAX(id) AS max_id FROM qq_chat_messages '
@@ -172,6 +109,7 @@ export function countNewQqOwnerInboundInTx(
 function readVerifiedQqMessages(
   prepare: (sql: string) => StatementSync,
   tables: ReadonlySet<string>,
+  tombstones: CoreTombstoneMatcher,
 ): { readonly messages: readonly string[]; readonly latestQqMessageId: number | undefined } {
   if (!hasVerifiedQqOwner(prepare, tables)) return { messages: [], latestQqMessageId: undefined }
   const maxRow = prepare(
@@ -190,11 +128,12 @@ function readVerifiedQqMessages(
     if (direction !== 'in' && direction !== 'out') continue
     const createdAt = row['created_at']
     if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) continue
+    if (tombstones.matches(row['text'])) continue
     const speaker = direction === 'in' ? '主人' : '我'
     const prefix = `${formatClockHm(createdAt)} ${speaker}: `
     const maxLen = Math.max(1, MAX_CROSS_SURFACE_ITEM_CHARS - Array.from(prefix).length)
     const clean = sanitizeCrossSurfaceSnippet(row['text'], maxLen, direction === 'in')
-    if (clean === undefined) continue
+    if (clean === undefined || tombstones.matches(clean)) continue
     desc.push(`${prefix}${clean}`)
   }
   return { messages: desc.reverse(), latestQqMessageId }
@@ -264,31 +203,75 @@ function readGlobalActiveMemories(
   return picked
 }
 
-function extractSnippetsFromEvents(events: readonly SessionEvent[]): readonly string[] {
-  const localDesc: string[] = []
-  for (let idx = events.length - 1; idx >= 0 && localDesc.length < 8; idx -= 1) {
-    const ev = events[idx]
-    if (ev === undefined) continue
-    if (ev.type === 'user/message' && ev.data.source.kind === 'user') {
-      const clean = sanitizeCrossSurfaceSnippet(extractSessionBlockText(ev.data.content), MAX_CROSS_SURFACE_ITEM_CHARS - 6, true)
-      if (clean !== undefined) localDesc.push(`主人: ${clean}`)
-    } else if (ev.type === 'assistant/message') {
-      const clean = sanitizeCrossSurfaceSnippet(extractSessionBlockText(ev.data.message.content), MAX_CROSS_SURFACE_ITEM_CHARS - 4, false)
-      if (clean !== undefined) localDesc.push(`我: ${clean}`)
+const AUXILIARY_CONTEXT_FORMS: ReadonlySet<string> = new Set([
+  'instructions',
+  'catalog',
+  'snapshot',
+  'notice',
+  'relay',
+  'recall',
+])
+
+/** 判断会话 `user/message` 来源是否属于真实电脑桌面人类输入（排除 Skydive 续步与 QQ 桥接消息）。 */
+export function isGenuineDesktopHumanUserSource(source: { readonly kind: string }): boolean {
+  if (source.kind !== 'user') return false
+  if ('skydiveContinuation' in source && source.skydiveContinuation === true) return false
+  if ('origin' in source && source.origin === 'avenlo-qq-owner') return false
+  return true
+}
+
+/** 判断会话 `user/message` 来源是否为同一轮内附加的只读上下文注入（不应打断当前人类轮归属）。 */
+export function isAuxiliaryContextUserSource(source: { readonly kind: string }): boolean {
+  if (source.kind === 'runtime-context') return true
+  if (source.kind === 'user') return false
+  return 'form' in source && typeof source.form === 'string' && AUXILIARY_CONTEXT_FORMS.has(source.form)
+}
+
+export function extractSnippetsFromEvents(events: readonly SessionEvent[]): readonly string[] {
+  const lines: string[] = []
+  let inHumanTurn = false
+  for (const ev of events) {
+    if (ev.type === 'turn/start' || ev.type === 'turn/end') {
+      inHumanTurn = false
+      continue
+    }
+    if (ev.type === 'user/message') {
+      if (isGenuineDesktopHumanUserSource(ev.data.source)) {
+        inHumanTurn = true
+        const clean = sanitizeCrossSurfaceSnippet(
+          extractSessionBlockText(ev.data.content),
+          MAX_CROSS_SURFACE_ITEM_CHARS - 6,
+          true,
+        )
+        if (clean !== undefined) lines.push(`主人: ${clean}`)
+      } else if (!isAuxiliaryContextUserSource(ev.data.source)) {
+        inHumanTurn = false
+      }
+      continue
+    }
+    if (ev.type === 'assistant/message') {
+      if (!inHumanTurn) continue
+      const clean = sanitizeCrossSurfaceSnippet(
+        extractSessionBlockText(ev.data.message.content),
+        MAX_CROSS_SURFACE_ITEM_CHARS - 4,
+        false,
+      )
+      if (clean !== undefined) lines.push(`我: ${clean}`)
     }
   }
-  return localDesc.reverse()
+  return lines.slice(-8)
 }
 
 async function readLiveDesktopRootSnippets(
   ctx: Context,
   recentBuckets: ReadonlyMap<string, DesktopSessionSnippetBucket>,
+  tombstones: CoreTombstoneMatcher,
   signal: AbortSignal,
 ): Promise<readonly string[]> {
   const agents = ctx.get('agents')
   if (agents === undefined) return []
   const liveRoots = agents.roots().filter(
-    root => isLiveRootAgent(ctx, root) && readMemorySessionLens(ctx, root.session.id) !== 'incognito',
+    root => isLiveRootAgent(ctx, root) && !isPersonalHistoryIsolatedLens(readMemorySessionLens(ctx, root.session.id)),
   )
   if (liveRoots.length === 0) return []
   const ranked = liveRoots
@@ -315,13 +298,14 @@ async function readLiveDesktopRootSnippets(
     }
     for (const line of lines.slice(-8)) {
       if (snippets.length >= MAX_DESKTOP_TURNS) break
+      if (tombstones.matches(line)) continue
       snippets.push(line)
     }
   }
   return snippets
 }
 
-/** 只读采集 QQ 主人私聊、全局活跃主人记忆与非无痕活体桌面根会话的跨端成长素材。 */
+/** 只读采集 QQ 主人私聊、全局活跃主人记忆与非隔离活体桌面根会话的跨端成长素材。 */
 export async function collectCrossSurfaceGrowthMaterial(
   ctx: Context,
   store: CompanionStore,
@@ -334,15 +318,17 @@ export async function collectCrossSurfaceGrowthMaterial(
     readonly qqMessages: readonly string[]
     readonly latestQqMessageId: number | undefined
     readonly memories: readonly CrossSurfaceMemoryEvidence[]
-  } = { qqMessages: [], latestQqMessageId: undefined, memories: [] }
+    readonly tombstones: CoreTombstoneMatcher
+  } = { qqMessages: [], latestQqMessageId: undefined, memories: [], tombstones: { matches: () => false } }
   const dbData = store.coreDb().withRead((_db, prepare) => {
-    const tables = inspectGrowthTables(prepare)
-    const qq = readVerifiedQqMessages(prepare, tables)
+    const tables = inspectCoreTables(prepare, GROWTH_CORE_TABLES)
+    const tombstones = loadCoreTombstoneMatcher(prepare, tables, logDebug)
+    const qq = readVerifiedQqMessages(prepare, tables, tombstones)
     const memories = readGlobalActiveMemories(prepare, tables, nowMs, logDebug)
-    return { qqMessages: qq.messages, latestQqMessageId: qq.latestQqMessageId, memories }
+    return { qqMessages: qq.messages, latestQqMessageId: qq.latestQqMessageId, memories, tombstones }
   }, emptyDbData)
 
-  const desktopSnippets = await readLiveDesktopRootSnippets(ctx, recentBuckets, signal)
+  const desktopSnippets = await readLiveDesktopRootSnippets(ctx, recentBuckets, dbData.tombstones, signal)
   const allowedMemoryIds = new Set(dbData.memories.map(item => item.id))
   const hasQq = dbData.qqMessages.length > 0 || dbData.memories.some(item => item.isQq)
   const hasDesktop = desktopSnippets.length > 0 || dbData.memories.some(item => !item.isQq)
@@ -363,6 +349,15 @@ export async function collectCrossSurfaceGrowthMaterial(
   }
 }
 
+const OVERLAP_STOP_BIGRAMS: ReadonlySet<string> = new Set([
+  '周末', '晚上', '早上', '中午', '下午', '今天', '明天', '昨天', '每天', '平时', '日常',
+  '用户', '主人', '搭子', '自己', '我们', '你们', '他们', '习惯', '喜欢', '偏好', '代码',
+  '电脑', '聊天', '对话', '说话', '回应', '交流', '表达', '节奏', '方式', '时候', '时间',
+  '可以', '比较', '经常', '一般', '一直', '开始', '觉得', '感觉', '什么', '怎么', '这个',
+  '那个', '一点', '一些', '工作', '学习', '问题', '事情', '东西', '方面', '状态', '情绪',
+  '心情', '记忆', '提醒', '一起', '进行', '需要', '容易', '自然', '保持', '避免', '注意',
+])
+
 function tokenizeOverlap(text: string): Set<string> {
   const norm = text.normalize('NFKC').toLowerCase()
   const tokens = new Set<string>()
@@ -372,7 +367,8 @@ function tokenizeOverlap(text: string): Set<string> {
   const hanRuns = norm.match(/[\u4e00-\u9fff]{2,}/gu) ?? []
   for (const run of hanRuns) {
     for (let i = 0; i < run.length - 1; i += 1) {
-      tokens.add(run.slice(i, i + 2))
+      const bigram = run.slice(i, i + 2)
+      if (!OVERLAP_STOP_BIGRAMS.has(bigram)) tokens.add(bigram)
     }
   }
   return tokens
@@ -384,7 +380,7 @@ function inferSupportingMemoryIds(
 ): readonly string[] {
   if (memories.length === 0) return []
   const traitTokens = tokenizeOverlap(traitText)
-  if (traitTokens.size === 0) return []
+  if (traitTokens.size < 3) return []
   const scored: { readonly id: string; readonly hits: number }[] = []
   for (const mem of memories) {
     const memTokens = tokenizeOverlap(mem.text)
@@ -392,7 +388,7 @@ function inferSupportingMemoryIds(
     for (const token of traitTokens) {
       if (memTokens.has(token)) hits += 1
     }
-    if (hits >= 2) scored.push({ id: mem.id, hits })
+    if (hits >= 3) scored.push({ id: mem.id, hits })
   }
   scored.sort((a, b) => b.hits - a.hits)
   return scored.slice(0, 2).map(entry => entry.id)
@@ -421,10 +417,11 @@ export function buildCrossSurfaceGrowthPrompt(
     '严格边界：',
     '1. 只描述搭子自身的表达习惯、回应节奏、协作方式或相处默契（3–90字），严禁写成“主人/用户喜欢/偏好/住在/生病...”等客观用户事实；',
     '2. 严禁复制凭据、密钥、隐私或编造未发生的共同经历，不得与基础人设冲突；',
-    '3. 若依据来自上方带 memory_id 的记忆，请务必在 evidenceMemoryIds 中填入精确 memory_id（严禁捏造不存在的 ID）；',
-    '4. 若素材中没有值得沉淀的新变化或已有同义特征，请返回空数组 "traits": [] 并如实说明原因。',
+    '3. 准确区分 `stream`：长期稳定的表达习惯、协作节奏与做事规则用 `"trait"`（常驻全局人设成长）；阶段性或情境化的相处感悟/主观印象才用 `"subjective_insight"`（表达层最多展示 3 条）；',
+    '4. 若依据来自上方带 memory_id 的记忆，请务必在 evidenceMemoryIds 中填入精确 memory_id（严禁捏造不存在的 ID）；',
+    '5. 若素材中没有值得沉淀的新变化或已有同义特征，请返回空数组 "traits": [] 并如实说明原因。',
     '请只输出一个合法 JSON 对象，不要包含 markdown 代码块或额外解释：',
-    '{"traits":[{"text":"搭子自身的表达或相处规律(3-90字)","layer":"trait","stream":"subjective_insight","evidenceMemoryIds":["memory_id"],"weight":1}],"summary":"一句话说明本次跨端演化结果(<=80字)"}',
+    '{"traits":[{"text":"搭子自身的表达或相处规律(3-90字)","layer":"trait","stream":"trait 或 subjective_insight（稳定习惯填 trait，情境化印象填 subjective_insight）","evidenceMemoryIds":["memory_id"],"weight":1}],"summary":"一句话说明本次跨端演化结果(<=80字)"}',
   ].filter(Boolean).join('\n\n')
 }
 

@@ -39,6 +39,7 @@ import {
   collectInvalidatedDeliveredCoreIds,
   extractRecallTexts,
   isAgentInReadOnlyPlanMode,
+  matchDeliveredCoreRecords,
   normalizePetDigestCacheKey,
   PendingToolCueTracker,
   renderVoiceAndRecentForSession,
@@ -46,6 +47,7 @@ import {
   resolvePreStepWorkspaceName,
   schedulePreStepUsagePromotion,
   seedForkSubagentPrivacy,
+  settleTurnEndFeedbackAndPromotion,
   shouldRunPreStepRecall,
   type PendingRootDelta,
   type RecallMessageLike,
@@ -70,7 +72,8 @@ import {
   MEMORY_BAILIAN_MODELS, MEMORY_BAILIAN_REGIONS, MEMORY_EMBEDDING_MODES, MEMORY_RECALL_STRATEGIES,
   type MemoryBailianEmbeddingSettings, type MemoryConsolidateService, type MemoryDigestService, type MemoryEmbeddingMode,
   type MemoryId, type MemoryLimits, type MemoryLocalEmbeddingSettings, type MemoryPetDigestItem,
-  type MemoryPetDigestOptions, type MemoryRecallStrategy, type MemoryRecord, type MemoryRemoteEmbeddingSettings, type SessionMemoryLens,
+  type MemoryPetDigestOptions, type MemoryRecallStrategy, type MemoryRecord,
+  type MemoryRemoteEmbeddingSettings, type MemoryScope, type SessionMemoryLens,
 } from './types.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -87,6 +90,7 @@ declare module '@deepseek-ai/cordis' {
       renderForSession(sessionId: string): string
       getSessionLens(sessionId: string): SessionMemoryLens
       hasLiveMemory(memoryId: string): boolean
+      isTombstoned?(text: string, scope?: MemoryScope, options?: { readonly sessionId?: string; readonly workspaceId?: string }): boolean
       classifyMemoryIds(ids: readonly string[]): {
         readonly liveIds: ReadonlySet<string>
         readonly missingIds: ReadonlySet<string>
@@ -185,17 +189,11 @@ export { applyConflictResolutionInDocument, planConsolidationCandidateGate, requ
 export { analyzeCausalBeliefRipple, type CausalRippleAlert, type CausalRippleClassification, type CausalRippleNodeAssessment, type CausalRippleReport, type CausalRippleSuggestedAction, type RippleRepairProposal } from './causal-belief-ripple.ts'
 export { detectProspectiveIntent, formatProspectiveReminderBlock, matchProspectiveTriggers, normalizeCommitmentKey, ProspectiveMemoryStore, type CreateProspectiveTriggerInput, type DetectedProspectiveIntent, type ProspectiveCadence, type ProspectiveMatchContext, type ProspectiveStatus, type ProspectiveTrigger, type ProspectiveTriggerMatch, type ProspectiveTriggerType } from './prospective-memory.ts'
 export { MemoryV3Companion, type PreStepV3Enrichment } from './v3-companion.ts'
-export {
-  BudgetLedger, budgetDynamicPreStepBlocks, configureBackgroundBudgetLedger, configureTurnDynamicTokenBudget,
-  DEFAULT_BACKGROUND_BUDGET_WINDOW, estimateMemoryTokenCount, getOrCreateStoreBudgetLedger,
-  reserveBackgroundExtraCall, resolveDailyBackgroundBudgetWindow,
-} from './budget-ledger.ts'
+export { BudgetLedger, budgetDynamicPreStepBlocks, configureBackgroundBudgetLedger, configureTurnDynamicTokenBudget, DEFAULT_BACKGROUND_BUDGET_WINDOW, estimateMemoryTokenCount, getOrCreateStoreBudgetLedger, reserveBackgroundExtraCall, resolveDailyBackgroundBudgetWindow } from './budget-ledger.ts'
 export { decodeStrictBatchDecisions, isVerbatimQuoteInSources, validateToolQuotedEvidence } from './decision-decoder.ts'
 export { advanceWriteGateSnapshotRev, captureStoreWriteGateSnapshot, captureWriteGateSnapshot, commitWithWriteGate, isWriteGateStaleOutcome, validateWriteGateSnapshot, WriteGateStaleError } from './write-gate.ts'
 export type { DreamHygieneDraftSink, RunDreamHygieneStagingParams } from './dream-hygiene.ts'
-export {
-  computeAdoptedMemoryIds, computeBayesianReliabilityMultiplier, inferRecallQueryDomain, resolveHarnessKnobsForDomain,
-} from './retrieval-harness.ts'
+export { computeAdoptedMemoryIds, computeBayesianReliabilityMultiplier, inferRecallQueryDomain, resolveHarnessKnobsForDomain } from './retrieval-harness.ts'
 
 const embeddingScopeFields = {
   authorizeGlobal: z.boolean().default(false),
@@ -220,10 +218,15 @@ const recallStrategySchema = z.union([...MEMORY_RECALL_STRATEGIES]).volatile()
 
 /** Avenlo 记忆插件部署配置：支持下调近期投影硬顶，以及热切换的本地/百炼/通用远端混合检索与模型优先召回策略。 */
 export interface Config extends MemoryLimits {
+  /** 记忆检索模式（缺省默认 `'lexical'`；支持运行期热切换）。 */
   readonly embeddingMode?: ReturnType<typeof embeddingModeSchema> | MemoryEmbeddingMode
+  /** 本机环回嵌入配置（仅限 `127.0.0.1` / `localhost` / `[::1]`，禁内嵌凭据）。 */
   readonly localEmbedding?: ReturnType<typeof localEmbeddingSchema> | Partial<MemoryLocalEmbeddingSettings>
+  /** 阿里云百炼云端嵌入配置及三域显式授权范围。 */
   readonly bailianEmbedding?: ReturnType<typeof bailianEmbeddingSchema> | Partial<MemoryBailianEmbeddingSettings>
+  /** 通用 OpenAI 兼容远端嵌入配置及三域显式授权范围。 */
   readonly remoteEmbedding?: ReturnType<typeof remoteEmbeddingSchema> | Partial<MemoryRemoteEmbeddingSettings>
+  /** 模型优先召回策略（`model-first` / `embedding-only` / `lexical`；缺省 `'lexical'` 保持离线单测零外网）。 */
   readonly recallStrategy?: ReturnType<typeof recallStrategySchema> | MemoryRecallStrategy
 }
 /** Avenlo 记忆插件配置 Schema。 */
@@ -669,6 +672,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
     },
     hasLiveMemory: (memoryId: string): boolean => !lifetime.signal.aborted && store.hasLiveMemory(memoryId),
+    isTombstoned: (text, scope, options) => !lifetime.signal.aborted && store.v3.isTombstoned(text, scope, options),
     classifyMemoryIds: (ids: readonly string[]) => {
       const liveIds = new Set<string>(), missingIds = new Set<string>()
       if (lifetime.signal.aborted) return { liveIds, missingIds }
@@ -960,15 +964,12 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     } = deltaState
 
     let studyDue = '', v3Block = '', topRecalledScore: number | undefined
-    let v3HitIds: readonly MemoryId[] = [], recallExecuted = false
-    let rawRecalledBlock = ''
+    let recallExecuted = false, rawRecalledBlock = ''
     let rawRecalledIds: readonly MemoryId[] = []
-    let budgeted = budgetDynamicPreStepBlocks<MemoryId>({ coreUpdateBlock, recalledBlock: '' })
-    let recalledBudgetDroppedAll = false
+    const combinedSignal = AbortSignal.any([signal, lifetime.signal])
     if (shouldRunPreStepRecall(currentLens, latestUserText)) {
       const recallQuery = priorUserTexts.length > 0 && latestUserText.length < 180
         ? `${latestUserText} ${priorUserTexts.reverse().join(' ')}`.slice(0, 400) : latestUserText
-      const combinedSignal = AbortSignal.any([signal, lifetime.signal])
       const recentRecalled = await extractRecentlyRecalledTexts(agent, messages, combinedSignal)
       const recallLimit = store.getHarnessKnobs(inferRecallQueryDomain(recallQuery)).recommendedLimit
       const nonTruncatedDelivered = new Set<MemoryId>()
@@ -983,15 +984,39 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       recallExecuted = true
       rawRecalledBlock = recalledOutcome.text
       rawRecalledIds = recalledOutcome.ids
-      budgeted = budgetDynamicPreStepBlocks({
-        coreUpdateBlock,
-        recalledBlock: rawRecalledBlock,
-        recalledIds: rawRecalledIds,
+      topRecalledScore = rawRecalledIds.length > 0 ? recalledOutcome.topScore : undefined
+      studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
+        ? store.renderDueStudyContext(view, 3) : ''
+
+      const directHits = rawRecalledIds.map(id => store.get(id, view)).filter((rec): rec is MemoryRecord => rec !== undefined)
+      const gateHits = directHits.length > 0
+        ? directHits
+        : matchDeliveredCoreRecords(store, effectiveDeliveredIds, view, latestUserText, 4)
+      const hitContradictions = gateHits.length >= 2 ? detectScopedHitContradictions(gateHits) : []
+      const workspaceName = resolvePreStepWorkspaceName(store, view)
+      const turnId = resolvePreStepTurnId(latestUserMsgId, turnAdoptionSignals.get(agent.session.id)?.turn)
+      const minHitScore = topRecalledScore === undefined ? undefined : 0.05
+      const v3Enrichment = await store.v3.buildPreStepEnrichment({
+        userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
+        readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: String(agent.session.id), view,
+        ...pickDefined({ topHitScore: topRecalledScore, minHitScore, turnId, workspaceName }),
+        ...(view.workspaceId !== undefined ? { workspaceId: String(view.workspaceId), scope: { kind: 'workspace' as const, workspaceId: view.workspaceId } } : { scope: { kind: 'session' as const, sessionId: agent.session.id } }),
       })
+      v3Block = v3Enrichment.block
+      if (v3Enrichment.epistemic.status === 'LOW_EVIDENCE_ABSTAIN' || v3Enrichment.epistemic.status === 'FORGOTTEN_TOMBSTONE') {
+        rawRecalledBlock = ''
+        rawRecalledIds = []
+      }
+    }
+    const budgeted = budgetDynamicPreStepBlocks<MemoryId>({
+      coreUpdateBlock,
+      recalledBlock: rawRecalledBlock,
+      recalledIds: rawRecalledIds,
+      studyDueBlock: studyDue,
+      v3Block,
+    })
+    if (recallExecuted) {
       const actualKeptIds = budgeted.recalledBlock.length === 0 ? [] : budgeted.keptRecalledIds
-      recalledBudgetDroppedAll = recalledOutcome.ids.length > 0 && actualKeptIds.length === 0
-      v3HitIds = actualKeptIds
-      topRecalledScore = actualKeptIds.length > 0 ? recalledOutcome.topScore : undefined
       if (budgeted.recalledBlock.length === 0) {
         lastZeroHitPreRecall.set(agent.session.id, { query: latestUserText, at: Date.now() })
       } else {
@@ -1008,35 +1033,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           })
         }
       }
-      studyDue = (isStudyMemoryText(latestUserText) || /复习|复测|抽查|学习进度|薄弱|错题|测验|背诵/u.test(latestUserText))
-        ? store.renderDueStudyContext(view, 3) : ''
     }
-    if (shouldRunPreStepRecall(currentLens, latestUserText)) {
-      const directHits = v3HitIds.map(id => store.get(id, view)).filter((rec): rec is MemoryRecord => rec !== undefined)
-      const gateHits = directHits.length > 0
-        ? directHits
-        : (recalledBudgetDroppedAll || (recallExecuted && effectiveDeliveredIds.size === 0)
-          ? []
-          : store.search(latestUserText, undefined, 4, view))
-      const hitContradictions = gateHits.length >= 2 ? detectScopedHitContradictions(gateHits) : []
-      const workspaceName = resolvePreStepWorkspaceName(store, view)
-      const turnId = resolvePreStepTurnId(latestUserMsgId, turnAdoptionSignals.get(agent.session.id)?.turn)
-      const minHitScore = topRecalledScore === undefined ? undefined : 0.05
-      const v3Enrichment = await store.v3.buildPreStepEnrichment({
-        userText: latestUserText, hits: gateHits, contradictions: hitContradictions,
-        readOnly: isAgentInReadOnlyPlanMode(ctx, agent), sessionId: String(agent.session.id), view,
-        ...pickDefined({ topHitScore: topRecalledScore, minHitScore, turnId, workspaceName }),
-        ...(view.workspaceId !== undefined ? { workspaceId: String(view.workspaceId), scope: { kind: 'workspace' as const, workspaceId: view.workspaceId } } : { scope: { kind: 'session' as const, sessionId: agent.session.id } }),
-      })
-      v3Block = v3Enrichment.block
-    }
-    budgeted = budgetDynamicPreStepBlocks({
-      coreUpdateBlock,
-      recalledBlock: rawRecalledBlock,
-      recalledIds: rawRecalledIds,
-      studyDueBlock: studyDue,
-      v3Block,
-    })
 
     const injectedText = [
       policyBlock,
@@ -1277,7 +1274,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       let userText: string | undefined, ownerInputText: string | undefined
       const msgId = readMessageId(event.data.id)
       if (incomingSourceKind === 'user'
-        && !('principal' in event.data.source && event.data.source.principal !== undefined)) {
+        && !('principal' in event.data.source && event.data.source.principal !== undefined)
+        && !('origin' in event.data.source && event.data.source.origin === 'avenlo-qq-owner')) {
         const joined = joinNonCompanionText(event.data.content)
         if (joined !== undefined) {
           userText = joined
@@ -1369,20 +1367,20 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       injectedIds, pinnedIds, adoptedIds, unadoptedIds,
     })
     if (candidateRecords.length > 0) {
-      const emitFeedback = (kind: RetrievalFeedbackKind, ids: readonly MemoryId[]): void => {
-        if (ids.length > 0) {
-          store.recordRetrievalFeedback({ kind, ...pickDefined({ domain: singleDomain }), recordIds: ids.slice(0, 5) }, { readOnly })
-        }
+      const emitFeedback = (kind: RetrievalFeedbackKind, ids: readonly MemoryId[], allowShortTermPromotion = true): void => {
+        settleTurnEndFeedbackAndPromotion({
+          ctx, store, kind, ids, domain: singleDomain, readOnly, allowShortTermPromotion, signal: lifetime.signal, trackInFlight,
+        })
       }
       if (causalDecision.kind === 'causal_verified_pass') {
-        emitFeedback('causal_verified_pass', causalDecision.positiveIds); emitFeedback('hit_unadopted', causalDecision.unadoptedIds)
+        emitFeedback('causal_verified_pass', causalDecision.positiveIds, true); emitFeedback('hit_unadopted', causalDecision.unadoptedIds, false)
       } else if (causalDecision.kind === 'causal_regression') {
-        emitFeedback('causal_regression', causalDecision.penalizedIds)
+        emitFeedback('causal_regression', causalDecision.penalizedIds, false)
       } else if (causalDecision.kind === 'fallback_surface') {
         if (!isSubstantiveTurn) {
-          if (!hasTurnToolError && causalDecision.helpfulIds.length > 0) emitFeedback('hit_helpful', injectedIds)
+          if (!hasTurnToolError && causalDecision.helpfulIds.length > 0) emitFeedback('hit_helpful', injectedIds, false)
         } else {
-          emitFeedback('hit_helpful', causalDecision.helpfulIds); emitFeedback('hit_unadopted', causalDecision.unadoptedIds)
+          emitFeedback('hit_helpful', causalDecision.helpfulIds, true); emitFeedback('hit_unadopted', causalDecision.unadoptedIds, false)
         }
       }
     }

@@ -27,6 +27,12 @@ export interface RelationshipSummaryInput {
   readonly now?: number
   /** 可选：跨会话长期记忆摘要条数，用于让高频深度协作的用户也能自然推进关系阶段。 */
   readonly sharedMemoryCount?: number
+  /** 可选：跨面活跃互动天数（桌面/QQ/语音累计），让真实陪伴自然推进关系而无需手刷摸头。 */
+  readonly activeInteractionDays?: number
+  /** 可选：跨面 QQ 主人私聊有效互动轮次。 */
+  readonly qqInteractionCount?: number
+  /** 可选：跨面实时语音有效通话/互动次数。 */
+  readonly voiceInteractionCount?: number
 }
 
 interface StageSpec {
@@ -247,18 +253,27 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
   const companionDays = resolveCompanionDaysFromDigest(counts.firstMetAt, digest.earliestDiaryDayIndex, todayIndex)
   const elapsedDays = Math.max(0, companionDays - 1)
 
-  const sharedMemoryCount = typeof input.sharedMemoryCount === 'number' && Number.isFinite(input.sharedMemoryCount)
-    ? Math.max(0, Math.trunc(input.sharedMemoryCount))
-    : 0
+  const nonNegInt = (value: number | undefined): number =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
+  const sharedMemoryCount = nonNegInt(input.sharedMemoryCount)
+  const activeInteractionDays = nonNegInt(input.activeInteractionDays)
+  const qqInteractionCount = nonNegInt(input.qqInteractionCount)
+  const voiceInteractionCount = nonNegInt(input.voiceInteractionCount)
   const intimacyPoints = (intimacy / MAX_INTIMACY) * 45
   const daysPoints = Math.min(20, elapsedDays * (20 / 30))
   const diaryPoints = Math.min(15, diaryCount * 1.5)
-  const promisePoints = Math.min(12, promisesKept * 3)
+  const promisePoints = Math.min(20, promisesKept * 4)
   const gentlePoints = Math.min(8, gentleCount * 0.5)
-  const memoryPoints = Math.min(8, sharedMemoryCount * 0.8)
+  const memoryPoints = Math.min(16, sharedMemoryCount * 0.8)
+  const crossSurfaceWarmthPoints = Math.min(
+    20,
+    activeInteractionDays * 1.5 + qqInteractionCount * 0.5 + voiceInteractionCount * 1.5,
+  )
 
   const score = clampBounded(
-    Math.round(intimacyPoints + daysPoints + diaryPoints + promisePoints + gentlePoints + memoryPoints),
+    Math.round(
+      intimacyPoints + daysPoints + diaryPoints + promisePoints + gentlePoints + memoryPoints + crossSurfaceWarmthPoints,
+    ),
     0,
     100,
   )
@@ -296,6 +311,9 @@ export function computeRelationshipSummary(input: RelationshipSummaryInput): Com
     || digest.reviewsCount > 0
     || companionDays >= 2
     || sharedMemoryCount > 0
+    || activeInteractionDays > 0
+    || qqInteractionCount > 0
+    || voiceInteractionCount > 0
 
   const sootheAchieved = counts.sootheCount >= 1
   const sootheDetail = sootheAchieved

@@ -18,7 +18,6 @@ import {
 } from './life-store-sqlite.ts'
 import {
   builtinDayPlan,
-  builtinLifeSource,
   builtinSchedule,
   calendarDate,
   defaultLifeSettings,
@@ -29,291 +28,48 @@ import {
   periodKey,
 } from './life.ts'
 import type { DayPlan, DiaryEntry, HomeSchedule, LifeCommand, LifeHistoryTarget, LifeOverview, LifeSettings, PromiseItem, Review } from './life.ts'
+import { inferPromiseDueAt } from './owner-promise-extract.ts'
 import { summarizeRelationshipLife, type RelationshipLifeDigest } from './relationship.ts'
 import type { AvenloCoreDbPort } from './service-contracts.ts'
 import {
-  dayEndMs,
+  bounded,
+  boundedExact,
+  checkGenerationExpected,
+  compareDiaryNewestFirst,
+  generationSource,
+  isCrossSourceOverwrite,
+  isSharedRoleGeneration,
+  object,
+  OPTIONAL_SETTING_KEYS,
+  parseDayPlan,
+  parseDiaryEntry,
+  parseReviewEntry,
+  parseSchedule,
+  parseSettings,
+  sourceLabel,
+  string,
+  summarizeDiarySnippet,
+  timestamp,
+  validateBlocks,
+  validateSchedule,
+  validSettings,
+  type LifeSource,
+} from './life-store-validation.ts'
+import {
   isCompanionLifeVisible,
-  isCompanionPromiseVisible,
-  isRecord,
-  isTimestampMs,
+  isGlobalOwnerCrossSurfacePromise,
+  isGlobalOwnerCrossSurfacePromiseSource,
   localDay,
   pickDefined,
   QQ_OWNER_LEGACY_CONVERSATION,
   QQ_OWNER_PROMISE_SOURCE,
 } from './shared.ts'
 import type { CompanionAmbientPromiseItem, CompanionGenerationKind, CompanionHeroLatestDiary } from './types.ts'
+import { dayEndMs } from './shared.ts'
 import { shouldSuppressVoiceCommitment } from './voice-commitment.ts'
 
 const LIFE_SETTINGS_KV_KEY = 'life_settings'
 const SCHEDULE_KV_KEY = 'schedule'
-
-type LifeSource = {
-  sessionId?: string
-  turn?: number
-  human: boolean
-  autonomous?: boolean
-  approvedOverwrite?: boolean
-  expected?: GenerationExpected
-}
-
-function object(value: unknown): Record<string, unknown> {
-  if (!isRecord(value)) throw new Error('companion life: invalid object')
-  return value
-}
-function string(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('companion life: invalid string')
-  return value
-}
-function number(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('companion life: invalid number')
-  return value
-}
-function timestamp(value: unknown): number {
-  if (!isTimestampMs(value)) throw new Error('companion life: invalid timestamp')
-  return value
-}
-function array(value: unknown): unknown[] {
-  if (!Array.isArray(value)) throw new Error('companion life: invalid array')
-  return value
-}
-function bounded(value: unknown, limit: number, field: string, empty = false): string {
-  const result = string(value).trim()
-  if ((!empty && result.length === 0) || Array.from(result).length > limit) throw new Error(`companion life: invalid ${field}`)
-  return result
-}
-function boundedExact(value: unknown, limit: number, field: string): string {
-  const result = string(value)
-  if (Array.from(result).length > limit) throw new Error(`companion life: invalid ${field}`)
-  return result
-}
-function sourceLabel(source: LifeSource): string {
-  const candidate: unknown = source
-  if (typeof candidate !== 'object' || candidate === null || !('human' in candidate) || typeof candidate.human !== 'boolean') {
-    throw new Error('companion life: invalid source')
-  }
-  if (source.turn !== undefined && (!Number.isSafeInteger(source.turn) || source.turn < 0)) throw new Error('companion life: invalid turn')
-  if (source.approvedOverwrite !== undefined && typeof source.approvedOverwrite !== 'boolean') throw new Error('companion life: invalid overwrite approval')
-  if (source.autonomous !== undefined && typeof source.autonomous !== 'boolean') throw new Error('companion life: invalid autonomous source')
-  if (source.human && source.autonomous === true) throw new Error('companion life: invalid autonomous source')
-  if (source.human) return 'owner-ui'
-  if (source.autonomous === true) {
-    if (source.sessionId === undefined) return 'autonomous'
-    if (typeof source.sessionId !== 'string' || !source.sessionId.trim() || Buffer.byteLength(source.sessionId) > 512) {
-      throw new Error('companion life: root Session required')
-    }
-    if (source.sessionId === 'companion-role' || source.sessionId === 'owner-ui') throw new Error('companion life: reserved companion source')
-    return source.sessionId.trim()
-  }
-  if (typeof source.sessionId !== 'string' || !source.sessionId.trim() || Buffer.byteLength(source.sessionId) > 512) {
-    throw new Error('companion life: root Session required')
-  }
-  if (source.sessionId === 'companion-role') throw new Error('companion life: reserved companion source')
-  return source.sessionId
-}
-function isSharedRoleGeneration(source: LifeSource): boolean {
-  return !source.human && source.approvedOverwrite === true
-}
-function generationSource(source: LifeSource, command: LifeCommand): void {
-  if (!source.human && source.approvedOverwrite === true && source.expected === undefined) {
-    throw new Error('companion life: overwrite requires expected snapshot')
-  }
-  if (source.expected === undefined) return
-  if (source.human || source.approvedOverwrite !== true || !['diary', 'review', 'dayplan', 'schedule'].includes(command.kind)) {
-    throw new Error('companion life: invalid generation approval')
-  }
-}
-function checkGenerationExpected(source: LifeSource, actual: GenerationExpected): void {
-  if (source.expected !== undefined && !isDeepStrictEqual(structuredClone(actual), source.expected)) {
-    throw new Error('companion life: target changed since generation was requested')
-  }
-}
-
-const OPTIONAL_SETTING_KEYS = new Set([
-  'autoScheduleEnabled',
-  'autoScheduleSessionId',
-  'teachingStyle',
-  'proactiveEnabled',
-  'proactiveVoiceEnabled',
-  'proactiveVoiceHotkey',
-  'proactiveDailyMaxTurns',
-  'proactiveDailyMaxTokens',
-])
-
-function validSettings(settings: LifeSettings): void {
-  for (const key of ['moodEnabled', 'diaryEnabled', 'reviewEnabled', 'promiseEnabled', 'scheduleEnabled', 'dayplanEnabled'] as const) {
-    if (typeof settings[key] !== 'boolean') throw new Error(`companion life: invalid ${key}`)
-  }
-  for (const [key, min, max] of [
-    ['diaryHour', 0, 23], ['reviewWeeklyDay', 0, 6], ['reviewMonthlyDay', 1, 28],
-    ['scheduleEvolveHours', 4, 168], ['dayplanHour', 0, 23],
-  ] as const) {
-    if (!Number.isInteger(settings[key]) || settings[key] < min || settings[key] > max) {
-      throw new Error(`companion life: invalid ${key}`)
-    }
-  }
-  for (const key of ['autoScheduleEnabled', 'proactiveEnabled', 'proactiveVoiceEnabled'] as const) {
-    const val: unknown = settings[key]
-    if (val !== undefined && typeof val !== 'boolean') throw new Error(`companion life: invalid ${key}`)
-  }
-  const autoSession: unknown = settings.autoScheduleSessionId
-  if (autoSession !== undefined && autoSession !== null) {
-    if (
-      typeof autoSession !== 'string' || autoSession.trim().length === 0 || autoSession.trim() !== autoSession
-      || Buffer.byteLength(autoSession) > 512 || autoSession === 'owner-ui' || autoSession === 'companion-role'
-    ) {
-      throw new Error('companion life: invalid autoScheduleSessionId')
-    }
-  }
-  const teachingStyle: unknown = settings.teachingStyle
-  if (
-    teachingStyle !== undefined && teachingStyle !== 'balanced' && teachingStyle !== 'analogy-first'
-    && teachingStyle !== 'hands-on-lab' && teachingStyle !== 'concise-direct'
-  ) {
-    throw new Error('companion life: invalid teachingStyle')
-  }
-  const hotkey: unknown = settings.proactiveVoiceHotkey
-  if (hotkey !== undefined && (typeof hotkey !== 'string' || Array.from(hotkey).length > 64 || /[\x00-\x1f\x7f]/u.test(hotkey))) {
-    throw new Error('companion life: invalid proactiveVoiceHotkey')
-  }
-  for (const [key, max] of [['proactiveDailyMaxTurns', 100], ['proactiveDailyMaxTokens', 500_000]] as const) {
-    const val: unknown = settings[key]
-    if (val !== undefined && (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > max)) {
-      throw new Error(`companion life: invalid ${key}`)
-    }
-  }
-}
-
-function parseSettings(value: unknown): LifeSettings {
-  const raw = object(value), defaults = defaultLifeSettings()
-  for (const key of Object.keys(defaults)) {
-    if (key in raw && raw[key] === undefined) throw new Error('companion life: invalid settings')
-  }
-  for (const key of OPTIONAL_SETTING_KEYS) {
-    if (key in raw && raw[key] === undefined) throw new Error('companion life: invalid settings')
-  }
-  const result = { ...defaults, ...raw }
-  validSettings(result)
-  return result
-}
-
-function parseReviewMeta(value: unknown): Review['meta'] {
-  const result: Review['meta'] = Object.create(null) as Review['meta']
-  for (const [key, entry] of Object.entries(object(value))) {
-    if (entry === null || typeof entry === 'string' || typeof entry === 'boolean') result[key] = entry
-    else if (typeof entry === 'number' && Number.isFinite(entry)) result[key] = entry
-    else throw new Error('companion life: invalid review metadata')
-  }
-  return result
-}
-
-function parseVisibility(value: unknown): { visibility?: 'companion-role' } {
-  if (value === undefined) return {}
-  if (value === 'companion-role') return { visibility: 'companion-role' }
-  throw new Error('companion life: invalid visibility')
-}
-
-function compareDiaryNewestFirst(a: DiaryEntry, b: DiaryEntry): number {
-  return b.date.localeCompare(a.date) || b.createdAt - a.createdAt
-}
-
-function summarizeDiarySnippet(rawText: string, maxChars = 120): string {
-  const normalized = rawText.replace(/\s+/gu, ' ').trim()
-  const chars = Array.from(normalized)
-  return chars.length <= maxChars ? normalized : `${chars.slice(0, maxChars).join('')}…`
-}
-
-function parseDiaryEntry(value: unknown): DiaryEntry {
-  const entry = object(value), date = string(entry.date)
-  calendarDate(date)
-  return {
-    ...entry, id: string(entry.id), date, text: string(entry.text),
-    moodLabel: string(entry.moodLabel), source: string(entry.source), createdAt: timestamp(entry.createdAt),
-    ...parseVisibility(entry.visibility),
-  }
-}
-
-function parseReviewEntry(index: string, value: unknown): Review {
-  const item = object(value), kind = item.kind, key = string(item.key)
-  if (kind !== 'daily' && kind !== 'weekly' && kind !== 'monthly') throw new Error('companion life: invalid review period')
-  if (index !== `${kind}:${key}` || !(kind === 'daily' ? /^\d{4}-\d{2}-\d{2}$/ : kind === 'weekly' ? /^\d{4}-W\d{2}$/ : /^\d{4}-\d{2}$/).test(key)) {
-    throw new Error('companion life: invalid review key')
-  }
-  if (kind === 'daily') calendarDate(key)
-  return {
-    ...item, kind, key, text: string(item.text), createdAt: timestamp(item.createdAt),
-    ...parseVisibility(item.visibility), meta: parseReviewMeta(item.meta),
-  }
-}
-
-function validateBlocks(value: unknown): HomeSchedule['blocks'] {
-  return array(value).map((entry) => {
-    const block = object(entry), start = number(block.start), end = number(block.end), text = string(block.text)
-    if (start < 0 || start >= 24 || end > 24 || end <= start || text.trim().length === 0 || Array.from(text).length > 200) {
-      throw new Error('companion life: invalid schedule block')
-    }
-    return { ...block, start, end, text }
-  })
-}
-function validateSchedule(schedule: HomeSchedule): void {
-  if (!Number.isFinite(schedule.wakeHour) || schedule.wakeHour < 0 || schedule.wakeHour >= 24
-    || !Number.isFinite(schedule.sleepHour) || schedule.sleepHour < 0 || schedule.sleepHour > 24) {
-    throw new Error('companion life: invalid schedule hour')
-  }
-  if (typeof schedule.note !== 'string' || Array.from(schedule.note).length > 200) throw new Error('companion life: invalid schedule note')
-  validateBlocks(schedule.blocks)
-  timestamp(schedule.evolvedAt); timestamp(schedule.updatedAt)
-}
-function parseSourceAndVisibility(raw: Record<string, unknown>): { source?: string; visibility?: 'companion-role' } {
-  return {
-    ...pickDefined({ source: raw.source === undefined ? undefined : string(raw.source) }),
-    ...parseVisibility(raw.visibility),
-  }
-}
-function isCrossSourceOverwrite(
-  previous: { readonly source?: string } | undefined,
-  source: LifeSource,
-  label: string,
-  kind: 'schedule' | 'dayplan',
-): boolean {
-  const crossSource = previous !== undefined && !source.human && previous.source !== label
-  if (crossSource && previous.source !== builtinLifeSource && source.approvedOverwrite !== true) {
-    throw new Error(`companion life: ${kind} belongs to another source`)
-  }
-  return crossSource
-}
-function parseSchedule(value: unknown): HomeSchedule {
-  const raw = object(value)
-  const result: HomeSchedule = {
-    ...raw, wakeHour: number(raw.wakeHour), sleepHour: number(raw.sleepHour), blocks: validateBlocks(raw.blocks),
-    note: string(raw.note), evolvedAt: timestamp(raw.evolvedAt), updatedAt: timestamp(raw.updatedAt),
-    ...parseSourceAndVisibility(raw),
-  }
-  validateSchedule(result)
-  return result
-}
-function parseDayPlan(value: unknown, expectedDate: string): DayPlan {
-  const raw = object(value), date = string(raw.date)
-  calendarDate(date)
-  if (date !== expectedDate) throw new Error('companion life: dayplan date mismatch')
-  const items = array(raw.items).map((entry) => {
-    const item = object(entry)
-    return {
-      ...item, start: string(item.start), end: string(item.end), activity: string(item.activity),
-      location: string(item.location), detail: string(item.detail), with: string(item.with),
-    }
-  })
-  normalizeDayPlanItems(items)
-  const changes = array(raw.changes).map((entry) => {
-    const change = object(entry)
-    return { ...change, at: string(change.at), note: string(change.note) }
-  })
-  return {
-    ...raw, date, dayType: string(raw.dayType), hint: string(raw.hint), generatedAt: string(raw.generatedAt),
-    changes, title: string(raw.title), mood: string(raw.mood), items,
-    ...parseSourceAndVisibility(raw),
-  }
-}
 
 /** `HomeLifeStore.overview` 的按需切片筛选选项。 */
 export interface LifeOverviewSliceOptions {
@@ -470,15 +226,19 @@ export class HomeLifeStore {
         latestCreatedAt = entry.createdAt
       }
     }
+    const isVisiblePromise = (item: PromiseItem): boolean =>
+      item.source === 'owner-ui' || item.conversation === '' || isGlobalOwnerCrossSurfacePromise(item)
+      || (sessionId !== undefined && (item.source === sessionId || item.conversation === sessionId))
     const duePromises: CompanionAmbientPromiseItem[] = this.promises
-      .filter(item => item.status === 'pending' && (item.dueAt === 0 || item.dueAt <= endOfDayMs) && isCompanionPromiseVisible(item, sessionId))
-      .sort((a, b) => (
-        (a.dueAt === 0 ? Number.MAX_SAFE_INTEGER : a.dueAt)
-        - (b.dueAt === 0 ? Number.MAX_SAFE_INTEGER : b.dueAt)
-        || a.createdAt - b.createdAt
-      ))
+      .filter(item => item.status === 'pending' && (item.dueAt === 0 || item.dueAt <= endOfDayMs) && isVisiblePromise(item))
+      .sort((a, b) => (a.dueAt > 0 ? 0 : 1) - (b.dueAt > 0 ? 0 : 1) || a.dueAt - b.dueAt || a.createdAt - b.createdAt)
       .slice(0, 2)
-      .map(item => ({ id: item.id, text: item.text.slice(0, 80), targetDate: item.dueAt > 0 ? localDay(item.dueAt) : day }))
+      .map(item => ({
+        id: item.id,
+        text: item.text.slice(0, 80),
+        dueAt: item.dueAt,
+        ...pickDefined({ targetDate: item.dueAt > 0 ? localDay(item.dueAt) : undefined }),
+      }))
 
     const rawToday = this.plans.get(day) ?? null
     const todayPlan = rawToday !== null && isCompanionLifeVisible(rawToday.source, rawToday.visibility, sessionId) ? rawToday : null
@@ -605,7 +365,10 @@ export class HomeLifeStore {
     return task
   }
 
-  apply(command: LifeCommand, source: LifeSource, signal: AbortSignal): Promise<void> {
+  apply(command: LifeCommand, source: LifeSource, signal: AbortSignal): Promise<{
+    readonly previousPromiseStatus?: PromiseItem['status']
+    readonly fulfilledPromise?: { readonly id: string; readonly source: string; readonly text: string; readonly settledAt: number }
+  }> {
     let capturedCommand: LifeCommand, capturedSource: LifeSource
     try { capturedCommand = structuredClone(command); capturedSource = structuredClone(source) }
     catch (error) { return Promise.reject(error instanceof Error ? error : new Error('companion life: cannot copy command', { cause: error })) }
@@ -615,6 +378,8 @@ export class HomeLifeStore {
       generationSource(src, cmd)
       signal.throwIfAborted()
       let notifyCommitments: Record<string, unknown> | undefined
+      let previousPromiseStatus: PromiseItem['status'] | undefined
+      let fulfilledPromise: { readonly id: string; readonly source: string; readonly text: string; readonly settledAt: number } | undefined
       this.db.withImmediateTx((_db, prepare) => {
         switch (cmd.kind) {
           case 'settings': {
@@ -657,11 +422,15 @@ export class HomeLifeStore {
             const current = entries.find(entry => entry.id === id)
             if (current === undefined) throw new Error('companion life: unknown diary entry')
             if (!src.human && current.source !== label) throw new Error('companion life: diary belongs to another source')
+            if (cmd.expectedDate === undefined && cmd.date !== current.date) {
+              throw new Error('companion life: diary-edit changing date requires expectedDate')
+            }
+            if (cmd.expectedMoodLabel === undefined && moodLabel !== undefined && current.moodLabel !== '' && moodLabel !== current.moodLabel) {
+              throw new Error('companion life: diary-edit changing moodLabel requires expectedMoodLabel')
+            }
             if (current.text !== expectedText
-              || (cmd.expectedDate === undefined ? cmd.date !== current.date : cmd.expectedDate !== current.date)
-              || (cmd.expectedMoodLabel === undefined
-                ? moodLabel !== undefined && current.moodLabel !== '' && moodLabel !== current.moodLabel
-                : cmd.expectedMoodLabel !== current.moodLabel)) {
+              || (cmd.expectedDate !== undefined && cmd.expectedDate !== current.date)
+              || (cmd.expectedMoodLabel !== undefined && cmd.expectedMoodLabel !== current.moodLabel)) {
               throw new Error('companion life: diary changed since editing began')
             }
             const updated: DiaryEntry = { ...current, date: cmd.date, text, ...pickDefined({ moodLabel }) }
@@ -724,7 +493,13 @@ export class HomeLifeStore {
             const items = readPromisesInTx(prepare)
             const current = items.find(item => item.id === id)
             if (current === undefined) throw new Error('companion life: unknown promise')
-            if (!src.human && current.conversation !== label) throw new Error('companion life: promise belongs to another Session')
+            const canMutate = src.human || (src.isolatedRoot === true
+              ? current.conversation === label && current.source === label
+              : (current.conversation === label
+                || (current.source === 'owner-ui' && current.conversation === '')
+                || isGlobalOwnerCrossSurfacePromise(current)))
+            if (!canMutate) throw new Error('companion life: promise belongs to another Session')
+            if (status !== undefined) previousPromiseStatus = current.status
             const now = Date.now()
             signal.throwIfAborted()
             if (status === undefined) {
@@ -732,12 +507,13 @@ export class HomeLifeStore {
               insertPromiseTombstoneInTx(prepare, current, now, 'removed', label)
               this.promises = items.filter(item => item.id !== id)
             } else {
-              const updated: PromiseItem = {
-                ...current, status, doneAt: status === 'done' ? now : current.doneAt, resolvedAt: now, updatedAt: now,
-              }
+              const updated: PromiseItem = { ...current, status, doneAt: status === 'done' ? now : current.doneAt, resolvedAt: now, updatedAt: now }
               upsertPromiseInTx(prepare, updated)
               insertPromiseTombstoneInTx(prepare, updated, now, status, label)
               this.promises = items.map(item => (item.id === id ? updated : item))
+              if (status === 'done' && previousPromiseStatus !== 'done') {
+                fulfilledPromise = { id: updated.id, source: updated.source, text: updated.text, settledAt: now }
+              }
             }
             notifyCommitments = { kind: 'promise', action: cmd.kind, id }
             break
@@ -805,6 +581,7 @@ export class HomeLifeStore {
         }
       })
       if (notifyCommitments !== undefined) this.db.notifyDomainChanged('commitments', notifyCommitments)
+      return pickDefined({ previousPromiseStatus, fulfilledPromise })
     }, signal)
   }
 
@@ -828,15 +605,17 @@ export class HomeLifeStore {
       const text = bounded(raw.text, 300, 'promise'), label = sourceLabel({ human: false, sessionId: raw.sessionId })
       const rawSource = typeof raw.source === 'string' ? raw.source.trim() : ''
       const isQqOwnerGlobal = rawSource === QQ_OWNER_PROMISE_SOURCE || label === QQ_OWNER_LEGACY_CONVERSATION
+      const isCrossSurfaceOwnerGlobal = isQqOwnerGlobal || isGlobalOwnerCrossSurfacePromiseSource(rawSource)
       const itemSource = isQqOwnerGlobal
         ? QQ_OWNER_PROMISE_SOURCE
         : (rawSource.length > 0 && rawSource !== 'owner-ui' && rawSource !== 'companion-role' && Buffer.byteLength(rawSource) <= 128
           ? rawSource
           : label)
-      const conversation = isQqOwnerGlobal ? '' : label
+      const conversation = isCrossSurfaceOwnerGlobal ? '' : label
       const callId = raw.callId !== undefined && raw.callId.trim().length > 0 ? bounded(raw.callId, 128, 'promise callId') : undefined
       const at = optMs(raw.at) ?? Date.now(), utteranceStartedAt = optMs(raw.utteranceStartedAt)
-      const callStartedAt = optMs(raw.callStartedAt), dueAt = timestamp(raw.dueAt ?? 0)
+      const callStartedAt = optMs(raw.callStartedAt)
+      const dueAt = raw.dueAt === undefined ? inferPromiseDueAt(text, at) : timestamp(raw.dueAt)
       signal.throwIfAborted()
       const created = this.db.withImmediateTx((_db, prepare) => {
         const existing = readPromisesInTx(prepare)

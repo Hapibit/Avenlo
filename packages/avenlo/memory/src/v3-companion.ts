@@ -73,8 +73,9 @@ function extractHistoricalSearchTerms(query: string): string {
 export function formatHistoricalEpisodesBlock(episodes: readonly EpisodicEventRecord[]): string {
   if (episodes.length === 0) return ''
   const lines = episodes.slice(0, 5).map((ep, idx) => {
-    const dateTag = ep.occurredAt.slice(0, 10) || 'unknown'
-    return `${idx + 1}. [${dateTag}][${ep.kind}] ${ep.summary}`
+    const dateTag = (ep.occurredAt.slice(0, 10) || 'unknown').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    const summary = ep.summary.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    return `${idx + 1}. [${dateTag}][${ep.kind}] ${summary}`
   })
   return `<episodic_timeline_history>\n以下是相关的历史情景时间线脉络（仅供参考时间顺序）：\n${lines.join('\n')}\n</episodic_timeline_history>`
 }
@@ -126,7 +127,7 @@ export class MemoryV3Companion {
     })
   }
 
-  /** 在外部 `BEGIN IMMEDIATE` 事务内原子写入遗忘墓碑、清理情景时间线并记入脱敏审计摘要。 */
+  /** 在外部 `BEGIN IMMEDIATE` 事务内原子写入遗忘墓碑、清理情景时间线并记入脱敏审计摘要（纯 SQLite 写，不改动内存缓存）。 */
   recordForgetInTx(
     db: DatabaseSync,
     prepare: (sql: string) => StatementSync,
@@ -136,8 +137,6 @@ export class MemoryV3Companion {
   ): void {
     if (records.length === 0) return
     const forgottenIds = records.map(r => r.id)
-    this.invalidateRippleForIds(forgottenIds)
-    for (const id of forgottenIds) this.forgottenMemoryIds.add(id)
     this.episodic.purgeByMemoryIdsInTx(db, prepare, forgottenIds)
     this.tombstones.recordForgetInTx(db, prepare, records, reason)
     this.episodic.appendEpisodeInTx(db, prepare, {
@@ -146,6 +145,13 @@ export class MemoryV3Companion {
       ...(view?.sessionId ? { sessionId: String(view.sessionId) } : {}),
       ...(view?.workspaceId ? { workspaceId: String(view.workspaceId) } : {}),
     })
+  }
+
+  /** 在遗忘事务成功提交后更新内存已忘 ID 集合并失效受影响因果波纹告警缓存。 */
+  applyForgetPostCommit(forgottenIds: readonly MemoryId[]): void {
+    if (forgottenIds.length === 0) return
+    this.invalidateRippleForIds(forgottenIds)
+    for (const id of forgottenIds) this.forgottenMemoryIds.add(id)
   }
 
   /**
@@ -163,6 +169,7 @@ export class MemoryV3Companion {
     this.coreDb.withImmediateTx((db, prepare) => {
       this.recordForgetInTx(db, prepare, records, reason, view)
     })
+    this.applyForgetPostCommit(records.map(r => r.id))
     return Promise.resolve()
   }
 

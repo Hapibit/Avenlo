@@ -26,7 +26,8 @@ export function isVoiceFinalSource(source: OwnerSourceLike): boolean {
   if (source.kind !== 'user' || !('form' in source) || source.form !== 'voice-final') return false
   if (!('callToken' in source) || typeof source.callToken !== 'string' || source.callToken.length === 0) return false
   if (!('transcriptId' in source) || typeof source.transcriptId !== 'string' || source.transcriptId.length === 0) return false
-  return Object.keys(source).every(key => ['kind', 'form', 'callToken', 'transcriptId'].includes(key))
+  if ('skydive' in source && source.skydive !== undefined && typeof source.skydive !== 'boolean') return false
+  return Object.keys(source).every(key => ['kind', 'form', 'callToken', 'transcriptId', 'skydive'].includes(key))
 }
 
 /** 识别 Host 文本入口的请求关联和可选时区字段。
