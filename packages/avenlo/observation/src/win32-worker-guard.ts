@@ -333,3 +333,36 @@ export function loadWin32SecureDesktopProbe(): Win32SecureDesktopProbe | null {
     return null
   }
 }
+
+/**
+ * Wait up to `drainTimeoutMs` for aborted in-flight control operations to settle before releasing
+ * held OS modifier keys, scheduling a follow-up release if draining times out.
+ */
+export async function drainAbortedControlOpsAndRelease(
+  abortedSettled: readonly Promise<void>[],
+  drainTimeoutMs: number | undefined,
+  isDisposed: () => boolean,
+  releaseAllOs: () => boolean,
+): Promise<boolean> {
+  if (abortedSettled.length > 0) {
+    const allSettled = Promise.allSettled(abortedSettled)
+    const drainMs = drainTimeoutMs !== undefined && Number.isFinite(drainTimeoutMs) && drainTimeoutMs >= 0
+      ? Math.trunc(drainTimeoutMs)
+      : 120
+    let drainTimer: ReturnType<typeof setTimeout> | undefined
+    const drained = await Promise.race([
+      allSettled.then(() => true),
+      new Promise<boolean>((resolve) => {
+        drainTimer = setTimeout(() => { resolve(false) }, drainMs)
+        drainTimer.unref()
+      }),
+    ])
+    if (drainTimer !== undefined) clearTimeout(drainTimer)
+    if (!drained) {
+      void allSettled.then(() => {
+        if (!isDisposed()) releaseAllOs()
+      })
+    }
+  }
+  return releaseAllOs()
+}

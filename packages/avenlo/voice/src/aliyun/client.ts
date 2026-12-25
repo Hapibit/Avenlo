@@ -37,13 +37,14 @@ import {
 } from './skydive-tool-calls.js'
 import {
   abortError,
+  AliyunInputAudioClearBarrier,
   AliyunReconnectAudioBuffer,
   AliyunReconnectScheduler,
   asError,
   isBenignCancelError,
   isBusyResponseError,
   openAliyunRealtimeSocket,
-  rawDataToString,
+  parseAliyunWireEvent,
   resolveEffectiveAliyunVoice,
   safeWireTag,
   stringField,
@@ -166,8 +167,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
   #nextFrameAt = 0
   #encoding = false
   #audioTurn = 0
-  #pendingAudioClears = 0
-  #clearDeadline: ReturnType<typeof setTimeout> | undefined
+  readonly #clearBarrier = new AliyunInputAudioClearBarrier()
   #hasInputAudio = false
   #closed = false
   #closeNotified = false
@@ -276,7 +276,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
     await this.#send(buildAliyunInputAudioAppend(pcm16.toString('base64')))
     // Video follows audio, at most once per second. Never stall the microphone on image encoding.
     const read = this.input.readScreenFrame
-    if (turn !== this.#audioTurn || this.#pendingAudioClears || !read || this.transcriptionOnly || !pcm16.length
+    if (turn !== this.#audioTurn || this.#clearBarrier.active || !read || this.transcriptionOnly || !pcm16.length
       || this.#encoding || this.#isClosed() || Date.now() < this.#nextFrameAt) return
     const socket = this.#socket
     if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > SCREEN_SEND_BACKLOG_BYTES) return
@@ -302,24 +302,18 @@ class AliyunVoiceSession implements VoiceProviderSession {
     this.#reconnectAudio.clear()
     if (!this.#hasInputAudio || this.#reconnect.phase !== 'idle') return
     this.#hasInputAudio = false
-    this.#pendingAudioClears++
-    await this.#send({ type: 'input_audio_buffer.clear' })
-    if (this.#pendingAudioClears && !this.#clearDeadline && !this.#isClosed()) {
-      this.#clearDeadline = setTimeout(() => {
-        if (this.#pendingAudioClears && !this.#isClosed()) this.#resetInputBarrier()
-      }, 1_200)
-      this.#clearDeadline.unref()
+    this.#clearBarrier.begin(() => !this.#isClosed())
+    try {
+      await this.#send({ type: 'input_audio_buffer.clear' })
+    } catch (error) {
+      this.#clearBarrier.rollback()
+      throw error
     }
+    this.#clearBarrier.rearmIfActive(() => !this.#isClosed())
   }
 
   resumeInputAudio(): void {
-    this.#resetInputBarrier()
-  }
-
-  #resetInputBarrier(): void {
-    clearTimeout(this.#clearDeadline)
-    this.#clearDeadline = undefined
-    this.#pendingAudioClears = 0
+    this.#clearBarrier.reset()
   }
 
   async cancelSpeech(): Promise<void> {
@@ -351,7 +345,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
 
   async #close(): Promise<void> {
     this.#closed = true
-    this.#resetInputBarrier()
+    this.#clearBarrier.reset()
     this.#closeNotified = true
     this.#reconnect.clear()
     this.#reconnectAudio.clear()
@@ -390,7 +384,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
       onClosed: (socket, code, unsettledBeforeClose) => {
         if (this.#socket !== socket) return
         this.#socket = undefined
-        this.#resetInputBarrier()
+        this.#clearBarrier.reset()
         if (this.input.skydive) { this.#reconnectAudio.clear(); if (!this.#closed) this.events.onInputInvalidated?.() }
         this.#reconnect.lastCloseCode = code
         if (this.#closed || this.input.signal.aborted) {
@@ -467,7 +461,7 @@ class AliyunVoiceSession implements VoiceProviderSession {
   }
 
   #resetSocketTransientState(): void {
-    this.#resetInputBarrier()
+    this.#clearBarrier.reset()
     this.#hasInputAudio = false
     this.#responses.resetSocketTransientState()
     this.#pendingSpeakableWarnOnly = false
@@ -487,25 +481,12 @@ class AliyunVoiceSession implements VoiceProviderSession {
 
   #handleWire(data: RawData): void {
     if (this.#closed) return
-    let payload: unknown
-    try {
-      payload = JSON.parse(rawDataToString(data))
-    } catch {
-      return
-    }
-    const rec = asPlainRecord(payload)
-    if (rec === undefined || typeof rec.type !== 'string') return
-    this.#handleEvent(rec.type, rec)
+    const event = parseAliyunWireEvent(data)
+    if (event !== undefined) this.#handleEvent(event.type, event.payload)
   }
 
   #handleEvent(type: string, payload: UnknownRecord): void {
-    if (this.input.skydive && this.#pendingAudioClears > 0) {
-      if (type === 'input_audio_buffer.cleared') {
-        if (--this.#pendingAudioClears === 0) this.#resetInputBarrier()
-        return
-      }
-      if (type.startsWith('input_audio_buffer.speech_') || type.startsWith('conversation.item.input_audio_transcription.')) return
-    }
+    if (this.input.skydive && this.#clearBarrier.shouldDropEvent(type)) return
     if (this.transcriptionOnly && type.startsWith('response.')) {
       // DashScope VAD may automatically start a response even on a text-only session.
       if (type === 'response.created') this.#sendCancelBestEffort()

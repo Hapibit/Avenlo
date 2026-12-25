@@ -331,7 +331,6 @@ export async function executeCoDriveInterrupt(
   const targetSid = targetSession ? SessionId(targetSession) : undefined
   const softYield = (reason === 'wm_input' || reason === 'esc') && targetSid !== undefined && input.mode !== 'hard_revoke'
     && (input.mode === 'soft_yield' || deps.shouldSoftYieldCoDrive?.(targetSid) === true)
-  if (!softYield && (!targetSid || targetSid === deps.currentTakeoverSessionId())) deps.retireTakeover()
   let softYielded = false
   if (softYield) {
     try {
@@ -341,6 +340,7 @@ export async function executeCoDriveInterrupt(
     }
   }
   if (!softYielded) {
+    if (!targetSid || targetSid === deps.currentTakeoverSessionId()) deps.retireTakeover()
     if (targetSid) deps.revokeControlSession(targetSid)
     else {
       const revoked = new Set(deps.revokeAllControlSessions())
@@ -368,5 +368,81 @@ export async function executeCoDriveInterrupt(
     releasedModifiers: modifierStatus === 'confirmed',
     modifierStatus,
     ...pickDefined({ requestId: input.requestId, takeoverId: input.takeoverId, softYielded: softYielded || undefined }),
+  }
+}
+
+/** Lease-scoped idempotency & retry tracker for CoDrive hardware interruption receipts. */
+export class CoDriveInterruptTracker {
+  readonly #interrupts = new Map<string, {
+    promise: Promise<CoDriveInterruptReceipt>
+    status: 'pending' | 'confirmed' | 'unconfirmed'
+  }>()
+  readonly #retryable = new Set<string>()
+
+  /** Clear pending retry markers whenever a new CoDrive takeover lease begins. */
+  clearRetryable(): void {
+    this.#retryable.clear()
+  }
+
+  /** Deduplicate transport retries and allow bounded retries when modifier release stayed unconfirmed. */
+  execute(
+    input: CoDriveInterruptInput,
+    activeTakeover: { readonly id: string; readonly sessionId: SessionId } | undefined,
+    applyInterrupt: () => Promise<CoDriveInterruptReceipt>,
+  ): Promise<CoDriveInterruptReceipt> {
+    const { requestId, takeoverId } = input
+    if (!requestId && !takeoverId) return applyInterrupt()
+    if (!requestId || !takeoverId || !input.sessionId || requestId.length > 80 || takeoverId.length > 80) {
+      return Promise.reject(new Error('中断请求缺少有效的任务或请求标识。'))
+    }
+    const key = JSON.stringify([input.sessionId, takeoverId, requestId, input.reason, input.mode])
+    const mismatchedActive = activeTakeover !== undefined
+      && (activeTakeover.id !== takeoverId || activeTakeover.sessionId !== input.sessionId)
+    const prior = this.#interrupts.get(key)
+    if (prior) {
+      // Reuse in-flight or confirmed receipts; if a newer takeover already started, return the prior receipt without touching it.
+      if (prior.status !== 'unconfirmed' || mismatchedActive) return prior.promise
+      this.#interrupts.delete(key)
+    }
+    const isRetryAfterUnconfirmed = prior !== undefined || this.#retryable.has(key)
+    if (mismatchedActive || (activeTakeover === undefined && input.reason !== 'panic' && !isRetryAfterUnconfirmed)) {
+      return Promise.resolve({
+        interrupted: false, elapsedMs: 0, releasedModifiers: false, modifierStatus: 'unconfirmed', requestId, takeoverId,
+      })
+    }
+    this.#retryable.delete(key)
+    const markRetryable = (): void => {
+      if (this.#retryable.size >= 32) {
+        const oldestRetry = this.#retryable.values().next().value
+        if (oldestRetry !== undefined) this.#retryable.delete(oldestRetry)
+      }
+      this.#retryable.add(key)
+    }
+    const entry: { promise: Promise<CoDriveInterruptReceipt>; status: 'pending' | 'confirmed' | 'unconfirmed' } = {
+      promise: Promise.resolve({ interrupted: false, elapsedMs: 0, releasedModifiers: false, modifierStatus: 'unconfirmed' }),
+      status: 'pending',
+    }
+    entry.promise = applyInterrupt().then(
+      (receipt) => {
+        if (receipt.modifierStatus === 'confirmed' || receipt.modifierStatus === 'not_needed') {
+          entry.status = 'confirmed'
+        } else {
+          entry.status = 'unconfirmed'
+          markRetryable()
+        }
+        return receipt
+      },
+      (error: unknown) => {
+        if (this.#interrupts.get(key) === entry) this.#interrupts.delete(key)
+        markRetryable()
+        throw error
+      },
+    )
+    if (this.#interrupts.size >= 32) {
+      const oldest = this.#interrupts.keys().next().value
+      if (oldest !== undefined) this.#interrupts.delete(oldest)
+    }
+    this.#interrupts.set(key, entry)
+    return entry.promise
   }
 }

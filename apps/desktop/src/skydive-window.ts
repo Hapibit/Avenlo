@@ -136,7 +136,7 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
   }
   const ensureOwner = (primary: BrowserWindow): void => {
     if (owner === primary) return
-    resetOwner()
+    if (owner !== undefined) resetOwner()
     owner = primary
     const contents = primary.webContents
     const navigation = (
@@ -263,8 +263,11 @@ export function installSkydiveWindow(options: Options): SkydiveDesktop {
     const wasEnabled = state?.enabled === true
     const prevSessionId = state?.sessionId
     state = next
-    if (!next.enabled || !wasEnabled) {
+    const sessionSwitchedWhileEnabled = wasEnabled && next.sessionId !== prevSessionId
+    if (!next.enabled) {
       unavailable = false
+    }
+    if (!next.enabled || sessionSwitchedWhileEnabled) {
       takeover = 'idle'
       controlState = undefined
       hoveringControls = false

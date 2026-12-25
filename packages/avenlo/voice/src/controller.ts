@@ -454,16 +454,15 @@ class LiveCallSession implements LiveCallSessionControl {
         try { socket.close(1000, 'call closed') }
         catch (error) { logVoiceController(this.cfg.hostCtx, 'debug', '[avenlo-voice] audio socket close skipped', error) }
       }
-      await this.cfg.provider.close()
-      await this.cfg.voiceDomain?.clearAndDispose()
-      this.closed = true
-      this.emit({ type: 'closed' })
-      this.listeners.clear()
+      try { await this.cfg.provider.close(); this.closed = true } finally {
+        try { await this.cfg.voiceDomain?.clearAndDispose() }
+        catch (error) { logVoiceController(this.cfg.hostCtx, 'debug', '[avenlo-voice] voice domain dispose skipped', error) }
+        if (this.listeners.size > 0) { this.emit({ type: 'closed' }); this.listeners.clear() }
+      }
     })()
     this.closeAttempt = attempt
     const clearAttempt = (): void => { if (this.closeAttempt === attempt) this.closeAttempt = undefined }
-    void attempt.then(clearAttempt, clearAttempt)
-    return attempt
+    void attempt.then(clearAttempt, clearAttempt); return attempt
   }
 
   /**

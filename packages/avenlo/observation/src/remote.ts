@@ -11,6 +11,7 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservationConsentManager } from './consent.ts'
 import { pickDefined, runWithAbortSignal } from './internal-utils.ts'
 import {
+  CoDriveInterruptTracker,
   executeCoDriveInterrupt,
   runBooleanSettingToggle,
   sameCoDriveEventFrame,
@@ -67,10 +68,10 @@ export class ObservationUiRemote extends TypertRemoteService {
   private takeover: {
     readonly id: string
     readonly sessionId: SessionId
-    ready: ReturnType<typeof Promise.withResolvers<boolean>>
+    ready: ReturnType<typeof Promise.withResolvers<boolean>> | undefined
     armed: boolean
   } | undefined
-  private readonly interrupts = new Map<string, Promise<CoDriveInterruptReceipt>>()
+  private readonly interruptTracker = new CoDriveInterruptTracker()
   private pendingLeaseEndTimer: ReturnType<typeof setTimeout> | undefined
   private localControlEnabled = false
   private localFeatureSettings: ObservationFeatureSettingsPatch = {}
@@ -168,6 +169,7 @@ export class ObservationUiRemote extends TypertRemoteService {
       }
       this.retireTakeover()
     }
+    this.interruptTracker.clearRetryable()
     this.takeover = { sessionId, id: randomUUID(), ready: Promise.withResolvers<boolean>(), armed: false }
     this.publishCoDriveState({ active: false, sessionId, phase: 'paused' })
     this.notifyTakeoverChanged(sessionId)
@@ -217,8 +219,13 @@ export class ObservationUiRemote extends TypertRemoteService {
       const configured = this.options.takeoverReadyTimeoutMs
       const readyTimeoutMs = configured !== undefined && Number.isFinite(configured) && configured > 0 ? Math.trunc(configured) : 1_500
       const timeout = AbortSignal.timeout(readyTimeoutMs)
+      const combined = AbortSignal.any([this.lifetime, signal, timeout])
+      const isUnarmed = (): boolean => !lease.armed && this.takeover === lease
       try {
-        await runWithAbortSignal(AbortSignal.any([this.lifetime, signal, timeout]), () => lease.ready.promise)
+        while (isUnarmed()) {
+          const waiter = (lease.ready ??= Promise.withResolvers<boolean>())
+          await runWithAbortSignal(combined, () => waiter.promise)
+        }
       } catch (error: unknown) {
         signal.throwIfAborted(); this.lifetime.throwIfAborted()
         if (timeout.aborted) throw new Error('桌面接管确认超时，已阻止输入。')
@@ -243,16 +250,26 @@ export class ObservationUiRemote extends TypertRemoteService {
       return { armed: false }
     }
     lease.armed = true
-    lease.ready.resolve(true)
+    const ready = lease.ready
+    lease.ready = undefined
+    ready?.resolve(true)
     this.notifyTakeoverChanged(lease.sessionId)
     return { armed: true }
   }
 
   private retireTakeover(): void {
+    if (this.pendingLeaseEndTimer !== undefined) {
+      clearTimeout(this.pendingLeaseEndTimer)
+      this.pendingLeaseEndTimer = undefined
+    }
     const prev = this.takeover
-    prev?.ready.resolve(false)
     this.takeover = undefined
-    if (prev !== undefined) this.notifyTakeoverChanged(prev.sessionId)
+    if (prev !== undefined) {
+      const ready = prev.ready
+      prev.ready = undefined
+      ready?.resolve(false)
+      this.notifyTakeoverChanged(prev.sessionId)
+    }
   }
 
   /**
@@ -745,7 +762,7 @@ export class ObservationUiRemote extends TypertRemoteService {
           const lease = this.takeover
           if (lease) {
             lease.armed = false
-            lease.ready = Promise.withResolvers<boolean>()
+            lease.ready ??= Promise.withResolvers<boolean>()
             this.notifyTakeoverChanged(lease.sessionId)
             if (this.pendingLeaseEndTimer === undefined) {
               this.pendingLeaseEndTimer = setTimeout(() => {
@@ -773,26 +790,7 @@ export class ObservationUiRemote extends TypertRemoteService {
   @Remote
   async interruptCoDrive(input: CoDriveInterruptInput, signal: AbortSignal): Promise<CoDriveInterruptReceipt> {
     this.control(signal)
-    const { requestId, takeoverId } = input
-    if (!requestId && !takeoverId) return this.applyInterrupt(input)
-    if (!requestId || !takeoverId || !input.sessionId || requestId.length > 80 || takeoverId.length > 80) {
-      throw new Error('中断请求缺少有效的任务或请求标识。')
-    }
-    const key = JSON.stringify([input.sessionId, takeoverId, requestId, input.reason, input.mode])
-    const prior = this.interrupts.get(key)
-    if (prior) return prior
-    const mismatchedActive = this.takeover !== undefined
-      && (this.takeover.id !== takeoverId || this.takeover.sessionId !== input.sessionId)
-    if (mismatchedActive || (this.takeover === undefined && input.reason !== 'panic')) {
-      return { interrupted: false, elapsedMs: 0, releasedModifiers: false, modifierStatus: 'unconfirmed', requestId, takeoverId }
-    }
-    const result = this.applyInterrupt(input)
-    if (this.interrupts.size >= 32) {
-      const oldest = this.interrupts.keys().next().value
-      if (oldest !== undefined) this.interrupts.delete(oldest)
-    }
-    this.interrupts.set(key, result)
-    return result
+    return this.interruptTracker.execute(input, this.takeover, () => this.applyInterrupt(input))
   }
 
   private applyInterrupt(input: CoDriveInterruptInput): Promise<CoDriveInterruptReceipt> {

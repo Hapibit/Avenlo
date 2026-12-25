@@ -167,6 +167,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   let leaseAttemptSeq = 0
   let activeLease: CoDriveLeaseState | undefined
   let latestInterrupt: PendingInterrupt | undefined
+  const hasUnconfirmedInterrupt = (): boolean => latestInterrupt !== undefined && !latestInterrupt.confirmed
   const clearLease = (): void => { leaseAttemptSeq += 1; activeLease = undefined }
   const isConfirmedLease = (sessionId: string, takeoverId: string): boolean =>
     activeLease !== undefined && activeLease.confirmed && activeLease.sessionId === sessionId && activeLease.takeoverId === takeoverId
@@ -278,7 +279,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
   }
 
   const armTakeover = (sessionId: string, takeoverId: string, active: boolean): boolean => {
-    if (latestInterrupt !== undefined && !latestInterrupt.confirmed && latestInterrupt.sessionId === sessionId) return false
+    if (hasUnconfirmedInterrupt() && latestInterrupt?.sessionId === sessionId) return false
     if (activeLease?.sessionId === sessionId && activeLease.takeoverId === takeoverId) {
       const wasActive = activeLease.spotlightActive
       activeLease.spotlightActive = active
@@ -363,11 +364,12 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     } else if (!isNonTakeoverFrame) {
       clearLease()
       if (frame.active) {
-        if (latestInterrupt !== undefined && !latestInterrupt.confirmed && latestInterrupt.sessionId === frame.sessionId) return
+        if (hasUnconfirmedInterrupt() && (frame.sessionId.length === 0 || latestInterrupt?.sessionId === frame.sessionId)) return
         latestInterrupt = undefined
       }
     }
     if (frame.active && frame.phase === 'spotlight') {
+      if (hasUnconfirmedInterrupt()) return
       if (isDryRunPreview && (frame.targetRect !== undefined || frame.point !== undefined)) {
         if (activeLease !== undefined && (frame.sessionId.length === 0 || activeLease.sessionId === frame.sessionId)) {
           activeLease.dryRunPreviewActive = true
@@ -437,6 +439,7 @@ export function createObservationCoDriveBridge(options: ObservationCoDriveBridge
     if (frame.active && frame.phase === 'background') {
       wmInputLease.stopLease()
       clearLease()
+      if (hasUnconfirmedInterrupt()) return
       options.onTakeoverChange?.('background')
       spotlight.hide()
       pet.publishCoDrive({

@@ -364,3 +364,66 @@ export function resolveEffectiveAliyunVoice(
   }
   return requested
 }
+
+const INPUT_CLEAR_DEADLINE_MS = 1_200
+
+/** Parse one incoming Aliyun realtime WebSocket text/binary frame into a typed event envelope. */
+export function parseAliyunWireEvent(data: RawData): { readonly type: string; readonly payload: UnknownRecord } | undefined {
+  let payload: unknown
+  try {
+    payload = JSON.parse(rawDataToString(data))
+  } catch {
+    return undefined
+  }
+  const rec = asPlainRecord(payload)
+  if (rec === undefined || typeof rec.type !== 'string') return undefined
+  return { type: rec.type, payload: rec }
+}
+
+/** Tracks pending Skydive `input_audio_buffer.clear` acknowledgements with a bounded safety deadline. */
+export class AliyunInputAudioClearBarrier {
+  #pending = 0
+  #deadline: ReturnType<typeof setTimeout> | undefined
+
+  get active(): boolean {
+    return this.#pending > 0
+  }
+
+  begin(canArm: () => boolean): void {
+    this.#pending += 1
+    this.#armDeadline(canArm)
+  }
+
+  rollback(): void {
+    if (this.#pending > 0) this.#pending -= 1
+    if (this.#pending === 0) this.reset()
+  }
+
+  rearmIfActive(canArm: () => boolean): void {
+    if (this.#pending > 0 && canArm()) this.#armDeadline(canArm)
+  }
+
+  shouldDropEvent(type: string): boolean {
+    if (this.#pending <= 0) return false
+    if (type === 'input_audio_buffer.cleared') {
+      if (--this.#pending === 0) this.reset()
+      return true
+    }
+    return type.startsWith('input_audio_buffer.speech_')
+      || type.startsWith('conversation.item.input_audio_transcription.')
+  }
+
+  reset(): void {
+    clearTimeout(this.#deadline)
+    this.#deadline = undefined
+    this.#pending = 0
+  }
+
+  #armDeadline(canArm: () => boolean): void {
+    clearTimeout(this.#deadline)
+    this.#deadline = setTimeout(() => {
+      if (this.#pending > 0 && canArm()) this.reset()
+    }, INPUT_CLEAR_DEADLINE_MS)
+    this.#deadline.unref()
+  }
+}

@@ -432,3 +432,27 @@ it('P1-2: resets isActive() to false and notifies onActiveChange(false) immediat
     localDesktop.dispose()
   }
 })
+
+it('P1-8: preserves takeover and executing controlState across enabled false -> true sync, resetting only on disable or active session switch', () => {
+  // 1. Pre-sync takeover/controlState before initial enabled: true MUST survive first sync.
+  desktop.takeover('watching')
+  desktop.setControlState('executing')
+  call(ipc.sync, owner, state)
+  const bar = mocks.windows[0]!
+  call(ipc.ready, bar)
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'watching' }))
+
+  // 2. Disable clears old state; new takeover/controlState arriving before re-enable MUST survive enabled: false -> true.
+  call(ipc.sync, owner, { ...state, enabled: false })
+  desktop.takeover('watching')
+  desktop.setControlState('executing')
+  call(ipc.sync, owner, { ...state, enabled: true })
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(true, { forward: true })
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'watching' }))
+
+  // 3. Direct active session switch (enabled: true, sessionId 'a' -> 'b') resets stale takeover & controlState.
+  call(ipc.sync, owner, { ...state, enabled: true, sessionId: 'b' })
+  expect(bar.setIgnoreMouseEvents).toHaveBeenLastCalledWith(false)
+  expect(bar.webContents.send).toHaveBeenLastCalledWith(ipc.view, expect.objectContaining({ takeover: 'idle' }))
+})

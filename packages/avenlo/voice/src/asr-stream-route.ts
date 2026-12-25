@@ -13,6 +13,8 @@ import { aliyunConfigError, readStoredProviderConfig, resolveAliyunConfigFor } f
 const MAX_STREAM_PCM_BYTES = 1_920_000
 const MAX_PRE_READY_PCM_BYTES = 320_000
 const DEFAULT_FINISH_TIMEOUT_MS = 5_000
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
 
 /** Server-to-client JSON control messages emitted on {@link LIVE_ASR_STREAM_PATH}. */
 export type AsrStreamServerMessage =
@@ -38,6 +40,8 @@ export interface AsrStreamRouteOptions {
   readonly resolveConfig?: (ctx: Context) => Promise<AsrStreamConfigResolution>
   readonly createAsr?: (options: AliyunAsrEvents) => AsrStreamHandle
   readonly finishTimeoutMs?: number
+  readonly idleTimeoutMs?: number
+  readonly heartbeatIntervalMs?: number
 }
 
 async function defaultResolveConfig(ctx: Context): Promise<AsrStreamConfigResolution> {
@@ -95,6 +99,16 @@ function closeSocketQuietly(ws: WebSocket, code: number, reason: string, logger?
   }
 }
 
+function terminateSocketQuietly(ws: WebSocket, logger?: Context['logger']): void {
+  if (ws.readyState === 3) return
+  try {
+    ws.terminate()
+  } catch (error) {
+    logger?.debug('[avenlo-voice] asr-stream terminate skipped: %s', errorMessage(error))
+    closeSocketQuietly(ws, 1001, 'heartbeat_timeout', logger)
+  }
+}
+
 function attachAsrStreamSession(
   webCtx: Context,
   ws: WebSocket,
@@ -103,6 +117,14 @@ function attachAsrStreamSession(
   const resolveConfig = options.resolveConfig ?? defaultResolveConfig
   const createAsr = options.createAsr ?? createAliyunAsr
   const finishTimeoutMs = options.finishTimeoutMs ?? DEFAULT_FINISH_TIMEOUT_MS
+  const idleTimeoutMs = options.idleTimeoutMs !== undefined
+    && Number.isFinite(options.idleTimeoutMs) && options.idleTimeoutMs > 0
+    ? Math.trunc(options.idleTimeoutMs)
+    : DEFAULT_IDLE_TIMEOUT_MS
+  const heartbeatIntervalMs = options.heartbeatIntervalMs !== undefined
+    && Number.isFinite(options.heartbeatIntervalMs) && options.heartbeatIntervalMs > 0
+    ? Math.trunc(options.heartbeatIntervalMs)
+    : DEFAULT_HEARTBEAT_INTERVAL_MS
 
   type PreReadyBufferState =
     | { readonly status: 'buffering'; readonly chunks: Buffer[]; bytes: number }
@@ -118,6 +140,9 @@ function attachAsrStreamSession(
   let carryByte: Buffer | undefined
   let asr: AsrStreamHandle | undefined
   let finishTimer: ReturnType<typeof setTimeout> | undefined
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+  let alive = true
   let committedText = ''
   let currentPartial = ''
 
@@ -126,6 +151,26 @@ function attachAsrStreamSession(
       clearTimeout(finishTimer)
       finishTimer = undefined
     }
+  }
+
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+
+  const clearHeartbeatTimer = (): void => {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = undefined
+    }
+  }
+
+  const clearAllTimers = (): void => {
+    clearFinishTimer()
+    clearIdleTimer()
+    clearHeartbeatTimer()
   }
 
   const joinTranscript = (): string => (
@@ -139,7 +184,7 @@ function attachAsrStreamSession(
   const cleanup = (): void => {
     if (closed) return
     closed = true
-    clearFinishTimer()
+    clearAllTimers()
     if (preReadyState.status !== 'ready') {
       preReadyState.chunks.length = 0
       preReadyState.bytes = 0
@@ -161,7 +206,7 @@ function attachAsrStreamSession(
   const sendDoneAndClose = (): void => {
     if (terminalSent) return
     terminalSent = true
-    clearFinishTimer()
+    clearAllTimers()
     const text = joinTranscript()
     sendJson(ws, { type: 'done', text }, webCtx.logger)
     cleanup()
@@ -171,10 +216,22 @@ function attachAsrStreamSession(
   const sendErrorAndClose = (code: string, message: string, closeCode = 1011): void => {
     if (terminalSent) return
     terminalSent = true
-    clearFinishTimer()
+    clearAllTimers()
     sendJson(ws, { type: 'error', code, message }, webCtx.logger)
     cleanup()
     closeSocketQuietly(ws, closeCode, code, webCtx.logger)
+  }
+
+  const resetIdleTimer = (): void => {
+    clearIdleTimer()
+    if (closed || terminalSent || finishRequested) return
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined
+      if (closed || terminalSent) return
+      webCtx.logger.debug('[avenlo-voice] asr-stream idle timeout (%dms), closing session', idleTimeoutMs)
+      sendDoneAndClose()
+    }, idleTimeoutMs)
+    idleTimer.unref()
   }
 
   const normalizeEvenPcm = (chunk: Buffer): Buffer | undefined => {
@@ -225,6 +282,7 @@ function attachAsrStreamSession(
 
   const beginFinish = (): void => {
     finishRequested = true
+    clearIdleTimer()
     if (closed || terminalSent) return
     armFinishTimer()
     if (preReadyState.status !== 'ready' || asr === undefined || finishDispatched) return
@@ -237,8 +295,38 @@ function attachAsrStreamSession(
     }
   }
 
+  resetIdleTimer()
+  ws.on('pong', () => { alive = true })
+  heartbeatTimer = setInterval(() => {
+    if (closed || terminalSent) {
+      clearHeartbeatTimer()
+      return
+    }
+    if (ws.readyState !== 1) {
+      cleanup()
+      return
+    }
+    if (!alive) {
+      webCtx.logger.debug('[avenlo-voice] asr-stream heartbeat pong timeout, terminating dead socket')
+      cleanup()
+      terminateSocketQuietly(ws, webCtx.logger)
+      return
+    }
+    alive = false
+    try {
+      ws.ping()
+    } catch (error) {
+      webCtx.logger.debug('[avenlo-voice] asr-stream ping failed: %s', errorMessage(error))
+      cleanup()
+      terminateSocketQuietly(ws, webCtx.logger)
+    }
+  }, heartbeatIntervalMs)
+  heartbeatTimer.unref()
+
   ws.on('message', (data: RawData, isBinary: boolean) => {
     if (closed || terminalSent) return
+    alive = true
+    resetIdleTimer()
     if (isBinary) {
       const raw = audioBuffer(data)
       if (raw === undefined || raw.length === 0) return

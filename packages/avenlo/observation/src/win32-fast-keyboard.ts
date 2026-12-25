@@ -548,6 +548,7 @@ async function dispatchWin32TimedKeys(
   }))
   const downBuf = encodeWin32KeyboardInputs(downEvents, pointerSize)
   const upBuf = encodeWin32KeyboardInputs(upEvents, pointerSize)
+  if (signal?.aborted) throw toAbortedObservationError(signal.reason)
   const sentDown = ffi.sendInput(downEvents.length, downBuf, structSize)
   if (sentDown === 0) return false
   if (sentDown < downEvents.length) {
@@ -557,11 +558,7 @@ async function dispatchWin32TimedKeys(
   }
   const dwellMs = keys.length === 1 ? TIMED_SINGLE_KEY_DWELL_MS : TIMED_CHORD_DWELL_MS
   try {
-    if (signal !== undefined) {
-      await waitWithAbortSignal(dwellMs, signal)
-    } else {
-      await new Promise<void>((resolve) => { setTimeout(resolve, dwellMs) })
-    }
+    await sleepPasteDelay(dwellMs, signal)
   } finally {
     ffi.sendInput(upEvents.length, upBuf, structSize)
   }
@@ -586,22 +583,21 @@ export function encodeWin32UnicodeTextEvents(
   const events: Win32KeyboardEventSpec[] = []
   const enterScan = mapVirtualKey ? (mapVirtualKey(0x0d, 0) & 0xff) : 0
   const tabScan = mapVirtualKey ? (mapVirtualKey(0x09, 0) & 0xff) : 0
+  const pushTap = (vk: number, scan: number, flags: number): void => {
+    events.push(
+      { vk, scan, dwFlags: flags, dwExtraInfo: AVENLO_INPUT_MARKER },
+      { vk, scan, dwFlags: flags | KEYEVENTF_KEYUP, dwExtraInfo: AVENLO_INPUT_MARKER },
+    )
+  }
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i)
-    if (code === 0x0d) {
-      if (i + 1 < text.length && text.charCodeAt(i + 1) === 0x0a) i += 1
-      events.push({ vk: 0x0d, scan: enterScan, dwFlags: 0, dwExtraInfo: AVENLO_INPUT_MARKER })
-      events.push({ vk: 0x0d, scan: enterScan, dwFlags: KEYEVENTF_KEYUP, dwExtraInfo: AVENLO_INPUT_MARKER })
-      continue
-    }
-    if (code === 0x0a) {
-      events.push({ vk: 0x0d, scan: enterScan, dwFlags: 0, dwExtraInfo: AVENLO_INPUT_MARKER })
-      events.push({ vk: 0x0d, scan: enterScan, dwFlags: KEYEVENTF_KEYUP, dwExtraInfo: AVENLO_INPUT_MARKER })
+    if (code === 0x0d || code === 0x0a) {
+      if (code === 0x0d && i + 1 < text.length && text.charCodeAt(i + 1) === 0x0a) i += 1
+      pushTap(0x0d, enterScan, 0)
       continue
     }
     if (code === 0x09) {
-      events.push({ vk: 0x09, scan: tabScan, dwFlags: 0, dwExtraInfo: AVENLO_INPUT_MARKER })
-      events.push({ vk: 0x09, scan: tabScan, dwFlags: KEYEVENTF_KEYUP, dwExtraInfo: AVENLO_INPUT_MARKER })
+      pushTap(0x09, tabScan, 0)
       continue
     }
     if (code < 0x20 || code === 0x7f) return null
@@ -609,15 +605,12 @@ export function encodeWin32UnicodeTextEvents(
       const low = i + 1 < text.length ? text.charCodeAt(i + 1) : -1
       if (low < 0xdc00 || low > 0xdfff) return null
       i += 1
-      events.push({ vk: 0, scan: code, dwFlags: KEYEVENTF_UNICODE, dwExtraInfo: AVENLO_INPUT_MARKER })
-      events.push({ vk: 0, scan: code, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo: AVENLO_INPUT_MARKER })
-      events.push({ vk: 0, scan: low, dwFlags: KEYEVENTF_UNICODE, dwExtraInfo: AVENLO_INPUT_MARKER })
-      events.push({ vk: 0, scan: low, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo: AVENLO_INPUT_MARKER })
+      pushTap(0, code, KEYEVENTF_UNICODE)
+      pushTap(0, low, KEYEVENTF_UNICODE)
       continue
     }
     if (code >= 0xdc00 && code <= 0xdfff) return null
-    events.push({ vk: 0, scan: code, dwFlags: KEYEVENTF_UNICODE, dwExtraInfo: AVENLO_INPUT_MARKER })
-    events.push({ vk: 0, scan: code, dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo: AVENLO_INPUT_MARKER })
+    pushTap(0, code, KEYEVENTF_UNICODE)
   }
   return events
 }
@@ -645,6 +638,7 @@ async function sendClipboardPasteChord(ffi: Win32KeyboardFfi, signal?: AbortSign
   let vDown = false
   try {
     await sleepPasteDelay(PASTE_CTRL_LEAD_MS, signal)
+    if (signal?.aborted) throw toAbortedObservationError(signal.reason)
     if (!sendOne(vKey.vk, vScan, 0)) return false
     vDown = true
     onSent?.()
@@ -813,15 +807,8 @@ export async function dispatchWin32FastTypeText(
   const chunkLimit = spacedUnicodeFallback ? 8 : UNICODE_TYPE_CHUNK_EVENTS
   for (let offset = 0; offset < events.length;) {
     if (offset > 0) {
-      if (spacedUnicodeFallback) {
-        if (signal !== undefined) {
-          await waitWithAbortSignal(UNICODE_FALLBACK_INTER_CHUNK_MS, signal)
-        } else {
-          await new Promise<void>((resolve) => { setTimeout(resolve, UNICODE_FALLBACK_INTER_CHUNK_MS) })
-        }
-      } else {
-        await yieldForInput()
-      }
+      if (spacedUnicodeFallback) await sleepPasteDelay(UNICODE_FALLBACK_INTER_CHUNK_MS, signal)
+      else await yieldForInput()
     }
     if (signal?.aborted) throw toAbortedObservationError(signal.reason)
     if (offset > 0) recheckForeground?.()

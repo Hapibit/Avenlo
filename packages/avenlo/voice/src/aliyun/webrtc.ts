@@ -195,15 +195,18 @@ export class AliyunWebRtcSession implements VoiceProviderSession {
     if (!this.#outbound.isOpen) return Promise.resolve()
     this.#pendingAudioClears++
     this.#enqueueOutbound({ type: 'input_audio_buffer.clear' })
-    if (this.#pendingAudioClears && !this.#clearDeadline) {
-      this.#clearDeadline = setTimeout(() => {
-        if (this.#pendingAudioClears && !this.#closed) {
-          this.#resetInputBarrier()
-        }
-      }, 1_200)
-      this.#clearDeadline.unref()
-    }
+    this.#armClearDeadline()
     return Promise.resolve()
+  }
+
+  #armClearDeadline(): void {
+    clearTimeout(this.#clearDeadline)
+    this.#clearDeadline = setTimeout(() => {
+      if (this.#pendingAudioClears && !this.#closed) {
+        this.#resetInputBarrier()
+      }
+    }, 1_200)
+    this.#clearDeadline.unref()
   }
 
   resumeInputAudio(): void {

@@ -360,4 +360,83 @@ describe('Sprint B Poteto Regressions (P1-D1..P1-D4)', () => {
     expect(confirmResolvers).toHaveLength(confirmsBeforeInterrupt)
     expect(statuses).toEqual(['stopping'])
   })
+
+  it('P1-9: preserves stopping and unconfirmed interrupt status against background, unavailable spotlight, and dry-run frames', async () => {
+    const sockets: FakeMuxSocket[] = []
+    const lease = makeLeaseStub(false)
+    lease.startLease.mockReturnValue(false)
+    let spotlightVisible = false
+    const showSpy = vi.fn(() => { spotlightVisible = true; return true })
+    const pauseSpy = vi.fn(() => { spotlightVisible = true; return true })
+    const hideSpy = vi.fn(() => { spotlightVisible = false; return true })
+    const spotlight: GhostSpotlightHandle = {
+      show: showSpy,
+      pause: pauseSpy,
+      hide: hideSpy,
+      prepare: vi.fn(),
+      isVisible: () => spotlightVisible,
+      getBounds: () => null,
+      dispose: vi.fn(),
+    }
+    const petEvents: unknown[] = []
+    const statuses: string[] = []
+    const interruptResolver = Promise.withResolvers<Response>()
+
+    const bridge = createObservationCoDriveBridge({
+      spotlight,
+      wmInputLease: lease,
+      pet: {
+        isVisible: () => true,
+        publishCoDrive: (ev) => { petEvents.push(ev); return true },
+      },
+      createSocket: () => {
+        const ws = new FakeMuxSocket()
+        sockets.push(ws)
+        return ws
+      },
+      fetchFn: async () => interruptResolver.promise,
+      onTakeoverChange: (status) => { statuses.push(status) },
+    })
+    cleanups.push(() => { bridge.dispose() })
+
+    bridge.connect('http://127.0.0.1:41234', 'dsh=ok')
+    const ws = sockets[0]!
+    ws.emit('open')
+
+    // 1. Interrupt enters 'stopping'. Incoming background, spotlight (without takeoverId or failing startLease),
+    //    and dry-run frames MUST NOT overwrite 'stopping' with 'background' or 'unavailable'.
+    bridge.handleWmInputInterrupt({ sessionId: 'sess-p1-9', reason: 'esc', elapsedMs: 3, releasedModifiers: false })
+    expect(statuses).toEqual(['stopping'])
+    const pauseCountBefore = pauseSpy.mock.calls.length
+    const hideCountBefore = hideSpy.mock.calls.length
+    const showCountBefore = showSpy.mock.calls.length
+    const petCountBefore = petEvents.length
+
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-p1-9', phase: 'background' } })
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-p1-9', phase: 'spotlight', mode: 'live', point: { x: 20, y: 20 } } })
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-p1-9', phase: 'spotlight', mode: 'live', takeoverId: 't-p1-9', point: { x: 25, y: 25 } } })
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-p1-9', phase: 'spotlight', mode: 'dry_run', point: { x: 30, y: 30 } } })
+
+    expect(statuses).toEqual(['stopping'])
+    expect(pauseSpy).toHaveBeenCalledTimes(pauseCountBefore)
+    expect(hideSpy).toHaveBeenCalledTimes(hideCountBefore)
+    expect(showSpy).toHaveBeenCalledTimes(showCountBefore)
+    expect(petEvents).toHaveLength(petCountBefore)
+
+    // 2. Host replies with unconfirmed interrupt -> status transitions to 'unconfirmed' and stays protected.
+    const openInterrupt = ws.sent.find(msg => msg.endpoint === 'avenloObservation/coDriveInterruptStream')
+    const streamId = typeof openInterrupt?.streamId === 'string' ? openInterrupt.streamId : ''
+    expect(streamId.startsWith('interrupt:')).toBe(true)
+    ws.emitFrame({
+      type: 'item',
+      streamId,
+      value: { interrupted: true, elapsedMs: 2, releasedModifiers: false, modifierStatus: 'unconfirmed' },
+    })
+    expect(statuses).toEqual(['stopping', 'unconfirmed'])
+
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-p1-9', phase: 'background' } })
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-p1-9', phase: 'spotlight', mode: 'live', point: { x: 50, y: 50 } } })
+    ws.emitFrame({ type: 'item', streamId: 'codrive', value: { active: true, sessionId: 'sess-other', phase: 'background' } })
+    expect(statuses).toEqual(['stopping', 'unconfirmed'])
+  })
 })

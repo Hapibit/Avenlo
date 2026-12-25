@@ -456,7 +456,7 @@ export async function executeFastMouseBatch(
       && pureSpecs.length % 2 === 0
       && pureSpecs.every(s => (s.dwFlags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL)) === 0)
     if (!isPairedClicks) {
-      const safety = skipInitialPreSafety ? null : checkSafety()
+      const safety = skipInitialPreSafety ? (options.signal?.aborted ? checkSafety() : null) : checkSafety()
       if (safety !== null && safety.tripped) return safety
       sendSpecs(pureSpecs)
       return null
@@ -465,6 +465,8 @@ export async function executeFastMouseBatch(
       if (i === 0 && !skipInitialPreSafety) {
         const preSafety = checkSafety()
         if (preSafety.tripped) return preSafety
+      } else if (options.signal?.aborted) {
+        return checkSafety()
       }
       const down = pureSpecs[i]
       const up = pureSpecs[i + 1]
@@ -559,6 +561,8 @@ export async function executeFastMouseBatch(
         const actual = ffi.getCursorPos()
         assertActualCursorHit(actual, hitOpts, norm)
         await options.onBeforeClickDown(actual ?? { x: norm.clampedX, y: norm.clampedY })
+        const afterHookSafety = checkSafety()
+        if (afterHookSafety.tripped) return afterHookSafety
       }
     }
     const priorPos = lastKnownPos
@@ -576,7 +580,10 @@ export async function executeFastMouseBatch(
           assertActualCursorHit(actual, hitOpts, norm)
           if (willClickDown && options.onBeforeClickDown !== undefined) {
             await options.onBeforeClickDown(actual ?? { x: norm.clampedX, y: norm.clampedY })
+            const afterHookSafety = checkSafety()
+            if (afterHookSafety.tripped) return afterHookSafety
           }
+          if (options.signal?.aborted) return checkSafety()
           if (holdButton !== undefined) heldButtons.add(holdButton)
           return dispatchClickSpecsWithDwell(extraSpecs, true)
         }
@@ -590,20 +597,25 @@ export async function executeFastMouseBatch(
         const actual = ffi.getCursorPos()
         assertActualCursorHit(actual, hitOpts, norm)
         await options.onBeforeClickDown(actual ?? { x: norm.clampedX, y: norm.clampedY })
+        const afterHookSafety = checkSafety()
+        if (afterHookSafety.tripped) return afterHookSafety
         const mappedAfterHover = extraSpecs.map(s => ({ ...s, dx: norm.dx, dy: norm.dy }))
         if (holdButton !== undefined) heldButtons.add(holdButton)
         sendSpecs(mappedAfterHover)
         return null
       }
+      if (willClickDown && options.signal?.aborted) return checkSafety()
       const mapped = extraSpecs.map(s => ({ ...s, dx: norm.dx, dy: norm.dy }))
       if (holdButton !== undefined) heldButtons.add(holdButton)
       sendSpecs([{ dx: norm.dx, dy: norm.dy, dwFlags: norm.flags }, ...mapped])
       return null
     }
     if (!dryRun && ffi.setCursorPos !== undefined && !lastSyncFailed) {
+      if (options.signal?.aborted) return checkSafety()
       if (holdButton !== undefined) heldButtons.add(holdButton)
       return dispatchClickSpecsWithDwell(extraSpecs)
     }
+    if (willClickDown && options.signal?.aborted) return checkSafety()
     const mapped = extraSpecs.map(s => ({ ...s, dx: norm.dx, dy: norm.dy }))
     if (holdButton !== undefined) heldButtons.add(holdButton)
     sendSpecs(mapped)
