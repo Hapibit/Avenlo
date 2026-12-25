@@ -3,17 +3,32 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/qq/README.md
 /:
-  en: 6ccf0fdb341a7333
-  zh: 65b5cd622b6eba0f
+  en: faa109117edec9c7
+  zh: be178257d3065579
 /deepseek-ai-dsh-avenlo-qq:
   en: c24af56789ffb7a1
   zh: a5e981ddccda2eeb
 /deepseek-ai-dsh-avenlo-qq/summary:
-  en: 9c5b5e3bf2c59374
-  zh: 04f549f38edf1f13
-/deepseek-ai-dsh-avenlo-qq/architecture:
-  en: 97a38ac5f5ed3c19
-  zh: f20a408092fd53a8
+  en: 492835c36ce4c673
+  zh: 707f64efdff4a9af
+/deepseek-ai-dsh-avenlo-qq/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 1db86285abf6c499
+/deepseek-ai-dsh-avenlo-qq/use-this-package:
+  en: bbff250eba0f1b89
+  zh: 0a618f05cc88ee2b
+/deepseek-ai-dsh-avenlo-qq/use-this-package/install-into-a-profile:
+  en: 3862a3a51a3dd7ac
+  zh: 7892413a6b2c2642
+/deepseek-ai-dsh-avenlo-qq/use-this-package/what-you-get:
+  en: 49cc72915f7a3af4
+  zh: b6484587fc48c92d
+/deepseek-ai-dsh-avenlo-qq/understand-the-implementation:
+  en: 6670a07e9a90f071
+  zh: 4ddf9e45860c8f2c
+/deepseek-ai-dsh-avenlo-qq/further-exploration:
+  en: 253330fb5f06858a
+  zh: 269be806c5fc92d8
 /deepseek-ai-dsh-avenlo-qq/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -21,14 +36,17 @@
   en: 35b67e1c00b9a67b
   zh: e52ace783fe9e056
 /deepseek-ai-dsh-avenlo-qq/model-experience/scoped-qq-turn-envelope-and-multimodal-fallbacks/what-the-model-sees:
-  en: 6a5c9707fd047d28
-  zh: 18da4b045cbcd174
+  en: 950e65dd0ee658bb
+  zh: 72d46db832d3298e
 /deepseek-ai-dsh-avenlo-qq/model-experience/scoped-qq-turn-envelope-and-multimodal-fallbacks/token-effect:
-  en: 32b3853fced4ce52
-  zh: 2ce8f59556bb2e1b
+  en: 7e7fb622e56fac1a
+  zh: f69242a6c3334d7f
 /deepseek-ai-dsh-avenlo-qq/model-experience/scoped-qq-turn-envelope-and-multimodal-fallbacks/kv-cache-effect:
-  en: 27a1519fecd41550
-  zh: 000ee680904933fe
+  en: 8429aacca781d2f7
+  zh: a721fdf9f89df6fb
 /deepseek-ai-dsh-avenlo-qq/known-limitations-and-deferred-work:
-  en: 74d84e6320d43cc5
-  zh: bd6c6538c92e7a20
+  en: e8c996ab9f5f1737
+  zh: 3ccfb8521d73a6b2
+/deepseek-ai-dsh-avenlo-qq/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

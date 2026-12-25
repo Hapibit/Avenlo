@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/avenlo/observation/README.md
 /:
-  en: d429ff573b724ff6
-  zh: 3d0dd549675f0ca7
+  en: 2f35414dd954f875
+  zh: 1b5a43673b008823
 /deepseek-ai-dsh-avenlo-observation:
   en: 000c12e2db74502f
   zh: e0d8d740f1b3c83f
@@ -15,11 +15,14 @@
   en: e1837e03a568732b
   zh: eb6f277e733556d9
 /deepseek-ai-dsh-avenlo-observation/consent-revocation-guards-and-pluginstate-ownership:
-  en: 44e94151dfaab5a2
-  zh: af4096d2f21e57d2
+  en: ab4d085a1ac59e0e
+  zh: 4bb2dc702a63837d
 /deepseek-ai-dsh-avenlo-observation/backend-seam-and-windows-png-capture:
-  en: 1ddb53fcb374b09c
-  zh: a7f3abd07687aa3a
+  en: 0e54df230789119d
+  zh: f9117f012d432b5c
+/deepseek-ai-dsh-avenlo-observation/backend-seam-and-windows-png-capture/skydive-real-time-control-planes-and-capture-rules:
+  en: 0281c857cb83ac2a
+  zh: 178b5dbda91044fe
 /deepseek-ai-dsh-avenlo-observation/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -27,8 +30,8 @@
   en: 4476ee0e071fefd7
   zh: 5c2b90164f13109e
 /deepseek-ai-dsh-avenlo-observation/model-experience/observation-projection-and-tools/what-the-model-sees:
-  en: 8769b5a9d65b82e7
-  zh: e3d97aeff66504d5
+  en: f39bdd1b961bb59e
+  zh: 44da5d6f06202f63
 /deepseek-ai-dsh-avenlo-observation/model-experience/observation-projection-and-tools/token-effect:
   en: 32b762999efb70b0
   zh: 98a4e2499bbb3f9c
@@ -36,8 +39,8 @@
   en: 1827a10dc5a5d9d8
   zh: d0937492416a6f75
 /deepseek-ai-dsh-avenlo-observation/known-limitations-and-deferred-work:
-  en: c40616a029565d62
-  zh: d87f3cb93b606769
+  en: 70f2cd5cd3ccf1d7
+  zh: 01a6aacdf96180ac
 /deepseek-ai-dsh-avenlo-observation/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

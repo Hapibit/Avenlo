@@ -9,13 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Skydive opens a separate controller session with the current model and working directory when available. It inherits no chat history, drafts or approvals. Controller records stay out of ordinary conversation lists and search. DSH retention rules still apply to sessions and attachments. The app displays pending approvals in a dedicated dialog. Exit waits for the task and call to stop. Double Escape keeps its emergency revocation behavior.
-
-The bar names Voice control and shows the current state. A rounded navy pointer stays centered as a cyan band moves through the blue cloud. Voice levels change the brightness and lift the edges. Muting or enabling reduced motion freezes the cloud. The web bar can be dragged by the cloud and reset with a double-click. Only the desktop app can display a confirmed Windows cursor position over another application.
-
-The browser and desktop bars show live Skydive speech and assistant text for the active control task. The first visible fragment appears immediately. Later fragments are coalesced over 40 ms and the final text replaces the preview. A recognized tool name can show a preparation hint during generation. A tool request indicates a pending result. Neither signal confirms desktop input. Approvals take priority over activity captions. Captions never replay history or display reasoning, tool arguments, or raw receipts.
-
-`@deepseek-ai/dsh-client-ui-avenlo-observation` mounts `ObservationCapsule` and `PracticeCapsule` in `conversation.session.header.utilities` plus `ObservationSettingsPage` in `settings.section` (`id: 'avenlo-observation'`, order `48`). `ObservationCapsule` hosts the session-scoped live high-risk (R2) confirmation modal portal without rendering any status pill into the header utility bar; `ObservationSettingsPage` manages global Tier-2 control, L0 ambient sensing, and global revocation, while `PracticeCapsule` manages the root Session's practice division-of-work boundary.
+Control desktop observation, live Skydive voice control, and practice work boundaries from DSH without cluttering the conversation header. Use the observation settings page to toggle global Tier-2 mouse/keyboard control, enable L0 ambient scene sensing, view active session counts, or revoke all desktop grants in one click. Confirm high-risk (R2) actions in a dedicated session-scoped modal portal, follow live read-only captions and status in the Skydive bar (backed by an isolated controller session), and manage workspace-relative protected/allow globs and handoff leases from the practice capsule.
 
 ## Table of Contents
 
@@ -32,6 +26,14 @@ The browser and desktop bars show live Skydive speech and assistant text for the
 ## Live stream and instant revocation
 
 The plugin mounts `@deepseek-ai/dsh-avenlo-observation/remote` via `mountObservationUi` (`src/client/mount.ts`) and accesses `remote.avenloObservation` inside `ctx.inject(['remote.avenloObservation'])`. `ObservationCapsule` subscribes to live R2 confirmation prompts (`watchR2Prompt` / `getR2Preview`) and renders the high-risk confirmation modal portal when confirmation is required, leaving the conversation header utility bar free of status pills. Active `observe` / `control` grants are inspected and revoked via Skydive and `ObservationSettingsPage` (`revokeAllGlobal`).
+
+### Skydive control bar and controller session
+
+Skydive opens a separate controller session with the current model and working directory when available. It inherits no chat history, drafts or approvals. Controller records stay out of ordinary conversation lists and search. DSH retention rules still apply to sessions and attachments. The app displays pending approvals in a dedicated dialog. Exit waits for the task and call to stop. Double Escape keeps its emergency revocation behavior.
+
+The bar names Voice control and shows the current state. A rounded navy pointer stays centered as a cyan band moves through the blue cloud. Voice levels change the brightness and lift the edges. Muting or enabling reduced motion freezes the cloud. The web bar can be dragged by the cloud and reset with a double-click. Only the desktop app can display a confirmed Windows cursor position over another application.
+
+The browser and desktop bars show live Skydive speech and assistant text for the active control task. The first visible fragment appears immediately. Later fragments are coalesced over 40 ms and the final text replaces the preview. A recognized tool name can show a preparation hint during generation. A tool request indicates a pending result. Neither signal confirms desktop input. Approvals take priority over activity captions. Captions never replay history or display reasoning, tool arguments, or raw receipts.
 
 <a id="observation-settings-page"></a>
 ## Observation settings page

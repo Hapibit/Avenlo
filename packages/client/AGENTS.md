@@ -1,6 +1,6 @@
 # AGENTS.md — Web client stack
 
-Rules for `packages/client/*` (`@deepseek-ai/dsh-client-<name>`) and `apps/web`, supplementing [conventions](../../AGENTS.md#conventions) and [package rules](../README.md). Read [Web Client](../../docs/subsystems/web-client.md), [Slots](../../docs/subsystems/slots.md), and [Conversation](../../docs/subsystems/conversation.md) before changing those layers.
+Rules for `packages/client/*` and `apps/web`, supplementing [conventions](../../AGENTS.md#conventions) and [package rules](../README.md). Read [Web Client](../../docs/subsystems/web-client.md), [Slots](../../docs/subsystems/slots.md), and [Conversation](../../docs/subsystems/conversation.md) first.
 
 ## Slot, props, and reactive discipline
 
@@ -15,7 +15,7 @@ Rules for `packages/client/*` (`@deepseek-ai/dsh-client-<name>`) and `apps/web`,
 
 ## Dependency declaration
 
-Enforced by [`verify-package-dependencies`](../../scripts/verify-package-dependencies.ts), [`verify-client-packages`](../../scripts/verify-client-packages.ts), and `publint` across `packages/client/*` and `dsh.client`-marked packages (rules live in those scripts and [`tsdown.client.ts`](tsdown.client.ts)):
+Enforced by [`verify-package-dependencies`](../../scripts/verify-package-dependencies.ts), [`verify-client-packages`](../../scripts/verify-client-packages.ts), and `publint` (see [`tsdown.client.ts`](tsdown.client.ts)):
 
 - Declare matching `@deepseek-ai/cordis` in `peerDependencies` + `devDependencies`; keep browser/3P imports, `import type`, augmentations, TS references, and `dsh.client.inject` in `devDependencies` (browser 3P libs license-disclosed).
 - Put workspace Host value imports in `dependencies` only if allowed by `safeHostDependencyExports` (or `peerDependencies` + `devDependencies` for `peerRequiredHostExports`). Keep `@types/react*` in root `devDependencies` only.
@@ -23,10 +23,10 @@ Enforced by [`verify-package-dependencies`](../../scripts/verify-package-depende
 
 ## Shared modules and the module graph
 
-Implicit externals live in [`web/src/platform.ts`](web/src/platform.ts) (`PLATFORM_MODULES`, `PRELOADED_CLIENT_EXTERNALS`). Never repeat baseline modules in `dsh.client.external`; only infra/transport/generated assemblies declare exact non-baseline requests, and dynamic `import()` chunks must contain zero sync `require("./client*.js")`. Module-graph externals materialize synchronously via `loader.internal` before Cordis fiber `inject` runs (`dsh.client.inject` is preflight/HMR metadata only; `packages/client/web` is not a Loader entry).
+Implicit externals live in [`web/src/platform.ts`](web/src/platform.ts) (`PLATFORM_MODULES`, `PRELOADED_CLIENT_EXTERNALS`). Only infra/transport/generated assemblies declare non-baseline `dsh.client.external`; dynamic `import()` chunks contain zero sync `require("./client*.js")`. Externals materialize via `loader.internal` before fiber `inject` runs (`dsh.client.inject` is metadata only; `packages/client/web` is not a Loader entry).
 
 ## Nodes, styling, i18n, and testing
 
 - **Conversation Nodes & layout**: register one `ConversationNodeDefinition` + keyed `conversation.chat.node` renderer; never add feature switches to `Session` or scan full events on append/render. Multi-domain packages isolate `contract/`, sibling domain dirs, and `apply.ts` (`verify-client-domain-graph`).
 - **Styling & i18n**: follow [web-styling.md](../../docs/web-styling.md) (`--dsw-*` tokens, CSS Modules + `clsx`, `Menu`/`MenuSurface`, no literal colors/Tailwind/UI libs) and [dsh-client-ui-ux](../../.agents/skills/dsh-client-ui-ux/SKILL.md). Keep every visible string, a11y label, tooltip, and formatter in typed locale dicts (`verify-client-ui-i18n`); match internally by IDs, never localized text.
-- **Testing & new plugins**: put `// @vitest-environment jsdom` on spec line 1, assert user-visible behavior (never class names or render counts), and meet per-file coverage ([testing.md](../../docs/testing.md)). Run `pnpm run test:gui` on GUI edits and `DSH_SNAPSHOT=replay pnpm run test:web` when assembled UI changes. Check [ui-primitives catalog](ui-primitives/README.md#component-catalog) before adding components; register new `packages/client/<name>` in `tsconfig.client.json`, `packages/bundle/web-app/cordis.patch.yml`, and `packages/bundle/web-app/package.json`, then bundle before probing live `dsh web`.
+- **Testing & new plugins**: put `// @vitest-environment jsdom` on line 1, assert visible behavior (not class names/render counts), and meet coverage ([testing.md](../../docs/testing.md)). Run `pnpm run test:gui` on GUI edits and `DSH_SNAPSHOT=replay pnpm run test:web` on assembled UI changes. For settings UI changes (`Settings & Help → Settings`), check both themes, expanded optional controls, and unavailable/draft/saved states, plus voice client tests (`test:gui` covers `packages/client` and `packages/host` only). Check [ui-primitives catalog](ui-primitives/README.md#component-catalog) first; register new `packages/client/<name>` in `tsconfig.client.json`, `packages/bundle/web-app/cordis.patch.yml`, and `packages/bundle/web-app/package.json`, then bundle before probing `dsh web`.

@@ -56,7 +56,7 @@ The host entry is inert. The client retains the legacy types and dictionaries an
 <a id="model-experience"></a>
 ## Model Experience
 
-None. The compatibility entry has no model-facing behavior.
+None, as this compatibility entry has no model-facing behavior.
 
 #### KV Cache effect
 

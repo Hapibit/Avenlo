@@ -9,9 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Each pet shows controls only for calls it started. Calls from other pets, chat and Skydive leave its toolbar hidden. The bottom toolbar shows connection, mute, and speaking status. End notices and errors appear in a bubble. Push-to-talk stays bound to the originating pet and session.
-
-Manage desktop pet profiles, appearances, growth stage mappings, proactive companion presets, file organizer rules/history ledger, and window preferences in Settings, and project active pets through the native desktop bridge or the in-page browser carrier. The Host `avenloPet` owner holds pet instances, appearances, growth mappings, and window preferences, while this package keeps form drafts, reminder scheduling, click-sound feedback, and transient connection state.
+Manage desktop pet profiles, appearances, growth stages, proactive companion presets, file organizer rules and history, and window preferences from Settings. Project active pets through the native Electron bridge or the in-page browser carrier, keeping each pet's call toolbar and push-to-talk bound to calls it started. The Host `avenloPet` service owns saved instances, assets, growth mappings, and window preferences; this package holds form drafts, reminder scheduling, tap click-sound feedback, and transient connection state.
 
 ## Table of Contents
 
@@ -28,6 +26,8 @@ Manage desktop pet profiles, appearances, growth stage mappings, proactive compa
 ## Use this package
 
 Open **Pet** in Settings. In Desktop, enable a pet and select or import an appearance; the page supports additional pet instances. A browser can manage preferences and render the in-page carrier, while native window rendering and desktop integration require the native carrier.
+
+Each pet shows controls only for calls it started. Calls from other pets, chat and Skydive leave its toolbar hidden. The bottom toolbar shows connection, mute, and speaking status. End notices and errors appear in a bubble. Push-to-talk stays bound to the originating pet and session.
 
 The preview shows the current appearance and growth stage. Edit the name, size, corner, interaction and voice preferences on the main page. Expand the relevant row for margins, greetings, file organization, growth, imports, animation and exact window coordinates. Desktop-only settings carry a label in the browser. Profile edits keep Save settings and Discard in view while scrolling.
 

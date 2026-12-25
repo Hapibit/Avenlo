@@ -9,9 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Only the caller's surface renders call controls. The blue waveform in the composer becomes a live orb in the same position. Press it again to hang up. The adjacent microphone starts dictation. Pet calls belong to the initiating pet. Skydive calls use the top bar and a separate DSH controller session.
-
-`@deepseek-ai/dsh-avenlo-voice` connects a bound DSH Session to realtime voice via Aliyun DashScope WebSocket (`qwen3.8-omni-flash-realtime` or `asr-tts`) or OpenAI-compatible ASR/TTS HTTP endpoints via `Ctrl+Shift+L`, `Cmd+Shift+L`, `/live`, or the Composer button. For reminder and pet broadcasts (`avenloReminderSpeech`), it provides zero-key Edge Neural TTS and Windows SAPI fallbacks backed by two-tier PCM caching. Under the `avenlo-voice` identity (read-only compatible with legacy `dsh-livevoice` logs), it includes curated/custom voices, microphone permission recovery, post-hangup precipitation, WAV audition caching, and silence suppression; `@deepseek-ai/dsh-web-app` mounts it for Web and Desktop.
+Start realtime voice calls on a bound DSH Session via Aliyun DashScope WebSocket or OpenAI-compatible HTTP ASR/TTS using `Ctrl+Shift+L`, `Cmd+Shift+L`, `/live`, or the Composer button. Reminder and pet broadcasts fall back to zero-key Edge Neural TTS and Windows SAPI with two-tier PCM caching. Manage curated or custom voices, audition WAVs, recover microphone permissions, precipitate finalized calls after hangup, and suppress proactive speech when silent. Call controls stay scoped to the initiating surface (composer, pet, or Skydive top bar), while legacy `dsh-livevoice` logs remain readable.
 
 ## Table of Contents
 
@@ -29,6 +27,8 @@ Only the caller's surface renders call controls. The blue waveform in the compos
 
 Open voice from the Composer **Live** button, `Ctrl+Shift+L` (`Cmd+Shift+L` on macOS), or `/live`. Press `Esc` outside inputs and open modals to end the call, or press `Space` while the live bar is focused to mute.
 
+Only the caller's surface renders call controls. The blue waveform in the composer becomes a live orb in the same position. Press it again to hang up. The adjacent microphone starts dictation. Pet calls belong to the initiating pet. Skydive calls use the top bar and a separate DSH controller session.
+
 A call uses the selected main conversation. When an authenticated owner calls from an unarchived conversation, the Host can resume its Agent through the Session controller. If the conversation is unavailable, open an available main conversation and retry.
 
 ### Install into a profile
@@ -40,7 +40,7 @@ dsh plugin --profile <name> add @deepseek-ai/dsh-avenlo-voice
 dsh plugin --profile <name> remove @deepseek-ai/dsh-avenlo-voice
 ```
 
-Reconciliation activates [`cordis.patch.yml`](cordis.patch.yml), which inserts the `avenlo-voice` plugin row. Deployment configuration supports four fields (`Config`), documented exhaustively in the [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-avenlo-voice):
+Reconciliation activates [`cordis.patch.yml`](cordis.patch.yml), which inserts the `avenlo-voice` plugin row (`@deepseek-ai/dsh-web-app` mounts it for Web and Desktop, supporting Aliyun DashScope `qwen3.8-omni-flash-realtime` or `asr-tts`). Deployment configuration supports four fields (`Config`), documented exhaustively in the [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-avenlo-voice):
 
 | Field | Default | Meaning |
 |---|---|---|

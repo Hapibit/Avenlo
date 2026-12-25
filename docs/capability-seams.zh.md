@@ -316,6 +316,11 @@ flowchart LR
   svc_avenloObservationExtensions["ctx.avenloObservationExtensions<br/>Avenlo observation extension registry"]
   svc_avenloObservationUi["ctx.avenloObservationUi<br/>Avenlo observation UI remote"]
   svc_avenloPracticeUi["ctx.avenloPracticeUi<br/>Avenlo practice UI remote"]
+  svc_avenloAttentionArbiter["ctx.avenloAttentionArbiter<br/>Avenlo attention arbiter"]
+  pkg_avenlo_qq["avenlo-qq"]
+  svc_avenloCoreDb["ctx.avenloCoreDb<br/>Avenlo shared SQLite core database"]
+  svc_avenloOutputBudget["ctx.avenloOutputBudget<br/>Avenlo output budget pool"]
+  svc_avenloQqUi["ctx.avenloQqUi<br/>Avenlo QQ companion UI remote"]
   pkg_plugin_state["plugin-state"]
   svc_pluginState["ctx.pluginState<br/>Plugin state domains"]
   pkg_avenlo_graph["avenlo-graph"]
@@ -339,9 +344,12 @@ flowchart LR
   pkg_attachment --> svc_attachments
   pkg_attachment_local --> svc_attachments
   pkg_authorization --> svc_authorization
+  pkg_avenlo_companion --> svc_avenloAttentionArbiter
   pkg_avenlo_companion --> svc_avenloAttentionGate
   pkg_avenlo_companion --> svc_avenloCompanionUi
+  pkg_avenlo_companion --> svc_avenloOutputBudget
   pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
+  pkg_avenlo_memory --> svc_avenloCoreDb
   pkg_avenlo_memory --> svc_avenloMemoryConsolidate
   pkg_avenlo_memory --> svc_avenloMemoryDigest
   pkg_avenlo_memory --> svc_avenloMemoryUi
@@ -351,6 +359,7 @@ flowchart LR
   pkg_avenlo_observation --> svc_avenloObservationUi
   pkg_avenlo_pet --> svc_avenloPetUi
   pkg_avenlo_practice --> svc_avenloPracticeUi
+  pkg_avenlo_qq --> svc_avenloQqUi
   pkg_bash_local --> svc_shell
   pkg_bash_sandbox --> svc_shell
   pkg_browser_use --> svc_browserUse
@@ -505,8 +514,14 @@ flowchart LR
   svc_attachments --> pkg_llm_pi_ai
   svc_attachments --> pkg_tool_fs
   svc_authorization --> pkg_llm_pi_ai
+  svc_avenloAttentionArbiter --> pkg_avenlo_pet
+  svc_avenloAttentionArbiter --> pkg_avenlo_qq
+  svc_avenloAttentionArbiter --> pkg_avenlo_voice
   svc_avenloAttentionGate --> pkg_avenlo_pet
   svc_avenloAttentionGate --> pkg_avenlo_practice
+  svc_avenloCoreDb --> pkg_avenlo_companion
+  svc_avenloCoreDb --> pkg_avenlo_pet
+  svc_avenloCoreDb --> pkg_avenlo_qq
   svc_avenloDesktopPulse --> pkg_avenlo_companion
   svc_avenloDesktopPulse --> pkg_avenlo_pet
   svc_avenloDesktopPulse --> pkg_avenlo_voice
@@ -518,6 +533,9 @@ flowchart LR
   svc_avenloMemoryDigest --> pkg_client_ui_avenlo_memory
   svc_avenloObservationBackend --> pkg_avenlo_observation
   svc_avenloObservationExtensions --> pkg_avenlo_observation
+  svc_avenloOutputBudget --> pkg_avenlo_memory
+  svc_avenloOutputBudget --> pkg_avenlo_pet
+  svc_avenloOutputBudget --> pkg_avenlo_qq
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
   svc_browserUse --> pkg_experimental_browser_use_stagehand_native
@@ -779,6 +797,10 @@ flowchart LR
 | `ctx.avenloObservationExtensions` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | 用于挂载 OCR、浏览器通道、视觉定位器、L1 连接器、平台适配器与桌面技能存储提供方的 Host 能力注册表。 |
 | `ctx.avenloObservationUi` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | - | - | 负责逐会话电脑观察与控制隐私指示及即时撤销的 Host UI 服务；约定由包 README 维护。 |
 | `ctx.avenloPracticeUi` | `core` | [`avenlo-practice`](../packages/avenlo/practice) | - | - | - | 仅拥有者可用的 Host UI 服务，持续提供已打开根 Session 的实践边界，并通过实践控制器确认解除当前展示的版本。 |
+| `ctx.avenloAttentionArbiter` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-qq`](../packages/avenlo/qq), [`avenlo-voice`](../packages/avenlo/voice) | - | 跨面专注度、环境提示预算、主动触达投递路由与后台模型许可仲裁服务；约定由包 README 维护。 |
+| `ctx.avenloCoreDb` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-qq`](../packages/avenlo/qq) | - | 共享 WAL SQLite 连接端口（`avenlo-core.sqlite`），提供单调本地写序号与跨领域变更通知；约定由包 README 维护。 |
+| `ctx.avenloOutputBudget` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-memory`](../packages/avenlo/memory), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-qq`](../packages/avenlo/qq) | - | 后台陪伴生成的共享 Token 预算池记账与订阅服务；约定由包 README 维护。 |
+| `ctx.avenloQqUi` | `core` | [`avenlo-qq`](../packages/avenlo/qq) | - | - | - | 仅拥有者可用的 Host UI 服务，管理 OneBot v11 登录、联系人、分级记忆、语音试听、无白边表情包、闲时逛视频与主人桌面 Agent 协同；约定由包 README 维护。 |
 | `ctx.pluginState` | `core` | [`plugin-state`](../packages/core/plugin-state) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-graph`](../packages/avenlo/graph), [`avenlo-observation`](../packages/avenlo/observation), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice), [`avenlo-voice`](../packages/avenlo/voice) | - | 基于共享插件状态存储的 fiber 属主域句柄；消费方仅获取自身域，不能枚举或读取其他域。 |
 
 维护模式：混合模式。服务从 Cordis 声明中发现；接口、实现和消费方角色在 `scripts/gen-doc-graphs.ts` 中分类，并设有完整性守卫。

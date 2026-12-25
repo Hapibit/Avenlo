@@ -8,12 +8,7 @@
 
 Chat, co-edited graphs, interactive explainers, a private knowledge base, and reversible long-term memory in one native workspace—every file stays on your drive, and every boundary stays under your control.
 
-[Download for Windows (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) ·
-[Launch Film](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) ·
-[Preview](#desktop-preview) ·
-[Features](#core-features) ·
-[Build from Source](#build-from-source) ·
-[Architecture](docs/subsystems/avenlo-services.md)
+[Download for Windows (v1.0.0)](https://github.com/Hapibit/Avenlo/releases/tag/v1.0.0) · [Launch Film](https://github.com/Hapibit/Avenlo/releases/download/v1.0.0/Avenlo-1.0-Launch-Promo.mp4) · [Preview](#desktop-preview) · [Features](#core-features) · [Build from Source](#build-from-source) · [Architecture](docs/subsystems/avenlo-services.md)
 
 [简体中文](README.md) | English
 
@@ -62,23 +57,17 @@ Chat, co-edited graphs, interactive explainers, a private knowledge base, and re
 
 ## Core Features
 
-- **Interactive Explainers & Practice Guard**
-  When an algorithm or system gets hard to follow, Avenlo builds an offline hands-on interactive experiment right inside chat so you can tweak parameters and see how it works. Turn on Practice Guard around your core directories to combine strict anti-ghostwriting slot locks with a live 4-tier diagnostic scaffolding ladder—guiding step by step without writing your core code.
+- **Interactive Explainers & Practice Guard**: When an algorithm or system gets hard to follow, Avenlo builds an offline hands-on interactive experiment right inside chat so you can tweak parameters and see how it works. Turn on Practice Guard around your core directories to combine strict anti-ghostwriting slot locks with a live 4-tier diagnostic scaffolding ladder—guiding step by step without writing your core code.
 
-- **Live Graph Workbench**
-  Open a canvas right beside your conversation to map out architectures, flowcharts, and knowledge structures as you talk. Click any node to keep exploring from there and untangle complex ideas together.
+- **Live Graph Workbench**: Open a canvas right beside your conversation to map out architectures, flowcharts, and knowledge structures as you talk. Click any node to keep exploring from there and untangle complex ideas together.
 
-- **Your Local Knowledge Base**
-  Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Supports native PDF table-of-contents inspection, structured chunking, bilingual adaptive BM25 + vector RRF hybrid recall, and deterministic numeric/clause citation verification—every answer points straight back to the exact source page.
+- **Your Local Knowledge Base**: Drop in papers, scanned PDFs, Word, Excel, PowerPoint decks, notes, and source code to ask questions right away. Supports native PDF table-of-contents inspection, structured chunking, bilingual adaptive BM25 + vector RRF hybrid recall, and deterministic numeric/clause citation verification—every answer points straight back to the exact source page.
 
-- **Bi-Temporal Long-Term Memory & AI Companion**
-  Remembers your habits, project context, and study weak spots with bi-temporal validity windows, a P1 workspace stack firewall, persistent SQLite evolving beliefs, ACE anti-collapse merge curation, and 2-hop dependency staleness flags (`stale_suspect`). Millisecond recall across 1,000+ active memories with explicit review for sensitive updates and one-click undo. The AI companion features rotating 7-day multi-scene routines and unified personality/relationship expression across UI and prompts.
+- **Bi-Temporal Long-Term Memory & AI Companion**: Remembers your habits, project context, and study weak spots with bi-temporal validity windows, a P1 workspace stack firewall, persistent SQLite evolving beliefs, ACE anti-collapse merge curation, and 2-hop dependency staleness flags (`stale_suspect`). Millisecond recall across 1,000+ active memories with explicit review for sensitive updates and one-click undo. The AI companion features rotating 7-day multi-scene routines and unified personality/relationship expression across UI and prompts.
 
-- **Screen Assistance & Live Voice**
-  Supports Windows UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, and secret redaction—with strict separation between view-only observation and primary-screen/window control plus a one-click revoke bar. Press a shortcut to jump into live voice chat seamlessly.
+- **Single-Model Skydive Screen Assistance & Live Voice**: Connects text chat and live voice via single-model `qwen3.8-omni-flash` with streaming ASR/TTS; on Windows, supports UI Automation semantic control invocation with post-action visual/focus verification, automatic password-control skipping, secret redaction, and instant mute/stop or hangup.
 
-- **On-Demand Tool Loading, Lossless Long-Context Compaction & Desktop Companion**
-  Keeps 7 core tools eager on Turn 1 while activating 62 specialized tools on demand via bilingual search (90.3% lower Turn-1 tool schema payload). Pairs reversible spill-to-disk offloading with zero-KV-cache-miss tail task anchors for long multi-turn work, plus a customizable 2D desktop companion and one-click desk tidy—moving only, never deleting, with instant restore.
+- **Eager Tool Routing, Lossless Compaction, QQ Channel & Desktop Companion**: Ships tools eager by default with static `<tool_routing>` disambiguation for maximum KV-Cache reuse (`avenlo-tool-deferral` defaults to `enabled: false`). Pairs reversible spill-to-disk offloading with zero-KV-cache-miss tail task anchors for long multi-turn work, adds a cross-surface QQ companion channel (OneBot v11 + 3-tier `MemoryLens` isolation), and includes a customizable 2D desktop companion with one-click desk tidy—moving only, never deleting, with instant restore.
 
 ---
 

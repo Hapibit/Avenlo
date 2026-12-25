@@ -19,7 +19,7 @@
   - Standard workspace reading cards and scrolling lists (`.homeCard`, `Memory Ledger`, `PersonalTodos`, `PetPage`, `GraphTab` lists) and modal backdrops (`--dsw-mask-blur: none`) disable `backdrop-filter` to avoid Electron compositor/GPU overhead.
   - Translucent blur is restricted exclusively to: (1) floating control chrome (`--dsw-menu-backdrop-filter: blur(40px) saturate(150%)` menus, `.feedback` toast `blur(14px)`, `.floatingSaveBar` / `.floatingSavedPill`), (2) sticky header bars (`.homeNavBar`, `.sectionNavBar`), and (3) the top-of-page `MemoryHealthPanel` (`blur(18px)` in Studio mode, overridden to `backdrop-filter: none` in `data-compact="true"` popover mode and backed by opaque `--dsw-alias-bg-layer-1` fallback).
 - **Apple HIG Honest Affordance & Hairline Elevation Shadows**:
-  - Read-only statuses (`桌宠已就绪`, `语音连接待配置`, `纯本地生效中`, `状态良好`, `2026-12-08 · 醒着`, `体温 36.6°C`) MUST render as fill-free inline `semantic dot + crisp text` readouts — never chunky `999px` pastel oval pills mimicking clickable buttons. Inline links (`前往配置 ›`, `完整日程 ›`, `恢复默认大小`) render as clean tinted text links; composite steppers (`FontSizeRow`) use unified `0.5px`-bordered controls.
+  - Read-only statuses (`桌宠已就绪`, `语音连接待配置`, `纯本地生效中`) use fill-free inline text. Companion status, schedule and milestone labels omit decorative dots. Inline links (`前往配置 ›`, `完整日程 ›`, `恢复默认大小`) render as clean tinted text links; composite steppers (`FontSizeRow`) use unified `0.5px`-bordered controls.
   - `gradient-shadow-text.css` pairs `0.5px` shadow-embedded hairline strokes (`--dsw-elevation-stroke`) with contact + ambient layers (`--dsw-elevation-panel`, `--dsw-elevation-prominent`, `--dsw-elevation-soft`), preserving `--dsw-menu-surface-fill` exact opacity and scrollbar rung invariants.
 
 ### 0.2 Typography & CJK/Latin Optical Craft (`base.css` & `MarkdownText`)
@@ -64,7 +64,7 @@ Building on `design-platform.css`, `MemoryEntry.module.css` defines explicit L0/
 - **Search & Segmented Filter Bar (`MemoryEntry`)**: `<kbd>⌘K</kbd>` search row + source menu + inline count/`清空筛选` + mobile-only `筛选` toggle (`<= 600px`); gap-separated 3-group segmented ribbon (zero orphan `|` dividers); bottom `.portabilityBar`; `box-sizing: border-box` on mobile `.homeTabs` (`<= 520px`); Zero-CLS bottom-center `.feedback` toast (`3.5s` auto-dismiss).
 - **Living Memory Ledger (`MemoryRecordRow`)**: 2-column desktop grid (`> 520px`) collapsing cleanly to a 3-row mobile card (`<= 520px`, `min-height: 32px` touch footer), `2px` left pinned bar (`data-pinned="true"`), and CSS-Grid `0fr -> 1fr` details drawer.
 - **Personal Todos (`PersonalTodos`)**: Editorial hairline list (`min-height: 44px` rows, no bulky form cage), inline top quick-capture (`回车快速添一条待办…`), overdue semantic tint, 2-step delete, and explicit `loading`/`ready`/`empty`/`unavailable`/`error` states.
-- **Settings & Vitals (`MemorySettingsPage`, `BodyPane`)**: Unboxed retrieval strategy copy, recessed `当前记忆目录` strip, collapsed 3-category storage `<ul>`, inline vitals header (`● 2026-12-08 · 醒着` + `体温 36.6°C`), and balanced 2-column `心情与互动` / `身体感受` + 2×2 `调整当前状态` grid.
+- **Settings & Vitals (`MemorySettingsPage`, `BodyPane`)**: Unboxed retrieval strategy copy, recessed `当前记忆目录` strip, collapsed 3-category storage `<ul>`, dot-free inline vitals header (`2026-12-08 醒着` + `体温 36.6°C`), shared color-coded meters with numeric values and amber/red reserve warnings, and balanced 2-column `心情与互动` / `身体感受` + 2×2 `调整当前状态` grid.
 
 ---
 

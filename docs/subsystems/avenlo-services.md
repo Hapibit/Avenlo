@@ -12,7 +12,7 @@ The Avenlo product packages expose their Host services and `avenlo/*` events thr
 - [Practice](../../packages/avenlo/practice/README.md)
 - [Voice](../../packages/avenlo/voice/README.md)
 
-Sibling Host packages without generated entries here own their contracts in their own READMEs: [Graph](../../packages/avenlo/graph/README.md) (exposing `avenlo_graph_read`, `avenlo_graph_write`, incremental 1–100-op `avenlo_graph_patch`, read-only node material reader `avenlo_graph_read_material`, and the owner-only `ctx.avenloGraphUi` Remote) and [Explain](../../packages/avenlo/explain/README.md) (exposing root-Session `avenlo_explain_widget`, read-only sandboxed `avenlo_readonly_ptc` when `ctx.ptcRuntime` is mounted, and the `ctx.avenloToolDeferral` service with `avenlo_tools_search`).
+Sibling Host packages without generated entries here own their contracts in their own READMEs: [Graph](../../packages/avenlo/graph/README.md) (exposing `avenlo_graph_read`, `avenlo_graph_write`, incremental 1–100-op `avenlo_graph_patch`, read-only node material reader `avenlo_graph_read_material`, and the owner-only `ctx.avenloGraphUi` Remote), [Explain](../../packages/avenlo/explain/README.md) (exposing root-Session `avenlo_explain_widget`, read-only sandboxed `avenlo_readonly_ptc` when `ctx.ptcRuntime` is mounted, and the `ctx.avenloToolDeferral` service with `avenlo_tools_search`), and [QQ](../../packages/avenlo/qq/README.md) (exposing the OneBot v11 WebSocket channel with 3-tier `MemoryLens` isolation, cloud TTS + SILK voice bars, borderless stickers, vision fallback, read-only idle video surfing, and the owner-only `ctx.avenloQqUi` Remote).
 
 ## `KnowledgeFilePage`
 
@@ -28,113 +28,240 @@ Sibling Host packages without generated entries here own their contracts in thei
 
 Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnpm run verify-cordis-catalog` in doc-sync; regenerate with `pnpm run gen-cordis-catalog`) — the language sides differ only in locale-specific paired document paths. Signature blocks use a `ts cordis-catalog` fence and keep the original source JSDoc; dispatch modes are defined in the [primer](../cordis-primer.md#dispatch-modes), and the framework-inherited `ctx` API lives in [cordis-api/inherited.md](../cordis-api/inherited.md).
 
+<a id="ctxavenloattentionarbiter--attentionarbiterservice"></a>
+
+### `ctx.avenloAttentionArbiter` — `AttentionArbiterService`
+
+宿主通过 `Context['avenloAttentionArbiter']` 暴露的统一事件驱动仲裁器完整接口。
+
+```ts cordis-catalog
+/**
+ * 基于当前事件驱动信号计算五态专注等级（如 `L0_CODING_FLOW` 或 `DND_OR_CALL`）。
+ * @param nowMs - 可选计算时刻（Unix 毫秒），缺省取当前时间。
+ * @returns 当前生效的五态专注等级。
+ */
+getFocusLevel(nowMs?: number): AttentionFocusLevel
+
+/**
+ * 计算当前已知桌面离线或空闲持续时长（活跃对话窗口内归零）。
+ * @param nowMs - 可选计算时刻（Unix 毫秒），缺省取当前时间。
+ * @returns 当前桌面空闲或离桌持续毫秒数。
+ */
+afkDurationMs(nowMs?: number): number
+
+/**
+ * 写入最新桌面脉冲、对话活跃态、免打扰或通话状态，并按需重算合并唤醒定时器。
+ * @param signal - 增量更新的实时专注信号字段集合。
+ * @returns 更新信号后立即重算得到的五态专注等级。
+ */
+updateFocusSignal(signal: FocusSignalInput): AttentionFocusLevel
+
+/**
+ * 结构化评估低优环境打扰是否允许在目标时刻展示，并给出明确拒绝原因码。
+ * @param category - 环境提醒业务类别标识。
+ * @param nowMs - 可选评估时间戳（Unix 毫秒），缺省取当前时间。
+ * @param options - 可选单次门控覆盖参数。
+ * @returns 包含允许标记、可选拒绝原因与当前专注等级的结构化判定结果。
+ */
+evaluateAmbientGate(category: string, nowMs?: number, options?: AmbientEmitOptions): AmbientGateEvaluation
+
+/**
+ * 注册外部跨端主动触达投递通道（如 QQ 搭子），支持热重载与插件卸载时安全解绑。
+ * @param channel - 实现跨端租约路由与确认回调的远端投递通道。
+ * @returns 幂等退订函数，仅移除当前注册的同一通道实例。
+ */
+registerProactiveDeliveryChannel(channel: ProactiveDeliveryChannel): () => void
+
+/**
+ * 查询当前是否已注册至少一个远端跨端主动触达通道。
+ * @returns 存在已注册远端通道时返回 `true`，否则返回 `false`。
+ */
+hasRemoteDeliveryChannel(): boolean
+
+/**
+ * 统一仲裁跨端主动触达投递目标（`desktop_pet`、`qq_owner_dm` 或 `suppressed`），杜绝同一事件双发。
+ * @param request - 包含唯一 `eventKey`、类别与正文的主动触达投递请求。
+ * @param desktopDeliver - 可选本地桌宠投递执行器；路由至桌面时调用并返回实际送达结果。
+ * @returns 最终投递表面、送达状态与可选抑制原因的结构化路由回执。
+ */
+dispatchProactiveDelivery( request: ProactiveDeliveryRequest, desktopDeliver?: (request: ProactiveDeliveryRequest) => boolean | Promise<boolean>, ): Promise<ProactiveDeliveryRouteResult>
+
+/**
+ * 申请后台静默 LLM 调用许可，强制执行专注态、静默、无痕、推理模型硬锁与当日预算门控并原子预占额度。
+ * @param request - 后台任务类别、模型推理能力元数据、会话滤镜与预估 Token 消耗。
+ * @returns 包含是否放行、拒绝原因、剩余额度及预占 `reservationId` 的裁决结果。
+ */
+acquireBackgroundLlmPermit(request: BackgroundLlmPermitRequest): BackgroundLlmPermitDecision
+
+/**
+ * 核销后台静默 LLM 的实际调用次数与 Token 消耗，并释放对应预占记录。
+ * @param tokens - 本次调用实际消耗的 Token 数。
+ * @param nowMs - 可选记账时间戳（Unix 毫秒），缺省取当前时间。
+ * @param reservationId - 可选此前 `acquireBackgroundLlmPermit` 返回的预占标识。
+ */
+recordBackgroundLlmUsage(tokens: number, nowMs?: number, reservationId?: string): void
+
+/**
+ * 在后台静默 LLM 调用未真正发出或提前中止时释放已预占的预算额度。
+ * @param reservationId - 待释放的预占标识。
+ * @param nowMs - 可选操作时间戳（Unix 毫秒），缺省取当前时间。
+ * @returns 找到并释放对应预占记录时返回 `true`，否则返回 `false`。
+ */
+releaseBackgroundLlmPermit?(reservationId: string, nowMs?: number): boolean
+
+/**
+ * 读取当日后台静默 LLM 的已用（含活跃预占）与上限预算快照。
+ * @param nowMs - 可选用于判定自然日边界的时间戳（Unix 毫秒），缺省取当前时间。
+ * @returns 包含日期键、调用次数与 Token 预算使用情况的只读快照。
+ */
+getBackgroundLlmBudget(nowMs?: number): BackgroundLlmBudgetSnapshot
+
+/**
+ * 向单一共享合并定时器登记一个按需唤醒任务，消除独立盲轮询空转。
+ * @param id - 唤醒任务唯一标识（同 ID 重复登记会覆盖旧条目）。
+ * @param computeNextDueAt - 根据当前毫秒时间返回下次到期时间戳，或返回 `null` 表示暂不唤醒。
+ * @param onDue - 任务到期时执行的回调。
+ * @returns 幂等注销函数，注销后自动重算剩余任务的唤醒时刻。
+ */
+registerWakeupTask( id: string, computeNextDueAt: (nowMs: number) => number | null, onDue: (nowMs: number) => void | Promise<void>, ): () => void
+
+/**
+ * 基于当前专注等级、静默状态与所有已登记唤醒任务立即重算并武装下一次单一合并定时器。
+ * @param nowMs - 可选基准时间戳（Unix 毫秒），缺省取当前时间。
+ */
+rescheduleWakeups(nowMs?: number): void
+
+/**
+ * 查询仲裁器当前是否已武装等待触发的合并唤醒定时器。
+ * @returns 定时器处于已武装状态时返回 `true`，否则返回 `false`。
+ */
+hasArmedWakeupTimer(): boolean
+
+/**
+ * 读取当前已武装合并唤醒定时器的计划触发时间戳。
+ * @returns 下次计划唤醒的 Unix 毫秒时间戳，未武装时返回 `null`。
+ */
+nextWakeupAt(): number | null
+
+/** 停止合并唤醒定时器、清空所有唤醒任务与投递通道并标记仲裁器已销毁。 */
+dispose(): void
+```
+
+Source: [`packages/avenlo/companion/src/attention-arbiter-types.ts`](../../packages/avenlo/companion/src/attention-arbiter-types.ts)
+
 <a id="ctxavenloattentiongate--attentiongateservice"></a>
 
 ### `ctx.avenloAttentionGate` — `AttentionGateService`
 
-宿主通过 `Context['avenloAttentionGate']` 暴露的双通道门控接口。
+宿主通过 `Context['avenloAttentionGate']` 暴露的双通道门控兼容接口。
 
 ```ts cordis-catalog
 /**
- * Return whether a low-priority ambient notice may emit right now under global gap, daily cap, cooldown, silence, and proactivity gates.
- * @param category - Ambient notice category key subject to per-category cooldown.
- * @param nowMs - Optional evaluation timestamp in milliseconds (defaults to the gate clock).
- * @param options - Optional ambient gate evaluation flags.
- * @returns `true` when the ambient notice is permitted to emit.
+ * 判定指定类别的低优环境主动打扰在给定时刻是否允许展示。
+ * @param category - 环境提醒业务类别标识。
+ * @param nowMs - 可选判定时间戳（Unix 毫秒），缺省取当前时间。
+ * @param options - 可选单次门控覆盖参数（静默、主动度、间隔、冷却等）。
+ * @returns 通过全部门控检查时返回 `true`，否则返回 `false`。
  */
 canEmitAmbient(category: string, nowMs?: number, options?: AmbientEmitOptions): boolean
 
 /**
- * Record that an ambient notice emitted so global gap, daily quota, and category cooldown update immediately.
- * @param category - Ambient notice category key that emitted.
- * @param nowMs - Optional emission timestamp in milliseconds (defaults to the gate clock).
+ * 记录指定类别的一次环境打扰已成功展示，并推进当日计数与类别冷却时间戳。
+ * @param category - 环境提醒业务类别标识。
+ * @param nowMs - 可选展示时间戳（Unix 毫秒），缺省取当前时间。
  */
 recordAmbientEmitted(category: string, nowMs?: number): void
 
 /**
- * Enqueue a bounded, TTL-scoped ambient candidate for later draining.
- * @param candidate - Ambient candidate payload to enqueue.
- * @returns Normalized stored ambient candidate with assigned identity and expiry.
+ * 将一条环境打扰候选项按 `dedupeKey` 去重写入有界候选池（超容量时淘汰最旧项）。
+ * @param candidate - 待入队的环境打扰候选输入。
+ * @returns 标准化后的只读候选记录。
  */
 enqueueAmbient(candidate: AmbientCandidateInput): AmbientCandidate
 
 /**
- * Remove expired ambient candidates and drain all currently retained entries in queue order.
- * @param nowMs - Optional evaluation timestamp in milliseconds (defaults to the gate clock).
- * @returns Drained non-expired ambient candidates.
+ * 清理过期项并一次性排空当前环境打扰候选池，返回浅拷贝后的候选列表。
+ * @param nowMs - 可选判定过期的时间戳（Unix 毫秒），缺省取当前时间。
+ * @returns 本次取出的全部有效只读候选列表。
  */
 drainAmbient(nowMs?: number): readonly AmbientCandidate[]
 
 /**
- * Raise or deduplicate-update a high-priority structured attention escalation isolated from ambient budgets.
- * @param item - Structured escalation input payload.
- * @returns Created or updated escalation snapshot.
+ * 结合实时上下文与工作流边界对环境打扰候选池执行重规划，保留仍需等待的候选项。
+ * @param liveContext - 当前实时窗口、焦点与工作流边界上下文。
+ * @param filter - 可选候选筛选谓词；未选中的候选项原样留在池中。
+ * @returns 包含可立即投递、继续暂存与丢弃分组的重规划结果。
+ */
+replanAmbient?( liveContext: AmbientLiveContext, filter?: (candidate: AmbientCandidate) => boolean, ): ReplannedAmbientQueueResult<AmbientCandidate>
+
+/**
+ * 上报或按 `dedupeKey` 合并一条高优结构化升级项，并触发变更广播。
+ * @param item - 待上报的结构化升级输入。
+ * @returns 写入或更新后的只读升级记录快照。
  */
 raiseEscalation(item: AttentionEscalationInput): AttentionEscalation
 
 /**
- * List active structured escalations, optionally filtered by root session and suspension visibility.
- * @param sessionId - Optional root Session filter (`null` for global escalations, `undefined` for all).
- * @param options - Optional filtering flags such as `includeSuspended`.
- * @returns Matching escalation snapshots.
+ * 查询指定会话或全局作用域内的活动结构化升级项列表。
+ * @param sessionId - 目标会话标识；`null` 表示全局桶，`undefined` 表示聚合全部会话与全局桶。
+ * @param options - 可选过滤选项（如是否包含紧急静默挂起项）。
+ * @returns 按更新时间排序的只读升级记录列表。
  */
 listEscalations(sessionId?: string | null, options?: ListEscalationsOptions): readonly AttentionEscalation[]
 
 /**
- * Acknowledge and clear one escalation by identifier.
- * @param id - Escalation identifier to acknowledge.
- * @returns `true` if an active escalation matched and was removed.
+ * 确认并移除指定 ID 的结构化升级项，同时广播变更。
+ * @param id - 目标升级项唯一标识。
+ * @returns 找到并成功移除时返回 `true`，否则返回 `false`。
  */
 acknowledgeEscalation(id: string): boolean
 
 /**
- * Clear all active escalations associated with a given root session (or global scope when `null`).
- * @param sessionId - Target root Session identifier, or `null` for global escalations.
- * @returns Number of removed escalations.
+ * 清空指定会话桶（或全局桶）内的全部结构化升级项，并在有删除时广播变更。
+ * @param sessionId - 目标会话标识；传 `null` 清空全局桶。
+ * @returns 本次实际清除的升级项条数。
  */
 clearSessionEscalations(sessionId: string | null): number
 
 /**
- * Toggle panic-silence suspension for escalations and ambient emission without dropping queued escalations.
- * @param silent - Effective panic-silence flag (`true` suspends display; `false` resumes).
+ * 切换紧急静默开关；开启时立即清空环境候选池并挂起升级项与唤醒定时器。
+ * @param silent - 是否启用紧急静默（`true` 开启，`false` 解除）。
  */
 setPanicSilent(silent: boolean): void
 
 /**
- * Record user response outcome (`replied` / `dismissed` / `ignored` / `silenced_after`) for an ambient notice
- * category so subsequent cooldowns self-calibrate automatically (Pro-Memory feedback loop).
- * @param category - Ambient notice category key.
- * @param outcome - Observed user feedback outcome.
- * @param nowMs - Optional feedback timestamp in Unix milliseconds.
- * @returns Updated calibration snapshot for the category.
+ * 记录用户对某类主动提醒的反馈结果，并自校准该类别的冷却倍率与连击计数。
+ * @param category - 主动提醒业务类别标识。
+ * @param outcome - 用户反馈结果（回复、关闭、忽略或随后静音）。
+ * @param nowMs - 可选反馈时间戳（Unix 毫秒），缺省取当前时间。
+ * @returns 更新后的该类别反馈自校准只读快照。
  */
 recordAmbientFeedback?(category: string, outcome: ProactiveFeedbackOutcome, nowMs?: number): AmbientCalibrationSnapshot
 
 /**
- * Read the current self-calibrated cooldown multiplier and feedback counters for an ambient category.
- * @param category - Ambient notice category key.
- * @returns Current calibration snapshot (defaults to `cooldownMultiplier: 1.0` when uncalibrated).
+ * 读取指定主动提醒类别当前的反馈自校准状态快照。
+ * @param category - 主动提醒业务类别标识。
+ * @returns 对应类别的自校准只读快照（未记录过时返回默认初值）。
  */
 getAmbientCalibration?(category: string): AmbientCalibrationSnapshot
 
 /**
- * Supersede a tentative auto-`'ignored'` outcome with a later observed `'replied'`, `'dismissed'`,
- * or `'silenced_after'` feedback within the response/silence window without double-penalizing.
- * @param category - Ambient notice category key.
- * @param outcome - Observed replacement user feedback outcome.
- * @param nowMs - Optional epoch timestamp in milliseconds for deterministic calibration.
- * @returns Updated calibration snapshot after applying the replacement outcome.
+ * 用随后抵达的明确用户反馈覆盖上一次超时判定的 `ignored`，避免重复惩罚冷却倍率。
+ * @param category - 主动提醒业务类别标识。
+ * @param outcome - 替代 `ignored` 的明确反馈结果（`replied` / `dismissed` / `silenced_after`）。
+ * @param nowMs - 可选反馈时间戳（Unix 毫秒），缺省取当前时间。
+ * @returns 校正并更新后的该类别反馈自校准只读快照。
  */
 supersedeAmbientIgnored?( category: string, outcome: Exclude<ProactiveFeedbackOutcome, 'ignored'>, nowMs?: number, ): AmbientCalibrationSnapshot
 
 /**
- * Hydrate persisted calibration snapshots across daemon restarts without overwriting newer live updates.
- * @param entries - Previously persisted per-category calibration snapshots.
+ * 在启动期从持久化存储水合已保存的各类别主动提醒自校准快照（不覆盖内存中已存在的类别）。
+ * @param entries - 待水合的自校准只读快照列表。
  */
 hydrateAmbientCalibration?(entries: readonly AmbientCalibrationSnapshot[]): void
 ```
 
-Source: [`packages/avenlo/companion/src/attention-gate.ts`](../../packages/avenlo/companion/src/attention-gate.ts)
+Source: [`packages/avenlo/companion/src/attention-arbiter-types.ts`](../../packages/avenlo/companion/src/attention-arbiter-types.ts)
 
 <a id="ctxavenlocompanionui--companionuiremote"></a>
 
@@ -370,6 +497,22 @@ changed(): void
  */
 @Remote async requestGrowthEvolution(agent: Agent, scope: GrowthEvolutionScope, signal: AbortSignal): Promise<GrowthEvolutionResult>
 
+/**
+ * 拥有者配置跨端自动成长演化开关与触发轮数阈值（自动夹紧至 `10..500` 整数）。
+ * @param enabled - 是否开启跨端对话累计自动成长演化。
+ * @param everyTurns - 累计触发轮数阈值（默认 30，夹紧 10..500）。
+ * @param signal - 请求取消信号。
+ * @returns 已持久化的自动演化开关与夹紧后的轮数阈值。
+ */
+@Remote async setGlobalGrowthAutoEvolution( enabled: boolean, everyTurns: number, signal: AbortSignal, ): Promise<{ readonly growthAutoEvolveEnabled: boolean; readonly growthAutoEvolveEvery: number }>
+
+/**
+ * 无需选中或打开任何桌面会话，跨端整合 QQ 主人私聊、全局活跃主人记忆与活体桌面根会话执行一次真实成长演化。
+ * @param signal - 演化取消信号。
+ * @returns 本次跨端演化实际落盘的成长特征与统计。
+ */
+@Remote async requestGlobalGrowthEvolution(signal: AbortSignal): Promise<GrowthEvolutionResult>
+
 /** 用户读取唯一人设、已回落心情、生理和当前会话姿态，不改变事件时间或配置。
  * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
  * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
@@ -404,33 +547,184 @@ changed(): void
  */
 @Remote recordLearningSignal( sessionId: string, kind: 'explored' | 'aha' | 'confused', topic: string, title: string | undefined, detail: string | undefined, signal: AbortSignal, ): Promise<{ recorded: boolean }>
 
-/**
- * 持久化用户选择的搭子教学风格偏好（默认 `'balanced'`）。
+/** 持久化用户选择的搭子教学风格偏好（默认 `'balanced'`）。
  * @param style - 目标教学风格偏好。
- * @param signal - 请求取消信号。
+ * @param signal - 可选请求取消信号。
  */
 @Remote async setTeachingStyle( style: 'balanced' | 'analogy-first' | 'hands-on-lab' | 'concise-direct', signal?: AbortSignal, ): Promise<void>
 
-/**
- * 只读列出 `AttentionGate` 中当前保留的结构化升级项；未挂载门控服务时安全返回空数组。
- * @param sessionId - 可选会话标识；传入时仅返回该会话桶中的升级项。
+/** 只读列出 `AttentionGate` 中当前保留的结构化升级项；未挂载门控服务时安全返回空数组。
+ * @param sessionId - 可选根会话标识过滤条件。
  * @param signal - 可选请求取消信号。
- * @returns 当前未确认的结构化升级列表。
+ * @returns 脱敏后的升级项只读列表（不含内部 `metadata`）。
  */
 @Remote listEscalations( sessionId?: string, signal?: AbortSignal, ): Promise<readonly Omit<AttentionEscalation, 'metadata'>[]>
 
-/**
- * 确认并消解指定的结构化升级项；未挂载门控服务或 ID 不存在时安全返回 `false`。
- * @param id - 升级项唯一标识。
+/** 确认并消解指定的结构化升级项；未挂载门控服务或 ID 不存在时安全返回 `false`。
+ * @param id - 待确认的结构化升级项标识。
  * @param signal - 可选请求取消信号。
- * @returns 成功消解返回 `true`，否则返回 `false`。
+ * @returns 是否成功确认并消解该升级项。
  */
 @Remote acknowledgeEscalation( id: string, signal?: AbortSignal, ): Promise<boolean>
+
+/** 读取个人待办列表（优先 `avenloPetTodos`，未挂载时回退至 `avenlo-core.sqlite`）。
+ * @param signal - 可选请求取消信号。
+ * @returns 当前个人待办记录列表。
+ */
+@Remote async listPersonalTodos(signal?: AbortSignal): Promise<PersonalTodoRecord[]>
+
+/** 新增一条个人待办并通知搭子界面刷新。
+ * @param input - 新建待办正文与可选到期时间。
+ * @param signal - 可选请求取消信号。
+ * @returns 已创建的个人待办记录。
+ */
+@Remote async addPersonalTodo(input: PersonalTodoCreateInput, signal?: AbortSignal): Promise<PersonalTodoRecord>
+
+/** 按乐观锁版本更新个人待办正文、期限或完成态。
+ * @param id - 目标待办标识。
+ * @param patch - 待修改的正文、期限或完成状态字段。
+ * @param expectedUpdatedAt - 界面持有的乐观锁时间戳版本。
+ * @param signal - 可选请求取消信号。
+ * @returns 更新后的个人待办记录。
+ */
+@Remote async updatePersonalTodo( id: string, patch: PersonalTodoPatch, expectedUpdatedAt: number, signal?: AbortSignal, ): Promise<PersonalTodoRecord>
+
+/** 按乐观锁版本切换个人待办完成状态。
+ * @param id - 目标待办标识。
+ * @param done - 目标完成状态。
+ * @param expectedUpdatedAt - 界面持有的乐观锁时间戳版本。
+ * @param signal - 可选请求取消信号。
+ * @returns 更新后的个人待办记录。
+ */
+@Remote async togglePersonalTodo( id: string, done: boolean, expectedUpdatedAt: number, signal?: AbortSignal, ): Promise<PersonalTodoRecord>
+
+/** 按乐观锁版本删除个人待办并写入墓碑。
+ * @param id - 目标待办标识。
+ * @param expectedUpdatedAt - 界面持有的乐观锁时间戳版本。
+ * @param signal - 可选请求取消信号。
+ * @returns 实际删除的记录数。
+ */
+@Remote async removePersonalTodo(id: string, expectedUpdatedAt: number, signal?: AbortSignal): Promise<number>
+
+/** 只读获取 PersonaTree 三层成长树与 DualMem 主观洞察溯源健康视图。
+ * @param signal - 可选请求取消信号。
+ * @returns 三层成长树与健康摘要视图。
+ */
+@Remote getPersonaTree(signal?: AbortSignal): PersonaTreeView
+
+/** 拥有者对 `needs_review` / `demoted` 成长条目执行确认（恢复 grounded）或移除。
+ * @param id - 目标成长条目稳定标识。
+ * @param action - 复核动作：`'confirm'` 确认保留或 `'remove'` 移除。
+ * @param signal - 可选请求取消信号。
+ * @returns 更新后的人设副本与成长树视图。
+ */
+@Remote async resolveGrowthReview( id: GrowthId, action: 'confirm' | 'remove', signal?: AbortSignal, ): Promise<{ persona: PersonaRecord; tree: PersonaTreeView }>
+
+/** 只读获取近 7 天本地脱敏桌面活跃节律摘要（零窗口标题与隐私明文）。
+ * @param signal - 可选请求取消信号。
+ * @returns 脱敏后的 7 天活跃节律摘要。
+ */
+@Remote getUserRhythmSummary(signal?: AbortSignal): CompanionUserRhythmSummary
+
+/** 清空 SQLite `companion_rhythm_days` 与内存中的全部 7 天桌面节律缓存。
+ * @param signal - 可选请求取消信号。
+ * @returns 清理完成标记与删除的天数记录。
+ */
+@Remote async clearUserRhythm(signal?: AbortSignal): Promise<{ cleared: boolean; removedDays: number }>
 ```
 
 Types: [Agent](core.md)
 
 Source: [`packages/avenlo/companion/src/remote.ts`](../../packages/avenlo/companion/src/remote.ts)
+
+<a id="ctxavenlocoredb--avenlocoredbservice"></a>
+
+### `ctx.avenloCoreDb` — `AvenloCoreDbService`
+
+跨包共享的 Avenlo 核心 SQLite 服务门面（`ctx.avenloCoreDb`）。 封装有界 WAL 连接、可嵌套 `BEGIN IMMEDIATE` 事务、只读零落盘查询及跨领域变更广播。
+
+```ts cordis-catalog
+/**
+ * 返回当前实例是否已被关闭。
+ * @returns 实例已调用 `close()` 时返回 `true`。
+ */
+isClosed(): boolean
+
+/**
+ * 编译或命中当前句柄的预编译 `StatementSync` 缓存。
+ * @param sql - 待编译的 SQLite 语句文本。
+ * @returns 可复用的预编译语句句柄。
+ */
+prepare(sql: string): StatementSync
+
+/**
+ * 在受控句柄上执行读写或纯只读回调（`readonly` / `write-existing` 在文件缺失时零落盘返回 `undefined`）。
+ * @param mode - 句柄访问模式。
+ * @param fn - 数据库操作回调。
+ * @param onError - 可选异常回调。
+ * @returns 回调返回值，或缺失/异常时的 `undefined`。
+ */
+withDb<T>( mode: 'readonly' | 'write-existing' | 'write-create', fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, onError?: (error: unknown) => void, ): T | undefined
+
+/**
+ * 纯只读查询辅助：数据库文件尚未创建时零落盘直接返回 `fallback`。
+ * @param fn - 只读查询回调。
+ * @param fallback - 文件不存在或查询降级时的回退值。
+ * @returns 查询结果或回退值。
+ */
+withRead<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T, fallback: T): T
+
+/**
+ * 在单个 `BEGIN IMMEDIATE` 事务中原子执行回调（嵌套调用自动使用 `SAVEPOINT` 保持可组合原子性）。
+ * @param fn - 事务体内执行的同步数据库操作。
+ * @returns 事务回调的返回值。
+ */
+withImmediateTx<T>(fn: (db: DatabaseSync, prepare: (sql: string) => StatementSync) => T): T
+
+/**
+ * 对既有数据库执行纯 WAL 恢复（不建表、不改 schema），用于只读打开命中脏 WAL 时自愈。
+ * @returns WAL 恢复并完成只读探活时返回 `true`。
+ */
+recoverWalForRead(): boolean
+
+/**
+ * 执行 WAL 检查点并刷新池化句柄身份。
+ * @param mode - SQLite `wal_checkpoint` 模式，默认为 `'PASSIVE'`。
+ * @returns 检查点成功执行时返回 `true`。
+ */
+checkpointWal(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'PASSIVE'): boolean
+
+/**
+ * 读取 SQLite 跨连接自动递增的 `PRAGMA data_version`（库缺失时零落盘返回 `0`）。
+ * @returns 当前连接可见的数据版本号。
+ */
+getSqliteDataVersion(): number
+
+/**
+ * 读取当前进程内该核心库路径的单调写入/重开代次序号，供同进程多实例配合 `data_version` 做 O(1) 快跳。
+ * @returns 进程内单调递增代次序号。
+ */
+getLocalWriteSeq(): number
+
+/**
+ * 向进程内同库跨领域监听者广播领域状态变更（异常隔离）。
+ * @param domain - 发生变更的核心领域名。
+ * @param detail - 可选的附加变更详情载荷。
+ */
+notifyDomainChanged(domain: AvenloCoreDomain, detail?: Record<string, unknown>): void
+
+/**
+ * 订阅进程内跨领域变更事件，返回幂等退订函数。
+ * @param listener - 领域变更回调。
+ * @returns 调用后解除订阅的幂等清理函数。
+ */
+subscribeDomainChanged(listener: AvenloCoreDomainListener): () => void
+
+/** 释放当前服务绑定的池化连接并清空订阅者。 */
+close(): void
+```
+
+Source: [`packages/avenlo/memory/src/core-db.ts`](../../packages/avenlo/memory/src/core-db.ts)
 
 <a id="ctxavenlodesktoppulse--desktoppulseservice"></a>
 
@@ -439,6 +733,25 @@ Source: [`packages/avenlo/companion/src/remote.ts`](../../packages/avenlo/compan
 Read-only Host service `avenloDesktopPulse` consumed by pet proactive engine and voice visual deixis.
 
 ```ts cordis-catalog
+/**
+ * Peek the latest frame from this session's authorized screen stream without using ambient samples.
+ * @param sessionId - Root session identifier requesting the latest live frame.
+ * @param after - Optional epoch millisecond timestamp; frames older than or equal to this value are skipped.
+ * @param opts - Optional scope flags controlling whether full-screen targets are eligible.
+ * @returns Defensive copy of the latest authorized live frame, or `undefined` when none is newer than `after`.
+ */
+peekLiveFrame?(sessionId: string, after?: number, opts?: { readonly allowScreenTarget?: boolean }): WatchBufferedFrame | undefined
+
+/**
+ * Recheck live-sharing authorization and frame identity at socket dispatch without cloning the image a second time.
+ * @param sessionId - Root session identifier owning the live stream.
+ * @param capturedAt - Epoch millisecond timestamp of the candidate frame.
+ * @param target - Consented window or screen target label recorded on the candidate frame.
+ * @param opts - Optional scope flags controlling whether full-screen targets are eligible.
+ * @returns `true` when the candidate frame still matches the latest authorized live frame for `sessionId`.
+ */
+isLiveFrameCurrent?(sessionId: string, capturedAt: number, target: string, opts?: { readonly allowScreenTarget?: boolean }): boolean
+
 /**
  * Subscribe to L0 desktop pulse transitions.
  * @param listener - Callback invoked with each updated pulse snapshot.
@@ -477,6 +790,88 @@ clearBufferedFrames?(): void
 peekWatchFrames?(sessionId: string, target?: string): readonly WatchBufferedFrame[]
 
 /**
+ * Return whether continuous active-session live screen streaming is currently running for `sessionId`.
+ * @param sessionId - Root session identifier.
+ * @returns `true` when the session holds active desktop watch/control consent with live vision active.
+ */
+isLiveVisionActive?(sessionId: string): boolean
+
+/**
+ * Soft-interrupt any in-flight desktop control action for `sessionId` so the user's new voice or text
+ * direction takes over immediately without revoking desktop control consent.
+ * @param sessionId - Root session identifier.
+ * @param reason - Channel triggering mid-task redirection (`'voice_barge_in'` or `'user_steer'`).
+ * @returns `true` if an in-flight control action was interrupted.
+ */
+interruptForRedirect?(sessionId: string, reason: ControlRedirectReason): Promise<boolean> | boolean
+
+/**
+ * Dispatch a Tier-2-gated local reflex keystroke (`< 1 ms` Win32 `SendInput`) with zero LLM round trips.
+ * @param sessionId - Root session identifier holding active Tier-2 desktop control consent.
+ * @param request - Reflex key, hotkey, scroll, or named-target action descriptor.
+ * @param signal - Optional cancellation signal bounding reflex dispatch.
+ * @returns Execution result indicating whether the local reflex action was handled and verified.
+ */
+dispatchSkydiveReflexKey?(sessionId: string, request: SkydiveReflexKeyRequest, signal?: AbortSignal): Promise<SkydiveReflexKeyResult>
+
+/**
+ * Handle a Skydive play-control command (`pause | faster | slower | resume | stop`) preserving Tier-2 consent on pause.
+ * @param sessionId - Root session identifier for the active Skydive session.
+ * @param action - Play-control transition command to apply.
+ * @returns Updated Skydive play-control phase, speed gear, and optional spoken acknowledgement.
+ */
+handleSkydivePlayControl?(sessionId: string, action: SkydivePlayControlAction): SkydivePlayControlResult
+
+/**
+ * Release the Skydive desktop control lease, clear WebRTC viewport state, and revoke session control consent.
+ * @param sessionId - Root session identifier whose Skydive lease should be released.
+ */
+releaseSkydiveLease?(sessionId: string): void
+
+/**
+ * Bind or clear the immutable `WebRtcStreamViewport` chosen by `getDisplayMedia` for `[0..1000]` projection.
+ * @param sessionId - Root session identifier owning the WebRTC screen stream.
+ * @param viewport - Active display viewport bounds and DPI metadata, or `null` to clear.
+ */
+setWebRtcViewport?(sessionId: string, viewport: WebRtcStreamViewport | null): void
+
+/**
+ * Read the monotonic hard-revoke epoch for `sessionId` (advances on session/global hard revoke).
+ * @param sessionId - Root session identifier to query.
+ * @returns Current monotonic Skydive control revocation epoch counter.
+ */
+currentSkydiveControlEpoch?(sessionId: string): number
+
+/**
+ * Arm Skydive control kernel (`CALL_START`) and prewarm worker/capabilities when a fresh Skydive call connects.
+ * @param sessionId - Root session identifier starting a live Skydive call.
+ * @param startedAtMs - Optional call start epoch timestamp in milliseconds used to guard against stale revokes.
+ */
+beginSkydiveCall?(sessionId: string, startedAtMs?: number): void
+
+/**
+ * Prewarm the local observation worker and Skydive perception capabilities for an armed control session.
+ * @param sessionId - Root session identifier whose perception pipeline should be prewarmed.
+ */
+prewarmSkydivePerception?(sessionId: string): void
+
+/**
+ * Return whether concise Skydive terse-speech pacing is currently active for `sessionId`.
+ * @param sessionId - Root session identifier to inspect.
+ * @returns `true` when the session is in an active executable Skydive turn or control call.
+ */
+isSkydiveTerseSpeechActive?(sessionId: string): boolean
+
+/**
+ * Capture or reuse a warm authorized Turn-1 screen frame attachment for a Skydive voice handoff.
+ * @param sessionId - Root session identifier requesting the initial frame.
+ * @param signal - Optional cancellation signal bounding capture and encoding.
+ * @param traceId - Optional Skydive trace correlation identifier for telemetry attribution.
+ * @returns Captured initial frame attachment and metadata, or `undefined` when unavailable or suppressed.
+ */
+captureSkydiveInitialFrame?(sessionId: string, signal?: AbortSignal, traceId?: string): Promise<SkydiveInitialFrameResult | undefined>
+
+/**
  * Read buffered MAD keyframes (or capture one on-demand frame) strictly gated by active Tier-1 `observe` consent.
  * @param options - Session identity, optional target selector, and abort signal.
  * @returns Captured or buffered keyframes visible to the consented session.
@@ -490,292 +885,323 @@ Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/obser
 
 ### `ctx.avenloKnowledgeUi` — `KnowledgeUiRemote`
 
-Exposes index inspection and synchronization to the owner through Session and workspace entry points.
+Host Remote endpoints allowing the owner UI to inspect status and sync workspace knowledge bases.
 
 ```ts cordis-catalog
 /**
- * Read the active backend's non-secret connection state.
- * @param signal - Request cancellation signal.
- * @returns Current non-secret RAGFlow connection summary.
+ * Inspect whether the external RAGFlow connection is configured, reachable, and authenticated.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Current RAGFlow connection state snapshot.
  */
 @Remote async ragflowConnection(signal: AbortSignal): Promise<RagflowConnectionState>
 
 /**
- * Save a credential for this self-managed service endpoint in the Host credential store.
- * @param endpoint - Normalized external RAGFlow endpoint URL.
- * @param key - API key issued by the external RAGFlow service.
- * @param signal - Request cancellation signal.
- * @returns True when the credential store accepted the key.
+ * Store or update the external RAGFlow endpoint URL and API key.
+ * @param endpoint - External RAGFlow server base URL.
+ * @param key - RAGFlow API credential key.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns `true` once the credential is persisted.
  */
 @Remote async setRagflowCredential(endpoint: string, key: string, signal: AbortSignal): Promise<boolean>
 
 /**
  * Provision a private dataset for the explicitly requested registered workspace.
- * @param workspaceId - Registered workspace identity.
- * @param signal - Request cancellation signal.
- * @returns Provisioned private dataset identifier.
+ * @param workspaceId - Registered workspace identifier.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Identifier of the created private dataset.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async createPrivateDataset(workspaceId: string, signal: AbortSignal): Promise<string>
 
 /**
  * Inspect local RAGFlow runtime availability (remote-only mode returns unavailable).
- * @param signal - Request cancellation signal.
- * @returns Current runtime status summary.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Local RAGFlow runtime status descriptor.
  */
 @Remote async ragflowRuntimeStatus(signal: AbortSignal): Promise<RagflowRuntimeStatus>
 
 /**
  * Legacy local RAGFlow runtime start hook (remote-only mode returns unavailable).
- * @param signal - Request cancellation signal.
- * @returns Current runtime status summary.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Resulting local RAGFlow runtime status descriptor.
  */
 @Remote async ragflowRuntimeStart(signal: AbortSignal): Promise<RagflowRuntimeStatus>
 
 /**
  * Legacy local RAGFlow runtime stop hook (remote-only mode returns unavailable).
- * @param signal - Request cancellation signal.
- * @returns Current runtime status summary.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Resulting local RAGFlow runtime status descriptor.
  */
 @Remote async ragflowRuntimeStop(signal: AbortSignal): Promise<RagflowRuntimeStatus>
 
 /**
  * Probe loopback Ollama and LM Studio endpoints for ready local embedding models.
- * @param signal - Request cancellation signal.
- * @returns Per-target probe outcomes in default target order.
+ * @param signal - Abort signal cancelling the discovery probe.
+ * @returns Probe outcomes for each inspected local embedding endpoint.
  */
 @Remote async discoverLocalEmbeddings(signal: AbortSignal): Promise<readonly LocalEmbeddingProbeOutcome[]>
 
 /**
  * Test connectivity and vector dimensions for a local loopback or remote HTTPS embedding endpoint.
- * Automatically resolves stored Bailian credentials when testing an official DashScope HTTPS host without an explicit key.
- * @param request - Target provider hint, endpoint URL, model identifier, and optional API key.
- * @param signal - Request cancellation signal.
- * @returns Discriminated probe result with dimensions and latency, or a secret-redacted error message.
+ * @param request - Target embedding endpoint, model, provider, and optional API key.
+ * @param signal - Abort signal cancelling the probe.
+ * @returns Connectivity result, latency, and detected embedding dimension or error.
  */
-@Remote async testEmbeddingConnection( request: EmbeddingProbeRequest, signal: AbortSignal, ): Promise<EmbeddingProbeResult>
+@Remote async testEmbeddingConnection(request: EmbeddingProbeRequest, signal: AbortSignal): Promise<EmbeddingProbeResult>
 
 /**
- * Read the effective source (`custom`, `bundled`, or `none`) and built-in desktop availability
- * of local CPU PP-OCRv5 runtime and model directories.
- * @param signal - Request cancellation signal.
- * @returns Current local PDF OCR source and built-in readiness indicator.
+ * Read the effective source (`custom`, `bundled`, or `none`) and availability of local PDF OCR.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Effective local PDF OCR source and bundled availability flag.
  */
 @Remote localPdfOcrStatus(signal: AbortSignal): Promise<KnowledgeLocalPdfOcrStatus>
 
 /**
- * Inspect candidate local OCR runtime and PP-OCRv5 model directories in a 5-second disposable subprocess.
- * When both directory inputs are blank and the desktop built-in runtime is present, inspects the built-in paths.
- * @param runtimeDirectory - Candidate absolute path to the external OCR runtime directory (or empty for bundled check).
- * @param modelDirectory - Candidate absolute path to the PP-OCRv5 model directory (or empty for bundled check).
- * @param signal - Request cancellation signal.
- * @returns Whitelisted package, model hash, and CPU engine initialization diagnostics.
+ * Inspect candidate local OCR runtime and PP-OCRv5 model directories in a disposable subprocess.
+ * @param runtimeDirectory - Candidate OCR runtime directory path (empty to fall back to bundled).
+ * @param modelDirectory - Candidate PP-OCRv5 model directory path (empty to fall back to bundled).
+ * @param signal - Abort signal cancelling the inspection subprocess.
+ * @returns OCR runtime and model verification result.
  */
 @Remote async inspectLocalPdfOcr( runtimeDirectory: string, modelDirectory: string, signal: AbortSignal, ): Promise<KnowledgeOcrInspectionResult>
 
 /**
  * Read index status for a registered workspace, including those without open Sessions.
- * @param workspaceId - Registered workspace identity.
- * @param signal - Request cancellation signal.
- * @returns Current committed index status.
+ * @param workspaceId - Registered workspace identifier.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Current workspace knowledge base index status.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async workspaceStatus(workspaceId: string, signal: AbortSignal): Promise<KnowledgeStatus>
 
 /**
  * Revoke the owner-selected original and its retained revisions after checking the observed version.
- * @param workspaceId - Registered workspace identity.
- * @param path - Logical `.avenlo/knowledge/` document path.
- * @param expectedSha256 - Observed current SHA-256 digest.
- * @param expectedRevisionId - Observed current UUIDv4 revision identifier.
- * @param signal - Request cancellation signal.
+ * @param workspaceId - Registered workspace identifier.
+ * @param path - Relative document path inside the workspace store.
+ * @param expectedSha256 - Expected lowercase SHA-256 hex digest of the active original.
+ * @param expectedRevisionId - Expected active revision identifier.
+ * @param signal - Abort signal cancelling the RPC.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async removeWorkspaceOriginal( workspaceId: string, path: string, expectedSha256: string, expectedRevisionId: string, signal: AbortSignal, ): Promise<void>
 
 /**
  * Follow committed index updates for a registered workspace.
- * @param workspaceId - Registered workspace identity.
- * @param signal - Stream cancellation signal.
- * @returns Initial and subsequent committed status snapshots.
+ * @param workspaceId - Registered workspace identifier.
+ * @param signal - Abort signal ending the stream.
+ * @returns Async stream of committed workspace knowledge status snapshots.
  */
 @Remote({ mode: 'stream', resources: { workspace: WorkspaceId } }) async * watchWorkspaceStatus(workspaceId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus>
 
 /**
  * Incrementally synchronize the registered workspace or selected relative paths within it.
- * @param workspaceId - Registered workspace identity.
- * @param paths - Relative targets or undefined for a complete scan.
- * @param signal - Request cancellation signal.
- * @returns Committed index synchronization summary.
+ * @param workspaceId - Registered workspace identifier.
+ * @param paths - Optional workspace-relative paths to sync selectively.
+ * @param signal - Abort signal cancelling the synchronization.
+ * @returns Synchronization summary statistics.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async syncWorkspace(workspaceId: string, paths: readonly string[] | undefined, signal: AbortSignal): Promise<KnowledgeSyncSummary>
 
 /**
  * Return a page of file diagnostics for the registered workspace's existing index.
- * @param workspaceId - Registered workspace identity.
- * @param offset - Zero-based first row.
- * @param limit - Page size between 1 and 100.
- * @param signal - Request cancellation signal.
- * @returns Sorted file metadata without the underlying document text.
+ * @param workspaceId - Registered workspace identifier.
+ * @param offset - Zero-based starting record offset.
+ * @param limit - Maximum number of file entries to return.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Paginated file index diagnostic entries.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async workspaceFiles(workspaceId: string, offset: number, limit: number, signal: AbortSignal): Promise<KnowledgeFilePage>
 
 /**
- * Incrementally synchronize the registered workspace and search its index with optional path/format filters.
- * @param workspaceId - Registered workspace identity.
- * @param query - Non-empty search text of at most 256 characters after trimming.
- * @param filter - Optional relative path prefix and file-format allowlist.
- * @param signal - Request cancellation signal.
- * @returns Up to five ranked, cited excerpts after refreshing changed workspace files.
+ * Search the registered workspace index with optional path/format filters.
+ * @param workspaceId - Registered workspace identifier.
+ * @param query - Non-empty search query (1–256 characters).
+ * @param filter - Optional path prefix, library ID, or format filters.
+ * @param signal - Abort signal cancelling the search.
+ * @returns Verified search response with matching passages.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async searchWorkspaceIndex( workspaceId: string, query: string, filter: KnowledgeSearchFilter | undefined, signal: AbortSignal, ): Promise<KnowledgeSearchResponse>
 
 /**
- * Read the workspace knowledge base index status for a live root Session, or `null` when the Session has no workspace directory.
- * @param sessionId - Live root Session identifier.
- * @param signal - Request cancellation signal.
- * @returns Current workspace knowledge status, or `null` if no workspace folder is associated.
+ * Read the workspace knowledge base index status for a live root Session, or `null` when unbound.
+ * @param sessionId - Target root session identifier.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Current session knowledge base status, or `null` if no store is bound.
  */
 @Remote async status(sessionId: string, signal: AbortSignal): Promise<KnowledgeStatus | null>
 
 /**
  * Follow committed index changes for the owner-selected root Session's current workspace.
- * @param sessionId - Live or historical root Session identifying the workspace association.
- * @param signal - Stream cancellation signal.
- * @returns Current status followed by committed workspace or global changes, or `null` if unbound.
+ * @param sessionId - Target root session identifier.
+ * @param signal - Abort signal ending the stream.
+ * @returns Async stream of committed status snapshots (or `null` when unbound).
  */
 @Remote({ mode: 'stream' }) async * watchStatus(sessionId: string, signal: AbortSignal): AsyncIterable<KnowledgeStatus | null>
 
-/** Incrementally synchronize the selected workspace and verify retrieval against its committed index.
- * @param sessionId - Live or historical root Session identifying the workspace association.
- * @param query - Non-empty search text of at most 256 characters after trimming.
- * @param filter - Optional relative path prefix and file-format allowlist.
- * @param signal - Request cancellation signal.
- * @returns Up to five ranked, cited excerpts after refreshing changed workspace files.
+/**
+ * Search and verify retrieval against the selected root Session's committed index.
+ * @param sessionId - Target root session identifier.
+ * @param query - Non-empty search query (1–256 characters).
+ * @param filter - Optional path prefix, library ID, or format filters.
+ * @param signal - Abort signal cancelling the search.
+ * @returns Verified search response with matching passages.
  */
 @Remote async searchIndex( sessionId: string, query: string, filter: KnowledgeSearchFilter | undefined, signal: AbortSignal, ): Promise<KnowledgeSearchResponse>
 
 /**
  * Run an incremental synchronization on the workspace or global store associated with a root Session.
- * @param sessionId - Live or historical root Session identifier.
- * @param signal - Request cancellation signal.
- * @returns Synchronization summary for the Session's knowledge scope.
+ * @param sessionId - Target root session identifier.
+ * @param signal - Abort signal cancelling the synchronization.
+ * @returns Synchronization summary statistics.
  */
 @Remote async sync(sessionId: string, signal: AbortSignal): Promise<KnowledgeSyncSummary>
 
 /**
  * Import one local file from a Host sibling plugin directly into the Session's knowledge store.
- * @param sessionId - Live or historical root Session identifier.
- * @param filePath - Canonical readable local file path.
- * @param name - Display filename for the upload.
- * @param signal - Request cancellation signal.
- * @returns Upload result preserving structured `KnowledgeUploadError` details.
+ * @param sessionId - Target root session identifier.
+ * @param filePath - Local filesystem path to stream from disk.
+ * @param name - Display filename persisted in the knowledge store.
+ * @param signal - Abort signal cancelling the import.
+ * @returns Typed import outcome with imported file metadata or structured error.
  */
-async importLocalFileForSession( sessionId: string, filePath: string, name: string, signal: AbortSignal, ): Promise<KnowledgeUploadResult>
+importLocalFileForSession( sessionId: string, filePath: string, name: string, signal: AbortSignal, ): Promise<KnowledgeUploadResult>
 
 /**
- * Read a bounded knowledge-base passage for a Host sibling plugin (e.g. `avenlo_graph_read_material` resolving `kb` sources).
- * Attempts direct `store.read` by path/page/line first, falling back to a bounded index search when exact path lookup misses.
- * @param sessionId - Live or historical root Session identifier.
- * @param request - Target knowledge source coordinates (`path`, `label`, `page`, `line`, `maxChars`).
- * @param signal - Optional cancellation signal.
- * @returns Structured excerpt result with `found: true` and bounded content, or `found: false` when unavailable.
+ * Read a bounded knowledge-base passage for a Host sibling plugin (direct path lookup with search fallback).
+ * @param sessionId - Target root session identifier.
+ * @param request - Direct path or search query request parameters.
+ * @param signal - Optional abort signal cancelling the read.
+ * @returns Bounded passage text and citation metadata, or not-found reason.
  */
-async readSourceForSession( sessionId: string, request: { readonly path?: string readonly label?: string readonly page?: number readonly line?: number readonly maxChars?: number }, signal?: AbortSignal, ): Promise<{ readonly found: boolean readonly path?: string readonly content?: string readonly page?: number readonly startLine?: number readonly endLine?: number readonly section?: string readonly libraryName?: string readonly truncated?: boolean readonly reason?: string }>
+async readSourceForSession( sessionId: string, request: SessionSourcePassageRequest, signal?: AbortSignal, ): Promise<SessionSourcePassageResult>
 
 /**
  * List all standalone RAGLite libraries, automatically adopting any legacy workspace directories.
- * @param signal - Request cancellation signal.
- * @returns Sorted independent library summaries with attachment metadata.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Summary descriptors for all standalone libraries.
  */
 @Remote async listLibraries(signal: AbortSignal): Promise<readonly KnowledgeLibrarySummary[]>
 
 /**
- * Create a new named independent RAGLite library.
- * @param name - Display name (1–80 characters).
- * @param signal - Request cancellation signal.
- * @returns Newly created library summary.
+ * Create a new standalone named RAGLite library.
+ * @param name - Human-readable library display name.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Summary descriptor of the newly created library.
  */
 @Remote async createLibrary(name: string, signal: AbortSignal): Promise<KnowledgeLibrarySummary>
 
 /**
- * Rename an independent RAGLite library without re-indexing its contents.
- * @param libraryId - Independent library identifier.
- * @param name - New display name (1–80 characters).
- * @param signal - Request cancellation signal.
- * @returns Updated library summary.
+ * Rename an existing standalone RAGLite library.
+ * @param libraryId - Standalone library identifier.
+ * @param name - New display name for the library.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Updated library summary descriptor.
  */
 @Remote async renameLibrary(libraryId: string, name: string, signal: AbortSignal): Promise<KnowledgeLibrarySummary>
 
 /**
- * Permanently delete an independent library and detach it from all workspaces.
- * @param libraryId - Independent library identifier.
- * @param signal - Request cancellation signal.
+ * Delete an independent RAGLite library and revoke all workspace bindings and files owned by it.
+ * @param libraryId - Standalone library identifier to remove.
+ * @param signal - Abort signal cancelling the RPC.
  */
 @Remote async deleteLibrary(libraryId: string, signal: AbortSignal): Promise<void>
 
 /**
  * Read the libraries mounted on a registered workspace together with the global library catalog.
  * @param workspaceId - Registered workspace identifier.
- * @param signal - Request cancellation signal.
- * @returns Current workspace library attachments and default upload target.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Workspace library attachment state and default upload target.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async workspaceLibraries(workspaceId: string, signal: AbortSignal): Promise<WorkspaceLibraryBinding>
 
 /**
  * Replace the mounted library list and default upload target for a registered workspace.
  * @param workspaceId - Registered workspace identifier.
- * @param attachedLibraryIds - Ordered library identifiers attached to this workspace.
- * @param defaultLibraryId - Default upload target library ID, or `null` when detached.
- * @param signal - Request cancellation signal.
- * @returns Updated workspace binding state.
+ * @param attachedLibraryIds - Ordered list of library IDs to attach to the workspace.
+ * @param defaultLibraryId - Default upload target library ID, or `null` to clear.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Persisted workspace library binding state.
  */
 @Remote({ resources: { workspace: WorkspaceId } }) async setWorkspaceLibraries( workspaceId: string, attachedLibraryIds: readonly string[], defaultLibraryId: string | null, signal: AbortSignal, ): Promise<WorkspaceLibraryBinding>
 
 /**
  * Read index statistics for a specific standalone RAGLite library.
- * @param libraryId - Independent library identifier.
- * @param signal - Request cancellation signal.
- * @returns Committed index summary for the target library.
+ * @param libraryId - Standalone library identifier.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Current library index status snapshot.
  */
 @Remote async libraryStatus(libraryId: string, signal: AbortSignal): Promise<KnowledgeStatus>
 
 /**
- * Read paginated file diagnostics for a specific standalone RAGLite library.
- * @param libraryId - Independent library identifier.
- * @param offset - Zero-based starting row.
- * @param limit - Page size between 1 and 100.
- * @param signal - Request cancellation signal.
- * @returns File diagnostic page including vector model keys.
+ * Read paginated indexed file metadata for a specific standalone RAGLite library.
+ * @param libraryId - Standalone library identifier.
+ * @param offset - Zero-based starting record offset.
+ * @param limit - Maximum number of file entries to return.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Paginated file index diagnostic entries.
  */
 @Remote async libraryFiles(libraryId: string, offset: number, limit: number, signal: AbortSignal): Promise<KnowledgeFilePage>
 
 /**
  * Synchronize a specific standalone RAGLite library (optionally within an attached consented workspace).
- * @param libraryId - Independent library identifier.
- * @param workspaceId - Optional attached workspace supplying Bailian consent.
- * @param signal - Request cancellation signal.
- * @returns Synchronization summary for the library.
+ * @param libraryId - Standalone library identifier.
+ * @param workspaceId - Optional attached workspace ID granting consent scope.
+ * @param signal - Abort signal cancelling the synchronization.
+ * @returns Synchronization summary statistics.
  */
-@Remote async syncLibrary( libraryId: string, workspaceId: string | undefined, signal: AbortSignal, ): Promise<KnowledgeSyncSummary>
+@Remote async syncLibrary(libraryId: string, workspaceId: string | undefined, signal: AbortSignal): Promise<KnowledgeSyncSummary>
 
 /**
  * Search a specific standalone RAGLite library with optional path/format filters.
- * @param libraryId - Independent library identifier.
- * @param query - Non-empty search query (1–256 chars).
- * @param filter - Optional path prefix and format filter.
- * @param workspaceId - Optional attached workspace supplying Bailian consent and citation binding.
- * @param signal - Request cancellation signal.
- * @returns Verified search hits and PDF page citations.
+ * @param libraryId - Standalone library identifier.
+ * @param query - Non-empty search query (1–256 characters).
+ * @param filter - Optional path prefix, library ID, or format filters.
+ * @param workspaceId - Optional attached workspace ID granting consent scope.
+ * @param signal - Abort signal cancelling the search.
+ * @returns Verified search response with matching passages.
  */
 @Remote async searchLibrary( libraryId: string, query: string, filter: KnowledgeSearchFilter | undefined, workspaceId: string | undefined, signal: AbortSignal, ): Promise<KnowledgeSearchResponse>
 
 /**
  * Revoke an original stored inside a specific standalone RAGLite library.
- * @param libraryId - Independent library identifier.
- * @param path - Logical `.avenlo/knowledge/` path.
- * @param expectedSha256 - Observed SHA-256 digest.
- * @param expectedRevisionId - Observed UUIDv4 revision identifier.
- * @param signal - Request cancellation signal.
+ * @param libraryId - Standalone library identifier.
+ * @param path - Relative document path inside the library store.
+ * @param expectedSha256 - Expected lowercase SHA-256 hex digest of the active original.
+ * @param expectedRevisionId - Expected active revision identifier.
+ * @param signal - Abort signal cancelling the RPC.
  */
 @Remote async removeLibraryOriginal( libraryId: string, path: string, expectedSha256: string, expectedRevisionId: string, signal: AbortSignal, ): Promise<void>
+
+/**
+ * Return canonical local folders linked to a standalone RAGLite library.
+ * @param libraryId - Standalone library identifier.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Canonical linked local folder paths.
+ */
+@Remote async listLinkedFolders(libraryId: string, signal: AbortSignal): Promise<readonly string[]>
+
+/**
+ * Link an arbitrary local folder to a standalone library and perform initial delta indexing.
+ * @param libraryId - Standalone library identifier.
+ * @param folderPath - Local directory path to link and index.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Updated list of canonical linked folder paths.
+ */
+@Remote async linkLibraryFolder(libraryId: string, folderPath: string, signal: AbortSignal): Promise<readonly string[]>
+
+/**
+ * Unlink a local folder from a standalone library and purge its indexed documents.
+ * @param libraryId - Standalone library identifier.
+ * @param folderPath - Local directory path to unlink.
+ * @param signal - Abort signal cancelling the RPC.
+ * @returns Updated list of canonical linked folder paths.
+ */
+@Remote async unlinkLibraryFolder(libraryId: string, folderPath: string, signal: AbortSignal): Promise<readonly string[]>
+
+/**
+ * Read a verified citation excerpt with exact quote highlight offsets and live SHA-256 staleness state.
+ * @param request - Citation lookup target, path, revision, and quote excerpt parameters.
+ * @param signal - Abort signal cancelling the preview read.
+ * @returns Verified citation preview with highlight span and staleness status.
+ */
+@Remote async readCitationPreview(request: CitationPreviewRequest, signal: AbortSignal): Promise<CitationPreviewResult>
 ```
 
 Types: [WorkspaceId](workspace.md)
@@ -850,6 +1276,15 @@ getPetDigest(now?: number, options?: MemoryPetDigestOptions): readonly MemoryPet
  * @returns 幂等退订函数。
  */
 subscribe(listener: (items: readonly MemoryPetDigestItem[]) => void): () => void
+
+/**
+ * 按真实 BM25+PPR+优先级召回全局非虚构主人记忆（先同步只读磁盘水位线，严格排除工作区/会话与 `ai_background`）。
+ * @param query - 检索查询文本。
+ * @param limit - 可选最大返回条目数上限。
+ * @param options - 可选排除过滤项（按记忆 ID 列表排除，或排除 QQ 桥接来源记忆）。
+ * @returns 命中的全局主人记忆精简只读条目列表。
+ */
+recallOwnerGlobal?( query: string, limit?: number, options?: { readonly excludeIds?: readonly string[]; readonly excludeQqBridged?: boolean }, ): readonly { readonly id: string; readonly category: string; readonly text: string }[]
 ```
 
 Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src/types.ts)
@@ -861,446 +1296,534 @@ Source: [`packages/avenlo/memory/src/types.ts`](../../packages/avenlo/memory/src
 用户记忆簿；所有查看/更正/忘记均复用原 Host 真源。
 
 ```ts cordis-catalog
-/** Subscribe to the local owner's committed memory revisions without exposing records.
- * @param signal - Ends the owner view subscription.
- * @returns Initial and subsequent revision numbers.
+/**
+ * 订阅本地 Owner 已提交记忆修订序号（不暴露记录内容）。
+ * @param signal - 取消订阅的中止信号。
+ * @returns 随每次已提交变更递增的修订序号异步流。
  */
 @Remote({ mode: 'stream' }) watchChanges(signal: AbortSignal): AsyncIterable<number>
 
-/** 全局人类管理视图，不依赖Agent或选中的Session。
- * @param filter - 范围种类过滤，不改变模型scope。
- * @param pendingPage - 草稿页码。
- * @param approvedPage - 当前条目页码。
- * @param historyPage - 历史页码。
- * @param evolutionPage - 演化页码。
- * @param signal - 界面请求取消信号。
- * @returns 同一Store有界只读页面。
+/**
+ * 全局人类管理只读分页视图。
+ * @param filter - 范围与状态筛选条件。
+ * @param pendingPage - 待审草稿页码。
+ * @param approvedPage - 已确认记忆页码。
+ * @param historyPage - 历史归档页码。
+ * @param evolutionPage - 演化记录页码。
+ * @param signal - 取消调用的中止信号。
+ * @returns 分页后的记忆簿总览数据。
  */
-@Remote async ownerOverview( filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, signal: AbortSignal, ): Promise<MemoryOverview>
+@Remote ownerOverview( filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, signal: AbortSignal, ): Promise<MemoryOverview>
 
 /**
- * 人类管理页在全库现状中搜索，先过滤后分页；不是模型召回入口。
- * @param filter - 使用范围过滤。
- * @param pendingPage - 原有草稿页码。
- * @param approvedPage - 搜索结果页码。
- * @param historyPage - 原有历史页码。
- * @param evolutionPage - 原有演化页码。
- * @param query - 至多256字符正文/来源说明查询及独立来源过滤。
- * @param signal - 当前人类界面请求取消。
- * @returns 同一Store的只读搜索结果；不改范围或写使用统计。
+ * 全局人类管理只读搜索视图。
+ * @param filter - 范围与状态筛选条件。
+ * @param pendingPage - 待审草稿页码。
+ * @param approvedPage - 已确认记忆页码。
+ * @param historyPage - 历史归档页码。
+ * @param evolutionPage - 演化记录页码。
+ * @param query - 关键词及分类筛选查询。
+ * @param signal - 取消调用的中止信号。
+ * @returns 匹配查询条件并分页后的记忆簿总览。
  */
-@Remote async ownerSearch( filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, query: MemoryOwnerQuery, signal: AbortSignal, ): Promise<MemoryOverview>
+@Remote ownerSearch( filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, query: MemoryOwnerQuery, signal: AbortSignal, ): Promise<MemoryOverview>
 
 /**
- * 只读核对长期账本完整性；owner UI 不需要选中 Session 或 Agent。
- * @param signal - 当前界面请求及插件生命周期取消信号。
- * @returns 读取/解析失败也以报告返回，不向界面抛出崩溃。
+ * 只读核对长期账本 `memories.json` 完整性。
+ * @param signal - 取消核对的中止信号。
+ * @returns 长期账本完整性核对报告。
  */
 @Remote async verifyLedger(signal: AbortSignal): Promise<MemoryLedgerReport>
 
 /**
- * 用户更新同一事实的排序元数据，不修改事实或扩大其范围。
- * @param id - 当前有效记忆版本。
- * @param update - 置顶或0–100重要度。
- * @param expected - 界面原元数据；为空表示当时尚未设置。
- * @param signal - 请求取消，提交前检查。
- * @returns 已落盘元数据；memories.json和来源保持原样。
+ * 全局用户更新已有事实的置顶/重要度。
+ * @param id - 目标记忆 ID。
+ * @param update - 置顶或重要度增量更新。
+ * @param expected - 并发校验期望的当前偏好（无偏好传 `null`）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 持久化后的最新记忆偏好。
  */
 @Remote setOwnerPreference( id: MemoryId, update: MemoryPreferenceUpdate, expected: MemoryPreference | null, signal: AbortSignal, ): Promise<MemoryPreference>
 
-/** Update ordering for a fact visible to the selected root Session.
- * @param agent - Root Session resolved by the Host.
- * @param id - Current version of the visible fact.
- * @param update - Pin and importance changes.
- * @param expected - Preference shown by the editor before the change.
- * @param signal - Cancellation before persistence.
- * @returns Saved preference from the existing fact owner.
+/**
+ * 会话用户更新当前可见事实的置顶/重要度。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 目标记忆 ID。
+ * @param update - 置顶或重要度增量更新。
+ * @param expected - 并发校验期望的当前偏好（无偏好传 `null`）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 持久化后的最新记忆偏好。
  */
 @Remote setSessionPreference( agent: Agent, id: MemoryId, update: MemoryPreferenceUpdate, expected: MemoryPreference | null, signal: AbortSignal, ): Promise<MemoryPreference>
 
-/** 保存Host精确预览，客户端不能指定来源、owner或confirmed。
- * @param command - 用户直接编辑的意图。
- * @param signal - 当前编辑/插件生命周期。
- * @returns 用于同一确认界面的Host预览；提交只收身份。
+/**
+ * 保存 Host 一次性精确变更预览（不写入真源）。
+ * @param command - Owner 待执行的记忆管理命令。
+ * @param signal - 取消调用的中止信号。
+ * @returns 登记在 Host 的一次性预览计划。
  */
 @Remote prepareOwner(command: MemoryOwnerCommand, signal: AbortSignal): Promise<MemoryOwnerPlan>
 
-/** 提交本Host登记的精确预览，拒绝取消/陈旧/重放。
- * @param planId - Host一次性预览身份。
- * @param signal - 当前提交及插件生命周期。
- * @returns 实际提交结果。
+/**
+ * 消费并原子提交 Host 登记的一次性预览计划。
+ * @param planId - 由 `prepareOwner` 返回的预览计划 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 计划提交后的记忆写入或变更结果。
  */
 @Remote async commitOwner(planId: string, signal: AbortSignal): Promise<MemoryOwnerResult>
 
-/** 放弃预览，不写入。
- * @param planId - Host一次性预览身份。
- * @param signal - 当前请求及插件生命周期。
+/**
+ * 丢弃预览计划，不写入真源。
+ * @param planId - 待取消的预览计划 ID。
+ * @param signal - 取消调用的中止信号。
  */
 @Remote cancelOwner(planId: string, signal: AbortSignal): Promise<void>
 
 /**
- * 为用户分页查看草稿、现状和演化历史，不使用空模型查询。
- * @param pendingPage - 从0开始的待批页，每页最多8条，对齐批准卡上限。
- * @param approvedPage - 从0开始的已记忆页，每页20条。
- * @param historyPage - 从0开始的历史页，每页20条，独立于现状。
- * @param evolutionPage - 从0开始的演化页，每页20条。
- * @param signal - 当前界面请求取消信号。
- * @returns 同一存储快照中的列表与页数。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- */
-@Remote async overview( agent: Agent, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, signal: AbortSignal, ): Promise<MemoryOverview>
-
-/**
- * 会话记忆簿在当前可见范围内按范围、分类与关键词过滤后分页查看。
- * @param agent - 官方解析的确切 live 根 Agent。
- * @param filter - 范围种类筛选（all / global / workspace / session）。
- * @param pendingPage - 草稿页码。
- * @param approvedPage - 现役条目页码。
- * @param historyPage - 历史条目页码。
+ * 当前会话记忆簿只读分页查看。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param pendingPage - 待审草稿页码。
+ * @param approvedPage - 已确认记忆页码。
+ * @param historyPage - 历史归档页码。
  * @param evolutionPage - 演化记录页码。
- * @param query - 正文查询词、来源与分类过滤。
- * @param signal - 界面请求取消信号。
- * @returns 当前会话可见范围内的有界只读页面。
+ * @param signal - 取消调用的中止信号。
+ * @returns 当前会话可见的分页记忆簿总览。
  */
-@Remote async sessionSearch( agent: Agent, filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, query: MemoryOwnerQuery, signal: AbortSignal, ): Promise<MemoryOverview>
+@Remote overview( agent: Agent, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, signal: AbortSignal, ): Promise<MemoryOverview>
 
 /**
- * 当前会话用户直接打开官方提问卡；不发送 prompt、followup 或模型请求。
- * @param agent - 官方 lookup 从当前 Session 身份解析的主 Agent。
- * @param ids - 本页或用户选中的草稿身份；空列表不弹卡。
- * @param signal - 当前界面请求取消信号。
- * @returns 一次用户回答的批准/拒绝结果，未选中项仍保留。
+ * 当前会话记忆簿按范围/分类/关键词搜索并分页查看。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param filter - 范围与状态筛选条件。
+ * @param pendingPage - 待审草稿页码。
+ * @param approvedPage - 已确认记忆页码。
+ * @param historyPage - 历史归档页码。
+ * @param evolutionPage - 演化记录页码。
+ * @param query - 关键词及分类筛选查询。
+ * @param signal - 取消调用的中止信号。
+ * @returns 匹配查询条件的当前会话记忆簿总览。
+ */
+@Remote sessionSearch( agent: Agent, filter: MemoryOwnerFilter, pendingPage: number, approvedPage: number, historyPage: number, evolutionPage: number, query: MemoryOwnerQuery, signal: AbortSignal, ): Promise<MemoryOverview>
+
+/**
+ * 打开官方草稿审阅问答卡，不触发模型请求。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param ids - 待审阅的草稿记忆 ID 列表。
+ * @param signal - 取消调用的中止信号。
+ * @returns 用户对草稿的批准与拒绝结果。
  */
 @Remote review(agent: Agent, ids: MemoryId[], signal: AbortSignal): Promise<MemoryDecision>
 
 /**
- * 在用户选定的原会话投递一次记忆整理请求；不写存储、不新增模型调用。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param signal - 入队前取消信号；入队后不取消会话。
- * @returns 仅表示用户消息已入队，候选与结果由原会话展示。
+ * 在后台请求一次非持久化记忆整理建议文本。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param signal - 取消调用的中止信号。
+ * @returns 后台模型生成的整理建议纯文本。
  */
 @Remote async requestReview(agent: Agent, signal: AbortSignal): Promise<{ text: string }>
 
-/** 用户手动保存，谨慎模式仍先留草稿；敏感内容先显示确认。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param text - 待匹配或保留的完整正文；不在此截断。
- * @param category - 用户事实、AI背景或共同经历的归属。
- * @param scope - 由 Host 裁定的事实可见范围。
- * @param expiresAt - 可选严格 ISO UTC 到期时间；留空清除到期。
- * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
- * @returns 实际生效/草稿或取消，不伪造保存成功。
+/**
+ * 用户手动保存长期记忆（敏感内容或跨范围提升全局先弹窗确认）。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param text - 待保存的记忆陈述文本。
+ * @param category - 记忆分类（用户事实或共同经历）。
+ * @param scope - 目标作用域类型；省略时按内容自动推断。
+ * @param expiresAt - 可选 ISO 过期时间字符串。
+ * @param signal - 取消调用的中止信号。
+ * @returns 记忆写入结果，或用户取消确认时的 `{ cancelled: true }`。
  */
 @Remote remember( agent: Agent, text: string, category: MemoryCategory, scope: MemoryScope['kind'] | undefined, expiresAt: string | undefined, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
 
-/** 用户更正可见条目，保持原范围；旧行与审计保留。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param id - 待操作的稳定条目或演化身份，不接受列表序号。
- * @param text - 待匹配或保留的完整正文；不在此截断。
- * @param expiresAt - 可选严格 ISO UTC 到期时间；留空清除到期。
- * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
- * @returns 新更正版本或取消，旧行不复活。
+/**
+ * 用户更正可见条目并保留演化历史（默认沿用状态变迁 `change` 兼容旧调用方）。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待更正的现有记忆 ID。
+ * @param text - 更正后的记忆正文。
+ * @param expiresAt - 可选 ISO 过期时间字符串。
+ * @param signal - 取消调用的中止信号。
+ * @returns 记忆更正结果，或用户取消敏感确认时的 `{ cancelled: true }`。
  */
 @Remote correct( agent: Agent, id: MemoryId, text: string, expiresAt: string | undefined, signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
 
-/** 只解析当前工作区/会话身份；提升到 global 或跨会话将他人 global 降级为 session 均须确认。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param id - 待操作的稳定条目或演化身份，不接受列表序号。
- * @param kind - 目标范围种类。
- * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
- * @returns 范围更正版本或取消；扩为 global 或跨会话收敛需确认。
+/**
+ * 用户显式指定演化意图（`change` 状态变迁 vs `correct` 纠错失效并清理错误情景线）更正可见条目。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待更正的现有记忆 ID。
+ * @param text - 更正后的记忆正文。
+ * @param expiresAt - 可选 ISO 过期时间字符串。
+ * @param evolutionIntent - 演化意图：`change` 或 `correct`。
+ * @param signal - 取消调用的中止信号。
+ * @returns 记忆更正结果，或用户取消敏感确认时的 `{ cancelled: true }`。
  */
-@Remote changeScope(agent: Agent, id: MemoryId, kind: MemoryScope['kind'], signal: AbortSignal): Promise<MemoryWriteResult | { cancelled: true }>
+@Remote correctWithIntent( agent: Agent, id: MemoryId, text: string, expiresAt: string | undefined, evolutionIntent: 'change' | 'correct', signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
 
-/** 用户点名忘记当前显示条目；执行原失效图与近期清理，不唤醒模型。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param ids - 用户选择或工具点名的稳定条目身份。
- * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
- * @returns 实际完成忘记的身份。
+/**
+ * 变更记忆作用域（扩为 global 或跨会话收敛至 session 先确认）。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待调整作用域的记忆 ID。
+ * @param kind - 目标作用域类型。
+ * @param signal - 取消调用的中止信号。
+ * @returns 作用域变更结果，或用户取消确认时的 `{ cancelled: true }`。
+ */
+@Remote changeScope( agent: Agent, id: MemoryId, kind: MemoryScope['kind'], signal: AbortSignal, ): Promise<MemoryWriteResult | { cancelled: true }>
+
+/**
+ * 忘记当前会话可见的 1–20 条记忆及派生依赖。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param ids - 需忘记的去重记忆 ID 列表（1–20 条）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 已执行忘记处理的记忆 ID 列表。
  */
 @Remote async forget(agent: Agent, ids: MemoryId[], signal: AbortSignal): Promise<{ forgotten: MemoryId[] }>
 
-/** 用户撤销可见演化，生成新更正链；已变化时失败且保留实际状态。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param id - 待操作的稳定条目或演化身份，不接受列表序号。
- * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
- * @returns 新建的可见恢复版本。
+/**
+ * 撤销指定演化生成恢复版本。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待撤销的演化条目或版本标识。
+ * @param signal - 取消调用的中止信号。
+ * @returns 撤销后恢复的记忆记录列表。
  */
 @Remote undo(agent: Agent, id: string, signal: AbortSignal): Promise<MemoryRecord[]>
 
 /**
- * 聊天内工具芯片一键撤销本次记忆写入：命中未撤销演化时恢复旧事实，纯新增时仅局部软删自身与直接派生子项。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param id - 本次工具写入返回的稳定记忆身份。
- * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
- * @returns 实际执行的撤回模式、恢复记录与受影响身份。
+ * 一键撤销单次工具或会话记忆写入。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待回退的记忆 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 写入回退结果详情。
  */
 @Remote async revertWrite(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<MemoryRevertResult>
 
-/** 谨慎模式只归用户入口，模型没有开关工具。
- * @param agent - 官方解析的确切 live 根 Agent，不能使用父会话身份代替。
- * @param enabled - 用户入口明确选择的开关值。
- * @param signal - 等待和原子提交开始前的取消信号；提交后不回滚。
- * @returns 已成功提交的用户谨慎设置。
+/**
+ * 切换谨慎模式开关。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param enabled - 目标谨慎模式开关状态。
+ * @param signal - 取消调用的中止信号。
+ * @returns 持久化后的实际开关状态。
  */
 @Remote async setCautious(agent: Agent, enabled: boolean, signal: AbortSignal): Promise<{ enabled: boolean }>
 
 /**
  * 当前会话删除单条可见近期要点。
- * @param agent - 官方解析的确切 live 根 Agent。
- * @param id - 近期要点身份。
- * @param signal - 界面取消信号。
- * @returns 删除结果。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待删除的近期要点 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 是否成功删除。
  */
 @Remote async removeRecent(agent: Agent, id: string, signal: AbortSignal): Promise<{ removed: boolean }>
 
 /**
- * 当前会话撤回单条近期要点的跨会话共享，将其收敛回原会话。
- * @param agent - 官方解析的确切 live 根 Agent。
- * @param id - 近期要点身份。
- * @param signal - 界面取消信号。
- * @returns 更新后的共享状态。
+ * 当前会话撤回单条近期要点的跨会话共享。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待撤回共享的近期要点 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的要点 ID 与 `session` 共享状态。
  */
 @Remote async unshareRecent(agent: Agent, id: string, signal: AbortSignal): Promise<{ id: string; sharing: 'session' }>
 
 /**
- * 全局人类管理页删除单条近期要点。
- * @param id - 近期要点身份。
- * @param signal - 界面取消信号。
- * @returns 删除结果。
+ * 全局管理页删除单条近期要点。
+ * @param id - 待删除的近期要点 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 是否成功删除。
  */
 @Remote async removeOwnerRecent(id: string, signal: AbortSignal): Promise<{ removed: boolean }>
 
 /**
- * 全局人类管理页撤回单条近期要点的跨会话共享，将其收敛回原会话。
- * @param id - 近期要点身份。
- * @param signal - 界面取消信号。
- * @returns 更新后的共享状态。
+ * 全局管理页撤回单条近期要点的跨会话共享。
+ * @param id - 待撤回共享的近期要点 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的要点 ID 与 `session` 共享状态。
  */
 @Remote async unshareOwnerRecent(id: string, signal: AbortSignal): Promise<{ id: string; sharing: 'session' }>
 
 /**
- * 读取顶栏搭子生命胶囊所需的未巩固海马体线索数量、轻提示标记与最近做梦巩固日期。
- * @param sessionId - 可选根会话标识；省略时汇总全局未巩固线索。
- * @param signal - 可选界面请求取消信号。
- * @returns 未巩固线索状态。
+ * 读取未巩固海马体线索计数、轻提示标记与最近做梦日期。
+ * @param sessionId - 可选目标会话 ID；省略时查询全局待巩固状态。
+ * @param signal - 可选取消调用的中止信号。
+ * @returns 未巩固线索数量、是否提示整理与最近做梦日期。
  */
-@Remote getCueStatus( sessionId?: string, signal?: AbortSignal, ): Promise<{ count: number; shouldPrompt: boolean; lastDreamDay?: string }>
+@Remote getCueStatus(sessionId?: string, signal?: AbortSignal): Promise<{ count: number; shouldPrompt: boolean; lastDreamDay?: string }>
 
 /**
- * 在指定主会话立即触发一次海马体记忆巩固提取（手动点击或压缩提示确认）。
- * @param sessionId - 目标存活主会话标识。
- * @param trigger - 触发来源（manual 或 compaction，缺省为 manual）。
- * @param signal - 可选界面请求取消信号。
- * @returns 本次直接生效的记忆回执、转入待确认的草稿列表及可选跳过原因。
+ * 在指定主会话（及待巩固桌宠会话）触发海马体记忆巩固提取。
+ * @param sessionId - 触发巩固的主会话或桌宠会话 ID。
+ * @param trigger - 巩固触发类型（`manual` 或 `compaction`）。
+ * @param signal - 可选取消调用的中止信号。
+ * @returns 已提交记忆、待审草稿与可选跳过原因。
  */
-@Remote async consolidateNow( sessionId: string, trigger?: 'manual' | 'compaction', signal?: AbortSignal, ): Promise<{ committed: { id: string; text: string; sourceRefs: string[] }[] drafts: { id: string; text: string; reason: string }[] skippedReason?: string }>
+@Remote async consolidateNow(sessionId: string, trigger?: 'manual' | 'compaction', signal?: AbortSignal): Promise<{ committed: { id: string; text: string; sourceRefs: string[] }[] drafts: { id: string; text: string; reason: string }[] skippedReason?: string }>
 
 /**
- * 忽略当前会话或全局的未巩固线索轻提示，直到产生新的对话线索。
- * @param sessionId - 可选目标会话标识。
- * @param signal - 可选界面请求取消信号。
+ * 忽略未巩固线索整理轻提示直到产生新线索。
+ * @param sessionId - 可选目标会话 ID。
+ * @param signal - 可选取消调用的中止信号。
  */
 @Remote async dismissCuePrompt(sessionId?: string, signal?: AbortSignal): Promise<void>
 
 /**
  * 读取供桌宠与界面消费的近 7 日全局脱敏非敏感摘要。
- * @param _sessionId - 可选会话上下文标识（仅作调用签名兼容）。
- * @param signal - 可选界面请求取消信号。
- * @returns 脱敏短摘列表。
+ * @param _sessionId - 保留兼容参数的会话 ID（当前忽略）。
+ * @param signal - 可选取消调用的中止信号。
+ * @returns 全局脱敏非敏感摘要项列表。
  */
 @Remote getPetDigest(_sessionId?: string, signal?: AbortSignal): Promise<readonly MemoryPetDigestItem[]>
 
 /**
- * 会话侧一等原子挪窝/重新归类/一键升格全局。
- * @param agent - 当前选中的活跃根 Agent。
- * @param id - 目标记忆条目 ID。
- * @param update - 要变更的领域、类别、主题、掌握度、范围或正文。
- * @param signal - 请求取消信号。
- * @returns 更新后的最新记忆条目。
+ * 会话侧一等原子挪窝/重新归类/升格全局。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 待迁移或更新的记忆 ID。
+ * @param update - 领域、类别、主题、掌握度、作用域或正文增量字段。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的记忆记录。
  */
 @Remote moveOrPromote( agent: Agent, id: MemoryId, update: { readonly domain?: MemoryDomain readonly kind?: MemoryKind readonly topic?: string readonly mastery?: MemoryMastery readonly scopeKind?: MemoryScope['kind'] readonly text?: string }, signal: AbortSignal, ): Promise<MemoryRecord>
 
 /**
- * Owner 全局视图原子挪窝/重新归类/一键升格全局。
- * @param id - 目标记忆条目 ID。
- * @param update - 要变更的领域、类别、主题、掌握度、范围或正文。
- * @param signal - 请求取消信号。
- * @returns 更新后的最新记忆条目。
+ * Owner 全局视图原子挪窝/重新归类/升格全局。
+ * @param id - 待迁移或更新的记忆 ID。
+ * @param update - 领域、类别、主题、掌握度、作用域或正文增量字段。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的记忆记录。
  */
 @Remote moveOrPromoteOwner( id: MemoryId, update: { readonly domain?: MemoryDomain readonly kind?: MemoryKind readonly topic?: string readonly mastery?: MemoryMastery readonly scope?: MemoryScope readonly text?: string }, signal: AbortSignal, ): Promise<MemoryRecord>
 
 /**
- * 会话侧推进学习域 FSRS-6 复测打分（1=Again 2=Hard 3=Good 4=Easy）。
- * @param agent - 当前选中的活跃根 Agent。
- * @param id - 目标学习记忆条目 ID。
- * @param rating - FSRS-6 复测等级（1 到 4）。
- * @param signal - 请求取消信号。
- * @returns 更新后的记录以及是否晋升为已掌握。
+ * 会话侧推进学习域 FSRS-6 复测打分。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 学习记忆 ID。
+ * @param rating - FSRS-6 复习评分（1–4）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的记忆记录及是否晋升为已掌握。
  */
 @Remote recordStudyReview( agent: Agent, id: MemoryId, rating: 1 | 2 | 3 | 4, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly promotedToMastered: boolean }>
 
 /**
  * Owner 全局视图推进学习域 FSRS-6 复测打分。
- * @param id - 目标学习记忆条目 ID。
- * @param rating - FSRS-6 复测等级（1 到 4）。
- * @param signal - 请求取消信号。
- * @returns 更新后的记录以及是否晋升为已掌握。
+ * @param id - 学习记忆 ID。
+ * @param rating - FSRS-6 复习评分（1–4）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的记忆记录及是否晋升为已掌握。
  */
-@Remote recordOwnerStudyReview( id: MemoryId, rating: 1 | 2 | 3 | 4, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly promotedToMastered: boolean }>
+@Remote recordOwnerStudyReview(id: MemoryId, rating: 1 | 2 | 3 | 4, signal: AbortSignal): Promise< { readonly record: MemoryRecord; readonly promotedToMastered: boolean } >
 
 /**
- * 列出当前视图下到期的 FSRS-6 学习复测队列。
- * @param agent - 当前选中的活跃根 Agent。
- * @param limit - 最多返回的复测条目数，默认 10。
- * @param signal - 请求取消信号。
- * @returns 按紧急度排序的到期学习条目列表。
+ * 列出当前视图到期的 FSRS-6 学习复测队列。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param limit - 返回条数上限；省略时默认 10。
+ * @param signal - 取消调用的中止信号。
+ * @returns 按紧迫度排序的待复习记录列表。
  */
-@Remote listDueStudyReviews( agent: Agent, limit: number | undefined, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]>
+@Remote listDueStudyReviews(agent: Agent, limit: number | undefined, signal: AbortSignal): Promise< { readonly record: MemoryRecord; readonly urgency: number }[] >
 
 /**
- * Owner 全局视角列出所有已到期或濒临遗忘的学习复习条目。
- * @param limit - 最多返回的复习条目数，默认 10。
- * @param signal - 请求取消信号。
- * @returns 按紧急度排序的到期学习条目列表。
+ * Owner 全局视角列出到期的学习复习条目。
+ * @param limit - 返回条数上限；省略时默认 10。
+ * @param signal - 取消调用的中止信号。
+ * @returns 按紧迫度排序的待复习记录列表。
  */
-@Remote listOwnerDueStudyReviews( limit: number | undefined, signal: AbortSignal, ): Promise<{ readonly record: MemoryRecord; readonly urgency: number }[]>
+@Remote listOwnerDueStudyReviews(limit: number | undefined, signal: AbortSignal): Promise< { readonly record: MemoryRecord; readonly urgency: number }[] >
 
 /**
- * 按事务 ID 或出错版本 ID 执行前向版本级因果闭包外科回滚。
- * @param agent - 当前选中的活跃根 Agent。
- * @param targetTxIdOrRecordId - 目标事务 ID 或被污染的记忆版本 ID。
- * @param signal - 请求取消信号。
- * @returns 恢复记录、受污染 ID 与待复核 ID 汇总。
+ * 按事务/版本 ID 执行前向版本级因果闭包回滚。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param targetTxIdOrRecordId - 目标事务 ID 或记忆记录 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 已恢复记录、受污染 ID 与待重验 ID 集合。
  */
-@Remote rollbackCausalClosure( agent: Agent, targetTxIdOrRecordId: string, signal: AbortSignal, ): Promise<{ readonly restored: MemoryRecord[] readonly contaminatedIds: readonly MemoryId[] readonly needsReverifyIds: readonly MemoryId[] }>
+@Remote rollbackCausalClosure(agent: Agent, targetTxIdOrRecordId: string, signal: AbortSignal): Promise< { readonly restored: MemoryRecord[]; readonly contaminatedIds: readonly MemoryId[]; readonly needsReverifyIds: readonly MemoryId[] } >
 
 /**
- * Owner 全局视图按事务 ID 或出错版本 ID 执行因果闭包回滚。
- * @param targetTxIdOrRecordId - 目标事务 ID 或被污染的记忆版本 ID。
- * @param signal - 请求取消信号。
- * @returns 恢复记录、受污染 ID 与待复核 ID 汇总。
+ * Owner 全局视图执行因果闭包回滚。
+ * @param targetTxIdOrRecordId - 目标事务 ID 或记忆记录 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 已恢复记录、受污染 ID 与待重验 ID 集合。
  */
-@Remote rollbackOwnerCausalClosure( targetTxIdOrRecordId: string, signal: AbortSignal, ): Promise<{ readonly restored: MemoryRecord[] readonly contaminatedIds: readonly MemoryId[] readonly needsReverifyIds: readonly MemoryId[] }>
+@Remote rollbackOwnerCausalClosure(targetTxIdOrRecordId: string, signal: AbortSignal): Promise< { readonly restored: MemoryRecord[]; readonly contaminatedIds: readonly MemoryId[]; readonly needsReverifyIds: readonly MemoryId[] } >
 
 /**
- * 扫描本地 `files/cards/*.md` 的外部编辑器修改（返回只读 Diff 与批量删除熔断状态）。
- * @param signal - 请求取消信号。
- * @returns 本地卡片扫描差异报告。
+ * 扫描本地 `files/cards/*.md` 的外部编辑器修改。
+ * @param signal - 取消调用的中止信号。
+ * @returns 本地卡片外部修改扫描报告。
  */
 @Remote scanLocalCardEdits(signal: AbortSignal): Promise<MemoryCardScanReport>
 
 /**
  * 提交用户确认后的本地 Markdown 卡片修改。
- * @param diffs - 用户审阅确认的卡片差异集合。
- * @param signal - 请求取消信号。
- * @returns 实际更新、删除与跳过条数统计。
+ * @param diffs - 用户审阅确认的卡片差异列表。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新、删除与跳过条目计数。
  */
-@Remote commitLocalCardEdits( diffs: MemoryCardEditDiff[], signal: AbortSignal, ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>
+@Remote async commitLocalCardEdits( diffs: MemoryCardEditDiff[], signal: AbortSignal, ): Promise<{ readonly updated: number; readonly deleted: number; readonly skipped: number }>
 
 /**
- * 读取当前根会话待确认的新整理记忆建议数量与脱敏预览。
- * @param agent - 当前选中的活跃根 Agent。
- * @param signal - 请求取消信号。
- * @returns 待处理数量与前 6 条预览文本。
+ * 读取当前根会话待确认的子代理建议数量与脱敏预览。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param signal - 取消调用的中止信号。
+ * @returns 待处理子代理提案总数与最多 6 条脱敏预览。
  */
 @Remote listPendingSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly count: number; readonly previews: readonly { readonly id: string; readonly text: string }[] }>
 
 /**
- * 忽略当前根会话待处理的记忆建议，不再弹出确认条。
- * @param agent - 当前选中的活跃根 Agent。
- * @param signal - 请求取消信号。
- * @returns 本次忽略的条目数量。
+ * 忽略当前根会话待处理的子代理建议。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param signal - 取消调用的中止信号。
+ * @returns 被忽略的子代理建议数量。
  */
-@Remote dismissSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly dismissed: number }>
+@Remote dismissSubagentProposals(agent: Agent, signal: AbortSignal): Promise<{ readonly dismissed: number }>
 
 /**
  * 手动结算当前根会话待处理的子代理提案箱 Outbox。
- * @param agent - 当前选中的活跃根 Agent。
- * @param signal - 请求取消信号。
- * @returns 已提交条目、留存草稿与放弃计数的结算结果。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param signal - 取消调用的中止信号。
+ * @returns 结算提交的记忆、草稿及放弃条目数。
  */
 @Remote settleSubagentProposals( agent: Agent, signal: AbortSignal, ): Promise<{ readonly committed: MemoryRecord[]; readonly drafts: MemoryDraft[]; readonly abstained: number }>
 
 /**
- * 桥接交互实验台 `avenlo/explain-reaction`（顿悟 aha / 困惑 confused）进入学习记忆与 FSRS-6 曲线。
- * @param agent - 当前选中的活跃根 Agent。
- * @param payload - 交互讲解反馈事件类型、主题、标题与补充细节。
- * @param signal - 请求取消信号。
- * @returns 更新的记忆条目 ID（如有）及是否转为待审草稿标记。
+ * 桥接交互实验台 `avenlo/explain-reaction`（顿悟/困惑）进入学习记忆与 FSRS-6。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param payload - 反应类型与概念主题/标题/细节载荷。
+ * @param signal - 取消调用的中止信号。
+ * @returns 已更新记忆 ID（若命中或落盘）及是否进入待审草稿。
  */
 @Remote async recordExplainReaction( agent: Agent, payload: { readonly kind: 'aha' | 'confused'; readonly topic?: string; readonly title?: string; readonly detail?: string }, signal: AbortSignal, ): Promise<{ readonly updatedRecordId?: MemoryId; readonly queuedCue: boolean }>
 
 /**
- * 手动触发后台向量索引预热（供设置页一键预热或配置变更后执行）。
- * @param signal - 请求取消信号。
- * @returns 预热条数与是否跳过的状态。
+ * 手动触发后台向量索引预热。
+ * @param signal - 取消调用的中止信号。
+ * @returns 预热条数与是否跳过。
  */
 @Remote warmVectors(signal: AbortSignal): Promise<{ readonly warmed: number; readonly skipped: boolean }>
 
 /**
- * 会话侧只读记忆健康与抗腐化审计（零模型调用，仅审计当前会话可见范围）。
- * @param agent - 当前选中的活跃根 Agent。
- * @param signal - 请求取消信号。
- * @returns 当前会话可见范围的记忆健康审计报告。
+ * 会话侧只读记忆健康与抗腐化审计。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param signal - 取消调用的中止信号。
+ * @returns 当前会话可见记忆健康报告。
  */
-@Remote async inspectHealth(agent: Agent, signal: AbortSignal): Promise<MemoryHealthReport>
+@Remote inspectHealth(agent: Agent, signal: AbortSignal): Promise<MemoryHealthReport>
 
 /**
- * Owner 全局视角只读记忆健康与抗腐化审计（零模型调用，覆盖全库范围）。
- * @param signal - 请求取消信号。
- * @returns 全库记忆健康审计报告。
+ * Owner 全局视角只读记忆健康与抗腐化审计。
+ * @param signal - 取消调用的中止信号。
+ * @returns 全局记忆健康报告。
  */
-@Remote async inspectOwnerHealth(signal: AbortSignal): Promise<MemoryHealthReport>
+@Remote inspectOwnerHealth(signal: AbortSignal): Promise<MemoryHealthReport>
 
 /**
- * 会话侧执行 Auto-Dream 2.0 安全维护：为重复聚类幂等暂存人工可审阅合并草稿，绝不静默删改记忆。
- * @param agent - 当前选中的活跃根 Agent。
- * @param signal - 请求取消信号。
- * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+ * 会话侧执行 Auto-Dream 2.0 安全维护，幂等暂存可审阅合并草稿。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param signal - 取消调用的中止信号。
+ * @returns 维护健康摘要与暂存草稿列表。
  */
-@Remote async runDreamHygiene(agent: Agent, signal: AbortSignal): Promise<MemoryDreamHygieneResult>
+@Remote runDreamHygiene(agent: Agent, signal: AbortSignal): Promise<MemoryDreamHygieneResult>
 
 /**
- * Owner 全局视角执行 Auto-Dream 2.0 安全维护：为全库重复聚类幂等暂存人工可审阅合并草稿。
- * @param signal - 请求取消信号。
- * @returns 实时健康报告、本次新暂存合并草稿与幂等跳过计数。
+ * Owner 全局视角执行 Auto-Dream 2.0 安全维护。
+ * @param signal - 取消调用的中止信号。
+ * @returns 维护健康摘要与暂存草稿列表。
  */
-@Remote async runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult>
+@Remote runOwnerDreamHygiene(signal: AbortSignal): Promise<MemoryDreamHygieneResult>
 
 /**
- * 读取当前根会话的临时记忆滤镜模式与单条忽略清单（纯内存，不落盘）。
- * @param agent - 当前选中的活跃根 Agent。
- * @param signal - 请求取消信号。
- * @returns 当前会话的临时记忆策略。
+ * 读取当前根会话临时记忆策略。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param signal - 取消调用的中止信号。
+ * @returns 当前会话临时记忆策略。
  */
 @Remote getSessionPolicy(agent: Agent, signal: AbortSignal): Promise<SessionMemoryPolicy>
 
 /**
- * 切换当前根会话的临时记忆滤镜模式（`'full'` 懂我 / `'workspace'` 仅本项目 / `'incognito'` 无痕）。
- * @param agent - 当前选中的活跃根 Agent。
- * @param lens - 目标记忆滤镜模式。
- * @param signal - 请求取消信号。
+ * 切换当前根会话临时记忆滤镜模式。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param lens - 目标临时记忆滤镜模式。
+ * @param signal - 取消调用的中止信号。
  * @returns 更新后的会话临时记忆策略。
  */
 @Remote setSessionLens(agent: Agent, lens: SessionMemoryLens, signal: AbortSignal): Promise<SessionMemoryPolicy>
 
 /**
- * 仅在当前会话临时忽略指定记忆条目（不删除或修改长期记忆库真源）。
- * @param agent - 当前选中的活跃根 Agent。
- * @param id - 需要本会话临时忽略的记忆 ID。
- * @param signal - 请求取消信号。
+ * 在当前会话临时忽略指定记忆条目。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 需临时屏蔽的记忆 ID。
+ * @param signal - 取消调用的中止信号。
  * @returns 更新后的会话临时记忆策略。
  */
 @Remote muteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>
 
 /**
- * 恢复当前会话中被临时忽略的指定记忆条目。
- * @param agent - 当前选中的活跃根 Agent。
- * @param id - 需要恢复的记忆 ID。
- * @param signal - 请求取消信号。
+ * 恢复当前会话中被临时忽略的记忆条目。
+ * @param agent - 当前操作所属的主会话 Agent。
+ * @param id - 需解除屏蔽的记忆 ID。
+ * @param signal - 取消调用的中止信号。
  * @returns 更新后的会话临时记忆策略。
  */
 @Remote unmuteRecordForSession(agent: Agent, id: MemoryId, signal: AbortSignal): Promise<SessionMemoryPolicy>
+
+/**
+ * 列出当前工作区或全局的前瞻性触发提醒。
+ * @param workspaceId - 可选工作区 ID；省略时返回全局可见触发器。
+ * @param signal - 取消调用的中止信号。
+ * @returns 前瞻性触发器列表。
+ */
+@Remote listProspectiveTriggers( workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger[]>
+
+/**
+ * 新增一条前瞻性触发提醒。
+ * @param input - 触发器创建载荷。
+ * @param workspaceId - 可选默认工作区 ID（载荷未显式指定时回填）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 已创建的前瞻性触发器记录。
+ */
+@Remote addProspectiveTrigger( input: CreateProspectiveTriggerInput, workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger>
+
+/**
+ * 将指定前瞻性触发提醒标记为已完成。
+ * @param id - 目标触发器 ID。
+ * @param _workspaceId - 保留兼容参数的工作区 ID（当前忽略）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的触发器记录；不存在时返回 `undefined`。
+ */
+@Remote resolveProspectiveTrigger( id: string, _workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger | undefined>
+
+/**
+ * 推迟指定前瞻性触发提醒至给定时间。
+ * @param id - 目标触发器 ID。
+ * @param snoozeUntil - 推迟目标 ISO 时间字符串。
+ * @param _workspaceId - 保留兼容参数的工作区 ID（当前忽略）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 更新后的触发器记录；不存在时返回 `undefined`。
+ */
+@Remote snoozeProspectiveTrigger( id: string, snoozeUntil: string, _workspaceId: string | undefined, signal: AbortSignal, ): Promise<ProspectiveTrigger | undefined>
+
+/**
+ * 删除指定前瞻性触发提醒。
+ * @param id - 目标触发器 ID。
+ * @param _workspaceId - 保留兼容参数的工作区 ID（当前忽略）。
+ * @param signal - 取消调用的中止信号。
+ * @returns 删除成功时返回 `true`。
+ */
+@Remote removeProspectiveTrigger( id: string, _workspaceId: string | undefined, signal: AbortSignal, ): Promise<boolean>
+
+/**
+ * 忽略指定的信念波及提醒并持久化忽略状态。
+ * @param alertId - 波及提醒 ID。
+ * @param targetRecordId - 可选关联目标记忆 ID。
+ * @param signal - 取消调用的中止信号。
+ * @returns 是否成功记录忽略状态。
+ */
+@Remote dismissRippleAlert( alertId: string, targetRecordId: MemoryId | undefined, signal: AbortSignal, ): Promise<boolean>
+
+/**
+ * 对一对冲突记忆执行 Owner 仲裁处理。
+ * @param olderId - 较早记忆 ID。
+ * @param newerId - 较新记忆 ID。
+ * @param action - 仲裁动作。
+ * @param signal - 取消调用的中止信号。
+ * @returns 冲突仲裁执行结果。
+ */
+@Remote resolveConflictPair( olderId: MemoryId, newerId: MemoryId, action: ConflictArbitrationAction, signal: AbortSignal, ): Promise<ResolveConflictResult>
 ```
 
 Types: [Agent](core.md)
@@ -1342,7 +1865,7 @@ senseForeground?(signal: AbortSignal): Promise<RawForegroundSenseSample | null>
  * @param signal - Cancellation signal bounding the thumbnail probe.
  * @returns Luma thumbnail sample, or `null` when unsupported.
  */
-sampleWatchThumbnail?( request: { readonly target?: string; readonly includeFrame?: boolean }, signal: AbortSignal, ): Promise<RawWatchThumbnailSample | null>
+sampleWatchThumbnail?( request: { readonly target?: string readonly includeFrame?: boolean /** An authorized Skydive verification sample is bound to one window and never returns an image. */ readonly targetWindowHandle?: StableWindowHandle }, signal: AbortSignal, ): Promise<RawWatchThumbnailSample | null>
 
 /**
  * Probe the active window and focused UI Automation element without reading password values
@@ -1352,6 +1875,25 @@ sampleWatchThumbnail?( request: { readonly target?: string; readonly includeFram
  * @returns Sanitized active window and focused element descriptor, or `null` when unsupported.
  */
 probeFocusedElement?( request: { readonly target?: string }, signal: AbortSignal, ): Promise<FocusedElementProbe | null>
+
+/**
+ * Millisecond point-level OS element + parent + focus security probe at physical `(x, y)`
+ * used to mint `point_verified` fast capabilities during cold-start or full-tree timeout.
+ * @param request - Target physical screen coordinate and optional target label.
+ * @param signal - Cancellation signal bounding the probe.
+ * @returns Sanitized point security probe result, or `null` when unsupported.
+ */
+probePointElement?( request: PointSecurityProbeRequest, signal: AbortSignal, ): Promise<PointSecurityProbeResult | null>
+
+/**
+ * Sample a native `128x128` local grayscale ROI around `(x, y)` for localized post-action visual diffing.
+ * @param x - Physical screen X coordinate.
+ * @param y - Physical screen Y coordinate.
+ * @param radius - Optional ROI half-extent in pixels (defaults to `64`).
+ * @param signal - Cancellation signal bounding the capture.
+ * @returns Grayscale ROI sample, or `null` when unsupported.
+ */
+sampleRoiGrayscale?( x: number, y: number, radius?: number, signal?: AbortSignal, ): Promise<RoiGrayscaleSample | null>
 
 /**
  * Release any persistent helper subprocesses or idle timers owned by the backend.
@@ -1421,11 +1963,50 @@ Source: [`packages/avenlo/observation/src/types.ts`](../../packages/avenlo/obser
 Exposes live session consent status, change stream, global observation/control settings, L0 ambient sense toggle, and immediate revocation to the owner's header capsule and settings page.
 
 ```ts cordis-catalog
-/**
- * Drop session tracking metadata once a root session tears down.
- * @param sessionId - Root session identity being torn down.
+/** Drop session tracking metadata once a root session tears down.
+ * @param sessionId - Root session identifier to stop tracking.
  */
 forgetSession(sessionId: SessionId): void
+
+/** Wake active `watch(sessionId)` subscribers after runtime-only status transitions.
+ * @param sessionId - Root session identifier whose status subscribers should wake.
+ */
+notifySessionStatus(sessionId: SessionId): void
+
+/**
+ * Request a physical takeover listener for the whole task, cleanly superseding any stale/idle
+ * takeover slot held by a previous or ended session instead of deadlocking `waitCoDriveReady`.
+ * @param sessionId - Root session requesting desktop control.
+ */
+beginCoDriveSession(sessionId: SessionId): void
+
+/** Synchronously read the active CoDrive takeover lease state for `sessionId` (zero I/O, zero wait).
+ * @param sessionId - Root session identifier whose takeover lease state to inspect.
+ * @returns Lease readiness state, requirement flag, and listener connectivity.
+ */
+getActiveTakeoverLease(sessionId: SessionId): { readonly leaseId?: string readonly armed: boolean readonly required: boolean readonly listenersConnected: boolean }
+
+/** Subscribe to CoDrive takeover lease state changes.
+ * @param listener - Callback receiving the affected root session identifier.
+ * @returns Idempotent unsubscribe callback.
+ */
+subscribeTakeoverChanges(listener: (sessionId: SessionId) => void): () => void
+
+/**
+ * Wait for the desktop to confirm that its input listener is active.
+ * @param sessionId - Root session that owns the requested lease.
+ * @param signal - Cancels the wait when the pending action is withdrawn.
+ * @returns Resolves when the lease is ready or the host requires no desktop bridge.
+ */
+async waitCoDriveReady(sessionId: SessionId, signal: AbortSignal): Promise<void>
+
+/**
+ * Acknowledge installation of the desktop input listener for the current takeover lease.
+ * @param input - Root session and takeover identifiers from the desktop bridge.
+ * @param signal - Cancellation signal for the owner's acknowledgement.
+ * @returns Whether the acknowledgement matches the active, connected lease.
+ */
+@Remote confirmCoDriveLease(input: { readonly sessionId: string; readonly takeoverId: string }, signal: AbortSignal): { armed: boolean }
 
 /**
  * Publish a CoDrive overlay phase transition (`background` / `spotlight` / `paused`) to Ghost Spotlight & Pet HUD subscribers.
@@ -1433,20 +2014,22 @@ forgetSession(sessionId: SessionId): void
  */
 publishCoDriveState(event: CoDriveEvent): void
 
-/**
- * Read the current `observe` and `control` privacy status for a Session.
- * @param sessionId - Target Session identifier.
+/** Release any active or paused CoDrive overlay / `Esc` watch bound to `sessionId` when its turn exits or closes.
+ * @param sessionId - Root session identifier whose CoDrive session is ending.
+ */
+endCoDriveSession(sessionId: SessionId): void
+
+/** Read the current `observe` and `control` privacy status for a Session.
+ * @param sessionId - Target root session identifier.
  * @param signal - Request cancellation signal.
- * @returns Current privacy status snapshot.
+ * @returns Current {@link ObservationUiStatus} snapshot.
  */
 @Remote status(sessionId: string, signal: AbortSignal): ObservationUiStatus
 
-/**
- * Stream real-time `observe` and `control` privacy status updates for a Session.
- * Emits the current status immediately, then pushes each distinct state transition until cancelled.
- * @param sessionId - Target Session identifier.
+/** Stream real-time `observe` and `control` privacy status updates for a Session.
+ * @param sessionId - Target root session identifier.
  * @param signal - Stream cancellation signal.
- * @returns Async iterable of session privacy status frames.
+ * @returns Async iterable of distinct {@link ObservationUiStatus} snapshots.
  */
 @Remote({ mode: 'stream' }) watch(sessionId: string, signal: AbortSignal): AsyncIterable<ObservationUiStatus>
 
@@ -1505,48 +2088,47 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
 @Remote async setFeatureSettings( patch: ObservationFeatureSettingsPatch, signal: AbortSignal, ): Promise<ObservationSettingsView>
 
 /**
- * Immediately revoke all `observe` and `control` grants for a Session, abort any pending prompts,
- * and clear its `avenlo-observation` `pluginState` domain.
- * @param sessionId - Target Session identifier whose permissions are revoked.
+ * Owner-only update for Windows fast-mouse speed profile, default dry-run mode, and corner fail-safe
+ * kill-switch settings, persisted atomically to `$DSH_HOME/avenlo/observation/settings.json` and
+ * broadcast to `watchSettings` subscribers.
+ * @param patch - Partial fast-control settings patch.
  * @param signal - Request cancellation signal.
- * @returns Cleared privacy status snapshot (`active: false`).
+ * @returns Updated {@link ObservationSettingsView}.
+ */
+@Remote async setFastControlSettings( patch: FastControlSettingsPatch, signal: AbortSignal, ): Promise<ObservationSettingsView>
+
+/** Immediately revoke all `observe` and `control` grants for a Session and clear its `pluginState`.
+ * @param sessionId - Target root session identifier.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link ObservationUiStatus} after revocation.
  */
 @Remote revoke(sessionId: string, signal: AbortSignal): Promise<ObservationUiStatus>
 
-/**
- * Owner-only global panic revocation: clear `observe` and `control` permissions across ALL
- * sessions (including background sessions), wipe all `avenlo-observation` `pluginState` domains,
- * zero volatile watch keyframes, and return the refreshed {@link ObservationSettingsView}.
+/** Owner-only global panic revocation clearing all permissions and states across every session.
  * @param signal - Request cancellation signal.
- * @returns Refreshed {@link ObservationSettingsView} with zero active observation/control sessions.
+ * @returns Updated {@link ObservationSettingsView} after global revocation.
  */
 @Remote revokeAllGlobal(signal: AbortSignal): Promise<ObservationSettingsView>
 
-/**
- * Owner-only global panic revocation: clear `observe` and `control` permissions across ALL
- * sessions (including background sessions) and wipe all `avenlo-observation` pluginState domains.
+/** Owner-only global panic revocation across all tracked sessions.
  * @param signal - Request cancellation signal.
- * @returns Completion once every tracked session's grants and states are cleared.
  */
 @Remote revokeAll(signal: AbortSignal): Promise<void>
 
-/**
- * Owner-only stream delivering ephemeral RAM-only R2 confirmation prompts and highlighted PNG previews
- * for `sessionId` to Web UI modals and Desktop Pet HUD.
- * @param sessionId - Target Session identifier.
+/** Owner-only no-op stream retained for client/desktop RPC compatibility (R2 prompts removed).
+ * @param sessionId - Target session identifier.
  * @param signal - Stream cancellation signal.
- * @returns Async iterable of active {@link R2ConfirmationPreview} frames or `null` when idle/cleared.
+ * @returns Async iterable yielding `null`.
  */
 @Remote({ mode: 'stream' }) watchR2Prompt(sessionId: string, signal: AbortSignal): AsyncIterable<R2ConfirmationPreview | null>
 
-/**
- * Owner-only lookup returning an active ephemeral RAM-only R2 confirmation preview by token.
- * @param sessionId - Target Session identifier.
- * @param token - Correlation token embedded in `[r2-preview:<token>]`.
+/** Owner-only lookup retained for client/desktop RPC compatibility (always returns `null`).
+ * @param _sessionId - Unused session identifier retained for RPC compatibility.
+ * @param _token - Unused preview token retained for RPC compatibility.
  * @param signal - Request cancellation signal.
- * @returns Ephemeral {@link R2ConfirmationPreview} or `null` if expired or purged.
+ * @returns Always `null`.
  */
-@Remote getR2Preview(sessionId: string, token: string, signal: AbortSignal): R2ConfirmationPreview | null
+@Remote getR2Preview(_sessionId: string, _token: string, signal: AbortSignal): R2ConfirmationPreview | null
 
 /**
  * Owner-only stream broadcasting CoDrive Spotlight/Pet state transitions (`background` | `spotlight` | `paused`).
@@ -1556,23 +2138,20 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
 @Remote({ mode: 'stream' }) watchCoDrive(signal: AbortSignal): AsyncIterable<CoDriveEvent>
 
 /**
- * Owner-only `< 10 ms` CoDrive hardware takeover interrupt: bumps `controlGeneration++`,
- * aborts pending worker/control execution, invokes modifier key/button release, and pauses Spotlight.
- * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
- * @param signal - Request cancellation signal.
- * @returns Interrupt receipt with elapsed milliseconds and modifier-release status.
+ * Interrupt control and reuse a matching lease-scoped receipt on transport retries.
+ * @param input - Target session, interruption reason, mode and optional lease and request IDs.
+ * @param signal - Cancellation signal for the owner's request.
+ * @returns Interruption status and the independently reported state of native modifier release.
  */
-@Remote async interruptCoDrive( input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' }, signal: AbortSignal, ): Promise<{ readonly interrupted: true; readonly elapsedMs: number; readonly releasedModifiers: boolean }>
+@Remote async interruptCoDrive(input: CoDriveInterruptInput, signal: AbortSignal): Promise<CoDriveInterruptReceipt>
 
 /**
- * Owner-only WS mux stream endpoint for `< 10 ms` CoDrive hardware takeover interrupt:
- * enforces owner principal via `this.control(signal)`, invokes {@link interruptCoDrive},
- * and yields `{ interrupted: true }`.
- * @param input - Optional target session and interrupt reason (`'wm_input' | 'esc' | 'panic'`).
- * @param signal - Stream cancellation signal.
- * @returns Single-frame async iterable confirming `{ interrupted: true }`.
+ * Deliver the same interruption receipt over the multiplexed desktop stream.
+ * @param input - Interruption request with identifiers shared across transport retries.
+ * @param signal - Cancellation signal for the owner's stream.
+ * @returns A single receipt reporting interruption and native modifier release separately.
  */
-@Remote({ mode: 'stream' }) async *coDriveInterruptStream( input: { readonly sessionId?: string; readonly reason?: 'wm_input' | 'esc' | 'panic' }, signal: AbortSignal, ): AsyncIterable<{ readonly interrupted: true }>
+@Remote({ mode: 'stream' }) async *coDriveInterruptStream(input: CoDriveInterruptInput, signal: AbortSignal): AsyncIterable<CoDriveInterruptReceipt>
 
 /**
  * Owner-only idle worker hibernation hook disposing persistent OCR and CUA worker processes
@@ -1581,11 +2160,65 @@ setAmbientEnabledFromPulse(enabled: boolean): DesktopPulseSnapshot | undefined
  * @returns Confirmation object `{ hibernated: true }` once idle workers are disposed.
  */
 @Remote async hibernate(signal: AbortSignal): Promise<{ readonly hibernated: true }>
+
+/**
+ * Owner-only listing of user-confirmed desktop automation skill recipes persisted in {@link DesktopSkillStore}.
+ * @param signal - Request cancellation signal.
+ * @returns Sanitized saved desktop skill recipes sorted deterministically.
+ */
+@Remote async listDesktopSkills(signal: AbortSignal): Promise<readonly DesktopSkillRecipeView[]>
+
+/**
+ * Owner-only inspection of one saved desktop automation skill recipe by identifier.
+ * @param skillId - Target desktop skill recipe identifier.
+ * @param signal - Request cancellation signal.
+ * @returns Sanitized recipe when found, or `null` when absent.
+ */
+@Remote async getDesktopSkill(skillId: string, signal: AbortSignal): Promise<DesktopSkillRecipeView | null>
+
+/**
+ * Owner-only deletion of one saved desktop automation skill recipe by identifier.
+ * @param skillId - Target desktop skill recipe identifier to delete.
+ * @param signal - Request cancellation signal.
+ * @returns Deletion confirmation `{ deleted, skillId }`.
+ */
+@Remote async deleteDesktopSkill(skillId: string, signal: AbortSignal): Promise<{ readonly deleted: boolean; readonly skillId: string }>
 ```
 
 Types: [SessionId](core.md)
 
 Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/observation/src/remote.ts)
+
+<a id="ctxavenlooutputbudget--outputbudgetservice"></a>
+
+### `ctx.avenloOutputBudget` — `OutputBudgetService`
+
+提供给客户端、观测端与测试消费的轻量预算池服务契约。
+
+```ts cordis-catalog
+/**
+ * 查询指定根会话或已挂载子会话所属预算池的只读快照。
+ * @param sessionId - 根会话或子会话标识。
+ * @returns 对应的预算池只读快照；未绑定预算池时返回 `undefined`。
+ */
+getSnapshot(sessionId: string): OutputBudgetPoolSnapshot | undefined
+
+/**
+ * 订阅预算池状态变更事件。
+ * @param listener - 状态变更回调。
+ * @returns 幂等退订函数。
+ */
+subscribe(listener: OutputBudgetListener): () => void
+
+/**
+ * 清理指定根会话的预算池及其挂载映射。
+ * @param rootSessionId - 根会话标识。
+ * @returns 是否确实存在并移除了对应预算池。
+ */
+clearPool(rootSessionId: string): boolean
+```
+
+Source: [`packages/avenlo/companion/src/output-budget-pool.ts`](../../packages/avenlo/companion/src/output-budget-pool.ts)
 
 <a id="ctxavenlopetui--petuiremote"></a>
 
@@ -1602,10 +2235,10 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
 @Remote async listTodos(signal: AbortSignal): Promise<TodoRecord[]>
 
 /**
- * 跨源聚合「今日简报」待兑现条目（个人待办 + 搭子承诺 + 记忆约定），已完成待办自动过滤并按紧急度去重排序。
- * @param request 可选会话身份与返回条数上限（1..10，默认 6）。
- * @param signal 当前界面请求取消信号。
- * @returns 去重后的今日待兑现条目列表，附带一键勾选所需的原始主键与版本号。
+ * 汇总当前桌宠待办、搭子约定与记忆约定的每日简报条目。
+ * @param request - 可选会话过滤标识与最大条目数上限。
+ * @param signal - 当前界面请求取消信号。
+ * @returns 统一排序后的只读每日简报条目列表。
  */
 @Remote async getDailyBriefing( request: { readonly sessionId?: string; readonly maxItems?: number } | undefined, signal: AbortSignal, ): Promise<readonly DailyBriefingItem[]>
 
@@ -1638,9 +2271,9 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
 
 /**
  * 争抢当前版本的有限期提醒租约。
- * @param version 待办身份与版本。
- * @param durationMs 租约时长。
- * @param signal 当前界面请求取消信号。
+ * @param version - 待办身份与版本。
+ * @param durationMs - 租约时长。
+ * @param signal - 当前界面请求取消信号。
  * @returns 租约；已有其他租约时为 null。
  */
 @Remote async acquireTodoReminder(version: ReminderVersion, durationMs: number, signal: AbortSignal): Promise<ReminderLease | null>
@@ -1977,6 +2610,14 @@ Source: [`packages/avenlo/observation/src/remote.ts`](../../packages/avenlo/obse
 @Remote async previewOrganizeFiles( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<readonly PetOrganizePreviewItem[]>
 
 /**
+ * Build a structured R1 exact-undo preview plan without creating folders or moving files on disk.
+ * @param request - Target pet identifier, candidate absolute paths, and optional warehouse or rule overrides.
+ * @param signal - Request cancellation signal.
+ * @returns Structured dry-run file organization preview plan.
+ */
+@Remote async previewOrganizePlan( request: { petId?: string; paths: readonly string[]; warehouseDir?: string; rules?: PetOrganizeUserRules }, signal: AbortSignal, ): Promise<FileOrganizePreviewPlan>
+
+/**
  * Move an organized ledger entry to another category folder without losing the original source path.
  * @param request - Ledger entry identifier, target category, and optional pet/warehouse overrides.
  * @param signal - Request cancellation signal.
@@ -2141,82 +2782,231 @@ Projects only the current root's protection data and routes release through exis
 
 ```ts cordis-catalog
 /**
- * Stream the committed practice boundary for an open root Session.
- * @param sessionId - Exact root Session selected by the owner.
- * @param signal - Subscription cancellation signal.
- * @returns Initial state and subsequent committed updates until cancellation.
+ * Subscribe to protection status updates for an open root Session.
+ * @param sessionId - Target open root Session identifier.
+ * @param signal - Stream cancellation signal.
+ * @returns Async iterable yielding the initial and updated {@link PracticeUiStatus} snapshots.
  */
 @Remote({ mode: 'stream' }) async *watchStatus(sessionId: string, signal: AbortSignal): AsyncIterable<PracticeUiStatus>
 
 /**
- * Activate or tighten the visible root Session's protection directly from the owner UI.
- * Initial activation does not require a model turn; relaxing an active boundary still
- * goes through the controller's existing user-confirmation path.
- * @param sessionId - Exact live root Session selected by the owner.
- * @param protectedGlobs - Selected workspace directories, relative files, or relative globs the user keeps for themself.
- * @param allowGlobs - Optional workspace-relative paths or globs AI may still edit.
- * @param signal - Request and confirmation cancellation signal.
- * @returns The committed protection status.
+ * Enable or update practice path protection rules for a live root Session.
+ * @param sessionId - Target live root Session identifier.
+ * @param protectedGlobs - Workspace-relative paths or glob patterns to protect.
+ * @param allowGlobs - Optional explicit allowlist globs exempted from protection.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link PracticeUiStatus} snapshot.
  */
 @Remote async protect( sessionId: string, protectedGlobs: string[], allowGlobs: string[] | undefined, signal: AbortSignal, ): Promise<PracticeUiStatus>
 
 /**
- * Ask the owner to confirm release of the exact visible active boundary.
- * @param sessionId - Exact live root Session selected by the owner.
- * @param expectedUpdatedAt - Protection version shown in the header before clicking release.
- * @param signal - Request and confirmation cancellation signal.
- * @returns The committed status after user confirmation.
+ * Clear practice protection after the standard release check matching `expectedUpdatedAt`.
+ * @param sessionId - Target live root Session identifier.
+ * @param expectedUpdatedAt - Optimistic concurrency timestamp shown in the owner UI.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link PracticeUiStatus} snapshot.
  */
 @Remote async clear(sessionId: string, expectedUpdatedAt: string, signal: AbortSignal): Promise<PracticeUiStatus>
 
 /**
- * Directly release the visible active boundary on an explicit owner-UI click without a second prompt.
- * @param sessionId - Exact live root Session selected by the owner.
- * @param expectedUpdatedAt - Protection version currently displayed in the owner UI.
- * @param signal - Cancellation signal.
- * @returns The committed `'free'` protection status.
+ * Directly clear practice protection from the owner UI matching `expectedUpdatedAt`.
+ * @param sessionId - Target live root Session identifier.
+ * @param expectedUpdatedAt - Optimistic concurrency timestamp shown in the owner UI.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link PracticeUiStatus} snapshot.
  */
 @Remote async clearDirect(sessionId: string, expectedUpdatedAt: string, signal: AbortSignal): Promise<PracticeUiStatus>
 
 /**
- * Allow one normalized workspace path or glob for AI edits while preserving active core protection.
- * @param sessionId - Exact live root Session selected by the owner.
- * @param pathOrGlob - Workspace-relative file, folder, or glob to permit.
- * @param expectedUpdatedAt - Protection version currently displayed in the owner UI.
- * @param signal - Cancellation signal.
- * @returns The updated committed protection status.
+ * Add a workspace-relative allowlist path or glob under the active protection boundary.
+ * @param sessionId - Target live root Session identifier.
+ * @param pathOrGlob - Workspace-relative file, directory, or glob rule to allow.
+ * @param expectedUpdatedAt - Optimistic concurrency timestamp shown in the owner UI.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link PracticeUiStatus} snapshot.
  */
 @Remote async grantAllowPath( sessionId: string, pathOrGlob: string, expectedUpdatedAt: string, signal: AbortSignal, ): Promise<PracticeUiStatus>
 
 /**
- * Inspect collaboration slots (`AVENLO:HUMAN-*`, `AVENLO:AI-*`, `TODO(human)`) in one workspace file.
- * @param sessionId - Exact live root Session selected by the owner.
- * @param filePath - Relative path inside the Session workspace.
- * @param signal - Cancellation signal.
- * @returns Parsed slot summary for UI or diagnostics.
+ * Inspect collaboration slot markers inside one regular workspace file.
+ * @param sessionId - Target open root Session identifier.
+ * @param filePath - Workspace-relative path of the file to inspect.
+ * @param signal - Request cancellation signal.
+ * @returns Slot inspection summary for the requested file.
  */
 @Remote async inspectSlots(sessionId: string, filePath: string, signal: AbortSignal): Promise<SlotInspectionSummary>
 
 /**
- * Immediately revoke any active temporary AI turn lease on the root Session while keeping
- * the current `'protected-core'` boundary intact.
- * @param sessionId - Exact live root Session selected by the owner.
- * @param signal - Cancellation signal.
- * @returns Updated practice protection status with `turnLease` cleared.
+ * Revoke any active turn-scoped write lease for the live root Session.
+ * @param sessionId - Target live root Session identifier.
+ * @param signal - Request cancellation signal.
+ * @returns Updated {@link PracticeUiStatus} snapshot.
  */
 @Remote async revokeTurnLease(sessionId: string, signal: AbortSignal): Promise<PracticeUiStatus>
 
 /**
- * Scan protected workspace files for pending human collaboration slots (`TODO(human)` and
- * `AVENLO:HUMAN-*`) within strict file-count and byte bounds.
- * @param sessionId - Exact live root Session selected by the owner.
- * @param signal - Cancellation signal.
- * @returns Sorted list of protected files containing pending human slots or malformed markers.
+ * Scan protected workspace files for human-owned or malformed collaboration slot markers.
+ * @param sessionId - Target open root Session identifier.
+ * @param signal - Request cancellation signal.
+ * @returns Sorted summaries of protected files containing human or malformed slots.
  */
 @Remote async listProtectedSlots(sessionId: string, signal: AbortSignal): Promise<SlotInspectionSummary[]>
 ```
 
 Source: [`packages/avenlo/practice/src/remote.ts`](../../packages/avenlo/practice/src/remote.ts)
+
+<a id="ctxavenloqqui--qqcompanionuiservice"></a>
+
+### `ctx.avenloQqUi` — `QqCompanionUiService`
+
+Typert `@Remote` Host service exposing `avenloQq` endpoints exclusively to `owner` principals.
+
+```ts cordis-catalog
+/** Read the masked QQ companion overview and active budgets.
+ * @returns Masked overview RPC result.
+ */
+@Remote async getOverview(): Promise<RpcResult<QqCompanionUiOverview, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Commit CAS-checked QQ gateway, voice, and surf settings.
+ * @param input - Settings save request.
+ * @returns Updated overview.
+ */
+@Remote async saveSettings( input: QqSettingsSaveRequest, ): Promise<RpcResult<QqCompanionUiOverview, 'REVISION_CONFLICT' | 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Synthesize a 24 kHz WAV audition clip.
+ * @param input - Voice audition params.
+ * @returns Base64 WAV audio result.
+ */
+@Remote async auditionVoice( input: QqVoiceAuditionInput, ): Promise<RpcResult<{ durationMs: number; mimeType: 'audio/wav'; audioBase64: string }, 'VALIDATION_ERROR' | 'MISSING_API_KEY' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** List stored stickers.
+ * @param filter - Optional sticker filter.
+ * @returns Filtered sticker records.
+ */
+@Remote async listStickers(filter?: QqStickerFilter): Promise<RpcResult<QqStickerRecord[], 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Validate and store a manually uploaded sticker image.
+ * @param input - Uploaded sticker filename, base64 payload, and optional metadata.
+ * @returns Stored sticker record with optional inline preview data URL.
+ */
+@Remote async uploadSticker( input: QqStickerUploadInput, ): Promise<RpcResult<QqStickerRecord, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Update one sticker.
+ * @param id - Sticker id.
+ * @param patch - Fields to update.
+ * @returns Updated sticker record.
+ */
+@Remote async updateSticker(id: string, patch: QqStickerPatchInput): Promise<RpcResult<QqStickerRecord, 'NOT_FOUND' | 'VALIDATION_ERROR' | 'UNAUTHORIZED'>>
+
+/** Delete one sticker.
+ * @param id - Sticker id.
+ * @returns Deleted id receipt.
+ */
+@Remote async deleteSticker(id: string): Promise<RpcResult<{ deletedId: string }, 'NOT_FOUND' | 'UNAUTHORIZED'>>
+
+/** List recent idle video surfing diary rows and isolated social peer profiles.
+ * @returns Surf ledger and peer list.
+ */
+@Remote async listSurfAndSocialLedger(): Promise<RpcResult<{ surfItems: QqSurfItem[]; peerProfiles: QqPeerProfile[] }, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Clear one isolated social scope.
+ * @param scopeKey - Isolated social scope key.
+ * @returns Cleared scope receipt.
+ */
+@Remote async clearSocialScope(scopeKey: string): Promise<RpcResult<{ clearedScopeKey: string; remainingPeers: number }, 'FORBIDDEN_SCOPE' | 'NOT_FOUND' | 'UNAUTHORIZED'>>
+
+/** Engage the `< 10 ms` outbound QQ panic-silent latch.
+ * @returns Panic-silent receipt.
+ */
+@Remote async triggerPanicSilent(): Promise<RpcResult<QqPanicSilentReceipt, 'UNAUTHORIZED'>>
+
+/** Read the masked QQ NapCat provisioning and Bilibili QR login state.
+ * @returns Masked login state RPC result.
+ */
+@Remote async getLoginState(): Promise<RpcResult<QqLoginStateSnapshot, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Perform an owner-authorized QQ NapCat or Bilibili QR login action.
+ * @param input - Login action request payload.
+ * @returns Updated login state RPC result.
+ */
+@Remote async performLoginAction( input: QqLoginActionInput, ): Promise<RpcResult<QqLoginStateSnapshot, 'SAFETY_REQUIRED' | 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Import a local NapCat `.zip` package or already-extracted NapCat directory into managed storage.
+ * @param input - Local source path request payload.
+ * @returns Updated login state RPC result.
+ */
+@Remote async importLocalNapCat( input: QqLocalNapCatImportInput, ): Promise<RpcResult<QqLoginStateSnapshot, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Trigger one read-only Bilibili or Douyin surf check immediately and return the updated surf status.
+ * @param input - Optional target platform (`auto`, `bilibili`, or `douyin`).
+ * @returns Manual surf trigger result.
+ */
+@Remote async triggerSurfNow( input?: QqSurfTriggerInput, ): Promise<RpcResult<QqSurfTriggerResult, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** List synced friends, groups, and recent QQ conversations.
+ * @returns Conversation summary list RPC result.
+ */
+@Remote async listConversations(): Promise<RpcResult<QqConversationSummary[], 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** List stored chat messages for a QQ conversation scope.
+ * @param input - Conversation scope key and optional message limit.
+ * @returns Stored chat message items RPC result.
+ */
+@Remote async listMessages( input: { scopeKey: string; limit?: number }, ): Promise<RpcResult<QqChatMessageItem[], 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Sync friends and groups from the connected OneBot v11 gateway.
+ * @returns Contact sync counts RPC result.
+ */
+@Remote async syncContacts(): Promise<RpcResult<QqContactSyncResult, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Send a manual QQ message to a friend or group.
+ * @param input - Target conversation type, recipient id, and message text.
+ * @returns Manual send receipt RPC result.
+ */
+@Remote async sendManualMessage( input: { targetType: 'private' | 'group'; targetId: string; text: string }, ): Promise<RpcResult<QqManualSendReceipt, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Update contact or group trust status (`known`, `allowlisted`, or `blocked`).
+ * @param input - Target scope key and desired trust status.
+ * @returns Updated scope key and trust status RPC result.
+ */
+@Remote async setContactTrust( input: { scopeKey: string; trustStatus: QqContactTrustStatus }, ): Promise<RpcResult<{ scopeKey: string; trustStatus: QqContactTrustStatus }, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Push a test nudge message to the verified owner QQ DM.
+ * @param input - Optional custom nudge text payload.
+ * @returns Test push receipt RPC result.
+ */
+@Remote async pushTestNudge( input?: { text?: string }, ): Promise<RpcResult<QqTestPushReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Trigger a manual proactive reachout message to the verified owner QQ DM.
+ * @returns Proactive reachout receipt RPC result.
+ */
+@Remote async triggerProactiveReachoutNow(): Promise<RpcResult<QqProactiveReachoutReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** List learned QQ memories and social impressions across active scopes.
+ * @param input - Optional memory query filter payload.
+ * @returns Learned QQ memory items RPC result.
+ */
+@Remote async listQqMemories( input?: QqListMemoriesInput, ): Promise<RpcResult<readonly QqLearnedMemoryItem[], 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Delete one QQ learned memory row and invalidate any linked desktop Memory Book row.
+ * @param input - Target memory deletion request payload.
+ * @returns Deletion outcome RPC result.
+ */
+@Remote async deleteQqMemory( input: QqDeleteMemoryInput, ): Promise<RpcResult<{ readonly deleted: boolean }, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Distill concise memories or social impressions from recent QQ chat messages in one scope.
+ * @param input - Scope and extraction options payload.
+ * @returns Memory extraction result RPC result.
+ */
+@Remote async extractQqMemoriesNow( input: QqExtractMemoriesInput, ): Promise<RpcResult<QqExtractMemoriesResult, 'VALIDATION_ERROR' | 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+
+/** Cancel an in-flight QQ-triggered desktop Agent task initiated by the verified owner.
+ * @returns Cancellation receipt RPC result.
+ */
+@Remote async cancelOwnerAgentTask(): Promise<RpcResult<QqOwnerAgentCancelReceipt, 'UNAVAILABLE' | 'UNAUTHORIZED'>>
+```
+
+Source: [`packages/avenlo/qq/src/remote.ts`](../../packages/avenlo/qq/src/remote.ts)
 
 <a id="avenlo-events"></a>
 
@@ -2355,7 +3145,7 @@ Broadcast when workspace or global knowledge-base revision advances.
  * @param payload - Read-only knowledge revision metadata.
  * @mode emit
  */
-'avenlo/knowledge-revision-changed'(payload: { readonly workspaceId?: string readonly libraryId?: string readonly reason: string }): void
+'avenlo/knowledge-revision-changed'(payload: { readonly workspaceId?: string; readonly libraryId?: string; readonly reason: string }): void
 ```
 
 Source: [`packages/avenlo/practice/src/mandate.ts`](../../packages/avenlo/practice/src/mandate.ts)
@@ -2382,19 +3172,35 @@ Source: [`packages/avenlo/companion/src/index.ts`](../../packages/avenlo/compani
 
 #### `avenlo/memory-changed` — emit
 
-Notify live consumers (such as active voice sessions and companion PersonaTree) when committed memories are forgotten, corrected, undone, or reverted.
+A memory correction, removal or rollback was committed. Listeners can invalidate stale views.
 
 ```ts cordis-catalog
 /**
- * Notify live consumers (such as active voice sessions and companion PersonaTree)
- * when committed memories are forgotten, corrected, undone, or reverted.
- * @param detail - Discriminated kind and optional affected memory IDs of the committed memory invalidation or replacement.
+ * A memory correction, removal or rollback was committed. Listeners can invalidate stale views.
  * @mode emit
+ * @param detail - Operation and affected memory IDs when available.
  */
 'avenlo/memory-changed'(detail: { readonly kind: 'forget' | 'correct' | 'undo' | 'revert' readonly affectedIds?: readonly MemoryId[] }): void
 ```
 
 Source: [`packages/avenlo/memory/src/index.ts`](../../packages/avenlo/memory/src/index.ts)
+
+<a id="avenlomemory-changed--emit"></a>
+
+#### `avenlo/memory-changed` — emit
+
+记忆库更正、遗忘或撤销通知，用于清理桌宠自由聊缓存中的已遗忘条目。
+
+```ts cordis-catalog
+/**
+ * 记忆库更正、遗忘或撤销通知，用于清理桌宠自由聊缓存中的已遗忘条目。
+ * @mode emit
+ * @param detail - 变更类型摘要。
+ */
+'avenlo/memory-changed'(detail: { readonly kind: string; readonly affectedIds?: readonly string[] }): void
+```
+
+Source: [`packages/avenlo/pet/src/service-contracts.ts`](../../packages/avenlo/pet/src/service-contracts.ts)
 
 <a id="avenlomemory-changed--emit"></a>
 
@@ -2408,7 +3214,7 @@ Source: [`packages/avenlo/memory/src/index.ts`](../../packages/avenlo/memory/src
  * @mode emit
  * @param detail - 变更类型摘要。
  */
-'avenlo/memory-changed'(detail: { readonly kind: string }): void
+'avenlo/memory-changed'(detail: { readonly kind: string; readonly affectedIds?: readonly string[] }): void
 ```
 
 Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/index.ts)
@@ -2417,13 +3223,31 @@ Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/i
 
 #### `avenlo/memory-updated` — emit
 
-Notify live consumers when committed memories or ordering preferences are newly added or approved.
+Listen for committed objective memory additions/approvals/preferences from `avenlo-memory` to synchronize cross-surface turn counters (including bridged QQ owner messages).
 
 ```ts cordis-catalog
 /**
- * Notify live consumers when committed memories or ordering preferences are newly added or approved.
- * @param detail - Discriminated kind of the committed memory addition, draft approval, or preference update.
+ * Listen for committed objective memory additions/approvals/preferences from `avenlo-memory`
+ * to synchronize cross-surface turn counters (including bridged QQ owner messages).
+ * @param detail - Memory update category.
  * @mode emit
+ */
+'avenlo/memory-updated'(detail: { readonly kind: 'remember' | 'approve' | 'preference' }): void
+```
+
+Source: [`packages/avenlo/companion/src/cross-surface-growth.ts`](../../packages/avenlo/companion/src/cross-surface-growth.ts)
+
+<a id="avenlomemory-updated--emit"></a>
+
+#### `avenlo/memory-updated` — emit
+
+A memory write, approval or preference change was committed.
+
+```ts cordis-catalog
+/**
+ * A memory write, approval or preference change was committed.
+ * @mode emit
+ * @param detail - Kind of update that prompted the refresh.
  */
 'avenlo/memory-updated'(detail: { readonly kind: 'remember' | 'approve' | 'preference' }): void
 ```
@@ -2469,15 +3293,15 @@ Source: [`packages/avenlo/observation/src/index.ts`](../../packages/avenlo/obser
 
 #### `avenlo/observation-consent-changed` — emit
 
-Broadcast when a Session's computer-observation consent changes.
+Desktop observation or control consent changed.
 
 ```ts cordis-catalog
 /**
- * Broadcast when a Session's computer-observation consent changes.
- * @param payload - Read-only observation consent metadata.
+ * Desktop observation or control consent changed.
  * @mode emit
+ * @param payload - Session, current control generation and change reason.
  */
-'avenlo/observation-consent-changed'(payload: { readonly sessionId: string readonly controlGeneration: number readonly reason: string }): void
+'avenlo/observation-consent-changed'(payload: { readonly sessionId: string; readonly controlGeneration: number; readonly reason: string }): void
 ```
 
 Source: [`packages/avenlo/practice/src/mandate.ts`](../../packages/avenlo/practice/src/mandate.ts)
@@ -2571,15 +3395,13 @@ Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/i
 
 #### `avenlo/pedagogy-transfer-check` — emit
 
-Read-only pedagogy transfer-check signal emitted by `avenlo-practice` when `'protected-core'` verification settles; consumed fail-closed to stage reviewable study drafts without mutating active memories directly.
+A practice verification produced a transfer assessment for review.
 
 ```ts cordis-catalog
 /**
- * Read-only pedagogy transfer-check signal emitted by `avenlo-practice` when `'protected-core'`
- * verification settles; consumed fail-closed to stage reviewable study drafts without mutating
- * active memories directly.
- * @param payload - Read-only transfer-check settlement event.
+ * A practice verification produced a transfer assessment for review.
  * @mode emit
+ * @param payload - Verification outcome, assistance history and suggested review rating.
  */
 'avenlo/pedagogy-transfer-check'(payload: PedagogyTransferCheckInput): void
 ```
@@ -2639,6 +3461,23 @@ Broadcast structured verification results after a whitelisted test run settles u
 ```
 
 Source: [`packages/avenlo/practice/src/index.ts`](../../packages/avenlo/practice/src/index.ts)
+
+<a id="avenlopromise-fulfilled--emit"></a>
+
+#### `avenlo/promise-fulfilled` — emit
+
+Broadcast once when a companion promise transitions from a non-done state to `done`.
+
+```ts cordis-catalog
+/**
+ * Broadcast once when a companion promise transitions from a non-done state to `done`.
+ * @param info - Fulfilled promise identifier, source, text, and settlement timestamp.
+ * @mode emit
+ */
+'avenlo/promise-fulfilled'(info: { readonly id: string readonly source: string readonly text: string readonly settledAt: number }): void
+```
+
+Source: [`packages/avenlo/companion/src/index.ts`](../../packages/avenlo/companion/src/index.ts)
 
 <a id="avenlosilent-changed--emit"></a>
 
@@ -2721,6 +3560,74 @@ Source: [`packages/avenlo/practice/src/mandate.ts`](../../packages/avenlo/practi
  * @param silent - 为 `true` 时立即中止在途提醒播报并静默排空中的活跃通话音频。
  */
 'avenlo/silent-changed'(silent: boolean): void
+```
+
+Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/index.ts)
+
+<a id="avenloskydive-input-ack--emit"></a>
+
+#### `avenlo/skydive-input-ack` — emit
+
+The first foreground input in a Skydive tool call was acknowledged by the backend.
+
+```ts cordis-catalog
+/**
+ * The first foreground input in a Skydive tool call was acknowledged by the backend.
+ * @mode emit
+ * @param payload - In-process correlation only. No coordinates, text or window data.
+ */
+'avenlo/skydive-input-ack'(payload: { readonly sessionId: string readonly callId: string readonly requestId?: string readonly source?: 'voice-reflex' | 'omni' | 'model-tool' readonly at: number readonly timings?: SkydiveDispatchTimings }): void
+```
+
+Source: [`packages/avenlo/observation/src/index.ts`](../../packages/avenlo/observation/src/index.ts)
+
+<a id="avenloskydive-input-ack--emit"></a>
+
+#### `avenlo/skydive-input-ack` — emit
+
+First backend-confirmed input for a foreground Skydive tool call.
+
+```ts cordis-catalog
+/**
+ * First backend-confirmed input for a foreground Skydive tool call.
+ * @mode emit
+ * @param payload - Process-local correlation and timestamp only.
+ */
+'avenlo/skydive-input-ack'(payload: { readonly sessionId: string readonly callId: string readonly requestId?: string readonly at: number readonly timings?: { readonly fast_dispatch_received_at: number readonly capability_check_start_at: number readonly capability_check_end_at: number readonly native_dispatch_start_at?: number readonly native_input_ack_at?: number readonly verification_start_at?: number readonly verification_done_at?: number } }): void
+```
+
+Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/index.ts)
+
+<a id="avenloskydive-trace--emit"></a>
+
+#### `avenlo/skydive-trace` — emit
+
+Structured desensitized Skydive trace event persisted to JSONL under `$DSH_HOME/logs/skydive-trace/`.
+
+```ts cordis-catalog
+/**
+ * Structured desensitized Skydive trace event persisted to JSONL under `$DSH_HOME/logs/skydive-trace/`.
+ * @mode emit
+ * @param payload - Desensitized lifecycle timing, route, focus, and verification metadata.
+ */
+'avenlo/skydive-trace'(payload: SkydiveTraceEvent): void
+```
+
+Source: [`packages/avenlo/observation/src/index.ts`](../../packages/avenlo/observation/src/index.ts)
+
+<a id="avenloskydive-trace--emit"></a>
+
+#### `avenlo/skydive-trace` — emit
+
+Structured desensitized Skydive trace event persisted by `avenlo-observation`.
+
+```ts cordis-catalog
+/**
+ * Structured desensitized Skydive trace event persisted by `avenlo-observation`.
+ * @mode emit
+ * @param payload - Lifecycle timing, route, focus, and verification metadata.
+ */
+'avenlo/skydive-trace'(payload: import('./voice-trace-tracker.js').VoiceSkydiveTraceEvent): void
 ```
 
 Source: [`packages/avenlo/voice/src/index.ts`](../../packages/avenlo/voice/src/index.ts)

@@ -314,6 +314,11 @@ flowchart LR
   svc_avenloObservationExtensions["ctx.avenloObservationExtensions<br/>Avenlo observation extension registry"]
   svc_avenloObservationUi["ctx.avenloObservationUi<br/>Avenlo observation UI remote"]
   svc_avenloPracticeUi["ctx.avenloPracticeUi<br/>Avenlo practice UI remote"]
+  svc_avenloAttentionArbiter["ctx.avenloAttentionArbiter<br/>Avenlo attention arbiter"]
+  pkg_avenlo_qq["avenlo-qq"]
+  svc_avenloCoreDb["ctx.avenloCoreDb<br/>Avenlo shared SQLite core database"]
+  svc_avenloOutputBudget["ctx.avenloOutputBudget<br/>Avenlo output budget pool"]
+  svc_avenloQqUi["ctx.avenloQqUi<br/>Avenlo QQ companion UI remote"]
   pkg_plugin_state["plugin-state"]
   svc_pluginState["ctx.pluginState<br/>Plugin state domains"]
   pkg_avenlo_graph["avenlo-graph"]
@@ -337,9 +342,12 @@ flowchart LR
   pkg_attachment --> svc_attachments
   pkg_attachment_local --> svc_attachments
   pkg_authorization --> svc_authorization
+  pkg_avenlo_companion --> svc_avenloAttentionArbiter
   pkg_avenlo_companion --> svc_avenloAttentionGate
   pkg_avenlo_companion --> svc_avenloCompanionUi
+  pkg_avenlo_companion --> svc_avenloOutputBudget
   pkg_avenlo_knowledge --> svc_avenloKnowledgeUi
+  pkg_avenlo_memory --> svc_avenloCoreDb
   pkg_avenlo_memory --> svc_avenloMemoryConsolidate
   pkg_avenlo_memory --> svc_avenloMemoryDigest
   pkg_avenlo_memory --> svc_avenloMemoryUi
@@ -349,6 +357,7 @@ flowchart LR
   pkg_avenlo_observation --> svc_avenloObservationUi
   pkg_avenlo_pet --> svc_avenloPetUi
   pkg_avenlo_practice --> svc_avenloPracticeUi
+  pkg_avenlo_qq --> svc_avenloQqUi
   pkg_bash_local --> svc_shell
   pkg_bash_sandbox --> svc_shell
   pkg_browser_use --> svc_browserUse
@@ -503,8 +512,14 @@ flowchart LR
   svc_attachments --> pkg_llm_pi_ai
   svc_attachments --> pkg_tool_fs
   svc_authorization --> pkg_llm_pi_ai
+  svc_avenloAttentionArbiter --> pkg_avenlo_pet
+  svc_avenloAttentionArbiter --> pkg_avenlo_qq
+  svc_avenloAttentionArbiter --> pkg_avenlo_voice
   svc_avenloAttentionGate --> pkg_avenlo_pet
   svc_avenloAttentionGate --> pkg_avenlo_practice
+  svc_avenloCoreDb --> pkg_avenlo_companion
+  svc_avenloCoreDb --> pkg_avenlo_pet
+  svc_avenloCoreDb --> pkg_avenlo_qq
   svc_avenloDesktopPulse --> pkg_avenlo_companion
   svc_avenloDesktopPulse --> pkg_avenlo_pet
   svc_avenloDesktopPulse --> pkg_avenlo_voice
@@ -516,6 +531,9 @@ flowchart LR
   svc_avenloMemoryDigest --> pkg_client_ui_avenlo_memory
   svc_avenloObservationBackend --> pkg_avenlo_observation
   svc_avenloObservationExtensions --> pkg_avenlo_observation
+  svc_avenloOutputBudget --> pkg_avenlo_memory
+  svc_avenloOutputBudget --> pkg_avenlo_pet
+  svc_avenloOutputBudget --> pkg_avenlo_qq
   svc_browserUse --> pkg_experimental_browser_use_chrome_devtools_mcp
   svc_browserUse --> pkg_experimental_browser_use_playwright_mcp
   svc_browserUse --> pkg_experimental_browser_use_stagehand_native
@@ -777,6 +795,10 @@ flowchart LR
 | `ctx.avenloObservationExtensions` | `seam` | [`avenlo-observation`](../packages/avenlo/observation) | - | [`avenlo-observation`](../packages/avenlo/observation) | - | Host capability registry for plugging OCR, browser lane, vision grounder, L1 connector, platform adapter, and desktop skill store providers. |
 | `ctx.avenloObservationUi` | `core` | [`avenlo-observation`](../packages/avenlo/observation) | - | - | - | Host UI service for per-session computer observation and control privacy indicators and instant revocation; the package README owns the contract. |
 | `ctx.avenloPracticeUi` | `core` | [`avenlo-practice`](../packages/avenlo/practice) | - | - | - | Owner-only Host UI service that streams the open root Session practice boundary and confirms release of the visible version through the Practice controller. |
+| `ctx.avenloAttentionArbiter` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-qq`](../packages/avenlo/qq), [`avenlo-voice`](../packages/avenlo/voice) | - | Cross-surface focus, ambient budget, proactive delivery routing, and background LLM permit arbiter; the package README owns the contract. |
+| `ctx.avenloCoreDb` | `core` | [`avenlo-memory`](../packages/avenlo/memory) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-qq`](../packages/avenlo/qq) | - | Shared WAL SQLite connection port (`avenlo-core.sqlite`) with monotonic local write sequence and cross-domain change notifications; the package README owns the contract. |
+| `ctx.avenloOutputBudget` | `core` | [`avenlo-companion`](../packages/avenlo/companion) | - | [`avenlo-memory`](../packages/avenlo/memory), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-qq`](../packages/avenlo/qq) | - | Shared token-budget pool accounting and subscription surface for background companion generation; the package README owns the contract. |
+| `ctx.avenloQqUi` | `core` | [`avenlo-qq`](../packages/avenlo/qq) | - | - | - | Owner-only Host UI service managing OneBot v11 login, contacts, scoped memories, voice audition, borderless stickers, idle video surfing, and owner agent work; the package README owns the contract. |
 | `ctx.pluginState` | `core` | [`plugin-state`](../packages/core/plugin-state) | - | [`avenlo-companion`](../packages/avenlo/companion), [`avenlo-graph`](../packages/avenlo/graph), [`avenlo-observation`](../packages/avenlo/observation), [`avenlo-pet`](../packages/avenlo/pet), [`avenlo-practice`](../packages/avenlo/practice), [`avenlo-voice`](../packages/avenlo/voice) | - | Fiber-owned domain handles over the shared plugin-state store; consumers receive only their own domain and cannot enumerate or read other domains. |
 
 Maintenance mode: hybrid: services are discovered from Cordis declarations; interface/implementation/consumer roles are classified in `scripts/gen-doc-graphs.ts` with a completeness guard.
