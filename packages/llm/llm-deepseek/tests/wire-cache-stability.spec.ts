@@ -5,7 +5,14 @@ import type { ImageBlock } from '@deepseek-ai/dsh-llm'
 import { AttachmentId, ImageVariantId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import { resolveAdapterOptions } from '../src/config.ts'
-import { canonicalizeWireValue, encodeImageBase64Cached, serialize } from '../src/serialize.ts'
+import {
+  canonicalizeWireValue,
+  createBase64ImageCache,
+  encodeImageBase64Cached,
+  MAX_BASE64_LRU_BYTES,
+  MAX_BASE64_LRU_ENTRIES,
+  serialize,
+} from '../src/serialize.ts'
 import { MODEL, options, user } from './helpers.ts'
 
 const connection = resolveAdapterOptions({})
@@ -272,5 +279,101 @@ describe('DeepSeek inline base64 image WeakMap cache', () => {
     expect(firstHuge).toBe(secondHuge)
     expect(firstHuge.startsWith('QQAA')).toBe(true)
     expect(spy).toHaveBeenCalledTimes(4)
+  })
+
+  it('hits the keyed LRU cache across distinct Uint8Array copies on repeated serialize() turns and evicts by entries and bytes', () => {
+    expect(MAX_BASE64_LRU_ENTRIES).toBe(64)
+    expect(MAX_BASE64_LRU_BYTES).toBe(48 * 1024 * 1024)
+
+    const freshRef: ImageAttachmentRef = {
+      attachmentId: AttachmentId(`sha256:${'5'.repeat(64)}`),
+      mediaType: 'image/png',
+      width: 3,
+      height: 3,
+      bytes: 6,
+    }
+    const freshBlock: ImageBlock = { type: 'image', attachment: freshRef }
+    const history = [
+      createAssistantMessage({
+        content: [{ type: 'tool-call', id: ToolCallId('img_fresh'), name: 'screenshot', arguments: '{}' }],
+        source: { provider: 'deepseek-official', model: visionModel },
+      }),
+      createToolResultMessage({
+        callId: ToolCallId('img_fresh'),
+        content: [freshBlock],
+        isError: false,
+      }),
+    ]
+    const makeFreshVersionMap = (): Map<ImageAttachmentRef['attachmentId'], RequestImageAttachment> => {
+      const freshBytes = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a)
+      return new Map([[freshRef.attachmentId, {
+        attachment: freshRef,
+        variantId: ImageVariantId(`sha256:${'6'.repeat(64)}`),
+        mediaType: 'image/png',
+        bytes: freshBytes.byteLength,
+        data: freshBytes,
+        width: 3,
+        height: 3,
+        depth: 'uchar',
+        space: 'srgb',
+        hasAlpha: true,
+      }]])
+    }
+
+    const spy = vi.spyOn(Buffer, 'from')
+    const turn1 = serialize(options({ model: visionModel }), connection, history, makeFreshVersionMap(), access)
+    const turn2 = serialize(options({ model: visionModel }), connection, history, makeFreshVersionMap(), access)
+    const turn3 = serialize(options({ model: visionModel }), connection, history, makeFreshVersionMap(), access)
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(turn1)).toBe(JSON.stringify(turn2))
+    expect(JSON.stringify(turn2)).toBe(JSON.stringify(turn3))
+
+    // Bounded LRU eviction by entry count, byte budget, WeakMap reuse, oversized bypass, and clear().
+    const bounded = createBase64ImageCache(2, 8)
+    const a = Uint8Array.of(1, 2, 3)
+    const b = Uint8Array.of(4, 5, 6)
+    const c = Uint8Array.of(7, 8, 9)
+    const d = Uint8Array.of(10, 11, 12, 13, 14, 15)
+    const oversizedForBudget = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9)
+
+    spy.mockClear()
+    const encA = bounded.encode(a)
+    expect(bounded.encode(a, 'k1')).toBe(encA)
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    bounded.encode(b, 'k2')
+    expect(bounded.size).toBe(2)
+    expect(bounded.totalBytes).toBe(8)
+
+    // Refresh k1 so inserting k3 evicts k2.
+    spy.mockClear()
+    expect(bounded.encode(new Uint8Array(a), 'k1')).toBe(encA)
+    expect(spy).toHaveBeenCalledTimes(0)
+    bounded.encode(c, 'k3')
+    expect(bounded.size).toBe(2)
+
+    // Byte-budget eviction clears existing entries for 8-byte k4.
+    bounded.encode(d, 'k4')
+    expect(bounded.size).toBe(1)
+    expect(bounded.totalBytes).toBe(8)
+
+    // Larger than maxBytes skips LRU insertion without evicting k4.
+    expect(bounded.encode(oversizedForBudget, 'k-huge').length).toBe(12)
+    expect(bounded.size).toBe(1)
+
+    // Empty key uses WeakMap fallback; clear() empties LRU; maxEntries=0 skips LRU.
+    const emptyKeyBuf = Uint8Array.of(3, 2, 1)
+    spy.mockClear()
+    expect(bounded.encode(emptyKeyBuf, '')).toBe(bounded.encode(emptyKeyBuf, ''))
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    bounded.clear()
+    expect(bounded.size).toBe(0)
+    expect(bounded.totalBytes).toBe(0)
+
+    const disabled = createBase64ImageCache(0, 64)
+    expect(disabled.encode(a, 'k0')).toBe(encA)
+    expect(disabled.size).toBe(0)
+    expect(disabled.totalBytes).toBe(0)
   })
 })

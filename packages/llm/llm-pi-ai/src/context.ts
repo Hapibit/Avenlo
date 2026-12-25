@@ -65,6 +65,10 @@ function assertSupportedHistory(messages: readonly RequestMessage[]): void {
   }
 }
 
+function requestImageCacheKey(attachment: ImageAttachmentRef, version: RequestImageAttachment): string {
+  return `${version.variantId}|${attachment.attachmentId}|${version.mediaType}|${version.width}x${version.height}|${version.data.byteLength}`
+}
+
 function userContent(
   blocks: readonly ContentBlock[],
   requestImages: ReadonlyMap<AttachmentId, RequestImageAttachment>,
@@ -84,7 +88,7 @@ function userContent(
         })
         content.push({
           type: 'image',
-          data: encodeImageBase64Cached(version.data),
+          data: encodeImageBase64Cached(version.data, requestImageCacheKey(block.attachment, version)),
           mimeType: version.mediaType,
         })
         break

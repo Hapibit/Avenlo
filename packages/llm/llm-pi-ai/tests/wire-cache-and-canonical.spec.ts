@@ -22,7 +22,10 @@ import type { GenerateOptions, ImageBlock, ToolSchema } from '@deepseek-ai/dsh-l
 import type { AssistantMessage as PiAssistantMessage } from '@earendil-works/pi-ai'
 import {
   canonicalizePiValue as canonicalizeFromCanonical,
+  createBase64ImageCache,
   encodeImageBase64Cached as encodeFromCanonical,
+  MAX_BASE64_LRU_BYTES,
+  MAX_BASE64_LRU_ENTRIES,
   MAX_CACHED_BASE64_IMAGE_BYTES,
 } from '../src/canonical.ts'
 import { toPiContext } from '../src/context.ts'
@@ -65,6 +68,26 @@ class StaticRequestImageStore extends AttachmentStore {
     _signal?: AbortSignal,
   ): Promise<RequestImageAttachment> {
     return Promise.resolve(this.version)
+  }
+}
+
+class FreshBufferRequestImageStore extends StaticRequestImageStore {
+  private readonly template: RequestImageAttachment
+
+  constructor(ctx: Context, template: RequestImageAttachment) {
+    super(ctx, template)
+    this.template = template
+  }
+
+  override readImageRequest(
+    _ref: ImageAttachmentRef,
+    _target: ImageRequestTarget,
+    _signal?: AbortSignal,
+  ): Promise<RequestImageAttachment> {
+    return Promise.resolve({
+      ...this.template,
+      data: new Uint8Array(this.template.data),
+    })
   }
 }
 
@@ -575,5 +598,129 @@ describe('pi-ai zero-copy WeakMap base64 image cache', () => {
     } else {
       throw new Error('expected toolResult message with images')
     }
+  })
+
+  it('hits the keyed LRU cache across distinct Uint8Array allocations from fresh disk reads and bounds eviction by entries and bytes', async () => {
+    expect(MAX_BASE64_LRU_ENTRIES).toBe(64)
+    expect(MAX_BASE64_LRU_BYTES).toBe(48 * 1024 * 1024)
+
+    // 1. Direct keyed lookup hits across distinct Uint8Array instances with the same cacheKey.
+    const bytesCopyA = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a)
+    const bytesCopyB = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a)
+    const expected = Buffer.from(bytesCopyA).toString('base64')
+    const directSpy = vi.spyOn(Buffer, 'from')
+    const stableKey = 'sha256:variant-distinct-bufs|sha256:att-distinct-bufs|image/png|2x2|6'
+    expect(encodeImageBase64Cached(bytesCopyA, stableKey)).toBe(expected)
+    expect(encodeImageBase64Cached(bytesCopyB, stableKey)).toBe(expected)
+    expect(directSpy).toHaveBeenCalledTimes(1)
+
+    // Empty cacheKey falls back to GC-safe WeakMap behavior.
+    const emptyKeyBuf = Uint8Array.of(9, 8, 7)
+    const emptyExpected = Buffer.from(emptyKeyBuf).toString('base64')
+    directSpy.mockClear()
+    expect(encodeImageBase64Cached(emptyKeyBuf, '')).toBe(emptyExpected)
+    expect(encodeImageBase64Cached(emptyKeyBuf, '')).toBe(emptyExpected)
+    expect(directSpy).toHaveBeenCalledTimes(1)
+
+    // 2. End-to-end toPiContext with a fresh Uint8Array allocated per turn (like LocalAttachmentStore.readImageRequest).
+    const ref: ImageAttachmentRef = {
+      attachmentId: AttachmentId(`sha256:${'1'.repeat(64)}`),
+      mediaType: 'image/png',
+      width: 4,
+      height: 4,
+      bytes: bytesCopyA.byteLength,
+    }
+    const version: RequestImageAttachment = {
+      attachment: ref,
+      variantId: ImageVariantId(`sha256:${'2'.repeat(64)}`),
+      mediaType: 'image/png',
+      bytes: bytesCopyA.byteLength,
+      data: bytesCopyA,
+      width: 4,
+      height: 4,
+      depth: 'uchar',
+      space: 'srgb',
+      hasAlpha: true,
+    }
+    const cordisCtx = new Context()
+    const freshStore = new FreshBufferRequestImageStore(cordisCtx, version)
+    const imageContext: PiImageRequestContext = {
+      attachments: freshStore,
+      resolveImageAccess: () => ({ readonlyPath: '/workspace/fresh.png' }),
+    }
+    const request: GenerateOptions = {
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      messages: [
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'image', attachment: ref }, { type: 'text', text: 'check turn' }],
+        }),
+      ],
+    }
+
+    directSpy.mockClear()
+    const t1 = await toPiContext(request, imageContext)
+    const t2 = await toPiContext(request, imageContext)
+    const t3 = await toPiContext(request, imageContext)
+    expect(directSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(t1)).toBe(JSON.stringify(t2))
+    expect(JSON.stringify(t2)).toBe(JSON.stringify(t3))
+
+    // 3. Bounded LRU eviction by entry count, LRU recency refresh, total byte budget, oversized bypass, and clear().
+    const bounded = createBase64ImageCache(2, 8)
+    const a = Uint8Array.of(1, 2, 3) // 4 base64 bytes
+    const b = Uint8Array.of(4, 5, 6) // 4 base64 bytes
+    const c = Uint8Array.of(7, 8, 9) // 4 base64 bytes
+    const d = Uint8Array.of(10, 11, 12, 13, 14, 15) // 8 base64 bytes
+    const tooLargeForBudget = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9) // 12 base64 bytes > 8
+
+    // Pre-populate WeakMap for `a`, then keyed insert reuses WeakMap without re-encoding.
+    directSpy.mockClear()
+    const encA = bounded.encode(a)
+    expect(directSpy).toHaveBeenCalledTimes(1)
+    expect(bounded.encode(a, 'k1')).toBe(encA)
+    expect(directSpy).toHaveBeenCalledTimes(1)
+
+    bounded.encode(b, 'k2')
+    expect(bounded.size).toBe(2)
+    expect(bounded.totalBytes).toBe(8)
+
+    // Refresh k1 as MRU; inserting k3 must evict k2 (LRU), keeping k1 & k3.
+    directSpy.mockClear()
+    expect(bounded.encode(new Uint8Array(a), 'k1')).toBe(encA)
+    expect(directSpy).toHaveBeenCalledTimes(0)
+    bounded.encode(c, 'k3')
+    expect(bounded.size).toBe(2)
+    expect(bounded.totalBytes).toBe(8)
+
+    // k1 still hits on a fresh Uint8Array; k2 misses and re-encodes.
+    directSpy.mockClear()
+    bounded.encode(new Uint8Array(a), 'k1')
+    expect(directSpy).toHaveBeenCalledTimes(0)
+    bounded.encode(new Uint8Array(b), 'k2')
+    expect(directSpy).toHaveBeenCalledTimes(1)
+
+    // Byte-budget eviction: 8-byte entry evicts all prior entries to fit within maxBytes=8.
+    bounded.encode(d, 'k4')
+    expect(bounded.size).toBe(1)
+    expect(bounded.totalBytes).toBe(8)
+
+    // Entry larger than maxBytes bypasses LRU storage without evicting k4.
+    const encHuge = bounded.encode(tooLargeForBudget, 'k-huge')
+    expect(encHuge.length).toBe(12)
+    expect(bounded.size).toBe(1)
+    expect(bounded.totalBytes).toBe(8)
+
+    // clear() resets size and totalBytes cleanly.
+    bounded.clear()
+    expect(bounded.size).toBe(0)
+    expect(bounded.totalBytes).toBe(0)
+
+    // Zero maxEntries disables LRU storage cleanly without throwing.
+    const zeroEntries = createBase64ImageCache(0, 64)
+    expect(zeroEntries.encode(a, 'k0')).toBe(encA)
+    expect(zeroEntries.size).toBe(0)
+    expect(zeroEntries.totalBytes).toBe(0)
   })
 })

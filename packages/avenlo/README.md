@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-The `avenlo/` group delivers Avenlo's companion, memory, desktop pet, workspace knowledge, computer observation, interactive explanation, practice boundary, graph co-editing, and realtime voice capabilities over official DSH interfaces. Each package owns its local persistence, model tools, and authenticated user Remotes without introducing an alternative agent loop or shared Core service. Read [Core](../../docs/subsystems/core.md) and [system prompt](../../docs/subsystems/system-prompt.md) for the host interfaces, then open individual package READMEs for configuration and contracts.
+The `avenlo/` group delivers Avenlo's companion, memory, desktop pet, workspace knowledge, computer observation, interactive explanation, practice boundary, graph co-editing, QQ companion channel, and realtime voice capabilities over official DSH interfaces. Each package owns its local persistence, model tools, and authenticated user Remotes without introducing an alternative agent loop or shared Core service. Read [Core](../../docs/subsystems/core.md) and [system prompt](../../docs/subsystems/system-prompt.md) for the host interfaces, then open individual package READMEs for configuration and contracts.
 
 ## Table of Contents
 
@@ -34,6 +34,7 @@ Each direct package below owns one capability domain; browser UI counterparts li
 | [`observation`](observation/README.md) | Split `observe` vs `control` desktop consent, read-only window/screen capture, and session-scoped `avenlo-observation` state |
 | [`pet`](pet/README.md) | Session-bound pet actions, owner-controlled appearance growth, and confirmed renderer state; persona and memory stay with their existing owners |
 | [`practice`](practice/README.md) | Optional session-scoped practice boundary guard with root-to-subagent inheritance and `avenlo-practice` state projection |
+| [`qq`](qq/README.md) | OneBot v11 WebSocket QQ companion channel with 3-tier MemoryLens isolation, 4-engine cloud TTS and `24 kHz` SILK voice bars, borderless stickers, vision fallback, and read-only idle video surfing |
 | [`voice`](voice/README.md) | Aliyun DashScope realtime voice bundle, bound-Session delegation/ASR-TTS handoffs, and voice audition disk cache |
 
 <a id="related-documentation"></a>

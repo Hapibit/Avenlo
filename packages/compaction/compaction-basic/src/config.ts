@@ -315,6 +315,28 @@ export function resolveCompactSpec(
   })
 }
 
+/**
+ * Resolve the concrete token threshold where opt-in AgentFold proactive subtask folding
+ * activates below `thresholdTokens`.
+ *
+ * Applies the same `thresholdTokens > 1` and strictly-below-threshold invariants as
+ * `progressiveMaskTokens` and `preCompactTokens` so tiny budgets never collapse to `0`
+ * (matching empty sessions) and floating-point rounding near `1` never equals `thresholdTokens`.
+ *
+ * @param thresholdTokens - Resolved Layer-2 compaction trigger in tokens.
+ * @param proactiveFold - Validated proactive folding configuration, if any.
+ * @returns Positive token threshold strictly below `thresholdTokens`, or `undefined` when disabled.
+ */
+export function resolveProactiveFoldThresholdTokens(
+  thresholdTokens: number,
+  proactiveFold?: ResolvedProactiveFoldConfig,
+): number | undefined {
+  if (proactiveFold === undefined || !proactiveFold.enabled || thresholdTokens <= 1) {
+    return undefined
+  }
+  return Math.max(1, Math.min(Math.floor(thresholdTokens * proactiveFold.triggerRatio), thresholdTokens - 1))
+}
+
 /** Choose an explicit retention form or inherit the already-resolved fallback. */
 function resolveRetention(
   config: CompactionPolicyConfig,
